@@ -62,4 +62,3 @@ export interface SessionFrictionReport {
     };
     sessions: SessionFrictionSession[];
 }
-//# sourceMappingURL=types.d.ts.map

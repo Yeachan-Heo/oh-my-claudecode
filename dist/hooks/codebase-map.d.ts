@@ -56,4 +56,3 @@ export declare function extractPackageMetadata(directory: string): string;
  */
 export declare function generateCodebaseMap(directory: string, options?: CodebaseMapOptions): CodebaseMapResult;
 export {};
-//# sourceMappingURL=codebase-map.d.ts.map

@@ -120,6 +120,30 @@ describe('PreCompact restore text with the cleaning writers', () => {
     });
   }
 
+  it('writes the ultragoal story and plan artifact, and the ralplan phase, with and without the writers', () => {
+    const modes = { ultragoal: { cycle: 0, story: 'G002-second', artifact: '.omc/ultragoal/goals.json' }, ralplan: { phase: 'intent' } };
+    withCheckpoint('plain', { active_modes: modes }, (omcRoot) => {
+      const lines = [
+        '- ultragoal (cycle 0) story G002-second artifact .omc/ultragoal/goals.json\n',
+        '- ralplan (phase intent)\n',
+      ];
+      for (const text of [preparePreCompactCheckpointRestore(omcRoot, SESSION, writers).text, preparePreCompactCheckpointRestore(omcRoot, SESSION).text]) {
+        for (const line of lines) expect(text).toContain(line);
+      }
+    });
+  });
+
+  it('shows a story whose written form is over 80 characters as a notice, and cuts an artifact to 240 characters', () => {
+    const story = FE0F.repeat(80);
+    const artifact = `.omc/${'a'.repeat(300)}`;
+    withCheckpoint('plain', { active_modes: { ultragoal: { cycle: 0, story, artifact } } }, (omcRoot) => {
+      const written = preparePreCompactCheckpointRestore(omcRoot, SESSION, writers).text;
+      expect(lineOf(written, '- ultragoal')).toBe(`- ultragoal (cycle 0) story [identifier of 482 characters not shown] artifact .omc/${'a'.repeat(235)}`);
+      const raw = preparePreCompactCheckpointRestore(omcRoot, SESSION).text;
+      expect(raw).toContain(`- ultragoal (cycle 0) story ${story} artifact .omc/${'a'.repeat(235)}\n`);
+    });
+  });
+
   it('text limit of 1200 characters, one on each side: the whole text or whole lines', () => {
     const unfitted = { ...writers, fitLines: (value) => String(value) };
     const checkpoint = (title) => ({

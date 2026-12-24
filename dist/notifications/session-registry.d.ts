@@ -9,7 +9,7 @@
  * File permissions: 0600 (owner read/write only)
  */
 export interface SessionMapping {
-    platform: "discord-bot" | "telegram" | "slack-bot";
+    platform: "discord-bot" | "telegram" | "slack-bot" | "feishu";
     messageId: string;
     sessionId: string;
     tmuxPaneId: string;
@@ -64,4 +64,3 @@ export declare function removeMessagesByPane(paneId: string): boolean;
  * This is a rewrite operation (infrequent - called periodically by daemon).
  */
 export declare function pruneStale(): boolean;
-//# sourceMappingURL=session-registry.d.ts.map

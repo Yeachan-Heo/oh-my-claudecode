@@ -71,4 +71,3 @@ export function normalizeDelegationRole(role) {
 export function isDelegationEnabled(config) {
     return config?.enabled === true;
 }
-//# sourceMappingURL=types.js.map

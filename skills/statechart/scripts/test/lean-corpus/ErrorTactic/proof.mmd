@@ -1,0 +1,24 @@
+---
+title: "main - proof"
+---
+flowchart TD
+  b0("n + 1 = 0<br/>────────<br/>Depends on unproven gap")
+  b1{{"Failing step: rfl"}}
+  b2{{"Failing step: omega"}}
+  b0 ==>|"When true"| b1
+  b0 ==>|"When false"| b2
+  subgraph lg ["Legend"]
+    lg0["Theorem"]
+    lg1["Failing step"]
+    lg2["Depends on unproven gap"]
+  end
+  classDef goalRoot fill:#e8f2ff,stroke:#1680f3,stroke-width:2px,color:#0d4ea6
+  classDef error fill:#ffecee,stroke:#e72e3b,stroke-width:2.5px,color:#cd2834
+  classDef restsOn fill:#fff3e6,stroke:#e8730c,stroke-width:2.5px,color:#b85a06
+  class b0 goalRoot
+  class b0 restsOn
+  class b1 error
+  class b2 error
+  class lg0 goalRoot
+  class lg1 error
+  class lg2 restsOn

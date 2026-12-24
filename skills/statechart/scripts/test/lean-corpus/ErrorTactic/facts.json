@@ -1,0 +1,252 @@
+{
+  "format": 1,
+  "lean": "v4.34.1",
+  "file": "ErrorTactic.lean",
+  "module": "ErrorTactic",
+  "target": "ErrorTactic.main",
+  "targetSpan": {
+    "line": 3,
+    "column": 0,
+    "endLine": 6,
+    "endColumn": 18
+  },
+  "axioms": [
+    "sorryAx"
+  ],
+  "decls": [
+    {
+      "name": "ErrorTactic.main",
+      "userName": "ErrorTactic.main",
+      "kind": "theorem",
+      "visible": true,
+      "isUserDef": false,
+      "module": "ErrorTactic",
+      "line": 3,
+      "statement": "∀ (b : Bool) (n : Nat), n + 1 = 0",
+      "group": [
+        "ErrorTactic.main"
+      ],
+      "uses": [
+        "Bool",
+        "Eq",
+        "Nat",
+        "instAddNat",
+        "instHAdd",
+        "instOfNatNat",
+        "sorryAx",
+        "Bool.casesOn",
+        "Bool.false",
+        "Bool.true",
+        "Eq.refl",
+        "HAdd.hAdd",
+        "OfNat.ofNat"
+      ],
+      "sorries": [
+        {
+          "synthetic": true,
+          "at": {
+            "line": 6,
+            "column": 10
+          }
+        },
+        {
+          "synthetic": true,
+          "at": {
+            "line": 5,
+            "column": 9
+          }
+        }
+      ]
+    }
+  ],
+  "outside": [
+    {
+      "name": "sorryAx",
+      "kind": "axiom",
+      "home": "Init.Prelude",
+      "axioms": [
+        "sorryAx"
+      ]
+    }
+  ],
+  "script": {
+    "bodyText": ":= by\n  cases b with\n  | true => rfl\n  | false => omega",
+    "roots": [
+      {
+        "goal": 0,
+        "where": "body"
+      }
+    ],
+    "goals": [
+      {
+        "id": 0,
+        "hyps": [
+          0,
+          1
+        ],
+        "target": "n + 1 = 0",
+        "final": "assigned",
+        "closedBy": "proof"
+      },
+      {
+        "id": 1,
+        "tag": "true",
+        "hyps": [
+          1
+        ],
+        "target": "n + 1 = 0",
+        "final": "assigned",
+        "closedBy": "error"
+      },
+      {
+        "id": 2,
+        "tag": "false",
+        "hyps": [
+          1
+        ],
+        "target": "n + 1 = 0",
+        "final": "assigned",
+        "closedBy": "error"
+      }
+    ],
+    "hyps": [
+      {
+        "name": "b",
+        "type": "Bool"
+      },
+      {
+        "name": "n",
+        "type": "Nat"
+      }
+    ],
+    "steps": [
+      {
+        "id": 0,
+        "kind": "Lean.Parser.Tactic.cases",
+        "text": "cases b with",
+        "span": {
+          "line": 4,
+          "column": 2,
+          "endLine": 6,
+          "endColumn": 18
+        },
+        "names": [
+          "sorryAx",
+          "Bool.false",
+          "Bool.true"
+        ]
+      },
+      {
+        "id": 1,
+        "kind": "Lean.Parser.Tactic.tacticRfl",
+        "text": "rfl",
+        "span": {
+          "line": 5,
+          "column": 12,
+          "endLine": 5,
+          "endColumn": 15
+        },
+        "names": []
+      },
+      {
+        "id": 2,
+        "kind": "Lean.Parser.Tactic.omega",
+        "text": "omega",
+        "span": {
+          "line": 6,
+          "column": 13,
+          "endLine": 6,
+          "endColumn": 18
+        },
+        "names": []
+      }
+    ],
+    "events": [
+      {
+        "step": 0,
+        "before": [
+          0
+        ],
+        "after": [],
+        "assigned": [
+          0,
+          1,
+          2
+        ],
+        "declared": [
+          1,
+          2
+        ],
+        "reach": [
+          [
+            0,
+            [
+              2,
+              1
+            ]
+          ],
+          [
+            1,
+            []
+          ],
+          [
+            2,
+            []
+          ]
+        ],
+        "children": [
+          {
+            "step": 1,
+            "before": [
+              1
+            ],
+            "after": [
+              1
+            ],
+            "assigned": [],
+            "declared": [],
+            "reach": [],
+            "children": []
+          },
+          {
+            "step": 2,
+            "before": [
+              2
+            ],
+            "after": [],
+            "assigned": [
+              2
+            ],
+            "declared": [],
+            "reach": [
+              [
+                2,
+                []
+              ]
+            ],
+            "children": []
+          }
+        ]
+      }
+    ],
+    "partial": false
+  },
+  "messages": [
+    {
+      "severity": "error",
+      "at": {
+        "line": 5,
+        "column": 12
+      },
+      "text": "Tactic `rfl` failed: The left-hand side\n  n + 1\nis not definitionally equal to the right-hand side\n  0\n\ncase true\nn : Nat\n⊢ n + 1 = 0"
+    },
+    {
+      "severity": "error",
+      "at": {
+        "line": 6,
+        "column": 13
+      },
+      "text": "omega could not prove the goal:\na possible counterexample may satisfy the constraints\n  a ≥ 0\nwhere\n a := ↑n"
+    }
+  ]
+}

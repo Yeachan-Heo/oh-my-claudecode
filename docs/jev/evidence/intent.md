@@ -40,7 +40,7 @@ Primary sources: [issue #4928](https://github.com/Yeachan-Heo/oh-my-claudecode/i
 
 ## Decision
 
-- The data argue against acting on the answer, so no opt-in action was proposed for this point; the local `intent` hint was turned off. The already merged opt-in switch (`OMC_JEV_INTENT_APPLY`) has no supporting evidence and stays off by default; the registry status is `retired`.
+- The data argue against acting on the answer, so no opt-in action was proposed for this point; the local `intent` hint was turned off. The already merged opt-in switch (`OMC_JEV_INTENT_APPLY`) has no supporting evidence and is retired and has no effect (#5039); the registry status is `retired`.
 
 ## Reconstruction note
 

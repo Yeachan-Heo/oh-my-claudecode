@@ -2,6 +2,24 @@ import { describe, expect, it } from 'vitest';
 
 import { parseRuleFrontmatter } from './parser.js';
 
+// An unquoted condition that is a YAML flow array or a block scalar is not a regex: it is marked invalid, so the rule is skipped.
+describe('parseRuleFrontmatter condition values', () => {
+  it('marks an unquoted flow array as an invalid field', () => {
+    expect(parseRuleFrontmatter('---\ncondition: ["git push --force", "rm -rf"]\n---\nbody').metadata.invalidFields).toEqual(['condition']);
+  });
+
+  it('marks a block scalar indicator (| > |- >-) as an invalid field', () => {
+    for (const indicator of ['|', '>', '|-', '>-']) {
+      expect(parseRuleFrontmatter(`---\ncondition: ${indicator}\n  git push\n---\nbody`).metadata.invalidFields).toEqual(['condition']);
+    }
+  });
+
+  it('takes a quoted pattern that starts with [ or | literally, with no invalid field', () => {
+    expect(parseRuleFrontmatter('---\ncondition: "[ab]"\n---\nbody').metadata).toEqual({ condition: '[ab]' });
+    expect(parseRuleFrontmatter("---\ncondition: '|'\n---\nbody").metadata).toEqual({ condition: '|' });
+  });
+});
+
 // Rule files authored on Windows use CRLF line endings. The frontmatter
 // delimiter regex tolerates `\r`, but the multi-line array branch matches
 // items with `/^\s+-\s*(.*)$/`, and JS `.`/`$` do not span a trailing `\r`.
@@ -171,6 +189,121 @@ describe('parseRuleFrontmatter trailing comments', () => {
     ]);
     expect(parse('globs:\n  - "docs/ #notes/**" # docs').globs).toEqual([
       'docs/ #notes/**',
+    ]);
+  });
+});
+
+describe('parseRuleFrontmatter content conditions', () => {
+  const parse = (yaml: string) => parseRuleFrontmatter(`---\n${yaml}\n---\nbody`).metadata;
+
+  it('takes an unquoted or single-quoted condition literally', () => {
+    expect(parse("condition: 'rm\\s+-rf'").condition).toBe('rm\\s+-rf');
+    expect(parse('condition: rm\\s+-rf').condition).toBe('rm\\s+-rf');
+  });
+
+  it('unescapes only backslash and quote in a double-quoted condition', () => {
+    expect(parse('condition: "rm\\\\s+-rf"').condition).toBe('rm\\s+-rf');
+    expect(parse('condition: "say \\"hi\\""').condition).toBe('say "hi"');
+  });
+
+  it('does not split a condition on commas', () => {
+    expect(parse('condition: "a{1,3}, b"').condition).toBe('a{1,3}, b');
+  });
+
+  it('keeps a " #" inside quotes and drops it outside them', () => {
+    expect(parse('condition: "foo #bar"').condition).toBe('foo #bar');
+    expect(parse('condition: foo #note').condition).toBe('foo');
+  });
+
+  it('reads a list of patterns written as dash lines', () => {
+    expect(parse('condition:\n  - "git push"\n  - rm\\s+-rf').condition).toEqual(['git push', 'rm\\s+-rf']);
+  });
+
+  it('parses on, action, repeat, tools and conditionFlags', () => {
+    const metadata = parse('on: tool-output\naction: deny\nrepeat: always\ntools: [Bash, Write]\nconditionFlags: ms');
+    expect(metadata).toMatchObject({ on: 'tool-output', action: 'deny', repeat: 'always', tools: ['Bash', 'Write'], conditionFlags: 'ms' });
+  });
+
+  it('marks an enum or flag value that is not allowed as invalid, and keeps no value for it', () => {
+    const metadata = parse('on: sometimes\naction: block\nconditionFlags: g');
+    expect(metadata.invalidFields).toEqual(['on', 'action', 'conditionFlags']);
+    expect(metadata.on).toBeUndefined();
+    expect(metadata.action).toBeUndefined();
+    expect(metadata.conditionFlags).toBeUndefined();
+  });
+
+  it('leaves the metadata of a path rule without content keys unchanged', () => {
+    expect(parse('globs: "*.ts"\nalwaysApply: false')).toEqual({ globs: '*.ts', alwaysApply: false });
+  });
+});
+
+// A YAML comment line inside a multi-line list must not end the list: the items after it are still read.
+describe('parseRuleFrontmatter comment lines inside lists', () => {
+  it('keeps condition items after a comment line', () => {
+    const { metadata } = parseRuleFrontmatter(
+      '---\ncondition:\n  - "git push --force"\n  # block destructive resets too\n  - "git reset --hard"\naction: deny\n---\nbody',
+    );
+
+    expect(metadata.condition).toEqual(['git push --force', 'git reset --hard']);
+    expect(metadata.action).toBe('deny');
+  });
+
+  it('keeps glob items after a comment line, including one right under the key', () => {
+    expect(parseRuleFrontmatter('---\nglobs:\n  # TypeScript files\n  - "src/**/*.ts"\n---\nbody').metadata.globs).toEqual([
+      'src/**/*.ts',
+    ]);
+    expect(parseRuleFrontmatter('---\nglobs:\n  - "src/**/*.ts"\n  # tests\n  - "test/**/*.ts"\n---\nbody').metadata.globs).toEqual([
+      'src/**/*.ts',
+      'test/**/*.ts',
+    ]);
+  });
+
+  it('keeps tool items after a comment line', () => {
+    expect(parseRuleFrontmatter('---\ntools:\n  # shell tools\n  - Bash\n  - Read\n---\nbody').metadata.tools).toEqual([
+      'Bash',
+      'Read',
+    ]);
+  });
+});
+
+// A comma-separated list of quoted items splits on the commas outside the quotes, then unquotes each item.
+describe('parseRuleFrontmatter quoted comma-separated lists', () => {
+  it('splits double-quoted items', () => {
+    expect(parseRuleFrontmatter('---\nglobs: "src/**/*.ts", "lib/**/*.ts"\n---\nbody').metadata.globs).toEqual([
+      'src/**/*.ts',
+      'lib/**/*.ts',
+    ]);
+  });
+
+  it('splits single-quoted items', () => {
+    expect(parseRuleFrontmatter("---\npaths: 'a/*.py', 'b/*.py'\n---\nbody").metadata.globs).toEqual(['a/*.py', 'b/*.py']);
+  });
+
+  it('keeps an apostrophe inside a single quoted string as part of the value', () => {
+    expect(parseRuleFrontmatter("---\nglobs: 'docs/what's-new.md, src/*.ts'\n---\nbody").metadata.globs).toEqual([
+      "docs/what's-new.md",
+      'src/*.ts',
+    ]);
+  });
+
+  it('keeps an apostrophe inside a quoted list item', () => {
+    expect(parseRuleFrontmatter("---\nglobs: 'docs/what's', 'src/*.ts'\n---\nbody").metadata.globs).toEqual([
+      "docs/what's",
+      'src/*.ts',
+    ]);
+  });
+
+  it('keeps braces inside a quoted list item', () => {
+    expect(parseRuleFrontmatter('---\nglobs: "src/**/*.{ts,tsx}", "lib/*.ts"\n---\nbody').metadata.globs).toEqual([
+      'src/**/*.{ts,tsx}',
+      'lib/*.ts',
+    ]);
+  });
+
+  it('splits a list that mixes quoted and unquoted items', () => {
+    expect(parseRuleFrontmatter('---\nglobs: "src/*.ts", lib/*.ts\n---\nbody').metadata.globs).toEqual([
+      'src/*.ts',
+      'lib/*.ts',
     ]);
   });
 });

@@ -111,4 +111,3 @@ export declare function formatReport(report: ConflictReport, json: boolean): str
 export declare function doctorConflictsCommand(options: {
     json?: boolean;
 }): Promise<number>;
-//# sourceMappingURL=doctor-conflicts.d.ts.map

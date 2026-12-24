@@ -9,7 +9,7 @@ import { describe, expect, it } from 'vitest';
 
 import { makeCase, checkCase, seededRandom } from './jev-state-mask-cases.mjs';
 import { maskSecrets } from '../../scripts/lib/jev-mask.mjs';
-import { JevStateFieldOmittedError, JevStateMaskError, KEY_OMITTED, LINE_EXTENSION, MAX_STATE_CHARS, MAX_STATE_DEPTH, MAX_STATE_NODES, PATH_TAIL, RUN_EXTENSION, SECRET_PATH, TOKEN_CHAR, WINDOW_MARGIN, maskJevState, normalizeKey, treatment } from '../../scripts/lib/jev-state-mask.mjs';
+import { COMPACTION_SECRET_PATH, JevStateFieldOmittedError, JevStateMaskError, KEY_OMITTED, LINE_EXTENSION, MAX_STATE_CHARS, MAX_STATE_DEPTH, MAX_STATE_NODES, PATH_TAIL, RUN_EXTENSION, SECRET_PATH, TOKEN_CHAR, WINDOW_MARGIN, maskJevState, normalizeKey, treatment } from '../../scripts/lib/jev-state-mask.mjs';
 
 const root = join(fileURLToPath(import.meta.url), '..', '..', '..');
 const GHP = 'ghp_' + 'A'.repeat(36);
@@ -637,7 +637,18 @@ describe('maskJevState: values that stand beside their names', () => {
     [['sudo', 'mysqldump', '-phunter2zzQ'], ['sudo', 'mysqldump', '-p***']],
     [['sshpass', '-phunter2zzQ', 'ssh', 'host'], ['sshpass', '-p***', 'ssh', 'host']],
     [['curl', '-u', 'useronly'], ['curl', '-u', 'useronly']],
-    [['docker', 'login', '-p', 'hunter2zzQ'], ['docker', 'login', '-p', 'hunter2zzQ']],
+    [['docker', 'login', '-p', 'hunter2zzQ'], ['docker', 'login', '-p', '***']],
+    [['docker', 'login', '-u', 'me', '-p', 'hunter2zzQ'], ['docker', 'login', '-u', 'me', '-p', '***']],
+    [['docker', 'login', '-phunter2zzQ', 'registry.example.com'], ['docker', 'login', '-p***', 'registry.example.com']],
+    [['podman', 'login', '-p', 'hunter2zzQ'], ['podman', 'login', '-p', '***']],
+    [['helm', 'registry', 'login', '-p', 'hunter2zzQ'], ['helm', 'registry', 'login', '-p', '***']],
+    [['oc', 'login', '-p', 'hunter2zzQ'], ['oc', 'login', '-p', '***']],
+    [['skopeo', 'login', '-p', 'hunter2zzQ'], ['skopeo', 'login', '-p', '***']],
+    [['/usr/bin/docker', 'login', '-p', 'hunter2zzQ'], ['/usr/bin/docker', 'login', '-p', '***']],
+    [['git', 'log', '-S', 'login', '-p', 'src/auth.ts'], ['git', 'log', '-S', 'login', '-p', 'src/auth.ts']],
+    [['docker', 'run', '--name', 'login', '-p', '80:80', 'img'], ['docker', 'run', '--name', 'login', '-p', '80:80', 'img']],
+    [['python', 'login.py', '-p', '5'], ['python', 'login.py', '-p', '5']],
+    [['ssh', 'login.cluster.edu', '-p', '2222'], ['ssh', 'login.cluster.edu', '-p', '2222']],
     [['docker', 'run', '-p', '8080:80'], ['docker', 'run', '-p', '8080:80']],
     [['ssh', '-p', '2222', 'host'], ['ssh', '-p', '2222', 'host']],
   ])('arguments %j', (input, expected) => {
@@ -667,6 +678,8 @@ describe('maskJevState: an array of arguments hides what the same command line h
     ['mysqladmin', '-u', 'root', `-p${SECRET}`, 'status'],
     ['sshpass', '-p', SECRET, 'ssh', 'host'],
     ['sshpass', `-p${SECRET}`, 'ssh', 'host'],
+    ['docker', 'login', '-u', 'me', '-p', SECRET],
+    ['podman', 'login', `-p${SECRET}`],
   ];
   it.each(lines.map((argv) => [argv.join(' '), argv]))('%s', (_line, argv) => {
     const asString = maskJevState({ t: argv.join(' ') }).t;
@@ -677,7 +690,7 @@ describe('maskJevState: an array of arguments hides what the same command line h
   });
 
   it('leaves alone what the string leaves alone', () => {
-    for (const argv of [['docker', 'login', '-p', SECRET], ['curl', '-u', 'useronly'], ['ssh', '-p', '2222', 'host']]) {
+    for (const argv of [['docker', 'run', '-p', '8080:80'], ['curl', '-u', 'useronly'], ['ssh', '-p', '2222', 'host']]) {
       expect(maskJevState({ t: argv.join(' ') }).t).toBe(argv.join(' '));
       expect(maskJevState({ argv }).argv).toEqual(argv);
     }
@@ -1488,5 +1501,46 @@ describe('SECRET_PATH', () => {
       }
     }
     expect(caught).toBeGreaterThan(15);
+  });
+
+  it('matches the compaction expression exactly on its part of SECRET_PATH, both ways, for a corpus and random strings', () => {
+    const original = compactionPath();
+    const tests = readFileSync(join(root, 'src', '__tests__', 'jev-compaction-module.test.mjs'), 'utf8');
+    const corpus = [...tests.matchAll(/'([^'\n]{3,120})'/g)].map((m) => m[1]);
+    // fragments that reach every alternative of the compaction expression, joined by random separators
+    const parts = ['/', '\\', ' ', '"', "'", '`', '=', ';', ',', ':', '.', '-', '_', '*', '~', '!', '#', '?', '1', '0',
+      'a', 'B', 'x', '.ssh', 'ssh', '.aws', 'id_rsa', 'id_ed25519', 'id_rsa.pub', 'known_hosts', 'config', 'config.d', 'keys',
+      '.bak', 'bak', 'old', 'prod', 'secrets', 'app', 'netrc', '.netrc', '_netrc', 'credentials', '.env', '.envrc', '.env.example',
+      'example', 'prod.env', 'my-app', 'env', 'ctx', '.git-credentials', '.config', 'gh', 'hosts.yml', '.credentials.json', 'x'.repeat(90)];
+    const next = seededRandom(20261219);
+    const random = Array.from({ length: 3000 }, () => {
+      let s = '';
+      const n = 1 + Math.floor(next() * 8);
+      for (let i = 0; i < n; i++) s += parts[Math.floor(next() * parts.length)];
+      return s;
+    });
+    let agree = 0;
+    let caught = 0;
+    for (const text of [...corpus, ...random]) {
+      const want = original.test(text);
+      expect(COMPACTION_SECRET_PATH.test(text), JSON.stringify(text)).toBe(want);
+      agree++;
+      if (want) caught++;
+    }
+    expect(agree).toBeGreaterThan(3000);
+    expect(caught).toBeGreaterThan(20);
+  });
+
+  it('stays fast on a long run of digits and dashes, which every anchor-first alternative starts on', () => {
+    const runs = ['1'.repeat(1_000_000), '1-'.repeat(500_000), '0_-'.repeat(333_333)];
+    for (const text of runs) {
+      const times = [];
+      for (let i = 0; i < 3; i++) {
+        const started = performance.now();
+        expect(SECRET_PATH.test(text)).toBe(false);
+        times.push(performance.now() - started);
+      }
+      expect(Math.min(...times)).toBeLessThan(1000);
+    }
   });
 });

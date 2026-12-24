@@ -137,35 +137,37 @@ describe('the profile in the status', () => {
 });
 
 describe('collectJevStatus', () => {
-  it('shows the registry status of each point and marks a retired one', () => {
+  it.each(['active', 'shadow'])('shows the registry status of each point and marks a retired one enabled in %s', (state) => {
     const registry = {
-      intent: { status: 'retired', calibrationModel: 'not recorded' },
+      'skill-trigger': { status: 'retired', calibrationModel: 'not recorded' },
       'model-routing': { status: 'experimental', calibrationModel: 'not recorded' },
     } as unknown as JevRegistry;
-    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active,model-routing' }), NOW, registry);
-    expect(status.points.find((point) => point.name === 'intent')).toMatchObject({ state: 'active', registryStatus: 'retired', calibrationModel: 'not recorded' });
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: `skill-trigger:${state},model-routing` }), NOW, registry);
+    expect(status.points.find((point) => point.name === 'skill-trigger')).toMatchObject({ state, registryStatus: 'retired', calibrationModel: 'not recorded' });
     const text = renderJevStatus(status);
-    expect(text).toMatch(/^  intent\s+active\s+retired, enabled$/m);
+    expect(text).toMatch(new RegExp(`^  skill-trigger\\s+${state}\\s+retired, enabled$`, 'm'));
     expect(text).toMatch(/^  model-routing\s+shadow\s+experimental$/m);
     expect(text).toMatch(/^  slop-warning\s+off\s+not in the registry$/m);
   });
 
-  it('names a retired point that is off as retired, and a retired point that runs as retired, enabled (registry of the code)', () => {
-    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent' }), NOW);
-    expect(status.points.find((point) => point.name === 'intent')).toMatchObject({ state: 'shadow', registryStatus: 'retired' });
-    expect(renderJevStatus(status)).toMatch(/^  intent\s+shadow\s+retired, enabled$/m);
+  it('keeps retired intent off while skill-trigger runs in shadow (registry of the code)', () => {
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger' }), NOW);
+    expect(status.points.find((point) => point.name === 'intent')).toMatchObject({ state: 'off', registryStatus: 'retired' });
+    expect(status.points.find((point) => point.name === 'skill-trigger')).toMatchObject({ state: 'shadow', registryStatus: 'experimental' });
+    expect(renderJevStatus(status)).toMatch(/^  intent\s+off\s+retired$/m);
+    expect(renderJevStatus(status)).toMatch(/^  skill-trigger\s+shadow\s+experimental$/m);
     expect(renderJevStatus(collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'model-routing' }), NOW))).toMatch(/^  intent\s+off\s+retired$/m);
   });
 
   it('shows the log directory it reads, in text and JSON', () => {
-    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent' }), NOW);
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger' }), NOW);
     expect(status.logDir).toBe(join(dir, 'log'));
     expect(renderJevStatus(status)).toContain(`Log directory: ${join(dir, 'log')}`);
   });
 
   it('shows the last served model cleaned as the log cleans it: no control characters', () => {
     writeLog(['{"ts":"2026-12-07T09:00:00.000Z","point":"intent","mode":"shadow","model":"jev-2026\\u001b[31m-11-01\\r\\nnext"}']);
-    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent' }), NOW);
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger' }), NOW);
     expect(status.model.lastServed?.model).toBe('jev-2026 [31m-11-01 next');
     expect(renderJevStatus(status)).not.toContain('\u001b');
   });
@@ -175,14 +177,14 @@ describe('collectJevStatus', () => {
     // jev-private-paths.test.mjs and the end-to-end test below). The status checks it anyway, for a row written by hand.
     // 95 characters that hold no part of the key, then 12 characters of it: the cut keeps 5, which hold no run of 8 characters.
     writeLog([`{"ts":"2026-12-07T09:00:00.000Z","point":"intent","mode":"shadow","model":"${'m'.repeat(95)}${KEY.slice(0, 12)}"}`]);
-    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent' }), NOW);
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger' }), NOW);
     expect(status.model.lastServed).toEqual({ ts: '2026-12-07T09:00:00.000Z', model: WITHHELD });
     expect(renderJevStatus(status, KEY)).not.toContain(KEY.slice(0, 5));
     expect(shownJson(status, KEY)).not.toContain(KEY.slice(0, 5));
   });
 
   it('withholds an endpoint or a requested model that holds part of the key, in the text and in the JSON', () => {
-    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent', OMC_JEV_ENDPOINT: `https://jev.example.test/${KEY}`, OMC_JEV_MODEL: `jev-${KEY}` }), NOW);
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger', OMC_JEV_ENDPOINT: `https://jev.example.test/${KEY}`, OMC_JEV_MODEL: `jev-${KEY}` }), NOW);
     expect(status.endpoint).toBe(WITHHELD);
     expect(status.model.requested).toBe(WITHHELD);
     const text = renderJevStatus(status) + JSON.stringify(status);
@@ -198,7 +200,7 @@ describe('collectJevStatus', () => {
     ['a key of 8 characters or more split by spaces', 'tsk test key 12', 'https://jev.example.test/tsk test key 12'],
     ['a key that only the rewritten URL holds, because it lowercases the host', 'tsk-abcdefgh', 'https://JEV.TSK-ABCDEFGH.test/v1'],
   ])('withholds the endpoint when %s, in the text and in the JSON', (_case, key, endpoint) => {
-    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: key, OMC_JEV: 'intent', OMC_JEV_ENDPOINT: endpoint }), NOW);
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: key, OMC_JEV: 'skill-trigger', OMC_JEV_ENDPOINT: endpoint }), NOW);
     expect(status.endpoint).toBe(WITHHELD);
     expect(renderJevStatus(status, key)).toContain(`Endpoint: ${WITHHELD}`);
     expect(holdsPartOfKey(renderJevStatus(status, key), key)).toBe(false);
@@ -207,12 +209,12 @@ describe('collectJevStatus', () => {
   });
 
   it('reports off with the reason when no key is set', () => {
-    const status = collectJevStatus(envFor({ OMC_JEV: 'intent:active' }), NOW);
+    const status = collectJevStatus(envFor({ OMC_JEV: 'skill-trigger:active' }), NOW);
     expect(status).toMatchObject({ state: 'off', reason: 'TYPESAFE_API_KEY is not set', apiKey: 'missing' });
   });
 
   it('an empty key in the process environment is the off reason, and the status does not call it missing', () => {
-    const status = collectJevStatus(envFor({ OMC_JEV: 'intent:active', TYPESAFE_API_KEY: '' }), NOW);
+    const status = collectJevStatus(envFor({ OMC_JEV: 'skill-trigger:active', TYPESAFE_API_KEY: '' }), NOW);
     expect(status).toMatchObject({
       state: 'off',
       reason: 'TYPESAFE_API_KEY is set but empty: the empty value hides any key of the settings',
@@ -222,7 +224,7 @@ describe('collectJevStatus', () => {
 
   it('a literal loopback endpoint is on with no key; without OMC_JEV its off reason is the points, not the key', () => {
     const loopback = 'http://127.0.0.1:9/v1/systemone';
-    const on = collectJevStatus(envFor({ OMC_JEV: 'intent:active', OMC_JEV_ENDPOINT: loopback }), NOW);
+    const on = collectJevStatus(envFor({ OMC_JEV: 'skill-trigger:active', OMC_JEV_ENDPOINT: loopback }), NOW);
     expect(on.state).not.toBe('off');
     expect(on.reason).toBeNull();
     expect(on).toMatchObject({ apiKey: 'missing' });
@@ -236,7 +238,7 @@ describe('collectJevStatus', () => {
   });
 
   it('never shows the key or any fragment of it', () => {
-    const env = envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active', OMC_JEV_ENDPOINT: ENDPOINT, OMC_JEV_BREAKER: '1', OMC_JEV_MAX_RPM: '60' });
+    const env = envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger:active', OMC_JEV_ENDPOINT: ENDPOINT, OMC_JEV_BREAKER: '1', OMC_JEV_MAX_RPM: '60' });
     const status = collectJevStatus(env, NOW);
     const text = renderJevStatus(status) + JSON.stringify(status);
     expect(text).toContain('set (value not shown)');
@@ -246,23 +248,23 @@ describe('collectJevStatus', () => {
   });
 
   it('shows the endpoint without user information, query or fragment', () => {
-    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent', OMC_JEV_ENDPOINT: 'https://user:pw-SECRET@jev.example.test/v1/systemone?token=abc#x' }), NOW);
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger', OMC_JEV_ENDPOINT: 'https://user:pw-SECRET@jev.example.test/v1/systemone?token=abc#x' }), NOW);
     expect(status.endpoint).toBe(ENDPOINT);
     expect(JSON.stringify(status)).not.toContain('pw-SECRET');
     expect(JSON.stringify(status)).not.toContain('token=abc');
   });
 
   it('gives each point its state from pointState and lists the named-only points too', () => {
-    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active,model-routing' }), NOW);
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger:active,model-routing' }), NOW);
     const states = Object.fromEntries(status.points.map((point) => [point.name, point.state]));
-    expect(states).toMatchObject({ intent: 'active', 'model-routing': 'shadow', 'slop-warning': 'off', compaction: 'off', delegation: 'off' });
+    expect(states).toMatchObject({ intent: 'off', 'skill-trigger': 'active', 'model-routing': 'shadow', 'slop-warning': 'off', compaction: 'off', delegation: 'off' });
     expect(Object.keys(states)).toEqual(expect.arrayContaining(['delegation', 'session-routing']));
     expect(status.state).toBe('active');
     expect(status.reason).toBeNull();
   });
 
   it('shows the open breaker with the time it closes, and a closed one as closed', () => {
-    const env = envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent', OMC_JEV_ENDPOINT: ENDPOINT, OMC_JEV_BREAKER: '1' });
+    const env = envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger', OMC_JEV_ENDPOINT: ENDPOINT, OMC_JEV_BREAKER: '1' });
     const settings = breakerSettings(env, ENDPOINT, KEY);
     expect(settings).toBeDefined();
     expect(collectJevStatus(env, NOW).breaker).toEqual({ enabled: true, open: null });
@@ -277,7 +279,7 @@ describe('collectJevStatus', () => {
   });
 
   it('counts the reservations of this UTC minute against OMC_JEV_MAX_RPM and ignores other minutes', () => {
-    const env = envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent', OMC_JEV_ENDPOINT: ENDPOINT, OMC_JEV_MAX_RPM: '60' });
+    const env = envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger', OMC_JEV_ENDPOINT: ENDPOINT, OMC_JEV_MAX_RPM: '60' });
     const settings = breakerSettings(env, ENDPOINT, KEY);
     expect(settings).toBeDefined();
     mkdirSync(settings!.dir, { recursive: true });
@@ -288,7 +290,7 @@ describe('collectJevStatus', () => {
   });
 
   it('counts the requests the limit granted, not the lines: a line refused at a lower threshold takes no slot', () => {
-    const env = envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent', OMC_JEV_ENDPOINT: ENDPOINT, OMC_JEV_MAX_RPM: '60' });
+    const env = envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger', OMC_JEV_ENDPOINT: ENDPOINT, OMC_JEV_MAX_RPM: '60' });
     const settings = breakerSettings(env, ENDPOINT, KEY);
     expect(settings).toBeDefined();
     mkdirSync(settings!.dir, { recursive: true });
@@ -297,7 +299,7 @@ describe('collectJevStatus', () => {
   });
 
   it('has no request count and says so when OMC_JEV_MAX_RPM is not set', () => {
-    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent' }), NOW);
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger' }), NOW);
     expect(status.requestsThisMinute).toBeNull();
     expect(renderJevStatus(status)).toContain('no limit (OMC_JEV_MAX_RPM is not set)');
   });
@@ -309,7 +311,7 @@ describe('collectJevStatus', () => {
       '{"ts":"2026-12-07T09:01:00.000Z","point":"intent","mode":"degraded","error":{"status":429,"kind":"http-429","retry_s":60}}',
       '{"ts":"2026-12-07T09:02:00.000Z","point":"intent","mode":"circuit-open","reason":"http-429"}',
     ]);
-    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent', OMC_JEV_MODEL: 'jev-2026-12-01' }), NOW);
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger', OMC_JEV_MODEL: 'jev-2026-12-01' }), NOW);
     expect(status.model).toEqual({
       requested: 'jev-2026-12-01',
       lastServed: { ts: '2026-12-07T09:00:00.000Z', model: 'jev-2026-11-01' },
@@ -321,7 +323,7 @@ describe('collectJevStatus', () => {
   });
 
   it('says so when the log has no served model and no error', () => {
-    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent' }), NOW);
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger' }), NOW);
     expect(status.model.lastServed).toBeNull();
     expect(status.lastError).toBeNull();
     const text = renderJevStatus(status);
@@ -332,12 +334,12 @@ describe('collectJevStatus', () => {
 
 describe('the served model the log path writes, read back by the status', () => {
   it('withholds the name in the log row and in the status, with no fragment of the key in either', async () => {
-    stubJevEnv({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent' });
+    stubJevEnv({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger' });
     // 95 characters that hold no part of the key, then 12 of it: the cut would keep 5, so the log path checks the raw name first.
     const model = 'm'.repeat(95) + KEY.slice(0, 12);
     const fetchFn = (async () => ({ ok: true, status: 200, json: async () => ({ answers: { route: { type: 'choice', choice: 'opus' } }, model }) })) as unknown as typeof fetch;
     await resolveJudgment({
-      point: 'intent',
+      point: 'skill-trigger',
       state: { prompt: 'hi' },
       questions: { route: { type: 'choice', criteria: { haiku: 'simple', sonnet: 'standard', opus: 'complex' } } },
       twin: () => 'sonnet',
@@ -346,7 +348,7 @@ describe('the served model the log path writes, read back by the status', () => 
     const row = readFileSync(join(dir, 'log', 'shadow.jsonl'), 'utf8');
     expect(JSON.parse(row).model).toBe(WITHHELD);
     expect(row).not.toContain(KEY.slice(0, 5));
-    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent' }), NOW);
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger' }), NOW);
     expect(status.model.lastServed?.model).toBe(WITHHELD);
     expect(renderJevStatus(status, KEY)).not.toContain(KEY.slice(0, 5));
     expect(shownJson(status, KEY)).not.toContain(KEY.slice(0, 5));
@@ -354,7 +356,7 @@ describe('the served model the log path writes, read back by the status', () => 
 });
 
 describe('collectJevStatus and the rotated shadow logs', () => {
-  const liveEnv = () => envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent' });
+  const liveEnv = () => envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger' });
 
   it('reads the last served model and the last degraded call from a rotated archive when the live log has neither', () => {
     writeLog(['{"ts":"2026-12-07T09:30:00.000Z","point":"intent","mode":"shadow"}']);
@@ -629,7 +631,7 @@ function statusInChild(env: NodeJS.ProcessEnv): ReturnType<typeof collectJevStat
 }
 
 describe('the files the status reads: a named pipe is not waited for, and a link to a regular file is read', () => {
-  const liveEnv = () => envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent' });
+  const liveEnv = () => envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger' });
 
   it.skipIf(process.platform === 'win32')('a named pipe named shadow.jsonl is not waited for: the live log has no rows and an archive is still read', () => {
     mkdirSync(join(dir, 'log'), { recursive: true });
@@ -658,7 +660,7 @@ describe('the files the status reads: a named pipe is not waited for, and a link
   });
 
   it.skipIf(process.platform === 'win32')('a named pipe as breaker.json or as the minute file of the limit is not waited for: the breaker is closed and no request is counted', () => {
-    const env = envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent', OMC_JEV_ENDPOINT: ENDPOINT, OMC_JEV_BREAKER: '1', OMC_JEV_MAX_RPM: '60' });
+    const env = envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger', OMC_JEV_ENDPOINT: ENDPOINT, OMC_JEV_BREAKER: '1', OMC_JEV_MAX_RPM: '60' });
     const settings = breakerSettings(env, ENDPOINT, KEY);
     expect(settings).toBeDefined();
     mkdirSync(settings!.dir, { recursive: true });
@@ -683,8 +685,8 @@ describe('jevEnvironment', () => {
 
   it('keeps a non-empty process value and takes the settings value for an unset or empty Jev variable', () => {
     writeFileSync(settingsPath(), JSON.stringify({ env: { TYPESAFE_API_KEY: KEY, OMC_JEV: 'model-routing', OMC_JEV_MAX_RPM: 60 } }));
-    const source = jevEnvironment({ OMC_JEV: 'intent', OMC_JEV_MAX_RPM: '' }, settingsPath());
-    expect(source.env.OMC_JEV).toBe('intent');
+    const source = jevEnvironment({ OMC_JEV: 'skill-trigger', OMC_JEV_MAX_RPM: '' }, settingsPath());
+    expect(source.env.OMC_JEV).toBe('skill-trigger');
     expect(source.env.TYPESAFE_API_KEY).toBe(KEY);
     expect(source.env.OMC_JEV_MAX_RPM).toBe('60');
     expect(source.settingsFile).toEqual({ path: settingsPath(), state: 'read' });
@@ -692,16 +694,16 @@ describe('jevEnvironment', () => {
 
   it('keeps an empty key empty, also when the settings hold one', () => {
     writeFileSync(settingsPath(), JSON.stringify({ env: { TYPESAFE_API_KEY: KEY, OMC_JEV: 'model-routing' } }));
-    const source = jevEnvironment({ OMC_JEV: 'intent', TYPESAFE_API_KEY: '' }, settingsPath());
+    const source = jevEnvironment({ OMC_JEV: 'skill-trigger', TYPESAFE_API_KEY: '' }, settingsPath());
     expect(source.env.TYPESAFE_API_KEY).toBe('');
-    expect(source.env.OMC_JEV).toBe('intent');
+    expect(source.env.OMC_JEV).toBe('skill-trigger');
   });
 
   it('copies only the Jev variables of the env block', () => {
-    writeFileSync(settingsPath(), JSON.stringify({ env: { PATH_HINT: 'x', OMC_JEV: 'intent', OMC_JEV_MODEL: true } }));
+    writeFileSync(settingsPath(), JSON.stringify({ env: { PATH_HINT: 'x', OMC_JEV: 'skill-trigger', OMC_JEV_MODEL: true } }));
     const source = jevEnvironment({}, settingsPath());
     expect(source.env.PATH_HINT).toBeUndefined();
-    expect(source.env.OMC_JEV).toBe('intent');
+    expect(source.env.OMC_JEV).toBe('skill-trigger');
     expect(source.env.OMC_JEV_MODEL).toBeUndefined();
   });
 
@@ -714,7 +716,7 @@ describe('jevEnvironment', () => {
 
   it('reads the Jev variables from the settings env block through the status command, when the process has none', async () => {
     mkdirSync(join(dir, 'claude'), { recursive: true });
-    writeFileSync(join(dir, 'claude', 'settings.json'), JSON.stringify({ env: { TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent' } }));
+    writeFileSync(join(dir, 'claude', 'settings.json'), JSON.stringify({ env: { TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger' } }));
     stubJevEnv({});
     const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
     expect(await jevStatusCommand({ json: true })).toBe(0);
@@ -734,28 +736,28 @@ describe('jevEnvironment', () => {
     ['has an env block that is null', JSON.stringify({ env: null })],
   ])('reports a settings file that %s as unreadable, and reads none of its variables', (_case, content) => {
     writeFileSync(settingsPath(), content);
-    expect(jevEnvironment({ OMC_JEV: 'intent' }, settingsPath())).toEqual({
-      env: { OMC_JEV: 'intent' },
+    expect(jevEnvironment({ OMC_JEV: 'skill-trigger' }, settingsPath())).toEqual({
+      env: { OMC_JEV: 'skill-trigger' },
       settingsFile: { path: settingsPath(), state: 'unreadable' },
     });
   });
 
   it('reads a settings file without an env block as read', () => {
     writeFileSync(settingsPath(), JSON.stringify({ omcHud: {} }));
-    expect(jevEnvironment({ OMC_JEV: 'intent' }, settingsPath())).toEqual({
-      env: { OMC_JEV: 'intent' },
+    expect(jevEnvironment({ OMC_JEV: 'skill-trigger' }, settingsPath())).toEqual({
+      env: { OMC_JEV: 'skill-trigger' },
       settingsFile: { path: settingsPath(), state: 'read' },
     });
   });
 
   it('reports a missing settings file as not found, and a broken one as unreadable, with the process environment alone', () => {
-    expect(jevEnvironment({ OMC_JEV: 'intent' }, settingsPath())).toEqual({
-      env: { OMC_JEV: 'intent' },
+    expect(jevEnvironment({ OMC_JEV: 'skill-trigger' }, settingsPath())).toEqual({
+      env: { OMC_JEV: 'skill-trigger' },
       settingsFile: { path: settingsPath(), state: 'not found' },
     });
     writeFileSync(settingsPath(), '{broken');
-    expect(jevEnvironment({ OMC_JEV: 'intent' }, settingsPath())).toEqual({
-      env: { OMC_JEV: 'intent' },
+    expect(jevEnvironment({ OMC_JEV: 'skill-trigger' }, settingsPath())).toEqual({
+      env: { OMC_JEV: 'skill-trigger' },
       settingsFile: { path: settingsPath(), state: 'unreadable' },
     });
   });
@@ -854,7 +856,7 @@ describe('the log directory when OMC_STATE_DIR is set only in settings.json', ()
 
   it('status reads the log under the state root that the hooks use, and shows its last model and last error', () => {
     const central = join(dir, 'central');
-    writeFileSync(settingsPath(), JSON.stringify({ env: { OMC_STATE_DIR: central, TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active' } }));
+    writeFileSync(settingsPath(), JSON.stringify({ env: { OMC_STATE_DIR: central, TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger:active' } }));
     stubJevEnv({ OMC_JEV_LOG_DIR: '' });
     const hookLogDir = hookLogDirFor(central);
     writeHookLog(hookLogDir);
@@ -869,7 +871,7 @@ describe('the log directory when OMC_STATE_DIR is set only in settings.json', ()
   it('the status command reads the same log directory from the settings file of CLAUDE_CONFIG_DIR', async () => {
     const central = join(dir, 'central');
     mkdirSync(join(dir, 'claude'), { recursive: true });
-    writeFileSync(join(dir, 'claude', 'settings.json'), JSON.stringify({ env: { OMC_STATE_DIR: central, TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active' } }));
+    writeFileSync(join(dir, 'claude', 'settings.json'), JSON.stringify({ env: { OMC_STATE_DIR: central, TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger:active' } }));
     stubJevEnv({ OMC_JEV_LOG_DIR: '' });
     const hookLogDir = hookLogDirFor(central);
     writeHookLog(hookLogDir);
@@ -883,7 +885,7 @@ describe('the log directory when OMC_STATE_DIR is set only in settings.json', ()
   });
 
   it('keeps the OMC_STATE_DIR of the process environment over the one in settings.json', () => {
-    writeFileSync(settingsPath(), JSON.stringify({ env: { OMC_STATE_DIR: join(dir, 'settings-central'), TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active' } }));
+    writeFileSync(settingsPath(), JSON.stringify({ env: { OMC_STATE_DIR: join(dir, 'settings-central'), TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger:active' } }));
     const processCentral = join(dir, 'process-central');
 
     const status = collectJevStatus(jevEnvironment({ OMC_STATE_DIR: processCentral }, settingsPath()).env, NOW);
@@ -894,7 +896,7 @@ describe('the log directory when OMC_STATE_DIR is set only in settings.json', ()
 
   it('withholds a key fragment that the centralized state root from settings.json holds', () => {
     const fragment = KEY.slice(-8);
-    writeFileSync(settingsPath(), JSON.stringify({ env: { OMC_STATE_DIR: join(dir, `state-${fragment}`), TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active' } }));
+    writeFileSync(settingsPath(), JSON.stringify({ env: { OMC_STATE_DIR: join(dir, `state-${fragment}`), TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger:active' } }));
 
     const status = collectJevStatus(jevEnvironment({}, settingsPath()).env, NOW);
     const text = renderJevStatus(status, KEY);
@@ -937,7 +939,7 @@ describe('the notice that the legacy and the centralized state directory both ex
   it('withholds the notice when the centralized path holds a fragment of the key, in stderr and in the output', async () => {
     const central = join(dir, `state-${FRAGMENT}`);
     bothDirsIn(central);
-    stubJevEnv({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active', OMC_STATE_DIR: central, OMC_JEV_LOG_DIR: '' });
+    stubJevEnv({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger:active', OMC_STATE_DIR: central, OMC_JEV_LOG_DIR: '' });
     const stderr = captureStderr();
     const stdout: string[] = [];
     vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
@@ -956,7 +958,7 @@ describe('the notice that the legacy and the centralized state directory both ex
   it.skipIf(process.platform === 'win32')('withholds the whole notice when a fragment of the key comes before a colon in the path', async () => {
     const central = join(dir, `state-${FRAGMENT}: x`);
     bothDirsIn(central);
-    stubJevEnv({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active', OMC_STATE_DIR: central, OMC_JEV_LOG_DIR: '' });
+    stubJevEnv({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger:active', OMC_STATE_DIR: central, OMC_JEV_LOG_DIR: '' });
     const stderr = captureStderr();
     vi.spyOn(console, 'log').mockImplementation(() => {});
 
@@ -968,7 +970,7 @@ describe('the notice that the legacy and the centralized state directory both ex
   it('prints the notice unchanged when neither path holds a fragment of the key', async () => {
     const central = join(dir, 'state-plain');
     bothDirsIn(central);
-    stubJevEnv({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active', OMC_STATE_DIR: central, OMC_JEV_LOG_DIR: '' });
+    stubJevEnv({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger:active', OMC_STATE_DIR: central, OMC_JEV_LOG_DIR: '' });
     const stderr = captureStderr();
     vi.spyOn(console, 'log').mockImplementation(() => {});
 
@@ -996,7 +998,7 @@ describe('jevStatusCommand', () => {
   });
 
   it('prints neither the key nor a fragment of it in text or JSON output', async () => {
-    stubJevEnv({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active', OMC_JEV_LOG_DIR: join(dir, 'log'), OMC_JEV_BREAKER_DIR: join(dir, 'breaker') });
+    stubJevEnv({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger:active', OMC_JEV_LOG_DIR: join(dir, 'log'), OMC_JEV_BREAKER_DIR: join(dir, 'breaker') });
     const printed: string[] = [];
     vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
       printed.push(args.map(String).join(' '));
@@ -1021,7 +1023,7 @@ describe('the key check of what the status returns and prints', () => {
     const settingsDir = join(dir, `claude-${FRAGMENT}`);
     mkdirSync(settingsDir, { recursive: true });
     writeFileSync(join(settingsDir, 'settings.json'), JSON.stringify({ env: {} }));
-    stubJevEnv({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active', OMC_JEV_LOG_DIR: join(dir, `log-${FRAGMENT}`) });
+    stubJevEnv({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger:active', OMC_JEV_LOG_DIR: join(dir, `log-${FRAGMENT}`) });
     vi.stubEnv('CLAUDE_CONFIG_DIR', settingsDir);
     const printed: string[] = [];
     vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
@@ -1045,7 +1047,7 @@ describe('the key check of what the status returns and prints', () => {
   it('prints a path that holds no 8 characters of the key unchanged, in the text and in the JSON', async () => {
     mkdirSync(join(dir, 'claude'), { recursive: true });
     writeFileSync(join(dir, 'claude', 'settings.json'), JSON.stringify({ env: {} }));
-    stubJevEnv({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active' });
+    stubJevEnv({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger:active' });
     const printed: string[] = [];
     vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
       printed.push(args.map(String).join(' '));
@@ -1066,8 +1068,8 @@ describe('the key check of what the status returns and prints', () => {
   it('withholds a fragment split by a space, and shows a run of 7 characters, which the check does not hold', () => {
     const split = `${FRAGMENT.slice(0, 3)} ${FRAGMENT.slice(3)}`;
     const seven = KEY.slice(0, 7);
-    expect(collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent', OMC_JEV_LOG_DIR: join(dir, split) }), NOW).logDir).toBe(WITHHELD);
-    expect(collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent', OMC_JEV_LOG_DIR: join(dir, seven) }), NOW).logDir).toBe(join(dir, seven));
+    expect(collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger', OMC_JEV_LOG_DIR: join(dir, split) }), NOW).logDir).toBe(WITHHELD);
+    expect(collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger', OMC_JEV_LOG_DIR: join(dir, seven) }), NOW).logDir).toBe(join(dir, seven));
   });
 
   it('withholds a fragment that a log row, the breaker file and the registry hold, in the text and in the JSON', () => {
@@ -1075,7 +1077,7 @@ describe('the key check of what the status returns and prints', () => {
       `{"ts":"2026-12-07T09:00:00.000Z","point":"intent","mode":"shadow","model":"jev-${FRAGMENT}"}`,
       `{"ts":"2026-12-07T09:01:00.000Z","point":"intent","mode":"degraded","reason":"http-${FRAGMENT}"}`,
     ]);
-    const env = envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent', OMC_JEV_ENDPOINT: ENDPOINT, OMC_JEV_BREAKER: '1' });
+    const env = envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger', OMC_JEV_ENDPOINT: ENDPOINT, OMC_JEV_BREAKER: '1' });
     const settings = breakerSettings(env, ENDPOINT, KEY);
     expect(settings).toBeDefined();
     mkdirSync(settings!.dir, { recursive: true });
@@ -1095,7 +1097,7 @@ describe('the key check of what the status returns and prints', () => {
   });
 
   it('withholds a fragment in the error line it prints', async () => {
-    stubJevEnv({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active' });
+    stubJevEnv({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger:active' });
     vi.spyOn(console, 'log').mockImplementation(() => {
       throw new Error(`cannot print ${FRAGMENT}`);
     });
@@ -1128,7 +1130,7 @@ describe('the key check of joined lines, numbers, short keys and the env block',
   it('withholds the error line of the status when the key is only in the env block of settings.json', async () => {
     const fragment = KEY.slice(-8);
     mkdirSync(join(dir, 'claude'), { recursive: true });
-    writeFileSync(join(dir, 'claude', 'settings.json'), JSON.stringify({ env: { TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active' } }));
+    writeFileSync(join(dir, 'claude', 'settings.json'), JSON.stringify({ env: { TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger:active' } }));
     stubJevEnv({});
     vi.spyOn(console, 'log').mockImplementation(() => {
       throw new Error(`cannot print ${fragment}`);
@@ -1145,7 +1147,7 @@ describe('the key check of joined lines, numbers, short keys and the env block',
   it('withholds a fragment in the log directory when the key is only in the env block, in the text and in the JSON', async () => {
     const fragment = KEY.slice(-8);
     mkdirSync(join(dir, 'claude'), { recursive: true });
-    writeFileSync(join(dir, 'claude', 'settings.json'), JSON.stringify({ env: { TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active' } }));
+    writeFileSync(join(dir, 'claude', 'settings.json'), JSON.stringify({ env: { TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger:active' } }));
     stubJevEnv({ OMC_JEV_LOG_DIR: join(dir, `log-${fragment}`) });
     const printed: string[] = [];
     vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
@@ -1167,7 +1169,7 @@ describe('the key check of joined lines, numbers, short keys and the env block',
   it('withholds the last error line when its fields make up a fragment only when they are joined', () => {
     const key = 'tsk-6d5c4b3a-end';
     writeLog(['{"ts":"2026-12-07T09:01:00.000Z","point":"6d5c","mode":"degraded","reason":"4b3a"}']);
-    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: key, OMC_JEV: 'intent' }), NOW);
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: key, OMC_JEV: 'skill-trigger' }), NOW);
     expect(status.lastError).toEqual({ ts: '2026-12-07T09:01:00.000Z', point: '6d5c', detail: '4b3a' });
 
     const text = renderJevStatus(status, key);
@@ -1178,7 +1180,7 @@ describe('the key check of joined lines, numbers, short keys and the env block',
 
   it('withholds the requests line when its count and limit make up a fragment only when they are joined', () => {
     const key = 'tsk-7of12345-rest';
-    const env = envFor({ TYPESAFE_API_KEY: key, OMC_JEV: 'intent', OMC_JEV_ENDPOINT: ENDPOINT, OMC_JEV_MAX_RPM: '12345' });
+    const env = envFor({ TYPESAFE_API_KEY: key, OMC_JEV: 'skill-trigger', OMC_JEV_ENDPOINT: ENDPOINT, OMC_JEV_MAX_RPM: '12345' });
     const settings = breakerSettings(env, ENDPOINT, key);
     expect(settings).toBeDefined();
     mkdirSync(settings!.dir, { recursive: true });
@@ -1193,7 +1195,7 @@ describe('the key check of joined lines, numbers, short keys and the env block',
 
   it('withholds a limit whose digits make up a fragment of the key, in the JSON and in the text', () => {
     const key = 'tsk-99887766';
-    const env = envFor({ TYPESAFE_API_KEY: key, OMC_JEV: 'intent', OMC_JEV_ENDPOINT: ENDPOINT, OMC_JEV_MAX_RPM: '99887766' });
+    const env = envFor({ TYPESAFE_API_KEY: key, OMC_JEV: 'skill-trigger', OMC_JEV_ENDPOINT: ENDPOINT, OMC_JEV_MAX_RPM: '99887766' });
     const status = collectJevStatus(env, NOW);
     expect(status.requestsThisMinute).toEqual({ count: 0, limit: WITHHELD });
 
@@ -1228,13 +1230,13 @@ describe('the key check of joined lines, numbers, short keys and the env block',
   });
 
   it('keeps a state that a short key only contains in the status and in the text', () => {
-    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: 'act', OMC_JEV: 'intent:active' }), NOW);
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: 'act', OMC_JEV: 'skill-trigger:active' }), NOW);
     expect(status.state).toBe('active');
     expect(renderJevStatus(status, 'act')).toContain('Jev: active');
   });
 
   it('does not read the key as missing when a short key equals the word set', () => {
-    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: 'set', OMC_JEV: 'intent:active' }), NOW);
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: 'set', OMC_JEV: 'skill-trigger:active' }), NOW);
     expect(status.apiKey).toBe(WITHHELD);
     expect(JSON.stringify(status)).toContain(`"apiKey":"${WITHHELD}"`);
     expect(renderJevStatus(status, 'set')).toContain(`API key: ${WITHHELD}`);
@@ -1244,7 +1246,7 @@ describe('the key check of joined lines, numbers, short keys and the env block',
 
 describe('the label of a status line that the key equals or holds', () => {
   it('withholds the line whose label is a short key that the label holds as a word', () => {
-    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: 'API', OMC_JEV: 'intent:active' }), NOW);
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: 'API', OMC_JEV: 'skill-trigger:active' }), NOW);
     const lines = renderJevStatus(status, 'API').split('\n');
     expect(lines[0]).toBe('Jev: active');
     expect(lines[1]).toBe(WITHHELD);
@@ -1252,14 +1254,14 @@ describe('the label of a status line that the key equals or holds', () => {
   });
 
   it('withholds the model line when a short key equals its label', () => {
-    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: 'Model', OMC_JEV: 'intent:active' }), NOW);
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: 'Model', OMC_JEV: 'skill-trigger:active' }), NOW);
     const lines = renderJevStatus(status, 'Model').split('\n');
     expect(lines[3]).toBe(WITHHELD);
     expect(lines.join('\n')).not.toContain('Model:');
   });
 
   it('withholds the endpoint line when a key of 8 characters is the whole of its label', () => {
-    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: 'Endpoint', OMC_JEV: 'intent:active' }), NOW);
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: 'Endpoint', OMC_JEV: 'skill-trigger:active' }), NOW);
     const lines = renderJevStatus(status, 'Endpoint').split('\n');
     expect(lines[2]).toBe(WITHHELD);
     expect(lines.join('\n')).not.toContain('Endpoint:');
@@ -1275,7 +1277,7 @@ describe('the label of a status line that the key equals or holds', () => {
   });
 
   it('withholds the error line when the key equals a word of its prefix', async () => {
-    stubJevEnv({ TYPESAFE_API_KEY: 'status', OMC_JEV: 'intent:active' });
+    stubJevEnv({ TYPESAFE_API_KEY: 'status', OMC_JEV: 'skill-trigger:active' });
     vi.spyOn(console, 'log').mockImplementation(() => {
       throw new Error('cannot print the log');
     });
@@ -1312,7 +1314,7 @@ function stringsOf(value: unknown): string[] {
 describe('a short key split by white space in the printed status', () => {
   it('withholds the API key line and the log directory line that hold the key as two words, in the text and in the JSON', () => {
     const key = 'API key';
-    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: key, OMC_JEV: 'intent:active', OMC_JEV_LOG_DIR: join(dir, 'API key', 'log') }), NOW);
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: key, OMC_JEV: 'skill-trigger:active', OMC_JEV_LOG_DIR: join(dir, 'API key', 'log') }), NOW);
     const text = renderJevStatus(status, key);
     const lines = text.split('\n');
     expect(lines[1]).toBe(WITHHELD);
@@ -1323,7 +1325,7 @@ describe('a short key split by white space in the printed status', () => {
 
   it('withholds the last served model when its name holds the key as two words, in the printed line', () => {
     writeLog(['{"ts":"2026-12-07T09:00:00.000Z","point":"intent","mode":"shadow","model":"jev   API  key-2026"}']);
-    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: 'API key', OMC_JEV: 'intent' }), NOW);
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: 'API key', OMC_JEV: 'skill-trigger' }), NOW);
     expect(status.model.lastServed).toEqual({ ts: '2026-12-07T09:00:00.000Z', model: WITHHELD });
     expect(renderJevStatus(status, 'API key')).toContain(`last served: ${WITHHELD} at 2026-12-07T09:00:00.000Z`);
   });
@@ -1332,7 +1334,7 @@ describe('a short key split by white space in the printed status', () => {
 describe('a key equal to a word the status prints', () => {
   const statusFor = (key: string) =>
     collectJevStatus(
-      envFor({ TYPESAFE_API_KEY: key, OMC_JEV: 'intent:active', OMC_JEV_ENDPOINT: ENDPOINT, OMC_JEV_BREAKER: '1', OMC_JEV_MAX_RPM: '60' }),
+      envFor({ TYPESAFE_API_KEY: key, OMC_JEV: 'skill-trigger:active', OMC_JEV_ENDPOINT: ENDPOINT, OMC_JEV_BREAKER: '1', OMC_JEV_MAX_RPM: '60' }),
       NOW,
     );
 
@@ -1373,7 +1375,7 @@ describe('a key equal to a word the status prints', () => {
 
 describe('a key equal to a JSON property name of the status', () => {
   it.each(['points', 'endpoint', 'lastServed'])('prints the literal null with exit code 0 and no message when the key is the property name %s', async (key) => {
-    stubJevEnv({ TYPESAFE_API_KEY: key, OMC_JEV: 'intent:active' });
+    stubJevEnv({ TYPESAFE_API_KEY: key, OMC_JEV: 'skill-trigger:active' });
     const printed: string[] = [];
     vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
       printed.push(args.map(String).join(' '));
@@ -1390,7 +1392,7 @@ describe('a key equal to a JSON property name of the status', () => {
   });
 
   it('prints the object as before when the key equals no property name', async () => {
-    stubJevEnv({ TYPESAFE_API_KEY: 'unrelated-key-0987', OMC_JEV: 'intent:active' });
+    stubJevEnv({ TYPESAFE_API_KEY: 'unrelated-key-0987', OMC_JEV: 'skill-trigger:active' });
     const printed: string[] = [];
     vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
       printed.push(args.map(String).join(' '));

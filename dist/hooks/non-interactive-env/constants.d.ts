@@ -1,8 +1,11 @@
+/** @deprecated no replacement; removal in the next major */
 export declare const HOOK_NAME = "non-interactive-env";
+/** @deprecated no replacement; removal in the next major */
 export declare const NON_INTERACTIVE_ENV: Record<string, string>;
 /**
  * Shell command guidance for non-interactive environments.
  * These patterns should be followed to avoid hanging on user input.
+ * @deprecated no replacement; removal in the next major
  */
 export declare const SHELL_COMMAND_PATTERNS: {
     readonly npm: {
@@ -32,4 +35,3 @@ export declare const SHELL_COMMAND_PATTERNS: {
         readonly expectAlternative: "Use environment variables or config files instead of expect";
     };
 };
-//# sourceMappingURL=constants.d.ts.map

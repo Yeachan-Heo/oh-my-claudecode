@@ -50,4 +50,3 @@ export declare function getConfigValue<K extends keyof LearnerConfig>(key: K): L
  * Update a specific config value.
  */
 export declare function setConfigValue<K extends keyof LearnerConfig>(key: K, value: LearnerConfig[K]): boolean;
-//# sourceMappingURL=config.d.ts.map

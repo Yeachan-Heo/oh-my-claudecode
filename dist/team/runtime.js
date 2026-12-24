@@ -25,6 +25,7 @@ async function readTask(root, taskId) {
 }
 /**
  * Reject unsupported legacy startup before any effects.
+ * @deprecated Use `omc team --task "task description"` to start a team. Removal in the next major.
  */
 export async function startTeam(_config) {
     // The legacy runtime cannot publish the immutable instance/launch receipts
@@ -35,6 +36,7 @@ export async function startTeam(_config) {
 }
 /**
  * Monitor team: poll worker health, detect stalls, return snapshot.
+ * @deprecated Use `omc team status <team-name>` to monitor a team. Removal in the next major.
  */
 export async function monitorTeam(teamName, cwd, workerPaneIds) {
     validateTeamName(teamName);
@@ -121,6 +123,7 @@ export async function monitorTeam(teamName, cwd, workerPaneIds) {
  * supplies an instance identity backed by the durable reservation protocol.
  * Omitting the identity preserves state rather than falling back to names or
  * pane IDs.
+ * @deprecated Use `omc team shutdown <team-name>` to stop a team. Removal in the next major.
  */
 export async function shutdownTeam(teamName, sessionName, cwd, timeoutMs = 30_000, workerPaneIds, leaderPaneId, ownsWindow, instanceId) {
     // V1 has no immutable launch receipts or instance reservation, so it cannot
@@ -146,6 +149,7 @@ export async function shutdownTeam(teamName, sessionName, cwd, timeoutMs = 30_00
  * Resume an existing team from persisted state.
  * Reconstructs activeWorkers by scanning task files for in_progress tasks
  * for read-only status consumers. No legacy mutation loop is resumed.
+ * @deprecated For read-only status, use `omc team status <team-name>`. Removal in the next major.
  */
 export async function resumeTeam(teamName, cwd) {
     const root = stateRoot(cwd, teamName);
@@ -259,4 +263,3 @@ export async function resumeTeam(teamName, cwd) {
         ownsWindow: Boolean(configData.tmuxOwnsWindow),
     };
 }
-//# sourceMappingURL=runtime.js.map

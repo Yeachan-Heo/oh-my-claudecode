@@ -9,6 +9,7 @@ import { readFileSync, existsSync } from "fs";
 import { join } from "path";
 import { getClaudeConfigDir } from "../utils/config-dir.js";
 import type {
+  FeishuNotificationConfig,
   NotificationConfig,
   NotificationEvent,
   NotificationPlatform,
@@ -170,6 +171,23 @@ export function parseMentionAllowedMentions(
 }
 
 /**
+ * Parse Feishu / Lark open IDs (ou_...) from a comma-separated environment variable.
+ * Returns an empty array when nothing valid is listed; an empty list rejects every sender.
+ */
+function parseFeishuOpenIds(envValue: string | undefined): string[] {
+  if (!envValue) return [];
+  return envValue
+    .split(",")
+    .map((id) => id.trim())
+    .filter((id) => /^ou_[A-Za-z0-9]+$/.test(id));
+}
+
+/** Feishu domain from OMC_FEISHU_DOMAIN: "lark" selects open.larksuite.com, anything else open.feishu.cn. */
+function parseFeishuDomain(envValue: string | undefined): "feishu" | "lark" {
+  return envValue?.trim() === "lark" ? "lark" : "feishu";
+}
+
+/**
  * Build notification config from environment variables.
  * This enables zero-config notification setup - just set env vars in .zshrc.
  */
@@ -245,6 +263,22 @@ export function buildConfigFromEnv(): NotificationConfig | null {
     hasAnyPlatform = true;
   }
 
+  // Feishu / Lark (app credentials + group chat). The switch is OMC_FEISHU=1, checked by isPlatformActivated.
+  const feishuAppId = process.env.OMC_FEISHU_APP_ID;
+  const feishuAppSecret = process.env.OMC_FEISHU_APP_SECRET;
+  const feishuChatId = process.env.OMC_FEISHU_CHAT_ID;
+  if (process.env.OMC_FEISHU === "1" && feishuAppId && feishuAppSecret && feishuChatId) {
+    config.feishu = {
+      enabled: true,
+      appId: feishuAppId,
+      appSecret: feishuAppSecret,
+      chatId: feishuChatId,
+      domain: parseFeishuDomain(process.env.OMC_FEISHU_DOMAIN),
+      authorizedOpenIds: parseFeishuOpenIds(process.env.OMC_FEISHU_AUTHORIZED_OPEN_IDS),
+    };
+    hasAnyPlatform = true;
+  }
+
   if (!hasAnyPlatform) return null;
 
   config.enabled = true;
@@ -258,7 +292,7 @@ export function buildConfigFromEnv(): NotificationConfig | null {
  */
 function mergeEnvIntoFileConfig(
   fileConfig: NotificationConfig,
-  envConfig: NotificationConfig,
+  envConfig: Partial<NotificationConfig>,
 ): NotificationConfig {
   const merged = { ...fileConfig };
 
@@ -328,6 +362,11 @@ function mergeEnvIntoFileConfig(
     };
   }
 
+  // Feishu: env supplies the whole block when the file has none
+  if (!merged.feishu && envConfig.feishu) {
+    merged.feishu = envConfig.feishu;
+  }
+
   // Merge slack-bot
   if (!merged["slack-bot"] && envConfig["slack-bot"]) {
     merged["slack-bot"] = envConfig["slack-bot"];
@@ -374,7 +413,18 @@ function applyHookAndEnvMerge(config: NotificationConfig): NotificationConfig {
 function applyEnvMerge(config: NotificationConfig): NotificationConfig {
   // Deep-merge: env platforms fill missing blocks in file config
   const envConfig = buildConfigFromEnv();
-  let merged = envConfig ? mergeEnvIntoFileConfig(config, envConfig) : config;
+  let merged = config;
+  if (envConfig) {
+    merged = mergeEnvIntoFileConfig(config, envConfig);
+  } else {
+    // Without env platforms, file Discord mentions are still validated; Slack mentions keep their previous handling.
+    if (merged["discord-bot"]) {
+      merged = { ...merged, "discord-bot": { ...merged["discord-bot"], mention: validateMention(merged["discord-bot"].mention) } };
+    }
+    if (merged.discord) {
+      merged = { ...merged, discord: { ...merged.discord, mention: validateMention(merged.discord.mention) } };
+    }
+  }
 
   // Apply env mention to any Discord config that still lacks one.
   // This must run after mergeEnvIntoFileConfig so that file-only discord
@@ -419,7 +469,16 @@ const SESSION_EVENTS: ReadonlySet<NotificationEvent> = new Set([
   // Approval requests gate a blocked pipeline; like ask-user-question they
   // must never be silently dropped by a coarse verbosity setting.
   "approval-request",
+  // An escalation is raised on purpose (omc escalate) and must reach the user at any verbosity.
+  "escalation",
+  // An open question waits for a person's answer; like approval requests it is never dropped by verbosity.
+  "human-ask",
+  // A scheduled script's output is the reason the job exists; never dropped by verbosity.
+  "cron-output",
 ]);
+
+/** Compaction events: switched on by isCompactionEventSwitchedOn, never by a verbosity level */
+const COMPACTION_EVENTS: ReadonlySet<NotificationEvent> = new Set(["compact-start"]);
 
 /**
  * Get the effective verbosity level.
@@ -465,12 +524,14 @@ export function getTmuxTailLines(config: NotificationConfig): number {
  * - minimal: session-start, session-end, session-idle
  * - session: same as minimal (tmux tail handled separately)
  * - agent:   session events + agent-call
- * - verbose: all events
+ * - verbose: all events except compaction events
+ * - compaction events at every level: only when isCompactionEventSwitchedOn is true
  */
 export function isEventAllowedByVerbosity(
   verbosity: VerbosityLevel,
   event: NotificationEvent,
 ): boolean {
+  if (COMPACTION_EVENTS.has(event)) return false;
   switch (verbosity) {
     case "verbose":
       return true;
@@ -482,6 +543,19 @@ export function isEventAllowedByVerbosity(
     default:
       return SESSION_EVENTS.has(event);
   }
+}
+
+/**
+ * Whether a compaction notice is switched on: OMC_NOTIFY_COMPACTION=1, or events.<event>.enabled in the
+ * notification config. Off by default. Hooks call this before they spawn the notification child, so with
+ * the switch off nothing is spawned.
+ */
+export function isCompactionEventSwitchedOn(
+  config: NotificationConfig | null,
+  event: NotificationEvent,
+): boolean {
+  if (!COMPACTION_EVENTS.has(event) || !config?.enabled) return false;
+  return process.env.OMC_NOTIFY_COMPACTION === "1" || config.events?.[event]?.enabled === true;
 }
 
 /**
@@ -552,6 +626,14 @@ export function getNotificationConfig(profileName?: string): NotificationConfig 
 }
 
 /**
+ * The raw `escalation` section of .omc-config.json (same file as `notifications`), or undefined when absent.
+ * Validation and defaults live in escalation.ts (getEscalationSettings).
+ */
+export function getEscalationSection(): unknown {
+  return readRawConfig()?.escalation;
+}
+
+/**
  * Check if a platform is activated for this session.
  * Each platform requires its corresponding CLI flag:
  *   --telegram  -> OMC_TELEGRAM=1
@@ -565,6 +647,7 @@ function isPlatformActivated(platform: NotificationPlatform): boolean {
     return process.env.OMC_DISCORD === "1";
   if (platform === "slack" || platform === "slack-bot")
     return process.env.OMC_SLACK === "1";
+  if (platform === "feishu") return process.env.OMC_FEISHU === "1";
   if (platform === "webhook") return process.env.OMC_WEBHOOK === "1";
   return false;
 }
@@ -583,39 +666,9 @@ export function isEventEnabled(
   // If event is explicitly disabled
   if (eventConfig && eventConfig.enabled === false) return false;
 
-  // If event has no specific config, check if any top-level platform is enabled
-  if (!eventConfig) {
-    return !!(
-      (isPlatformActivated("discord") && config.discord?.enabled) ||
-      (isPlatformActivated("discord-bot") && config["discord-bot"]?.enabled) ||
-      (isPlatformActivated("telegram") && config.telegram?.enabled) ||
-      (isPlatformActivated("slack") && config.slack?.enabled) ||
-      (isPlatformActivated("slack-bot") && config["slack-bot"]?.enabled) ||
-      (isPlatformActivated("webhook") && config.webhook?.enabled)
-    );
-  }
-
-  // Check event-specific platform overrides
-  if (
-    (isPlatformActivated("discord") && eventConfig.discord?.enabled) ||
-    (isPlatformActivated("discord-bot") && eventConfig["discord-bot"]?.enabled) ||
-    (isPlatformActivated("telegram") && eventConfig.telegram?.enabled) ||
-    (isPlatformActivated("slack") && eventConfig.slack?.enabled) ||
-    (isPlatformActivated("slack-bot") && eventConfig["slack-bot"]?.enabled) ||
-    (isPlatformActivated("webhook") && eventConfig.webhook?.enabled)
-  ) {
-    return true;
-  }
-
-  // Fall back to top-level platforms
-  return !!(
-    (isPlatformActivated("discord") && config.discord?.enabled) ||
-    (isPlatformActivated("discord-bot") && config["discord-bot"]?.enabled) ||
-    (isPlatformActivated("telegram") && config.telegram?.enabled) ||
-    (isPlatformActivated("slack") && config.slack?.enabled) ||
-    (isPlatformActivated("slack-bot") && config["slack-bot"]?.enabled) ||
-    (isPlatformActivated("webhook") && config.webhook?.enabled)
-  );
+  // Same platform resolution as getEnabledPlatforms, so an event-level
+  // `enabled: false` on a platform overrides the top-level default.
+  return getEnabledPlatforms(config, event).length > 0;
 }
 
 /**
@@ -666,6 +719,7 @@ export function getEnabledPlatforms(
   checkPlatform("telegram");
   checkPlatform("slack");
   checkPlatform("slack-bot");
+  checkPlatform("feishu");
   checkPlatform("webhook");
 
   return platforms;
@@ -693,7 +747,7 @@ const REPLY_PLATFORM_EVENTS: (NotificationEvent | "session-stop")[] = [
  */
 function getEnabledReplyPlatformConfig<T extends { enabled: boolean }>(
   config: NotificationConfig,
-  platform: "discord-bot" | "telegram" | "slack-bot",
+  platform: "discord-bot" | "telegram" | "slack-bot" | "feishu",
 ): T | undefined {
   const topLevel = config[platform] as T | undefined;
   if (topLevel?.enabled) {
@@ -733,6 +787,11 @@ export function getReplyListenerPlatformConfig(
   slackAppToken?: string;
   slackBotToken?: string;
   slackChannelId?: string;
+  feishuAppId?: string;
+  feishuAppSecret?: string;
+  feishuChatId?: string;
+  feishuDomain?: "feishu" | "lark";
+  authorizedFeishuOpenIds?: string[];
 } {
   if (!config) return {};
 
@@ -752,21 +811,43 @@ export function getReplyListenerPlatformConfig(
       "slack-bot",
     );
 
+  // Feishu is replied to only with OMC_FEISHU=1 (the same switch as sending)
+  const feishuConfig = isPlatformActivated("feishu")
+    ? getEnabledReplyPlatformConfig<FeishuNotificationConfig>(config, "feishu")
+    : undefined;
+
   return {
-    telegramBotToken: telegramConfig?.botToken || config.telegram?.botToken,
-    telegramChatId: telegramConfig?.chatId || config.telegram?.chatId,
-    discordBotToken:
-      discordBotConfig?.botToken || config["discord-bot"]?.botToken,
-    discordChannelId:
-      discordBotConfig?.channelId || config["discord-bot"]?.channelId,
-    discordMention:
-      discordBotConfig?.mention || config["discord-bot"]?.mention,
-    slackAppToken:
-      slackBotConfig?.appToken || config["slack-bot"]?.appToken,
-    slackBotToken:
-      slackBotConfig?.botToken || config["slack-bot"]?.botToken,
-    slackChannelId:
-      slackBotConfig?.channelId || config["slack-bot"]?.channelId,
+    feishuAppId: feishuConfig?.appId,
+    feishuAppSecret: feishuConfig?.appSecret,
+    feishuChatId: feishuConfig?.chatId,
+    feishuDomain: feishuConfig?.domain,
+    authorizedFeishuOpenIds: feishuConfig?.authorizedOpenIds,
+    // Top-level fallbacks apply only when a platform resolved to an enabled config;
+    // a disabled platform must not hand out its credentials.
+    telegramBotToken: telegramConfig
+      ? telegramConfig.botToken || config.telegram?.botToken
+      : undefined,
+    telegramChatId: telegramConfig
+      ? telegramConfig.chatId || config.telegram?.chatId
+      : undefined,
+    discordBotToken: discordBotConfig
+      ? discordBotConfig.botToken || config["discord-bot"]?.botToken
+      : undefined,
+    discordChannelId: discordBotConfig
+      ? discordBotConfig.channelId || config["discord-bot"]?.channelId
+      : undefined,
+    discordMention: discordBotConfig
+      ? discordBotConfig.mention || config["discord-bot"]?.mention
+      : undefined,
+    slackAppToken: slackBotConfig
+      ? slackBotConfig.appToken || config["slack-bot"]?.appToken
+      : undefined,
+    slackBotToken: slackBotConfig
+      ? slackBotConfig.botToken || config["slack-bot"]?.botToken
+      : undefined,
+    slackChannelId: slackBotConfig
+      ? slackBotConfig.channelId || config["slack-bot"]?.channelId
+      : undefined,
   };
 }
 
@@ -884,13 +965,20 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
     notifConfig,
     "slack-bot",
   );
-  if (!hasDiscordBot && !hasTelegram && !hasSlackBot) return null;
+  const hasFeishu =
+    isPlatformActivated("feishu") &&
+    !!getEnabledReplyPlatformConfig<FeishuNotificationConfig>(notifConfig, "feishu");
+  if (!hasDiscordBot && !hasTelegram && !hasSlackBot && !hasFeishu) return null;
 
   // Read reply-specific config
   const raw = readRawConfig();
   const replyRaw = (raw?.notifications as any)?.reply;
 
-  const enabled = process.env.OMC_REPLY_ENABLED === "true" || replyRaw?.enabled === true;
+  // An explicit OMC_REPLY_ENABLED=false wins over the file; an unset variable falls back to the file.
+  const enabled =
+    process.env.OMC_REPLY_ENABLED === "false"
+      ? false
+      : process.env.OMC_REPLY_ENABLED === "true" || replyRaw?.enabled === true;
   if (!enabled) return null;
 
   const authorizedDiscordUserIds = parseDiscordUserIds(
@@ -922,7 +1010,12 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
       parsePositiveInt(process.env.OMC_REPLY_RATE_LIMIT) ??
       parsePositiveInt(replyRaw?.rateLimitPerMinute) ??
       10,
-    includePrefix: process.env.OMC_REPLY_INCLUDE_PREFIX !== "false" && (replyRaw?.includePrefix !== false),
+    includePrefix:
+      process.env.OMC_REPLY_INCLUDE_PREFIX === "true"
+        ? true
+        : process.env.OMC_REPLY_INCLUDE_PREFIX === "false"
+          ? false
+          : replyRaw?.includePrefix !== false,
     authorizedDiscordUserIds,
     authorizedSlackUserIds,
   };

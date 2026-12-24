@@ -1,17 +1,9 @@
 /**
  * Shared Constants Registry
  *
- * Canonical string constants for modes, tool categories, and hook events.
+ * Canonical string constants for tool categories and hook events.
  * Eliminates scattered string literals across the codebase.
  */
-// Mode names
-export const MODES = {
-    AUTOPILOT: 'autopilot',
-    RALPH: 'ralph',
-    ULTRAWORK: 'ultrawork',
-    TEAM: 'team',
-    RALPLAN: 'ralplan',
-};
 // Tool categories
 export const TOOL_CATEGORIES = {
     LSP: 'lsp',
@@ -23,12 +15,27 @@ export const TOOL_CATEGORIES = {
     TRACE: 'trace',
     SKILLS: 'skills',
     INTEROP: 'interop',
-    CODEX: 'codex',
-    GEMINI: 'gemini',
-    ANTIGRAVITY: 'antigravity',
     SHARED_MEMORY: 'shared-memory',
     DEEPINIT: 'deepinit',
     WIKI: 'wiki',
+    TASK_LIST: 'task-list',
+    AGENT_RESULT: 'agent-result',
+    REPO_MAP: 'repo-map',
+    SQLITE: 'sqlite',
+    MERMAID: 'mermaid',
+    ARCHIVE: 'archive',
+    CONFLICT: 'conflict',
+    GITHUB: 'github',
+    TELEGRAM: 'telegram',
+    CODEGRAPH: 'codegraph',
+    HINDSIGHT: 'hindsight',
+    RESEARCH: 'research',
+    SSH: 'ssh',
+    IMAGE: 'image',
+    AGENT: 'agent',
+    ACP: 'acp',
+    BINARY: 'binary',
+    ARTIFACT: 'artifact',
 };
 // Hook event names
 export const HOOK_EVENTS = {
@@ -40,4 +47,3 @@ export const HOOK_EVENTS = {
     USER_PROMPT_SUBMIT: 'UserPromptSubmit',
     PRE_COMPACT: 'PreCompact',
 };
-//# sourceMappingURL=names.js.map

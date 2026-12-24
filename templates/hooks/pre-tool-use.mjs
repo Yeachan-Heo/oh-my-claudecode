@@ -13,6 +13,7 @@ import { execFileSync } from 'child_process';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { homedir, tmpdir } from 'os';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
+import { renewCacheOccupancy } from './lib/cache-occupancy.mjs';
 import { isSkillVisibleToUser } from './lib/skill-entitlements.mjs';
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
 
@@ -24,6 +25,17 @@ const __dirname = dirname(__filename);
 // Dynamic import for the shared stdin module
 const { readStdin } = await import(pathToFileURL(path.join(__dirname, 'lib', 'stdin.mjs')).href);
 const { resolveOmcStateRoot } = await import(pathToFileURL(path.join(__dirname, 'lib', 'state-root.mjs')).href);
+let sessionGuardLib = null;
+let sessionGuardUnavailable = false;
+if (process.env.OMC_SESSION_GUARD === '1') {
+  try {
+    sessionGuardLib = await import(pathToFileURL(path.join(__dirname, 'lib', 'session-guard.mjs')).href);
+  } catch {
+    sessionGuardUnavailable = true;
+  }
+}
+const { evaluateEffectGuard } = await import(pathToFileURL(path.join(__dirname, 'lib', 'effect-guard.mjs')).href);
+const { skillCuratorLockDeny } = await import(pathToFileURL(path.join(__dirname, 'lib', 'skill-curator-lock.mjs')).href);
 
 // ---------------------------------------------------------------------------
 // Skill Active State (issue #1033)
@@ -47,7 +59,7 @@ const PROTECTION_CONFIGS = {
 
 const SKILL_PROTECTION = {
   // Already have mode state → no protection needed
-  'omc-teams': 'none', cancel: 'none',
+  cancel: 'none',
   // Instant / read-only → no protection needed
   trace: 'none', hud: 'none', 'omc-doctor': 'none', 'omc-help': 'none',
   'learn-about-omc': 'none', note: 'none',
@@ -57,14 +69,19 @@ const SKILL_PROTECTION = {
   // Medium protection (5 reinforcements)
   'code-review': 'medium', 'security-review': 'medium', plan: 'medium',
   ralplan: 'medium', review: 'medium', 'external-context': 'medium',
-  sciomc: 'medium', skillify: 'medium', learner: 'medium', 'omc-setup': 'medium',
-  'mcp-setup': 'medium', 'project-session-manager': 'medium',
-  'writer-memory': 'medium', 'ralph-init': 'medium',
+  skillify: 'medium', 'omc-setup': 'medium',
+  'project-session-manager': 'medium',
+  'ralph-init': 'medium',
   // Heavy protection (10 reinforcements)
   deepinit: 'heavy',
 };
 
-const RETIRED_SKILL_NAMES = new Set(['ultrawork', 'ccg']);
+// Retired names keep no protection. The eleven that ship as pointer stubs are listed here too: a stub keeps no state,
+// so a leftover record for one must never make the Stop hook block. Keep this list identical to src/hooks/skill-state.
+const RETIRED_SKILL_NAMES = new Set([
+  'ultrawork', 'ultraqa', 'ccg', 'deep-dive', 'sciomc', 'learner', 'mcp-setup', 'merge-readiness',
+  'omc-reference', 'omc-teams', 'writer-memory',
+]);
 
 function getSkillProtection(skillName) {
   const normalized = (skillName || '').toLowerCase().replace(/^oh-my-claudecode:/, '');
@@ -1700,6 +1717,11 @@ function emitPreToolUseOutput(output, input, space = 0) {
 }
 
 async function main() {
+  // Renew this session's cache-occupancy record while its owner runs, so a foreign reader does not expire an occupied root after 30 days.
+  try {
+    if (process.env.CLAUDE_PLUGIN_ROOT) renewCacheOccupancy(process.env.CLAUDE_PLUGIN_ROOT, getClaudeConfigDir());
+  } catch { /* occupancy renewal is best-effort */ }
+
   const input = await readStdin();
 
   let data;
@@ -1714,6 +1736,37 @@ async function main() {
   const toolName = data.tool_name || data.toolName || '';
   const worker = teamWorkerIdentity();
   const directory = data.cwd || data.directory || data.tool_input?.cwd || data.toolInput?.cwd || data.tool_input?.directory || data.toolInput?.directory || process.cwd();
+  const sessionId = data.session_id || data.sessionId || data.sessionid || '';
+  if (sessionGuardUnavailable) {
+    emitPreToolUseOutput({
+      continue: true,
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'ask',
+        permissionDecisionReason: '[GUARD] Session guard helpers are missing (hooks/lib/session-guard.mjs). Reinstall oh-my-claudecode or unset OMC_SESSION_GUARD; the guard cannot decide this call until then.',
+      },
+    }, data);
+    return;
+  }
+  const sessionGuard = sessionGuardLib && sessionId
+    ? await sessionGuardLib.readGuardState(sessionGuardLib.guardOmcRoot(), sessionId)
+    : null;
+
+  if (sessionGuard?.freeze) {
+    const frozen = sessionGuardLib.freezeVerdict(toolName, data.tool_input || data.toolInput || {}, directory, sessionGuard);
+    if (frozen) {
+      const reason = `[GUARD] Writes are frozen to "${frozen.frozen}", so "${frozen.path.slice(0, 300)}" is refused. Run the guard skill with unfreeze to lift the freeze.`;
+      emitPreToolUseOutput({
+        continue: true,
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason: reason,
+        },
+      }, data);
+      return;
+    }
+  }
 
   if (worker) {
     if (toolName === 'Task' || toolName === 'task') {
@@ -1735,6 +1788,35 @@ async function main() {
     }
   }
 
+  // The effect acceptance guard runs before every tool: a covered call must go through effect_commit, never directly.
+  const omcRoot = await resolveOmcStateRoot(directory);
+  const effectGuard = evaluateEffectGuard(toolName, data.tool_input || data.toolInput || {}, omcRoot, directory);
+  if (effectGuard) {
+    emitPreToolUseOutput({
+      continue: true,
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: effectGuard.reason,
+      },
+    }, data);
+    return;
+  }
+
+  // Skill curator lock (OMC_SKILL_CURATOR=1): a learned skill the user locked is changed only by the user.
+  const curatorLockReason = skillCuratorLockDeny(toolName, data.toolInput || data.tool_input || {}, directory);
+  if (curatorLockReason) {
+    emitPreToolUseOutput({
+      continue: true,
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: curatorLockReason,
+      },
+    }, data);
+    return;
+  }
+
   // Handle Bash tool separately - check for file modification patterns
   if (toolName === 'Bash' || toolName === 'bash') {
     const toolInput = data.tool_input || data.toolInput || {};
@@ -1746,6 +1828,20 @@ async function main() {
           continue: false,
           reason: 'team-worker-bash-blocked',
           message: `${violation}\nCommand blocked: ${command}`
+        }, data);
+        return;
+      }
+    }
+    if (sessionGuard?.careful) {
+      const label = sessionGuardLib.carefulLabel(command);
+      if (label) {
+        emitPreToolUseOutput({
+          continue: true,
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: 'ask',
+            permissionDecisionReason: `[GUARD] ${label}: confirm to run it, or lift the careful mode with the guard skill.`,
+          },
         }, data);
         return;
       }
@@ -1780,7 +1876,6 @@ async function main() {
   // Writes skill-active-state.json so the persistent-mode Stop hook can
   // prevent premature session termination while a skill is executing.
   if (toolName === 'Skill' || toolName === 'skill') {
-    const sessionId = data.sessionId || data.session_id || data.sessionid || '';
     const toolInput = data.tool_input || data.toolInput || {};
     const skillName = getInvokedSkillName(toolInput);
     if (skillName) {

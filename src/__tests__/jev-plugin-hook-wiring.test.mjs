@@ -141,18 +141,18 @@ afterEach(() => {
 });
 
 describe('plugin hook script Jev wiring (#4120)', () => {
-  it('records intent from the UserPromptSubmit script', () => {
+  it('writes no intent row from the UserPromptSubmit script: the point is retired (#5039)', () => {
     const context = makeContext();
     runHook(context, 'keyword-detector.mjs', {
       cwd: context.cwd,
       prompt: '/oh-my-claudecode:intent Describe the problem and constraints.',
     }, 'intent');
 
-    expect(readPoint(context, 'intent')).toMatchObject({
-      point: 'intent',
-      state: { mode_name: 'intent' },
-      heuristic: true,
-    });
+    const logPath = join(context.logDir, 'shadow.jsonl');
+    const rows = existsSync(logPath)
+      ? readFileSync(logPath, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line))
+      : [];
+    expect(rows.filter((row) => row.point === 'intent')).toEqual([]);
   });
 
   it('records skill-trigger from the UserPromptSubmit script', () => {

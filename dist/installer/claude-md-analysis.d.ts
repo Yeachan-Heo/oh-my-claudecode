@@ -57,4 +57,3 @@ export declare function analyzeLegacyClaudeMd(content: string): LegacyGuideAnaly
 /** Remove source-coordinate ranges descending so every retained slice is byte-for-byte unchanged. */
 export declare function removeClaudeMdRanges(content: string, ranges: readonly ClaudeMdRange[]): string;
 export declare function getLegacyGuideManifestForVerification(): readonly LegacyGuideVariant[];
-//# sourceMappingURL=claude-md-analysis.d.ts.map

@@ -14,10 +14,12 @@ export declare function generatePartId(): string;
 export declare function getMessageDir(sessionID: string): string;
 /**
  * Read all messages for a session
+ * @deprecated no replacement; removal in the next major
  */
 export declare function readMessages(sessionID: string): StoredMessageMeta[];
 /**
  * Read all parts for a message
+ * @deprecated no replacement; removal in the next major
  */
 export declare function readParts(messageID: string): StoredPart[];
 /**
@@ -30,10 +32,12 @@ export declare function hasContent(part: StoredPart): boolean;
 export declare function messageHasContent(messageID: string): boolean;
 /**
  * Inject a text part into a message
+ * @deprecated no replacement; removal in the next major
  */
 export declare function injectTextPart(sessionID: string, messageID: string, text: string): boolean;
 /**
  * Find all messages with empty content
+ * @deprecated no replacement; removal in the next major
  */
 export declare function findEmptyMessages(sessionID: string): string[];
 /**
@@ -42,6 +46,7 @@ export declare function findEmptyMessages(sessionID: string): string[];
 export declare function findEmptyMessageByIndex(sessionID: string, targetIndex: number): string | null;
 /**
  * Find messages that have thinking blocks
+ * @deprecated no replacement; removal in the next major
  */
 export declare function findMessagesWithThinkingBlocks(sessionID: string): string[];
 /**
@@ -50,6 +55,7 @@ export declare function findMessagesWithThinkingBlocks(sessionID: string): strin
 export declare function findMessagesWithThinkingOnly(sessionID: string): string[];
 /**
  * Find messages with orphan thinking (thinking not first)
+ * @deprecated no replacement; removal in the next major
  */
 export declare function findMessagesWithOrphanThinking(sessionID: string): string[];
 /**
@@ -58,14 +64,17 @@ export declare function findMessagesWithOrphanThinking(sessionID: string): strin
  * Never copy prior assistant thinking into a later message: doing so can leak
  * stale task context into a newer turn and make the model appear to answer an
  * old request instead of the latest user input (issue #1386).
+ * @deprecated no replacement; removal in the next major
  */
 export declare function prependThinkingPart(sessionID: string, messageID: string): boolean;
 /**
  * Strip all thinking parts from a message
+ * @deprecated no replacement; removal in the next major
  */
 export declare function stripThinkingParts(messageID: string): boolean;
 /**
  * Replace empty text parts with placeholder text
+ * @deprecated no replacement; removal in the next major
  */
 export declare function replaceEmptyTextParts(messageID: string, replacementText?: string): boolean;
 /**
@@ -76,4 +85,3 @@ export declare function findMessagesWithEmptyTextParts(sessionID: string): strin
  * Find message by index that needs thinking block
  */
 export declare function findMessageByIndexNeedingThinking(sessionID: string, targetIndex: number): string | null;
-//# sourceMappingURL=storage.d.ts.map

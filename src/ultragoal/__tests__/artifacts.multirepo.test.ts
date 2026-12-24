@@ -24,7 +24,7 @@ function cleanQualityGate(): object {
   return {
     aiSlopCleaner: { status: 'passed', evidence: 'ai-slop-cleaner ran on changed files' },
     verification: { status: 'passed', commands: ['npm test'], evidence: 'tests passed after cleaner' },
-    codeReview: { recommendation: 'APPROVE', architectStatus: 'CLEAR', evidence: '$code-review approved with CLEAR architecture' },
+    codeReview: { recommendation: 'APPROVE', architectStatus: 'CLEAR', evidence: 'code-reviewer approved with CLEAR architecture' },
   };
 }
 

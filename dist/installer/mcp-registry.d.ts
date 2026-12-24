@@ -71,4 +71,3 @@ export declare function syncUnifiedMcpRegistryTargets(settings: Record<string, u
     result: UnifiedMcpRegistrySyncResult;
 };
 export declare function inspectUnifiedMcpRegistrySync(): UnifiedMcpRegistryStatus;
-//# sourceMappingURL=mcp-registry.d.ts.map

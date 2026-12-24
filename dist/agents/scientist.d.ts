@@ -12,4 +12,3 @@
 import type { AgentConfig, AgentPromptMetadata } from './types.js';
 export declare const SCIENTIST_PROMPT_METADATA: AgentPromptMetadata;
 export declare const scientistAgent: AgentConfig;
-//# sourceMappingURL=scientist.d.ts.map

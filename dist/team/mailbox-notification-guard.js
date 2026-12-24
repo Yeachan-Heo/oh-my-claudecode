@@ -427,4 +427,3 @@ export async function readCurrentMailboxNotificationGuard(input, cwd, dependenci
         : { kind: "unavailable" };
     return refuseExitedRecipient(evaluateMailboxNotificationGuard(input, { ...state, ownership }), config, cwd, readLiveness);
 }
-//# sourceMappingURL=mailbox-notification-guard.js.map

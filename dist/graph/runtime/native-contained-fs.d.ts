@@ -23,4 +23,3 @@ export interface NativeContainedFs {
 }
 /** Resolve from this installed module, including the bridge CJS import.meta polyfill. */
 export declare function getNativeContainedFs(): NativeContainedFs;
-//# sourceMappingURL=native-contained-fs.d.ts.map

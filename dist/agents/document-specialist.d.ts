@@ -9,4 +9,3 @@
 import type { AgentConfig, AgentPromptMetadata } from "./types.js";
 export declare const DOCUMENT_SPECIALIST_PROMPT_METADATA: AgentPromptMetadata;
 export declare const documentSpecialistAgent: AgentConfig;
-//# sourceMappingURL=document-specialist.d.ts.map

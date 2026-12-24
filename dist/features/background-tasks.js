@@ -7,7 +7,6 @@
  * In Claude Code, background execution is controlled via:
  * - Bash tool's `run_in_background` parameter
  * - Task tool's `run_in_background` parameter
- * - TaskOutput tool for retrieving results
  *
  * This module provides:
  * - Decision heuristics for when to use background execution
@@ -242,16 +241,12 @@ For long-running operations, use the \`run_in_background\` parameter to avoid bl
 
 2. **Continue with other work** while the task runs
 
-3. **Check results later:**
-   \`\`\`
-   TaskOutput(task_id: "<task_id_from_step_1>", block: false)
-   \`\`\`
+3. **Check the results** when the task finishes. If the completion notification lists an output file, read it for details.
 
 ### Concurrency Limits
 
 - Maximum **${maxBackgroundTasks}** concurrent background tasks
 - If at limit, wait for existing tasks to complete or run the new task blocking
-- Use \`TaskOutput\` to check if background tasks have finished
 
 ### Decision Checklist
 
@@ -262,4 +257,3 @@ Before running a command, ask:
 4. Am I at the background task limit? → Run blocking or wait
 `;
 }
-//# sourceMappingURL=background-tasks.js.map

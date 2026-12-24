@@ -2,7 +2,7 @@
  * Project Memory Hook
  * Main orchestrator for auto-detecting and injecting project context
  */
-export declare function registerProjectMemoryContext(sessionId: string, workingDirectory: string): Promise<boolean>;
+export declare function registerProjectMemoryContext(sessionId: string, workingDirectory: string, deadline?: number): Promise<boolean>;
 export declare function clearProjectMemorySession(sessionId: string): void;
 export declare function rescanProjectEnvironment(projectRoot: string): Promise<void>;
 export { loadProjectMemory, saveProjectMemory, withProjectMemoryLock, } from "./storage.js";
@@ -14,4 +14,3 @@ export { mapDirectoryStructure, updateDirectoryAccess, } from "./directory-mappe
 export { trackAccess, getTopHotPaths, decayHotPaths, } from "./hot-path-tracker.js";
 export { detectDirectivesFromMessage, addDirective, formatDirectivesForContext, } from "./directive-detector.js";
 export * from "./types.js";
-//# sourceMappingURL=index.d.ts.map

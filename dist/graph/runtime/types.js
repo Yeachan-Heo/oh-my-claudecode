@@ -38,5 +38,5 @@ export const EXIT_CODES = {
     FENCED_OUT: 19,
     CORRUPT_JOURNAL: 20,
     DESCRIPTOR_MISMATCH: 21,
+    SUSPENDED: 22,
 };
-//# sourceMappingURL=types.js.map

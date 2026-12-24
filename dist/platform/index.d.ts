@@ -18,4 +18,3 @@ export declare function isPathRoot(filepath: string): boolean;
  */
 export declare function isWSL(): boolean;
 export * from './process-utils.js';
-//# sourceMappingURL=index.d.ts.map

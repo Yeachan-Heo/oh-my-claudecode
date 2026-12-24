@@ -8,4 +8,3 @@ export declare function findNestedSubstitutions(clauses: readonly SubstitutionCl
     text: string;
     index: number;
 }>;
-//# sourceMappingURL=substitution-parser.d.ts.map

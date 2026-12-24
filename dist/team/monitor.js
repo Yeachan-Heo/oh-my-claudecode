@@ -12,14 +12,13 @@ import { existsSync } from 'fs';
 import { readFile, mkdir, rm, writeFile, rename } from 'fs/promises';
 import { randomUUID } from 'node:crypto';
 import { dirname } from 'path';
-import { performance } from 'perf_hooks';
 import { CANONICAL_TEAM_ROLES, KNOWN_AGENT_NAMES } from '../shared/types.js';
 import { WORKER_NAME_SAFE_PATTERN } from './contracts.js';
 import { TeamPaths, absPath, canonicalTeamCwd, canonicalTeamStatePath } from './state-paths.js';
 import { withProcessIdentityFileLock } from './process-identity-lock.js';
 import { normalizeTeamManifest, resolveMaxWorkers } from './governance.js';
 import { canonicalizeTeamConfigWorkers } from './worker-canonicalization.js';
-import { assertTeamInstanceUnderLock, createTeamInstanceBinding, disposeTeamInstanceUnderLock } from './team-instance.js';
+import { assertTeamInstanceUnderLock } from './team-instance.js';
 import { isValidLeaderSessionId, isValidTeamInstanceId, isValidTmuxServerIdentity } from './types.js';
 // ---------------------------------------------------------------------------
 // State I/O helpers (self-contained, no external deps beyond fs)
@@ -318,7 +317,7 @@ function hasMatchingActiveFenceRevisions(value) {
     return [value.active_recovery, value.active_scale_up, value.active_scale_down, value.shutdown_attempt, value.all_dead_recovery]
         .every(fence => fence === undefined || (isRecord(fence) && fence.state_revision === revision));
 }
-export function alignActiveFenceRevisions(config, revision) {
+function alignActiveFenceRevisions(config, revision) {
     return {
         ...config,
         ...(config.active_recovery ? { active_recovery: { ...config.active_recovery, state_revision: revision } } : {}),
@@ -354,7 +353,7 @@ function isPendingTeamInstanceConfig(value, binding) {
  * cannot be upgraded by a CAS writer because that would turn unknown
  * ownership into delete authority.
  */
-export function assertTeamInstanceConfigImmutable(current, proposed) {
+function assertTeamInstanceConfigImmutable(current, proposed) {
     const currentId = current.instance_id;
     const proposedId = proposed.instance_id;
     if (currentId === undefined && proposedId !== undefined)
@@ -715,42 +714,8 @@ export async function readWorkerStatus(teamName, workerName, cwd) {
     const data = await readJsonSafe(absPath(cwd, TeamPaths.workerStatus(teamName, workerName)));
     return data ?? { state: 'unknown', updated_at: '' };
 }
-export async function writeWorkerStatus(teamName, workerName, status, cwd) {
-    const launchAttemptId = process.env.OMC_WORKER_LAUNCH_ATTEMPT_ID;
-    const persisted = launchAttemptId && !status.launch_attempt_id
-        ? { ...status, launch_attempt_id: launchAttemptId }
-        : status;
-    await writeAtomic(absPath(cwd, TeamPaths.workerStatus(teamName, workerName)), JSON.stringify(persisted, null, 2));
-}
 export async function readWorkerHeartbeat(teamName, workerName, cwd) {
     return readJsonSafe(absPath(cwd, TeamPaths.heartbeat(teamName, workerName)));
-}
-// ---------------------------------------------------------------------------
-// Phase state persistence
-// ---------------------------------------------------------------------------
-export async function readTeamPhaseState(teamName, cwd) {
-    const p = absPath(cwd, TeamPaths.phaseState(teamName));
-    if (!existsSync(p))
-        return null;
-    try {
-        const raw = await readFile(p, 'utf-8');
-        const parsed = JSON.parse(raw);
-        if (!parsed || typeof parsed !== 'object')
-            return null;
-        return {
-            current_phase: parsed.current_phase ?? 'executing',
-            max_fix_attempts: typeof parsed.max_fix_attempts === 'number' ? parsed.max_fix_attempts : 3,
-            current_fix_attempt: typeof parsed.current_fix_attempt === 'number' ? parsed.current_fix_attempt : 0,
-            transitions: Array.isArray(parsed.transitions) ? parsed.transitions : [],
-            updated_at: typeof parsed.updated_at === 'string' ? parsed.updated_at : new Date().toISOString(),
-        };
-    }
-    catch {
-        return null;
-    }
-}
-export async function writeTeamPhaseState(teamName, phaseState, cwd) {
-    await writeAtomic(absPath(cwd, TeamPaths.phaseState(teamName)), JSON.stringify(phaseState, null, 2));
 }
 // ---------------------------------------------------------------------------
 // Shutdown request / ack I/O
@@ -779,92 +744,10 @@ export async function readShutdownAck(teamName, workerName, cwd, requestedAfter)
     return ack;
 }
 // ---------------------------------------------------------------------------
-// Worker identity I/O
-// ---------------------------------------------------------------------------
-export async function writeWorkerIdentity(teamName, workerName, workerInfo, cwd) {
-    await writeAtomic(absPath(cwd, TeamPaths.workerIdentity(teamName, workerName)), JSON.stringify(workerInfo, null, 2));
-}
-// ---------------------------------------------------------------------------
 // Worker inbox I/O
 // ---------------------------------------------------------------------------
 export async function writeWorkerInbox(teamName, workerName, content, cwd) {
     await writeAtomic(absPath(cwd, TeamPaths.inbox(teamName, workerName)), content);
-}
-// ---------------------------------------------------------------------------
-// Team summary (lightweight status for HUD/monitoring)
-// ---------------------------------------------------------------------------
-export async function getTeamSummary(teamName, cwd) {
-    const summaryStartMs = performance.now();
-    const config = await readTeamConfig(teamName, cwd);
-    if (!config)
-        return null;
-    const tasksStartMs = performance.now();
-    const { teamListTasks } = await import('./team-ops.js');
-    const tasks = await teamListTasks(teamName, cwd);
-    const tasksLoadedMs = performance.now() - tasksStartMs;
-    const counts = { total: tasks.length, pending: 0, blocked: 0, in_progress: 0, completed: 0, failed: 0 };
-    for (const t of tasks) {
-        if (t.status === 'pending')
-            counts.pending++;
-        else if (t.status === 'blocked')
-            counts.blocked++;
-        else if (t.status === 'in_progress')
-            counts.in_progress++;
-        else if (t.status === 'completed')
-            counts.completed++;
-        else if (t.status === 'failed')
-            counts.failed++;
-    }
-    const workerSummaries = [];
-    const nonReportingWorkers = [];
-    const workerPollStartMs = performance.now();
-    const workerSignals = await Promise.all(config.workers.map(async (worker) => {
-        const [hb, status] = await Promise.all([
-            readWorkerHeartbeat(teamName, worker.name, cwd),
-            readWorkerStatus(teamName, worker.name, cwd),
-        ]);
-        return { worker, hb, status };
-    }));
-    const workersPolledMs = performance.now() - workerPollStartMs;
-    for (const { worker, hb, status } of workerSignals) {
-        const alive = hb?.alive ?? false;
-        const lastTurnAt = hb?.last_turn_at ?? null;
-        const turnsWithoutProgress = 0; // Simplified; full delta tracking done in monitorTeam
-        if (alive && status.state === 'working' && (hb?.turn_count ?? 0) > 5) {
-            nonReportingWorkers.push(worker.name);
-        }
-        workerSummaries.push({
-            name: worker.name,
-            alive,
-            lastTurnAt,
-            turnsWithoutProgress,
-            working_dir: worker.working_dir,
-            worktree_repo_root: worker.worktree_repo_root,
-            worktree_path: worker.worktree_path,
-            worktree_branch: worker.worktree_branch,
-            worktree_detached: worker.worktree_detached,
-            worktree_created: worker.worktree_created,
-            team_state_root: worker.team_state_root,
-        });
-    }
-    const perf = {
-        total_ms: Number((performance.now() - summaryStartMs).toFixed(2)),
-        tasks_loaded_ms: Number(tasksLoadedMs.toFixed(2)),
-        workers_polled_ms: Number(workersPolledMs.toFixed(2)),
-        task_count: tasks.length,
-        worker_count: config.workers.length,
-    };
-    return {
-        teamName: config.name,
-        workerCount: config.worker_count,
-        team_state_root: config.team_state_root,
-        workspace_mode: config.workspace_mode,
-        worktree_mode: config.worktree_mode,
-        tasks: counts,
-        workers: workerSummaries,
-        nonReportingWorkers,
-        performance: perf,
-    };
 }
 // ---------------------------------------------------------------------------
 // Team config save
@@ -1015,75 +898,3 @@ export async function saveTeamConfig(config, cwd, expectedRevision) {
 export async function withScalingLock(teamName, cwd, fn, timeoutMs = 10_000) {
     return withProcessIdentityFileLock(absPath(cwd, TeamPaths.scalingLock(teamName)), fn, timeoutMs);
 }
-/**
- * Compare two consecutive monitor snapshots and derive events.
- * O(N) where N = max(task count, worker count).
- */
-export function diffSnapshots(prev, current) {
-    const events = [];
-    // Task status transitions
-    for (const [taskId, currentStatus] of Object.entries(current.taskStatusById)) {
-        const prevStatus = prev.taskStatusById[taskId];
-        if (!prevStatus || prevStatus === currentStatus)
-            continue;
-        if (currentStatus === 'completed' && !prev.completedEventTaskIds[taskId]) {
-            events.push({
-                type: 'task_completed',
-                worker: 'leader-fixed',
-                task_id: taskId,
-                reason: `status_transition:${prevStatus}->${currentStatus}`,
-            });
-        }
-        else if (currentStatus === 'failed') {
-            events.push({
-                type: 'task_failed',
-                worker: 'leader-fixed',
-                task_id: taskId,
-                reason: `status_transition:${prevStatus}->${currentStatus}`,
-            });
-        }
-    }
-    // Worker state transitions
-    for (const [workerName, currentAlive] of Object.entries(current.workerAliveByName)) {
-        const prevAlive = prev.workerAliveByName[workerName];
-        const currentLiveness = current.workerLivenessByName?.[workerName] ?? (currentAlive ? 'alive' : 'dead');
-        if (prevAlive === true && currentLiveness === 'dead') {
-            events.push({
-                type: 'worker_stopped',
-                worker: workerName,
-                reason: 'pane_exited',
-            });
-        }
-    }
-    for (const [workerName, currentState] of Object.entries(current.workerStateByName)) {
-        const prevState = prev.workerStateByName[workerName];
-        if (prevState === 'working' && currentState === 'idle') {
-            events.push({
-                type: 'worker_idle',
-                worker: workerName,
-                reason: `state_transition:${prevState}->${currentState}`,
-            });
-        }
-    }
-    return events;
-}
-// ---------------------------------------------------------------------------
-// State cleanup
-// ---------------------------------------------------------------------------
-/**
- * Cleanup entry point retained for monitor callers.  It deliberately requires
- * the immutable instance id and caller-owned final-state proof; callers must
- * already hold `teamInstanceLifecycleLockPath(cwd, teamName)`.  The under-lock
- * call avoids recursively acquiring the same external name lock.
- */
-export async function cleanupTeamState(teamName, cwd, instanceId, authorization) {
-    try {
-        const binding = createTeamInstanceBinding({ teamName, cwd, instanceId });
-        await disposeTeamInstanceUnderLock(binding, authorization);
-        return true;
-    }
-    catch {
-        return false;
-    }
-}
-//# sourceMappingURL=monitor.js.map

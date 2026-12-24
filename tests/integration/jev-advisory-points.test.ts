@@ -75,27 +75,9 @@ function findFiles(dir: string, name: string): string[] {
   return found;
 }
 
-// Polling utility to wait for a condition to be true (replacement for vi.waitFor which is not available in vitest 4.1.11)
-async function waitFor(
-  condition: () => void,
-  options: { timeout?: number; interval?: number } = {},
-): Promise<void> {
-  const { timeout = 5000, interval = 50 } = options;
-  const startTime = Date.now();
-
-  while (Date.now() - startTime < timeout) {
-    try {
-      condition();
-      return; // Condition passed
-    } catch (error) {
-      // Condition failed, retry after interval
-      await new Promise((resolve) => setTimeout(resolve, interval));
-    }
-  }
-
-  // Last attempt before timeout
-  condition();
-}
+// Waits through vi.waitFor, which awaits an async callback. Timeout and interval default to the values the copies used.
+const waitFor = (condition: () => unknown, options: { timeout?: number; interval?: number } = {}) =>
+  vi.waitFor(condition, { timeout: 5000, interval: 50, ...options });
 
 /**
  * Session-scoped state file the hook reads, resolved by the canonical helper
@@ -322,6 +304,15 @@ describe("jev advisory points: opt-in actions", () => {
       expect(await warns(BENIGN, apply)).toBe(false);
       expect(await warns(BENIGN, { ...apply, OMC_JEV_SLOP_WARNING_THRESHOLD: "0.5" })).toBe(true);
       expect(await warns(BENIGN, { ...apply, OMC_JEV_SLOP_WARNING_THRESHOLD: "0.7" })).toBe(false);
+    }, 45000);
+
+    it("with the variable the answer changes only the calls the heuristic inspects", async () => {
+      noul.slop_advisory = 0.95;
+      const apply = { OMC_JEV: "slop-warning:active", OMC_JEV_SLOP_WARNING_APPLY: "1" };
+      const read = { cwd, tool_name: "Read", toolInput: { file_path: "README.md" } };
+      const result = await runScript("pre-tool-enforcer.mjs", read, { ...env, ...apply }, cwd);
+      expect(result.exitCode, result.stderr).toBe(0);
+      expect(result.stdout).not.toContain("SLOP WARNING");
     }, 45000);
 
     it("an invalid threshold is reported and the default 0.8 is used", async () => {
@@ -1018,137 +1009,5 @@ describe("jev advisory points: opt-in actions", () => {
         block: { from: true, to: false },
       });
     }, 20000);
-  });
-
-  describe("intent (OMC_JEV_INTENT_APPLY)", () => {
-    function input(prompt: string) {
-      return { prompt, cwd, session_id: "test-sess-intent" };
-    }
-
-    async function detectIntent(prompt: string, extra: NodeJS.ProcessEnv): Promise<{ stdout: string; stderr: string; exitCode: number }> {
-      const result = await runScript("keyword-detector.mjs", input(prompt), { ...env, ...extra }, cwd);
-      expect(result.exitCode, result.stderr).toBe(0);
-      return result;
-    }
-
-    it("without the variable the heuristic decides, whatever the active answer says", async () => {
-      const intentPrompt =
-        "Our support team is seeing a pattern where users from certain time zones cannot schedule meetings. " +
-        "They report seeing an error about 'invalid time' even though the time is valid. " +
-        "This affects a subset of our customer base and needs investigation.";
-      const otherPrompt = "Fix the typo in the README.";
-
-      noul.intent = 0.99;
-      shadowRuns += 1;
-      let result = await detectIntent(intentPrompt, { OMC_JEV: "intent:active" });
-      expect(result.stdout).not.toContain("intent");
-      await waitFor(() => expect(requests.map((r) => r.questions[0])).toContain("intent"));
-
-      requests.length = 0;
-      noul.intent = 0.01;
-      shadowRuns += 1;
-      result = await detectIntent(otherPrompt, { OMC_JEV: "intent:active" });
-      expect(result.stdout).not.toContain("intent");
-      await waitFor(() => expect(requests.length).toBeGreaterThan(0));
-    }, 30000);
-
-    it("without the apply variable the prompt returns before a held intent answer comes back", async () => {
-      noul.intent = 0.99;
-      holdQuestion = "intent";
-      shadowRuns += 1;
-      const started = Date.now();
-      const result = await detectIntent("Fix the typo in the README.", { OMC_JEV: "intent:active" });
-      expect(Date.now() - started).toBeLessThan(1500);
-      expect(result.stdout).not.toContain("intent");
-      await waitFor(() => expect(requests.map((r) => r.questions[0])).toContain("intent"));
-    }, 30000);
-
-    it("with the variable an active answer at 0.5 or above invokes the intent skill", async () => {
-      const intentPrompt =
-        "The payment processing endpoint started returning 503 errors sporadically. " +
-        "We cannot process charges, affecting revenue. We need to understand the root cause.";
-
-      const apply = { OMC_JEV: "intent:active", OMC_JEV_INTENT_APPLY: "1" };
-      noul.intent = 0.8;
-      let result = await detectIntent(intentPrompt, apply);
-      expect(result.stdout).toContain("intent");
-
-      requests.length = 0;
-      noul.intent = 0.49;
-      result = await detectIntent(intentPrompt, apply);
-      expect(result.stdout).not.toContain("intent");
-
-      requests.length = 0;
-      noul.intent = 0.5;
-      result = await detectIntent(intentPrompt, apply);
-      expect(result.stdout).toContain("intent");
-    }, 45000);
-
-    it("with the variable a boolean true answer invokes the intent skill", async () => {
-      const intentPrompt =
-        "Checkout fails for customers paying in euros. We need to find out why before Friday.";
-      const apply = { OMC_JEV: "intent:active", OMC_JEV_INTENT_APPLY: "1" };
-
-      rawAnswer = { type: "noul", noul: true, confidence: 0.9 };
-      let result = await detectIntent(intentPrompt, apply);
-      expect(result.stdout).toContain("intent");
-
-      rawAnswer = { type: "noul", noul: false, confidence: 0.9 };
-      result = await detectIntent(intentPrompt, apply);
-      expect(result.stdout).not.toContain("intent");
-    }, 30000);
-
-    it("keywordDetector.disabled keeps intent off even with a positive active answer", async () => {
-      const intentPrompt =
-        "Invoices are emailed twice to some customers. We need to understand the cause.";
-      const apply = { OMC_JEV: "intent:active", OMC_JEV_INTENT_APPLY: "1" };
-      noul.intent = 0.99;
-
-      let result = await detectIntent(intentPrompt, apply);
-      expect(result.stdout).toContain("intent");
-
-      mkdirSync(join(cwd, ".claude"), { recursive: true });
-      writeFileSync(
-        join(cwd, ".claude", "omc.jsonc"),
-        JSON.stringify({ keywordDetector: { disabled: ["intent"] } }),
-      );
-      result = await detectIntent(intentPrompt, apply);
-      expect(result.stdout).not.toContain("intent");
-    }, 30000);
-
-    it("shadow mode and a degraded call keep the heuristic", async () => {
-      const intentPrompt =
-        "We have a data inconsistency issue where the user profile cache and the database don't sync. " +
-        "This is causing user-facing bugs.";
-
-      noul.intent = 0.99;
-      shadowRuns += 1;
-      let result = await detectIntent(intentPrompt, {
-        OMC_JEV: "intent",
-        OMC_JEV_INTENT_APPLY: "1",
-      });
-      expect(result.stdout).not.toContain("intent");
-
-      requests.length = 0;
-      const degraded = {
-        OMC_JEV: "intent:active",
-        OMC_JEV_INTENT_APPLY: "1",
-        OMC_JEV_ENDPOINT: "http://127.0.0.1:9",
-      };
-      result = await detectIntent(intentPrompt, degraded);
-      expect(result.stdout).not.toContain("intent");
-    }, 45000);
-
-    it("an HTTP error keeps the heuristic even with the variable", async () => {
-      const intentPrompt =
-        "The API response times have increased significantly over the past week. " +
-        "Customers are experiencing timeouts.";
-
-      noul.intent = 0.99;
-      status = 500;
-      const apply = { OMC_JEV: "intent:active", OMC_JEV_INTENT_APPLY: "1" };
-      const result = await detectIntent(intentPrompt, apply);
-      expect(result.stdout).not.toContain("intent");
-    }, 30000);
   });
 });

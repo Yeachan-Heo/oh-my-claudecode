@@ -337,4 +337,3 @@ export function shouldCompleteByPrd(directory, sessionId) {
     const status = getPrdCompletionStatus(directory, sessionId);
     return status.hasPrd && status.allComplete;
 }
-//# sourceMappingURL=loop.js.map

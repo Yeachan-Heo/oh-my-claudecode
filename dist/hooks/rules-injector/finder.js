@@ -13,7 +13,8 @@ import { getClaudeConfigDir } from '../../utils/config-dir.js';
  * Check if a directory is a GitHub instructions directory.
  */
 function isGitHubInstructionsDir(dir) {
-    return dir.includes('.github/instructions') || dir.endsWith('.github/instructions');
+    // path.join() uses backslashes on Windows
+    return dir.replace(/\\/g, '/').includes('.github/instructions');
 }
 /**
  * Check if a file is a valid rule file.
@@ -24,19 +25,22 @@ function isValidRuleFile(fileName, dir) {
     }
     return RULE_EXTENSIONS.some((ext) => fileName.endsWith(ext));
 }
+/** The directory a walk up from startPath begins in: startPath itself when it is a directory, otherwise its parent. */
+function walkStart(startPath) {
+    try {
+        const stat = statSync(startPath);
+        return stat.isDirectory() ? startPath : dirname(startPath);
+    }
+    catch {
+        return dirname(startPath);
+    }
+}
 /**
  * Find project root by walking up from startPath.
  * Checks for PROJECT_MARKERS (.git, package.json, etc.)
  */
 export function findProjectRoot(startPath) {
-    let current;
-    try {
-        const stat = statSync(startPath);
-        current = stat.isDirectory() ? startPath : dirname(startPath);
-    }
-    catch {
-        current = dirname(startPath);
-    }
+    let current = walkStart(startPath);
     while (true) {
         for (const marker of PROJECT_MARKERS) {
             const markerPath = join(current, marker);
@@ -48,6 +52,21 @@ export function findProjectRoot(startPath) {
         if (parent === current) {
             return null;
         }
+        current = parent;
+    }
+}
+/**
+ * Find the git root by walking up from startPath: the nearest directory with a `.git` entry (a directory, or a file in a
+ * worktree or submodule). Unlike findProjectRoot it ignores package markers, so a walk does not end in a sub-package.
+ */
+export function findGitRoot(startPath) {
+    let current = walkStart(startPath);
+    while (true) {
+        if (existsSync(join(current, '.git')))
+            return current;
+        const parent = dirname(current);
+        if (parent === current)
+            return null;
         current = parent;
     }
 }
@@ -127,7 +146,10 @@ export function calculateDistance(rulePath, currentFile, projectRoot) {
  * Searches from currentFile upward to projectRoot for rule directories,
  * then [$CLAUDE_CONFIG_DIR|~/.claude]/rules.
  */
-export function findRuleFiles(projectRoot, currentFile) {
+export function findRuleFiles(projectRoot, currentFile, options = {}) {
+    const subdirs = options.subdirs ?? PROJECT_RULE_SUBDIRS;
+    const userDirs = options.userDirs ?? [join(getClaudeConfigDir(), 'rules')];
+    const singleFiles = options.singleFiles ?? true;
     const candidates = [];
     const seenRealPaths = new Set();
     // Search from current file's directory up to project root
@@ -135,7 +157,7 @@ export function findRuleFiles(projectRoot, currentFile) {
     let distance = 0;
     while (true) {
         // Search rule directories in current directory
-        for (const [parent, subdir] of PROJECT_RULE_SUBDIRS) {
+        for (const [parent, subdir] of subdirs) {
             const ruleDir = join(currentDir, parent, subdir);
             const files = [];
             findRuleFilesRecursive(ruleDir, files);
@@ -167,7 +189,7 @@ export function findRuleFiles(projectRoot, currentFile) {
         distance++;
     }
     // Check for single-file rules at project root
-    if (projectRoot) {
+    if (projectRoot && singleFiles) {
         for (const ruleFile of PROJECT_RULE_FILES) {
             const filePath = join(projectRoot, ruleFile);
             if (existsSync(filePath)) {
@@ -193,21 +215,22 @@ export function findRuleFiles(projectRoot, currentFile) {
             }
         }
     }
-    // Search user-level rule directory
-    const userRuleDir = join(getClaudeConfigDir(), 'rules');
-    const userFiles = [];
-    findRuleFilesRecursive(userRuleDir, userFiles);
-    for (const filePath of userFiles) {
-        const realPath = safeRealpathSync(filePath);
-        if (seenRealPaths.has(realPath))
-            continue;
-        seenRealPaths.add(realPath);
-        candidates.push({
-            path: filePath,
-            realPath,
-            isGlobal: true,
-            distance: 9999, // Global rules always have max distance
-        });
+    // Search user-level rule directories
+    for (const userRuleDir of userDirs) {
+        const userFiles = [];
+        findRuleFilesRecursive(userRuleDir, userFiles);
+        for (const filePath of userFiles) {
+            const realPath = safeRealpathSync(filePath);
+            if (seenRealPaths.has(realPath))
+                continue;
+            seenRealPaths.add(realPath);
+            candidates.push({
+                path: filePath,
+                realPath,
+                isGlobal: true,
+                distance: 9999, // Global rules always have max distance
+            });
+        }
     }
     // Sort by distance (closest first, then global rules last)
     candidates.sort((a, b) => {
@@ -218,4 +241,3 @@ export function findRuleFiles(projectRoot, currentFile) {
     });
     return candidates;
 }
-//# sourceMappingURL=finder.js.map

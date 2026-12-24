@@ -118,6 +118,14 @@ describe.skipIf(process.platform === 'win32')('provider team wrapper', () => {
     expect(b.omcArgv).toBeNull();
   });
 
+  it('(14c) provider-team refuses OMC_TEAM_PR_FLOW=1 before omc starts, because provider workers cannot push', () => {
+    const f = fixture();
+    const r = f.run({ OMC_TEAM_PR_FLOW: '1' });
+    expect(r.status).toBe(2);
+    expect(r.stderr).toMatch(/OMC_TEAM_PR_FLOW=1 is not supported with provider-team/);
+    expect(r.omcArgv).toBeNull();
+  });
+
   it('(14b) OMC_TEAM_ENGAGED_PANE_RECHECK_MS is 120000 when unset or empty; a value of the caller stays', () => {
     const f = fixture();
     expect(variable(f.run(), 'OMC_TEAM_ENGAGED_PANE_RECHECK_MS')).toBe('OMC_TEAM_ENGAGED_PANE_RECHECK_MS=120000');

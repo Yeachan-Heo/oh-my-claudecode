@@ -1,5 +1,6 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'fs';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { execFileSync } from 'child_process';
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { homedir, tmpdir } from 'os';
 import { basename, join } from 'path';
 import { getOmcRoot } from '../lib/worktree-paths.js';
@@ -155,6 +156,86 @@ describe('session history search', () => {
     expect(result.projectPath).toBeDefined();
     const resultProjectPath = result.projectPath!;
     expect(normalizePathForAssert(resultProjectPath)).toBe(normalizePathForAssert(subdirCwd));
+  });
+
+  it('returns owned root and subdirectory transcripts in workspace-only search from a subdirectory cwd', async () => {
+    const subdirCwd = join(repoRoot, 'src');
+    const subdirProjectDir = join(claudeDir, 'projects', encodeProjectPath(subdirCwd));
+    writeTranscript(join(subdirProjectDir, 'session-subdir.jsonl'), [{
+      sessionId: 'session-subdir', cwd: subdirCwd,
+      message: { role: 'assistant', content: 'notify-hook subdirectory transcript' },
+    }]);
+
+    const cwd = vi.spyOn(process, 'cwd').mockReturnValue(subdirCwd);
+    try {
+      const report = await searchSessionHistory({ query: 'notify-hook', workspaceOnly: true });
+
+      expect(report.scope.mode).toBe('workspace');
+      expect(normalizePathForAssert(report.scope.workingDirectory!)).toBe(normalizePathForAssert(repoRoot));
+      expect(report.totalMatches).toBe(3);
+      expect(report.results.map((result) => result.sessionId).sort()).toEqual([
+        'session-current', 'session-current', 'session-subdir',
+      ]);
+      expect(report.results.every((result) => result.sourceType === 'project-transcript')).toBe(true);
+    } finally {
+      cwd.mockRestore();
+    }
+  });
+
+  it('excludes symlinked and nested-repository transcripts in workspace-only search from a subdirectory cwd', async () => {
+    execFileSync('git', ['init', '-q', tempRoot]);
+    const subdirCwd = join(tempRoot, 'src');
+    const nestedRepo = join(subdirCwd, 'nested-repo');
+    mkdirSync(nestedRepo, { recursive: true });
+    execFileSync('git', ['init', '-q', nestedRepo]);
+    const projectDir = join(claudeDir, 'projects', encodeProjectPath(tempRoot));
+    const subdirProjectDir = join(claudeDir, 'projects', encodeProjectPath(subdirCwd));
+    const entry = {
+      cwd: subdirCwd,
+      message: { role: 'assistant', content: 'workspace transcript boundary marker' },
+    };
+    writeTranscript(join(projectDir, 'session-owned.jsonl'), [{ ...entry, sessionId: 'session-owned' }]);
+    writeTranscript(join(subdirProjectDir, 'session-nested.jsonl'), [{
+      ...entry, sessionId: 'session-nested', cwd: nestedRepo,
+    }]);
+    const externalDir = join(tempRoot, 'external-transcripts');
+    const externalFile = join(externalDir, 'session-symlinked.jsonl');
+    writeTranscript(externalFile, [{ ...entry, sessionId: 'session-symlinked' }]);
+    symlinkSync(externalFile, join(projectDir, 'session-linked.jsonl'), 'file');
+    symlinkSync(externalDir, join(subdirProjectDir, 'linked-transcripts'), 'junction');
+
+    const cwd = vi.spyOn(process, 'cwd').mockReturnValue(subdirCwd);
+    try {
+      const report = await searchSessionHistory({
+        query: 'workspace transcript boundary marker', workspaceOnly: true,
+      });
+
+      expect(report.scope.mode).toBe('workspace');
+      expect(report.totalMatches).toBe(1);
+      expect(report.results.map((result) => result.sessionId)).toEqual(['session-owned']);
+      expect(report.results[0].sourceType).toBe('project-transcript');
+    } finally {
+      cwd.mockRestore();
+    }
+  });
+
+  it('requires explicit ownership for shared home replays in workspace-only search', async () => {
+    execFileSync('git', ['init', '-q', tempRoot]);
+    const event = { event: 'start', agent: 'executor', t: 1, task: 'home replay marker' };
+    const state = join(tempRoot, '.omc', 'state');
+    writeTranscript(join(state, 'agent-replay-unknown.jsonl'), [event]);
+    writeTranscript(join(state, 'agent-replay-owned.jsonl'), [{ ...event, cwd: tempRoot }]);
+    const cwd = vi.spyOn(process, 'cwd').mockReturnValue(tempRoot);
+    try {
+      vi.stubEnv('HOME', tempRoot);
+      vi.stubEnv('USERPROFILE', tempRoot);
+      vi.stubEnv('OMC_STATE_DIR', undefined);
+      const report = await searchSessionHistory({ query: 'home replay marker', workspaceOnly: true });
+      expect(report.results.map(match => match.sessionId)).toEqual(['owned']);
+    } finally {
+      cwd.mockRestore();
+      vi.unstubAllEnvs();
+    }
   });
 
   it('supports since and session filters', async () => {

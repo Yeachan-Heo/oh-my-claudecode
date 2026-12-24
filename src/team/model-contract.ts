@@ -1,9 +1,12 @@
 import { spawnSync } from 'child_process';
+import { realpathSync } from 'fs';
 import { isAbsolute, normalize, sep, win32 as win32Path } from 'path';
 import { validateTeamName } from './team-name.js';
 import { normalizeToCcAlias } from '../features/delegation-enforcer.js';
 import { isBedrock, isVertexAI, isProviderSpecificModelId } from '../config/models.js';
 import { isExternalLLMDisabled } from '../lib/security-config.js';
+import { isWorkerBinaryAttestation } from './binary-attestation.js';
+import { isDefaultClaudeConfigDirPath } from '../installer/mcp-registry.js';
 import type { WorkerLaunchDescriptor } from './types.js';
 import type { ExternalModelsDefaults } from '../shared/types.js';
 
@@ -65,8 +68,30 @@ function windowsPathExtensions(): Set<string> {
 const UNTRUSTED_PATH_PATTERNS: RegExp[] = [
   /^\/tmp(\/|$)/,
   /^\/var\/tmp(\/|$)/,
+  /^\/private\/tmp(\/|$)/,
+  /^\/private\/var\/tmp(\/|$)/,
   /^\/dev\/shm(\/|$)/,
 ];
+
+/** True when the binary, or the file it links to, sits in an untrusted directory. */
+function isUntrustedBinaryLocation(binaryPath: string): boolean {
+  let realPath = binaryPath;
+  try {
+    realPath = realpathSync(binaryPath);
+  } catch {
+    // Not on disk (fixture or Windows path): judge the given path alone.
+  }
+  return [binaryPath, realPath].some(candidate => UNTRUSTED_PATH_PATTERNS.some(pattern => pattern.test(candidate)));
+}
+
+/**
+ * Opt-in (OMC_WORKER_DESCRIPTOR_TRUST_CHECK=1): refuse a persisted launch descriptor, and a resolved worker
+ * binary passed to buildWorkerArgv, whose binary sits in an untrusted location. Off by default, so such a
+ * descriptor resumes with the binary it names.
+ */
+function isWorkerDescriptorTrustCheckEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.OMC_WORKER_DESCRIPTOR_TRUST_CHECK === '1';
+}
 
 function getTrustedPrefixes(): string[] {
   const trusted = [
@@ -108,8 +133,8 @@ function isTrustedPrefix(resolvedPath: string): boolean {
   });
 }
 
-function assertBinaryName(binary: string): void {
-  if (!/^[A-Za-z0-9._-]+$/.test(binary)) {
+function assertBinaryName(binary: string, namePattern: RegExp): void {
+  if (!namePattern.test(binary)) {
     throw new Error(`Invalid CLI binary name: ${binary}`);
   }
 }
@@ -119,9 +144,19 @@ export function shouldLoadShellRc(): boolean {
   return false;
 }
 
-/** @deprecated Backward-compat shim retained for API compatibility. */
-export function resolveCliBinaryPath(binary: string): string {
-  assertBinaryName(binary);
+/** Options of resolveCliBinaryPath; the defaults are the checks every other caller relies on. */
+export interface CliBinaryOptions {
+  /** The characters a name may have. The name goes to `where` or `which` as one argument, never to a shell. */
+  namePattern?: RegExp;
+  /** Warn when the resolved path is outside the trusted locations. Defaults to true. */
+  warnNonStandard?: boolean;
+}
+
+const DEFAULT_BINARY_NAME = /^[A-Za-z0-9._-]+$/;
+
+/** Resolve a CLI binary on PATH, reject untrusted locations, and cache the result. */
+export function resolveCliBinaryPath(binary: string, options: CliBinaryOptions = {}): string {
+  assertBinaryName(binary, options.namePattern ?? DEFAULT_BINARY_NAME);
   const cached = resolvedPathCache.get(binary);
   if (cached) return cached;
 
@@ -154,11 +189,11 @@ export function resolveCliBinaryPath(binary: string): string {
     throw new Error(`Resolved CLI binary '${binary}' to relative path`);
   }
 
-  if (UNTRUSTED_PATH_PATTERNS.some(pattern => pattern.test(resolvedPath))) {
+  if (isUntrustedBinaryLocation(resolvedPath)) {
     throw new Error(`Resolved CLI binary '${binary}' to untrusted location: ${resolvedPath}`);
   }
 
-  if (!isTrustedPrefix(resolvedPath)) {
+  if ((options.warnNonStandard ?? true) && !isTrustedPrefix(resolvedPath)) {
     console.warn(`[omc:cli-security] CLI binary '${binary}' resolved to non-standard path: ${resolvedPath}`);
   }
 
@@ -166,7 +201,7 @@ export function resolveCliBinaryPath(binary: string): string {
   return resolvedPath;
 }
 
-/** @deprecated Backward-compat shim retained for API compatibility. */
+/** Clear the resolved CLI path cache so the next resolution re-probes PATH. */
 export function clearResolvedPathCache(): void {
   resolvedPathCache.clear();
 }
@@ -377,6 +412,7 @@ function resolveBinaryPath(binary: string): string {
   validateBinaryRef(binary);
   if (isAbsolute(binary)) return binary;
 
+  let resolvedPath: string | undefined;
   try {
     const resolver = process.platform === 'win32' ? 'where' : 'which';
     // On Windows, use $PATH: prefix to exclude cwd from search (security: #4728)
@@ -389,12 +425,21 @@ function resolveBinaryPath(binary: string): string {
       .map((line) => line.trim())
       .filter(Boolean) ?? [];
 
-    const firstPath = lines[0];
+    // Same selection as resolveCliBinaryPath: on win32 `where` lists the extensionless npm shim first.
+    const firstPath = process.platform === 'win32'
+      ? lines.find(line => windowsPathExtensions().has(win32Path.extname(line).toLowerCase())) ?? lines[0]
+      : lines[0];
     const isResolvedAbsolute = !!firstPath && (isAbsolute(firstPath) || win32Path.isAbsolute(firstPath));
-    return isResolvedAbsolute ? firstPath : binary;
+    resolvedPath = isResolvedAbsolute ? firstPath : undefined;
   } catch {
     return binary;
   }
+
+  if (!resolvedPath) return binary;
+  if (isUntrustedBinaryLocation(resolvedPath)) {
+    throw new Error(`Resolved CLI binary '${binary}' to untrusted location: ${resolvedPath}`);
+  }
+  return resolvedPath;
 }
 
 export function isCliAvailable(agentType: CliAgentType): boolean {
@@ -445,6 +490,9 @@ export function buildWorkerArgv(agentType: CliAgentType, config: WorkerLaunchCon
   const binary = config.resolvedBinaryPath
     ? (() => {
         validateBinaryRef(config.resolvedBinaryPath);
+        if (isWorkerDescriptorTrustCheckEnabled() && isUntrustedBinaryLocation(config.resolvedBinaryPath)) {
+          throw new Error(`Resolved CLI binary '${contract.binary}' to untrusted location: ${config.resolvedBinaryPath}`);
+        }
         return config.resolvedBinaryPath;
       })()
     : resolveBinaryPath(contract.binary);
@@ -460,8 +508,12 @@ export function validateWorkerLaunchDescriptor(value: unknown): WorkerLaunchDesc
     || (descriptor.model !== null && (typeof descriptor.model !== 'string' || descriptor.model.length === 0))
     || typeof descriptor.binary !== 'string' || descriptor.binary.length === 0 || descriptor.binary.includes('\0')
     || !(isAbsolute(descriptor.binary) || win32Path.isAbsolute(descriptor.binary))
-    || !Array.isArray(descriptor.args) || descriptor.args.some(arg => typeof arg !== 'string' || arg.includes('\0'))) {
+    || !Array.isArray(descriptor.args) || descriptor.args.some(arg => typeof arg !== 'string' || arg.includes('\0'))
+    || (descriptor.binary_attestation !== undefined && !isWorkerBinaryAttestation(descriptor.binary_attestation))) {
     throw new Error('Invalid worker launch descriptor');
+  }
+  if (isWorkerDescriptorTrustCheckEnabled() && isUntrustedBinaryLocation(descriptor.binary)) {
+    throw new Error(`Worker launch descriptor binary '${descriptor.binary}' is in an untrusted location`);
   }
   getContract(descriptor.provider as CliAgentType);
   const args = descriptor.provider === 'cursor'
@@ -477,6 +529,7 @@ export function validateWorkerLaunchDescriptor(value: unknown): WorkerLaunchDesc
     model: descriptor.model,
     binary: descriptor.binary,
     args,
+    ...(descriptor.binary_attestation ? { binary_attestation: descriptor.binary_attestation } : {}),
   };
 }
 
@@ -528,11 +581,25 @@ const WORKER_MODEL_ENV_ALLOWLIST = [
   'HERDR_BIN_PATH',
 ] as const;
 
+// The account session of the lead (the seven keys that provider-accounts-launch adds to its settings file, ANTHROPIC_BASE_URL is
+// in the shared list): a Claude worker of the account pool joins the same gateway session. The client token is a gateway token, not an account key.
 const CLAUDE_WORKER_ENV_ALLOWLIST = [
   'CLAUDE_CONFIG_DIR',
   'CLAUDE_SECURESTORAGE_CONFIG_DIR',
   'CLAUDE_CODE_EFFORT_LEVEL',
+  'ANTHROPIC_CUSTOM_HEADERS',
+  'OMC_ACCOUNT_POOL',
+  'OMC_ALLOW_LOOPBACK_PROXY_PORT',
+  'OMC_ACCOUNTS_STATE_DIR',
+  'OMC_ACCOUNTS_PROFILE',
+  'OMC_ACCOUNTS_GUARD',
 ] as const;
+
+// The env a worker is started with, its PR flow taken from the team's stored decision (pr_flow_base_branch), not from the caller's
+// process environment: a team started with the flow stays on for every worker, and one started without it stays off.
+export function withPrFlowEnv(env: NodeJS.ProcessEnv, prFlowBaseBranch: string | undefined): NodeJS.ProcessEnv {
+  return { ...env, OMC_TEAM_PR_FLOW: prFlowBaseBranch === undefined ? undefined : '1' };
+}
 
 export function getWorkerEnv(
   teamName: string,
@@ -550,6 +617,10 @@ export function getWorkerEnv(
   if (role) {
     workerEnv.OMC_TEAM_ROLE = role;
   }
+  // The PR flow is a team-wide policy: the worker's git guard reads it (scripts/lib/pr-flow-guard.mjs).
+  if (env.OMC_TEAM_PR_FLOW === '1') {
+    workerEnv.OMC_TEAM_PR_FLOW = '1';
+  }
 
   for (const key of WORKER_MODEL_ENV_ALLOWLIST) {
     const value = env[key];
@@ -564,6 +635,13 @@ export function getWorkerEnv(
       if (typeof value === 'string' && value.length > 0) {
         workerEnv[key] = value;
       }
+    }
+    // A lead started by the provider launcher has its config directory in OMC_CLAUDE_CONFIG_DIR: CLAUDE_CONFIG_DIR is scrubbed from its
+    // subprocesses. The worker takes it from there, as src/utils/config-dir.ts does, but only when it is not the default ~/.claude: with the
+    // variable set to the default, the worker would read <dir>/.claude.json instead of ~/.claude.json (see mcp-registry.ts).
+    const leadConfigDir = env.OMC_CLAUDE_CONFIG_DIR;
+    if (workerEnv.CLAUDE_CONFIG_DIR === undefined && typeof leadConfigDir === 'string' && leadConfigDir.length > 0 && !isDefaultClaudeConfigDirPath(leadConfigDir)) {
+      workerEnv.CLAUDE_CONFIG_DIR = leadConfigDir;
     }
   }
 
@@ -608,7 +686,7 @@ export function resolveClaudeWorkerModel(
   }
 
   // Only needed for non-standard providers
-  if (!isBedrock() && !isVertexAI()) {
+  if (!isBedrock(env) && !isVertexAI(env)) {
     return undefined;
   }
 

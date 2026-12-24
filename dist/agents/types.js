@@ -1,7 +1,7 @@
 /**
  * Agent Types for Oh-My-ClaudeCode
  *
- * Defines types for agent configuration and metadata used in dynamic prompt generation.
+ * Defines types for agent configuration and metadata.
  * Ported from oh-my-opencode's agent type system.
  */
 /**
@@ -35,4 +35,3 @@ export function getDefaultModelForCategory(category) {
             return 'sonnet';
     }
 }
-//# sourceMappingURL=types.js.map

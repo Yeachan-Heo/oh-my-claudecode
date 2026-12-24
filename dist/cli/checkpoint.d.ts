@@ -13,4 +13,3 @@ import { Command } from 'commander';
  *   omc checkpoint rollback <id> [--force]
  */
 export declare function checkpointCommand(): Command;
-//# sourceMappingURL=checkpoint.d.ts.map

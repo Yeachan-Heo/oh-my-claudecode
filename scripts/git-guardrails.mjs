@@ -3,13 +3,16 @@
 /**
  * PreToolUse Hook: git guardrails.
  *
- * Blocks destructive git operations from agent-driven Bash calls with an
- * authority message. Two ways on:
+ * Blocks destructive git operations from agent-driven Bash and Monitor calls
+ * with an authority message. Both tools carry the command in tool_input.command. Two ways on:
  *   - OMC_GIT_GUARDRAILS=1                    (always on, any session)
  *   - an active unattended mode (ralph, autopilot, team, ultragoal)
  *     discovered from the mode state files    (dark-run default)
  * OMC_GIT_GUARDRAILS=0 always wins over both. Without either, the hook
- * exits silently.
+ * exits silently. The git commit label is opt-in: an unattended mode does not
+ * block it, only OMC_GIT_GUARDRAILS=1 does. A team worker under
+ * OMC_TEAM_PR_FLOW=1 is held to the PR flow whatever OMC_GIT_GUARDRAILS says:
+ * it pushes only its own branch and never merges (scripts/lib/pr-flow-guard.mjs).
  *
  * Blocked operations (exit code 2, stderr shown to the model):
  *   git push                      - publishing history is not an agent decision
@@ -17,16 +20,50 @@
  *   git clean -f / --force        - destroys untracked files
  *   git branch -D                 - force-deletes a branch
  *   git checkout/restore .        - discards working-tree changes
+ *   git commit --no-verify, -n    - bypasses the pre-commit and commit-msg hooks
+ *                                   (OMC_GIT_GUARDRAILS=1 only)
+ *   omc checkpoint rollback --force - restores the tree and removes files made after the checkpoint
+ *   omc graph approvals decide --rollback ID --force - the same rollback, after a denial
+ *   omc undo                      - resets HEAD (a rollback of the last commit)
  *
  * A guardrail must bite to count: feed it a planted violation and watch it
  * block before trusting it in a session (see refit's landing rule).
  */
 
+import process from 'node:process';
 import { existsSync, readFileSync } from 'fs';
+import { resolve } from 'path';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveSessionStatePathsForHook } from './lib/state-root.mjs';
-import { ansiValue, tokenizeBash, walkBashParts, walkParts, wordValue } from './lib/shell-parse.mjs';
-import { GIT_WRAPPERS, wrapperTakesValue } from './lib/shell-wrappers.mjs';
+import {
+  preserveBranchTips,
+  preserveDirtyWorktree,
+  preserveMaxBytesFromEnv,
+  preserveModeFromEnv,
+} from './lib/preserve-worktree.mjs';
+import { ansiValue, tokenizeBash, wordValue } from './lib/shell-parse.mjs';
+import {
+  commandName,
+  envSplitText,
+  EXPANDED_COMMAND,
+  GIT_GLOBAL_VALUE_OPTIONS,
+  INPUT_TEXT,
+  isDescriptorName,
+  isReplaced,
+  POSITIONAL,
+  POSIX_SHELL_OPTIONS,
+  readShellOptions,
+  replaceOption,
+  SHELL_NAMES,
+  SHELL_OPTIONS,
+  shellWord,
+  UNDECODED,
+} from './lib/shell-options.mjs';
+import { GIT_WRAPPERS, longOption, wrapperTakesValue } from './lib/shell-wrappers.mjs';
+import { prFlowContext, prFlowMessage, prFlowViolation, pushAllowed } from './lib/pr-flow-guard.mjs';
+
+// The PR flow context of this call (scripts/lib/pr-flow-guard.mjs), set by main when a team worker runs under OMC_TEAM_PR_FLOW=1.
+let activePrFlow = null;
 
 const LABELS = {
   push: 'git push',
@@ -35,59 +72,50 @@ const LABELS = {
   forceDelete: 'git branch -D',
   checkout: 'git checkout . (working-tree discard)',
   restore: 'git restore . (working-tree discard)',
+  commit: 'git commit --no-verify',
+  omcRollback: 'omc checkpoint rollback --force',
+  omcUndo: 'omc undo',
 };
 
-// The mark of a $'...' part whose escapes do not decode (ansiValue gives null): bash may read any text there, so the value of the word
-// is unknown. The checks that need such a word refuse it with UNDECODED_LABEL; a NUL in the source text is refused the same way.
-const UNDECODED = '\u0000';
-// A shell text that the input of xargs or parallel completes: the words of the text are not known, so it is refused.
-const INPUT_TEXT = '\u0001';
+// The cap on candidate shell text and option suffixes a command may expand to while its shell options are read.
+// Text beyond it is refused, not parsed.
+const MAX_SHELL_TEXT = 2_000_000;
+const MAX_SHELL_TEXTS = 150_000;
+// The cap on the words a pass copies while it scans a command's tail (a word after find or strace that names git or a shell copies the words after it).
+const MAX_SCAN_WORK = 10_000_000;
+let activeBudget = null;
+function freshBudget() {
+  return { remaining: MAX_SHELL_TEXT, texts: MAX_SHELL_TEXTS, scan: MAX_SCAN_WORK };
+}
+// Charges the words a tail scan copies to the budget of the pass; false once it is spent, and the scan is refused rather than finished.
+function chargeScan(words) {
+  if (activeBudget === null) return true;
+  activeBudget.scan -= words;
+  return activeBudget.scan >= 0;
+}
+// A shell text that exceeds MAX_SHELL_TEXT: refused rather than allocated unboundedly.
+const OVERSIZED = '\u0003';
+const OVERSIZED_LABEL = 'shell text too large to inspect';
 // The executables of the wrappers whose words are scanned (SCANNED) or read by parallelLabel (PARALLEL): not names of commands.
 const SCANNED = '\u0002scan';
 const PARALLEL = '\u0002parallel';
-const SHELL_NAMES = new Set(['sh', 'bash', 'dash', 'ash', 'ksh', 'zsh', 'mksh', 'rbash', 'yash', 'fish', 'csh', 'tcsh']);
-// A positional parameter ($0, $1, $@, $*, ${1}, ${@}...): its value is a word after the shell text, or the input of xargs.
-const POSITIONAL = /\$(?:[0-9@*]|\{[0-9@*])/;
-// The options of the shells the guard reads (readShellOptions). script: the letter whose value is the shell text (-c). init: the letter whose value fish
-// runs before its script (fish -C), or null. textRest: the rest of a script or init word is its text too (fish -cTEXT, -CTEXT). value: the letters that take
-// a value: the rest of their word, or the next word when the rest is empty. valueRest: the letters whose value is only the rest of their word (csh -DFOO,
-// never the next word). readings: how a value letter is read. true: it takes the next word even when more letters follow in its word (bash, dash, sh and rbash:
-// -oc pipefail takes pipefail, and c is still read). false: it takes the rest of its word, as getopt does. The shells whose -o form is not checked on a live shell (ash, ksh,
-// mksh, zsh, yash) are read both ways. scriptLong and initLong: the long options whose value is shell text; valueLong: the long options whose value is not text. --command is
-// read as the script in every shell, bash does not take it: the conservative reading. optionsAfterScript: the options go on after the script (fish
-// reads every -c and -C up to the first word that is not an option); the POSIX shells stop at the script. None of these lists is checked on a live shell.
-// Narrowing against the earlier reading (d6d092d48), which read the word after -oc as the script and skipped the -o values of csh, tcsh and fish: bash and
-// dash reject -oc with an invalid option name, so the text after it does not run (-co is the same reading, not probed); the other shells and the value
-// options are listed in PR-OPIS.
-const POSIX_SHELL_OPTIONS = {
-  script: 'c', init: null, textRest: false, value: 'oO', valueRest: '', readings: [true], optionsAfterScript: false,
-  scriptLong: ['--command'], initLong: [], valueLong: ['--rcfile', '--init-file'],
-};
-const BOTH_FORMS_SHELL_OPTIONS = { ...POSIX_SHELL_OPTIONS, readings: [true, false] };
-// csh and tcsh: -o and -O are no value letters; -D takes the rest of its word (tcsh -DFOO -c TEXT), and no next word.
-const CSH_SHELL_OPTIONS = { ...POSIX_SHELL_OPTIONS, value: '', valueRest: 'D', readings: [false], valueLong: [] };
-// fish: -d, -D, -o, -p and -f take a value that is not text (-d, -o, -p, -f are on the manual page; -D and --debug-stack-frames are not, and are read as
-// value options: the conservative reading). fish also parses its options after -c: it reads every -c and -C text up to the first word that is not an option.
-const FISH_SHELL_OPTIONS = {
-  script: 'c', init: 'C', textRest: true, value: 'dDfop', valueRest: '', readings: [false], optionsAfterScript: true,
-  scriptLong: ['--command'], initLong: ['--init-command'],
-  valueLong: ['--debug', '--debug-output', '--debug-stack-frames', '--features', '--profile', '--profile-startup'],
-};
-const SHELL_OPTIONS = new Map([
-  ['ash', BOTH_FORMS_SHELL_OPTIONS], ['ksh', BOTH_FORMS_SHELL_OPTIONS], ['mksh', BOTH_FORMS_SHELL_OPTIONS], ['zsh', BOTH_FORMS_SHELL_OPTIONS],
-  ['yash', BOTH_FORMS_SHELL_OPTIONS], ['csh', CSH_SHELL_OPTIONS], ['tcsh', CSH_SHELL_OPTIONS], ['fish', FISH_SHELL_OPTIONS],
-]);
-// The option of a long list that a word names: the whole name, or a prefix of it with at least one character after the dashes (getopt_long reads an
-// unambiguous prefix as the option it abbreviates).
-const longOption = (list, name) => list.find((v) => v === name || (name.length >= 3 && v.startsWith(name)));
+// The names of the omc command: the bin names of this package (package.json bin).
+const OMC_NAMES = new Set(['omc', 'oh-my-claudecode', 'omc-cli']);
+// The options of npx that take a value as the next word: the package to install (-p, --package) and the npm options of the run (registry, workspace,
+// prefix, cache). npx -c TEXT is read as a shell text (commandStart).
+const NPX_VALUE_OPTIONS = new Set(['-p', '--package', '-w', '--workspace', '--registry', '--prefix', '--cache']);
+// The package runners run a package's command after their options: npx and bunx directly; npm exec, pnpm dlx and yarn dlx after their subcommand word.
+const PACKAGE_RUNNERS = new Map([['npx', null], ['bunx', null], ['npm', 'exec'], ['pnpm', 'dlx'], ['yarn', 'dlx']]);
+// node and bun run a script as their first word after their options. The plugin-only installs run the bridge and the bin of this package that way
+// (skills document `node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs`). The options of node that take a value as the next word are listed; bun run takes the script after its word.
+const SCRIPT_RUNTIMES = new Set(['node', 'bun']);
+const RUNTIME_VALUE_OPTIONS = new Set(['-r', '--require', '--import', '--loader', '--experimental-loader', '-C', '--conditions', '--input-type']);
+// The script of the omc command in a plugin-only install: the bridge (bridge/cli.cjs) and the bin (bin/oh-my-claudecode.js) of this package.
+const OMC_SCRIPT = /(^|[\\/])(bridge[\\/]cli\.cjs|bin[\\/]oh-my-claudecode\.js)$/i;
 // The command name of a word, as commandStart reads it: the last part of a path, in lower case.
-const commandName = (word) => word.split(/[\\/]/).pop().toLowerCase();
 // A word that holds git as a word of its own: git, git.exe, a path that ends in one of them, or git between characters that are not word characters
 // (a column of a value that a split would make a word). A word that holds git as shell text is read as text (holdsGit).
 const GIT_WORD = /(^|[^A-Za-z0-9_])git(?![A-Za-z0-9_])/i;
-// The words a shell expands before parallel gets them (command words): a variable, a substitution, a glob, a tilde, a brace list. A replacement string such
-// as {} or {1} is not a brace list.
-const EXPANDED_COMMAND = /^~|[$`*?[]|\{[^{}]*(,|\.\.)[^{}]*\}/;
 // The same for a source value, where a brace is expanded too.
 const EXPANDED_VALUE = /^~|[$`*?[{}]/;
 // A source the guard does not read: the file form (::::), a file or a stream read as the input (-a in a short cluster, --arg-file, --pipe, --pipepart,
@@ -110,6 +138,14 @@ const REPLACEMENT_LONG = ['replace', 'rpl', 'er', 'extensionreplace', 'bnr', 'ba
 const GUARDED_MODES = ['ralph', 'autopilot', 'team', 'ultragoal'];
 
 function guardMessage(label, activeMode) {
+  // A commit label is a hook bypass, not a destructive operation: the commit runs without the flag.
+  if (COMMIT_LABELS.has(label)) {
+    return [
+      `Git guardrail: blocked "${label}".`,
+      'You do not have authority to skip the commit hooks. Run the commit without --no-verify or -n: the guard blocks skipping the hooks, not the commit.',
+      'Run git commit as its own command, not through xargs: under xargs the input can add the flag, and the guard does not read that input.',
+    ].join('\n');
+  }
   const lines = [
     `Git guardrail: blocked "${label}".`,
     'You do not have authority for this operation - it destroys or publishes state the user owns.',
@@ -335,7 +371,7 @@ function shellCommands(source) {
 
   flushCommand();
   for (const nestedSource of nestedSources) {
-    commands.push(...shellCommands(nestedSource));
+    appendAll(commands, shellCommands(nestedSource));
   }
   return commands;
 }
@@ -363,12 +399,12 @@ function wrapperOption(spec, a) {
   return undefined;
 }
 
-const isAssignment = (word) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(word);
-const shellWord = (word) => `'${word.replace(/'/g, "'\\''")}'`;
+// NAME=v, NAME+=v and NAME[i]=v: bash takes each as a prefix word before the command word. A subscript may nest or escape brackets,
+// so it runs to the last `]` before the `=`. A word longer than 512 characters counts as an assignment when its name is followed by `[`, `=` or
+// `+=`: the rest of the word is not read, so the test is linear in the word length, and a false match only blocks more.
+const isAssignment = (word) =>
+  (word.length > 512 ? /^[A-Za-z_][A-Za-z0-9_]*(\[|\+?=)/ : /^[A-Za-z_][A-Za-z0-9_]*(\[[\s\S]*\])?\+?=/).test(word);
 const joinTexts = (first, second) => (first === undefined ? second : `${first}\n${second}`);
-// The text env -S splits: a backslash and an underscore is a separator of arguments (the same reading as the /dev guard).
-const envSplitText = (text) => text.replace(/\\(.)/gs, (pair, c) => (c === '_' ? ' ' : pair));
-
 // The shell text a text option runs: its value. For env -S the words after the option are the words env runs after the text, so they are
 // quoted and added to it, each one kept as one word.
 function wrapperText(name, tokens, i, option) {
@@ -376,23 +412,6 @@ function wrapperText(name, tokens, i, option) {
   if (name !== 'env') return value;
   const rest = tokens.slice(option.attached === null ? i + 2 : i + 1).map(shellWord);
   return ['env', envSplitText(value), ...rest].join(' ');
-}
-
-// The replace string of xargs for the option word a: -I STR (the rest of the word, or the next word: next), -i[STR] and --replace[=STR] (STR is {} when
-// none is given). An unambiguous prefix of --replace (--rep=@) is that option too, as getopt_long reads it. Undefined when a is not one of them.
-function replaceOption(spec, a, next) {
-  if (a.startsWith('--')) {
-    const eq = a.indexOf('=');
-    const name = eq === -1 ? a : a.slice(0, eq);
-    if (name.length < 3 || !'--replace'.startsWith(name)) return undefined;
-    return eq === -1 ? '{}' : a.slice(eq + 1);
-  }
-  for (let k = 1; k < a.length; k += 1) {
-    if (a[k] === 'I') return k < a.length - 1 ? a.slice(k + 1) : (next ?? '');
-    if (a[k] === 'i') return k < a.length - 1 ? a.slice(k + 1) : '{}';
-    if (spec.val.includes(`-${a[k]}`)) return undefined; // the letter takes a value: the rest of the word is that value
-  }
-  return undefined;
 }
 
 // True for an option word that makes the words after the options a shell text (sudo -s, -i, --login, --shell): sudo joins them for the shell.
@@ -405,9 +424,6 @@ function shellOption(spec, a) {
   }
   return false;
 }
-
-// A word that holds the replace string of xargs (the default {} too) is the input, not the command: what runs is not known.
-const isReplaced = (word, replace) => word.includes('{') || (replace !== undefined && word.includes(replace));
 
 // The wrapper at tokens[at] is skipped with its options and the operands before its command. The result: { index } of the word its command
 // starts at; { text } for the shell text it runs (a text option, the words of watch); { lookup } for command -v and -V, which run nothing;
@@ -449,17 +465,27 @@ function skipWrapper(tokens, at, name, spec) {
   return { index: i + (spec.skip ?? 0), replace };
 }
 
+// The assignments (NAME=v, NAME+=v, NAME[i]=v) and the keywords (if, then, do, !...) that stand before a command word. They repeat: `! A=1 git` is read as `A=1 git`.
+function skipPrefix(tokens, index) {
+  let start;
+  do {
+    start = index;
+    while (isAssignment(tokens[index] ?? '')) index += 1;
+    while (['if', 'then', 'elif', 'else', 'while', 'until', 'do', '!'].includes(tokens[index])) index += 1;
+  } while (index !== start);
+  return index;
+}
+
+// The index of the first word after the options that start at `from`: an option of NPX_VALUE_OPTIONS takes the next word as its value.
+function skipRunnerOptions(tokens, from) {
+  let next = from;
+  while (next < tokens.length && tokens[next].startsWith('-')) next += NPX_VALUE_OPTIONS.has(tokens[next]) ? 2 : 1;
+  return next;
+}
+
 // The default {} is always a replace string: under xargs, a word with it is the input.
 function commandStart(tokens) {
-  let index = 0;
-  while (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[index] ?? '')) index += 1;
-  while (
-    ['if', 'then', 'elif', 'else', 'while', 'until', 'do', '!'].includes(
-      tokens[index],
-    )
-  ) {
-    index += 1;
-  }
+  let index = skipPrefix(tokens, 0);
 
   let xargs = false;
   let wrapped = false; // a wrapper ran before the command: under xargs its operands can be the input, so the command it runs is not known
@@ -473,9 +499,46 @@ function commandStart(tokens) {
     if (executable === 'git' || executable === 'git.exe')
       return { executable: 'git', index, xargs, text, replace };
 
-    // A brace group runs its commands, so its first word is the command: `{ git push; }`, `time { git push; }`.
+    // A package runner runs its package's command after its options: `npx omc undo`, `npx -p oh-my-claude-sisyphus omc undo`, `npm exec -- omc undo`.
+    // `npx -c TEXT` runs TEXT as a shell text.
+    if (PACKAGE_RUNNERS.has(executable)) {
+      const subcommand = PACKAGE_RUNNERS.get(executable);
+      let next = index + 1;
+      if (subcommand !== null) {
+        next = skipRunnerOptions(tokens, next);
+        if (tokens[next] !== subcommand) return { executable, index, xargs, text, replace };
+        next += 1;
+      }
+      while (next < tokens.length && tokens[next].startsWith('-')) {
+        if (tokens[next] === '-c' || tokens[next] === '--call' || tokens[next].startsWith('--call=')) {
+          const call = tokens[next].startsWith('--call=') ? tokens[next].slice('--call='.length) : tokens.slice(next + 1).join(' ');
+          // Under xargs the input is appended to the text, so what runs is not known.
+          if (xargs) return { executable: 'xargs', index, label: XARGS_LABEL };
+          return { executable: 'text', index: tokens.length, text: joinTexts(text, call) };
+        }
+        next += NPX_VALUE_OPTIONS.has(tokens[next]) ? 2 : 1;
+      }
+      if (!OMC_NAMES.has(commandName(tokens[next] ?? ''))) return { executable, index, xargs, text, replace };
+      index = next;
+      continue;
+    }
+
+    // node and bun run a script: the bridge or the bin of this package is the omc command, and its words are read by omcInvocation.
+    if (SCRIPT_RUNTIMES.has(executable)) {
+      let next = index + 1;
+      while (next < tokens.length && tokens[next].startsWith('-')) next += RUNTIME_VALUE_OPTIONS.has(tokens[next]) ? 2 : 1;
+      if (executable === 'bun' && tokens[next] === 'run') next += 1;
+      if (next < tokens.length && tokens[next].includes(UNDECODED)) return { executable: UNDECODED, index: next };
+      if (next < tokens.length && OMC_SCRIPT.test(tokens[next])) return { executable: 'omc', index: next, xargs, replace };
+      return { executable, index, xargs, text, replace };
+    }
+
+    // The omc command: its words are read by omcInvocation (gitInvocation).
+    if (OMC_NAMES.has(executable)) return { executable: 'omc', index, xargs, replace };
+
+    // A brace group runs its commands, so its first word is the command: `{ git push; }`, `time { git push; }`, `{ A=1 git push; }`.
     if (executable === '{') {
-      index += 1;
+      index = skipPrefix(tokens, index + 1);
       continue;
     }
 
@@ -517,6 +580,8 @@ function commandStart(tokens) {
     }
     if (skipped.replace !== undefined) replace = skipped.replace;
     index = skipped.index;
+    // time is a reserved word of bash: the `!` and the assignments after its options start its pipeline, as after `{` (`time ! git push`).
+    if (executable === 'time') index = skipPrefix(tokens, index);
   }
 
   // Under xargs a wrapper with no command after its options runs the input as its command: `xargs env`, `xargs timeout 5`.
@@ -524,40 +589,58 @@ function commandStart(tokens) {
   return text === undefined ? null : { executable: 'text', index: tokens.length, text };
 }
 
-// Git global options that take their value as the next word. Every other
-// word before the subcommand that starts with "-" is a global option too
-// (--no-pager, -P, --bare, --git-dir=<path>, -C<path>, ...), so it is
-// skipped rather than taken for the subcommand.
-const GIT_GLOBAL_VALUE_OPTIONS = new Set([
-  '-C',
-  '-c',
-  '--git-dir',
-  '--work-tree',
-  '--namespace',
-  '--config-env',
-  '--attr-source',
-  '--shallow-file',
-]);
+// The commands git runs as builtins (git --list-cmds=builtins, git 2.47). git runs a builtin in place of an alias of the same name, and matches the name
+// exactly. A subcommand that is not one of them may be an alias that a setting the guard cannot read defines (unreadableConfig). A name missing here is
+// refused, never allowed, so the list only has to name the builtins that the guard may let through.
+const GIT_BUILTINS = new Set(
+  `add am annotate apply archive bisect blame branch bugreport bundle cat-file check-attr check-ignore check-mailmap check-ref-format checkout
+  checkout--worker checkout-index cherry cherry-pick clean clone column commit commit-graph commit-tree config count-objects credential credential-cache
+  credential-cache--daemon credential-store describe diagnose diff diff-files diff-index diff-tree difftool fast-export fast-import fetch fetch-pack
+  fmt-merge-msg for-each-ref for-each-repo format-patch fsck fsck-objects fsmonitor--daemon gc get-tar-commit-id grep hash-object help hook index-pack
+  init init-db interpret-trailers log ls-files ls-remote ls-tree mailinfo mailsplit maintenance merge merge-base merge-file merge-index merge-ours
+  merge-recursive merge-recursive-ours merge-recursive-theirs merge-subtree merge-tree mktag mktree multi-pack-index mv name-rev notes pack-objects
+  pack-redundant pack-refs patch-id pickaxe prune prune-packed pull push range-diff read-tree rebase receive-pack reflog refs remote remote-ext remote-fd
+  repack replace replay rerere reset restore rev-list rev-parse revert rm send-pack shortlog show show-branch show-index show-ref sparse-checkout stage
+  stash status stripspace submodule--helper switch symbolic-ref tag unpack-file unpack-objects update-index update-ref update-server-info upload-archive
+  upload-archive--writer upload-pack var verify-commit verify-pack verify-tag version whatchanged worktree write-tree`.split(/\s+/),
+);
 
-function gitInvocation(tokens) {
+// The dashed commands that git ships beside its builtins (git-submodule and the scripts of the git package). git runs them before an alias of the same
+// name, as it runs a builtin, so an alias of such a name is not read either.
+const GIT_SHIPPED_COMMANDS = new Set(['filter-branch', 'instaweb', 'mergetool', 'quiltimport', 'request-pull', 'submodule']);
+const runsBeforeAlias = (name) => GIT_BUILTINS.has(name) || GIT_SHIPPED_COMMANDS.has(name);
+
+// inherited: the variables the text that holds this command assigns (the assignments of its other commands, an export before it). The alias lookup of a
+// command that a scanning wrapper runs reads them too.
+function gitInvocation(tokens, inherited = new Map()) {
   const command = commandStart(tokens);
   if (!command) return null;
   if (command.executable === UNDECODED) return { label: UNDECODED_LABEL };
   if (command.label) return { label: command.label };
   if (command.executable === SCANNED || command.executable === PARALLEL) {
-    const label = command.executable === SCANNED ? scanLabel(tokens, command.index) : parallelLabel(tokens, command.index);
+    const label = command.executable === SCANNED ? scanLabel(tokens, command.index, inherited) : parallelLabel(tokens, command.index);
     return label ? { label } : null;
   }
+  if (command.executable === 'omc') return omcInvocation(tokens, command);
   if (command.executable !== 'git') return null;
   let index = command.index + 1;
+  // The directory options in the order git reads them: -C and --work-tree, each with its value.
+  const chdirs = [];
+  // The config settings in the order git reads them: { setting } for -c NAME=VALUE, { env } for --config-env NAME=VAR. aliasValues reads the aliases.
+  const configs = [];
 
   while (index < tokens.length && tokens[index].startsWith('-')) {
     if (tokens[index].includes(UNDECODED)) return { label: UNDECODED_LABEL };
     if (GIT_GLOBAL_VALUE_OPTIONS.has(tokens[index])) {
       // Under xargs the value and the subcommand after it can be the input: `git -C` with the input `. push` is `git -C . push`.
       if (index + 1 >= tokens.length) return command.xargs ? { label: XARGS_LABEL } : null;
+      if (tokens[index] === '-C' || tokens[index] === '--work-tree') chdirs.push(tokens[index + 1]);
+      if (tokens[index] === '-c') configs.push({ setting: tokens[index + 1] });
+      if (tokens[index] === '--config-env') configs.push({ env: tokens[index + 1] });
       index += 2;
     } else {
+      if (tokens[index].startsWith('--work-tree=')) chdirs.push(tokens[index].slice('--work-tree='.length));
+      if (tokens[index].startsWith('--config-env=')) configs.push({ env: tokens[index].slice('--config-env='.length) });
       index += 1;
     }
   }
@@ -566,23 +649,357 @@ function gitInvocation(tokens) {
   if (index >= tokens.length) return command.xargs ? { label: XARGS_LABEL } : null;
   if (tokens[index].includes(UNDECODED)) return { label: UNDECODED_LABEL };
   if (command.xargs && isReplaced(tokens[index], command.replace)) return { label: XARGS_LABEL };
-  return { subcommand: tokens[index], args: tokens.slice(index + 1), xargs: command.xargs };
+  if (tokens[index] === GIT_ALIAS_UNKNOWN) return { label: ALIAS_LABEL };
+  if (!chargeScan(tokens.length - index)) return { label: OVERSIZED_LABEL };
+  // plain: no global option (-C, -c, --git-dir, ...), no option of a wrapper before git (env -C dir, sudo --chdir=dir, nice -n 5) and no xargs
+  // input: the words after the subcommand are all of its arguments, and git runs in the directory of the hook.
+  const wrapperOptions = tokens.slice(0, command.index).some((token) => token.startsWith('-'));
+  const plain = index === command.index + 1 && !command.xargs && !wrapperOptions;
+  return { subcommand: tokens[index], args: tokens.slice(index + 1), xargs: command.xargs, chdirs, plain, index, configs };
+}
+
+// The git aliases. git reads a subcommand that is not a builtin as an alias when its config defines alias.<subcommand>: a -c NAME=VALUE or a
+// --config-env NAME=VAR option of the command, or the GIT_CONFIG_KEY_n and GIT_CONFIG_VALUE_n variables the command text assigns (a prefix, an env
+// word, or an export). The alias runs its value in place of the subcommand, with the words after it. A value that starts with '!' is a shell text.
+// A builtin of the same name wins in git, so the words as they stand are read too (expandGitAliases).
+
+// The label of a git alias the guard cannot read: its value is unknown, the shell may expand it, or its chain is longer than GIT_ALIAS_DEPTH.
+const ALIAS_LABEL = 'git alias to inspect';
+// The subcommand that stands in for a refused alias. No git command has this word.
+const GIT_ALIAS_UNKNOWN = '\u0003alias';
+// The most expansions of one alias chain that are read. A longer chain is refused.
+const GIT_ALIAS_DEPTH = 100;
+// The words of an alias value as git splits them (split_cmdline): blanks separate words, and quotes and backslashes group and escape characters.
+const ALIAS_WORD = /(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]|[^\s'"\\])+/g;
+const ALIAS_QUOTING = /'([^']*)'|"((?:\\[\s\S]|[^"\\])*)"|\\([\s\S])/g;
+// A value the guard reads as it stands. The shell that runs git may expand a $ or a backtick in a value before git reads it, and the guard cannot tell
+// a quoted $ from an unquoted one; an undecoded word is not known either. A value that is not set (null, a --config-env variable the command does not set) is unknown.
+const knownAliasValue = (value) => value !== null && !value.includes(UNDECODED) && !/[$`]/.test(value);
+
+// The words of an alias value, split as git splits them. Null when the value does not split cleanly (an unclosed quote, a trailing backslash) or has no word.
+function splitAliasValue(value) {
+  if (value.replace(ALIAS_WORD, '').trim() !== '') return null;
+  const words = value.match(ALIAS_WORD);
+  if (words === null) return null;
+  return words.map((word) => word.replace(ALIAS_QUOTING, (_, single, double, escaped) => single ?? double?.replace(/\\([\s\S])/g, '$1') ?? escaped));
+}
+
+// The config a text writes or includes is marked here, as a pseudo-assignment: a git config write of an alias or an include, an include key of a setting,
+// or a config file or home the text sets. A non-builtin subcommand of such a text may be an alias that a file the guard does not read defines, so it is refused
+// (expandGitAliases). The name is not an environment variable.
+const CONFIG_WRITTEN = '\u0003config';
+const CONFIG_LOCATION_NAMES = ['GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG', 'HOME', 'XDG_CONFIG_HOME'];
+// The keys that define an alias or include a file, in git config, in -c, or in a GIT_CONFIG_KEY_n. A key the guard cannot read may be one of them.
+const SOURCE_KEY = /^(?:alias|include(?:if)?)\./i;
+const INCLUDE_KEY = /^include(?:if)?\./i;
+// The value of a setting that names an include: a plain value, or one still quoted as GIT_CONFIG_PARAMETERS writes it.
+const INCLUDE_VALUE = /(?:^|')include(?:if)?\./i;
+const CONFIG_READ_OPTIONS = new Set(['--get', '--get-all', '--get-regexp', '--get-urlmatch', '--get-color', '--get-colorbool', '--list', '-l']);
+const CONFIG_WRITE_OPTIONS = new Set(['--add', '--replace-all', '--unset', '--unset-all', '--rename-section', '--remove-section', '--edit', '-e']);
+
+// The arguments of git config that write a key defining an alias or an include. A read (--get, --list) writes nothing, and a key with no value is a read.
+function writesSourceKey(args) {
+  if (args.some((arg) => CONFIG_READ_OPTIONS.has(arg))) return false;
+  const keys = args.filter((arg) => !arg.startsWith('-'));
+  const writes = keys.length >= 2 || args.some((arg) => CONFIG_WRITE_OPTIONS.has(arg));
+  return writes && keys.some((key) => SOURCE_KEY.test(key) || unreadableName(key));
+}
+
+// Whether a simple command is a git config that writes such a key: the subcommand is the first word after the git options.
+function configWrite(words) {
+  const command = commandStart(words);
+  if (command?.executable !== 'git') return false;
+  let index = command.index + 1;
+  while (index < words.length && words[index].startsWith('-')) {
+    index += words[index] === '-c' || words[index] === '--config-env' || GIT_GLOBAL_VALUE_OPTIONS.has(words[index]) ? 2 : 1;
+  }
+  return words[index] === 'config' && writesSourceKey(words.slice(index + 1));
+}
+
+// Whether the git command at `from` reads an include: -c include.NAME=VALUE or --config-env include.NAME=VAR, with the value as its own word or not.
+function includesSource(words, from) {
+  return words.some(
+    (word, index) =>
+      index > from &&
+      (/^--config-env=include(?:if)?\./i.test(word) || (/^(?:-c|--config-env)$/.test(words[index - 1]) && INCLUDE_KEY.test(word))),
+  );
+}
+
+// A NAME=value word that sets a config location (a file, a system, or a home that git reads its config from), or an include: a GIT_CONFIG_KEY_n with
+// an include key, or GIT_CONFIG_PARAMETERS with one.
+function setsSourceWord(word) {
+  const eq = word.indexOf('=');
+  if (eq === -1) return false;
+  const name = word.slice(0, eq);
+  if (CONFIG_LOCATION_NAMES.includes(name)) return true;
+  if (/^GIT_CONFIG_KEY_\d+$/.test(name)) return INCLUDE_VALUE.test(word.slice(eq + 1));
+  return name === 'GIT_CONFIG_PARAMETERS' && INCLUDE_VALUE.test(word.slice(eq + 1));
+}
+
+// The shell assignments that stay for the rest of the text: export, declare, typeset, local and readonly words, and a bare NAME=value (no command word).
+const SHELL_ASSIGNING = new Set(['export', 'declare', 'typeset', 'local', 'readonly']);
+const setsShellSource = (words) => (SHELL_ASSIGNING.has(words[0]) || words.every(isAssignment)) && words.some(setsSourceWord);
+
+// Whether a simple command sets the config its git command reads: a location or an include in its prefix (HOME=x git ..., env HOME=x git ..., or the
+// prefix of a find or a shell that runs git), or an include in the git options. A prefix of another command (docker run -e HOME=x) does not.
+function setsSource(words) {
+  const command = commandStart(words);
+  if (command === null) return false;
+  if (words.slice(0, command.index).some(setsSourceWord)) return true;
+  return command.executable === 'git' && includesSource(words, command.index);
+}
+
+// The variables of one simple command: the text's, plus CONFIG_WRITTEN when the command sets a config source of its own. The other commands of the text
+// read the text's variables only.
+function ownAssigned(words, assigned) {
+  return assigned.has(CONFIG_WRITTEN) || !setsSource(words) ? assigned : new Map(assigned).set(CONFIG_WRITTEN, ['']);
+}
+
+// The variables a command text assigns: each NAME=value word of its commands (a prefix assignment, an env word, or an export). A name given more than once
+// keeps every value, since the value in effect is not known. The values the text inherits (of the text a shell runs) come first.
+function assignedValues(commands, inherited = new Map()) {
+  const assigned = new Map(inherited);
+  for (const words of commands) {
+    for (const word of words) {
+      if (!isAssignment(word)) continue;
+      const eq = word.indexOf('=');
+      const name = word.slice(0, eq);
+      const value = word.slice(eq + 1);
+      // The same assignment read twice (the words of a command, and again through the inherited assignments that hold them) is one value.
+      const values = assigned.get(name) ?? [];
+      if (!values.includes(value)) assigned.set(name, [...values, value]);
+    }
+  }
+  if (writesConfigSource(commands)) assigned.set(CONFIG_WRITTEN, ['']);
+  return assigned;
+}
+
+// Whether a text's commands write a config source, or run a shell text that does, at any depth (sh -c, bash -c, eval, env -S). The git commands after
+// it may run an alias the guard does not read, so they are refused as unknown (expandGitAliases). A text the guard cannot read is taken as writing one.
+// A text a child process runs (sh -c, bash -c, env -S) changes only that process's variables and config, so there only a git config write counts. eval runs
+// in this shell, so its assignments count. The texts are read under a budget of this check: the scan reads the same texts under its own budget and refuses
+// one that is too large, so a text this check cannot read (OVERSIZED) is not taken as writing a source.
+function writesConfigSource(commands) {
+  const previousBudget = activeBudget;
+  activeBudget = freshBudget();
+  try {
+    return writesConfigSourceAt(commands, 0, false);
+  } finally {
+    activeBudget = previousBudget;
+  }
+}
+
+// The wrappers that run their command in this shell: command, builtin and time. Another wrapper, sudo for one, runs its command in a child process, where an
+// assignment does not reach the commands after it.
+const IN_SHELL_WRAPPERS = new Set(['command', 'builtin', 'time']);
+
+// Whether a simple command runs an eval text in this shell: eval is its command word, and the words before it are only assignments, keywords, a { group,
+// and command, builtin or time with their options (command eval, builtin eval, time -p eval, { eval; }). Any other word before eval makes it false.
+function runsInShell(words) {
+  let index = skipPrefix(words, 0);
+  while (words[index] === '{' || IN_SHELL_WRAPPERS.has(words[index])) {
+    const wrapper = words[index] !== '{';
+    index += 1;
+    while (wrapper && index < words.length && words[index].startsWith('-')) index += 1;
+    index = skipPrefix(words, index);
+  }
+  return words[index] === 'eval';
+}
+
+function writesConfigSourceAt(commands, depth, child) {
+  return commands.some((words) => {
+    if (configWrite(words) || (!child && setsShellSource(words)) || depth >= GIT_ALIAS_DEPTH) return true;
+    const text = shellCommand(words);
+    if (text === null || text.includes(OVERSIZED)) return false;
+    if (text.includes(INPUT_TEXT) || text.includes(UNDECODED)) return true;
+    const inShell = runsInShell(words);
+    return writesConfigSourceAt(shellCommands(text), depth + 1, child || !inShell);
+  });
+}
+
+// The aliases a git command defines, by lower-case name, each with its values: the -c and --config-env settings of the command, and each GIT_CONFIG_KEY_n
+// with its GIT_CONFIG_VALUE_n that the command text assigns. Git reads an alias name without case, so alias.R defines r.
+function aliasValues(invocation, assigned) {
+  const aliases = new Map();
+  const define = (key, values) => {
+    const match = /^alias\.(.+)$/i.exec(key);
+    if (match === null) return;
+    const name = match[1].toLowerCase();
+    aliases.set(name, [...(aliases.get(name) ?? []), ...values]);
+  };
+  for (const { setting, env } of invocation.configs) {
+    if (setting !== undefined) {
+      const eq = setting.indexOf('=');
+      if (eq !== -1) define(setting.slice(0, eq), [setting.slice(eq + 1)]);
+    } else {
+      const eq = env.indexOf('=');
+      if (eq !== -1) define(env.slice(0, eq), assigned.get(env.slice(eq + 1)) ?? [null]);
+    }
+  }
+  for (const [name, keys] of assigned) {
+    const number = /^GIT_CONFIG_KEY_(\d+)$/.exec(name)?.[1];
+    if (number === undefined) continue;
+    for (const key of keys) for (const value of assigned.get(`GIT_CONFIG_VALUE_${number}`) ?? []) define(key, [value]);
+  }
+  // GIT_CONFIG_PARAMETERS is the list of -c settings that git exports to the commands it runs (configParameterItems).
+  for (const value of assigned.get('GIT_CONFIG_PARAMETERS') ?? []) {
+    for (const item of configParameterItems(value) ?? []) {
+      const eq = item.indexOf('=');
+      if (eq !== -1) define(item.slice(0, eq), [item.slice(eq + 1)]);
+    }
+  }
+  return aliases;
+}
+
+// The entries of GIT_CONFIG_PARAMETERS. Git writes each entry as a shell word that reads key=value: the key and the value may each be quoted
+// ('alias.r'='reset --hard', a quote inside is written '\''), or the whole entry is one quoted word ('alias.r=reset --hard'). The entries are separated
+// by blanks. Null when the text is not such words.
+const GIT_PARAMETER_WORD = /(?:'[^']*'|\\[\s\S]|[^\s'\\])+/g;
+const GIT_PARAMETER_QUOTING = /'([^']*)'|\\([\s\S])|([^\s'\\]+)/g;
+function configParameterItems(text) {
+  if (text.replace(GIT_PARAMETER_WORD, '').trim() !== '') return null;
+  return [...text.matchAll(GIT_PARAMETER_WORD)].map(([word]) =>
+    word.replace(GIT_PARAMETER_QUOTING, (_, single, escaped, bare) => single ?? escaped ?? bare),
+  );
+}
+
+// A name a shell may change before git reads it: a $ or a backtick, or an undecoded word. The guard does not expand a name, so it cannot read it.
+const unreadableName = (name) => name.includes(UNDECODED) || /[$`]/.test(name);
+
+// Whether a setting that may define an alias cannot be read: a -c setting or a --config-env setting without '=' or with a name that unreadableName
+// refuses; a GIT_CONFIG_KEY_n with such a name, or with no GIT_CONFIG_VALUE_n in the text (its value comes from outside the command); a GIT_CONFIG_PARAMETERS
+// the guard cannot split into key=value entries, or with an entry that has no '=' or such a name.
+function unreadableConfig(invocation, assigned) {
+  for (const { setting, env } of invocation.configs) {
+    const text = setting ?? env;
+    const eq = text.indexOf('=');
+    if (eq === -1 || unreadableName(text.slice(0, eq))) return true;
+  }
+  for (const [name, keys] of assigned) {
+    const number = /^GIT_CONFIG_KEY_(\d+)$/.exec(name)?.[1];
+    if (number === undefined) continue;
+    if (keys.some(unreadableName) || !assigned.has(`GIT_CONFIG_VALUE_${number}`)) return true;
+  }
+  for (const value of assigned.get('GIT_CONFIG_PARAMETERS') ?? []) {
+    const items = configParameterItems(value);
+    if (items === null) return true;
+    if (items.some((item) => item.indexOf('=') === -1 || unreadableName(item.slice(0, item.indexOf('='))))) return true;
+  }
+  return false;
+}
+
+// The commands the words of a git command may run: the words as they stand, then the command each alias of the subcommand expands to. The words
+// as they stand come first, since a builtin of the same name runs in place of the alias.
+function expandGitAliases(tokens, assigned, depth = 0) {
+  // Only a git command has aliases. The words of a scanned wrapper are left to destructiveLabel, so they are scanned and charged to the budget once.
+  if (commandStart(tokens)?.executable !== 'git') return [tokens];
+  const invocation = gitInvocation(tokens, assigned);
+  if (!invocation || invocation.subcommand === undefined) return [tokens];
+  // A builtin, or a dashed command that git ships, runs in place of an alias of its name: the words are read as written.
+  if (runsBeforeAlias(invocation.subcommand)) return [tokens];
+  // A setting this guard cannot read, or a config write or source of this command (CONFIG_WRITTEN), may define the subcommand as an alias: refused.
+  if (assigned.has(CONFIG_WRITTEN) || unreadableConfig(invocation, assigned)) return [tokens, unknownAlias(tokens, invocation)];
+  const aliases = aliasValues(invocation, assigned);
+  const values = aliases.get(invocation.subcommand.toLowerCase());
+  if (values === undefined) return [tokens];
+  // git reads one value per alias name. Several values, which the command gives in more than one place, are not read: each of them would branch the chain.
+  if (values.length > 1) return [tokens, unknownAlias(tokens, invocation)];
+  return [tokens, ...expandAliasValue(tokens, invocation, values[0], aliases, assigned, depth)];
+}
+
+// The words of a git command with the mark of a refused alias in place of its subcommand (gitInvocation refuses them).
+const unknownAlias = (tokens, invocation) => [...tokens.slice(0, invocation.index), GIT_ALIAS_UNKNOWN, ...tokens.slice(invocation.index + 1)];
+
+// The commands one value of an alias runs. A value git splits into words replaces the subcommand, and the words after it stay. A '!' value is a shell
+// text run with the words after the alias as its arguments: git passes its config on to the commands it runs, so every alias the command defines is
+// exported to that text first.
+function expandAliasValue(tokens, invocation, value, aliases, assigned, depth) {
+  if (invocation.xargs || depth >= GIT_ALIAS_DEPTH || !knownAliasValue(value)) return [unknownAlias(tokens, invocation)];
+  if (value.startsWith('!')) {
+    const defined = [...aliases].flatMap(([name, values]) => values.map((known) => [name, known]));
+    if (!defined.every(([, known]) => knownAliasValue(known))) return [unknownAlias(tokens, invocation)];
+    const exported = defined.map(
+      ([name, known], i) => `GIT_CONFIG_KEY_${i}=${shellWord(`alias.${name}`)} GIT_CONFIG_VALUE_${i}=${shellWord(known)}`,
+    );
+    const text = [value.slice(1), ...invocation.args.map(shellWord)].join(' ');
+    return [['sh', '-c', `export GIT_CONFIG_COUNT=${defined.length} ${exported.join(' ')}; ${text}`]];
+  }
+  const words = splitAliasValue(value);
+  if (words === null) return [unknownAlias(tokens, invocation)];
+  return expandGitAliases([...tokens.slice(0, invocation.index), ...words, ...tokens.slice(invocation.index + 1)], assigned, depth + 1);
+}
+
+// The label of a git command read where a scanning wrapper finds it (scanLabel): the words as they stand, then each alias expansion, and the shell
+// text a '!' alias runs.
+// The '!' alias texts being read, one inside another: a text that runs its alias again is read one level deeper. Past GIT_ALIAS_DEPTH levels the chain
+// is refused.
+let aliasTextDepth = 0;
+function aliasTextLabel(text, seen, assigned) {
+  if (aliasTextDepth >= GIT_ALIAS_DEPTH) return ALIAS_LABEL;
+  aliasTextDepth += 1;
+  try {
+    return textLabel(text, seen, assigned);
+  } finally {
+    aliasTextDepth -= 1;
+  }
+}
+
+function aliasedLabel(tokens, assigned) {
+  const [original, ...expanded] = expandGitAliases(tokens, assigned);
+  const label = destructiveLabel(original, assigned);
+  if (label) return label;
+  for (const words of expanded) {
+    const text = shellCommand(words);
+    const expandedLabel = destructiveLabel(words, assigned) ?? (text === null ? null : aliasTextLabel(text, undefined, assigned));
+    if (expandedLabel) return expandedLabel;
+  }
+  return null;
+}
+
+// The omc command discards work in three forms: `checkpoint rollback --force` (it restores the tree and the index and removes the files made after the
+// checkpoint; without --force the command itself refuses a dirty tree), `graph approvals decide ... --rollback ID --force` (the same rollback, run when a
+// denial is recorded), and `undo`, which resets HEAD. The words after the command name decide it.
+// Under xargs the input can add words to the command, so a form the input can complete is refused whatever its static words are.
+function omcInvocation(tokens, command) {
+  const args = tokens.slice(command.index + 1);
+  if (command.xargs && args.some((arg) => isReplaced(arg, command.replace))) return { label: XARGS_LABEL };
+  const [subcommand, action] = args;
+  if (subcommand === undefined) return command.xargs ? { label: XARGS_LABEL } : null;
+  if (subcommand.includes(UNDECODED)) return { label: UNDECODED_LABEL };
+  if (subcommand === 'undo') return { label: LABELS.omcUndo };
+  if (subcommand === 'graph') {
+    if (action !== 'approvals' || args[2] !== 'decide') return null;
+    if (args.some((arg) => arg.includes(UNDECODED))) return { label: UNDECODED_LABEL };
+    const rollback = args.some((arg) => arg === '--rollback' || arg.startsWith('--rollback='));
+    // Under xargs the input can add the rollback or its flag.
+    return command.xargs || (rollback && args.includes('--force')) ? { label: LABELS.omcRollback } : null;
+  }
+  if (subcommand !== 'checkpoint') return null;
+  if (action === undefined) return command.xargs ? { label: XARGS_LABEL } : null;
+  if (action !== 'rollback') return action.includes(UNDECODED) ? { label: UNDECODED_LABEL } : null;
+  if (args.some((arg) => arg.includes(UNDECODED))) return { label: UNDECODED_LABEL };
+  // Without --force the rollback refuses a dirty tree itself; under xargs the input can add the flag.
+  return command.xargs || args.includes('--force') ? { label: LABELS.omcRollback } : null;
 }
 
 // The words of a scanned wrapper (find, strace, su, ...): its options are not read, so every word is read where it stands, and every hit is read,
 // not only the first. A git word starts a git command, a shell word starts its text, and any word that holds shell syntax is read as that text.
-function scanLabel(tokens, from) {
+function scanLabel(tokens, from, inherited = new Map()) {
+  // The assignments of the text (inherited) and of the scanning command itself: a git command the wrapper runs reads the aliases they define.
+  const assigned = ownAssigned(tokens, assignedValues([tokens], inherited));
   for (let j = from; j < tokens.length; j += 1) {
     const word = tokens[j];
     if (word.includes(UNDECODED)) return UNDECODED_LABEL;
     const name = word.split(/[\\/]/).pop().toLowerCase();
     // su, runuser and sg take the command text as --command=TEXT or -cTEXT (one word once the quotes are removed): that text is a shell text.
     const attached = /^--command=/.test(word) ? word.slice('--command='.length) : /^-c./.test(word) ? word.slice(2) : null;
+    const copies = name === 'git' || name === 'git.exe' || SHELL_NAMES.has(name);
+    if (copies && !chargeScan(tokens.length - j)) return OVERSIZED_LABEL;
     const label =
-      (name === 'git' || name === 'git.exe' ? destructiveLabel(tokens.slice(j)) : null) ??
-      (SHELL_NAMES.has(name) ? shellLabel(tokens.slice(j)) : null) ??
-      parsedDestructiveLabel(word) ??
-      (attached === null ? null : textLabel(attached));
+      (name === 'git' || name === 'git.exe' || name === 'npx' || OMC_NAMES.has(name) ? aliasedLabel(tokens.slice(j), assigned) : null) ??
+      (SHELL_NAMES.has(name) ? shellLabel(tokens.slice(j), assigned) : null) ??
+      parsedDestructiveLabel(word, undefined, assigned) ??
+      (attached === null ? null : textLabel(attached, undefined, assigned));
     if (label) return label;
   }
   return null;
@@ -636,7 +1053,7 @@ function shellHasScriptOption(command) {
   const index = command.findIndex((word) => SHELL_NAMES.has(commandName(word)));
   const executable = commandName(command[index]);
   const spec = SHELL_OPTIONS.get(executable) ?? POSIX_SHELL_OPTIONS;
-  return spec.readings.every((nextValue) => readShellOptions({ index, executable, xargs: false }, command, spec, nextValue).scripted);
+  return spec.readings.every((nextValue) => readShellOptions({ index, executable, xargs: false }, command, spec, nextValue, activeBudget ?? freshBudget()).scripted);
 }
 
 // parallel with the sources the guard reads (::: or :::+): each job is the command with one value of each source appended, or with the values substituted for
@@ -690,26 +1107,16 @@ function parallelLabel(tokens, from) {
 }
 
 // The label of a shell text read by a wrapper or a shell: the input decides it, an undecoded word cannot be read again, or it is read.
-function textLabel(text, seen) {
+function textLabel(text, seen, inherited) {
+  if (text.includes(OVERSIZED)) return OVERSIZED_LABEL;
   if (text.includes(INPUT_TEXT)) return INPUT_LABEL;
   if (text.includes(UNDECODED)) return UNDECODED_LABEL;
-  return parsedDestructiveLabel(text, seen);
+  return parsedDestructiveLabel(text, seen, inherited);
 }
 
-function shellLabel(tokens) {
+function shellLabel(tokens, inherited = new Map()) {
   const text = shellCommand(tokens);
-  return text === null ? null : textLabel(text);
-}
-
-// The script of a shell's -c (the word after the option), or the text of its --command=TEXT: INPUT_TEXT when the input decides it. Under xargs, a
-// script that uses the positional parameters or the replace string, or a script that is missing (the input is the script); otherwise, a script that
-// uses the positional parameters while words follow it (followed: their values are those words). What runs is not known then, so it is refused.
-function shellScript(command, script, followed) {
-  if (script === undefined) return command.xargs ? INPUT_TEXT : null;
-  const fromInput = command.xargs
-    ? POSITIONAL.test(script) || (command.replace !== undefined && script.includes(command.replace))
-    : POSITIONAL.test(script) && followed;
-  return fromInput ? INPUT_TEXT : script;
+  return text === null ? null : textLabel(text, undefined, inherited);
 }
 
 // The shell text a command runs: the text of its wrappers (eval, env -S, a text option, watch) and the text of a shell's -c, joined with a
@@ -718,101 +1125,40 @@ function shellCommand(tokens) {
   const command = commandStart(tokens);
   if (!command) return null;
   const texts = command.text === undefined ? [] : [command.text];
+  const budget = activeBudget ?? freshBudget();
   if (SHELL_NAMES.has(command.executable)) {
     const spec = SHELL_OPTIONS.get(command.executable) ?? POSIX_SHELL_OPTIONS;
-    const readings = spec.readings.map((nextValue) => readShellOptions(command, tokens, spec, nextValue));
-    for (const reading of readings) texts.push(...reading.texts);
+    const readings = spec.readings.map((nextValue) => readShellOptions(command, tokens, spec, nextValue, budget));
+    for (const reading of readings) appendAll(texts, reading.texts);
+    if (budget.remaining < 0) return OVERSIZED;
     // Under xargs a shell with no script in any reading runs the input: its script, or the files it names (xargs sh, xargs bash -x, xargs bash file).
     if (command.xargs && !readings.some((reading) => reading.scripted)) texts.push(INPUT_TEXT);
   }
   return texts.length > 0 ? texts.join('\n') : null;
 }
 
-// Reads the options of a shell command from the words after its name: the script (the value of -c or --command), the text fish runs first (the value
-// of -C or --init-command), and the values of the options that are skipped. nextValue: a value letter takes the next word even when more letters follow
-// in its word (-oc pipefail); otherwise it takes the rest of its word, or the next word when the rest is empty. Returns the texts it found and whether a script decided them.
-function readShellOptions(command, tokens, spec, nextValue) {
-  const texts = [];
-  let scripted = false; // the script has decided the text, or an undecoded word may stand for it
-  const add = (text) => {
-    if (text !== null) texts.push(text);
-  };
-  for (let index = command.index + 1; index < tokens.length; index += 1) {
-    const option = tokens[index];
-    if (option.includes(UNDECODED)) {
-      texts.push(UNDECODED); // this word may be -c, or the script: the text that runs is not known
-      scripted = true;
-      break;
-    }
-    if (option === '--') continue;
-    if (option.startsWith('--')) {
-      // A long option takes its value after = or in the next word. The text of the script ends the options; the words after it are its positional
-      // parameters. The text of an init option (fish --init-command) is read, and the options go on.
-      const eq = option.indexOf('=');
-      const name = eq === -1 ? option : option.slice(0, eq);
-      const isScript = longOption(spec.scriptLong, name) !== undefined;
-      if (isScript || longOption(spec.initLong, name) !== undefined) {
-        const attached = eq === -1 ? undefined : option.slice(eq + 1);
-        const valueIndex = attached === undefined ? index + 1 : index;
-        add(shellScript(command, attached ?? tokens[valueIndex], valueIndex + 1 < tokens.length));
-        if (attached === undefined) index += 1;
-        if (isScript) {
-          scripted = true;
-          if (!spec.optionsAfterScript) break;
-        }
-      } else if (eq === -1 && longOption(spec.valueLong, name) !== undefined) {
-        index += 1; // the value is the next word: bash --rcfile FILE -c TEXT
-      }
-      continue;
-    }
-    if (option[0] !== '-' && option[0] !== '+') break; // a word that is no option: the script file, or an argument of it
-    // A short option cluster. The script letter takes the rest of its word as text too where the shell does (fish), otherwise the next word is the
-    // script (bash -lc TEXT); a value letter follows nextValue.
-    let scriptNext = false; // the script is the next word after the values of this cluster
-    let ended = false; // a letter took the rest of the cluster as its value
-    const letters = option.slice(1);
-    for (let k = 0; k < letters.length && !ended; k += 1) {
-      const letter = letters[k];
-      const rest = letters.slice(k + 1);
-      if (letter === spec.init || (spec.textRest && letter === spec.script)) {
-        // fish -C TEXT runs TEXT before its script; fish -cTEXT is the script in the rest of its word.
-        const valueIndex = rest === '' ? index + 1 : index;
-        add(shellScript(command, rest === '' ? tokens[valueIndex] : rest, valueIndex + 1 < tokens.length));
-        if (rest === '') index += 1;
-        if (letter === spec.script) scripted = true;
-        ended = true;
-      } else if (letter === spec.script) {
-        // The rest of a -c word is read as text too (conservative: dash rejects -c'...'), and the script is the next word.
-        if (rest !== '') add(shellScript(command, rest, true));
-        scriptNext = true;
-      } else if (spec.value.includes(letter)) {
-        if (nextValue) {
-          index += 1; // -oc pipefail: pipefail is the value, and the letters after o are still read
-        } else {
-          if (rest === '') index += 1;
-          ended = true;
-        }
-      } else if (spec.valueRest.includes(letter)) {
-        ended = true; // csh -DFOO: the rest of the word is the value, and no next word is taken
-      }
-    }
-    if (scripted && !spec.optionsAfterScript) break;
-    if (scriptNext) {
-      const valueIndex = index + 1;
-      add(shellScript(command, tokens[valueIndex], valueIndex + 1 < tokens.length));
-      index = valueIndex;
-      scripted = true;
-      break;
-    }
-  }
-  return { texts, scripted };
+// The long options the verdict tests, per subcommand. git takes any unique prefix of a long option (reset --har, clean --f, branch --forc), so a
+// word that abbreviates one of them is read as that option; the verdict tests the full name.
+const RESET_LONGS = ['--hard'];
+const CLEAN_LONGS = ['--force', '--dry-run', '--no-dry-run', '--exclude', '--no-force', '--no-interactive', '--no-quiet'];
+const BRANCH_LONGS = ['--delete', '--force', '--format', '--set-upstream', '--set-upstream-to', '--show-current', '--sort'];
+
+// The long option a word names, with the value it carries (--exclude=x): the full name of the option of longs that it abbreviates, or the word as written.
+function fullLongOption(word, longs) {
+  if (!word.startsWith('--')) return word;
+  const eq = word.indexOf('=');
+  const name = eq === -1 ? word : word.slice(0, eq);
+  // The list makes an abbreviation unique only when git does too (each list holds every long option of its command that starts with the prefix
+  // of a tested one, as git 2.47 lists them). An abbreviation the list leaves open is read as written, and git refuses it.
+  const full = longs.filter((long) => long.startsWith(name)).length === 1 ? longOption(longs, name) : undefined;
+  return full === undefined ? word : full + word.slice(name.length);
 }
 
-function optionsBeforeSeparator(args, valueOptions = []) {
+function optionsBeforeSeparator(args, valueOptions = [], longs = []) {
   const values = new Set(valueOptions);
   const options = [];
   for (let index = 0; index < args.length && args[index] !== '--'; index += 1) {
-    const option = args[index];
+    const option = fullLongOption(args[index], longs);
     options.push(option);
     if (values.has(option)) index += 1;
   }
@@ -836,20 +1182,162 @@ function containsForceFlag(options, valueOptions = []) {
   );
 }
 
+// git's dry run is a boolean: -n and --dry-run set it, --no-dry-run clears it, and the last of them given decides.
+function cleanDryRun(options) {
+  let dryRun = false;
+  for (const option of options) {
+    if (option === '--no-dry-run') {
+      dryRun = false;
+    } else if (option === '--dry-run' || hasShortOption([option], 'n', ['e'])) {
+      dryRun = true;
+    }
+  }
+  return dryRun;
+}
+
 // The subcommands whose flags and pathspecs decide the verdict: an undecoded argument of one of them may be such a flag or pathspec.
 const DESTRUCTIVE_SUBCOMMANDS = new Set(['reset', 'clean', 'branch', 'checkout', 'restore']);
 
-function destructiveLabel(tokens) {
-  const invocation = gitInvocation(tokens);
+// The value options of git commit: the word after one is its value, whatever it looks like (-m "--no-verify" is a message). A letter in a short
+// cluster takes the rest of the word, or the next word when the cluster ends there (-am "msg"). -u and -S take an attached value only, so they end the cluster.
+const COMMIT_VALUE_OPTIONS = new Set([
+  '--message', '--file', '--author', '--date', '--template', '--cleanup', '--reuse-message', '--reedit-message', '--squash', '--fixup', '--trailer',
+  '--pathspec-from-file',
+]);
+const COMMIT_VALUE_LETTERS = 'mFCct';
+// A git commit whose option words do not decode: one of them may be the hook-bypass flag (commitLabel).
+const COMMIT_UNDECODED_LABEL = 'git commit with an ambiguous ANSI-C word to inspect';
+// git commit is checked only when OMC_GIT_GUARDRAILS=1 is set, and that is the only switch that blocks it: without it no commit label is
+// computed, so the search for the first destructive label goes on to the later commands of the line (an unattended mode blocks those).
+// Read once: the hook runs as one process per call.
+const COMMIT_CHECKS = process.env.OMC_GIT_GUARDRAILS === '1';
+// The labels of git commit. A commit is never snapshotted: it discards no work.
+const COMMIT_LABELS = new Set([LABELS.commit, COMMIT_UNDECODED_LABEL]);
+
+// A word of git commit that holds an ANSI-C part which does not decode. The letters before that part are read: -m, -am and --message= take the rest of
+// the word as the message, so the word is not the flag (null). A flag letter read before the part is the flag. Otherwise the word cannot be read.
+function undecodedCommitArg(arg) {
+  const prefix = arg.slice(0, arg.indexOf(UNDECODED));
+  if (prefix === '--message=') return null;
+  if (!/^-[^-]+$/.test(prefix)) return COMMIT_UNDECODED_LABEL;
+  for (let i = 1; i < prefix.length; i += 1) {
+    const letter = prefix[i];
+    if (letter === 'n') return LABELS.commit;
+    // A value letter, -u and -S take the rest of the word as their value: the undecoded part is that value.
+    if (COMMIT_VALUE_LETTERS.includes(letter) || letter === 'u' || letter === 'S') return null;
+  }
+  return COMMIT_UNDECODED_LABEL;
+}
+
+// The hook-bypass flag of git commit among its options (before --): --no-verify, any unambiguous prefix of it from --no-v, or -n, also in a short cluster
+// before a value letter (-an, -nm). -mn is -m with the value n, not the flag. Under xargs the input can add the flag, so any commit is refused.
+function commitLabel(args, xargs) {
+  if (!COMMIT_CHECKS) return null;
+  if (xargs) return LABELS.commit;
+  for (let index = 0; index < args.length && args[index] !== '--'; index += 1) {
+    const arg = args[index];
+    // A word that may be an option (it starts with a dash, or with a word whose escapes do not decode) is not known when it does not decode.
+    if (arg.includes(UNDECODED) && (arg.startsWith('-') || arg.startsWith(UNDECODED))) {
+      const label = undecodedCommitArg(arg);
+      if (label) return label;
+      continue;
+    }
+    if (arg.length >= 6 && '--no-verify'.startsWith(arg)) return LABELS.commit;
+    if (COMMIT_VALUE_OPTIONS.has(arg)) {
+      index += 1;
+      continue;
+    }
+    if (!/^-[^-]+$/.test(arg)) continue;
+    for (let i = 0; i < arg.length - 1; i += 1) {
+      const letter = arg[i + 1];
+      if (letter === 'n') return LABELS.commit;
+      if (COMMIT_VALUE_LETTERS.includes(letter)) {
+        if (i + 1 === arg.length - 1) index += 1;
+        break;
+      }
+      if (letter === 'u' || letter === 'S') break;
+    }
+  }
+  return null;
+}
+
+// A simple command's words without its redirections: an operator word (>, 2>, &>) and its target, or an attached target (>/tmp/log). The
+// shell text split of shellCommands keeps them as words, so the push arguments are read without them.
+const REDIRECTION_WORD = /^(?:\d*|&)[<>]/;
+const REDIRECTION_OPERATOR = /^(?:\d*|&)[<>]+&?$/;
+function withoutRedirections(args) {
+  const words = [];
+  for (let i = 0; i < args.length; i += 1) {
+    if (!REDIRECTION_WORD.test(args[i])) {
+      words.push(args[i]);
+      continue;
+    }
+    if (REDIRECTION_OPERATOR.test(args[i])) i += 1; // the target is the next word
+  }
+  return words;
+}
+
+// Whether a checkout or restore pathspec names the whole tree, so the command discards every dirty tracked file. Git reads the magic
+// first: `:/` and `:(top)` anchor the pattern at the top. The rest is resolved the way git resolves it: `.` and empty segments drop out,
+// and `..` cancels the segment before it. Nothing left names every path, and so does one segment made of stars and question marks with a
+// star (`*`, `**`, `?*`, `*?`) or `[!/]*` or `[^/]*`. Under `:(glob)`, where a star stays inside one segment, a run of `**` and `*` segments that starts
+// with `**` (`**/*`) names every path too; without glob magic `**/*` matches only the paths with a slash, so it passes. A `..` above the top
+// is dropped as well: the directory the command runs in is not known here, so the rest is judged alone. Other magic words are ignored, so
+// `:(glob)*`, which names only the top level, is refused too, a conservative extra refusal. An empty string names nothing here, so a word that a
+// substitution leaves empty is never the whole tree.
+const ONE_SEGMENT_EVERY_PATH = /^(?:\[[!^]\/\])?[*?]*\*[*?]*$/;
+function namesWholeTree(pathspec) {
+  if (pathspec === '') return false;
+  let pattern = pathspec;
+  let glob = false;
+  if (pattern.startsWith(':(')) {
+    const close = pattern.indexOf(')');
+    if (close === -1) return false;
+    glob = pattern.slice(2, close).split(',').includes('glob');
+    pattern = pattern.slice(close + 1);
+  } else if (pattern.startsWith(':')) {
+    const magic = /^[!^/]*/.exec(pattern.slice(1))[0];
+    pattern = pattern.slice(1 + magic.length);
+    if (pattern.startsWith(':')) pattern = pattern.slice(1); // the colon that ends a short magic
+  }
+  const segments = [];
+  for (const segment of pattern.split('/')) {
+    if (segment === '' || segment === '.') continue;
+    if (segment === '..') segments.pop();
+    else segments.push(segment);
+  }
+  if (segments.length === 0) return true;
+  // Tested as one string: a slash inside brackets (`[!/]*`) is not a separator, so the split above cut that word in two. Joining the normalized
+  // segments back gives the whole pattern as git reads it, `./[!/]*` included.
+  if (ONE_SEGMENT_EVERY_PATH.test(segments.join('/'))) return true;
+  return glob && segments[0] === '**' && segments.every((segment) => segment === '**' || segment === '*');
+}
+
+// Whether a pathspec carries exclude magic (`:!foo`, `:^foo`, `:/!foo`, `:(exclude)foo`): git takes those paths out of the others.
+function excludesPath(pathspec) {
+  if (pathspec.startsWith(':(')) {
+    const close = pathspec.indexOf(')');
+    return close !== -1 && pathspec.slice(2, close).split(',').includes('exclude');
+  }
+  if (pathspec.startsWith(':')) return /[!^]/.test(/^[!^/]*/.exec(pathspec.slice(1))[0]);
+  return false;
+}
+
+// topLevel: the tokens are one simple command of the command line itself, not a command that a wrapper or a shell text runs. Only such a push
+// can be exempt under the team PR flow: its wrapper and directory were read by scripts/lib/pr-flow-guard.mjs, which refuses the rest.
+function destructiveLabel(tokens, inherited = new Map(), topLevel = false) {
+  const invocation = gitInvocation(tokens, inherited);
   if (!invocation) return null;
   if (invocation.label) return invocation.label;
 
-  const { subcommand, args, xargs } = invocation;
+  const { subcommand, args, xargs, plain } = invocation;
   // Under xargs a word of the input completes these subcommands into the destructive form, so the form is refused whatever the static words are.
   if (xargs && XARGS_LABELS.has(subcommand)) return XARGS_LABELS.get(subcommand);
   if (DESTRUCTIVE_SUBCOMMANDS.has(subcommand) && args.some((arg) => arg.includes(UNDECODED))) return UNDECODED_LABEL;
 
   if (subcommand === 'push') {
+    // Under the team PR flow the worker's own branch is pushed by design; main has already refused every other push.
+    if (activePrFlow && topLevel && plain && pushAllowed(withoutRedirections(args), activePrFlow)) return null;
     const options = optionsBeforeSeparator(args, [
       '--repo',
       '--push-option',
@@ -863,21 +1351,22 @@ function destructiveLabel(tokens) {
       : LABELS.push;
   }
 
+  if (subcommand === 'commit') return commitLabel(args, xargs);
+
   if (subcommand === 'reset') {
-    const options = optionsBeforeSeparator(args);
+    const options = optionsBeforeSeparator(args, [], RESET_LONGS);
     return options.includes('--hard') ? LABELS.hardReset : null;
   }
 
   if (subcommand === 'clean') {
-    const options = optionsBeforeSeparator(args, ['-e', '--exclude']);
-    const dryRun =
-      options.includes('--dry-run') || hasShortOption(options, 'n', ['e']);
+    const options = optionsBeforeSeparator(args, ['-e', '--exclude'], CLEAN_LONGS);
+    const dryRun = cleanDryRun(options);
     const force = containsForceFlag(options, ['e']);
     return force && !dryRun ? LABELS.clean : null;
   }
 
   if (subcommand === 'branch') {
-    const options = optionsBeforeSeparator(args, ['--format', '--sort']);
+    const options = optionsBeforeSeparator(args, ['--format', '--sort'], BRANCH_LONGS);
     const deletes = options.some(
       (option) =>
         option === '--delete' ||
@@ -914,12 +1403,24 @@ function destructiveLabel(tokens) {
               !(index > 0 && valueOptions.has(args[index - 1])),
           )
         : pathspecArgs;
-    if (pathspecs.includes('.')) {
+    // An empty word is a substitution (or a quoted empty string) the guard cannot read: it names nothing, in checkout and restore alike.
+    // After `--` exclude magic only takes paths out of the positive pathspecs (`-- src ':!src/gen'` narrows src). Without `--`, or when no
+    // positive pathspec is named, git checks out every path but the excluded ones, so exclude magic is refused.
+    const refused =
+      separator === -1
+        ? pathspecs.some((pathspec) => excludesPath(pathspec) || namesWholeTree(pathspec))
+        : pathspecs.filter((pathspec) => !excludesPath(pathspec)).some(namesWholeTree) ||
+          (pathspecs.every(excludesPath) && pathspecs.length > 0);
+    if (refused) {
       return subcommand === 'checkout' ? LABELS.checkout : LABELS.restore;
     }
   }
 
   return null;
+}
+
+function appendAll(target, source) {
+  for (const item of source) target.push(item);
 }
 
 // The splitter above stays the first detector. The shared parser (scripts/lib/shell-parse.mjs) is the second one and
@@ -928,25 +1429,87 @@ function destructiveLabel(tokens) {
 // substitution in an arithmetic expansion or an array assignment) is still caught. The two verdicts only add up: a
 // command blocked today stays blocked, except a substitution after a $( or a backtick that the splitter cannot close: shellCommands
 // takes none from there, and the second detector decides them.
-function destructiveCommandLabel(command) {
-  const commands = shellCommands(command);
-  for (let index = 0; index < commands.length; index += 1) {
-    const tokens = commands[index];
-    const nestedCommand = shellCommand(tokens);
-    if (nestedCommand !== null) commands.push(...shellCommands(nestedCommand));
-    const label = destructiveLabel(tokens);
-    if (label) return label;
+// The directory a destructive command acts on, and the arguments of its subcommand. The result is { label, dir, gitArgs, targetUncertain }:
+// dir is the directory git runs in (cwd when nothing moves it), gitArgs the arguments after the subcommand (the removal options of clean), and
+// targetUncertain is true when dir may not be the directory git acts on: a nested shell text, a label the guard cannot read, or a directory
+// that is an expansion or an empty word. The label is what the guard reports; the directory is what the snapshot of the worktree reads.
+function destructiveCommandLabel(command, cwd) {
+  const previousBudget = activeBudget;
+  activeBudget = freshBudget();
+  try {
+    const commands = shellCommands(command);
+    const topLevel = commands.length;
+    // The variables the command assigns: the environment its git commands read their aliases from.
+    const assigned = assignedValues(commands);
+    // A cd or pushd before the destructive command moves the directory of the commands after it. Parentheses and pipes run a command in a
+    // subshell, which this reading does not follow: a cd in such a text makes the directory uncertain.
+    const grouped = /[()|]/.test(command);
+    let location = { dir: cwd, uncertain: false };
+    let oversized = false;
+    for (let index = 0; index < commands.length; index += 1) {
+      const own = ownAssigned(commands[index], assigned);
+      for (const tokens of expandGitAliases(commands[index], own)) {
+        const nestedCommand = shellCommand(tokens);
+        if (nestedCommand !== null) {
+          if (nestedCommand.includes(OVERSIZED)) oversized = true;
+          else appendAll(commands, shellCommands(nestedCommand));
+        }
+        // Only the words as written are a command of the command line: the command an alias expands to is not exempt under the team PR flow.
+        const label = destructiveLabel(tokens, own, index < topLevel && tokens === commands[index]);
+        // A commit label is decided by the second detector alone (parsedDestructiveLabel, the fallback below). The splitter may cut a commit
+        // message at an apostrophe, so the search goes on: a destructive command later in the same line still blocks.
+        if (label && !COMMIT_LABELS.has(label)) {
+          return index < topLevel
+            ? destructiveTarget(label, tokens, location)
+            : { label, dir: location.dir, gitArgs: gitTarget(tokens)?.args ?? null, targetUncertain: true };
+        }
+      }
+      if (index < topLevel) location = moveLocation(location, commands[index], grouped);
+    }
+    if (oversized) return { label: OVERSIZED_LABEL, dir: location.dir, gitArgs: null, targetUncertain: true };
+    activeBudget = freshBudget();
+    // The second detector starts from the variables of the whole command, here-document lines included, as the first one reads them. A nested body
+    // is read once for each set of variables it inherits, and each reading is charged to the text budget (see parsedDestructiveLabel).
+    const label = parsedDestructiveLabel(command, new Set(), assigned, true);
+    return label ? { label, dir: cwd, gitArgs: null, targetUncertain: true } : null;
+  } finally {
+    activeBudget = previousBudget;
   }
-  return parsedDestructiveLabel(command);
 }
 
-// A plain {name} word (no quotes, no escapes): bash reads it as a descriptor variable when a redirection follows it.
-function isDescriptorName(token) {
-  return (
-    token.parts.length === 1 &&
-    token.parts[0].kind === 'lit' &&
-    /^\{[A-Za-z_][A-Za-z0-9_]*\}$/.test(token.parts[0].text)
-  );
+// A path that is read as written: no expansion, no home, no glob, not empty, and not an option of cd (cd -P, cd -).
+const LITERAL_PATH = /^[^-$`~*?[{][^$`~*?[{]*$/;
+
+function gitTarget(tokens) {
+  const invocation = gitInvocation(tokens);
+  return invocation && invocation.subcommand !== undefined ? invocation : null;
+}
+
+function destructiveTarget(label, tokens, location) {
+  const command = commandStart(tokens);
+  // An omc command has no git -C: it runs in the directory of the shell, which the guard tracks. Only an xargs input can make that uncertain.
+  if (command?.executable === 'omc') return { label, dir: location.dir, gitArgs: null, targetUncertain: location.uncertain || command.xargs === true };
+  const invocation = gitTarget(tokens);
+  if (invocation === null) return { label, dir: location.dir, gitArgs: null, targetUncertain: true };
+  let dir = location.dir;
+  // Under xargs the input can add words to the command (its arguments, a clean option): the arguments read here may not be the ones that run.
+  let uncertain = location.uncertain || invocation.xargs === true;
+  for (const value of invocation.chdirs) {
+    if (LITERAL_PATH.test(value)) dir = resolve(dir, value);
+    else uncertain = true;
+  }
+  return { label, dir, gitArgs: invocation.args, targetUncertain: uncertain };
+}
+
+// The directory after a top-level command: cd and pushd move it to their literal path, and anything else that moves it (popd, a cd
+// without a literal path) leaves it unknown.
+function moveLocation(location, tokens, grouped) {
+  if (tokens[0] === 'cd' || tokens[0] === 'pushd') {
+    if (grouped || tokens[1] === undefined || !LITERAL_PATH.test(tokens[1])) return { dir: location.dir, uncertain: true };
+    return { dir: resolve(location.dir, tokens[1]), uncertain: location.uncertain };
+  }
+  if (tokens[0] === 'popd') return { dir: location.dir, uncertain: true };
+  return location;
 }
 
 // The value of a word as bash reads it: quote removal as wordValue does it, and each $'...' part decoded by ansiValue. A part that
@@ -960,18 +1523,28 @@ function decodedWordValue(word, source) {
 // redirection is the target of that redirection, not an argument of the command. A substitution inside it still runs,
 // so it is listed. The here-document bodies come last: an unquoted body is expanded like a double-quoted string, so its
 // substitutions run, and the body itself is not a command. A quoted body has no parts and is skipped.
-function parsedSubcommands(source, tokens, heredocs = []) {
+// A nested token list (a $(...) or a backtick text) is parsed once: the pipelines that hold a here-document read it again through their
+// subcommands, and it is the same tokens each time.
+const nestedSubcommands = new WeakMap();
+// withNested false reads only the simple commands of the tokens, not those in their substitutions.
+function parsedSubcommands(source, tokens, heredocs = [], withNested = true) {
   const subs = [];
   let current = [];
   let pending = [];
   let target = false;
   const nested = (parts) => {
+    if (!withNested) return;
     for (const part of parts) {
       if (part.tokens) {
-        // A backtick text is a command text of its own, with the here-documents read inside it.
-        const backtick = part.kind === 'backtick';
-        const text = backtick ? part.text.replace(/\\([`\\$])/g, '$1') : source;
-        pending.push(...parsedSubcommands(text, part.tokens, backtick ? part.heredocs : []));
+        let nestedSubs = nestedSubcommands.get(part.tokens);
+        if (nestedSubs === undefined) {
+          // A backtick text is a command text of its own, with the here-documents read inside it.
+          const backtick = part.kind === 'backtick';
+          const text = backtick ? part.text.replace(/\\([`\\$])/g, '$1') : source;
+          nestedSubs = parsedSubcommands(text, part.tokens, backtick ? part.heredocs : []);
+          nestedSubcommands.set(part.tokens, nestedSubs);
+        }
+        appendAll(pending, nestedSubs);
       }
       if (part.parts) nested(part.parts);
     }
@@ -993,23 +1566,23 @@ function parsedSubcommands(source, tokens, heredocs = []) {
       target = token.value !== '<<' && token.value !== '<<-';
     } else if (token.type === 'op') {
       if (current.length) subs.push(current);
-      subs.push(...pending);
+      appendAll(subs, pending);
       current = [];
       pending = [];
       target = false;
     }
   }
   if (current.length) subs.push(current);
-  subs.push(...pending);
+  appendAll(subs, pending);
   pending = [];
   for (const doc of heredocs) {
     if (!doc.quoted && doc.parts) nested(doc.parts);
   }
-  subs.push(...pending);
+  appendAll(subs, pending);
   return subs;
 }
 
-// Each text is checked once per call. A text that appears twice (a bash -c string nested in a substitution) returns
+// Each text is checked once per call and set of inherited assignments. A text that appears twice (a bash -c string nested in a substitution) returns
 // null the second time, as it did the first time: a label would have ended the call. Without this, nested bash -c
 // strings double the work at every level.
 // A text nested deeper than the tokenizer goes (too-deep) is not read to its end, so this guard cannot tell whether a git command
@@ -1049,37 +1622,204 @@ const XARGS_LABELS = new Map([
 // another here-document included) and, recursively, among those of every backtick text in the text, in the tokens and in the bodies.
 function hasUnterminatedHeredoc(tokens, heredocs) {
   if (heredocs.some((h) => !h.terminated)) return true;
-  let found = false;
-  const visit = (part) => {
-    if (!found && part.kind === 'backtick' && hasUnterminatedHeredoc(part.tokens, part.heredocs)) found = true;
-  };
-  walkBashParts(tokens, visit);
-  for (const h of heredocs) if (h.parts) walkParts(h.parts, visit);
+  const inBodies = heredocs.flatMap((h) => (h.parts ? heldLists(h.parts) : []));
+  return unterminatedBacktick(tokenLists(tokens)) || unterminatedBacktick(inBodies);
+}
+
+// True when one of the lists holds, at any depth, a backtick text with a here-document that has no closing line. A $(...) is entered, and
+// the backtick texts in it are checked with their own here-documents (the walk enters each list once).
+function unterminatedBacktick(lists) {
+  return lists.some((part) =>
+    part.kind === 'backtick' ? hasUnterminatedHeredoc(part.tokens, part.heredocs) : unterminatedBacktick(tokenLists(part.tokens)),
+  );
+}
+
+// The parts a part list holds that are token lists ($(...) and backtick texts), at any depth, without entering one: the caller reads
+// each list with its own text. Walking through the lists would read a list once per enclosing list.
+function heldLists(parts, found = []) {
+  for (const part of parts) {
+    if (part.tokens) found.push(part);
+    if (part.parts) heldLists(part.parts, found);
+  }
   return found;
 }
 
-function parsedDestructiveLabel(command, seen = new Set()) {
-  if (seen.has(command)) return null;
-  seen.add(command);
+// The token lists held by the words and the redirection targets of a token list (see heldLists).
+function tokenLists(tokens) {
+  const found = [];
+  for (const token of tokens) {
+    if (token.type === 'word') heldLists(token.parts, found);
+    else if (token.type === 'redir' && token.target) heldLists(token.target.parts, found);
+  }
+  return found;
+}
+
+// The here-documents of a text by the position of their << token: redirStart is the start of that token, so a token finds its here-document
+// by one lookup.
+const heredocsByStart = (heredocs) => new Map(heredocs.map((h) => [h.redirStart, h]));
+
+// The operators that join the commands of one pipeline: a here-document fed through them reaches the next command.
+const PIPELINE_JOINS = new Set(['|', '|&']);
+// The operators that end a pipeline outside a group (pipelinesOf). A newline ends one too, unless a join stands before it.
+const LIST_ENDS = new Set([';', '&&', '||', '&', ';;', ';&', ';;&']);
+
+// The here-documents whose body a shell runs as its script: the redirection sits in a pipeline that holds a shell command (bash <<EOF,
+// cat <<EOF | sh). The body is then command text, which the splitter reads as lines. A body fed to any other command is data (cat > file <<EOF).
+// Each entry is { text, sourced }; sourced is true when such a shell sets a config source of its own (HOME=x bash <<EOF, see setsSource).
+// The substitutions of the text are read the same way, each with the here-documents of its own text (a backtick text has its own; a $(...)
+// shares the here-documents of the text that holds it). docAt maps the start of a here-document's << token to the here-document.
+function scriptBodies(source, tokens, docAt) {
+  const bodies = [];
+  for (const pipeline of pipelinesOf(source, tokens)) {
+    const docs = pipeline.flatMap((token) => (token.type === 'redir' && docAt.has(token.start) ? [docAt.get(token.start)] : []));
+    const shells = docs.length > 0 ? pipelineShells(source, pipeline) : [];
+    if (shells.length === 0) continue;
+    const sourced = shells.some(setsSource);
+    appendAll(bodies, docs.map((doc) => ({ text: heredocText(doc), sourced })));
+  }
+  appendAll(bodies, listBodies(source, tokenLists(tokens), docAt));
+  // The substitutions of an unquoted body are read whatever reads the body: bash runs them when it expands the body, so a shell in one of them
+  // reads its own here-document. Their lists are the parts of the body, not the tokens, so they are read from the parts here.
+  for (const token of tokens) {
+    const doc = token.type === 'redir' ? docAt.get(token.start) : undefined;
+    if (doc && !doc.quoted && doc.parts) appendAll(bodies, listBodies(source, heldLists(doc.parts), docAt));
+  }
+  return bodies;
+}
+
+// The pipelines of a token list, each a run of its tokens. A pipeline ends at a list operator (LIST_ENDS) or at a newline outside a group ( ) or { }.
+// Inside a group no operator ends it, so the group stays one member of the pipeline it stands in (a conservative reading). A newline or a comment
+// after | or |& does not end the pipeline, as bash reads it.
+function pipelinesOf(source, tokens) {
+  const found = [];
+  let current = [];
+  let depth = 0; // the groups open here: ( and the word {, until ) and the word }
+  let joined = false; // the last token that is neither a comment nor a newline after a join is | or |&
+  for (const token of tokens) {
+    current.push(token);
+    if (token.type === 'comment') continue;
+    if (token.type === 'op' && token.value === '\n' && joined) continue;
+    joined = token.type === 'op' && PIPELINE_JOINS.has(token.value);
+    if (token.type === 'op') {
+      if (token.value === '(') depth += 1;
+      else if (token.value === ')') depth = Math.max(0, depth - 1);
+      else if (depth === 0 && (LIST_ENDS.has(token.value) || token.value === '\n')) {
+        found.push(current);
+        current = [];
+      }
+    } else if (token.type === 'word') {
+      const text = decodedWordValue(token, source);
+      if (text === '{') depth += 1;
+      else if (text === '}') depth = Math.max(0, depth - 1);
+    }
+  }
+  if (current.length > 0) found.push(current);
+  return found;
+}
+
+// The simple commands of a pipeline, not those in its substitutions: a substitution does not get the pipeline's input. A shell among them that reads
+// its standard input runs the text that reaches it.
+function pipelineShells(source, pipeline) {
+  return parsedSubcommands(source, pipeline, [], false).filter((words) => {
+    const command = commandStart(words);
+    return Boolean(command) && SHELL_NAMES.has(command.executable) && shellReadsStdin(command, words);
+  });
+}
+
+// Whether a shell reads its standard input as its script. It does not when its words give it one (bash -c TEXT, bash FILE). It does when they give
+// none (bash, bash -s, bash -). A word that is not decoded may be the script option or -s, so it counts as standard input.
+function shellReadsStdin(command, words) {
+  const spec = SHELL_OPTIONS.get(command.executable) ?? POSIX_SHELL_OPTIONS;
+  return spec.readings.some((nextValue) => {
+    const reading = readShellOptions(command, words, spec, nextValue);
+    return reading.readsStdin || reading.texts.some((text) => text.includes(UNDECODED));
+  });
+}
+
+// The text a here-document gives its reader: a <<- body without the leading tabs of its lines (bash removes them), and an unquoted body with \$ and
+// \` read as the characters they stand for. A quoted body is read as it is.
+function heredocText(doc) {
+  const body = doc.strip ? doc.body.replace(/^\t+/gm, '') : doc.body;
+  return doc.quoted ? body : body.replace(/\\([$`])/g, '$1');
+}
+
+// The texts that scriptBodies finds in the substitutions of the given token lists. A backtick text is read with its own here-documents.
+function listBodies(source, lists, docAt) {
+  const bodies = [];
+  for (const part of lists) {
+    const backtick = part.kind === 'backtick';
+    const text = backtick ? part.text.replace(/\\([`\\$])/g, '$1') : source;
+    appendAll(bodies, scriptBodies(text, part.tokens, backtick ? heredocsByStart(part.heredocs) : docAt));
+  }
+  return bodies;
+}
+
+// topLevel: the command is the command line itself (see destructiveLabel): its pushes may be exempt under the team PR flow.
+function parsedDestructiveLabel(command, seen = new Set(), inherited = new Map(), topLevel = false) {
+  // A text is read once for each set of inherited assignments: under other assignments the same text may run another alias.
+  const key = JSON.stringify([command, [...inherited]]);
+  if (seen.has(key)) return null;
+  seen.add(key);
   const parsed = tokenizeBash(command);
   if (parsed.errors.some((e) => e.kind === 'too-deep')) return TOO_DEEP_LABEL;
   const ambiguous = parsed.errors.find((e) => e.kind === 'ambiguous');
   if (ambiguous) return ambiguous.what === '<<' ? DELIMITER_LABEL : AMBIGUOUS_LABEL;
   if (hasUnterminatedHeredoc(parsed.tokens, parsed.heredocs)) return UNTERMINATED_LABEL;
-  for (const words of parsedSubcommands(command, parsed.tokens, parsed.heredocs)) {
-    const label = destructiveLabel(words);
-    if (label) return label;
-    const nestedCommand = shellCommand(words);
-    if (nestedCommand !== null) {
-      const nestedLabel = textLabel(nestedCommand, seen);
-      if (nestedLabel) return nestedLabel;
+  const subcommands = parsedSubcommands(command, parsed.tokens, parsed.heredocs);
+  const assigned = assignedValues(subcommands, inherited);
+  for (const subcommand of subcommands) {
+    const own = ownAssigned(subcommand, assigned);
+    for (const words of expandGitAliases(subcommand, own)) {
+      const label = destructiveLabel(words, own, topLevel && words === subcommand);
+      if (label) return label;
+      const nestedCommand = shellCommand(words);
+      if (nestedCommand !== null) {
+        // The text of an alias is read through aliasTextLabel, which counts the depth of the chain.
+        const nestedLabel = words === subcommand ? textLabel(nestedCommand, seen, own) : aliasTextLabel(nestedCommand, seen, own);
+        if (nestedLabel) return nestedLabel;
+      }
     }
+  }
+  // A body that a shell runs is command text: it is read the way a command line is, so a hook-bypass commit in it keeps its label.
+  // Each body is read again as text, so its length, and the length of the variables it inherits, is charged to the text budget, empty bodies
+  // included: nested here-documents read at most the budget allows.
+  // The body inherits the variables of the text, as the text of bash -c does, so the same aliases are read in it.
+  const budget = activeBudget ?? freshBudget();
+  for (const { text, sourced } of scriptBodies(command, parsed.tokens, heredocsByStart(parsed.heredocs))) {
+    const child = sourced ? new Map(assigned).set(CONFIG_WRITTEN, ['']) : assigned;
+    budget.remaining -= text.length + JSON.stringify([...child]).length;
+    if (budget.remaining < 0) return OVERSIZED_LABEL;
+    const label = parsedDestructiveLabel(text, seen, child);
+    if (label) return label;
   }
   return null;
 }
 
+// The snapshot of a destructive command's target. Push changes no tree and is not snapshotted. A branch deletion keeps the tips of the
+// branches (branch-tips.json), not the tree. Any other label keeps the tree: the tracked changes, diff.patch, and the untracked files the
+// command would remove.
+function snapshotTarget(target, directory, cleanLabel) {
+  if (target.label === LABELS.forceDelete) {
+    const dir = target.targetUncertain ? directory : target.dir;
+    const branches = (target.gitArgs ?? []).filter((arg) => arg !== '--' && !arg.startsWith('-'));
+    const path = preserveBranchTips(dir, branches);
+    const reasons = [];
+    if (target.targetUncertain) reasons.push('target-unknown');
+    if (path === null) reasons.push('no-repository');
+    return { path, stashRef: null, snapshotComplete: reasons.length === 0, incompleteReasons: reasons };
+  }
+  return preserveDirtyWorktree(target.targetUncertain ? directory : target.dir, {
+    maxBytes: preserveMaxBytesFromEnv(process.env.OMC_PRESERVE_MAX_BYTES),
+    cleanArgs: cleanLabel && target.gitArgs ? target.gitArgs : undefined,
+    targetUncertain: target.targetUncertain,
+  });
+}
+
 async function main() {
-  if (process.env.OMC_GIT_GUARDRAILS === '0') process.exit(0);
+  const guard = process.env.OMC_GIT_GUARDRAILS;
+  const preserve = preserveModeFromEnv(process.env.OMC_PRESERVE_DIRTY);
+  const prFlowRequested = process.env.OMC_TEAM_PR_FLOW === '1';
+  if (guard === '0' && preserve === 'off' && !prFlowRequested) process.exit(0);
 
   const raw = await readStdin(3000);
   let payload = null;
@@ -1094,23 +1834,56 @@ async function main() {
   // so only pay for it when the command could actually be blocked (#4221).
   const command = commandFromPayload(payload);
   if (!command) process.exit(0);
-  const label = destructiveCommandLabel(command);
-  if (!label) process.exit(0);
+  const data = payload && typeof payload === 'object' ? payload : {};
+  const directory = typeof data.cwd === 'string' && data.cwd ? data.cwd : process.cwd();
 
-  const explicit = process.env.OMC_GIT_GUARDRAILS === '1';
-  let activeMode = null;
-  if (!explicit) {
-    const data = payload && typeof payload === 'object' ? payload : {};
-    const directory =
-      typeof data.cwd === 'string' && data.cwd ? data.cwd : process.cwd();
-    const sessionId =
-      typeof data.session_id === 'string' ? data.session_id : undefined;
-    activeMode = await activeUnattendedMode(directory, sessionId);
-    if (!activeMode) process.exit(0);
+  // The team PR flow is enforced for workers whatever OMC_GIT_GUARDRAILS says.
+  const prFlow = prFlowContext(process.env, directory);
+  if (prFlow) {
+    const reason = prFlowViolation(command, prFlow);
+    if (reason) {
+      process.stderr.write(`${prFlowMessage(reason)}\n`);
+      process.exit(2);
+    }
+    activePrFlow = prFlow;
   }
 
-  process.stderr.write(`${guardMessage(label, activeMode)}\n`);
-  process.exit(2);
+  const target = destructiveCommandLabel(command, directory);
+  if (!target) process.exit(0);
+  const { label } = target;
+
+  let activeMode = null;
+  if (guard === '1') activeMode = 'explicit';
+  else if (guard !== '0') {
+    const sessionId = typeof data.session_id === 'string' ? data.session_id : undefined;
+    activeMode = await activeUnattendedMode(directory, sessionId);
+  }
+  // A push and a commit are never snapshotted: neither discards work (a push publishes history, a commit records the index).
+  const snapshot =
+    preserve === 'off' || label === LABELS.push || COMMIT_LABELS.has(label) ? null : snapshotTarget(target, directory, label === LABELS.clean);
+  const incomplete = snapshot !== null && !snapshot.snapshotComplete ? snapshot.incompleteReasons.join(', ') : null;
+  if (preserve === 'require' && incomplete !== null) {
+    process.stderr.write(
+      `Git guardrail: blocked "${label}" because its snapshot of the dirty worktree is incomplete (${incomplete}). Free the space or the time, or run it without OMC_PRESERVE_DIRTY=require.\n`,
+    );
+    process.exit(2);
+  }
+  if (activeMode !== null && guard !== '0') {
+    const note = snapshot?.path ? `\n${preservedNote(snapshot)}` : '';
+    process.stderr.write(`${guardMessage(label, activeMode === 'explicit' ? null : activeMode)}${note}\n`);
+    process.exit(2);
+  }
+  if (snapshot?.path) {
+    process.stdout.write(
+      `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: preservedNote(snapshot) } })}\n`,
+    );
+  }
+  process.exit(0);
+}
+
+function preservedNote(snapshot) {
+  const ref = snapshot.stashRef ? ` (stash ref ${snapshot.stashRef})` : '';
+  return `Dirty worktree preserved at ${snapshot.path}${ref}.`;
 }
 
 await main();

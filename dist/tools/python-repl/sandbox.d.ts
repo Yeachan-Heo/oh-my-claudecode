@@ -10,4 +10,3 @@
  * capabilities the sandbox forbids (issue #3682).
  */
 export declare const PYTHON_REPL_SANDBOX_BOUNDARY: string;
-//# sourceMappingURL=sandbox.d.ts.map

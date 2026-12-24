@@ -40,6 +40,12 @@ export interface TeamTaskDelegationComplianceEvidence {
     detail: string;
     recorded_at: string;
 }
+/** Recorded when a terminal result or error starts with an `ESCALATE: <lane>` line. */
+export interface TeamTaskEscalation {
+    lane: string;
+    source: 'terminal_result';
+    recorded_at: string;
+}
 export interface TeamTaskDelegationPlan {
     mode: TeamTaskDelegationMode;
     max_parallel_subtasks?: number;
@@ -78,6 +84,7 @@ export interface TeamTask {
     completed_at?: string;
     delegation?: TeamTaskDelegationPlan;
     delegation_compliance?: TeamTaskDelegationComplianceEvidence;
+    escalation?: TeamTaskEscalation;
     recovery_reservation?: TeamTaskRecoveryReservation;
     recovery_adoption?: TaskRecoveryAdoption;
 }
@@ -133,6 +140,17 @@ export interface TaskRecoveryRequeueSidecar {
     replacement_generation: number;
     adoption_token_hash: string;
     created_at: string;
+    /** Present when the requeued claim had no checkpoint of its own and the adoption's checkpoint was selected. */
+    adopted_from?: TaskRecoveryRequeueAdoptedFrom;
+}
+/** The adoption that selected a checkpoint written under an earlier claim, with that checkpoint's own claim identity. */
+export interface TaskRecoveryRequeueAdoptedFrom {
+    recovery_id: string;
+    continuation_sequence: number;
+    checkpoint_path: string;
+    checkpoint_hash: string;
+    claim_token_hash: string;
+    task_version: number;
 }
 export type TaskRecoveryCheckpointValidation = {
     ok: true;
@@ -168,7 +186,7 @@ export type TaskRecoveryAdoptionResult = {
     error: 'task_not_found' | 'claim_conflict' | 'checkpoint_missing' | 'checkpoint_malformed' | 'checkpoint_stale' | 'checkpoint_ambiguous';
 };
 export type RecoverDeadWorkerV2Warning = 'projection_repair_required' | 'identity_repair_required' | 'services_pending' | 'event_repair_required' | 'result_repair_required';
-export type RecoverDeadWorkerV2Error = 'invalid_input' | 'team_not_found' | 'worker_not_found' | 'runtime_v2_required' | 'invalid_persisted_state' | 'runtime_owner_unavailable' | 'runtime_owner_fence_lost' | 'recovery_request_timeout' | 'recovery_attempt_conflict' | 'team_mutation_busy' | 'team_mutation_resume_required' | 'team_shutting_down' | 'team_session_dead' | 'worker_liveness_unknown' | 'recovery_checkpoint_missing' | 'recovery_checkpoint_malformed' | 'recovery_checkpoint_ambiguous' | 'recovery_checkpoint_stale' | 'task_requeue_failed' | 'launch_metadata_incomplete' | 'launch_descriptor_unresolvable' | 'spawn_failed' | 'startup_ack_timeout' | 'worker_activation_failed' | 'worker_cleanup_incomplete' | 'auto_merge_unavailable' | 'stale_state_revision' | 'config_commit_failed';
+export type RecoverDeadWorkerV2Error = 'invalid_input' | 'team_not_found' | 'worker_not_found' | 'runtime_v2_required' | 'invalid_persisted_state' | 'runtime_owner_unavailable' | 'runtime_owner_fence_lost' | 'recovery_request_timeout' | 'recovery_attempt_conflict' | 'team_mutation_busy' | 'team_mutation_resume_required' | 'team_shutting_down' | 'team_session_dead' | 'worker_liveness_unknown' | 'recovery_checkpoint_missing' | 'recovery_checkpoint_malformed' | 'recovery_checkpoint_ambiguous' | 'recovery_checkpoint_stale' | 'task_requeue_failed' | 'launch_metadata_incomplete' | 'launch_descriptor_unresolvable' | 'spawn_failed' | 'startup_ack_timeout' | 'worker_activation_failed' | 'worker_startup_not_ready' | 'worker_cleanup_incomplete' | 'auto_merge_unavailable' | 'stale_state_revision' | 'config_commit_failed';
 export interface RecoverDeadWorkerV2OutcomeBase {
     requestId: string;
     recoveryId: string;
@@ -739,4 +757,3 @@ export interface WorkerHeartbeat {
 }
 export declare const DEFAULT_MAX_WORKERS = 20;
 export declare const ABSOLUTE_MAX_WORKERS = 20;
-//# sourceMappingURL=types.d.ts.map

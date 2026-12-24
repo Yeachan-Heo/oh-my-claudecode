@@ -63,4 +63,3 @@ export declare function formatFailureSummary(state: AutopilotState, error?: stri
  * List files for detailed summary
  */
 export declare function formatFileList(files: string[], title: string, maxFiles?: number): string;
-//# sourceMappingURL=validation.d.ts.map

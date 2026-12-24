@@ -30,4 +30,3 @@ export declare class LookoutError extends Error {
     readonly exitCode: number;
     constructor(message: string, exitCode?: number);
 }
-//# sourceMappingURL=types.d.ts.map

@@ -231,4 +231,3 @@ export function sliceByWidth(str, startWidth, endWidth) {
     }
     return result;
 }
-//# sourceMappingURL=string-width.js.map

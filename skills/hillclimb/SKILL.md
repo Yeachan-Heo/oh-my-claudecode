@@ -36,8 +36,9 @@ One accepted commit per verified win; the log is the climb's memory.
    measures it, and the current value — measured, not estimated
    (`benchmark-checklist` discipline). The baseline command never changes
    mid-climb; if it must, the climb restarts.
-2. **Log the target and the climb** in `.omc/state/decision-trail-{task-slug}.tsv` via
-   the `show-me-your-work` trail: one row per round.
+2. **Log the target and the climb** in the task's decision trail via
+   `show-me-your-work` (`defaultDecisionTrailPath`, canonical
+   `<OMC root>/<project scope>/state/decision-trail-{task-slug}.tsv`): one row per round.
 3. **One hypothesis per round**: what you believe will move the metric and
    why. State it before touching code.
 4. **Implement on a branch**, measure with the baseline command, and apply
@@ -59,3 +60,12 @@ One accepted commit per verified win; the log is the climb's memory.
   number).
 - The final reply reports: rounds run, wins kept, the measured delta from
   the original baseline, and what was tried and rejected.
+
+<!-- omc-native-guidance:playbooks:start -->
+## Bundled playbooks
+Catalog: `../map/playbooks/index.json` relative to this skill directory.
+- `--playbook hillclimb`: read `../map/playbooks/hillclimb.md` (native owner `hillclimb`).
+Direct Skill invocations must inspect the invocation arguments. A bare `--playbook ID` or `--playbook=ID` selects exactly one listed recipe. Quoted or escaped flags, backtick spans, and text after a bare `--` remain literal task text.
+Read the selected resource as additional instructions before proceeding. Missing, unknown, conflicting, or wrong-owner selections are errors; do not fall back to the ordinary workflow. Without an explicit selector, keep the ordinary skill behavior.
+Selection does not execute a workflow, change state, grant permissions, or provide approval. Preserve the requested scope and any --review restriction.
+<!-- omc-native-guidance:playbooks:end -->

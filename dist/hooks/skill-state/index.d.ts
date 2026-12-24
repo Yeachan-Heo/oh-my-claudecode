@@ -206,4 +206,3 @@ export declare function checkSkillActiveState(directory: string, sessionId?: str
     message: string;
     skillName?: string;
 };
-//# sourceMappingURL=index.d.ts.map

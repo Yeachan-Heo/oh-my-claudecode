@@ -47,4 +47,3 @@ export declare function clearShadowLog(): void;
  * SHADOW_OBSERVATION_BUDGET_MS of added latency.
  */
 export declare function runShadowObservation(hookType: string, legacyOutput: ShadowDecisionInput | undefined, legacyDurationMs: number): Promise<ShadowComparisonRecord | null>;
-//# sourceMappingURL=shadow.d.ts.map

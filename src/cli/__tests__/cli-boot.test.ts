@@ -5,8 +5,8 @@
  * Regression guard for duplicate command registration (e.g. 'team' registered twice).
  */
 
-import { describe, expect, it, vi } from 'vitest';
-import { execFileSync } from 'child_process';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { execFileSync, spawnSync } from 'child_process';
 import { readFileSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
@@ -67,6 +67,65 @@ describe('CLI runtime boot', () => {
     // Should output a semver-like version string
     expect(result.trim()).toMatch(/^\d+\.\d+\.\d+/);
   });
+
+  it('omc --version does not run the PR precheck', () => {
+    // This test needs a fresh bridge/cli.cjs, built from the current source (the CI build step does this before the tests).
+    // The precheck library is bundled into this file; importing it must not start its command-line run.
+    const run = spawnSync('node', [CLI_ENTRY, '--version'], {
+      timeout: 10_000,
+      encoding: 'utf-8',
+      env: { ...process.env, NODE_NO_WARNINGS: '1' },
+    });
+
+    expect(run.status).toBe(0);
+    expect(run.stdout).not.toContain('Decision:');
+    expect(run.stderr).not.toContain('Unexpected argument');
+  });
+});
+
+describe('scheduled-cron and plans command switches', () => {
+  const SWITCHES = ['OMC_CRON', 'OMC_PLANS'] as const;
+  const saved = new Map<string, string | undefined>();
+
+  beforeEach(() => {
+    for (const name of SWITCHES) saved.set(name, process.env[name]);
+  });
+
+  afterEach(() => {
+    for (const [name, value] of saved) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    vi.unstubAllEnvs();
+  });
+
+  /** Builds a fresh program with only the given switches set, and returns its top-level command names. */
+  async function commandNames(env: Partial<Record<(typeof SWITCHES)[number], string>>): Promise<string[]> {
+    for (const name of SWITCHES) delete process.env[name];
+    Object.assign(process.env, env);
+    vi.stubEnv('OMC_CLI_SKIP_PARSE', '1');
+    vi.resetModules();
+    const { buildProgram } = await import('../index.js');
+    return buildProgram().commands.map((command) => command.name());
+  }
+
+  it('registers neither cron nor plans when no switch is set', async () => {
+    const names = await commandNames({});
+    expect(names).not.toContain('cron');
+    expect(names).not.toContain('plans');
+  });
+
+  it('registers cron only when OMC_CRON is exactly 1', async () => {
+    expect(await commandNames({ OMC_CRON: '1' })).toEqual(expect.arrayContaining(['cron']));
+    expect(await commandNames({ OMC_CRON: '1' })).not.toContain('plans');
+    expect(await commandNames({ OMC_CRON: '0' })).not.toContain('cron');
+  });
+
+  it('registers plans only when OMC_PLANS is exactly 1', async () => {
+    expect(await commandNames({ OMC_PLANS: '1' })).toEqual(expect.arrayContaining(['plans']));
+    expect(await commandNames({ OMC_PLANS: '1' })).not.toContain('cron');
+    expect(await commandNames({ OMC_PLANS: '0' })).not.toContain('plans');
+  });
 });
 
 describe('CLI command visibility', () => {
@@ -82,6 +141,20 @@ describe('CLI command visibility', () => {
     for (const name of ['info', 'test-prompt', 'update-reconcile', 'alias-retirement']) {
       expect(help).not.toMatch(new RegExp(`^  ${name}(\\s|$)`, 'm'));
     }
+  });
+
+  it('registers the escalate and moa commands on the top-level program, so their subcommands and --json reach them', async () => {
+    vi.stubEnv('OMC_CLI_SKIP_PARSE', '1');
+    vi.resetModules();
+    const { buildProgram } = await import('../index.js');
+    const program = buildProgram();
+    vi.unstubAllEnvs();
+
+    const top = program.commands.map((command) => command.name());
+    expect(top).toContain('escalate');
+    expect(top).toContain('moa');
+    const escalate = program.commands.find((command) => command.name() === 'escalate');
+    expect(escalate?.commands.map((command) => command.name())).toEqual(expect.arrayContaining(['ack', 'list', 'stale', 'close']));
   });
 });
 

@@ -116,10 +116,11 @@ describe('OMC_JEV_PROFILE with the key and with OMC_JEV', () => {
   });
 
   it('an OMC_JEV name outside the profile adds that point and leaves the profile as it is', () => {
-    const states = statesOf({ OMC_JEV_PROFILE: 'evidenced', OMC_JEV: 'intent' });
+    const states = statesOf({ OMC_JEV_PROFILE: 'evidenced', OMC_JEV: 'task-size' });
     expect(states['learner-extraction']).toBe('shadow');
-    expect(states.intent).toBe('shadow');
-    expect(states['task-size']).toBe('off');
+    expect(states['task-size']).toBe('shadow');
+    // intent is retired (#5039): the profile does not list it and an OMC_JEV entry does not add it.
+    expect(states.intent).toBe('off');
   });
 });
 

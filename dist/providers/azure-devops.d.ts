@@ -11,4 +11,3 @@ export declare class AzureDevOpsProvider implements GitProvider {
     checkAuth(): boolean;
     getRequiredCLI(): string | null;
 }
-//# sourceMappingURL=azure-devops.d.ts.map

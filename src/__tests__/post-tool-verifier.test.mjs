@@ -5,7 +5,7 @@
 
 import { describe, it, expect } from 'vitest';
 import { execFileSync, execSync } from 'child_process';
-import { join } from 'path';
+import { isAbsolute, join } from 'path';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, cpSync } from 'fs';
 import { tmpdir } from 'os';
 import process from 'process';
@@ -151,10 +151,10 @@ function writeRalplanStateFixture(tempDir, sessionId, overrides = {}) {
 describe('session statistics keyed by payload ids (plain keys)', () => {
   const IDS = ['__proto__', 'constructor', 'toString', 'hasOwnProperty'];
   // Runs one hook process per tool name, so the later calls read the statistics the earlier ones wrote.
-  const recordCalls = (tempDir, sessionId, tools) => {
+  const recordCalls = (tempDir, sessionId, tools, extraEnv = {}) => {
     const configDir = join(tempDir, '.claude');
     mkdirSync(configDir, { recursive: true });
-    const env = { HOME: tempDir, USERPROFILE: tempDir, CLAUDE_CONFIG_DIR: configDir };
+    const env = { HOME: tempDir, USERPROFILE: tempDir, CLAUDE_CONFIG_DIR: configDir, ...extraEnv };
     for (const toolName of tools) {
       runPostToolVerifier(
         { session_id: sessionId, cwd: tempDir, tool_name: toolName, tool_input: { file_path: join(tempDir, 'README.md') }, tool_response: 'ok' },
@@ -188,6 +188,46 @@ describe('session statistics keyed by payload ids (plain keys)', () => {
       expect(session.total_calls).toBe(2);
       expect(session.tool_counts['__proto__']).toBe(1);
       expect(session.tool_counts.Read).toBe(1);
+    });
+  });
+
+  it('records the project root (cwd of the hook payload) with the statistics of each session with OMC_TOOLPRUNE=propose', () => {
+    withTempDir((tempDir) => {
+      const saved = recordCalls(tempDir, 'session-in-project', ['Read'], { OMC_TOOLPRUNE: 'propose' });
+      expect(saved.sessions['session-in-project']).toMatchObject({ project: tempDir, total_calls: 1 });
+    });
+  });
+
+  it('keeps the project of a session whose later calls ran in a subdirectory after a cd (OMC_TOOLPRUNE=propose)', () => {
+    withTempDir((tempDir) => {
+      const configDir = join(tempDir, '.claude');
+      mkdirSync(join(tempDir, 'src'), { recursive: true });
+      const env = { HOME: tempDir, USERPROFILE: tempDir, CLAUDE_CONFIG_DIR: configDir, OMC_TOOLPRUNE: 'propose', CLAUDE_PROJECT_DIR: '' };
+      const call = (cwd) => runPostToolVerifier({ session_id: 'session-moved', cwd, tool_name: 'Read', tool_input: { file_path: join(tempDir, 'README.md') }, tool_response: 'ok' }, env);
+      call(tempDir);
+      call(join(tempDir, 'src'));
+      const saved = JSON.parse(readFileSync(join(configDir, '.session-stats.json'), 'utf8'));
+      expect(saved.sessions['session-moved']).toMatchObject({ project: tempDir, total_calls: 2 });
+    });
+  });
+
+  it('takes the project from CLAUDE_PROJECT_DIR when the hook runs in a subdirectory (OMC_TOOLPRUNE=propose)', () => {
+    withTempDir((tempDir) => {
+      const configDir = join(tempDir, '.claude');
+      const sub = join(tempDir, 'src');
+      mkdirSync(sub, { recursive: true });
+      const env = { HOME: tempDir, USERPROFILE: tempDir, CLAUDE_CONFIG_DIR: configDir, OMC_TOOLPRUNE: 'propose', CLAUDE_PROJECT_DIR: tempDir };
+      runPostToolVerifier({ session_id: 'session-sub-first', cwd: sub, tool_name: 'Read', tool_input: { file_path: join(tempDir, 'README.md') }, tool_response: 'ok' }, env);
+      const saved = JSON.parse(readFileSync(join(configDir, '.session-stats.json'), 'utf8'));
+      expect(saved.sessions['session-sub-first']).toMatchObject({ project: tempDir, total_calls: 1 });
+    });
+  });
+
+  it('writes no project path into the statistics with OMC_TOOLPRUNE unset', () => {
+    withTempDir((tempDir) => {
+      const saved = recordCalls(tempDir, 'session-no-project', ['Read']);
+      expect(saved.sessions['session-no-project']).toMatchObject({ total_calls: 1 });
+      expect(saved.sessions['session-no-project']).not.toHaveProperty('project');
     });
   });
 
@@ -1521,5 +1561,345 @@ describe('headings inside <remember> notes in the template hook', () => {
 
     expect(pattern('templates/hooks/post-tool-use.mjs')).toBeTruthy();
     expect(pattern('templates/hooks/post-tool-use.mjs')).toBe(pattern('src/hooks/notepad/index.ts'));
+  });
+});
+
+describe('Agent is handled like Task', () => {
+  it.each(['Task', 'Agent'])('%s launched in the background reports the launch', (toolName) => {
+    const out = runPostToolVerifier({
+      tool_name: toolName,
+      tool_input: { description: 'explore', run_in_background: true },
+      tool_response: 'ok',
+      session_id: `agent-bg-${toolName}`,
+    });
+
+    expect(out.hookSpecificOutput.additionalContext).toContain('Background task launched');
+  });
+
+  it.each(['Task', 'Agent'])('%s output over the analysis limit is clipped', (toolName) => {
+    const out = runPostToolVerifier(
+      {
+        tool_name: toolName,
+        tool_input: {},
+        tool_response: `ok:${'x'.repeat(5000)}`,
+        session_id: `agent-clip-${toolName}`,
+        cwd: process.cwd(),
+      },
+      {
+        OMC_AGENT_OUTPUT_ANALYSIS_LIMIT: '300',
+        OMC_AGENT_OUTPUT_SUMMARY_LIMIT: '90',
+      },
+    );
+
+    expect(out.hookSpecificOutput?.additionalContext).toContain('Agent result stream clipped');
+  });
+
+  it.each(['Task', 'Agent'])('%s output with a <remember> tag is written to the notepad', (toolName) => {
+    withTempDir((tempDir) => {
+      runPostToolVerifier({
+        tool_name: toolName,
+        tool_input: {},
+        tool_response: '<remember priority>keep this rule</remember><remember>second note</remember>',
+        session_id: `agent-remember-${toolName}`,
+        cwd: tempDir,
+      });
+
+      const [priority, working] = readFileSync(join(tempDir, '.omc', 'notepad.md'), 'utf-8').split('## Working Memory');
+      expect(priority).toContain('## Priority Context');
+      expect(priority).toContain('keep this rule');
+      expect(working).toContain('second note');
+    });
+  });
+
+  it.each(['Task', 'Agent'])('%s near the context threshold gets the preemptive warning', (toolName) => {
+    withTempDir((tempDir) => {
+      const transcriptPath = join(tempDir, 'transcript.jsonl');
+      writeFileSync(
+        transcriptPath,
+        `${JSON.stringify({ message: { usage: { input_tokens: 72, context_window: 100 } } })}\n`,
+      );
+
+      const out = runPostToolVerifier(
+        {
+          cwd: tempDir,
+          transcript_path: transcriptPath,
+          tool_name: toolName,
+          tool_input: {},
+          tool_response: 'ok',
+          session_id: `agent-preemptive-${toolName}`,
+        },
+        {
+          OMC_QUIET: '2',
+          OMC_PREEMPTIVE_COMPACTION_WARNING_PERCENT: '70',
+          OMC_PREEMPTIVE_COMPACTION_CRITICAL_PERCENT: '90',
+        },
+      );
+
+      expect(out.hookSpecificOutput?.additionalContext).toContain('[OMC WARNING] Context at 72%');
+    });
+  });
+
+  it.each(['task', 'agent'])('%s lowercase is handled for background launches', (toolName) => {
+    const out = runPostToolVerifier({
+      tool_name: toolName,
+      tool_input: { description: 'explore', run_in_background: true },
+      tool_response: 'ok',
+      session_id: `agent-lower-bg-${toolName}`,
+    });
+
+    expect(out.hookSpecificOutput?.additionalContext).toContain('Background task launched');
+  });
+
+  it.each(['task', 'agent'])('%s lowercase output over the analysis limit is clipped', (toolName) => {
+    const out = runPostToolVerifier(
+      {
+        tool_name: toolName,
+        tool_input: {},
+        tool_response: `ok:${'x'.repeat(5000)}`,
+        session_id: `agent-lower-clip-${toolName}`,
+        cwd: process.cwd(),
+      },
+      {
+        OMC_AGENT_OUTPUT_ANALYSIS_LIMIT: '300',
+        OMC_AGENT_OUTPUT_SUMMARY_LIMIT: '90',
+      },
+    );
+
+    expect(out.hookSpecificOutput?.additionalContext).toContain('Agent result stream clipped');
+  });
+
+  it.each(['task', 'agent'])('%s lowercase output with a <remember> tag is written to the notepad', (toolName) => {
+    withTempDir((tempDir) => {
+      runPostToolVerifier({
+        tool_name: toolName,
+        tool_input: {},
+        tool_response: `<remember>lower-${toolName}</remember>`,
+        session_id: `agent-lower-remember-${toolName}`,
+        cwd: tempDir,
+      });
+
+      expect(readFileSync(join(tempDir, '.omc', 'notepad.md'), 'utf-8')).toContain(`lower-${toolName}`);
+    });
+  });
+
+  it.each(['Task', 'Agent'])('%s reports a background launch announced in the tool response', (toolName) => {
+    const out = runPostToolVerifier({
+      tool_name: toolName,
+      tool_input: { description: 'explore' },
+      tool_response: 'Async agent launched successfully\nagentId: a8de3dd',
+      session_id: `agent-announce-${toolName}`,
+    });
+
+    expect(out.hookSpecificOutput?.additionalContext).toContain('Background task launched');
+  });
+
+  it.each(['Task', 'Agent'])('%s structured background response with run_in_background reports the launch', (toolName) => {
+    const out = runPostToolVerifier({
+      tool_name: toolName,
+      tool_input: { description: 'explore', run_in_background: true },
+      tool_response: { status: 'async_launched', content: [{ type: 'text', text: 'ok' }] },
+      session_id: `agent-structured-bg-${toolName}`,
+    });
+
+    expect(out.hookSpecificOutput?.additionalContext).toContain('Background task launched');
+  });
+
+  it.each(['Task', 'Agent'])('%s error output reports delegation failure', (toolName) => {
+    const out = runPostToolVerifier({
+      tool_name: toolName,
+      tool_input: { description: 'explore' },
+      tool_response: 'error: delegation refused',
+      session_id: `agent-fail-${toolName}`,
+    });
+
+    expect(out.hookSpecificOutput?.additionalContext).toContain('Task delegation failed');
+  });
+
+  it('handles camelCase payload fields and distinct tool_use_id payloads', () => {
+    for (const toolUseId of ['toolu_agent_a', 'toolu_agent_b']) {
+      const out = runPostToolVerifier({
+        toolName: 'Agent',
+        toolInput: { description: 'explore', run_in_background: true },
+        toolOutput: 'ok',
+        sessionId: 'agent-concurrent-ids',
+        tool_use_id: toolUseId,
+      });
+
+      expect(out.hookSpecificOutput?.additionalContext).toContain('Background task launched');
+    }
+  });
+});
+
+describe('research gate marker (OMC_RESEARCH_GATE)', () => {
+  const GATE_ENV = { OMC_RESEARCH_GATE: '1' };
+  const RUN_ID = 'run-gate-1';
+  const runFile = (dir) => join(dir, '.omc', 'research', 'runs', RUN_ID, 'run.json');
+  const markerFile = (dir, sessionId) => join(dir, '.omc', 'state', 'sessions', sessionId, 'research-gate-state.json');
+
+  function writeRun(dir, status) {
+    mkdirSync(join(dir, '.omc', 'research', 'runs', RUN_ID), { recursive: true });
+    const now = new Date().toISOString();
+    writeFileSync(
+      runFile(dir),
+      JSON.stringify({ researchSessionID: RUN_ID, title: 'Gate', goal: 'Gate', dataPath: null, status, createdAt: now, updatedAt: now }),
+    );
+  }
+
+  function callResearchTool(dir, sessionId, toolName, env = GATE_ENV, toolInput = { researchSessionID: RUN_ID }) {
+    return runPostToolVerifier(
+      { cwd: dir, tool_name: toolName, tool_input: toolInput, tool_response: 'ok', session_id: sessionId },
+      env,
+    );
+  }
+
+  it('research_start of session A writes the marker of session A (plugin-prefixed tool name)', () => {
+    withTempDir((dir) => {
+      writeRun(dir, 'active');
+      callResearchTool(dir, 'session-a', 'mcp__plugin_oh-my-claudecode_t__research_start');
+      const marker = JSON.parse(readFileSync(markerFile(dir, 'session-a'), 'utf-8'));
+      expect(marker).toMatchObject({ _meta: { sessionId: 'session-a' } });
+      expect(marker.runs).toHaveLength(1);
+      expect(marker.runs[0]).toMatchObject({ researchSessionID: RUN_ID, blocks: 0, progressAtLastBlock: 0 });
+      expect(typeof marker.runs[0].updatedAt).toBe('string');
+    });
+  });
+
+  it('the same marker is written for the bare MCP tool name', () => {
+    withTempDir((dir) => {
+      writeRun(dir, 'active');
+      callResearchTool(dir, 'session-a', 'mcp__t__research_start');
+      expect(existsSync(markerFile(dir, 'session-a'))).toBe(true);
+    });
+  });
+
+  it('research_complete that closes the run removes the marker', () => {
+    withTempDir((dir) => {
+      writeRun(dir, 'active');
+      callResearchTool(dir, 'session-a', 'mcp__t__research_start');
+      expect(existsSync(markerFile(dir, 'session-a'))).toBe(true);
+      writeRun(dir, 'closed');
+      callResearchTool(dir, 'session-a', 'mcp__t__research_complete');
+      expect(existsSync(markerFile(dir, 'session-a'))).toBe(false);
+    });
+  });
+
+  it('a refresh of the same run keeps the blocks count and the progress mark', () => {
+    withTempDir((dir) => {
+      writeRun(dir, 'active');
+      mkdirSync(join(dir, '.omc', 'state', 'sessions', 'session-a'), { recursive: true });
+      writeFileSync(
+        markerFile(dir, 'session-a'),
+        JSON.stringify({ _meta: { sessionId: 'session-a' }, runs: [{ researchSessionID: RUN_ID, updatedAt: '2026-12-01T00:00:00.000Z', blocks: 2, progressAtLastBlock: 3 }] }),
+      );
+      callResearchTool(dir, 'session-a', 'mcp__t__research_exec', GATE_ENV, { researchSessionID: RUN_ID, code: 'print(1)' });
+      const marker = JSON.parse(readFileSync(markerFile(dir, 'session-a'), 'utf-8'));
+      expect(marker.runs[0]).toMatchObject({ blocks: 2, progressAtLastBlock: 3 });
+    });
+  });
+
+  it('research_complete with final=false (run incomplete) removes the marker too', () => {
+    withTempDir((dir) => {
+      writeRun(dir, 'active');
+      callResearchTool(dir, 'session-a', 'mcp__t__research_start');
+      expect(existsSync(markerFile(dir, 'session-a'))).toBe(true);
+      writeRun(dir, 'incomplete');
+      callResearchTool(dir, 'session-a', 'mcp__t__research_complete', GATE_ENV, { researchSessionID: RUN_ID, summary: 'draft', final: false });
+      expect(existsSync(markerFile(dir, 'session-a'))).toBe(false);
+    });
+  });
+
+  it('writes no marker for a researchSessionID that is not a safe folder name, even when the run exists outside runs/', () => {
+    withTempDir((dir) => {
+      mkdirSync(join(dir, '.omc', 'research', 'x'), { recursive: true });
+      writeFileSync(join(dir, '.omc', 'research', 'x', 'run.json'), JSON.stringify({ status: 'active' }));
+      callResearchTool(dir, 'session-a', 'mcp__t__research_start', GATE_ENV, { researchSessionID: '../x' });
+      expect(existsSync(markerFile(dir, 'session-a'))).toBe(false);
+    });
+  });
+
+  it('writes nothing without OMC_RESEARCH_GATE=1, and nothing for tools that are not research tools', () => {
+    withTempDir((dir) => {
+      writeRun(dir, 'active');
+      callResearchTool(dir, 'session-a', 'mcp__t__research_start', {});
+      expect(existsSync(markerFile(dir, 'session-a'))).toBe(false);
+      callResearchTool(dir, 'session-a', 'mcp__t__python_repl', GATE_ENV);
+      expect(existsSync(markerFile(dir, 'session-a'))).toBe(false);
+    });
+  });
+});
+
+describe('Bash tool name is matched without regard to letter case (review finding, issue #20)', () => {
+  it.each(['Bash', 'bash'])('%s failure with a non-zero exit reports the failure reminder', (toolName) => {
+    const out = runPostToolVerifier({
+      tool_name: toolName,
+      tool_input: { command: 'git status' },
+      tool_response: 'Error: Exit code 1\nfatal: not a git repository',
+      session_id: `bash-case-${toolName}`,
+    });
+
+    expect(out.hookSpecificOutput?.additionalContext).toContain('Command failed. Please investigate the error and fix before continuing.');
+  });
+});
+
+describe('blocked WebFetch page recovery hint (OMC_PAGE_RECOVERY)', () => {
+  it('adds the recovery hint for a 403 WebFetch result with the switch on', () => {
+    const out = runPostToolVerifier(
+      {
+        tool_name: 'WebFetch',
+        tool_input: { url: 'https://example.com/a' },
+        tool_response: 'Request failed with status code 403 Forbidden',
+        session_id: 'page-recovery-403',
+      },
+      { OMC_PAGE_RECOVERY: '1' },
+    );
+
+    const context = out.hookSpecificOutput?.additionalContext ?? '';
+    expect(context).toContain('blocked-page-recovery/SKILL.md');
+    expect(context).toContain('example.com');
+    // A hook's text is not expanded by Claude Code and the Bash shell has no CLAUDE_PLUGIN_ROOT, so both paths must be absolute.
+    expect(context).not.toContain('${CLAUDE_PLUGIN_ROOT}');
+    const skill = /Read (\S+SKILL\.md)/.exec(context)?.[1];
+    const recover = /node "([^"]+recover-page\.mjs)"/.exec(context)?.[1];
+    expect(skill && isAbsolute(skill) && existsSync(skill)).toBe(true);
+    expect(recover && isAbsolute(recover) && existsSync(recover)).toBe(true);
+  });
+
+  it('recognises a bot-wall title in an object response', () => {
+    const out = runPostToolVerifier(
+      {
+        tool_name: 'WebFetch',
+        tool_input: { url: 'https://example.com/a' },
+        tool_response: { result: '<title>Just a moment...</title>' },
+        session_id: 'page-recovery-wall',
+      },
+      { OMC_PAGE_RECOVERY: '1' },
+    );
+
+    expect(out.hookSpecificOutput?.additionalContext).toContain('blocked-page-recovery/SKILL.md');
+  });
+
+  it('does not hint for a long page that only mentions 403 Forbidden', () => {
+    const out = runPostToolVerifier(
+      {
+        tool_name: 'WebFetch',
+        tool_input: { url: 'https://example.com/a' },
+        tool_response: `403 Forbidden ${'x'.repeat(6000)}`,
+        session_id: 'page-recovery-long',
+      },
+      { OMC_PAGE_RECOVERY: '1' },
+    );
+
+    expect(out.hookSpecificOutput?.additionalContext ?? '').not.toContain('blocked-page-recovery');
+  });
+
+  it('adds no hint without the switch', () => {
+    const out = runPostToolVerifier({
+      tool_name: 'WebFetch',
+      tool_input: { url: 'https://example.com/a' },
+      tool_response: 'Request failed with status code 403 Forbidden',
+      session_id: 'page-recovery-off',
+    });
+
+    expect(out.hookSpecificOutput?.additionalContext ?? '').not.toContain('blocked-page-recovery');
   });
 });

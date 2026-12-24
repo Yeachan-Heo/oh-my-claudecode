@@ -12,4 +12,3 @@ export declare function enqueueFailedOutcome(error: unknown): DispatchOutcome;
 export declare function isExactText(value: unknown): value is string;
 /** Resolve a lock path to its canonical form for consistency across symlinks and relative paths. */
 export declare function canonicalNotificationLockIdentity(lockPath: string): string;
-//# sourceMappingURL=mcp-dispatch-helpers.d.ts.map

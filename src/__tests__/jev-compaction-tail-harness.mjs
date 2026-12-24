@@ -49,9 +49,10 @@ export function apiOf(messages) {
 }
 
 /** delayWrite(path, text): the milliseconds a write waits before it lands (0 for none), for the tests of a slow file. */
-export function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = jev, messages = [], api, usage, failWrite, delayWrite, compactResult } = {}) {
+/** `model(opts, n)` answers the host's `$.model.complete` (the n-th request); without it the host has no model API and `$.model` is absent. */
+export function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = jev, messages = [], api, usage, failWrite, delayWrite, compactResult, model } = {}) {
   const files = new Map();
-  const calls = { fetch: [], compact: 0, usage: 0 };
+  const calls = { fetch: [], compact: 0, usage: 0, model: [] };
   const form = api ?? apiOf(messages);
   const $ = {
     env: { get: async (name) => env[name] },
@@ -81,6 +82,7 @@ export function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = jev, messa
       compact: async () => { calls.compact++; return compactResult ?? {}; },
     },
     ui: { log: () => {}, toast: () => {} },
+    model: model ? { complete: async (opts) => { calls.model.push(opts); return model(opts, calls.model.length); } } : undefined,
   };
   const records = () => [...files.entries()].filter(([p]) => p.startsWith(`${SPOOL}/`)).map(([, t]) => JSON.parse(t));
   const blockRequests = () => calls.fetch.filter((c) => c.body.state?.blocks);
@@ -90,9 +92,14 @@ export function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = jev, messa
 /** A usage of the host with a window of 200000 tokens, a threshold of 167000 and `tokens` in the context. */
 export const hostUsage = (tokens) => (opts) => ({ context: { tokens, window: 200000, ...(opts?.breakdown ? { breakdown: { rawMaxTokens: 200000, autoCompactThreshold: 167000 } } : {}) } });
 
+/** The matchers the module registered with `on(event, matcher, hook)`, by event: read as `handlers[MATCHERS]['tool.call'].tool`. */
+export const MATCHERS = Symbol('matchers');
 export function load(mod) {
-  const handlers = {};
-  (mod?.register ?? register)((event, hook) => { handlers[event] = hook; });
+  const handlers = { [MATCHERS]: {} };
+  (mod?.register ?? register)((event, a, b) => {
+    handlers[event] = b ?? a;
+    if (b) handlers[MATCHERS][event] = a;
+  });
   return handlers;
 }
 export async function compactOnce(messages, options = {}, event = {}) {
@@ -174,17 +181,32 @@ export async function outcomeOfScenario(scenario, extraEnv = {}) {
 // own and its relative imports are rewritten to the absolute URLs of the real files, so the copy loads anywhere. The anchor must match exactly one
 // place; a missing or repeated match fails the run that asked for the copy.
 export async function moduleCopy(anchor, injection, before = false, more = []) {
+  return await loadEdited((source) => {
+    // `more` adds further edits of the same copy, as [anchor, injection, before] triples with the rules of the first one.
+    for (const [at, text, first] of [[anchor, injection, before], ...more]) {
+      const hits = source.split(at).length - 1;
+      if (hits !== 1) throw new Error(`the anchor of the injected throw matches ${hits} places, not one`);
+      source = source.replace(at, first ? `${text}\n${at}` : `${at}${text}`);
+    }
+    return source;
+  });
+}
+
+/** A copy of the module with one line of its source replaced (a constant of the module, for the tests of its other value); the line must be there once. */
+export async function moduleWithLine(line, replacement) {
+  return await loadEdited((source) => {
+    const hits = source.split(line).length - 1;
+    if (hits !== 1) throw new Error(`the line to replace matches ${hits} places, not one`);
+    return source.replace(line, replacement);
+  });
+}
+
+// Loads the edited source of the module from a fresh temporary directory, with its relative imports named by absolute URL so the copy loads anywhere.
+async function loadEdited(edit) {
   let source = readFileSync(new NodeUrl('../../hooks/jev-compaction.mjs', import.meta.url), 'utf8');
-  // The copy keeps its relative imports resolvable by naming the real files by their absolute URL.
   source = source.replace(/(from\s+')(\.[^']+)(')/g, (_m, head, spec, tail) => head + new NodeUrl(spec, new NodeUrl('../../hooks/jev-compaction.mjs', import.meta.url)).href + tail);
-  // `more` adds further edits of the same copy, as [anchor, injection, before] triples with the rules of the first one.
-  for (const [at, text, first] of [[anchor, injection, before], ...more]) {
-    const hits = source.split(at).length - 1;
-    if (hits !== 1) throw new Error(`the anchor of the injected throw matches ${hits} places, not one`);
-    source = source.replace(at, first ? `${text}\n${at}` : `${at}${text}`);
-  }
   const dir = mkdtempSync(join(tmpdir(), 'jev-compaction-usage-'));
   const path = join(dir, 'jev-compaction.mjs');
-  writeFileSync(path, source);
+  writeFileSync(path, edit(source));
   return await import(pathToFileURL(path).href);
 }

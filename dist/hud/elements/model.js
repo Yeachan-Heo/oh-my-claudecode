@@ -73,6 +73,5 @@ export function renderModel(modelId, format = 'versioned', labels = DEFAULT_HUD_
     const name = formatModelName(modelId, format);
     if (!name)
         return null;
-    return cyan(`${labels.model}: ${name}`);
+    return cyan(`${labels.model}:[${name}]`);
 }
-//# sourceMappingURL=model.js.map

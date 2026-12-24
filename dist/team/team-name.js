@@ -5,4 +5,3 @@ export function validateTeamName(teamName) {
     }
     return teamName;
 }
-//# sourceMappingURL=team-name.js.map

@@ -6,4 +6,3 @@
  * - Otherwise keep the original path.
  */
 export declare function resolveDaemonModulePath(currentFilename: string, distSegments: readonly string[]): string;
-//# sourceMappingURL=daemon-module-path.d.ts.map

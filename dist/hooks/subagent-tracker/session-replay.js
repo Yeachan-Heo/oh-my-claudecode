@@ -6,14 +6,13 @@
  *
  * Events are appended to: .omc/state/agent-replay-{sessionId}.jsonl
  */
-import { existsSync, appendFileSync, readFileSync, mkdirSync, readdirSync, unlinkSync, statSync } from 'fs';
+import { existsSync, appendFileSync, readFileSync, mkdirSync, statSync } from 'fs';
 import { join } from 'path';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 // ============================================================================
 // Constants
 // ============================================================================
 const REPLAY_PREFIX = 'agent-replay-';
-const MAX_REPLAY_FILES = 10;
 const MAX_REPLAY_SIZE_BYTES = 5 * 1024 * 1024; // 5MB per session
 // Session start time cache (per session)
 const sessionStartTimes = new Map();
@@ -105,6 +104,8 @@ export function recordAgentStop(directory, sessionId, agentId, agentType, succes
         telemetry_status: metadata?.telemetry_status,
         reason: metadata?.reason,
         dirty_worktree: metadata?.dirty_worktree,
+        tokens: metadata?.tokens,
+        token_limit_exceeded: metadata?.token_limit_exceeded,
     });
 }
 /**
@@ -221,6 +222,7 @@ export function getReplaySummary(directory, sessionId) {
     summary.timeline_range.end = events[events.length - 1].t;
     summary.duration_seconds = summary.timeline_range.end - summary.timeline_range.start;
     const filesSet = new Set();
+    const toolErrors = { total: 0, by_class: {}, by_tool: {} };
     const agentToolTimings = new Map();
     // Track agent types for breakdown and cycle detection
     const agentTypeStats = new Map();
@@ -248,6 +250,15 @@ export function getReplaySummary(directory, sessionId) {
                 // excluded from completed/failed counters.
                 if (event.dirty_worktree) {
                     summary.dirty_worktrees = (summary.dirty_worktrees || 0) + 1;
+                }
+                if (event.tokens) {
+                    (summary.agent_tokens ??= []).push({
+                        agent: event.agent,
+                        agent_type: event.agent_type || "unknown",
+                        total_tokens: event.tokens.total_tokens,
+                        ...(event.tokens.partial ? { partial: true } : {}),
+                        ...(event.token_limit_exceeded ? { token_limit_exceeded: true } : {}),
+                    });
                 }
                 if (event.synthetic || event.telemetry_status === 'unmatched_stop') {
                     summary.agents_untracked_stops = (summary.agents_untracked_stops || 0) + 1;
@@ -292,6 +303,13 @@ export function getReplaySummary(directory, sessionId) {
                 if (event.file)
                     filesSet.add(event.file);
                 break;
+            case 'tool_error':
+                toolErrors.total++;
+                if (event.error_class)
+                    toolErrors.by_class[event.error_class] = (toolErrors.by_class[event.error_class] ?? 0) + 1;
+                if (event.tool)
+                    toolErrors.by_tool[event.tool] = (toolErrors.by_tool[event.tool] ?? 0) + 1;
+                break;
             case 'hook_fire':
                 if (!summary.hooks_fired)
                     summary.hooks_fired = 0;
@@ -328,6 +346,8 @@ export function getReplaySummary(directory, sessionId) {
         }
     }
     summary.files_touched = Array.from(filesSet);
+    if (toolErrors.total > 0)
+        summary.tool_errors = toolErrors;
     // Build agent breakdown
     if (agentTypeStats.size > 0) {
         summary.agent_breakdown = [];
@@ -366,43 +386,9 @@ export function getReplaySummary(directory, sessionId) {
     summary.bottlenecks.sort((a, b) => b.avg_ms - a.avg_ms);
     return summary;
 }
-// ============================================================================
-// Cleanup Functions
-// ============================================================================
-/**
- * Clean up old replay files, keeping only the most recent ones
- */
-export function cleanupReplayFiles(directory) {
-    const stateDir = join(getOmcRoot(directory), 'state');
-    if (!existsSync(stateDir))
-        return 0;
-    try {
-        const files = readdirSync(stateDir)
-            .filter(f => f.startsWith(REPLAY_PREFIX) && f.endsWith('.jsonl'))
-            .map(f => ({
-            name: f,
-            path: join(stateDir, f),
-            mtime: statSync(join(stateDir, f)).mtimeMs,
-        }))
-            .sort((a, b) => b.mtime - a.mtime);
-        let removed = 0;
-        for (let i = MAX_REPLAY_FILES; i < files.length; i++) {
-            try {
-                unlinkSync(files[i].path);
-                removed++;
-            }
-            catch { /* ignore */ }
-        }
-        return removed;
-    }
-    catch {
-        return 0;
-    }
-}
 /**
  * Reset session start time cache (for testing)
  */
 export function resetSessionStartTimes() {
     sessionStartTimes.clear();
 }
-//# sourceMappingURL=session-replay.js.map

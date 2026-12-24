@@ -53,15 +53,14 @@ type PluginShippingSurface = {
 const CLI_BIN_TARGET = "bin/oh-my-claudecode.js";
 const SUPPORTED_CLI_ALIASES = ["oh-my-claudecode", "omc"] as const;
 const GENERATED_RUNTIME_ENTRYPOINTS = new Set([
+  "bridge/channel-mcp.cjs",
   "bridge/claude-md-coordinator.cjs",
   "bridge/cli.cjs",
   "bridge/mcp-server.cjs",
   "bridge/runtime-cli.cjs",
   "bridge/team-mcp.cjs",
-  "bridge/team.js",
   "dist/hooks/skill-bridge.cjs",
 ]);
-
 let packedPackageCache: PackedPackage | null = null;
 let packedPackageError: unknown = null;
 let packedPackageInitialized = false;
@@ -225,6 +224,7 @@ describe("npm package bin surface regression", () => {
     }
     expect(packedFiles.has("bridge/gyoshu_bridge.py")).toBe(true);
     expect(packedFiles.has("bridge/run-mcp-server.sh")).toBe(true);
+    expect(packedFiles.has("scripts/research_runner.py")).toBe(true);
   });
 
   it("packs no compiled tests, source maps, or statechart test corpus", () => {

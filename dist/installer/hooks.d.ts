@@ -10,18 +10,6 @@
  */
 /** Check if running on Windows */
 export declare function isWindows(): boolean;
-/** Get the hooks directory path */
-export declare function getHooksDir(): string;
-/**
- * Get the home directory environment variable for hook commands.
- * Returns the appropriate syntax for the current platform.
- */
-export declare function getHomeEnvVar(): string;
-/**
- * Ultrathink/Think mode message
- * Ported from oh-my-opencode's think-mode hook
- */
-export declare const ULTRATHINK_MESSAGE = "<think-mode>\n\n**ULTRATHINK MODE ENABLED** - Extended reasoning activated.\n\nYou are now in deep thinking mode. Take your time to:\n1. Thoroughly analyze the problem from multiple angles\n2. Consider edge cases and potential issues\n3. Think through the implications of each approach\n4. Reason step-by-step before acting\n\nUse your extended thinking capabilities to provide the most thorough and well-reasoned response.\n\n</think-mode>\n\n---\n\n";
 /**
  * Search mode message
  * Ported from oh-my-opencode's keyword-detector
@@ -61,18 +49,6 @@ export declare const RALPH_MESSAGE = "[RALPH MODE ACTIVATED]\n\nRalph mode persi
  * Reminds users to write prompts in English for consistent agent routing
  */
 export declare const PROMPT_TRANSLATION_MESSAGE = "[PROMPT TRANSLATION] Non-English input detected.\nWhen delegating via Task(), write prompt arguments in English for consistent agent routing.\nRespond to the user in their original language.\n";
-/** Node.js keyword detector hook script - loaded from templates/hooks/keyword-detector.mjs */
-export declare const KEYWORD_DETECTOR_SCRIPT_NODE: string;
-/** Node.js stop continuation hook script - loaded from templates/hooks/stop-continuation.mjs */
-export declare const STOP_CONTINUATION_SCRIPT_NODE: string;
-/** Node.js persistent mode hook script - loaded from templates/hooks/persistent-mode.mjs */
-export declare const PERSISTENT_MODE_SCRIPT_NODE: string;
-/** Node.js code simplifier hook script - loaded from templates/hooks/code-simplifier.mjs */
-export declare const CODE_SIMPLIFIER_SCRIPT_NODE: string;
-/** Node.js session start hook script - loaded from templates/hooks/session-start.mjs */
-export declare const SESSION_START_SCRIPT_NODE: string;
-/** Post-tool-use Node.js script - loaded from templates/hooks/post-tool-use.mjs */
-export declare const POST_TOOL_USE_SCRIPT_NODE: string;
 /**
  * Settings.json hooks configuration for Node.js (Cross-platform)
  * Uses node to run .mjs scripts directly
@@ -132,4 +108,3 @@ export declare const HOOKS_SETTINGS_CONFIG_NODE: {
  * Kept for test compatibility only.
  */
 export declare function getHooksSettingsConfig(): typeof HOOKS_SETTINGS_CONFIG_NODE;
-//# sourceMappingURL=hooks.d.ts.map

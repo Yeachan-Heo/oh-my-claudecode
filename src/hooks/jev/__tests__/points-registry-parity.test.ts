@@ -283,8 +283,8 @@ describe('TypeScript runtime parity', () => {
 });
 
 describe('script-side parity (the scripts bind these constants to the registry)', () => {
+  // The intent point has no script sender any more (retired, #5039): its registry question set is not compared.
   const keywordDetector = extractDeclarations('scripts/keyword-detector.mjs', [
-    'INTENT_QUESTIONS',
     'SKILL_TRIGGER_QUESTIONS',
     'TASK_SIZE_QUESTIONS',
   ]);
@@ -297,7 +297,6 @@ describe('script-side parity (the scripts bind these constants to the registry)'
   const jevDelegation = extractDeclarations('scripts/lib/jev-delegation.mjs', ['DELEGATION_QUESTIONS']);
 
   it('matches the question constants of every script sender', () => {
-    expect(scriptVariant('intent').questionSets[0]).toEqual(keywordDetector.INTENT_QUESTIONS);
     expect(scriptVariant('skill-trigger').questionSets[0]).toEqual(keywordDetector.SKILL_TRIGGER_QUESTIONS);
     expect(scriptVariant('task-size').questionSets[0]).toEqual(keywordDetector.TASK_SIZE_QUESTIONS);
     expect(scriptVariant('loop-continuation').questionSets).toHaveLength(1);

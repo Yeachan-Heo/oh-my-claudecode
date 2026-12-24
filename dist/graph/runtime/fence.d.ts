@@ -96,4 +96,3 @@ export declare class FileOwnershipFence implements OwnershipFence {
     private holdsLiveLockFile;
     private clearHeld;
 }
-//# sourceMappingURL=fence.d.ts.map

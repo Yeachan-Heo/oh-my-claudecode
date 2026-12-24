@@ -12,6 +12,7 @@
  * - Continuation enforcement: Ensures tasks complete before stopping
  * - Magic keywords: Special triggers for enhanced behaviors
  */
+import { resolve } from 'node:path';
 import { loadConfig, findContextFiles, loadContextFromFiles } from './config/loader.js';
 import { getAgentDefinitions, omcSystemPrompt } from './agents/definitions.js';
 import { getDefaultMcpServers, toSdkMcpFormat } from './mcp/servers.js';
@@ -39,10 +40,11 @@ export * from './hooks/index.js';
 // Team recovery and worker checkpoint public clients.
 export { recoverDeadWorkerV2, readRecoverDeadWorkerV2Outcome, readRecoverDeadWorkerV2Result, teamPublishTaskRecoveryCheckpoint, } from './team/index.js';
 // Features module exports (boulder-state, context-injector)
-export { BOULDER_DIR, BOULDER_FILE, BOULDER_STATE_PATH, NOTEPAD_DIR, NOTEPAD_BASE_PATH, PLANNER_PLANS_DIR, PLAN_EXTENSION, getBoulderFilePath, readBoulderState, writeBoulderState, appendSessionId, clearBoulderState, findPlannerPlans, getPlanProgress, getPlanName, createBoulderState, getPlanSummaries, hasBoulder, getActivePlanPath, 
+export { BOULDER_DIR, BOULDER_FILE, BOULDER_STATE_PATH, NOTEPAD_DIR, NOTEPAD_BASE_PATH, PLANNER_PLANS_DIR, PLAN_EXTENSION, getBoulderFilePath, readBoulderState, writeBoulderState, appendSessionId, clearBoulderState, findPlannerPlans, getPlanProgress, getPlanName, createBoulderState, getPlanSummaries, hasBoulder, getActivePlanPath, } from './features/boulder-state/index.js';
+export { 
 // Context Injector
-ContextCollector, contextCollector, injectPendingContext, injectContextIntoText, createContextInjectorHook } from './features/index.js';
-export { searchSessionHistory, parseSinceSpec } from './features/index.js';
+ContextCollector, contextCollector, injectPendingContext, injectContextIntoText, createContextInjectorHook } from './features/context-injector/index.js';
+export { searchSessionHistory, parseSinceSpec } from './features/session-history-search/index.js';
 // Agent module exports (modular agent system)
 export { isGptModel, isClaudeModel, getDefaultModelForCategory, 
 // Utilities
@@ -79,16 +81,17 @@ export { install, isInstalled, getInstallInfo, isClaudeInstalled, CLAUDE_CONFIG_
  * ```
  */
 export function createOmcSession(options) {
+    const workingDirectory = resolve(options?.workingDirectory ?? process.cwd());
     // Load configuration
-    const loadedConfig = options?.skipConfigLoad ? {} : loadConfig();
+    const loadedConfig = options?.skipConfigLoad ? {} : loadConfig(workingDirectory);
     const config = {
         ...loadedConfig,
         ...options?.config
     };
     // Find and load context files
+    const contextFiles = findContextFiles(workingDirectory);
     let contextAddition = '';
     if (!options?.skipContextInjection && config.features?.autoContextInjection !== false) {
-        const contextFiles = findContextFiles(options?.workingDirectory);
         if (contextFiles.length > 0) {
             contextAddition = `\n\n## Project Context\n\n${loadContextFromFiles(contextFiles)}`;
         }
@@ -145,13 +148,14 @@ export function createOmcSession(options) {
     const state = {
         activeAgents: new Map(),
         backgroundTasks: [],
-        contextFiles: findContextFiles(options?.workingDirectory)
+        contextFiles
     };
     // Create background task manager
     const backgroundTaskManager = createBackgroundTaskManager(state, config);
     return {
         queryOptions: {
             options: {
+                cwd: workingDirectory,
                 systemPrompt,
                 agents,
                 mcpServers: {
@@ -169,6 +173,10 @@ export function createOmcSession(options) {
         backgroundTasks: backgroundTaskManager,
         shouldRunInBackground: (command) => shouldRunInBackgroundFn(command, backgroundTaskManager.getRunningCount(), backgroundTaskManager.getMaxTasks())
     };
+}
+/** Promise-based counterpart with the same ready in-process server. */
+export async function createOmcSessionAsync(options) {
+    return createOmcSession(options);
 }
 /**
  * Quick helper to process a prompt with OMC enhancements
@@ -190,4 +198,3 @@ export function getOmcSystemPrompt(options) {
     }
     return prompt;
 }
-//# sourceMappingURL=index.js.map

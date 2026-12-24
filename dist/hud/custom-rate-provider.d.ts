@@ -37,4 +37,3 @@ export declare function spawnWithTimeout(cmd: string | string[], timeoutMs: numb
  * - If no cache exists, returns {buckets: [], error: 'command failed'}.
  */
 export declare function executeCustomProvider(config: RateLimitsProviderConfig): Promise<CustomProviderResult>;
-//# sourceMappingURL=custom-rate-provider.d.ts.map

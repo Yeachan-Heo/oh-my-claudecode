@@ -10,6 +10,7 @@ import { join } from 'path';
 import { runTscDiagnostics } from './tsc-runner.js';
 import { runLspAggregatedDiagnostics } from './lsp-aggregator.js';
 import { formatDiagnostics } from '../lsp/utils.js';
+import { isGroupedOutputEnabled } from '../grouped-file-output.js';
 export const LSP_DIAGNOSTICS_WAIT_MS = 300;
 /**
  * Run directory-level diagnostics using the best available strategy
@@ -33,7 +34,9 @@ export async function runDirectoryDiagnostics(directory, strategy = 'auto') {
         return formatTscResult(runTscDiagnostics(directory));
     }
     else {
-        return formatLspResult(await runLspAggregatedDiagnostics(directory));
+        return formatLspResult(await runLspAggregatedDiagnostics(directory), {
+            grouped: isGroupedOutputEnabled(),
+        });
     }
 }
 /**
@@ -83,7 +86,7 @@ function formatTscResult(result) {
 /**
  * Format LSP aggregation results into standard format
  */
-export function formatLspResult(result) {
+export function formatLspResult(result, options = {}) {
     let diagnostics = '';
     let summary = '';
     if (result.diagnostics.length === 0 && result.installHints.length === 0 && result.skippedFiles.length === 0) {
@@ -108,7 +111,9 @@ export function formatLspResult(result) {
             const fileOutputs = [];
             for (const [file, items] of byFile) {
                 const diags = items.map(i => i.diagnostic);
-                fileOutputs.push(`${file}:\n${formatDiagnostics(diags, file)}`);
+                fileOutputs.push(options.grouped
+                    ? `## ${file}\n${formatDiagnostics(diags)}`
+                    : `${file}:\n${formatDiagnostics(diags, file)}`);
             }
             parts.push(fileOutputs.join('\n\n'));
         }
@@ -131,4 +136,3 @@ export function formatLspResult(result) {
 }
 export { runTscDiagnostics } from './tsc-runner.js';
 export { runLspAggregatedDiagnostics } from './lsp-aggregator.js';
-//# sourceMappingURL=index.js.map

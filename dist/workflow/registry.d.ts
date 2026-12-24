@@ -96,4 +96,3 @@ export declare function isRegistryEnabled(): boolean;
  * name when the registry is disabled (rollback).
  */
 export declare const registryAliasLookup: AliasRegistryLookup;
-//# sourceMappingURL=registry.d.ts.map

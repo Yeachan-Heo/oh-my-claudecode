@@ -4,14 +4,14 @@
 // acceptance list of the proxy specification; (28) to (32) cover the client token, the
 // listener address, profile layering and the opt-in behavior.
 import { describe, expect, it, beforeAll, afterAll, afterEach } from 'vitest';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
-import { makeTmp, fakeKeyFile, processAlive, writeProfile, PLACEHOLDER_KEY } from './_helpers.mjs';
+import { makeTmp, fakeKeyFile, processAlive, waitProcessGone, writeProfile, PLACEHOLDER_KEY } from './_helpers.mjs';
 import { backoffDelayMs } from '../../../scripts/provider/provider-proxy.mjs';
 
 const SCRIPT = fileURLToPath(new URL('../../../scripts/provider/provider-proxy.mjs', import.meta.url));
@@ -52,14 +52,21 @@ function serverProcesses(dir) {
   return found;
 }
 
-function killServers(dir) {
-  for (const pid of serverProcesses(dir)) {
+// SIGKILL is delivered asynchronously: the process can still be listed for a moment after kill() returns. The
+// wait is bounded. Only the wait in afterAll is checked: a server that outlives it is still listed there, so the
+// check in afterAll fails on it. The wait in afterEach is not checked.
+const KILL_WAIT_MS = 5000;
+
+async function killServers(dir) {
+  const found = serverProcesses(dir);
+  for (const pid of found) {
     for (const target of [-pid, pid]) {
       try {
         process.kill(target, 'SIGKILL');
       } catch { /* gone */ }
     }
   }
+  await Promise.all(found.map((pid) => waitProcessGone(pid, KILL_WAIT_MS)));
 }
 
 describe.skipIf(process.platform === 'win32')('provider proxy', () => {
@@ -71,11 +78,11 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     tmp = makeTmp('provider-proxy-');
   });
   afterEach(async () => {
-    killServers(tmp.dir);
+    await killServers(tmp.dir);
     while (fakes.length) await fakes.pop().close();
   });
-  afterAll(() => {
-    killServers(tmp.dir);
+  afterAll(async () => {
+    await killServers(tmp.dir);
     expect(serverProcesses(tmp.dir)).toEqual([]);
     tmp.cleanup();
   });
@@ -861,6 +868,70 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     expect(seenBy('/v1/c').map((r) => `${r.method} ${r.body}`)).toEqual(['PUT {"req":"C"}', 'PUT {"req":"C"}']);
     expect(seenBy('/v1/d?x=1').map((r) => `${r.method} ${r.body}`)).toEqual(['DELETE ', 'DELETE ']);
     expect(fake.requests).toHaveLength(7);
+  });
+
+  it('(35) --record-headers-file writes one row per provider answer on POST /v1/messages: status, agent id, session presence and the retry and rate-limit headers, no secret', async () => {
+    const c = newCase('t35');
+    const recordFile = join(c.dir, 'headers.jsonl');
+    const fake = await makeFake((rec, req, res, n) => {
+      if (n === 1) {
+        res.writeHead(429, {
+          'content-type': 'application/json', 'retry-after': '0', 'x-should-retry': 'true',
+          'anthropic-ratelimit-unified-status': 'allowed', 'anthropic-ratelimit-requests-note': PLACEHOLDER_KEY,
+          'set-cookie': `session=${PLACEHOLDER_KEY}`, 'x-provider-echo': PLACEHOLDER_KEY,
+        });
+        res.end('{"error":"throttled"}');
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json', 'anthropic-ratelimit-requests-remaining': '7' });
+      res.end('{}');
+    });
+    expect((await start(c, fake, ['--retry-max-attempts', '1', '--record-headers-file', recordFile])).code).toBe(0);
+    await call(c, { headers: { 'x-claude-code-agent-id': 'agent-7', 'x-claude-code-session-id': 'session-7' } });
+    await call(c, { headers: { 'x-claude-code-agent-id': 'agent-8' } });
+    await call(c, { path: '/v1/messages/count_tokens', headers: { 'x-claude-code-session-id': 'session-9' } });
+    await call(c, { method: 'GET', path: '/v1/models' });
+    const rows = readFileSync(recordFile, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+    expect(rows.map((row) => [row.status, row.agentId, row.sessionIdPresent])).toEqual([
+      [429, 'agent-7', true], [200, 'agent-7', true], [200, 'agent-8', false],
+    ]);
+    expect(rows.every((row) => !Number.isNaN(Date.parse(row.ts)))).toBe(true);
+    expect(Object.keys(rows[0].responseHeaders).sort()).toEqual(['anthropic-ratelimit-requests-note', 'anthropic-ratelimit-unified-status', 'retry-after', 'x-should-retry']);
+    expect(rows[1].responseHeaders).toEqual({ 'anthropic-ratelimit-requests-remaining': '7' });
+    expect(statSync(recordFile).mode & 0o777).toBe(0o600);
+    const cmdline = readFileSync(`/proc/${proxyPid(c)}/cmdline`, 'utf8');
+    expect(cmdline).toContain(recordFile);
+    const texts = [cmdline, readFileSync(recordFile, 'utf8'), readFileSync(join(c.stateDir, 'proxy.log'), 'utf8')];
+    for (const secret of [PLACEHOLDER_KEY, CLIENT_CREDENTIAL]) {
+      for (const text of texts) expect(text).not.toContain(secret);
+    }
+  });
+
+  it('(36) OMC_PROVIDER_PROXY_RECORD_HEADERS_FILE enables the same record; without the flag or the variable no file is written', async () => {
+    const c = newCase('t36');
+    const recordFile = join(c.dir, 'env-headers.jsonl');
+    const fake = await makeFake();
+    expect((await start(c, fake)).code).toBe(0);
+    await call(c, { headers: { 'x-claude-code-agent-id': 'agent-plain' } });
+    expect(readdirSync(c.dir).filter((name) => name.endsWith('.jsonl'))).toEqual([]);
+    expect((await run(['stop', '--state-dir', c.stateDir])).code).toBe(0);
+    const env = { OMC_PROVIDER_PROXY_RECORD_HEADERS_FILE: recordFile };
+    expect((await run(startArgs(c, fake), { env })).code).toBe(0);
+    await call(c, { headers: { 'x-claude-code-agent-id': 'agent-env' } });
+    const rows = readFileSync(recordFile, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+    expect(rows.map((row) => [row.status, row.agentId])).toEqual([[200, 'agent-env']]);
+  });
+
+  it('(37) the owner probe script parses, and the proxy accepts the option set its start line passes', async () => {
+    const c = newCase('t37');
+    const script = fileURLToPath(new URL('../../../scripts/provider/probe-foreign-token.sh', import.meta.url));
+    expect(spawnSync('bash', ['-n', script]).status).toBe(0);
+    const fake = await makeFake();
+    const recordFile = join(c.dir, 'probe-headers.jsonl');
+    const started = await run(['start', '--upstream', fake.url, '--api-key-file', c.keyFile, '--state-dir', c.stateDir, '--port', '0', '--client-token', 'none', '--retry-max-attempts', '1', '--retry-after-cap-ms', '0', '--record-headers-file', recordFile]);
+    expect(started.code, started.err).toBe(0);
+    await call(c, { headers: { 'x-claude-code-agent-id': 'probe' } });
+    expect(readFileSync(recordFile, 'utf8')).toContain('"agentId":"probe"');
   });
 
   it('(32) without a start nothing runs and the control commands create no state', async () => {

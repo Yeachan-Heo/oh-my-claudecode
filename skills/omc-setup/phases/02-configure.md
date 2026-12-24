@@ -4,7 +4,7 @@
 
 ## Resume Boundary
 
-Capture the original progress marker once when Phase 2 starts. A resumed run that enters at Step 2.4 must not repeat the completed Steps 2.5/2.6 prompts or overwrite a higher progress marker:
+Capture the original progress marker once when Phase 2 starts. A resumed run that enters at Step 2.4 must not repeat the completed Steps 2.5/2.6/2.7 prompts or overwrite a higher progress marker:
 
 ```bash
 if ! command -v node >/dev/null 2>&1; then
@@ -97,7 +97,7 @@ fi
 
 **Note:** Never write a new `defaultExecutionMode` value. Generic keywords no longer route through a configured execution mode; invoke `/oh-my-claudecode:execute` or `/oh-my-claudecode:team` directly instead.
 
-**Resume-only boundary:** If `RESUMED_PHASE_TWO_BOUNDARY` is `true`, stop Phase 2 after this cleanup. Do not execute Steps 2.5 or 2.6, do not prompt for task-tool or team settings again, and do not save a new progress value. Return to the setup orchestrator with the original `RESUME_LAST_COMPLETED_STEP` unchanged.
+**Resume-only boundary:** If `RESUMED_PHASE_TWO_BOUNDARY` is `true`, stop Phase 2 after this cleanup. Do not execute Steps 2.5, 2.6, or 2.7, do not prompt for task-tool or team settings again, and do not save a new progress value. Return to the setup orchestrator with the original `RESUME_LAST_COMPLETED_STEP` unchanged.
 
 ## Step 2.5: OMC CLI Hint
 
@@ -188,6 +188,44 @@ echo "Task tool set to: USER_CHOICE"
 ```
 
 **Note:** The beads context instructions will be injected automatically on the next session start.
+
+## Step 2.7: Star Request
+
+On a resumed Phase 2 boundary, skip this step (see the Resume-only boundary at the end of Step 2.4).
+
+Use AskUserQuestion, once:
+
+**Question:** "Show a one-time request at the start of a session to star oh-my-claudecode on GitHub? It is shown once per install, from a later session start after a background check finds the repository unstarred (this needs a logged-in `gh`). You can change it later with `omc config-star-reminder on|off`."
+
+**Options:**
+1. **No (default)** - Show nothing.
+2. **Yes** - Show the request once per install at a session start.
+
+Store the answer as `STAR_CHOICE` (`off` or `on`) with the same `setup-json.mjs` pattern as Step 2.6, using the `star` action:
+
+```bash
+CONFIG_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+case "$CONFIG_DIR" in
+  "~") CONFIG_DIR="$HOME" ;;
+  "~/"*) CONFIG_DIR="$HOME/${CONFIG_DIR#\~/}" ;;
+  "~\\"*) CONFIG_DIR="$HOME/${CONFIG_DIR#\~\\}" ;;
+esac
+CONFIG_FILE="$CONFIG_DIR/.omc-config.json"
+mkdir -p "$(dirname "$CONFIG_FILE")"
+TEMP_FILE=$(mktemp "${CONFIG_FILE}.tmp.XXXXXX")
+trap 'rm -f "$TEMP_FILE"' EXIT
+if node "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/scripts/setup-json.mjs" star "$CONFIG_FILE" "$TEMP_FILE" "STAR_CHOICE" \
+  && [ -s "$TEMP_FILE" ] \
+  && mv "$TEMP_FILE" "$CONFIG_FILE"; then
+  :
+else
+  echo "ERROR: Failed to update $CONFIG_FILE. Existing config was not modified."
+  rm -f "$TEMP_FILE"
+  exit 1
+fi
+trap - EXIT
+echo "Star request set to: STAR_CHOICE"
+```
 
 ## Save Progress
 

@@ -99,9 +99,10 @@ export const notepadWritePriorityTool = {
             const result = setPriorityContext(root, content);
             if (!result.success) {
                 return {
+                    isError: true,
                     content: [{
                             type: 'text',
-                            text: 'Failed to write to Priority Context. Check file permissions.'
+                            text: 'Failed to write to Priority Context. Check the "## Priority Context" heading and file permissions.'
                         }]
                 };
             }
@@ -145,9 +146,10 @@ export const notepadWriteWorkingTool = {
             const success = addWorkingMemoryEntry(root, content);
             if (!success) {
                 return {
+                    isError: true,
                     content: [{
                             type: 'text',
-                            text: 'Failed to add entry to Working Memory. Check file permissions.'
+                            text: 'Failed to add entry to Working Memory. Check the "## Working Memory" heading and file permissions.'
                         }]
                 };
             }
@@ -187,9 +189,10 @@ export const notepadWriteManualTool = {
             const success = addManualEntry(root, content);
             if (!success) {
                 return {
+                    isError: true,
                     content: [{
                             type: 'text',
-                            text: 'Failed to add entry to MANUAL section. Check file permissions.'
+                            text: 'Failed to add entry to MANUAL section. Check the "## MANUAL" heading and file permissions.'
                         }]
                 };
             }
@@ -300,4 +303,3 @@ export const notepadTools = [
     notepadPruneTool,
     notepadStatsTool,
 ];
-//# sourceMappingURL=notepad-tools.js.map

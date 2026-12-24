@@ -62,7 +62,7 @@ function assertBinaryName(binary) {
 export function shouldLoadShellRc() {
     return false;
 }
-/** @deprecated Backward-compat shim retained for API compatibility. */
+/** Resolve a CLI binary on PATH, reject untrusted locations, and cache the result. */
 export function resolveCliBinaryPath(binary) {
     assertBinaryName(binary);
     const cached = resolvedPathCache.get(binary);
@@ -102,7 +102,7 @@ export function resolveCliBinaryPath(binary) {
     resolvedPathCache.set(binary, resolvedPath);
     return resolvedPath;
 }
-/** @deprecated Backward-compat shim retained for API compatibility. */
+/** Clear the resolved CLI path cache so the next resolution re-probes PATH. */
 export function clearResolvedPathCache() {
     resolvedPathCache.clear();
 }
@@ -225,6 +225,9 @@ const CONTRACTS = {
             const args = ['--always-approve'];
             if (model)
                 args.push('--model', model);
+            if (reasoningEffort) {
+                args.push('--reasoning-effort', reasoningEffort);
+            }
             return [...args, ...extraFlags];
         },
         parseOutput(rawOutput) {
@@ -293,6 +296,10 @@ export function getContract(agentType) {
             `Only Claude workers are allowed in the current security configuration.`);
     }
     return contract;
+}
+/** Return the provider's executable name without applying runtime policy gates. */
+export function getCliBinaryName(agentType) {
+    return CONTRACTS[agentType].binary;
 }
 function validateBinaryRef(binary) {
     if (isAbsolute(binary))
@@ -631,4 +638,3 @@ export function getPromptModeArgs(agentType, instruction) {
     }
     return [instruction];
 }
-//# sourceMappingURL=model-contract.js.map

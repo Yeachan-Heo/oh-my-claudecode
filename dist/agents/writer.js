@@ -37,4 +37,3 @@ export const writerAgent = {
     defaultModel: 'haiku',
     metadata: DOCUMENT_WRITER_PROMPT_METADATA,
 };
-//# sourceMappingURL=writer.js.map

@@ -20,4 +20,3 @@ export function renderSessionSummary(summaryState) {
         return null;
     return dim('summary:') + summaryState.summary;
 }
-//# sourceMappingURL=session-summary.js.map

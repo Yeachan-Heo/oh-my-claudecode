@@ -112,4 +112,3 @@ export declare function compareSemverDesc(a: string, b: string): number;
 export declare function purgeStalePluginCacheVersions(options?: {
     skipGracePeriod?: boolean;
 }): PurgeCacheResult;
-//# sourceMappingURL=paths.d.ts.map

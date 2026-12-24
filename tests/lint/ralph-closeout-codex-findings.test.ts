@@ -7,14 +7,17 @@
 
 import { describe, test, expect, beforeEach, afterEach, vi } from 'vitest';
 import { Command } from 'commander';
+import { execFileSync } from 'node:child_process';
+import { homedir } from 'node:os';
 import { join, dirname } from 'path';
 import { randomUUID } from 'crypto';
 import * as fs from 'fs';
-import { mkdirSync, rmSync, writeFileSync, existsSync, readFileSync } from 'fs';
-import { ralphCloseout, ralphCommand, ralphVerify, runFeedbackCommand } from '../../src/cli/commands/ralph';
+import { mkdirSync, rmSync, writeFileSync, existsSync } from 'fs';
+import { ralphCloseout, ralphCommand, ralphVerify } from '../../src/cli/commands/ralph';
 import { recordBaseline, readBaseline, type CommandBaseline } from '../../src/hooks/ralph/feedback-baseline';
-import { readCloseout, writeCloseout } from '../../src/hooks/ralph/closeout';
-import { getOmcRoot, validateSessionId } from '../../src/lib/worktree-paths';
+import { writeCloseout } from '../../src/hooks/ralph/closeout';
+import { getStoryGoverningCriteriaRevision } from '../../src/hooks/ralph/prd';
+import { getOmcRoot } from '../../src/lib/worktree-paths';
 
 describe('Ralph Closeout Codex Findings', () => {
   let tmpDir: string;
@@ -22,12 +25,14 @@ describe('Ralph Closeout Codex Findings', () => {
   let stateRoot: string;
 
   beforeEach(() => {
-    tmpDir = `/tmp/ralph-test-${randomUUID()}`;
+    tmpDir = fs.mkdtempSync(join(homedir(), 'ralph-test-'));
     sessionId = randomUUID();
-    mkdirSync(tmpDir, { recursive: true });
+    // Anchor session lookup in the fixture instead of falling back to the checkout.
+    execFileSync('git', ['init', '--quiet'], { cwd: tmpDir });
     
     // Create a minimal OMC state structure
     stateRoot = join(tmpDir, '.omc');
+    expect(getOmcRoot(tmpDir)).toBe(stateRoot);
     mkdirSync(join(stateRoot, 'state', 'sessions', sessionId), { recursive: true });
   });
 
@@ -147,11 +152,11 @@ describe('Ralph Closeout Codex Findings', () => {
   });
 
   describe('P1: Required closeout gate with no feedback commands', () => {
-    test('ralphVerify should fail when closeout is required but not recorded', () => {
-      // Create a valid, anchored PRD with required fields and a completed story
+    beforeEach(() => {
       const prdPath = join(stateRoot, 'state', 'sessions', sessionId, 'prd.json');
-      mkdirSync(join(stateRoot, 'state', 'sessions', sessionId), { recursive: true });
-      
+      const acceptanceCriteria = ['Criterion 1', 'Criterion 2'];
+      const revision = getStoryGoverningCriteriaRevision({ acceptanceCriteria });
+
       writeFileSync(prdPath, JSON.stringify({
         version: 1,
         project: 'test-project',
@@ -162,99 +167,40 @@ describe('Ralph Closeout Codex Findings', () => {
             id: 'story-1',
             title: 'Test Story',
             description: 'Test implementation',
-            acceptanceCriteria: ['Criterion 1', 'Criterion 2'],
+            acceptanceCriteria,
             priority: 1,
             passes: true,
+            completionCriteriaRevision: revision,
             architectVerified: true,
+            architectVerificationCriteriaRevision: revision,
           },
         ],
         feedbackCommands: [],
-        criteriaHash: 'test-hash-v1',
       }, null, 2));
+    });
 
-      // Capture console output to check for JSON
-      let jsonOutput: string = '';
-      const originalLog = console.log;
-      const outputs: string[] = [];
-      console.log = (msg: string) => {
-        outputs.push(msg);
-        if (msg.startsWith('{')) jsonOutput = msg;
-        originalLog(msg);
-      };
-
+    function verifyCloseout(satisfied: boolean) {
+      const log = vi.spyOn(console, 'log').mockImplementation(() => {});
       try {
-        process.env.OMC_SESSION_ID = sessionId;
-        // With a valid PRD and no feedback commands but no closeout record, verification should fail
-        ralphVerify({ json: true, session: sessionId }, tmpDir);
-
-        // Parse the JSON output to check for closeout gate block
-        if (jsonOutput) {
-          const parsed = JSON.parse(jsonOutput);
-          // Should indicate that closeout is required but missing
-          expect(parsed).toHaveProperty('closeout');
-          // Closeout gate should have a 'required' or 'blocking' indicator
-          expect(parsed.closeout || parsed.blocked).toBeTruthy();
-        }
+        const status = ralphVerify({ json: true, session: sessionId }, tmpDir);
+        expect(JSON.parse(log.mock.calls[0][0])).toMatchObject({
+          sessionId,
+          commands: [],
+          closeout: { required: true, satisfied },
+        });
+        expect(status).toBe(satisfied ? 0 : 1);
       } finally {
-        console.log = originalLog;
+        log.mockRestore();
       }
+    }
+
+    test('ralphVerify should fail when closeout is required but not recorded', () => {
+      verifyCloseout(false);
     });
 
     test('ralphVerify should pass after recording a closeout for no-feedback-command case', () => {
-      // Create the same valid PRD
-      const prdPath = join(stateRoot, 'state', 'sessions', sessionId, 'prd.json');
-      mkdirSync(join(stateRoot, 'state', 'sessions', sessionId), { recursive: true });
-      
-      writeFileSync(prdPath, JSON.stringify({
-        version: 1,
-        project: 'test-project',
-        branchName: 'test-branch',
-        description: 'Test feature',
-        userStories: [
-          {
-            id: 'story-1',
-            title: 'Test Story',
-            description: 'Test implementation',
-            acceptanceCriteria: ['Criterion 1', 'Criterion 2'],
-            priority: 1,
-            passes: true,
-            architectVerified: true,
-          },
-        ],
-        feedbackCommands: [],
-        criteriaHash: 'test-hash-v1',
-      }, null, 2));
-
-      // First, record a closeout with deslop: 'completed'
-      const closeoutPath = join(stateRoot, 'state', 'sessions', sessionId, 'ralph-closeout.json');
-      const closeoutWritten = writeCloseout(closeoutPath, {
-        sessionId,
-        deslop: 'completed',
-        criteriaRevision: 'test-hash-v1',
-      });
-      expect(closeoutWritten).toBe(true);
-
-      // Now verify - should succeed
-      let jsonOutput: string = '';
-      const originalLog = console.log;
-      console.log = (msg: string) => {
-        if (msg.startsWith('{')) jsonOutput = msg;
-        originalLog(msg);
-      };
-
-      try {
-        process.env.OMC_SESSION_ID = sessionId;
-        ralphVerify({ json: true, session: sessionId }, tmpDir);
-
-        // Parse JSON output - should not have a blocking closeout gate
-        if (jsonOutput) {
-          const parsed = JSON.parse(jsonOutput);
-          // Closeout gate should now pass (either not present or not blocking)
-          expect(!parsed.closeout || !parsed.blocked).toBeTruthy();
-        }
-      } finally {
-        console.log = originalLog;
-      }
+      expect(ralphCloseout({ session: sessionId, deslop: 'completed' }, tmpDir)).toBe(0);
+      verifyCloseout(true);
     });
   });
 

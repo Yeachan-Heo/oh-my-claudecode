@@ -13,6 +13,8 @@
  * the host's full environment.
  */
 import type { ExecutableKind, NodeExecutionContext, NodeExecutionOutput, NodeExecutor } from "../types.js";
+/** Per-stream captured output cap; the TAIL is kept. */
+export declare const STREAM_TAIL_CHARS = 2000;
 /**
  * Installs SIGINT and SIGTERM handlers for one graph run. Returns the
  * AbortSignal the runner observes, or undefined while the switch is off.
@@ -33,4 +35,3 @@ export declare class CommandNodeExecutor implements NodeExecutor {
     readonly kinds: readonly ExecutableKind[];
     execute(context: NodeExecutionContext): Promise<NodeExecutionOutput>;
 }
-//# sourceMappingURL=command.d.ts.map

@@ -10,6 +10,7 @@ import { readFileSync } from 'fs';
 import { join, dirname, basename, resolve, relative, isAbsolute } from 'path';
 import { fileURLToPath } from 'url';
 import { parseFrontmatter } from '../utils/frontmatter.js';
+import { loadStandingPrinciples, stripFrontmatter, unwrapStandingPrinciples } from './standing-principles.js';
 /**
  * Get the package root directory (where agents/ folder lives).
  * Handles both ESM (import.meta.url) and CJS bundle (__dirname) contexts.
@@ -42,63 +43,47 @@ function getPackageDir() {
         return join(__dirname, '..', '..');
     }
     catch {
-        // import.meta.url unavailable — last resort
+        // import.meta.url unavailable in a non-ESM embedding
     }
-    // Last resort
-    return process.cwd();
+    throw new Error('Installed package directory unavailable');
 }
+export { stripFrontmatter };
 /**
- * Strip YAML frontmatter from markdown content.
- */
-export function stripFrontmatter(content) {
-    return parseFrontmatter(content).body.trim();
-}
-/**
- * Load an agent prompt from /agents/{agentName}.md
- * Uses build-time embedded prompts when available (CJS bundles),
- * falls back to runtime file reads (dev/test environments).
- *
- * Security: Validates agent name to prevent path traversal attacks
+ * Load an agent prompt with its canonical lane and every-lane guidance.
+ * Embedded and filesystem prompts share the same composition boundary, and
+ * the marker-aware unwrap keeps the block exactly once whether the body is
+ * raw, projected, or injected by the bundler.
  */
 export function loadAgentPrompt(agentName) {
-    // Security: Validate agent name contains only safe characters (alphanumeric and hyphens)
-    // This prevents path traversal attacks like "../../etc/passwd"
     if (!/^[a-z0-9-]+$/i.test(agentName)) {
         throw new Error(`Invalid agent name: contains disallowed characters`);
     }
-    // Prefer build-time embedded prompts (always available in CJS bundles)
-    try {
-        if (typeof __AGENT_PROMPTS__ !== 'undefined' && __AGENT_PROMPTS__ !== null) {
-            const prompt = __AGENT_PROMPTS__[agentName];
-            if (prompt)
-                return prompt;
+    let prompt;
+    if (typeof __AGENT_PROMPTS__ !== 'undefined' && __AGENT_PROMPTS__ !== null
+        && Object.hasOwn(__AGENT_PROMPTS__, agentName)) {
+        prompt = __AGENT_PROMPTS__[agentName];
+    }
+    if (!prompt) {
+        try {
+            const agentsDir = join(getPackageDir(), 'agents');
+            const agentPath = join(agentsDir, `${agentName}.md`);
+            const rel = relative(resolve(agentsDir), resolve(agentPath));
+            if (rel.startsWith('..') || isAbsolute(rel)) {
+                throw new Error(`Invalid agent name: path traversal detected`);
+            }
+            prompt = stripFrontmatter(readFileSync(agentPath, 'utf-8'));
+        }
+        catch (error) {
+            const message = error instanceof Error && error.message.includes('Invalid agent name')
+                ? error.message
+                : 'Agent prompt file not found';
+            console.warn(`[loadAgentPrompt] ${message}`);
+            return `Agent: ${agentName}\n\nPrompt unavailable.`;
         }
     }
-    catch {
-        // __AGENT_PROMPTS__ not defined — fall through to runtime file read
-    }
-    // Runtime fallback: read from filesystem (dev/test environments)
-    try {
-        const agentsDir = join(getPackageDir(), 'agents');
-        const agentPath = join(agentsDir, `${agentName}.md`);
-        // Security: Verify resolved path is within the agents directory
-        const resolvedPath = resolve(agentPath);
-        const resolvedAgentsDir = resolve(agentsDir);
-        const rel = relative(resolvedAgentsDir, resolvedPath);
-        if (rel.startsWith('..') || isAbsolute(rel)) {
-            throw new Error(`Invalid agent name: path traversal detected`);
-        }
-        const content = readFileSync(agentPath, 'utf-8');
-        return stripFrontmatter(content);
-    }
-    catch (error) {
-        // Don't leak internal paths in error messages
-        const message = error instanceof Error && error.message.includes('Invalid agent name')
-            ? error.message
-            : 'Agent prompt file not found';
-        console.warn(`[loadAgentPrompt] ${message}`);
-        return `Agent: ${agentName}\n\nPrompt unavailable.`;
-    }
+    const principles = loadStandingPrinciples(agentName, getPackageDir());
+    const { rest } = unwrapStandingPrinciples(prompt, principles);
+    return rest ? `${principles}\n\n${rest}` : principles;
 }
 /**
  * Create tool restrictions configuration
@@ -232,9 +217,9 @@ export function validateAgentConfig(config) {
     return errors;
 }
 /**
- * Parse disallowedTools from agent markdown frontmatter
+ * Read a bundled agent's markdown frontmatter list with `extract`.
  */
-export function parseDisallowedTools(agentName) {
+function parseAgentFrontmatterList(agentName, extract) {
     // Security: Validate agent name contains only safe characters (alphanumeric and hyphens)
     if (!/^[a-z0-9-]+$/i.test(agentName)) {
         return undefined;
@@ -250,11 +235,39 @@ export function parseDisallowedTools(agentName) {
             return undefined;
         }
         const content = readFileSync(agentPath, 'utf-8');
-        return extractDisallowedTools(content);
+        return extract(content);
     }
     catch {
         return undefined;
     }
+}
+/**
+ * Parse disallowedTools from agent markdown frontmatter
+ */
+export function parseDisallowedTools(agentName) {
+    return parseAgentFrontmatterList(agentName, extractDisallowedTools);
+}
+/**
+ * Prefix of the MCP server names that exist only inside a plugin session.
+ * SDK sessions name the same server `mcp__t__`.
+ */
+const PLUGIN_MCP_TOOL_PREFIX = 'mcp__plugin_oh-my-claudecode_';
+/**
+ * Parse the tools allowlist from agent markdown frontmatter for the SDK path.
+ * Plugin-session MCP names are dropped because SDK sessions do not recognise them;
+ * the SDK-form names remain in the list.
+ */
+export function parseTools(agentName) {
+    return parseAgentFrontmatterList(agentName, extractTools)?.filter((tool) => !tool.startsWith(PLUGIN_MCP_TOOL_PREFIX));
+}
+/**
+ * Read the comma-separated tools allowlist from agent frontmatter.
+ */
+export function extractTools(content) {
+    const value = parseFrontmatter(content).metadata.tools;
+    if (!value)
+        return undefined;
+    return value.split(',').map(t => t.trim()).filter(Boolean);
 }
 /**
  * Read the comma-separated disallowedTools list from agent frontmatter.
@@ -427,4 +440,3 @@ export function deepMerge(target, source) {
     }
     return result;
 }
-//# sourceMappingURL=utils.js.map

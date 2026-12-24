@@ -2,7 +2,7 @@
  * Canonical prompt sections for epic #3698 / issue #3704.
  *
  * Every normative clause below is authored EXACTLY ONCE here. Legacy
- * projections (CLAUDE.md, docs/CLAUDE.md, .github/CLAUDE.md, agents/*.md)
+ * projections (CLAUDE.md, docs/CLAUDE.md, agents/*.md)
  * previously repeated these clauses as copied prose; they are superseded by
  * deterministic projections of this source (see manifest.ts / compose.ts).
  *
@@ -248,4 +248,3 @@ const BY_ID = new Map(PROMPT_SECTIONS.map((s) => [s.id, s]));
 export function getSection(id) {
     return BY_ID.get(id);
 }
-//# sourceMappingURL=sections.js.map

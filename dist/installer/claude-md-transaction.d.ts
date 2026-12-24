@@ -79,4 +79,3 @@ export declare function validateRootedRegularFile(root: string, path: string, al
  */
 export declare function isClaudeMdEnabledInConfig(configRoot: string, fs?: Pick<ClaudeMdTransactionFs, 'existsSync' | 'readFileSync'>): boolean;
 export declare function executeClaudeMdTransaction(request: ClaudeMdTransactionRequest): ClaudeMdTransactionResult;
-//# sourceMappingURL=claude-md-transaction.d.ts.map
