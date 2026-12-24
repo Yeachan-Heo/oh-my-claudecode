@@ -133,6 +133,12 @@ const PROFILE_DEFAULTS = Object.freeze({
     fallbackProfile: null,
   }),
   batch: Object.freeze({ baseUrl: null, wireApi: null, apiKeyEnv: null }),
+  router: Object.freeze({
+    enabled: false,
+    module: null,
+    virtualModels: Object.freeze([]),
+    timeoutMs: 2000,
+  }),
   moa: Object.freeze({ presets: Object.freeze({}) }),
 });
 
@@ -449,6 +455,12 @@ const SCHEMA = {
     wireApi: rule.nullableStr,
     apiKeyEnv: rule.nullableStr,
   },
+  router: {
+    enabled: rule.bool,
+    module: rule.nullableStr,
+    virtualModels: rule.strs,
+    timeoutMs: rule.int(1, 2 ** 31),
+  },
   moa: (v, p) => normalizeMoa(v, p, fail),
 };
 
@@ -560,6 +572,10 @@ const ENV_OVERRIDES = [
   ['OMC_PROVIDER_STATE_DIR', 'stateDir', rule.str],
   ['OMC_PROVIDER_POOL_DIR', 'quota.pool.dir', rule.str],
   ['OMC_PROVIDER_STOP_PATTERN', 'quota.stopPattern', (v, p) => rule.regexes([v], p)[0]],
+  // Batch engine (provider-batch): the wire, the endpoint and the name of the key variable, for one run without editing the profile.
+  ['OMC_BATCH_PROVIDER', 'batch.wireApi', rule.str],
+  ['OMC_BATCH_BASE_URL', 'batch.baseUrl', rule.url],
+  ['OMC_BATCH_API_KEY_ENV', 'batch.apiKeyEnv', rule.str],
 ];
 
 function requireFields(profile, name) {
@@ -581,6 +597,18 @@ function requireFields(profile, name) {
       throw new ProfileError('bad_field', `provider profile "${name}" mixes wireApi values: models.${tier}.wireApi is "${wireOf(tier)}" but models.opus.wireApi is "${wireOf('opus')}"; set one value on every tier, or none`);
     }
   }
+}
+
+// The router needs an absolute module path and at least one virtual model id, and a virtual id is not a model id of the profile.
+function checkRouter(profile, name) {
+  const router = profile.router;
+  if (!router.enabled) return;
+  const field = `profiles.${name}.router`;
+  if (router.module === null || !isAbsolute(router.module)) throw new ProfileError('bad_field', `provider profile field ${field}.module: expected an absolute path when router is enabled`);
+  if (router.virtualModels.length === 0) throw new ProfileError('bad_field', `provider profile field ${field}.virtualModels: expected at least one id when router is enabled`);
+  // A tier without its own model (haiku is optional) takes the sonnet model, as the router does.
+  const ids = ['opus', 'sonnet', 'haiku'].map((tier) => (profile.models[tier] ?? profile.models.sonnet).id);
+  if (router.virtualModels.some((id) => ids.includes(id))) throw new ProfileError('bad_field', `provider profile field ${field}.virtualModels: expected ids that are not model ids of the profile`);
 }
 
 // The fallback profile serves the requests that the pool of this profile cannot serve. It needs the pool switched on, must be
@@ -731,6 +759,7 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   const testUrl = testBaseUrl(env);
   if (keyFile) profile.accounts = [singleAccount({ file: keyFile })];
   if (testUrl) profile.baseUrl = testUrl;
+  if (nonEmpty(env.OMC_PROVIDER_ROUTER) === '1') profile.router.enabled = true;
 
   requireFields(profile, chosen);
   profile.localService = profile.localService ? localServiceOf(profile.localService, profile.baseUrl, chosen) : null;
@@ -743,6 +772,7 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
     if (other) throw new ProfileError('bad_field', `provider profile field profiles.${chosen}.accountPool.transport: the process transport takes only oauth-token accounts; account ${other.id} is ${other.type}`);
   }
   if (pin) enforcePin(pin, chosen, warn);
+  checkRouter(profile, chosen);
   profile.name = chosen;
   profile.file = path;
   profile.stateDir = profile.stateDir ? resolve(expandHome(profile.stateDir)) : null;

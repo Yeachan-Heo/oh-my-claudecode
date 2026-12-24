@@ -149,7 +149,7 @@ describe('kiro translated-wire parity', () => {
       ],
     };
     const state = kiro.prepareRequest(body, new wire.ToolIds()).conversationState;
-    expect(state.history[0].userInputMessage.content).toBe('Read this\n[content block "document" has no equivalent in this wire format; its content was not sent]');
+    expect(state.history[0].userInputMessage.content).toBe('Read this\n\n[content block of type document was not passed on because the model cannot read it]\n');
     expect(state.history[1].assistantResponseMessage.content).toBe('Done.');
     expect(state.currentMessage.userInputMessage.content).toBe('Thanks');
   });
@@ -165,7 +165,7 @@ describe('kiro translated-wire parity', () => {
     };
     const current = kiro.prepareRequest(body, ids).conversationState.currentMessage.userInputMessage;
     expect(current.userInputMessageContext.toolResults[0].content).toEqual([
-      { text: 'ok\n[content block "document" has no equivalent in this wire format; its content was not sent]' },
+      { text: 'ok\n\n[content block of type document was not passed on because the model cannot read it]\n' },
     ]);
   });
 

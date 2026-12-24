@@ -1130,12 +1130,17 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     expect(await pidNow()).toBe(first);
 
     write({ min_p: 0.2 });
-    expect((await boot()).out).not.toContain('already running');
-    expect(await pidNow()).not.toBe(first);
+    const restarted = await boot();
+    expect(restarted.code).toBe(0);
+    expect(restarted.out).not.toContain('already running');
+    const info = JSON.parse((await run(['status', '--json', '--profile', 'acme'], { env })).out);
+    expect(info.running).toBe(true);
+    expect(typeof info.pid).toBe('number');
+    expect(info.pid).not.toBe(first);
     expect((await run(['stop', '--profile', 'acme'], { env })).code).toBe(0);
   });
 
-  it('a running server is replaced when a model of the fallback profile changes its id or its wire; the same models leave it alone', async () => {
+  it('a running server keeps an anthropic model id change of the fallback profile and is replaced when its wire changes; the same models leave it alone', async () => {
     const dir = join(tmp.dir, 'fallback-models-restart');
     mkdirSync(dir, { recursive: true });
     const fake = await makeFake();
@@ -1169,11 +1174,12 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     expect((await boot()).out).toContain('already running');
     expect(await pidNow()).toBe(first);
 
-    // A renamed model: requests that move to the fallback use the id the running server started with.
+    // A renamed anthropic model is sent unchanged and only reported: the running server is kept.
     write({ ...plain, opus: { id: 'beta-xl' } });
-    expect((await boot()).out).not.toContain('already running');
-    const second = await pidNow();
-    expect(second).not.toBe(first);
+    const renamed = await boot();
+    expect(renamed.code, renamed.err).toBe(0);
+    expect(renamed.out).toContain('already running');
+    expect(renamed.err).toContain('other fallback');
 
     // The fallback moves to the chat-completions wire: a profile translates all of its tiers or none, so every tier names it.
     const translated = (tiers) => ({ ...tiers, ...Object.fromEntries(['opus', 'sonnet', 'haiku'].map((tier) => [tier, { ...tiers[tier], wireApi: 'chat-completions' }])) });
@@ -1181,7 +1187,7 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     const replaced = await boot();
     expect(replaced.code, replaced.err).toBe(0);
     expect(replaced.out).not.toContain('already running');
-    expect(await pidNow()).not.toBe(second);
+    expect(await pidNow()).not.toBe(first);
     expect((await run(['stop', '--profile', 'acme'], { env })).code).toBe(0);
   });
 
@@ -1287,7 +1293,7 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     const answer = await streamAnswer(c);
     expect(answer.status).toBe(200);
     expect(answer.text).toContain('hello');
-    expect(answer.text).toContain('upstream stream went silent');
+    expect(answer.text).toContain('upstream stream is silent');
     expect(answer.text).not.toContain('message_stop');
   });
 
@@ -1302,7 +1308,7 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     expect(answer.text).toContain('hello');
     expect(answer.text).toContain('"stop_reason":"end_turn"');
     expect(answer.text).toContain('message_stop');
-    expect(answer.text).not.toContain('went silent');
+    expect(answer.text).not.toContain('is silent');
   });
 
   it('(S3) a translated stream that never sends a chunk ends with an error event after the silence limit', async () => {
@@ -1311,7 +1317,7 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     }, 2000);
     const answer = await streamAnswer(c);
     expect(answer.status).toBe(200);
-    expect(answer.text).toContain('upstream stream went silent');
+    expect(answer.text).toContain('upstream stream is silent');
     expect(answer.text).not.toContain('message_stop');
   });
 
@@ -1325,7 +1331,22 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     expect(answer.text).toContain('hello');
     expect(answer.text).toContain('"stop_reason":"end_turn"');
     expect(answer.text).toContain('message_stop');
-    expect(answer.text).not.toContain('went silent');
+    expect(answer.text).not.toContain('is silent');
+  });
+
+  it('(S6) a translated stream that sends its stop reason, [DONE] and closes ends once: one message_stop, no error event', async () => {
+    const c = await startSilence('s6', (res) => {
+      res.flushHeaders();
+      res.write(chatFrame({ content: 'hello' }));
+      res.write(chatFrame({}, 'stop'));
+      res.end('data: [DONE]\n\n');
+    }, 2000);
+    const answer = await streamAnswer(c);
+    expect(answer.status).toBe(200);
+    expect(answer.text).toContain('hello');
+    expect(answer.text.match(/message_stop/g)).toHaveLength(1);
+    expect(answer.text).not.toContain('upstream stream');
+    expect(answer.text).not.toContain('translation failed');
   });
 
   it('(S4) chunks shorter than the silence limit, together longer than it, do not end the answer early', async () => {
@@ -1348,7 +1369,7 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     const answer = await streamAnswer(c);
     for (const word of words) expect(answer.text).toContain(`${word} `);
     expect(answer.text).toContain('message_stop');
-    expect(answer.text).not.toContain('went silent');
+    expect(answer.text).not.toContain('is silent');
   });
 
   it('(32) without a start nothing runs and the control commands create no state', async () => {
