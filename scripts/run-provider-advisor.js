@@ -14,9 +14,7 @@ import {
   buildProviderEnv,
   extractOpenhandsAnswer,
   openhandsSettingsPath,
-  resolveCopilotModel,
   shouldPipePromptViaStdin,
-  resolveCopilotModel,
 } from './lib/provider-args.mjs';
 
 hardenWindowsExeSearch();
