@@ -42,7 +42,7 @@ import {
   invalidateTenantToken,
   sendText as sendFeishuText,
 } from "./feishu.js";
-import { handoffAllows } from "./platforms/handoff.js";
+import { cachedPresenceSensor, defaultPresenceSensor, handoffAllows } from "./platforms/handoff.js";
 import { isAdapterActivated, platformAdapters } from "./platforms/registry.js";
 
 /** Per-request timeout for individual platform sends */
@@ -639,6 +639,8 @@ export interface TelegramDocumentInput {
   /** Name shown in the chat. Quotes and line breaks are replaced. */
   fileName: string;
   caption?: string;
+  /** Message id to reply to, sent as reply_to_message_id. Telegram refuses an id that is not a message of the chat. */
+  replyTo?: string;
 }
 
 /**
@@ -653,7 +655,10 @@ export async function sendTelegramDocument(
     fileField: "document",
     filePath: input.filePath,
     fileName: input.fileName,
-    fields: input.caption ? [["caption", input.caption]] : [],
+    fields: [
+      ...(input.caption ? [["caption", input.caption] as [string, string]] : []),
+      ...(input.replyTo ? [["reply_to_message_id", input.replyTo] as [string, string]] : []),
+    ],
   });
 }
 
@@ -1212,9 +1217,11 @@ export async function dispatchNotifications(
   }
 
   // Chat adapters (platforms/): each one whose OMC_<ID>=1 switch is set and that the caller's platforms list names sends
-  // the payload, unless its handoff gate holds it (the screen is unlocked, or locked for less than the idle time).
+  // the payload, unless its handoff gate holds it (the screen is unlocked) or the event has notifications off.
+  const eventOff = config.events?.[event]?.enabled === false;
+  const presence = cachedPresenceSensor(defaultPresenceSensor);
   for (const adapter of platformAdapters()) {
-    if (!allowed(adapter.id) || !isAdapterActivated(adapter.id) || !handoffAllows(adapter.id)) continue;
+    if (eventOff || !allowed(adapter.id) || !isAdapterActivated(adapter.id) || !handoffAllows(adapter.id, presence)) continue;
     sends.set(adapter.id, adapter.send(payloadFor(adapter.id)));
   }
 

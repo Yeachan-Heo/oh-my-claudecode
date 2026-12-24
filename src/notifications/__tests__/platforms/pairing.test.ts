@@ -10,6 +10,7 @@ import {
   type PairingPaths,
 } from "../../platforms/pairing.js";
 import { senderAllowed } from "../../platforms/inbound.js";
+import { ntfyAdapter } from "../../platforms/ntfy.js";
 import type { PlatformAdapter } from "../../platforms/registry.js";
 import type { NotificationPayload, NotificationResult } from "../../types.js";
 
@@ -138,5 +139,19 @@ describe("pairing", () => {
     const result = approvePairing("fake-chat", code, paths, T0);
     expect(result.ok).toBe(false);
     expect(readFileSync(paths.allowFile, "utf-8")).toBe('{"senders": ["amy",]}');
+  });
+
+  it("refuses a pending entry without a sender id and writes no allow file", () => {
+    writeFileSync(paths.pendingFile, JSON.stringify({ codes: { ABCDEF: { createdAt: T0 } } }));
+
+    expect(approvePairing("fake-chat", "ABCDEF", paths, T0).ok).toBe(false);
+    expect(existsSync(paths.allowFile)).toBe(false);
+  });
+
+  it("requests no pairing code for an adapter that disallows pairing", async () => {
+    const send = vi.fn(async () => ({ platform: "ntfy" as const, success: true }));
+
+    expect(await requestPairing({ ...ntfyAdapter, send }, "alice", paths, T0)).toBeNull();
+    expect(send).not.toHaveBeenCalled();
   });
 });

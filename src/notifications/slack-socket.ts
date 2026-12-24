@@ -413,6 +413,18 @@ import { redactTokens } from './redact.js';
 /** Timeout for Slack API calls */
 const API_TIMEOUT_MS = 10_000;
 
+/** Slack errors that refuse the app token for good. Any other error is transient and is retried. */
+const REFUSAL_ERRORS = new Set([
+  'invalid_auth',
+  'not_authed',
+  'token_revoked',
+  'account_inactive',
+  'missing_scope',
+  'not_allowed_token_type',
+  'token_expired',
+  'no_permission',
+]);
+
 /** Confirmation reaction timeout */
 const REACTION_TIMEOUT_MS = 5_000;
 
@@ -532,9 +544,11 @@ export class SlackSocketClient {
         signal: AbortSignal.timeout(API_TIMEOUT_MS),
       });
 
+      // HTTP 401 and 403 refuse the token whatever the body says, so the status is read before a body that is not JSON can fail.
+      if (resp.status === 401 || resp.status === 403) refused = true;
       const data = await resp.json() as { ok: boolean; url?: string; error?: string };
       if (!data.ok || !data.url) {
-        refused = !data.ok;
+        if (!data.ok && REFUSAL_ERRORS.has(data.error ?? '')) refused = true;
         throw new Error(`apps.connections.open failed: ${data.error || 'no url returned'}`);
       }
 

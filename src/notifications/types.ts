@@ -20,7 +20,8 @@ export type NotificationEvent =
   | "escalation"
   | "compact-start"
   | "human-ask"
-  | "cron-output";
+  | "cron-output"
+  | "script-message";
 
 /** Notification platform id: a built-in platform or an adapter registered under platforms/ */
 export type NotificationPlatform = string;
@@ -191,6 +192,7 @@ export interface NotificationConfig {
     "compact-start"?: EventNotificationConfig;
     "human-ask"?: EventNotificationConfig;
     "cron-output"?: EventNotificationConfig;
+    "script-message"?: EventNotificationConfig;
   };
 }
 
