@@ -223,7 +223,8 @@ export type WikiLintIssueType =
   | 'validity-expired'
   | 'claim-contradiction'
   | 'claim-health'
-  | 'privacy-review';
+  | 'privacy-review'
+  | 'low-utility';
 
 /** A single lint issue. */
 export interface WikiLintIssue {

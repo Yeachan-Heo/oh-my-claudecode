@@ -3,7 +3,8 @@
  * server (startToolsHttpServer) and `omc tools call` both go through it, so they answer alike.
  *
  * Policy: a tool runs when it is read-only (annotations.readOnlyHint, outside the opt-in and desktop groups), when it is named in
- * the fixed read-only list, or when OMC_TOOLS_HTTP_ALLOW names it. python_repl and the secrets group never run here.
+ * the fixed read-only list, or when OMC_TOOLS_HTTP_ALLOW names it. The external memory read tools need the allow entry.
+ * python_repl, external_memory_forget and the secrets group never run here.
  * A tool whose group is off in OMC_DISABLE_TOOLS answers 404, the same as a tool that is not registered.
  */
 
@@ -17,7 +18,10 @@ import { getEnabledTools, type ToolDef } from '../mcp/tool-registry.js';
 export const READ_ONLY_TOOL_NAMES: readonly string[] = ['notepad_read'];
 
 /** Never reachable over HTTP, even when named in OMC_TOOLS_HTTP_ALLOW. */
-const HARD_DENY_TOOL_NAMES: ReadonlySet<string> = new Set(['python_repl']);
+// external_memory_forget deletes at a remote service only after the host asked the user; this endpoint cannot ask.
+const HARD_DENY_TOOL_NAMES: ReadonlySet<string> = new Set(['python_repl', 'external_memory_forget']);
+/** External memory tools are opt-in by configuration and read a remote service: each needs an explicit allow entry. */
+const ALLOW_ONLY_TOOL_NAMES: ReadonlySet<string> = new Set(['external_memory_search', 'external_memory_get']);
 const HARD_DENY_CATEGORIES: ReadonlySet<string> = new Set(['secrets']);
 /**
  * Opt-in groups and the desktop group need an explicit OMC_TOOLS_HTTP_ALLOW entry, even for read-only tools. The desktop tools read
@@ -166,7 +170,7 @@ function parseRequest(body: unknown): { request: InvokeRequest } | { error: stri
 function isAllowed(tool: ToolDef, allow: ReadonlySet<string>): boolean {
   if (allow.has(tool.name) || READ_ONLY_TOOL_NAMES.includes(tool.name)) return true;
   const opted = tool.category !== undefined && OPT_IN_CATEGORIES.has(tool.category);
-  return tool.annotations?.readOnlyHint === true && !opted;
+  return tool.annotations?.readOnlyHint === true && !opted && !ALLOW_ONLY_TOOL_NAMES.has(tool.name);
 }
 
 /** Runs the tool named in `body` if the policy allows it. `body` is the parsed JSON request, not yet validated. */

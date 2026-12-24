@@ -1062,6 +1062,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_MEMORY_EXTERNAL_CONFIG",
+      "class": "internal"
+    },
+    {
       "name": "OMC_MEMORY_GUARD",
       "class": "public"
     },
@@ -1111,6 +1115,10 @@
     },
     {
       "name": "OMC_MEMORY_SCOPE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_UTILITY",
       "class": "public"
     },
     {

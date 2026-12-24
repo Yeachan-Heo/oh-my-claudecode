@@ -111,7 +111,7 @@ import {
 } from './commands/backup.js';
 import { recoverAutoCommand, recoverListCommand, recoverResumeCommand } from './commands/recover.js';
 import { memoryInboxAcceptCommand, memoryInboxListCommand, memoryInboxRejectCommand, type InboxKind } from './commands/memory-inbox.js';
-import { resolveProjectMemoryRoot, resolveReportRoot } from '../hooks/project-memory/root.js';
+import { resolveMemoryUtilityRoot, resolveProjectMemoryRoot, resolveReportRoot } from '../hooks/project-memory/root.js';
 import { annotateRenderCommand } from './commands/annotate.js';
 import { resolveSessionStateAnchor } from '../lib/worktree-paths.js';
 import {
@@ -144,6 +144,7 @@ import {
 } from './commands/session-archive.js';
 import { jqCommand, JQ_USAGE } from './commands/jq.js';
 import { memoryRecallLogCommand } from './commands/memory-recall.js';
+import { memoryUtilityCommand } from './commands/memory-utility.js';
 import { sessionStuckCommand } from './commands/session-stuck.js';
 import { reviewNotifyDrainCommand, reviewNotifySendCommand, reviewNotifyStatusCommand } from './commands/review-notify.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
@@ -2002,6 +2003,14 @@ memoryCmd
   .option('--tail [count]', 'Rows to show, the last 20 by default')
   .action((options: { tail?: string | boolean }) => {
     process.exit(memoryRecallLogCommand(resolveProjectMemoryRoot(process.cwd()), options));
+  });
+
+memoryCmd
+  .command('utility')
+  .description('List the memory utility conclusions: what the owner feedback and the recall outcomes count as helpful or harmful (needs OMC_MEMORY_UTILITY=1)')
+  .option('--json', 'Print the projection as JSON')
+  .action((options: { json?: boolean }) => {
+    process.exit(memoryUtilityCommand(resolveMemoryUtilityRoot(process.cwd()), options));
   });
 
 memoryDirectivesCmd
