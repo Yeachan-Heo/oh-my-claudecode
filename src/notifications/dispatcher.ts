@@ -60,6 +60,7 @@ import {
   resolveSecret,
 } from "./outbox.js";
 import { redactReplyTokens } from "./redact.js";
+import { loadSecretLiterals, maskStoredSecretsIn } from "../../scripts/lib/secret-literals.mjs";
 
 /** Per-request timeout for individual platform sends */
 const SEND_TIMEOUT_MS = 10_000;
@@ -1292,6 +1293,10 @@ function queueWebhook(
   // Custom headers may carry credentials, so the queue never stores them (see outbox.ts). A
   // delivery queued without them would be refused on every try and expire silently.
   if (config.headers !== undefined && Object.keys(config.headers).length > 0) return;
+  // A secret store that cannot be read leaves nothing to mask with: the delivery is not written.
+  const secrets = loadSecretLiterals();
+  if (secrets.notice !== "" || secrets.withheld !== "") return;
+  const mask = (text: string): string => redactReplyTokens(maskStoredSecretsIn(text, secrets.literals));
   queueDelivery(requestId, {
     kind: "notify",
     url: config.url,
@@ -1299,16 +1304,16 @@ function queueWebhook(
     secretEnv: config.secretEnv ?? null,
     createdAt,
     // The queued copy lies on disk until a later drain sends it.
-    body: maskForQueue(body) as Record<string, unknown>,
+    body: maskForQueue(body, mask) as Record<string, unknown>,
   });
 }
 
-/** Every string of a queued delivery with the token shapes masked. */
-function maskForQueue(value: unknown): unknown {
-  if (typeof value === "string") return redactReplyTokens(value);
-  if (Array.isArray(value)) return value.map(maskForQueue);
+/** Every string of a queued delivery with the stored secrets and the token shapes masked. */
+function maskForQueue(value: unknown, mask: (text: string) => string): unknown {
+  if (typeof value === "string") return mask(value);
+  if (Array.isArray(value)) return value.map((entry) => maskForQueue(entry, mask));
   if (value !== null && typeof value === "object") {
-    return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, maskForQueue(entry)]));
+    return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, maskForQueue(entry, mask)]));
   }
   return value;
 }
