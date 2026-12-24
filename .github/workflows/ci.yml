@@ -163,6 +163,7 @@ jobs:
           src/__tests__/post-tool-formatter-cmd-timeout.test.ts
           src/__tests__/post-tool-formatter-windows.test.ts
           src/__tests__/provider/advisor.test.mjs
+          src/__tests__/provider/settings.test.mjs
           src/__tests__/png-resize.test.ts
           src/__tests__/run-cjs-generic-timeout.test.ts
           src/__tests__/run-cjs-windows-stdio-contract.test.ts
