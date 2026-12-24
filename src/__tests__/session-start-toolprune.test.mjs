@@ -10,7 +10,7 @@ import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import process from 'node:process';
-import { TOOLPRUNE_CANDIDATES } from '../../scripts/lib/toolprune.mjs';
+import { TOOLPRUNE_CANDIDATES, toolPruneRecordPath } from '../../scripts/lib/toolprune.mjs';
 
 const SCRIPT_PATH = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts', 'session-start.mjs');
 const LSP_CODE_ACTIONS = 'mcp__plugin_oh-my-claudecode_t__lsp_code_actions';
@@ -80,7 +80,15 @@ function runSessionStart(fixture, env) {
   });
   expect(result.status, `stderr: ${result.stderr}`).toBe(0);
   const settingsPath = join(projectDir, '.claude', 'settings.local.json');
-  const statePath = join(projectDir, '.omc', 'state', 'toolprune.json');
+  const previousStateDir = process.env.OMC_STATE_DIR;
+  process.env.OMC_STATE_DIR = join(sandbox, 'state');
+  let statePath;
+  try {
+    statePath = toolPruneRecordPath(projectDir);
+  } finally {
+    if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
+    else process.env.OMC_STATE_DIR = previousStateDir;
+  }
   return {
     context: String(JSON.parse(result.stdout.trim()).hookSpecificOutput?.additionalContext ?? ''),
     settings: existsSync(settingsPath) ? JSON.parse(readFileSync(settingsPath, 'utf8')) : null,
