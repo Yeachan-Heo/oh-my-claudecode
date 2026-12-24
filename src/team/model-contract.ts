@@ -17,6 +17,7 @@ import { customProviderFingerprint, getCustomProviderContract } from './custom-p
 import { parseCodexJsonlOutput } from './cli-output-parsers.js';
 import {
   buildContainerRemoveArgv,
+  WORKER_ENV_NAMES,
   buildContainerRunArgv,
   containerNameFor,
   containerRuntimeOfBinary,
@@ -832,7 +833,7 @@ function buildContainerWorkerLaunchDescriptor(
     stateRoot: teamStateRoot(leaderCwd, config.teamName),
     markers: outsideWorkspaceMarkers(workspace, [config.cwd, leaderCwd]),
     ...(gitCommonDir ? { gitCommonDir } : {}),
-    envNames: containerConfig.envNames,
+    envNames: [...new Set([...WORKER_ENV_NAMES, ...containerConfig.envNames])],
     mounts: containerConfig.mounts,
     maskGit: containerConfig.maskGit,
     ...(containerConfig.network ? { network: containerConfig.network } : {}),

@@ -17,7 +17,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-- [Skills (195 Total)](#skills-195-total)
+- [Skills (196 Total)](#skills-196-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -1772,7 +1772,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (195 Total)
+## Skills (196 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -1969,6 +1969,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `ultraqa`                 | Retired in 5.0.0; stub points to `verify`                                      | `/oh-my-claudecode:ultraqa`                 |
 | `ultrawork`               | Retired in 5.0.0; stub points to `execute`                                     | `/oh-my-claudecode:ultrawork`               |
 | `verify`                  | Verify that a change really works before claiming completion                    | `/oh-my-claudecode:verify`                 |
+| `verify-pr`               | Manual: verify one pull request in a container and publish the checked verdict only on request | `/oh-my-claudecode:verify-pr`              |
 | `video-pipeline`          | Plan a multi-agent video production run on `omc team` from an approved brief   | `/oh-my-claudecode:video-pipeline`         |
 | `visual-qa`               | Manual visual QA: A-to-J checklist, two oracles, image diff and TUI checks      | `/oh-my-claudecode:visual-qa`              |
 | `visual-verdict`          | Structured visual QA verdict for screenshot/reference comparisons              | `/oh-my-claudecode:visual-verdict`        |

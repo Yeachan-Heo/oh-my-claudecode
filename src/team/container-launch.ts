@@ -26,7 +26,7 @@ const NAME_PART = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
  * directories), so the startup trigger, the inbox and `omc team api` resolve the same paths inside it.
  */
 // The launch attempt id is the startup proof: claim and status must carry it from inside the container too.
-const WORKER_ENV_NAMES = [
+export const WORKER_ENV_NAMES = [
   'OMC_WORKER_LAUNCH_ATTEMPT_ID',
   'OMC_TEAM_WORKER',
   'OMC_TEAM_NAME',
@@ -141,8 +141,11 @@ export interface ContainerRunOptions {
   workspace: string;
   /** Working directory inside the container, within `workspace`. Defaults to `workspace`. */
   workdir?: string;
-  /** Team state root, mounted read-write at the same path, so the trigger, the inbox and `omc team api` reach it. */
-  stateRoot: string;
+  /**
+   * Team state root of a team worker, mounted read-write at the same path, so the trigger, the inbox and
+   * `omc team api` reach it. A container outside a team (verify-pr) has none.
+   */
+  stateRoot?: string;
   /**
    * Workspace marker files (`.omc-workspace`) outside `workspace`, mounted read-only at the same path. The state
    * directory is resolved by walking up to the nearest marker, so the container needs the same marker to resolve it.
@@ -157,8 +160,15 @@ export interface ContainerRunOptions {
   network?: string;
   uid: number;
   gid: number;
+  /** Literal `NAME=value` variables set inside the container (not forwarded from the host). */
+  env?: Readonly<Record<string, string>>;
   /** Allocates a pseudo-terminal (`-t`). Interactive providers need one; prompt-mode providers do not. */
   tty: boolean;
+  /**
+   * `false` leaves out `--userns=keep-id`, which a podman run gets otherwise: a root caller has no uid to keep
+   * in a user namespace.
+   */
+  keepId?: false;
   /** Provider argv inside the container; the first word is the provider name from its contract, not a host path. */
   providerArgv: readonly string[];
 }
@@ -168,7 +178,7 @@ export function buildContainerRunArgv(options: ContainerRunOptions): string[] {
   const [provider] = options.providerArgv;
   if (!provider) throw new Error('Container provider argv is empty');
   assertMountPath(options.workspace);
-  assertMountPath(options.stateRoot);
+  if (options.stateRoot) assertMountPath(options.stateRoot);
   if (options.gitCommonDir) assertMountPath(options.gitCommonDir);
   const argv = [
     'run', '--rm', '--init',
@@ -177,15 +187,15 @@ export function buildContainerRunArgv(options: ContainerRunOptions): string[] {
     '--name', options.name,
     '--user', `${options.uid}:${options.gid}`,
     // Rootless Podman maps the host uid to root inside the container, so `--user` alone would not own the mounts.
-    ...(options.runtime === 'podman' ? ['--userns=keep-id'] : []),
+    ...(options.runtime === 'podman' && options.keepId !== false ? ['--userns=keep-id'] : []),
     '--cap-drop', 'ALL',
     '--security-opt', 'no-new-privileges',
     '--tmpfs', '/tmp',
     '-e', 'HOME=/tmp/home',
     // Set by the launch, not forwarded: the OMC root inside the container is read from OMC_TEAM_STATE_ROOT.
-    '-e', 'OMC_TEAM_IN_CONTAINER=1',
+    ...(options.stateRoot ? ['-e', 'OMC_TEAM_IN_CONTAINER=1'] : []),
     '-v', `${options.workspace}:${options.workspace}:rw`,
-    '-v', `${options.stateRoot}:${options.stateRoot}:rw`,
+    ...(options.stateRoot ? ['-v', `${options.stateRoot}:${options.stateRoot}:rw`] : []),
     '-w', options.workdir ?? options.workspace,
   ];
   if (options.gitCommonDir) {
@@ -197,7 +207,8 @@ export function buildContainerRunArgv(options: ContainerRunOptions): string[] {
     argv.push('-v', `${marker}:${marker}:ro`);
   }
   for (const mount of options.mounts) argv.push('-v', `${mount}:${mount}:ro`);
-  for (const name of new Set([...WORKER_ENV_NAMES, ...options.envNames])) argv.push('-e', name);
+  for (const name of options.envNames) argv.push('-e', name);
+  for (const [name, value] of Object.entries(options.env ?? {})) argv.push('-e', `${name}=${value}`);
   if (options.network) argv.push('--network', options.network);
   argv.push(options.image, ...options.providerArgv);
   return argv;

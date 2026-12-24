@@ -227,6 +227,22 @@ export function getConfigPaths(workingDirectory = process.cwd()): { user: string
   };
 }
 
+/** verify-pr evidence target. Read from the user config only: a project config must not redirect uploads. */
+export interface UserVerifyPrConfig {
+  assetsRepo?: string;
+  assetsBranch?: string;
+}
+
+export function readUserVerifyPrConfig(): UserVerifyPrConfig {
+  const path = getConfigPaths().user;
+  if (!existsSync(path)) return {};
+  const parsed = parseJsonc(readFileSync(path, "utf8")) as { verifyPr?: UserVerifyPrConfig } | null;
+  return {
+    assetsRepo: parsed?.verifyPr?.assetsRepo,
+    assetsBranch: parsed?.verifyPr?.assetsBranch,
+  };
+}
+
 /**
  * Load and parse a JSONC file
  */

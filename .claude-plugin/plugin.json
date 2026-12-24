@@ -202,6 +202,7 @@
     "./skills/ultraqa/",
     "./skills/ultrawork/",
     "./skills/verify/",
+    "./skills/verify-pr/",
     "./skills/video-pipeline/",
     "./skills/visual-qa/",
     "./skills/visual-verdict/",
