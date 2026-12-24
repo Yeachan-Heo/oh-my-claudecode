@@ -1,8 +1,10 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import { getOmcRoot, probeGitTopLevel } from '../../lib/worktree-paths.js';
+import { getGitTopLevel, getOmcRoot, probeGitTopLevel } from '../../lib/worktree-paths.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
+import { consumeConsent, projectRootOf, type ConsentKind } from '../../lib/standing-consents.js';
 import { tokenizeBash, wordValue } from '../../../scripts/lib/shell-parse.mjs';
+import { isInsideReferenceClone } from '../../../scripts/lib/references.mjs';
 
 export interface PermissionRequestInput {
   session_id: string;
@@ -603,12 +605,44 @@ export function isActiveModeRunning(directory: string): boolean {
 /**
  * Process permission request and decide whether to auto-allow
  */
+const REFERENCE_READ_TOOLS = new Set(['Read', 'Grep', 'Glob']);
+
+// A Glob pattern (and a Grep glob filter) is joined to the folder, so an absolute pattern or a `..` segment can reach
+// outside the clone.
+function isContainedPattern(pattern: unknown): boolean {
+  if (pattern === undefined) return true;
+  if (typeof pattern !== 'string') return false;
+  return !path.posix.isAbsolute(pattern) && !path.win32.isAbsolute(pattern) && !pattern.split(/[\\/]+/).includes('..');
+}
+
+// Read, Grep and Glob inside a repository reference clone (OMC_REFERENCES=1) are allowed here. hooks/hooks.json routes
+// those permission requests to this hook (its matcher includes Read|Grep|Glob); the hook starts only when a permission prompt is
+// shown. Deny rules still win; writes are never granted here.
+function referenceReadDecision(toolName: string, input: PermissionRequestInput): HookOutput {
+  const target = toolName === 'Read' ? input.tool_input.file_path : input.tool_input.path;
+  const pattern = toolName === 'Glob' ? input.tool_input.pattern : input.tool_input.glob;
+  const patternContained = toolName === 'Glob' ? typeof pattern === 'string' && isContainedPattern(pattern) : isContainedPattern(pattern);
+  if (typeof target === 'string' && patternContained && isInsideReferenceClone(target, input.cwd)) {
+    return {
+      continue: true,
+      hookSpecificOutput: {
+        hookEventName: 'PermissionRequest',
+        decision: { behavior: 'allow' },
+      },
+    };
+  }
+  return { continue: true };
+}
+
 export function processPermissionRequest(input: PermissionRequestInput): HookOutput {
-  // Only process Bash tool for command auto-approval
+  // Bash commands get safe auto-approval and standing consents; edits and WebFetch get standing consents only
   // Normalize tool name - handle both proxy_ prefixed and unprefixed versions
   const toolName = input.tool_name.replace(/^proxy_/, '');
+  if (REFERENCE_READ_TOOLS.has(toolName)) {
+    return referenceReadDecision(toolName, input);
+  }
   if (toolName !== 'Bash') {
-    return { continue: true };
+    return processStandingConsentForTool(toolName, input);
   }
 
   const command = input.tool_input.command;
@@ -631,8 +665,114 @@ export function processPermissionRequest(input: PermissionRequestInput): HookOut
     };
   }
 
+  // Standing consent: the user approved this exact command in advance
+  if (standingConsentAllows('bash', command, input.cwd)) {
+    return {
+      continue: true,
+      hookSpecificOutput: {
+        hookEventName: 'PermissionRequest',
+        decision: {
+          behavior: 'allow',
+        },
+      },
+    };
+  }
+
   // Default: let normal permission flow handle it
   return { continue: true };
+}
+
+const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
+
+// An edit consent covers the resolved path of the call; a WebFetch consent covers the host of its URL.
+function processStandingConsentForTool(toolName: string, input: PermissionRequestInput): HookOutput {
+  // With the switch off the input is not read at all, so the default path is the same as before the feature.
+  if (process.env.OMC_STANDING_CONSENTS !== '1') return { continue: true };
+  let kind: ConsentKind | null = null;
+  let subject: string | null = null;
+  try {
+    if (EDIT_TOOLS.has(toolName)) {
+      const filePath = input.tool_input.file_path ?? input.tool_input.notebook_path;
+      if (typeof filePath === 'string' && filePath !== '') {
+        const named = path.resolve(input.cwd, filePath);
+        // A link on the way makes the consent name a path the write does not reach: no consent then.
+        if (editPathIsUnlinked(named, input.cwd)) {
+          kind = 'edit';
+          subject = named;
+        }
+      }
+    } else if (toolName === 'WebFetch') {
+      kind = 'webfetch';
+      subject = webFetchHost(input.tool_input.url);
+    }
+  } catch {
+    // A request whose input or cwd cannot be read gets the normal permission flow, as any request without a consent.
+    return { continue: true };
+  }
+  if (kind === null || subject === null || !standingConsentAllows(kind, subject, input.cwd)) {
+    return { continue: true };
+  }
+  return {
+    continue: true,
+    hookSpecificOutput: {
+      hookEventName: 'PermissionRequest',
+      decision: {
+        behavior: 'allow',
+      },
+    },
+  };
+}
+
+function webFetchHost(url: unknown): string | null {
+  if (typeof url !== 'string') return null;
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return host === '' ? null : host;
+  } catch {
+    return null;
+  }
+}
+
+// The path the kernel reaches for `target`: every link followed, a missing tail kept as text. A link that dangles, or a
+// component that is not a directory, throws.
+function realLocationOf(target: string): string {
+  const missing: string[] = [];
+  let current = target;
+  for (;;) {
+    let exists = true;
+    try {
+      fs.lstatSync(current);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      exists = false;
+    }
+    if (exists) return path.join(fs.realpathSync(current), ...missing);
+    const parent = path.dirname(current);
+    if (parent === current) throw new Error(`no existing ancestor of ${target}`);
+    missing.unshift(path.basename(current));
+    current = parent;
+  }
+}
+
+// An edit consent covers the file the call names. The real location of that name must be the same file, read through the
+// real project root: a link to another file, or to a file out of the project, is not covered.
+function editPathIsUnlinked(named: string, cwd: string): boolean {
+  const top = getGitTopLevel(cwd) ?? path.resolve(cwd);
+  const relative = path.relative(top, named);
+  const outside = relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative);
+  const expected = outside ? named : path.join(realLocationOf(top), relative);
+  return realLocationOf(named) === expected;
+}
+
+// Opt-in standing consents (OMC_STANDING_CONSENTS=1, src/lib/standing-consents.ts). A use is recorded before the decision.
+// A log that cannot be read or locked in time decides nothing, so the normal permission flow asks.
+function standingConsentAllows(kind: ConsentKind, subject: string, cwd: string): boolean {
+  if (process.env.OMC_STANDING_CONSENTS !== '1') return false;
+  try {
+    return consumeConsent({ kind, subject, projectRoot: projectRootOf(cwd), now: new Date() }) !== null;
+  } catch {
+    return false;
+  }
 }
 
 /**

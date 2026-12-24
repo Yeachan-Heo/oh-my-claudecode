@@ -25,7 +25,10 @@ import {
   formatDiagnostics,
   formatCodeActions,
   formatWorkspaceEdit,
-  countEdits
+  countEdits,
+  DEFAULT_LSP_REQUEST_TIMEOUT_MS,
+  LSP_DOCUMENT_OPEN_SETTLE_MS,
+  LSP_SERVERS
 } from './lsp/index.js';
 import type {
   Diagnostic,
@@ -37,8 +40,10 @@ import type {
 } from './lsp/index.js';
 import { applyWorkspaceEdit, lspApplyEnabled } from './lsp/apply-edit.js';
 import { runDirectoryDiagnostics } from './diagnostics/index.js';
-import { isGroupedOutputEnabled } from './grouped-file-output.js';
+import { currentOutputContext, type OutputContext } from './grouped-file-output.js';
 import { ToolDefinition } from './types.js';
+import { LspDaemonUnavailableError, isLspDaemonEnabled } from './lsp/daemon/client.js';
+import type { LspToolResult } from './lsp/daemon/protocol.js';
 
 /**
  * Helper to handle LSP errors gracefully.
@@ -98,10 +103,14 @@ async function withLspClient<T>(
  * Write a WorkspaceEdit to disk, then close each changed document so the server
  * reads the new content on its next request.
  */
-async function applyEditToDisk(client: LspClient, edit: WorkspaceEdit): Promise<string> {
+async function applyEditToDisk(
+  client: LspClient,
+  edit: WorkspaceEdit,
+  openText: (filePath: string) => string | undefined = (filePath) => client.getOpenDocumentText(filePath)
+): Promise<string> {
   const applied = applyWorkspaceEdit(edit, {
     workspaceRoot: client.rootDirectory,
-    openText: (filePath) => client.getOpenDocumentText(filePath),
+    openText,
   });
   for (const filePath of applied.files) {
     await client.closeDocument(filePath);
@@ -164,11 +173,11 @@ export const lspGotoDefinitionTool: ToolDefinition<{
     line: z.number().int().min(1).describe('Line number (1-indexed)'),
     character: z.number().int().min(0).describe('Character position in the line (0-indexed)')
   },
-  handler: async (args) => {
+  handler: async (args, outputContext: OutputContext = currentOutputContext()) => {
     const { file, line, character } = args;
     return withLspClient(file, 'goto definition', async (client) => {
       const locations = await client!.definition(file, line - 1, character);
-      return formatLocations(locations, { grouped: isGroupedOutputEnabled() });
+      return formatLocations(locations, { grouped: outputContext.groupedOutput });
     });
   }
 };
@@ -190,14 +199,14 @@ export const lspFindReferencesTool: ToolDefinition<{
     character: z.number().int().min(0).describe('Character position in the line (0-indexed)'),
     includeDeclaration: z.boolean().optional().describe('Include the declaration in results (default: true)')
   },
-  handler: async (args) => {
+  handler: async (args, outputContext: OutputContext = currentOutputContext()) => {
     const { file, line, character, includeDeclaration = true } = args;
     return withLspClient(file, 'find references', async (client) => {
       const locations = await client!.references(file, line - 1, character, includeDeclaration);
       if (!locations || locations.length === 0) {
         return 'No references found';
       }
-      return `Found ${locations.length} reference(s):\n\n${formatLocations(locations, { grouped: isGroupedOutputEnabled() })}`;
+      return `Found ${locations.length} reference(s):\n\n${formatLocations(locations, { grouped: outputContext.groupedOutput })}`;
     });
   }
 };
@@ -235,14 +244,14 @@ export const lspWorkspaceSymbolsTool: ToolDefinition<{
     query: z.string().describe('Symbol name or pattern to search'),
     file: z.string().describe('Any file in the workspace (used to determine which language server to use)')
   },
-  handler: async (args) => {
+  handler: async (args, outputContext: OutputContext = currentOutputContext()) => {
     const { query, file } = args;
     return withLspClient(file, 'workspace symbols', async (client) => {
       const symbols = await client!.workspaceSymbols(query);
       if (!symbols || symbols.length === 0) {
         return `No symbols found matching: ${query}`;
       }
-      return `Found ${symbols.length} symbol(s) matching "${query}":\n\n${formatWorkspaceSymbols(symbols, { grouped: isGroupedOutputEnabled() })}`;
+      return `Found ${symbols.length} symbol(s) matching "${query}":\n\n${formatWorkspaceSymbols(symbols, { grouped: outputContext.groupedOutput })}`;
     });
   }
 };
@@ -269,7 +278,7 @@ export const lspDiagnosticsTool: ToolDefinition<{
       if (client!.supportsPullDiagnostics) {
         diagnostics = await client!.pullDiagnostics(file);
       } else {
-        await client!.waitForDiagnostics(file, 30_000);
+        await client!.waitForDiagnostics(file, LSP_DIAGNOSTICS_WAIT_MS);
         diagnostics = client!.getDiagnostics(file);
       }
 
@@ -388,12 +397,15 @@ export const lspRenameTool: ToolDefinition<{
     return withLspClient(file, 'rename', async (client) => {
       // The positions come from the server's copies of the documents: reload them so an edit made on disk is seen.
       if (apply && lspApplyEnabled()) await client!.reloadOpenDocuments();
-      const edit = await client!.rename(file, line - 1, character, newName);
+      let openText: ((filePath: string) => string | undefined) | undefined;
+      const edit = await client!.rename(file, line - 1, character, newName, (snapshot) => {
+        openText = snapshot;
+      });
       if (!edit) {
         return 'Rename failed or no edits returned';
       }
       if (apply && lspApplyEnabled()) {
-        return applyEditToDisk(client!, edit);
+        return applyEditToDisk(client!, edit, openText);
       }
 
       const { files, edits } = countEdits(edit);
@@ -432,7 +444,10 @@ export const lspReplaceSymbolTool: ToolDefinition<{
     return withLspClient(file, 'replace symbol', async (client) => {
       // The outline comes from the server's copies of the documents: reload them so the ranges match the file on disk.
       await client!.reloadOpenDocuments();
-      const outline = flattenSymbols((await client!.documentSymbols(file)) ?? []);
+      let openText: ((filePath: string) => string | undefined) | undefined;
+      const outline = flattenSymbols((await client!.documentSymbols(file, (snapshot) => {
+        openText = snapshot;
+      })) ?? []);
       const matches = outline.filter((candidate) => candidate.name === symbol);
       if (matches.length === 0) {
         const names = [...new Set(outline.map((candidate) => candidate.name))].slice(0, 50);
@@ -448,14 +463,14 @@ export const lspReplaceSymbolTool: ToolDefinition<{
           [pathToFileURL(resolve(file)).href]: [{ range: matches[0].range, newText: new_body }]
         }
       };
-      const summary = await applyEditToDisk(client!, edit);
+      const summary = await applyEditToDisk(client!, edit, openText);
 
       await client!.openDocument(file);
       let diagnostics: Diagnostic[];
       if (client!.supportsPullDiagnostics) {
         diagnostics = await client!.pullDiagnostics(file);
       } else {
-        await client!.waitForDiagnostics(file, 30_000);
+        await client!.waitForDiagnostics(file, LSP_DIAGNOSTICS_WAIT_MS);
         diagnostics = client!.getDiagnostics(file);
       }
       if (diagnostics.length === 0) {
@@ -568,10 +583,10 @@ export const lspDiagnosticsDirectoryTool: ToolDefinition<{
     directory: z.string().describe('Project directory to check'),
     strategy: z.enum(['tsc', 'lsp', 'auto']).optional().describe('Strategy to use: "tsc" (TypeScript compiler), "lsp" (Language Server iteration), or "auto" (default: auto-detect)')
   },
-  handler: async (args) => {
+  handler: async (args, outputContext: OutputContext = currentOutputContext()) => {
     const { directory, strategy = 'auto' } = args;
     try {
-      const result = await runDirectoryDiagnostics(directory, strategy);
+      const result = await runDirectoryDiagnostics(directory, strategy, outputContext.groupedOutput);
 
       let output = `## Directory Diagnostics\n\n`;
       output += `Strategy: ${result.strategy}\n`;
@@ -602,9 +617,9 @@ export const lspDiagnosticsDirectoryTool: ToolDefinition<{
 };
 
 /**
- * Get all LSP tool definitions
+ * Local LSP tool definitions: each runs in this process with its own client manager.
  */
-export const lspTools = [
+export const lspLocalTools = [
   lspHoverTool,
   lspGotoDefinitionTool,
   lspFindReferencesTool,
@@ -620,3 +635,72 @@ export const lspTools = [
   // Registered only when writes are switched on, so the default tool list is unchanged.
   ...(lspApplyEnabled() ? [lspReplaceSymbolTool] : [])
 ];
+
+let daemonFallbackReported = false;
+
+/** The longest delay a timer accepts; a longer timeout would fire at once. */
+const MAX_TIMER_MS = 2_147_483_647;
+
+/** Whole-scan bound for lsp_diagnostics_directory, which can start one server and check every file in a directory. */
+export const LSP_DIRECTORY_DIAGNOSTICS_TIMEOUT_MS = 30 * 60 * 1000;
+
+/** How long lsp_diagnostics waits for pushed diagnostics after opening a document. */
+export const LSP_DIAGNOSTICS_WAIT_MS = 30_000;
+
+/**
+ * Client-side bound for one routed call. Other local calls start their server (up to the longest initialize timeout), open the
+ * document, and then make one request. lsp_diagnostics also waits up to LSP_DIAGNOSTICS_WAIT_MS on servers that push
+ * diagnostics, so its bound covers that full wait. lsp_replace_symbol reloads the document, requests its outline, reopens
+ * the written file and then waits for diagnostics, so its bound covers all of those phases. Directory diagnostics scans
+ * many files and gets its own whole-scan bound.
+ */
+function daemonCallTimeoutMs(toolName: string): number {
+  if (toolName === 'lsp_diagnostics_directory') {
+    return Math.min(LSP_DIRECTORY_DIAGNOSTICS_TIMEOUT_MS, MAX_TIMER_MS);
+  }
+  const longestStart = Math.max(
+    DEFAULT_LSP_REQUEST_TIMEOUT_MS,
+    ...Object.values(LSP_SERVERS).map((server) => server.initializeTimeoutMs ?? 0),
+  );
+  const diagnosticsWait = Math.max(DEFAULT_LSP_REQUEST_TIMEOUT_MS, LSP_DIAGNOSTICS_WAIT_MS);
+  if (toolName === 'lsp_replace_symbol') {
+    return Math.min(
+      longestStart + 2 * LSP_DOCUMENT_OPEN_SETTLE_MS + DEFAULT_LSP_REQUEST_TIMEOUT_MS + diagnosticsWait,
+      MAX_TIMER_MS,
+    );
+  }
+  const waitAfterStart = toolName === 'lsp_diagnostics' ? diagnosticsWait : DEFAULT_LSP_REQUEST_TIMEOUT_MS;
+  return Math.min(longestStart + LSP_DOCUMENT_OPEN_SETTLE_MS + waitAfterStart, MAX_TIMER_MS);
+}
+
+/**
+ * Sends a tool call to the shared LSP daemon. When the daemon is unavailable, the local handler answers
+ * and one line on stderr says why (once per process).
+ */
+function routeThroughDaemon<T extends { name: string; handler: (args: any) => Promise<LspToolResult> }>(tool: T): T {
+  const localHandler = tool.handler;
+  const timeoutMs = daemonCallTimeoutMs(tool.name);
+  const routed = {
+    ...tool,
+    handler: async (args: Record<string, unknown>): Promise<LspToolResult> => {
+      try {
+        // Loaded on first use: the daemon's ensure module pulls in the session lock, which local tools do not need.
+        const { callLspDaemon } = await import('./lsp/daemon/ensure.js');
+        return await callLspDaemon(tool.name, args, currentOutputContext(), timeoutMs);
+      } catch (error) {
+        if (!(error instanceof LspDaemonUnavailableError) || error.dispatched) throw error;
+        if (!daemonFallbackReported) {
+          daemonFallbackReported = true;
+          console.error(`LSP daemon unavailable, using local LSP tools: ${error.message}`);
+        }
+        return localHandler(args);
+      }
+    },
+  };
+  return routed as unknown as T;
+}
+
+/**
+ * LSP tool definitions served to clients. With OMC_LSP_DAEMON=1 every tool is routed through the shared daemon.
+ */
+export const lspTools = isLspDaemonEnabled() ? lspLocalTools.map(routeThroughDaemon) : lspLocalTools;

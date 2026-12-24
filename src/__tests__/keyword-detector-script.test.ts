@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -512,6 +512,55 @@ describe('keyword-detector.mjs mode-message dispatch', () => {
     expect(context).not.toContain('[MAGIC KEYWORD: RALPLAN]');
   });
 
+  /** An approved ralplan follow-up project: a completed ralplan state, the PRD and test spec, and a launch hint. Plus two document files, so the knowledge note can decide. */
+  function approvedFollowupProject(prefix: string, sessionId: string, launchHint: string): string {
+    const cwd = mkdtempSync(join(tmpdir(), prefix));
+    mkdirSync(join(cwd, '.omc', 'state', 'sessions', sessionId), { recursive: true });
+    mkdirSync(join(cwd, '.omx', 'plans'), { recursive: true });
+    mkdirSync(join(cwd, 'notes'));
+    writeFileSync(join(cwd, 'notes', 'a.md'), '');
+    writeFileSync(join(cwd, 'notes', 'b.docx'), '');
+    writeFileSync(
+      join(cwd, '.omc', 'state', 'sessions', sessionId, 'ralplan-state.json'),
+      JSON.stringify({ active: false, session_id: sessionId, current_phase: 'complete', completed_at: new Date().toISOString() }, null, 2),
+    );
+    writeFileSync(
+      join(cwd, '.omx', 'plans', 'prd-capture-page-ui-draft.md'),
+      ['# PRD', '', '## Acceptance criteria', '- done', '', '## Requirement coverage map', '- req -> impl', '', launchHint, ''].join('\n'),
+    );
+    writeFileSync(
+      join(cwd, '.omx', 'plans', 'test-spec-capture-page-ui-draft.md'),
+      ['# Test Spec', '', '## Unit coverage', '- unit', '', '## Verification mapping', '- verify', ''].join('\n'),
+    );
+    return cwd;
+  }
+
+  it('gives the knowledge note on the approved Team follow-up only with OMC_KNOWLEDGE_MODE=1', () => {
+    const hint = 'omx team ".omx/plans/ralplan-capture-page-ui-draft-v7.md"';
+    const on = runKeywordDetector('team', approvedFollowupProject('keyword-detector-team-note-on-', 'session-km-team-on', hint), 'session-km-team-on', { OMC_KNOWLEDGE_MODE: '1' });
+    const onContext = on.hookSpecificOutput?.additionalContext ?? '';
+    expect(onContext).toContain('[OMC WORK CONTEXT: knowledge]');
+    expect(onContext).toContain('TEAM');
+
+    const off = runKeywordDetector('team', approvedFollowupProject('keyword-detector-team-note-off-', 'session-km-team-off', hint), 'session-km-team-off', { OMC_KNOWLEDGE_MODE: '' });
+    const offContext = off.hookSpecificOutput?.additionalContext ?? '';
+    expect(offContext).not.toContain('[OMC WORK CONTEXT');
+    expect(offContext).toContain('TEAM');
+  });
+
+  it('gives the knowledge note on the approved Ralph follow-up only with OMC_KNOWLEDGE_MODE=1', () => {
+    const hint = 'omx ralph ".omx/plans/ralplan-capture-page-ui-draft-v7.md"';
+    const on = runKeywordDetector('ralph', approvedFollowupProject('keyword-detector-ralph-note-on-', 'session-km-ralph-on', hint), 'session-km-ralph-on', { OMC_KNOWLEDGE_MODE: '1' });
+    const onContext = on.hookSpecificOutput?.additionalContext ?? '';
+    expect(onContext).toContain('[OMC WORK CONTEXT: knowledge]');
+    expect(onContext).not.toContain('[MAGIC KEYWORD: RALPLAN]');
+
+    const off = runKeywordDetector('ralph', approvedFollowupProject('keyword-detector-ralph-note-off-', 'session-km-ralph-off', hint), 'session-km-ralph-off', { OMC_KNOWLEDGE_MODE: '' });
+    const offContext = off.hookSpecificOutput?.additionalContext ?? '';
+    expect(offContext).not.toContain('[OMC WORK CONTEXT');
+    expect(offContext).not.toContain('[MAGIC KEYWORD: RALPLAN]');
+  });
+
   it('does not launch execution follow-up while ralplan is still active after compact continuation', () => {
     const cwd = mkdtempSync(join(tmpdir(), 'keyword-detector-ralplan-compact-readonly-'));
     const sessionId = 'session-3122-compact-active';
@@ -638,7 +687,7 @@ describe('keyword-detector.mjs mode-message dispatch', () => {
 
   it.each([
     '/ask muse',
-    '/oh-my-claudecode:ask muse',
+    '/oh-my-claudecode:ask muse', '/ask copilot', '/oh-my-claudecode:ask copilot',
     '/ask antigravity',
     '/ask agy',
     '/ask cursor',
@@ -1945,6 +1994,25 @@ describe('keyword-detector script: ralph RALPLAN gate (issue #997)', () => {
     expect(quoted.ralphState).toBe(true);
   });
 
+  it('does not redirect ralph: to a ralplan that the skill states turn off', () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'keyword-detector-skill-gate-'));
+    const previous = process.env.OMC_SKILL_STATES;
+    process.env.OMC_SKILL_STATES = '1';
+    try {
+      execFileSync('git', ['init', '--quiet'], { cwd, stdio: 'pipe' });
+      mkdirSync(join(cwd, '.omc'));
+      writeFileSync(join(cwd, '.omc', 'config.json'), JSON.stringify({ skills: { disabled: ['ralplan'] } }));
+      const context = runKeywordDetector('ralph fix this', cwd, 'session-gate-skill-off').hookSpecificOutput?.additionalContext ?? '';
+      expect(context).not.toContain('MAGIC KEYWORD');
+      expect(context).not.toContain('Redirecting');
+      expect(context).toContain('[RALPLAN GATE] Planning is disabled.');
+    } finally {
+      if (previous === undefined) delete process.env.OMC_SKILL_STATES;
+      else process.env.OMC_SKILL_STATES = previous;
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
   it('keeps ralph for a force: prompt even when it is underspecified', () => {
     const { context } = detectInFreshRepo('force: ralph fix this', 'session-ralph-gate-force');
 
@@ -2375,4 +2443,100 @@ describe('Magic Keywords table in docs/REFERENCE.md', () => {
       expect(output.hookSpecificOutput?.additionalContext ?? '').toContain(marker);
     },
   );
+});
+
+describe('keyword-detector quota horizon (OMC_QUOTA_HORIZON=1)', () => {
+  const fixtures: string[] = [];
+  afterAll(() => {
+    for (const dir of fixtures) rmSync(dir, { recursive: true, force: true });
+  });
+
+  function quotaFixture(): string {
+    const cwd = mkdtempSync(join(tmpdir(), 'quota-horizon-hook-'));
+    fixtures.push(cwd);
+    mkdirSync(join(cwd, '.omc', 'ultragoal'), { recursive: true });
+    writeFileSync(join(cwd, '.omc', 'ultragoal', 'goals.json'), JSON.stringify({
+      version: 1,
+      goals: [
+        { id: 'g1', title: 'Parse the header', status: 'complete' },
+        { id: 'g2', title: 'Write the importer', status: 'in_progress' },
+        { id: 'g3', title: 'Document the importer', status: 'pending' },
+      ],
+    }));
+    return cwd;
+  }
+
+  function writeHudCache(cwd: string, sessionId: string, fiveHour: number, resetsInMinutes: number): string {
+    const dir = join(cwd, '.omc', 'state', 'sessions', sessionId);
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, 'hud-stdin-cache.json');
+    const resetsAtSeconds = Math.floor((Date.now() + resetsInMinutes * 60_000) / 1000);
+    writeFileSync(file, JSON.stringify({
+      session_id: sessionId,
+      rate_limits: { five_hour: { used_percentage: fiveHour, resets_at: resetsAtSeconds }, seven_day: { used_percentage: 30 } },
+    }));
+    return file;
+  }
+
+  const contextOf = (output: ReturnType<typeof runKeywordDetector>) => output.hookSpecificOutput?.additionalContext ?? '';
+  const SWITCH = { OMC_QUOTA_HORIZON: '1' };
+
+  it('adds one bounded packet with the core goal, the 5h figure and the reset time', () => {
+    const cwd = quotaFixture();
+    writeHudCache(cwd, 's1', 78, 42);
+    const context = contextOf(runKeywordDetector('hello there', cwd, 's1', SWITCH));
+    expect(context).toContain('[QUOTA HORIZON]');
+    expect(context).toContain('5h 78%');
+    expect(context).toContain('resets in 42 min');
+    expect(context).toContain('Core goal: g2 Write the importer');
+    expect(Buffer.byteLength(context.trim(), 'utf8')).toBeLessThanOrEqual(700);
+  });
+
+  it('sends nothing for the same state on the next prompt', () => {
+    const cwd = quotaFixture();
+    writeHudCache(cwd, 's1', 78, 42);
+    expect(contextOf(runKeywordDetector('hello there', cwd, 's1', SWITCH))).toContain('[QUOTA HORIZON]');
+    expect(contextOf(runKeywordDetector('hello again', cwd, 's1', SWITCH))).toBe('');
+  });
+
+  it('sends a critical packet when the 5h figure moves from 78% to 95%', () => {
+    const cwd = quotaFixture();
+    writeHudCache(cwd, 's1', 78, 42);
+    runKeywordDetector('hello there', cwd, 's1', SWITCH);
+    writeHudCache(cwd, 's1', 95, 42);
+    const context = contextOf(runKeywordDetector('hello again', cwd, 's1', SWITCH));
+    expect(context).toContain('critical');
+    expect(context).toContain('5h 95%');
+  });
+
+  it('falls back to the usage cache when the session has no HUD cache', () => {
+    const cwd = quotaFixture();
+    const configDir = mkdtempSync(join(tmpdir(), 'quota-horizon-claude-'));
+    fixtures.push(configDir);
+    const pluginDir = join(configDir, 'plugins', 'oh-my-claudecode');
+    mkdirSync(pluginDir, { recursive: true });
+    writeFileSync(join(pluginDir, '.usage-cache-anthropic.json'), JSON.stringify({
+      timestamp: Date.now(),
+      data: { fiveHourPercent: 78, fiveHourResetsAt: new Date(Date.now() + 42 * 60_000).toISOString() },
+    }));
+    const context = contextOf(runKeywordDetector('hello there', cwd, 's1', { ...SWITCH, CLAUDE_CONFIG_DIR: configDir }));
+    expect(context).toContain('[QUOTA HORIZON]');
+    expect(context).toContain('5h 78%');
+  });
+
+  it('sends nothing when both sources are older than 15 minutes', () => {
+    const cwd = quotaFixture();
+    const file = writeHudCache(cwd, 's1', 78, 42);
+    const old = new Date(Date.now() - 16 * 60_000);
+    utimesSync(file, old, old);
+    const output = runKeywordDetector('hello there', cwd, 's1', SWITCH);
+    expect(contextOf(output)).toBe('');
+    expect(output.suppressOutput).toBe(true);
+  });
+
+  it('sends nothing without the switch', () => {
+    const cwd = quotaFixture();
+    writeHudCache(cwd, 's1', 95, 42);
+    expect(contextOf(runKeywordDetector('hello there', cwd, 's1', {}))).toBe('');
+  });
 });

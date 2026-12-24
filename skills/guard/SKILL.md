@@ -1,6 +1,6 @@
 ---
 name: guard
-description: Session guard. Careful mode asks before destructive Bash commands; freeze refuses Write and Edit outside one directory. Manual only.
+description: Session guard. Careful mode asks before destructive Bash or Monitor commands; freeze refuses Write and Edit outside one directory. Manual only.
 argument-hint: "[dir|careful|unfreeze|off|status]"
 disable-model-invocation: true
 ---

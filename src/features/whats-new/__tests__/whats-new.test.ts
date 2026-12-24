@@ -431,6 +431,8 @@ describe('whats-new consent', () => {
         CLAUDE_PLUGIN_ROOT: plugin,
         OMC_HOME: join(home, 'omc'),
         OMC_NOTIFY: '0',
+        // No detached update refresh: it writes under CLAUDE_CONFIG_DIR while the afterEach removes home.
+        OMC_HOOK_BACKGROUND_CHILD: '1',
       };
       if (notice) env.OMC_WHATS_NEW_NOTICE = '1';
       const result = spawnSync(process.execPath, [join(scriptRoot, 'scripts', 'session-start.mjs')], {
@@ -484,6 +486,7 @@ describe('whats-new consent', () => {
           CLAUDE_PLUGIN_ROOT: root,
           OMC_HOME: join(home, 'omc'),
           OMC_NOTIFY: '0',
+          OMC_HOOK_BACKGROUND_CHILD: '1',
           OMC_WHATS_NEW_NOTICE: '1',
         },
       });
@@ -560,6 +563,8 @@ describe('whats-new consent', () => {
             OMC_STATE_DIR: '',
             OMC_NOTIFY: '0',
             OMC_WHATS_NEW_NOTICE: '1',
+            // No detached update refresh: it writes under CLAUDE_CONFIG_DIR while the afterEach removes home.
+            OMC_HOOK_BACKGROUND_CHILD: '1',
             ...env,
           },
         });
