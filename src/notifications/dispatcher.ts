@@ -251,7 +251,7 @@ function telegramRequestOptions(
   bodyLength: number,
   botToken: string,
   timeoutMs: number = SEND_TIMEOUT_MS,
-  method: "sendMessage" | "sendDocument" = "sendMessage",
+  method: "sendMessage" | "sendDocument" | "sendVoice" = "sendMessage",
   contentType = "application/json",
 ): RequestOptions {
   return telegramApiRequestOptions(`/bot${botToken}/${method}`, bodyLength, contentType, timeoutMs);
@@ -611,7 +611,10 @@ export async function sendTelegramDocument(
     fileField: "document",
     filePath: input.filePath,
     fileName: input.fileName,
-    fields: input.caption ? [["caption", input.caption]] : [],
+    fields: [
+      ...(input.caption ? [["caption", input.caption] as [string, string]] : []),
+      ...(input.replyTo ? [["reply_to_message_id", input.replyTo] as [string, string]] : []),
+    ],
   });
 }
 

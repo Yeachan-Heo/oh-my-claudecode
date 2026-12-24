@@ -387,11 +387,6 @@ function log(message: string): void {
   }
 }
 
-/** Appends a line to the reply listener log (the same redaction and rotation as the daemon). */
-export function logReplyListener(message: string): void {
-  log(message);
-}
-
 /**
  * Read daemon state from disk
  */
@@ -1536,7 +1531,10 @@ async function acknowledgeDiscordInjection(
   }
 }
 
-/** Confirmation reply to a Telegram message after its reply was injected (non-critical). */
+/**
+ * Confirmation reply to a Telegram message after its reply (text or voice) was injected; `text` is what was injected.
+ * Non-critical: the request has a 5 s timeout, and a failure does not change the injection result.
+ */
 async function acknowledgeTelegramInjection(
   config: ReplyListenerDaemonConfig,
   messageId: number,
@@ -2227,51 +2225,6 @@ interface TelegramVoiceMedia {
 }
 
 /**
- * Sends the "Injected into Claude Code session." confirmation to the Telegram chat as a reply to the injected message.
- * Non-critical: a failure is logged and does not change the injection result.
- */
-async function sendTelegramInjectedConfirmation(config: ReplyListenerDaemonConfig, replyTo: number): Promise<void> {
-  try {
-    const replyBody = JSON.stringify({
-      chat_id: config.telegramChatId,
-      text: "Injected into Claude Code session.",
-      reply_to_message_id: replyTo,
-    });
-
-    await new Promise<void>((resolve) => {
-      const replyReq = httpsRequest(
-        {
-          hostname: "api.telegram.org",
-          path: `/bot${config.telegramBotToken}/sendMessage`,
-          method: "POST",
-          family: 4,
-          headers: {
-            "Content-Type": "application/json",
-            "Content-Length": Buffer.byteLength(replyBody),
-          },
-          timeout: 5000,
-        },
-        (res) => {
-          res.resume(); // Drain response
-          resolve();
-        },
-      );
-
-      replyReq.on("error", () => resolve());
-      replyReq.on("timeout", () => {
-        replyReq.destroy();
-        resolve();
-      });
-
-      replyReq.write(replyBody);
-      replyReq.end();
-    });
-  } catch (e) {
-    log(`WARN: Failed to send confirmation reply: ${e}`);
-  }
-}
-
-/**
  * Transcribes one Telegram voice message and injects it as "[voice] <text>". The offset is persisted before the
  * download (AT-MOST-ONCE). Each refusal or failure is logged and leaves nothing in the pane. Each network and
  * process step has a 60 s limit, and the steps run in sequence inside the poll loop, so one voice message can hold the
@@ -2331,7 +2284,7 @@ async function handleTelegramVoice(
       state.messagesInjected++;
       state.voiceOrigin = { at: new Date().toISOString(), sessionId: mapping.sessionId };
       writeDaemonState(state);
-      await sendTelegramInjectedConfirmation(config, messageId);
+      await acknowledgeTelegramInjection(config, messageId, `[voice] ${transcript.text}`);
     } else {
       state.errors++;
     }
