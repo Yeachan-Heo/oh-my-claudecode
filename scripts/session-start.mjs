@@ -2249,7 +2249,9 @@ async function main() {
       } catch {
         // The pending question is advisory: a read error never breaks session start.
       }
-      refreshUpdateCacheInBackground();
+      // An off-record session sends nothing: the marker is read once, for this path's session id, before any registry request.
+      const noWorkspaceOffRecord = offRecordMarkedSync(noWorkspaceSessionId);
+      if (!noWorkspaceOffRecord) refreshUpdateCacheInBackground();
       runSkillCuratorInBackground(data.source, data.session_id || data.sessionId || '');
       // Unchanged-file read placeholder (OMC_READ_DEDUP=1): the records of this session sit under the root the hooks resolve for its cwd,
       // which is not the workspace root of the branch below. Clear that root, for the same sources as the workspace path.
@@ -2285,6 +2287,8 @@ async function main() {
     // The bridge writes under the state root of this directory, so it reports only for a workspace anchor (validateCwd above).
     if (process.env.OMC_HERDR_BRIDGE === '1') await import('./lib/herdr-bridge.mjs').then((m) => m.reportHerdrHook('SessionStart', data), () => {});
     const sessionId = data.session_id || data.sessionId || '';
+    // Read once for this SessionStart: an off-record session starts none of the sends below (index build, update checks, star check, crash relay, notification, reply listener).
+    const offRecord = offRecordMarkedSync(sessionId);
     const omcRoot = await resolveOmcStateRoot(directory);
     await purgeLegacyToolFailureState(omcRoot);
     deferToolFailureCleanupStabilization(omcRoot);
@@ -2304,9 +2308,9 @@ async function main() {
     startAutoMemoryInBackground(directory, sessionId);
     // Changed files of the semantic index, in a detached child. Starts nothing unless OMC_SEMANTIC_INDEX=1. An
     // off-record session sends nothing to the embedding provider.
-    if (!offRecordMarkedSync(sessionId)) startSemanticIndexBuild(directory, { script: __filename });
+    if (!offRecord) startSemanticIndexBuild(directory, { script: __filename });
     // Nor does it start a tuner run: the run sends session transcripts to a model.
-    if (!offRecordMarkedSync(sessionId)) await startTunerInBackground(directory, sessionId);
+    if (!offRecord) await startTunerInBackground(directory, sessionId);
     let messages = [];
     const userMessages = [];
     let pendingRestore = null;
@@ -2492,8 +2496,8 @@ async function main() {
       messages.push(`<session-restore>\n\n${cleanBlock(driftMsg)}\n\n</session-restore>\n\n---\n`);
     }
 
-    // Check npm registry for available updates (with 24h cache)
-    const updateNotice = await runUpdateChecks();
+    // Check npm registry for available updates (with 24h cache). An off-record session makes no registry request.
+    const updateNotice = offRecord ? null : await runUpdateChecks();
     if (updateNotice) userMessages.push(cleanBlock(updateNotice));
 
     // Star request (opt-in, default off): one line per install, at the startup of a top-level session with a workspace.
@@ -2503,7 +2507,7 @@ async function main() {
       const starConfig = readJsonFile(join(configDir, '.omc-config.json'));
       if (starConfig?.starReminder === true && data.source === 'startup' && isTopLevelSession(data)) {
         const starState = readStarReminderState();
-        if (starReminderNeedsCheck(starState, Date.now())) checkStarReminderInBackground();
+        if (!offRecord && starReminderNeedsCheck(starState, Date.now())) checkStarReminderInBackground();
         if (starState.starred === false && !starState.shownAt) {
           starReminderLine = STAR_REMINDER_MESSAGE;
           userMessages.push(starReminderLine);
@@ -2523,7 +2527,7 @@ async function main() {
       try {
         // Sends the unsent crash signatures to the configured Sentry project, in a detached process (no DSN: nothing starts).
         // An off-record session starts no send; the signatures stay for a later session.
-        if (!offRecordMarkedSync(sessionId)) {
+        if (!offRecord) {
           const { startCrashRelayInBackground } = await import(pathToFileURL(join(__dirname, 'lib', 'crash-relay.mjs')).href);
           startCrashRelayInBackground();
         }
@@ -2835,7 +2839,8 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     // foreground hook's stdout JSON protocol or stderr CI checks.
     try {
       const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
-      if (pluginRoot) {
+      // An off-record session sends no notification and starts no reply listener.
+      if (pluginRoot && !offRecord) {
         dispatchSessionStartNotificationInBackground(pluginRoot, {
           sessionId,
           projectPath: directory,
