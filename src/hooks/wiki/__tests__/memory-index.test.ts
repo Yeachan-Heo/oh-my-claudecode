@@ -21,7 +21,7 @@ import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
 import { ingestKnowledge } from '../ingest.js';
 import { readPage, resolvePageFilename, serializePage, writePage } from '../storage.js';
 import { WIKI_SCHEMA_VERSION } from '../types.js';
-import { collectMemoryDocs, memoryIndexPath, searchMemoryWiki } from '../memory-index.js';
+import { collectMemoryDocs, memoryIndexPath, memoryVectorState, searchMemoryWiki } from '../memory-index.js';
 import { readableMemoryPath, saveProjectMemory } from '../../project-memory/storage.js';
 
 const ENV_KEYS = [
@@ -662,6 +662,7 @@ describe('memory index: vectors behind OMC_EMBED_URL', () => {
   let attempts: number;
   let longestInput: number;
   let refusedRequests: number;
+  let wideVectors: boolean;
   const saved: Record<string, string | undefined> = {};
   /** A text containing this marker is refused with HTTP 400, as an endpoint does for an input it cannot take. */
   const REFUSED_TEXT = 'REFUSED-TEXT';
@@ -683,6 +684,7 @@ describe('memory index: vectors behind OMC_EMBED_URL', () => {
     attempts = 0;
     longestInput = 0;
     refusedRequests = 0;
+    wideVectors = false;
     failing = false;
     server = createServer((req, res) => {
       let body = '';
@@ -703,7 +705,7 @@ describe('memory index: vectors behind OMC_EMBED_URL', () => {
           return;
         }
         longestInput = Math.max(longestInput, ...input.map(text => text.length));
-        const data = input.map((text, index) => ({ index, embedding: vectorFor(text) }));
+        const data = input.map((text, index) => ({ index, embedding: wideVectors ? [...vectorFor(text), 0] : vectorFor(text) }));
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ data }));
       });
@@ -876,6 +878,22 @@ describe('memory index: vectors behind OMC_EMBED_URL', () => {
     expect(paused.content[0].text).toContain('vector_paused: true');
     expect(requests).toBe(before);
     expect(titles(keyword.content[0].text)).toEqual(['Release plan']);
+  });
+
+  it('keeps vector search paused after the endpoint changes the vector size, and stops calling it', async () => {
+    await addPages();
+    await wikiQueryIndexTool.handler({ query: 'rollout', workingDirectory: root });
+    wideVectors = true;
+    await wikiAddIndexTool.handler({ title: 'Canary notes', content: 'Canary runbook.', workingDirectory: root });
+
+    const first = await wikiQueryIndexTool.handler({ query: 'zzzqqq', workingDirectory: root });
+    const sent = requests;
+    const second = await wikiQueryIndexTool.handler({ query: 'zzzqqq', workingDirectory: root });
+
+    expect(first.content[0].text).toContain('vector_paused: true');
+    expect(second.content[0].text).toContain('vector_paused: true');
+    expect(requests).toBe(sent);
+    expect(memoryVectorState(root).state).toBe('paused');
   });
 
   it('uses keyword search only, with a warning, when OMC_EMBED_URL is not https or loopback', async () => {

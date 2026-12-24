@@ -111,6 +111,7 @@ import { extragoalCommand, EXTRAGOAL_HELP } from './commands/extragoal.js';
 import { plansCommand, plansCommandEnabled } from './commands/plans.js';
 import { reviewCommand, REVIEW_HELP } from './commands/review.js';
 import { planAttestCommand } from './commands/plan-attest.js';
+import { skillStatesCommand, SKILLS_HELP } from './commands/skill-states.js';
 import { aliasRetirementCommand, ALIAS_RETIREMENT_HELP } from './commands/alias-retirement.js';
 import { skillCuratorCommand } from './commands/skill-curator.js';
 import { moaCommand, MOA_HELP } from './commands/moa.js';
@@ -2537,6 +2538,21 @@ program
   .addHelpText('after', `\n${EXTRAGOAL_HELP}`)
   .action(async (args: string[]) => {
     await extragoalCommand(args);
+  });
+
+/**
+ * Skills command - list and switch bundled skill states (OMC_SKILL_STATES=1 enforces them)
+ */
+program
+  .command('skills')
+  .description('List and switch bundled skill states (enforced with OMC_SKILL_STATES=1)')
+  .helpOption(false)
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .argument('[args...]', 'skills subcommand arguments')
+  .addHelpText('after', `\n${SKILLS_HELP}`)
+  .action(async (args: string[]) => {
+    await skillStatesCommand(args);
   });
 
 /**

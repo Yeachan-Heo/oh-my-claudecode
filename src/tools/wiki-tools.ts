@@ -129,9 +129,9 @@ function notRetainedNote(root: string, args: WikiTimeArgs): string {
   return names.length === 0 ? '' : `\n\nNot retained at this time, so not searched or listed: ${names.join(', ')}.`;
 }
 
-/** Searched-scope suffix for an index search with no hits: the documents that passed the search filter, and the scopes read. */
+/** Searched-scope suffix for an index search with no hits: the wiki pages that passed the search filter, and the scopes read. */
 function indexedSuffix(searched: number): string {
-  return ` (searched ${searched} indexed document${searched === 1 ? '' : 's'} in scopes ${memoryScopes().join(', ')})`;
+  return ` (searched ${searched} indexed wiki page${searched === 1 ? '' : 's'} in scopes ${memoryScopes().join(', ')})`;
 }
 
 // ============================================================================

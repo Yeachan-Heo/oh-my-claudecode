@@ -162,11 +162,20 @@ With `OMC_CLI_REDIRECTION_GUARD=1` the `omc` CLI bypass of the goal guard (`omc 
 
 The agent-spawn preflight context gate (`evaluateAgentHeavyPreflight` in `scripts/lib/pre-tool-enforcer-preflight.mjs`) was removed. `Agent` calls were never blocked by it, and a `Task` call is no longer blocked from the transcript context percentage. `OMC_AGENT_PREFLIGHT_CONTEXT_THRESHOLD` is retired and has no effect; a SessionStart with it set prints a notice. To guard context near the end of a session, set `OMC_CONTEXT_GUARD_THRESHOLD` for `context-guard-stop.mjs` (see [Stop](#stop)).
 
+### Skill states (opt-in)
+
+Opt-in with `OMC_SKILL_STATES=1`; off by default. The lists `skills.disabled`, `skills.enabled` and `skills.defaultDisabled` live in `<Claude config dir>/.omc-config.json` (user) and `.omc/config.json` (project; at the workspace root when a `.omc-workspace` marker holds the repository). The two files are merged by union per list, so a `disabled` entry in either file keeps the skill off; `omc skills enable --scope` names the file that still holds it. The lists are keyed by the registered name of a skill (`omc-plan`, not the directory `plan`), and an alias counts as its skill. Precedence: `cancel`, `omc-doctor`, `omc-setup` and `skill` are always on; then `disabled` turns a skill off, `enabled` turns it on, `defaultDisabled` turns it off. The module is `scripts/lib/skill-states.mjs`.
+
+- `pre-tool-enforcer.mjs` leaves an off skill out of the skill registry and denies the `Skill` tool call with the list that decided (`defaultDisabled` or `disabled`).
+- `skill-state-expansion.mjs` (`UserPromptExpansion`) blocks a typed `/oh-my-claudecode:<name>` of an off skill. A typed command does not pass through `PreToolUse`.
+- A config file that is not valid JSON, or holds a list that is not an array of names, enforces nothing; the other file still applies. `omc skills list` reports the error.
+- Manage the lists with `omc skills list [--json]`, `omc skills disable|enable|default-off <name...> [--scope user|project]`. At most 100 names per command; the protected skills cannot be changed.
+
 ### Denial counter
 
 The variables for this section are in the [Jev environment variables](JEV.md#environment-variables) table of `docs/JEV.md`.
 
-Opt-in with `OMC_JEV_DENIAL_COUNTER=1`. Every refusal of `pre-tool-enforcer.mjs` (agent pool, agent type, plan write guard, shell checks, session handoff, `/goal` guard, skill-vs-agent, model routing, force delegation, read budget, unchanged-file read (`read-dedup`)) passes through one counter. A model that repeats the same refused call gets an escalation instead of a bare refusal. The module is `scripts/lib/jev-denial-counter.mjs`. With the switch unset the refusal text is unchanged and no counter file is written.
+Opt-in with `OMC_JEV_DENIAL_COUNTER=1`. Every refusal of `pre-tool-enforcer.mjs` (agent pool, agent type, plan write guard, shell checks, session handoff, `/goal` guard, skill-vs-agent, skill states, model routing, force delegation, read budget, unchanged-file read (`read-dedup`)) passes through one counter. A model that repeats the same refused call gets an escalation instead of a bare refusal. The module is `scripts/lib/jev-denial-counter.mjs`. With the switch unset the refusal text is unchanged and no counter file is written.
 
 - **Key.** The guard name and the normalized reason. UUIDs, timestamps, times of day, epoch milliseconds, temp paths and long hex values are replaced by placeholders, so one loop shares one key.
 - **Window.** `OMC_JEV_DENIAL_WINDOW_S` seconds (default 120). The windowed count of a key resets only after the window.
