@@ -75,8 +75,8 @@ describe('tool pruning: one project key, the rules in the session directory', ()
       expect(restoreTools(toolPruneRestoreDirs(sub, {}))).toEqual({ ok: true, removed: ['NotebookEdit', LSP_CODE_ACTIONS], unrecorded: [], legacy: [] });
       expect(JSON.parse(readFileSync(join(sub, '.claude', 'settings.local.json'), 'utf8')).permissions.deny).toEqual([]);
       expect(JSON.parse(readFileSync(join(repo, '.claude', 'settings.local.json'), 'utf8')).permissions.deny).toEqual([]);
-      expect(existsSync(join(sub, '.omc', 'state', 'toolprune.json'))).toBe(false);
-      expect(existsSync(join(repo, '.omc', 'state', 'toolprune.json'))).toBe(false);
+      expect(existsSync(toolPruneRecordPath(sub))).toBe(false);
+      expect(existsSync(toolPruneRecordPath(repo))).toBe(false);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

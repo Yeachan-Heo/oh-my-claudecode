@@ -178,7 +178,7 @@ describe('omc toolprune', () => {
     expect(await run(['restore'], {})).toBe(0);
     const printed = logs.join('\n');
     expect(printed).toContain(`denies candidate tool(s): ${LSP_CODE_ACTIONS}`);
-    expect(printed).not.toContain('Nothing to restore.');
+    expect(printed).not.toContain('Nothing to restore');
     expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual(['WebFetch', LSP_CODE_ACTIONS]);
   });
 
@@ -190,7 +190,7 @@ describe('omc toolprune', () => {
     expect(await run(['restore'], {})).toBe(0);
     const printed = logs.join('\n');
     expect(printed).toContain(`denies candidate tool(s): ${LSP_RENAME}`);
-    expect(printed).not.toContain('Nothing to restore.');
+    expect(printed).not.toContain('Nothing to restore');
     expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual([LSP_RENAME]);
   });
 
@@ -206,7 +206,7 @@ describe('omc toolprune', () => {
     expect(printed).toContain(`.claude/settings.local.json still denies them: ${LSP_CODE_ACTIONS}.`);
     expect(printed).not.toContain('mcp__other__tool');
     expect(printed).not.toContain('WebFetch');
-    expect(printed).not.toContain('Nothing to restore.');
+    expect(printed).not.toContain('Nothing to restore');
     expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual(['WebFetch', LSP_CODE_ACTIONS, 'mcp__other__tool']);
   });
 
