@@ -277,6 +277,15 @@
           {
             "type": "command",
             "command": "node",
+            "timeout": 3,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/text-toolcall-guard.mjs"
+            ]
+          },
+          {
+            "type": "command",
+            "command": "node",
             "timeout": 20,
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
