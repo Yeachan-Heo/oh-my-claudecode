@@ -4090,7 +4090,7 @@ function evaluateAcpRunGuard(toolName, data, stateDir) {
 
 // The egress tools an off-record session refuses (docs/JEV.md, "Off-record sessions"). An MCP tool name is mcp__<server>__<tool>:
 // the tool is the part after the last "__". Hindsight has three tools, all with the hindsight_ prefix.
-const OFF_RECORD_EGRESS_TOOLS = new Set(['telegram_send_file', 'artifact_publish', 'semantic_search', 'acp_run', 'effect_commit', 'generate_image', 'x_read', 'video_generate', 'music_generate']);
+const OFF_RECORD_EGRESS_TOOLS = new Set(['telegram_send_file', 'artifact_publish', 'semantic_search', 'acp_run', 'effect_commit', 'generate_image', 'x_read', 'video_generate', 'music_generate', 'remote_task']);
 function offRecordEgressToolName(toolName) {
   const name = String(toolName || '');
   return name.startsWith('mcp__') ? name.slice(name.lastIndexOf('__') + 2) : name;
@@ -4917,6 +4917,20 @@ async function main() {
           }, data);
           return;
         }
+      }
+    }
+
+    // Recovery (OMC_RECOVER=1): the open question stays on disk until it is answered, interrupted, or shown on a resume.
+    if (toolName === 'AskUserQuestion') {
+      try {
+        const { savePendingAsk } = await import(new URL('./lib/session-recover.mjs', import.meta.url).href);
+        savePendingAsk(omcRoot, sessionId, {
+          toolUseId: data.tool_use_id || data.toolUseID,
+          transcriptPath: data.transcript_path || data.transcriptPath || '',
+          questions: (data.toolInput || data.tool_input || {}).questions,
+        });
+      } catch {
+        // Recovery is advisory: a failed write never blocks the question.
       }
     }
 

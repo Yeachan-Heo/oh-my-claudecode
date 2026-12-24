@@ -46,10 +46,10 @@ describe('isToolGroupEnabled', () => {
 });
 
 describe('group names', () => {
-  it('has thirty-seven opt-in groups, each a category of the registry', () => {
+  it('has thirty-nine opt-in groups, each a category of the registry', () => {
     // The eleven earlier opt-in groups, plus path, geoip, acp, binary, artifact, sandbox, effect, custom, document, remote,
-    // memory-directives, patch, encoding, ssh-files, gitlab, x, edit, debug, review, secrets, info, media, meetings, tts, code, jq.
-    expect(OPT_IN_GROUPS).toHaveLength(37);
+    // memory-directives, patch, encoding, ssh-files, gitlab, x, edit, debug, review, secrets, info, testreport, web, media, meetings, tts, code, jq.
+    expect(OPT_IN_GROUPS).toHaveLength(39);
     expect(OPT_IN_GROUPS).toContain('path');
     expect(OPT_IN_GROUPS).toContain('geoip');
     expect(OPT_IN_GROUPS).toContain('tts');

@@ -198,6 +198,7 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_KEEP_AWAKE_TTL_SEC` | `900` | Lease length in seconds used with `OMC_KEEP_AWAKE=1` when it is longer than 900, for tools that run more than 15 minutes without a hook. Values that are not positive numbers are ignored. |
 | `OMC_KEEP_AWAKE_POLL_MS` | `5000` | How often the holder checks the leases, in milliseconds. Positive integers only; other values use the default. |
 | `OMC_AGENT_EXTRA_DISALLOWED_TOOLS` | _(unset)_ | Comma-separated tool names or patterns appended to every agent's `disallowedTools` list, for example `mcp__server__*`; the value `desktop` expands to the eight desktop-app patterns. Unset or empty changes nothing. Reaches the SDK agent definitions and the legacy `~/.claude/agents/` copy, not agent files that Claude Code reads from the plugin; the bundled agent files already list the desktop patterns themselves. See [Extra disallowed tools](#extra-disallowed-tools-omc_agent_extra_disallowed_tools). |
+| `OMC_REFERENCES` | _(unset, off)_ | Set to `1` to list the described project references (`.omc/references.json` and `references.json` in the OMC config directory; a reference without a description is not listed) in the session context, and expand `@alias` mentions in prompts. A repository is read from the user `references.json` only. Repositories are cloned with `git` into the reference cache in the background at session start (needs network); `omc references sync` runs the clone by hand. A clone is refreshed by `omc references sync`, and at session start in the background at most once a day per repository; a failed refresh keeps the old clone whole and does not block the session; a syntax error in the project `references.json` does not stop the background clone of the user's repositories, and `omc references sync` reports it (`omc references rm` removes only the alias). The context block is the first to be dropped when the session-start budget is full. Other values and unset leave it off. |
 
 #### Headless factory and AFK settings
 
@@ -592,6 +593,28 @@ With `OMC_REPLY_ROUTES=1` the reply-listener daemon also reads chat messages tha
 - The length budget counts the text as it is typed into the pane, prefix included. The oldest context is dropped first and the current message is kept whole.
 - After a daemon start with an empty cursor, messages sent before the start are not routed. The record that prevents a second injection lives in memory only.
 - A route that fails validation turns the routes off and logs a warning; the rest of the reply listener keeps running. A reply to a notification is never routed.
+
+### Channel sources (`omc channel`)
+
+`omc channel launch` starts Claude Code with the `omc-channel` MCP server, which pushes events from channel sources into the session. It needs `OMC_CHANNEL=1` and an interactive session (Claude Code channels are a research preview; the organization must also allow them with `channelsEnabled`). The server is kept out of the shared MCP registry, so ordinary sessions do not run its sources.
+
+```bash
+OMC_CHANNEL=1 omc channel launch --sources inbox -- --model sonnet
+OMC_CHANNEL=1 omc channel print-config --sources inbox
+```
+
+Variables read by the server process:
+
+| Variable                      | Default | Description |
+| ----------------------------- | ------- | ----------- |
+| `OMC_CHANNEL_SOURCES`         | `inbox` | Comma-separated source names to start. Unset starts the inbox, the AI comments that `omc watch comments --sink channel` writes; an empty value starts no source. `omc channel launch` sets it from `--sources` (default `inbox`). |
+| `OMC_CHANNEL_ALLOWED_SENDERS` | empty   | Comma-separated `<source>:<sender>` entries. An event with a sender reaches the session only when its entry is listed exactly; a bare sender name matches nothing. An event without a sender passes only from a trusted source. |
+
+Only the inbox source ships in this release. The inbox is delivered directly from its queue and does not pass the sender gate, which applies to events a source sends through its context. The durable and singleton options are a framework for later sources: no source here uses them, so `channel_ack`, the lease and redelivery run only with sources registered in tests. A durable source must also be a singleton; registering one without it fails.
+
+Without `OMC_CHANNEL=1` in its environment the server starts no source, so the inbox entries stay in the inbox. The entry that `omc channel print-config` and `omc watch comments --print-mcp-config` write does not set it, so a project's `.mcp.json` does not start the inbox in every session: the shell that starts Claude Code exports it. `omc channel launch` sets it in its private config. The `omc channel` commands, and `omc watch comments` with `--sink channel` or `--print-mcp-config`, check `OMC_CHANNEL` before they run.
+
+A durable source keeps each event in `state/channel/<source>/pending.jsonl` until the model calls `channel_ack` with the event's `event_id`, which is the source name, a colon and the id the source gave the event. Unacknowledged events are sent again on the next start with `redelivery` set to their count, up to three times, then they move to `dead.jsonl`. A singleton source runs in one session at a time; its lease is `state/channel/<source>.lease` and a session takes it over at its start when the holder's process is gone or the lease is not refreshed for 30 seconds. A session that is already running does not retry, so the source runs again only in a session that starts after the holder ends. `state/` is the project's OMC state root. Channel content reaches the session framed as untrusted data.
 
 ---
 
@@ -2390,6 +2413,24 @@ Exit codes: with `--graders`, 0 when every grader passed and a session was grade
 - Subagent records, meta records (injected caveats and expanded skill prompts) and compaction summaries are not published.
 - A session marked off-record (`omc: off-record`, see `docs/JEV.md`) is refused with exit 1 before the page is built, also with `--yes`; the marker of the published session counts, not `CLAUDE_CODE_SESSION_ID`. This is the one exception to the rule that the switch `OMC_OFF_RECORD=1` must be set: `omc publish` refuses the marked session even when that variable is not set in its terminal, so the marker alone decides. `omc: on-record` as the first line of a prompt in that session removes the marker; a publish after that sends the whole session, including the messages from the off-record period. The marker is looked up in `OMC_JEV_LOG_DIR`, else `~/.omc/state/jev`: a session switched off under its own `OMC_JEV_LOG_DIR` is refused only when that variable is also set in the terminal that runs `omc publish`.
 
+### Remote A2A agents (`omc a2a`)
+
+Off unless `OMC_A2A=1` is set; every `omc a2a` command refuses otherwise.
+
+```bash
+omc a2a discover https://example.com/.well-known/agent.json --add partner
+omc a2a agents list
+omc a2a agents show partner        # prints the auth type, never its value
+omc a2a agents disable partner
+omc a2a login partner              # oauth agents: opens the browser, stores the tokens
+```
+
+Agents come from `.omc/a2a-agents.json` at the worktree root and from `a2a-agents.json` in the OMC config directory (`~/.claude/.omc/` by default). Each entry has a slug `name`, one of `agent_card_url` or `agent_card_json`, and an optional `auth` block (`apiKey`, `http` with `Bearer` or `Basic` or a raw scheme, `google-credentials`, `oauth`). Secret values take `$VAR` or `!command`. The project file takes no `auth` block at all, so a repository cannot read an environment variable, run a command, or choose a host that receives a credential; those entries belong in the user file. `google-credentials` tokens are sent only to `*.googleapis.com`; a Cloud Run service needs another auth type with its own identity token. In this release `omc a2a agents list`, `show`, `enable`, `disable` and `login` read the registry, and `omc a2a discover --add` writes the user file. An entry's credentials are checked and stored, but no command sends them to a remote agent yet; sending tasks with them is a separate change. Until then the retry on 401 or 403 and the request paths of the `apiKey`, `http`, `google-credentials` and `oauth` types have no caller. An authenticated request does not follow a redirect, and a redirect from a token endpoint is an error.
+
+`oauth` is the authorization code flow with PKCE: `client_id` is required; `authorization_url`, `token_url` and `scopes` are read from the agent card's `oauth2` `authorizationCode` flow (the 0.3 `type: oauth2` scheme or the 1.0 `oauth2SecurityScheme`) when the entry does not set them. The card is read without credentials, and a redirect is not followed. If it is protected, login asks for `authorization_url` and `token_url` in the entry. When the entry sets both, a card that cannot give the scopes is a warning, and login goes on without scopes. `omc a2a login <name>` opens the browser, receives the code on a loopback port and stores the tokens in `a2a-tokens/<name>.json` (mode 0600) under the OMC config directory. No command refreshes a token yet: the refresh before expiry has no caller until a command sends tokens. A stored token is used only with the `client_id`, `agent_card_url` and `token_url` it was issued for; after a change to the entry, run `omc a2a login` again. OAuth endpoints must be https, or plain http on loopback, and so must the `agent_card_url` of an entry with `auth`.
+
+Card signatures (A2A v1.0 section 8.4) are off by default. `OMC_A2A_TRUSTED_SIGNERS=<file>` names a JWKS (ES256, EdDSA or RS256 keys, matched by `kid`); a fetched or discovered card that has signatures is accepted when at least one of them verifies against it. A card with no signature is still accepted, and so is a card whose signatures were removed, which is a downgrade a man in the middle can make. `OMC_A2A_REQUIRE_CARD_SIGNATURE=1` (with the trusted set) also refuses an unsigned card. Without the trusted set, `OMC_A2A_REQUIRE_CARD_SIGNATURE=1` is an error.
+
 ### HUD Presets
 
 Enable a supported preset for agent and context visibility in your status line:
@@ -2449,7 +2490,7 @@ Checks for:
 - Agent availability
 - Skill registration
 
-For Jev, `omc jev status` shows the state of its judgment points, and `omc doctor jev` checks the key, the endpoint and the model. The variables are in [settings-schema.md](./settings-schema.md#jev-variables-in-the-env-block).
+`omc doctor cache` reports which SessionStart context sections change between runs and the prompt cache read share of recent first turns (see [HOOKS.md](./HOOKS.md)). For Jev, `omc jev status` shows the state of its judgment points, and `omc doctor jev` checks the key, the endpoint and the model. The variables are in [settings-schema.md](./settings-schema.md#jev-variables-in-the-env-block).
 
 ### Configure HUD Statusline
 

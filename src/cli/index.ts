@@ -51,6 +51,7 @@ import { doctorConflictsCommand } from './commands/doctor-conflicts.js';
 import { connectorsCommand } from './commands/connectors.js';
 import { escalateCommand } from './commands/escalate.js';
 import { acpCommand, reportAcpError } from './commands/acp.js';
+import { serveCommand } from './commands/serve.js';
 import { ralphCommand } from './commands/ralph.js';
 import { refineCommand } from './commands/refine.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
@@ -60,6 +61,7 @@ import { crashListCommand, crashReportCommand, crashShowCommand, printCrashRepor
 import { doctorBinaryCommand } from './commands/doctor-binary.js';
 import { doctorMcpCommand } from './commands/doctor-mcp.js';
 import { doctorGrepContextCommand } from './commands/doctor-grep-context.js';
+import { doctorCacheCommand } from './commands/doctor-cache.js';
 import { jevStatusCommand } from './commands/jev-status.js';
 import { runTmpCommand, type TmpAction, type TmpResult } from './commands/tmp.js';
 import { deliveryCheckCommand } from './commands/delivery.js';
@@ -96,6 +98,7 @@ import {
   backupRestoreCommand,
   backupVerifyCommand,
 } from './commands/backup.js';
+import { recoverAutoCommand, recoverListCommand, recoverResumeCommand } from './commands/recover.js';
 import { resolveProjectMemoryRoot, resolveReportRoot } from '../hooks/project-memory/root.js';
 import { resolveSessionStateAnchor } from '../lib/worktree-paths.js';
 import {
@@ -188,8 +191,11 @@ import { gateCommand } from './commands/gate.js';
 import { councilCommand } from './commands/council.js';
 import { repoRecapCommand } from './commands/repo-recap.js';
 import { factoryCommand } from './commands/factory.js';
+import { observeCommand } from './commands/observe.js';
+import { referencesCommand } from './commands/references.js';
 import { webchatCommand } from './commands/webchat.js';
 import { watchCommand } from './commands/watch.js';
+import { a2aCommand } from './commands/a2a.js';
 import { sshCommand } from './commands/ssh.js';
 import { egressTunnelCommand } from './commands/egress-tunnel.js';
 import { mcpCommand } from './commands/mcp-registry.js';
@@ -201,6 +207,7 @@ import { registerTermCommand } from './commands/term.js';
 import { toolsCommand } from './commands/tools-serve.js';
 import { profileCommand } from './commands/profile.js';
 import { verifyTreeCommand } from '../verify-tree/command.js';
+import { channelCommand } from './commands/channel.js';
 import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
 import { parseHudWatchInterval, runHudWatchLoop } from './hud-watch.js';
@@ -1746,6 +1753,44 @@ sessionCmd
   });
 
 /**
+ * Recover command - list and resume sessions a restart interrupted (OMC_RECOVER=1 writes the records).
+ */
+const recoverCmd = program
+  .command('recover')
+  .description('List and resume sessions with an active mode that a restart or a crash interrupted');
+
+recoverCmd
+  .command('list')
+  .description('List sessions with an active mode that a restart or a crash interrupted')
+  .option('--json', 'Output as JSON')
+  .action(async (options) => {
+    process.exitCode = await recoverListCommand({ json: options.json });
+  });
+
+recoverCmd
+  .command('resume <sessionIds...>')
+  .description('Resume sessions in detached tmux sessions (claude --resume)')
+  .option('--max <number>', 'Maximum sessions to resume in one call', integerOption(1), 10)
+  .option('--prompt <text>', 'Prompt sent with the resume')
+  .option('--allow-bypass', 'Pass --dangerously-skip-permissions when the session ran in bypassPermissions mode')
+  .option('--dry-run', 'Print the commands without starting them')
+  .action(async (sessionIds: string[], options) => {
+    process.exitCode = await recoverResumeCommand(sessionIds, {
+      max: options.max,
+      prompt: options.prompt,
+      allowBypass: options.allowBypass,
+      dryRun: options.dryRun,
+    });
+  });
+
+recoverCmd
+  .command('auto')
+  .description('Resume every session a boot change interrupted (needs OMC_RECOVER=1)')
+  .action(async () => {
+    process.exitCode = await recoverAutoCommand({});
+  });
+
+/**
  * Memory command - inspect and remove project memory directives
  */
 const memoryCmd = program
@@ -2434,6 +2479,25 @@ Examples:
   $ omc doctor grep-context --json              Output the state as JSON`)
   .action(async (_options, command) => {
     const exitCode = await doctorGrepContextCommand({ json: command.optsWithGlobals().json ?? false });
+    process.exit(exitCode);
+  });
+
+doctorCmd
+  .command('cache')
+  .description('Start context fingerprint: which sections change between runs, and the first-turn prompt cache read share')
+  .option('--json', 'Output as JSON')
+  .option('--runs <n>', 'How many of the last start runs to cover', '10')
+  .option('--sessions <n>', 'How many of the last sessions of this project to cover', '10')
+  .addHelpText('after', `
+Examples:
+  $ omc doctor cache                            Show the section table and the first-turn cache share
+  $ omc doctor cache --runs 20 --json          Cover 20 start runs, output as JSON`)
+  .action(async (options, command) => {
+    const exitCode = await doctorCacheCommand({
+      json: command.optsWithGlobals().json ?? false,
+      runs: Number(options.runs),
+      sessions: Number(options.sessions),
+    });
     process.exit(exitCode);
   });
 
@@ -3444,6 +3508,7 @@ program.addCommand(repoRecapCommand());
 program.addCommand(factoryCommand());
 program.addCommand(webchatCommand());
 program.addCommand(watchCommand());
+program.addCommand(channelCommand());
 program.addCommand(sshCommand());
 program.addCommand(egressTunnelCommand());
 const mcp = mcpCommand().description('Find, add, list and call MCP servers');
@@ -3455,10 +3520,14 @@ program.addCommand(guiCommand());
 program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
 if (process.env.OMC_MOBILE === '1') program.addCommand(mobileCommand());
+program.addCommand(a2aCommand());
+program.addCommand(referencesCommand());
 program.addCommand(remoteCommand());
 program.addCommand(secretCommand());
 program.addCommand(profileCommand());
 program.addCommand(verifyTreeCommand());
+program.addCommand(serveCommand());
+program.addCommand(observeCommand());
 
 /**
  * Returns the fully-configured commander program.

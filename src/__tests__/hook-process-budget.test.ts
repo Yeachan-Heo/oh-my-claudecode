@@ -62,6 +62,7 @@ const EXPECTED_LINUX: Record<string, number> = {
   Stop: 17, // text-toolcall-guard.mjs and context-guard-stop.mjs run as Workers; workflow-drift-guard.mjs, code-simplifier.mjs and auto-commit.mjs run as children so they can be killed on timeout; auto-check.mjs stop child; stop-dispatch.mjs (2 processes) starts on every Stop, with OMC_STOP_PRIMARY on or off
   StopFailure: 1,
   SessionEnd: 1,
+  Interrupt: 2, // pending-ask.mjs runs as a spawned child
 };
 
 const EXPECTED_WINDOWS: Record<string, number> = {
@@ -80,6 +81,7 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   Stop: 24, // text-toolcall-guard.mjs and context-guard-stop.mjs run as Workers; workflow-drift-guard.mjs, code-simplifier.mjs and auto-commit.mjs run as children so they can be killed on timeout; auto-check.mjs stop child; stop-dispatch.mjs (3 processes) starts on every Stop, with OMC_STOP_PRIMARY on or off
   StopFailure: 1,
   SessionEnd: 1,
+  Interrupt: 3, // pending-ask.mjs runs as a spawned child behind the Windows supervisor
 };
 
 // Mirrors the branch order of run.cjs main (Worker, SessionEnd, spawned child). Keep in sync with run.cjs.

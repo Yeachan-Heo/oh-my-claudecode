@@ -126,7 +126,7 @@ Fires when the user submits a prompt.
 | `keyword-detector.mjs` | Detects magic keywords and invokes the corresponding skill | 30s outer host fuse; 8s trusted Worker limit |
 | `skill-injector.mjs` | Injects skill prompts, and the media context when `OMC_MEDIA_UNDERSTANDING=1` and, when its switches are set, the top-of-mind block (see below) | 120s outer host fuse; 12s trusted Worker limit, lifted to 120s while `OMC_MEDIA_UNDERSTANDING=1` |
 
-Runs on all user input (`matcher: "*"`). When the keyword detector finds keywords like "ralph" or "autopilot", it injects the corresponding skill invocation instruction via `additionalContext`. Parallel work is invoked explicitly with `/oh-my-claudecode:team` and is not auto-detected.
+Runs on all user input (`matcher: "*"`). When the keyword detector finds keywords like "ralph" or "autopilot", it injects the corresponding skill invocation instruction via `additionalContext`. Parallel work is invoked explicitly with `/oh-my-claudecode:team` and is not auto-detected. The off-record switch (`omc: off-record`, `omc: on-record`) works only with the plugin: the standalone copy of this hook answers either command with a systemMessage that the switch did not start (see `docs/JEV.md`, Off-record sessions).
 
 `skill-injector.mjs` matches skills stored in the project (`.omc/skills` and `.agents/skills`) by default. Set `OMC_TRUST_PROJECT_SKILLS=0` (or `false`, `off`, `no`; any case, spaces ignored) to match only the user-level skills; a project skill is then not injected, and it still appears in the skill list of the MCP tools. Any other value, or unset, keeps project skills on.
 
@@ -589,6 +589,16 @@ Opt-in line of local time for every user turn. Set `OMC_TIME_ENVELOPE=1` and the
 
 ---
 
+### Interrupt
+
+Fires when the user interrupts a turn.
+
+| Script | Role | Timeout |
+|--------|------|---------|
+| `pending-ask.mjs` | Removes the saved pending `AskUserQuestion` of the session | 3s |
+
+Only with `OMC_RECOVER=1`: the question the session had open is kept on disk for a later resume (see `docs/RECOVER.md`). The hook writes no context.
+
 ## Core Hooks
 
 ### Core Hook Details
@@ -649,7 +659,7 @@ Enforces continuation when an execution mode is active. This is the hook that ke
 
 #### accounts-notice (`accounts-notice.mjs`)
 
-Runs on `Stop`, `UserPromptSubmit` and `StopFailure`. Only in an account session (`OMC_ACCOUNTS_STATE_DIR` set; otherwise no output): shows each account change of the session once as a `systemMessage`, restarts a stopped account gateway on `UserPromptSubmit`, and on `StopFailure` records the error in `accounts/failures.jsonl` and returns a `terminalSequence` (the only output that event shows); the row's `worker_id` is `OMC_ACCOUNTS_WORKER_ID`, which a Claude worker of the account pool gets for each start. A `rate_limit` in a session without the gateway (no `OMC_ACCOUNT_POOL`) also writes `accounts/notices/<session>.json` (the account that hit the limit, the next free account and the `--resume-on` command) and puts that command in the terminal's window title; `Stop` removes the notice. `failures.jsonl` rotates at 1 MB, keeping its newest half; `omc provider-accounts status` lists the last three failures of each account. A cursor write removes the cursors of sessions untouched for 30 days; a session without a cursor shows only the changes of those 30 days. See `docs/PROVIDER-WORKERS.md`.
+Runs on `Stop`, `UserPromptSubmit` and `StopFailure`. Only in an account session (`OMC_ACCOUNTS_STATE_DIR` set; otherwise no output): shows each account change of the session once as a `systemMessage`, restarts a stopped account gateway on `UserPromptSubmit`, and on `StopFailure` records the error in `accounts/failures.jsonl` and returns a `terminalSequence` (the only output that event shows); the row's `worker_id` is `OMC_ACCOUNTS_WORKER_ID`, which a Claude worker of the account pool gets for each start. A `rate_limit` in a session without the gateway (no `OMC_ACCOUNT_POOL`; a Claude pool worker, which carries `OMC_ACCOUNTS_WORKER_ID`, gets no notice) also writes `accounts/notices/<session>.json`, benches that account for 5 minutes (reason `rate_limit`, unless it is benched already), and removes the notices older than an hour (the account that hit the limit, the next free account and the `--resume-on` command) and puts that command in the terminal's window title; `Stop` removes the notice. `failures.jsonl` rotates at 1 MB, keeping its newest half; `omc provider-accounts status` lists the last three failures of each account. A cursor write removes the cursors of sessions untouched for 30 days; a session without a cursor shows only the changes of those 30 days. See `docs/PROVIDER-WORKERS.md`.
 
 #### budget-guard (`budget-guard.mjs`)
 
@@ -1264,7 +1274,7 @@ The log is `consents.jsonl` in the Claude config directory (`CLAUDE_CONFIG_DIR`)
 |----------|---------|-------------|
 | `OMC_STANDING_CONSENTS` | (unset) | Only `1` enables consent use and the log protection. Any other value leaves them off. |
 
-The `PermissionRequest` matcher in `hooks/hooks.json` covers `Bash|Edit|Write|MultiEdit|NotebookEdit|WebFetch`.
+The `PermissionRequest` matcher in `hooks/hooks.json` covers `Bash|Read|Grep|Glob|Edit|Write|MultiEdit|NotebookEdit|WebFetch`.
 
 Plugin only: the standalone hook template (`templates/hooks/pre-tool-use.mjs`) has no consent check and no `PermissionRequest` hook, so without the plugin `OMC_STANDING_CONSENTS=1` does nothing.
 
@@ -1363,6 +1373,10 @@ Manages permanent project-level memory.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OMC_PROJECT_MEMORY_FRAME` | (unset, off) | `1` or `true` adds the `[REFERENCE ONLY]` frame to the memory summary. Unset or any other value leaves the summary unchanged. |
+| `OMC_START_STABLE_FIRST` | (unset) | `1` or `true` prints the start-context sections whose hash held for the last five runs before the others. It orders the sections the budget already selected, so the set of sections is the same either way. |
+| `OMC_START_FINGERPRINT` | (unset, off) | `1` or `true` turns on the recording described below. Unset, the file is not written, so `omc doctor cache` has no sections to report and `OMC_START_STABLE_FIRST` has no history to read. |
+
+Every SessionStart run that prints context appends one line to `<state>/state/start-fingerprints.jsonl` (only when `OMC_START_FINGERPRINT` is `1` or `true`): for each section, its marker, its byte count, its sha256 and its position. The marker is the first line when it is a bracketed heading or an opening tag with its attributes (a bare tag such as `<session-restore>` takes the heading on the next non-empty line), at most 80 characters of it, and `(unlabelled)` otherwise. A heading is written as it is, so it must not carry a secret; no section body is written, and the last 50 runs are kept. `omc doctor cache [--json] [--runs n] [--sessions n]` reads the file and reports which sections change between runs, and the share of the first turn of recent sessions that is read from the prompt cache.
 
 Two types of data are stored in project-memory:
 
@@ -1532,6 +1546,7 @@ Set `OMC_READ_SKELETON` to `1` to have a full `Read` of a large source file (ove
 A PostToolUse hook on Bash and Grep results. For each search hit it adds the function, method or class that holds the line as extra context. The tool output itself is not changed. A grep line without a line number adds nothing.
 
 - Switch: `OMC_GREP_CONTEXT=1` turns the hook on. Default off: without it the annotation script is not started, but the hook dispatcher (`run.cjs`) still starts a `node` process on every Bash and Grep call.
+- Plugin only: the hook is registered in the plugin's `hooks/hooks.json`. A standalone install (`templates/hooks`) does not register it and does not copy its helper, so `OMC_GREP_CONTEXT=1` changes nothing there.
 - `OMC_GREP_GRAPH=1` adds the callers and callees of those symbols from the CodeGraph index, under the context switch. Default off. The graph is dropped for a file newer than the `.codegraph` index, and when the index or the `codegraph` CLI is missing.
 - Repeat rule: the same search within 10 minutes of an annotated one adds nothing, so a model that repeats it gets the raw result.
 - Requirements: the built `dist/` (`npm run build`) and `@ast-grep/napi`, either in the plugin's own `node_modules` or in a global npm root (`npm install -g @ast-grep/napi@0.31`). Before it loads the package, the hook puts the global root that holds it on `NODE_PATH`, as the MCP server does: the Node install prefix is read first, then the root that held the package last time (kept in the hook's state directory and checked before each use), and `npm root -g` runs only when neither holds it, with at most 1 s. Without the package the hook adds nothing, and it asks npm again only after 10 minutes. The hook takes the first directory that holds the package: when that copy fails to load, the hook does not try npm's root, so a stale copy in the Node prefix hides a working install there.

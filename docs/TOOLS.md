@@ -42,6 +42,8 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Remote Tasks](#remote-tasks) — Runs a task on another OMC host through ssh (opt-in with `OMC_ENABLE_TOOLS=remote`)
 - [Info](#info) — Harness state report `omc_info` (opt-in with `OMC_ENABLE_TOOLS=info`)
 - [Custom Tools](#custom-tools) — Tools from user files in the custom tool directories (opt-in with `OMC_ENABLE_TOOLS=custom`, standalone server only)
+- [Test Report](#test-report) — Vitest JSON report snapshots and bounded queries (opt-in with `OMC_ENABLE_TOOLS=testreport`)
+- [Web Search](#web-search) — Web search through a configured provider (opt-in with `OMC_ENABLE_TOOLS=web`)
 - [Secrets](#secrets-opt-in-group-secrets) — Stored secrets kept out of the conversation (opt-in with `OMC_ENABLE_TOOLS=secrets`)
 - [Disabling Tool Groups](#disabling-tool-groups) — Hide tool groups with `OMC_DISABLE_TOOLS`
 - [X](#x) — Reads an X page through the hosted x_search tool of xAI (opt-in with `OMC_ENABLE_TOOLS=x`)
@@ -1905,6 +1907,73 @@ A run is `claude -p --output-format stream-json --verbose --permission-mode <mod
 
 ---
 
+## Test Report
+
+Imports a Vitest JSON report of the project and answers questions about it in bounded pages. Registered only when `OMC_ENABLE_TOOLS` names `testreport`. An import is stored as an immutable snapshot in `test-reports` under the OMC state root: the `.omc/` of the project, or `$OMC_STATE_DIR/<project>` when `OMC_STATE_DIR` is set. Queries read that snapshot, not the source file, so a later change to the report leaves the snapshot as it was.
+
+### Tools
+
+#### `test_report_import`
+
+Imports a report file of the project (`relativePath`, for example `reports/vitest.json`) and returns its `reportId`, a summary and the first failures. Importing the same bytes again returns the same `reportId`. Refused with an error code: a path outside the project or a symlink that points outside it (`PATH_OUTSIDE_WORKSPACE`), a file that is not a regular file (`INVALID_REPORT`), a file over 10 MiB or a report over 2000 files or 20000 assertions (`REPORT_TOO_LARGE`).
+
+Create the report with the Vitest JSON reporter:
+
+```bash
+npx vitest run --reporter=default --reporter=json --outputFile.json=reports/vitest.json
+```
+
+#### `test_report_query`
+
+Queries an imported report by its `reportId`. `query.kind` is one of:
+
+- `summary` — totals, the report's success flag and consistency warnings.
+- `list` — one page of `failures`, `assertions` or `file-errors` (`collection`), filtered by `text` (literal, searched in path, name and diagnostics) or `status`; `offset` and `limit` page it, and `limit` is at most 50 (default 25). `nextOffset` is `null` on the last page.
+- `detail` — the `path`, `title` or `diagnostics` (`field`) of one item (`itemId`, for example `f0:a1`), in fragments of up to 8000 characters; follow `nextOffset` until it is `null`.
+
+A result is at most 8000 bytes and has terminal escape sequences removed. Process exit status and run completeness are not part of a report, so every summary states them as unknown.
+
+```
+test_report_query(reportId="r1_…", query={kind: "list", collection: "failures", text: "timeout"})
+```
+
+---
+## Web Search
+
+Web search through one configured provider. The `web` group is opt-in: its tool is registered only when `OMC_ENABLE_TOOLS` names `web`.
+
+### Tools
+
+#### `web_search`
+
+Searches the web and returns a meta line, then one JSON line per row: `kind` (`results`, `answer` or `error`), `title`, `url`, `snippet` and `published` (a `YYYY-MM-DD` day). A row whose URL is not http or https is dropped. The results are untrusted web text: they are framed as untrusted data, and the whole reply stays within 12,000 bytes. The longest texts are cut first. Only when the URLs alone do not fit in 12,000 bytes are the last rows left out, and `truncated` is `true`.
+
+Parameters: `query` (required), `count` (1 to 20, default 10).
+
+### Providers
+
+`OMC_WEB_SEARCH_PROVIDER` names one provider, and only that one is tried. Without it, every provider whose key is set is tried in the priority order below, and the first answer wins. When all of them fail, the error of the first one is returned.
+
+| Provider | Priority | Environment |
+|----------|----------|-------------|
+| `brave` | 10 | `BRAVE_API_KEY` |
+| `perplexity` | 50 | `PERPLEXITY_API_KEY`, or `OPENROUTER_API_KEY` (an answer with citations) |
+| `exa` | 65 | `EXA_API_KEY` |
+| `tavily` | 70 | `TAVILY_API_KEY` |
+| `searxng` | 200 | `SEARXNG_BASE_URL` |
+
+### Environment Variables
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_WEB_SEARCH_PROVIDER` | (unset) | One provider to use: `brave`, `perplexity`, `exa`, `tavily` or `searxng`. Only that provider is tried. |
+| `OMC_WEB_SEARCH_CACHE_MINUTES` | `15` | How long a successful search is kept, in whole minutes. `0` turns the cache off. |
+| `OMC_WEB_SEARCH_ALLOW_PRIVATE` | (unset) | `1` lets `SEARXNG_BASE_URL` point to a loopback or private address. |
+
+A provider key is read from the environment only. A key value never appears in a reply: the error text replaces it with `[redacted]`.
+
+---
+
 ## Info
 
 `omc_info` reports the harness state in one text: the OMC version and host, the state paths, the `OMC_*`, `ANTHROPIC_*` and `CLAUDE_*` variables that are set (a variable whose name contains `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `WEBHOOK` or `DSN` is shown as `<set>`, and a URL value has its query string masked; a URL value with an @ in it shows only its scheme), the tool groups (`on`, `off` or `disabled`), the built-in tool surface, the custom tools, the permission mode of the session, the active modes, the hook conflicts and the LSP servers.
@@ -2050,6 +2119,8 @@ The standalone server sends one instructions line, `Opt-in tool groups on: sqlit
 | `jq` | `jq_query` |
 | `custom` | the tools of the [custom tool directories](#custom-tools) (standalone server only) |
 | `document` | `document_read` |
+| `testreport` | `test_report_import`, `test_report_query` |
+| `web` | `web_search` |
 | `tts` | `tts` |
 | `code` | `code_search`, `code_enclosing`, `code_callers`, `code_callees`, `code_impact`, `code_tests_for`, `code_test_gate`, `code_history`, `code_diagram` |
 | `review` | `report_findings` |
@@ -2182,6 +2253,8 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `acp` | `acp_run` |
 | `binary` | all `binary_*` tools |
 | `meetings` | `meetings` |
+| `testreport` | `test_report_import`, `test_report_query` (opt-in group) |
+| `web` | `web_search` (opt-in group) |
 | `tts` | `tts` (opt-in group) |
 | `media` | `media_frame` (registered only with `OMC_MEDIA_UNDERSTANDING=1`) |
 | `review` | `report_findings` |

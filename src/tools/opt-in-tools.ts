@@ -47,6 +47,8 @@ import { secretTools } from './secret-tools.js';
 import { researchCompleteTool, researchExecTool, researchStartTool } from './research-notebook-tools.js';
 import { imageTools } from './image/tool.js';
 import { ttsTools } from './tts/tool.js';
+import { testReportTools } from './test-report-tools.js';
+import { buildWebSearchTools } from './web-search-tools.js';
 import { omcInfoTool } from './info-tools.js';
 import { mediaToolsFor } from './media/tool.js';
 import { meetingsTools } from './meetings-tool.js';
@@ -59,7 +61,7 @@ export type OptInEnv = Record<string, string | undefined>;
  * Each group step adds one row, for example:
  *   ...(groupOn(TOOL_CATEGORIES.SQLITE, env) ? tagCategory(sqliteTools, TOOL_CATEGORIES.SQLITE) : []),
  */
-export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
+export function buildOptInTools(env: NodeJS.ProcessEnv = process.env): ToolDef[] {
   return [
     ...(isToolGroupEnabled(TOOL_CATEGORIES.PATH, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory([ocPathTool] as unknown as ToolDef[], TOOL_CATEGORIES.PATH)
@@ -169,6 +171,11 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
     ...(groupOn(TOOL_CATEGORIES.MEETINGS, env)
       ? tagCategory(meetingsTools as unknown as ToolDef[], TOOL_CATEGORIES.MEETINGS)
       : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.TEST_REPORT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(testReportTools, TOOL_CATEGORIES.TEST_REPORT)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.WEB, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(buildWebSearchTools(env), TOOL_CATEGORIES.WEB) : []),
   ];
 }
 

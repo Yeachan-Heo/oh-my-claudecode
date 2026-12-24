@@ -34,6 +34,7 @@ import { readAgentList } from '../../lib/task-list-read.js';
 import { isTaskIncomplete, readTaskFiles } from '../todo-continuation/index.js';
 import { dispatchNotificationInBackground } from '../background-notifications.js';
 import { getNotificationConfig, isCompactionEventSwitchedOn } from '../../notifications/config.js';
+import { offRecordMarkedSync } from '../../../scripts/lib/off-record-gate.mjs';
 
 // ============================================================================
 // Types
@@ -734,9 +735,10 @@ async function doProcessPreCompact(
   }
 
   // Notify the start of the compaction. Off by default: the switch is checked here, so with it off no
-  // child is spawned. The child keeps this hook's output empty.
+  // child is spawned. The child keeps this hook's output empty. An off-record session sends nothing.
   if (
     process.env.OMC_NOTIFY !== "0" &&
+    !offRecordMarkedSync(input.session_id) &&
     isCompactionEventSwitchedOn(getNotificationConfig(), "compact-start")
   ) {
     dispatchNotificationInBackground("compact-start", {

@@ -2,14 +2,20 @@
 'use strict';
 // Model discovery for OpenAI-compatible endpoints. `discover` lists the model ids that a profile's base URL serves
 // (GET {baseUrl}/models); `detect` looks for a local engine on its default address. A keyless profile (apiKey none) sends
-// no credential. Each address gets 3 seconds. Errors go to stderr and never contain the key.
+// no credential. Each address gets 3 seconds. Errors go to stderr and never contain the key. A profile with a kiro model
+// lists the Kiro roster (ListAvailableModels, paged by nextToken) and caches it per key and region in the state directory;
+// the cache file is named by a hash of the key and region, and the key is never written.
 // Exit codes: 0 done, 1 no usable answer, 2 bad configuration or arguments.
 //
 //   provider-models.cjs discover --profile <name> [--file <profiles file>] [--json]
 //   provider-models.cjs detect [--json]
 
-const { isKeyless, loadProfile, ProfileError } = require('./lib/profile.cjs');
+const { createHash } = require('node:crypto');
+const { mkdirSync, readFileSync, renameSync, writeFileSync } = require('node:fs');
+const { join } = require('node:path');
+const { isKeyless, loadProfile, ProfileError, stateDirOf } = require('./lib/profile.cjs');
 const { readKey } = require('./lib/settings.cjs');
+const kiro = require('./lib/kiro-wire.cjs');
 
 const { mask } = require('./lib/redact.cjs');
 const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
@@ -17,10 +23,14 @@ const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
 hardenWindowsExeSearch();
 
 const PROBE_TIMEOUT_MS = 3000;
+const KIRO_TIMEOUT_MS = 10000;
+const KIRO_RUNTIME = /^https:\/\/runtime\.([a-z]{2}(?:-[a-z0-9]+)+-\d+)\.kiro\.dev\/?$/;
 // The answer of GET /models is read up to this size; a larger one is refused (an engine on a probed port cannot exhaust the memory).
 const MODELS_BODY_LIMIT_BYTES = 4 * 1024 * 1024;
 // C0 and C1 controls and DEL: an id with one of them would change the terminal (or the clipboard) when printed, so such an id is dropped.
 const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/;
+// A model id that a fetched or cached list may carry: a non-empty string without controls.
+const validModelId = (id) => typeof id === 'string' && id !== '' && !CONTROL_CHARS.test(id);
 
 // Engines on their default addresses. Ollama takes its address from OLLAMA_HOST, as Ollama itself does.
 function defaultEngines(env = process.env) {
@@ -96,12 +106,90 @@ async function listModels(baseUrl, headers) {
     throw new Error(`${shown} answered something other than JSON`);
   }
   if (!body || !Array.isArray(body.data)) throw new Error(`${shown} has no data list of models`);
-  return body.data.map((entry) => entry && entry.id).filter((id) => typeof id === 'string' && id !== '' && !CONTROL_CHARS.test(id));
+  return body.data.map((entry) => entry && entry.id).filter(validModelId);
+}
+
+const usesKiro = (profile) => Object.values(profile.models).some((entry) => entry && entry.wireApi === 'kiro');
+
+// One ListAvailableModels page. The management host of the region answers; the key goes only in the Authorization header.
+async function kiroListPage(region, key, body) {
+  const url = `https://management.${region}.kiro.dev/`;
+  let response;
+  try {
+    response = await fetch(url, {
+      method: 'POST',
+      headers: kiro.serviceHeaders('ListAvailableModels', key),
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(KIRO_TIMEOUT_MS),
+    });
+  } catch (error) {
+    throw new Error(`cannot reach ${url}: ${error?.cause?.code ?? error?.name ?? 'error'}`);
+  }
+  if (!response.ok) throw new Error(`Kiro ListAvailableModels answered ${response.status}`);
+  try {
+    return await response.json();
+  } catch {
+    throw new Error('Kiro ListAvailableModels answered something other than JSON');
+  }
+}
+
+// A cached roster is used for a day; a missing, damaged or empty file is fetched again.
+const KIRO_ROSTER_TTL_MS = 24 * 60 * 60 * 1000;
+const KIRO_ROSTER_MAX_PAGES = 50;
+
+// A cache with an id that is not a valid model id (tampered or written by another version) is not used: it is fetched again.
+function cachedKiroRoster(file) {
+  try {
+    const doc = JSON.parse(readFileSync(file, 'utf8'));
+    const age = Date.now() - Date.parse(doc.fetchedAt);
+    if (Array.isArray(doc.models) && doc.models.length > 0 && doc.models.every(validModelId) && age >= 0 && age < KIRO_ROSTER_TTL_MS) return doc.models;
+  } catch {
+    // Not a readable roster: the caller fetches it again.
+  }
+  return null;
+}
+
+// The Kiro roster of a key in the profile's region: model ids from every page, cached per key and region.
+async function discoverKiro(profile, env, key) {
+  const match = KIRO_RUNTIME.exec(profile.baseUrl);
+  if (!match) throw new ProfileError('config', 'a kiro profile needs a baseUrl of the form https://runtime.<region>.kiro.dev/');
+  const region = match[1];
+  const scope = createHash('sha256').update(`${key}\u0000${region}`).digest('hex').slice(0, 32);
+  const dir = join(stateDirOf(profile, env), 'kiro-models');
+  const file = join(dir, `${scope}.json`);
+  const cached = cachedKiroRoster(file);
+  if (cached) return cached;
+  const ids = [];
+  const seen = new Set();
+  let nextToken;
+  let pages = 0;
+  do {
+    pages += 1;
+    if (pages > KIRO_ROSTER_MAX_PAGES) throw new Error(`Kiro ListAvailableModels paged more than ${KIRO_ROSTER_MAX_PAGES} times`);
+    const page = await kiroListPage(region, key, { origin: kiro.KIRO_ORIGIN, ...(nextToken ? { nextToken } : {}) });
+    for (const raw of Array.isArray(page.models) ? page.models : []) {
+      if (raw && validModelId(raw.modelId) && !ids.includes(raw.modelId)) ids.push(raw.modelId);
+    }
+    nextToken = typeof page.nextToken === 'string' && page.nextToken !== '' && !seen.has(page.nextToken) ? page.nextToken : undefined;
+    if (nextToken) seen.add(nextToken);
+  } while (nextToken);
+  if (ids.length === 0) throw new Error('Kiro ListAvailableModels answered no models');
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  // Written under a temporary name and renamed, so a killed write never leaves a truncated roster.
+  const tmp = `${file}.tmp`;
+  writeFileSync(tmp, `${JSON.stringify({ fetchedAt: new Date().toISOString(), models: ids })}\n`, { mode: 0o600 });
+  renameSync(tmp, file);
+  return ids;
 }
 
 // Model ids of a profile. A keyed profile sends its key through the key helper; a keyless one sends nothing.
 async function discover(env, { name, file }) {
   const profile = loadProfile(env, { name, file }).profile;
+  if (usesKiro(profile)) {
+    const read = readKey(profile, env);
+    if (read.error) throw new Error(read.error);
+    return discoverKiro(profile, env, read.key);
+  }
   const headers = {};
   if (!isKeyless(profile)) {
     const read = readKey(profile, env);

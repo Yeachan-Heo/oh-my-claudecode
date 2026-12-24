@@ -217,6 +217,7 @@
       "createOmcOrchestratorHook",
       "createOmcSession",
       "createOmcSessionAsync",
+      "createOmcToolsServer",
       "createPrd",
       "createPreemptiveCompactionHook",
       "createRalphLoopHook",

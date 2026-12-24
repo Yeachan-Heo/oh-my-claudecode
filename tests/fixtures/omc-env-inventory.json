@@ -2,6 +2,18 @@
   "about": "OMC_* environment variables read by production code under src/ (literal process.env reads including through local aliases, defaulted bindings, typed environment parameters, local readers, constants and iterated literal lists). class: public when README.md or docs/ mention the name, internal otherwise. Review the class per name; the test tests/lint/omc-env-inventory.test.ts fails on any read missing from this list and on any listed name that is no longer read.",
   "variables": [
     {
+      "name": "OMC_A2A",
+      "class": "public"
+    },
+    {
+      "name": "OMC_A2A_REQUIRE_CARD_SIGNATURE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_A2A_TRUSTED_SIGNERS",
+      "class": "public"
+    },
+    {
       "name": "OMC_ACCOUNTS_GUARD",
       "class": "public"
     },
@@ -19,6 +31,10 @@
     },
     {
       "name": "OMC_ACP",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ACP_AGENT",
       "class": "public"
     },
     {
@@ -155,6 +171,14 @@
     },
     {
       "name": "OMC_CHANNEL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_CHANNEL_ALLOWED_SENDERS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_CHANNEL_SOURCES",
       "class": "public"
     },
     {
@@ -954,6 +978,26 @@
       "class": "internal"
     },
     {
+      "name": "OMC_OBSERVER",
+      "class": "public"
+    },
+    {
+      "name": "OMC_OBSERVER_MAX_AGE_MS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_OBSERVER_MAX_MSGS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_OBSERVER_QUIET_MS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_OBSERVER_SLACK_TOKEN",
+      "class": "public"
+    },
+    {
       "name": "OMC_OPENCLAW",
       "class": "public"
     },
@@ -1130,6 +1174,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_RECOVER",
+      "class": "public"
+    },
+    {
       "name": "OMC_RECOVERY_GATE_SPEC",
       "class": "internal"
     },
@@ -1168,6 +1216,10 @@
     {
       "name": "OMC_RECOVERY_OWNER_RECOVERY_ID",
       "class": "internal"
+    },
+    {
+      "name": "OMC_RECOVER_BOOT_TIME",
+      "class": "public"
     },
     {
       "name": "OMC_REDACT_KEY_SHAPES",
@@ -1299,6 +1351,10 @@
     },
     {
       "name": "OMC_SEMANTIC_PROVIDER",
+      "class": "public"
+    },
+    {
+      "name": "OMC_SERVE_TOKEN",
       "class": "public"
     },
     {
@@ -1868,6 +1924,18 @@
     {
       "name": "OMC_WEBHOOK",
       "class": "internal"
+    },
+    {
+      "name": "OMC_WEB_SEARCH_ALLOW_PRIVATE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WEB_SEARCH_CACHE_MINUTES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WEB_SEARCH_PROVIDER",
+      "class": "public"
     },
     {
       "name": "OMC_WHATS_NEW_NOTICE",

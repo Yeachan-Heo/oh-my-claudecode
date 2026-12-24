@@ -8,6 +8,12 @@ const require = createRequire(import.meta.url);
 const { executorEnv } = require('../../../scripts/provider/lib/env.cjs');
 
 describe.skipIf(process.platform === 'win32')('executor environment allow-list', () => {
+  it('(kiro) the Kiro switch reaches the worker and the session environment', () => {
+    for (const options of [{}, { session: true }]) {
+      expect(executorEnv({ OMC_KIRO: '1' }, options).OMC_KIRO, JSON.stringify(options)).toBe('1');
+    }
+  });
+
   it('(a) passes the worker variables added for the worker with their values unchanged (worker mode)', () => {
     for (const [name, value] of [['OMC_WORKER_LAUNCH_ATTEMPT_ID', 'abc-123'], ['OMC_STATE_DIR', '/fixture/state']]) {
       const result = executorEnv({ [name]: value }, {});

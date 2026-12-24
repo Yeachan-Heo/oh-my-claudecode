@@ -8,7 +8,7 @@
 const { createHash, randomBytes } = require('node:crypto');
 const textShim = require('./tool-shim.cjs');
 
-const WIRE_APIS = Object.freeze(['anthropic', 'chat-completions', 'responses']);
+const WIRE_APIS = Object.freeze(['anthropic', 'chat-completions', 'responses', 'kiro']);
 const TIERS = Object.freeze(['opus', 'sonnet', 'haiku']);
 const PATHS = Object.freeze({ 'chat-completions': '/chat/completions', responses: '/responses' });
 const CHAT_STOP = Object.freeze({ stop: 'end_turn', length: 'max_tokens', tool_calls: 'tool_use', function_call: 'tool_use' });
@@ -16,10 +16,8 @@ const ERROR_TYPES = Object.freeze({
   400: 'invalid_request_error', 401: 'authentication_error', 403: 'permission_error', 404: 'not_found_error',
   413: 'request_too_large', 429: 'rate_limit_error',
 });
-const OVERFLOW = /context_length_exceeded|maximum context length/i;
-const PROMPT_TOO_LONG = 'capability_rejected: prompt_too_long.';
-// Content blocks the translation carries, and the ones it drops on purpose. Any other block becomes a text notice (noticeBlock).
-const TRANSLATED_BLOCKS = new Set(['text', 'image', 'tool_use', 'tool_result']);
+const OVERFLOW = /context_length_exceeded|maximum context length|input is too long/i;
+// Content blocks the translation leaves out on purpose, without a text notice (see knownBlocks).
 const DROPPED_BLOCKS = new Set(['thinking', 'redacted_thinking']);
 const TOOL_ID_LIMIT = 10000;
 const MAX_ERROR_TEXT = 2000;
@@ -106,12 +104,10 @@ class ToolIds {
   }
 }
 
-// Anthropic content as a list of blocks (a plain string is one text block). A block the translation cannot carry stays
-// in the history of every later turn, so it becomes a text notice in its place: the turn goes on, and the model sees
-// that something was left out.
+// Anthropic content as a list of blocks (a plain string is one text block).
 function blocksOf(content) {
-  const blocks = typeof content === 'string' ? [{ type: 'text', text: content }] : Array.isArray(content) ? content.filter(isObject) : [];
-  return blocks.map((block) => (TRANSLATED_BLOCKS.has(block.type) || DROPPED_BLOCKS.has(block.type) ? block : noticeBlock(block)));
+  if (typeof content === 'string') return [{ type: 'text', text: content }];
+  return Array.isArray(content) ? content.filter(isObject) : [];
 }
 
 // The text that stands in for a block the translation cannot carry. Brackets and line breaks keep it apart from the text
@@ -930,9 +926,14 @@ module.exports = {
   toolShimFor,
   offersCalls,
   usesTranslation,
+  providerModel,
+  blocksOf,
+  knownBlocks,
+  functionToolsOf,
   prepareRequest,
   toAnthropicResponse,
   createStreamTranslator,
   classifyUpstreamError,
+  AnthropicEvents,
   SseParser,
 };

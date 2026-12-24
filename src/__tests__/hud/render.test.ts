@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { collectAttention } from '../../features/attention/index.js';
 import { resolveSessionStatePaths } from '../../lib/worktree-paths.js';
-import { limitOutputLines } from '../../hud/render.js';
+import { alignHudOutput, limitOutputLines } from '../../hud/render.js';
 import { render } from '../../hud/render.js';
 import { DEFAULT_ELEMENT_ORDER, DEFAULT_HUD_CONFIG, PRESET_CONFIGS, type HudRenderContext, type HudConfig } from '../../hud/types.js';
 import { renderJev } from '../../hud/elements/jev.js';
@@ -641,6 +641,32 @@ describe('layout element ordering', () => {
       accountPool: { accountId: 'b', mode: 'soft', benched: null, lastChange: null, notice: null, gatewayDown: true },
     }, createLayoutConfig()));
     expect(inSession).toContain('pool: b · pinned (soft) · account gateway down');
+  });
+
+  it('safeMode false: the resume command keeps its plain spaces and the other lines get non-breaking ones', async () => {
+    const command = "OMC_PROVIDER_PROFILE='acme' '/usr/bin/node' '/opt/omc/scripts/provider/provider-accounts-launch.cjs' --resume-on b --session s2";
+    const context: HudRenderContext = {
+      ...createMockContext(),
+      accountPool: { accountId: 'a', mode: 'auto', benched: null, lastChange: null, gatewayDown: false, notice: { session: 's2', account: 'a', next: 'b', command, file: '/state/accounts/notices/s2.json' } },
+    };
+    const output = await render(context, createLayoutConfig());
+    expect(output.endsWith(`\n${command}`)).toBe(true);
+    const aligned = alignHudOutput(output, command);
+    expect(aligned.endsWith(`\n${command}`)).toBe(true);
+    expect(aligned.slice(0, -command.length)).toContain('pool:\u00A0a');
+    expect(alignHudOutput(`x y\n${command}`, command)).toBe(`x\u00A0y\n${command}`);
+    expect(alignHudOutput('x y', null)).toBe('x\u00A0y');
+  });
+
+  it('prints a resume command longer than maxWidth whole, as the last line of render()', async () => {
+    const command = "OMC_PROVIDER_PROFILE='acme' '/home/user/.local/share/omc/scripts/provider/provider-accounts-launch.cjs' --resume-on spare-account-2 --session 0123abcd-4567-89ef-0123-456789abcdef";
+    expect(command.length).toBeGreaterThan(100);
+    const context: HudRenderContext = {
+      ...createMockContext(),
+      accountPool: { accountId: 'a', mode: 'auto', benched: null, lastChange: null, gatewayDown: false, notice: { session: 's2', account: 'a', next: 'b', command, file: '/state/accounts/notices/s2.json' } },
+    };
+    const output = await render(context, { ...createLayoutConfig(), maxWidth: 100 });
+    expect(output.split('\n').at(-1)).toBe(command);
   });
 
   it('leaves the login account label out of an account session, also when the pool line is off', async () => {
