@@ -855,33 +855,6 @@ omc session import --discover codex|claude
 - A conversation longer than 5000 messages keeps its last 5000 messages.
 - Secrets are masked as `***`. The masking is the wide profile of the compaction masking (`maskSecrets`), so an identifier of 32 or more letters and digits in the conversation text (a UUID, a 32-character hash) is masked too. The session id in the provenance and the document name is kept as the source wrote it.
 
-### `omc aside`
-
-```bash
-omc aside [exec] <prompt>
-omc aside account|mcp|repl [args]
-```
-
-- A thin wrapper around the external Aside CLI, which must already be installed (`~/.local/bin/aside`, the macOS app path, or `PATH`). OMC does not download or install it.
-- `exec` (and a bare prompt) stops after 570 seconds: SIGTERM, then SIGKILL after 5 seconds, exit code 124.
-- `disableExternalLLM` refuses `exec`, prompts, `repl` and `mcp`.
-- `account`, `mcp`, `repl` and `help` are subcommands only when the words after them are flags or none. Other words make the whole argv a prompt (`omc aside help me refactor` is a prompt). For an argv that starts with one of those words, use `omc aside exec <args>`.
-
-### `omc capture-terminal`
-
-```bash
-omc capture-terminal --pane %3 --out evidence/run-1
-omc capture-terminal --from-file run.ans --cols 100 --rows 30 --out evidence/run-2
-```
-
-- Saves a terminal pane as review evidence: `terminal.txt` (plain text), `terminal-ansi.txt` (ANSI SGR kept), `terminal.html` (styles rendered for a browser), and `metadata.json` (`cols`, `rows`, `capturedAt`, `command`, `source`, `ansi`)
-- When masking changes the captured text, `terminal-ansi.txt` and `terminal.html` are written without colour and `ansi` is `false`, even for colour that is not part of a secret. The plain text file is the evidence in that case.
-- Masking runs per line. Only the line breaks tmux made are joined (`-J`); text the application wrapped itself (a line break and indentation the program writes, as a TUI does) is not joined, so a secret the program breaks across lines can leave its tail visible in all four files.
-- `--pane` takes a tmux pane (`%N`), a cmux surface, or a herdr pane (`wN:pM`); tmux gives true ANSI, cmux and herdr give plain text and `ansi: false`
-- `--from-file` reads ANSI text saved earlier; `--cols` and `--rows` record its size (default 80x24) and apply only to `--from-file`
-- Secrets in the captured text are masked by the same rules as the compaction masking (`maskSecrets`) in every file; `--no-mask` writes the text as captured
-- Exit codes: 0 written, 1 capture or write failed, 2 usage error (give exactly one of `--pane` or `--from-file`)
-
 ### `omc memory directives`
 
 ```bash
@@ -914,20 +887,6 @@ omc memory reset
 - `forget --session <id>` deletes the wiki pages whose `sources` are only that session; `--dry-run` lists them. Each deletion is recorded in `log.md`. The scan, the deletions and the `index.md` refresh run under one wiki lock, and a page that gained a source from another session is kept. After a deletion the index file is removed as well, because it keeps the text of the deleted pages; the next `index` or `search` rebuilds it. Notes and directives have no session id and are not affected. A page that a later `wiki_ingest` merged into without `sources` keeps the list it had, so it is deleted with the session that created it
 - `diagnose` says whether `better-sqlite3` and FTS5 load, and the vector state; it never prints an embedding key
 - `reset` deletes the index file, its journal and the temporary copies a rebuild leaves behind; wiki pages and notes are kept
-
-### `omc session import`
-
-```bash
-omc session import <file> [--provider codex|claude|claude-ai] [--conversation <id>] [--next-session]
-omc session import --discover codex|claude
-```
-
-- Turns a Codex rollout, a Claude Code transcript or a claude.ai export into a redacted, bounded context document and prints `Document: <path>`. Read the document in ranges.
-- `--discover` lists the sessions of the current directory. Codex sessions match by session cwd. Claude transcripts come from this directory's own project directory only, not from the main repository or the worktree parent.
-- `--next-session` queues the document. The next fresh session start (a startup: resume, clear and compact do not show it; not a subagent, a team worker or a headless `claude -p` run) adds one line that points to it. The queue entry expires after 24 hours and is then removed without a message. With `--json` the one object carries `queued: true` instead of a line after it. Only the plugin's session-start hook reads the queue, and only in a directory with an OMC workspace; the standalone hook template installed by `omc install` does not read it. A pointer longer than 300 bytes is refused: the command exits 1 with a message, writes no queue marker, and the document is still written. The hook shows the pointer only when the document is still the file that was queued (same sha256, not a symlink).
-- A directory, or a file that cannot be read, exits 1 with a one-line message. With `--json` the message goes to stderr and stdout stays empty, as for every other import error.
-- A conversation longer than 5000 messages keeps its last 5000 messages.
-- Secrets are masked as `***`. The masking is the wide profile of the compaction masking (`maskSecrets`), so an identifier of 32 or more letters and digits in the conversation text (a UUID, a 32-character hash) is masked too. The session id in the provenance and the document name is kept as the source wrote it.
 
 ### `omc aside`
 
@@ -962,24 +921,6 @@ omc capture-terminal --run 'npm run build' --input '{WaitFor:done}' --source-lab
 - `--input` steps for `--run`, in order: `{Enter}`, `{WaitFor:text}` (polls the pane, scrollback included, until the text appears, default limit 10000 ms, `--wait-for-timeout-ms`), or literal text typed as keys; `--dwell-ms` (default 500) pauses before the capture
 - Exit codes: 0 written, 1 capture or write failed, 2 usage error (give exactly one of `--pane`, `--from-file` or `--run`)
 
-### `omc backup`
-
-Export, verify, restore, and compare a copy of the OMC state (`.omc` or the centralized state directory) and its configuration (the user and project `omc.jsonc`/`config.jsonc` files and `.omc-config.json`).
-
-```bash
-omc backup export --out ~/omc-backup.ndjson
-omc backup verify ~/omc-backup.ndjson
-omc backup restore ~/omc-backup.ndjson --destination ~/omc-restored --execute
-omc backup receipt ~/omc-restored
-omc backup compare ~/omc-backup.ndjson ~/omc-restored
-```
-
-- `export` writes a new NDJSON file with mode 0600 and refuses to overwrite one. Lock files, rollback leftovers, and atomic-write temporaries are left out; `logs/` only with `--include-logs`. Symbolic links in the state root are not followed; a configuration file that is a symbolic link is followed, and a link whose target is missing fails the export. `export` prints the state root it read and the number of state files. It fails, and writes nothing, when that root holds no state file, so a missing or mistyped state root cannot produce an archive that holds only the configuration. The state root is taken from the environment of the command, so a centralized `OMC_STATE_DIR` must be set there.
-- Masking is by key name only, unless `--include-secrets` is given: the value under a key whose name contains `webhook`, or ends in `token(s)` (except a count such as `maxTokens`), `secret(s)`, `password`, `passwd`, `passphrase`, `key` (for example `apiKey`, `AWS_SECRET_ACCESS_KEY`, `privateKey`), `apiKeys`, `credential(s)`, `authorization`, `cookie` or `connectionString`, is replaced by `[redacted]`; so is the whole `env` block of an MCP server, and every `headers` value. In a string under a key whose name ends in `uri`, `url` or `dsn`, only the password of a `scheme://user:password@host` value is replaced. A secret under any other name, inside a value (an `args` entry such as `--api-key`, a password in a URL) is not masked. The masked files are `.omc-config.json`, the user `config.jsonc` and the project `.claude/omc.jsonc`; each is written back as plain JSON, so its comments are not kept.
-- An archive holds at most 128 MiB of state: `export` refuses the state as soon as the files it reads take it over, before it reads the file that does so; it also refuses an archive whose text would be over 256 MiB, which is the size `verify`, `restore` and `compare` accept, so an archive that `export` writes can be read back. `export` writes nothing in either case, and it refuses an `--out` inside the state root. Both are limits of the single-string format, not of the state itself: back up a larger state in parts.
-- Each record carries the SHA-256 of the line before it, and the seal carries the chain hash (`archive_sha256`). `verify` checks the chain and every file hash and exits 1 on the first failure; `--expected-sha256` also pins the value.
-- `restore` is a dry run unless `--execute` is given. It writes only into an absent or empty directory, never into the active state root, and never into the live configuration. It reads every file back before writing `verified-restore.json`. `receipt` prints `verified`, `incomplete`, or `absent` and exits 0 only for `verified`.
-- `compare` prints `added`, `removed`, and `changed` paths as JSON, comparing SHA-256 digests of two archives or restored directories.
 ### `omc session timeline | turns | usage | compare | export`
 
 ```bash
