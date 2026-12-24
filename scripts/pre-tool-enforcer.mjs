@@ -4894,6 +4894,13 @@ async function main() {
       }, data);
       return;
     }
+    // Image downscale (OMC_IMAGE_DOWNSCALE=1): the Read gets a copy of a large PNG, and the note rides on the output that carries the new input.
+    const downscale = imageDownscaleOf(toolName, data.toolInput || data.tool_input || {}, directory, stateDir, data.permission_mode);
+    if (downscale) {
+      updatedToolInput = downscale.updatedInput;
+      updatedInputNote = downscale.note;
+    }
+
     // OMC_READ_GATE_HISTORY=1: a smaller file gets its observation timeline once per session as context (main agent only).
     if (!readBudget) {
       const historyContext = evaluateReadHistoryContext({
@@ -4911,17 +4918,11 @@ async function main() {
           hookSpecificOutput: {
             hookEventName: 'PreToolUse',
             additionalContext: historyContext,
+            ...(updatedToolInput ? { updatedInput: updatedToolInput } : {}),
           },
         }, data);
         return;
       }
-    }
-
-    // Image downscale (OMC_IMAGE_DOWNSCALE=1): the Read gets a copy of a large PNG, and the note rides on the output that carries the new input.
-    const downscale = imageDownscaleOf(toolName, data.toolInput || data.tool_input || {}, directory, stateDir, data.permission_mode);
-    if (downscale) {
-      updatedToolInput = downscale.updatedInput;
-      updatedInputNote = downscale.note;
     }
 
     const { warning: slopWarning, appliedAction } = generateSlopWarning(data, toolName);

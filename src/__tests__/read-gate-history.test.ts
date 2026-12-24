@@ -8,7 +8,7 @@ import { closeStore } from '../../scripts/lib/fts-store.mjs';
 // @ts-expect-error the observation capture is a standalone JavaScript module without a declaration file
 import { captureObservation } from '../../scripts/lib/observation-capture.mjs';
 // @ts-expect-error the observer is a standalone JavaScript module without a declaration file
-import { runObserver } from '../../scripts/lib/observer.mjs';
+import { IDLE_CLOSE_MS, runObserver } from '../../scripts/lib/observer.mjs';
 import {
   fileObservationRows,
   HISTORY_CONTEXT_BYTES,
@@ -18,6 +18,7 @@ import {
 } from '../../scripts/lib/read-gate-history.mjs';
 import { getMem, indexMemSources, openMemStore } from '../features/mem-search/index.js';
 import { getOmcRoot } from '../lib/worktree-paths.js';
+import { encodeProjectPath } from '../utils/encode-project-path.js';
 
 const ON = { OMC_READ_GATE_HISTORY: '1', OMC_OBSERVATIONS: '1' };
 const noOff = async () => false;
@@ -64,7 +65,10 @@ describe('read gate observation history (read-gate-history.mjs)', () => {
       { session_id: `session ${title}`, tool_name: 'Read', tool_input: { file_path: filePath } },
       { env: ON, omcRoot: root, isOff: noOff },
     );
-    await runObserver({ omcRoot: root, directory: project, env: ON, runModel: async () => answer(xml), isOff: noOff });
+    // A live session waits for a full batch; a `now` past the idle bound closes it. Observations keep the time of their events.
+    await runObserver({
+      omcRoot: root, directory: project, env: ON, now: Date.now() + IDLE_CLOSE_MS, runModel: async () => answer(xml), isOff: noOff,
+    });
   }
 
   it('returns nothing unless both switches are on', async () => {
@@ -107,6 +111,7 @@ describe('read gate observation history (read-gate-history.mjs)', () => {
 
   it('returns nothing when the file changed after its newest observation', async () => {
     await observe('old change', file, file);
+    expect(fileObservationRows({ omcRoot: root, absolutePath: file, projectRoot: project, env: ON })).toHaveLength(1);
     const later = new Date(Date.now() + 120_000);
     utimesSync(file, later, later);
     expect(fileObservationRows({ omcRoot: root, absolutePath: file, projectRoot: project, env: ON })).toBeNull();
@@ -115,6 +120,7 @@ describe('read gate observation history (read-gate-history.mjs)', () => {
   it('returns nothing without a store or for a missing file', async () => {
     expect(fileObservationRows({ omcRoot: root, absolutePath: file, env: ON })).toBeNull();
     await observe('one', file, file);
+    expect(fileObservationRows({ omcRoot: root, absolutePath: file, env: ON })).toHaveLength(1);
     expect(fileObservationRows({ omcRoot: root, absolutePath: join(project, 'nope.ts'), env: ON })).toBeNull();
   });
 
@@ -126,12 +132,22 @@ describe('read gate observation history (read-gate-history.mjs)', () => {
 
     // mem_get indexes the sources before it reads (withIndex in mem-tools.ts); the timeline ids must still read after that.
     vi.stubEnv('OMC_OBSERVATIONS', '1');
-    const store = openMemStore(project);
+    vi.stubEnv('CLAUDE_CONFIG_DIR', join(holder, 'claude'));
+    let store: ReturnType<typeof openMemStore> = null;
     try {
+      // getMem reads an observation only when the project holds a transcript of its session.
+      const transcripts = join(holder, 'claude', 'projects', encodeProjectPath(project));
+      mkdirSync(transcripts, { recursive: true });
+      for (const [name, sessionId] of [['a', 'session Choice A'], ['b', 'session Choice B']]) {
+        writeFileSync(join(transcripts, `${name}.jsonl`), `${JSON.stringify({
+          type: 'user', sessionId, timestamp: '2026-12-01T09:00:00.000Z', cwd: project, message: { role: 'user', content: 'hello' },
+        })}\n`);
+      }
+      store = openMemStore(project);
       expect(store).not.toBeNull();
       indexMemSources(store!, project);
-      expect(getMem(store!, rows![0].id)?.text).toContain('Choice B');
-      expect(getMem(store!, rows![1].id)?.text).toContain('Choice A');
+      expect(getMem(store!, project, rows![0].id)?.text).toContain('Choice B');
+      expect(getMem(store!, project, rows![1].id)?.text).toContain('Choice A');
     } finally {
       closeStore(store);
       vi.unstubAllEnvs();
