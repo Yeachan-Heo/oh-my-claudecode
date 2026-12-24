@@ -30,15 +30,12 @@ export function isTrustedWorkspace(workspace: string): boolean;
 
 export function pidAlive(pid: number): boolean;
 
-/** The start time of a process, or null when it is unknown. A reused pid has another start time. */
-export function processStart(pid: number): string | null;
-
 /** The slots of the grant that no live run holds. */
 export function freeSlots(grant: string): number;
 
 /**
  * Takes the first free slot of the grant and writes the record into it. Returns the slot path, or undefined when every
- * slot is held by a live run.
+ * slot is held by a live run. Throws RemoteError with code identity_unreadable when this process's start identity cannot be read.
  */
 export function acquireSlot(grant: string, record: Record<string, unknown>): string | undefined;
 
@@ -57,5 +54,11 @@ export interface LiveRun {
 /** The live runs of one grant, or of every grant when `grant` is undefined. */
 export function listLiveRuns(grant?: string): LiveRun[];
 
-/** Sends SIGTERM to the live runs of a grant. Returns how many were signalled. */
-export function revokeGrant(grant: string): number;
+/**
+ * Sends SIGTERM to the live runs of a grant whose identity still matches. A run whose identity cannot be read is not signalled:
+ * it is returned in `unstopped` with its pid and the reason.
+ */
+export function revokeGrant(grant: string): {
+  stopped: number;
+  unstopped: { pid: number; id: string; reason: string }[];
+};
