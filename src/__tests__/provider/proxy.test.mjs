@@ -5,13 +5,14 @@
 // listener address, profile layering and the opt-in behavior.
 import { describe, expect, it, beforeAll, afterAll, afterEach } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
-import { makeTmp, fakeKeyFile, processAlive, writeProfile, PLACEHOLDER_KEY } from './_helpers.mjs';
+import { makeTmp, fakeKeyFile, processAlive, waitProcessGone, writeProfile, PLACEHOLDER_KEY } from './_helpers.mjs';
 import { backoffDelayMs } from '../../../scripts/provider/provider-proxy.mjs';
 
 const SCRIPT = fileURLToPath(new URL('../../../scripts/provider/provider-proxy.mjs', import.meta.url));
@@ -52,14 +53,21 @@ function serverProcesses(dir) {
   return found;
 }
 
-function killServers(dir) {
-  for (const pid of serverProcesses(dir)) {
+// SIGKILL is delivered asynchronously: the process can still be listed for a moment after kill() returns. The
+// wait is bounded. Only the wait in afterAll is checked: a server that outlives it is still listed there, so the
+// check in afterAll fails on it. The wait in afterEach is not checked.
+const KILL_WAIT_MS = 5000;
+
+async function killServers(dir) {
+  const found = serverProcesses(dir);
+  for (const pid of found) {
     for (const target of [-pid, pid]) {
       try {
         process.kill(target, 'SIGKILL');
       } catch { /* gone */ }
     }
   }
+  await Promise.all(found.map((pid) => waitProcessGone(pid, KILL_WAIT_MS)));
 }
 
 describe.skipIf(process.platform === 'win32')('provider proxy', () => {
@@ -71,11 +79,11 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     tmp = makeTmp('provider-proxy-');
   });
   afterEach(async () => {
-    killServers(tmp.dir);
+    await killServers(tmp.dir);
     while (fakes.length) await fakes.pop().close();
   });
-  afterAll(() => {
-    killServers(tmp.dir);
+  afterAll(async () => {
+    await killServers(tmp.dir);
     expect(serverProcesses(tmp.dir)).toEqual([]);
     tmp.cleanup();
   });
@@ -787,6 +795,138 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     expect(viaFlag.out).toContain('limit=5');
   });
 
+  it('(32) a keyless profile (apiKey none) on a private network address: the gateway starts without a key and sends no credential upstream', async () => {
+    const dir = join(tmp.dir, 'keyless-case');
+    mkdirSync(dir, { recursive: true });
+    const fake = await makeFake();
+    const { env } = writeProfile(dir, { baseUrl: fake.url, apiKey: { none: true }, proxy: { clientToken: 'none' } });
+    const started = await run(['start', '--profile', 'acme', '--port', '0'], { env });
+    expect(started.code, started.err).toBe(0);
+    const info = JSON.parse((await run(['status', '--json', '--profile', 'acme'], { env })).out);
+    const answer = await new Promise((done) => {
+      const req = http.request({ host: '127.0.0.1', port: info.port, method: 'POST', path: '/v1/messages', headers: { authorization: 'Bearer client-credential', 'x-api-key': 'client-credential' } }, (res) => {
+        res.resume();
+        res.on('end', () => done(res.statusCode));
+      });
+      req.end('{}');
+    });
+    expect(answer).toBe(200);
+    expect(fake.requests).toHaveLength(1);
+    expect(fake.requests[0].headers.authorization).toBeUndefined();
+    expect(fake.requests[0].headers['x-api-key']).toBeUndefined();
+    expect((await run(['stop', '--profile', 'acme'], { env })).code).toBe(0);
+  });
+
+  it('start refuses an extraHeaders value Node would not put on a header, so no request is retried until the client gives up', async () => {
+    const dir = join(tmp.dir, 'extra-unsendable');
+    mkdirSync(dir, { recursive: true });
+    const fake = await makeFake();
+    const { env } = writeProfile(dir, { baseUrl: fake.url, extraHeaders: { 'x-team': '\u0142' }, proxy: { clientToken: 'none' } });
+    const started = await run(['start', '--profile', 'acme', '--port', '0', '--retry-base-delay-ms', '5'], { env });
+    expect(started.code).toBe(2);
+    expect(started.err).toContain('extraHeaders.x-team');
+    // status loads the same profile, so it refuses it with the same exit code: no server was started to ask.
+    expect((await run(['status', '--json', '--profile', 'acme'], { env })).code).toBe(2);
+    expect(fake.requests).toEqual([]);
+  });
+
+  it('a running server whose profile no longer loads is still stopped by stop --state-dir', async () => {
+    const dir = join(tmp.dir, 'stop-after-invalid');
+    mkdirSync(dir, { recursive: true });
+    const fake = await makeFake();
+    const file = join(dir, 'providers.jsonc');
+    const keyFile = fakeKeyFile(dir);
+    const doc = (extra) => `${JSON.stringify({ defaultProfile: 'acme', profiles: { acme: { baseUrl: fake.url, shimNames: [], stateDir: join(dir, 'state'), models: { opus: { id: 'acme-large' }, sonnet: { id: 'acme-large' }, haiku: { id: 'acme-small' }, default: 'sonnet' }, proxy: { clientToken: 'none' }, apiKey: { file: keyFile }, ...extra } } })}\n`;
+    const env = { OMC_PROVIDER_PROFILES_FILE: file };
+    writeFileSync(file, doc({}), { mode: 0o600 });
+    expect((await run(['start', '--profile', 'acme', '--port', '0'], { env })).code).toBe(0);
+    const pid = JSON.parse((await run(['status', '--json', '--profile', 'acme'], { env })).out).pid;
+    // The profile now names an unsendable header: start and status refuse it, but stop only needs the state directory.
+    writeFileSync(file, doc({ extraHeaders: { 'x-team': 'ł' } }), { mode: 0o600 });
+    expect((await run(['status', '--json', '--profile', 'acme'], { env })).code).toBe(2);
+    // A profile starts its proxy in <stateDir>/proxy, so stop names that directory.
+    const stopped = await run(['stop', '--state-dir', join(dir, 'state', 'proxy')], { env });
+    expect(stopped.code, stopped.err).toBe(0);
+    expect(stopped.out).toContain(`stopped pid=${pid}`);
+    expect(await waitFor(() => !processAlive(pid))).toBe(true);
+  });
+
+  it('an API key with a character above U+00FF is answered once with 502; a refused connection is still retried', async () => {
+    const wide = newCase('t-wide-key');
+    wide.keyFile = fakeKeyFile(join(wide.dir, 'wide'), 'FAKE-KEY-ĉ');
+    const fake = await makeFake();
+    expect((await start(wide, fake, ['--retry-max-attempts', '2'])).code).toBe(0);
+    expect((await call(wide)).status).toBe(502);
+    expect(fake.requests).toEqual([]);
+    // The proxy writes the line of a request after it sends the answer, so wait for it.
+    const wideLog = () => readFileSync(join(wide.stateDir, 'proxy.log'), 'utf8');
+    await waitFor(() => wideLog().includes('attempts='), 3000);
+    expect(wideLog()).toContain('attempts=1');
+
+    const refused = newCase('t-refused-retry');
+    const gone = await makeFake();
+    expect((await start(refused, gone, ['--retry-max-attempts', '2'])).code).toBe(0);
+    await gone.close();
+    expect((await call(refused)).status).toBe(502);
+    const refusedLog = () => readFileSync(join(refused.stateDir, 'proxy.log'), 'utf8');
+    await waitFor(() => refusedLog().includes('attempts='), 3000);
+    expect(refusedLog()).toContain('attempts=3');
+  });
+
+  it('(32b) extraHeaders and extraBody of the profile reach the upstream request; the client model and messages stay', async () => {
+    const dir = join(tmp.dir, 'extra-case');
+    mkdirSync(dir, { recursive: true });
+    const fake = await makeFake();
+    const { env } = writeProfile(dir, { baseUrl: fake.url, extraHeaders: { 'x-team': 'alpha' }, extraBody: { top_k: 20 }, proxy: { clientToken: 'none' } });
+    expect((await run(['start', '--profile', 'acme', '--port', '0'], { env })).code).toBe(0);
+    const info = JSON.parse((await run(['status', '--json', '--profile', 'acme'], { env })).out);
+    const payload = JSON.stringify({ model: 'acme-large[1m]', max_tokens: 5, messages: [{ role: 'user', content: 'hi' }] });
+    const answer = await new Promise((done) => {
+      const req = http.request({ host: '127.0.0.1', port: info.port, method: 'POST', path: '/v1/messages', headers: { 'content-type': 'application/json' } }, (res) => {
+        res.resume();
+        res.on('end', () => done(res.statusCode));
+      });
+      req.end(payload);
+    });
+    expect(answer).toBe(200);
+    expect(fake.requests[0].headers['x-team']).toBe('alpha');
+    const sent = JSON.parse(fake.requests[0].body);
+    expect(sent.top_k).toBe(20);
+    expect(sent.model).toBe('acme-large[1m]');
+    expect(sent.messages).toEqual([{ role: 'user', content: 'hi' }]);
+    expect((await run(['stop', '--profile', 'acme'], { env })).code).toBe(0);
+  });
+
+  it('(32c) sessionAffinityHeader: the upstream gets a hash of the Claude Code session id only when the profile names the header', async () => {
+    const dir = join(tmp.dir, 'affinity-case');
+    mkdirSync(dir, { recursive: true });
+    const fake = await makeFake();
+    const { env } = writeProfile(dir, { baseUrl: fake.url, sessionAffinityHeader: 'x-litellm-session-id', proxy: { clientToken: 'none' } });
+    expect((await run(['start', '--profile', 'acme', '--port', '0'], { env })).code).toBe(0);
+    const info = JSON.parse((await run(['status', '--json', '--profile', 'acme'], { env })).out);
+    const send = (headers) => new Promise((done) => {
+      const req = http.request({ host: '127.0.0.1', port: info.port, method: 'POST', path: '/v1/messages', headers: { 'content-type': 'application/json', ...headers } }, (res) => {
+        res.resume();
+        res.on('end', () => done(res.statusCode));
+      });
+      req.end('{}');
+    });
+    expect(await send({ 'x-claude-code-session-id': 's1' })).toBe(200);
+    expect(await send({})).toBe(200);
+    expect(fake.requests[0].headers['x-litellm-session-id']).toBe(createHash('sha256').update('s1').digest('hex').slice(0, 16));
+    expect(fake.requests[1].headers['x-litellm-session-id']).toBeUndefined();
+    expect((await run(['stop', '--profile', 'acme'], { env })).code).toBe(0);
+    const plain = writeProfile(join(tmp.dir, 'affinity-off'), { baseUrl: fake.url, proxy: { clientToken: 'none' } });
+    expect((await run(['start', '--profile', 'acme', '--port', '0'], { env: plain.env })).code).toBe(0);
+    const off = JSON.parse((await run(['status', '--json', '--profile', 'acme'], { env: plain.env })).out);
+    await new Promise((done) => {
+      const req = http.request({ host: '127.0.0.1', port: off.port, method: 'POST', path: '/v1/messages', headers: { 'x-claude-code-session-id': 's1' } }, (res) => { res.resume(); res.on('end', done); });
+      req.end('{}');
+    });
+    expect(fake.requests[2].headers['x-litellm-session-id']).toBeUndefined();
+    expect((await run(['stop', '--profile', 'acme'], { env: plain.env })).code).toBe(0);
+  });
+
   it('(33) retry parameters from the profile apply: a limit of one retry gives two upstream requests and the last 429 is passed on', async () => {
     const dir = join(tmp.dir, 'profile-retry');
     mkdirSync(dir, { recursive: true });
@@ -915,6 +1055,199 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     expect(rows.map((row) => [row.status, row.agentId])).toEqual([[200, 'agent-env']]);
   });
 
+  it('a running server is replaced when extraBody, extraHeaders, the affinity header or the key mode changes; the same values leave it alone', async () => {
+    const dir = join(tmp.dir, 'values-restart');
+    mkdirSync(dir, { recursive: true });
+    const fake = await makeFake();
+    const file = join(dir, 'providers.jsonc');
+    const keyFile = fakeKeyFile(dir);
+    const models = { opus: { id: 'acme-large' }, sonnet: { id: 'acme-large' }, haiku: { id: 'acme-small' }, default: 'sonnet' };
+    const write = (extra) => writeFileSync(file, `${JSON.stringify({ defaultProfile: 'acme', profiles: { acme: { baseUrl: fake.url, shimNames: [], stateDir: join(dir, 'state'), models, proxy: { clientToken: 'none' }, apiKey: { file: keyFile }, ...extra } } })}\n`, { mode: 0o600 });
+    const env = { OMC_PROVIDER_PROFILES_FILE: file };
+    const boot = () => run(['start', '--profile', 'acme', '--port', '0'], { env });
+    const pidNow = async () => JSON.parse((await run(['status', '--json', '--profile', 'acme'], { env })).out).pid;
+    const values = { extraBody: { top_k: 20 }, extraHeaders: { 'x-team': 'alpha' }, sessionAffinityHeader: 'x-affinity' };
+    // A replacement: start exits 0 without the already-running line, and status reports a live server with a new pid.
+    const replaced = async (extra, previous) => {
+      write(extra);
+      const started = await boot();
+      expect(started.code).toBe(0);
+      expect(started.out).not.toContain('already running');
+      const info = JSON.parse((await run(['status', '--json', '--profile', 'acme'], { env })).out);
+      expect(info.running).toBe(true);
+      expect(typeof info.pid).toBe('number');
+      expect(info.pid).not.toBe(previous);
+      expect(() => process.kill(info.pid, 0)).not.toThrow();
+      // The server it replaced is stopped, so a replacement leaves no orphan behind.
+      expect(await waitFor(() => !processAlive(previous))).toBe(true);
+      return info.pid;
+    };
+
+    write(values);
+    expect((await boot()).code).toBe(0);
+    const first = await pidNow();
+
+    write(values);
+    expect((await boot()).out).toContain('already running');
+    expect(await pidNow()).toBe(first);
+
+    const base = { ...values, extraBody: { think: false } };
+    const second = await replaced(base, first);
+    const headerChanged = await replaced({ ...base, extraHeaders: { 'x-team': 'beta' } }, second);
+    const headersCleared = await replaced({ ...base, extraHeaders: {} }, headerChanged);
+    const affinityRenamed = await replaced({ ...base, extraHeaders: {}, sessionAffinityHeader: 'x-other-affinity' }, headersCleared);
+    const affinityCleared = await replaced({ ...base, extraHeaders: {}, sessionAffinityHeader: null }, affinityRenamed);
+    await replaced({ ...base, extraHeaders: {}, sessionAffinityHeader: null, apiKey: { none: true } }, affinityCleared);
+    expect((await run(['stop', '--profile', 'acme'], { env })).code).toBe(0);
+  });
+
+  it('a running server is replaced when the extraBody of the fallback profile changes; the same values leave it alone', async () => {
+    const dir = join(tmp.dir, 'fallback-restart');
+    mkdirSync(dir, { recursive: true });
+    const fake = await makeFake();
+    const file = join(dir, 'providers.jsonc');
+    const models = (id, small) => ({ opus: { id }, sonnet: { id }, haiku: { id: small }, default: 'sonnet' });
+    const write = (backupBody) => writeFileSync(file, `${JSON.stringify({
+      defaultProfile: 'acme',
+      profiles: {
+        acme: {
+          baseUrl: fake.url, shimNames: [], stateDir: join(dir, 'state'), models: models('acme-large', 'acme-small'), proxy: { clientToken: 'none' },
+          accounts: [{ id: 'alpha', label: 'alpha label', type: 'api-key', key: { file: fakeKeyFile(join(dir, 'alpha'), 'FAKE-KEY-ALPHA-0001') } }],
+          accountPool: { enabled: true, fallbackProfile: 'backup' }, extraBody: { top_k: 20 },
+        },
+        backup: {
+          baseUrl: fake.url, shimNames: [], stateDir: join(dir, 'state-backup'), models: models('beta-large', 'beta-small'),
+          accounts: [{ id: 'gamma', label: 'gamma label', type: 'api-key', key: { file: fakeKeyFile(join(dir, 'gamma'), 'FAKE-KEY-GAMMA-0003') } }],
+          accountPool: { enabled: true }, extraBody: backupBody,
+        },
+      },
+    })}\n`, { mode: 0o600 });
+    const env = { OMC_PROVIDER_PROFILES_FILE: file };
+    const boot = () => run(['start', '--profile', 'acme', '--port', '0'], { env });
+    const pidNow = async () => JSON.parse((await run(['status', '--json', '--profile', 'acme'], { env })).out).pid;
+
+    write({ min_p: 0.1 });
+    expect((await boot()).code).toBe(0);
+    const first = await pidNow();
+
+    write({ min_p: 0.1 });
+    expect((await boot()).out).toContain('already running');
+    expect(await pidNow()).toBe(first);
+
+    write({ min_p: 0.2 });
+    const restarted = await boot();
+    expect(restarted.code).toBe(0);
+    expect(restarted.out).not.toContain('already running');
+    const info = JSON.parse((await run(['status', '--json', '--profile', 'acme'], { env })).out);
+    expect(info.running).toBe(true);
+    expect(typeof info.pid).toBe('number');
+    expect(info.pid).not.toBe(first);
+    expect((await run(['stop', '--profile', 'acme'], { env })).code).toBe(0);
+  });
+
+  it('a running server is replaced when the fallback profile changes a wire or the id of a translated tier; the same models and an anthropic id keep it', async () => {
+    const dir = join(tmp.dir, 'fallback-models-restart');
+    mkdirSync(dir, { recursive: true });
+    const fake = await makeFake();
+    const file = join(dir, 'providers.jsonc');
+    const models = (id, small) => ({ opus: { id }, sonnet: { id }, haiku: { id: small }, default: 'sonnet' });
+    const write = (backupModels) => writeFileSync(file, `${JSON.stringify({
+      defaultProfile: 'acme',
+      profiles: {
+        acme: {
+          baseUrl: fake.url, shimNames: [], stateDir: join(dir, 'state'), models: models('acme-large', 'acme-small'), proxy: { clientToken: 'none' },
+          accounts: [{ id: 'alpha', label: 'alpha label', type: 'api-key', key: { file: fakeKeyFile(join(dir, 'alpha'), 'FAKE-KEY-ALPHA-0001') } }],
+          accountPool: { enabled: true, fallbackProfile: 'backup' },
+        },
+        backup: {
+          baseUrl: fake.url, shimNames: [], stateDir: join(dir, 'state-backup'), models: backupModels,
+          accounts: [{ id: 'gamma', label: 'gamma label', type: 'api-key', key: { file: fakeKeyFile(join(dir, 'gamma'), 'FAKE-KEY-GAMMA-0003') } }],
+          accountPool: { enabled: true },
+        },
+      },
+    })}\n`, { mode: 0o600 });
+    const env = { OMC_PROVIDER_PROFILES_FILE: file };
+    const boot = () => run(['start', '--profile', 'acme', '--port', '0'], { env });
+    const pidNow = async () => JSON.parse((await run(['status', '--json', '--profile', 'acme'], { env })).out).pid;
+
+    const plain = models('beta-large', 'beta-small');
+    write(plain);
+    expect((await boot()).code).toBe(0);
+    const first = await pidNow();
+
+    write(plain);
+    expect((await boot()).out).toContain('already running');
+    expect(await pidNow()).toBe(first);
+
+    // A renamed model of an anthropic tier keeps the server: stopping it would cut the sessions that use it.
+    write({ ...plain, opus: { id: 'beta-xl' } });
+    const renamed = await boot();
+    expect(renamed.out).toContain('already running');
+    expect(renamed.err).toContain('other fallback');
+    expect(await pidNow()).toBe(first);
+
+    // The fallback moves to the chat-completions wire: a profile translates all of its tiers or none, so every tier names it.
+    const translated = (tiers) => ({ ...tiers, ...Object.fromEntries(['opus', 'sonnet', 'haiku'].map((tier) => [tier, { ...tiers[tier], wireApi: 'chat-completions' }])) });
+    write(translated(plain));
+    const replaced = await boot();
+    expect(replaced.code, replaced.err).toBe(0);
+    expect(replaced.out).not.toContain('already running');
+    const second = await pidNow();
+    expect(second).not.toBe(first);
+
+    // A renamed model of a translated tier: requests that move to the fallback use the id the running server started with.
+    write(translated({ ...plain, opus: { id: 'beta-xl' } }));
+    expect((await boot()).out).not.toContain('already running');
+    expect(await pidNow()).not.toBe(second);
+    expect((await run(['stop', '--profile', 'acme'], { env })).code).toBe(0);
+  });
+
+  it('a changed extraHeaders of the fallback profile replaces the running server; a fallback profile that breaks keeps it, though both profiles have extraHeaders', async () => {
+    const dir = join(tmp.dir, 'fallback-breaks-values');
+    mkdirSync(dir, { recursive: true });
+    const fake = await makeFake();
+    const file = join(dir, 'providers.jsonc');
+    const models = (id) => ({ opus: { id }, sonnet: { id }, haiku: { id }, default: 'sonnet' });
+    const write = (backupTeam, backupModels = models('beta-large')) => writeFileSync(file, `${JSON.stringify({
+      defaultProfile: 'acme',
+      profiles: {
+        acme: {
+          baseUrl: fake.url, shimNames: [], stateDir: join(dir, 'state'), models: models('acme-large'), proxy: { clientToken: 'none' },
+          accounts: [{ id: 'alpha', label: 'alpha label', type: 'api-key', key: { file: fakeKeyFile(join(dir, 'alpha'), 'FAKE-KEY-ALPHA-0001') } }],
+          accountPool: { enabled: true, fallbackProfile: 'backup' }, extraHeaders: { 'x-team': 'alpha' },
+        },
+        backup: {
+          baseUrl: fake.url, shimNames: [], stateDir: join(dir, 'state-backup'), models: backupModels,
+          accounts: [{ id: 'gamma', label: 'gamma label', type: 'api-key', key: { file: fakeKeyFile(join(dir, 'gamma'), 'FAKE-KEY-GAMMA-0003') } }],
+          accountPool: { enabled: true }, extraHeaders: { 'x-team': backupTeam },
+        },
+      },
+    })}\n`, { mode: 0o600 });
+    const env = { OMC_PROVIDER_PROFILES_FILE: file };
+    const boot = () => run(['start', '--profile', 'acme', '--port', '0'], { env });
+    const pidNow = async () => JSON.parse((await run(['status', '--json', '--profile', 'acme'], { env })).out).pid;
+
+    write('gamma');
+    expect((await boot()).code).toBe(0);
+    const first = await pidNow();
+
+    write('delta');
+    const replaced = await boot();
+    expect(replaced.code, replaced.err).toBe(0);
+    expect(replaced.out).not.toContain('already running');
+    const second = await pidNow();
+    expect(second).not.toBe(first);
+
+    write('delta', { ...models('beta-large'), sonnet: { id: 'beta-large', wireApi: 'bogus' } });
+    const broken = await boot();
+    expect(broken.code, broken.err).toBe(0);
+    expect(broken.out).toContain('already running');
+    expect(broken.err).toContain('the fallback profile backup is not used');
+    expect(broken.err).toContain('other fallback');
+    expect(await pidNow()).toBe(second);
+    expect((await run(['stop', '--profile', 'acme'], { env })).code).toBe(0);
+  });
+
   it('(37) the owner probe script parses, and the proxy accepts the option set its start line passes', async () => {
     const c = newCase('t37');
     const script = fileURLToPath(new URL('../../../scripts/provider/probe-foreign-token.sh', import.meta.url));
@@ -925,6 +1258,175 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     expect(started.code, started.err).toBe(0);
     await call(c, { headers: { 'x-claude-code-agent-id': 'probe' } });
     expect(readFileSync(recordFile, 'utf8')).toContain('"agentId":"probe"');
+  });
+
+  // Silence limit of a translated stream (--response-header-timeout-ms is the limit). A chat-completions profile streams through the proxy;
+  // the fake provider writes the answer frame by frame and may keep the connection open.
+  const SILENCE_MODELS = {
+    opus: { id: 'acme-large', wireApi: 'chat-completions' },
+    sonnet: { id: 'acme-large', wireApi: 'chat-completions' },
+    haiku: { id: 'acme-small', wireApi: 'chat-completions' },
+    default: 'sonnet',
+  };
+  const chatFrame = (delta, finish = null) => `data: ${JSON.stringify({ id: 'chatcmpl-test', object: 'chat.completion.chunk', model: 'acme-large', choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
+
+  // Streaming fake: `script(res)` answers each chat request; the connection is closed only by the script or by the fake's close.
+  function makeStreamFake(script) {
+    const sockets = [];
+    const requests = [];
+    const server = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        requests.push({ url: req.url, text: Buffer.concat(chunks).toString('utf8') });
+        sockets.push(res);
+        script(res);
+      });
+    });
+    return new Promise((done) => {
+      server.listen(0, '127.0.0.1', () => {
+        const fake = {
+          requests,
+          url: `http://127.0.0.1:${server.address().port}`,
+          close: () => new Promise((closed) => {
+            for (const res of sockets) res.destroy();
+            server.closeAllConnections();
+            server.close(() => closed());
+          }),
+        };
+        fakes.push(fake);
+        done(fake);
+      });
+    });
+  }
+
+  // A proxy with a translated profile and the given silence limit; the answer is streamed by the fake.
+  async function startSilence(name, script, silenceMs) {
+    counter++;
+    const dir = join(tmp.dir, `${name}-${counter}`);
+    const fake = await makeStreamFake(script);
+    const { env } = writeProfile(dir, { baseUrl: fake.url, models: SILENCE_MODELS, proxy: { clientToken: 'none' } });
+    const started = await run(['start', '--profile', 'acme', '--port', '0', '--idle-timeout', '120', '--response-header-timeout-ms', String(silenceMs)], { env });
+    expect(started.code, started.err).toBe(0);
+    return { fake, stateDir: join(dir, 'state', 'proxy') };
+  }
+
+  // A streamed /v1/messages request; resolves with the answer text once the proxy has ended the response.
+  function streamAnswer(c, timeoutMs = 8000) {
+    const payload = JSON.stringify({ model: 'acme-large', max_tokens: 64, messages: [{ role: 'user', content: 'hi' }], stream: true });
+    return new Promise((done, reject) => {
+      const req = http.request({
+        host: '127.0.0.1',
+        port: Number(readFileSync(join(c.stateDir, 'proxy.port'), 'utf8')),
+        method: 'POST',
+        path: '/v1/messages',
+        headers: { authorization: `Bearer ${CLIENT_CREDENTIAL}`, 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) },
+      }, (res) => {
+        let raw = '';
+        res.setEncoding('utf8');
+        res.on('data', (d) => { raw += d; });
+        res.on('end', () => {
+          clearTimeout(timer);
+          done({ status: res.statusCode, text: raw });
+        });
+      });
+      const timer = setTimeout(() => {
+        req.destroy();
+        reject(new Error('the answer was not ended by the proxy'));
+      }, timeoutMs);
+      req.on('error', (error) => {
+        clearTimeout(timer);
+        reject(error);
+      });
+      req.end(payload);
+    });
+  }
+
+  it('(S1) a translated stream that goes silent after its headers and one chunk ends with an error event; no message_stop', async () => {
+    const c = await startSilence('s1', (res) => {
+      res.flushHeaders();
+      res.write(chatFrame({ content: 'hello' }));
+    }, 2000);
+    const answer = await streamAnswer(c);
+    expect(answer.status).toBe(200);
+    expect(answer.text).toContain('hello');
+    expect(answer.text).toContain('upstream stream is silent');
+    expect(answer.text).not.toContain('message_stop');
+  });
+
+  it('(S2) a translated stream that sends its stop reason and [DONE] but keeps the connection open ends at once, without waiting for the silence limit', async () => {
+    const c = await startSilence('s2', (res) => {
+      res.flushHeaders();
+      res.write(chatFrame({ content: 'hello' }));
+      res.write(chatFrame({}, 'stop'));
+      res.write('data: [DONE]\n\n');
+    }, 20000);
+    const answer = await streamAnswer(c);
+    expect(answer.text).toContain('hello');
+    expect(answer.text).toContain('"stop_reason":"end_turn"');
+    expect(answer.text).toContain('message_stop');
+    expect(answer.text).not.toContain('is silent');
+  });
+
+  it('(S3) a translated stream that never sends a chunk ends with an error event after the silence limit', async () => {
+    const c = await startSilence('s3', (res) => {
+      res.flushHeaders();
+    }, 2000);
+    const answer = await streamAnswer(c);
+    expect(answer.status).toBe(200);
+    expect(answer.text).toContain('upstream stream is silent');
+    expect(answer.text).not.toContain('message_stop');
+  });
+
+  it('(S5) a translated stream that sends its stop reason but no [DONE] and keeps the connection open ends with message_stop after the silence limit, without the silence error', async () => {
+    const c = await startSilence('s5', (res) => {
+      res.flushHeaders();
+      res.write(chatFrame({ content: 'hello' }));
+      res.write(chatFrame({}, 'stop'));
+    }, 2000);
+    const answer = await streamAnswer(c);
+    expect(answer.text).toContain('hello');
+    expect(answer.text).toContain('"stop_reason":"end_turn"');
+    expect(answer.text).toContain('message_stop');
+    expect(answer.text).not.toContain('is silent');
+  });
+
+  it('(S6) a translated stream that sends its stop reason, [DONE] and closes ends once: one message_stop, no error event', async () => {
+    const c = await startSilence('s6', (res) => {
+      res.flushHeaders();
+      res.write(chatFrame({ content: 'hello' }));
+      res.write(chatFrame({}, 'stop'));
+      res.end('data: [DONE]\n\n');
+    }, 2000);
+    const answer = await streamAnswer(c);
+    expect(answer.status).toBe(200);
+    expect(answer.text).toContain('hello');
+    expect(answer.text.match(/^event: message_stop$/gm)).toHaveLength(1);
+    expect(answer.text).not.toContain('upstream stream');
+    expect(answer.text).not.toContain('translation failed');
+  });
+
+  it('(S4) chunks shorter than the silence limit, together longer than it, do not end the answer early', async () => {
+    const words = ['one', 'two', 'three', 'four', 'five', 'six'];
+    const c = await startSilence('s4', (res) => {
+      res.flushHeaders();
+      let next = 0;
+      const tick = setInterval(() => {
+        if (next < words.length) {
+          res.write(chatFrame({ content: `${words[next]} ` }));
+          next += 1;
+          return;
+        }
+        clearInterval(tick);
+        res.write(chatFrame({}, 'stop'));
+        res.write('data: [DONE]\n\n');
+        res.end();
+      }, 400);
+    }, 2000);
+    const answer = await streamAnswer(c);
+    for (const word of words) expect(answer.text).toContain(`${word} `);
+    expect(answer.text).toContain('message_stop');
+    expect(answer.text).not.toContain('is silent');
   });
 
   it('(32) without a start nothing runs and the control commands create no state', async () => {

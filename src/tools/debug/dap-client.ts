@@ -425,6 +425,7 @@ export async function spawnDapClient(spec: DapSpawnSpec, options: DapClientOptio
   if (spec.connectMode === 'tcp') return spawnTcp(spec, options);
   if (spec.connectMode === 'socket') return spawnSocket(spec, options);
   const child = startChild(spec.command, spec.args, spec.cwd);
+  await waitForSpawn(child, spec.name);
   if (!child.stdin || !child.stdout) {
     child.kill();
     throw new Error(`DAP adapter ${spec.name} has no stdio pipes`);
@@ -470,11 +471,25 @@ function startChild(command: string, args: string[], cwd: string): ChildProcess 
     detached: process.platform !== 'win32',
   });
   // A spawn that fails emits 'error' on the next tick. Until a DapClient takes the child over, nothing else listens, and an
-  // unlistened 'error' event is thrown out of the process. connectWithRetry reports the failure from the missing pid.
+  // unlistened 'error' event is thrown out of the process. waitForSpawn rejects on that 'error' event, so the failure reaches the caller.
   // This listener stays for the child's life: killing a child that never started emits a second 'error' (EPERM) before
   // the original spawn error, so a one-shot listener would leave the spawn error unhandled.
   child.on('error', () => undefined);
   return child;
+}
+
+/**
+ * Resolves once the adapter process has started. A start that fails (a missing program or working directory) rejects with
+ * the reason. The error listener stays on the child, so an 'error' from it cannot be thrown out of the process before a
+ * DapClient takes the child over.
+ */
+function waitForSpawn(child: ChildProcess, name: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    child.once('spawn', () => resolve());
+    child.on('error', (error: Error) => {
+      reject(new Error(`DAP adapter ${name} is not running: it did not start (${error.message})`));
+    });
+  });
 }
 
 async function spawnTcp(spec: DapSpawnSpec, options: DapClientOptions): Promise<DapClient> {
@@ -483,6 +498,7 @@ async function spawnTcp(spec: DapSpawnSpec, options: DapClientOptions): Promise<
   const child = startChild(spec.command, args, spec.cwd);
   const startup = drainStartupPipes(child);
   try {
+    await waitForSpawn(child, spec.name);
     const socket = await connectWithRetry(() => connect({ host: '127.0.0.1', port }), child, spec.name);
     return new DapClient(spec.name, socket, socket, child, null, options, startup.stop());
   } catch (error) {
@@ -502,6 +518,7 @@ async function spawnSocket(spec: DapSpawnSpec, options: DapClientOptions): Promi
   try {
     child = startChild(spec.command, args, spec.cwd);
     startup = drainStartupPipes(child);
+    await waitForSpawn(child, spec.name);
     const socket = await connectWithRetry(() => connect({ path: socketPath }), child, spec.name);
     return new DapClient(spec.name, socket, socket, child, dir, options, startup.stop());
   } catch (error) {
@@ -591,8 +608,8 @@ export async function connectWithRetry(
 ): Promise<Socket> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
-    if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) {
-      throw new Error(`DAP adapter ${name} is not running: it did not start, or it exited before it accepted a connection`);
+    if (child.exitCode !== null || child.signalCode !== null) {
+      throw new Error(`DAP adapter ${name} is not running: it exited before it accepted a connection`);
     }
     const socket = open();
     try {
