@@ -8,6 +8,8 @@ import type { NotificationPlatform } from '../../notifications/types.js';
 import { cleanupBridgeSessions } from '../../tools/python-repl/bridge-manager.js';
 import { resolveToWorktreeRoot, getOmcRoot, validateSessionId, isValidTranscriptPath, resolveSessionStatePaths, withProjectIdentifierScope } from '../../lib/worktree-paths.js';
 import { SESSION_END_MODE_STATE_FILES, SESSION_METRICS_MODE_FILES } from '../../lib/mode-names.js';
+// @ts-expect-error Hook runtime source is intentionally JavaScript-only.
+import { releaseOwnerClaims } from '../../../scripts/lib/file-edit-claims.mjs';
 import { canClearStateForSession, clearModeStateFile, clearStateFileLockedIf, readModeStateWithMeta } from '../../lib/mode-state-io.js';
 import { completeForegroundCleanup, completeForegroundCleanupAndSealCore, prepareCoreManifest, readSessionEndJob } from './cleanup-manifest.js';
 import { planChainEnqueue } from './chain-enqueuer.js';
@@ -1095,6 +1097,10 @@ export async function runForegroundSessionEndCleanup(directory: string, sessionI
   cleanupModeStates(directory, sessionId);
   cleanupMissionState(directory, sessionId);
   cleanupSessionStartedMarker(directory, sessionId);
+  // The main thread's file edit claims of this session end with it (OMC_FILE_LOCKS=1). Best-effort: the lease ends them otherwise.
+  try {
+    releaseOwnerClaims({ stateDir: path.join(getOmcRoot(directory), 'state'), agentId: 'main', sessionId });
+  } catch { /* the lease ends the claim */ }
   const outcome: Record<string, unknown> = { removedTransientFiles: removed, completedAt: new Date().toISOString() };
   // Only mode clean adds the key: with the switch off the outcome keeps the shape it had before temp tracking.
   if (process.env.OMC_TEMP_CLEANUP === 'clean') outcome.tempCleanup = cleanupTrackedTempFiles(directory, sessionId);
