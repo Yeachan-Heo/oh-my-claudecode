@@ -3720,28 +3720,6 @@ async function evaluateTddHardening(toolName, data, directory, stateRoot) {
   } catch { return null; }
 }
 
-// TDD state hardening (OMC_TDD_GUARD_HARDEN=1, with the TDD guard on): the state and the rules change only by the hooks and by omc
-// tdd-guard. Reading them stays allowed. It runs before the effect guard, so a call that both guards cover gets this text.
-// `stateRoot` is the state root of the hook (resolveOmcStateRoot). Fail-open: an error gives no refusal.
-async function evaluateTddHardening(toolName, data, directory, stateRoot) {
-  if (!tddStateOn(process.env) || process.env.OMC_TDD_GUARD_HARDEN !== '1') return null;
-  if (toolName !== 'Bash' && !isTddWriteCall(toolName, data.tool_input ?? data.toolInput)) return null;
-  try {
-    const rulesRoot = await resolveTddRulesRoot(directory);
-    const guardCwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
-    const target = tddStateTarget(toolName, data, guardCwd, { rulesDir: join(rulesRoot, 'tdd-guard'), stateRoot });
-    if (target === null) return null;
-    return {
-      continue: true,
-      hookSpecificOutput: {
-        hookEventName: 'PreToolUse',
-        permissionDecision: 'deny',
-        permissionDecisionReason: `[TDD GUARD] tdd-guard state and rules are changed by hooks and by omc tdd-guard only: "${target.path.slice(0, 300)}" is refused. Reading it stays allowed.`,
-      },
-    };
-  } catch { return null; }
-}
-
 // Opt-in TDD guard (OMC_TDD_GUARD, lib/tdd-guard.mjs). The tdd skill arms it for the session; then a write to a guarded source
 // file is refused until the test step the mode needs is recorded by the PostToolUse hooks. Only the state is read here.
 // Fail-open: an error gives no refusal.
