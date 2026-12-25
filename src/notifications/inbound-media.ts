@@ -171,6 +171,9 @@ async function transcribeInbound(file: InboundFile, options: InboundOptions): Pr
   }
 }
 
+/** Device names Windows refuses as file names, with or without an extension (`NUL.txt` too). */
+const WINDOWS_RESERVED_NAME = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
+
 /**
  * The base name of a platform file name, limited to letters, digits, dots, dashes and underscores. A name that
  * starts with a dot gets no leading dot, so the file is never hidden.
@@ -179,8 +182,14 @@ export function safeFileName(name: string): string {
   const base = basename(name.replace(/\\/g, "/"))
     .replace(/[^A-Za-z0-9._-]+/g, "_")
     .replace(/^\.+/, "");
-  const clipped = base.length > NAME_MAX_CHARS ? `${base.slice(0, NAME_MAX_CHARS - extname(base).length)}${extname(base)}` : base;
-  return clipped === "" ? "file" : clipped;
+  if (base === "") return "file";
+  const device = base.includes(".") ? base.slice(0, base.indexOf(".")) : base;
+  const named = WINDOWS_RESERVED_NAME.test(device) ? `_${base}` : base;
+  if (named.length <= NAME_MAX_CHARS) return named;
+  // The extension is cut to a quarter of the limit first, so the stem keeps room for the rest of the name.
+  const ext = extname(named).slice(0, NAME_MAX_CHARS / 4);
+  const stem = named.slice(0, named.length - extname(named).length);
+  return `${stem.slice(0, NAME_MAX_CHARS - ext.length)}${ext}`;
 }
 
 /** `dir/name`, or `dir/name-2`, `dir/name-3`... when a file of that name is already there. */
@@ -209,7 +218,7 @@ export function discordInboundFiles(attachments: readonly DiscordAttachment[]): 
     name: attachment.filename,
     mime: attachment.content_type,
     size: attachment.size,
-    download: (dest, maxBytes) => fetchToFile(attachment.url, dest, maxBytes, {}),
+    download: (dest, maxBytes) => fetchToFile(attachment.url, dest, maxBytes, undefined),
   }));
 }
 
@@ -222,7 +231,10 @@ export interface SlackFile {
   url_private_download?: string;
 }
 
-/** Slack files as inbound files, downloaded with the bot token. */
+/**
+ * Slack files as inbound files, downloaded with the bot token. A URL off Slack is unavailable without a request, so the
+ * token never leaves Slack.
+ */
 export function slackInboundFiles(files: readonly SlackFile[], botToken: string): InboundFile[] {
   return files
     .filter((file): file is SlackFile & { url_private_download: string } => typeof file.url_private_download === "string")
@@ -231,8 +243,21 @@ export function slackInboundFiles(files: readonly SlackFile[], botToken: string)
       mime: file.mimetype,
       size: file.size,
       download: (dest, maxBytes) =>
-        fetchToFile(file.url_private_download, dest, maxBytes, { Authorization: `Bearer ${botToken}` }),
+        isSlackFileUrl(file.url_private_download)
+          ? fetchToFile(file.url_private_download, dest, maxBytes, botToken)
+          : Promise.reject(new Error("not a Slack file URL")),
     }));
+}
+
+/** True for an https URL on slack.com or one of its subdomains: the only URLs the bot token is sent to. */
+function isSlackFileUrl(url: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return false;
+  }
+  return parsed.protocol === "https:" && (parsed.hostname === "slack.com" || parsed.hostname.endsWith(".slack.com"));
 }
 
 /** Redirects one download may follow. */
@@ -271,8 +296,8 @@ async function fetchFollowingRedirects(url: string, headers: Record<string, stri
  * GET a URL into `dest` with owner-only mode. The URL and every redirect target must be https on an allowed host. The
  * body is cut off as soon as it passes `maxBytes`, and nothing is written in that case.
  */
-async function fetchToFile(url: string, dest: string, maxBytes: number, headers: Record<string, string>): Promise<void> {
-  const response = await fetchFollowingRedirects(url, headers);
+async function fetchToFile(url: string, dest: string, maxBytes: number, botToken: string | undefined): Promise<void> {
+  const response = await fetchFollowingRedirects(url, botToken === undefined ? {} : { Authorization: `Bearer ${botToken}` });
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
   // A login page comes back as 200 HTML when the token lacks the scope; it is not the file.
   const type = response.headers.get("content-type") ?? "";

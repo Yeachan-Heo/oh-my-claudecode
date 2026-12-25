@@ -295,6 +295,31 @@ describe("SlackSocketClient", () => {
   });
 
   describe("handleEnvelope()", () => {
+    it("hands a file message with no text field to the handler as empty text", async () => {
+      process.env.OMC_CHANNEL_MEDIA = "1";
+      try {
+        const { handler } = await getMessageHandler();
+        handler({
+          data: JSON.stringify({
+            envelope_id: "env-file",
+            type: "events_api",
+            payload: {
+              event: {
+                type: "message",
+                channel: "C123456",
+                user: "U1",
+                ts: "1700000000.000100",
+                files: [{ id: "F1", name: "photo.png", url_private_download: "https://files.slack.com/photo.png" }],
+              },
+            },
+          }),
+        });
+        expect(mockHandler).toHaveBeenCalledWith(expect.objectContaining({ ts: "1700000000.000100", text: "" }));
+      } finally {
+        delete process.env.OMC_CHANNEL_MEDIA;
+      }
+    });
+
     async function getMessageHandler() {
       mockFetchSuccess();
       const client = new SlackSocketClient(config, mockHandler, mockLog);
