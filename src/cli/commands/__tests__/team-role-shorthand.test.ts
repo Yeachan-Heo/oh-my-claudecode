@@ -250,6 +250,48 @@ describe('teamCommand role-only shorthand', () => {
     expect(process.exitCode).toBe(1);
   });
 
+  it('says once that Claude workers use their saved login when the leader key is not passed through', async () => {
+    const previousKey = process.env.ANTHROPIC_API_KEY;
+    const previousPassthrough = process.env.OMC_TEAM_WORKER_ENV_PASSTHROUGH;
+    process.env.ANTHROPIC_API_KEY = 'sk-leader-key-not-printed';
+    delete process.env.OMC_TEAM_WORKER_ENV_PASSTHROUGH;
+    try {
+      const { teamCommand } = await import('../team.js');
+
+      await teamCommand(['1:claude:executor', 'reply with exactly: PONG']);
+
+      const stdout = logSpy.mock.calls.flat().join('\n');
+      expect(stdout.match(/Claude workers use their saved login/g)).toHaveLength(1);
+      expect(stdout).toContain('add ANTHROPIC_API_KEY to OMC_TEAM_WORKER_ENV_PASSTHROUGH');
+      expect(stdout).not.toContain('sk-leader-key-not-printed');
+    } finally {
+      if (previousKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+      else process.env.ANTHROPIC_API_KEY = previousKey;
+      if (previousPassthrough === undefined) delete process.env.OMC_TEAM_WORKER_ENV_PASSTHROUGH;
+      else process.env.OMC_TEAM_WORKER_ENV_PASSTHROUGH = previousPassthrough;
+    }
+  });
+
+  it('tells the user which folder to trust and how to rerun after the Claude directory trust dialog', async () => {
+    runtimeV2Mocks.startTeamV2.mockResolvedValueOnce({
+      teamName: 'fix-the-bug',
+      sessionName: 'team-session',
+      instanceId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      config: { worker_count: 1 },
+      startupFailures: [{ worker: 'worker-1', reason: 'worker_notify_failed:claude_directory_consent_required' }],
+    });
+    const { teamCommand } = await import('../team.js');
+
+    await teamCommand(['1:claude:executor', 'reply with exactly: PONG']);
+
+    const stderr = errorSpy.mock.calls.flat().join('\n');
+    expect(stderr).toContain('startup_failure worker=worker-1 reason=worker_notify_failed:claude_directory_consent_required');
+    expect(stderr).toContain('git worktree list');
+    expect(stderr).toContain('choose "Yes, I trust this folder"');
+    expect(stderr).toContain('then run omc team again');
+    expect(process.exitCode).toBe(1);
+  });
+
   it('prints a claim error line beside a pane-busy startup failure', async () => {
     runtimeV2Mocks.startTeamV2.mockResolvedValueOnce({
       teamName: 'fix-the-bug',
