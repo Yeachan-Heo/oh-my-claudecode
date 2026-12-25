@@ -2292,7 +2292,7 @@ const COMMAND_TOOLS = new Set(['Bash', 'Monitor', 'PowerShell']);
 const POWERSHELL_WRITE = /(?<![\w-])(?:set-content|add-content|out-file|clear-content|set-item|new-item|remove-item|copy-item|move-item|rename-item|tee-object|export-csv|export-clixml|sc|ac|ni|ri|rm|rd|rmdir|del|erase|cpi|cp|copy|mi|mv|move|ren|rni|tee|clc|si|expand-archive|start-bitstransfer)(?![\w-])|-outfile(?![\w-])|-destinationpath(?![\w-])|\[(?:system\.)?io\.file\]::(?:write|append|copy|move|delete|create|replace|open(?!read|text))|>/i;
 const POWERSHELL_HOST = /(?<![\w-])(?:powershell|pwsh)(?:\.exe)?(?![\w-])/i;
 // -EncodedCommand in any prefix (-e, -ec, -enc, ...): the text of the command is hidden from the guard, so such a command is refused.
-const isEncodedCommandParameter = (word) => /^-[a-z]+$/i.test(word) && 'encodedcommand'.startsWith(word.slice(1).toLowerCase());
+const isEncodedCommandParameter = (word) => /^-[a-z]+$/i.test(word) && ('encodedcommand'.startsWith(word.slice(1).toLowerCase()) || word.toLowerCase() === '-ec');
 // The components a write must not name, however the path is built: the repository state and the session configuration.
 const PROTECTED_COMPONENTS = new Set(['.git', '.claude', '.claude.json']);
 function powershellWriteReason(command, config) {
