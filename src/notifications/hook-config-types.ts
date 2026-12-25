@@ -64,6 +64,8 @@ export interface HookNotificationConfig {
     escalation?: HookEventConfig;
     "compact-start"?: HookEventConfig;
     "cron-output"?: HookEventConfig;
+    "agent-stuck"?: HookEventConfig;
+    "script-message"?: HookEventConfig;
   };
   /** Global default template (fallback when event has no template) */
   defaultTemplate?: string;

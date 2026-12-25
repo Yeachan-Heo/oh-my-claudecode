@@ -26,7 +26,7 @@ const FRAME_OVERHEAD = Buffer.byteLength(frameUntrusted('', FRAME_META), 'utf8')
 
 const telegramSendFileSchema = {
   path: z.string().min(1).describe('Project file: relative to the project root, or absolute inside it.'),
-  caption: z.string().max(1024).optional(),
+  caption: z.string().max(1024).optional().describe('Caption, up to 1024 chars.'),
 };
 const argsSchema = z.object(telegramSendFileSchema);
 

@@ -1,0 +1,46 @@
+Resolved 64 packages in 1.2s
+  Downloading pkg-0-1.0.0-py3-none-any.whl (100 kB)
+  Downloading pkg-1-1.0.1-py3-none-any.whl (101 kB)
+  Downloading pkg-2-1.0.2-py3-none-any.whl (102 kB)
+  Downloading pkg-3-1.0.3-py3-none-any.whl (103 kB)
+  Downloading pkg-4-1.0.4-py3-none-any.whl (104 kB)
+  Downloading pkg-5-1.0.5-py3-none-any.whl (105 kB)
+  Downloading pkg-6-1.0.6-py3-none-any.whl (106 kB)
+  Downloading pkg-7-1.0.7-py3-none-any.whl (107 kB)
+  Downloading pkg-8-1.0.8-py3-none-any.whl (108 kB)
+  Downloading pkg-9-1.0.9-py3-none-any.whl (109 kB)
+  Downloading pkg-10-1.0.10-py3-none-any.whl (110 kB)
+  Downloading pkg-11-1.0.11-py3-none-any.whl (111 kB)
+  Downloading pkg-12-1.0.12-py3-none-any.whl (112 kB)
+  Downloading pkg-13-1.0.13-py3-none-any.whl (113 kB)
+  Downloading pkg-14-1.0.14-py3-none-any.whl (114 kB)
+  Downloading pkg-15-1.0.15-py3-none-any.whl (115 kB)
+  Downloading pkg-16-1.0.16-py3-none-any.whl (116 kB)
+  Downloading pkg-17-1.0.17-py3-none-any.whl (117 kB)
+  Downloading pkg-18-1.0.18-py3-none-any.whl (118 kB)
+  Downloading pkg-19-1.0.19-py3-none-any.whl (119 kB)
+  Downloading pkg-20-1.0.20-py3-none-any.whl (120 kB)
+  Downloading pkg-21-1.0.21-py3-none-any.whl (121 kB)
+  Downloading pkg-22-1.0.22-py3-none-any.whl (122 kB)
+  Downloading pkg-23-1.0.23-py3-none-any.whl (123 kB)
+  Downloading pkg-24-1.0.24-py3-none-any.whl (124 kB)
+  Downloading pkg-25-1.0.25-py3-none-any.whl (125 kB)
+  Downloading pkg-26-1.0.26-py3-none-any.whl (126 kB)
+  Downloading pkg-27-1.0.27-py3-none-any.whl (127 kB)
+  Downloading pkg-28-1.0.28-py3-none-any.whl (128 kB)
+  Downloading pkg-29-1.0.29-py3-none-any.whl (129 kB)
+  Using cached certifi-2023.11.17-py3-none-any.whl (162 kB)
+  Preparing packages...
+Installed 12 packages in 85ms
+ + pkg-0==1.0.0
+ + pkg-1==1.0.1
+ + pkg-2==1.0.2
+ + pkg-3==1.0.3
+ + pkg-4==1.0.4
+ + pkg-5==1.0.5
+ + pkg-6==1.0.6
+ + pkg-7==1.0.7
+ + pkg-8==1.0.8
+ + pkg-9==1.0.9
+ + pkg-10==1.0.10
+ + pkg-11==1.0.11

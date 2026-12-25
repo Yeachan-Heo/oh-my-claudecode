@@ -8,6 +8,7 @@ import { clearWorktreeCache, getOmcRoot } from "../../../lib/worktree-paths.js";
 import { clearFeishuTokenCache } from "../../../notifications/feishu.js";
 import {
   drainReviewNotifications,
+  feishuSenderFromEnv,
   inDeliveryWindow,
   loadReviewNotifyConfig,
   reviewNotifyDrainCommand,
@@ -153,6 +154,70 @@ describe("review-notify", () => {
     expect(lark.sends[0].receive_id).toBe(CHAT);
     expect(JSON.parse(lark.sends[0].content).text).toContain('<at user_id="ou_a">alice</at>');
     expect(lark.readbacks).toBe(1);
+  });
+
+  it("sends the reviewer notification with the steward token when the steward is configured", async () => {
+    const tokensRequested: string[] = [];
+    const sentWith: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes("/open-apis/auth/v3/tenant_access_token/internal")) {
+          const { app_id } = JSON.parse(String(init?.body)) as { app_id: string };
+          tokensRequested.push(app_id);
+          return jsonResponse({ code: 0, msg: "ok", tenant_access_token: `t-${app_id}`, expire: 7200 });
+        }
+        if (url.includes("/members")) {
+          return jsonResponse({ code: 0, msg: "ok", data: { has_more: false, items: [{ member_id: "ou_a", member_id_type: "open_id" }] } });
+        }
+        if (init?.method === "POST") {
+          sentWith.push((init.headers as Record<string, string>).Authorization);
+          return jsonResponse({ code: 0, msg: "ok", data: { message_id: "om_1" } });
+        }
+        return jsonResponse({
+          code: 0,
+          msg: "ok",
+          data: { items: [{ message_id: "om_1", msg_type: "text", body: { content: "{}" }, mentions: [{ id: "ou_a", id_type: "open_id", name: "alice" }] }] },
+        });
+      }),
+    );
+    const feishu = feishuSenderFromEnv({
+      OMC_FEISHU_PROVIDER: "1",
+      OMC_FEISHU_APP_ID: "cli_assistant",
+      OMC_FEISHU_APP_SECRET: "secret-a",
+      OMC_FEISHU_STEWARD_APP_ID: "cli_steward",
+      OMC_FEISHU_STEWARD_APP_SECRET: "secret-s",
+      OMC_FEISHU_DOMAIN: "lark",
+    });
+    const result = await sendReviewRequest(env({ feishu }), verified, "Checks the parser change.");
+
+    expect(result.results).toEqual([expect.objectContaining({ status: "sent_verified" })]);
+    expect(tokensRequested).toEqual(["cli_steward"]);
+    expect(sentWith).toEqual(["Bearer t-cli_steward"]);
+  });
+
+  it("ignores the steward variables while the Lark provider is off, so the assistant still sends", () => {
+    const feishu = feishuSenderFromEnv({
+      OMC_FEISHU_APP_ID: "cli_assistant",
+      OMC_FEISHU_APP_SECRET: "secret-a",
+      OMC_FEISHU_STEWARD_APP_ID: "cli_steward",
+      OMC_FEISHU_STEWARD_APP_SECRET: "secret-s",
+    });
+
+    expect(feishu).toEqual(expect.objectContaining({ appId: "cli_assistant", appSecret: "secret-a" }));
+  });
+
+  it("refuses a steward that shares the assistant appId", () => {
+    expect(() =>
+      feishuSenderFromEnv({
+        OMC_FEISHU_PROVIDER: "1",
+        OMC_FEISHU_APP_ID: "cli_same",
+        OMC_FEISHU_APP_SECRET: "secret-a",
+        OMC_FEISHU_STEWARD_APP_ID: "cli_same",
+        OMC_FEISHU_STEWARD_APP_SECRET: "secret-s",
+      }),
+    ).toThrow(/same appId/);
   });
 
   it("sends for a commented_verified request and records sent_verified", async () => {

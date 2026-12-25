@@ -56,6 +56,7 @@ describe("notification secrets helper", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllEnvs();
     vi.restoreAllMocks();
     for (const dir of directories.splice(0)) rmSync(dir, { recursive: true, force: true });
@@ -107,6 +108,33 @@ describe("notification secrets helper", () => {
     getNotificationConfig();
     getNotificationConfig();
     expect(runs(counter)).toBe(1);
+  });
+
+  it("gives a tool call the configured limit, so a helper slower than the hook budget still answers", async () => {
+    const { configDir } = sandbox(
+      'setTimeout(() => process.stdout.write("OMC_GITHUB_BOT_TOKEN=late\\n"), 1500);',
+      { helperTimeoutSeconds: 3 },
+    );
+    vi.stubEnv("CLAUDE_CONFIG_DIR", configDir);
+    const { loadSecretsHelper, NO_HOOK_BUDGET_MS } = await loadModules();
+    const result = loadSecretsHelper(NO_HOOK_BUDGET_MS);
+    expect(result.status).toBe("ok");
+    expect(result.values.OMC_GITHUB_BOT_TOKEN).toBe("late");
+  });
+
+  it("does not keep a failed helper run for the whole process: it runs again after 5 s", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-19T10:00:00Z"));
+    const { configDir, counter } = sandbox("process.exit(1);", {});
+    vi.stubEnv("CLAUDE_CONFIG_DIR", configDir);
+    const { loadSecretsHelper } = await loadModules();
+    expect(loadSecretsHelper().status).toBe("failed");
+    vi.setSystemTime(new Date("2026-12-19T10:00:04Z"));
+    expect(loadSecretsHelper().status).toBe("failed");
+    expect(runs(counter)).toBe(1);
+    vi.setSystemTime(new Date("2026-12-19T10:00:06Z"));
+    loadSecretsHelper();
+    expect(runs(counter)).toBe(2);
   });
 
   it("does not run the helper without the switch", async () => {

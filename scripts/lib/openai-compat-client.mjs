@@ -9,14 +9,13 @@
  * docs/architecture/openai-compat-profiles.md, docs/public/usage/gemini-provider.mdx, openrouter-provider.mdx).
  */
 import { createHash } from 'node:crypto';
-import { createRequire } from 'node:module';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { keysFor } from './endpoint-profiles.mjs';
+import { providerLib } from './provider-lib.mjs';
 
-const require = createRequire(import.meta.url);
-const { mask } = require('../provider/lib/redact.cjs');
+const { mask } = providerLib('redact.cjs');
 
 const DEFAULT_TIMEOUT_MS = 120000;
 const DEFAULT_HOLD_MS = 90 * 1000;

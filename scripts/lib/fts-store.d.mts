@@ -159,6 +159,12 @@ export function listSources(
   options?: { session?: string | null; limit?: number },
 ): { sha: string; kind: string; tool: string | null; created: number; bytes: number }[];
 
+/** Whether the store holds a source of this kind for this session; false for a null store. */
+export function hasSource(
+  store: FtsStore | null,
+  options: { session?: string | null; kind: string },
+): boolean;
+
 /**
  * Reads a stored source by its sha prefix. Returns null for an unknown sha, a null store or a damaged index. Throws a TypeError
  * for a malformed sha or option, and a SyntaxError for an invalid `pattern`.
@@ -191,3 +197,12 @@ export function setMeta(store: FtsStore | null, key: string, value: string): voi
  * index is off or has no files.
  */
 export function pruneFtsStores(stateRoot: string, now?: number): number;
+
+/**
+ * Total bytes of the documents of one kind (`doc:<label>`), the `[path]` line not counted; 0 when there are none. Null for a null
+ * store or a damaged index. Throws a TypeError for a kind that does not start with tool:, run: or doc:.
+ */
+export function kindBytes(store: FtsStore | null, kind: string): number | null;
+
+/** The texts of the documents of one kind, oldest first, each without its `[path]` line; [] for none, null for a null store or a damaged index. */
+export function kindTexts(store: FtsStore | null, kind: string): string[] | null;
