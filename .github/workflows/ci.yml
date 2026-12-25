@@ -82,16 +82,41 @@ jobs:
         if: matrix.shard == 1
         run: npm exec vitest -- run tests/perf/subagent-lock.bench.ts --fileParallelism=false --maxWorkers=1
 
-  # Required check. Passes only when every shard succeeded; fails when a shard failed, was cancelled, or was skipped.
+  # Required check. Passes only when every shard and the Node 22 fallback job succeeded; fails when one failed, was cancelled, or was skipped.
   test:
     name: Test
     if: always() && (github.event_name != 'push' || github.ref_type != 'tag')
-    needs: test-shard
+    needs: [test-shard, sqlite-fallback]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Require every test shard to succeed
-        run: test "${{ needs.test-shard.result }}" = "success"
+        run: test "${{ needs.test-shard.result }}" = "success" && test "${{ needs.sqlite-fallback.result }}" = "success"
+
+  # The stores fall back to node:sqlite when better-sqlite3 does not load (scripts/lib/sqlite-engine.mjs). The `test-shard` jobs
+  # run on Node 20, where that fallback does not exist, so this job runs the fallback suites on Node 22. There they fail, not
+  # skip, when node:sqlite does not load.
+  sqlite-fallback:
+    name: SQLite fallback (Node 22)
+    if: github.event_name != 'push' || github.ref_type != 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run the node:sqlite fallback suites
+        run: npx vitest run src/__tests__/sqlite-engine.test.ts src/__tests__/sqlite-engine-forced.test.ts
 
   browser-launcher:
     # The browser launcher needs Node.js 22 or newer (scripts/lib/browser-session.mjs). The `test-shard` jobs run on Node 20,
