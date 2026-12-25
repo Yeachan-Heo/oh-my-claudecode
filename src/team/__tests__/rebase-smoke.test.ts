@@ -379,7 +379,7 @@ describe('merge skips a worker whose .git points at a foreign worktree', () => {
   });
 
   it('keeps the commit of the worker with the foreign .git out of the merge branch', async () => {
-    handle = await startMergeOrchestrator(makeConfig(fixture));
+    handle = await startMergeOrchestrator(makeConfig(fixture, { pollIntervalMs: 3_600_000 }));
     await handle.registerWorker('worker-1');
     await handle.registerWorker('worker-2');
 
