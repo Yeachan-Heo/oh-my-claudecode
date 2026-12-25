@@ -641,7 +641,7 @@ const openingsDir = (env = process.env) => {
 // of those the ones that held back every point, `other` = openings for any other reason, `minutes` = the union of
 // [ts, until] of the no-response openings clipped to the window (an opening that began up to 30 minutes before the
 // window and reaches into it counts for its part in the window). With `prune`, files older than 7 days than `wall`
-// are removed (the compaction module writes there too and does not clean up).
+// are removed.
 export function countOpenings(dir, since, until, { prune = false, wall = Date.now() } = {}) {
   const out = { timeouts: 0, timeoutsAll: 0, other: 0, minutes: 0 };
   const spans = [];
