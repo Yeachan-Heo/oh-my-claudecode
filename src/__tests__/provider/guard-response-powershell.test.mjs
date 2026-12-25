@@ -117,8 +117,12 @@ describe('Windows shell hosts that write to a protected path behind a Bash call'
     'echo ${a:-((} | cat <<EOF && echo ${b:-))}\n"\nEOF\npwsh -c "Set-Content .git/x y"',
     'echo ${a/((/x} | cat <<EOF ${b/))/y}\n"\nEOF\npwsh -c "Set-Content .git/x y"',
     '[[ x =~ [((] ]] && cat <<EOF && [[ x =~ [))] ]]\n"\nEOF\npwsh -c "Set-Content .git/x y"',
+    '((echo [) | cat <<EOF && (echo ]))\n"\nEOF\npwsh -c "Set-Content .git/x y"',
+    '((echo [) | cat <<-EOF && (echo ]))\n\t"\n\tEOF\npwsh -c "Set-Content .git/x y"',
+    'echo $((x<<EOF))\npwsh -c "Set-Content .git/x y"\nEOF',
   ];
   const no = [
+    'echo $((1<<4))\necho 4',
     'pwsh -c Set-Content a; cat .git/config',
     'echo pwsh .git/x',
     'git commit -m "pwsh -c Set-Content .git/x"',

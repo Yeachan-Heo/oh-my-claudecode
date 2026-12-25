@@ -2400,11 +2400,45 @@ const ENV_VALUE_OPTIONS = new Set(['-u', '-C', '-S', '--unset', '--chdir', '--sp
 // A here-string (<<<) is not a here-document.
 const HEREDOC_OPERATOR = /(?<!<)<<-?[ \t]*(?:\\?([\w-]+)|(["'])([^"'\r\n]+)\2)/y;
 // The here-document that starts with the << at i: { end, delim } (delim is the word or the quoted text), or null. A shift of arithmetic is none.
-function heredocAt(command, i) {
+// How the << at i reads: null (no here-document operator), or { end, delim, reading }. reading is 'doc' (a here-document), 'shift' (an arithmetic
+// shift with no later line equal to its delimiter; trimmed lines are compared) or 'ambiguous' (an arithmetic shift with such a line: both readings are checked).
+function heredocReading(command, i) {
   HEREDOC_OPERATOR.lastIndex = i;
   const m = HEREDOC_OPERATOR.exec(command);
-  if (!m || isArithmeticShift(command, i)) return null;
-  return { end: i + m[0].length, delim: m[1] ?? m[3] };
+  if (!m) return null;
+  const delim = m[1] ?? m[3];
+  // A later line starts after the line of i, so its start is greater than i; the map keeps the last such start per trimmed line text.
+  const reading = !isArithmeticShift(command, i) ? 'doc' : (lastLineStarts(command).get(delim) ?? -1) > i ? 'ambiguous' : 'shift';
+  return { end: i + m[0].length, delim, reading };
+}
+// The here-document that starts with the << at i: { end, delim } (delim is the word or the quoted text), or null. A shift is none; an ambiguous <<
+// is a here-document unless ambiguousAsShift is set.
+function heredocAt(command, i, ambiguousAsShift = false) {
+  const r = heredocReading(command, i);
+  if (!r || r.reading === 'shift' || (r.reading === 'ambiguous' && ambiguousAsShift)) return null;
+  return { end: r.end, delim: r.delim };
+}
+// Whether some << of the command is ambiguous (see heredocReading).
+function hasAmbiguousShift(command) {
+  for (let k = command.indexOf('<<'); k >= 0; k = command.indexOf('<<', k + 1)) {
+    if (heredocReading(command, k)?.reading === 'ambiguous') return true;
+  }
+  return false;
+}
+// For each line text (trimmed) of the command, the start of its last line. Built once per command, in one pass over its lines.
+let lineStarts = { command: '', last: new Map() };
+function lastLineStarts(command) {
+  if (lineStarts.command !== command) {
+    const last = new Map();
+    for (let start = 0; start <= command.length; ) {
+      let end = command.indexOf('\n', start);
+      if (end < 0) end = command.length;
+      last.set(command.slice(start, end).trim(), start);
+      start = end + 1;
+    }
+    lineStarts = { command, last };
+  }
+  return lineStarts.last;
 }
 // The << at i is a shift of an arithmetic command (( )) or $(( )) when a (( opens before it and a )) closes after it on the same line, each within
 // ARITHMETIC_SCAN characters. The text between them has no quote, backtick, ;, #, backslash, brace or line break, and its parentheses and square brackets are balanced.
@@ -2457,7 +2491,7 @@ function hostWord(command, at, closes) {
 
 // The end of the fragment of a host: the first ;, &, | or line break outside quotes. A backslash or a caret escapes a separator.
 // `quote` is the open quote at `from`. \" closes only a quote that \" opened. A here-document body belongs to the fragment.
-function fragmentEnd(command, from, quote) {
+function fragmentEnd(command, from, quote, ambiguousAsShift) {
   let open = quote;
   let i = from;
   for (; i < command.length; i++) {
@@ -2477,7 +2511,7 @@ function fragmentEnd(command, from, quote) {
   }
   if (i >= command.length) return command.length;
   let doc = null;
-  for (let k = from; k < i && !doc; k++) if (command[k] === '<') doc = heredocAt(command, k);
+  for (let k = from; k < i && !doc; k++) if (command[k] === '<') doc = heredocAt(command, k, ambiguousAsShift);
   if (!doc) return i;
   const lineEnd = command.indexOf('\n', i);
   if (lineEnd < 0) return command.length;
@@ -2495,7 +2529,7 @@ function fragmentEnd(command, from, quote) {
 // quote, which no separator splits; the code of a quote that sh -c, bash -c or eval runs, which its separators split. Each frame keeps the state
 // of its segment: start (a host here runs), wrap (a wrapper runs the next word) or other (no host here runs). A comment is no command; the body of
 // a here-document is read as commands, since a shell may run it, but its quotes are text.
-function commandScanner(command) {
+function commandScanner(command, ambiguousAsShift) {
   const frames = [newFrame('root', '', false)];
   const heredocs = []; // the delimiters of here-documents whose bodies follow
   let pos = 0;
@@ -2618,7 +2652,7 @@ function commandScanner(command) {
         return i + 1;
       }
       if (c === '<' && next === '<') {
-        const doc = heredocAt(command, i);
+        const doc = heredocAt(command, i, ambiguousAsShift);
         if (doc) {
           heredocs.push(doc.delim);
           startToken(f, i);
@@ -2691,8 +2725,14 @@ function commandScanner(command) {
 function windowsShellFragments(command) {
   const names = [...command.matchAll(WINDOWS_SHELL_NAME)];
   if (names.length === 0) return [];
+  // An ambiguous << is read both ways: the command is refused if either reading refuses it. Only such a command is read twice.
+  const readings = hasAmbiguousShift(command) ? [false, true] : [false];
+  return readings.flatMap((ambiguousAsShift) => shellFragmentsOf(command, names, ambiguousAsShift));
+}
+// The fragments of the hosts in one reading of the command (see windowsShellFragments).
+function shellFragmentsOf(command, names, ambiguousAsShift) {
   // One pass over the command gives, for every position, whether a quote there closes a text and whether a command word may start there.
-  const scan = commandScanner(command);
+  const scan = commandScanner(command, ambiguousAsShift);
   const closes = new Uint8Array(command.length + 1);
   const runs = new Uint8Array(command.length + 1);
   for (let q = 0; q < command.length; q++) {
@@ -2715,7 +2755,7 @@ function windowsShellFragments(command) {
   for (const h of hosts) {
     if (h.index < last) continue;
     const quote = h.word.quote && command[h.nameEnd] === h.word.quote ? h.word.quote : '';
-    const end = fragmentEnd(command, h.nameEnd, quote);
+    const end = fragmentEnd(command, h.nameEnd, quote, ambiguousAsShift);
     const fragment = command.slice(h.index, end);
     last = end;
     fragments.push({ start: h.index, end, text: /\bcmd(?:\.exe)?(?![\w-])/i.test(fragment) ? fragment.replace(/\^/g, '') : fragment });
