@@ -89,6 +89,34 @@ describe('ast tool pattern validation', () => {
     expect(text).toContain('sample.py');
   });
 
+  it('rejects a pattern tree-sitter cannot parse instead of aborting the process (python)', async () => {
+    const directory = createProject({ 'sample.py': 'x = 1\n' });
+
+    const result = await astGrepSearchTool.handler({
+      pattern: 'let $X = $Y',
+      language: 'python',
+      path: directory,
+    });
+
+    const text = result.content[0]?.text ?? '';
+    expect(text).toContain('Patterns must be valid AST nodes for the language');
+    expect(text).not.toContain('No matches found');
+  });
+
+  it('rejects a pattern tree-sitter cannot parse instead of aborting the process (go)', async () => {
+    const directory = createProject({ 'sample.go': 'package main\n\nfunc main() {}\n' });
+
+    const result = await astGrepSearchTool.handler({
+      pattern: 'let $X = $Y',
+      language: 'go',
+      path: directory,
+    });
+
+    const text = result.content[0]?.text ?? '';
+    expect(text).toContain('Patterns must be valid AST nodes for the language');
+    expect(text).not.toContain('No matches found');
+  });
+
   it('rejects an invalid replace pattern without modifying the file', async () => {
     const directory = createProject({ 'sample.ts': 'run();\n' });
     const file = join(directory, 'sample.ts');

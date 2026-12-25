@@ -218,6 +218,16 @@ export function preProcessAstPattern(language: string, pattern: string): string 
 /**
  * Reject patterns that @ast-grep/napi would abort on before calling findAll().
  */
+/**
+ * True when the tree has an ERROR node, or a zero-width leaf with a kind, which tree-sitter inserts for a MISSING token.
+ */
+function hasParseError(node: import("@ast-grep/napi").SgNode): boolean {
+  if (node.kind() === "ERROR") return true;
+  const children = node.children();
+  if (children.length === 0) return node.kind() !== "" && node.text() === "";
+  return children.some(hasParseError);
+}
+
 export function assertValidAstPattern(
   sg: typeof import("@ast-grep/napi"),
   lang: import("@ast-grep/napi").Lang,
@@ -225,15 +235,9 @@ export function assertValidAstPattern(
   pattern: string,
 ): void {
   const root = sg.parse(lang, preProcessAstPattern(language, pattern)).root();
-  const children = root.children();
-  const second = children[1];
-  const isSingleNode =
-    children.length === 1 ||
-    (children.length === 2 &&
-      second !== undefined &&
-      (second.kind() === "" || second.text() === ""));
-
-  if (!isSingleNode) {
+  // The empty node that ends the line is not a pattern node.
+  const topLevel = root.children().filter((node) => node.text() !== "");
+  if (hasParseError(root) || topLevel.length !== 1) {
     throw new Error("Patterns must be valid AST nodes for the language");
   }
 }
