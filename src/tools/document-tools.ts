@@ -23,6 +23,18 @@ const MAX_ERROR_BYTES = 1024;
 /** The binary Office formats: reading one runs LibreOffice, so it needs OMC_ENABLE_LEGACY_OFFICE=1. */
 const LEGACY_KINDS: readonly string[] = ['doc', 'xls', 'ppt'];
 
+/**
+ * The working directory for the Read rules of the settings. A git probe is not needed to read the file, so when git is
+ * not available (no git on PATH, or no repository) the process directory stands in for the project.
+ */
+function ruleCwd(): string {
+  try {
+    return validateWorkingDirectory();
+  } catch {
+    return process.cwd();
+  }
+}
+
 export const documentReadTool: ToolDefinition<{
   path: z.ZodString;
   offset: z.ZodOptional<z.ZodNumber>;
@@ -47,7 +59,7 @@ export const documentReadTool: ToolDefinition<{
         return singleErrorBlock(`${args.path} is a legacy Office file: reading it runs LibreOffice, so it needs OMC_ENABLE_LEGACY_OFFICE=1.`);
       }
       const file = resolveToolFile(args.path, { insideProject: false });
-      const refusal = readRuleRefusal(file, validateWorkingDirectory(), getClaudeConfigDir());
+      const refusal = readRuleRefusal(file, ruleCwd(), getClaudeConfigDir());
       if (refusal !== null) {
         return singleErrorBlock(`document_read refuses ${args.path}: ${refusal}.`);
       }

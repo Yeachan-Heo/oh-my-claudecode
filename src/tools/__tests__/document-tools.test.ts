@@ -1137,11 +1137,7 @@ describe('document_read on legacy Office files', () => {
   });
 });
 
-describe('document_read is an opt-in group', () => {
-  it('is not registered by default', () => {
-    expect(buildOptInTools({}).map((tool) => tool.name)).not.toContain('document_read');
-  });
-
+describe('document_read is a default-on group', () => {
   it('is registered by default and when OMC_ENABLE_TOOLS names it, and hidden when OMC_DISABLE_TOOLS names it', () => {
     expect(buildOptInTools({}).map((tool) => tool.name)).toEqual(['document_read']);
     expect(buildOptInTools({ OMC_ENABLE_TOOLS: 'document' }).map((tool) => tool.name)).toEqual(['document_read']);
