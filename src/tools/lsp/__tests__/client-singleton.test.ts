@@ -1,3 +1,6 @@
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 describe('lspClientManager singleton', () => {
@@ -31,6 +34,28 @@ describe('lspClientManager signal cleanup', () => {
       for (const listener of saved) process.on('SIGTERM', listener);
     }
   }
+
+  it('registers the signal cleanup when runWithClientLease creates the first client', async () => {
+    const { LspClient, LspClientManager } = await import('../client.js');
+    await withoutSigtermListeners(async () => {
+      vi.spyOn(LspClient.prototype, 'connect').mockResolvedValue(undefined);
+      vi.spyOn(LspClient.prototype, 'disconnect').mockResolvedValue(undefined);
+      const forceKill = vi.spyOn(LspClient.prototype, 'forceKill').mockImplementation(() => {});
+      const manager = new LspClientManager();
+      const workspace = mkdtempSync(join(tmpdir(), 'omc-lsp-lease-'));
+      try {
+        expect(process.listenerCount('SIGTERM')).toBe(0);
+        await manager.runWithClientLease(join(workspace, 'a.ts'), async () => undefined);
+        expect(process.listenerCount('SIGTERM')).toBe(1);
+
+        process.emit('SIGTERM');
+        expect(forceKill).toHaveBeenCalledOnce();
+      } finally {
+        await manager.disconnectAll();
+        vi.restoreAllMocks();
+      }
+    });
+  });
 
   it('registers no signal listeners at construction; the first server start registers them', async () => {
     const { LspClientManager } = await import('../client.js');
