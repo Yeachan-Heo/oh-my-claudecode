@@ -21,6 +21,7 @@ export const A2A_TASK_MAX_BYTES = 4096;
 
 /** The session context the server passes to a handler as its second argument. */
 interface ToolContext {
+  signal?: AbortSignal;
   workingDirectory?: string;
 }
 
