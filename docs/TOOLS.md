@@ -1826,6 +1826,10 @@ Runs one named task on a cheaper model of the profile. The worker reads the proj
 
 Paths must lie inside the project root. Components `.git`, `.claude` and `.omc`, and key files (`.env*`, `*.pem`, `id_rsa*`), are refused.
 
+A call with a `target` is judged by the OMC write guards like a `Write` of that file (freeze, planner and plan phase write guards, generated-file guard, TDD guard, file locks; see `docs/HOOKS.md`).
+
+The files go to the provider of the profile. Before that, known secret shapes in them (private key blocks, common token and API key formats, quoted passwords) are replaced by `[REDACTED]`. `generate` refuses such a file instead, so that the marker is not written into a target. A secret of another shape, for example an unquoted `password: value`, is sent as it is, and the `Read` deny rules of Claude Code do not apply to this tool.
+
 ```
 offload_task(task="sum", text="What does the build script do?", files=["scripts/build.sh"])
 ```
