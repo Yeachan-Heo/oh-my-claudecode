@@ -463,7 +463,7 @@ docsCmd
     process.exit(docsExportCommand(file, options));
   });
 
-removedCommand(program, 'sparkshell', 'Run the command with plain Bash; Claude Code saves long output to a file and shows a preview.');
+removedCommand(program, 'sparkshell', 'Run the command with plain Bash.');
 
 
 /**
@@ -1468,10 +1468,13 @@ Note:
     }
   });
 
-// Teleport still works in this release. Its notice goes to stderr only, so --json and list output stay unchanged.
-teleportCmd.hook('preAction', () => {
-  console.error("omc teleport is removed in the next major release. Use `claude --worktree \"#123\"` or `claude --worktree <name>` instead.");
-});
+// Teleport still works in this release. The notice goes to stderr only, so --json and list output stay unchanged.
+// preAction covers `teleport <ref>`; preSubcommand covers `teleport list` and `teleport remove`.
+const teleportNotice = (): void => {
+  console.error('omc teleport is removed in the next major release. Use `claude --worktree "#123"` or `claude --worktree <name>` instead.');
+};
+teleportCmd.hook('preAction', teleportNotice);
+teleportCmd.hook('preSubcommand', teleportNotice);
 
 teleportCmd
   .command('list')
