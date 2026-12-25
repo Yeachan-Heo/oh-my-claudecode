@@ -129,6 +129,8 @@ import {
   memorySearchCommand,
   memoryStatusCommand,
 } from './commands/memory.js';
+import { registerMemoryBundleCommands } from './commands/memory-bundle.js';
+import { registerMemoryBackupCommands } from './commands/memory-backup.js';
 import { instructionsCommand } from './commands/instructions.js';
 import { sessionTimelineCommand } from './commands/session-timeline.js';
 import { sessionTurnsCommand } from './commands/session-turns.js';
@@ -2100,6 +2102,9 @@ memorySkillsCmd
   .action(() => {
     process.exit(runAutoMemoryCommand(['skills', 'list']));
   });
+
+registerMemoryBundleCommands(memoryCmd);
+registerMemoryBackupCommands(memoryCmd);
 
 memorySkillsCmd
   .command('promote <name>')

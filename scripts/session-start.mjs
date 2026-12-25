@@ -26,6 +26,11 @@ import { isModelOverlayEnabled, prepareOverlay, recordsSessionModel, resolveSess
 import { clearReadDedupSession, readDedupEnabled } from './lib/read-dedup.mjs';
 import { quotaHorizonNote } from './lib/quota-horizon.mjs';
 import { offRecordMarkedSync } from './lib/off-record-gate.mjs';
+import { startObserverInBackground } from './lib/observer-launch.mjs';
+import { startMemoryBackupInBackground, startWatchRootsInBackground } from './lib/memory-session-launch.mjs';
+import { observationIndexLines, INDEX_ROWS } from './lib/observation-index.mjs';
+import { clearBridgeContext } from './lib/memory-bridge.mjs';
+import { closeEvents, eventsDbPath, observationRows, observationsOn, openEvents, unmarkSessionEnded } from './lib/observation-store.mjs';
 import { ensureBaseline, hookIntegrityMode, integrityStateDir } from './lib/hook-integrity.mjs';
 import { repoMapStartBudgetChars, repoMapStartEnabled, repoMapStartTokens } from './lib/repo-map-config.mjs';
 import {
@@ -65,10 +70,6 @@ import {
   toolSearchDisabled,
 } from './lib/mcp-health.mjs';
 import { childEnv } from './lib/windows-search.mjs';
-import { startObserverInBackground } from './lib/observer-launch.mjs';
-import { observationIndexLines, INDEX_ROWS } from './lib/observation-index.mjs';
-import { clearBridgeContext } from './lib/memory-bridge.mjs';
-import { closeEvents, eventsDbPath, observationRows, observationsOn, openEvents, unmarkSessionEnded } from './lib/observation-store.mjs';
 import { explicitMode, resolveMode } from './lib/memory-modes.mjs';
 import { shouldRegisterSkillCuratorSession, shouldSpawnSkillCuratorChild } from './lib/skill-curator-spawn.mjs';
 import { SEMANTIC_INDEX_BUILD_FLAG, startSemanticIndexBuild } from './lib/semantic-index-start.mjs';
@@ -2493,6 +2494,9 @@ async function main() {
     if (!offRecord) startSemanticIndexBuild(directory, { script: __filename });
     // Nor does it start a tuner run: the run sends session transcripts to a model.
     if (!offRecord) await startTunerInBackground(directory, sessionId);
+    // Memory jobs: a snapshot when the newest one is due (OMC_MEMORY_BACKUP=1) and the watch-root import (OMC_MEMORY_WATCH_ROOTS).
+    startMemoryBackupInBackground({ projectRoot: directory, omcRoot });
+    startWatchRootsInBackground({ directory });
     let messages = [];
     const userMessages = [];
     let pendingRestore = null;

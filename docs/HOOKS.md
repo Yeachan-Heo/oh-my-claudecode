@@ -1722,7 +1722,8 @@ Set `OMC_OBSERVATIONS=1` to record what the tools did and turn it into observati
 |----------|---------|-------------|
 | `OMC_OBSERVATIONS` | (unset, off) | `1` turns the capture, the observer, the index, the memory bridge and the corpus commands on. Any other value leaves them off. |
 | `OMC_OBSERVER_MAX_CALLS` | `10` | Successful model calls the observer may make for one session; failed calls are not counted. Events beyond the limit are dropped from the queue when the session has ended, since no call would process them; a live session keeps them until then. |
-| `OMC_MEMORY_WATCH_ROOTS` | (unset) | Comma-separated absolute folders whose reads and listings get the observation index in the memory bridge, in addition to Claude Code's native memory folders. |
+| `OMC_MEMORY_WATCH_ROOTS` | (unset) | Comma-separated absolute folders whose reads and listings get the observation index in the memory bridge, in addition to Claude Code's native memory folders. The same folders feed `omc memory import --from watch`. |
+| `OMC_MEMORY_WATCH_IMPORT` | (unset, off) | `1` imports the Markdown files of `OMC_MEMORY_WATCH_ROOTS` into the project wiki at each session start. Any other value leaves that import off; the roots still feed the observation index. |
 
 The observer needs `better-sqlite3`; without it the capture does nothing, and `omc memory corpus` prints the remedy `npm rebuild better-sqlite3`.
 
