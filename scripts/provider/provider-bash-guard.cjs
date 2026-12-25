@@ -2286,6 +2286,19 @@ function gitWriteReason(args) {
 const FILE_TOOLS = new Set(['Read', 'Edit', 'Write', 'Grep', 'Glob', 'MultiEdit', 'NotebookEdit']);
 // Tools whose `tool_input.command` is a shell command the host runs: Bash, PowerShell, and Monitor (a watch that runs its command the same way). All get the same command rules.
 const COMMAND_TOOLS = new Set(['Bash', 'Monitor', 'PowerShell']);
+// PowerShell writes: the cmdlets, their short aliases and the redirections name their target as a word, and the backslash is the path separator there.
+// The command is read with `\` as `/`, split into words, and a word that names a protected path (the supervision configuration, an extra protected
+// directory, a .git component) is a denial. A word that starts with `-` is a parameter, not a path.
+const POWERSHELL_WRITE = /(?<![\w-])(?:set-content|add-content|out-file|clear-content|set-item|new-item|remove-item|copy-item|move-item|rename-item|tee-object|export-csv|export-clixml|sc|ac|ni|ri|rm|rd|rmdir|del|erase|cpi|cp|copy|mi|mv|move|ren|rni|tee)(?![\w-])|>/i;
+function powershellWriteReason(command, config) {
+  if (!POWERSHELL_WRITE.test(command)) return null;
+  for (const word of command.replace(/\\/g, '/').split(/[\s'"`;,()|&{}=<>]+/)) {
+    if (!word || word.startsWith('-')) continue;
+    if (writesSupervision(word) || inExtraPaths(word, config)) return `write to the supervision configuration (PowerShell ${word})`;
+    if (writesGit(word)) return `write to a .git component of the repository (PowerShell ${word}); a hook written by the worker would run at the lead's next commit`;
+  }
+  return null;
+}
 const FORBIDDEN_COMPONENTS = new Set(['.git', '.claude', '.omc']);
 const underDirectory = (path, dir) => { const s = String(path).replace(/\/+$/, ''); const d = String(dir).replace(/\/+$/, ''); return s === d || s.startsWith(`${d}/`); };
 // The path restriction applies only to executors: the base comes from OMC_PROVIDER_FILE_ROOT (explicit) or OMC_TEAM_WORKTREE_PATH (omc team);
@@ -2337,6 +2350,7 @@ function guardResponse(data, env = process.env) {
     if (COMMAND_TOOLS.has(tool)) {
       const command = String(input?.tool_input?.command ?? '');
       w = reason(command, config) || (config.scope === 'worker' ? bashWritesSupervision(command, config) : null);
+      if (!w && tool === 'PowerShell' && config.scope === 'worker') w = powershellWriteReason(command, config);
     } else if (FILE_TOOLS.has(tool)) {
       const path = String(input?.tool_input?.file_path ?? input?.tool_input?.notebook_path ?? '');
       const writeTool = tool !== 'Read' && tool !== 'Grep' && tool !== 'Glob'; // Edit, Write, MultiEdit, NotebookEdit: the supervision rule
