@@ -7,11 +7,13 @@
  * A written page carries the sources tag `import:gbrain:<digest>` of its gbrain page. A later run replaces that page when gbrain changed
  * it. A page of another origin under the same title is never touched: the gbrain page is written beside it, under a title that ends with
  * the gbrain slug. Five `gbrain get` failures in a row stop the import.
+ * With the memory guard on, a page whose title or text matches the blacklist stops the import; that page is not written or recorded.
  * The design follows claude-mem's gbrain import (src/integrations/gbrain-import, Apache-2.0).
  */
 import { existsSync, mkdirSync, readFileSync, renameSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
+import { assertNotBlacklisted } from '../../lib/memory-guard/blacklist.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import {
   appendLogUnsafe,
@@ -340,13 +342,15 @@ export async function importGbrainPages(options: GbrainImportOptions): Promise<G
     if (fetched.page.compiledTruth.trim() === '' && fetched.page.timeline.trim() === '') {
       report.skippedEmpty += 1;
     } else {
-      const outcome = placePage(
-        options.projectRoot,
-        fetched.page.title || page.title || page.slug,
-        page,
-        pageText(fetched.page, page.slug),
-        new Date().toISOString(),
-      );
+      const title = fetched.page.title || page.title || page.slug;
+      const body = pageText(fetched.page, page.slug);
+      // Before the write: a text on the blacklist refuses the import, as it does for the other import sources.
+      try {
+        assertNotBlacklisted(options.projectRoot, [title, body]);
+      } catch (error) {
+        throw new Error(`${(error as Error).message} in import item ${sourceTagOf(page)} "${title}"`);
+      }
+      const outcome = placePage(options.projectRoot, title, page, body, new Date().toISOString());
       if (outcome === 'title-taken') report.titleTaken += 1;
       else report.wikiPagesWritten += 1;
     }

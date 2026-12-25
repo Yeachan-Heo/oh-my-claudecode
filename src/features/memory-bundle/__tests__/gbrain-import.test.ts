@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { importGbrainPages } from '../gbrain-import.js';
 import { ingestKnowledge } from '../../../hooks/wiki/ingest.js';
+import { addBlacklistEntry } from '../../../lib/memory-guard/blacklist.js';
 import { listPages, readPage, resolvePageFilename } from '../../../hooks/wiki/storage.js';
 
 const FAKE_GBRAIN = `#!/bin/sh
@@ -103,6 +104,16 @@ afterEach(() => {
 const base = () => ({ projectRoot: project, bin, ownPrefix: 'omc' });
 
 describe('importGbrainPages', () => {
+  it('stops at a page on the memory blacklist and neither writes nor records it', async () => {
+    vi.stubEnv('OMC_MEMORY_GUARD', '1');
+    addBlacklistEntry(project, { pattern: 'in negotiation', kind: 'substring', reason: 'test' });
+    await expect(importGbrainPages({ ...base(), apply: true })).rejects.toThrow(/^BLACKLISTED:bl-[0-9a-f]{8} in import item import:gbrain:\S+ "deals-acme"$/);
+    expect(wikiText()).toContain('Ana runs the platform team.');
+    expect(wikiText()).not.toContain('Acme');
+    expect(readFileSync(stateFile(), 'utf8')).toContain('people-ana');
+    expect(readFileSync(stateFile(), 'utf8')).not.toContain('deals-acme');
+  });
+
   it('previews without writing: 2 new, 1 own export, no wiki page', async () => {
     const report = await importGbrainPages({ ...base(), apply: false });
     expect(report).toMatchObject({ listed: 3, fresh: 2, own: 1, wikiPagesWritten: 0 });
