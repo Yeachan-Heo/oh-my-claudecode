@@ -5,9 +5,9 @@
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 import { savingsLogPath } from '../../scripts/lib/compress-savings-log.mjs';
 import { originalPath } from '../../scripts/lib/tool-output-compress.mjs';
@@ -318,6 +318,16 @@ describe('ctx_stats: sums of ctx_compress', () => {
 
   it('reports zero compressions when nothing was compressed in the session', async () => {
     const text = replyText(await withEnv({ OMC_SESSION_ID: 'sess-empty' }, () => stats({})));
+    expect(text).toContain('scope=session: compressions=0');
+  });
+
+  it('leaves out rows older than the retention, also when nothing has pruned the log', async () => {
+    const file = savingsLogPath(getOmcRoot(sandbox.root));
+    const old = { ts: new Date(Date.now() - 31 * 86_400_000).toISOString(), session: 'sess-old', tool: 'ctx_compress', before: 9000, after: 100 };
+    mkdirSync(dirname(file), { recursive: true });
+    appendFileSync(file, `${JSON.stringify(old)}\n`);
+
+    const text = replyText(await withEnv({ OMC_SESSION_ID: 'sess-old' }, () => stats({})));
     expect(text).toContain('scope=session: compressions=0');
   });
 

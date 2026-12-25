@@ -530,7 +530,7 @@ describe('jev-breaker library', () => {
     expect(existsSync(join(settings.dir, 'breaker.json.lock'))).toBe(false);
   }, 30_000);
 
-  it('waits for the lock only until shortly before the hook kills the resolver; a stale or released lock is taken over and removed', () => {
+  it('waits for the lock only until shortly before the hook kills the resolver; a stale lock is taken over and removed', () => {
     const settings = breakerSettings({ OMC_JEV_BREAKER: '1', OMC_JEV_BREAKER_DIR: caseDir }, ENDPOINT, 'k');
     mkdirSync(settings.dir, { recursive: true });
     const lock = join(settings.dir, 'breaker.json.lock');
