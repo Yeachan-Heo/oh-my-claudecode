@@ -41,7 +41,7 @@ describe('trace-tools', () => {
 
     it('should format agent events in timeline', async () => {
       appendReplayEvent(testDir, 'test-sess', { agent: 'abc1234', event: 'agent_start', agent_type: 'executor', task: 'Fix bug' });
-      appendReplayEvent(testDir, 'test-sess', { agent: 'abc1234', event: 'tool_end', tool: 'Read', duration_ms: 100 });
+      appendReplayEvent(testDir, 'test-sess', { agent: 'abc1234', event: 'file_touch', file: 'src/a.ts' });
       appendReplayEvent(testDir, 'test-sess', { agent: 'abc1234', event: 'agent_stop', success: true, duration_ms: 5000 });
 
       const result = await traceTimelineTool.handler({ sessionId: 'test-sess', workingDirectory: testDir });
@@ -51,8 +51,8 @@ describe('trace-tools', () => {
       expect(text).toContain('AGENT');
       expect(text).toContain('executor started');
       expect(text).toContain('Fix bug');
-      expect(text).toContain('TOOL');
-      expect(text).toContain('Read');
+      expect(text).toContain('FILE');
+      expect(text).toContain('src/a.ts');
     });
 
     it('formats untracked synthetic agent stops distinctly', async () => {
@@ -70,17 +70,13 @@ describe('trace-tools', () => {
     });
 
     it('should format flow trace events in timeline', async () => {
-      appendReplayEvent(testDir, 'flow-sess', { agent: 'system', event: 'hook_fire', hook: 'keyword-detector', hook_event: 'UserPromptSubmit' });
       appendReplayEvent(testDir, 'flow-sess', { agent: 'system', event: 'keyword_detected', keyword: 'ultrawork' });
       appendReplayEvent(testDir, 'flow-sess', { agent: 'system', event: 'mode_change', mode_from: 'none', mode_to: 'ultrawork' });
       appendReplayEvent(testDir, 'flow-sess', { agent: 'system', event: 'skill_activated', skill_name: 'ultrawork', skill_source: 'builtin' });
-      appendReplayEvent(testDir, 'flow-sess', { agent: 'system', event: 'hook_result', hook: 'keyword-detector', hook_event: 'UserPromptSubmit', duration_ms: 15, context_injected: true, context_length: 847 });
 
       const result = await traceTimelineTool.handler({ sessionId: 'flow-sess', workingDirectory: testDir });
       const text = result.content[0].text;
 
-      expect(text).toContain('HOOK');
-      expect(text).toContain('keyword-detector fired');
       expect(text).toContain('KEYWORD');
       expect(text).toContain('"ultrawork" detected');
       expect(text).toContain('MODE');
@@ -90,14 +86,9 @@ describe('trace-tools', () => {
     });
 
     it('should filter events by type', async () => {
-      appendReplayEvent(testDir, 'filter-sess', { agent: 'system', event: 'hook_fire', hook: 'test' });
       appendReplayEvent(testDir, 'filter-sess', { agent: 'abc1234', event: 'agent_start', agent_type: 'executor' });
       appendReplayEvent(testDir, 'filter-sess', { agent: 'system', event: 'keyword_detected', keyword: 'ralph' });
 
-      const hooksResult = await traceTimelineTool.handler({ sessionId: 'filter-sess', filter: 'hooks', workingDirectory: testDir });
-      expect(hooksResult.content[0].text).toContain('HOOK');
-      expect(hooksResult.content[0].text).not.toContain('AGENT');
-      expect(hooksResult.content[0].text).not.toContain('KEYWORD');
 
       const keywordsResult = await traceTimelineTool.handler({ sessionId: 'filter-sess', filter: 'keywords', workingDirectory: testDir });
       expect(keywordsResult.content[0].text).toContain('KEYWORD');
@@ -106,8 +97,8 @@ describe('trace-tools', () => {
 
     it('should limit events with last parameter', async () => {
       appendReplayEvent(testDir, 'limit-sess', { agent: 'a1', event: 'agent_start', agent_type: 'exec' });
-      appendReplayEvent(testDir, 'limit-sess', { agent: 'a1', event: 'tool_end', tool: 'Read', duration_ms: 50 });
-      appendReplayEvent(testDir, 'limit-sess', { agent: 'a1', event: 'tool_end', tool: 'Edit', duration_ms: 100 });
+      appendReplayEvent(testDir, 'limit-sess', { agent: 'a1', event: 'file_touch', file: 'src/a.ts' });
+      appendReplayEvent(testDir, 'limit-sess', { agent: 'a1', event: 'file_touch', file: 'src/b.ts' });
       appendReplayEvent(testDir, 'limit-sess', { agent: 'a1', event: 'agent_stop', success: true });
 
       const result = await traceTimelineTool.handler({ sessionId: 'limit-sess', last: 2, workingDirectory: testDir });
@@ -130,7 +121,6 @@ describe('trace-tools', () => {
 
     it('should show overview statistics', async () => {
       appendReplayEvent(testDir, 'sum-sess', { agent: 'a1', event: 'agent_start', agent_type: 'executor' });
-      appendReplayEvent(testDir, 'sum-sess', { agent: 'a1', event: 'tool_end', tool: 'Read', duration_ms: 100 });
       appendReplayEvent(testDir, 'sum-sess', { agent: 'a1', event: 'agent_stop', success: true });
 
       const result = await traceSummaryTool.handler({ sessionId: 'sum-sess', workingDirectory: testDir });
@@ -185,7 +175,6 @@ describe('trace-tools', () => {
     });
 
     it('should show flow trace statistics', async () => {
-      appendReplayEvent(testDir, 'flow-sum', { agent: 'system', event: 'hook_fire', hook: 'test' });
       appendReplayEvent(testDir, 'flow-sum', { agent: 'system', event: 'keyword_detected', keyword: 'ultrawork' });
       appendReplayEvent(testDir, 'flow-sum', { agent: 'system', event: 'skill_activated', skill_name: 'ultrawork', skill_source: 'builtin' });
       appendReplayEvent(testDir, 'flow-sum', { agent: 'system', event: 'mode_change', mode_from: 'none', mode_to: 'ultrawork' });
@@ -193,7 +182,7 @@ describe('trace-tools', () => {
       const result = await traceSummaryTool.handler({ sessionId: 'flow-sum', workingDirectory: testDir });
       const text = result.content[0].text;
 
-      expect(text).toContain('Hooks');
+      expect(text).not.toContain('### Hooks');
       expect(text).toContain('Keywords Detected');
       expect(text).toContain('ultrawork');
       expect(text).toContain('Skills Activated');

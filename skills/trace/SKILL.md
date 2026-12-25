@@ -264,6 +264,10 @@ Good `/trace` output is:
 ### Additional Trace Lanes
 [Only if uncertainty remains high]
 
+## Hooks and crashes
+
+This trace does not show whether hooks ran. To check hooks, use `/debug` in Claude Code. After a hook crash, set `OMC_CRASH_LOG=1` and read the crash journal with `omc crash`.
+
 <!-- omc-native-guidance:playbooks:start -->
 ## Bundled playbooks
 Catalog: `../map/playbooks/index.json` relative to this skill directory.

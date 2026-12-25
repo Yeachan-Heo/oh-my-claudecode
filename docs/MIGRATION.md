@@ -10,6 +10,7 @@ This guide covers migrations from v4.x onward. Find your current version below.
 
 - [v5.30.0: OpenClaw Command Gateway Quoted Placeholders Refused](#v5300-openclaw-command-gateway-quoted-placeholders-refused)
 - [Unreleased: `project_memory_add_note` Removed](#unreleased-project_memory_add_note-removed)
+- [Hook Recording Functions Deprecated](#hook-recording-functions-deprecated)
 - [v5.9.0: Deprecated APIs](#v590-deprecated-apis)
 - [v5.9.0: Team Bridge Exports Removed from `oh-my-claude-sisyphus/team`](#v590-team-bridge-exports-removed-from-oh-my-claude-sisyphusteam)
 - [v5.9.0: Host Load Gate Threshold Values](#v590-host-load-gate-threshold-values)
@@ -60,6 +61,14 @@ Migration path:
 3. When you no longer need a note in project memory, remove it from `customNotes` with `project_memory_write` and `merge: false`, sending the rest of the memory unchanged. Removal does not work with `merge: true`, because merged notes are kept.
 
 ---
+
+## Hook Recording Functions Deprecated
+
+`recordHookFire` and `recordHookResult` (`src/hooks/subagent-tracker/flow-tracer.ts`, exported from `src/hooks/index.ts`) are marked `@deprecated`. No code in OMC calls them, so they are not a source of hook data. They are removed in the next major release. Replacement: none.
+
+The `trace_timeline` and `trace_summary` tools no longer have a `hooks` filter and no longer print a hook count. To check whether hooks ran, use `/debug` in Claude Code (or start it with `--debug`). After a hook crash, set `OMC_CRASH_LOG=1` and read the crash journal with `omc crash`.
+
+The replay summary no longer has the `hooks_fired`, `tool_summary`, or `bottlenecks` fields. `recordToolEvent` is removed, and no code writes `tool_start` or `tool_end` replay events any more, so `trace_timeline` has no `tools` filter. Lines already in old replay files stay there; `trace_timeline` skips them, and the friction report no longer counts them. The friction report JSON also no longer has `replayToolCalls` or `replayHooksFired`.
 
 ## v5.9.0: Deprecated APIs
 

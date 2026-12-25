@@ -79,7 +79,7 @@ export function formatSessionFrictionReport(report: SessionFrictionReport, match
     lines.push(`   Last activity: ${formatTimestamp(session.lastTimestamp)}`);
     if (session.projectPath) lines.push(`   Project: ${session.projectPath}`);
     lines.push(`   Size/turns: ${formatBytes(session.transcriptBytes)}, ${session.userTurns} user turns, ${session.assistantTurns} assistant turns`);
-    lines.push(`   Tools/errors: ${session.toolCalls + session.replayToolCalls} tool events, ${session.errorResults + session.replayAgentsFailed} error/failure markers`);
+    lines.push(`   Tools/errors: ${session.toolCalls} tool events, ${session.errorResults + session.replayAgentsFailed} error/failure markers`);
     lines.push(`   Context estimate: ${context}; largest message: ${formatBytes(session.largestMessageBytes)}`);
     if (session.hygiene) lines.push(...formatHygiene(session.hygiene));
     lines.push(`   Main signal: ${topSignal(session)}`);
