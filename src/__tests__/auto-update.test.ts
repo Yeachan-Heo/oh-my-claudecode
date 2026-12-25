@@ -1796,7 +1796,8 @@ describe('auto-update reconciliation', () => {
     }));
     expect(mockedExecFileSync).toHaveBeenCalledWith('C:\\Users\\bellman\\AppData\\Roaming\\npm\\omc.cmd', ['update-reconcile'], expect.objectContaining({
       encoding: 'utf-8',
-      stdio: 'pipe',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: expect.any(Number),
       shell: true,
       windowsHide: true,
       env: expect.objectContaining({ OMC_UPDATE_RECONCILE: '1' }),
