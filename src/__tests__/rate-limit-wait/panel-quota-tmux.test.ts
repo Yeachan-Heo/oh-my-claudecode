@@ -357,12 +357,13 @@ describe('panelQuotaTmux adapter', () => {
       vi.mocked(tmuxExec).mockReset();
       vi.mocked(execFileSync).mockReset();
       vi.mocked(tmuxExec).mockReturnValueOnce(`0 4242 ${command}\n`);
-      vi.mocked(execFileSync).mockImplementation((_file: string, args: readonly string[]) => {
-        if (args.includes('pgid=,tpgid=')) {
+      vi.mocked(execFileSync).mockImplementation((_file, args) => {
+        const psArgs = args ?? [];
+        if (psArgs.includes('pgid=,tpgid=')) {
           if (ps instanceof Error) throw ps;
           return ps;
         }
-        if (args.includes('args=')) return shell.argv ?? command;
+        if (psArgs.includes('args=')) return shell.argv ?? command;
         return shell.ppids ?? '';
       });
       return panelQuotaTmux.providerRunning(PANE);
@@ -372,12 +373,12 @@ describe('panelQuotaTmux adapter', () => {
     expect(ask('-zsh', ' 4242  4242\n'), 'a login shell at its prompt').toBe(false);
     expect(ask('sh', ' 4242  4242\n', { argv: "sh -c 'x'", ppids: '4242\n' }), 'a -c shell with a child').toBe(true);
     expect(ask('sh', ' 4242  4242\n', { argv: "sh -c 'x'", ppids: '1\n900\n' }), 'a -c shell without a child').toBe(false);
-    expect(ask('bash', ' 4242  4242\n', { argv: 'run.sh', ppids: '4242\n' }), 'a wrapper script with a child').toBe(true);
-    expect(ask('bash', ' 4242  4242\n', { argv: '--rcfile p', ppids: '4242\n' }), 'a --rcfile shell with a child').toBe(false);
-    expect(ask('bash', ' 4242  4242\n', { argv: '--init-file p', ppids: '4242\n' }), 'a --init-file shell with a child').toBe(false);
-    expect(ask('bash', ' 4242  4242\n', { argv: '-o vi', ppids: '4242\n' }), 'a -o shell with a child').toBe(false);
-    expect(ask('zsh', ' 4242  4242\n', { argv: '--emulate sh', ppids: '4242\n' }), 'a --emulate shell with a child').toBe(false);
-    expect(ask('bash', ' 4242  4242\n', { argv: '-i', ppids: '4242\n' }), 'an interactive shell with a child').toBe(false);
+    expect(ask('bash', ' 4242  4242\n', { argv: 'bash run.sh', ppids: '4242\n' }), 'a wrapper script with a child').toBe(true);
+    expect(ask('bash', ' 4242  4242\n', { argv: 'bash --rcfile p', ppids: '4242\n' }), 'a --rcfile shell with a child').toBe(false);
+    expect(ask('bash', ' 4242  4242\n', { argv: 'bash --init-file p', ppids: '4242\n' }), 'a --init-file shell with a child').toBe(false);
+    expect(ask('bash', ' 4242  4242\n', { argv: 'bash -o vi', ppids: '4242\n' }), 'a -o shell with a child').toBe(false);
+    expect(ask('zsh', ' 4242  4242\n', { argv: 'zsh --emulate sh', ppids: '4242\n' }), 'a --emulate shell with a child').toBe(false);
+    expect(ask('bash', ' 4242  4242\n', { argv: 'bash -i', ppids: '4242\n' }), 'an interactive shell with a child').toBe(false);
     expect(ask('bash', ' 4242  5151\n'), 'a wrapper script that runs the provider').toBe(true);
     expect(ask('bash', ' 4242    -1\n'), 'no controlling terminal').toBeNull();
     expect(ask('bash', 'garbage\n')).toBeNull();
