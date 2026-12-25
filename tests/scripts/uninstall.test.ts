@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -284,6 +284,33 @@ describe.skipIf(process.platform !== 'linux')('scripts/uninstall.sh', () => {
   });
 
   describe('settings cleanup', () => {
+    it('never overwrites an existing CLAUDE.md.bak and names the new backup by date', () => {
+      const file = join(config, 'CLAUDE.md');
+      writeFileSync(file, '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\nmy notes\n');
+      writeFileSync(`${file}.bak`, 'older backup\n');
+
+      uninstall();
+
+      expect(readFileSync(`${file}.bak`, 'utf8')).toBe('older backup\n');
+      const dated = readdirSync(config).filter((name) => /^CLAUDE\.md\.bak-/.test(name));
+      expect(dated).toHaveLength(1);
+      expect(readFileSync(join(config, dated[0]), 'utf8')).toContain('# OMC');
+    });
+
+    it('never overwrites an existing settings.json.bak and keeps the pre-edit copy under a dated name', () => {
+      const file = join(config, 'settings.json');
+      writeFileSync(file, JSON.stringify({
+        hooks: { SessionEnd: [{ hooks: [{ type: 'command', command: `node "${config}/hooks/session-end.mjs"` }] }] },
+      }));
+      writeFileSync(`${file}.bak`, 'older backup\n');
+
+      uninstall();
+
+      expect(readFileSync(`${file}.bak`, 'utf8')).toBe('older backup\n');
+      const dated = readdirSync(config).filter((name) => /^settings\.json\.bak-/.test(name));
+      expect(dated).toHaveLength(1);
+      expect(JSON.parse(readFileSync(join(config, dated[0]), 'utf8')).hooks.SessionEnd).toHaveLength(1);
+    });
     it('keeps custom hooks that only reference an installed script as data', () => {
       const file = join(config, 'settings.json');
       const hook = `"${config}/hooks/session-end.mjs"`;

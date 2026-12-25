@@ -213,6 +213,19 @@ const strings = (value) => {
   return value && typeof value === 'object' ? Object.values(value).flatMap(strings) : [];
 };
 const readSettings = () => JSON.parse(fs.readFileSync(file, 'utf8'));
+// Copies the file to a backup name that no file has yet: <file>.bak, then <file>.bak-<date>, then <file>.bak-<date>-<n>.
+const backupOf = (target) => {
+  const stamp = new Date().toISOString().replace(/\.\d+Z$/, '').replace(/[-:]/g, '');
+  for (let n = 0; ; n += 1) {
+    const candidate = n === 0 ? `${target}.bak` : `${target}.bak-${stamp}${n === 1 ? '' : `-${n}`}`;
+    try {
+      fs.copyFileSync(target, candidate, fs.constants.COPYFILE_EXCL);
+      return candidate;
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+    }
+  }
+};
 
 if (mode === 'filter') {
   const roots = first;
@@ -274,10 +287,12 @@ if (mode === 'filter') {
     process.stdout.write('CLAUDE.md: the OMC markers are unpaired or repeated, so the file was not changed\n');
     process.exitCode = 3;
   } else {
-    fs.copyFileSync(file, `${file}.bak`);
+    const backup = backupOf(file);
     fs.writeFileSync(file, lines.filter((_, index) => index < starts[0] || index > ends[0]).join('\n'));
-    process.stdout.write(`CLAUDE.md: removed the OMC block; backup: ${file}.bak\n`);
+    process.stdout.write(`CLAUDE.md: removed the OMC block; backup: ${backup}\n`);
   }
+} else if (mode === 'backup') {
+  process.stdout.write(`${backupOf(file)}\n`);
 } else {
   process.exitCode = 2;
 }
@@ -288,11 +303,15 @@ omc_node() {
 }
 
 SETTINGS_FILE="$CLAUDE_CONFIG_DIR/settings.json"
+SETTINGS_BACKUP=''
 if [ -f "$SETTINGS_FILE" ]; then
     echo -e "${BLUE}Removing hook configurations from settings.json...${NC}"
 
-    # Create a backup
-    cp "$SETTINGS_FILE" "$SETTINGS_FILE.bak"
+    # Back up settings.json before any edit. The backup name is never an existing file; without a backup nothing is edited.
+    if ! SETTINGS_BACKUP=$(omc_node backup "$SETTINGS_FILE"); then
+      SETTINGS_BACKUP=''
+      echo -e "${YELLOW}⚠ Could not back up settings.json, so it was left unchanged${NC}"
+    fi
 
     # Remove OMC-specific hooks from settings.json
     # This removes hooks that reference omc hook scripts
@@ -319,11 +338,11 @@ if [ -f "$SETTINGS_FILE" ]; then
     fi
 
     # node drops the OMC hook registrations and the OMC statusLine; the regexes come from the bash lists above.
-    if omc_node filter "$SETTINGS_FILE" "$config_roots_re" "$hook_names_re" "$user_hud_names" > "$TEMP_SETTINGS" 2>/dev/null &&
+    if [[ -n "$SETTINGS_BACKUP" ]] && omc_node filter "$SETTINGS_FILE" "$config_roots_re" "$hook_names_re" "$user_hud_names" > "$TEMP_SETTINGS" 2>/dev/null &&
         [ -s "$TEMP_SETTINGS" ]; then
         mv "$TEMP_SETTINGS" "$SETTINGS_FILE"
         echo -e "${GREEN}✓ Removed OMC hooks from settings.json${NC}"
-        echo -e "${YELLOW}  Backup saved to: $SETTINGS_FILE.bak${NC}"
+        echo -e "${YELLOW}  Backup saved to: $SETTINGS_BACKUP${NC}"
     else
         rm -f "$TEMP_SETTINGS"
         echo -e "${YELLOW}⚠ Could not modify settings.json automatically${NC}"
@@ -441,7 +460,7 @@ echo -e "${GREEN}Uninstallation complete!${NC}"
 echo ""
 echo -e "${YELLOW}Items NOT removed (manual cleanup if desired):${NC}"
 echo "  - CLAUDE.md.bak, if present (backup from before the OMC block was removed): rm $CLAUDE_CONFIG_DIR/CLAUDE.md.bak"
-echo "  - settings.json backup: rm $CLAUDE_CONFIG_DIR/settings.json.bak"
+if [[ -n "$SETTINGS_BACKUP" ]]; then echo "  - settings.json backup: rm $SETTINGS_BACKUP"; fi
 echo ""
 echo "To verify complete removal, check:"
 echo "  ls -la $CLAUDE_CONFIG_DIR/"
