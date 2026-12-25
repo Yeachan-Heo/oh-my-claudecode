@@ -105,4 +105,23 @@ describe('the home directory of the account', () => {
 
     expect(() => lettaSettings(env(repo))).toThrow(/set by the project settings file/);
   });
+
+  it('skips the directory that is the account home', () => {
+    settings('settings.json', { LETTA_BASE_URL: URL_IN_PROJECT });
+    account.home = repo;
+
+    expect(lettaSettings(env(repo)).baseUrl).toBe(URL_IN_PROJECT);
+  });
+
+  it('starts from the working directory when CLAUDE_PROJECT_DIR is not set', () => {
+    settings('settings.json', { LETTA_BASE_URL: URL_IN_PROJECT });
+    const cwd = vi.spyOn(process, 'cwd').mockReturnValue(join(repo, 'sub'));
+    try {
+      expect(() => lettaSettings({ LETTA_BASE_URL: URL_IN_PROJECT, LETTA_API_KEY: USER_KEY })).toThrow(
+        /set by the project settings file/,
+      );
+    } finally {
+      cwd.mockRestore();
+    }
+  });
 });
