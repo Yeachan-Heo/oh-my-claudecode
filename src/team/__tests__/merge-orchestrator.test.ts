@@ -1258,6 +1258,27 @@ describe('drainAndStop suppresses fan-out rebase', () => {
         () => '',
       );
 
+      // The driver is stored by `config --local`; `--get` exits 1 while the key is unset, as git does.
+      let oursDriver: string | undefined;
+      on(
+        (args) => args[0] === 'config' && args[1] === '--local' && args[2] === 'merge.ours.driver' && args.length === 4,
+        (args) => {
+          oursDriver = args[3];
+          return '';
+        },
+      );
+      on(
+        (args) => args[0] === 'config' && args[1] === '--local' && args[2] === '--get',
+        () => (oursDriver === undefined ? { throw: true, message: 'git config exited 1' } : `${oursDriver}\n`),
+      );
+      on(
+        (args) => args[0] === 'config' && args[1] === '--local' && args[2] === '--unset',
+        () => {
+          oursDriver = undefined;
+          return '';
+        },
+      );
+
       const handle = await startMergeOrchestrator({
         ...cfg,
         pollIntervalMs: 10000,
@@ -1270,7 +1291,7 @@ describe('drainAndStop suppresses fan-out rebase', () => {
 
       const mergeIndexes = mocks.calls.flatMap((call, index) => (call.args[0] === 'merge' ? [index] : []));
       const unsetIndex = mocks.calls.findIndex((call) =>
-        call.args[0] === 'config' && call.args[1] === '--unset' && call.args[2] === 'merge.ours.driver',
+        call.args[0] === 'config' && call.args[1] === '--local' && call.args[2] === '--unset' && call.args[3] === 'merge.ours.driver',
       );
       expect(mergeIndexes.length).toBeGreaterThan(0);
       expect(unsetIndex).toBeGreaterThan(Math.max(...mergeIndexes));
