@@ -41,7 +41,7 @@ describe('trace-tools', () => {
 
     it('should format agent events in timeline', async () => {
       appendReplayEvent(testDir, 'test-sess', { agent: 'abc1234', event: 'agent_start', agent_type: 'executor', task: 'Fix bug' });
-      appendReplayEvent(testDir, 'test-sess', { agent: 'abc1234', event: 'tool_end', tool: 'Read', duration_ms: 100 });
+      appendReplayEvent(testDir, 'test-sess', { agent: 'abc1234', event: 'file_touch', file: 'src/a.ts' });
       appendReplayEvent(testDir, 'test-sess', { agent: 'abc1234', event: 'agent_stop', success: true, duration_ms: 5000 });
 
       const result = await traceTimelineTool.handler({ sessionId: 'test-sess', workingDirectory: testDir });
@@ -51,8 +51,8 @@ describe('trace-tools', () => {
       expect(text).toContain('AGENT');
       expect(text).toContain('executor started');
       expect(text).toContain('Fix bug');
-      expect(text).toContain('TOOL');
-      expect(text).toContain('Read');
+      expect(text).toContain('FILE');
+      expect(text).toContain('src/a.ts');
     });
 
     it('formats untracked synthetic agent stops distinctly', async () => {
@@ -97,8 +97,8 @@ describe('trace-tools', () => {
 
     it('should limit events with last parameter', async () => {
       appendReplayEvent(testDir, 'limit-sess', { agent: 'a1', event: 'agent_start', agent_type: 'exec' });
-      appendReplayEvent(testDir, 'limit-sess', { agent: 'a1', event: 'tool_end', tool: 'Read', duration_ms: 50 });
-      appendReplayEvent(testDir, 'limit-sess', { agent: 'a1', event: 'tool_end', tool: 'Edit', duration_ms: 100 });
+      appendReplayEvent(testDir, 'limit-sess', { agent: 'a1', event: 'file_touch', file: 'src/a.ts' });
+      appendReplayEvent(testDir, 'limit-sess', { agent: 'a1', event: 'file_touch', file: 'src/b.ts' });
       appendReplayEvent(testDir, 'limit-sess', { agent: 'a1', event: 'agent_stop', success: true });
 
       const result = await traceTimelineTool.handler({ sessionId: 'limit-sess', last: 2, workingDirectory: testDir });
@@ -121,7 +121,6 @@ describe('trace-tools', () => {
 
     it('should show overview statistics', async () => {
       appendReplayEvent(testDir, 'sum-sess', { agent: 'a1', event: 'agent_start', agent_type: 'executor' });
-      appendReplayEvent(testDir, 'sum-sess', { agent: 'a1', event: 'tool_end', tool: 'Read', duration_ms: 100 });
       appendReplayEvent(testDir, 'sum-sess', { agent: 'a1', event: 'agent_stop', success: true });
 
       const result = await traceSummaryTool.handler({ sessionId: 'sum-sess', workingDirectory: testDir });
