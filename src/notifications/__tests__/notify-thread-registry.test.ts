@@ -6,7 +6,8 @@ import type { NotificationConfig } from "../types.js";
 
 // Only dispatch, the config source and tmux are replaced. notify and the session registry are real.
 const mockDispatchNotifications = vi.fn();
-vi.mock("../dispatcher.js", () => ({
+vi.mock("../dispatcher.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../dispatcher.js")>()),
   dispatchNotifications: (...args: unknown[]) => mockDispatchNotifications(...args),
 }));
 
