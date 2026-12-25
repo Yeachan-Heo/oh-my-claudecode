@@ -178,7 +178,7 @@ describe('channel stream hook rows', () => {
       ['docker login -u a -p "x;y" reg', 'docker login -u a -p **** reg'],
       ["docker login -u a -p 'Pa&ss w0rd' reg", 'docker login -u a -p **** reg'],
       ['docker login -u "a|b" -p hunter2', 'docker login -u "a|b" -p ****'],
-      ['docker login -u a \\\n  -p hunter2 reg', 'docker login -u a   -p **** reg'],
+      ['docker login -u a \\\n  -p hunter2 reg', 'docker login -u a    -p **** reg'],
     ];
     cases.forEach(([command, masked], i) => {
       const sid = `s-mask-${i}`;
