@@ -298,13 +298,26 @@ export function unquoteGitPath(text) {
 
 // Lists of paths the clean would remove, as git clean -n prints them, without the paths under .omc (the OMC state of the work tree).
 // The clean runs in dir, so git names its paths relative to dir: the prefix of dir (its path in the work tree) makes them paths of the tree.
-// The listing reads the clean's arguments one by one, as git does. Only d, x and X reach the listing, with the exclude patterns and the
-// pathspecs; f, n, i, q, --force, --dry-run and --no-dry-run are dropped, and --dry-run comes first, so no argument can turn the listing
-// into a removal. A value-taking option without its value, or an option not listed here, throws: the snapshot is then incomplete.
-const DROPPED_CLEAN_LONGS = new Set(['--force', '--dry-run', '--no-dry-run']);
-const DROPPED_CLEAN_SHORTS = new Set(['f', 'n', 'i', 'q']);
+// The listing reads the clean's arguments one by one, as git's parse-options does: long options by unambiguous prefix, --no- negation
+// and --end-of-options included. Only d, x, X, the exclude patterns, the pathspecs and the force count reach the listing; q, n, i,
+// --quiet, --dry-run, --interactive and their --no- forms are dropped, and --dry-run comes first, so no argument can turn the listing
+// into a removal. Two or more forces go in as -ff: git then removes nested repositories too. An unknown or ambiguous option, or a
+// value-taking option without its value, throws: the snapshot is then incomplete.
+const CLEAN_LONG_OPTIONS = [
+  'quiet', 'dry-run', 'force', 'interactive', 'exclude', 'end-of-options',
+  'no-quiet', 'no-dry-run', 'no-force', 'no-interactive',
+];
+const DROPPED_CLEAN_SHORTS = new Set(['n', 'i', 'q']);
+
+// Resolves a long option (with its leading --) to the git clean option it names, by unambiguous prefix.
+function cleanLongOption(name) {
+  const matches = CLEAN_LONG_OPTIONS.filter((option) => option.startsWith(name.slice(2)));
+  if (matches.length !== 1) throw new Error(`${matches.length === 0 ? 'unknown' : 'ambiguous'} git clean option ${name}`);
+  return matches[0];
+}
 
 function listingCleanArgs(cleanArgs) {
+  let forces = 0;
   const flags = new Set();
   const excludes = [];
   const operands = [];
@@ -316,19 +329,27 @@ function listingCleanArgs(cleanArgs) {
     }
     if (arg.startsWith('--')) {
       const eq = arg.indexOf('=');
-      const name = eq < 0 ? arg : arg.slice(0, eq);
-      if (name === '--exclude') {
+      const option = cleanLongOption(eq < 0 ? arg : arg.slice(0, eq));
+      if (option === 'end-of-options') {
+        operands.push(...cleanArgs.slice(i + 1));
+        break;
+      }
+      if (option === 'exclude') {
         const value = eq < 0 ? cleanArgs[++i] : arg.slice(eq + 1);
         if (value === undefined) throw new Error('git clean --exclude without a pattern');
         excludes.push(value);
-      } else if (!DROPPED_CLEAN_LONGS.has(arg)) {
-        throw new Error(`unknown git clean option ${arg}`);
+      } else if (option === 'force') {
+        forces += 1;
+      } else if (option === 'no-force') {
+        forces = 0;
       }
     } else if (arg.length > 1 && arg.startsWith('-')) {
       for (let k = 1; k < arg.length; k += 1) {
         const c = arg[k];
         if (c === 'd' || c === 'x' || c === 'X') {
           flags.add(c);
+        } else if (c === 'f') {
+          forces += 1;
         } else if (c === 'e') {
           const value = k + 1 < arg.length ? arg.slice(k + 1) : cleanArgs[++i];
           if (value === undefined) throw new Error('git clean -e without a pattern');
@@ -345,6 +366,7 @@ function listingCleanArgs(cleanArgs) {
   return [
     'clean',
     '--dry-run',
+    ...(forces >= 2 ? ['-ff'] : []),
     ...(flags.size > 0 ? [`-${[...flags].join('')}`] : []),
     ...excludes.map((pattern) => `--exclude=${pattern}`),
     '--',
