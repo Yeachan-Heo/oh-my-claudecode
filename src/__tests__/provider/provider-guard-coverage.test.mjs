@@ -341,7 +341,7 @@ describe('provider guard: PEM without an END line', () => {
   });
 
   it('masks a short last line', () => {
-    expect(redact.mask(`${HEADER}MIIEAAAAAAAAAAAAAAAAAAAA\nQUFB`)).not.toContain('QUFB');
+    expect(redact.mask(`${HEADER}MIIEAAAAAAAAAAAAAAAAAAAA\nQUFB9`)).not.toContain('QUFB9');
   });
 
   it('masks a short last line before a line break, plain or JSON-escaped', () => {
