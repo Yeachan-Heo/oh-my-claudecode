@@ -482,6 +482,16 @@ describe('chat text masking on the send path', () => {
     expect(await sendMasked('Ran 3 checks, all green.')).toBe('Ran 3 checks, all green.');
   });
 
+  // A draft is edited with the text of later rows: the edit is masked as the send is.
+  it.each([
+    ['Telegram', () => telegramDestination({ botToken: '123:TOKEN', chatId: '42' }, fakeHttp), 'text'],
+    ['Discord', () => discordDestination({ botToken: 'TOKEN', channelId: '42' }, fakeHttp), 'content'],
+    ['Slack', () => slackDestination({ botToken: 'xoxb-TOKEN', channelId: 'C42' }, fakeHttp), 'text'],
+  ])('masks the text of a %s draft edit', async (_label, destination, field) => {
+    await destination().editText('7', `key sk-ant-api03-${'Z'.repeat(20)} here`);
+    expect(String(calls.at(-1)?.body[field])).toBe('key sk-**** here');
+  });
+
   // Known over-mask: redactTokens masks the value of every NAME that contains KEY, TOKEN, PASS and the like, so these
   // plain sentences lose a value. It.fails keeps the gap visible: drop .fails once redact.ts tells a secret-shaped value apart.
   it.fails('leaves "Tests passed: 42, failed: 0" unchanged', async () => {

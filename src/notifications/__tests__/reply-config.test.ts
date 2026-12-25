@@ -40,6 +40,27 @@ describe("reply config", () => {
     vi.restoreAllMocks();
   });
 
+  it("starts reply config when only a chat adapter that takes input is switched on", async () => {
+    mockConfigFile({ notifications: { enabled: true, reply: { enabled: true } } });
+    process.env.OMC_NTFY = "1";
+
+    const { getReplyConfig } = await import("../config.js");
+    expect(getReplyConfig()).not.toBeNull();
+  });
+
+  it("does not start reply config for an active adapter that takes no input", async () => {
+    mockConfigFile({ notifications: { enabled: true, reply: { enabled: true } } });
+    const { registerPlatform } = await import("../platforms/registry.js");
+    registerPlatform({
+      id: "send-only-probe",
+      send: async () => ({ platform: "send-only-probe", success: true }),
+    });
+    process.env.OMC_SEND_ONLY_PROBE = "1";
+
+    const { getReplyConfig } = await import("../config.js");
+    expect(getReplyConfig()).toBeNull();
+  });
+
   it("enables reply config when reply-capable platform exists only at event level", async () => {
     mockConfigFile({
       notifications: {

@@ -380,4 +380,14 @@ export class ChatActivation {
     this.history.set(key, history);
     return injections;
   }
+
+  /**
+   * Whether `consider` would inject this message if it arrived alone now. Reads the state and changes nothing: a command
+   * never injects, an "always" conversation injects every text, a "mention" one only a mention.
+   */
+  injects(match: RouteMatch, message: InboundMessage): boolean {
+    if (COMMAND_ACTIVATION.test(message.text)) return false;
+    const mode = this.modes.get(match.key) ?? match.route.activation;
+    return mode === "always" || isMention(message, match.route);
+  }
 }

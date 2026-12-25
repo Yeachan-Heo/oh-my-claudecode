@@ -20,6 +20,8 @@ export interface UnifiedMcpRegistryEntry {
   url?: string;
   type?: string;
   timeout?: number;
+  /** A dormant server is kept in the registry but not written to the host configs (Claude, Codex). */
+  dormant?: boolean;
 }
 
 export type UnifiedMcpRegistry = Record<string, UnifiedMcpRegistryEntry>;
@@ -195,6 +197,7 @@ function normalizeRegistryEntry(value: unknown): UnifiedMcpRegistryEntry | null 
     ...(url ? { url } : {}),
     ...(type ? { type } : {}),
     ...(effectiveTimeout ? { timeout: effectiveTimeout } : {}),
+    ...(raw.dormant === true ? { dormant: true } : {}),
   };
 }
 
@@ -402,6 +405,32 @@ function bootstrapRegistryFromClaude(settings: Record<string, unknown>, registry
   ensureParentDir(registryPath);
   writeMcpFileSync(registryPath, JSON.stringify(registry, null, 2), true);
   return registry;
+}
+
+/**
+ * Whether the extension manager is on (OMC_EXT_MANAGER=1). Defined here, not in mcp/ext-manager.ts: that module loads the
+ * MCP SDK, and this one is loaded by the plugin HUD, which must run without node_modules.
+ */
+export function isExtManagerEnabled(env: Record<string, string | undefined> = process.env): boolean {
+  return env.OMC_EXT_MANAGER === '1';
+}
+
+/**
+ * The servers the host configs (Claude, Codex) receive. Dormant servers are left out, so the `dormant` flag is never
+ * written to them.
+ */
+function hostRegistry(registry: UnifiedMcpRegistry): UnifiedMcpRegistry {
+  // Without OMC_EXT_MANAGER=1 nothing can enable a dormant server, so every entry goes to the host configs, as before.
+  if (!isExtManagerEnabled(process.env)) return registry;
+  return Object.fromEntries(Object.entries(registry).filter(([, entry]) => entry.dormant !== true));
+}
+
+/** The unified registry as it is on disk, without bootstrapping from the Claude config. Empty when there is no file. */
+export function loadUnifiedMcpRegistry(): UnifiedMcpRegistry {
+  for (const registryPath of getUnifiedMcpRegistryPathCandidates()) {
+    if (existsSync(registryPath)) return loadRegistryFromDisk(registryPath);
+  }
+  return {};
 }
 
 function loadOrBootstrapRegistry(settings: Record<string, unknown>): {
@@ -1412,7 +1441,7 @@ export function syncUnifiedMcpRegistryTargets(
     ? currentClaudeConfig
     : settings;
   const registryState = loadOrBootstrapRegistry(claudeConfigForBootstrap);
-  const registry = registryState.registry;
+  const registry = hostRegistry(registryState.registry);
   const serverNames = Object.keys(registry);
 
   // Legacy settings.mcpServers leave settings.json only once they are merged into .claude.json.
@@ -1550,25 +1579,70 @@ export function addUnifiedMcpRegistryEntry(
   if (!normalized) {
     throw new Error(`MCP entry ${name} needs a command or a url. Nothing was written.`);
   }
+  const registry = loadRegistryForWrite();
+  return writeRegistryAndSync({ ...registry, [name]: normalized });
+}
+
+/**
+ * Removes one entry from the unified MCP registry and syncs the Claude and Codex
+ * targets, so the server leaves both. The caller checks that the entry exists.
+ */
+export function removeUnifiedMcpRegistryEntry(name: string): UnifiedMcpRegistrySyncResult {
+  const registry = loadRegistryForWrite();
+  delete registry[name];
+  return writeRegistryAndSync(registry);
+}
+
+/**
+ * Whether the registry holds this name, read the way the add and remove functions read it and without writing: the
+ * registry file as written (a corrupt file throws), or the Claude config the registry would be bootstrapped from.
+ */
+export function hasUnifiedMcpRegistryEntry(name: string): boolean {
   const claudeConfigPath = getClaudeMcpConfigPath();
   const existingPath = getUnifiedMcpRegistryPathCandidates().find((candidate) => existsSync(candidate));
-  // The first add bootstraps the registry from the Claude config. Read as {}, a corrupt Claude config would bootstrap an
-  // empty registry whose servers never come back, so it stops the add before anything is written.
-  if (!existingPath && existsSync(claudeConfigPath) && !isReadableClaudeConfig(claudeConfigPath)) {
-    throw new Error(`Claude config ${claudeConfigPath} is not valid JSON, so the registry cannot be bootstrapped from it; fix or remove it. Nothing was written.`);
-  }
-  const currentClaudeConfig = readJsonObject(claudeConfigPath);
-  const hasClaudeServers = Object.keys(extractClaudeMcpRegistry(currentClaudeConfig)).length > 0;
-  // An existing registry is written back as parsed, never normalized: normalizing would drop entries the sync
-  // cannot use and this write would then erase them. A file that is not a JSON object is an error, not an empty registry.
+  if (!existingPath) assertClaudeConfigBootstrappable(claudeConfigPath);
   const registry = existingPath
     ? readRawRegistryFileStrict(existingPath)
-    : loadOrBootstrapRegistry(hasClaudeServers ? currentClaudeConfig : {}).registry;
+    : extractClaudeMcpRegistry(readJsonObject(claudeConfigPath));
+  return Object.hasOwn(registry, name);
+}
 
+/** Whether the Claude MCP config still holds a server with this name. A server that the registry does not manage stays there. */
+export function claudeMcpConfigHasServer(name: string): boolean {
+  const servers = readJsonObject(getClaudeMcpConfigPath()).mcpServers;
+  return servers !== null && typeof servers === 'object' && !Array.isArray(servers) && Object.hasOwn(servers, name);
+}
+
+/**
+ * A corrupt Claude config cannot bootstrap the registry: read as {} it would bootstrap an empty one, so the bootstrap stops here.
+ */
+function assertClaudeConfigBootstrappable(claudeConfigPath: string): void {
+  if (existsSync(claudeConfigPath) && !isReadableClaudeConfig(claudeConfigPath)) {
+    throw new Error(`Claude config ${claudeConfigPath} is not valid JSON, so the registry cannot be bootstrapped from it; fix or remove it. Nothing was written.`);
+  }
+}
+
+/**
+ * The registry an add or remove starts from. An existing registry is written back as parsed, never normalized:
+ * normalizing would drop entries the sync cannot use and this write would then erase them. A file that is not a
+ * JSON object is an error, not an empty registry.
+ */
+function loadRegistryForWrite(): Record<string, unknown> {
+  const claudeConfigPath = getClaudeMcpConfigPath();
+  const existingPath = getUnifiedMcpRegistryPathCandidates().find((candidate) => existsSync(candidate));
+  // The first add bootstraps the registry from the Claude config, so it stops before anything is written when that config is corrupt.
+  if (!existingPath) assertClaudeConfigBootstrappable(claudeConfigPath);
+  const currentClaudeConfig = readJsonObject(claudeConfigPath);
+  const hasClaudeServers = Object.keys(extractClaudeMcpRegistry(currentClaudeConfig)).length > 0;
+  return existingPath
+    ? readRawRegistryFileStrict(existingPath)
+    : loadOrBootstrapRegistry(hasClaudeServers ? currentClaudeConfig : {}).registry;
+}
+
+function writeRegistryAndSync(registry: Record<string, unknown>): UnifiedMcpRegistrySyncResult {
   const registryPath = getUnifiedMcpRegistryPath();
   ensureParentDir(registryPath);
-  writeMcpFileSync(registryPath, JSON.stringify({ ...registry, [name]: normalized }, null, 2), true);
-
+  writeMcpFileSync(registryPath, JSON.stringify(registry, null, 2), true);
   return syncUnifiedMcpRegistryTargets({}).result;
 }
 
@@ -1658,7 +1732,7 @@ export function inspectUnifiedMcpRegistrySync(): UnifiedMcpRegistryStatus {
     };
   }
 
-  const registry = loadRegistryFromDisk(existingRegistryPath);
+  const registry = hostRegistry(loadRegistryFromDisk(existingRegistryPath));
   const serverNames = Object.keys(registry);
   const claudeSettings = readJsonObject(claudeConfigPath);
   const claudeEntries = extractClaudeMcpRegistry(claudeSettings);

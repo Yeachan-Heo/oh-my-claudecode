@@ -17,7 +17,8 @@ const DEDUP_LIMIT = 5000;
 
 /** Remembers message keys for a while, so a redelivered message is injected once. */
 export class MessageDeduper {
-  private readonly seen = new Map<string, number>();
+  private readonly remembered = new Map<string, number>();
+  private readonly inFlight = new Set<string>();
 
   constructor(
     private readonly ttlMs = DEDUP_TTL_MS,
@@ -25,20 +26,43 @@ export class MessageDeduper {
     private readonly now: () => number = Date.now,
   ) {}
 
-  /** True the first time `key` is seen inside the window; false for a repeat. */
-  firstSeen(key: string): boolean {
-    const now = this.now();
-    const seenAt = this.seen.get(key);
-    if (seenAt !== undefined && now - seenAt < this.ttlMs) return false;
-    this.seen.delete(key);
-    this.seen.set(key, now);
-    while (this.seen.size > this.limit) {
-      const oldest = this.seen.keys().next().value;
-      if (oldest === undefined) break;
-      this.seen.delete(oldest);
-    }
-    return true;
+  /** True when `key` was remembered inside the window. */
+  has(key: string): boolean {
+    const rememberedAt = this.remembered.get(key);
+    return rememberedAt !== undefined && this.now() - rememberedAt < this.ttlMs;
   }
+
+  /** True when `key` is remembered or its action is in flight: a copy of the message is then a duplicate. */
+  pending(key: string): boolean {
+    return this.inFlight.has(key) || this.has(key);
+  }
+
+  /** Mark `key` as in flight: its action is running, so a copy that arrives before it ends is a duplicate. */
+  reserve(key: string): void {
+    this.inFlight.add(key);
+  }
+
+  /** End the action on `key`: remembered when the action did not fail, released otherwise. */
+  settle(key: string, outcome: AdapterMessageOutcome): void {
+    this.inFlight.delete(key);
+    if (outcome === "handled") this.remember(key);
+  }
+
+  /** Remember `key` from now on; the oldest keys go first once the limit is reached. */
+  remember(key: string): void {
+    this.remembered.delete(key);
+    this.remembered.set(key, this.now());
+    while (this.remembered.size > this.limit) {
+      const oldest = this.remembered.keys().next().value;
+      if (oldest === undefined) break;
+      this.remembered.delete(oldest);
+    }
+  }
+}
+
+/** The key a message is remembered under: the platform and the message id. */
+export function adapterMessageKey(platform: string, messageId: string): string {
+  return `${platform}:${messageId}`;
 }
 
 /** Sender ids allowed for a platform: the list in OMC_<ID>_ALLOWED_USERS and the pairing file. */
@@ -57,6 +81,11 @@ export function readAllowFile(path: string): string[] {
   }
 }
 
+/** IRC nicks are case-insensitive, so the sender compare ignores case on that platform only. */
+function senderKey(platform: string, senderId: string): string {
+  return platform === "irc" ? senderId.toLowerCase() : senderId;
+}
+
 /** Default deny: a sender is allowed only when named in the environment list or in the pairing file. */
 export function senderAllowed(
   platform: string,
@@ -64,11 +93,21 @@ export function senderAllowed(
   env: NodeJS.ProcessEnv = process.env,
   pairingFile: string = allowFilePath(platform),
 ): boolean {
+  const key = senderKey(platform, senderId);
+  const same = (item: string): boolean => senderKey(platform, item) === key;
   const fromEnv = (env[`${platformSwitchName(platform)}_ALLOWED_USERS`] ?? "")
     .split(",")
     .map((item) => item.trim())
     .filter((item) => item !== "");
-  return fromEnv.includes(senderId) || readAllowFile(pairingFile).includes(senderId);
+  return fromEnv.some(same) || readAllowFile(pairingFile).some(same);
+}
+
+/**
+ * The message as the adapter that received it reports it. The platform becomes the adapter's id, so the sender gate and
+ * the reply lookup use that adapter's allow list and sessions, whatever platform the message names.
+ */
+export function bindMessageToAdapter(message: InboundMessage, adapterId: string): InboundMessage {
+  return { ...message, platform: adapterId };
 }
 
 export type AdapterDecision =
@@ -80,7 +119,7 @@ export type AdapterDecision =
 export interface AdapterInboundContext {
   routes: readonly ReplyRoute[];
   allowed(platform: string, senderId: string): boolean;
-  /** True the first time a message id is seen. */
+  /** True when the message is neither remembered nor in flight: a copy that is not first is a duplicate. */
   firstSeen(platform: string, messageId: string): boolean;
   /** The notification a message replies to, from the session registry. */
   lookupReply(platform: string, messageId: string): SessionMapping | null;
@@ -99,4 +138,19 @@ export function decideAdapterMessage(message: InboundMessage, context: AdapterIn
   const match = resolveRoute(message, context.routes, context.paneOfSession);
   if (match) return { action: "route", match };
   return { action: "none" };
+}
+
+/** How the caller finished the action for a decided message. */
+export type AdapterMessageOutcome = "handled" | "failed";
+
+/**
+ * End the action on a message. It is remembered once its action did not fail. A failed action (injection refused, rate
+ * limit, route not queued, or an exception) releases it, so a redelivery is tried again rather than dropped as a duplicate.
+ */
+export function recordAdapterMessage(
+  deduper: MessageDeduper,
+  message: InboundMessage,
+  outcome: AdapterMessageOutcome,
+): void {
+  deduper.settle(adapterMessageKey(message.platform, message.messageId), outcome);
 }

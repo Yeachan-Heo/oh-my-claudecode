@@ -4,7 +4,8 @@
  * Idea and category rules from hermes-agent's disk-cleanup plugin (MIT, plugins/disk-cleanup/disk_cleanup.py):
  * a file a Write call created (its response is of type create) and that matches a test or temp name is tracked; test files
  * go when their session ends, temp files after seven days. Scope is os.tmpdir() only, and never a project: the project
- * directory, a directory with a .git entry, the scratchpad and claude-* trees are excluded.
+ * directory, a directory with a .git entry, the scratchpad and claude-* trees are excluded. The scratchpad is the
+ * scratchpad_dir field of the hook input: the claude-* rule covers that directory on Unix only (Windows puts it under claude\).
  *
  * State per session: <stateDir>/sessions/<sessionId>/temp-tracked.json (with a .bak copy of the previous state).
  * Decisions are appended to <stateDir>/temp-cleanup.log.
@@ -221,7 +222,7 @@ function rewriteTagOf(toolUseId, sessionId) {
  * the same call takes the new identity (settleTempRewrite). A file that no longer matches its row, because it was replaced before the call, gets
  * no mark and is left alone. A mark is used once: the next mark or settle on the path replaces it.
  */
-export function markTempRewrite({ stateDir, sessionId, toolName, toolInput, toolUseId }) {
+export function markTempRewrite({ stateDir, sessionId, toolName, toolInput, toolUseId, tmpRoot = tmpdir() }) {
   const path = rewrittenTempPath(toolName, toolInput);
   const tag = rewriteTagOf(toolUseId, sessionId);
   if (path === null || !tag) return;
@@ -230,7 +231,7 @@ export function markTempRewrite({ stateDir, sessionId, toolName, toolInput, tool
       let changed = false;
       for (const entry of entries) {
         if (entry.path !== path) continue;
-        if (dropReason(entry, tmpdir()) === null) entry.rewriteTag = tag;
+        if (dropReason(entry, tmpRoot) === null) entry.rewriteTag = tag;
         else delete entry.rewriteTag;
         changed = true;
       }
@@ -342,9 +343,10 @@ export function recordTempFile({ stateDir, sessionId, filePath, tmpRoot, scratch
     data.entries.push({ ...hit, trackedAt: now.toISOString(), sessionId, tmpRoot: root });
     // A session that tracks a file is live: an ended mark left by an earlier sweep no longer applies to it.
     writeTempTracked(file, { endedAt: null, entries: data.entries });
-    return { ok: true, added: true, refreshed: false, path: hit.path };
+    return { ok: true, added: !tracked, refreshed: Boolean(tracked), path: hit.path };
   });
-  return locked.acquired ? locked.value : { ok: false, rule: 'state-locked' };
+  // A holder that outlasts the lock bound refuses the row, in the same shape as the other refusals.
+  return locked.acquired ? locked.value : { ok: false, rule: 'locked' };
 }
 
 /**
@@ -453,62 +455,60 @@ function classifyRow(entry, tmpRoot) {
  */
 export function sweepTempCleanup({ stateDir, endingSessionId, now = new Date(), dryRun = false, max = TEMP_CLEANUP_MAX_PER_RUN, tmpRoot = tmpdir() }) {
   const result = { deleted: [], candidates: [] };
-  const budget = { left: max };
+  let budget = max;
   for (const file of listSessionFiles(stateDir, endingSessionId)) {
     // Read and written under the session lock, so a row that a tool call adds meanwhile is not lost. A file that another
     // process holds is left for the next sweep.
-    lockSession(file, () => sweepSessionFile(file, { stateDir, endingSessionId, now, dryRun, budget, result, tmpRoot }));
+    lockSession(file, () => {
+      const data = readTempTracked(file);
+      const sessionId = basename(dirname(file));
+      const endingNow = sessionId === endingSessionId;
+      const keep = [];
+      let changed = false;
+      for (const entry of data.entries) {
+        if (!isDue(entry, { endingNow, endedAt: data.endedAt, now }) || budget <= 0) {
+          keep.push(entry);
+          continue;
+        }
+        budget -= 1;
+        const reason = dropReason(entry, tmpRoot);
+        if (dryRun) {
+          if (reason === null) result.candidates.push(entry.path);
+          keep.push(entry);
+          continue;
+        }
+        if (reason === null) {
+          try {
+            unlinkSync(entry.path);
+            appendLog(stateDir, now, 'DELETED', entry.path, `category=${entry.category}`);
+            result.deleted.push(entry.path);
+            changed = true;
+            continue;
+          } catch (error) {
+            appendLog(stateDir, now, 'ERROR', entry.path, `unlink: ${error?.code ?? 'failed'}`);
+            keep.push(entry);
+            continue;
+          }
+        }
+        if (reason === OTHER_TEMP_ROOT) {
+          keep.push(entry);
+          continue;
+        }
+        appendLog(stateDir, now, 'DROPPED', entry.path, reason);
+        changed = true;
+      }
+      if (dryRun) return;
+      if (keep.length === 0) {
+        removeTempTrackedFiles(file);
+        return;
+      }
+      const markEnded = endingNow && data.endedAt === null;
+      if (changed || markEnded) {
+        writeTempTracked(file, { endedAt: markEnded ? now.toISOString() : data.endedAt, entries: keep });
+      }
+    });
   }
   return result;
-}
-
-function sweepSessionFile(file, { stateDir, endingSessionId, now, dryRun, budget, result, tmpRoot }) {
-  const data = readTempTracked(file);
-  const sessionId = basename(dirname(file));
-  const endingNow = sessionId === endingSessionId;
-  const keep = [];
-  let changed = false;
-  for (const entry of data.entries) {
-    if (!isDue(entry, { endingNow, endedAt: data.endedAt, now }) || budget.left <= 0) {
-      keep.push(entry);
-      continue;
-    }
-    budget.left -= 1;
-    const reason = dropReason(entry, tmpRoot);
-    if (dryRun) {
-      if (reason === null) result.candidates.push(entry.path);
-      keep.push(entry);
-      continue;
-    }
-    if (reason === null) {
-      try {
-        unlinkSync(entry.path);
-        appendLog(stateDir, now, 'DELETED', entry.path, `category=${entry.category}`);
-        result.deleted.push(entry.path);
-        changed = true;
-        continue;
-      } catch (error) {
-        appendLog(stateDir, now, 'ERROR', entry.path, `unlink: ${error?.code ?? 'failed'}`);
-        keep.push(entry);
-        continue;
-      }
-    }
-    if (reason === OTHER_TEMP_ROOT) {
-      keep.push(entry);
-      continue;
-    }
-    appendLog(stateDir, now, 'DROPPED', entry.path, reason);
-    changed = true;
-  }
-  if (dryRun) return;
-  if (keep.length === 0) {
-    removeTempTrackedFiles(file);
-    return;
-  }
-  const markEnded = endingNow && data.endedAt === null;
-  if (changed || markEnded) {
-    writeTempTracked(file, { endedAt: markEnded ? now.toISOString() : data.endedAt, entries: keep });
-  }
 }
 
 /**
@@ -629,53 +629,51 @@ export function deleteDeepCandidates({ stateDir, dirs, files, now = new Date() }
   }
   const large = new Set(files);
   for (const file of listSessionFiles(stateDir)) {
-    // Under the session lock, as every write of a session file. A file that another process holds keeps its rows.
-    const locked = lockSession(file, () => {
-      const data = readTempTracked(file);
-      const keep = [];
-      let changed = false;
-      for (const entry of data.entries) {
-        if (!large.has(entry.path)) {
-          keep.push(entry);
-          continue;
-        }
-        // A file that shrank below the threshold after it was listed was not deleted: its row stays with the file.
-        if (isSmallRegularFile(entry.path)) {
-          keep.push(entry);
-          continue;
-        }
-        const reason = dropReason(entry);
-        if (reason === OTHER_TEMP_ROOT) {
-          keep.push(entry);
-          continue;
-        }
-        if (reason !== null) {
-          appendLog(stateDir, now, 'DROPPED', entry.path, reason);
-          changed = true;
-          continue;
-        }
-        if (!isLargeFile(entry.path)) {
-          keep.push(entry);
-          continue;
-        }
-        try {
-          unlinkSync(entry.path);
-          appendLog(stateDir, now, 'DELETED', entry.path, 'deep=file');
-          deleted.push(entry.path);
-          changed = true;
-        } catch (error) {
-          appendLog(stateDir, now, 'ERROR', entry.path, `unlink: ${error?.code ?? 'failed'}`);
-          keep.push(entry);
-        }
-      }
-      if (changed) writeTempTracked(file, { endedAt: data.endedAt, entries: keep });
-    });
-    // Not acquired and the callback did not run: the large rows stay, and the log says why.
-    if (!locked.acquired && !locked.callbackRan) {
-      for (const entry of readTempTracked(file).entries) {
-        if (large.has(entry.path)) appendLog(stateDir, now, 'SKIPPED', entry.path, 'state-locked');
-      }
-    }
+    // Read and written under the session lock, as the sweep, so a row that a tool call adds meanwhile is not lost.
+    const locked = lockSession(file, () => deleteDeepRows(file, { stateDir, large, now, deleted }));
+    // A file that another process holds keeps its rows, and the files they track, for a later run.
+    if (!locked.acquired) appendLog(stateDir, now, 'ERROR', file, 'lock: held');
   }
   return deleted;
+}
+
+function deleteDeepRows(file, { stateDir, large, now, deleted }) {
+  const data = readTempTracked(file);
+  const keep = [];
+  let changed = false;
+  for (const entry of data.entries) {
+    if (!large.has(entry.path)) {
+      keep.push(entry);
+      continue;
+    }
+    // A file that shrank below the threshold after it was listed was not deleted: its row stays with the file.
+    if (isSmallRegularFile(entry.path)) {
+      keep.push(entry);
+      continue;
+    }
+    const reason = dropReason(entry);
+    if (reason === OTHER_TEMP_ROOT) {
+      keep.push(entry);
+      continue;
+    }
+    if (reason !== null) {
+      appendLog(stateDir, now, 'DROPPED', entry.path, reason);
+      changed = true;
+      continue;
+    }
+    if (!isLargeFile(entry.path)) {
+      keep.push(entry);
+      continue;
+    }
+    try {
+      unlinkSync(entry.path);
+      appendLog(stateDir, now, 'DELETED', entry.path, 'deep=file');
+      deleted.push(entry.path);
+      changed = true;
+    } catch (error) {
+      appendLog(stateDir, now, 'ERROR', entry.path, `unlink: ${error?.code ?? 'failed'}`);
+      keep.push(entry);
+    }
+  }
+  if (changed) writeTempTracked(file, { endedAt: data.endedAt, entries: keep });
 }

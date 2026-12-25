@@ -8,7 +8,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { spawn, spawnSync } from "node:child_process";
 import { createServer, type Server } from "node:http";
 import { createRequire } from "node:module";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -67,6 +67,10 @@ describe("PreToolUse refusal of the egress tools follows the session of the hook
     "mcp__omc-channel__message_channel",
     "mcp__plugin_omc_t__room_send",
     "mcp__plugin_omc_t__generate_image",
+    "mcp__plugin_omc_t__x_read",
+    "mcp__plugin_omc_t__video_generate",
+    "mcp__plugin_omc_t__music_generate",
+    "mcp__plugin_omc_t__remote_task",
   ])("refuses %s when the hook input session is off-record, whatever CLAUDE_CODE_SESSION_ID says", (tool) => {
     expect(hookOutput(OFF, ON, tool)).toContain('"permissionDecision":"deny"');
   });
@@ -81,6 +85,10 @@ describe("PreToolUse refusal of the egress tools follows the session of the hook
 
   it.each(["mcp__omc-channel__message_channel", "mcp__plugin_omc_t__room_send"])("does not refuse %s in an unmarked session", (tool) => {
     expect(hookOutput(ON, OFF, tool)).not.toContain('"permissionDecision":"deny"');
+  });
+
+  it("allows x_read in a session on record, although CLAUDE_CODE_SESSION_ID is off-record", () => {
+    expect(hookOutput(ON, OFF, "mcp__plugin_omc_t__x_read")).not.toContain('"permissionDecision":"deny"');
   });
 
   it("does not refuse a tool outside the egress list in the off-record session", () => {
@@ -109,6 +117,12 @@ describe("the refusal runs before the skip guard, and only with OMC_OFF_RECORD=1
 
   it("DISABLE_OMC=1 switches the hook off completely, so an off-record session is not refused", () => {
     expect(hookOutput(OFF, ON, TELEGRAM, { DISABLE_OMC: "1" })).not.toContain(DENY);
+  });
+
+  it("a dangling marker link refuses the call: an entry that cannot be inspected is not an absent marker", () => {
+    mkdirSync(join(logDir, "off-record"), { recursive: true });
+    symlinkSync(join(tmp, "no-such-marker-target"), join(logDir, "off-record", "s-dangling-hook"));
+    expect(hookOutput("s-dangling-hook", ON, TELEGRAM)).toContain(DENY);
   });
 
   it("a marker that cannot be read refuses the call, and the hook answers", () => {
@@ -231,6 +245,15 @@ describe("crash rows of an off-record session", () => {
     const post = vi.fn(async () => {});
     await relayCrashes({ env, post });
     expect(post).toHaveBeenCalledTimes(1);
+  });
+
+  it("a dangling marker link counts as off-record: no row is written", () => {
+    mkdirSync(join(logDir, "off-record"), { recursive: true });
+    symlinkSync(join(tmp, "no-such-marker-target"), join(logDir, "off-record", "s-dangling-row"));
+    const dir = crashDir();
+    const env = { OMC_CRASH_LOG: "1", OMC_CRASH_LOG_DIR: dir, OMC_OFF_RECORD: "1", OMC_JEV_LOG_DIR: logDir, HOME: home } as NodeJS.ProcessEnv;
+    expect(recordCrash({ hook: "x.mjs", kind: "uncaught", exitCode: 1, message: "boom", sessionId: "s-dangling-row" }, env)).toBeUndefined();
+    expect(existsSync(join(dir, "crashes.jsonl"))).toBe(false);
   });
 
   it("take the session from CLAUDE_CODE_SESSION_ID when the entry names none", () => {

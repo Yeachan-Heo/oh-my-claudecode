@@ -26,6 +26,7 @@ import { pathToFileURL } from 'node:url';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 import { readTranscript } from './lib/transcript-reader.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
+import { stripPrivate } from './lib/private-tags.mjs';
 import { maskHighConfidenceSecrets, maskSecrets } from './lib/jev-mask.mjs';
 import { AUDIT_MODEL, AUDIT_ROLE, childPrompt } from './lib/session-audit-prompt.mjs';
 import { judgeAnswer } from './session-audit-verdict.mjs';
@@ -149,9 +150,10 @@ function pathOut(text) {
   return maskSpecific(maskHighConfidenceSecrets(String(text ?? '')));
 }
 
-// Masked text cut to max characters; the number of cut characters is reported.
+// Text without its private blocks (OMC_PRIVATE_TAGS=1), masked, cut to max characters; the number of cut characters is reported.
 function capped(text, max, masker = secretsOut) {
-  const masked = masker(text ?? '');
+  const shown = process.env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(text ?? '') : (text ?? '');
+  const masked = masker(shown);
   if (masked.length <= max) return { text: masked, truncatedChars: 0 };
   return { text: masked.slice(0, max), truncatedChars: masked.length - max };
 }
@@ -583,7 +585,8 @@ function traceOf(candidates, budget) {
     const gitCall = c.tool === 'Bash' && GIT_COMMAND.test(c.target ?? '');
     const targetMasker = PATH_TARGET_KEYS.has(c.targetKey) ? pathOut : (text) => secretsOut(text, { gitCall });
     const target = c.target ? capped(c.target, LIMITS.targetChars, targetMasker).text : null;
-    const masked = c.result === null ? null : secretsOut(c.result, { gitCall });
+    const shown = c.result === null || process.env.OMC_PRIVATE_TAGS !== '1' ? c.result : stripPrivate(c.result);
+    const masked = shown === null ? null : secretsOut(shown, { gitCall });
     const excerpt = masked ? excerptOf(masked) : '';
     const cost = (target ?? '').length + excerpt.length;
     if (used + cost > budget) break;

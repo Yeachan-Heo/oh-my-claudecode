@@ -8,8 +8,20 @@ import type { NotificationPayload, NotificationResult } from "../types.js";
 import type { InboundMessage } from "../inbound-router.js";
 import { BUILTIN_PLATFORM_ADAPTERS } from "./builtin.js";
 
-/** Receives one inbound message. The caller applies the sender gate, deduplication and routing. */
-export type InboundHandler = (message: InboundMessage) => void;
+/** What became of one inbound message: accepted when a route or a reply took it, with the session it went to when known. */
+export interface InboundDisposition {
+  accepted: boolean;
+  sessionId?: string;
+  /** The pane the message was routed to, when a route accepted it. */
+  paneId?: string;
+}
+
+/**
+ * Receives one inbound message and returns what became of it: an InboundDisposition, or a promise of one. The caller
+ * applies the sender gate, deduplication and routing. An adapter that does not need the result ignores it. The return
+ * type is unknown so that any handler still fits; an adapter checks the value it gets back before it relies on it.
+ */
+export type InboundHandler = (message: InboundMessage) => unknown;
 
 export interface PlatformAdapter {
   /** Platform id: the value of the route `platform` field and of the notification platform name. */
@@ -41,6 +53,26 @@ export function platformAdapters(): PlatformAdapter[] {
 /** The environment switch of a platform: OMC_<ID>, with dashes read as underscores. */
 export function platformSwitchName(id: string): string {
   return `OMC_${id.toUpperCase().replace(/-/g, "_")}`;
+}
+
+/** Each chat adapter's OMC_<ID> switch and its OMC_<ID>_* settings: what a session-end notification needs to reach the adapter. */
+export function chatAdapterEnvironment(): NodeJS.ProcessEnv {
+  const prefixes = platformAdapters().map((adapter) => platformSwitchName(adapter.id));
+  return Object.fromEntries(
+    Object.keys(process.env)
+      .filter((key) => prefixes.some((prefix) => key === prefix || key.startsWith(`${prefix}_`)))
+      .map((key) => [key, process.env[key]] as const),
+  );
+}
+
+/** Only the OMC_<ID> switches. They decide which chat adapters are configured, so the callback action reads the same decision as the notification action without the adapters' settings. */
+export function chatAdapterSwitches(): NodeJS.ProcessEnv {
+  return Object.fromEntries(
+    platformAdapters().flatMap((adapter) => {
+      const name = platformSwitchName(adapter.id);
+      return process.env[name] === undefined ? [] : [[name, process.env[name]] as const];
+    }),
+  );
 }
 
 /** An adapter is active when its switch is set to 1. */

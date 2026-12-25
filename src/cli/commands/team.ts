@@ -18,6 +18,7 @@ import { inferDelegationPlanForTeamTask } from '../../team/delegation-evidence.j
 import type { CliAgentType } from '../../team/model-contract.js';
 import { isValidTeamInstanceId, type TeamTaskDelegationPlan } from '../../team/types.js';
 import { loadConfig } from '../../config/loader.js';
+import { isKnownProvider, listKnownProviders } from '../../team/providers.js';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmuxExec } from '../tmux-utils.js';
@@ -27,7 +28,6 @@ const HELP_TOKENS = new Set(['--help', '-h', 'help']);
 const RESERVED_TEAM_SUBCOMMANDS = new Set(['list', 'ls', 'resume', 'logs', 'attach']);
 const MIN_WORKER_COUNT = 1;
 const MAX_WORKER_COUNT = 20;
-const VALID_TEAM_CLI_AGENT_TYPES = new Set(['claude', 'codex', 'gemini', 'grok', 'cursor', 'antigravity']);
 const DEFAULT_TEAM_CLI_AGENT_TYPE: CliAgentType = 'claude';
 
 const PROVIDER_ERROR_HINTS: Record<string, string> = {
@@ -47,7 +47,7 @@ function printProviderErrorHints(codes: Array<string | undefined>): void {
 }
 
 const TEAM_HELP = `
-Usage: omc team [N:agent-type[:role]] [--new-window] [--auto-merge] [--no-decompose] "<task description>"
+Usage: omc team [N:agent-type[:role]] [--new-window] [--auto-merge] [--no-decompose] [--dry-run] "<task description>"
        omc team [N:agent-type[:role]] --task "<task description>"
        omc team status <team-name>
        omc team shutdown <team-name> [--force]
@@ -78,6 +78,9 @@ Auto-merge (v2-only):
                         Bursts of rapid worker commits coalesce to a single merge of HEAD.
                         Requires OMC_RUNTIME_V2=1. Leader branch must not be 'main' or 'master'.
                         Equivalent to OMC_TEAMS_AUTO_MERGE=1.
+
+Startup preview:
+  --dry-run            Print the startup preview as JSON (trust, roles, task assignments, future gates); starts nothing.
 
 Runtime safety:
   Instance-bound team startup and shutdown require runtime v2. Setting
@@ -404,17 +407,17 @@ function normalizeWorkerSpecSegment(match: RegExpMatchArray): NormalizedWorkerSp
   }
 
   if (explicitRole) {
-    if (!VALID_TEAM_CLI_AGENT_TYPES.has(token)) {
+    if (!isKnownProvider(token)) {
       throw new Error(
         `Invalid agent type "${token}" in worker spec "${match[0]}". ` +
-        `Expected one of: ${[...VALID_TEAM_CLI_AGENT_TYPES].join(', ')}. ` +
+        `Expected one of: ${listKnownProviders().join(', ')}. ` +
         `For a role-only shorthand on the default agent, use "${count}:${explicitRole}".`,
       );
     }
     return { count, agentType: token, role: explicitRole };
   }
 
-  if (VALID_TEAM_CLI_AGENT_TYPES.has(token)) {
+  if (isKnownProvider(token)) {
     return { count, agentType: token };
   }
 
@@ -433,7 +436,7 @@ export function parseTeamArgs(tokens: string[], defaultAgentType: string = 'clau
   let noDecompose = false;
   let dryRun = false;
   let taskFromFlag: string | undefined;
-  const normalizedDefaultAgentType = VALID_TEAM_CLI_AGENT_TYPES.has(defaultAgentType as CliAgentType)
+  const normalizedDefaultAgentType = isKnownProvider(defaultAgentType)
     ? defaultAgentType
     : DEFAULT_TEAM_CLI_AGENT_TYPE;
 
@@ -525,7 +528,7 @@ export function parseTeamArgs(tokens: string[], defaultAgentType: string = 'clau
     throw new Error(
       `Invalid worker spec "${first}". Expected "N:agent-type[:role]" ` +
       `(e.g. "3:codex" or "2:codex:architect"), optionally comma-separated ` +
-      `(e.g. "1:codex,1:gemini"). Agent type must be one of: ${[...VALID_TEAM_CLI_AGENT_TYPES].join(', ')}.`,
+      `(e.g. "1:codex,1:gemini"). Agent type must be one of: ${listKnownProviders().join(', ')}.`,
     );
   }
 

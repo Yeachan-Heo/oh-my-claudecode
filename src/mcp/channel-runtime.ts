@@ -5,6 +5,7 @@ import { channelInboxDir } from '../features/ai-comments/channel-inbox.js';
 import { ChannelGate } from './channel-gate.js';
 import {
   acquireLease,
+  isRefusedRename,
   LEASE_REFRESH_MS,
   type LeaseOwner,
   processLeaseOwner,
@@ -176,7 +177,16 @@ export function startChannelSources(
 
   const refreshTimers = plan.leases.map((lease) => {
     const timer = setInterval(() => {
-      if (refreshLease(lease.path, plan.owner)) return;
+      try {
+        if (refreshLease(lease.path, plan.owner)) return;
+      } catch (error) {
+        if (!isRefusedRename(error)) throw error;
+        // The lease file was not renamed, so it still holds the last refresh: the next tick tries again.
+        console.error(
+          `[omc-channel] could not refresh the lease of source ${lease.name}, retrying: ${(error as Error).message}`,
+        );
+        return;
+      }
       console.error(`[omc-channel] lost the lease of source ${lease.name}; stopping it`);
       controllers.get(lease.name)?.abort();
     }, LEASE_REFRESH_MS);

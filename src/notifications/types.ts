@@ -35,6 +35,8 @@ export interface DiscordNotificationConfig {
   username?: string;
   /** Optional mention to prepend to messages (e.g. "<@123456>" for user, "<@&789>" for role) */
   mention?: string;
+  /** Tags put above the session-end message, e.g. "@here", "role:123" (migrated from the legacy stopHookCallbacks tagList) */
+  tagList?: string[];
 }
 
 /** Discord Bot API configuration (bot token + channel ID) */
@@ -57,6 +59,8 @@ export interface TelegramNotificationConfig {
   chatId: string;
   /** Parse mode: Markdown or HTML (default: Markdown) */
   parseMode?: "Markdown" | "HTML";
+  /** Tags put above the session-end message, e.g. "@alice" (migrated from the legacy stopHookCallbacks tagList) */
+  tagList?: string[];
 }
 
 /** Slack platform configuration */
@@ -278,6 +282,8 @@ export interface NotificationResult {
   /** Every message id of a split message that went out, set by the chunked senders; a partial result keeps the sent parts. */
   messageIds?: string[];
   messageId?: string; // NEW: platform message ID for reply correlation
+  /** Chat thread the message started, where the platform has one: a reply in that thread replies to the message. */
+  threadId?: string;
 }
 
 /** Result of dispatching notifications for an event */
@@ -363,5 +369,5 @@ export interface ReplyRoute {
   /** Maximum length of one injected text */
   maxInjectChars: number;
   /** auto: injected as the route says; message_tool: a room, recorded for room_events and never injected */
-  visibleReplies: "auto" | "message_tool";
+  visibleReplies?: "auto" | "message_tool";
 }
