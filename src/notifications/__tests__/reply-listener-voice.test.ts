@@ -84,12 +84,13 @@ vi.mock("https", async () => {
 const mockSendToPane = vi.fn((_paneId: string, _text: string, _enter: boolean) => true);
 vi.mock("../../features/rate-limit-wait/tmux-detector.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../features/rate-limit-wait/tmux-detector.js")>()),
-  capturePaneContent: () => "$ ready",
+  capturePaneContent: () => "Claude Code session output\n" + "─".repeat(40) + "\n❯ \n" + "─".repeat(40) + "\n",
   sendToPane: (paneId: string, text: string, enter: boolean) => mockSendToPane(paneId, text, enter),
 }));
 
 const TOKEN = "123456:ABC_def-GHI";
 const CHAT_ID = "-1001";
+const SENDER_ID = "555";
 const OVER_LIMIT_BYTES = 21 * 1024 * 1024;
 
 type ReplyModule = typeof import("../reply-listener.js");
@@ -149,6 +150,7 @@ function voiceUpdate(updateId: number, media: Record<string, unknown>): Record<s
     message: {
       message_id: 500 + updateId,
       chat: { id: Number(CHAT_ID) },
+      from: { id: Number(SENDER_ID) },
       reply_to_message: { message_id: 77 },
       voice: media,
     },
@@ -165,6 +167,7 @@ function daemonConfig(): ReplyListenerDaemonConfig {
     telegramBotToken: TOKEN,
     telegramChatId: CHAT_ID,
     authorizedDiscordUserIds: [],
+    authorizedTelegramUserIds: [SENDER_ID],
     authorizedSlackUserIds: [],
   };
 }
