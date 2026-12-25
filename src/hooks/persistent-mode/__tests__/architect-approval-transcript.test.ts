@@ -265,8 +265,12 @@ describe('Ralph architect approval via the Stop payload transcript', () => {
   function handbackTurn(
     background: boolean,
     report: string,
-    { handback = 'send', resultText = 'The report was handed back.', origin = {} }:
-      { handback?: string; resultText?: string; origin?: Record<string, unknown> } = {},
+    {
+      handback = 'send',
+      resultText = 'The report was handed back.',
+      origin = {},
+      spawnedAt = '2026-04-13T12:00:00.000Z',
+    }: { handback?: string; resultText?: string; origin?: Record<string, unknown>; spawnedAt?: string } = {},
   ): unknown[] {
     const stamped = {
       kind: 'peer',
@@ -276,7 +280,8 @@ describe('Ralph architect approval via the Stop payload transcript', () => {
       handbackReportText: report,
       ...origin,
     };
-    const [spawn] = reviewerTurn('unused', 'unused', 'Agent');
+    const [spawnTurn] = reviewerTurn('unused', 'unused', 'Agent');
+    const spawn = { ...(spawnTurn as Record<string, unknown>), timestamp: spawnedAt };
     const result = (toolUseResult: Record<string, unknown>, text: string) => ({
       type: 'user',
       timestamp: '2026-04-13T12:00:05.000Z',
@@ -402,20 +407,26 @@ describe('Ralph architect approval via the Stop payload transcript', () => {
   });
 
   it.each([
-    ['this request', 'request-handback', true],
-    ['an earlier request', 'request-earlier', false],
-  ])('applies a handed-back rejection only when it names this request: %s', async (_name, named, applied) => {
-    const sessionId = `ralph-handback-rejection-${named}`;
-    prepare(sessionId, 'US-001', 'request-handback', '2026-04-13T11:00:00.000Z');
-    const transcriptPath = writeProjectTranscript(
-      sessionId,
-      handbackTurn(true, `Architect: issues found, the tests are missing (${named}).`),
-    );
+    ['foreground', false, '2026-04-13T12:00:00.000Z', false],
+    ['background', true, '2026-04-13T12:00:00.000Z', false],
+    ['foreground', false, '2026-04-13T10:00:00.000Z', true],
+    ['background', true, '2026-04-13T10:00:00.000Z', true],
+  ])(
+    'hand-back of a %s reviewer spawned at %s: story still passes = %s',
+    async (_mode, background, spawnedAt, stillPasses) => {
+      const sessionId = `ralph-handback-rejection-${background}-${spawnedAt.replace(/\D/g, '')}`;
+      prepare(sessionId, 'US-001', 'request-handback', '2026-04-13T11:00:00.000Z');
+      // The report names no request id: a rejection is attributed by reviewer spawn time.
+      const transcriptPath = writeProjectTranscript(
+        sessionId,
+        handbackTurn(background, 'Architect: issues found, the tests are missing.', { spawnedAt }),
+      );
 
-    await checkPersistentModes(sessionId, testDir, { transcript_path: transcriptPath });
+      await checkPersistentModes(sessionId, testDir, { transcript_path: transcriptPath });
 
-    expect(storyPasses(sessionId, 'US-001')).toBe(!applied);
-  });
+      expect(storyPasses(sessionId, 'US-001')).toBe(stillPasses);
+    },
+  );
 
   it('ignores a rejection left over from an earlier story', async () => {
     const sessionId = 'ralph-old-rejection';
