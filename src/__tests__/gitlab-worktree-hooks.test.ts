@@ -15,7 +15,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { GitlabTarget } from '../tools/gitlab/glab.js';
 import { checkoutMergeRequest, pushMergeRequest, worktreePath } from '../tools/gitlab/worktree.js';
 
-const HOOKS = ['post-checkout', 'post-merge', 'pre-push'] as const;
+const HOOKS = ['post-checkout', 'post-merge', 'pre-push', 'reference-transaction'] as const;
 const TARGET: GitlabTarget = { project: 'group/project', host: 'gitlab.test' };
 
 const fixture = vi.hoisted(() => ({ user: '' }));
@@ -149,6 +149,7 @@ describe.skipIf(process.platform === 'win32')('git hooks of a merge request are 
     await checkoutMergeRequest(TARGET, 1);
 
     expect(markerExists('post-checkout')).toBe(false);
+    expect(markerExists('reference-transaction')).toBe(false);
     expect(sha(worktree, 'HEAD')).toBe(remoteSha('refs/merge-requests/1/head'));
   });
 
@@ -161,6 +162,7 @@ describe.skipIf(process.platform === 'win32')('git hooks of a merge request are 
     await checkoutMergeRequest(TARGET, 1);
 
     expect(markerExists('post-merge')).toBe(false);
+    expect(markerExists('reference-transaction')).toBe(false);
     expect(sha(worktree, 'HEAD')).not.toBe(first);
     expect(sha(worktree, 'HEAD')).toBe(remoteSha('refs/merge-requests/1/head'));
   });
@@ -174,6 +176,22 @@ describe.skipIf(process.platform === 'win32')('git hooks of a merge request are 
     await pushMergeRequest(TARGET, 1);
 
     expect(markerExists('pre-push')).toBe(false);
+    expect(markerExists('reference-transaction')).toBe(false);
     expect(remoteSha('refs/heads/feature')).toBe(pushed);
+  });
+
+  it('mr_push runs the pre-push hook of the user repository in .git/hooks', async () => {
+    git(join(root, 'user'), 'config', '--unset', 'core.hooksPath');
+    const userHook = join(root, 'user', '.git', 'hooks', 'pre-push');
+    writeFileSync(userHook, `#!/bin/sh\ntouch '${join(root, 'markers', 'user-pre-push')}'\n`);
+    chmodSync(userHook, 0o755);
+    await checkoutMergeRequest(TARGET, 1);
+    writeFileSync(join(worktree, 'README'), 'local\n');
+    git(worktree, 'commit', '-q', '-am', 'local change');
+
+    await pushMergeRequest(TARGET, 1);
+
+    expect(markerExists('user-pre-push')).toBe(true);
+    expect(markerExists('pre-push')).toBe(false);
   });
 });

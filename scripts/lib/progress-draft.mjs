@@ -40,11 +40,17 @@ const ARG_SECRET_RULES = [
   [/(\bsshpass\s+-p\s*)(?:"[^"]*"|'[^']*'|\S+)/g, '$1****'],
   [/(\bX-API-Key:\s*)[^\s"']+/gi, '$1****'],
   [/(\s-p)(?=\S)\S+/g, '$1****'],
-  [/\b([A-Za-z_][A-Za-z0-9_]*(?:PASSWORD|PASS|SECRET|TOKEN|API_?KEY|PW)[A-Za-z0-9_]*=)(?:"[^"]*"|'[^']*'|\S+)/gi, '$1****'],
+  [/\b([A-Za-z_][A-Za-z0-9_]*(?:PASSWORD|PASS|SECRET|TOKEN|API_?KEY|PW)[A-Za-z0-9_]*=)((?=\S)(?:"(?:\\.|[^"\\])*"|'[^']*'|\\.|[^\s"'\\])*\S*)/gi, '$1****'],
 ];
 // A login command takes its password after -p, with a space: docker or podman login, mysql, sshpass. Only a command segment that
 // starts with one of them is checked, so docker run -p 80:80 and mkdir -p src keep their arguments.
-const LOGIN_COMMAND = /^\s*(?:(?:docker|podman)\s+login|mysql|sshpass)(?=\s|$)/;
+// Before the command may stand sudo, NAME=value assignments and docker's global options (--config /tmp/d), with quoted words.
+const SHELL_WORD = String.raw`(?:"[^"]*"|'[^']*'|\S)`;
+const LOGIN_COMMAND = new RegExp(
+  String.raw`^\s*(?:(?:sudo|[A-Za-z_]\w*=${SHELL_WORD}*)\s+)*(?:(?:docker|podman)(?:\s+-{1,2}[\w-]+(?:\s+(?!-)${SHELL_WORD}+)?)*\s+login|mysql|sshpass)(?=\s|$)`,
+);
+// A backslash at the end of a line continues the command on the next line.
+const LINE_CONTINUATION = /\\\r?\n/g;
 const LOGIN_PASSWORD_FLAG = /(\s-p\s+)(?!-)(?:"[^"]*"|'[^']*'|\S+)/g;
 const TARGET_KEYS = ['command', 'file_path', 'path', 'notebook_path', 'pattern', 'url', 'description'];
 const ROW_KINDS = new Map([
@@ -82,11 +88,40 @@ function fieldsFor(kind, data) {
 
 /** A tool argument with the secrets of ARG_SECRET_RULES masked, and the -p password of each login command segment. */
 function maskToolArgSecrets(value) {
-  const masked = ARG_SECRET_RULES.reduce((text, [pattern, replacement]) => text.replace(pattern, replacement), value);
-  return masked
-    .split(/([;&|\n])/)
+  const joined = value.replace(LINE_CONTINUATION, ' ');
+  const masked = ARG_SECRET_RULES.reduce((text, [pattern, replacement]) => text.replace(pattern, replacement), joined);
+  return splitSegments(masked)
     .map((part) => (LOGIN_COMMAND.test(part) ? part.replace(LOGIN_PASSWORD_FLAG, '$1****') : part))
     .join('');
+}
+
+/**
+ * Splits a command line at ; & | and newlines that are outside quotes. The separators stay in the result as parts of their
+ * own. A backslash escapes the next character outside single quotes, as the shell reads it.
+ */
+function splitSegments(text) {
+  const parts = [];
+  let current = '';
+  let quote = null;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '\\' && quote !== "'" && i + 1 < text.length) {
+      current += ch + text[++i];
+    } else if (quote !== null) {
+      current += ch;
+      if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+      current += ch;
+    } else if (ch === ';' || ch === '&' || ch === '|' || ch === '\n') {
+      parts.push(current, ch);
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  parts.push(current);
+  return parts;
 }
 
 /** A field with its secrets masked: a tool argument by the argument rules, assistant text as conversation text. */

@@ -164,6 +164,29 @@ describe('channel stream hook rows', () => {
     });
   });
 
+  it('masks a KEY=value word in full, quoted or not, and reads a login line with a prefix, quotes or a continuation', () => {
+    enable();
+    const cases = [
+      [String.raw`DB_PASSWORD="Zx9\"Qr7" ./deploy`, 'DB_PASSWORD=**** ./deploy'],
+      [String.raw`DB_PASSWORD="a\"b c" cmd`, 'DB_PASSWORD=**** cmd'],
+      [String.raw`DB_PASSWORD='it'\''sSecret' cmd`, 'DB_PASSWORD=**** cmd'],
+      [String.raw`API_TOKEN="$PREFIX"hunter2 cmd`, 'API_TOKEN=**** cmd'],
+      [String.raw`DB_PASSWORD="abc def cmd`, 'DB_PASSWORD=**** def cmd'],
+      ['sudo docker login -p hunter2 reg', 'sudo docker login -p **** reg'],
+      ['DOCKER_CONFIG=/tmp/d docker login -u a -p hunter2', 'DOCKER_CONFIG=/tmp/d docker login -u a -p ****'],
+      ['docker --config /tmp/d login -p hunter2', 'docker --config /tmp/d login -p ****'],
+      ['docker login -u a -p "x;y" reg', 'docker login -u a -p **** reg'],
+      ["docker login -u a -p 'Pa&ss w0rd' reg", 'docker login -u a -p **** reg'],
+      ['docker login -u "a|b" -p hunter2', 'docker login -u "a|b" -p ****'],
+      ['docker login -u a \\\n  -p hunter2 reg', 'docker login -u a   -p **** reg'],
+    ];
+    cases.forEach(([command, masked], i) => {
+      const sid = `s-mask-${i}`;
+      recordChannelStreamRow('PostToolUse', { session_id: sid, cwd: proj, tool_name: 'Bash', tool_input: { command } }, proj);
+      expect(rowsOf(sid)[0].arg).toBe(masked);
+    });
+  });
+
   it('leaves the -p flag of a command that is not a login readable', () => {
     enable();
     const commands = ['mkdir -p src', 'docker run -p 80:80 mysql', 'docker run -p 80:80 nginx'];
