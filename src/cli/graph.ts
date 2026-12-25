@@ -416,7 +416,7 @@ async function runAction(
     runsRoot,
     executors: [
       new CommandNodeExecutor(resolvedTarget),
-      new AgentNodeExecutor(undefined, resolvedTarget?.workspace),
+      new AgentNodeExecutor(undefined, resolvedTarget?.workdir),
     ],
     prompter,
     askPrompter,
