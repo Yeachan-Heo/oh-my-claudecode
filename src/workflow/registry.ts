@@ -368,6 +368,7 @@ const SKILL_ENTRIES: readonly WorkflowEntry[] = [
 
 const COMMAND_ENTRIES: readonly WorkflowEntry[] = [
   entry({ name: 'compact', kind: 'command', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER }),
+  entry({ name: 'autoresearch', kind: 'command', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Retained alongside the research lane (owner direction, 5.0.0).' }),
   // Retired in 5.0.0: ccg, deep-dive, learner, mcp-setup, omc-teams, sciomc,
   // writer-memory command files were removed with their skills.
   entry({ name: 'psm', kind: 'command', decision: 'alias-deprecate', canonicalTarget: 'project-session-manager', riskClass: 'advisory', owner: REGISTRY_OWNER, removalMilestone: 'short-name convenience alias; retained by owner direction' }),
