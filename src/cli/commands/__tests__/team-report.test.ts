@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { IntakeExecResult, IntakeRunner } from '../intake.js';
-import { teamReportCommand } from '../team-report.js';
+import { defaultDiscordToken, teamReportCommand } from '../team-report.js';
 import { DISCORD_CHANNEL, DISCORD_TOKEN, twoPageChannel } from '../../../team-report/__tests__/discord-fixture.js';
 
 const NOW = new Date('2026-12-19T00:00:00.000Z');
@@ -40,6 +40,18 @@ function healthyGh(): IntakeRunner {
 function failingGh(): IntakeRunner {
   return () => ({ status: 1, stdout: '', stderr: 'HTTP 502: bad gateway' });
 }
+
+describe('defaultDiscordToken', () => {
+  it('takes the token from OMC_DISCORD_NOTIFIER_BOT_TOKEN when there is no channel for a profile', () => {
+    vi.stubEnv('OMC_DISCORD_NOTIFIER_BOT_TOKEN', 'env-only-token');
+    vi.stubEnv('OMC_DISCORD_NOTIFIER_CHANNEL', '');
+    try {
+      expect(defaultDiscordToken()).toBe('env-only-token');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});
 
 describe('omc team-report', () => {
   let dir: string;
@@ -183,6 +195,19 @@ describe('omc team-report', () => {
     const at = out.indexOf('Alice shipped two commits.');
     expect(at).toBeGreaterThan(-1);
     expect(at).toBeLessThan(out.indexOf('## Totals'));
+  });
+
+  it('summarize keeps prose that names a bearer or a bot, and masks an Authorization value', async () => {
+    await run(['generate', '--period', 'day', '--org', 'acme']);
+    const file = join(dir, 'prose.md');
+    writeFileSync(file, 'Bearer of bad news; the bot handled it.\nAuthorization: Bearer shortcred1\n');
+    expect(await run(['summarize', '1', '--text-file', file])).toBe(0);
+    written = [];
+    expect(await run(['show', '1'])).toBe(0);
+    const out = written.join('');
+    expect(out).toContain('Bearer of bad news; the bot handled it.');
+    expect(out).toContain('Authorization: Bearer ****');
+    expect(out).not.toContain('shortcred1');
   });
 
   it('summarize refuses an unknown report id and an empty file', async () => {

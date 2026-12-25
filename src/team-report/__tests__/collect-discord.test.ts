@@ -41,6 +41,23 @@ describe('collectDiscord', () => {
     expect(verbose[0].content).toBe('message 1');
   });
 
+  it('masks an Authorization value and a bare token-shaped value in message text, and keeps prose that names a bot or a bearer', async () => {
+    const page = ['the bot handled it', 'Bearer of bad news', 'Authorization: Bearer shortcred1', 'Bot abcdefghijklmnopqrstuvwxyz0123'].map(
+      (content, i) => discordMessage(i + 1, { content }),
+    );
+    const fetchImpl = vi.fn(async (url: string) =>
+      url.includes(`after=${snowflakeAt(DISCORD_START_MS)}`) ? jsonResponse(page) : jsonResponse([]),
+    );
+    const messages = await collectDiscord({
+      channelId: DISCORD_CHANNEL,
+      token: DISCORD_TOKEN,
+      window: DISCORD_WINDOW,
+      includeText: true,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+    });
+    expect(messages.map((m) => m.content)).toEqual(['the bot handled it', 'Bearer of bad news', 'Authorization: Bearer ****', 'Bot ****']);
+  });
+
   it('skips bot authors and messages outside the window', async () => {
     const bot = discordMessage(1, { author: { username: 'deploy-bot', bot: true } });
     const late = discordMessage(2, { timestamp: new Date(Date.parse(DISCORD_WINDOW.end) + 60_000).toISOString() });

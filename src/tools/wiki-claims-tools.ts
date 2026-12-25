@@ -16,7 +16,7 @@ import {
   readEvidence,
   reconcileEvidence,
   type EvidenceAttachInput,
-} from '../hooks/wiki/evidence.js';
+} from '../hooks/wiki/wiki-evidence.js';
 import { readOntology } from '../hooks/wiki/ontology.js';
 import { listPages } from '../hooks/wiki/storage.js';
 import type { ToolDefinition } from './types.js';

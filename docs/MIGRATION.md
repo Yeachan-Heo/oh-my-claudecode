@@ -22,6 +22,7 @@ This guide covers migrations from v4.x onward. Find your current version below.
 - [v5.9.0: Team MCP Runtime Deprecation (CLI-Only)](#v590-team-mcp-runtime-deprecation-cli-only)
 - [v5.9.0: Native Team Worktree Mode (Opt-In)](#v590-native-team-worktree-mode-opt-in)
 - [v5.9.0: Git-less State Root Recovery](#v590-git-less-state-root-recovery)
+- [v5.9.0: Team State Root Is the Repository Root](#v590-team-state-root-is-the-repository-root)
 
 ---
 
@@ -273,13 +274,17 @@ locations and descendants of system temp/OS roots are never used as roots.
 
 ### TL;DR
 
-17 workflow names were **removed outright**, not kept as aliases. The public
+17 workflow names were **retired**, not kept as aliases; eleven of them keep a manual stub and the rest are removed. The public
 surface is now four canonical workflows — `plan` → `execute` → `review` →
 `verify` — plus a small set of independent workflows and utilities.
 
 If you use `/ultrawork`, `/ultraqa`, `/ccg`, `/sciomc`, `/deep-dive`,
 `/omc-teams`, `/setup`, `/mcp-setup`, `/learner`, or `/writer-memory`, those
-names no longer resolve. Use the replacement in the table below.
+names no longer run their own workflow. Eleven of the removed names (`ultrawork`,
+`ultraqa`, `merge-readiness`, `deep-dive`, `sciomc`, `ccg`, `omc-teams`,
+`mcp-setup`, `omc-reference`, `learner`, `writer-memory`) ship as manual stubs
+that say the name was removed, then carry out the task with the replacement in the table below. `ultrapilot`, `swarm`,
+`pipeline`, `setup` and `local-build-reminder` have no stub.
 
 ### Removed skills and commands
 
@@ -290,7 +295,7 @@ names no longer resolve. Use the replacement in the table below.
 | `swarm`                | `/oh-my-claudecode:team`                 | Declared-only                                                 |
 | `pipeline`             | `/oh-my-claudecode:execute`              | Declared-only                                                 |
 | `ultraqa`              | `/oh-my-claudecode:verify`               |                                                               |
-| `merge-readiness`      | `/oh-my-claudecode:review`               | MCP tools and runtime are removed; review stays advisory; release hard checks are unchanged |
+| `merge-readiness`      | `/oh-my-claudecode:omc-review`           | MCP tools and runtime are removed; review stays advisory; release hard checks are unchanged |
 | `deep-dive`            | `/oh-my-claudecode:research`             |                                                               |
 | `sciomc`               | `/oh-my-claudecode:research`             |                                                               |
 | `ccg`                  | `/oh-my-claudecode:ask` + `/team`        | Run `/ask codex` and `/ask antigravity`, then synthesize      |
@@ -301,7 +306,7 @@ names no longer resolve. Use the replacement in the table below.
 | `learner`              | `/oh-my-claudecode:remember`             |                                                               |
 | `writer-memory`        | `/oh-my-claudecode:remember`             |                                                               |
 | `local-build-reminder` | —                                        | Removed; docs and CI cover the rebuild signal                 |
-| `understanding-gate`   | `/oh-my-claudecode:review`               | Frontmatter alias of the removed merge-readiness              |
+| `understanding-gate`   | `/oh-my-claudecode:omc-review`           | Frontmatter alias of the removed merge-readiness              |
 
 Command files removed alongside their skills: `ccg.md`, `deep-dive.md`,
 `learner.md`, `mcp-setup.md`, `omc-teams.md`, `sciomc.md`, `writer-memory.md`.
@@ -337,7 +342,10 @@ Claude Code native commands:
 
 1. Update any scripts, docs, or prompts that invoke a removed name.
 2. Run `omc setup` (or `/oh-my-claudecode:omc-setup`). The installer prunes the
-   retired skill directories automatically — no manual cleanup needed.
+   retired skill directories that have no stub: `ultrapilot`, `swarm`, `pipeline`,
+   `setup` and `local-build-reminder`. The eleven retired names with a stub are
+   installed again as manual-only stubs. A manual removal of one of them is undone
+   by the next setup run.
 3. If you pinned a removed skill in `.claude/settings.json` or a project
    `CLAUDE.md`, replace it using the table above.
 
@@ -392,6 +400,12 @@ omc team api list-tasks --input '{"team_name":"review-auth-flow"}' --json
 ```
 
 ---
+
+## v5.9.0: Team State Root Is the Repository Root
+
+A team started from a subdirectory of a git repository now keeps its state, identity and name lookup at the repository root (`<repo>/.omc/state/team/<team-name>`). Its panels still start in the subdirectory it was started from, and its worker worktrees live at `<repo>/.omc/team/<team-name>/worktrees`.
+
+A team started from a subdirectory before this update is not found after it. Its state stays in `<subdirectory>/.omc/state/team/<team-name>` and its panels keep running, so shut it down before the update: the previous version finds it only when `omc team shutdown <team-name> --force` runs from that same subdirectory. No migration is provided. The exception is a team whose state root is set with `OMC_STATE_DIR` or a `.omc-workspace` layout: the state root does not change there, so such a team keeps working. A team started inside a git submodule is not affected: its state already sat at the superproject root, so it is found after the update.
 
 ## v5.9.0: Native Team Worktree Mode (Opt-In)
 

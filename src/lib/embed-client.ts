@@ -55,8 +55,10 @@ export function readEmbedConfig(env: NodeJS.ProcessEnv = process.env): EmbedConf
   const keyVariable = env.OMC_EMBED_KEY_ENV?.trim();
   let apiKey: string | undefined;
   if (keyVariable) {
-    apiKey = env[keyVariable];
+    apiKey = env[keyVariable]?.trim();
     if (!apiKey) throw new Error('the variable named by OMC_EMBED_KEY_ENV is empty');
+    // The message names the variable but not the key: a key with a control or non-ASCII character cannot be sent in a header.
+    if (/[^\x21-\x7e]/.test(apiKey)) throw new Error('the key in the variable named by OMC_EMBED_KEY_ENV has characters outside printable ASCII');
   }
   return { baseUrl: url.href.replace(/\/+$/, ''), model, apiKey };
 }
@@ -71,6 +73,7 @@ function parseEndpoint(raw: string): URL {
   if (url.username || url.password) {
     throw new Error('OMC_EMBED_URL must not contain a username or password; put the key in the variable named by OMC_EMBED_KEY_ENV');
   }
+  if (url.search || url.hash) throw new Error('OMC_EMBED_URL must not contain a query or fragment; the path /embeddings is added to it');
   const loopback = LOOPBACK_HOSTS.has(url.hostname);
   if (url.protocol === 'https:' || (url.protocol === 'http:' && loopback)) return url;
   throw new Error('OMC_EMBED_URL must use https, or http with 127.0.0.1 or [::1]');

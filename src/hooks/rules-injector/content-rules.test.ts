@@ -4,6 +4,7 @@ import { dirname, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { collectContentRuleFiles, loadContentRule } from './index.js';
+import { matchContentRules } from './matcher.js';
 
 let root: string;
 let cwd: string;
@@ -28,6 +29,42 @@ afterEach(() => {
   if (savedEnv.CLAUDE_CONFIG_DIR === undefined) delete process.env.CLAUDE_CONFIG_DIR;
   else process.env.CLAUDE_CONFIG_DIR = savedEnv.CLAUDE_CONFIG_DIR;
   rmSync(root, { recursive: true, force: true });
+});
+
+describe('loadContentRule state key', () => {
+  // The when block is read only with OMC_CONTENT_RULES_WHEN=1; without it the rule has no when and is not loaded.
+  beforeEach(() => {
+    process.env.OMC_CONTENT_RULES_WHEN = '1';
+  });
+  afterEach(() => {
+    delete process.env.OMC_CONTENT_RULES_WHEN;
+  });
+
+  it('gives a rule with another when block another content hash', () => {
+    const hashOf = (): string => {
+      const file = collectContentRuleFiles(cwd).find((candidate) => candidate.relativePath === '.omc/rules/a.md');
+      const loaded = file ? loadContentRule(file) : null;
+      if (!loaded || !('rule' in loaded)) throw new Error('rule not loaded');
+      return loaded.rule.contentHash;
+    };
+    write(join(cwd, '.omc', 'rules', 'a.md'), '---\nwhen: { path: "src/**" }\n---\nSame body');
+    const before = hashOf();
+    write(join(cwd, '.omc', 'rules', 'a.md'), '---\nwhen: { path: "lib/**" }\n---\nSame body');
+    expect(hashOf()).not.toBe(before);
+  });
+
+  it('gives a rule with another classifier name another content hash', () => {
+    const hashOf = (): string => {
+      const file = collectContentRuleFiles(cwd).find((candidate) => candidate.relativePath === '.omc/rules/a.md');
+      const loaded = file ? loadContentRule(file) : null;
+      if (!loaded || !('rule' in loaded)) throw new Error('rule not loaded');
+      return loaded.rule.contentHash;
+    };
+    write(join(cwd, '.omc', 'rules', 'a.md'), '---\nwhen: { "noul.risky": ">=0.7" }\nclassifier.risky: { type: noul, question: "Is this risky?" }\n---\nSame body');
+    const before = hashOf();
+    write(join(cwd, '.omc', 'rules', 'a.md'), '---\nwhen: { "noul.risky": ">=0.7" }\nclassifier.other: { type: noul, question: "Is this risky?" }\n---\nSame body');
+    expect(hashOf()).not.toBe(before);
+  });
 });
 
 describe('collectContentRuleFiles', () => {
@@ -129,6 +166,17 @@ describe('loadContentRule', () => {
     }
   });
 
+  it('skips a file whose when map does not parse, with the invalid-field reason', () => {
+    process.env.OMC_CONTENT_RULES_WHEN = '1';
+    try {
+      write(join(cwd, '.omc', 'rules', 'bad-when.md'), '---\nwhen: lines\naction: remind\n---\nbody');
+      const [file] = collectContentRuleFiles(cwd);
+      expect(loadContentRule(file)).toEqual({ skip: 'invalid-field' });
+    } finally {
+      delete process.env.OMC_CONTENT_RULES_WHEN;
+    }
+  });
+
   it('returns null for a file without a condition (a path rule)', () => {
     write(join(cwd, '.omc', 'rules', 'path.md'), '---\nglobs: "*.ts"\n---\nbody');
     expect(loadContentRule(collectContentRuleFiles(cwd)[0])).toBeNull();
@@ -153,5 +201,23 @@ describe('loadContentRule', () => {
     const [file] = collectContentRuleFiles(cwd);
     expect(loadContentRule(file, { isSafe: () => false })).toEqual({ skip: 'unsafe-condition' });
     expect(loadContentRule(file, { isSafe: () => true })).toMatchObject({ rule: { relativePath: join('.omc', 'rules', 'nested.md') } });
+  });
+});
+
+describe('user-level content rules reach the matcher with userLevel set', () => {
+  it('keeps userLevel from discovery to the matcher, so a user-level rule still applies outside the project', () => {
+    write(join(root, 'home', '.omc', 'rules', 'no-env.md'), '---\ncondition: "KEY="\nglobs: "**/.env"\naction: deny\n---\nNo env writes.\n');
+    write(join(cwd, '.omc', 'rules', 'proj.md'), '---\ncondition: "KEY="\nglobs: "**/.env"\naction: deny\n---\nNo env writes here.\n');
+    const files = collectContentRuleFiles(cwd);
+    const userFile = files.find((file) => file.path === join(root, 'home', '.omc', 'rules', 'no-env.md'));
+    const projectFile = files.find((file) => file.path === join(cwd, '.omc', 'rules', 'proj.md'));
+
+    expect(projectFile && loadContentRule(projectFile)).toMatchObject({ rule: { userLevel: false } });
+    const loaded = userFile && loadContentRule(userFile);
+    if (!loaded || !('rule' in loaded)) throw new Error('user-level rule did not load');
+    expect(loaded.rule.userLevel).toBe(true);
+
+    const result = matchContentRules([loaded.rule], { on: 'tool-input', toolName: 'Write', filePath: join(root, 'other', '.env'), text: 'KEY=1' });
+    expect(result.matches).toEqual([loaded.rule]);
   });
 });

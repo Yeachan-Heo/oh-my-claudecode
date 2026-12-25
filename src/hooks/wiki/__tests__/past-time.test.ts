@@ -8,8 +8,9 @@ import path from 'path';
 import os from 'os';
 import { writePage } from '../storage.js';
 import { queryWiki } from '../query.js';
-import { mkdirSync, writeFileSync } from 'fs';
-import { wikiHistoryTool, wikiListTool, wikiReadIndexTool, wikiReadTool } from '../../../tools/wiki-tools.js';
+import { copyFileSync, mkdirSync, writeFileSync } from 'fs';
+import { wikiHistoryTool, wikiListTool, wikiLookupTool, wikiQueryTool, wikiReadIndexTool, wikiReadTool } from '../../../tools/wiki-tools.js';
+import { runWikiLifecycle } from '../lifecycle.js';
 import { WIKI_SCHEMA_VERSION } from '../types.js';
 
 const CREATED = '2026-01-10T09:00:00.000Z';
@@ -117,6 +118,110 @@ describe('reads at an earlier time (OMC_WIKI_HISTORY=1)', () => {
     expect(at21).toContain('**Coverage:** complete');
   });
 
+  it('gives no version recorded before the last update of a page written before the switch', async () => {
+    delete process.env.OMC_WIKI_HISTORY;
+    writeRate(SECOND_WRITE, 'bravo text', { created: FIRST_WRITE });
+    process.env.OMC_WIKI_HISTORY = '1';
+
+    const before = textOf(await readTool({ page: 'rate', knownAsOf: '2026-01-15T00:00:00.000Z' }));
+
+    expect(before).toContain('**Verdict:** no_recorded_assertion');
+    expect(before).not.toContain('bravo text');
+  });
+
+  it('gives a withdrawn page its state without its text', async () => {
+    writeRate(FIRST_WRITE, 'alpha text');
+    writeRate(SECOND_WRITE, 'bravo text', { lifecycle: 'withdrawn' });
+
+    const result = await readTool({ page: 'rate' });
+
+    expect(result.isError).toBeUndefined();
+    expect(textOf(result)).toContain('**Lifecycle:** withdrawn');
+    expect(textOf(result)).not.toContain('bravo text');
+  });
+
+  it('names the successor of a superseded page in a plain read', async () => {
+    writeRate(SECOND_WRITE, 'bravo text', { lifecycle: 'superseded', superseded_by: 'rate-v2.md' });
+
+    const text = textOf(await readTool({ page: 'rate' }));
+
+    expect(text).toContain('**Lifecycle:** superseded by rate-v2.md');
+    expect(text).toContain('bravo text');
+  });
+
+  it('lookup answers with the active page when an inactive page has the same title', async () => {
+    writeRate(FIRST_WRITE, 'alpha text', { lifecycle: 'superseded', superseded_by: 'rate-v2.md' });
+    writePage(tempDir, {
+      filename: 'rate-v2.md',
+      frontmatter: {
+        title: 'Rate',
+        tags: ['rate'],
+        created: SECOND_WRITE,
+        updated: SECOND_WRITE,
+        sources: [],
+        links: [],
+        category: 'reference',
+        confidence: 'medium',
+        schemaVersion: WIKI_SCHEMA_VERSION,
+      },
+      content: '\n# Rate\n\nbravo text\n',
+    });
+
+    const result = await wikiLookupTool.handler({ name: 'Rate', workingDirectory: tempDir });
+
+    expect(result.isError).toBeUndefined();
+    expect(textOf(result)).toContain('bravo text');
+    expect(textOf(result)).not.toContain('alpha text');
+  });
+
+  it('names the pages a query or a list cannot read at a time the history no longer keeps', async () => {
+    for (let i = 0; i < 55; i++) {
+      writeRate(new Date(Date.parse(FIRST_WRITE) + i * 60_000).toISOString(), `version ${i}`);
+    }
+    const knownAsOf = { knownAsOf: FIRST_WRITE };
+
+    const query = textOf(await wikiQueryTool.handler({ query: 'version', ...knownAsOf } as Parameters<typeof wikiQueryTool.handler>[0]));
+    const list = textOf(await wikiListTool.handler(knownAsOf as Parameters<typeof wikiListTool.handler>[0]));
+
+    expect(query).toContain('Not retained at this time, so not searched or listed: rate.md');
+    expect(list).toContain('Not retained at this time, so not searched or listed: rate.md');
+  });
+
+  it('reads a page archived by a merge through its file name', async () => {
+    for (const [filename, title, text] of [['keep.md', 'Keep', 'keep text'], ['gone.md', 'Gone', 'gone text']] as const) {
+      writePage(tempDir, {
+        filename,
+        frontmatter: {
+          title,
+          tags: [title.toLowerCase()],
+          created: CREATED,
+          updated: CREATED,
+          sources: [],
+          links: [],
+          category: 'reference',
+          confidence: 'medium',
+          schemaVersion: WIKI_SCHEMA_VERSION,
+        },
+        content: `\n# ${title}\n\n${text}\n`,
+      });
+    }
+    vi.setSystemTime(new Date('2026-01-12T09:00:00.000Z'));
+    runWikiLifecycle(tempDir, {
+      action: 'merge',
+      page: 'keep.md',
+      other: 'gone.md',
+      expectedRevision: 1,
+      requestId: 'req-merge-gone',
+      reason: 'same',
+    });
+
+    const history = textOf(await wikiHistoryTool.handler({ page: 'gone.md' }));
+    const at = textOf(await readTool({ page: 'gone.md', knownAsOf: '2026-01-11T09:00:00.000Z' }));
+
+    expect(history).toContain('revision 1');
+    expect(at).toContain('gone text');
+  });
+
   it('reports no recorded assertion and a gap before the retained history', async () => {
     writeRate(FIRST_WRITE, 'alpha text');
     writeRate(SECOND_WRITE, 'bravo text');
@@ -192,6 +297,31 @@ describe('reads at an earlier time (OMC_WIKI_HISTORY=1)', () => {
     expect(textOf(result)).not.toContain('revision 1');
   });
 
+  it('refuses in wiki_history a name with path parts even when the wiki has a page that name reads to', async () => {
+    writeRate(FIRST_WRITE, 'first text');
+    writePage(tempDir, {
+      filename: 'x.md',
+      frontmatter: {
+        title: 'X',
+        tags: [],
+        created: CREATED,
+        updated: FIRST_WRITE,
+        sources: [],
+        links: [],
+        category: 'reference',
+        confidence: 'medium',
+        schemaVersion: WIKI_SCHEMA_VERSION,
+      },
+      content: '\n# X\n\nx text\n',
+    });
+    expect(textOf(await wikiHistoryTool.handler({ page: 'x' }))).toContain('revision 1');
+
+    const result = await wikiHistoryTool.handler({ page: '../../../x' });
+
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toBe('Wiki page not found: ../../../x');
+  });
+
   it('refuses a time argument that is not an ISO date, in wiki_read', async () => {
     writeRate(FIRST_WRITE, 'first text');
 
@@ -219,5 +349,15 @@ describe('reads at an earlier time (OMC_WIKI_HISTORY=1)', () => {
 
     expect(at12).toHaveLength(1);
     expect(at21).toHaveLength(0);
+  });
+
+  it('reads the other pages at an earlier time when a page file has path parts in its name', () => {
+    writeRate(FIRST_WRITE, 'alpha text');
+    // writePage refuses such a name; the copy is a page file of the wiki all the same.
+    copyFileSync(path.join(tempDir, '.omc', 'wiki', 'rate.md'), path.join(tempDir, '.omc', 'wiki', 'release..notes.md'));
+
+    const at12 = queryWiki(tempDir, 'alpha', { knownAsOf: '2026-01-12T00:00:00.000Z' });
+
+    expect(at12.map(match => match.page.frontmatter.title)).toEqual(['Rate']);
   });
 });

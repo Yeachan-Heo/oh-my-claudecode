@@ -188,6 +188,41 @@ describe.skipIf(process.platform === 'win32')('provider quota reads', () => {
     }
   }, 60_000);
 
+  it('(16g) the gate classes a TOKENS_LIMIT without a unit code by reset time (alone, or of two the earlier reset is the 5 h window and the later one the week; no reset time: the lower percentage is the window); unit 3 and unit 6 buckets take priority, other units and TIME_LIMIT are not read; a refusal writes the breaker with its limit, percent and reset', async () => {
+    const h30 = Date.now() + 1800_000;
+    const h1 = Date.now() + 3600_000;
+    const d3 = Date.now() + 3 * 86400_000;
+    const unitless = (percentage, nextResetTime) => ({ type: 'TOKENS_LIMIT', percentage, nextResetTime });
+    const cases = [
+      { limits: [unitless(100, h1)], refuse: true, level: 'STOP', limit: 'window', percent: 100, until: h1 },
+      { limits: [unitless(96, h1)], refuse: true, level: 'PAUSE', limit: 'window', percent: 96, until: h1 },
+      { limits: [unitless(12, h1), unitless(99, d3)], refuse: true, level: 'STOP', limit: 'week', percent: 99, until: d3 },
+      { limits: [unitless(12, h1)], refuse: false },
+      { limits: [unitless(96, undefined), unitless(12, undefined)], refuse: true, level: 'PAUSE', limit: 'week', percent: 96 },
+      { limits: [limitWeek(10), unitless(100, h1)], refuse: true, level: 'STOP', limit: 'window', percent: 100, until: h1 },
+      { limits: [limit5h(12), unitless(100, h30)], refuse: true, level: 'STOP', limit: 'week', percent: 100, until: h30 },
+      { limits: [{ type: 'TOKENS_LIMIT', unit: 4, percentage: 100, nextResetTime: h1 }], refuse: false },
+      { limits: [{ type: 'TIME_LIMIT', unit: 5, number: 1, percentage: 100, nextResetTime: h1 }], refuse: false },
+    ];
+    for (const [index, { limits, until, ...expected }] of cases.entries()) {
+      const srv = await serve((req, res) => answer(res, 200, { success: true, data: { level: 'lite', limits } }));
+      try {
+        const p = profileIn(`q16g-${index}`);
+        const env = { ...p.env, OMC_PROVIDER_QUOTA_URL: srv.origin };
+        const profile = loadProfile(env).profile;
+        expect(await gate(profile, env, PLACEHOLDER_KEY), `case ${index}`).toMatchObject(expected);
+        const breaker = readBreaker(profile, env);
+        if (expected.refuse) {
+          expect(breaker, `case ${index} breaker`).toMatchObject({ limit: expected.limit, percent: expected.percent, level: expected.level, ...(until !== undefined ? { until } : {}) });
+        } else {
+          expect(breaker, `case ${index} breaker`).toBeNull();
+        }
+      } finally {
+        await srv.close();
+      }
+    }
+  }, 60_000);
+
   it('(opt-in) profile without a quota adapter (the default): the gate refuses nothing, reads nothing and writes no breaker or cache file', async () => {
     const srv = await serve((req, res) => answer(res, 200, { success: true, data: { level: 'lite', limits: [limit5h(100), limitWeek(100)] } }));
     try {

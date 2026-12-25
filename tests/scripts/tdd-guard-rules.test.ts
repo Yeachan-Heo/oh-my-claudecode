@@ -107,6 +107,25 @@ describe('TDD guard user rules: rules.json replaces the default field it names',
     expect(PRE_EDIT('gen/x.ts').denied, 'gen/x.ts is ignored').toBe(false);
   });
 
+  it('a directory named by an ignore glob is not guarded, as the files under it are not', () => {
+    writeRules(JSON.stringify({ ignore: ['gen/**'] }));
+    const run = runHook('pre-tool-enforcer.mjs', { tool_name: 'mcp__plugin_oh-my-claudecode_t__ast_grep_replace', tool_input: { path: 'gen', pattern: 'a', rewrite: 'b', dryRun: false } }, TDD_ALWAYS);
+    expect(run.denied, `the directory gen is ignored; ${run.detail}`).toBe(false);
+  });
+
+  it('a directory named by a testPaths glob is not guarded, as the files under it are not', () => {
+    writeRules(JSON.stringify({ testPaths: ['checks/**'] }));
+    const run = runHook('pre-tool-enforcer.mjs', { tool_name: 'mcp__plugin_oh-my-claudecode_t__ast_grep_replace', tool_input: { path: 'checks', pattern: 'a', rewrite: 'b', dryRun: false } }, TDD_ALWAYS);
+    expect(run.denied, `the directory checks holds tests; ${run.detail}`).toBe(false);
+  });
+
+  it('the built-in test names still count as test edits when rules.json adds a glob to the default list', async () => {
+    const { DEFAULT_TDD_RULES } = await import('../../scripts/lib/tdd-guard.mjs');
+    writeRules(JSON.stringify({ testPaths: [...DEFAULT_TDD_RULES.testPaths, '**/checks/**'] }));
+    expect(POST_EDIT_OK('MyApp.Tests/OrderTests.cs').detail, 'the PostToolUse hook ends cleanly').toBe('');
+    expect(PRE_EDIT('src/Order.cs').denied, 'the source passes after the test edit under a built-in test name').toBe(false);
+  });
+
   it('without rules.json a file with the name of a test by the rules is source code', () => {
     const run = PRE_EDIT('src/a.check.ts');
     expect(run.denied, `no rules file, the default rules apply; ${run.detail}`).toBe(true);
@@ -237,6 +256,7 @@ describe('omc tdd-guard init', () => {
   });
 
   it('the registered command `omc tdd-guard init` writes the defaults under the project it runs in', async () => {
+    const { DEFAULT_TDD_INSTRUCTIONS } = await import('../../scripts/lib/tdd-guard.mjs');
     // The program is built, not parsed: the test runs the subcommand the way the CLI does, in the project directory ws.
     const previous = process.env.OMC_CLI_SKIP_PARSE;
     process.env.OMC_CLI_SKIP_PARSE = '1';
@@ -249,7 +269,7 @@ describe('omc tdd-guard init', () => {
         await buildProgram().parseAsync(['tdd-guard', 'init'], { from: 'user' });
         expect(exit).toHaveBeenCalledWith(0);
         expect(readFileSync(join(ws, '.omc', 'tdd-guard', 'rules.json'), 'utf8')).toContain('"testPaths"');
-        expect(readFileSync(join(ws, '.omc', 'tdd-guard', 'instructions.md'), 'utf8')).toContain('1. It implements');
+        expect(readFileSync(join(ws, '.omc', 'tdd-guard', 'instructions.md'), 'utf8'), 'the command writes the default rule').toBe(DEFAULT_TDD_INSTRUCTIONS);
       } finally {
         cwd.mockRestore();
         exit.mockRestore();
@@ -382,6 +402,12 @@ describe('TDD guard state hardening (OMC_TDD_GUARD_HARDEN=1): the state and the 
     expect(run.reason).toContain(HARDEN_TEXT);
   });
 
+  it('an apply_patch names its path field against the project root, not the directory of the call', () => {
+    const run = runHook('pre-tool-enforcer.mjs', { cwd: join(ws, 'src'), tool_name: 'mcp__plugin_oh-my-claudecode_t__apply_patch', tool_input: { path: '.omc/state/tdd-guard.json' } }, HARDEN);
+    expect(run.denied, `the state file of the project is refused; ${run.detail}`).toBe(true);
+    expect(run.reason).toContain(HARDEN_TEXT);
+  });
+
   it('a Write to the session state file of a fresh session (no hook event before it) is refused', () => {
     const sessionFile = join(ws, '.omc', 'state', 'sessions', SID, 'tdd-guard.json');
     const run = PRE_WRITE(sessionFile, HARDEN);
@@ -446,6 +472,15 @@ describe('TDD guard state hardening (OMC_TDD_GUARD_HARDEN=1): the state and the 
     const run = PRE_BASH(command, HARDEN);
     expect(run.denied, `${command} is refused; ${run.detail}`).toBe(true);
     expect(run.reason).toContain(HARDEN_TEXT);
+  });
+
+  it('with the effect rules file present, the TDD state text is the one given for a removal of the state directory', () => {
+    mkdirSync(join(ws, '.omc'), { recursive: true });
+    writeFileSync(join(ws, '.omc', 'effect-accept.json'), '[]');
+    const run = PRE_BASH('rm -rf .omc/state', HARDEN);
+    expect(run.denied, `the removal is refused; ${run.detail}`).toBe(true);
+    expect(run.reason).toContain(HARDEN_TEXT);
+    expect(run.reason).not.toContain('[EFFECT GUARD]');
   });
 
   it.each([

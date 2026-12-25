@@ -15,6 +15,7 @@ import { homedir, tmpdir } from 'os';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { renewCacheOccupancy } from './lib/cache-occupancy.mjs';
 import { isSkillVisibleToUser } from './lib/skill-entitlements.mjs';
+import { skillStateDenialForName } from './lib/skill-state-gates.mjs';
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
 
 hardenWindowsExeSearch();
@@ -34,6 +35,8 @@ if (process.env.OMC_SESSION_GUARD === '1') {
     sessionGuardUnavailable = true;
   }
 }
+const { evaluateEffectGuard } = await import(pathToFileURL(path.join(__dirname, 'lib', 'effect-guard.mjs')).href);
+const { skillCuratorLockDeny } = await import(pathToFileURL(path.join(__dirname, 'lib', 'skill-curator-lock.mjs')).href);
 
 // ---------------------------------------------------------------------------
 // Skill Active State (issue #1033)
@@ -57,7 +60,7 @@ const PROTECTION_CONFIGS = {
 
 const SKILL_PROTECTION = {
   // Already have mode state → no protection needed
-  'omc-teams': 'none', cancel: 'none',
+  cancel: 'none',
   // Instant / read-only → no protection needed
   trace: 'none', hud: 'none', 'omc-doctor': 'none', 'omc-help': 'none',
   'learn-about-omc': 'none', note: 'none',
@@ -67,14 +70,19 @@ const SKILL_PROTECTION = {
   // Medium protection (5 reinforcements)
   'code-review': 'medium', 'security-review': 'medium', plan: 'medium',
   ralplan: 'medium', review: 'medium', 'external-context': 'medium',
-  sciomc: 'medium', skillify: 'medium', learner: 'medium', 'omc-setup': 'medium',
-  'mcp-setup': 'medium', 'project-session-manager': 'medium',
-  'writer-memory': 'medium', 'ralph-init': 'medium',
+  skillify: 'medium', 'omc-setup': 'medium',
+  'project-session-manager': 'medium',
+  'ralph-init': 'medium',
   // Heavy protection (10 reinforcements)
   deepinit: 'heavy',
 };
 
-const RETIRED_SKILL_NAMES = new Set(['ultrawork', 'ccg']);
+// Retired names keep no protection. The eleven that ship as pointer stubs are listed here too: a stub keeps no state,
+// so a leftover record for one must never make the Stop hook block. Keep this list identical to src/hooks/skill-state.
+const RETIRED_SKILL_NAMES = new Set([
+  'ultrawork', 'ultraqa', 'ccg', 'deep-dive', 'sciomc', 'learner', 'mcp-setup', 'merge-readiness',
+  'omc-reference', 'omc-teams', 'writer-memory',
+]);
 
 function getSkillProtection(skillName) {
   const normalized = (skillName || '').toLowerCase().replace(/^oh-my-claudecode:/, '');
@@ -308,6 +316,15 @@ function buildCanonicalSkillRegistry() {
   return registry;
 }
 
+/**
+ * Opt-in skill states: a skill that is off for this user or project is not suggested as a Skill call.
+ * Returns the skill, or null when it is off.
+ */
+function resolvableSkill(primary, directory) {
+  const denied = skillStateDenialForName(`oh-my-claudecode:${primary}`, { cwd: directory, skillsDirs: getPluginSkillsDirs() });
+  return denied ? null : { primary };
+}
+
 /** Resolve a Task/Agent identifier to a bundled skill's canonical primary. */
 function resolveBundledSkill(subagentType, directory) {
   const { name, namespaced } = splitAgentNamespace(subagentType);
@@ -316,7 +333,7 @@ function resolveBundledSkill(subagentType, directory) {
   if (agentDefinitionExists(foldedName, directory, namespaced)) return null;
 
   const canonicalPrimary = buildCanonicalSkillRegistry().get(foldedName);
-  if (canonicalPrimary) return { primary: canonicalPrimary };
+  if (canonicalPrimary) return resolvableSkill(canonicalPrimary, directory);
   if (!namespaced) return null;
   if (!isSkillVisibleToUser(foldedName)) return null;
 
@@ -330,7 +347,7 @@ function resolveBundledSkill(subagentType, directory) {
       } catch {
         // Keep the directory name when the file cannot be parsed.
       }
-      return { primary: toSafeSkillName(primary) };
+      return resolvableSkill(toSafeSkillName(primary), directory);
     }
   }
   return null;
@@ -514,6 +531,11 @@ const WORKER_BLOCKED_SKILL_PATTERN = /\$(team|autopilot|ralph)\b/i;
 
 function teamWorkerIdentity() {
   return (process.env.OMC_TEAM_WORKER || process.env.OMX_TEAM_WORKER || '').trim();
+}
+
+// The calls whose command text the Bash guards read: Bash, and Monitor when it carries a command string (a Monitor without one has no text to read).
+function isShellCommandCall(toolName, toolInput) {
+  return toolName === 'Bash' || toolName === 'bash' || (toolName === 'Monitor' && typeof toolInput?.command === 'string');
 }
 
 function workerCommandViolation(command) {
@@ -1781,8 +1803,37 @@ async function main() {
     }
   }
 
-  // Handle Bash tool separately - check for file modification patterns
-  if (toolName === 'Bash' || toolName === 'bash') {
+  // The effect acceptance guard runs before every tool: a covered call must go through effect_commit, never directly.
+  const omcRoot = await resolveOmcStateRoot(directory);
+  const effectGuard = evaluateEffectGuard(toolName, data.tool_input || data.toolInput || {}, omcRoot, directory);
+  if (effectGuard) {
+    emitPreToolUseOutput({
+      continue: true,
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: effectGuard.reason,
+      },
+    }, data);
+    return;
+  }
+
+  // Skill curator lock (OMC_SKILL_CURATOR=1): a learned skill the user locked is changed only by the user.
+  const curatorLockReason = skillCuratorLockDeny(toolName, data.toolInput || data.tool_input || {}, directory);
+  if (curatorLockReason) {
+    emitPreToolUseOutput({
+      continue: true,
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: curatorLockReason,
+      },
+    }, data);
+    return;
+  }
+
+  // Handle Bash and Monitor (with a command) separately - check for file modification patterns
+  if (isShellCommandCall(toolName, data.tool_input || data.toolInput || {})) {
     const toolInput = data.tool_input || data.toolInput || {};
     const command = toolInput.command || '';
     if (worker) {
@@ -1832,6 +1883,21 @@ async function main() {
     const skillAgentDeny = evaluateSkillAsAgentCall(toolName, toolInput, directory);
     if (skillAgentDeny) {
       emitPreToolUseOutput(skillAgentDeny, data);
+      return;
+    }
+  }
+
+  // Opt-in skill states (OMC_SKILL_STATES=1): a Skill call for a skill that is off for this user or project is denied
+  // before it activates anything.
+  if (toolName === 'Skill' || toolName === 'skill') {
+    const toolInput = data.tool_input || data.toolInput || {};
+    const rawSkill = toolInput.skill || toolInput.skill_name || toolInput.skillName || toolInput.command;
+    const skillStateDeny = skillStateDenialForName(rawSkill, { cwd: directory, skillsDirs: getPluginSkillsDirs() });
+    if (skillStateDeny) {
+      emitPreToolUseOutput({
+        continue: true,
+        hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: skillStateDeny },
+      }, data);
       return;
     }
   }

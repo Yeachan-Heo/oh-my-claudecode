@@ -134,7 +134,7 @@ async function acceptNote(root: string, row: InboxRow): Promise<void> {
     const note: CustomNote = { timestamp: Date.now(), source: 'manual', category: 'inbox', content: row.text };
     memory.customNotes = [...(Array.isArray(memory.customNotes) ? memory.customNotes : []), note].slice(-20);
     const id = `note:${note.timestamp}`;
-    const decision = await judgeMemoryWrite(root, inputOf(note), memory, id);
+    const decision = await judgeMemoryWrite(root, root, inputOf(note), memory, id);
     settleMemoryWrite(root, memory, id, decision);
     await saveProjectMemory(root, memory);
   });
@@ -154,7 +154,7 @@ async function acceptDirective(root: string, row: InboxRow): Promise<void> {
     // A duplicate directive is not added, so there is nothing to judge then (as project_memory_add_directive does).
     const id = `directive:${directive.timestamp}`;
     const stored = findMemoryItem(memory, id);
-    const decision = stored ? await judgeMemoryWrite(root, inputOf(stored), memory, id) : null;
+    const decision = stored ? await judgeMemoryWrite(root, root, inputOf(stored), memory, id) : null;
     settleMemoryWrite(root, memory, id, decision);
     await saveProjectMemory(root, memory);
   });
@@ -163,11 +163,11 @@ async function acceptDirective(root: string, row: InboxRow): Promise<void> {
 async function acceptWiki(root: string, row: InboxRow, logger: LoggerLike): Promise<void> {
   const title = row.text.slice(0, WIKI_TITLE_CHARS);
   const tags = [WIKI_TAG];
-  const decision = await judgeMemoryWrite(root, { kind: 'wiki', title, text: row.text, tags, category: 'reference' });
+  const decision = await judgeMemoryWrite(root, root, { kind: 'wiki', title, text: row.text, tags, category: 'reference' });
   const result = ingestKnowledge(root, { title, content: row.text, tags, category: 'reference', sources: [row.session] });
   // The page is written at this point. A failure to save its guard flag must not keep the row: a retry would append the text again.
   try {
-    await settleWikiWrite(root, result.created[0] ?? result.updated[0], decision);
+    await settleWikiWrite(root, root, result.created[0] ?? result.updated[0], decision);
   } catch (error) {
     logger.error(`Warning: the page for ${row.id} was written, but its memory guard flag was not saved: ${error instanceof Error ? error.message : String(error)}`);
   }

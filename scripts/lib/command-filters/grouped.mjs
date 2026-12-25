@@ -60,6 +60,7 @@ export const GROUPED_FILTERS = [
   {
     id: 'find',
     match: /^find(\s|$)/,
+    refuse: /\s-(exec|execdir|ls|printf|fprintf|print0)(\s|$)/,
     apply: findList,
     fixtures: [{ file: 'find.txt', command: 'find src -name "*.ts"' }],
   },

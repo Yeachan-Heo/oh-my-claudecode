@@ -19,11 +19,12 @@ export function parseEffectAcceptRules(text: string): { rules: EffectRule[]; err
 /** Read the rules file; only an absent file (ENOENT) has no rules, an unreadable or invalid one has an `error`. */
 export function loadEffectAcceptRules(filePath: string): { rules: EffectRule[]; error?: string };
 
-/** The first rule of the tool whose match occurs in the call's string values; `*` covers every input. */
+/** The first rule of the tool whose match occurs in the call's string values; `*` covers every input. A Bash rule covers a Monitor call with a string `command`. */
 export function findProtectedRule(rules: EffectRule[], toolName: string, toolInput: unknown): EffectRule | undefined;
 
-/** Whether a call writes the rules file: a file tool that names it, or a shell command that mentions it, compared without case. */
+/** Whether a call writes the rules file or moves/removes its `.omc` directory, compared without case. */
 export function isEffectRulesWrite(toolName: string, toolInput: unknown): boolean;
+export function removesPolicyDirectory(toolName: string, toolInput: unknown): boolean;
 
 /** Shell commands and MCP calls, whose effects cannot be checked from the call itself. */
 export function isGuardedToolName(toolName: string): boolean;
