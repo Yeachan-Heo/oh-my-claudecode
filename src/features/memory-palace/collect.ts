@@ -179,7 +179,19 @@ export function readGitHistory(root: string, people: boolean): PalaceHistory {
 
   let patches: string;
   try {
-    patches = git(root, ['log', `-n${DIFF_LIMIT}`, '--no-color', '--no-show-signature', '-p', '--format=%x1e%H%x1f%s']);
+    // No textconv or external diff program that the repository configures is run. A diff.submodule=diff setting would
+    // start a second `git diff` inside each submodule, without these flags, so submodules are shown as commit ids.
+    patches = git(root, [
+      'log',
+      `-n${DIFF_LIMIT}`,
+      '--no-color',
+      '--no-show-signature',
+      '--no-textconv',
+      '--no-ext-diff',
+      '--submodule=short',
+      '-p',
+      '--format=%x1e%H%x1f%s',
+    ]);
   } catch {
     return { available: true, patchesAvailable: false, commits, diffs: [] };
   }

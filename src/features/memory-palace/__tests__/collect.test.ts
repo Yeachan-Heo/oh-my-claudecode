@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { collectPalaceData } from '../collect.js';
@@ -220,5 +220,28 @@ describe('collectPalaceData', () => {
     expect(data.history.commits[0].files).toEqual(['b.txt']);
     expect(data.history.diffs.map(diff => diff.subject)).toEqual(['Plain three', 'Signed two', 'Plain one']);
     expect(JSON.stringify(data)).not.toContain('signer@example.invalid');
+  });
+
+  it.skipIf(process.platform === 'win32')('reads the patches without running a diff program of the repository', async () => {
+    const marker = join(tempDir, 'ran');
+    const program = join(tempDir, 'textconv.sh');
+    writeFileSync(program, `#!/bin/sh\n: > '${marker}'\n`, { mode: 0o755 });
+    const sub = join(tempDir, 'sub');
+    execFileSync('git', ['init', '-q', '-b', 'main', sub]);
+    for (const repo of [tempDir, sub]) {
+      execFileSync('git', ['config', 'diff.probe.textconv', program], { cwd: repo });
+      writeFileSync(join(repo, '.git', 'info', 'attributes'), '*.txt diff=probe\n');
+    }
+    // With this setting git shows a submodule change through a second `git diff` inside the submodule.
+    execFileSync('git', ['config', 'diff.submodule', 'diff'], { cwd: tempDir });
+    commitFile(sub, 'inner.txt', 'inner\n', 'Inner');
+    execFileSync('git', ['add', 'sub'], { cwd: tempDir, stdio: 'ignore' });
+    commitFile(tempDir, 'a.txt', 'one\n', 'Text and submodule');
+
+    const data = await collectPalaceData(tempDir, { people: false });
+
+    expect(existsSync(marker)).toBe(false);
+    expect(data.history.diffs[0].patch).toContain('+one');
+    expect(data.history.diffs[0].patch).toContain('+Subproject commit ');
   });
 });
