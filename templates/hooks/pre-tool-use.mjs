@@ -525,7 +525,59 @@ function isSourceFile(filePath) {
   return SOURCE_EXTENSIONS.has(ext);
 }
 
-const WORKER_BLOCKED_TMUX_PATTERN = /\btmux\s+(split-window|new-session|new-window|join-pane)\b/i;
+// A tmux pane/session command in command position: at the start of the command or after a separator, a subshell,
+// a newline or a brace group, behind a keyword (then, do, else, if, while, until, !), VAR= assignments, a path
+// (/usr/bin/tmux) or a wrapper (env, command, exec, nohup, sudo, time, nice, builtin, eval, sh, setsid, stdbuf, xargs, timeout N). A case
+// arm (`case x in a) tmux ...`) starts a command after its closing parenthesis.
+// Quoted text is blanked before matching (blankQuotedText); sh -c and eval arguments are checked as commands
+// of their own (workerRunsTmux). Global options (-L socket, -S path, -flag) and the short aliases
+// (splitw, neww, joinp) count too.
+// Words in front of the command word: keywords, VAR= assignments and wrappers with their options. The direct check and
+// the sh -c / eval check share them. An option may take a value (env -u NAME, nice -n 10, bash -o pipefail); the value is
+// optional, so a flag without one (sudo -n tmux) still matches.
+// A value is never a wrapper name or a grep-like command: `sudo -n grep tmux new.log` runs grep, and a wrapper read as a
+// value gives `env -i env -i ...` two parses per repetition, which is exponential time when nothing matches.
+const WORKER_OPTION = /-\S+(?:\s+(?!(?:env|command|exec|nohup|sudo|time|nice|builtin|eval|setsid|stdbuf|xargs|timeout|(?:ba|z|da)?sh|grep|egrep|fgrep|rg|ag|ack)(?!\S))[^\s-]\S*)?\s+/.source;
+const WORKER_OPTIONS = `(?:${WORKER_OPTION})*`;
+const WORKER_COMMAND_PREFIX = String.raw`(?:(?:then|do|else|elif|if|while|until|!|\{)\s+|[A-Za-z_]\w*=\S*\s+|(?:env|command|exec|nohup|sudo|time|nice|builtin|eval|setsid|stdbuf|xargs|(?:ba|z|da)?sh)\s+${WORKER_OPTIONS}|timeout\s+${WORKER_OPTIONS}\d[\d.]*[smhd]?\s+)*`;
+const WORKER_COMMAND_START = /(?:^|[;&|()`\n{])\s*/.source;
+const WORKER_BLOCKED_TMUX_PATTERN = new RegExp(
+  WORKER_COMMAND_START + WORKER_COMMAND_PREFIX +
+    /(?:\S*\/)?tmux(?:\s+-[LS]\s+\S+|\s+-\S+)*?\s+(?:split(?:-?w(?:indow)?)?|new(?:-?(?:s(?:ession)?|w(?:indow)?))?|join(?:-?p(?:ane)?)?)\b/.source,
+  'i',
+);
+
+// Quoted text and comments are data for these checks. Single-quoted text always, double-quoted text unless it holds $ or
+// a backtick; a # that starts a word runs to the end of its line. A backslash outside quotes escapes the next character.
+// One left-to-right pass, so an apostrophe in a comment or an escaped \' cannot pair with a later quote.
+function blankQuotedText(command) {
+  return command.replace(/\\[\s\S]|(?<![^\s;&|()`])#[^\n]*|'[^']*'|"(?:[^"\\]|\\.)*"/g, (token) => {
+    if (token[0] === '\\') return token;
+    if (token[0] === '#') return '';
+    if (token[0] === "'") return "''";
+    return /[$`]/.test(token) ? token : '""';
+  });
+}
+
+// The quoted argument of sh -c or eval is a command of its own.
+const WORKER_SHELL_STRING_PATTERN = new RegExp(
+  WORKER_COMMAND_START + WORKER_COMMAND_PREFIX +
+    String.raw`(?:\S*\/)?(?:(?:ba|z|da)?sh|eval)\s+${WORKER_OPTIONS}(?:'([^']*)'|"((?:[^"\\]|\\.)*)")`,
+  'g',
+);
+
+// Blanking cannot tell a heredoc body from code: an apostrophe in the body pairs with a later quote and hides the real
+// command. A command with a heredoc operator is therefore also checked as written, and the over-refusal is accepted.
+const WORKER_HEREDOC_OPERATOR = /(?<!<)<<(?!<)/;
+
+function workerRunsTmux(command) {
+  if (WORKER_BLOCKED_TMUX_PATTERN.test(blankQuotedText(command))) return true;
+  if (WORKER_HEREDOC_OPERATOR.test(command) && WORKER_BLOCKED_TMUX_PATTERN.test(command)) return true;
+  for (const [, single, double] of command.matchAll(WORKER_SHELL_STRING_PATTERN)) {
+    if (workerRunsTmux(single ?? double)) return true;
+  }
+  return false;
+}
 const WORKER_BLOCKED_TEAM_CLI_PATTERN = /\bom[cx]\s+team\b(?!\s+api\b)/i;
 const WORKER_BLOCKED_SKILL_PATTERN = /\$(team|autopilot|ralph)\b/i;
 
@@ -540,7 +592,7 @@ function isShellCommandCall(toolName, toolInput) {
 
 function workerCommandViolation(command) {
   if (!command) return null;
-  if (WORKER_BLOCKED_TMUX_PATTERN.test(command)) {
+  if (workerRunsTmux(command)) {
     return 'Team worker cannot run tmux pane/session orchestration commands.';
   }
   if (WORKER_BLOCKED_TEAM_CLI_PATTERN.test(command)) {
@@ -1786,18 +1838,24 @@ async function main() {
   if (worker) {
     if (toolName === 'Task' || toolName === 'task') {
       emitPreToolUseOutput({
-        continue: false,
-        reason: 'team-worker-task-blocked',
-        message: `Worker ${worker} cannot spawn/delegate Task calls in worker mode.`
+        continue: true,
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason: `Worker ${worker} cannot spawn/delegate Task calls in worker mode.`,
+        },
       }, data);
       return;
     }
 
     if (toolName === 'Skill' || toolName === 'skill') {
       emitPreToolUseOutput({
-        continue: false,
-        reason: 'team-worker-skill-blocked',
-        message: `Worker ${worker} cannot invoke Skill tool in worker mode.`
+        continue: true,
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason: `Worker ${worker} cannot invoke Skill tool in worker mode.`,
+        },
       }, data);
       return;
     }
@@ -1840,9 +1898,12 @@ async function main() {
       const violation = workerCommandViolation(command);
       if (violation) {
         emitPreToolUseOutput({
-          continue: false,
-          reason: 'team-worker-bash-blocked',
-          message: `${violation}\nCommand blocked: ${command}`
+          continue: true,
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: 'deny',
+            permissionDecisionReason: `${violation}\nCommand blocked: ${command}`,
+          },
         }, data);
         return;
       }
