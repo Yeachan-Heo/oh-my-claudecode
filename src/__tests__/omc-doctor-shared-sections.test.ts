@@ -34,7 +34,7 @@ describe('omc-doctor: the skill calls the script through one locator, and holds 
     const lookup = locateScript.match(/node -p '[^']+'/g) ?? [];
     expect(lookup).toHaveLength(1);
     const program = lookup.join('');
-    expect(skillAndGuide.split(program)).toHaveLength(bashBlocks().filter((block) => block.includes(program)).length + 1); // one copy in each shell block that has the lookup, none in prose
+    expect(skillAndGuide.split(program)).toHaveLength(bashBlocks().reduce((sum, block) => sum + block.split(program).length - 1, 0) + 1); // one copy per occurrence in a shell block, none in prose
     for (const text of [skillAndGuide, locateScript]) {
       expect(text.replaceAll(program, '')).not.toMatch(/\bnode -[pe]\b|\$\(npm /);
     }
