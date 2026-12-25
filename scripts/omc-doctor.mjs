@@ -15,6 +15,8 @@
 //   cache-versions     the version directories of the plugin cache, per marketplace
 //   cache-outdated     moves the unprotected cached versions to plugins/backups after an update (never deletes)
 //   cache-stale        the same cleanup for a stale cache with several versions
+//   load-check        whether the hooks, the MCP server and the HUD of the plugin load: the files of hooks/hooks.json exist, the dist
+//                      modules and the HUD module import in a child process, and the MCP server answers initialize; reports the first error
 //   guide <section>    prints one section of omc-doctor-guide.md, the details the skill leaves out
 //   secret-scan-hint [dir]  prints the recommendation to add a secret scanner when the repository of dir (the working directory by
 //                      default) shows no trace of one; prints nothing otherwise, and nothing unless OMC_SECRET_HINT=1 (opt-in)
@@ -1871,6 +1873,132 @@ const secretScanHint = () => {
   );
 };
 
+// == load check ==
+// Whether the plugin's hooks, the dist modules they import, the HUD module and the MCP server load. No hook runs: a hook
+// script is only parsed (node --check), and the modules are imported in a child process, because a hook writes state. The
+// first failure is printed and the command ends with 1. A missing dist file is CRITICAL in an installed plugin and WARN in
+// a git checkout, where the build may not have run. Only static imports of dist in the hook scripts are checked; dynamic
+// imports are not, because the scripts guard them.
+const LOAD_IMPORT_TIMEOUT_MS = 15_000;
+const LOAD_MCP_TIMEOUT_MS = 10_000;
+const firstLine = (text) => String(text ?? '').trim().split('\n')[0];
+// Why a child process failed: the error code of a spawn or a timeout, else the first line it wrote to stderr.
+const failureOf = (result) => (result.error ? result.error.code : firstLine(result.stderr) || `exit ${result.status}`);
+// The plugin files that hooks/hooks.json names through ${CLAUDE_PLUGIN_ROOT}, relative to the package root.
+const hookFiles = () => {
+  const config = readJson(path.join(SCRIPT_ROOT, 'hooks', 'hooks.json'));
+  const files = new Set();
+  for (const [, rel] of JSON.stringify(config).matchAll(/\$\{CLAUDE_PLUGIN_ROOT\}\/([^\s"'\\]+)/g)) files.add(rel);
+  return [...files].sort();
+};
+const checkHooks = () => {
+  let files;
+  try {
+    files = hookFiles();
+  } catch (error) {
+    return `hooks/hooks.json cannot be read: ${firstLine(error.message)}`;
+  }
+  for (const rel of files) {
+    const file = path.join(SCRIPT_ROOT, rel);
+    if (!fs.existsSync(file)) return `hooks/hooks.json names ${rel}, which does not exist`;
+    if (!/\.(m|c)?js$/.test(rel)) continue;
+    // node --check reads the script and runs nothing.
+    const parsed = childProcess.spawnSync(process.execPath, ['--check', file], { encoding: 'utf8', timeout: LOAD_IMPORT_TIMEOUT_MS, windowsHide: true });
+    if (parsed.error || parsed.status !== 0) return `${rel} does not parse: ${failureOf(parsed)}`;
+  }
+  return null;
+};
+const checkModules = () => {
+  const severity = fs.existsSync(path.join(SCRIPT_ROOT, '.git')) ? 'WARN' : 'CRITICAL';
+  const modules = new Set([path.join(SCRIPT_ROOT, 'dist', 'hud', 'index.js')]);
+  for (const rel of hookFiles()) {
+    if (!/\.(m|c)?js$/.test(rel)) continue;
+    const file = path.join(SCRIPT_ROOT, rel);
+    for (const [, spec] of fs.readFileSync(file, 'utf8').matchAll(/^import\b[^\n]*?from ['"](\.\.\/dist\/[^'"]+)['"]/gm)) {
+      modules.add(path.resolve(path.dirname(file), spec));
+    }
+  }
+  for (const file of modules) {
+    if (!fs.existsSync(file)) return `${severity} missing ${path.relative(SCRIPT_ROOT, file)}`;
+  }
+  // One child process imports them all, so a module that exits or hangs cannot end the doctor.
+  const code = [
+    "import { pathToFileURL } from 'node:url';",
+    'for (const file of JSON.parse(process.env.OMC_LOAD_MODULES)) {',
+    '  try {',
+    '    await import(pathToFileURL(file).href);',
+    '  } catch (error) {',
+    "    console.error(file + ': ' + String((error && error.message) || error).split('\\n')[0]);",
+    '    process.exit(1);',
+    '  }',
+    '}',
+    'process.exit(0);',
+  ].join('\n');
+  const imported = childProcess.spawnSync(process.execPath, ['--input-type=module', '-e', code], {
+    cwd: SCRIPT_ROOT,
+    env: { ...process.env, OMC_LOAD_MODULES: JSON.stringify([...modules]) },
+    encoding: 'utf8',
+    timeout: LOAD_IMPORT_TIMEOUT_MS,
+    windowsHide: true,
+  });
+  if (imported.error || imported.status !== 0) return `dist import failed: ${failureOf(imported)}`;
+  return null;
+};
+const checkMcp = () => {
+  let config;
+  try {
+    config = readJson(path.join(SCRIPT_ROOT, '.mcp.json'));
+  } catch (error) {
+    return `.mcp.json cannot be read: ${firstLine(error.message)}`;
+  }
+  const request = JSON.stringify({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'initialize',
+    params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'omc-doctor', version: '0' } },
+  });
+  for (const [name, server] of Object.entries(config.mcpServers ?? {})) {
+    if (typeof server?.command !== 'string') return `.mcp.json server ${name} has no command`;
+    const args = (server.args ?? []).map((arg) => String(arg).split('${CLAUDE_PLUGIN_ROOT}').join(SCRIPT_ROOT));
+    // The server gets one initialize request on stdin and its answer on stdout is what counts. A server that keeps running
+    // after the answer is stopped by the timeout, so the answer is read even when the call timed out.
+    const run = childProcess.spawnSync(server.command, args, {
+      cwd: SCRIPT_ROOT,
+      env: { ...process.env, CLAUDE_PLUGIN_ROOT: SCRIPT_ROOT },
+      input: request + '\n',
+      encoding: 'utf8',
+      timeout: LOAD_MCP_TIMEOUT_MS,
+      windowsHide: true,
+    });
+    const answered = String(run.stdout ?? '').split('\n').some((line) => {
+      try {
+        const message = JSON.parse(line);
+        return message.id === 1 && message.result !== undefined;
+      } catch {
+        return false;
+      }
+    });
+    if (!answered) return `MCP server ${name} did not answer initialize: ${failureOf(run)}`;
+  }
+  return null;
+};
+// Stops at the first failing stage and prints it; the stages that pass are printed as they pass.
+const loadCheck = () => {
+  for (const [stage, check] of [
+    ['hooks', checkHooks],
+    ['modules', checkModules],
+    ['mcp', checkMcp],
+  ]) {
+    const problem = check();
+    if (problem) {
+      console.log(`load: ${stage} FAILED: ${problem}`);
+      process.exitCode = 1;
+      return;
+    }
+    console.log(`load: ${stage} ok`);
+  }
+};
+
 // == dispatch ==
 const COMMANDS = {
   step1,
@@ -1881,6 +2009,7 @@ const COMMANDS = {
   'cache-outdated': () => cacheRepair('outdated'),
   'cache-stale': () => cacheRepair('stale'),
   'contained-fs': containedFs,
+  'load-check': loadCheck,
   guide,
   'secret-scan-hint': secretScanHint,
 };
