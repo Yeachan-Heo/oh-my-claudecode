@@ -27,7 +27,12 @@ export function clipReply(text: string, eventsPath: string): string {
 }
 
 const schema = {
-  agent: z.string().min(1).describe('Alias of an agent under acp.agents in .omc/config.json'),
+  agent: z
+    .string()
+    .min(1)
+    .describe(
+      'Alias of an agent under acp.agents: a default or one of the user config. An alias the project .omc/config.json adds runs only with OMC_TRUST_PROJECT_TOOLS=1',
+    ),
   task: z.string().min(1).describe('The prompt'),
   cwd: z.string().optional().describe('Project directory (default: the server working directory)'),
   mode: z.enum(['run', 'session']).optional().describe('run (default) is one-shot; session keeps the agent session for resume'),
