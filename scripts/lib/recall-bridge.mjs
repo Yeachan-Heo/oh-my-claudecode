@@ -5,12 +5,16 @@
  */
 
 import { createRequire } from 'module';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { loadEnvelope } from './context-text-loader.mjs';
+
+const RECALL_BRIDGE = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'dist', 'hooks', 'memory-recall-bridge.cjs');
 
 export function loadRecallBridge() {
   try {
     const require = createRequire(import.meta.url);
-    return require('../../dist/hooks/memory-recall-bridge.cjs');
+    return require(RECALL_BRIDGE);
   } catch (error) {
     const code = error && typeof error === 'object' && 'code' in error ? `${error.code}: ` : '';
     console.error(`[omc memory-recall] dist/ unavailable: ${code}${error instanceof Error ? error.message : String(error)}`);

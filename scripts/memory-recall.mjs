@@ -11,6 +11,7 @@
  */
 
 import { createRequire } from 'module';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'url';
 import { readStdin } from './lib/stdin.mjs';
 import { isOffRecordEgress } from './lib/off-record-gate.mjs';
@@ -31,13 +32,15 @@ const recallOn = recallSwitch === 'on' || recallSwitch === 'shadow';
 
 const SILENT = JSON.stringify({ continue: true, suppressOutput: true });
 
+const UTILITY_BRIDGE = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'hooks', 'memory-utility-bridge.cjs');
+
 const WORKER_SCRIPT = fileURLToPath(new URL('./lib/memory-recall-worker.mjs', import.meta.url));
 
 // The utility bundle records owner corrections of the items injected in this session (OMC_MEMORY_UTILITY=1).
 function loadUtilityBridge() {
   try {
     const require = createRequire(import.meta.url);
-    return require('../dist/hooks/memory-utility-bridge.cjs');
+    return require(UTILITY_BRIDGE);
   } catch {
     return null;
   }
