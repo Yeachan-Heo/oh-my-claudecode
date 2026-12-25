@@ -184,7 +184,7 @@ describe('shadow observation — dispatch input, hook-type mapping, plugin root 
   it('selects a matcher-scoped hook by a synthesized input instead of flagging it divergent', async () => {
     process.env.OMC_HOOK_SHADOW = '1';
     const result = await runShadowObservation('setup-init', { continue: true }, 3);
-    expect(result?.registryEntryIds).toEqual(['SessionStart:init:setup-init.mjs']);
+    expect(result?.registryEntryIds).toEqual(['Setup:init:setup-init.mjs']);
     expect(result?.verdict).toBe('deferred');
   });
 

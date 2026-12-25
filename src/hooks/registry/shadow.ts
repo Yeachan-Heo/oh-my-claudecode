@@ -138,7 +138,7 @@ function entriesForHookType(
 function shadowInputFor(entry: HookRegistryEntry): Record<string, string> {
   if (entry.matcher === '*') return {};
   const token = entry.matcher.split('|')[0];
-  return { source: token, matcher: token, tool_name: token };
+  return { source: token, trigger: token, matcher: token, tool_name: token };
 }
 
 /**

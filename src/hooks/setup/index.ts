@@ -264,16 +264,6 @@ export async function processSetupInit(input: SetupInput): Promise<HookOutput> {
     }
   }
 
-  // Always heal the stdin.mjs symlink so upgrades don't break hooks
-  // Best-effort: non-fatal, don't block init if this fails
-  if (pluginRoot) {
-    try {
-      ensureStdinSymlink(pluginRoot);
-    } catch {
-      // Non-fatal: stdin symlink healing is best-effort maintenance
-    }
-  }
-
   try {
     // Create directory structure
     result.directories_created = ensureDirectoryStructure(input.cwd);

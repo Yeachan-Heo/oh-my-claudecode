@@ -19,7 +19,7 @@ vi.mock('fs', async () => {
   };
 });
 
-import { ensureStdinSymlink } from '../index.js';
+import { ensureStdinSymlink, processSetupInit } from '../index.js';
 
 describe('ensureStdinSymlink', () => {
   let pluginRoot: string;
@@ -54,6 +54,24 @@ describe('ensureStdinSymlink', () => {
       delete process.env.CLAUDE_CONFIG_DIR;
     }
     vi.restoreAllMocks();
+  });
+
+  it('does not recreate the installer-removed cache link during Setup init', async () => {
+    vi.stubEnv('CLAUDE_PLUGIN_ROOT', pluginRoot);
+    try {
+      const result = await processSetupInit({
+        cwd: configDir,
+        session_id: 'setup-test',
+        transcript_path: join(configDir, 'transcript.jsonl'),
+        permission_mode: 'default',
+        hook_event_name: 'Setup',
+        trigger: 'init',
+      });
+      expect(result.continue).toBe(true);
+      expect(existsSync(join(hooksLibDir, 'stdin.mjs'))).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('creates the destination directory if it does not exist', () => {
