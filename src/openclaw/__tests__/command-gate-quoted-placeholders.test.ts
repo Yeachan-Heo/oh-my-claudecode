@@ -23,10 +23,14 @@ const shHasHereString = (() => {
   }
 })();
 
-// Single-quote a value the way the shell reads it back: 'x' with ' -> '\''
-function quote(value: string): string {
-  return "'" + value.replace(/'/g, "'\\''") + "'";
-}
+const shHasBash = (() => {
+  try {
+    execFileSync("sh", ["-c", "command -v bash"], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+})();
 
 const VALUES = [
   `x; touch ${marker}`,
@@ -38,66 +42,31 @@ const VALUES = [
   "back\\slash",
   "wow!",
   "text",
+  "* two  spaces",
+  `a[$(touch ${marker})]`,
+  "",
 ];
 
 interface Template {
   name: string;
   build: (outFile: string) => string;
-  expected: (value: string) => string;
+  // Without `expected` the template only checks that the marker file was not created.
+  expected?: (value: string) => string;
   requiresHereString?: boolean;
+  requiresBash?: boolean;
 }
 
 const TEMPLATES: Template[] = [
-  {
-    name: "bare",
-    build: (o) => `printf %s {{t}} > ${o}`,
-    expected: (v) => v,
-  },
-  {
-    name: "double-quoted with text",
-    build: (o) => `printf %s "a {{t}}" > ${o}`,
-    expected: (v) => `a ${quote(v)}`,
-  },
-  {
-    name: "single-quoted with text",
-    build: (o) => `printf %s 'a {{t}}' > ${o}`,
-    expected: (v) => `a ${quote(v)}`,
-  },
-  {
-    name: "whole word single-quoted",
-    build: (o) => `printf %s '{{t}}' > ${o}`,
-    expected: (v) => v,
-  },
-  {
-    name: "double-quoted command substitution",
-    build: (o) => `printf %s "$(printf %s {{t}})" > ${o}`,
-    expected: (v) => v,
-  },
-  {
-    name: "backticks",
-    build: (o) => `printf %s "\`printf %s {{t}}\`" > ${o}`,
-    expected: (v) => v,
-  },
-  {
-    name: "sh -c double-quoted",
-    build: (o) => `sh -c "printf %s {{t}} > ${o}"`,
-    expected: (v) => v,
-  },
-  {
-    name: "sh -c single-quoted",
-    build: (o) => `sh -c 'printf %s {{t}} > ${o}'`,
-    expected: (v) => v,
-  },
-  {
-    name: "here-doc quoted delimiter",
-    build: (o) => `cat <<'EOF' > ${o}\n{{t}}\nEOF`,
-    expected: (v) => `${quote(v.replace(/\n/g, " "))}\n`,
-  },
-  {
-    name: "here-doc unquoted delimiter",
-    build: (o) => `cat <<EOF > ${o}\n{{t}}\nEOF`,
-    expected: (v) => `${quote(v.replace(/\n/g, " "))}\n`,
-  },
+  { name: "bare", build: (o) => `printf %s {{t}} > ${o}`, expected: (v) => v },
+  { name: "double-quoted with text", build: (o) => `printf %s "a {{t}}" > ${o}`, expected: (v) => `a ${v}` },
+  { name: "single-quoted with text", build: (o) => `printf %s 'a {{t}}' > ${o}`, expected: (v) => `a ${v}` },
+  { name: "whole word single-quoted", build: (o) => `printf %s '{{t}}' > ${o}`, expected: (v) => v },
+  { name: "double-quoted command substitution", build: (o) => `printf %s "$(printf %s {{t}})" > ${o}`, expected: (v) => v },
+  { name: "backticks", build: (o) => `printf %s "\`printf %s {{t}}\`" > ${o}`, expected: (v) => v },
+  { name: "sh -c double-quoted", build: (o) => `sh -c "printf %s {{t}} > ${o}"`, expected: (v) => v },
+  { name: "sh -c single-quoted", build: (o) => `sh -c 'printf %s {{t}} > ${o}'`, expected: (v) => v },
+  { name: "here-doc quoted delimiter", build: (o) => `cat <<'EOF' > ${o}\n{{t}}\nEOF`, expected: (v) => `${v.replace(/\n/g, " ")}\n` },
+  { name: "here-doc unquoted delimiter", build: (o) => `cat <<EOF > ${o}\n{{t}}\nEOF`, expected: (v) => `${v}\n` },
   {
     name: "comment with apostrophe before bare placeholder",
     build: (o) => `# don't\nprintf %s {{t}} > ${o}`,
@@ -129,6 +98,38 @@ const TEMPLATES: Template[] = [
     build: (o) => `printf '%s %s' "Bearer $TOKEN" {{payloadJson}} > ${o}`,
     expected: (v) => `Bearer ${TOKEN} ${JSON.stringify({ text: v })}`,
   },
+  { name: "case in $( )", build: (o) => `printf %s "$(case x in x) printf %s {{t}};; esac)" > ${o}` },
+  { name: "shift in arithmetic", build: (o) => `: $((1<<2))\nprintf %s "{{t}}" > ${o}`, expected: (v) => v },
+  { name: "bare after shift", build: (o) => `: $((1<<2))\nprintf %s {{t}} > ${o}`, expected: (v) => v },
+  { name: "sq word before ;", build: (o) => `printf %s '{{t}}'>${o};:`, expected: (v) => v },
+  { name: "json in sq", build: (o) => `printf %s '{"text":"{{t}}"}' > ${o}`, expected: (v) => `{"text":"${v}"}` },
+  { name: "--opt=''", build: (o) => `printf %s --opt='{{t}}' > ${o}`, expected: (v) => `--opt=${v}` },
+  { name: "default in dq", build: (o) => `printf %s "\${V:-"{{t}}"}" > ${o}` },
+  { name: "default bare", build: (o) => `printf %s "\${V:-{{t}}}" > ${o}` },
+  { name: "ansi c", build: (o) => `printf %s $'don\\'t {{t}}' > ${o}` },
+  { name: "after ansi c", build: (o) => `: $'\\''; printf %s "{{t}}" > ${o}` },
+  { name: "escaped space hash", build: (o) => `printf %s a\\ #b "{{t}}" > ${o}` },
+  { name: "$( ) in here-doc", build: (o) => `cat <<EOF > ${o}\n$( printf %s "{{t}}" )\nEOF`, expected: (v) => `${v}\n` },
+  { name: "backslash before", build: (o) => `printf %s \\{{t}} > ${o}`, expected: (v) => v },
+  { name: "hash after )", build: (o) => `(:)# it's\nprintf %s {{t}} > ${o}`, expected: (v) => v },
+  { name: "comment in $( )", build: (o) => `printf %s "$(: # it's )\nprintf %s {{t}})" > ${o}`, expected: (v) => v },
+  { name: "<<-", build: (o) => `cat <<-EOF > ${o}\n\t{{t}}\n\tEOF`, expected: (v) => `${v}\n` },
+  { name: "here-doc in $( )", build: (o) => `printf %s "$(cat <<EOF\nit's {{t}}\nEOF\n)" > ${o}`, expected: (v) => `it's ${v}` },
+  { name: "two in one dq", build: (o) => `printf %s "{{t}}-{{t}}" > ${o}`, expected: (v) => `${v}-${v}` },
+  { name: "sh -c inner dq", build: (o) => `sh -c 'printf %s "{{t}}"' > ${o}`, expected: (v) => v },
+  { name: "eval sq", build: (o) => `eval 'printf %s "{{t}}"' > ${o}`, expected: (v) => v },
+  {
+    name: "bash -lc inner bare",
+    build: (o) => `bash -lc 'printf %s {{t}}' > ${o}`,
+    expected: (v) => v,
+    requiresBash: true,
+  },
+  { name: "sh -c outer dq inner bare", build: (o) => `sh -c "printf %s {{t}}" > ${o}`, expected: (v) => v },
+  { name: "eval", build: (o) => `eval printf %s {{t}} > ${o}`, expected: (v) => v },
+  { name: "arith", build: (o) => `printf %s $(({{t}})) > ${o}` },
+  { name: "arith dq", build: (o) => `printf %s "$(( 1 + {{t}} ))" > ${o}` },
+  { name: "quoted doc line equal", build: (o) => `cat <<'text' > ${o}\n{{t}}\ntext` },
+  { name: "tilde path", build: (o) => `printf %s ~/{{t}} > ${o}` },
 ];
 
 describeUnix("wakeCommandGateway with placeholders inside quotes", () => {
@@ -146,22 +147,32 @@ describeUnix("wakeCommandGateway with placeholders inside quotes", () => {
   });
 
   for (const template of TEMPLATES) {
-    for (const value of VALUES) {
-      const testIt = template.requiresHereString && !shHasHereString ? it.skip : it;
-      testIt(`${template.name}: ${JSON.stringify(value)}`, async () => {
-        rmSync(marker, { force: true });
-        rmSync(out, { force: true });
+    const skip =
+      (template.requiresHereString && !shHasHereString) || (template.requiresBash && !shHasBash);
+    const testIt = skip ? it.skip : it;
 
-        const result = await wakeCommandGateway(
-          "gw",
-          { type: "command", command: template.build(out) },
-          { t: value, payloadJson: JSON.stringify({ text: value }) },
-        );
+    testIt(
+      template.name,
+      async () => {
+        for (const value of VALUES) {
+          const label = JSON.stringify(value);
+          rmSync(marker, { force: true });
+          rmSync(out, { force: true });
 
-        expect(result).toEqual({ gateway: "gw", success: true });
-        expect(existsSync(marker)).toBe(false);
-        expect(readFileSync(out, "utf8")).toBe(template.expected(value));
-      });
-    }
+          const result = await wakeCommandGateway(
+            "gw",
+            { type: "command", command: template.build(out) },
+            { t: value, payloadJson: JSON.stringify({ text: value }) },
+          );
+
+          expect(existsSync(marker), label).toBe(false);
+          if (template.expected) {
+            expect(result, label).toEqual({ gateway: "gw", success: true });
+            expect(readFileSync(out, "utf8"), label).toBe(template.expected(value));
+          }
+        }
+      },
+      30_000,
+    );
   }
 });
