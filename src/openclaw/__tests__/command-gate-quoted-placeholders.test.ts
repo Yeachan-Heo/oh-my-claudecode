@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterAll } from "vitest";
+import { execFileSync } from "child_process";
 import { mkdtempSync, existsSync, readFileSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -11,6 +12,16 @@ const dir = mkdtempSync(join(tmpdir(), "omc-quoted-placeholders-"));
 const marker = join(dir, "M");
 const out = join(dir, "OUT");
 const TOKEN = "tok-123";
+
+// `<<<` is not POSIX: dash (the default sh on Debian) rejects it.
+const shHasHereString = (() => {
+  try {
+    execFileSync("sh", ["-c", "cat <<< ok"], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+})();
 
 // Single-quote a value the way the shell reads it back: 'x' with ' -> '\''
 function quote(value: string): string {
@@ -33,6 +44,7 @@ interface Template {
   name: string;
   build: (outFile: string) => string;
   expected: (value: string) => string;
+  requiresHereString?: boolean;
 }
 
 const TEMPLATES: Template[] = [
@@ -87,6 +99,32 @@ const TEMPLATES: Template[] = [
     expected: (v) => `${quote(v.replace(/\n/g, " "))}\n`,
   },
   {
+    name: "comment with apostrophe before bare placeholder",
+    build: (o) => `# don't\nprintf %s {{t}} > ${o}`,
+    expected: (v) => v,
+  },
+  {
+    name: "here-doc unquoted delimiter, apostrophe in body",
+    build: (o) => `cat <<EOF > /dev/null\ndon't {{t}}\nEOF\nprintf %s {{t}} > ${o}`,
+    expected: (v) => v,
+  },
+  {
+    name: "here-doc quoted delimiter, apostrophe in body",
+    build: (o) => `cat <<'EOF' > /dev/null\ndon't {{t}}\nEOF\nprintf %s {{t}} > ${o}`,
+    expected: (v) => v,
+  },
+  {
+    name: "two here-documents",
+    build: (o) => `cat <<A > /dev/null; cat <<'B' > /dev/null\n{{t}} don't\nA\nbody's {{t}}\nB\nprintf %s {{t}} > ${o}`,
+    expected: (v) => v,
+  },
+  {
+    name: "here-string is not a here-document",
+    build: (o) => `cat <<< x; printf %s {{t}} > ${o}`,
+    expected: (v) => v,
+    requiresHereString: true,
+  },
+  {
     name: "curl-like Authorization and JSON payload",
     build: (o) => `printf '%s %s' "Bearer $TOKEN" {{payloadJson}} > ${o}`,
     expected: (v) => `Bearer ${TOKEN} ${JSON.stringify({ text: v })}`,
@@ -109,7 +147,8 @@ describeUnix("wakeCommandGateway with placeholders inside quotes", () => {
 
   for (const template of TEMPLATES) {
     for (const value of VALUES) {
-      it(`${template.name}: ${JSON.stringify(value)}`, async () => {
+      const testIt = template.requiresHereString && !shHasHereString ? it.skip : it;
+      testIt(`${template.name}: ${JSON.stringify(value)}`, async () => {
         rmSync(marker, { force: true });
         rmSync(out, { force: true });
 

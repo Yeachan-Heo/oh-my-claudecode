@@ -118,17 +118,118 @@ function escapeForLayers(text: string, layers: readonly TemplateLayer[]): string
   return out;
 }
 
+/** Where an inserted value lands: plain code, a comment, or a here-document body. */
+type ValueRegion = "code" | "comment" | "body-quoted" | "body-unquoted";
+
+/** A here-document whose body starts after the next newline outside quotes. */
+interface PendingHeredoc {
+  delimiter: string;
+  stripTabs: boolean;
+  unquoted: boolean;
+}
+
+/** Characters that end a here-document delimiter word. */
+const HEREDOC_WORD_END = /[\s;&|<>()]/;
+
 /**
- * Find the first here-document: where its body starts and whether its
- * delimiter is unquoted (expansions active in the body).
+ * Read the delimiter word of a here-document starting at `start`, just after
+ * `<<` or `<<-`. Returns the name with quotes removed, whether any part was
+ * quoted, and the index after the word; null when there is no word.
  */
-function findHeredoc(template: string): { bodyStart: number; unquoted: boolean } | null {
-  const op = template.indexOf("<<");
-  if (op === -1) return null;
-  const bodyStart = template.indexOf("\n", op + 2);
-  if (bodyStart === -1) return null;
-  const quoted = /^<<-?[ \t]*['"\\]/.test(template.slice(op));
-  return { bodyStart, unquoted: !quoted };
+function readHeredocWord(
+  template: string,
+  start: number,
+): { name: string; quoted: boolean; end: number } | null {
+  let name = "";
+  let quoted = false;
+  let k = start;
+  while (k < template.length && !HEREDOC_WORD_END.test(template[k])) {
+    const ch = template[k];
+    if (ch === "'" || ch === '"') {
+      const close = template.indexOf(ch, k + 1);
+      if (close === -1) return null;
+      name += template.slice(k + 1, close);
+      quoted = true;
+      k = close + 1;
+    } else if (ch === "\\" && k + 1 < template.length) {
+      name += template[k + 1];
+      quoted = true;
+      k += 2;
+    } else {
+      name += ch;
+      k++;
+    }
+  }
+  return name === "" ? null : { name, quoted, end: k };
+}
+
+/** Adjust a decoded value for the region it is inserted into. */
+function prepareValue(value: string, region: ValueRegion): string {
+  const v = value.replace(/\u0000/g, "");
+  if (region === "code") return v;
+  if (region === "comment") return v.replace(/[\r\n]/g, " ");
+  const flat = v.replace(/\n/g, " ");
+  return region === "body-quoted" ? flat : flat.replace(/[\\$`]/g, "\\$&");
+}
+
+/** Shell-escape a placeholder value for its region and the quoting layers around it. */
+function insertValue(value: string, region: ValueRegion, layers: readonly TemplateLayer[]): string {
+  return escapeForLayers(shellEscapeArg(prepareValue(value, region)), layers);
+}
+
+/** Copy template[from, to) with every set placeholder replaced by its value. */
+function copyWithPlaceholders(
+  template: string,
+  from: number,
+  to: number,
+  variables: Record<string, string | undefined>,
+  region: ValueRegion,
+  layers: readonly TemplateLayer[],
+): string {
+  let out = "";
+  let i = from;
+  while (i < to) {
+    PLACEHOLDER.lastIndex = i;
+    const placeholder = PLACEHOLDER.exec(template);
+    if (placeholder) {
+      const value = variables[placeholder[1]];
+      out += value === undefined ? placeholder[0] : insertValue(value, region, layers);
+      i += placeholder[0].length;
+    } else {
+      out += template[i];
+      i++;
+    }
+  }
+  return out;
+}
+
+/**
+ * Copy a here-document body that starts at `from`, through its delimiter line.
+ * Returns the copied text and the index after the delimiter line.
+ */
+function copyHeredocBody(
+  template: string,
+  from: number,
+  doc: PendingHeredoc,
+  variables: Record<string, string | undefined>,
+  layers: readonly TemplateLayer[],
+): { text: string; next: number } {
+  const region: ValueRegion = doc.unquoted ? "body-unquoted" : "body-quoted";
+  let text = "";
+  let i = from;
+  while (i < template.length) {
+    const nl = template.indexOf("\n", i);
+    const end = nl === -1 ? template.length : nl;
+    const next = nl === -1 ? template.length : nl + 1;
+    const line = template.slice(i, end);
+    const newline = nl === -1 ? "" : "\n";
+    if ((doc.stripTabs ? line.replace(/^\t+/, "") : line) === doc.delimiter) {
+      return { text: text + line + newline, next };
+    }
+    text += copyWithPlaceholders(template, i, end, variables, region, layers) + newline;
+    i = next;
+  }
+  return { text, next: template.length };
 }
 
 /**
@@ -138,20 +239,10 @@ function findHeredoc(template: string): { bodyStart: number; unquoted: boolean }
  * Placeholders without a value are left as-is.
  */
 function expandCommandTemplate(template: string, variables: Record<string, string | undefined>): string {
-  const heredoc = findHeredoc(template);
   const layers: TemplateLayer[] = [];
+  const pending: PendingHeredoc[] = [];
   let out = "";
   let i = 0;
-
-  // Value as inserted at template index `index`, before shell escaping.
-  const prepare = (value: string, index: number): string => {
-    let v = value.replace(/\u0000/g, "");
-    if (heredoc && index > heredoc.bodyStart) {
-      v = v.replace(/\n/g, " ");
-      if (heredoc.unquoted) v = v.replace(/[\\$`]/g, "\\$&");
-    }
-    return v;
-  };
 
   while (i < template.length) {
     const c = template[i];
@@ -161,10 +252,7 @@ function expandCommandTemplate(template: string, variables: Record<string, strin
     const placeholder = PLACEHOLDER.exec(template);
     if (placeholder) {
       const value = variables[placeholder[1]];
-      out +=
-        value === undefined
-          ? placeholder[0]
-          : escapeForLayers(shellEscapeArg(prepare(value, i)), layers);
+      out += value === undefined ? placeholder[0] : insertValue(value, "code", layers);
       i += placeholder[0].length;
       continue;
     }
@@ -182,10 +270,51 @@ function expandCommandTemplate(template: string, variables: Record<string, strin
       const word = WHOLE_WORD_PLACEHOLDER.exec(template);
       const value = word ? variables[word[1]] : undefined;
       if (word && value !== undefined) {
-        out += shellEscapeArg(prepare(value, i));
+        out += insertValue(value, "code", layers);
         i += word[0].length;
         continue;
       }
+    }
+
+    // A comment runs to the end of the line and changes no quoting layer. Backquotes
+    // are excluded: the shell finds the closing backquote before it parses comments.
+    if (c === "#" && (top === undefined || top.kind === "cmd") && (i === 0 || /[\s;&|(]/.test(template[i - 1]))) {
+      const nl = template.indexOf("\n", i);
+      const end = nl === -1 ? template.length : nl;
+      out += copyWithPlaceholders(template, i, end, variables, "comment", layers);
+      i = end;
+      continue;
+    }
+
+    // `<<` and `<<-` outside double quotes and comments start a here-document whose
+    // body begins after the next newline. `<<<` is a here-string, not a here-document.
+    if (c === "<" && top?.kind !== "dq" && template.startsWith("<<", i)) {
+      if (template.startsWith("<<<", i)) {
+        out += "<<<";
+        i += 3;
+        continue;
+      }
+      const stripTabs = template[i + 2] === "-";
+      let j = i + (stripTabs ? 3 : 2);
+      while (template[j] === " " || template[j] === "\t") j++;
+      const word = readHeredocWord(template, j);
+      if (word) {
+        pending.push({ delimiter: word.name, stripTabs, unquoted: !word.quoted });
+        out += template.slice(i, word.end);
+        i = word.end;
+        continue;
+      }
+    }
+
+    if (c === "\n" && top?.kind !== "dq") {
+      out += c;
+      i++;
+      for (const doc of pending.splice(0)) {
+        const body = copyHeredocBody(template, i, doc, variables, layers);
+        out += body.text;
+        i = body.next;
+      }
+      continue;
     }
 
     if (c === "\\") {
