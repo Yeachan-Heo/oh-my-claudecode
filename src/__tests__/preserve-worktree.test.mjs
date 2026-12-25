@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { Buffer } from 'node:buffer';
 import process from 'node:process';
 import { tmpdir } from 'node:os';
@@ -188,6 +188,70 @@ describe('preserveDirtyWorktree', () => {
     const result = preserveDirtyWorktree(repo, { commonDirOf: repo, cleanArgs: ['-fdx'] });
     expect(result.dirty).toBe(true);
     expect(readFileSync(join(result.path, 'untracked', 'ignored.log'), 'utf8')).toBe('ignored\n');
+  });
+
+  it('copies untracked files before ignored ones when the byte limit runs out', () => {
+    const repo = makeRepo();
+    writeFileSync(join(repo, '.gitignore'), 'aaa/\n');
+    git(repo, ['add', '.gitignore']);
+    git(repo, ['commit', '-q', '-m', 'ignore']);
+    mkdirSync(join(repo, 'aaa'));
+    writeFileSync(join(repo, 'aaa', '1.bin'), Buffer.alloc(600, 1));
+    writeFileSync(join(repo, 'zzz.txt'), Buffer.alloc(600, 2));
+
+    const result = preserveDirtyWorktree(repo, { commonDirOf: repo, cleanArgs: ['-fdx'], maxBytes: 1000 });
+
+    expect(existsSync(join(result.path, 'untracked', 'zzz.txt'))).toBe(true);
+    expect(existsSync(join(result.path, 'untracked', 'aaa', '1.bin'))).toBe(false);
+    expect(result.snapshotComplete).toBe(false);
+    expect(result.incompleteReasons).toContain('max-bytes');
+    expect(result.incompleteReasons).toContain('ignored-omitted');
+    const manifest = JSON.parse(readFileSync(join(result.path, 'manifest.json'), 'utf8'));
+    expect(manifest.untracked).toContainEqual(
+      expect.objectContaining({ path: 'aaa/1.bin', ignored: true, copied: false, reason: 'max-bytes' }),
+    );
+  });
+
+  (process.platform === 'win32' ? it.skip : it)(
+    'gives snapshot directories mode 0700, copied and written files mode 0600, and keeps the owner execute bit',
+    () => {
+      const repo = makeRepo();
+      writeFileSync(join(repo, 'tracked.txt'), 'two\n');
+      mkdirSync(join(repo, 'dir'));
+      writeFileSync(join(repo, 'dir', 'a.txt'), 'a\n');
+      writeFileSync(join(repo, 'run.sh'), '#!/bin/sh\n');
+      chmodSync(join(repo, 'run.sh'), 0o755);
+
+      const result = preserveDirtyWorktree(repo, { commonDirOf: repo });
+      const mode = (path) => statSync(path).mode & 0o777;
+
+      expect(mode(result.path)).toBe(0o700);
+      expect(mode(join(result.path, 'untracked'))).toBe(0o700);
+      expect(mode(join(result.path, 'untracked', 'dir'))).toBe(0o700);
+      expect(mode(join(result.path, 'untracked', 'dir', 'a.txt'))).toBe(0o600);
+      expect(mode(join(result.path, 'untracked', 'run.sh'))).toBe(0o700);
+      expect(mode(join(result.path, 'diff.patch'))).toBe(0o600);
+      expect(mode(join(result.path, 'manifest.json'))).toBe(0o600);
+    },
+  );
+
+  it('skips an ignored node_modules inside a nested repository and reports it as skipped', () => {
+    const repo = makeRepo();
+    const nested = join(repo, 'sub');
+    mkdirSync(nested);
+    git(nested, ['init', '-q']);
+    writeFileSync(join(nested, '.gitignore'), 'node_modules/\n');
+    mkdirSync(join(nested, 'node_modules'));
+    writeFileSync(join(nested, 'node_modules', 'n.js'), 'x\n');
+    writeFileSync(join(nested, 'keep.txt'), 'kept\n');
+    writeFileSync(join(repo, 'new.txt'), 'untracked\n');
+
+    const result = preserveDirtyWorktree(repo, { commonDirOf: repo, skipIgnoredDirs: ['node_modules'] });
+
+    expect(readFileSync(join(result.path, 'untracked', 'sub', 'keep.txt'), 'utf8')).toBe('kept\n');
+    expect(existsSync(join(result.path, 'untracked', 'sub', 'node_modules'))).toBe(false);
+    expect(result.skipped).toContain('sub/node_modules');
+    expect(result.snapshotComplete).toBe(true);
   });
 
   it('reports an exhausted budget as an incomplete snapshot', () => {
