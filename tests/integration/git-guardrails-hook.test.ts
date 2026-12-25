@@ -2554,6 +2554,30 @@ describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', ()
     expect(JSON.stringify(manifestOf(repo))).toContain('unsaved.txt');
   });
 
+  it('refuses git branch -f only for a branch that exists, and snapshots the tip it overwrites', async () => {
+    const repo = dirtyRepo();
+    git(repo, ['branch', 'feature']);
+    const tip = git(repo, ['rev-parse', 'feature']).trim();
+
+    expect((await runHook('git branch -f fresh', { OMC_GIT_GUARDRAILS: '1' }, repo)).code).toBe(0);
+    expect((await runHook('git branch -f feature', { OMC_GIT_GUARDRAILS: '1' }, repo)).code).toBe(2);
+    expect(snapshots(repo)).toHaveLength(0);
+
+    expect((await runHook('git branch -f feature', { OMC_GIT_GUARDRAILS: '0', ...preserve }, repo)).code).toBe(0);
+    const [name] = snapshots(repo);
+    expect(JSON.parse(readFileSync(join(repo, '.git', 'omc-preserve', name, 'branch-tips.json'), 'utf8'))).toEqual({
+      feature: tip,
+    });
+  });
+
+  it('allows the git forms that only look like a refused one', async () => {
+    const repo = dirtyRepo();
+    const env = { OMC_GIT_GUARDRAILS: '1' };
+    for (const line of ['git checkout -bfix', 'git switch -cfix', 'git stash pop', "cat <<< 'git push'"]) {
+      expect((await runHook(line, env, repo)).code, line).toBe(0);
+    }
+  });
+
   it('takes no snapshot before git push', async () => {
     const repo = dirtyRepo();
     const result = await runHook('git push origin main', preserve, repo);

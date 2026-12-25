@@ -23,7 +23,7 @@
  *   git checkout -f, switch -f|--discard-changes, checkout/restore --pathspec-from-file - discards working-tree changes
  *   git stash drop|clear          - removes stash entries
  *   git worktree remove --force   - removes a worktree that may hold changes
- *   git branch -f, -M, -C         - overwrites a branch
+ *   git branch -f, -M, -C         - overwrites a branch that exists (a new name is allowed)
  *   git commit --no-verify, -n    - bypasses the pre-commit and commit-msg hooks (git merge, pull and rebase --no-verify, git am -n or --no-verify: the same bypass)
  *                                   (OMC_GIT_GUARDRAILS=1 only)
  *   omc checkpoint rollback --force - restores the tree and removes files made after the checkpoint
@@ -44,6 +44,7 @@ import { resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import { SANDBOX_TOOL_PATTERN, sandboxRuns } from './lib/sandbox-guard.mjs';
 import { isToolGroupEnabled } from './lib/tool-groups.mjs';
 import {
+  branchPresence,
   preserveBranchTips,
   preserveDirtyWorktree,
   preserveMaxBytesFromEnv,
@@ -2787,6 +2788,15 @@ function snapshotTarget(target, directory, cleanLabel) {
     if (path === null) reasons.push('no-repository');
     return { path, stashRef: null, snapshotComplete: reasons.length === 0, incompleteReasons: reasons };
   }
+  if (target.label === LABELS.branchOverwrite) {
+    // git branch -f, -M or -C overwrites the branch it names: the tip of that branch is what the snapshot keeps.
+    const name = overwrittenBranch(target.gitArgs);
+    if (name === null || target.targetUncertain || !LITERAL_PATH.test(name)) {
+      return { path: null, stashRef: null, snapshotComplete: false, incompleteReasons: ['target-unknown'] };
+    }
+    const path = preserveBranchTips(target.dir, [name]);
+    return { path, stashRef: null, snapshotComplete: path !== null, incompleteReasons: path === null ? ['no-repository'] : [] };
+  }
   if (target.label === LABELS.worktreeForce) {
     // git worktree remove --force deletes the work tree it names, not the directory it runs in: that work tree is what the snapshot copies.
     const path = worktreePathOf(target);
@@ -2800,6 +2810,22 @@ function snapshotTarget(target, directory, cleanLabel) {
     cleanArgs: cleanLabel && target.gitArgs ? target.gitArgs : undefined,
     targetUncertain: target.targetUncertain,
   });
+}
+
+// The branch that git branch -f, -M or -C overwrites: the first word that is not an option, or with -M or -C (which take two names, old and
+// new) the second. Null when the command names no branch.
+function overwrittenBranch(args) {
+  const words = (args ?? []).filter((arg) => arg !== '--' && !arg.startsWith('-'));
+  if (words.length === 0) return null;
+  const moves = (args ?? []).some((arg) => arg === '--move' || arg === '--copy' || /^-[^-]*[MC]/.test(arg));
+  return moves && words.length >= 2 ? words[1] : words[0];
+}
+
+// Whether git branch -f, -M or -C can overwrite a branch of the target: false only when git says the branch it names does not exist.
+function branchMayExist(target) {
+  const name = overwrittenBranch(target.gitArgs);
+  if (name === null || target.targetUncertain || !LITERAL_PATH.test(name)) return true;
+  return branchPresence(target.dir, name) !== 'absent';
 }
 
 // The path of the work tree that git worktree remove names (the last word after remove that is not an option), or null when that path is not
@@ -2845,7 +2871,8 @@ async function commandVerdict(command, payload, guard, preserve) {
     activePrFlow = prFlow;
   }
 
-  const targets = destructiveCommandTargets(command, directory);
+  // git branch -f, -M and -C refuse only when the branch they overwrite exists or cannot be checked: a new name loses nothing.
+  const targets = destructiveCommandTargets(command, directory).filter((target) => target.label !== LABELS.branchOverwrite || branchMayExist(target));
   if (targets.length === 0) return null;
   const { label } = targets[0];
 
