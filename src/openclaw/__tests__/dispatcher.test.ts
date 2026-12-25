@@ -374,21 +374,13 @@ describe("wakeCommandGateway", () => {
     ["mycmd {{instruction}}", "", "mycmd ''"],
     ["mycmd {{instruction}}", "-x", "mycmd '-x'"],
     ["mycmd {{instruction}}", "x; touch M", "mycmd 'x; touch M'"],
-    ["mycmd '{{instruction}}'", "text", "mycmd 'text'"],
-    ["mycmd '{{instruction}}'", "hello world", "mycmd ''hello world''"],
-    ["mycmd \"{{instruction}}\"", "x; touch M", "mycmd \"'x; touch M'\""],
-    ["tmux new -d \"mycmd {{instruction}}\"", "text", "tmux new -d \"mycmd text\""],
-    ["tmux new -d \"mycmd {{instruction}}\"", "hello world", "tmux new -d \"mycmd 'hello world'\""],
     ["tmux send-keys -t s {{instruction}} Enter", "hello world", "tmux send-keys -t s 'hello world' Enter"],
-    ["sh -c \"$(echo \"{{instruction}}\")\"", "text", "sh -c \"$(echo \"text\")\""],
-    ["timeout 5 ssh host \"mycmd {{instruction}}\"", "$(touch M)", "timeout 5 ssh host \"mycmd '$(touch M)'\""],
-    ["curl -d '{\"text\":\"{{instruction}}\"}' http://x", "text", "curl -d '{\"text\":\"text\"}' http://x"],
     ["echo {{instruction}} | sh", "text", "echo text | sh"],
-    ["curl -d \"{{instruction}}\" http://x", "@.env", "curl -d \"'@.env'\" http://x"],
-    ["curl -d \"{{instruction}}\" http://x", "q=@.env", "curl -d \"'q=@.env'\" http://x"],
-    ["curl -d \"{{instruction}}\" http://x", "q@.env", "curl -d \"'q@.env'\" http://x"],
-    ["curl -d \"{{instruction}}\" http://x", "abc", "curl -d \"abc\" http://x"],
-    ["curl -d \"{{instruction}}\" http://x", "42", "curl -d \"42\" http://x"],
+    ["curl -d {{instruction}} http://x", "@.env", "curl -d '@.env' http://x"],
+    ["curl -d {{instruction}} http://x", "q=@.env", "curl -d 'q=@.env' http://x"],
+    ["curl -d {{instruction}} http://x", "q@.env", "curl -d 'q@.env' http://x"],
+    ["curl -d {{instruction}} http://x", "abc", "curl -d abc http://x"],
+    ["curl -d {{instruction}} http://x", "42", "curl -d 42 http://x"],
   ])("builds %s with value %j as %s", async (template, value, command) => {
     let capturedArgs: string[] = [];
     execFileMock.mockImplementation(
@@ -404,6 +396,34 @@ describe("wakeCommandGateway", () => {
     const result = await wakeCommandGateway("test", config, { instruction: value });
     expect(result.success).toBe(true);
     expect(capturedArgs[1]).toBe(command);
+  });
+
+  // A placeholder inside quotes, after a backslash, in a comment, or near a substitution,
+  // backtick or here-doc is refused before any shell runs.
+  it.each([
+    ["printf '%s' \"{{text}}\" > out"],
+    ["mycmd '{{instruction}}'"],
+    ["mycmd \"{{instruction}}\""],
+    ["mycmd \\\"{{instruction}}\\\""],
+    ["mycmd a\"{{instruction}}\"b"],
+    ["mycmd `{{instruction}}`"],
+    ["mycmd $({{instruction}})"],
+    ["mycmd \"$(echo {{instruction}})\""],
+    ["cat <<EOF\n{{instruction}}\nEOF"],
+    ["mycmd # {{instruction}}"],
+    ["timeout 5 ssh host \"mycmd {{instruction}}\""],
+    ["sh -c \"$(echo \"{{instruction}}\")\""],
+    ["curl -d '{\"text\":\"{{instruction}}\"}' http://x"],
+  ])("refuses %s before running any command", async (command) => {
+    execFileMock.mockClear();
+    const config: OpenClawCommandGatewayConfig = { type: "command", command };
+    const result = await wakeCommandGateway("test", config, {
+      instruction: "$(touch pwned)",
+      text: "$(touch pwned)",
+    });
+    expect(result.success).toBe(false);
+    expect(result.error).toContain("must be unquoted");
+    expect(execFileMock).not.toHaveBeenCalled();
   });
 
   it("leaves unresolved {{variables}} as-is in the command", async () => {

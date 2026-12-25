@@ -142,11 +142,68 @@ export async function wakeGateway(
  */
 const PLAIN_VALUE = /^[A-Za-z0-9_./:][A-Za-z0-9_./:-]*$/;
 
+/** Matches one {{key}} placeholder at the scanner position. */
+const PLACEHOLDER_AT = /\{\{\w+\}\}/y;
+
+/**
+ * Refuse a command template that places a {{key}} placeholder anywhere but as a plain
+ * unquoted word. OMC quotes the value itself, so a placeholder inside quotes, after a
+ * backslash, inside a comment, or after a substitution, backtick or here-doc marker lets
+ * the shell parse the inserted text differently. Once a construct this scanner does not
+ * model appears, every later placeholder is refused.
+ */
+function assertUnquotedPlaceholders(template: string): void {
+  let quote: string | null = null;
+  let escaped = false;
+  let comment = false;
+  let unmodeled = false;
+  let prev = "";
+  for (let i = 0; i < template.length; i++) {
+    PLACEHOLDER_AT.lastIndex = i;
+    const placeholder = PLACEHOLDER_AT.exec(template);
+    if (placeholder) {
+      if (unmodeled || quote !== null || escaped || comment || /[\\'"`${]/.test(prev)) {
+        const key = placeholder[0].slice(2, -2);
+        throw new Error(
+          `Placeholder {{${key}}} sits inside quotes or another shell construct in the command template; it must be unquoted, because OMC quotes the value itself.`,
+        );
+      }
+      i += placeholder[0].length - 1;
+      prev = "}";
+      continue;
+    }
+    const c = template[i];
+    const next = template[i + 1];
+    if (escaped) {
+      escaped = false;
+    } else if (comment) {
+      if (c === "\n") comment = false;
+    } else if (c === "\\" && quote !== "'") {
+      escaped = true;
+    } else if (quote === "'") {
+      if (c === "'") quote = null;
+    } else {
+      if ((c === "$" && (next === "(" || next === "{")) || c === "`" || (c === "<" && next === "<")) {
+        unmodeled = true;
+      }
+      if (quote === '"') {
+        if (c === '"') quote = null;
+      } else if (c === "'" || c === '"') {
+        quote = c;
+      } else if (c === "#" && (prev === "" || /[\s;&|()]/.test(prev))) {
+        comment = true;
+      }
+    }
+    prev = c;
+  }
+}
+
 /**
  * Wake a command-type OpenClaw gateway by executing a shell command.
  *
- * The command template supports {{variable}} placeholders. A value made only of
- * plain characters is inserted as it is; any other value is shell-escaped (see PLAIN_VALUE).
+ * The command template supports {{variable}} placeholders, which must be unquoted
+ * (see assertUnquotedPlaceholders). A value made only of plain characters is inserted
+ * as it is; any other value is shell-escaped (see PLAIN_VALUE).
  */
 export async function wakeCommandGateway(
   gatewayName: string,
@@ -158,6 +215,8 @@ export async function wakeCommandGateway(
     const { execFile } = await import("child_process");
     const { promisify } = await import("util");
     const execFileAsync = promisify(execFile);
+
+    assertUnquotedPlaceholders(gatewayConfig.command);
 
     // Interpolate variables with shell escaping
     const command = gatewayConfig.command.replace(

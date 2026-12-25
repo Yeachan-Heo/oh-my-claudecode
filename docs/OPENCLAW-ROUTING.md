@@ -76,7 +76,7 @@ That lets native Clawhip routing consume one contract whether the transport is H
 
 Each `{{name}}` placeholder is replaced by its value. A value made only of the characters `A-Z`, `a-z`, `0-9`, `_`, `.`, `/` and `:`, with `-` allowed after the first character, is inserted as it is (`@` is not in the list, because curl reads `@file` as the content of a file); any other value is shell-escaped and inserted as one word.
 
-Write the placeholder without quotes around it, and do not put it inside text that a second shell reads again, such as `sh -c "..."`, `ssh host "..."`, `eval` or `tmux new`. Shell escaping protects only the shell that reads the template itself, not the shell that reads the text inside it.
+Write the placeholder without quotes around it. A template that puts a placeholder inside quotes, after a backslash, in a comment, or near `$(...)`, `${...}`, a backtick or a here-doc is refused: the gateway returns an error and runs nothing. Also do not put it inside text that a second shell reads again, such as `sh -c "..."`, `ssh host "..."`, `eval` or `tmux new`. Shell escaping protects only the shell that reads the template itself, not the shell that reads the text inside it.
 
 ## Current high-priority route keys
 
