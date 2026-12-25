@@ -16,6 +16,7 @@ const { accessSync, closeSync, constants: fsConstants, mkdtempSync, openSync, re
 const { tmpdir } = require('node:os');
 const { delimiter, join, resolve } = require('node:path');
 const { stripOverrides, stripProviderEnv } = require('./env.cjs');
+const { starterCommand, windowsPathDirs } = require('./settings.cjs');
 
 // Limit of one call, in milliseconds (the audit reads a bundle of up to 120 000 characters in one call).
 const CHILD_TIMEOUT_MS = 240000;
@@ -50,9 +51,10 @@ function inheritedPath(env) {
   return undefined;
 }
 
-// PATH entries without a generated provider shim in `claude`.
+// PATH entries without a generated provider shim in `claude`. On Windows the entries are windowsPathDirs' (quotes removed, relative entries such as "." skipped).
 function childPath(env) {
-  return String(inheritedPath(env) || '/usr/bin:/bin').split(delimiter).filter((dir) => dir && !isShimFile(join(dir, 'claude')));
+  const dirs = process.platform === 'win32' ? windowsPathDirs({ PATH: inheritedPath(env) }) : String(inheritedPath(env) || '/usr/bin:/bin').split(delimiter).filter(Boolean);
+  return dirs.filter((dir) => !isShimFile(join(dir, 'claude')));
 }
 
 // Environment of the child: the caller's environment without the provider, the overrides, every ANTHROPIC_* variable and
@@ -86,16 +88,21 @@ function isExecutableFile(file) {
 function childBinary(env) {
   const explicit = String(env.OMC_CLAUDE_CHILD_BIN || '').trim();
   if (explicit) return explicit;
-  for (const dir of childPath(env)) {
-    const candidate = resolve(dir, 'claude');
-    if (isExecutableFile(candidate)) return candidate;
+  // Windows: the program carries its extension; every directory is searched for claude.exe before any claude.cmd (the extensionless npm script is not a program).
+  const names = process.platform === 'win32' ? ['claude.exe', 'claude.cmd'] : ['claude'];
+  for (const name of names) {
+    for (const dir of childPath(env)) {
+      const candidate = resolve(dir, name);
+      if (isExecutableFile(candidate)) return candidate;
+    }
   }
   return 'claude';
 }
 
 // Starts the child with the prompt written to its stdin and returns it. The caller collects stdout and stderr.
 function startChild({ binary, args, env, cwd, prompt }) {
-  const child = spawn(binary, args, { stdio: ['pipe', 'pipe', 'pipe'], env, cwd });
+  const invocation = starterCommand(binary, args, { env });
+  const child = spawn(invocation.file, invocation.args, { stdio: ['pipe', 'pipe', 'pipe'], env, cwd });
   child.stdin.on('error', () => { /* the child closed stdin before the write ended: the result comes in the exit */ });
   child.stdin.end(prompt);
   return child;
