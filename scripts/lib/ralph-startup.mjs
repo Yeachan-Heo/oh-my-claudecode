@@ -82,10 +82,10 @@ export function createPrdScaffold(directory, sessionId) {
     const now = new Date().toISOString();
     const scaffold = {
       project: 'Unknown Project',
-      branch: 'unknown',
+      branchName: 'unknown',
       description: 'Ralph loop initialized via Skill tool',
       created_at: now,
-      stories: [
+      userStories: [
         {
           id: 'initial-task',
           title: 'Initial Task',
@@ -97,7 +97,7 @@ export function createPrdScaffold(directory, sessionId) {
         },
       ],
       archived_stories: [],
-      feedback_commands: [],
+      feedbackCommands: [],
     };
 
     writeFileSync(prdPath, JSON.stringify(scaffold, null, 2), { mode: 0o600 });
