@@ -95,20 +95,6 @@
             ]
           }
         ]
-      },
-      {
-        "matcher": "maintenance",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node",
-            "timeout": 60,
-            "args": [
-              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
-              "${CLAUDE_PLUGIN_ROOT}/scripts/setup-maintenance.mjs"
-            ]
-          }
-        ]
       }
     ],
     "PreToolUse": [

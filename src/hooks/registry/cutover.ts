@@ -195,7 +195,6 @@ export function hookEventForType(hookType: string): HookEvent | null {
   switch (hookType) {
     case 'keyword-detector': return 'UserPromptSubmit';
     case 'session-start':
-    case 'setup-maintenance': return 'SessionStart';
     case 'pre-tool-use': return 'PreToolUse';
     case 'permission-request': return 'PermissionRequest';
     case 'post-tool-use': return 'PostToolUse';

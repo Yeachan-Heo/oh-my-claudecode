@@ -125,7 +125,6 @@ import type {
   SubagentStopInput,
 } from "./subagent-tracker/index.js";
 import type { PreCompactInput } from "./pre-compact/index.js";
-import type { SetupInput } from "./setup/index.js";
 import {
   getBackgroundBashPermissionFallback,
   getBackgroundTaskPermissionFallback,
@@ -1396,7 +1395,6 @@ export function requiredKeysForHook(hookType: string): string[] {
     case "subagent-start":
     case "subagent-stop":
     case "pre-compact":
-    case "setup-maintenance":
       return ["sessionId", "directory"];
     case "permission-request":
       return ["sessionId", "directory", "toolName"];
@@ -1551,7 +1549,6 @@ export type HookType =
   | "subagent-start" // NEW: Track agent spawns
   | "subagent-stop" // NEW: Verify agent completion
   | "pre-compact" // NEW: Save state before compaction
-  | "setup-maintenance" // NEW: Periodic maintenance
   | "permission-request" // NEW: Smart auto-approval
   | "code-simplifier"; // NEW: Auto-simplify recently modified files on Stop
 
@@ -3660,30 +3657,6 @@ async function processHookImpl(
         return await processPreCompact(preCompactInput);
       }
 
-      case "setup-maintenance": {
-        if (
-          !validateHookInput<SetupInput>(
-            input,
-            requiredKeysForHook(hookType),
-            hookType,
-          )
-        ) {
-          return { continue: true };
-        }
-        const { processSetupMaintenance } = await import("./setup/index.js");
-        // De-normalize: SetupInput expects snake_case fields (session_id, cwd).
-        const rawSetup = input as unknown as Record<string, unknown>;
-        const setupInput: SetupInput = {
-          session_id: (rawSetup.sessionId ?? rawSetup.session_id) as string,
-          cwd: (rawSetup.directory ?? rawSetup.cwd) as string,
-          transcript_path: rawSetup.transcript_path as string,
-          permission_mode: (rawSetup.permission_mode ?? "default") as string,
-          hook_event_name: "Setup",
-          trigger: "maintenance",
-        };
-        return await processSetupMaintenance(setupInput);
-      }
-
       case "permission-request": {
         if (
           !validateHookInput<PermissionRequestInput>(
@@ -3767,7 +3740,7 @@ export async function processHook(
   try {
     const evt = (
       hookType === 'keyword-detector' ? 'UserPromptSubmit'
-      : hookType === 'session-start' || hookType === 'setup-maintenance' ? 'SessionStart'
+      : hookType === 'session-start' ? 'SessionStart'
       : hookType === 'pre-tool-use' ? 'PreToolUse'
       : hookType === 'permission-request' ? 'PermissionRequest'
       : hookType === 'post-tool-use' ? 'PostToolUse'
