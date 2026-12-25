@@ -1984,9 +1984,10 @@ describe('git-guardrails hook', () => {
     ['$result = git status', 0],
     ["$result = 'git reset --hard HEAD'", 0],
     ['Write-Host $result = git reset --hard HEAD', 0],
-    ['<# outer <# inner #> data #>; git reset --hard HEAD', 2],
-    ['<# outer <# inner #>; git reset --hard HEAD #>; git status', 0],
-    ['<# outer <# inner #>; git reset --hard HEAD', 0],
+    // PowerShell does not nest block comments: the first #> ends the comment, and a # after a space starts a line comment, so the reset on the first line is commented out while the other two run it.
+    ['<# outer <# inner #> data #>; git reset --hard HEAD', 0],
+    ['<# outer <# inner #>; git reset --hard HEAD #>; git status', 2],
+    ['<# outer <# inner #>; git reset --hard HEAD', 2],
     ['if ($true) {git reset --hard HEAD}', 2],
     ['&{git reset --hard}', 2],
     ['Write-Host "{git reset --hard HEAD}"', 0],
