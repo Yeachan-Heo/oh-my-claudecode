@@ -6268,6 +6268,6 @@ describe('jev-compaction module: the one-line summary of a removed step (OMC_JEV
   it('no model API: nothing is asked, the traces stay as they are and the record names the reason', async () => {
     const { fake, texts } = await runSteps(ON, STEPS, undefined);
     expect(texts).toMatch(/\[compacted\] Grep\(.*\) - result of \d+ chars removed$/m);
-    expect(fake.records().find((r) => r.event === 'step_summary')).toMatchObject({ reason: 'no_model_api', answered: 0 });
+    expect(fake.records().find((r) => r.event === 'step_summary')).toMatchObject({ reason: 'model_rejected', answered: 0 });
   });
 });

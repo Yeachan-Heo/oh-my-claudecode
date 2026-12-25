@@ -4990,8 +4990,6 @@ async function sessionStart($, e, next) {
   try {
     if ((await $.env.get('OMC_CUT_COMMAND')) === '1') $.command.register({ name: 'cut', description: 'Remove message groups from context', argumentHint: 'list | <n>[-<m>][,<n>...] | confirm | clear' });
   } catch { /* no command API: /cut stays out */ }
-  // A new session starts a new cycle of the facts before a compaction.
-  session.memoryFlushed = false;
   return next(e);
 }
 
