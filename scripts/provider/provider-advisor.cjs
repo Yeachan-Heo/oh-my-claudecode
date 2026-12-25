@@ -425,6 +425,9 @@ const run = () => {
           if (!diffBaseDir || inputDiffHash === null) {
             console.error('provider-advisor: the GO is not recorded as an approval: the advisor got no task diff (set OMC_TEAM_WORKTREE_PATH or OMC_PROVIDER_FILE_ROOT, and OMC_PROVIDER_ADVISOR_DIFF_BASE to the base commit).');
             printAnswer();
+          } else if (inputMeta?.omitted?.length || inputMeta?.hardTrimmed) {
+            console.error('provider-advisor: the GO is not recorded as an approval: the advisor input does not show every changed file (FILES OMITTED or the input was cut to the budget).');
+            printAnswer();
           } else {
             import(pathToFileURL(join(__dirname, '..', 'lib', 'finalize-advisor.mjs')).href)
               .then((core) => core.recordAdvisorGo(diffBaseDir, diffBaseRef))
