@@ -215,12 +215,7 @@ export function preProcessAstPattern(language: string, pattern: string): string 
   return processed + trailing.repeat(dollarCount);
 }
 
-/**
- * Reject patterns that @ast-grep/napi would abort on before calling findAll().
- */
-/**
- * True when the tree has an ERROR node, or a zero-width leaf with a kind, which tree-sitter inserts for a MISSING token.
- */
+// True when the tree has an ERROR node, or a zero-width leaf with a kind, which tree-sitter inserts for a MISSING token.
 function hasParseError(node: import("@ast-grep/napi").SgNode): boolean {
   if (node.kind() === "ERROR") return true;
   const children = node.children();
@@ -228,6 +223,11 @@ function hasParseError(node: import("@ast-grep/napi").SgNode): boolean {
   return children.some(hasParseError);
 }
 
+/**
+ * Reject patterns that @ast-grep/napi would abort on before calling findAll().
+ * A pattern is rejected when its tree has a parse error (ERROR or MISSING node)
+ * or when it has more than one top-level node after dropping the trailing empty line.
+ */
 export function assertValidAstPattern(
   sg: typeof import("@ast-grep/napi"),
   lang: import("@ast-grep/napi").Lang,
