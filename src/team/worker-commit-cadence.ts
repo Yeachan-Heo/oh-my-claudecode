@@ -109,7 +109,7 @@ function assertSafeWorkerName(workerName: string): void {
  * Builds the POSIX shell command embedded in the PostToolUse hook.
  * The command:
  *   1. Exits early if a rebase/merge is in progress or the sentinel is present.
- *   2. Stages all changes.
+ *   2. Stages all changes except the OMC harness overlay (root AGENTS.md and .claude/).
  *   3. Commits only when there is a non-empty diff (skips empty diffs).
  *
  * `workerName` is interpolated into a single-quoted shell body, so it must
@@ -126,7 +126,7 @@ function buildHookCommand(workerName: string): string {
     `rebase_dir=$(git rev-parse --git-path rebase-merge 2>/dev/null || printf %s .git/rebase-merge); ` +
     `merge_head=$(git rev-parse --git-path MERGE_HEAD 2>/dev/null || printf %s .git/MERGE_HEAD); ` +
     `if [ -d "$rebase_dir" ] || [ -f "$merge_head" ] || [ -e "$top/${SENTINEL_FILENAME}" ]; then exit 0; fi; ` +
-    `git add -A && (git diff --cached --quiet || git commit -m "${AUTO_COMMIT_MARKER}${workerName} at $(date -Iseconds)")'`
+    `git add -A -- . ":(top,exclude)AGENTS.md" ":(top,exclude).claude" && (git diff --cached --quiet || git commit -m "${AUTO_COMMIT_MARKER}${workerName} at $(date -Iseconds)")'`
   );
 }
 
