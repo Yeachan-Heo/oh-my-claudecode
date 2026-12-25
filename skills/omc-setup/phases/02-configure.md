@@ -189,44 +189,6 @@ echo "Task tool set to: USER_CHOICE"
 
 **Note:** The beads context instructions will be injected automatically on the next session start.
 
-## Step 2.7: Star Request
-
-On a resumed Phase 2 boundary, skip this step (see the Resume-only boundary at the end of Step 2.4).
-
-Use AskUserQuestion, once:
-
-**Question:** "Show a one-time request at the start of a session to star oh-my-claudecode on GitHub? It is shown once per install, from a later session start after a background check finds the repository unstarred (this needs a logged-in `gh`). You can change it later with `omc config-star-reminder on|off`."
-
-**Options:**
-1. **No (default)** - Show nothing.
-2. **Yes** - Show the request once per install at a session start.
-
-Store the answer as `STAR_CHOICE` (`off` or `on`) with the same `setup-json.mjs` pattern as Step 2.6, using the `star` action:
-
-```bash
-CONFIG_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
-case "$CONFIG_DIR" in
-  "~") CONFIG_DIR="$HOME" ;;
-  "~/"*) CONFIG_DIR="$HOME/${CONFIG_DIR#\~/}" ;;
-  "~\\"*) CONFIG_DIR="$HOME/${CONFIG_DIR#\~\\}" ;;
-esac
-CONFIG_FILE="$CONFIG_DIR/.omc-config.json"
-mkdir -p "$(dirname "$CONFIG_FILE")"
-TEMP_FILE=$(mktemp "${CONFIG_FILE}.tmp.XXXXXX")
-trap 'rm -f "$TEMP_FILE"' EXIT
-if node "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/scripts/setup-json.mjs" star "$CONFIG_FILE" "$TEMP_FILE" "STAR_CHOICE" \
-  && [ -s "$TEMP_FILE" ] \
-  && mv "$TEMP_FILE" "$CONFIG_FILE"; then
-  :
-else
-  echo "ERROR: Failed to update $CONFIG_FILE. Existing config was not modified."
-  rm -f "$TEMP_FILE"
-  exit 1
-fi
-trap - EXIT
-echo "Star request set to: STAR_CHOICE"
-```
-
 ## Step 2.8: Guard Set
 
 Use AskUserQuestion, once. The default is no; do nothing unless the user answers yes.

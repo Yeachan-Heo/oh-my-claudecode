@@ -51,13 +51,6 @@ import { wishSummary } from './lib/wishlist.mjs';
 import { isTransparentLoopbackProxyUrl, isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
 import { autoMemoryDir, projectMemoryRootOf, readSummary } from './lib/auto-memory-store.mjs';
-import {
-  markStarReminderShown,
-  readStarReminderState,
-  refreshStarReminderState,
-  starReminderNeedsCheck,
-  STAR_REMINDER_MESSAGE,
-} from './lib/star-reminder.mjs';
 import { clearPendingImport, importPointer, readPendingImport } from './lib/session-import-pointer.mjs';
 import {
   claimMcpHealthRefresh,
@@ -85,8 +78,6 @@ import { ensureNonInteractiveEnv } from './lib/non-interactive-env.mjs';
 const REFRESH_UPDATE_CACHE_FLAG = '--refresh-update-cache';
 // The 2 s registry poll plus the 1.5 s telemetry flush must fit; the hook's own 5 s budget never covers either.
 const REFRESH_UPDATE_CACHE_DEADLINE_MS = 4500;
-// Detached star-reminder check: argv flag. The gh call inside has its own 10 s limit.
-const CHECK_STAR_REMINDER_FLAG = '--check-star-reminder';
 // Detached MCP health refresh: argv flag, then the project directory.
 const REFRESH_MCP_HEALTH_FLAG = '--refresh-mcp-health';
 // Detached skill-curator run (OMC_SKILL_CURATOR=1): argv flag and the child's overall deadline.
@@ -122,14 +113,13 @@ try {
 /**
  * Entrypoints of Claude Code runs that no user reads: `claude -p` (print mode) reports `sdk-cli`, Agent SDK runs report `sdk-ts` or `sdk-py`, and the OMC helper that
  * runs `claude -p` for a session summary sets `session-summary`. The interactive CLI reports `cli`.
- * The SDK runs are left out of the startup extras on purpose: they are not the user's own session, so the star request and
- * the import pointer have no reader there.
+ * The SDK runs are left out of the startup extras on purpose: they are not the user's own session, so the import pointer has no reader there.
  */
 const HEADLESS_ENTRYPOINTS = new Set(['sdk-cli', 'sdk-ts', 'sdk-py', 'session-summary']);
 
 /**
  * A top-level session: neither a subagent, a team worker nor a headless run. The startup extras for the user's own session (the
- * star request and the queued import pointer) run only for it, so no other run takes or clears them.
+ * queued import pointer) run only for it, so no other run takes or clears them.
  */
 function isTopLevelSession(data) {
   return !data.agent_id && !data.agentId && !process.env.OMC_TEAM_WORKER && !HEADLESS_ENTRYPOINTS.has(process.env.CLAUDE_CODE_ENTRYPOINT);
@@ -1745,28 +1735,6 @@ async function refreshUpdateCacheAndExit() {
   process.exit(0);
 }
 
-// Star-reminder check: the GitHub lookup is blocking, so it runs in a detached child, never in the hook.
-function checkStarReminderAndExit() {
-  try { refreshStarReminderState(Date.now()); } catch {}
-  process.exit(0);
-}
-
-function checkStarReminderInBackground() {
-  if (process.env.OMC_HOOK_BACKGROUND_CHILD === '1') return;
-  try {
-    const child = spawn(process.execPath, [__filename, CHECK_STAR_REMINDER_FLAG], {
-      detached: true,
-      stdio: 'ignore',
-      windowsHide: true,
-      env: { ...process.env, OMC_HOOK_BACKGROUND_CHILD: '1' },
-    });
-    child.on('error', () => {});
-    child.unref();
-  } catch {
-    // The star request is advisory and must never affect hook output.
-  }
-}
-
 // Skill curator (OMC_SKILL_CURATOR=1): a detached child checks the run schedule and, when a pass is due, runs it. The
 // session start neither waits for the child nor adds any context. Only startup and resume spawn it.
 function runSkillCuratorInBackground(source, sessionId) {
@@ -2888,23 +2856,6 @@ async function main() {
     const updateNotice = offRecord ? null : await runUpdateChecks();
     if (updateNotice) userMessages.push(cleanBlock(updateNotice));
 
-    // Star request (opt-in, default off): one line per install, at the startup of a top-level session with a workspace.
-    // The state is read here; a due check runs in a detached child, so this path never waits on GitHub.
-    let starReminderLine = null;
-    try {
-      const starConfig = readJsonFile(join(configDir, '.omc-config.json'));
-      if (starConfig?.starReminder === true && data.source === 'startup' && isTopLevelSession(data)) {
-        const starState = readStarReminderState();
-        if (!offRecord && starReminderNeedsCheck(starState, Date.now())) checkStarReminderInBackground();
-        if (starState.starred === false && !starState.shownAt) {
-          starReminderLine = STAR_REMINDER_MESSAGE;
-          userMessages.push(starReminderLine);
-        }
-      }
-    } catch {
-      // The star request is advisory and must never affect hook output.
-    }
-
     // Crash journal (opt-in, OMC_CRASH_LOG=1). Loaded only with the switch on; a failure here never drops the SessionStart output.
     if (process.env.OMC_CRASH_LOG === '1') {
       try {
@@ -3520,10 +3471,6 @@ ${framed}
       }
       console.log(JSON.stringify(output));
       if (presenceLine && additionalContext.includes(presenceLine)) commitPresenceLine();
-      // Recorded only after the line reached the output: a cut line is asked again at the next startup.
-      if (starReminderLine && output.systemMessage?.includes(starReminderLine)) {
-        try { markStarReminderShown(Date.now()); } catch { /* the request repeats next session */ }
-      }
       if (pendingImport && additionalContext.includes(pendingImport.pointer)) clearPendingImport(pendingImport.pendingPath, pendingImport.markerSha256);
       if (hudReminder && additionalContext.includes(hudReminder)) {
         try {
@@ -3556,8 +3503,6 @@ if (process.argv.includes(REFRESH_UPDATE_CACHE_FLAG)) {
   purgeLegacyToolFailureState(omcRoot, waitMs)
     .catch(() => {})
     .finally(() => process.exit(0));
-} else if (process.argv[2] === CHECK_STAR_REMINDER_FLAG) {
-  checkStarReminderAndExit();
 } else if (process.argv[2] === SEMANTIC_INDEX_BUILD_FLAG) {
   // The detached semantic index build stops at the deadline of build-lock.ts. The files it finished are kept, so the next session goes on.
   const semanticIndexDir = join(getRuntimeBaseDir(), 'dist', 'features', 'semantic-index');

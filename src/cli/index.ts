@@ -271,7 +271,7 @@ import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
 import { parseHudWatchInterval, runHudWatchLoop } from './hud-watch.js';
 import { integerOption } from './utils/integer-option.js';
-import { resetStarReminderCheck } from '../../scripts/lib/star-reminder.mjs';
+import { removedCommand } from './removed-command.js';
 import { isTelemetryEnabled } from '../../scripts/lib/update-telemetry.mjs';
 import { migrateCommand } from './commands/migrate.js';
 import { notifyCommand } from './commands/notify.js';
@@ -1009,39 +1009,7 @@ Examples:
   });
 
 
-/**
- * Config star-reminder subcommand - Turn the one-time GitHub star request at session start on or off
- */
-program
-  .command('config-star-reminder <state>')
-  .description('Turn the one-time GitHub star request at session start on or off (default: off)')
-  .addHelpText('after', `
-Examples:
-  $ omc config-star-reminder on
-  $ omc config-star-reminder off`)
-  .action((state: string) => {
-    if (state !== 'on' && state !== 'off') {
-      console.error(chalk.red(`Expected "on" or "off", got "${state}"`));
-      process.exit(1);
-    }
-    const config = loadConfigForUpdate();
-    config.starReminder = state === 'on';
-    try {
-      writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2), 'utf-8');
-    } catch (error) {
-      console.error(chalk.red('Failed to write configuration:'), error);
-      process.exit(1);
-    }
-    if (state === 'on') {
-      // The next session start checks GitHub again, not at the end of an older 30-day or retry window.
-      try {
-        resetStarReminderCheck();
-      } catch {
-        // Best effort: the check then waits for the window the state already holds.
-      }
-    }
-    console.log(chalk.green(`\u2713 Star request ${state === 'on' ? 'enabled' : 'disabled'}`));
-  });
+removedCommand(program, 'config-star-reminder', 'There is no replacement: the GitHub star request was removed.');
 
 /**
  * Model-profile subcommand - list, show, and activate named model profiles
@@ -1567,6 +1535,12 @@ Note:
       process.exitCode = 1;
     }
   });
+
+// Teleport still works in this release. The notice goes to stderr only, so --json and list output stay unchanged.
+// Commander runs a parent preAction hook for subcommands too, so this prints once for `teleport <ref>`, `list` and `remove`.
+teleportCmd.hook('preAction', () => {
+  console.error('omc teleport is removed in the next major release. Use `claude --worktree "#123"` or `claude --worktree <name>` instead.');
+});
 
 teleportCmd
   .command('list')
