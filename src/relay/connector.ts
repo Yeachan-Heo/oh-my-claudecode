@@ -130,11 +130,16 @@ function readJson(req: IncomingMessage): Promise<unknown> {
       chunks.push(chunk);
     });
     req.on("end", () => {
+      let value: unknown;
       try {
-        resolve(size === 0 ? {} : JSON.parse(Buffer.concat(chunks).toString("utf-8")));
+        value = size === 0 ? {} : JSON.parse(Buffer.concat(chunks).toString("utf-8"));
       } catch {
-        reject(new HttpError(400, "request body is not JSON"));
+        return reject(new HttpError(400, "request body is not JSON"));
       }
+      if (value === null || typeof value !== "object" || Array.isArray(value)) {
+        return reject(new HttpError(400, "request body is not a JSON object"));
+      }
+      resolve(value);
     });
     req.on("error", reject);
   });

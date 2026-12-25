@@ -74,7 +74,7 @@ function runHookAsync(script, dirs, extraEnv, input) {
 }
 
 /** One PreToolUse call of the hook; the prompt id, the subagent id and the agent type are optional. */
-function pre(dirs, env, sid, { tool = 'Read', input = { file_path: '/a' }, prompt = 'p1', agent = '', agentType = '' } = {}) {
+function pre(dirs, env, sid, { tool = 'Read', input = { file_path: '/a' }, prompt = 'p1', agent = '', agentType = '', camelType = '' } = {}) {
   const data = {
     hook_event_name: 'PreToolUse',
     tool_name: tool,
@@ -85,6 +85,7 @@ function pre(dirs, env, sid, { tool = 'Read', input = { file_path: '/a' }, promp
   };
   if (agent) data.agent_id = agent;
   if (agentType) data.agent_type = agentType;
+  if (camelType) data.agentType = camelType;
   return runHook(PRE_TOOL, dirs, env, data).out;
 }
 
@@ -375,6 +376,22 @@ describe('loop guard per agent type (OMC_LOOP_GUARD_AGENTS=typ=mode[:warnAt[:sto
     const journal = join(dirs.home, '.omc', 'state', 'loop-guard', 'loop-guard.jsonl');
     const rows = readFileSync(journal, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
     expect(rows.filter((row) => row.event === 'invalid-agent-override')).toHaveLength(1);
+  }, LONG);
+
+  it('reads the agent type from agentType too', () => {
+    const dirs = lane();
+    const calls = [1, 2, 3, 4].map(() => pre(dirs, { OMC_LOOP_GUARD_AGENTS: 'Explore=stop:2:3' }, 's1', { camelType: 'Explore' }));
+    expect(refused(calls[2])).toBe(true);
+  }, LONG);
+
+  it('journals a malformed value once without reading the journal back', () => {
+    const dirs = lane();
+    const env = { OMC_LOOP_GUARD_AGENTS: 'Explore=xyz' };
+    pre(dirs, env, 's1');
+    const journal = join(dirs.home, '.omc', 'state', 'loop-guard', 'loop-guard.jsonl');
+    writeFileSync(journal, '');
+    pre(dirs, env, 's1');
+    expect(readFileSync(journal, 'utf8')).toBe('');
   }, LONG);
 
   it('a malformed list without the global switch behaves as no list at all', () => {

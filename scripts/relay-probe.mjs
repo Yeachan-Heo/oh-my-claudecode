@@ -35,7 +35,7 @@ async function main() {
     return 2;
   }
   const url = new URL(base);
-  if (url.protocol !== "https:" && !/^(127\.|\[::1\])/.test(url.hostname)) {
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && /^(127\.\d{1,3}\.\d{1,3}\.\d{1,3}|\[::1\])$/.test(url.hostname))) {
     console.error("the connector URL must be https, or plain http to loopback");
     return 2;
   }

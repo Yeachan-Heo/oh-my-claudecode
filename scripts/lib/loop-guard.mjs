@@ -16,7 +16,8 @@
 // State: <state root>/state/sessions/<session>/loop-guard-<main or agent id>.json, written under a lock file. Only
 // digests, counters and the file paths of the edit spiral are kept; no tool input or output.
 
-import { appendFileSync, existsSync, readFileSync, mkdirSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { appendFileSync, readFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import process from 'node:process';
 import { atomicWriteFileSync } from './atomic-write.mjs';
@@ -134,18 +135,10 @@ async function journalInvalidAgents(value, directory) {
   try {
     const text = value.slice(0, JOURNAL_VALUE_MAX);
     const path = join(await resolveOmcStateRoot(directory), 'state', 'loop-guard', 'loop-guard.jsonl');
-    if (existsSync(path)) {
-      const seen = readFileSync(path, 'utf8').split('\n').some((line) => {
-        try {
-          const row = JSON.parse(line);
-          return row.event === JOURNAL_EVENT_INVALID_AGENTS && row.value === text;
-        } catch {
-          return false;
-        }
-      });
-      if (seen) return;
-    }
     mkdirSync(dirname(path), { recursive: true });
+    // One marker per value: the exclusive create lets one of two concurrent hooks write, and no call reads the journal.
+    const digest = createHash('sha256').update(text).digest('hex').slice(0, 16);
+    writeFileSync(join(dirname(path), `invalid-agents-${digest}`), '', { flag: 'wx' });
     appendFileSync(path, `${JSON.stringify({ at: new Date().toISOString(), event: JOURNAL_EVENT_INVALID_AGENTS, value: text })}\n`, 'utf8');
   } catch {
     // the journal never breaks the hook
@@ -263,7 +256,7 @@ function spiralVerdict(tool, file, sessionId) {
 export async function evaluateLoopGuard(data, directory, env = process.env) {
   const list = String(env.OMC_LOOP_GUARD_AGENTS ?? '').trim();
   if (list && parseAgentOverrides(list, env) === null) await journalInvalidAgents(list, directory);
-  const config = resolveGuardSettings(data?.agent_type, env);
+  const config = resolveGuardSettings(data?.agent_type ?? data?.agentType, env);
   if (config.mode === 'off') return null;
   const tool = typeof data?.tool_name === 'string' ? data.tool_name : '';
   if (!tool) return null;
@@ -339,7 +332,7 @@ export async function evaluateLoopGuard(data, directory, env = process.env) {
  * call is refused in the PreToolUse of the same prompt. Does nothing outside stop mode.
  */
 export async function markLoopGuardStopped(data, directory, env = process.env) {
-  if (resolveGuardSettings(data?.agent_type, env).mode !== 'stop') return;
+  if (resolveGuardSettings(data?.agent_type ?? data?.agentType, env).mode !== 'stop') return;
   const tool = typeof data?.tool_name === 'string' ? data.tool_name : '';
   if (!tool) return;
   const path = await statePathOf(data, directory);

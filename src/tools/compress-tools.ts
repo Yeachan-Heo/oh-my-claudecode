@@ -8,12 +8,12 @@
 import { closeSync, existsSync, fstatSync, readFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { z } from 'zod';
-import { appendSavingsRows, savingsLogPath } from '../../scripts/lib/compress-savings-log.mjs';
+import { appendSavingsRows, readSavingsRows, SAVINGS_RETENTION_MS, savingsLogPath, type SavingsRow } from '../../scripts/lib/compress-savings-log.mjs';
 import { ftsStoreUnavailableReason } from '../../scripts/lib/fts-store.mjs';
-import { openRegularFile, readRegularFile } from '../../scripts/lib/regular-file.mjs';
+import { openRegularFile } from '../../scripts/lib/regular-file.mjs';
 import { loadSecretLiterals, maskStoredSecretsIn } from '../../scripts/lib/secret-literals.mjs';
 import { compressToolOutput, indexOriginal, originalPath, storeOriginal } from '../../scripts/lib/tool-output-compress.mjs';
-import { COMPRESS_MAX_INPUT_BYTES } from '../../scripts/lib/tool-output-cut.mjs';
+import { COMPRESS_MAX_INPUT_BYTES, isCompressedOutput } from '../../scripts/lib/tool-output-cut.mjs';
 import { REDACT_BUDGET_MS, redactToolResponse } from '../../scripts/lib/tool-output-redact.mjs';
 import { TOOL_CATEGORIES } from '../constants/index.js';
 import { parseDisabledGroups } from '../mcp/disable-tools.js';
@@ -98,10 +98,12 @@ function compressText(label: string, raw: string, sessionDirectory?: string): Re
     return reply('ctx_compress: not compressed: the text is larger than 2 MiB, the most the compression core takes. No content returned.');
   }
 
+  if (isCompressedOutput(original)) return reply('ctx_compress: not compressed: the text is already a compressed output. No content returned.');
+
   // The store option lets a JSON cut write the original (as the hook does). Any other cut is stored below.
   const result = compressToolOutput({ toolName: 'ctx_compress', text: original, store: { stateRoot, session, dryRun: false } });
   if (!result) {
-    return reply('ctx_compress: not compressed: the cut saves less than 20% and 1 KiB, or the text is under 4 KiB. No content returned.');
+    return reply('ctx_compress: not compressed: the cut saves less than 20% and 1 KiB, the text is under 4 KiB, the time limit ran out, or the original could not be stored. No content returned.');
   }
 
   const sha = indexOriginal(stateRoot, { session, agent: null, toolName: 'ctx_compress', text: original });
@@ -189,28 +191,14 @@ const ctxCompressTool = (sessionDirectory?: string) => ({
 
 type Totals = { compressions: number; before: number; after: number };
 
-const num = (value: unknown): number => (typeof value === 'number' && Number.isFinite(value) ? value : 0);
-
-// The rows of the savings log that ctx_compress wrote. A line that does not parse is skipped, as the log is advisory.
-function compressRows(stateRoot: string): Array<Record<string, unknown>> {
-  const file = savingsLogPath(stateRoot);
-  if (!existsSync(file)) return [];
-  const rows: Array<Record<string, unknown>> = [];
-  for (const line of readRegularFile(file).split('\n')) {
-    if (line === '') continue;
-    try {
-      const row = JSON.parse(line) as Record<string, unknown>;
-      if (row?.tool === 'ctx_compress') rows.push(row);
-    } catch {
-      // a line that does not parse is left out
-    }
-  }
-  return rows;
+// The rows of the savings log that ctx_compress wrote within the retention: the log is pruned only when a row is added.
+function compressRows(stateRoot: string): SavingsRow[] {
+  return readSavingsRows(savingsLogPath(stateRoot), Date.now() - SAVINGS_RETENTION_MS).filter((row) => row.tool === 'ctx_compress');
 }
 
-function totalsOf(rows: Array<Record<string, unknown>>): Totals {
+function totalsOf(rows: SavingsRow[]): Totals {
   return rows.reduce<Totals>(
-    (sum, row) => ({ compressions: sum.compressions + 1, before: sum.before + num(row.before), after: sum.after + num(row.after) }),
+    (sum, row) => ({ compressions: sum.compressions + 1, before: sum.before + row.before, after: sum.after + row.after }),
     { compressions: 0, before: 0, after: 0 },
   );
 }

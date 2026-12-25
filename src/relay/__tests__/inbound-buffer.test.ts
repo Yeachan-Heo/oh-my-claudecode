@@ -3,10 +3,10 @@
  * long poll returns as soon as a record arrives.
  */
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { appendFileSync, mkdtempSync, rmSync } from "node:fs";
+import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createInboundBuffer } from "../inbound-buffer.js";
+import { createInboundBuffer, KEPT_RECORDS, MAX_BUFFERED_RECORDS } from "../inbound-buffer.js";
 
 let dir: string;
 let file: string;
@@ -81,5 +81,27 @@ describe("inbound buffer", () => {
     expect(Date.now() - started).toBeGreaterThanOrEqual(15);
     expect(Date.now() - started).toBeLessThan(2_000);
     expect(buffer.after(0, 10)).toEqual([]);
+  });
+});
+
+describe("inbound buffer retention", () => {
+  it("drops the oldest records past the limit and keeps the buffer id and the numbering", () => {
+    const home = mkdtempSync(join(tmpdir(), "relay-buffer-cap-"));
+    try {
+      const file = join(home, "inbound.jsonl");
+      const record = { platform: "telegram", chat: "42", sender: "a", sender_id: "1", text: "x" };
+      const lines = [{ buffer: "b1" }, ...Array.from({ length: MAX_BUFFERED_RECORDS }, (_, i) => ({ seq: i + 1, ...record }))];
+      writeFileSync(file, lines.map((line) => `${JSON.stringify(line)}\n`).join(""));
+      const added = createInboundBuffer(file).append(record);
+      expect(added.seq).toBe(MAX_BUFFERED_RECORDS + 1);
+      const reopened = createInboundBuffer(file);
+      const kept = reopened.after(0, MAX_BUFFERED_RECORDS);
+      expect(reopened.id).toBe("b1");
+      expect(kept).toHaveLength(KEPT_RECORDS);
+      expect(kept[kept.length - 1].seq).toBe(added.seq);
+      expect(reopened.append(record).seq).toBe(added.seq + 1);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 });

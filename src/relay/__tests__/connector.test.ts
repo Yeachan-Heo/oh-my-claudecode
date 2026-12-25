@@ -7,6 +7,7 @@ import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
+import { spawnSync } from "node:child_process";
 import { createRelayConnector, type ConnectorPlatforms, type ConnectorSenders, type RelayConnector } from "../connector.js";
 
 const TELEGRAM = { enabled: true, botToken: "111:secret-token", chatId: "42" };
@@ -304,5 +305,26 @@ describe("inbound", () => {
     const body = (await response.json()) as { messages: Array<{ seq: number; text: string }>; buffer: string };
     expect(body.messages.map((message) => [message.seq, message.text])).toEqual([[1, "yes"]]);
     expect(body.buffer).toBe(running.buffer.id);
+  });
+});
+
+describe("request bodies that are not objects", () => {
+  it.each(["null", "[]", "7"])("answers 400 to a %s body on enroll and on send", async (body) => {
+    const { base } = await start({ enrollToken: "one-time" });
+    const post = (path: string, headers: Record<string, string> = {}) =>
+      fetch(`${base}${path}`, { method: "POST", headers: { "content-type": "application/json", ...headers }, body });
+    expect((await post("/relay/enroll")).status).toBe(400);
+    const { secret } = (await (await enroll(base, "one-time")).json()) as { secret: string };
+    expect((await post("/relay/send", { authorization: `Bearer ${secret}` })).status).toBe(400);
+  });
+});
+
+describe("relay probe URL check", () => {
+  it.each(["http://127.attacker.example", "http://127.0.0.1.evil.example"])("refuses plain http to %s", (url) => {
+    const secretFile = join(dir, "secret.json");
+    writeFileSync(secretFile, JSON.stringify({ secret: "probe-secret" }));
+    const run = spawnSync(process.execPath, [join(process.cwd(), "scripts/relay-probe.mjs"), url, secretFile], { encoding: "utf-8" });
+    expect(run.status).toBe(2);
+    expect(run.stderr).toContain("must be https");
   });
 });
