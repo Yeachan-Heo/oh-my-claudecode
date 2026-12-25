@@ -8,8 +8,13 @@ const LIB = join(REPO_ROOT, 'scripts', 'lib');
 describe('provider/lib modules loaded by the observation code', () => {
   it('no lib module requires provider/lib relative to its own file', () => {
     // esbuild names bridge/*.cjs as import.meta.url, so `../provider/lib/...` points to <pkg>/provider/lib there, which does not exist.
+    // The rule binds only modules that some bridge/*.cjs bundle reaches. read-budget-preflight.mjs does not: its only importers are
+    // scripts/pre-tool-enforcer.mjs and scripts/lib/read-dedup.mjs, hook scripts run from the source tree, and no src/ module imports
+    // either of them (git grep), so no bundle entry of scripts/build-*.mjs reaches it. Its require resolves from scripts/lib/ at
+    // runtime, so it is excluded here on purpose. A src/ import of it would make this exclusion wrong.
+    const NOT_BUNDLED = new Set(['read-budget-preflight.mjs']);
     const offenders = readdirSync(LIB)
-      .filter(file => file.endsWith('.mjs'))
+      .filter(file => file.endsWith('.mjs') && !NOT_BUNDLED.has(file))
       .filter(file => /require\(['"]\.\.\/provider\//.test(readFileSync(join(LIB, file), 'utf8')));
     expect(offenders).toEqual([]);
   });

@@ -111,7 +111,7 @@ import {
 } from './commands/backup.js';
 import { memoryInboxAcceptCommand, memoryInboxListCommand, memoryInboxRejectCommand, type InboxKind } from './commands/memory-inbox.js';
 import { recoverAutoCommand, recoverListCommand, recoverResumeCommand } from './commands/recover.js';
-import { resolveProjectMemoryRoot, resolveReportRoot } from '../hooks/project-memory/root.js';
+import { resolveMemoryUtilityRoot, resolveProjectMemoryRoot, resolveReportRoot } from '../hooks/project-memory/root.js';
 import { annotateRenderCommand } from './commands/annotate.js';
 import { resolveSessionStateAnchor } from '../lib/worktree-paths.js';
 import {
@@ -1993,7 +1993,7 @@ memoryCmd
   .description('List the memory utility conclusions: what the owner feedback and the recall outcomes count as helpful or harmful (needs OMC_MEMORY_UTILITY=1)')
   .option('--json', 'Print the projection as JSON')
   .action((options: { json?: boolean }) => {
-    process.exit(memoryUtilityCommand(resolveProjectMemoryRoot(process.cwd()), options));
+    process.exit(memoryUtilityCommand(resolveMemoryUtilityRoot(process.cwd()), options));
   });
 
 memoryDirectivesCmd

@@ -12,7 +12,6 @@
 
 import { readStdin } from './stdin.mjs';
 import { loadRecallBridge } from './recall-bridge.mjs';
-import { loadEnvelope } from './context-text-loader.mjs';
 import { hardenWindowsExeSearch } from './windows-search.mjs';
 import { providerLib } from './provider-lib.mjs';
 
@@ -62,14 +61,11 @@ async function main() {
   if (typeof request?.root !== 'string' || typeof request?.runId !== 'string') return;
   const bridge = loadRecallBridge();
   if (!bridge) return;
-  const envelopeText = await loadEnvelope();
-  const envelope = (text) => (envelopeText ? envelopeText.untrustedEnvelopeAround(text, 'file-content') : text);
   await bridge.recallAsyncRun({
     cwd: request.root,
     sessionId: typeof request.sessionId === 'string' ? request.sessionId : 'unknown',
     prompt: typeof request.prompt === 'string' ? request.prompt : '',
     runId: request.runId,
-    envelope,
     runModel,
   });
 }

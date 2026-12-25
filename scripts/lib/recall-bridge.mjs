@@ -5,6 +5,7 @@
  */
 
 import { createRequire } from 'module';
+import { loadEnvelope } from './context-text-loader.mjs';
 
 export function loadRecallBridge() {
   try {
@@ -18,12 +19,15 @@ export function loadRecallBridge() {
 }
 
 /**
- * The answer of the background recall worker for a session, once, for PostToolUse. Null unless async delivery is on and
- * the worker settled with a text that was not delivered yet.
+ * The items of the background recall worker for a session, once, for PostToolUse, framed as untrusted data. Null unless async
+ * delivery is on and the worker settled with items that were not delivered yet.
  */
-export function takePendingRecall(root, sessionId) {
+export async function takePendingRecall(root, sessionId) {
   if (String(process.env.OMC_MEMORY_RECALL_DELIVERY ?? '').trim().toLowerCase() !== 'async') return null;
   const bridge = loadRecallBridge();
   if (!bridge) return null;
-  return bridge.recallAsyncTake({ cwd: root, sessionId });
+  const text = bridge.recallAsyncDeliver({ cwd: root, sessionId });
+  if (!text) return null;
+  const envelopeText = await loadEnvelope();
+  return envelopeText ? envelopeText.untrustedEnvelopeAround(text, 'file-content') : text;
 }

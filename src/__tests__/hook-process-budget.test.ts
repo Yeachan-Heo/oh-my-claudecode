@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
@@ -43,7 +44,7 @@ const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'u
 // - Trusted Worker hooks and trusted SessionEnd hooks run as Worker threads inside run.cjs: 1 process.
 // - Any other hook: run.cjs spawns the script (Linux: 2 processes in total).
 //   On Windows run.cjs first spawns a supervisor (--generic-child-supervisor) that spawns the script: 3.
-// PreToolUse counts memory-write-guard.mjs (default off, a separate hook process) on top of its two Worker hooks: +2 on Linux, +3 on Windows.
+// PreToolUse counts, on top of its three Worker hooks, memory-bridge-pretool.mjs, which exits in run.cjs while OMC_OBSERVATIONS is off (1).
 // PostToolUse counts post-tool-grep-context.mjs (OMC_GREP_CONTEXT=1, default off) and memory-utility-posttool.mjs (OMC_MEMORY_UTILITY, default off, async) on top of its three Worker hooks: +2 each on Linux, +3 each on Windows.
 // memory-recall.mjs (OMC_MEMORY_RECALL, default off) is a separate hook process on UserPromptSubmit, PreCompact and PostCompact: +2 each on Linux, +3 on Windows.
 // PostToolUseFailure counts memory-utility-posttool.mjs (OMC_MEMORY_UTILITY, default off, async; registered for Bash failures) on top of post-tool-use-failure.mjs: +2 on Linux, +3 on Windows.
@@ -167,6 +168,45 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
     expect(runner.observationsPreCheck(join(REPO_ROOT, 'scripts', 'memory-bridge-pretool.mjs'), env)).toBe(0);
   });
 
+  it('run.cjs starts the observation capture child only with OMC_OBSERVATIONS=1', () => {
+    const root = mkdtempSync(join(tmpdir(), 'omc-budget-obs-'));
+    try {
+      // A preload records the script name of every node process: the runner itself and any child it starts (NODE_OPTIONS reaches children).
+      // The name is argv[1] only: argv[2] of the runner is the hook's path, so the whole argv would name the hook in the runner's own line.
+      const preload = join(root, 'record-starts.cjs');
+      const log = join(root, 'starts.log');
+      writeFileSync(preload, "require('node:fs').appendFileSync(process.env.PRELOAD_LOG, require('node:path').basename(process.argv[1] || '') + '\\n');\n");
+      const payload = JSON.stringify({
+        session_id: 'budget',
+        cwd: root,
+        tool_name: 'Bash',
+        tool_input: { command: 'true' },
+        tool_response: { stdout: '', stderr: '', interrupted: false, isImage: false },
+      });
+      const run = (extra: Record<string, string>) => {
+        rmSync(log, { force: true });
+        const result = spawnSync(process.execPath, [join(REPO_ROOT, 'scripts', 'run.cjs'), join(REPO_ROOT, 'scripts', 'observation-capture.mjs')], {
+          cwd: root,
+          input: payload,
+          encoding: 'utf-8',
+          timeout: 30_000,
+          env: { PATH: process.env.PATH ?? '', HOME: root, CLAUDE_PLUGIN_ROOT: REPO_ROOT, NODE_OPTIONS: `--require ${preload}`, PRELOAD_LOG: log, ...extra },
+        });
+        return { status: result.status, starts: existsSync(log) ? readFileSync(log, 'utf-8').split('\n').filter(Boolean) : [] };
+      };
+
+      const off = run({});
+      expect(off.status).toBe(0);
+      expect(off.starts).toContain('run.cjs');
+      expect(off.starts).not.toContain('observation-capture.mjs');
+
+      const on = run({ OMC_OBSERVATIONS: '1' });
+      expect(on.starts).toContain('observation-capture.mjs');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('starts no grep context child unless OMC_GREP_CONTEXT=1', () => {
     const target = join(REPO_ROOT, 'scripts', 'post-tool-grep-context.mjs');
     expect(runner.grepContextPreCheck(target, {})).toBe(0);
@@ -259,6 +299,30 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
       .map(hook => hook.args?.at(-1)?.replace(`${PLUGIN_ROOT_VAR}/`, ''));
 
     expect(targets).toEqual(['scripts/memory-recall.mjs']);
+  });
+
+  it('run.cjs starts a memory hook child only when its switch is on', () => {
+    const runHook = (script: string, payload: Record<string, unknown>, extra: Record<string, string>) => spawnSync(process.execPath, [join(REPO_ROOT, 'scripts', 'run.cjs'), join(REPO_ROOT, 'scripts', script)], {
+      cwd: REPO_ROOT,
+      env: { ...process.env, CLAUDE_PLUGIN_ROOT: REPO_ROOT, OMC_MEMORY_RECALL: '', OMC_MEMORY_CAPTURE: '', ...extra },
+      input: JSON.stringify(payload),
+      encoding: 'utf-8',
+      timeout: 30_000,
+    });
+    const promptPayload = { hook_event_name: 'UserPromptSubmit', session_id: 'budget-recall', cwd: REPO_ROOT, prompt: 'hi' };
+    const stopPayload = { hook_event_name: 'Stop', stop_hook_active: false, last_assistant_message: 'Done.' };
+
+    const recallOff = runHook('memory-recall.mjs', promptPayload, {});
+    expect(recallOff.status).toBe(0);
+    expect(recallOff.stdout).toBe('');
+
+    const captureOff = runHook('memory-capture.mjs', stopPayload, {});
+    expect(captureOff.status).toBe(0);
+    expect(captureOff.stdout).toBe('');
+
+    const captureOn = runHook('memory-capture.mjs', stopPayload, { OMC_MEMORY_CAPTURE: '1' });
+    expect(captureOn.status).toBe(0);
+    expect(JSON.parse(captureOn.stdout.trim())).toMatchObject({ continue: true });
   });
 
   it('registers only the state-checkpoint script and the recall list on PreCompact', () => {

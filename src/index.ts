@@ -17,7 +17,7 @@ import { resolve } from 'node:path';
 import { loadConfig, findContextFiles, loadContextFromFiles } from './config/loader.js';
 import { getAgentDefinitions, omcSystemPrompt } from './agents/definitions.js';
 import { getDefaultMcpServers, toSdkMcpFormat } from './mcp/servers.js';
-import { getOmcToolsServerForWorkingDirectory, getOmcToolNames } from './mcp/omc-tools-server.js';
+import { getOmcToolsServerForWorkingDirectory, getPreApprovableOmcToolNames } from './mcp/omc-tools-server.js';
 import { createMagicKeywordProcessor, detectMagicKeywords } from './features/magic-keywords.js';
 import { continuationSystemPromptAddition } from './features/continuation-enforcement.js';
 import { appendSkininthegamebrosGuidance } from './agents/skininthegamebros-guidance.js';
@@ -370,8 +370,9 @@ export function createOmcSession(options?: OmcOptions): OmcSession {
   }
 
   // Add OMC custom tools in MCP format (LSP, AST, python_repl). The desktop tools are left out: desktop_act clicks and types,
-  // so a session does not pre-approve it, even with OMC_DESKTOP=1.
-  const omcTools = getOmcToolNames({
+  // so a session does not pre-approve it, even with OMC_DESKTOP=1. Tools the host must confirm on every call (the external
+  // memory forget, memory_feedback) are left out for the same reason.
+  const omcTools = getPreApprovableOmcToolNames({
     includeLsp: config.features?.lspTools !== false,
     includeAst: config.features?.astTools !== false,
     includePython: true,

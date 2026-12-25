@@ -2,9 +2,8 @@
  * `omc memory corpus`: observation corpora for the knowledge agent. Needs OMC_OBSERVATIONS=1 (the observation store is off
  * otherwise). The corpus functions live in scripts/lib/observation-corpus.mjs.
  */
-import { resolve } from 'node:path';
 import type { Command } from 'commander';
-import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { getOmcRoot, resolveToWorktreeRoot } from '../../lib/worktree-paths.js';
 import {
   buildCorpus,
   listCorpora,
@@ -63,7 +62,7 @@ async function run(options: CorpusCommandOptions, action: (omcRoot: string) => P
     return;
   }
   try {
-    await action(getOmcRoot(resolve(options.project ?? process.cwd())));
+    await action(getOmcRoot(resolveToWorktreeRoot(options.project ?? process.cwd())));
   } catch (error) {
     console.error((error as Error).message);
     process.exitCode = 1;
@@ -84,8 +83,8 @@ export function registerMemoryCorpusCommand(memoryCmd: Command): void {
     .option('--types <list>', 'Comma-separated observation types')
     .option('--concepts <list>', 'Comma-separated concepts')
     .option('--files <list>', 'Comma-separated path fragments')
-    .option('--date-start <date>', 'Keep observations at or after this date')
-    .option('--date-end <date>', 'Keep observations at or before this date')
+    .option('--date-start <date>', 'Keep observations at or after this date (a bare YYYY-MM-DD is UTC midnight)')
+    .option('--date-end <date>', 'Keep observations at or before this date (a bare YYYY-MM-DD covers the whole day, UTC)')
     .option('--limit <n>', 'Observations kept, 1 to 500 (default 50)')
     .action((options: FilterOptions & CorpusCommandOptions & { name: string }) => run(options, (omcRoot) => {
       const built = buildCorpus({ omcRoot, name: options.name, filters: filtersOf(options) });
@@ -117,13 +116,13 @@ export function registerMemoryCorpusCommand(memoryCmd: Command): void {
     }));
 
   withProject(corpus.command('rebuild <name>'))
-    .description('Build the corpus again and prime a new session for it')
+    .description('Build the corpus again and prime a new session for it; without filter options the saved filters are kept')
     .option('--query <text>', 'Words in the title or the narrative')
     .option('--types <list>', 'Comma-separated observation types')
     .option('--concepts <list>', 'Comma-separated concepts')
     .option('--files <list>', 'Comma-separated path fragments')
-    .option('--date-start <date>', 'Keep observations at or after this date')
-    .option('--date-end <date>', 'Keep observations at or before this date')
+    .option('--date-start <date>', 'Keep observations at or after this date (a bare YYYY-MM-DD is UTC midnight)')
+    .option('--date-end <date>', 'Keep observations at or before this date (a bare YYYY-MM-DD covers the whole day, UTC)')
     .option('--limit <n>', 'Observations kept, 1 to 500 (default 50)')
     .action((name: string, options: FilterOptions & CorpusCommandOptions) => run(options, async (omcRoot) => {
       const built = await rebuildCorpus({ omcRoot, name, filters: filtersOf(options) });

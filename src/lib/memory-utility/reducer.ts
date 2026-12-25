@@ -18,10 +18,7 @@ import {
 /** Per tier: how strong a directional observation is (utility = direction x strength) and how sure the tier is. */
 const TIER: Record<UtilityEvidence, { strength: number; confidence: number }> = {
   owner_correction: { strength: 0.8, confidence: 0.9 },
-  controlled_replay: { strength: 0.6, confidence: 0.8 },
   deterministic_effect: { strength: 0.5, confidence: 0.6 },
-  evaluator_inference: { strength: 0.3, confidence: 0.4 },
-  insufficient: { strength: 0, confidence: 0.2 },
 };
 
 /** An item is attenuated (kept out of automatic recall, not deleted) at this utility or lower, with this confidence or more. */
@@ -81,10 +78,9 @@ function payloadKey(row: UtilityObservation): string {
   return JSON.stringify([row.scope, [...row.memory_ids].sort(), row.label, row.evidence]);
 }
 
-function subjectOf(row: UtilityObservation): { key: string; kind: 'item' | 'set' } | null {
+function subjectOf(row: UtilityObservation): { key: string; kind: 'item' | 'set' } {
   if (row.scope === 'item') return { key: `item:${row.memory_ids[0]}`, kind: 'item' };
-  if (row.scope === 'set') return { key: `set:${JSON.stringify([...row.memory_ids].sort())}`, kind: 'set' };
-  return null;
+  return { key: `set:${JSON.stringify([...row.memory_ids].sort())}`, kind: 'set' };
 }
 
 function isDirectional(label: UtilityLabel): boolean {
@@ -92,16 +88,22 @@ function isDirectional(label: UtilityLabel): boolean {
 }
 
 function summarize(key: string, kind: 'item' | 'set', rows: UtilityObservation[]): UtilitySubject {
-  const tier = UTILITY_EVIDENCE.find(evidence => rows.some(row => row.evidence === evidence)) ?? 'insufficient';
+  const tier = UTILITY_EVIDENCE.find(evidence => rows.some(row => row.evidence === evidence));
+  if (tier === undefined) throw new Error(`Subject ${key} has no observation rows.`);
   const top = rows.filter(row => row.evidence === tier);
   const weaker = rows.filter(row => row.evidence !== tier);
-  const directions = new Set(top.filter(row => isDirectional(row.label)).map(row => row.label));
+  const directional = top.filter(row => isDirectional(row.label));
+  const directions = new Set(directional.map(row => row.label));
   const topUnknown = top.some(row => row.label === 'unknown');
   const weakerDirectional = weaker.some(row => isDirectional(row.label));
+  // Owner verdicts: the latest one in file order decides, so a later `outdated` replaces an earlier `helpful`.
+  const latest = tier === 'owner_correction' ? directional[directional.length - 1]?.label : undefined;
 
   let label: UtilityLabel;
   let review = false;
-  if (directions.size > 1 || (topUnknown && directions.size === 1)) {
+  if (latest !== undefined) {
+    label = latest;
+  } else if (directions.size > 1 || (topUnknown && directions.size === 1)) {
     label = 'unknown';
     review = true;
   } else if (topUnknown) {
@@ -153,7 +155,6 @@ export function reduceObservations(observations: readonly UtilityObservation[]):
   const groups = new Map<string, { kind: 'item' | 'set'; rows: UtilityObservation[] }>();
   for (const row of admitted.values()) {
     const subject = subjectOf(row);
-    if (subject === null) continue;
     const group = groups.get(subject.key) ?? { kind: subject.kind, rows: [] };
     group.rows.push(row);
     groups.set(subject.key, group);

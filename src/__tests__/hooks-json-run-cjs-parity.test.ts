@@ -419,6 +419,8 @@ const scenarioFor = (key: string) => SCENARIOS.filter(scenario => [scenario.scri
 describe.skipIf(process.platform === 'win32')('hooks/hooks.json through run.cjs matches direct execution', () => {
   beforeAll(() => {
     if (!existsSync(join(REPO_ROOT, 'dist', 'hooks'))) throw new Error('dist/hooks is missing; build dist first: npx tsc -p tsconfig.build.json');
+    // The mr-prompt scenario loads dist/hooks/memory-recall-bridge.cjs, which the CI build does not produce: build it here, as memory-recall-script.test.ts does.
+    execFileSync(process.execPath, [join(REPO_ROOT, 'scripts', 'build-memory-recall-bridge.mjs')], { cwd: REPO_ROOT, stdio: 'ignore', timeout: 120_000 });
   });
 
   it('every hooks.json command has a scenario, except the known exceptions', () => {

@@ -44,6 +44,7 @@ import { referenceContextBlock, startReferenceSyncInBackground } from './lib/ref
 import { wishSummary } from './lib/wishlist.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
+import { autoMemoryDir, projectMemoryRootOf, readSummary } from './lib/auto-memory-store.mjs';
 import {
   markStarReminderShown,
   readStarReminderState,
@@ -54,7 +55,6 @@ import {
 import { clearPendingImport, importPointer, readPendingImport } from './lib/session-import-pointer.mjs';
 import { startObserverInBackground } from './lib/observer-launch.mjs';
 import { observationIndexLines, INDEX_ROWS } from './lib/observation-index.mjs';
-import { closeEvents, eventsDbPath, observationRows, observationsOn, openEvents } from './lib/observation-store.mjs';
 import { beadsDetectMessage } from './lib/beads-detect.mjs';
 import {
   claimMcpHealthRefresh,
@@ -67,8 +67,9 @@ import {
   toolSearchDisabled,
 } from './lib/mcp-health.mjs';
 import { childEnv } from './lib/windows-search.mjs';
+import { clearBridgeContext } from './lib/memory-bridge.mjs';
+import { closeEvents, eventsDbPath, observationRows, observationsOn, openEvents, unmarkSessionEnded } from './lib/observation-store.mjs';
 import { shouldRegisterSkillCuratorSession, shouldSpawnSkillCuratorChild } from './lib/skill-curator-spawn.mjs';
-import { autoMemoryDir, projectMemoryRootOf, readSummary } from './lib/auto-memory-store.mjs';
 import { SEMANTIC_INDEX_BUILD_FLAG, startSemanticIndexBuild } from './lib/semantic-index-start.mjs';
 import { spendAlertMessage } from './lib/spend-alert.mjs';
 import { batchDeliver } from './lib/batch-deliver.mjs';
@@ -1188,6 +1189,20 @@ function formatUpdateNoticeForUser(updateInfo, options = {}) {
   return `[OMC UPDATE AVAILABLE] oh-my-claudecode v${latestVersion} is available (current: v${currentVersion}). ${action}`;
 }
 
+// The facts saved before a compaction (OMC_MEMORY_FLUSH=active, scripts/lib/memory-flush-restore.mjs) as a start block: the facts in their
+// session-restore frame, read but not confirmed. The caller commits it once the final context carries it. Advisory: null on any failure.
+async function readFactsRestoreClaim(source, sessionId) {
+  if (source !== 'compact' || !sessionId) return null;
+  try {
+    const { readMemoryFlushRestore } = await import(pathToFileURL(join(__dirname, 'lib', 'memory-flush-restore.mjs')).href);
+    const claim = readMemoryFlushRestore(process.env, homedir(), sessionId);
+    if (!claim) return null;
+    return { ...claim, full: `<session-restore kind="facts">\n\n${cleanBlock(claim.full)}\n\n</session-restore>\n\n---\n` };
+  } catch {
+    return null;
+  }
+}
+
 function buildSessionStartAdditionalContext(messages, isStable = null) {
   if (!Array.isArray(messages) || messages.length === 0) return '';
   return selectSessionStartSections(messages, isStable).join('\n');
@@ -2029,6 +2044,12 @@ function batchCollectMessage(directory) {
   return runAbsorbedStep('batch', { directory }, BATCH_COLLECT_BUDGET_MS);
 }
 
+// Opt-in untrusted-data envelope (OMC_UNTRUSTED_ENVELOPE=1 or true), loaded in main(). Only the wiki index is framed: the project
+// memory has its own frame (OMC_PROJECT_MEMORY_FRAME) and the notepad is the user's own words.
+let envelopeText = null;
+// Messages that are left out whole when they do not fit the aggregate budget (see buildSessionStartAdditionalContext).
+const indivisibleMessages = new Set();
+
 // Finished media jobs (OMC_ENABLE_TOOLS=media) under one state root, as a start block. The notice is read in a child step, so it is
 // the same in the workspace and the no-workspace path. The caller marks the jobs delivered (commit) only once the notice is in its
 // final context. Without the media group nothing is forked and the result is null.
@@ -2181,14 +2202,37 @@ const EXTERNAL_START_MAX_MS = 3000;
 // The observation index (OMC_OBSERVATIONS=1): the newest observations of the project. Null without the switch, the store or rows.
 async function observationIndexMessage(omcRoot) {
   if (!observationsOn(process.env)) return null;
-  const db = openEvents(omcRoot, { create: false });
-  if (!db) return null;
+  // The store opens inside the guard: a damaged or foreign events database leaves out the index, never the start context.
+  let db = null;
   try {
+    db = openEvents(omcRoot, { create: false });
+    if (!db) return null;
     const rows = observationRows(db, INDEX_ROWS);
     if (rows.length === 0) return null;
     return observationIndexLines(rows, { maxBytes: 2000, reference: eventsDbPath(omcRoot) });
   } catch {
     return null;
+  } finally {
+    closeEvents(db);
+  }
+}
+
+// Observation state of a session at SessionStart (OMC_OBSERVATIONS=1 only). After a compaction the host drops the index block that the
+// memory bridge added, so the bridge adds it again on the next memory call. A resumed session is live again: its end marker is removed,
+// so the observer does not close it early.
+function observationSessionStart(omcRoot, source, sessionId) {
+  if (!observationsOn(process.env) || !sessionId) return;
+  if (source === 'compact') {
+    clearBridgeContext({ omcRoot, sessionId });
+    return;
+  }
+  if (source !== 'resume') return;
+  let db = null;
+  try {
+    db = openEvents(omcRoot, { create: false });
+    if (db) unmarkSessionEnded(db, sessionId);
+  } catch {
+    // Without the removal the observer treats the session as ended and processes its partial batch: session start goes on.
   } finally {
     closeEvents(db);
   }
@@ -2368,6 +2412,12 @@ async function main() {
       if (readDedupEnabled() && noWorkspaceSessionId && ['compact', 'clear', 'resume', 'fork'].includes(data.source)) {
         await clearReadDedupSession(rawDirectory, noWorkspaceSessionId);
       }
+      // The observation state of a session outside a workspace lives under the root the hooks resolve for its cwd.
+      if (observationsOn(process.env) && noWorkspaceSessionId) {
+        try {
+          observationSessionStart(await resolveOmcStateRoot(rawDirectory), data.source, noWorkspaceSessionId);
+        } catch { /* best-effort: session start goes on */ }
+      }
       // Jev compaction needs no workspace: a session outside a repository compacts too.
       const compaction = await jevCompactionAfterSessionStart(data, () => join(unscopedOmcRoot, 'state', 'jev'), unscopedOmcRoot);
       const guardMessage = await jevDeliveryGuardAtSessionStart(data);
@@ -2379,12 +2429,18 @@ async function main() {
       const mediaBlock = isTopLevelSession(data) && mediaGroupEnabled() ? await mediaStartBlock(await resolveOmcStateRoot(rawDirectory)) : null;
       const beforeMedia = [outsidePendingBlock, compaction.context ? cleanBlock(compaction.context) : '', ...advisories].filter(Boolean);
       // The project references do not need a workspace: their clones are started here too (OMC_REFERENCES=1).
-      const afterMedia = [await whatsNewNoticeMessage(), referencesMessage(rawDirectory)].filter(Boolean);
+      const beads = await settledStep(beadsDetectMessage({ cwd: rawDirectory, env: process.env }));
+      const afterMedia = [await whatsNewNoticeMessage(), referencesMessage(rawDirectory), beads].filter(Boolean);
       // The media notice is delivered only when it fits the final context, as in the workspace path.
       const mediaDelivered = mediaBlock ? fitStartBlocks([...beforeMedia, ...afterMedia], [mediaBlock], resolveSessionStartContextBudget()) : [];
       const noWorkspaceSections = [...beforeMedia, ...mediaDelivered, ...afterMedia];
       const noWorkspaceIsStable = startStableFirstPredicate(unscopedOmcRoot);
-      const additionalContext = buildSessionStartAdditionalContext(noWorkspaceSections, noWorkspaceIsStable);
+      // The facts before a compaction are fitted after the other blocks; their file is confirmed only once the final context carries them.
+      const factsClaim = await readFactsRestoreClaim(data.source, noWorkspaceSessionId);
+      const factsDelivered = factsClaim ? fitStartBlocks(noWorkspaceSections, [factsClaim], resolveSessionStartContextBudget()) : [];
+      const additionalContext = buildSessionStartAdditionalContext([...noWorkspaceSections, ...factsDelivered], noWorkspaceIsStable);
+      // The facts file goes only when the whole block is in the final context: a block the budget cut keeps its file.
+      if (factsDelivered.length > 0 && additionalContext.includes(factsDelivered[0])) factsClaim.commit();
       if (mediaDelivered.length > 0) commitDeliveredStartBlocks([mediaBlock], mediaDelivered, additionalContext);
       recordStartFingerprintSafely(
         unscopedOmcRoot,
@@ -2439,6 +2495,7 @@ async function main() {
     } catch {
       // Recovery records are advisory: never break session start on a write error.
     }
+    observationSessionStart(omcRoot, data.source, sessionId);
     startAutoMemoryInBackground(directory, sessionId);
     // The observer takes the queue of the sessions before this one; the current session is still running.
     startObserverInBackground({ directory, exclude: sessionId ?? '' });
@@ -2517,16 +2574,11 @@ async function main() {
         // The pointers are advisory.
       }
     }
-    // Facts saved before the compaction (OMC_MEMORY_FLUSH=active): the model's note of the session, one block of at most 1200 bytes. Advisory.
-    if (data.source === 'compact' && sessionId) {
-      try {
-        const { memoryFlushRestoreBlock } = await import(pathToFileURL(join(__dirname, 'lib', 'memory-flush-restore.mjs')).href);
-        const facts = memoryFlushRestoreBlock(process.env, homedir(), sessionId);
-        if (facts) messages.push(`<session-restore>\n\n${cleanBlock(facts)}\n\n</session-restore>\n\n---\n`);
-      } catch {
-        // The facts are advisory: session start goes on without them.
-      }
-    }
+    // Facts saved before the compaction (OMC_MEMORY_FLUSH=active): the model's note of the session, one block of at most 1200 bytes, fitted like
+    // the handoff block, after the checkpoint restore and the compaction registry (no priority of its own). Its file is confirmed only when the whole block is in the final context (below).
+    const factsClaim = await readFactsRestoreClaim(data.source, sessionId);
+    const factsDelivered = factsClaim ? fitStartBlocks(messages, [factsClaim], resolveSessionStartContextBudget()) : [];
+    if (factsDelivered.length > 0) messages = [...messages, ...factsDelivered];
     // Opt-in task list (OMC_TASK_LIST=1): after a compaction or a resume the open tasks of this agent go back into the context, once.
     let listLineAdded = (compaction.context || '').includes('Open tasks: ');
     if (process.env.OMC_TASK_LIST === '1' && (data.source === 'compact' || data.source === 'resume') && sessionId && !listLineAdded) {
@@ -3235,6 +3287,8 @@ ${framed}
     if (quota && additionalContext.includes(quota.text)) quota.commit();
 
     // Claim only what the final context carries (after the context is built, as the restore claim is).
+    // The facts file goes only when the whole block is in the final context: a block the budget cut keeps its file.
+    if (factsDelivered.length > 0 && additionalContext.includes(factsDelivered[0])) factsClaim.commit();
     if (handoffDelivered.length > 0) {
       commitDeliveredStartBlocks([handoffClaim.block], handoffDelivered, additionalContext);
     }

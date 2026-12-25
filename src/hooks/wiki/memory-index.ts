@@ -25,6 +25,7 @@ import {
 } from '../../lib/embed-client.js';
 import { isOffRecordEgress } from '../../../scripts/lib/off-record-gate.mjs';
 import { getNotepadPath, readNotepad } from '../notepad/index.js';
+import { resolveMemoryUtilityRoot } from '../project-memory/root.js';
 import { loadProjectMemory, readableMemoryPath } from '../project-memory/storage.js';
 import { historyEnabled } from './history.js';
 import { getWikiDir, isActivePage, isPageFilename, parseFrontmatter, readAllPages } from './storage.js';
@@ -1273,7 +1274,7 @@ export async function searchMemoryWiki(
         vector: vectors?.get(doc.key)?.vector,
       });
     }
-    const effects = utilityEnabled() ? utilityEffects(root) : null;
+    const effects = utilityEnabled() ? utilityEffects(resolveMemoryUtilityRoot(root)) : null;
     const matches = rankMatches(candidates, {
       limit: options.limit,
       now,

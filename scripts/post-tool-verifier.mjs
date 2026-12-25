@@ -40,7 +40,6 @@ import { blockedOutputHint } from './lib/page-recovery-hint.mjs';
 import { appendSavingsRows, savingsLogPath } from './lib/compress-savings-log.mjs';
 import { maskSecretLiterals } from './lib/secret-mask.mjs';
 import { loadSecretLiterals, maskedCallData, maskStoredSecretsIn } from './lib/secret-literals.mjs';
-import { computerUseEnabled, isComputerTool } from './lib/computer-use.mjs';
 import { observeComputerResult } from './computer-observe.mjs';
 import { appendToolResponseProbe } from './lib/tool-response-probe.mjs';
 import { toolPruneMode, toolPruneProjectKey } from './lib/toolprune.mjs';
@@ -1634,7 +1633,8 @@ function compressResult(composed, toolName, value, data, mode, stateRoot, rules)
 /**
  * Composes what the hook returns beside its analysis, in a fixed order. (1) With OMC_REDACT_TOOL_OUTPUT=1, or with OMC_COMPRESS_OUTPUT set for a tool
  * that the compression or the element tree cut takes, the tool result is masked first, so a credential is masked before the element tree of a computer-use result is cut and before any compression. (2) With OMC_COMPUTER=1 the element tree
- * of that result is cut (computer-observe.mjs). (3) With OMC_COMPRESS_OUTPUT the masked result is cut (see compressResult); a computer-use
+ * of that result is cut (computer-observe.mjs). (3) With OMC_COMPRESS_OUTPUT the masked result is cut (see compressResult), first by the rules files
+ * (see compress-rules.mjs); a computer-use
  * result is not cut again while OMC_COMPUTER=1, because a second cut could drop the focused rows. (4) The text of the
  * content rules (OMC_CONTENT_RULES) is added to the message; the rules read the original result, which the caller passes in
  * `contentRules` already matched. (5) With OMC_REDACT_TOOL_OUTPUT=1 the message, now with that text, is masked with the profile of
@@ -2199,8 +2199,9 @@ async function main() {
 
     const response = { continue: true };
     const hookOutput = {};
-    // The answer of the background recall worker (async delivery), once: it follows the message of this tool call.
-    const pendingRecall = takePendingRecall(directory, sessionId);
+    // The items of the background recall worker (async delivery), once: they follow the message of this tool call. A call inside a
+    // subagent never takes them: the answer belongs to the main thread.
+    const pendingRecall = data.agent_id || data.agentId ? null : await takePendingRecall(directory, sessionId);
     const additionalContext = [combineMessages(composed.message, listOutput?.additionalContext), yieldMessage, pendingRecall].filter(Boolean).join('\n\n');
     if (additionalContext) hookOutput.additionalContext = additionalContext;
 

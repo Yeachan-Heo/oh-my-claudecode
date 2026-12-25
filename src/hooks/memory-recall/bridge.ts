@@ -6,16 +6,16 @@
  */
 
 import { preCompactText, postCompactClear, runRecall } from './recall.js';
-import { recallMode } from './gate.js';
+import { isNoRecallTurn, isUserPrompt, recallMode } from './gate.js';
 import {
-  isRecallWorker, recallAsyncOn, recallHandlePath, recallWaitMs, runRecallWorker, startRecallWorker,
-  takeRecallAnswer, waitForRecallWorker,
+  cancelRecallWorker, deliverRecallAnswer, isRecallWorker, recallAsyncOn, recallHandlePath, recallWaitMs, runRecallWorker,
+  startRecallWorker, waitForRecallWorker,
 } from './async.js';
 import { recallFailedLogPath } from './log.js';
 import type { ModelRunner } from './selector.js';
 import { externalSessionStartText } from './external.js';
 import { captureRemoteEvent, remoteSpoolPath } from '../../lib/memory-provider/remote-ingest.js';
-import { resolveProjectMemoryRoot } from '../project-memory/root.js';
+import { resolveMemoryUtilityRoot, resolveProjectMemoryRoot } from '../project-memory/root.js';
 
 /** The internal budget of one prompt turn; the hook entry in hooks/hooks.json allows 8 s. */
 export const PROMPT_BUDGET_MS = 4000;
@@ -39,7 +39,13 @@ export async function recallForPrompt(target: HookTarget & { prompt: string }): 
   const deadline = Date.now() + PROMPT_BUDGET_MS;
   const root = resolveProjectMemoryRoot(target.cwd);
   const result = await within(
-    runRecall({ root, sessionId: target.sessionId, prompt: target.prompt, deadline }),
+    runRecall({
+      root,
+      utilityRoot: resolveMemoryUtilityRoot(target.cwd),
+      sessionId: target.sessionId,
+      prompt: target.prompt,
+      deadline,
+    }),
     PROMPT_BUDGET_MS,
     null,
   );
@@ -51,7 +57,14 @@ export async function recallDeterministic(target: HookTarget & { prompt: string 
   const deadline = Date.now() + PROMPT_BUDGET_MS;
   const root = resolveProjectMemoryRoot(target.cwd);
   const result = await within(
-    runRecall({ root, sessionId: target.sessionId, prompt: target.prompt, deterministic: true, deadline }),
+    runRecall({
+      root,
+      utilityRoot: resolveMemoryUtilityRoot(target.cwd),
+      sessionId: target.sessionId,
+      prompt: target.prompt,
+      deterministic: true,
+      deadline,
+    }),
     PROMPT_BUDGET_MS,
     null,
   );
@@ -60,6 +73,11 @@ export async function recallDeterministic(target: HookTarget & { prompt: string 
 
 /** Whether the prompt hook runs in async delivery: OMC_MEMORY_RECALL_DELIVERY=async with the recall switch on. */
 export { recallAsyncOn, recallWaitMs };
+
+/** Whether the recall serves this prompt at all: the user's own words, and not the no-recall line. The same gates as runRecall. */
+export function recallEligible(prompt: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  return isUserPrompt(prompt) && !isNoRecallTurn(prompt, env);
+}
 
 /** True inside the background worker, where the hook answers nothing (no recursion). */
 export function recallWorkerGuard(env: NodeJS.ProcessEnv = process.env): boolean {
@@ -74,18 +92,26 @@ export function recallAsyncStart(input: HookTarget & { prompt: string; workerScr
   });
 }
 
-/** Waits for the worker of a prompt for waitMs; `ready` with its framed text (or null) once it has settled. */
+/** Waits for the worker of a prompt for waitMs; `ready` once it has settled. Delivery is recallAsyncDeliver. */
 export function recallAsyncWait(input: HookTarget & { runId: string; waitMs: number }) {
   return waitForRecallWorker({
     root: resolveProjectMemoryRoot(input.cwd), sessionId: input.sessionId, runId: input.runId, waitMs: input.waitMs,
   });
 }
 
-/** The worker body: settles the handle of one prompt. `envelope` frames the text as untrusted data. */
+/** Drops the worker and the items of the last prompt: for a prompt the recall does not serve. */
+export function recallAsyncCancel(target: HookTarget): void {
+  try {
+    cancelRecallWorker(resolveProjectMemoryRoot(target.cwd), target.sessionId);
+  } catch {
+    // Fail-open: a handle that cannot be removed is settled or superseded by the next prompt.
+  }
+}
+
+/** The worker body: settles the handle of one prompt with its items. */
 export async function recallAsyncRun(input: HookTarget & {
   prompt: string;
   runId: string;
-  envelope: (text: string) => string;
   runModel?: ModelRunner;
 }): Promise<void> {
   try {
@@ -94,7 +120,6 @@ export async function recallAsyncRun(input: HookTarget & {
       sessionId: input.sessionId,
       prompt: input.prompt,
       runId: input.runId,
-      envelope: input.envelope,
       runModel: input.runModel,
     });
   } catch {
@@ -102,10 +127,10 @@ export async function recallAsyncRun(input: HookTarget & {
   }
 }
 
-/** The answer of the session's worker, delivered once. Read at PostToolUse. */
-export function recallAsyncTake(target: HookTarget): string | null {
+/** The items of the session's worker that are due, unframed, delivered once. Called by the hook and at PostToolUse. */
+export function recallAsyncDeliver(target: HookTarget): string | null {
   try {
-    return takeRecallAnswer(resolveProjectMemoryRoot(target.cwd), target.sessionId);
+    return deliverRecallAnswer(resolveProjectMemoryRoot(target.cwd), target.sessionId);
   } catch {
     return null;
   }

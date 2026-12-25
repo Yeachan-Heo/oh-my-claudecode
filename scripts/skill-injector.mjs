@@ -217,9 +217,6 @@ async function learnedSkillsContext(data) {
   const rawSessionId = resolveHookSessionId(data);
   const sessionId = validateSessionId(rawSessionId) ?? (data.session_id || data.sessionId || 'unknown');
 
-  // `omc: no-recall <prompt>` (OMC_OFF_RECORD=1): this prompt gets no learned skill.
-  if (offRecordSwitchOn() && isNoRecallPrompt(prompt)) return '';
-
   const matchingSkills = findMatchingSkills(prompt, directory, sessionId);
 
   // Record skill activations to flow trace (best-effort)
