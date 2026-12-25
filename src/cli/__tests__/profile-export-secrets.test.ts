@@ -134,6 +134,21 @@ describe('omc profile export drops secrets from hook commands', () => {
     ['api key in a URL query', 'curl -sS "https://api.example/notify?api_key=QUERY-APIKEY-SECRET"', 'QUERY-APIKEY-SECRET'],
     ['api key flag with an underscore', './deploy.sh --api_key=UNDERSCORE-SECRET', 'UNDERSCORE-SECRET'],
     ['camelCase token flag', './deploy.sh --accessToken=CAMEL-SECRET', 'CAMEL-SECRET'],
+    ['curl -u after a quoted URL', 'curl "https://a?x=1&y=2" -u admin:QUOTED-URL-PW', 'QUOTED-URL-PW'],
+    ['curl -u after a quoted header with a semicolon', 'curl -H "Accept: a; q=1" -u admin:SEMICOLON-PW u', 'SEMICOLON-PW'],
+    ['curl -u after a continued line', 'curl -sS https://x \\\n  -u admin:CONTINUED-PW', 'CONTINUED-PW'],
+    ['curl -u with a quoted password', 'curl -u admin:"QUOTED-PW" u', 'QUOTED-PW'],
+    ['curl -u with a single-quoted password', "curl -u admin:'SINGLE-PW' u", 'SINGLE-PW'],
+    ['curl -u after a command substitution user', 'curl -sS -u $(whoami):SUBST-PW https://api.example/notify', 'SUBST-PW'],
+    ['numeric token flag', './deploy.sh --token 12345678', '12345678'],
+    ['numeric api key flag', './deploy.sh --api-key 87654321', '87654321'],
+    ['numeric password flag with equals', './deploy.sh --password=20251225', '20251225'],
+    ['numeric quoted password flag', './deploy.sh --password="123456"', '123456'],
+    ['numeric token assignment', 'TOKEN=24681012 ./x', '24681012'],
+    ['wget header with an equals sign', 'wget --header=X-API-Key:HEADER-EQ-SECRET u', 'HEADER-EQ-SECRET'],
+    ['Bearer with a default value', 'curl -sS -H "Authorization: Bearer ${T:-sk-live}" https://api.example/notify', 'sk-live'],
+    ['discord webhook path', 'curl -sS https://discord.com/api/v10/webhooks/DISCORD-HOOK-SECRET/x', 'DISCORD-HOOK-SECRET'],
+    ['slack trigger URL', 'curl -sS https://hooks.slack.com/triggers/TRIGGER-SECRET/abc', 'TRIGGER-SECRET'],
   ])('removes the secret of a hook command (%s) and keeps the innocent hook', async (_label, command, secret) => {
     const settings = await exportSettings(hookSettings(command));
     expect(settings).not.toContain(secret);
@@ -178,15 +193,11 @@ describe('omc profile export drops secrets from http hooks', () => {
 
 describe('omc profile export keeps hooks without a literal secret', () => {
   it.each([
-    ['flag names that end in key', './lint.sh --sort-key=name --cache-key=x'],
-    ['glob argument', './scan.sh --pat=*.ts'],
     ['cookie jar path assigned inline', 'COOKIE_JAR_PATH=/tmp/jar ./notify.sh'],
-    ['webhook timeout assigned inline', 'WEBHOOK_TIMEOUT_MS=5000 ./notify.sh'],
     [
       'authorization header from a shell variable',
       'curl -sS -H "Authorization: Bearer $GH_TOKEN" https://hooks.example/notify',
     ],
-    ['token assigned from a command substitution', 'SLACK_TOKEN=$(cat ~/.slack-token) ./notify.sh'],
     ['token assigned from a braced variable', 'SLACK_TOKEN=${SLACK_TOKEN} ./notify.sh'],
     ['date -u in an echoed timestamp', 'echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) done" >> hook.log'],
     ['date -u with a format', 'date -u +%H:%M'],
@@ -194,16 +205,42 @@ describe('omc profile export keeps hooks without a literal secret', () => {
     ['token variable with an empty default in a test', '[ -n "${SLACK_TOKEN:-}" ] && ./notify.sh'],
     ['token variable with an empty default before &&', 'test -n "${GITHUB_TOKEN:-}" && ./x.sh'],
     ['token variable with an empty default in a curl header', 'curl -sS -H "Authorization: Bearer ${GH_TOKEN:-}" https://hooks.example/notify'],
-    ['docker volume path that contains token', 'docker run -v /run/secrets/token:/run/token:ro img lint'],
     ['git push URL whose user is a token name', 'git push https://x-access-token:${GITHUB_TOKEN}@github.com/o/r.git'],
-    ['backtick command substitution as a flag value', './deploy.sh --token `cat ~/.deploy-token`'],
-    ['backtick command substitution as an assignment', 'SLACK_TOKEN=`cat ~/.slack-token` ./notify.sh'],
-    ['token read from a redirect', 'gh auth login --with-token < ~/.gh-token'],
     ['numeric max-token flag', './lint.sh --max-token 100'],
+    ['keys inside names', 'grep "primaryKey=id" f && ./x --set partitionKey=id'],
+    ['key= inside a flag value', './lint.sh --sort=key=name --filter="turkey=1"'],
+    ['assignments that contain key-like words', 'MONKEY=1 HOTKEY=ctrl+a ./x'],
+    ['date -u in a curl body', 'curl -s -d "t=$(date -u +%H:%M)" "$URL"'],
+    ['date -u in a JSON curl body', 'curl -d "{\\"at\\":\\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\\"}" "$URL"'],
+    ['curl -u with variables', 'curl -s -u $USER:"$PASS" https://api.example/notify'],
+    ['curl --user-agent with a colon', 'curl --user-agent=Mozilla:5 https://api.example/notify'],
   ])('keeps the hook (%s)', async (_label, command) => {
     const settings = JSON.parse(await exportSettings(hookSettings(command))) as {
       hooks: { PreToolUse: Array<{ hooks: Array<{ command: string }> }> };
     };
     expect(settings.hooks.PreToolUse[0].hooks.map((hook) => hook.command)).toContain(command);
+  });
+});
+
+describe('omc profile export omits a hook it cannot tell apart from one with a credential', () => {
+  it.each([
+    ['flag names that end in key', './lint.sh --sort-key=name --cache-key=x'],
+    ['glob argument', './scan.sh --pat=*.ts'],
+    ['webhook timeout assigned inline', 'WEBHOOK_TIMEOUT_MS=5000 ./notify.sh'],
+    ['token assigned from a command substitution', 'SLACK_TOKEN=$(cat ~/.slack-token) ./notify.sh'],
+    ['backtick command substitution as a flag value', './deploy.sh --token `cat ~/.deploy-token`'],
+    ['backtick command substitution as an assignment', 'SLACK_TOKEN=`cat ~/.slack-token` ./notify.sh'],
+    ['token read from a redirect', 'gh auth login --with-token < ~/.gh-token'],
+    ['token in a docker volume path', 'docker run -v /run/secrets/token:/run/token:ro img lint'],
+    ['no-password flag', 'psql --no-password -h localhost'],
+    ['hide-password flag', 'x --hide-password -v'],
+  ])('omits the hook (%s)', async (_label, command) => {
+    const settings = JSON.parse(await exportSettings(hookSettings(command))) as {
+      hooks: { PreToolUse: Array<{ hooks: Array<{ command: string }> }> };
+    };
+    const commands = settings.hooks.PreToolUse[0].hooks.map((hook) => hook.command);
+    expect(commands).not.toContain(command);
+    // Control: the second hook of the same group has no secret and survives.
+    expect(commands).toContain('./format.sh');
   });
 });
