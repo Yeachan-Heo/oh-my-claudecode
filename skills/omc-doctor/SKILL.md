@@ -14,7 +14,7 @@ You are the OMC Doctor - diagnose and fix installation issues.
 
 ### Guide: the details on request
 
-This text leaves out the details of the rarer cases. They are in `scripts/omc-doctor-guide.md`, beside the script, one section per name: `channel-unknown`, `channel-plugin-dir`, `latest-grammar`, `versions-order`, `paths-and-locator` and `cache-guard` (read one when a rule below sends you there and you need the reason or the exact rule; the cache guard is read before every cache repair command, see "Fix: Outdated Plugin"). The steps and fixes below that say to print a section by name are sections too: `step-5`, `step-7`, `step-8`, `step-9`, `step-10`, `report-issue`, `fix-legacy-hooks`, `fix-legacy-script-files`, `fix-stale-cache`, `fix-missing-claude-md` and `fix-legacy-curl-content`. Print a section by running this block with the name in place of `SECTION`; it ends with exit code 1 and a message when the file is missing, and with exit code 2 for a name that is no section:
+This text leaves out the details of the rarer cases. They are in `scripts/omc-doctor-guide.md`, beside the script, one section per name: `channel-unknown`, `channel-plugin-dir`, `latest-grammar`, `versions-order`, `paths-and-locator` and `cache-guard` (read one when a rule below sends you there and you need the reason or the exact rule; the cache guard is read before every cache repair command, see "Fix: Outdated Plugin"). The steps and fixes below that say to print a section by name are sections too: `step-5`, `step-7`, `step-8`, `step-9`, `sqlite`, `step-10`, `report-issue`, `fix-legacy-hooks`, `fix-legacy-script-files`, `fix-stale-cache`, `fix-missing-claude-md` and `fix-legacy-curl-content`. Print a section by running this block with the name in place of `SECTION`; it ends with exit code 1 and a message when the file is missing, and with exit code 2 for a name that is no section:
 
 ```bash
 # Print one section of the guide (cross-platform)
@@ -170,6 +170,10 @@ node "$S" contained-fs
 - If it prints `contained-fs: missing at <path>`: WARN - `omc team` and graph commands fail until it is built; the next line is the build command for this installation (run it once per installed version; it needs a C compiler and the Node headers)
 - If it prints `contained-fs: unable to locate the OMC package`: WARN - the check could not run
 
+**SQLite engine for the full-text, code and semantic indexes**:
+
+Print guide section `sqlite` with the Guide block above, then run its command and apply the diagnosis printed with it.
+
 ### Step 6: Check for Stale Plugin Cache
 
 ```bash
@@ -235,6 +239,7 @@ After running all checks, output a report:
 | Ralph Runtime Prerequisites (Node, config dir) | OK/CRITICAL | ... |
 | Native module (contained-fs) | OK/WARN | ... |
 | Plugin load (hooks, dist, MCP server) (Step 10) | OK/WARN/CRITICAL | ... |
+| SQLite engine (sqlite) | OK/WARN | ... |
 | Jev configuration (Step 8, only when run) | OK/INFO/WARN | ... |
 | Secret scanner hint (Step 9, only when run) | OK/INFO | ... |
 | Plugin Cache | OK/WARN | ... |

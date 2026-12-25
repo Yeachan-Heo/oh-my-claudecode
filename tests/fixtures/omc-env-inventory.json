@@ -2698,10 +2698,6 @@
       "class": "internal"
     },
     {
-      "name": "OMC_TEST_SQLITE_NO_FTS5",
-      "class": "internal"
-    },
-    {
       "name": "OMC_TEST_SQLITE_OPEN_BUSY",
       "class": "internal"
     },
