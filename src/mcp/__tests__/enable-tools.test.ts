@@ -116,6 +116,7 @@ const BUDGET_BYTES: Record<string, number> = {
   code: 4600,
   mem: 2400,
   'sandbox-run': 2400,
+  compress: 1200,
   review: 3000,
   secrets: 1100,
   a2a: 1000,
@@ -267,7 +268,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
 
   it('names every group that this tree registers behind a gate or by plain enablement, under every gate on', () => {
     expect(optInInstructions(buildAllTools(ALL_GATES))).toBe(
-      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, gitlab, telegram, codegraph, hindsight, research, ssh, ssh-files, remote, image, path, geoip, acp, binary, edit, debug, patch, encoding, memory-directives, sandbox, sandbox-run, effect, artifact, x, jq, custom, document, code, mem, review, secrets, a2a, testreport, web, offload, vision, info, media, meetings, tts',
+      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, gitlab, telegram, codegraph, hindsight, research, ssh, ssh-files, remote, image, path, geoip, acp, binary, edit, debug, patch, encoding, memory-directives, sandbox, sandbox-run, effect, artifact, x, jq, custom, document, code, mem, compress, review, secrets, a2a, testreport, web, offload, vision, info, media, meetings, tts',
     );
   });
 
