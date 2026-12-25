@@ -225,6 +225,85 @@ const ALLOWED = [
   { tool: SHELL, command: 'echo $? && gh pr create --title x --body-file clean.md' },
 ];
 
+// The cases of rec-6163c, one row each. The first set is refused, the second allowed. body.md is clean here, and sekret.md holds the token.
+const REC_REFUSED = [
+  [SHELL, 'cp sekret.md msg.txt && git commit -F msg.txt'],
+  [SHELL, 'cp sekret.md msg.txt && git -C . commit -F msg.txt'],
+  [SHELL, 'cp sekret.md msg.txt && git -c a=b commit -F msg.txt'],
+  [SHELL, 'cp sekret.md msg.txt && git commit -aF msg.txt'],
+  [SHELL, 'cp sekret.md msg.txt && git commit -qF msg.txt'],
+  [SHELL, '(cp sekret.md body.md) && gh pr create --title x --body-file body.md'],
+  [SHELL, 'x=$(cp sekret.md body.md); gh pr create --title x --body-file body.md'],
+  [SHELL, 'for i in 1 2; do gh pr comment $i -F body.md; cp sekret.md body.md; done'],
+  [SHELL, 'gh pr create --title "$(cp sekret.md body.md)" --body-file body.md'],
+  [SHELL, 'gh release download -O body.md; gh release create v2 -F body.md'],
+  [SHELL, 'gh release download -O body.md && gh pr create --title x --body-file body.md'],
+  [SHELL, 'gh run download 1 -D body.md; gh pr create --title x --body-file body.md'],
+  [SHELL, 'gh gist clone abc body.md; gh pr create --title x --body-file body.md'],
+  [SHELL, 'git diff --output=body.md && gh pr create --title x --body-file body.md'],
+  [SHELL, 'git log -1 --output=body.md && gh pr create --title x --body-file body.md'],
+  [SHELL, 'cp clean.md kopia.md && gh pr create --title x --body-file kopia.md'],
+  [SHELL, 'sed -i s/a/b/ body.md; gh pr create --title x --body-file body.md'],
+  [SHELL, 'sort -o body.md body.md; gh pr create --title x --body-file body.md'],
+  [SHELL, 'git commit -F msg.txt && git push'],
+  [PS, 'sudo gh -R {owner} issue create --title t --body T'],
+  [PS, '.\\gh.exe -R {owner} issue create --title t --body T'],
+  [PS, '& "C:\\Program Files\\GitHub CLI\\gh.exe" -R {owner} issue create --title t --body T'],
+  [PS, 'env gh -R {owner} issue create --title t --body T'],
+  [PS, 'ls | xargs -I{} git {} origin HEAD'],
+  [PS, 'ls | xargs -I{} gh -R {} issue create --title t --body x'],
+];
+const REC_ALLOWED = [
+  [SHELL, 'git -C . add body.md && gh pr create --title x --body-file body.md'],
+  [SHELL, 'git commit -m "update docs/body.md" && gh pr create --title x --body-file body.md'],
+  [SHELL, 'cat < body.md; gh pr create --title x --body-file body.md'],
+  [SHELL, 'grep x < body.md; gh pr create --title x --body-file body.md'],
+  [SHELL, 'diff body.md <(gh pr view 1 --json body -q .body); gh pr create --title x --body-file body.md'],
+  [SHELL, '(cat body.md); gh pr create --title x --body-file body.md'],
+  [SHELL, 'x=$(cat body.md); gh pr create --title x --body-file body.md'],
+  [SHELL, 'echo "piszę body.md" && gh pr create --title x --body-file body.md'],
+  [SHELL, 'echo body.md; cat body.md; gh pr create --title x --body-file body.md'],
+  [SHELL, 'printf "%s\\n" body.md && gh pr create --title x --body-file body.md'],
+  [SHELL, 'wc -c < body.md && gh pr create --title x --body-file body.md'],
+  [SHELL, 'sed -n 1,20p body.md && gh pr create --title x --body-file body.md'],
+  [SHELL, 'awk 1 body.md && gh pr create --title x --body-file body.md'],
+  [SHELL, 'less body.md; gh pr create --title x --body-file body.md'],
+  [SHELL, 'jq . body.md && gh pr create --title x --body-file body.md'],
+  [SHELL, 'sort body.md | uniq -c; gh pr create --title x --body-file body.md'],
+  [SHELL, 'while read -r l; do echo "$l"; done < body.md; gh pr create --title x --body-file body.md'],
+  [SHELL, 'git show HEAD:body.md; gh pr create --title x --body-file body.md'],
+  [SHELL, 'git ls-files body.md; gh pr create --title x --body-file body.md'],
+  [SHELL, 'git blame body.md; gh pr create --title x --body-file body.md'],
+  [SHELL, 'git -c core.pager=cat diff body.md; gh pr create --title x --body-file body.md'],
+  [SHELL, 'git add msg.txt && git commit -F msg.txt'],
+  [SHELL, 'git commit -F msg.txt && gh pr create --title x --body-file msg.txt'],
+  [PS, 'gc body.md; gh pr create --title x --body-file body.md'],
+  [PS, 'type body.md; gh pr create --title x --body-file body.md'],
+  [PS, 'dir body.md; gh pr create --title x --body-file body.md'],
+  [PS, 'gci body.md; gh pr create --title x --body-file body.md'],
+  [PS, 'Select-String x body.md; gh pr create --title x --body-file body.md'],
+  [PS, 'Write-Host body.md; gh pr create --title x --body-file body.md'],
+  [PS, '$f = "body.md"; gh pr create --title x --body-file body.md'],
+  [PS, 'Resolve-Path body.md; gh pr create --title x --body-file body.md'],
+  [PS, 'if ($x) { gh -R {owner} issue create --title t --body T }'],
+  [PS, '$r = git -c {a} push'],
+  [PS, 'git --git-dir=${relative(repo, gitDir)} push origin main'],
+];
+
+describe('rec-6163c rows, each refused or allowed on its own', () => {
+  beforeAll(() => {
+    writeFileSync(join(repo, 'sekret.md'), `token=${TOKEN}\n`);
+    writeFileSync(join(repo, 'body.md'), 'clean body\n');
+    writeFileSync(join(repo, 'clean.md'), 'clean\n');
+  });
+  it.each(REC_REFUSED)('refuses %s', (tool, command) => {
+    expect(denial(tool, command)).not.toBeNull();
+  });
+  it.each(REC_ALLOWED)('allows %s', (tool, command) => {
+    expect(denial(tool, command)).toBeNull();
+  });
+});
+
 describe('review commands, each refused or allowed on its own', () => {
   beforeAll(() => {
     writeFileSync(join(repo, 'sekret.md'), `token=${TOKEN}\n`);
