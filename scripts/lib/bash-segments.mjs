@@ -15,7 +15,7 @@
 //     redirects: [{ operator, fd, target }] in source order; operator is the text of the operator (>, >>, >|, <>, >&, &>, &>>, <, <<<...)
 //     operatorBefore: the operator that joins the segment to the one before it (null for the first segment)
 
-import { decodedWordValue, tokenizeBash, walkBashParts } from './shell-parse.mjs';
+import { decodedWordValue, tokenizeBash, walkBashParts, wordText } from './shell-parse.mjs';
 
 const SEPARATORS = new Set([';', '&&', '||', '|', '|&', '&']);
 const REFUSED_OPERATORS = {
@@ -28,6 +28,18 @@ const REFUSED_OPERATORS = {
 };
 const SUBSTITUTION_KINDS = new Set(['cmdsub', 'backtick', 'procsub']);
 const EXPANSION_KINDS = new Set(['param', 'arith', 'cmdsub', 'backtick', 'procsub', 'group']);
+// An unquoted brace list expands before the command runs, so the guard cannot read the words it gives. Only plain lists pass:
+// a comma list of non-empty alternatives without a dash, or a number or letter range (`{src,tests}`, `{1..3}`). An empty alternative
+// passes only after a non-empty prefix (`a{,.bak}`), never in a uniq command. Any other brace list makes the word refused.
+const BRACE_LIST = /\{([^{}]*)\}/g;
+const BRACE_RANGE = /^(\d+\.\.\d+|[A-Za-z]\.\.[A-Za-z])$/;
+function braceWordRefused(text, uniq) {
+  if (!/[{}]/.test(text) || !/,|\.\./.test(text)) return false;
+  if (uniq || text.startsWith('-') || /[\u0000"'\\$]/.test(text) || /[{}]/.test(text.replace(BRACE_LIST, ''))) return true;
+  return [...text.matchAll(BRACE_LIST)].some((m) => (m[1].includes(',')
+    ? m[1].split(',').some((alt) => (alt === '' ? m.index === 0 : alt.startsWith('-')))
+    : m[1].includes('..') && !BRACE_RANGE.test(m[1])));
+}
 const CONTROL_WORDS = new Set(['for', 'select', 'while', 'until', 'if', 'then', 'elif', 'else', 'fi', 'do', 'done', 'case', 'esac', 'function', '{', '}', '!', '[[', ']]', 'coproc']);
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*\+?=/;
 const HEREDOC_OPERATORS = new Set(['<<', '<<-']);
@@ -113,9 +125,11 @@ export function splitSimpleCommands(command, { heredocStdin = false, newlineSepa
     const values = [];
     const raws = [];
     const assignments = [];
+    const wordTexts = [];
     for (const w of seg.words) {
       const value = decodedWordValue(w, src);
       if (value === null) return refused(UNDECODED_ANSI_C);
+      wordTexts.push({ value, text: wordText(w) });
       if (words.length === 0 && ASSIGNMENT.test(value)) assignments.push(value);
       else {
         words.push(w);
@@ -127,10 +141,14 @@ export function splitSimpleCommands(command, { heredocStdin = false, newlineSepa
       if (CONTROL_WORDS.has(values[0])) return refused(`control construct ${values[0]}`);
       if (commandWordExpands(words[0])) return refused('expansion in the command word');
     }
+    // A brace list next to uniq can name its output file (`uniq a{,.bak}`), so the segment's uniq word makes every brace list refused.
+    const uniq = values.some((v) => /(^|\/)uniq$/.test(v));
+    const braced = wordTexts.find((w) => braceWordRefused(w.text, uniq))?.value ?? null;
     segments.push({
       words: values,
       rawWords: raws,
       assignments,
+      braced,
       redirects: seg.redirects,
       operatorBefore: seg.operatorBefore,
     });
