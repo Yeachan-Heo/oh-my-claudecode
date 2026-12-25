@@ -51,7 +51,7 @@ const ESCAPE_RE = (s) => String(s).replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
 const GENERAL_CREDENTIAL_PATTERN = '\\.credentials\\.json|\\/proc\\/[^\\s;|&]*\\/environ|\\.claude\\.json';
 const GENERAL_FILE_CREDENTIAL_PATTERN = '\\.credentials\\.json|\\/proc\\/[^\\s/]*(\\/task\\/[^\\s/]*)?\\/environ|\\.claude\\.json';
 // The path as a file tool resolves it: the real path of an existing file, else the normalised path.
-const realOf = (p) => { try { return realpathSync(p); } catch { return normalize(p); } };
+const realOf = (p) => { try { return canonicalPath(realpathSync(p)); } catch { return canonicalPath(normalize(p)); } };
 // A path reaches a protected entry when it is the entry, a parent of it, or (for an entry with `inside`) a path under it.
 const prefixOf = (p) => (p.endsWith('/') ? p : `${p}/`);
 const reaches = (path, entry) => entry.path === path || entry.path.startsWith(prefixOf(path)) || (entry.inside && path.startsWith(prefixOf(entry.path)));
@@ -80,12 +80,13 @@ function guardConfig(env = process.env) {
   const allowed = new Set(list(raw.allowedCommands, []));
   // Paths taken from the running session: the settings copies directory under the state directory and the copy of this session.
   const derived = [];
-  if (env.OMC_PROVIDER_STATE_DIR) derived.push(ESCAPE_RE(join(env.OMC_PROVIDER_STATE_DIR, 'worker-settings')));
-  if (env.OMC_PROVIDER_SETTINGS_FILE) derived.push(ESCAPE_RE(env.OMC_PROVIDER_SETTINGS_FILE));
+  // Both spellings of each path (native and slash form), so the rule matches the slash form fileReason compares with.
+  if (env.OMC_PROVIDER_STATE_DIR) derived.push(...formsOf(join(env.OMC_PROVIDER_STATE_DIR, 'worker-settings')).map((f) => ESCAPE_RE(f)));
+  if (env.OMC_PROVIDER_SETTINGS_FILE) derived.push(...formsOf(env.OMC_PROVIDER_SETTINGS_FILE).map((f) => ESCAPE_RE(f)));
   // The accounts directory (the state of the pool and the settings copies), as the absolute path and as written under the home directory.
   if (scope === 'credentials' && env.OMC_ACCOUNTS_STATE_DIR) {
     const dir = env.OMC_ACCOUNTS_STATE_DIR;
-    derived.push(ESCAPE_RE(dir));
+    derived.push(...formsOf(dir).map((f) => ESCAPE_RE(f)));
     const home = (env.HOME || homedir()).replace(/\/+$/, '');
     if (home && dir.startsWith(`${home}/`)) {
       const rest = dir.slice(home.length);
@@ -1717,7 +1718,7 @@ function linkedSettingsTargets(configDirs) {
   return configDirs.flatMap((dir) => {
     let names;
     try { names = readdirSync(dir); } catch (error) { if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return []; throw error; }
-    return names.filter(isSettingsName).filter((name) => lstatSync(join(dir, name)).isSymbolicLink()).map((name) => canonicalPath(join(dir, name)));
+    return names.filter(isSettingsName).filter((name) => lstatSync(join(dir, name)).isSymbolicLink()).map((name) => posix(canonicalPath(join(dir, name))));
   });
 }
 function writesSupervision(path, home = homedir()) {
