@@ -406,6 +406,14 @@ export function readPage(root: string, filename: string): WikiPage | null {
   }
 }
 
+/** True when a page file exists, even if its frontmatter does not parse (readPage returns null for that). */
+export function pageFileExists(root: string, filename: string): boolean {
+  const wikiDir = getWikiDir(root);
+  if (isSchemaFile(wikiDir, filename)) return false;
+  const filePath = safeWikiPath(wikiDir, filename);
+  return filePath !== null && existsSync(filePath);
+}
+
 /** List all wiki page filenames (excluding index.md and log.md). */
 export function listPages(root: string): string[] {
   const wikiDir = getWikiDir(root);
