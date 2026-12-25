@@ -5,6 +5,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   readlinkSync,
   rmSync,
@@ -146,6 +147,37 @@ describe('install() bundled skill destination collisions', () => {
     expect(result.success).toBe(true);
     expect(result.installedSkills).toContain(`${COLLIDING_SKILL}/SKILL.md`);
     expect(readFileSync(join(targetDir, 'SKILL.md'), 'utf8')).toBe(bundledContent);
+    expect(readFileSync(join(targetDir, '.omc-managed'), 'utf8')).toBe('omc-managed\n');
+  });
+
+  it('backs up a user-owned skill directory before replacing it with the bundled copy', async () => {
+    const targetDir = skillTarget(COLLIDING_SKILL);
+    const userContent = 'user-owned skill, not the bundled copy\n';
+    mkdirSync(targetDir, { recursive: true });
+    writeFileSync(join(targetDir, 'SKILL.md'), userContent);
+
+    const { result, logs } = await installBundledSkills();
+
+    const backupRoot = join(configDir, '.omc-backups', 'skills');
+    const backups = readdirSync(backupRoot).filter(name => name.startsWith(`${COLLIDING_SKILL}-`));
+    expect(result.success).toBe(true);
+    expect(backups).toHaveLength(1);
+    expect(readFileSync(join(backupRoot, backups[0], 'SKILL.md'), 'utf8')).toBe(userContent);
+    expect(readdirSync(join(configDir, 'skills')).some(name => name.includes('.bak-'))).toBe(false);
+    expect(logs.split('\n').some(line => line.includes(backups[0]))).toBe(true);
+    expect(readFileSync(join(targetDir, '.omc-managed'), 'utf8')).toBe('omc-managed\n');
+  });
+
+  it('adds only the marker when the skill directory already matches the bundled copy', async () => {
+    await installBundledSkills();
+    const targetDir = skillTarget(COLLIDING_SKILL);
+    rmSync(join(targetDir, '.omc-managed'));
+
+    const { result, logs } = await installBundledSkills();
+
+    expect(result.success).toBe(true);
+    expect(readdirSync(join(configDir, 'skills')).some(name => name.includes('.bak-'))).toBe(false);
+    expect(logs.split('\n').some(line => line.includes('Backed up'))).toBe(false);
     expect(readFileSync(join(targetDir, '.omc-managed'), 'utf8')).toBe('omc-managed\n');
   });
 
