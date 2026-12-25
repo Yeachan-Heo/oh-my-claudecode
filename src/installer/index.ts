@@ -409,6 +409,28 @@ function isShippedStandaloneHookPayload(targetPath: string, filename: string, lo
 }
 
 /**
+ * Command names that OMC installed in earlier releases (hook files and the CLI). A path segment must equal one of these
+ * exactly; a fragment such as "omc" inside my-omc-guard.mjs does not match.
+ */
+const OMC_LEGACY_COMMAND_NAMES = new Set([
+  'omc',
+  'omc-tool',
+  'omc-hook.mjs',
+  'omc-hook.sh',
+  'omc-detector.sh',
+  'omc-pre-tool-use.mjs',
+]);
+
+/** The final segment of each path-like token of a lowercase command, e.g. `omc` for `/usr/local/bin/omc`. */
+function commandPathSegments(lowerCommand: string): string[] {
+  return lowerCommand
+    .split(/\s+/)
+    .map(token => token.replace(/["']/g, ''))
+    .filter(token => token.includes('/') || token.includes('\\'))
+    .map(token => token.split(/[\\/]/).pop() ?? '');
+}
+
+/**
  * Detect whether a hook command belongs to oh-my-claudecode.
  *
  * Recognition strategy (any match is sufficient):
@@ -429,6 +451,9 @@ export function isOmcHook(command: string): boolean {
   const containsHooksDir = isClaudeHooksDirCommand(lowerCommand);
   const hookFilenameMatch = lowerCommand.match(/([a-z0-9-]+\.mjs)(?:$|["'\s])/);
   if (containsHooksDir && hookFilenameMatch && OMC_HOOK_FILENAMES.has(hookFilenameMatch[1])) {
+    return true;
+  }
+  if (commandPathSegments(lowerCommand).some(segment => OMC_LEGACY_COMMAND_NAMES.has(segment))) {
     return true;
   }
   return isShippedOmcHookPayloadCommand(command);
