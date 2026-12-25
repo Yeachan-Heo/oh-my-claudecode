@@ -29,7 +29,7 @@ describe('getRuntimeDir fallback', () => {
     rmSync(base, { recursive: true, force: true, maxRetries: 5 });
   });
 
-  it('[D01729] the fallback runtime dir is not a pre-existing world-writable directory', () => {
+  it.skipIf(process.platform === 'win32')('the fallback runtime dir is not a pre-existing world-writable directory', () => {
     // A directory another local user could have planted: the same per-user path, mode 0777.
     const planted = join(base, `omc-${String(process.getuid?.())}`, 'runtime');
     mkdirSync(planted, { recursive: true });
@@ -41,7 +41,7 @@ describe('getRuntimeDir fallback', () => {
     expect(mode & 0o022, `runtime dir ${dir} is group/world writable (mode ${mode.toString(8)})`).toBe(0);
   });
 
-  it('refuses a symbolic link planted at the per-user path and leaves its target mode unchanged', () => {
+  it.skipIf(process.platform === 'win32')('refuses a symbolic link planted at the per-user path and leaves its target mode unchanged', () => {
     const target = join(base, 'victim');
     mkdirSync(target);
     chmodSync(target, 0o755);
