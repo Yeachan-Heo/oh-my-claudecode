@@ -11,6 +11,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import { atomicWriteFileSync } from "../../lib/atomic-write.js";
+import { projectOmcRoot } from "../../lib/worktree-paths.js";
 import {
   buildContainerRemoveArgv,
   buildContainerRunArgv,
@@ -59,7 +60,7 @@ export function assertGraphTargetsEnabled(env: NodeJS.ProcessEnv): void {
 
 /** Registry location for the project in `cwd`. */
 export function graphTargetRegistryPath(cwd: string): string {
-  return join(cwd, ".omc", "graph-targets.json");
+  return join(projectOmcRoot(cwd), "graph-targets.json");
 }
 
 /** Validates one registry entry and returns it in its canonical shape. */

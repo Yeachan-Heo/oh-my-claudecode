@@ -145,6 +145,7 @@ import {
 import type { NotificationConfig, ReplyConfig, ReplyRoute, XReplyConfig } from "./types.js";
 import type { DiscordVoiceSession } from "../meetings/discord-voice.js";
 import { getReplyConfig, parseMentionAllowedMentions } from "./config.js";
+import { projectOmcRoot } from "../lib/worktree-paths.js";
 import { loadSecretsHelper } from "./secrets-helper.js";
 import { defaultChannelHttp } from "./channel-transports.js";
 import { runChannelAction } from "./channel-actions.js";
@@ -2570,7 +2571,7 @@ export async function discordMessageText(
   }
   const files = discordInboundFiles(message.attachments ?? []);
   const parts = await renderInboundParts(files, {
-    inboxDir: join(mapping.projectPath, ".omc", "inbox", message.id),
+    inboxDir: join(projectOmcRoot(mapping.projectPath), "inbox", message.id),
     maxBytes: mediaLimitBytes(config.mediaMaxMb),
     transcribe: transcribeChannelAudio,
   });
@@ -2593,7 +2594,7 @@ export async function slackMessageText(
   }
   const files = slackInboundFiles(event.files ?? [], botToken);
   const parts = await renderInboundParts(files, {
-    inboxDir: join(mapping.projectPath, ".omc", "inbox", event.ts),
+    inboxDir: join(projectOmcRoot(mapping.projectPath), "inbox", event.ts),
     maxBytes: mediaLimitBytes(config.mediaMaxMb),
     transcribe: transcribeChannelAudio,
   });
@@ -2679,7 +2680,7 @@ async function handleTelegramMedia(
       log(`Telegram files of message ${messageId} dropped: the session has no project path`);
     } else {
       parts = await renderInboundParts(files, {
-        inboxDir: join(mapping.projectPath, ".omc", "inbox", String(messageId)),
+        inboxDir: join(projectOmcRoot(mapping.projectPath), "inbox", String(messageId)),
         maxBytes: mediaLimitBytes(config.mediaMaxMb),
         transcribe: transcribeChannelAudio,
       });
