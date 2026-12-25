@@ -31,7 +31,7 @@ const RUNNERS = new Set([...SHELLS, ...INTERPRETERS, 'eval', 'source', '.']);
 const SHELL_LIKE = new Set([...SHELLS, 'eval', 'source', '.']);
 // A download program named anywhere in the command text: after a separator, a quote, a bracket or a substitution.
 // The one pipe that passes: the whole call is cat <plain path> | <interpreter>. The file is read by the interpreter, not run.
-const CAT_TO_INTERPRETER = /^\s*cat\s+[A-Za-z0-9._\/][A-Za-z0-9._\/-]*\s*\|\s*(?:python3?|perl|ruby|node)\s*$/;
+const CAT_TO_INTERPRETER = /^[ \t]*cat[ \t]+[A-Za-z0-9._\/][A-Za-z0-9._\/-]*[ \t]*\|[ \t]*(?:python3?|perl|ruby|node)[ \t\r\n]*$/;
 const MAX_NESTED = 4;
 // A secret flag or assignment and its value. A quoted value is taken whole (a password with spaces, an unclosed quote to the end of the
 // text); an unquoted value ends at a space or a shell operator, so `cat /etc/passwd | sh` keeps its pipe.
