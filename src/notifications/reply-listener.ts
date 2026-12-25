@@ -2147,11 +2147,7 @@ async function acknowledgeTelegramInjection(
   messageId: number,
   text: string,
 ): Promise<void> {
-  await replyToTelegramMessage(config, {
-    chat_id: config.telegramChatId,
-    text: replyConfirmationText(text),
-    reply_to_message_id: messageId,
-  });
+  await sendTelegramReply(config, messageId, replyConfirmationText(text));
 }
 
 /** Plain reply to one Discord message in one channel (non-critical). */
