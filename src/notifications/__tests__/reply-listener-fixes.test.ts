@@ -52,8 +52,6 @@ vi.mock("child_process", async (importOriginal) => {
 
 import { getProcessStartIdentity } from "../../platform/index.js";
 import { chatDirName } from "../chat-state.js";
-import { parseReplyRoutes, type InboundMessage } from "../inbound-router.js";
-import { registerPlatform } from "../platforms/registry.js";
 import {
   buildReplyInjectionSteps,
   createMinimalDaemonEnv,
