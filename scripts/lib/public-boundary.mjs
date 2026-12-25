@@ -488,8 +488,8 @@ function powerShellCommands(command) {
   const braces = [];
   const blockKeywords = new Set(['try', 'catch', 'finally', 'else', 'elseif', 'do', 'until', 'while', 'for', 'foreach', 'if', 'switch', 'function', 'filter', 'trap', 'process', 'begin', 'end', 'default', '%', '.', 'foreach-object', 'where-object']);
   // A `{` that touches a word opens a script block after a block keyword (`try{`, `default{`, `%{`, `ForEach-Object{`), after `catch [Type]` or
-  // `trap [Type]`, after `function f()`, or after a quoted literal (`'a'{`).
-  const opensBlockAfter = (text, literal) => literal || blockKeywords.has(text.toLowerCase()) || (words.length === 1 && /^(catch|trap)$/i.test(words[0]) && text.endsWith(']')) || (words.length === 1 && /^(function|filter)$/i.test(words[0]) && text.endsWith(')'));
+  // `trap [Type]`, after `function f` (with or without a `(...)` list after the name), or after a quoted literal (`'a'{`).
+  const opensBlockAfter = (text, literal) => literal || blockKeywords.has(text.toLowerCase()) || (words.length === 1 && /^(catch|trap)$/i.test(words[0]) && text.endsWith(']')) || (words.length === 1 && /^(function|filter)$/i.test(words[0]));
   const add = (text, expandable, at = 0) => {
     if (expandable && expandAt < 0) expandAt = (word ?? '').length + at;
     word = (word ?? '') + text;
