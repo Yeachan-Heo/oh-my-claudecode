@@ -36,21 +36,11 @@ omc channel launch --sources inbox,email
 - Acknowledge every event that has an `event_id` in its meta with `channel_ack` once it is handled.
 - Attachments are saved under `.omc/email/<id>/`. Never run them.
 - One session polls a mailbox at a time, in any project: the lease, cursor and unacknowledged events are kept per mailbox address in the global OMC state directory. A second session does not start the source while the lease is held; the next one to take the lease inherits them.
-- Mail that arrives while no session runs waits on the mailbox for the next session that starts the source. The first start (no cursor and no project state file) sends only mail sent in the last 60 minutes; older mail is not sent. With the mail trigger, the window is its `maxAgeMinutes`. Each poll pages down to the cursor, so no new mail is skipped. An entry himalaya cannot list (exit 3 with `errors`) is logged by id and code, without its content; the rest of the mailbox goes on.
+- Mail that arrives while no session runs waits on the mailbox for the next session that starts the source. First start: `references/first-start.md`. Each poll pages down to the cursor, so no new mail is skipped. An entry himalaya cannot list (exit 3 with `errors`) is logged by id and code, without its content; the rest of the mailbox goes on.
 
 ## Trigger
 
-With `OMC_MAIL_TRIGGER=1` the mail trigger takes the mailbox from the `email` source: every listed mail is admitted, then it either starts one `claude -p` run (`delivery` `isolated`) or goes to the session (`inject`). It runs only when `<claude config dir>/.omc/mail/trigger.json` exists. Fields:
-
-- `allowedSenders`: addresses or `@domains`. An empty list disables the account.
-- `min`: `verified` (default), `asserted` or `unverified`. `verified` needs the optional `mailauth` package, which is checked at start.
-- `maxAgeMinutes`: a whole number, at least 1. Older mail goes to the normal path.
-- `tokens` (optional): an address token and the one sender it admits.
-- `delivery`: `isolated` (default) or `inject`. `inject` needs `email:<sender>` in `OMC_CHANNEL_ALLOWED_SENDERS`.
-- `deliver`: `true` sends the reply of an isolated run to the owner's Telegram or Discord bot. An off-record session sends nothing.
-- `ingress` (optional): `port` and a `token` of at least 16 characters for the local `POST /hook/mail` receiver.
-
-A mail refused on sender, level or age goes to the normal path, which has its own gates. A refused mail is not recorded as handled. A mail whose run fails is tried up to 3 times, 30 s apart, then logged. A temporary DNS error in a DMARC or DKIM check is retried, not refused. `dmarc=pass` in the pinned `Authentication-Results` header counts only when its `header.from` names the domain of the From address.
+Mail trigger (`OMC_MAIL_TRIGGER=1`): `references/trigger.md`.
 
 ## Check
 
