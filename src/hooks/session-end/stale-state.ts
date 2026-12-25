@@ -3,22 +3,26 @@
  *
  * A .json state file is removed only when all of these hold:
  * - it is older than its threshold: STATE_MAX_AGE_MS, or ORPHAN_AGE_MS for a `*-session-<id>.json` file;
- * - it is not work-context.json or plan-attest.json (a user preference and the attestation registry);
+ * - it is not work-context.json or plan-attest.json;
  * - it is not active: its `active` field is not true, and a skill-active-state.json has no live skill slot;
- * - its owner is gone:
- *   - a file that names a session (in its name, or in `session_id`) is removed only when that session is gone;
- *   - a mode state file that names no session is removed only when its `active` field is exactly false.
+ * - its owner is gone. A file names its session in its file name (`*-session-<id>.json`) or in `session_id`.
+ *   Such a file is removed only when that session is gone. A file that names no session is removed only when
+ *   it is a mode state file and its `active` field is exactly false. A file whose session id is unsafe is kept.
+ *
+ * A session is gone when either:
+ * - its session-started.json marker is missing and `.omc/sessions/<id>.json` exists (SessionEnd writes that
+ *   record, and so does the start reconciliation of abandoned sessions), or
+ * - its marker is older than LIFE_WINDOW_MS and the transcript the marker names (`transcript_path`) is older too.
+ * A session is alive when its marker or its transcript changed within LIFE_WINDOW_MS. A session with no marker
+ * and no ended record is unknown, and its files stay. So is a session whose old marker names no transcript.
+ * The marker and the ended record are looked up in the state directory and, for a linked worktree, in the main
+ * repository's `.omc` directory.
  *
  * Checkpoint files (`checkpoints/checkpoint-*.json`) are removed after ORPHAN_AGE_MS only when the session they
- * name is gone. Wisdom exports and every other file in checkpoints/ are kept.
+ * name is gone. Wisdom exports and every other file in checkpoints/ are kept. A symlinked checkpoints directory
+ * is skipped.
  *
- * A session is alive when its session-started.json was written within LIFE_WINDOW_MS, or when the transcript that
- * the marker names (`transcript_path`) changed within LIFE_WINDOW_MS. A session with a marker that is older than
- * LIFE_WINDOW_MS and names no transcript is unknown. A session with no marker in the state directory or in the main
- * repository's state directory is unknown too. Unknown keeps the file.
- *
- * Everything else stays: non-JSON files (SQLite databases, lock files), unparseable files, foreign files,
- * symlinked directories, and files whose session cannot be determined.
+ * Everything else stays: non-JSON files (SQLite databases, lock files), unparseable files, and foreign files.
  */
 import { execFileSync } from 'child_process';
 import * as fs from 'fs';
@@ -82,18 +86,16 @@ function sessionLiveness(roots: readonly string[], sessionId: string, now: numbe
   const markerPath = roots
     .map((root) => path.join(root, 'sessions', sessionId, SESSION_STARTED_MARKER_FILE))
     .find((candidate) => fs.existsSync(candidate));
-  if (markerPath === undefined) return 'unknown';
+  if (markerPath === undefined) {
+    // SessionEnd removes the marker and writes .omc/sessions/<id>.json. The start reconciliation of abandoned
+    // sessions writes the same record. Without a record the session is unknown.
+    const ended = roots.some((root) => fs.existsSync(path.join(path.dirname(root), 'sessions', `${sessionId}.json`)));
+    return ended ? 'gone' : 'unknown';
+  }
   if (changedWithin(markerPath, now)) return 'alive';
   const transcript = readJsonObject(markerPath)?.transcript_path;
   if (typeof transcript !== 'string' || transcript.length === 0) return 'unknown';
   return changedWithin(transcript, now) ? 'alive' : 'gone';
-}
-
-/** The session a state file names: the id in its name, else its session_id field, if that is a safe id. */
-function sessionOf(file: string, body: Record<string, any>): string | undefined {
-  const named = SESSION_NAME_PATTERN.exec(file)?.[1];
-  const id = named ?? (typeof body.session_id === 'string' ? body.session_id : undefined);
-  return id !== undefined && SAFE_SESSION_ID_PATTERN.test(id) ? id : undefined;
 }
 
 /** The v2 skill ledger has no top-level `active`: a workflow slot without `completed_at` is live, and so is an active support skill. */
@@ -129,10 +131,11 @@ export function sweepStaleSessionState(stateDir: string, modeStateFiles: Readonl
       if (body === undefined) continue;
       if (body.active === true || (file === 'skill-active-state.json' && hasLiveSkillSlot(body))) continue;
 
-      const sessionId = sessionOf(file, body);
-      const gone = sessionId === undefined
+      const named = SESSION_NAME_PATTERN.exec(file)?.[1] ?? (typeof body.session_id === 'string' ? body.session_id : undefined);
+      if (named !== undefined && !SAFE_SESSION_ID_PATTERN.test(named)) continue;
+      const gone = named === undefined
         ? modeStateFiles.has(file) && body.active === false
-        : sessionLiveness(roots, sessionId, now) === 'gone';
+        : sessionLiveness(roots, named, now) === 'gone';
       if (!gone) continue;
 
       fs.unlinkSync(filePath);

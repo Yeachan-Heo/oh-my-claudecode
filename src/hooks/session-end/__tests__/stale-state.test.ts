@@ -26,6 +26,12 @@ describe('sweepStaleSessionState', () => {
     put(path.join('sessions', sessionId, 'session-started.json'), { session_id: sessionId, ...body }, ageMs);
   };
 
+  // A dead session: its marker and its transcript are both older than a day.
+  const deadSession = (sessionId: string): void => {
+    fs.utimesSync(transcriptPath, (NOW - 3 * DAY_MS) / 1000, (NOW - 3 * DAY_MS) / 1000);
+    marker(sessionId, { transcript_path: transcriptPath }, 3 * DAY_MS);
+  };
+
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omc-stale-state-'));
     stateDir = path.join(tmpDir, '.omc', 'state');
@@ -72,6 +78,7 @@ describe('sweepStaleSessionState', () => {
   });
 
   it('keeps a session-suffixed file younger than its orphan threshold', () => {
+    deadSession('dead2');
     const file = put('autopilot-session-dead2.json', { active: false }, 2 * 60 * 60 * 1000);
 
     expect(sweepStaleSessionState(stateDir, MODE_FILES, NOW)).toBe(0);
@@ -79,6 +86,7 @@ describe('sweepStaleSessionState', () => {
   });
 
   it('keeps an active file of a dead session', () => {
+    deadSession('dead3');
     const file = put('ralph-state.json', { active: true, session_id: 'dead3' }, 10 * DAY_MS);
 
     expect(sweepStaleSessionState(stateDir, MODE_FILES, NOW)).toBe(0);
@@ -86,6 +94,7 @@ describe('sweepStaleSessionState', () => {
   });
 
   it('keeps a skill ledger that still has a live workflow slot', () => {
+    deadSession('dead4');
     const file = put(
       'skill-active-state.json',
       { session_id: 'dead4', active_skills: { ralph: { completed_at: null } } },
@@ -125,6 +134,7 @@ describe('sweepStaleSessionState', () => {
   });
 
   it('keeps work-context.json and plan-attest.json even when old and of a dead session', () => {
+    deadSession('dead5');
     const work = put('work-context.json', { session_id: 'dead5' }, 10 * DAY_MS);
     const attest = put('plan-attest.json', { session_id: 'dead5' }, 10 * DAY_MS);
 
@@ -134,6 +144,7 @@ describe('sweepStaleSessionState', () => {
   });
 
   it('never removes non-JSON files, and keeps unparseable JSON', () => {
+    deadSession('dead6');
     const db = put('state.db', 'sqlite', 10 * DAY_MS);
     const lock = put('.state-mutation-locks.db', 'lock', 10 * DAY_MS);
     const broken = put('wiki-state-session-dead6.json', '{not json', 10 * DAY_MS);
@@ -144,8 +155,34 @@ describe('sweepStaleSessionState', () => {
     expect(fs.existsSync(broken)).toBe(true);
   });
 
-  it('keeps a file whose session_id is not a safe id', () => {
-    const file = put('hostile.json', { session_id: '../../etc' }, 10 * DAY_MS);
+  it('keeps a mode file whose session_id is not a safe id', () => {
+    const file = put('ralph-state.json', { active: false, session_id: '../../etc' }, 10 * DAY_MS);
+
+    expect(sweepStaleSessionState(stateDir, MODE_FILES, NOW)).toBe(0);
+    expect(fs.existsSync(file)).toBe(true);
+  });
+
+  it('removes an old file of a session that ended: no marker, but its ended record exists', () => {
+    fs.mkdirSync(path.join(tmpDir, '.omc', 'sessions'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, '.omc', 'sessions', 'ended1.json'), '{}');
+    const file = put('autopilot-session-ended1.json', { active: false }, 3 * DAY_MS);
+
+    expect(sweepStaleSessionState(stateDir, MODE_FILES, NOW)).toBe(1);
+    expect(fs.existsSync(file)).toBe(false);
+  });
+
+  it('keeps a file of a session that ended and was resumed under the same id (fresh marker)', () => {
+    fs.mkdirSync(path.join(tmpDir, '.omc', 'sessions'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, '.omc', 'sessions', 'resumed1.json'), '{}');
+    marker('resumed1', {}, 60 * 1000);
+    const file = put('autopilot-session-resumed1.json', { active: false }, 3 * DAY_MS);
+
+    expect(sweepStaleSessionState(stateDir, MODE_FILES, NOW)).toBe(0);
+    expect(fs.existsSync(file)).toBe(true);
+  });
+
+  it('keeps a file of a session with no marker and no ended record (unknown)', () => {
+    const file = put('autopilot-session-unknown1.json', { active: false }, 10 * DAY_MS);
 
     expect(sweepStaleSessionState(stateDir, MODE_FILES, NOW)).toBe(0);
     expect(fs.existsSync(file)).toBe(true);

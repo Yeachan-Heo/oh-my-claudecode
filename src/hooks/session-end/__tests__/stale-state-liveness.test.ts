@@ -55,7 +55,8 @@ describe('sweepStaleCheckpoints', () => {
   it('removes an old checkpoint of a gone session and keeps the checkpoint of a live one', () => {
     const stateDir = path.join(tmpDir(), '.omc', 'state');
     marker(stateDir, 'live1', 0);
-    marker(stateDir, 'dead1', 3 * DAY);
+    fs.mkdirSync(path.join(path.dirname(stateDir), 'sessions'), { recursive: true });
+    fs.writeFileSync(path.join(path.dirname(stateDir), 'sessions', 'dead1.json'), '{}');
     write(path.join(stateDir, 'checkpoints', 'checkpoint-dead.json'), { session_id: 'dead1' }, 2 * DAY);
     write(path.join(stateDir, 'checkpoints', 'checkpoint-live.json'), { session_id: 'live1' }, 2 * DAY);
 
