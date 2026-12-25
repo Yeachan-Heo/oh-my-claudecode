@@ -408,32 +408,6 @@ function isShippedStandaloneHookPayload(targetPath: string, filename: string, lo
   return targetHash !== null && shippedHash !== null && targetHash === shippedHash;
 }
 
-/** The plugin hooks that carry the secrets group (hooks/hooks.json), by event. */
-const SECRETS_HOOK_SCRIPTS: Record<string, string> = {
-  PreToolUse: 'pre-tool-enforcer.mjs',
-  PostToolUse: 'post-tool-verifier.mjs',
-  PostToolUseFailure: 'post-tool-use-failure.mjs',
-};
-
-const SECRETS_HOOK_COMMAND = /[\\/]scripts[\\/](?:pre-tool-enforcer|post-tool-verifier|post-tool-use-failure)\.mjs["'\s]*$/i;
-
-/**
- * Adds the secrets hooks to the desired settings hooks. They run the scripts of the installed package, the files the plugin
- * runs too. The scripts check the secrets group themselves, so the condition is the same as in the plugin: the entries are always
- * written and the group decides at run time.
- */
-function withSecretsHookGroups(desired: Record<string, HookGroup[]>): Record<string, HookGroup[]> {
-  const result: Record<string, HookGroup[]> = { ...desired };
-  for (const [eventType, script] of Object.entries(SECRETS_HOOK_SCRIPTS)) {
-    const scriptPath = join(getPackageDir(), 'scripts', script).replace(/\\/g, '/');
-    result[eventType] = [
-      ...(result[eventType] ?? []),
-      { hooks: [{ type: 'command', command: `node "${scriptPath}"` }] },
-    ];
-  }
-  return result;
-}
-
 /**
  * Detect whether a hook command belongs to oh-my-claudecode.
  *
@@ -447,7 +421,6 @@ function withSecretsHookGroups(desired: Record<string, HookGroup[]>): Record<str
  */
 export function isOmcHook(command: string): boolean {
   const lowerCommand = command.toLowerCase();
-  if (SECRETS_HOOK_COMMAND.test(lowerCommand)) return true;
   // Match "omc" as a path segment or word boundary
   // Matches: /omc/, /omc-, omc/, -omc, _omc, omc_
   const omcPattern = /(?:^|[\/\\_-])omc(?:$|[\/\\_-])/;
@@ -836,7 +809,7 @@ function configureInstallerSettings(
     }
 
     if (shouldConfigureSettingsHooks) {
-      const desiredHooks = withSecretsHookGroups(HOOKS_SETTINGS_CONFIG_NODE.hooks as Record<string, HookGroup[]>);
+      const desiredHooks = HOOKS_SETTINGS_CONFIG_NODE.hooks as Record<string, HookGroup[]>;
 
       for (const [eventType, newOmcGroups] of Object.entries(desiredHooks)) {
         const currentGroups = (existingHooks[eventType] as HookGroup[] | undefined) ?? [];
