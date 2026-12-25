@@ -139,7 +139,7 @@ function windowsInvocation(provider, binary, args) {
     return commandInvocation(file, args);
   } catch (error) {
     // The message names the characters only: the prompt itself is never printed.
-    throw new Error(`[ask-${provider}] ${error.message}. ${provider} starts through cmd.exe on Windows, so its prompt cannot hold these characters (see omc ask in the README).`);
+    throw new Error(`[ask-${provider}] ${error.message}. ${provider} starts through cmd.exe on Windows, so its prompt cannot hold these characters (see the omc ask section of docs/REFERENCE.md).`);
   }
 }
 
