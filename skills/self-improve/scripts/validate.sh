@@ -211,15 +211,13 @@ check_sealed_files() {
     # NUL-separated so names with spaces or newlines survive. Four sources: committed changes, staged
     # changes, working-tree changes and untracked files. --no-renames lists both sides of a rename.
     # Paths are relative to the top-level, so the result does not depend on the current subdirectory.
-    # Duplicates are dropped with a scan: sort -z is not available on macOS.
-    local paths=() path found i
+    # Duplicates are removed by sort -u over a newline-separated stream: the NUL record separator becomes \n
+    # and a newline inside a name becomes byte 1 (\001), so it cannot split a record. Both are mapped back after
+    # sorting. sort -z is not available on macOS, hence this pipeline instead of a bash scan.
+    local paths=() path i
     while IFS= read -r -d '' path; do
-        found=0
-        for ((i = 0; i < ${#paths[@]}; i++)); do
-            if [[ "${paths[$i]}" == "${path}" ]]; then found=1; break; fi
-        done
-        if [[ ${found} -eq 0 ]]; then paths+=("${path}"); fi
-    done < <({ git -C "${top}" diff --no-renames --name-only -z "${base_commit}" HEAD 2>/dev/null || true; git -C "${top}" diff --no-renames --name-only -z --cached "${base_commit}" 2>/dev/null || true; git -C "${top}" diff --no-renames --name-only -z "${base_commit}" 2>/dev/null || true; git -C "${top}" ls-files --others --exclude-standard -z 2>/dev/null || true; })
+        paths+=("${path}")
+    done < <({ git -C "${top}" diff --no-renames --name-only -z "${base_commit}" HEAD 2>/dev/null || true; git -C "${top}" diff --no-renames --name-only -z --cached "${base_commit}" 2>/dev/null || true; git -C "${top}" diff --no-renames --name-only -z "${base_commit}" 2>/dev/null || true; git -C "${top}" ls-files --others --exclude-standard -z 2>/dev/null || true; } | LC_ALL=C tr '\n\0' '\001\n' | LC_ALL=C sort -u | LC_ALL=C tr '\n\001' '\0\n')
 
     local changed=${#paths[@]} violations="" modified hit n
     for ((n = 0; n < ${#paths[@]}; n++)); do
