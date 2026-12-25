@@ -875,6 +875,32 @@ describe('buildTmuxClaudeCommand — pane process identity (issue #4005)', () =>
     }
   });
 
+  it('does not unset NoDefaultCurrentDirectoryInExePath on Windows when the session env has it and the process does not', () => {
+    const originalPlatform = process.platform;
+    const originalEnv = { ...process.env };
+    const originalNativeWindowsImplementation = vi.mocked(isNativeWindowsShell).getMockImplementation();
+    try {
+      for (const name of Object.keys(process.env)) delete process.env[name];
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+      vi.mocked(isNativeWindowsShell).mockReturnValue(true);
+      vi.mocked(tmuxExec).mockImplementation((args: string[]) => (
+        args.join(' ') === 'show-environment -g' ? 'NoDefaultCurrentDirectoryInExePath=1\n' : ''
+      ));
+
+      const command = buildTmuxClaudeCommand([]);
+
+      expect(command).toContain('set "NoDefaultCurrentDirectoryInExePath=1" &&');
+      expect(command).not.toContain('set "NoDefaultCurrentDirectoryInExePath=" & ');
+    } finally {
+      vi.mocked(tmuxExec).mockReset();
+      for (const name of Object.keys(process.env)) delete process.env[name];
+      Object.assign(process.env, originalEnv);
+      Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
+      if (originalNativeWindowsImplementation) vi.mocked(isNativeWindowsShell).mockImplementation(originalNativeWindowsImplementation);
+      else vi.mocked(isNativeWindowsShell).mockReturnValue(false);
+    }
+  });
+
   it('sets NoDefaultCurrentDirectoryInExePath=1 in the Windows launch command before where claude check', () => {
     const originalPlatform = process.platform;
     const originalEnv = { ...process.env };

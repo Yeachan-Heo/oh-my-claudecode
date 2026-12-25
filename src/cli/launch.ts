@@ -705,14 +705,28 @@ function danglingLinkTarget(path: string): string | null {
 
 // A top-level link in the old runtime dir is recreated in the base dir when the base has no entry there. The link keeps
 // its target, resolved from the old dir so a relative link still points at the same place. A base entry is never replaced.
+// A link whose target is the base entry itself, or that points at nothing, is not recreated: a link to basePath would
+// point at itself, and a dangling link has nothing for the session to keep.
 function recreateTopLink(sourcePath: string, basePath: string, unmovedLinks: string[]): void {
   if (lstatOrNull(basePath)) return;
   const linkTarget = resolve(dirname(sourcePath), readlinkSync(sourcePath));
+  if (linkTarget === basePath) return;
+  const targetStat = linkTargetStat(sourcePath);
+  if (!targetStat) return;
   try {
-    const isDirectory = statSync(sourcePath, { throwIfNoEntry: false })?.isDirectory() ?? false;
-    symlinkSync(linkTarget, basePath, isDirectory ? 'dir' : 'file');
+    symlinkSync(linkTarget, basePath, targetStat.isDirectory() ? 'dir' : 'file');
   } catch (error) {
     if (!isEnoent(error)) unmovedLinks.push(sourcePath);
+  }
+}
+
+// A symlink loop has no target, so it is reported like a missing one.
+function linkTargetStat(path: string): Stats | undefined {
+  try {
+    return statSync(path, { throwIfNoEntry: false });
+  } catch (error) {
+    if ((error as { code?: unknown }).code === 'ELOOP') return undefined;
+    throw error;
   }
 }
 

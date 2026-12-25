@@ -126,6 +126,46 @@ describe('omc launch keeps the session state written into the runtime config dir
     expect(readFileSync(join(elsewhere, 'p', 't.jsonl'), 'utf-8')).toBe('kept\n');
   });
 
+  it('an older runtime file-history dir with files is refused when the base file-history is a regular file, and nothing is deleted', () => {
+    const profileDir = makeProfileDir({});
+    const runtimeDir = prepareOmcLaunchConfigDir(profileDir);
+    rmSync(join(runtimeDir, 'file-history'), { force: true });
+    mkdirSync(join(runtimeDir, 'file-history'), { recursive: true });
+    writeFileSync(join(runtimeDir, 'file-history', 'snap.json'), 'kept\n');
+    rmSync(join(profileDir, 'file-history'), { recursive: true, force: true });
+    writeFileSync(join(profileDir, 'file-history'), 'base\n');
+
+    expect(() => prepareOmcLaunchConfigDir(profileDir)).toThrow('is not a directory');
+    expect(readFileSync(join(runtimeDir, 'file-history', 'snap.json'), 'utf-8')).toBe('kept\n');
+    expect(readFileSync(join(profileDir, 'file-history'), 'utf-8')).toBe('base\n');
+  });
+
+  it.skipIf(process.platform === 'win32')('a top-level runtime link to an existing dir outside the base is recreated in the base when the base has no entry', () => {
+    const profileDir = makeProfileDir({});
+    const runtimeDir = prepareOmcLaunchConfigDir(profileDir);
+    const elsewhere = join(tempRoot, 'elsewhere-file-history');
+    mkdirSync(elsewhere, { recursive: true });
+    rmSync(join(profileDir, 'file-history'), { recursive: true, force: true });
+    rmSync(join(runtimeDir, 'file-history'), { force: true });
+    symlinkSync(elsewhere, join(runtimeDir, 'file-history'), 'dir');
+
+    prepareOmcLaunchConfigDir(profileDir);
+
+    expect(lstatSync(join(profileDir, 'file-history')).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(join(profileDir, 'file-history'))).toBe(elsewhere);
+  });
+
+  it.skipIf(process.platform === 'win32')('a top-level runtime link to a base entry that does not exist creates no self link and the launch starts', () => {
+    const profileDir = makeProfileDir({});
+    const runtimeDir = prepareOmcLaunchConfigDir(profileDir);
+    rmSync(join(profileDir, 'file-history'), { recursive: true, force: true });
+    rmSync(join(runtimeDir, 'file-history'), { force: true });
+    symlinkSync(join(profileDir, 'file-history'), join(runtimeDir, 'file-history'), 'dir');
+
+    expect(() => prepareOmcLaunchConfigDir(profileDir)).not.toThrow();
+    expect(lstatSync(join(profileDir, 'file-history'), { throwIfNoEntry: false })?.isSymbolicLink() ?? false).toBe(false);
+  });
+
   it('an interrupted copy into the base leaves no truncated file under the entry name', async () => {
     const profileDir = makeProfileDir({});
     const runtimeDir = prepareOmcLaunchConfigDir(profileDir);
