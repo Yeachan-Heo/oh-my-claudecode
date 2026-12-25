@@ -6,8 +6,9 @@
 
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { homedir } from 'os';
-import { join } from 'path';
+import { dirname, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { getConfigPaths } from '../../config/loader.js';
 import type { SecurityConfig } from '../../lib/security-config.js';
 import { checkPolicy } from '../check.js';
 import type { PolicyEvidence } from '../evidence.js';
@@ -250,15 +251,19 @@ describe('policy file, OMC state sections', () => {
 describe('default OMC state, team roles and worker profiles', () => {
   let root = '';
   let savedSwitch: string | undefined;
+  let savedConfigHomes: Record<'XDG_CONFIG_HOME' | 'APPDATA', string | undefined>;
 
-  /** Replaces the project configuration of the temporary repository. */
+  /** Replaces the user configuration: under a guarded switch the runtime ignores the providers of the project file. */
   function writeConfig(config: object): void {
-    writeFileSync(join(root, '.claude', 'omc.jsonc'), JSON.stringify(config));
+    writeFileSync(getConfigPaths(root).user, JSON.stringify(config));
   }
 
   beforeEach(() => {
     root = mkdtempSync(join(homedir(), 'omc-state-profile-'));
-    mkdirSync(join(root, '.claude'), { recursive: true });
+    savedConfigHomes = { XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, APPDATA: process.env.APPDATA };
+    process.env.XDG_CONFIG_HOME = join(root, 'config-home');
+    process.env.APPDATA = join(root, 'config-home');
+    mkdirSync(dirname(getConfigPaths(root).user), { recursive: true });
     writeConfig({ team: { roleRouting: { critic: { provider: 'gemini' }, executor: { provider: 'codex' } } } });
     savedSwitch = process.env.OMC_TEAM_WORKER_PERMISSIONS;
     process.env.OMC_TEAM_WORKER_PERMISSIONS = 'guarded';
@@ -267,6 +272,10 @@ describe('default OMC state, team roles and worker profiles', () => {
   afterEach(() => {
     if (savedSwitch === undefined) delete process.env.OMC_TEAM_WORKER_PERMISSIONS;
     else process.env.OMC_TEAM_WORKER_PERMISSIONS = savedSwitch;
+    for (const [name, value] of Object.entries(savedConfigHomes)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
     rmSync(root, { recursive: true, force: true });
   });
 

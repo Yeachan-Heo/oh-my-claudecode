@@ -1860,6 +1860,8 @@ describe('media tools: off-record sessions', () => {
     const tool = kind === 'video' ? videoGenerateTool : musicGenerateTool;
     const logDir = join(root, 'jev');
     useConfig({ media: { models: { video: { fal: 'fal-ai/t' }, music: { fal: 'fal-ai/m' } } } });
+    // Outside git the jobs of every test share ~/.omc, so this test keeps its own state directory.
+    process.env.OMC_STATE_DIR = join(root, 'state');
     setOffRecord({ sessionId: OFF, offRecord: true }, { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: logDir });
     vi.stubEnv('OMC_OFF_RECORD', '1');
     vi.stubEnv('OMC_JEV_LOG_DIR', logDir);

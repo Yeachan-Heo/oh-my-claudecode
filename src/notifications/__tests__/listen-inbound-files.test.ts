@@ -159,6 +159,8 @@ function json(value: unknown): Response {
 /** One fake HTTP surface: the Discord channel answers with `messages`, the file URLs with their bytes, the rest with ok. */
 function serve(messages: unknown[], files: Record<string, FakeFile> = {}): void {
   fetchHandler = (url) => {
+    // Chat routes read the bot account first; without its id the routes are skipped.
+    if (url === "https://discord.com/api/v10/users/@me") return json({ id: "BOT1" });
     if (url.startsWith("https://discord.com/api/v10/channels/") && !url.includes("/reactions/")) return json(messages);
     const file = files[url];
     if (file) return new Response(file.body, { status: 200, headers: { "content-type": file.type } });
