@@ -378,6 +378,44 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
       expect(carried(r)).not.toContain(join(home, '.claude', 'mem.md'));
     }
   });
+  it('(WI-15j) a worktree whose .git is a file, under a superproject that is a worktree too (its .git is a file as well): the farthest .git file names the repository, so the superproject CLAUDE.md does not reach the config directory', () => {
+    const home = join(tmp.dir, `home${++counter}`);
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    writeFileSync(join(home, '.claude', 'mem.md'), 'MARKER-MEM-wi15j\n');
+    const wt = join(tmp.dir, `wt${++counter}`);
+    mkdirSync(join(wt, 'sub'), { recursive: true });
+    writeFileSync(join(wt, '.git'), 'gitdir: ../.git/worktrees/wt\n');
+    writeFileSync(join(wt, 'CLAUDE.md'), '- @~/.claude/mem.md\n');
+    writeFileSync(join(wt, 'sub', '.git'), 'gitdir: ../../.git/modules/sub\n');
+    writeFileSync(join(wt, 'sub', 'CLAUDE.md'), 'MARKER-SUB-wi15j\n');
+    const r = read(join(wt, 'sub'), { home });
+    expect(carried(r)).toContain(join(wt, 'sub', 'CLAUDE.md'));
+    expect(carried(r)).not.toContain(join(home, '.claude', 'mem.md'));
+  });
+  it('(WI-15k) a home directory kept as a dotfiles repository, with the config directory a link out of it: the home CLAUDE.md is machine rules and its import of the user config is carried', () => {
+    const home = join(tmp.dir, `home${++counter}`);
+    const cfg = join(tmp.dir, `cfg${counter}`);
+    mkdirSync(join(home, '.git'), { recursive: true });
+    mkdirSync(join(home, 'w', 'notes'), { recursive: true });
+    mkdirSync(cfg, { recursive: true });
+    writeFileSync(join(cfg, 'mem.md'), 'MARKER-CFG-MEM-wi15k\n');
+    symlinkSync(cfg, join(home, '.claude'));
+    writeFileSync(join(home, 'CLAUDE.md'), 'MARKER-HOMERULES-wi15k\n- @~/.claude/mem.md\n');
+    const r = read(join(home, 'w', 'notes'), { home });
+    expect(r.entries.map((e) => e.text).join('\n')).toContain('MARKER-HOMERULES-wi15k');
+    expect(r.entries.map((e) => e.text).join('\n')).toContain('MARKER-CFG-MEM-wi15k');
+  });
+  it('(WI-15l) a working directory that is the home directory without a .git, with the config directory a link out of it: its AGENTS.md import is carried', () => {
+    const home = join(tmp.dir, `home${++counter}`);
+    const cfg = join(tmp.dir, `cfg${counter}`);
+    mkdirSync(home, { recursive: true });
+    mkdirSync(cfg, { recursive: true });
+    writeFileSync(join(cfg, 'AGENTS.md'), 'MARKER-CFG-AGENTS-wi15l\n- @shared.md\n');
+    writeFileSync(join(cfg, 'shared.md'), 'MARKER-CFG-SHARED-wi15l\n');
+    symlinkSync(cfg, join(home, '.claude'));
+    const r = read(home, { home });
+    expect(r.entries.map((e) => e.text).join('\n')).toContain('MARKER-CFG-SHARED-wi15l');
+  });
   it('(WI-15i) a machine-rules file that imports a file of the repository gives that file the owner of the repository: its import of the config directory is refused', () => {
     const home = join(tmp.dir, `home${++counter}`);
     mkdirSync(join(home, '.claude'), { recursive: true });

@@ -715,22 +715,30 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, readRules
   // .git file (a submodule or a worktree) names a repository only when no repository lies above it; the nearest such
   // file is then the fallback. A directory that holds the config directory without lying in it (a home directory kept
   // as a dotfiles repository) is no repository here. Without one the task directory stands for it.
+  // The home directory is never a repository: a dotfiles repository kept there would make the user rules of the home
+  // directory files of the repository, and a link from the config directory out of the home directory would refuse them.
+  const homeReal = home ? (() => { try { return realpathSync(home); } catch { return resolve(home); } })() : null;
   const repoRoot = (() => {
     let fileRepo = null;
     for (let d = realCwd; ; d = dirname(d)) {
-      const holdsConfig = pathWithin(configReal, d) && !pathWithin(d, configReal);
+      const holdsConfig = (pathWithin(configReal, d) && !pathWithin(d, configReal)) || d === homeReal;
       const git = join(d, '.git');
       if (!holdsConfig && existsSync(git)) {
         if (statSync(git).isDirectory()) return d;
-        if (fileRepo === null) fileRepo = d;
+        fileRepo = d; // the farthest .git file: a worktree or a submodule under a superproject names the superproject
       }
-      if (dirname(d) === d) return fileRepo !== null ? fileRepo : taskDir;
+      if (dirname(d) === d) {
+        const r = fileRepo !== null ? fileRepo : taskDir;
+        return r === homeReal ? null : r;
+      }
     }
   })();
   // A repository that lies inside the config directory: its own files are under its root, the rest of the config
   // directory is not. A repository above the config directory is no repository here (see repoRoot), so this is false
   // for it.
-  const repoInConfig = pathWithin(repoRoot, configReal);
+  // A path of the repository (none when the home directory or nothing stands for it).
+  const inRepo = (p) => repoRoot !== null && pathWithin(p, repoRoot);
+  const repoInConfig = repoRoot !== null && pathWithin(repoRoot, configReal);
   // The owner of a chain file, judged by the real directory that names it: the user (under the config directory
   // and outside the repository), the machine rules (above the task directory and outside the repository), or the
   // repository. An import has the owner of the file that names it, so a file of the repository never reaches the
@@ -738,8 +746,8 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, readRules
   const ownerOf = (dir, above) => {
     let d;
     try { d = realpathSync(dir); } catch { d = resolve(dir); }
-    if (pathWithin(d, configReal) && !pathWithin(d, repoRoot)) return 'user';
-    return above && !pathWithin(d, repoRoot) ? 'machine' : 'repo';
+    if (pathWithin(d, configReal) && !inRepo(d)) return 'user';
+    return above && !inRepo(d) ? 'machine' : 'repo';
   };
   // The owner of an import target: a target that lies in the repository (by its path or by its real path) is a file of
   // the repository whoever names it; any other target keeps the owner of the file that names it.
@@ -747,7 +755,7 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, readRules
     const lexical = resolve(target);
     let real;
     try { real = realpathSync(target); } catch { real = lexical; }
-    return pathWithin(lexical, repoRoot) || pathWithin(real, repoRoot) ? 'repo' : owner;
+    return inRepo(lexical) || inRepo(real) ? 'repo' : owner;
   };
   const budget = totalLimit === null ? TOTAL_LIMIT_FILE : (Number.isFinite(totalLimit) ? totalLimit : TOTAL_LIMIT_ARG);
   // The execve parenthetical of the budget line names the fallback road only; on the file road no
@@ -796,7 +804,7 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, readRules
       // link, ../, an absolute path or an import chain may not lead it there. The refusal names the path and is judged
       // before the seen check, so a file the machine rules already carried cannot hide it. It is not marked seen, so
       // the same file named by a user file is still judged on its own.
-      if (origin === 'repo' && !pathWithin(real, taskDir) && pathWithin(real, configReal) && !(repoInConfig && pathWithin(real, repoRoot))) { warnings.push(`instruction file ${file} not carried: it resolves to ${real}, a file of the config directory outside the task working directory, and a file of the repository may not reach it; skipped${chain ? '' : ' (the import text stays as written in the file)'}; move or copy the file into the working directory or inline its text`); continue; }
+      if (origin === 'repo' && !pathWithin(real, taskDir) && pathWithin(real, configReal) && !(repoInConfig && inRepo(real))) { warnings.push(`instruction file ${file} not carried: it resolves to ${real}, a file of the config directory outside the task working directory, and a file of the repository may not reach it; skipped${chain ? '' : ' (the import text stays as written in the file)'}; move or copy the file into the working directory or inline its text`); continue; }
       if (seen.has(real)) continue;
       if (real === userInstructionFile) { seen.add(real); continue; } // the host loads it through the user source; queued again it would duplicate the append
       // The resolved path judged before the file is opened at all; every refusal is one line with the
@@ -827,7 +835,7 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, readRules
       // This refusal does not mark the target as seen: a reference to the same target from inside the area is
       // judged on its own, like the Read-rule refusals above.
       if (chain && above) {
-        if (!withinArea(real, [chainDir])) { warnings.push(`instruction file ${file} not carried: it lies outside the directory the link sits in (${chainDir}); skipped; move the file into that directory or inline its text`); continue; }
+        if (origin !== 'user' && !withinArea(real, [chainDir])) { warnings.push(`instruction file ${file} not carried: it lies outside the directory the link sits in (${chainDir}); skipped; move the file into that directory or inline its text`); continue; }
       } else if (!withinArea(real, area2)) { warnings.push(`instruction file ${file} not carried: it lies outside the task working directory and the config directory; skipped; move or copy the file into the working directory or inline its text`); seen.add(real); continue; }
       // From here the file is settled for this run: every later reference to the same resolved path is
       // skipped without reopening it (one warning per path, one open per path), also when the budget
