@@ -183,6 +183,19 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
         .toThrow('team_container_unavailable');
     });
 
+    it('takes a Windows drive path as the workspace source only when the mount point is another path', () => {
+      const options = {
+        name: 'n', runtime: 'docker' as const, image: 'img:1', workspace: 'C:\\w\\clone',
+        envNames: [], mounts: [], maskGit: false, uid: 1, gid: 1, tty: false, providerArgv: ['sleep'],
+      };
+      expect(buildContainerRunArgv({ ...options, mountPoint: '/workspace' }))
+        .toEqual(expect.arrayContaining(['-v', 'C:\\w\\clone:/workspace:rw', '-w', '/workspace']));
+      expect(() => buildContainerRunArgv(options)).toThrow('team_container_unavailable');
+      expect(() => buildContainerRunArgv({ ...options, mountPoint: '/a:b' })).toThrow('team_container_unavailable');
+      expect(() => buildContainerRunArgv({ ...options, workspace: 'C:\\w\\a:b', mountPoint: '/workspace' }))
+        .toThrow('team_container_unavailable');
+    });
+
     it('masks git with an empty read-only tmpfs and adds read-only mounts and a network', () => {
       const argv = buildContainerRunArgv({
         name: 'n', runtime: 'docker', image: 'img:1', workspace: '/w/t1', stateRoot: '/w/t1/.omc/state/team/t1',
