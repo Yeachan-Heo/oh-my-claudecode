@@ -9,7 +9,7 @@
 const { spawnSync } = require('node:child_process');
 const { accessSync, chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } = require('node:fs');
 const { homedir, userInfo } = require('node:os');
-const { basename, dirname, isAbsolute, join, resolve, win32: win32Path } = require('node:path');
+const { basename, delimiter, dirname, isAbsolute, join, resolve, win32: win32Path } = require('node:path');
 const { ProfileError, accountsOf, stateDirOf, WORKER_TOOLS, expandHome } = require('./profile.cjs');
 const { executorEnv, providerEnv } = require('./env.cjs');
 const { canonicalPath, canonicalPattern, escapeGlob, parentOf, pathWithin, physicalPath } = require('./pathform.cjs');
@@ -309,9 +309,13 @@ function resolveClaudeBinary(profile, env = process.env, selfPath = null) {
   const isShim = (file) => { try { return readFileSync(file, 'utf8').slice(0, 200).includes('Generated provider shim'); } catch { return false; } };
   const explicit = set(env.OMC_PROVIDER_CLAUDE_BIN) ?? set(profile.claudeBinary);
   if (explicit) return existsSync(explicit) && usable(explicit) ? explicit : null;
-  for (const dir of String(env.PATH || '').split(':').filter(Boolean)) {
-    const candidate = join(dir, 'claude');
-    if (existsSync(candidate) && usable(candidate) && !isShim(candidate)) return candidate;
+  // Windows: PATH is ';'-separated (node's delimiter), and the program carries .exe or .cmd; the extensionless file npm writes beside a shim is a script.
+  const names = process.platform === 'win32' ? ['claude.exe', 'claude.cmd'] : ['claude'];
+  for (const dir of String(env.PATH || '').split(delimiter).filter(Boolean)) {
+    for (const name of names) {
+      const candidate = join(dir, name);
+      if (existsSync(candidate) && usable(candidate) && !isShim(candidate)) return candidate;
+    }
   }
   return null;
 }
