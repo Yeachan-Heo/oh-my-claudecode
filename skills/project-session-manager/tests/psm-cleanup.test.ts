@@ -159,6 +159,19 @@ describe('psm cleanup of merged review sessions', () => {
     expect(Object.keys(sessions), output).toEqual(['omc:pr-2']);
   }, 150_000);
 
+  it('cleanup removes a review worktree whose ignored files are rebuildable output, and keeps one with an ignored .env', () => {
+    const [rebuild, withEnv] = fixture.worktrees;
+    appendFileSync(join(fixture.local, '.git', 'info', 'exclude'), 'dist/\nnode_modules/\n.env\n');
+    mkdirSync(join(rebuild, 'dist'));
+    writeFileSync(join(rebuild, 'dist', 'index.js'), 'built\n');
+    mkdirSync(join(rebuild, 'packages', 'a', 'node_modules'), { recursive: true });
+    writeFileSync(join(rebuild, 'packages', 'a', 'node_modules', 'dep.js'), 'module.exports = 1;\n');
+    writeFileSync(join(withEnv, '.env'), 'TOKEN=1\n');
+    spawnSync('bash', [PSM, 'cleanup'], { cwd: fixture.root, env: fixture.env, encoding: 'utf8' });
+    expect(existsSync(rebuild)).toBe(false);
+    expect(existsSync(withEnv)).toBe(true);
+  }, 150_000);
+
   it('cleanup keeps a review worktree that holds an ignored file of the user', () => {
     const [kept] = fixture.worktrees;
     // The clone's info/exclude ignores .env in every worktree, as a .gitignore of the PR tree would.

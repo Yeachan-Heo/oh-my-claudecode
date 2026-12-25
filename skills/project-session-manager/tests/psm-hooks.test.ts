@@ -42,6 +42,22 @@ describe('review worktree of a PR tree with hooks', () => {
     rmSync(root, { recursive: true, force: true });
   });
 
+  it('[P5] a failed second preparation with extensions.worktreeConfig already on does not write core.bare into the shared config', () => {
+    const local = join(root, 'local');
+    git(root, ['init', '-q', local]);
+    git(local, ['config', 'extensions.worktreeConfig', 'true']);
+    // The core key that an earlier preparation moved out of the shared config into config.worktree.
+    git(local, ['config', '--file', join(local, '.git', 'config.worktree'), 'core.bare', 'true']);
+    const prepared = spawnSync(
+      'bash',
+      ['-c', 'source "$1"; psm_disable_worktree_hooks "$2" "$3" >/dev/null 2>&1; echo "rc=$?"', 'psm', join(LIB, 'worktree.sh'), local, join(root, 'missing')],
+      { env, encoding: 'utf8' },
+    );
+    expect(prepared.stdout).toContain('rc=1');
+    const shared = spawnSync('git', ['-C', local, 'config', '--local', '--get', 'core.bare'], { env, encoding: 'utf8' });
+    expect(shared.status).not.toBe(0);
+  }, 150_000);
+
   it('[D02608] creating a review worktree does not run the post-checkout hook of the PR tree', () => {
     const origin = join(root, 'origin');
     const local = join(root, 'local');
