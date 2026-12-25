@@ -14,6 +14,7 @@ import {
   buildProviderEnv,
   shouldPipePromptViaStdin,
 } from './lib/provider-args.mjs';
+import { commandInvocation, findWindowsCommand } from './lib/windows-shim.mjs';
 
 hardenWindowsExeSearch();
 
@@ -125,6 +126,21 @@ function parseArgs(argv) {
 function guardProviderPlatform(provider) {
   // No platform-specific blocks; all providers are supported.
   // The Windows spawn path uses shell: false for antigravity to pass the prompt safely.
+}
+
+// Antigravity (`agy`) is a real executable and starts as it is. On Windows another provider may be an npm .cmd shim, and cmd.exe reads
+// the prompt text it is handed, so the file is started by commandInvocation: a shim with a package bin script runs through node, and any
+// other .cmd runs through cmd.exe with each argument quoted. A prompt cmd.exe cannot carry unchanged (a double quote, a percent sign or
+// a bang) is refused before anything starts.
+function windowsInvocation(provider, binary, args) {
+  const file = SHOULD_USE_WINDOWS_SHELL && provider !== 'antigravity' ? findWindowsCommand(binary) : null;
+  if (file === null) return { file: binary, args, windowsVerbatimArguments: false };
+  try {
+    return commandInvocation(file, args);
+  } catch (error) {
+    // The message names the characters only: the prompt itself is never printed.
+    throw new Error(`[ask-${provider}] ${error.message}. ${provider} starts through cmd.exe on Windows, so its prompt cannot hold these characters (see the omc ask section of docs/REFERENCE.md).`);
+  }
 }
 
 function ensureBinary(provider, binary) {
@@ -280,17 +296,13 @@ async function main() {
   guardProviderPlatform(provider);
   ensureBinary(provider, binary);
   const model = provider === 'copilot' ? resolveCopilotModel() : undefined;
-  // The model is an argv value, and on Windows argv goes through cmd.exe: only plain model ids pass there.
+  // The model is an argv value. On Windows a .cmd provider without a package bin script starts through cmd.exe, which takes only plain model ids here.
   if (SHOULD_USE_WINDOWS_SHELL && model !== undefined && !/^[A-Za-z0-9._:/-]+$/.test(model)) {
     console.error(`[ask-copilot] model "${model}" has characters cmd.exe would interpret; use a plain model id on Windows.`);
     process.exit(1);
   }
 
   const pipePromptViaStdin = shouldPipePromptViaStdin(provider, prompt);
-  // Antigravity on Windows: spawn without a shell to avoid cmd.exe prompt parsing.
-  // The `-p <prompt>` format is safe as a direct argv value when spawned without
-  // shell preprocessing (agy is a real executable, not a shell function or alias).
-  const useShell = provider === 'antigravity' ? false : SHOULD_USE_WINDOWS_SHELL;
   const promptDir = PROMPT_FILE_PROVIDERS.has(provider) ? mkdtempSync(join(tmpdir(), 'omc-ask-')) : null;
   let run;
   try {
@@ -298,18 +310,14 @@ async function main() {
     if (promptDir) {
       promptFile = join(promptDir, 'prompt.md');
       writeFileSync(promptFile, prompt, { encoding: 'utf8', mode: 0o600 });
-      // A shell spawn joins argv with spaces unquoted, so quote the path in case
-      // the temp dir contains spaces (e.g. a Windows profile like "John Smith").
-      if (useShell) {
-        promptFile = `"${promptFile}"`;
-      }
     }
     const providerArgs = buildProviderArgs(provider, prompt, { pipePromptViaStdin, promptFile, readOnly, model });
-    run = spawnSync(binary, providerArgs, {
+    const invocation = windowsInvocation(provider, binary, providerArgs);
+    run = spawnSync(invocation.file, invocation.args, {
       encoding: 'utf8',
       maxBuffer: 10 * 1024 * 1024,
       env: buildProviderEnv(provider),
-      shell: useShell,
+      windowsVerbatimArguments: invocation.windowsVerbatimArguments,
       windowsHide: true,
       // Bound antigravity so an upstream non-TTY hang (#76) fails cleanly instead of
       // blocking forever; agy's own --print-timeout does not work. SIGKILL (not a
