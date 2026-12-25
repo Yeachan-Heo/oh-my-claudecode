@@ -120,7 +120,7 @@ describe('resolveTeamStartupPlan', () => {
     const sandboxed = {
       ...deps,
       env: { OMC_SANDBOX_MODE: 'workspace-write', OMC_TEAM_STACK_BASE: '1' },
-      pluginConfig: { team: { ops: { worktreeMode: 'named' }, roleRouting: { executor: { provider: 'codex' } } } },
+      pluginConfig: { team: { ops: { worktreeMode: 'named' as const }, roleRouting: { executor: { provider: 'codex' as const } } } },
     };
 
     expect(() => resolveTeamStartupPlan(config, sandboxed)).toThrow(
