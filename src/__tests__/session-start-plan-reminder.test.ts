@@ -78,7 +78,8 @@ function runHookAsync(
   });
 }
 
-const ON = { OMC_PLAN_REMINDER: "1" };
+// The reminder is on by default, so no switch is set. OMC_PLAN_REMINDER=0 turns it off.
+const ON = {};
 
 // The PostToolUse side: ExitPlanMode names the plan file in its response.
 function exitPlanMode(fx: Fixture, sessionId: string, toolResponse: Record<string, unknown>, toolInput: Record<string, unknown> = {}) {
@@ -128,7 +129,7 @@ function pointerEntries(fx: Fixture): Array<Record<string, any>> {
     .map((line) => JSON.parse(line));
 }
 
-describe("plan reminder (OMC_PLAN_REMINDER=1)", () => {
+describe("plan reminder (on by default, OMC_PLAN_REMINDER=0 turns it off)", () => {
   let fx: Fixture;
 
   beforeEach(() => {
@@ -136,6 +137,7 @@ describe("plan reminder (OMC_PLAN_REMINDER=1)", () => {
     const project = join(root, "project");
     const home = join(root, "home");
     mkdirSync(join(project, ".git"), { recursive: true });
+    writeFileSync(join(project, ".git", "HEAD"), "ref: refs/heads/main\n");
     mkdirSync(home, { recursive: true });
     fx = {
       root,
@@ -158,7 +160,7 @@ describe("plan reminder (OMC_PLAN_REMINDER=1)", () => {
     const json = start(fx, "s-startup", "startup");
     const block = planBlockOf(json);
     expect(block).toContain(join(fx.plansDir, "b.md"));
-    expect(block).toContain("BODY-B");
+    expect(block).toContain("Title: Plan B");
     expect(additionalContextOf(json)).not.toContain(join(fx.plansDir, "a.md"));
   });
 
@@ -187,7 +189,7 @@ describe("plan reminder (OMC_PLAN_REMINDER=1)", () => {
 
   it("gives the reminder once per session", () => {
     writePlan(join(fx.plansDir, "p.md"), "# Once\n\nBODY-ONCE\n");
-    expect(planBlockOf(start(fx, "s-once", "startup"))).toContain("BODY-ONCE");
+    expect(planBlockOf(start(fx, "s-once", "startup"))).toContain("Title: Once");
     expect(planBlockOf(start(fx, "s-once", "startup"))).toBe("");
   });
 
@@ -231,7 +233,7 @@ describe("plan reminder (OMC_PLAN_REMINDER=1)", () => {
     symlinkSync(outside, join(fx.plansDir, "p.md"));
 
     const json = start(fx, "s-symlink-dir", "startup");
-    expect(planBlockOf(json)).toContain("OLD-BODY");
+    expect(planBlockOf(json)).toContain(join(fx.plansDir, "older.md"));
     expect(additionalContextOf(json)).not.toContain("SECRET-BODY");
   });
 
@@ -260,7 +262,7 @@ describe("plan reminder (OMC_PLAN_REMINDER=1)", () => {
     );
 
     const json = start(fx, "s-symlink-parent", "startup");
-    expect(planBlockOf(json)).toContain("OLD-BODY");
+    expect(planBlockOf(json)).toContain(join(fx.plansDir, "older.md"));
     expect(additionalContextOf(json)).not.toContain("SECRET-BODY");
   });
 
@@ -275,7 +277,7 @@ describe("plan reminder (OMC_PLAN_REMINDER=1)", () => {
     );
 
     const json = start(fx, "s-boulder-outside", "startup");
-    expect(planBlockOf(json)).toContain("OLD-BODY");
+    expect(planBlockOf(json)).toContain(join(fx.plansDir, "older.md"));
     expect(additionalContextOf(json)).not.toContain("OUTSIDE-BODY");
   });
 
@@ -317,7 +319,7 @@ describe("plan reminder (OMC_PLAN_REMINDER=1)", () => {
 
     const block = planBlockOf(start(fx, "s-symlink-inside", "startup"));
     expect(block).toContain(alias);
-    expect(block).toContain("BODY-REAL");
+    expect(block).toContain("Title: Real");
   });
 
   it("skips a dangling symlink in the plans directory", () => {
@@ -325,7 +327,7 @@ describe("plan reminder (OMC_PLAN_REMINDER=1)", () => {
     symlinkSync(join(fx.root, "missing", "gone.md"), join(fx.plansDir, "gone.md"));
 
     const block = planBlockOf(start(fx, "s-dangling", "startup"));
-    expect(block).toContain("OLD-BODY");
+    expect(block).toContain(join(fx.plansDir, "older.md"));
     expect(block).not.toContain("gone.md");
   });
 
@@ -341,7 +343,7 @@ describe("plan reminder (OMC_PLAN_REMINDER=1)", () => {
     );
 
     const json = start(fx, "s-boulder-link", "startup");
-    expect(planBlockOf(json)).toContain("OLD-BODY");
+    expect(planBlockOf(json)).toContain(join(fx.plansDir, "older.md"));
     expect(additionalContextOf(json)).not.toContain("SECRET-BODY");
   });
 
@@ -388,7 +390,7 @@ describe("plan reminder (OMC_PLAN_REMINDER=1)", () => {
     }
   });
 
-  it("on clear gives only the pointer of a plan changed within 12 hours", () => {
+  it("on clear gives the summary of a plan changed within 12 hours", () => {
     const plan = join(fx.plansDir, "recent.md");
     const body = "# Recent plan\n\n" + "BODY-CLEAR ".repeat(500);
     writePlan(plan, body, HOUR_MS);
@@ -399,7 +401,7 @@ describe("plan reminder (OMC_PLAN_REMINDER=1)", () => {
     expect(block).toContain("Recent plan");
     expect(block).toMatch(/read it if the new task concerns it/i);
     expect(block).not.toContain("BODY-CLEAR");
-    expect(block.length).toBeLessThanOrEqual(300);
+    expect(block.length).toBeLessThanOrEqual(400);
   });
 
   it("on clear gives nothing for a plan changed more than 12 hours ago", () => {
@@ -407,32 +409,29 @@ describe("plan reminder (OMC_PLAN_REMINDER=1)", () => {
     expect(planBlockOf(start(fx, "s-clear-2", "clear"))).toBe("");
   });
 
-  it("on startup gives the plan content in at most 1800 characters", () => {
+  it("on startup gives the summary of a long plan in at most 400 characters", () => {
     const plan = join(fx.plansDir, "long.md");
     writePlan(plan, `# Long plan\n\n${"Line of the plan body.\n".repeat(1400)}`);
     const block = planBlockOf(start(fx, "s-long", "startup"));
     expect(block).toContain(plan);
-    expect(block.length).toBeLessThanOrEqual(1800);
+    expect(block.length).toBeLessThanOrEqual(400);
   });
 
-  it("on startup gives only the path and the age for a plan older than 14 days", () => {
-    const plan = join(fx.plansDir, "stale.md");
-    writePlan(plan, "# Stale plan\n\nBODY-STALE\n", 20 * DAY_MS);
-    const block = planBlockOf(start(fx, "s-stale", "startup"));
-    expect(block).toContain(plan);
-    expect(block).not.toContain("BODY-STALE");
+  it("on startup gives nothing for a plan older than 14 days", () => {
+    writePlan(join(fx.plansDir, "stale.md"), "# Stale plan\n\nBODY-STALE\n", 20 * DAY_MS);
+    expect(planBlockOf(start(fx, "s-stale", "startup"))).toBe("");
   });
 
-  it("does not deliver or mark a reminder that does not fit the 200-character budget, and the next start does", () => {
-    // A file name of 180 characters makes the path alone longer than the budget, so neither form fits.
-    const plan = join(fx.plansDir, `${"p".repeat(180)}.md`);
+  it("does not deliver or mark a reminder that does not fit the start budget, and the next start does", () => {
+    // The summary is longer than the 200-character budget, so the first start does not deliver it.
+    const plan = join(fx.plansDir, `${"p".repeat(60)}.md`);
     writePlan(plan, "# Long name\n\nBODY-BUDGET\n");
 
-    const small = start(fx, "s-budget", "startup", { ...ON, OMC_SESSION_START_CONTEXT_BUDGET: "200" });
+    const small = start(fx, "s-budget", "startup", { OMC_SESSION_START_CONTEXT_BUDGET: "200" });
     expect(planBlockOf(small)).toBe("");
     expect(existsSync(join(fx.project, ".omc", "state", "sessions", "s-budget", "plan-reminded"))).toBe(false);
 
-    expect(planBlockOf(start(fx, "s-budget-next", "startup"))).toContain("BODY-BUDGET");
+    expect(planBlockOf(start(fx, "s-budget-next", "startup"))).toContain(plan);
   });
 
   it("with the switch off gives no reminder and writes no pointer", () => {
@@ -449,11 +448,48 @@ describe("plan reminder (OMC_PLAN_REMINDER=1)", () => {
         tool_response: { filePath: plan },
       },
       fx,
+      { OMC_PLAN_REMINDER: "0" },
     );
     expect(existsSync(fx.pointer)).toBe(false);
 
-    const json = start(fx, "s-off", "startup", {});
+    const json = start(fx, "s-off", "startup", { OMC_PLAN_REMINDER: "0" });
     expect(planBlockOf(json)).toBe("");
     expect(additionalContextOf(json)).not.toContain("BODY-OFF");
+  });
+
+  it("gives nothing when there is no plan", () => {
+    expect(planBlockOf(start(fx, "s-none", "startup"))).toBe("");
+  });
+
+  it("gives the full plan when it was written on this branch and has open steps", () => {
+    const plan = join(fx.plansDir, "open.md");
+    writePlan(plan, "# Open plan\n\n- [x] done\n- [ ] BODY-OPEN\n");
+    exitPlanMode(fx, "s-open-writer", { filePath: plan });
+
+    const block = planBlockOf(start(fx, "s-open", "startup"));
+    expect(block).toContain("[PLAN FROM A PREVIOUS SESSION]");
+    expect(block).toContain("BODY-OPEN");
+  });
+
+  it("gives only the summary of a plan that was written on another branch", () => {
+    const plan = join(fx.plansDir, "other.md");
+    writePlan(plan, "# Other branch\n\n- [ ] BODY-OTHER\n");
+    exitPlanMode(fx, "s-other-writer", { filePath: plan });
+    writeFileSync(join(fx.project, ".git", "HEAD"), "ref: refs/heads/feature\n");
+
+    const block = planBlockOf(start(fx, "s-other-branch", "startup"));
+    expect(block).toContain(plan);
+    expect(block).toContain("Next step: BODY-OTHER");
+    expect(block).not.toContain("[PLAN FROM A PREVIOUS SESSION]");
+  });
+
+  it("does not offer a plan whose steps are all done", () => {
+    writePlan(join(fx.plansDir, "done.md"), "# Done\n\n- [x] one\n- [x] two\n");
+    expect(planBlockOf(start(fx, "s-done", "startup"))).toBe("");
+  });
+
+  it("gives the first line under the Następny krok heading as the next step", () => {
+    writePlan(join(fx.plansDir, "next.md"), "# Next\n\n## Ustalenia\n\n- fact\n\n## Następny krok\n\nBODY-NEXT step\n");
+    expect(planBlockOf(start(fx, "s-next", "startup"))).toContain("Next step: BODY-NEXT step");
   });
 });
