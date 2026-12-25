@@ -9281,7 +9281,8 @@ async function compact($, e, next) {
 async function memoryFlush($, cfg) {
   try {
     // A host without model.fork cannot answer: no request, no cycle mark and no record, so the switch does nothing there.
-    if (typeof $.model?.fork !== 'function') return;
+    const model = $?.['model'];
+    if (typeof model?.fork !== 'function') return;
     const usage = await $.session.usage();
     const tokens = usage?.context?.tokens;
     if (!Number.isFinite(tokens) || tokens <= 0 || !cfg.memoryDir) return;
@@ -9294,7 +9295,7 @@ async function memoryFlush($, cfg) {
     if (typeof sessionId !== 'string' || sessionId === '') return;
     const record = { ts: isoNow(), point: POINT, event: 'memory_flush', session_id: sessionId, agent_id: null, tokens, threshold: win.threshold };
     if (cfg.memoryFlush === 'shadow') { await writeRecord($, cfg, { ...record, result: 'shadow' }); return; }
-    const got = await withDeadline($, Promise.resolve().then(() => $.model.fork({ prompt: memoryFlushPrompt() })), MEMORY_FLUSH_MS);
+    const got = await withDeadline($, Promise.resolve().then(() => model.fork({ prompt: memoryFlushPrompt() })), MEMORY_FLUSH_MS);
     const reply = got.value;
     if (reply?.isAnswered !== true) {
       const detailText = got.timeout ? 'timeout' : String(got.error?.message ?? got.error ?? reply?.reason ?? 'unanswered');
