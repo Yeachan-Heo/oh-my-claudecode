@@ -89,6 +89,7 @@ async function writeToolError(sid: string, toolError: Record<string, unknown>): 
 // Records a failed call with the real PostToolUse failure hook, so the state is the one the hook writes.
 function recordToolErrorByHook(sid: string, input: Record<string, unknown>): void {
   const r = spawnSync(process.execPath, [path.join(WORKTREE, "scripts", "post-tool-use-failure.mjs")], {
+    cwd: PROJECT,
     input: JSON.stringify({ hook_event_name: "PostToolUseFailure", cwd: PROJECT, session_id: sid, transcript_path: "", ...input }),
     env: hookEnv(),
     encoding: "utf8",
