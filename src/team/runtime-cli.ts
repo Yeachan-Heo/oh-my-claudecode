@@ -15,7 +15,7 @@ import type { TeamConfig as PersistedTeamConfig } from './types.js';
 import { appendTeamEvent } from './events.js';
 import { deriveTeamLeaderGuidance } from './leader-nudge-guidance.js';
 import { waitForSentinelReadiness } from './sentinel-gate.js';
-import { isRuntimeV2Enabled, startTeamV2, monitorTeamV2, shutdownTeamV2, executeRecoverDeadWorkerV2Owner, prepareRecoveryOwnerBootstrap, reconcileCommittedTeamServices } from './runtime-v2.js';
+import { isRuntimeV2Enabled, startTeamV2, monitorTeamV2, shutdownTeamV2, executeRecoverDeadWorkerV2Owner, prepareRecoveryOwnerBootstrap, reconcileCommittedTeamServices, runAutoMergeServiceLoop, type AutoMergeServiceInput } from './runtime-v2.js';
 import type { TeamSnapshotV2 } from './runtime-v2.js';
 import { createSwallowedErrorLogger } from '../lib/swallowed-error.js';
 import { parseRecoveryIntent, setRuntimeOwnerDispatch, type RecoverDeadWorkerOwnerInput } from './runtime-owner-client.js';
@@ -1389,7 +1389,15 @@ export async function runRecoveryOwnerFromEnvironment(): Promise<void> {
   }, { expectedEpoch });
 }
 
-export type RuntimeCliMode = 'worker-launch' | 'recovery-gate' | 'recovery-owner' | 'tmux-server-identity-guard' | 'main';
+/** Detached auto-merge owner entry point. It never starts a team; it keeps one service generation until the durable state ends it. */
+export async function runAutoMergeServiceFromEnvironment(): Promise<void> {
+  const raw = process.env.OMC_AUTO_MERGE_SERVICE_INPUT;
+  if (!raw) throw new Error('OMC_AUTO_MERGE_SERVICE_INPUT is required');
+  await runAutoMergeServiceLoop(JSON.parse(raw) as AutoMergeServiceInput);
+  process.exit(0);
+}
+
+export type RuntimeCliMode = 'worker-launch' | 'recovery-gate' | 'recovery-owner' | 'auto-merge-service' | 'tmux-server-identity-guard' | 'main';
 
 export interface TmuxServerIdentityGuardInput {
   expected: TmuxServerIdentity;
@@ -1467,6 +1475,7 @@ export function selectRuntimeCliMode(
   if (argv.includes('--worker-launch')) return 'worker-launch';
   if (argv.includes('--recovery-gate')) return 'recovery-gate';
   if (env.OMC_RECOVERY_OWNER_INPUT) return 'recovery-owner';
+  if (env.OMC_AUTO_MERGE_SERVICE_INPUT) return 'auto-merge-service';
   return 'main';
 }
 
@@ -1477,6 +1486,7 @@ if (require.main === module) {
     : mode === 'worker-launch' ? runWorkerLaunchFromEnvironment
     : mode === 'recovery-gate' ? runRecoveryGateFromEnvironment
     : mode === 'recovery-owner' ? runRecoveryOwnerFromEnvironment
+    : mode === 'auto-merge-service' ? runAutoMergeServiceFromEnvironment
     : main;
   entry().catch(err => {
     process.stderr.write(`[runtime-cli] Fatal error: ${err}\n`);
