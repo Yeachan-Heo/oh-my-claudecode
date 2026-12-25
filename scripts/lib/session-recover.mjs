@@ -326,9 +326,16 @@ function writeTurnState(omcRoot, sid, state) {
   }
 }
 
-/** UserPromptSubmit: the turn of this session starts. Off without OMC_RECOVER=1. */
+/** The Stop hook writes the turn end only when it runs. With it switched off (DISABLE_OMC, OMC_SKIP_HOOKS) a started turn would never end. */
+function stopHookRuns(env = process.env) {
+  if (env.DISABLE_OMC === '1' || env.DISABLE_OMC === 'true') return false;
+  const skipped = (env.OMC_SKIP_HOOKS || '').split(',').map((hook) => hook.trim());
+  return !skipped.includes('persistent-mode') && !skipped.includes('stop-continuation');
+}
+
+/** UserPromptSubmit: the turn of this session starts. Off without OMC_RECOVER=1 and while the Stop hook is switched off. */
 export function recordTurnStart(omcRoot, sid) {
-  writeTurnState(omcRoot, sid, 'started');
+  if (stopHookRuns()) writeTurnState(omcRoot, sid, 'started');
 }
 
 /** Stop: the turn of this session has ended normally. Off without OMC_RECOVER=1. */
