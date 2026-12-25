@@ -1919,10 +1919,12 @@ function isCacheInstalledPluginRoot(root: string): boolean {
 function readPluginPayloadVersion(root: string): string | null {
   try {
     const version = (JSON.parse(readFileSync(join(root, 'package.json'), 'utf-8')) as { version?: unknown }).version;
-    return typeof version === 'string' ? version : null;
+    if (typeof version === 'string') return version;
   } catch {
-    return null;
+    // An incomplete cache install has no package.json; its version directory still names the release.
   }
+  const dirName = basename(root);
+  return /^\d+\.\d+\.\d+/.test(dirName) ? dirName : null;
 }
 
 function resolveBestPluginSyncSource(targetRoots: string[], targetVersion: string): { sourceRoot: string | null; errors: string[] } {
