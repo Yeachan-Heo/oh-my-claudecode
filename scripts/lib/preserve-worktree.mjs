@@ -166,10 +166,28 @@ function makeContext({ budgetMs, maxBytes }) {
     bytes: 0,
     reasons: new Set(),
     skip: new Set(),
+    skipNames: new Set(),
+    skipped: [],
     ignored: () => false,
     overBudget: () => Date.now() > deadline,
   };
   return ctx;
+}
+
+// True when git ignores the directory named name inside parent. The check runs in parent, so a nested repository applies its own rules.
+function isIgnoredDirectory(parent, name) {
+  let directory;
+  try {
+    directory = lstatSync(join(parent, name)).isDirectory();
+  } catch {
+    return false;
+  }
+  if (!directory) return false;
+  const result = spawnSync('git', ['-C', parent, 'check-ignore', '-q', '--', name], {
+    timeout: BOUNDED_GIT_TIMEOUT_MS,
+    windowsHide: true,
+  });
+  return result.status === 0;
 }
 
 // Walks a path (a file, a symbolic link or a directory; '' is the root) into entries. Paths are posix-style, relative to the root.
@@ -198,7 +216,14 @@ function walkInto(root, rel, out, ctx) {
     }
     for (const child of children) {
       const childRel = rel === '' ? child : `${rel}/${child}`;
-      if (!ctx.skip.has(childRel)) walkInto(root, childRel, out, ctx);
+      if (ctx.skip.has(childRel)) continue;
+      // A nested repository has its own ignore rules: its node_modules is skipped when it ignores it, as the outer repository's are.
+      if (ctx.skipNames.has(child) && isIgnoredDirectory(abs, child)) {
+        ctx.skip.add(childRel);
+        ctx.skipped.push(childRel);
+        continue;
+      }
+      walkInto(root, childRel, out, ctx);
     }
     return;
   }
@@ -327,6 +352,7 @@ function untrackedPaths(dir) {
   return runGit(dir, ['ls-files', '--others', '--exclude-standard', '-z'])
     .toString('utf8')
     .split('\0')
+    .map((path) => path.replace(/\/$/, ''))
     .filter((path) => path !== '' && path !== '.omc' && !path.startsWith('.omc/'));
 }
 
@@ -366,6 +392,8 @@ function preserveGit({ dir, commonDir, cleanArgs, skipIgnoredDirs, targetUncerta
   const ctx = makeContext(options);
   const skipped = skipIgnoredDirs ? ignoredDirsNamed(dir, skipIgnoredDirs) : [];
   ctx.skip = new Set(skipped);
+  ctx.skipNames = new Set(skipIgnoredDirs ?? []);
+  ctx.skipped = skipped;
   const underSkipped = (path) => skipped.some((skip) => path === skip || path.startsWith(`${skip}/`));
   const status = runGit(dir, ['status', '--porcelain', '-z', '--untracked-files=all', '--', '.', ':(exclude).omc']);
   const removable = cleanArgs ? cleanPaths(dir, cleanArgs) : [];
