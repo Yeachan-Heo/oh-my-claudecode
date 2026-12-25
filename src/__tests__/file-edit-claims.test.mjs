@@ -13,14 +13,12 @@ import { processSubagentStop } from '../hooks/subagent-tracker/index.ts';
 import { runForegroundSessionEndCleanup } from '../hooks/session-end/index.ts';
 import { getGitTopLevel, getOmcRoot } from '../lib/worktree-paths.ts';
 import { listLocks, locksCommand, releaseLock } from '../cli/commands/file-claims.ts';
-import {
-  claimFile,
+import { claimFile,
   fileClaimPath,
   fileLocksOn,
   listFileClaims,
   releaseFileClaim,
-  releaseOwnerClaims,
-} from '../../scripts/lib/file-edit-claims.mjs';
+  releaseOwnerClaims, markFileClaimWarned, fileClaimWarning } from '../../scripts/lib/file-edit-claims.mjs';
 
 const LEASE_MS = 600_000;
 let root;
@@ -93,6 +91,36 @@ describe('claimFile', () => {
     expect(result.status).toBe('held_by_other');
     expect(result.record.owner.agent_id).toBe('a1');
     expect(readRecord(file('src/x.ts')).owner.agent_id).toBe('a1');
+  });
+
+  it('warns an owner about a live holder once, and gives the same owner no second warning', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a1', sessionId: 's1', tool: 'Edit', now: 1_000 });
+    const first = claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a2', sessionId: 's1', tool: 'Edit', now: 2_000 });
+    expect(first).toMatchObject({ status: 'held_by_other', warn: true });
+    markFileClaimWarned({ stateDir, holder: first.record, warnKey: first.warnKey });
+    expect(claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a2', sessionId: 's1', tool: 'Edit', now: 3_000 })).toMatchObject({ status: 'held_by_other', warn: false });
+  });
+
+  it('takes a file over from a claim whose host session no longer runs', () => {
+    trackerState('s1', { a2: 'running' });
+    claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a1', sessionId: 's1', tool: 'Edit', env: { OMC_SESSION_OWNER_PID: '2147483647' }, now: 1_000 });
+    expect(claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a2', sessionId: 's1', tool: 'Edit', now: 2_000 }).status).toBe('taken_over');
+  });
+
+  it('records a warning as given only through markFileClaimWarned, so a warning that was not emitted comes again', () => {
+    claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a1', sessionId: 's1', tool: 'Edit', now: 1_000 });
+    const first = claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a2', sessionId: 's1', tool: 'Edit', now: 2_000 });
+    expect(first).toMatchObject({ status: 'held_by_other', warn: true });
+    expect(claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a2', sessionId: 's1', tool: 'Edit', now: 2_500 })).toMatchObject({ warn: true });
+    markFileClaimWarned({ stateDir, holder: first.record, warnKey: first.warnKey });
+    expect(claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a2', sessionId: 's1', tool: 'Edit', now: 3_000 })).toMatchObject({ warn: false });
+  });
+
+  it('names no branch in a warning given outside a git repository', () => {
+    const line = fileClaimWarning(file('src/x.ts'), { owner: { agent_id: 'a1', session_id: 's1' }, branch: null, claimed_at: 1_000 });
+    expect(line).toContain('in session s1 with no branch since ');
+    expect(line).not.toContain('detached');
   });
 
   it('renews the lease of the owner who claims again', () => {
@@ -211,21 +239,21 @@ describe('pre-tool hook (OMC_FILE_LOCKS=1)', () => {
     if (!r.stdout.trim()) return null;
     return JSON.parse(r.stdout).hookSpecificOutput?.permissionDecision ?? null;
   };
-  const reasonOf = (r) => JSON.parse(r.stdout).hookSpecificOutput.permissionDecisionReason;
+  const warningOf = (r) => (r.stdout.trim() ? JSON.parse(r.stdout).hookSpecificOutput?.additionalContext ?? null : null);
   const editOf = (agent, name) => ({
     tool_name: 'Edit',
     agent_id: agent,
     tool_input: { file_path: join(project, name), old_string: 'a', new_string: 'b' },
   });
 
-  it('lets the first agent edit and denies a second agent that edits the same file', () => {
+  it('lets the first agent edit and warns a second agent once about the same file', () => {
     trackerState('s1', { a1: 'running', a2: 'running' });
     expect(decisionOf(hook(editOf('a1', 'src/x.ts')))).toBeNull();
     expect(claimCount()).toBe(1);
     const denied = hook(editOf('a2', 'src/x.ts'));
-    expect(decisionOf(denied)).toBe('deny');
-    expect(reasonOf(denied)).toContain('a1');
-    expect(reasonOf(denied)).toContain('src/x.ts');
+    expect(decisionOf(denied)).toBeNull();
+    expect(warningOf(denied)).toContain('a1');
+    expect(warningOf(denied)).toContain('src/x.ts');
   });
 
   it('claims a notebook through notebook_path with the agent as owner', () => {
@@ -239,7 +267,7 @@ describe('pre-tool hook (OMC_FILE_LOCKS=1)', () => {
     expect(readRecord(join(project, 'n.ipynb')).owner).toMatchObject({ agent_id: 'a2', session_id: 's1' });
   });
 
-  it('denies a Bash write to a file that another live owner claimed', () => {
+  it('warns about a Bash write to a file that another live owner claimed', () => {
     trackerState('s1', { a1: 'running', a2: 'running' });
     hook(editOf('a1', 'src/x.ts'));
     const denied = hook({
@@ -247,11 +275,11 @@ describe('pre-tool hook (OMC_FILE_LOCKS=1)', () => {
       agent_id: 'a2',
       tool_input: { command: `echo hi > ${join(project, 'src/x.ts')}` },
     });
-    expect(decisionOf(denied)).toBe('deny');
-    expect(reasonOf(denied)).toContain('src/x.ts');
+    expect(decisionOf(denied)).toBeNull();
+    expect(warningOf(denied)).toContain('src/x.ts');
   });
 
-  it('does not claim a pseudo device that a Bash redirect writes to, so two agents and the main thread are not denied', () => {
+  it('does not claim a pseudo device that a Bash redirect writes to, so two agents and the main thread get no warning', () => {
     trackerState('s1', { a1: 'running', a2: 'running' });
     expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a1', tool_input: { command: 'npm test > /dev/null 2>&1' } }))).toBeNull();
     expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a2', tool_input: { command: 'make 2>/dev/null' } }))).toBeNull();
@@ -304,7 +332,35 @@ describe('pre-tool hook (OMC_FILE_LOCKS=1)', () => {
     }
   });
 
-  it('does nothing without OMC_FILE_LOCKS=1: no denial and no claims directory', () => {
+  it('warns with the holder session, its branch and the time of the claim, on one line', () => {
+    spawnSync('git', ['init', '-q', '-b', 'feat/holder'], { cwd: project });
+    stateDir = join(project, '.omc', 'state');
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    hook(editOf('a1', 'src/x.ts'));
+    const line = warningOf(hook(editOf('a2', 'src/x.ts')));
+    expect(line).toContain('in session s1 on branch feat/holder since ');
+    expect(line).not.toContain('\n');
+  });
+
+  it('warns a second session once, and not after the first session has released its claims', () => {
+    trackerState('s1', { a1: 'running' });
+    hook(editOf('a1', 'src/x.ts'));
+    const other = { ...editOf('b1', 'src/x.ts'), session_id: 's2' };
+    expect(warningOf(hook(other))).toContain('in session s1');
+    expect(warningOf(hook(other))).toBeNull();
+    expect(releaseOwnerClaims({ stateDir, agentId: 'a1', sessionId: 's1' })).toBe(1);
+    expect(warningOf(hook(other))).toBeNull();
+    expect(readRecord(file('src/x.ts')).owner).toMatchObject({ agent_id: 'b1', session_id: 's2' });
+  });
+
+  it('does not warn about a claim whose session no longer runs, and takes the file over', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    hook(editOf('a1', 'src/x.ts'), { OMC_SESSION_OWNER_PID: '2147483647' });
+    expect(warningOf(hook(editOf('a2', 'src/x.ts')))).toBeNull();
+    expect(readRecord(file('src/x.ts')).owner.agent_id).toBe('a2');
+  });
+
+  it('does nothing without OMC_FILE_LOCKS=1: no warning and no claims directory', () => {
     trackerState('s1', { a1: 'running', a2: 'running' });
     const env = { OMC_FILE_LOCKS: '' };
     expect(decisionOf(hook(editOf('a1', 'src/x.ts'), env))).toBeNull();
@@ -339,20 +395,21 @@ describe('pre-tool hook (OMC_FILE_LOCKS=1)', () => {
     expect(readFileSync(join(claimsDir(), 'incidents.jsonl'), 'utf8')).toContain('"new_owner":"a2"');
   });
 
-  it('keeps no claim of an earlier target of a Bash call that is denied on a later target', () => {
+  it('claims every target of a Bash call, and warns once about the one another agent holds', () => {
     trackerState('s1', { a1: 'running', a2: 'running' });
     hook(editOf('a1', 'src/x.ts'));
-    const denied = hook({
+    const warned = hook({
       tool_name: 'Bash',
       agent_id: 'a2',
       tool_input: { command: `echo 1 > ${file('src/y.ts')} && echo 2 > ${file('src/x.ts')}` },
     });
-    expect(decisionOf(denied)).toBe('deny');
-    expect(existsSync(fileClaimPath(stateDir, file('src/y.ts')))).toBe(false);
-    expect(claimCount()).toBe(1);
+    expect(decisionOf(warned)).toBeNull();
+    expect(warningOf(warned)).toContain('src/x.ts');
+    expect(existsSync(fileClaimPath(stateDir, file('src/y.ts')))).toBe(true);
+    expect(claimCount()).toBe(2);
   });
 
-  it('denies a second agent for a claim of the root, when the call runs in a subdirectory of a git repository', () => {
+  it('warns a second agent about a claim of the root, when the call runs in a subdirectory of a git repository', () => {
     spawnSync('git', ['init', '-q'], { cwd: project });
     const sub = join(project, 'packages', 'a');
     mkdirSync(sub, { recursive: true });
@@ -365,7 +422,7 @@ describe('pre-tool hook (OMC_FILE_LOCKS=1)', () => {
     ] }));
     const edit = (agent) => hook({ tool_name: 'Edit', agent_id: agent, session_id: 's1', cwd: sub, tool_input: { file_path: file('src/x.ts'), old_string: 'a', new_string: 'b' } }, PLUGIN);
     expect(decisionOf(edit('a1'))).toBeNull();
-    expect(decisionOf(edit('a2'))).toBe('deny');
+    expect(decisionOf(edit('a2'))).toBeNull();
     expect(existsSync(join(project, '.omc', 'state', 'file-claims'))).toBe(true);
   });
 
@@ -376,10 +433,10 @@ describe('pre-tool hook (OMC_FILE_LOCKS=1)', () => {
     expect(claimCount()).toBe(2);
   });
 
-  it('denies a chmod of a file another agent claimed, and no mode operand is claimed', () => {
+  it('warns about a chmod of a file another agent claimed, and claims no mode operand', () => {
     trackerState('s1', { a1: 'running', a2: 'running' });
     hook({ tool_name: 'Bash', agent_id: 'a1', tool_input: { command: `chmod +x ${file('src/a.sh')}` } });
-    expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a2', tool_input: { command: `chmod 755 ${file('src/a.sh')}` } }))).toBe('deny');
+    expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a2', tool_input: { command: `chmod 755 ${file('src/a.sh')}` } }))).toBeNull();
     expect(claimCount()).toBe(1);
   });
 
@@ -390,12 +447,12 @@ describe('pre-tool hook (OMC_FILE_LOCKS=1)', () => {
     expect(claimCount()).toBe(2);
   });
 
-  it('denies a copy into a directory that overwrites a file another agent claimed', () => {
+  it('warns about a copy into a directory that overwrites a file another agent claimed', () => {
     trackerState('s1', { a1: 'running', a2: 'running' });
     hook(editOf('a1', 'src/x.ts'));
     const denied = hook({ tool_name: 'Bash', agent_id: 'a2', tool_input: { command: `cp ${file('other/x.ts')} ${file('src')}/` } });
-    expect(decisionOf(denied)).toBe('deny');
-    expect(reasonOf(denied)).toContain('x.ts');
+    expect(decisionOf(denied)).toBeNull();
+    expect(warningOf(denied)).toContain('x.ts');
   });
 
   it('claims no directory of a tar extraction, since the member names are not read', () => {
@@ -432,44 +489,44 @@ describe('pre-tool hook (OMC_FILE_LOCKS=1)', () => {
     expect(claimCount()).toBe(2);
   });
 
-  it('claims the file a copy writes into a directory named without a trailing slash, and denies an overwrite of it', () => {
+  it('claims the file a copy writes into a directory named without a trailing slash, and warns about an overwrite of it', () => {
     trackerState('s1', { a1: 'running', a2: 'running' });
     expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a1', tool_input: { command: `cp ${file('a.ts')} ${file('src')}` } }))).toBeNull();
     expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a2', tool_input: { command: `cp ${file('b.ts')} ${file('src')}` } }))).toBeNull();
-    expect(decisionOf(hook(editOf('a2', 'src/a.ts')))).toBe('deny');
+    expect(decisionOf(hook(editOf('a2', 'src/a.ts')))).toBeNull();
     expect(claimCount()).toBe(2);
   });
 
-  it('denies a copy into a directory named without a trailing slash that overwrites a file another agent claimed', () => {
+  it('warns about a copy into a directory named without a trailing slash that overwrites a file another agent claimed', () => {
     trackerState('s1', { a1: 'running', a2: 'running' });
     hook(editOf('a1', 'src/x.ts'));
     const denied = hook({ tool_name: 'Bash', agent_id: 'a2', tool_input: { command: `cp ${file('other/x.ts')} ${file('src')}` } });
-    expect(decisionOf(denied)).toBe('deny');
-    expect(reasonOf(denied)).toContain('x.ts');
+    expect(decisionOf(denied)).toBeNull();
+    expect(warningOf(denied)).toContain('x.ts');
   });
 
   it('claims the file a move writes into a directory, named after its source', () => {
     trackerState('s1', { a1: 'running', a2: 'running' });
     expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a1', tool_input: { command: `mv ${file('a.ts')} ${file('src')}/` } }))).toBeNull();
-    expect(decisionOf(hook(editOf('a2', 'src/a.ts')))).toBe('deny');
+    expect(decisionOf(hook(editOf('a2', 'src/a.ts')))).toBeNull();
   });
 
   it('claims the file a copy writes into the directory of -t, named after its source', () => {
     trackerState('s1', { a1: 'running', a2: 'running' });
     expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a1', tool_input: { command: `cp -t ${file('src')} ${file('a.ts')}` } }))).toBeNull();
-    expect(decisionOf(hook(editOf('a2', 'src/a.ts')))).toBe('deny');
+    expect(decisionOf(hook(editOf('a2', 'src/a.ts')))).toBeNull();
   });
 
   it('claims the file an rsync of one file writes into a directory, named after its source', () => {
     trackerState('s1', { a1: 'running', a2: 'running' });
     expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a1', tool_input: { command: `rsync -a ${file('a.ts')} ${file('src')}/` } }))).toBeNull();
-    expect(decisionOf(hook(editOf('a2', 'src/a.ts')))).toBe('deny');
+    expect(decisionOf(hook(editOf('a2', 'src/a.ts')))).toBeNull();
   });
 
   it('claims the file an rsync -T writes into a directory, since -T there takes a value and is no target', () => {
     trackerState('s1', { a1: 'running', a2: 'running' });
     expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a1', tool_input: { command: `rsync -a -T ${file('tmp')} ${file('a.ts')} ${file('src')}/` } }))).toBeNull();
-    expect(decisionOf(hook(editOf('a2', 'src/a.ts')))).toBe('deny');
+    expect(decisionOf(hook(editOf('a2', 'src/a.ts')))).toBeNull();
     expect(existsSync(fileClaimPath(stateDir, file('src')))).toBe(false);
   });
 
@@ -492,7 +549,7 @@ describe('pre-tool hook (OMC_FILE_LOCKS=1)', () => {
     trackerState('s1', { a1: 'running', a2: 'running' });
     mkdirSync(file('app/posts'), { recursive: true });
     expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a1', tool_input: { command: `cp '${file('app/[id]/page.tsx')}' ${file('app/posts')}/` } }))).toBeNull();
-    expect(decisionOf(hook(editOf('a2', 'app/posts/page.tsx')))).toBe('deny');
+    expect(decisionOf(hook(editOf('a2', 'app/posts/page.tsx')))).toBeNull();
   });
 
   it('claims the file a copy writes into a directory when its source is an existing file whose name holds brackets', () => {
@@ -501,14 +558,14 @@ describe('pre-tool hook (OMC_FILE_LOCKS=1)', () => {
     writeFileSync(file('pages/[slug].tsx'), '');
     mkdirSync(file('backup'), { recursive: true });
     expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a1', tool_input: { command: `cp '${file('pages/[slug].tsx')}' ${file('backup')}/` } }))).toBeNull();
-    expect(decisionOf(hook(editOf('a2', 'backup/[slug].tsx')))).toBe('deny');
+    expect(decisionOf(hook(editOf('a2', 'backup/[slug].tsx')))).toBeNull();
   });
 
   it('claims the file a copy writes into a -t directory that does not exist yet, named after its source', () => {
     trackerState('s1', { a1: 'running', a2: 'running' });
     expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a1', tool_input: { command: `cp -t ${file('fresh')} ${file('a.ts')}` } }))).toBeNull();
     expect(existsSync(fileClaimPath(stateDir, file('fresh')))).toBe(false);
-    expect(decisionOf(hook(editOf('a2', 'fresh/a.ts')))).toBe('deny');
+    expect(decisionOf(hook(editOf('a2', 'fresh/a.ts')))).toBeNull();
   });
 
   it('claims no file for an unzip -j member whose base name is a pattern, since that name is not one file', () => {
@@ -521,13 +578,13 @@ describe('pre-tool hook (OMC_FILE_LOCKS=1)', () => {
   it('claims the base name of a member that unzip -j extracts into a directory', () => {
     trackerState('s1', { a1: 'running', a2: 'running' });
     expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a1', tool_input: { command: `unzip -jo ${file('pkg.zip')} src/x.ts -d ${file('out')}` } }))).toBeNull();
-    expect(decisionOf(hook(editOf('a2', 'out/x.ts')))).toBe('deny');
+    expect(decisionOf(hook(editOf('a2', 'out/x.ts')))).toBeNull();
   });
 
-  it('claims a named member of an unzip, so an edit of that file by another agent is denied', () => {
+  it('claims a named member of an unzip, so an edit of that file by another agent is warned about', () => {
     trackerState('s1', { a1: 'running', a2: 'running' });
     expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a1', tool_input: { command: `unzip -o ${file('pkg.zip')} src/x.ts` } }))).toBeNull();
-    expect(decisionOf(hook(editOf('a2', 'src/x.ts')))).toBe('deny');
+    expect(decisionOf(hook(editOf('a2', 'src/x.ts')))).toBeNull();
   });
 
   it('claims no directory that install -d makes', () => {
@@ -548,44 +605,44 @@ describe('pre-tool hook (OMC_FILE_LOCKS=1)', () => {
   it('claims the file a chmod -x names, since -x is the mode and not an option', () => {
     trackerState('s1', { a1: 'running', a2: 'running' });
     expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a1', tool_input: { command: `chmod -x ${file('src/a.sh')}` } }))).toBeNull();
-    expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a2', tool_input: { command: `chmod -x ${file('src/a.sh')}` } }))).toBe('deny');
+    expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a2', tool_input: { command: `chmod -x ${file('src/a.sh')}` } }))).toBeNull();
   });
 
   it('claims the file a copy writes when its source path holds a variable', () => {
     trackerState('s1', { a1: 'running', a2: 'running' });
     expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a1', tool_input: { command: `cp "$BUILD_DIR/x.ts" ${file('src')}/` } }))).toBeNull();
-    expect(decisionOf(hook(editOf('a2', 'src/x.ts')))).toBe('deny');
+    expect(decisionOf(hook(editOf('a2', 'src/x.ts')))).toBeNull();
   });
 
-  it('claims a scratch file under /dev/shm, so a second agent is denied for it', () => {
+  it('claims a scratch file under /dev/shm, so a second agent is warned about it', () => {
     trackerState('s1', { a1: 'running', a2: 'running' });
     const scratch = `/dev/shm/omc-w2-e14-${process.pid}.txt`;
     expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a1', tool_input: { command: `echo x > ${scratch}` } }))).toBeNull();
     const denied = hook({ tool_name: 'Edit', agent_id: 'a2', tool_input: { file_path: scratch, old_string: 'a', new_string: 'b' } });
-    expect(decisionOf(denied)).toBe('deny');
-    expect(reasonOf(denied)).toContain(`omc-w2-e14-${process.pid}.txt`);
+    expect(decisionOf(denied)).toBeNull();
+    expect(warningOf(denied)).toContain(`omc-w2-e14-${process.pid}.txt`);
   });
 
-  it('denies an apply_patch that names a file another agent holds, and keeps no claim for the file before it', () => {
+  it('warns about an apply_patch that names a file another agent holds, and claims the file before it', () => {
     trackerState('s1', { a1: 'running', a2: 'running' });
     expect(decisionOf(hook(editOf('a1', 'src/x.ts')))).toBeNull();
     // Relative headers are resolved against CLAUDE_PROJECT_DIR (the writer's root), set here to the project.
     const patch = '*** Begin Patch\n*** Update File: src/free.ts\n@@\n-a\n+b\n*** Update File: src/x.ts\n@@\n-a\n+b\n*** End Patch';
     const denied = hook({ tool_name: 'mcp__t__apply_patch', agent_id: 'a2', tool_input: { input: patch } }, { CLAUDE_PROJECT_DIR: project });
-    expect(decisionOf(denied)).toBe('deny');
-    expect(reasonOf(denied)).toContain('[FILE LOCK]');
-    expect(reasonOf(denied)).toContain('agent a1');
-    expect(reasonOf(denied)).toContain('src/x.ts');
-    expect(existsSync(fileClaimPath(stateDir, file('src/free.ts')))).toBe(false);
-    expect(claimCount()).toBe(1);
+    expect(decisionOf(denied)).toBeNull();
+    expect(warningOf(denied)).toContain('[FILE LOCK]');
+    expect(warningOf(denied)).toContain('agent a1');
+    expect(warningOf(denied)).toContain('src/x.ts');
+    expect(existsSync(fileClaimPath(stateDir, file('src/free.ts')))).toBe(true);
+    expect(claimCount()).toBe(2);
   });
 
-  it('claims the path of a text_edit and denies a text_edit of a file another agent holds', () => {
+  it('claims the path of a text_edit and warns about a text_edit of a file another agent holds', () => {
     trackerState('s1', { a1: 'running', a2: 'running' });
     expect(decisionOf(hook(editOf('a1', 'src/x.ts')))).toBeNull();
     const held = hook({ tool_name: 'mcp__t__text_edit', agent_id: 'a2', tool_input: { path: file('src/x.ts'), old_string: 'a', new_string: 'b' } });
-    expect(decisionOf(held)).toBe('deny');
-    expect(reasonOf(held)).toContain('[FILE LOCK]');
+    expect(decisionOf(held)).toBeNull();
+    expect(warningOf(held)).toContain('[FILE LOCK]');
     expect(decisionOf(hook({ tool_name: 'mcp__t__text_edit', agent_id: 'a2', tool_input: { path: file('src/free.ts'), old_string: 'a', new_string: 'b' } }))).toBeNull();
     expect(readRecord(file('src/free.ts')).owner).toMatchObject({ agent_id: 'a2', session_id: 's1' });
   });
