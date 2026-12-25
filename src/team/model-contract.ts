@@ -25,7 +25,6 @@ import {
 import { teamStateRoot } from './state-paths.js';
 import { recordContainerLaunch } from './container-launch-record.js';
 import { findWorkspaceRoot, WORKSPACE_MARKER } from '../lib/worktree-paths.js';
-import { DEFAULT_ROLE_BASH_GUARD_ROLES } from '../../scripts/lib/role-bash-guard.mjs';
 
 export type CliAgentType = BuiltinAgentType | CustomProviderName;
 
@@ -319,11 +318,8 @@ const CONTRACTS: Record<BuiltinAgentType, CliAgentContract> = {
     installInstructions: 'Install Gemini CLI: npm install -g @google/gemini-cli',
     supportsPromptMode: true,
     promptModeFlag: '-p',
-    buildLaunchArgs(model?: string, reasoningEffort?: string, extraFlags: string[] = [], sandbox?: WorkerSandboxMode): string[] {
-      if (sandbox === 'workspace-write') {
-        throw new Error('gemini cannot enforce the workspace-write sandbox; refusing to start the worker.');
-      }
-      const args = ['--approval-mode', sandbox === 'read-only' ? 'plan' : 'yolo'];
+    buildLaunchArgs(model?: string, reasoningEffort?: string, extraFlags: string[] = []): string[] {
+      const args = ['--approval-mode', 'yolo'];
       if (model) args.push('--model', model);
       return [...args, ...extraFlags];
     },
@@ -507,45 +503,37 @@ export function resolveValidatedBinaryPath(agentType: CliAgentType): string {
 }
 
 /**
- * The sandbox restriction a worker runs under. These are the only two values OMC_SANDBOX_MODE may take;
- * any other value is refused because it cannot be enforced.
+ * The sandbox a worker runs under when OMC_SANDBOX_MODE asks for one. Only workspace-write is launchable:
+ * read-only is refused because a team worker must write its verdict and task state.
  */
-export type WorkerSandboxMode = 'read-only' | 'workspace-write';
+export type WorkerSandboxMode = 'workspace-write';
 
 const WORKER_SANDBOX_MODES: readonly string[] = ['read-only', 'workspace-write'];
 
-// Providers whose CLI enforces a sandbox restriction. Claude is left as it was: its read-only roles are held by
-// the role-bash-guard hooks, so a restriction passed to it is not applied here. Every other provider refuses to start.
-const SANDBOX_ENFORCING_PROVIDERS: ReadonlySet<string> = new Set(['codex', 'gemini', 'claude']);
-
-const ROLE_NAME_PREFIX = 'oh-my-claudecode:';
-const READONLY_ROLES: ReadonlySet<string> = new Set(
-  DEFAULT_ROLE_BASH_GUARD_ROLES
-    .filter((entry) => entry.endsWith('=readonly'))
-    .map((entry) => entry.slice(0, -'=readonly'.length).replace(ROLE_NAME_PREFIX, '')),
-);
+// Only Codex's CLI can enforce a sandbox. Gemini has no sandbox flag and Claude is not sandboxed here, so every
+// other provider refuses to start when OMC_SANDBOX_MODE is set.
+const SANDBOX_ENFORCING_PROVIDERS: ReadonlySet<string> = new Set(['codex']);
 
 /**
- * Resolves the sandbox a worker must run under. A read-only role always gets read-only, whatever OMC_SANDBOX_MODE
- * says. Otherwise the user's OMC_SANDBOX_MODE applies. Without either, no restriction is requested.
+ * Resolves the sandbox a worker runs under from OMC_SANDBOX_MODE alone. The role does not change it: a reviewer
+ * keeps the launch arguments it always had. Without OMC_SANDBOX_MODE, no restriction is requested.
  */
-export function resolveWorkerSandboxMode(
-  config: Pick<WorkerLaunchConfig, 'role' | 'sandboxMode'>,
-): WorkerSandboxMode | undefined {
+export function resolveWorkerSandboxMode(config: Pick<WorkerLaunchConfig, 'sandboxMode'>): WorkerSandboxMode | undefined {
   const requested = config.sandboxMode?.trim() || undefined;
-  if (requested !== undefined && !WORKER_SANDBOX_MODES.includes(requested)) {
+  if (requested === undefined) return undefined;
+  if (!WORKER_SANDBOX_MODES.includes(requested)) {
     throw new Error(`OMC_SANDBOX_MODE '${requested}' is not supported; use read-only or workspace-write.`);
   }
-  if (config.role && READONLY_ROLES.has(config.role.replace(ROLE_NAME_PREFIX, ''))) return 'read-only';
-  return requested as WorkerSandboxMode | undefined;
+  if (requested === 'read-only') {
+    throw new Error('OMC_SANDBOX_MODE=read-only would stop this worker writing its verdict and task state; use workspace-write.');
+  }
+  return 'workspace-write';
 }
 
 export function buildLaunchArgs(agentType: CliAgentType, config: WorkerLaunchConfig): string[] {
   const sandbox = resolveWorkerSandboxMode(config);
   if (sandbox && !SANDBOX_ENFORCING_PROVIDERS.has(agentType)) {
-    throw new Error(
-      `${agentType} cannot enforce the ${sandbox} sandbox this worker requires (role or OMC_SANDBOX_MODE); refusing to start it.`,
-    );
+    throw new Error(`${agentType} cannot enforce OMC_SANDBOX_MODE=${sandbox}; refusing to start this worker.`);
   }
   return getContract(agentType).buildLaunchArgs(config.model, config.reasoningEffort, config.extraFlags, sandbox);
 }

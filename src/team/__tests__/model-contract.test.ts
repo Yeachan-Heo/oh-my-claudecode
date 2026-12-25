@@ -609,13 +609,17 @@ describe('model-contract', () => {
         .toEqual(['--sandbox', 'workspace-write', '--ask-for-approval', 'never']);
     });
 
-    it('a read-only role forces codex read-only even when OMC_SANDBOX_MODE asks for workspace-write', () => {
-      expect(buildLaunchArgs('codex', { ...base, role: 'code-reviewer', sandboxMode: 'workspace-write' }))
-        .toEqual(['--sandbox', 'read-only', '--ask-for-approval', 'never']);
+    it('a read-only role leaves the codex launch arguments unchanged', () => {
+      expect(buildLaunchArgs('codex', { ...base, role: 'code-reviewer' })).toEqual(['--dangerously-bypass-approvals-and-sandbox']);
     });
 
-    it('gemini read-only uses plan approval mode', () => {
-      expect(buildLaunchArgs('gemini', { ...base, sandboxMode: 'read-only' })).toEqual(['--approval-mode', 'plan']);
+    it('refuses OMC_SANDBOX_MODE=read-only because a team worker must write its verdict', () => {
+      expect(() => buildLaunchArgs('codex', { ...base, sandboxMode: 'read-only' }))
+        .toThrow('would stop this worker writing its verdict');
+    });
+
+    it('a read-only role leaves the gemini launch arguments unchanged', () => {
+      expect(buildLaunchArgs('gemini', { ...base, role: 'critic' })).toEqual(['--approval-mode', 'yolo']);
     });
 
     it('gemini keeps yolo when no restriction is requested', () => {
@@ -624,12 +628,12 @@ describe('model-contract', () => {
 
     it('gemini refuses to start under workspace-write', () => {
       expect(() => buildLaunchArgs('gemini', { ...base, sandboxMode: 'workspace-write' }))
-        .toThrow('gemini cannot enforce the workspace-write sandbox');
+        .toThrow('gemini cannot enforce OMC_SANDBOX_MODE=workspace-write');
     });
 
-    it('refuses to start a provider that cannot enforce a requested restriction', () => {
-      expect(() => buildLaunchArgs('grok', { ...base, role: 'critic' }))
-        .toThrow('grok cannot enforce the read-only sandbox');
+    it.each(['grok', 'antigravity', 'claude'])('refuses to start %s under a requested sandbox', (agent) => {
+      expect(() => buildLaunchArgs(agent as Parameters<typeof buildLaunchArgs>[0], { ...base, sandboxMode: 'workspace-write' }))
+        .toThrow(`${agent} cannot enforce OMC_SANDBOX_MODE=workspace-write`);
     });
 
     it('rejects an unknown OMC_SANDBOX_MODE value', () => {
