@@ -45,4 +45,21 @@ describe('preserveDirtyWorktree called from a subdirectory of a work tree', () =
     expect(result.snapshotComplete).toBe(true);
     expect(readFileSync(join(result.path, 'diff.patch'), 'utf8')).toContain('+two');
   });
+
+  it('copies the untracked files that a git clean from the subdirectory names, with their paths in the tree', () => {
+    const repo = makeRepo();
+    mkdirSync(join(repo, 'sub', 'build'), { recursive: true });
+    writeFileSync(join(repo, 'sub', 'build', 'out.txt'), 'built\n');
+    const result = preserveDirtyWorktree(join(repo, 'sub'), { cleanArgs: ['-fd', 'build/'] });
+    const manifest = JSON.parse(readFileSync(join(result.path, 'manifest.json'), 'utf8'));
+    expect(manifest.untracked.map((entry) => entry.path)).toContain('sub/build/out.txt');
+  });
+
+  it('does not copy the untracked files outside the subdirectory that a git clean there would not remove', () => {
+    const repo = makeRepo();
+    writeFileSync(join(repo, 'big.bin'), 'outside\n');
+    const result = preserveDirtyWorktree(join(repo, 'sub'), { cleanArgs: ['-fdx'] });
+    const manifest = JSON.parse(readFileSync(join(result.path, 'manifest.json'), 'utf8'));
+    expect(manifest.untracked.map((entry) => entry.path)).not.toContain('big.bin');
+  });
 });
