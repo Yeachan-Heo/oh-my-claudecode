@@ -229,7 +229,10 @@ export function startWindowsDrainGit(env: NodeJS.ProcessEnv) {
   let failure: Error | undefined;
   host.on('error', err => { failure = err; });
   host.stdin.on('error', err => { failure = err; });
-  host.stderr.resume();
+  let stderr = '';
+  host.stderr.setEncoding('utf8').on('data', (chunk: string) => {
+    stderr = (stderr + chunk).slice(-2048);
+  });
   let runtimeStart: string | undefined;
   let hostStart: string | undefined;
   let stopping = false;
@@ -247,8 +250,11 @@ export function startWindowsDrainGit(env: NodeJS.ProcessEnv) {
       const line = await replies.next();
       if (line.done) {
         await closed;
+        const detail = stderr.trim();
+        if (detail) throw new Error(`Windows Git drain host exited: ${detail}`, { cause: failure });
         throw failure ?? new Error('Windows Git drain host exited');
       }
+      stderr = '';
       const reply = JSON.parse(line.value) as { status: number; stdout: string; runtimeStart: string; hostStart: string };
       ({ runtimeStart, hostStart } = reply);
       return reply;

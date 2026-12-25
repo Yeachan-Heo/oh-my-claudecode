@@ -698,7 +698,7 @@ describe('Team drain Git hook configuration', () => {
     expect(commands).not.toContain('maintenance');
   });
 
-  it('does not start automatic maintenance during fetch or merge', async () => {
+  it('drains without fetching or starting automatic maintenance', async () => {
     const { repoRoot } = config;
     const worker = fixture.workers[0];
     const handle = await start();
@@ -711,7 +711,8 @@ describe('Team drain Git hook configuration', () => {
     expect(await drain(handle)).toEqual({ unmerged: [] });
     const commands = readFileSync(trace, 'utf8').trim().split('\n')
       .map(line => JSON.parse(line).name);
-    expect(commands).toEqual(expect.arrayContaining(['fetch', 'merge']));
+    expect(commands).toContain('merge');
+    expect(commands).not.toContain('fetch');
     expect(commands).not.toContain('maintenance');
   });
 

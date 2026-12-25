@@ -9,7 +9,7 @@ import {
   opendirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { hostname } from 'node:os';
-import { basename, dirname, join, resolve, sep } from 'node:path';
+import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { shellQuote } from './tmux-session.js';
 import { startWindowsDrainGit } from './windows-drain-git.js';
 import { killProcessTree } from '../platform/process-utils.js';
@@ -81,22 +81,26 @@ function captureBatches(scratch: string, leader: string, deadline: number, budge
       const pseudoPrefix = prefix === 'main/' ? 'common-' : prefix;
       const pin = (source: string, target: string) => {
         if (sameFile(source, target)) return;
+        const evidence = join(scratch, 'open', relative(common, source));
         mkdirSync(dirname(target), { recursive: true });
-        if (existsSync(target)) unlinkSync(target);
-        linkSync(source, target);
+        if (existsSync(evidence)) {
+          if (!sameFile(source, evidence)) throw new Error('Batch lock changed before acknowledgement');
+          renameSync(evidence, target);
+        } else {
+          if (existsSync(target)) unlinkSync(target);
+          linkSync(source, target);
+        }
         budget.pins++;
       };
-      const deletions = new Set<string>();
       for (const line of readFileSync(pending, 'utf8').trimEnd().split('\n')) {
         checkBudget();
-        const [, next, name] = line.split(' ');
+        const [, , name] = line.split(' ');
         if (operationRefs.includes(name)) {
           // Git may report HEAD alongside the leader without a separate lock.
           const pseudo = join(writer, name + '.lock');
           if (existsSync(pseudo)) pin(pseudo, join(scratch, pseudoPrefix + name + '-pin'));
           continue;
         }
-        if (/^0+$/.test(next)) deletions.add(name);
         const privateRef = /^refs\/(bisect|worktree|rewritten)\//.test(name);
         const root = privateRef ? writer : common;
         const lock = checkoutFile(root, name + '.lock');
@@ -105,21 +109,6 @@ function captureBatches(scratch: string, leader: string, deadline: number, budge
         if (name === leader && existsSync(join(writer, 'HEAD.lock')) &&
             (!prefix || readFileSync(join(writer, 'HEAD'), 'utf8').trim() === `ref: ${leader}`)) {
           pin(join(writer, 'HEAD.lock'), join(scratch, pseudoPrefix + 'HEAD-pin'));
-        }
-      }
-      // Loose-only deletions are captured by the inner transaction hook.
-      const packed = join(common, 'packed-refs');
-      if (deletions.size && existsSync(packed + '.lock') && existsSync(packed)) {
-        if (existsSync(packed + '.new')) {
-          const records = (path: string) => readFileSync(path, 'utf8').split('\n').map(line => {
-            checkBudget();
-            return line.split(' ')[1];
-          });
-          const remaining = new Set(records(packed + '.new'));
-          if (records(packed).some(name => deletions.has(name) && !remaining.has(name))) {
-            pin(packed + '.lock', join(scratch, 'packed-refs.lock'));
-            pin(packed + '.new', join(scratch, 'packed-refs.new'));
-          }
         }
       }
       checkBudget();
@@ -465,7 +454,7 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
     ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0',
     // Trace2 exports the actual command hierarchy to reference hooks.
     GIT_TRACE2: /^(?:0|false|off|no|)$/i.test(process.env.GIT_TRACE2 ?? '')
-      ? (process.platform === 'win32' ? '1' : '/dev/null') : process.env.GIT_TRACE2,
+      ? '/dev/null' : process.env.GIT_TRACE2,
     OMC_DRAIN_PARENT_CONFIG: process.env.GIT_CONFIG_PARAMETERS,
   };
   let leaderLock: string | undefined;
@@ -740,15 +729,17 @@ exec git "$@"`;
       }
       // Bound the whole journal walk, not just the Git index probe.
       recoverDrainIndex(scratch, dir, mergerPath, Date.now() + 200);
+      // Closing a Windows Job also kills redirected writers after Git exits normally.
+      releaseReservation(scratch, expired || windows ? leaderLock : undefined);
     } catch (error) {
-      // Git has stopped. Hand the intact reservation to startup recovery,
-      // even if another drain starts in the same long-lived runtime.
-      linkSync(join(scratch, 'owner'), join(scratch, 'deferred'));
-      console.warn('[team/merge-orchestrator] Deferred drain index recovery:', error);
-      return;
+      try {
+        const owner = join(scratch, 'owner');
+        if (sameFile(owner, join(dirname(scratch), 'index.lock'))) linkSync(owner, join(scratch, 'deferred'));
+      } catch (deferError) {
+        console.warn('[team/merge-orchestrator] Cannot defer drain recovery:', deferError);
+      }
+      console.warn('[team/merge-orchestrator] Drain reservation cleanup failed:', error);
     }
-    // Closing a Windows Job also kills redirected writers after Git exits normally.
-    releaseReservation(scratch, expired || windows ? leaderLock : undefined);
   }
 
   return { deadline, git, run, timeout, prepareCheckout, dispose };

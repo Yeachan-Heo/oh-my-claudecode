@@ -180,7 +180,7 @@ track_writer() {
         # A user hook may have cleared tracing before invoking a complex alias.
         if [ -z "$command_name" ]; then
           case "$GIT_TRACE2" in
-            ''|0|[Ff][Aa][Ll][Ss][Ee]|[Oo][Ff][Ff]|[Nn][Oo]) export GIT_TRACE2=1 ;;
+            ''|0|[Ff][Aa][Ll][Ss][Ee]|[Oo][Ff][Ff]|[Nn][Oo]) export GIT_TRACE2=/dev/null ;;
           esac
         fi
         exec git "$@" ;;
@@ -278,6 +278,44 @@ exec git "$@"
   # deletions here, but leave pack-refs transactions on their own path.
   if [ "$OMC_DRAIN_WRITER" = update-ref ] &&
      awk 'NF != 3 || ($3 !~ /^refs\\// && $3 !~ /^(${operationRefs.join('|')})$/) { bad=1 } END { exit bad || NR < 2 }' "$input"; then
+    # Persist inode evidence before publishing .pending. Restart can use the
+    # existing open-lock pins even if the owner dies before acknowledgement.
+    (
+      set --
+      target=
+      common=${pathArg(common)}
+      packed="$common/packed-refs"
+      if [ -f "$packed.lock" ] && [ -f "$packed.new" ] && [ -f "$packed" ] &&
+         awk 'FILENAME == ARGV[1] { if ($2 ~ /^0+$/) deleted[$3] = 1; next }
+              FILENAME == ARGV[2] { delete deleted[$2]; next }
+              $2 in deleted { found = 1; exit }
+              END { exit !found }' "$input" "$packed.new" "$packed"; then
+        pin "$packed.lock" packed-refs.lock
+        pin "$packed.new" packed-refs.new
+      fi
+      case "$private_prefix" in
+        main/) writer= ;;
+        *) writer="worktrees/\${writer_dir##*/}/" ;;
+      esac
+      while read -r old new name; do
+        case "$name" in
+          refs/bisect/*|refs/worktree/*|refs/rewritten/*|${operationRefs.join('|')}) name="$writer$name" ;;
+        esac
+        path="$common/$name.lock"
+        [ -f "$path" ] || continue
+        [ "$path" -ef "$scratch/open/$name.lock" ] && continue
+        destination="$scratch/open/\${name%/*}"
+        case "$name" in */*) ;; *) destination="$scratch/open" ;; esac
+        if [ "$destination" != "$target" ] || [ "$#" -ge 128 ]; then
+          if [ "$#" -gt 0 ]; then ln -f "$@" "$target" || exit 1; fi
+          set --
+          target=$destination
+          mkdir -p "$target" || exit 1
+        fi
+        set -- "$@" "$path"
+      done < "$input"
+      if [ "$#" -gt 0 ]; then ln -f "$@" "$target" || exit 1; fi
+    ) || exit 1
     printf %s "$private_prefix" > "$input.writer" || exit 1
     ln "$input" "$input.pending" || exit 1
     while [ -e "$input.pending" ]; do

@@ -13,31 +13,39 @@ describe('Team drain Git outcomes', () => {
 
   beforeEach(async () => {
     ({ fixture, config } = await setup());
+    if (process.platform === 'win32') config.drainTimeoutMs = 30_000;
   });
   afterEach(cleanup);
 
-  it.each(['fetch', 'merge'])('reports a failed Git %s separately from conflicts and timeouts', async (step) => {
+  it.each(['unpublished', 'offline'])('merges local work when the leader is %s on origin', async (state) => {
+    const origin = join(config.repoRoot, '..', 'origin');
+    if (state === 'unpublished') git(config.repoRoot, 'init', '--bare', origin);
+    git(config.repoRoot, 'remote', 'add', 'origin', origin);
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const sha = await fixture.commitFile('worker-1', 'pending.txt', 'pending work\n');
+    expect(await drain(handle)).toEqual({ unmerged: [] });
+    expect(ancestryStatus(sha)).toBe(0);
+  });
+
+  it('reports a rejected merge separately from conflicts and timeouts', async () => {
     const handle = await start();
     await handle.registerWorker('worker-1');
     const sha = await fixture.commitFile('worker-1', 'pending.txt', 'pending work\n');
     const merger = handle.getState().mergerWorktreePath;
-    if (step === 'fetch') {
-      git(config.repoRoot, 'remote', 'add', 'origin', join(config.repoRoot, 'missing'));
-    } else {
-      const dir = git(merger, 'rev-parse', '--absolute-git-dir');
-      git(merger, 'config', 'extensions.worktreeConfig', 'true');
-      git(merger, 'config', '--worktree', 'include.path', 'policy.conf');
-      git(merger, 'config', '--file', join(dir, 'policy.conf'), 'team.mergePolicy', 'veto');
-      git(merger, 'config', '--worktree', `includeIf.gitdir:${dir}.path`, 'hooks.conf');
-      installGitHook('pre-merge-commit', 'git config team.mergePolicy > merge-policy; exit 2', join(dir, 'hooks.conf'));
-    }
+    const dir = git(merger, 'rev-parse', '--absolute-git-dir');
+    git(merger, 'config', 'extensions.worktreeConfig', 'true');
+    git(merger, 'config', '--worktree', 'include.path', 'policy.conf');
+    git(merger, 'config', '--file', join(dir, 'policy.conf'), 'team.mergePolicy', 'veto');
+    git(merger, 'config', '--worktree', `includeIf.gitdir:${dir}.path`, 'hooks.conf');
+    installGitHook('pre-merge-commit', 'git config team.mergePolicy > merge-policy; exit 2', join(dir, 'hooks.conf'));
     expect(await drain(handle)).toEqual({
       unmerged: [{ workerName: 'worker-1', reason: 'git-error' }],
     });
-    if (step === 'merge') expect(readFileSync(join(merger, 'merge-policy'), 'utf8').trim()).toBe('veto');
+    expect(readFileSync(join(merger, 'merge-policy'), 'utf8').trim()).toBe('veto');
     expect(ancestryStatus(sha)).toBe(1);
     expect(events()).toContainEqual(expect.objectContaining({
-      type: 'git_error', reason: expect.stringContaining('git ' + step + ' exited'),
+      type: 'git_error', reason: expect.stringContaining('git merge exited'),
     }));
     expect(events().some(event => event.type === 'merge_conflict')).toBe(false);
   });
@@ -64,7 +72,6 @@ describe('Team drain Git outcomes', () => {
 
   it.each([false, true])('drains a new commit on a registered worker without waiting for a poll (nested pin prefix: %s)', async (pinPrefix) => {
     if (process.platform !== 'win32') git(config.repoRoot, 'config', 'core.preferSymlinkRefs', 'true');
-    if (process.platform === 'win32') config.drainTimeoutMs = 30_000;
     const handle = await start();
     if (process.platform !== 'win32') {
       const dir = git(handle.getState().mergerWorktreePath, 'rev-parse', '--absolute-git-dir');
@@ -79,8 +86,10 @@ describe('Team drain Git outcomes', () => {
         `git update-ref refs/heads/x-pin/y ${sha}`,
       ].join('\n'));
     }
+    const hook = installGitHook('post-merge', 'git rev-parse HEAD > "$0.output" 2>&1');
 
     expect(await drain(handle)).toEqual({ unmerged: [] });
+    expect(readFileSync(hook + '.output', 'utf8').trim()).toBe(fixture.getBranchSha(config.leaderBranch));
     expect(ancestryStatus(sha)).toBe(0);
     if (pinPrefix) {
       expect(fixture.getBranchSha('x')).toBe(sha);

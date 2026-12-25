@@ -128,7 +128,7 @@ jobs:
     name: Test (Windows path suite)
     if: github.event_name != 'push' || github.ref_type != 'tag'
     runs-on: windows-2022
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
@@ -147,7 +147,11 @@ jobs:
         run: npm ci
 
       - name: Check Team Git cancellation and retry on Windows
-        run: npx vitest run src/team/__tests__/drain-git.test.ts
+        run: >-
+          npx vitest run --fileParallelism=false
+          src/team/__tests__/drain-git.test.ts
+          src/team/__tests__/drain-git-runner.test.ts
+          src/team/__tests__/drain-git-outcomes.test.ts
 
       - name: Check Team shallow lock ownership on Windows
         run: npx vitest run src/team/__tests__/drain-git-hooks.test.ts -t shallow

@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { hostname } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -9,6 +10,7 @@ import type { GitFixture } from './helpers/git-fixture.js';
 import { createMergeFixture, hasExited } from './helpers/merge-fixture.js';
 import type { OrchestratorConfig } from '../merge-orchestrator.js';
 import { createDrainGit, DrainTimeout, recoverDrainReservation } from '../drain-git.js';
+import { installDrainHooks } from '../drain-hook-proxy.js';
 import { currentStrictProcessStartIdentity } from '../team-owner-epoch.js';
 import { releaseNestedIndex } from '../drain-nested-index.js';
 
@@ -240,6 +242,71 @@ describe('Team drain Git POSIX crash recovery', () => {
     } finally {
       await session.dispose();
     }
+  });
+
+  it.runIf(process.platform === 'linux').each([false, true])('recovers a batch killed before acknowledgement without removing a replacement lock (packed deletion: %s)', async packed => {
+    const { repoRoot, leaderBranch } = config;
+    const ref = `refs/heads/${leaderBranch}`;
+    const merger = join(repoRoot, '..', 'batch-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    const common = git(repoRoot, 'rev-parse', '--absolute-git-dir');
+    const dir = git(merger, 'rev-parse', '--absolute-git-dir');
+    if (packed) {
+      git(repoRoot, 'branch', 'first');
+      git(repoRoot, 'branch', 'second');
+      git(repoRoot, 'pack-refs', '--all');
+    }
+    const name = 'omc-drain-ABC123';
+    const scratch = join(dir, name);
+    mkdirSync(scratch);
+    const proxy = installDrainHooks(common, join(common, 'hooks'), scratch, ref, join(common, ref + '.lock'));
+    const writer = spawn('git', ['-c', `include.path=${proxy.scope}`, 'update-ref', '--stdin'], {
+      cwd: merger, detached: true, env: { ...process.env, GIT_TRACE2: '/dev/null', OMC_DRAIN_WRITER: 'update-ref' },
+    });
+    const closed = once(writer, 'close');
+    try {
+      writeFileSync(join(scratch, 'owner'), JSON.stringify({ host: hostname(), pid: writer.pid, name }));
+      linkSync(join(scratch, 'owner'), join(dir, 'index.lock'));
+      writeFileSync(join(scratch, 'git-pid'), String(writer.pid));
+      writer.stdin.end(packed ? 'delete refs/heads/first\ndelete refs/heads/second\n'
+        : 'create refs/heads/first HEAD\ncreate refs/heads/second HEAD\n');
+      await vi.waitFor(() => expect(readdirSync(scratch).some(file => file.endsWith('.pending'))).toBe(true), { timeout: 5000 });
+    } finally {
+      if (writer.exitCode === null) process.kill(-writer.pid!, 'SIGKILL');
+      await closed;
+    }
+    const replacement = join(common, 'refs/heads/second.lock');
+    unlinkSync(replacement);
+    writeFileSync(replacement, 'foreign');
+    recoverDrainReservation(dir, ref);
+    expect(existsSync(scratch)).toBe(false);
+    expect(readFileSync(replacement, 'utf8')).toBe('foreign');
+    if (packed) git(repoRoot, 'branch', '-D', 'first');
+    else git(repoRoot, 'update-ref', 'refs/heads/first', 'HEAD');
+  });
+
+  it('defers a failed reservation release without discarding the shutdown report', async () => {
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    await fixture.commitFile('worker-1', 'rejected.txt', 'pending\n');
+    installGitHook('pre-merge-commit', 'exit 1');
+    const dir = git(handle.getState().mergerWorktreePath, 'rev-parse', '--absolute-git-dir');
+    const lock = join(dir, 'index.lock');
+    const original = fs.unlinkSync;
+    const unlink = vi.spyOn(fs, 'unlinkSync').mockImplementation(path => {
+      if (path === lock) throw new Error('index.lock busy');
+      original(path);
+    });
+    syncBuiltinESMExports();
+    try {
+      expect((await drain(handle)).unmerged).toContainEqual({ workerName: 'worker-1', reason: 'git-error' });
+    } finally {
+      unlink.mockRestore();
+      syncBuiltinESMExports();
+    }
+    expect(existsSync(lock)).toBe(true);
+    recoverDrainReservation(dir, 'refs/heads/' + config.leaderBranch);
+    expect(existsSync(lock)).toBe(false);
   });
 
   it.each(['corrupt index', 'cleanup timeout'])('recovers a deferred checkout journal in the same process after %s', async reason => {

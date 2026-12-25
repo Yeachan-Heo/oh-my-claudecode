@@ -131,7 +131,6 @@ describe('Team drain Git operations', () => {
     await handle.registerWorker('worker-1');
     const sha = await fixture.commitFile('worker-1', 'worker.txt', 'worker result\n');
     const hook = installGitHook('reference-transaction', 'grep -q " ORIG_HEAD$" && touch "$0.ready"');
-    // Stop at the first yield after reset. Only the drain fetch ignores the refmap.
     let stopping: ReturnType<typeof drain> | undefined;
     const handoff = createHook({
       after() {
@@ -151,8 +150,7 @@ describe('Team drain Git operations', () => {
     }
     expect(await stopping).toEqual({ unmerged: [] });
     expect(ancestryStatus(sha)).toBe(0);
-    expect(git(repoRoot, 'cat-file', '-t', remoteSha)).toBe('commit');
-    expect(ancestryStatus(remoteSha)).toBe(1);
+    expect(() => git(repoRoot, 'cat-file', '-e', remoteSha)).toThrow();
     expect(git(repoRoot, 'rev-parse', tracking)).toBe(base);
     expect(git(repoRoot, 'for-each-ref', 'refs/mirror')).toBe('');
   });
@@ -361,7 +359,7 @@ describe('Team drain Git operations', () => {
     'reset', 'ORIG_HEAD', 'leader ref', 'nested ref', 'nested ref options', 'nested bookkeeping ref',
     'nested alias', 'nested absolute alias', 'nested worktree', 'nested replace', 'nested push', 'nested packed deletion', 'nested packed creation',
     'nested packed loose branch deletion', 'nested packed foreign lock', 'nested packed shell alias foreign lock', 'nested packed shell alias trace off',
-    'nested pin prefix', 'fetch', 'merge', 'merge checkout', 'merge checkout empty directory',
+    'nested pin prefix', 'merge', 'merge checkout', 'merge checkout empty directory',
     'merge checkout nested directories', 'merge checkout oversized names', 'merge checkout refresh',
     'merge checkout limited buffer',
   ])(
@@ -371,19 +369,11 @@ describe('Team drain Git operations', () => {
       const worker = fixture.workers[0];
       const base = fixture.getBranchSha(leaderBranch);
       const nested = step.startsWith('nested ');
-      // Windows Job startup consumes part of the drain budget. Merge also fetches
-      // through a delayed upload-pack before reaching its hook; nested transactions
-      // start a second Git and hook chain. Large checkouts and index refresh also
-      // need time to reach the filter. Give them time to write the PID marker,
-      // scaling the blocking delay with the deadline so they must still time out.
-      const slowStartup = nested || step === 'merge' || step.startsWith('merge checkout');
-      // Leave a full second for POSIX Git startup after the delayed fetch.
-      // Spending 60% on fetch still puts a fresh merge timeout past the 1.4x bound.
-      const posixBudget = step === 'merge' ? 2500 : 1000;
+      const posixBudget = step === 'merge' ? 4000 : 2000;
       // Windows Git, hook and Job startup can take several seconds before the
       // blocking hook/filter runs. Keep enough headroom for the marker to be
       // written before the drain deadline instead of timing out during setup.
-      const budget = process.platform === 'win32' ? (slowStartup ? 12_000 : 5_000) : posixBudget;
+      const budget = process.platform === 'win32' ? (nested || step.startsWith('merge') ? 15_000 : 10_000) : posixBudget;
       config.drainTimeoutMs = budget;
       // Keep checkout bytes independent of Git for Windows' default conversion.
       git(repoRoot, 'config', 'core.autocrlf', 'false');
@@ -513,21 +503,12 @@ describe('Team drain Git operations', () => {
         }
         if (step === 'merge checkout refresh') installGitHook('post-checkout', 'touch -t 200001010000 README.md');
       } else {
-        writeFileSync(pidFile + '.upload', [
-          '#!/bin/sh',
-          step === 'fetch' ? slow : `sleep ${process.platform === 'win32' ? 0.6 : budget * 0.6 / 1000}`,
-          'exec git-upload-pack "$@"',
-          '',
-        ].join('\n'), { mode: 0o755 });
-        git(repoRoot, 'remote', 'add', 'origin', repoRoot);
-        git(repoRoot, 'config', 'remote.origin.uploadpack', 'exec "$OMC_TEST_PID_FILE.upload"');
-        if (step === 'merge') {
-          installGitHook('pre-merge-commit', [
-            'exec >/dev/null 2>&1',
-            slow,
-            `git update-ref refs/heads/${leaderBranch} ${sha} ${base}`,
-          ].join('\n'));
-        }
+        installGitHook('post-checkout', 'sleep 2');
+        installGitHook('pre-merge-commit', [
+          'exec >/dev/null 2>&1',
+          slow,
+          `git update-ref refs/heads/${leaderBranch} ${sha} ${base}`,
+        ].join('\n'));
       }
 
       // Scale down the real Git stdout limit instead of committing 16 MiB of paths.
@@ -555,6 +536,7 @@ describe('Team drain Git operations', () => {
         }
       });
       const elapsed = Date.now() - startTime;
+      expect(existsSync(pidFile)).toBe(true);
       if (oversized) expect(queriedDiffIndex).toBe(true);
       if (foreign) {
         expect(readFileSync(nestedLock, 'utf8')).toBe('other writer\n');
@@ -583,7 +565,7 @@ describe('Team drain Git operations', () => {
         { workerName: 'worker-2', reason: 'drain-timeout' },
       ]);
       expect(elapsed).toBeGreaterThanOrEqual(budget - 50);
-      expect(elapsed).toBeLessThan(budget * 1.4);
+      expect(elapsed).toBeLessThan(budget + 1000);
       const snapshot = () => [
         fixture.getBranchSha(leaderBranch),
         git(repoRoot, 'ls-files', '--stage'),
@@ -597,16 +579,8 @@ describe('Team drain Git operations', () => {
           await vi.waitFor(() => expect(hasExited(pid)).toBe(true), { timeout: 500 });
         }
       }
-      // Wait past the hook's natural finish to catch late writes from surviving descendants.
-      // Windows tests cannot rely on the marker existing if setup timed out first;
-      // when it exists, wait only for that hook's remaining sleep instead of a fixed
-      // full budget window.
-      if (process.platform !== 'win32') {
-        await new Promise(resolve => setTimeout(resolve, budget * 1.1 + 50));
-      } else if (existsSync(pidFile)) {
-        const remainingSleep = budget * 1.1 - (Date.now() - statSync(pidFile).mtimeMs);
-        await new Promise(resolve => setTimeout(resolve, Math.max(0, remainingSleep) + 1000));
-      }
+      const remainingSleep = budget * 1.1 - (Date.now() - statSync(pidFile).mtimeMs);
+      await new Promise(resolve => setTimeout(resolve, Math.max(0, remainingSleep) + (process.platform === 'win32' ? 1000 : 50)));
       expect(snapshot()).toEqual(atReturn);
       expect(existsSync(pidFile + '.finished')).toBe(false);
       expect(fixture.getBranchSha(worker.branch)).toBe(sha);
@@ -635,7 +609,6 @@ describe('Team drain Git operations', () => {
         expect(readFileSync(join(merger, 'notes.txt'), 'utf-8')).toBe('untracked notes\n');
       }
       if (step === 'reset' || checkout) git(repoRoot, 'config', '--unset-all', 'filter.slow.smudge');
-      if (step === 'fetch' || step === 'merge') git(repoRoot, 'remote', 'remove', 'origin');
       if (push) {
         installGitHook('reference-transaction', 'exit 0');
         git(repoRoot, 'fetch', 'origin');

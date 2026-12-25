@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import childProcess, { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 
@@ -17,6 +17,21 @@ describe('Team drain Git runner', () => {
     ({ config } = await setup());
   });
   afterEach(cleanup);
+
+  it('includes only the tail of the Windows host diagnostic on startup failure', async () => {
+    if (!process.env.SystemRoot) vi.stubEnv('SystemRoot', config.repoRoot);
+    const launch = childProcess.spawn;
+    const spy = vi.spyOn(childProcess, 'spawn').mockImplementationOnce(() =>
+      launch(process.execPath, ['-e', 'process.stderr.write("prefix" + "x".repeat(8192) + "Cannot configure drain job")']));
+    syncBuiltinESMExports();
+    try {
+      const host = startWindowsDrainGit(process.env);
+      await expect(host.run(config.repoRoot, ['status'])).rejects.toThrow(/^Windows Git drain host exited: x+Cannot configure drain job$/);
+    } finally {
+      spy.mockRestore();
+      syncBuiltinESMExports();
+    }
+  });
 
   it.runIf(process.platform === 'win32')('releases redirected writer pins on normal Windows Job disposal', async () => {
     const { repoRoot, leaderBranch } = config;
@@ -50,9 +65,10 @@ describe('Team drain Git runner', () => {
     const runtime = spawn(process.execPath, ['-e', 'process.stdin.resume()']);
     const launch = childProcess.spawn;
     const spy = vi.spyOn(childProcess, 'spawn').mockImplementationOnce((command, args, options) => {
-      const script = Buffer.from(args.at(-1)!, 'base64').toString('utf16le')
-        .replace(`::WatchRuntime(${process.pid})`, `::WatchRuntime(${runtime.pid})`);
-      return launch(command, [...args.slice(0, -1), Buffer.from(script, 'utf16le').toString('base64')], options);
+      const file = args.at(-1)!;
+      const script = readFileSync(file, 'utf8');
+      writeFileSync(file, script.replace(`::WatchRuntime(${process.pid})`, `::WatchRuntime(${runtime.pid})`));
+      return launch(command, args, options);
     });
     syncBuiltinESMExports();
     const host = startWindowsDrainGit(process.env);

@@ -346,16 +346,7 @@ function ensureMergerWorktree(repoRoot: string, mergerPath: string, leaderBranch
   });
 }
 
-async function fetchLeaderBranch(worktreePath: string, leaderBranch: string, drain?: Drain): Promise<void> {
-  // A local-only team can merge without origin. A configured remote failing during drain is actionable.
-  if (drain) {
-    const remotes = await drain.git(worktreePath, 'remote');
-    if (!remotes.split('\n').includes('origin')) return;
-    // Drain merges pinned local commits. Ignore fetch mappings so cancellation
-    // cannot strand locks on shared remote-tracking refs.
-    await drain.git(worktreePath, 'fetch', '--no-tags', '--refmap=', '--no-recurse-submodules', 'origin', leaderBranch);
-    return;
-  }
+function fetchLeaderBranch(worktreePath: string, leaderBranch: string): void {
   try {
     gitOutput(worktreePath, 'fetch', '--no-tags', 'origin', leaderBranch);
   } catch {
@@ -567,7 +558,7 @@ export async function startMergeOrchestrator(
         await pauseHookViaSentinel(wtPath);
         pausedHere = true;
         if (!canProcess(other)) continue;
-        await fetchLeaderBranch(wtPath, leaderBranchName);
+        fetchLeaderBranch(wtPath, leaderBranchName);
         if (!await tipsMatch(other, tips) || !canProcess(other) || !isHookPaused(wtPath) || rebaseStateDir(wtPath)
             || gitOutput(wtPath, 'symbolic-ref', '--quiet', 'HEAD') !== `refs/heads/${other.workerBranch}`) {
           continue;
@@ -759,8 +750,8 @@ export async function startMergeOrchestrator(
         }
         if (status === 'unknown') return 'worker-base-unknown';
 
-        await fetchLeaderBranch(mergerPath, leaderBranchName, drain);
         if (drain) await drain.prepareCheckout(tips.leaderSha, tree, workerSha);
+        else fetchLeaderBranch(mergerPath, leaderBranchName);
         if (await rebaseDir()) return 'rebase-in-progress';
         if (isHookPaused(wtPath) || !await tipsMatch(entry, tips, drain) || !await onLeader()) {
           return 'worker-base-unknown';
