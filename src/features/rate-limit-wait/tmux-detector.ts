@@ -1253,6 +1253,30 @@ function windowsShellScript(name: string, commandLine: string): string | null {
   return file === -1 ? null : (words[file + 1] ?? null);
 }
 
+/** Whether the shell was started with a script or a `-c` command, not as a plain interactive shell. */
+function shellRunsCommand(shellPid: string): boolean {
+  const argv = execFileSync('ps', ['-o', 'args=', '-p', shellPid], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+    timeout: 3000,
+  })
+    .trim()
+    .split(/\s+/)
+    .slice(1);
+  return argv.some((arg) => /^-[a-zA-Z]*c/.test(arg) || !arg.startsWith('-'));
+}
+
+/** Whether any process has the shell as its parent. */
+function shellHasChild(shellPid: string): boolean {
+  return execFileSync('ps', ['-A', '-o', 'ppid='], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+    timeout: 3000,
+  })
+    .split('\n')
+    .some((line) => line.trim() === shellPid);
+}
+
 /** True when a job other than the shell itself holds the terminal of the pane's shell; null when ps cannot tell. */
 function shellHasForegroundJob(shellPid: string): boolean | null {
   if (!/^\d+$/.test(shellPid)) {
@@ -1270,7 +1294,10 @@ function shellHasForegroundJob(shellPid: string): boolean | null {
       return null;
     }
     // tpgid is -1 when the process has no controlling terminal.
-    return Number(tpgid) < 0 ? null : tpgid !== pgid;
+    if (Number(tpgid) < 0) return null;
+    if (tpgid !== pgid) return true;
+    // A script or `-c` shell runs its child in its own group, so the terminal's group does not show the child.
+    return shellRunsCommand(shellPid) && shellHasChild(shellPid);
   } catch {
     return null;
   }
