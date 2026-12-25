@@ -555,7 +555,8 @@ describe('probe profile: the Codex home the worker starts with', () => {
     withEnv({ OMC_TEAM_WORKER_PERMISSIONS: 'probe', CODEX_HOME: leaderHome, OMC_TEAM_WORKER_ENV_PASSTHROUGH: 'OMC_X, CODEX_HOME', HOME: home, USERPROFILE: home }, () => {
       const permission = resolveWorkerPermission({ agentType: 'codex', role: 'critic', cwd: home, stateRoot });
       expect(permission.mode).toBe('native');
-      expect(permission.flags).toEqual([]);
+      // A native codex launch carries only the state root, which the worker writes its protocol files to.
+      expect(permission.flags).toEqual(['--add-dir', stateRoot]);
     });
     expect(readFileSync(join(stateRoot, 'permission-probe.log'), 'utf8')).toContain(
       'codex OMC_TEAM_WORKER_ENV_PASSTHROUGH names CODEX_HOME and the role has no account',

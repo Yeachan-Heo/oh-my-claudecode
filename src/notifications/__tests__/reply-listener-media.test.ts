@@ -76,6 +76,9 @@ vi.mock("../../features/rate-limit-wait/tmux-detector.js", async (importOriginal
   ...(await importOriginal<typeof import("../../features/rate-limit-wait/tmux-detector.js")>()),
   capturePaneContent: () => "$ ready",
   sendToPane: (paneId: string, text: string, enter: boolean) => mockSendToPane(paneId, text, enter),
+  // The ingress queue drain sends through the outcome form.
+  sendToPaneOutcome: (paneId: string, text: string, enter = true) =>
+    mockSendToPane(paneId, text, enter) ? "delivered" : "not_attempted",
 }));
 
 const mockTmuxExec = vi.fn((_args: string[], _options?: unknown) => "");
