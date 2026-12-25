@@ -809,6 +809,34 @@ describe('buildTmuxClaudeCommand — pane process identity (issue #4005)', () =>
     }
   });
 
+  it('unsets stale Windows variables in the outer shell, before the cmd wrapper', () => {
+    const originalPlatform = process.platform;
+    const originalEnv = { ...process.env };
+    const originalNativeWindowsImplementation = vi.mocked(isNativeWindowsShell).getMockImplementation();
+
+    try {
+      for (const name of Object.keys(process.env)) delete process.env[name];
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+      vi.mocked(isNativeWindowsShell).mockReturnValue(true);
+
+      const command = buildTmuxClaudeCommand([]);
+      const wrapperIndex = command.indexOf('/d /s /c "');
+      expect(wrapperIndex).toBeGreaterThan(0);
+      // The unset runs in the outer shell; inside the cmd wrapper it would not reach the guarded chain.
+      expect(command.slice(0, wrapperIndex)).toContain('set "CLAUDE_CONFIG_DIR=" & ');
+      expect(command.slice(wrapperIndex)).not.toContain('set "CLAUDE_CONFIG_DIR=" & ');
+    } finally {
+      for (const name of Object.keys(process.env)) delete process.env[name];
+      Object.assign(process.env, originalEnv);
+      Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
+      if (originalNativeWindowsImplementation) {
+        vi.mocked(isNativeWindowsShell).mockImplementation(originalNativeWindowsImplementation);
+      } else {
+        vi.mocked(isNativeWindowsShell).mockReset();
+      }
+    }
+  });
+
   it('sets NoDefaultCurrentDirectoryInExePath=1 in the Windows launch command before where claude check', () => {
     const originalPlatform = process.platform;
     const originalEnv = { ...process.env };
