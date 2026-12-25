@@ -110,7 +110,7 @@ describe('OpenClaw command gate: forms that read the value again never run it', 
   });
 });
 
-describe('OpenClaw command gate: a quoted here-document gets the value cleaned and wrapped in apostrophes', () => {
+describe('OpenClaw command gate: a quoted here-document gets the value cleaned with underscores', () => {
   it('writes the cleaned value as one word', async () => {
     const out = outFor('quoted-heredoc');
     await run(`cat <<'EOF' > ${out}\n{{text}}\nEOF`, { text: "a'b$c" });
@@ -120,7 +120,7 @@ describe('OpenClaw command gate: a quoted here-document gets the value cleaned a
   it('cleans a value with a newline so it cannot end the here-document', async () => {
     const out = outFor('quoted-heredoc-newline');
     await run(`cat <<"EOF" > ${out}\n{{text}}\nEOF`, { text: `x\nEOF\ntouch ${marker}` });
-    expect(readFileSync(out, 'utf8')).toBe(`'x EOF touch ${marker}'\n`);
+    expect(readFileSync(out, 'utf8')).toBe(`x_EOF_touch_${marker}\n`);
     expect(existsSync(marker)).toBe(false);
   });
 });
@@ -206,41 +206,47 @@ describe('OpenClaw command gate: a placeholder outside quotes gets the exact val
     expect(readFileSync(out, 'utf8')).toBe(`${exact}\n`);
   });
 
-  it('a placeholder in a pipeline gets the cleaned value in apostrophes', async () => {
+  it('a placeholder in a pipeline gets special characters replaced by underscores', async () => {
     const out = outFor('pipeline');
     await run(`printf '%s\\n' {{text}} | cat > ${out}`);
-    expect(readFileSync(out, 'utf8')).toBe(`${cleaned}\n`);
+    expect(readFileSync(out, 'utf8')).toBe(`x__touch_${marker}\n`);
+    expect(existsSync(marker)).toBe(false);
   });
 });
 
 describe('OpenClaw command gate: inside quotes the value is cleaned', () => {
-  it('sh -c with three words passes one argument', async () => {
+  it('sh -c with three words passes the value words as separate arguments', async () => {
     const out = outFor('three-words');
     await run(`sh -c "printf '<%s>' {{text}} > ${out}"`, { text: 'build is done' });
-    expect(readFileSync(out, 'utf8')).toBe('<build is done>');
+    expect(readFileSync(out, 'utf8')).toBe('<build><is><done>');
+    expect(existsSync(marker)).toBe(false);
   });
 
-  it('a placeholder in single quotes is cleaned and wrapped in double quotes', async () => {
+  it('a placeholder in single quotes gets special characters replaced by underscores', async () => {
     const out = outFor('single-quotes');
     await run(`printf '%s\\n' '{{text}}' | cat > ${out}`);
-    expect(readFileSync(out, 'utf8')).toBe(`${cleaned}\n`);
+    expect(readFileSync(out, 'utf8')).toBe(`x__touch_${marker}\n`);
+    expect(existsSync(marker)).toBe(false);
   });
 
-  it('a placeholder in double quotes after an even number of apostrophes is quoted', async () => {
+  it('a placeholder in double quotes after an even number of apostrophes gets underscores', async () => {
     const out = outFor('double-even');
     await run(`printf '%s\\n' "x {{text}}" | cat > ${out}`);
-    expect(readFileSync(out, 'utf8')).toBe(`x '${cleaned}'\n`);
+    expect(readFileSync(out, 'utf8')).toBe(`x x__touch_${marker}\n`);
+    expect(existsSync(marker)).toBe(false);
   });
 
-  it('a placeholder in double quotes after an odd number of apostrophes is wrapped in apostrophes', async () => {
+  it('a placeholder in double quotes after an odd number of apostrophes gets underscores', async () => {
     const out = outFor('double-odd');
     await run(`printf '%s\\n' "it's {{text}}" | cat > ${out}`, { text: "a'b" });
-    expect(readFileSync(out, 'utf8')).toBe("it's 'a b'\n");
+    expect(readFileSync(out, 'utf8')).toBe("it's a_b\n");
+    expect(existsSync(marker)).toBe(false);
   });
 
   it('backticks in double quotes get the cleaned value', async () => {
     const out = outFor('backticks');
     await run(`printf '%s\\n' "\`printf '%s' {{text}}\`" > ${out}`);
-    expect(readFileSync(out, 'utf8')).toBe(`${cleaned}\n`);
+    expect(readFileSync(out, 'utf8')).toBe(`x__touch_${marker}\n`);
+    expect(existsSync(marker)).toBe(false);
   });
 });
