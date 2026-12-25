@@ -129,8 +129,6 @@ Session replay records agent lifecycle events as JSONL for post-session analysis
 |-------|-------------|
 | `agent_start` | Agent spawned with task info |
 | `agent_stop` | Agent completed/failed with duration |
-| `tool_start` | Tool invocation begins |
-| `tool_end` | Tool completes with timing |
 | `file_touch` | File modified by agent |
 | `intervention` | System intervention triggered |
 
@@ -141,8 +139,6 @@ Replay data is stored at: `.omc/state/agent-replay-{sessionId}.jsonl`
 Each line is a JSON event:
 ```json
 {"t":0.0,"agent":"a1b2c3d","agent_type":"executor","event":"agent_start","task":"Implement feature","parent_mode":"team"}
-{"t":5.2,"agent":"a1b2c3d","event":"tool_start","tool":"Read"}
-{"t":5.4,"agent":"a1b2c3d","event":"tool_end","tool":"Read","duration_ms":200,"success":true}
 ```
 
 #### Analyzing Replay Data
@@ -154,16 +150,9 @@ const summary = getReplaySummary(process.cwd(), sessionId);
 
 console.log(`Duration: ${summary.duration_seconds}s`);
 console.log(`Agents: ${summary.agents_spawned} spawned, ${summary.agents_completed} completed`);
-console.log(`Bottlenecks:`, summary.bottlenecks);
 console.log(`Files touched:`, summary.files_touched);
 ```
 
-#### Bottleneck Detection
-
-The replay system automatically identifies bottlenecks:
-- Tools averaging >1s with 2+ calls
-- Per-agent tool timing analysis
-- Sorted by impact (highest avg time first)
 
 ---
 
@@ -380,15 +369,13 @@ tail -20 .omc/state/agent-replay-*.jsonl
 
 The default cost limit per agent is $1.00 USD. Agents exceeding this trigger warnings.
 
-### 5. Review Bottlenecks Regularly
+### 5. Review Session Replay
 
 After completing complex tasks, check the replay summary:
 
 ```typescript
 const summary = getReplaySummary(cwd, sessionId);
-if (summary.bottlenecks.length > 0) {
-  console.log('Consider optimizing:', summary.bottlenecks[0]);
-}
+console.log('Agents spawned:', summary.agents_spawned);
 ```
 
 ---
@@ -493,7 +480,6 @@ getAgentObservatory(directory: string): { header, lines, summary }
 // Recording
 recordAgentStart(directory, sessionId, agentId, agentType, task?, parentMode?, model?): void
 recordAgentStop(directory, sessionId, agentId, agentType, success, durationMs?): void
-recordToolEvent(directory, sessionId, agentId, toolName, eventType, durationMs?, success?): void
 recordFileTouch(directory, sessionId, agentId, filePath): void
 
 // Analysis

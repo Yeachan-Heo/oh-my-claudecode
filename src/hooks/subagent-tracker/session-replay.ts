@@ -2,7 +2,7 @@
  * Session Replay Module
  *
  * Records agent lifecycle events as JSONL for timeline visualization
- * and post-session bottleneck analysis.
+ * and post-session analysis.
  *
  * Events are appended to: .omc/state/agent-replay-{sessionId}.jsonl
  */
@@ -16,7 +16,7 @@ import { getOmcRoot, resolveSessionStateAnchor } from '../../lib/worktree-paths.
 // ============================================================================
 
 export type ReplayEventType =
-  | 'agent_start' | 'agent_stop' | 'tool_start' | 'tool_end'
+  | 'agent_start' | 'agent_stop'
   | 'file_touch' | 'intervention' | 'error'
   | 'hook_fire' | 'hook_result'
   | 'keyword_detected' | 'skill_activated' | 'skill_invoked'
@@ -112,11 +112,8 @@ export interface ReplaySummary {
     partial?: boolean;
     token_limit_exceeded?: boolean;
   }>;
-  tool_summary: Record<string, { count: number; total_ms: number; avg_ms: number; max_ms: number }>;
-  bottlenecks: Array<{ tool: string; agent: string; avg_ms: number }>;
   timeline_range: { start: number; end: number };
   files_touched: string[];
-  hooks_fired?: number;
   keywords_detected?: string[];
   skills_activated?: string[];
   skills_invoked?: string[];
@@ -318,27 +315,6 @@ export function recordAgentStop(
 }
 
 /**
- * Record tool execution event
- */
-export function recordToolEvent(
-  directory: string,
-  sessionId: string,
-  agentId: string,
-  toolName: string,
-  eventType: 'tool_start' | 'tool_end',
-  durationMs?: number,
-  success?: boolean
-): void {
-  appendReplayEvent(directory, sessionId, {
-    agent: agentId.substring(0, 7),
-    event: eventType,
-    tool: toolName,
-    duration_ms: durationMs,
-    success,
-  });
-}
-
-/**
  * Record file touch event
  */
 export function recordFileTouch(
@@ -449,8 +425,6 @@ export function getReplaySummary(directory: string, sessionId: string): ReplaySu
     agents_spawned: 0,
     agents_completed: 0,
     agents_failed: 0,
-    tool_summary: Object.create(null),
-    bottlenecks: [],
     timeline_range: { start: 0, end: 0 },
     files_touched: [],
   };
@@ -468,7 +442,6 @@ export function getReplaySummary(directory: string, sessionId: string): ReplaySu
     by_class: Object.create(null) as Record<string, number>,
     by_tool: Object.create(null) as Record<string, number>,
   };
-  const agentToolTimings = new Map<string, Map<string, number[]>>();
   // Track agent types for breakdown and cycle detection
   const agentTypeStats = new Map<string, { count: number; total_ms: number; models: Set<string> }>();
   const agentTypeSequence: string[] = [];
@@ -516,32 +489,6 @@ export function getReplaySummary(directory: string, sessionId: string): ReplaySu
           if (stats) stats.total_ms += event.duration_ms;
         }
         break;
-      case 'tool_end':
-        if (event.tool) {
-          if (!summary.tool_summary[event.tool]) {
-            summary.tool_summary[event.tool] = { count: 0, total_ms: 0, avg_ms: 0, max_ms: 0 };
-          }
-          const ts = summary.tool_summary[event.tool];
-          ts.count++;
-          if (typeof event.duration_ms === 'number') {
-            ts.total_ms += event.duration_ms;
-            ts.max_ms = Math.max(ts.max_ms, event.duration_ms);
-            ts.avg_ms = Math.round(ts.total_ms / ts.count);
-          }
-
-          // Track per-agent tool timings for bottleneck analysis
-          if (event.agent && typeof event.duration_ms === 'number') {
-            if (!agentToolTimings.has(event.agent)) {
-              agentToolTimings.set(event.agent, new Map());
-            }
-            const agentTools = agentToolTimings.get(event.agent)!;
-            if (!agentTools.has(event.tool)) {
-              agentTools.set(event.tool, []);
-            }
-            agentTools.get(event.tool)!.push(event.duration_ms);
-          }
-        }
-        break;
       case 'file_touch':
         if (event.file) filesSet.add(event.file);
         break;
@@ -549,10 +496,6 @@ export function getReplaySummary(directory: string, sessionId: string): ReplaySu
         toolErrors.total++;
         if (event.error_class) toolErrors.by_class[event.error_class] = (toolErrors.by_class[event.error_class] ?? 0) + 1;
         if (event.tool) toolErrors.by_tool[event.tool] = (toolErrors.by_tool[event.tool] ?? 0) + 1;
-        break;
-      case 'hook_fire':
-        if (!summary.hooks_fired) summary.hooks_fired = 0;
-        summary.hooks_fired++;
         break;
       case 'keyword_detected':
         if (!summary.keywords_detected) summary.keywords_detected = [];
@@ -608,21 +551,6 @@ export function getReplaySummary(directory: string, sessionId: string): ReplaySu
       summary.cycle_pattern = pattern;
     }
   }
-
-  // Find bottlenecks (tool+agent combos with highest avg time, min 2 calls)
-  for (const [agent, tools] of agentToolTimings) {
-    for (const [tool, durations] of tools) {
-      if (durations.length >= 2) {
-        const avg = Math.round(durations.reduce((a, b) => a + b, 0) / durations.length);
-        if (avg > 1000) { // Only flag tools averaging >1s
-          summary.bottlenecks.push({ tool, agent, avg_ms: avg });
-        }
-      }
-    }
-  }
-
-  // Sort bottlenecks by avg_ms descending
-  summary.bottlenecks.sort((a, b) => b.avg_ms - a.avg_ms);
 
   return summary;
 }

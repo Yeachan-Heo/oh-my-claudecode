@@ -59,7 +59,6 @@ describe('session friction report', () => {
     writeJsonl(join(replayDir, 'agent-replay-session-current.jsonl'), [
       { sessionId: 'session-current', event: 'agent_start', agent: 'agent-1', agent_type: 'executor' },
       { sessionId: 'session-current', event: 'agent_stop', agent: 'agent-1', agent_type: 'executor', success: false },
-      { sessionId: 'session-current', event: 'tool_end', agent: 'agent-1', tool: 'Bash', duration_ms: 2500 },
     ]);
   });
 
@@ -112,7 +111,6 @@ describe('session friction report', () => {
 
     const session = report.sessions.find((candidate) => candidate.sessionId === 'session-current');
     expect(session?.sources).toContain('omc-session-replay');
-    expect(session?.replayToolCalls).toBe(1);
   });
 
   it.each(['other-project', 'OTHER-PROJECT'])('scans transcripts for a named project filter outside the working directory (%s)', async (project) => {

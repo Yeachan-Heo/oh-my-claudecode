@@ -54,13 +54,9 @@ function formatEventType(event: string): string {
   const map: Record<string, string> = {
     agent_start: 'AGENT',
     agent_stop: 'AGENT',
-    tool_start: 'TOOL',
-    tool_end: 'TOOL',
     file_touch: 'FILE',
     intervention: 'INTERVENE',
     error: 'ERROR',
-    hook_fire: 'HOOK',
-    hook_result: 'HOOK',
     keyword_detected: 'KEYWORD',
     skill_activated: 'SKILL',
     skill_invoked: 'SKILL',
@@ -93,14 +89,6 @@ function formatTimelineEvent(event: ReplayEvent): string {
         if (event.duration_ms) detail += ` (${(event.duration_ms / 1000).toFixed(1)}s)`;
       }
       break;
-    case 'tool_start':
-      detail = `[${event.agent}] ${event.tool} started`;
-      break;
-    case 'tool_end':
-      detail = `[${event.agent}] ${event.tool}`;
-      if (event.duration_ms) detail += ` (${event.duration_ms}ms)`;
-      if (event.success === false) detail += ' FAILED';
-      break;
     case 'file_touch':
       detail = `[${event.agent}] ${event.file}`;
       break;
@@ -110,17 +98,6 @@ function formatTimelineEvent(event: ReplayEvent): string {
     case 'error':
       detail = `[${event.agent}] ${event.reason || 'unknown error'}`;
       break;
-    case 'hook_fire':
-      detail = `${event.hook} fired (${event.hook_event})`;
-      break;
-    case 'hook_result': {
-      detail = `${event.hook} result`;
-      const hookParts: string[] = [];
-      if (event.duration_ms) hookParts.push(`${event.duration_ms}ms`);
-      if (event.context_injected) hookParts.push(`context: ${event.context_length || '?'}B`);
-      if (hookParts.length) detail += ` (${hookParts.join(', ')})`;
-      break;
-    }
     case 'keyword_detected':
       detail = `"${event.keyword}" detected`;
       break;
@@ -143,28 +120,33 @@ function formatTimelineEvent(event: ReplayEvent): string {
   return `${time}  ${type} ${detail}`;
 }
 
-type FilterType = 'all' | 'hooks' | 'skills' | 'agents' | 'keywords' | 'tools' | 'modes' | 'errors';
+type FilterType = 'all' | 'skills' | 'agents' | 'keywords' | 'modes' | 'errors';
+
+/**
+ * Event types that no code writes any more. Replay files written before the removal can still hold them, so the
+ * timeline skips them instead of printing raw JSON.
+ */
+const RETIRED_EVENT_TYPES = new Set(['tool_start', 'tool_end', 'hook_fire', 'hook_result']);
 
 /**
  * Filter events by category
  */
 function filterEvents(events: ReplayEvent[], filter: FilterType): ReplayEvent[] {
-  if (filter === 'all') return events;
+  const live = events.filter(e => !RETIRED_EVENT_TYPES.has(e.event));
+  if (filter === 'all') return live;
 
   const filterMap: Record<FilterType, string[]> = {
     all: [],
-    hooks: ['hook_fire', 'hook_result'],
     skills: ['skill_activated', 'skill_invoked'],
     agents: ['agent_start', 'agent_stop'],
     keywords: ['keyword_detected'],
-    tools: ['tool_start', 'tool_end'],
     modes: ['mode_change'],
     errors: ['tool_error'],
   };
 
   const allowed = filterMap[filter];
-  if (!allowed) return events;
-  return events.filter(e => allowed.includes(e.event));
+  if (!allowed) return live;
+  return live.filter(e => allowed.includes(e.event));
 }
 
 // ============================================================================
@@ -172,7 +154,7 @@ function filterEvents(events: ReplayEvent[], filter: FilterType): ReplayEvent[] 
 // ============================================================================
 
 /**
- * Build a narrative execution flow from key events (skip tool_start/tool_end noise)
+ * Build a narrative execution flow from key events
  */
 function buildExecutionFlow(events: ReplayEvent[]): string[] {
   const flow: string[] = [];
@@ -226,15 +208,15 @@ function buildExecutionFlow(events: ReplayEvent[]): string[] {
 
 export const traceTimelineTool: ToolDefinition<{
   sessionId: z.ZodOptional<z.ZodString>;
-  filter: z.ZodOptional<z.ZodEnum<['all', 'hooks', 'skills', 'agents', 'keywords', 'tools', 'modes', 'errors']>>;
+  filter: z.ZodOptional<z.ZodEnum<['all', 'skills', 'agents', 'keywords', 'modes', 'errors']>>;
   last: z.ZodOptional<z.ZodNumber>;
   workingDirectory: z.ZodOptional<z.ZodString>;
 }> = {
   name: 'trace_timeline',
-  description: 'Show chronological agent flow trace timeline. Displays hooks, keywords, skills, agents, and tools in time order. Use filter to show specific event types.',
+  description: 'Show chronological agent flow trace timeline. Displays keywords, skills, agents, modes, and tool errors in time order. Use filter to show specific event types.',
   schema: {
     sessionId: z.string().optional().describe('Session ID (auto-detects latest if omitted)'),
-    filter: z.enum(['all', 'hooks', 'skills', 'agents', 'keywords', 'tools', 'modes', 'errors']).optional().describe('Filter to show specific event types (default: all)'),
+    filter: z.enum(['all', 'skills', 'agents', 'keywords', 'modes', 'errors']).optional().describe('Filter to show specific event types (default: all)'),
     last: z.number().optional().describe('Limit to last N events'),
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
   },
@@ -313,7 +295,7 @@ export const traceSummaryTool: ToolDefinition<{
   workingDirectory: z.ZodOptional<z.ZodString>;
 }> = {
   name: 'trace_summary',
-  description: 'Show aggregate statistics for an agent flow trace session. Includes hook stats, keyword frequencies, skill activations, mode transitions, and tool bottlenecks.',
+  description: 'Show aggregate statistics for an agent flow trace session. Includes agent activity, keyword frequencies, skill activations, mode transitions, and tool errors.',
   schema: {
     sessionId: z.string().optional().describe('Session ID (auto-detects latest if omitted)'),
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
@@ -395,13 +377,6 @@ export const traceSummaryTool: ToolDefinition<{
         lines.push('');
       }
 
-      // Hook stats
-      if (summary.hooks_fired) {
-        lines.push(`### Hooks`);
-        lines.push(`- **Hooks fired:** ${summary.hooks_fired}`);
-        lines.push('');
-      }
-
       // Keywords
       if (summary.keywords_detected && summary.keywords_detected.length > 0) {
         lines.push(`### Keywords Detected`);
@@ -437,27 +412,6 @@ export const traceSummaryTool: ToolDefinition<{
         lines.push(`- **Total:** ${summary.tool_errors.total}`);
         lines.push(`- **By class:** ${counts(summary.tool_errors.by_class)}`);
         lines.push(`- **By tool:** ${counts(summary.tool_errors.by_tool)}`);
-        lines.push('');
-      }
-
-      // Tool summary
-      const toolEntries = Object.entries(summary.tool_summary);
-      if (toolEntries.length > 0) {
-        lines.push(`### Tool Performance`);
-        lines.push('| Tool | Calls | Avg (ms) | Max (ms) | Total (ms) |');
-        lines.push('|------|-------|----------|----------|------------|');
-        for (const [tool, stats] of toolEntries.sort((a, b) => b[1].total_ms - a[1].total_ms)) {
-          lines.push(`| ${tool} | ${stats.count} | ${stats.avg_ms} | ${stats.max_ms} | ${stats.total_ms} |`);
-        }
-        lines.push('');
-      }
-
-      // Bottlenecks
-      if (summary.bottlenecks.length > 0) {
-        lines.push(`### Bottlenecks (>1s avg)`);
-        for (const b of summary.bottlenecks) {
-          lines.push(`- **${b.tool}** by agent \`${b.agent}\`: avg ${b.avg_ms}ms`);
-        }
         lines.push('');
       }
 
