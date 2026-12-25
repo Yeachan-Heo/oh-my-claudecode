@@ -1034,16 +1034,18 @@ function visionBridgePreCheck(targetPath, env = process.env) {
 // { continue: true } (its stdin read and state-root probe write nothing), so run.cjs writes that same line and starts no child.
 // The paths match readGlobalOmcConfig in scripts/lib/global-omc-config.mjs; that module is ESM and cannot be required here (sync decision).
 const CONTINUE_LINE = `${JSON.stringify({ continue: true })}\n`;
-function readGlobalOmcConfigSync(env = process.env) {
+function getGlobalOmcConfigCandidates(env = process.env) {
   const { homedir } = require('os');
   const explicitRoot = String(env.OMC_HOME ?? '').trim();
   const home = process.platform === 'win32' ? env.USERPROFILE || env.HOME || homedir() : env.HOME || homedir();
   const legacy = join(home, '.omc', 'config.json');
-  let candidates;
-  if (explicitRoot) candidates = [join(explicitRoot, 'config.json')];
-  else if (process.platform === 'win32' || process.platform === 'darwin') candidates = [legacy];
-  else candidates = [...new Set([join(env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'omc', 'config.json'), legacy])];
-  const configPath = candidates.find((candidate) => existsSync(candidate));
+  if (explicitRoot) return [join(explicitRoot, 'config.json')];
+  if (process.platform === 'win32' || process.platform === 'darwin') return [legacy];
+  return [...new Set([join(env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'omc', 'config.json'), legacy])];
+}
+
+function readGlobalOmcConfigSync(env = process.env) {
+  const configPath = getGlobalOmcConfigCandidates(env).find((candidate) => existsSync(candidate));
   if (configPath === undefined) return null;
   try {
     return JSON.parse(readFileSync(configPath, 'utf-8'));
