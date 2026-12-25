@@ -1,147 +1,53 @@
-import { describe, it, expect } from 'vitest';
+import { mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { claimSessionSummarySpawn } from '../hud/index.js';
 
-describe('BUG 1: session summary spawn guard with PID tracking', () => {
-  it('source has spawn timestamp guard preventing duplicate processes', async () => {
-    const { readFileSync } = await import('fs');
-    const { join } = await import('path');
-    const source = readFileSync(
-      join(process.cwd(), 'src/hud/index.ts'),
-      'utf-8',
-    );
+const WINDOW_MS = 120_000;
+const PID_MAX_MS = 15 * 60_000;
+const DEAD_PID = 2147483647;
 
-    // Should track the last spawn timestamp
-    expect(source).toContain('lastSummarySpawnTimestamp');
+let stateDir: string;
 
-    // Should check elapsed time before spawning
-    expect(source).toMatch(/now\s*-\s*lastSummarySpawnTimestamp/);
+beforeEach(() => {
+  stateDir = mkdtempSync(join(tmpdir(), 'hud-summary-claim-'));
+});
 
-    // Should have a guard window (120s)
-    expect(source).toContain('120_000');
+afterEach(() => {
+  rmSync(stateDir, { recursive: true, force: true });
+});
+
+/** Writes the stamp the HUD keeps for one session, so a test can set its age and child PID. */
+function writeStamp(sessionId: string, at: number, pid: number): void {
+  writeFileSync(join(stateDir, `session-summary-spawn-${sessionId}.json`), JSON.stringify({ at, pid }));
+}
+
+describe('claimSessionSummarySpawn', () => {
+  it('claims a fresh session once and refuses a second claim inside the window', () => {
+    expect(claimSessionSummarySpawn(stateDir, 'sess-a')).toBe(true);
+    expect(claimSessionSummarySpawn(stateDir, 'sess-a')).toBe(false);
   });
 
-  it('source tracks spawned process PID', async () => {
-    const { readFileSync } = await import('fs');
-    const { join } = await import('path');
-    const source = readFileSync(
-      join(process.cwd(), 'src/hud/index.ts'),
-      'utf-8',
-    );
-
-    // Should have a module-level PID tracking variable
-    expect(source).toContain('summaryProcessPid');
-
-    // Should check PID liveness with process.kill(pid, 0)
-    expect(source).toMatch(/process\.kill\(summaryProcessPid,\s*0\)/);
-
-    // Should store child.pid after spawn
-    expect(source).toContain('summaryProcessPid = child.pid');
+  it('allows a claim after the window when the recorded child is gone', () => {
+    writeStamp('sess-a', Date.now() - WINDOW_MS - 1_000, DEAD_PID);
+    expect(claimSessionSummarySpawn(stateDir, 'sess-a')).toBe(true);
   });
 
-  it('source exports _resetSummarySpawnTimestamp for testing', async () => {
-    const { readFileSync } = await import('fs');
-    const { join } = await import('path');
-    const source = readFileSync(
-      join(process.cwd(), 'src/hud/index.ts'),
-      'utf-8',
-    );
-
-    expect(source).toContain('export function _resetSummarySpawnTimestamp');
+  it('refuses a claim while the recorded child is alive and the stamp is younger than the PID limit', () => {
+    writeStamp('sess-a', Date.now() - WINDOW_MS - 1_000, process.pid);
+    expect(claimSessionSummarySpawn(stateDir, 'sess-a')).toBe(false);
   });
 
-  it('source exports _getSummaryProcessPid for testing', async () => {
-    const { readFileSync } = await import('fs');
-    const { join } = await import('path');
-    const source = readFileSync(
-      join(process.cwd(), 'src/hud/index.ts'),
-      'utf-8',
-    );
-
-    expect(source).toContain('export function _getSummaryProcessPid');
+  it('ignores a live child PID once the stamp is older than the PID limit, so a reused PID cannot block forever', () => {
+    writeStamp('sess-a', Date.now() - PID_MAX_MS - 1_000, process.pid);
+    expect(claimSessionSummarySpawn(stateDir, 'sess-a')).toBe(true);
   });
 
-  it('guard returns early before spawn when within window', async () => {
-    const { readFileSync } = await import('fs');
-    const { join } = await import('path');
-    const source = readFileSync(
-      join(process.cwd(), 'src/hud/index.ts'),
-      'utf-8',
-    );
-
-    // The function should return early if within the window
-    const fnStart = source.indexOf('function spawnSessionSummaryScript');
-    const fnBody = source.slice(fnStart, fnStart + 800);
-    expect(fnBody).toContain('return;');
-    expect(fnBody).toContain('lastSummarySpawnTimestamp = now');
-  });
-
-  it('PID liveness check prevents second spawn when process is alive', () => {
-    // Simulate the PID tracking logic with the current process (alive)
-    let pid: number | null = process.pid;
-    let spawnAllowed = true;
-
-    if (pid !== null) {
-      try {
-        process.kill(pid, 0);
-        // Process is still alive — skip spawn
-        spawnAllowed = false;
-      } catch {
-        pid = null;
-      }
-    }
-
-    expect(spawnAllowed).toBe(false);
-  });
-
-  it('dead PID allows respawn', () => {
-    // Use a PID that is almost certainly dead
-    let pid: number | null = 2147483647;
-    let spawnAllowed = true;
-
-    if (pid !== null) {
-      try {
-        process.kill(pid, 0);
-        // Process alive — block
-        spawnAllowed = false;
-      } catch {
-        // Process dead — allow respawn
-        pid = null;
-      }
-    }
-
-    expect(spawnAllowed).toBe(true);
-    expect(pid).toBeNull();
-  });
-
-  it('null PID allows spawn (no previous process tracked)', () => {
-    let pid: number | null = null;
-    let spawnAllowed = true;
-
-    if (pid !== null) {
-      try {
-        process.kill(pid, 0);
-        spawnAllowed = false;
-      } catch {
-        pid = null;
-      }
-    }
-
-    // No PID tracked, should allow spawn
-    expect(spawnAllowed).toBe(true);
-  });
-
-  it('PID is cleared on spawn failure in source', async () => {
-    const { readFileSync } = await import('fs');
-    const { join } = await import('path');
-    const source = readFileSync(
-      join(process.cwd(), 'src/hud/index.ts'),
-      'utf-8',
-    );
-
-    // Find the catch block in spawn section
-    const fnStart = source.indexOf('function spawnSessionSummaryScript');
-    const fnBody = source.slice(fnStart, fnStart + 1500);
-
-    // The catch block should clear summaryProcessPid
-    expect(fnBody).toMatch(/catch[\s\S]*?summaryProcessPid\s*=\s*null/);
+  it('keeps one stamp per session, so a claim for another session in the same repo is not blocked', () => {
+    expect(claimSessionSummarySpawn(stateDir, 'sess-a')).toBe(true);
+    expect(claimSessionSummarySpawn(stateDir, 'sess-b')).toBe(true);
+    expect(claimSessionSummarySpawn(stateDir, 'sess-a')).toBe(false);
+    expect(claimSessionSummarySpawn(stateDir, 'sess-b')).toBe(false);
   });
 });

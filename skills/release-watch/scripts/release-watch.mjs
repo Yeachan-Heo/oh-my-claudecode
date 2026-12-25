@@ -294,7 +294,7 @@ async function readStateAt(path, tag) {
   if (
     !REPO_PATTERN.test(state.repo) ||
     !TAG_PATTERN.test(state.tag) ||
-    !SEMVER_PATTERN.test(state.version) ||
+    (state.version !== null && !SEMVER_PATTERN.test(state.version)) ||
     (state.package !== null && !NPM_NAME_PATTERN.test(state.package))
   ) {
     throw new Error(`${path} has values that are not valid for a release watch`);
