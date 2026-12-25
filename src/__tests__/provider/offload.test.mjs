@@ -115,6 +115,28 @@ describe.skipIf(process.platform === 'win32')('offload worker (provider-offload.
     expect(ledger[0]).not.toContain('HEAD-MARK');
   }, SLOW);
 
+  it('masks known secret shapes before the files reach the provider, and generate refuses such a template', SLOW, async () => {
+    const context = await setup();
+    const token = `ghp_${'a1B2'.repeat(9)}`;
+    const pem = `-----BEGIN OPENSSH PRIVATE KEY-----\n${'b3BlbnNzaC1rZXktdjEA\n'.repeat(400)}`;
+    writeFileSync(join(context.project, 'app.yml'), `name: demo\ntoken: ${token}\npassword: "hunter2-hunter2"\n`);
+    writeFileSync(join(context.project, 'id_ed25519'), `${pem}-----END OPENSSH PRIVATE KEY-----\n`);
+    const result = await run(context, { task: 'sum', text: 'what is here', files: ['app.yml', 'id_ed25519'] });
+    expect(result.code).toBe(0);
+    const sent = JSON.stringify(context.provider.requests);
+    expect(sent).toContain('name: demo');
+    expect(sent).not.toContain(token);
+    expect(sent).not.toContain('hunter2');
+    expect(sent).not.toContain('b3BlbnNzaC1rZXktdjEA');
+
+    const before = context.provider.requests.length;
+    const refused = await run(context, { task: 'gen', text: 'same again', files: ['app.yml'], target: 'out.yml' });
+    expect(refused.code).toBe(2);
+    expect(refused.answer.error).toContain('suspected secret');
+    expect(context.provider.requests.length).toBe(before);
+    expect(existsSync(join(context.project, 'out.yml'))).toBe(false);
+  });
+
   it('digest sends the log file to the model', async () => {
     const ctx = await setup();
     writeFileSync(join(ctx.project, 'build.log'), 'src/a.ts(3,1): error TS2304: Cannot find name "x".\n');

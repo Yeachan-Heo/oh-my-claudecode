@@ -1216,9 +1216,16 @@ describe('the staging folder', () => {
     expect(staged()).toEqual([]);
   });
 
-  it('is removed when consent is refused', async () => {
+  it('keeps the page for review when consent is not given, and removes it at the publish', async () => {
     const result = await run(CLOUD_ENV, refusedFetch(), false);
     expect(result.exitCode).toBe(2);
+    expect(staged()).toEqual(['publish-preview-session-abc']);
+    const page = join(root, '.omc', 'publish-preview-session-abc', 'site', 'index.html');
+    expect(result.lines).toContain(`Preview: ${page}`);
+    expect(readFileSync(page, 'utf8')).toContain('&lt;script&gt;');
+    expect(readFileSync(page, 'utf8')).not.toContain('sk-ant-api03');
+
+    expect((await run(CLOUD_ENV, cloudflareFake({ projectStatus: 200 }).fetchFn, true)).exitCode).toBe(0);
     expect(staged()).toEqual([]);
   });
 });
