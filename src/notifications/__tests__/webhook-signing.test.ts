@@ -10,7 +10,7 @@ import type { AddressInfo } from "node:net";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { verifySignature } from "../../factory/listener.js";
+import { verifySignature } from "../../lib/hmac-signature.js";
 import { sendWebhook } from "../dispatcher.js";
 import type { NotificationPayload } from "../types.js";
 

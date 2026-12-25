@@ -16,7 +16,7 @@
  * never holds up another delivery.
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { verifySignature } from "../factory/listener.js";
+import { verifySignature } from "../lib/hmac-signature.js";
 import { appendEvent as appendLedgerEvent, compactLedger, type LedgerInput } from "../notifications/ledger.js";
 
 export const RELAY_DEFAULT_PORT = 25295;
