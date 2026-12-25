@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
+import * as nodeFs from 'node:fs';
 import { preserveDirtyWorktree } from '../../scripts/lib/preserve-worktree.mjs';
 
 const GIT_ENV = {
@@ -36,6 +37,16 @@ function makeRepo() {
 }
 
 describe('preserveDirtyWorktree called from a subdirectory of a work tree', () => {
+  it('normalizes the paths that a git clean from a subdirectory lists with .., so the manifest holds no .. segment', () => {
+    const repo = makeRepo();
+    writeFileSync(join(repo, 'top.txt'), 'x\n');
+    const result = preserveDirtyWorktree(join(repo, 'sub'), { cleanArgs: ['-fdx', '..'] });
+    const manifest = JSON.parse(nodeFs.readFileSync(join(result.path, 'manifest.json'), 'utf8'));
+    const paths = manifest.untracked.map((entry) => entry.path);
+    expect(paths).toContain('top.txt');
+    expect(paths.filter((path) => path.split('/').includes('..'))).toEqual([]);
+  });
+
   it('snapshots the git changes of the whole work tree', () => {
     const repo = makeRepo();
     writeFileSync(join(repo, 'sub', 'a.txt'), 'two\n');

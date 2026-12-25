@@ -27,7 +27,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, posix, resolve } from 'node:path';
 import { TextDecoder } from 'node:util';
 import { BOUNDED_GIT_TIMEOUT_MS } from './bounded-git-timeout.mjs';
 
@@ -308,7 +308,8 @@ function cleanPaths(dir, cleanArgs) {
   const paths = [];
   for (const line of out.split('\n')) {
     if (!line.startsWith('Would remove ')) continue;
-    const path = prefix + unquoteGitPath(line.slice('Would remove '.length).replace(/\/$/, '')).replace(/\/$/, '');
+    // Normalized, so a path that goes up with .. (git names those from a subdirectory) reaches the .omc filter as the path it is.
+    const path = posix.normalize(prefix + unquoteGitPath(line.slice('Would remove '.length).replace(/\/$/, '')).replace(/\/$/, ''));
     if (path === '.omc' || path.startsWith('.omc/')) continue;
     paths.push(path);
   }
