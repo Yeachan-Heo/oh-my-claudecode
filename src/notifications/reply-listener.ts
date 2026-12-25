@@ -119,6 +119,7 @@ import { getReplyConfig, parseMentionAllowedMentions } from "./config.js";
 import { loadSecretsHelper } from "./secrets-helper.js";
 import { keyShapesEnabled, redactedPrefix, redactedPreview, redactTokens } from "./redact.js";
 import { paneAcceptsReply } from "../team/pane-readiness.js";
+import { INGRESS_MAX_ATTEMPTS } from "./ingress-queue.js";
 import {
   getProcessStartIdentity,
   isProcessAlive,
@@ -1499,6 +1500,37 @@ export async function sendInterruptToPane(paneId: string): Promise<boolean> {
   }
 }
 
+/** The chat text for a reply the pane did not take. After an `unconfirmed` send, part of it may have been typed. */
+export function replyRefusalText(outcome: PaneSendOutcome): string {
+  return outcome === "unconfirmed"
+    ? "Part of your reply may have reached the agent. Check the agent's panel before sending it again."
+    : "Your reply was not delivered to the agent. Send it again when the agent is idle.";
+}
+
+/** Tells the chat of a queued reply that the pane did not take it. Only Telegram chats are told so far. */
+async function refuseIngress(
+  config: ReplyListenerDaemonConfig,
+  payload: IngressPayload,
+  outcome: PaneSendOutcome,
+): Promise<void> {
+  if (payload.platform === "telegram") {
+    await sendTelegramReply(config, Number(payload.messageRef), replyRefusalText(outcome));
+  }
+}
+
+/** Sends one reply and reports its outcome; `unconfirmed` means some keys were typed into the pane. */
+export async function injectReplyResult(
+  paneId: string,
+  text: string,
+  platform: string,
+  config: ReplyListenerDaemonConfig,
+  mapping?: SessionMapping,
+): Promise<PaneSendOutcome> {
+  return injectReplyOutcome(paneId, text, platform, config, mapping, (pane, value) =>
+    sendToPane(pane, value, true) ? "delivered" : "not_attempted",
+  );
+}
+
 /** Sends one reply; `sendText` types the text into a tmux pane and reports how far it got. */
 async function injectReplyOutcome(
   paneId: string,
@@ -1773,9 +1805,14 @@ async function drainIngressQueue(
     );
     if (outcome === "unconfirmed") {
       log(`WARN: Reply for pane ${payload.paneId} may have reached the pane, not retried`);
+      await refuseIngress(config, payload, outcome);
       return "dead";
     }
-    if (outcome !== "delivered") return "retry";
+    if (outcome !== "delivered") {
+      // The row goes dead after its last attempt, so the chat hears about the refusal once.
+      if (row.attempts + 1 >= INGRESS_MAX_ATTEMPTS) await refuseIngress(config, payload, outcome);
+      return "retry";
+    }
     state.messagesInjected++;
     await acknowledgeIngress(config, payload);
     return "delivered";
@@ -2310,24 +2347,20 @@ export async function pollTelegram(
       writeDaemonState(state);
 
       // Inject reply
-      const success = await injectReply(
+      const outcome = await injectReplyResult(
         mapping.tmuxPaneId,
         text,
         "telegram",
         config,
         mapping,
       );
-      if (success) {
+      if (outcome === "delivered") {
         state.messagesInjected++;
 
         await acknowledgeTelegramInjection(config, msg.message_id, text);
       } else {
         // The sender learns that the reply did not reach the agent, through the same chat path as the confirmation.
-        await sendTelegramReply(
-          config,
-          msg.message_id,
-          "Your reply was not delivered to the agent. Send it again when the agent is idle.",
-        );
+        await sendTelegramReply(config, msg.message_id, replyRefusalText(outcome));
         state.errors++;
       }
     }
@@ -2400,20 +2433,21 @@ async function handleTelegramVoice(
       log(`${label} produced no text; nothing injected`);
       return;
     }
-    const success = await injectReply(
+    const outcome = await injectReplyResult(
       mapping.tmuxPaneId,
       `[voice] ${transcript.text}`,
       "telegram",
       config,
       mapping,
     );
-    if (success) {
+    if (outcome === "delivered") {
       state.messagesInjected++;
       state.voiceOrigin = { at: new Date().toISOString(), sessionId: mapping.sessionId };
       writeDaemonState(state);
       await acknowledgeTelegramInjection(config, messageId, `[voice] ${transcript.text}`);
     } else {
       state.errors++;
+      await sendTelegramReply(config, messageId, replyRefusalText(outcome));
     }
   } catch (error) {
     log(`${label} dropped: ${error instanceof Error ? error.message : String(error)}`);
