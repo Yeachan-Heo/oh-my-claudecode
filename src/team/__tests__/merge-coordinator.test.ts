@@ -3,8 +3,109 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { execFileSync } from 'child_process';
-import { checkMergeConflicts, mergeWorkerBranch, mergeAllWorkerBranches, configureHarnessMergeAttributes, HARNESS_MERGE_PATHS } from '../merge-coordinator.js';
+import { checkMergeConflicts, mergeWorkerBranch, mergeAllWorkerBranches, configureHarnessMergeAttributes, removeHarnessMergeAttributes, HARNESS_MERGE_PATHS } from '../merge-coordinator.js';
 import { createWorkerWorktree, cleanupTeamWorktrees } from '../git-worktree.js';
+
+describe('harness merge ledger', () => {
+  let repoDir: string;
+
+  const ledgerPath = (): string => join(repoDir, '.git', 'omc-harness-merge.json');
+  const attributesText = (): string => readFileSync(join(repoDir, '.git', 'info', 'attributes'), 'utf-8');
+  const localDriver = (): string | undefined => {
+    try {
+      return execFileSync('git', ['config', '--local', '--get', 'merge.ours.driver'], { cwd: repoDir, encoding: 'utf-8', stdio: 'pipe' }).trim();
+    } catch {
+      return undefined;
+    }
+  };
+
+  beforeEach(() => {
+    repoDir = mkdtempSync(join(tmpdir(), 'merge-ledger-'));
+    execFileSync('git', ['init'], { cwd: repoDir, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.email', 'test@test.com'], { cwd: repoDir, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir, stdio: 'pipe' });
+    writeFileSync(join(repoDir, 'README.md'), '# Test\n');
+    execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'Initial commit'], { cwd: repoDir, stdio: 'pipe' });
+  });
+
+  afterEach(() => {
+    rmSync(repoDir, { recursive: true, force: true });
+  });
+
+  it('restores the driver recorded before OMC when the only lease belongs to a dead process', () => {
+    configureHarnessMergeAttributes(repoDir);
+    const recorded = JSON.parse(readFileSync(ledgerPath(), 'utf-8'));
+    writeFileSync(ledgerPath(), JSON.stringify({ ...recorded, leases: ['999999999:1'], driver: 'user-driver' }));
+    const lease = configureHarnessMergeAttributes(repoDir);
+    removeHarnessMergeAttributes(repoDir, lease);
+    expect(localDriver()).toBe('user-driver');
+    expect(attributesText()).not.toContain('merge=ours');
+    expect(existsSync(ledgerPath())).toBe(false);
+  });
+
+  it('keeps the attributes and the driver while another team still holds a lease', () => {
+    const teamA = configureHarnessMergeAttributes(repoDir);
+    const teamB = configureHarnessMergeAttributes(repoDir);
+    removeHarnessMergeAttributes(repoDir, teamA);
+    expect(localDriver()).toBe('true');
+    expect(attributesText()).toContain('AGENTS.md merge=ours');
+    expect(JSON.parse(readFileSync(ledgerPath(), 'utf-8')).leases).toEqual([teamB]);
+    removeHarnessMergeAttributes(repoDir, teamB);
+    expect(localDriver()).toBeUndefined();
+    expect(attributesText()).not.toContain('merge=ours');
+    expect(existsSync(ledgerPath())).toBe(false);
+  });
+
+  it('leaves a driver the user set in the repo config alone', () => {
+    execFileSync('git', ['config', '--local', 'merge.ours.driver', 'user-driver'], { cwd: repoDir, stdio: 'pipe' });
+    const lease = configureHarnessMergeAttributes(repoDir);
+    expect(localDriver()).toBe('user-driver');
+    removeHarnessMergeAttributes(repoDir, lease);
+    expect(localDriver()).toBe('user-driver');
+  });
+});
+
+describe('harness merge driver scope', () => {
+  let repoDir: string;
+  let globalDir: string;
+  let previousGlobalConfig: string | undefined;
+
+  const localDriver = (): string | undefined => {
+    try {
+      return execFileSync('git', ['config', '--local', '--get', 'merge.ours.driver'], { cwd: repoDir, encoding: 'utf-8', stdio: 'pipe' }).trim();
+    } catch {
+      return undefined;
+    }
+  };
+
+  beforeEach(() => {
+    repoDir = mkdtempSync(join(tmpdir(), 'merge-driver-scope-'));
+    execFileSync('git', ['init'], { cwd: repoDir, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.email', 'test@test.com'], { cwd: repoDir, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir, stdio: 'pipe' });
+    writeFileSync(join(repoDir, 'README.md'), '# Test\n');
+    execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'Initial commit'], { cwd: repoDir, stdio: 'pipe' });
+    globalDir = mkdtempSync(join(tmpdir(), 'merge-driver-global-'));
+    writeFileSync(join(globalDir, 'gitconfig'), '[merge "ours"]\n\tdriver = global-driver\n');
+    previousGlobalConfig = process.env.GIT_CONFIG_GLOBAL;
+    process.env.GIT_CONFIG_GLOBAL = join(globalDir, 'gitconfig');
+  });
+
+  afterEach(() => {
+    if (previousGlobalConfig === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+    else process.env.GIT_CONFIG_GLOBAL = previousGlobalConfig;
+    rmSync(globalDir, { recursive: true, force: true });
+    rmSync(repoDir, { recursive: true, force: true });
+  });
+
+  it('does not copy a driver set only in the global config into the repo on restore', () => {
+    const lease = configureHarnessMergeAttributes(repoDir);
+    removeHarnessMergeAttributes(repoDir, lease);
+    expect(localDriver()).toBeUndefined();
+  });
+});
 
 describe('merge-coordinator', () => {
   let repoDir: string;
@@ -286,6 +387,33 @@ describe('harness-file auto-merge (#3224)', () => {
     execFileSync('git', ['add', '-A'], { cwd, stdio: 'pipe' });
     execFileSync('git', ['commit', '-m', message], { cwd, stdio: 'pipe' });
   }
+
+  function attributesText(): string {
+    const commonDir = execFileSync('git', ['rev-parse', '--git-common-dir'], { cwd: repoDir, encoding: 'utf-8', stdio: 'pipe' }).trim();
+    return readFileSync(join(repoDir, commonDir, 'info', 'attributes'), 'utf-8');
+  }
+
+  it('removeHarnessMergeAttributes keeps the driver and attribute lines the user set before OMC', () => {
+    execFileSync('sh', ['-c', 'printf "AGENTS.md merge=ours\\n" >> "$(git rev-parse --git-common-dir)/info/attributes"'], { cwd: repoDir, stdio: 'pipe' });
+    execFileSync('git', ['config', 'merge.ours.driver', 'custom-driver'], { cwd: repoDir, stdio: 'pipe' });
+
+    removeHarnessMergeAttributes(repoDir, configureHarnessMergeAttributes(repoDir));
+
+    expect(execFileSync('git', ['config', '--get', 'merge.ours.driver'], { cwd: repoDir, encoding: 'utf-8', stdio: 'pipe' }).trim()).toBe('custom-driver');
+    expect(attributesText()).toContain('AGENTS.md merge=ours');
+    expect(attributesText()).not.toContain('.claude/** merge=ours');
+  });
+
+  it('keeps the attributes while a second team still holds them', () => {
+    const first = configureHarnessMergeAttributes(repoDir);
+    const second = configureHarnessMergeAttributes(repoDir);
+    removeHarnessMergeAttributes(repoDir, first);
+    expect(attributesText()).toContain('.claude/** merge=ours');
+
+    removeHarnessMergeAttributes(repoDir, second);
+    expect(attributesText()).not.toContain('.claude/** merge=ours');
+    expect(() => execFileSync('git', ['config', '--get', 'merge.ours.driver'], { cwd: repoDir, stdio: 'pipe' })).toThrow();
+  });
 
   it('configureHarnessMergeAttributes registers the driver and is idempotent', () => {
     configureHarnessMergeAttributes(repoDir);

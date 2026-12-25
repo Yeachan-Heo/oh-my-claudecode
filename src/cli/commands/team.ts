@@ -823,6 +823,16 @@ async function printTeamStartupDryRun(
   console.log(parsed.json ? JSON.stringify(preview) : JSON.stringify(preview, null, 2));
 }
 
+// The leader's ANTHROPIC_API_KEY reaches Claude workers only when it is named in
+// OMC_TEAM_WORKER_ENV_PASSTHROUGH. The value is never printed. The hint is
+// shown only when the team has a Claude worker.
+function workerApiKeyHint(env: NodeJS.ProcessEnv, workerTypes: string[]): string | null {
+  if (!workerTypes.includes('claude') || !env.ANTHROPIC_API_KEY) return null;
+  const passthrough = (env.OMC_TEAM_WORKER_ENV_PASSTHROUGH ?? '').split(',').map(name => name.trim());
+  if (passthrough.includes('ANTHROPIC_API_KEY')) return null;
+  return 'Claude workers use their saved login: ANTHROPIC_API_KEY is set for the leader but is not passed to them. To pass it, add ANTHROPIC_API_KEY to OMC_TEAM_WORKER_ENV_PASSTHROUGH before starting the team; the value is not printed.';
+}
+
 async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<void> {
   const { isRuntimeV2Enabled, startTeamV2, monitorTeamV2 } = await import('../../team/runtime-v2.js');
   if (!isRuntimeV2Enabled()) {
@@ -877,7 +887,9 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
   if (!ok) process.exitCode = 1;
   const snapshot = await monitorTeamV2(runtime.teamName, cwd, runtime.instanceId);
 
+  const apiKeyHint = workerApiKeyHint(process.env, parsed.agentTypes.slice(0, runtime.config.worker_count));
   if (parsed.json) {
+    if (apiKeyHint) console.error(apiKeyHint);
     console.log(JSON.stringify({
       teamName: runtime.teamName,
       sessionName: runtime.sessionName,
@@ -891,6 +903,7 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
     return;
   }
 
+  if (apiKeyHint) console.log(apiKeyHint);
   if (!ok) {
     console.error(`Team start incomplete: ${runtime.teamName}`);
     console.error(`tmux session: ${runtime.sessionName}`);
@@ -908,6 +921,13 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
         'Claude Code has first-run screens that omc team does not answer for you. '
         + 'Run `claude --dangerously-skip-permissions` once in a terminal with the same CLAUDE_CONFIG_DIR, '
         + 'finish Claude Code\'s first-run setup, choose "Yes, I accept" on the Bypass Permissions warning, '
+        + 'exit Claude Code, then run omc team again.',
+      );
+    }
+    if (startupFailures.some(failure => /claude_directory_consent_required$/.test(failure.reason))) {
+      console.error(
+        'Claude Code asks whether to trust the folder a worker starts in, and omc team does not answer that question for you. '
+        + 'Run `claude` once in that folder (the worker worktree, listed by `git worktree list`), choose "Yes, I trust this folder", '
         + 'exit Claude Code, then run omc team again.',
       );
     }
