@@ -1958,6 +1958,10 @@ async function main() {
     } catch {
       // Ignore stderr errors - we just need to return valid JSON
     }
+    // OpenClaw stop wake (OMC_OPENCLAW=1 only; not awaited). Sent only where the hook lets the stop through.
+    if (hasValidSessionId && process.env.OMC_OPENCLAW === '1') {
+      import('./lib/openclaw-wake.mjs').then((m) => m.wakeOpenClawForHook('stop', { sessionId, projectPath: directory, stateDir }), () => {});
+    }
     writeSafeContinue();
   }
 }

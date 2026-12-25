@@ -297,6 +297,11 @@ async function main() {
     const directory = data.cwd || data.directory || process.cwd();
     const sessionId = data.session_id || data.sessionId || data.sessionid || '';
 
+    // OpenClaw wake (OMC_OPENCLAW=1 only; not awaited). AskUserQuestion has its own event.
+    if (sessionId && toolName !== 'AskUserQuestion' && process.env.OMC_OPENCLAW === '1') {
+      import('./lib/openclaw-wake.mjs').then((m) => m.wakeOpenClawForHook('post-tool-use', { sessionId, projectPath: directory, toolName, toolInput }), () => {});
+    }
+
     // Research gate (OMC_RESEARCH_GATE=1): the research_* tools refresh the marker that the Stop hook reads.
     if (process.env.OMC_RESEARCH_GATE === '1') {
       const { syncResearchGateMarker } = await import(pathToFileURL(join(__dirname, 'lib', 'research-gate.mjs')).href);

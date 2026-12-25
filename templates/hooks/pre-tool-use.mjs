@@ -1752,6 +1752,14 @@ async function main() {
   const worker = teamWorkerIdentity();
   const directory = data.cwd || data.directory || data.tool_input?.cwd || data.toolInput?.cwd || data.tool_input?.directory || data.toolInput?.directory || process.cwd();
   const sessionId = data.session_id || data.sessionId || data.sessionid || '';
+  // OpenClaw wake (OMC_OPENCLAW=1 only; not awaited). Unlike the plugin hook, a denied call is not filtered out here.
+  if (sessionId && process.env.OMC_OPENCLAW === '1') {
+    const wakeToolInput = data.tool_input || data.toolInput;
+    const wake = toolName === 'AskUserQuestion'
+      ? ['ask-user-question', { sessionId, projectPath: directory, question: (wakeToolInput?.questions || []).map((q) => q.question || '').filter(Boolean).join('; ') || 'User input requested' }]
+      : ['pre-tool-use', { sessionId, projectPath: directory, toolName, toolInput: wakeToolInput }];
+    import('./lib/openclaw-wake.mjs').then((m) => m.wakeOpenClawForHook(...wake), () => {});
+  }
   if (sessionGuardUnavailable) {
     emitPreToolUseOutput({
       continue: true,

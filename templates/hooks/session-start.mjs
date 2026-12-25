@@ -1136,6 +1136,10 @@ async function main() {
 
     const rawDirectory = data.cwd || data.directory || process.cwd();
     const directory = validateCwd(rawDirectory);
+    // OpenClaw wake (OMC_OPENCLAW=1 only; not awaited, so the hook answer does not wait for the gateway).
+    if ((data.session_id || data.sessionId) && process.env.OMC_OPENCLAW === '1') {
+      import('./lib/openclaw-wake.mjs').then((m) => m.wakeOpenClawForHook('session-start', { sessionId: data.session_id || data.sessionId, projectPath: directory }), () => {});
+    }
     // A /clear or /resume hands the teams of this host to the new session. It also runs outside git and outside a workspace: the
     // SessionEnd marker belongs to the host. Needs the plugin dist (CLAUDE_PLUGIN_ROOT); without it the team keeps its previous leader.
     // The hand-over has its own limit: past HANDOVER_TIMEOUT_MS the marker stays for the next SessionStart of this host.
