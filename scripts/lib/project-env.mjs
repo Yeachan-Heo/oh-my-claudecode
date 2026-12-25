@@ -3,7 +3,7 @@
 // blocks into the environment of the session. A service address from there must not receive a key that the same file does
 // not set.
 
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { readRegularFile } from './regular-file.mjs';
@@ -38,12 +38,21 @@ function blockValue(block, name) {
   return String(entry?.[1] ?? '').trim();
 }
 
+// Directories are compared by real path, so that a symbolic link to a directory is that directory.
+function realDir(dir) {
+  try {
+    return realpathSync.native(dir);
+  } catch {
+    return dir;
+  }
+}
+
 // The home directory of the account, not of the environment: a project can set HOME or USERPROFILE. Undefined when the
 // account cannot be read, so that no directory is skipped.
 function accountHome() {
   try {
     const home = userInfo().homedir;
-    return home ? resolve(home) : undefined;
+    return home ? realDir(resolve(home)) : undefined;
   } catch {
     return undefined;
   }
@@ -64,7 +73,7 @@ export function assertAddressNotFromProject(urlName, keyName, env = process.env,
     if (!start) continue;
     for (const dir of projectDirs(start)) {
       // The .claude directory of the home directory holds the user settings.
-      if (dir === home) continue;
+      if (realDir(dir) === home) continue;
       for (const name of SETTING_FILES) {
         const file = join(dir, '.claude', name);
         const block = envBlock(file);

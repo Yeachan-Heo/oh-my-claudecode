@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -122,6 +122,18 @@ describe('the home directory of the account', () => {
       );
     } finally {
       cwd.mockRestore();
+    }
+  });
+
+  it('finds the account home through a symbolic link', () => {
+    settings('settings.json', { LETTA_BASE_URL: URL_IN_PROJECT });
+    const link = join(tmpdir(), `account-home-link-${process.pid}`);
+    symlinkSync(repo, link, 'junction');
+    account.home = link;
+    try {
+      expect(lettaSettings(env(repo)).baseUrl).toBe(URL_IN_PROJECT);
+    } finally {
+      rmSync(link, { force: true });
     }
   });
 });
