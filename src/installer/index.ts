@@ -411,9 +411,9 @@ function isShippedStandaloneHookPayload(targetPath: string, filename: string, lo
 }
 
 /**
- * Basenames of OMC's CLI and hook scripts. Matched exactly, and only as the executable or as the script an interpreter
- * runs from OMC's hooks directory. A fragment such as "omc" inside my-omc-guard.mjs does not match, and neither does a
- * folder such as the "omc" in `git -C ~/dev/omc pull`.
+ * Basenames of OMC's CLI and hook scripts. Matched exactly: as the executable when it runs with no arguments, or as the
+ * script an interpreter runs from OMC's hooks directory. A fragment such as "omc" inside my-omc-guard.mjs does not
+ * match, and neither does a folder such as the "omc" in `git -C ~/dev/omc pull`.
  */
 const OMC_LEGACY_COMMAND_NAMES = new Set([
   'omc',
@@ -432,8 +432,9 @@ function lastPathSegment(path: string): string {
 }
 
 /**
- * Basenames that name a lowercase command: its executable, and the script an interpreter runs when that script sits in
- * a Claude config hooks directory. Other arguments are not command names.
+ * Basenames that name a lowercase command: a bare executable (`/usr/local/bin/omc`), and the script an interpreter runs
+ * when that script sits in a Claude config hooks directory. An executable with arguments (`omc hud`) is a user's own CLI
+ * call and names nothing.
  */
 function commandNameSegments(lowerCommand: string, inHooksDir: boolean): string[] {
   const [executable, ...args] = lowerCommand
@@ -441,9 +442,10 @@ function commandNameSegments(lowerCommand: string, inHooksDir: boolean): string[
     .map(token => token.replace(/["']/g, ''))
     .filter(token => token.length > 0);
   if (!executable) return [];
-  const names = [lastPathSegment(executable)];
+  const executableName = lastPathSegment(executable);
+  const names = args.length === 0 ? [executableName] : [];
   const script = args.find(arg => !arg.startsWith('-'));
-  if (inHooksDir && COMMAND_INTERPRETERS.has(names[0]) && script) {
+  if (inHooksDir && COMMAND_INTERPRETERS.has(executableName) && script) {
     names.push(lastPathSegment(script));
   }
   return names;

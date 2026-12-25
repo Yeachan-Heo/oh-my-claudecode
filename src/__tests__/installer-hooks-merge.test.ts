@@ -256,6 +256,28 @@ describe('Hook merge during omc update', () => {
     });
   });
 
+  describe('force=true — user CLI calls are not OMC hooks', () => {
+    it('keeps a group whose only command is "omc hud"', () => {
+      const existing = [userGroup('omc hud'), omcGroup(OMC_CMD)];
+      const newOmc = [omcGroup(NEW_OMC_CMD)];
+      const { merged, conflicts } = mergeEventHooks(existing, newOmc, { force: true });
+
+      expect(merged).toHaveLength(2);
+      expect(merged[0].hooks[0].command).toBe('omc hud');
+      expect(conflicts).toHaveLength(1);
+      expect(conflicts[0].existingCommand).toBe('omc hud');
+    });
+
+    it('keeps a group whose only command is "/usr/local/bin/omc ralph"', () => {
+      const existing = [userGroup('/usr/local/bin/omc ralph'), omcGroup(OMC_CMD)];
+      const newOmc = [omcGroup(NEW_OMC_CMD)];
+      const { merged } = mergeEventHooks(existing, newOmc, { force: true });
+
+      expect(merged).toHaveLength(2);
+      expect(merged[0].hooks[0].command).toBe('/usr/local/bin/omc ralph');
+    });
+  });
+
   describe('forceHooks=true — replace-all behaviour', () => {
     it('replaces OMC-only hooks', () => {
       const existing = [omcGroup(OMC_CMD)];
