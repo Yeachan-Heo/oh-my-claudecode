@@ -148,7 +148,7 @@ describe('install() bundled skill destination collisions', () => {
     expect(result.success).toBe(true);
     expect(result.installedSkills).toContain(`${COLLIDING_SKILL}/SKILL.md`);
     expect(readFileSync(join(targetDir, 'SKILL.md'), 'utf8')).toBe(bundledContent);
-    expect(readFileSync(join(targetDir, '.omc-managed'), 'utf8')).toBe('omc-managed\n');
+    expect(readFileSync(join(targetDir, '.omc-managed'), 'utf8')).toBe(`omc-managed\nsha256:${(await import('node:crypto')).createHash('sha256').update(readFileSync(join(targetDir, 'SKILL.md'))).digest('hex')}\n`);
   });
 
   it('skips a user-owned skill directory byte-for-byte and warns', async () => {
@@ -177,7 +177,7 @@ describe('install() bundled skill destination collisions', () => {
     expect(result.success).toBe(true);
     expect(readdirSync(join(configDir, 'skills')).some(name => name.includes('.bak-'))).toBe(false);
     expect(logs.split('\n').some(line => line.includes('Backed up'))).toBe(false);
-    expect(readFileSync(join(targetDir, '.omc-managed'), 'utf8')).toBe('omc-managed\n');
+    expect(readFileSync(join(targetDir, '.omc-managed'), 'utf8')).toBe(`omc-managed\nsha256:${(await import('node:crypto')).createHash('sha256').update(readFileSync(join(targetDir, 'SKILL.md'))).digest('hex')}\n`);
   });
 
   it('provisions the shared script helpers so copied standalone skill scripts run', async () => {

@@ -37,6 +37,7 @@ import { renderPlaybookSelector } from '../agents/native-guidance.js';
 import { loadPlaybookCatalog, type PlaybookCatalog } from '../features/builtin-skills/playbooks.js';
 import { executeClaudeMdTransaction, isClaudeMdEnabledInConfig } from './claude-md-transaction.js';
 import { HISTORICAL_AGENT_OWNERSHIP, type HistoricalAgentOwnership } from './historical-agent-ownership.js';
+import { HISTORICAL_SKILL_OWNERSHIP } from './historical-skill-ownership.js';
 import entitlementManifest from '../config/builtin-skill-entitlements.json' with { type: 'json' };
 import { parseHookInvocation } from '../../scripts/lib/hook-command-normalizer.mjs';
 import { hookIntegrityMode, integrityStateDir, readBaseline, storeBaseline } from '../../scripts/lib/hook-integrity.mjs';
@@ -52,6 +53,8 @@ export const HUD_DIR = join(CLAUDE_CONFIG_DIR, 'hud');
 export const SETTINGS_FILE = join(CLAUDE_CONFIG_DIR, 'settings.json');
 export const VERSION_FILE = join(CLAUDE_CONFIG_DIR, '.omc-version.json');
 const OMC_MANAGED_SKILL_MARKER = '.omc-managed';
+// SHA-256 of every SKILL.md OMC committed (historical-skill-ownership.ts, generated from git history).
+const HISTORICAL_SKILL_SHA256 = new Set(HISTORICAL_SKILL_OWNERSHIP.map((record) => record.sha256));
 const PLUGIN_FULL_SKILL_BODIES_DIR = 'skill-bodies';
 const PLUGIN_COMPACT_SKILL_SHIM_MARKER = '<!-- OMC:COMPACT-PLUGIN-SKILL -->';
 
@@ -1399,6 +1402,7 @@ export function cleanupStaleSkills(
     if (!isUnmodifiedOmcSkillDir(skillDir, shippedSkillSha256)) continue;
 
     try {
+      if (!isOwnedSkillTree(skillDir, null)) continue;
       rmSync(skillDir, { recursive: true, force: true });
       removed.push(entry.name);
       log(`  Removed stale skill: ${entry.name}/`);
@@ -1473,7 +1477,9 @@ export function prunePluginDuplicateSkills(log: (msg: string) => void): string[]
       const pluginContent = pluginSkillHashes.get(entry.name);
       const skillDir = join(skillsDir, entry.name);
 
-      if (pluginContent === standaloneContent || isOmcManagedSkillDir(skillDir)) {
+      const ownedCopy = pluginContent === standaloneContent
+        || (isOmcManagedSkillDir(skillDir) && isUnmodifiedOmcSkillDir(skillDir, packageSkillSha256Set(packageSkillsDir)));
+      if (ownedCopy && isOwnedSkillTree(skillDir, join(packageSkillsDir, entry.name))) {
         rmSync(skillDir, { recursive: true, force: true });
         removed.push(entry.name);
         log(`  Pruned plugin-duplicate skill: ${entry.name}/`);
@@ -2454,14 +2460,60 @@ function markSkillAsOmcManaged(skillDir: string): void {
   writeFileSync(getManagedSkillMarkerPath(skillDir), `omc-managed\nsha256:${sha256}\n`);
 }
 
+/** sha256 of each SKILL.md this package ships. */
+function packageSkillSha256Set(packageSkillsDir: string): Set<string> {
+  const hashes = new Set<string>();
+  if (!existsSync(packageSkillsDir)) return hashes;
+  for (const entry of readdirSync(packageSkillsDir, { withFileTypes: true })) {
+    const sha256 = entry.isDirectory() ? hashFileContents(join(packageSkillsDir, entry.name, 'SKILL.md')) : null;
+    if (sha256 !== null) hashes.add(sha256);
+  }
+  return hashes;
+}
+
+/** Relative file paths under a skill directory, or null when it holds anything other than files and directories. */
+function listSkillTreeFiles(skillDir: string): string[] | null {
+  const files: string[] = [];
+  const walk = (dir: string, prefix: string): boolean => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        if (!walk(join(dir, entry.name), relative)) return false;
+      } else if (entry.isFile()) {
+        files.push(relative);
+      } else {
+        return false;
+      }
+    }
+    return true;
+  };
+  try {
+    return walk(skillDir, '') ? files : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * True when every file in the skill directory is one OMC places: SKILL.md, the marker, or a file the packaged copy of
+ * the same skill ships. A directory holding anything else is the user's, so it is kept whole.
+ */
+function isOwnedSkillTree(skillDir: string, packagedSkillDir: string | null): boolean {
+  const files = listSkillTreeFiles(skillDir);
+  if (files === null) return false;
+  const owned = new Set(['SKILL.md', OMC_MANAGED_SKILL_MARKER]);
+  for (const file of (packagedSkillDir && listSkillTreeFiles(packagedSkillDir)) || []) owned.add(file);
+  return files.every((file) => owned.has(file));
+}
+
 function isOmcManagedSkillDir(skillDir: string): boolean {
   return existsSync(getManagedSkillMarkerPath(skillDir));
 }
 
 /**
  * True when a stale skill directory still holds exactly the SKILL.md OMC installed, so removing it discards no user edits.
- * A marker that records a hash must match the current file. A marker without one (legacy, or an empty user copy) is trusted
- * only when the SKILL.md equals a SKILL.md this package ships.
+ * The SKILL.md must equal the sha256 the marker records, a SKILL.md this package ships, or a SKILL.md OMC committed in
+ * history. Legacy markers carry no hash, so they rely on the shipped and historical lists.
  */
 function isUnmodifiedOmcSkillDir(skillDir: string, shippedSkillSha256: ReadonlySet<string>): boolean {
   let marker: string;
@@ -2473,8 +2525,7 @@ function isUnmodifiedOmcSkillDir(skillDir: string, shippedSkillSha256: ReadonlyS
   const current = hashFileContents(join(skillDir, 'SKILL.md'));
   if (current === null) return false;
   const recorded = /^sha256:([0-9a-f]{64})$/m.exec(marker)?.[1];
-  if (recorded !== undefined) return recorded === current;
-  return shippedSkillSha256.has(current);
+  return current === recorded || shippedSkillSha256.has(current) || HISTORICAL_SKILL_SHA256.has(current);
 }
 
 // Skill scripts import shared helpers with `../../../scripts/lib/<file>.mjs`. In the plugin layout that resolves inside
@@ -2591,6 +2642,11 @@ function syncBundledSkillDefinitions(log: (msg: string) => void, options?: { saf
 
     if (targetStat && !isOmcManagedSkillDir(targetDir) && !isSameSkillTree(sourceDir, targetDir)) {
       log(`  Warning: ${targetDir} is a user-managed entry; the bundled skill was not installed. Remove or rename it to enable OMC's version.`);
+      continue;
+    }
+    if (targetStat && isOmcManagedSkillDir(targetDir) && existsSync(join(targetDir, 'SKILL.md'))
+      && !isUnmodifiedOmcSkillDir(targetDir, packageSkillSha256Set(join(getPackageDir(), 'skills')))) {
+      log(`  Warning: ${targetDir}/SKILL.md has user edits; the bundled skill was not installed over it. Remove or rename it to enable OMC's version.`);
       continue;
     }
     cpSync(sourceDir, targetDir, { recursive: true, force: true });

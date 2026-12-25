@@ -98,6 +98,70 @@ function createPluginRoot(dir: string, agentContents: Record<string, Buffer>): v
   }
 }
 
+// ── Stale Skill Cleanup: legacy markers, user edits, historical copies ─────
+
+function historicalSkillFixture(name: string): Buffer {
+  return readFileSync(join(process.cwd(), 'src', 'installer', '__tests__', 'fixtures', 'historical-skills', `${name}.SKILL.md`));
+}
+
+describe('cleanupStaleSkills with legacy markers and historical OMC skill copies', () => {
+  let tempDir: string;
+  let originalConfigDir: string | undefined;
+  const log = vi.fn();
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), 'omc-stale-skills-'));
+    originalConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = tempDir;
+    log.mockClear();
+  });
+
+  afterEach(() => {
+    if (originalConfigDir === undefined) {
+      delete process.env.CLAUDE_CONFIG_DIR;
+    } else {
+      process.env.CLAUDE_CONFIG_DIR = originalConfigDir;
+    }
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  function writeRetiredSkill(content: Buffer, marker: string | null): string {
+    const dir = join(tempDir, 'skills', 'analyze');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'SKILL.md'), content);
+    if (marker !== null) writeFileSync(join(dir, '.omc-managed'), marker);
+    return dir;
+  }
+
+  it('removes a retired skill with a legacy marker when SKILL.md is the committed copy', async () => {
+    vi.resetModules();
+    const { cleanupStaleSkills: cleanup } = await import('../index.js');
+    const dir = writeRetiredSkill(historicalSkillFixture('analyze'), 'omc-managed\n');
+
+    expect(cleanup(log)).toEqual(['analyze']);
+    expect(existsSync(dir)).toBe(false);
+  });
+
+  it('keeps the same retired skill once the user appended a line to SKILL.md', async () => {
+    vi.resetModules();
+    const { cleanupStaleSkills: cleanup } = await import('../index.js');
+    const dir = writeRetiredSkill(Buffer.concat([historicalSkillFixture('analyze'), Buffer.from('my note\n')]), 'omc-managed\n');
+
+    expect(cleanup(log)).toEqual([]);
+    expect(readFileSync(join(dir, 'SKILL.md'), 'utf8').endsWith('my note\n')).toBe(true);
+  });
+
+  it('keeps a removable copy when its directory holds a file OMC did not place', async () => {
+    vi.resetModules();
+    const { cleanupStaleSkills: cleanup } = await import('../index.js');
+    const dir = writeRetiredSkill(historicalSkillFixture('analyze'), 'omc-managed\n');
+    writeFileSync(join(dir, 'notes.md'), 'mine\n');
+
+    expect(cleanup(log)).toEqual([]);
+    expect(existsSync(join(dir, 'notes.md'))).toBe(true);
+  });
+});
+
 // ── Stale Agent Cleanup ──────────────────────────────────────────────────────
 
 describe('cleanupStaleAgents', () => {

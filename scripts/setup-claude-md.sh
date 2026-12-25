@@ -327,7 +327,9 @@ install_reference_skill() {
   fi
   cp "$source" "$SKILL_TARGET_PATH"
   # The marker tells the installer that this copy is OMC's, so later installs update it instead of skipping it.
-  printf 'omc-managed\n' > "$(dirname "$SKILL_TARGET_PATH")/.omc-managed"
+  # The sha256 line lets later installs tell an unedited copy from one the user changed.
+  skill_sha256=$( (sha256sum "$SKILL_TARGET_PATH" || shasum -a 256 "$SKILL_TARGET_PATH") | cut -d' ' -f1)
+  printf 'omc-managed\nsha256:%s\n' "$skill_sha256" > "$(dirname "$SKILL_TARGET_PATH")/.omc-managed"
   echo "Installed wiki skill to $SKILL_TARGET_PATH"
 }
 
