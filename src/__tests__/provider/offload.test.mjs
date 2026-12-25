@@ -192,6 +192,51 @@ describe.skipIf(process.platform === 'win32')('offload worker (provider-offload.
     expect(maskFileSecrets('API_KEY=abcdef1234567890\n', 'run.sh')).toBe('API_KEY=[REDACTED]\n');
   });
 
+  it('masks a configuration key that has KEY as a word of its name, and keeps the names around it', () => {
+    expect(maskFileSecrets('PRIVATE_KEY_B64=LS0tLS1CRUdJTiBSU0Eg\nSIGNING_KEY_HEX=9f8a7b6c5d4e3f2a\nR2_ACCESS_KEY_ID=4c1d9e0f7a2b\nsort_keys: asc\nKEYBOARD_LAYOUT=us\n', '.env'))
+      .toBe('PRIVATE_KEY_B64=[REDACTED]\nSIGNING_KEY_HEX=[REDACTED]\nR2_ACCESS_KEY_ID=[REDACTED]\nsort_keys: asc\nKEYBOARD_LAYOUT=us\n');
+  });
+
+  it('masks the value of a configuration line up to its end, and keeps the trailing spaces', () => {
+    expect(maskFileSecrets('DB_TOKEN=abcdef1234   \n', '.env')).toBe('DB_TOKEN=[REDACTED]   \n');
+  });
+
+  it('masks an Authorization bearer value with a quote or a bracket around it, in code and in configuration files', () => {
+    expect(maskFileSecrets("headers: { Authorization: 'Bearer abcdefgh1234567890abcd' }\n", 'client.ts'))
+      .toBe("headers: { Authorization: 'Bearer [REDACTED]' }\n");
+    expect(maskFileSecrets("headers['Authorization'] = 'Bearer abcdefgh1234567890abcd';\n", 'client.js'))
+      .toBe("headers['Authorization'] = 'Bearer [REDACTED]';\n");
+    expect(maskFileSecrets('Authorization: "Bearer eyJhbGciOiJIUzI1NiJ9abcdefgh"\n', 'ci.yml'))
+      .toBe('Authorization: "Bearer [REDACTED]"\n');
+  });
+
+  it('keeps an Authorization bearer value that is a variable, a placeholder or shorter than 20 characters', () => {
+    expect(maskFileSecrets('curl -H "Authorization: Bearer ${GITHUB_ACCESS_TOKEN}"\n', 'run.sh'))
+      .toBe('curl -H "Authorization: Bearer ${GITHUB_ACCESS_TOKEN}"\n');
+    expect(maskFileSecrets('Authorization: Bearer <your-access-token-here>\n', 'README.md'))
+      .toBe('Authorization: Bearer <your-access-token-here>\n');
+    expect(maskFileSecrets("headers: { Authorization: 'Bearer abcdefghijklmnopqrs' }\n", 'client.ts'))
+      .toBe("headers: { Authorization: 'Bearer abcdefghijklmnopqrs' }\n");
+  });
+
+  it('applies the code rules to the new code extensions', () => {
+    for (const ext of ['vue', 'svelte', 'bash', 'zsh', 'ps1', 'lua', 'scala']) {
+      expect(maskFileSecrets('password: s3cr3t!Pass\n', `app.${ext}`)).toBe('password: s3cr3t!Pass\n');
+      expect(maskFileSecrets('const cfg = { password: "hunter2-hunter2" };\n', `app.${ext}`)).toBe('const cfg = { password: "[REDACTED]" };\n');
+    }
+  });
+
+  it('masks the file a link points to, by the name of that file', async () => {
+    const context = await setup();
+    writeFileSync(join(context.project, 'settings.yml'), 'db:\n  password: s3cr3tValue9\n');
+    symlinkSync(join(context.project, 'settings.yml'), join(context.project, 'notes.md'));
+    const result = await run(context, { task: 'sum', text: 'what is here', files: ['notes.md'] });
+    expect(result.code).toBe(0);
+    const body = context.provider.requests[0].body;
+    expect(body).not.toContain('s3cr3tValue9');
+    expect(body).toContain('password: [REDACTED]');
+  }, SLOW);
+
   it('digest sends the log file to the model', async () => {
     const ctx = await setup();
     writeFileSync(join(ctx.project, 'build.log'), 'src/a.ts(3,1): error TS2304: Cannot find name "x".\n');

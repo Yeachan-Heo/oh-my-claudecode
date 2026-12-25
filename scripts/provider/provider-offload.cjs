@@ -149,7 +149,7 @@ async function run(request) {
     } catch (e) {
       return refuse(`file ${raw}: ${e.refusal || e.code || 'unreadable'}`);
     }
-    const masked = maskFile(content, raw);
+    const masked = maskFile(content, checked.real);
     if (task.kind === 'generate' && masked !== content) return refuse(`file ${raw}: suspected secret in the content`);
     content = masked;
     blocks.push(`--- FILE ${raw} ---\n${content}\n--- END FILE ${raw} ---`);

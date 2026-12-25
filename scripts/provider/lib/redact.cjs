@@ -54,7 +54,7 @@ function maskCredentialShapes(text) {
   return applyPatterns(text, CREDENTIAL_SHAPE_PATTERNS);
 }
 
-// The credential shapes without the bearer rule: a file masks `bearer <word>` by the value (advisor-input.cjs maskFileSecrets).
+// The credential shapes without the bearer rule: a file masks only the Authorization header (advisor-input.cjs maskFileSecrets), not a bare `bearer <word>`.
 const SHAPE_PATTERNS_EXCEPT_BEARER = CREDENTIAL_SHAPE_PATTERNS.filter((pattern) => pattern !== BEARER_PATTERN);
 function maskCredentialShapesExceptBearer(text) {
   return applyPatterns(text, SHAPE_PATTERNS_EXCEPT_BEARER);
