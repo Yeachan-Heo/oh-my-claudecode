@@ -9,9 +9,10 @@
  */
 
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { extname, join } from 'node:path';
+import { dirname, extname, join, sep } from 'node:path';
+import { atomicWriteFileSync } from './atomic-write.mjs';
 import { loadSecretLiterals, maskStoredSecretsIn } from './secret-literals.mjs';
 
 const require = createRequire(import.meta.url);
@@ -143,6 +144,27 @@ export function codeSkeleton(filePath, source, displayName) {
   return text;
 }
 
+// The real path of the first entry that exists, from the given path upwards. A link counts as an entry.
+function existingAncestor(path) {
+  for (let probe = path; ; probe = dirname(probe)) {
+    try {
+      lstatSync(probe);
+      return probe;
+    } catch (error) {
+      if (dirname(probe) === probe) throw error;
+    }
+  }
+}
+
+// The real skeleton folder must lie inside the real state root, so a link in the state tree cannot send the copy elsewhere.
+// Checked before the folder is created or a file is written: a folder outside the state root throws, and the caller treats it
+// like any other write error.
+function assertSkeletonDirInStateRoot(stateRoot, dir) {
+  const root = realpathSync(stateRoot);
+  const real = realpathSync(existingAncestor(dir));
+  if (real !== root && !real.startsWith(root + sep)) throw new Error(`skeleton folder lies outside the state root: ${dir}`);
+}
+
 /**
  * Writes the skeleton of a file under the OMC state root and returns its path, or null when there is nothing to skeletonize.
  * The file name is the first twelve hex digits of the skeleton's SHA-256, so the same skeleton keeps the same path.
@@ -159,8 +181,9 @@ export function writeReadSkeleton(absolutePath, stateRoot, displayName) {
   const text = maskStoredSecretsIn(skeleton, loadSecretLiterals().literals);
   const sha12 = createHash('sha256').update(text).digest('hex').slice(0, 12);
   const dir = join(stateRoot, 'state', 'skeleton');
+  assertSkeletonDirInStateRoot(stateRoot, dir);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const file = join(dir, `${sha12}${extname(absolutePath).toLowerCase()}`);
-  writeFileSync(file, text, { mode: 0o600 });
+  atomicWriteFileSync(file, text);
   return file;
 }

@@ -10,7 +10,7 @@
  */
 
 import { createHash, randomUUID } from 'crypto';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, realpathSync, rmSync, statSync } from 'fs';
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, realpathSync, rmSync, statSync } from 'fs';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { assertNotBlacklisted } from '../../lib/memory-guard/blacklist.js';
@@ -100,6 +100,28 @@ function projectFile(root: string, rel: string | undefined): string {
   return real;
 }
 
+/** The first path that exists as an entry (a link counts), from the given path upwards. */
+function existingAncestor(path: string): string {
+  for (let probe = path; ; probe = dirname(probe)) {
+    try {
+      lstatSync(probe);
+      return probe;
+    } catch (error) {
+      if (dirname(probe) === probe) throw error;
+    }
+  }
+}
+
+/** The real copy folder must lie inside the real wiki folder. Checked before any copy is written or removed; a folder outside throws. */
+function assertCopyFolderInWiki(root: string, folder: string): void {
+  mkdirSync(getWikiDir(root), { recursive: true });
+  const wiki = realpathSync(getWikiDir(root));
+  const real = realpathSync(existingAncestor(folder));
+  if (real !== wiki && !real.startsWith(wiki + sep)) {
+    throw new Error(`evidence copy folder lies outside the wiki folder: ${folder}`);
+  }
+}
+
 /** A stored copy must be files/<id>/<name> with one plain name, so a descriptor cannot point outside the evidence folder. */
 function copyInsideEvidence(id: string, copied: string | undefined): boolean {
   if (copied === undefined) return true;
@@ -159,7 +181,9 @@ export function attachEvidence(root: string, input: EvidenceAttachInput): Eviden
         const bytes = readFileSync(abs);
         descriptor.sha256 = sha256Hex(bytes);
         if (descriptor.privacyTier !== 'private' && !SECRET_FILE_NAME.test(name)) {
-          atomicWriteFileSync(join(evidenceDir(root), FILES_DIR, id, name), bytes);
+          const copyFolder = join(evidenceDir(root), FILES_DIR, id);
+          assertCopyFolderInWiki(root, copyFolder);
+          atomicWriteFileSync(join(copyFolder, name), bytes);
           descriptor.copied = `${FILES_DIR}/${id}/${name}`;
         }
       } else {
@@ -240,6 +264,7 @@ export function reconcileEvidence(root: string, dryRun: boolean): EvidenceReconc
       };
       if (descriptor.copied !== undefined) {
         const copyPath = join(evidenceDir(root), descriptor.copied);
+        assertCopyFolderInWiki(root, dirname(copyPath));
         if (bytes && bytes.length <= MAX_COPY_BYTES) {
           mkdirSync(dirname(copyPath), { recursive: true });
           atomicWriteFileSync(copyPath, bytes);
