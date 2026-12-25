@@ -731,6 +731,35 @@ describe('buildTmuxClaudeCommand — pane process identity (issue #4005)', () =>
     }
   });
 
+  it('unsets a supported variable only the tmux global scope exports, so a reused pane drops it', () => {
+    const saved = process.env.CLAUDE_CODE_TEST_SERVER_ONLY;
+    delete process.env.CLAUDE_CODE_TEST_SERVER_ONLY;
+    vi.mocked(tmuxExec).mockImplementation((args: string[]) => (
+      args.join(' ') === 'show-environment -g' ? 'CLAUDE_CODE_TEST_SERVER_ONLY=stale\n' : ''
+    ));
+    try {
+      const command = buildTmuxClaudeCommand([]);
+
+      expect(command).toContain("env -u 'CLAUDE_CODE_TEST_SERVER_ONLY' ");
+    } finally {
+      vi.mocked(tmuxExec).mockReset();
+      if (saved !== undefined) process.env.CLAUDE_CODE_TEST_SERVER_ONLY = saved;
+    }
+  });
+
+  it('still builds the launch command when the tmux server cannot be queried', () => {
+    vi.mocked(tmuxExec).mockImplementation(() => {
+      throw new Error('no server running');
+    });
+    try {
+      const command = buildTmuxClaudeCommand([]);
+
+      expect(command).toContain('command -v claude');
+    } finally {
+      vi.mocked(tmuxExec).mockReset();
+    }
+  });
+
   it('uses real nested POSIX quoting and exec-replaces into claude', () => {
     const args = ['--model', 'sonnet', 'prompt with spaces', "it's"];
     const savedConfigDir = process.env.CLAUDE_CONFIG_DIR;
@@ -797,6 +826,34 @@ describe('buildTmuxClaudeCommand — pane process identity (issue #4005)', () =>
       expect(guardSeparator).toBeGreaterThanOrEqual(0);
       const claudeIndex = nativeCommand.indexOf('claude', guardSeparator + ')) && '.length);
       expect(claudeIndex).toBeGreaterThan(guardSeparator);
+    } finally {
+      for (const name of Object.keys(process.env)) delete process.env[name];
+      Object.assign(process.env, originalEnv);
+      Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
+      if (originalNativeWindowsImplementation) {
+        vi.mocked(isNativeWindowsShell).mockImplementation(originalNativeWindowsImplementation);
+      } else {
+        vi.mocked(isNativeWindowsShell).mockReset();
+      }
+    }
+  });
+
+  it('unsets stale Windows variables in the outer shell, before the cmd wrapper', () => {
+    const originalPlatform = process.platform;
+    const originalEnv = { ...process.env };
+    const originalNativeWindowsImplementation = vi.mocked(isNativeWindowsShell).getMockImplementation();
+
+    try {
+      for (const name of Object.keys(process.env)) delete process.env[name];
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+      vi.mocked(isNativeWindowsShell).mockReturnValue(true);
+
+      const command = buildTmuxClaudeCommand([]);
+      const wrapperIndex = command.indexOf('/d /s /c "');
+      expect(wrapperIndex).toBeGreaterThan(0);
+      // The unset runs in the outer shell; inside the cmd wrapper it would not reach the guarded chain.
+      expect(command.slice(0, wrapperIndex)).toContain('set "CLAUDE_CONFIG_DIR=" & ');
+      expect(command.slice(wrapperIndex)).not.toContain('set "CLAUDE_CONFIG_DIR=" & ');
     } finally {
       for (const name of Object.keys(process.env)) delete process.env[name];
       Object.assign(process.env, originalEnv);

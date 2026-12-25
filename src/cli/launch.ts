@@ -1754,9 +1754,31 @@ const TMUX_ENV_NEVER_UNSET = new Set([
   'PATH', 'HOME', 'USERPROFILE', 'SHELL', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ', 'TMPDIR', 'TMP', 'TEMP',
 ]);
 
+// Names the tmux server exports to panes, from the session and the global scope.
+// A failed query contributes no names, and the launch continues.
+function tmuxServerEnvironmentNames(): string[] {
+  const names: string[] = [];
+  for (const args of [['show-environment'], ['show-environment', '-g']]) {
+    try {
+      for (const line of tmuxExec(args).split('\n')) {
+        const separator = line.indexOf('=');
+        if (separator > 0) names.push(line.slice(0, separator));
+      }
+    } catch {
+      // No tmux server or no session: this scope contributes no names to unset.
+    }
+  }
+  return names;
+}
+
 // Supported variables this launcher's shell does not set, as they may still sit in a reused pane.
 function tmuxEnvironmentNamesToUnset(): string[] {
-  return TMUX_ENV_FORWARD.filter((name) => (
+  const names = new Set(TMUX_ENV_FORWARD);
+  for (const name of tmuxServerEnvironmentNames()) {
+    const canonicalName = canonicalTmuxEnvironmentName(name);
+    if (canonicalName) names.add(canonicalName);
+  }
+  return [...names].filter((name) => (
     !TMUX_ENV_NEVER_UNSET.has(normalizeTmuxEnvironmentName(name))
     && getProcessEnvironmentValue(name) === undefined
   ));
@@ -1783,7 +1805,7 @@ function buildTmuxClaudeLaunch(
       ? buildTmuxShellCommandWithEnv('claude', args, withoutSensitiveEnv(forwardedEnv))
       : buildTmuxShellCommand('claude', args);
     const envPrefix = nativeWindows
-      ? `${unsetNames.map((name) => `set "${name}=" & `).join('')}${transport.prefix}`
+      ? transport.prefix
       : `${buildEnvExportPrefix(forwardedEnvNames)}${transport.prefix}`;
     // On Windows, set NoDefaultCurrentDirectoryInExePath=1 BEFORE the 'where claude' check
     // to prevent execution of planted executables in the current directory.
@@ -1794,10 +1816,14 @@ function buildTmuxClaudeLaunch(
       ? '(where claude >nul 2>nul || (echo [omc] Error: claude CLI not found in PATH. 1>&2 & exit /b 1)) && '
       : "command -v claude >/dev/null 2>&1 || { echo '[omc] Error: claude CLI not found in PATH.' >&2; exit 127; }; ";
     // Unix unsets run in the login shell's exec line, before the RC files, so RC values survive.
-    const command = wrapWithLoginShell(
+    const wrapped = wrapWithLoginShell(
       `${envPrefix}${options.preflight}${windowsSecurityPrefix}${missingBinaryGuard}${options.useExec ? 'exec ' : ''}${rawClaudeCmd}`,
       nativeWindows ? [] : unsetNames,
     );
+    // Windows unsets run in the outer shell, before the cmd wrapper, so the guarded chain starts with the security prefix.
+    const command = nativeWindows
+      ? `${unsetNames.map((name) => `set "${name}=" & `).join('')}${wrapped}`
+      : wrapped;
     return { command, cleanup: transport.cleanup };
   } catch (error) {
     transport.cleanup();
