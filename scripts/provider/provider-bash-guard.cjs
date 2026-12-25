@@ -2284,8 +2284,8 @@ function gitWriteReason(args) {
 // OMC_TEAM_WORKTREE_PATH for omc team) and the components .git, .claude, .omc in the part of the path under the task directory (an OMC worktree lies under
 // a .claude directory, so a rule on the whole path would block the whole task). Grep/Glob without `path` work in the cwd of the session and pass.
 const FILE_TOOLS = new Set(['Read', 'Edit', 'Write', 'Grep', 'Glob', 'MultiEdit', 'NotebookEdit']);
-// Tools whose `tool_input.command` is a shell command the host runs: Bash, and Monitor (a watch that runs its command the same way). Both get the same command rules.
-const COMMAND_TOOLS = new Set(['Bash', 'Monitor']);
+// Tools whose `tool_input.command` is a shell command the host runs: Bash, PowerShell, and Monitor (a watch that runs its command the same way). All get the same command rules.
+const COMMAND_TOOLS = new Set(['Bash', 'Monitor', 'PowerShell']);
 const FORBIDDEN_COMPONENTS = new Set(['.git', '.claude', '.omc']);
 const underDirectory = (path, dir) => { const s = String(path).replace(/\/+$/, ''); const d = String(dir).replace(/\/+$/, ''); return s === d || s.startsWith(`${d}/`); };
 // The path restriction applies only to executors: the base comes from OMC_PROVIDER_FILE_ROOT (explicit) or OMC_TEAM_WORKTREE_PATH (omc team);
