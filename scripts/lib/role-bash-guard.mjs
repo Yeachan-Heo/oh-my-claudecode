@@ -153,6 +153,8 @@ function gitArgv(args) {
 const GH_READONLY_SUBCOMMANDS = new Map([['pr', new Set(['view', 'diff', 'list', 'checks'])], ['run', new Set(['view', 'list'])]]);
 
 function ghArgv(args) {
+  // --web and -w (also inside a bundle of short flags) open the page in a browser instead of printing it
+  if (args.some((a) => a === '--web' || /^-[A-Za-z]*w/.test(a))) return refuse('gh --web opens a browser');
   const [group, sub] = args;
   if (!GH_READONLY_SUBCOMMANDS.get(group)?.has(sub)) return refuse(`gh ${group ?? ''} ${sub ?? ''} is not read-only`.trim());
   return ALLOW;

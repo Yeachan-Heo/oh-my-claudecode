@@ -23,6 +23,10 @@ describe('role Bash guard: brace expansion, gh and /tmp redirections', () => {
     expect(ro('gh pr merge 12')).toBe(false);
     expect(ro('gh api repos/x/y -X POST')).toBe(false);
     expect(ro('gh')).toBe(false);
+    expect(ro('gh pr view 1 --web')).toBe(false);
+    expect(ro('gh run view 9 -w')).toBe(false);
+    expect(ro('gh pr view 1 -Rw')).toBe(false);
+    expect(ro('gh pr view 1 --json title')).toBe(true);
   });
 
   it('lets a read-only command write a file under /tmp, and refuses other writes', () => {
