@@ -7,9 +7,15 @@ export const operationRefs = ['HEAD', 'ORIG_HEAD', 'AUTO_MERGE', 'CHERRY_PICK_HE
 
 // During 'prepared' Git holds the listed refs and also locks HEAD when
 // updating its checked-out branch. Pin those files before the hook can block.
-export function installDrainHooks(common: string, hooks: string, scratch: string, ref: string, lock: string) {
+export function installDrainHooks(common: string, hooks: string, scratch: string, ref: string, lock: string, trace2Target?: string) {
   const proxy = mkdtempSync(join(scratch, 'hooks-'));
   const pathArg = (path: string) => shellQuote(path.split(sep).join('/'));
+  // Keep a writable file target so MSYS path conversion never turns
+  // /dev/null into 'nul' and leaks a Git trace2 warning to hook stderr.
+  // The drain resets and removes its own target, keeping the file bounded.
+  const trace2Fallback = pathArg(process.platform === 'win32'
+    ? trace2Target ?? join(scratch, 'trace2.log')
+    : '/dev/null');
   // A shell alias can redirect its Git child to another repository. Let
   // each Git process match its own gitdir before selecting the proxy.
   const gitdir = (dir: string) => dir.split(sep).join('/').replace(/[\\*?[]/g, '\\$&');
@@ -180,7 +186,7 @@ track_writer() {
         # A user hook may have cleared tracing before invoking a complex alias.
         if [ -z "$command_name" ]; then
           case "$GIT_TRACE2" in
-            ''|0|[Ff][Aa][Ll][Ss][Ee]|[Oo][Ff][Ff]|[Nn][Oo]) export GIT_TRACE2=/dev/null ;;
+            ''|0|[Ff][Aa][Ll][Ss][Ee]|[Oo][Ff][Ff]|[Nn][Oo]) export GIT_TRACE2=${trace2Fallback} ;;
           esac
         fi
         exec git "$@" ;;

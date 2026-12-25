@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, readFileSync, readlinkSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -70,6 +70,19 @@ describe('Team drain Git outcomes', () => {
     expect(ancestryStatus(sha)).toBe(1);
   });
 
+  it('preserves a user-provided GIT_TRACE2 target', async () => {
+    const traceTarget = join(config.repoRoot, 'user-trace2.log');
+    vi.stubEnv('GIT_TRACE2', traceTarget);
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const sha = await fixture.commitFile('worker-1', 'worker.txt', 'worker result\n');
+    const hook = installGitHook('post-merge', 'printf "%s" "${GIT_TRACE2:-}" > "$0.trace"');
+    expect(await drain(handle)).toEqual({ unmerged: [] });
+    expect(readFileSync(hook + '.trace', 'utf8')).toBe(traceTarget);
+    expect(existsSync(traceTarget)).toBe(true);
+    expect(ancestryStatus(sha)).toBe(0);
+  });
+
   it.each([false, true])('drains a new commit on a registered worker without waiting for a poll (nested pin prefix: %s)', async (pinPrefix) => {
     if (process.platform !== 'win32') git(config.repoRoot, 'config', 'core.preferSymlinkRefs', 'true');
     const handle = await start();
@@ -86,10 +99,18 @@ describe('Team drain Git outcomes', () => {
         `git update-ref refs/heads/x-pin/y ${sha}`,
       ].join('\n'));
     }
-    const hook = installGitHook('post-merge', 'git rev-parse HEAD > "$0.output" 2>&1');
+    const hook = installGitHook('post-merge', [
+      'git rev-parse HEAD > "$0.output" 2>&1',
+      'printf "%s\\n%s\\n" "${GIT_TRACE2:-}" "${GIT_TRACE2_PARENT_NAME:-}" > "$0.trace"',
+    ].join('\n'));
 
     expect(await drain(handle)).toEqual({ unmerged: [] });
     expect(readFileSync(hook + '.output', 'utf8').trim()).toBe(fixture.getBranchSha(config.leaderBranch));
+    const [traceTarget, parentName] = readFileSync(hook + '.trace', 'utf8').trimEnd().split(/\r?\n/);
+    expect(traceTarget).not.toBe('');
+    expect(traceTarget.toLowerCase()).not.toBe('nul');
+    expect(parentName).toContain('merge');
+    expect(existsSync(traceTarget)).toBe(false);
     expect(ancestryStatus(sha)).toBe(0);
     if (pinPrefix) {
       expect(fixture.getBranchSha('x')).toBe(sha);

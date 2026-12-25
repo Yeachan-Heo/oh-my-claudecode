@@ -8,7 +8,8 @@ import {
   copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync,
   opendirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs';
-import { hostname } from 'node:os';
+import { randomUUID } from 'node:crypto';
+import { hostname, tmpdir } from 'node:os';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { shellQuote } from './tmux-session.js';
 import { startWindowsDrainGit } from './windows-drain-git.js';
@@ -450,11 +451,23 @@ function recoverCheckout(scratch: string, merger: string, base: string, candidat
 
 /** Drain serializes Git commands. One timer covers both the mutex wait and every child. */
 export function createDrainGit(deadline: number, mergerPath: string, leaderRef: string) {
+  const automaticTrace2 = /^(?:0|false|off|no|)$/i.test(process.env.GIT_TRACE2 ?? '');
+  // Use a real file instead of /dev/null: MSYS shell path conversion turns
+  // /dev/null into the reserved device name 'nul', which Git warns about.
+  const trace2Target = join(tmpdir(), `omc-drain-trace2-${process.pid}-${randomUUID()}.log`);
+  // Git appends to this file. Reset it before every child so a long drain
+  // never accumulates trace output across commands.
+  const resetTrace2Target = () => {
+    try {
+      rmSync(trace2Target, { force: true });
+    } catch {
+      // Trace output is diagnostic only; never block drain progress on it.
+    }
+  };
   const env = {
     ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0',
     // Trace2 exports the actual command hierarchy to reference hooks.
-    GIT_TRACE2: /^(?:0|false|off|no|)$/i.test(process.env.GIT_TRACE2 ?? '')
-      ? '/dev/null' : process.env.GIT_TRACE2,
+    GIT_TRACE2: automaticTrace2 ? trace2Target : process.env.GIT_TRACE2,
     OMC_DRAIN_PARENT_CONFIG: process.env.GIT_CONFIG_PARAMETERS,
   };
   let leaderLock: string | undefined;
@@ -517,6 +530,7 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
 
   async function run(cwd: string, args: string[], input?: string, proxy?: ReturnType<typeof installDrainHooks>): Promise<string> {
     if (expired || Date.now() >= deadline) throw new DrainTimeout();
+    resetTrace2Target();
     const indexDir = cwd === mergerPath ? scratch : undefined;
     // Keep the real Git directory for conditional settings. Only the index is private.
     // Automatic maintenance can start untracked pack-refs writers during fetch or merge.
@@ -669,7 +683,7 @@ exec git "$@"`;
     // Index hooks, preview drivers and diagnostic diff clean filters can launch ref writers. A prior command can change the hook directory
     // or install new hooks in place, so the proxy belongs to one Git invocation.
     const hooks = resolve(cwd, await run(cwd, ['rev-parse', '--git-path', 'hooks/']));
-    const proxy = installDrainHooks(commonDir(dirname(scratch)), hooks, scratch, leaderRef, leaderLock);
+    const proxy = installDrainHooks(commonDir(dirname(scratch)), hooks, scratch, leaderRef, leaderLock, trace2Target);
     const indexDir = scratch;
     const invoke = async () => {
       const batches = setInterval(() => {
@@ -708,6 +722,7 @@ exec git "$@"`;
   async function dispose(): Promise<void> {
     clearTimeout(timer);
     if (windows) await windows.stop();
+    resetTrace2Target();
     if (!scratch || active) return;
     // A writer killed with the group can remain visible briefly after SIGKILL.
     // Wait for it to disappear so a loaded host does not keep the reservation.
