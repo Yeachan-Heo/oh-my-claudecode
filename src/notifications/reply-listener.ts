@@ -434,16 +434,8 @@ export function logReplyListener(message: string): void {
  */
 export async function buildDaemonConfig(): Promise<ReplyListenerDaemonConfig | null> {
   try {
-    const {
-      getReplyConfig,
-      getNotificationConfig,
-      getReplyListenerPlatformConfig,
-    } = await import("./config.js");
-    const replyConfig = getReplyConfig();
-    if (!replyConfig) return null;
-    const notifConfig = getNotificationConfig();
-    const platformConfig = getReplyListenerPlatformConfig(notifConfig);
-    return { ...replyConfig, ...platformConfig };
+    const { getReplyListenerConfig } = await import("./config.js");
+    return getReplyListenerConfig();
   } catch {
     return null;
   }
@@ -758,6 +750,8 @@ export function startAdapterInbound(
 ): void {
   for (const adapter of platformAdapters()) {
     if (!adapter.startInbound || !isAdapterActivated(adapter.id)) continue;
+    // A relay-only daemon runs the relay inbound and no other adapter.
+    if (config.relayOnly && adapter.id !== "relay") continue;
     adapter
       .startInbound(
         (message) => {
@@ -2715,7 +2709,7 @@ async function pollLoop(): Promise<void> {
 
   // Start Slack Socket Mode listener if configured
   let slackSocket: import("./slack-socket.js").SlackSocketClient | null = null;
-  if (config.slackAppToken && config.slackBotToken && config.slackChannelId) {
+  if (!config.relayOnly && config.slackAppToken && config.slackBotToken && config.slackChannelId) {
     if (typeof WebSocket === "undefined") {
       log(
         "WARN: WebSocket not available (requires Node 20.10+), Slack Socket Mode disabled",
@@ -2926,10 +2920,13 @@ async function pollLoop(): Promise<void> {
       state.lastPollAt = new Date().toISOString();
 
       // Poll platforms sequentially (shared state, avoid race conditions)
-      await pollDiscord(config, state, rateLimiter);
-      await pollTelegram(config, state, rateLimiter);
-      await pollFeishu(config, state, rateLimiter);
-      await deliverRoutedMessages(config, state, rateLimiter);
+      // A relay-only daemon polls no platform and delivers no routes.
+      if (!config.relayOnly) {
+        await pollDiscord(config, state, rateLimiter);
+        await pollTelegram(config, state, rateLimiter);
+        await pollFeishu(config, state, rateLimiter);
+        await deliverRoutedMessages(config, state, rateLimiter);
+      }
 
       if (startingUp) {
         startingUp = false;

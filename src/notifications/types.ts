@@ -315,6 +315,8 @@ export interface DispatchResult {
 /** Reply injection configuration */
 export interface ReplyConfig {
   enabled: boolean;
+  /** Set on the daemon config when reply listening is off and only the relay inbound runs (getReplyListenerConfig). */
+  relayOnly?: boolean;
   /** Polling interval in milliseconds (default: 3000) */
   pollIntervalMs: number;
   /** Maximum message length (default: 500) */

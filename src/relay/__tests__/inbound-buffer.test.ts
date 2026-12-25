@@ -3,7 +3,7 @@
  * long poll returns as soon as a record arrives.
  */
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { appendFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInboundBuffer } from "../inbound-buffer.js";
@@ -49,6 +49,21 @@ describe("inbound buffer", () => {
     expect(next.seq).toBe(2);
   });
 
+  it("skips a line cut short by a crash and keeps the records around it", () => {
+    createInboundBuffer(file).append(record("one"));
+    appendFileSync(file, '{"seq":2,"platform":"tel');
+    const restarted = createInboundBuffer(file);
+    expect(restarted.after(0, 10).map((item) => item.text)).toEqual(["one"]);
+    restarted.append(record("two"));
+    expect(createInboundBuffer(file).after(0, 10).map((item) => item.text)).toEqual(["one", "two"]);
+  });
+
+  it("keeps one buffer id across restarts and gives another file its own", () => {
+    const id = createInboundBuffer(file).id;
+    expect(createInboundBuffer(file).id).toBe(id);
+    expect(createInboundBuffer(join(dir, "other.jsonl")).id).not.toBe(id);
+  });
+
   it("resolves a long poll when a record is appended", async () => {
     const buffer = createInboundBuffer(file);
     const controller = new AbortController();
@@ -63,6 +78,7 @@ describe("inbound buffer", () => {
     const buffer = createInboundBuffer(file);
     const started = Date.now();
     await buffer.waitAfter(0, 20, new AbortController().signal);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(15);
     expect(Date.now() - started).toBeLessThan(2_000);
     expect(buffer.after(0, 10)).toEqual([]);
   });

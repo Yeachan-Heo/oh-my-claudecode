@@ -70,14 +70,14 @@ export function discordRecord(message: unknown, channelId: string): NewInboundRe
   };
 }
 
-/** Slack Socket Mode: acknowledges the envelope, and hands a message event to onRecord as a reply record. */
-export function handleSlackEnvelope(envelope: unknown, onRecord: (record: NewInboundRecord) => void): string | undefined {
+/** Slack Socket Mode: acknowledges the envelope, and hands a thread reply in the configured channel to onRecord as a reply record. */
+export function handleSlackEnvelope(envelope: unknown, channelId: string, onRecord: (record: NewInboundRecord) => void): string | undefined {
   const item = envelope as {
     envelope_id?: unknown;
     payload?: { event?: { type?: unknown; text?: unknown; user?: unknown; channel?: unknown; thread_ts?: unknown; bot_id?: unknown } };
   };
   const event = item.payload?.event;
-  if (event?.type === "message" && event.thread_ts !== undefined && event.bot_id === undefined) {
+  if (event?.type === "message" && event.thread_ts !== undefined && event.bot_id === undefined && str(event.channel) === channelId) {
     onRecord({
       platform: "slack",
       chat: str(event.channel),
@@ -129,21 +129,29 @@ export interface DiscordPollResult {
   lastId: string;
 }
 
-/** Messages in the channel newer than `after`, oldest first. lastId is the newest id seen. */
+/**
+ * Messages in the channel newer than `after`, oldest first. lastId is the newest id seen. Without `after` (a first start)
+ * the poll reads only the newest message and returns no records, so the history is not replayed.
+ */
 export async function pollDiscord(options: {
   token: string;
   channelId: string;
-  after: string;
+  after?: string;
   fetchImpl?: FetchLike;
 }): Promise<DiscordPollResult> {
-  const url = `${DISCORD_API}/channels/${encodeURIComponent(options.channelId)}/messages?after=${encodeURIComponent(options.after)}&limit=100`;
+  const after = options.after;
+  const query = after === undefined ? "limit=1" : `after=${encodeURIComponent(after)}&limit=100`;
+  const url = `${DISCORD_API}/channels/${encodeURIComponent(options.channelId)}/messages?${query}`;
   const response = await (options.fetchImpl ?? fetch)(url, {
     headers: { Authorization: `Bot ${options.token}` },
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
   if (!response.ok) throw new Error(`discord messages: HTTP ${response.status}`);
   const messages = (await response.json()) as Array<{ id: string }>;
-  let lastId = options.after;
+  if (after === undefined) {
+    return { records: [], lastId: messages.reduce((max, message) => (BigInt(message.id) > BigInt(max) ? message.id : max), "0") };
+  }
+  let lastId = after;
   const records: NewInboundRecord[] = [];
   for (const message of [...messages].sort((a, b) => (BigInt(a.id) < BigInt(b.id) ? -1 : 1))) {
     if (BigInt(message.id) > BigInt(lastId || "0")) lastId = message.id;
@@ -169,6 +177,7 @@ export interface PlatformSourcesOptions {
 
 /** The subset of the WebSocket API that Socket Mode uses. */
 export interface WebSocketLike {
+  onopen: (() => void) | null;
   onmessage: ((event: { data: unknown }) => void) | null;
   onclose: (() => void) | null;
   onerror: (() => void) | null;
@@ -191,6 +200,11 @@ function readCursors(file: string): Cursors {
 
 function saveCursors(file: string, cursors: Cursors): void {
   writeSecureJson(file, cursors);
+}
+
+/** Writes one cursor onto the file as it is now: the other source may have moved its own cursor during a long poll. */
+function updateCursor<K extends keyof Cursors>(file: string, key: K, value: NonNullable<Cursors[K]>): void {
+  saveCursors(file, { ...readCursors(file), [key]: value });
 }
 
 function sleepFor(ms: number, signal: AbortSignal): Promise<void> {
@@ -218,7 +232,7 @@ export async function runPlatformSources(options: PlatformSourcesOptions): Promi
           fetchImpl: options.fetchImpl,
         });
         for (const record of result.records) buffer.append(record);
-        if (result.nextOffset !== (cursors.telegram ?? 0)) saveCursors(cursorFile, { ...cursors, telegram: result.nextOffset });
+        if (result.nextOffset !== (cursors.telegram ?? 0)) updateCursor(cursorFile, "telegram", result.nextOffset);
       }),
     );
   }
@@ -231,28 +245,43 @@ export async function runPlatformSources(options: PlatformSourcesOptions): Promi
         const result = await pollDiscord({
           token: discordToken,
           channelId: discordChannel,
-          after: cursors.discord ?? "0",
+          after: cursors.discord,
           fetchImpl: options.fetchImpl,
         });
         for (const record of result.records) buffer.append(record);
-        if (result.lastId !== (cursors.discord ?? "0")) saveCursors(cursorFile, { ...cursors, discord: result.lastId });
+        // An empty channel answers "0", which is a position too: it is saved, so the first reply after it is read.
+        if (result.lastId !== cursors.discord) updateCursor(cursorFile, "discord", result.lastId);
         await sleepFor(IDLE_MS, signal);
       }),
     );
   }
   if (options.slack?.enabled && options.slack.appToken && options.WebSocketImpl) {
-    loops.push(runSlackSocket({ appToken: options.slack.appToken, buffer, signal, log, fetchImpl: options.fetchImpl, WebSocketImpl: options.WebSocketImpl }));
+    loops.push(
+      runSlackSocket({
+        appToken: options.slack.appToken,
+        channelId: options.slack.channelId ?? "",
+        buffer,
+        signal,
+        log,
+        fetchImpl: options.fetchImpl,
+        WebSocketImpl: options.WebSocketImpl,
+      }),
+    );
   } else if (options.slack?.enabled && options.slack.appToken) {
     log("WARN: Slack Socket Mode is not started: it needs a global WebSocket (Node 22 or later)");
   }
   await Promise.all(loops);
 }
 
-async function loop(name: string, signal: AbortSignal, log: (message: string) => void, step: () => Promise<void>): Promise<void> {
+async function loop(name: string, signal: AbortSignal, log: (message: string) => void, step: (connected: () => void) => Promise<void>): Promise<void> {
   let failures = 0;
+  // A step calls connected() once its service answers; the pause before the next try starts again from the first value.
+  const connected = (): void => {
+    failures = 0;
+  };
   while (!signal.aborted) {
     try {
-      await step();
+      await step(connected);
       failures = 0;
     } catch (error) {
       if (signal.aborted) return;
@@ -265,13 +294,14 @@ async function loop(name: string, signal: AbortSignal, log: (message: string) =>
 /** Socket Mode: opens a connection with the app token, acknowledges every envelope, and reconnects after a loss. */
 async function runSlackSocket(options: {
   appToken: string;
+  channelId: string;
   buffer: InboundBuffer;
   signal: AbortSignal;
   log: (message: string) => void;
   fetchImpl?: FetchLike;
   WebSocketImpl: new (url: string) => WebSocketLike;
 }): Promise<void> {
-  await loop("slack", options.signal, options.log, async () => {
+  await loop("slack", options.signal, options.log, async (connected) => {
     const response = await (options.fetchImpl ?? fetch)(`${SLACK_API}/apps.connections.open`, {
       method: "POST",
       headers: { Authorization: `Bearer ${options.appToken}` },
@@ -281,6 +311,7 @@ async function runSlackSocket(options: {
     if (!body.ok || !body.url) throw new Error(`slack apps.connections.open: ${body.error ?? `HTTP ${response.status}`}`);
     await new Promise<void>((resolve) => {
       const socket = new options.WebSocketImpl(body.url!);
+      socket.onopen = () => connected();
       const finish = (): void => {
         options.signal.removeEventListener("abort", finish);
         socket.close();
@@ -288,7 +319,7 @@ async function runSlackSocket(options: {
       };
       options.signal.addEventListener("abort", finish, { once: true });
       socket.onmessage = (event) => {
-        const ack = handleSlackEnvelope(JSON.parse(String(event.data)), (record) => options.buffer.append(record));
+        const ack = handleSlackEnvelope(JSON.parse(String(event.data)), options.channelId, (record) => options.buffer.append(record));
         if (ack !== undefined) socket.send(ack);
       };
       socket.onclose = () => {

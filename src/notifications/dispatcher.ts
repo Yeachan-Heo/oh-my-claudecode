@@ -59,7 +59,7 @@ const SEND_TIMEOUT_MS = 10_000;
 const DOCUMENT_RESPONSE_TIMEOUT_MS = 60_000;
 
 /** Overall dispatch timeout for all platforms combined. Must be >= SEND_TIMEOUT_MS */
-const DISPATCH_TIMEOUT_MS = 15_000;
+export const DISPATCH_TIMEOUT_MS = 15_000;
 
 /** Discord maximum content length */
 const DISCORD_MAX_CONTENT_LENGTH = 2000;

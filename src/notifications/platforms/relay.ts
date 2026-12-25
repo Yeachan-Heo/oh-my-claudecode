@@ -4,7 +4,7 @@
  * adapters.relay in the notification config and must be https, or plain http to a loopback literal. The bearer secret
  * comes from the 0600 file that `omc relay enroll` writes.
  *
- * The connector API (all under /relay, bearer auth): GET capabilities, POST send, POST upload, GET inbound?after=&wait=.
+ * The connector API (all under /relay, bearer auth): GET capabilities, POST send, GET inbound?after=&wait=.
  * A failed send is queued in the delivery outbox when OMC_NOTIFY_OUTBOX=1.
  */
 
@@ -21,7 +21,12 @@ import { writeSecureJson } from "./secure-json.js";
 export const RELAY_PLATFORM_ID = "relay";
 /** Long-poll window of one inbound request, in seconds. */
 const INBOUND_WAIT_SECONDS = 25;
-const SEND_TIMEOUT_MS = 30_000;
+/**
+ * Request budgets, in ms. A relay send is the capabilities lookup plus the send: 11 s in all, which leaves 4 s of the
+ * dispatcher's 15 s overall limit for scheduling and for the other platforms' sends.
+ */
+export const RELAY_CAPABILITIES_TIMEOUT_MS = 3_000;
+export const RELAY_SEND_TIMEOUT_MS = 8_000;
 const INBOUND_TIMEOUT_MS = (INBOUND_WAIT_SECONDS + 10) * 1000;
 /** Reconnect pauses after a failed request, in milliseconds; the last value repeats. */
 const RETRY_DELAYS_MS = [2000, 5000, 10000, 30000, 60000];
@@ -74,12 +79,12 @@ function authorization(secret: string): Record<string, string> {
   return { Authorization: `Bearer ${secret}` };
 }
 
-/** The connector's capabilities: send, buttons, upload. Empty when the connector cannot be asked. */
+/** The connector's capabilities: send and buttons. Empty when the connector cannot be asked. */
 export async function relayCapabilities(config: RelayAdapterConfig, secret: string, fetchImpl: typeof fetch = fetch): Promise<string[]> {
   try {
     const response = await fetchImpl(`${baseUrl(config)}/relay/capabilities`, {
       headers: authorization(secret),
-      signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
+      signal: AbortSignal.timeout(RELAY_CAPABILITIES_TIMEOUT_MS),
     });
     if (!response.ok) return [];
     const body = (await response.json()) as { supported_ops?: unknown };
@@ -116,9 +121,9 @@ export async function sendRelay(payload: NotificationPayload, options: RelaySend
   try {
     const response = await fetchImpl(url, {
       method: "POST",
-      headers: { "Content-Type": "application/json", ...authorization(secret) },
+      headers: { "Content-Type": "application/json", "X-Request-ID": idempotencyKey, ...authorization(secret) },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
+      signal: AbortSignal.timeout(RELAY_SEND_TIMEOUT_MS),
     });
     const data = (await response.json().catch(() => ({}))) as { success?: unknown; message_id?: unknown; error?: unknown };
     if (response.ok && data.success !== false) {
@@ -128,7 +133,11 @@ export async function sendRelay(payload: NotificationPayload, options: RelaySend
         messageId: typeof data.message_id === "string" ? data.message_id : undefined,
       };
     }
-    return queueOrFail(options, idempotencyKey, url, body, `relay send failed: HTTP ${response.status}`);
+    const detail = typeof data.error === "string" && data.error !== "" ? `: ${data.error}` : "";
+    const error = `relay send failed: HTTP ${response.status}${detail}`;
+    // A 400 is the connector refusing this send (a target outside its chat, a missing key): sending it again gets the same answer.
+    if (response.status === 400) return { platform: RELAY_PLATFORM_ID, success: false, error };
+    return queueOrFail(options, idempotencyKey, url, body, error);
   } catch (error) {
     return queueOrFail(options, idempotencyKey, url, body, `relay send failed: ${String(error)}`);
   }
@@ -163,23 +172,31 @@ function delay(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-function readCursor(file: string): number {
+/** The saved position: the last sequence number handled, and the connector buffer that numbered it. */
+interface RelayCursor {
+  after: number;
+  buffer?: string;
+}
+
+function readCursor(file: string): RelayCursor {
   try {
-    const value = JSON.parse(readFileSync(file, "utf-8")) as { after?: unknown };
-    return typeof value.after === "number" && Number.isSafeInteger(value.after) && value.after >= 0 ? value.after : 0;
+    const value = JSON.parse(readFileSync(file, "utf-8")) as { after?: unknown; buffer?: unknown };
+    const after = typeof value.after === "number" && Number.isSafeInteger(value.after) && value.after >= 0 ? value.after : 0;
+    return { after, buffer: typeof value.buffer === "string" ? value.buffer : undefined };
   } catch {
-    return 0;
+    return { after: 0 };
   }
 }
 
 /** The inbound message as the adapter hands it on: the platform is the adapter, the reply target is kept. */
-export function relayInboundMessage(record: RelayInboundRecord): InboundMessage {
+export function relayInboundMessage(record: RelayInboundRecord, buffer: string): InboundMessage {
   return {
     platform: RELAY_PLATFORM_ID,
     chat: String(record.chat),
     senderId: String(record.sender_id),
     sender: String(record.sender),
-    messageId: String(record.seq),
+    // Sequence numbers restart with each buffer, so the id names the buffer too: the deduper keeps ids for 20 minutes.
+    messageId: `${buffer}:${record.seq}`,
     replyTo: record.reply_to_message_id ? String(record.reply_to_message_id) : undefined,
     text: String(record.text),
   };
@@ -187,7 +204,8 @@ export function relayInboundMessage(record: RelayInboundRecord): InboundMessage 
 
 /**
  * Read the connector's inbound buffer until the signal aborts. Each record goes to onMessage in order, and the cursor is
- * saved after it, so a restart resumes after the last handled record.
+ * saved after it, so a restart resumes after the last handled record. The cursor names the buffer it counts in: when the
+ * connector answers from another buffer (a new connector, or a reset one), the agent reads that buffer from its first record.
  */
 export async function runRelayInbound(options: RelayInboundOptions): Promise<void> {
   const { config, secret, onMessage, signal, log } = options;
@@ -200,16 +218,17 @@ export async function runRelayInbound(options: RelayInboundOptions): Promise<voi
   const sleep = options.sleep ?? delay;
   let failures = 0;
   while (!signal.aborted) {
-    const after = readCursor(cursorFile);
-    let records: RelayInboundRecord[];
+    const cursor = readCursor(cursorFile);
+    let page: { messages: RelayInboundRecord[]; buffer: string };
     try {
-      const response = await fetchImpl(`${baseUrl(config)}/relay/inbound?after=${after}&wait=${INBOUND_WAIT_SECONDS}`, {
+      const response = await fetchImpl(`${baseUrl(config)}/relay/inbound?after=${cursor.after}&wait=${INBOUND_WAIT_SECONDS}`, {
         headers: authorization(secret),
         signal: AbortSignal.any([signal, AbortSignal.timeout(INBOUND_TIMEOUT_MS)]),
       });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const body = (await response.json()) as { messages?: RelayInboundRecord[] };
-      records = Array.isArray(body.messages) ? body.messages : [];
+      const body = (await response.json()) as { messages?: RelayInboundRecord[]; buffer?: unknown };
+      if (typeof body.buffer !== "string") throw new Error("the connector did not name its inbound buffer");
+      page = { messages: Array.isArray(body.messages) ? body.messages : [], buffer: body.buffer };
       failures = 0;
     } catch (error) {
       if (signal.aborted) return;
@@ -217,10 +236,16 @@ export async function runRelayInbound(options: RelayInboundOptions): Promise<voi
       await sleep(RETRY_DELAYS_MS[Math.min(failures++, RETRY_DELAYS_MS.length - 1)], signal);
       continue;
     }
-    for (const record of records) {
+    if (cursor.buffer !== undefined && cursor.buffer !== page.buffer) {
+      // The saved position counts sequence numbers of another buffer; the page above is not relative to 0, so read again.
+      writeSecureJson(cursorFile, { after: 0, buffer: page.buffer });
+      continue;
+    }
+    if (cursor.buffer === undefined) writeSecureJson(cursorFile, { after: cursor.after, buffer: page.buffer });
+    for (const record of page.messages) {
       if (signal.aborted) return;
-      onMessage(relayInboundMessage(record));
-      writeSecureJson(cursorFile, { after: record.seq });
+      onMessage(relayInboundMessage(record, page.buffer));
+      writeSecureJson(cursorFile, { after: record.seq, buffer: page.buffer });
     }
   }
 }

@@ -9,9 +9,9 @@ import { integerOption } from "../utils/integer-option.js";
 import { getGlobalOmcStatePath } from "../../utils/paths.js";
 import { drainOutbox, outboxStatus } from "../../notifications/outbox.js";
 import { createRelayServer, RELAY_DEFAULT_PORT } from "../../relay/server.js";
-import { createRelayConnector, type ConnectorPlatforms } from "../../relay/connector.js";
+import { connectorSecretFile, createRelayConnector, type ConnectorPlatforms } from "../../relay/connector.js";
 import { enrollRelay } from "../../relay/enroll.js";
-import { relaySecretFile } from "../../relay/secret-file.js";
+import { readRelaySecret, relaySecretFile } from "../../relay/secret-file.js";
 
 export interface RelayServeOptions {
   host?: string;
@@ -105,8 +105,9 @@ export interface ConnectorServeOptions {
 
 /** Reads the connector's platform configs. The file must not be readable by anyone but its owner. */
 export function readConnectorPlatforms(file: string): ConnectorPlatforms {
+  // Windows does not report owner-only modes, so the bits say nothing about who can read the file there.
   const mode = statSync(file).mode & 0o777;
-  if ((mode & 0o077) !== 0) {
+  if (process.platform !== "win32" && (mode & 0o077) !== 0) {
     throw new Error(`${file} must be readable only by its owner (mode 0600)`);
   }
   const raw = JSON.parse(readFileSync(file, "utf-8")) as Record<string, unknown>;
@@ -126,10 +127,19 @@ export async function connectorServeCommand(options: ConnectorServeOptions, env:
     console.error(`relay connector serve: ${error instanceof Error ? error.message : String(error)}`);
     return 1;
   }
-  const enrollToken = options.enrollTokenEnv ? env[options.enrollTokenEnv] : undefined;
+  const stateDir = options.stateDir ?? getGlobalOmcStatePath("relay-connector");
+  // The one-time token is needed only until the connector holds its secret; a restart after enrollment does not carry it.
+  let enrollToken: string | undefined;
+  if (options.enrollTokenEnv && readRelaySecret(connectorSecretFile(stateDir)) === undefined) {
+    enrollToken = env[options.enrollTokenEnv];
+    if (enrollToken === undefined || enrollToken.trim() === "") {
+      console.error(`relay connector serve: ${options.enrollTokenEnv} is unset or blank; put the one-time enrollment token in it`);
+      return 1;
+    }
+  }
   const connector = await createRelayConnector({
     platforms,
-    stateDir: options.stateDir ?? getGlobalOmcStatePath("relay-connector"),
+    stateDir,
     enrollToken,
   });
   const host = options.host ?? "127.0.0.1";
