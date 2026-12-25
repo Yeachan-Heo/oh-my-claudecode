@@ -88,6 +88,22 @@ describe('message-ref hook script', () => {
     expect(ctx).toContain('<referenced-reply id="aaaaaaa1">\nOld reply body\n</referenced-reply>');
   });
 
+  it('quotes a reply from the text entry with that ID on, so a long narration does not push it out', () => {
+    const ANSWER = 'eeeeeee5-0000-4000-8000-000000000005';
+    const file = writeTranscript([
+      reply(OLD, `Narration ${'x'.repeat(5000)}`),
+      { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }] } },
+      said(ANSWER, 'The final answer.'),
+      said('fffffff6-0000-4000-8000-000000000006', 'One more note.'),
+      { type: 'system', subtype: 'compact_boundary' },
+      reply(LAST, 'Last reply body'),
+    ]);
+    const ctx = run('#eeeeeee', file).hookSpecificOutput?.additionalContext ?? '';
+    expect(ctx).toContain('<referenced-reply id="eeeeeee">\nThe final answer.\n\nOne more note.\n</referenced-reply>');
+    // the ID of the first entry still names the whole reply
+    expect(run('#aaaaaaa', file).hookSpecificOutput?.additionalContext).toContain('<referenced-reply id="aaaaaaa">\nNarration x');
+  });
+
   it('does not inject when the prefix matches two replies', () => {
     const file = writeTranscript([
       reply('abcdef01-0000-4000-8000-000000000001', 'one'),

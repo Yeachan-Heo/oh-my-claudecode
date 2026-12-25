@@ -10,7 +10,7 @@
  *   #a3f9c21    Refer to that reply (7 or 8 hex characters of its transcript
  *               uuid). While the reply is still in context the model gets a
  *               one-line pointer; after compaction has dropped it, the model
- *               gets the reply text.
+ *               gets the reply text, from the text entry with that ID on.
  */
 
 import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync } from 'node:fs';
@@ -124,10 +124,9 @@ function parseReplies(text, whole) {
       if (!part) continue;
       const uuid = record.uuid.toLowerCase();
       if (current) {
-        current.text += `\n\n${part}`;
-        current.uuids.push(uuid);
+        current.parts.push({ uuid, text: part });
       } else {
-        current = { id: uuid.slice(0, 7), uuids: [uuid], text: part };
+        current = { id: uuid.slice(0, 7), parts: [{ uuid, text: part }] };
         replies.push(current);
       }
     }
@@ -135,7 +134,11 @@ function parseReplies(text, whole) {
   return replies.map((reply, index) => ({ ...reply, inContext: index >= lastBoundary }));
 }
 
-const matches = (reply, prefix) => reply.uuids.some(uuid => uuid.startsWith(prefix));
+const matches = (reply, prefix) => reply.parts.some(part => part.uuid.startsWith(prefix));
+
+// The reply from the text entry with that ID on: after a long narration the answer pointed at would be cut off.
+const textFrom = (reply, prefix) =>
+  reply.parts.slice(reply.parts.findIndex(part => part.uuid.startsWith(prefix))).map(part => part.text).join('\n\n');
 
 // Reads the end of the transcript first, and the whole file only when the tail does not hold what is asked for: every
 // prefix, or a full list. A reply found in the tail comes after any boundary outside the tail, so its inContext value holds.
@@ -160,7 +163,7 @@ export function replyList(data) {
     const path = data.transcript_path;
     const replies = typeof path === 'string' && existsSync(path) ? loadReplies(path, []) : [];
     if (!replies.length) return 'No earlier replies in this session.';
-    const rows = replies.slice(-LIST_LIMIT).map(reply => `#${reply.id}  ${preview(reply.text)}`);
+    const rows = replies.slice(-LIST_LIMIT).map(reply => `#${reply.id}  ${preview(reply.parts[0].text)}`);
     return `Recent replies (newest last). Write #<id> in a prompt to refer to one:\n${rows.join('\n')}`;
   } catch (error) {
     return `Could not read the earlier replies: ${error instanceof Error ? error.message : String(error)}`;
@@ -202,8 +205,8 @@ export function messageRefContext(data, maxChars) {
     const ago = replies.length - 1 - replies.indexOf(reply);
     const when = ago === 0 ? 'your last reply' : `your reply ${ago} replies ago`;
     const note = reply.inContext
-      ? `#${prefix} is ${when}, the one starting ${JSON.stringify(preview(reply.text))}.`
-      : quote(prefix, when, reply.text, room - 1);
+      ? `#${prefix} is ${when}, the one starting ${JSON.stringify(preview(reply.parts[0].text))}.`
+      : quote(prefix, when, textFrom(reply, prefix), room - 1);
     if (note === null || note.length + 1 > room) {
       leftOut.push(`#${prefix}`);
       continue;
