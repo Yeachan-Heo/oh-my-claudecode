@@ -27,7 +27,8 @@ const read = (relativePath: string): string =>
 
 describe("issue #3996: no Ralph/Ruby false positive in shipped surfaces", () => {
   it("omc-doctor Step 5 checks Ralph runtime prerequisites without Ruby", () => {
-    const content = read("skills/omc-doctor/SKILL.md");
+    // Step 5 is the SKILL.md heading; its commands live in the guide's step-5 section.
+    const content = read("skills/omc-doctor/SKILL.md") + read("scripts/omc-doctor-guide.md");
     expect(content).toContain("Check Ralph Runtime Prerequisites");
     expect(content).toContain("node --version");
     expect(content).not.toMatch(/\bruby\b/i);
