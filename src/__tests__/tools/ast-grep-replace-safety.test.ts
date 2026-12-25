@@ -121,6 +121,18 @@ describe('ast_grep_replace safety', () => {
     expect(text).toContain('Found 1 replacement(s) in 1 file(s)');
   });
 
+  it('a non-UTF-8 file without a match is not reported', async () => {
+    writeFileSync(
+      join(base, 'src', 'latin.ts'),
+      Buffer.concat([Buffer.from('const label = "caf'), Buffer.from([0xe9]), Buffer.from('";\n')]),
+    );
+
+    const text = await replace('src');
+
+    expect(text).toContain('No matches found');
+    expect(text).not.toContain('Failed to write');
+  });
+
   it('a latin-1 file is not rewritten as UTF-8 with its non-ASCII byte lost', async () => {
     const file = join(base, 'src', 'latin.ts');
     writeFileSync(

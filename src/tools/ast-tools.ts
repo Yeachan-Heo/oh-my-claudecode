@@ -683,6 +683,7 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
       }[] = [];
       let totalReplacements = 0;
       const failed: { file: string; message: string }[] = [];
+      const unchanged: { file: string; message: string }[] = [];
       const fallbackFiles: string[] = [];
       const excluded = rewriteExcludedFiles(validatedPath, files);
       const searched = files.filter((file) => !excluded.has(file));
@@ -701,19 +702,25 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
           } finally {
             closeSync(fd);
           }
-          // Text that is not UTF-8 (cp1250, latin-1) cannot be written back as UTF-8 without losing bytes: report it and leave it.
+          // Text that is not UTF-8 (cp1250, latin-1) cannot be written back as UTF-8 without losing bytes. It is searched
+          // as decoded with replacement characters; a match is reported and the file is left unchanged.
           // ignoreBOM keeps a byte order mark in the text, as readFileSync did.
+          let utf8 = true;
           let content: string;
           try {
             content = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
           } catch {
-            failed.push({ file: filePath, message: "not valid UTF-8; left unchanged" });
-            continue;
+            utf8 = false;
+            content = new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes);
           }
           const root = sg.parse(lang, content).root();
           const matches = root.findAll(pattern);
 
           if (matches.length === 0) continue;
+          if (!utf8) {
+            unchanged.push({ file: filePath, message: "not valid UTF-8" });
+            continue;
+          }
 
           // Collect all edits for this file
           const edits: {
@@ -832,7 +839,7 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
       // Files left out of the search, each with its reason. They are not counted as searched.
       const skippedNotes = [...excluded].map(([file, reason]) => `Skipped ${file}: ${reason}`);
 
-      if (changes.length === 0 && failed.length === 0) {
+      if (changes.length === 0 && failed.length === 0 && unchanged.length === 0) {
         return {
           content: [
             {
@@ -869,6 +876,7 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
       const notices = [
         ...fallbackFiles.map((file) => `Written in place (rename refused): ${file}`),
         ...failed.map((f) => `Failed to write ${f.file}: ${f.message}`),
+        ...unchanged.map((f) => `Left unchanged ${f.file}: ${f.message}`),
         ...skippedNotes,
       ].join("\n");
 
