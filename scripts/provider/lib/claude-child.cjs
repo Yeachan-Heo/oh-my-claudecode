@@ -16,7 +16,7 @@ const { accessSync, closeSync, constants: fsConstants, mkdtempSync, openSync, re
 const { tmpdir } = require('node:os');
 const { delimiter, join, resolve } = require('node:path');
 const { stripOverrides, stripProviderEnv } = require('./env.cjs');
-const { starterCommand } = require('./settings.cjs');
+const { starterCommand, windowsPathDirs } = require('./settings.cjs');
 
 // Limit of one call, in milliseconds (the audit reads a bundle of up to 120 000 characters in one call).
 const CHILD_TIMEOUT_MS = 240000;
@@ -51,9 +51,10 @@ function inheritedPath(env) {
   return undefined;
 }
 
-// PATH entries without a generated provider shim in `claude`.
+// PATH entries without a generated provider shim in `claude`. On Windows the entries are windowsPathDirs' (quotes removed, relative entries such as "." skipped).
 function childPath(env) {
-  return String(inheritedPath(env) || '/usr/bin:/bin').split(delimiter).filter((dir) => dir && !isShimFile(join(dir, 'claude')));
+  const dirs = process.platform === 'win32' ? windowsPathDirs({ PATH: inheritedPath(env) }) : String(inheritedPath(env) || '/usr/bin:/bin').split(delimiter).filter(Boolean);
+  return dirs.filter((dir) => !isShimFile(join(dir, 'claude')));
 }
 
 // Environment of the child: the caller's environment without the provider, the overrides, every ANTHROPIC_* variable and

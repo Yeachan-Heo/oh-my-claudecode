@@ -55,7 +55,7 @@ const { pathToFileURL } = require('node:url');
 const { ProfileError, PROFILE_DEFAULTS, advisorModel, loadProfile } = require('./lib/profile.cjs');
 const { isForeignProvider } = require('./lib/env.cjs');
 const { childEnv, safeCallArgs, startChild } = require('./lib/claude-child.cjs');
-const { shimDir } = require('./lib/settings.cjs');
+const { shimDir, windowsPathDirs } = require('./lib/settings.cjs');
 const { ADVISOR_EVENTS, ADVISOR_STATUSES } = require('./lib/vocab.cjs');
 const input = require('./lib/advisor-input.cjs');
 const verdict = require('./lib/advisor-verdict.cjs');
@@ -172,7 +172,9 @@ if (journal.enabled(env) && !eventInfo.event) finish(2, S.REFUSED_EVENT, `missin
 // The advisor binary: the test variable, then advisor.claudeBinary, then the first `claude` on PATH that is not a generated provider shim.
 const isShimFile = (file) => { try { return readFileSync(file, 'utf8').slice(0, 200).includes('Generated provider shim'); } catch { return false; } };
 const shimDirs = new Set([shimDir(profile, env, 'session'), shimDir(profile, env, 'worker')].map((d) => resolve(d)));
-const pathEntries = String(env.PATH || '/usr/bin:/bin').split(require('node:path').delimiter).filter((p) => p && !shimDirs.has(resolve(p)) && !isShimFile(join(p, 'claude')));
+// Windows: windowsPathDirs (quotes removed, relative entries skipped); elsewhere the entries split by the path delimiter.
+const pathDirs = process.platform === 'win32' ? windowsPathDirs(env) : String(env.PATH || '/usr/bin:/bin').split(require('node:path').delimiter);
+const pathEntries = pathDirs.filter((p) => p && !shimDirs.has(resolve(p)) && !isShimFile(join(p, 'claude')));
 const explicitBinary = String(env.OMC_PROVIDER_ADVISOR_CLAUDE_BIN || '').trim() || profile.advisor.claudeBinary || null;
 const claudeNames = process.platform === 'win32' ? ['claude.exe', 'claude.cmd'] : ['claude'];
 const chosenBinary = explicitBinary || claudeNames.flatMap((n) => pathEntries.map((p) => join(p, n))).find((c) => existsSync(c)) || null;

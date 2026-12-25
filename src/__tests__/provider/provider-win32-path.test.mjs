@@ -87,4 +87,25 @@ describe('claude binary search on a Windows PATH with the platform faked (any ho
     writeFileSync(join(cmd, 'claude.cmd'), SHIM_WITHOUT_SCRIPT);
     expect(childBinary({ PATH: cmd })).toBe(join(cmd, 'claude.cmd'));
   });
+
+  it('childBinary on win32 with a quoted PATH entry and "." finds claude.cmd in the quoted entry, not in the cwd', () => {
+    const bin = join(root, 'npm bin');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'claude.cmd'), SHIM_WITHOUT_SCRIPT);
+    const cwd = join(root, 'cwd');
+    mkdirSync(cwd);
+    writeFileSync(join(cwd, 'claude.cmd'), SHIM_WITHOUT_SCRIPT);
+    process.chdir(cwd);
+    expect(childBinary({ PATH: [`"${bin}"`, '.'].join(delimiter) })).toBe(join(bin, 'claude.cmd'));
+  });
+
+  it('starterCommand on win32 starts a .exe in a later PATH directory before a .cmd in an earlier one', () => {
+    const cmdDir = join(root, 'cmd');
+    const exeDir = join(root, 'exe');
+    mkdirSync(cmdDir);
+    mkdirSync(exeDir);
+    writeFileSync(join(cmdDir, 'claude.cmd'), SHIM_WITHOUT_SCRIPT);
+    writeFileSync(join(exeDir, 'claude.exe'), 'not a real claude\n');
+    expect(starterCommand('claude', ['x'], { platform: 'win32', env: { PATH: [cmdDir, exeDir].join(delimiter) } })).toEqual({ file: join(exeDir, 'claude.exe'), args: ['x'] });
+  });
 });

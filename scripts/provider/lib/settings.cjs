@@ -991,9 +991,9 @@ function starterCommand(program, args, { platform = process.platform, env = proc
   if (platform !== 'win32') return { file: program, args };
   let file = program;
   if (!/[\\/]/.test(program)) {
-    // Each PATH directory is tried for .exe, then .cmd, in PATH order (as resolveClaudeBinary and findWindowsCommand do).
+    // Every PATH directory is tried for .exe before any .cmd, as resolveClaudeBinary does: a .cmd in an earlier directory does not hide a .exe in a later one.
     const dirs = windowsPathDirs(env);
-    file = dirs.flatMap((dir) => ['.exe', '.cmd'].map((ext) => join(dir, program + ext))).find((candidate) => existsSync(candidate)) || program;
+    file = ['.exe', '.cmd'].flatMap((ext) => dirs.map((dir) => join(dir, program + ext))).find((candidate) => existsSync(candidate)) || program;
   }
   if (!/\.cmd$/i.test(file)) return { file, args };
   let text;
@@ -1031,6 +1031,7 @@ module.exports = {
   shimDir,
   installShims,
   resolveClaudeBinary,
+  windowsPathDirs,
   workerArgs,
   guardEnv,
   mainCheckoutDir,
