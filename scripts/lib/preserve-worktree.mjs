@@ -429,8 +429,18 @@ function ignoreChecker(dir, ctx) {
       outer ??= ignoredPathSet(dir);
       return ignoredBy(outer, path);
     }
-    if (!nested.has(root)) nested.set(root, ignoredFiles(join(dir, root)));
-    return ignoredBy(nested.get(root), path.slice(root.length + 1));
+    if (!nested.has(root)) {
+      try {
+        nested.set(root, ignoredFiles(join(dir, root)));
+      } catch {
+        // git cannot read this nested repository (a .git that points nowhere, a corrupt index). Its files count as not ignored, so they
+        // are copied before the ignored ones, and the snapshot is incomplete.
+        ctx.reasons.add('nested-ignore-unknown');
+        nested.set(root, null);
+      }
+    }
+    const rules = nested.get(root);
+    return rules !== null && ignoredBy(rules, path.slice(root.length + 1));
   };
 }
 

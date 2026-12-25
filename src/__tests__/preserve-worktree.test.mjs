@@ -361,6 +361,30 @@ describe('preserveDirtyWorktree', () => {
     expect(result.incompleteReasons).toContain('max-bytes');
   });
 
+  it('copies on past a nested repository whose .git cannot be read, and marks the snapshot incomplete', () => {
+    for (const cleanArgs of [undefined, ['-ffdx']]) {
+      const repo = makeRepo();
+      writeFileSync(join(repo, 'tracked.txt'), 'one\n');
+      git(repo, ['add', 'tracked.txt']);
+      git(repo, ['-c', 'user.name=p', '-c', 'user.email=p@p', 'commit', '-q', '-m', 'tracked']);
+      writeFileSync(join(repo, 'tracked.txt'), 'two\n');
+      const dead = join(repo, 'dead');
+      mkdirSync(dead);
+      writeFileSync(join(dead, '.git'), 'gitdir: /nonexistent/dead\n');
+      writeFileSync(join(dead, 'work.txt'), 'work\n');
+      writeFileSync(join(repo, 'z.txt'), 'z\n');
+
+      const result = preserveDirtyWorktree(repo, { commonDirOf: repo, cleanArgs });
+
+      expect(readFileSync(join(result.path, 'untracked', 'dead', 'work.txt'), 'utf8')).toBe('work\n');
+      expect(readFileSync(join(result.path, 'untracked', 'z.txt'), 'utf8')).toBe('z\n');
+      expect(result.stashRef).not.toBeNull();
+      expect(result.snapshotComplete).toBe(false);
+      expect(result.incompleteReasons).toContain('nested-ignore-unknown');
+      expect(result.incompleteReasons).not.toContain('failed');
+    }
+  });
+
   it('copies the untracked file of a directory that also holds an ignored file, with a small byte limit', () => {
     const repo = makeRepo();
     writeFileSync(join(repo, '.git', 'info', 'exclude'), '*.bin\n');
