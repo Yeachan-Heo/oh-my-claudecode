@@ -23,6 +23,7 @@ vi.mock('fs', async () => {
   };
 });
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync, readFileSync, rmSync, symlinkSync } from 'fs';
+import { createHash } from 'crypto';
 import { join } from 'path';
 import { tmpdir } from 'os';
 
@@ -54,7 +55,8 @@ function createUserSkillDir(dir: string, skillName: string): void {
 }
 
 function createManagedSkillMarker(dir: string, skillName: string): void {
-  writeFileSync(join(dir, skillName, '.omc-managed'), 'omc-managed\n');
+  const sha256 = createHash('sha256').update(readFileSync(join(dir, skillName, 'SKILL.md'))).digest('hex');
+  writeFileSync(join(dir, skillName, '.omc-managed'), `omc-managed\nsha256:${sha256}\n`);
 }
 
 function historicalAgent(filename: string, fixturePath = filename): Buffer {

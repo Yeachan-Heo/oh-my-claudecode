@@ -1352,6 +1352,13 @@ export function cleanupStaleSkills(
 
   const packageSkillsDir = join(getPackageDir(), 'skills');
   const currentSkillNames = new Set<string>();
+  const shippedSkillSha256 = new Set<string>();
+  if (existsSync(packageSkillsDir)) {
+    for (const entry of readdirSync(packageSkillsDir, { withFileTypes: true })) {
+      const sha256 = entry.isDirectory() ? hashFileContents(join(packageSkillsDir, entry.name, 'SKILL.md')) : null;
+      if (sha256 !== null) shippedSkillSha256.add(sha256);
+    }
+  }
 
   // The keep-set must contain only the directory names the *current* install
   // mode actually writes. Holding both the raw and `omc-`prefixed variants
@@ -1389,7 +1396,7 @@ export function cleanupStaleSkills(
     const skillDir = join(skillsDir, entry.name);
     const skillMdPath = join(skillDir, 'SKILL.md');
     if (!existsSync(skillMdPath)) continue;
-    if (!isOmcManagedSkillDir(skillDir)) continue;
+    if (!isUnmodifiedOmcSkillDir(skillDir, shippedSkillSha256)) continue;
 
     try {
       rmSync(skillDir, { recursive: true, force: true });
@@ -2440,12 +2447,34 @@ function getManagedSkillMarkerPath(skillDir: string): string {
   return join(skillDir, OMC_MANAGED_SKILL_MARKER);
 }
 
+// The marker records the sha256 of the SKILL.md OMC installed, so a copy the user edited is not taken for the installed one.
 function markSkillAsOmcManaged(skillDir: string): void {
-  writeFileSync(getManagedSkillMarkerPath(skillDir), 'omc-managed\n');
+  const sha256 = hashFileContents(join(skillDir, 'SKILL.md'));
+  if (sha256 === null) throw new Error(`Cannot record the installed SKILL.md hash in ${skillDir}`);
+  writeFileSync(getManagedSkillMarkerPath(skillDir), `omc-managed\nsha256:${sha256}\n`);
 }
 
 function isOmcManagedSkillDir(skillDir: string): boolean {
   return existsSync(getManagedSkillMarkerPath(skillDir));
+}
+
+/**
+ * True when a stale skill directory still holds exactly the SKILL.md OMC installed, so removing it discards no user edits.
+ * A marker that records a hash must match the current file. A marker without one (legacy, or an empty user copy) is trusted
+ * only when the SKILL.md equals a SKILL.md this package ships.
+ */
+function isUnmodifiedOmcSkillDir(skillDir: string, shippedSkillSha256: ReadonlySet<string>): boolean {
+  let marker: string;
+  try {
+    marker = readFileSync(getManagedSkillMarkerPath(skillDir), 'utf-8');
+  } catch {
+    return false;
+  }
+  const current = hashFileContents(join(skillDir, 'SKILL.md'));
+  if (current === null) return false;
+  const recorded = /^sha256:([0-9a-f]{64})$/m.exec(marker)?.[1];
+  if (recorded !== undefined) return recorded === current;
+  return shippedSkillSha256.has(current);
 }
 
 // Skill scripts import shared helpers with `../../../scripts/lib/<file>.mjs`. In the plugin layout that resolves inside
