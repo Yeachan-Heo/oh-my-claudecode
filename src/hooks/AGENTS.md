@@ -59,14 +59,12 @@ Hooks intercept Claude Code events to enable:
 | `directory-readme-injector/` | Injects directory READMEs |
 | `notepad/` | Persists notes for compaction resilience |
 | `learner/` | Skill extraction from conversations |
-| `agent-usage-reminder/` | Reminds about agent delegation |
 
 ### Detection Hooks
 
 | Directory | Purpose |
 |-----------|---------|
 | `keyword-detector/` | Magic keyword detection |
-| `think-mode/` | Extended thinking detection |
 | `auto-slash-command/` | Slash command expansion |
 | `non-interactive-env/` | Non-interactive environment detection |
 | `plugin-patterns/` | Plugin pattern detection |

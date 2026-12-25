@@ -8,6 +8,7 @@ This guide covers migrations from v4.x onward. Find your current version below.
 
 ## Table of Contents
 
+- [Unreleased: Dead Modules Removed](#unreleased-dead-modules-removed)
 - [v5.9.0: Deprecated APIs](#v590-deprecated-apis)
 - [v5.9.0: Team Bridge Exports Removed from `oh-my-claude-sisyphus/team`](#v590-team-bridge-exports-removed-from-oh-my-claude-sisyphusteam)
 - [v5.9.0: Host Load Gate Threshold Values](#v590-host-load-gate-threshold-values)
@@ -26,9 +27,20 @@ This guide covers migrations from v4.x onward. Find your current version below.
 
 ---
 
+## Unreleased: Dead Modules Removed
+
+These modules were deprecated in v5.9.0 and are removed by this change. Their 30 symbols are exported from the package root, so importing them fails once this change is released. It ships only with the next major version. No replacement exists. The symbols are named in the Think mode and Agent usage reminder rows of the v5.9.0 table below.
+
+| Removed | Replacement |
+| --- | --- |
+| `think-mode` hook (22 symbols, named in the v5.9.0 table below) | none |
+| `agent-usage-reminder` hook (8 symbols, named in the v5.9.0 table below) | none |
+
+---
+
 ## v5.9.0: Deprecated APIs
 
-These symbols are deprecated in this release, and nothing below is removed yet. Each one is marked `@deprecated` in the source, except `omc config-stop-callback` and the Jev `intent` settings, which print a deprecation notice at runtime. Unless its row says otherwise, each is removed in the next major. Where an export is renamed, the declared name is in parentheses.
+These symbols are deprecated in this release, and nothing below is removed yet, except the Think mode and Agent usage reminder symbols, which the Unreleased section above removes. Each one is marked `@deprecated` in the source, except `omc config-stop-callback` and the Jev `intent` settings, which print a deprecation notice at runtime. Unless its row says otherwise, each is removed in the next major. Where an export is renamed, the declared name is in parentheses.
 
 | Deprecated | Replacement | PR |
 | --- | --- | --- |
