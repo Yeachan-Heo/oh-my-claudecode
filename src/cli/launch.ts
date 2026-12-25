@@ -578,7 +578,7 @@ function reconcileRuntimeCredentials(
     Object.assign(mergedBaseCredentials, runtimeCandidate.fields);
   }
 
-  atomicWriteJsonSync(baseInspection.writePath ?? baseCredentialsPath, mergedBaseCredentials);
+  atomicWriteJsonSync(baseInspection.writePath ?? baseCredentialsPath, mergedBaseCredentials, undefined, undefined, true);
 }
 
 function lstatOrNull(path: string): Stats | null {
