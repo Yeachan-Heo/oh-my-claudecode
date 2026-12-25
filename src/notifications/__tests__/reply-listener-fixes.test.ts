@@ -96,7 +96,7 @@ describe("Slack messages are injected only from authorized users", () => {
   } as unknown as ReplyListenerDaemonConfig;
 
   beforeEach(() => {
-    mocks.capturePaneContent.mockReturnValue("Claude Code session output");
+    mocks.capturePaneContent.mockReturnValue("Claude Code session output\n" + "─".repeat(40) + "\n❯ \n" + "─".repeat(40) + "\n");
     mocks.sendToPane.mockReturnValue(true);
   });
 
@@ -371,7 +371,7 @@ describe("a message is remembered once its action ends without a failure, and a 
   const state = { errors: 0, messagesInjected: 0 } as unknown as ReplyListenerState;
 
   beforeEach(() => {
-    mocks.capturePaneContent.mockReturnValue("Claude Code session output");
+    mocks.capturePaneContent.mockReturnValue("Claude Code session output\n" + "─".repeat(40) + "\n❯ \n" + "─".repeat(40) + "\n");
     mocks.sendToPane.mockReturnValue(true);
     registerMessage({
       platform: FAKE_ID,
