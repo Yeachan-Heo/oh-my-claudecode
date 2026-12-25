@@ -155,8 +155,6 @@ function forgetRulesNotInHistory(hook, filePath, sessionId, transcriptPath, agen
 
 async function rulesContextFor({ toolName, filePath, sessionId, cwd, transcriptPath, agentId }, maxChars) {
   if (!createRulesInjectorHook) return null;
-  // The record of injected rules is per session, and per subagent within it.
-  const ruleSessionKey = agentId ? `${sessionId}.${agentId}` : sessionId;
 
   // createRulesInjectorHook uses cwd only for relative-path resolution.
   // Internally, processToolExecution calls findProjectRoot(filePath) to
@@ -205,8 +203,8 @@ async function rulesContextFor({ toolName, filePath, sessionId, cwd, transcriptP
     return render(text).length;
   };
   let commit;
-  const rulesText = hook.processToolExecution(toolName, filePath, ruleSessionKey, maxChars,
-    measure, save => { commit = save; });
+  const rulesText = hook.processToolExecution(toolName, filePath, sessionId, maxChars,
+    measure, save => { commit = save; }, agentId);
   return rulesText ? { text: render(rulesText), commit } : null;
 }
 
