@@ -5,7 +5,7 @@
  */
 import { hasLiveResumeMenuPrompt, hasLiveWaitAndContinuePrompt } from '../features/rate-limit-wait/tmux-detector.js';
 import type { PaneAnalysisResult } from '../features/rate-limit-wait/types.js';
-import type { PaneState } from '../team/pane-readiness.js';
+import { paneLineLooksLikeIdlePrompt, type PaneState } from '../team/pane-readiness.js';
 import type { TranscriptEntry } from './transcript.js';
 
 export const PANE_CLASSES = [
@@ -45,10 +45,13 @@ export const ASKS_FOR_INPUT_PATTERNS: readonly RegExp[] = [
 ];
 
 /**
- * A selected option of a numbered menu, such as "❯ 1. Yes". Such a menu waits for a key whatever its question says.
- * Matched against the decision tail, one line per option.
+ * A selected option of a numbered menu, such as "❯ 1. Yes" or "│ ❯ 1. Yes │" in a frame. Such a menu waits for a key
+ * whatever its question says.
  */
-const SELECTED_OPTION_PATTERN = /^\s*[❯>]\s*\d+[.)]\s/m;
+const SELECTED_OPTION_LINE = /^\s*(?:[│┃║▌▐▏▕╎┆┊]\s*)?[❯>]\s*\d+[.)]\s/u;
+
+/** The non-empty screen lines at the bottom where a numbered menu is read: its options, their wrapped lines and its footer. */
+const MENU_BLOCK_LINES = 12;
 
 /**
  * The OMC HUD footer lines. They mirror OMC_HUD_STATUS_LINE_PATTERN and OMC_HUD_MODE_LINE_PATTERN in tmux-detector.ts.
@@ -107,9 +110,29 @@ export function hasLiveLimitMenu(observation: PaneObservation): boolean {
   return hasLiveResumeMenuPrompt(lines) || hasLiveWaitAndContinuePrompt(lines);
 }
 
-/** A numbered menu with a selected option, or a trust dialog: a window that waits for a key on the screen. */
+/**
+ * A numbered menu with a selected option at the bottom of the screen, or a trust dialog: a window that waits for a key.
+ * The whole menu block is read, so wrapped options and a footer do not hide the selected option. A selected option with
+ * an empty input field below it is a reply or an echoed command, not a menu. A live limit menu is not one either: the
+ * limit has its own rule (hasLiveLimitMenu).
+ */
 export function screenShowsMenu(observation: PaneObservation): boolean {
-  return observation.state.kind === 'trust' || SELECTED_OPTION_PATTERN.test(decisionTail(observation.content));
+  if (observation.state.kind === 'trust') return true;
+  return !hasLiveLimitMenu(observation) && selectedOptionIsMenu(observation.content);
+}
+
+function selectedOptionIsMenu(content: string): boolean {
+  const lines = screenLines(content).slice(-MENU_BLOCK_LINES);
+  const selected = lines.findLastIndex((line) => SELECTED_OPTION_LINE.test(line));
+  if (selected < 0) return false;
+  const below = lines.slice(selected + 1).find((line) => !/^\s*[-─━═]{3,}\s*$/.test(line));
+  return below === undefined || !isEmptyInputField(below);
+}
+
+/** The provider's idle prompt with nothing typed after it, in an optional frame: the place where the next message goes. */
+function isEmptyInputField(line: string): boolean {
+  if (!paneLineLooksLikeIdlePrompt(line, 'claude')) return false;
+  return line.replace(/[│┃║▌▐▏▕╎┆┊]/gu, '').replace(/^\s*[›>❯]/u, '').trim() === '';
 }
 
 /**

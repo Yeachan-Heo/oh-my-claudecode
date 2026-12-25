@@ -15,8 +15,8 @@ import {
 } from '../../features/rate-limit-wait/tmux-detector.js';
 import { tmuxExec } from '../../cli/tmux-utils.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
-import { runOperate } from '../loop.js';
-import { createOperateState, saveOperateState, type OperateState } from '../state.js';
+import { runOperate, startPrompt } from '../loop.js';
+import { createOperateState, readOperateState, saveOperateState, type OperateState } from '../state.js';
 import { TOOL_RESULT_LINE, fakeClock, makeRepo, TEST_TMUX_SOCKET, writeMarker, writeTranscript } from './helpers.js';
 
 vi.mock('../../features/rate-limit-wait/tmux-detector.js', async (importOriginal) => ({
@@ -99,7 +99,7 @@ function scriptPane(content: string): void {
   vi.mocked(capturePaneContent).mockImplementation(() => content);
 }
 
-function newState(overrides: { maxIterations?: number; restart?: boolean } = {}): OperateState {
+function newState(overrides: { maxIterations?: number; restart?: boolean; promptSent?: boolean } = {}): OperateState {
   const state = createOperateState(
     {
       goal: 'Ship the parser fix',
@@ -116,7 +116,7 @@ function newState(overrides: { maxIterations?: number; restart?: boolean } = {})
     },
     'a1b2c3d4',
   );
-  state.promptSent = true;
+  state.promptSent = overrides.promptSent ?? true;
   saveOperateState(ctx.omcRoot, state);
   return state;
 }
@@ -141,7 +141,64 @@ describe('operate loop and a numbered menu outside the known question patterns',
   });
 });
 
+/** A numbered menu whose selected option is the 7th line from the bottom, under wrapped options and a footer. */
+const LONG_MENU_SCREEN = 'Claude Code\nDo you want to proceed?\n❯ 1. Yes\n  2. No, and tell Claude\n     what to do differently\n  3. Something else that wraps\n     onto another line here\n  4. More\n  Esc to cancel\n';
+
+/** A menu drawn in a box frame, with the cursor after the frame mark. */
+const BOXED_MENU_SCREEN = 'Claude Code\n│ Do you want to proceed? │\n│ ❯ 1. Yes │\n│   2. No  │\n';
+
+/** A quoted reply with an empty input field below it: no menu waits here. */
+const QUOTED_REPLY_SCREEN = 'Claude Code\n> 1. run the tests\n───────\n> \n───────\n';
+
+/** The pane after the operator answered the resume menu: an empty input field. */
+const EMPTY_INPUT_SCREEN = 'Claude Code\n───────\n❯ \n───────\n';
+
+describe('operate loop menu frames', () => {
+  it('a selected option seven lines above the bottom, under wrapped options and a footer, waits for the answer', async () => {
+    writeTranscript(ctx.transcript, [TOOL_RESULT_LINE]);
+    scriptPane(LONG_MENU_SCREEN);
+    const done = await run(newState({ maxIterations: 3 }));
+    expect(done.status).toBe('awaiting_input');
+    expect(vi.mocked(sendToPaneOutcome)).not.toHaveBeenCalled();
+  });
+
+  it('a menu option with a box frame mark before the cursor waits for the answer', async () => {
+    writeTranscript(ctx.transcript, [TOOL_RESULT_LINE]);
+    scriptPane(BOXED_MENU_SCREEN);
+    const done = await run(newState({ maxIterations: 3 }));
+    expect(done.status).toBe('awaiting_input');
+    expect(vi.mocked(sendToPaneOutcome)).not.toHaveBeenCalled();
+  });
+
+  it('a quoted option above an empty input field is a reply, not a menu', async () => {
+    writeTranscript(ctx.transcript, [TOOL_RESULT_LINE]);
+    scriptPane(QUOTED_REPLY_SCREEN);
+    const done = await run(newState({ maxIterations: 1 }));
+    expect(done.status).not.toBe('awaiting_input');
+  });
+});
+
 describe('operate loop after --restart', () => {
+  it('restart with the goal not yet sent: the menu stops the run, and resume types the goal once', async () => {
+    writeTranscript(ctx.transcript, [TOOL_RESULT_LINE]);
+    vi.mocked(isPaneAlive).mockReturnValueOnce(false).mockReturnValue(true);
+    scriptPane(RESTART_MENU_SCREEN);
+    const stopped = await run(newState({ maxIterations: 3, restart: true, promptSent: false }));
+    expect(stopped.status).toBe('awaiting_input');
+    expect(stopped.promptSent).toBe(false);
+    expect(vi.mocked(sendToPaneOutcome)).not.toHaveBeenCalled();
+
+    // The operator answers the menu; the resumed pane is alive with an empty input field.
+    vi.mocked(paneLiveness).mockReturnValue('alive');
+    scriptPane(EMPTY_INPUT_SCREEN);
+    const saved = readOperateState(ctx.omcRoot, 'a1b2c3d4');
+    if (!saved) throw new Error('the stopped run was not saved');
+    const resumed = await run(saved);
+    expect(resumed.promptSent).toBe(true);
+    const goalSends = vi.mocked(sendToPaneOutcome).mock.calls.filter((call) => call[1] === startPrompt('Ship the parser fix'));
+    expect(goalSends).toHaveLength(1);
+  });
+
   it('the resumed screen is read before typing: a choice window on it gets no text', async () => {
     writeTranscript(ctx.transcript, [TOOL_RESULT_LINE]);
     vi.mocked(isPaneAlive).mockReturnValueOnce(false).mockReturnValue(true);

@@ -184,7 +184,9 @@ const WAITING_FOR_ANSWER = 'the pane waits for an answer; answer it in the pane,
  * gone by now: a respawned claude draws a new one.
  */
 function freshWindowWaits(state: OperateState, now: number): boolean {
-  return screenShowsMenu(observe(state, now));
+  const observation = observe(state, now);
+  // A live limit menu is no menu for screenShowsMenu, yet a key typed into it would answer the limit: it waits as well.
+  return screenShowsMenu(observation) || hasLiveLimitMenu(observation);
 }
 
 /**
@@ -397,7 +399,6 @@ async function driveOperate(initial: OperateState, options: RunOperateOptions): 
       state.paneIdentity = null;
       // A run whose goal never reached the pane gives its goal to the restarted session, not a repair for a goal it never got.
       const startsGoal = !state.promptSent;
-      state.promptSent = true;
       state.repairs.total += 1;
       state.repairs.byClass.pane_dead = used + 1;
       saveOperateState(options.omcRoot, state);
@@ -410,6 +411,8 @@ async function driveOperate(initial: OperateState, options: RunOperateOptions): 
       if (continuationProblem !== null) return finish('blocked', continuationProblem);
       const sent = sendToPaneOutcome(state.paneId, startsGoal ? startPrompt(state.goal) : REPAIR_PROMPTS.pane_dead, true, socketOf(state));
       state.lastSend = sent;
+      // The goal is marked sent only once it reached the pane. A send that may be partly typed counts as sent, so it is not typed again.
+      if (startsGoal && sent !== 'not_attempted') state.promptSent = true;
       if (sent === 'unconfirmed') return finish('blocked', 'the continuation prompt may be partly typed into the pane; check the pane');
       saveOperateState(options.omcRoot, state);
       await clock.sleep(pollMs);
