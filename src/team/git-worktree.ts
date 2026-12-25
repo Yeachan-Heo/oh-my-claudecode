@@ -13,7 +13,7 @@
  * worker changes.
  */
 
-import { existsSync, realpathSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, realpathSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { atomicWriteJson, ensureDirWithMode, validateResolvedPath } from './fs-utils.js';
@@ -386,6 +386,9 @@ export function installWorktreeRootAgents(
       installedAt: new Date().toISOString(),
     };
   atomicWriteJson(backupPath, backup);
+  // Never write through a symlinked AGENTS.md (e.g. one pointing at the user's CLAUDE.md):
+  // drop the link first so the overlay is written to the worktree file itself.
+  if (lstatSync(agentsPath, { throwIfNoEntry: false })?.isSymbolicLink()) unlinkSync(agentsPath);
   writeFileSync(agentsPath, overlayContent, 'utf-8');
 }
 
