@@ -1,6 +1,6 @@
 ---
 name: remember
-description: "Review reusable project knowledge; decide what goes to memory, notepad, or durable docs."
+description: "Review project knowledge; decide: auto memory, project memory, notepad, CLAUDE.md, or docs."
 ---
 
 # Remember
@@ -11,7 +11,9 @@ Use this skill when the user wants to preserve or organize useful knowledge disc
 Promote durable, reusable knowledge into the right memory surface instead of leaving it buried in chat history.
 
 ## Memory surfaces
-- **Project memory** — durable team/project knowledge
+- **Claude Code auto memory** — ordinary "remember" requests: a preference, a fact about the project, a one-off instruction
+- **Project memory (OMC)** — only rules that have an expiry or a priority, or when the user explicitly asks for project memory
+- **CLAUDE.md** — stable team rules; when auto memory is disabled (see above), a remember request goes here
 - **Notepad priority** — short high-signal context for the next turns
 - **Notepad working** — temporary active-session notes
 - **Docs / AGENTS / CLAUDE files** — durable instructions and conventions when they truly belong there
@@ -33,7 +35,7 @@ Promote durable, reusable knowledge into the right memory surface instead of lea
 
 ## Rules
 - Do not dump everything into one store.
-- Prefer project memory for durable team knowledge.
+- Choose the store by kind: ordinary remember requests go to Claude Code auto memory, stable team rules go to CLAUDE.md, and OMC project memory is used only for rules with an expiry or priority, or on an explicit request. Auto memory counts as disabled when this session gives no auto memory store (no auto memory instructions or directory are provided); then use CLAUDE.md.
 - Prefer notepad for short-lived working context.
 - Keep entries concise and actionable.
 - If something is uncertain, mark it as uncertain rather than storing it as fact.

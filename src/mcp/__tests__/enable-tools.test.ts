@@ -54,7 +54,6 @@ const BASELINE_REGISTRY_NAMES: string[] = [
   'notepad_stats',
   'project_memory_read',
   'project_memory_write',
-  'project_memory_add_note',
   'project_memory_add_directive',
   'trace_timeline',
   'trace_summary',

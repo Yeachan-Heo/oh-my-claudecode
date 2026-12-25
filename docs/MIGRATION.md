@@ -9,6 +9,7 @@ This guide covers migrations from v4.x onward. Find your current version below.
 ## Table of Contents
 
 - [Hook Recording Functions Deprecated](#hook-recording-functions-deprecated)
+- [Unreleased: `project_memory_add_note` Removed](#unreleased-project_memory_add_note-removed)
 - [v5.9.0: Deprecated APIs](#v590-deprecated-apis)
 - [v5.9.0: Team Bridge Exports Removed from `oh-my-claude-sisyphus/team`](#v590-team-bridge-exports-removed-from-oh-my-claude-sisyphusteam)
 - [v5.9.0: Host Load Gate Threshold Values](#v590-host-load-gate-threshold-values)
@@ -34,6 +35,24 @@ This guide covers migrations from v4.x onward. Find your current version below.
 The `trace_timeline` and `trace_summary` tools no longer have a `hooks` filter and no longer print a hook count. To check whether hooks ran, use `/debug` in Claude Code (or start it with `--debug`). After a hook crash, set `OMC_CRASH_LOG=1` and read the crash journal with `omc crash`.
 
 The replay summary no longer has the `hooks_fired`, `tool_summary`, or `bottlenecks` fields. `recordToolEvent` is removed, and no code writes `tool_start` or `tool_end` replay events any more, so `trace_timeline` has no `tools` filter. Lines already in old replay files stay there; `trace_timeline` skips them, and the friction report no longer counts them. The friction report JSON also no longer has `replayToolCalls` or `replayHooksFired`.
+
+## Unreleased: `project_memory_add_note` Removed
+
+The `project_memory_add_note` MCP tool is removed. Remember requests now go to one store by kind: ordinary requests go to Claude Code auto memory, stable team rules to CLAUDE.md, and project memory keeps only rules with an expiry or priority, or ones you explicitly ask to store there.
+
+What changes:
+
+- A call to `project_memory_add_note` now fails as an unknown tool. For a rule, use `project_memory_add_directive` (pass `ttl` for an expiring one). For knowledge, put it in CLAUDE.md or ask Claude Code to remember it (auto memory).
+- Existing notes are not deleted or moved. Notes already stored in `.omc/project-memory.json` under `customNotes` still load: `project_memory_read` shows them in the `notes` section, and a directive write keeps them.
+- `project_memory_write` with the default `merge: false` replaces the whole memory object. A write that omits `customNotes` removes the notes, so send them back unchanged. With `merge: true`, omitted fields are kept, and `customNotes` is merged, so a partial write leaves the notes in place.
+
+Migration path:
+
+1. List the notes: `project_memory_read` with `section: "notes"`.
+2. For each note you still need, store it in the right place above.
+3. When you no longer need a note in project memory, remove it from `customNotes` with `project_memory_write` and `merge: false`, sending the rest of the memory unchanged. Removal does not work with `merge: true`, because merged notes are kept.
+
+---
 
 ## v5.9.0: Deprecated APIs
 

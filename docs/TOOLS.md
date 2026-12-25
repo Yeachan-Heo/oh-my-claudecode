@@ -315,17 +315,7 @@ project_memory_write(content={
 })
 ```
 
-> **Warning:** This completely replaces existing content. For partial updates, use `project_memory_add_note` or `project_memory_add_directive` instead.
-
-#### `project_memory_add_note`
-
-Adds a note about the project.
-
-```
-project_memory_add_note(note="src/utils/ should contain pure functions only")
-```
-
-Use for project structure, patterns, and learned knowledge.
+> **Warning:** This completely replaces existing content. For partial updates, use `project_memory_add_directive` instead.
 
 #### `project_memory_add_directive`
 
@@ -355,7 +345,7 @@ project_memory_remove_directive(id="dir-1a2b3c4d")
 
 ### Notes vs Directives
 
-| | Notes | Directives |
+| | Notes (added by automatic learning; no manual tool) | Directives |
 |---|---|---|
 | Nature | Information, observations, learned knowledge | Rules, constraints, requirements |
 | Example | "This project uses a monorepo structure" | "No PRs without tests" |
@@ -379,18 +369,13 @@ project_memory_add_directive("This repo uses conventional commits")
 project_memory_add_directive("Files under src/generated/ must not be edited manually")
 ```
 
-**Record codebase structure:**
+**Expire a rule:**
 
 ```
-project_memory_add_note("API layer: src/api/ → src/services/ → src/repositories/")
-project_memory_add_note("Auth: JWT + passport.js, implemented in src/auth/")
+project_memory_add_directive("Freeze src/legacy/", ttl="2h")
 ```
 
-**Record learned knowledge:**
-
-```
-project_memory_add_note("tsconfig paths settings need to be kept in sync with jest.config")
-```
+Codebase structure and learned knowledge belong in CLAUDE.md or Claude Code auto memory, not in project memory.
 
 ---
 
@@ -884,7 +869,7 @@ If `better-sqlite3` or FTS5 is not available, the index is skipped with one warn
 
 ### Write guard (`OMC_MEMORY_GUARD=1`)
 
-Set `OMC_MEMORY_GUARD=1` when the MCP server starts. Every memory write (`wiki_ingest`, `wiki_add`, `project_memory_write`, `project_memory_add_note`, `project_memory_add_directive`, and the three `notepad_write_*` tools that write a section) is judged against the stored items of the same tags or category: `duplicate`, `refines`, `merge` (same wiki title), `conflict`, or `clear`. The judge is lexical: it calls no model, so paraphrases with no shared words are not found. The result ends with a `Memory guard:` line for any verdict other than `clear`.
+Set `OMC_MEMORY_GUARD=1` when the MCP server starts. Every memory write (`wiki_ingest`, `wiki_add`, `project_memory_write`, `project_memory_add_directive`, and the three `notepad_write_*` tools that write a section) is judged against the stored items of the same tags or category: `duplicate`, `refines`, `merge` (same wiki title), `conflict`, or `clear`. The judge is lexical: it calls no model, so paraphrases with no shared words are not found. The result ends with a `Memory guard:` line for any verdict other than `clear`.
 
 `OMC_MEMORY_CONFLICT_POLICY` decides what a conflict does. `manual_review` (default) keeps both writes and sets `conflicted: true` and `conflict_with` on both sides. `newest_wins` keeps the new write and replaces the older side: a wiki page is superseded (it needs `OMC_WIKI_HISTORY=1`), a note or directive is removed. `append_only` and `auto_reinforce` keep both writes with no flags. Notepad sections cannot carry flags, so a notepad write only reports its verdict. An unknown value is an error.
 
