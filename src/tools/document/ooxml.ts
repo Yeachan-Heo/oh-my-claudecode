@@ -1,49 +1,32 @@
 /**
- * Text of the Office Open XML packages docx, xlsx and pptx, for document_read. A package is a zip: its parts are read
- * through the zip reader of archive-reader.ts, which checks the entry count and the declared sizes, and each part is
- * parsed by the small XML reader below. No XML library is used: the parts need only elements, attributes and text.
+ * Text of the Office Open XML packages docx, xlsx and pptx, for document_read. The parts are read through the package
+ * loader, and each part is parsed by the XML reader in xml.ts. The result is the units of the document (see units.ts).
  *
  * Element names are compared without their namespace prefix (w:p is p). Attribute names are compared as written
  * (r:id, w:val).
  */
-import { MAX_ENTRY_BYTES, type OpenArchive } from '../archive-reader.js';
+import type { OpenArchive } from '../archive-reader.js';
+import { partLoader, relationshipsOf, requirePart, type PartLoader } from './package.js';
+import { addSheet, addTable, addText, newDocument, type Document } from './units.js';
+import {
+  chosenBranch,
+  descendants,
+  elements,
+  MalformedXml,
+  plainText,
+  textOf,
+  wrappedElements,
+  type XmlElement,
+} from './xml.js';
 
-/** The parts read from one package, in total, before the read is refused. */
-const MAX_DOCUMENT_BYTES = 64 * 1024 * 1024;
-/** The deepest element nesting of a part. The parts of the packages nest far less. */
-const MAX_XML_DEPTH = 256;
-/** The most elements one package may hold in all its parts together. A worksheet of about a million cells is well inside it. */
-export const MAX_DOCUMENT_ELEMENTS = 2_000_000;
-/** The elements a package may still hold: every part of the package draws on the same count. */
-export interface ElementBudget {
-  remaining: number;
-}
 /** The most columns of a worksheet (column XFD). */
 const MAX_COLUMNS = 16384;
-/** The line that ends a read stopped by the output limit. Its bytes are kept back from the limit, so it always fits. */
-const CUT_NOTE = '[The text is cut at the output limit: the rest of the document is not read.]';
 /** The most characters of a number format code. Excel refuses a longer code, so a longer one shows no date. */
 const MAX_FORMAT_CODE_CHARS = 255;
 const SECONDS_PER_DAY = 86_400;
 const DAY_MS = 86_400_000;
-/** Control characters other than tab, line feed and carriage return. A numeric reference may name one (&#27;). */
-const CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g;
 
 export type OoxmlKind = 'docx' | 'xlsx' | 'pptx';
-
-interface XmlElement {
-  name: string;
-  attrs: Map<string, string>;
-  children: Array<XmlElement | string>;
-}
-
-type PartLoader = (name: string) => Promise<XmlElement | undefined>;
-
-interface Relationship {
-  id: string;
-  type: string;
-  part: string;
-}
 
 /** How a number is shown by its cell style: as a date, as a time, or as both. */
 interface DateShape {
@@ -61,7 +44,7 @@ interface NumberFormats {
   date1904: boolean;
 }
 
-const NO_NAMES: ReadonlySet<string> = new Set<string>();
+
 const PHONETIC_RUNS: ReadonlySet<string> = new Set(['rPh']);
 const FIELDS: ReadonlySet<string> = new Set(['fld']);
 /**
@@ -72,143 +55,32 @@ const VALUE_DECIDED_IDS: ReadonlySet<number> = new Set([34, 35, 55, 56]);
 const VALUE_DECIDED_SHAPE: DateShape = { date: true, time: true, elapsed: false, byValue: true };
 
 /**
- * The text of one package, built section by section. A section is kept only while the limit holds: the first one that
- * does not fit ends the read, and the text then ends with CUT_NOTE.
+ * The elements of a tracked change that are not accepted text: a move keeps its source in w:moveFrom, and a deletion is w:del.
+ * Only the text that stays is read, so a moved text appears once and a deleted hyphen or tab adds nothing.
  */
-class Output {
-  private readonly sections: string[] = [];
-  private readonly limit: number;
-  private used = 0;
-  private cut = false;
-
-  constructor(limit: number) {
-    this.limit = limit;
-  }
-
-  /** True once the read has stopped: no further section is read. */
-  get done(): boolean {
-    return this.cut;
-  }
-
-  /** The bytes one section may take: what the limit leaves, less the separator that follows a section. */
-  room(): number {
-    return this.limit - this.used - 2;
-  }
-
-  /** Adds a section without its control characters. An empty section is skipped; one that does not fit ends the read. */
-  add(section: string): void {
-    if (this.cut) return;
-    const clean = section.replace(CONTROL_CHARS, '');
-    if (clean === '') return;
-    const bytes = Buffer.byteLength(clean);
-    if (bytes > this.room()) {
-      this.cut = true;
-      return;
-    }
-    this.sections.push(clean);
-    this.used += bytes + 2;
-  }
-
-  /** Ends the read, because a part of a section was left out. */
-  stop(): void {
-    this.cut = true;
-  }
-
-  text(): string {
-    return this.cut ? [...this.sections, CUT_NOTE].join('\n\n') : this.sections.join('\n\n');
-  }
-}
+const NOT_ACCEPTED: ReadonlySet<string> = new Set(['moveFrom', 'del']);
+/** The English id that Word and LibreOffice give the built-in heading styles, used when styles.xml is not there. */
+const ENGLISH_HEADING_ID = /^Heading([1-6])$/;
 
 /**
- * The rows of one Markdown table, taken whole and only while the table fits the room given to it. A table is padded to its
- * widest row, so a row costs the width of the whole table, and the cost is counted in the bytes of the rendered table.
+ * The units of a package. The package must be a zip, opened by the caller. Its parts hold at most `elementLimit` elements
+ * in all, and a part past that is refused as too large.
  */
-class TableRows {
-  private readonly rows: string[][] = [];
-  private readonly room: number;
-  private textBytes = 0;
-  private width = 0;
-
-  constructor(room: number) {
-    this.room = room;
-  }
-
-  get count(): number {
-    return this.rows.length;
-  }
-
-  /** Whether one more row, of `bytes` of escaped cell text in `columns` cells, keeps the table within the room. */
-  fits(bytes: number, columns: number): boolean {
-    return tableBytes(this.rows.length + 1, this.textBytes + bytes, Math.max(this.width, columns)) <= this.room;
-  }
-
-  /** Takes a row that `fits` has accepted: its cells, and the bytes of their escaped text. */
-  take(cells: string[], bytes: number): void {
-    this.rows.push(cells);
-    this.textBytes += bytes;
-    this.width = Math.max(this.width, cells.length);
-  }
-
-  markdown(): string {
-    return markdownTable(this.rows);
-  }
-}
-
-/**
- * The bytes of a Markdown table of `rows` rows, `width` columns and `textBytes` of escaped cell text in all. A line has its
- * cells, a separator between each pair of them and a bar at each end; the divider is one line of six bytes per column. A
- * break follows each line but the last.
- */
-function tableBytes(rows: number, textBytes: number, width: number): number {
-  return textBytes + rows * (3 * width + 2) + 6 * width + 1;
-}
-
-/** The text without control characters other than tab, line feed and carriage return. */
-export function withoutControls(text: string): string {
-  return text.replace(CONTROL_CHARS, '');
-}
-
-/**
- * The text of a package, as Markdown, cut at `maxBytes`. The package must be a zip, opened by the caller. Its parts hold at most
- * `elementLimit` elements in all, and a part past that is refused as too large.
- */
-export async function readOoxml(
-  archive: OpenArchive,
-  kind: OoxmlKind,
-  maxBytes: number,
-  elementLimit: number = MAX_DOCUMENT_ELEMENTS,
-): Promise<string> {
-  let total = 0;
-  const budget: ElementBudget = { remaining: elementLimit };
-  const load: PartLoader = async (name) => {
-    const entry = archive.entries.get(name);
-    if (!entry) return undefined;
-    if (entry.size > MAX_ENTRY_BYTES) {
-      throw new Error(`entry too large: ${name} declares ${entry.size} bytes (limit ${MAX_ENTRY_BYTES})`);
-    }
-    total += entry.size;
-    if (total > MAX_DOCUMENT_BYTES) {
-      throw new Error(`document too large: its parts exceed ${MAX_DOCUMENT_BYTES} bytes`);
-    }
-    const root = elements(parseXml(Buffer.from(await entry.read()).toString('utf8'), name, budget))[0];
-    if (!root) throw malformedXml(name);
-    return root;
-  };
-  const readers: Record<OoxmlKind, (load: PartLoader, out: Output) => Promise<void>> = {
+export async function readOoxml(archive: OpenArchive, kind: OoxmlKind, elementLimit?: number): Promise<Document> {
+  const load = partLoader(archive, elementLimit);
+  const readers: Record<OoxmlKind, (load: PartLoader) => Promise<Document>> = {
     docx: readDocx,
     xlsx: readXlsx,
     pptx: readPptx,
   };
-  const out = new Output(maxBytes - Buffer.byteLength(CUT_NOTE) - 2);
-  await readers[kind](load, out);
-  return out.text();
+  return readers[kind](load);
 }
 
 // ---------------------------------------------------------------------------
 // docx: word/document.xml. Headings Heading1 to Heading6 become # to ######, tables become Markdown tables.
 // ---------------------------------------------------------------------------
 
-async function readDocx(load: PartLoader, out: Output): Promise<void> {
+async function readDocx(load: PartLoader): Promise<Document> {
   const doc = await requirePart(load, 'word/document.xml', 'docx');
   const body = descendants(doc, 'body')[0];
   if (!body) throw new Error('Not a docx file: word/document.xml has no body');
@@ -217,15 +89,19 @@ async function readDocx(load: PartLoader, out: Output): Promise<void> {
     if (error instanceof MalformedXml) return undefined;
     throw error;
   });
+  const out = newDocument();
   docxBlocks(body, headingLevels(styles), out);
+  return out;
 }
 
-/** The paragraphs and tables of a body, in order. Content controls wrap their content, so they are entered. */
-function docxBlocks(container: XmlElement, headings: ReadonlyMap<string, number>, out: Output): void {
+/**
+ * The paragraphs and tables of a body, in order. Content controls and custom XML wrap their content, so they are entered; of
+ * an alternate content block only the chosen branch is read.
+ */
+function docxBlocks(container: XmlElement, headings: ReadonlyMap<string, number>, out: Document): void {
   for (const child of elements(container)) {
-    if (out.done) return;
-    if (child.name === 'p') out.add(paragraphMarkdown(child, headings));
-    else if (child.name === 'tbl') docxTable(child, out);
+    if (child.name === 'p') addText(out, paragraphMarkdown(child, headings));
+    else if (child.name === 'tbl') addTable(out, tableRows(child));
     else if (child.name === 'sdt' || child.name === 'sdtContent' || child.name === 'customXml') {
       docxBlocks(child, headings, out);
     } else if (child.name === 'AlternateContent') {
@@ -234,11 +110,6 @@ function docxBlocks(container: XmlElement, headings: ReadonlyMap<string, number>
     }
   }
 }
-
-/** The elements of a tracked change that are not accepted text: a move keeps its source in w:moveFrom, and a deletion is w:del. */
-const NOT_ACCEPTED: ReadonlySet<string> = new Set(['moveFrom', 'del']);
-/** The English id that Word and LibreOffice give the built-in heading styles, used when styles.xml does not name the style. */
-const ENGLISH_HEADING_ID = /^Heading([1-6])$/;
 
 function paragraphMarkdown(p: XmlElement, headings: ReadonlyMap<string, number>): string {
   const text = textOf(p, 't', NOT_ACCEPTED).trim();
@@ -250,8 +121,9 @@ function paragraphMarkdown(p: XmlElement, headings: ReadonlyMap<string, number>)
 }
 
 /**
- * The heading level of each paragraph style, by style id. Word keeps the English name of a built-in style (`heading 1`) in every
- * language, so the name finds the level of a German `berschrift1` or a Polish `Nagwek1`. Other styles use their outline level.
+ * The heading level of each paragraph style, by style id. Word keeps the English name of a built-in style (`heading 1`) in
+ * every language, so the name finds the level of a German `berschrift1` or a Polish `Nagwek1`. Other styles use their outline
+ * level. A style that is neither is left out.
  */
 function headingLevels(styles: XmlElement | undefined): Map<string, number> {
   const levels = new Map<string, number>();
@@ -273,86 +145,60 @@ function outlineLevelOf(el: XmlElement): number | undefined {
   return value !== undefined && /^[0-5]$/.test(value) ? Number(value) + 1 : undefined;
 }
 
-/**
- * A table of a docx, written row by row: whole rows only, within the room the output has left. The read stops at the first
- * row that does not fit, so the padded table is never built in full.
- */
-function docxTable(tbl: XmlElement, out: Output): void {
-  const table = new TableRows(out.room());
-  let complete = true;
-  for (const tr of wrappedElements(tbl, 'tr')) {
-    const cells = wrappedElements(tr, 'tc').map((tc) =>
-      descendants(tc, 'p')
-        .map((p) => textOf(p, 't', NOT_ACCEPTED).trim())
-        .filter((text) => text !== '')
-        .join(' '),
-    );
-    if (cells.length === 0) continue;
-    const bytes = cells.reduce((sum, cell) => sum + Buffer.byteLength(escapeCell(cell)), 0);
-    if (!table.fits(bytes, cells.length)) {
-      complete = false;
-      break;
-    }
-    table.take(cells, bytes);
-  }
-  if (table.count > 0) out.add(table.markdown());
-  if (!complete) out.stop();
+/** The rows of a table, each a list of its cell texts. */
+function tableRows(tbl: XmlElement): string[][] {
+  return wrappedElements(tbl, 'tr')
+    .map((tr) =>
+      wrappedElements(tr, 'tc').map((tc) =>
+        descendants(tc, 'p')
+          .map((p) => textOf(p, 't', NOT_ACCEPTED).trim())
+          .filter((text) => text !== '')
+          .join(' '),
+      ),
+    )
+    .filter((cells) => cells.length > 0);
 }
 
 // ---------------------------------------------------------------------------
 // xlsx: every sheet of the workbook, in workbook order, as a table under its name.
 // ---------------------------------------------------------------------------
 
-async function readXlsx(load: PartLoader, out: Output): Promise<void> {
+async function readXlsx(load: PartLoader): Promise<Document> {
   const workbookPart = 'xl/workbook.xml';
   const workbook = await requirePart(load, workbookPart, 'xlsx');
   const relations = await relationshipsOf(load, workbookPart);
   const sharedRoot = await load('xl/sharedStrings.xml');
-  // Each shared string is cleaned once, here: one string is the text of many cells.
-  const strings = sharedRoot ? descendants(sharedRoot, 'si').map((si) => withoutControls(sharedStringText(si))) : [];
+  const strings = sharedRoot ? descendants(sharedRoot, 'si').map((si) => sharedStringText(si)) : [];
   const formats = await numberFormatsOf(load, workbook);
+  const out = newDocument();
   for (const sheet of descendants(workbook, 'sheet')) {
-    if (out.done) return;
     const name = sheet.attrs.get('name') ?? '';
     const relation = relations.find((rel) => rel.id === sheet.attrs.get('r:id'));
     if (!relation) throw new Error(`Not an xlsx file: sheet ${name} has no relationship`);
-    const heading = `## ${withoutControls(name)}`;
-    const table = new TableRows(out.room() - Buffer.byteLength(heading) - 2);
-    const complete = sheetRows(await requirePart(load, relation.part, 'xlsx'), strings, formats, table);
-    const body = table.count > 0 ? table.markdown() : complete ? '(empty sheet)' : '';
-    out.add(body === '' ? heading : `${heading}\n\n${body}`);
-    if (!complete) out.stop();
+    addSheet(out, name, sheetRows(await requirePart(load, relation.part, 'xlsx'), strings, formats));
   }
+  return out;
 }
 
 /**
- * Takes the rows of a worksheet into `table`. Cells are placed by their reference, and gaps are empty cells. A row with a
- * value is taken whole. Returns false at the first such row that does not fit: the rest of the sheet is then left out.
+ * The rows of a worksheet that hold a value. Cells are placed by their reference. Only the cells with text are kept, so a
+ * styled cell with no value takes no column. A value far to the right still sets the width of its table (see markdownTable).
  */
-function sheetRows(sheet: XmlElement, strings: string[], formats: NumberFormats, table: TableRows): boolean {
+function sheetRows(sheet: XmlElement, strings: string[], formats: NumberFormats): string[][] {
+  const rows: string[][] = [];
   for (const row of descendants(sheet, 'row')) {
-    const placed = new Map<number, string>();
-    let rowWidth = 0;
-    let rowBytes = 0;
+    const cells: string[] = [];
+    let next = 0;
     for (const cell of elements(row, 'c')) {
       const ref = cell.attrs.get('r');
-      const column = ref === undefined ? rowWidth : columnIndex(ref);
+      const column = ref === undefined ? next : columnIndex(ref);
       const text = cellText(cell, strings, formats);
-      // Every cell counts, also one that repeats a column: a long text shared by many cells stops the read at its first cell.
-      rowBytes += Buffer.byteLength(escapeCell(text));
-      placed.set(column, text);
-      rowWidth = Math.max(rowWidth, column + 1);
-      // One shared string can be the text of many cells, so the read stops at the first value that cannot fit.
-      if (text !== '' && !table.fits(rowBytes, rowWidth)) return false;
+      if (text !== '') cells[column] = text;
+      next = column + 1;
     }
-    if (![...placed.values()].some((text) => text !== '')) continue;
-    if (!table.fits(rowBytes, rowWidth)) return false;
-    table.take(
-      Array.from({ length: rowWidth }, (_, index) => placed.get(index) ?? ''),
-      rowBytes,
-    );
+    if (cells.length > 0) rows.push(cells);
   }
-  return true;
+  return rows;
 }
 
 /** The 0-based column of a cell reference such as B3. */
@@ -375,16 +221,15 @@ function cellText(cell: XmlElement, strings: string[], formats: NumberFormats): 
   const type = cell.attrs.get('t');
   if (type === 'inlineStr') {
     const inline = elements(cell, 'is')[0];
-    return inline ? withoutControls(sharedStringText(inline)) : '';
+    return inline ? sharedStringText(inline) : '';
   }
   const value = elements(cell, 'v')[0];
   const text = value ? plainText(value) : '';
-  // A shared string is already without control characters: readXlsx cleans each one once.
   if (type === 's') return strings[Number(text)] ?? '';
-  if (type !== undefined && type !== 'n') return withoutControls(text);
+  if (type !== undefined && type !== 'n') return text;
   const style = cell.attrs.get('s');
   const shape = style === undefined ? undefined : formats.shapes[Number(style)];
-  return withoutControls(dateText(text, shape, formats.date1904));
+  return dateText(text, shape, formats.date1904);
 }
 
 /** The text of a shared or inline string: its text runs. A phonetic run is not part of the string. */
@@ -514,7 +359,7 @@ function clock(hours: number, minutes: number, seconds: number): string {
 // pptx: the slides in presentation order, each as a section with its text and its notes.
 // ---------------------------------------------------------------------------
 
-async function readPptx(load: PartLoader, out: Output): Promise<void> {
+async function readPptx(load: PartLoader): Promise<Document> {
   const presentationPart = 'ppt/presentation.xml';
   const presentation = await requirePart(load, presentationPart, 'pptx');
   const relations = await relationshipsOf(load, presentationPart);
@@ -527,15 +372,17 @@ async function readPptx(load: PartLoader, out: Output): Promise<void> {
     if (!relation) throw new Error('Not a pptx file: a slide has no relationship');
     return relation.part;
   });
+  const out = newDocument();
   for (const [index, part] of slideParts.entries()) {
-    if (out.done) return;
     const slide = await requirePart(load, part, 'pptx');
     const notes = await notesText(load, part);
     const body = paragraphTexts(slide).join('\n');
-    out.add(
+    addText(
+      out,
       [`## Slide ${index + 1}`, body, notes === '' ? '' : `Notes:\n${notes}`].filter((block) => block !== '').join('\n\n'),
     );
   }
+  return out;
 }
 
 async function notesText(load: PartLoader, slidePart: string): Promise<string> {
@@ -549,241 +396,4 @@ function paragraphTexts(root: XmlElement): string[] {
   return descendants(root, 'p')
     .map((p) => textOf(p, 't', FIELDS).trim())
     .filter((text) => text !== '');
-}
-
-// ---------------------------------------------------------------------------
-// Parts and relationships
-// ---------------------------------------------------------------------------
-
-async function requirePart(load: PartLoader, name: string, kind: OoxmlKind): Promise<XmlElement> {
-  const part = await load(name);
-  if (!part) throw new Error(`Not a ${kind} file: ${name} is missing`);
-  return part;
-}
-
-/** The relationships of a part, read from its _rels part. A part without one has none. External targets are left out. */
-async function relationshipsOf(load: PartLoader, source: string): Promise<Relationship[]> {
-  const slash = source.lastIndexOf('/');
-  const rels = await load(`${source.slice(0, slash + 1)}_rels/${source.slice(slash + 1)}.rels`);
-  if (!rels) return [];
-  return descendants(rels, 'Relationship')
-    .filter((rel) => rel.attrs.get('TargetMode') !== 'External')
-    .map((rel) => ({
-      id: rel.attrs.get('Id') ?? '',
-      type: rel.attrs.get('Type') ?? '',
-      part: resolvePart(source, rel.attrs.get('Target') ?? ''),
-    }));
-}
-
-/**
- * The part a relationship target names, relative to the part that holds the relationship. A target that climbs above
- * the package root names no part, and the empty name is then reported as missing.
- */
-function resolvePart(source: string, target: string): string {
-  if (target.startsWith('/')) return target.slice(1);
-  const segments: string[] = [];
-  for (const segment of `${source.slice(0, source.lastIndexOf('/') + 1)}${target}`.split('/')) {
-    if (segment === '' || segment === '.') continue;
-    if (segment !== '..') {
-      segments.push(segment);
-    } else if (segments.length === 0) {
-      return '';
-    } else {
-      segments.pop();
-    }
-  }
-  return segments.join('/');
-}
-
-// ---------------------------------------------------------------------------
-// Markdown
-// ---------------------------------------------------------------------------
-
-/** A Markdown table. The first row is the header, and every row is padded to the widest one. */
-function markdownTable(rows: string[][]): string {
-  const width = rows.reduce((max, row) => Math.max(max, row.length), 0);
-  if (width === 0) return '';
-  const line = (cells: string[]): string =>
-    `| ${Array.from({ length: width }, (_, index) => escapeCell(cells[index] ?? '')).join(' | ')} |`;
-  const [header, ...body] = rows;
-  const divider = `| ${Array.from({ length: width }, () => '---').join(' | ')} |`;
-  return [line(header), divider, ...body.map(line)].join('\n');
-}
-
-/** A cell as Markdown: without control characters, on one line, with its pipes escaped. */
-function escapeCell(text: string): string {
-  return withoutControls(text).replace(/\r\n|\r|\n/g, ' ').replace(/\t/g, ' ').replace(/\|/g, '\\|');
-}
-
-// ---------------------------------------------------------------------------
-// XML tree
-// ---------------------------------------------------------------------------
-
-/** A part that does not parse. The document reader may skip an optional part of this kind. */
-class MalformedXml extends Error {}
-
-function malformedXml(part: string): Error {
-  return new MalformedXml(`Malformed XML in ${part}`);
-}
-
-/**
- * Parses a part into a tree under a root with an empty name. Comments, processing instructions and declarations are
- * dropped. A closing tag must match the open element, and every element must close before the end of the part.
- * The token pattern is sticky: each token must start where the previous one ended. A name never starts with '<', '!' or
- * '?', so an unclosed comment, CDATA section or processing instruction is refused at its first character, and the scan
- * stays linear. Each element is taken from `budget`; the element that finds it empty is refused as too large.
- */
-export function parseXml(
-  xml: string,
-  part: string,
-  budget: ElementBudget = { remaining: MAX_DOCUMENT_ELEMENTS },
-): XmlElement {
-  const token =
-    /<!--[\s\S]*?-->|<!\[CDATA\[([\s\S]*?)\]\]>|<\?[\s\S]*?\?>|<!(?!--|\[CDATA\[)[^>]*>|<(\/?)([^\s\/<>!?][^\s\/<>]*)((?:\s+[^\s=\/<>]+\s*=\s*(?:"[^"]*"|'[^']*'))*)\s*(\/?)>|([^<]+)/y;
-  const root: XmlElement = { name: '', attrs: new Map(), children: [] };
-  const open: XmlElement[] = [root];
-  let position = 0;
-  for (let match = token.exec(xml); match !== null; match = token.exec(xml)) {
-    position = token.lastIndex;
-    const [, cdata, closing, qname, attrs, selfClosing, text] = match;
-    const parent = open[open.length - 1];
-    if (text !== undefined) {
-      parent.children.push(decodeEntities(text));
-    } else if (cdata !== undefined) {
-      parent.children.push(cdata);
-    } else if (qname !== undefined) {
-      const name = localName(qname);
-      if (closing) {
-        if (open.length === 1 || parent.name !== name) throw malformedXml(part);
-        open.pop();
-      } else {
-        if (open.length > MAX_XML_DEPTH) throw malformedXml(part);
-        if (budget.remaining <= 0) throw new Error(`document too large: ${part} is past the element budget of the package`);
-        budget.remaining--;
-        const element: XmlElement = { name, attrs: parseAttributes(attrs), children: [] };
-        parent.children.push(element);
-        if (!selfClosing) open.push(element);
-      }
-    }
-  }
-  if (position !== xml.length || open.length !== 1) throw malformedXml(part);
-  return root;
-}
-
-function localName(qname: string): string {
-  const colon = qname.indexOf(':');
-  return colon < 0 ? qname : qname.slice(colon + 1);
-}
-
-function parseAttributes(text: string): Map<string, string> {
-  const attrs = new Map<string, string>();
-  for (const match of text.matchAll(/([^\s=\/>]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
-    attrs.set(match[1], decodeEntities(match[2] ?? match[3] ?? ''));
-  }
-  return attrs;
-}
-
-const NAMED_ENTITIES: ReadonlyMap<string, string> = new Map([
-  ['amp', '&'],
-  ['lt', '<'],
-  ['gt', '>'],
-  ['quot', '"'],
-  ['apos', "'"],
-]);
-
-/** Decodes the five named entities and numeric character references. Any other reference is kept as written. */
-function decodeEntities(text: string): string {
-  if (!text.includes('&')) return text;
-  return text.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|[A-Za-z]+);/g, (whole: string, body: string) => {
-    if (body.startsWith('#')) {
-      const code = body[1] === 'x' ? Number.parseInt(body.slice(2), 16) : Number.parseInt(body.slice(1), 10);
-      const valid = !Number.isNaN(code) && code <= 0x10ffff && (code < 0xd800 || code > 0xdfff);
-      return valid ? String.fromCodePoint(code) : whole;
-    }
-    return NAMED_ENTITIES.get(body) ?? whole;
-  });
-}
-
-/** The direct children of `el` that are elements, optionally only those named `name`. */
-function elements(el: XmlElement, name?: string): XmlElement[] {
-  const found: XmlElement[] = [];
-  for (const child of el.children) {
-    if (typeof child !== 'string' && (name === undefined || child.name === name)) found.push(child);
-  }
-  return found;
-}
-
-/** The elements named `name` among the children of `el`, and among those that content controls (sdt, sdtContent) wrap. */
-function wrappedElements(el: XmlElement, name: string): XmlElement[] {
-  const found: XmlElement[] = [];
-  const visit = (node: XmlElement): void => {
-    for (const child of elements(node)) {
-      if (child.name === name) found.push(child);
-      else if (child.name === 'sdt' || child.name === 'sdtContent') visit(child);
-    }
-  };
-  visit(el);
-  return found;
-}
-
-/**
- * The branch of an mc:AlternateContent that is read: the first Choice, or else the Fallback. The other branch repeats the
- * same content for a reader that does not know the Choice, so it is not read.
- */
-function chosenBranch(alternate: XmlElement): XmlElement | undefined {
-  return elements(alternate, 'Choice')[0] ?? elements(alternate, 'Fallback')[0];
-}
-
-/** Every element named `name` under `el`, in document order. */
-function descendants(el: XmlElement, name: string): XmlElement[] {
-  const found: XmlElement[] = [];
-  const visit = (node: XmlElement): void => {
-    for (const child of elements(node)) {
-      if (child.name === 'AlternateContent') {
-        const branch = chosenBranch(child);
-        if (branch) visit(branch);
-        continue;
-      }
-      if (child.name === name) found.push(child);
-      visit(child);
-    }
-  };
-  visit(el);
-  return found;
-}
-
-/** All character data under `el`, in order. */
-function plainText(el: XmlElement): string {
-  return el.children.map((child) => (typeof child === 'string' ? child : plainText(child))).join('');
-}
-
-/**
- * The character data of the elements named `textName` under `el`, in order. A tab element is a tab, and a break or a
- * carriage return is a line break. Paragraph properties (pPr) hold tab stops, not text, and are left out with the elements
- * named in `skip`. Of an AlternateContent only one branch is read: see alternateText.
- */
-function textOf(el: XmlElement, textName: string, skip: ReadonlySet<string> = NO_NAMES): string {
-  let text = '';
-  for (const child of el.children) {
-    if (typeof child === 'string') continue;
-    if (child.name === textName) text += plainText(child);
-    else if (child.name === 'tab') text += '\t';
-    else if (child.name === 'br' || child.name === 'cr') text += '\n';
-    else if (child.name === 'AlternateContent') text += alternateText(child, textName, skip);
-    else if (child.name !== 'pPr' && !skip.has(child.name)) text += textOf(child, textName, skip);
-  }
-  return text;
-}
-
-/**
- * The text of an mc:AlternateContent: the first Choice that has text, else the Fallback. A Choice for a newer format can hold
- * no text of its own, as an emoji is written in its Fallback, so the Fallback then carries it.
- */
-function alternateText(alternate: XmlElement, textName: string, skip: ReadonlySet<string>): string {
-  for (const choice of elements(alternate, 'Choice')) {
-    const text = textOf(choice, textName, skip);
-    if (text !== '') return text;
-  }
-  const fallback = elements(alternate, 'Fallback')[0];
-  return fallback ? textOf(fallback, textName, skip) : '';
 }

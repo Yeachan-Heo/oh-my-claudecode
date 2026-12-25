@@ -1,13 +1,15 @@
 import { existsSync, readFileSync } from "fs";
 import { join } from "path";
+import { readBundle, type CiBundle } from "../../lib/ci-evidence/bundle.js";
+import { readDocument } from "../../lib/ci-evidence/files.js";
+import { verifySignedEvidence } from "../../lib/ci-evidence/verify.js";
 import { getOmcRoot, resolveSessionStateAnchor } from "../../lib/worktree-paths.js";
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
-import { commandProblems, FINALIZE_LANES, recordReview, repoState, runCheck } from "../../../scripts/lib/finalize-receipts.mjs";
+import { commandProblems, FINALIZE_LANES, gitHead, recordCiReceipt, recordReview, repoState, runCheck } from "../../../scripts/lib/finalize-receipts.mjs";
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
 import { evaluateFinalize } from "../../../scripts/lib/finalize-verdict.mjs";
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
 import { requireFinalize } from "../../../scripts/lib/end-gates.mjs";
-// @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
 import { projectRoot, proposeFinalizeCommands, readProjectFinalizeSection, stripControlChars, writeFinalizeSection } from "../../../scripts/lib/finalize-config.mjs";
 import { stripLeadingUtf8Bom } from "../../../scripts/lib/utf8-bom.mjs";
 
@@ -187,17 +189,43 @@ export function finalizeRecordReview({ cwd, verdict, evidence, out = console.log
   return 0;
 }
 
+/** A signed CI evidence record for HEAD, with the bundle it signs and the public key that verifies it. */
+export interface CiEvidenceInput {
+  signedPath: string;
+  bundlePath?: string;
+  publicKeyPath?: string;
+}
+
 export interface FinalizeRunOptions {
   cwd: string;
   out?: (line: string) => void;
+  ciEvidence?: CiEvidenceInput;
+}
+
+/** Verifies the CI evidence for HEAD. Needs OMC_CI_EVIDENCE=1; throws with the reason when the evidence is not usable. */
+function loadCiEvidence(cwd: string, input: CiEvidenceInput): CiBundle {
+  if (process.env.OMC_CI_EVIDENCE !== "1") throw new Error("--ci-evidence needs OMC_CI_EVIDENCE=1");
+  if (!input.bundlePath || !input.publicKeyPath) throw new Error("--ci-evidence needs --ci-bundle and --ci-public-key");
+  const bundleText = readDocument(input.bundlePath, "ci bundle");
+  verifySignedEvidence(
+    bundleText,
+    readDocument(input.signedPath, "signed evidence"),
+    readDocument(input.publicKeyPath, "public key"),
+  );
+  const bundle = readBundle(bundleText);
+  const head = gitHead(cwd) as string | null;
+  if (!head || bundle.commit !== head) throw new Error("the CI evidence is for another commit than HEAD");
+  return bundle;
 }
 
 /**
  * Runs every configured finalize command and writes its receipt. Exit code 0 only when every command passed. The run needs
  * a commit and a clean working tree: a receipt names the commit, so the commands must have seen exactly that commit. A command
  * that moves HEAD or dirties the working tree fails the run at once; the commands after it do not run.
+ * With verified CI evidence for HEAD, a command whose name is a job of that CI run gets its receipt from the run and is not
+ * run again.
  */
-export async function finalizeRun({ cwd, out = console.log }: FinalizeRunOptions): Promise<number> {
+export async function finalizeRun({ cwd, out = console.log, ciEvidence }: FinalizeRunOptions): Promise<number> {
   let commands;
   try {
     commands = readProjectFinalizeSection(cwd)?.commands;
@@ -227,8 +255,24 @@ export async function finalizeRun({ cwd, out = console.log }: FinalizeRunOptions
     out("omc finalize run: the working tree has uncommitted changes outside the state directory; commit them first so the receipts name a tested commit.");
     return 1;
   }
+  let ciBundle: CiBundle | undefined;
+  if (ciEvidence !== undefined) {
+    try {
+      ciBundle = loadCiEvidence(cwd, ciEvidence);
+    } catch (error) {
+      out(`omc finalize run: ${error instanceof Error ? error.message : String(error)}`);
+      return 1;
+    }
+  }
   let failed = 0;
   for (const command of commands as FinalizeCommand[]) {
+    // A CI job matches a finalize command by name only: the output names the job and the bundle that vouches for it, so the match is visible.
+    const ciJob = ciBundle?.jobs.find((job) => job.name === command.name);
+    if (ciBundle !== undefined && ciJob !== undefined) {
+      recordCiReceipt(state.dir, { name: command.name, lane: command.lane, run: command.run, head: ciBundle.commit, runId: ciBundle.run_id });
+      out(`${command.name}: passed in CI run ${ciBundle.run_id}, CI job ${ciJob.name}, vouched for by bundle ${ciEvidence?.bundlePath}`);
+      continue;
+    }
     let receipt: FinalizeReceipt;
     try {
       receipt = (await runCheck(command, { cwd: root, omcRoot })) as FinalizeReceipt;

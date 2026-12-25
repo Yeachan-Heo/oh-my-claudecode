@@ -84,6 +84,14 @@ describe('effect acceptance guard through the production hook entry', () => {
     expect(run.denied).toBe(false);
   });
 
+  it('removes nothing of the state where no effect state exists: the state directory and the .omc root pass', () => {
+    for (const command of ['rm -rf .omc/state', 'rm -rf .omc']) {
+      const run = runHook(BASH(command));
+      expect(run.status, run.detail).toBe(0);
+      expect(run.denied, command).toBe(false);
+    }
+  });
+
   it('denies a Monitor call that a rule covers or that removes the rules file, and allows an uncovered one, as for Bash', () => {
     writeRules([RELEASE_RULE]);
     const monitor = (command: string) => ({ tool_name: 'Monitor', tool_input: { command } });
@@ -101,14 +109,6 @@ describe('effect acceptance guard through the production hook entry', () => {
     const uncovered = runHook(monitor('tail -f build.log'));
     expect(uncovered.status, uncovered.detail).toBe(0);
     expect(uncovered.denied).toBe(false);
-  });
-
-  it('removes nothing of the state where no effect state exists: the state directory and the .omc root pass', () => {
-    for (const command of ['rm -rf .omc/state', 'rm -rf .omc']) {
-      const run = runHook(BASH(command));
-      expect(run.status, run.detail).toBe(0);
-      expect(run.denied, command).toBe(false);
-    }
   });
 
   it('allows a whole-tree git clean when no effect state exists', () => {
@@ -882,6 +882,103 @@ describe('effect acceptance guard through the production hook entry', () => {
     const read = runHook({ tool_name: 'PowerShell', tool_input: { command: `Get-Content ${journal} 2>$null` } });
     expect(read.status, read.detail).toBe(0);
     expect(read.denied).toBe(false);
+  });
+
+  it('refuses a removal of a .omc that a glob or a brace names, while effect state exists', () => {
+    const globbed = ['rm -rf ../*/.omc', 'rm -r -f ../{repo,x}/.omc', 'rm -rf ../*/.omc/state', 'rm -rf ../*/.omc/state/effects'];
+    for (const command of globbed) {
+      expect(runHook(BASH(command)).denied, command).toBe(false);
+    }
+    writeRules([RELEASE_RULE]);
+    for (const command of globbed) {
+      const run = runHook(BASH(command));
+      expect(run.status, run.detail).toBe(0);
+      expect(run.denied, command).toBe(true);
+      expect(run.reason, command).toContain('owner-managed');
+    }
+  });
+
+  it('refuses a find or a git clean outside the find shape, while effect state exists', () => {
+    writeRules([RELEASE_RULE]);
+    mkdirSync(join(ws, 'build'));
+    mkdirSync(join(ws, 'sub'));
+    const link = join(ws, '..', 'ws-link');
+    symlinkSync(ws, link);
+    for (const command of [
+      '(cd build && make clean); find . -delete',
+      'pushd dist; popd; find . -delete',
+      'cd nieistnieje; git clean -fdx',
+      "bash -c 'find . -delete'; cd /tmp",
+      '(cd build && make clean); find "$PWD" -delete',
+      'pushd dist; popd; find "$PWD" -delete',
+      "bash -c 'find \"$PWD\" -delete'; cd /tmp",
+      'find . -exec sudo rm -rf {} +',
+      'find . -mindepth 1 -maxdepth 1 -exec env rm -rf {} +',
+      `find . -exec sh -c 'rm -rf "$@"' _ {} +`,
+      'find "$DIR" -exec sudo rm -rf {} +',
+      'find . -exec nice rm {} +',
+      'find . -exec xargs rm {} +',
+      'find . -delete -name "*.pyc"',
+      'find . -exec rm -rf {} + -name x.pyc',
+      'find . -name "*.lock" -delete',
+      'find . -type f -name "*.lock" -delete',
+      'find . -type f -name "*.json.accept.lock" -delete',
+      'find . -type f -name "effect-accept.json" -delete',
+      'find . -name __pycache__ -exec rm -rf {} +',
+      'find .. -name myrepo -exec rm -rf {} +',
+      'cd build && find .. -delete',
+      'cd build && find . -delete',
+      'cd sub && git clean -fdx',
+      'cd sub && git clean -fdx ..',
+      'git clean -fdx ..',
+      'git clean -fdx .omc',
+      'git clean -fdx :/',
+      `cd /tmp && git --git-dir=${ws}/.git --work-tree=${ws} clean -fdx`,
+      `cd ${link} && git clean -fdx`,
+      'git -C sub clean -fdx',
+      'git -C sub -C .. clean -fdx',
+      'git -C . clean -fdx',
+      'find -delete -type f -name "*.pyc" -delete',
+      'find . -name "*.pyc" -delete',
+      "find . -exec sh -c 'rm -f {}' \\;",
+    ]) {
+      const run = runHook(BASH(command));
+      expect(run.status, run.detail).toBe(0);
+      expect(run.denied, command).toBe(true);
+    }
+  });
+
+  it('lets the find shape (a) act beside effect state, and other finds reach the raw checks', () => {
+    writeRules([RELEASE_RULE]);
+    mkdirSync(join(ws, 'build'));
+    for (const command of [
+      'find . -type f -name "*.pyc" -delete',
+      'find . -type f -name "*.md" -delete',
+      'find . -type f -name "*.tmp" -exec rm -f {} \\;',
+      'find . -type f -name "*.pyc" -exec rm {} +',
+      'find build -name "*.o" -delete',
+      'find . -exec grep -n "git rm" {} +',
+    ]) {
+      const run = runHook(BASH(command));
+      expect(run.status, run.detail).toBe(0);
+      expect(run.denied, command).toBe(false);
+    }
+  });
+
+  it('refuses a find or a removal that reaches the file a symlinked rules file points at, while effect state exists', () => {
+    const target = join(ws, 'config', 'policy.yaml');
+    mkdirSync(join(ws, '.omc'), { recursive: true });
+    mkdirSync(join(ws, 'config'));
+    writeFileSync(target, JSON.stringify([RELEASE_RULE]));
+    symlinkSync(target, join(ws, '.omc', 'effect-accept.json'));
+    for (const command of ['find config -type f -name "*.yaml" -delete', 'rm -rf config', 'cd config && find . -delete']) {
+      const run = runHook(BASH(command));
+      expect(run.status, run.detail).toBe(0);
+      expect(run.denied, command).toBe(true);
+    }
+    const md = runHook(BASH('find config -type f -name "*.md" -delete'));
+    expect(md.status, md.detail).toBe(0);
+    expect(md.denied).toBe(false);
   });
 
   it('denies a model call that writes the rules file, by file tool or shell', () => {
