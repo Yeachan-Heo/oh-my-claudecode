@@ -66,6 +66,7 @@ try {
     load: storage.loadInjectedRules,
     save: storage.saveInjectedRules,
     hash: matcher.createContentHash,
+    key: storage.injectedRulesStoreKey,
   };
 } catch {
   // dist not available — the dedup path is skipped
@@ -125,7 +126,7 @@ function forgetRulesNotInHistory(hook, filePath, sessionId, transcriptPath, agen
   const rules = hook.getRulesForFile(filePath);
   if (rules.length === 0) return;
   // The store is keyed per subagent, the transcript path is built from the session id and the agent id.
-  const storeKey = agentId ? `${sessionId}.${agentId}` : sessionId;
+  const storeKey = ruleStore.key(sessionId, agentId);
   const stored = ruleStore.load(storeKey);
   const history = historyPathOf(transcriptPath, sessionId, agentId);
   // No history to read (a subagent without its own transcript): nothing shows the delivery, so the stored rules stay as they are.

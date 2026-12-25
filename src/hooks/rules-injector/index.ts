@@ -22,6 +22,7 @@ import { parseRuleFrontmatter } from './parser.js';
 import { packContext } from '../context-limit-notice.js';
 import {
   clearInjectedRules,
+  injectedRulesStoreKey,
   loadInjectedRules,
   saveInjectedRules,
 } from './storage.js';
@@ -133,7 +134,7 @@ export function createRulesInjectorHook(workingDirectory: string) {
 
     const projectRoot = findProjectRoot(resolved);
     // The injected-rule record is per session, and per subagent within it. The InstructionsLoaded journal is per session only.
-    const storeKey = agentId ? `${sessionId}.${agentId}` : sessionId;
+    const storeKey = injectedRulesStoreKey(sessionId, agentId);
     const cache = getSessionCache(storeKey);
     // Files that Claude Code loaded natively are not injected again. Kept apart from cache.realPaths, which is
     // persisted: a compaction clears the journal, and the files must then be injectable again.
