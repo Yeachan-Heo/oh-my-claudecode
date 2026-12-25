@@ -10,7 +10,7 @@ import { buildAllTools, buildListToolsResponse } from '../tool-registry.js';
 import { memTools } from '../../tools/mem-tools.js';
 import { encodeProjectPath } from '../../utils/encode-project-path.js';
 import { getOmcRoot, resolveToWorktreeRoot, validateWorkingDirectory } from '../../lib/worktree-paths.js';
-import { closeEvents, eventsDbPath, memRowId, openEvents } from '../../../scripts/lib/observation-store.mjs';
+import { closeEvents, eventsDbPath, insertObservation, insertSummary, memRowId, openEvents } from '../../../scripts/lib/observation-store.mjs';
 import { TOOL_CATEGORIES } from '../../constants/index.js';
 
 const MEM_NAMES = ['mem_search', 'mem_timeline', 'mem_get'];
@@ -132,14 +132,10 @@ describe('mem_search layer argument', () => {
     // sess-a has transcript rows of this project; sess-other has none, so its observation belongs to another project.
     const db = openEvents(getOmcRoot(PROJECT_ROOT))!;
     try {
-      const insertObservation = db.prepare(
-        'INSERT INTO observations (session, ts, type, title, narrative, files, concepts) VALUES (?, ?, ?, ?, ?, ?, ?)',
-      );
-      insertObservation.run('sess-a', Date.parse('2026-12-01T10:00:03.000Z'), 'discovery', 'Pool timeout', 'postgres pool timed out', '', '');
-      const other = insertObservation.run('sess-other', Date.parse('2026-12-01T10:00:04.000Z'), 'discovery', 'Other project', 'quasar cache warmed', '', '');
-      otherId = memRowId('observation', eventsDbPath(getOmcRoot(PROJECT_ROOT)), Number(other.lastInsertRowid));
-      db.prepare('INSERT INTO summaries (session, ts, investigated, learned, completed, notes) VALUES (?, ?, ?, ?, ?, ?)')
-        .run('sess-a', Date.parse('2026-12-01T10:00:05.000Z'), 'pool limits', 'connections are capped', 'done', '');
+      insertObservation(db, 'sess-a', Date.parse('2026-12-01T10:00:03.000Z'), { type: 'discovery', title: 'Pool timeout', narrative: 'postgres pool timed out', files: '', concepts: '' });
+      const other = insertObservation(db, 'sess-other', Date.parse('2026-12-01T10:00:04.000Z'), { type: 'discovery', title: 'Other project', narrative: 'quasar cache warmed', files: '', concepts: '' });
+      otherId = memRowId('observation', eventsDbPath(getOmcRoot(PROJECT_ROOT)), other);
+      insertSummary(db, 'sess-a', Date.parse('2026-12-01T10:00:05.000Z'), { investigated: 'pool limits', learned: 'connections are capped', completed: 'done', notes: '' });
     } finally {
       closeEvents(db);
     }
@@ -195,11 +191,8 @@ describe('mem_search layer argument', () => {
   it('finds its own observation behind more than 20 newer rows of other sessions', async () => {
     const db = openEvents(getOmcRoot(PROJECT_ROOT))!;
     try {
-      const insertObservation = db.prepare(
-        'INSERT INTO observations (session, ts, type, title, narrative, files, concepts) VALUES (?, ?, ?, ?, ?, ?, ?)',
-      );
       for (let i = 0; i < 25; i += 1) {
-        insertObservation.run('sess-other', Date.parse('2026-12-02T10:00:00.000Z') + i * 1000, 'discovery', `Other ${i}`, 'postgres postgres postgres pool timed out', '', '');
+        insertObservation(db, 'sess-other', Date.parse('2026-12-02T10:00:00.000Z') + i * 1000, { type: 'discovery', title: `Other ${i}`, narrative: 'postgres postgres postgres pool timed out', files: '', concepts: '' });
       }
     } finally {
       closeEvents(db);

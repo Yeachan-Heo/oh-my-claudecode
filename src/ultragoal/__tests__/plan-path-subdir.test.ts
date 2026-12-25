@@ -1,7 +1,7 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
@@ -13,6 +13,7 @@ import {
   ultragoalGoalsPath,
   ultragoalLedgerPath,
 } from '../artifacts.js';
+import { currentHorizon } from '../../../scripts/lib/quota-horizon.mjs';
 import { readModeState, writeModeState } from '../../lib/mode-state-io.js';
 import { clearWorktreeCache } from '../../lib/worktree-paths.js';
 
@@ -30,12 +31,30 @@ describe('ultragoal plan paths shown from a git subdirectory', () => {
   });
 
   afterEach(async () => {
+    vi.unstubAllEnvs();
     delete process.env.OMC_STATE_DIR;
     delete process.env.OMC_SESSION_ID;
     clearWorktreeCache();
     await rm(repo, { recursive: true, force: true });
     if (stateDir) await rm(stateDir, { recursive: true, force: true });
     stateDir = undefined;
+  });
+
+  it('accepts from a git subdirectory the quota basis computed at the git root', async () => {
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', 's1');
+    await createUltragoalPlan(repo, { brief: '- Build the CLI\n- Add tests' });
+    const sessionDir = join(repo, '.omc', 'state', 'sessions', 's1');
+    await mkdir(sessionDir, { recursive: true });
+    await writeFile(join(sessionDir, 'hud-stdin-cache.json'), JSON.stringify({
+      session_id: 's1',
+      rate_limits: { five_hour: { used_percentage: 78, resets_at: Math.floor(Date.now() / 1000) + 42 * 60 }, seven_day: { used_percentage: 30 } },
+    }));
+    const basis = currentHorizon({ omcRoot: join(repo, '.omc'), sessionId: 's1' })?.basis;
+    expect(basis).toMatch(/^[0-9a-f]{12}$/);
+
+    const started = await startNextUltragoal(subdir, { basis });
+
+    expect(started.goal?.status).toBe('in_progress');
   });
 
   it('names the plan file relative to cwd, unchanged at the git root', async () => {

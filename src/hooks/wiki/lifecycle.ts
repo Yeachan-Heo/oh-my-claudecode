@@ -16,6 +16,8 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync } from 'fs';
 import { join } from 'path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
+import { assertNotBlacklisted } from '../../lib/memory-guard/blacklist.js';
+import { type Claim, listClaims, readClaim, writeClaimUnsafe } from './claims.js';
 import {
   appendSnapshotUnsafe,
   historyEnabled,
@@ -43,13 +45,15 @@ import {
 } from './storage.js';
 import { WIKI_SCHEMA_VERSION, type WikiCategory, type WikiPage } from './types.js';
 
-const RECEIPTS_DIR = '.receipts';
+/** Directory of request receipts under the wiki directory; claim writes share it. */
+export const RECEIPTS_DIR = '.receipts';
 const ARCHIVE_DIR = 'archive';
 /** Most pages one supersede operation may replace. */
-export const MAX_SUPERSEDED_PAGES = 25;
 /** The frontmatter fields that hold the lifecycle state of a page. */
 export const STATE_KEYS = ['lifecycle', 'superseded_by', 'supersedes', 'valid_from', 'valid_until', 'lifecycle_at', 'lifecycle_reason'] as const;
-const REQUEST_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
+export const MAX_SUPERSEDED_PAGES = 25;
+/** The shape of a request id; a receipt is stored under it. */
+export const REQUEST_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
 
 export type WikiLifecycleInput =
   | {
@@ -68,11 +72,20 @@ export type WikiLifecycleInput =
   | { action: 'merge'; page: string; other: string; expectedRevision?: number; requestId: string; reason: string }
   | { action: 'undo'; target: string; requestId: string; reason: string };
 
+/** The link fields of a claim: its subject, and the from and to of a relation claim. */
+const CLAIM_LINK_FIELDS = ['subject', 'from', 'to'] as const;
+type ClaimLinks = Partial<Record<(typeof CLAIM_LINK_FIELDS)[number], string>>;
+
 /** What one operation did to the files. */
 export type WikiLifecycleEffect =
   | { kind: 'write'; filename: string; revisionBefore: number; revisionAfter: number; sha256After: string }
   | { kind: 'create'; filename: string; sha256After: string }
-  | { kind: 'archive'; filename: string; sha256: string; revision: number };
+  | { kind: 'archive'; filename: string; sha256: string; revision: number }
+  /**
+   * filename is the merged page; survivor is the page the links name now; before holds the links the merge moved, with the page each named;
+   * supersededBy holds the replacements the claim had before the merge, which an undo leaves as they are
+   */
+  | { kind: 'claim'; filename: string; claimId: string; survivor: string; before: ClaimLinks; supersededBy: string[] };
 
 export interface WikiLifecycleReceipt {
   requestId: string;
@@ -110,7 +123,8 @@ function unique(items: string[]): string[] {
   return [...new Set(items)];
 }
 
-function canonical(value: unknown): string {
+/** JSON with the keys of every object sorted: equal requests have equal text. */
+export function canonical(value: unknown): string {
   return JSON.stringify(value, (_key, item: unknown) => {
     if (item && typeof item === 'object' && !Array.isArray(item)) {
       return Object.fromEntries(Object.entries(item).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
@@ -267,6 +281,7 @@ function correct(
   requestId: string,
   effects: WikiLifecycleEffect[],
 ): void {
+  assertNotBlacklisted(root, [request.title, request.content]);
   const original = loadPage(root, request.page);
   const filename = resolvePageFilename(root, request.title);
   const existing = filename === original.filename ? null : readPage(root, filename);
@@ -483,6 +498,7 @@ function merge(
   requireRevision(survivor, expectedRevision);
   const other = loadPage(root, otherName);
   requireActive(other);
+  assertNotBlacklisted(root, [survivor.content, other.content]);
 
   // Check everything that can refuse before the first write.
   const wikiDir = ensureWikiDir(root);
@@ -501,6 +517,29 @@ function merge(
     writeTracked(root, updated, requestId, 'merge', effects);
   }
 
+  // Claims that name the archived page as subject, or as from or to of a relation, name the survivor now: the subject
+  // lookup reads the tags of the page the archive removes. A merge that stopped after these writes and before its
+  // receipt is not undone for them, because a retry no longer finds them.
+  for (const claim of listClaims(root)) {
+    const links = CLAIM_LINK_FIELDS.filter(field => claim.frontmatter[field] === other.filename);
+    if (links.length === 0) continue;
+    const frontmatter = { ...claim.frontmatter };
+    const before: ClaimLinks = {};
+    for (const field of links) {
+      before[field] = other.filename;
+      frontmatter[field] = survivor.filename;
+    }
+    writeClaimUnsafe(root, { frontmatter, text: claim.text });
+    effects.push({
+      kind: 'claim',
+      filename: other.filename,
+      claimId: claim.frontmatter.id,
+      survivor: survivor.filename,
+      before,
+      supersededBy: claim.frontmatter.superseded_by ?? [],
+    });
+  }
+
   // The archived page keeps its current version in its history, so reads at earlier times still find it.
   mkdirSync(archiveDir, { recursive: true });
   const bytes = readFileSync(from);
@@ -517,6 +556,56 @@ function merge(
   });
   renameSync(from, to);
   effects.push({ kind: 'archive', filename: other.filename, sha256: sha256Hex(bytes), revision });
+}
+
+/**
+ * The claims an undo of a merge writes back: each claim the merge moved, and each claim that replaced one of them. A link
+ * that still names the survivor goes back to the page it named; a link that names another page was changed by someone
+ * else, and the undo refuses. The rest of each record stays as it is.
+ */
+function claimsToRestore(root: string, target: WikiLifecycleReceipt, targetId: string): Claim[] {
+  const moved = new Map<string, Extract<WikiLifecycleEffect, { kind: 'claim' }>>();
+  for (const effect of target.effects) {
+    if (effect.kind !== 'claim') continue;
+    const claim = readClaim(root, effect.claimId);
+    if (!claim) throw new Error(`claim ${effect.claimId} is gone; undo refused`);
+    for (const field of CLAIM_LINK_FIELDS) {
+      // A link that already names the page it named before the merge was written back by an undo that stopped later on.
+      const current = claim.frontmatter[field];
+      if (effect.before[field] !== undefined && current !== effect.survivor && current !== effect.before[field]) {
+        throw new Error(`${field} of claim ${effect.claimId} changed since ${targetId}; undo refused`);
+      }
+    }
+    moved.set(effect.claimId, effect);
+  }
+  // A claim that replaced a moved one carries its links from it, so it goes back with them.
+  const all = listClaims(root);
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const claim of all) {
+      const id = claim.frontmatter.id;
+      if (moved.has(id)) continue;
+      // A replacement that existed before the merge is not part of it, so its links stay as the merge left them.
+      const origin = claim.frontmatter.supersedes
+        ?.map(replaced => moved.get(replaced))
+        .find(effect => effect !== undefined && !effect.supersededBy.includes(id));
+      if (origin === undefined) continue;
+      moved.set(id, origin);
+      grew = true;
+    }
+  }
+  const restored: Claim[] = [];
+  for (const [id, effect] of moved) {
+    const claim = readClaim(root, id);
+    if (!claim) continue;
+    const links: ClaimLinks = {};
+    for (const field of CLAIM_LINK_FIELDS) {
+      const before = effect.before[field];
+      if (before !== undefined && claim.frontmatter[field] === effect.survivor) links[field] = before;
+    }
+    if (Object.keys(links).length > 0) restored.push({ frontmatter: { ...claim.frontmatter, ...links }, text: claim.text });
+  }
+  return restored;
 }
 
 /** True when two versions have the same frontmatter and content; the revision and the update time do not count. */
@@ -545,8 +634,22 @@ function undo(root: string, targetId: string, undoRequestId: string): void {
   // Check every effect before the first change, so a refusal on a later effect leaves the wiki as it was.
   // An I/O error while the steps run is not rolled back.
   const wikiDir = getWikiDir(root);
+  // Preflight: a blacklisted text among the restored bytes refuses the undo before any effect is applied.
+  for (const effect of target.effects) {
+    if (effect.kind === 'archive') {
+      const archived = join(wikiDir, ARCHIVE_DIR, effect.filename);
+      if (existsSync(archived)) assertNotBlacklisted(root, [readFileSync(archived, 'utf-8')]);
+    } else if (effect.kind === 'write') {
+      const bytes = readSnapshotBytes(wikiDir, effect.filename, effect.revisionBefore);
+      if (bytes) assertNotBlacklisted(root, [bytes.toString('utf-8')]);
+    }
+  }
   const steps: Array<() => void> = [];
+  for (const claim of claimsToRestore(root, target, targetId)) {
+    steps.push(() => writeClaimUnsafe(root, claim));
+  }
   for (const effect of [...target.effects].reverse()) {
+    if (effect.kind === 'claim') continue;
     if (effect.kind === 'archive') {
       const archived = join(wikiDir, ARCHIVE_DIR, effect.filename);
       const restored = join(wikiDir, effect.filename);

@@ -23,7 +23,9 @@
 //
 // start [--cwd DIR] [--brief FILE] [--max-tool-calls N] [--] TEXT: quota gate (refusal: exit 4), a check of a free
 // session slot without taking it (none: exit 3), the task file, then a detached `_start` process; prints the id at
-// once. `_start` takes the start lock <stateDir>/locks/start-<sha1(realpath cwd)>.lock (starts in one directory do
+// once. Once `_start` holds the start lock and the cwd is a git repository, the task file records start_sha (HEAD at
+// that moment) as the journal's fallback diff base after a worker branch merge (the worktree metadata baseCommit wins
+// when present). `_start` takes the start lock <stateDir>/locks/start-<sha1(realpath cwd)>.lock (starts in one directory do
 // not run in parallel), records omc_started_at, runs provider-team with `1:claude:executor --no-decompose TEXT`,
 // confirms the real team name from the team state directory (a state that appears after the name poll is looked up
 // again after provider-team ends: the record and the self-removal of a cancelled task use its actual name). The
@@ -725,11 +727,20 @@ async function startInternal(id) {
   // (start_failed) takes the started team away. Any other saved verdict is a report about a team that runs, and a verdict
   // that waits for the leader (blocked, worker_dead) is exactly the state the leader may still want to recover.
   const cancelsStartedTeam = (d) => Boolean(d && (d.killed || d.rejected || (d.verdict && d.verdict.status === 'start_failed')));
+  // HEAD of the task cwd now that the start lock is held, so a task queued behind another start does not record a stale
+  // base (the worker branch is created from the then-current HEAD). The journal diffs the branch against it when the
+  // branch is already merged into HEAD. Null outside a git repository.
+  let startSha = null;
+  try {
+    const r = spawnSync(env.OMC_PROVIDER_TASK_GIT_BIN || 'git', ['rev-parse', '--verify', '--quiet', 'HEAD'], { cwd, encoding: 'utf8', env });
+    const out = r.status === 0 ? String(r.stdout || '').trim() : '';
+    if (/^[0-9a-f]{40,}$/.test(out)) startSha = out;
+  } catch { /* no git: the journal falls back to the merge-base */ }
   let cancelled = false;
   try {
     completeTask(id, env, (d) => {
       if (isCancelled(d)) { cancelled = true; return { ...d, start_error: 'cancelled before the team was started' }; }
-      return { ...d, omc_started_at: new Date().toISOString() };
+      return { ...d, omc_started_at: new Date().toISOString(), ...(startSha ? { start_sha: startSha } : {}) };
     });
   } catch (e3) {
     console.error(`_start: writing omc_started_at failed (${e3.message}); the grace period is evaluated from start_pid`);

@@ -13,6 +13,7 @@ import { z } from 'zod';
 import { loadSshHosts, sshTargetArgs, type SshHost } from '../lib/ssh-hosts.js';
 import { getOmcRoot, validateWorkingDirectory } from '../lib/worktree-paths.js';
 import { remoteRoot } from '../../scripts/lib/remote-runs.mjs';
+import { isOffRecordEgress } from '../../scripts/lib/off-record-gate.mjs';
 import { capToolText, frameUntrusted } from './tool-output.js';
 import type { ToolDefinition } from './types.js';
 
@@ -255,6 +256,10 @@ async function remoteTaskHandler(args: unknown): Promise<ToolResult> {
   const parsed = remoteTaskInput.safeParse(args);
   if (!parsed.success) {
     return toolError(`Invalid arguments: ${parsed.error.issues.map((issue) => issue.message).join('; ')}`);
+  }
+  // An off-record session sends nothing out: the task would leave for another host, so it is refused before ssh starts.
+  if (isOffRecordEgress({ sessionId: process.env.CLAUDE_CODE_SESSION_ID })) {
+    return toolError(`remote_task: this session is off-record, so the task is not sent to "${parsed.data.host}".`);
   }
   const { host: name, workspace, task, model, permission_mode: permissionMode, timeout = DEFAULT_TIMEOUT_S } = parsed.data;
   const picked = await pickHost(name, loadSshHosts());

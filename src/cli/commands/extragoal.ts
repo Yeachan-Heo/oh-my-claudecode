@@ -28,7 +28,8 @@ export const EXTRAGOAL_EXIT = Object.freeze({
 
 // Round 1 plus at most two re-sign rounds.
 const MAX_ROUNDS = 3;
-// The whole prompt (role and input) passed to the provider as one argument; Linux limits one argument to 131 072 bytes.
+// The whole prompt (role and input) is the review budget. It reaches the provider on stdin (`omc ask --prompt-stdin`), so no argument
+// or environment limit applies to it; Windows caps a command line at 32 767 characters.
 const PROMPT_BYTES = 100_000;
 // The end of the provider's stderr printed when its run fails: enough for the reason, not a whole log.
 const PROVIDER_STDERR_TAIL = 2_000;
@@ -63,7 +64,7 @@ Exit codes:
   13  round limit reached; escalate to the user
   14  refused: a changed file is not shown to the reviewer in full (named on stderr); the provider was not called
 
-Windows: not supported yet. The whole prompt is one command-line argument, and the Windows limit is about 32 000 characters.
+Windows: the prompt goes to the reviewer on stdin, so the Windows command-line limit does not apply to it.
 `;
 
 class GateExit extends Error {
@@ -408,7 +409,7 @@ function reviewRound(root: string, provider: string, options: Options, branch: s
     );
   }
   const prompt = `${role}\n\n${built.prompt}`;
-  // The input cap counts characters; the prompt goes to the provider as one argument, which is limited in bytes. A prompt over
+  // The input cap counts characters; PROMPT_BYTES is the review budget for the whole prompt, counted in bytes. A prompt over
   // the byte limit is not sent: the review is incomplete, not failed.
   if (Buffer.byteLength(prompt) > PROMPT_BYTES) {
     throw new GateExit(
@@ -423,8 +424,8 @@ function reviewRound(root: string, provider: string, options: Options, branch: s
   if (!cli) throw new GateExit(EXTRAGOAL_EXIT.CONFIG, 'cannot locate the omc entry point');
   const ask = spawnSync(
     process.execPath,
-    [...process.execArgv, cli, 'ask', provider, '--read-only', '--prompt', prompt],
-    { cwd: root, encoding: 'utf8', maxBuffer: 20 * 1024 * 1024, env: { ...process.env, OMC_ASK_ARTIFACT_JSON: '1' }, timeout: ASK_TIMEOUT_MS },
+    [...process.execArgv, cli, 'ask', provider, '--read-only', '--prompt-stdin'],
+    { cwd: root, encoding: 'utf8', maxBuffer: 20 * 1024 * 1024, input: prompt, env: { ...process.env, OMC_ASK_ARTIFACT_JSON: '1' }, timeout: ASK_TIMEOUT_MS },
   );
   const artifact = (ask.stdout ?? '').split('\n').map((line) => line.trim()).filter((line) => line.endsWith('.md')).at(-1) ?? null;
   const run = readProviderRun(artifact);

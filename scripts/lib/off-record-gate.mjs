@@ -14,7 +14,7 @@
  * autonomous memory skips every session with a trace (or, from before the trace existed, with a marker), so no part of
  * it is read.
  */
-import { rmSync, statSync, writeFileSync } from "node:fs";
+import { lstatSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { ensureDirSync } from "./atomic-write.mjs";
 
@@ -95,7 +95,8 @@ function offRecordTracePath(sessionId, env) {
 // existing ancestor decides then.
 function markerStandsSync(path) {
   try {
-    statSync(path);
+    // lstat: a dangling link in place of the marker is a marker.
+    lstatSync(path);
     return true;
   } catch (error) {
     if (error?.code !== "ENOENT") return true;
@@ -108,6 +109,12 @@ function markerStandsSync(path) {
     }
     if (dirname(dir) === dir) return false;
   }
+}
+
+/** Whether the session's marker stands, whatever the switch says: the reply daemon reads the marker only. */
+export function offRecordMarkerExists(sessionId, env = process.env) {
+  const path = offRecordMarkerPath(sessionId, env);
+  return path !== undefined && markerStandsSync(path);
 }
 
 /**

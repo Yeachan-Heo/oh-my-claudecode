@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, it } from 'vitest';
 import { execFileSync, spawnSync } from 'child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join, resolve } from 'path';
 import { fileURLToPath } from 'url';
@@ -96,6 +96,51 @@ function skillStateFiles(dir: string): string[] {
     return entry.name === 'skill-active-state.json' ? [path] : [];
   });
 }
+
+describe('pre-tool-use template Monitor commands', () => {
+  const worker = { OMC_TEAM_WORKER: 'demo-team/worker-1' };
+
+  it('blocks a team worker Monitor command the same way as the same Bash command', () => {
+    const output = runPreToolUseHookRaw('Monitor', { command: 'tmux split-window -h' }, process.cwd(), worker);
+    expect(output.continue).toBe(false);
+    expect(output.reason).toBe('team-worker-bash-blocked');
+  });
+
+  it('lets a worker-safe Monitor command through the worker guard', () => {
+    const output = runPreToolUseHookRaw('Monitor', { command: 'omc team api claim-task --input \'{"team_name":"demo-team","task_id":"1","worker":"worker-1"}\' --json' }, process.cwd(), worker);
+    expect(output.reason).not.toBe('team-worker-bash-blocked');
+  });
+
+  it('lets a Monitor without a command through the worker guard', () => {
+    const output = runPreToolUseHookRaw('Monitor', { description: 'watch the build' }, process.cwd(), worker);
+    expect(output.reason).not.toBe('team-worker-bash-blocked');
+  });
+
+  it('asks before a destructive Monitor command in careful mode, and gives no decision for a harmless one', () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'omc-monitor-careful-')));
+    try {
+      const sid = 'monitor-careful-template';
+      const stateFile = join(dir, 'state', 'sessions', sid, 'guard-state.json');
+      mkdirSync(dirname(stateFile), { recursive: true });
+      writeFileSync(stateFile, JSON.stringify({ careful: true, freeze: null, since: '2026-12-18T00:00:00.000Z' }));
+      const decisionFor = (toolInput: Record<string, unknown>) => {
+        const result = spawnSync('node', [hookScript], {
+          input: JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Monitor', tool_input: toolInput, session_id: sid, cwd: dir }),
+          encoding: 'utf-8',
+          env: { ...process.env, OMC_SESSION_GUARD: '1', OMC_STATE_DIR: dir, OMC_TEAM_WORKER: '' },
+        });
+        expect(result.status).toBe(0);
+        const output = JSON.parse(result.stdout.trim()) as { hookSpecificOutput?: { permissionDecision?: string } };
+        return output.hookSpecificOutput?.permissionDecision;
+      };
+      expect(decisionFor({ command: 'rm -rf build' })).toBe('ask');
+      expect(decisionFor({ command: 'tail -f build.log' })).toBeUndefined();
+      expect(decisionFor({ description: 'watch the build' })).toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
 
 describe('pre-tool-use template retired skill names', () => {
   it.each(RETIRED_SKILL_STUBS)('writes no skill state when the retired %s is invoked', (skill) => {
