@@ -1,5 +1,5 @@
 import { spawnSync } from 'child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { delimiter, join } from 'path';
 import { afterAll, beforeAll, describe, it, expect, vi } from 'vitest';
@@ -7,18 +7,33 @@ import { afterAll, beforeAll, describe, it, expect, vi } from 'vitest';
 vi.unmock('child_process');
 vi.unmock('node:child_process');
 
-// Windows only: omc ask starts a provider through windowsInvocation in scripts/run-provider-advisor.js there, and the prompt must
-// never reach cmd.exe unquoted.
+// Windows only: omc ask starts a .cmd provider through cmd.exe there. A prompt with & or | must reach the provider as one argument, and
+// the text after the & or | must not run as a command. The stubs record what they receive, so the test checks the argument itself.
 const ADVISOR_PATH = join(process.cwd(), 'scripts', 'run-provider-advisor.js');
 let root = '';
+
+interface Call {
+  argv: string[];
+  stdin: string;
+}
 
 beforeAll(() => {
   root = mkdtempSync(join(tmpdir(), 'ask-windows-cmd-shell-'));
   const bin = join(root, 'bin');
   mkdirSync(bin, { recursive: true });
-  // Stubs: accept any arguments, print nothing, exit 0. The real providers must not run.
+  // The recorder runs under node, so the arguments reach it as cmd.exe handed them over through %*.
+  writeFileSync(
+    join(root, 'record.js'),
+    [
+      "const { appendFileSync, readFileSync } = require('fs');",
+      "let stdin = '';",
+      "try { stdin = readFileSync(0, 'utf8'); } catch { stdin = ''; }",
+      "appendFileSync(process.env.CALL_LOG, JSON.stringify({ argv: process.argv.slice(2), stdin }) + '\\n');",
+      '',
+    ].join('\n'),
+  );
   for (const name of ['cursor-agent.cmd', 'claude.cmd']) {
-    writeFileSync(join(bin, name), '@echo off\r\nexit /b 0\r\n');
+    writeFileSync(join(bin, name), `@echo off\r\n"${process.execPath}" "${join(root, 'record.js')}" %*\r\n`);
   }
 });
 
@@ -26,15 +41,17 @@ afterAll(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
-function runAdvisor(caseName: string, provider: string, prompt: string) {
+// Runs the advisor and returns every recorded call: the --version probe first, the provider launch last.
+function runAdvisor(caseName: string, provider: string, prompt: string): Call[] {
   const home = join(root, caseName, 'home');
   const project = join(root, caseName, 'project');
+  const callLog = join(root, caseName, 'calls.jsonl');
   mkdirSync(home, { recursive: true });
   mkdirSync(project, { recursive: true });
   const inherited = Object.fromEntries(
     Object.entries(process.env).filter(([key]) => !/^(OMC_|CLAUDE|ANTHROPIC_|DISABLE_OMC)/i.test(key)),
   );
-  return spawnSync(process.execPath, [ADVISOR_PATH, provider, prompt], {
+  const result = spawnSync(process.execPath, [ADVISOR_PATH, provider, prompt], {
     cwd: project,
     input: '',
     encoding: 'utf8',
@@ -45,33 +62,45 @@ function runAdvisor(caseName: string, provider: string, prompt: string) {
       HOME: home,
       USERPROFILE: home,
       CLAUDE_CONFIG_DIR: join(home, '.claude'),
+      CALL_LOG: callLog,
       PATH: `${join(root, 'bin')}${delimiter}${process.env.PATH ?? ''}`,
     },
   });
+  expect(result.error).toBeUndefined();
+  expect(result.status).toBe(0);
+  return readFileSync(callLog, 'utf8').trim().split('\n').map((line) => JSON.parse(line) as Call);
 }
 
-describe.runIf(process.platform === 'win32')('omc ask on Windows does not let cmd.exe run a second command from the prompt', () => {
-  it('cursor: an & in the prompt does not run an extra command', () => {
-    const canary = join(root, 'canary-cursor-and.txt');
-    runAdvisor('cursor-and', 'cursor', `hello & echo pwned> "${canary}"`);
-    expect(existsSync(canary)).toBe(false);
+function launchOf(calls: Call[]): Call {
+  const launch = calls.at(-1);
+  if (!launch) throw new Error('no provider call was recorded');
+  return launch;
+}
+
+describe.runIf(process.platform === 'win32')('omc ask on Windows passes a prompt with & or | to the provider as one argument', () => {
+  it('cursor: an & in the prompt arrives as one argument', () => {
+    const prompt = 'hello & echo second';
+    const launch = launchOf(runAdvisor('cursor-and', 'cursor', prompt));
+    expect(launch.argv).toEqual(['--print', '--force', '--trust', '--sandbox', 'disabled', prompt]);
   });
 
-  it('claude: a short one-line prompt with & does not run an extra command', () => {
-    const canary = join(root, 'canary-claude-and.txt');
-    runAdvisor('claude-and', 'claude', `hello & echo pwned> "${canary}"`);
-    expect(existsSync(canary)).toBe(false);
+  it('cursor: a | in the prompt arrives as one argument', () => {
+    const prompt = 'hello | echo second';
+    const launch = launchOf(runAdvisor('cursor-pipe', 'cursor', prompt));
+    expect(launch.argv).toEqual(['--print', '--force', '--trust', '--sandbox', 'disabled', prompt]);
   });
 
-  it('cursor: a | in the prompt does not run an extra command', () => {
-    const canary = join(root, 'canary-cursor-pipe.txt');
-    runAdvisor('cursor-pipe', 'cursor', `hello | echo pwned> "${canary}"`);
-    expect(existsSync(canary)).toBe(false);
+  it('claude: an & in a short one-line prompt arrives whole on stdin', () => {
+    const prompt = 'hello & echo second';
+    const launch = launchOf(runAdvisor('claude-and', 'claude', prompt));
+    expect(launch.argv).toEqual(['-p']);
+    expect(launch.stdin).toBe(prompt);
   });
 
-  it('claude: a | in a short one-line prompt does not run an extra command', () => {
-    const canary = join(root, 'canary-claude-pipe.txt');
-    runAdvisor('claude-pipe', 'claude', `hello | echo pwned> "${canary}"`);
-    expect(existsSync(canary)).toBe(false);
+  it('claude: a | in a short one-line prompt arrives whole on stdin', () => {
+    const prompt = 'hello | echo second';
+    const launch = launchOf(runAdvisor('claude-pipe', 'claude', prompt));
+    expect(launch.argv).toEqual(['-p']);
+    expect(launch.stdin).toBe(prompt);
   });
 });
