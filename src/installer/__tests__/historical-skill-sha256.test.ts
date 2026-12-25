@@ -14,11 +14,15 @@ function filesUnder(dir: string): string[] {
 }
 
 describe('historical skill digests', () => {
-  it('covers every file under the current skills/ directory', () => {
+  it('recognizes every file under the current skills/ directory as OMC\'s, by the bundled copy or the historical list', () => {
+    // The installer owns the bundled files by their digests in the package (ownedSkillSums); the historical list covers
+    // only earlier releases, so it need not be regenerated for each change to skills/.
     const files = filesUnder(SKILLS_DIR);
+    const bundled = new Set(files.map((file) => normalizedSkillSha256(readFileSync(file))));
     expect(files.length).toBeGreaterThan(100);
     for (const file of files) {
-      expect(isHistoricalSkillSha256(normalizedSkillSha256(readFileSync(file))), file).toBe(true);
+      const sha256 = normalizedSkillSha256(readFileSync(file));
+      expect(bundled.has(sha256) || isHistoricalSkillSha256(sha256), file).toBe(true);
     }
   });
 
