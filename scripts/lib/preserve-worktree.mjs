@@ -15,6 +15,7 @@ import process from 'node:process';
 import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import {
+  chmodSync,
   copyFileSync,
   existsSync,
   lstatSync,
@@ -206,7 +207,7 @@ function walkInto(root, rel, out, ctx) {
     return;
   }
   if (stat.isFile()) {
-    out.push({ path: rel, type: 'file', abs, size: stat.size, mtimeMs: stat.mtimeMs });
+    out.push({ path: rel, type: 'file', abs, size: stat.size, mtimeMs: stat.mtimeMs, executable: (stat.mode & 0o100) !== 0 });
     return;
   }
   ctx.reasons.add('not-regular');
@@ -250,9 +251,12 @@ function copyEntries(entries, srcRoot, destRoot, ctx) {
     }
     const dest = join(destRoot, ...entry.path.split('/'));
     try {
-      mkdirSync(dirname(dest), { recursive: true });
+      mkdirSync(dirname(dest), { recursive: true, mode: 0o700 });
       if (entry.type === 'symlink') symlinkSync(entry.target, dest);
-      else copyFileSync(join(srcRoot, ...entry.path.split('/')), dest);
+      else {
+        copyFileSync(join(srcRoot, ...entry.path.split('/')), dest);
+        if (process.platform !== 'win32') chmodSync(dest, entry.executable ? 0o700 : 0o600);
+      }
       entry.copied = true;
     } catch {
       ctx.reasons.add('copy-failed');
@@ -407,7 +411,7 @@ function preserveGit({ dir, commonDir, cleanArgs, skipIgnoredDirs, targetUncerta
   }
 
   const { name, path } = makeSnapshotDir(commonDir);
-  if (diff !== null) writeFileSync(join(path, 'diff.patch'), diff);
+  if (diff !== null) writeFileSync(join(path, 'diff.patch'), diff, { mode: 0o600 });
   copyEntries(entries, dir, join(path, 'untracked'), ctx);
 
   let stashRef = null;
@@ -448,6 +452,7 @@ function preserveGit({ dir, commonDir, cleanArgs, skipIgnoredDirs, targetUncerta
       null,
       2,
     )}\n`,
+    { mode: 0o600 },
   );
   return outcome({ dirty: true, path, stashRef, reasons, skipped });
 }
@@ -480,6 +485,7 @@ function preservePlain({ dir, commonDir, targetUncertain, options }) {
       null,
       2,
     )}\n`,
+    { mode: 0o600 },
   );
   return outcome({ dirty: true, path, reasons });
 }
