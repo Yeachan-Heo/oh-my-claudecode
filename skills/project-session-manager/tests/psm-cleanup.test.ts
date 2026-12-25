@@ -62,9 +62,14 @@ function setup(): Fixture {
   git(local, ['add', 'README.md']);
   git(local, ['commit', '-q', '-m', 'init']);
 
+  // psm_create_pr_worktree fetches pull/N/head from origin, so the clone gets a remote that holds the PR heads.
+  const origin = join(root, 'origin.git');
+  git(root, ['init', '-q', '--bare', '-b', 'main', origin]);
+  git(local, ['remote', 'add', 'origin', origin]);
+  git(local, ['push', '-q', 'origin', 'main']);
   for (const n of [1, 2]) {
+    git(local, ['push', '-q', 'origin', `HEAD:refs/pull/${n}/head`]);
     // The review worktrees come from psm_create_pr_worktree, as PSM makes them: its files are in info/exclude already.
-    git(local, ['branch', `psm-pr-${n}-review`, 'main']);
     const script = [
       'source "$1/config.sh"',
       'source "$1/worktree.sh"',
