@@ -408,17 +408,6 @@ function isShippedStandaloneHookPayload(targetPath: string, filename: string, lo
   return targetHash !== null && shippedHash !== null && targetHash === shippedHash;
 }
 
-/**
- * Detect whether a hook command belongs to oh-my-claudecode.
- *
- * Recognition strategy (any match is sufficient):
- * 1. Command path contains "omc" as a path/word segment (e.g. `omc-hook.mjs`, `/omc/`)
- * 2. Command path contains "oh-my-claudecode"
- * 3. Command references a known OMC hook filename inside .claude/hooks/
- *
- * @param command - The hook command string
- * @returns true if the command belongs to OMC
- */
 /** The plugin hooks that carry the secrets group (hooks/hooks.json), by event. */
 const SECRETS_HOOK_SCRIPTS: Record<string, string> = {
   PreToolUse: 'pre-tool-enforcer.mjs',
@@ -445,6 +434,17 @@ function withSecretsHookGroups(desired: Record<string, HookGroup[]>): Record<str
   return result;
 }
 
+/**
+ * Detect whether a hook command belongs to oh-my-claudecode.
+ *
+ * Recognition strategy (any match is sufficient):
+ * 1. Command path contains "omc" as a path/word segment (e.g. `omc-hook.mjs`, `/omc/`)
+ * 2. Command path contains "oh-my-claudecode"
+ * 3. Command references a known OMC hook filename inside .claude/hooks/
+ *
+ * @param command - The hook command string
+ * @returns true if the command belongs to OMC
+ */
 export function isOmcHook(command: string): boolean {
   const lowerCommand = command.toLowerCase();
   if (SECRETS_HOOK_COMMAND.test(lowerCommand)) return true;
