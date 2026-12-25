@@ -196,7 +196,10 @@ function checkedView(peer: string, view: TaskView): TaskView {
   return view;
 }
 
-/** One signed JSON-RPC call to the peer. The reply must carry the peer's signature over this request. */
+/**
+ * One signed JSON-RPC call to the peer. The reply must carry the peer's signature over this request. The result is returned as sent:
+ * the caller checks its shape after the retry, so a malformed reply is never sent again.
+ */
 async function rpcCall(
   peer: TrustedPeer,
   identity: Identity,
@@ -222,10 +225,13 @@ async function rpcCall(
     const detail = typeof json.error === 'string' ? json.error : (json.error?.message ?? `HTTP ${response.status}`);
     throw new PeerTextError(peer.name, detail, response.ok || response.status === 403);
   }
-  return checkedView(peer.name, json.result);
+  return json.result;
 }
 
-/** Repeats a call that failed in transit. A refusal from the peer is final and is not repeated. */
+/**
+ * Repeats a call that failed in transit. A refusal from the peer is final and is not repeated. A reply of the wrong shape is not a
+ * transit failure, so `call` checks it only after this returns.
+ */
 async function callWithRetry<T>(call: () => Promise<T>, attempts: number): Promise<T> {
   for (let attempt = 1; ; attempt += 1) {
     try {
@@ -281,10 +287,12 @@ function linkTo(options: { stateDir: string; peer: string; env: NodeJS.ProcessEn
     return verdict.ok ? text : `withheld (${verdict.reason})`;
   };
   const call = (method: string, params: Record<string, unknown>, attempts: number = ATTEMPTS): Promise<TaskView> =>
-    callWithRetry(() => rpcCall(peer, identity, address, method, params), attempts).catch(async (error: unknown) => {
-      if (error instanceof PeerTextError) throw new PeerTextError(peer.name, await screened(error.detail), error.refused);
-      throw error;
-    });
+    callWithRetry(() => rpcCall(peer, identity, address, method, params), attempts)
+      .then((view) => checkedView(peer.name, view))
+      .catch(async (error: unknown) => {
+        if (error instanceof PeerTextError) throw new PeerTextError(peer.name, await screened(error.detail), error.refused);
+        throw error;
+      });
   return { stateDir: options.stateDir, identity, peer, guard, env: options.env, screened, call };
 }
 
