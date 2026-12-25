@@ -694,38 +694,43 @@ def execute_code(
     }
 
     # Set up timeout: SIGALRM on Unix, a timer thread where SIGALRM does not exist.
+    # The timeout is disarmed in the inner finally, which runs before any except
+    # clause. A limit that expires while an error is being handled cannot
+    # interrupt the handler, so the bridge survives and the session keeps state.
     old_alarm_handler = None
     timer: Optional[_ThreadTimeout] = None
     old_sigint_handler = None
-    if timeout and _HAS_SIGALRM:
-        old_alarm_handler = signal.signal(signal.SIGALRM, _timeout_handler)
-        signal.alarm(int(timeout))
-    elif timeout:
-        timer = _ThreadTimeout(timeout)
-        old_sigint_handler = signal.signal(signal.SIGINT, timer.on_sigint)
-
     try:
-        if timer is not None:
-            timer.start()
-        # Redirect stdout/stderr for user code
-        with contextlib.redirect_stdout(stdout_capture), contextlib.redirect_stderr(
-            stderr_capture
-        ):
-            # Parse and validate before compiling so blocked operations fail
-            # without running any user code.
-            tree = ast.parse(code, "<gyoshu>", "exec")
-            validate_user_code_ast(tree)
+        try:
+            if timeout and _HAS_SIGALRM:
+                old_alarm_handler = signal.signal(signal.SIGALRM, _timeout_handler)
+                signal.alarm(int(timeout))
+            elif timeout:
+                timer = _ThreadTimeout(timeout)
+                old_sigint_handler = signal.signal(signal.SIGINT, timer.on_sigint)
+                timer.start()
 
-            # Compile code for better error messages
-            compiled = compile(tree, "<gyoshu>", "exec")
+            # Redirect stdout/stderr for user code
+            with contextlib.redirect_stdout(stdout_capture), contextlib.redirect_stderr(
+                stderr_capture
+            ):
+                # Parse and validate before compiling so blocked operations fail
+                # without running any user code.
+                tree = ast.parse(code, "<gyoshu>", "exec")
+                validate_user_code_ast(tree)
 
-            # Execute in provided namespace
-            exec(compiled, namespace)
+                # Compile code for better error messages
+                compiled = compile(tree, "<gyoshu>", "exec")
 
-        # Disarm before recording success, so a late timeout cannot leave both set.
-        if timer is not None:
-            timer.stop()
-        result["success"] = True
+                # Execute in provided namespace
+                exec(compiled, namespace)
+
+            result["success"] = True
+        finally:
+            if timer is not None:
+                timer.stop()
+            if timeout and _HAS_SIGALRM:
+                signal.alarm(0)
 
     except ExecutionTimeoutError as e:
         result["exception"] = str(e)
@@ -752,14 +757,10 @@ def execute_code(
         )
 
     finally:
-        if timer is not None:
-            timer.stop()
         if old_sigint_handler is not None:
             signal.signal(signal.SIGINT, old_sigint_handler)
-        if timeout and _HAS_SIGALRM:
-            signal.alarm(0)
-            if old_alarm_handler is not None:
-                signal.signal(signal.SIGALRM, old_alarm_handler)
+        if old_alarm_handler is not None:
+            signal.signal(signal.SIGALRM, old_alarm_handler)
 
         result["stdout"] = stdout_capture.getvalue()
         result["stderr"] = stderr_capture.getvalue()
