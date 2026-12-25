@@ -434,8 +434,6 @@ function syncInstalledPluginRegistryVersion(
         }
         const pluginEntry = entry as Record<string, unknown>;
         const existingInstallPath = typeof pluginEntry.installPath === 'string' ? pluginEntry.installPath : undefined;
-        // The recorded commit belongs to the old version; a new version has none until its next install.
-        if (pluginEntry.version !== newVersion) delete pluginEntry.gitCommitSha;
         pluginEntry.version = newVersion;
         pluginEntry.installPath = deriveUpdatedPluginInstallPath(existingInstallPath, fallbackInstallPath, newVersion);
         updated = true;

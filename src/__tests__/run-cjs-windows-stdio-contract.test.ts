@@ -197,13 +197,11 @@ describe('run.cjs Windows/protocol stdio contract (#3920)', () => {
       .sort();
     expect(commands).toEqual([
       'instructions-loaded-journal.mjs',
-      // Registered on PostToolUse and on PostToolUseFailure, so a failed Bash run is seen too.
-      'memory-utility-posttool.mjs',
-      'memory-utility-posttool.mjs',
       'observation-capture.mjs',
       'pending-ask.mjs',
       'post-tool-rules-injector.mjs',
       'post-tool-use-failure.mjs',
+      'project-memory-posttool.mjs',
       'subagent-tracker.mjs',
       'text-toolcall-guard.mjs',
     ]);

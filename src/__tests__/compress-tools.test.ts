@@ -13,7 +13,7 @@ import { savingsLogPath } from '../../scripts/lib/compress-savings-log.mjs';
 import { originalPath } from '../../scripts/lib/tool-output-compress.mjs';
 import { secretsDir, setSecret } from '../../scripts/lib/secret-store.mjs';
 import { buildAllTools, getEnabledTools, type ToolDef } from '../mcp/tool-registry.js';
-import { createCompressTools } from '../tools/compress-tools.js';
+import { ctxCompressTool, ctxStatsTool } from '../tools/compress-tools.js';
 import { getOmcRoot } from '../lib/worktree-paths.js';
 
 const sandbox = vi.hoisted(() => ({ root: '' }));
@@ -85,7 +85,6 @@ const withEnv = async <T>(env: Record<string, string>, fn: () => Promise<T>): Pr
   }
 };
 
-const [ctxCompressTool, ctxStatsTool] = createCompressTools();
 const compress = (args: Record<string, unknown>): Promise<Reply> => ctxCompressTool.handler(args) as Promise<Reply>;
 const stats = (args: Record<string, unknown> = {}): Promise<Reply> => ctxStatsTool.handler(args) as Promise<Reply>;
 const fetchOutput = (args: Record<string, unknown>): Promise<Reply> => {

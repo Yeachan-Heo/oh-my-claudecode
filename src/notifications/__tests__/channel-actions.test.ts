@@ -52,7 +52,7 @@ vi.mock("https", async () => {
   };
 });
 
-import { rememberEmittedChat, runChannelAction, type ChannelActionRequest } from "../channel-actions.js";
+import { runChannelAction, type ChannelActionRequest } from "../channel-actions.js";
 import { registerPlatform } from "../platforms/registry.js";
 import { messageChannelTool } from "../../mcp/channel-message-tool.js";
 
@@ -168,19 +168,11 @@ describe("runChannelAction: send, react and the target check", () => {
     expect(calls).toHaveLength(0);
   });
 
-  it("refuses a chat_id that the session did not emit, without a network call", async () => {
+  it("refuses chat_id, which has no reply path in this build, without a network call", async () => {
     await expect(
       act({ action: "send", channel: "email", chat_id: "nieznany", message: "x" }),
-    ).rejects.toThrow(/not emitted/);
+    ).rejects.toThrow(/no reply path/);
     expect(calls).toHaveLength(0);
-  });
-
-  it("refuses a reply to an emitted chat when the channel has no reply path in this build", async () => {
-    rememberEmittedChat("email", "42");
-
-    await expect(act({ action: "send", channel: "email", chat_id: "42", message: "x" })).rejects.toThrow(
-      /no reply path/,
-    );
   });
 
   it("refuses a Discord messageId that is not digits, without a network call", async () => {

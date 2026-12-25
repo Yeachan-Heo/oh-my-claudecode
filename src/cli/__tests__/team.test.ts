@@ -2,8 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { execFileSync } from 'child_process';
-import { homedir, tmpdir } from 'os';
-import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { tmpdir } from 'os';
 
 const projectDirs: string[] = [];
 const INSTANCE_ID = '11111111-1111-4111-8111-111111111111';
@@ -12,35 +11,12 @@ const INSTANCE_ID = '11111111-1111-4111-8111-111111111111';
 // isProcessIdentityDead rejects foreign-platform tokens (e.g. linux:* on win32).
 const DEAD_OWNER_START_IDENTITY = process.platform === 'darwin' ? 'darwin:99999:0' : `${process.platform}:99999`;
 
-const mocks = vi.hoisted(() => ({ shutdownTeamV2: vi.fn(), startTeamV2: vi.fn(), monitorTeamV2: vi.fn() }));
+const mocks = vi.hoisted(() => ({ shutdownTeamV2: vi.fn() }));
 
 vi.mock('../../team/runtime-v2.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../team/runtime-v2.js')>()),
   shutdownTeamV2: mocks.shutdownTeamV2,
-  startTeamV2: mocks.startTeamV2,
-  monitorTeamV2: mocks.monitorTeamV2,
 }));
-
-// The start resolves the agent binary; the test machine may not have Claude Code installed.
-vi.mock('../../team/cli-detection.js', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../../team/cli-detection.js')>()),
-  resolvePreflightBinaryPath: () => ({ path: '/usr/bin/claude' }),
-}));
-
-/** A project under the home directory: tmpdir is not a place for OMC state in these tests. */
-function makeHomeProject(prefix: string): string {
-  const cwd = realpathSync(mkdtempSync(join(homedir(), prefix)));
-  execFileSync('git', ['init'], { cwd, stdio: 'pipe' });
-  projectDirs.push(cwd);
-  return cwd;
-}
-
-/** The spend reserved by the teams of a state root, in tokens. */
-async function reservedTokensAt(stateRoot: string): Promise<number> {
-  const { spendCeilingStatusOf } = await import('../../features/usage-ledger/index.js');
-  const status = await spendCeilingStatusOf(stateRoot);
-  return status && 'reserved' in status ? status.reserved ?? 0 : 0;
-}
 
 function makeProject(prefix: string): string {
   const cwd = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
@@ -71,78 +47,8 @@ describe('team cli', () => {
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
     mocks.shutdownTeamV2.mockReset();
-    mocks.startTeamV2.mockReset();
-    mocks.monitorTeamV2.mockReset();
     process.exitCode = 0;
     for (const projectDir of projectDirs.splice(0)) rmSync(projectDir, { recursive: true, force: true });
-  });
-
-  it('reserves a start from a subdirectory at the repo root and releases it from the repo root', async () => {
-    const { teamCommand } = await import('../commands/team.js');
-    vi.spyOn(console, 'log').mockImplementation(() => undefined);
-    vi.spyOn(console, 'error').mockImplementation(() => undefined);
-    const root = makeHomeProject('omc-team-spend-subdir-');
-    const subdir = join(root, 'packages', 'app');
-    mkdirSync(subdir, { recursive: true });
-    vi.stubEnv('OMC_STATE_DIR', '');
-    vi.stubEnv('OMC_RUNTIME_V2', '1');
-    vi.stubEnv('OMC_SPEND_CEILING_TOKENS', '1000000');
-    vi.stubEnv('OMC_SPEND_LAUNCH_BOUND_TOKENS', '1000');
-    mocks.startTeamV2.mockImplementation(async (options: { teamName: string }) => ({
-      teamName: options.teamName,
-      sessionName: `${options.teamName}:0`,
-      instanceId: INSTANCE_ID,
-      config: { worker_count: 1 },
-      startupFailures: [],
-    }));
-    previousCwd = process.cwd();
-
-    process.chdir(subdir);
-    await teamCommand(['1:claude', 'add a logging line']);
-    const teamName = (mocks.startTeamV2.mock.calls[0]?.[0] as { teamName: string } | undefined)?.teamName ?? '';
-    expect(teamName).not.toBe('');
-    expect(await reservedTokensAt(getOmcRoot(root))).toBeGreaterThan(0);
-
-    // Every directory of a repository has one team state root, so a shutdown from the repo root reaches the team.
-    process.chdir(root);
-    await teamCommand(['shutdown', teamName]);
-    expect(await reservedTokensAt(getOmcRoot(root))).toBe(0);
-  });
-
-  it('keeps apart the reservations of two teams of one name started in two repositories', async () => {
-    const { teamCommand } = await import('../commands/team.js');
-    vi.spyOn(console, 'log').mockImplementation(() => undefined);
-    vi.spyOn(console, 'error').mockImplementation(() => undefined);
-    const appRepo = makeHomeProject('omc-team-spend-same-name-app-');
-    const libRepo = makeHomeProject('omc-team-spend-same-name-lib-');
-    vi.stubEnv('OMC_STATE_DIR', '');
-    vi.stubEnv('OMC_RUNTIME_V2', '1');
-    vi.stubEnv('OMC_SPEND_CEILING_TOKENS', '1000000');
-    vi.stubEnv('OMC_SPEND_LAUNCH_BOUND_TOKENS', '1000');
-    mocks.startTeamV2.mockImplementation(async (options: { teamName: string }) => ({
-      teamName: options.teamName,
-      sessionName: `${options.teamName}:0`,
-      instanceId: INSTANCE_ID,
-      config: { worker_count: 1 },
-      startupFailures: [],
-    }));
-    previousCwd = process.cwd();
-
-    process.chdir(appRepo);
-    await teamCommand(['1:claude', 'add a logging line']);
-    const oneTeam = await reservedTokensAt(getOmcRoot(appRepo));
-    process.chdir(libRepo);
-    await teamCommand(['1:claude', 'add a logging line']);
-    const teamNames = mocks.startTeamV2.mock.calls.map((call) => (call[0] as { teamName: string }).teamName);
-    expect(teamNames).toHaveLength(2);
-    expect(teamNames[1]).toBe(teamNames[0]);
-    expect(oneTeam).toBeGreaterThan(0);
-    expect(await reservedTokensAt(getOmcRoot(libRepo))).toBe(oneTeam);
-
-    process.chdir(appRepo);
-    await teamCommand(['shutdown', teamNames[0]]);
-    expect(await reservedTokensAt(getOmcRoot(appRepo))).toBe(0);
-    expect(await reservedTokensAt(getOmcRoot(libRepo))).toBe(oneTeam);
   });
 
   it('team shutdown handles nonexistent team gracefully and exits 0', async () => {

@@ -11,7 +11,7 @@ const TITLE_CHARS = 120;
 
 // The index is model text distilled from tool output and lands in a context frame. Whitespace is folded so a row stays one line,
 // and the angle brackets are escaped so no text can close the frame. Escaping happens only here, once, for every caller.
-export function neutral(text, limit = Infinity) {
+function neutral(text, limit = Infinity) {
   const folded = String(text).replace(/\s+/g, ' ').trim().slice(0, limit);
   return folded.replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }

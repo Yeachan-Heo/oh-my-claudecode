@@ -120,7 +120,7 @@ function inIpv6Range(groups: number[], base: number[], prefix: number): boolean 
 }
 
 /** True for an address outside the public internet, or for a value that is not an IP address at all. */
-export function isNonPublicAddress(address: string): boolean {
+function isNonPublicAddress(address: string): boolean {
   const family = isIP(address);
   if (family === 4) {
     const value = ipv4ToNumber(address);
@@ -234,7 +234,7 @@ export interface AnthropicBaseUrlOptions {
  * True when the URL is exactly http://127.0.0.1:<port> or http://localhost:<port> with the
  * given port, no credentials and no cloud metadata path. Nothing else qualifies.
  */
-export function isAllowedLoopbackProxyUrl(urlString: string, port: number | undefined): boolean {
+function isAllowedLoopbackProxyUrl(urlString: string, port: number | undefined): boolean {
   if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) {
     return false;
   }

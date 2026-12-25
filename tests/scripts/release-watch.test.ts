@@ -150,7 +150,6 @@ function writeState(overrides: Record<string, unknown>): void {
     version: '1.2.3',
     package: null,
     window_hours: 24,
-    probes: [],
     started_at: hoursAgo(0),
     commit: SHA,
     next_check_at: null,
@@ -252,7 +251,6 @@ describe('start', () => {
       version: '1.2.3',
       package: null,
       window_hours: 24,
-      probes: [],
       missed_checks: 0,
       done: false,
       commit: SHA,
@@ -302,7 +300,7 @@ describe('start', () => {
 
   it('rejects malformed --probe-json with exit 2, no stdout, no gh calls, and no state or lock', () => {
     fakeGh({});
-    const r = runScript(['start', '--repo', 'o/r', '--tag', TAG, '--probe-json', '[not-json']);
+    const r = runScript(['sweep', '--probe-json', '[not-json', TAG]);
     expect(r.status).toBe(2);
     expect(r.stderr).toContain('--probe-json must be a JSON array of strings');
     expect(r.stdout).toBe('');
@@ -594,9 +592,9 @@ describe.skipIf(!POSIX)('sweep', () => {
     fakeNpm({ version, tags });
     const marker = join(work, 'npm-payload-probe.txt');
     const probe = [process.execPath, '-e', `require('node:fs').writeFileSync(${JSON.stringify(marker)}, '1')`];
-    writeState({ package: 'example-pkg', started_at: hoursAgo(25), last_delay_seconds: 7200, probes: [probe] });
+    writeState({ package: 'example-pkg', started_at: hoursAgo(25), last_delay_seconds: 7200 });
 
-    const r = runScript(['sweep', TAG]);
+    const r = runScript(['sweep', '--probe-json', JSON.stringify(probe), TAG]);
     expect(r.status, r.stderr).toBe(0);
     const out = JSON.parse(r.stdout) as SweepOutput;
     expect(surfaceOf(out, 'npm')).toMatchObject({ status: 'unavailable' });
@@ -618,9 +616,9 @@ describe.skipIf(!POSIX)('sweep', () => {
     fakeNpm({ version, tags: JSON.stringify({ latest: '1.2.3' }) });
     const marker = join(work, 'npm-version-probe.txt');
     const probe = [process.execPath, '-e', `require('node:fs').writeFileSync(${JSON.stringify(marker)}, '1')`];
-    writeState({ package: 'example-pkg', started_at: hoursAgo(25), last_delay_seconds: 7200, probes: [probe] });
+    writeState({ package: 'example-pkg', started_at: hoursAgo(25), last_delay_seconds: 7200 });
 
-    const r = runScript(['sweep', TAG]);
+    const r = runScript(['sweep', '--probe-json', JSON.stringify(probe), TAG]);
     expect(r.status, r.stderr).toBe(0);
     const out = JSON.parse(r.stdout) as SweepOutput;
     expect(surfaceOf(out, 'npm')).toMatchObject({ status: 'pending' });
@@ -646,9 +644,9 @@ describe.skipIf(!POSIX)('sweep', () => {
 
   it('a custom probe that exits with code 3 is a failure with its exit code as evidence', () => {
     fakeGh({ runs: GREEN_RUNS });
-    writeState({ probes: [[process.execPath, '-e', 'process.exit(3)']] });
+    writeState({});
 
-    const r = runScript(['sweep', TAG]);
+    const r = runScript(['sweep', '--probe-json', JSON.stringify([process.execPath, '-e', 'process.exit(3)']), TAG]);
     expect(r.status).toBe(1);
     const out = JSON.parse(r.stdout) as SweepOutput;
     expect(surfaceOf(out, 'probe-1')).toMatchObject({ status: 'fail', evidence: 'exit:3' });
@@ -656,9 +654,9 @@ describe.skipIf(!POSIX)('sweep', () => {
 
   it('a successful custom probe settles and lets a finished window be done', () => {
     fakeGh({ runs: GREEN_RUNS });
-    writeState({ started_at: hoursAgo(25), last_delay_seconds: 7200, probes: [[process.execPath, '-e', 'process.exit(0)']] });
+    writeState({ started_at: hoursAgo(25), last_delay_seconds: 7200 });
 
-    const r = runScript(['sweep', TAG]);
+    const r = runScript(['sweep', '--probe-json', JSON.stringify([process.execPath, '-e', 'process.exit(0)']), TAG]);
     expect(r.status, r.stderr).toBe(0);
     const out = JSON.parse(r.stdout) as SweepOutput;
     expect(surfaceOf(out, 'probe-1')).toMatchObject({ status: 'ok', evidence: 'exit:0' });
@@ -666,11 +664,20 @@ describe.skipIf(!POSIX)('sweep', () => {
     expect(out.done).toBe(true);
   });
 
+  it('sweeps a watch whose tag is not a semver version when no package is given', () => {
+    fakeGh({ runs: GREEN_RUNS });
+    writeState({ tag: 'release-1', version: null });
+
+    const r = runScript(['sweep', 'release-1']);
+    expect(r.stderr).toBe('');
+    expect(JSON.parse(r.stdout)).toMatchObject({ tag: 'release-1' });
+  });
+
   it('a missing custom probe executable is unavailable and reports a coverage gap', () => {
     fakeGh({ runs: GREEN_RUNS });
-    writeState({ started_at: hoursAgo(25), last_delay_seconds: 7200, probes: [[join(work, 'missing-probe')]] });
+    writeState({ started_at: hoursAgo(25), last_delay_seconds: 7200 });
 
-    const r = runScript(['sweep', TAG]);
+    const r = runScript(['sweep', '--probe-json', JSON.stringify([join(work, 'missing-probe')]), TAG]);
     expect(r.status, r.stderr).toBe(0);
     const out = JSON.parse(r.stdout) as SweepOutput;
     expect(surfaceOf(out, 'probe-1').status).toBe('unavailable');
@@ -682,9 +689,9 @@ describe.skipIf(!POSIX)('sweep', () => {
   it('a timed-out custom probe is unavailable and reports a coverage gap', () => {
     fakeGh({ runs: GREEN_RUNS });
     const preload = writeTimeoutClampPreload();
-    writeState({ started_at: hoursAgo(25), last_delay_seconds: 7200, probes: [[process.execPath, '-e', 'setTimeout(() => {}, 5000)']] });
+    writeState({ started_at: hoursAgo(25), last_delay_seconds: 7200 });
 
-    const r = runScript(['sweep', TAG], { NODE_OPTIONS: `--require=${preload}` });
+    const r = runScript(['sweep', '--probe-json', JSON.stringify([process.execPath, '-e', 'setTimeout(() => {}, 5000)']), TAG], { NODE_OPTIONS: `--require=${preload}` });
     expect(r.status, r.stderr).toBe(0);
     const out = JSON.parse(r.stdout) as SweepOutput;
     expect(surfaceOf(out, 'probe-1')).toMatchObject({ status: 'unavailable', evidence: 'timed out or output limit reached' });
@@ -698,11 +705,10 @@ describe.skipIf(!POSIX)('sweep', () => {
     writeState({
       started_at: hoursAgo(25),
       last_delay_seconds: 7200,
-      probes: [[process.execPath, '-e', "process.on('SIGTERM', () => {}); setTimeout(() => {}, 5000)"]],
     });
 
     const startedAt = Date.now();
-    const r = runScript(['sweep', TAG], { NODE_OPTIONS: `--require=${preload}` });
+    const r = runScript(['sweep', '--probe-json', JSON.stringify([process.execPath, '-e', "process.on('SIGTERM', () => {}); setTimeout(() => {}, 5000)"]), TAG], { NODE_OPTIONS: `--require=${preload}` });
     expect(r.status, r.stderr).toBe(0);
     expect(Date.now() - startedAt).toBeLessThan(3000);
     const out = JSON.parse(r.stdout) as SweepOutput;
@@ -717,13 +723,9 @@ describe.skipIf(!POSIX)('sweep', () => {
     writeState({
       started_at: hoursAgo(25),
       last_delay_seconds: 7200,
-      probes: [
-        [process.execPath, '-e', "process.kill(process.pid, 'SIGTERM')"],
-        [process.execPath, '-e', `require('node:fs').writeFileSync(${JSON.stringify(marker)}, '1')`],
-      ],
     });
 
-    const r = runScript(['sweep', TAG]);
+    const r = runScript(['sweep', '--probe-json', JSON.stringify([process.execPath, '-e', "process.kill(process.pid, 'SIGTERM')"]), '--probe-json', JSON.stringify([process.execPath, '-e', `require('node:fs').writeFileSync(${JSON.stringify(marker)}, '1')`]), TAG]);
     expect(r.status).toBe(1);
     const out = JSON.parse(r.stdout) as SweepOutput;
     expect(surfaceOf(out, 'probe-1')).toMatchObject({ status: 'fail', evidence: 'signal:SIGTERM' });
@@ -740,7 +742,6 @@ describe.skipIf(!POSIX)('sweep', () => {
     writeState({
       started_at: hoursAgo(25),
       last_delay_seconds: 7200,
-      probes: [[process.execPath, '-e', `require('node:fs').writeFileSync(${JSON.stringify(marker)}, '1')`]],
     });
     const stateBefore = readFileSync(statePathOf(TAG), 'utf8');
     const lockDir = `${statePathOf(TAG)}.lock`;
@@ -755,7 +756,7 @@ describe.skipIf(!POSIX)('sweep', () => {
     const guardBody = JSON.stringify({ pid: process.pid, timestamp: Date.now() });
     writeFileSync(guardPath, guardBody);
 
-    const r = runScript(['sweep', TAG]);
+    const r = runScript(['sweep', '--probe-json', JSON.stringify([process.execPath, '-e', `require('node:fs').writeFileSync(${JSON.stringify(marker)}, '1')`]), TAG]);
     expect(r.status).toBe(1);
     expect(r.stderr).toContain('timed out waiting for release-watch reclaim lock');
     expect(r.stdout).toBe('');
@@ -785,7 +786,6 @@ describe.skipIf(!POSIX)('sweep', () => {
     writeState({
       started_at: hoursAgo(25),
       last_delay_seconds: 7200,
-      probes: [[process.execPath, '-e', `require('node:fs').writeFileSync(${JSON.stringify(marker)}, '1')`]],
     });
     const stateBefore = readFileSync(statePathOf(TAG), 'utf8');
     const lockDir = `${statePathOf(TAG)}.lock`;
@@ -798,7 +798,7 @@ describe.skipIf(!POSIX)('sweep', () => {
     const lockBefore = readFileSync(ownerPath, 'utf8');
     const preload = writeClockPreload();
 
-    const r = runScript(['sweep', TAG], { NODE_OPTIONS: `--require=${preload}` });
+    const r = runScript(['sweep', '--probe-json', JSON.stringify([process.execPath, '-e', `require('node:fs').writeFileSync(${JSON.stringify(marker)}, '1')`]), TAG], { NODE_OPTIONS: `--require=${preload}` });
     expect(r.status).toBe(1);
     expect(r.stderr).toContain('timed out waiting for release-watch lock');
     expect(r.stdout).toBe('');
@@ -886,9 +886,9 @@ describe.skipIf(!POSIX)('sweep', () => {
     fakeGh({ runs: GREEN_RUNS });
     const probeStarted = join(work, 'probe-started.txt');
     const probeScript = `require('node:fs').writeFileSync(${JSON.stringify(probeStarted)}, '1'); setTimeout(() => {}, 1000)`;
-    writeState({ started_at: hoursAgo(25), last_delay_seconds: 7200, probes: [[process.execPath, '-e', probeScript]] });
+    writeState({ started_at: hoursAgo(25), last_delay_seconds: 7200 });
 
-    const sweepProcess = spawn(process.execPath, [SCRIPT, 'sweep', TAG], {
+    const sweepProcess = spawn(process.execPath, [SCRIPT, 'sweep', '--probe-json', JSON.stringify([process.execPath, '-e', probeScript]), TAG], {
       cwd: work,
       env: { PATH: bin, OMC_STATE_DIR: join(work, 'omc-state') },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -917,9 +917,9 @@ describe.skipIf(!POSIX)('sweep', () => {
     fakeGh({ runs: GREEN_RUNS });
     const probeDone = join(work, 'probe-done.txt');
     const probeScript = `setTimeout(() => { require('node:fs').writeFileSync(${JSON.stringify(probeDone)}, String(Date.now())); }, 1000)`;
-    writeState({ started_at: hoursAgo(1), probes: [[process.execPath, '-e', probeScript]] });
+    writeState({ started_at: hoursAgo(1) });
 
-    const r = runScript(['sweep', TAG]);
+    const r = runScript(['sweep', '--probe-json', JSON.stringify([process.execPath, '-e', probeScript]), TAG]);
     expect(r.status, r.stderr).toBe(0);
     const out = JSON.parse(r.stdout) as SweepOutput;
     const probeDoneMs = Number(readFileSync(probeDone, 'utf8'));
@@ -1081,10 +1081,10 @@ describe.skipIf(!POSIX)('sweep', () => {
     fakeGh({ runs: GREEN_RUNS });
     const marker = join(work, 'probe-ran.txt');
     const probe = [process.execPath, '-e', `require('node:fs').writeFileSync(${JSON.stringify(marker)}, '1')`];
-    writeState({ schema_version: 999, probes: [probe], started_at: hoursAgo(25) });
+    writeState({ schema_version: 999, started_at: hoursAgo(25) });
     const before = readFileSync(statePathOf(TAG), 'utf8');
 
-    const r = runScript(['sweep', TAG]);
+    const r = runScript(['sweep', '--probe-json', JSON.stringify(probe), TAG]);
     expect(r.status).toBe(1);
     expect(r.stderr).toContain('unknown schema version');
     expect(existsSync(marker)).toBe(false);
@@ -1117,9 +1117,9 @@ describe.skipIf(!POSIX)('sweep', () => {
     fakeGh({ runs: GREEN_RUNS, issuesPages });
     const marker = join(work, 'issue-page-probe.txt');
     const probe = [process.execPath, '-e', `require('node:fs').writeFileSync(${JSON.stringify(marker)}, '1')`];
-    writeState({ started_at: hoursAgo(25), last_delay_seconds: 7200, probes: [probe] });
+    writeState({ started_at: hoursAgo(25), last_delay_seconds: 7200 });
 
-    const r = runScript(['sweep', TAG]);
+    const r = runScript(['sweep', '--probe-json', JSON.stringify(probe), TAG]);
     expect(r.status, r.stderr).toBe(0);
     const out = JSON.parse(r.stdout) as SweepOutput;
     expect(surfaceOf(out, 'new-issues')).toMatchObject({ status: 'unavailable' });
@@ -1199,6 +1199,12 @@ describe('release-watch SKILL.md', () => {
     const calls = bashBlocks.filter((block) => block.includes('node "$H/scripts/release-watch.mjs"'));
     expect(calls.length).toBeGreaterThanOrEqual(3);
     for (const block of calls) expect(block).toContain('for H in');
+  });
+
+  // The probes are passed to every sweep, including the one a /loop block runs, and never stored in the state.
+  it('documents the sweep block with --probe-json, and no probe on start', () => {
+    expect(skill).toContain('release-watch.mjs" sweep --probe-json');
+    expect(skill).not.toMatch(/start --repo[^|\n]*--probe-json/);
   });
 
   // A probe runs in a fresh temporary directory, so a relative script path never resolves there.

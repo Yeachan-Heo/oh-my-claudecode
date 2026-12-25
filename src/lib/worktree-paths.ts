@@ -644,7 +644,7 @@ function canonicalizeWithMissingTail(path: string): string {
   }
 }
 
-function sameCanonicalPath(left: string, right: string): boolean {
+export function sameCanonicalPath(left: string, right: string): boolean {
   const a = expandPathForCompare(left);
   const b = expandPathForCompare(right);
   if (!a || !b) {
@@ -2237,27 +2237,6 @@ export function validateWorkingDirectory(workingDirectory?: string): string {
     return trustedRoot;
   }
   return resolvedReal;
-}
-
-/**
- * The project of a tool: the directory its session is bound to (its git root, or the directory itself outside git), or the host's
- * trusted project when no directory is given. A session in another repository reads and writes that repository.
- */
-export function toolProjectRoot(workingDirectory?: string): string {
-  return workingDirectory === undefined ? validateWorkingDirectory() : sessionProjectRoot(workingDirectory);
-}
-
-/**
- * The literal git toplevel of a session directory (a submodule stays its own project, never its superproject), or the
- * directory itself outside git or when the git probe fails. A directory that does not exist is refused: the process root
- * is never used in its place.
- */
-function sessionProjectRoot(workingDirectory: string): string {
-  const resolved = resolve(workingDirectory);
-  if (!statSync(resolved, { throwIfNoEntry: false })?.isDirectory()) {
-    throw new Error(`workingDirectory '${workingDirectory}' does not exist or is not accessible.`);
-  }
-  return getGitTopLevel(resolved) ?? resolved;
 }
 
 /**

@@ -8,8 +8,9 @@
  */
 
 import { z } from "zod";
-import { closeSync, fstatSync, openSync, readFileSync, readdirSync, statSync } from "fs";
-import { join, extname, resolve, normalize, relative, isAbsolute } from "path";
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, readdirSync, statSync } from "fs";
+import { execFileSync } from "child_process";
+import { join, extname, resolve, normalize, relative, isAbsolute, dirname, sep } from "path";
 import { createRequire } from "module";
 import { probeGitTopLevel } from "../lib/worktree-paths.js";
 import {
@@ -335,6 +336,91 @@ export function getFilesForLanguages(
   return files;
 }
 
+/** Upper bound for the output of `git check-ignore`: one line per ignored file, and the walk bounds the file count. */
+const CHECK_IGNORE_MAX_BUFFER = 256 * 1024 * 1024;
+
+/**
+ * The nearest directory at or above `dir` with a .git entry (a repository, submodule or worktree), or null outside git.
+ */
+function checkoutOf(dir: string, cache: Map<string, string | null>): string | null {
+  const known = cache.get(dir);
+  if (known !== undefined) return known;
+  const parent = dirname(dir);
+  const found = existsSync(join(dir, ".git"))
+    ? dir
+    : parent === dir
+      ? null
+      : checkoutOf(parent, cache);
+  cache.set(dir, found);
+  return found;
+}
+
+/**
+ * Files a repo-wide rewrite leaves alone, each with its reason. Git cannot restore changes made in a nested checkout
+ * (a submodule or another worktree below the searched directory), so those are excluded when the searched directory is
+ * inside git. A searched directory outside git is a workspace: the repositories below it are rewritten. A file named as
+ * the path is never excluded.
+ */
+function rewriteExcludedFiles(searchRoot: string, files: string[]): Map<string, string> {
+  const excluded = new Map<string, string>();
+  const root = resolve(searchRoot);
+  if (statSync(root).isFile()) return excluded;
+
+  const checkouts = new Map<string, string | null>();
+  const inNestedCheckout = (dir: string): boolean =>
+    dir !== root &&
+    dir.startsWith(root + sep) &&
+    (existsSync(join(dir, ".git")) || inNestedCheckout(dirname(dir)));
+  const rootInGit = checkoutOf(root, checkouts) !== null;
+
+  const candidates: string[] = [];
+  for (const file of files) {
+    if (rootInGit && inNestedCheckout(dirname(file))) {
+      excluded.set(file, "inside a nested checkout");
+    } else {
+      candidates.push(file);
+    }
+  }
+
+  // Each file is asked of the nearest checkout above it: its own repository's .gitignore decides.
+  const byCheckout = new Map<string, string[]>();
+  for (const file of candidates) {
+    const repo = checkoutOf(dirname(file), checkouts);
+    if (repo === null) continue;
+    const group = byCheckout.get(repo);
+    if (group) group.push(file);
+    else byCheckout.set(repo, [file]);
+  }
+
+  for (const [repo, group] of byCheckout) {
+    const relToFile = new Map(group.map((file): [string, string] => [relative(repo, file), file]));
+    let ignored = "";
+    try {
+      ignored = execFileSync("git", ["check-ignore", "-z", "--stdin"], {
+        cwd: repo,
+        input: [...relToFile.keys()].join("\0"),
+        encoding: "utf-8",
+        maxBuffer: CHECK_IGNORE_MAX_BUFFER,
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+    } catch (error) {
+      // Exit 1 means no path is ignored. Any other failure means git gave no answer: the error stops the
+      // rewrite before it writes a file.
+      const { status, stderr } = error as { status?: number | null; stderr?: string };
+      if (status !== 1) {
+        throw new Error(
+          `git check-ignore failed in ${repo} (exit ${status ?? "unknown"}): ${String(stderr ?? "").trim()}`,
+        );
+      }
+    }
+    for (const path of ignored.split("\0")) {
+      const file = relToFile.get(path);
+      if (file !== undefined) excluded.set(file, "ignored by git");
+    }
+  }
+  return excluded;
+}
+
 /**
  * Format the numbered source lines of a match, with context
  */
@@ -597,26 +683,44 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
       }[] = [];
       let totalReplacements = 0;
       const failed: { file: string; message: string }[] = [];
+      const unchanged: { file: string; message: string }[] = [];
       const fallbackFiles: string[] = [];
+      const excluded = rewriteExcludedFiles(validatedPath, files);
+      const searched = files.filter((file) => !excluded.has(file));
 
-      for (const filePath of files) {
+      for (const filePath of searched) {
         try {
           // Read through a descriptor: the identity and mtime taken here are what the
           // write checks the file against.
           const fd = openSync(filePath, "r");
-          let content: string;
+          let bytes: Buffer;
           let snapshot: UserFileSnapshot;
           try {
             const stats = fstatSync(fd, { bigint: true });
             snapshot = { dev: stats.dev, ino: stats.ino, mtimeMs: stats.mtimeMs };
-            content = readFileSync(fd, "utf-8");
+            bytes = readFileSync(fd);
           } finally {
             closeSync(fd);
+          }
+          // Text that is not UTF-8 (cp1250, latin-1) cannot be written back as UTF-8 without losing bytes. It is searched
+          // as decoded with replacement characters; a match is reported and the file is left unchanged.
+          // ignoreBOM keeps a byte order mark in the text, as readFileSync did.
+          let utf8 = true;
+          let content: string;
+          try {
+            content = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+          } catch {
+            utf8 = false;
+            content = new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes);
           }
           const root = sg.parse(lang, content).root();
           const matches = root.findAll(pattern);
 
           if (matches.length === 0) continue;
+          if (!utf8) {
+            unchanged.push({ file: filePath, message: "not valid UTF-8" });
+            continue;
+          }
 
           // Collect all edits for this file
           const edits: {
@@ -732,19 +836,24 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
         }
       }
 
-      if (changes.length === 0 && failed.length === 0) {
+      // Files left out of the search, each with its reason. They are not counted as searched.
+      const skippedNotes = [...excluded].map(([file, reason]) => `Skipped ${file}: ${reason}`);
+
+      if (changes.length === 0 && failed.length === 0 && unchanged.length === 0) {
         return {
           content: [
             {
               type: "text" as const,
-              text: `No matches found for pattern: ${pattern}\n\nSearched ${files.length} ${language} file(s) in ${path}`,
+              text:
+                `No matches found for pattern: ${pattern}\n\nSearched ${searched.length} ${language} file(s) in ${path}` +
+                (skippedNotes.length > 0 ? `\n${skippedNotes.join("\n")}` : ""),
             },
           ],
         };
       }
 
       const mode = dryRun ? "DRY RUN (no changes applied)" : "CHANGES APPLIED";
-      const header = `${mode}\n\nFound ${totalReplacements} replacement(s) in ${files.length} file(s)\nPattern: ${pattern}\nReplacement: ${replacement}\n\n`;
+      const header = `${mode}\n\nFound ${totalReplacements} replacement(s) in ${searched.length} file(s)\nPattern: ${pattern}\nReplacement: ${replacement}\n\n`;
 
       const shownChanges = changes.slice(0, 50);
       const changeList = isGroupedOutputEnabled()
@@ -767,6 +876,8 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
       const notices = [
         ...fallbackFiles.map((file) => `Written in place (rename refused): ${file}`),
         ...failed.map((f) => `Failed to write ${f.file}: ${f.message}`),
+        ...unchanged.map((f) => `Left unchanged ${f.file}: ${f.message}`),
+        ...skippedNotes,
       ].join("\n");
 
       return {

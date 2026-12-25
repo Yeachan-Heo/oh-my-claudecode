@@ -10,7 +10,6 @@ import {
   RewardError,
   type PublicTextSettings,
 } from '../../features/decision-write/reward.js';
-import { replanHintsBlock } from '../../features/replan-hints/config.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { quotaHorizonEnabled } from '../../../scripts/lib/quota-horizon.mjs';
 import { usageSummaryOf, type UsageSummary, type UsageTotals } from '../../features/usage-ledger/index.js';
@@ -473,7 +472,7 @@ export async function ultragoalCommand(args: string[]): Promise<void> {
         else console.log(result.done ? 'ultragoal: all goals complete' : 'ultragoal: no pending goals (use --retry-failed to retry failed goals)');
         return;
       }
-      const instruction = buildClaudeGoalInstruction(result.goal, result.plan, cwd, replanHintsBlock(cwd, planId));
+      const instruction = buildClaudeGoalInstruction(result.goal, result.plan);
       if (json) printJson({ ok: true, resumed: result.resumed, goal: result.goal, instruction });
       else console.log(instruction);
       return;

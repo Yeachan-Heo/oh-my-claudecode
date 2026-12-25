@@ -18,8 +18,6 @@ const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const IMAGE_NAME = /^[A-Za-z0-9][A-Za-z0-9._/:@-]*$/;
 const NETWORK_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
 const NAME_PART = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
-/** A Windows drive prefix, which docker and podman read as part of a `-v` source path, not as a field separator. */
-const DRIVE_PREFIX = /^[A-Za-z]:(?=[\\/])/;
 
 /** Whether a string is a container image reference this backend accepts. */
 export function isContainerImageReference(image: string): boolean {
@@ -33,12 +31,11 @@ export function isContainerImageReference(image: string): boolean {
  * directories), so the startup trigger, the inbox and `omc team api` resolve the same paths inside it.
  */
 // The launch attempt id is the startup proof: claim and status must carry it from inside the container too.
-export const WORKER_ENV_NAMES = [
+const WORKER_ENV_NAMES = [
   'OMC_WORKER_LAUNCH_ATTEMPT_ID',
   'OMC_TEAM_WORKER',
   'OMC_TEAM_NAME',
   'OMC_TEAM_ROLE',
-  'OMC_TEAM_READ_GUARD',
   'OMC_TEAM_STATE_ROOT',
   'OMC_TEAM_LEADER_CWD',
   'OMC_TEAM_WORKTREE_PATH',
@@ -154,7 +151,7 @@ export interface ContainerRunOptions {
   /**
    * Set for a team worker only: the team state root, mounted read-write at the same path, so the trigger, the inbox
    * and `omc team api` reach it. The run then also keeps stdin open and hands the worker identity variables to the
-   * container. Left out for other runs, such as graph nodes and verify-pr rounds.
+   * container. Left out for other runs, such as graph nodes.
    */
   stateRoot?: string;
   /**
@@ -164,6 +161,11 @@ export interface ContainerRunOptions {
   markers?: readonly string[];
   /** Shared git directory: read-write at the same path, so workers can commit. */
   gitCommonDir?: string;
+  /**
+   * The worktree's `.git` file. The workspace is writable, so under `maskGit` this file is mounted read-only over itself:
+   * a worker that rewrote it would point the host's git, which runs in the worktree, at a git directory it controls.
+   */
+  gitPointer?: string;
   envNames: readonly string[];
   mounts: readonly string[];
   /** Replaces the read-write git directory with an empty read-only tmpfs. */
@@ -171,8 +173,6 @@ export interface ContainerRunOptions {
   network?: string;
   uid: number;
   gid: number;
-  /** Literal `NAME=value` variables set inside the container (not forwarded from the host). */
-  env?: Readonly<Record<string, string>>;
   /** Allocates a pseudo-terminal (`-t`). Interactive providers need one; prompt-mode providers do not. */
   tty: boolean;
   /** Replaces the image entrypoint with `--entrypoint`; providerArgv then holds its arguments. */
@@ -196,9 +196,7 @@ export function buildContainerRunArgv(options: ContainerRunOptions): string[] {
   const [provider] = options.providerArgv;
   if (options.entrypoint === undefined && !provider) throw new Error('Container provider argv is empty');
   const teamWorker = options.stateRoot !== undefined;
-  // Without a mountPoint the workspace is also the path inside the container, which cannot carry a drive letter.
-  assertMountPath(options.mountPoint === undefined ? options.workspace : options.workspace.replace(DRIVE_PREFIX, ''));
-  if (options.mountPoint !== undefined) assertMountPath(options.mountPoint);
+  assertMountPath(options.workspace);
   if (options.stateRoot !== undefined) assertMountPath(options.stateRoot);
   if (options.gitCommonDir) assertMountPath(options.gitCommonDir);
   const mountAt = options.mountPoint ?? options.workspace;
@@ -225,13 +223,16 @@ export function buildContainerRunArgv(options: ContainerRunOptions): string[] {
     if (options.maskGit) argv.push('--tmpfs', `${options.gitCommonDir}:ro,noexec,nosuid,size=1m`);
     else argv.push('-v', `${options.gitCommonDir}:${options.gitCommonDir}:rw`);
   }
+  if (options.maskGit && options.gitPointer) {
+    assertMountPath(options.gitPointer);
+    argv.push('-v', `${options.gitPointer}:${options.gitPointer}:ro`);
+  }
   for (const marker of options.markers ?? []) {
     assertMountPath(marker);
     argv.push('-v', `${marker}:${marker}:ro`);
   }
   for (const mount of options.mounts) argv.push('-v', `${mount}:${mount}:ro`);
   for (const name of new Set([...(teamWorker ? WORKER_ENV_NAMES : []), ...options.envNames])) argv.push('-e', name);
-  for (const [name, value] of Object.entries(options.env ?? {})) argv.push('-e', `${name}=${value}`);
   if (options.network) argv.push('--network', options.network);
   if (options.entrypoint !== undefined) argv.push('--entrypoint', options.entrypoint);
   argv.push(options.image, ...options.providerArgv);

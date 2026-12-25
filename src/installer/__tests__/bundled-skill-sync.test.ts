@@ -13,7 +13,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, relative } from 'node:path';
+import { join } from 'node:path';
 
 const SAVED_ENV_KEYS = ['CLAUDE_CONFIG_DIR', 'CLAUDE_PLUGIN_ROOT', 'OMC_PLUGIN_ROOT', 'OMC_DEV'] as const;
 const ORIG_ENV: Record<(typeof SAVED_ENV_KEYS)[number], string | undefined> = {
@@ -150,6 +150,37 @@ describe('install() bundled skill destination collisions', () => {
     expect(readFileSync(join(targetDir, '.omc-managed'), 'utf8')).toBe('omc-managed\n');
   });
 
+  it('backs up a user-owned skill directory before replacing it with the bundled copy', async () => {
+    const targetDir = skillTarget(COLLIDING_SKILL);
+    const userContent = 'user-owned skill, not the bundled copy\n';
+    mkdirSync(targetDir, { recursive: true });
+    writeFileSync(join(targetDir, 'SKILL.md'), userContent);
+
+    const { result, logs } = await installBundledSkills();
+
+    const backupRoot = join(configDir, '.omc-backups', 'skills');
+    const backups = readdirSync(backupRoot).filter(name => name.startsWith(`${COLLIDING_SKILL}-`));
+    expect(result.success).toBe(true);
+    expect(backups).toHaveLength(1);
+    expect(readFileSync(join(backupRoot, backups[0], 'SKILL.md'), 'utf8')).toBe(userContent);
+    expect(readdirSync(join(configDir, 'skills')).some(name => name.includes('.bak-'))).toBe(false);
+    expect(logs.some(line => line.includes(backups[0]))).toBe(true);
+    expect(readFileSync(join(targetDir, '.omc-managed'), 'utf8')).toBe('omc-managed\n');
+  });
+
+  it('adds only the marker when the skill directory already matches the bundled copy', async () => {
+    await installBundledSkills();
+    const targetDir = skillTarget(COLLIDING_SKILL);
+    rmSync(join(targetDir, '.omc-managed'));
+
+    const { result, logs } = await installBundledSkills();
+
+    expect(result.success).toBe(true);
+    expect(readdirSync(join(configDir, 'skills')).some(name => name.includes('.bak-'))).toBe(false);
+    expect(logs.some(line => line.includes('Backed up'))).toBe(false);
+    expect(readFileSync(join(targetDir, '.omc-managed'), 'utf8')).toBe('omc-managed\n');
+  });
+
   it('provisions the shared script helpers so copied standalone skill scripts run', async () => {
     const { result } = await installBundledSkills();
     expect(result.success).toBe(true);
@@ -204,39 +235,6 @@ describe('install() bundled skill destination collisions', () => {
     expect(readFileSync(join(libDir, 'state-root.mjs'), 'utf8')).toBe(
       readFileSync(join(getRuntimePackageRoot(), 'scripts', 'lib', 'state-root.mjs'), 'utf8'),
     );
-  });
-
-  it('provisions every module that the copied skill scripts import', async () => {
-    const { result } = await installBundledSkills();
-    expect(result.success).toBe(true);
-
-    const relativeImport = /(?:^\s*(?:(?:import|export)\b[^'"]*?\bfrom|import|\}\s*from)\s*|\bimport\(\s*)['"](\.{1,2}\/[^'"]+)['"]/gm;
-    const skillsDir = join(configDir, 'skills');
-    const pending = readdirSync(skillsDir, { recursive: true, encoding: 'utf8' })
-      .filter((file) => /\.(?:mjs|cjs|js)$/.test(file))
-      .map((file) => join(skillsDir, file));
-    const seen = new Set(pending);
-    const missing: string[] = [];
-    for (let file = pending.pop(); file !== undefined; file = pending.pop()) {
-      for (const [, specifier] of readFileSync(file, 'utf8').matchAll(relativeImport)) {
-        const target = join(dirname(file), specifier);
-        if (!existsSync(target)) {
-          missing.push(`${relative(configDir, file)} -> ${specifier}`);
-        } else if (!seen.has(target)) {
-          seen.add(target);
-          pending.push(target);
-        }
-      }
-    }
-    expect(missing).toEqual([]);
-
-    const draft = join(configDir, 'draft.md');
-    writeFileSync(draft, '## Summary\n');
-    const lint = spawnSync(process.execPath, [join(skillsDir, 'issue-create', 'scripts', 'diag.mjs'), '--lint-draft', draft], {
-      encoding: 'utf8',
-    });
-    expect(lint.stderr).toBe('');
-    expect(lint.stdout).toContain('missing: ');
   });
 
   it('records the installed package root beside the standalone script helpers', async () => {

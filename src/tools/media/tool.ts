@@ -25,8 +25,6 @@ import {
   type MediaRequestOptions,
 } from '../../../scripts/lib/media-jobs.mjs';
 import { providerChain, readMediaConfig, timeoutFor } from '../../../scripts/lib/media-providers.mjs';
-import { checkVideoParams } from '../../../scripts/lib/media-letta.mjs';
-import { isOffRecordEgress } from '../../../scripts/lib/off-record-gate.mjs';
 
 type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
 
@@ -55,7 +53,7 @@ export const mediaShape = {
   prompt: z.string().min(1).max(4000).optional().describe('What to generate (generate)'),
   job_id: z.string().optional().describe('The job_id that generate returned (status)'),
   model: z
-    .enum(['fal', 'command', 'gateway', 'letta'])
+    .enum(['fal', 'command', 'gateway'])
     .optional()
     .describe('Provider to try first (generate); without it the configured order is used'),
   idempotency_key: z
@@ -64,22 +62,6 @@ export const mediaShape = {
     .max(200)
     .optional()
     .describe('A stable key for one request (generate): a repeat with the same key returns the same job_id'),
-  duration: z
-    .number()
-    .int()
-    .positive()
-    .optional()
-    .describe('Video length in seconds (video_generate, letta provider): must be one of the model supported durations'),
-  resolution: z
-    .string()
-    .min(1)
-    .optional()
-    .describe('Video resolution (video_generate, letta provider): must be one of the model supported resolutions'),
-  aspect_ratio: z
-    .string()
-    .min(1)
-    .optional()
-    .describe('Video aspect ratio (video_generate, letta provider): must be one of the model supported aspect ratios'),
 };
 
 const mediaInput = z.object(mediaShape);
@@ -140,12 +122,9 @@ export type GenerationOutcome =
   | { job: MediaJob }
   | { error: { code: 'external_llm_disabled' | 'config_error' | 'no_provider'; message: string } };
 
-const externalRefusal = (kind: MediaKind) => `${kind}_generate is refused: disableExternalLLM is set in the security configuration.`;
-
 /**
  * Starts a generation: the same request returns its reusable job, otherwise a queued job is created and a detached worker
- * runs it. The policy, the settings and the provider chain are checked before any job exists. `only` cuts the chain down to
- * that provider.
+ * runs it. The policy, the settings and the provider chain are checked before any job exists.
  */
 export function startGeneration(
   omcRoot: string,
@@ -154,29 +133,29 @@ export function startGeneration(
   model: string | undefined,
   options: MediaRequestOptions = {},
   idempotencyKey?: string,
-  only?: 'letta',
 ): GenerationOutcome {
   if (isExternalLLMDisabled()) {
-    return { error: { code: 'external_llm_disabled', message: externalRefusal(kind) } };
+    return {
+      error: {
+        code: 'external_llm_disabled',
+        message: `${kind}_generate is refused: disableExternalLLM is set in the security configuration.`,
+      },
+    };
   }
   if (!prompt) return { error: { code: 'config_error', message: 'generate needs a prompt.' } };
 
   let config;
-  let candidates;
   try {
     config = readMediaConfig();
-    candidates = providerChain(kind, config, process.env, model);
   } catch (error) {
     return { error: { code: 'config_error', message: error instanceof Error ? error.message : String(error) } };
   }
-  if (only !== undefined) candidates = candidates.filter((name: string) => name === only);
+  const candidates = providerChain(kind, config, process.env, model);
   if (candidates.length === 0) {
-    // Letta serves video only.
-    const letta = kind === 'video' ? ', or OMC_VIDEO_PROVIDER=letta with LETTA_BASE_URL and LETTA_API_KEY' : '';
     return {
       error: {
         code: 'no_provider',
-        message: `No provider for ${kind}: set media.models.${kind}.fal with FAL_KEY, media.models.${kind}.gateway with media.gatewayBaseUrl, or media.models.${kind}.command${letta}.`,
+        message: `No provider for ${kind}: set media.models.${kind}.fal with FAL_KEY, media.models.${kind}.gateway with media.gatewayBaseUrl, or media.models.${kind}.command.`,
       },
     };
   }
@@ -201,18 +180,12 @@ export function startGeneration(
 }
 
 async function handleCall(kind: MediaKind, args: unknown): Promise<ToolResult> {
-  // The same off-record marker as the PreToolUse refusal (docs/JEV.md). The session id is the one this server read at its start.
-  if (isOffRecordEgress({ sessionId: process.env.CLAUDE_CODE_SESSION_ID })) {
-    return fail(`${kind}_generate is refused: this session is off-record.`);
-  }
   const input = mediaInput.safeParse(args);
   if (!input.success) {
     const details = input.error.issues.map((issue) => `${issue.path.join('.') || 'input'}: ${issue.message}`).join('; ');
     return fail(`Invalid arguments: ${details}`);
   }
   const { action, prompt, job_id: jobId, model, idempotency_key: idempotencyKey } = input.data;
-  const { duration, resolution, aspect_ratio: aspectRatio } = input.data;
-  const hasVideoParams = duration !== undefined || resolution !== undefined || aspectRatio !== undefined;
   const omcRoot = getOmcRoot(validateWorkingDirectory());
 
   if (action === 'list') {
@@ -229,25 +202,7 @@ async function handleCall(kind: MediaKind, args: unknown): Promise<ToolResult> {
     return ok(view(current ?? job));
   }
 
-  // The video parameters of the tool are sent for letta only: with them the chain is letta alone, and a chain without letta
-  // is refused. The values are checked against the model's list before a job exists, so a wrong value costs nothing.
-  const options: MediaRequestOptions = { duration, resolution, aspectRatio };
-  if (hasVideoParams) {
-    // Before the model list is read: that request already reaches the external provider.
-    if (isExternalLLMDisabled()) return fail(externalRefusal(kind));
-    if (!prompt) return fail('generate needs a prompt.');
-    if (kind === 'music') return fail('duration, resolution and aspect_ratio apply to video_generate only.');
-    try {
-      const config = readMediaConfig();
-      if (!providerChain(kind, config, process.env, model).includes('letta')) {
-        return fail('duration, resolution and aspect_ratio need the letta provider: set OMC_VIDEO_PROVIDER=letta with LETTA_BASE_URL and LETTA_API_KEY.');
-      }
-      await checkVideoParams(config, process.env, options);
-    } catch (error) {
-      return fail(error instanceof Error ? error.message : String(error));
-    }
-  }
-  const started = startGeneration(omcRoot, kind, prompt, model, options, idempotencyKey, hasVideoParams ? 'letta' : undefined);
+  const started = startGeneration(omcRoot, kind, prompt, model, {}, idempotencyKey);
   if ('error' in started) return fail(started.error.message);
   return ok({ job_id: started.job.id, status: started.job.status });
 }
@@ -277,13 +232,14 @@ export const musicGenerateTool = mediaTool(
  * A config file that does not parse keeps the tools, so their calls report the error.
  */
 export function mediaToolsFor(env: Record<string, string | undefined>): ToolDef[] {
+  let config;
   try {
-    const config = readMediaConfig();
-    return [
-      ...(providerChain('video', config, env, undefined).length > 0 ? [videoGenerateTool] : []),
-      ...(providerChain('music', config, env, undefined).length > 0 ? [musicGenerateTool] : []),
-    ];
+    config = readMediaConfig();
   } catch {
     return [videoGenerateTool, musicGenerateTool];
   }
+  return [
+    ...(providerChain('video', config, env, undefined).length > 0 ? [videoGenerateTool] : []),
+    ...(providerChain('music', config, env, undefined).length > 0 ? [musicGenerateTool] : []),
+  ];
 }

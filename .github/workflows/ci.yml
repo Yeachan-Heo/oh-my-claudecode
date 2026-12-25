@@ -183,6 +183,7 @@ jobs:
           src/hooks/rules-injector/finder-github-instructions.test.ts
           src/__tests__/windows-prompt-hook-runner.test.ts
           src/__tests__/windows-shim.test.ts
+          src/__tests__/ask-windows-cmd-shell.test.ts
           src/__tests__/post-tool-formatter-cmd-timeout.test.ts
           src/__tests__/post-tool-formatter-windows.test.ts
           src/__tests__/windows-process-table.test.ts
@@ -190,6 +191,11 @@ jobs:
           src/__tests__/rate-limit-wait/panel-quota-tmux.test.ts
           src/__tests__/provider/advisor.test.mjs
           src/__tests__/provider/settings.test.mjs
+          src/__tests__/provider/provider-win32-path.test.mjs
+          src/__tests__/provider/bash-guard-win32-paths.test.mjs
+          src/__tests__/provider/bash-guard-win32-state-dirs.test.mjs
+          src/__tests__/provider/starter-command.test.mjs
+          src/__tests__/provider/quota-guard-darwin-win32.test.mjs
           src/__tests__/png-resize.test.ts
           src/cli/__tests__/extragoal-large-prompt.test.ts
           src/__tests__/run-cjs-generic-timeout.test.ts
@@ -206,7 +212,6 @@ jobs:
           src/acp/__tests__/sessions-windows.test.ts
           src/acp/__tests__/claim.test.ts
           tests/integration/delivery-check-windows.test.ts
-          src/cli/commands/__tests__/headroom-windows.test.ts
           tests/statechart/native-suite.test.ts
           tests/statechart/windows-smoke.test.ts
           src/__tests__/global-node-modules.test.ts
@@ -751,6 +756,15 @@ jobs:
           git restore --worktree dist bridge hooks/hooks.json
           git clean -fdX dist
           test -z "$(git status --porcelain=v1 --untracked-files=all)"
+
+      - name: Rebuild release artifacts after clean-tree assertion
+        run: |
+          # The assertion above resets git-tracked dist/ and bridge/, which may
+          # be stale relative to source. Rebuild from source so the archive
+          # ships fresh build output instead of the tracked snapshot.
+          npm run build
+          # Building may only modify the packaged build output closure.
+          test -z "$(git status --porcelain=v1 --untracked-files=all -- . ':(exclude)dist' ':(exclude)bridge')"
 
       - name: Create staged release archive
         run: |

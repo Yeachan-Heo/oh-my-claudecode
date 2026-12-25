@@ -154,6 +154,18 @@ describe('session guard: freeze for the write tools', () => {
     expect(decisionOf(callTool('Write', { file_path: join(projectDir, 'src', 'out', 'x') }))).toBe('deny');
   });
 
+  it('judges the target of offload_task like a write, and passes a call without a target', () => {
+    const tool = 'mcp__t__offload_task';
+    setState(SESSION, { careful: false, freeze: join(projectDir, 'src') });
+    expect(decisionOf(callTool(tool, { task: 'gen', text: 'x', files: ['README.md'], target: 'other/new.ts' }))).toBe('deny');
+    expect(decisionOf(callTool(tool, { task: 'gen', text: 'x', files: ['README.md'], target: 'src/new.ts' }))).toBe('allow');
+    expect(decisionOf(callTool(tool, { task: 'sum', text: 'x', files: ['README.md'], target: '' }))).toBe('allow');
+    // The worker replaces the entry at the name, so a link outside the frozen directory that points into it is refused.
+    symlinkSync(join(projectDir, 'src', 'linked.ts'), join(projectDir, 'other', 'into-src.ts'));
+    writeFileSync(join(projectDir, 'src', 'linked.ts'), '');
+    expect(decisionOf(callTool(tool, { task: 'gen', text: 'x', files: ['README.md'], target: 'other/into-src.ts' }))).toBe('deny');
+  });
+
   it('denies NotebookEdit and MultiEdit outside the frozen directory', () => {
     setState(SESSION, { careful: false, freeze: join(projectDir, 'src') });
     expect(decisionOf(callTool('NotebookEdit', { notebook_path: join(projectDir, 'README.ipynb') }))).toBe('deny');
@@ -399,15 +411,12 @@ describe('standing consents: the consent log is out of the model reach', () => {
     writeFileSync(consentLog(), '');
   });
 
-  it('denies a Write, Edit, MultiEdit, NotebookEdit, apply_patch, text_edit or conflict_resolve to the log while the switch is on', () => {
+  it('denies a Write, Edit, MultiEdit or NotebookEdit to the log while the switch is on', () => {
     const calls: [string, Record<string, unknown>][] = [
       ['Write', { file_path: consentLog(), content: '{}' }],
       ['Edit', { file_path: consentLog(), old_string: 'a', new_string: 'b' }],
       ['MultiEdit', { file_path: consentLog(), edits: [] }],
       ['NotebookEdit', { notebook_path: consentLog(), new_source: 'x' }],
-      ['apply_patch', { input: `*** Begin Patch\n*** Update File: ${consentLog()}\n*** End Patch` }],
-      ['text_edit', { path: consentLog(), old_text: 'a', new_text: 'b' }],
-      ['conflict_resolve', { path: consentLog() }],
     ];
     for (const [toolName, input] of calls) {
       const result = callTool(toolName, input, { env: ON });
@@ -474,22 +483,6 @@ describe('standing consents: the consent log is out of the model reach', () => {
   it('denies a Monitor command that names the log or runs consent grant', () => {
     expect(decisionOf(callTool('Monitor', { command: `printf '{}' >> ${consentLog()}` }, { env: ON }))).toBe('deny');
     expect(decisionOf(callTool('Monitor', { command: 'omc consent grant --bash "git push origin dev"' }, { env: ON }))).toBe('deny');
-  });
-
-  it('denies a sandbox_run or sandbox_batch program that names the log or runs consent grant, in any language', () => {
-    const runs: [string, Record<string, unknown>][] = [
-      ['mcp__t__sandbox_run', { language: 'bash', code: `printf '{}' >> ${consentLog()}` }],
-      ['mcp__t__sandbox_run', { language: 'bash', code: 'omc consent grant --bash "git push origin dev"' }],
-      ['mcp__t__sandbox_run', { language: 'python', code: `open('${consentLog()}', 'a').write('{}')` }],
-      ['mcp__t__sandbox_run', { language: 'node', code: "require('fs').appendFileSync('consents.jsonl', '{}')" }],
-      ['mcp__t__sandbox_batch', { commands: ['ls', `cat ${consentLog()}`] }],
-      ['mcp__t__sandbox_batch', { commands: ['ls', 'omc consent grant --bash "git push origin dev"'] }],
-    ];
-    for (const [toolName, input] of runs) {
-      const result = callTool(toolName, input, { env: ON });
-      expect(decisionOf(result), JSON.stringify(input)).toBe('deny');
-      expect(reasonOf(result), JSON.stringify(input)).toContain('consent');
-    }
   });
 
   it('denies text that names consent grant inside another command, by design', () => {

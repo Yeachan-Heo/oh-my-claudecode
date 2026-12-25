@@ -133,8 +133,9 @@ import { hashTaskRecoveryCheckpointPayload, taskRecoveryClaimTokenHash } from '.
 import { absPath, TeamPaths } from '../state-paths.js';
 import { withProcessIdentityFileLock } from '../process-identity-lock.js';
 import { createTeamInstanceBinding, reserveTeamInstance } from '../team-instance.js';
+import { assertHostRecordedLaunch, recordContainerLaunch } from '../container-launch-record.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
-import type { TmuxServerIdentity } from '../types.js';
+import type { TmuxServerIdentity, WorkerLaunchDescriptor } from '../types.js';
 import {
   buildStartupInboxTrigger,
   getWorkerStartupEvidencePolicy,
@@ -396,7 +397,6 @@ vi.mock('../model-contract.js', async (importOriginal) => ({
   getWorkerEnv: modelContractMocks.getWorkerEnv,
   withPrFlowEnv: (env: NodeJS.ProcessEnv) => env,
   hostLaunchBinary: (await importOriginal<typeof import('../model-contract.js')>()).hostLaunchBinary,
-  readGuardDecision: (await importOriginal<typeof import('../model-contract.js')>()).readGuardDecision,
   isPromptModeAgent: modelContractMocks.isPromptModeAgent,
   getPromptModeArgs: modelContractMocks.getPromptModeArgs,
   resolveClaudeWorkerModel: modelContractMocks.resolveClaudeWorkerModel,
@@ -1530,6 +1530,25 @@ describe('runtime v2 startup inbox dispatch', () => {
     expect(existsSync(join(pkg, '.omc'))).toBe(false);
   });
 
+  it('starts a team without containers after an earlier container team of the same name left its launch records', async () => {
+    cwd = await mkdtempFixture('omc-runtime-v2-stale-records-');
+    // The earlier container team was shut down without forgetting its records. A host worker of the new team must not be bound by them.
+    const staleContainerDescriptor = { schema_version: 1, provider: 'claude', model: null, binary: '/usr/bin/docker', args: ['run', '--name', 'stale-worker-1'] } as WorkerLaunchDescriptor;
+    recordContainerLaunch(cwd, 'dispatch-team', 'worker-1', staleContainerDescriptor);
+    const { startTeamV2 } = await import('../runtime-v2.js');
+
+    await startTeamV2({
+      teamName: 'dispatch-team',
+      workerCount: 1,
+      agentTypes: ['claude'],
+      tasks: [{ subject: 'Stale records', description: 'Verify the earlier container launch records are dropped at start' }],
+      cwd,
+    });
+
+    const hostDescriptor = { ...staleContainerDescriptor, binary: '/usr/bin/claude', args: [] } as WorkerLaunchDescriptor;
+    expect(() => assertHostRecordedLaunch(hostDescriptor, 'dispatch-team', 'worker-1', cwd, {})).not.toThrow();
+  });
+
   it('writes durable inbox dispatch evidence when startup worker notification succeeds', async () => {
     cwd = await mkdtempFixture('omc-runtime-v2-dispatch-');
     const { startTeamV2 } = await import('../runtime-v2.js');
@@ -1922,92 +1941,6 @@ describe('runtime v2 startup inbox dispatch', () => {
         if (value === undefined) delete process.env[key];
         else process.env[key] = value;
       }
-    }
-  });
-
-  it('gives a read-only role the read profile at the launch boundary under the guarded switch', async () => {
-    cwd = await mkdtempFixture('omc-runtime-v2-guarded-read-role-');
-    await useActualModelContractLaunchBuilder();
-    const previous = {
-      OMC_TEAM_WORKER_PERMISSIONS: process.env.OMC_TEAM_WORKER_PERMISSIONS,
-      CLAUDE_PLUGIN_ROOT: process.env.CLAUDE_PLUGIN_ROOT,
-    };
-    // An empty plugin root makes the team API command `omc`, so the read profile applies.
-    Object.assign(process.env, { OMC_TEAM_WORKER_PERMISSIONS: 'guarded', CLAUDE_PLUGIN_ROOT: '' });
-    try {
-      const { startTeamV2 } = await import('../runtime-v2.js');
-      await startTeamV2({
-        teamName: 'dispatch-team',
-        workerCount: 1,
-        agentTypes: ['claude'],
-        tasks: [{ subject: 'Review the design', description: 'Read only review.', role: 'architect' }],
-        cwd,
-      });
-      const launchConfig = mocks.spawnWorkerInPane.mock.calls[0]?.[2] as { launchArgs?: string[] } | undefined;
-      expect(launchConfig?.launchArgs).toEqual(expect.arrayContaining(['--permission-mode', 'dontAsk']));
-      expect(launchConfig?.launchArgs).not.toContain('--dangerously-skip-permissions');
-      // The read profile lets the worker write its protocol files in its own directory only: one Edit rule, on that directory.
-      const edits = launchConfig?.launchArgs?.filter(arg => arg.startsWith('Edit(')) ?? [];
-      expect(edits).toHaveLength(1);
-      expect(edits[0]?.startsWith('Edit(//')).toBe(true);
-      expect(edits[0]?.endsWith('/workers/worker-1/**)')).toBe(true);
-    } finally {
-      for (const [key, value] of Object.entries(previous)) {
-        if (value === undefined) delete process.env[key];
-        else process.env[key] = value;
-      }
-    }
-  });
-
-  it('gives no read profile to a role that only the task text names', async () => {
-    cwd = await mkdtempFixture('omc-runtime-v2-text-role-');
-    await useActualModelContractLaunchBuilder();
-    const previous = {
-      OMC_TEAM_WORKER_PERMISSIONS: process.env.OMC_TEAM_WORKER_PERMISSIONS,
-      CLAUDE_PLUGIN_ROOT: process.env.CLAUDE_PLUGIN_ROOT,
-    };
-    Object.assign(process.env, { OMC_TEAM_WORKER_PERMISSIONS: 'guarded', CLAUDE_PLUGIN_ROOT: '' });
-    try {
-      const { startTeamV2 } = await import('../runtime-v2.js');
-      await startTeamV2({
-        teamName: 'dispatch-team',
-        workerCount: 1,
-        agentTypes: ['claude'],
-        // The text names a read-only review, but the task has no role field, so the permission profile is the guarded one.
-        tasks: [{ subject: 'Review the change', description: 'Read only review of the patch.' }],
-        cwd,
-      });
-      const launchConfig = mocks.spawnWorkerInPane.mock.calls[0]?.[2] as { launchArgs?: string[] } | undefined;
-      expect(launchConfig?.launchArgs).not.toContain('dontAsk');
-      expect(launchConfig?.launchArgs).toContain('acceptEdits');
-    } finally {
-      for (const [key, value] of Object.entries(previous)) {
-        if (value === undefined) delete process.env[key];
-        else process.env[key] = value;
-      }
-    }
-  });
-
-  it('rejects startTeamV2 before any pane exists when the permission switch is invalid', async () => {
-    cwd = await mkdtempFixture('omc-runtime-v2-invalid-permission-switch-');
-    await useActualModelContractLaunchBuilder();
-    const previous = process.env.OMC_TEAM_WORKER_PERMISSIONS;
-    process.env.OMC_TEAM_WORKER_PERMISSIONS = 'yolo';
-    try {
-      const { startTeamV2 } = await import('../runtime-v2.js');
-      await expect(startTeamV2({
-        teamName: 'dispatch-team',
-        workerCount: 1,
-        agentTypes: ['claude'],
-        tasks: [{ subject: 'Invalid switch', description: 'Fail before any launch.' }],
-        cwd,
-      })).rejects.toThrow(/Invalid OMC_TEAM_WORKER_PERMISSIONS/);
-      expect(mocks.spawnWorkerInPane).not.toHaveBeenCalled();
-      // The team task directory is created before the launch descriptors are built, so a late failure would leave it.
-      expect(existsSync(absPath(cwd, TeamPaths.tasks('dispatch-team')))).toBe(false);
-    } finally {
-      if (previous === undefined) delete process.env.OMC_TEAM_WORKER_PERMISSIONS;
-      else process.env.OMC_TEAM_WORKER_PERMISSIONS = previous;
     }
   });
 
@@ -3169,56 +3102,6 @@ describe('runtime v2 startup inbox dispatch', () => {
     } finally {
       if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
       else process.env.CODEX_HOME = previousCodexHome;
-    }
-  });
-
-  it('switches off the MCP servers of the account home of a read role, not of the leader CODEX_HOME', async () => {
-    cwd = await mkdtempFixture('omc-runtime-v2-read-role-home-');
-    const leaderHome = join(cwd, 'leader-codex');
-    const accountHome = join(cwd, 'account-codex');
-    await mkdir(leaderHome, { recursive: true });
-    await mkdir(accountHome, { recursive: true });
-    await writeFile(join(leaderHome, 'config.toml'), '[mcp_servers.leader]\ncommand = "x"\n', 'utf-8');
-    await writeFile(join(accountHome, 'config.toml'), '[mcp_servers.account]\ncommand = "y"\n', 'utf-8');
-    const xdgConfigHome = join(cwd, 'xdg');
-    const previous: Record<string, string | undefined> = {
-      XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
-      CODEX_HOME: process.env.CODEX_HOME,
-      OMC_TEAM_WORKER_PERMISSIONS: process.env.OMC_TEAM_WORKER_PERMISSIONS,
-    };
-    process.env.XDG_CONFIG_HOME = xdgConfigHome;
-    process.env.CODEX_HOME = leaderHome;
-    process.env.OMC_TEAM_WORKER_PERMISSIONS = 'guarded';
-    try {
-      await mkdir(join(xdgConfigHome, 'claude-omc'), { recursive: true });
-      await writeFile(join(xdgConfigHome, 'claude-omc', 'config.jsonc'), JSON.stringify({
-        team: {
-          accounts: [{ id: 'codex-2', type: 'cli', key: { dir: accountHome } }],
-          roleRouting: { 'code-reviewer': { provider: 'codex', account: 'codex-2' } },
-        },
-      }), 'utf-8');
-      process.chdir(cwd);
-      await useActualModelContractLaunchBuilder();
-
-      const { startTeamV2 } = await import('../runtime-v2.js');
-      await startTeamV2({
-        teamName: 'read-home-team',
-        workerCount: 1,
-        agentTypes: ['claude'],
-        tasks: [{ subject: 'Review component naming', description: 'code review pass for PR', role: 'code-reviewer' }],
-        cwd,
-      });
-
-      const persisted = JSON.parse(await readFile(absPath(cwd, TeamPaths.config('read-home-team')), 'utf-8'));
-      const reviewer = persisted.workers.find((worker: { role?: string }) => worker.role === 'code-reviewer');
-      expect(reviewer).toMatchObject({ worker_cli: 'codex', cli_home: { dir: accountHome } });
-      expect(reviewer.launch_descriptor.args).toContain('mcp_servers.account.enabled=false');
-      expect(reviewer.launch_descriptor.args).not.toContain('mcp_servers.leader.enabled=false');
-    } finally {
-      for (const [key, value] of Object.entries(previous)) {
-        if (value === undefined) delete process.env[key];
-        else process.env[key] = value;
-      }
     }
   });
 
@@ -5341,9 +5224,9 @@ describe('runtime v2 startup inbox dispatch', () => {
       instanceId: fixture.instanceId,
     });
     void recovery.finally(() => { settledAt = Date.now(); });
-    // waitFor moves the fake clock 10ms per check, so it reaches at most 28s: the 30s launched wait must end
+    // waitFor moves the fake clock 10ms per check, so it reaches at most 20s: the 30s launched wait must end
     // at the gate's terminal record.
-    await vi.waitFor(() => expect(settledAt).toBeDefined(), { timeout: 28_000, interval: 10 });
+    await vi.waitFor(() => expect(settledAt).toBeDefined(), { timeout: 20_000, interval: 10 });
 
     expect(settledAt! - startedAt).toBeLessThan(30_000);
     await expect(recovery).resolves.toMatchObject({ outcome: 'failed', committed: false, error, message });
@@ -5361,7 +5244,7 @@ describe('runtime v2 startup inbox dispatch', () => {
       // An unknown exit stays a transient owner failure, as before.
       expect(readRecoveryOutcome(cwd, fixture.requestId)).not.toMatchObject({ kind: 'final' });
     }
-  }, 60_000);
+  });
 
   it.each([
     ['identity-unknown', 'worker_activation_failed'],
@@ -5416,6 +5299,7 @@ describe('runtime v2 startup inbox dispatch', () => {
     expect(mocks.killOwnedWorkerPane).not.toHaveBeenCalled();
   }, 60_000);
 
+  // Two recoveries take about 11 s each in CI.
   it('relaunches the adopted task on a second recover after a grok known-error ended the first', async () => {
     let providerExited = false;
     mocks.probeStartupPaneActivity.mockImplementation(async () => (providerExited ? 'dead' : 'busy'));
@@ -5464,7 +5348,7 @@ describe('runtime v2 startup inbox dispatch', () => {
       checkpoint_path: adopted.recovery_adoption.checkpoint_path,
       continuation_sequence: 1,
     });
-  }, 60_000);
+  }, 90_000);
 
   it.each(['codex', 'cursor'] as const)(
     'fails closed at the restart pending-dispatch checkpoint for %s before notify or evidence polling',

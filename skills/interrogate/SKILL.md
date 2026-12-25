@@ -39,9 +39,8 @@ invariants the change must preserve. If intent cannot be established, report
 that limit instead of inventing a requirement.
 
 Record the base reference, merge-base SHA, HEAD, staged and unstaged changes,
-and in-scope untracked files. The HEAD recorded here is the commit under review:
-its SHA goes into the findings file as `reviewedSha` in Phase 6. An isolated
-checkout at HEAD does not include the working tree. Capture and copy the in-scope uncommitted changes into each
+and in-scope untracked files. An isolated checkout at HEAD does not include
+the working tree. Capture and copy the in-scope uncommitted changes into each
 reviewer's isolated target without touching the source checkout. Verify that
 each sees the same captured product contents. If a file changes during capture,
 refresh the snapshot or disclose the excluded scope before claiming coverage.
@@ -121,27 +120,6 @@ using its actual startup name. Do this on pass, revise, block, and error paths.
 For in-session reviewers, remove only their owned scratch after retaining
 repro evidence. Preserve the source checkout and unrelated teams. Verify
 product files remain unchanged before handing back.
-
-## Phase 6 — Publish (opt-in)
-
-Run this phase only when the user asks to publish the findings and the current
-branch has an open pull request. Otherwise the report from Phase 4 is the
-end of the work.
-
-1. Write the verified findings to a findings file in the scratch directory:
-   `{"verdict": "block|revise|pass", "reviewedSha": "<HEAD from Phase 1>", "findings": [{severity, claim, location, command, actualOutput, expectedOutput, intendedBehavior, reviewers}]}`.
-   `location` is `path:line` or `path:start-end` with a repo-relative path (an absolute path under the checkout is made relative by the script); `reviewers` names the reviewers whose run produced the finding. Before anything is sent, the script stops with exit 1 when `reviewedSha` is missing or is not the PR head, when the local HEAD is not the PR head, or when a reviewed file has uncommitted changes. To publish a PR head that the review did not cover, review that head again: push the commits, check out the PR head, and rerun the interrogation.
-2. Show the trial payload. The script writes nothing without `--post`; the trial prints `payloadSha256`, the hash of the exact payload that would be sent:
-
-```bash
-for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/interrogate" "${OMC_PLUGIN_ROOT:-}/skills/interrogate"; do [ -f "$H/scripts/pr-inline-review.mjs" ] && break; H=; done; [ -n "$H" ] || exit 1
-node "$H/scripts/pr-inline-review.mjs" <findings.json> --pr <number>
-```
-
-3. Publish only after the user says yes to that payload: run the same command with `--post --approved <payloadSha256>` (the hash the trial printed) and `OMC_PR_INLINE_PUBLISH=1` in the environment. The script refuses with exit 1 when the PR head, the findings, or the set of findings already on the PR changed since the trial; run the trial again then.
-4. Report the printed counts (`new`, `persistent`, `omitted`, `duplicates`, `posted`). Exit code 1 with `write state unknown` means the write may have happened: tell the user to check the pull request comments and do not run the publication again.
-
-Comment content, placement and the gate: `references/publish.md`.
 
 ## Rules
 

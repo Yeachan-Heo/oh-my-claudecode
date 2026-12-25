@@ -80,7 +80,7 @@ const devJudge = {
   locate: (value, follow, resolve, cwd) => devPathOf(value, follow, resolve, cwd),
   keep(kind, path) {
     if (kind === 'written') return !DEV_SINK.test(path) && !DEV_SCRATCH.test(path); // a redirect, tee or dd may not write a pseudo device
-    if (kind === 'changedIn' || kind === 'feed' || kind === 'lexical') return !DEV_SCRATCH.test(path) && path !== '/dev/shm'; // the scratch directory itself is a fine place to put files into
+    if (kind === 'changedIn' || kind === 'lexical') return !DEV_SCRATCH.test(path) && path !== '/dev/shm'; // the scratch directory itself is a fine place to put files into
     return !DEV_SCRATCH.test(path); // changed: the scratch space is ordinary files of the session
   },
   unknown: (value, strict, cwd) => devUnknownDir(value, strict, cwd),

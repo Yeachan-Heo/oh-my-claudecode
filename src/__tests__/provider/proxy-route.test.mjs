@@ -179,48 +179,6 @@ describe.skipIf(process.platform === 'win32')('gateway request routing (router.*
     expect(sha256(fake.seen[0].body)).toBe(sha256(body));
   });
 
-  it('(a) a running gateway whose router settings differ from the profile is kept: start warns, a restart keeps the pid and still routes', async () => {
-    const fake = await fakeProvider();
-    const c = newCase('settings-drift', {});
-    setRoute(c, { model: 'acme-small' });
-    const port = await startGateway(c, fake.url);
-    const pid = () => readFileSync(join(c.stateDir, 'proxy.pid'), 'utf8').trim();
-    const running = pid();
-    const doc = JSON.parse(readFileSync(c.file, 'utf8'));
-    doc.profiles.acme.router.virtualModels = ['omc-other'];
-    writeFileSync(c.file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
-    const restarted = await run(['start', '--profile', 'acme', '--upstream', fake.url, '--state-dir', c.stateDir, '--port', '0', '--client-token', 'none'], c.env);
-    expect(restarted.code, restarted.err).toBe(0);
-    expect(restarted.out).toContain('already running');
-    expect(restarted.err).toContain('runs other router;');
-    expect(pid()).toBe(running);
-    const served = await post(port, text('hi'));
-    expect(served.status).toBe(200);
-    expect(JSON.parse(fake.seen.at(-1).body).model).toBe('acme-small');
-  });
-
-  it('(a) a running gateway whose router tier ids or default tier differ from the profile is kept: start warns and a restart keeps the pid', async () => {
-    const fake = await fakeProvider();
-    const c = newCase('tier-drift', {});
-    setRoute(c, { model: 'acme-small' });
-    await startGateway(c, fake.url);
-    const pid = () => readFileSync(join(c.stateDir, 'proxy.pid'), 'utf8').trim();
-    const running = pid();
-    const restart = async (change) => {
-      const doc = JSON.parse(readFileSync(c.file, 'utf8'));
-      change(doc.profiles.acme.models);
-      writeFileSync(c.file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
-      const restarted = await run(['start', '--profile', 'acme', '--upstream', fake.url, '--state-dir', c.stateDir, '--port', '0', '--client-token', 'none'], c.env);
-      expect(restarted.code, restarted.err).toBe(0);
-      expect(restarted.out).toContain('already running');
-      expect(pid()).toBe(running);
-      return restarted.err;
-    };
-    expect(await restart((models) => { models.haiku.id = 'acme-tiny'; })).toContain('runs other models;');
-    expect(await restart((models) => { models.haiku.id = 'acme-small'; })).not.toContain('it is kept');
-    expect(await restart((models) => { models.default = 'haiku'; })).toContain('runs other router;');
-  });
-
   it('(a) router enabled without a module file is a configuration error', async () => {
     const c = newCase('nomodule', { module: null });
     const started = await run(['start', '--profile', 'acme', '--state-dir', c.stateDir, '--port', '0', '--client-token', 'none'], c.env);

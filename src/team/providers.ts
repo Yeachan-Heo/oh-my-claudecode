@@ -14,9 +14,6 @@ export const BUILTIN_AGENT_TYPES = [
   'grok',
   'cursor',
   'antigravity',
-  'opencode',
-  'blackbox',
-  'openhands',
 ] as const;
 
 export type BuiltinAgentType = typeof BUILTIN_AGENT_TYPES[number];

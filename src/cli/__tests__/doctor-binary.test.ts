@@ -1,8 +1,8 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { delimiter, join } from 'path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { diagnoseBinary, doctorBinaryCommand, type ProbeRun } from '../commands/doctor-binary.js';
+import { diagnoseBinary, doctorBinaryCommand, PYGHIDRA_PROBE_SCRIPT, type ProbeRun } from '../commands/doctor-binary.js';
 
 let install = '';
 let root = '';
@@ -31,7 +31,7 @@ function probe(answers: Record<string, boolean>): { run: ProbeRun; calls: string
 
 const ALL_FOUND = {
   'javac -version': true,
-  'python3 -c import pyghidra': true,
+  [`python3 -c ${PYGHIDRA_PROBE_SCRIPT}`]: true,
 };
 
 describe('omc doctor binary checks', () => {
@@ -57,7 +57,7 @@ describe('omc doctor binary checks', () => {
   });
 
   it('asks javac for its version as the JDK check and fails when it does not run', async () => {
-    const { run, calls } = probe({ 'python3 -c import pyghidra': true });
+    const { run, calls } = probe({ [`python3 -c ${PYGHIDRA_PROBE_SCRIPT}`]: true });
     const checks = await diagnoseBinary({ GHIDRA_INSTALL_DIR: install }, run);
     expect(calls).toContain('javac -version');
     expect(checks[1].ok).toBe(false);
@@ -69,6 +69,32 @@ describe('omc doctor binary checks', () => {
     const checks = await diagnoseBinary({ GHIDRA_INSTALL_DIR: install }, run);
     expect(checks[2].ok).toBe(false);
     expect(checks[2].message).toContain('pyghidra');
+  });
+
+  it('gives the pyghidra probe a PYTHONPATH of its non-empty absolute entries only', async () => {
+    const project = join(root, 'project');
+    mkdirSync(project, { recursive: true });
+    writeFileSync(join(project, 'pyghidra.py'), '');
+    const seen: Array<{ key: string; env?: NodeJS.ProcessEnv }> = [];
+    const run: ProbeRun = async (command, args, env) => {
+      seen.push({ key: [command, ...args].join(' '), env });
+      return true;
+    };
+    await diagnoseBinary({ GHIDRA_INSTALL_DIR: install, PYTHONPATH: ['', 'relative', project].join(delimiter) }, run);
+    const pyghidra = seen.find((call) => call.key === `python3 -c ${PYGHIDRA_PROBE_SCRIPT}`);
+    expect(pyghidra?.env?.PYTHONPATH).toBe(project);
+  });
+
+  it('drops PYTHONPATH from the pyghidra probe when no entry is an absolute path', async () => {
+    const seen: Array<{ key: string; env?: NodeJS.ProcessEnv }> = [];
+    const run: ProbeRun = async (command, args, env) => {
+      seen.push({ key: [command, ...args].join(' '), env });
+      return true;
+    };
+    await diagnoseBinary({ GHIDRA_INSTALL_DIR: install, PYTHONPATH: ['', 'relative'].join(delimiter) }, run);
+    const pyghidra = seen.find((call) => call.key === `python3 -c ${PYGHIDRA_PROBE_SCRIPT}`);
+    expect(pyghidra?.env).toBeDefined();
+    expect('PYTHONPATH' in (pyghidra?.env ?? {})).toBe(false);
   });
 });
 

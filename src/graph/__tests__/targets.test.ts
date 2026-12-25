@@ -185,7 +185,7 @@ async function executeCommand(
   resolved: ResolvedGraphTarget,
   sealed: SealedGraphDescriptor,
 ): Promise<NodeExecutionOutput> {
-  return new CommandNodeExecutor(process.cwd(), resolved).execute(contextFor(sealed, "cmd"));
+  return new CommandNodeExecutor(resolved).execute(contextFor(sealed, "cmd"));
 }
 
 /** Value that follows `flag` in an argv, failing the test when the flag is absent. */
@@ -335,7 +335,7 @@ describe.skipIf(!POSIX)("graph execution targets", () => {
       const runIn = (runId: string, resolved: ResolvedGraphTarget) =>
         runGraph(commandDescriptor(runId, "echo hi"), {
           runsRoot,
-          executors: [new CommandNodeExecutor(process.cwd(), resolved)],
+          executors: [new CommandNodeExecutor(resolved)],
           prompter: { prompt: async () => "approved" },
         });
 
@@ -915,7 +915,7 @@ describe.skipIf(!POSIX)("graph execution targets", () => {
       const sealed = commandDescriptor(RUN, "echo hi");
       const result = await runGraph(sealed, {
         runsRoot: fx.runsRoot,
-        executors: [new CommandNodeExecutor(process.cwd(), first)],
+        executors: [new CommandNodeExecutor(first)],
         prompter: { prompt: async () => "approved" },
       });
       expect(result.terminal).toBe("succeeded");
@@ -933,7 +933,7 @@ describe.skipIf(!POSIX)("graph execution targets", () => {
       const first = prepareFor(fx, RUN, "box")!;
       const result = await runGraph(commandDescriptor(RUN, "echo hi"), {
         runsRoot: fx.runsRoot,
-        executors: [new CommandNodeExecutor(process.cwd(), first)],
+        executors: [new CommandNodeExecutor(first)],
         prompter: { prompt: async () => "approved" },
       });
       expect(result.terminal).toBe("succeeded");
@@ -969,7 +969,7 @@ describe.skipIf(!POSIX)("graph execution targets", () => {
       const first = prepareFor(fx, targetRun, "box")!;
       await runGraph(commandDescriptor(targetRun, "echo hi"), {
         runsRoot: fx.runsRoot,
-        executors: [new CommandNodeExecutor(process.cwd(), first)],
+        executors: [new CommandNodeExecutor(first)],
         prompter: { prompt: async () => "approved" },
       });
       expect(() => prepareFor(fx, targetRun)).toThrow(/was started on graph target "box"/);
@@ -981,7 +981,7 @@ describe.skipIf(!POSIX)("graph execution targets", () => {
       const first = prepareFor(fx, RUN, "box")!;
       const result = await runGraph(commandDescriptor(RUN, "echo hi"), {
         runsRoot: fx.runsRoot,
-        executors: [new CommandNodeExecutor(process.cwd(), first)],
+        executors: [new CommandNodeExecutor(first)],
         prompter: { prompt: async () => "approved" },
       });
       expect(result.terminal).toBe("succeeded");

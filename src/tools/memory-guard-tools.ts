@@ -6,8 +6,7 @@
 
 import { z } from 'zod';
 import safeRegex from 'safe-regex';
-import { resolveConflict, type ConflictResolution } from '../lib/memory-guard/conflicts.js';
-import { openConflicts } from '../lib/memory-guard/open-conflicts.js';
+import { openConflicts, resolveConflict, type ConflictResolution } from '../lib/memory-guard/conflicts.js';
 import {
   addBlacklistEntry,
   blacklistMatches,

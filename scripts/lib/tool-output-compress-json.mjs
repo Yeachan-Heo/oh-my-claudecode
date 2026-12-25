@@ -15,7 +15,7 @@
  * description; see NOTICE.
  */
 
-/* global TextEncoder */
+import { Buffer } from 'node:buffer';
 
 const TABLE_MIN_SAVED_RATIO = 0.3;
 const TABLE_MIN_KEY_SET_RATIO = 0.9;
@@ -33,8 +33,7 @@ const ERROR_KEY_ONLY = /^(errors?|err)$/i;
 const JSON_STRING = /"(?:[^"\\]|\\.)*"/g;
 const NUMBER_TOKEN = /-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g;
 
-const encoder = new TextEncoder();
-const bytes = (text) => encoder.encode(text).length;
+const bytes = (text) => Buffer.byteLength(text, 'utf8');
 const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const tableMarker = (path) =>
   `[omc-compressed: table, $cols names the columns of each array in $rows, other rows are objects; original: ${path}]`;

@@ -153,7 +153,7 @@ describe("a web page is not saved as a file", () => {
     const dir = mkdtempSync(join(homedir(), "omc-media-html-"));
     vi.stubGlobal("fetch", vi.fn(async () => new Response("<html>sign in</html>", { status: 200, headers: { "content-type": "text/html; charset=utf-8" } })));
     try {
-      const files = discordInboundFiles([{ id: "1", filename: "photo.jpg", url: "https://cdn.discordapp.com/photo.jpg", content_type: "image/jpeg" }]);
+      const files = discordInboundFiles([{ id: "1", filename: "photo.jpg", url: "https://cdn.example/photo.jpg", content_type: "image/jpeg" }]);
       const parts = await renderInboundParts(files, { inboxDir: join(dir, "inbox"), maxBytes: 1024, maxVoiceChars: 500, transcribe: async () => "" });
 
       expect(parts).toEqual(["[attachment: unavailable]"]);

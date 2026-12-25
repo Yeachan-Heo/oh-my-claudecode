@@ -550,7 +550,7 @@ describe('MCP health notice at session start (session-start.mjs)', () => {
   });
 
   afterEach(() => {
-    // Retries only cover a slow filesystem; the detached children that session start leaves are switched off or have finished.
+    // The refresh runs in a detached child that may still be finishing its write: retry while it is busy.
     rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
 
@@ -604,10 +604,6 @@ describe('MCP health notice at session start (session-start.mjs)', () => {
         XDG_STATE_HOME: join(root, 'state'),
         CLAUDE_CONFIG_DIR: claudeDir,
         OMC_NOTIFY: '0',
-        // Without a test window, session start leaves a detached tool-failure stabilizer that takes a lock in
-        // <project>/.omc/state and holds it for 30 seconds, racing afterEach. This is the switch that
-        // session-start-script-context.test.ts uses to keep that child from starting.
-        OMC_TEST_TOOL_FAILURE_STABILIZATION_MS: '0',
         PATH: [binDir, process.env.PATH ?? ''].join(delimiter),
         ...env,
       },

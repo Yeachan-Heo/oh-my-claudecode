@@ -197,7 +197,6 @@ describe('the lexer of maskJevState: the cost is the window, not the input', () 
       return `curl \${x:-${'$('.repeat(depth)}true${')'.repeat(depth)}} -U u:x`;
     },
     'repeated parameter expansions': (n) => `curl ${repeatTo('${x:+curl}', n)} -U u:x`,
-    // runs with no boundary character: every digit, hyphen or underscore is a named-env anchor to test
   };
   it.each(Object.keys(shapes))('reads %s of 8 MiB to its window and no further', (name) => {
     const text = shapes[name](8 * 1024 * 1024);

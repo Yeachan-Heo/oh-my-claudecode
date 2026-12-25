@@ -8,12 +8,9 @@ const telegram = vi.hoisted(() => ({
   responseBody: JSON.stringify({ ok: true, result: { message_id: 7 } }),
 }));
 
-// The handoff gate asks the screen lock of the machine the tests run on. This stands in for that probe; each test sets the state.
-const screenLock = vi.hoisted(() => ({ state: "unknown" as "locked" | "unlocked" | "unknown" }));
-
 vi.mock("../../lib/presence.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../lib/presence.js")>()),
-  readScreenLock: () => ({ state: screenLock.state }),
+  readScreenLock: () => ({ state: "unlocked" }),
 }));
 
 vi.mock("https", async () => {
@@ -45,14 +42,6 @@ vi.mock("https", async () => {
     }),
   };
 });
-
-// The screen lock the handoff gate reads: unknown on a machine without a desktop session, set by the test that needs it.
-const screen = vi.hoisted(() => ({ state: "unknown" as "locked" | "unlocked" | "unknown" }));
-
-vi.mock("../../lib/presence.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../lib/presence.js")>()),
-  readScreenLock: () => ({ state: screen.state }),
-}));
 
 import { notifyCommand, runNotifySend, type NotifySendDeps } from "../commands/notify.js";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -97,10 +86,6 @@ const ENV_KEYS = [
   "OMC_SLACK",
   "OMC_OFF_RECORD",
   "CLAUDE_CODE_SESSION_ID",
-  "OMC_NTFY",
-  "OMC_NTFY_TOPIC",
-  "OMC_NTFY_HANDOFF_IDLE_SECONDS",
-  "OMC_NTFY_HANDOFF_PRESENCE_CMD",
 ] as const;
 let saved: Record<string, string | undefined>;
 
@@ -303,13 +288,10 @@ describe("runNotifySend", () => {
   });
 
   it("reports a target that the handoff gate held, names it on stderr and exits 1", async () => {
-    const previousScreen = screenLock.state;
-    screenLock.state = "unlocked";
     process.env.OMC_NTFY = "1";
     process.env.OMC_NTFY_TOPIC = "omc-topic";
     process.env.OMC_NTFY_HANDOFF_IDLE_SECONDS = "60";
     process.env.OMC_NTFY_HANDOFF_PRESENCE_CMD = "false";
-    screen.state = "unlocked";
     const fetchMock = vi.fn(async () => new Response("ok", { status: 200 }));
     vi.stubGlobal("fetch", fetchMock);
     try {
@@ -320,9 +302,11 @@ describe("runNotifySend", () => {
       expect(outcome.stderr.join("\n")).toContain("ntfy: no result");
       expect(fetchMock).not.toHaveBeenCalled();
     } finally {
-      screen.state = "unknown";
       vi.unstubAllGlobals();
-      screenLock.state = previousScreen;
+      delete process.env.OMC_NTFY;
+      delete process.env.OMC_NTFY_TOPIC;
+      delete process.env.OMC_NTFY_HANDOFF_IDLE_SECONDS;
+      delete process.env.OMC_NTFY_HANDOFF_PRESENCE_CMD;
     }
   });
 
@@ -448,7 +432,7 @@ describe("notifyCommand", () => {
     registerPlatform({ id: "pair-chat", send: async () => ({ platform: "pair-chat", success: true }) });
     const paths = pairingPaths("pair-chat");
     try {
-      const code = issuePairingCode("pair-chat", "alice", paths)?.code ?? "";
+      const { code } = issuePairingCode("pair-chat", "alice", paths)!;
 
       await notifyCommand().parseAsync(["pair", "approve", "pair-chat", code], { from: "user" });
 

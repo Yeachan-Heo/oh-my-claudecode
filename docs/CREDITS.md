@@ -73,7 +73,7 @@ are summarized once per upstream source here rather than file-by-file.
 | `fix-merge-conflicts` skill | idea | pstack fix-merge-conflicts | both-intent-preserving non-interactive resolution |
 | `get-pr-comments` skill | idea | pstack get-pr-comments | review-thread dedupe and fix/dismiss/ask triage |
 | `content-anatomy` skill | mechanism | claude-octopus skill-content-pipeline and skill-security-framing (MIT) | 1-5 page anatomy; URL rules reimplemented; hosts pre-checked through DNS (not a rebinding guard) |
-| `debate` skill | idea | [claude-octopus](https://github.com/nyldn/claude-octopus) debate-kickoff (MIT) | multi-model debate in rounds over the council runner, synthesis without applying the verdict |
+| `debate` skill | idea | [claude-octopus](https://github.com/nyldn/claude-octopus) debate-kickoff (MIT) | multi-model debate in rounds over `omc ask`, read-only seats, synthesis without applying the verdict |
 | `scripts/debate-tally.mjs` | mechanism | claude-octopus council-verdicts (MIT) | verdict counting, quorum and panel-independence statuses re-expressed in OMC's own code |
 | `hook-author` skill | idea | crush | hook authoring and debugging through a gate script on a sample event; own text and probe, no text or code ported |
 | `standup` skill | text | [claude-mem](https://github.com/thedotmack/claude-mem) standup (Apache-2.0) | ported `standup.mjs` shared-file room, locking, worktree and PR listing; room location, lock takeover and watch removal differ from the source |
@@ -83,7 +83,6 @@ are summarized once per upstream source here rather than file-by-file.
 | `string-review` skill | text | gemini-cli `.gemini/skills/string-reviewer/SKILL.md` (Apache-2.0) | string checklist and result format, adapted to OMC places and GLOSSARY.md |
 | `refine` skill and `skills/refine/references/rubrics.json` | text | [claude-octopus](https://github.com/nyldn/claude-octopus) `config/refinement-rubrics.md` (MIT, Copyright (c) 2026 nyldn; licence text in `skills/refine/references/LICENSE-claude-octopus.txt`) | rubric profiles, weights, 0-4 scale, criterion minimum 3 and target 95; PRD categories only, from `commands/prd-score.md` (MIT); its sub-checks are not used |
 | `issue-create` skill | mechanism | gemini-cli `github-issue-creator` skill (Apache-2.0), `.gemini/skills/github-issue-creator/SKILL.md` | template-first drafting, temporary body file with `--body-file`; the maintainer-only label and form-body handling are changed for OMC, and creation waits for the user's agreement |
-| `contribute-fix` routing and `issue-create` duplicate, diagnostics and draft lint | idea | loom (Apache-2.0), qwen-code (Apache-2.0), opencode (MIT): ideas only, no text copied | owner routing by where the defect lives, a duplicate search before a new issue, and a draft lint; `skills/issue-create/scripts/diag.mjs` redacts through `scripts/lib/crash-sanitize.mjs`; the wording is written for OMC |
 | `effort-estimate` skill | mechanism | gemini-cli triage-worker `effort` skill (Apache-2.0), `tools/caretaker-agent/cloudrun/triage-worker/.gemini/skills/effort/SKILL.md` | JSON result, the one-day, two-to-three-day and three-day level bounds, and the never-SMALL rule for intermittent bugs; the level categories are rewritten for OMC in `skills/effort-estimate/references/effort-levels.md` |
 | `pr-reviewers` domain ranking | mechanism | cline `find-pr-reviewers` workflow (Apache-2.0), `.clinerules/workflows/find-pr-reviewers.md` | domain expertise from related files, line blame of changed lines, exclusion of the current user; reimplemented in `scripts/reviewer-plan.mjs` |
 | `ai-slop-cleaner` branch-delta focus | idea | pstack deslop | cleanup surface defaults to the slop the branch itself introduced |
@@ -111,12 +110,8 @@ are summarized once per upstream source here rather than file-by-file.
 | `moonshot` skill | idea / mechanism | gjc-superkit (idea); speed lens adapted from loopx (Apache-2.0) | four-mode plan wording; the speed lens text is adapted from loopx |
 | `skills/perf-diagnosis/references/heap-leak.md` | mechanism | qwen-code `.qwen/skills/memory-leak-debug/SKILL.md` (Apache-2.0) | method adapted; the text is rewritten |
 | `scripts/lib/edit-apply.mjs` edit formats | mechanism | oh-my-pi `crates/edit` prompts (hashline and find edit formats, MIT) | hashline and find block operations reimplemented in OMC's codebase |
+| `src/tools/debug/adapters.ts` defaults and selection | mechanism | oh-my-pi `dap/defaults.json` and `dap/config.ts` (MIT) | built-in debug adapter defaults and the file-type and attach selection rules, reimplemented in OMC's codebase |
 | Native capability contract and quality modes | idea / mechanism | [pstack](https://github.com/cursor/plugins/tree/c6a1d764ee9eb0308ee099e17c04e566c76128b9/pstack), Lauren Tan, MIT | Design re-expression of capability constraints, comment/prose audit boundaries and stable prose-rule IDs. `docs/pstack-native-capabilities.json` records the exact 0.15.51 source manifest and deferred work; deterministic validation does not establish semantic parity. |
-| `skills/media-gen/references/speech.md` | text | letta-code `speech-generation` skill, MIT, Copyright (c) 2024 ElevenLabs (its `LICENSE`) | adapted wording: models, premade voices, delivery cues, errors |
-| `skills/media-gen/references/music.md` | text | letta-code `music-generation` skill, MIT, Copyright (c) 2024 ElevenLabs (its `LICENSE`) | adapted wording: prompting, composition plan limits, errors |
-| `src/tools/tts/providers/letta.ts` | mechanism | letta-code `speech-generation` skill, MIT, Copyright (c) 2024 ElevenLabs | request fields, output formats, error policy; no text copied |
-| `src/tools/media/music.ts` | mechanism | letta-code `music-generation` skill, MIT, Copyright (c) 2024 ElevenLabs | stream route, format query parameter, plan limits; no text copied |
-| `scripts/lib/media-letta.mjs` | mechanism | letta-code `video-generation` skill | API routes and fields only; the skill's own text and licence were not used |
 
 ## pstack source notice
 
@@ -130,36 +125,6 @@ notice is preserved below for any carried source portions and rule identifiers.
 MIT License
 
 Copyright (c) 2026 Lauren Tan
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-```
-
-## letta-code source notice (ElevenLabs)
-
-The `speech-generation` and `music-generation` skills of letta-code are the source of the wording of
-`skills/media-gen/references/speech.md` and `music.md`, and of the request fields and the stream route of
-`src/tools/tts/providers/letta.ts` and `src/tools/media/music.ts`. The source MIT notice is preserved below.
-
-```text
-MIT License
-
-Copyright (c) 2024 ElevenLabs
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

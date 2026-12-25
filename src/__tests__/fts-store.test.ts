@@ -6,7 +6,7 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
-import { execFileSync, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -277,6 +277,28 @@ describe('fts-store: damaged index and concurrent writers', () => {
     db.close();
   }, 60_000);
 
+  it('opening a new index waits for a writer that holds the file before it is in WAL mode', async () => {
+    const stateRoot = makeStateRoot();
+    mkdirSync(join(stateRoot, 'state', 'fts'), { recursive: true });
+    const holder = new Database(indexFile(stateRoot, 'held'));
+    holder.exec('BEGIN IMMEDIATE');
+    const worker = `
+      const { openStore, closeStore } = await import(process.env.FTS_MODULE);
+      process.stdout.write('opening');
+      closeStore(openStore('held', { stateRoot: process.env.FTS_STATE_ROOT, retentionDays: null }));
+    `;
+    const child = spawn(process.execPath, ['--input-type=module', '-e', worker], {
+      env: { ...process.env, FTS_MODULE: MODULE_URL, FTS_STATE_ROOT: stateRoot },
+      stdio: ['ignore', 'pipe', 'inherit'],
+    });
+    const exit = new Promise<number | null>((resolve) => child.on('exit', (code) => resolve(code)));
+    child.stdout.once('data', () => setTimeout(() => {
+      holder.exec('COMMIT');
+      holder.close();
+    }, 500));
+    expect(await exit).toBe(0);
+  }, 60_000);
+
   it('a fresh index opened while another process holds its write lock waits for that lock', async () => {
     const stateRoot = makeStateRoot();
     mkdirSync(join(stateRoot, 'state', 'fts'), { recursive: true });
@@ -303,53 +325,6 @@ describe('fts-store: damaged index and concurrent writers', () => {
     const db = new Database(indexFile(stateRoot, 'output'), { readonly: true });
     expect(db.pragma('journal_mode', { simple: true })).toBe('wal');
     db.close();
-  }, 60_000);
-});
-
-describe('fts-store: retention through SessionStart', () => {
-  it('the SessionStart hook purges the expired sources of an index and keeps those of an index without retention', () => {
-    const directory = mkdtempSync(join(tmpdir(), 'omc-fts-session-start-'));
-    const project = join(directory, 'project');
-    const home = join(directory, 'home');
-    const stateRoot = join(project, '.omc');
-    mkdirSync(join(project, '.git'), { recursive: true });
-    mkdirSync(join(stateRoot, 'state'), { recursive: true });
-    mkdirSync(join(directory, 'plugin'), { recursive: true });
-    try {
-      const output = openStoreFile('output', { stateRoot, retentionDays: 7 })!;
-      const mem = openStoreFile('mem', { stateRoot, retentionDays: null })!;
-      vi.useFakeTimers({ toFake: ['Date'] });
-      vi.setSystemTime(Date.now() - 8 * DAY_MS);
-      add(output, { sourceKey: 'o', kind: 'tool:Bash', text: 'retained word' });
-      add(mem, { sourceKey: 'm', kind: 'doc:note', text: 'retained word' });
-      vi.useRealTimers();
-      closeStore(output);
-      closeStore(mem);
-
-      execFileSync(process.execPath, [join(__dirname, '..', '..', 'scripts', 'session-start.mjs')], {
-        input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: 'fts-retention-session', cwd: project }),
-        encoding: 'utf-8',
-        env: {
-          ...process.env,
-          HOME: home,
-          USERPROFILE: home,
-          CLAUDE_CONFIG_DIR: join(home, '.claude'),
-          CLAUDE_PLUGIN_ROOT: join(directory, 'plugin'),
-        },
-      });
-
-      const purged = openStoreFile('output', { stateRoot })!;
-      const kept = openStoreFile('mem', { stateRoot })!;
-      try {
-        expect(search(purged, 'retained')).toEqual([]);
-        expect(search(kept, 'retained')).toHaveLength(1);
-      } finally {
-        closeStore(purged);
-        closeStore(kept);
-      }
-    } finally {
-      rmSync(directory, { recursive: true, force: true });
-    }
   }, 60_000);
 });
 

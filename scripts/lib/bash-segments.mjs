@@ -8,9 +8,8 @@
 // Exports: splitSimpleCommands(command, { heredocStdin, newlineSeparates }) -> { ok, reason, segments }.
 //   newlineSeparates: a newline outside quotes ends a simple command as ';' does. An empty line adds nothing, and a line after '&&', '|' or the
 //     like continues that operator. Without it a newline is refused.
-//   segment: { words, rawWords, assignments, redirects, operatorBefore }
+//   segment: { words, assignments, redirects, operatorBefore }
 //     words: the values of the command words (quote removal and the $'...' escapes applied; expansions read as written in the text)
-//     rawWords: the source text of each command word, as written (quotes included), parallel to words
 //     assignments: the values of the NAME=value words before the command word
 //     redirects: [{ operator, fd, target }] in source order; operator is the text of the operator (>, >>, >|, <>, >&, &>, &>>, <, <<<...)
 //     operatorBefore: the operator that joins the segment to the one before it (null for the first segment)
@@ -111,7 +110,6 @@ export function splitSimpleCommands(command, { heredocStdin = false, newlineSepa
   for (const seg of built.segments) {
     const words = [];
     const values = [];
-    const raws = [];
     const assignments = [];
     for (const w of seg.words) {
       const value = decodedWordValue(w, src);
@@ -120,7 +118,6 @@ export function splitSimpleCommands(command, { heredocStdin = false, newlineSepa
       else {
         words.push(w);
         values.push(value);
-        raws.push(src.slice(w.start, w.end));
       }
     }
     if (words.length > 0) {
@@ -129,7 +126,6 @@ export function splitSimpleCommands(command, { heredocStdin = false, newlineSepa
     }
     segments.push({
       words: values,
-      rawWords: raws,
       assignments,
       redirects: seg.redirects,
       operatorBefore: seg.operatorBefore,

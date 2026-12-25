@@ -5,12 +5,10 @@
  * The topic is the sender identity; the Title header is not used for authorization. Inbound needs OMC_NTFY_TOKEN:
  * without a token the subscription is not opened, because on a public topic the name is the only secret. Allow-listing
  * a topic trusts every publisher on it. Each publication carries the tag "omc"; inbound messages with that tag are
- * this adapter's own output and are not delivered. The token authenticates this client to the server, not the sender:
- * the topic must be reserved, or its write access restricted, on the server.
+ * this adapter's own output and are not delivered.
  */
 
 import type { NotificationPayload, NotificationResult } from "../types.js";
-import type { InboundMessage } from "../inbound-router.js";
 import type { InboundHandler, PlatformAdapter } from "./registry.js";
 
 /** ntfy caps one message at 4096 bytes; longer text is published as several messages. */
@@ -18,14 +16,14 @@ export const NTFY_MAX_MESSAGE_BYTES = 4096;
 /** Tag on every publication; inbound messages carrying it were published by this adapter and are dropped. */
 const OWN_TAG = "omc";
 const DEFAULT_SERVER_URL = "https://ntfy.sh";
-/** Longest silence on the subscription before it is reopened. ntfy sends keepalive lines, so silence means a dead stream. */
-const NTFY_IDLE_LIMIT_MS = 120_000;
 /** Reconnect pauses after a failed subscribe, in milliseconds; the last value repeats. */
 const RETRY_DELAYS_MS = [2000, 5000, 10000, 30000, 60000];
 /** Statuses after which the subscription is not retried: the token or the topic is wrong. */
 const STOP_STATUSES = new Set([401, 404]);
 /** A publish request is aborted after this long: the dispatcher stops waiting after 15 s but does not cancel the request. */
 const SEND_TIMEOUT_MS = 10_000;
+/** Longest silence on the subscription before it is reopened. ntfy sends keepalive lines, so silence means a dead stream. */
+const NTFY_IDLE_LIMIT_MS = 120_000;
 
 export interface NtfySettings {
   serverUrl: string;
@@ -47,12 +45,16 @@ export function ntfySettings(env: NodeJS.ProcessEnv = process.env): NtfySettings
   };
 }
 
-/** Logged when inbound starts: the topic is the sender identity, and a token does not make it private. */
-const NTFY_INBOUND_TOPIC_WARNING =
-  "WARN: ntfy inbound: the topic name is the sender identity, and OMC_NTFY_TOKEN only authenticates this client to the server. Reserve the topic or restrict its write access on the server.";
-/** Logged instead of subscribing when there is no token: an anonymous subscription lets anyone who knows the topic name publish into it. */
-const NTFY_INBOUND_TOKEN_REQUIRED =
-  "WARN: ntfy inbound not started: OMC_NTFY_TOKEN is not set. Without a token the subscription is anonymous, so anyone who knows the topic name can publish into it. Set OMC_NTFY_TOKEN and reserve the topic on the server.";
+/** Startup warnings for inbound: the topic is the sender identity, and a token does not make it private. */
+export function ntfyInboundWarnings(settings: NtfySettings): string[] {
+  const warnings = [
+    "WARN: ntfy inbound: the topic name is the sender identity, and OMC_NTFY_TOKEN only authenticates this client to the server. Reserve the topic or restrict its write access on the server.",
+  ];
+  if (!settings.token) {
+    warnings.push("WARN: ntfy inbound without OMC_NTFY_TOKEN: this client sends no credentials to the server.");
+  }
+  return warnings;
+}
 
 /** Basic for "user:password", Bearer for an access token. */
 export function ntfyAuthorization(token: string | undefined): string | undefined {
@@ -97,39 +99,11 @@ export async function sendNtfy(
   if (!settings) {
     return { platform: "ntfy", success: false, error: "OMC_NTFY_TOPIC is not set" };
   }
-  return publishNtfy(settings, payload.event, payload.message, fetchImpl);
-}
-
-/**
- * Reply in the topic a command came from. The adapter publishes only to its publish topic, so a command from any other
- * topic gets no reply: the result says why, and nothing is published.
- */
-export async function replyNtfyInChat(
-  message: InboundMessage,
-  text: string,
-  env: NodeJS.ProcessEnv = process.env,
-  fetchImpl: typeof fetch = fetch,
-): Promise<NotificationResult> {
-  const settings = ntfySettings(env);
-  if (!settings) return { platform: "ntfy", success: false, error: "OMC_NTFY_TOPIC is not set" };
-  if (message.chat !== settings.publishTopic) {
-    return { platform: "ntfy", success: false, error: "the command came from a topic other than the publish topic" };
-  }
-  return publishNtfy(settings, "chat-command", text, fetchImpl);
-}
-
-/** Publish text to the publish topic as one or more messages; stops at the first failed publication. */
-async function publishNtfy(
-  settings: NtfySettings,
-  title: string,
-  text: string,
-  fetchImpl: typeof fetch,
-): Promise<NotificationResult> {
   const url = `${settings.serverUrl}/${encodeURIComponent(settings.publishTopic)}`;
-  for (const part of splitForNtfy(text)) {
+  for (const part of splitForNtfy(payload.message)) {
     const headers: Record<string, string> = {
       ...requestHeaders(settings),
-      Title: title,
+      Title: payload.event,
       Priority: "3",
       Tags: OWN_TAG,
     };
@@ -146,11 +120,10 @@ async function publishNtfy(
   return { platform: "ntfy", success: true };
 }
 
-/** Pause for ms, or until the signal aborts. The abort listener is removed when the pause ends on its own. */
-export function delay(ms: number, signal: AbortSignal): Promise<void> {
+function delay(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
     if (signal.aborted) return resolve();
-    const onAbort = (): void => {
+    const onAbort = () => {
       clearTimeout(timer);
       resolve();
     };
@@ -197,13 +170,16 @@ function readWithIdle(
   });
 }
 
-/** Read the JSON lines of a subscription; cursor.since follows the id of each message, so a reconnect resumes after it. */
+/**
+ * Read newline-delimited JSON from the stream and hand each "message" event to onMessage. Read the JSON lines of a
+ * subscription; cursor.since follows the id of each message, so a reconnect resumes after it.
+ */
 async function readEvents(
   body: ReadableStream<Uint8Array>,
   settings: NtfySettings,
   onMessage: InboundHandler,
-  cursor: { since: string },
   idleMs: number,
+  cursor: { since: string },
 ): Promise<void> {
   const decoder = new TextDecoder();
   const reader = body.getReader();
@@ -278,7 +254,7 @@ export async function runNtfyInbound(options: NtfyInboundOptions): Promise<void>
     }
     failures = 0;
     try {
-      await readEvents(response.body, settings, onMessage, cursor, idleMs);
+      await readEvents(response.body, settings, onMessage, idleMs, cursor);
     } catch (error) {
       if (signal.aborted) return;
       log(`WARN: ntfy stream interrupted: ${String(error)}`);
@@ -293,16 +269,10 @@ export const ntfyAdapter: PlatformAdapter = {
   // The sender is the topic, and every subscriber reads it: a pairing code would open the whole topic.
   allowsPairing: false,
   send: (payload) => sendNtfy(payload),
-  replyInChat: (message, text) => replyNtfyInChat(message, text),
   async startInbound(onMessage, signal, log) {
     const settings = ntfySettings();
     if (!settings) return;
-    if (!settings.token) {
-      log(NTFY_INBOUND_TOKEN_REQUIRED);
-      return;
-    }
-    log(NTFY_INBOUND_TOPIC_WARNING);
-    log("ntfy adapter listener started");
+    for (const warning of ntfyInboundWarnings(settings)) log(warning);
     await runNtfyInbound({ settings, onMessage, signal, log });
   },
 };

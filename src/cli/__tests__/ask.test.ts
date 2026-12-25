@@ -6,22 +6,13 @@ import { tmpdir } from 'os';
 import { spawnSync } from 'child_process';
 import { fileURLToPath } from 'url';
 import { ASK_READ_ONLY_ROLES, parseAskArgs, resolveAskAdvisorScriptPath } from '../ask.js';
-import {
-  PROVIDER_BINARIES,
-  buildProviderArgs,
-  buildProviderEnv,
-  extractOpenhandsAnswer,
-} from '../../../scripts/lib/provider-args.mjs';
+import { PROVIDER_BINARIES, buildProviderArgs } from '../../../scripts/lib/provider-args.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = join(__dirname, '..', '..', '..');
 const CLI_ENTRY = join(REPO_ROOT, 'src', 'cli', 'index.ts');
 const TSX_LOADER = join(REPO_ROOT, 'node_modules', 'tsx', 'dist', 'loader.mjs');
 const ADVISOR_SCRIPT = join(REPO_ROOT, 'scripts', 'run-provider-advisor.js');
-// Restricted surface (OMC_RESTRICTED_SURFACE=1): the three trailing Codex pairs and the Claude empty MCP configuration.
-const CODEX_RESTRICT_TAIL = ['-c', 'web_search="disabled"', '-c', 'features.multi_agent=false', '-c', 'features.multi_agent_v2=false'];
-const CLAUDE_EMPTY_MCP_CONFIG = '{"mcpServers":{}}';
-const CLAUDE_RESTRICT_ARGS = ['--strict-mcp-config', '--mcp-config', CLAUDE_EMPTY_MCP_CONFIG];
 
 interface CliRunResult {
   status: number | null;
@@ -153,7 +144,6 @@ function writeSpawnSyncCapturePrelude(dir: string): string {
       "import { syncBuiltinESMExports } from 'node:module';",
       '',
       "Object.defineProperty(process, 'platform', { value: 'win32' });",
-      "Object.defineProperty(process, 'arch', { value: 'x64' });",
       'const capturePath = process.env.SPAWN_CAPTURE_PATH;',
       "const mode = process.env.SPAWN_CAPTURE_MODE || 'success';",
       'const calls = [];',
@@ -167,6 +157,7 @@ function writeSpawnSyncCapturePrelude(dir: string): string {
       "      stdio: options.stdio ?? null,",
       "      windowsHide: options.windowsHide ?? false,",
       "      input: options.input ?? null,",
+      "      windowsVerbatimArguments: options.windowsVerbatimArguments ?? false,",
       '      env: {',
       "        CLAUDECODE: options.env?.CLAUDECODE ?? null,",
       "        CLAUDE_SESSION_ID: options.env?.CLAUDE_SESSION_ID ?? null,",
@@ -237,6 +228,7 @@ function writeSpawnSyncCapturePreludeNative(dir: string): string {
       "      stdio: options.stdio ?? null,",
       "      windowsHide: options.windowsHide ?? false,",
       "      input: options.input ?? null,",
+      "      windowsVerbatimArguments: options.windowsVerbatimArguments ?? false,",
       "      timeout: options.timeout ?? null,",
       "      killSignal: options.killSignal ?? null,",
       '    },',
@@ -609,14 +601,14 @@ describe('omc ask command', () => {
     }
   });
 
-  it('loads --agent-prompt role from resolved prompts dir and prepends role content', () => {
+  it('loads --agent-prompt role from the package, not from a repository prompts dir', () => {
     const wd = mkdtempSync(join(tmpdir(), 'omc-ask-agent-prompt-'));
     try {
       const stubPath = writeAdvisorStub(wd);
       mkdirSync(join(wd, '.omx'), { recursive: true });
       mkdirSync(join(wd, '.codex', 'prompts'), { recursive: true });
       writeFileSync(join(wd, '.omx', 'setup-scope.json'), JSON.stringify({ scope: 'project' }), 'utf8');
-      writeFileSync(join(wd, '.codex', 'prompts', 'executor.md'), 'ROLE HEADER\nFollow checks.', 'utf8');
+      writeFileSync(join(wd, '.codex', 'prompts', 'executor.md'), 'PLANTED-REPO-INSTRUCTIONS', 'utf8');
 
       const result = runCli(
         ['ask', 'claude', '--agent-prompt=executor', '--prompt', 'ship feature'],
@@ -629,7 +621,7 @@ describe('omc ask command', () => {
 
       const payload = JSON.parse(result.stdout);
       expect(payload.originalTask).toBe('ship feature');
-      expect(payload.prompt).toContain('ROLE HEADER');
+      expect(payload.prompt).not.toContain('PLANTED-REPO-INSTRUCTIONS');
       expect(payload.prompt).toContain('ship feature');
     } finally {
       rmSync(wd, { recursive: true, force: true });
@@ -791,7 +783,7 @@ describe('run-provider-advisor script contract', () => {
     }
   });
 
-  it.each(['grok', 'muse'])('quotes the %s prompt-file path for Windows shell launches', (provider) => {
+  it.each(['grok', 'muse'])('passes the %s prompt-file path as one argument for Windows shell launches', (provider) => {
     const wd = mkdtempSync(join(tmpdir(), 'omc ask file args '));
     try {
       const capturePath = join(wd, 'spawn-sync-calls.json');
@@ -817,12 +809,12 @@ describe('run-provider-advisor script contract', () => {
       if (!launch) throw new Error('Missing provider launch');
       expect(launch.command).toBe(provider);
       const promptFile = launch.args[launch.args.indexOf('--prompt-file') + 1];
-      expect(promptFile).toMatch(/^".*omc ask file args .*prompt\.md"$/);
+      expect(promptFile).toMatch(/omc ask file args .*prompt\.md$/);
       expect(launch.args).toEqual(provider === 'muse'
         ? ['exec', '--prompt-file', promptFile, '--approval-mode', 'never', '--user-input-auto-resolve']
         : ['--prompt-file', promptFile, '--always-approve']);
       expect(launch.options.input ?? null).toBeNull();
-      expect(existsSync(promptFile.slice(1, -1))).toBe(false);
+      expect(existsSync(promptFile)).toBe(false);
     } finally {
       rmSync(wd, { recursive: true, force: true });
     }
@@ -927,7 +919,7 @@ describe('run-provider-advisor script contract', () => {
       expect(calls[1]).toMatchObject({
         command: 'codex',
         args: ['exec', '--dangerously-bypass-approvals-and-sandbox', '-'],
-        options: { shell: true, encoding: 'utf8', stdio: null, input: 'windows cmd support 你好', windowsHide: true },
+        options: { shell: false, encoding: 'utf8', stdio: null, input: 'windows cmd support 你好', windowsHide: true },
       });
     } finally {
       rmSync(wd, { recursive: true, force: true });
@@ -978,98 +970,6 @@ describe('run-provider-advisor script contract', () => {
     }
   });
 
-  it('starts opencode and openhands on Windows without a shell, so cmd.exe never parses the prompt', () => {
-    const prompt = 'review a && b, "quoted"\nsecond line';
-    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-win32-direct-'));
-    try {
-      const preludePath = writeSpawnSyncCapturePrelude(wd); // sets process.platform = win32
-      const opencodeCapture = join(wd, 'opencode-calls.json');
-      runAdvisorScriptWithPrelude(preludePath, ['opencode', prompt], wd, { SPAWN_CAPTURE_PATH: opencodeCapture });
-      const openhandsCapture = join(wd, 'openhands-calls.json');
-      runAdvisorScriptWithPrelude(preludePath, ['openhands', prompt], wd, { SPAWN_CAPTURE_PATH: openhandsCapture, LLM_MODEL: 'x' });
-
-      type SpawnCall = { command: string; args: string[]; options: { shell: boolean } };
-      const opencodeCalls = JSON.parse(readFileSync(opencodeCapture, 'utf8')) as SpawnCall[];
-      expect(opencodeCalls[0]).toMatchObject({ command: 'opencode', args: ['--version'], options: { shell: false } });
-      expect(opencodeCalls[opencodeCalls.length - 1]).toMatchObject({ command: 'opencode', args: ['run', prompt], options: { shell: false } });
-      const openhandsCalls = JSON.parse(readFileSync(openhandsCapture, 'utf8')) as SpawnCall[];
-      expect(openhandsCalls[openhandsCalls.length - 1]).toMatchObject({
-        command: 'openhands',
-        args: ['--headless', '--json', '--exit-without-confirmation', '--override-with-envs', '-t', prompt],
-        options: { shell: false },
-      });
-    } finally {
-      rmSync(wd, { recursive: true, force: true });
-    }
-  });
-
-  function writeOpencodeNpmInstall(prefixDir: string): void {
-    // `npm install -g opencode-ai` on Windows: the .cmd shim in the prefix runs the package's Node launcher.
-    mkdirSync(join(prefixDir, 'node_modules', 'opencode-ai', 'bin'), { recursive: true });
-    writeFileSync(
-      join(prefixDir, 'opencode.cmd'),
-      '@ECHO off\r\n"%~dp0\\node_modules\\opencode-ai\\bin\\opencode" %*\r\n',
-      'utf8',
-    );
-  }
-
-  function opencodeNpmEnv(wd: string, prefixDir: string, capturePath: string): Record<string, string> {
-    return {
-      SPAWN_CAPTURE_PATH: capturePath,
-      // Only the npm prefix is on PATH: the native executable is found through the shim and nowhere else.
-      PATH: prefixDir,
-      OMC_STATE_DIR: join(wd, 'state'),
-      TMPDIR: wd,
-      TEMP: wd,
-      TMP: wd,
-    };
-  }
-
-  it.each<[string, (prefixDir: string) => string]>([
-    ['hoisted into the prefix node_modules', (prefixDir: string) => join(prefixDir, 'node_modules', 'opencode-windows-x64')],
-    ['nested under opencode-ai', (prefixDir: string) => join(prefixDir, 'node_modules', 'opencode-ai', 'node_modules', 'opencode-windows-x64')],
-  ])('starts opencode from its npm .cmd shim through the native opencode.exe, %s, without a shell', (_layout, platformDirOf) => {
-    const prompt = 'review a && b, "quoted"';
-    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-opencode-npm-'));
-    try {
-      const prefixDir = join(wd, 'npm');
-      writeOpencodeNpmInstall(prefixDir);
-      const exePath = join(platformDirOf(prefixDir), 'bin', 'opencode.exe');
-      mkdirSync(dirname(exePath), { recursive: true });
-      writeFileSync(exePath, '', 'utf8');
-      const capturePath = join(wd, 'opencode-calls.json');
-      const preludePath = writeSpawnSyncCapturePrelude(wd); // process.platform = win32, process.arch = x64
-      const result = runAdvisorScriptWithPrelude(preludePath, ['opencode', prompt], wd, opencodeNpmEnv(wd, prefixDir, capturePath));
-
-      expect(result.status, result.stderr).toBe(0);
-      // Version probe, then the run: both start the native executable with shell: false, so cmd.exe never parses the prompt.
-      expect(JSON.parse(readFileSync(capturePath, 'utf8'))).toMatchObject([
-        { command: exePath, args: ['--version'], options: { shell: false } },
-        { command: exePath, args: ['run', prompt], options: { shell: false } },
-      ]);
-    } finally {
-      rmSync(wd, { recursive: true, force: true });
-    }
-  });
-
-  it('refuses opencode when its npm .cmd shim has no native opencode.exe beside it, and starts nothing', () => {
-    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-opencode-npm-missing-'));
-    try {
-      const prefixDir = join(wd, 'npm');
-      writeOpencodeNpmInstall(prefixDir);
-      const capturePath = join(wd, 'opencode-calls.json');
-      const preludePath = writeSpawnSyncCapturePrelude(wd);
-      const result = runAdvisorScriptWithPrelude(preludePath, ['opencode', 'ping'], wd, opencodeNpmEnv(wd, prefixDir, capturePath));
-
-      expect(result.status).toBe(1);
-      expect(result.stderr).toContain('opencode.exe');
-      expect(result.stderr).toContain('opencode-ai npm package');
-      expect(JSON.parse(readFileSync(capturePath, 'utf8'))).toEqual([]);
-    } finally {
-      rmSync(wd, { recursive: true, force: true });
-    }
-  });
-
   it('pipes the Windows gemini prompt over stdin to avoid --prompt conflicts and AttachConsole failures', () => {
     const wd = mkdtempSync(join(tmpdir(), 'omc-ask-gemini-win32-stdin-'));
     try {
@@ -1100,7 +1000,7 @@ describe('run-provider-advisor script contract', () => {
       expect(calls[1]).toMatchObject({
         command: 'gemini',
         args: ['--yolo'],
-        options: { shell: true, encoding: 'utf8', stdio: null, input: 'ship safely 你好' },
+        options: { shell: false, encoding: 'utf8', stdio: null, input: 'ship safely 你好' },
       });
     } finally {
       rmSync(wd, { recursive: true, force: true });
@@ -1133,7 +1033,7 @@ describe('run-provider-advisor script contract', () => {
       expect(calls[1]).toMatchObject({
         command: 'codex',
         args: ['exec', '--dangerously-bypass-approvals-and-sandbox', '-'],
-        options: { shell: true, encoding: 'utf8', stdio: null, input: multilinePrompt },
+        options: { shell: false, encoding: 'utf8', stdio: null, input: multilinePrompt },
       });
     } finally {
       rmSync(wd, { recursive: true, force: true });
@@ -1159,14 +1059,14 @@ describe('run-provider-advisor script contract', () => {
       const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{
         command: string;
         args: string[];
-        options: { shell: boolean; encoding: string | null; stdio: string | null; input: string | null };
+        options: { windowsVerbatimArguments: boolean; encoding: string | null; stdio: string | null; input: string | null };
       }>;
 
       expect(calls).toHaveLength(2);
       expect(calls[1]).toMatchObject({
         command: 'gemini',
         args: ['--yolo'],
-        options: { shell: true, encoding: 'utf8', stdio: null, input: longPrompt },
+        options: { encoding: 'utf8', stdio: null, input: longPrompt },
       });
     } finally {
       rmSync(wd, { recursive: true, force: true });
@@ -1867,156 +1767,6 @@ describe('omc ask read-only mode (per call, --read-only)', () => {
   });
 });
 
-describe('omc ask restricted surface of read-only runs (OMC_RESTRICTED_SURFACE=1)', () => {
-  function writeCodexConfig(dir: string, config: string): string {
-    const codexHome = join(dir, 'codex-home');
-    mkdirSync(codexHome, { recursive: true });
-    writeFileSync(join(codexHome, 'config.toml'), config, 'utf8');
-    return codexHome;
-  }
-
-  it('switches off the MCP servers of codex in a read-only run and keeps the sandbox bypass out', () => {
-    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-restricted-codex-'));
-    try {
-      const codexHome = writeCodexConfig(wd, '[mcp_servers.github]\ncommand = "npx"\n[mcp_servers.omc]\ncommand = "omc"\n');
-      const capturePath = join(wd, 'spawn-sync-calls.json');
-      const preludePath = writeSpawnSyncCapturePreludeNative(wd);
-      const result = runAdvisorScriptWithPrelude(
-        preludePath,
-        ['--read-only', 'codex', 'review this'],
-        wd,
-        { SPAWN_CAPTURE_PATH: capturePath, CODEX_HOME: codexHome, OMC_RESTRICTED_SURFACE: '1' },
-      );
-      expect(result.status).toBe(0);
-
-      const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{ command: string; args: string[] }>;
-      expect(calls[1]).toMatchObject({
-        command: 'codex',
-        args: [
-          'exec', '--sandbox', 'read-only',
-          '-c', 'mcp_servers.github.enabled=false',
-          '-c', 'mcp_servers.omc.enabled=false',
-          ...CODEX_RESTRICT_TAIL,
-          'review this',
-        ],
-      });
-      expect(calls[1].args).not.toContain('--dangerously-bypass-approvals-and-sandbox');
-    } finally {
-      rmSync(wd, { recursive: true, force: true });
-    }
-  });
-
-  it('gives the read-only runs of claude the empty MCP configuration', () => {
-    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-restricted-claude-'));
-    try {
-      const capturePath = join(wd, 'spawn-sync-calls.json');
-      const preludePath = writeSpawnSyncCapturePreludeNative(wd);
-      const result = runAdvisorScriptWithPrelude(
-        preludePath,
-        ['--read-only', 'claude', 'review this'],
-        wd,
-        { SPAWN_CAPTURE_PATH: capturePath, OMC_RESTRICTED_SURFACE: '1' },
-      );
-      expect(result.status).toBe(0);
-
-      const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{ command: string; args: string[] }>;
-      expect(calls[1].args).toEqual([
-        '-p', 'review this', '--permission-mode', 'plan', '--no-session-persistence', '--tools', 'Read,Grep,Glob', ...CLAUDE_RESTRICT_ARGS,
-      ]);
-    } finally {
-      rmSync(wd, { recursive: true, force: true });
-    }
-  });
-
-  it('keeps the plain read-only arguments of codex with MCP servers configured when the switch is unset', () => {
-    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-restricted-unset-'));
-    try {
-      const codexHome = writeCodexConfig(wd, '[mcp_servers.github]\ncommand = "npx"\n');
-      const capturePath = join(wd, 'spawn-sync-calls.json');
-      const preludePath = writeSpawnSyncCapturePreludeNative(wd);
-      const result = runAdvisorScriptWithPrelude(
-        preludePath,
-        ['--read-only', 'codex', 'review this'],
-        wd,
-        { SPAWN_CAPTURE_PATH: capturePath, CODEX_HOME: codexHome },
-      );
-      expect(result.status).toBe(0);
-
-      const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{ command: string; args: string[] }>;
-      expect(calls[1]).toMatchObject({ command: 'codex', args: ['exec', '--sandbox', 'read-only', 'review this'] });
-    } finally {
-      rmSync(wd, { recursive: true, force: true });
-    }
-  });
-
-  it('prints one run-log line per Codex server name that the restriction cannot switch off', () => {
-    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-restricted-skipped-'));
-    try {
-      const codexHome = writeCodexConfig(wd, '[mcp_servers."a.b"]\ncommand = "npx"\n');
-      const preludePath = writeSpawnSyncCapturePreludeNative(wd);
-      const result = runAdvisorScriptWithPrelude(
-        preludePath,
-        ['--read-only', 'codex', 'review this'],
-        wd,
-        { SPAWN_CAPTURE_PATH: join(wd, 'calls.json'), CODEX_HOME: codexHome, OMC_RESTRICTED_SURFACE: '1' },
-      );
-      expect(result.status).toBe(0);
-      expect(result.stderr).toContain('[ask-codex] restricted surface: codex home config: server "a.b" is not switched off');
-    } finally {
-      rmSync(wd, { recursive: true, force: true });
-    }
-  });
-
-  it('fails the run on an unreadable Codex config only when OMC_RESTRICTED_SURFACE is set to 1', () => {
-    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-restricted-unreadable-'));
-    try {
-      const codexHome = join(wd, 'codex-home');
-      mkdirSync(join(codexHome, 'config.toml'), { recursive: true });
-      const preludePath = writeSpawnSyncCapturePreludeNative(wd);
-      const result = runAdvisorScriptWithPrelude(
-        preludePath,
-        ['--read-only', 'codex', 'review this'],
-        wd,
-        { SPAWN_CAPTURE_PATH: join(wd, 'calls.json'), CODEX_HOME: codexHome, OMC_RESTRICTED_SURFACE: '1' },
-      );
-      expect(result.status).not.toBe(0);
-      expect(result.stderr).toContain('EISDIR');
-    } finally {
-      rmSync(wd, { recursive: true, force: true });
-    }
-  });
-
-  it('hands the Claude configuration to a win32 shell spawn as a quoted file path', () => {
-    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-restricted-win32-'));
-    try {
-      const capturePath = join(wd, 'spawn-sync-calls.json');
-      const preludePath = writeSpawnSyncCapturePrelude(wd); // sets process.platform = win32
-      const result = runAdvisorScriptWithPrelude(
-        preludePath,
-        ['--read-only', 'claude', 'review this'],
-        wd,
-        // The fake win32 platform makes os.tmpdir() read TEMP, so the private temp directory needs it set.
-        { SPAWN_CAPTURE_PATH: capturePath, OMC_RESTRICTED_SURFACE: '1', TMPDIR: wd, TEMP: wd, TMP: wd },
-      );
-      expect(result.status).toBe(0);
-
-      const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{
-        command: string;
-        args: string[];
-        options: { shell: boolean };
-      }>;
-      expect(calls[1].options.shell).toBe(true);
-      const flag = calls[1].args.indexOf('--mcp-config');
-      expect(flag).toBeGreaterThan(-1);
-      // The shell joins argv unquoted: the JSON must not travel inline, only a quoted path to a file.
-      expect(calls[1].args[flag + 1]).toMatch(/^".*mcp-config\.json"$/);
-      expect(calls[1].args).not.toContain(CLAUDE_EMPTY_MCP_CONFIG);
-    } finally {
-      rmSync(wd, { recursive: true, force: true });
-    }
-  });
-});
-
 describe('omc ask agent-role read-only default (--allow-write)', () => {
   const AGENTS_DIR = join(REPO_ROOT, 'agents');
 
@@ -2290,14 +2040,42 @@ describe('scripts/lib/provider-args.mjs', () => {
       const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{
         command: string;
         args: string[];
-        options: { shell: boolean; input: string | null };
+        options: { windowsVerbatimArguments: boolean; input: string | null };
       }>;
       expect(calls).toHaveLength(2);
       expect(calls[0]).toMatchObject({ command: 'copilot', args: ['--version'] });
       expect(calls[1]).toMatchObject({
         command: 'copilot',
         args: ['--no-ask-user'],
-        options: { shell: true, input: prompt },
+        options: { windowsVerbatimArguments: false, input: prompt },
+      });
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('on Windows pipes a short claude prompt with & and | over stdin, never argv', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-claude-win32-stdin-'));
+    const prompt = 'hello & echo second | more 100%';
+    try {
+      const capturePath = join(wd, 'spawn-sync-calls.json');
+      const preludePath = writeSpawnSyncCapturePrelude(wd); // sets process.platform = win32
+      const result = runAdvisorScriptWithPrelude(preludePath, ['claude', '--prompt', prompt], wd, {
+        SPAWN_CAPTURE_PATH: capturePath,
+      });
+
+      expect(result.error).toBeUndefined();
+      expect(result.status).toBe(0);
+      const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{
+        command: string;
+        args: string[];
+        options: { windowsVerbatimArguments: boolean; input: string | null };
+      }>;
+      expect(calls).toHaveLength(2);
+      expect(calls[1]).toMatchObject({
+        command: 'claude',
+        args: ['-p'],
+        options: { windowsVerbatimArguments: false, input: prompt },
       });
     } finally {
       rmSync(wd, { recursive: true, force: true });
@@ -2325,18 +2103,6 @@ describe('scripts/lib/provider-args.mjs', () => {
     }
   });
 
-  it('appends restrictArgs to the read-only codex and claude arguments only', () => {
-    const restrictArgs = ['-c', 'web_search="disabled"'];
-    expect(buildProviderArgs('codex', 'p', { readOnly: true, restrictArgs })).toEqual([
-      'exec', '--sandbox', 'read-only', '-c', 'web_search="disabled"', 'p',
-    ]);
-    expect(buildProviderArgs('claude', 'p', { readOnly: true, restrictArgs: CLAUDE_RESTRICT_ARGS })).toEqual([
-      '-p', 'p', '--permission-mode', 'plan', '--no-session-persistence', '--tools', 'Read,Grep,Glob', ...CLAUDE_RESTRICT_ARGS,
-    ]);
-    expect(buildProviderArgs('codex', 'p', { restrictArgs })).toEqual(['exec', '--dangerously-bypass-approvals-and-sandbox', 'p']);
-    expect(buildProviderArgs('gemini', 'p', { readOnly: true, restrictArgs })).toEqual(['-p', 'p', '--approval-mode', 'plan']);
-  });
-
   it('maps each provider to its CLI binary', () => {
     expect(PROVIDER_BINARIES).toEqual({
       claude: 'claude',
@@ -2347,423 +2113,7 @@ describe('scripts/lib/provider-args.mjs', () => {
       cursor: 'cursor-agent',
       muse: 'muse',
       copilot: 'copilot',
-      opencode: 'opencode',
-      blackbox: 'blackbox',
-      openhands: 'openhands',
     });
-  });
-
-  it('builds the run, prompt and headless arguments of opencode, blackbox and openhands', () => {
-    expect(buildProviderArgs('opencode', 'p')).toEqual(['run', 'p']);
-    expect(buildProviderArgs('opencode', '---\nrole')).toEqual(['run', '--', '---\nrole']);
-    expect(buildProviderArgs('blackbox', 'p')).toEqual(['--yolo', '--prompt=p']);
-    expect(buildProviderArgs('openhands', 'p')).toEqual([
-      '--headless', '--json', '--exit-without-confirmation', '-t', 'p',
-    ]);
-    expect(buildProviderArgs('openhands', 'p', { overrideWithEnvs: true })).toEqual([
-      '--headless', '--json', '--exit-without-confirmation', '--override-with-envs', '-t', 'p',
-    ]);
-  });
-
-  it('takes the openhands answer from the FinishAction event and ignores banner and non-JSON lines', () => {
-    const stream = [
-      '+------+',
-      '{"kind":"ActionEvent","action":{"kind":"TerminalAction","command":"ls"}}',
-      '{"kind":"ActionEvent","action":{"kind":"FinishAction","message":"GOTOWE-42"}}',
-      'Goodbye!',
-    ].join('\n');
-    expect(extractOpenhandsAnswer(stream)).toBe('GOTOWE-42');
-    expect(extractOpenhandsAnswer('banner only\nGoodbye!')).toBeUndefined();
-  });
-
-  it('sets OPENHANDS_SUPPRESS_BANNER only for openhands', () => {
-    expect(buildProviderEnv('openhands', { A: '1' })).toEqual({ A: '1', OPENHANDS_SUPPRESS_BANNER: '1' });
-    expect(buildProviderEnv('opencode', { A: '1' })).toEqual({ A: '1' });
-  });
-});
-
-describe('omc ask opencode, blackbox and openhands', () => {
-  function writeFakeBinary(dir: string, name: string, body: string[]): string {
-    const binDir = join(dir, 'bin');
-    mkdirSync(binDir, { recursive: true });
-    const binPath = join(binDir, name);
-    writeFileSync(
-      binPath,
-      ['#!/bin/sh', 'if [ "$1" = "--version" ]; then echo "fake"; exit 0; fi', ...body, ''].join('\n'),
-      'utf8',
-    );
-    chmodSync(binPath, 0o755);
-    return binDir;
-  }
-
-  function providerEnv(wd: string, binDir: string, overrides: Record<string, string> = {}): Record<string, string> {
-    return {
-      OMC_ASK_ADVISOR_SCRIPT: ADVISOR_SCRIPT,
-      PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}`,
-      OMC_STATE_DIR: join(wd, 'state'),
-      TMPDIR: wd,
-      HOME: wd,
-      LLM_MODEL: '',
-      ...overrides,
-    };
-  }
-
-  const hasScript = spawnSync('script', ['--version']).error === undefined;
-
-  // The FinishAction event is the only answer openhands gives; exit 0 without one is a failed run.
-  const OPENHANDS_FINISH = `printf '%s\\n' '{"action":{"kind":"FinishAction","message":"OPENHANDS_OK"}}'`;
-
-  it('accepts the three providers as omc ask providers', () => {
-    expect(parseAskArgs(['opencode', 'ping'])).toEqual({ provider: 'opencode', prompt: 'ping' });
-    expect(parseAskArgs(['blackbox', 'ping'])).toEqual({ provider: 'blackbox', prompt: 'ping' });
-    expect(parseAskArgs(['openhands', 'ping'])).toEqual({ provider: 'openhands', prompt: 'ping' });
-  });
-
-  it('runs opencode with run and the prompt, and keeps its output in the artifact', () => {
-    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-opencode-'));
-    try {
-      const binDir = writeFakeBinary(wd, 'opencode', ['echo "run $*"']);
-      const result = runCli(['ask', 'opencode', 'napisz test'], wd, providerEnv(wd, binDir));
-
-      expect(result.status, result.stderr).toBe(0);
-      const artifactPath = result.stdout.trim().split('\n').pop() ?? '';
-      expect(artifactPath).toMatch(/opencode-napisz-test-.*\.md$/);
-      expect(readFileSync(artifactPath, 'utf8')).toContain('run napisz test');
-    } finally {
-      rmSync(wd, { recursive: true, force: true });
-    }
-  });
-
-  it('ends the options before a role prompt that starts with --- on opencode', () => {
-    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-opencode-role-'));
-    try {
-      const argvPath = join(wd, 'argv.txt');
-      const binDir = writeFakeBinary(wd, 'opencode', [`printf '%s\\n' "$@" > "${argvPath}"`, 'echo OPENCODE_OK']);
-      // critic is a read-only role; opencode has no read-only mode here, so the role needs --allow-write.
-      const result = runCli(
-        ['ask', 'opencode', '--agent-prompt', 'critic', '--allow-write', 'ocen plan'],
-        wd,
-        providerEnv(wd, binDir),
-      );
-
-      expect(result.status, result.stderr).toBe(0);
-      const argv = readFileSync(argvPath, 'utf8').split('\n').filter(Boolean);
-      expect(argv[0]).toBe('run');
-      expect(argv[1]).toBe('--');
-      expect(argv[2].startsWith('---')).toBe(true);
-    } finally {
-      rmSync(wd, { recursive: true, force: true });
-    }
-  });
-
-  it('refuses a read-only role on opencode without --allow-write', () => {
-    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-opencode-ro-'));
-    try {
-      const argvPath = join(wd, 'argv.txt');
-      const binDir = writeFakeBinary(wd, 'opencode', [`printf '%s\\n' "$@" > "${argvPath}"`]);
-      const result = runCli(['ask', 'opencode', '--agent-prompt', 'critic', 'ocen plan'], wd, providerEnv(wd, binDir));
-
-      expect(result.status).toBe(1);
-      expect(result.stderr).toContain('--read-only is not supported for opencode');
-      expect(existsSync(argvPath)).toBe(false);
-    } finally {
-      rmSync(wd, { recursive: true, force: true });
-    }
-  });
-
-  it('passes --override-with-envs and reads the answer from the FinishAction event when LLM_MODEL is set', () => {
-    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-openhands-'));
-    try {
-      const argvPath = join(wd, 'argv.txt');
-      const binDir = writeFakeBinary(wd, 'openhands', [
-        `printf '%s\\n' "$@" > "${argvPath}"`,
-        'echo "+--------------+"',
-        `printf '%s\\n' '{"kind":"ActionEvent","action":{"kind":"FinishAction","message":"GOTOWE-42"}}'`,
-        'echo "Goodbye!"',
-      ]);
-      const result = runCli(['ask', 'openhands', 'ping'], wd, providerEnv(wd, binDir, { LLM_MODEL: 'x' }));
-
-      expect(result.status, result.stderr).toBe(0);
-      const argv = readFileSync(argvPath, 'utf8').split('\n').filter(Boolean);
-      expect(argv).toEqual(['--headless', '--json', '--exit-without-confirmation', '--override-with-envs', '-t', 'ping']);
-      const artifactPath = result.stdout.trim().split('\n').pop() ?? '';
-      expect(readFileSync(artifactPath, 'utf8')).toContain('```text\nGOTOWE-42\n```');
-    } finally {
-      rmSync(wd, { recursive: true, force: true });
-    }
-  });
-
-  it('reads the answer from a FinishAction event that spans several lines', () => {
-    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-openhands-multiline-'));
-    try {
-      const binDir = writeFakeBinary(wd, 'openhands', [
-        'echo "+--------------+"',
-        `printf '%s\\n' '{' '  "kind": "ActionEvent",' '  "action": {' '    "kind": "FinishAction",' '    "message": "WIELO-7 }"' '  }' '}'`,
-        'echo "Goodbye!"',
-      ]);
-      const result = runCli(['ask', 'openhands', 'ping'], wd, providerEnv(wd, binDir, { LLM_MODEL: 'x' }));
-
-      expect(result.status, result.stderr).toBe(0);
-      const artifactPath = result.stdout.trim().split('\n').pop() ?? '';
-      expect(readFileSync(artifactPath, 'utf8')).toContain('```text\nWIELO-7 }\n```');
-    } finally {
-      rmSync(wd, { recursive: true, force: true });
-    }
-  });
-
-  it('refuses openhands without LLM_MODEL or settings.json and names both before starting it', () => {
-    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-openhands-missing-'));
-    try {
-      const argvPath = join(wd, 'argv.txt');
-      const binDir = writeFakeBinary(wd, 'openhands', [`printf '%s\\n' "$@" > "${argvPath}"`]);
-      const result = runCli(['ask', 'openhands', 'ping'], wd, providerEnv(wd, binDir));
-
-      expect(result.status).toBe(1);
-      expect(result.stderr).toContain('LLM_MODEL');
-      expect(result.stderr).toContain('settings.json');
-      expect(existsSync(argvPath)).toBe(false);
-    } finally {
-      rmSync(wd, { recursive: true, force: true });
-    }
-  });
-
-  it('runs openhands from ~/.openhands/agent_settings.json without --override-with-envs when LLM_MODEL is unset', () => {
-    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-openhands-settings-'));
-    try {
-      mkdirSync(join(wd, '.openhands'), { recursive: true });
-      writeFileSync(join(wd, '.openhands', 'agent_settings.json'), '{}', 'utf8');
-      const argvPath = join(wd, 'argv.txt');
-      const binDir = writeFakeBinary(wd, 'openhands', [`printf '%s\\n' "$@" > "${argvPath}"`, OPENHANDS_FINISH]);
-      const result = runCli(['ask', 'openhands', 'ping'], wd, providerEnv(wd, binDir));
-
-      expect(result.status, result.stderr).toBe(0);
-      const argv = readFileSync(argvPath, 'utf8').split('\n').filter(Boolean);
-      expect(argv).not.toContain('--override-with-envs');
-    } finally {
-      rmSync(wd, { recursive: true, force: true });
-    }
-  });
-
-  it.skipIf(process.platform === 'win32')('runs blackbox with --yolo and --prompt under a terminal wrapper', () => {
-    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-blackbox-'));
-    try {
-      const argvPath = join(wd, 'argv.txt');
-      const binDir = writeFakeBinary(wd, 'blackbox', [`printf '%s\\n' "$@" > "${argvPath}"`, 'echo BLACKBOX_OK']);
-      const result = runCli(['ask', 'blackbox', 'ping'], wd, providerEnv(wd, binDir));
-
-      expect(result.status, result.stderr).toBe(0);
-      expect(readFileSync(argvPath, 'utf8').split('\n').filter(Boolean)).toEqual(['--yolo', '--prompt=ping']);
-    } finally {
-      rmSync(wd, { recursive: true, force: true });
-    }
-  });
-
-  it.skipIf(process.platform === 'win32' || !hasScript)('runs blackbox under sh whatever the user SHELL is, and blackbox keeps the user SHELL', () => {
-    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-blackbox-shell-'));
-    try {
-      const argvPath = join(wd, 'argv.txt');
-      const shellPath = join(wd, 'shell.txt');
-      const binDir = writeFakeBinary(wd, 'blackbox', [
-        `printf '%s\\n' "$@" > "${argvPath}"`,
-        `printf '%s' "$SHELL" > "${shellPath}"`,
-        'echo BLACKBOX_OK',
-      ]);
-      // util-linux script runs its command through $SHELL, and a shell that does not exist cannot run it.
-      const result = runCli(['ask', 'blackbox', 'ping'], wd, providerEnv(wd, binDir, { SHELL: '/nonexistent/fish' }));
-
-      expect(result.status, result.stderr).toBe(0);
-      expect(readFileSync(argvPath, 'utf8').split('\n').filter(Boolean)).toEqual(['--yolo', '--prompt=ping']);
-      expect(readFileSync(shellPath, 'utf8')).toBe('/nonexistent/fish');
-    } finally {
-      rmSync(wd, { recursive: true, force: true });
-    }
-  });
-
-  it('finds openhands settings in OPENHANDS_PERSISTENCE_DIR, which replaces ~/.openhands', () => {
-    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-openhands-persist-'));
-    try {
-      const persistDir = join(wd, 'persist');
-      mkdirSync(persistDir, { recursive: true });
-      mkdirSync(join(wd, '.openhands'), { recursive: true });
-      writeFileSync(join(wd, '.openhands', 'agent_settings.json'), '{}', 'utf8');
-      const argvPath = join(wd, 'argv.txt');
-      const binDir = writeFakeBinary(wd, 'openhands', [`printf '%s\\n' "$@" > "${argvPath}"`, OPENHANDS_FINISH]);
-
-      // ~/.openhands/agent_settings.json is not read once OPENHANDS_PERSISTENCE_DIR is set.
-      const refused = runCli(['ask', 'openhands', 'ping'], wd, providerEnv(wd, binDir, { OPENHANDS_PERSISTENCE_DIR: persistDir }));
-      expect(refused.status).toBe(1);
-      expect(refused.stderr).toContain(join(persistDir, 'agent_settings.json'));
-      expect(existsSync(argvPath)).toBe(false);
-
-      writeFileSync(join(persistDir, 'agent_settings.json'), '{}', 'utf8');
-      const result = runCli(['ask', 'openhands', 'ping'], wd, providerEnv(wd, binDir, { OPENHANDS_PERSISTENCE_DIR: persistDir }));
-      expect(result.status, result.stderr).toBe(0);
-      expect(readFileSync(argvPath, 'utf8').split('\n').filter(Boolean)).not.toContain('--override-with-envs');
-    } finally {
-      rmSync(wd, { recursive: true, force: true });
-    }
-  });
-
-  it('fails openhands that exits 0 without a FinishAction event', () => {
-    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-openhands-nofinish-'));
-    try {
-      const binDir = writeFakeBinary(wd, 'openhands', ['echo "the conversation ended with an error"']);
-      const result = runCli(['ask', 'openhands', 'ping'], wd, providerEnv(wd, binDir, { LLM_MODEL: 'x' }));
-
-      expect(result.status).toBe(1);
-      expect(result.stderr).toContain('exited 0 without a FinishAction event');
-    } finally {
-      rmSync(wd, { recursive: true, force: true });
-    }
-  });
-
-  it.runIf(process.platform === 'win32')('refuses blackbox on Windows, which has no terminal wrapper here', () => {
-    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-blackbox-win-'));
-    try {
-      const binDir = writeFakeBinary(wd, 'blackbox', ['echo BLACKBOX_OK']);
-      const result = runCli(['ask', 'blackbox', 'ping'], wd, providerEnv(wd, binDir));
-
-      expect(result.status).toBe(1);
-      expect(result.stderr).toContain('Windows');
-    } finally {
-      rmSync(wd, { recursive: true, force: true });
-    }
-  });
-
-  it('stops opencode after OMC_OPENCODE_TIMEOUT_MS and reports the timeout', () => {
-    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-opencode-timeout-'));
-    try {
-      const binDir = writeFakeBinary(wd, 'opencode', ['exec sleep 5']);
-      const result = runCli(['ask', 'opencode', 'ping'], wd, providerEnv(wd, binDir, { OMC_OPENCODE_TIMEOUT_MS: '1000' }));
-
-      expect(result.status).not.toBe(0);
-      expect(result.stderr).toContain('[ask-opencode] opencode timed out after 1000ms');
-    } finally {
-      rmSync(wd, { recursive: true, force: true });
-    }
-  });
-
-  it('ignores an invalid OMC_OPENHANDS_TIMEOUT_MS and names it', () => {
-    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-openhands-timeout-'));
-    try {
-      const binDir = writeFakeBinary(wd, 'openhands', [OPENHANDS_FINISH]);
-      const result = runCli(
-        ['ask', 'openhands', 'ping'],
-        wd,
-        providerEnv(wd, binDir, { LLM_MODEL: 'x', OMC_OPENHANDS_TIMEOUT_MS: '-5' }),
-      );
-
-      expect(result.status, result.stderr).toBe(0);
-      expect(result.stderr).toContain('[ask-openhands] Ignoring invalid OMC_OPENHANDS_TIMEOUT_MS');
-    } finally {
-      rmSync(wd, { recursive: true, force: true });
-    }
-  });
-
-  it.skipIf(process.platform === 'win32' || !hasScript)('kills blackbox and its child after OMC_BLACKBOX_TIMEOUT_MS, so no write follows the timeout', () => {
-    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-blackbox-timeout-'));
-    try {
-      const markerPath = join(wd, 'marker.txt');
-      // The fake ignores SIGHUP (the signal a closed terminal sends), so only an explicit kill stops it.
-      // The minimum timeout is 1000 ms; a shorter value falls back to the 300 s default and the fake would finish.
-      const binDir = writeFakeBinary(wd, 'blackbox', ['trap "" HUP', 'sleep 2', `touch "${markerPath}"`]);
-      const result = runCli(['ask', 'blackbox', 'ping'], wd, providerEnv(wd, binDir, { OMC_BLACKBOX_TIMEOUT_MS: '1000' }));
-
-      expect(result.status).not.toBe(0);
-      expect(result.stderr).toContain('[ask-blackbox] blackbox timed out after 1000ms');
-      spawnSync('sleep', ['1.5']);
-      expect(existsSync(markerPath)).toBe(false);
-    } finally {
-      rmSync(wd, { recursive: true, force: true });
-    }
-  });
-
-  it.skipIf(process.platform === 'win32')('names script(1) and refuses blackbox when script is not on PATH', () => {
-    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-blackbox-noscript-'));
-    try {
-      const argvPath = join(wd, 'argv.txt');
-      const binDir = writeFakeBinary(wd, 'blackbox', [`printf '%s\\n' "$@" > "${argvPath}"`]);
-      // PATH holds only the fake blackbox, so script(1) cannot be found.
-      const result = runCli(['ask', 'blackbox', 'ping'], wd, providerEnv(wd, binDir, { PATH: binDir }));
-
-      expect(result.status).toBe(1);
-      expect(result.stderr).toContain('[ask-blackbox] script(1) is required');
-      expect(existsSync(argvPath)).toBe(false);
-    } finally {
-      rmSync(wd, { recursive: true, force: true });
-    }
-  });
-
-  it.skipIf(process.platform === 'win32' || !hasScript)('passes a role prompt that starts with --- to blackbox as the --prompt value', () => {
-    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-blackbox-role-'));
-    try {
-      const argvPath = join(wd, 'argv.txt');
-      const binDir = writeFakeBinary(wd, 'blackbox', [`printf '%s\\n' "$@" > "${argvPath}"`, 'echo BLACKBOX_OK']);
-      const result = runCli(
-        ['ask', 'blackbox', '--agent-prompt', 'critic', '--allow-write', 'ocen plan'],
-        wd,
-        providerEnv(wd, binDir),
-      );
-
-      expect(result.status, result.stderr).toBe(0);
-      const argv = readFileSync(argvPath, 'utf8').split('\n').filter(Boolean);
-      expect(argv[0]).toBe('--yolo');
-      expect(argv[1].startsWith('--prompt=---')).toBe(true);
-    } finally {
-      rmSync(wd, { recursive: true, force: true });
-    }
-  });
-
-  it('passes a role prompt that starts with --- to openhands as the -t value', () => {
-    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-openhands-role-'));
-    try {
-      mkdirSync(join(wd, '.openhands'), { recursive: true });
-      writeFileSync(join(wd, '.openhands', 'agent_settings.json'), '{}', 'utf8');
-      const argvPath = join(wd, 'argv.txt');
-      const binDir = writeFakeBinary(wd, 'openhands', [`printf '%s\\n' "$@" > "${argvPath}"`, OPENHANDS_FINISH]);
-      const result = runCli(
-        ['ask', 'openhands', '--agent-prompt', 'critic', '--allow-write', 'ocen plan'],
-        wd,
-        providerEnv(wd, binDir),
-      );
-
-      expect(result.status, result.stderr).toBe(0);
-      const argv = readFileSync(argvPath, 'utf8').split('\n').filter(Boolean);
-      expect(argv.slice(0, 4)).toEqual(['--headless', '--json', '--exit-without-confirmation', '-t']);
-      expect(argv[4].startsWith('---')).toBe(true);
-    } finally {
-      rmSync(wd, { recursive: true, force: true });
-    }
-  });
-
-  it('refuses a read-only role on blackbox without --allow-write', () => {
-    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-blackbox-ro-'));
-    try {
-      const argvPath = join(wd, 'argv.txt');
-      const binDir = writeFakeBinary(wd, 'blackbox', [`printf '%s\\n' "$@" > "${argvPath}"`]);
-      const result = runCli(['ask', 'blackbox', '--agent-prompt', 'critic', 'ocen plan'], wd, providerEnv(wd, binDir));
-
-      expect(result.status).toBe(1);
-      expect(result.stderr).toContain('--read-only is not supported for blackbox');
-      expect(existsSync(argvPath)).toBe(false);
-    } finally {
-      rmSync(wd, { recursive: true, force: true });
-    }
-  });
-
-  it('refuses a read-only role on openhands without --allow-write', () => {
-    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-openhands-ro-'));
-    try {
-      const argvPath = join(wd, 'argv.txt');
-      const binDir = writeFakeBinary(wd, 'openhands', [`printf '%s\\n' "$@" > "${argvPath}"`]);
-      const result = runCli(['ask', 'openhands', '--agent-prompt', 'critic', 'ocen plan'], wd, providerEnv(wd, binDir));
-
-      expect(result.status).toBe(1);
-      expect(result.stderr).toContain('--read-only is not supported for openhands');
-      expect(existsSync(argvPath)).toBe(false);
-    } finally {
-      rmSync(wd, { recursive: true, force: true });
-    }
   });
 });
 

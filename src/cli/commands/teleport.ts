@@ -26,8 +26,6 @@ export interface TeleportOptions {
   base?: string;
   noCd?: boolean;
   json?: boolean;
-  /** The directory the repository is read from. The process directory when absent. */
-  cwd?: string;
 }
 
 export interface TeleportResult {
@@ -342,16 +340,14 @@ function sanitize(str: string, maxLen: number = 30): string {
 /**
  * Get current git repo info
  */
-function getCurrentRepo(cwd?: string): { owner: string; repo: string; root: string; provider: ProviderName } | null {
+function getCurrentRepo(): { owner: string; repo: string; root: string; provider: ProviderName } | null {
   try {
     const root = execFileSync('git', ['rev-parse', '--show-toplevel'], {
-      cwd,
       encoding: 'utf-8',
       timeout: 5000,
       windowsHide: true,
     }).trim();
     const remoteUrl = execFileSync('git', ['remote', 'get-url', 'origin'], {
-      cwd,
       encoding: 'utf-8',
       timeout: 5000,
       windowsHide: true,
@@ -504,7 +500,7 @@ export async function teleportCommand(
   const worktreeRoot = options.worktreePath || DEFAULT_WORKTREE_ROOT;
 
   // Get current repo info
-  const currentRepo = getCurrentRepo(options.cwd);
+  const currentRepo = getCurrentRepo();
   if (!currentRepo) {
     const error = 'Not in a git repository. Run this command from within a git repo.';
     if (!options.json) {

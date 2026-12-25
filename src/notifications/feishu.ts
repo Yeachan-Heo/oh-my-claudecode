@@ -232,99 +232,28 @@ export async function listChatMemberOpenIds(options: {
 }
 
 /**
- * One message by id: how many mentions it holds, the open IDs of those that have one and the id of its sender (the app id
- * for a bot message). Undefined when the answer holds no message.
+ * One message by id: how many mentions it holds and the open IDs of those that have one. Undefined when the answer holds
+ * no message.
  */
 export async function readMessage(options: {
   domain: FeishuDomain;
   messageId: string;
   token: string;
-}): Promise<{ messageId: string; mentionCount: number; mentionOpenIds: string[]; senderId?: string } | undefined> {
+}): Promise<{ messageId: string; mentionCount: number; mentionOpenIds: string[] } | undefined> {
   const { domain, messageId, token } = options;
   const body = await callFeishu(`${FEISHU_BASE_URL[domain]}/open-apis/im/v1/messages/${encodeURIComponent(messageId)}`, {
     method: "GET",
     headers: { Authorization: `Bearer ${token}` },
   });
-  const item = ((body.data ?? {}) as { items?: Array<{ message_id?: unknown; mentions?: unknown; sender?: { id?: unknown } }> }).items?.[0];
+  const item = ((body.data ?? {}) as { items?: Array<{ message_id?: unknown; mentions?: unknown }> }).items?.[0];
   if (!item || typeof item.message_id !== "string") return undefined;
   // Every mention counts, including one whose open ID is not readable: the caller compares the total.
   const mentions = Array.isArray(item.mentions) ? item.mentions : [];
-  const senderId = typeof item.sender?.id === "string" ? item.sender.id : undefined;
   return {
     messageId: item.message_id,
     mentionCount: mentions.length,
     mentionOpenIds: mentions.map(mentionOpenId).filter((id): id is string => id !== undefined),
-    senderId,
   };
-}
-
-/** Reply in the thread of one message. Returns the id of the reply. */
-export async function replyText(options: {
-  domain: FeishuDomain;
-  parentMessageId: string;
-  text: string;
-  token: string;
-  /** Idempotency key: Lark does not send a second message with the same key */
-  uuid?: string;
-}): Promise<string | undefined> {
-  const { domain, parentMessageId, text, token, uuid } = options;
-  const body = await callFeishu(
-    `${FEISHU_BASE_URL[domain]}/open-apis/im/v1/messages/${encodeURIComponent(parentMessageId)}/reply`,
-    {
-      method: "POST",
-      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ msg_type: "text", content: JSON.stringify({ text }), uuid }),
-    },
-  );
-  const messageId = (body.data as { message_id?: unknown } | undefined)?.message_id;
-  return typeof messageId === "string" ? messageId : undefined;
-}
-
-/** Add an emoji reaction to one message. */
-export async function addReaction(options: {
-  domain: FeishuDomain;
-  messageId: string;
-  emojiType: string;
-  token: string;
-}): Promise<void> {
-  const { domain, messageId, emojiType, token } = options;
-  await callFeishu(`${FEISHU_BASE_URL[domain]}/open-apis/im/v1/messages/${encodeURIComponent(messageId)}/reactions`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ reaction_type: { emoji_type: emojiType } }),
-  });
-}
-
-/** Send an interactive card (a JSON object of the card schema) to the chat. Returns the id of the new message. */
-export async function sendCard(options: {
-  domain: FeishuDomain;
-  chatId: string;
-  card: Record<string, unknown>;
-  token: string;
-}): Promise<string | undefined> {
-  const { domain, chatId, card, token } = options;
-  const body = await callFeishu(`${FEISHU_BASE_URL[domain]}/open-apis/im/v1/messages?receive_id_type=chat_id`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ receive_id: chatId, msg_type: "interactive", content: JSON.stringify(card) }),
-  });
-  const messageId = (body.data as { message_id?: unknown } | undefined)?.message_id;
-  return typeof messageId === "string" ? messageId : undefined;
-}
-
-/** Replace the content of one interactive card the bot sent. */
-export async function patchCard(options: {
-  domain: FeishuDomain;
-  messageId: string;
-  card: Record<string, unknown>;
-  token: string;
-}): Promise<void> {
-  const { domain, messageId, card, token } = options;
-  await callFeishu(`${FEISHU_BASE_URL[domain]}/open-apis/im/v1/messages/${encodeURIComponent(messageId)}`, {
-    method: "PATCH",
-    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ content: JSON.stringify(card) }),
-  });
 }
 
 /**
@@ -340,128 +269,4 @@ function mentionOpenId(mention: unknown): string | undefined {
     return typeof openId === "string" ? openId : undefined;
   }
   return undefined;
-}
-
-/** One reply of a document comment. The first reply is the comment itself. */
-export interface DocCommentReply {
-  reply_id: string;
-  user_id?: string;
-  create_time?: string;
-  content?: { elements?: Array<{ type?: string; text_run?: { text?: string } }> };
-}
-
-/** A comment of a cloud document (`GET /open-apis/drive/v1/files/:file_token/comments`). */
-export interface DocComment {
-  comment_id: string;
-  user_id?: string;
-  reply_list?: { replies?: DocCommentReply[] };
-  /** True when the replies of the comment go past the first page; `page_token` reads the next one */
-  has_more?: boolean;
-  page_token?: string;
-}
-
-/**
- * All comments of one document, following the pages, and the replies of each comment past its first page.
- * `fileType` is the Drive type, for example "docx".
- */
-export async function listDocComments(options: {
-  domain: FeishuDomain;
-  token: string;
-  fileToken: string;
-  fileType: string;
-}): Promise<DocComment[]> {
-  const { domain, token, fileToken, fileType } = options;
-  const comments: DocComment[] = [];
-  let pageToken: string | undefined;
-  do {
-    const params = new URLSearchParams({ file_type: fileType, page_size: String(PAGE_SIZE) });
-    if (pageToken) params.set("page_token", pageToken);
-    const body = await callFeishu(
-      `${FEISHU_BASE_URL[domain]}/open-apis/drive/v1/files/${encodeURIComponent(fileToken)}/comments?${params}`,
-      { method: "GET", headers: { Authorization: `Bearer ${token}` } },
-    );
-    const data = (body.data ?? {}) as { items?: DocComment[]; has_more?: boolean; page_token?: string };
-    comments.push(...(data.items ?? []));
-    pageToken = data.has_more === true ? data.page_token : undefined;
-  } while (pageToken);
-  for (const comment of comments) {
-    let replyPage = comment.has_more === true ? comment.page_token : undefined;
-    const replies = ((comment.reply_list ??= {}).replies ??= []);
-    while (replyPage !== undefined) {
-      const params = new URLSearchParams({ file_type: fileType, page_size: String(PAGE_SIZE), page_token: replyPage });
-      const body = await callFeishu(
-        `${FEISHU_BASE_URL[domain]}/open-apis/drive/v1/files/${encodeURIComponent(fileToken)}/comments/${encodeURIComponent(comment.comment_id)}/replies?${params}`,
-        { method: "GET", headers: { Authorization: `Bearer ${token}` } },
-      );
-      const data = (body.data ?? {}) as { items?: DocCommentReply[]; has_more?: boolean; page_token?: string };
-      replies.push(...(data.items ?? []));
-      replyPage = data.has_more === true ? data.page_token : undefined;
-    }
-  }
-  return comments;
-}
-
-/** Adds a reply to a document comment. Returns the id of the reply when Lark gives one. */
-export async function replyDocComment(options: {
-  domain: FeishuDomain;
-  token: string;
-  fileToken: string;
-  fileType: string;
-  commentId: string;
-  text: string;
-}): Promise<string | undefined> {
-  const { domain, token, fileToken, fileType, commentId, text } = options;
-  const params = new URLSearchParams({ file_type: fileType });
-  const body = await callFeishu(
-    `${FEISHU_BASE_URL[domain]}/open-apis/drive/v1/files/${encodeURIComponent(fileToken)}/comments/${encodeURIComponent(commentId)}/replies?${params}`,
-    {
-      method: "POST",
-      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ content: { elements: [{ type: "text_run", text_run: { text } }] } }),
-    },
-  );
-  const replyId = (body.data as { reply_id?: unknown } | undefined)?.reply_id;
-  return typeof replyId === "string" ? replyId : undefined;
-}
-
-/** Create one record of a Base table (`POST /open-apis/bitable/v1/apps/:app_token/tables/:table_id/records`). */
-export async function createBaseRecord(options: {
-  domain: FeishuDomain;
-  token: string;
-  appToken: string;
-  tableId: string;
-  fields: Record<string, string>;
-}): Promise<string> {
-  const { domain, token, appToken, tableId, fields } = options;
-  const body = await callFeishu(
-    `${FEISHU_BASE_URL[domain]}/open-apis/bitable/v1/apps/${encodeURIComponent(appToken)}/tables/${encodeURIComponent(tableId)}/records`,
-    {
-      method: "POST",
-      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ fields }),
-    },
-  );
-  const recordId = (body.data as { record?: { record_id?: unknown } } | undefined)?.record?.record_id;
-  if (typeof recordId !== "string") throw new FeishuApiError(0, "Base did not return the record id");
-  return recordId;
-}
-
-/** Update one record of a Base table (`PUT .../records/:record_id`). */
-export async function updateBaseRecord(options: {
-  domain: FeishuDomain;
-  token: string;
-  appToken: string;
-  tableId: string;
-  recordId: string;
-  fields: Record<string, string>;
-}): Promise<void> {
-  const { domain, token, appToken, tableId, recordId, fields } = options;
-  await callFeishu(
-    `${FEISHU_BASE_URL[domain]}/open-apis/bitable/v1/apps/${encodeURIComponent(appToken)}/tables/${encodeURIComponent(tableId)}/records/${encodeURIComponent(recordId)}`,
-    {
-      method: "PUT",
-      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ fields }),
-    },
-  );
 }

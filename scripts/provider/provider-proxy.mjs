@@ -2609,8 +2609,6 @@ const settingsObjectOf = (opts) => {
     fallback: opts.fallbackProfile ? tiersOf(opts.fallbackProfile.models) : null,
     router: {
       enabled: router?.enabled ?? false, module: router?.module ?? null, virtualModels: router?.virtualModels ?? [], timeoutMs: router?.timeoutMs ?? null,
-      // The router sends a request it has no tier for to the default tier; absent while the router is off.
-      default: router?.enabled ? opts.profile.models.default : undefined,
     },
     values: valuesDigestOf(opts.profile),
     fallbackValues: valuesDigestOf(opts.fallbackProfile),

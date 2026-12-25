@@ -11,8 +11,12 @@ import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { compressedMarker, isCompressedOutput } from '../../scripts/lib/tool-output-cut.mjs';
-import { compressToolOutput, storeOriginal } from '../../scripts/lib/tool-output-compress.mjs';
+import {
+  compressToolOutput,
+  compressedMarker,
+  isCompressedOutput,
+  storeOriginal,
+} from '../../scripts/lib/tool-output-compress.mjs';
 
 const FIXTURES = fileURLToPath(new URL('./fixtures/tool-output/', import.meta.url));
 const ESC = String.fromCharCode(27);

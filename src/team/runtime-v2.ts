@@ -26,6 +26,7 @@ import {
   readdir,
   readFile,
   rm,
+  stat,
   unlink,
   writeFile,
 } from "fs/promises";
@@ -38,15 +39,13 @@ import {
 import {
   TeamPaths,
   absPath,
-  canonicalTeamOmcRoot,
   canonicalTeamStatePath,
   teamStateRoot,
   canonicalTeamCwd,
   teamOmcRoot,
   teamWorkspaceHash,
 } from "./state-paths.js";
-import { getOmcRoot, validateSessionId } from "../lib/worktree-paths.js";
-import { replanStateAnchor } from "../features/replan-hints/config.js";
+import { validateSessionId } from "../lib/worktree-paths.js";
 import { resolveHostBashSessionId } from "../lib/session-id.js";
 import { allocateTasksToWorkers } from "./allocation-policy.js";
 import {
@@ -119,7 +118,6 @@ import {
   buildValidatedWorkerLaunchDescriptor,
   validateWorkerLaunchDescriptor,
   getWorkerEnv as getModelWorkerEnv,
-  readGuardDecision,
   withPrFlowEnv,
   isPromptModeAgent,
   getPromptModeArgs,
@@ -135,7 +133,10 @@ import {
   containerRuntimeOfDescriptor,
   isContainerLaunch,
 } from "./container-launch.js";
-import { isReadOnlyTeamWorker, parseWorkerPermissionSwitch } from "./worker-permissions.js";
+import {
+  assertHostRecordedLaunch,
+  forgetContainerLaunches,
+} from "./container-launch-record.js";
 import { resolvePreflightBinaryPath } from "./cli-detection.js";
 import {
   assertWorkerBinaryAttested,
@@ -1637,10 +1638,6 @@ interface SpawnV2WorkerOptions {
    * is populated for the completion handler.
    */
   role?: CanonicalTeamRole;
-  /** The role the task names itself (task.role). It alone reaches the worker env as OMC_TEAM_ROLE, which the PreToolUse guard reads. */
-  permissionRole?: CanonicalTeamRole;
-  /** The read-guard decision stored as the worker record's read_guard (readGuardDecision). */
-  readGuard?: boolean;
   verdictAssignmentId?: string;
   /** CLI home of the account the role names; set only for that role's worker. */
   cliHome?: CliHome;
@@ -1820,29 +1817,6 @@ const WORKER_STARTUP_EVIDENCE_POLICIES: Readonly<
     engagedPaneRecheckBudgetMs: 30_000,
   },
   antigravity: {
-    initialBudgetMs: 30_000,
-    finalRecheckBudgetMs: 1_000,
-    resubmitAttempts: 0,
-    resubmitBudgetMs: 0,
-    engagedPaneRecheckBudgetMs: 0,
-  },
-  // opencode and blackbox have no recorded pane frames, so their engaged recheck budget stays 0 until one is captured.
-  opencode: {
-    initialBudgetMs: 30_000,
-    finalRecheckBudgetMs: 1_000,
-    resubmitAttempts: 0,
-    resubmitBudgetMs: 0,
-    engagedPaneRecheckBudgetMs: 0,
-  },
-  blackbox: {
-    initialBudgetMs: 30_000,
-    finalRecheckBudgetMs: 1_000,
-    resubmitAttempts: 0,
-    resubmitBudgetMs: 0,
-    engagedPaneRecheckBudgetMs: 0,
-  },
-  // openhands is a one-shot `-t` run, like antigravity.
-  openhands: {
     initialBudgetMs: 30_000,
     finalRecheckBudgetMs: 1_000,
     resubmitAttempts: 0,
@@ -2404,8 +2378,7 @@ async function spawnV2Worker(
       opts.workerName,
       opts.agentType,
       process.env,
-      opts.permissionRole,
-      opts.readGuard,
+      opts.role,
     ),
     ...cliHomeEnv(opts.cliHome),
     OMC_TEAM_STATE_ROOT: teamStateRoot(opts.cwd, opts.teamName),
@@ -3650,8 +3623,6 @@ export async function buildRecoveryPaneContext(
       sagaInput.workerName,
       agentType,
       withPrFlowEnv(process.env, recoveryConfig?.pr_flow_base_branch),
-      worker.permission_role,
-      worker.read_guard ?? isReadOnlyTeamWorker(agentType, worker.permission_role),
     ),
     ...cliHomeEnv(worker.cli_home),
     OMC_TEAM_STATE_ROOT: teamStateRoot(input.cwd, input.teamName),
@@ -5512,6 +5483,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
       );
       if (worker.worker_cli !== launchDescriptor.provider)
         throw new Error("provider mismatch");
+      assertHostRecordedLaunch(launchDescriptor, input.teamName, worker.name, input.cwd);
     } catch {
       return finalizeBoundRecoveryOwnerTerminal(
         input,
@@ -8170,8 +8142,6 @@ interface StartupAssignment {
   model?: string;
   reasoningEffort?: string;
   role?: CanonicalTeamRole;
-  /** The role only when the task names it (task.role); it alone selects the read permission profile. */
-  permissionRole?: CanonicalTeamRole;
   cliHome?: CliHome;
 }
 
@@ -8213,8 +8183,6 @@ export function resolveTeamStartupPlan(
   config: StartTeamV2Config,
   deps: TeamStartupPlanDeps,
 ): TeamStartupPlan {
-  // An invalid permission switch fails before any pane exists, not in the middle of the launches.
-  parseWorkerPermissionSwitch(process.env.OMC_TEAM_WORKER_PERMISSIONS);
   if (!Array.isArray(config.agentTypes) || config.agentTypes.length === 0) {
     throw new Error("Invalid agent types. Expected at least one provider.");
   }
@@ -8489,9 +8457,6 @@ export function resolveTeamStartupPlan(
       reasoningEffort: resolvedAssignment.reasoningEffort,
       ...(resolvedAssignment.role ? { role: resolvedAssignment.role } : {}),
       ...(resolvedAssignment.cliHome ? { cliHome: resolvedAssignment.cliHome } : {}),
-      ...(taskIndex !== undefined && resolvedAssignment.role && config.tasks[taskIndex]!.role
-        ? { permissionRole: resolvedAssignment.role }
-        : {}),
     };
     startupAssignments.set(workerName, assignment);
     effectiveAgentTypes.add(assignment.agentType);
@@ -8648,14 +8613,15 @@ export async function startTeamV2(
       {
         agentType: CliAgentType;
         role?: CanonicalTeamRole;
-        permissionRole?: CanonicalTeamRole;
-        readGuard: boolean;
         cliHome?: CliHome;
         descriptor: WorkerLaunchDescriptor;
         verdictAssignmentId?: string;
       }
     >();
     try {
+      // A container launch record of an earlier team with this name must not bind the workers of this one.
+      forgetContainerLaunches(leaderCwd, sanitized);
+
       // Create state directories
       await mkdir(absPath(leaderCwd, TeamPaths.tasks(sanitized)), {
         recursive: true,
@@ -8788,10 +8754,6 @@ export async function startTeamV2(
             resolvedBinaryPath: binary,
             model: assignment.model,
             reasoningEffort: assignment.reasoningEffort,
-            ...(assignment.permissionRole ? { role: assignment.permissionRole } : {}),
-            ...(assignment.cliHome ? { cliHome: assignment.cliHome } : {}),
-            ...(outputFile ? { output_file: outputFile } : {}),
-            stateRoot: teamStateRoot(leaderCwd, sanitized),
           },
           promptArgs,
         );
@@ -8802,8 +8764,6 @@ export async function startTeamV2(
         preparedLaunches.set(workerName, {
           agentType: assignment.agentType,
           ...(assignment.role ? { role: assignment.role } : {}),
-          ...(assignment.permissionRole ? { permissionRole: assignment.permissionRole } : {}),
-          readGuard: readGuardDecision(assignment.agentType, assignment.permissionRole, process.env),
           ...(assignment.cliHome ? { cliHome: assignment.cliHome } : {}),
           descriptor,
           ...(verdictAssignmentId ? { verdictAssignmentId } : {}),
@@ -8847,7 +8807,6 @@ export async function startTeamV2(
             ? { reviewerRole: true }
             : {}),
           ...(prFlowPublishBase(prepared.role, prFlowBaseBranch) !== undefined ? { prFlowBaseBranch } : {}),
-          readOnlyRole: isReadOnlyTeamWorker(prepared.agentType, prepared.permissionRole),
         });
         const worktree = workerWorktrees.get(wName);
         if (worktree) {
@@ -8898,8 +8857,6 @@ export async function startTeamV2(
         worker_cli: preparedLaunches.get(wName)!.descriptor.provider,
         launch_descriptor: preparedLaunches.get(wName)!.descriptor,
         ...(preparedLaunches.get(wName)?.cliHome ? { cli_home: preparedLaunches.get(wName)!.cliHome } : {}),
-        ...(preparedLaunches.get(wName)?.permissionRole ? { permission_role: preparedLaunches.get(wName)!.permissionRole } : {}),
-        ...(preparedLaunches.get(wName)?.permissionRole ? { read_guard: preparedLaunches.get(wName)!.readGuard } : {}),
         assigned_tasks: [] as string[],
         working_dir: worktree?.path ?? leaderCwd,
         team_state_root: teamStateRoot(leaderCwd, sanitized),
@@ -9104,8 +9061,6 @@ export async function startTeamV2(
           autoMerge: Boolean(config.autoMerge),
           ...(prFlowBaseBranch !== undefined ? { prFlowBaseBranch } : {}),
           ...(prepared.role ? { role: prepared.role } : {}),
-          ...(prepared.permissionRole ? { permissionRole: prepared.permissionRole } : {}),
-          readGuard: prepared.readGuard,
           ...(prepared.cliHome ? { cliHome: prepared.cliHome } : {}),
           ...(prepared.verdictAssignmentId
             ? { verdictAssignmentId: prepared.verdictAssignmentId }
@@ -11011,7 +10966,7 @@ export async function cleanupStaleReservations(
  * 4. Force kill remaining tmux panes
  * 5. Clean up state
  */
-async function shutdownTeamState(
+export async function shutdownTeamV2(
   teamName: string,
   cwd: string,
   options: ShutdownOptionsV2 = {},
@@ -11549,17 +11504,10 @@ async function shutdownTeamState(
       shutdownRequestTimes.set(w.name, requestedAt);
       // Write shutdown inbox
       const shutdownRoot = workerInstructionStateRoot(cwd, sanitized);
-      // A read role cannot run Write, and Edit does not expand $OMC_TEAM_STATE_ROOT: it changes its ack at the absolute path, after a Read.
-      const isReadOnlyAck = isReadOnlyTeamWorker(w.launch_descriptor?.provider ?? w.worker_cli ?? "", w.permission_role);
-      const shutdownAckPath = isReadOnlyAck
-        ? absPath(cwd, TeamPaths.shutdownAck(sanitized, w.name))
-        : `${shutdownRoot}/workers/${w.name}/shutdown-ack.json`;
-      const ackInstruction = isReadOnlyAck
-        ? `Edit your ack file at ${shutdownAckPath} (read it first, then replace its content) with the ack below`
-        : `Write your ack to: ${shutdownAckPath}`;
+      const shutdownAckPath = `${shutdownRoot}/workers/${w.name}/shutdown-ack.json`;
       const shutdownInbox = force
-        ? `# Shutdown Request\n\nThe leader requests forced shutdown. Please wrap up if possible and acknowledge promptly.\n\n${ackInstruction}\nFormat:\n- Accept: {"status":"accept","reason":"ok","updated_at":"<iso>"}\n\nThis is a forced shutdown: a rejection does not veto termination. After acknowledging, exit your session; do not resume task work.\n`
-        : `# Shutdown Request\n\nThe leader requests shutdown. Please wrap up if possible and respond with your shutdown decision.\n\n${ackInstruction}\nFormat:\n- Accept: {"status":"accept","reason":"ok","updated_at":"<iso>"}\n- Reject: {"status":"reject","reason":"still working","updated_at":"<iso>"}\n\nIf you accept, exit your session. If you reject, remain active for task work and mailbox instructions; do not exit because of this request.\n`;
+        ? `# Shutdown Request\n\nThe leader requests forced shutdown. Please wrap up if possible and acknowledge promptly.\n\nWrite your ack to: ${shutdownAckPath}\nFormat:\n- Accept: {"status":"accept","reason":"ok","updated_at":"<iso>"}\n\nThis is a forced shutdown: a rejection does not veto termination. After acknowledging, exit your session; do not resume task work.\n`
+        : `# Shutdown Request\n\nThe leader requests shutdown. Please wrap up if possible and respond with your shutdown decision.\n\nWrite your ack to: ${shutdownAckPath}\nFormat:\n- Accept: {"status":"accept","reason":"ok","updated_at":"<iso>"}\n- Reject: {"status":"reject","reason":"still working","updated_at":"<iso>"}\n\nIf you accept, exit your session. If you reject, remain active for task work and mailbox instructions; do not exit because of this request.\n`;
       await writeWorkerInbox(sanitized, w.name, shutdownInbox, cwd);
     } catch (err) {
       process.stderr.write(
@@ -11601,9 +11549,8 @@ async function shutdownTeamState(
       // readShutdownAck answers null for a missing file and for a failed read alike. Only a proven
       // absence, checked after the provider is dead (so no ack can follow), stops the wait: a read error,
       // a partial write or a stale ack keeps waiting for the ack, as before.
-      // The leader's placeholder for a read role is no ack, and a dead provider writes none after it. A partial or unreadable file keeps waiting.
-      const ack = JSON.parse(await readFile(absPath(cwd, TeamPaths.shutdownAck(sanitized, worker.name)), "utf-8")) as { status?: unknown };
-      return ack.status === "pending";
+      await stat(absPath(cwd, TeamPaths.shutdownAck(sanitized, worker.name)));
+      return false;
     } catch (error) {
       return (error as NodeJS.ErrnoException | undefined)?.code === "ENOENT";
     }
@@ -12011,6 +11958,7 @@ async function shutdownTeamState(
       detail: containerFailures.join("; "),
     };
   }
+  forgetContainerLaunches(cwd, sanitized);
 
   // 5. Ralph completion logging
   if (ralph) {
@@ -12118,23 +12066,6 @@ async function shutdownTeamState(
       return { outcome: "cleaned" };
     },
   );
-}
-
-/**
- * Shuts a team down. Every shutdown path ends here: the CLI, the session end, the API and the MCP server. A cleaned team
- * releases its spend reservation (scripts/lib/spend-launch.mjs), which counts until the team is cleaned.
- */
-export async function shutdownTeamV2(
-  teamName: string,
-  cwd: string,
-  options: ShutdownOptionsV2 = {},
-): Promise<ShutdownTeamV2Result> {
-  const result = await shutdownTeamState(teamName, cwd, options);
-  if (result.outcome === "cleaned") {
-    const { releaseTeamStartOf } = await import("../features/usage-ledger/index.js");
-    await releaseTeamStartOf(getOmcRoot(replanStateAnchor(cwd)), { teamStateRoot: canonicalTeamOmcRoot(cwd), teamName });
-  }
-  return result;
 }
 
 // ---------------------------------------------------------------------------

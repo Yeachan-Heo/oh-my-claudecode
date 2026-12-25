@@ -18,15 +18,6 @@ export function resolveProjectMemoryRoot(cwd: string): string {
 }
 
 /**
- * Root of the memory utility data (observations, their projection and the effects recall reads): the git top level of
- * `cwd`, the directory that resolveWikiRoot gives memory_feedback and wiki_query. Outside git it is
- * resolveProjectMemoryRoot(cwd). The recall state and the project memory stay at resolveProjectMemoryRoot(cwd).
- */
-export function resolveMemoryUtilityRoot(cwd: string): string {
-  return getGitTopLevel(cwd) ?? resolveProjectMemoryRoot(cwd);
-}
-
-/**
  * The root `omc memory report` reads: the git top level of `cwd`, the root the session hook uses, else what
  * resolveProjectMemoryRoot gives. A report run from a subdirectory of a repository reads the repository's memory.
  */

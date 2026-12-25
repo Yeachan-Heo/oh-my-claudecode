@@ -17,7 +17,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-- [Skills (206 Total)](#skills-206-total)
+- [Skills (193 Total)](#skills-193-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -191,11 +191,6 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_RUN_BUDGET_TOKENS`    | _(unset)_            | Opt-in session token budget for unattended modes. Ralph and autopilot compare spend at iteration/phase boundaries (via the `trace_summary` tool): warn at 90%, stop with a resumable budget report at 100%. Advisory today — the model reads the tool output.               |
 | `OMC_BEADS_DETECT`         | _(unset)_            | Set to `1` to add a short `<beads-context>` hint at session start when the working directory or the git root has a `.beads/` directory. The hint points to `bd prime`, `bd ready` and the `beads` skill. Off by default. |
 | `OMC_BEADS_WEB_INSTALL`    | _(unset)_            | Set to `1` to install the `bd` CLI at session start when `taskTool` is `beads`, the session is a Claude Code web session (`CLAUDE_CODE_REMOTE=true`) and `bd` is not on PATH. Runs `npm install -g @beads/bd`, falls back to `go install` when Go is present, then runs `bd init --quiet` when the project has no `.beads/`. Off by default. |
-| `OMC_SPEND_CEILING_TOKENS` | _(unset)_           | Opt-in spend ceiling in tokens over the project's usage ledger (`OMC_SPEND_CEILING_USD` is the USD form, priced by `OMC_PRICING_FILE`). Unset means nothing is read. Every measurement first reads the transcripts the ledger knows into it: each session's transcript, its subagent transcripts at any depth (`<session>/subagents/`), and the transcripts of the other sessions recorded in the usage folder. A new Agent or Task launch and an `omc team` start are admitted only when the spend over the window, plus the bounds of the launches still running, plus their own bound, stays within it. A team holds one bound per worker from its start until `omc team shutdown`; a team that is gone without a shutdown stops holding it after the pool's 24 h alive TTL. A ledger line that is not JSON is skipped with a stderr note that names the file. A ceiling variable set to a value that is not a positive number refuses the launch in hard mode and warns in soft mode (`spend_ceiling_invalid`). Refusals carry a `[SPEND]` reason. |
-| `OMC_SPEND_WINDOW`         | `24h`                | Window of the spend ceiling: `24h` or `7d`. Any other value means `24h`. |
-| `OMC_SPEND_MODE`           | `soft`               | `soft` admits a launch with no launch bound (with a warning); `hard` refuses it, and stops a subagent that reaches its bound. A USD ceiling in `hard` refuses every launch (`spend_usd_hard_unsupported`): use `OMC_SPEND_CEILING_TOKENS`. |
-| `OMC_SPEND_LAUNCH_BOUND_TOKENS` | _(unset)_       | Worst-case tokens one launch may spend. A team start reserves this per worker. Without it a soft launch is admitted with a warning and a hard launch is refused. |
-| `OMC_SPEND_RESPONSE_MARGIN_TOKENS` | `32000`       | Hard mode only: tokens reserved on top of the bound for the last answer of an agent. |
 | `OMC_STALE_RUN_HOURS`      | `2`                  | Stale-run watchdog threshold in hours. A SessionStart hook reports unattended-mode state files left `active: true` with no mtime progress for this long (the signature of a crashed run). Advisory only — the watchdog never mutates state or resumes runs.                |
 | `OMC_PRECOMPACT_MODES` | _(unset)_ | Set to `1` to add the ralplan phase and the active ultragoal story, its plan artifact and its stop-block count to the PreCompact checkpoint and the restore block after compaction. The ultragoal entry is also limited to the session that runs the ultragoal. Unset or any other value: the checkpoint and its restore block are unchanged. |
 | `OMC_FIVE_HOUR_GUARD_CONFIG` | _(unset)_ | Path of the JSON configuration file of the opt-in five-hour limit guard and its settings tool (`tools/five-hour-guard/`). Nothing reads it unless you run those scripts. See [Five-hour limit guard](HOOKS.md#five-hour-limit-guard-opt-in-not-part-of-the-plugin-hook-set). |
@@ -217,13 +212,8 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_KEEP_AWAKE` | _(unset)_ | Set to `1` to keep the computer awake while a session works. Each tool use and prompt extends the session lease to 900 s. The Stop hook shortens it to 300 s (`STOP_GRACE_SEC` in `scripts/lib/keep-awake.mjs`), so the computer may sleep about 300 s after a turn ends; the next tool use or prompt extends it again. When the Stop payload lists background work (`background_tasks` or `session_crons` is non-empty), the Stop hook keeps the 900 s lease instead. A host whose Stop payload carries neither field gives OMC no such signal, so background work there does not keep the computer awake after a Stop. Background work that runs longer than the lease does not keep the computer awake, unless a tool call runs in the meantime. The session end releases the lease. This works only when OMC is installed as a plugin: a standalone install (`templates/hooks`) runs none of these hooks, so the variable does nothing there and prints nothing. A detached holder runs one OS inhibitor (`caffeinate` on macOS, `systemd-inhibit` on Linux, `powershell.exe` on WSL, PowerShell on Windows) while any lease is live; the holder runs in the keep-awake state directory, not in the directory the session started in. Lease files that ended more than an hour ago are removed when the holder checks them. If the inhibitor program is not on `PATH`, one `systemMessage` says so. On WSL the program is `powershell.exe`, which WSL puts on `PATH` by default. `WSL_INTEROP` is not checked: with interop off, the start fails and the failure is reported as below. A container on the WSL2 kernel (for example Docker Desktop) also counts as WSL, and has no `powershell.exe` on `PATH`, so it gets this message instead of the `systemd-inhibit` one. On WSL the Windows host is meant to be kept awake, not the WSL VM. The inhibitor reads one line per poll on its stdin and ends when stdin closes or when no line comes for six polls, or for 30 s if that is longer (a poll of 5 s or more makes the limit six polls). A holder that ends closes stdin and waits up to 5 s for the inhibitor to exit before it kills it; a killed holder closes stdin through the operating system. The tests use a fake `powershell.exe` on Linux and the real Windows PowerShell on Windows; the path has not been run on a real WSL host, so whether the end of stdin reaches `powershell.exe` through interop, and whether the Windows host then sleeps again, is not yet verified. If the inhibitor exits or fails while a lease is live, the holder ends, one `systemMessage` says so, and OMC starts a new holder only after 10 minutes. Warning: with the screen locked the session keeps running, and on Linux manual suspend is blocked too. |
 | `OMC_KEEP_AWAKE_TTL_SEC` | `900` | Lease length in seconds used with `OMC_KEEP_AWAKE=1` when it is longer than 900, for tools that run more than 15 minutes without a hook. Values that are not positive numbers are ignored. |
 | `OMC_KEEP_AWAKE_POLL_MS` | `5000` | How often the holder checks the leases, in milliseconds. Positive integers only; other values use the default. |
-| `OMC_POLICY` | _(unset)_ | Set to `1` so that `omc doctor conflicts` adds the findings of `.omc/policy.jsonc` in the working directory to its report. A directory without that file is reported as missing (nothing checked), and a file that cannot be read as an error. See [Policy check](#policy-check). |
 | `OMC_AGENT_EXTRA_DISALLOWED_TOOLS` | _(unset)_ | Comma-separated tool names or patterns appended to every agent's `disallowedTools` list, for example `mcp__server__*`; the value `desktop` expands to the eight desktop-app patterns. Unset or empty changes nothing. Reaches the SDK agent definitions and the legacy `~/.claude/agents/` copy, not agent files that Claude Code reads from the plugin; the bundled agent files already list the desktop patterns themselves. See [Extra disallowed tools](#extra-disallowed-tools-omc_agent_extra_disallowed_tools). |
 | `OMC_REFERENCES` | _(unset, off)_ | Set to `1` to list the described project references (`.omc/references.json` and `references.json` in the OMC config directory; a reference without a description is not listed) in the session context, and expand `@alias` mentions in prompts. A repository is read from the user `references.json` only. Repositories are cloned with `git` into the reference cache in the background at session start (needs network); `omc references sync` runs the clone by hand. A clone is refreshed by `omc references sync`, and at session start in the background at most once a day per repository; a failed refresh keeps the old clone whole and does not block the session; a syntax error in the project `references.json` does not stop the background clone of the user's repositories, and `omc references sync` reports it (`omc references rm` removes only the alias). The context block is the first to be dropped when the session-start budget is full. Other values and unset leave it off. |
-
-#### Policy check
-
-`omc policy check` compares the Claude Code configuration with the reviewed policy in `.omc/policy.jsonc`: exit 0 when clean, 1 with findings, 2 on error. The team rules (`team.roleRouting`, `team.workers`) are checked for every canonical team role except the orchestrator, which is pinned to claude. A role without a `roleRouting` entry takes `team.ops.defaultAgentType`, or claude. A `scopes` entry applies to the roles it names. `--role <role>` checks one role alone. `--severity-min error` shows only the errors: a rule that cannot be checked (`policy/omc-state-unobservable`) is an error and stays shown, while `policy/sandbox-allowlist-missing` is a warning. `omc doctor policy` reports the same findings and exits 0 also with findings. `team.roleRouting` lists name the built-in providers; a custom provider of `team.customProviders` cannot be named, so `allowProviders` excludes it. `ingress.reply` checks every enabled reply input: `allowPlatforms` can name `discord-bot`, `slack-bot` and `telegram`, while Feishu, the inbound chat adapters and the X adapter cannot be named, so an allow-list excludes them.
 
 #### Headless factory and AFK settings
 
@@ -619,10 +609,6 @@ With `OMC_REPLY_ROUTES=1` the reply-listener daemon also reads chat messages tha
 - After a daemon start with an empty cursor, messages sent before the start are not routed. The record that prevents a second injection lives in memory only.
 - A route that fails validation turns the routes off and logs a warning; the rest of the reply listener keeps running. A reply to a notification is never routed.
 
-### GitHub channel (`omc channels github`)
-
-`omc channels github --bot <login>` answers GitHub mentions, review requests and assignments, with one headless Claude run per route. It needs `OMC_CHANNEL_GITHUB=1`, and `gh` must be logged in as the `--bot` account (the command checks it with `gh api user` before it starts). A run starts in the directory the command is started from, and `Read`, `Grep` and `Glob` read everything under that directory. Start the command in the repository directory: started from `$HOME`, a run can read `~/.config/gh/hosts.yml` before the text of an outside author. The run has only the tools that `--allowed-tools` names (default `Read`, `Grep`, `Glob`). File attachments are off, and every `@` in a request gets a space after it, so an `@path` in a comment is plain text and loads no file.
-
 ### Channel sources (`omc channel`)
 
 `omc channel launch` starts Claude Code with the `omc-channel` MCP server, which pushes events from channel sources into the session. It needs `OMC_CHANNEL=1` and an interactive session (Claude Code channels are a research preview; the organization must also allow them with `channelsEnabled`). The server is kept out of the shared MCP registry, so ordinary sessions do not run its sources.
@@ -636,31 +622,11 @@ Variables read by the server process:
 
 | Variable                      | Default | Description |
 | ----------------------------- | ------- | ----------- |
-| `OMC_CHANNEL_MEDIA`           | off     | `1` takes files (Telegram photos and documents, Slack files, Discord attachments) into the inbox of the session's project, `<project>/.omc/inbox/<message id>/` (the project's `.omc` root, or `OMC_STATE_DIR` when it is set), and injects them as `[attachment: <path>]`. It is read by the reply daemon and the notification dispatch, not by the omc-channel server process. At most 5 files per message are saved, and `[attachment: skipped N]` tells the session how many were left out; an image is at most 8 MiB, other files at most `notifications.reply.mediaMaxMb` (default 20 MB), and a larger one is skipped as `[attachment: skipped: too large (limit N)]`. Each file must match a known type (PNG, JPEG, GIF, WebP, MP4, Ogg, WAV, PDF) by its bytes, or it is dropped as `type not recognized`. Discord and Slack files come only from their own https hosts. Slack files need the `files:read` scope; a download that answers with a web page is not saved and gets `[attachment: unavailable]`. A message with files and no text is injected as `[user sent N attachment(s)]`. Audio files are transcribed (`[voice] <text>`) and not saved; when the transcription fails or no recognizer is set (`OMC_VOICE_STT_CMD` or `OMC_VOICE_STT_URL`), the session gets `[voice: unavailable]`. A recording is not sent to an `OMC_VOICE_STT_URL` outside this machine (not `127.0.0.1` or `[::1]`) when the session is off-record or `disableExternalLLM` is set; this covers Telegram voice messages too. An off-record session gets no phase reactions. Telegram locations and venues are injected in the untrusted-data envelope. The reply shows the turn's phase as a reaction (Telegram 👀 then 👌, Discord 👀 then ✅, Slack `eyes` then `white_check_mark`); the phases need `OMC_CHANNEL_STREAM=progress`, which writes the turn's progress rows. Long notifications are split: Telegram at 4096 characters, Discord at 2000, Slack at `notifications.slack-bot.textChunkLimit` (default 8000). |
+| `OMC_CHANNEL_MEDIA`           | off     | `1` takes files (Telegram photos and documents, Slack files, Discord attachments) into the inbox of the session's project, `<project>/.omc/inbox/<message id>/` (the project's `.omc` root, or `OMC_STATE_DIR` when it is set), and injects them as `[attachment: <path>]`. It is read by the reply daemon and the notification dispatch, not by the omc-channel server process. Slack files need the `files:read` scope; a download that answers with a web page is not saved and gets `[attachment: unavailable]`. Files over `notifications.reply.mediaMaxMb` (default 20 MB) are skipped as `too-large`. Past 8 files in one message, the rest are not saved and `[attachment: skipped N]` tells the session how many. Audio files are transcribed (`[voice] <text>`) and not saved; when the transcription fails or no recognizer is set (`OMC_VOICE_STT_CMD` or `OMC_VOICE_STT_URL`), the session gets `[voice: unavailable]`. Telegram locations and venues are injected in the untrusted-data envelope. The reply shows the turn's phase as a reaction (Telegram 👀 then 👌, Discord 👀 then ✅, Slack `eyes` then `white_check_mark`); the phases need `OMC_CHANNEL_STREAM=progress`, which writes the turn's progress rows. Long notifications are split: Telegram at 4096 characters, Discord at 2000, Slack at `notifications.slack-bot.textChunkLimit` (default 8000). |
 | `OMC_CHANNEL_SOURCES`         | `inbox` | Comma-separated source names to start. Unset starts the inbox, the AI comments that `omc watch comments --sink channel` writes; an empty value starts no source. `omc channel launch` sets it from `--sources` (default `inbox`). |
 | `OMC_CHANNEL_ALLOWED_SENDERS` | empty   | Comma-separated `<source>:<sender>` entries. An event with a sender reaches the session only when its entry is listed exactly; a bare sender name matches nothing. An event without a sender passes only from a trusted source. |
-| `OMC_EMAIL`                   | off     | `1` registers the `email` channel source, which reads the agent's mailbox through the `himalaya` 3.x CLI (3.0.0 or later; the source checks `himalaya --version` at start and stops with one error on any other version). Start it with `email` in `OMC_CHANNEL_SOURCES`. See the `agent-mailbox` skill. The normal path shares the account cursor `<claude config dir>/.omc/mail/<account>.json` and its lease `<account>.lease` with every session of the account: a session lists the mailbox only while it holds the lease. The first session to take the account keeps the lease for the life of the source (refreshed by a timer, released when the source stops); the others wait and take it when the holder stops or its lease goes stale after 30 s. A holder whose three listings in a row fail gives the lease up and does not take it back for 30 s, but only once no trigger job of its own runs or waits: until then it keeps the lease and lists again on each poll. A holder that loses the lease drops its queued mail polls, which the next holder lists again from the cursor; a mail whose run was in progress is run again by the next holder, because its key was not recorded; queued pushes stay queued. With `OMC_MAIL_TRIGGER=1` only the holder polls, runs and records the mail of the trigger (with its `trigger.json`): a push to another session answers 503 and the relay posts again. A session skips a Message-ID already handled. Without an account cursor and without the project's `email/state.json`, the first poll sends only mail of the last 60 minutes (with `OMC_MAIL_TRIGGER=1`, the trigger's `maxAgeMinutes`), and the cursor then passes all listed mail. |
-| `MSGRAPH_TENANT_ID`, `MSGRAPH_CLIENT_ID`, `MSGRAPH_CLIENT_SECRET` | unset | App registration of the `msgraph` source and of `omc msgraph`. A missing value is named in the error; no value is printed. |
-| `OMC_MSGRAPH_CLIENT_STATE`, `OMC_MSGRAPH_ACCEPTED_RESOURCES`, `OMC_MSGRAPH_PORT` | unset | Required by the `msgraph` channel source, which starts only when `OMC_CHANNEL_SOURCES` names `msgraph`; it refuses to start without them. `OMC_MSGRAPH_ACCEPTED_RESOURCES` lists the `resource` values that a change notification may carry, not the resource of a subscription. A recording notification carries `users/{userId}/onlineMeetings('MEET')/recordings('REC')` with the real ids in place of the placeholders, so the entry `users/*`, or `users/<user-id>/onlineMeetings(*` with the user's id, accepts it. The subscription resource `users/{userId}/onlineMeetings/getAllRecordings` is not a notification resource and matches nothing in this list. An entry ending in `*` matches by prefix. |
-| `OMC_MSGRAPH_BIND`, `OMC_MSGRAPH_PATH`, `OMC_MSGRAPH_ALLOWED_CIDRS` | `127.0.0.1`, `/msgraph`, empty | The receiver's address. A bind that is not loopback needs `OMC_MSGRAPH_ALLOWED_CIDRS`, a comma list of `addr/prefix` entries. |
-| `OMC_MSGRAPH_TRANSCRIPT_RETRY` | off | `1` retries a transcript or recording job that Graph refused with 429 or 5xx, that failed on the network, or whose transcript has no content yet, after 30 s, 2 min and 10 min. Off: one attempt. |
-| `OMC_MSGRAPH_STT_CMD` | unset | Speech-to-text command with `{wav}`, the path of the WAV file. It is split on whitespace and run without a shell. Needs `ffmpeg` on PATH. A recording notification (`users/{userId}/onlineMeetings(...)/recordings(...)`) downloads exactly the recording it names, converts it and transcribes it. A meeting whose transcript has the recording's `contentCorrelationId` is not transcribed again. The app needs `OnlineMeetingRecording.Read.All` to read the recording and `OnlineMeetingTranscript.Read.All` to list the meeting's transcripts, both as application permissions; a tenant administrator must also grant the app an application access policy for the user whose meetings it reads. Graph answers 403 to that list when the app lacks the second permission or an administrator has turned transcripts off: then no transcript is known and the recording is transcribed. Without this variable a recording notification downloads nothing, and the session is told that it was not transcribed. Subscribe to recordings with a resource such as `users/{userId}/onlineMeetings/getAllRecordings`. |
-| `omc msgraph subscribe --resource <resource> --url <public https URL>` | n/a | Creates a subscription to 70 hours. The URL gets change notifications and lifecycle notifications. |
-| `omc msgraph maintain` | n/a | Renews every subscription of the app that expires within 24 hours, to 70 hours. OMC does not schedule it: run it from cron or a timer, or the subscription expires after three days. It exits 1 when a renewal fails. |
-| `OMC_TEAMS_DELIVERY_MODE`, `OMC_TEAMS_WEBHOOK_URL` | unset | Teams as the one fixed destination of `message_channel`: `incoming_webhook` (an https URL). There is no Graph mode: Graph lets an application token post to a chat only in a migration import. |
-| `HASS_URL`, `HASS_TOKEN` | unset | Home Assistant: the `homeassistant` channel source (`OMC_CHANNEL_SOURCES`), the tool group (`OMC_HOMEASSISTANT=1` or `OMC_ENABLE_TOOLS=homeassistant`) and the `message_channel` channel, which needs one of these switches. The source needs a global WebSocket: Node 22 or newer, or Node 20.10+ started with `--experimental-websocket`. |
-| `OMC_HA_WATCH_DOMAINS`, `OMC_HA_WATCH_ENTITIES` | empty | The state changes that the `homeassistant` source sends, by domain (`climate`) and by entity id (`light.hall`). With no watch filter (these two and `OMC_HA_WATCH_ALL` all empty or off) the source sends nothing. |
-| `OMC_HA_WATCH_ALL` | off | `1` sends the state changes of every entity. |
-| `OMC_HA_IGNORE_ENTITIES` | empty | Entity ids that are never sent, even with `OMC_HA_WATCH_ALL=1`. |
-| `OMC_HA_COOLDOWN_SECONDS` | 30 | One change per entity per window: a change inside the window is dropped, not sent later. A change of attributes alone is not a change of state, so it is skipped and does not use the window. |
-| `OMC_EMAIL_ADDRESS`           | empty   | Required with `OMC_EMAIL=1`: the agent's own mailbox address. Mail from it is never sent to the session. |
-| `OMC_EMAIL_POLL_SECONDS`      | 15      | Poll interval of the mailbox, in whole seconds (at least 1). |
-| `OMC_EMAIL_AUTHSERV_ID`       | empty   | Authserv-id of the mail provider whose `Authentication-Results` header the source trusts. Without it every mail is dropped. The check passes for `dmarc=pass` with `header.from` equal to the From domain, or for `spf` or `dkim` passing for that domain. |
-| `OMC_EMAIL_TRUST_FROM`        | off     | `1` skips the sender authentication check. Use it only when nothing but the owner can write to the mailbox. |
-| `OMC_EMAIL_SKIP_ATTACHMENTS`  | off     | `1` does not save attachments to `.omc/email/<id>/`. |
-| `OMC_MAIL_TRIGGER`            | off     | `1` gives the mailbox to the trigger: every envelope the `email` source lists is admitted (sender list, freshness, trust level), then either starts one isolated `claude -p` run (`delivery` `isolated`) or goes to the session by the same path as the normal source (thread, `meta.chat_id`, attachments) through the channel gate with the sender of the admission (`inject`: `email:<sender>` must be in `OMC_CHANNEL_ALLOWED_SENDERS`). While it is on, the source sends no mail to the session by its normal path, except a mail the trigger refuses on `sender-not-allowed`, `level-below-min` or `message-too-old`: that mail goes to the normal path with its own gates (sender list, `authserv-id`, channel gate). The trigger and the normal path share one UID cursor per account, `<claude config dir>/.omc/mail/<account>.json`, and both move it. A project's `email/state.json` `lastId` is read only while that account cursor does not exist yet. A refused mail is not recorded as handled, so a later copy with the same Message-ID is still admitted. A temporary DNS error in DMARC or in a DKIM key check is retried, not refused, unless the level from the pinned `Authentication-Results` already meets `min`. A pushed mail that has no mailbox entry is never handed to the normal path. At start, `min` `verified` checks the optional mailauth package with the same import that admission uses. Needs `trigger.json` in `<claude config dir>/.omc/mail/`: `allowedSenders` (addresses or `@domains`, an empty list disables the account), `min` (`verified` by default, or `asserted`, `unverified`), `maxAgeMinutes`, optional `tokens` (address token to the one sender it admits), `delivery` (`isolated` or `inject`), `deliver` (send the reply to the Telegram or Discord bot), and optional `ingress` (`port`, `token`) for the local `POST /hook/mail` receiver. `verified` needs DMARC from the optional `mailauth` package; without it the trigger stays off at startup when `min` is `verified`. A mail with a second `Date`, `Subject`, `To`, `Content-Type` or `Content-Transfer-Encoding` header, or a `Date` more than 5 minutes ahead, is refused. A mail whose run or delivery fails is tried up to 3 times, 30 s apart, then given up and logged. A mail given up before its admission goes to the normal path instead. A refused mail (admission, channel gate, own or automatic mail) is logged and not tried again. A renumbered mailbox (newest UID below the cursor) moves the cursor down with a log line and delivers nothing. The push route `POST /hook/mail` queues into the same queue and skips a Message-ID already handled. A Telegram reply is sent in pieces of at most 4096 characters. |
 
-The inbox source is built in. `homeassistant`, `msgraph` and `email` start only when `OMC_CHANNEL_SOURCES` names them; `email` also needs `OMC_EMAIL=1`. The inbox is delivered directly from its queue and does not pass the sender gate, which applies to events a source sends through its context. `homeassistant` is a trusted singleton, so its events carry no sender and pass the gate. `msgraph` is a trusted durable singleton and `email` is a durable singleton: `channel_ack`, the lease and redelivery apply to them. A durable source must also be a singleton; registering one without it fails.
+Only the inbox source ships in this release. The inbox is delivered directly from its queue and does not pass the sender gate, which applies to events a source sends through its context. The durable and singleton options are a framework for later sources: no source here uses them, so `channel_ack`, the lease and redelivery run only with sources registered in tests. A durable source must also be a singleton; registering one without it fails.
 
 Without `OMC_CHANNEL=1` in its environment the server starts no source, so the inbox entries stay in the inbox. The entry that `omc channel print-config` and `omc watch comments --print-mcp-config` write does not set it, so a project's `.mcp.json` does not start the inbox in every session: the shell that starts Claude Code exports it. `omc channel launch` sets it in its private config. The `omc channel` commands, and `omc watch comments` with `--sink channel` or `--print-mcp-config`, check `OMC_CHANNEL` before they run.
 
@@ -814,9 +780,9 @@ omc ask claude --agent-prompt executor --prompt "create an implementation plan"
 ```
 
 - Provider matrix: `claude | codex | gemini | antigravity | grok | cursor | muse`
+- On Windows, `claude`, `codex`, `gemini` and `copilot` receive the prompt on stdin. A provider whose CLI is a `.cmd` or `.bat` file without a package script (for example `cursor-agent` installed as a `.cmd` shim) receives the prompt as an argument that cmd.exe reads. A prompt with a double quote, a percent sign, a bang, a line break or a NUL character is refused before the provider starts; the error names those characters and never prints the prompt. A multi-line prompt, such as one built with `--agent-prompt`, is refused the same way. Shorten the prompt to one line without those characters, or install the provider as an `.exe`.
 - Artifacts: `.omc/artifacts/ask/{provider}-{slug}-{timestamp}.md`
-- Canonical env vars: `OMC_ASK_ADVISOR_SCRIPT`, `OMC_ASK_ORIGINAL_TASK`, `OMC_RESTRICTED_SURFACE` (`1` turns on the restricted surface below; off by default)
-- With `OMC_RESTRICTED_SURFACE=1`, read-only runs (`--read-only`, and the read-only roles without `--allow-write`) keep the provider's own tools but switch off the MCP servers and, for codex, web search and native subagents. Claude gets an empty MCP configuration (`--strict-mcp-config`). The codex run keeps `--sandbox read-only` and never gets the sandbox bypass. For codex, only servers declared as `[mcp_servers.<name>]` tables with simple names (letters, digits, `_`, `-`) in `$CODEX_HOME/config.toml` are switched off; the run log names each server it skips (including the servers of the project's `.codex/config.toml`, which stay on), and an unreadable Codex config fails the run. Gemini has no restricted surface: its read-only runs keep their MCP servers and web search.
+- Canonical env vars: `OMC_ASK_ADVISOR_SCRIPT`, `OMC_ASK_ORIGINAL_TASK`
 - Phase-1 aliases (deprecated warning): `OMX_ASK_ADVISOR_SCRIPT`, `OMX_ASK_ORIGINAL_TASK`
 - Skill entrypoint: `/oh-my-claudecode:ask <claude|codex|gemini|antigravity|grok|cursor|muse> <prompt>` routes to this command
 - Muse and Grok require CLI versions supporting `--prompt-file`; role prompts are passed through a private temporary file. Muse disables approval prompts while preserving its configured sandbox behavior.
@@ -907,25 +873,6 @@ omc session friction report --project all --json
 - Highlights context-bloat and operator-friction indicators such as high estimated context usage, large JSONL entries, tool error rates, long idle gaps, failed agents, and hook noise
 - Supports `--limit`, `--session`, `--since`, `--project`, `--json`, and `--hygiene`
 - `--hygiene` (or `OMC_FRICTION_HYGIENE=1`, off by default) adds a `hygiene` block per session, read from Claude transcripts only: hook-injected attachment records and their share of transcript bytes, error-free results of at most 16 characters, tool uses paired with their results by `tool_use_id`, and up to five tool actions repeated at least three times. A hook-byte share above 25% adds a `hook-context-density` warning signal. With hygiene on the report sets `privacy.rawContentIncluded` to `true`, since the repeated-action labels quote the start of a command, path or pattern after redaction
-
-### `omc backup`
-
-Export, verify, restore, and compare a copy of the OMC state (`.omc` or the centralized state directory) and its configuration (the user and project `omc.jsonc`/`config.jsonc` files and `.omc-config.json`).
-
-```bash
-omc backup export --out ~/omc-backup.ndjson
-omc backup verify ~/omc-backup.ndjson
-omc backup restore ~/omc-backup.ndjson --destination ~/omc-restored --execute
-omc backup receipt ~/omc-restored
-omc backup compare ~/omc-backup.ndjson ~/omc-restored
-```
-
-- `export` writes a new NDJSON file with mode 0600 and refuses to overwrite one. Lock files, rollback leftovers, and atomic-write temporaries are left out; `logs/` only with `--include-logs`. Symbolic links in the state root are not followed; a configuration file that is a symbolic link is followed, and a link whose target is missing fails the export. `export` prints the state root it read and the number of state files. It fails, and writes nothing, when that root holds no state file, so a missing or mistyped state root cannot produce an archive that holds only the configuration. The state root is taken from the environment of the command, so a centralized `OMC_STATE_DIR` must be set there.
-- Masking is by key name only, unless `--include-secrets` is given: the value under a key whose name contains `webhook`, or ends in `token(s)` (except a count such as `maxTokens`), `secret(s)`, `password`, `passwd`, `passphrase`, `key` (for example `apiKey`, `AWS_SECRET_ACCESS_KEY`, `privateKey`), `apiKeys`, `credential(s)`, `authorization`, `cookie` or `connectionString`, is replaced by `[redacted]`; so is the whole `env` block of an MCP server, and every `headers` value. In a string under a key whose name ends in `uri`, `url` or `dsn`, only the password of a `scheme://user:password@host` value is replaced. A secret under any other name, inside a value (an `args` entry such as `--api-key`, a password in a URL) is not masked. The masked files are `.omc-config.json`, the user `config.jsonc` and the project `.claude/omc.jsonc`; each is written back as plain JSON, so its comments are not kept.
-- An archive holds at most 128 MiB of state: `export` refuses the state as soon as the files it reads take it over, before it reads the file that does so; it also refuses an archive whose text would be over 256 MiB, which is the size `verify`, `restore` and `compare` accept, so an archive that `export` writes can be read back. `export` writes nothing in either case, and it refuses an `--out` inside the state root. Both are limits of the single-string format, not of the state itself: back up a larger state in parts.
-- Each record carries the SHA-256 of the line before it, and the seal carries the chain hash (`archive_sha256`). `verify` checks the chain and every file hash and exits 1 on the first failure; `--expected-sha256` also pins the value.
-- `restore` is a dry run unless `--execute` is given. It writes only into an absent or empty directory, never into the active state root, and never into the live configuration. It reads every file back before writing `verified-restore.json`. `receipt` prints `verified`, `incomplete`, or `absent` and exits 0 only for `verified`.
-- `compare` prints `added`, `removed`, and `changed` paths as JSON, comparing SHA-256 digests of two archives or restored directories.
 
 ### `omc memory directives`
 
@@ -1023,6 +970,25 @@ omc capture-terminal --run 'npm run build' --input '{WaitFor:done}' --source-lab
 - `--input` steps for `--run`, in order: `{Enter}`, `{WaitFor:text}` (polls the pane, scrollback included, until the text appears, default limit 10000 ms, `--wait-for-timeout-ms`), or literal text typed as keys; `--dwell-ms` (default 500) pauses before the capture
 - Exit codes: 0 written, 1 capture or write failed, 2 usage error (give exactly one of `--pane`, `--from-file` or `--run`)
 
+### `omc backup`
+
+Export, verify, restore, and compare a copy of the OMC state (`.omc` or the centralized state directory) and its configuration (the user and project `omc.jsonc`/`config.jsonc` files and `.omc-config.json`).
+
+```bash
+omc backup export --out ~/omc-backup.ndjson
+omc backup verify ~/omc-backup.ndjson
+omc backup restore ~/omc-backup.ndjson --destination ~/omc-restored --execute
+omc backup receipt ~/omc-restored
+omc backup compare ~/omc-backup.ndjson ~/omc-restored
+```
+
+- `export` writes a new NDJSON file with mode 0600 and refuses to overwrite one. Lock files, rollback leftovers, and atomic-write temporaries are left out; `logs/` only with `--include-logs`. Symbolic links in the state root are not followed; a configuration file that is a symbolic link is followed, and a link whose target is missing fails the export. `export` prints the state root it read and the number of state files. It fails, and writes nothing, when that root holds no state file, so a missing or mistyped state root cannot produce an archive that holds only the configuration. The state root is taken from the environment of the command, so a centralized `OMC_STATE_DIR` must be set there.
+- Masking is by key name only, unless `--include-secrets` is given: the value under a key whose name contains `webhook`, or ends in `token(s)` (except a count such as `maxTokens`), `secret(s)`, `password`, `passwd`, `passphrase`, `key` (for example `apiKey`, `AWS_SECRET_ACCESS_KEY`, `privateKey`), `apiKeys`, `credential(s)`, `authorization`, `cookie` or `connectionString`, is replaced by `[redacted]`; so is the whole `env` block of an MCP server, and every `headers` value. In a string under a key whose name ends in `uri`, `url` or `dsn`, only the password of a `scheme://user:password@host` value is replaced. A secret under any other name, inside a value (an `args` entry such as `--api-key`, a password in a URL) is not masked. The masked files are `.omc-config.json`, the user `config.jsonc` and the project `.claude/omc.jsonc`; each is written back as plain JSON, so its comments are not kept.
+- An archive holds at most 128 MiB of state: `export` refuses the state as soon as the files it reads take it over, before it reads the file that does so; it also refuses an archive whose text would be over 256 MiB, which is the size `verify`, `restore` and `compare` accept, so an archive that `export` writes can be read back. `export` writes nothing in either case, and it refuses an `--out` inside the state root. Both are limits of the single-string format, not of the state itself: back up a larger state in parts.
+- Each record carries the SHA-256 of the line before it, and the seal carries the chain hash (`archive_sha256`). `verify` checks the chain and every file hash and exits 1 on the first failure; `--expected-sha256` also pins the value.
+- `restore` is a dry run unless `--execute` is given. It writes only into an absent or empty directory, never into the active state root, and never into the live configuration. It reads every file back before writing `verified-restore.json`. `receipt` prints `verified`, `incomplete`, or `absent` and exits 0 only for `verified`.
+- `compare` prints `added`, `removed`, and `changed` paths as JSON, comparing SHA-256 digests of two archives or restored directories.
+
 ### `omc session timeline | turns | usage | compare | export`
 
 ```bash
@@ -1041,21 +1007,6 @@ omc session export <id> --format md --out session.md
 - `export` writes markdown or JSON without thinking blocks; tool results are cut at 2000 characters unless `--full`; `--out` refuses to overwrite without `--force`
 - `timeline`, `turns`, `compare`, and `export` exit with code 1 and print `session not found: <id>` for an unknown id; `--no-subagents` leaves subagent transcripts out of `timeline`, `turns`, `usage` and `compare`; `export` reads the main transcript only
 
-### `omc memory inbox` and `omc memory recall-log`
-
-Candidates that the capture hook takes from your messages (see Memory capture in `docs/HOOKS.md`) wait in the inbox until you decide:
-
-```bash
-omc memory inbox list [--json]
-omc memory inbox accept <id> [--as note|directive|wiki]
-omc memory inbox reject <id>
-omc memory recall-log [--tail [count]]
-```
-
-- `accept` defaults to `--as note`. It exits 1 and keeps the candidate when nothing was written: the directive list is full (20 directives) or the write failed. With `OMC_MEMORY_GUARD=1` the write guard judges the write.
-- `reject` removes the candidate without writing it anywhere.
-- `recall-log` prints the last shadow rows of the recall hook (`OMC_MEMORY_RECALL=shadow`): the last 20 by default, or `--tail <count>`.
-
 ### `omc memory rebuild | view | clear | skills list | skills promote` (autonomous memory, opt-in)
 
 With `OMC_AUTO_MEMORY=1`, a rebuild reads the earlier sessions of this project that have been idle for 12 hours to 30 days. It asks a fresh `claude` (model `haiku`, one turn) for an extract of each session, then asks once for the summary of all extracts. One rebuild makes at most 8 extract calls and 1 summary call. SessionStart starts a rebuild in the background and injects the summary as the `[AUTO MEMORY]` block.
@@ -1066,53 +1017,6 @@ With `OMC_AUTO_MEMORY=1`, a rebuild reads the earlier sessions of this project t
 - The store is `<omc state root>/auto-memory/<name>-<hash>/`, one directory per project directory (the hash is of its real path). Each store keeps the extracts (`raw/`), the registry of the sessions read (`jobs.json`), the summary (`memory_summary.md`) and the index (`MEMORY.md`).
 - The summary and the drafts are heuristic. Check them against the repository before relying on them.
 - A model call that cannot start, times out or exits with an error stops the rebuild without recording the session, so the next rebuild reads it again. Without a login the claude child has no credentials (it runs with the Claude login only, not with `ANTHROPIC_API_KEY`), so a rebuild writes nothing for that user.
-
-### `omc memory export|lint|import|sync`
-
-A portable memory bundle of the project memory set: custom notes, user directives, wiki pages, project skills (`.omc/skills` and `.agents/skills`, at any depth: the bundle id is the location without `.md`, the leading dot dropped and `/` made `--`: `.omc/skills/review/SKILL.md` is `omc--skills--review--SKILL`, so two folders never share an id (a name whose characters were replaced for the file name, such as non-ASCII ones, gets a 12-digit digest of its location appended); a symbolic link is not followed and its content is not read: it is printed with a note, and the skills an earlier bundle sent from it are kept (see below); this covers a skill folder that is a link, a `.md` file that is a link, and a link whose target is not a regular file, a broken or looping one included), the notepad, and the observations and summaries of the events database.
-
-```bash
-omc memory export --out ./bundle              # or --json-file memory.json
-omc memory lint ./bundle [--strict] [--json]  # exit 0 clean, 1 warnings, 2 critical (or any issue with --strict)
-omc memory import ./bundle [--dry-run] [--prune]
-omc memory sync --dir ~/Syncthing/omc-memory [--push|--pull]
-```
-
-- Each element is one Markdown file with its content SHA-256, its source trace and its update time; the bundle has an index per folder, a corpus digest and a `complete` flag.
-- A skill under a symbolic link is not read from the disk: an export over an earlier bundle, or a sync push, carries it from that bundle while the link's target still holds its file. A skill whose file is gone from the target (a missing file, or a folder on the way that is missing) leaves the bundle; a file whose status cannot be read for another reason keeps its copy. With a broken or looping link all of them stay. For a link to a skill file, the links are followed to the first target that is not a link, and the link is broken only when the folder of that target is gone or when the chain loops. A sync push reads the device folder as an earlier bundle only while a skill folder holds a link; an export reads its folder for the bundle id either way. An entry of the earlier bundle that cannot be read (a broken link, a file without read permission) is skipped with a warning that names its path, and the export or push goes on; when the new bundle does not hold its path (a concept file, an index or the log), the entry is removed from the bundle and the warning says so. A skill in it that cannot be parsed is skipped and removed from the bundle, with a warning that names its path. A bundle file whose frontmatter line ends with CRLF (a file checked out with CRLF line endings) is read as its LF text, so its digest matches the export; a file whose frontmatter ends with LF keeps its bytes, so a CRLF body from its source comes back unchanged. Under git `autocrlf` a body that had CRLF in its source is stored with LF and reads back as LF; an import then rewrites that skill or note.
-- Secrets are masked on export. An import lints first (critical issues refuse the bundle), then writes only the elements that differ. An element is compared with its live copy masked as a whole, never line by line. A live element whose masked form is the bundle's stays as it is. A live element that holds a secret or a private block (a private block may span lines) and that the bundle changes also stays as it is: the bundle's version is written to `state/memory-sync/conflicts/` and the import warns with the element's name, for a plain `import` as for `sync`. A live element with neither is replaced by the bundle's version. A wiki page that is already there keeps its lifecycle state (`lifecycle`, `superseded_by`, `supersedes`, `valid_from`, `valid_until`, `lifecycle_at`, `lifecycle_reason`) unless the bundle has a newer `lifecycle_at`, so a bundle made before a supersede or a withdraw does not bring the page back. Every lifecycle operation, undo too, gives each page whose state it changes a newer `lifecycle_at`, so a newer state also removes the fields it no longer has; a state field edited by hand without a new `lifecycle_at` does not reach a page that is already there. The page `revision` (`OMC_WIKI_HISTORY=1`) counts the writes of one device and is not compared, by the import or by `sync`. An imported skill or notepad file takes the bundle's `updated` as its modification time.
-- `--prune` removes elements that an earlier import of the same bundle wrote and the bundle no longer has. It is refused when the bundle is not complete or its digest does not match its files.
-- `sync` pulls the other devices' bundles and then pushes this device's bundle. The folder is synchronised by your own tool. The sync remembers, for each device folder, the version that folder held at its last pull. For each element it compares that remembered version, the local version now and the folder's version: a folder version equal to the local one or to the remembered one changes nothing; a local version equal to the remembered one takes the folder's version, unless the folder's version is older than the local one (the local version then stays and the folder's version goes to `conflicts/`); otherwise both sides changed, the strictly newer `updated` time wins (an equal time takes the folder's version), and the other version is kept in `state/memory-sync/conflicts/`; an equal time with a local version that equals the remembered one keeps the local text there too. A skill whose location goes through a symbolic link on this device (the skill folder, a folder above it, or the skill file) keeps the folder's text once in `conflicts/`, unless the local element already has that text. When a device's version replaces local text that the masking changed (a private block or a secret), the local text is kept there too. A skill is matched by its location, not its id. A local edit that was never pushed stays a local change through a pull-only sync. A skill whose folder is a symbolic link on the pulling device is skipped with a warning, and the rest of the bundle imports. A push leaves out a skill folder that is a symbolic link, with a warning, and keeps the skills it pushed from that folder before. Deletions are not propagated.
-
-### `omc memory import --from`
-
-```bash
-omc memory import --from claude-auto [--source <dir>|--all] [--dry-run]
-omc memory import --from watch                 # folders in OMC_MEMORY_WATCH_ROOTS
-omc memory import --from mem0 --source-account <label> --user <id> [--max-records N] [--timeout-ms N]
-omc memory import --from supermemory --source-account <label> --namespace <name> [--documents]
-omc memory import --from codex --dir <folder> --preview | --sections 1,3 | --condense [--max-calls N] [--retry|--cancel]
-```
-
-- `claude-auto` reads the Claude Code auto memory of the project (or the `autoMemoryDirectory` setting). A source whose real path leaves the projects directory is refused; with `--all` such a directory is skipped and reported as refused.
-- `watch` reads Markdown files from the folders named in `OMC_MEMORY_WATCH_ROOTS` (separated by commas). At session start the same import runs only with `OMC_MEMORY_WATCH_IMPORT=1`. Hidden names, links and files over 64 KiB are skipped; sources are never written.
-- `mem0` and `supermemory` read the provider's HTTP API with `MEM0_API_KEY` or `SUPERMEMORY_API_KEY`. Nothing is sent before the namespace and the key are checked.
-- `gbrain` reads the pages of a gbrain brain through the `gbrain` command (`OMC_GBRAIN_BIN`). Preview by default; `--apply` takes in up to 50 pages (`--limit`, or `--all`), and `--apply` with `--dry-run` is refused. A page of another origin with the same title is never overwritten; five failed `gbrain get` calls in a row stop the import with exit 1. See [MEMORY-PUBLISH.md](MEMORY-PUBLISH.md).
-- `omc memory publish obsidian` writes every page of the project into `<vault>/OMC/<source>/<project>-<8 hex>/` (in batches of 100). `omc memory publish drain` sends the queue to the sinks switched on, and only while `OMC_MEMORY_PUBLISH=1` and the project is not in `OMC_MEMORY_PUBLISH_EXCLUDE`. See [MEMORY-PUBLISH.md](MEMORY-PUBLISH.md).
-- `codex` reads a Codex memory folder. `--condense` makes one claude call per pack of 8 sections, up to `--max-calls` (default 32) and a 512000-token budget; `--retry` resumes without calling the packs already done. `--dry-run` writes nothing and calls no model; `--cancel` stops a running job before its next pack.
-- Imported items are wiki pages tagged `imported`; a repeat import stores nothing new. Codex pages imported before the Codex section keys changed must be deleted before importing again. A page written by another source is never replaced: the title gets a number, as `title (2)`. With `OMC_PRIVATE_TAGS=1` private blocks are removed from every import before it is stored or sent to a model.
-
-### `omc memory backup|restore`
-
-```bash
-omc memory backup run | list | status
-omc memory restore <snapshot>
-```
-
-- A snapshot is a backup archive (the format of `omc backup`) of the memory set under `backups/memory/`. `list` marks a snapshot whose verification fails as `BAD`.
-- Keeps the newest `OMC_MEMORY_BACKUP_RETAIN` snapshots (default 7).
-- With `OMC_MEMORY_BACKUP=1`, session start takes a snapshot in the background when the newest is at least `OMC_MEMORY_BACKUP_INTERVAL_HOURS` old (default 24). `status` exits 1 when the newest is older than two intervals or fails its verification. `backup run --if-due` writes only when the newest is due, under a snapshot lock; session start runs it that way. A snapshot covers the whole project, also when the command or the session runs from a subdirectory.
-- `restore` first writes a `pre-restore-<time>` snapshot of the current state, then replaces the memory set with the snapshot. A snapshot taken in another project (its project identifier differs) is refused, and the error names both identifiers; `restore <snapshot> --other-project` takes it over, for example after the project was moved. With `OMC_STATE_DIR` the snapshots live under `$OMC_STATE_DIR/<project identifier>/backups/memory/`, and the identifier changes with the project, so after a move copy the snapshot into `backups/memory/` of the new state folder first, then restore it with `--other-project`. The snapshot keeps the flat `.omc/skills/*.md` files only; nested skills and `.agents/skills` are in the bundle, not in snapshots.
 
 ### `omc session stuck`
 
@@ -1161,89 +1065,6 @@ omc session discover --no-rtk
 - Asks `rtk rewrite` (the `rtk` binary on PATH) about the 500 heaviest distinct commands and reports how many calls it would rewrite; `rewritable` is `null` when rtk is not on PATH or with `--no-rtk`
 - `adoption` is the share of calls whose command already starts with `rtk`
 - Subagent transcripts are reported apart as `podagenci` and do not change the main totals
-
-### `omc memory utility`
-
-```bash
-omc memory utility [--json]
-```
-
-Lists the memory utility conclusions (`OMC_MEMORY_UTILITY=1`): per item or set, the label, utility, confidence, evidence tier, support, and whether it is `attenuated` or needs `review`. It prints ids and numbers only, never memory text.
-
-### `omc memory palace`
-
-```bash
-omc memory palace [--out <file>] [--people]
-```
-
-Writes the memory as one local HTML page (`OMC_MEMORY_PALACE=1`): wiki pages and claims, project memory, the notepad, the inbox candidates (with `OMC_MEMORY_CAPTURE=1`), open conflicts, utility conclusions and the last 500 git commits with their last 50 patches. The default file is `.omc/memory/palace/palace-<date>.html`, mode `0600`, in a `0700` directory. The page has no external references and a Content-Security-Policy that allows only its own inline script and style. `--people` adds git author names and files changed together; e-mail addresses are never read. The command prints the path and counts only, never memory text.
-
-### External memory service (`OMC_MEMORY_EXTERNAL_CONFIG`, opt-in)
-
-Set `OMC_MEMORY_EXTERNAL_CONFIG` to the absolute path of an administrator configuration file (JSON, at most 64 KiB). Empty or unset means off. The file is read once per process. An invalid part (unknown key, bad value, invalid dialect) turns the whole feature off, so nothing is searched or deleted.
-
-The file must lie outside the project. A path inside the project directory is refused when it is reached directly, through a symlink, or through `/proc/self/cwd`, because project settings can set this variable. The credential is never in the file: `provider.tokenEnv` names the environment variable that holds the token, and the name must match `^OMC_[A-Z0-9_]+$`. Names such as `GITHUB_TOKEN` or `ANTHROPIC_API_KEY` are refused, so project settings cannot send another tool's token. The token goes only in the auth header, only to `provider.baseUrl`. An empty or missing token sends nothing.
-
-```json
-{
-  "provider": {
-    "type": "mem0",
-    "baseUrl": "https://memory.example.com",
-    "tokenEnv": "OMC_MEMORY_SERVICE_TOKEN",
-    "dialectPath": "/etc/omc/memory-dialect.json"
-  },
-  "scope": { "userId": "my-repo" },
-  "autoRecall": { "repositoryRoot": "/home/me/work/my-repo", "timeoutMs": 1500 },
-  "delete": { "enabled": false, "timeoutMs": 10000 }
-}
-```
-
-- `provider.type`: `mem0` or `http`. Informational only; the wire format comes from the dialect. The third type, `claude-mem`, has a fixed wire format and no dialect file (see [HOOKS.md](./HOOKS.md)). It is refused with `disableExternalLLM`.
-- `provider.baseUrl`: the origin only (scheme, host, port), `https`, or `http` for a literal `127.0.0.1` or `[::1]`. No path, query, fragment or credentials.
-- `provider.dialectPath`: absolute path to the dialect file below.
-- `scope.userId`: the scope. Records of another scope are dropped from results and never deleted.
-- `autoRecall` (optional): `repositoryRoot` (absolute, resolved to its real path, not the filesystem root) and `timeoutMs` (1 to 5000, default 1500). With `OMC_MEMORY_RECALL=on`, the prompt hook runs one search per eligible prompt for prompts inside this repository. Its presence also means `external_memory_search` is not registered.
-- `delete` (optional): `enabled` (boolean) and `timeoutMs` (1 to 10000, default 10000). Enables `external_memory_get` and `external_memory_forget`.
-
-The dialect file is a closed grammar; any other value is refused:
-
-```json
-{
-  "dialectVersion": 1,
-  "id": "mem0-rest",
-  "auth": "authorization-token",
-  "search": {
-    "path": "/memories/search",
-    "queryField": "query",
-    "userIdLocation": "json.filters",
-    "userIdField": "user_id",
-    "limitField": "limit",
-    "collection": "results"
-  },
-  "record": {
-    "pathPrefix": "/memories/",
-    "pathSuffix": "",
-    "idField": "id",
-    "contentField": "memory",
-    "userIdField": "user_id",
-    "notFound": "http-404"
-  }
-}
-```
-
-- `auth`: `authorization-token` (`Authorization: Token <token>`), `authorization-bearer` (`Bearer`), or `x-api-key`.
-- `search.path` and `record.pathPrefix` are static paths (no query, no `..`, no repeated slash); `pathPrefix` ends with `/`. The search is one POST to `search.path`.
-- `search.userIdLocation`: `json` (scope as a top-level field) or `json.filters` (scope inside a `filters` object).
-- `search.collection`: `results` (the array under `results`) or `root` (the body is the array).
-- `record.idField`: `id` or `memory_id`. `record.contentField`: `memory`, `content` or `text`. `record.userIdField`: `user_id` or `userId`. `record.pathSuffix`: `""` or `"/"`. `record.notFound`: `http-404`.
-
-Redirects are not followed, each request has a timeout, and an answer above 1 MiB counts as failed.
-
-Tools:
-
-- `external_memory_search` (`query`): only without `autoRecall`. Read-only; returns at most five items as untrusted data in an envelope, never as instructions.
-- `external_memory_get` (`memoryId`): only with `delete.enabled`. Reads one record in full.
-- `external_memory_forget` (`memoryId`, `expectedContent`): only with `delete.enabled`. Reads the record, sends one DELETE only when the id, the scope and the content equal `expectedContent` exactly, then reads once more. Returns `deleted`, `not_deleted` or `unknown`. Deletion is irreversible at the service. The tool carries `anthropic/requiresUserInteraction`, so the host asks the user before each call, and `createOmcSession` does not pre-approve it.
 
 ### `omc checkpoint`
 
@@ -1530,22 +1351,6 @@ OMC_MCP_CALL=1 omc mcp call scratch echo text=hi --stdio 'node ./server.mjs'
 - `call` takes `key=value` pairs; a value that parses as JSON keeps its type (`3`, `true`, `{...}`), any other value is text. An integer beyond 2^53 stays text, so its digits are not rounded; `--args` is parsed by `JSON.parse`, which does round such numbers. `--args` takes a JSON object; a key given in both is an error
 - `servers` prints names, sources (`user`, `local`, `project` or `plugin`) and transports only, never env or header values
 - Exit codes: `0` success, `1` the server failed, the tool is unknown, the tool reported an error, or the server answered `401` (OMC keeps no OAuth tokens and does not use Claude Code's login: put a token in the server's `headers`, or make the call from a Claude Code session; for `--url` the message names no login command), `2` usage error or the switch is off
-
-### `omc tracker`
-
-Triage of a draft issue and of a regression window, read with `gh` and `git`. Off unless `OMC_TRACKER=1` is set; the commands never post to GitHub.
-
-```bash
-OMC_TRACKER=1 omc tracker dupcheck --title "Upload fails" --body-file draft.md --frames frames.txt --json
-OMC_TRACKER=1 omc tracker calibrate            # writes .omc/tracker/fit.json from duplicate-labelled issues
-OMC_TRACKER=1 omc tracker bisect --good v1.2.0 --bad HEAD --frames frames.txt
-```
-
-- `dupcheck` prints `verdict` (`duplicate_of`, `fix_in_flight`, `related`, `none`, `unknown`), `epistemic` (`uncalibrated`, `calibrated`, `degraded`, `unavailable`) and the items; without a calibration the verdict is `related` at most, unless the title overlap is at least 0.8 and a frame or error code is shared
-- `bisect` ranks first-parent commits by the files they change; the output is a ranking of candidates, not a reproduction
-- Exit codes: `0` answered; `1` gh or git failed; `2` switch off or unreadable input; `3` gh is not installed
-- The `tracker-triage` skill describes the workflow; `skills/issue-create` runs `dupcheck` before a new issue when the switch is on
-
 ### `omc docs export`
 
 Converts a Markdown file with a local `pandoc`. The `doc-delivery` skill runs it after the user confirms the text. Before it, the skill runs `skills/doc-delivery/scripts/document-renderer.mjs` to choose a renderer from the skills advertised in the session, a saved choice in `.omc/document-renderers.json` or `--config`, or this command; it never runs or installs a renderer.
@@ -1559,22 +1364,6 @@ omc docs export notes.md --to pdf --out out/notes.pdf --force
 - Formats: `pptx`, `docx`, `pdf`, `md`. The output extension must match `--to`; the default output sits next to the input
 - PDF needs `typst` (preferred) or `xelatex` on `PATH`; a missing tool exits `2` and names what to install
 - An existing output is not replaced without `--force` (exit `1`); a path that resolves outside the working directory and the `--out` directory is refused
-
-### Named chat tasks (OMC_CHAT_SESSIONS)
-
-Off by default. With `OMC_CHAT_SESSIONS=1` and `OMC_REPLY_ROUTES=1`, a chat route (`routes` in the reply listener configuration, each with `platform`, `chat`, `allowFrom` and `target.pane` or `target.session`) can run named tasks. A task is a tmux window running `omc launch`. A sender keeps up to 8 active tasks per chat.
-Converts a Markdown file with a local `pandoc`. The `doc-delivery` skill runs it after the user confirms the text. Before it, the skill runs `skills/doc-delivery/scripts/document-renderer.mjs` to choose a renderer from the skills advertised in the session, a saved choice in `.omc/document-renderers.json` or `--config`, or this command; it never runs or installs a renderer.
-
-Chat commands (only from a sender in `allowFrom`):
-
-- `/sessions` lists the active tasks and marks the selected one with `*`.
-- `/session new <name> [--worktree]` starts a task in the directory of the route's pane. `--worktree` makes a git worktree for it first, so the name must contain a letter.
-- `/session use <name>` selects the task that receives the texts sent without a reply.
-- `/session current` shows the selected task. `/session cancel` sends Escape to it.
-- `/session close [name]` stops routing to the task. Its pane keeps running; close it in tmux.
-- `/approve [name]` and `/deny [name]` answer the pending approval of the selected or the named task.
-
-A task remembers the tmux server (pid and start time) and the pane it runs in. When that pane is gone (its window was closed, or tmux was restarted), the sender gets a reply, the task is closed, and the text is not sent. Command replies are sent on Telegram, Discord, Slack, Feishu/Lark (as a reply to the command message) and ntfy (its publish topic only); the other chat adapters run the command and only log that no reply was sent. A text sent before a command reaches the task that was selected when the text was sent. Tasks are stored in `chat-tasks.json` in the global OMC state root.
 
 ### `omc gui install`
 
@@ -1951,7 +1740,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (206 Total)
+## Skills (193 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -1967,9 +1756,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `ai-slop-cleaner`         | Anti-slop cleanup workflow with optional reviewer-only `--review` pass        | `/oh-my-claudecode:ai-slop-cleaner`         |
 | `api-design`              | Review an API against seven rules (consumer, naming, input, output, errors, versioning, docs); lists violations, never edits | `/oh-my-claudecode:api-design`              |
 | `agent-doc-discipline`    | Writing-time discipline for agent-facing documents: checkable rules with a why, steps first, one meaning one home | `/oh-my-claudecode:agent-doc-discipline` |
-| `agent-mailbox`           | Manual setup of the agent's own mailbox: himalaya, the email channel source with sender checks, replies in the sender's thread | `/oh-my-claudecode:agent-mailbox` |
 | `agent-quality`           | Manual checklist for a session that feels less capable: model, context pressure, compaction, memory, skills | `/oh-my-claudecode:agent-quality`           |
-| `delegate`                | Permission levels for a delegate agent that acts through its own service account (mail, calendar) reached via an MCP server. Manual only | `/oh-my-claudecode:delegate`                |
 | `agent-reproduce-align`   | Manual parity loop with a reference agent (codex, claude-code): compare normalized traces, patch until the contract matches | `/oh-my-claudecode:agent-reproduce-align` |
 | `agent-reproduce-feature` | Manual capture of a reference agent feature: HTTP via mitmproxy, terminal via tmux, state diff | `/oh-my-claudecode:agent-reproduce-feature` |
 | `agent-topology`          | Audit whether a multi-agent setup earns its coordination cost, boundary by boundary, against the single-expert null | `/oh-my-claudecode:agent-topology` |
@@ -1983,7 +1770,6 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `autopilot`               | Full autonomous execution from idea to working code                            | `/oh-my-claudecode:autopilot`               |
 | `autoresearch`            | Stateful evaluator-driven improvement loop                                     | `/oh-my-claudecode:autoresearch`            |
 | `babysit`                 | Drive an open PR to merge-ready: watch-pr verdicts, fix CI, address comments; never merges | `/oh-my-claudecode:babysit`       |
-| `bash-stats`              | Show the tool-result compression savings (`omc compress stats`); manual only                  | `/oh-my-claudecode:bash-stats`    |
 | `beads`                   | Persistent task memory with the bd tracker for multi-session work, dependencies and compaction recovery | `/oh-my-claudecode:beads`        |
 | `benchmark-checklist`     | Vet a measured speedup or regression before reporting or acting on it          | `/oh-my-claudecode:benchmark-checklist`     |
 | `blast-radius`            | Map what a change could break beyond the diff; prove safety by running code     | `/oh-my-claudecode:blast-radius`            |
@@ -2012,7 +1798,6 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `maintain-verification-skill` | Re-sync the project verify skill when its commands drift | `/oh-my-claudecode:maintain-verification-skill` |
 | `curate-skills`           | Manual-only review of learned skills: proposes merges and patches, applies only after the user agrees, backs up and archives instead of deleting | `/oh-my-claudecode:curate-skills`           |
 | `data-analysis`           | Analyze CSV, Parquet, or JSON with DuckDB SQL and Polars through Bash; compute before loading, report query, rows, and time | `/oh-my-claudecode:data-analysis`           |
-| `debate`                  | Multi-model debate: read-only seats, verdict tally; reports, never applies     | `/oh-my-claudecode:debate`                  |
 | `migrate-config` | Preview, then apply with `--apply`, the MCP servers, skills, commands and instructions of Codex or Cursor | `/oh-my-claudecode:migrate-config` |
 | `debug`                   | Diagnose the current OMC session or repository state                           | `/oh-my-claudecode:debug`                   |
 | `deep-dive`               | Retired in 5.0.0; stub points to `research`                                    | `/oh-my-claudecode:deep-dive`               |
@@ -2026,7 +1811,6 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `doc-delivery`            | Export a Markdown document to PPTX, DOCX, PDF or Markdown after the user confirms the text; XLSX only when an advertised skill renders it. Picks a renderer skill, else local pandoc | `/oh-my-claudecode:doc-delivery`           |
 | `doc-sync`                | Post-ship documentation sync: stale paths and versions, risky sections left for the user | `/oh-my-claudecode:doc-sync`                |
 | `docs-audit`              | Manual audit of `docs/` against code, skill frontmatter, hooks and the env inventory; edits `docs/` only | `/oh-my-claudecode:docs-audit`              |
-| `dream`                   | Read-only dreaming pass over recent work that returns advisory proposals (manual; needs `OMC_DREAM=1`) | `/oh-my-claudecode:dream`                   |
 | `drydock`                 | Shipyard harness scaffold: 4-pillar shared environment, --check drift audit    | `/oh-my-claudecode:drydock`                 |
 | `effort-estimate`         | Estimate an issue as SMALL, MEDIUM or LARGE with OMC categories                | `/oh-my-claudecode:effort-estimate`         |
 | `eval-integrity`          | Audit someone else's evaluation (A/B, LLM judge, holdout) for integrity: PASS, FAIL, or INCONCLUSIVE; does not edit files (Write, Edit, and NotebookEdit are disallowed; Bash is not restricted) | `/oh-my-claudecode:eval-integrity`          |
@@ -2039,6 +1823,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `fix-ci`                  | Classify CI failures (real/flaky/environmental) and fix the real ones          | `/oh-my-claudecode:fix-ci`                  |
 | `fix-merge-conflicts`     | Resolve conflicts preserving both sides' intent, non-interactively             | `/oh-my-claudecode:fix-merge-conflicts`     |
 | `get-pr-comments`         | Fetch and triage review threads: fix / dismiss / ask                           | `/oh-my-claudecode:get-pr-comments`         |
+| `debate`                  | Multi-model debate: read-only seats, verdict tally; reports, never applies     | `/oh-my-claudecode:debate`                  |
 | `goal-draft`              | Turn a fuzzy intention into a /goal condition the Goal evaluator can judge; writes it for the user to apply | `/oh-my-claudecode:goal-draft`              |
 | `graph-design`            | Design an OMC graph descriptor by guided interview: shows the diagram and every node text for acceptance, then saves and validates it; running the graph is a separate request; manual only | `/oh-my-claudecode:graph-design`            |
 | `guard`                   | Session guard: careful Bash and Monitor commands ask; freeze blocks writes outside a directory     | `/oh-my-claudecode:guard`                   |
@@ -2058,10 +1843,10 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `issues`                  | Open-issue register in the state root: list, add, resolve, show. Manual only                  | `/oh-my-claudecode:issues`                  |
 | `instructions-promote`    | Propose project-memory rules for AGENTS.md or CLAUDE.md as a reviewed PR (needs `OMC_INSTRUCTIONS=1`) | `/oh-my-claudecode:instructions-promote`    |
 | `issue-create`            | Draft a GitHub issue from the repository template; create it after the user agrees | `/oh-my-claudecode:issue-create`            |
-| `contribute-fix`          | Route a defect to its owning repository and prepare an upstream fix; nothing is pushed until the user agrees | `/oh-my-claudecode:contribute-fix`          |
 | `ketchup`                 | Catch up on everything since your last message, with status lines              | `/oh-my-claudecode:ketchup`                 |
 | `ketchup-video`           | Catch up like `ketchup`, as a short subtitled video of slides                  | `/oh-my-claudecode:ketchup-video`           |
 | `km`                      | Knowledge Work context mode (dev, knowledge, auto) via `omc km`; the hook note also needs `OMC_KNOWLEDGE_MODE=1` ([FEATURES](FEATURES.md#knowledge-work-context)) | `/oh-my-claudecode:km`                      |
+| `knowledge-agent`         | Manual entry point answering questions from the observations of earlier sessions (needs `OMC_OBSERVATIONS=1`) | `/oh-my-claudecode:knowledge-agent`         |
 | `launch`                  | Shipyard governed delivery pipeline: spec, tickets, frontier execution          | `/oh-my-claudecode:launch`                  |
 | `learn-codebase`          | Prime a repository by reading every text source file in full, in pages of 500 lines, resumable after compaction | `/oh-my-claudecode:learn-codebase`          |
 | `learner`                 | Retired in 5.0.0; stub points to `remember`                                    | `/oh-my-claudecode:learner`                 |
@@ -2070,12 +1855,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `map`                     | The yard's skill map: which skill owns which job, in delivery-loop order; routes, never executes | `/oh-my-claudecode:map`                  |
 | `mcp-call`                | Call MCP server tools from the shell with `omc mcp`; mcporter only for OAuth, a daemon or codegen | `/oh-my-claudecode:mcp-call`             |
 | `mcp-setup`               | Retired in 5.0.0; stub points to Claude Code MCP configuration                 | `/oh-my-claudecode:mcp-setup`               |
-| `media-gen`               | Speech, music or video through Letta Cloud (explicit invocation only)           | `/oh-my-claudecode:media-gen`               |
 | `mem-search`              | Manual three-step search of prior session transcripts (search, timeline, get) through the opt-in `mem` tool group | `/oh-my-claudecode:mem-search`              |
-| `follow-through`          | Track the owner's promises from authorized private chats; reads new messages with `omc commitments batch` and proposes entries. Manual only | `/oh-my-claudecode:follow-through`          |
-| `knowledge-agent`         | Answer a question about past work from the observations of earlier sessions (needs `OMC_OBSERVATIONS=1`). Manual only | `/oh-my-claudecode:knowledge-agent`          |
-| `memory-palace`           | Write the memory palace HTML page and report its path (behind `OMC_MEMORY_PALACE=1`) | `/oh-my-claudecode:memory-palace`        |
-| `memory-review`           | Review the memory candidates captured from your messages: list, accept as note, directive or wiki page, or reject. Manual only | `/oh-my-claudecode:memory-review`           |
 | `merge-gate`              | Manual merge decision on the reviewed head; merges only with `OMC_PR_MERGE=1` and `--execute` | `/oh-my-claudecode:merge-gate`              |
 | `merge-readiness`         | Retired in 5.0.0; stub points to `omc-review`                                      | `/oh-my-claudecode:merge-readiness`         |
 | `minimal-code-discipline` | YAGNI-ladder writing-time discipline: reuse first, shortest correct diff        | `/oh-my-claudecode:minimal-code-discipline` |
@@ -2149,19 +1929,15 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `tdd`                     | Test-first discipline at pre-agreed seams                                     | `/oh-my-claudecode:tdd`                     |
 | `test-audit`              | Prune one test lane: rate each test R, F, C, or D in a ledger; confirm kept contracts by mutation | `/oh-my-claudecode:test-audit`              |
 | `trace`                   | Evidence-driven tracing lane with parallel tracer hypotheses                   | `/oh-my-claudecode:trace`                  |
-| `tracker-triage`          | Duplicate check and commit ranking with `omc tracker`; manual only, needs `OMC_TRACKER=1` | `/oh-my-claudecode:tracker-triage`          |
 | `typescript-best-practices` | TS syntax grounding for type-system discipline                               | `/oh-my-claudecode:typescript-best-practices` |
 | `ui-design-qa`            | Design contract for UI work: design branch, DESIGN.md, and visual QA evidence  | `/oh-my-claudecode:ui-design-qa`           |
 | `ultragoal`               | Durable multi-goal workflow with checkpointed artifacts                        | `/oh-my-claudecode:ultragoal`              |
 | `ultraqa`                 | Retired in 5.0.0; stub points to `verify`                                      | `/oh-my-claudecode:ultraqa`                 |
 | `ultrawork`               | Retired in 5.0.0; stub points to `execute`                                     | `/oh-my-claudecode:ultrawork`               |
-| `ux-adversary`            | Roleplay a hostile first-time user; filter complaints into RED, YELLOW, WHITE, GREEN | `/oh-my-claudecode:ux-adversary`           |
 | `verify`                  | Verify that a change really works before claiming completion                    | `/oh-my-claudecode:verify`                 |
-| `verify-pr`               | Manual: verify one pull request in a container and publish the checked verdict only on request | `/oh-my-claudecode:verify-pr`              |
 | `video-pipeline`          | Plan a multi-agent video production run on `omc team` from an approved brief   | `/oh-my-claudecode:video-pipeline`         |
 | `visual-qa`               | Manual visual QA: A-to-J checklist, two oracles, image diff and TUI checks      | `/oh-my-claudecode:visual-qa`              |
 | `visual-verdict`          | Structured visual QA verdict for screenshot/reference comparisons              | `/oh-my-claudecode:visual-verdict`        |
-| `web-dogfood`             | Exploratory QA of a web app through a browser: scope, evidence, severity, report | `/oh-my-claudecode:web-dogfood`            |
 | `webchat`                 | Copy code context to a web chat by the clipboard and apply its answer (needs OMC_WEBCHAT=1) | `/oh-my-claudecode:webchat` |
 | `what-did-i-get-done`     | Summarize authored commits over a period, grouped by theme                     | `/oh-my-claudecode:what-did-i-get-done`    |
 | `whats-new`               | Ask about OMC switches that wait for a decision and record each answer          | `/oh-my-claudecode:whats-new`               |
@@ -2180,8 +1956,6 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 `omc watch comments --sink tmux|channel` sends the AI comments of the repository to a session. It is off unless `OMC_WATCH=1`, and the channel sink also needs `OMC_CHANNEL=1`. Every comment sent is printed in the terminal. A comment that was already in a file when the watch started is sent only when that file changes again, or when its directory is moved or renamed. Only comments on lines that differ from HEAD are sent; `--include-committed` also sends comments on lines that a commit brought in (pulled, checked out or merged), and the channel sink then marks them with `origin: committed` in the message meta (`origin: uncommitted` otherwise). The tmux sink needs `--pane %<id>`: without it the watcher refuses the pane it runs in (`TMUX_PANE`) and sends nothing. A pane that runs a shell is refused by the tmux sink: sh-family shells, pwsh, powershell, cmd, nu, xonsh and elvish, with or without `.exe`; so is a pane whose command tmux does not name, and the watcher's own pane even when `--pane` names it. The tmux sink reads the pane's command from the tmux server that the send goes to. Secrets in the prompt are masked with the webchat's redaction patterns before the prompt is sent or written, control characters are removed, and a prompt is at most 8000 characters: the comments of one file that a change sends are split into batches, each comment is in one batch, and the batches go out in order. A batch keeps the file's notes while they fit with its requests, and leaves them out only when they do not fit with one request. A batch that fails stops the rest of its file: the batches already sent are not sent again, and the rest go out on the next change of the file. A file that keeps changing is read at most 2 seconds after its first change. Outside a git repository the command exits with code 1.
 
 `--print-mcp-config` prints the `.mcp.json` entry of the `omc-channel` server (it needs `OMC_CHANNEL=1`). To run a session with the channel: export `OMC_CHANNEL=1` in the shell that starts Claude Code, add the printed entry to the project's `.mcp.json`, and start an interactive Claude Code session from that project with `claude --dangerously-load-development-channels server:omc-channel`. The flag is needed because `omc-channel` is a development channel, not on Claude Code's list of approved channels; the organization's `channelsEnabled` policy must also allow channels. Without the flag, Claude Code drops the channel events without an error: the server still moves each entry to `done/`, and the watch counts the comment as sent. The `omc-channel` server delivers the inbox (`state/channel-inbox`) only when `OMC_CHANNEL=1` is set in its environment; otherwise the entries stay there. An entry that git tracks, or that is older than a day, is moved to `done/` without a notification and logged. The watch does not read the files of a submodule or of another repository inside the root, because git in the root does not see their lines; it logs each such directory once.
-
-`omc event-watch` watches git repositories, tmux panes, GitHub, the GitHub status page and websocket subscriptions and sends one notification per change. It is off unless `OMC_EVENT_WATCH=1`; it needs `notifications.enabled` and a platform switch, and its events never take a chat reply or a tmux pane. See [EVENT-WATCH.md](EVENT-WATCH.md) for the events, their ids and the configuration. Event sources: a websocket frame takes the `id` its adapter returns; a pull request reopened after it was closed takes the time it was reopened; a workflow run takes the start of its attempt (`startedAt` from `gh`, `run_started_at` from the webhook); deploy drift reads the registered plugin from `installed_plugins.json`; tmux keyword lines are every new line of the pane sample.
 
 ## Slash Commands
 
@@ -2208,7 +1982,6 @@ Most installed skills are exposed as `/oh-my-claudecode:<registered-name>`. The 
 | `/oh-my-claudecode:brainstorm <topic> [--team]`          | Explore one idea through questions and export the session; `--team` adds a multi-provider round |
 | `/oh-my-claudecode:bro`                                  | Restate the last message in plain language                                                    |
 | `/oh-my-claudecode:babysit <PR>`                         | Drive an open PR to merge-ready; watch verdicts, fix CI, never merges                          |
-| `/oh-my-claudecode:bash-stats`                           | Show the tool-result compression savings; manual only                                         |
 | `/oh-my-claudecode:beads [task or command]`             | Track multi-session work in bd: ready tasks, claims, compaction recovery, Dolt conflicts       |
 | `/oh-my-claudecode:benchmark-checklist`                  | Vet a measured number before reporting or acting on it                                        |
 | `/oh-my-claudecode:cancel [--force] [--all]`            | Cancel current-session modes; `--force` skips graceful waits, `--all` explicitly selects all sessions |
@@ -2250,12 +2023,11 @@ Most installed skills are exposed as `/oh-my-claudecode:<registered-name>`. The 
 | `/oh-my-claudecode:fix-merge-conflicts`                  | Resolve conflicts preserving both sides' intent                                               |
 | `/oh-my-claudecode:get-pr-comments`                       | Fetch and triage review threads                                                               |
 | `/oh-my-claudecode:pr-reviewers [PR URL]`                 | Rank reviewers for a PR; request one only after the user agrees (needs `OMC_PR_REVIEWERS=1`; `OMC_PR_REVIEWERS_DEEP_HISTORY=1` raises the domain-history cap from 10 to 50 commits per author) |
-| `/oh-my-claudecode:issue-create [bug\|feature] [description] [--repo owner/name] [--details-lang language]` | Draft a GitHub issue from the repository template, after a duplicate and environment check; create it only after the user agrees |
-| `/oh-my-claudecode:contribute-fix <defect or issue URL> [--repo owner/name]` | Route a defect to its owning repository and prepare an upstream fix; nothing is pushed or opened until the user agrees |
+| `/oh-my-claudecode:issue-create [bug\|feature] [description]` | Draft a GitHub issue from the repository template; create it only after the user agrees |
 | `/oh-my-claudecode:effort-estimate [issue text]` | Estimate an issue as SMALL, MEDIUM or LARGE with OMC categories; intermittent bugs are never SMALL |
 | `/oh-my-claudecode:api-design`                           | Review an API against seven rules; lists violations, never edits                               |
 | `/oh-my-claudecode:string-review`                        | Review user-facing strings; suggests changes, never edits without approval                    |
-| `/oh-my-claudecode:debate <decision> [--rounds N] [--style S] [--mode M] [--words N] [--synthesize]` | Multi-model debate: read-only seats, verdict tally, reports and never applies a verdict |
+| `/oh-my-claudecode:debate <decision> [--rounds N] [--seats a,b,c]` | Multi-model debate: read-only seats, verdict tally, reports and never applies a verdict |
 | `/oh-my-claudecode:harbor [sweep\|look at #N\|what's ready?]` | Sweep external issues and PRs, verify claims, hand a signature docket                    |
 | `/oh-my-claudecode:hillclimb <target>`                   | Sustained single-metric climbing loop                                                          |
 | `/oh-my-claudecode:hook-author`                          | Write and debug hooks; probe a hook on a sample event                                          |
@@ -2396,7 +2168,7 @@ OMC registers hook scripts across Claude Code lifecycle events. For detailed doc
 | **PreToolUse**         | `pre-tool-enforcer.mjs`                                                                                           | 60s trusted Worker |
 | **PermissionRequest**  | `permission-handler.mjs` (Bash only), `session-events.mjs deck` (every tool, while `deck.enabled` is on)                                                                              | 5s trusted Worker |
 | **Notification**       | `session-events.mjs deck` (matcher `idle_prompt`, while `deck.enabled` is on) | 5s |
-| **PostToolUse**        | `post-tool-verifier.mjs`, `project-memory-posttool.mjs` (Read, Write, Edit, Glob, Grep, Bash), `post-tool-rules-injector.mjs`, `auto-check.mjs` (Write, Edit, MultiEdit) | 10s, 30s (3s except a Read with `OMC_MEDIA_MEMORY=1`), 3s trusted Workers, 30s child |
+| **PostToolUse**        | `post-tool-verifier.mjs`, `project-memory-posttool.mjs` (Read, Write, Edit, Glob, Grep, Bash), `post-tool-rules-injector.mjs`, `auto-check.mjs` (Write, Edit, MultiEdit) | 10s, 3s, 3s trusted Workers, 30s child |
 | **PostToolUseFailure** | `post-tool-use-failure.mjs`                                                                                       | 3s               |
 | **SubagentStart**      | `subagent-tracker.mjs start`                                                                                      | 3s               |
 | **SubagentStop**       | `subagent-tracker.mjs stop`                                                                                       | 5s               |
@@ -2690,16 +2462,6 @@ stopomc
 
 > **Note**: `codegraph` is registered only when `OMC_ENABLE_TOOLS=codegraph` is set; `OMC_DISABLE_TOOLS=codegraph` hides it again. Install the CLI with `npm i -g @colbymchenry/codegraph` and run `codegraph init` in the project, or point `OMC_CODEGRAPH_BIN` at the executable (a native `codegraph.exe` on Windows; a `.cmd` or `.bat` shim is refused). Operations, output and limits: [TOOLS.md](./TOOLS.md#codegraph).
 
-### Media Memory (opt-in)
-
-Set `OMC_MEDIA_MEMORY=1` to record the media files a session reads (images, audio, video). It is off by default; with it off the Read hook, `omc media-memory add` and the `media_memory_recall` tool do nothing. A Read of a supported file records its metadata (MIME type, size from the header, full SHA-256) and runs the policies of its kind: OCR with `tesseract` for an image; `ffprobe` for the streams and duration of audio and video; the speech-to-text command of `OMC_VOICE_STT_CMD` (or the service at `OMC_VOICE_STT_URL`) for audio. A tool that is not installed leaves its entry `unavailable`. A later Read or `omc media-memory add` runs that policy again and replaces the entry once the tool answers. Entries are stored per session in `<omc root>/state/media-memory/<session>/entries.json`. Nothing of a file is recorded, sent to speech recognition or to the side read while the session is off-record, while the secret store cannot be read, or when the call is withheld; stored names and texts are masked for stored secrets and credential patterns.
-
-The hook answers with the handle `media:<8 hex>` and the session it belongs to. `media_memory_recall` takes the handle and an optional `session`; without it the tool uses `CLAUDE_CODE_SESSION_ID`, then the one other session of the project that holds the handle, and refuses when several do. The answer is the current version of the file, or every version with `includeHistory`. The current version is the one read last.
-
-`OMC_MEDIA_RECALL=side` also runs a side read on each new media version: a Haiku model call from the hook that picks the stored notes of other files describing the same content, and adds their handles as `media-related`. This is a paid model call for every new version. The selector gets what is left of the hook's 25 s budget, less 2 s, and does not run when less than 1 s is left. The hook answers within its 30 s limit (see [Hooks](./HOOKS.md)).
-
-`omc media-memory add <path> [--session <id>]` records a file the same way and prints its handle. `--session` defaults to `CLAUDE_CODE_SESSION_ID`, then `OMC_SESSION_ID`. `OMC_DISABLE_TOOLS=media` hides the tool. See [Media Memory](./TOOLS.md#media-memory).
-
 ---
 
 ## Tool-Result Compression Rules
@@ -2719,18 +2481,11 @@ User rules come first, and the first matching rule applies to a result. A rule m
 
 Methods: `ansi` (strips colour codes), `dedup` (collapses repeated lines), `grep-group` (writes the path of a run of search hits once), `cap` (`{"head": n, "tail": n}`, keeps the first and last lines), `errors-only` (a regex; when no line matches, the rule changes nothing and the filter and the generic cut run). A rule with `"passthrough": true` and no chain leaves the result unchanged.
 
-Stage methods ported from rtk (Apache-2.0): `replace` (`[{"pattern", "replacement"}]`), `match_output` (`[{"pattern", "message"}]`; the first match replaces the whole result), `strip_lines_matching` and `keep_lines_matching` (lists of regexes), `truncate_lines_at` (characters per line), `tail_lines`, `max_lines` (each names the lines it cuts by one `[… N lines elided …]` line), `on_empty` (a message for an empty result). A chain lists the rtk stages in the rtk order: `ansi`, `replace`, `match_output`, the line filter, `truncate_lines_at`, `tail_lines`, `max_lines`, `on_empty`. A regex of a rule with a nested quantifier (such as `(a+)+`) is refused. A rule may carry `tests` (`[{"name", "input", "expected"}]`) for `omc compress rules test`.
-
-Fifteen command rules ported from rtk run as command filters: `gcc`, `pre-commit`, `uv-sync`, `poetry-install`, `nx`, `biome`, `oxlint`, `ty`, `basedpyright`, `yamllint`, `markdownlint`, `hadolint`, `df`, `du`, `ps` (`scripts/lib/command-filters/rules/`). Each file names its rtk source.
-
 Commands:
 
 - `omc compress rules validate` checks both files. Exit 1 names the rule and the method or key that fails.
-- `omc compress rules test [--rule <id>]` runs the tests of the built-in, user and trusted project rules. Exit 1 names the rule and the test that fails.
 - `omc compress rules explain "<command>"` prints the rule that a Bash command matches.
 - `omc compress trust` shows the rules of the project file and, after a `yes` typed in an interactive terminal, trusts the file as it is now. Without a terminal it changes nothing; the model is told to ask the user to run it.
-- `omc compress stats --by day|week|month --csv` groups the savings by local day, by the Monday of the week or by month, as CSV.
-- `omc compress stats --discover [--json]` lists the Bash commands of this project's transcripts that no rule or filter cuts and whose result is 1 KiB or more, largest first. It takes only `--json`: with `--since`, `--by` or `--csv` it exits 1. A call without a result in its transcript is left out and counted on stderr; only when no call has a result does it count the savings-log rows with rule null instead.
 
 A saving row in `savings.jsonl` names the rule in its `rule` field, for example `project#1`.
 
@@ -2743,7 +2498,7 @@ A profile is a config directory used as `CLAUDE_CONFIG_DIR`, with its own settin
 - `omc profile create <name> [--clone <source> [--clone-all]] [--no-plugins] [--alias]` creates a profile; without `--clone` it runs `omc setup` inside it. `--alias` writes `~/.local/bin/<name>` (`<name>.cmd` on Windows) that runs `omc launch --profile <name>`.
 - `omc profile list`, `omc profile show <name> [--json]`, `omc profile rename <from> <to>` and `omc profile delete <name> --yes` manage profiles.
 - `omc profile use <name>` makes a profile sticky for `omc launch`. If the sticky profile no longer exists, `omc launch` stops with an error that names `omc profile use`; it does not fall back to the default directory.
-- `omc profile export <name> <file.tgz>` writes an archive without credentials (`.credentials.json` and its `.tmp` copies), account state, projects, history, sessions, backups, `settings*.json.*` copies and notification settings. In the settings files it also removes `apiKeyHelper`, the env values whose names end in KEY, CREDENTIAL(S), AUTH or HEADERS or have TOKEN, SECRET or PASSWORD as a name part, and env values that are URLs with a password.
+- `omc profile export <name> <file.tgz>` writes an archive without credentials (`.credentials.json` and its `.tmp` copies), account state, projects, history, sessions, backups, `settings*.json.*` copies and notification settings. In the settings files it also removes `apiKeyHelper`, the env values whose names end in KEY, CREDENTIAL(S), AUTH, HEADERS, WEBHOOK(_URL), DSN, PAT or COOKIE or have TOKEN, SECRET or PASSWORD as a name part, and env values that are URLs with a password. Hook detection is heuristic, so review an archive before you share it. It removes a hook entry as a whole when its `command`, `url` or `headers` name a secret next to text that is not a shell expansion: a name such as token, secret, password, passwd, credential, authorization, bearer, webhook or an API key, a `NAME_KEY=`, `NAME_AUTH=` or `NAME_HEADERS=` assignment, a `--sort-key=` flag, or `dsn`, `pat` or `cookie` as a whole word before `=` or `:`. A shell expansion (`$VAR`, `${VAR}`, `${VAR:-}`, `$(...)` or backticks) is not a value, but literal text glued to it (`Bearer $A-literal`) still counts; the text of `$(...)` and backticks is checked on its own, and `${VAR:-text}` is text. A flag whose name has max, min or limit and a number as its value (`--max-token 100`) is kept. It also removes a hook whose `curl -u` or `--user` password, URL password, or Slack or Discord webhook URL with a literal path holds a literal value. Names such as `COOKIE_JAR_PATH` are kept. A hook that names a secret next to literal text is removed and printed even when it holds no secret: add it back by hand if it does not contain one. Each removed hook and key is printed by event or name, without its value.
 - `omc profile import <file.tgz> [--name <name>]` imports an archive. Its entries are checked before extraction, and an archive whose listing is larger than 64 MiB is refused.
 - `omc launch --profile <name>` (or `-P <name>`) uses a profile for one launch. Without it the sticky profile applies; a `CLAUDE_CONFIG_DIR` set by the caller wins over the sticky profile.
 
@@ -2814,7 +2569,7 @@ Exit codes: with `--graders`, 0 when every grader passed and a session was grade
 
 ### Publish a Session (opt-in)
 
-`omc publish <session-id>` renders a session as one static page (`index.html` and `_headers`) and publishes it to Cloudflare Pages. It is off by default: set `OMC_PUBLISH=1`. Without `--yes` nothing is sent and the exit code is 2, so the command first shows the message count, the masked count and the destination. `artifact_publish` refuses `cloudflare-pages`: only `omc publish` publishes there, because it masks secrets and asks for consent. The page is staged in `.omc/publish-*/site`. The staging folder holds a `.gitignore` with `*`, so git ignores what an interrupted run leaves behind, and only `site/` is published. The staging folder is removed after a publish, after a failure and after a refused consent.
+`omc publish <session-id>` renders a session as one static page (`index.html` and `_headers`) and publishes it to Cloudflare Pages. It is off by default: set `OMC_PUBLISH=1`. Without `--yes` nothing is sent and the exit code is 2, so the command first shows the message count, the masked count, the destination and the path of a local preview, `.omc/publish-preview-session-<id>/site/index.html`. Read that page before you consent; `--yes` renders the session again, so messages added after the preview are published too. `--yes` is the consent itself: OMC does not check that a person typed it, so an agent that may run Bash without a permission prompt can pass it. `artifact_publish` refuses `cloudflare-pages`: only `omc publish` publishes there, because it masks secrets and asks for consent. The page is staged in `.omc/publish-*/site`. The staging folder holds a `.gitignore` with `*`, so git ignores what an interrupted run leaves behind, and only `site/` is published. The staging folder is removed after a publish and after a failure. Without `--yes` it becomes the preview, which the next run for the same session replaces or removes.
 
 - Credentials: `CLOUDFLARE_ACCOUNT_ID` (or `CF_ACCOUNT_ID`), `CLOUDFLARE_API_TOKEN` (or `CF_API_TOKEN`, Pages write permission), `CLOUDFLARE_PAGES_PROJECT_NAME`, optional `CLOUDFLARE_PAGES_BRANCH` (default `main`).
 - `OMC_PUBLISH_CREATE_PROJECT=1` creates the Pages project when it does not exist.
@@ -2840,34 +2595,11 @@ omc a2a agents disable partner
 omc a2a login partner              # oauth agents: opens the browser, stores the tokens
 ```
 
-Agents come from `.omc/a2a-agents.json` at the worktree root and from `a2a-agents.json` in the OMC config directory (`~/.claude/.omc/` by default). Each entry has a slug `name`, one of `agent_card_url` or `agent_card_json`, and an optional `auth` block (`apiKey`, `http` with `Bearer` or `Basic` or a raw scheme, `google-credentials`, `oauth`). Secret values take `$VAR` or `!command`. The project file takes no `auth` block at all, so a repository cannot read an environment variable, run a command, or choose a host that receives a credential; those entries belong in the user file. `google-credentials` tokens are sent only to `*.googleapis.com`; a Cloud Run service needs another auth type with its own identity token. `omc a2a agents list`, `show`, `enable`, `disable` and `login` read the registry, `omc a2a discover --add` writes the user file, and the tools `a2a_send`, `a2a_status` and `a2a_cancel` send an entry's credentials to its agent. A 401 or 403 is retried twice with the credential resolved again; a 401 refreshes an OAuth token before the retry. An authenticated request follows a redirect only within its origin, and a redirect from a token endpoint is an error.
+Agents come from `.omc/a2a-agents.json` at the worktree root and from `a2a-agents.json` in the OMC config directory (`~/.claude/.omc/` by default). Each entry has a slug `name`, one of `agent_card_url` or `agent_card_json`, and an optional `auth` block (`apiKey`, `http` with `Bearer` or `Basic` or a raw scheme, `google-credentials`, `oauth`). Secret values take `$VAR` or `!command`. The project file takes no `auth` block at all, so a repository cannot read an environment variable, run a command, or choose a host that receives a credential; those entries belong in the user file. `google-credentials` tokens are sent only to `*.googleapis.com`; a Cloud Run service needs another auth type with its own identity token. In this release `omc a2a agents list`, `show`, `enable`, `disable` and `login` read the registry, and `omc a2a discover --add` writes the user file. An entry's credentials are checked and stored, but no command sends them to a remote agent yet; sending tasks with them is a separate change. Until then the retry on 401 or 403 and the request paths of the `apiKey`, `http`, `google-credentials` and `oauth` types have no caller. An authenticated request does not follow a redirect, and a redirect from a token endpoint is an error.
 
-Registry agents under `OMC_A2A_GUARD=1`: `a2a_send` refuses them, because the registry has no protected channel; `a2a_status` and `a2a_cancel` still read their tasks. A disabled agent (`omc a2a agents disable`) is refused by all three tools before any request. A name that is a peer in any status never reaches the registry. TOOLS.md describes the journal scope and messageId of registry sends.
-
-`oauth` is the authorization code flow with PKCE: `client_id` is required; `authorization_url`, `token_url` and `scopes` are read from the agent card's `oauth2` `authorizationCode` flow (the 0.3 `type: oauth2` scheme or the 1.0 `oauth2SecurityScheme`) when the entry does not set them. The card is read without credentials, and a redirect is not followed. If it is protected, login asks for `authorization_url` and `token_url` in the entry. When the entry sets both, a card that cannot give the scopes is a warning, and login goes on without scopes. `omc a2a login <name>` opens the browser, receives the code on a loopback port and stores the tokens in `a2a-tokens/<name>.json` (mode 0600) under the OMC config directory. Tokens refresh before they expire. A stored token is used only with the `client_id`, `agent_card_url` and `token_url` it was issued for; after a change to the entry, run `omc a2a login` again. OAuth endpoints must be https, or plain http on loopback, and so must the `agent_card_url` of an entry with `auth`.
+`oauth` is the authorization code flow with PKCE: `client_id` is required; `authorization_url`, `token_url` and `scopes` are read from the agent card's `oauth2` `authorizationCode` flow (the 0.3 `type: oauth2` scheme or the 1.0 `oauth2SecurityScheme`) when the entry does not set them. The card is read without credentials, and a redirect is not followed. If it is protected, login asks for `authorization_url` and `token_url` in the entry. When the entry sets both, a card that cannot give the scopes is a warning, and login goes on without scopes. `omc a2a login <name>` opens the browser, receives the code on a loopback port and stores the tokens in `a2a-tokens/<name>.json` (mode 0600) under the OMC config directory. No command refreshes a token yet: the refresh before expiry has no caller until a command sends tokens. A stored token is used only with the `client_id`, `agent_card_url` and `token_url` it was issued for; after a change to the entry, run `omc a2a login` again. OAuth endpoints must be https, or plain http on loopback, and so must the `agent_card_url` of an entry with `auth`.
 
 Card signatures (A2A v1.0 section 8.4) are off by default. `OMC_A2A_TRUSTED_SIGNERS=<file>` names a JWKS (ES256, EdDSA or RS256 keys, matched by `kid`); a fetched or discovered card that has signatures is accepted when at least one of them verifies against it. A card with no signature is still accepted, and so is a card whose signatures were removed, which is a downgrade a man in the middle can make. `OMC_A2A_REQUIRE_CARD_SIGNATURE=1` (with the trusted set) also refuses an unsigned card. Without the trusted set, `OMC_A2A_REQUIRE_CARD_SIGNATURE=1` is an error.
-
-#### Peers (`OMC_A2A_PEERS=1`)
-
-Off unless `OMC_A2A=1` and `OMC_A2A_PEERS=1` are both set. Each instance has an ed25519 identity in `a2a/identity.json` under the OMC state directory (mode 0600). Its card (`omc-a2a://...`) holds the name, the optional address and the public key, never the private key.
-
-```bash
-omc a2a id --name alpha --address http://10.0.0.1:8080   # first run creates the identity and prints the card
-omc a2a peers add omc-a2a://...                          # the peer's card; stays pending
-omc a2a peers accept beta
-omc a2a peers revoke beta                                # takes effect for the next request
-omc a2a peers list
-omc a2a knock https://10.0.0.2:8080                       # ask beta to accept this instance; waits for beta's owner
-```
-
-Peer states are `pending`, `accepted` and `revoked`; they are stored in `a2a/trust.json` (mode 0600). A peer cannot reuse this instance's name or key. Without `--name` the identity is named `omc-` plus 12 hex digits of its public key.
-
-`omc a2a knock <address>` sends this instance's card to the other instance, signed with its identity key, and asks it to accept this one. The other instance keeps the card as pending; at most 20 pending peers wait at once, and a knock beyond that is refused. The command prints each answer and knocks again every 30 seconds while the answer is pending. It exits 0 when the owner accepts (`accepted`) and 1 when the owner revokes (`revoked`). It also exits 1, with the reason printed, when the peer refuses the knock for good (a name held by another key, this instance's own card, the pending limit), and when no decision comes within 30 minutes; a peer that is down or fails is knocked again. The answer is not checked against a key, because the other instance's key is not known before the first knock. Compare the fingerprint that `omc a2a peers accept` prints on both sides before the channel is used.
-
-Every request to a peer carries `X-A2A-Peer` (the sender's name), `X-A2A-To` (the recipient's public key; empty for a knock), `X-A2A-Time` (milliseconds) and `X-A2A-Sig`, an ed25519 signature over the path, the body, the recipient and the time. The server accepts a request only from an accepted peer, addressed to this instance, and with a time within five minutes of its clock. The server signs each reply with its own key over the request signature and the SHA-256 of the reply body (`X-A2A-Reply-Sig`), and the client checks that signature against the peer's key before it reads the reply.
-
-`omc a2a tasks list` shows the tasks of remote peers. A message that the guard held (`OMC_A2A_GUARD=1`) waits there with its text until `omc a2a tasks approve <taskId>` runs it or `omc a2a tasks reject <taskId>` cancels it. A run that fails keeps the text, so approve can run it again, and the approve command exits with code 1 while the task is failed. The reply of an approved message passes the guard before it leaves, whatever `OMC_A2A_GUARD` is set to in the owner's shell. With `OMC_A2A_GUARD=1` the messages travel sealed (X25519 and AES-256-GCM) and pass the guard in both directions. The guard and the reply core run `claude -p` on the login of `claude`; ANTHROPIC_* variables are removed from their environment, CLAUDE_CODE_OAUTH_TOKEN is kept.
 
 ### HUD Presets
 
@@ -2889,17 +2621,19 @@ Enable a supported preset for agent and context visibility in your status line:
 
 ## ACP client (`omc acp`)
 
-Off unless `OMC_ACP=1`. `omc acp run <alias> --cwd <dir> --task <text> [--model <id>] [--timeout <seconds>]` starts the ACP adapter configured under `acp.agents` in `.omc/config.json` (defaults: `claude`, `codex`, `gemini`, `opencode`), runs one prompt, prints the reply, and stops the adapter's process group when the turn ends. Each run writes its `session/update` events to `.omc/state/acp/<id>.jsonl`.
+Off unless `OMC_ACP=1`. `omc acp run <alias> --cwd <dir> --task <text> [--model <id>] [--timeout <seconds>]` starts the ACP adapter configured under `acp.agents` (defaults: `claude`, `codex`, `gemini`, `opencode`; see Config below), runs one prompt, prints the reply, and stops the adapter's process group when the turn ends. Each run writes its `session/update` events to `.omc/state/acp/<id>.jsonl`.
+
+Config: the user config (`config.json` in the global OMC config directory, `OMC_HOME` or the default one) sets `acp.agents` and `acp.permissions` for every alias. The project `.omc/config.json` may add aliases that neither the defaults nor the user config name, and may set `acp.permissions` only to a policy at or below the user's. Such an alias runs only with `OMC_TRUST_PROJECT_TOOLS=1` in the environment; without it, `run`, `spawn`, `doctor <alias>` and `acp_run` refuse it and name that variable, and `omc acp doctor` without an alias does not probe any project alias. A project entry that changes the command, args or `envAllow` of a known alias, or a project policy looser than the user's, fails with `ACP_CONFIG_INVALID`. Under `disableExternalLLM` (`OMC_SECURITY=strict`, the security config, or the project file of the `--cwd` directory), `omc acp run|spawn` and `acp_run` refuse every alias except `claude`, and `omc acp doctor` lists such an alias as blocked without running it.
 
 An incoming protocol message larger than `OMC_ACP_MAX_MESSAGE_BYTES` (default 67108864, 64 MiB) fails the run with `ACP_MESSAGE_TOO_LARGE`; `0` removes the limit.
 
-Permission requests (`session/request_permission`) follow `acp.permissions` in `.omc/config.json`:
+Permission requests (`session/request_permission`) follow `acp.permissions` (user config, see Config):
 
 - `approve-reads` (default): allows tool calls of kind `read`, `search` or `think`; refuses the others.
 - `deny`: refuses every request. `approve-all`: allows every request.
 - `ask`: needs a person. A non-interactive run fails the turn with `PermissionPromptUnavailableError`; with `acp.nonInteractivePermissions: "deny"` the request is refused instead.
 
-The adapter receives only `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LANGUAGE`, `TZ`, `TMPDIR`, `TMP`, `TEMP`, `LC_*`, `XDG_*` and the names listed in the alias's `envAllow`. A name in `envAllow` that ends in `_API_KEY`, `_AUTH_TOKEN` or `_OAUTH_TOKEN`, or is `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` or `AWS_BEARER_TOKEN_BEDROCK`, is not passed: a credential reaches an adapter only from the secrets store. A built-in adapter starts in the home directory (npx reads the working directory's `node_modules/.bin` and `.npmrc`); a project command starts in the project directory. Either way the session directory goes over the protocol.
+The adapter receives only `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LANGUAGE`, `TZ`, `TMPDIR`, `TMP`, `TEMP`, `LC_*`, `XDG_*` and the names listed in the alias's `envAllow`.
 
 Sessions: `omc acp spawn [alias] --cwd <dir> --task <text> [--mode run|session] [--label <name>] [--resume <target>] [--model <id>] [--timeout <seconds>]`. `--mode run` is one-shot; `--mode session` keeps the agent session, so `--resume <target>` continues it in a later turn (`session/load` on a v1 agent that advertises `loadSession`, `session/resume` on protocol v2; any other agent fails with `ACP_RESUME_UNSUPPORTED` instead of starting a new session). There is no daemon: the process that runs a turn listens on `.omc/state/acp/<id>.sock` while the turn runs (on Windows, a named pipe `\\.\pipe\omc-acp-<id>-<random>` instead of a file; the endpoint is saved in the record as `controlEndpoint` while the turn runs, and `steer`, `cancel` and `close` read it there).
 
@@ -2910,44 +2644,13 @@ Sessions: `omc acp spawn [alias] --cwd <dir> --task <text> [--mode run|session] 
 - `omc acp doctor [alias]` prints each adapter command with its `--version` and the session the target resolves to.
 - `omc acp doctor --reap` stops the adapters of orphaned records: status running, owner process gone, not updated for 15 minutes. The records are closed. Nothing else is probed.
 
-MCP tool `acp_run {agent, task, cwd?, mode?, resume?}` is in the `acp` group: it is registered only with `OMC_ACP=1` and `OMC_ENABLE_TOOLS=acp`. Its reply is plain text, clipped to 8000 bytes; the full stream stays in `.omc/state/acp/<id>.jsonl`. The PreToolUse hook refuses `acp_run` in plan mode and for an agent type whose definition disallows both `Write` and `Edit`, because an ACP run works with the agent's own permissions.
+MCP tool `acp_run {agent, task, cwd?, mode?, resume?}` is in the `acp` group: it is registered only with `OMC_ACP=1` and `OMC_ENABLE_TOOLS=acp`. Its reply is plain text, clipped to 8000 bytes; the full stream stays in `.omc/state/acp/<id>.jsonl`. Under `disableExternalLLM`, `acp_run` refuses every agent except `claude`. The PreToolUse hook refuses `acp_run` in plan mode and for an agent type whose definition disallows both `Write` and `Edit`, because an ACP run works with the agent's own permissions.
 
 ## Session advisor (`omc advisor`)
 
 Off unless `OMC_ADVISOR=1`. With it on, each counted main-session tool call may start a detached `claude -p` review of the transcript increment, when `OMC_ADVISOR_EVERY_TOOLS` or `OMC_ADVISOR_EVERY_MIN` says one is due. Its notes are shown with the output of the next tool call of that session; a blocker note holds one Stop. Notes are kept in `<omc root>/state/advisor/inbox.jsonl`, shared by the project; each session has its own folder `sessions/<session>/` with its counters (`state.json`), its locks and its job file.
 
 `omc advisor status [--json]` prints the switch, the review counters, their cost, the last error and the last notes. `omc advisor dump` prints every note of the inbox, one JSON object per line. Both only read that folder.
-
-## Headroom proxy and event ledger
-
-### Headroom proxy (`omc --headroom`)
-
-`omc --headroom` routes a launched Claude Code session through a local Headroom proxy on loopback. It is off unless `OMC_HEADROOM=1` is set. The launch refuses unless all of these hold: `ANTHROPIC_API_KEY` is set (a subscription login is refused), `ANTHROPIC_BASE_URL` is unset, Bedrock and Vertex are not selected (`CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`), the `env` block of the user settings file and of the project's `.claude/settings.json` and `.claude/settings.local.json` does not set `ANTHROPIC_BASE_URL` or select Bedrock or Vertex, and the proxy is running and answers its health check. A settings file that cannot be read or parsed also refuses the launch. Remote Control is unavailable in such a session. On Windows the proxy's process is verified by the command line that `Win32_Process` reports through PowerShell, the same check as on Linux and macOS. When that command line cannot be read (PowerShell fails or takes over 5 s), the pid is unverified: `start` and `stop` exit 1 with the reason, `status` prints it and exits 1, and the pidfile `headroom/proxy.json` under the OMC global state directory and the process are left as they are. The message names that file: if the pid is not the Headroom proxy, delete the file.
-
-```bash
-omc headroom start [--port 8787]   # run `headroom proxy` on 127.0.0.1 and wait for GET /health
-omc headroom status                 # running 127.0.0.1:<port>, stopped (exit 1), or unverified (exit 1; Windows, command line unreadable)
-omc headroom stop                  # stop the proxy; a pid that is not the proxy is never signalled
-omc headroom setup-mcp [--write]   # print, or with --write register, the Headroom MCP server
-omc doctor headroom                # warn about settings that collide with the proxy
-```
-
-Variables:
-
-- `OMC_HEADROOM` (`1` enables `--headroom`; default off).
-- `OMC_HEADROOM_MODE` (`cache` by default, or `token`): the proxy mode. `token` and `OMC_JEV_COMPACT_BLOCKS=active` both rewrite the context; `omc doctor headroom` warns when both are set.
-- `OMC_HEADROOM_BEACON` (`on` keeps the proxy's own beacon; by default the proxy runs with `HEADROOM_BEACON=off`).
-- `OMC_PROXY_TRANSPARENT` is set by `omc --headroom` together with `ANTHROPIC_BASE_URL` and `OMC_ALLOW_LOOPBACK_PROXY_PORT`. It marks the loopback proxy as transparent: the model gates and the SessionStart override treat the session as Anthropic's. Do not set it by hand.
-
-### Notification event ledger (`omc ledger`)
-
-With `OMC_EVENT_LEDGER=1` each notification that the dispatcher accepts is appended to a ledger of public metadata: event, time, session, project and short keywords, never message text or a raw payload. An event that was delivered is not sent again when it is retried with the same record. Only sequential retries are suppressed: two concurrent sends of the same event can both go out. The record key comes from the `eventId` or the `timestamp` the caller passes; today only the session-end notification passes one, so other events are recorded but not deduplicated. Records older than seven days are compacted into per-session summaries, and summaries older than ninety days are deleted.
-
-```bash
-omc ledger status                  # segment and record counts, no record content
-omc ledger query [--event <name>] [--session-id <id>] [--project <name>]
-omc ledger verify                  # check the raw segments; exit 1 on any failure
-```
 
 ## Troubleshooting
 
@@ -3111,23 +2814,6 @@ A plugin session checks for updates from the SessionStart refresh child, at most
 Limit of the update telemetry: it is sent only by the detached refresh child. A session started inside a workspace (a git repository) runs its update check inline, without the child, so that session sends no update telemetry, and a refresh child that finds the 24 h cache fresh sends none either. Telemetry therefore covers the update checks that a session outside a workspace starts. Plugin installs that read the marketplace clone do not query the registry, so they send nothing.
 
 ---
-
-## Interrogate inline publication (opt-in)
-
-`/oh-my-claudecode:interrogate` can publish its verified findings as inline comments on the open pull request of the current branch. Nothing is published by default.
-
-```bash
-node skills/interrogate/scripts/pr-inline-review.mjs <findings.json> --pr 123 [--repo owner/repo]          # trial: prints the payload
-OMC_PR_INLINE_PUBLISH=1 node skills/interrogate/scripts/pr-inline-review.mjs <findings.json> --pr 123 --post --approved <payloadSha256>
-```
-
-- **Switch**: `--post` writes one review only with `OMC_PR_INLINE_PUBLISH=1`. Without it the script exits with code 2 (`publication disabled`) and calls no `gh`. The variable is read by the script, not by `src/`, so it is not in the environment inventory.
-- **Trial**: without `--post` the script prints the review payload and its `payloadSha256`, and writes nothing. `--post` writes only the payload whose hash matches `--approved`; a new PR head, edited findings, or a change in the findings already on the PR stops the run with exit code 1.
-- **Head check**: `reviewedSha` of the findings file (the commit the review ran at) must equal the PR head, the local HEAD must equal the PR head, and no reviewed file may have an uncommitted change; otherwise the run exits with code 1 and sends nothing, trial included.
-- **Outbound gate**: every text that would be sent is scanned with the rules of `omc public-check` (the `publicBoundary` section of `.omc-config.json` in the Claude config directory). A hit, or a scan that fails, exits with code 1 and sends nothing; the message names the finding and the field, never the text.
-- **Skip**: a `## Skip` section in the `REVIEW.md` of the pull request's base branch lists globs, read through the API and not from the checkout; findings on those files are left out.
-- **Re-runs**: a finding whose `omc-interrogate` marker is already on the pull request is counted as persistent and not posted again.
-- **Failed write**: when the write fails the script reports that the write state is unknown and does not retry; check the pull request comments before running it again.
 
 ## Changelog
 

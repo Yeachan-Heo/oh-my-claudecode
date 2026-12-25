@@ -47,17 +47,11 @@ afterAll(() => {
 });
 
 // The hook's output for an egress tool call, with the session of the hook input and the CLAUDE_CODE_SESSION_ID of the environment.
-function hookOutput(
-  hookSession: string,
-  envSession: string | undefined,
-  tool: string,
-  extraEnv: NodeJS.ProcessEnv = {},
-  toolInput: Record<string, unknown> = { path: "notes.txt" },
-): string {
+function hookOutput(hookSession: string, envSession: string | undefined, tool: string, extraEnv: NodeJS.ProcessEnv = {}): string {
   const env: NodeJS.ProcessEnv = { ...process.env, ...extraEnv };
   if (envSession === undefined) delete env.CLAUDE_CODE_SESSION_ID;
   else env.CLAUDE_CODE_SESSION_ID = envSession;
-  const input = JSON.stringify({ session_id: hookSession, tool_name: tool, tool_input: toolInput, cwd: tmp });
+  const input = JSON.stringify({ session_id: hookSession, tool_name: tool, tool_input: { path: "notes.txt" }, cwd: tmp });
   const run = spawnSync(process.execPath, [join(PROJECT_ROOT, "scripts", "pre-tool-enforcer.mjs")], { input, env, cwd: tmp, encoding: "utf8", timeout: 60_000 });
   return run.stdout;
 }
@@ -68,42 +62,17 @@ describe("PreToolUse refusal of the egress tools follows the session of the hook
     "mcp__plugin_omc_t__artifact_publish",
     "mcp__plugin_omc_t__hindsight_retain",
     "mcp__plugin_omc_t__semantic_search",
-    "mcp__plugin_omc_t__external_memory_search",
     "mcp__plugin_omc_t__acp_run",
     "mcp__plugin_omc_t__effect_commit",
     "mcp__omc-channel__message_channel",
     "mcp__plugin_omc_t__room_send",
-    "mcp__plugin_omc_t__ha_call_service",
     "mcp__plugin_omc_t__generate_image",
-    "mcp__plugin_omc_t__voice_call",
-    "mcp__plugin_omc_t__tts",
     "mcp__plugin_omc_t__x_read",
     "mcp__plugin_omc_t__video_generate",
     "mcp__plugin_omc_t__music_generate",
     "mcp__plugin_omc_t__remote_task",
   ])("refuses %s when the hook input session is off-record, whatever CLAUDE_CODE_SESSION_ID says", (tool) => {
     expect(hookOutput(OFF, ON, tool)).toContain('"permissionDecision":"deny"');
-  });
-
-  it.each([
-    { action: "get_status", callId: "c1" },
-    { action: "end_call", callId: "c1" },
-  ])("lets the off-record session run voice_call %j, so a running call can be hung up", (input) => {
-    const out = hookOutput(OFF, ON, "mcp__plugin_omc_t__voice_call", {}, input);
-    expect(out).not.toContain('"permissionDecision":"deny"');
-    expect(out).toContain('"continue":true');
-  });
-
-  it.each([
-    { action: "initiate_call", to: "+15550000000", task: "ask" },
-    { action: "steer_call", callId: "c1", text: "note" },
-    { action: "continue_call", callId: "c1" },
-    { action: "speak_to_user", callId: "c1", text: "line" },
-    { action: "end_call", callId: "c1", text: "line" },
-    { action: "end_call", callId: "c1", task: "ask" },
-    { action: "end_call", callId: "c1", pane: "w1:p1" },
-  ])("refuses the off-record session voice_call %j", (input) => {
-    expect(hookOutput(OFF, ON, "mcp__plugin_omc_t__voice_call", {}, input)).toContain('"permissionDecision":"deny"');
   });
 
   it("refuses a bare hindsight tool name too", () => {
@@ -120,10 +89,6 @@ describe("PreToolUse refusal of the egress tools follows the session of the hook
 
   it("allows x_read in a session on record, although CLAUDE_CODE_SESSION_ID is off-record", () => {
     expect(hookOutput(ON, OFF, "mcp__plugin_omc_t__x_read")).not.toContain('"permissionDecision":"deny"');
-  });
-
-  it.each(["mcp__omc-channel__message_channel", "mcp__plugin_omc_t__room_send"])("does not refuse %s in an unmarked session", (tool) => {
-    expect(hookOutput(ON, OFF, tool)).not.toContain('"permissionDecision":"deny"');
   });
 
   it("does not refuse a tool outside the egress list in the off-record session", () => {

@@ -22,6 +22,38 @@ const { readStdin } = await import(pathToFileURL(join(__dirname, 'lib', 'stdin.m
 const { atomicWriteFileSync } = await import(pathToFileURL(join(__dirname, 'lib', 'atomic-write.mjs')).href);
 const { resolveSessionStatePathsForHook, resolveOmcStateRoot } = await import(pathToFileURL(join(__dirname, 'lib', 'state-root.mjs')).href);
 
+// The stored secret values (secret-literals.mjs, read the way the PostToolUse verifier reads them). Without the file, with the store
+// empty or with the secrets group off, nothing is masked and the hook answers as it always did.
+async function loadSecretMask() {
+  try {
+    const { loadSecretLiterals, maskStoredSecretsIn } = await import(pathToFileURL(join(__dirname, 'lib', 'secret-literals.mjs')).href);
+    const { literals, notice } = loadSecretLiterals();
+    return { literals, notice, mask: (value) => maskStoredSecretsIn(value, literals) };
+  } catch {
+    return { literals: [], notice: '', mask: (value) => value };
+  }
+}
+
+// A replacement takes the shape the verifier sends (maskedValueOf in tool-output-redact.mjs): an MCP result is replaced by its content.
+function replacementShape(toolName, value) {
+  const isMcpContent = typeof toolName === 'string' && toolName.startsWith('mcp__') && value !== null && typeof value === 'object' && Array.isArray(value.content);
+  return isMcpContent ? value.content : value;
+}
+
+// Writes the answer. A masked result goes out as hookSpecificOutput.updatedToolOutput, the field the verifier uses; a store that cannot be
+// read goes out as a notice. Without either, the answer is the one the hook always wrote.
+function answerHook(response, notice, replacement) {
+  if (!notice && replacement === undefined) {
+    console.log(JSON.stringify(response));
+    return;
+  }
+  const hookSpecificOutput = { hookEventName: 'PostToolUse', ...response.hookSpecificOutput };
+  const context = [hookSpecificOutput.additionalContext, notice].filter(Boolean).join('\n\n');
+  if (context) hookSpecificOutput.additionalContext = context;
+  if (replacement !== undefined) hookSpecificOutput.updatedToolOutput = replacement;
+  console.log(JSON.stringify({ ...response, hookSpecificOutput }));
+}
+
 // Constants
 const NOTEPAD_TEMPLATE = '# Notepad\n' +
   '<!-- Auto-managed by OMC. Manual edits preserved in MANUAL section. -->\n\n' +
@@ -185,19 +217,35 @@ async function activateState(directory, stateName, state, sessionId) {
   } catch {}
 }
 
-// Set priority context
-function setPriorityContext(notepadPath, content) {
-  try {
-    let notepad = readFileSync(notepadPath, 'utf-8');
+// Priority Context keeps what the user wrote. An agent note is appended to it while the section stays within
+// PRIORITY_MAX_CHARS; otherwise it goes to MANUAL. Keep in sync with addPriorityNote in src/hooks/notepad/index.ts.
+const PRIORITY_MAX_CHARS = 500;
 
-    // Find and replace Priority Context section
-    const priorityMatch = notepad.match(/## Priority Context[\s\S]*?(?=## Working Memory)/);
-    if (priorityMatch) {
-      const newPriority = '## Priority Context\n' +
-        '<!-- ALWAYS loaded. Keep under 500 chars. Critical discoveries only. -->\n' +
-        content.trim() + '\n\n';
-      notepad = notepad.replace(priorityMatch[0], newPriority);
-      atomicWriteFileSync(notepadPath, notepad);
+// Agent output is untrusted text: a remember tag is stored with its source and a frame that says so.
+function framedAgentText(text, source) {
+  return `[untrusted agent output from ${source}]\n${text}`;
+}
+
+// True when the body already holds the note as whole lines; line endings do not matter.
+function holdsNote(body, note) {
+  return `\n${body.replace(/\r\n/g, '\n')}\n`.includes(`\n${note.replace(/\r\n/g, '\n')}\n`);
+}
+
+function addPriorityNote(notepadPath, content) {
+  try {
+    const notepad = readFileSync(notepadPath, 'utf-8');
+    const match = notepad.match(/## Priority Context\r?\n(<!--[\s\S]*?-->\r?\n)?([\s\S]*?)(?=## Working Memory)/);
+    const body = match ? match[2].replace(/\s+$/, '') : '';
+    if (match && holdsNote(body, content)) return;
+    const next = body ? `${body}\n${content}` : content;
+    if (match && next.length <= PRIORITY_MAX_CHARS) {
+      // The header and the comment keep their own line endings; only the body is rewritten.
+      const head = match[0].slice(0, match[0].length - match[2].length);
+      const replaced = `${head}${next}\n\n`;
+      atomicWriteFileSync(notepadPath, notepad.slice(0, match.index) + replaced + notepad.slice(match.index + match[0].length));
+    } else if (notepad.includes('## MANUAL')) {
+      const timestamp = new Date().toISOString().slice(0, 16).replace('T', ' ');
+      atomicWriteFileSync(notepadPath, notepad.replace(/\s*$/, '\n') + `### ${timestamp}\n${content}\n`);
     }
   } catch {}
 }
@@ -220,7 +268,7 @@ function addWorkingMemoryEntry(notepadPath, content) {
 }
 
 // Process remember tags
-function processRememberTags(output, notepadPath) {
+function processRememberTags(output, notepadPath, source) {
   if (!output) return;
 
   // Process priority remember tags
@@ -229,7 +277,7 @@ function processRememberTags(output, notepadPath) {
   while ((match = priorityRegex.exec(output)) !== null) {
     const content = match[1].trim().replace(NOTE_STRUCTURE_SPACES, '\t');
     if (content) {
-      setPriorityContext(notepadPath, content);
+      addPriorityNote(notepadPath, framedAgentText(content, source));
     }
   }
 
@@ -293,7 +341,13 @@ async function main() {
     const toolInput = data.tool_input || data.toolInput || {};
     // tool_response may be string or object — normalize to string for .includes() check
     const rawResponse = data.tool_response || data.toolOutput || '';
-    const toolOutput = typeof rawResponse === 'string' ? rawResponse : JSON.stringify(rawResponse);
+    // The stored secret values are masked in the result, and so in the notes and the state written from it.
+    const secrets = await loadSecretMask();
+    const maskedResponse = secrets.mask(rawResponse);
+    const toolOutput = typeof maskedResponse === 'string' ? maskedResponse : JSON.stringify(maskedResponse);
+    const replacement = secrets.literals.length > 0 && JSON.stringify(maskedResponse) !== JSON.stringify(rawResponse)
+      ? replacementShape(toolName, maskedResponse)
+      : undefined;
     const directory = data.cwd || data.directory || process.cwd();
     const sessionId = data.session_id || data.sessionId || data.sessionid || '';
 
@@ -316,7 +370,7 @@ async function main() {
       }
       if (skillName === 'ralph') {
         const now = new Date().toISOString();
-        const promptText = data.prompt || data.message || 'Ralph loop activated via Skill tool';
+        const promptText = secrets.mask(data.prompt || data.message || 'Ralph loop activated via Skill tool');
         await activateState(directory, 'ralph', {
           active: true,
           iteration: 1,
@@ -327,17 +381,14 @@ async function main() {
           project_path: directory,
         }, sessionId);
       }
-      console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+      answerHook({ continue: true, suppressOutput: true }, secrets.notice, replacement);
       return;
     }
 
     // Conflict hint for a Read (OMC_CONFLICT_HINT=1). Without the switch or a conflict the output stays as before.
-    const conflictHint = conflictHintFor(toolName, toolInput, directory);
+    const conflictHint = secrets.mask(conflictHintFor(toolName, toolInput, directory));
     if (conflictHint) {
-      console.log(JSON.stringify({
-        continue: true,
-        hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: conflictHint },
-      }));
+      answerHook({ continue: true, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: conflictHint } }, secrets.notice, replacement);
       return;
     }
 
@@ -348,21 +399,21 @@ async function main() {
       toolName !== 'TaskCreate' &&
       toolName !== 'TaskUpdate'
     ) {
-      console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+      answerHook({ continue: true, suppressOutput: true }, secrets.notice, replacement);
       return;
     }
 
     // Check for remember tags
     if (!toolOutput.includes('<remember')) {
-      console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+      answerHook({ continue: true, suppressOutput: true }, secrets.notice, replacement);
       return;
     }
 
     // Initialize notepad and process tags
     const notepadPath = await initNotepad(directory);
-    processRememberTags(toolOutput, notepadPath);
+    processRememberTags(toolOutput, notepadPath, toolName);
 
-    console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+    answerHook({ continue: true, suppressOutput: true }, secrets.notice, replacement);
   } catch (error) {
     console.log(JSON.stringify({ continue: true, suppressOutput: true }));
   }

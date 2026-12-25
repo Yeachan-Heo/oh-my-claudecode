@@ -124,6 +124,16 @@ function questionMessage(request: HumanAskRequest, record: PendingApprovalRecord
   ].join('\n');
 }
 
+/** Runs one `graph target` operation once the OMC_GRAPH_TARGETS switch is on. */
+function targetAction(operation: () => void): void {
+  try {
+    assertGraphTargetsEnabled(process.env);
+    operation();
+  } catch (error) {
+    fail(errorMessage(error), 1);
+  }
+}
+
 /** Issues of a rejected draft: the descriptor's own list, zod paths, or the raw message. */
 function descriptorIssues(error: unknown): string[] {
   if (error instanceof GraphDescriptorValidationError) return [...error.issues];
@@ -187,16 +197,6 @@ function validateDescriptor(descriptorPath: string): void {
   console.log(`descriptor_hash ${sealed.descriptor_hash}`);
   for (const warning of validationWarnings(sealed, descriptorPath)) {
     console.log(`warning: ${warning}`);
-  }
-}
-
-/** Runs one `graph target` operation once the OMC_GRAPH_TARGETS switch is on. */
-function targetAction(operation: () => void): void {
-  try {
-    assertGraphTargetsEnabled(process.env);
-    operation();
-  } catch (error) {
-    fail(errorMessage(error), 1);
   }
 }
 
@@ -415,7 +415,7 @@ async function runAction(
   const options: RunOptions = {
     runsRoot,
     executors: [
-      new CommandNodeExecutor(process.cwd(), resolvedTarget),
+      new CommandNodeExecutor(resolvedTarget),
       new AgentNodeExecutor(undefined, resolvedTarget?.workdir),
     ],
     prompter,

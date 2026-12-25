@@ -163,6 +163,17 @@ const TEST_FORMS = [
 ];
 
 describe('TDD guard, order mode (OMC_TDD_GUARD=always) through the production hook entries', () => {
+  it('judges the target of offload_task like a write of that file', () => {
+    const call = (target: string) => runHook('pre-tool-enforcer.mjs', {
+      tool_name: 'mcp__t__offload_task',
+      tool_input: { task: 'gen', text: 'x', files: ['src/a.ts'], target },
+    }, TDD_ALWAYS);
+    expect(PRE_EDIT('src/a.ts').denied, 'the control: an Edit of the source is refused').toBe(true);
+    const run = call('src/a.ts');
+    expect(run.denied, run.detail).toBe(true);
+    expect(call('').denied).toBe(false);
+  });
+
   it('classifies writes against the project root when the payload cwd is a subdirectory', () => {
     execFileSync('git', ['init', '-q'], { cwd: ws });
     mkdirSync(join(ws, 'pkg'), { recursive: true });
@@ -1299,20 +1310,6 @@ describe('TDD guard, switch off (OMC_TDD_GUARD unset, empty, true or 0)', () => 
     POST_EDIT_OK('src/a.test.ts', TDD_ORDER);
     POST_BASH('npx vitest run', PASS, TDD_ORDER);
     expect(stateFiles(dir).length, 'the state file is written when the switch is on').toBeGreaterThan(0);
-  });
-});
-
-describe('TDD guard, Monitor commands', () => {
-  const monitor = (command: string, env: Record<string, string>) => runHook('pre-tool-enforcer.mjs', { tool_name: 'Monitor', tool_input: { command, description: 'watch' } }, env);
-
-  it('refuses a Monitor command that writes a source file before the test step, as it refuses the Bash command', () => {
-    const run = monitor('echo x > src/a.ts', TDD_ALWAYS);
-    expect(run.denied, run.detail).toBe(true);
-  });
-
-  it('refuses a Monitor write to the guard state with OMC_TDD_GUARD_HARDEN=1', () => {
-    const run = monitor('echo {} > .omc/tdd-guard/rules.json', { ...TDD_ALWAYS, OMC_TDD_GUARD_HARDEN: '1' });
-    expect(run.reason, run.detail).toContain('changed by hooks and by omc tdd-guard only');
   });
 });
 

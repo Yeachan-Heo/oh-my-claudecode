@@ -12,11 +12,6 @@ import { dirname, join } from 'node:path';
 
 export const NAME_PATTERN = /^[A-Z][A-Z0-9_]{1,63}$/;
 export const KINDS = ['protected', 'env'];
-// A 1Password item: the store keeps its reference and policy, never its value (the value is read by `op read` at execution).
-export const POLICIES = ['auto', 'approve', 'deny'];
-// Vault, item and field names may contain spaces (scripts/lib/onepassword.mjs has the same rule).
-const OP_REFERENCE = /^op:\/\/[^\p{Cc}]+$/u;
-const MAX_GRANT_TTL_HOURS = 720;
 // A nonce lets one `omc secret get` read one value, once, within this window: the hook issues it before the person approves the
 // command that holds it, so the window is ten minutes.
 export const NONCE_TTL_MS = 10 * 60_000;
@@ -150,8 +145,7 @@ export function normalizeHosts(hosts) {
 }
 
 function metadataOf(entry) {
-  const meta = { name: entry.name, kind: entry.source === 'op' ? 'op' : entry.kind, allowedHosts: [...entry.allowedHosts], updatedAt: entry.updatedAt };
-  return entry.source === 'op' ? { ...meta, policy: entry.policy, grantUntil: entry.grantUntil } : meta;
+  return { name: entry.name, kind: entry.kind, allowedHosts: [...entry.allowedHosts], updatedAt: entry.updatedAt };
 }
 
 /**
@@ -172,48 +166,6 @@ export function setSecret(dir, { name, kind = 'protected', value, allowedHosts =
     writeStore(dir, data);
     return metadataOf(entry);
   });
-}
-
-/**
- * Stores a 1Password item under NAME: its reference and policy, no value. `auto` items are substituted; `approve` items only under
- * a grant from grantOp, which lasts grantTtlHours; `deny` items never. Returns the metadata.
- */
-export function setOpItem(dir, { name, ref, policy, grantTtlHours = 1, allowedHosts = [] }, now = Date.now()) {
-  validateName(name);
-  if (typeof ref !== 'string' || !OP_REFERENCE.test(ref)) throw new SecretError('the 1Password reference must be op://vault/item/field');
-  if (!POLICIES.includes(policy)) throw new SecretError(`invalid policy "${policy}": use auto, approve or deny`);
-  if (!Number.isInteger(grantTtlHours) || grantTtlHours < 1 || grantTtlHours > MAX_GRANT_TTL_HOURS) {
-    throw new SecretError(`grantTtlHours must be a whole number from 1 to ${MAX_GRANT_TTL_HOURS}`);
-  }
-  const hosts = normalizeHosts(allowedHosts);
-  return withLock(storeLock(dir), () => {
-    const data = readStore(dir);
-    const entry = { name, source: 'op', ref, policy, grantTtlHours, grantUntil: null, allowedHosts: hosts, updatedAt: new Date(now).toISOString() };
-    data.entries = [...data.entries.filter((e) => e.name !== name), entry];
-    data.requests = data.requests.filter((r) => r.name !== name);
-    data.nonces = data.nonces.filter((n) => n.name !== name);
-    writeStore(dir, data);
-    return metadataOf(entry);
-  });
-}
-
-/** Grants an approve item for its grantTtlHours from now. Returns the metadata, never a value. */
-export function grantOp(dir, name, now = Date.now()) {
-  validateName(name);
-  return withLock(storeLock(dir), () => {
-    const data = readStore(dir);
-    const entry = data.entries.find((e) => e.name === name);
-    if (!entry || entry.source !== 'op') throw new SecretError(`no 1Password item named ${name}`);
-    if (entry.policy !== 'approve') throw new SecretError(`${name} has the ${entry.policy} policy: only approve items take a grant`);
-    entry.grantUntil = new Date(now + entry.grantTtlHours * 3_600_000).toISOString();
-    writeStore(dir, data);
-    return metadataOf(entry);
-  });
-}
-
-/** True while the grant of an approve item has not run out. */
-export function grantActive(entry, now = Date.now()) {
-  return typeof entry.grantUntil === 'string' && Date.parse(entry.grantUntil) > now;
 }
 
 /** Metadata of every stored secret, in the order they were stored. */
@@ -279,11 +231,10 @@ function digestOf(nonce) {
 }
 
 /**
- * What a nonce for NAME reads: `{ source: 'env', value }` for a stored value, or `{ source: 'op', ref }` for a 1Password item (the
- * caller reads the reference with opRead). The nonce is spent by this call whatever the outcome, so a second use of the same
- * nonce fails, and so does a nonce older than NONCE_TTL_MS.
+ * Returns the value of NAME for a nonce issued for it. The nonce is spent by this call whatever the outcome, so a second use
+ * of the same nonce fails, and so does a nonce older than NONCE_TTL_MS.
  */
-export function redeemNonceTarget(dir, name, nonce, now = Date.now()) {
+export function redeemNonce(dir, name, nonce, now = Date.now()) {
   validateName(name);
   if (typeof nonce !== 'string' || nonce.length === 0) throw new SecretError('a nonce is required');
   const digest = digestOf(nonce);
@@ -296,20 +247,8 @@ export function redeemNonceTarget(dir, name, nonce, now = Date.now()) {
     if (spent.expiresAt <= now) throw new SecretError('the nonce has expired');
     const entry = data.entries.find((e) => e.name === name);
     if (!entry) throw new SecretError(`no secret named ${name}`);
-    // The policy is checked again at the read: a nonce from the hook may be redeemed minutes later, after a grant ran out.
-    if (entry.source === 'op' && entry.policy === 'deny') throw new SecretError(`${name} has the deny policy: it is not read`);
-    if (entry.source === 'op' && entry.policy === 'approve' && !grantActive(entry, now)) {
-      throw new SecretError(`${name} has no active grant: it is not read`);
-    }
-    return entry.source === 'op' ? { source: 'op', ref: entry.ref } : { source: 'env', value: entry.value };
+    return entry.value;
   });
-}
-
-/** The value of NAME for a nonce issued for it. Stored values only: a 1Password item is read through redeemNonceTarget. */
-export function redeemNonce(dir, name, nonce, now = Date.now()) {
-  const target = redeemNonceTarget(dir, name, nonce, now);
-  if (target.source !== 'env') throw new SecretError(`${name} is a 1Password item: its value is read with omc secret get`);
-  return target.value;
 }
 
 /** The stored values with their kind and hosts, for the hook and the proxy. Internal: never print the result. */

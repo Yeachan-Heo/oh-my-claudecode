@@ -538,14 +538,21 @@ function runTargetCommand(
 export class CommandNodeExecutor implements NodeExecutor {
   readonly kinds: readonly ExecutableKind[] = ["command"];
 
+  private readonly target?: ResolvedGraphTarget;
+  private readonly cwd: string;
+
   /**
-   * `cwd` is the working directory of local commands: the process working directory unless given.
-   * Without a target, command nodes run on this host through the local shell.
+   * Without a target, command nodes run on this host through the local shell in `cwd`.
+   * With a target, command nodes run through that target's client.
    */
-  constructor(
-    private readonly cwd: string = process.cwd(),
-    private readonly target?: ResolvedGraphTarget,
-  ) {}
+  constructor(targetOrCwd?: ResolvedGraphTarget | string, cwd: string = process.cwd()) {
+    if (typeof targetOrCwd === "string") {
+      this.cwd = targetOrCwd;
+    } else {
+      this.target = targetOrCwd;
+      this.cwd = cwd;
+    }
+  }
 
   async execute(context: NodeExecutionContext): Promise<NodeExecutionOutput> {
     const dispatched = context.node;

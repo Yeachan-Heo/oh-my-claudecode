@@ -40,80 +40,6 @@ describe("reply config", () => {
     vi.restoreAllMocks();
   });
 
-  it("runs only the relay inbound for a configured relay adapter alone", async () => {
-    process.env.OMC_RELAY = "1";
-    mockConfigFile({ notifications: { enabled: true, adapters: { relay: { url: "https://connector.example" } } } });
-    const { getReplyConfig, getReplyListenerConfig } = await import("../config.js");
-    expect(getReplyConfig()).toBeNull();
-    expect(getReplyListenerConfig()).toMatchObject({ relayOnly: true, routes: [] });
-  });
-
-  it("with telegram and relay and reply.enabled false, the daemon keeps no telegram token and polls no other platform", async () => {
-    process.env.OMC_RELAY = "1";
-    mockConfigFile({
-      notifications: {
-        enabled: true,
-        telegram: { enabled: true, botToken: ["123", "abc"].join(":"), chatId: "42" },
-        adapters: { relay: { url: "https://connector.example" } },
-        reply: { enabled: false },
-      },
-    });
-    const { getReplyConfig, getReplyListenerConfig } = await import("../config.js");
-    expect(getReplyConfig()).toBeNull();
-    const daemon = getReplyListenerConfig();
-    expect(daemon).toMatchObject({ relayOnly: true, routes: [] });
-    expect(daemon?.telegramBotToken).toBeUndefined();
-    expect(daemon?.telegramChatId).toBeUndefined();
-    expect(daemon?.x).toBeUndefined();
-  });
-
-  it("with telegram and relay and no reply.enabled, the daemon keeps no telegram token and polls no other platform", async () => {
-    process.env.OMC_RELAY = "1";
-    mockConfigFile({
-      notifications: {
-        enabled: true,
-        telegram: { enabled: true, botToken: ["123", "abc"].join(":"), chatId: "42" },
-        adapters: { relay: { url: "https://connector.example" } },
-      },
-    });
-    const { getReplyConfig, getReplyListenerConfig } = await import("../config.js");
-    expect(getReplyConfig()).toBeNull();
-    const daemon = getReplyListenerConfig();
-    expect(daemon).toMatchObject({ relayOnly: true, routes: [] });
-    expect(daemon?.telegramBotToken).toBeUndefined();
-    expect(daemon?.telegramChatId).toBeUndefined();
-  });
-
-  it("with relay and reply.enabled true, the daemon runs the full reply config", async () => {
-    process.env.OMC_RELAY = "1";
-    mockConfigFile({
-      notifications: {
-        enabled: true,
-        adapters: { relay: { url: "https://connector.example" } },
-        reply: { enabled: true },
-      },
-    });
-    const { getReplyConfig, getReplyListenerConfig } = await import("../config.js");
-    expect(getReplyConfig()).toMatchObject({ enabled: true });
-    expect(getReplyListenerConfig()).toMatchObject({ enabled: true });
-    expect(getReplyListenerConfig()?.relayOnly).toBeUndefined();
-  });
-
-  it("keeps reply listening off for a relay adapter without OMC_RELAY=1", async () => {
-    mockConfigFile({ notifications: { enabled: true, adapters: { relay: { url: "https://connector.example" } } } });
-    const { getReplyConfig } = await import("../config.js");
-    expect(getReplyConfig()).toBeNull();
-  });
-
-  it("lets OMC_REPLY_ENABLED=false switch off reply listening and the relay inbound for a configured relay", async () => {
-    process.env.OMC_RELAY = "1";
-    process.env.OMC_REPLY_ENABLED = "false";
-    mockConfigFile({ notifications: { enabled: true, adapters: { relay: { url: "https://connector.example" } } } });
-    const { getReplyConfig, getReplyListenerConfig } = await import("../config.js");
-    expect(getReplyConfig()).toBeNull();
-    expect(getReplyListenerConfig()).toBeNull();
-  });
-
   it("starts reply config when only a chat adapter that takes input is switched on", async () => {
     mockConfigFile({ notifications: { enabled: true, reply: { enabled: true } } });
     process.env.OMC_NTFY = "1";
@@ -197,33 +123,6 @@ describe("reply config", () => {
     expect(runtime.telegramChatId).toBe("tg-chat-legacy");
   });
 
-  it("keeps the legacy Telegram callback when only the ntfy adapter is switched on", async () => {
-    mockConfigFile({
-      stopHookCallbacks: { telegram: { enabled: true, botToken: "tg-token-legacy", chatId: "tg-chat-legacy" } },
-    });
-    process.env.OMC_NTFY = "1";
-
-    const { getNotificationConfig, getReplyListenerPlatformConfig } = await import("../config.js");
-    const runtime = getReplyListenerPlatformConfig(getNotificationConfig());
-    expect(runtime.telegramBotToken).toBe("tg-token-legacy");
-    expect(runtime.telegramChatId).toBe("tg-chat-legacy");
-  });
-
-  it("uses the env Telegram platform, and the legacy callback is not read, when ntfy is switched on too", async () => {
-    mockConfigFile({
-      stopHookCallbacks: { telegram: { enabled: true, botToken: "tg-token-legacy", chatId: "tg-chat-legacy" } },
-    });
-    process.env.OMC_NTFY = "1";
-    process.env.OMC_TELEGRAM = "1";
-    process.env.OMC_TELEGRAM_BOT_TOKEN = "tg-token-env";
-    process.env.OMC_TELEGRAM_CHAT_ID = "tg-chat-env";
-
-    const { getNotificationConfig, getReplyListenerPlatformConfig } = await import("../config.js");
-    const runtime = getReplyListenerPlatformConfig(getNotificationConfig());
-    expect(runtime.telegramBotToken).toBe("tg-token-env");
-    expect(runtime.telegramChatId).toBe("tg-chat-env");
-  });
-
   it("returns null when reply is enabled but no reply-capable platform is configured", async () => {
     mockConfigFile({
       notifications: {
@@ -240,16 +139,6 @@ describe("reply config", () => {
 
     const { getReplyConfig } = await import("../config.js");
     expect(getReplyConfig()).toBeNull();
-  });
-
-  it("starts reply config for an inbound chat adapter switched on alone", async () => {
-    mockConfigFile(null);
-    process.env.OMC_NTFY = "1";
-    process.env.OMC_NTFY_TOPIC = "omc-topic";
-    process.env.OMC_REPLY_ENABLED = "true";
-
-    const { getReplyConfig } = await import("../config.js");
-    expect(getReplyConfig()).not.toBeNull();
   });
 
   it("warns when discord-bot is enabled but authorizedDiscordUserIds is empty", async () => {
@@ -564,39 +453,6 @@ describe("reply config", () => {
     vi.resetModules();
     const { getReplyConfig: readOff } = await import("../config.js");
     expect(readOff()?.x).toBeUndefined();
-  });
-
-  it("does not read X when only the ntfy adapter is active", async () => {
-    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
-    process.env.OMC_NTFY = "1";
-    process.env.OMC_NTFY_TOPIC = "omc-topic";
-    process.env.OMC_REPLY_ENABLED = "true";
-    mockConfigFile({
-      notifications: {
-        enabled: true,
-        reply: { enabled: true, x: { enabled: true, botUserId: "777", accessToken: "token", allowFrom: ["111"] } },
-      },
-    });
-    const { getReplyConfig } = await import("../config.js");
-    const config = getReplyConfig();
-    expect(config).not.toBeNull();
-    expect(config?.x).toBeUndefined();
-    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("X reply adapter disabled"));
-  });
-
-  it("reads X next to a chat bot and the ntfy adapter", async () => {
-    process.env.OMC_NTFY = "1";
-    process.env.OMC_NTFY_TOPIC = "omc-topic";
-    process.env.OMC_REPLY_ENABLED = "true";
-    mockConfigFile({
-      notifications: {
-        enabled: true,
-        telegram: { enabled: true, botToken: "123:abc", chatId: "999" },
-        reply: { enabled: true, x: { enabled: true, botUserId: "777", accessToken: "token", allowFrom: ["111"] } },
-      },
-    });
-    const { getReplyConfig } = await import("../config.js");
-    expect(getReplyConfig()?.x).toMatchObject({ botUserId: "777", allowFrom: ["111"] });
   });
 
   it("reads rooms only while OMC_ROOM_EVENTS=1, and marks the route of a room message_tool", async () => {

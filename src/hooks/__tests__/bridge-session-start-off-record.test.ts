@@ -23,7 +23,6 @@ vi.mock('../../notifications/reply-listener.js', async (importOriginal) => ({
 vi.mock('../../notifications/config.js', async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
   getReplyConfig: () => ({ enabled: true }),
-  getReplyListenerConfig: () => ({ enabled: true }),
   getNotificationConfig: () => ({}),
   getReplyListenerPlatformConfig: () => ({}),
 }));

@@ -1,7 +1,7 @@
 /**
  * The media worker run as a child process against a local fake fal queue and local command providers: the retries of
  * transient provider failures, a start that is never retried, the window of a request that never answers, the
- * cancellation of a timed-out fal request, a start refused after the provider accepted it, the output limit, the message kept on an attempt, and a command provider
+ * cancellation of a timed-out fal request, the output limit, the message kept on an attempt, and a command provider
  * killed at its limit. No test reaches an external service.
  */
 import { spawn } from 'node:child_process';
@@ -62,8 +62,6 @@ interface FalScript {
   streamed?: boolean;
   /** The HTTP status of the cancel request (PUT on cancel_url). */
   cancelStatus?: number;
-  /** The status_url of the start reply when it is not on the fal server: the start is refused, not sent to that URL. */
-  foreignStatusUrl?: string;
 }
 
 interface FalHits {
@@ -93,7 +91,7 @@ async function falServer(script: FalScript): Promise<{ base: string; hits: FalHi
       } else {
         res.end(
           JSON.stringify({
-            status_url: script.foreignStatusUrl ?? `${ref.base}/s`,
+            status_url: `${ref.base}/s`,
             response_url: `${ref.base}/r`,
             cancel_url: `${ref.base}/fal-ai/t/requests/1/cancel`,
           }),
@@ -235,29 +233,6 @@ describe('media worker: retries, cancellation and limits', { timeout: 30_000 }, 
     expect(job).toMatchObject({ status: 'succeeded', provider: 'fal' });
     expect(fal.hits.starts).toBe(1);
     expect(fal.hits.cancels).toBe(0);
-  });
-
-  it('a start refused after the provider accepted it ends the job: the next provider does not run', async () => {
-    const fal = await falServer({ foreignStatusUrl: 'https://elsewhere.example/s' });
-    const job = await runJob(['fal', 'command'], {
-      media: {
-        falBaseUrl: fal.base,
-        models: {
-          video: {
-            fal: 'fal-ai/t',
-            command: writeCommandProvider("writeFileSync(join(process.env.OUT_DIR, 'command-ran'), 'yes');"),
-          },
-        },
-      },
-    });
-
-    expect(job).toMatchObject({ status: 'failed', error: 'provider_error' });
-    expect(job.attempts.map((attempt) => attempt.provider)).toEqual(['fal']);
-    expect(job.attempts[0]?.message).toContain('the key is not sent');
-    expect(fal.hits.starts).toBe(1);
-    // The refused request is cancelled at its cancel_url, which is on the fal origin.
-    expect(fal.hits.cancels).toBe(1);
-    expect(existsSync(join(root, 'command-ran'))).toBe(false);
   });
 
   it('a timed-out fal request is cancelled through its cancel_url before the job ends', async () => {

@@ -22,9 +22,7 @@ import { isKnownProvider, listKnownProviders } from '../../team/providers.js';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmuxExec } from '../tmux-utils.js';
-import { getOmcRoot } from '../../lib/worktree-paths.js';
-import { canonicalTeamOmcRoot, teamOmcRoot } from '../../team/state-paths.js';
-import { replanStateAnchor } from '../../features/replan-hints/config.js';
+import { teamOmcRoot } from '../../team/state-paths.js';
 
 const HELP_TOKENS = new Set(['--help', '-h', 'help']);
 const RESERVED_TEAM_SUBCOMMANDS = new Set(['list', 'ls', 'resume', 'logs', 'attach']);
@@ -64,7 +62,6 @@ Examples:
   omc team 1:codex,1:gemini "compare approaches"
   omc team 1:cursor:executor "apply the implementation"
   omc team 1:antigravity:executor "apply the implementation"
-  omc team 1:openhands:executor "apply the implementation"
   omc team 2:codex "review auth flow" --new-window
   omc team status fix-failing-tests
   omc team shutdown fix-failing-tests
@@ -614,9 +611,21 @@ export function buildTeamLaunchTasks(
     );
   }
 
+  // A numbered or bulleted list longer than the worker count would lose its later scopes: refuse instead.
+  if (!parsed.explicitWorkerSpec
+    && !parsed.noDecompose
+    && isPreauthoredScopeList
+    && decomposition.subtasks.length > effectiveWorkerCount) {
+    throw new Error(
+      `Pre-authored task scope count (${decomposition.subtasks.length}) is larger than worker count (${effectiveWorkerCount}); raise the worker count to match, or use --no-decompose to give every worker the full launch text.`,
+    );
+  }
+
   const canUseDecomposition = !parsed.noDecompose
     && decomposition.strategy !== 'atomic'
     && decomposition.subtasks.length > 1
+    // A conjunction with more parts than workers would lose the later parts: every worker gets the full text instead.
+    && (isPreauthoredScopeList || decomposition.subtasks.length <= effectiveWorkerCount)
     && (!parsed.explicitWorkerSpec
       || (isPreauthoredScopeList && decomposition.subtasks.length === effectiveWorkerCount));
 
@@ -802,19 +811,9 @@ async function printTeamStartupDryRun(
   teamName: string,
   cwd: string,
 ): Promise<void> {
-  const { buildTeamStartupPreview } = await import('../../team/startup-preview.js');
-  const { config, plan } = await startupPlanOf(parsed, tasks, workerCount, teamName, cwd);
-  const preview = buildTeamStartupPreview(config, plan);
-  console.log(parsed.json ? JSON.stringify(preview) : JSON.stringify(preview, null, 2));
-}
-
-/**
- * The startup plan of a team, resolved the way the runtime resolves it (team.roleRouting included). The dry run prints it and
- * the spend admission counts the agent types it names, so both see the workers that actually start.
- */
-async function startupPlanOf(parsed: ParsedTeamArgs, tasks: TeamLaunchTask[], workerCount: number, teamName: string, cwd: string) {
   const { resolveTeamStartupPlan, resolveLeaderBranch } = await import('../../team/runtime-v2.js');
   const { resolvePreflightBinaryPath } = await import('../../team/cli-detection.js');
+  const { buildTeamStartupPreview } = await import('../../team/startup-preview.js');
   const { loadTeamRoutingState } = await import('../../team/routing-state.js');
   const config = {
     teamName,
@@ -832,7 +831,18 @@ async function startupPlanOf(parsed: ParsedTeamArgs, tasks: TeamLaunchTask[], wo
     resolveLeaderBranch,
     routing: await loadTeamRoutingState(cwd),
   });
-  return { config, plan };
+  const preview = buildTeamStartupPreview(config, plan);
+  console.log(parsed.json ? JSON.stringify(preview) : JSON.stringify(preview, null, 2));
+}
+
+// The leader's ANTHROPIC_API_KEY reaches Claude workers only when it is named in
+// OMC_TEAM_WORKER_ENV_PASSTHROUGH. The value is never printed. The hint is
+// shown only when the team has a Claude worker.
+function workerApiKeyHint(env: NodeJS.ProcessEnv, workerTypes: string[]): string | null {
+  if (!workerTypes.includes('claude') || !env.ANTHROPIC_API_KEY) return null;
+  const passthrough = (env.OMC_TEAM_WORKER_ENV_PASSTHROUGH ?? '').split(',').map(name => name.trim());
+  if (passthrough.includes('ANTHROPIC_API_KEY')) return null;
+  return 'Claude workers use their saved login: ANTHROPIC_API_KEY is set for the leader but is not passed to them. To pass it, add ANTHROPIC_API_KEY to OMC_TEAM_WORKER_ENV_PASSTHROUGH before starting the team; the value is not printed.';
 }
 
 async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<void> {
@@ -864,24 +874,6 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
 
   const rolePromptOptions = await collectStartRolePromptOptions(parsed);
 
-  // The spend ceiling (OMC_SPEND_CEILING_*) admits the start with one launch bound per worker, for the agent types the runtime
-  // starts (team.roleRouting can send a worker to another CLI). The reservation is alive from its admission and is released when
-  // the start fails or when the team is shut down (shutdownTeamV2).
-  const { admitTeamStartOf, releaseTeamStartOf } = await import('../../features/usage-ledger/index.js');
-  // The reservation lives in the pool of the repo root (the hook reads it there, as in the shutdown below), and it is keyed by the
-  // team's own state root: the canonical OMC root of the directory the team state is written under, the same root the shutdown
-  // computes. A directory with another state root never releases it.
-  const stateRoot = getOmcRoot(replanStateAnchor(cwd));
-  const launchStateRoot = canonicalTeamOmcRoot(cwd);
-  const { plan } = await startupPlanOf(parsed, tasks, effectiveWorkerCount, launchTeamName, cwd);
-  const spend = await admitTeamStartOf(stateRoot, {
-    agentTypes: [...plan.startupAssignments.values()].map((assignment) => assignment.agentType),
-    teamName: launchTeamName,
-    teamStateRoot: launchStateRoot,
-  });
-  if (!spend.ok) throw new Error(spend.reason);
-  for (const warning of spend.warnings) console.error(warning);
-
   let runtime: Awaited<ReturnType<typeof startTeamV2>>;
   try {
     runtime = await startTeamV2({
@@ -896,7 +888,6 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
       ...(parsed.autoMerge ? { autoMerge: true } : {}),
     });
   } catch (error) {
-    await releaseTeamStartOf(stateRoot, { teamStateRoot: launchStateRoot, teamName: launchTeamName });
     // A provider that exits before it reports started aborts the start; its error names a fixed code.
     printProviderErrorHints([/\bprovider_error=([a-z0-9_]+)/.exec(String((error as Error)?.message ?? error))?.[1]]);
     throw error;
@@ -908,7 +899,9 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
   if (!ok) process.exitCode = 1;
   const snapshot = await monitorTeamV2(runtime.teamName, cwd, runtime.instanceId);
 
+  const apiKeyHint = workerApiKeyHint(process.env, parsed.agentTypes.slice(0, runtime.config.worker_count));
   if (parsed.json) {
+    if (apiKeyHint) console.error(apiKeyHint);
     console.log(JSON.stringify({
       teamName: runtime.teamName,
       sessionName: runtime.sessionName,
@@ -922,6 +915,7 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
     return;
   }
 
+  if (apiKeyHint) console.log(apiKeyHint);
   if (!ok) {
     console.error(`Team start incomplete: ${runtime.teamName}`);
     console.error(`tmux session: ${runtime.sessionName}`);
@@ -939,6 +933,13 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
         'Claude Code has first-run screens that omc team does not answer for you. '
         + 'Run `claude --dangerously-skip-permissions` once in a terminal with the same CLAUDE_CONFIG_DIR, '
         + 'finish Claude Code\'s first-run setup, choose "Yes, I accept" on the Bypass Permissions warning, '
+        + 'exit Claude Code, then run omc team again.',
+      );
+    }
+    if (startupFailures.some(failure => /claude_directory_consent_required$/.test(failure.reason))) {
+      console.error(
+        'Claude Code asks whether to trust the folder a worker starts in, and omc team does not answer that question for you. '
+        + 'Run `claude` once in that folder (the worker worktree, listed by `git worktree list`), choose "Yes, I trust this folder", '
         + 'exit Claude Code, then run omc team again.',
       );
     }
@@ -1035,10 +1036,6 @@ async function handleTeamShutdown(teamName: string, cwd: string, force: boolean)
   
   // If team doesn't exist, report cleanly without error (like team status)
   if (!config) {
-    // With the state gone, no shutdown is left to release the team's spend reservation.
-    const { releaseTeamStartOf } = await import('../../features/usage-ledger/index.js');
-    // The team state is not under this directory: only the reservation of the state root of this directory is released.
-    await releaseTeamStartOf(getOmcRoot(replanStateAnchor(cwd)), { teamStateRoot: canonicalTeamOmcRoot(cwd), teamName });
     console.log(`No team state found for ${teamName}`);
     return;
   }

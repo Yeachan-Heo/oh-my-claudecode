@@ -144,21 +144,6 @@ export function closeEvents(db) {
   if (db) db.close();
 }
 
-/**
- * Writes a consistent copy of the events database at `file` to `target` with VACUUM INTO, on a read-only connection. The target
- * must not exist. Throws when better-sqlite3 cannot be loaded or the file is missing.
- */
-export function vacuumEventsInto(file, target) {
-  const { Database, reason } = loadEngine();
-  if (!Database) throw new Error(`better-sqlite3 cannot be loaded (${reason}); run: npm rebuild better-sqlite3`);
-  const db = new Database(file, { readonly: true, fileMustExist: true });
-  try {
-    db.exec(`VACUUM INTO '${String(target).replace(/'/g, "''")}'`);
-  } finally {
-    db.close();
-  }
-}
-
 /** Cleans text before it is stored: private blocks are removed, then credentials are masked. */
 export function sanitizeText(text) {
   return mask(stripPrivate(String(text ?? '')));
@@ -319,26 +304,6 @@ export function observationRows(db, limit = 1000) {
   return db.prepare(
     'SELECT id, session, ts, type, title, narrative, files, concepts FROM observations ORDER BY ts DESC, id DESC LIMIT ?',
   ).all(limit);
-}
-
-// Rows that contain the path as a substring; the exact entries are picked from them. Bounds the work of one lookup.
-const FILE_CANDIDATE_ROWS = 500;
-
-/**
- * Observations whose `files` list has one of `files` as one entry (entries are split on commas and line breaks), newest first, at
- * most `limit`. The observer stores `files` as the model wrote it, so the caller passes every spelling of the file to look for.
- */
-export function observationRowsForFile(db, files, limit) {
-  const select = db.prepare(
-    'SELECT id, session, ts, type, title, files FROM observations WHERE instr(files, ?) > 0 ORDER BY ts DESC, id DESC LIMIT ?',
-  );
-  const rows = new Map();
-  for (const file of files) {
-    for (const row of select.all(file, FILE_CANDIDATE_ROWS)) {
-      if (!rows.has(row.id) && row.files.split(/[,\n]/).some((entry) => entry.trim() === file)) rows.set(row.id, row);
-    }
-  }
-  return [...rows.values()].sort((a, b) => b.ts - a.ts || b.id - a.id).slice(0, limit);
 }
 
 /** Summaries, newest first. */

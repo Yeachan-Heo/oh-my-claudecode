@@ -204,7 +204,7 @@ export function mapRunTaskPrompt(plan: MapPlan, stories: readonly MapStory[]): s
   return [
     `Work the stories ingested from wayfinder map ${plan.map.repo}#${plan.map.number}. The PRD at the active path is authoritative; the tickets behind each story are recorded in its story notes.`,
     '',
-    ...stories.map((story) => `- ${story.id} (from #${story.ticket}): ${story.title}`),
+    ...stories.map((story) => `- ${story.id} (from #${story.ticket}): ${story.title.replace(/\s*[\r\n]+\s*/g, ' ')}`),
     '',
     'Before touching any story, restate each story with its source ticket and title as they appear above — if a ticket number resolves to something else in your context, stop and ask rather than guess.',
     'Finish every story with its acceptance criteria verified, then run the terminal closeout.',

@@ -58,8 +58,9 @@ vi.mock("https", async () => {
           answer(callback, 200, json({ ok: true, result: telegram.batches.shift() ?? [] }));
         } else if (path.includes("/getFile?file_id=")) {
           if (telegram.offsetSeenAtFirstDownload === undefined) {
-            telegram.offsetSeenAtFirstDownload = JSON.parse(readFileSync(telegram.stateFile, "utf-8"))
-              .telegramLastUpdateId;
+            telegram.offsetSeenAtFirstDownload = existsSync(telegram.stateFile)
+              ? JSON.parse(readFileSync(telegram.stateFile, "utf-8")).telegramLastUpdateId
+              : null;
           }
           const fileId = decodeURIComponent(path.split("file_id=")[1]);
           const file = telegram.files[fileId];
@@ -86,8 +87,7 @@ vi.mock("../../features/rate-limit-wait/tmux-detector.js", async (importOriginal
   ...(await importOriginal<typeof import("../../features/rate-limit-wait/tmux-detector.js")>()),
   capturePaneContent: () => "$ ready",
   sendToPane: (paneId: string, text: string, enter: boolean) => mockSendToPane(paneId, text, enter),
-  // The ingress queue drain sends through the outcome form.
-  sendToPaneOutcome: (paneId: string, text: string, enter = true) =>
+  sendToPaneOutcome: (paneId: string, text: string, enter: boolean) =>
     mockSendToPane(paneId, text, enter) ? "delivered" : "not_attempted",
 }));
 
@@ -431,7 +431,7 @@ describe("Telegram voice messages with OMC_CHANNELS_OPS=1", () => {
     expect(mockSendToPane).not.toHaveBeenCalled();
     expect(state.telegramLastUpdateId).toBe(10);
 
-    await reply.drainIngressQueue(daemonConfig(), state, new reply.RateLimiter(60));
+    await reply.drainIngressQueue(daemonConfig(), state);
 
     expect(mockSendToPane).toHaveBeenCalledTimes(1);
     expect(mockSendToPane.mock.calls[0][1]).toContain("[voice] list the files");

@@ -53,20 +53,3 @@ export function writeAudio(file: string, bytes: Buffer): number {
   chmodSync(file, 0o600);
   return bytes.length;
 }
-
-/**
- * The word-timing file beside the audio, checked before any request: it must not be the audio file itself, a symbolic
- * link, or an existing file, so an existing package.json is never replaced.
- * @throws Error when the timing file would be the audio file, is a symbolic link, or already exists.
- */
-export function checkTimingFile(audio: string, timing: string): void {
-  if (timing === audio) throw new Error(`word timings would overwrite the audio file: ${audio}`);
-  if (isSymbolicLink(timing)) throw new Error(`word-timing file is a symbolic link: ${timing}`);
-  if (existsSync(timing)) throw new Error(`word-timing file already exists: ${timing}; remove it or choose another output_path`);
-}
-
-/** Writes a text file beside the audio, with mode 0600. The file must be new: `wx` refuses an existing file or link. */
-export function writeSidecar(file: string, text: string): void {
-  writeFileSync(file, text, { mode: 0o600, flag: 'wx' });
-  chmodSync(file, 0o600);
-}

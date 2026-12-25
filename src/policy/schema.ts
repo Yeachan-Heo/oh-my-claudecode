@@ -12,15 +12,13 @@ import { existsSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { parse, printParseErrorCode, type ParseError } from 'jsonc-parser';
 import { TIGHTENING_FLAGS } from '../lib/security-config.js';
-import { weakerScopeFindings } from './scopes.js';
 import type { PolicyFinding } from './types.js';
-import { CANONICAL_TEAM_ROLES, REPLY_PLATFORMS, TEAM_PROVIDERS, WORKER_PERMISSION_PROFILES } from './vocabulary.js';
 
 export const POLICY_RELATIVE_PATH = join('.omc', 'policy.jsonc');
 export const POLICY_INVALID_CHECK = 'policy/policy-jsonc-invalid';
 
-// Type aliases, not interfaces: a document is read as a plain record of its sections.
-export type PolicySections = {
+// A type alias, not an interface: a document is read as a plain record of its sections.
+export type PolicyDocument = {
   permissions?: { allowModes?: string[]; requireDeny?: string[]; denyAllow?: string[] };
   sandbox?: { requireEnabled?: boolean; requireStrictAllowlist?: boolean };
   mcp?: { servers?: { allow?: string[]; deny?: string[] }; denyRemote?: boolean };
@@ -28,96 +26,31 @@ export type PolicySections = {
   env?: { denyVars?: string[]; denyPlaintextSecrets?: boolean };
   plugins?: { allow?: string[]; deny?: string[] };
   omc?: { requireSecurity?: string[] };
-  team?: {
-    roleRouting?: { allowProviders?: string[]; denyProviders?: string[] };
-    workers?: { allowPermissionProfiles?: string[] };
-  };
-  ingress?: { reply?: { requireAuthorizedUsers?: boolean; allowPlatforms?: string[] } };
 };
-
-/** A scope names team roles (its permissions, sandbox and team sections apply to them) or reply channels (its ingress applies). */
-export type PolicyScope = Pick<PolicySections, 'permissions' | 'sandbox' | 'team' | 'ingress'> & {
-  roles?: string[];
-  channels?: string[];
-};
-
-export type PolicyDocument = PolicySections & { scopes?: Record<string, PolicyScope> };
 
 type Spec =
   | { kind: 'boolean' }
   | { kind: 'strings' }
   | { kind: 'enumList'; values: readonly string[] }
-  | { kind: 'object'; fields: Record<string, Spec> }
-  | { kind: 'map'; value: Spec };
+  | { kind: 'object'; fields: Record<string, Spec> };
 
 const BOOLEAN: Spec = { kind: 'boolean' };
 const STRINGS: Spec = { kind: 'strings' };
 
-const PERMISSIONS: Spec = { kind: 'object', fields: { allowModes: STRINGS, requireDeny: STRINGS, denyAllow: STRINGS } };
-const SANDBOX: Spec = { kind: 'object', fields: { requireEnabled: BOOLEAN, requireStrictAllowlist: BOOLEAN } };
-const MCP: Spec = {
-  kind: 'object',
-  fields: {
-    servers: { kind: 'object', fields: { allow: STRINGS, deny: STRINGS } },
-    denyRemote: BOOLEAN,
-  },
-};
-const HOOKS: Spec = { kind: 'object', fields: { requireCommands: STRINGS, denyCommands: STRINGS } };
-const ENV: Spec = { kind: 'object', fields: { denyVars: STRINGS, denyPlaintextSecrets: BOOLEAN } };
-const PLUGINS: Spec = { kind: 'object', fields: { allow: STRINGS, deny: STRINGS } };
-const OMC: Spec = { kind: 'object', fields: { requireSecurity: { kind: 'enumList', values: TIGHTENING_FLAGS } } };
-const TEAM: Spec = {
-  kind: 'object',
-  fields: {
-    roleRouting: {
-      kind: 'object',
-      fields: {
-        allowProviders: { kind: 'enumList', values: TEAM_PROVIDERS },
-        denyProviders: { kind: 'enumList', values: TEAM_PROVIDERS },
-      },
-    },
-    workers: {
-      kind: 'object',
-      fields: { allowPermissionProfiles: { kind: 'enumList', values: WORKER_PERMISSION_PROFILES } },
-    },
-  },
-};
-const INGRESS: Spec = {
-  kind: 'object',
-  fields: {
-    reply: {
-      kind: 'object',
-      fields: {
-        requireAuthorizedUsers: BOOLEAN,
-        allowPlatforms: { kind: 'enumList', values: REPLY_PLATFORMS },
-      },
-    },
-  },
-};
-
-const SCOPE: Spec = {
-  kind: 'object',
-  fields: {
-    roles: { kind: 'enumList', values: CANONICAL_TEAM_ROLES },
-    channels: { kind: 'enumList', values: REPLY_PLATFORMS },
-    permissions: PERMISSIONS,
-    sandbox: SANDBOX,
-    team: TEAM,
-    ingress: INGRESS,
-  },
-};
-
 const SPEC: Record<string, Spec> = {
-  permissions: PERMISSIONS,
-  sandbox: SANDBOX,
-  mcp: MCP,
-  hooks: HOOKS,
-  env: ENV,
-  plugins: PLUGINS,
-  omc: OMC,
-  team: TEAM,
-  ingress: INGRESS,
-  scopes: { kind: 'map', value: SCOPE },
+  permissions: { kind: 'object', fields: { allowModes: STRINGS, requireDeny: STRINGS, denyAllow: STRINGS } },
+  sandbox: { kind: 'object', fields: { requireEnabled: BOOLEAN, requireStrictAllowlist: BOOLEAN } },
+  mcp: {
+    kind: 'object',
+    fields: {
+      servers: { kind: 'object', fields: { allow: STRINGS, deny: STRINGS } },
+      denyRemote: BOOLEAN,
+    },
+  },
+  hooks: { kind: 'object', fields: { requireCommands: STRINGS, denyCommands: STRINGS } },
+  env: { kind: 'object', fields: { denyVars: STRINGS, denyPlaintextSecrets: BOOLEAN } },
+  plugins: { kind: 'object', fields: { allow: STRINGS, deny: STRINGS } },
+  omc: { kind: 'object', fields: { requireSecurity: { kind: 'enumList', values: TIGHTENING_FLAGS } } },
 };
 
 const FIX_HINT = 'Fix or remove the key in .omc/policy.jsonc; no section of the policy is applied until the file is valid.';
@@ -150,14 +83,6 @@ function checkValue(value: unknown, spec: Spec, path: string, findings: PolicyFi
         if (!spec.values.includes(item as string)) findings.push(invalid(path, `${path} has an unknown value "${item}"`));
       }
     }
-    return;
-  }
-  if (spec.kind === 'map') {
-    if (!isObject(value)) {
-      findings.push(invalid(path, `${path} must be an object`));
-      return;
-    }
-    for (const [name, entry] of Object.entries(value)) checkValue(entry, spec.value, `${path}.${name}`, findings);
     return;
   }
   if (!isObject(value)) {
@@ -201,39 +126,7 @@ export function parsePolicy(text: string): { policy: PolicyDocument | null; find
   const findings: PolicyFinding[] = [];
   checkObject(value, SPEC, '', findings);
   if (findings.length > 0) return { policy: null, findings };
-  const policy = value as PolicyDocument;
-  const scopeProblems = scopeFindings(policy);
-  if (scopeProblems.length > 0) return { policy: null, findings: scopeProblems };
-  return { policy, findings };
-}
-
-/**
- * The problems of the scopes of a valid document: a scope names exactly one of roles and channels, a role scope has no
- * ingress, a channel scope has no permissions, sandbox or team, and a repeated field is not weaker than the global one.
- */
-function scopeFindings(policy: PolicyDocument): PolicyFinding[] {
-  const findings: PolicyFinding[] = [];
-  for (const [name, scope] of Object.entries(policy.scopes ?? {})) {
-    const path = `scopes.${name}`;
-    if ((scope.roles === undefined) === (scope.channels === undefined)) {
-      findings.push(invalid(path, `${path} names either roles or channels, and exactly one of them`));
-      continue;
-    }
-    if (scope.roles !== undefined && scope.ingress !== undefined) {
-      findings.push(invalid(`${path}.ingress`, `${path} names roles, so it cannot set ingress`));
-    }
-    if (scope.channels !== undefined) {
-      for (const section of ['permissions', 'sandbox', 'team'] as const) {
-        if (scope[section] !== undefined) {
-          findings.push(invalid(`${path}.${section}`, `${path} names channels, so it cannot set ${section}`));
-        }
-      }
-    }
-    for (const weaker of weakerScopeFindings(policy, scope)) {
-      findings.push(invalid(`${path}.${weaker.ocPath.replace(/^policy\.jsonc:/, '')}`, weaker.message));
-    }
-  }
-  return findings;
+  return { policy: value as PolicyDocument, findings };
 }
 
 /** Reads and parses the policy file at `path`. `exists` is false when there is no file; a read error propagates. */

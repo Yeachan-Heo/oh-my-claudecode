@@ -6,13 +6,6 @@ export default defineConfig({
     globals: true,
     environment: 'node',
     testTimeout: 30000,
-    // Node 20.10+ has the global WebSocket only behind --experimental-websocket; Node 22 has it by default. The Home
-    // Assistant WebSocket tests need it in every worker. Node 20.0 to 20.9 do not know the flag, so it is not passed there
-    // and those tests fail with a readable error.
-    execArgv:
-      typeof WebSocket === 'undefined' && process.allowedNodeEnvironmentFlags.has('--experimental-websocket')
-        ? ['--experimental-websocket']
-        : [],
     // Test-only seams (for example the conditional-clear replacement hooks in
     // src/lib/mode-state-io.ts) run only when NODE_ENV is 'test'. Pin it so an
     // inherited NODE_ENV=production cannot silently disable them.
@@ -27,6 +20,7 @@ export default defineConfig({
       'src/**/*.{test,spec}.{js,mjs,cjs,ts,mts,cts,jsx,tsx}',
       'tests/**/*.bench.ts',
       'tests/**/*.{test,spec}.ts',
+      'skills/project-session-manager/tests/**/*.{test,spec}.ts',
     ],
     exclude: [
       'node_modules', 'dist', '.omc',

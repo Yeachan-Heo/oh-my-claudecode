@@ -1,18 +1,15 @@
 /**
  * Actions of the message_channel tool. A configured chat (Telegram, Discord bot, Slack bot, or a chat adapter)
- * takes send, react and upload-file, addressed by `target`, which must be the chat the config names. A chat of a
- * source takes a reply, addressed by `chat_id`, only when the session emitted that chat id. A chat adapter takes send
- * only, when its OMC_<ID>=1 switch is set; the handoff gate does not apply to a send the model makes. Every call goes
- * through an HttpClient, so tests answer it at the HTTP level. Tokens come from the notification config, never from the
- * model.
+ * takes send, react and upload-file, addressed by `target`, which must be the chat the config names. A reply to a
+ * source chat (`chat_id`) has no reply path in this build and is refused. A chat adapter takes send only, when its
+ * OMC_<ID>=1 switch is set; the handoff gate does not apply to a send the model makes. Every call goes through an
+ * HttpClient, so tests answer it at the HTTP level. Tokens come from the notification config, never from the model.
  */
 
 import { randomBytes } from 'crypto';
 import { readFileSync, statSync } from 'fs';
 import { basename, isAbsolute, join } from 'path';
 import { verifyPath } from '../../scripts/provider/lib/advisor-input.cjs';
-import { haConnection, haRest } from '../integrations/homeassistant.js';
-import { sendTeamsMessage } from '../integrations/msgraph/teams.js';
 import { validateWorkingDirectory } from '../lib/worktree-paths.js';
 import { resolveToolFile } from '../tools/tool-output.js';
 import { isOffRecordEgress } from '../../scripts/lib/off-record-gate.mjs';
@@ -48,27 +45,6 @@ export interface ChannelActionDeps {
   http: HttpClient;
 }
 
-/** Sources whose chats take replies. Their send paths are added with the sources. */
-const SOURCE_CHANNELS: ReadonlySet<string> = new Set(['email', 'teams', 'lark']);
-
-const emittedChats = new Set<string>();
-
-/** Sends `text` to a chat that the source emitted in this session. Returns a short result for the model. */
-export type SourceReply = (chatId: string, text: string) => Promise<string>;
-
-const sourceReplies = new Map<string, SourceReply>();
-
-/** Registers the reply path of a source. A source without one refuses every reply. */
-export function registerSourceReply(source: string, reply: SourceReply): void {
-  if (sourceReplies.has(source)) throw new Error(`reply path already registered: ${source}`);
-  sourceReplies.set(source, reply);
-}
-
-/** Records a chat id that a source emitted in this session. A reply is allowed only to a recorded chat. */
-export function rememberEmittedChat(source: string, chatId: string): void {
-  emittedChats.add(JSON.stringify([source, chatId]));
-}
-
 /** Longest text per message. Discord's and Telegram's limits are the documented ones; Slack uses a conservative cut. */
 const TEXT_LIMIT = { telegram: 4096, 'discord-bot': 2000, 'slack-bot': 4000 } as const;
 
@@ -95,19 +71,9 @@ export async function runChannelAction(input: ChannelActionRequest, deps: Channe
     ...(input.message !== undefined ? { message: redactReplyTokens(input.message) } : {}),
     ...(input.title !== undefined ? { title: redactReplyTokens(input.title) } : {}),
   };
-  if (request.channel === 'homeassistant') {
-    if (request.chat_id !== undefined || request.target !== undefined) throw new Error('homeassistant takes no chat_id or target');
-    return homeassistantNotify(request, deps.http);
-  }
   if (request.chat_id !== undefined) {
     if (request.target !== undefined) throw new Error(EXACTLY_ONE);
-    return replyToSourceChat(request);
-  }
-
-  // Teams has one fixed destination, set in the environment (OMC_TEAMS_*), so it takes no target.
-  if (request.channel === 'teams') {
-    if (request.action !== 'send') throw new Error('teams supports only send');
-    return sendTeamsMessage(requireText(request.message, Number.POSITIVE_INFINITY), { http: deps.http });
+    throw new Error('chat_id replies have no reply path in this build: name a configured chat with target');
   }
 
   // A chat adapter has one fixed destination, set in its own config, so it takes no target.
@@ -139,41 +105,6 @@ export async function runChannelAction(input: ChannelActionRequest, deps: Channe
     default:
       throw new Error(`unknown channel ${request.channel}`);
   }
-}
-
-/** Home Assistant has no chat: a reply is a persistent notification titled OMC. */
-/** The Home Assistant channel is on with the tool group switch, or with the source named in the channel source list. */
-function homeassistantSwitchOn(env: NodeJS.ProcessEnv): boolean {
-  const named = (value: string | undefined): string[] => (value ?? '').split(',').map((entry) => entry.trim());
-  return (
-    env.OMC_HOMEASSISTANT === '1' || named(env.OMC_ENABLE_TOOLS).includes('homeassistant') || named(env.OMC_CHANNEL_SOURCES).includes('homeassistant')
-  );
-}
-
-async function homeassistantNotify(request: ChannelActionRequest, http: HttpClient): Promise<string> {
-  if (request.action !== 'send') throw new Error('homeassistant supports only send');
-  if (!homeassistantSwitchOn(process.env)) {
-    throw new Error('homeassistant is off: set OMC_HOMEASSISTANT=1, or name homeassistant in OMC_ENABLE_TOOLS or OMC_CHANNEL_SOURCES');
-  }
-  const conn = haConnection(process.env);
-  if (!conn) throw new Error('homeassistant is not configured: set HASS_TOKEN and HASS_URL');
-  const message = requireText(request.message, Number.POSITIVE_INFINITY);
-  await haRest(http, conn, 'POST', '/api/services/persistent_notification/create', { title: 'OMC', message });
-  return 'sent';
-}
-
-async function replyToSourceChat(request: ChannelActionRequest): Promise<string> {
-  const chatId = request.chat_id as string;
-  if (!SOURCE_CHANNELS.has(request.channel)) {
-    throw new Error(`channel ${request.channel} takes no chat_id: name a configured chat with target`);
-  }
-  if (!emittedChats.has(JSON.stringify([request.channel, chatId]))) {
-    throw new Error(`chat_id ${chatId} was not emitted by channel ${request.channel} in this session`);
-  }
-  const reply = sourceReplies.get(request.channel);
-  if (!reply) throw new Error(`channel ${request.channel} has no reply path in this build`);
-  if (request.action !== 'send') throw new Error(`channel ${request.channel} takes only send for a source chat`);
-  return reply(chatId, requireText(request.message, Number.POSITIVE_INFINITY));
 }
 
 /** The configured chat of a channel. The target must equal it, so a model cannot pick another chat. */

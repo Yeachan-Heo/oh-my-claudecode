@@ -2,7 +2,7 @@ import { execFileSync } from 'child_process';
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { buildAllTools } from '../tool-registry.js';
 
 // The sandbox group has the worktree tools; the sandbox-run group has the run tools and store_add.
@@ -126,40 +126,5 @@ describe('sandbox tool handlers', () => {
     const released = await call('sandbox_release', { snapshot_id: 'ffffffffffff' });
     expect(released.isError).toBeUndefined();
     expect(released.content[0].text).toBe('Snapshot ffffffffffff not found or not held by the parent: nothing released.');
-  });
-});
-
-type Reply = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
-type RegisteredTool = { handler: (args: unknown) => Promise<Reply> };
-
-describe('sandbox tools of a session', () => {
-  it('run and store in the session directory when it is not the process directory', async () => {
-    const session = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-session-')));
-    try {
-      execFileSync('git', ['init', '-q'], { cwd: session });
-      writeFileSync(join(session, 'note.txt'), 'a note of the session\n');
-      vi.stubEnv('OMC_ENABLE_TOOLS', 'sandbox-run');
-      vi.resetModules();
-      const { createOmcToolsServer } = await import('../omc-tools-server.js');
-      const registered = (createOmcToolsServer({ workingDirectory: session }).instance as unknown as {
-        _registeredTools: Record<string, RegisteredTool | undefined>;
-      })._registeredTools;
-      const tool = (name: string): RegisteredTool => {
-        const found = registered[name];
-        if (!found) throw new Error(`${name} is not registered`);
-        return found;
-      };
-
-      const run = await tool('sandbox_run').handler({ language: 'bash', code: 'pwd' });
-      expect(run.content[0].text).toContain(session);
-
-      const stored = await tool('store_add').handler({ path: 'note.txt', label: 'session' });
-      expect(stored.isError).toBeUndefined();
-      expect(stored.content[0].text).toContain('1 document(s) under doc:session');
-    } finally {
-      vi.unstubAllEnvs();
-      vi.resetModules();
-      rmSync(session, { recursive: true, force: true });
-    }
   });
 });

@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { BUILTIN_AGENT_TYPES, isBuiltinAgentType, isKnownProvider } from '../providers.js';
 
 describe('team provider list', () => {
-  it('lists the nine built-in CLI providers in order', () => {
+  it('lists the six built-in CLI providers in order', () => {
     expect([...BUILTIN_AGENT_TYPES]).toEqual([
       'claude',
       'codex',
@@ -10,9 +10,6 @@ describe('team provider list', () => {
       'grok',
       'cursor',
       'antigravity',
-      'opencode',
-      'blackbox',
-      'openhands',
     ]);
   });
 

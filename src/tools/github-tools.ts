@@ -14,9 +14,6 @@ import {
   type ViewKind,
 } from '../lib/github-view-cache.js';
 import { runGhProcess } from '../lib/gh-process.js';
-import { readIdentity } from '../github-identity/read-identity.js';
-import { loadGithubProfile } from '../github-identity/profile.js';
-import { parseRemoteFromCwd } from '../providers/index.js';
 import { capToolText, frameUntrusted } from './tool-output.js';
 
 interface ToolResult {
@@ -54,8 +51,8 @@ const fail = (text: string): ToolResult => ({
   isError: true,
 });
 
-function ghEnv(credential: ViewCredential | undefined, machine: boolean, base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...base };
+function ghEnv(credential: ViewCredential | undefined, machine: boolean): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
   // Forced TTY duplicates rendered views and corrupts machine-readable JSON; never pass it to gh.
   delete env.GH_FORCE_TTY;
   if (credential) {
@@ -70,18 +67,12 @@ function ghEnv(credential: ViewCredential | undefined, machine: boolean, base: N
   return env;
 }
 
-async function runGh(
-  args: string[],
-  credential?: ViewCredential,
-  machine = false,
-  cwd?: string,
-  baseEnv: NodeJS.ProcessEnv = process.env,
-): Promise<string> {
+async function runGh(args: string[], credential?: ViewCredential, machine = false, cwd?: string): Promise<string> {
   try {
     return await runGhProcess(args, {
       timeoutMs: GH_TIMEOUT_MS,
       maxBufferBytes: GH_MAX_BUFFER_BYTES,
-      env: ghEnv(credential, machine, baseEnv),
+      env: ghEnv(credential, machine),
       cwd,
     });
   } catch (error) {
@@ -115,8 +106,6 @@ function normalizeRepo(repo: string): string {
 }
 
 async function resolveRepo(cwd = process.cwd()): Promise<string> {
-  // gh names the repository of the directory, as it always has. The origin remote is not read first: in a fork that
-  // would name the fork, not the repository gh resolves (gh repo set-default).
   const known = resolvedRepos.get(cwd);
   if (known !== undefined) return known;
   const output = await runGh(['repo', 'view', '--json', 'nameWithOwner,url'], undefined, true, cwd);
@@ -144,25 +133,6 @@ async function resolveRepo(cwd = process.cwd()): Promise<string> {
   const repo = `${normalizeGhHost(rawHost)}/${name}`;
   resolvedRepos.set(cwd, repo);
   return repo;
-}
-
-/**
- * The repository of a github_view call that names none. With a githubIdentity profile the caller's gh login must not be
- * used to find it, so the origin remote of the directory names it; readIdentity then checks that its host is the profile's.
- */
-async function defaultRepo(cwd: string): Promise<string> {
-  if (!loadGithubProfile()) return resolveRepo(cwd);
-  const remote = parseRemoteFromCwd(cwd);
-  if (!remote || remote.owner.includes('/')) {
-    throw new Error('the origin remote of this directory is not an owner/name repository');
-  }
-  // An https origin can carry userinfo (a bot name or a token) before "@" in its host. Only the host after it is kept, so
-  // no userinfo reaches the repository name, a refusal or a tool result.
-  const repo = `${remote.host.slice(remote.host.lastIndexOf('@') + 1)}/${remote.owner}/${remote.repo}`;
-  if (!REPO_PATTERN.test(repo)) {
-    throw new Error('the origin remote of this directory is not an owner/name repository');
-  }
-  return normalizeRepo(repo);
 }
 
 /** The arrays of a `gh api --paginate` reply: one JSON array per page, written one after the other. */
@@ -222,21 +192,20 @@ async function fetchGhView(
   inlineComments: boolean,
   credential?: ViewCredential,
   cwd?: string,
-  env?: NodeJS.ProcessEnv,
 ): Promise<string> {
   const n = String(number);
   let text: string;
   if (kind === 'issue') {
-    text = (await runGh(['issue', 'view', n, '--repo', repo], credential, false, cwd, env)).trimEnd();
+    text = (await runGh(['issue', 'view', n, '--repo', repo], credential, false, cwd)).trimEnd();
     if (comments) {
       // gh --comments renders only the comment blocks, so fetch the base view too.
-      const commentText = (await runGh(['issue', 'view', n, '--repo', repo, '--comments'], credential, false, cwd, env)).trimEnd();
+      const commentText = (await runGh(['issue', 'view', n, '--repo', repo, '--comments'], credential, false, cwd)).trimEnd();
       if (commentText) text += `\n\nComments:\n${commentText}`;
     }
   } else if (kind === 'pr') {
-    text = (await runGh(['pr', 'view', n, '--repo', repo], credential, false, cwd, env)).trimEnd();
+    text = (await runGh(['pr', 'view', n, '--repo', repo], credential, false, cwd)).trimEnd();
     if (comments) {
-      const commentText = (await runGh(['pr', 'view', n, '--repo', repo, '--comments'], credential, false, cwd, env)).trimEnd();
+      const commentText = (await runGh(['pr', 'view', n, '--repo', repo, '--comments'], credential, false, cwd)).trimEnd();
       if (commentText) text += `\n\nComments:\n${commentText}`;
       if (inlineComments) {
         const { host, nameWithOwner } = splitRepo(repo);
@@ -246,14 +215,13 @@ async function fetchGhView(
           credential,
           true,
           cwd,
-          env,
         );
         const lines = reviewCommentLines(pages);
         if (lines.length > 0) text += `\n\nReview comments:\n${lines.join('\n')}`;
       }
     }
   } else {
-    text = (await runGh(['pr', 'diff', n, '--repo', repo, '--color', 'never'], credential, false, cwd, env)).trimEnd();
+    text = (await runGh(['pr', 'diff', n, '--repo', repo, '--color', 'never'], credential, false, cwd)).trimEnd();
   }
   return capToolText(text, VIEW_MAX_BYTES);
 }
@@ -272,14 +240,13 @@ async function githubView(args: unknown, context?: GithubToolContext): Promise<T
   const cwd = context?.workingDirectory ?? process.cwd();
   let repo: string;
   try {
-    repo = parsed.data.repo ? normalizeRepo(parsed.data.repo) : await defaultRepo(cwd);
+    repo = parsed.data.repo ? normalizeRepo(parsed.data.repo) : await resolveRepo(cwd);
   } catch (error) {
     return fail(
-      `github_view: the repository of this directory is not known; pass repo as owner/name. ${message(error)}`,
+      `github_view: gh could not resolve the repository of this directory; pass repo as owner/name. ${message(error)}`,
     );
   }
   try {
-    const identity = readIdentity(repo, cwd);
     const view = await getGithubView({
       repo,
       kind,
@@ -288,9 +255,7 @@ async function githubView(args: unknown, context?: GithubToolContext): Promise<T
       inlineComments,
       refresh,
       workingDirectory: cwd,
-      resolveAuth: identity.auth,
-      fetchView: async (credential) =>
-        fetchGhView(kind, repo, number, comments, inlineComments, credential, cwd, await identity.env()),
+      fetchView: (credential) => fetchGhView(kind, repo, number, comments, inlineComments, credential, cwd),
     });
     const framed = frameUntrusted(view.text, FRAME_META);
     return { content: [{ type: 'text', text: `${formatFreshnessNote(view.status, view.fetchedAt)}${framed}` }] };

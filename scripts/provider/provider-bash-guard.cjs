@@ -50,8 +50,8 @@ const { configDirOf } = require('./lib/env.cjs');
 const ESCAPE_RE = (s) => String(s).replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
 const GENERAL_CREDENTIAL_PATTERN = '\\.credentials\\.json|\\/proc\\/[^\\s;|&]*\\/environ|\\.claude\\.json';
 const GENERAL_FILE_CREDENTIAL_PATTERN = '\\.credentials\\.json|\\/proc\\/[^\\s/]*(\\/task\\/[^\\s/]*)?\\/environ|\\.claude\\.json';
-// The path as a file tool resolves it: the real path of an existing file, else the normalised path.
-const realOf = (p) => { try { return realpathSync(p); } catch { return normalize(p); } };
+// The path as a file tool resolves it, in the slash form the rules compare: the real path of an existing file, else the normalised path.
+const realOf = (p) => { try { return posix(canonicalPath(realpathSync(p))); } catch { return posix(canonicalPath(normalize(p))); } };
 // A path reaches a protected entry when it is the entry, a parent of it, or (for an entry with `inside`) a path under it.
 const prefixOf = (p) => (p.endsWith('/') ? p : `${p}/`);
 const reaches = (path, entry) => entry.path === path || entry.path.startsWith(prefixOf(path)) || (entry.inside && path.startsWith(prefixOf(entry.path)));
@@ -80,15 +80,16 @@ function guardConfig(env = process.env) {
   const allowed = new Set(list(raw.allowedCommands, []));
   // Paths taken from the running session: the settings copies directory under the state directory and the copy of this session.
   const derived = [];
-  if (env.OMC_PROVIDER_STATE_DIR) derived.push(ESCAPE_RE(join(env.OMC_PROVIDER_STATE_DIR, 'worker-settings')));
-  if (env.OMC_PROVIDER_SETTINGS_FILE) derived.push(ESCAPE_RE(env.OMC_PROVIDER_SETTINGS_FILE));
+  // Both spellings of each path (native and slash form), so the rule matches the slash form fileReason compares with.
+  if (env.OMC_PROVIDER_STATE_DIR) derived.push(...formsOf(join(env.OMC_PROVIDER_STATE_DIR, 'worker-settings')).map((f) => ESCAPE_RE(f)));
+  if (env.OMC_PROVIDER_SETTINGS_FILE) derived.push(...formsOf(env.OMC_PROVIDER_SETTINGS_FILE).map((f) => ESCAPE_RE(f)));
   // The accounts directory (the state of the pool and the settings copies), as the absolute path and as written under the home directory.
   if (scope === 'credentials' && env.OMC_ACCOUNTS_STATE_DIR) {
     const dir = env.OMC_ACCOUNTS_STATE_DIR;
-    derived.push(ESCAPE_RE(dir));
-    const home = (env.HOME || homedir()).replace(/\/+$/, '');
-    if (home && dir.startsWith(`${home}/`)) {
-      const rest = dir.slice(home.length);
+    derived.push(...formsOf(dir).map((f) => ESCAPE_RE(f)));
+    const home = posix(env.HOME || homedir()).replace(/\/+$/, '');
+    if (home && posix(dir).startsWith(`${home}/`)) {
+      const rest = posix(dir).slice(home.length);
       derived.push(ESCAPE_RE(`~${rest}`), ESCAPE_RE(`$HOME${rest}`), ESCAPE_RE(`\${HOME}${rest}`));
     }
   }
@@ -110,6 +111,7 @@ function guardConfig(env = process.env) {
     scope,
     blocked,
     allowed,
+    extra,
     credentials: [new RegExp(GENERAL_CREDENTIAL_PATTERN), ...extra],
     fileCredentials: [new RegExp(GENERAL_FILE_CREDENTIAL_PATTERN), ...extra],
     extraPaths,
@@ -1124,7 +1126,9 @@ function reason(command, config = guardConfig(), depth = 0) {
   const joined = raw.replace(/\\\n/g, ''); // a backslash before a newline is removed with the newline (kill \<newline>-9 -1 runs kill -9 -1)
   const plain = decodeAnsiC(joined).replace(/["'\\]/g, ''); // cla""ude, \claude, 'claude': the words the programs receive
   const plainWin = decodeAnsiC(joined).replace(/["']/g, ''); // the same words with the backslashes kept: in a Windows path (C:\Windows\System32\taskkill.exe) the program name stays whole
-  if (config.credentials.some((re) => re.test(plain))) return 'reading credential files and the environment of a process (the login of the host, copies of the session settings, provider key and profile files, /proc/*/environ); instead ask the lead for the value you need';
+  // User patterns (and the derived ones) are matched in the native spelling and in the slash spelling of the command text.
+  const slashWin = posix(plainWin);
+  if (config.credentials.some((re) => re.test(plain)) || (process.platform === 'win32' && config.extra.some((re) => re.test(plainWin) || re.test(slashWin)))) return 'reading credential files and the environment of a process (the login of the host, copies of the session settings, provider key and profile files, /proc/*/environ); instead ask the lead for the value you need';
   // Globs (* ? [) in a word with .cred: `cat /home/u/.claude/.cred*` reads credentials although the patterns above need the full name; denial fail-closed.
   if (/[*?[]/.test(plain) && /(^|[^A-Za-z0-9_])\.cred/.test(plain)) return 'glob on credential files (the patterns * ? [ cover key and login files)';
   if (credentialGlobDenial(plain)) return CREDENTIAL_GLOB_MESSAGE; // a glob whose member can spell a credential file name (.cr*.json spells .credentials.json)
@@ -1706,8 +1710,12 @@ function canonicalPath(path, { pathApi = nodePath, lstat = lstatSync, readlink =
 }
 // The two forms of a path that the rules compare: the lexical one (~ and $HOME expanded, `..` collapsed as written) and the real one (links followed).
 // A protected file or directory that is itself a link (a dotfiles layout) is matched by its own name in the lexical form and by its target in the real form.
-const formsOf = (path) => [resolve(path), canonicalPath(path)];
-const pathForms = (path, home) => formsOf(String(path).replace(/^~(?=\/|$)/, home).replace(/\$\{?HOME\}?/g, home));
+// On Windows the rules below split and prefix paths on "/"; a backslash is a separator there and an ordinary character elsewhere.
+// On Windows a backslash also ends the ~ of a path (~\.omc), so the home form is expanded there too.
+const tildeOf = () => (process.platform === 'win32' ? /^~(?=[\\/]|$)/ : /^~(?=\/|$)/);
+const posix = (p) => (process.platform === 'win32' ? String(p).replace(/\\/g, '/') : p);
+const formsOf = (path) => [posix(resolve(path)), posix(canonicalPath(path))];
+const pathForms = (path, home) => formsOf(String(path).replace(tildeOf(), home).replace(/\$\{?HOME\}?/g, home));
 const isSettingsName = (name) => name.startsWith('settings') && name.endsWith('.json');
 // A settings file of a config directory that is itself a link (a dotfiles layout): the real file it points to is protected too, whatever its directory.
 // A missing config directory has no settings files; any other read error throws (the caller denies).
@@ -1715,7 +1723,7 @@ function linkedSettingsTargets(configDirs) {
   return configDirs.flatMap((dir) => {
     let names;
     try { names = readdirSync(dir); } catch (error) { if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return []; throw error; }
-    return names.filter(isSettingsName).filter((name) => lstatSync(join(dir, name)).isSymbolicLink()).map((name) => canonicalPath(join(dir, name)));
+    return names.filter(isSettingsName).filter((name) => lstatSync(join(dir, name)).isSymbolicLink()).map((name) => posix(canonicalPath(join(dir, name))));
   });
 }
 function writesSupervision(path, home = homedir()) {
@@ -1741,7 +1749,7 @@ function inExtraPaths(path, config, home = homedir()) {
   if (!config.extraPaths.length) return false;
   try {
     const forms = pathForms(path, home);
-    const dirs = config.extraPaths.flatMap((dir) => formsOf(String(dir).replace(/^~(?=\/|$)/, home)));
+    const dirs = config.extraPaths.flatMap((dir) => formsOf(String(dir).replace(tildeOf(), home)));
     return forms.some((p) => dirs.some((d) => p === d || p.startsWith(`${d}/`)));
   } catch { return true; } // an unparsable path or a link that cannot be followed: denial (fail-closed)
 }
@@ -2284,8 +2292,33 @@ function gitWriteReason(args) {
 // OMC_TEAM_WORKTREE_PATH for omc team) and the components .git, .claude, .omc in the part of the path under the task directory (an OMC worktree lies under
 // a .claude directory, so a rule on the whole path would block the whole task). Grep/Glob without `path` work in the cwd of the session and pass.
 const FILE_TOOLS = new Set(['Read', 'Edit', 'Write', 'Grep', 'Glob', 'MultiEdit', 'NotebookEdit']);
-// Tools whose `tool_input.command` is a shell command the host runs: Bash, and Monitor (a watch that runs its command the same way). Both get the same command rules.
-const COMMAND_TOOLS = new Set(['Bash', 'Monitor']);
+// Tools whose `tool_input.command` is a shell command the host runs: Bash, PowerShell, and Monitor (a watch that runs its command the same way). All get the same command rules.
+const COMMAND_TOOLS = new Set(['Bash', 'Monitor', 'PowerShell']);
+// PowerShell writes: the cmdlets, their short aliases and the redirections name their target as a word, and the backslash is the path separator there.
+// The command is read with `\` as `/`, split into words, and a word that names a protected path (the supervision configuration, an extra protected
+// directory, a .git component) is a denial. A word that starts with `-` is a parameter, not a path.
+const POWERSHELL_WRITE = /(?<![\w-])(?:set-content|add-content|out-file|clear-content|set-item|new-item|remove-item|copy-item|move-item|rename-item|tee-object|export-csv|export-clixml|sc|ac|ni|ri|rm|rd|rmdir|del|erase|cpi|cp|copy|mi|mv|move|ren|rni|tee|clc|si|expand-archive|start-bitstransfer)(?![\w-])|-outfile(?![\w-])|-destinationpath(?![\w-])|\[(?:system\.)?io\.file\]::(?:write|append|copy|move|delete|create|replace|open(?!read|text))|>/i;
+function powershellWriteReason(command, config) {
+  if (!POWERSHELL_WRITE.test(command.replace(/[\d*]*>>?\s*\$null\b/gi, ' ').replace(/[\d*]*>&\d+/g, ' '))) return null; // a stream sent to $null, or merged into another stream, writes nothing
+  const text = command.replace(/\$\{HOME\}|\$env:(?:USERPROFILE|HOME)\b/gi, '$HOME').replace(/\\/g, '/');
+  // Every word between separators is a candidate, and so is each quoted text whole, spaces included: `pwsh -c "Set-Content .git/x"` names its path inside the quotes.
+  // A candidate is measured after path.posix.normalize, as PowerShell reads it (`..` is removed lexically), so a long component that a `..` cancels is no obstacle.
+  // A candidate with a component longer than 255 bytes (NAME_MAX), or longer than 4095 bytes (PATH_MAX), after normalization is no path: the lookup fails with ENAMETOOLONG.
+  // Such a candidate is dropped here, for words and quoted texts alike; the other words of the same text are still checked.
+  const longComponent = (s) => {
+    const p = require('node:path').posix.normalize(s);
+    return Buffer.byteLength(p) > 4095 || p.split('/').some((c) => Buffer.byteLength(c) > 255);
+  };
+  const quoted = (text.match(/"[^"]*"|'[^']*'|`[^`]*`/g) ?? []).map((q) => q.slice(1, -1));
+  for (const token of [...text.split(/[\s'"`;,()|&{}=<>]+/), ...quoted].filter((t) => !longComponent(t))) {
+    if (token.startsWith('-') && !token.includes(':')) continue; // a bare parameter names no path
+    const word = token.startsWith('-') ? token.slice(token.indexOf(':') + 1) : token; // `-Name:value` names its value after the colon
+    if (!word) continue;
+    if (writesSupervision(word) || inExtraPaths(word, config)) return `write to the supervision configuration (PowerShell ${word})`;
+    if (writesGit(word)) return `write to a .git component of the repository (PowerShell ${word}); a hook written by the worker would run at the lead's next commit`;
+  }
+  return null;
+}
 const FORBIDDEN_COMPONENTS = new Set(['.git', '.claude', '.omc']);
 const underDirectory = (path, dir) => { const s = String(path).replace(/\/+$/, ''); const d = String(dir).replace(/\/+$/, ''); return s === d || s.startsWith(`${d}/`); };
 // The path restriction applies only to executors: the base comes from OMC_PROVIDER_FILE_ROOT (explicit) or OMC_TEAM_WORKTREE_PATH (omc team);
@@ -2300,10 +2333,12 @@ function fileReason(input, config = guardConfig(), env = process.env) {
   const base = root || (config.scope === 'credentials' ? process.cwd() : null); // an account session resolves a relative path against the directory of the hook
   const absolute = isAbsolute(raw) ? raw : base ? `${base}/${raw}` : null; // not join: it would collapse `..` before a link in the path is followed
   if (!absolute) return null;
-  const lexical = resolve(absolute);
-  const path = canonicalPath(absolute);
+  const lexical = posix(resolve(absolute));
+  const path = posix(canonicalPath(absolute));
   // both forms: a credential file that is itself a link is matched by its own name (lexical) and by its target (real)
-  if (config.fileCredentials.some((re) => re.test(lexical) || re.test(path))) return 'reading credential files (the login of the host, copies of the session settings, provider key and profile files, process environments)';
+  // the user patterns also see the native spelling of the path (backslashes on Windows), the one a pattern written for Windows names
+  const native = [resolve(absolute), canonicalPath(absolute)];
+  if (config.fileCredentials.some((re) => [lexical, path, ...native].some((form) => re.test(form)))) return 'reading credential files (the login of the host, copies of the session settings, provider key and profile files, process environments)';
   if (config.scope === 'credentials') { // an account session: the path rules are the executor's, but a parent of a credential file is refused
     if (config.protectedPaths.some((entry) => reaches(path, entry))) return 'a directory that holds credential files (the login of the host, the provider key and profile files, the gateway token, the accounts directory); read the file by its own name';
     return null;
@@ -2313,15 +2348,34 @@ function fileReason(input, config = guardConfig(), env = process.env) {
   // and move the boundary to wherever the link points. It is the canonical root pinned by the trusted setup (OMC_PROVIDER_FILE_ROOT_REAL), else the root as written: a task
   // directory that is a link, or lies under one, is then refused unless it is pinned, as before the canonical form of a path was compared.
   const pinned = typeof env.OMC_PROVIDER_FILE_ROOT_REAL === 'string' && env.OMC_PROVIDER_FILE_ROOT_REAL ? env.OMC_PROVIDER_FILE_ROOT_REAL : null;
-  const boundary = pinned ? resolve(pinned) : resolve(root);
+  const boundary = pinned ? posix(resolve(pinned)) : posix(resolve(root));
   if (!underDirectory(path, boundary)) return `path outside the task directory (${root})`;
   const hasForbidden = (candidate, base) => {
     if (!underDirectory(candidate, base)) return false;
     const relative = candidate.slice(base.replace(/\/+$/, '').length).replace(/^\/+/, '');
     return relative.split('/').some((x) => FORBIDDEN_COMPONENTS.has(x));
   };
-  const lexicalBoundary = resolve(root);
+  const lexicalBoundary = posix(resolve(root));
   if (hasForbidden(path, boundary) || hasForbidden(lexical, lexicalBoundary) || hasForbidden(lexical, boundary)) return 'path in a .git, .claude or .omc directory (shared repository state and session configuration; the task directory only)';
+  return null;
+}
+
+// mcp__ tools: the host does not judge their arguments, so the credential files and the protected paths (the supervision configuration, a .git component)
+// are refused in every string of the arguments that holds a path separator. The command text rules are not applied to them.
+function mcpArgumentReason(value, config, depth = 0) {
+  if (typeof value === 'string') {
+    if (config.fileCredentials.some((re) => re.test(value))) return 'reading credential files (an argument of an MCP tool)';
+    if (config.scope === 'worker' && /[\\/]/.test(value) && (writesSupervision(value) || writesGit(value) || inExtraPaths(value, config))) {
+      return 'a protected path (the supervision configuration or a .git component) named by an argument of an MCP tool';
+    }
+    return null;
+  }
+  if (value && typeof value === 'object' && depth < 8) {
+    for (const item of Object.values(value)) {
+      const found = mcpArgumentReason(item, config, depth + 1);
+      if (found) return found;
+    }
+  }
   return null;
 }
 
@@ -2337,6 +2391,9 @@ function guardResponse(data, env = process.env) {
     if (COMMAND_TOOLS.has(tool)) {
       const command = String(input?.tool_input?.command ?? '');
       w = reason(command, config) || (config.scope === 'worker' ? bashWritesSupervision(command, config) : null);
+      if (!w && tool === 'PowerShell' && config.scope === 'worker') w = powershellWriteReason(command, config);
+    } else if (typeof tool === 'string' && tool.startsWith('mcp__')) {
+      w = mcpArgumentReason(input?.tool_input, config);
     } else if (FILE_TOOLS.has(tool)) {
       const path = String(input?.tool_input?.file_path ?? input?.tool_input?.notebook_path ?? '');
       const writeTool = tool !== 'Read' && tool !== 'Grep' && tool !== 'Glob'; // Edit, Write, MultiEdit, NotebookEdit: the supervision rule

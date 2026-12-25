@@ -204,35 +204,19 @@ describe('omc-channel server', () => {
     expect(params.content).toContain('--- END UNTRUSTED CLI RESPONSE ~~~');
   });
 
-  it('sends an event over the channel byte limit as numbered parts on character boundaries', async () => {
+  it('truncates an event of a source to the channel byte limit on a character boundary', async () => {
     const { server, received } = await connect();
     // One ASCII byte first, so the limit falls inside a two-byte character: a cut at the byte limit alone would split it.
     const content = `a${'\u00e9'.repeat(CHANNEL_CONTENT_MAX_BYTES)}`;
 
-    await sendChannelEvent(server, { source: 'inbox', content, meta: { kind: 'note' } });
-    await waitFor(() => received.length === 3);
-
-    for (const notification of received) {
-      expect(Buffer.byteLength((notification.params as { content: string }).content)).toBeLessThanOrEqual(
-        CHANNEL_CONTENT_MAX_BYTES,
-      );
-    }
-    expect(received.map((notification) => (notification.params as { meta: unknown }).meta)).toEqual([
-      { kind: 'note', part: 1, parts: 3 },
-      { kind: 'note', part: 2, parts: 3 },
-      { kind: 'note', part: 3, parts: 3 },
-    ]);
-    expect(received.map(payloadOf).join('')).toBe(content);
-  });
-
-  it('sends a short event as one notification with its meta unchanged', async () => {
-    const { server, received } = await connect();
-
-    await sendChannelEvent(server, { source: 'inbox', content: 'short', meta: { kind: 'note' } });
+    await sendChannelEvent(server, { source: 'inbox', content, meta: {} });
     await waitFor(() => received.length === 1);
 
-    expect((received[0].params as { meta: unknown }).meta).toEqual({ kind: 'note' });
-    expect(payloadOf(received[0])).toBe('short');
+    // The content is framed, and the frame's overhead comes out of the limit. The payload is the longest run of whole characters that fits.
+    const payloadBytes = CHANNEL_CONTENT_MAX_BYTES - Buffer.byteLength(framed(''));
+    expect((received[0].params as { content: string }).content).toBe(
+      framed(`a${'\u00e9'.repeat(Math.floor((payloadBytes - 1) / 2))}`),
+    );
   });
 
   it('splits content over the channel byte limit into complete notifications on character boundaries', async () => {

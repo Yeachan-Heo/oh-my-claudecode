@@ -101,27 +101,6 @@ export function releaseLease(path: string, owner: LeaseOwner): void {
   if (readLease(path)?.pid === owner.pid) rmSync(path, { force: true });
 }
 
-/** True when `owner` holds the lease at `path`, whatever its refresh time. */
-export function holdsLease(path: string, owner: LeaseOwner): boolean {
-  return readLease(path)?.pid === owner.pid;
-}
-
-/**
- * Refreshes the lease every LEASE_REFRESH_MS (unref) until the returned function is called, so an operation longer than
- * LEASE_TTL_MS keeps the lease. A failed refresh is retried by the next tick.
- */
-export function startLeaseKeepAlive(path: string, owner: LeaseOwner): () => void {
-  const timer = setInterval(() => {
-    try {
-      refreshLease(path, owner);
-    } catch {
-      // the next tick retries
-    }
-  }, LEASE_REFRESH_MS);
-  timer.unref();
-  return () => clearInterval(timer);
-}
-
 /**
  * Removes a lease that was stale when it was read. The lease is renamed away first, so a fresh lease that another
  * session wrote after that read is put back instead of being removed.

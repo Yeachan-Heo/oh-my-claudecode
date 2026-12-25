@@ -9,14 +9,15 @@
 const { spawnSync } = require('node:child_process');
 const { accessSync, chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } = require('node:fs');
 const { homedir, userInfo } = require('node:os');
-const { basename, dirname, isAbsolute, join, resolve, win32: win32Path } = require('node:path');
+const { basename, delimiter, dirname, isAbsolute, join, resolve, win32: win32Path } = require('node:path');
 const { ProfileError, accountsOf, stateDirOf, WORKER_TOOLS, expandHome } = require('./profile.cjs');
 const { executorEnv, providerEnv } = require('./env.cjs');
 const { canonicalPath, canonicalPattern, escapeGlob, parentOf, pathWithin, physicalPath } = require('./pathform.cjs');
 
 const DEFAULT_HELPER = join(__dirname, '..', 'provider-key-helper.cjs');
-// Monitor runs its `command` the way Bash does, so the guard judges it by the same command rules (provider-bash-guard.cjs COMMAND_TOOLS).
-const GUARD_MATCHER = 'Bash|Monitor|Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob';
+// Monitor and PowerShell run their `command` the way Bash does, so the guard judges them by the same command rules (provider-bash-guard.cjs COMMAND_TOOLS).
+// mcp__ tools are matched as well; the guard checks their text arguments for credential files and protected paths (mcpArgumentReason in provider-bash-guard.cjs).
+const GUARD_MATCHER = 'Bash|Monitor|PowerShell|Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob|mcp__.*';
 const EXECUTOR_TOOLS = WORKER_TOOLS.join(',');
 const SHIM_NAME_RE = /^[A-Za-z0-9._-]+$/;
 
@@ -163,7 +164,7 @@ function addProvider(settings, opts) {
     ...providerEnv(profile, baseUrl),
     OMC_PROVIDER: profile.name,
     OMC_PROVIDER_SETTINGS_FILE: file,
-    PATH: `${shims}:${env.PATH || '/usr/local/bin:/usr/bin:/bin'}`, // without a PATH in the environment: the standard POSIX search path
+    PATH: [shims, env.PATH || '/usr/local/bin:/usr/bin:/bin'].join(delimiter), // without a PATH in the environment: the standard POSIX search path
     ...(key ? { ANTHROPIC_AUTH_TOKEN: key } : {}),
     OMC_PROVIDER_GUARD: guardEnv(profile),
     OMC_PROVIDER_STATE_DIR: stateDirOf(profile, env),
@@ -309,9 +310,15 @@ function resolveClaudeBinary(profile, env = process.env, selfPath = null) {
   const isShim = (file) => { try { return readFileSync(file, 'utf8').slice(0, 200).includes('Generated provider shim'); } catch { return false; } };
   const explicit = set(env.OMC_PROVIDER_CLAUDE_BIN) ?? set(profile.claudeBinary);
   if (explicit) return existsSync(explicit) && usable(explicit) ? explicit : null;
-  for (const dir of String(env.PATH || '').split(':').filter(Boolean)) {
-    const candidate = join(dir, 'claude');
-    if (existsSync(candidate) && usable(candidate) && !isShim(candidate)) return candidate;
+  // Windows: PATH is ';'-separated (node's delimiter), and the program carries .exe or .cmd; the extensionless file npm writes beside a shim is a script.
+  const names = process.platform === 'win32' ? ['claude.exe', 'claude.cmd'] : ['claude'];
+  // Every directory is searched for the .exe before any .cmd: a .cmd in an earlier directory does not hide a .exe in a later one.
+  const dirs = String(env.PATH || '').split(delimiter).filter(Boolean);
+  for (const name of names) {
+    for (const dir of dirs) {
+      const candidate = join(dir, name);
+      if (existsSync(candidate) && usable(candidate) && !isShim(candidate)) return candidate;
+    }
   }
   return null;
 }
@@ -959,8 +966,35 @@ function guardEnv(profile, extra = [], dirs = [], { accountSession = false } = {
   });
 }
 
+// The program and arguments that spawn starts for a claude or omc command, without a shell (so nothing is quoted). On Windows a bare name is
+// looked up on the PATH of `env` (.exe first, then .cmd, as resolveClaudeBinary does). An npm .cmd shim names its package script in its text
+// ("%~dp0\..\pkg\bin\x.js"): node starts that script with the arguments. An .exe and every program off Windows start as they are. A .cmd shim that names an existing .exe other than node.exe starts that .exe with the arguments. A .cmd that
+// names neither a script nor such an .exe would need cmd.exe, so it is refused, and so is a shim that cannot be read; both errors name the file.
+const SHIM_SCRIPT = /"%(?:~dp0|dp0%)\\([^"]+)"/gi;
+const JAVASCRIPT_SCRIPT = /\.(?:c|m)?js$/i;
+const NATIVE_PROGRAM = /\.exe$/i;
+const NODE_EXE = /(^|[\\/])node\.exe$/i;
+function starterCommand(program, args, { platform = process.platform, env = process.env } = {}) {
+  if (platform !== 'win32') return { file: program, args };
+  let file = program;
+  if (!/[\\/]/.test(program)) {
+    const dirs = String(env.PATH || '').split(delimiter).filter(Boolean);
+    file = ['.exe', '.cmd'].flatMap((ext) => dirs.map((dir) => join(dir, program + ext))).find((candidate) => existsSync(candidate)) || program;
+  }
+  if (!/\.cmd$/i.test(file)) return { file, args };
+  let text;
+  try { text = readFileSync(file, 'utf8'); } catch (e) { throw new Error(`cannot read the command shim ${file}: ${e.code || e.message}`); }
+  for (const match of text.matchAll(SHIM_SCRIPT)) {
+    const target = resolve(dirname(file), ...match[1].split('\\'));
+    if (JAVASCRIPT_SCRIPT.test(target) && existsSync(target)) return { file: process.execPath, args: [target, ...args] };
+    if (NATIVE_PROGRAM.test(target) && !NODE_EXE.test(target) && existsSync(target)) return { file: target, args }; // the native bin of a package, not the node.exe that the shim itself names
+  }
+  throw new Error(`${file} names no JavaScript script or executable; it cannot start without cmd.exe`);
+}
+
 module.exports = {
   DEFAULT_HELPER,
+  starterCommand,
   COMMAND_NAMES,
   COPY_PATTERN,
   EXECUTOR_TOOLS,
@@ -981,7 +1015,6 @@ module.exports = {
   sweepCopies,
   sweepStateCopies,
   shimDir,
-  shimBody,
   installShims,
   resolveClaudeBinary,
   workerArgs,

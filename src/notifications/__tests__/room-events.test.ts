@@ -1,9 +1,11 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, rmSync, statSync } from "fs";
+import { existsSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from "fs";
+import { spawnSync } from "child_process";
 import { tmpdir } from "os";
 import { join } from "path";
 import { parseReplyRoutes } from "../inbound-router.js";
 import { appendRoomEvent, markRoomRoutes, parseRooms, readRoomEvents, roomFileName } from "../room-events.js";
+import { acquireFileLockSync, lockPathFor, releaseFileLockSync } from "../../lib/file-lock.js";
 
 const ROOM = "telegram:-100";
 
@@ -51,6 +53,32 @@ describe("room ring file", () => {
   it("names the file after the platform and the chat id", () => {
     expect(roomFileName("telegram:-100")).toBe("telegram--100.jsonl");
   });
+
+  it("refuses to append while another holder has the room's file lock, and leaves the room as it was", () => {
+    const lock = acquireFileLockSync(lockPathFor(join(dir, roomFileName(ROOM))));
+    expect(lock).not.toBeNull();
+    try {
+      expect(() => appendRoomEvent(dir, ROOM, 50, event(1))).toThrow("Failed to acquire file lock");
+      expect(readRoomEvents(dir, ROOM, 0).events).toEqual([]);
+    } finally {
+      if (lock !== null) releaseFileLockSync(lock);
+    }
+  }, 15_000);
+
+  it("takes over a lock left by a dead process, and keeps every message", () => {
+    const dead = spawnSync(process.execPath, ["-e", "0"]);
+    expect(dead.pid).toBeGreaterThan(0);
+    appendRoomEvent(dir, ROOM, 50, event(1));
+
+    const lockPath = lockPathFor(join(dir, roomFileName(ROOM)));
+    writeFileSync(lockPath, JSON.stringify({ pid: dead.pid, timestamp: Date.now() - 5_000 }), { mode: 0o600 });
+    const old = new Date(Date.now() - 5_000);
+    utimesSync(lockPath, old, old);
+
+    appendRoomEvent(dir, ROOM, 50, event(2));
+    expect(readRoomEvents(dir, ROOM, 0).events.map((e) => e.text)).toEqual(["m1", "m2"]);
+    expect(existsSync(lockPath)).toBe(false);
+  }, 15_000);
 
   it.skipIf(process.platform === "win32")("writes the file with mode 0600", () => {
     appendRoomEvent(dir, ROOM, 50, event(1));
@@ -121,7 +149,7 @@ describe("notifications.reply.rooms", () => {
 
   it("rejects a Slack room that is not the configured channel", () => {
     const slackRoutes = parseReplyRoutes([
-      { platform: "slack-bot", chat: "C1234567890", target: { pane: "%9" }, allowFrom: ["7"], activation: "mention", mentionPatterns: ["bot"] },
+      { platform: "slack-bot", chat: "C1234567890", target: { pane: "%9" }, allowFrom: ["7"], activation: "mention", mentionPatterns: ["@omc"] },
     ]);
     expect(() => parseRooms(["slack-bot:C1234567890"], slackRoutes, { slackChannelId: "C0000000000" })).toThrow("not the Slack channel");
   });

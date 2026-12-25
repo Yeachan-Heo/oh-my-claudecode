@@ -30,7 +30,6 @@ import {
   updateJob,
 } from '../../../../scripts/lib/media-jobs.mjs';
 import { resolveOmcStateRoot } from '../../../../scripts/lib/state-root.mjs';
-import { setOffRecord } from '../../../../scripts/lib/off-record-gate.mjs';
 import {
   ADAPTERS,
   isAllowedMediaUrl,
@@ -90,15 +89,6 @@ afterEach(async () => {
   servers = [];
   rmSync(root, { recursive: true, force: true });
 });
-
-/** A loopback base URL with no server behind it, so a connection to it is refused. */
-async function refusedBase(): Promise<string> {
-  const server = createServer();
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const { port } = server.address() as AddressInfo;
-  await new Promise<void>((resolve) => server.close(() => resolve()));
-  return `http://127.0.0.1:${port}`;
-}
 
 /** A local HTTP server for one test. It answers `handler`; the base URL is returned. */
 async function localServer(handler: RequestListener): Promise<string> {
@@ -389,60 +379,6 @@ describe('media providers: settings, chain and adapters (08.2)', () => {
     });
   });
 
-  it.each(['status_url', 'response_url', 'cancel_url'])(
-    'fal: a start reply whose %s is on another origin is refused, and the key is not sent there',
-    async (field) => {
-      let foreignHits = 0;
-      const foreign = await localServer((_req, res) => {
-        foreignHits += 1;
-        res.end('{}');
-      });
-      const ref = { base: '' };
-      ref.base = await localServer((req, res) => {
-        res.setHeader('content-type', 'application/json');
-        if (req.method === 'POST' && req.url === '/fal-ai/t') {
-          res.end(
-            JSON.stringify({
-              status_url: field === 'status_url' ? `${foreign}/s` : `${ref.base}/s`,
-              response_url: field === 'response_url' ? `${foreign}/r` : `${ref.base}/r`,
-              cancel_url: field === 'cancel_url' ? `${foreign}/c` : `${ref.base}/c`,
-            }),
-          );
-        } else {
-          res.writeHead(404).end();
-        }
-      });
-      const config = readMediaConfig(configDirWith({ media: { falBaseUrl: ref.base, models: { video: { fal: 'fal-ai/t' } } } }));
-
-      const started = ADAPTERS.fal.start({ kind: 'video', prompt: 'x', config, env: { FAL_KEY: 'SECRETKEY123' } });
-      await expect(started).rejects.toThrow('the key is not sent');
-      await expect(started).rejects.not.toThrow(/SECRETKEY123/);
-      expect(foreignHits).toBe(0);
-    },
-  );
-
-  it('fal: a poll, a download or a cancel never sends the key to a URL on another origin', async () => {
-    let foreignHits = 0;
-    const foreign = await localServer((_req, res) => {
-      foreignHits += 1;
-      res.setHeader('content-type', 'application/json');
-      res.end(JSON.stringify({ status: 'COMPLETED', video: { url: 'https://v3.fal.media/x.mp4' } }));
-    });
-    const config = readMediaConfig(configDirWith({ media: { models: { video: { fal: 'fal-ai/t' } } } }));
-    const env = { FAL_KEY: 'SECRETKEY123' };
-    const handle = {
-      base: config.falBaseUrl,
-      statusUrl: `${foreign}/s`,
-      responseUrl: `${foreign}/r`,
-      cancelUrl: `${foreign}/c`,
-    };
-
-    await expect(ADAPTERS.fal.poll(handle, { env })).rejects.toThrow('the key is not sent');
-    await expect(ADAPTERS.fal.download(handle, { config, env, kind: 'video' })).rejects.toThrow('the key is not sent');
-    await expect(ADAPTERS.fal.cancel!(handle, { env })).rejects.toThrow('the key is not sent');
-    expect(foreignHits).toBe(0);
-  });
-
   it('command: the request arrives on stdin as JSON, the output path on stdout, and a non-zero exit fails', async () => {
     const script = join(root, 'provider.mjs');
     writeFileSync(
@@ -508,14 +444,13 @@ describe('media providers: settings, chain and adapters (08.2)', () => {
       res.writeHead(200, { 'content-type': 'video/mp4' });
       res.end('abc');
     });
-    const falRef = { base: '' };
-    falRef.base = await localServer((_req, res) => {
+    const falBase = await localServer((_req, res) => {
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ status_url: `${falRef.base}/status`, response_url: `${falRef.base}/response` }));
+      res.end(JSON.stringify({ status_url: `${base}/status`, response_url: `${base}/response` }));
     });
     const spy = vi.spyOn(globalThis, 'fetch');
     try {
-      const config = readMediaConfig(configDirWith({ media: { falBaseUrl: falRef.base, models: { video: { fal: 'm' } } } }));
+      const config = readMediaConfig(configDirWith({ media: { falBaseUrl: falBase, models: { video: { fal: 'm' } } } }));
       await ADAPTERS.fal.start({ kind: 'video', prompt: 'x', config, env: { FAL_KEY: 'k' } });
       expect(spy.mock.calls[0]?.[1]?.signal).toBeInstanceOf(AbortSignal);
       await saveDownload({ url: `${base}/clip.mp4`, trustedBase: base }, join(root, 'clip'), 1024);
@@ -694,21 +629,9 @@ describe('media providers: settings, chain and adapters (08.2)', () => {
   });
 });
 
-/** A start request that breaks after the provider took it: the connection is cut, a 200 is not JSON, or a 200 has no job id. */
-type BrokenStart = 'torn' | 'not-json' | 'no-id';
-
-function brokenStart(res: ServerResponse, kind: BrokenStart): void {
-  if (kind === 'torn') res.destroy();
-  else res.end(kind === 'not-json' ? 'not json' : '{}');
-}
-
-/**
- * A fal queue on a local server: POST <model> returns the status and response URLs; the status steps through `statuses`.
- * A `startStatus` reply carries a Location that answers 404, so a redirect that is followed is visible.
- */
+/** A fal queue on a local server: POST <model> returns the status and response URLs; the status steps through `statuses`. */
 async function falQueueServer(options: {
   startStatus?: number;
-  startReply?: BrokenStart;
   statuses?: string[];
   fileBytes?: Buffer;
   statusFailures?: number;
@@ -723,11 +646,7 @@ async function falQueueServer(options: {
     res.setHeader('content-type', 'application/json');
     if (req.method === 'POST' && req.url === '/fal-ai/t') {
       if (options.startStatus) {
-        res.writeHead(options.startStatus, { location: `${ref.base}/missing` }).end('{}');
-        return;
-      }
-      if (options.startReply) {
-        brokenStart(res, options.startReply);
+        res.writeHead(options.startStatus).end('{}');
         return;
       }
       res.end(JSON.stringify({ status_url: `${ref.base}/s`, response_url: `${ref.base}/r` }));
@@ -795,7 +714,7 @@ describe('media worker: runs one job (08.3)', { timeout: 20_000 }, () => {
     expect(done?.attempts).toMatchObject([{ provider: 'fal', status: 'succeeded' }]);
   });
 
-  it('a 500 on the start ends the job: the second provider is not started, since the first may have created the job', async () => {
+  it('a first provider that fails to start hands over to the second, and the job records both attempts', async () => {
     const base = await falQueueServer({ startStatus: 500 });
     const command = writeCommandProvider();
     const configDir = configDirWith({
@@ -806,78 +725,11 @@ describe('media worker: runs one job (08.3)', { timeout: 20_000 }, () => {
     await runWorker(job.id, configDir);
 
     const done = readJob(omcRoot, job.id);
-    expect(done).toMatchObject({ status: 'failed', error: 'provider_error' });
-    expect(done?.attempts).toMatchObject([{ provider: 'fal', status: 'failed', error: 'provider_error' }]);
-    expect(done?.attempts).toHaveLength(1);
-  });
-
-  it('a 400 on the start and a refused connection both hand over to the second provider', async () => {
-    const command = writeCommandProvider();
-    const rejected = await falQueueServer({ startStatus: 400 });
-    const rejectedJob = createJob(omcRoot, { kind: 'video', prompt: 'b', candidates: ['fal', 'command'] });
-    await runWorker(
-      rejectedJob.id,
-      configDirWith({ media: { falBaseUrl: rejected, models: { video: { fal: 'fal-ai/t', command } } } }),
-    );
-    expect(readJob(omcRoot, rejectedJob.id)).toMatchObject({ status: 'succeeded', provider: 'command' });
-    expect(readJob(omcRoot, rejectedJob.id)?.attempts).toHaveLength(2);
-
-    const unreachable = await refusedBase();
-    const refusedJob = createJob(omcRoot, { kind: 'video', prompt: 'c', candidates: ['fal', 'command'] });
-    await runWorker(
-      refusedJob.id,
-      configDirWith({ media: { falBaseUrl: unreachable, models: { video: { fal: 'fal-ai/t', command } } } }),
-    );
-    expect(readJob(omcRoot, refusedJob.id)).toMatchObject({ status: 'succeeded', provider: 'command' });
-    expect(readJob(omcRoot, refusedJob.id)?.attempts).toMatchObject([
+    expect(done).toMatchObject({ status: 'succeeded', provider: 'command' });
+    expect(done?.attempts).toMatchObject([
       { provider: 'fal', status: 'failed', error: 'provider_error' },
       { provider: 'command', status: 'succeeded' },
     ]);
-  });
-
-  it('a command that cannot start does not end the job: the next provider runs', async () => {
-    const base = await falQueueServer({});
-    const configDir = configDirWith({
-      media: { falBaseUrl: base, models: { video: { fal: 'fal-ai/t', command: [join(root, 'no-such-program')] } } },
-    });
-    const job = createJob(omcRoot, { kind: 'video', prompt: 'x', candidates: ['command', 'fal'] });
-
-    await runWorker(job.id, configDir);
-
-    expect(readJob(omcRoot, job.id)).toMatchObject({ status: 'succeeded', provider: 'fal' });
-    expect(readJob(omcRoot, job.id)?.attempts).toMatchObject([
-      { provider: 'command', status: 'failed', error: 'provider_error' },
-      { provider: 'fal', status: 'succeeded' },
-    ]);
-  });
-
-  it.each(['torn', 'not-json', 'no-id'] as const)(
-    'a fal start that breaks after it was sent (%s) ends the job: the command provider is not started',
-    async (startReply) => {
-      const base = await falQueueServer({ startReply });
-      const configDir = configDirWith({
-        media: { falBaseUrl: base, models: { video: { fal: 'fal-ai/t', command: writeCommandProvider() } } },
-      });
-      const job = createJob(omcRoot, { kind: 'video', prompt: 'x', candidates: ['fal', 'command'] });
-
-      await runWorker(job.id, configDir);
-
-      expect(readJob(omcRoot, job.id)).toMatchObject({ status: 'failed', error: 'provider_error' });
-      expect(readJob(omcRoot, job.id)?.attempts).toMatchObject([{ provider: 'fal', status: 'failed', error: 'provider_error' }]);
-    },
-  );
-
-  it('a fal start answered with 303 ends the job: the redirect is not followed and the command provider is not started', async () => {
-    const base = await falQueueServer({ startStatus: 303 });
-    const configDir = configDirWith({
-      media: { falBaseUrl: base, models: { video: { fal: 'fal-ai/t', command: writeCommandProvider() } } },
-    });
-    const job = createJob(omcRoot, { kind: 'video', prompt: 'x', candidates: ['fal', 'command'] });
-
-    await runWorker(job.id, configDir);
-
-    expect(readJob(omcRoot, job.id)).toMatchObject({ status: 'failed', error: 'provider_error' });
-    expect(readJob(omcRoot, job.id)?.attempts).toMatchObject([{ provider: 'fal', status: 'failed', error: 'provider_error' }]);
   });
 
   it('an output of 17 MiB with the 16 MiB limit fails with too_large and leaves no file', async () => {
@@ -947,15 +799,13 @@ describe('media worker: runs one job (08.3)', { timeout: 20_000 }, () => {
 });
 
 /**
- * A gateway on a local server. POST videos/generations answers { id: 'v1' } (or `startStatus`, with a Location that answers
- * 404, or the broken reply of `startReply`), GET videos/v1 answers
+ * A gateway on a local server. POST videos/generations answers { id: 'v1' } (or `startStatus`), GET videos/v1 answers
  * `pollStatus` with the URL of the file, and DELETE videos/v1 answers 204. It records each request as "METHOD path" and
  * the body of each start request.
  */
 async function gatewayServer(
   options: {
     startStatus?: number;
-    startReply?: BrokenStart;
     pollStatus?: string;
     pollErrors?: number;
     pollDrops?: number;
@@ -982,11 +832,7 @@ async function gatewayServer(
       if (req.method === 'POST' && req.url === '/videos/generations') {
         bodies.push(JSON.parse(raw));
         if (options.startStatus) {
-          res.writeHead(options.startStatus, { location: `${ref.base}/videos/missing` }).end('{}');
-          return;
-        }
-        if (options.startReply) {
-          brokenStart(res, options.startReply);
+          res.writeHead(options.startStatus).end('{}');
           return;
         }
         res.setHeader('content-type', 'application/json');
@@ -1066,7 +912,7 @@ describe('media gateway: start, poll, download, retries and cancel', { timeout: 
     expect(gateway.bodies).toEqual([{ model: 'm', prompt: 'x', idempotency_key: job.id }]);
   });
 
-  it('a 503 on the start ends the job after one request, and the backup provider is not started', async () => {
+  it('a 503 on the start hands over to the backup provider after one request', async () => {
     const gateway = await gatewayServer({ startStatus: 503 });
     const configDir = configDirWith({
       media: { gatewayBaseUrl: gateway.base, models: { video: { gateway: 'm', command: writeCommandProvider() } } },
@@ -1076,32 +922,23 @@ describe('media gateway: start, poll, download, retries and cancel', { timeout: 
     await runWorker(job.id, configDir);
 
     expect(gateway.requests.filter((request) => request.startsWith('POST'))).toHaveLength(1);
-    expect(readJob(omcRoot, job.id)).toMatchObject({ status: 'failed', error: 'provider_error' });
-    expect(readJob(omcRoot, job.id)?.attempts).toMatchObject([{ provider: 'gateway', status: 'failed', error: 'provider_error' }]);
-    expect(readJob(omcRoot, job.id)?.attempts).toHaveLength(1);
+    expect(readJob(omcRoot, job.id)).toMatchObject({ status: 'succeeded', provider: 'command' });
+    expect(readJob(omcRoot, job.id)?.attempts).toMatchObject([
+      { provider: 'gateway', status: 'failed', error: 'provider_error' },
+      { provider: 'command', status: 'succeeded' },
+    ]);
   });
 
-  it('a 429 start is repeated up to the retries, a 503 start too but then ends the job, and a 400 start hands over', async () => {
+  it('retries repeat a 503 start up to the configured count, and a 400 start is never repeated', async () => {
     const command = writeCommandProvider();
-    const limited = await gatewayServer({ startStatus: 429 });
+    const unavailable = await gatewayServer({ startStatus: 503 });
     const retried = createJob(omcRoot, { kind: 'video', prompt: 'r', candidates: ['gateway', 'command'] });
     await runWorker(
       retried.id,
-      configDirWith({ media: { gatewayBaseUrl: limited.base, models: { video: { gateway: 'm', retries: 2, command } } } }),
-    );
-    expect(limited.requests.filter((request) => request.startsWith('POST'))).toHaveLength(3);
-    expect(readJob(omcRoot, retried.id)).toMatchObject({ status: 'succeeded', provider: 'command' });
-    expect(readJob(omcRoot, retried.id)?.attempts).toHaveLength(4);
-
-    const unavailable = await gatewayServer({ startStatus: 503 });
-    const stopped = createJob(omcRoot, { kind: 'video', prompt: 's', candidates: ['gateway', 'command'] });
-    await runWorker(
-      stopped.id,
       configDirWith({ media: { gatewayBaseUrl: unavailable.base, models: { video: { gateway: 'm', retries: 2, command } } } }),
     );
     expect(unavailable.requests.filter((request) => request.startsWith('POST'))).toHaveLength(3);
-    expect(readJob(omcRoot, stopped.id)).toMatchObject({ status: 'failed', error: 'provider_error' });
-    expect(readJob(omcRoot, stopped.id)?.attempts).toHaveLength(3);
+    expect(readJob(omcRoot, retried.id)?.attempts).toHaveLength(4);
 
     const refused = await gatewayServer({ startStatus: 400 });
     const rejected = createJob(omcRoot, { kind: 'video', prompt: 'b', candidates: ['gateway', 'command'] });
@@ -1110,39 +947,7 @@ describe('media gateway: start, poll, download, retries and cancel', { timeout: 
       configDirWith({ media: { gatewayBaseUrl: refused.base, models: { video: { gateway: 'm', retries: 2, command } } } }),
     );
     expect(refused.requests.filter((request) => request.startsWith('POST'))).toHaveLength(1);
-    expect(readJob(omcRoot, rejected.id)).toMatchObject({ status: 'succeeded', provider: 'command' });
     expect(readJob(omcRoot, rejected.id)?.attempts).toHaveLength(2);
-  });
-
-  it.each(['torn', 'not-json', 'no-id'] as const)(
-    'a gateway start that breaks after it was sent (%s) ends the job: the command provider is not started',
-    async (startReply) => {
-      const gateway = await gatewayServer({ startReply });
-      const configDir = configDirWith({
-        media: { gatewayBaseUrl: gateway.base, models: { video: { gateway: 'm', command: writeCommandProvider() } } },
-      });
-      const job = createJob(omcRoot, { kind: 'video', prompt: 'x', candidates: ['gateway', 'command'] });
-
-      await runWorker(job.id, configDir);
-
-      expect(gateway.requests.filter((request) => request.startsWith('POST'))).toHaveLength(1);
-      expect(readJob(omcRoot, job.id)).toMatchObject({ status: 'failed', error: 'provider_error' });
-      expect(readJob(omcRoot, job.id)?.attempts).toMatchObject([{ provider: 'gateway', status: 'failed', error: 'provider_error' }]);
-    },
-  );
-
-  it('a gateway start answered with 303 ends the job: the redirect is not followed and the command provider is not started', async () => {
-    const gateway = await gatewayServer({ startStatus: 303 });
-    const configDir = configDirWith({
-      media: { gatewayBaseUrl: gateway.base, models: { video: { gateway: 'm', command: writeCommandProvider() } } },
-    });
-    const job = createJob(omcRoot, { kind: 'video', prompt: 'x', candidates: ['gateway', 'command'] });
-
-    await runWorker(job.id, configDir);
-
-    expect(gateway.requests).toEqual(['POST /videos/generations']);
-    expect(readJob(omcRoot, job.id)).toMatchObject({ status: 'failed', error: 'provider_error' });
-    expect(readJob(omcRoot, job.id)?.attempts).toMatchObject([{ provider: 'gateway', status: 'failed', error: 'provider_error' }]);
   });
 
   it('a transient poll error is polled again, and the request is not cancelled', async () => {
@@ -1846,48 +1651,5 @@ describe('media tools: actions (08.4)', { timeout: 20_000 }, () => {
     vi.mocked(isExternalLLMDisabled).mockReturnValue(false);
     const unknown = await videoGenerateTool.handler({ action: 'status', job_id: '00000000-0000-4000-8000-000000000000' });
     expect(unknown.isError).toBe(true);
-  });
-});
-
-describe('media tools: off-record sessions', () => {
-  const OFF = 'media-off-record-session';
-  const ON = 'media-on-record-session';
-
-  it.each([
-    ['video_generate', 'video'],
-    ['music_generate', 'music'],
-  ])('%s is refused in an off-record session and starts no job', async (name, kind) => {
-    const tool = kind === 'video' ? videoGenerateTool : musicGenerateTool;
-    const logDir = join(root, 'jev');
-    useConfig({ media: { models: { video: { fal: 'fal-ai/t' }, music: { fal: 'fal-ai/m' } } } });
-    // Outside git the jobs of every test share ~/.omc, so this test keeps its own state directory.
-    process.env.OMC_STATE_DIR = join(root, 'state');
-    setOffRecord({ sessionId: OFF, offRecord: true }, { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: logDir });
-    vi.stubEnv('OMC_OFF_RECORD', '1');
-    vi.stubEnv('OMC_JEV_LOG_DIR', logDir);
-    vi.stubEnv('CLAUDE_CODE_SESSION_ID', OFF);
-    try {
-      const result = await tool.handler({ action: 'generate', prompt: 'x' });
-      expect(result.isError).toBe(true);
-      expect(textOf(result)).toBe(`${name} is refused: this session is off-record.`);
-      expect(listJobs(getOmcRoot(projectRoot), 'video')).toEqual([]);
-      expect(listJobs(getOmcRoot(projectRoot), 'music')).toEqual([]);
-    } finally {
-      vi.unstubAllEnvs();
-    }
-  });
-
-  it('control: an unmarked session passes the off-record check and reaches the provider chain', async () => {
-    const logDir = join(root, 'jev');
-    useConfig({}, undefined);
-    vi.stubEnv('OMC_OFF_RECORD', '1');
-    vi.stubEnv('OMC_JEV_LOG_DIR', logDir);
-    vi.stubEnv('CLAUDE_CODE_SESSION_ID', ON);
-    try {
-      const result = await videoGenerateTool.handler({ action: 'generate', prompt: 'x' });
-      expect(textOf(result)).toMatch(/No provider for video/);
-    } finally {
-      vi.unstubAllEnvs();
-    }
   });
 });

@@ -217,33 +217,16 @@ export function anchoredOmcRootSync(directory) {
   if (workspaceRoot && isSafeWorkspaceRoot(workspaceRoot)) return join(workspaceRoot, '.omc');
   const gitRoot = probeGitRoot(directory)?.root;
   if (!gitRoot) return null;
-  return join(stateTopOf(gitRoot), '.omc');
-}
-
-// Mirror the canonical resolver: a Git submodule's state lives in the
-// superproject's .omc, not the submodule checkout. The inline fallback
-// otherwise returns <superproject>/sub/.omc where getOmcRoot returns
-// <superproject>/.omc, splitting the state tree.
-function stateTopOf(gitRoot) {
+  // Mirror the canonical resolver: a Git submodule's state lives in the
+  // superproject's .omc, not the submodule checkout. The inline fallback
+  // otherwise returns <superproject>/sub/.omc where getOmcRoot returns
+  // <superproject>/.omc, splitting the state tree.
+  let top = gitRoot;
   try {
     const superproject = execFileSync('git', ['rev-parse', '--show-superproject-working-tree'], { cwd: gitRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 5000, env: gitEnv() }).trim();
-    if (superproject) return superproject;
+    if (superproject) top = superproject;
   } catch {}
-  return gitRoot;
-}
-
-/**
- * The project root that holds the .omc of a directory: the workspace root, or the git top (the superproject for a submodule).
- * Null outside both, where the state root is the home .omc.
- *
- * @param {string} directory - Directory the hook runs in
- * @returns {string | null} Absolute path of the project root, or null
- */
-export function projectRootOf(directory) {
-  const workspaceRoot = findWorkspaceRoot(directory);
-  if (workspaceRoot && isSafeWorkspaceRoot(workspaceRoot)) return workspaceRoot;
-  const gitRoot = probeGitRoot(directory)?.root;
-  return gitRoot ? stateTopOf(gitRoot) : null;
+  return join(top, '.omc');
 }
 
 /**

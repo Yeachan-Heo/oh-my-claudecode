@@ -2280,12 +2280,21 @@ const CLI_HOME_VARIABLES = new Set<string>(
   Object.values(CLI_HOME_VARIABLE_BY_PROVIDER).filter((name): name is string => name !== undefined),
 );
 
-export function buildWorkerStartCommand(config: WorkerPaneConfig): string {
+export function buildWorkerStartCommand(
+  config: WorkerPaneConfig,
+  authorityDigest?: string,
+): string {
   const shell = getDefaultShell();
   const launchSpec = buildWorkerLaunchSpec(process.env.SHELL);
   const providerLaunchWords = getLaunchWords(config);
   const launchWords = config.launchAttempt
-    ? [process.execPath, config.launchAttempt.runtimeCliPath, "--worker-launch"]
+    ? [
+        process.execPath,
+        config.launchAttempt.runtimeCliPath,
+        "--worker-launch",
+        // A container worker can rewrite the descriptor file; this command line it cannot.
+        ...(authorityDigest ? [authorityDigest] : []),
+      ]
     : providerLaunchWords;
   const envVars = config.launchAttempt
     ? {
@@ -3851,7 +3860,7 @@ export async function spawnWorkerInPane(
       });
       startCmd = nativeAttemptTransport
         ? materializedTransport.wrapperRelativePath
-        : buildWorkerStartCommand(config);
+        : buildWorkerStartCommand(config, materializedTransport.authorityDigest);
     } else {
       startCmd = buildWorkerStartCommand(config);
     }
@@ -4883,6 +4892,10 @@ export async function waitForStartupPaneReady(
       // focuses "No, exit", so any key could also end the session. Send none.
       if (selector === "claude_bypass_permissions")
         return { ok: false, reason: "claude_bypass_permissions_consent_required" };
+      // "Yes, I trust this folder" enables the folder's settings and hooks.
+      // Accepting it is the user's decision, so send no key.
+      if (selector === "claude_directory")
+        return { ok: false, reason: "claude_directory_consent_required" };
       // Onboarding (theme, security notes) is the user's to finish. Send none.
       if (selector === "claude_onboarding")
         return { ok: false, reason: "claude_onboarding_required" };
@@ -4892,9 +4905,7 @@ export async function waitForStartupPaneReady(
         await sleep(pollIntervalMs);
         continue;
       }
-      const claudeDialog =
-        selector === "claude_directory" ||
-        selector === "claude_fullscreen_renderer";
+      const claudeDialog = selector === "claude_fullscreen_renderer";
       const providerSupportsSelector =
         selector === "codex_hooks"
           ? context.provider === "codex"
@@ -4906,9 +4917,8 @@ export async function waitForStartupPaneReady(
       if (handledSelectors.has(selector))
         return { ok: false, reason: "selector_persistent" };
       if (claudeDialog) {
-        // Both dialogs are answered with their second choice: "Yes, I trust
-        // this folder" and the renderer offer's "Not now". Each focuses its
-        // first choice. Claude Code 2.1.328 was measured to drop a Down sent
+        // The renderer offer is answered with its second choice, "Not now".
+        // It focuses its first choice. Claude Code 2.1.328 was measured to drop a Down sent
         // right after the trust dialog drew, so Down is resent while the first
         // choice stays focused, and Enter is sent only when the last capture
         // showed the second choice focused. An answered dialog above a live
@@ -5471,23 +5481,20 @@ export async function injectToLeaderPane(
     );
   }
 
-  // If the leader is running a blocking tool (e.g. omc_run_team_wait shows
-  // "esc to interrupt"), send C-c first so the message is not queued in the
-  // stdin buffer behind the blocked process.
+  // A leader running a task (e.g. omc_run_team_wait shows "esc to interrupt")
+  // is not interrupted to receive a message: no Ctrl+C is sent. sendToWorker
+  // types the message into a busy cmux or herdr pane. A busy tmux pane is skipped.
   try {
     if (await paneInCopyMode(leaderPaneId)) {
       return false;
     }
     const captured = await capturePaneAsync(leaderPaneId);
-    if (paneHasActiveTask(captured)) {
-      if (isCmuxSurfaceTarget(leaderPaneId)) {
-        await cmuxSendSurfaceKey(leaderPaneId, "C-c");
-      } else if (isHerdrPaneId(leaderPaneId)) {
-        await herdrSendKey(leaderPaneId, "ctrl+c");
-      } else {
-        return false;
-      }
-      await new Promise<void>((r) => setTimeout(r, 250));
+    if (
+      paneHasActiveTask(captured) &&
+      !isCmuxSurfaceTarget(leaderPaneId) &&
+      !isHerdrPaneId(leaderPaneId)
+    ) {
+      return false;
     }
   } catch {
     /* best-effort */

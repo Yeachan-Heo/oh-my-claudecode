@@ -204,8 +204,6 @@ function scanInto({ dir, key, cursors, transcriptPath, agent }) {
     && Number.isInteger(previous.offset)
     && previous.offset >= 0
     && previous.offset <= info.size;
-  // A transcript that has not grown since the last scan has nothing new: no read, no cursor write.
-  if (reusable && previous.offset === info.size) return { appended: 0, offset: previous.offset };
   let scanned;
   try {
     scanned = readFrom(transcriptPath, reusable ? previous.offset : 0, info.size, agent);
@@ -273,8 +271,6 @@ export function scanSessionUsage({ stateRoot, key, transcriptPath }) {
 
 /**
  * Rows of the ledger: the last row per message id in each session file.
- * A line that is not JSON is skipped and named on stderr: a row glued to the tail of an interrupted append must not
- * block every later read. A last line without its newline may still be being written, so it is skipped silently.
  * @param {string} stateRoot
  * @param {{ key?: string }} [options] restrict to one session key
  */
@@ -287,16 +283,12 @@ export function readUsageRows(stateRoot, { key } = {}) {
     const session = name.slice(0, -'.jsonl'.length);
     if (key !== undefined && session !== key) continue;
     const perMessage = new Map();
-    const text = readFileSync(join(dir, name), 'utf8');
-    const lines = text.split('\n');
-    for (const [index, line] of lines.entries()) {
+    for (const line of readFileSync(join(dir, name), 'utf8').split('\n')) {
       if (!line.trim()) continue;
       let row;
       try {
         row = JSON.parse(line);
       } catch {
-        const unterminatedTail = index === lines.length - 1 && !text.endsWith('\n');
-        if (!unterminatedTail) process.stderr.write(`[SPEND] usage ledger line ${index + 1} of ${name} is not JSON: skipped\n`);
         continue;
       }
       if (row && typeof row === 'object' && typeof row.id === 'string') perMessage.set(row.id, { ...row, session });

@@ -9,11 +9,12 @@
  * - the nearest README.md / AGENTS.md files between the accessed file and the working directory root
  *   (post-tool-directory-context-injector.mjs, loaded as a module);
  * - the note of the opt-in formatter after an edit (post-tool-formatter.mjs, loaded as a module, OMC_FORMATTER=1).
- * With OMC_CONFLICT_HINT=1, a Read of a file with git conflict markers also gets a conflict hint, placed before the rules.
+ * With OMC_CONFLICT_HINT=1, a Read of a file with git conflict markers also gets a conflict hint, placed first.
  *
  * Uses content-hash + realpath dedup (via rules-injector storage) so the same
  * rule is never injected more than once per session regardless of how many
- * files are accessed.
+ * files are accessed. A subagent keeps its own record, so the rules it receives
+ * do not hide them from the main session, and the other way round.
  *
  * Worktree safety (bug 3): project root is derived from the ACCESSED FILE's
  * path via findProjectRoot, not from data.cwd. A .git FILE at the worktree
@@ -123,7 +124,9 @@ function forgetRulesNotInHistory(hook, filePath, sessionId, transcriptPath, agen
   if (!ruleStore || typeof hook.getRulesForFile !== 'function') return;
   const rules = hook.getRulesForFile(filePath);
   if (rules.length === 0) return;
-  const stored = ruleStore.load(sessionId);
+  // The store is keyed per subagent, the transcript path is built from the session id and the agent id.
+  const storeKey = agentId ? `${sessionId}.${agentId}` : sessionId;
+  const stored = ruleStore.load(storeKey);
   const history = historyPathOf(transcriptPath, sessionId, agentId);
   // No history to read (a subagent without its own transcript): nothing shows the delivery, so the stored rules stay as they are.
   if (!history) return;
@@ -147,7 +150,7 @@ function forgetRulesNotInHistory(hook, filePath, sessionId, transcriptPath, agen
     stored.realPaths.delete(rule.realPath);
     changed = true;
   }
-  if (changed) ruleStore.save(sessionId, stored);
+  if (changed) ruleStore.save(storeKey, stored);
 }
 
 async function rulesContextFor({ toolName, filePath, sessionId, cwd, transcriptPath, agentId }, maxChars) {
@@ -201,7 +204,7 @@ async function rulesContextFor({ toolName, filePath, sessionId, cwd, transcriptP
   };
   let commit;
   const rulesText = hook.processToolExecution(toolName, filePath, sessionId, maxChars,
-    measure, save => { commit = save; });
+    measure, save => { commit = save; }, agentId);
   return rulesText ? { text: render(rulesText), commit } : null;
 }
 

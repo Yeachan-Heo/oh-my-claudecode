@@ -20,7 +20,6 @@ import { generateImageTool } from '../../tools/image/tool.js';
 import { TTS_PROVIDERS, ttsChain, type TtsProviderName } from '../../tools/tts/chain.js';
 import { openAiSpeechConfig } from '../../tools/tts/config.js';
 import { xaiApiKey } from '../../tools/tts/providers/xai.js';
-import { lettaSettings } from '../../../scripts/lib/letta-client.mjs';
 import { ttsTool } from '../../tools/tts/tool.js';
 import { failLostJob, startGeneration } from '../../tools/media/tool.js';
 import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
@@ -565,7 +564,6 @@ function imageStatus(): { available: boolean; provider: string | null; error?: s
 function speechReady(name: TtsProviderName): boolean {
   try {
     if (name === 'openai') openAiSpeechConfig();
-    else if (name === 'letta') lettaSettings();
     else xaiApiKey();
     return true;
   } catch {
@@ -651,7 +649,7 @@ async function convertSpeech(flags: PromptOptions & { output: string; voiceId?: 
   if (speechCandidates().length === 0) {
     throw new InferError(
       'unavailable',
-      'no speech provider is ready: set OMC_TTS_API_KEY or XAI_API_KEY, or LETTA_BASE_URL and LETTA_API_KEY for letta',
+      'no speech provider is ready: set OMC_TTS_API_KEY or XAI_API_KEY',
     );
   }
   const result = await ttsTool.handler({ text, output_path: resolve(flags.output), voice_id: flags.voiceId, persona: flags.persona });

@@ -42,7 +42,6 @@ import {
 import { SESSION_END_MODE_STATE_FILES } from "../lib/mode-names.js";
 import { formatOmcCliInvocation } from "../utils/omc-cli-rendering.js";
 import { decodedWordValue, tokenizeBash, walkParts, type Part, type Token } from "../../scripts/lib/shell-parse.mjs";
-import { createSwallowedErrorLogger } from "../lib/swallowed-error.js";
 import { dispatchNotificationInBackground } from "./background-notifications.js";
 import { readCanonicalTeamStateCandidate } from "./team-canonical-state.js";
 
@@ -136,6 +135,7 @@ import type { StopContext } from "./todo-continuation/index.js";
 // Security: wrap untrusted file content to prevent prompt injection
 import { wrapUntrustedFileContent } from "../agents/prompt-helpers.js";
 import { isOffRecordEgress, offRecordMarkedSync } from "../../scripts/lib/off-record-gate.mjs";
+import { wakeOpenClawForHook } from "../openclaw/hook-wake.js";
 import { setJudgmentSessionId } from "./jev/resolver.js";
 import {
   isHookShadowEnabled,
@@ -215,6 +215,7 @@ function sessionStartOmissionNotice(budget: number): string {
 }
 
 const SESSION_STARTED_MARKER_FILE = "session-started.json";
+const LAST_START_FILE = "last-start.json";
 const LINUX_BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id";
 
 interface SessionStartedMarker {
@@ -324,9 +325,16 @@ function writeSessionStartedMarker(directory: string, sessionId?: string): void 
   if (!sessionId || !SAFE_SESSION_ID_PATTERN.test(sessionId)) return;
 
   try {
+    const startedAt = new Date().toISOString();
+    // Start time of the last SessionStart: the session-end manifest reads it to tell a resumed session from a repeated end.
+    writeStateFileLockedCreateIf(
+      join(sessionStateDir(directory, sessionId), LAST_START_FILE),
+      (current) => current === null || canClearStateForSession(current, sessionId),
+      () => ({ session_id: sessionId, started_at: startedAt }),
+    );
     const marker: SessionStartedMarker = {
       session_id: sessionId,
-      started_at: new Date().toISOString(),
+      started_at: startedAt,
       cwd: directory,
       pid: process.pid,
       // Do not persist process.ppid here: installed hooks run through
@@ -1575,7 +1583,7 @@ function getPromptText(input: HookInput): string {
 }
 
 function isExplicitAskSlashInvocation(promptText: string): boolean {
-  return /^\s*\/(?:oh-my-claudecode:)?ask\s+(?:claude|codex|gemini|antigravity|agy|grok|cursor|muse|copilot|opencode|blackbox|openhands)\b/i.test(promptText);
+  return /^\s*\/(?:oh-my-claudecode:)?ask\s+(?:claude|codex|gemini|antigravity|agy|grok|cursor|muse|copilot)\b/i.test(promptText);
 }
 
 function activateRalplanStartupState(directory: string, sessionId?: string): void {
@@ -2368,11 +2376,20 @@ async function processSessionStart(input: HookInput): Promise<HookOutput> {
       .then(
         ([
           { startReplyListener },
-          { getReplyListenerConfig },
+          {
+            getReplyConfig,
+            getNotificationConfig,
+            getReplyListenerPlatformConfig,
+          },
         ]) => {
-          const daemonConfig = getReplyListenerConfig();
-          if (!daemonConfig) return;
-          startReplyListener(daemonConfig);
+          const replyConfig = getReplyConfig();
+          if (!replyConfig) return;
+          const notifConfig = getNotificationConfig();
+          const platformConfig = getReplyListenerPlatformConfig(notifConfig);
+          startReplyListener({
+            ...replyConfig,
+            ...platformConfig,
+          });
         },
       )
       .catch(() => {});
@@ -2679,20 +2696,7 @@ export const _notify = {
  * never blocks hooks or surfaces errors.
  */
 export const _openclaw = {
-  wake: (
-    event: import("../openclaw/types.js").OpenClawHookEvent,
-    context: import("../openclaw/types.js").OpenClawContext,
-  ) => {
-    if (process.env.OMC_OPENCLAW !== "1") return;
-    // An off-record session sends nothing to the gateway, whatever the event (OMC_OFF_RECORD=1 and the session is switched off).
-    if (isOffRecordEgress({ sessionId: context.sessionId })) return;
-    const logOpenClawWakeFailure = createSwallowedErrorLogger(
-      `hooks.bridge openclaw wake failed for ${event}`,
-    );
-    import("../openclaw/index.js")
-      .then(({ wakeOpenClaw }) => wakeOpenClaw(event, context).catch(logOpenClawWakeFailure))
-      .catch(logOpenClawWakeFailure);
-  },
+  wake: wakeOpenClawForHook,
 };
 
 /**

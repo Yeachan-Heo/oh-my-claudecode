@@ -302,7 +302,7 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
     expect(u.env.PATH.startsWith(`${shims}:`)).toBe(true);
     expect(statSync(join(shims, 'claude')).mode & 0o100).toBeTruthy();
     expect('apiKeyHelper' in u).toBe(false);
-    expect(u.hooks.PreToolUse[0].matcher).toBe('Bash|Monitor|Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob');
+    expect(u.hooks.PreToolUse[0].matcher).toBe('Bash|Monitor|PowerShell|Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob|mcp__.*');
     expect(u.hooks.PreToolUse[0].hooks[0].command).toContain('provider-bash-guard');
     expect(u.permissions.allow).toEqual(['Bash', 'Read', 'Edit', 'Write', 'Grep', 'Glob']);
     expect(r.auth).toBe(PLACEHOLDER_KEY);
@@ -707,15 +707,6 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
       expect(r.argv[r.argv.indexOf('--model') + 1]).toBe('haiku');
       expect(r.argv[r.argv.indexOf('--effort') + 1]).toBe('max');
       expect(f.rows().at(-1)).toMatchObject({ provider: 'acme', role: 'worker-executor', role_source: 'config' });
-    });
-
-    it('(state-role-c) a role taken from the state is not copied into the child env as OMC_TEAM_ROLE: the PreToolUse guard reads that variable as the explicit role only', () => {
-      const f = fixture();
-      clearState();
-      writeState('config.json', json({ workers: [{ name: 'worker-1', role: 'executor', worker_cli: 'claude', index: 1 }] }));
-      const r = f.run({ ...recovery(), ANTHROPIC_API_KEY: 'a' });
-      expect(r.status, r.stderr).toBe(0);
-      expect(r.env).not.toContain('OMC_TEAM_ROLE');
     });
 
     it('(state-role-b) config.json without an entry of the worker and manifest.json with the role executor: provider, role_source manifest', () => {

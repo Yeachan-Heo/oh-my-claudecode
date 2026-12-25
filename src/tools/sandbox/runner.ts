@@ -6,7 +6,7 @@
 
 import { spawn } from 'node:child_process';
 import { killProcessTree } from '../../platform/process-utils.js';
-import { toolProjectRoot } from '../../lib/worktree-paths.js';
+import { validateWorkingDirectory } from '../../lib/worktree-paths.js';
 
 export type SandboxLanguage = 'python' | 'node' | 'bash';
 
@@ -32,16 +32,12 @@ const INTERPRETERS: Record<SandboxLanguage, { command: string; args: string[]; c
   bash: { command: 'bash', args: ['-c'], codeInArgs: true },
 };
 
-/**
- * Runs `code` in the project directory and resolves with its output, or rejects when the process cannot start. `extraEnv` is added
- * to the environment of the child.
- */
-export function runProgram(language: SandboxLanguage, code: string, workingDirectory?: string, extraEnv: Record<string, string> = {}): Promise<RunResult> {
+/** Runs `code` in the project directory and resolves with its output, or rejects when the process cannot start. */
+export function runProgram(language: SandboxLanguage, code: string): Promise<RunResult> {
   const { command, args, codeInArgs } = INTERPRETERS[language];
   return new Promise((resolve, reject) => {
-    const cwd = toolProjectRoot(workingDirectory);
-    const env = { ...process.env, ...extraEnv };
-    const child = spawn(command, codeInArgs ? [...args, code] : args, { cwd, env, detached: true, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    const cwd = validateWorkingDirectory();
+    const child = spawn(command, codeInArgs ? [...args, code] : args, { cwd, env: process.env, detached: true, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     const out: Buffer[] = [];
     const err: Buffer[] = [];
     let outSize = 0;

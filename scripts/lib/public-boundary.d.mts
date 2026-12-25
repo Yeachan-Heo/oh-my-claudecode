@@ -84,7 +84,6 @@ export function scanLines(lines: NumberedLine[], settings: PublicBoundarySetting
 export function publicBoundaryDenial(call: {
   toolName: string;
   toolInput: Record<string, unknown>;
-  commands?: string[];
   cwd: string;
   configPath: string;
   env?: NodeJS.ProcessEnv;

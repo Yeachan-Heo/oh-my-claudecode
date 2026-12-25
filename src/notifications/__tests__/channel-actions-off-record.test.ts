@@ -3,7 +3,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setOffRecord } from '../../../scripts/lib/off-record-gate.mjs';
-import { notifyOwner } from '../../mail/trigger.js';
 import { messageChannelTool } from '../../mcp/channel-message-tool.js';
 import { runChannelAction } from '../channel-actions.js';
 import type { HttpClient, HttpResponse } from '../channel-transports.js';
@@ -42,11 +41,6 @@ describe('chat sends in off-record sessions', () => {
     rmSync(logDir, { recursive: true, force: true });
   });
 
-  it('refuses the reply of a mail run in an off-record session', async () => {
-    goOffRecord('channel-session');
-    await expect(notifyOwner('reply', 'telegram')).rejects.toThrow(/off-record/);
-  });
-
   it('refuses send, react and upload-file in an off-record session and calls no endpoint', async () => {
     goOffRecord('channel-session');
     const sent: Array<{ url: string; body: string }> = [];
@@ -62,16 +56,6 @@ describe('chat sends in off-record sessions', () => {
     const sent: Array<{ url: string; body: string }> = [];
     const tool = messageChannelTool({ config: () => config, http: recordingHttp(sent) });
     await expect(tool.handler({ action: 'send', channel: 'telegram', target: '42', message: 'hi' })).rejects.toThrow('off-record');
-    expect(sent).toEqual([]);
-  });
-
-  it('refuses a homeassistant send in an off-record session and calls no endpoint', async () => {
-    vi.stubEnv('OMC_HOMEASSISTANT', '1');
-    vi.stubEnv('HASS_URL', 'http://ha.example:8123');
-    vi.stubEnv('HASS_TOKEN', TOKEN);
-    goOffRecord('channel-session');
-    const sent: Array<{ url: string; body: string }> = [];
-    await expect(runChannelAction({ action: 'send', channel: 'homeassistant', message: 'door open' }, { config: null, http: recordingHttp(sent) })).rejects.toThrow('off-record');
     expect(sent).toEqual([]);
   });
 

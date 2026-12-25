@@ -592,20 +592,6 @@ describe("team.roleRouting (Option E)", () => {
     }
   });
 
-  it("keeps the user's account when the project provider is ignored under guarded worker permissions", () => {
-    const tempDir = mkdtempSync(join(tmpdir(), "omc-team-account-ignored-"));
-    try {
-      writeAccountLayers(tempDir, { provider: "gemini" });
-      vi.stubEnv("OMC_TEAM_WORKER_PERMISSIONS", "guarded");
-      vi.spyOn(console, "warn").mockImplementation(() => {});
-      expect(loadConfig().team?.roleRouting?.critic).toEqual({ provider: "codex", account: "codex-2" });
-    } finally {
-      vi.restoreAllMocks();
-      vi.unstubAllEnvs();
-      rmSync(tempDir, { recursive: true, force: true });
-    }
-  });
-
   it("keeps the user's account of a role that the project leaves on the same provider", () => {
     const tempDir = mkdtempSync(join(tmpdir(), "omc-team-account-kept-"));
     try {

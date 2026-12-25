@@ -34,6 +34,7 @@ export interface TranscriptEntry {
 export interface TranscriptRead {
   entries: TranscriptEntry[];
   skipped: number;
+  duplicates: number;
   records: number;
   /** User entries left out by `dedupeUserPrompts`. */
   duplicates: number;
@@ -79,11 +80,6 @@ export function readTranscript(
   file: string,
   options?: { agent?: string | null; dedupeUserPrompts?: boolean; withInput?: boolean },
 ): Promise<TranscriptRead>;
-export function forEachTranscriptEntry(
-  file: string,
-  visit: (entry: TranscriptEntry) => void,
-  options?: { agent?: string | null; withInput?: boolean },
-): Promise<{ skipped: number; records: number }>;
 export function readBashCalls(file: string, options?: { agent?: string | null }): Promise<BashCall[]>;
 export function transcriptStats(file: string): Promise<TranscriptStats>;
 export function listTranscripts(options?: {

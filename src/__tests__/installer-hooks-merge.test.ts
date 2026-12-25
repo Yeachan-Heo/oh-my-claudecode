@@ -125,8 +125,13 @@ describe('isOmcHook()', () => {
     expect(isOmcHook('node "%USERPROFILE%\\.claude\\hooks\\keyword-detector.mjs"')).toBe(true);
   });
 
-  it('recognises custom-profile hook paths by known filename', () => {
-    expect(isOmcHook('node "/tmp/custom-claude/hooks/keyword-detector.mjs"')).toBe(true);
+  it('does not recognise an OMC-named hook in a foreign claude-named hooks directory', () => {
+    expect(isOmcHook('node "/tmp/custom-claude/hooks/keyword-detector.mjs"')).toBe(false);
+    expect(isOmcHook('node "/tmp/custom-claude/hooks/omc-hook.mjs"')).toBe(false);
+  });
+
+  it('does not take a folder named omc for the OMC command', () => {
+    expect(isOmcHook('git -C ~/dev/omc pull')).toBe(false);
   });
 
   it('recognises CLAUDE_CONFIG_DIR-aware hook commands', () => {
@@ -248,6 +253,28 @@ describe('Hook merge during omc update', () => {
       const { conflicts } = mergeEventHooks(existing, newOmc, { force: true });
 
       expect(conflicts).toHaveLength(0);
+    });
+  });
+
+  describe('force=true — user CLI calls are not OMC hooks', () => {
+    it('keeps a group whose only command is "omc hud"', () => {
+      const existing = [userGroup('omc hud'), omcGroup(OMC_CMD)];
+      const newOmc = [omcGroup(NEW_OMC_CMD)];
+      const { merged, conflicts } = mergeEventHooks(existing, newOmc, { force: true });
+
+      expect(merged).toHaveLength(2);
+      expect(merged[0].hooks[0].command).toBe('omc hud');
+      expect(conflicts).toHaveLength(1);
+      expect(conflicts[0].existingCommand).toBe('omc hud');
+    });
+
+    it('keeps a group whose only command is "/usr/local/bin/omc ralph"', () => {
+      const existing = [userGroup('/usr/local/bin/omc ralph'), omcGroup(OMC_CMD)];
+      const newOmc = [omcGroup(NEW_OMC_CMD)];
+      const { merged } = mergeEventHooks(existing, newOmc, { force: true });
+
+      expect(merged).toHaveLength(2);
+      expect(merged[0].hooks[0].command).toBe('/usr/local/bin/omc ralph');
     });
   });
 

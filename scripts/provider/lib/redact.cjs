@@ -5,8 +5,9 @@
 // replaced; labels such as "Bearer" or "sk-" stay so the message is still readable.
 // Order matters: narrower patterns run before the generic long-token pattern.
 
+const BEARER_PATTERN = [/\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]'];
 const CREDENTIAL_SHAPE_PATTERNS = [
-  [/\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]'],
+  BEARER_PATTERN,
   [/\b(sk-(?:ant-|proj-)?)[A-Za-z0-9_-]{12,}/g, '$1[REDACTED]'],
   // Stripe-style secret and restricted keys, live and test: the prefix, then 16 or more letters and digits.
   [/\b(sk_live_|sk_test_|rk_live_|rk_test_)[A-Za-z0-9]{16,}/g, '$1[REDACTED]'],
@@ -18,6 +19,10 @@ const CREDENTIAL_SHAPE_PATTERNS = [
   [/\b(AKIA|ASIA)[0-9A-Z]{16}\b/g, '$1[REDACTED]'],
   [/((?:[?&;_]|^)token=)[^&\s"']{4,}/gi, '$1[REDACTED]'],
   [/("(?:api_key|authorization|x-api-key|token|access_token|bearer)"\s*:\s*)"[^"]*"/gi, '$1"[REDACTED]"'],
+  // PEM and OpenSSH private key blocks: from the BEGIN line to the END line, body included. Without an END line only the header, the PEM headers, the blank lines and the base64 lines that
+  // follow it are masked; the first other line ends the block, so a header quoted in prose masks nothing after it. The newlines of a match are kept,
+  // so a masked text keeps its line numbers. A JSON-escaped line break (\r\n or \n) and a quote after the last line also end a block.
+  [/-----BEGIN ((?:[A-Z0-9]+ )*PRIVATE KEY)-----(?:[\s\S]*?-----END \1-----|(?:(?:\r?\n|(?:\\r)?\\n)[ \t]*(?:(?:(?:Proc-Type|DEK-Info):[^\r\n\\]*|[A-Za-z0-9+/=]{16,})(?=[ \t\r]*(?:\r?\n|(?:\\r)?\\n|$|"))|(?=\r*(?:\r?\n|(?:\\r)?\\n|$|"))))*)/g, (block) => `[REDACTED]${'\n'.repeat(block.split('\n').length - 1)}`],
   // Provider keys have the form <hex>.<chars>. The whole key is masked, so no
   // tail after the dot is left behind; the hex part must not sit inside a longer word.
   [/(?<![\w=-])[0-9a-f]{24,}\.[A-Za-z0-9_-]{8,}(?![\w.])/g, '[REDACTED]'],
@@ -53,4 +58,10 @@ function maskCredentialShapes(text) {
   return applyPatterns(text, CREDENTIAL_SHAPE_PATTERNS);
 }
 
-module.exports = { mask, maskSpecific, maskCredentialShapes, SECRET_PATTERNS };
+// The credential shapes without the bearer rule: a file masks only the Authorization header (advisor-input.cjs maskFileSecrets), not a bare `bearer <word>`.
+const SHAPE_PATTERNS_EXCEPT_BEARER = CREDENTIAL_SHAPE_PATTERNS.filter((pattern) => pattern !== BEARER_PATTERN);
+function maskCredentialShapesExceptBearer(text) {
+  return applyPatterns(text, SHAPE_PATTERNS_EXCEPT_BEARER);
+}
+
+module.exports = { mask, maskSpecific, maskCredentialShapes, maskCredentialShapesExceptBearer, SECRET_PATTERNS };

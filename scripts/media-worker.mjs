@@ -3,8 +3,8 @@
 // It tries the job's providers in order. Each attempt starts a request, polls it until it is done, failed or past its
 // timeout, and then saves the output under <omcRoot>/media. A transient failure of a poll or a download (no reply, a
 // timed-out request, 408, 429, 5xx) is retried until the attempt's deadline. A start is paid, so it is repeated only up to the
-// configured retries (0 by default), and only when the provider answers that the repeat is safe. A start that the provider may
-// have accepted ends the job: no later provider runs, and a request that may still run is cancelled. SIGTERM or SIGINT cancels the running request at the provider and fails the
+// configured retries (0 by default), and only when the provider answers that the repeat is safe. A request that may still run
+// is cancelled before the next provider starts. SIGTERM or SIGINT cancels the running request at the provider and fails the
 // job with `cancelled`. The job file records every attempt, so a failed provider is visible even when a later one succeeds.
 
 import { join } from 'node:path';
@@ -79,9 +79,9 @@ async function cancelRequest(adapter, handle, env) {
 }
 
 /**
- * One provider attempt. Returns { ok, outputPath, artifact } or { ok: false, code, oversized, retryable, retryAfterMs, sent };
- * the attempt record is filled in place. Only a failure of the start request is retryable: a request that was accepted is
- * cancelled, not sent again. A request that was sent (sent: true) is never handed to another provider.
+ * One provider attempt. Returns { ok, outputPath, artifact } or { ok: false, code, oversized, retryable, retryAfterMs }; the
+ * attempt record is filled in place. Only a failure of the start request is retryable: a request that was accepted is
+ * cancelled, not sent again.
  */
 async function runAttempt(job, name, config, attempt) {
   const adapter = ADAPTERS[name];
@@ -143,9 +143,7 @@ async function runAttempt(job, name, config, attempt) {
     if (handle && !finished && adapter.cancel) attempt.cancelError = await cancelRequest(adapter, handle, env);
     // Only a start failure (no handle) may be retried: a request that was accepted is not sent again.
     const retryable = handle === undefined && error?.retryable === true;
-    // With a handle the provider has the request; without one the adapter says whether the start may have created the job.
-    const sent = handle !== undefined || error?.paid === true;
-    return { ok: false, code, oversized: error?.oversized ?? null, retryable, retryAfterMs: error?.retryAfterMs, sent };
+    return { ok: false, code, oversized: error?.oversized ?? null, retryable, retryAfterMs: error?.retryAfterMs };
   }
 }
 
@@ -165,9 +163,8 @@ async function run() {
 
   updateJob(omcRoot, job.id, { status: 'running' });
   let lastCode = 'no_provider';
-  let sent = false;
   for (const name of job.candidates) {
-    if (interrupted || sent) break;
+    if (interrupted) break;
     for (let tries = 0; ; tries += 1) {
       const attempt = { provider: name, status: 'running', startedAt: Date.now(), error: null };
       attempts.push(attempt);
@@ -190,14 +187,9 @@ async function run() {
         finishWith({ status: 'failed', error: lastCode, oversized: result.oversized });
         return;
       }
-      if (result.retryable && !interrupted && tries < config.models[job.kind].retries) {
-        // The provider's Retry-After when it sent one, else 1 s, 2 s, 4 s and so on; never more than MAX_RETRY_DELAY_MS.
-        await sleep(Math.min(result.retryAfterMs ?? 1000 * 2 ** tries, MAX_RETRY_DELAY_MS));
-        continue;
-      }
-      // A sent request ends the job here: another provider would bill a second video.
-      sent = result.sent;
-      break;
+      if (!result.retryable || interrupted || tries >= config.models[job.kind].retries) break;
+      // The provider's Retry-After when it sent one, else 1 s, 2 s, 4 s and so on; never more than MAX_RETRY_DELAY_MS.
+      await sleep(Math.min(result.retryAfterMs ?? 1000 * 2 ** tries, MAX_RETRY_DELAY_MS));
     }
   }
   finishWith({ status: 'failed', error: interrupted ? 'cancelled' : lastCode });

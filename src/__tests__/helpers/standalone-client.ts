@@ -60,11 +60,11 @@ export class ServerClient {
     }
   }
 
-  async initialize(protocolVersion = '2024-11-05'): Promise<Message> {
+  async initialize(): Promise<Message> {
     this.send({
       id: 1,
       method: 'initialize',
-      params: { protocolVersion, capabilities: {}, clientInfo: { name: 'test', version: '1' } },
+      params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '1' } },
     });
     const response = await this.waitFor((message) => message.id === 1);
     this.send({ method: 'notifications/initialized' });

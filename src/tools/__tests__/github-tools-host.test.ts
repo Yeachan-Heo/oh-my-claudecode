@@ -1,9 +1,9 @@
 /**
  * github_view host resolution, gh credential discovery and machine-readable JSON failure tests.
  */
-import { execFileSync, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
-import { homedir, tmpdir } from 'os';
+import { tmpdir } from 'os';
 import { delimiter, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AtomicWriteHooks, AtomicWriteOperations } from '../../lib/atomic-write.js';
@@ -772,62 +772,5 @@ describe.skipIf(IS_WINDOWS)('github_view host and JSON handling', () => {
     const result = await handler({ kind: 'issue', number: 1, repo: 'a/b' }, { workingDirectory: other });
     expect(firstLine(result)).toBe('Fetched live');
     expect(textOf(result)).toContain('token=token-session');
-  });
-
-  describe('under a githubIdentity profile', () => {
-    let claudeDir: string;
-    let origin: string;
-
-    const setOrigin = (url: string): void => {
-      execFileSync('git', ['remote', 'add', 'origin', url], { cwd: origin, windowsHide: true });
-    };
-    const readFromOrigin = (args: unknown): Promise<ToolResult> => {
-      const handler = tool.handler as (
-        args: unknown,
-        context?: { workingDirectory?: string },
-      ) => Promise<ToolResult>;
-      return handler(args, { workingDirectory: origin });
-    };
-
-    beforeEach(() => {
-      // The profile's gh directory is created under CLAUDE_CONFIG_DIR, so that directory is kept under the home directory.
-      claudeDir = mkdtempSync(join(homedir(), 'omc-github-origin-'));
-      writeFileSync(
-        join(claudeDir, '.omc-config.json'),
-        JSON.stringify({ githubIdentity: { profileId: 'bot', kind: 'oauth' } }),
-      );
-      vi.stubEnv('CLAUDE_CONFIG_DIR', claudeDir);
-      origin = join(root, 'origin-work');
-      mkdirSync(origin);
-      execFileSync('git', ['init', '-q'], { cwd: origin, windowsHide: true });
-    });
-
-    afterEach(() => {
-      vi.unstubAllEnvs();
-      rmSync(claudeDir, { recursive: true, force: true });
-    });
-
-    it('never returns the token of an origin URL, in any letter case', async () => {
-      setOrigin('https://x-access-token:ghp_AbC123@github.com/acme/widgets.git');
-      const result = await readFromOrigin({ kind: 'issue', number: 1 });
-      expect(result.isError).not.toBe(true);
-      expect(callsOf('issue')[0]).toEqual(['issue', 'view', '1', '--repo', 'github.com/acme/widgets']);
-      expect(textOf(result)).not.toMatch(/ghp_abc123/i);
-    });
-
-    it('reads the repository of an origin whose userinfo is a bot name', async () => {
-      setOrigin('https://bot@github.com/acme/widgets.git');
-      const result = await readFromOrigin({ kind: 'issue', number: 1 });
-      expect(result.isError).not.toBe(true);
-      expect(callsOf('issue')[0]).toEqual(['issue', 'view', '1', '--repo', 'github.com/acme/widgets']);
-    });
-
-    it('pins gh to the profile host when the caller GH_HOST names another', async () => {
-      process.env.GH_HOST = 'tenant.ghe.com';
-      process.env.FAKE_GH_REPORT_TOKEN = '1';
-      const result = await tool.handler({ kind: 'issue', number: 1, repo: 'acme/widgets' });
-      expect(result.isError).not.toBe(true);
-      expect(textOf(result)).toContain('host=github.com');
-    });
   });
 });

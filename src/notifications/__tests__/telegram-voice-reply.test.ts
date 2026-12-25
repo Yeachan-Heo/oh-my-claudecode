@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeAll, beforeEach, afterAll, afterEach } 
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import type { DispatchResult, TelegramNotificationConfig } from "../types.js";
+import type { DispatchResult, NotificationPlatform, TelegramNotificationConfig } from "../types.js";
 
 // One fake Telegram endpoint: every request is recorded with its path and body. sendMessage and sendVoice succeed.
 const telegram = vi.hoisted(() => ({
@@ -201,42 +201,22 @@ describe("session-idle voice note after a dispatch timeout", () => {
   const timedOut: DispatchResult = {
     event: "session-idle",
     anySuccess: false,
-    results: [{ platform: "telegram", success: false, error: "Dispatch timeout" }],
-  };
-  // Telegram was not attempted here: only another platform's send is still pending at the deadline.
-  const otherTimedOut: DispatchResult = {
-    event: "session-idle",
-    anySuccess: false,
-    results: [{ platform: "discord", success: false, error: "Dispatch timeout" }],
+    results: [{ platform: "unknown" as NotificationPlatform, success: false, error: "Dispatch timeout" }],
   };
 
-  it.each(["Dispatch timeout", "Request timeout"])("sends no voice note and logs why when the text ends in %s, with no message id to reply to", async (error) => {
+  it("logs why no voice note was sent, because the timed-out result carries no Telegram message id to reply to", async () => {
     writeVoiceOrigin(new Date().toISOString());
-    vi.mocked(dispatchNotifications).mockResolvedValueOnce({ ...timedOut, results: [{ platform: "telegram", success: false, error }] });
+    vi.mocked(dispatchNotifications).mockResolvedValueOnce(timedOut);
 
     await notify("session-idle", { sessionId: "s", lastAssistantMessage: "Done." });
 
     expect(bodyOf("/sendVoice")).toHaveLength(0);
     expect(consoleError.mock.calls.map((call: unknown[]) => String(call[0] ?? "")).join("\n")).toContain(
-      `${error}: no Telegram message id, so no voice note was sent`,
+      "Dispatch timeout: no Telegram text result, so no voice note was sent",
     );
     expect(readFileSync(join(home, "state", "reply-listener.log"), "utf-8")).toContain(
-      `voice reply not sent: ${error}: no Telegram message id`,
+      "voice reply not sent: Dispatch timeout: no Telegram text result",
     );
-  });
-
-  it("replies to the delivered Telegram text when only another platform timed out", async () => {
-    writeVoiceOrigin(new Date().toISOString());
-    vi.mocked(dispatchNotifications).mockResolvedValueOnce({
-      event: "session-idle",
-      anySuccess: true,
-      results: [{ platform: "telegram", success: true, messageId: "555" }, ...otherTimedOut.results],
-    });
-
-    await notify("session-idle", { sessionId: "s", lastAssistantMessage: "Done." });
-
-    expect(bodyOf("/sendVoice")).toHaveLength(1);
-    expect(bodyOf("/sendVoice")[0]).toContain('name="reply_to_message_id"\r\n\r\n555\r\n');
   });
 
   it("logs nothing about the voice note when Telegram is off for session-idle", async () => {
@@ -246,7 +226,7 @@ describe("session-idle voice note after a dispatch timeout", () => {
       events: { "session-idle": { enabled: true, telegram: { enabled: false } } },
     });
     writeVoiceOrigin(new Date().toISOString());
-    vi.mocked(dispatchNotifications).mockResolvedValueOnce(otherTimedOut);
+    vi.mocked(dispatchNotifications).mockResolvedValueOnce(timedOut);
 
     await notify("session-idle", { sessionId: "s", lastAssistantMessage: "Done." });
 
@@ -265,7 +245,7 @@ describe("session-idle voice note after a dispatch timeout", () => {
   it("logs nothing about the voice note when Telegram is not switched on for the session", async () => {
     delete process.env.OMC_TELEGRAM;
     writeVoiceOrigin(new Date().toISOString());
-    vi.mocked(dispatchNotifications).mockResolvedValueOnce(otherTimedOut);
+    vi.mocked(dispatchNotifications).mockResolvedValueOnce(timedOut);
 
     await notify("session-idle", { sessionId: "s", lastAssistantMessage: "Done." });
 

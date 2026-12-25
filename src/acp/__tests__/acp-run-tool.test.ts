@@ -11,6 +11,11 @@ function acpRun(env: Record<string, string>): ToolDef | undefined {
 describe('acp_run MCP tool (acp group)', () => {
   useAcpEnv();
 
+  it('describes the agent parameter as a user or default alias, and a project alias only with the trust variable', () => {
+    const description = acpRun(ON)!.schema.agent.description;
+    expect(description).toContain('OMC_TRUST_PROJECT_TOOLS=1');
+  });
+
   it('is registered only when the acp group is named in OMC_ENABLE_TOOLS and OMC_ACP=1', () => {
     expect(acpRun({})).toBeUndefined();
     expect(acpRun({ OMC_ENABLE_TOOLS: 'acp' })).toBeUndefined();

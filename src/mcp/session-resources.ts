@@ -14,6 +14,7 @@ import {
   ListResourcesRequestSchema,
   McpError,
   ReadResourceRequestSchema,
+  type ServerCapabilities,
 } from '@modelcontextprotocol/sdk/types.js';
 import { buildCurrentProjectTranscriptTargets, isConfinedPath } from '../features/session-history-search/index.js';
 import { readTranscriptEntries, redactSessionText, slimSession, textOf } from '../features/session-history-search/slim.js';
@@ -33,11 +34,13 @@ interface ProjectSession {
   mtimeMs: number;
 }
 
-/** A request for a session resource that does not name one of this project's sessions. */
-export class SessionResourceError extends Error {}
-
 export function sessionResourcesEnabled(): boolean {
   return process.env.OMC_SESSION_RESOURCES === '1';
+}
+
+/** Server capabilities: `resources` is declared only with the switch on. */
+export function serverCapabilities(enabled: boolean): ServerCapabilities {
+  return enabled ? { tools: {}, resources: {} } : { tools: {} };
 }
 
 /** The project root, plus the start directory when it lies inside the root: Claude Code keeps a subdirectory's sessions under its own encoded directory. */
@@ -99,57 +102,36 @@ export function isConfinedTranscript(filePath: string): boolean {
 }
 
 /**
- * The resources of this project's newest sessions, named by their title or first prompt. `projectDir` is the directory
- * Claude Code was started in (CLAUDE_PROJECT_DIR); its sessions are listed too when it is inside `projectRoot`.
+ * Registers the list and read handlers. Call only when `resources` was declared in the capabilities.
+ * `projectDir` is the directory Claude Code was started in (CLAUDE_PROJECT_DIR); its sessions are listed too when it is inside `projectRoot`.
  */
-export async function listSessionResources(
-  projectRoot: string,
-  projectDir?: string,
-): Promise<{ uri: string; name: string; mimeType: string }[]> {
-  const resources: { uri: string; name: string; mimeType: string }[] = [];
-  for (const session of projectSessions(projectRoot, transcriptRootsOf(projectRoot, projectDir)).slice(0, LIST_LIMIT)) {
-    resources.push({
-      uri: `${URI_PREFIX}${session.id}`,
-      name: (await sessionName(session.filePath)) ?? session.id,
-      mimeType: 'text/plain',
-    });
-  }
-  return resources;
-}
-
-/** The slimmed text of one session of this project, under a header that names it. Throws SessionResourceError. */
-export async function readSessionResource(projectRoot: string, uri: string, projectDir?: string): Promise<string> {
-  const id = uri.startsWith(URI_PREFIX) ? uri.slice(URI_PREFIX.length) : '';
-  if (!SESSION_ID.test(id)) {
-    throw new SessionResourceError(`Not a session resource URI: ${uri}`);
-  }
-  const session = projectSessions(projectRoot, transcriptRootsOf(projectRoot, projectDir))
-    .find((candidate) => candidate.id === id);
-  if (!session || !isConfinedTranscript(session.filePath)) {
-    throw new SessionResourceError(`Session not found in this project: ${id}`);
-  }
-  const name = (await sessionName(session.filePath)) ?? id;
-  const header = `--- Referenced session "${name}" (slimmed, read-only) ---\n`;
-  const body = await slimSession(session.filePath, MAX_CHARS - header.length);
-  return header + body;
-}
-
-/** Registers the SDK 1.x list and read handlers. Call only when `resources` was declared in the capabilities. */
 export function registerSessionResources(server: Server, projectRoot: string, projectDir?: string): void {
-  server.setRequestHandler(ListResourcesRequestSchema, async () => ({
-    resources: await listSessionResources(projectRoot, projectDir),
-  }));
+  const transcriptRoots = transcriptRootsOf(projectRoot, projectDir);
+  server.setRequestHandler(ListResourcesRequestSchema, async () => {
+    const resources: { uri: string; name: string; mimeType: string }[] = [];
+    for (const session of projectSessions(projectRoot, transcriptRoots).slice(0, LIST_LIMIT)) {
+      resources.push({
+        uri: `${URI_PREFIX}${session.id}`,
+        name: (await sessionName(session.filePath)) ?? session.id,
+        mimeType: 'text/plain',
+      });
+    }
+    return { resources };
+  });
 
   server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
     const { uri } = request.params;
-    try {
-      const text = await readSessionResource(projectRoot, uri, projectDir);
-      return { contents: [{ uri, mimeType: 'text/plain', text }] };
-    } catch (error) {
-      if (error instanceof SessionResourceError) {
-        throw new McpError(ErrorCode.InvalidParams, error.message);
-      }
-      throw error;
+    const id = uri.startsWith(URI_PREFIX) ? uri.slice(URI_PREFIX.length) : '';
+    if (!SESSION_ID.test(id)) {
+      throw new McpError(ErrorCode.InvalidParams, `Not a session resource URI: ${uri}`);
     }
+    const session = projectSessions(projectRoot, transcriptRoots).find((candidate) => candidate.id === id);
+    if (!session || !isConfinedTranscript(session.filePath)) {
+      throw new McpError(ErrorCode.InvalidParams, `Session not found in this project: ${id}`);
+    }
+    const name = (await sessionName(session.filePath)) ?? id;
+    const header = `--- Referenced session "${name}" (slimmed, read-only) ---\n`;
+    const body = await slimSession(session.filePath, MAX_CHARS - header.length);
+    return { contents: [{ uri, mimeType: 'text/plain', text: header + body }] };
   });
 }

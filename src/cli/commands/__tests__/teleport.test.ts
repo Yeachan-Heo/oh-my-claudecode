@@ -103,21 +103,6 @@ describe('teleportCommand', () => {
     );
   });
 
-  it('reads the repository from the directory it is given, not from the process directory', async () => {
-    await teleportCommand('#1', { worktreePath: '/root', cwd: '/projects/trasa' });
-
-    expect(execFileSync).toHaveBeenCalledWith(
-      'git',
-      ['rev-parse', '--show-toplevel'],
-      expect.objectContaining({ cwd: '/projects/trasa' }),
-    );
-    expect(execFileSync).toHaveBeenCalledWith(
-      'git',
-      ['remote', 'get-url', 'origin'],
-      expect.objectContaining({ cwd: '/projects/trasa' }),
-    );
-  });
-
   it('does not invoke execSync for git fetch/branch/worktree creation commands', async () => {
     await teleportCommand('#2', { base: 'dev', worktreePath: '/root' });
 

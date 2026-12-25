@@ -11,7 +11,6 @@ import { atomicWriteJson } from '../../lib/atomic-write.js';
 import { existsSync, realpathSync } from 'fs';
 import { findWorkspaceRoot, getGitTopLevel, getOmcRoot, getWorktreeProjectMemoryPath } from '../../lib/worktree-paths.js';
 import { lockPathFor, withFileLock, type FileLockOptions } from '../../lib/file-lock.js';
-import { enqueuePublish, projectNoteEntry, projectNoteKey, publishEnabled, type PublishEntry } from '../../features/memory-publish/queue.js';
 
 /**
  * Get the path to the project memory file
@@ -107,38 +106,13 @@ export async function saveProjectMemory(
   try {
     // Ensure .omc directory exists
     await fs.mkdir(omcDir, { recursive: true });
-    // Worked out before the write; a failure here drops only the publication, never the save.
-    const added = await newPublishedEntries(projectRoot, memoryPath, memory);
 
     // Write memory file atomically to prevent corruption on crash
     await atomicWriteJson(memoryPath, memory);
-    enqueuePublish(projectRoot, added);
   } catch (error) {
     if (options.throwOnError) throw error;
     // Silently fail - we don't want to break the session
     console.error('Failed to save project memory:', error);
-  }
-}
-
-/**
- * Queue entries for the notes of `memory` that the file at `memoryPath` does not hold yet. An unreadable file holds none, and a memory
- * without a customNotes array has none to publish.
- */
-async function newPublishedEntries(projectRoot: string, memoryPath: string, memory: ProjectMemory): Promise<Omit<PublishEntry, 'sinks'>[]> {
-  if (!publishEnabled(projectRoot)) return [];
-  try {
-    const notes = Array.isArray(memory.customNotes) ? memory.customNotes : [];
-    let held = new Set<string>();
-    try {
-      const previous = parseProjectMemory(await fs.readFile(memoryPath, 'utf-8'));
-      held = new Set((previous?.customNotes ?? []).map(note => projectNoteKey(note)));
-    } catch {
-      // No file yet: every note is new.
-    }
-    return notes.filter(note => !held.has(projectNoteKey(note))).map(note => projectNoteEntry(projectRoot, note));
-  } catch (error) {
-    console.error('Failed to work out the project notes to publish:', error);
-    return [];
   }
 }
 

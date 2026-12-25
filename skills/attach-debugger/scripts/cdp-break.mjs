@@ -15,6 +15,9 @@ import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs'
 
 hardenWindowsExeSearch();
 
+// Node 22's global WebSocket, named explicitly; the version check below exits before it is used on older Node.
+const { WebSocket } = globalThis;
+
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
 const MAX_VALUE_CHARS = 2048;
 // Local variables whose names look like credentials are printed as <redacted> unless --show-secrets.

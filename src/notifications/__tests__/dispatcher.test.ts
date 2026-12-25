@@ -478,13 +478,6 @@ describe("sendDiscordBot", () => {
   });
 });
 
-// The task label that the dispatcher puts in front of a message: the test sets it, the store is not read.
-const taskLabel = vi.hoisted(() => ({ value: "" }));
-vi.mock("../chat-tasks.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../chat-tasks.js")>()),
-  taskSourceLabel: () => taskLabel.value,
-}));
-
 describe("sendTelegram", () => {
   beforeEach(() => {
     vi.stubEnv("HTTPS_PROXY", "");
@@ -499,7 +492,6 @@ describe("sendTelegram", () => {
     vi.restoreAllMocks();
     vi.useRealTimers();
     vi.unstubAllEnvs();
-    taskLabel.value = "";
   });
 
   it("returns not configured when disabled", async () => {
@@ -549,24 +541,6 @@ describe("sendTelegram", () => {
       success: true,
       messageId: "12345",
     });
-  });
-
-  it.each<["Markdown" | "HTML", string]>([
-    ["Markdown", "\\[fix\\_auth] Test notification message"],
-    ["HTML", "[fix_auth] Test notification message"],
-  ])("escapes a task label with an underscore for parse mode %s", async (parseMode, expected) => {
-    vi.stubEnv("OMC_CHAT_SESSIONS", "1");
-    taskLabel.value = "[fix_auth] ";
-    const { request } = await import("https");
-    const config: TelegramNotificationConfig = {
-      enabled: true,
-      botToken: "123456:ABCdef",
-      chatId: "999",
-      parseMode,
-    };
-    await sendTelegram(config, basePayload);
-    const req = vi.mocked(request).mock.results.at(-1)!.value as unknown as { write: { mock: { calls: string[][] } } };
-    expect(JSON.parse(req.write.mock.calls[0][0]).text).toBe(expected);
   });
 
   it("uses httpsRequest with family:4 for IPv4", async () => {

@@ -358,7 +358,6 @@ describe("buildConfigFromEnv", () => {
     vi.stubEnv("OMC_TELEGRAM_NOTIFIER_UID", "");
     vi.stubEnv("OMC_SLACK_WEBHOOK_URL", "");
     vi.stubEnv("OMC_SLACK_MENTION", "");
-    vi.stubEnv("OMC_NTFY", "");
   });
 
   afterEach(() => {

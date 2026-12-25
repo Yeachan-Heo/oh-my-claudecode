@@ -886,13 +886,6 @@ describe('applyTools and restoreTools', () => {
     });
   });
 
-  it('restore names a rule that the settings list twice once', () => {
-    withTempDir((repo) => {
-      writeSettings(repo, ['NotebookEdit', 'NotebookEdit']);
-      expect(restoreTools([repo])).toEqual({ ok: true, removed: [], unrecorded: ['NotebookEdit'], legacy: [] });
-    });
-  });
-
   it('changes no settings when the ownership record cannot be written', () => {
     withTempDir((repo) => {
       // A file where the state directory should be: the record cannot be written, so the settings must not change either.

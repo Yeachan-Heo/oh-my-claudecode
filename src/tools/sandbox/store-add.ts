@@ -8,11 +8,11 @@
 import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { request as httpRequest, type IncomingMessage } from 'node:http';
 import { request as httpsRequest, type RequestOptions } from 'node:https';
-import { join, relative, resolve } from 'node:path';
+import { join, relative } from 'node:path';
 import { z } from 'zod';
 import { ftsStoreUnavailableReason, replaceSource } from '../../../scripts/lib/fts-store.mjs';
 import { loadSecretLiterals, maskStoredSecretsIn } from '../../../scripts/lib/secret-literals.mjs';
-import { toolProjectRoot } from '../../lib/worktree-paths.js';
+import { validateWorkingDirectory } from '../../lib/worktree-paths.js';
 import { resolvePinnedAddress } from '../../utils/ssrf-guard.js';
 import { UNMASKABLE_REFUSAL, withOutputIndex } from '../output-tools.js';
 import { capToolText, resolveToolFile } from '../tool-output.js';
@@ -24,7 +24,7 @@ const URL_TIMEOUT_MS = 15_000;
 const REDIRECTS_MAX = 5;
 /** The list of indexed sources in a reply: one line each, within the bound of a batch reply. */
 const REPLY_MAX_BYTES = 16584;
-export const LABEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$/;
+const LABEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$/;
 const TEXT_TYPE = /^(text\/|application\/(json|xml|javascript)|application\/xhtml\+xml)/;
 
 const storeAddSchema = {
@@ -52,10 +52,9 @@ function collectFiles(dir: string, found: string[]): void {
   }
 }
 
-function readProjectPath(path: string, workingDirectory?: string): Gathered {
-  const root = realpathSync(toolProjectRoot(workingDirectory));
-  // A relative path is relative to the project root sandbox_run runs in, the same base for both tools.
-  const real = resolveToolFile(resolve(root, path), { insideProject: true, workingDirectory });
+function readProjectPath(path: string): Gathered {
+  const root = realpathSync(validateWorkingDirectory());
+  const real = resolveToolFile(path, { insideProject: true });
   const files: string[] = [];
   if (statSync(real).isDirectory()) collectFiles(real, files);
   else files.push(real);
@@ -157,7 +156,7 @@ async function readUrl(url: string): Promise<Gathered> {
   throw new Error(`store_add: more than ${REDIRECTS_MAX} redirects`);
 }
 
-async function storeAdd(label: string, path: string | undefined, url: string | undefined, workingDirectory?: string): Promise<Reply> {
+async function storeAdd(label: string, path: string | undefined, url: string | undefined): Promise<Reply> {
   const unavailable = ftsStoreUnavailableReason();
   if (unavailable !== null) return errorReply(`store_add: ${unavailable}`);
   // Checked before the document is read: a document is kept in the index with the stored secret literals masked, or not at all.
@@ -166,7 +165,7 @@ async function storeAdd(label: string, path: string | undefined, url: string | u
 
   let gathered: Gathered;
   try {
-    gathered = path !== undefined ? readProjectPath(path, workingDirectory) : await readUrl(url as string);
+    gathered = path !== undefined ? readProjectPath(path) : await readUrl(url as string);
   } catch (error) {
     return errorReply(error instanceof Error ? error.message : String(error));
   }
@@ -182,15 +181,14 @@ async function storeAdd(label: string, path: string | undefined, url: string | u
       const stored = replaceSource(store, { sourceKey, kind: `doc:${label}`, tool: 'store_add', text });
       if (!stored) return errorReply('store_add: the output index did not keep a document');
       if (!stored.added) already += 1;
-      // The address is a line of the reply: a stored secret in its query is masked there as in the document.
-      lines.push(`sha=${stored.sha} ${maskStoredSecretsIn(doc.rel, secrets.literals)} bytes=${Buffer.byteLength(doc.text, 'utf8')}`);
+      lines.push(`sha=${stored.sha} ${doc.rel} bytes=${Buffer.byteLength(doc.text, 'utf8')}`);
     }
     const summary = `store_add: ${gathered.docs.length} document(s) under doc:${label}; ${already} already indexed, ${gathered.skipped} skipped (binary or over 1 MB), ${gathered.notRead} not read (beyond ${FILES_MAX} files)`;
     return { content: [{ type: 'text', text: capToolText([summary, ...lines].join('\n'), REPLY_MAX_BYTES) }] };
-  }, workingDirectory);
+  });
 }
 
-export const createStoreAddTool = (workingDirectory?: string) => ({
+export const storeAddTool = {
   name: 'store_add',
   description: 'Index a project file, a project directory (up to 200 text files) or a URL as doc:<label> sources for output_search. Give exactly one of path and url.',
   schema: storeAddSchema,
@@ -202,6 +200,6 @@ export const createStoreAddTool = (workingDirectory?: string) => ({
     }
     const { path, url, label } = parsed.data;
     if ((path === undefined) === (url === undefined)) return errorReply('store_add: give exactly one of path and url');
-    return storeAdd(label, path, url, workingDirectory);
+    return storeAdd(label, path, url);
   },
-});
+};

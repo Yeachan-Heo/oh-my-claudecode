@@ -16,8 +16,7 @@ vi.mock("../dispatcher.js", () => ({
 const mockGetNotificationConfig = vi.fn();
 const mockIsEventEnabled = vi.fn();
 const mockIsEventAllowedByVerbosity = vi.fn();
-vi.mock("../config.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../config.js")>()),
+vi.mock("../config.js", () => ({
   getNotificationConfig: (profileName?: string) => mockGetNotificationConfig(profileName),
   isEventEnabled: (config: unknown, event: unknown) => mockIsEventEnabled(config, event),
   getEnabledPlatforms: () => ["webhook"],

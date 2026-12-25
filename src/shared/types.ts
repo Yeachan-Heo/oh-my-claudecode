@@ -367,7 +367,6 @@ export interface ExternalModelsDefaults {
   grokModel?: string;
   antigravityModel?: string;
   cursorModel?: string;
-  opencodeModel?: string;
 }
 
 /**
@@ -594,8 +593,6 @@ export interface TeamConfigBlock {
   roleRouting?: Partial<Record<CanonicalTeamRole, TeamRoleAssignmentSpec>> & {
     orchestrator?: OrchestratorSpec;
   };
-  /** Extra Bash rules (`Bash(npm test:*)`) that a guarded Claude worker may run, added to its allowed tools. */
-  workerAllow?: string[];
 }
 
 /**

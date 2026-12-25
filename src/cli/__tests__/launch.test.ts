@@ -653,7 +653,9 @@ describe('runClaude outside-tmux — mouse scrolling (issue #890)', () => {
     try {
       runClaude('/tmp', [], 'sid');
 
-      const command = String(vi.mocked(tmuxExec).mock.calls[0][0].at(-1));
+      // show-environment may run before new-session, so the launch command is taken from the new-session call.
+      const newSessionCall = vi.mocked(tmuxExec).mock.calls.find(([args]) => args[0] === 'new-session');
+      const command = String(newSessionCall?.[0].at(-1));
       const envFile = command.match(/(\/[^'\s]*omc-launch-env-[^'\s]*\/env\.sh)/)?.[1];
       expect(envFile).toBeDefined();
       expect(existsSync(envFile as string)).toBe(false);
@@ -719,6 +721,47 @@ describe('runClaude inside-tmux — mouse configuration (issue #890)', () => {
 // buildTmuxClaudeCommand — pane process identity (issue #4005)
 // ---------------------------------------------------------------------------
 describe('buildTmuxClaudeCommand — pane process identity (issue #4005)', () => {
+  it('unsets a supported variable the launching shell lacks, so a reused pane drops its stale value', () => {
+    const saved = process.env.CLAUDE_CONFIG_DIR;
+    delete process.env.CLAUDE_CONFIG_DIR;
+    try {
+      const command = buildTmuxClaudeCommand([]);
+
+      expect(command).toContain("env -u 'CLAUDE_CONFIG_DIR' ");
+    } finally {
+      if (saved !== undefined) process.env.CLAUDE_CONFIG_DIR = saved;
+    }
+  });
+
+  it('unsets a supported variable only the tmux global scope exports, so a reused pane drops it', () => {
+    const saved = process.env.CLAUDE_CODE_TEST_SERVER_ONLY;
+    delete process.env.CLAUDE_CODE_TEST_SERVER_ONLY;
+    vi.mocked(tmuxExec).mockImplementation((args: string[]) => (
+      args.join(' ') === 'show-environment -g' ? 'CLAUDE_CODE_TEST_SERVER_ONLY=stale\n' : ''
+    ));
+    try {
+      const command = buildTmuxClaudeCommand([]);
+
+      expect(command).toContain("-u 'CLAUDE_CODE_TEST_SERVER_ONLY' ");
+    } finally {
+      vi.mocked(tmuxExec).mockReset();
+      if (saved !== undefined) process.env.CLAUDE_CODE_TEST_SERVER_ONLY = saved;
+    }
+  });
+
+  it('still builds the launch command when the tmux server cannot be queried', () => {
+    vi.mocked(tmuxExec).mockImplementation(() => {
+      throw new Error('no server running');
+    });
+    try {
+      const command = buildTmuxClaudeCommand([]);
+
+      expect(command).toContain('command -v claude');
+    } finally {
+      vi.mocked(tmuxExec).mockReset();
+    }
+  });
+
   it('uses real nested POSIX quoting and exec-replaces into claude', () => {
     const args = ['--model', 'sonnet', 'prompt with spaces', "it's"];
     const savedConfigDir = process.env.CLAUDE_CONFIG_DIR;
@@ -776,7 +819,7 @@ describe('buildTmuxClaudeCommand — pane process identity (issue #4005)', () =>
 
       // Security: NoDefaultCurrentDirectoryInExePath must be set before where check
       expect(nativeCommand).toMatch(
-        /^set "NoDefaultCurrentDirectoryInExePath=1" && \(where claude >nul 2>nul \|\| \(echo \[omc\] Error: claude CLI not found in PATH\. 1>&2 & exit \/b 1\)\) && /,
+        /^set "NoDefaultCurrentDirectoryInExePath=1" && (?:set "[^"=]+=" & )*\(where claude >nul 2>nul \|\| \(echo \[omc\] Error: claude CLI not found in PATH\. 1>&2 & exit \/b 1\)\) && /,
       );
       expect(nativeCommand).toContain(
         ')) && exec set "CLAUDE_CONFIG_DIR=/tmp/omc-native-windows-test" && claude',
@@ -785,6 +828,36 @@ describe('buildTmuxClaudeCommand — pane process identity (issue #4005)', () =>
       expect(guardSeparator).toBeGreaterThanOrEqual(0);
       const claudeIndex = nativeCommand.indexOf('claude', guardSeparator + ')) && '.length);
       expect(claudeIndex).toBeGreaterThan(guardSeparator);
+    } finally {
+      for (const name of Object.keys(process.env)) delete process.env[name];
+      Object.assign(process.env, originalEnv);
+      Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
+      if (originalNativeWindowsImplementation) {
+        vi.mocked(isNativeWindowsShell).mockImplementation(originalNativeWindowsImplementation);
+      } else {
+        vi.mocked(isNativeWindowsShell).mockReset();
+      }
+    }
+  });
+
+  it('unsets stale Windows variables inside the cmd wrapper, after the NoDefault prefix', () => {
+    const originalPlatform = process.platform;
+    const originalEnv = { ...process.env };
+    const originalNativeWindowsImplementation = vi.mocked(isNativeWindowsShell).getMockImplementation();
+
+    try {
+      for (const name of Object.keys(process.env)) delete process.env[name];
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+      vi.mocked(isNativeWindowsShell).mockReturnValue(true);
+
+      const command = buildTmuxClaudeCommand([]);
+      const wrapperIndex = command.indexOf('/d /s /c "');
+      expect(wrapperIndex).toBeGreaterThan(0);
+      // The unsets run inside the cmd wrapper, after the NoDefault prefix and before the guarded chain.
+      const inner = command.slice(wrapperIndex + '/d /s /c "'.length).replace(/""/g, '"');
+      expect(command.slice(0, wrapperIndex)).not.toContain('set "');
+      expect(inner).toMatch(/^set "NoDefaultCurrentDirectoryInExePath=1" && set "/);
+      expect(inner).toContain('set "CLAUDE_CONFIG_DIR=" & ');
     } finally {
       for (const name of Object.keys(process.env)) delete process.env[name];
       Object.assign(process.env, originalEnv);
@@ -817,7 +890,7 @@ describe('buildTmuxClaudeCommand — pane process identity (issue #4005)', () =>
 
       // Security requirement: NoDefaultCurrentDirectoryInExePath=1 must be set
       // BEFORE the 'where claude' check to prevent execution of planted executables
-      expect(nativeCommand).toContain('set "NoDefaultCurrentDirectoryInExePath=1" && (where claude');
+      expect(nativeCommand).toMatch(/set "NoDefaultCurrentDirectoryInExePath=1" && (?:set "[^"=]+=" & )*\(where claude/);
 
       // Verify it appears at the start of the command
       expect(nativeCommand).toMatch(/^set "NoDefaultCurrentDirectoryInExePath=1" &&/);
@@ -2351,8 +2424,8 @@ describe('buildEnvExportPrefix', () => {
     }
   });
 
-  it('returns empty string when no vars are set', () => {
-    expect(buildEnvExportPrefix(testVars)).toBe('');
+  it('unsets vars that are not set in the launching shell', () => {
+    expect(buildEnvExportPrefix(testVars)).toBe('unset TEST_VAR_A; unset TEST_VAR_B; unset TEST_VAR_C; ');
   });
 
   it('builds export statement for a single set var', () => {
@@ -2371,7 +2444,7 @@ describe('buildEnvExportPrefix', () => {
   it('skips unset vars and only exports defined ones', () => {
     process.env.TEST_VAR_B = 'only-b';
     const result = buildEnvExportPrefix(testVars);
-    expect(result).toBe("export TEST_VAR_B='only-b'; ");
+    expect(result).toBe("unset TEST_VAR_A; export TEST_VAR_B='only-b'; unset TEST_VAR_C; ");
   });
 
   it('exports vars with empty string values', () => {

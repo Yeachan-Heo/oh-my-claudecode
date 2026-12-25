@@ -1,7 +1,7 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'fs/promises';
 import { existsSync, mkdirSync, rmSync } from 'node:fs';
-import { join, resolve } from 'path';
+import { delimiter, join, resolve } from 'path';
 import { homedir, tmpdir } from 'os';
 import { execFileSync } from 'child_process';
 import {
@@ -205,7 +205,6 @@ vi.mock('../model-contract.js', async (importOriginal) => ({
   getWorkerEnv: modelContractMocks.getWorkerEnv,
   withPrFlowEnv: (await importOriginal<typeof import('../model-contract.js')>()).withPrFlowEnv,
   hostLaunchBinary: (await importOriginal<typeof import('../model-contract.js')>()).hostLaunchBinary,
-  readGuardDecision: (await importOriginal<typeof import('../model-contract.js')>()).readGuardDecision,
   removeWorkerContainer: (await importOriginal<typeof import('../model-contract.js')>()).removeWorkerContainer,
   resolveClaudeWorkerModel: modelContractMocks.resolveClaudeWorkerModel,
   resolveDefaultWorkerModel: modelContractMocks.resolveDefaultWorkerModel,
@@ -2254,6 +2253,17 @@ describe('scaleUp duplicate worker guard', () => {
   });
 
   it.skipIf(process.platform === 'win32')('removes a scaled-down container worker by its container name and keeps the host worker', async () => {
+    // The fake docker lives in <cwd>/bin; that directory goes first on PATH so the runtime resolves it, and PATH is restored after the test.
+    // vi.importActual gives the real model-contract module: the mocked clearResolvedPathCache would leave the real path cache filled.
+    const previousPath = process.env.PATH;
+    const actualModelContract = await vi.importActual<typeof import('../model-contract.js')>('../model-contract.js');
+    actualModelContract.clearResolvedPathCache();
+    process.env.PATH = `${join(cwd, 'bin')}${delimiter}${previousPath ?? ''}`;
+    onTestFinished(() => {
+      if (previousPath === undefined) delete process.env.PATH;
+      else process.env.PATH = previousPath;
+      actualModelContract.clearResolvedPathCache();
+    });
     // Fake docker on disk: it appends its argv to a log, so the test sees exactly which runtime calls scale-down made.
     const dockerLog = join(cwd, 'docker.log');
     const fakeDocker = join(cwd, 'bin', 'docker');

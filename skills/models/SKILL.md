@@ -112,13 +112,6 @@ profiles.
    without reading credentials or making billed model calls. CLI presence,
    account entitlement, and usable credentials are separate facts. Mark unknown
    availability rather than promising access.
-   For `provider: codex`, run `omc models discover codex --json`. It asks the
-   local codex app-server for its model list and account state; it makes no
-   model call. `model` and `modelListed` cover the codex model OMC resolves by
-   default; for an explicit codex model in the role map, compare it with the
-   `models` ids. If it is not listed, warn. If `reason` is set (`not_installed`, `unauthorized`, `timeout`,
-   `error`), say the check did not run and why. The list is `entitlement:
-   unverified`: it never proves the account may use the model.
 3. Show the complete proposed role map, reasoning budget, scope, and diff.
    Confirm them together before any write. A budget is a user choice, not
    permission to silently raise effort or replace a model family.
