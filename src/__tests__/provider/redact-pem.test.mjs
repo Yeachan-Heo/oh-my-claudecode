@@ -1,0 +1,28 @@
+// PEM blocks in masked text: a block without its END line masks its own lines only, and a masked text keeps its line count.
+import { describe, expect, it } from 'vitest';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+
+const require = createRequire(import.meta.url);
+const { mask } = require(fileURLToPath(new URL('../../../scripts/provider/lib/redact.cjs', import.meta.url)));
+
+describe('PEM private key blocks are masked without losing the text around them', () => {
+  it('a header quoted in prose without an END line masks the header only', () => {
+    expect(mask('Use -----BEGIN PRIVATE KEY----- as the marker.\nNext line of prose here.\n')).toBe(
+      'Use [REDACTED] as the marker.\nNext line of prose here.\n',
+    );
+  });
+
+  it('key lines without an END line are masked up to the first line of prose, newlines kept', () => {
+    expect(
+      mask('-----BEGIN PRIVATE KEY-----\nMIIBOgIBAAJBAKj34GkxFhD90vcNLYLInFEX6Ppy1tPf9Cnzj4p4WGeK\nafter the key\n'),
+    ).toBe('[REDACTED]\n\nafter the key\n');
+  });
+
+  it('an END line closes the block, and the masked text keeps its line count', () => {
+    const text = '-----BEGIN PRIVATE KEY-----\nAAAA\nBBBB\n-----END PRIVATE KEY-----\nafter\n';
+    const masked = mask(text);
+    expect(masked).toBe('[REDACTED]\n\n\n\nafter\n');
+    expect(masked.split('\n')).toHaveLength(text.split('\n').length);
+  });
+});
