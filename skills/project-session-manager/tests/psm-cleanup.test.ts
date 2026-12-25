@@ -4,7 +4,7 @@
  * Nothing touches the network, the real ~/.psm, or a real tmux or gh.
  */
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -157,6 +157,26 @@ describe('psm cleanup of merged review sessions', () => {
     expect(existsSync(clean), `worktree with PSM files still exists\n${output}`).toBe(false);
     expect(existsSync(join(dirty, 'user-notes.txt')), output).toBe(true);
     expect(Object.keys(sessions), output).toEqual(['omc:pr-2']);
+  }, 150_000);
+
+  it('cleanup keeps a review worktree that holds an ignored file of the user', () => {
+    const [kept] = fixture.worktrees;
+    // The clone's info/exclude ignores .env in every worktree, as a .gitignore of the PR tree would.
+    appendFileSync(join(fixture.local, '.git', 'info', 'exclude'), '.env\n');
+    writeFileSync(join(kept, '.env'), 'TOKEN=secret\n');
+
+    const result = spawnSync('bash', [PSM, 'cleanup'], {
+      cwd: fixture.root,
+      env: fixture.env,
+      encoding: 'utf-8',
+      timeout: 120_000,
+    });
+    const output = `${result.stdout}\n${result.stderr}`;
+    const sessions = JSON.parse(readFileSync(join(fixture.home, '.psm', 'sessions.json'), 'utf-8')).sessions as Record<string, unknown>;
+
+    expect(existsSync(join(kept, '.env')), output).toBe(true);
+    expect(existsSync(kept), `worktree with an ignored user file was removed\n${output}`).toBe(true);
+    expect(Object.keys(sessions), output).toEqual(['omc:pr-1']);
   }, 150_000);
 
   it('kill of a session whose worktree directory is gone kills its tmux session and removes its record', () => {

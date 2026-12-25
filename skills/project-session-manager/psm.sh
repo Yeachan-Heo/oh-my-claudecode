@@ -787,7 +787,7 @@ cmd_cleanup() {
                 if cmd_kill "$id"; then
                     cleaned=$((cleaned+1))
                 else
-                    log_info "Kept $id: worktree not removed (uncommitted changes or missing)"
+                    log_info "Kept $id: kill failed; the worktree was refused (see the message above) or the registry was not updated"
                 fi
             fi
         fi
@@ -809,7 +809,7 @@ cmd_cleanup() {
                     if cmd_kill "$id"; then
                         cleaned=$((cleaned+1))
                     else
-                        log_info "Kept $id: worktree not removed (uncommitted changes or missing)"
+                        log_info "Kept $id: kill failed; the worktree was refused (see the message above) or the registry was not updated"
                     fi
                 fi
             fi
@@ -822,7 +822,7 @@ cmd_cleanup() {
                     if cmd_kill "$id"; then
                         cleaned=$((cleaned+1))
                     else
-                        log_info "Kept $id: worktree not removed (uncommitted changes or missing)"
+                        log_info "Kept $id: kill failed; the worktree was refused (see the message above) or the registry was not updated"
                     fi
                 fi
             fi

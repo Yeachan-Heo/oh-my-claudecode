@@ -52,13 +52,13 @@ psm_bootstrap_review_dependencies() {
     return 0
 }
 
-# Moves core.bare and core.worktree from the clone's shared config to config.worktree of its main worktree, the file git
+# Copies core.bare and core.worktree from the clone's shared config to config.worktree of its main worktree, the file git
 # reads them from once extensions.worktreeConfig is set. Git makes the same move itself: core.bare only when it is true,
 # core.worktree whenever it is set. The main worktree's config.worktree is in the common git dir, also when local_repo is
-# a linked worktree. Call it after the extension is set: the key then stays readable in one of the two files at every
-# step, so a failure never drops it from both.
-# Usage: psm_move_core_keys_to_worktree_config <local_repo>
-psm_move_core_keys_to_worktree_config() {
+# a linked worktree. The shared config keeps its keys here, and git ignores config.worktree while the extension is off,
+# so a failure in this step changes nothing git reads.
+# Usage: psm_copy_core_keys_to_worktree_config <local_repo>
+psm_copy_core_keys_to_worktree_config() {
     local local_repo="$1"
     local common_dir key value
     common_dir="$(cd "$local_repo" && cd "$(git rev-parse --git-common-dir)" && pwd)" || return 1
@@ -68,7 +68,36 @@ psm_move_core_keys_to_worktree_config() {
             continue
         fi
         git config --file "${common_dir}/config.worktree" "$key" "$value" || return 1
+    done
+    return 0
+}
+
+# Removes from the clone's shared config the keys that psm_copy_core_keys_to_worktree_config copied.
+# Usage: psm_remove_copied_core_keys <local_repo>
+psm_remove_copied_core_keys() {
+    local local_repo="$1"
+    local key
+    for key in core.bare core.worktree; do
+        git -C "$local_repo" config --local --get "$key" >/dev/null 2>&1 || continue
+        if [[ "$key" == core.bare ]] && [[ "$(git -C "$local_repo" config --local --type=bool --get "$key" 2>/dev/null)" != true ]]; then
+            continue
+        fi
         git -C "$local_repo" config --local --unset "$key" || return 1
+    done
+    return 0
+}
+
+# Puts back into the clone's shared config each copied core key that is missing there. Used after a failed disable, so
+# the keys stay readable once the extension is switched off again.
+# Usage: psm_restore_core_keys <local_repo>
+psm_restore_core_keys() {
+    local local_repo="$1"
+    local common_dir key value
+    common_dir="$(cd "$local_repo" && cd "$(git rev-parse --git-common-dir)" && pwd)" || return 1
+    for key in core.bare core.worktree; do
+        git -C "$local_repo" config --local --get "$key" >/dev/null 2>&1 && continue
+        value="$(git config --file "${common_dir}/config.worktree" --get "$key" 2>/dev/null)" || continue
+        git -C "$local_repo" config --local "$key" "$value" || return 1
     done
     return 0
 }
@@ -100,10 +129,28 @@ psm_exclude_psm_files() {
 psm_disable_worktree_hooks() {
     local local_repo="$1"
     local worktree_path="$2"
-    git -C "$local_repo" config extensions.worktreeConfig true >/dev/null 2>&1 || return 1
-    psm_move_core_keys_to_worktree_config "$local_repo" || return 1
-    git -C "$worktree_path" config --worktree core.hooksPath /dev/null >/dev/null 2>&1 || return 1
-    return 0
+    local ext enabled_by_psm=0
+
+    ext="$(git -C "$local_repo" config --local --type=bool --get extensions.worktreeConfig 2>/dev/null)" || ext=""
+    if [[ "$ext" != true ]]; then
+        enabled_by_psm=1
+    fi
+
+    # Order: copy the core keys, enable the extension, set the worktree's hooksPath, then drop the copied keys from the
+    # shared config. Git reads a core key from the shared config until the extension is on, so the copy comes first.
+    if psm_copy_core_keys_to_worktree_config "$local_repo" \
+        && git -C "$local_repo" config extensions.worktreeConfig true >/dev/null 2>&1 \
+        && git -C "$worktree_path" config --worktree core.hooksPath /dev/null >/dev/null 2>&1 \
+        && psm_remove_copied_core_keys "$local_repo"; then
+        return 0
+    fi
+
+    # Failed: the keys go back to the shared config first, then the extension is switched off if PSM switched it on.
+    psm_restore_core_keys "$local_repo" >/dev/null 2>&1 || true
+    if [[ "$enabled_by_psm" == 1 ]]; then
+        git -C "$local_repo" config --local --unset extensions.worktreeConfig >/dev/null 2>&1 || true
+    fi
+    return 1
 }
 
 # Create a worktree for PR review
@@ -332,15 +379,34 @@ psm_remove_worktree() {
         return 1
     fi
 
-    # Check for uncommitted changes, untracked files included whatever the user's status.showUntrackedFiles says.
-    # A status that git cannot read is a refusal, not a clean tree.
+    # Check for uncommitted changes, untracked and ignored files included, whatever the user's status.showUntrackedFiles
+    # says. An ignored path is user work unless PSM wrote it: psm_exclude_psm_files lists those paths in info/exclude.
+    # A status that git cannot read is a refusal, not a clean tree. git -C keeps the caller's working directory.
     if [[ -d "$worktree_path/.git" ]] || [[ -f "$worktree_path/.git" ]]; then
-        cd "$worktree_path" || return 1
-        if ! status_out=$(git status --porcelain --untracked-files=normal 2>/dev/null); then
+        if ! status_out=$(git -C "$worktree_path" status --porcelain --ignored=matching --untracked-files=normal 2>/dev/null); then
             echo "error|git status failed in $worktree_path"
             return 1
         fi
-        if [[ -n "$status_out" ]]; then
+        local -a blocking=()
+        local entry path i listed=""
+        while IFS= read -r entry; do
+            [[ -z "$entry" ]] && continue
+            if [[ "$entry" == "!! "* ]]; then
+                path="${entry#!! }"
+                path="${path%/}"
+                case "$path" in
+                    .psm | .psm-session.json | node_modules) continue ;;
+                esac
+            else
+                path="${entry:3}"
+            fi
+            blocking+=("$path")
+        done <<< "$status_out"
+        if [[ ${#blocking[@]} -gt 0 ]]; then
+            for ((i = 0; i < ${#blocking[@]} && i < 5; i++)); do
+                listed+="${blocking[i]}, "
+            done
+            echo "kept ${worktree_path}: ${#blocking[@]} path(s) with changes or ignored user files: ${listed%, }" >&2
             echo "dirty|$worktree_path"
             return 1
         fi
