@@ -229,15 +229,15 @@ echo "Star request set to: STAR_CHOICE"
 
 ## Step 2.8: Auto Lint and Test After Edits
 
-Off by default. Ask once per repository; nothing is enabled or saved without an explicit yes.
+Off by default. Ask once per repository; nothing is enabled or saved without an explicit yes. Skip the whole step when the hook is not installed: an install without the plugin has no `auto-check.mjs` under `${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/scripts`. Say in one sentence that the auto check comes with the plugin and is not installed here, then go on to the next step.
 
 1. From the project directory, run `node "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/scripts/auto-check.mjs" detect`. It prints JSON with `repo` (the repository root), `preset` (`eslint`, `ruff`, or null) and `test` (an argv, or null).
 2. If both `preset` and `test` are null, skip this step.
-3. Show the user the repository root and the detected commands. Then use AskUserQuestion, one question per detected field:
+3. Show the user the repository root and the detected commands. The answer covers the main repository and all its git worktrees. Then use AskUserQuestion, one question per detected field:
    - Lint, offered first and marked recommended: "Run the `<preset>` lint after each edit in `<repo>`? A failure goes back to Claude as a fix report."
    - Tests, offered second and not recommended: "Also run `<test>` when Claude stops after an edit in `<repo>`? A failure blocks the stop up to three times in a row."
-4. Save only the fields the user answered yes to: `echo '<json>' | node "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/scripts/auto-check.mjs" save`, with `<json>` such as `{"preset":"eslint"}` or `{"preset":"eslint","test":["npm","test"]}`. The command writes `autoCheck.repos.<repo>` to the user config and keeps the other keys. Nothing else is written, and the commands never run in other repositories.
-5. Tell the user that the hook runs only while `OMC_AUTO_CHECK=1` is set in the environment.
+4. Save every detected field: a yes sends its value, a no sends `null` for that field, and a field left out keeps its saved value: `echo '<json>' | node "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/scripts/auto-check.mjs" save`, with `<json>` such as `{"preset":"eslint"}` or `{"preset":"eslint","test":["npm","test"]}`. The command writes `autoCheck.repos.<repo>` to the user config and keeps the other keys; an entry left without fields is removed. Nothing else is written, and the commands never run in other repositories.
+5. Tell the user that the hook now runs for this repository and its git worktrees, and that `OMC_AUTO_CHECK=0` in the environment turns it off everywhere.
 
 ## Save Progress
 
