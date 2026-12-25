@@ -746,6 +746,27 @@ function cleanupMissionStateForSession(omcRoot, sessionId) {
   }
 }
 
+/** Epoch ms of a time field of a JSON record, or of the file mtime when the field is missing or unreadable. */
+function timeOf(filePath, field) {
+  const parsed = Date.parse(String(readJsonFile(filePath)?.[field] ?? ''));
+  if (!Number.isNaN(parsed)) return parsed;
+  try {
+    return statSync(filePath).mtimeMs;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * True when the session-started marker was written after the session-end record, or when that cannot be told.
+ * A marker written after the end belongs to a session resumed under the same id.
+ */
+function markerStartedAfterSessionEnd(omcRoot, sessionId) {
+  const started = timeOf(sessionStartedMarkerPath(omcRoot, sessionId), 'started_at');
+  const ended = timeOf(join(omcRoot, 'sessions', `${sessionId}.json`), 'ended_at');
+  return started === undefined || ended === undefined || started > ended;
+}
+
 function reconcileAbandonedSessionStarts(omcRoot, currentSessionId) {
   const sessionsDir = join(omcRoot, 'state', 'sessions');
   if (!existsSync(sessionsDir)) return;
@@ -764,7 +785,7 @@ function reconcileAbandonedSessionStarts(omcRoot, currentSessionId) {
     if (!marker || marker.session_id !== sessionId) continue;
 
     if (existsSync(join(omcRoot, 'sessions', `${sessionId}.json`))) {
-      removeSessionStartedMarker(omcRoot, sessionId);
+      if (!markerStartedAfterSessionEnd(omcRoot, sessionId)) removeSessionStartedMarker(omcRoot, sessionId);
       continue;
     }
 

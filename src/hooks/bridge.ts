@@ -19,6 +19,7 @@ import {
   readFileSync,
   readdirSync,
   rmdirSync,
+  statSync,
 } from "fs";
 import { dirname, join } from "path";
 import { isSameEntryRealpath } from "../utils/entry-realpath.js";
@@ -452,6 +453,28 @@ function hasDurableAbandonmentEvidence(marker: SessionStartedMarker): boolean {
   return false;
 }
 
+/** Epoch ms of a time field of a JSON record, or of the file mtime when the field is missing or unreadable. */
+function timeOf(filePath: string, field: string): number | undefined {
+  const value = readJsonObject(filePath)?.[field];
+  const parsed = typeof value === "string" ? Date.parse(value) : NaN;
+  if (!Number.isNaN(parsed)) return parsed;
+  try {
+    return statSync(filePath).mtimeMs;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * True when the session-started marker was written after the session-end record, or when that cannot be told.
+ * A marker written after the end belongs to a session resumed under the same id.
+ */
+function markerStartedAfterSessionEnd(directory: string, sessionId: string): boolean {
+  const started = timeOf(sessionStartedMarkerPath(directory, sessionId), "started_at");
+  const ended = timeOf(join(getOmcRoot(directory), "sessions", `${sessionId}.json`), "ended_at");
+  return started === undefined || ended === undefined || started > ended;
+}
+
 async function reconcileAbandonedSessionStarts(directory: string, currentSessionId?: string): Promise<void> {
   for (const sessionId of listSessionIds(directory)) {
     if (sessionId === currentSessionId) continue;
@@ -465,7 +488,7 @@ async function reconcileAbandonedSessionStarts(directory: string, currentSession
 
     // If SessionEnd already wrote its summary, only remove the leftover marker.
     if (hasSessionEndSummary(directory, sessionId)) {
-      removeSessionStartedMarker(directory, sessionId);
+      if (!markerStartedAfterSessionEnd(directory, sessionId)) removeSessionStartedMarker(directory, sessionId);
       continue;
     }
 

@@ -171,14 +171,30 @@ describe('sweepStaleSessionState', () => {
     expect(fs.existsSync(file)).toBe(false);
   });
 
-  it('keeps a file of a session that ended and was resumed under the same id (fresh marker)', () => {
+  it('keeps a file of a session that ended and was resumed under the same id (marker written after the end)', () => {
     fs.mkdirSync(path.join(tmpDir, '.omc', 'sessions'), { recursive: true });
-    fs.writeFileSync(path.join(tmpDir, '.omc', 'sessions', 'resumed1.json'), '{}');
-    marker('resumed1', {}, 60 * 1000);
+    fs.writeFileSync(
+      path.join(tmpDir, '.omc', 'sessions', 'resumed1.json'),
+      JSON.stringify({ ended_at: new Date(NOW - 2 * DAY_MS).toISOString() }),
+    );
+    marker('resumed1', { started_at: new Date(NOW - 60 * 1000).toISOString() }, 60 * 1000);
     const file = put('autopilot-session-resumed1.json', { active: false }, 3 * DAY_MS);
 
     expect(sweepStaleSessionState(stateDir, MODE_FILES, NOW)).toBe(0);
     expect(fs.existsSync(file)).toBe(true);
+  });
+
+  it('removes a file of a session whose marker predates its end record', () => {
+    fs.mkdirSync(path.join(tmpDir, '.omc', 'sessions'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpDir, '.omc', 'sessions', 'ended2.json'),
+      JSON.stringify({ ended_at: new Date(NOW - 60 * 1000).toISOString() }),
+    );
+    marker('ended2', { started_at: new Date(NOW - 3 * DAY_MS).toISOString() }, 3 * DAY_MS);
+    const file = put('autopilot-session-ended2.json', { active: false }, 3 * DAY_MS);
+
+    expect(sweepStaleSessionState(stateDir, MODE_FILES, NOW)).toBe(1);
+    expect(fs.existsSync(file)).toBe(false);
   });
 
   it('keeps a file of a session with no marker and no ended record (unknown)', () => {

@@ -82,15 +82,39 @@ function sessionRoots(stateDir: string): string[] {
   return mainStateDir === undefined ? [stateDir] : [stateDir, mainStateDir];
 }
 
+/** Epoch ms of a time field of a JSON record, or of the file mtime when the field is missing or unreadable. */
+function timeOf(filePath: string, field: string): number | undefined {
+  const parsed = Date.parse(String(readJsonObject(filePath)?.[field] ?? ''));
+  if (!Number.isNaN(parsed)) return parsed;
+  try {
+    return fs.statSync(filePath).mtimeMs;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * True when the session-started marker was written after the session-end record, or when that cannot be told.
+ * A marker written after the end belongs to a session resumed under the same id.
+ */
+function markerStartedAfterSessionEnd(markerPath: string, endedPath: string): boolean {
+  const started = timeOf(markerPath, 'started_at');
+  const ended = timeOf(endedPath, 'ended_at');
+  return started === undefined || ended === undefined || started > ended;
+}
+
 function sessionLiveness(roots: readonly string[], sessionId: string, now: number): Liveness {
   const markerPath = roots
     .map((root) => path.join(root, 'sessions', sessionId, SESSION_STARTED_MARKER_FILE))
     .find((candidate) => fs.existsSync(candidate));
-  if (markerPath === undefined) {
-    // SessionEnd removes the marker and writes .omc/sessions/<id>.json. The start reconciliation of abandoned
-    // sessions writes the same record. Without a record the session is unknown.
-    const ended = roots.some((root) => fs.existsSync(path.join(path.dirname(root), 'sessions', `${sessionId}.json`)));
-    return ended ? 'gone' : 'unknown';
+  // SessionEnd removes the marker and writes .omc/sessions/<id>.json. The start reconciliation of abandoned
+  // sessions writes the same record. A session with no record and no marker is unknown.
+  const endedPath = roots
+    .map((root) => path.join(path.dirname(root), 'sessions', `${sessionId}.json`))
+    .find((candidate) => fs.existsSync(candidate));
+  if (markerPath === undefined) return endedPath === undefined ? 'unknown' : 'gone';
+  if (endedPath !== undefined) {
+    return markerStartedAfterSessionEnd(markerPath, endedPath) ? 'alive' : 'gone';
   }
   if (changedWithin(markerPath, now)) return 'alive';
   const transcript = readJsonObject(markerPath)?.transcript_path;
