@@ -167,7 +167,9 @@ import { finalizeCheck, finalizeInit, finalizeRecordReview, finalizeRequire, fin
 import { operateObserve, operateResume, operateStart, operateStatus, operateStop } from './commands/operate.js';
 import { OPERATE_DEFAULTS } from '../operate/state.js';
 import {
+  toolPolicyGuardSet,
   toolPolicyList,
+  toolPolicyMode,
   toolPolicyPackAdd,
   toolPolicyPackRemove,
   toolPolicyReview,
@@ -2383,6 +2385,20 @@ toolPolicyCmd
   .option('--scope <scope>', 'switch file: project, local or user', 'project')
   .action((name: string, options: { scope: string }) => {
     process.exitCode = toolPolicySetEnabled(name, options.scope, false, { cwd: process.cwd() });
+  });
+
+toolPolicyCmd
+  .command('guard-set <action>')
+  .description('Enable or disable the guard set (curl or wget piped into an interpreter or shell, terraform destroy, kubectl and cloud deletes, .env reads) in ~/.omc/tool-policies.json; enable starts in observe mode')
+  .action((action: string) => {
+    process.exitCode = toolPolicyGuardSet(action, { cwd: process.cwd() });
+  });
+
+toolPolicyCmd
+  .command('mode <mode>')
+  .description('Set the mode of ~/.omc/tool-policies.json: observe (log each hit, let the call through) or enforce (refuse or ask)')
+  .action((mode: string) => {
+    process.exitCode = toolPolicyMode(mode, { cwd: process.cwd() });
   });
 
 toolPolicyCmd
