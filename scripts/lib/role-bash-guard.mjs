@@ -9,7 +9,8 @@
 // roleGuardsTool(profile, toolName); roleBashGuardMode(env), roleBashGuardRoles(env) -> Map<agentType, profile>; roleBashAllowedSummary(profile, omitted);
 // parseRoleBashRoles(text); ROLE_BASH_GUARD_MODES, ROLE_BASH_GUARD_PROFILES, DEFAULT_ROLE_BASH_GUARD_ROLES.
 
-import { lstatSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, realpathSync } from 'node:fs';
+import { dirname, join, sep } from 'node:path';
 import process from 'node:process';
 import { splitSimpleCommands } from './bash-segments.mjs';
 import { parseGetopt, perlInPlaceFiles, sedInPlaceFiles, unwrapCommand } from './bash-write-targets.mjs';
@@ -73,20 +74,32 @@ const READONLY_REDIRECTS = [
 ];
 
 // A write to a file under /tmp/ with '>', '>>' or '>|': the scratch directory of a reviewer. No expansion, glob or '..' in the path.
-// The directory must resolve (symlinks followed) to a place under /tmp; the file must be a plain file with one link, or not exist yet.
+// The directory must resolve (symlinks followed) to a place under /tmp and outside the project: the directory of the hook and the
+// repository root above it. The file must be a plain file with one link, or not exist yet.
 // This is checked when the guard judges the command, not when the shell opens the file.
+const under = (dir, root) => dir === root || dir.startsWith(root.endsWith(sep) ? root : root + sep);
+// The real directory of the hook and the first directory above it with a .git entry.
+function projectRoots() {
+  const cwd = realpathSync(process.cwd());
+  for (let d = cwd; ; d = dirname(d)) {
+    if (existsSync(join(d, '.git'))) return [cwd, d];
+    if (dirname(d) === d) return [cwd];
+  }
+}
 function tmpRedirectAllowed(r) {
   if (!['>', '>>', '>|'].includes(r.operator) || !r.target.startsWith('/tmp/') || r.target.length === '/tmp/'.length) return false;
   if (/[$`*?[\]{}~\\]/.test(r.target) || /(^|\/)\.\.(\/|$)/.test(r.target)) return false;
   let tmp;
   let dir;
+  let roots;
   try {
     tmp = realpathSync('/tmp');
     dir = realpathSync(r.target.slice(0, r.target.lastIndexOf('/')));
+    roots = projectRoots();
   } catch {
     return false;
   }
-  if (dir !== tmp && !dir.startsWith(`${tmp}/`)) return false;
+  if (!under(dir, tmp) || roots.some((root) => under(dir, root))) return false;
   try {
     const st = lstatSync(r.target);
     return st.isFile() && st.nlink === 1;
@@ -153,8 +166,8 @@ function gitArgv(args) {
 const GH_READONLY_SUBCOMMANDS = new Map([['pr', new Set(['view', 'diff', 'list', 'checks'])], ['run', new Set(['view', 'list'])]]);
 
 function ghArgv(args) {
-  // --web and -w (also inside a bundle of short flags) open the page in a browser instead of printing it
-  if (args.some((a) => a === '--web' || /^-[A-Za-z]*w/.test(a))) return refuse('gh --web opens a browser');
+  // --web (also --web=...) and -w (also inside a bundle of short flags) open the page in a browser instead of printing it
+  if (args.some((a) => /^--web(=|$)/.test(a) || /^-[A-Za-z]*w/.test(a))) return refuse('gh --web opens a browser');
   const [group, sub] = args;
   if (!GH_READONLY_SUBCOMMANDS.get(group)?.has(sub)) return refuse(`gh ${group ?? ''} ${sub ?? ''} is not read-only`.trim());
   return ALLOW;

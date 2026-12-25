@@ -2,10 +2,61 @@
  * Tests of scripts/lib/role-bash-guard.mjs: the read-only profile (readonly) and the verify profile (verify).
  */
 import { describe, expect, it } from 'vitest';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
 import { evaluateRoleBash, parseRoleBashRoles } from '../../scripts/lib/role-bash-guard.mjs';
 
 const ro = (command: string) => evaluateRoleBash(command, 'readonly').ok;
 const vf = (command: string) => evaluateRoleBash(command, 'verify').ok;
+
+describe('role Bash guard: brace lists, uniq, --web= and /tmp checkouts', () => {
+  it('refuses brace lists that expand into options, quoted, nested or empty words', () => {
+    for (const command of [
+      "find . {'-delete','-true'}",
+      'find . {,}-delete',
+      'find . {-delete,-true{,}}',
+      'find . -{delete,{x}}',
+      "git diff {'--output=pwn',HEAD}",
+      'git diff {,}--output=pwn',
+      'git log {--output=pwn,HEAD{,}}',
+      'git diff --outpu{t,t}=pwn',
+      'sort --outpu{t,t}=pwn src/a.ts',
+      'find . -delet{e,e}',
+      'find . {-delete,-print}',
+      'uniq src/a.ts{,.bak}',
+      'uniq a{,.bak{}}',
+    ]) {
+      expect(ro(command), command).toBe(false);
+    }
+  });
+
+  it('keeps plain brace lists', () => {
+    for (const command of ['ls {src,tests}', 'git diff HEAD -- {src,tests}', 'grep -n x {src,scripts}/a.ts', 'echo {1..3}']) {
+      expect(ro(command), command).toBe(true);
+    }
+  });
+
+  it('refuses gh --web= and keeps gh --json', () => {
+    expect(ro('gh pr view 1 --web=true')).toBe(false);
+    expect(ro('gh pr view 1 --json title')).toBe(true);
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses a /tmp redirect into a checkout under /tmp and keeps one outside it', () => {
+    const proj = mkdtempSync(join(realpathSync('/tmp'), 'omc-rbg-proj-'));
+    mkdirSync(join(proj, '.git'));
+    mkdirSync(join(proj, 'src'));
+    const cwd = process.cwd();
+    try {
+      expect(ro(`git diff >| ${proj}/out.diff`)).toBe(true);
+      process.chdir(proj);
+      expect(ro(`git diff >| ${proj}/out.diff`)).toBe(false);
+      expect(ro(`git diff > ${proj}/src/a.ts`)).toBe(false);
+    } finally {
+      process.chdir(cwd);
+      rmSync(proj, { recursive: true, force: true });
+    }
+  });
+});
 
 describe('role Bash guard: brace expansion, gh and /tmp redirections', () => {
   it('refuses a brace expansion that turns into options, and passes a quoted or non-option one', () => {
