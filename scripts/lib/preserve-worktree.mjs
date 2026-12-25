@@ -465,9 +465,25 @@ function nulSeparated(buffer) {
   return buffer.toString('utf8').split('\0').filter((path) => path !== '');
 }
 
+// The commit a revision word names as git reads it: the revision itself, or a branch that only one remote has (the checkout DWIM: refs/remotes/<remote>/<name>).
+// Null when none or more than one remote has it.
+function commitOf(dir, word) {
+  const direct = tryGit(dir, ['rev-parse', '--verify', '-q', `${word}^{commit}`]);
+  if (direct !== null) return direct.toString('utf8').trim();
+  const listed = tryGit(dir, ['for-each-ref', '--format=%(refname)', 'refs/remotes/']);
+  if (listed === null) return null;
+  const remote = 'refs/remotes/'.length;
+  const matches = listed
+    .toString('utf8')
+    .split('\n')
+    .filter((ref) => ref.slice(remote).includes('/') && ref.slice(ref.indexOf('/', remote) + 1) === word);
+  if (matches.length !== 1) return null;
+  return tryGit(dir, ['rev-parse', '--verify', '-q', `${matches[0]}^{commit}`])?.toString('utf8').trim() ?? null;
+}
+
 // The ignored files that the commits named by words track: a reset or checkout that moves the work tree to such a commit overwrites them.
 function ignoredTrackedBy(dir, words) {
-  const commits = words.filter((word) => tryGit(dir, ['rev-parse', '--verify', '-q', `${word}^{commit}`]) !== null);
+  const commits = words.map((word) => commitOf(dir, word)).filter((commit) => commit !== null);
   if (commits.length === 0) return [];
   const ignored = nulSeparated(runGit(dir, ['ls-files', '--others', '-i', '--exclude-standard', '-z']));
   const tracked = new Set();
