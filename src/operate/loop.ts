@@ -185,8 +185,7 @@ const WAITING_FOR_ANSWER = 'the pane waits for an answer; answer it in the pane,
  */
 function freshWindowWaits(state: OperateState, now: number): boolean {
   const observation = observe(state, now);
-  // A live limit menu is no menu for screenShowsMenu, yet a key typed into it would answer the limit: it waits as well.
-  return screenShowsMenu(observation) || hasLiveLimitMenu(observation);
+  return screenShowsMenu(observation);
 }
 
 /**
@@ -405,6 +404,8 @@ async function driveOperate(initial: OperateState, options: RunOperateOptions): 
       // Give the resumed session time to draw its prompt before the continuation is typed in.
       await clock.sleep(pollMs);
       if (freshWindowWaits(state, clock.now())) return finish('awaiting_input', WAITING_FOR_ANSWER);
+      // A live limit menu gets the limit's own handling, never the continuation typed into it.
+      if (hasLiveLimitMenu(observe(state, clock.now()))) continue;
       // The continuation is a send like any other. The pid saved before the respawn is stale by construction, and tmux may
       // not report a dead pane by pid, so the marker and the claude check decide here, as for the restart itself.
       const continuationProblem = sendProblem(state, options.omcRoot, { checkPid: false });
@@ -446,6 +447,8 @@ async function driveOperate(initial: OperateState, options: RunOperateOptions): 
     }
 
     if (freshWindowWaits(state, clock.now())) return finish('awaiting_input', WAITING_FOR_ANSWER);
+    // A live limit menu gets the limit's own handling, never the repair typed into it.
+    if (hasLiveLimitMenu(observe(state, clock.now()))) continue;
     const problem = sendProblem(state, options.omcRoot);
     if (problem !== null) return finish('blocked', problem);
     const outcome = sendToPaneOutcome(state.paneId, singleLine(text), true, socketOf(state));
