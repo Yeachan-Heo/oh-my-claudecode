@@ -2650,4 +2650,47 @@ describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', ()
     expect(result.code).toBe(0);
     expect(snapshots(repo)).toEqual([]);
   });
+
+  it('does not refuse a reset or a clean with a redirection or a substitution on a clean tree under require', async () => {
+    const repo = freshGitDir();
+    writeFileSync(join(repo, 'tracked.txt'), 'one\n');
+    git(repo, ['add', 'tracked.txt']);
+    git(repo, ['commit', '-q', '-m', 'init']);
+    for (const command of ['git reset --hard 2>&1', 'git clean -fd 2>/dev/null', 'git reset --hard "$(git rev-parse HEAD)"']) {
+      const result = await runHook(command, { OMC_PRESERVE_DIRTY: 'require' }, repo);
+      expect(result.code, command).toBe(0);
+      expect(result.stderr, command).not.toContain('target-unknown');
+    }
+  });
+
+  it('refuses git branch -f with a redirection the way it refuses it without one', async () => {
+    const repo = dirtyRepo();
+    git(repo, ['branch', 'nowa']);
+    const env = { OMC_GIT_GUARDRAILS: '1' };
+    const plain = await runHook('git branch -f nowa', env, repo);
+    const redirected = await runHook('git branch -f nowa 2>&1', env, repo);
+
+    expect(plain.code).toBe(2);
+    expect(redirected.code).toBe(plain.code);
+    expect(redirected.stderr).toBe(plain.stderr);
+  });
+
+  it('keeps the ignored files of a git clean read behind a shell text that follows a reset', async () => {
+    const repo = dirtyRepo();
+    writeFileSync(join(repo, '.gitignore'), 'ignored.log\n');
+    writeFileSync(join(repo, 'ignored.log'), 'ignored\n');
+
+    const result = await runHook("bash -c 'git reset --hard'; echo 'git clean -fdx' | sh", { OMC_GIT_GUARDRAILS: '0', ...preserve }, repo);
+
+    expect(result.code).toBe(0);
+    expect(snapshots(repo).some((name) => readFileSync(join(repo, '.git', 'omc-preserve', name, 'manifest.json'), 'utf8').includes('ignored.log'))).toBe(true);
+  });
+
+  it('counts a reset in a shell text beside a reset on the line as a second target', async () => {
+    const repo = dirtyRepo();
+    const result = await runHook("git reset --hard; bash -c 'git reset --hard'", { OMC_GIT_GUARDRAILS: '0', ...preserve }, repo);
+
+    expect(result.code).toBe(0);
+    expect(snapshots(repo)).toHaveLength(2);
+  });
 });
