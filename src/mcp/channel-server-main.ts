@@ -1,6 +1,7 @@
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { getGitTopLevel, getOmcRoot } from '../lib/worktree-paths.js';
 import { hardenWindowsExeSearch } from '../utils/windows-search.js';
+import { registerMessageChannelTool } from './channel-message-tool.js';
 import { parseAllowedSenders } from './channel-gate.js';
 import { planChannelSourcesFromEnv, registerInboxSource, runChannelSources } from './channel-runtime.js';
 
@@ -21,6 +22,7 @@ async function main(): Promise<void> {
     plan,
     transport: new StdioServerTransport(),
     allowedSenders: parseAllowedSenders(process.env.OMC_CHANNEL_ALLOWED_SENDERS),
+    configure: (server) => registerMessageChannelTool(server, process.env),
   });
   process.exit(0);
 }

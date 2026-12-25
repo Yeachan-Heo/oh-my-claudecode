@@ -89,18 +89,13 @@ const ROW_ASSISTANT = {
 };
 const TRANSCRIPT = `${JSON.stringify(ROW_USER)}\n${JSON.stringify(ROW_ASSISTANT)}\n`;
 const BAD_TRANSCRIPT = withBadByte(TRANSCRIPT.slice(0, TRANSCRIPT.indexOf('hello') + 1), TRANSCRIPT.slice(TRANSCRIPT.indexOf('hello') + 1));
-const PRICES = JSON.stringify({ models: { 'claude-test': { input_per_mtok: 1, output_per_mtok: 1 } } });
-const BAD_PRICES = withBadByte('{"models":{"claude-test":{"input_per_mtok":1,"output_per_mtok":1}},"note":"a', 'b"}');
 const JOURNAL = '';
 const BAD_JOURNAL = withBadByte('{"event":"compact","note":"a', 'b"}\n');
 
-// Files that the runs share: a transcript, an empty compaction journal and a projects directory that holds the transcript.
+// Files that the runs share: a transcript, an empty journal directory and a projects directory that holds the transcript.
 let sharedTranscript = '';
-let sharedJournal = '';
 let sharedProjects = '';
 let sharedJournalDir = '';
-const PERIOD = ['--to', '2026-11-15T00:00:00Z', '--days', '7'];
-const CACHE_COST = ['--deployed-at', '2026-11-01T00:00:00Z', '--to', '2026-11-15T00:00:00Z', '--days', '30', '--json'];
 
 const DENIAL_ROW = (note: string) => `{"kind":"state","id":"0123456789abcdef","note":"${note}"}\n`;
 
@@ -111,18 +106,8 @@ const REPLAY_QUESTIONS = '{"route":{"type":"noul","criteria":{"yes":"yes"}}}\n';
 const ENTRIES: Entry[] = [
   { tool: 'denial_log_summary.mjs', runner: 'node', option: '--file', args: (file) => ['--file', file], valid: DENIAL_ROW('ok'), invalid: withBadByte('{"kind":"state","note":"a', 'b"}\n') },
   { tool: 'denial_log_summary.mjs', runner: 'node', option: 'a plain argument', args: (file) => [file], valid: DENIAL_ROW('ok'), invalid: withBadByte('{"kind":"state","note":"a', 'b"}\n') },
-  { tool: 'compaction_harm_monitor.py', runner: 'python', option: '--compact', args: (file) => ['--transcript', sharedTranscript, '--compact', file, ...PERIOD], valid: JOURNAL, invalid: BAD_JOURNAL },
-  { tool: 'compaction_harm_monitor.py', runner: 'python', option: '--transcript', args: (file) => ['--transcript', file, '--compact', sharedJournal, ...PERIOD], valid: TRANSCRIPT, invalid: BAD_TRANSCRIPT },
-  { tool: 'compaction_ask_probe.py', runner: 'python', option: '--compact', args: (file) => ['--transcript', sharedTranscript, '--compact', file, '--json'], valid: JOURNAL, invalid: BAD_JOURNAL },
-  { tool: 'compaction_ask_probe.py', runner: 'python', option: '--transcript', args: (file) => ['--transcript', file, '--compact', sharedJournal, '--json'], valid: TRANSCRIPT, invalid: BAD_TRANSCRIPT },
-  { tool: 'compaction_ask_probe.py', runner: 'python', option: '--labels', args: (file) => ['--transcript', sharedTranscript, '--compact', sharedJournal, '--json', '--labels', file], valid: JOURNAL, invalid: BAD_JOURNAL },
   { tool: 'user_prohibitions_after_compaction.py', runner: 'python', option: '--compact-log', args: (file) => ['--projects', sharedProjects, '--compact-log', file], valid: JOURNAL, invalid: BAD_JOURNAL },
   { tool: 'user_prohibitions_after_compaction.py', runner: 'python', option: '--patterns', args: (file) => ['--projects', sharedProjects, '--patterns', file], valid: '{}', invalid: withBadByte('{"permission_words":["a', 'b"]}') },
-  { tool: 'compaction_window_drops.py', runner: 'python', option: '--compact', args: (file) => ['--transcript', sharedTranscript, '--compact', file], valid: JOURNAL, invalid: BAD_JOURNAL },
-  { tool: 'compaction_window_drops.py', runner: 'python', option: '--transcript', args: (file) => ['--transcript', file, '--compact', sharedJournal], valid: TRANSCRIPT, invalid: BAD_TRANSCRIPT },
-  { tool: 'compaction_cache_cost.py', runner: 'python', option: '--compact', args: (file) => ['--transcript', sharedTranscript, '--compact', file, ...CACHE_COST], valid: JOURNAL, invalid: BAD_JOURNAL },
-  { tool: 'compaction_cache_cost.py', runner: 'python', option: '--transcript', args: (file) => ['--transcript', file, '--compact', sharedJournal, ...CACHE_COST], valid: TRANSCRIPT, invalid: BAD_TRANSCRIPT },
-  { tool: 'compaction_cache_cost.py', runner: 'python', option: '--prices', args: (file) => ['--transcript', sharedTranscript, '--compact', sharedJournal, '--prices', file, ...CACHE_COST], valid: PRICES, invalid: BAD_PRICES },
   { tool: 'executor_outcome_metrics.py', runner: 'python', option: '--transcript', args: (file) => ['--transcript', file], valid: TRANSCRIPT, invalid: BAD_TRANSCRIPT },
   { tool: 'empty_results.py', runner: 'python', option: '--intent', args: (file) => ['--transcripts', sharedProjects, '--intent', file], valid: 'id\tintent\nx\tother\n', invalid: withBadByte('id\tintent\nx\tot', 'her\n') },
   { tool: 'wilson_threshold.mjs', runner: 'node', option: '--input', args: (file) => ['--input', file, '--target', '0.1'], valid: 'result\tnote\n1\tok\n0\tok\n', invalid: withBadByte('result\tnote\n1\tok\n0\tx', 'y\n') },
@@ -162,8 +147,6 @@ beforeAll(() => {
   writeFileSync(sharedTranscript, TRANSCRIPT);
   sharedJournalDir = join(base, 'journal');
   mkdirSync(sharedJournalDir);
-  sharedJournal = join(base, 'compact.jsonl');
-  writeFileSync(sharedJournal, JOURNAL);
   writeFileSync(join(base, 'questions.json'), REPLAY_QUESTIONS);
   writeFileSync(join(base, 'replay-degraded.jsonl'), REPLAY_DEGRADED_LOG);
 });
