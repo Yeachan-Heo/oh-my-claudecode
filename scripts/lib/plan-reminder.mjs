@@ -45,11 +45,12 @@ export function planDirectories(directory, omcRoot) {
   return dirs;
 }
 
-// Plan reminder for a new session (opt-in OMC_PLAN_REMINDER=1). A plan that ExitPlanMode names, or a Write or Edit of a plan file,
-// is recorded as one JSON line in the project's state (state/plan-pointer.jsonl), which ties a plan in a shared directory to the
-// project that wrote it. On SessionStart with source "startup" the latest plan of the project is offered once per session, in
-// full (up to FULL_MAX_CHARS); with source "clear" only its pointer is offered, and only for a plan changed within the
-// OMC_PLAN_REMINDER_CLEAR_HOURS window. The block is claimed (marker written) only once the final context carries it.
+// Plan reminder for a new session (on by default; OMC_PLAN_REMINDER=0 turns it off). A plan that ExitPlanMode names, or a Write or Edit
+// of a plan file, is recorded as one JSON line in the project's state (state/plan-pointer.jsonl) with the branch of the checkout. That
+// ties a plan in a shared directory to the project that wrote it. On SessionStart with source "startup" or "clear" the latest plan of
+// the project is offered once per session: its name, path and next step, and in full (up to FULL_MAX_CHARS) only when it was written on
+// the current branch and has open steps. A finished plan is not offered; after "clear" only a plan changed within the
+// OMC_PLAN_REMINDER_CLEAR_HOURS window is. The block is claimed (marker written) only once the final context carries it.
 
 const PLAN_POINTER_FILE = 'plan-pointer.jsonl';
 const POINTER_MAX_BYTES = 64 * 1024;
@@ -59,16 +60,31 @@ const STALE_PLAN_MS = 14 * 24 * 60 * 60 * 1000;
 const HOUR_MS = 60 * 60 * 1000;
 const DEFAULT_CLEAR_HOURS = 12;
 const FULL_MAX_CHARS = 1800;
-const CLEAR_MAX_CHARS = 300;
-const SHORT_MAX_CHARS = 200;
+const SUMMARY_MAX_CHARS = 400;
 const TITLE_MAX_CHARS = 120;
 const READ_IT_CLOSING = 'Read it if the new task concerns it.';
 const FULL_CLOSING = 'Continue only if this plan matches the latest user request.';
-const NO_PROGRESS = { total: 0, completed: 0 };
 const SAFE_SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
 
+// On by default; OMC_PLAN_REMINDER=0 turns it off.
 export function planReminderEnabled(env) {
-  return env.OMC_PLAN_REMINDER === '1';
+  return env.OMC_PLAN_REMINDER !== '0';
+}
+
+// The branch of the checkout, read from HEAD without a git process (SessionStart must not start one). Null when detached or unknown.
+export function checkoutBranch(directory) {
+  try {
+    let gitDir = join(directory, '.git');
+    if (statSync(gitDir).isFile()) {
+      const gitdir = readFileSync(gitDir, 'utf-8').match(/^gitdir:\s*(.+)$/m)?.[1]?.trim();
+      if (!gitdir) return null;
+      gitDir = absolutePath(directory, gitdir);
+    }
+    const ref = readFileSync(join(gitDir, 'HEAD'), 'utf-8').trim().match(/^ref:\s*refs\/heads\/(.+)$/);
+    return ref ? ref[1] : null;
+  } catch {
+    return null;
+  }
 }
 
 export function planPointerPath(omcRoot) {
@@ -145,7 +161,7 @@ export function recordPlanPointer(omcRoot, { directory, sessionId, toolName, too
   if (path === null) return null;
   const file = planPointerPath(omcRoot);
   mkdirSync(dirname(file), { recursive: true });
-  appendFileSync(file, `${JSON.stringify({ path, session_id: sessionId || '', recorded_at: new Date().toISOString() })}\n`);
+  appendFileSync(file, `${JSON.stringify({ path, session_id: sessionId || '', branch: checkoutBranch(directory), recorded_at: new Date().toISOString() })}\n`);
   trimPointerFile(file);
   return path;
 }
@@ -251,22 +267,37 @@ const escapeEnvelope = (text) => text.replaceAll('</session-restore', '<\\/sessi
 function modifiedLine(mtimeMs, progress, clock = false) {
   const hours = Math.floor(Math.max(0, Date.now() - mtimeMs) / HOUR_MS);
   const steps = progress.total > 0 ? `, ${progress.completed} of ${progress.total} steps done` : '';
-  const ago = `${hours} h ago${steps}`;
-  return `Modified: ${clock ? `${new Date(mtimeMs).toISOString()}, ${ago}` : ago}`;
+  return `Modified: ${hours} h ago${steps}`;
 }
 
-// The pointer: the path, the title (when shown) and the modification time, in one envelope. Null when it is longer than max.
-function pointerText({ path, title, mtimeMs, progress, closing, max, clock = false }) {
-  const lines = [
+// The next step: the first line under the "Następny krok" heading, else the first open step. Null when the plan names none.
+function nextStepOf(content) {
+  const lines = content.split('\n');
+  const heading = lines.findIndex((line) => /^#{1,6}\s+Następny krok\s*$/.test(line));
+  if (heading !== -1) {
+    const line = lines.slice(heading + 1).find((text) => text.trim() !== '' && !/^#{1,6}\s/.test(text));
+    if (line !== undefined) return line.replace(/^[-*]\s*/, '').trim().slice(0, TITLE_MAX_CHARS);
+  }
+  const open = content.match(/^[-*]\s*\[ \]\s*(.+)$/m);
+  return open ? open[1].trim().slice(0, TITLE_MAX_CHARS) : null;
+}
+
+// The default text: the plan name, its path, the next step and the age, up to SUMMARY_MAX_CHARS. The next step is dropped first when the
+// text is too long. Null when even the name and the path do not fit.
+function summaryText({ path, title, nextStep, mtimeMs, progress }) {
+  const build = (step) => [
     '<session-restore kind="plan">',
     `Plan file: ${escapeEnvelope(path)}`,
-    title ? `Title: ${escapeEnvelope(title)}` : null,
-    modifiedLine(mtimeMs, progress, clock),
-    closing,
+    `Title: ${escapeEnvelope(title)}`,
+    step === null ? null : `Next step: ${escapeEnvelope(step)}`,
+    modifiedLine(mtimeMs, progress),
+    READ_IT_CLOSING,
     '</session-restore>',
-  ].filter((line) => line !== null);
-  const text = lines.join('\n');
-  return text.length <= max ? text : null;
+  ].filter((line) => line !== null).join('\n');
+  const withStep = build(nextStep);
+  if (withStep.length <= SUMMARY_MAX_CHARS) return withStep;
+  const bare = build(null);
+  return bare.length <= SUMMARY_MAX_CHARS ? bare : null;
 }
 
 // The plan with its content, up to FULL_MAX_CHARS. A longer plan keeps its headings and its beginning.
@@ -292,29 +323,22 @@ function fullPlanText({ path, content, mtimeMs, progress }) {
   return `${head}${body}${tail}`;
 }
 
-function startupTexts(plan) {
-  const stale = Date.now() - plan.mtimeMs > STALE_PLAN_MS;
+// The start texts of a plan. A plan older than maxAgeMs and a finished plan give nothing. The full plan is offered only when the plan was
+// written on the current branch and has open steps; otherwise the summary alone.
+function planTexts(plan, { sameBranch, maxAgeMs }) {
+  if (Date.now() - plan.mtimeMs > maxAgeMs) return { full: null, short: null };
   const progress = countSteps(plan.content);
+  if (progress.total > 0 && progress.completed === progress.total) return { full: null, short: null };
+  const open = progress.completed < progress.total;
   return {
-    full: stale ? null : fullPlanText({ ...plan, progress }),
-    short: pointerText({
+    full: sameBranch && open ? fullPlanText({ ...plan, progress }) : null,
+    short: summaryText({
       path: plan.path,
-      title: stale ? null : planTitle(plan.content, plan.path),
+      title: planTitle(plan.content, plan.path),
+      nextStep: nextStepOf(plan.content),
       mtimeMs: plan.mtimeMs,
-      progress: stale ? NO_PROGRESS : progress,
-      closing: READ_IT_CLOSING,
-      max: SHORT_MAX_CHARS,
+      progress,
     }),
-  };
-}
-
-// After /clear only the pointer is offered, and only for a plan changed within the window. Nothing of the plan's content.
-function clearTexts(plan, windowMs) {
-  if (Date.now() - plan.mtimeMs > windowMs) return { full: null, short: null };
-  const title = planTitle(plan.content, plan.path);
-  return {
-    full: pointerText({ path: plan.path, title, mtimeMs: plan.mtimeMs, progress: NO_PROGRESS, closing: READ_IT_CLOSING, max: CLEAR_MAX_CHARS, clock: true }),
-    short: pointerText({ path: plan.path, title: null, mtimeMs: plan.mtimeMs, progress: NO_PROGRESS, closing: READ_IT_CLOSING, max: SHORT_MAX_CHARS }),
   };
 }
 
@@ -364,7 +388,8 @@ export function preparePlanReminder({ directory, omcRoot, data, env }) {
   } catch {
     return null;
   }
-  const texts = source === 'clear' ? clearTexts(plan, clearWindowMs(env)) : startupTexts(plan);
+  const sameBranch = writer?.branch != null && writer.branch === checkoutBranch(directory);
+  const texts = planTexts(plan, { sameBranch, maxAgeMs: source === 'clear' ? clearWindowMs(env) : STALE_PLAN_MS });
   if (texts.full === null && texts.short === null) return null;
   return {
     id: 'plan-reminder',
