@@ -1,3 +1,4 @@
+/* global performance */
 /**
  * Channel stream, hook side (scripts/lib/progress-draft.mjs and
  * scripts/channel-stream-hook.mjs). With OMC_CHANNEL_STREAM unset every hook
