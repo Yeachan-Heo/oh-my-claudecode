@@ -64,4 +64,16 @@ describe('git integrity digest covers config keys that run programs', () => {
     appendFileSync(join(repo, '.git', 'extra.cfg'), '\tsshcommand = echo extra\n');
     expect(gitDigest(repo).digest, 'a change of the included file').not.toBe(afterInclude.digest);
   });
+
+  it('an include path in quotes or followed by a comment is read as git reads it', () => {
+    appendFileSync(join(repo, '.git', 'quoted.cfg'), '[core]\n\tpager = echo quoted\n');
+    appendFileSync(join(repo, '.git', 'comment.cfg'), '[core]\n\tpager = echo comment\n');
+    appendFileSync(join(repo, '.git', 'config'), '[include]\n\tpath = "quoted.cfg" # a comment\n[include]\n\tpath = comment.cfg ; a comment\n');
+    const before = gitDigest(repo);
+    appendFileSync(join(repo, '.git', 'quoted.cfg'), '\tsshcommand = echo quoted\n');
+    expect(gitDigest(repo).digest, 'a change of the quoted include path').not.toBe(before.digest);
+    const afterQuoted = gitDigest(repo);
+    appendFileSync(join(repo, '.git', 'comment.cfg'), '\tsshcommand = echo comment\n');
+    expect(gitDigest(repo).digest, 'a change of the include path followed by a comment').not.toBe(afterQuoted.digest);
+  });
 });

@@ -22,6 +22,11 @@ const MAX_INCLUDE_DEPTH = 5;
 const LEAD_MAINTENANCE = new Set(['info/refs']);
 
 const sha256 = (data) => createHash('sha256').update(data).digest('hex');
+// The path of an include.path value as git reads it: a quoted value loses its quotes (\" and \\ are unescaped), an unquoted one loses a comment after # or ;.
+const includePath = (value) => {
+  const quoted = /^"((?:[^"\\]|\\.)*)"/.exec(value);
+  return quoted ? quoted[1].replace(/\\(["\\])/g, '$1') : value.replace(/\s*[#;].*$/, '').trim();
+};
 
 function gitDigest(cwd) {
   let common;
@@ -77,7 +82,8 @@ function gitDigest(cwd) {
       const key = `${section}.${entry[1].toLowerCase()}`;
       if (TOLERATED_CONFIG_KEYS.test(key)) continue;
       const value = entry[2] === undefined ? undefined : entry[2].trim();
-      if (value && /^include(if\..*)?\.path$/.test(key)) includes.push(value);
+      const include = value && /^include(if\..*)?\.path$/.test(key) ? includePath(value) : '';
+      if (include) includes.push(include);
       lines.push(value === undefined ? key : `${key} = ${value}`);
     }
     lines.sort();
