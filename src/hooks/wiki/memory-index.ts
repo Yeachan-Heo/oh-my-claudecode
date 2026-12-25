@@ -1,7 +1,8 @@
 /**
  * Memory index: a derived SQLite FTS5 database per project over wiki
  * pages, project memory notes and directives, and the notepad. With
- * OMC_EMBED_URL set, it also keeps one vector per text.
+ * OMC_EMBED_URL set, it also keeps one vector per text. An off-record session (docs/JEV.md) uses keyword search only:
+ * it sends no text to the embedding provider.
  *
  * The index is read only when OMC_MEMORY_INDEX=1. It is rebuilt when the source
  * files change (name, size and mtime of each file), into a temporary file that
@@ -11,7 +12,7 @@
  */
 
 import { createHash, randomBytes } from 'crypto';
-import { existsSync, readFileSync, readdirSync, renameSync, rmSync, statSync } from 'fs';
+import { existsSync, readFileSync, readdirSync, renameSync, rmdirSync, rmSync, statSync } from 'fs';
 import { basename, dirname, join } from 'path';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { getLegacyOmcDir } from '../../utils/paths.js';
@@ -22,6 +23,7 @@ import {
   readEmbedConfig,
   type EmbedConfig,
 } from '../../lib/embed-client.js';
+import { isOffRecordEgress } from '../../../scripts/lib/off-record-gate.mjs';
 import { getNotepadPath, readNotepad } from '../notepad/index.js';
 import { loadProjectMemory, readableMemoryPath } from '../project-memory/storage.js';
 import { historyEnabled } from './history.js';
@@ -46,6 +48,12 @@ const RRF_K = 60;
 
 /** Texts per embedding request while the index is built. */
 const EMBED_BATCH = 32;
+
+/**
+ * Meta key holding the vector size the endpoint answered with when it differs from the stored one. Vector search
+ * stays paused until a forced rebuild drops the meta table, so the endpoint is not called again for each search.
+ */
+const DIM_PAUSED_KEY = 'embed_dim_paused';
 
 /** Preview window: at most this many characters, with this many of them before the hit. */
 const PREVIEW_CHARS = 500;
@@ -172,10 +180,18 @@ export function memoryVectorState(root: string): MemoryVectorState {
     return { state: 'empty', model: null, configuredModel: config.model };
   }
   try {
-    const stored = metaValue(store.db, 'embed_model');
+    let stored: string | null;
+    let dimensionPaused: string | null;
+    try {
+      stored = metaValue(store.db, 'embed_model');
+      dimensionPaused = metaValue(store.db, DIM_PAUSED_KEY);
+    } catch {
+      // A file without the meta table is reported as empty, as a file that is not a database is.
+      return { state: 'empty', model: null, configuredModel: config.model };
+    }
     if (stored === null) return { state: 'empty', model: null, configuredModel: config.model };
     return {
-      state: stored === config.model ? 'ok' : 'paused',
+      state: stored === config.model && dimensionPaused === null ? 'ok' : 'paused',
       model: stored,
       configuredModel: config.model,
     };
@@ -187,11 +203,12 @@ export function memoryVectorState(root: string): MemoryVectorState {
 /**
  * Whether better-sqlite3 loads and the FTS5 extension is compiled in, with the
  * reason when not. Opens a probe file under the index directory and removes it;
- * the directory is removed too when the probe created it.
+ * the directory is removed too when the probe created it and nothing else is in it.
  */
 export function memoryIndexProbe(root: string): { ok: true } | { ok: false; reason: string } {
-  const probePath = join(getOmcRoot(root), 'state', 'index', '.probe.db');
-  const created = !existsSync(join(getOmcRoot(root), 'state', 'index'));
+  const indexDir = join(getOmcRoot(root), 'state', 'index');
+  const probePath = join(indexDir, '.probe.db');
+  const created = !existsSync(indexDir);
   try {
     openFtsDatabase(probePath).close();
     return { ok: true };
@@ -200,7 +217,14 @@ export function memoryIndexProbe(root: string): { ok: true } | { ok: false; reas
     throw error;
   } finally {
     for (const path of [probePath, `${probePath}-wal`, `${probePath}-shm`]) rmSync(path, { force: true });
-    if (created) rmSync(join(getOmcRoot(root), 'state', 'index'), { recursive: true, force: true });
+    if (created) {
+      // rmdir refuses a directory that still holds a file, such as a memory.db another process created meanwhile.
+      try {
+        rmdirSync(indexDir);
+      } catch {
+        // Not empty, or already gone.
+      }
+    }
   }
 }
 
@@ -675,8 +699,12 @@ function decodeVector(blob: Buffer): Float32Array {
   return new Float32Array(new Uint8Array(blob).buffer);
 }
 
-/** The embedding configuration, or null when vectors are off. A bad configuration turns them off with one warning. */
+/**
+ * The embedding configuration, or null when vectors are off: in an off-record session, and for a bad configuration (one warning).
+ * Every embedding request goes through here, so the off-record gate covers the index build and both query paths.
+ */
 function configuredEmbedding(): EmbedConfig | null {
+  if (isOffRecordEgress({ sessionId: process.env.CLAUDE_CODE_SESSION_ID })) return null;
   try {
     return readEmbedConfig();
   } catch (error) {
@@ -689,7 +717,8 @@ function configuredEmbedding(): EmbedConfig | null {
  * Embed the documents in the index that have no vector yet for the configured model. It runs on every
  * open, so a vector missing after a failed or skipped fill, or after the endpoint was configured later,
  * is filled by the next query or `omc memory index`. A stored model that differs from the configured one
- * is not re-embedded here: a model change waits for `omc memory index --force`. This rule follows
+ * is not re-embedded here: a model change waits for `omc memory index --force`, and so does a vector size that
+ * differs from the stored one (latched in the meta table by the first request that shows it). This rule follows
  * openclaw docs/concepts/memory-builtin.md (MIT).
  */
 async function fillVectors(db: FtsDatabase['db']): Promise<void> {
@@ -697,6 +726,7 @@ async function fillVectors(db: FtsDatabase['db']): Promise<void> {
   if (!config) return;
   const storedModel = metaValue(db, 'embed_model');
   if (storedModel !== null && storedModel !== config.model) return;
+  if (metaValue(db, DIM_PAUSED_KEY) !== null) return;
 
   const rows = db.prepare(`
     SELECT d.text_sha256 AS sha, d.title AS title, d.aliases AS aliases, d.tags AS tags, d.content AS content
@@ -734,7 +764,10 @@ async function fillVectors(db: FtsDatabase['db']): Promise<void> {
     const dim = accepted[0]?.vector.length;
     if (dim !== undefined) {
       const storedDim = metaValue(db, 'embed_dim');
-      if (storedDim !== null && Number(storedDim) !== dim) return;
+      if (storedDim !== null && Number(storedDim) !== dim) {
+        setMeta(db, DIM_PAUSED_KEY, String(dim));
+        return;
+      }
     }
     db.transaction(() => {
       if (dim !== undefined) {
@@ -1079,6 +1112,7 @@ async function embedQuery(db: FtsDatabase['db'], queryText: string): Promise<Que
   if (storedModel !== null && storedModel !== config.model) {
     return { vector: null, paused: true, model: config.model };
   }
+  if (metaValue(db, DIM_PAUSED_KEY) !== null) return { vector: null, paused: true, model: config.model };
   let vector: number[];
   try {
     [vector] = await embedTexts(config, [queryText]);
@@ -1088,6 +1122,7 @@ async function embedQuery(db: FtsDatabase['db'], queryText: string): Promise<Que
   }
   const storedDim = metaValue(db, 'embed_dim');
   if (storedDim !== null && Number(storedDim) !== vector.length) {
+    setMeta(db, DIM_PAUSED_KEY, String(vector.length));
     return { vector: null, paused: true, model: config.model };
   }
   return { vector: Float32Array.from(vector), paused: false, model: config.model };
