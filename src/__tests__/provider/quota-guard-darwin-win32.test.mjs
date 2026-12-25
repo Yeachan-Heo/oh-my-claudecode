@@ -7,14 +7,14 @@ import { spawn } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, URL } from 'node:url';
 import { makeTmp } from '../provider/_helpers.mjs';
 
 const require = createRequire(import.meta.url);
 const { stopMatching } = require(fileURLToPath(new URL('../../../scripts/provider/provider-quota-guard.cjs', import.meta.url)));
 
 const MARKER = `win32-quota-stop-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
-const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const pause = (ms) => new Promise((resolve) => globalThis.setTimeout(resolve, ms));
 
 describe.runIf(process.platform === 'darwin' || process.platform === 'win32')('quota guard stops marked processes off Linux', () => {
   let tmp;
