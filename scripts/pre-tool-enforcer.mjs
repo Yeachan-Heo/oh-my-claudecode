@@ -4144,7 +4144,7 @@ async function evaluateSandboxGuard(toolName, data, stateDir, sessionGuard, dire
   return null;
 }
 
-// Opt-in role Bash guard (OMC_ROLE_BASH_GUARD=shadow|deny; roles in OMC_ROLE_BASH_GUARD_ROLES, see role-bash-guard.mjs). A call of a
+// Role Bash guard (OMC_ROLE_BASH_GUARD=shadow|deny|off, shadow by default; roles in OMC_ROLE_BASH_GUARD_ROLES, see role-bash-guard.mjs). A call of a
 // role in the map that the profile judges adds one row to role-bash-guard.jsonl: allow, would-deny (shadow) or deny (deny mode,
 // which refuses the call; a PowerShell call is only logged). Tools the profile does not judge, and calls without a listed agent_type, add no row.
 function evaluateRoleBashGuard(toolName, data, stateDir) {
@@ -4705,7 +4705,7 @@ async function main() {
       }
     }
 
-    // Opt-in role Bash guard (OMC_ROLE_BASH_GUARD): the read-only and verify profiles for the roles in OMC_ROLE_BASH_GUARD_ROLES.
+    // Role Bash guard (OMC_ROLE_BASH_GUARD, shadow by default): the read-only and verify profiles for the roles in OMC_ROLE_BASH_GUARD_ROLES.
     const roleBashDeny = evaluateRoleBashGuard(toolName, data, stateDir);
     if (roleBashDeny) {
       roleBashDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('role-bash-guard', roleBashDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
