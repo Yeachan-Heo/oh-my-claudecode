@@ -2039,7 +2039,7 @@ function isAdvisoryChildAlive(child) {
 
 // Sends one step to an advisory child that serves several steps; resolves when the reply with the same id arrives. The result is
 // { value } for a reply (value is null when the step failed inside the child), and null when the step is refused for its budget,
-// runs past it, or the child exits or fails first.
+// runs past it, its send throws, or the child exits or fails first.
 let advisoryStepId = 0;
 function sendAdvisoryStep(child, step, options, budgetMs) {
   if (!child || !stepHasBudget(budgetMs)) return Promise.resolve(null);
@@ -2062,7 +2062,12 @@ function sendAdvisoryStep(child, step, options, budgetMs) {
     child.on('exit', lost);
     child.on('error', lost);
     child.on('disconnect', lost);
-    child.send({ id, step, options, deadline: Date.now() + budgetMs, budgetMs }, () => {});
+    try {
+      child.send({ id, step, options, deadline: Date.now() + budgetMs, budgetMs }, () => {});
+    } catch {
+      // A send that throws (no channel, or the child refused the message) is a step with no result, as a lost child is.
+      finish(null);
+    }
   });
 }
 
@@ -2081,13 +2086,7 @@ async function absorbedAdvisoryMessages(location, sessionId) {
 async function absorbedRescan(directory, sessionId) {
   if (!stepHasBudget(ABSORBED_STEP_BUDGET_MS)) return null;
   const child = forkAdvisoryChild();
-  let answered = null;
-  try {
-    answered = await sendAdvisoryStep(child, 'rescan', { directory, sessionId }, ABSORBED_STEP_BUDGET_MS);
-  } catch {
-    // A throw from child.send is a refused rescan. The child is disconnected below, so it does not keep the hook alive.
-  }
-  if (answered) return child;
+  if (await sendAdvisoryStep(child, 'rescan', { directory, sessionId }, ABSORBED_STEP_BUDGET_MS)) return child;
   disconnectAdvisoryChild(child);
   return null;
 }

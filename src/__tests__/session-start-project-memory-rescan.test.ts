@@ -58,20 +58,22 @@ describe("session-start with stale project memory", () => {
       expect(runHook(projectDir)).toContain("[LLM Wiki: 1 pages at .omc/wiki/]");
     }));
 
-  it("shows the wiki index when sending the rescan throws", () =>
+  it.each(["rescan", "wiki"])("shows the wiki index when sending the %s step throws", (step) =>
     withProject((projectDir, runHook) => {
       const moduleDir = join(projectDir, "dist", "hooks", "project-memory");
       mkdirSync(moduleDir, { recursive: true });
       writeFileSync(join(moduleDir, "index.js"), "exports.registerProjectMemoryContext = async () => {};");
-      // The send of the rescan child throws: no rescan result, so wiki gets a child of its own and the hook still ends.
+      // The send of the step named by OMC_THROW_STEP throws: no result for it, so wiki gets a child of its own and the hook still ends.
       writeFileSync(join(projectDir, "send-throws.cjs"), `
         const childProcess = require("node:child_process");
         const fork = childProcess.fork;
         childProcess.fork = function (...args) {
           const child = fork.apply(this, args);
           const send = child.send;
+          let rescanSent = false;
           child.send = function (message, ...rest) {
-            if (message?.step === "rescan") throw new Error("send refused");
+            if (message?.step === "rescan") rescanSent = true;
+            if (message?.step === (process.env.OMC_THROW_STEP ?? "rescan") && (message.step === "rescan" || rescanSent)) throw new Error("send refused");
             return send.call(this, message, ...rest);
           };
           return child;
@@ -82,7 +84,7 @@ describe("session-start with stale project memory", () => {
       writeFileSync(join(projectDir, ".omc", "wiki", "setup-notes.md"), "---\ntitle: Setup notes\ncategory: setup\n---\n\nBuild with pnpm.\n");
       writeFileSync(join(projectDir, ".omc", "wiki", "index.md"), "# Wiki Index\n\n## setup\n\n- [Setup notes](setup-notes.md) - Build with pnpm.\n");
       expect(runHook(projectDir)).toContain("[LLM Wiki: 1 pages at .omc/wiki/]");
-    }, { NODE_OPTIONS: "--require=./send-throws.cjs" }));
+    }, { NODE_OPTIONS: "--require=./send-throws.cjs", OMC_THROW_STEP: step }));
 
   it("lets a timed-out rescan release its lock in finally", () =>
     withProject(async (projectDir, runHook) => {
