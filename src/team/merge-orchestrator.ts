@@ -35,7 +35,7 @@
 //      avoids interleaving with worker/leader event streams that have different
 //      consumers and retention rules.
 //
-//   2. The leader inbox is written on conflict (merge or rebase) and on
+//   2. The leader inbox is written on conflict, blocked publication and on
 //      teardown (drain audit) only — NOT on every merge success. Successful
 //      merges are recorded in `orchestrator-events.jsonl` and don't need to
 //      page the leader. This keeps the leader inbox actionable instead of a
@@ -140,6 +140,7 @@ interface WorkerEntry {
   rebaseBaseSha?: string;
   rebase?: { originalSha: string; onto?: string };
   consecutiveFailures: number;
+  publicationBlocker?: string;
 }
 
 interface WorkerTips {
@@ -316,16 +317,18 @@ function isWorktreeRegistered(repoRoot: string, wtPath: string): boolean {
 function ensureMergerWorktree(repoRoot: string, mergerPath: string, leaderBranch: string): void {
   ensureDirWithMode(dirname(mergerPath));
   if (existsSync(mergerPath) && isWorktreeRegistered(repoRoot, mergerPath)) return;
-  gitOutput(repoRoot, 'worktree', 'add', '--detach', mergerPath, `refs/heads/${leaderBranch}`);
+  gitOutput(repoRoot, 'worktree', 'add', '--force', '--detach', mergerPath, `refs/heads/${leaderBranch}`);
 }
 
 function leaderBlocker(repoRoot: string, leaderBranch: string): string | undefined {
   const gitDir = gitOutput(repoRoot, 'rev-parse', '--absolute-git-dir');
   const operation = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_START',
     'rebase-merge', 'rebase-apply', 'sequencer'].find(marker => existsSync(join(gitDir, marker)));
-  if (operation) return `Git operation in progress: ${operation}`;
-  if (gitOutput(repoRoot, 'status', '--porcelain', '--untracked-files=no')) return 'Leader has tracked changes';
-  if (gitOutput(repoRoot, 'branch', '--show-current') !== leaderBranch) return 'Leader branch changed';
+  if (operation) return `Finish the Git operation indicated by ${operation}.`;
+  if (gitOutput(repoRoot, '--no-optional-locks', 'status', '--porcelain', '--untracked-files=no')) {
+    return 'Commit or set aside your tracked changes.';
+  }
+  if (gitOutput(repoRoot, 'branch', '--show-current') !== leaderBranch) return `Switch back to ${leaderBranch}.`;
 }
 
 function fetchLeaderBranch(worktreePath: string, leaderBranch: string): void {
@@ -485,6 +488,7 @@ export async function startMergeOrchestrator(
     if (isAncestor(workerSha, leaderSha)) {
       entry.baseSha = workerSha;
       entry.consecutiveFailures = 0;
+      entry.publicationBlocker = undefined;
       return 'integrated';
     }
     if (isInheritedTip(entry, workerSha)) return 'inherited';
@@ -623,6 +627,20 @@ export async function startMergeOrchestrator(
     });
   }
 
+  async function reportBlocked(entry: WorkerEntry, reason: string): Promise<PendingReason> {
+    entry.consecutiveFailures += 1;
+    if (entry.publicationBlocker !== reason) {
+      const notified = Array.from(workers.values()).some(worker => worker.publicationBlocker === reason);
+      entry.publicationBlocker = reason;
+      await logEvent({ type: 'publication_blocked', worker: entry.workerName, reason });
+      if (!notified && ownsService()) {
+        const message = `## Auto-merge blocked on ${leaderBranchName}\n\n${reason}\n\nWorker commits remain on their branches.`;
+        await appendToLeaderInbox(config.teamName, message, config.cwd).catch(() => undefined);
+      }
+    }
+    return 'publication-blocked';
+  }
+
   async function processWorker(entry: WorkerEntry, deadline?: number): Promise<PendingReason | undefined> {
     return mutex(async () => {
       if (!canProcess(entry, deadline)) return 'drain-timeout';
@@ -673,6 +691,8 @@ export async function startMergeOrchestrator(
         }
 
         if (status === 'eligible') {
+          const blocker = leaderBlocker(config.repoRoot, leaderBranchName);
+          if (blocker) return reportBlocked(entry, blocker);
           await logEvent({ type: 'merge_attempted', worker: entry.workerName, data: { targetSha: workerSha } });
           if (!tipsMatch(entry, tips)) {
             return 'worker-base-unknown';
@@ -734,24 +754,28 @@ export async function startMergeOrchestrator(
         // Keep the verified base on refusal so the same worker tip can be retried.
         try {
           const blocker = leaderBlocker(config.repoRoot, leaderBranchName);
-          if (blocker) throw new Error(blocker);
-          if (!tipsMatch(entry, tips)) throw new Error('Leader or worker tip changed');
+          if (blocker) return reportBlocked(entry, blocker);
+          if (!tipsMatch(entry, tips)) return reportBlocked(entry, 'Leader or worker tip changed. The next attempt will use the new tips.');
           if (rebaseStateDir(wtPath) || isHookPaused(wtPath)) return 'rebase-in-progress';
           if (!canProcess(entry, deadline)) return 'drain-timeout';
           gitOutput(config.repoRoot, 'merge', '--ff-only', '--no-autostash', '--no-overwrite-ignore', candidate);
         } catch (err) {
-          await logEvent({
-            type: 'publication_blocked', worker: entry.workerName,
-            reason: err instanceof Error ? err.message : String(err),
-          });
-          return 'publication-blocked';
+          const stderr = String((err as { stderr?: unknown }).stderr ?? '').trim();
+          return reportBlocked(entry, stderr || (err instanceof Error ? err.message : String(err)));
         }
 
         // A leader post-merge hook can undo publication before Git returns.
         entry.baseSha = undefined;
+        const branch = gitOutput(config.repoRoot, 'branch', '--show-current');
+        if (branch !== leaderBranchName) {
+          const head = gitOutput(config.repoRoot, 'rev-parse', 'HEAD');
+          return reportBlocked(entry, `Checkout changed during publication. Inspect ${branch || 'detached HEAD'} at ${head} ` +
+            `and ${leaderBranchName} before continuing. The candidate was ${candidate}.`);
+        }
         if (gitRevParseHead(config.repoRoot, leaderBranchName) !== candidate) return 'worker-base-unknown';
         entry.baseSha = workerSha;
         entry.consecutiveFailures = 0;
+        entry.publicationBlocker = undefined;
         await logEvent({
           type: 'merge_succeeded',
           worker: entry.workerName,

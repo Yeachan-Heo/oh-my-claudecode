@@ -268,7 +268,7 @@ describe('Git process construction', () => {
       }
       expect(mocks.calls).toContainEqual(expect.objectContaining({
         cmd: 'git',
-        args: ['worktree', 'add', '--detach', expect.any(String), `refs/heads/${cfg.leaderBranch}`],
+        args: ['worktree', 'add', '--force', '--detach', expect.any(String), `refs/heads/${cfg.leaderBranch}`],
         cwd: repoRoot,
         options: expect.objectContaining({ stdio: 'pipe', windowsHide: true }),
       }));
@@ -547,6 +547,30 @@ describe('commit watcher + auto-merge', () => {
     }
   });
 
+  it('reports the unexpected branch when checkout races the fast-forward', async () => {
+    const repoRoot = makeRepoRoot();
+    try {
+      const cfg = { ...defaultConfig(repoRoot), pollIntervalMs: 60_000 };
+      let branch = cfg.leaderBranch;
+      on((args, cwd) => cwd === repoRoot && args[0] === 'branch', () => branch);
+      on((args) => args[0] === 'merge' && args.includes('--ff-only'), () => {
+        branch = 'other';
+        return '';
+      });
+      defaultHappyPath(repoRoot, cfg.leaderBranch);
+      on((args) => args[1] === 'refs/heads/omc-team/demo-team/alice', () => 'worker-tip');
+      const handle = await startMergeOrchestrator(cfg);
+      await handle.registerWorker('alice', leaderHeadSha);
+      const result = await handle.drainAndStop();
+      expect(branch).toBe('other');
+      expect(result.unmerged).toHaveLength(1);
+      const inbox = omcPath(repoRoot, 'state', 'team', cfg.teamName, 'leader', 'inbox.md');
+      expect(readFileSync(inbox, 'utf8')).toContain('other');
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+
   it('prepares a detached candidate and fast-forwards only in the leader', async () => {
     const repoRoot = makeRepoRoot();
     try {
@@ -575,6 +599,10 @@ describe('commit watcher + auto-merge', () => {
       expect(mocks.calls).toContainEqual(expect.objectContaining({
         cwd: handle.getState().mergerWorktreePath,
         args: ['checkout', '--detach', '--force', leaderHeadSha],
+      }));
+      expect(mocks.calls).toContainEqual(expect.objectContaining({
+        cwd: repoRoot,
+        args: ['--no-optional-locks', 'status', '--porcelain', '--untracked-files=no'],
       }));
       expect(mocks.calls).toContainEqual(expect.objectContaining({
         cwd: repoRoot,
@@ -691,6 +719,30 @@ describe('commit watcher + auto-merge', () => {
 
       await handle.drainAndStop();
     } finally {
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('backs off blocked workers on timer ticks but drains immediately', async () => {
+    const repoRoot = makeRepoRoot();
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      const cfg = defaultConfig(repoRoot);
+      let dirty = true;
+      on(args => args.includes('status'), () => dirty ? ' M README.md' : '');
+      defaultHappyPath(repoRoot, cfg.leaderBranch);
+      on(args => args[1] === 'refs/heads/omc-team/demo-team/alice', () => 'worker-tip');
+      const handle = await startMergeOrchestrator(cfg);
+      await handle.registerWorker('alice', leaderHeadSha);
+      await handle.pollOnce();
+      const callsAfterBlock = mocks.calls.length;
+      await vi.advanceTimersByTimeAsync(cfg.pollIntervalMs!);
+      expect(mocks.calls).toHaveLength(callsAfterBlock);
+      dirty = false;
+      expect(await handle.drainAndStop()).toEqual({ unmerged: [] });
+      expect(mocks.calls.some(call => call.args.includes('--ff-only'))).toBe(true);
+    } finally {
+      vi.useRealTimers();
       rmSync(repoRoot, { recursive: true, force: true });
     }
   });
@@ -1327,7 +1379,7 @@ describe('leader ref prefix and merger reuse', () => {
 
       expect(mocks.calls).toContainEqual(expect.objectContaining({
         cmd: 'git',
-        args: ['worktree', 'add', '--detach', expect.any(String), cfg.leaderBranch],
+        args: ['worktree', 'add', '--force', '--detach', expect.any(String), cfg.leaderBranch],
       }));
     } finally {
       rmSync(repoRoot, { recursive: true, force: true });

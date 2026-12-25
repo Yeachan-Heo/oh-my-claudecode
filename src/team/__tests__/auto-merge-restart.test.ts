@@ -101,6 +101,17 @@ describe('M6: restart recovery', () => {
     }
   });
 
+  it('recreates a missing registered merger on detached HEAD after restart', async () => {
+    const handle = await start();
+    const merger = handle.getState().mergerWorktreePath;
+    await drain(handle);
+    rmSync(merger, { recursive: true });
+
+    await start();
+    expect(git(merger, 'branch', '--show-current')).toBe('');
+    expect(git(merger, 'rev-parse', 'HEAD')).toBe(fixture.getBranchSha(config.leaderBranch));
+  });
+
   it('recoverFromRestart delivers orphan-rebase mailbox to affected worker', async () => {
     // Simulate an orphaned rebase state for worker-1 using the real gitdir
     // path. In a real git worktree `.git` remains a file.
@@ -636,6 +647,31 @@ describe('M6: restart recovery', () => {
       unmerged: [{ workerName: worker.workerName, reason: 'worker-base-unknown' }],
     });
     expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+  });
+
+  it('skips candidate hooks and notifies the leader once per blocker until recovery', async () => {
+    const { repoRoot } = config;
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const sha = await fixture.commitFile('worker-1', 'result.txt', 'worker');
+    const hook = installGitHook('post-merge', 'echo merged >> "$0.calls"');
+    const inbox = () => readFileSync(join(repoRoot, '.omc', 'state', 'team', config.teamName, 'leader', 'inbox.md'), 'utf8');
+    writeFileSync(join(repoRoot, 'README.md'), 'local');
+    await handle.pollOnce();
+    await handle.pollOnce();
+    expect.soft(existsSync(hook + '.calls')).toBe(false);
+    expect.soft(events().filter(event => event.type === 'merge_attempted')).toHaveLength(0);
+    expect.soft(events().filter(event => event.type === 'publication_blocked')).toHaveLength(1);
+    expect.soft(inbox().match(/commit.*tracked changes/gi)).toHaveLength(1);
+
+    git(repoRoot, 'restore', 'README.md');
+    const marker = join(repoRoot, '.git', 'CHERRY_PICK_HEAD');
+    writeFileSync(marker, sha + '\n');
+    await handle.pollOnce();
+    expect.soft(inbox()).toContain('CHERRY_PICK_HEAD');
+    rmSync(marker);
+    await handle.pollOnce();
+    expect(ancestryStatus(sha)).toBe(0);
   });
 
   it.each(['staged', 'unstaged', 'untracked', 'cherry-pick'])(
