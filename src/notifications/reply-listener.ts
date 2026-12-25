@@ -530,7 +530,6 @@ export function unreadFollowThroughSources(
   }
   return policy.sources.filter((source) => !readable.has(source));
 }
-
 /**
  * Build daemon config from notification config.
  * Derives bot tokens, channel IDs, and reply settings from getNotificationConfig().
@@ -885,7 +884,6 @@ function recordRoomMessage(route: ReplyRoute, message: InboundMessage): void {
     log(`WARN: room ${route.platform}:${route.chat} message ${message.messageId} was not recorded: ${redactTokens(String(error))}`);
   }
 }
-
 /** A match whose route's session has a pane: the only kind of match a message is accepted into. */
 type PanedMatch = RouteMatch & { paneId: string };
 
@@ -945,6 +943,7 @@ export function startAdapterInbound(
  * Handle one message of a chat adapter: the sender gate, deduplication, then a reply to a registered notification
  * (approval or injection) or the chat route. A message with no route is logged and injects nothing.
  */
+
 async function handleAdapterMessage(
   message: InboundMessage,
   config: ReplyListenerDaemonConfig,

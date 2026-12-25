@@ -74,6 +74,7 @@ import { observationIndexLines, INDEX_ROWS } from './lib/observation-index.mjs';
 import { clearBridgeContext } from './lib/memory-bridge.mjs';
 import { closeEvents, eventsDbPath, observationRows, observationsOn, openEvents, unmarkSessionEnded } from './lib/observation-store.mjs';
 import { shouldRegisterSkillCuratorSession, shouldSpawnSkillCuratorChild } from './lib/skill-curator-spawn.mjs';
+
 import { SEMANTIC_INDEX_BUILD_FLAG, startSemanticIndexBuild } from './lib/semantic-index-start.mjs';
 import { spendAlertMessage } from './lib/spend-alert.mjs';
 import { batchDeliver } from './lib/batch-deliver.mjs';
@@ -2195,6 +2196,9 @@ async function externalStartMessage(directory, deadline) {
 
 const EXTERNAL_START_MAX_MS = 3000;
 
+function settledStep(step) {
+  return step.catch(() => null);
+}
 // The observation index (OMC_OBSERVATIONS=1): the newest observations of the project. Null without the switch, the store or rows.
 async function observationIndexMessage(omcRoot, directory) {
   if (!observationsOn(process.env)) return null;
@@ -2233,10 +2237,6 @@ function observationSessionStart(omcRoot, source, sessionId) {
   } finally {
     closeEvents(db);
   }
-}
-
-function settledStep(step) {
-  return step.catch(() => null);
 }
 
 // Summary of the autonomous memory (OMC_AUTO_MEMORY=1): the file that the background rebuild wrote for this project. It is a

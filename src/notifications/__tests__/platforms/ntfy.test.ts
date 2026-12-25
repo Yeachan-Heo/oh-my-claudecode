@@ -85,7 +85,7 @@ describe("ntfy publish", () => {
     expect(headers.Title).toBe("session-idle");
     expect(headers.Tags).toBe("omc");
     expect(headers["X-Markdown"]).toBeUndefined();
-    expect(headers.Tags).toBe("omc");
+
     expect(init.signal).toBeDefined();
   });
 

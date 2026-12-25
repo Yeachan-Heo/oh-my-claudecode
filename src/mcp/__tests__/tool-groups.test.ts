@@ -78,6 +78,8 @@ describe('group names', () => {
     expect(OPT_IN_GROUPS).toContain('jq');
     expect(OPT_IN_GROUPS).toContain('acp');
     expect(OPT_IN_GROUPS).toContain('binary');
+    expect(OPT_IN_GROUPS).toContain('memory-directives');
+    expect(OPT_IN_GROUPS).toContain('channels');
     expect(OPT_IN_GROUPS).toContain('edit');
     expect(OPT_IN_GROUPS).toContain('debug');
     expect(OPT_IN_GROUPS).toContain('custom');

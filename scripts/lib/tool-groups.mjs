@@ -61,6 +61,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'sandbox-run': 'sandbox-run',
   'effect': 'effect',
   'artifact': 'artifact',
+
   'x': 'x',
   'media': 'media',
   'jq': 'jq',
@@ -113,6 +114,7 @@ const OPT_IN_GROUPS = [
   'sandbox-run',
   'effect',
   'artifact',
+
   'x',
   'jq',
   'homeassistant',

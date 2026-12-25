@@ -106,6 +106,7 @@ const BUDGET_BYTES: Record<string, number> = {
   sandbox: 2000,
   effect: 1300,
   artifact: 1800,
+
   jq: 2400,
   offload: 900,
   info: 650,

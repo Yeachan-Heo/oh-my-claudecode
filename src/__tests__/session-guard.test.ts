@@ -154,6 +154,18 @@ describe('session guard: freeze for the write tools', () => {
     expect(decisionOf(callTool('Write', { file_path: join(projectDir, 'src', 'out', 'x') }))).toBe('deny');
   });
 
+  it('judges the target of offload_task like a write, and passes a call without a target', () => {
+    const tool = 'mcp__t__offload_task';
+    setState(SESSION, { careful: false, freeze: join(projectDir, 'src') });
+    expect(decisionOf(callTool(tool, { task: 'gen', text: 'x', files: ['README.md'], target: 'other/new.ts' }))).toBe('deny');
+    expect(decisionOf(callTool(tool, { task: 'gen', text: 'x', files: ['README.md'], target: 'src/new.ts' }))).toBe('allow');
+    expect(decisionOf(callTool(tool, { task: 'sum', text: 'x', files: ['README.md'], target: '' }))).toBe('allow');
+    // The worker replaces the entry at the name, so a link outside the frozen directory that points into it is refused.
+    symlinkSync(join(projectDir, 'src', 'linked.ts'), join(projectDir, 'other', 'into-src.ts'));
+    writeFileSync(join(projectDir, 'src', 'linked.ts'), '');
+    expect(decisionOf(callTool(tool, { task: 'gen', text: 'x', files: ['README.md'], target: 'other/into-src.ts' }))).toBe('deny');
+  });
+
   it('denies NotebookEdit and MultiEdit outside the frozen directory', () => {
     setState(SESSION, { careful: false, freeze: join(projectDir, 'src') });
     expect(decisionOf(callTool('NotebookEdit', { notebook_path: join(projectDir, 'README.ipynb') }))).toBe('deny');

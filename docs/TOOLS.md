@@ -1525,6 +1525,7 @@ omc ssh remove prod
 
 `add` refuses a name that is already in the same registry. `--root` must be an absolute path; the command resolves it on the host with `cd` and `pwd -P` and stores the canonical path. `--trust-host` adds the key to `~/.ssh/known_hosts` only after a yes; a no leaves the registry and known_hosts unchanged. `--scope` is `user` by default; `list` shows both registries.
 
+### Tool
 #### `ssh_exec`
 
 Runs one command on a registered host. The host is the registry name, never an address. ssh starts without a local shell, and host keys are checked strictly: an unknown or changed key is an error with advice.
@@ -1692,56 +1693,6 @@ Opt-in group `github-write`: registered only when `OMC_ENABLE_TOOLS` names `gith
 #### `github_identity_status`
 
 Shows the profile, its kind, its gh configuration directory and the repository of the working directory. It shows whether the bot token is set, never its value.
-
----
-
-## Edit
-
-Edits project files in one call. Opt-in: register it with `OMC_ENABLE_TOOLS=edit`.
-
-#### `edit_file`
-
-Edits one or more files. A section starts with `[PATH#TAG]` (hashline) or `@@:open PATH` (find). TAG is the 4-character tag that the Read hook shows when `OMC_HASHLINE=1`. Hashline operations: `PUT N.=M:`, `PUT <N:`, `PUT >N:`, `PUT N*:`, `CUT N.=M`, `CUT N*`, `REM`, `MV DEST`. Find operations: `@@:find` with `@@:rep`, `@@:repn`, `@@:before` or `@@:after`.
-
-The opt-in write guards judge every path that a call names in its sections (`OMC_PLANNER_WRITE_GUARD`, `OMC_PLAN_PHASE_WRITE_GUARD`, `OMC_GENERATED_FILE_GUARD` and the `/dev` check of `OMC_SHELL_CHECKS`). Every section is parsed and checked before any file is written. A call that fails validation writes nothing; an I/O error while the files are written, or a file or MV target that changes after the check, can leave the sections written before it. `MV DEST` is refused when DEST exists, lies outside the project, or is named by another section of the call. Errors name their kind: `stale_tag`, `unseen_lines`, `overlap`, `out_of_range`, `no_match`, `ambiguous_boundary`, `no_change`, `parse`, `invalid_utf8`. `dry_run` shows the result without writing. A UTF-8 BOM at the start of a file is kept. The tag and the line numbers are taken without it, the same text the Read tag is taken over. A written file keeps its mode and owner; a file with other hard links is refused with `path`, since the write would split them. A file with mixed CRLF and LF line endings is refused. A write error names the files that were already written, and MV targets are compared case-folded. The tag check is always on: `OMC_HASHLINE=1` decides only whether a Read shows its `[PATH#TAG]` line, so a model without that line needs the tag from another source. The find format (`@@:open`) needs no tag. `edit_file` is an MCP tool: Claude Code's permission rules for Read, Edit and Write do not apply to the paths it names, and its replies show lines of those files. The OMC guards above are the only path policy it has.
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `OMC_HASHLINE` | unset | `1` adds the `[PATH#TAG]` line to Read results. edit_file checks the tag against the file and refuses an anchor on a line longer than 2000 characters, which a Read cuts. |
-
-## Debug
-
-Drives one Debug Adapter Protocol (DAP) session: a program is launched or attached, run to breakpoints, stepped, and inspected. The tool is an opt-in group ([Enabling Tool Groups](#enabling-tool-groups)). Program output, variable values and evaluation results are returned as untrusted data, capped at 16 KB per result.
-
-One session is live at a time. A session that stays idle for 10 minutes is closed, and the MCP server closes it when it stops. Each action has a `timeout` in seconds (5 to 300, default 30); `continue`, the step actions and `pause` return `timedOut: true` when the program does not stop within it.
-
-### Tools
-
-#### `debug`
-
-One tool with an `action` field:
-
-- Session: `launch` (`program`, `args`, `cwd`, `adapter`), `attach` (`pid` or `port`, `adapter`), `sessions`, `terminate`. `terminate` ends a launched program with its session; for an attached session it detaches and leaves the process running.
-- Run control: `continue`, `step_over`, `step_in`, `step_out`, `pause`.
-- Breakpoints: `set_breakpoint` and `remove_breakpoint` (`file` with `line`, or `function`, with `condition`); `set_instruction_breakpoint` and `remove_instruction_breakpoint` (`memory_reference`); `data_breakpoint_info` (`name`), `set_data_breakpoint` and `remove_data_breakpoint` (`data_id`). A data breakpoint stops on writes only: `set_data_breakpoint` is refused for a data id whose `data_breakpoint_info` lists access types without `write`.
-- Inspection: `threads`, `stack_trace`, `scopes` (`frame_id`), `variables` (`variable_ref` or `scope_id`), `evaluate` (`expression`), `disassemble` (`instruction_count`, `memory_reference`), `read_memory` and `write_memory` (`memory_reference`, `count`, or base64 `data`), `modules`, `loaded_sources`.
-- Other: `output` (the program output kept for the session), `custom_request` (`command`, `arguments` as JSON), which refuses the requests the other actions send (`launch`, `attach`, `continue`, the step and pause requests, `disconnect`, `configurationDone` and the set-breakpoint requests), so the session state stays in step with the adapter.
-
-A `launch` without `adapter` picks an adapter by the file extension of `program`, preferring the one whose root marker (`go.mod`, `Cargo.toml`, `pyproject.toml`, `package.json`, and others) lies above the program. An action the adapter does not support returns an error that names the capability (for example `supportsReadMemoryRequest`).
-
-Code navigation and diagnostics for the same code are the LSP tools, which are not in this group: `lsp_find_references`, `lsp_diagnostics`, `lsp_rename`, `lsp_code_actions` and `lsp_code_action_resolve`.
-
-### Adapters
-
-Built-in adapters: `gdb`, `lldb-dap`, `codelldb`, `debugpy`, `dlv`, `rdbg`. Each needs its program on `PATH`; a missing one is an error with the install hint.
-
-JavaScript and TypeScript have no built-in adapter. A `.js` or `.ts` program matches none, and a `js-debug` adapter defined in the user `dap.json` is not verified: the client does not answer the `startDebugging` request that such an adapter sends to open the debugged program's session, so breakpoints do not bind. Debugging Node code is not part of this tool yet.
-
-An attach by pid passes the pid as `processId` to `debugpy` and `dlv`, and as `pid` to the other built-in adapters. An attach by port to `debugpy` passes `connect: {host, port}`; the other adapters get `host` and `port` at the top level.
-
-Adapters are defined in `dap.json` in the OMC home directory (`OMC_HOME`, or the XDG config directory). The file has the form `{ "adapters": { "<name>": { "command": "...", "args": [], "connectMode": "stdio", "fileTypes": [".py"], "rootMarkers": [], "launchDefaults": {}, "attachDefaults": {}, "acceptsDirectoryProgram": false, "skipAttachRequest": false } } }`. The fields are optional except `command` for a new adapter. `connectMode` is `stdio` (default), `tcp` (the adapter listens on a loopback port that replaces `${port}` in `args`), or `socket` (the adapter listens on a unix socket path that replaces `${socket}`).
-
-A `.omc/dap.json` file in the project is not read for adapters. A project cannot change the command, the arguments or the launch and attach defaults of an adapter, because those decide what runs on the user's machine. The tool warns on stderr that the file is ignored, and only the user file defines adapters.
 
 ---
 
@@ -1936,6 +1887,10 @@ Runs one named task on a cheaper model of the profile. The worker reads the proj
 - `generate`: a template in `files`, a specification in `text`, and the file to write in `target`. The file is written atomically; the answer is `wrote <target> (<n> lines)`.
 
 Paths must lie inside the project root. Components `.git`, `.claude` and `.omc`, and key files (`.env*`, `*.pem`, `id_rsa*`), are refused.
+
+A call with a `target` is judged by the OMC write guards like a `Write` of that file (freeze, planner and plan phase write guards, generated-file guard, TDD guard, file locks; see `docs/HOOKS.md`).
+
+The files go to the provider of the profile. Before that, secrets in them are replaced by `[REDACTED]`, and the rules depend on the file name. In a code file (`.js`, `.ts`, `.py`, `.sh`, `.vue`, `.ps1`, `.md` and similar) the masked parts are private key blocks, common token and API key formats, an `Authorization: Bearer` header whose value has 20 or more token characters (`A-Za-z0-9._~+/=-`), a quoted value after `password`, `secret` or an API key name, and a `NAME=value` line whose value looks like a credential (token characters with a digit). An unquoted `password: value` in code is sent as it is, and so is the prose `bearer authentication`. Any other file (`.env*`, `.npmrc`, `.yml`, `.yaml`, `.ini`, `.properties`, `.toml`, `.cfg`, `.conf`, or a name that is unknown or has no extension) has the whole value masked on a line whose key contains `password`, `passwd`, `secret`, `token`, `_auth`, `api_key` or `apikey`, or ends with `key`, or has `KEY` as a word of its name (`PRIVATE_KEY_B64`, `R2_ACCESS_KEY_ID`; any case), whatever the value looks like. The `Authorization: Bearer` rule applies to these files too, with a quote or a `]` allowed around the name and the value, so `Bearer ${TOKEN}` and `Bearer <token>` stay. Values under other keys are sent as they are, and a multi-line YAML value is masked on its first line only. `generate` refuses a file where a mask applied, so that the marker is not written into a target. The `Read` deny rules of Claude Code do not apply to this tool.
 
 ```
 offload_task(task="sum", text="What does the build script do?", files=["scripts/build.sh"])
@@ -2136,7 +2091,6 @@ A run is `claude -p --output-format stream-json --verbose --permission-mode <mod
 `omc remote` manages the grants and live runs on the host that runs the tasks. `omc remote grant NAME --pubkey FILE` prints the authorized_keys line for a public key. `omc remote list` shows the live runs. `omc remote revoke NAME` stops the live runs of a grant; removing its line from `authorized_keys` stops new runs.
 
 ---
-
 ## Image
 
 Image generation through an image provider. It is registered only when the `image` group is named in `OMC_ENABLE_TOOLS` (see [Enabling Tool Groups](#enabling-tool-groups)). It needs `OMC_IMAGE_PROVIDER` and `OMC_IMAGE_MODEL`: without them, each call returns an error that names the variable. Calls are refused when `disableExternalLLM` is set in the security configuration.
@@ -2373,6 +2327,7 @@ mem_get(ids=["3f9c0a1b2d"])
 
 The results are framed as untrusted text, because transcripts can hold content from outside. The `mem-search` skill describes the three steps.
 
+
 ---
 
 ## Enabling Tool Groups
@@ -2383,7 +2338,7 @@ Set `OMC_ENABLE_TOOLS` to a comma-separated list of opt-in group names to regist
 export OMC_ENABLE_TOOLS="sqlite,github"
 ```
 
-While a group is enabled, the server sends one instructions line for it.
+The standalone server sends one instructions line, `Opt-in tool groups on: sqlite, mermaid`, that names each opt-in group that has at least one registered tool, in the table's order. The line names groups only; the tool names are in the ListTools response. A group that is disabled in `OMC_DISABLE_TOOLS` or has no registered tool is left out. When no group is listed, the server sends no instructions. The in-process server sends no instructions.
 
 | Group | Tools |
 |-------|-------|
@@ -2417,6 +2372,7 @@ While a group is enabled, the server sends one instructions line for it.
 | `sandbox` | `sandbox_snapshot`, `sandbox_fork`, `sandbox_destroy`, `sandbox_release`, `sandbox_list` |
 | `effect` | `effect_commit` |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` |
+
 | `x` | `x_read`, and `x_search` when an xAI key is set |
 | `jq` | `jq_query` |
 | `homeassistant` | `ha_list_entities`, `ha_get_state`, `ha_list_services`, `ha_call_service` (also switched on by `OMC_HOMEASSISTANT=1`; needs `HASS_TOKEN`, and `HASS_URL` if not the default) |
@@ -2547,7 +2503,6 @@ Lists Home Assistant services by domain, so a model can see which actions a devi
 Calls a service: `domain`, `service`, optional `entity_id` and a `data` object. The domains `shell_command`, `command_line`, `python_script`, `pyscript`, `hassio`, `rest_command`, `script`, `automation` and `homeassistant` are refused. The target goes in `entity_id`: `data` may not carry `entity_id`, `device_id`, `area_id`, `floor_id` or `label_id`. The result never carries the token. In an off-record session the call is refused before anything is sent, and the text strings in `data` are masked for reply tokens before they leave.
 
 ---
-
 ## Rooms
 
 Opt-in group `channels`, with `OMC_ROOM_EVENTS=1` and the chat routes switched on by `OMC_REPLY_ROUTES=1`. A room is a chat listed in `notifications.reply.rooms` as `platform:chat` (for example `telegram:-100`), with the chat routes of `notifications.reply.routes` that cover it. The daemon records the messages of an allowed sender in a room without waking a session and without any automatic reply or confirmation message. A reply to a notification OMC sent into that chat is still injected into its session, as outside a room, and is not recorded. The newest `historyLimit` messages (default 50) are kept in the state folder, one file per room, with a cursor per message. A room cannot also be a route with `activation: "always"`. Each room needs a route with a pane target, and a Discord or Slack room must be the configured channel; a room that would never record a message is a configuration error.
@@ -2590,6 +2545,7 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `memory-directives` | `project_memory_remove_directive`, the opt-in group of [Enabling Tool Groups](#enabling-tool-groups) |
 | `report-metric` | `report_metric` (registered only with `OMC_REPORT_METRIC=1`) |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` (opt-in group) |
+| `channels` | `room_events`, `room_send` (opt-in group, rooms need `OMC_ROOM_EVENTS=1`) |
 | `offload` | `offload_task` |
 | `custom` | the tools of the custom tool directories (standalone server only) |
 | `document` | `document_read` (opt-in group) |

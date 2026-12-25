@@ -27,6 +27,7 @@ describe('omc memory palace', () => {
   let savedSwitch: string | undefined;
 
   beforeEach(() => {
+    vi.resetModules();
     tempDir = mkdtempSync(join(tmpdir(), 'palace-command-'));
     // A repository keeps its state under the directory itself; a plain directory shares one state anchor.
     execFileSync('git', ['init', '-q'], { cwd: tempDir });

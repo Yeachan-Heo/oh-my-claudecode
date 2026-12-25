@@ -8,6 +8,11 @@ const telegram = vi.hoisted(() => ({
   responseBody: JSON.stringify({ ok: true, result: { message_id: 7 } }),
 }));
 
+vi.mock("../../lib/presence.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../lib/presence.js")>()),
+  readScreenLock: () => ({ state: "unlocked" }),
+}));
+
 vi.mock("https", async () => {
   const { EventEmitter } = await import("events");
   return {

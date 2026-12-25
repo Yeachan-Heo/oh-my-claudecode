@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import * as sg from '@ast-grep/napi';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -191,5 +191,44 @@ describe('the read skeleton with a stored secret (OMC_ENABLE_TOOLS=secrets)', ()
     const text = readFileSync(written as string, 'utf-8');
     expect(text).toContain("export function fn1(a: number, token = '[REDACTED]'): number {");
     expect(text).not.toContain(VALUE);
+  });
+});
+
+describe.skipIf(process.platform === 'win32')('writeReadSkeleton with links shipped by the repository', () => {
+  let root: string;
+  let file: string;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'omc-skeleton-link-'));
+    file = join(root, 'big.ts');
+    writeFileSync(file, tsSource(40, 72));
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('replaces a link at the skeleton path and leaves its target alone', () => {
+    const state = join(root, '.omc');
+    const written = writeReadSkeleton(file, state, 'big.ts') as string;
+    const victim = join(root, 'victim');
+    writeFileSync(victim, 'keep me');
+    rmSync(written);
+    symlinkSync(victim, written);
+
+    expect(writeReadSkeleton(file, state, 'big.ts')).toBe(written);
+    expect(readFileSync(victim, 'utf-8')).toBe('keep me');
+    expect(lstatSync(written).isFile()).toBe(true);
+  });
+
+  it('writes no skeleton through a linked skeleton directory', () => {
+    const state = join(root, '.omc');
+    const outside = join(root, 'outside');
+    mkdirSync(outside);
+    mkdirSync(join(state, 'state'), { recursive: true });
+    symlinkSync(outside, join(state, 'state', 'skeleton'));
+
+    expect(writeReadSkeleton(file, state, 'big.ts')).toBeNull();
+    expect(readdirSync(outside)).toEqual([]);
   });
 });

@@ -2125,7 +2125,6 @@ registerMemoryCorpusCommand(memoryCmd);
 registerMemoryBundleCommands(memoryCmd);
 registerMemoryBackupCommands(memoryCmd);
 registerMemoryModeCommand(memoryCmd);
-
 memorySkillsCmd
   .command('promote <name>')
   .description('Move a skill draft into .omc/skills of this project')

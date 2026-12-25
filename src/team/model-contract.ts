@@ -1,6 +1,5 @@
 import { spawnSync } from 'child_process';
-import { realpathSync } from 'fs';
-import { existsSync } from 'fs';
+import { realpathSync, existsSync, statSync } from 'fs';
 import { homedir } from 'os';
 import { isAbsolute, join, normalize, resolve, sep, win32 as win32Path } from 'path';
 import { validateTeamName } from './team-name.js';
@@ -26,6 +25,7 @@ import {
   type ContainerRuntime,
 } from './container-launch.js';
 import { teamStateRoot } from './state-paths.js';
+import { recordContainerLaunch } from './container-launch-record.js';
 import { findWorkspaceRoot, WORKSPACE_MARKER } from '../lib/worktree-paths.js';
 import type { CliHome } from '../shared/types.js';
 import { resolveWorkerPermission, type WorkerPermission } from './worker-permissions.js';
@@ -826,6 +826,8 @@ function buildContainerWorkerLaunchDescriptor(
   assertContainerImageAvailable(binary, containerConfig.image);
   const gitCommonDir = resolveGitCommonDir(config.cwd);
   const workspace = resolveGitToplevel(config.cwd);
+  const gitPointer = resolve(workspace, '.git');
+  const gitPointerIsFile = statSync(gitPointer, { throwIfNoEntry: false })?.isFile() === true;
   const args = buildContainerRunArgv({
     name,
     runtime,
@@ -835,6 +837,7 @@ function buildContainerWorkerLaunchDescriptor(
     stateRoot: teamStateRoot(leaderCwd, config.teamName),
     markers: outsideWorkspaceMarkers(workspace, [config.cwd, leaderCwd]),
     ...(gitCommonDir ? { gitCommonDir } : {}),
+    ...(gitPointerIsFile ? { gitPointer } : {}),
     envNames: containerConfig.envNames,
     mounts: containerConfig.mounts,
     maskGit: containerConfig.maskGit,
@@ -844,7 +847,7 @@ function buildContainerWorkerLaunchDescriptor(
     tty: !isPromptModeAgent(agentType),
     providerArgv: [contract.binary, ...appendToLaunchArgs(agentType, buildLaunchArgs(agentType, config), appendedArgs)],
   });
-  return validateWorkerLaunchDescriptor({
+  const descriptor = validateWorkerLaunchDescriptor({
     schema_version: 1,
     provider: agentType,
     model: config.model ?? null,
@@ -852,11 +855,15 @@ function buildContainerWorkerLaunchDescriptor(
     args,
     ...(isBuiltinAgentType(agentType) ? {} : { provider_config_sha256: customProviderFingerprint(agentType) }),
   });
+  recordContainerLaunch(leaderCwd, config.teamName, config.workerName, descriptor);
+  return descriptor;
 }
 
 /**
  * Removes a worker's container by its deterministic name. Stopping the pane only stops the runtime
  * client, so every teardown path calls this. A container that is already gone counts as removed.
+ * The descriptor is read from the team state root, which a worker container can write: it only
+ * says whether docker or podman ran the worker, and the host resolves that program itself.
  */
 export function removeWorkerContainer(
   descriptor: WorkerLaunchDescriptor,
@@ -865,8 +872,9 @@ export function removeWorkerContainer(
   leaderCwd: string,
 ): void {
   const name = containerNameFor(teamName, workerName, leaderCwd);
-  if (!containerRuntimeOfDescriptor(descriptor, name)) return;
-  const result = spawnSync(descriptor.binary, buildContainerRemoveArgv(name), {
+  const runtime = containerRuntimeOfDescriptor(descriptor, name);
+  if (!runtime) return;
+  const result = spawnSync(resolveContainerRuntimeBinary(runtime), buildContainerRemoveArgv(name), {
     encoding: 'utf8',
     timeout: 30_000,
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -940,6 +948,13 @@ const CLAUDE_WORKER_ENV_ALLOWLIST = [
   'CLAUDE_CODE_EFFORT_LEVEL',
 ] as const;
 
+// The loopback proxy of `omc --headroom` is not an account session: a Claude worker keeps its marker and port
+// so its model gate accepts that proxy address, whether or not the account pool marker is set.
+const TRANSPARENT_PROXY_ENV_ALLOWLIST = [
+  'OMC_PROXY_TRANSPARENT',
+  'OMC_ALLOW_LOOPBACK_PROXY_PORT',
+] as const;
+
 // The account session of the lead (the keys that provider-accounts-launch adds to its settings file; ANTHROPIC_BASE_URL is in the shared list):
 // a Claude worker of the account pool joins the same gateway session. Only when the lead is that session (the pool marker): otherwise these
 // variables are the lead's own (a corporate proxy header, a state directory of its own) and stay with it. The client token is a gateway token,
@@ -993,6 +1008,14 @@ export function getWorkerEnv(
       const value = env[key];
       if (typeof value === 'string' && value.length > 0) {
         workerEnv[key] = value;
+      }
+    }
+    if (env.OMC_PROXY_TRANSPARENT === '1') {
+      for (const key of TRANSPARENT_PROXY_ENV_ALLOWLIST) {
+        const value = env[key];
+        if (typeof value === 'string' && value.length > 0) {
+          workerEnv[key] = value;
+        }
       }
     }
     // The account session list is iterated on its own, as a literal list: the env inventory scanner reads literal lists only.

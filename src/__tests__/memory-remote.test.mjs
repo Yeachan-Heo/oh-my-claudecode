@@ -54,7 +54,10 @@ function startServer(respond, port = 0) {
 }
 
 function writeClaudeMemConfig(cwd, baseUrl) {
-  const file = join(cwd, 'external-memory.json');
+  // The configuration must lie outside the project whose settings name it: keep it in its own temp directory.
+  const configDir = realpathSync(mkdtempSync(join(tmpdir(), 'cmem-config-')));
+  tempDirs.push(configDir);
+  const file = join(configDir, 'external-memory.json');
   writeFileSync(file, JSON.stringify({
     provider: { type: 'claude-mem', baseUrl, tokenEnv: 'OMC_TEST_CMEM_TOKEN' },
     scope: { userId: 'test-user' },

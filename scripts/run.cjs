@@ -1076,6 +1076,7 @@ function observationsPreCheck(targetPath, env = process.env) {
   if (!OBSERVATION_HOOKS.has(name)) return null;
   if (name === 'observation-capture.mjs' && String(env.OMC_MEMORY_REMOTE_INGEST ?? '').trim() === '1') return null;
   return String(env.OMC_OBSERVATIONS ?? '').trim() === '1' ? null : 0;
+
 }
 
 async function runWorker(targetPath, manifestHook, timeoutMs) {
@@ -1286,6 +1287,9 @@ function closureTampered(pluginRoot) {
   }
 }
 
+// A hook script named in a shell command; the same rule as COMMAND_SCRIPT_RE in scripts/lib/hook-integrity.mjs.
+const COMMAND_SCRIPT_RE = /"?\$\{CLAUDE_PLUGIN_ROOT\}"?\/(scripts\/[^\s"']+\.(?:mjs|cjs|js))(?=["'\s]|$)/g;
+
 // The event of the hook in hooks.json that runs entryPath, or null (the listing hook-integrity.mjs reads).
 function hookEventOf(pluginRoot, entryPath) {
   const rel = path.relative(pluginRoot, entryPath).split(path.sep).join('/');
@@ -1296,6 +1300,9 @@ function hookEventOf(pluginRoot, entryPath) {
       for (const hook of Array.isArray(group?.hooks) ? group.hooks : []) {
         for (const arg of Array.isArray(hook?.args) ? hook.args : []) {
           if (String(arg).endsWith(`/${rel}`)) return event;
+        }
+        for (const match of String(hook?.command ?? '').matchAll(COMMAND_SCRIPT_RE)) {
+          if (match[1] === rel) return event;
         }
       }
     }

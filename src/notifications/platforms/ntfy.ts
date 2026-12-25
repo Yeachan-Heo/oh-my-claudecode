@@ -197,7 +197,10 @@ function readWithIdle(
   });
 }
 
-/** Read the JSON lines of a subscription; cursor.since follows the id of each message, so a reconnect resumes after it. */
+/**
+ * Read newline-delimited JSON from the stream and hand each "message" event to onMessage. Read the JSON lines of a
+ * subscription; cursor.since follows the id of each message, so a reconnect resumes after it.
+ */
 async function readEvents(
   body: ReadableStream<Uint8Array>,
   settings: NtfySettings,

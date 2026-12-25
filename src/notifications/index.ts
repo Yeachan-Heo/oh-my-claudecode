@@ -150,7 +150,11 @@ import {
 import { isOffRecordEgress } from "../../scripts/lib/off-record-gate.mjs";
 import { isAdapterActivated, platformAdapter, platformAdapters } from "./platforms/registry.js";
 
-import { replyMessageIds } from "./dispatcher.js";
+/** Every message id of a dispatch result: each part of a split message, or the single message when it succeeded. */
+function dispatchReplyIds(result: NotificationResult): string[] {
+  if (result.messageIds !== undefined) return result.messageIds;
+  return result.success && result.messageId ? [result.messageId] : [];
+}
 
 /**
  * Registers every message id of each dispatch result for reply correlation. A split message has one id per part, so a
@@ -158,11 +162,11 @@ import { replyMessageIds } from "./dispatcher.js";
  */
 export async function registerDispatchReplies(
   payload: NotificationPayload,
-  results: ReadonlyArray<Parameters<typeof replyMessageIds>[0]>,
+  results: ReadonlyArray<NotificationResult>,
 ): Promise<void> {
   for (const r of results) {
     if (r.platform === "discord-bot" || r.platform === "telegram" || r.platform === "slack-bot" || r.platform === "feishu" || platformAdapter(r.platform) !== undefined) {
-      for (const messageId of replyMessageIds(r)) {
+      for (const messageId of dispatchReplyIds(r)) {
         await registerReplyMessage(payload, r.platform, messageId, r.threadId);
       }
     }
@@ -507,7 +511,7 @@ export async function notify(
     // a pane: a chat reply to it would otherwise be typed into that shell.
     // A series that failed after some parts went out still registers those parts, so a reply to them reaches the session.
     if (
-      result.results.some((r) => replyMessageIds(r).length > 0) &&
+      result.results.some((r) => dispatchReplyIds(r).length > 0) &&
       payload.event !== "cron-output" &&
       (payload.tmuxPaneId || payload.event === "approval-request")
     ) {

@@ -2673,7 +2673,6 @@ async function main() {
         (await import('./lib/session-journal.mjs')).recordPrompt(omcRoot, sessionId, data.agent_id || data.agentId, prompt);
       } catch { /* never breaks the hook */ }
     }
-
     // Strip pasted system-echo blocks BEFORE any mode-keyword dispatch runs.
     // This covers both the hasActionableKeyword() call sites AND alternative
     // matchers (e.g. isAntiSlopCleanupRequest) that bypass it. The helper

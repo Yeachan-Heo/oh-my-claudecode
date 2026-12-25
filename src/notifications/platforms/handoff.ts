@@ -42,7 +42,6 @@ export function cachedPresenceSensor(sensor: PresenceSensor, now: () => number =
     },
   };
 }
-
 export const defaultPresenceSensor: PresenceSensor = {
   screenLock: () => readScreenLock(),
   presenceCommandOk: (command) => presenceCommandOk(command),

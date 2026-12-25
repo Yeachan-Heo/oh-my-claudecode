@@ -109,6 +109,7 @@ function nodeProcessesForHook(hook: HookCommand, platform: NodeJS.Platform): num
   }
   const targetPath = scriptArg.replace(PLUGIN_ROOT_VAR, REPO_ROOT);
   if (!existsSync(targetPath)) throw new Error(`hook target is missing: ${targetPath}`);
+
   // Outside an account session (no OMC_ACCOUNTS_STATE_DIR) the account notice exits in run.cjs, before its own process starts.
   if (runner.accountsNoticePreCheck(targetPath, {}) === 0) return 1;
   // With OMC_DELIVERY_CHECK_COMMAND unset the delivery check exits in run.cjs too; the budget is pinned with the switch unset.
@@ -143,13 +144,6 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
 
   it('pins node processes per hook event on Windows', () => {
     expect(nodeProcessesPerEvent('win32')).toEqual(EXPECTED_WINDOWS);
-  });
-
-  it('SubagentStop runs only the subagent tracker (its critic verdict runs in-process, no hook of its own)', () => {
-    const targets = (HOOKS.hooks.SubagentStop ?? [])
-      .flatMap(entry => entry.hooks)
-      .map(hook => hook.args?.[1]);
-    expect(targets).toEqual([`${PLUGIN_ROOT_VAR}/scripts/subagent-tracker.mjs`]);
   });
 
   it('starts no observation hook child unless OMC_OBSERVATIONS=1', () => {

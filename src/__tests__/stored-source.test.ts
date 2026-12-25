@@ -4,12 +4,20 @@
  * read-only and gone after the run; only the program's output comes back. Without the switch the field is not advertised.
  */
 import { createHash } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { Readable } from 'node:stream';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { getOmcRoot, validateWorkingDirectory } from '../lib/worktree-paths.js';
+
+// store_add resolves each URL and connects to the checked address; tests stub the name lookup and the HTTP request.
+const net = vi.hoisted(() => ({ lookup: vi.fn(), request: vi.fn() }));
+vi.mock('node:dns/promises', async (importOriginal) => ({ ...(await importOriginal<typeof import('node:dns/promises')>()), lookup: net.lookup }));
+vi.mock('node:http', async (importOriginal) => ({ ...(await importOriginal<typeof import('node:http')>()), request: net.request }));
+vi.mock('node:https', async (importOriginal) => ({ ...(await importOriginal<typeof import('node:https')>()), request: net.request }));
 
 const SWITCHES = [
   'OMC_STATE_DIR',
@@ -25,6 +33,31 @@ const SANDBOX_ENV = { OMC_ENABLE_TOOLS: 'sandbox-run', OMC_OUTPUT_INDEX: '1' };
 const STORED_ENV = { ...SANDBOX_ENV, OMC_STORED_SOURCE: '1' };
 const SHA_IN_TEXT = /sha=([0-9a-f]{12})/;
 const bytes = (text: string) => Buffer.byteLength(text, 'utf8');
+const PUBLIC_ADDRESSES = { 'example.com': [{ address: '93.184.216.34', family: 4 }] };
+
+function dns(table: Record<string, Array<{ address: string; family: number }>> = PUBLIC_ADDRESSES): void {
+  net.lookup.mockImplementation(async (host: string) => {
+    if (!(host in table)) throw Object.assign(new Error(`getaddrinfo ENOTFOUND ${host}`), { code: 'ENOTFOUND' });
+    return table[host];
+  });
+}
+
+function serve(...bodies: string[]): void {
+  const queue = bodies.map((body) => ({ statusCode: 200, headers: { 'content-type': 'text/plain' }, body }));
+  net.request.mockImplementation((url: URL, options: { lookup: (host: string, opts: object, cb: (error: null, address: string) => void) => void }, callback: (response: unknown) => void) => {
+    const request = new EventEmitter() as EventEmitter & { end: () => void };
+    request.end = () => {
+      const reply = queue.shift();
+      if (reply === undefined) throw new Error('stored-source test: no reply left');
+      options.lookup(url.hostname, {}, () => {});
+      const response = Readable.from([Buffer.from(reply.body)]) as Readable & { statusCode: number; headers: Record<string, string> };
+      response.statusCode = reply.statusCode;
+      response.headers = reply.headers;
+      callback(response);
+    };
+    return request;
+  });
+}
 
 type Reply = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
 type Tool = { name: string; handler: (args: unknown) => Promise<Reply> | Reply };
@@ -49,6 +82,8 @@ afterAll(() => {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  net.lookup.mockReset();
+  net.request.mockReset();
   for (const name of SWITCHES) if (name !== 'OMC_STATE_DIR') delete process.env[name];
 });
 
@@ -128,10 +163,10 @@ describe('resolveStoredSource: the saved result a source names', () => {
 
   it('reads a doc:<label> saved by store_add', async () => {
     const storeAdd = await toolFrom(STORED_ENV, 'store_add');
-    vi.stubGlobal('fetch', async () => new Response('stored notes for the source test', { headers: { 'content-type': 'text/plain' } }));
+    dns();
+    serve('stored notes for the source test');
     const added = await storeAdd.handler({ url: 'https://example.com/notes', label: 'srcnotes' });
     expect(replyText(added as Reply)).toContain('doc:srcnotes');
-    vi.unstubAllGlobals();
 
     const { resolveStoredSource } = await load(STORED_ENV);
     const result = resolveStoredSource('doc:srcnotes', validateWorkingDirectory()) as { text: string; label: string };
@@ -148,11 +183,10 @@ describe('resolveStoredSource: the saved result a source names', () => {
 
   it('reads only the newest version of a path after two store_add of it', async () => {
     const storeAdd = await toolFrom(STORED_ENV, 'store_add');
-    for (const version of ['version one', 'version two']) {
-      vi.stubGlobal('fetch', async () => new Response(version, { headers: { 'content-type': 'text/plain' } }));
-      await storeAdd.handler({ url: 'https://example.com/versions', label: 'srcver' });
-      vi.unstubAllGlobals();
-    }
+    dns();
+    serve('version one', 'version two');
+    await storeAdd.handler({ url: 'https://example.com/versions', label: 'srcver' });
+    await storeAdd.handler({ url: 'https://example.com/versions', label: 'srcver' });
 
     const { resolveStoredSource } = await load(STORED_ENV);
     expect((resolveStoredSource('doc:srcver', validateWorkingDirectory()) as { text: string }).text).toBe('version two');
@@ -160,10 +194,10 @@ describe('resolveStoredSource: the saved result a source names', () => {
 
   it('reads the documents of one label one after another, each without its [path] line', async () => {
     const storeAdd = await toolFrom(STORED_ENV, 'store_add');
-    for (const [url, text] of [['https://example.com/first', 'first doc'], ['https://example.com/second', 'second doc']]) {
-      vi.stubGlobal('fetch', async () => new Response(text, { headers: { 'content-type': 'text/plain' } }));
+    dns();
+    serve('first doc', 'second doc');
+    for (const url of ['https://example.com/first', 'https://example.com/second']) {
       await storeAdd.handler({ url, label: 'srcmany' });
-      vi.unstubAllGlobals();
     }
 
     const { resolveStoredSource } = await load(STORED_ENV);
@@ -172,9 +206,9 @@ describe('resolveStoredSource: the saved result a source names', () => {
 
   it('counts a document limit in bytes: 1 500 characters of 2 bytes fit 3 000 and not 2 999', async () => {
     const storeAdd = await toolFrom(STORED_ENV, 'store_add');
-    vi.stubGlobal('fetch', async () => new Response('ż'.repeat(1500), { headers: { 'content-type': 'text/plain' } }));
+    dns();
+    serve('ż'.repeat(1500));
     await storeAdd.handler({ url: 'https://example.com/wide', label: 'srcwide' });
-    vi.unstubAllGlobals();
 
     const atLimit = await load({ ...STORED_ENV, OMC_STORED_SOURCE_MAX_BYTES: '3000' });
     const fits = atLimit.resolveStoredSource('doc:srcwide', validateWorkingDirectory()) as { text: string; bytes: number };
@@ -187,9 +221,9 @@ describe('resolveStoredSource: the saved result a source names', () => {
 
   it('refuses a doc:<label> when the index cannot be read, and does not read it as an empty source', async () => {
     const storeAdd = await toolFrom(STORED_ENV, 'store_add');
-    vi.stubGlobal('fetch', async () => new Response('stored before the damage', { headers: { 'content-type': 'text/plain' } }));
+    dns();
+    serve('stored before the damage');
     await storeAdd.handler({ url: 'https://example.com/damaged', label: 'srcdamaged' });
-    vi.unstubAllGlobals();
 
     // kindTexts answers null for a damaged index, as the module does when a body page is unreadable.
     vi.doMock('../../scripts/lib/fts-store.mjs', async (importOriginal) => ({
@@ -218,9 +252,9 @@ describe('resolveStoredSource: the saved result a source names', () => {
 
   it('refuses a source over OMC_STORED_SOURCE_MAX_BYTES, in bytes', async () => {
     const storeAdd = await toolFrom(STORED_ENV, 'store_add');
-    vi.stubGlobal('fetch', async () => new Response('0123456789abcdef', { headers: { 'content-type': 'text/plain' } }));
+    dns();
+    serve('0123456789abcdef');
     await storeAdd.handler({ url: 'https://example.com/big', label: 'srcbig' });
-    vi.unstubAllGlobals();
 
     const { resolveStoredSource } = await load({ ...STORED_ENV, OMC_STORED_SOURCE_MAX_BYTES: '10' });
     const result = resolveStoredSource('doc:srcbig', validateWorkingDirectory()) as { error?: string };
@@ -295,9 +329,9 @@ describe('sandbox_run with source: the program reads the file OMC_SOURCE names',
 
   it('refuses a source over the limit before the program starts', async () => {
     const storeAdd = await toolFrom(STORED_ENV, 'store_add');
-    vi.stubGlobal('fetch', async () => new Response('x'.repeat(300), { headers: { 'content-type': 'text/plain' } }));
+    dns();
+    serve('x'.repeat(300));
     await storeAdd.handler({ url: 'https://example.com/limit', label: 'srclimit' });
-    vi.unstubAllGlobals();
 
     const sandbox = await toolFrom({ ...STORED_ENV, OMC_STORED_SOURCE_MAX_BYTES: '100' }, 'sandbox_run');
     const reply = (await sandbox.handler({ language: 'bash', code: 'echo ran', source: 'doc:srclimit' })) as Reply;

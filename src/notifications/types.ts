@@ -385,5 +385,5 @@ export interface ReplyRoute {
   /** Maximum length of one injected text */
   maxInjectChars: number;
   /** auto: injected as the route says; message_tool: a room, recorded for room_events and never injected */
-  visibleReplies: "auto" | "message_tool";
+  visibleReplies?: "auto" | "message_tool";
 }
