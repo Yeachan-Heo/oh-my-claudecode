@@ -309,7 +309,7 @@ describe('composeToolOutput: masking and content rules with the cut', () => {
     const out = withEnv({ OMC_COMPRESS_OUTPUT: '1' }, () =>
       composeToolOutput({ tool_name: 'Bash', session_id: 'sess-budget', tool_response: bashResult(bigLog()) }, '', { stateRoot, budgetMs: 0 }),
     );
-    expect(out.updatedToolOutput.stdout).toBe('[output withheld: not scanned]');
+    expect(out.updatedToolOutput.stdout).toBe('[output withheld: masking time budget (3 s) ran out before this part was scanned]');
     expect(out.rows).toEqual([expect.objectContaining({ tool_name: 'Bash', reason: 'budget' })]);
   });
 
