@@ -90,6 +90,7 @@ describe.skipIf(!MUST_LOAD_NODE_SQLITE)('node:sqlite fallback (Node 22+)', () =>
   it('waits for a writer that holds the lock, as better-sqlite3 does by default', async () => {
     const engine = await loadWithoutBetterSqlite3();
     const { Database } = engine.loadSqliteEngine();
+    if (Database === null) throw new Error('node:sqlite engine did not load');
     tempDir = mkdtempSync(join(tmpdir(), 'omc-sqlite-busy-'));
     const file = join(tempDir, 'busy.db');
     const holder = new Database(file);
