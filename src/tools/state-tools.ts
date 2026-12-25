@@ -380,11 +380,23 @@ function isConvergedCandidateActiveForSession(mode: StateToolMode, root: string,
   }
   return canClearStateForSession(raw, sessionId);
 }
+// Whether an active ralph write starts a new run, which then starts from zero. Any other ralph write is an update of the active run.
+// A new run is: a write naming another task_description than the run's; a write at iteration 1 after a later iteration; and, without
+// session_id, a write at iteration 1 whose task_description is not the run's (an anonymous start does not take an old run's owner).
+function startsNewRalphRun(current: Record<string, unknown>, next: Record<string, unknown>, hasSessionId: boolean): boolean {
+  if ((next.active ?? current.active) !== true) return false;
+  if (next.task_description !== undefined && current.task_description !== undefined && next.task_description !== current.task_description) return true;
+  if (next.iteration !== 1) return false;
+  if (typeof current.iteration === 'number' && current.iteration > 1) return true;
+  return !hasSessionId && next.task_description !== current.task_description;
+}
+
 // Merges one ralph write into the stored state. An active run keeps the fields a write does not name (counters, prompt, start time) (D066-N1).
-// A run started after a finished one takes only its own fields, so counters and completion time do not carry over (1495).
+// A run started after a finished one, or over an active one (startsNewRalphRun), takes only its own fields, so counters and
+// completion time do not carry over (1495).
 // Every active result carries started_at: the one the write names, else the start of the run already active, else now.
-function mergeRalphRunWrite(current: Record<string, unknown> | null | undefined, write: Record<string, unknown>, now: string): Record<string, unknown> {
-  const continuesRun = current?.active === true;
+function mergeRalphRunWrite(current: Record<string, unknown> | null | undefined, write: Record<string, unknown>, now: string, hasSessionId: boolean): Record<string, unknown> {
+  const continuesRun = current?.active === true && !startsNewRalphRun(current, write, hasSessionId);
   const merged: Record<string, unknown> = { ...(continuesRun ? current : {}), ...write };
   if (merged.active === true) {
     merged.started_at = write.started_at ?? (continuesRun ? current?.started_at : undefined) ?? now;
@@ -1300,7 +1312,7 @@ export const stateWriteTool: ToolDefinition<{
   session_id: z.ZodOptional<z.ZodString>;
 }> = {
   name: 'state_write',
-  description: 'Write/update state for a specific mode. Creates the state file and directories if they do not exist. Common fields (active, iteration, phase, etc.) can be set directly as parameters. Additional custom fields can be passed via the optional `state` parameter. A ralph write continues the active ralph run whatever the session: the fields it does not name are kept. Note: swarm uses SQLite and cannot be written via this tool.',
+  description: 'Write/update state for a specific mode. Creates the state file and directories if they do not exist. Common fields (active, iteration, phase, etc.) can be set directly as parameters. Additional custom fields can be passed via the optional `state` parameter. A ralph write continues an active ralph run as an update: the fields it does not name are kept. An active ralph write that starts a new run (another prompt or task_description than that of the active run, or iteration 1 after a later iteration; with session_id only at iteration 1) starts from zero, as does a write after a finished run. Note: swarm uses SQLite and cannot be written via this tool.',
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   schema: {
     mode: z.enum(STATE_WRITE_MODES).describe('The mode to write state for'),
@@ -1507,7 +1519,7 @@ export const stateWriteTool: ToolDefinition<{
             // A ralph update within an active run keeps the fields the call does not name (counters, prompt, start time) (D066-N1).
             // A run started after a finished one takes only its own fields, so counters and completion time do not carry over (1495).
             if (mode !== 'ralph') return stateWithMeta;
-            writtenState = mergeRalphRunWrite(current, stateWithMeta, new Date().toISOString());
+            writtenState = mergeRalphRunWrite(current, stateWithMeta, new Date().toISOString(), Boolean(sessionId));
             return writtenState;
           },
         );

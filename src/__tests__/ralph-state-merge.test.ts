@@ -1,0 +1,218 @@
+/**
+ * state_write of the ralph and ralplan modes (src/tools/state-tools.ts, the generic branch).
+ * A later write of the same session keeps the fields of its active run; a finished run is not merged into.
+ * The state files are written under a temporary directory only.
+ */
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { stateWriteTool } from '../tools/state-tools.js';
+
+// Trust the temporary directory as the workingDirectory root, as src/tools/__tests__/state-tools.test.ts does.
+vi.mock('../lib/worktree-paths.js', async () => {
+  const actual = await vi.importActual<typeof import('../lib/worktree-paths.js')>('../lib/worktree-paths.js');
+  return {
+    ...actual,
+    getOmcRoot: vi.fn((workingDirectory?: string) => process.env.OMC_STATE_DIR
+      ? actual.getOmcRoot(workingDirectory)
+      : join(workingDirectory || process.cwd(), '.omc')),
+    validateWorkingDirectory: vi.fn((workingDirectory?: string) => workingDirectory || process.cwd()),
+    resolveNonGitStateAnchor: vi.fn((workingDirectory?: string) => workingDirectory || process.cwd()),
+    resolveStateWorkingDirectory: vi.fn((workingDirectory?: string) => workingDirectory || process.cwd()),
+  };
+});
+
+const STARTED = '2026-12-25T10:00:00.000Z';
+const SESSION = 'sess-ralph-1';
+
+let dir: string;
+
+function statePath(mode: string, sessionId?: string): string {
+  return sessionId
+    ? join(dir, '.omc', 'state', 'sessions', sessionId, `${mode}-state.json`)
+    : join(dir, '.omc', 'state', `${mode}-state.json`);
+}
+
+function readState(mode: string, sessionId?: string): Record<string, unknown> {
+  expect(existsSync(statePath(mode, sessionId)), `missing ${statePath(mode, sessionId)}`).toBe(true);
+  return JSON.parse(readFileSync(statePath(mode, sessionId), 'utf-8')) as Record<string, unknown>;
+}
+
+describe('state_write keeps the run fields of the same session', () => {
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'omc-ralph-state-merge-'));
+    // Make the temporary directory a git repository, so the state path resolved inside worktree-paths lands under dir.
+    execFileSync('git', ['init', '-q'], { cwd: dir });
+  });
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  // The run's owner is set through `state`, so the run lives in the legacy file that a write without session_id reaches.
+  it('a ralph write without session_id continues an owned run as an update', async () => {
+    const owned = await stateWriteTool.handler({
+      mode: 'ralph',
+      active: true,
+      iteration: 1,
+      task_description: 'zadanie innej sesji',
+      state: { session_id: SESSION },
+      workingDirectory: dir,
+    });
+    expect(owned.isError).toBeUndefined();
+
+    const anonymous = await stateWriteTool.handler({
+      mode: 'ralph',
+      iteration: 2,
+      workingDirectory: dir,
+    });
+    expect(anonymous.isError).toBeUndefined();
+
+    const state = readState('ralph');
+    expect(state).toMatchObject({ iteration: 2, task_description: 'zadanie innej sesji', session_id: SESSION });
+  });
+
+  it('a ralph write without session_id that starts a second run takes no field of the first one', async () => {
+    const first = await stateWriteTool.handler({
+      mode: 'ralph',
+      active: true,
+      iteration: 1,
+      max_iterations: 10,
+      task_description: 'zadanie A',
+      started_at: STARTED,
+      state: { session_id: SESSION },
+      workingDirectory: dir,
+    });
+    expect(first.isError).toBeUndefined();
+
+    const second = await stateWriteTool.handler({
+      mode: 'ralph',
+      active: true,
+      iteration: 1,
+      task_description: 'zadanie B',
+      workingDirectory: dir,
+    });
+    expect(second.isError).toBeUndefined();
+
+    const state = readState('ralph');
+    expect(state).toMatchObject({ active: true, iteration: 1, task_description: 'zadanie B' });
+    expect(state).not.toHaveProperty('session_id');
+    expect(state).not.toHaveProperty('max_iterations');
+    expect(state.started_at).not.toBe(STARTED);
+    expect(Number.isNaN(Date.parse(state.started_at as string))).toBe(false);
+  });
+
+  it('a ralph write without session_id that starts a run at iteration 1 without a prompt takes no owner of an owned run with a prompt', async () => {
+    const owned = await stateWriteTool.handler({
+      mode: 'ralph',
+      active: true,
+      iteration: 1,
+      task_description: 'stary',
+      started_at: STARTED,
+      state: { session_id: SESSION },
+      workingDirectory: dir,
+    });
+    expect(owned.isError).toBeUndefined();
+
+    const anonymous = await stateWriteTool.handler({
+      mode: 'ralph',
+      active: true,
+      iteration: 1,
+      workingDirectory: dir,
+    });
+    expect(anonymous.isError).toBeUndefined();
+
+    const state = readState('ralph');
+    expect(state).not.toHaveProperty('session_id');
+    expect(state).not.toHaveProperty('task_description');
+    expect(state.started_at).not.toBe(STARTED);
+  });
+
+  it('a ralph write without session_id that starts a run at iteration 1 with a prompt takes no owner of an owned run without one', async () => {
+    const owned = await stateWriteTool.handler({
+      mode: 'ralph',
+      active: true,
+      iteration: 1,
+      started_at: STARTED,
+      state: { session_id: SESSION },
+      workingDirectory: dir,
+    });
+    expect(owned.isError).toBeUndefined();
+
+    const anonymous = await stateWriteTool.handler({
+      mode: 'ralph',
+      active: true,
+      iteration: 1,
+      task_description: 'nowy',
+      workingDirectory: dir,
+    });
+    expect(anonymous.isError).toBeUndefined();
+
+    const state = readState('ralph');
+    expect(state).toMatchObject({ task_description: 'nowy' });
+    expect(state).not.toHaveProperty('session_id');
+    expect(state.started_at).not.toBe(STARTED);
+  });
+
+  it('a ralph write without session_id that repeats the prompt at iteration 1 continues the run', async () => {
+    const started = await stateWriteTool.handler({
+      mode: 'ralph',
+      active: true,
+      iteration: 1,
+      task_description: 'zadanie A',
+      started_at: STARTED,
+      state: { session_id: SESSION },
+      workingDirectory: dir,
+    });
+    expect(started.isError).toBeUndefined();
+
+    const repeated = await stateWriteTool.handler({
+      mode: 'ralph',
+      active: true,
+      iteration: 1,
+      task_description: 'zadanie A',
+      workingDirectory: dir,
+    });
+    expect(repeated.isError).toBeUndefined();
+
+    expect(readState('ralph')).toMatchObject({ started_at: STARTED, session_id: SESSION, task_description: 'zadanie A' });
+  });
+
+  it('a ralph write that restarts at iteration 1 starts from zero, and a later iteration of the same run is an update', async () => {
+    const first = await stateWriteTool.handler({
+      mode: 'ralph',
+      active: true,
+      iteration: 3,
+      max_iterations: 10,
+      task_description: 'zadanie A',
+      started_at: STARTED,
+      state: { session_id: SESSION },
+      workingDirectory: dir,
+    });
+    expect(first.isError).toBeUndefined();
+
+    const update = await stateWriteTool.handler({
+      mode: 'ralph',
+      iteration: 4,
+      workingDirectory: dir,
+    });
+    expect(update.isError).toBeUndefined();
+    expect(readState('ralph')).toMatchObject({ iteration: 4, started_at: STARTED, session_id: SESSION, max_iterations: 10 });
+
+    const restart = await stateWriteTool.handler({
+      mode: 'ralph',
+      active: true,
+      iteration: 1,
+      task_description: 'zadanie A',
+      workingDirectory: dir,
+    });
+    expect(restart.isError).toBeUndefined();
+    const state = readState('ralph');
+    expect(state).toMatchObject({ active: true, iteration: 1, task_description: 'zadanie A' });
+    expect(state).not.toHaveProperty('session_id');
+    expect(state).not.toHaveProperty('max_iterations');
+    expect(state.started_at).not.toBe(STARTED);
+  });
+});
