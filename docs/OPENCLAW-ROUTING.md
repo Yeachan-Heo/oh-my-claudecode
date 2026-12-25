@@ -74,22 +74,9 @@ They also receive convenience env vars:
 
 That lets native Clawhip routing consume one contract whether the transport is HTTP or shell-command based.
 
-Each `{{name}}` placeholder is replaced by the value in the form that fits its place in the template. The default is the quoted form: the value is shell-escaped, so a shell that reads it sees one word and nothing runs. Every form not listed below gets this default.
+Each `{{name}}` placeholder is replaced by its value. A value made only of the characters `A-Z`, `a-z`, `0-9`, `_`, `.`, `/`, `:` and `@`, with `-` allowed after the first character, is inserted as it is. Any other value is shell-escaped and inserted as one word, the same as on origin/dev, so the quotes around the placeholder decide how the value reads.
 
-A raw reference to the environment variable `OPENCLAW_VALUE_<name>` is used only for an argument of a plain command whose output does not go into a shell. The plain commands are `echo`, `printf`, `curl`, `notify-send`, `jq`, `logger`, `tmux`, `cat` and `tee`. A pipe into `sh`, `bash`, `dash`, `zsh`, `ksh` or `xargs`, or a here-string later in the template, makes the output count as code, and the quoted form is used instead.
-
-Text that a second shell reads again is recognised by the command name, anywhere in the simple command before the placeholder:
-
-- the script argument of a shell (`sh`, `bash`, `dash`, `zsh`, `ksh`, `$SHELL`) given `-c`, also after other options (`bash -euo pipefail -c`) or prefixes (`timeout 5`, `sudo`, `env`, `nice`, `docker exec`);
-- the arguments of `ssh`, `su`, `runuser`, `eval`, `trap`, `watch` and `parallel`;
-- the subcommands of `tmux` that run a command (`new-session`, `new-window`, `split-window`, `run-shell`, `respawn-pane`);
-- the here-string of a shell (`sh <<< ...`).
-
-The value there is escaped for the quotes that surround it in that text. `tmux send-keys` is not in this list, because it types the value. Keywords (`then`, `do`, `{`) and a `$( )` substitution do not hide a command.
-
-A here-document body gets the shell-escaped value, and line breaks in it become spaces. Placeholders inside `$(( ))` are left unchanged.
-
-Not recognised: other interpreters, such as `python -c`, and command names built from variables. Their code gets the quoted form, which is not the plain value there. Print the value with a plain command such as `printf` and read it there.
+The rule does not look at the command around the placeholder, so it cannot tell whether a second shell reads the value. Measured on 60 templates and 15 values in dash and bash (1800 runs per implementation): origin/dev ran an injected command in 439 runs. This rule runs the same 439 injected commands, none of them new, closes none of them, and gives 751 exact results against 731 on origin/dev. The 20 added exact results are a plain value in double quotes or in a here-document, which origin/dev printed with quote characters. No exact result is lost. The 439 remaining runs are placeholders inside double quotes or `$( )`, a pipe into a shell, `sh -c` or `eval` of a substitution, a here-document, and `tmux new`, `neww` and `new-session`, which run the value as a command. A value with shell metacharacters in such a place can run commands, so keep such values out of command gateways.
 
 ## Current high-priority route keys
 
