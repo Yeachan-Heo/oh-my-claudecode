@@ -130,6 +130,7 @@ export {
   hasBoulder,
   getActivePlanPath,
 } from './features/boulder-state/index.js';
+/** @deprecated Context injector exports are deprecated. Removed in the next major; see docs/MIGRATION.md. */
 export {
   // Context Injector
   ContextCollector,
@@ -203,6 +204,7 @@ export {
 export { documentSpecialistAgent as researcherAgent } from './agents/document-specialist.js';
 
 // Command expansion utilities for SDK integration
+/** @deprecated Commands module exports are deprecated (the root CommandInfo type is not). Removed in the next major; see docs/MIGRATION.md. */
 export {
   expandCommand,
   expandCommandPrompt,

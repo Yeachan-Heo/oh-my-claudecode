@@ -537,6 +537,7 @@ function run(fn: () => void): void {
   }
 }
 
+/** @deprecated The omc profile command and --profile flag are deprecated. Removed in the next major; see docs/MIGRATION.md. */
 export function profileCommand(deps: ProfileCommandDeps = {}): Command {
   const runSetup = deps.runSetup ?? defaultRunSetup;
   const command = new Command('profile');
