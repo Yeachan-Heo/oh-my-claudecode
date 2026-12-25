@@ -151,6 +151,9 @@ resolve_settings_path() {
 }
 
 check_sealed_files() {
+    local top
+    top=$(git -C "${GIT_DIR}" rev-parse --show-toplevel 2>/dev/null) || { err "Not a git worktree: ${GIT_DIR}"; exit 1; }
+
     resolve_settings_path || true
 
     if [[ -z "${SETTINGS}" || ! -f "${SETTINGS}" ]]; then
@@ -190,17 +193,37 @@ check_sealed_files() {
         fi
     fi
 
-    # NUL-separated so names with spaces or newlines survive. --no-renames lists both the old and the
-    # new name of a rename. ls-files adds untracked files, which git diff never lists.
+    # Non-string entries cannot be matched; stop instead of silently skipping them (jq would fail inside
+    # the process substitution below, where set -e cannot see it).
+    local bad_entries
+    bad_entries=$(jq -r '.sealed_files | to_entries[] | select(.value | type != "string") | .key' "${SETTINGS}" 2>/dev/null || true)
+    if [[ -n "${bad_entries}" ]]; then
+        err "sealed_files entries must be strings; non-string at index (0-based): ${bad_entries//$'\n'/, }"
+        exit 1
+    fi
+
     local sealed_files=()
     local sealed
     while IFS= read -r -d '' sealed; do
         sealed_files+=("${sealed}")
     done < <(jq -j '.sealed_files[] + "\u0000"' "${SETTINGS}" 2>/dev/null)
 
-    local changed=0 violations="" modified hit i
-    while IFS= read -r -d '' modified; do
-        changed=$((changed + 1))
+    # NUL-separated so names with spaces or newlines survive. Four sources: committed changes, staged
+    # changes, working-tree changes and untracked files. --no-renames lists both sides of a rename.
+    # Paths are relative to the top-level, so the result does not depend on the current subdirectory.
+    # Duplicates are dropped with a scan: sort -z is not available on macOS.
+    local paths=() path found i
+    while IFS= read -r -d '' path; do
+        found=0
+        for ((i = 0; i < ${#paths[@]}; i++)); do
+            if [[ "${paths[$i]}" == "${path}" ]]; then found=1; break; fi
+        done
+        if [[ ${found} -eq 0 ]]; then paths+=("${path}"); fi
+    done < <({ git -C "${top}" diff --no-renames --name-only -z "${base_commit}" HEAD 2>/dev/null || true; git -C "${top}" diff --no-renames --name-only -z --cached "${base_commit}" 2>/dev/null || true; git -C "${top}" diff --no-renames --name-only -z "${base_commit}" 2>/dev/null || true; git -C "${top}" ls-files --others --exclude-standard -z 2>/dev/null || true; })
+
+    local changed=${#paths[@]} violations="" modified hit n
+    for ((n = 0; n < ${#paths[@]}; n++)); do
+        modified="${paths[$n]}"
         for ((i = 0; i < ${#sealed_files[@]}; i++)); do
             sealed="${sealed_files[$i]}"
             hit=0
@@ -214,7 +237,7 @@ check_sealed_files() {
                 break
             fi
         done
-    done < <({ git -C "${GIT_DIR}" diff --no-renames --name-only -z "${base_commit}" 2>/dev/null || true; git -C "${GIT_DIR}" ls-files --others --exclude-standard -z 2>/dev/null || true; })
+    done
 
     if [[ -n "${violations}" ]]; then
         err "Sealed file(s) were modified:${violations}"

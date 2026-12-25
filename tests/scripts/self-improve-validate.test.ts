@@ -150,4 +150,43 @@ describe("validate.sh sealed-file check: renames, untracked files and unusual na
     expect(newline.status).toBe(1);
     expect(newline.stderr).toContain("odd\nsealed.txt");
   });
+
+  it("rejects a sealed change that is committed and then restored in the tree", () => {
+    const { wt, base, settings } = setup();
+    commitFile(wt, "sealed.txt", "v1\n");
+    writeFileSync(join(wt, "sealed.txt"), "v0\n");
+    const r = validate(wt, settings, "--base", base);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("sealed.txt");
+  });
+
+  it("rejects a sealed change that is only staged and then restored in the tree", () => {
+    const { wt, base, settings } = setup();
+    writeFileSync(join(wt, "sealed.txt"), "v1\n");
+    git(wt, "add", "sealed.txt");
+    writeFileSync(join(wt, "sealed.txt"), "v0\n");
+    const r = validate(wt, settings, "--base", base);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("sealed.txt");
+  });
+
+  it("rejects an untracked file in a sealed directory when run from a subdirectory", () => {
+    const { wt, base, settings } = setup();
+    mkdirSync(join(wt, "src"));
+    writeFileSync(join(wt, "sealed", "new.txt"), "x\n");
+    const r = spawnSync("bash", [SCRIPT, "--worktree", wt, "--settings", settings, "--base", base], {
+      encoding: "utf8",
+      cwd: join(wt, "src"),
+    });
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("sealed/new.txt");
+  });
+
+  it("rejects a non-string entry in sealed_files and names its index", () => {
+    const { wt, base, settings } = setup(["sealed.txt"]);
+    writeFileSync(settings, JSON.stringify({ sealed_files: ["sealed.txt", 1] }));
+    const r = validate(wt, settings, "--base", base);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("non-string at index (0-based): 1");
+  });
 });

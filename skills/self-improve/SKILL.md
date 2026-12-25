@@ -17,10 +17,10 @@ You are the **loop controller**: setup, research, planning, execution, tournamen
 - **Do not ask for confirmation** between iterations or between steps within an iteration.
 - **On agent failure**: retry once, then skip that agent and continue with remaining agents. Log the failure in iteration history.
 - **On all plans rejected**: log it, continue to the next iteration automatically.
-- **On all executors failing**: log it, continue to the next iteration automatically.
-- **On benchmark errors**: log the error, mark the executor as failed, continue with other executors.
+- **On all executors failing**: log it, continue to the next iteration.
+- **On benchmark errors**: log it, mark the executor failed, continue with others.
 - **The only things that stop the loop** are the stop conditions in Step 11.
-- **Trust boundary**: The loop runs benchmark commands as-is inside the target repo. The user explicitly confirms the repo path and benchmark command during setup. The loop does NOT install packages, modify system config, or access network resources beyond what the benchmark command does.
+- **Trust boundary**: The loop runs benchmark commands as-is inside the target repo. The user confirms the repo path and benchmark command at setup. The loop does not install packages, change system config, or touch the network beyond the benchmark command. Sealed-dir benchmark artifacts must be git-ignored or written outside.
 - **Sealed files**: the orchestrator, not the executor, checks seals against `base_sha` before any merge; benchmark code stays unmodified.
 
 ---
@@ -307,20 +307,20 @@ If NO stop condition: immediately go back to Step 1.
 
 ## Resumability
 
-**PREREQUISITE**: Step 0 (stale worktree cleanup) MUST run to completion before any resume logic executes, regardless of prior state.
+**PREREQUISITE**: Step 0 (stale worktree cleanup) MUST complete before any resume logic, whatever the prior state.
 
 On invocation, before entering the loop:
 
 1. **Always run Step 0** (stale worktree cleanup) — even on fresh start
 2. Read `<self-improve-root>/state/agent-settings.json`:
    - If `status: "user_stopped"`: ask user `"Previous run was stopped at iteration {N}. Resume? [yes/no]"`. If no, exit. If yes, continue.
-   - If `status: "running"`: session crashed — resume automatically (no user prompt)
+   - If `status: "running"`: crashed session, resume automatically
    - If `status: "idle"`: fresh start
 3. Trust gate (Setup step 4) runs again in every session; never reuse stored consent.
-4. **Takeover check** (`session_id` in agent-settings.json differs from this session; otherwise skip to step 5): read the old state with `state_read(mode='self-improve', session_id=<old>)`. A last write younger than 30 minutes means the other run is alive: stop and report it. Otherwise show the user its session id, write age (`_meta.updatedAt`) and branches; ask whether it is dead. Age alone never suffices. Until a yes, never run `reset --hard` or `worktree remove --force` on any worktree of that session. Without a yes, exit.
-5. **Apply the saved state**, only after step 4 passed. The owner is this session, or the old session after a yes in step 4. `improve_wt` from state is not trusted: the worktree path is always `{repo_path}/worktrees/{owner}_improve`, and it is used only if `git -C {repo_path} worktree list --porcelain` lists it. If it is not listed, skip its git commands and log it.
-   - Read `<self-improve-root>/state/iteration_state.json`. Non-null `pre_merge_sha`: `git -C {repo_path}/worktrees/{owner}_improve reset --hard {pre_merge_sha}` (path check above).
-   - Takeover (after a yes only): after the reset above, remove `worktrees/<old>_improve` and each `worktrees/<old>_round_*` with `git -C {repo_path} worktree remove --force`. Round stopped in Step 7 or 8: `status: "failed"`. Then store this session's `session_id` and `improve_wt` (computed path) in agent-settings.json.
+4. **Takeover check** (`session_id` in agent-settings.json differs from this session; otherwise skip to step 5): read the old state with `state_read(mode='self-improve', session_id=<old>)`. A last write younger than 30 minutes means the other run is alive: stop and report it. Otherwise show the user its session id, write age (`_meta.updatedAt`) and branches; ask whether it is dead. Age alone never suffices. Without a yes, never run `reset --hard` or `worktree remove --force` on its worktrees; exit.
+5. **Apply the saved state**, only after step 4 passed. The owner is this session, or the old one after a yes in step 4. `improve_wt` from state is not trusted: the worktree path is always `{repo_path}/worktrees/{owner}_improve`, and it is used only if `git -C {repo_path} worktree list --porcelain` lists it; otherwise see the next bullet.
+   - Read `<self-improve-root>/state/iteration_state.json`. Non-null `pre_merge_sha`: if `{owner}_improve` is not listed, first run `git -C {repo_path} worktree add {repo_path}/worktrees/{owner}_improve improve/{goal_slug}`; then `git -C {repo_path}/worktrees/{owner}_improve reset --hard {pre_merge_sha}`.
+   - Takeover (after a yes): after the reset, remove `worktrees/<old>_improve` and each `worktrees/<old>_round_*` with `git -C {repo_path} worktree remove --force`. Round stopped in Step 7 or 8: `status: "failed"`. Then store this session's `session_id` and `improve_wt` in agent-settings.json.
    - `status: "in_progress"` → resume from `current_step`, skip completed sub-steps
    - `status: "completed"` → start next iteration
    - `status: "failed"` → complete recording step if needed, start next iteration
