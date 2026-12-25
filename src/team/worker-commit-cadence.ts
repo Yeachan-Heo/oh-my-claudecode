@@ -12,7 +12,7 @@
 // suppresses commits during rebase conflict resolution.
 
 import { existsSync, watch as fsWatch } from 'fs';
-import { readFile, writeFile, mkdir, unlink } from 'fs/promises';
+import { readFile, writeFile, mkdir, unlink, lstat } from 'fs/promises';
 import { join, dirname, resolve } from 'path';
 import type { CliAgentType } from './model-contract.js';
 import { exec, execFileSync } from 'child_process';
@@ -169,6 +169,47 @@ function withoutAutoCommitHooks(groups: ClaudePostToolUseHook[]): ClaudePostTool
   });
 }
 
+/** True when `path` is a symlink. A missing path is not a symlink. */
+async function isSymlink(path: string): Promise<boolean> {
+  try {
+    return (await lstat(path)).isSymbolicLink();
+  } catch (error: unknown) {
+    if (typeof error === 'object' && error !== null && (error as { code?: unknown }).code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
+/**
+ * Drops this module's auto-commit entries from a settings file and keeps the rest of the file as it is.
+ * Symlinks are neither read nor written, since they may point outside the worktree. Absent files and files
+ * without such entries are not written.
+ */
+async function removeAutoCommitHookFrom(
+  settingsPath: string,
+  io: { readFile: typeof readFile; writeFile: typeof writeFile },
+): Promise<void> {
+  if (await isSymlink(settingsPath)) return;
+  let raw: string;
+  try {
+    raw = await io.readFile(settingsPath, 'utf-8');
+  } catch (error: unknown) {
+    if (typeof error === 'object' && error !== null && (error as { code?: unknown }).code === 'ENOENT') return;
+    throw error;
+  }
+  const parsed = JSON.parse(raw) as ClaudeSettings;
+  const groups = parsed.hooks?.PostToolUse ?? [];
+  const kept = withoutAutoCommitHooks(groups);
+  if (JSON.stringify(kept) === JSON.stringify(groups)) return;
+  const updated: ClaudeSettings = {
+    ...parsed,
+    hooks: {
+      ...parsed.hooks,
+      PostToolUse: kept,
+    },
+  };
+  await io.writeFile(settingsPath, JSON.stringify(updated, null, 2) + '\n', 'utf-8');
+}
+
 /**
  * Reads a settings file as a JSON object. An absent file is empty settings. Text that is not a JSON object throws, so install
  * never replaces a file it cannot read.
@@ -240,28 +281,35 @@ async function mergeSettingsWithHook(
 export async function installPostToolUseHook(
   worktreePath: string,
   workerName: string,
-): Promise<void> {
+): Promise<CadenceMethod> {
   return serializeCadence(worktreePath, () => writePostToolUseHook(worktreePath, workerName));
 }
 
 /** Unqueued body of installPostToolUseHook. Callers must already hold the worktree's cadence queue. */
-async function writePostToolUseHook(worktreePath: string, workerName: string): Promise<void> {
+async function writePostToolUseHook(worktreePath: string, workerName: string): Promise<CadenceMethod> {
   // Validate up-front so callers cannot pass an injectable name that would
   // later land in the shell hook body. Throws synchronously on bad input.
   assertSafeWorkerName(workerName);
 
+  // The legacy hook in settings.json runs a plain `git add -A`, so it is dropped whichever mechanism is chosen.
+  const claudeDir = join(worktreePath, '.claude');
+  await removeAutoCommitHookFrom(join(claudeDir, 'settings.json'), { readFile, writeFile });
+
   if (isHookPaused(worktreePath)) {
-    return;
+    return 'hook';
   }
 
-  const claudeDir = join(worktreePath, '.claude');
   await mkdir(claudeDir, { recursive: true });
 
+  // A symlink may point outside the worktree: neither read nor write through it, and poll instead.
   const settingsPath = join(claudeDir, 'settings.local.json');
+  if (await isSymlink(settingsPath)) return 'fallback-poll';
+
   const hookCommand = buildHookCommand(workerName);
   const merged = await mergeSettingsWithHook(settingsPath, hookCommand);
 
   await writeFile(settingsPath, JSON.stringify(merged, null, 2) + '\n', 'utf-8');
+  return 'hook';
 }
 
 // ---------------------------------------------------------------------------
@@ -424,8 +472,8 @@ export async function installCommitCadence(
 
     if (ctx.agentType === 'claude') {
       // Already queued here: the unqueued body, or the call would wait behind this very task.
-      await writePostToolUseHook(ctx.worktreePath, ctx.workerName);
-      return { method: 'hook' };
+      const method = await writePostToolUseHook(ctx.worktreePath, ctx.workerName);
+      return { method };
     }
 
     // codex / gemini / cursor / antigravity: no PostToolUse hook; caller starts the fallback poller.
@@ -452,26 +500,9 @@ export async function uninstallCommitCadence(
       return;
     }
 
-    const settingsPath = join(ctx.worktreePath, '.claude', 'settings.local.json');
-    let raw: string;
-    try {
-      raw = await io.readFile(settingsPath, 'utf-8');
-    } catch (error: unknown) {
-      if (typeof error === 'object' && error !== null && (error as { code?: unknown }).code === 'ENOENT') {
-        if (ownsRegisteredGeneration) cadenceOwners.delete(key);
-        return;
-      }
-      throw error;
-    }
-    const parsed = JSON.parse(raw) as ClaudeSettings;
-    const updated: ClaudeSettings = {
-      ...parsed,
-      hooks: {
-        ...parsed.hooks,
-        PostToolUse: withoutAutoCommitHooks(parsed.hooks?.PostToolUse ?? []),
-      },
-    };
-    await io.writeFile(settingsPath, JSON.stringify(updated, null, 2) + '\n', 'utf-8');
+    const claudeDir = join(ctx.worktreePath, '.claude');
+    await removeAutoCommitHookFrom(join(claudeDir, 'settings.local.json'), io);
+    await removeAutoCommitHookFrom(join(claudeDir, 'settings.json'), io);
     if (ownsRegisteredGeneration) cadenceOwners.delete(key);
   });
 }
