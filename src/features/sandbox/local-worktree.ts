@@ -40,9 +40,9 @@ const GIT_MAX_BUFFER_BYTES = 256 * 1024 * 1024;
 const GIT_TIMEOUT_MS = 60_000;
 
 /** `OMC_SANDBOX_GIT_TIMEOUT_MS` shortens or extends the bound; a host whose checkouts legitimately run long can raise it. */
-function envGitTimeoutMs(): number {
+function envGitTimeoutMs(fallback: number = GIT_TIMEOUT_MS): number {
   const override = Number(process.env.OMC_SANDBOX_GIT_TIMEOUT_MS);
-  return Number.isFinite(override) && override > 0 ? override : GIT_TIMEOUT_MS;
+  return Number.isFinite(override) && override > 0 ? override : fallback;
 }
 /** How long a registry update waits for another sandbox command to finish its own. */
 const REGISTRY_LOCK_TIMEOUT_MS = 30_000;
@@ -136,7 +136,7 @@ function git(
   args: readonly string[],
   options: { env?: NodeJS.ProcessEnv; input?: string; gitDir?: string } = {},
 ): string {
-  const timeoutMs = activeGitTimeoutMs;
+  const timeoutMs = envGitTimeoutMs(activeGitTimeoutMs);
   // The error names the subcommand the caller asked for, not the `--git-dir` argument that precedes it.
   const argv = options.gitDir !== undefined ? ['--git-dir', options.gitDir, ...args] : args;
   const spawnOptions: SpawnSyncOptionsWithStringEncoding & { detached: boolean } = {

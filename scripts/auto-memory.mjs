@@ -39,6 +39,8 @@ import {
   renewLease,
   writeJobs,
 } from './lib/auto-memory-store.mjs';
+import { OBSERVER_LINE } from './lib/observation-store.mjs';
+import { explicitMode, languageLine, resolveMode } from './lib/memory-modes.mjs';
 
 hardenWindowsExeSearch();
 
