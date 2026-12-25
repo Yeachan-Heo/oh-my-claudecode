@@ -4,7 +4,6 @@ import { dirname, join } from 'path';
 import { getWorktreeProjectMemoryPath } from '../../lib/worktree-paths.js';
 import {
   projectMemoryAddDirectiveTool,
-  projectMemoryAddNoteTool,
   projectMemoryReadTool,
   projectMemoryRemoveDirectiveTool,
   projectMemoryWriteTool,
@@ -150,31 +149,28 @@ describe('memory-tools payload validation', () => {
     ]);
   });
 
-  it('should add a note when existing memory lacks customNotes', async () => {
+  it('keeps customNotes written before project_memory_add_note was removed: they still read and survive a directive write', async () => {
     const memoryPath = getWorktreeProjectMemoryPath(TEST_DIR);
     mkdirSync(dirname(memoryPath), { recursive: true });
+    const legacyNote = { timestamp: 1000, source: 'manual', category: 'deploy', content: 'Legacy note kept' };
     writeFileSync(memoryPath, JSON.stringify({
       version: '1.0.0',
       lastScanned: Date.now(),
       projectRoot: TEST_DIR,
+      customNotes: [legacyNote],
     }));
 
-    const result = await projectMemoryAddNoteTool.handler({
-      category: 'test',
-      content: 'Minimal project memory fixtures are supported',
+    const read = await projectMemoryReadTool.handler({ section: 'notes', workingDirectory: TEST_DIR });
+    expect(read.content[0].text).toContain('Legacy note kept');
+
+    const added = await projectMemoryAddDirectiveTool.handler({
+      directive: 'Legacy note test directive',
       workingDirectory: TEST_DIR,
     });
+    expect(added.isError).toBeUndefined();
 
     const saved = JSON.parse(readFileSync(memoryPath, 'utf-8'));
-    expect(result.isError).toBeUndefined();
-    expect(result.content[0].text).toContain('Successfully added note');
-    expect(saved.customNotes).toEqual([
-      expect.objectContaining({
-        source: 'manual',
-        category: 'test',
-        content: 'Minimal project memory fixtures are supported',
-      }),
-    ]);
+    expect(saved.customNotes).toEqual([legacyNote]);
   });
 
   const writeBaseMemory = (userDirectives: unknown[] = []) => {
