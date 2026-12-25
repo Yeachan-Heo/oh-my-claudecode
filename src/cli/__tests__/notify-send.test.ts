@@ -2,13 +2,6 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type { NotificationConfig } from "../../notifications/types.js";
 
 // One fake Telegram endpoint: every https.request is recorded with its path and the text written to it.
-const screen = vi.hoisted(() => ({ reading: { state: "unlocked" } as { state: string } }));
-
-vi.mock("../../lib/presence.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../lib/presence.js")>()),
-  readScreenLock: () => screen.reading,
-}));
-
 const telegram = vi.hoisted(() => ({
   requests: [] as Array<{ path: unknown; body: string }>,
   status: 200,

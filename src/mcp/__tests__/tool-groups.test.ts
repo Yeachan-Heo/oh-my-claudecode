@@ -49,7 +49,7 @@ describe('group names', () => {
   it('has fifty opt-in groups, each a category of the registry', () => {
     // The eleven earlier opt-in groups, plus path, geoip, acp, binary, artifact, sandbox, effect, custom, document, remote,
     // memory-directives, patch, encoding, ssh-files, gitlab, x, edit, debug, review, secrets, info, testreport, web, media, meetings, tts, code, jq,
-    // mem, sandbox-run, offload, vision, music, github-write, homeassistant, channels, voice, a2a.
+    // mem, sandbox-run, offload, vision, music, github-write, homeassistant, channels, voice, a2a, compress.
     expect(OPT_IN_GROUPS).toHaveLength(50);
     expect(OPT_IN_GROUPS).toContain('path');
     expect(OPT_IN_GROUPS).toContain('geoip');
