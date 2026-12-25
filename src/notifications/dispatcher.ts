@@ -43,6 +43,8 @@ import {
   sendText as sendFeishuText,
 } from "./feishu.js";
 import { handoffAllows } from "./platforms/handoff.js";
+import { channelMediaEnabled } from "./inbound-media.js";
+import { chunkBlock } from "./progress-draft.js";
 import { isAdapterActivated, platformAdapters } from "./platforms/registry.js";
 
 /** Per-request timeout for individual platform sends */
@@ -53,8 +55,17 @@ const DOCUMENT_RESPONSE_TIMEOUT_MS = 60_000;
 /** Overall dispatch timeout for all platforms combined. Must be >= SEND_TIMEOUT_MS */
 const DISPATCH_TIMEOUT_MS = 15_000;
 
+/** Time for all parts of one split message together, kept below DISPATCH_TIMEOUT_MS so the other platforms' results survive. */
+const CHUNK_SERIES_BUDGET_MS = DISPATCH_TIMEOUT_MS - 2_000;
+
 /** Discord maximum content length */
 const DISCORD_MAX_CONTENT_LENGTH = 2000;
+
+/** Telegram's limit for one text message. */
+const TELEGRAM_MAX_TEXT_LENGTH = 4096;
+
+/** Slack's default limit for one text message, used when the config names none. */
+const SLACK_DEFAULT_TEXT_CHUNK_LIMIT = 8000;
 
 const TELEGRAM_API_HOST = "api.telegram.org";
 const TELEGRAM_API_PORT = 443;
@@ -451,10 +462,22 @@ export async function sendDiscord(
 }
 
 /**
- * Send notification via Discord Bot API (token + channel ID).
- * Bot token and channel ID should be resolved in config layer.
+ * Send notification via Discord Bot API (token + channel ID). Bot token and channel ID should be resolved in config layer.
+ * With OMC_CHANNEL_MEDIA=1 a long text goes out as several messages, each with the mention; without it the text is cut
+ * to one message, as before.
  */
 export async function sendDiscordBot(
+  config: DiscordBotNotificationConfig,
+  payload: NotificationPayload,
+): Promise<NotificationResult> {
+  if (!channelMediaEnabled()) return sendDiscordBotText(config, payload);
+  const overhead = config.mention ? config.mention.length + 1 : 0;
+  return sendChunks("discord-bot", chunkBlock(payload.message, DISCORD_MAX_CONTENT_LENGTH - overhead), (text) =>
+    sendDiscordBotText(config, { ...payload, message: text }),
+  );
+}
+
+async function sendDiscordBotText(
   config: DiscordBotNotificationConfig,
   payload: NotificationPayload,
 ): Promise<NotificationResult> {
@@ -579,11 +602,69 @@ function postTelegram(botToken: string, message: Record<string, unknown>, timeou
   });
 }
 
+/** Waits for `pending` for at most `ms`. Resolves undefined when the time runs out first; the late result is dropped. */
+function withinBudget(pending: Promise<NotificationResult>, ms: number): Promise<NotificationResult | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => resolve(undefined), ms);
+  });
+  return Promise.race([pending, expired]).finally(() => clearTimeout(timer));
+}
+
 /**
- * Send notification via Telegram bot API.
- * Uses native https module with IPv4 to avoid fetch/undici IPv6 connectivity issues.
+ * Sends the parts of one text in order and stops at the first failure. The result lists the id of every part that went
+ * out, also when a later part failed, so each one can be registered for reply correlation. The parts share one
+ * CHUNK_SERIES_BUDGET_MS, so the series ends before the dispatch deadline.
+ */
+async function sendChunks(
+  platform: NotificationPlatform,
+  chunks: readonly string[],
+  send: (text: string) => Promise<NotificationResult>,
+): Promise<NotificationResult> {
+  const deadline = Date.now() + CHUNK_SERIES_BUDGET_MS;
+  const messageIds: string[] = [];
+  for (const text of chunks) {
+    const remaining = deadline - Date.now();
+    const sent = remaining > 0 ? await withinBudget(send(text), remaining) : undefined;
+    if (sent?.success) {
+      if (sent.messageId) messageIds.push(sent.messageId);
+      continue;
+    }
+    return {
+      platform,
+      success: false,
+      error: sent?.error ?? "Chunk series timeout",
+      messageId: messageIds[messageIds.length - 1],
+      messageIds,
+    };
+  }
+  return { platform, success: true, messageId: messageIds[messageIds.length - 1], messageIds };
+}
+
+/** The message ids that reply correlation registers for a result: every part of a split message, also a partial one. */
+export function replyMessageIds(result: NotificationResult): string[] {
+  if (result.messageIds !== undefined) return result.messageIds;
+  return result.success && result.messageId ? [result.messageId] : [];
+}
+
+/**
+ * Send notification via Telegram bot API. With OMC_CHANNEL_MEDIA=1 a text longer than one message goes out in
+ * several messages, cut at line ends; without it the text goes out whole, as before.
  */
 export async function sendTelegram(
+  config: TelegramNotificationConfig,
+  payload: NotificationPayload,
+): Promise<NotificationResult> {
+  if (!channelMediaEnabled()) return sendTelegramText(config, payload);
+  return sendChunks("telegram", chunkBlock(payload.message, TELEGRAM_MAX_TEXT_LENGTH), (text) =>
+    sendTelegramText(config, { ...payload, message: text }),
+  );
+}
+
+/**
+ * One Telegram text message. Uses native https module with IPv4 to avoid fetch/undici IPv6 connectivity issues.
+ */
+async function sendTelegramText(
   config: TelegramNotificationConfig,
   payload: NotificationPayload,
 ): Promise<NotificationResult> {
@@ -639,6 +720,8 @@ export interface TelegramDocumentInput {
   /** Name shown in the chat. Quotes and line breaks are replaced. */
   fileName: string;
   caption?: string;
+  /** Message id to reply to, sent as reply_to_message_id. Telegram refuses an id that is not a message of the chat. */
+  replyTo?: string;
 }
 
 /**
@@ -653,7 +736,10 @@ export async function sendTelegramDocument(
     fileField: "document",
     filePath: input.filePath,
     fileName: input.fileName,
-    fields: input.caption ? [["caption", input.caption]] : [],
+    fields: [
+      ...(input.caption ? [["caption", input.caption] as [string, string]] : []),
+      ...(input.replyTo ? [["reply_to_message_id", input.replyTo] as [string, string]] : []),
+    ],
   });
 }
 
@@ -905,10 +991,23 @@ export async function sendSlack(
 }
 
 /**
- * Send notification via Slack Bot Web API (chat.postMessage).
- * Returns message timestamp (ts) as messageId for reply correlation.
+ * Send notification via Slack Bot Web API (chat.postMessage). Returns message timestamp (ts) as messageId for reply
+ * correlation. With OMC_CHANNEL_MEDIA=1 a long text goes out as several messages, each
+ * with the mention, of at most `textChunkLimit` characters (default 8000); without it the text goes out whole, as before.
  */
 export async function sendSlackBot(
+  config: SlackBotNotificationConfig,
+  payload: NotificationPayload,
+): Promise<NotificationResult> {
+  if (!channelMediaEnabled()) return sendSlackBotText(config, payload);
+  const limit = Math.max(1000, config.textChunkLimit ?? SLACK_DEFAULT_TEXT_CHUNK_LIMIT);
+  const overhead = composeSlackText("", config.mention).length;
+  return sendChunks("slack-bot", chunkBlock(payload.message, limit - overhead), (text) =>
+    sendSlackBotText(config, { ...payload, message: text }),
+  );
+}
+
+async function sendSlackBotText(
   config: SlackBotNotificationConfig,
   payload: NotificationPayload,
 ): Promise<NotificationResult> {
@@ -1212,9 +1311,11 @@ export async function dispatchNotifications(
   }
 
   // Chat adapters (platforms/): each one whose OMC_<ID>=1 switch is set and that the caller's platforms list names sends
-  // the payload, unless its handoff gate holds it (the screen is unlocked, or locked for less than the idle time).
+  // the payload, unless its handoff gate holds it (the screen is unlocked, or locked for less than the idle time), or the
+  // event has notifications off.
+  const eventOff = config.events?.[event]?.enabled === false;
   for (const adapter of platformAdapters()) {
-    if (!allowed(adapter.id) || !isAdapterActivated(adapter.id) || !handoffAllows(adapter.id)) continue;
+    if (!allowed(adapter.id) || eventOff || !isAdapterActivated(adapter.id) || !handoffAllows(adapter.id)) continue;
     sends.set(adapter.id, adapter.send(payloadFor(adapter.id)));
   }
 

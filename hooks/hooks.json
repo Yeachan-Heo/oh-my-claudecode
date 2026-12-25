@@ -198,6 +198,20 @@
         ]
       },
       {
+        "matcher": "Read|Grep|Glob|Bash|mcp__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "timeout": 5,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/memory-bridge-pretool.mjs"
+            ]
+          }
+        ]
+      },
+      {
         "matcher": "^mcp__(?:(?!__).)*[Cc][Uu][Aa]",
         "hooks": [
           {
@@ -273,6 +287,16 @@
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
               "${CLAUDE_PLUGIN_ROOT}/scripts/post-tool-verifier.mjs"
+            ]
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "timeout": 3,
+            "async": true,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/observation-capture.mjs"
             ]
           }
         ]

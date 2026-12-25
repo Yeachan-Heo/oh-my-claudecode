@@ -1,4 +1,5 @@
 export const COMPRESS_MIN_INPUT_BYTES: number;
+export const COMPRESS_MAX_INPUT_BYTES: number;
 export const COMPRESS_MIN_SAVED_BYTES: number;
 export const COMPRESS_MIN_SAVED_RATIO: number;
 
