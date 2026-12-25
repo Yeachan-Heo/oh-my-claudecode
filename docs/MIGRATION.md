@@ -9,6 +9,7 @@ This guide covers migrations from v4.x onward. Find your current version below.
 ## Table of Contents
 
 - [v5.9.0: Deprecated APIs](#v590-deprecated-apis)
+- [Unreleased (next major): Auto Slash Command Hook Exports Removed](#unreleased-next-major-auto-slash-command-hook-exports-removed)
 - [v5.9.0: Team Bridge Exports Removed from `oh-my-claude-sisyphus/team`](#v590-team-bridge-exports-removed-from-oh-my-claude-sisyphusteam)
 - [v5.9.0: Host Load Gate Threshold Values](#v590-host-load-gate-threshold-values)
 - [v5.9.0: Rule Glob Brace Alternation](#v590-rule-glob-brace-alternation)
@@ -33,7 +34,6 @@ These symbols are deprecated in this release, and nothing below is removed yet. 
 | Deprecated | Replacement | PR |
 | --- | --- | --- |
 | Think mode (22): `createThinkModeHook`, `clearThinkModeState`, `getThinkModeState`, `isThinkModeActive`, `processThinkMode`, `shouldActivateThinkMode`, `shouldActivateUltrathink`, `detectThinkKeyword`, `detectUltrathinkKeyword`, `removeThinkCodeBlocks` (`removeCodeBlocks`), `extractThinkPromptText` (`extractPromptText`), `getHighVariant`, `isAlreadyHighVariant`, `getThinkingConfig`, `getClaudeThinkingConfig`, `THINKING_CONFIGS`, `ThinkModeState`, `ModelRef`, `MessageWithModel`, `ThinkModeInput`, `ClaudeThinkingConfig`, `ThinkingConfig` | no replacement; removed in the next major | #5435 |
-| Auto slash command (24): `createAutoSlashCommandHook`, `processSlashCommand`, `detectSlashCommand`, `extractSlashPromptText` (`extractPromptText`), `parseSlashCommand`, `removeSlashCodeBlocks` (`removeCodeBlocks`), `isExcludedCommand`, `executeSlashCommand`, `findCommand`, `discoverAllCommands`, `listAvailableCommands`, `AUTO_SLASH_COMMAND_HOOK_NAME` (`HOOK_NAME`), `AUTO_SLASH_COMMAND_TAG_OPEN`, `AUTO_SLASH_COMMAND_TAG_CLOSE`, `SLASH_COMMAND_PATTERN`, `EXCLUDED_COMMANDS`, `AutoSlashCommandHookInput`, `AutoSlashCommandHookOutput`, `ParsedSlashCommand`, `AutoSlashCommandResult`, `CommandInfo` (the hook-local type; the root CommandInfo export from ./commands is a different type and is not deprecated), `CommandMetadata`, `CommandScope`, `ExecuteResult` | no replacement; removed in the next major | #5440 |
 | Background agent (10, internal: not exported from the package root or its exports map): `BackgroundManager`, `ConcurrencyManager`, `getBackgroundManager`, `resetBackgroundManager`, `BackgroundTask`, `BackgroundTaskStatus`, `BackgroundTaskConfig`, `LaunchInput`, `ResumeInput`, `TaskProgress` | no replacement; removed in the next major | #5442 |
 | Background notification hook (10): `createBackgroundNotificationHook`, `processBackgroundNotification`, `processBackgroundNotificationHook`, `checkBackgroundNotifications`, `handleBackgroundEvent`, `BACKGROUND_NOTIFICATION_HOOK_NAME` (`HOOK_NAME`), `BackgroundNotificationHookConfig`, `BackgroundNotificationHookInput`, `BackgroundNotificationHookOutput`, `NotificationCheckResult` | no replacement; removed in the next major | #5442 |
 | `silentAutoUpdate`, `initSilentAutoUpdate` (internal: not exported from the package root or its exports map; the `@deprecated` tag is for maintainers) | use `omc update` for manual updates; removed in the next major | #5444 |
@@ -64,6 +64,14 @@ These symbols are deprecated in this release, and nothing below is removed yet. 
 | Project memory helpers (3): `inferDirectiveFromPattern` (internal: not exported from the package root or its exports map), `updateDirectoryAccess`, `decayHotPaths` (the last two are exported from the package root) | no replacement; removed in the next major | #5523 |
 
 ---
+
+## Unreleased (next major): Auto Slash Command Hook Exports Removed
+
+The unused auto-slash-command hook module (`src/hooks/auto-slash-command`) has been removed. Claude Code expands slash commands and skills itself, and no OMC hook, command, or script called this module outside its own tests. Its exports were marked `@deprecated` and have no replacement:
+
+`createAutoSlashCommandHook`, `processSlashCommand`, `detectSlashCommand`, `extractSlashPromptText`, `parseSlashCommand`, `removeSlashCodeBlocks`, `isExcludedCommand`, `executeSlashCommand`, `findCommand`, `discoverAllCommands`, `listAvailableCommands`, `AUTO_SLASH_COMMAND_HOOK_NAME`, `AUTO_SLASH_COMMAND_TAG_OPEN`, `AUTO_SLASH_COMMAND_TAG_CLOSE`, `SLASH_COMMAND_PATTERN`, `EXCLUDED_COMMANDS`, `AutoSlashCommandHookInput`, `AutoSlashCommandHookOutput`, `ParsedSlashCommand`, `AutoSlashCommandResult`, `CommandInfo`, `CommandMetadata`, `CommandScope`, `ExecuteResult`
+
+Plugin users are not affected. Code that imports these names from the `oh-my-claude-sisyphus` package must stop importing them.
 
 ## v5.9.0: Team Bridge Exports Removed from `oh-my-claude-sisyphus/team`
 
