@@ -1044,9 +1044,11 @@ function framedAgentText(text, source) {
  * a note that does not fit the section limit goes to MANUAL, so no user text is replaced.
  */
 function processRememberTags(output, directory, source) {
-  if (!addWorkingMemoryEntry || !addPriorityNote) {
+  if (!addWorkingMemoryEntry) {
     return; // Notepad module not available
   }
+  // Without addPriorityNote (a module built before it) priority notes go to Working Memory instead of being lost.
+  const addPriority = addPriorityNote ?? addWorkingMemoryEntry;
 
   if (!output || !directory) {
     return;
@@ -1059,7 +1061,7 @@ function processRememberTags(output, directory, source) {
     const content = match[1].trim();
     if (content) {
       try {
-        addPriorityNote(directory, framedAgentText(content, source));
+        addPriority(directory, framedAgentText(content, source));
       } catch {}
     }
   }
