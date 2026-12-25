@@ -577,6 +577,8 @@ ast_grep_replace(
 
 When applying (`dryRun=false`), a file that cannot be written safely is reported as `Failed to write <file>: <reason>` and is not counted as replaced. Files are refused when they are not writable, or when they have other hard links (the write would split them). The new content is written to a new file that replaces the old one, so file watchers see a rename rather than a change, and the file keeps its mode and owner. On Windows, when the rename is refused because another process holds the file open, the content is written into the existing file instead and the file is listed as `Written in place (rename refused)`.
 
+Files that are not searched are listed as `Skipped <file>: <reason>` and are not counted in `Searched`. A file that git ignores is skipped (`ignored by git`). So is a file in a nested checkout below the searched directory (`inside a nested checkout`: a submodule or another worktree with its own `.git`), when that directory is inside git; a directory outside git is searched as a workspace, so the repositories below it are rewritten. A file named as the path is always searched. A file that is not valid UTF-8 is never written: when the pattern matches it, it is listed as `Left unchanged`. If `git check-ignore` fails, the call returns an error and writes nothing.
+
 **Examples:**
 
 ```
