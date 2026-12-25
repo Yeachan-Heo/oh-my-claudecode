@@ -1652,6 +1652,8 @@ document_read(path="reports/q4.docx")
 
 ---
 
+`document_read` refuses a file that a Read deny or ask rule of the Claude Code settings may cover, and names the rule. The rules it reads are those of the project settings (the session directory and its parents, and CLAUDE_PROJECT_DIR), `settings.local.json`, the user settings and the managed settings. Rules given with `--disallowedTools` or `--settings` are not read, so they do not refuse a file. A rule `*.ext`, such as `Read(**/*.pem)`, covers only a file or a directory whose name ends with `.ext`; any other pattern is judged by its text, and a pattern that cannot be judged refuses. A rule on a link does not cover the file the link points to, because the reader opens the file by its own path; whether the host Read tool follows the link is not checked. An organization policy on the host refuses every file, because its Read rules are not read here.
+
 ## Artifacts
 
 Publishes a folder of files to a public URL through a provider. Opt-in group `artifact`: register it with `OMC_ENABLE_TOOLS=artifact`. Every artifact is public: anyone with the link can open it, so `artifact_publish` needs `confirm_public: true`.
