@@ -242,7 +242,7 @@ function stateTopOf(gitRoot) {
 export function projectRootOf(directory) {
   const workspaceRoot = findWorkspaceRoot(directory);
   if (workspaceRoot && isSafeWorkspaceRoot(workspaceRoot)) return workspaceRoot;
-  const gitRoot = probeGitRoot(directory);
+  const gitRoot = probeGitRoot(directory)?.root;
   return gitRoot ? stateTopOf(gitRoot) : null;
 }
 
