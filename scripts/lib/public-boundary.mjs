@@ -501,7 +501,16 @@ function powerShellCommands(command) {
         } else if (char === '\n') endCommand();
         else if (/\s/.test(char)) endWord();
         else if (char === ';' || char === '|' || char === '&') endCommand();
-        else add(char, char === '$' || (char === '@' && /[({]/.test(segment.text[k + 1] ?? '')));
+        // A script block opens or closes a command of its own. A `{` after `$` or `@` belongs to the variable or the hash table.
+        else if ((char === '{' || char === '}') && word === null) endCommand();
+        // A `)` ends the command that holds it, so a command inside a group (`(git push)`) is read as a command of its own.
+        else if (char === ')') endCommand();
+        // A `(` at the start of a command opens a group. Elsewhere, or after `$` or `@`, it is part of the value, which is not known.
+        else if (char === '(' && word === null && words.length === 0) endCommand();
+        else if (char === '(' && (word === '$' || word === '@')) endCommand();
+        // An assignment, `$name = value` or `$name=value`: the target is a command of its own, and the value is the next command.
+        else if (char === '=' && (words.length === 0 ? word?.startsWith('$') === true : word === null && words.length === 1 && words[0].replace(UNKNOWN_WORD, '').startsWith('$'))) endCommand();
+        else add(char, char === '$' || char === '(' || (char === '@' && /[({]/.test(segment.text[k + 1] ?? '')));
       }
     }
   }
@@ -761,19 +770,57 @@ function textEntry(where, text) {
   return text.includes(UNKNOWN_WORD) ? { where, unreadable: true } : { where, text };
 }
 
+// Commands that only read the files they name. Any other command on the line may write the words it names.
+const READ_ONLY_COMMANDS = new Set(['cat', 'head', 'tail', 'wc', 'grep', 'rg', 'less', 'more', 'stat', 'ls', 'file', 'test', '[', 'sha256sum', 'md5sum']);
+const OUTPUT_REDIRECTIONS = new Set(['>', '>>', '>|', '&>', '&>>', '<>']);
+
+// The output redirections of a shell line: where each starts, and the text of its target (UNKNOWN_WORD when a shell expansion may change it).
+function outputRedirections(command) {
+  const { tokens } = tokenizeBash(command);
+  const found = [];
+  tokens.forEach((token, i) => {
+    const target = tokens[i + 1];
+    if (token.type === 'redir' && OUTPUT_REDIRECTIONS.has(token.value) && target?.type === 'word') {
+      found.push({ at: token.start, target: wordTextOf(target, command) });
+    }
+  });
+  return found;
+}
+
+// The names that the commands before `index` on the line may write: the targets of the output redirections before it, and every word
+// of a command that is not known to only read. An unknown target is the UNKNOWN_WORD marker, which matches any file.
+function earlierWrites(commands, index, redirections) {
+  const written = [];
+  for (const { at, target } of redirections) {
+    if (at < commands[index].start) written.push(target.includes(UNKNOWN_WORD) ? UNKNOWN_WORD : target);
+  }
+  for (const { words } of commands.slice(0, index)) {
+    const argv = unwrapped(words);
+    if (argv.length > 0 && !READ_ONLY_COMMANDS.has(commandName(argv[0]))) written.push(...argv);
+  }
+  return written;
+}
+
+// The base name of a file argument, without the marker, with a backslash read as a separator.
+function fileBase(text) {
+  return basename(text.replace(UNKNOWN_WORD, '').replace(/\\/g, '/'));
+}
+
 // The entry of a file argument: `-` is the standard input; a file that cannot be read is unreadable.
-function fileEntry(where, path, cwd, powershell) {
+function fileEntry(where, path, cwd, powershell, written) {
   if (path === '-') return { where, stdin: true };
   // PowerShell takes a backslash as a separator in a path; the POSIX reading of it is a different file.
   const name = powershell ? path.replace(/\\/g, '/') : path;
   if (name.includes(UNKNOWN_WORD)) return { where, unreadable: true };
+  // A file that an earlier command of the line writes, or may change, is not read as it is on disk: its text is not known.
+  if (written.some((w) => w === UNKNOWN_WORD || fileBase(w) === fileBase(name))) return { where, unreadable: true };
   const text = readBoundedFile(resolve(cwd, expandHome(name)));
   return text === null ? { where, unreadable: true } : { where, text };
 }
 
 // Text a `gh` write sends: the text of its value flags, the body files, and the gist files. The standard input (`-`) is
 // an entry of its own: the caller reads it from the here-documents of the command.
-function ghWriteTexts(argv, cwd, powershell) {
+function ghWriteTexts(argv, cwd, powershell, written) {
   const { group, action, rest } = ghWords(argv);
   const kinds = ghValueFlags(group, action);
   const switches = ghCommandSwitchFlags(group, action);
@@ -786,12 +833,12 @@ function ghWriteTexts(argv, cwd, powershell) {
       i += found.used;
       if (found.value === undefined) continue;
       if (found.kind === 'text') texts.push(textEntry('gh argument', found.value));
-      else if (found.kind === 'file') texts.push(fileEntry('gh body file', found.value, cwd, powershell));
+      else if (found.kind === 'file') texts.push(fileEntry('gh body file', found.value, cwd, powershell, written));
     } else if (flagNameUnknown(rest[i], switches)) {
       // A flag whose name a shell expansion may change: the argument after it may be its value, which is not known.
       texts.push({ where: 'gh argument', unreadable: true });
     } else if (group === 'gist' && (rest[i] === '-' || !rest[i].startsWith('-'))) {
-      if (gistIdSeen) texts.push(fileEntry('gist file', rest[i], cwd, powershell));
+      if (gistIdSeen) texts.push(fileEntry('gist file', rest[i], cwd, powershell, written));
       else gistIdSeen = true;
     }
   }
@@ -835,9 +882,9 @@ function stdinHeredocs(commands, index, heredocs, command) {
 
 // The entries to scan for a gh write: its texts, and for its standard input each here-document of the command. With no
 // here-document, or one that cannot be read, the standard input is unreadable.
-function ghEntries(argv, cwd, heredocs, powershell) {
+function ghEntries(argv, cwd, heredocs, powershell, written) {
   const entries = [];
-  for (const entry of ghWriteTexts(argv, cwd, powershell)) {
+  for (const entry of ghWriteTexts(argv, cwd, powershell, written)) {
     if (entry.stdin) {
       if (heredocs.length === 0 || heredocs.includes(null)) entries.push({ unreadable: true });
       else for (const body of heredocs) entries.push({ where: 'gh standard input', lines: numbered(body) });
@@ -1221,6 +1268,7 @@ function shellSends(command, cwd, powershell, heredocs, state = { changed: false
   const sends = [];
   let dir = cwd;
   const commands = powershell ? powerShellCommands(command).map((words) => ({ words, start: 0, end: 0 })) : simpleCommands(command);
+  const redirections = powershell ? [] : outputRedirections(command);
   for (let index = 0; index < commands.length; index += 1) {
     const { words } = commands[index];
     const argv = unwrapped(words);
@@ -1232,6 +1280,7 @@ function shellSends(command, cwd, powershell, heredocs, state = { changed: false
     const name = commandName(argv[0]);
     const commandDir = wrapperDirectory(words, argv, dir);
     const assigned = assignedRepository(words, argv, exported);
+    const written = [...(state.written ?? []), ...earlierWrites(commands, index, redirections)];
     // A command word that a shell expansion sets is unknown when the expansion is the name (`$CMD`). With an expansion in its
     // directory (`$DIR/gh`), the name is the basename, read as it is.
     const unknown = name.includes(UNKNOWN_WORD);
@@ -1259,7 +1308,7 @@ function shellSends(command, cwd, powershell, heredocs, state = { changed: false
       continue;
     }
     if (sendsText(argv, commandDir)) {
-      sends.push({ argv, dir: commandDir, assigned, afterChange: state.changed, afterBranch: state.branched, stdin: stdinHeredocs(commands, index, heredocs, command) });
+      sends.push({ argv, dir: commandDir, assigned, afterChange: state.changed, afterBranch: state.branched, stdin: stdinHeredocs(commands, index, heredocs, command), written });
     }
     if (name === 'git') {
       const { subcommand, index: at } = gitInvocation(argv, commandDir, assigned);
@@ -1277,7 +1326,7 @@ function shellSends(command, cwd, powershell, heredocs, state = { changed: false
         // The variables this command sets before its name (`GIT_DIR=<dir> bash -c '...'`) reach that text, where the repository is not
         // known. Only what the text itself sets reaches the commands after it.
         const inherits = Object.keys(assigned).length > 0;
-        const inner = { ...state, exported: state.exported || inherits };
+        const inner = { ...state, exported: state.exported || inherits, written };
         sends.push(...shellSends(text, commandDir, false, heredocsOf(text), inner, depth + 1));
         state.changed = inner.changed;
         state.branched = inner.branched;
@@ -1349,8 +1398,8 @@ export function publicBoundaryDenial({ toolName, toolInput, cwd, configPath, env
   }
   for (const send of sends) {
     if (send.unreadable || send.dir === null) return UNREADABLE_DENIAL;
-    const { argv, dir, afterChange, afterBranch, stdin, assigned } = send;
-    const entries = isGhWrite(argv) ? ghEntries(argv, dir, stdin, powershell) : pushTexts(argv, dir, settings, afterChange, afterBranch, assigned);
+    const { argv, dir, afterChange, afterBranch, stdin, assigned, written } = send;
+    const entries = isGhWrite(argv) ? ghEntries(argv, dir, stdin, powershell, written) : pushTexts(argv, dir, settings, afterChange, afterBranch, assigned);
     for (const entry of entries) {
       if (entry.refused) return entry.refused;
       if (entry.unreadable) return UNREADABLE_DENIAL;
