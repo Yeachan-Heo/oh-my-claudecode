@@ -14,7 +14,6 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { keysFor } from './endpoint-profiles.mjs';
-import { providerLib } from './provider-lib.mjs';
 
 const { mask } = providerLib('redact.cjs');
 
