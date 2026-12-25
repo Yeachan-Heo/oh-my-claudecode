@@ -157,6 +157,44 @@ describe('ast tool pattern validation', () => {
     expect(second.content[0]?.text).toBe(first.content[0]?.text);
   });
 
+  it('does not remember a probe that could not start or timed out, and reports it apart from an invalid pattern', async () => {
+    const directory = createProject({ 'sample.py': 'x = 1\n' });
+    const pattern = 'let $ALPHA = $BETA';
+    const real = vi.mocked(spawnSync).getMockImplementation();
+    if (real === undefined) throw new Error('spawnSync mock has no original implementation');
+    const probeCalls = () => vi.mocked(spawnSync).mock.calls.filter(([command]) => command === process.execPath);
+    const timedOut = {
+      status: null,
+      signal: 'SIGTERM',
+      stdout: '',
+      stderr: '',
+      pid: 0,
+      output: [],
+      error: Object.assign(new Error('spawnSync ETIMEDOUT'), { code: 'ETIMEDOUT' }),
+    } as unknown as ReturnType<typeof spawnSync>;
+    const before = probeCalls().length;
+
+    vi.mocked(spawnSync).mockImplementation(((command: string, args: readonly string[], options: object) =>
+      command === process.execPath ? timedOut : real(command, args, options)) as typeof spawnSync);
+    let first: string;
+    try {
+      const result = await astGrepSearchTool.handler({ pattern, language: 'python', path: directory });
+      first = result.content[0]?.text ?? '';
+    } finally {
+      vi.mocked(spawnSync).mockImplementation(real);
+    }
+
+    expect(first).toContain('Pattern check did not finish');
+    expect(first).not.toContain('Patterns must be valid AST nodes');
+    const [firstProbe] = probeCalls().slice(before);
+    expect(firstProbe?.[2]).toMatchObject({ windowsHide: true });
+
+    // Not memoized: the same pattern runs the probe again, and the real probe now rejects it.
+    const second = await astGrepSearchTool.handler({ pattern, language: 'python', path: directory });
+    expect(probeCalls().length - before).toBe(2);
+    expect(second.content[0]?.text).toContain('Patterns must be valid AST nodes for the language');
+  });
+
   it('rejects an invalid replace pattern without modifying the file', async () => {
     const directory = createProject({ 'sample.ts': 'run();\n' });
     const file = join(directory, 'sample.ts');
