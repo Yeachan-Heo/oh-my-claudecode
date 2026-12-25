@@ -25,6 +25,7 @@ import {
 import { teamStateRoot } from './state-paths.js';
 import { recordContainerLaunch } from './container-launch-record.js';
 import { findWorkspaceRoot, WORKSPACE_MARKER } from '../lib/worktree-paths.js';
+import { DEFAULT_ROLE_BASH_GUARD_ROLES } from '../../scripts/lib/role-bash-guard.mjs';
 
 export type CliAgentType = BuiltinAgentType | CustomProviderName;
 
@@ -32,7 +33,7 @@ export interface CliAgentContract {
   agentType: CliAgentType;
   binary: string;
   installInstructions: string;
-  buildLaunchArgs(model?: string, reasoningEffort?: string, extraFlags?: string[]): string[];
+  buildLaunchArgs(model?: string, reasoningEffort?: string, extraFlags?: string[], sandbox?: WorkerSandboxMode): string[];
   parseOutput(rawOutput: string): string;
   /** Whether this agent supports a prompt/headless mode that bypasses TUI input */
   supportsPromptMode?: boolean;
@@ -52,6 +53,10 @@ export interface WorkerLaunchConfig {
    */
   leaderCwd?: string;
   extraFlags?: string[];
+  /** The worker's assignment role. A read-only role runs under the read-only sandbox. */
+  role?: string;
+  /** The OMC_SANDBOX_MODE value the user set for this launch: read-only or workspace-write. */
+  sandboxMode?: string;
   /**
    * Optional pre-validated absolute CLI binary path.
    * Used by runtime preflight validation to ensure spawns are pinned.
@@ -293,8 +298,12 @@ const CONTRACTS: Record<BuiltinAgentType, CliAgentContract> = {
     // or positional prompt mode here; runtime dispatch writes inbox.md and nudges
     // the live Codex TUI with `codex` as the worker process.
     supportsPromptMode: false,
-    buildLaunchArgs(model?: string, reasoningEffort?: string, extraFlags: string[] = []): string[] {
-      const args = ['--dangerously-bypass-approvals-and-sandbox'];
+    buildLaunchArgs(model?: string, reasoningEffort?: string, extraFlags: string[] = [], sandbox?: WorkerSandboxMode): string[] {
+      // Without a restriction the worker keeps the bypass it has always had. With one, Codex's own sandbox
+      // enforces it and approvals are never asked, so an unattended pane cannot stall on a prompt.
+      const args = sandbox
+        ? ['--sandbox', sandbox, '--ask-for-approval', 'never']
+        : ['--dangerously-bypass-approvals-and-sandbox'];
       if (model) args.push('--model', model);
       if (reasoningEffort) {
         args.push('-c', `model_reasoning_effort="${reasoningEffort}"`);
@@ -310,8 +319,11 @@ const CONTRACTS: Record<BuiltinAgentType, CliAgentContract> = {
     installInstructions: 'Install Gemini CLI: npm install -g @google/gemini-cli',
     supportsPromptMode: true,
     promptModeFlag: '-p',
-    buildLaunchArgs(model?: string, reasoningEffort?: string, extraFlags: string[] = []): string[] {
-      const args = ['--approval-mode', 'yolo'];
+    buildLaunchArgs(model?: string, reasoningEffort?: string, extraFlags: string[] = [], sandbox?: WorkerSandboxMode): string[] {
+      if (sandbox === 'workspace-write') {
+        throw new Error('gemini cannot enforce the workspace-write sandbox; refusing to start the worker.');
+      }
+      const args = ['--approval-mode', sandbox === 'read-only' ? 'plan' : 'yolo'];
       if (model) args.push('--model', model);
       return [...args, ...extraFlags];
     },
@@ -494,8 +506,48 @@ export function resolveValidatedBinaryPath(agentType: CliAgentType): string {
   return resolveCliBinaryPath(contract.binary);
 }
 
+/**
+ * The sandbox restriction a worker runs under. These are the only two values OMC_SANDBOX_MODE may take;
+ * any other value is refused because it cannot be enforced.
+ */
+export type WorkerSandboxMode = 'read-only' | 'workspace-write';
+
+const WORKER_SANDBOX_MODES: readonly string[] = ['read-only', 'workspace-write'];
+
+// Providers whose CLI enforces a sandbox restriction. Claude is left as it was: its read-only roles are held by
+// the role-bash-guard hooks, so a restriction passed to it is not applied here. Every other provider refuses to start.
+const SANDBOX_ENFORCING_PROVIDERS: ReadonlySet<string> = new Set(['codex', 'gemini', 'claude']);
+
+const ROLE_NAME_PREFIX = 'oh-my-claudecode:';
+const READONLY_ROLES: ReadonlySet<string> = new Set(
+  DEFAULT_ROLE_BASH_GUARD_ROLES
+    .filter((entry) => entry.endsWith('=readonly'))
+    .map((entry) => entry.slice(0, -'=readonly'.length).replace(ROLE_NAME_PREFIX, '')),
+);
+
+/**
+ * Resolves the sandbox a worker must run under. A read-only role always gets read-only, whatever OMC_SANDBOX_MODE
+ * says. Otherwise the user's OMC_SANDBOX_MODE applies. Without either, no restriction is requested.
+ */
+export function resolveWorkerSandboxMode(
+  config: Pick<WorkerLaunchConfig, 'role' | 'sandboxMode'>,
+): WorkerSandboxMode | undefined {
+  const requested = config.sandboxMode?.trim() || undefined;
+  if (requested !== undefined && !WORKER_SANDBOX_MODES.includes(requested)) {
+    throw new Error(`OMC_SANDBOX_MODE '${requested}' is not supported; use read-only or workspace-write.`);
+  }
+  if (config.role && READONLY_ROLES.has(config.role.replace(ROLE_NAME_PREFIX, ''))) return 'read-only';
+  return requested as WorkerSandboxMode | undefined;
+}
+
 export function buildLaunchArgs(agentType: CliAgentType, config: WorkerLaunchConfig): string[] {
-  return getContract(agentType).buildLaunchArgs(config.model, config.reasoningEffort, config.extraFlags);
+  const sandbox = resolveWorkerSandboxMode(config);
+  if (sandbox && !SANDBOX_ENFORCING_PROVIDERS.has(agentType)) {
+    throw new Error(
+      `${agentType} cannot enforce the ${sandbox} sandbox this worker requires (role or OMC_SANDBOX_MODE); refusing to start it.`,
+    );
+  }
+  return getContract(agentType).buildLaunchArgs(config.model, config.reasoningEffort, config.extraFlags, sandbox);
 }
 
 export function buildWorkerArgv(agentType: CliAgentType, config: WorkerLaunchConfig): string[] {

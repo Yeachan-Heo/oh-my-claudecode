@@ -8752,6 +8752,8 @@ export async function startTeamV2(
             cwd: worktree?.path ?? leaderCwd,
             leaderCwd,
             resolvedBinaryPath: binary,
+            ...(assignment.role ? { role: assignment.role } : {}),
+            ...(process.env.OMC_SANDBOX_MODE ? { sandboxMode: process.env.OMC_SANDBOX_MODE } : {}),
             model: assignment.model,
             reasoningEffort: assignment.reasoningEffort,
           },

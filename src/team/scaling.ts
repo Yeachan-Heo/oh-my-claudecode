@@ -1374,6 +1374,8 @@ export async function scaleUpOwned(
                 workerName,
                 cwd: workerCwd,
                 resolvedBinaryPath: launchBinary,
+                ...(canonical ?? inferredRole ? { role: canonical ?? inferredRole } : {}),
+                ...(env.OMC_SANDBOX_MODE ? { sandboxMode: env.OMC_SANDBOX_MODE } : {}),
                 ...(workerModel ? { model: workerModel } : {}),
                 ...(workerReasoningEffort
                   ? { reasoningEffort: workerReasoningEffort }
@@ -1413,6 +1415,8 @@ export async function scaleUpOwned(
                   cwd: workerCwd,
                   leaderCwd: workCwd,
                   resolvedBinaryPath: launchBinary,
+                  ...(canonical ?? inferredRole ? { role: canonical ?? inferredRole } : {}),
+                  ...(env.OMC_SANDBOX_MODE ? { sandboxMode: env.OMC_SANDBOX_MODE } : {}),
                   ...(workerModel ? { model: workerModel } : {}),
                   ...(workerReasoningEffort
                     ? { reasoningEffort: workerReasoningEffort }
