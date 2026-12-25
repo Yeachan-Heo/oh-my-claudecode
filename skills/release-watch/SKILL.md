@@ -51,7 +51,7 @@ node "$H/scripts/release-watch.mjs" start --repo OWNER/REPO --tag v1.2.3 --packa
 - `--repo` (required): `OWNER/REPO`.
 - `--tag` (required): the release tag. It must be a semver version (`v1.2.3`) when `--package` is given.
 - `--package`: the npm package name. Adds the `npm` surface.
-- `--probe-json` (`sweep` only, repeatable): a JSON array of argv, for example `["node","/abs/path/to/checkout/scripts/smoke.mjs"]`. The probe runs in a fresh temporary directory, not in the checkout, so a relative path such as `scripts/smoke.mjs` does not resolve: give an absolute path, or a command that needs no checkout. A non-zero exit is a failure.
+- `--probe-json` (`sweep` only, repeatable): a JSON array of argv, for example `["node","/abs/path/to/checkout/scripts/smoke.mjs"]`. The probe runs in a fresh temporary directory, not in the checkout, so a relative path such as `scripts/smoke.mjs` does not resolve: give an absolute path, or a command that needs no checkout. A non-zero exit is a failure. Without your own probe, omit `--probe-json` from every sweep command and from the `/loop` prompt.
 - `--window-hours`: 1 to 24. Default 24.
 
 `start` refuses a second watch for the same tag in the same repository. To observe again, sweep the existing one.
