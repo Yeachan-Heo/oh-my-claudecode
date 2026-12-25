@@ -2711,6 +2711,7 @@ describe('runtime v2 startup inbox dispatch', () => {
     expect(cadenceMocks.startFallbackPoller).toHaveBeenCalledWith(
       teamWorktreePath(cwd, 'dispatch-team', 'worker-1'),
       'worker-1',
+      cwd,
     );
 
     await shutdownTeamV2('dispatch-team', cwd, {
