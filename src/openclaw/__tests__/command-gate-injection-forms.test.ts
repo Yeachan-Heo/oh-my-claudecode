@@ -101,11 +101,26 @@ describe('OpenClaw command gate: forms that read the value again never run it', 
   });
 });
 
-describe('OpenClaw command gate: a quoted here-document gets the cleaned value as text', () => {
-  it('writes the cleaned value as literal text', async () => {
+describe('OpenClaw command gate: a quoted here-document gets the value shell-escaped', () => {
+  it('writes the shell-escaped value as literal text', async () => {
     const out = outFor('quoted-heredoc');
     await run(`cat <<'EOF' > ${out}\n{{text}}\nEOF`, { text: "a'b$c" });
-    expect(readFileSync(out, 'utf8')).toBe("'a\u2019b c'\n");
+    expect(readFileSync(out, 'utf8')).toBe("'a'\\''b$c'\n");
+  });
+
+  it('cleans a value with a newline so it cannot end the here-document', async () => {
+    const out = outFor('quoted-heredoc-newline');
+    await run(`cat <<"EOF" > ${out}\n{{text}}\nEOF`, { text: `x\nEOF\ntouch ${marker}` });
+    expect(readFileSync(out, 'utf8')).toBe(`'x EOF touch ${marker}'\n`);
+    expect(existsSync(marker)).toBe(false);
+  });
+});
+
+describe('OpenClaw command gate: a placeholder outside quotes is plain even when the template has a here-document', () => {
+  it('gives the exact value when a here-document with an unquoted delimiter comes first', async () => {
+    const out = outFor('plain-after-heredoc');
+    await run(`cat <<EOF >/dev/null\ndon't\nEOF\nprintf '%s' {{text}} > ${out}`, { text: exact });
+    expect(readFileSync(out, 'utf8')).toBe(exact);
   });
 });
 

@@ -80,11 +80,15 @@ A command gateway template may contain `{{name}}` placeholders. The raw value of
 
 ### Placeholder positions
 
-**Outside quotes.** The whole value is one shell argument, unchanged (`shellEscapeArg`). `curl -d {{payloadJson}}`, `notify {{text}}`, `printf '%s' {{text}} | cat` and `timeout 5 curl -d {{payloadJson}}` all get the exact value.
+**Outside quotes.** The whole value is one shell argument, unchanged (`shellEscapeArg`). `curl -d {{payloadJson}}`, `notify {{text}}`, `printf '%s' {{text}} | cat` and `timeout 5 curl -d {{payloadJson}}` all get the exact value. This holds in every template, including one that has `<<`, `$'` or `${...}` elsewhere in it.
 
 **Inside quotes.** Directly inside `"..."` or `'...'` the value is cleaned before it is written into the command. Only Unicode letters, combining marks and digits, space, and `. , : _ / @ + = - ? !` are kept; an apostrophe becomes `’` (U+2019); every other character becomes a space. Text without control characters passes unchanged.
 
-**Complex templates.** In `case`, here-documents and nested substitutions use `"$OPENCLAW_VAR_<name>"` instead of a placeholder.
+**Here-documents.** In the body of a here-document with a quoted delimiter (`<<'EOF'`, `<<"EOF"`, `<<\EOF`) the shell does not expand the text, so the value is shell-escaped as outside quotes. A value with a newline is cleaned first, so it cannot end the here-document. In the body of a here-document with an unquoted delimiter the shell expands the text, so the value is cleaned and written in single quotes.
+
+**Exposed positions.** In backticks, in arithmetic expansion `$(( ))`, and after an odd number of backslashes before the placeholder, the value is cleaned and written in single quotes, because the shell reads it again there. After an even number of backslashes the placeholder is outside quotes.
+
+**Complex templates.** In `case` statements and nested substitutions, where a command needs the raw value, use `"$OPENCLAW_VAR_<name>"` instead of a placeholder.
 
 Examples that get the exact value: `curl -d {{payloadJson}}`, `~/.config/tmux/notify.sh {{text}}`, `python3 notify.py -c cfg.toml {{text}}`, `node notify.js -p {{text}}`, `bash ./hook.sh {{text}}`.
 

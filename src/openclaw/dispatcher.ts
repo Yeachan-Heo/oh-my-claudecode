@@ -137,11 +137,30 @@ export async function wakeGateway(
 /** Name prefix of the environment variables that carry command-gateway placeholder values. */
 const OPENCLAW_VAR_PREFIX = "OPENCLAW_VAR_";
 
+/** Quoting in effect at a point of a command template, as far as the scan can tell. */
+type Quote = "plain" | "double" | "single";
+
 /**
- * Quoting at a point of a command template. `exposed` is a context that cannot be read exactly (a backslash before the
- * placeholder, a backtick, a here-document body): only the cleaned value is safe there.
+ * How a placeholder's value is written at its position in a command template:
+ * - `plain`: outside quotes; the value is one shell argument (`shellEscapeArg`).
+ * - `double` / `single`: directly inside `"..."` or `'...'`; the value is cleaned (see `cleanValue`).
+ * - `heredocQuoted`: in the body of a here-document with a quoted delimiter, which the shell does not expand; the value
+ *   is shell-escaped, and cleaned first when it has a newline, so it cannot end the here-document.
+ * - `exposed`: the shell reads the text again in a context that cannot be read exactly (backticks, arithmetic
+ *   expansion, the body of a here-document with an unquoted delimiter, after an odd number of backslashes): only the
+ *   cleaned value, in single quotes, is safe there.
  */
-type ShellQuote = "plain" | "double" | "single" | "exposed";
+type ShellQuote = Quote | "heredocQuoted" | "exposed";
+
+/** A here-document operator whose body has not started yet. */
+type PendingHeredoc = { delimiter: string; stripTabs: boolean; quoted: boolean };
+
+/**
+ * An open context of the template scan: a `$( )` or `$(( ))`, a backtick pair, or a `case` statement (which ends at
+ * `esac`, so the `)` that closes its patterns does not close the enclosing substitution). `quote` is the quoting to
+ * restore when the context closes.
+ */
+type OpenContext = { quote: Quote; closer: ")" | "`" | "esac"; arithmetic?: boolean };
 
 /** Number of consecutive backslashes that end at `end` (inclusive). */
 function backslashRun(template: string, end: number): number {
@@ -150,27 +169,46 @@ function backslashRun(template: string, end: number): number {
   return run;
 }
 
+/** Index after any line continuations (a backslash before a newline) that start at `i`. */
+function skipLineContinuations(template: string, i: number): number {
+  while (template[i] === "\\" && template[i + 1] === "\n") i += 2;
+  return i;
+}
+
+/** Whether `keyword` stands alone as a word at `i`. */
+function isKeywordAt(template: string, i: number, keyword: string): boolean {
+  return (
+    template.startsWith(keyword, i) &&
+    !/\w/.test(template.charAt(i - 1)) &&
+    !/\w/.test(template.charAt(i + keyword.length))
+  );
+}
+
 /**
- * Index of the newline that ends the terminator line of the here-document opened by the `<<` at `i`, or -1 when the
- * template has no terminator line. `<<-` strips leading tabs from the terminator line.
+ * The here-document operator whose text starts at `j`, just after `<<`: an optional `-`, blanks, then the delimiter
+ * word (quoted with `'` or `"`, or a bare word that may start with a backslash). `end` is the index after the word.
  */
-function heredocEnd(template: string, i: number): number {
-  let j = i + 2;
-  const stripTabs = template[j] === "-";
-  if (stripTabs) j++;
-  while (template[j] === " " || template[j] === "\t") j++;
-  const word = /^(?:'([^'\n]*)'|"([^"\n]*)"|\\?([^\s;|&()<>'"\\]+))/.exec(template.slice(j));
+function heredocOperator(template: string, j: number): { doc: PendingHeredoc; end: number } | null {
+  let k = j;
+  const stripTabs = template[k] === "-";
+  if (stripTabs) k++;
+  while (template[k] === " " || template[k] === "\t") k++;
+  const word = /^(?:'([^'\n]*)'|"([^"\n]*)"|\\?([^\s;|&()<>'"\\]+))/.exec(template.slice(k));
   const delimiter = word?.[1] ?? word?.[2] ?? word?.[3];
-  if (!word || !delimiter) return -1;
-  let pos = template.indexOf("\n", j + word[0].length);
-  if (pos === -1) return -1;
-  pos++;
-  for (;;) {
+  if (!word || !delimiter) return null;
+  return { doc: { delimiter, stripTabs, quoted: /^['"\\]/.test(word[0]) }, end: k + word[0].length };
+}
+
+/**
+ * Index of the newline that ends the terminator line of `doc`, searching from `from` (the start of the body). A body
+ * without a terminator line, or a terminator line that ends the template, ends at the template end.
+ */
+function heredocBodyEnd(template: string, from: number, doc: PendingHeredoc): number {
+  for (let pos = from; ; ) {
     let eol = template.indexOf("\n", pos);
     if (eol === -1) eol = template.length;
-    const line = stripTabs ? template.slice(pos, eol).replace(/^\t+/, "") : template.slice(pos, eol);
-    if (line === delimiter) return eol;
-    if (eol === template.length) return -1;
+    const line = doc.stripTabs ? template.slice(pos, eol).replace(/^\t+/, "") : template.slice(pos, eol);
+    if (line === doc.delimiter || eol === template.length) return eol;
     pos = eol + 1;
   }
 }
@@ -185,18 +223,30 @@ function startsComment(template: string, i: number): boolean {
 }
 
 /**
- * Quoting in effect at `offset`. `$( )` and backticks start plain quoting and restore the outer quoting when they
- * close. A comment is plain: nothing in it runs.
+ * Shell quoting at `offset` of the template, as `ShellQuote`. The scan reads the literal template text only.
+ * `$( )`, `$(( ))`, and backticks open a context; a `#` comment is plain text up to its newline, where pending
+ * here-document bodies begin and are skipped.
  */
 function quoteAt(template: string, offset: number): ShellQuote {
-  const outer: { quote: ShellQuote; closer: ")" | "`" }[] = [];
-  let quote: ShellQuote = "plain";
+  const outer: OpenContext[] = [];
+  let quote: Quote = "plain";
+  let pending: PendingHeredoc[] = [];
   for (let i = 0; i < offset; i++) {
     const c = template[i];
     if (quote === "single") {
       if (c === "'") quote = "plain";
     } else if (c === "\\") {
       i++;
+    } else if (c === "\n" && quote === "plain" && pending.length > 0) {
+      let from = i + 1;
+      let end = i;
+      for (const doc of pending) {
+        end = heredocBodyEnd(template, from, doc);
+        if (offset <= end) return doc.quoted ? "heredocQuoted" : "exposed";
+        from = end + 1;
+      }
+      pending = [];
+      i = end;
     } else if (c === "'" && quote === "plain") {
       quote = "single";
     } else if (c === '"') {
@@ -204,9 +254,9 @@ function quoteAt(template: string, offset: number): ShellQuote {
     } else if (c === "$" && template[i + 1] === "$") {
       i++;
     } else if (c === "$" && template[i + 1] === "(") {
-      outer.push({ quote, closer: ")" });
+      // `$((` opens arithmetic; its `(` is then read as an ordinary group, so `))` closes both.
+      outer.push({ quote, closer: ")", arithmetic: template[i + 2] === "(" });
       quote = "plain";
-      i++;
     } else if (c === "`") {
       const top = outer[outer.length - 1];
       if (top?.closer === "`") {
@@ -216,32 +266,61 @@ function quoteAt(template: string, offset: number): ShellQuote {
         outer.push({ quote, closer: "`" });
         quote = "plain";
       }
-    } else if (c === "<" && quote === "plain" && template[i + 1] === "<" && template[i + 2] !== "<") {
-      const end = heredocEnd(template, i);
-      if (end === -1) i++;
-      else if (end >= offset) return "exposed";
-      else i = end;
+    } else if (c === "<" && quote === "plain") {
+      const second = skipLineContinuations(template, i + 1);
+      if (template[second] === "<") {
+        const operator = skipLineContinuations(template, second + 1);
+        if (template[operator] === "<") {
+          i = operator; // here-string `<<<`, no body
+        } else {
+          const found = heredocOperator(template, operator);
+          if (found) {
+            pending.push(found.doc);
+            i = found.end - 1;
+          } else {
+            i = second;
+          }
+        }
+      }
     } else if (c === "#" && quote === "plain" && startsComment(template, i)) {
       while (i + 1 < offset && template[i + 1] !== "\n") i++;
     } else if (c === "(" && quote === "plain") {
       outer.push({ quote, closer: ")" });
     } else if (c === ")" && quote === "plain" && outer[outer.length - 1]?.closer === ")") {
       quote = outer.pop()?.quote ?? "plain";
+    } else if (c === "c" && quote === "plain" && isKeywordAt(template, i, "case")) {
+      outer.push({ quote, closer: "esac" });
+      i += 3;
+    } else if (c === "e" && quote === "plain" && outer[outer.length - 1]?.closer === "esac" && isKeywordAt(template, i, "esac")) {
+      quote = outer.pop()?.quote ?? "plain";
+      i += 3;
     }
   }
   if (quote !== "plain") return quote;
-  return backslashRun(template, offset - 1) > 0 || outer.some((o) => o.closer === "`") ? "exposed" : "plain";
+  const exposed = backslashRun(template, offset - 1) % 2 === 1 || outer.some((o) => o.arithmetic || o.closer === "`");
+  return exposed ? "exposed" : "plain";
+}
+
+/**
+ * Keep only letters, combining marks, digits, space and `. , : _ / @ + = - ? !`; an apostrophe becomes U+2019 and every
+ * other character becomes a space. Text without control characters passes unchanged.
+ */
+function cleanValue(value: string): string {
+  return value.replace(/[^\p{L}\p{M}\p{N} .,:_/@+=?!-]/gu, (ch) => (ch === "'" ? "\u2019" : " "));
 }
 
 /**
  * Wake a command-type OpenClaw gateway by executing a shell command.
  *
- * The command template supports {{variable}} placeholders:
- * - Outside quotes the whole value is one shell argument (shellEscapeArg).
- * - Directly inside double quotes "..." or single quotes '...' the value is cleaned: only letters, combining marks,
- *   digits, space and `. , : _ / @ + = - ? !` are kept, an apostrophe becomes U+2019 and every other character becomes
- *   a space. Text without control characters passes unchanged.
- * - In complex templates (`case`, here-documents, nested substitutions) use "$OPENCLAW_VAR_<name>" instead.
+ * The command template supports {{variable}} placeholders. The shell position of each placeholder decides how its
+ * value is written (see `ShellQuote`):
+ * - Outside quotes, and in the body of a here-document with a quoted delimiter, the whole value is one shell
+ *   argument (shellEscapeArg). A value with a newline is cleaned first in a here-document body.
+ * - Directly inside double quotes "..." or single quotes '...' the value is cleaned (see `cleanValue`).
+ * - In backticks, in arithmetic expansion, in the body of a here-document with an unquoted delimiter, and after an
+ *   odd number of backslashes, the value is cleaned and written in single quotes.
+ * - Where a command reads the value as code, or the shell position is not as described above, use
+ *   "$OPENCLAW_VAR_<name>" instead.
  *
  * The raw value, without NUL bytes, is set in OPENCLAW_VAR_<name> for every placeholder. A command that reads its
  * argument again as shell or interpreter code (`sh -c` with the value as its script, `eval`, `ssh host`, a pipe into a
@@ -260,14 +339,14 @@ export async function wakeCommandGateway(
     const execFileAsync = promisify(execFile);
 
     const template = gatewayConfig.command;
-    const unsafeTemplate = /(?<!<)<<(?!<)|\$'|\$\{(?!\w+\})/.test(template);
     const command = template.replace(/\{\{(\w+)\}\}/g, (match, key: string, offset: number) => {
       const value = variables[key];
       if (value === undefined) return match;
       const quote = quoteAt(template, offset);
-      if (quote === "plain" && !unsafeTemplate) return shellEscapeArg(value);
-      const literal = value.replace(/[^\p{L}\p{M}\p{N} .,:_/@+=?!-]/gu, (ch) => (ch === "'" ? "\u2019" : " "));
-      if (quote === "plain" || quote === "exposed") return `'${literal}'`;
+      if (quote === "plain") return shellEscapeArg(value);
+      if (quote === "heredocQuoted") return shellEscapeArg(value.includes("\n") ? cleanValue(value) : value);
+      const literal = cleanValue(value);
+      if (quote === "exposed") return `'${literal}'`;
       if (quote === "single") return `'"${literal}"'`;
       const apostrophes = template.slice(template.lastIndexOf('"', offset - 1) + 1, offset).split("'").length - 1;
       return apostrophes % 2 === 0 ? `'${literal}'` : literal;
