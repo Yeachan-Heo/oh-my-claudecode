@@ -492,6 +492,63 @@ for key in core.bare core.worktree; do
 done
 
 echo ""
+echo "=== psm_remove_worktree: a worktree that git cannot read or cannot check is kept; nothing is forced ==="
+
+# Creates the review worktree of demo#1 in <case>/home and prints its path.
+make_review_worktree() {
+    local case_dir="$1"
+    (
+        export HOME="${case_dir}/home"
+        source "${SCRIPT_DIR}/../lib/config.sh"
+        source "${SCRIPT_DIR}/../lib/worktree.sh"
+        psm_init >/dev/null
+        psm_create_pr_worktree "${case_dir}/local" demo 1 pr "" 1
+    ) >/dev/null 2>&1
+    echo "${case_dir}/home/.psm/worktrees/demo/pr-1"
+}
+
+# Runs psm_remove_worktree on <wt> of <case>: sets REMOVE_RC and REMOVE_OUT.
+remove_review_worktree() {
+    local case_dir="$1" wt="$2"
+    REMOVE_RC=0
+    REMOVE_OUT="$(
+        export HOME="${case_dir}/home"
+        source "${SCRIPT_DIR}/../lib/config.sh"
+        source "${SCRIPT_DIR}/../lib/worktree.sh"
+        psm_init >/dev/null
+        psm_remove_worktree "${case_dir}/local" "$wt" 2>/dev/null
+    )" || REMOVE_RC=$?
+}
+
+case_dir="$(new_case "remove-status-error")"
+make_pr_repo "$case_dir"
+wt="$(make_review_worktree "$case_dir")"
+printf 'gitdir: %s\n' "${case_dir}/missing-gitdir" > "${wt}/.git"
+remove_review_worktree "$case_dir" "$wt"
+assert_equals "remove, git status fails: refused with 1" "1" "$REMOVE_RC"
+assert_contains "remove, git status fails: names the error" "error|git status failed" "$REMOVE_OUT"
+assert_equals "remove, git status fails: the worktree stays" "yes" "$(exists "$wt")"
+
+case_dir="$(new_case "remove-untracked-hidden")"
+make_pr_repo "$case_dir"
+wt="$(make_review_worktree "$case_dir")"
+git -C "${case_dir}/local" config status.showUntrackedFiles no
+echo 'work of the user' > "${wt}/user-notes.txt"
+remove_review_worktree "$case_dir" "$wt"
+assert_equals "remove, showUntrackedFiles=no: refused with 1" "1" "$REMOVE_RC"
+assert_contains "remove, showUntrackedFiles=no: names the dirty tree" "dirty|" "$REMOVE_OUT"
+assert_equals "remove, showUntrackedFiles=no: the user's file stays" "yes" "$(exists "${wt}/user-notes.txt")"
+
+case_dir="$(new_case "remove-locked")"
+make_pr_repo "$case_dir"
+wt="$(make_review_worktree "$case_dir")"
+git -C "${case_dir}/local" worktree lock "$wt"
+remove_review_worktree "$case_dir" "$wt"
+assert_equals "remove, locked worktree: refused with 1" "1" "$REMOVE_RC"
+assert_contains "remove, locked worktree: names the refusal" "error|git worktree remove refused" "$REMOVE_OUT"
+assert_equals "remove, locked worktree: the worktree stays" "yes" "$(exists "$wt")"
+
+echo ""
 echo "Results: ${PASS} passed, ${FAIL} failed"
 
 if (( FAIL > 0 )); then

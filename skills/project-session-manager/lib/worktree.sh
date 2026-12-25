@@ -325,16 +325,22 @@ psm_write_worktree_file() {
 psm_remove_worktree() {
     local local_repo="$1"
     local worktree_path="$2"
+    local status_out
 
     if [[ ! -d "$worktree_path" ]]; then
         echo "not_found|$worktree_path"
         return 1
     fi
 
-    # Check for uncommitted changes
+    # Check for uncommitted changes, untracked files included whatever the user's status.showUntrackedFiles says.
+    # A status that git cannot read is a refusal, not a clean tree.
     if [[ -d "$worktree_path/.git" ]] || [[ -f "$worktree_path/.git" ]]; then
         cd "$worktree_path" || return 1
-        if [[ -n $(git status --porcelain 2>/dev/null) ]]; then
+        if ! status_out=$(git status --porcelain --untracked-files=normal 2>/dev/null); then
+            echo "error|git status failed in $worktree_path"
+            return 1
+        fi
+        if [[ -n "$status_out" ]]; then
             echo "dirty|$worktree_path"
             return 1
         fi
@@ -344,9 +350,10 @@ psm_remove_worktree() {
 
     # Validate path is under PSM worktree root before any deletion
     if validate_worktree_path "$worktree_path"; then
-        git worktree remove "$worktree_path" --force 2>/dev/null || {
-            # Force remove the directory if git worktree remove fails
-            rm -rf "$worktree_path"
+        # No --force and no rm -rf: git refuses a locked worktree, and a refusal of git is reported, not overridden.
+        git worktree remove "$worktree_path" 2>/dev/null || {
+            echo "error|git worktree remove refused: $worktree_path"
+            return 1
         }
     else
         echo "error|Refusing to delete path outside worktree root: $worktree_path" >&2
