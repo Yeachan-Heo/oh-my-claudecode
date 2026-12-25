@@ -27,6 +27,8 @@ export interface PrivateTextOptions {
   orgMarkers?: string[];
   /** Regular expressions of http(s) URLs the caller allows. A matching URL is not read by any rule. Default: none. */
   allowedUrls?: string[];
+  /** Regular expressions of private paths, reported as local_path. Default: none. */
+  privatePaths?: string[];
 }
 
 /** Compiles the expressions with the given flags. Throws a TypeError for an empty or invalid expression. */
@@ -34,7 +36,7 @@ export function compileExpressions(name: string, expressions: readonly unknown[]
 
 /**
  * Hits of the named categories in the text, in rule order. An empty array means no hit. Throws a TypeError for an
- * expression in `orgMarkers` or `allowedUrls` that is empty or not a valid regular expression.
+ * expression in `orgMarkers`, `allowedUrls` or `privatePaths` that is empty or not a valid regular expression.
  */
 export function classifyPrivateText(
   text: string,

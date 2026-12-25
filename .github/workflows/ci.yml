@@ -42,9 +42,9 @@ jobs:
         run: npx tsc --noEmit
 
       - name: Lint
-        # eslint src peaks near 2 GB of heap: the default limit on the runner aborts it (heap out of memory, exit 134).
+        # eslint src peaks near 4 GB of heap: the default limit on the runner aborts it (heap out of memory, exit 134).
         env:
-          NODE_OPTIONS: --max-old-space-size=4096
+          NODE_OPTIONS: --max-old-space-size=8192
         run: npm run lint --if-present
 
   test-shard:
@@ -165,23 +165,37 @@ jobs:
           src/utils/__tests__/encode-project-path.test.ts
           src/__tests__/resolve-transcript-path.test.ts
           src/__tests__/hud/cwd-hyperlink-boundary.test.ts
+          src/team/__tests__/external-push-guard.test.ts
           src/__tests__/session-history-search.test.ts
           src/cli/__tests__/session-search.test.ts
           src/lib/__tests__/worktree-paths.test.ts
+          src/__tests__/session-recover-win32.test.ts
           src/lib/__tests__/worktree-paths-git-probe-failclosed.test.ts
           src/lib/__tests__/worktree-paths-foreign-root.test.ts
           src/lib/__tests__/worktree-paths-issue-4254-win32.test.ts
+          src/lib/__tests__/windows-acl.test.ts
+          src/cli/commands/__tests__/mcp-registry-windows.test.ts
           src/tools/__tests__/wiki-tools-git-probe-failclosed.test.ts
           src/tools/__tests__/wiki-tools-direct-dist-failclosed.test.ts
+          src/tools/__tests__/test-report-tools.test.ts
           src/hooks/project-memory/__tests__/hot-path-tracker.test.ts
+          tests/scripts/keep-awake-wsl.test.ts
           src/hooks/rules-injector/finder-github-instructions.test.ts
           src/__tests__/windows-prompt-hook-runner.test.ts
+          src/__tests__/windows-shim.test.ts
+          src/__tests__/post-tool-formatter-cmd-timeout.test.ts
+          src/__tests__/post-tool-formatter-windows.test.ts
+          src/__tests__/windows-process-table.test.ts
+          src/__tests__/rate-limit-wait/panel-quota-windows-identity.test.ts
+          src/__tests__/rate-limit-wait/panel-quota-tmux.test.ts
           src/__tests__/provider/advisor.test.mjs
           src/__tests__/provider/settings.test.mjs
           src/__tests__/png-resize.test.ts
+          src/cli/__tests__/extragoal-large-prompt.test.ts
           src/__tests__/run-cjs-generic-timeout.test.ts
           src/__tests__/run-cjs-windows-stdio-contract.test.ts
           src/__tests__/release-boundary.test.ts
+          src/__tests__/process-identity.test.ts
           src/__tests__/omc-doctor-
           src/installer/__tests__/claude-md-transaction.test.ts
           src/team/__tests__/cli-detection.windows.integration.test.ts
@@ -189,6 +203,9 @@ jobs:
           src/tools/lsp/__tests__/devcontainer.test.ts
           src/tools/lsp/__tests__/client-devcontainer.test.ts
           src/utils/__tests__/windows-search.test.ts
+          src/acp/__tests__/sessions-windows.test.ts
+          src/acp/__tests__/claim.test.ts
+          tests/integration/delivery-check-windows.test.ts
           src/cli/commands/__tests__/headroom-windows.test.ts
           tests/statechart/native-suite.test.ts
           tests/statechart/windows-smoke.test.ts
@@ -296,6 +313,29 @@ jobs:
       - name: Run the statechart native suite
         run: npx vitest run tests/statechart/
 
+  test-attach-debugger-probe-node24:
+    name: attach-debugger probe (Node 24)
+    if: github.event_name != 'push' || github.ref_type != 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # The probe driver needs the global WebSocket of Node 22+; the `test` job runs Node 20 and skips these tests.
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run the attach-debugger probe tests
+        run: npx vitest run src/__tests__/attach-debugger-cdp.test.ts
+
   test-precompact-restore:
     name: PreCompact restore (${{ matrix.os }})
     if: github.event_name != 'push' || github.ref_type != 'tag'
@@ -374,10 +414,17 @@ jobs:
           set -e
           test "$(echo '{}' | env OMC_CLI_SKIP_PARSE=1 node bridge/cli.cjs --hook=stop-continuation)" = '{"continue":true}'
           test "$(echo '{}' | env -u OMC_CLI_SKIP_PARSE CLAUDECODE=1 node bridge/cli.cjs --hook=stop-continuation)" = '{"continue":true}'
-          # Baseline on origin/dev bridge/cli.cjs is 2 lines. The hook path imports no SDK module, so the count must not grow.
-          sdk_refs=$(grep -c claude-agent-sdk bridge/cli.cjs || true)
-          echo "claude-agent-sdk references in bridge/cli.cjs: $sdk_refs"
-          test "$sdk_refs" -le 2
+          # The SDK loads through import() when a session starts. A static import would become a require() that runs with every hook.
+          if grep -nE "require\\([\"']@anthropic-ai/claude-agent-sdk" bridge/cli.cjs; then
+            echo "::error::bridge/cli.cjs loads the Agent SDK statically"
+            exit 1
+          fi
+
+      # The entry-guard test skips itself when bridge/cli.cjs is absent, so the step checks the bundle exists first: a skip here would pass unchecked.
+      - name: Run the bundled CLI entry-guard test
+        run: |
+          test -f bridge/cli.cjs
+          npx vitest run tests/integration/rubric-score-bundle-entry.test.ts
 
       - name: Verify bridge omits retired merge-readiness tools
         run: |

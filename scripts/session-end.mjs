@@ -27,14 +27,14 @@ export async function runSessionEndHook() {
   } catch (error) {
     console.error('[session-end] Team leader transition marker not recorded:', error?.message ?? error);
   }
+  // The Stream Deck entry of a session that ends is removed: no prompt of it can be answered any more.
+  clearDeckEntry(frame.value.session_id);
   if (process.env.OMC_KEEP_AWAKE === '1') {
     try {
       const { releaseLease } = await import('./lib/keep-awake.mjs');
       releaseLease(frame.value.session_id);
     } catch { /* keep-awake never breaks the hook */ }
   }
-  // The Stream Deck entry of a session that ends is removed: no prompt of it can be answered any more.
-  clearDeckEntry(frame.value.session_id);
   // The observer of the project turns the queued tool calls of this session into observations, in the background.
   startObserverInBackground({ directory: frame.value.cwd });
   // Session ownership (OMC_SESSION_OWNERSHIP): the owning host removes the owner file. No probe runs here: the SessionEnd

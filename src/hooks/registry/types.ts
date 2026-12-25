@@ -16,6 +16,7 @@ import type { FailMode, RiskClass } from '../../workflow/registry.js';
 /** Lifecycle events present in hooks/hooks.json (the installed registration). */
 export const HOOK_EVENTS = [
   'UserPromptSubmit',
+  'UserPromptExpansion',
   'SessionStart',
   'PreToolUse',
   'PermissionRequest',
@@ -29,12 +30,14 @@ export const HOOK_EVENTS = [
   'StopFailure',
   'SessionEnd',
   'InstructionsLoaded',
+  'Interrupt',
 ] as const;
 export type HookEvent = (typeof HOOK_EVENTS)[number];
 
 /**
- * One declarative hook registration. `order` is the execution order for its
- * (event, matcher) pair, mirroring hooks.json declaration order.
+ * One declarative hook registration. `order` is the execution order within
+ * its (event, matcher) pair: the position among hooks sharing that pair, in
+ * hooks.json array order.
  */
 export interface HookRegistryEntry {
   /** Stable identifier: `<event>:<matcher>:<entrypoint>[:<args>]`. */

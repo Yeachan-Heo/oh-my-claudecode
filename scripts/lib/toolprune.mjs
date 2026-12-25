@@ -50,10 +50,6 @@ export const TOOLPRUNE_CANDIDATES = [
   ...MCP_CANDIDATES.map((name) => `${TOOLPRUNE_MCP_PREFIX}${name}`),
 ];
 
-// The names that restore may print: the candidates, and lsp_rename, a candidate of older versions. Restore names them and never
-// removes a rule for being one of them.
-const KNOWN_TOOLPRUNE_NAMES = [...TOOLPRUNE_CANDIDATES, `${TOOLPRUNE_MCP_PREFIX}lsp_rename`];
-
 export const TOOLPRUNE_NEVER_PRUNED = [
   'Read', 'Edit', 'Write', 'Bash', 'Grep', 'Glob', 'Agent', 'Task', 'AskUserQuestion', 'TodoWrite',
   'TaskCreate', 'TaskUpdate', 'TaskGet', 'TaskList', 'TaskOutput', 'TaskStop', 'WebSearch', 'WebFetch',
@@ -67,6 +63,10 @@ function canonicalToolName(name) {
 }
 
 const SETTINGS_RELATIVE = join('.claude', 'settings.local.json');
+
+// The names that restore may print: the candidates, and lsp_rename, a candidate of older versions. Restore names them and never
+// removes a rule for being one of them.
+const KNOWN_TOOLPRUNE_NAMES = [...TOOLPRUNE_CANDIDATES, `${TOOLPRUNE_MCP_PREFIX}lsp_rename`];
 
 /**
  * The file that records the deny rules this module added for one project. It sits under the state root: the anchored .omc root
@@ -373,31 +373,35 @@ export function applyTools(projectDir, tools) {
 }
 
 /**
-/**
- * Removes only the deny rules this module added, then forgets them, in each directory given. Rules the user wrote stay. The older
- * project file is only read: `legacy` names the known rules it lists that the settings still deny, and restore removes none of them.
- * With no record at all, `unrecorded` names the known rules the settings deny (apart from `legacy`): restore cannot tell them from
- * the user's own. A refusal names the directory that refused; removed holds the rules taken out of the directories before it.
+ * Removes only the deny rules this module added, then forgets them, in each directory given (or the one directory). Rules the
+ * user wrote stay. The older project file is only read: `legacy` names the known rules it lists that the settings still deny,
+ * and restore removes none of them. With no record at all, `unrecorded` names the known rules the settings deny (apart from
+ * `legacy`): restore cannot tell them from the user's own.
+ * Returns { ok, removed, unrecorded, legacy }, or { ok: false, message, removed, unrecorded, legacy } at the first directory that
+ * cannot be restored: removed holds the rules taken out of the directories before it, and the message names that directory.
  */
 export function restoreTools(projectDirs) {
   const dirs = Array.isArray(projectDirs) ? projectDirs : [projectDirs];
-  const removed = [];
-  const unrecorded = [];
-  const legacy = [];
+  // Sets: a rule that two directories both hold is named once.
+  const removed = new Set();
+  const unrecorded = new Set();
+  const legacy = new Set();
   for (const projectDir of dirs) {
     const result = restoreToolsIn(projectDir);
-    if (!result.ok) return { ok: false, message: dirs.length > 1 ? `${projectDir}: ${result.message}` : result.message, removed };
-    removed.push(...result.removed);
-    unrecorded.push(...result.unrecorded);
-    legacy.push(...result.legacy);
+    if (!result.ok) {
+      return { ok: false, message: `${projectDir}: ${result.message}`, removed: [...removed, ...(result.removed ?? [])], unrecorded: [...unrecorded], legacy: [...legacy] };
+    }
+    for (const rule of result.removed) removed.add(rule);
+    for (const rule of result.unrecorded) unrecorded.add(rule);
+    for (const rule of result.legacy) legacy.add(rule);
   }
-  return { ok: true, removed, unrecorded, legacy };
+  return { ok: true, removed: [...removed], unrecorded: [...unrecorded], legacy: [...legacy] };
 }
 
 function restoreToolsIn(projectDir) {
   try {
     const owned = readOwned(projectDir);
-    if (!owned.ok) return owned;
+    if (!owned.ok) return { ...owned, removed: [] };
     const older = olderRecordNames(projectDir);
     if (owned.tools.length === 0) {
       const settings = readSettings(projectDir);
@@ -407,7 +411,7 @@ function restoreToolsIn(projectDir) {
       return { ok: true, removed: [], unrecorded: deny.filter((rule) => isKnownName(rule) && !legacy.includes(rule)), legacy };
     }
     const current = readSettings(projectDir);
-    if (!current.ok) return current;
+    if (!current.ok) return { ...current, removed: [] };
     const removed = current.deny.filter((rule) => owned.tools.includes(rule));
     let deny = current.deny;
     if (removed.length > 0) {
@@ -418,7 +422,7 @@ function restoreToolsIn(projectDir) {
     forgetRecord(projectDir);
     return { ok: true, removed, unrecorded: [], legacy: older.filter((rule) => deny.includes(rule)) };
   } catch (error) {
-    return { ok: false, message: `tool pruning could not write the project settings: ${error.code ?? 'error'}` };
+    return { ok: false, message: `tool pruning could not write the project settings: ${error.code ?? 'error'}`, removed: [] };
   }
 }
 

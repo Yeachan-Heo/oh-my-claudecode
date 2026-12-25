@@ -16,6 +16,7 @@ import { tmpdir } from "os";
 import { CLI_HOME_VARIABLE_BY_PROVIDER } from "../shared/types.js";
 import { loadConfig } from "../config/loader.js";
 import { validateTeamName } from "./team-name.js";
+import { readWindowsProcessRecords } from "../platform/windows-process-table.js";
 import {
   captureHerdrWorkerPane,
   ensureHerdrServer,
@@ -199,10 +200,10 @@ export function buildPrivateTmuxSocketPath(): string {
 
 /**
  * Escape `#` in a value that tmux format-expands itself (for example the
- * `-c` start directory of new-window, split-window and new-session). Literal
- * arguments are not format-expanded and must not be escaped.
+ * `-c` start directory of new-window, split-window and new-session, or the
+ * `-T` title of select-pane). Literal arguments are not format-expanded and must not be escaped.
  */
-function tmuxFormatEscape(value: string): string {
+export function tmuxFormatEscape(value: string): string {
   return value.replace(/#/g, "##");
 }
 
@@ -4547,6 +4548,8 @@ export async function killWorkerPaneProcessTree(
 }
 
 function readProcessRecords(): Promise<Map<number, { ppid: number }>> {
+  // Native Windows has no `ps`: its parent links come from Win32_Process, one powershell call per read (see windows-process-table.ts).
+  if (process.platform === "win32") return readWindowsProcessRecords();
   return execFileAsync("ps", ["-eo", "pid=,ppid="], { timeout: 2e3 }).then(
     (result) => {
       const records = new Map<number, { ppid: number }>();

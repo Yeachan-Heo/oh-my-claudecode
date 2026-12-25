@@ -6,7 +6,7 @@
  * seen on each page; a page shorter than the limit ends the read.
  */
 
-import { redactTokens } from '../notifications/redact.js';
+import { redactConversationText } from '../notifications/redact.js';
 import { inWindow, type ReportWindow } from './collect-github.js';
 
 export const DISCORD_API = 'https://discord.com/api/v10';
@@ -91,7 +91,7 @@ export async function collectDiscord(options: DiscordReadOptions): Promise<Disco
       messages.push({
         person: message.author?.username ?? 'unknown',
         at: new Date(time).toISOString(),
-        ...(options.includeText ? { content: redactTokens(message.content ?? '') } : {}),
+        ...(options.includeText ? { content: redactConversationText(message.content ?? '') } : {}),
       });
     }
 

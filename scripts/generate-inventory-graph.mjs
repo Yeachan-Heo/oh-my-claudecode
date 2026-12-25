@@ -306,13 +306,6 @@ function resolveImportSpec(fromPath, spec) {
   return { kind: 'external', spec, candidates: [] };
 }
 
-// Resolve against the node set (tracked files), never the working tree: an untracked build
-// output that exists only where the build ran (dist/ is gitignored except release files) must
-// not become an edge endpoint without a node. Such an import stays unresolved on every host.
-function firstTrackedCandidate(nodeSet, cands) {
-  return cands.find((c) => nodeSet.has(c)) ?? null;
-}
-
 function listTrackedGenerated(root, prefix) {
   try {
     return execFileSync('git', ['ls-files', '-z', '--', prefix], { cwd: root, encoding: 'utf8' })
@@ -429,6 +422,8 @@ export async function generateInventoryGraph(opts = {}) {
   for (const p of genDist) nodeSet.set(p, { id: p, kind: 'generated-dist', path: p });
   for (const p of genBridge) nodeSet.set(p, { id: p, kind: 'generated-bridge', path: p });
 
+  // Import targets resolve against the tracked surface, not the disk: a local build leaves untracked dist/ files, and they must not change the graph.
+  const trackedPaths = new Set([...relStable, ...genDist, ...genBridge]);
   const nodes = [...nodeSet.values()].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 
   // Build edges: static imports + convention edges
@@ -468,7 +463,7 @@ export async function generateInventoryGraph(opts = {}) {
         pushEdge(from, to, kind);
       } else {
         // Try to resolve relative to an existing stable file
-        const hit = firstTrackedCandidate(nodeSet, resolved.candidates);
+        const hit = resolved.candidates.find((candidate) => trackedPaths.has(candidate));
         if (hit) {
           // Prefer canonical posix relative
           pushEdge(from, hit, kind);

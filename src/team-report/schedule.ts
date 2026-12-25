@@ -4,7 +4,7 @@
  * saved locally (deliver local) because no notification platform is implied.
  */
 
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { addCronJob, type CronEnv, type CronResult, defaultCronEnv, listCronJobs } from '../cli/commands/cron.js';
 import { getFileDiscordBotToken } from '../notifications/config.js';
@@ -43,7 +43,7 @@ export interface ScriptRuntime {
   execPath: string;
   cliPath: string;
   path?: string;
-  /** The resolved config dir when CLAUDE_CONFIG_DIR is set for the scheduling process: the job reads its config from the same place. */
+  /** The resolved config dir when CLAUDE_CONFIG_DIR or OMC_CLAUDE_CONFIG_DIR is set for the scheduling process: the job reads its config from the same place. */
   configDir?: string;
 }
 
@@ -69,6 +69,15 @@ export function teamReportScript(options: Omit<ScheduleOptions, 'cwd' | 'cron'>,
     `'${runtime.execPath}' '${runtime.cliPath}' team-report generate ${args.join(' ')}`,
     '',
   ].join('\n');
+}
+
+/** Whether `path` is a symbolic link. A path that does not exist is not one. */
+function isSymlink(path: string): boolean {
+  try {
+    return lstatSync(path).isSymbolicLink();
+  } catch {
+    return false;
+  }
 }
 
 function unquotable(label: string, value: string): string | undefined {
@@ -98,7 +107,7 @@ export function scheduleTeamReport(options: ScheduleOptions, overrides: Partial<
     };
   }
   if (!env.cliPath) return { exitCode: 1, message: 'cannot determine the omc CLI path for the scheduler entry' };
-  const configured = process.env.CLAUDE_CONFIG_DIR?.trim();
+  const configured = process.env.CLAUDE_CONFIG_DIR?.trim() || process.env.OMC_CLAUDE_CONFIG_DIR?.trim();
   const runtime: ScriptRuntime = {
     execPath: env.execPath,
     cliPath: env.cliPath,
@@ -115,8 +124,20 @@ export function scheduleTeamReport(options: ScheduleOptions, overrides: Partial<
 
   const script = `.omc/cron-scripts/${name}.sh`;
   const absolute = join(options.cwd, script);
+  // mkdir and a plain write follow a link out of the project: refuse before anything is written.
+  for (const part of ['.omc', join('.omc', 'cron-scripts'), script]) {
+    if (isSymlink(join(options.cwd, part))) {
+      return {
+        exitCode: 1,
+        message: `${part} is a symbolic link; the job script is not written through it. Remove the link and schedule again.`,
+      };
+    }
+  }
   mkdirSync(dirname(absolute), { recursive: true });
-  writeFileSync(absolute, teamReportScript(options, runtime));
+  // Stage the script beside its target and rename it over the target: rename replaces the entry, not what a link points to.
+  const staged = `${absolute}.${process.pid}.tmp`;
+  writeFileSync(staged, teamReportScript(options, runtime), { flag: 'wx' });
+  renameSync(staged, absolute);
 
   return addCronJob(
     {

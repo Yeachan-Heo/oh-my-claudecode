@@ -46,14 +46,18 @@ describe('isToolGroupEnabled', () => {
 });
 
 describe('group names', () => {
-  it('has thirty-one opt-in groups, each a category of the registry', () => {
-    // The eleven earlier opt-in groups, plus path, geoip, acp, binary, artifact and sandbox, effect, custom, document, remote, memory-directives, patch, encoding, ssh-files, mem, sandbox-run, review, secrets, a2a, tts.
-    expect(OPT_IN_GROUPS).toHaveLength(31);
+  it('has forty-four opt-in groups, each a category of the registry', () => {
+    // The eleven earlier opt-in groups, plus path, geoip, acp, binary, artifact, sandbox, effect, custom, document, remote,
+    // memory-directives, patch, encoding, ssh-files, gitlab, x, edit, debug, review, secrets, info, testreport, web, media, meetings, tts, code, jq,
+    // mem, sandbox-run, offload, vision, a2a.
+    expect(OPT_IN_GROUPS).toHaveLength(44);
     expect(OPT_IN_GROUPS).toContain('path');
     expect(OPT_IN_GROUPS).toContain('geoip');
     expect(OPT_IN_GROUPS).toContain('tts');
+    expect(OPT_IN_GROUPS).toContain('media');
     expect(OPT_IN_GROUPS).toContain('sandbox');
     expect(OPT_IN_GROUPS).toContain('effect');
+    expect(OPT_IN_GROUPS).toContain('artifact');
     expect(OPT_IN_GROUPS).toContain('custom');
     expect(OPT_IN_GROUPS).toContain('document');
     expect(OPT_IN_GROUPS).toContain('remote');
@@ -67,6 +71,22 @@ describe('group names', () => {
     expect(OPT_IN_GROUPS).toContain('tts');
     expect(OPT_IN_GROUPS).toContain('acp');
     expect(OPT_IN_GROUPS).toContain('binary');
+    expect(OPT_IN_GROUPS).toContain('info');
+    expect(OPT_IN_GROUPS).toContain('patch');
+    expect(OPT_IN_GROUPS).toContain('encoding');
+    expect(OPT_IN_GROUPS).toContain('memory-directives');
+    expect(OPT_IN_GROUPS).toContain('gitlab');
+    expect(OPT_IN_GROUPS).toContain('x');
+    expect(OPT_IN_GROUPS).toContain('code');
+    expect(OPT_IN_GROUPS).toContain('testreport');
+    expect(OPT_IN_GROUPS).toContain('web');
+    expect(OPT_IN_GROUPS).toContain('jq');
+    expect(OPT_IN_GROUPS).toContain('edit');
+    expect(OPT_IN_GROUPS).toContain('debug');
+    expect(OPT_IN_GROUPS).toContain('custom');
+    expect(OPT_IN_GROUPS).toContain('document');
+    expect(OPT_IN_GROUPS).toContain('remote');
+    expect(OPT_IN_GROUPS).toContain('meetings');
     expect(OPT_IN_GROUPS).toContain('mem');
     expect(OPT_IN_GROUPS).toContain('sandbox-run');
     for (const group of OPT_IN_GROUPS) {

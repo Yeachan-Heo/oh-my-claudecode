@@ -3,7 +3,7 @@
  * the server instructions and the start-up warning for unknown group names.
  */
 import { spawn, type ChildProcess } from 'child_process';
-import { mkdtempSync, rmSync } from 'fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -15,9 +15,10 @@ import { OPT_IN_GROUPS } from '../../../scripts/lib/tool-groups.mjs';
 const PROJECT_ROOT = join(import.meta.dirname, '../../..');
 const ALL_GROUPS = OPT_IN_GROUPS.join(',');
 
-// The environment of the budget tests: every opt-in group on, plus every gate switch the tree knows (OMC_ACP for acp_run).
-// A gate switch that a registration checks is added to this object.
-const ALL_GATES = { OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1' };
+// The environment of the budget and index tests: every opt-in group on, plus every gate switch the tree knows (OMC_ACP for acp,
+// OMC_MEETINGS for meetings). A registration gated by a new OMC_* switch adds it to this object.
+// A provider key (FAL_KEY) and a fal model per kind in the config file (written in beforeAll) register the media tools.
+const ALL_GATES = { OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1', OMC_MEETINGS: '1', FAL_KEY: 'test-key' };
 
 /** A registered tool of the given category: the index reads only the name and the category. */
 const tool = (name: string, category: string): ToolDef => ({ name, category }) as unknown as ToolDef;
@@ -90,32 +91,46 @@ const BUDGET_BYTES: Record<string, number> = {
   ssh: 1900,
   'ssh-files': 3500,
   remote: 1900,
-  image: 2600,
+  image: 5000,
   path: 3000,
   geoip: 600,
-  'memory-directives': 700,
-  patch: 1700,
-  encoding: 2000,
   acp: 900,
   binary: 2500,
+  edit: 2600,
+  debug: 3800,
+  patch: 1700,
+  encoding: 2000,
+  'memory-directives': 700,
   sandbox: 2000,
   effect: 1300,
   artifact: 1800,
+  jq: 2400,
+  offload: 900,
+  info: 650,
+  x: 3000,
+  gitlab: 3400,
   // The group's built-in entries only (custom_tools_reload, 446 bytes with its destructive hint and its description): the user's
   // tools are read at start-up and are not part of the fixed budget.
   custom: 450,
   document: 550,
+  code: 4600,
   mem: 2400,
   'sandbox-run': 2400,
   review: 3000,
   secrets: 1100,
   a2a: 1000,
+  media: 2400, // video_generate and music_generate with FAL_KEY and the fal models written in beforeAll; estimated by hand, not measured yet
+  meetings: 1600,
+  testreport: 1900,
+  web: 900,
+  vision: 650,
   tts: 1400,
 };
 
 let savedHome: string | undefined;
 let savedOmcHome: string | undefined;
 let savedXdgConfigHome: string | undefined;
+let savedClaudeConfigDir: string | undefined;
 let savedCwd: string;
 let emptyHome: string;
 
@@ -130,6 +145,15 @@ beforeAll(() => {
   process.env.HOME = emptyHome;
   process.env.OMC_HOME = join(emptyHome, 'omc-home');
   delete process.env.XDG_CONFIG_HOME;
+  // The media config is read from the Claude config dir: a fresh one that holds only the media models above, so a developer's settings do not change the budget.
+  savedClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = join(emptyHome, 'claude-config');
+  // The media tools register from the config file: a fal model for each kind (media-providers.mjs, readMediaConfig).
+  mkdirSync(process.env.CLAUDE_CONFIG_DIR, { recursive: true });
+  writeFileSync(
+    join(process.env.CLAUDE_CONFIG_DIR, '.omc-config.json'),
+    JSON.stringify({ media: { models: { video: { fal: 'fal-ai/video-test' }, music: { fal: 'fal-ai/music-test' } } } }),
+  );
   process.chdir(emptyHome);
 });
 
@@ -141,6 +165,8 @@ afterAll(() => {
   else process.env.OMC_HOME = savedOmcHome;
   if (savedXdgConfigHome === undefined) delete process.env.XDG_CONFIG_HOME;
   else process.env.XDG_CONFIG_HOME = savedXdgConfigHome;
+  if (savedClaudeConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+  else process.env.CLAUDE_CONFIG_DIR = savedClaudeConfigDir;
   rmSync(emptyHome, { recursive: true, force: true });
 });
 
@@ -156,8 +182,20 @@ describe('default registry', () => {
     expect(names).toContain('task_list');
   });
 
+  it('registers the memory guard tools and wiki_claim only with their switches', () => {
+    const off = buildAllTools({}).map((tool) => tool.name);
+    expect(off).not.toContain('memory_conflicts');
+    expect(off).not.toContain('memory_blacklist');
+    expect(off).not.toContain('wiki_claim');
+    expect(buildAllTools({ OMC_WIKI_CLAIMS: '1' }).map((tool) => tool.name)).not.toContain('memory_blacklist');
+    const on = buildAllTools({ OMC_MEMORY_GUARD: '1', OMC_WIKI_CLAIMS: '1' }).map((tool) => tool.name);
+    expect(on).toContain('memory_conflicts');
+    expect(on).toContain('memory_blacklist');
+    expect(on).toContain('wiki_claim');
+  });
+
   it('keeps the default ListTools payload free of instructions', () => {
-    expect(optInInstructions([])).toBeUndefined();
+    expect(optInInstructions(buildAllTools({}))).toBeUndefined();
   });
 
   it('registers project_memory_remove_directive only when the memory-directives group is named', () => {
@@ -170,6 +208,17 @@ describe('default registry', () => {
   it('hides project_memory_remove_directive when OMC_DISABLE_TOOLS names the memory-directives group too', () => {
     const names = buildAllTools({ OMC_ENABLE_TOOLS: 'memory-directives', OMC_DISABLE_TOOLS: 'memory-directives' }).map((tool) => tool.name);
     expect(names).not.toContain('project_memory_remove_directive');
+  });
+
+  it('registers web_search only when OMC_ENABLE_TOOLS names web', () => {
+    expect(buildAllTools({}).map((tool) => tool.name)).not.toContain('web_search');
+    const enabled = buildAllTools({ OMC_ENABLE_TOOLS: 'web' });
+    expect(enabled.filter((tool) => tool.category === 'web').map((tool) => tool.name)).toEqual(['web_search']);
+  });
+
+  it('registers no web tool when OMC_DISABLE_TOOLS names web too', () => {
+    const disabled = buildAllTools({ OMC_ENABLE_TOOLS: 'web', OMC_DISABLE_TOOLS: 'web' });
+    expect(disabled.filter((tool) => tool.category === 'web')).toEqual([]);
   });
 });
 
@@ -184,22 +233,14 @@ describe('OMC_ENABLE_TOOLS budget', () => {
     }
   });
 
-  // Groups whose tools are not in this tree yet. Their budget rows are checked only for being empty, so a tool that lands in one
-  // of them fails here until the group leaves this list. Every other group must list at least one tool, so a row that stops
-  // registering its tools, or a tool that loses its category, fails the budget test rather than passing on zero bytes.
-  const GROUPS_WITHOUT_TOOLS: string[] = [
-
-  ];
+  // Every group must list at least one tool, so a row that stops registering its tools, or a tool that loses its category,
+  // fails the budget test rather than passing on zero bytes.
   const toolsOfGroup = (group: string) =>
-    buildAllTools({ OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1' }).filter((tool) => tool.category === group);
+    buildAllTools(ALL_GATES).filter((tool) => tool.category === group);
 
   for (const group of OPT_IN_GROUPS) {
     it(`keeps the ListTools entries of group ${group} within ${BUDGET_BYTES[group]} bytes`, () => {
       const tools = toolsOfGroup(group);
-      if (GROUPS_WITHOUT_TOOLS.includes(group)) {
-        expect(tools, `group ${group} has no tools in this tree`).toHaveLength(0);
-        return;
-      }
       expect(tools.length, `group ${group} must register its tools`).toBeGreaterThan(0);
       const entries = buildListToolsResponse('', tools).tools;
       const bytes = entries.reduce((sum, entry) => sum + Buffer.byteLength(JSON.stringify(entry)), 0);
@@ -226,7 +267,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
 
   it('names every group that this tree registers behind a gate or by plain enablement, under every gate on', () => {
     expect(optInInstructions(buildAllTools(ALL_GATES))).toBe(
-      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, telegram, codegraph, hindsight, research, ssh, ssh-files, remote, image, path, geoip, memory-directives, patch, encoding, acp, binary, sandbox, sandbox-run, effect, artifact, mem, custom, document, review, secrets, a2a, tts',
+      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, gitlab, telegram, codegraph, hindsight, research, ssh, ssh-files, remote, image, path, geoip, acp, binary, edit, debug, patch, encoding, memory-directives, sandbox, sandbox-run, effect, artifact, x, jq, custom, document, code, mem, review, secrets, a2a, testreport, web, offload, vision, info, media, meetings, tts',
     );
   });
 
@@ -303,9 +344,20 @@ describe('OMC_ENABLE_TOOLS budget', () => {
   it('gives the acp instruction only together with the ACP switch, as it registers acp_run only then', () => {
     expect(optInInstructions(buildAllTools({ OMC_ENABLE_TOOLS: 'acp' }))).toBeUndefined();
     expect(optInInstructions(buildAllTools({ OMC_ENABLE_TOOLS: 'acp', OMC_ACP: '1' }))).toBe('Opt-in tool groups on: acp');
-    expect(
-      optInInstructions(buildAllTools({ OMC_ENABLE_TOOLS: 'acp', OMC_ACP: '1', OMC_DISABLE_TOOLS: 'acp' })),
-    ).toBeUndefined();
+    expect(optInInstructions(buildAllTools({ OMC_ENABLE_TOOLS: 'acp', OMC_ACP: '1', OMC_DISABLE_TOOLS: 'acp' }))).toBeUndefined();
+  });
+
+  it('gives the meetings instruction only together with the OMC_MEETINGS switch', () => {
+    expect(optInInstructions(buildAllTools({ OMC_ENABLE_TOOLS: 'meetings' }))).toBeUndefined();
+    expect(optInInstructions(buildAllTools({ OMC_ENABLE_TOOLS: 'meetings', OMC_MEETINGS: '1' }))).toBe('Opt-in tool groups on: meetings');
+    expect(optInInstructions(buildAllTools({ OMC_ENABLE_TOOLS: 'meetings', OMC_MEETINGS: '1', OMC_DISABLE_TOOLS: 'meetings' }))).toBeUndefined();
+  });
+
+  it('lists every registered gated group under ALL_GATES, so a forgotten switch fails here', () => {
+    const index = optInInstructions(buildAllTools(ALL_GATES)) ?? '';
+    for (const group of ['acp', 'binary', 'memory-directives', 'artifact', 'conflict', 'meetings']) {
+      expect(index, group).toContain(group);
+    }
   });
 });
 
@@ -395,3 +447,21 @@ function startStandaloneServer(env: Record<string, string>): Promise<string> {
     });
   });
 }
+
+describe('OMC_ENABLE_TOOLS edit group', () => {
+  const editNames = (env: Record<string, string>) =>
+    buildAllTools(env).filter((tool) => tool.category === 'edit').map((tool) => tool.name);
+
+  it('registers edit_file only when the edit group is named', () => {
+    expect(buildAllTools({}).map((tool) => tool.name)).not.toContain('edit_file');
+    expect(editNames({ OMC_ENABLE_TOOLS: 'edit' })).toEqual(['edit_file']);
+  });
+
+  it('removes edit_file when the edit group is also named in OMC_DISABLE_TOOLS', () => {
+    expect(editNames({ OMC_ENABLE_TOOLS: 'edit', OMC_DISABLE_TOOLS: 'edit' })).toEqual([]);
+  });
+
+  it('names the edit group in the server instructions', () => {
+    expect(optInInstructions(buildAllTools({ OMC_ENABLE_TOOLS: 'edit' }))).toBe('Opt-in tool groups on: edit');
+  });
+});

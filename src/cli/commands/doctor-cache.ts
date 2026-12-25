@@ -16,7 +16,7 @@ import {
   type SectionEntry,
 } from '../../../scripts/lib/start-fingerprint.mjs';
 import { buildCurrentProjectTargets } from '../../features/session-history-search/index.js';
-import type { SessionTranscriptRef } from '../../features/session-history-search/transcript.js';
+import { isSessionTranscript, type SessionTranscriptRef } from '../../features/session-history-search/transcript.js';
 import { getOmcRoot, resolveToWorktreeRoot } from '../../lib/worktree-paths.js';
 import { colors } from '../utils/formatting.js';
 
@@ -72,10 +72,11 @@ async function firstTurnOf(ref: SessionTranscriptRef): Promise<FirstTurnCache | 
 }
 
 // The newest sessions of the project at cwd first. The project is the one the doctor is pointed at, so its transcripts are
-// read directly rather than through the working directory trust of the session tools.
+// read directly rather than through the working directory trust of the session tools. Subagent transcripts are not sessions:
+// they are filtered before the limit, so they take no place in it.
 function newestSessions(cwd: string, limit: number): SessionTranscriptRef[] {
   return buildCurrentProjectTargets(resolveToWorktreeRoot(resolve(cwd)))
-    .filter((target) => target.sourceType === 'project-transcript' && target.filePath.endsWith('.jsonl'))
+    .filter((target) => target.sourceType === 'project-transcript' && isSessionTranscript(target.filePath))
     .map((target) => ({ sessionId: basename(target.filePath, '.jsonl'), file: target.filePath }))
     .map((ref) => ({ ref, mtime: statSync(ref.file, { throwIfNoEntry: false })?.mtimeMs ?? 0 }))
     .sort((a, b) => b.mtime - a.mtime)

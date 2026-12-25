@@ -1,14 +1,29 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { execFileSync } from 'child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { dirname, join } from 'path';
 import { wikiAddIndexTool, wikiLookupTool } from '../../../tools/wiki-tools.js';
 import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
 import { WIKI_SCHEMA_VERSION } from '../types.js';
 import { writePage } from '../storage.js';
-import { collectMemoryDocs, findMemoryDoc, searchMemoryWiki } from '../memory-index.js';
+import { collectMemoryDocs, findMemoryDoc, memoryIndexPath, memoryIndexProbe, memoryVectorState, searchMemoryWiki } from '../memory-index.js';
+import { openFtsDatabase } from '../../../lib/fts-store.js';
 import { loadProjectMemory, readableMemoryPath, saveProjectMemory } from '../../project-memory/storage.js';
+
+const probeHooks = vi.hoisted(() => ({ beforeOpen: null as null | ((path: string) => void) }));
+
+// Lets a test run code at the moment the probe opens its file; every other call passes straight through.
+vi.mock('../../../lib/fts-store.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../../lib/fts-store.js')>();
+  return {
+    ...actual,
+    openFtsDatabase: (path: string, journalMode?: 'WAL' | 'DELETE') => {
+      probeHooks.beforeOpen?.(path);
+      return actual.openFtsDatabase(path, journalMode);
+    },
+  };
+});
 
 const ENV_KEYS = [
   'OMC_MEMORY_INDEX', 'OMC_STATE_DIR', 'OMC_EMBED_URL', 'OMC_EMBED_MODEL', 'OMC_EMBED_KEY_ENV',
@@ -175,6 +190,29 @@ describe('memory index: review findings on edge inputs', () => {
       process.chdir(root);
       rmSync(solo, { recursive: true, force: true });
     }
+  });
+
+  it('keeps a memory.db that another process creates while the probe runs', () => {
+    const indexPath = memoryIndexPath(root);
+    probeHooks.beforeOpen = path => {
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(indexPath, 'written by another process');
+    };
+    try {
+      memoryIndexProbe(root);
+    } finally {
+      probeHooks.beforeOpen = null;
+    }
+
+    expect(existsSync(indexPath)).toBe(true);
+  });
+
+  it('reports the vector state of an index file without a meta table, instead of throwing', () => {
+    process.env.OMC_EMBED_URL = 'https://api.example.com/v1';
+    process.env.OMC_EMBED_MODEL = 'model-one';
+    openFtsDatabase(memoryIndexPath(root), 'DELETE').close();
+
+    expect(memoryVectorState(root).state).toBe('empty');
   });
 
   it('does not print the password of a credentialed OMC_EMBED_URL in a warning', async () => {

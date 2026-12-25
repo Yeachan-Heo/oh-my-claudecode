@@ -16,6 +16,8 @@ import { existsSync, mkdirSync, readdirSync, renameSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 
+import { assertNoNestedQuantifier } from './regex-guard.mjs';
+
 const require = createRequire(import.meta.url);
 
 const SCHEMA_VERSION = 2;
@@ -637,6 +639,19 @@ function fetchLines(row, regex, startLine, limit, contextLines) {
 }
 
 /**
+ * The newest sources of one session that the main agent stored (a subagent's sources are left out), newest first, at most `limit`.
+ * A null `session` matches the sources stored without one. Each
+ * has `sha`, `kind`, `tool`, `created` (ms) and `bytes` (UTF-8 size of the original). Returns [] when the index is off.
+ */
+export function listSources(store, { session = null, limit = DEFAULT_SEARCH_LIMIT } = {}) {
+  if (!Number.isInteger(limit) || limit < 1 || limit > MAX_SEARCH_LIMIT) throw new TypeError(`limit must be 1..${MAX_SEARCH_LIMIT}`);
+  if (!store) return [];
+  return run(store, [], (db) => db.prepare(
+    'SELECT sha, kind, tool, created, bytes FROM sources WHERE session IS ? AND agent IS NULL ORDER BY created DESC, id DESC LIMIT ?',
+  ).all(session, limit));
+}
+
+/**
  * Reads a stored source by its sha prefix (the newest one when two share it). Without `pattern`, `offset` and `limit` are a
  * character slice (UTF-16 code units) and `next_offset` is the offset of the rest. With `pattern` (a JavaScript regular
  * expression, invalid ones throw), the matching lines are returned with their 1-based numbers and `context_lines` around
@@ -648,6 +663,7 @@ export function fetch(store, sha, { offset = 0, limit = DEFAULT_FETCH_LIMIT, pat
   if (!Number.isInteger(limit) || limit < 1) throw new TypeError('limit must be a positive integer');
   if (!Number.isInteger(contextLines) || contextLines < 0) throw new TypeError('context_lines must be a non-negative integer');
   if (pattern !== null && typeof pattern !== 'string') throw new TypeError('pattern must be a string or null');
+  if (pattern !== null) assertNoNestedQuantifier(pattern);
   const regex = pattern === null ? null : new RegExp(pattern);
   if (!store) return null;
   return run(store, null, (db) => {

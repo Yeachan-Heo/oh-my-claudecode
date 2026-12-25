@@ -9,6 +9,9 @@ import path from 'path';
 import os from 'os';
 import { liveRelations } from '../graph.js';
 import { runWikiLifecycle } from '../lifecycle.js';
+import { listClaims, readClaim, runClaimWrite, writeClaimUnsafe } from '../claims.js';
+import { attachEvidence } from '../wiki-evidence.js';
+import { searchClaims } from '../claims-query.js';
 import { queryWiki } from '../query.js';
 import { deletePageUnsafe, listPages, parseFrontmatter, readIndex, readPage, resolvePageReference, writePage, writePageUnsafe } from '../storage.js';
 import { readHistoryRows, readSnapshotBytes, sha256Hex } from '../history.js';
@@ -165,6 +168,71 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
     expect(readPage(tempDir, 'current.md')?.frontmatter.supersedes).toEqual(['older.md']);
   });
 
+  it('keeps find-person on a claim about a merged person, and undo gives the claim back its page', () => {
+    const previousClaims = process.env.OMC_WIKI_CLAIMS;
+    process.env.OMC_WIKI_CLAIMS = '1';
+    try {
+      const person = (filename: string) => writePage(tempDir, {
+        filename,
+        frontmatter: {
+          title: filename,
+          tags: ['person'],
+          created: T0,
+          updated: T0,
+          sources: [],
+          links: [],
+          category: 'reference',
+          confidence: 'medium',
+          schemaVersion: WIKI_SCHEMA_VERSION,
+        },
+        content: `\n# ${filename}\n\nbody\n`,
+      });
+      person('alice.md');
+      person('alice-dup.md');
+      fs.mkdirSync(path.join(tempDir, 'docs'));
+      fs.writeFileSync(path.join(tempDir, 'docs', 'a.md'), ['one', 'two', 'three', 'four', 'five'].join('\n') + '\n');
+      const evidence = attachEvidence(tempDir, {
+        kind: 'file',
+        path: 'docs/a.md',
+        lines: { from: 3, to: 5 },
+        quote: 'three',
+        privacyTier: 'internal',
+      }).id;
+      runClaimWrite(tempDir, {
+        action: 'add',
+        requestId: 'req-claim-alice',
+        subject: 'alice-dup.md',
+        text: 'Alice moved to Berlin.',
+        claimKind: 'fact',
+        assertionOrigin: 'source',
+        evidence: [evidence],
+        attribution: 'Alice',
+      });
+      const personSubjects = () => searchClaims(tempDir, 'Alice', 'find-person').claims.map(hit => hit.subject);
+      expect(personSubjects()).toEqual(['alice-dup.md']);
+
+      runWikiLifecycle(tempDir, {
+        action: 'merge',
+        page: 'alice.md',
+        other: 'alice-dup.md',
+        requestId: 'req-merge-person',
+        reason: 'same person',
+      });
+      expect(personSubjects()).toEqual(['alice.md']);
+
+      runWikiLifecycle(tempDir, {
+        action: 'undo',
+        target: 'req-merge-person',
+        requestId: 'req-undo-person',
+        reason: 'merged by mistake',
+      });
+      expect(personSubjects()).toEqual(['alice-dup.md']);
+    } finally {
+      if (previousClaims === undefined) delete process.env.OMC_WIKI_CLAIMS;
+      else process.env.OMC_WIKI_CLAIMS = previousClaims;
+    }
+  });
+
   it('merges a duplicate into the surviving page and undo restores the content of both pages', () => {
     seed('seu.md', 'seu', 'SEU is a university.');
     seed('southeast-university.md', 'Southeast University', 'The same university.');
@@ -204,6 +272,241 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
     const archive = path.join(tempDir, '.omc', 'wiki', 'archive');
     expect(fs.existsSync(archive) ? fs.readdirSync(archive).filter(name => name.endsWith('.md')) : []).toEqual([]);
   });
+
+  /** Runs with the claims switch on, as the find-person test does. */
+  function withClaims(run: () => void): void {
+    const previous = process.env.OMC_WIKI_CLAIMS;
+    process.env.OMC_WIKI_CLAIMS = '1';
+    try {
+      run();
+    } finally {
+      if (previous === undefined) delete process.env.OMC_WIKI_CLAIMS;
+      else process.env.OMC_WIKI_CLAIMS = previous;
+    }
+  }
+
+  const idOfText = (text: string): string => listClaims(tempDir).find(claim => claim.text === text)?.frontmatter.id ?? '';
+
+  /** Two pages about one university, a relation claim with the merged page as to, and one with it as subject. */
+  function seedMergeRelations(): { toId: string; fromId: string } {
+    seed('seu.md', 'seu', 'SEU is a university.');
+    seed('southeast-university.md', 'Southeast University', 'The same university.');
+    seed('ana.md', 'Ana', 'Ana studies at Southeast University.');
+    fs.mkdirSync(path.join(tempDir, 'docs'));
+    fs.writeFileSync(path.join(tempDir, 'docs', 'a.md'), 'one\ntwo\nthree\n');
+    const evidence = attachEvidence(tempDir, {
+      kind: 'file',
+      path: 'docs/a.md',
+      lines: { from: 1, to: 3 },
+      quote: 'one',
+      privacyTier: 'internal',
+    }).id;
+    runClaimWrite(tempDir, {
+      action: 'add',
+      requestId: 'req-claim-to',
+      subject: 'ana.md',
+      text: 'Ana studies at Southeast University.',
+      claimKind: 'relation',
+      assertionOrigin: 'source',
+      evidence: [evidence],
+      to: 'southeast-university.md',
+      relationType: 'STUDIES_AT',
+    });
+    runClaimWrite(tempDir, {
+      action: 'add',
+      requestId: 'req-claim-from',
+      subject: 'southeast-university.md',
+      text: 'Southeast University is in Poznan.',
+      claimKind: 'relation',
+      assertionOrigin: 'source',
+      evidence: [evidence],
+      to: 'ana.md',
+      relationType: 'LOCATED_IN',
+    });
+    return {
+      toId: idOfText('Ana studies at Southeast University.'),
+      fromId: idOfText('Southeast University is in Poznan.'),
+    };
+  }
+
+  it('merge moves the relation claims that name the merged page as from or to, and undo gives them back after a withdrawal', () => withClaims(() => {
+    const { toId, fromId } = seedMergeRelations();
+    runWikiLifecycle(tempDir, {
+      action: 'merge',
+      page: 'seu.md',
+      other: 'southeast-university.md',
+      requestId: 'req-merge-links',
+      reason: 'same university',
+    });
+    expect(readClaim(tempDir, toId)?.frontmatter).toMatchObject({ subject: 'ana.md', to: 'seu.md' });
+    expect(readClaim(tempDir, fromId)?.frontmatter).toMatchObject({ subject: 'seu.md', from: 'seu.md', to: 'ana.md' });
+
+    runClaimWrite(tempDir, { action: 'withdraw', requestId: 'req-withdraw-to', id: toId, expectedRevision: 1, reason: 'no longer true' });
+    runWikiLifecycle(tempDir, {
+      action: 'undo',
+      target: 'req-merge-links',
+      requestId: 'req-undo-links',
+      reason: 'merged by mistake',
+    });
+
+    expect(readClaim(tempDir, toId)?.frontmatter).toMatchObject({ lifecycle: 'withdrawn', subject: 'ana.md', to: 'southeast-university.md' });
+    expect(readClaim(tempDir, fromId)?.frontmatter).toMatchObject({ subject: 'southeast-university.md', from: 'southeast-university.md', to: 'ana.md' });
+  }));
+
+  it('gives no graph edge for a relation claim whose from or to page is withdrawn', () => withClaims(() => {
+    seedMergeRelations();
+    // One claim names the page as to, the other as from.
+    expect(liveRelations(tempDir).map(edge => `${edge.from}>${edge.to}`).sort())
+      .toEqual(['ana.md>southeast-university.md', 'southeast-university.md>ana.md']);
+
+    runWikiLifecycle(tempDir, {
+      action: 'withdraw',
+      page: 'southeast-university.md',
+      expectedRevision: 1,
+      requestId: 'req-withdraw-page',
+      reason: 'wrong page',
+    });
+
+    expect(liveRelations(tempDir)).toEqual([]);
+  }));
+
+  it('finishes an undo of a merge that an earlier undo stopped after it restored a claim', () => withClaims(() => {
+    const { toId, fromId } = seedMergeRelations();
+    const toBefore = readClaim(tempDir, toId)!;
+    runWikiLifecycle(tempDir, {
+      action: 'merge',
+      page: 'seu.md',
+      other: 'southeast-university.md',
+      requestId: 'req-merge-claim-stopped',
+      reason: 'same university',
+    });
+    // The stopped undo had written one claim back and had not reached the other claim or the pages.
+    writeClaimUnsafe(tempDir, toBefore);
+
+    runWikiLifecycle(tempDir, {
+      action: 'undo',
+      target: 'req-merge-claim-stopped',
+      requestId: 'req-undo-claim-stopped',
+      reason: 'merged by mistake',
+    });
+
+    expect(readClaim(tempDir, toId)?.frontmatter).toMatchObject({ subject: 'ana.md', to: 'southeast-university.md' });
+    expect(readClaim(tempDir, fromId)?.frontmatter).toMatchObject({ subject: 'southeast-university.md', from: 'southeast-university.md', to: 'ana.md' });
+    const receipt = JSON.parse(fs.readFileSync(wikiPath('.receipts/req-merge-claim-stopped.json'), 'utf-8'));
+    expect(receipt.undoneBy).toBe('req-undo-claim-stopped');
+  }));
+
+  it('returns the stored undo of a merge with claims when a crash came after undoneBy was written', () => withClaims(() => {
+    const { toId, fromId } = seedMergeRelations();
+    runWikiLifecycle(tempDir, {
+      action: 'merge',
+      page: 'seu.md',
+      other: 'southeast-university.md',
+      requestId: 'req-merge-claim-between',
+      reason: 'same university',
+    });
+    const request = {
+      action: 'undo' as const,
+      target: 'req-merge-claim-between',
+      requestId: 'req-undo-claim-between',
+      reason: 'merged by mistake',
+    };
+    runWikiLifecycle(tempDir, request);
+    // The crash came between the target's undoneBy write and the undo's own receipt: only that receipt is gone.
+    fs.unlinkSync(wikiPath('.receipts/req-undo-claim-between.json'));
+
+    expect(runWikiLifecycle(tempDir, request)).toMatchObject({ action: 'undo', target: 'req-merge-claim-between' });
+
+    expect(readClaim(tempDir, toId)?.frontmatter).toMatchObject({ subject: 'ana.md', to: 'southeast-university.md' });
+    expect(readClaim(tempDir, fromId)?.frontmatter).toMatchObject({ subject: 'southeast-university.md', from: 'southeast-university.md', to: 'ana.md' });
+    const receipt = JSON.parse(fs.readFileSync(wikiPath('.receipts/req-merge-claim-between.json'), 'utf-8'));
+    expect(receipt.undoneBy).toBe('req-undo-claim-between');
+  }));
+
+  it('undo of a merge after a correction gives back the moved claim and the claim that replaced it', () => withClaims(() => {
+    const { toId } = seedMergeRelations();
+    runWikiLifecycle(tempDir, {
+      action: 'merge',
+      page: 'seu.md',
+      other: 'southeast-university.md',
+      requestId: 'req-merge-corrected',
+      reason: 'same university',
+    });
+    runClaimWrite(tempDir, {
+      action: 'correct',
+      requestId: 'req-correct-moved',
+      id: toId,
+      text: 'Ana studies at Southeast University in Poznan.',
+      expectedRevision: 1,
+      reason: 'more precise',
+    });
+    const replacementId = idOfText('Ana studies at Southeast University in Poznan.');
+    expect(readClaim(tempDir, replacementId)?.frontmatter).toMatchObject({ lifecycle: 'active', subject: 'ana.md', to: 'seu.md', supersedes: [toId] });
+
+    runWikiLifecycle(tempDir, {
+      action: 'undo',
+      target: 'req-merge-corrected',
+      requestId: 'req-undo-corrected',
+      reason: 'merged by mistake',
+    });
+
+    expect(readClaim(tempDir, toId)?.frontmatter).toMatchObject({ lifecycle: 'superseded', subject: 'ana.md', to: 'southeast-university.md' });
+    expect(readClaim(tempDir, replacementId)?.frontmatter).toMatchObject({ lifecycle: 'active', subject: 'ana.md', to: 'southeast-university.md' });
+  }));
+
+  it('undo of a merge keeps the link of a replacement made before the merge', () => withClaims(() => {
+    const { toId } = seedMergeRelations();
+    runClaimWrite(tempDir, {
+      action: 'correct',
+      requestId: 'req-correct-before-merge',
+      id: toId,
+      text: 'Ana studies at Southeast University in Poznan.',
+      to: 'seu.md',
+      expectedRevision: 1,
+      reason: 'the survivor is the right page',
+    });
+    const replacementId = idOfText('Ana studies at Southeast University in Poznan.');
+    runWikiLifecycle(tempDir, {
+      action: 'merge',
+      page: 'seu.md',
+      other: 'southeast-university.md',
+      requestId: 'req-merge-after-correct',
+      reason: 'same university',
+    });
+    runWikiLifecycle(tempDir, {
+      action: 'undo',
+      target: 'req-merge-after-correct',
+      requestId: 'req-undo-after-correct',
+      reason: 'merged by mistake',
+    });
+
+    expect(readClaim(tempDir, toId)?.frontmatter).toMatchObject({ lifecycle: 'superseded', subject: 'ana.md', to: 'southeast-university.md' });
+    expect(readClaim(tempDir, replacementId)?.frontmatter).toMatchObject({ lifecycle: 'active', subject: 'ana.md', to: 'seu.md' });
+  }));
+
+  it('refuses an undo of a merge when a moved link was changed to another page, and changes nothing', () => withClaims(() => {
+    const { toId, fromId } = seedMergeRelations();
+    runWikiLifecycle(tempDir, {
+      action: 'merge',
+      page: 'seu.md',
+      other: 'southeast-university.md',
+      requestId: 'req-merge-relinked',
+      reason: 'same university',
+    });
+    const moved = readClaim(tempDir, toId);
+    if (moved === null) throw new Error('the moved claim is missing');
+    writeClaimUnsafe(tempDir, { frontmatter: { ...moved.frontmatter, to: 'ana.md' }, text: moved.text });
+
+    expect(() => runWikiLifecycle(tempDir, {
+      action: 'undo',
+      target: 'req-merge-relinked',
+      requestId: 'req-undo-relinked',
+      reason: 'undo the merge',
+    })).toThrow(/to of claim .* changed since req-merge-relinked; undo refused/);
+    expect(readClaim(tempDir, toId)?.frontmatter).toMatchObject({ subject: 'ana.md', to: 'ana.md' });
+    expect(readClaim(tempDir, fromId)?.frontmatter).toMatchObject({ subject: 'seu.md', from: 'seu.md' });
+    expect(fs.existsSync(wikiPath('archive/southeast-university.md'))).toBe(true);
+  }));
 
   it('refuses an undo of a correction when the new page changed, and changes nothing before the refusal', () => {
     seed('auth.md', 'Auth', 'old text');
@@ -1259,6 +1562,38 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('refuses an undo whose restored text is blacklisted before any page is restored', () => {
+    seed('seu.md', 'seu', 'SEU is a university.');
+    seed('southeast-university.md', 'Southeast University', 'The same university.');
+    runWikiLifecycle(tempDir, {
+      action: 'merge',
+      page: 'seu.md',
+      other: 'southeast-university.md',
+      expectedRevision: 1,
+      requestId: 'req-merge-blk',
+      reason: 'same university',
+    });
+    fs.mkdirSync(path.join(tempDir, '.omc', 'memory'), { recursive: true });
+    fs.writeFileSync(path.join(tempDir, '.omc', 'memory', 'blacklist.json'), JSON.stringify([{
+      id: 'bl-undo0001', pattern: 'The same university', kind: 'substring', reason: 'test', createdAt: new Date().toISOString(),
+    }]));
+    const previous = process.env.OMC_MEMORY_GUARD;
+    process.env.OMC_MEMORY_GUARD = '1';
+    try {
+      expect(() => runWikiLifecycle(tempDir, {
+        action: 'undo',
+        target: 'req-merge-blk',
+        requestId: 'req-undo-blk',
+        reason: 'merged by mistake',
+      })).toThrow(/BLACKLISTED:bl-undo0001/);
+    } finally {
+      if (previous === undefined) delete process.env.OMC_MEMORY_GUARD;
+      else process.env.OMC_MEMORY_GUARD = previous;
+    }
+    expect(fs.existsSync(wikiPath('southeast-university.md'))).toBe(false);
+    expect(fs.existsSync(path.join(tempDir, '.omc', 'wiki', 'archive', 'southeast-university.md'))).toBe(true);
   });
 
   it('refuses to run with the switch off', () => {

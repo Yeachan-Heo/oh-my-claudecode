@@ -80,7 +80,17 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await new Promise<void>((resolve) => server.close(() => resolve()));
-  rmSync(directory, { recursive: true, force: true });
+  // The detached session-start helper of the spawn test may still write under `directory`. rmSync's maxRetries only retries
+  // the final rmdir after one recursive pass, so re-run the whole removal until the helper has exited.
+  const deadline = Date.now() + 8_000;
+  for (;;) {
+    try {
+      rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      return;
+    } catch (error) {
+      if (Date.now() > deadline) throw error;
+    }
+  }
 });
 
 describe('crash relay to Sentry', () => {

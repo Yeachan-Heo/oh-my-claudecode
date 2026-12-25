@@ -39,10 +39,17 @@ const interopTools: ToolDef[] = interopToolsEnabled
   ? tagCategory(getInteropTools() as unknown as ToolDef[], TOOL_CATEGORIES.INTEROP)
   : [];
 
-// The standalone registry's tools, with their categories and the OMC_TASK_LIST and OMC_OUTPUT_INDEX opt-ins, come first.
+// The standalone registry's tools, with their categories and the OMC_TASK_LIST, OMC_OUTPUT_INDEX and OMC_RECALL_SEARCH opt-ins,
+// come first. The skill MCP tools are left out: only the standalone server closes the skill MCP servers on shutdown.
 // Custom tools are loaded by the standalone server only, so custom_tools_reload would answer with an error here.
 export const allTools: ToolDef[] = [
-  ...(registryTools as unknown as ToolDef[]).filter((tool) => tool.category !== TOOL_CATEGORIES.CUSTOM),
+  // The extension manager runs in the standalone server only, which announces the list changes it makes.
+  ...(registryTools as unknown as ToolDef[]).filter(
+    (tool) =>
+      tool.category !== TOOL_CATEGORIES.CUSTOM &&
+      tool.category !== TOOL_CATEGORIES.EXT &&
+      tool.category !== TOOL_CATEGORIES.SKILL_MCP,
+  ),
   ...interopTools,
 ];
 
@@ -159,8 +166,10 @@ interface ToolNameFilterOptions {
   includeTaskList?: boolean;
   includeAgentResult?: boolean;
   includeOutput?: boolean;
+  includeRecall?: boolean;
   includeDesktop?: boolean;
   includeReportMetric?: boolean;
+  includeWish?: boolean;
 }
 
 function getExcludedCategories(options?: ToolNameFilterOptions): Set<ToolCategory> {
@@ -180,8 +189,10 @@ function getExcludedCategories(options?: ToolNameFilterOptions): Set<ToolCategor
     includeTaskList = true,
     includeAgentResult = true,
     includeOutput = true,
+    includeRecall = true,
     includeDesktop = true,
     includeReportMetric = true,
+    includeWish = true,
   } = options || {};
 
   const excludedCategories = new Set<ToolCategory>();
@@ -200,8 +211,10 @@ function getExcludedCategories(options?: ToolNameFilterOptions): Set<ToolCategor
   if (!includeTaskList) excludedCategories.add(TOOL_CATEGORIES.TASK_LIST);
   if (!includeAgentResult) excludedCategories.add(TOOL_CATEGORIES.AGENT_RESULT);
   if (!includeOutput) excludedCategories.add(TOOL_CATEGORIES.OUTPUT);
+  if (!includeRecall) excludedCategories.add(TOOL_CATEGORIES.RECALL);
   if (!includeDesktop) excludedCategories.add(TOOL_CATEGORIES.DESKTOP);
   if (!includeReportMetric) excludedCategories.add(TOOL_CATEGORIES.REPORT_METRIC);
+  if (!includeWish) excludedCategories.add(TOOL_CATEGORIES.WISH);
   return excludedCategories;
 }
 
