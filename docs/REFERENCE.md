@@ -17,7 +17,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-- [Skills (194 Total)](#skills-194-total)
+- [Skills (195 Total)](#skills-195-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -1080,7 +1080,7 @@ omc checkpoint prune
 
 - `create` never touches HEAD or the working tree; restore points appear only under `refs/omc/checkpoints/`
 - `diff` lists the paths that differ between a checkpoint and the working tree
-- `rollback` restores the worktree and index and removes files created after the snapshot (`git clean -fd` keeps ignored paths such as `node_modules`)
+- `rollback` restores the worktree and index and removes the files the pre-rollback point holds and the checkpoint lacks; ignored files, nested repositories and untracked secrets stay (`git clean` is not used)
 - `rollback --path <p>` restores only the given paths and keeps the rest of the working tree; it refuses, before anything is written, a restore that would overwrite or remove something the worktree snapshot does not hold (ignored, nested-repository, `.git` or `.omc` content), and it removes only files the snapshot holds and the checkpoint lacks; for a submodule only the recorded commit in the index is restored; its checkout is not touched
 - `rollback --turn <n>` uses the first automatic checkpoint of turn `n`; when several sessions have a turn `n` it refuses and asks for `--session <id>`
 - `rollback` refuses to discard uncommitted changes unless `--force` is passed (whole-tree rollback); every rollback first writes a `pre-rollback <id>` checkpoint
@@ -1091,7 +1091,9 @@ omc checkpoint prune
 The UserPromptSubmit and PreToolUse hooks take one checkpoint per turn and agent (label `auto t<turn> <session>/<agent>: <prompt>`) before the first call of a write tool: `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, `Bash`, `PowerShell`, or the OMC tools `ast_grep_replace`, `lsp_rename` and `python_repl` (under either MCP server name). Subagent calls are covered too. A Bash call that only reads (`cat`, `grep`, `ls`, `jq`, `cd` and the like, with no output redirection) takes no checkpoint; its turn takes its point at the first write. A checkpoint writes no new ref when the tree is unchanged since the previous checkpoint, whichever agent asks. A snapshot takes at most 8 seconds; a failed snapshot never blocks the tool. A snapshot that runs past 8 seconds leaves the turn without a checkpoint, and the user sees one notice per session saying so.
 
 - `OMC_AUTO_CHECKPOINT=0` turns automatic checkpoints off everywhere. Unset, they are on in a git repository and off outside one; `OMC_AUTO_CHECKPOINT=1` also takes them outside git.
-- Untracked files that look like secrets (`.env` files, SSH keys, `*.pem`, credential and token files; the list of `scripts/lib/jev-pointer-secret-path.mjs`) stay out of snapshots.
+- Untracked files that look like secrets stay out of automatic checkpoints and of the pre-rollback point: the pointer expansion's list (`scripts/lib/jev-pointer-secret-path.mjs`) plus `*.key`, `credentials*`, `secrets.*`, `.htpasswd`, `*.tfstate` and `*.tfvars`. Manual `omc checkpoint create` keeps them.
+- A repository with a local `filter.<name>.clean` or `.process` gets no automatic checkpoint, and the user is told once per session. A repository whose root is the home directory, the filesystem root, or a directory that holds the home directory gets none; the manual commands refuse it too.
+- `git push --mirror` also pushes `refs/omc` (checkpoints can hold untracked files); `git push --all` does not.
 - Between turns the snapshot keeps the repository's git index in `.git/omc-checkpoint-index`, so git re-reads only the files whose stat data changed.
 - `OMC_AUTO_CHECKPOINT_KEEP` (default `50`): newest automatic checkpoints kept; older ones are pruned after each snapshot. Other labels are never pruned automatically.
 - `OMC_AUTO_CHECKPOINT_DAYS` (default `7`): automatic checkpoints older than this many days are pruned.
@@ -1742,7 +1744,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (194 Total)
+## Skills (195 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 

@@ -16,7 +16,7 @@ import {
   listCheckpoints,
   rollbackToCheckpoint,
 } from '../../src/features/checkpoint/index.js';
-import { AUTO_CHECKPOINT_TIMEOUT_NOTICE, onPreTool, onTurn } from '../../scripts/lib/auto-checkpoint.mjs';
+import { AUTO_CHECKPOINT_FILTER_NOTICE, AUTO_CHECKPOINT_TIMEOUT_NOTICE, onPreTool, onTurn } from '../../scripts/lib/auto-checkpoint.mjs';
 import { autoCheckpointsOn } from '../../scripts/lib/auto-checkpoint-switch.mjs';
 import { bashOnlyReads } from '../../scripts/lib/effect-guard.mjs';
 
@@ -262,6 +262,113 @@ describe('automatic checkpoint switch, read-only skip, secrets and undo', () => 
 
     expect(readFileSync(join(dir, 'a.txt'), 'utf8')).toBe('a\n');
     expect(readFileSync(join(dir, 'b.txt'), 'utf8')).toBe('b edited by the user\n');
+  });
+});
+
+describe('automatic checkpoints: whole-tree rollback, index, merges, filters, secrets and home', () => {
+  it('a whole-tree rollback keeps untracked secrets and removes only the files the snapshot holds', async () => {
+    const dir = gitRepo();
+    const home = tempDir('omc-auto-home-');
+    writeFileSync(join(dir, '.env'), 'TOKEN=abc\n');
+    writeFileSync(join(dir, 'server.pem'), 'pem\n');
+    mkdirSync(join(dir, 'config'));
+    writeFileSync(join(dir, 'config', 'master.key'), 'key\n');
+    await userTurn(dir, home, {}, 'fix bug', [WRITE_A]);
+    const [point] = listCheckpoints(dir);
+    writeFileSync(join(dir, 'created.txt'), 'later\n');
+    writeFileSync(join(dir, 'a.txt'), 'changed\n');
+
+    rollbackToCheckpoint(dir, point.id, true);
+
+    expect(readFileSync(join(dir, '.env'), 'utf8')).toBe('TOKEN=abc\n');
+    expect(existsSync(join(dir, 'server.pem'))).toBe(true);
+    expect(readFileSync(join(dir, 'config', 'master.key'), 'utf8')).toBe('key\n');
+    expect(existsSync(join(dir, 'created.txt'))).toBe(false);
+    expect(readFileSync(join(dir, 'a.txt'), 'utf8')).toBe('a\n');
+  });
+
+  it.skipIf(process.platform === 'win32')('a snapshot that runs out of time leaves no lock or copy, and the next one works', () => {
+    const dir = gitRepo();
+    writeFileSync(join(dir, '.gitattributes'), '*.slow filter=slow\n');
+    git(dir, ['config', 'filter.slow.clean', 'sh -c "sleep 5; cat"']);
+    writeFileSync(join(dir, 'big.slow'), 'payload\n');
+
+    expect(() => createCheckpoint(dir, 'slow', { timeoutMs: 800 })).toThrow(/timed out|time limit/);
+    expect(readdirSync(join(dir, '.git')).filter((name) => name.startsWith('omc-checkpoint-index'))).toEqual([]);
+
+    git(dir, ['config', '--unset', 'filter.slow.clean']);
+    createCheckpoint(dir, 'after');
+    expect(listCheckpoints(dir).map((entry) => entry.label)).toEqual(['after']);
+  }, 60_000);
+
+  it('a merge conflict does not break the next snapshot, and the conflicted file is taken as it is', () => {
+    const dir = gitRepo();
+    git(dir, ['checkout', '-q', '-b', 'side']);
+    writeFileSync(join(dir, 'a.txt'), 'side\n');
+    git(dir, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qam', 'side']);
+    git(dir, ['checkout', '-q', '-']);
+    writeFileSync(join(dir, 'a.txt'), 'main\n');
+    git(dir, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qam', 'main']);
+    expect(() => git(dir, ['merge', '-q', 'side'])).toThrow();
+
+    expect(() => createCheckpoint(dir, 'conflict')).not.toThrow();
+    writeFileSync(join(dir, 'a.txt'), 'resolved\n');
+    git(dir, ['add', 'a.txt']);
+    git(dir, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'merged']);
+    const id = createCheckpoint(dir, 'after merge');
+
+    expect(git(dir, ['show', `${id}:a.txt`])).toBe('resolved');
+  });
+
+  it('takes no automatic checkpoint while a clean filter is configured, and says so once per session', async () => {
+    const dir = gitRepo();
+    git(dir, ['config', 'filter.plain.clean', 'cat']);
+    const stateDir = tempDir('omc-auto-state-');
+    await onTurn({ sessionId: 's1', prompt: 'fix bug', cwd: dir, stateDir });
+    const first = await onPreTool({ sessionId: 's1', toolName: 'Write', agentId: 'ag1', cwd: dir, stateDir });
+    await onTurn({ sessionId: 's1', prompt: 'again', cwd: dir, stateDir });
+    const second = await onPreTool({ sessionId: 's1', toolName: 'Write', agentId: 'ag1', cwd: dir, stateDir });
+
+    expect(first).toBe(AUTO_CHECKPOINT_FILTER_NOTICE);
+    expect(second).toBeUndefined();
+    expect(listCheckpoints(dir)).toHaveLength(0);
+  });
+
+  it.skipIf(process.platform === 'win32')('takes no automatic checkpoint in a repository that holds the home directory', () => {
+    const home = gitRepo();
+    const project = join(home, 'project');
+    mkdirSync(join(home, 'sub'));
+    mkdirSync(project);
+    git(project, ['init', '-q']);
+    const previous = process.env.HOME;
+    process.env.HOME = home;
+    try {
+      expect(autoCheckpointsOn(home, {})).toBe(false);
+      expect(autoCheckpointsOn(join(home, 'sub'), {})).toBe(false);
+      expect(autoCheckpointsOn(home, { OMC_AUTO_CHECKPOINT: '1' })).toBe(false);
+      expect(() => createCheckpoint(home, 'manual')).toThrow(/refusing to checkpoint/);
+      expect(autoCheckpointsOn(project, {})).toBe(true);
+    } finally {
+      if (previous === undefined) delete process.env.HOME;
+      else process.env.HOME = previous;
+    }
+  });
+
+  it('leaves untracked secret names out of automatic checkpoints and keeps them in manual ones', async () => {
+    const dir = gitRepo();
+    const home = tempDir('omc-auto-home-');
+    const secretNames = ['api.key', 'credentials.json', 'secrets.yaml', '.htpasswd', 'prod.tfvars', 'terraform.tfstate'];
+    for (const name of [...secretNames, 'plain.txt']) writeFileSync(join(dir, name), `${name}\n`);
+
+    await userTurn(dir, home, {}, 'fix bug', [WRITE_A]);
+    const [automatic] = listCheckpoints(dir);
+    const automaticFiles = git(dir, ['ls-tree', '-r', '--name-only', automatic.id]).split('\n');
+    const manual = createCheckpoint(dir, 'manual');
+    const manualFiles = git(dir, ['ls-tree', '-r', '--name-only', manual]).split('\n');
+
+    expect(automaticFiles).toContain('plain.txt');
+    for (const name of secretNames) expect(automaticFiles).not.toContain(name);
+    expect(manualFiles).toContain('api.key');
   });
 });
 

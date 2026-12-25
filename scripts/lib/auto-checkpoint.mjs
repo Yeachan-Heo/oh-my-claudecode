@@ -8,6 +8,7 @@
 //   startDirty  path -> hash of the files that were dirty when the turn began (for the turn commit)
 //   saved       the user's dirty tracked files were saved apart in this turn
 //   notified    the commit failure notice was already shown in this session
+//   snapshotNotified, filterNotified  the timeout and the filter notices were already shown in this session
 
 import { mkdirSync, readFileSync, renameSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -26,6 +27,7 @@ const PROMPT_CHARS = 80;
 const SNAPSHOT_TIMEOUT_MS = 8000;
 const SNAPSHOT_TIMED_OUT = /timed out|time limit reached/;
 export const AUTO_CHECKPOINT_TIMEOUT_NOTICE = `OMC auto checkpoint skipped: the snapshot of this turn took longer than ${SNAPSHOT_TIMEOUT_MS / 1000} s, so this turn has no checkpoint and undo cannot restore its files from one.`;
+export const AUTO_CHECKPOINT_FILTER_NOTICE = 'OMC auto checkpoint skipped: this repository configures a git clean or process filter (filter.<name>.clean or .process). A snapshot would run that program before you approve anything, so automatic checkpoints stay off here while it is configured. Undo cannot restore the files of this turn.';
 // Parallel PreToolUse hooks of one session wait for each other for at most LOCK_WAIT_MS (the hook timeout is 60 s).
 // A lock older than LOCK_STALE_MS was left by a killed process.
 const LOCK_WAIT_MS = 20_000;
@@ -131,6 +133,7 @@ export async function onTurn({ sessionId, prompt, cwd, stateDir }) {
     wrote: false,
     notified: previous?.notified === true,
     snapshotNotified: previous?.snapshotNotified === true,
+    filterNotified: previous?.filterNotified === true,
   };
   if (commits) {
     // Until the snapshot of the dirty files is taken, the previous turn's state must not stand: a turn whose snapshot fails commits nothing.
@@ -180,6 +183,14 @@ export async function onPreTool({ sessionId, toolName, agentId, command, cwd, st
     // Every agent's first write of a turn is recorded. An unchanged tree writes no point: the turn's alias names the session's
     // newest point, so --turn still finds the state the turn started from.
     const checkpoint = await import(pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'dist', 'features', 'checkpoint', 'index.js')).href);
+    // A clean or process filter runs inside the snapshot (git add), before the user approves anything: no automatic point while one
+    // is configured, and the user hears about it once per session.
+    if (checkpoint.snapshotFilters(cwd, { shadowFallback: true }).length > 0) {
+      if (state.filterNotified === true) return undefined;
+      state.filterNotified = true;
+      writeState(path, state);
+      return AUTO_CHECKPOINT_FILTER_NOTICE;
+    }
     // The session is part of the label: turn numbers count per session.
     const label = `auto t${state.turn} ${sessionId}/${agent}: ${state.prompt}`;
     try {

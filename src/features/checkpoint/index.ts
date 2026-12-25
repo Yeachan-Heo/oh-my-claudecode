@@ -23,13 +23,18 @@
 
 import { createHash } from "crypto";
 import { spawnSync, type SpawnSyncOptionsWithBufferEncoding } from "child_process";
-import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "fs";
+import { closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, unlinkSync, writeFileSync } from "fs";
 import { homedir, tmpdir } from "os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "path";
 import { getGlobalOmcStateRoot } from "../../utils/paths.js";
 import { pointerSecretPath } from "../../../scripts/lib/jev-pointer-secret-path.mjs";
 
 const GIT_TIMEOUT_MS = 60_000;
+/**
+ * Config of every git call: no fsmonitor daemon and no repository hook. Their programs would run before the user approves anything,
+ * and a checkpoint needs neither.
+ */
+const SAFE_GIT_CONFIG = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"] as const;
 /** Timeout of the synchronous checkpoint call now running. */
 let activeCheckpointTimeoutMs = GIT_TIMEOUT_MS;
 
@@ -178,7 +183,7 @@ function gitBytes(repo: Repo, args: readonly string[], options: GitOptions = {})
       detached,
       windowsHide: true,
     };
-    const result = spawnSync("git", args, spawnOptions);
+    const result = spawnSync("git", [...SAFE_GIT_CONFIG, ...args], spawnOptions);
     const failure = result.error as { code?: unknown; message?: unknown } | undefined;
     const timedOut = failure?.code === "ETIMEDOUT" || result.signal != null;
     if (timedOut && detached && result.pid) {
@@ -219,7 +224,7 @@ function gitBytesGroupKilled(repo: Repo, args: readonly string[], options: GitOp
       'setsid git "$@" & g=$!; ' +
       'setsid sh -c \'sleep "$1"; kill -KILL -"$2" 2>/dev/null\' sh "$OMC_GIT_TIMEOUT" "$g" >/dev/null 2>&1 & w=$!; ' +
       'wait "$g"; r=$?; kill -KILL -"$w" 2>/dev/null || kill -KILL "$w" 2>/dev/null; exit $r';
-    const result = spawnSync("sh", ["-c", script, "sh", ...args], {
+    const result = spawnSync("sh", ["-c", script, "sh", ...SAFE_GIT_CONFIG, ...args], {
       cwd: repo.cwd,
       env: { ...pathspecFreeEnv(options.env ?? repo.env), OMC_GIT_TIMEOUT: String(Math.max(timeoutMs / 1000, 0.1)) },
       input: options.input,
@@ -382,7 +387,11 @@ function shadowRepo(cwd: string, deadline?: number): Repo {
 /** The git context of a directory: its repository, or the shadow repository when the caller allows one. */
 function resolveRepo(cwd: string, shadowFallback: boolean, deadline?: number): Repo {
   try {
-    return { ...plainRepo(repoToplevel(cwd)), deadline };
+    const root = repoToplevel(cwd);
+    if (unsafeCheckpointRoot(root)) {
+      throw new CheckpointError(`refusing to checkpoint ${root}: it is the home directory, the filesystem root, or holds the home directory`);
+    }
+    return { ...plainRepo(root), deadline };
   } catch (error) {
     // Only a directory outside git gets the shadow repository; any other git failure stays an error.
     const outsideGit = error instanceof CheckpointError && /not (a|inside a) git repository/.test(error.message);
@@ -412,7 +421,9 @@ function indexRecords(output: Buffer): Map<string, IndexRecord> {
   for (const line of nulRecords(output)) {
     const tab = line.indexOf(0x09);
     if (tab < 0) continue;
-    const [mode, sha] = line.subarray(0, tab).toString("latin1").split(" ");
+    const [mode, sha, stage] = line.subarray(0, tab).toString("latin1").split(" ");
+    // Unmerged entries (stages 1 to 3) are not carried over: a conflicted path is staged from its worktree file.
+    if (stage !== "0") continue;
     const path = line.subarray(tab + 1);
     records.set(path.toString("latin1"), { path, sha, line, key: `${mode} ${sha}` });
   }
@@ -443,14 +454,15 @@ function syncSnapshotIndex(repo: Repo, indexEnv: NodeJS.ProcessEnv, scope: reado
 }
 
 /**
- * Build a tree object from the live worktree with the snapshot index of the repository, so the user's real index and HEAD are never
- * touched. The snapshot index persists between snapshots (see syncSnapshotIndex).
+ * Build a tree object from the live worktree on the snapshot index given. The user's real index and HEAD are never touched.
  */
-function snapshotTree(
+function snapshotTreeOn(
   repo: Repo,
-  exclude: readonly string[] = [],
-  nested: NestedRepositoryMode = "skip",
-  includeOmcState = false,
+  indexEnv: NodeJS.ProcessEnv,
+  exclude: readonly string[],
+  nested: NestedRepositoryMode,
+  includeOmcState: boolean,
+  excludeSecrets: boolean,
 ): string {
   if (nested === "record") {
     const unborn = unbornNestedRepository(repo, exclude, includeOmcState);
@@ -458,7 +470,6 @@ function snapshotTree(
   }
   // The OMC state directory is left out of the sync and of the staging unless the caller keeps it; both share this scope.
   const scope = includeOmcState ? ["."] : [".", OMC_STATE_EXCLUDE];
-  const indexEnv = { ...repo.env, GIT_INDEX_FILE: snapshotIndexFile(repo) };
   syncSnapshotIndex(repo, indexEnv, scope);
   // A sparse checkout's cone refuses a path outside it, and the sandbox's own files sit outside the cone whenever `.omc/` is not part
   // of it. Staging with `--sparse` allows them, and the exclusions are applied while staging so an excluded path is never visited at
@@ -470,9 +481,11 @@ function snapshotTree(
   // with the caller's excludes unless the caller records it: `git add` would record each as a gitlink, and a nested repository without a
   // commit fails the whole snapshot. Only the sandbox records one, so it can refuse what a fork cannot restore.
   // Untracked files that look like secrets (the pointer expansion's list of secret paths) stay out of every snapshot.
-  const secrets = nulRecords(gitBytes(repo, ["ls-files", "--others", "--exclude-standard", "-z", "--", ...scope]))
-    .map((record) => record.toString("utf8"))
-    .filter((path) => pointerSecretPath(path));
+  const secrets = excludeSecrets
+    ? nulRecords(gitBytes(repo, ["ls-files", "--others", "--exclude-standard", "-z", "--", ...scope]))
+        .map((record) => record.toString("utf8"))
+        .filter((path) => snapshotSecretPath(path))
+    : [];
   const excluded = [...exclude, ...secrets, ...(nested === "skip" ? nestedRepositories(repo) : [])];
   const exclusions = excluded.filter((path) => !isIgnored(repo, path)).map((path) => `:(exclude,literal)${path}`);
   gitBytesGroupKilled(repo, ["add", "-A", ...(sparse ? ["--sparse"] : []), "--", ...scope, ...exclusions], { env: indexEnv });
@@ -486,6 +499,75 @@ function snapshotTree(
     }
   }
   return git(repo, ["write-tree"], { env: indexEnv });
+}
+
+/**
+ * Build a tree object from the live worktree on a private copy of the repository's snapshot index (see withPrivateIndex). The
+ * user's real index and HEAD are never touched. `excludeSecrets` leaves untracked secret-looking files out of the tree.
+ */
+function snapshotTree(
+  repo: Repo,
+  exclude: readonly string[] = [],
+  nested: NestedRepositoryMode = "skip",
+  includeOmcState = false,
+  excludeSecrets = false,
+): string {
+  return withPrivateIndex(repo, (indexEnv) => snapshotTreeOn(repo, indexEnv, exclude, nested, includeOmcState, excludeSecrets));
+}
+
+/**
+ * Runs one snapshot on a private copy of the persisted snapshot index. The copy replaces the persisted index only when the snapshot
+ * succeeds. A snapshot that fails or is killed removes its copy and the copy's lock, so no lock outlives it and two sessions never
+ * write one index file. A persisted index with unmerged entries (a merge or rebase in progress) is not reused: the snapshot starts
+ * from the real index.
+ */
+function withPrivateIndex<T>(repo: Repo, run: (indexEnv: NodeJS.ProcessEnv) => T): T {
+  const persisted = snapshotIndexFile(repo);
+  const copy = `${persisted}.${process.pid}.${Date.now().toString(36)}.${Math.random().toString(36).slice(2)}.tmp`;
+  const indexEnv = { ...repo.env, GIT_INDEX_FILE: copy };
+  try {
+    if (existsSync(persisted)) {
+      copyFileSync(persisted, copy);
+      if (!stageZeroOnly(repo, indexEnv)) rmSync(copy, { force: true });
+    }
+    const result = run(indexEnv);
+    renameSync(copy, persisted);
+    return result;
+  } finally {
+    rmSync(copy, { force: true });
+    rmSync(`${copy}.lock`, { force: true });
+  }
+}
+
+/** Whether every entry of the index at indexEnv is at stage 0. An index git cannot read is not usable either. */
+function stageZeroOnly(repo: Repo, indexEnv: NodeJS.ProcessEnv): boolean {
+  try {
+    return nulRecords(gitBytes(repo, ["ls-files", "--stage", "-z"], { env: indexEnv })).every((record) => {
+      const tab = record.indexOf(0x09);
+      return tab >= 0 && record.subarray(0, tab).toString("latin1").endsWith(" 0");
+    });
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Untracked files that hold secrets and stay out of automatic snapshots and the pre-rollback point: the pointer expansion's list
+ * (scripts/lib/jev-pointer-secret-path.mjs) plus key, credential, htpasswd and Terraform files. Manual checkpoints keep them.
+ */
+const SNAPSHOT_SECRET_NAME = /^(?:.*\.key|credentials.*|secrets\..*|\.htpasswd|.*\.tfstate(?:\.backup)?|.*\.tfvars)$/i;
+
+function snapshotSecretPath(path: string): boolean {
+  const name = path.slice(path.lastIndexOf("/") + 1);
+  return pointerSecretPath(path) || SNAPSHOT_SECRET_NAME.test(name);
+}
+
+/** A repository root no snapshot takes: the filesystem root, the home directory, or a directory that holds the home directory. */
+function unsafeCheckpointRoot(root: string): boolean {
+  const top = resolve(root);
+  const home = resolve(homedir());
+  if (dirname(top) === top) return true;
+  return home === top || home.startsWith(top.endsWith(sep) ? top : `${top}${sep}`);
 }
 
 /**
@@ -706,11 +788,12 @@ function snapshotCommit(
     tree?: string;
     nested?: NestedRepositoryMode;
     includeOmcState?: boolean;
+    excludeSecrets?: boolean;
   } = {},
 ): string {
-  const { exclude, refPrefix = REF_PREFIX, nested, includeOmcState } = options;
+  const { exclude, refPrefix = REF_PREFIX, nested, includeOmcState, excludeSecrets } = options;
   const subject = label.replace(/\s+/g, " ").trim();
-  const tree = options.tree ?? snapshotTree(repo, exclude, nested, includeOmcState);
+  const tree = options.tree ?? snapshotTree(repo, exclude, nested, includeOmcState, excludeSecrets === true);
 
   // Parent onto HEAD when the repository has commits; orphan trees are
   // valid snapshots for freshly-initialized repositories and shadow repositories.
@@ -783,7 +866,8 @@ export function recordTurnPoint(
   const { exclude } = checkpointRequest(label, undefined, undefined);
   const deadline = options.timeoutMs === undefined ? undefined : Date.now() + options.timeoutMs;
   const repo = resolveRepo(cwd, options.shadowFallback === true, deadline);
-  const tree = snapshotTree(repo, exclude);
+  // The automatic point leaves untracked secrets out (see snapshotSecretPath).
+  const tree = snapshotTree(repo, exclude, "skip", false, true);
   const sessionPoints = listRefs(repo).filter((entry) => AUTO_TURN_LABEL.exec(entry.label)?.[2] === session);
   const newest = sessionPoints[sessionPoints.length - 1];
   const point = newest && git(repo, ["rev-parse", `${newest.sha}^{tree}`]) === tree
@@ -870,6 +954,17 @@ function isDirty(repo: Repo): boolean {
  */
 export function isWorktreeDirty(cwd: string, options: { shadowFallback?: boolean } = {}): boolean {
   return isDirty(resolveRepo(cwd, options.shadowFallback === true));
+}
+
+/**
+ * The local clean and process filters of the repository (`filter.<name>.clean` or `.process`). A snapshot runs them through
+ * `git add`, so the automatic checkpoints of a repository that configures one are not taken.
+ */
+export function snapshotFilters(cwd: string, options: { shadowFallback?: boolean } = {}): string[] {
+  const repo = resolveRepo(cwd, options.shadowFallback === true);
+  return nulRecords(
+    gitBytes(repo, ["config", "--local", "--name-only", "-z", "--get-regexp", "^filter\\..+\\.(clean|process)$"], { noMatchStatus: 1 }),
+  ).map((record) => record.toString("utf8"));
 }
 
 /** Resolve a checkpoint id (a sha prefix) to the full commit sha of a checkpoint. */
@@ -1117,6 +1212,55 @@ function applyPathRestore(repo: Repo, full: string, plan: PathPlan): void {
   }
 }
 
+/**
+ * The files a whole-tree rollback removes: those the pre-rollback snapshot holds and the checkpoint lacks. Files the snapshot does not
+ * hold (untracked secrets, ignored files, nested repositories) are never removed. Every refusal is raised here, before any change.
+ */
+function wholeTreeRemovals(repo: Repo, full: string, preTree: string): string[] {
+  const undecodable = new Set<string>();
+  const inCheckpoint = new Set(
+    nulRecords(gitBytes(repo, ["ls-tree", "-r", "-z", "--name-only", full])).map((raw) => decodePath(raw, undecodable)),
+  );
+  const removals = nulRecords(gitBytes(repo, ["ls-tree", "-r", "-z", "--name-only", preTree]))
+    .map((raw) => decodePath(raw, undecodable))
+    .filter((file) => !inCheckpoint.has(file) && !file.split("/").includes(".omc"));
+  if (removals.some((file) => undecodable.has(file))) {
+    throw new CheckpointError("a file the rollback would remove has a name that is not valid UTF-8; nothing was changed");
+  }
+  for (const file of removals) {
+    if (ancestorReplaced(repo.cwd, Buffer.from(file, "utf8"))) {
+      throw new CheckpointError(`"${file}" lies below a link or a file in the worktree; nothing was changed`);
+    }
+    if (lstatSync(join(repo.cwd, file), { throwIfNoEntry: false })?.isDirectory()) {
+      throw new CheckpointError(`"${file}" is a directory in the worktree where the snapshot holds a file; nothing was changed`);
+    }
+  }
+  return removals;
+}
+
+/** Removes the files of wholeTreeRemovals from the index and the worktree, then the directories that became empty. */
+function applyWholeTreeRemovals(repo: Repo, removals: readonly string[]): void {
+  if (removals.length === 0) return;
+  gitBytes(repo, ["update-index", "--force-remove", "-z", "--stdin"], {
+    input: Buffer.from(removals.map((file) => `${file}\0`).join("")),
+    detached: false,
+  });
+  const parents = new Set<string>();
+  for (const file of removals) {
+    // unlink never follows a link: a symlink is removed itself and its target stays.
+    if (lstatSync(join(repo.cwd, file), { throwIfNoEntry: false })) unlinkSync(join(repo.cwd, file));
+    for (let dir = dirname(file); dir !== "."; dir = dirname(dir)) parents.add(dir);
+  }
+  // Deepest first, so a directory is empty by the time its turn comes; one that still holds something is kept.
+  for (const dir of [...parents].sort((a, b) => b.length - a.length)) {
+    try {
+      rmdirSync(join(repo.cwd, dir));
+    } catch {
+      // Not empty.
+    }
+  }
+}
+
 export interface RollbackOptions {
   /** Restore only these paths from the checkpoint; the rest of the worktree stays as it is. */
   readonly paths?: readonly string[];
@@ -1127,7 +1271,7 @@ export interface RollbackOptions {
  * Restore the worktree and index from a checkpoint.
  *
  * A `pre-rollback <id>` checkpoint of the current state is written first, so the rollback itself can be undone.
- * A full rollback removes files created after the snapshot (git clean -fd keeps ignored paths such as node_modules)
+ * A full rollback removes the files the pre-rollback point holds and the checkpoint lacks, and nothing else (ignored files, nested repositories and untracked secrets stay)
  * and refuses when the worktree is dirty unless force is set. A full rollback also refuses, before anything is written, when a
  * checkpoint path lies in or over a nested repository, which the pre-rollback point does not hold. A path rollback restores
  * only the listed paths.
@@ -1152,7 +1296,7 @@ export function rollbackToCheckpoint(
   if (paths.length > 0) {
     // Every refusal of a path rollback is decided on the snapshot tree first: a refused rollback writes no point and changes nothing.
     const targets = pathTargets(repo, cwd, paths);
-    const preTree = snapshotTree(repo);
+    const preTree = snapshotTree(repo, [], "skip", false, true);
     const plan = planPathRestore(repo, full, preTree, targets);
     snapshotCommit(repo, `pre-rollback ${checkpointId}`, { tree: preTree });
     applyPathRestore(repo, full, plan);
@@ -1165,7 +1309,11 @@ export function rollbackToCheckpoint(
       `nested repository ${blocked.dir} is in the way of checkpoint path ${blocked.path}; a full rollback would overwrite it, and the pre-rollback point does not hold it. Nothing was changed.`,
     );
   }
-  snapshotCommit(repo, `pre-rollback ${checkpointId}`);
+  // Removals are worked out, and refusals raised, before the pre-rollback point is written or anything changes. The point leaves
+  // untracked secrets out, so only files it holds are ever removed.
+  const preTree = snapshotTree(repo, [], "skip", false, true);
+  const removals = wholeTreeRemovals(repo, full, preTree);
+  snapshotCommit(repo, `pre-rollback ${checkpointId}`, { tree: preTree });
   // The snapshot leaves .omc out, so a restore would delete a tracked .omc file as absent from the source. The exclude
   // keeps every .omc path, tracked or not, out of the restore.
   // Rollback runs git outside its own process group (see GitOptions.detached), so Ctrl+C reaches it. A timeout here stops
@@ -1173,7 +1321,7 @@ export function rollbackToCheckpoint(
   // from Ctrl+C again, so that cost is accepted.
   // `:/` is a pathspec: GIT_LITERAL_PATHSPECS would read it as a literal file name and the restore would match nothing.
   git(repo, ["restore", "--source", full, "--staged", "--worktree", "--", ":/", OMC_STATE_EXCLUDE], { detached: false });
-  git(repo, ["clean", "-fd", "-e", ".omc"], { detached: false });
+  applyWholeTreeRemovals(repo, removals);
 }
 
 /**
