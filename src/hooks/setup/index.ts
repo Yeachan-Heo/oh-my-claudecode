@@ -189,11 +189,7 @@ export async function processSetupMaintenance(input: SetupInput): Promise<HookOu
   let orphanedCleaned = 0;
 
   try {
-    // Prune old state files
-    prunedFiles = pruneOldStateFiles(input.cwd, DEFAULT_STATE_MAX_AGE_DAYS);
-
-    // Cleanup orphaned state
-    orphanedCleaned = cleanupOrphanedState(input.cwd);
+    // No pruning here: cleanupTransientState sweeps stale state at session end (session-end/stale-state.ts).
   } catch (err) {
     result.errors.push(err instanceof Error ? err.message : String(err));
   }

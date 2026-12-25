@@ -9,6 +9,7 @@ import type { NotificationPlatform } from '../../notifications/types.js';
 import { cleanupBridgeSessions } from '../../tools/python-repl/bridge-manager.js';
 import { resolveToWorktreeRoot, getOmcRoot, validateSessionId, isValidTranscriptPath, resolveSessionStatePaths, withProjectIdentifierScope } from '../../lib/worktree-paths.js';
 import { SESSION_END_MODE_STATE_FILES, SESSION_METRICS_MODE_FILES } from '../../lib/mode-names.js';
+import { sweepStaleSessionState } from './stale-state.js';
 // @ts-expect-error Hook runtime source is intentionally JavaScript-only.
 import { releaseOwnerClaims } from '../../../scripts/lib/file-edit-claims.mjs';
 import { presenceProfileForState, presenceProfilesConfigured, type PresenceReading } from '../../lib/presence.js';
@@ -328,7 +329,7 @@ export function cleanupTransientState(directory: string, endingSessionId?: strin
   }
 
   // Clean stale checkpoints (older than 24 hours)
-  const checkpointsDir = path.join(omcDir, 'checkpoints');
+  const checkpointsDir = path.join(omcDir, 'state', 'checkpoints');
   if (fs.existsSync(checkpointsDir)) {
     const now = Date.now();
     const oneDayAgo = now - 24 * 60 * 60 * 1000;
@@ -387,6 +388,12 @@ export function cleanupTransientState(directory: string, endingSessionId?: strin
   };
 
   removeTmpFiles(omcDir);
+
+  // State files of sessions that show no life sign (session-end/stale-state.ts). Pruning moved here from the setup hook.
+  filesRemoved += sweepStaleSessionState(
+    path.join(omcDir, 'state'),
+    new Set([...SESSION_END_MODE_STATE_FILES.map((entry) => entry.file), 'ultrawork-state.json']),
+  );
 
   // Remove transient state files that accumulate across sessions
   const stateDir = path.join(omcDir, 'state');
