@@ -3470,6 +3470,7 @@ program
   .description('Show the task lists of the agents of a session, or edit the main list: done|drop|start|rm <n|text>, append <text>, export [file], import [file], events tail|export|prune|serve (opt-in: OMC_TASK_LIST=1; the event journal: OMC_TASK_JOURNAL=1), ado status|projects|push|pull|sync (opt-in: OMC_TASK_ADO=1)')
   .option('-s, --session <id>', 'The session (default: CLAUDE_CODE_SESSION_ID, which the host sets in Bash)')
   .option('--agent <key>', 'Show the list of one agent only (main or an agent id); an edit refuses it')
+  .option('--force', 'With export: overwrite a TODO.md that is not in OMC list format')
   .option('--json', 'Print the lists as JSON')
   .option('--since <n>', 'events tail and export: the checkpoint to read after (default 0)')
   .option('--limit <n>', 'events tail: at most this many records per read (1 to 10000, default 1000)')
@@ -3490,6 +3491,7 @@ program
   .action(async (words: string[], options) => {
     const { tasksCommand } = await import('./commands/tasks.js');
     const result = await tasksCommand(words, {
+      force: options.force,
       session: options.session,
       agent: options.agent,
       json: options.json ?? false,
