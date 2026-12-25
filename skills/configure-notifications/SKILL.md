@@ -200,7 +200,7 @@ if echo "$EXISTING" | jq \
   echo "Config saved to $CONFIG_FILE"
 else
   rm -f "$TMP_FILE"
-  echo "Config NOT saved: jq is missing or $CONFIG_FILE is not valid JSON. The file was left unchanged."
+  echo "Config NOT saved: check that jq is installed, EVENTS_JSON holds valid JSON, the config (or the file it links to) holds valid JSON, and its directory is writable. The file was left unchanged."
 fi
 ```
 
@@ -468,7 +468,7 @@ if echo "$EXISTING" | jq \
   echo "Config saved to $CONFIG_FILE"
 else
   rm -f "$TMP_FILE"
-  echo "Config NOT saved: jq is missing or $CONFIG_FILE is not valid JSON. The file was left unchanged."
+  echo "Config NOT saved: check that jq is installed, EVENTS_JSON holds valid JSON, the config (or the file it links to) holds valid JSON, and its directory is writable. The file was left unchanged."
 fi
 ```
 
@@ -521,7 +521,7 @@ if echo "$EXISTING" | jq \
   echo "Config saved to $CONFIG_FILE"
 else
   rm -f "$TMP_FILE"
-  echo "Config NOT saved: jq is missing or $CONFIG_FILE is not valid JSON. The file was left unchanged."
+  echo "Config NOT saved: check that jq is installed, EVENTS_JSON holds valid JSON, the config (or the file it links to) holds valid JSON, and its directory is writable. The file was left unchanged."
 fi
 ```
 
@@ -776,7 +776,7 @@ if echo "$EXISTING" | jq \
   echo "Config saved to $CONFIG_FILE"
 else
   rm -f "$TMP_FILE"
-  echo "Config NOT saved: jq is missing or $CONFIG_FILE is not valid JSON. The file was left unchanged."
+  echo "Config NOT saved: check that jq is installed, EVENTS_JSON holds valid JSON, the config (or the file it links to) holds valid JSON, and its directory is writable. The file was left unchanged."
 fi
 ```
 

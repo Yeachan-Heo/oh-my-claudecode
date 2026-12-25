@@ -154,6 +154,8 @@ describe.skipIf(!hasBash || !hasJq)('configure-notifications config write blocks
       const result = runBlock(index, sandbox, { noJq: true });
 
       expect(result.stdout).toContain('Config NOT saved');
+      // The message names the other causes too, not only jq.
+      expect(result.stdout).toContain('EVENTS_JSON');
       expect(readFileSync(sandbox.configFile, 'utf-8')).toBe(original);
       expect(readdirSync(sandbox.configDir)).toEqual(['.omc-config.json']);
     },
