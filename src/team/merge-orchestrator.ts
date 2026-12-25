@@ -400,7 +400,7 @@ export async function startMergeOrchestrator(
   // auto-merge/auto-rebase fan-out on infrastructure unrelated to the task.
   // Applies across the merger worktree and every worker worktree because they
   // share the common git dir (#3224).
-  configureHarnessMergeAttributes(config.repoRoot);
+  const harnessLease = configureHarnessMergeAttributes(config.repoRoot);
 
   const persistedPath = persistedStatePath(config.repoRoot, config.teamName);
   const service = config.serviceGeneration === undefined || config.serviceAttemptId === undefined
@@ -643,6 +643,16 @@ export async function startMergeOrchestrator(
   }
 
   async function processWorker(entry: WorkerEntry, deadline?: number): Promise<PendingReason | undefined> {
+    // Each attempt holds its own lease, so a merge the drain timeout left running keeps the attributes until it ends.
+    const lease = configureHarnessMergeAttributes(config.repoRoot);
+    try {
+      return await processWorkerLocked(entry, deadline);
+    } finally {
+      removeHarnessMergeAttributes(config.repoRoot, lease);
+    }
+  }
+
+  async function processWorkerLocked(entry: WorkerEntry, deadline?: number): Promise<PendingReason | undefined> {
     return mutex(async () => {
       if (!canProcess(entry, deadline)) return 'drain-timeout';
       const draining = deadline !== undefined;
@@ -907,8 +917,8 @@ export async function startMergeOrchestrator(
         }
       }
 
-      // Harness merge attributes stay in place until the last merge has run.
-      removeHarnessMergeAttributes(config.repoRoot);
+      // Release the start lease. Merges still running hold their own leases, so the attributes stay until they end.
+      removeHarnessMergeAttributes(config.repoRoot, harnessLease);
 
       // Audit any unmerged drain residue.
       if (unmerged.length > 0 && ownsService()) {

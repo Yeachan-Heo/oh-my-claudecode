@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { execFileSync } from 'child_process';
-import { checkMergeConflicts, mergeWorkerBranch, mergeAllWorkerBranches, configureHarnessMergeAttributes, HARNESS_MERGE_PATHS } from '../merge-coordinator.js';
+import { checkMergeConflicts, mergeWorkerBranch, mergeAllWorkerBranches, configureHarnessMergeAttributes, removeHarnessMergeAttributes, HARNESS_MERGE_PATHS } from '../merge-coordinator.js';
 import { createWorkerWorktree, cleanupTeamWorktrees } from '../git-worktree.js';
 
 describe('merge-coordinator', () => {
@@ -286,6 +286,33 @@ describe('harness-file auto-merge (#3224)', () => {
     execFileSync('git', ['add', '-A'], { cwd, stdio: 'pipe' });
     execFileSync('git', ['commit', '-m', message], { cwd, stdio: 'pipe' });
   }
+
+  function attributesText(): string {
+    const commonDir = execFileSync('git', ['rev-parse', '--git-common-dir'], { cwd: repoDir, encoding: 'utf-8', stdio: 'pipe' }).trim();
+    return readFileSync(join(repoDir, commonDir, 'info', 'attributes'), 'utf-8');
+  }
+
+  it('removeHarnessMergeAttributes keeps the driver and attribute lines the user set before OMC', () => {
+    execFileSync('sh', ['-c', 'printf "AGENTS.md merge=ours\\n" >> "$(git rev-parse --git-common-dir)/info/attributes"'], { cwd: repoDir, stdio: 'pipe' });
+    execFileSync('git', ['config', 'merge.ours.driver', 'custom-driver'], { cwd: repoDir, stdio: 'pipe' });
+
+    removeHarnessMergeAttributes(repoDir, configureHarnessMergeAttributes(repoDir));
+
+    expect(execFileSync('git', ['config', '--get', 'merge.ours.driver'], { cwd: repoDir, encoding: 'utf-8', stdio: 'pipe' }).trim()).toBe('custom-driver');
+    expect(attributesText()).toContain('AGENTS.md merge=ours');
+    expect(attributesText()).not.toContain('.claude/** merge=ours');
+  });
+
+  it('keeps the attributes while a second team still holds them', () => {
+    const first = configureHarnessMergeAttributes(repoDir);
+    const second = configureHarnessMergeAttributes(repoDir);
+    removeHarnessMergeAttributes(repoDir, first);
+    expect(attributesText()).toContain('.claude/** merge=ours');
+
+    removeHarnessMergeAttributes(repoDir, second);
+    expect(attributesText()).not.toContain('.claude/** merge=ours');
+    expect(() => execFileSync('git', ['config', '--get', 'merge.ours.driver'], { cwd: repoDir, stdio: 'pipe' })).toThrow();
+  });
 
   it('configureHarnessMergeAttributes registers the driver and is idempotent', () => {
     configureHarnessMergeAttributes(repoDir);
