@@ -215,10 +215,9 @@ function walkInto(root, rel, out, ctx) {
       out.push({ path: rel, type: 'other', reason: 'unreadable' });
       return;
     }
-    // A nested repository is recorded: git ignores its files by its own rules, and its .git is repository metadata, not work-tree content.
+    // A nested repository is recorded: git ignores its files by its own rules, and its .git holds commits that exist nowhere else.
     if (rel !== '' && existsSync(join(abs, '.git'))) ctx.nested.push(rel);
     for (const child of children) {
-      if (child === '.git') continue;
       const childRel = rel === '' ? child : `${rel}/${child}`;
       if (ctx.skip.has(childRel)) continue;
       // A nested repository has its own ignore rules: its node_modules is skipped when it ignores it, as the outer repository's are.
@@ -248,8 +247,14 @@ function inventory(root, rels, ctx) {
   const walked = [];
   for (const rel of rels) walkInto(root, rel.replace(/\/$/, ''), walked, ctx);
   for (const entry of walked) entry.ignored = ctx.ignored(entry.path);
-  // Files git does not ignore come first, so the byte limit and the time budget leave the ignored files out before the others.
-  const entries = [...walked.filter((entry) => !entry.ignored), ...walked.filter((entry) => entry.ignored)];
+  // Budget order: work-tree files git does not ignore, then the .git of nested repositories, then ignored files. When the byte limit
+  // or the time budget runs out, the ignored files are left out first, then the history of nested repositories.
+  const isNestedGit = (path) => ctx.nested.some((repo) => path === `${repo}/.git` || path.startsWith(`${repo}/.git/`));
+  const entries = [
+    ...walked.filter((entry) => !entry.ignored && !isNestedGit(entry.path)),
+    ...walked.filter((entry) => !entry.ignored && isNestedGit(entry.path)),
+    ...walked.filter((entry) => entry.ignored),
+  ];
   for (const entry of entries) {
     if (entry.type === 'symlink') {
       entry.sha256 = sha256(entry.target);

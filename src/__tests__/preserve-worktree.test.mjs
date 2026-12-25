@@ -323,10 +323,42 @@ describe('preserveDirtyWorktree', () => {
 
     expect(readFileSync(join(result.path, 'untracked', 'sub', 'z.txt'), 'utf8')).toBe('z'.repeat(30));
     expect(existsSync(join(result.path, 'untracked', 'sub', 'a.bin'))).toBe(false);
-    expect(existsSync(join(result.path, 'untracked', 'sub', '.git'))).toBe(false);
     expect(result.incompleteReasons).toContain('max-bytes');
     const manifest = JSON.parse(readFileSync(join(result.path, 'manifest.json'), 'utf8'));
     expect(manifest.untracked).toContainEqual(expect.objectContaining({ path: 'sub/a.bin', copied: false, ignored: true }));
+  });
+
+  it('keeps the history of a nested repository that exists nowhere else, readable from the copy', () => {
+    const repo = makeRepo();
+    const sub = join(repo, 'sub');
+    mkdirSync(sub);
+    git(sub, ['init', '-q']);
+    writeFileSync(join(sub, 'only.txt'), 'only here\n');
+    git(sub, ['add', 'only.txt']);
+    git(sub, ['-c', 'user.name=p', '-c', 'user.email=p@p', 'commit', '-q', '-m', 'only-in-nested-repo']);
+    writeFileSync(join(repo, 'new.txt'), 'untracked\n');
+
+    const result = preserveDirtyWorktree(repo, { commonDirOf: repo });
+
+    expect(result.snapshotComplete).toBe(true);
+    expect(git(join(result.path, 'untracked', 'sub'), ['log', '--format=%s'])).toContain('only-in-nested-repo');
+  });
+
+  it('copies the work-tree file first and marks the snapshot incomplete when the nested history does not fit', () => {
+    const repo = makeRepo();
+    const sub = join(repo, 'sub');
+    mkdirSync(sub);
+    git(sub, ['init', '-q']);
+    writeFileSync(join(sub, 'only.txt'), 'only here\n');
+    git(sub, ['add', 'only.txt']);
+    git(sub, ['-c', 'user.name=p', '-c', 'user.email=p@p', 'commit', '-q', '-m', 'only-in-nested-repo']);
+    writeFileSync(join(repo, 'z.txt'), 'z'.repeat(30));
+
+    const result = preserveDirtyWorktree(repo, { commonDirOf: repo, maxBytes: preserveMaxBytesFromEnv('200') });
+
+    expect(readFileSync(join(result.path, 'untracked', 'z.txt'), 'utf8')).toBe('z'.repeat(30));
+    expect(result.snapshotComplete).toBe(false);
+    expect(result.incompleteReasons).toContain('max-bytes');
   });
 
   it('copies the untracked file of a directory that also holds an ignored file, with a small byte limit', () => {
