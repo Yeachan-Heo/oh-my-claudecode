@@ -104,19 +104,19 @@ Read these files at startup and at the beginning of each iteration:
 3. Create the `<self-improve-root>/` directory structure by copying from `templates/` in this skill directory into the resolved `config/` root.
 4. Read `<self-improve-root>/state/agent-settings.json`. Check `si_setting_goal`, `si_setting_benchmark`, `si_setting_harness`.
 4. **Trust confirmation** (mandatory, cannot be skipped):
-   a. Never read consent from the target repo (`<self-improve-root>` lives inside it). Ask in every session, including resume; changing `benchmark_command` asks again.
-   b. Display the target repo path and ask user to confirm:
-      `"Self-improve will run benchmark commands inside {repo_path}. This executes arbitrary code in that repository. Confirm? [yes/no]"`
+   a. Never read consent from the target repo (`<self-improve-root>` lives inside it). Ask in every session, including resume.
+   b. Display the target repo path and, if `benchmark_command` is set, that exact command; ask user to confirm:
+      `"Self-improve will run {benchmark_command} inside {repo_path}. This executes arbitrary code in that repository. Confirm? [yes/no]"`
    c. If user declines: abort setup and exit. Do NOT proceed.
-   d. Record consent in session state only: `state_write(mode='self-improve', trust_confirmed=true)`.
+   d. Record consent and the confirmed command in session state only: `state_write(mode='self-improve', state={trust_confirmed: true, confirmed_benchmark_command: "<benchmark_command>"})`.
 5. Persist `topic_slug` into `config/settings.json` when the resolved root is topic-scoped so future resumes stay on the same track.
 6. If goal not set → read `si-goal-clarifier.md` from this skill directory and run the 4-dimension Socratic interview directly in this context (Objective, Metric, Target, Scope). Write result to `<self-improve-root>/config/goal.md`.
 6. If benchmark not set → read `si-benchmark-builder.md` from this skill directory, spawn a custom Agent(model=opus) with its content as prompt. The agent surveys the repo, creates or wraps a benchmark, validates 3x, and records baseline.
    After benchmark is set, confirm the benchmark command with user:
       `"Benchmark command: {benchmark_command}. This will be run repeatedly during the loop. Confirm? [yes/no]"`
-   If user declines: abort setup and exit.
+   If user declines: abort setup and exit. If confirmed, record `confirmed_benchmark_command` as in 4d.
 7. If harness not set → confirm default harness rules (H001/H002/H003) with user or customize.
-8. **Gate**: All of `si_setting_goal`, `si_setting_benchmark`, `si_setting_harness`, `trust_confirmed` must be true.
+8. **Gate**: All of `si_setting_goal`, `si_setting_benchmark`, `si_setting_harness`, `trust_confirmed` must be true, and `confirmed_benchmark_command` must equal `benchmark_command` in settings.json (else ask again, step 4b).
 9. **Create improvement branch** (if it does not exist):
    ```
    git -C {repo_path} branch improve/{goal_slug} {target_branch}

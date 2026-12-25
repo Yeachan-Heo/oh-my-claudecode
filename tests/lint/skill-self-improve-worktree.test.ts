@@ -49,7 +49,8 @@ describe("self-improve worktree, merge and trust doc-lint", () => {
 
   it(`${SKILL_PATH}: never reads trust consent from the target repo`, () => {
     expect(SKILL).toContain("Never read consent from the target repo");
-    expect(SKILL).toContain("state_write(mode='self-improve', trust_confirmed=true)");
+    expect(SKILL).toContain("state_write(mode='self-improve', state={trust_confirmed: true, confirmed_benchmark_command:");
+    expect(SKILL).toContain("(else ask again, step 4b)");
     expect(SKILL).not.toContain("set `trust_confirmed: true` in agent-settings.json");
     expect(SKILL).not.toContain("skip to step 5 (resume path)");
   });
