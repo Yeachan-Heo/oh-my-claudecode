@@ -448,7 +448,7 @@ describe("notification outbox", () => {
     process.env.OMC_OFF_RECORD = "1";
     setOffRecord({ sessionId: "s-off", offRecord: true });
     enqueueDelivery("off-1", { ...queuedInput(receiver.url), sessionIds: ["s-off"] });
-    const fetchImpl = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response(null, { status: 200 }));
+    const fetchImpl = vi.fn(async (_input: string | URL | Request, _init?: RequestInit) => new Response(null, { status: 200 }));
 
     expect(await drainOutbox({ fetchImpl })).toMatchObject({ sent: 0, offRecord: 1 });
     expect(fetchImpl).not.toHaveBeenCalled();
@@ -460,7 +460,7 @@ describe("notification outbox", () => {
     setOffRecord({ sessionId: "s-off", offRecord: true });
     enqueueDelivery("off-3", { ...queuedInput(receiver.url), sessionIds: ["s-off"] });
     delete process.env.OMC_OFF_RECORD;
-    const fetchImpl = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response(null, { status: 200 }));
+    const fetchImpl = vi.fn(async (_input: string | URL | Request, _init?: RequestInit) => new Response(null, { status: 200 }));
 
     expect(await drainOutbox({ fetchImpl })).toMatchObject({ sent: 0, offRecord: 1 });
     expect(fetchImpl).not.toHaveBeenCalled();
@@ -513,7 +513,7 @@ describe("notification outbox", () => {
     process.env.CLAUDE_CODE_SESSION_ID = "s-off";
     setOffRecord({ sessionId: "s-off", offRecord: true });
     enqueueDelivery("flush-off", { ...queuedInput(receiver.url), sessionIds: ["s-off"] });
-    const fetchStub = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response(null, { status: 200 }));
+    const fetchStub = vi.fn(async (_input: string | URL | Request, _init?: RequestInit) => new Response(null, { status: 200 }));
     vi.stubGlobal("fetch", fetchStub);
     const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
 
