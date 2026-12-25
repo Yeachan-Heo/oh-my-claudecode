@@ -62,12 +62,17 @@ function setup(): Fixture {
   git(local, ['add', 'README.md']);
   git(local, ['commit', '-q', '-m', 'init']);
 
-  const wtRoot = join(home, '.psm', 'worktrees', 'omc');
-  mkdirSync(wtRoot, { recursive: true });
   for (const n of [1, 2]) {
-    const wt = join(wtRoot, `pr-${n}`);
-    git(local, ['worktree', 'add', '-q', wt, '-b', `feat-${n}`]);
-    next.worktrees.push(wt);
+    // The review worktrees come from psm_create_pr_worktree, as PSM makes them: its files are in info/exclude already.
+    git(local, ['branch', `psm-pr-${n}-review`, 'main']);
+    const script = [
+      'source "$1/config.sh"',
+      'source "$1/worktree.sh"',
+      'psm_init >/dev/null',
+      'psm_create_pr_worktree "$2" omc "$3" "feat-$3" >/dev/null',
+    ].join('\n');
+    execFileSync('bash', ['-c', script, 'bash', join(__dirname, '../lib'), local, String(n)], { env: fixture.env, stdio: 'pipe' });
+    next.worktrees.push(join(home, '.psm', 'worktrees', 'omc', `pr-${n}`));
   }
 
   writeFileSync(join(home, '.psm', 'projects.json'), JSON.stringify({
@@ -128,11 +133,7 @@ describe('psm cleanup of merged review sessions', () => {
 
   it('cleanup removes a review worktree that holds only PSM files, and keeps one with a change of the user', () => {
     const [clean, dirty] = fixture.worktrees;
-    // The library adds PSM's own files to info/exclude of the clone, so a worktree with only those files is clean.
-    execFileSync('bash', ['-c', 'source "$1"; psm_exclude_psm_files "$2"', 'bash', join(__dirname, '../lib/worktree.sh'), fixture.local], {
-      env: fixture.env,
-      stdio: 'pipe',
-    });
+    // psm_create_pr_worktree added PSM's own files to info/exclude of the clone, so a worktree with only those files is clean.
     mkdirSync(join(clean, '.psm'));
     writeFileSync(join(clean, '.psm', 'review.md'), 'context\n');
     writeFileSync(join(clean, '.psm-session.json'), '{}\n');
