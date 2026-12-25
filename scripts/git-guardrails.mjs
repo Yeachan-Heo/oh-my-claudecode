@@ -2641,6 +2641,12 @@ const heredocsByStart = (heredocs) => new Map(heredocs.map((h) => [h.redirStart,
 const PIPELINE_JOINS = new Set(['|', '|&']);
 // The operators that end a pipeline outside a group (pipelinesOf). A newline ends one too, unless a join stands before it.
 const LIST_ENDS = new Set([';', '&&', '||', '&', ';;', ';&', ';;&']);
+// The reserved words that do not name a command: a command after them is read as usual (if, then, fi, ! and the like). Of the compound commands, these open
+// one that closes with the word that closes it (if ... fi, for ... done, case ... esac). A word in this set leads into a command word.
+const CONTROL_WORDS = new Set(['if', 'then', 'elif', 'else', 'fi', 'for', 'while', 'until', 'do', 'done', 'case', 'esac', 'function', '!', 'time']);
+const COMPOUND_OPENERS = new Set(['if', 'for', 'while', 'until', 'case']);
+const COMPOUND_CLOSERS = new Set(['fi', 'done', 'esac']);
+const COMMAND_LEADERS = new Set(['if', 'then', 'elif', 'else', 'do', 'while', 'until', '!', 'time']);
 
 // The here-documents whose body a shell runs as its script: the redirection sits in a pipeline that holds a shell command (bash <<EOF,
 // cat <<EOF | sh). The body is then command text, which the splitter reads as lines. A body fed to any other command is data (cat > file <<EOF).
@@ -2678,6 +2684,7 @@ function hereStringTexts(source, pipeline) {
   return texts;
 }
 
+// Within a compound command (if, for, while, until, case) every echo or printf counts as one in a group: all of them reach the pipe that ends it.
 // The texts a pipe hands to the next command when an echo or printf writes them (echo 'git reset --hard' | sh). The last echo or printf that
 // ends before a pipe is the one that writes to it; a group ({ echo ...; } | sh) hands over its last command. A shell at the end of the pipe reads
 // the text as a script.
@@ -2686,12 +2693,13 @@ function pipedEchoTexts(source, pipeline) {
   let words = [];
   let depth = 0; // the groups ( ) and { } open at the token being read
   let candidate = null; // the texts of the last command that ended since the last pipe, when it is an echo or printf outside a group
+  let compound = 0; // the compound commands open at the token being read
   let grouped = []; // the texts of the echo and printf commands of the groups since the last pipe: a group hands all of them to the pipe
   const endCommand = () => {
     if (words.length === 0) return;
     const printed = printedTexts(words);
     words = [];
-    if (depth > 0) {
+    if (depth > 0 || compound > 0) {
       if (printed !== null) grouped.push(...printed);
       candidate = null;
     } else candidate = printed;
@@ -2708,9 +2716,12 @@ function pipedEchoTexts(source, pipeline) {
       else if (token.value === ')') depth = Math.max(0, depth - 1);
     } else if (token.type === 'word') {
       const text = decodedWordValue(token, source);
-      if (words.length === 0 && text === '{') depth += 1;
-      else if (words.length === 0 && text === '}') depth = Math.max(0, depth - 1);
-      else words.push(text);
+      if (words.length > 0) words.push(text);
+      else if (text === '{') depth += 1;
+      else if (text === '}') depth = Math.max(0, depth - 1);
+      else if (COMPOUND_OPENERS.has(text)) compound += 1;
+      else if (COMPOUND_CLOSERS.has(text)) compound = Math.max(0, compound - 1);
+      else if (!CONTROL_WORDS.has(text)) words.push(text);
     }
   }
   return texts;
@@ -2795,13 +2806,15 @@ function unescapeText(text) {
   return out;
 }
 
-// The pipelines of a token list, each a run of its tokens. A pipeline ends at a list operator (LIST_ENDS) or at a newline outside a group ( ) or { }.
+// The pipelines of a token list, each a run of its tokens. A pipeline ends at a list operator (LIST_ENDS) or at a newline outside a group ( ) or { } and outside a compound command (if, for, while, until, case).
 // Inside a group no operator ends it, so the group stays one member of the pipeline it stands in (a conservative reading). A newline or a comment
 // after | or |& does not end the pipeline, as bash reads it.
 function pipelinesOf(source, tokens) {
   const found = [];
   let current = [];
   let depth = 0; // the groups open here: ( and the word {, until ) and the word }
+  let compound = 0; // the compound commands open here: until their closing word (fi, done, esac)
+  let commandStart = true; // the next word is a command word: at the start, after an operator, or after a word that leads into a command
   let joined = false; // the last token that is neither a comment nor a newline after a join is | or |&
   for (const token of tokens) {
     current.push(token);
@@ -2809,9 +2822,10 @@ function pipelinesOf(source, tokens) {
     if (token.type === 'op' && token.value === '\n' && joined) continue;
     joined = token.type === 'op' && PIPELINE_JOINS.has(token.value);
     if (token.type === 'op') {
+      commandStart = true;
       if (token.value === '(') depth += 1;
       else if (token.value === ')') depth = Math.max(0, depth - 1);
-      else if (depth === 0 && (LIST_ENDS.has(token.value) || token.value === '\n')) {
+      else if (depth === 0 && compound === 0 && (LIST_ENDS.has(token.value) || token.value === '\n')) {
         found.push(current);
         current = [];
       }
@@ -2819,6 +2833,9 @@ function pipelinesOf(source, tokens) {
       const text = decodedWordValue(token, source);
       if (text === '{') depth += 1;
       else if (text === '}') depth = Math.max(0, depth - 1);
+      else if (commandStart && COMPOUND_OPENERS.has(text)) compound += 1;
+      else if (commandStart && COMPOUND_CLOSERS.has(text)) compound = Math.max(0, compound - 1);
+      commandStart = text === '{' || COMMAND_LEADERS.has(text);
     }
   }
   if (current.length > 0) found.push(current);
