@@ -53,9 +53,14 @@ describe("self-improve worktree, merge and trust doc-lint", () => {
     expect(SKILL).not.toContain("OMC_SESSION_ID");
   });
 
+  it(`${SKILL_PATH}: passes session_id to every state_write, state_read and state_list_active`, () => {
+    expect(SKILL).not.toMatch(/state_(?:write|read)\(mode='self-improve'(?!, session_id=)/);
+    expect(SKILL).toContain("state_list_active(session_id={session_id})");
+  });
+
   it(`${SKILL_PATH}: never reads trust consent from the target repo`, () => {
     expect(SKILL).toContain("Never read consent from the target repo");
-    expect(SKILL).toContain("state_write(mode='self-improve', state={trust_confirmed: true, confirmed_benchmark_command:");
+    expect(SKILL).toContain("state_write(mode='self-improve', session_id={session_id}, state={trust_confirmed: true, confirmed_benchmark_command:");
     expect(SKILL).toContain("(else ask again, step 4b)");
     expect(SKILL).toContain("`{improve_wt}` = `{repo_path}/worktrees/{session_id}_improve`");
     expect(SKILL).toContain("(saved in `iteration_state.json` first)");

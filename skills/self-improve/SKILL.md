@@ -105,7 +105,7 @@ Read these files at startup and at the beginning of each iteration:
    b. Display the target repo path and, if `benchmark_command` is set, that exact command; ask user to confirm:
       `"Self-improve will run {benchmark_command} inside {repo_path}. This executes arbitrary code in that repository. Confirm? [yes/no]"`
    c. If user declines: abort setup and exit. Do NOT proceed.
-   d. Record consent and the confirmed command in session state only: `state_write(mode='self-improve', state={trust_confirmed: true, confirmed_benchmark_command: "<benchmark_command>"})`.
+   d. Record consent and the confirmed command in session state only: `state_write(mode='self-improve', session_id={session_id}, state={trust_confirmed: true, confirmed_benchmark_command: "<benchmark_command>"})`.
 5. Persist `topic_slug` into `config/settings.json` when the resolved root is topic-scoped so future resumes stay on the same track.
 6. If goal not set → read `si-goal-clarifier.md` from this skill directory and run the 4-dimension Socratic interview directly in this context (Objective, Metric, Target, Scope). Write result to `<self-improve-root>/config/goal.md`.
 6. If benchmark not set → read `si-benchmark-builder.md` from this skill directory, spawn a custom Agent(model=opus) with its content as prompt. The agent surveys the repo, creates or wraps a benchmark, validates 3x, and records baseline.
@@ -119,8 +119,8 @@ Read these files at startup and at the beginning of each iteration:
    git -C {repo_path} branch improve/{goal_slug} {target_branch}
    ```
    Where `{goal_slug}` is derived from the goal objective (lowercase, underscored). If the branch already exists, skip creation. Persist `goal_slug`, `session_id` and `improve_wt` in agent-settings.json. Create `{improve_wt}` if it is not registered in `git worktree list` (idempotent; a resumed run reuses it): `git -C {repo_path} worktree add {improve_wt} improve/{goal_slug}`.
-10. **Mode exclusivity**: Call `state_list_active`. If autopilot or ralph is active, refuse to start.
-11. Write initial state: `state_write(mode='self-improve', active=true, iteration=0, started_at=<now>)`
+10. **Mode exclusivity**: Call `state_list_active(session_id={session_id})`. If autopilot or ralph is active, refuse to start.
+11. Write initial state: `state_write(mode='self-improve', session_id={session_id}, active=true, iteration=0, started_at=<now>)`
 
 ---
 
@@ -131,17 +131,11 @@ All git operations happen inside the target repo, NOT in the OMC project root.
 - **Improvement branch**: `improve/{goal_slug}` — accumulates winning changes only. Never checked out in `{repo_path}`. Merges and reverts run in its worktree `{improve_wt}` = `{repo_path}/worktrees/{session_id}_improve` (absolute; `<exp-wt>` likewise), created by Setup step 9.
 - **Experiment branches**: `experiment/{session_id}_round_{n}_executor_{id}` — short-lived, per executor.
 - **Archive tags**: `archive/{session_id}_round_{n}_executor_{id}` — losing branches tagged before deletion.
-- **Worktree setup** (SKILL.md creates before each executor):
-  ```
-  git -C {repo_path} worktree add worktrees/{session_id}_round_{n}_executor_{id} -b experiment/{session_id}_round_{n}_executor_{id} {base_sha}
-  ```
 - **Winner merges** via `oh-my-claudecode:git-master`:
   ```
   Merge experiment/{session_id}_round_{n}_executor_{winner_id} into improve/{goal_slug} with --no-ff in `{improve_wt}`
   Message: "Iteration {n}: {hypothesis} (score: {before} → {after})"
   ```
-- **Push after merge**: `git -C {repo_path} push origin improve/{goal_slug}` (backup, non-blocking)
-- **Losers archived**: Tag + delete via git-master.
 
 ---
 
@@ -149,7 +143,7 @@ All git operations happen inside the target repo, NOT in the OMC project root.
 
 **Gate**: All settings must be true. Once the gate passes, execute continuously without stopping.
 
-Update `state_write(mode='self-improve', active=true, status="running")`.
+Update `state_write(mode='self-improve', session_id={session_id}, active=true, status="running")`.
 
 ### Step 0 — Stale Worktree Cleanup (mandatory, runs every iteration)
 
@@ -162,11 +156,11 @@ Update `state_write(mode='self-improve', active=true, status="running")`.
 
 ### Step 1 — Refresh State
 
-`state_write(mode='self-improve', active=true, iteration=N)` to reset 30min TTL.
+`state_write(mode='self-improve', session_id={session_id}, active=true, iteration=N)` to reset 30min TTL.
 
 ### Step 2 — Check Stop Request
 
-Read state via `state_read(mode='self-improve')`.
+Read state via `state_read(mode='self-improve', session_id={session_id})`.
 
 If state is cleared (cancel was invoked) OR status is `user_stopped`:
   a. Set `status: "user_stopped"` in `<self-improve-root>/state/agent-settings.json`
