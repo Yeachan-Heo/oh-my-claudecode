@@ -43,7 +43,10 @@ describe("self-improve worktree, merge and trust doc-lint", () => {
     expect(SKILL).toContain("worktrees/{session_id}_round_*` that does NOT belong");
     expect(SKILL).toContain("(this session only)");
     expect(SKILL).toContain("(Resumability, step 5)");
-    expect(SKILL).toContain("state_list_active(session_id=<old>)");
+    expect(SKILL).toContain("state_read(mode='self-improve', session_id=<old>)");
+    expect(SKILL).toContain("older than 30 minutes");
+    expect(SKILL).toContain("ask the user whether the old session is dead");
+    expect(SKILL).not.toContain("Otherwise that session is dead");
   });
 
   it(`${SKILL_PATH}: takes the session id from the host, with a Bash fallback`, () => {
