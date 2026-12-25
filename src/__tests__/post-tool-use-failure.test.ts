@@ -5,6 +5,7 @@ import { delimiter, isAbsolute, join, resolve } from 'node:path';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
 import { provisionStandaloneStateLockBridge } from '../installer/index.js';
 import { copyHookLibDir } from './helpers/hook-lib.js';
+// @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
 import { errorSeriesKey } from '../../scripts/lib/jev-failure-signature.mjs';
 
 const NODE = process.execPath;

@@ -266,6 +266,20 @@ function seriesEndStateText(toolName, n) {
   return `[OMC FAILURE SERIES: FINAL] Tool "${toolName}" has failed ${n} times with the same signature: two different methods failed. Stop retrying the same approach: try a different command or check dependencies; if the remaining work cannot be performed, end the turn with a line \`BLOCKED: <reason, at least 20 characters>\`; further repeats of the same action change nothing.`;
 }
 
+// Cuts every string longer than `limit` in the latest call and in each series entry; the hash keys stay whole.
+function cutStrings(state, limit) {
+  const cut = (entry) => {
+    const out = { ...entry };
+    for (const k of Object.keys(out)) {
+      if (typeof out[k] === 'string' && !k.endsWith('_key') && out[k].length > limit) out[k] = out[k].slice(0, limit);
+    }
+    return out;
+  };
+  const out = cut(state);
+  if (Array.isArray(state.series)) out.series = state.series.map(cut);
+  return out;
+}
+
 // Write the failure-series state (version 2) under a hard byte limit: when the JSON exceeds it,
 // string fields are progressively cut until it fits. Fail-open like the base write.
 function writeFailureSeriesState(stateDir, toolName, retryCount, statePath, additional = {}) {
@@ -283,13 +297,16 @@ function writeFailureSeriesState(stateDir, toolName, retryCount, statePath, addi
   try {
     let text = JSON.stringify(errorState, null, 2);
     if (Buffer.byteLength(text) > STATE_LIMIT_BYTES) {
-      let trimmed = { ...errorState };
+      let trimmed = errorState;
       for (const limit of [1200, 800, 400, 200, 100, 50, 20, 8]) {
-        for (const k of Object.keys(trimmed)) {
-          if (typeof trimmed[k] === 'string' && trimmed[k].length > limit) trimmed[k] = trimmed[k].slice(0, limit);
-        }
+        trimmed = cutStrings(trimmed, limit);
         text = JSON.stringify(trimmed, null, 2);
         if (Buffer.byteLength(text) <= STATE_LIMIT_BYTES) break;
+      }
+      // Last resort: the other series go, the latest call stays.
+      if (Buffer.byteLength(text) > STATE_LIMIT_BYTES) {
+        trimmed = { ...trimmed, series: [] };
+        text = JSON.stringify(trimmed, null, 2);
       }
       errorState = trimmed;
     }
@@ -297,8 +314,9 @@ function writeFailureSeriesState(stateDir, toolName, retryCount, statePath, addi
   } catch {}
 }
 
-// The state keeps the recent series in `series` (newest first, at most SERIES_KEEP, under SERIES_LIST_LIMIT_BYTES),
-// so alternating failures of two commands each reach the threshold. The top-level fields hold the latest call.
+// The state keeps the recent series: the latest call at the top level, the other series in `series` (newest first).
+// At most SERIES_KEEP series in all, under SERIES_LIST_LIMIT_BYTES for the `series` list,
+// so alternating failures of two commands each reach the threshold.
 const SERIES_KEEP = 5;
 const SERIES_LIST_LIMIT_BYTES = 4096;
 
@@ -308,13 +326,14 @@ function seriesOf(state, seriesKey) {
   return entries.find((e) => e && e.error_key === seriesKey) ?? null;
 }
 
-// The series list written with this call: the call's own series first, then the other kept series by recency.
+// The `series` list written with this call: the other kept series by recency. The call's own series is the
+// top level, so it is left out here; a stored entry with the same key is replaced by it.
 function recentSeries(state, own) {
   const seen = new Set([own.error_key]);
   const others = [state, ...(Array.isArray(state?.series) ? state.series : [])]
     .filter((e) => e && typeof e === 'object' && typeof e.error_key === 'string')
     .sort((a, b) => (Date.parse(b.timestamp) || 0) - (Date.parse(a.timestamp) || 0));
-  const list = [own];
+  const list = [];
   for (const e of others) {
     if (seen.has(e.error_key)) continue;
     seen.add(e.error_key);
@@ -322,8 +341,8 @@ function recentSeries(state, own) {
     delete entry.series;
     list.push(entry);
   }
-  let kept = list.slice(0, SERIES_KEEP);
-  while (kept.length > 1 && Buffer.byteLength(JSON.stringify(kept)) > SERIES_LIST_LIMIT_BYTES) kept = kept.slice(0, -1);
+  let kept = list.slice(0, SERIES_KEEP - 1);
+  while (kept.length > 0 && Buffer.byteLength(JSON.stringify(kept)) > SERIES_LIST_LIMIT_BYTES) kept = kept.slice(0, -1);
   return kept;
 }
 

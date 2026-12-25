@@ -351,7 +351,7 @@ describe('post-tool-use-failure.mjs failure series (on by default)', () => {
   it('keeps the series state under the 4 KiB limit (pathologically long tool name)', () => {
     const cwd = makeTempDir();
     const sid = 'state-limit';
-    runHook(failingInput(cwd, sid, { tool_name: 'B'.repeat(4000) }), { OMC_JEV_FAILURE_SERIES: '1' });
+    runHook(failingInput(cwd, sid, { tool_name: 'B'.repeat(5000) }), { OMC_JEV_FAILURE_SERIES: '1' });
     const statePath = sessionStatePath(cwd, sid);
     const size = statSync(statePath).size;
     expect(size).toBeLessThanOrEqual(4096);
@@ -373,6 +373,14 @@ describe('post-tool-use-failure.mjs failure series (on by default)', () => {
     expect(texts[1]).toContain('[OMC FAILURE SERIES]');
     expect(texts[2]).toContain('[OMC FAILURE SERIES: FINAL]');
   }, 40000);
+});
+
+describe('callKey (the key of a successful call)', () => {
+  it('keys the tool name too: two tools with one input get two keys', () => {
+    const input = { file_path: '/p/a.txt' };
+    expect(callKey('Read', input)).not.toBe(callKey('Grep', input));
+    expect(callKey('Read', input)).toBe(callKey('Read', { file_path: '/p/a.txt' }));
+  });
 });
 
 describe('clearFailureSeriesOnSuccess (a successful call ends its series)', () => {
