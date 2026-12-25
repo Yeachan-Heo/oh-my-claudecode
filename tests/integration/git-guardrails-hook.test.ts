@@ -2530,6 +2530,18 @@ describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', ()
     expect((await runHook("printf '%s\\n' 'git reset --hard' | wc -l", env, repo)).code).toBe(0);
   });
 
+  it('refuses a here-string reset that shares its line with a push when the snapshot is required', async () => {
+    const repo = dirtyRepo();
+    const result = await runHook(
+      "git push origin main; bash <<< 'git reset --hard'",
+      { OMC_GIT_GUARDRAILS: '0', OMC_PRESERVE_DIRTY: 'require' },
+      repo,
+    );
+
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('git reset --hard');
+  });
+
   it('takes no snapshot before git push', async () => {
     const repo = dirtyRepo();
     const result = await runHook('git push origin main', preserve, repo);

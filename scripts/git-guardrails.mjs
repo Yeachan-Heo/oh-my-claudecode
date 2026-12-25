@@ -103,6 +103,8 @@ const MAX_SHELL_TEXTS = 150_000;
 // The cap on the words a pass copies while it scans a command's tail (a word after find or strace that names git or a shell copies the words after it).
 const MAX_SCAN_WORK = 10_000_000;
 let activeBudget = null;
+// The labels that the second detector must not report again: those the first one already found on the line (see destructiveCommandTargets).
+let excludedLabels = new Set();
 function freshBudget() {
   return { remaining: MAX_SHELL_TEXT, texts: MAX_SHELL_TEXTS, scan: MAX_SCAN_WORK };
 }
@@ -1646,13 +1648,25 @@ function destructiveCommandTargets(command, cwd) {
       }
       if (index < topLevel) location = moveLocation(location, commands[index], grouped);
     }
-    if (targets.length > 0) return targets;
-    if (oversized) return [{ label: OVERSIZED_LABEL, dir: location.dir, gitArgs: null, targetUncertain: true }];
+    if (targets.length === 0 && oversized) return [{ label: OVERSIZED_LABEL, dir: location.dir, gitArgs: null, targetUncertain: true }];
     activeBudget = freshBudget();
     // The second detector starts from the variables of the whole command, here-document lines included, as the first one reads them. A nested body
     // is read once for each set of variables it inherits, and each reading is charged to the text budget (see parsedDestructiveLabel).
-    const label = parsedDestructiveLabel(command, new Set(), assigned, true);
-    return label ? [{ label, dir: cwd, gitArgs: null, targetUncertain: true }] : [];
+    // Every label the second detector finds that the first one did not is one more target of the line: a here-string or a pipe into a shell
+    // can hold a destructive command beside one the first detector reads.
+    const previousExcluded = excludedLabels;
+    excludedLabels = new Set(targets.map((target) => target.label));
+    try {
+      for (;;) {
+        const label = parsedDestructiveLabel(command, new Set(), assigned, true);
+        if (label === null || excludedLabels.has(label)) break;
+        excludedLabels.add(label);
+        targets.push({ label, dir: cwd, gitArgs: null, targetUncertain: true });
+      }
+    } finally {
+      excludedLabels = previousExcluded;
+    }
+    return targets;
   } finally {
     activeBudget = previousBudget;
   }
@@ -2736,7 +2750,7 @@ function parsedDestructiveLabel(command, seen = new Set(), inherited = new Map()
     const own = ownAssigned(subcommand, assigned);
     for (const words of expandGitAliases(subcommand, own)) {
       const label = destructiveLabel(words, own, topLevel && words === subcommand);
-      if (label) return label;
+      if (label && !excludedLabels.has(label)) return label;
       const nestedCommand = shellCommand(words);
       if (nestedCommand !== null) {
         // The text of an alias is read through aliasTextLabel, which counts the depth of the chain.
