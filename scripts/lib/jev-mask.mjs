@@ -566,9 +566,9 @@ const HIGH_CONFIDENCE_RULES = [
   [/(?<![A-Za-z0-9])(AIza)[0-9A-Za-z_-]{35}/g],
   [/(?<![A-Za-z0-9])(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b/g, 4],
   [/\beyJ(?:[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|[A-Za-z0-9_-]*)/g, (m) => m[0].includes('.') ? 3 : Infinity],
-  // An environment assignment: the name is upper case and holds one of the credential words; the value is the rest of the line.
-  // The keyword is found by a lookahead first: a name without one is read once, and a run with many keywords is not read again from each.
-  [/^(?=[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL))([A-Z0-9_]*=)[^\r\n]*/gm],
+  // An environment assignment: the name is upper case and ends in a credential word (KEY, TOKEN, SECRET, PASSWORD, PASSWD, PASS, PWD, CREDENTIAL, CREDENTIALS); the value is the rest of the line. A name that only holds such a word (MAX_TOKENS, TOKEN_LIMIT, KEY_COUNT) is not one. The name starts at a word boundary, so `export NAME=` and an indented `NAME=` match.
+  // The name is read only from a word boundary, so a run of letters is read once.
+  [/(?<![A-Za-z0-9_])([A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|CREDENTIALS?)=)[^\r\n]*/g],
 ];
 
 /**
