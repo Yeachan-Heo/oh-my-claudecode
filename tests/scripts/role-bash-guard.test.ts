@@ -96,6 +96,28 @@ describe('role Bash guard: brace expansion, gh and /tmp redirections', () => {
     expect(vf('find . \\{-delete,-print\\}')).toBe(true);
   });
 
+  it('refuses a verify-profile command name that is an unquoted brace list, behind a wrapper, an assignment or in a shell text', () => {
+    for (const command of [
+      '{rm,x} plik',
+      '{rm,-rf,x}',
+      'sudo {rm,x} plik',
+      'env FOO=1 {rm,x} plik',
+      'FOO=1 {rm,x} plik',
+      'xargs {rm,x} plik',
+      '/bin/{rm,x} plik',
+      '{ls,-la} .',
+      'eval "{rm,x} plik"',
+      'eval "{rm,x}" plik',
+      'sh -c "{rm,x} plik"',
+    ]) {
+      expect(vf(command), command).toBe(false);
+    }
+    // A quoted or escaped name is read as written: no brace list.
+    for (const command of ['"{rm,x}" plik', "'{rm,x}' plik", '\\{rm,x\\} plik']) {
+      expect(vf(command), command).toBe(true);
+    }
+  });
+
   it('allows the gh pr and gh run reads, and refuses other gh subcommands', () => {
     expect(ro('gh pr view 12')).toBe(true);
     expect(ro('gh pr diff 12 --name-only')).toBe(true);
