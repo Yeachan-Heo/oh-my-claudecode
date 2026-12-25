@@ -2599,23 +2599,33 @@ function hereStringTexts(source, pipeline) {
 function pipedEchoTexts(source, pipeline) {
   const texts = [];
   let words = [];
-  let candidate = null; // the texts of the last command that ended since the last pipe, when it is an echo or printf
+  let depth = 0; // the groups ( ) and { } open at the token being read
+  let candidate = null; // the texts of the last command that ended since the last pipe, when it is an echo or printf outside a group
+  let grouped = []; // the texts of the echo and printf commands of the groups since the last pipe: a group hands all of them to the pipe
   const endCommand = () => {
     if (words.length === 0) return;
-    candidate = printedTexts(words);
+    const printed = printedTexts(words);
     words = [];
+    if (depth > 0) {
+      if (printed !== null) grouped.push(...printed);
+      candidate = null;
+    } else candidate = printed;
   };
   for (const token of pipeline) {
-    if (token.type === 'op' && (token.value === '|' || token.value === '|&')) {
+    if (token.type === 'op') {
       endCommand();
-      if (candidate !== null) texts.push(...candidate);
-      candidate = null;
-    } else if (token.type === 'op') {
-      endCommand();
+      if (token.value === '|' || token.value === '|&') {
+        if (candidate !== null) texts.push(...candidate);
+        texts.push(...grouped);
+        candidate = null;
+        grouped = [];
+      } else if (token.value === '(') depth += 1;
+      else if (token.value === ')') depth = Math.max(0, depth - 1);
     } else if (token.type === 'word') {
       const text = decodedWordValue(token, source);
-      if (words.length === 0 && (text === '{' || text === '}')) continue;
-      words.push(text);
+      if (words.length === 0 && text === '{') depth += 1;
+      else if (words.length === 0 && text === '}') depth = Math.max(0, depth - 1);
+      else words.push(text);
     }
   }
   return texts;
