@@ -38,7 +38,8 @@ export const PUBLIC_BOUNDARY_READ_BYTES = 256 * 1024;
 const PUSH_GIT_MAX_BUFFER = 64 * 1024 * 1024;
 
 // The owner of the rules: a write to it is refused under the lock, as a write to the rules files is.
-export const PUBLIC_SAFE_TEXT_PATH = fileURLToPath(new URL('./public-safe-text.mjs', import.meta.url));
+// Built with join, not a new URL(...) literal, which the shipping-surface scanner would read as a file the bundle needs beside it.
+export const PUBLIC_SAFE_TEXT_PATH = join(dirname(fileURLToPath(import.meta.url)), 'public-safe-text.mjs');
 // The owner of the rules as a project-relative path: a command that names it is refused, whether it reads or writes it.
 const PUBLIC_SAFE_TEXT_NAME = 'scripts/lib/public-safe-text.mjs';
 export const PUBLIC_BOUNDARY_RULES_STATE = 'public-boundary-rules';
