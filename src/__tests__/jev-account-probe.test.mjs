@@ -36,7 +36,7 @@ const opening = (f, ts, extra = {}) => writeJson(join(f.state, 'openings', `${ts
 const breaker = (f, state, scope = 'abcdef0123456789') => writeJson(join(f.state, scope, 'breaker.json'), state);
 const success = (t) => ({ ts: iso(t), point: 'model-routing', mode: 'active', jev: { type: 'noul', noul: 0.2 }, durationMs: 200 });
 const skipped = (t) => ({ ts: iso(t), point: 'model-routing', mode: 'breaker', reason: 'http-402', durationMs: 0 });
-const error402 = (t) => ({ ts: iso(t), point: 'slop-warning', mode: 'degraded', jev: null, error: { status: 402, kind: 'http-402', retry_s: 600 }, durationMs: 250 });
+const error402 = (t) => ({ ts: iso(t), point: 'simplifier-trigger', mode: 'degraded', jev: null, error: { status: 402, kind: 'http-402', retry_s: 600 }, durationMs: 250 });
 const probeRows = (f) => (existsSync(f.probeLog) ? readFileSync(f.probeLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
 
 function run(f, extra = [], env = {}) {
@@ -209,7 +209,7 @@ describe('account probe', () => {
     const f = fixture();
     opening(f, NOW - 60 * MIN);
     const rows = [success(NOW - 50 * MIN)];
-    for (let i = 0; i < 30_000; i += 1) rows.push({ ts: iso(NOW - 40 * MIN + i), point: 'slop-warning', mode: 'active', jev: { type: 'noul', noul: 0.1 }, pad: 'x'.repeat(180) });
+    for (let i = 0; i < 30_000; i += 1) rows.push({ ts: iso(NOW - 40 * MIN + i), point: 'simplifier-trigger', mode: 'active', jev: { type: 'noul', noul: 0.1 }, pad: 'x'.repeat(180) });
     appendRows(join(f.logs, 'shadow.jsonl'), rows);
     expect(run(f).code).toBe(0);
   });

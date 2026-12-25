@@ -89,7 +89,7 @@ describe('isGuardEnabled and minTimeoutSeconds', () => {
     expect(isGuardEnabled({ ...ON, TYPESAFE_API_KEY: '' })).toBe(false);
     expect(isGuardEnabled({ ...ON, OMC_JEV: 'off' })).toBe(false);
     expect(isGuardEnabled({ ...ON, OMC_JEV: 'model-routing' })).toBe(false); // shadow: no decision is applied
-    expect(isGuardEnabled({ ...ON, OMC_JEV: 'task-size:active' })).toBe(false);
+    expect(isGuardEnabled({ ...ON, OMC_JEV: 'content-rule-judge:active' })).toBe(false);
   });
 
   it('reads the minimum timeout, falling back to 60', () => {
@@ -372,7 +372,7 @@ function writeFixture() {
     row('d9', NOW - 3 * HOUR), // no agent found
     row(null, NOW - 3 * HOUR), // no tool_use_id: skipped
     row('s1', NOW - 3 * HOUR, { mode: 'shadow' }), // shadow mode: skipped
-    row('p1', NOW - 3 * HOUR, { point: 'slop-warning' }), // other point: skipped
+    row('p1', NOW - 3 * HOUR, { point: 'simplifier-trigger' }), // other point: skipped
     row('old', NOW - 30 * HOUR), // outside the window
     row('fresh', NOW - 30 * 1000), // too young to have an agent
     'not json "model-routing" "active"',
