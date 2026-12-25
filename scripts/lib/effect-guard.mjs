@@ -743,15 +743,20 @@ function pathHitsJournal(target, roots, effects) {
 
 /**
  * Whether a pathspec with a glob (`*`, `?`, `[`) may reach the journal. Git expands the glob in the directory that holds the pathspec's
- * stable prefix, so the pathspec is clear only when that directory is clear and no `..` segment leaves it.
+ * stable prefix, so the pathspec is clear only when that directory is clear and no `..` segment leaves it. A last segment with a literal
+ * extension that no journal file has (`*.ts`) names no journal file, whatever the glob before the dot, so it is clear.
  */
 function globMayReachJournal(text, dir, roots, effects) {
   if (text.split(/[\\/]/).includes('..')) return true;
+  const extension = /\.([a-z0-9]+)$/i.exec(text.split(/[\\/]/).pop())?.[1].toLowerCase();
+  if (extension !== undefined && !JOURNAL_EXTENSIONS.has(extension)) return false;
   const stable = text.slice(0, text.search(GLOB_CHARS));
   return pathHitsJournal(resolve(dir, stable.replace(/[^\\/]*$/, '')), roots, effects);
 }
 
 const GLOB_CHARS = /[*?[]/;
+/** The extensions of the journal's files: a record is `<sha256>.json` and its lock is that name with `.lock`. */
+const JOURNAL_EXTENSIONS = new Set(['json', 'lock']);
 
 /**
  * The pathspecs of a `git checkout`. The words after `--` are paths. Otherwise `-b`, `-B` and `--orphan` take a new branch name, and the

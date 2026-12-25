@@ -50,6 +50,11 @@ describe('effect guard, git restore and checkout that may reach the journal', ()
     ["git checkout '*.json'"],
     ["git checkout -- '*'"],
     ["git checkout HEAD '*.json'"],
+    ["git checkout -- '*.JSON'"],
+    ["git checkout -- '*.json*'"],
+    ["git checkout -- '*.j*'"],
+    ["git checkout -- '*.lock'"],
+    ["git checkout -- '.omc/*'"],
   ])('refuses %s', (command) => {
     const { root, omc } = setup();
     expect(evaluateEffectGuard('Bash', { command }, omc, root)?.reason, command).toContain('effect journal record');
@@ -66,6 +71,10 @@ describe('effect guard, git restore and checkout that may reach the journal', ()
     ["git restore 'src/*.ts'"],
     ["git checkout 'src/*.ts'"],
     ['git switch main'],
+    ["git checkout -- '*.ts'"],
+    ["git restore '*.md'"],
+    ["cd src && git checkout -- '*.ts'"],
+    ["git -C src restore '*.ts'"],
   ])('allows %s', (command) => {
     const { root, omc } = setup();
     expect(evaluateEffectGuard('Bash', { command }, omc, root), command).toBeUndefined();
