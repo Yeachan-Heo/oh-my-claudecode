@@ -1,4 +1,4 @@
-/* global process */
+/* global process, URL */
 // processTable of scripts/provider/provider-quota-guard.cjs: off Linux the process table is read with `ps`, run with LC_ALL=C.
 // An empty or unparsable table is an error, and stopMatching logs it to quota-guard.log instead of stopping nothing silently.
 // The `ps` on PATH is a stub that records its LC_ALL and prints the table given per test. The platform is set to darwin while the

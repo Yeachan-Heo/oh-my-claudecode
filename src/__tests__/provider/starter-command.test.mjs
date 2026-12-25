@@ -1,4 +1,4 @@
-/* global process */
+/* global process, URL */
 // starterCommand (scripts/provider/lib/settings.cjs): the program and arguments that spawn starts for a claude or omc command.
 // The platform and the PATH are parameters, so the Windows branch runs on any host. The .cmd shim is the text npm writes for a package bin.
 import { afterAll, describe, expect, it } from 'vitest';
