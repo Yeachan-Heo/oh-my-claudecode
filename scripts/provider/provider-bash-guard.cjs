@@ -50,8 +50,8 @@ const { configDirOf } = require('./lib/env.cjs');
 const ESCAPE_RE = (s) => String(s).replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
 const GENERAL_CREDENTIAL_PATTERN = '\\.credentials\\.json|\\/proc\\/[^\\s;|&]*\\/environ|\\.claude\\.json';
 const GENERAL_FILE_CREDENTIAL_PATTERN = '\\.credentials\\.json|\\/proc\\/[^\\s/]*(\\/task\\/[^\\s/]*)?\\/environ|\\.claude\\.json';
-// The path as a file tool resolves it: the real path of an existing file, else the normalised path.
-const realOf = (p) => { try { return canonicalPath(realpathSync(p)); } catch { return canonicalPath(normalize(p)); } };
+// The path as a file tool resolves it, in the slash form the rules compare: the real path of an existing file, else the normalised path.
+const realOf = (p) => { try { return posix(canonicalPath(realpathSync(p))); } catch { return posix(canonicalPath(normalize(p))); } };
 // A path reaches a protected entry when it is the entry, a parent of it, or (for an entry with `inside`) a path under it.
 const prefixOf = (p) => (p.endsWith('/') ? p : `${p}/`);
 const reaches = (path, entry) => entry.path === path || entry.path.startsWith(prefixOf(path)) || (entry.inside && path.startsWith(prefixOf(entry.path)));

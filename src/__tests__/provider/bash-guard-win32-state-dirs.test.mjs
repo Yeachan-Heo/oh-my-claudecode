@@ -29,4 +29,11 @@ describe.runIf(process.platform === 'win32')('provider credential guard on Windo
     expect(denied(r), 'the accounts file is denied').toBe(true);
     expect(reasonOf(r), 'the denial comes from the credential-file rule').toMatch(/credential/);
   });
+
+  it('a Grep of the parent of a directory in protectedDirs is denied', () => {
+    const env = { OMC_ACCOUNT_POOL: '1', OMC_ACCOUNTS_GUARD: JSON.stringify({ protectedDirs: [ACCOUNTS_STATE] }) };
+    const r = guard.guardResponse({ tool_name: 'Grep', tool_input: { path: 'C:\\' } }, env);
+    expect(denied(r), 'the parent of the protected directory is denied').toBe(true);
+    expect(reasonOf(r), 'the denial comes from the protected-directory rule').toMatch(/directory that holds credential files/);
+  });
 });
