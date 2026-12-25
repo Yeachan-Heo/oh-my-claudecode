@@ -11,6 +11,7 @@ import { homedir } from 'node:os';
 import { resolve, sep } from 'node:path';
 import { issueNonce, loadEntries, secretsDir } from './secret-store.mjs';
 import { patchTargetsOf, patchWriterRoot } from './patch-targets.mjs';
+import { editFileTargets, isEditFileTool } from './edit-file-targets.mjs';
 
 const MARKER = /\{\{omc-secret:([A-Z][A-Z0-9_]{1,63})\}\}/g;
 const MARKER_START = /\{\{omc-secret:/;
@@ -29,12 +30,14 @@ const STORE_NAMED_IN_SHELL = /\.omc\/secrets\b|OMC_HOME\}?\/secrets\b|secrets\/(
 const SHELL_TOOLS = new Set(['Bash', 'PowerShell', 'Monitor']);
 const STORE_TOOLS = new Set(['Read', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
 const SEARCH_TOOLS = new Set(['Grep', 'Glob']);
-// The MCP tools (any server prefix) that open the file at their `path` (conflict_list and conflict_resolve too); the patch tool, whose
-// files are named in the patch text; and the tools that take a folder: artifact_publish publishes the folder at `dir`, repo_map reads the
-// folder at `path`.
+// The MCP tools (any server prefix) that open the file at their `path` (conflict_list and conflict_resolve too); jq_query, which reads
+// the JSON file at `file`; test_report_import, which reads the report at `relativePath`; the patch tool and edit_file, whose files are
+// named in their input text; and the tools that take a folder: artifact_publish publishes the folder at `dir`, repo_map reads the folder at `path`.
 const FILE_TOOLS = /(^|__)(text_read|text_edit|archive_read|sqlite_read|binary_open|telegram_send_file|conflict_list|conflict_resolve)$/;
+const JQ_TOOLS = /(^|__)jq_query$/;
+const REPORT_IMPORT_TOOLS = /(^|__)test_report_import$/;
 const PATCH_TOOLS = /(^|__)apply_patch$/;
-const FOLDER_TOOLS = /(^|__)(artifact_publish|repo_map)$/;
+const FOLDER_TOOLS = /(^|__)(artifact_publish|repo_map|store_add)$/;
 const STORE_DENIED = '[SECRETS] the secret store is not read or changed by the agent: it holds every stored value. Use secret_list for the names, or ask the person to set a value.';
 const HEREDOC_START = /<<(-?)[ \t]*(?:'([^'\n]+)'|"([^"\n]+)"|\\?([^\s;&|<>()'"`]+))/y;
 // Why a marker in this context is not replaced, by the context of shellContexts.
@@ -259,6 +262,26 @@ function commandWordForms(command) {
   ];
 }
 
+// The command as the model wrote it. The rewrite (rewriteSecretCommand) puts a nonce read, `$(omc secret get NAME --nonce N)`, where the
+// model wrote a marker, quotes a marker that stood bare, and wraps a protected marker's command in the proxy wrapper with `${NAME}`.
+// Each nonce read reads as its marker again, a quoted marker reads without the quotes, the wrapper is taken off and its `${NAME}`
+// variables read as markers. A nonce changes on every rewrite, so no signature may contain it. Text that is no rewritten command is
+// returned as it is. PreToolUse sees the command as written, PostToolUse the rewritten one: both take their signature from this text.
+const NONCE_READ = /\$\(omc secret get ([A-Z][A-Z0-9_]{1,63}) --nonce [^\s)]+\)/g;
+const QUOTED_MARKER = /"(\{\{omc-secret:[A-Z][A-Z0-9_]{1,63}\}\})"/g;
+const PROXY_VARIABLE = /\$\{([A-Z][A-Z0-9_]{1,63})\}/g;
+
+export function commandAsWritten(command) {
+  if (typeof command !== 'string') return command;
+  let text = command;
+  const inner = unwrapSecretProxy(command);
+  if (inner !== command) {
+    const names = (/--names\s+(\S+)/.exec(command)?.[1] ?? '').split(',');
+    text = inner.replace(PROXY_VARIABLE, (whole, name) => (names.includes(name) ? `{{omc-secret:${name}}}` : whole));
+  }
+  return text.replace(NONCE_READ, (_, name) => `{{omc-secret:${name}}}`).replace(QUOTED_MARKER, '$1');
+}
+
 // An absolute path of a tool argument: `~` expanded, relative paths taken from the session directory, symbolic links followed.
 function canonical(path, base) {
   const expanded = path === '~' || path.startsWith('~/') ? resolve(homedir(), path.slice(2)) : path;
@@ -280,7 +303,7 @@ const separators = (text) => text.replace(/[\\/]+/g, '/');
 /**
  * The refusal for a call that reads, searches or changes the secret store, or for a shell command (Bash, PowerShell or Monitor)
  * that names it, or null. The store holds every value in plain text, so the agent's file tools may not reach it (a Grep whose
- * search root contains it is refused too; so are the MCP tools that open a file or folder, and the files of a patch). The shell check
+ * search root contains it is refused too; so are the MCP tools that open a file or folder, and the files of a patch or edit_file call). The shell check
  * reads the text of the command: it is a guard, not a sandbox.
  */
 export function secretStoreDenial(toolName, toolInput, { dir = secretsDir(), cwd = process.cwd() } = {}) {
@@ -305,14 +328,16 @@ export function secretStoreDenial(toolName, toolInput, { dir = secretsDir(), cwd
 // The store as the MCP tools reach it, from the paths each names. Relative paths resolve from the session directory and from the
 // writer's root (patchWriterRoot), the two places a tool may resolve them, so a path that lands in the store from either is refused.
 function mcpStoreDenial(toolName, input, root, cwd) {
-  if (!PATCH_TOOLS.test(toolName) && !FILE_TOOLS.test(toolName) && !FOLDER_TOOLS.test(toolName)) return null;
+  const namesPaths = PATCH_TOOLS.test(toolName) || isEditFileTool(toolName) || FILE_TOOLS.test(toolName) || JQ_TOOLS.test(toolName)
+    || REPORT_IMPORT_TOOLS.test(toolName) || FOLDER_TOOLS.test(toolName);
+  if (!namesPaths) return null;
   const bases = [cwd, patchWriterRoot(cwd)];
-  if (PATCH_TOOLS.test(toolName)) {
-    return patchTargetsOf(input).some((target) => bases.some((base) => within(canonical(target, base), root))) ? STORE_DENIED : null;
-  }
-  if (FILE_TOOLS.test(toolName)) {
-    return typeof input.path === 'string' && bases.some((base) => within(canonical(input.path, base), root)) ? STORE_DENIED : null;
-  }
+  const inStore = (target) => typeof target === 'string' && bases.some((base) => within(canonical(target, base), root));
+  if (PATCH_TOOLS.test(toolName)) return patchTargetsOf(input).some(inStore) ? STORE_DENIED : null;
+  if (isEditFileTool(toolName)) return editFileTargets(input.input).some(inStore) ? STORE_DENIED : null;
+  if (FILE_TOOLS.test(toolName)) return inStore(input.path) ? STORE_DENIED : null;
+  if (JQ_TOOLS.test(toolName)) return inStore(input.file) ? STORE_DENIED : null;
+  if (REPORT_IMPORT_TOOLS.test(toolName)) return inStore(input.relativePath) ? STORE_DENIED : null;
   const folder = input.dir ?? input.path;
   return typeof folder === 'string' && bases.some((base) => {
     const scope = canonical(folder, base);

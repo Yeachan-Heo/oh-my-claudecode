@@ -289,4 +289,8 @@ describe('omc public-check, configuration', () => {
   it('exits 2 when two sources are requested together', () => {
     expect(run({ staged: true, range: 'HEAD' })).toBe(2);
   });
+
+  it('exits 2 for a range that starts with a dash, which git would read as an option', () => {
+    expect(run({ range: '--output=/tmp/public-check-never' })).toBe(2);
+  });
 });

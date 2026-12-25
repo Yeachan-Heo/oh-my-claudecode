@@ -3,7 +3,7 @@
  * the wiki and the CLI, so that they address the same memory file.
  */
 
-import { findWorkspaceRoot, getGitTopLevel } from '../../lib/worktree-paths.js';
+import { findWorkspaceRoot, getGitTopLevel, validateWorkingDirectory } from '../../lib/worktree-paths.js';
 import { findProjectRoot } from '../rules-injector/finder.js';
 
 /**
@@ -15,4 +15,22 @@ import { findProjectRoot } from '../rules-injector/finder.js';
 export function resolveProjectMemoryRoot(cwd: string): string {
   if (getGitTopLevel(cwd) || findWorkspaceRoot(cwd)) return cwd;
   return findProjectRoot(cwd) ?? cwd;
+}
+
+/**
+ * The root `omc memory report` reads: the git top level of `cwd`, the root the session hook uses, else what
+ * resolveProjectMemoryRoot gives. A report run from a subdirectory of a repository reads the repository's memory.
+ */
+export function resolveReportRoot(cwd: string): string {
+  return getGitTopLevel(cwd) || resolveProjectMemoryRoot(cwd);
+}
+
+/**
+ * The project memory root of a tool call's workingDirectory: the one project_memory_* writes to, and the one the write
+ * guard reads notes and directives from. validateWorkingDirectory maps a linked worktree given here to the session's
+ * worktree root, so the notes of every worktree of the session are stored in one place. Wiki pages resolve through
+ * resolveWikiRoot instead, which keeps a linked worktree itself.
+ */
+export function memoryRootOf(workingDirectory?: string): string {
+  return resolveProjectMemoryRoot(validateWorkingDirectory(workingDirectory));
 }

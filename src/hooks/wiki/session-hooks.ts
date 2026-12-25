@@ -29,6 +29,8 @@ import {
 } from './storage.js';
 import { WIKI_SCHEMA_VERSION, DEFAULT_WIKI_CONFIG } from './types.js';
 import type { WikiConfig } from './types.js';
+import { memoryGuardEnabled } from '../../lib/memory-guard/config.js';
+import { openConflicts } from '../../lib/memory-guard/conflicts.js';
 
 export interface WikiSessionEndCaptureIntent {
   kind: 'wiki-session-end-capture';
@@ -214,8 +216,12 @@ export function onSessionStart(data: { cwd?: string }): { additionalContext?: st
     const root = data.cwd || process.cwd();
     const wikiDir = getWikiDir(root);
 
+    // Open conflicts cover project memory notes and directives too, so the notice does not depend on the wiki pages.
+    const conflicts = memoryGuardEnabled() ? openConflicts(root).length : 0;
+    const conflictNotice = conflicts > 0 ? [`[Memory: ${conflicts} conflict${conflicts === 1 ? '' : 's'} waiting for review]`] : [];
     if (!existsSync(wikiDir)) {
-      return {}; // No wiki yet, nothing to inject
+      // No wiki yet, nothing to inject, but the conflict notice still applies.
+      return conflictNotice.length > 0 ? { additionalContext: conflictNotice.join('\n') } : {};
     }
 
     // Lazy index rebuild
@@ -233,10 +239,13 @@ export function onSessionStart(data: { cwd?: string }): { additionalContext?: st
 
     // Build context summary
     const index = readIndex(root);
-    if (!index || pages.length === 0) return {};
+    if (!index || pages.length === 0) {
+      return conflictNotice.length > 0 ? { additionalContext: conflictNotice.join('\n') } : {};
+    }
 
     const summary = [
       `[LLM Wiki: ${pages.length} pages at .omc/wiki/]`,
+      ...conflictNotice,
       '',
       'Use wiki_query to search, wiki_list to browse, wiki_read to view pages.',
       '',

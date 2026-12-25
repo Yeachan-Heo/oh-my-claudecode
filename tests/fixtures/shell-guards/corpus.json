@@ -8114,7 +8114,7 @@
     {
       "id": "TR04",
       "source": "repo-tests",
-      "origin": "src/__tests__/provider/bash-guard.test.mjs:101 (11f)",
+      "origin": "src/__tests__/provider/bash-guard.test.mjs:127 (11f)",
       "shell": "bash",
       "command": "echo $ANTHROPIC_AUTH_TOKEN",
       "expectedSubcommands": [
@@ -8197,7 +8197,7 @@
     {
       "id": "TR06",
       "source": "repo-tests",
-      "origin": "src/__tests__/provider/bash-guard.test.mjs:101 (11f)",
+      "origin": "src/__tests__/provider/bash-guard.test.mjs:127 (11f)",
       "shell": "bash",
       "command": "git stash",
       "expectedSubcommands": [
