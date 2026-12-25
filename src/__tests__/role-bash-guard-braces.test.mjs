@@ -7,6 +7,10 @@ describe('read-only role bash guard', () => {
     expect(evaluateRoleBash('find . {-delete,-print}', 'readonly').ok).toBe(false);
   });
 
+  it('a brace group without a comma is not expanded', () => {
+    expect(evaluateRoleBash('find . {-delete}', 'readonly').reason ?? '').not.toMatch(/forbidden option -delete/);
+  });
+
   it('a brace expansion that makes too many words is refused', () => {
     expect(evaluateRoleBash(`ls ${'{a,b}'.repeat(40)}`, 'readonly').ok).toBe(false);
   });

@@ -85,7 +85,7 @@ const MAX_BRACE_WORDS = 256;
 // The words a brace expansion makes of one word (`{-delete,-print}` is two words, as the shell runs them); `{}` stays one word.
 // null when it makes more than MAX_BRACE_WORDS words.
 function braceWords(word) {
-  const m = /^(.*?)\{([^{}]+)\}(.*)$/.exec(word);
+  const m = /^(.*?)\{([^{}]*,[^{}]*)\}(.*)$/.exec(word);
   if (!m) return [word];
   const words = [];
   for (const alt of m[2].split(',')) {
