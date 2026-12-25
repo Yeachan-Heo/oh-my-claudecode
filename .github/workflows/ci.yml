@@ -192,6 +192,8 @@ jobs:
           src/__tests__/provider/settings.test.mjs
           src/__tests__/provider/provider-win32-path.test.mjs
           src/__tests__/provider/bash-guard-win32-paths.test.mjs
+          src/__tests__/provider/bash-guard-win32-state-dirs.test.mjs
+          src/__tests__/provider/starter-command.test.mjs
           src/__tests__/provider/quota-guard-darwin-win32.test.mjs
           src/__tests__/png-resize.test.ts
           src/cli/__tests__/extragoal-large-prompt.test.ts
