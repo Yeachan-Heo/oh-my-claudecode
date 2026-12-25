@@ -6,6 +6,7 @@ import {
   approvePairing,
   issuePairingCode,
   PAIRING_CODE_LENGTH,
+  PAIRING_MAX_PENDING,
   requestPairing,
   type PairingPaths,
 } from "../../platforms/pairing.js";

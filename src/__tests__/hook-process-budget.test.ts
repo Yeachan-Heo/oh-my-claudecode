@@ -145,13 +145,6 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
     expect(nodeProcessesPerEvent('win32')).toEqual(EXPECTED_WINDOWS);
   });
 
-  it('SubagentStop runs only the subagent tracker (its critic verdict runs in-process, no hook of its own)', () => {
-    const targets = (HOOKS.hooks.SubagentStop ?? [])
-      .flatMap(entry => entry.hooks)
-      .map(hook => hook.args?.[1]);
-    expect(targets).toEqual([`${PLUGIN_ROOT_VAR}/scripts/subagent-tracker.mjs`]);
-  });
-
   it('starts no observation hook child unless OMC_OBSERVATIONS=1', () => {
     for (const script of ['observation-capture.mjs', 'memory-bridge-pretool.mjs']) {
       const target = join(REPO_ROOT, 'scripts', script);

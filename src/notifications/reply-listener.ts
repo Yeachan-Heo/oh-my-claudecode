@@ -864,25 +864,6 @@ export function routeInbound(
   return true;
 }
 
-/**
- * Keep a message of a room for room_events. It is never injected and never answered. A write failure is logged without
- * the message text, and the message is not retried.
- */
-function recordRoomMessage(route: ReplyRoute, message: InboundMessage): void {
-  try {
-    appendRoomEvent(roomsDir(), `${route.platform}:${route.chat}`, route.historyLimit, {
-      platform: message.platform,
-      chat: message.chat,
-      senderId: message.senderId,
-      sender: message.sender,
-      messageId: message.messageId,
-      text: message.text,
-    });
-  } catch (error) {
-    log(`WARN: room ${route.platform}:${route.chat} message ${message.messageId} was not recorded: ${redactTokens(String(error))}`);
-  }
-}
-
 /** A match whose route's session has a pane: the only kind of match a message is accepted into. */
 type PanedMatch = RouteMatch & { paneId: string };
 
@@ -901,6 +882,25 @@ export function routeDisposition(match: PanedMatch): InboundDisposition {
 
 /** Messages of the chat adapters that are already handled: a redelivered message is injected once. */
 const adapterDeduper = new MessageDeduper();
+
+/**
+ * Keep a message of a room for room_events. It is never injected and never answered. A write failure is logged without
+ * the message text, and the message is not retried.
+ */
+function recordRoomMessage(route: ReplyRoute, message: InboundMessage): void {
+  try {
+    appendRoomEvent(roomsDir(), `${route.platform}:${route.chat}`, route.historyLimit, {
+      platform: message.platform,
+      chat: message.chat,
+      senderId: message.senderId,
+      sender: message.sender,
+      messageId: message.messageId,
+      text: message.text,
+    });
+  } catch (error) {
+    log(`WARN: room ${route.platform}:${route.chat} message ${message.messageId} was not recorded: ${redactTokens(String(error))}`);
+  }
+}
 
 /**
  * Start the inbound loop of every active chat adapter that takes input. Each message is bound to its adapter and passed
@@ -942,6 +942,7 @@ export function startAdapterInbound(
  * Handle one message of a chat adapter: the sender gate, deduplication, then a reply to a registered notification
  * (approval or injection) or the chat route. A message with no route is logged and injects nothing.
  */
+
 async function handleAdapterMessage(
   message: InboundMessage,
   config: ReplyListenerDaemonConfig,

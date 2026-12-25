@@ -3,6 +3,7 @@
 /** An open events database. Opaque: use it only through the functions below. */
 export interface EventsDb {
   close(): void;
+  prepare(sql: string): { run(...params: unknown[]): { lastInsertRowid?: number | bigint } };
 }
 
 export interface ObservationRow {
@@ -87,12 +88,4 @@ export function insertObservation(
   session: string,
   ts: number,
   observation: { type: string; title: string; narrative?: string; files?: string; concepts?: string },
-): number;
-
-/** Stores one summary and returns its id. Fields are cleaned first. */
-export function insertSummary(
-  db: EventsDb,
-  session: string,
-  ts: number,
-  summary: { investigated: string; learned: string; completed: string; notes: string },
 ): number;
