@@ -2391,14 +2391,15 @@ async function main() {
     let pendingRestoreMessage = null;
 
     // After a compaction the rule files that Claude Code loaded natively are no longer in the context: clear the
-    // InstructionsLoaded journal of this session (scripts/instructions-loaded-journal.mjs). Without it the injectors
-    // inject as before.
+    // InstructionsLoaded journal of this session (scripts/instructions-loaded-journal.mjs), and the list of rules this
+    // session has injected, so the injectors inject them again. Without it the injectors inject as before.
     if (data.source === 'compact' && sessionId) {
       try {
-        const { clearInstructionsLoaded } = await import(
+        const { clearInstructionsLoaded, clearInjectedRules } = await import(
           pathToFileURL(join(getRuntimeBaseDir(), 'dist', 'hooks', 'rules-injector', 'index.js')).href
         );
         clearInstructionsLoaded(sessionId);
+        clearInjectedRules(sessionId);
       } catch {
         // No dist build: the journal writer needs the same build, so there is no journal to clear.
       }
