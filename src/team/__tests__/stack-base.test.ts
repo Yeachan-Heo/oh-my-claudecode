@@ -332,17 +332,20 @@ describe('stack base (OMC_TEAM_STACK_BASE)', () => {
       expect(git(dependent.path, ['rev-parse', 'HEAD'])).toBe(baseCommit);
     });
 
-    it('does not count the leader overlay as uncommitted work at completion', async () => {
+    it('counts the worker .claude/settings.json as uncommitted work at completion', async () => {
       await completedBaseWithDependent((base) => {
         mkdirSync(join(base.path, '.claude'), { recursive: true });
         writeFileSync(join(base.path, '.claude', 'settings.json'), '{}\n');
         return git(base.path, ['rev-parse', 'HEAD']);
       });
-      await expect(teamReadTask(teamName, '1', repo)).resolves.toMatchObject({
-        metadata: { worktree_completion_commit: expect.any(String) },
+      const base = await teamReadTask(teamName, '1', repo);
+      expect(base?.metadata?.worktree_completion_commit).toBeUndefined();
+      expect(base?.metadata).toMatchObject({
+        worktree_completion_refusal: expect.stringMatching(/uncommitted changes/),
       });
       const claimed = await teamClaimTask(teamName, '2', 'worker-2', null, repo);
-      expect(claimed).toMatchObject({ ok: true });
+      expect(claimed.ok).toBe(false);
+      expect(JSON.stringify(claimed)).toMatch(/has no completion commit: worker worker-1 had uncommitted changes/);
     });
 
     it('records the reason instead of a base commit when the base worktree has uncommitted work', async () => {
@@ -360,7 +363,7 @@ describe('stack base (OMC_TEAM_STACK_BASE)', () => {
       expect(JSON.stringify(claimed)).toMatch(/has no completion commit: worker worker-1 had uncommitted changes/);
     });
 
-    it('commits the pending work at completion when auto-merge is enabled, but not the overlay', async () => {
+    it('commits the pending work and the worker .claude/settings.json at completion when auto-merge is enabled', async () => {
       let before = '';
       const { base } = await completedBaseWithDependent((worker) => {
         writeFileSync(join(worker.path, 'notes.txt'), 'pending\n');
@@ -371,7 +374,7 @@ describe('stack base (OMC_TEAM_STACK_BASE)', () => {
       }, { autoMerge: true });
       const completion = git(base.path, ['rev-parse', 'HEAD']);
       expect(completion).not.toBe(before);
-      expect(git(base.path, ['show', '--name-only', '--format=', 'HEAD'])).toBe('notes.txt');
+      expect(git(base.path, ['show', '--name-only', '--format=', 'HEAD'])).toBe('.claude/settings.json\nnotes.txt');
       await expect(teamReadTask(teamName, '1', repo)).resolves.toMatchObject({
         metadata: { worktree_completion_commit: completion },
       });
