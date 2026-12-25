@@ -5,8 +5,8 @@
  * With OpenClaw off nothing is sent and no sender process is started.
  * The gateway is a fake command in PATH that appends a line to a log file.
  */
-import { spawnSync } from 'child_process';
-import { chmodSync, mkdirSync, mkdtempSync, existsSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { execFileSync, spawnSync } from 'child_process';
+import { chmodSync, mkdirSync, mkdtempSync, existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { delimiter, join } from 'path';
 import { pathToFileURL } from 'url';
@@ -14,7 +14,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 const ENV_KEYS = [
   'HOME', 'USERPROFILE', 'CLAUDE_CONFIG_DIR', 'CLAUDECODE', 'PATH', 'NODE_OPTIONS',
-  'OMC_OPENCLAW', 'OMC_OPENCLAW_CONFIG', 'OMC_OPENCLAW_TEST_LOG', 'OMC_OPENCLAW_TEST_PROCS',
+  'OMC_OPENCLAW', 'OMC_OPENCLAW_CONFIG', 'OMC_OPENCLAW_DEBUG', 'OMC_OPENCLAW_TEST_LOG', 'OMC_OPENCLAW_TEST_PROCS',
+  'OMC_ENABLE_TOOLS', 'OMC_HOME', 'OMC_STATE_DIR',
 ] as const;
 
 const HOOK_CASES = [
@@ -49,7 +50,7 @@ describe('OpenClaw wake from the script hooks', () => {
     logPath = join(tempRoot, 'gateway.log');
     procsPath = join(tempRoot, 'started.log');
     // Fake gateway: records each wake. A real claude, codex, tmux or docker must not be reached.
-    writeFileSync(join(bin, 'omc-brama-test'), '#!/bin/sh\necho wake >> "$OMC_OPENCLAW_TEST_LOG"\nexit 0\n');
+    writeFileSync(join(bin, 'omc-brama-test'), '#!/bin/sh\necho "wake $*" >> "$OMC_OPENCLAW_TEST_LOG"\nexit 0\n');
     chmodSync(join(bin, 'omc-brama-test'), 0o755);
     for (const name of ['claude', 'codex', 'tmux', 'docker']) {
       writeFileSync(join(bin, name), '#!/bin/sh\nexit 0\n');
@@ -109,7 +110,7 @@ describe('OpenClaw wake from the script hooks', () => {
   }
 
   function wakeLines(): string[] {
-    return existsSync(logPath) ? readFileSync(logPath, 'utf-8').split('\n').filter((line) => line === 'wake') : [];
+    return existsSync(logPath) ? readFileSync(logPath, 'utf-8').split('\n').filter((line) => line.startsWith('wake')) : [];
   }
 
   function startedScripts(): string[] {
@@ -142,6 +143,73 @@ describe('OpenClaw wake from the script hooks', () => {
 
     expect(ms).toBeLessThan(3000);
   });
+
+  it('DISABLE_OMC and OMC_SKIP_HOOKS answer continue with exit 0 from the pre-tool-use hook', () => {
+    for (const off of [{ DISABLE_OMC: '1' }, { OMC_SKIP_HOOKS: 'pre-tool-use' }]) {
+      const result = spawnSync(process.execPath, [join(process.cwd(), 'scripts', 'pre-tool-enforcer.mjs')], {
+        input: JSON.stringify({ cwd: tempRoot, session_id: 'oc-skip', tool_name: 'Read', tool_input: { file_path: 'a.txt' } }),
+        cwd: tempRoot,
+        env: { ...process.env, PLUGIN_ROOT: '', ...off },
+        encoding: 'utf-8',
+        timeout: 60_000,
+      });
+      expect(result.error).toBeUndefined();
+      expect(result.status).toBe(0);
+      expect(result.stdout.trim()).toBe('{"continue":true}');
+    }
+  });
+
+  it('two stops with the same repo state and an empty backlog wake OpenClaw once', async () => {
+    writeFileSync(join(tempRoot, 'bin', 'gh'), '#!/bin/sh\necho "[]"\nexit 0\n');
+    chmodSync(join(tempRoot, 'bin', 'gh'), 0o755);
+    execFileSync('git', ['init', '-q'], { cwd: tempRoot });
+    execFileSync('git', ['remote', 'add', 'origin', 'https://github.com/example/repo.git'], { cwd: tempRoot });
+    execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.com', 'commit', '-q', '--allow-empty', '-m', 'init'], { cwd: tempRoot });
+
+    runHook('persistent-mode.mjs', { session_id: 'oc-stop-dedupe' });
+    await waitForWake(1);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    runHook('persistent-mode.mjs', { session_id: 'oc-stop-dedupe' });
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+
+    expect(wakeLines()).toHaveLength(1);
+  }, 30_000);
+
+  it('with OMC_OPENCLAW_DEBUG=1 the sender appends its debug lines to the OMC state log', async () => {
+    const stateDir = join(tempRoot, 'omc-state');
+    process.env.OMC_STATE_DIR = stateDir;
+    process.env.OMC_OPENCLAW_DEBUG = '1';
+    const readLog = (): string => {
+      const found = existsSync(stateDir)
+        ? readdirSync(stateDir, { recursive: true }).find((entry) => String(entry).endsWith('openclaw-wake.log'))
+        : undefined;
+      return found === undefined ? '' : readFileSync(join(stateDir, String(found)), 'utf-8');
+    };
+
+    runHook('keyword-detector.mjs', HOOK_CASES[1].payload);
+    const deadline = Date.now() + 15_000;
+    while (!readLog().includes('[openclaw] wake keyword-detector') && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+
+    expect(readLog()).toContain('[openclaw] wake keyword-detector');
+  }, 30_000);
+
+  it('an unreadable secret store keeps the prompt out of the gateway call', async () => {
+    const omcHome = join(tempRoot, 'omc-home');
+    mkdirSync(join(omcHome, 'secrets'), { recursive: true });
+    writeFileSync(join(omcHome, 'secrets', 'store.json'), '{"entries": [');
+    process.env.OMC_HOME = omcHome;
+    process.env.OMC_ENABLE_TOOLS = 'secrets';
+    enableEvents('omc-brama-test {{prompt}}');
+
+    runHook('keyword-detector.mjs', HOOK_CASES[1].payload);
+    await waitForWake(1);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+
+    expect(wakeLines()).toHaveLength(1);
+    expect(readFileSync(logPath, 'utf-8')).not.toContain('ralph fix the build');
+  }, 30_000);
 
   it('sends nothing and starts no sender process when OpenClaw is off', async () => {
     delete process.env.OMC_OPENCLAW;

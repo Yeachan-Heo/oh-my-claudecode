@@ -9,14 +9,21 @@ import { loadSecretLiterals, maskStoredSecretsIn } from './secret-literals.mjs';
 const SENDER = fileURLToPath(new URL('./openclaw-wake-send.mjs', import.meta.url));
 
 export function wakeOpenClawForHook(event, context) {
-  const { prompt, toolInput, ...openClawContext } = context;
+  const { prompt, toolInput, toolOutput, question, ...openClawContext } = context;
   if (isOffRecordEgress({ sessionId: openClawContext.sessionId, prompt })) return;
   // The same stored secret literals the scripts mask their other outputs with. The gate above sees the raw prompt.
-  const { literals } = loadSecretLiterals();
+  const { literals, notice } = loadSecretLiterals();
   const mask = (value) => (value === undefined || literals.length === 0 ? value : maskStoredSecretsIn(value, literals));
+  // A store that cannot be read gives no literals, so the text fields would go out unmasked: with a notice none of them is sent.
+  const text = notice ? {} : {
+    prompt: mask(prompt),
+    toolInput: mask(toolInput),
+    toolOutput: mask(toolOutput),
+    question: mask(question),
+  };
   const child = spawn(process.execPath, [SENDER], {
     detached: true,
-    stdio: ['pipe', 'ignore', process.env.OMC_OPENCLAW_DEBUG === '1' ? 'inherit' : 'ignore'],
+    stdio: ['pipe', 'ignore', 'ignore'],
     windowsHide: true,
   });
   child.on('error', () => {});
@@ -24,7 +31,7 @@ export function wakeOpenClawForHook(event, context) {
   child.unref();
   // The write callback runs once the payload has left for the pipe. Until then the stdin handle keeps the hook alive.
   child.stdin.end(
-    JSON.stringify({ event, context: { ...openClawContext, prompt: mask(prompt), toolInput: mask(toolInput) } }),
+    JSON.stringify({ event, context: { ...openClawContext, ...text } }),
     () => child.stdin.unref(),
   );
 }
