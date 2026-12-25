@@ -464,19 +464,62 @@ function powerShellCommands(command) {
   let words = [];
   let word = null;
   let expandAt = -1;
+  // The targets of the `>` redirections of the command being read, and whether the next word is one.
+  let targets = [];
+  let redirectNext = false;
+  // Open parentheses, each with the command it sits in; open braces (true: a script block; false: a variable, a hash table or text).
+  const parens = [];
+  const braces = [];
+  const blockKeywords = new Set(['try', 'catch', 'finally', 'else', 'elseif', 'do', 'until', 'while', 'for', 'foreach', 'if', 'switch', 'function', 'filter', 'trap', 'process', 'begin', 'end']);
   const add = (text, expandable, at = 0) => {
     if (expandable && expandAt < 0) expandAt = (word ?? '').length + at;
     word = (word ?? '') + text;
   };
   const endWord = () => {
-    if (word !== null) words.push(expandAt < 0 ? word : word.slice(0, expandAt) + UNKNOWN_WORD + word.slice(expandAt));
+    if (word !== null) {
+      const text = expandAt < 0 ? word : word.slice(0, expandAt) + UNKNOWN_WORD + word.slice(expandAt);
+      // The word after a `>` is the target of the redirection, not an argument of the command.
+      if (redirectNext) targets.push(text);
+      else words.push(text);
+      redirectNext = false;
+    }
     word = null;
     expandAt = -1;
   };
   const endCommand = () => {
     endWord();
-    if (words.length > 0) commands.push(words);
+    if (words.length > 0 || targets.length > 0) {
+      words.targets = targets;
+      commands.push(words);
+    }
     words = [];
+    targets = [];
+    redirectNext = false;
+  };
+  // An open parenthesis saves the command it sits in; the commands inside it are read on their own.
+  const openParen = (group) => {
+    parens.push({ group, words, word, expandAt, targets, redirectNext });
+    words = [];
+    word = null;
+    expandAt = -1;
+    targets = [];
+    redirectNext = false;
+  };
+  // A group that starts a command is restored as it was. Any other group is an unknown word of the command it sits in.
+  const closeParen = () => {
+    endCommand();
+    const saved = parens.pop();
+    words = saved.words;
+    targets = saved.targets;
+    redirectNext = saved.redirectNext;
+    if (saved.group) {
+      word = saved.word;
+      expandAt = saved.expandAt;
+      return;
+    }
+    word = saved.word ?? '';
+    expandAt = saved.expandAt;
+    add('', true);
   };
   for (const segment of tokenizePowerShell(command)) {
     if (segment.kind === 'comment') continue;
@@ -501,19 +544,41 @@ function powerShellCommands(command) {
         } else if (char === '\n') endCommand();
         else if (/\s/.test(char)) endWord();
         else if (char === ';' || char === '|' || char === '&') endCommand();
-        // A script block opens or closes a command of its own. A `{` after `$` or `@` belongs to the variable or the hash table.
-        else if ((char === '{' || char === '}') && word === null) endCommand();
-        // A `)` ends the command that holds it, so a command inside a group (`(git push)`) is read as a command of its own.
+        // A script block opens with a `{` that starts a command or touches a keyword (`try{`), and its `}` ends the command. A `{`
+        // after `$` or `@`, or touching any other word, is a variable, a hash table or text: its `}` is text too.
+        else if (char === '{' && (word === '$' || word === '@' || (word !== null && word !== '' && !blockKeywords.has(word)))) {
+          braces.push(false);
+          add(char, false);
+        } else if (char === '{') {
+          endCommand();
+          braces.push(true);
+        } else if (char === '}' && braces.length > 0) {
+          if (braces.pop()) endCommand();
+          else add(char, false);
+        } else if (char === '}' && word === null) endCommand();
+        // A `(` that starts a command opens a group, whose commands are read on their own. Any other `(` (after `$` or `@`, or in an
+        // argument) opens an argument: an unknown word of the command that holds it.
+        else if (char === '(') openParen(word === null && words.length === 0);
+        // A `)` closes the innermost open parenthesis. Without one, it ends the command that holds it.
+        else if (char === ')' && parens.length > 0) closeParen();
         else if (char === ')') endCommand();
-        // A `(` at the start of a command opens a group. Elsewhere, or after `$` or `@`, it is part of the value, which is not known.
-        else if (char === '(' && word === null && words.length === 0) endCommand();
-        else if (char === '(' && (word === '$' || word === '@')) endCommand();
+        // `+=` is an assignment as `=` is: its target is a command of its own, and the value is the next command.
+        else if (char === '+' && segment.text[k + 1] === '=' && (word === null ? words.length === 1 && words[0].replace(UNKNOWN_WORD, '').startsWith('$') : words.length === 0 && word.startsWith('$'))) {
+          endCommand();
+          k += 1;
+        }
+        // A `>` takes the next word as the target of a redirection, with or without a space before the target.
+        else if (char === '>') {
+          endWord();
+          redirectNext = true;
+        }
         // An assignment, `$name = value` or `$name=value`: the target is a command of its own, and the value is the next command.
         else if (char === '=' && (words.length === 0 ? word?.startsWith('$') === true : word === null && words.length === 1 && words[0].replace(UNKNOWN_WORD, '').startsWith('$'))) endCommand();
         else add(char, char === '$' || char === '(' || (char === '@' && /[({]/.test(segment.text[k + 1] ?? '')));
       }
     }
   }
+  while (parens.length > 0) closeParen();
   endCommand();
   return commands;
 }
@@ -770,8 +835,6 @@ function textEntry(where, text) {
   return text.includes(UNKNOWN_WORD) ? { where, unreadable: true } : { where, text };
 }
 
-// Commands that only read the files they name. Any other command on the line may write the words it names.
-const READ_ONLY_COMMANDS = new Set(['cat', 'head', 'tail', 'wc', 'grep', 'rg', 'less', 'more', 'stat', 'ls', 'file', 'test', '[', 'sha256sum', 'md5sum']);
 const OUTPUT_REDIRECTIONS = new Set(['>', '>>', '>|', '&>', '&>>', '<>']);
 
 // The output redirections of a shell line: where each starts, and the text of its target (UNKNOWN_WORD when a shell expansion may change it).
@@ -792,13 +855,88 @@ function outputRedirections(command) {
 function earlierWrites(commands, index, redirections) {
   const written = [];
   for (const { at, target } of redirections) {
-    if (at < commands[index].start) written.push(target.includes(UNKNOWN_WORD) ? UNKNOWN_WORD : target);
+    if (at < commands[index].start) written.push(target);
   }
-  for (const { words } of commands.slice(0, index)) {
-    const argv = unwrapped(words);
-    if (argv.length > 0 && !READ_ONLY_COMMANDS.has(commandName(argv[0]))) written.push(...argv);
+  for (const command of commands.slice(0, index)) {
+    written.push(...(command.targets ?? []), ...writeTargets(unwrapped(command.words)));
   }
   return written;
+}
+
+// The values of the options `names` (lower case) in `args`: `-name value`, and `-name:value` or `--name=value` read as the value
+// after the separator.
+function optionValues(args, names) {
+  const values = [];
+  args.forEach((word, i) => {
+    const lower = word.toLowerCase();
+    for (const name of names) {
+      if (lower === name) {
+        if (i + 1 < args.length) values.push(args[i + 1]);
+      } else if (lower.startsWith(`${name}:`) || lower.startsWith(`${name}=`)) {
+        values.push(word.slice(name.length + 1));
+      }
+    }
+  });
+  return values;
+}
+
+// The targets that one simple command writes, for the known forms only: a copy, move or install, tee, sed -i, dd of=, curl -o or
+// --output, the PowerShell cmdlets that write a file, and the -c text of a shell. The source of a copy is not a target.
+function writeTargets(argv) {
+  if (argv.length === 0) return [];
+  const name = commandName(argv[0]).toLowerCase();
+  const args = argv.slice(1);
+  const positional = args.filter((word) => !word.startsWith('-'));
+  switch (name) {
+    case 'cp':
+    case 'mv':
+    case 'install':
+    case 'copy-item':
+    case 'move-item': {
+      const dest = optionValues(args, ['-t', '--target-directory', '-destination']);
+      if (dest.length > 0) return dest;
+      return positional.length >= 2 ? [positional[positional.length - 1]] : [];
+    }
+    case 'tee':
+      return positional;
+    case 'sed': {
+      // The first operand is the script unless -e or -f gives it; the files after it are the ones written in place.
+      if (!args.some((word) => /^(-[^-]*i|--in-place)/.test(word))) return [];
+      return args.some((word) => /^(-[^-]*[ef]|--expression|--file)/.test(word)) ? positional : positional.slice(1);
+    }
+    case 'dd':
+      return args.filter((word) => word.startsWith('of=')).map((word) => word.slice('of='.length));
+    case 'curl':
+      return optionValues(args, ['-o', '--output']);
+    case 'set-content':
+    case 'add-content':
+    case 'out-file': {
+      const named = optionValues(args, ['-path', '-filepath', '-literalpath']);
+      return named.length > 0 ? named : positional.slice(0, 1);
+    }
+    default: {
+      const inner = SHELLS.has(name) ? shellText(argv) : null;
+      return inner === null ? [] : shellWrites(inner);
+    }
+  }
+}
+
+// The targets of a shell line: its output redirections and the writes of its simple commands.
+function shellWrites(text) {
+  return [
+    ...outputRedirections(text).map(({ target }) => target),
+    ...simpleCommands(text).flatMap(({ words }) => writeTargets(unwrapped(words))),
+  ];
+}
+
+// Whether a written name is the file that a read names. A name with an expansion matches by its last known part, and a name that
+// is unknown as a whole matches no file. Otherwise both paths are resolved from the directory of the command.
+function writesFile(written, name, cwd, powershell) {
+  const text = powershell ? written.replace(/\\/g, '/') : written;
+  const at = text.lastIndexOf(UNKNOWN_WORD);
+  if (at < 0) return resolve(cwd, expandHome(text)) === resolve(cwd, expandHome(name));
+  const tail = text.slice(at + 1);
+  return tail !== '' && fileBase(tail) === fileBase(name);
 }
 
 // The base name of a file argument, without the marker, with a backslash read as a separator.
@@ -813,7 +951,7 @@ function fileEntry(where, path, cwd, powershell, written) {
   const name = powershell ? path.replace(/\\/g, '/') : path;
   if (name.includes(UNKNOWN_WORD)) return { where, unreadable: true };
   // A file that an earlier command of the line writes, or may change, is not read as it is on disk: its text is not known.
-  if (written.some((w) => w === UNKNOWN_WORD || fileBase(w) === fileBase(name))) return { where, unreadable: true };
+  if (written.some((w) => writesFile(w, name, cwd, powershell))) return { where, unreadable: true };
   const text = readBoundedFile(resolve(cwd, expandHome(name)));
   return text === null ? { where, unreadable: true } : { where, text };
 }
@@ -1267,7 +1405,7 @@ function replaceUnsafe(text, replace, dir, depth) {
 function shellSends(command, cwd, powershell, heredocs, state = { changed: false, branched: false }, depth = 0) {
   const sends = [];
   let dir = cwd;
-  const commands = powershell ? powerShellCommands(command).map((words) => ({ words, start: 0, end: 0 })) : simpleCommands(command);
+  const commands = powershell ? powerShellCommands(command).map((words) => ({ words, start: 0, end: 0, targets: words.targets ?? [] })) : simpleCommands(command);
   const redirections = powershell ? [] : outputRedirections(command);
   for (let index = 0; index < commands.length; index += 1) {
     const { words } = commands[index];
