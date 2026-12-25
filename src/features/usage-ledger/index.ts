@@ -61,18 +61,19 @@ interface SpendCeilingBlock {
   error?: string;
 }
 
-/** Result of the admission of a team start: warnings go to stderr. The reservation is keyed by the team name. */
+/** Result of the admission of a team start: warnings go to stderr. startId names the reservation of this one start. */
 export interface TeamStartAdmission {
   ok: boolean;
   code?: string;
   reason?: string;
   warnings: string[];
+  startId?: string;
 }
 
 interface SpendLaunchModule {
   spendStatusOf(options: { stateRoot: string; env?: NodeJS.ProcessEnv; nowMs?: number }): SpendCeilingStatus | null;
   admitTeamStart(options: { stateRoot: string; teamStateRoot: string; env?: NodeJS.ProcessEnv; agentTypes: string[]; teamName: string; nowMs?: number }): TeamStartAdmission;
-  releaseTeamStart(options: { stateRoot: string; teamStateRoot: string; env?: NodeJS.ProcessEnv; teamName: string }): boolean;
+  releaseTeamStart(options: { stateRoot: string; teamStateRoot: string; env?: NodeJS.ProcessEnv; teamName: string; startId?: string }): boolean;
 }
 
 interface BudgetPlanModule {
@@ -148,7 +149,10 @@ export async function admitTeamStartOf(
   return (await spendLaunch()).admitTeamStart({ stateRoot, env: process.env, ...input });
 }
 
-/** Releases a team's reservation at its shutdown, or when its start failed. Only the reservation of teamStateRoot is released. */
-export async function releaseTeamStartOf(stateRoot: string, input: { teamStateRoot: string; teamName: string }): Promise<void> {
+/**
+ * Releases a team's reservations at its shutdown, or with a startId only the one of a start that failed. Only reservations of
+ * teamStateRoot are released.
+ */
+export async function releaseTeamStartOf(stateRoot: string, input: { teamStateRoot: string; teamName: string; startId?: string }): Promise<void> {
   (await spendLaunch()).releaseTeamStart({ stateRoot, env: process.env, ...input });
 }

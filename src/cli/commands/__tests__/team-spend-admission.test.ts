@@ -130,6 +130,49 @@ describe('omc team start against the spend ceiling', () => {
     expect(readdirSync(folder)).toEqual([]);
   });
 
+  it('reserves in hard mode the response margin for every worker', async () => {
+    const dir = enter(0, { OMC_SPEND_CEILING_TOKENS: '1000000', OMC_SPEND_LAUNCH_BOUND_TOKENS: '10000', OMC_SPEND_MODE: 'hard' });
+    const { teamCommand } = await import('../team.js');
+
+    await teamCommand(['2:claude', 'fix the login bug']);
+
+    const folder = join(dir, '.omc', 'state', 'jev', 'pool-agents');
+    const reservations = readdirSync(folder).map((name) => JSON.parse(readFileSync(join(folder, name), 'utf8')));
+    // 2 workers x (10000 bound + 32000 default margin)
+    expect(reservations).toMatchObject([{ subagent_type: 'team', bound_tokens: 84000 }]);
+  });
+
+  it('keeps the reservation of a start when a parallel start of the same team name fails, until the team is shut down', async () => {
+    const dir = enter(0, { OMC_SPEND_CEILING_TOKENS: '1000000', OMC_SPEND_LAUNCH_BOUND_TOKENS: '10000' });
+    const folder = join(dir, '.omc', 'state', 'jev', 'pool-agents');
+    const read = () => readdirSync(folder).map((name) => JSON.parse(readFileSync(join(folder, name), 'utf8')));
+    const { teamCommand } = await import('../team.js');
+    let held: Array<{ tool_use_id: string; label: string }> = [];
+    runtimeV2Mocks.startTeamV2
+      .mockImplementationOnce(async () => {
+        // The second start runs while the first has not written its team state yet, so both take the same name.
+        await teamCommand(['2:claude', 'fix the login bug']);
+        return { teamName: 'spend-team', sessionName: 'team-session', instanceId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', config: { worker_count: 2 }, startupFailures: [] };
+      })
+      .mockImplementationOnce(async () => {
+        held = read();
+        throw new Error('provider_error=spawn_failed');
+      });
+
+    await teamCommand(['2:claude', 'fix the login bug']);
+
+    expect(held).toHaveLength(2);
+    expect(held[0].tool_use_id).toBe(held[1].tool_use_id);
+    expect(read()).toMatchObject([{ state: 'alive', subagent_type: 'team', bound_tokens: 20000 }]);
+
+    // A later CLI run, from a subdirectory of the same repo, releases it by the team name.
+    const subdir = join(dir, 'packages', 'app');
+    mkdirSync(subdir, { recursive: true });
+    process.chdir(subdir);
+    await teamCommand(['shutdown', held[0].label]);
+    expect(readdirSync(folder)).toEqual([]);
+  });
+
   it('refuses in hard mode a team with workers the ledger cannot measure', async () => {
     enter(0, { OMC_SPEND_CEILING_TOKENS: '1000000', OMC_SPEND_LAUNCH_BOUND_TOKENS: '10000', OMC_SPEND_MODE: 'hard' });
     const { teamCommand } = await import('../team.js');
