@@ -60,6 +60,12 @@ describe('advisor input: file masks of PGP keys, Basic auth and key names', () =
     expect(maskFileSecrets('private-key: pk-qqq777bbb', 'app.conf')).toBe('private-key: [REDACTED]');
   });
 
+  it('masks a secret key whose name only ends like an ordinary word', () => {
+    for (const name of ['commonKey', 'daemonKey', 'screenshotKey', 'addon_key']) {
+      expect(maskFileSecrets(`${name}: qwerty123456`, 'app.conf')).toBe(`${name}: [REDACTED]`);
+    }
+  });
+
   it('leaves the monkey and turkey keys as they are, in any letter case', () => {
     expect(maskFileSecrets('monkey: banana', 'app.conf')).toBe('monkey: banana');
     expect(maskFileSecrets('turkey: roast', 'app.conf')).toBe('turkey: roast');

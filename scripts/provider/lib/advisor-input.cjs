@@ -676,8 +676,8 @@ function maskSecrets(text) {
 // File masks (maskFileSecrets) are separate from maskSecrets: maskSecrets also serves text that is not a file, and its rules match ordinary words
 // such as `sk-` inside `task-size-...` or `bearer authentication`.
 // The label may carry a prefix and a suffix (`-----BEGIN PGP PRIVATE KEY BLOCK-----`).
-const KEY_BLOCK_BEGIN = /-----BEGIN [A-Za-z ]{0,40}PRIVATE KEY[A-Za-z ]{0,20}-----/g;
-const KEY_BLOCK_END = /-----END [A-Za-z ]{0,40}PRIVATE KEY[A-Za-z ]{0,20}-----/g;
+const KEY_BLOCK_BEGIN = /-----BEGIN [A-Za-z ]{0,100}PRIVATE KEY[A-Za-z ]{0,100}-----/g;
+const KEY_BLOCK_END = /-----END [A-Za-z ]{0,100}PRIVATE KEY[A-Za-z ]{0,100}-----/g;
 // Masks each private key block that has its END line. A BEGIN line alone, such as a string in source code, stays. Each search goes on
 // from the last match, so the time is linear in the length of the text.
 function maskKeyBlocks(text) {
@@ -696,7 +696,7 @@ function maskKeyBlocks(text) {
 const CODE_FILE = /\.(?:[cm]?[jt]sx?|c|cc|cpp|cs|go|h|hpp|java|kt|md|php|py|rb|rs|sh|swift|vue|svelte|bash|zsh|ps1|lua|scala)$/i;
 // `key$` names a key such as `signing_key`, `apiKey` or `accesskey`, but not an ordinary word that ends in key;
 // `(?:^|[_.-])key(?:[_.-]|$)` names a key with KEY as a word part (PRIVATE_KEY_B64, R2_ACCESS_KEY_ID).
-const CONFIG_SECRET_KEY = /password|passwd|secret|token|_auth|api_?key|(?<!mon|tur|don|hoc|joc|whis|hot)key$|(?:^|[_.-])key(?:[_.-]|$)/i;
+const CONFIG_SECRET_KEY = /password|passwd|secret|token|_auth|api_?key|(?<!(?:^|[_.-])(?:mon|tur|don|hoc|joc|whis|hot))key$|(?:^|[_.-])key(?:[_.-]|$)/i;
 const FILE_AUTH_HEADER_PATTERN = /(\bauthorization["']?\]?\s*[:=]\s*["']?(?:bearer|basic)\s+)[A-Za-z0-9._~+/=-]{20,}/gi;
 const FILE_NAME_VALUE_PATTERN = /((?:^|[+\- \t])[A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD)[A-Za-z0-9_]*\s*=\s*)(["']?)(\S{12,})\2(\s*)$/gm;
 // A value looks like a credential when it has only token characters and isCredentialValue accepts it: a regex or code such as

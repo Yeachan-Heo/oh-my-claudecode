@@ -56,7 +56,7 @@ function capBytes(buffer, maxBytes, total = buffer.length) {
 }
 
 // The file masks of the advisor package (maskFileSecrets, by the file name). A private key block without its END line (the file was cut inside it) is masked to the end.
-const maskFile = (text, file) => maskFileSecrets(text, file).replace(/-----BEGIN [A-Za-z ]{0,40}PRIVATE KEY[A-Za-z ]{0,20}-----[\s\S]*$/, '[REDACTED]');
+const maskFile = (text, file) => maskFileSecrets(text, file).replace(/-----BEGIN [A-Za-z ]{0,100}PRIVATE KEY[A-Za-z ]{0,100}-----[\s\S]*$/, '[REDACTED]');
 
 // The first maxBytes + 1 bytes of a regular file and the size of the file. Only regular files are read: a FIFO or a device
 // would block the read, and a large file is not loaded whole.
