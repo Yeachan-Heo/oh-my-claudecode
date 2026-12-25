@@ -43,10 +43,10 @@ describe('session-end manifest: resumed session', () => {
       job.owner = null;
     })).not.toBeNull();
 
-    // SessionStart of the resumed session records a start after the job was created; the new end starts a new round only with it.
+    // SessionStart records last-start.json after the job was created; without it a completed manifest is returned as is.
     const startedDir = join(sessionEndJobsDirectory(directory), '..', 'sessions', sessionId);
     mkdirSync(startedDir, { recursive: true });
-    writeFileSync(join(startedDir, 'session-started.json'), JSON.stringify({
+    writeFileSync(join(startedDir, 'last-start.json'), JSON.stringify({
       started_at: new Date(Date.parse(first.createdAt) + 1_000).toISOString(),
     }));
 
