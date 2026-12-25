@@ -80,7 +80,14 @@ const commandName = (word) => word.split(/[\\/]/).pop().toLowerCase();
 const commandPathAllowed = (raw) => !raw.includes('/') || /^\/(?:usr\/)?bin\/[^/]+$/.test(raw);
 
 // Options of one command, read as getopt reads them: a forbidden letter anywhere in a cluster or glued to a value counts.
-function optionsAllowed(rule, args) {
+// The words a brace expansion makes of one word (`{-delete,-print}` is two words, as the shell runs them); `{}` stays one word.
+function braceWords(word) {
+  const m = /^(.*?)\{([^{}]+)\}(.*)$/.exec(word);
+  return m ? m[2].split(',').flatMap((alt) => braceWords(m[1] + alt + m[3])) : [word];
+}
+
+function optionsAllowed(rule, words) {
+  const args = words.flatMap(braceWords);
   if (rule.words && args.some((a) => rule.words.includes(a))) return refuse(`forbidden option ${args.find((a) => rule.words.includes(a))}`);
   const { shorts, longs, operands } = parseGetopt(args);
   const letter = shorts.find((c) => rule.shorts?.includes(c));
