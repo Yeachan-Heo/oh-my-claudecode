@@ -13,16 +13,21 @@ afterAll(() => {
   for (const dir of fixtures) rmSync(dir, { recursive: true, force: true });
 });
 
+/** The template entry point next to the production hook libraries, copied once for the whole file. */
+let templateScript: string | undefined;
+function installTemplate(script: string): string {
+  const dir = mkdtempSync(join(tmpdir(), 'keyword-detector-ru-template-'));
+  fixtures.push(dir);
+  cpSync(join(root, 'scripts', 'lib'), join(dir, 'lib'), { recursive: true });
+  copyFileSync(script, join(dir, 'keyword-detector.mjs'));
+  return join(dir, 'keyword-detector.mjs');
+}
+
 /** The mode names the hook announces for a prompt, in order. */
 function detectedModes(prompt: string, script = SCRIPT_PATH): string[] {
   const dir = mkdtempSync(join(tmpdir(), 'keyword-detector-ru-'));
   fixtures.push(dir);
-  if (script !== SCRIPT_PATH) {
-    // Exercise the template entry point with the production hook libraries.
-    cpSync(join(root, 'scripts', 'lib'), join(dir, 'lib'), { recursive: true });
-    copyFileSync(script, join(dir, 'keyword-detector.mjs'));
-    script = join(dir, 'keyword-detector.mjs');
-  }
+  if (script !== SCRIPT_PATH) script = templateScript ??= installTemplate(script);
   execFileSync('git', ['init', '--quiet'], { cwd: dir, stdio: 'pipe' });
   const raw = execFileSync(process.execPath, [script], {
     cwd: dir,
