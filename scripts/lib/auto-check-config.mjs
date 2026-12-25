@@ -12,8 +12,9 @@
  * The presets name the linter for a language; an explicit `lint` entry for the same extension wins over the preset.
  */
 
-import { existsSync, readFileSync } from 'fs';
+import { existsSync, mkdirSync, readFileSync } from 'fs';
 import { dirname, extname, join, resolve } from 'path';
+import { atomicWriteFileSync } from './atomic-write.mjs';
 import { getClaudeConfigDir } from './config-dir.mjs';
 
 export const DEFAULT_MAX_FIX_ROUNDS = 3;
@@ -143,4 +144,50 @@ export function spawnSpecFor(argv, platform = process.platform, comspec = proces
   if (argv.some(arg => CMD_UNSAFE.test(arg))) return { refused: `${argv[0]} argument has a character cmd.exe would expand` };
   const line = [`${argv[0]}.cmd`, ...argv.slice(1).map(arg => `"${arg}"`)].join(' ');
   return { command: comspec, args: ['/d', '/s', '/c', `"${line}"`], windowsVerbatimArguments: true };
+}
+
+const ESLINT_CONFIGS = ['eslint.config.js', 'eslint.config.mjs', 'eslint.config.cjs', 'eslint.config.ts', '.eslintrc.js', '.eslintrc.cjs', '.eslintrc.json', '.eslintrc.yml', '.eslintrc.yaml', '.eslintrc'];
+
+function readOrEmpty(path) {
+  try {
+    return readFileSync(path, 'utf-8');
+  } catch {
+    return '';
+  }
+}
+
+/** The lint preset and the test command that the files of the repository at `root` suggest, for the setup question. */
+export function detectAutoCheck(root) {
+  const found = { preset: null, test: null };
+  if (ESLINT_CONFIGS.some(name => existsSync(join(root, name)))) found.preset = 'eslint';
+  else if (existsSync(join(root, 'ruff.toml')) || existsSync(join(root, '.ruff.toml')) || /\[tool\.ruff/.test(readOrEmpty(join(root, 'pyproject.toml')))) found.preset = 'ruff';
+  const scripts = (() => {
+    try {
+      return JSON.parse(readOrEmpty(join(root, 'package.json')))?.scripts;
+    } catch {
+      return undefined;
+    }
+  })();
+  if (typeof scripts?.test === 'string' && !/no test specified/.test(scripts.test)) found.test = ['npm', 'test'];
+  return found;
+}
+
+/**
+ * Writes the answered fields (`preset`, `test`) as the `autoCheck.repos` entry of the repository of `cwd` in the user config file,
+ * keeping every other key. A config file that does not parse is an error: it is not overwritten.
+ */
+export function saveAutoCheckEntry(cwd, text) {
+  const answer = JSON.parse(text);
+  const entry = {};
+  if (typeof answer.preset === 'string') entry.preset = answer.preset;
+  if (Array.isArray(answer.test)) entry.test = answer.test;
+  const path = join(getClaudeConfigDir(), '.omc-config.json');
+  const config = existsSync(path) ? JSON.parse(readFileSync(path, 'utf-8')) : {};
+  const root = repoRootOf(cwd);
+  const section = config.autoCheck && typeof config.autoCheck === 'object' ? config.autoCheck : {};
+  section.repos = { ...(section.repos && typeof section.repos === 'object' ? section.repos : {}), [root]: entry };
+  config.autoCheck = section;
+  mkdirSync(dirname(path), { recursive: true });
+  atomicWriteFileSync(path, `${JSON.stringify(config, null, 2)}\n`);
+  return root;
 }

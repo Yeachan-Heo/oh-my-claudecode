@@ -579,3 +579,44 @@ describe('auto check: registration in hooks/hooks.json', () => {
     expect(hook?.timeout).toBe(130);
   });
 });
+
+describe('auto check: documentation edits, Windows package managers, setup question', () => {
+  it('an edit of a documentation file does not run the test command on Stop', () => {
+    const sb = sandbox({ test: ['node', '-e', "require('fs').writeFileSync('ran.txt','x');process.exit(1)"] });
+    const file = join(sb.proj, 'README.md');
+    writeFileSync(file, '# doc\n');
+    runHook(sb, [], edit(file));
+    expect(runHook(sb, ['stop'], stop).status).toBe(0);
+    expect(existsSync(join(sb.proj, 'ran.txt'))).toBe(false);
+  });
+
+  it('npm and npx start through cmd.exe on Windows, and an argument cmd.exe would expand is refused', async () => {
+    // @ts-expect-error the auto check config is a standalone JavaScript module
+    const { spawnSpecFor } = await import('../../scripts/lib/auto-check-config.mjs');
+    expect(spawnSpecFor(['npm', 'test'], 'win32', 'cmd.exe')).toEqual({ command: 'cmd.exe', args: ['/d', '/s', '/c', '"npm.cmd "test""'], windowsVerbatimArguments: true });
+    expect(spawnSpecFor(['npx', 'eslint', 'a%b.ts'], 'win32', 'cmd.exe')).toEqual({ refused: 'npx argument has a character cmd.exe would expand' });
+    expect(spawnSpecFor(['npm', 'test'], 'linux')).toEqual({ command: 'npm', args: ['test'], windowsVerbatimArguments: false });
+  });
+
+  it('detect names the eslint preset and the npm test command of a repository', () => {
+    const repo = tmp('ac-detect-');
+    writeFileSync(join(repo, 'eslint.config.js'), 'export default [];\n');
+    writeFileSync(join(repo, 'package.json'), JSON.stringify({ scripts: { test: 'vitest run' } }));
+    const home = tmp('ac-home-');
+    const out = spawnSync(process.execPath, [SCRIPT, 'detect'], { cwd: repo, env: { ...process.env, CLAUDE_CONFIG_DIR: join(home, '.claude') }, encoding: 'utf-8' });
+    expect(out.status).toBe(0);
+    expect(JSON.parse(out.stdout)).toMatchObject({ preset: 'eslint', test: ['npm', 'test'] });
+  });
+
+  it('save writes the answered entry of the repository and keeps the other keys of the user config', () => {
+    const repo = tmp('ac-save-');
+    const home = tmp('ac-home-');
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    writeFileSync(join(home, '.claude', '.omc-config.json'), JSON.stringify({ keep: 1 }));
+    const out = spawnSync(process.execPath, [SCRIPT, 'save'], { cwd: repo, env: { ...process.env, CLAUDE_CONFIG_DIR: join(home, '.claude') }, input: JSON.stringify({ preset: 'eslint' }), encoding: 'utf-8' });
+    expect(out.status).toBe(0);
+    const saved = JSON.parse(readFileSync(join(home, '.claude', '.omc-config.json'), 'utf-8'));
+    expect(saved.keep).toBe(1);
+    expect(Object.values(saved.autoCheck.repos)).toEqual([{ preset: 'eslint' }]);
+  });
+});

@@ -25,7 +25,15 @@ import { atomicWriteFileSync } from './lib/atomic-write.mjs';
 import { appendRegularFile } from './lib/regular-file.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
-import { LINT_TIMEOUT_MS, lintArgvFor, readAutoCheckConfig, spawnSpecFor } from './lib/auto-check-config.mjs';
+import {
+  detectAutoCheck,
+  LINT_TIMEOUT_MS,
+  lintArgvFor,
+  readAutoCheckConfig,
+  repoRootOf,
+  saveAutoCheckEntry,
+  spawnSpecFor,
+} from './lib/auto-check-config.mjs';
 import { formatAfterEdit, loadFormatterSetting } from './lib/formatter.mjs';
 import { isAuthenticationError, isContextLimitStop, isUserAbort } from './lib/stop-reasons.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
@@ -267,7 +275,25 @@ async function stop(data) {
   emit({ decision: 'block', reason: headedOutput(header, lastLines(run.output, TEST_OUTPUT_LINES), TEST_REASON_BYTES) });
 }
 
+// The setup question (skills/omc-setup, Step 2.8) reads the suggested commands and saves the answered ones, in the working directory's repository.
+function detectCommand() {
+  const root = repoRootOf(process.cwd());
+  process.stdout.write(`${JSON.stringify({ repo: root, ...detectAutoCheck(root) })}\n`);
+}
+
+function saveCommand() {
+  try {
+    const root = saveAutoCheckEntry(process.cwd(), readFileSync(0, 'utf-8'));
+    process.stdout.write(`${JSON.stringify({ saved: root })}\n`);
+  } catch (error) {
+    process.stderr.write(`[AUTO CHECK] not saved: ${error.message}\n`);
+    process.exitCode = 1;
+  }
+}
+
 async function main() {
+  if (process.argv[2] === 'detect') return detectCommand();
+  if (process.argv[2] === 'save') return saveCommand();
   hardenWindowsExeSearch();
   if (process.env.OMC_AUTO_CHECK !== '1') {
     emit({ continue: true });

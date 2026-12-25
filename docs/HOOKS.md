@@ -1259,13 +1259,13 @@ Opt-in lint and test loop, default off. With `OMC_AUTO_CHECK=1`, a `Write`, `Edi
 
 When the post-edit formatter is on (`OMC_FORMATTER=1`, with its commands in the `formatter` key of the user config), the hook formats the edited file first, in its own process, so the lint command reads the formatted text. The formatter hook stays silent while `OMC_AUTO_CHECK=1`, because the hooks of one event run in parallel.
 
-On Stop (timeout 130 s) the test command runs once if the session edited a file since its last run. A failure blocks the stop with the last 60 lines of output. This repeats at most `maxFixRounds` times in a row; a passing run clears the count.
+On Stop (timeout 130 s) the test command runs once if the session edited a code file since its last run; an edit of a `.md`, `.mdx`, `.txt`, `.rst` or `.adoc` file does not count. On Windows `npm`, `npx`, `pnpm` and `yarn` run through `cmd.exe` with every argument quoted; an argument with `%`, `!` or a double quote is refused with a note. A failure blocks the stop with the last 60 lines of output. This repeats at most `maxFixRounds` times in a row; a passing run clears the count.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OMC_AUTO_CHECK` | unset (off) | Only `1` turns the hook on. With any other value the hook runs no lint or test command. The Node process of the hook still starts on each matching call, so the switch does not remove that cost. |
 
-The settings are the `autoCheck.repos` entry of the user config file in the Claude config directory, keyed by the root of the repository of the edited file (the nearest directory with a `.git` entry). A command set for one repository never runs in another one. The project's `.omc/config.json` is not read for them, so a cloned repository cannot choose the commands that run. The commands still run the repository's own code and configuration (for example `eslint.config.js` or the `test` script of `package.json`), so enable the hook only in repositories you trust.
+The setup question of `/omc-setup` (Step 2.8) runs `auto-check.mjs detect` and, after a yes, `auto-check.mjs save` writes the entry that the hook reads. The settings are the `autoCheck.repos` entry of the user config file in the Claude config directory, keyed by the root of the repository of the edited file (the nearest directory with a `.git` entry). A command set for one repository never runs in another one. The project's `.omc/config.json` is not read for them, so a cloned repository cannot choose the commands that run. The commands still run the repository's own code and configuration (for example `eslint.config.js` or the `test` script of `package.json`), so enable the hook only in repositories you trust.
 
 | Key | Default | Description |
 |-----|---------|-------------|
