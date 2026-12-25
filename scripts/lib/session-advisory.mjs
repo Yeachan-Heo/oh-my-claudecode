@@ -7,8 +7,8 @@ import { loadContextText } from './context-text-loader.mjs';
 // lock; the holder is gone, so the next command takes the lock over as an orphan.
 const BATCH_HARD_EXIT_FACTOR = 3;
 
-// Keep module loading and synchronous state reads off the SessionStart event loop.
-process.once('message', async ({ step, options, deadline, budgetMs }) => {
+// Runs one advisory step and returns its result; a failed step gives null, and the caller's output does not depend on it.
+async function runStep({ step, options, deadline, budgetMs }) {
   let result = null;
   // Set by the batch step: the notice is cleared only after the hook has taken its line.
   let confirm = null;
@@ -38,9 +38,6 @@ process.once('message', async ({ step, options, deadline, budgetMs }) => {
     } else if (step === 'repo-map') {
       const { repoMapStartBlock } = await import('./repo-map-start.mjs');
       result = repoMapStartBlock(options.directory, await resolveOmcStateRoot(options.directory), { budgetTokens: options.budgetTokens });
-    } else if (step === 'registers') {
-      const { currentBranch, projectRegistersStartBlock } = await import('./project-registers.mjs');
-      result = projectRegistersStartBlock(options.omcRoot, currentBranch(options.directory), await loadContextText());
     } else {
       options.stateRoot ??= await resolveOmcStateRoot(options.directory);
       if (step === 'stale') {
@@ -58,15 +55,35 @@ process.once('message', async ({ step, options, deadline, budgetMs }) => {
   } catch {
     // Advisory failures must not suppress restore or the sibling's output.
   }
-  if (process.connected) process.send(result, () => {});
-  // The parent answers with an ack only while it still waits for this line. Without it (the parent stopped listening) the notice stays.
-  if (confirm !== null && process.connected) {
-    await new Promise((done) => {
-      process.once('disconnect', done);
-      process.once('message', async (message) => {
-        if (message?.ack === true) await confirm();
-        if (process.connected) process.disconnect();
-      });
-    });
+  return { result, confirm };
+}
+
+// A message with an id is one of several steps the parent sends to this child: the reply is { id, result } and the child stays up for
+// the next message. A message without an id is one step answered with its bare result; the child then ends, or waits for the batch ack.
+process.on('message', async (message) => {
+  // The batch ack carries no step; the batch step reads it below.
+  if (typeof message?.step !== 'string') return;
+  const { id, ...request } = message;
+  const { result, confirm } = await runStep(request);
+  if (id !== undefined) {
+    if (process.connected) process.send({ id, result }, () => {});
+    return;
   }
+  if (!process.connected) return;
+  if (confirm === null) {
+    // The reply is flushed before the channel closes, so the child exits right after it.
+    process.send(result, () => {
+      if (process.connected) process.disconnect();
+    });
+    return;
+  }
+  process.send(result, () => {});
+  // The parent answers with an ack only while it still waits for this line. Without it (the parent stopped listening) the notice stays.
+  await new Promise((done) => {
+    process.once('disconnect', done);
+    process.once('message', async (ackMessage) => {
+      if (ackMessage?.ack === true) await confirm();
+      if (process.connected) process.disconnect();
+    });
+  });
 });

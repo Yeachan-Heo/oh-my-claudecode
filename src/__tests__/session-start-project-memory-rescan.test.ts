@@ -1,11 +1,12 @@
 import { describe, it, expect } from "vitest";
-import { execFileSync, spawnSync } from "child_process";
+import { execFileSync, fork, spawnSync } from "child_process";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
 import { detectProjectEnvironment } from "../hooks/project-memory/detector.js";
 
 const SCRIPT_PATH = join(process.cwd(), "scripts", "session-start.mjs");
+const ADVISORY_PATH = join(process.cwd(), "scripts", "lib", "session-advisory.mjs");
 const TWO_DAYS_MS = 2 * 24 * 60 * 60 * 1000;
 
 async function withProject(run: (projectDir: string, runHook: (pluginRoot?: string) => string) => Promise<void> | void, env: NodeJS.ProcessEnv = {}) {
@@ -33,7 +34,52 @@ async function withProject(run: (projectDir: string, runHook: (pluginRoot?: stri
   }
 }
 
+// Runs session-advisory.mjs in one child, sending the messages one after another; resolves with the replies in arrival order.
+function advisoryReplies(messages: Array<Record<string, unknown>>): Promise<unknown[]> {
+  return new Promise((resolve, reject) => {
+    const child = fork(ADVISORY_PATH, { stdio: ["ignore", "ignore", "ignore", "ipc"], execArgv: [] });
+    const replies: unknown[] = [];
+    child.on("message", (reply) => {
+      replies.push(reply);
+      if (replies.length === messages.length) {
+        child.kill("SIGKILL");
+        resolve(replies);
+      }
+    });
+    child.on("error", reject);
+    child.on("exit", () => {
+      if (replies.length < messages.length) reject(new Error("advisory child exited before every reply"));
+    });
+    for (const message of messages) child.send(message);
+  });
+}
+
 describe("session-start with stale project memory", () => {
+  it("answers two read steps from one child as separate children do", () =>
+    withProject(async (projectDir) => {
+      const stateRoot = join(projectDir, ".omc");
+      const deadline = Date.now() + 5000;
+      const stale = { step: "stale", options: { stateRoot, sessionId: "sess-pm" }, deadline, budgetMs: 5000 };
+      const reconcile = { step: "reconcile", options: { stateRoot }, deadline, budgetMs: 5000 };
+      const together = (await advisoryReplies([{ id: 1, ...stale }, { id: 2, ...reconcile }])) as Array<{ id: number; result: unknown }>;
+      const [staleApart] = await advisoryReplies([stale]);
+      const [reconcileApart] = await advisoryReplies([reconcile]);
+      expect(together.find((reply) => reply.id === 1)?.result).toEqual(staleApart);
+      expect(together.find((reply) => reply.id === 2)?.result).toEqual(reconcileApart);
+    }));
+
+  it("shows the wiki index when the first write step hangs", () =>
+    withProject((projectDir, runHook) => {
+      const moduleDir = join(projectDir, "dist", "hooks", "project-memory");
+      mkdirSync(moduleDir, { recursive: true });
+      // The rescan never answers: its child is disconnected at the budget, and wiki gets a child of its own.
+      writeFileSync(join(moduleDir, "index.js"), "exports.registerProjectMemoryContext = () => new Promise(() => {});");
+      mkdirSync(join(projectDir, ".omc", "wiki"), { recursive: true });
+      writeFileSync(join(projectDir, ".omc", "wiki", "setup-notes.md"), "---\ntitle: Setup notes\ncategory: setup\n---\n\nBuild with pnpm.\n");
+      writeFileSync(join(projectDir, ".omc", "wiki", "index.md"), "# Wiki Index\n\n## setup\n\n- [Setup notes](setup-notes.md) - Build with pnpm.\n");
+      expect(runHook(projectDir)).toContain("[LLM Wiki: 1 pages at .omc/wiki/]");
+    }));
+
   it("lets a timed-out rescan release its lock in finally", () =>
     withProject(async (projectDir, runHook) => {
       const moduleDir = join(projectDir, "dist", "hooks", "project-memory");
