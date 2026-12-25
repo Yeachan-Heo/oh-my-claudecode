@@ -562,3 +562,55 @@ describe('keyword detector: Russian activation verbs', () => {
     expect(detectedModes(prompt)).toEqual([]);
   });
 });
+
+// Russian boundary cases: [prompt, modes for the script, modes for the template].
+const RU_BOUNDARY_CASES: [string, string[], string[]][] = [
+  // Quotes: a whole-line quotation masks its content; a stray mark or an apostrophe before a digit does not.
+  ['The “ key is broken.\ncancelomc\nAlso the ” key.', ['CANCEL'], ['CANCEL']],
+  ['Stray “ here\nstopomc\nand ” there', ['CANCEL'], ['CANCEL']],
+  ['Font has ‘ glyph issues.\ncancelomc\nCheck ’ too.', ['CANCEL'], ['CANCEL']],
+  ['Font has “ glyph issues.\nralph fix it\nCheck ” too.', ['RALPLAN'], ['RALPH']],
+  ['Port the ‘90s theme.\nautopilot fix the CSS\nKeep the users’ settings.', ['AUTOPILOT'], ['AUTOPILOT']],
+  ["'90s theme first.\nautopilot fix the CSS\nAlso keep the styles of the users'", ['AUTOPILOT'], ['AUTOPILOT']],
+  ['The stray char is: "\nautopilot fix the parser\nand it also appears as ".', ['AUTOPILOT'], ['AUTOPILOT']],
+  ['The opening mark is "\ncancelomc\nThe closing mark is "', ['CANCEL'], ['CANCEL']],
+  ['Quote:\n“\nautopilot build the report\n”', [], []],
+  ['The README says:\n"\nautopilot: build me a todo app\n"\nDo not run it.', [], []],
+  // Help headers: only a verb right before the colon, or one governing an instruction/example/prompt/text, suppresses.
+  ['Summarize the changes when done, task list:\nautopilot implement the export', ['AUTOPILOT'], ['AUTOPILOT']],
+  ['Describe the changes in the commit message, then run:\nautopilot fix the login bug', ['AUTOPILOT'], ['AUTOPILOT']],
+  ['Fix the CLI and describe the command in the README:\nautopilot implement it', ['AUTOPILOT'], ['AUTOPILOT']],
+  ['Explain your reasoning as you go:\nautopilot build the dashboard', ['AUTOPILOT'], ['AUTOPILOT']],
+  ['Explain your plan first:\nautopilot build the api', ['AUTOPILOT'], ['AUTOPILOT']],
+  ['Can you explain the failure and fix it:\nautopilot fix the build', ['AUTOPILOT'], ['AUTOPILOT']],
+  ['Please explain:\nautopilot: fix the failing test', [], []],
+  ['Explain this instruction:\nautopilot build me a todo app', [], []],
+  ['Rewrite this example instruction:\nautopilot fix the state machine and add regression tests', [], []],
+  ['Fix the parser and describe this instruction:\nautopilot add a regression test', [], []],
+  ['Can you describe the example below:\nautopilot build a game', [], []],
+  ['Rewrite the text:\nautopilot build x', [], []],
+  // Reported speech: its verb must end the clause right before the command.
+  ['Они говорят: запусти ralph', [], []],
+  ['Мне посоветовали: запусти ralph', [], []],
+  ['Он напишет: запусти ralph', [], []],
+  ['Клиент говорит: запусти autopilot', [], []],
+  ['ralplan the migration for the table where the app пишет events', ['RALPLAN'], ['RALPLAN']],
+  ['Почини то, что сказал ревьюер, и включи autopilot', ['AUTOPILOT'], ['AUTOPILOT']],
+  ['Клиент говорит, что всё сломано: запусти autopilot и почини', ['AUTOPILOT'], ['AUTOPILOT']],
+  ['Как я написал выше, autopilot: почини тесты', ['AUTOPILOT'], ['AUTOPILOT']],
+  ['Почини логгер, который пишет в файл, и запусти ralph', ['RALPLAN'], ['RALPH']],
+  ['Как я уже сказал, запусти ralph', ['RALPLAN'], ['RALPH']],
+  // Polite requests: a negated can-form or a question clause («почему», «зачем») is not a request.
+  ['можешь запустить ralph и починить тесты?', ['RALPLAN'], ['RALPH']],
+  ['Почему ты не можешь запустить autopilot?', [], []],
+  ['не можешь запустить autopilot?', [], []],
+  ['ты не можешь запустить autopilot, пока идут тесты, верно?', [], []],
+  ['Почему вы не можете включить autopilot?', [], []],
+  ['Зачем ты можешь включить autopilot?', [], []],
+];
+
+describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.mjs')])('Russian boundary table in %s', (script) => {
+  it.each(RU_BOUNDARY_CASES)('%s', (prompt, scriptModes, templateModes) => {
+    expect(detectedModes(prompt, script)).toEqual(script === SCRIPT_PATH ? scriptModes : templateModes);
+  });
+});

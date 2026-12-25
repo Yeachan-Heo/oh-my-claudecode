@@ -585,8 +585,10 @@ function isGoverningHeader(line) {
   const sentence = line.trim().split(/(?<=[.!?？])\s+/u).at(-1);
   if (/^\s*(?:пожалуйста[, ]+)?объясни(?:те)?(?!\p{L})/iu.test(sentence) ||
       /^\s*(?:пожалуйста[, ]+)?переведи(?:те)?(?=\s*[:：]|\s+(?:на|с|это|эту|этот|следующую|текст|фразу|пример|инструкцию|команду|сообщение)(?!\p{L}))/iu.test(sentence)) return true;
-  return /^\s*(?:(?:please|can\s+you|could\s+you|would\s+you)[ ,]+)?(?:explain|describe|summari[sz]e|paraphrase|proofread)\b|^\s*(?:(?:please|can\s+you|could\s+you|would\s+you)[ ,]+)?(?:translate|rewrite)(?:\s*[:：]|\s*$|\s+(?:(?:the|this|these|following|an?)\s+)*(?:examples?|instructions?|prompts?|commands?|references?|text|sentences?|messages?|documentation|phrases?|quotes?)\b)/i.test(sentence) ||
-    /\b(?:explain|describe|summari[sz]e|paraphrase|proofread|rewrite|translate)\s+(?:(?:the|this|these|following|an?|each)\s+)*(?:examples?|instructions?|prompts?|commands?|references?|text|sentences?|messages?|documentation|phrases?|quotes?)\b/i.test(sentence);
+  // The verb opens the sentence and stands right before the colon: "Please explain:".
+  if (/^\s*(?:(?:please|can\s+you|could\s+you|would\s+you)[ ,]+)?(?:explain|describe|summari[sz]e|paraphrase|proofread|translate|rewrite)\s*[:：]\s*$/i.test(sentence)) return true;
+  // Otherwise the verb must govern an instruction, example, prompt or text that closes the header ("Rewrite this example instruction:").
+  return /\b(?:explain|describe|summari[sz]e|paraphrase|proofread|translate|rewrite)\s+(?:(?:the|this|these|following|an?|each|that|those|my|your)\s+)*(?:[\p{L}-]+\s+){0,2}(?:instructions?|examples?|prompts?|text)(?:\s+below)?\s*[:：]\s*$/iu.test(sentence);
 }
 function hasGoverningReferenceRequest(text) {
   if (/^\s*(?:пожалуйста[, ]+)?объясни(?:те)?(?!\p{L})/iu.test(text)) return true;
@@ -624,14 +626,18 @@ const INFORMATIONAL_CONTEXT_WINDOW = 80;
 const QUOTED_SPAN_PATTERN =
   /(?<![\d\\])"(?:[^"\\\n]|\\[^\n]){1,400}"|(?<!\\)(?=')(?:(?<![\p{L}\p{N}])|(?<=(?<![\p{L}\p{N}_])(?:[NnEeUu]|[Rr][BbFfTt]?|[BbFfTt][Rr]?)))'(?:[^'\\\n]|\\[^\n]|(?<=[\p{L}\p{N}])'(?=\p{L})){1,400}'(?![\p{L}\p{N}])|“[^”\n]{1,400}”|‘(?:[^’\n]|(?<=[\p{L}\p{N}])’(?=\p{L})){1,400}’|«[^«»\n]+»/gu;
 const REFERENCE_META_PATTERNS = [
-  // Reported speech and a retelling request quote an instruction; they do not ask to run the mode.
-  /(?<![\p{L}\p{N}_])(?:говорит|сказал[аи]?|написал[аи]?|пишет|советуют|перескажи)(?:те)?(?![\p{L}\p{N}_])/iu,
+  // A retelling request quotes an instruction; it does not ask to run the mode.
+  /(?<![\p{L}\p{N}_])перескажи(?:те)?(?![\p{L}\p{N}_])/iu,
   /(?<![\p{L}\p{N}_])в\s+(?:документации|инструкции|руководстве|статье|справке)\s+(?:написано|сказано|указано|говорится|рекомендуется)(?!\p{L})/iu,
   /\b(?:vs\.?|versus|compared\s+to|comparison|compare|article|blog\s+post|documentation|docs?|reference)\b/i,
   /(?:비교|차이|설명|정리|문서|자료|가이드|이\s*(?:글|비교|문서)는|블로그)/u,
   /\b(?:this\s+(?:article|comparison|guide|documentation|doc)|quoted|quote(?:d)?)\b/i,
   /(?:เปรียบเทียบ|ต่างกัน|ความต่าง|เอกสาร|บทความ|ไกด์|คู่มือ|เกี่ยวกับ|เหมือน)/u,
 ];
+// Reported speech quotes an instruction only when its verb ends the clause right before the command:
+// «Он говорит: запусти ralph», «Коллега сказал, что нужно запустить ralph». Other clauses are ordinary text.
+const REPORTED_SPEECH_QUOTE = /(?<![\p{L}\p{N}_])(?:говор(?:ит|ят)|сказал[аи]?|написал[аи]?|пишет|пишут|напишет|советует|советуют|посоветовали)(?:те)?(?:\s*:|\s*,\s*что\s+(?:нужно|надо))/iu;
+const REPORTED_SPEECH_BEFORE_COMMAND = new RegExp(REPORTED_SPEECH_QUOTE.source + '\\s*$', 'iu');
 const REFERENCE_EXPLANATION_PATTERNS = [
   // Korean section labels (conclusion, features, example, summary, pros, cons, explanation). Only the
   // whitespace of the label's own line is skipped: every earlier line break is its own start position.
@@ -787,7 +793,7 @@ function hasRussianQuotedCommand(text, start, end, keyword) {
   return hasRussianActivation(prefix + keyword + text.slice(end, end + INFORMATIONAL_CONTEXT_WINDOW), keyword, prefix.length);
 }
 
-// A straight quote that spans lines is a whole-line quotation: it opens a line, follows a colon or ends a line,
+// A quote that spans lines (straight or curly) is a whole-line quotation: it opens a line, follows a colon or ends a line,
 // and closes at a line end (optionally after punctuation). Any other straight quote is an ordinary mark.
 function isLineWrappedQuote(text, start, end) {
   const linePrefix = text.slice(text.lastIndexOf('\n', start - 1) + 1, start);
@@ -795,7 +801,10 @@ function isLineWrappedQuote(text, start, end) {
   const afterOpen = text.slice(start + 1, openEnd === -1 ? text.length : openEnd);
   const closeEnd = text.indexOf('\n', end);
   const afterClose = text.slice(end, closeEnd === -1 ? text.length : closeEnd);
+  const closeLinePrefix = text.slice(text.lastIndexOf('\n', end - 1) + 1, end - 1);
   const opens = /^[ \t]*$/.test(linePrefix) || /:[ \t]*$/.test(linePrefix) || /^[ \t]*$/.test(afterOpen);
+  // A quote that opens at a line end closes at a line start; a mid-line closing mark leaves the opener stray.
+  if (/^[ \t]*$/.test(afterOpen) && !/^[ \t]*$/.test(closeLinePrefix)) return false;
   return opens && /^[.!?…,;:)\]]*[ \t]*$/.test(afterClose);
 }
 // Line-local masking cannot see balanced quotes spanning several lines.
@@ -819,6 +828,8 @@ function insideWrappedQuote(text, position) {
     let match;
     while ((match = quotes.exec(text))) {
       if (match[0] === "'") {
+        // An apostrophe before a digit ('90s) opens no quotation.
+        if (/^\p{N}/u.test(text.slice(match.index + 1, match.index + 2))) continue;
         if (next < quotes.lastIndex) {
           delimiter.lastIndex = quotes.lastIndex;
           next = delimiter.exec(text)?.index ?? text.length;
@@ -828,7 +839,7 @@ function insideWrappedQuote(text, position) {
         match[0] = text.slice(match.index, quotes.lastIndex);
       }
       // A straight quote spanning lines must be a whole-line quotation; otherwise the scan resumes inside it.
-      if ((match[0][0] === '"' || match[0][0] === "'") && match[0].includes('\n') &&
+      if ('"\'“‘'.includes(match[0][0]) && match[0].includes('\n') &&
           !isLineWrappedQuote(text, match.index, match.index + match[0].length)) {
         quotes.lastIndex = match.index + 1;
         next = -1;
@@ -916,7 +927,7 @@ function looksLikeReferenceContent(text) {
 }
 
 function classifyReferenceContent(text) {
-  const hasReferenceMeta = REFERENCE_META_PATTERNS.some((pattern) => pattern.test(text));
+  const hasReferenceMeta = REFERENCE_META_PATTERNS.some((pattern) => pattern.test(text)) || REPORTED_SPEECH_QUOTE.test(text);
   const hasExplanationShape = REFERENCE_EXPLANATION_PATTERNS.some((pattern) => pattern.test(text));
   const hasAnyModeMention = countDistinctModeReferences(text) >= 1;
   const hasMultipleModeMentions = countDistinctModeReferences(text) >= 2;
@@ -968,12 +979,16 @@ function hasRussianActivation(context, keyword, offset) {
     // «Давай» proposes the action after the target, which may be a shutdown.
     if (/^давай(?:те)?\s/iu.test(match[0]) &&
         /^[ \t]+(?:пока[ \t]+)?(?:выключим|отключим|остановим|отменим|выключать|отключать|останавливать|отменять)(?![\p{L}\p{N}_])/iu.test(masked.slice(offset + keyword.length))) continue;
+    // A polite can-form inside a question clause is part of the question.
+    if (/^(?:можешь|можете|сможешь|сможете)$/iu.test(match[1] ?? '') && OMC_RU_QUESTION_CLAUSE_BEFORE.test(masked.slice(0, match.index))) continue;
     // Scan the bounded prefix only for a matching modal, not at every word boundary.
     if (match[1] && /(?<![\p{L}\p{N}_])(?:если\s(?:[^,;.!?]|\.(?=[\p{L}\p{N}_]))*|не\s+(?:очень|особо|совсем|слишком)\s+)$/iu.test(masked.slice(0, match.index))) continue;
     // A reference can report an imperative as well as a modal instruction.
     const { from } = omcRuSpan(masked, match.index, match.index, /[;.!?]/u);
     const source = masked.slice(from, match.index);
-    return !REFERENCE_META_PATTERNS.some(pattern => pattern.test(source));
+    // A modal word starts the match, so its clause ends with that word.
+    const clause = match[1] ? `${source}${match[1]} ` : source;
+    return !REFERENCE_META_PATTERNS.some(pattern => pattern.test(source)) && !REPORTED_SPEECH_BEFORE_COMMAND.test(clause);
   }
   return false;
 }
@@ -1583,7 +1598,9 @@ const AUTOPILOT_FOREIGN_VERB_BEFORE = /(?<![\p{L}\d])(?:usa|usar|utiliza|utiliza
 // followed by a verb, then an optional the/a/my/our/your. Allow commas after please ("please, use").
 const AUTOPILOT_ACTIVATION_BEFORE = /(?<![\p{L}\d])(?:(?:please|let['']?s|i\s+(?:want|need|would\s+like)(?:\s+to)?)[\s,]+(?:(?:use|run|start|enable|activate|invoke|trigger|launch|engage|initiate|begin|kick\s+off|fire\s+up|spin\s+up|turn\s+on|switch\s+to|go(?:\s+with|\s+for)?|set)\s+)?|(?:use|run|start|enable|activate|invoke|trigger|launch|engage|initiate|begin|kick\s+off|fire\s+up|spin\s+up|turn\s+on|switch\s+to|go(?:\s+with|\s+for)?|set)\s+)(?:(?:the|a|my|our|your)\s+)?$/iu;
 // A polite Russian request ("можешь запустить autopilot ...?") is an affirmative request, not a question.
-const OMC_RU_POLITE_ACTIVATION_BEFORE = /(?<![\p{L}\p{N}_])(?:можешь|можете|сможешь|сможете|мог(?:ла|ли)?[ \t]+бы|прошу)[ \t]+(?:запустить|запускать|включить|включать|врубить|активировать|подключить|использовать)[ \t]+(?:пожалуйста[ \t]+)?(?:режим[ \t]+)?$/iu;
+const OMC_RU_POLITE_ACTIVATION_BEFORE = /(?<![\p{L}\p{N}_])(?:(?<!(?<![\p{L}\p{N}_])не[ \t]+)(?:можешь|можете|сможешь|сможете)|мог(?:ла|ли)?[ \t]+бы|прошу)[ \t]+(?:запустить|запускать|включить|включать|врубить|активировать|подключить|использовать)[ \t]+(?:пожалуйста[ \t]+)?(?:режим[ \t]+)?$/iu;
+// A question clause («Почему ты … можешь …?», «Зачем …») is a question, not a polite request.
+const OMC_RU_QUESTION_CLAUSE_BEFORE = /(?<![\p{L}\p{N}_])(?:почему|зачем)(?![\p{L}\p{N}_])[^.!?;\n]*$/iu;
 // "do not stop using autopilot" asks to keep it running, so the negation does not cancel it.
 const AUTOPILOT_KEEP_USING_BEFORE = /(?<![\p{L}\d])(?:don['’]?t|do\s+not|never)\s+(?:ever\s+)?(?:stop|quit)\s+using\s+$/iu;
 // The separable form "turn autopilot on" / "switch autopilot on": "turn" or "switch" before the alias and "on" right after it.
@@ -1642,7 +1659,7 @@ function hasExplicitAutopilotInvocationContext(text, position, keywordLength, ke
   const nestedQuestion = sentenceEnd !== null
     && ((sentenceEnd[0].length > 1 && !/^[ \t]*$/.test(afterEnd)) || /^[ \t]+\p{Ll}/u.test(afterEnd));
   if (sentenceEnd && sentenceEnd.index < lineEnd && sentenceEnd[0][0] === '?' && !nestedQuestion && !AUTOPILOT_REQUEST_START.test(clauseHead) && !AUTOPILOT_ACTIVATION_BEFORE.test(tail) &&
-      !OMC_RU_POLITE_ACTIVATION_BEFORE.test(tail)) {
+      (!OMC_RU_POLITE_ACTIVATION_BEFORE.test(tail) || OMC_RU_QUESTION_CLAUSE_BEFORE.test(tail))) {
     // A separate question can follow a command, but «Вопрос: …; или …?» is one question.
     const { masked, start } = getKeywordLine(text, position);
     const offset = position - start;
