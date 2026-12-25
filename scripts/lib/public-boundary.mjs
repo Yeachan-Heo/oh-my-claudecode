@@ -1246,9 +1246,10 @@ function contentWrites(command, cwd) {
   let unplaced = false;
   const judge = {
     ...claimJudge,
-    keep: (kind) => kind !== 'metadata' && kind !== 'moved',
+    home: homedir(), // a cd to ~ is followed by this judge only
+    keep: (kind) => kind !== 'metadata' && kind !== 'moved' && kind !== 'removed',
     unknown: (_value, _strict, _dir, kind) => {
-      if (kind !== 'metadata' && kind !== 'moved') unplaced = true;
+      if (kind !== 'metadata' && kind !== 'moved' && kind !== 'removed' && kind !== 'feed') unplaced = true;
       return null;
     },
   };

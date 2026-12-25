@@ -511,6 +511,32 @@ describe('public boundary guard: git push', () => {
   });
 });
 
+describe('public boundary guard: reads, removals and a cd to the home directory', () => {
+  // A command that only prints or reads, or that removes a file, writes no content into a place the guard cannot tell. A cd to the
+  // home directory is followed for the content writes, so a write after it is placed in the home directory.
+  const body = () => join(tmp, 'body.md');
+  const run = (command: string) => reasonOf(bash(command));
+
+  beforeAll(() => {
+    mkdirSync(join(homeDir, 'repo'), { recursive: true });
+    writeFileSync(join(homeDir, 'repo', 'body.md'), 'Zmiana w dokumentacji.\n');
+    writeFileSync(body(), 'Zmiana w dokumentacji.\n');
+  });
+
+  it('lets a send through when a printing command, a read or a removal comes before it', () => {
+    expect(run(`echo "exit $?"; gh pr create -F ${body()}`)).toBeNull();
+    expect(run(`cd ~/repo && git push && echo ok && gh pr create -F body.md`)).toBeNull();
+    expect(run(`cd ~/repo && find . -name x && gh pr create -F body.md`)).toBeNull();
+    expect(run(`gh pr create -F ${body()} && rm -f "$tmp"`)).toBeNull();
+    expect(run(`cd ~/repo && gh pr create -F body.md && rm body.md`)).toBeNull();
+    expect(run(`cd ~/repo && npm test > test.log && gh pr create -F ${body()}`)).toBeNull();
+  });
+
+  it('still refuses a send whose body file is written by a heredoc after a cd to the home directory', () => {
+    expect(run('cd ~/repo && cat > body.md <<EOF\nZmiana\nEOF\ngh pr create -F body.md')).not.toBeNull();
+  });
+});
+
 describe('public boundary guard: an invalid publicBoundary section', () => {
   afterEach(() => writeConfig({}));
 

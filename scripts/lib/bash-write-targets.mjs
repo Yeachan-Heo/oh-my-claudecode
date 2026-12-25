@@ -34,6 +34,7 @@ const MAX_WRITE_DEPTH = 6; // nested bash -c, eval, ssh, here-documents and find
 const WRITE_SHELLS = new Set(['bash', 'sh', 'dash', 'zsh', 'ksh', 'ash']);
 const WRITE_FEEDERS = new Set(['echo', 'printf', 'ls', 'find', 'readlink', 'realpath']); // commands whose arguments become the input of the next command in a pipe (xargs)
 const FIND_REFERENCE = /^-(?:newer|anewer|cnewer|samefile|newer[acmBt][acmBt])$/; // find tests whose argument is a file to compare with, not a file found
+const WRITE_REMOVES = new Set(['rm', 'unlink', 'rmdir']); // commands that remove their operands: kind 'removed', which leaves no content to write
 const CRYPTSETUP_READ = new Set(['isLuks', 'luksDump', 'luksHeaderBackup', 'status', 'benchmark', 'tcryptDump', 'bitlkDump', 'fvault2Dump']); // the actions that only read a device (luksHeaderBackup writes only its --header-backup-file, which is checked; luksUUID reads too, without --uuid)
 // A key source (random bytes and stdin) is exempt only at the key position of cryptsetup: the operand after the device, only in CRYPTSETUP_KEY_FILE_ACTIONS; the device itself is never exempt.
 const CRYPTSETUP_KEY_SOURCE = new Set(['/dev/urandom', '/dev/random', '/dev/stdin']);
@@ -72,7 +73,8 @@ function take(finding) {
 // The path that the judge keeps for a write named by value, or null. The kinds: 'changed' (the path), 'metadata' (the path of a mode, owner, ACL or
 // time change, see WRITE_METADATA), 'changedIn' (the path or the directory
 // that a copy enters), 'lexical' (the text of an absolute path, no link resolved), 'written' (a redirect, tee or dd), 'moved' (the source of a mv,
-// which the move takes away). The judge's `unknown` gets the kind too, and
+// which the move takes away), 'feed' (a word that echo, printf, ls, find, readlink or realpath prints, or the start of find: only read, so no write
+// unless a pipe hands it on), 'removed' (the target of rm, unlink or rmdir). The judge's `unknown` gets the kind too, and
 // answers a relative path after a cd that cannot be followed; it is a finding only under strict.
 function judged(kind, value, follow, resolve, strict) {
   const p = activeJudge.locate(value, follow, resolve, scanCwd);
@@ -82,6 +84,7 @@ function judged(kind, value, follow, resolve, strict) {
 const changed = (value, follow = true, strict = false) => judged('changed', value, follow, true, strict);
 const changedIn = (value, follow = true, strict = false) => judged('changedIn', value, follow, true, strict);
 const lexicalIn = (value) => judged('lexical', value, true, false, false);
+const feedIn = (value) => judged('feed', value, true, true, false);
 const written = (value) => judged('written', value, true, true, false);
 const protectedDir = (cwd) => activeJudge.protectedDir(cwd);
 
@@ -99,6 +102,7 @@ function changeDir(name, args) {
   let i = 0;
   while (i < args.length && args[i].startsWith('-') && args[i] !== '-') if (args[i++] === '--') break;
   const target = args[i];
+  if (activeJudge.home !== undefined && (target === '~' || target?.startsWith('~/'))) { scanCwd = absoluteDir(activeJudge.home + target.slice(1)); return; } // only the content judge follows a home directory
   if (target === undefined || target === '-' || target.includes('\u0000') || /^[~+-]/.test(target)) scanCwd = null; // HOME, OLDPWD, a variable, a substitution, the stack of pushd
   else if (target === '') return;
   else if (isAbsolutePath(target)) scanCwd = absoluteDir(target);
@@ -727,7 +731,7 @@ function writeCommand(name, args, fed, depth) {
     const { opts, operands: all } = splitArgs(args, WRITE_EVERY_OPERAND[name]);
     const operands = activeJudge.namesEntries && MODE_OPERAND.has(name) && !opts.includes('--reference') && !modeGivenAsOption(name, opts) ? all.slice(1) : all;
     const follow = !WRITE_ACTS_ON_LINK.has(name) && !(WRITE_NO_DEREF.has(name) && changesLinkItself(opts, name));
-    const kind = WRITE_METADATA.has(name) ? 'metadata' : 'changed';
+    const kind = WRITE_METADATA.has(name) ? 'metadata' : WRITE_REMOVES.has(name) ? 'removed' : 'changed';
     for (const p of operands) {
       const d = judged(kind, p, follow, true, true);
       const f = d ? take({ what: name, path: d }) : null;
@@ -818,7 +822,7 @@ function writeCommand(name, args, fed, depth) {
       if (a === '!' || a === '(' || (a.startsWith('-') && !/^-[HLP]$|^-O\d$/.test(a))) break;
       if (!a.startsWith('-')) starts.push(a);
     }
-    const start = starts.map((d) => changedIn(d, args.some((a) => a === '-L' || a === '-H'))).find(Boolean) ?? null;
+    const start = starts.map((d) => judged('feed', d, args.some((a) => a === '-L' || a === '-H'), true, false)).find(Boolean) ?? null;
     for (let k = i; k < args.length; k++) {
       const a = args[k];
       // The claim judge names no start directory: -delete and -exec act on the entries the walk finds, which it cannot name.
@@ -1038,7 +1042,7 @@ function scanTokens(tokens, heredocs, depth) {
       words.push(text);
       if (t.parts.length === 1 && t.parts[0].kind === 'lit' && WRITE_OPENERS.has(text)) afterPipe = false; // a group or a condition after a pipe starts a list of its own, where time is the keyword again
       if (baseName(text) === 'find') isFind = true;
-      if (!(isFind && FIND_REFERENCE.test(words[words.length - 2] ?? ''))) wordDev ??= words.length > 1 && WRITE_FEEDERS.has(baseName(words[0])) ? changedIn(text) : lexicalIn(text); // the file after find -newer is only compared with; the arguments of a feeder are read from the directory in force
+      if (!(isFind && FIND_REFERENCE.test(words[words.length - 2] ?? ''))) wordDev ??= words.length > 1 && WRITE_FEEDERS.has(baseName(words[0])) ? feedIn(text) : lexicalIn(text); // the file after find -newer is only compared with; the arguments of a feeder are read from the directory in force
       continue;
     }
     if (t.type !== 'redir') continue;
