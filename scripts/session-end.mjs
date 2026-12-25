@@ -2,7 +2,6 @@
 /* global console, process */
 import { readSessionEndFrame } from './lib/stdin.mjs';
 import { recordSessionEnded } from './lib/coordinator-events.mjs';
-import { offRecordMarkedSync } from './lib/off-record-gate.mjs';
 import { startObserverInBackground } from './lib/observer-launch.mjs';
 import { closeEvents, markSessionEnded, observationsOn, openEvents } from './lib/observation-store.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
@@ -61,23 +60,18 @@ export async function runSessionEndHook() {
   // The observer of the project turns the queued tool calls of this session into observations, in the background.
   await recordSessionEnd(frame.value.cwd, frame.value.session_id);
   startObserverInBackground({ directory: frame.value.cwd });
-  // The wiki capture intent is sealed first. The core bootstrap below starts the one worker, after both intents are durable.
+  // The manifest still has a wiki producer: it is sealed with no work, so the worker does not wait for it.
   // An exception in one part does not skip the other. The run.cjs budget ending the process does skip the rest.
   try {
-    // Use the seal primitives directly: the shipped wiki bootstrap can spawn
-    // its own worker on installs that have not rebuilt dist.
-    const [{ sealWikiManifest }, { buildWikiSessionEndCaptureIntent }, { resolveToWorktreeRoot }] = await Promise.all([
+    // Use the seal primitives directly, not a bootstrap that could start its own worker.
+    const [{ sealWikiManifest }, { resolveToWorktreeRoot }] = await Promise.all([
       import('../dist/hooks/session-end/cleanup-manifest.js'),
-      import('../dist/hooks/wiki/session-hooks.js'),
       import('../dist/lib/worktree-paths.js'),
     ]);
     const cwd = resolveToWorktreeRoot(frame.value.cwd);
-    const sessionId = frame.value.session_id;
-    // An off-record session (OMC_OFF_RECORD=1) gets no wiki capture intent.
-    const intent = offRecordMarkedSync(sessionId) ? null : buildWikiSessionEndCaptureIntent({ cwd, session_id: sessionId });
-    sealWikiManifest(cwd, sessionId, intent ?? undefined);
+    sealWikiManifest(cwd, frame.value.session_id, undefined);
   } catch (error) {
-    console.error('[session-end] Wiki capture intent not sealed:', error?.message ?? error);
+    console.error('[session-end] Wiki producer not sealed:', error?.message ?? error);
   }
   try {
     // With no loaded module the property read throws, and the catch prints the fallback.

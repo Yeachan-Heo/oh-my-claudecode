@@ -262,8 +262,6 @@ export interface WikiLintReport {
 
 /** Wiki configuration (from .omc-config.json). */
 export interface WikiConfig {
-  /** Whether auto-capture is enabled at session end (default: true) */
-  autoCapture: boolean;
   /** Days after which a page is considered stale (default: 30) */
   staleDays: number;
   /** Maximum page content size in bytes before lint warns (default: 10240) */
@@ -272,7 +270,6 @@ export interface WikiConfig {
 
 /** Default wiki configuration. */
 export const DEFAULT_WIKI_CONFIG: WikiConfig = {
-  autoCapture: true,
   staleDays: 30,
   maxPageSize: 10_240, // 10KB
 };

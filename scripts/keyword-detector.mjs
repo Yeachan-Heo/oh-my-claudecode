@@ -2315,7 +2315,7 @@ const NO_RECALL_NOTE = 'OMC: no-recall: no learned skills for this prompt.';
 function recordHelpReason(offRecord) {
   return [
     'OMC record commands (OMC_OFF_RECORD=1). Write one on the first line of a prompt:',
-    '- omc: off-record: this session sends nothing out and writes no <remember> entry or wiki capture',
+    '- omc: off-record: this session sends nothing out and writes no <remember> entry.',
     '- omc: on-record: this session sends again',
     '- omc: no-recall <prompt>: no learned skills for this prompt',
     '- omc: help: this list',

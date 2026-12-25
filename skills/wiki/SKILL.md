@@ -59,9 +59,6 @@ Pages are organized by category: `architecture`, `decision`, `pattern`, `debuggi
 ## Cross-References
 Use `[[page-name]]` wiki-link syntax to create cross-references between pages.
 
-## Auto-Capture
-At session end, significant discoveries are automatically captured as session-log pages. Configure via `wiki.autoCapture` in `.omc-config.json` (default: enabled).
-
 ## Hard Constraints
 - NO vector embeddings — query uses keyword + tag matching only
 - Wiki pages are git-ignored by default (`.omc/wiki/` is project-local)
