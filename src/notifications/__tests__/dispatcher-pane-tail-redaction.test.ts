@@ -62,4 +62,22 @@ describe('pane tail leaving the machine', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(sentBodies(fetchMock)).not.toContain(SECRET);
   });
+
+  it('a generic webhook body masks every string of the ask-user-question prompts', async () => {
+    const fetchMock = stubFetch();
+    const payload = {
+      ...panelPayload(),
+      askUserQuestionPrompts: [
+        {
+          question: `Use ${SECRET} here?`,
+          header: `Token ${SECRET}`,
+          options: [{ label: SECRET, description: `key ${SECRET}` }],
+          multiSelect: false,
+        },
+      ],
+    } as unknown as NotificationPayload;
+    await sendWebhook({ enabled: true, url: 'https://hooks.example.com/omc' }, payload);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(sentBodies(fetchMock)).not.toContain(SECRET);
+  });
 });
