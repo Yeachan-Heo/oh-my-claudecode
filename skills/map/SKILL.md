@@ -119,18 +119,30 @@ Read the selected recipe before following it. Report its named unavailable-host 
 
 ## Drive a PR to merge-ready
 
-For one open PR. Every read is an explicit step: no polling, no watcher, no merge, no rebase, no force-push, no review approval.
+For one open PR. Explicit steps only: no polling, no watcher, no merge, no rebase, no force-push, no review approval, no draft-to-ready switch.
 
-1. Read the gates once. Set `$root` to the installed package root and run:
+1. Read the gates. Set `$root` to the installed package root. Keep the observation in a file outside the repo and delete it when the run ends:
    ```sh
-   node "$root/dist/features/watch-pr/capture-cli.js" --repo OWNER/REPO --pr N > observation.json
-   node "$root/dist/features/watch-pr/cli.js" --status-only --input observation.json
+   obs=$(mktemp "${TMPDIR:-/tmp}/omc-watch-pr.XXXXXX")
+   node "$root/dist/features/watch-pr/capture-cli.js" --repo OWNER/REPO --pr N > "$obs"
+   node "$root/dist/features/watch-pr/cli.js" --status-only --input "$obs"
    ```
-   In a source checkout, run `node --import tsx src/features/watch-pr/capture-cli.ts` and `node --import tsx src/features/watch-pr/cli.ts` with the same arguments. Capture prints the observation; the status step prints the verdict. Exit 0 is clear, 2 conflicts, 3 unresolved threads, 4 CI blockers, 5 waiting, 6 other gates, 7 query failure, 1 invalid input. A nonzero exit is not readiness.
-2. Fix one blocker at a time, in this order: conflicts, review threads, CI. Check that the checkout sits on the observed head before any change. Conflicts go to `fix-merge-conflicts`, merge commit only (no rebase, no force-push). Threads: `get-pr-comments` triages, then `execute` makes the fix. CI: `fix-ci`.
-3. After each fix, read the gates again. Never act on an earlier observation.
-4. Stop when the verdict is clear (report merge-ready; the human decides the merge) or a person must decide: missing required approval, a conflict on a branch you do not own, a query failure, or a blocker that a fix did not clear. Report the head, the verdict, and the blockers.
-5. Gates no code fixes: BEHIND means the branch lacks the base's newest commits; bring them in with a merge commit on the owned checkout, then read again. A draft waits; marking it ready needs the user's acceptance. Pending checks and unknown mergeability wait. Missing required approval waits; never approve.
+   A source checkout runs `node --import tsx` on `src/features/watch-pr/capture-cli.ts` and `cli.ts` with the same arguments. If capture exits nonzero, stop: report `reason` and `detail` from `$obs`; do not run status. Status exit codes: 0 clear, 2 conflicts, 3 unresolved threads, 4 CI blockers, 5 waiting, 6 other gates, 7 query failure, 1 invalid input. A nonzero exit is not readiness.
+2. Check that the checkout sits on the observed head. Then take the first step that matches, in this order. Snapshots are the PR rows in `$obs`.
+   - Conflict (exit 2, or `mergeable` CONFLICTING): `fix-merge-conflicts`, merge commit only.
+   - BEHIND (a snapshot with `mergeStateStatus` BEHIND, even when status exits 3): merge the base branch into the own branch with a merge commit. A conflict in that merge is a conflict step. Status reports BEHIND only after threads, so read the snapshot.
+   - Threads not yet fixed in this run (exit 3): `get-pr-comments` triages, then `execute` makes the fix. Replies and resolutions need the owner's consent.
+   - CI (exit 4, or a snapshot check in `fail` or `cancel`): `fix-ci`.
+3. After each fix, commit what the fix left uncommitted and `git push` the PR's own branch; never `--force`. A refused push: stop and report. Under `OMC_FLEET=1`, record each conflict or thread lane that ran: `omc fleet record --repo HOST/OWNER/REPO --pr N --round K --verdict progress|blocked|failed`, K as `fix-ci` defines it. CI lanes are recorded by `fix-ci`. Then read the gates again; never act on an earlier observation.
+4. A thread this run fixed and pushed, still open only for its close, goes into the report and does not hold CI. Then read CI from the snapshot: pending or unavailable checks wait; a failed check is a CI step.
+5. Stop and report the head, verdict, and blockers when:
+   - clear: merge-ready; the human decides the merge;
+   - exit 5: waiting; no retry;
+   - exit 7 with `failure.kind` `checks-unavailable` right after your own push: report waiting for checks; no retry. Any other exit 7: report `failure.detail`;
+   - exit 6 with no BEHIND left: missing approval or changes requested; never approve;
+   - a conflict on a branch you do not own;
+   - a blocker that one fix did not clear;
+   - a draft: marking it ready needs the user's acceptance.
 
 ## Rules
 
