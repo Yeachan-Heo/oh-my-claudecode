@@ -1882,8 +1882,13 @@ const secretScanHint = () => {
 const LOAD_IMPORT_TIMEOUT_MS = 15_000;
 const LOAD_MCP_TIMEOUT_MS = 10_000;
 const firstLine = (text) => String(text ?? '').trim().split('\n')[0];
-// Why a child process failed: the error code of a spawn or a timeout, else the first line it wrote to stderr.
-const failureOf = (result) => (result.error ? result.error.code : firstLine(result.stderr) || `exit ${result.status}`);
+// Why a child process failed: the error code of a spawn or a timeout, else the line of its stderr that names the error (the first
+// line is often a location), else the exit status.
+const failureOf = (result) => {
+  if (result.error) return result.error.code;
+  const named = String(result.stderr ?? '').split('\n').find((line) => /Error\b/.test(line));
+  return named?.trim() || firstLine(result.stderr) || `exit ${result.status}`;
+};
 // The plugin files that hooks/hooks.json names through ${CLAUDE_PLUGIN_ROOT}, relative to the package root.
 const hookFiles = () => {
   const config = readJson(path.join(SCRIPT_ROOT, 'hooks', 'hooks.json'));
