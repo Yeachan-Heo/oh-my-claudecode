@@ -2077,11 +2077,17 @@ async function absorbedAdvisoryMessages(location, sessionId) {
 
 // The rescan and the wiki index share one write child. The child is kept for wiki only when the rescan answers within its budget.
 // A rescan that runs past it is disconnected, so the child releases the lock it holds, and wiki gets a child of its own. Null when
-// the rescan is refused.
+// the rescan is refused or its send throws: the step then gives no result, as settledStep does, and wiki gets a child of its own.
 async function absorbedRescan(directory, sessionId) {
   if (!stepHasBudget(ABSORBED_STEP_BUDGET_MS)) return null;
   const child = forkAdvisoryChild();
-  if (await sendAdvisoryStep(child, 'rescan', { directory, sessionId }, ABSORBED_STEP_BUDGET_MS)) return child;
+  let answered = null;
+  try {
+    answered = await sendAdvisoryStep(child, 'rescan', { directory, sessionId }, ABSORBED_STEP_BUDGET_MS);
+  } catch {
+    // A throw from child.send is a refused rescan. The child is disconnected below, so it does not keep the hook alive.
+  }
+  if (answered) return child;
   disconnectAdvisoryChild(child);
   return null;
 }

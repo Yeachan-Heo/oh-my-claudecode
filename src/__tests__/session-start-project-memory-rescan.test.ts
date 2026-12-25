@@ -50,13 +50,39 @@ describe("session-start with stale project memory", () => {
     withProject((projectDir, runHook) => {
       const moduleDir = join(projectDir, "dist", "hooks", "project-memory");
       mkdirSync(moduleDir, { recursive: true });
-      // The rescan answers, then its child exits: wiki finds the child gone and gets its index from a child of its own.
-      writeFileSync(join(moduleDir, "index.js"), "exports.registerProjectMemoryContext = async () => { setTimeout(() => process.exit(0), 50); };");
+      // The rescan answers, then its child exits at once: wiki finds the child gone and gets its index from a child of its own.
+      writeFileSync(join(moduleDir, "index.js"), "exports.registerProjectMemoryContext = async () => { setImmediate(() => process.exit(0)); };");
       mkdirSync(join(projectDir, ".omc", "wiki"), { recursive: true });
       writeFileSync(join(projectDir, ".omc", "wiki", "setup-notes.md"), "---\ntitle: Setup notes\ncategory: setup\n---\n\nBuild with pnpm.\n");
       writeFileSync(join(projectDir, ".omc", "wiki", "index.md"), "# Wiki Index\n\n## setup\n\n- [Setup notes](setup-notes.md) - Build with pnpm.\n");
       expect(runHook(projectDir)).toContain("[LLM Wiki: 1 pages at .omc/wiki/]");
     }));
+
+  it("shows the wiki index when sending the rescan throws", () =>
+    withProject((projectDir, runHook) => {
+      const moduleDir = join(projectDir, "dist", "hooks", "project-memory");
+      mkdirSync(moduleDir, { recursive: true });
+      writeFileSync(join(moduleDir, "index.js"), "exports.registerProjectMemoryContext = async () => {};");
+      // The send of the rescan child throws: no rescan result, so wiki gets a child of its own and the hook still ends.
+      writeFileSync(join(projectDir, "send-throws.cjs"), `
+        const childProcess = require("node:child_process");
+        const fork = childProcess.fork;
+        childProcess.fork = function (...args) {
+          const child = fork.apply(this, args);
+          const send = child.send;
+          child.send = function (message, ...rest) {
+            if (message?.step === "rescan") throw new Error("send refused");
+            return send.call(this, message, ...rest);
+          };
+          return child;
+        };
+        require("node:module").syncBuiltinESMExports();
+      `);
+      mkdirSync(join(projectDir, ".omc", "wiki"), { recursive: true });
+      writeFileSync(join(projectDir, ".omc", "wiki", "setup-notes.md"), "---\ntitle: Setup notes\ncategory: setup\n---\n\nBuild with pnpm.\n");
+      writeFileSync(join(projectDir, ".omc", "wiki", "index.md"), "# Wiki Index\n\n## setup\n\n- [Setup notes](setup-notes.md) - Build with pnpm.\n");
+      expect(runHook(projectDir)).toContain("[LLM Wiki: 1 pages at .omc/wiki/]");
+    }, { NODE_OPTIONS: "--require=./send-throws.cjs" }));
 
   it("lets a timed-out rescan release its lock in finally", () =>
     withProject(async (projectDir, runHook) => {
