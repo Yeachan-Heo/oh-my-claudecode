@@ -127,8 +127,10 @@ function summarySpawnCount(): number {
 describe('[D03763] HUD session summary spawn guard across HUD processes (s5959-n2)', () => {
   let tempRoot = '';
 
-  beforeEach(() => {
+  beforeEach(async () => {
     tempRoot = mkdtempSync(join(tmpdir(), 's5959n2-hud-'));
+    const { getOmcRoot } = await import('../../lib/worktree-paths.js');
+    vi.mocked(getOmcRoot).mockReturnValue(join(tempRoot, '.omc'));
     spawnMock.mockClear();
     vi.spyOn(console, 'log').mockImplementation(() => undefined);
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
