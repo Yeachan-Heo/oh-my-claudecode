@@ -90,6 +90,7 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
 
 // Repo-level scripts a skill tells the user to run from the repository or plugin root, by skill name.
 const REPO_ROOT_LINKS: Partial<Record<string, string[]>> = {
+  browser: ['scripts/browser-mcp.mjs'],
   'design-extract': ['scripts/', 'scripts/cluster-colors.mjs', 'scripts/extract-tokens.mjs'],
   figma: ['scripts/figma-skills.mjs'],
   'prompt-craft': ['scripts/tool-prompt-probe.mjs'],

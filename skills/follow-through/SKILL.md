@@ -17,7 +17,7 @@ Stored secrets, secret-like values and (with `OMC_PRIVATE_TAGS=1`) `<private>` b
 - `sources` name one platform only (all `tg:` or all `dc:`). `ownerId` is one platform's id, so `batch` and `scan` refuse a mix.
 - Messages are captured by the reply listener, and it reads one chat per platform: `tg:` the `telegramChatId`, `dc:` the `discordChannelId`, `sl:` the `slackChannelId`, `lk:` the `feishuChatId`. Other sources are never captured. At daemon start a `WARN` line names each source it does not read. The owner must be on the platform's authorized list (`authorizedDiscordUserIds`, `authorizedSlackUserIds`, `authorizedFeishuOpenIds`): with an empty list nothing is captured from that platform, and the `WARN` line names its sources. `sl:` also needs a runtime with a global `WebSocket`.
 - The reply listener must be configured (`buildDaemonConfig` returns nothing without it), or no message is captured.
-- Capture stores each message once, also after a listener restart.
+- Each message is captured once, also after a listener restart.
 
 ## Procedure
 
@@ -28,8 +28,8 @@ Stored secrets, secret-like values and (with `OMC_PRIVATE_TAGS=1`) `<private>` b
 
 ## Other operations
 
-- `omc commitments accept <id>`: the entry becomes `open` and one confirmation is sent to its source chat. A proposal is accepted once; a second `accept` is refused.
-- `omc commitments done <id>`: an open commitment the owner has kept becomes `done`. The entry stays in the ledger.
+- `omc commitments accept <id>`: the entry becomes `open` and one confirmation is sent to its source chat. A second `accept` is refused.
+- `omc commitments done <id>`: a kept open commitment becomes `done` and stays in the ledger.
 - Date or text changed: `omc commitments correct <id> --due YYYY-MM-DD` keeps the id and adds a revision.
 - Not a commitment: `omc commitments reject <id>`. The source is never proposed again.
 - Stop intake: `omc commitments pause --all`; restart with `resume --all`. A pause made while `scan` waits for the model refuses its answer; the messages stay unread for the next run.
@@ -37,4 +37,4 @@ Stored secrets, secret-like values and (with `OMC_PRIVATE_TAGS=1`) `<private>` b
 
 Exit codes: 1 the switch is off, 2 refused (unknown id, other owner, source not in `followThrough.sources`, source not in the inbox or not sent by the owner, bad date, no `ownerId`, mixed platforms, wrong state for the change), 3 intake paused, 4 `accept` saved the change but the confirmation did not reach the source chat. On 4 the commitment is already `open`: do not run `accept` again, and tell the owner the confirmation is missing.
 
-Unattended runs use `omc commitments scan`, which applies the same rules through `claude -p`. The model runs with no tools, no MCP servers and no settings.
+Unattended runs use `omc commitments scan`: the same rules through `claude -p`. The model gets no tools, MCP servers or settings.

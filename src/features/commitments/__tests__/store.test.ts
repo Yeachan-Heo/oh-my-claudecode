@@ -185,9 +185,11 @@ describe("commitment store", () => {
 
   it("refuses text longer than 500 characters and accepts exactly 500", () => {
     const store = emptyStore();
-    expect(() => proposeEntry(store, { source: "tg:1:42", text: "a".repeat(501), owner: "42" }, policy, NOW)).toThrow(CommitmentError);
+    // Short words: one unbroken run of letters is masked as a secret-like value before the length check.
+    const text = (length: number) => "a ".repeat(length).slice(0, length - 1) + "b";
+    expect(() => proposeEntry(store, { source: "tg:1:42", text: text(501), owner: "42" }, policy, NOW)).toThrow(CommitmentError);
     expect(store.commitments).toEqual([]);
-    expect(proposeEntry(store, { source: "tg:1:42", text: "a".repeat(500), owner: "42" }, policy, NOW).created).toBe(true);
+    expect(proposeEntry(store, { source: "tg:1:42", text: text(500), owner: "42" }, policy, NOW).commitment.text).toHaveLength(500);
   });
 
   it("refuses a ledger file that is not JSON instead of starting empty", () => {

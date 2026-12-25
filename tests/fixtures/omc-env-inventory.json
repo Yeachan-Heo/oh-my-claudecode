@@ -1454,10 +1454,6 @@
       "class": "internal"
     },
     {
-      "name": "OMC_OBSERVATIONS",
-      "class": "public"
-    },
-    {
       "name": "OMC_OBSERVER",
       "class": "public"
     },
@@ -1671,6 +1667,10 @@
     },
     {
       "name": "OMC_PROXY_TRANSPARENT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PUBLIC_BOUNDARY",
       "class": "public"
     },
     {
