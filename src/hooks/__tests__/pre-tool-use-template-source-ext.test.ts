@@ -138,6 +138,7 @@ describe('pre-tool-use template Monitor commands', () => {
     'sudo -n tmux split-window',
     "# don't stop\ntmux split-window\necho 'ok'",
     "echo can\\'t; tmux split-window; echo 'x'",
+    "cat > n.md <<'EOF'\ndon't\nEOF\ntmux split-window -P -F '#{pane_id}'",
   ])('denies the worker tmux command %s without stopping the turn', (command) => {
     const output = runPreToolUseHookRaw('Bash', { command }, process.cwd(), worker);
     expect(output.continue).toBe(true);
@@ -152,6 +153,7 @@ describe('pre-tool-use template Monitor commands', () => {
     'echo "a && tmux new-window"',
     'echo \'tmux\' split-window',
     "printf '%s' 'env tmux neww'",
+    "cat <<'EOF' > n.md\ndon't\nEOF",
   ])('lets the plain text %s through the worker tmux guard', (command) => {
     const output = runPreToolUseHookRaw('Bash', { command }, process.cwd(), worker);
     expect(output.hookSpecificOutput?.permissionDecision).not.toBe('deny');

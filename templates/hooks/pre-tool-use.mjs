@@ -561,8 +561,13 @@ const WORKER_SHELL_STRING_PATTERN = new RegExp(
   'g',
 );
 
+// Blanking cannot tell a heredoc body from code: an apostrophe in the body pairs with a later quote and hides the real
+// command. A command with a heredoc operator is therefore also checked as written, and the over-refusal is accepted.
+const WORKER_HEREDOC_OPERATOR = /(?<!<)<<(?!<)/;
+
 function workerRunsTmux(command) {
   if (WORKER_BLOCKED_TMUX_PATTERN.test(blankQuotedText(command))) return true;
+  if (WORKER_HEREDOC_OPERATOR.test(command) && WORKER_BLOCKED_TMUX_PATTERN.test(command)) return true;
   for (const [, single, double] of command.matchAll(WORKER_SHELL_STRING_PATTERN)) {
     if (workerRunsTmux(single ?? double)) return true;
   }
