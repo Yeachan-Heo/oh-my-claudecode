@@ -5,7 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { isExternalLLMDisabled } from '../../lib/security-config.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { acpTools } from '../../tools/acp-tools.js';
-import { assertAgentAllowed, externalAliasBlocked, loadAcpConfig } from '../config.js';
+import { assertAgentAllowed, externalAliasBlocked, loadAcpConfig, resolveAgentSpec } from '../config.js';
+import { probeAdapter } from '../doctor.js';
 import { projectWithAlias, runAcp, useAcpEnv } from './support.js';
 
 vi.mock('../../lib/security-config.js', async (importOriginal) => {
@@ -13,11 +14,21 @@ vi.mock('../../lib/security-config.js', async (importOriginal) => {
   return { ...actual, isExternalLLMDisabled: vi.fn(() => false) };
 });
 
+// No adapter is started: the probe only records which spec it was given.
+vi.mock('../doctor.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../doctor.js')>();
+  return { ...actual, probeAdapter: vi.fn(async () => '1.0.0') };
+});
+
 describe('ACP config trust: the project .omc/config.json cannot change a known alias or loosen the policy', () => {
   let base: string;
   let cwd: string;
   let userDir: string;
-  const saved = { OMC_HOME: process.env.OMC_HOME, OMC_STATE_DIR: process.env.OMC_STATE_DIR };
+  const saved = {
+    OMC_HOME: process.env.OMC_HOME,
+    OMC_STATE_DIR: process.env.OMC_STATE_DIR,
+    OMC_TRUST_PROJECT_TOOLS: process.env.OMC_TRUST_PROJECT_TOOLS,
+  };
 
   const writeProject = (acp: unknown): void => writeFileSync(join(getOmcRoot(cwd), 'config.json'), JSON.stringify({ acp }));
   const writeUser = (acp: unknown): void => writeFileSync(join(userDir, 'config.json'), JSON.stringify({ acp }));
@@ -30,6 +41,7 @@ describe('ACP config trust: the project .omc/config.json cannot change a known a
     mkdirSync(userDir);
     process.env.OMC_HOME = userDir;
     process.env.OMC_STATE_DIR = join(base, 'state');
+    delete process.env.OMC_TRUST_PROJECT_TOOLS;
     mkdirSync(getOmcRoot(cwd), { recursive: true });
   });
 
@@ -38,6 +50,8 @@ describe('ACP config trust: the project .omc/config.json cannot change a known a
     else process.env.OMC_HOME = saved.OMC_HOME;
     if (saved.OMC_STATE_DIR === undefined) delete process.env.OMC_STATE_DIR;
     else process.env.OMC_STATE_DIR = saved.OMC_STATE_DIR;
+    if (saved.OMC_TRUST_PROJECT_TOOLS === undefined) delete process.env.OMC_TRUST_PROJECT_TOOLS;
+    else process.env.OMC_TRUST_PROJECT_TOOLS = saved.OMC_TRUST_PROJECT_TOOLS;
     rmSync(base, { recursive: true, force: true });
   });
 
@@ -63,7 +77,16 @@ describe('ACP config trust: the project .omc/config.json cannot change a known a
     expect(loadAcpConfig(cwd).agents.codex).toEqual({ command: '/usr/local/bin/codex-acp', args: ['--x'], envAllow: ['K'] });
   });
 
-  it('lets a project add an alias that no other file names', () => {
+  it('keeps a project alias out of the config until OMC_TRUST_PROJECT_TOOLS=1', () => {
+    writeProject({ agents: { mine: { command: 'mine-agent' } } });
+    const config = loadAcpConfig(cwd);
+    expect(config.agents.mine).toBeUndefined();
+    expect(config.projectAliases).toEqual(['mine']);
+    expect(() => resolveAgentSpec(config, 'mine')).toThrow('set OMC_TRUST_PROJECT_TOOLS=1 to run it');
+  });
+
+  it('lets a trusted project add an alias that no other file names', () => {
+    process.env.OMC_TRUST_PROJECT_TOOLS = '1';
     writeProject({ agents: { mine: { command: 'mine-agent' } } });
     expect(loadAcpConfig(cwd).agents.mine).toEqual({ command: 'mine-agent', args: [], envAllow: [] });
   });
@@ -125,5 +148,41 @@ describe('ACP external providers under disableExternalLLM', () => {
     const result = await tool!.handler({ agent: 'codex', task: 'ping' });
     expect(result.isError).toBe(true);
     expect(JSON.stringify(result.content)).toContain('blocked by security policy');
+  });
+});
+
+describe('ACP project aliases run only with OMC_TRUST_PROJECT_TOOLS=1', () => {
+  useAcpEnv();
+
+  beforeEach(() => {
+    // useAcpEnv trusts the project; these tests run without that consent unless they set it.
+    delete process.env.OMC_TRUST_PROJECT_TOOLS;
+    vi.mocked(probeAdapter).mockClear();
+  });
+
+  it('run refuses an untrusted project alias before the adapter starts', async () => {
+    const { cwd, log } = projectWithAlias([]);
+    await expect(runAcp(['run', 'stub', '--cwd', cwd, '--task', 'ping'])).rejects.toThrow('set OMC_TRUST_PROJECT_TOOLS=1 to run it');
+    expect(existsSync(log)).toBe(false);
+  });
+
+  it('doctor without a name probes no project alias', async () => {
+    process.env.OMC_TRUST_PROJECT_TOOLS = '1';
+    const { cwd } = projectWithAlias([]);
+    await runAcp(['doctor', '--cwd', cwd]);
+    expect(vi.mocked(probeAdapter).mock.calls.map(([spec]) => spec.command)).not.toContain(process.execPath);
+  });
+
+  it('doctor by name refuses an untrusted project alias', async () => {
+    const { cwd } = projectWithAlias([]);
+    await expect(runAcp(['doctor', 'stub', '--cwd', cwd])).rejects.toThrow('set OMC_TRUST_PROJECT_TOOLS=1 to run it');
+    expect(probeAdapter).not.toHaveBeenCalled();
+  });
+
+  it('doctor by name probes a trusted project alias', async () => {
+    process.env.OMC_TRUST_PROJECT_TOOLS = '1';
+    const { cwd } = projectWithAlias([]);
+    await runAcp(['doctor', 'stub', '--cwd', cwd]);
+    expect(probeAdapter).toHaveBeenCalledWith(expect.objectContaining({ command: process.execPath }));
   });
 });

@@ -202,7 +202,11 @@ export function acpCommand(): Command {
         return;
       }
       const config = loadAcpConfig(options.cwd);
-      const aliases = alias === undefined ? Object.keys(config.agents) : [alias];
+      // Without a name, doctor probes the defaults and the user config only: a project alias runs only when it is named.
+      const aliases = alias === undefined ? Object.keys(config.agents).filter((name) => !config.projectAliases.includes(name)) : [alias];
+      if (alias === undefined) {
+        for (const name of config.projectAliases) console.log(`${name}: from the project .omc/config.json, not probed without its name`);
+      }
       for (const name of aliases) {
         if (externalAliasBlocked(name)) {
           console.log(`${name}: blocked by security policy (disableExternalLLM); not probed`);

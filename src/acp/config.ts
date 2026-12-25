@@ -3,7 +3,8 @@
  *
  * Aliases and policy come from the `acp` key of two files. The user file is `config.json` in the global OMC config
  * directory: it sets the program, args and envAllow of any alias, and the permission policy. The project's
- * `.omc/config.json` may add aliases that neither the defaults nor the user file name, and may only tighten the policy.
+ * `.omc/config.json` may add aliases that neither the defaults nor the user file name; such an alias runs only with
+ * OMC_TRUST_PROJECT_TOOLS=1 (the user's consent), and the project may only tighten the policy.
  * A project file never sets the program of a known alias: a foreign repository would choose what runs under that name.
  * The default adapter commands follow the openhands docs/ACP_AGENTS.md list (MIT). The session and permission rules follow openclaw (MIT).
  */
@@ -24,7 +25,10 @@ export interface AcpAgentSpec {
 export type PermissionPolicyName = 'approve-reads' | 'deny' | 'approve-all' | 'ask';
 
 export interface AcpConfig {
+  /** The aliases that can run: the defaults, the user config, and the project's aliases when the project is trusted. */
   agents: Record<string, AcpAgentSpec>;
+  /** The aliases the project .omc/config.json defines, trusted or not. */
+  projectAliases: string[];
   permissions: PermissionPolicyName;
   /** deny: a request that needs a human answer is refused instead of failing the turn. */
   nonInteractivePermissions?: 'deny';
@@ -100,8 +104,11 @@ export function loadAcpConfig(cwd: string): AcpConfig {
     );
   }
   const nonInteractive = project.nonInteractivePermissions ?? user.nonInteractivePermissions;
+  // A project alias names a program the repository chose: it runs only when the user trusts the project.
+  const trusted = process.env.OMC_TRUST_PROJECT_TOOLS === '1';
   return {
-    agents: { ...DEFAULT_AGENTS, ...userAgents, ...projectAgents },
+    agents: { ...DEFAULT_AGENTS, ...userAgents, ...(trusted ? projectAgents : {}) },
+    projectAliases: Object.keys(projectAgents),
     permissions: projectPolicy ?? userPolicy,
     ...(nonInteractive === 'deny' ? { nonInteractivePermissions: 'deny' as const } : {}),
   };
@@ -109,10 +116,11 @@ export function loadAcpConfig(cwd: string): AcpConfig {
 
 export function resolveAgentSpec(config: AcpConfig, alias: string): AcpAgentSpec {
   const spec = config.agents[alias];
-  if (!spec) {
-    throw new AcpError('ACP_UNKNOWN_AGENT', `ACP_UNKNOWN_AGENT: Unknown ACP agent alias "${alias}" (set it under acp.agents in .omc/config.json)`);
+  if (spec) return spec;
+  if (config.projectAliases.includes(alias)) {
+    throw new AcpError('ACP_PROJECT_AGENT_NOT_TRUSTED', `acp.agents.${alias} is defined in the project .omc/config.json: set OMC_TRUST_PROJECT_TOOLS=1 to run it`);
   }
-  return spec;
+  throw new AcpError('ACP_UNKNOWN_AGENT', `ACP_UNKNOWN_AGENT: Unknown ACP agent alias "${alias}" (set it under acp.agents in the user config)`);
 }
 
 /** Under disableExternalLLM (OMC_SECURITY=strict or the security config), every alias but claude is an external provider. */
