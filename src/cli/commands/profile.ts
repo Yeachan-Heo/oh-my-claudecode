@@ -326,55 +326,55 @@ function listProfiles(root: string): string[] {
     .sort();
 }
 
-// Shell expansions ($VAR, ${VAR}, $(...), `...`) are resolved when the hook runs, so their text is not a secret.
-const SHELL_EXPANSION = /\$\{[^}]*\}|\$\([^)]*\)|\$[A-Za-z_][A-Za-z0-9_]*|\$[0-9@*#?!$-]|`[^`]*`/g;
-// The value after `Authorization:` or `Bearer`, with an optional scheme word; group 2 is the value.
-const AUTHORIZATION_VALUE = /\b(?:authorization\s*:\s*|bearer\s+)(?:(?:bearer|basic|token)\s+)?(["']?)((?:\$\([^)]*\)|`[^`]*`|[^"'\s;&|])*)/gi;
-// `NAME=value` where NAME starts a word, so `--sort-key=name` and `--pat=*.ts` are not assignments. NAME may also follow a quote,
-// `=` or `?`: `-e "API_KEY=x"`, `--env=API_TOKEN=x`, `bash -c "API_TOKEN=x ./y"`, `?token=x`.
-const ASSIGNMENT = /(?:^|[\s;&|("'=?])([A-Za-z_][A-Za-z0-9_]*)=((?:\$\([^)]*\)|`[^`]*`|[^\s;&|])*)/g;
+// A shell expansion becomes MARK, a NUL character: `$NAME`, `${NAME}`, `${NAME:-}` (empty default), `$(...)` and backticks.
+// The text of `$(...)` and backticks is checked on its own; `${NAME:-text}` stays text.
+const MARK = '\0';
+const SHELL_SUBSTITUTION = /\$\(([^)]*)\)|`([^`]*)`/g;
+const SHELL_VARIABLE = /\$\{[A-Za-z_]\w*(?::-)?\}|\$[A-Za-z_]\w*/g;
+// Secret names, without regard to case. `[-_]key=` needs a separator before KEY, so `primaryKey=id` and `--sort=key=name` pass.
+const SECRET_NAME_WORDS =
+  'token|secret|passw|credential|authorization|bearer|webhook|api[-_]?key|(?:access|private|signing|encryption)[-_]?key|[-_]key(?==)';
+const SECRET_NAME = new RegExp(SECRET_NAME_WORDS, 'i');
+// Secret names, a separator and the marker: `Authorization: Bearer ${T}`, `SLACK_TOKEN=${T}`, `--token "$T"`.
+const MARKED_VALUE = new RegExp(`(?<![\\w-])(?:[\\w-]*(?:${SECRET_NAME_WORDS})[\\w-]*[:=\\s"']*)+\\0`, 'gi');
+// `dsn`, `pat` and `cookie` are names only as a whole word before `=` or `:`.
+const SHORT_NAME = /(?:^|[^a-z0-9])(?:dsn|pat|cookie)(?=[:=])/i;
+// `--max-token 100`: a flag with max, min or limit as a word of its name and a number as its value is not a secret.
+const LIMIT_FLAG = /--(?:[\w-]*-)?(?:max|min|limit)(?:-[\w-]*)?(?:=|\s+)\d+\b/gi;
+// A Slack or Discord webhook URL with a literal part after its fixed prefix.
+const WEBHOOK_URL = /hooks\.slack\.com\/[a-z]+\/[^\s"'\0]|discord(?:app)?\.com\/api\/(?:v\d+\/)?webhooks\/[^\s"'\0]/i;
+// A curl command up to the next shell separator outside quotes; a backslash before a newline continues it.
+const CURL_COMMAND = /\bcurl\b(?:\\\r?\n|"(?:\\.|[^"\\])*"|'[^']*'|[^;&|\n"'])*/gi;
+// `-u user:password`, `-su user:password`, `-uuser:password` and `--user user:password`; group 1 is the password.
+const CURL_USER = /(?:^|\s)(?:-[a-z]*u(?:=|\s+)?|--user(?:=|\s+))["']?[^\s:"';&|]*:["']?([^\s"';&|]*)/gi;
+// `https://user:password@host`; group 1 is the password.
+const URL_PASSWORD = /:\/\/[^\s:/@'"]*:([^\s/@'"]*)@/g;
 
-/** True when `value` has text outside shell expansions and quotes, so it is a literal credential. */
-function hasLiteralText(value: string): boolean {
-  const text = value.replace(SHELL_EXPANSION, '').replace(/["'\s]/g, '');
-  // A redirect (`--with-token < file`) is not a credential, and neither is a bare number (`--max-token 100`).
-  return text.length > 0 && !/^[<>]/.test(text);
-}
-
-// Each pattern captures a value as its last group. `X-API-Key: value` and `X-Auth-Token: value`:
-// The header name starts after a space, a quote or `-H`, so `${NAME_TOKEN:-}`, `/run/secrets/token:` and `https://x-access-token:` are not headers.
-const HEADER_VALUE = /(?<=^|[\s"']|-H)[\w-]*(?:api-?key|token|secret)\s*:\s*(["']?)((?:\$\([^)]*\)|`[^`]*`|[^"'\s;&|])*)/gi;
-// `--token value`, `--token=value`, `--api-key value`, `--api_key=value`, `--accessToken=value`; `--sort-key` and `--token-file` do not match.
-const FLAG_VALUE = /(?:^|\s)--[\w-]*?(?:token|secret|password|passwd|api[-_]?key)(?:=|\s+)(?!\d+(?=[\s;&|"']|$))(["']?)((?:\$\([^)]*\)|`[^`]*`|[^"'\s;&|])*)/gi;
-// `curl -u user:password`, `curl -su user:password`, `curl -uuser:password` and `--user user:password`: the password follows
-// the first colon. It is matched only inside a curl command (CURL_COMMAND), so `date -u` and `docker run --user` do not match.
-const CURL_USER = /(?:^|\s)(?:-[a-z]*u|--user)(?:=|\s+)?(["']?)[^\s:"';&|]*:((?:\$\([^)]*\)|`[^`]*`|[^"'\s;&|])*)/gi;
-// A curl command: from `curl` up to the next shell separator.
-const CURL_COMMAND = /\bcurl\b[^;&|\n]*/gi;
-// `https://user:password@host`.
-const URL_PASSWORD = /\b[a-z][a-z0-9+.-]*:\/\/[^\s:\/@'"]*:((?:\$\([^)]*\)|[^\s\/@'"])*)@/gi;
-// A Slack or Discord webhook URL: the part after the fixed prefix is the secret.
-const WEBHOOK_URL = /https?:\/\/(?:hooks\.slack\.com\/services\/|(?:[\w-]+\.)?discord(?:app)?\.com\/api\/webhooks\/)((?:\$\([^)]*\)|[^\s"'])*)/gi;
-const SECRET_VALUE_PATTERNS = [AUTHORIZATION_VALUE, HEADER_VALUE, FLAG_VALUE, URL_PASSWORD, WEBHOOK_URL];
+/** True when `text` has a character other than the marker and quotes, so it is a literal value. */
+const isLiteral = (text: string): boolean => /[^\0\s"']/.test(text);
 
 /**
- * True for a hook command that carries a literal credential: an Authorization or Bearer value, a secret header, flag,
- * password or webhook URL, or an assignment to a variable whose name matches SECRET_KEY_PATTERN. A value that comes
- * only from a shell expansion is not a credential.
+ * True for a hook command that names a secret next to a literal value, or carries a literal password in a curl `-u`,
+ * a `--user` or a URL, or a webhook URL with a literal path. A secret name left in the command after the variable
+ * references are removed omits the hook, even when it holds no secret: the rule cannot tell the two apart.
  */
 function hasSecretInCommand(command: string): boolean {
-  for (const pattern of SECRET_VALUE_PATTERNS) {
-    for (const match of command.matchAll(pattern)) {
-      if (hasLiteralText(match[match.length - 1])) return true;
+  for (const [, substitution, backticks] of command.matchAll(SHELL_SUBSTITUTION)) {
+    if (hasSecretInCommand(substitution ?? backticks)) return true;
+  }
+  const text = command
+    .replace(SHELL_SUBSTITUTION, MARK)
+    .replace(SHELL_VARIABLE, MARK)
+    .replace(LIMIT_FLAG, '')
+    .replace(MARKED_VALUE, '');
+  if (SECRET_NAME.test(text) || SHORT_NAME.test(text) || WEBHOOK_URL.test(text)) return true;
+  for (const curl of text.matchAll(CURL_COMMAND)) {
+    for (const user of curl[0].matchAll(CURL_USER)) {
+      if (isLiteral(user[1])) return true;
     }
   }
-  for (const curl of command.matchAll(CURL_COMMAND)) {
-    for (const match of curl[0].matchAll(CURL_USER)) {
-      if (hasLiteralText(match[match.length - 1])) return true;
-    }
-  }
-  for (const match of command.matchAll(ASSIGNMENT)) {
-    if (SECRET_KEY_PATTERN.test(match[1]) && hasLiteralText(match[2])) return true;
+  for (const url of text.matchAll(URL_PASSWORD)) {
+    if (isLiteral(url[1])) return true;
   }
   return false;
 }
