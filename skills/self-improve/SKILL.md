@@ -97,7 +97,7 @@ Read these files at startup and at the beginning of each iteration:
 ## Setup Phase
 
 1. Check if target repo path exists. If not configured, ask user for the path to the repository to improve.
-2. Resolve `<self-improve-root>` by running `node {skill_dir}/scripts/resolve-paths.mjs --project-root {repo_path} [--topic "..."] [--slug "..."] --ensure-dirs`. If `{session_id}` (OMC_SESSION_ID) is empty, stop: names would collide across runs (`worktrees/_improve`).
+2. Resolve `<self-improve-root>` by running `node {skill_dir}/scripts/resolve-paths.mjs --project-root {repo_path} [--topic "..."] [--slug "..."] --ensure-dirs`. Take `{session_id}` from `${CLAUDE_SESSION_ID}` in this text (host fill-in), else `$CLAUDE_CODE_SESSION_ID` in Bash. If both are empty, stop: names would collide across runs (`worktrees/_improve`).
 3. Create the `<self-improve-root>/` directory structure by copying from `templates/` in this skill directory into the resolved `config/` root.
 4. Read `<self-improve-root>/state/agent-settings.json`. Check `si_setting_goal`, `si_setting_benchmark`, `si_setting_harness`.
 4. **Trust confirmation** (mandatory, cannot be skipped):
@@ -128,7 +128,7 @@ Read these files at startup and at the beginning of each iteration:
 
 All git operations happen inside the target repo, NOT in the OMC project root.
 
-- **Improvement branch**: `improve/{goal_slug}` — accumulates winning changes only. Never checked out in `{repo_path}`. Merges and reverts run in its worktree `{improve_wt}` = `{repo_path}/worktrees/{session_id}_improve` (absolute; `<exp-wt>` likewise), created by Setup step 9 (`{session_id}` = OMC_SESSION_ID).
+- **Improvement branch**: `improve/{goal_slug}` — accumulates winning changes only. Never checked out in `{repo_path}`. Merges and reverts run in its worktree `{improve_wt}` = `{repo_path}/worktrees/{session_id}_improve` (absolute; `<exp-wt>` likewise), created by Setup step 9.
 - **Experiment branches**: `experiment/{session_id}_round_{n}_executor_{id}` — short-lived, per executor.
 - **Archive tags**: `archive/{session_id}_round_{n}_executor_{id}` — losing branches tagged before deletion.
 - **Worktree setup** (SKILL.md creates before each executor):
@@ -373,7 +373,7 @@ When the loop exits:
 ## Parallel session caveats
 
 - **Multi-repo workspace anchor:** drop a `.omc-workspace` marker at the parent directory so multiple sessions across sub-repos share one `.omc/`. Resolution order: `OMC_STATE_DIR > .omc-workspace > git > cwd`. See `docs/REFERENCE.md`.
-- **Session id source:** OMC_SESSION_ID env var wins in CLI contexts; hook payload data.session_id wins in hook contexts.
+- **Session id source:** `${CLAUDE_SESSION_ID}` in the text, else `$CLAUDE_CODE_SESSION_ID` in Bash (Setup step 2).
 - **Plan id (when applicable):** Self-improve artifact dirs are topic-slug-scoped; for parallel runs with the same topic in the same workspace, expect Wave B2's session-id suffix to land.
 - **Parallel verdict:** supported-with-caveats (topic-slug collision possible; see Wave B2). Worktrees and experiment branches carry the session id; cleanup removes only this session's. A second run on the same goal stops at `worktree add` for `improve/{goal_slug}`.
 
