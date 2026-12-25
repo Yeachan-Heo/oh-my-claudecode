@@ -120,6 +120,29 @@ describe('fetchWithAuthRetry', () => {
   });
 });
 
+describe('fetchWithAuthRetry redirects', () => {
+  it('refuses a redirect to a non-loopback http address before it is sent, even without a credential', async () => {
+    respond = (_req, res) => {
+      res.writeHead(307, { location: 'http://192.0.2.10/rpc' });
+      res.end();
+    };
+    await expect(fetchWithAuthRetry(agent({}), `${baseUrl}/task`, { method: 'GET' })).rejects.toMatchObject({ code: 'a2a_url_not_https' });
+    expect(seen).toHaveLength(1);
+  });
+
+  it('does not send a request with a body to another origin on a redirect', async () => {
+    const port = new URL(baseUrl).port;
+    respond = (_req, res) => {
+      res.writeHead(307, { location: `http://localhost:${port}/rpc` });
+      res.end();
+    };
+    await expect(fetchWithAuthRetry(agent({}), `${baseUrl}/rpc`, { method: 'POST', body: '{"text":"hi"}' })).rejects.toMatchObject({
+      code: 'cross_origin_redirect',
+    });
+    expect(seen).toHaveLength(1);
+  });
+});
+
 describe('fetchAgentCard', () => {
   it('fetches the card without credentials first and retries with them after a 401', async () => {
     const card = { name: 'Ping', protocolVersion: '1.0' };
