@@ -45,6 +45,7 @@ describe('review worktree of a PR tree with hooks', () => {
   it('[P5] a failed second preparation with extensions.worktreeConfig already on does not write core.bare into the shared config', () => {
     const local = join(root, 'local');
     git(root, ['init', '-q', local]);
+    git(local, ['config', '--local', '--unset', 'core.bare']);
     git(local, ['config', 'extensions.worktreeConfig', 'true']);
     // The core key that an earlier preparation moved out of the shared config into config.worktree.
     git(local, ['config', '--file', join(local, '.git', 'config.worktree'), 'core.bare', 'true']);
