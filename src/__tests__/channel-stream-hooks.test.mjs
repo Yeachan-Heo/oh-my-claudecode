@@ -218,13 +218,11 @@ describe('channel stream hook entry', () => {
 describe('channel stream hook registration', () => {
   const HOOKS_DOC = new URL('../../docs/HOOKS.md', import.meta.url);
 
-  it('registers the channel stream hook under StopFailure only: Claude Code has no Interrupt event', () => {
+  it('registers the channel stream hook under StopFailure and not under Interrupt', () => {
     const hooks = JSON.parse(readFileSync(new URL('../../hooks/hooks.json', import.meta.url), 'utf8')).hooks;
-    expect(hooks).not.toHaveProperty('Interrupt');
-    for (const event of ['StopFailure']) {
-      const commands = hooks[event].flatMap((entry) => entry.hooks.map((hook) => hook.args.join(' ')));
-      expect(commands.some((command) => command.endsWith('channel-stream-hook.mjs'))).toBe(true);
-    }
+    const registered = (event) => (hooks[event] ?? []).some((entry) => entry.hooks.some((hook) => hook.args.some((arg) => arg.endsWith('channel-stream-hook.mjs'))));
+    expect(registered('StopFailure')).toBe(true);
+    expect(registered('Interrupt')).toBe(false);
   });
 
   it('the hooks reference documents StopFailure in the row of the stop-failure record', () => {

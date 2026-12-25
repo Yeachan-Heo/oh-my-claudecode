@@ -789,6 +789,7 @@
       "PreCompactInput",
       "PreemptiveCompactionConfig",
       "PriorityContextResult",
+      "ProfilePermissionMode",
       "ProgressEntry",
       "ProgressLog",
       "ProjectMemory",

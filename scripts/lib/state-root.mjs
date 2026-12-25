@@ -134,7 +134,7 @@ function probeGitRoot(directory) {
 // which the decision trail writer and the verification ledger keep the project's own state. Mirrors the non-workspace branch of
 // src/lib/worktree-paths.ts (hash of the origin URL, or of the primary root; the name of the primary root).
 export function repositoryIdentifierOf(directory) {
-  const gitRoot = probeGitRoot(directory) ?? resolve(directory);
+  const gitRoot = probeGitRoot(directory)?.root ?? resolve(directory);
   const primaryRoot = primaryGitRoot(gitRoot);
   let source = primaryRoot;
   try { source = execFileSync('git', ['remote', 'get-url', 'origin'], { cwd: gitRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 5000, env: gitEnv() }).trim() || primaryRoot; } catch {}
