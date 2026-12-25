@@ -352,10 +352,7 @@ When the user invokes `/team ralph`, team mode wraps itself in Ralph's persisten
 
 ### Activation
 
-Team+Ralph activates when:
-
-1. User invokes `/team ralph "task"` or `/oh-my-claudecode:team ralph "task"`
-2. Hook detects `MAGIC KEYWORD: RALPH` alongside team context
+`/team ralph "task"` or `/oh-my-claudecode:team ralph "task"` itself turns on the composition. No hook message confirms it. The lead writes both linked states as described under [State Linkage](#state-linkage).
 
 Team itself is explicit-only: the keyword detector never starts it from the word "team" in a prompt.
 
