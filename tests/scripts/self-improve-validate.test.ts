@@ -252,4 +252,22 @@ describe("validate.sh sealed-file check: broken or missing git state", () => {
     expect(r.status).toBe(0);
     expect(r.stdout).toContain("No sealed files configured");
   });
+
+  it("rejects a truncated settings.json with an error message", () => {
+    const dir = mkdtempSync(join(root, "plain-"));
+    const settings = join(root, "settings-truncated.json");
+    writeFileSync(settings, '{"sealed_files": ["sealed.txt"');
+    const r = validate(dir, settings);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("cannot read sealed_files");
+  });
+
+  it("passes settings.json without a sealed_files key", () => {
+    const dir = mkdtempSync(join(root, "plain-"));
+    const settings = join(root, "settings-no-key.json");
+    writeFileSync(settings, "{}");
+    const r = validate(dir, settings);
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain("No sealed files configured");
+  });
 });
