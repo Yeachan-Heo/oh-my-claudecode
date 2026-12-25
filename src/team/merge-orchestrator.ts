@@ -396,12 +396,6 @@ export async function startMergeOrchestrator(
   ensureMergerWorktree(config.repoRoot, mergerPath, leaderBranchName);
   await ensureLeaderInbox(config.teamName, config.cwd);
 
-  // Stop harness overlay files (AGENTS.md, .claude/**) from blocking the
-  // auto-merge/auto-rebase fan-out on infrastructure unrelated to the task.
-  // Applies across the merger worktree and every worker worktree because they
-  // share the common git dir (#3224).
-  const harnessLease = configureHarnessMergeAttributes(config.repoRoot);
-
   const persistedPath = persistedStatePath(config.repoRoot, config.teamName);
   const service = config.serviceGeneration === undefined || config.serviceAttemptId === undefined
     ? undefined : { generation: config.serviceGeneration, attemptId: config.serviceAttemptId };
@@ -835,6 +829,12 @@ export async function startMergeOrchestrator(
   }
 
   // ----- Polling driver -----
+  // Stop harness overlay files (AGENTS.md, .claude/**) from blocking the
+  // auto-merge/auto-rebase fan-out on infrastructure unrelated to the task.
+  // Applies across the merger worktree and every worker worktree because they
+  // share the common git dir (#3224). Taken after the last throw point before the
+  // handle is returned, so a failed start cannot leak it; stop() releases it.
+  const harnessLease = configureHarnessMergeAttributes(config.repoRoot);
   let pollTickCount = 0;
   const interval = setInterval(() => {
     pollTickCount += 1;
