@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -106,6 +106,32 @@ describe('durable SessionEnd cleanup manifest', () => {
     ]);
     expect([first, second].filter(Boolean)).toHaveLength(1);
     expect(readSessionEndJob(directory, sessionId)?.owner?.nonce).toBe(first?.owner?.nonce ?? second?.owner?.nonce);
+  });
+
+  it('starts a new round when a resumed session ends again after its manifest completed (D05392)', () => {
+    const directory = project();
+    const sessionId = preparedAndSealed(directory, 'resumed-end');
+    let manifest = readSessionEndJob(directory, sessionId)!;
+    for (const name of Object.keys(manifest.actions)) {
+      manifest = mutateSessionEndJob(directory, sessionId, manifest.revision, (job) => {
+        job.actions[name as keyof typeof job.actions].status = 'completed';
+      })!;
+    }
+    const finished = readSessionEndJob(directory, sessionId);
+    expect(finished?.phase).toBe('complete');
+
+    // A resume is recorded by SessionStart as last-start.json with a start after the job was created; without it a completed manifest is returned as is.
+    const startedDir = join(sessionEndJobsDirectory(directory), '..', 'sessions', sessionId);
+    mkdirSync(startedDir, { recursive: true });
+    writeFileSync(join(startedDir, 'last-start.json'), JSON.stringify({
+      started_at: new Date(Date.parse(finished!.createdAt) + 1_000).toISOString(),
+    }));
+
+    const second = prepareCoreManifest(directory, sessionId, { transcriptPath: '/tmp/second-end' });
+    expect(second?.phase).not.toBe('complete');
+    expect(second?.jobId).not.toBe(finished?.jobId);
+    expect(second?.actions.callback.status).toBe('pending');
+    expect(second?.actions.callback.payload).toMatchObject({ transcriptPath: '/tmp/second-end' });
   });
 
   it('uses expected-revision CAS rather than accepting a stale mutation', () => {

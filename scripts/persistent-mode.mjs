@@ -22,6 +22,7 @@ import {
 } from "fs";
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
 import { recordTurnCompleted } from './lib/coordinator-events.mjs';
+import { recordTurnEnd as recordRecoveryTurnEnd } from './lib/session-recover.mjs';
 import { clearDeckEntry } from './lib/deck-events.mjs';
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "child_process";
@@ -53,6 +54,8 @@ const AUTORESEARCH_INACTIVE = { continue: true, suppressOutput: true };
 
 // One turn ends once: the coordinator's turn_completed row is written by the first exit that ends the turn.
 let turnRecorded = false;
+// The state root of this run, set once main resolves it. The turn end of a recovery record is written under it (none before that).
+let recoveryRoot = null;
 // The Stop input of this run, once it is read. Declared here, not beside recordTurnEnd(): the skip path and the safety timer
 // call writeSafeContinue(), which reads it through recordTurnEnd(), before the module reaches a later declaration (TDZ ReferenceError).
 let stopInput = null;
@@ -2066,6 +2069,7 @@ function recordTurnEnd() {
   if (turnRecorded || !stopInput) return;
   turnRecorded = true;
   recordTurnCompleted(stopInput); // a no-op unless the session is coordinated or registered; never throws
+  if (recoveryRoot) recordRecoveryTurnEnd(recoveryRoot, stopInput.session_id || stopInput.sessionId || '');
 }
 
 function emit(output, { turnEnds = true } = {}) {
@@ -2206,6 +2210,7 @@ async function main() {
     const sessionId = sanitizeSessionId(sessionIdRaw);
     const hasValidSessionId = isValidSessionId(sessionIdRaw);
     const omcRoot = await resolveOmcStateRoot(directory);
+    recoveryRoot = omcRoot;
     const stateDir = join(omcRoot, "state");
     const globalStateDir = join(homedir(), ".omc", "state");
     const stateSessionId = hasValidSessionId ? sessionId : undefined;

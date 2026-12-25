@@ -380,6 +380,7 @@ function isConvergedCandidateActiveForSession(mode: StateToolMode, root: string,
   }
   return canClearStateForSession(raw, sessionId);
 }
+
 function emergencyRecoveryOptionsForProject(mode: StateToolMode, path: string, root: string): { authorizeState: (state: Record<string, unknown>) => boolean } | undefined {
   if (mode !== 'autopilot' || !isSharedHomeAutopilotCandidate(path, root)) return undefined;
   return { authorizeState: (state) => isStateCandidateForProject(mode, path, state, root) };
@@ -1373,6 +1374,8 @@ export const stateWriteTool: ToolDefinition<{
       if (started_at !== undefined) builtState.started_at = started_at;
       if (completed_at !== undefined) builtState.completed_at = completed_at;
       if (error !== undefined) builtState.error = error;
+      // Ralph's Stop hook reads the owner and start time from the file itself, so ralph state stores both (D066-N1).
+      if (sessionId && mode === 'ralph') builtState.session_id = sessionId;
 
       // Merge custom state fields (explicit params take precedence)
       if (state) {

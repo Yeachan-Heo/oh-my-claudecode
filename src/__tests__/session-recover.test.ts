@@ -70,6 +70,40 @@ const QUESTION = {
 };
 
 describe('session recovery records', () => {
+  it('UserPromptSubmit and Stop write the turn state with OMC_RECOVER=1, and nothing without it', () => {
+    const { home, project } = sandbox();
+    runScript('session-start.mjs', { session_id: 's1', cwd: project, source: 'startup' }, home);
+    const turn = join(project, '.omc', 'state', 'sessions', 's1', 'turn.json');
+    runScript('keyword-detector.mjs', { session_id: 's1', cwd: project, prompt: 'just a question' }, home);
+    expect(JSON.parse(readFileSync(turn, 'utf-8')).state).toBe('started');
+    runScript('persistent-mode.mjs', { session_id: 's1', cwd: project }, home);
+    expect(JSON.parse(readFileSync(turn, 'utf-8')).state).toBe('ended');
+
+    const quiet = sandbox();
+    runScript('keyword-detector.mjs', { session_id: 's1', cwd: quiet.project, prompt: 'just a question' }, quiet.home, { OMC_RECOVER: '' });
+    runScript('persistent-mode.mjs', { session_id: 's1', cwd: quiet.project }, quiet.home, { OMC_RECOVER: '' });
+    expect(existsSync(join(quiet.project, '.omc', 'state', 'sessions', 's1', 'turn.json'))).toBe(false);
+  });
+
+  it('a session the user ended closes its turn, and a session ended any other way keeps it open', () => {
+    const { home, project } = sandbox();
+    runScript('session-start.mjs', { session_id: 'u1', cwd: project, source: 'startup' }, home);
+    runScript('keyword-detector.mjs', { session_id: 'u1', cwd: project, prompt: 'hi' }, home);
+    runScript('session-end.mjs', { session_id: 'u1', cwd: project, reason: 'prompt_input_exit' }, home);
+    expect(JSON.parse(readFileSync(join(project, '.omc', 'state', 'sessions', 'u1', 'turn.json'), 'utf-8')).state).toBe('ended');
+    runScript('session-start.mjs', { session_id: 'u2', cwd: project, source: 'startup' }, home);
+    runScript('keyword-detector.mjs', { session_id: 'u2', cwd: project, prompt: 'hi' }, home);
+    runScript('session-end.mjs', { session_id: 'u2', cwd: project, reason: 'other' }, home);
+    expect(JSON.parse(readFileSync(join(project, '.omc', 'state', 'sessions', 'u2', 'turn.json'), 'utf-8')).state).toBe('started');
+  });
+
+  it('starts no turn while the Stop hook is switched off', () => {
+    const { home, project } = sandbox();
+    runScript('session-start.mjs', { session_id: 'o1', cwd: project, source: 'startup' }, home);
+    runScript('keyword-detector.mjs', { session_id: 'o1', cwd: project, prompt: 'hi' }, home, { OMC_SKIP_HOOKS: 'persistent-mode' });
+    expect(existsSync(join(project, '.omc', 'state', 'sessions', 'o1', 'turn.json'))).toBe(false);
+  });
+
   it('a session started outside a workspace gets its recover record under the home root', () => {
     const home = mkdtempSync(join(tmpdir(), 'omc-recover-home-nowork-'));
     const outside = mkdtempSync(join(tmpdir(), 'omc-recover-outside-'));
