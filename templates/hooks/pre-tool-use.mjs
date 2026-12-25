@@ -535,7 +535,11 @@ function isSourceFile(filePath) {
 // Words in front of the command word: keywords, VAR= assignments and wrappers with their options. The direct check and
 // the sh -c / eval check share them. An option may take a value (env -u NAME, nice -n 10, bash -o pipefail); the value is
 // optional, so a flag without one (sudo -n tmux) still matches.
-const WORKER_COMMAND_PREFIX = /(?:(?:then|do|else|elif|if|while|until|!|\{)\s+|[A-Za-z_]\w*=\S*\s+|(?:env|command|exec|nohup|sudo|time|nice|builtin|eval|setsid|stdbuf|xargs|(?:ba|z|da)?sh)\s+(?:-\S+(?:\s+[^\s-]\S*)?\s+)*|timeout\s+(?:-\S+(?:\s+[^\s-]\S*)?\s+)*\d[\d.]*[smhd]?\s+)*/.source;
+// A value is never a wrapper name or a grep-like command: `sudo -n grep tmux new.log` runs grep, and a wrapper read as a
+// value gives `env -i env -i ...` two parses per repetition, which is exponential time when nothing matches.
+const WORKER_OPTION = /-\S+(?:\s+(?!(?:env|command|exec|nohup|sudo|time|nice|builtin|eval|setsid|stdbuf|xargs|timeout|(?:ba|z|da)?sh|grep|egrep|fgrep|rg|ag|ack)(?!\S))[^\s-]\S*)?\s+/.source;
+const WORKER_OPTIONS = `(?:${WORKER_OPTION})*`;
+const WORKER_COMMAND_PREFIX = String.raw`(?:(?:then|do|else|elif|if|while|until|!|\{)\s+|[A-Za-z_]\w*=\S*\s+|(?:env|command|exec|nohup|sudo|time|nice|builtin|eval|setsid|stdbuf|xargs|(?:ba|z|da)?sh)\s+${WORKER_OPTIONS}|timeout\s+${WORKER_OPTIONS}\d[\d.]*[smhd]?\s+)*`;
 const WORKER_COMMAND_START = /(?:^|[;&|()`\n{])\s*/.source;
 const WORKER_BLOCKED_TMUX_PATTERN = new RegExp(
   WORKER_COMMAND_START + WORKER_COMMAND_PREFIX +
@@ -558,7 +562,7 @@ function blankQuotedText(command) {
 // The quoted argument of sh -c or eval is a command of its own.
 const WORKER_SHELL_STRING_PATTERN = new RegExp(
   WORKER_COMMAND_START + WORKER_COMMAND_PREFIX +
-    /(?:\S*\/)?(?:(?:ba|z|da)?sh|eval)\s+(?:-\S+(?:\s+[^\s-]\S*)?\s+)*(?:'([^']*)'|"((?:[^"\\]|\\.)*)")/.source,
+    String.raw`(?:\S*\/)?(?:(?:ba|z|da)?sh|eval)\s+${WORKER_OPTIONS}(?:'([^']*)'|"((?:[^"\\]|\\.)*)")`,
   'g',
 );
 

@@ -158,8 +158,16 @@ describe('pre-tool-use template Monitor commands', () => {
     'echo \'tmux\' split-window',
     "printf '%s' 'env tmux neww'",
     "cat <<'EOF' > n.md\ndon't\nEOF",
+    'sudo -n grep tmux new.log',
   ])('lets the plain text %s through the worker tmux guard', (command) => {
     const output = runPreToolUseHookRaw('Bash', { command }, process.cwd(), worker);
+    expect(output.hookSpecificOutput?.permissionDecision).not.toBe('deny');
+  });
+
+  it('keeps a long run of env wrappers fast and lets it through', () => {
+    const started = performance.now();
+    const output = runPreToolUseHookRaw('Bash', { command: `${'env -i '.repeat(40)}ls` }, process.cwd(), worker);
+    expect(performance.now() - started).toBeLessThan(1000);
     expect(output.hookSpecificOutput?.permissionDecision).not.toBe('deny');
   });
 
