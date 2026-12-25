@@ -3,7 +3,7 @@
  * Self-contained module with no external dependencies.
  */
 
-import { openSync, writeSync, fsyncSync, closeSync, renameSync, unlinkSync, mkdirSync, existsSync, readFileSync, readdirSync, linkSync, statSync, fstatSync, constants, realpathSync } from 'fs';
+import { openSync, writeSync, fsyncSync, closeSync, renameSync, unlinkSync, mkdirSync, existsSync, readFileSync, readdirSync, linkSync, statSync, fstatSync, constants, realpathSync, lstatSync } from 'fs';
 import { isAbsolute, relative, sep } from 'path';
 import { dirname, basename, join } from 'path';
 import { createHash, randomUUID } from 'crypto';
@@ -154,13 +154,28 @@ export function atomicWriteFileSync(filePath, content) {
  * atomicWriteFileSync renames over it.
  *
  * @param {string} outRoot Output folder as given by the user
+ * outRoot must exist. The folder of filePath may not exist yet: the nearest existing entry above it is resolved and checked.
+ *
+ * @param {string} outRoot Output folder as given by the user
  * @param {string} filePath File the caller is about to write
  */
 export function assertWriteInside(outRoot, filePath) {
   const root = realpathSync(outRoot);
-  const folder = relative(root, realpathSync(dirname(filePath)));
+  const folder = relative(root, realpathSync(nearestExistingEntry(dirname(filePath))));
   if (folder === '..' || folder.startsWith(`..${sep}`) || isAbsolute(folder)) {
     throw new Error(`refusing to write ${filePath}: its folder resolves outside ${outRoot}`);
+  }
+}
+
+// The first entry from the path upwards that exists. A link counts as an entry; the caller resolves it with realpathSync.
+function nearestExistingEntry(path) {
+  for (let probe = path; ; probe = dirname(probe)) {
+    try {
+      lstatSync(probe);
+      return probe;
+    } catch (error) {
+      if (dirname(probe) === probe) throw error;
+    }
   }
 }
 

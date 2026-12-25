@@ -15,13 +15,13 @@
 // .claude/skills/extract-skill/SKILL.md.
 
 import console from 'node:console';
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { basename, join, relative, resolve, sep } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
-import { assertWriteInside, atomicWriteFileSync } from './lib/atomic-write.mjs';
+import { assertWriteInside } from './lib/atomic-write.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
 hardenWindowsExeSearch();
@@ -428,6 +428,18 @@ function collect(project, outRoot) {
   return { candidates, unreadable };
 }
 
+// Refuses a path that is a link: writeFileSync would follow it and write outside the output folder.
+function refuseLinkAt(path) {
+  let stat;
+  try {
+    stat = lstatSync(path);
+  } catch (error) {
+    if (error.code === 'ENOENT') return;
+    throw error;
+  }
+  if (stat.isSymbolicLink()) throw new Error(`refusing to write ${path}: it is a link`);
+}
+
 function main(argv) {
   const { values } = parseArgs({
     args: argv,
@@ -436,17 +448,21 @@ function main(argv) {
   if (!values.out) throw new Error('usage: extract-tokens.mjs --project <dir> --out <dir>');
   const project = resolve(values.project);
   const outRoot = resolve(values.out);
+  mkdirSync(outRoot, { recursive: true });
   const { candidates, unreadable } = collect(project, outRoot);
   const { tree, conflicts } = resolveTokens(candidates);
 
-  mkdirSync(join(outRoot, '10_design'), { recursive: true });
-  mkdirSync(join(outRoot, '90_evidence'), { recursive: true });
   const tokensPath = join(outRoot, '10_design', 'tokens.json');
   const conflictsPath = join(outRoot, '90_evidence', 'conflicts.md');
-  assertWriteInside(outRoot, tokensPath);
-  assertWriteInside(outRoot, conflictsPath);
-  atomicWriteFileSync(tokensPath, `${JSON.stringify(tree, null, 2)}\n`);
-  atomicWriteFileSync(conflictsPath, renderConflicts(conflicts, unreadable));
+  // Both targets are checked before the first write, and nothing under the output folder is created before the checks.
+  for (const path of [tokensPath, conflictsPath]) {
+    assertWriteInside(outRoot, path);
+    refuseLinkAt(path);
+  }
+  mkdirSync(join(outRoot, '10_design'), { recursive: true });
+  mkdirSync(join(outRoot, '90_evidence'), { recursive: true });
+  writeFileSync(tokensPath, `${JSON.stringify(tree, null, 2)}\n`);
+  writeFileSync(conflictsPath, renderConflicts(conflicts, unreadable));
   console.log(`tokens: ${countLeaves(tree)}, conflicts: ${conflicts.length}, unreadable: ${unreadable.length}`);
 }
 
