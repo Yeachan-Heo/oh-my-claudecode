@@ -416,6 +416,17 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     const r = read(home, { home });
     expect(r.entries.map((e) => e.text).join('\n')).toContain('MARKER-CFG-SHARED-wi15l');
   });
+  it('(WI-15m) a repository whose .claude is a link to the config directory: its AGENTS.md is the repository\'s, so the link out of it is refused', () => {
+    const repo = join(tmp.dir, `repo${++counter}`);
+    const cfg = join(tmp.dir, `cfg${counter}`);
+    mkdirSync(join(repo, '.git'), { recursive: true });
+    mkdirSync(cfg, { recursive: true });
+    writeFileSync(join(cfg, 'AGENTS.md'), 'MARKER-CFG-AGENTS-wi15m\n');
+    symlinkSync(cfg, join(repo, '.claude'));
+    const r = read(repo, { configDir: cfg });
+    expect(r.entries.map((e) => e.text).join('\n')).not.toContain('MARKER-CFG-AGENTS-wi15m');
+    expect(r.warnings.filter((w) => w.includes('not carried'))).toHaveLength(1);
+  });
   it('(WI-15i) a machine-rules file that imports a file of the repository gives that file the owner of the repository: its import of the config directory is refused', () => {
     const home = join(tmp.dir, `home${++counter}`);
     mkdirSync(join(home, '.claude'), { recursive: true });

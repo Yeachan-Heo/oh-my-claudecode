@@ -693,6 +693,17 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, readRules
   const userInstructionFile = (() => { const f = join(configDirectory, 'CLAUDE.md'); try { return realpathSync(f); } catch { return resolve(f); } })();
   // The real path of the config directory (the owner test of ownerOf and the gate on repository files).
   const configReal = (() => { try { return realpathSync(configDirectory); } catch { return resolve(configDirectory); } })();
+  // The config directory by its name: the real path of its parent and its own name as written. A file that a directory
+  // names through this name (a home directory naming ~/.claude, say) is the user's; the name is compared, never the real
+  // path of the directory that names the file, so a repository's .claude link to the config directory stays the repository's.
+  const configNamed = (() => {
+    const abs = resolve(configDirectory);
+    const parentLex = dirname(abs);
+    const name = parentLex === abs ? '' : abs.slice(parentLex.length + 1);
+    let parent;
+    try { parent = realpathSync(parentLex); } catch { parent = parentLex; }
+    return join(parent, name);
+  })();
   // The task directory of this worker run. A chain file whose directory lies inside it (the task
   // directory itself or a worktree below it) passes the task-area boundary like an import target; a
   // chain file above it (the machine rules chain) does not. Nested teams count from the LAST team
@@ -746,8 +757,7 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, readRules
   const ownerOf = (dir, above) => {
     let d;
     try { d = realpathSync(dir); } catch { d = resolve(dir); }
-    // The config directory is named by its lexical path too: a link to it from the home directory is the user's.
-    if ((pathWithin(d, configReal) || pathWithin(d, resolve(configDirectory))) && !inRepo(d)) return 'user';
+    if (pathWithin(d, configReal) && !inRepo(d)) return 'user';
     return above && !inRepo(d) ? 'machine' : 'repo';
   };
   // The owner of an import target: a target that lies in the repository (by its path or by its real path) is a file of
@@ -784,7 +794,12 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, readRules
   for (const dir of chainDirectories(realCwd).reverse()) { // root first, like the host lists the files it loads
     const above = aboveTask(dir);
     const origin = ownerOf(dir, above);
-    for (const name of INSTRUCTION_NAMES) enqueue(join(dir, name), 0, true, above, dir, origin);
+    for (const name of INSTRUCTION_NAMES) {
+      const file = join(dir, name);
+      // A file named through the config directory name is the user's, whatever directory names it (see configNamed).
+      const fileOrigin = !inRepo(file) && pathWithin(dirname(file), configNamed) ? 'user' : origin;
+      enqueue(file, 0, true, above, dir, fileOrigin);
+    }
   }
   let total = 0; // bytes of UTF-8 of the sections carried so far, against the budget
   const beyondDepth = []; // the import targets beyond the depth limit, summarized in one line
