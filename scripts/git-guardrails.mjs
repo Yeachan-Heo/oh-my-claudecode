@@ -1242,7 +1242,19 @@ function shellCommand(tokens) {
 // word that abbreviates one of them is read as that option; the verdict tests the full name.
 const RESET_LONGS = ['--hard'];
 const CLEAN_LONGS = ['--force', '--dry-run', '--no-dry-run', '--exclude', '--no-force', '--no-interactive', '--no-quiet'];
-const BRANCH_LONGS = ['--delete', '--force', '--format', '--set-upstream', '--set-upstream-to', '--show-current', '--sort'];
+const BRANCH_LONGS = ['--contains', '--delete', '--force', '--format', '--list', '--merged', '--no-contains', '--no-merged', '--points-at', '--set-upstream', '--set-upstream-to', '--show-current', '--sort'];
+// The options of git branch that only list branches: with one of them git lists and overwrites nothing, -f or not.
+const BRANCH_LIST_LONGS = ['--contains', '--list', '--merged', '--no-contains', '--no-merged', '--points-at', '--show-current'];
+
+// Whether the options of git branch only list branches (-l, --list, --contains, --merged, --points-at, --show-current and the like).
+function listsBranches(options) {
+  return options.some((option) => BRANCH_LIST_LONGS.includes(option) || (/^-[^-]+$/.test(option) && option.split('u')[0].includes('l')));
+}
+
+// Whether the options of git branch set an upstream (-u, --set-upstream-to). Git sets the upstream and overwrites no branch, -f or not.
+function setsUpstream(options) {
+  return options.some((option) => option.startsWith('--set-upstream') || (/^-[^-]+$/.test(option) && option.includes('u')));
+}
 
 // The long option a word names, with the value it carries (--exclude=x): the full name of the option of longs that it abbreviates, or the word as written.
 function fullLongOption(word, longs) {
@@ -1557,7 +1569,8 @@ function destructiveLabel(tokens, inherited = new Map(), topLevel = false) {
         (/^-[^-]+$/.test(option) && /[dD]/.test(option.slice(1))),
     );
     // A move or a copy overwrites only with -M or -C, or with force (-f, --force): git branch -m and -c, and --move and --copy alone, refuse nothing.
-    if (!isSkipped(LABELS.branchOverwrite) && !deletes && options.some((option) => option === '--force' || (/^-[^-]+$/.test(option) && /[fMC]/.test(option.split('u')[0])))) {
+    // A listing (-l, --contains and the like) and an upstream (-u) overwrite nothing, with -f or without it.
+    if (!isSkipped(LABELS.branchOverwrite) && !deletes && !listsBranches(options) && !setsUpstream(options) && options.some((option) => option === '--force' || (/^-[^-]+$/.test(option) && /[fMC]/.test(option.split('u')[0])))) {
       return LABELS.branchOverwrite;
     }
     return deletes &&
@@ -2999,10 +3012,22 @@ function isBranchMoveOption(arg) {
 
 // The index in args of the branch that git branch -f, -M or -C overwrites (the new name of a move), -1 when args name no branch.
 function overwrittenBranchIndex(args) {
-  const names = (args ?? []).flatMap((arg, index) => (arg !== '--' && !arg.startsWith('-') ? [index] : []));
+  const words = args ?? [];
+  const names = [];
+  for (let index = 0; index < words.length; index += 1) {
+    const arg = words[index];
+    if (arg === '--') continue;
+    if (!arg.startsWith('-')) names.push(index);
+    else if (branchValueFollows(arg)) index += 1; // the value is the next word, not a branch name
+  }
   if (names.length === 0) return -1;
-  const moves = (args ?? []).some(isBranchMoveOption);
+  const moves = words.some(isBranchMoveOption);
   return moves && names.length >= 2 ? names[1] : names[0];
+}
+
+// Whether the option word of git branch takes its value as the next word: -u or -fu (the upstream), --set-upstream-to, --format, --sort.
+function branchValueFollows(arg) {
+  return ['-u', '--set-upstream-to', '--format', '--sort'].includes(arg) || /^-[^-]*u$/.test(arg);
 }
 
 function overwrittenBranch(args) {

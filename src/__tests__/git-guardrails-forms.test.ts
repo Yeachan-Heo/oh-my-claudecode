@@ -67,6 +67,7 @@ describe('git guardrails: destructive forms missing from the block list', () => 
     ['for loop with an echo before a pipe to bash', "for i in 1; do echo 'git reset --hard'; done | bash"],
     ['while loop with a printf before a pipe to sh', "while read -r x; do printf '%s\\n' 'git reset --hard'; done | sh"],
     ['branch -f with a partial substitution', 'git branch -f "backup-$(date +%F)" HEAD~1'],
+    ['branch -f after the value of --format', "git branch -f --format '%(refname)' renamed"],
     ['branch -m -f', 'git branch -m -f old main'],
     ['branch -c -f', 'git branch -c -f old main'],
     ['branch -mf', 'git branch -mf old main'],
@@ -76,6 +77,17 @@ describe('git guardrails: destructive forms missing from the block list', () => 
   // -u takes the rest of its cluster as the upstream: the letters of origin/feature are not git branch -f flags.
   it('lets git branch -uorigin/feature through', () => {
     expect(runGuard('git branch -uorigin/feature').status).toBe(0);
+  });
+
+  // A listing overwrites no branch, -f or not; -u sets the upstream of the branch after its value and overwrites none.
+  it.each([
+    'git branch --force --list',
+    'git branch -f --contains main',
+    'git branch -f --show-current',
+    'git branch -f -l',
+    'git branch -f -u main renamed',
+  ])('lets %s through', (command) => {
+    expect(runGuard(command).status).toBe(0);
   });
 
   it.each(refused)('[D01101, D01099, D01111] refuses %s (exit 2)', (_label, command) => {
