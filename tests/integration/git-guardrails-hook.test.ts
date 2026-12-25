@@ -2705,7 +2705,7 @@ describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', ()
     writeFileSync(join(repo, 'tracked.txt'), 'one\n');
     git(repo, ['add', 'tracked.txt']);
     git(repo, ['commit', '-q', '-m', 'init']);
-    for (const command of ['git reset --hard 2>&1', 'git clean -fd 2>/dev/null', 'git reset --hard "$(git rev-parse HEAD)"']) {
+    for (const command of ['git reset --hard 2>&1', 'git clean -fd 2>/dev/null']) {
       const result = await runHook(command, { OMC_PRESERVE_DIRTY: 'require' }, repo);
       expect(result.code, command).toBe(0);
       expect(result.stderr, command).not.toContain('target-unknown');
@@ -2766,15 +2766,46 @@ describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', ()
     expect(readFileSync(join(dir, 'diff.patch'), 'utf8')).toContain('tracked.txt');
   });
 
+  // The cd may not run, but the reset may run in the directory before it too: both directories are one repository, so its work tree is copied once and allowed.
   it.each([
     'test -d nope && cd sub; git reset --hard',
+    'test -d nope &&\ncd sub; git reset --hard',
     "test -d nope && cd sub; bash -c 'git reset --hard'",
     'grep -q zzz tracked.txt && cd sub; git reset --hard',
     'test -d nope && pushd sub; git reset --hard',
-  ])('refuses under require a reset whose cd may not run: %s', async (command) => {
+    'git status -s && cd sub && git reset --hard; git status -s',
+  ])('copies the work tree in each directory a reset may run in, and allows it under require: %s', async (command) => {
     const repo = dirtyRepo();
     mkdirSync(join(repo, 'sub'));
     const result = await runHook(command, { OMC_GIT_GUARDRAILS: '0', OMC_PRESERVE_DIRTY: 'require' }, repo);
+
+    expect(result.code).toBe(0);
+    expect(result.stderr).not.toContain('target-unknown');
+    const [name] = snapshots(repo);
+    expect(readFileSync(join(repo, '.git', 'omc-preserve', name, 'diff.patch'), 'utf8')).toContain('tracked.txt');
+  });
+
+  it('copies an ignored file that the revision of a reset tracks, through the hook', async () => {
+    const repo = dirtyRepo();
+    writeFileSync(join(repo, '.gitignore'), '*.ign\n');
+    git(repo, ['add', '.gitignore']);
+    git(repo, ['commit', '-q', '-m', 'ignore']);
+    git(repo, ['checkout', '-q', '-b', 'other']);
+    writeFileSync(join(repo, 'x.ign'), 'tracked\n');
+    git(repo, ['add', '-f', 'x.ign']);
+    git(repo, ['commit', '-q', '-m', 'track x.ign']);
+    git(repo, ['checkout', '-q', '-']);
+    writeFileSync(join(repo, 'x.ign'), 'local\n');
+
+    const result = await runHook('git reset --hard other', { OMC_GIT_GUARDRAILS: '0', OMC_PRESERVE_DIRTY: 'require' }, repo);
+
+    expect(result.code).toBe(0);
+    const [name] = snapshots(repo);
+    expect(readFileSync(join(repo, '.git', 'omc-preserve', name, 'untracked', 'x.ign'), 'utf8')).toBe('local\n');
+  });
+
+  it('refuses under require a hard reset whose revision is a substitution, even on a clean tree', async () => {
+    const result = await runHook('git reset --hard "$(git rev-parse HEAD)"', { OMC_PRESERVE_DIRTY: 'require' }, committedRepo());
 
     expect(result.code).toBe(2);
     expect(result.stderr).toContain('target-unknown');

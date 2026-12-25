@@ -65,6 +65,7 @@ describe('wholeWorktree snapshots the work tree that holds a subdirectory', () =
     git(root, ['add', '-f', 'sub/x.ign']);
     git(root, ['commit', '-q', '-m', 'track x.ign']);
     git(root, ['checkout', '-q', '-']);
+    mkdirSync(join(root, 'sub'), { recursive: true });
     writeFileSync(join(root, 'sub', 'x.ign'), 'local\n');
     const result = preserveDirtyWorktree(join(root, 'sub'), { wholeWorktree: true, targetWords: ['other'] });
     expect(readFileSync(join(result.path, 'untracked', 'sub', 'x.ign'), 'utf8')).toBe('local\n');

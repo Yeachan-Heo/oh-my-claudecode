@@ -32,22 +32,30 @@ function targetOf(command: string): { label?: string; dir?: string; targetUncert
   return destructiveCommandTargets(command, repo).find((target: { label?: string }) => target.label);
 }
 
+function targetsOf(command: string): { label?: string; dir?: string; targetUncertain?: boolean }[] {
+  return destructiveCommandTargets(command, repo).filter((target: { label?: string }) => target.label);
+}
+
 describe('destructive targets of shell texts (s5960-n2)', () => {
+  // A cd before the shell text adds its directory: the reset may run in the one before the cd too, so each is a target (the same repository is copied once).
   it.each([
-    ["bash -c 'git reset --hard'", () => repo],
-    ["sh -c 'git reset --hard'", () => repo],
-    ["cd sub && bash -c 'git reset --hard'", () => join(repo, 'sub')],
-    ["bash -c \"bash -c 'git reset --hard'\"", () => repo],
-    ["cd sub; echo ok && bash -c 'git reset --hard'", () => join(repo, 'sub')],
-  ])('%s is certain and runs in the directory that holds it', (command, expectedDir) => {
-    const target = targetOf(command);
-    expect(target?.targetUncertain).toBe(false);
-    expect(target?.dir).toBe(expectedDir());
+    ["bash -c 'git reset --hard'", () => [repo]],
+    ["sh -c 'git reset --hard'", () => [repo]],
+    ["cd sub && bash -c 'git reset --hard'", () => [repo, join(repo, 'sub')]],
+    ["bash -c \"bash -c 'git reset --hard'\"", () => [repo]],
+    ["cd sub; echo ok && bash -c 'git reset --hard'", () => [repo, join(repo, 'sub')]],
+    ["bash -c 'cd sub && git reset --hard'", () => [repo, join(repo, 'sub')]],
+    ["bash -c 'bash -c \"cd sub && git reset --hard\"'", () => [repo, join(repo, 'sub')]],
+    ["cd sub & bash -c 'git reset --hard'", () => [repo, join(repo, 'sub')]],
+    ["cd sub || bash -c 'git reset --hard'", () => [repo, join(repo, 'sub')]],
+    ["false && cd sub; bash -c 'git reset --hard'", () => [repo, join(repo, 'sub')]],
+  ])('%s is certain and runs in each directory the shell may be in', (command, expectedDirs) => {
+    const targets = targetsOf(command);
+    expect(targets.map((target) => target.dir)).toEqual(expectedDirs());
+    expect(targets.every((target) => target.targetUncertain === false)).toBe(true);
   });
 
   it.each([
-    "bash -c 'cd sub && git reset --hard'",
-    "bash -c 'bash -c \"cd sub && git reset --hard\"'",
     "bash -c 'git -C $d reset --hard'",
   ])('%s stays uncertain', (command) => {
     expect(targetOf(command)?.targetUncertain).toBe(true);
@@ -58,9 +66,6 @@ describe('destructive targets of shell texts (s5960-n2)', () => {
     "GIT_DIR=sub/.git bash -c 'git reset --hard'",
     "sudo bash -c 'git reset --hard'",
     "eval 'cd sub'; bash -c 'git reset --hard'",
-    "cd sub & bash -c 'git reset --hard'",
-    "cd sub || bash -c 'git reset --hard'",
-    "false && cd sub; bash -c 'git reset --hard'",
     "bash -c 'eval \"cd sub\"; git reset --hard'",
     "bash -c '. e.sh; git reset --hard'",
     "f(){ bash -c 'git reset --hard'; }; cd sub; f",
