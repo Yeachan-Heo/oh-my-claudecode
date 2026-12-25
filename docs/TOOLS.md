@@ -2491,6 +2491,8 @@ An HTTP server that answers 401 starts an OAuth 2.0 authorization. The first cal
 
 ## Custom Tools
 
+> Deprecated: the `custom` tool group, the `custom_tools_reload` tool and these directories are removed in the next major; see [MIGRATION.md](MIGRATION.md).
+
 A user adds tools by putting files into the custom tool directories. They are registered on the standalone MCP server only while `OMC_ENABLE_TOOLS` names the `custom` group. They are read after the host has initialized the session, and the server then sends `notifications/tools/list_changed`, so a slow or broken file does not delay the built-in tools. The directories are:
 
 - the global tools directory, `tools/` under the OMC config root: `OMC_HOME/tools` when `OMC_HOME` is set, otherwise `${XDG_CONFIG_HOME:-~/.config}/omc/tools` on Linux and `~/.omc/tools` on macOS and Windows;

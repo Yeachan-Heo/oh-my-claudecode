@@ -208,6 +208,9 @@ describe("benchmark diagnostic contracts", () => {
     expect(scoreFixtureShared(parsed, bug)).toEqual(
       scoreFixtureShared(parsed, { ...bug, domain: "analysis" }),
     );
+    expect(matchFindingsShared(parsed, bug)).toEqual(
+      matchFindingsShared(parsed, { ...bug, domain: "analysis" }),
+    );
   });
 
   it("pairs by domain and fixture id without zero-filling missing observations", () => {

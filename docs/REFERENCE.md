@@ -2494,6 +2494,8 @@ A saving row in `savings.jsonl` names the rule in its `rule` field, for example 
 
 ## Profiles (`omc profile`)
 
+> Deprecated: `omc profile` and `--profile` are removed in the next major; see [MIGRATION.md](MIGRATION.md).
+
 A profile is a config directory used as `CLAUDE_CONFIG_DIR`, with its own settings, memory, skills and sessions. Profiles live under `$XDG_CONFIG_HOME/claude-omc/profiles` (default `~/.config/claude-omc/profiles`); `OMC_PROFILES_DIR` sets another root. A profile is not a sandbox: the Claude Console login without an API key is stored outside the config directory, so profiles do not separate it.
 
 - `omc profile create <name> [--clone <source> [--clone-all]] [--no-plugins] [--alias]` creates a profile; without `--clone` it runs `omc setup` inside it. `--alias` writes `~/.local/bin/<name>` (`<name>.cmd` on Windows) that runs `omc launch --profile <name>`.

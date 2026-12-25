@@ -27,6 +27,7 @@ const CONTEXT_SEPARATOR = '\n\n---\n\n';
 
 /**
  * Collects and manages context entries for sessions.
+ * @deprecated Context injector exports are deprecated. Removed in the next major; see docs/MIGRATION.md.
  */
 export class ContextCollector {
   private sessions: Map<string, Map<string, ContextEntry>> = new Map();
@@ -142,5 +143,8 @@ export class ContextCollector {
   }
 }
 
-/** Global singleton context collector instance */
+/**
+ * Global singleton context collector instance
+ * @deprecated Context injector exports are deprecated. Removed in the next major; see docs/MIGRATION.md.
+ */
 export const contextCollector = new ContextCollector();

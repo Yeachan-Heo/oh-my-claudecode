@@ -150,6 +150,7 @@ export function activeProfileName(root: string = profilesRoot()): string | undef
  * Directory for `omc launch`: an explicit --profile wins, then a CLAUDE_CONFIG_DIR
  * set by the caller, then the sticky profile from `omc profile use`. Returns
  * undefined when none applies.
+ * @deprecated The --profile flag is deprecated. Removed in the next major; see docs/MIGRATION.md.
  */
 export function resolveLaunchProfileDir(explicitName: string | undefined): string | undefined {
   const root = profilesRoot();

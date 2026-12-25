@@ -8,8 +8,8 @@ This guide covers migrations from v4.x onward. Find your current version below.
 
 ## Table of Contents
 
+- [Unreleased: Deprecated APIs](#unreleased-deprecated-apis)
 - [v5.9.0: Deprecated APIs](#v590-deprecated-apis)
-- [Unreleased (next major): Dead Modules Removed](#unreleased-next-major-dead-modules-removed)
 - [v5.9.0: Team Bridge Exports Removed from `oh-my-claude-sisyphus/team`](#v590-team-bridge-exports-removed-from-oh-my-claude-sisyphusteam)
 - [v5.9.0: Host Load Gate Threshold Values](#v590-host-load-gate-threshold-values)
 - [v5.9.0: Rule Glob Brace Alternation](#v590-rule-glob-brace-alternation)
@@ -24,6 +24,21 @@ This guide covers migrations from v4.x onward. Find your current version below.
 - [v5.9.0: Native Team Worktree Mode (Opt-In)](#v590-native-team-worktree-mode-opt-in)
 - [v5.9.0: Git-less State Root Recovery](#v590-git-less-state-root-recovery)
 - [v5.9.0: Team State Root Is the Repository Root](#v590-team-state-root-is-the-repository-root)
+
+---
+
+## Unreleased: Deprecated APIs
+
+These symbols are deprecated in the next release and are removed in the next major. A row whose name is a code declaration is marked `@deprecated` in the source. A row about a flag, an environment variable, a directory, an MCP tool or a CLI command has no declaration to mark, so the row is its only notice.
+
+| Deprecated | Replacement | PR |
+| --- | --- | --- |
+| `profile` command (`omc profile`), the `--profile` / `-P` launch flag and `OMC_PROFILES_DIR` (`profileCommand`, `resolveLaunchProfileDir`, `extractProfileFlag`). `omc model-profile` and `--model-profile` are not affected | set `CLAUDE_CONFIG_DIR=<dir>` for each account; that directory holds the account's own settings, memory, skills and sessions; removed in the next major | #6212 |
+| Custom tools: the `custom_tools_reload` MCP tool, the `custom` tool group (`OMC_ENABLE_TOOLS=custom`) and the user tool directories (`tools/` under the OMC config root, `OMC_CUSTOM_TOOLS_PATHS`, and the project `tools/` with `OMC_TRUST_PROJECT_TOOLS=1`) (`src/tools/custom/`) | MCP servers configured in Claude Code (`claude mcp add`); removed in the next major | #6212 |
+| `OMC_MODEL_OVERLAY` environment variable, `templates/model-overlays/`, and the `<model-overlay>` blocks added at SessionStart and subagent start (`isModelOverlayEnabled`). Not affected: recording the session model, which `OMC_TASK_LIST_EAGER=native` enables in `scripts/model-overlay.mjs` | no replacement; removed in the next major | #6212 |
+| Context injector (`ContextCollector`, `contextCollector`, `injectPendingContext`, `injectContextIntoText`, `createContextInjectorHook`, and their types) | no replacement; removed in the next major | #6212 |
+| Commands module (`expandCommand`, `expandCommandPrompt`, `getCommand`, `getAllCommands`, `listCommands`, `commandExists`, `expandCommands`, `getCommandsDir`, `ExpandedCommand`). The root `CommandInfo` export is not deprecated | the plugin's `commands/` and `skills/` directories, which Claude Code loads; removed in the next major | #6212 |
+| CLI `omc autoresearch` (prints a hard-deprecation message only) | `/oh-my-claudecode:autoresearch` skill (`skills/autoresearch/`); removed in the next major | #6212 |
 
 ---
 
@@ -63,23 +78,6 @@ These symbols are deprecated in this release, and nothing below is removed yet. 
 | `PersistentModeResult.mode` value `'todo-continuation'`, `PersistentModeResult.metadata.todoContinuationAttempts` | no replacement; `'todo-continuation'` is no longer produced and the metadata field is no longer set; both removed in the next major | #5507 |
 | `OMC_JEV=intent` (Jev point), `OMC_JEV_INTENT_APPLY` (env var) | no replacement; the intent point is retired (#5039), so both settings are ignored; SessionStart prints one notice per session (not from the HUD or per prompt); removed two minor releases after this release | #5474 |
 | Project memory helpers (3): `inferDirectiveFromPattern` (internal: not exported from the package root or its exports map), `updateDirectoryAccess`, `decayHotPaths` (the last two are exported from the package root) | no replacement; removed in the next major | #5523 |
-| `profile` command (`omc profile`), the `--profile` / `-P` launch flag and `OMC_PROFILES_DIR` (`profileCommand`, `resolveLaunchProfileDir`, `extractProfileFlag`). `omc model-profile` and `--model-profile` are not affected | use one config directory per account: `CLAUDE_CONFIG_DIR=<dir> omc setup`, with one shell alias per account (docs/authentication.md); removed in the next major | #6212
-| Custom tools: the `custom_tools_reload` MCP tool and the `custom` tool group (`src/tools/custom/`) | Claude Code user tools through MCP servers (`claude mcp add`); removed in the next major | #6212
-| `OMC_MODEL_OVERLAY` environment variable, `templates/model-overlays/`, and `scripts/model-overlay.mjs` | no replacement; removed in the next major | #6212
-| Context injector (`ContextCollector`, `contextCollector`, `injectPendingContext`, `injectContextIntoText`, `createContextInjectorHook`, and their types) | no replacement; removed in the next major | #6212
-| Commands module (`expandCommand`, `expandCommandPrompt`, `getCommand`, `getAllCommands`, `listCommands`, `commandExists`, `expandCommands`, `getCommandsDir`, `ExpandedCommand`). The root `CommandInfo` export is not deprecated | Claude Code commands and skills (docs/skills.md); removed in the next major | #6212
-| CLI `omc autoresearch` (prints a hard-deprecation message only) | `/oh-my-claudecode:autoresearch` skill; removed in the next major | #6212
-
----
-
-## Unreleased (next major): Dead Modules Removed
-
-These modules were deprecated in v5.9.0 and are removed by this change. OMC did not call them, and no replacement exists. The internal prompt projections (`generated/prompt-ssot/`, their build scripts) and `benchmarks/executor/` were not public and are removed without a deprecation period.
-
-| Removed | Replacement |
-| --- | --- |
-| `think-mode` hook: `createThinkModeHook`, `clearThinkModeState`, `getThinkModeState`, `isThinkModeActive`, `processThinkMode`, `shouldActivateThinkMode`, `shouldActivateUltrathink`, `detectThinkKeyword`, `detectUltrathinkKeyword`, `extractThinkPromptText`, `removeThinkCodeBlocks`, `getHighVariant`, `isAlreadyHighVariant`, `getThinkingConfig`, `getClaudeThinkingConfig`, `THINKING_CONFIGS` and its types | none |
-| `agent-usage-reminder` hook: `createAgentUsageReminderHook`, `loadAgentUsageState`, `saveAgentUsageState`, `clearAgentUsageState`, `TARGET_TOOLS`, `AGENT_TOOLS`, `REMINDER_MESSAGE`, `AgentUsageState` | none |
 
 ---
 
