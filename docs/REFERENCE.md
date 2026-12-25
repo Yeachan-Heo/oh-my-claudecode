@@ -1218,7 +1218,7 @@ omc integration-branch sync --execute  # move the local integration branch
 
 `--repo` takes `[HOST/]OWNER/REPO`. Without a host it resolves like gh: `GH_HOST`, else the only host in gh's `hosts.yml`, else `github.com`. Every registry key, lock key and gh call uses the canonical `HOST/owner/repo` (lowercase), so `o/r`, `github.com/O/R` and a GHES host never split one PR into two entries. `list` and `sweep` without `--repo` use the repository gh resolves in the working directory, with its host.
 
-Registry of PRs under babysit. A PR that babysit stops on is escalated to a human. Off unless `OMC_FLEET=1` is set.
+Registry of PRs under the PR fix loop. Rounds are recorded by `fix-ci`. A PR the fix loop stops on is escalated to a human. Off unless `OMC_FLEET=1` is set.
 
 ```bash
 OMC_FLEET=1 omc fleet record --repo owner/repo --pr 123 --round 3 --verdict progress

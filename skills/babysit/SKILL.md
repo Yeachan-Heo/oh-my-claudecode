@@ -15,6 +15,8 @@ metadata:
 
 # Babysit
 
+> **Deprecated.** This skill is removed in the next major release; see [docs/MIGRATION.md](../../docs/MIGRATION.md). Use the replacements instead: `fix-ci` for red checks, `get-pr-comments` for review threads, `fix-merge-conflicts` for conflicts, and `stacked-delivery` for queued stacks. The observation and verdict code stays in `src/features/watch-pr`.
+
 Move the requested PR or stack toward merge-readiness using complete, identity-pinned observations. A clear verdict is readiness, not permission to merge or evidence that the change was verified.
 
 ## Observation boundary
@@ -86,7 +88,7 @@ Verify the exact repository, PR, base, head branch, and SHA before any mutation.
 - Waiting. Report the missing gate and return control for the next authorized external observation. Do not self-approve or start a watcher.
 - Clear. Report merge-readiness and stop. The user retains the merge decision.
 
-When a host driver records rounds of this skill with the opt-in fleet (`OMC_FLEET=1`), record a round only after a fix lane actually ran, never for a bare observation: `omc fleet record --repo HOST/OWNER/REPO --pr N --round K --verdict progress|blocked|failed`. `progress` means a lane pushed, `blocked` means a lane ran and nothing was pushed, `failed` means a lane errored; `blocked` and `failed` both count as failed rounds. `omc:needs-human` and a comment appear after three failed rounds in a row or `OMC_FLEET_MAX_ROUNDS` records (default 8) — stop and report the escalation. A person clears it with `omc fleet rearm`; `omc fleet list` shows the takeovers and `omc fleet sweep` releases takeovers stopped longer than `OMC_FLEET_AUTO_RELEASE_DAYS` (default 3). Without the switch, skip the record. None of this starts a poller: the host still owns observation timing.
+Fleet round recording moved to `fix-ci`, which records a round after its fix lane actually ran. This skill does not record rounds itself, so a round is never recorded twice.
 
 Never merge, rebase, force-push, or approve a review through this skill.
 

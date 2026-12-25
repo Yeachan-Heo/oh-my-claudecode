@@ -7,7 +7,7 @@ disable-model-invocation: true
 
 # Release Watch
 
-A release is not finished when its publish command returns. This skill keeps a published tag under observation for a window (24 hours by default), checks what users receive, and reports each surface with its evidence. It never publishes, tags, merges or edits code. A repair goes through `babysit` for a PR, or through the regular `release` flow for a new version.
+A release is not finished when its publish command returns. This skill keeps a published tag under observation for a window (24 hours by default), checks what users receive, and reports each surface with its evidence. It never publishes, tags, merges or edits code. A repair goes through `fix-ci`, `get-pr-comments` or `fix-merge-conflicts` for a PR, or through the regular `release` flow for a new version.
 
 ## Identity of the release
 
@@ -89,7 +89,7 @@ A warning alone is not a regression. Check the published artifact before calling
 
 ## Repairs
 
-- A regression in an open PR: fix it through `babysit` on that PR. Never merge from this skill.
+- A regression in an open PR: fix it through `fix-ci` or `get-pr-comments` on that PR. Never merge from this skill.
 - A regression in a published version: ship the next patch version through the regular `release` flow. Published versions and existing tags stay immutable.
 - After a repair ships, start a new watch for the new tag.
 

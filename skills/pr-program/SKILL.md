@@ -22,7 +22,7 @@ Follows one program of pull requests spread over several repositories. Each run 
 - Priority comes from the product requirement a change serves, never from CI color. Write the mapping into the priorities file from the requirement text. A change you cannot tie to a requirement stays `unclassified`.
 - Before recommending a CI fix, check whether the same failure already happens on the base branch. A failure present on the base is not the change's failure.
 - Keep the scope identical between runs. A different scope changes the fingerprint: the baseline stays put and the run reports `scopeChanged`. Stop and ask the user before using `--reset-baseline`.
-- Hand off instead of doing it here: a deep code review goes to `review`; watching one PR goes to `babysit`; a queue that lands as a stack goes to `stacked-delivery`. Approval and merging are maintainer decisions and are not part of this skill.
+- Hand off instead of doing it here: a deep code review goes to `review`; fixing a red check or a review thread on one PR goes to `fix-ci` or `get-pr-comments`; a queue that lands as a stack goes to `stacked-delivery`. Approval and merging are maintainer decisions and are not part of this skill.
 - Do not edit any repository and do not comment on pull requests.
 
 ## Steps

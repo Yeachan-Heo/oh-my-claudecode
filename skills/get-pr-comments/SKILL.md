@@ -61,7 +61,7 @@ Bring the review surface into one list a human (or a fix lane) can act on.
 ## Rules
 
 - Every recommendation names its thread; nothing silently dropped.
-- "Address the review comments" hands this list to `babysit` or `execute`;
+- "Address the review comments" hands this list to `execute`;
   this skill reports, it does not edit.
 - Reviewer intent is quoted verbatim when the interpretation matters
   (`why` skill epistemics).

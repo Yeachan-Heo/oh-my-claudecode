@@ -36,7 +36,7 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | Finished work needs judgment | `review` |
 | Something claims to be done | `verify` |
 | Work is landing as a PR | `pr` |
-| An open PR needs driving to merge-ready | `babysit` |
+| An open PR needs driving to merge-ready | `fix-ci` for red checks; review threads: `get-pr-comments`; conflicts: `fix-merge-conflicts` |
 | The run taught the environment something | `refit`; run `/oh-my-claudecode:refit` manually |
 
 ## On-ramps (off the main loop)
@@ -106,7 +106,7 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | Reference pages need their pattern and structure taken apart | `content-anatomy` (manual: `/oh-my-claudecode:content-anatomy`) |
 | The owner's own asks across sessions need a goal map or a request progress ledger | `owner-goals` (manual: `/oh-my-claudecode:owner-goals`) |
 | The project's history needs a narrative report, weekly chapters or a local year review | `project-journey` (manual: `/oh-my-claudecode:project-journey`) |
-| A queue must land as one stacked PR chain | `stacked-delivery`; watch state: `babysit` |
+| A queue must land as one stacked PR chain | `stacked-delivery`; per-PR repairs: `fix-ci`, `get-pr-comments`, `fix-merge-conflicts` |
 | A measured target needs climbing over multiple rounds | `hillclimb` |
 | A hook must be written or its misfire debugged | `hook-author` — run `/oh-my-claudecode:hook-author` manually |
 | A long session's lessons should be banked as skill edits | `reflect`; extraction: `skillify` |
