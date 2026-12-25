@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # validate.sh — Sealed file enforcement + plan schema validation for self-improvement loop.
 # Usage:
-#   ./validate.sh --worktree /path --settings /path/to/settings.json plan.json
+#   ./validate.sh --worktree /path [--base <sha>] --settings /path/to/settings.json plan.json
+#   (--base: baseline commit of the sealed-file diff; default: merge-base with the first improve/* branch)
 #   ./validate.sh --project-root /path/to/omc/project --topic "Improve tests" plan.json
 #   ./validate.sh plan.json
 #   ./validate.sh
@@ -16,6 +17,7 @@ SETTINGS=""
 PROJECT_ROOT=""
 TOPIC_NAME=""
 TOPIC_SLUG=""
+BASE_SHA=""
 
 # Parse arguments
 WORKTREE_PATH=""
@@ -40,6 +42,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --slug)
             TOPIC_SLUG="$2"
+            shift 2
+            ;;
+        --base)
+            BASE_SHA="$2"
             shift 2
             ;;
         *)
@@ -168,13 +174,18 @@ check_sealed_files() {
     if [[ -n "${WORKTREE_PATH}" ]]; then
         # Find the correct baseline: the improvement branch this experiment branched from.
         # Try improve/* branches first, then fall back to main/master.
-        local base_commit
-        local improve_branch
-        improve_branch=$(git -C "${GIT_DIR}" branch -a --list 'improve/*' 2>/dev/null | head -1 | tr -d ' *' || true)
-        if [[ -z "${improve_branch}" ]]; then
-            improve_branch=$(git -C "${GIT_DIR}" symbolic-ref refs/remotes/origin/HEAD 2>/dev/null | sed 's|refs/remotes/origin/||' || echo "main")
+        local base_commit="${BASE_SHA}"
+        if [[ -n "${base_commit}" ]]; then
+            git -C "${GIT_DIR}" rev-parse --verify -q "${base_commit}^{commit}" >/dev/null || { err "--base is not a commit: ${base_commit}"; exit 1; }
+        else
+            # --format drops the "+" (checked out in another worktree) and "*" markers.
+            local improve_branch
+            improve_branch=$(git -C "${GIT_DIR}" branch --list 'improve/*' --format='%(refname:short)' 2>/dev/null | head -1 || true)
+            if [[ -z "${improve_branch}" ]]; then
+                improve_branch=$(git -C "${GIT_DIR}" symbolic-ref refs/remotes/origin/HEAD 2>/dev/null | sed 's|refs/remotes/origin/||' || echo "main")
+            fi
+            base_commit=$(git -C "${GIT_DIR}" merge-base HEAD "${improve_branch}" 2>/dev/null || echo "HEAD~1")
         fi
-        base_commit=$(git -C "${GIT_DIR}" merge-base HEAD "${improve_branch}" 2>/dev/null || echo "HEAD~1")
         modified_files_str=$(git -C "${GIT_DIR}" diff --name-only "${base_commit}" 2>/dev/null || true)
         local uncommitted
         uncommitted=$(git -C "${GIT_DIR}" diff --name-only 2>/dev/null || true)
