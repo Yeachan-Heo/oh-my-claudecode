@@ -25,8 +25,9 @@ describe('workspace-write Codex workers can write outside their cwd', () => {
       ]);
   });
 
-  it('grants nothing extra when the worker runs in the leader cwd', () => {
+  it('grants nothing extra when the state root lies inside cwd', () => {
     const root = mkdtempSync(join(tmpdir(), 'omc-add-dir-'));
+    execFileSync('git', ['init', '-q', root]);
     expect(buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: root, leaderCwd: root, sandboxMode: 'workspace-write' }))
       .toEqual(['--sandbox', 'workspace-write', '--ask-for-approval', 'never']);
   });
