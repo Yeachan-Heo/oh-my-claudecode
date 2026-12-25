@@ -328,4 +328,4 @@ function main() {
 
 if (require.main === module) main();
 
-module.exports = { runRound, stopMatching, sendSigterm, descendantTree, checkCandidate, newestSession, touchFile, removeFile, windowPercent }; // exports for tests
+module.exports = { runRound, stopMatching, sendSigterm, descendantTree, checkCandidate, newestSession, touchFile, removeFile, windowPercent, processTable }; // exports for tests

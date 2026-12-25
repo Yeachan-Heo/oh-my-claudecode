@@ -2,7 +2,7 @@
 // Reproduces the Windows PATH defect of scripts/provider/lib/settings.cjs (resolveClaudeBinary): PATH is split on ":" only
 // (Windows separates with ";" and a drive letter contains ":"), and the claude file is searched without .exe and .cmd.
 // Windows only.
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
@@ -23,5 +23,67 @@ describe.runIf(process.platform === 'win32')('provider claude binary search on W
     writeFileSync(join(bin, 'claude.exe'), 'not a real claude\n');
     const env = { PATH: `${bin};C:\\Windows\\System32`, HOME: tmp.home, CLAUDE_CONFIG_DIR: join(tmp.dir, 'claude-config') };
     expect(resolveClaudeBinary({}, env, null)).toBe(join(bin, 'claude.exe'));
+  });
+});
+
+// The binary search with the platform faked: resolveClaudeBinary and childBinary read process.platform on each call; starterCommand takes it as a parameter.
+describe('claude binary search on a Windows PATH with the platform faked (any host)', () => {
+  const { delimiter } = require('node:path');
+  const { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } = require('node:fs');
+  const { tmpdir } = require('node:os');
+  const { starterCommand } = require(fileURLToPath(new URL('../../../scripts/provider/lib/settings.cjs', import.meta.url)));
+  const { childBinary } = require(fileURLToPath(new URL('../../../scripts/provider/lib/claude-child.cjs', import.meta.url)));
+  const platformDescriptor = Object.getOwnPropertyDescriptor(process, 'platform');
+  // An npm shim that names no JavaScript script: the starter refuses it and names the file in the error.
+  const SHIM_WITHOUT_SCRIPT = '@ECHO off\r\n"%dp0%\\nojs.bat" %*\r\n';
+  let root;
+  let cwdBefore;
+
+  beforeEach(() => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'win32-path-search-')));
+    cwdBefore = process.cwd();
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+  });
+
+  afterEach(() => {
+    Object.defineProperty(process, 'platform', platformDescriptor);
+    process.chdir(cwdBefore);
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('resolveClaudeBinary finds claude.cmd in a quoted PATH entry and does not search the relative entry "."', () => {
+    const bin = join(root, 'npm bin');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'claude.cmd'), SHIM_WITHOUT_SCRIPT);
+    const cwd = join(root, 'cwd');
+    mkdirSync(cwd);
+    writeFileSync(join(cwd, 'claude.cmd'), SHIM_WITHOUT_SCRIPT);
+    process.chdir(cwd);
+    const config = { HOME: root, CLAUDE_CONFIG_DIR: join(root, 'config') };
+    expect(resolveClaudeBinary({}, { ...config, PATH: [`"${bin}"`, '.'].join(delimiter) }, null)).toBe(join(bin, 'claude.cmd'));
+    expect(resolveClaudeBinary({}, { ...config, PATH: '.' }, null), 'the file in the relative entry is not found').toBeNull();
+  });
+
+  it('starterCommand on win32 searches the quoted PATH entry and not the relative entry "."', () => {
+    const bin = join(root, 'npm bin');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'claude.cmd'), SHIM_WITHOUT_SCRIPT);
+    const cwd = join(root, 'cwd');
+    mkdirSync(cwd);
+    writeFileSync(join(cwd, 'claude.cmd'), SHIM_WITHOUT_SCRIPT);
+    process.chdir(cwd);
+    expect(() => starterCommand('claude', ['x'], { platform: 'win32', env: { PATH: [`"${bin}"`, '.'].join(delimiter) } })).toThrow(join(bin, 'claude.cmd'));
+    expect(starterCommand('claude', ['x'], { platform: 'win32', env: { PATH: '.' } }), 'the file in the relative entry is not started').toEqual({ file: 'claude', args: ['x'] });
+  });
+
+  it('childBinary on win32: a bare claude file in a PATH directory is not the program, claude.cmd there is', () => {
+    const bare = join(root, 'bare');
+    mkdirSync(bare);
+    writeFileSync(join(bare, 'claude'), '#!/bin/sh\n');
+    expect(childBinary({ PATH: bare }), 'the extensionless file is not chosen').not.toBe(join(bare, 'claude'));
+    const cmd = join(root, 'cmd');
+    mkdirSync(cmd);
+    writeFileSync(join(cmd, 'claude.cmd'), SHIM_WITHOUT_SCRIPT);
+    expect(childBinary({ PATH: cmd })).toBe(join(cmd, 'claude.cmd'));
   });
 });

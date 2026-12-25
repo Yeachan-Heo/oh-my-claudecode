@@ -63,24 +63,24 @@ describe('quota guard process table (ps)', () => {
   it('ps is run with LC_ALL=C and its rows are parsed into the children of a pid', () => {
     stubPs(echoRows(ROWS));
     rmSync(envLog, { force: true });
-    const tree = guard.descendantTree(1, new Set());
+    const tree = guard.descendantTree(1, new Set(), undefined, guard.processTable());
     expect(readFileSync(envLog, 'utf8').trim().split('\n')).toEqual(['C']);
     expect(tree).toEqual([{ pid: 42, start: 'Mon Dec 21 10:00:01 2026' }]);
   });
 
   it('an empty process table is an error, not an empty tree', () => {
     stubPs('exit 0');
-    expect(() => guard.descendantTree(1, new Set())).toThrow(/ps process table unreadable/);
+    expect(() => guard.descendantTree(1, new Set(), undefined, guard.processTable())).toThrow(/ps process table unreadable/);
   });
 
   it('a failing ps is an error', () => {
     stubPs('exit 1');
-    expect(() => guard.descendantTree(1, new Set())).toThrow(/ps process table unreadable/);
+    expect(() => guard.descendantTree(1, new Set(), undefined, guard.processTable())).toThrow(/ps process table unreadable/);
   });
 
   it('output without a readable row is an error (the output format is not the one parsed)', () => {
     stubPs("echo 'no table here'");
-    expect(() => guard.descendantTree(1, new Set())).toThrow(/ps process table has no readable rows/);
+    expect(() => guard.descendantTree(1, new Set(), undefined, guard.processTable())).toThrow(/ps process table has no readable rows/);
   });
 
   it('stopMatching logs an unreadable table to quota-guard.log and stops nothing', () => {
@@ -89,5 +89,65 @@ describe('quota guard process table (ps)', () => {
     const stopped = guard.stopMatching('provider-quota-guard-no-such-marker', dir, {});
     expect(stopped).toBe(0);
     expect(readFileSync(join(dir, 'quota-guard.log'), 'utf8')).toMatch(/process table unreadable \(ps process table unreadable\)/);
+  });
+});
+
+// stopMatching off Linux (the module is loaded as darwin) with an injected process table: the table is read before SIGTERM and again before SIGKILL.
+// SIGTERM goes through the injected sender, SIGKILL through process.kill, which is replaced for the call so that no real signal is sent.
+describe('quota guard stopMatching, SIGKILL stage with the table read again', () => {
+  const MARKER = 'quota-stop-marker-s5980';
+  const row = (pid, ppid, cmd) => ({ ppid, start: `start-of-${pid}`, cmd });
+  // Five processes: 2001 carries the marker, 2002 and 2003 are its children, 2004 a child of 2002, 2005 a child of 2003.
+  const TREE = [
+    [1, row(1, 0, '/sbin/init')],
+    [2001, row(2001, 1, `sleep ${MARKER}`)],
+    [2002, row(2002, 2001, 'child-a')],
+    [2003, row(2003, 2001, 'child-b')],
+    [2004, row(2004, 2002, 'grandchild-a')],
+    [2005, row(2005, 2003, 'grandchild-b')],
+  ];
+  const FIVE = [2001, 2002, 2003, 2004, 2005];
+
+  function stopWith(readTable) {
+    const dir = realpathSync(mkdtempSync(join(root, 'kill-')));
+    const termed = [];
+    const killed = [];
+    const realKill = process.kill;
+    process.kill = (pid, signal) => {
+      if (signal === 'SIGKILL') { killed.push(pid); return true; }
+      return realKill.call(process, pid, signal);
+    };
+    let n;
+    try {
+      n = guard.stopMatching(MARKER, dir, { OMC_PROVIDER_STOP_KILL_MS: '0' }, {
+        processTable: readTable,
+        sendSigterm: (targets) => { for (const t of targets) termed.push(t.pid); return targets.length; },
+      });
+    } finally {
+      process.kill = realKill;
+    }
+    return { n, termed: [...new Set(termed)].sort(), killed: killed.sort() };
+  }
+
+  it('the second table read throws: SIGKILL still goes to all five processes of the first table', () => {
+    let reads = 0;
+    const readTable = () => {
+      reads += 1;
+      if (reads === 1) return new Map(TREE);
+      throw new Error('table unreadable on the second read');
+    };
+    const r = stopWith(readTable);
+    expect(reads, 'the table is read before SIGTERM and before SIGKILL').toBe(2);
+    expect(r.n, 'returned count: the target').toBe(1);
+    expect(r.termed, 'SIGTERM to the tree and the target').toEqual(FIVE);
+    expect(r.killed, 'SIGKILL to the same five, by the first table').toEqual(FIVE);
+  });
+
+  it('control: with a second table read that works, the same five get SIGKILL', () => {
+    let reads = 0;
+    const readTable = () => { reads += 1; return new Map(TREE); };
+    const r = stopWith(readTable);
+    expect(reads).toBe(2);
+    expect(r.killed).toEqual(FIVE);
   });
 });

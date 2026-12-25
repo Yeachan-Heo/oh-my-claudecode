@@ -38,3 +38,41 @@ describe.runIf(process.platform !== 'win32')('provider Bash guard on POSIX comma
     expect(denied(r), 'the command is not denied on POSIX').toBe(false);
   });
 });
+
+// Case rules of the file guard: darwin and win32 compare path components in lower case, Linux keeps the spelling. process.platform is read on each
+// call, so it is faked for one call here and restored right after it (afterwards in every case, also when the call throws).
+describe('file guard case rules with the platform faked (any host)', () => {
+  const { homedir } = require('node:os');
+  const { join } = require('node:path');
+  const platformDescriptor = Object.getOwnPropertyDescriptor(process, 'platform');
+  const TASK_DIR = '/var/tmp/s5980-zadanie';
+  const onPlatform = (value, fn) => {
+    Object.defineProperty(process, 'platform', { value });
+    try { return fn(); } finally { Object.defineProperty(process, 'platform', platformDescriptor); }
+  };
+  const writeTo = (file_path, env = { OMC_PROVIDER_FILE_ROOT: TASK_DIR }) => guard.guardResponse({ tool_name: 'Write', tool_input: { file_path } }, env);
+
+  it('a Write to .GIT/hooks/pre-commit under the task directory is denied on darwin, and on Linux the upper-case spelling passes as before', () => {
+    const file = `${TASK_DIR}/.GIT/hooks/pre-commit`;
+    const onDarwin = onPlatform('darwin', () => writeTo(file));
+    expect(denied(onDarwin), 'denied on darwin').toBe(true);
+    expect(reasonOf(onDarwin), 'the denial comes from the .git rule').toMatch(/\.git/);
+    expect(denied(onPlatform('linux', () => writeTo(file))), 'Linux keeps the spelling: .GIT is not .git').toBe(false);
+    expect(denied(onPlatform('linux', () => writeTo(`${TASK_DIR}/.git/hooks/pre-commit`))), 'the lower-case .git is denied on Linux').toBe(true);
+  });
+
+  it('a Write to ~/.CLAUDE/Settings.json (task directory = home) is denied on darwin and passes on Linux', () => {
+    const env = { OMC_PROVIDER_FILE_ROOT: homedir() };
+    const file = join(homedir(), '.CLAUDE', 'Settings.json');
+    expect(denied(onPlatform('darwin', () => writeTo(file, env))), 'denied on darwin').toBe(true);
+    expect(denied(onPlatform('linux', () => writeTo(file, env))), 'passes on Linux').toBe(false);
+  });
+
+  it('a file in the task directory written with other letter case passes on darwin and is outside the task directory on Linux', () => {
+    const file = '/var/tmp/S5980-Zadanie/plik.txt';
+    expect(denied(onPlatform('darwin', () => writeTo(file))), 'darwin compares in lower case').toBe(false);
+    const onLinux = onPlatform('linux', () => writeTo(file));
+    expect(denied(onLinux), 'Linux compares the spelling').toBe(true);
+    expect(reasonOf(onLinux)).toMatch(/outside the task directory/);
+  });
+});
