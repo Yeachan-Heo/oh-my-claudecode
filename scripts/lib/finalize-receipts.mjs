@@ -43,7 +43,7 @@ export function childEnv(extra = {}) {
 
 function git(cwd, args) {
   try {
-    return execFileSync('git', args, {
+    return execFileSync('git', ['-c', 'core.fsmonitor=false', ...args], {
       cwd,
       encoding: 'utf8',
       timeout: GIT_TIMEOUT_MS,
@@ -96,7 +96,7 @@ export function pathspecOf(relativePath) {
 function treeClean(top, omcRoot) {
   const rel = relative(top, omcRoot);
   const exclude = rel && !rel.startsWith('..') && !isAbsolute(rel) ? [`:(exclude)${pathspecOf(rel)}`] : [];
-  const status = git(top, ['status', '--porcelain', '--untracked-files=all', '--', '.', ...exclude]);
+  const status = git(top, ['--no-optional-locks', 'status', '--porcelain', '--untracked-files=all', '--', '.', ...exclude]);
   return status !== null && status.trim() === '';
 }
 
