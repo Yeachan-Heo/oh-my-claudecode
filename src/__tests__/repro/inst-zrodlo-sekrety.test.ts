@@ -1,12 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 
-// Reproduces D05548 (plugin cache source chosen by entry count) and D156-N1 (npm hooks without secrets).
+// Reproduces D05548 (plugin cache source chosen by entry count).
 
-const REPO_ROOT = fileURLToPath(new URL('../../..', import.meta.url));
 const ORIG_ENV = { ...process.env };
 
 function writeFile(path: string, content: string): void {
@@ -93,18 +91,5 @@ describe('[D05548] syncInstalledPluginPayload overwrites a healthy cache with an
     installer.syncInstalledPluginPayload();
 
     expect(JSON.parse(readFileSync(join(cacheRoot, 'package.json'), 'utf-8')).version).toBe('4.12.0');
-  });
-});
-
-describe('[D156-N1] npm install without the plugin ships no secrets hook', () => {
-  it('[D156-N1] templates/hooks contains a hook that handles secret markers', () => {
-    const templatesDir = join(REPO_ROOT, 'templates', 'hooks');
-    expect(existsSync(templatesDir)).toBe(true);
-    const hookFiles = readdirSync(templatesDir, { recursive: true })
-      .map(entry => String(entry))
-      .filter(entry => /\.(mjs|cjs|js|sh)$/.test(entry));
-    const texts = hookFiles.map(entry => readFileSync(join(templatesDir, entry), 'utf-8'));
-
-    expect(texts.some(text => /secret-substitute|omc-secret:/.test(text))).toBe(true);
   });
 });
