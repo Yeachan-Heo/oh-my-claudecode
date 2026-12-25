@@ -4155,7 +4155,7 @@ function evaluateRoleBashGuard(toolName, data, stateDir) {
   if (profile === undefined || !roleGuardsTool(profile, toolName)) return null;
   const base = { agent_type: agentType.slice(0, 200), profile };
   try {
-    const verdict = evaluateRoleToolCall(profile, toolName, data.tool_input ?? data.toolInput);
+    const verdict = evaluateRoleToolCall(profile, toolName, data.tool_input ?? data.toolInput, typeof data.cwd === 'string' && data.cwd ? data.cwd : data.directory);
     if (verdict.ok) {
       appendGuardLogRow(data, toolName, stateDir, 'role-bash-guard', { ...base, decision: 'allow' });
       return null;

@@ -2,12 +2,13 @@
  * Tests of scripts/lib/role-bash-guard.mjs: the read-only profile (readonly) and the verify profile (verify).
  */
 import { describe, expect, it } from 'vitest';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { evaluateRoleBash, parseRoleBashRoles } from '../../scripts/lib/role-bash-guard.mjs';
 
 const ro = (command: string) => evaluateRoleBash(command, 'readonly').ok;
 const vf = (command: string) => evaluateRoleBash(command, 'verify').ok;
+const roIn = (command: string, cwd: string) => evaluateRoleBash(command, 'readonly', cwd).ok;
 
 describe('role Bash guard: brace lists, uniq, --web= and /tmp checkouts', () => {
   it('refuses brace lists that expand into options, quoted, nested or empty words', () => {
@@ -41,19 +42,20 @@ describe('role Bash guard: brace lists, uniq, --web= and /tmp checkouts', () => 
     expect(ro('gh pr view 1 --json title')).toBe(true);
   });
 
-  it.skipIf(process.platform === 'win32')('refuses a /tmp redirect into a checkout under /tmp and keeps one outside it', () => {
-    const proj = mkdtempSync(join(realpathSync('/tmp'), 'omc-rbg-proj-'));
-    mkdirSync(join(proj, '.git'));
+  it.skipIf(process.platform === 'win32')('refuses a /tmp redirect into the hook working directory, and keeps redirects into other directories', () => {
+    const base = mkdtempSync('/tmp/omc-rbg-');
+    const proj = join(base, 'proj');
+    const other = join(base, 'other');
+    mkdirSync(join(proj, '.git'), { recursive: true });
     mkdirSync(join(proj, 'src'));
-    const cwd = process.cwd();
+    mkdirSync(other);
     try {
-      expect(ro(`git diff >| ${proj}/out.diff`)).toBe(true);
-      process.chdir(proj);
-      expect(ro(`git diff >| ${proj}/out.diff`)).toBe(false);
-      expect(ro(`git diff > ${proj}/src/a.ts`)).toBe(false);
+      expect(roIn(`git diff >| ${proj}/out.diff`, proj)).toBe(false);
+      expect(roIn(`git diff > ${proj}/src/a.ts`, proj)).toBe(false);
+      expect(roIn(`git diff > ${base}/plain.diff`, proj)).toBe(true);
+      expect(roIn(`git diff > ${other}/plain.diff`, proj)).toBe(true);
     } finally {
-      process.chdir(cwd);
-      rmSync(proj, { recursive: true, force: true });
+      rmSync(base, { recursive: true, force: true });
     }
   });
 });

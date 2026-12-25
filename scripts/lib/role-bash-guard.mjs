@@ -5,7 +5,7 @@
 // permissions (and the writes outside /tmp, .omc and /dev/null) but lets the test runners and scripts run. The profile
 // 'verify' is weaker than 'readonly' by design; the limits are listed in docs/HOOKS.md.
 //
-// Exports: evaluateRoleBash(command, profile) and evaluateRoleToolCall(profile, toolName, toolInput) -> { ok, reason };
+// Exports: evaluateRoleBash(command, profile, cwd) and evaluateRoleToolCall(profile, toolName, toolInput, cwd) -> { ok, reason };
 // roleGuardsTool(profile, toolName); roleBashGuardMode(env), roleBashGuardRoles(env) -> Map<agentType, profile>; roleBashAllowedSummary(profile, omitted);
 // parseRoleBashRoles(text); ROLE_BASH_GUARD_MODES, ROLE_BASH_GUARD_PROFILES, DEFAULT_ROLE_BASH_GUARD_ROLES.
 
@@ -74,19 +74,26 @@ const READONLY_REDIRECTS = [
 ];
 
 // A write to a file under /tmp/ with '>', '>>' or '>|': the scratch directory of a reviewer. No expansion, glob or '..' in the path.
-// The directory must resolve (symlinks followed) to a place under /tmp and outside the project: the directory of the hook and the
+// The directory must resolve (symlinks followed) to a place under /tmp and outside the project: the hook working directory and the process directory, and the
 // repository root above it. The file must be a plain file with one link, or not exist yet.
 // This is checked when the guard judges the command, not when the shell opens the file.
 const under = (dir, root) => dir === root || dir.startsWith(root.endsWith(sep) ? root : root + sep);
-// The real directory of the hook and the first directory above it with a .git entry.
-function projectRoots() {
-  const cwd = realpathSync(process.cwd());
-  for (let d = cwd; ; d = dirname(d)) {
-    if (existsSync(join(d, '.git'))) return [cwd, d];
-    if (dirname(d) === d) return [cwd];
+// The real directories a /tmp redirect must not write into: the hook's working directory (cwd, from the hook input) and the process
+// directory, each with the first directory above it that has a .git entry. A directory that does not resolve throws (the redirect is refused).
+function projectRoots(cwd) {
+  const roots = [];
+  for (const start of [cwd, process.cwd()]) {
+    if (typeof start !== 'string' || start === '') continue;
+    const real = realpathSync(start);
+    roots.push(real);
+    for (let d = real; ; d = dirname(d)) {
+      if (existsSync(join(d, '.git'))) { roots.push(d); break; }
+      if (dirname(d) === d) break;
+    }
   }
+  return roots;
 }
-function tmpRedirectAllowed(r) {
+function tmpRedirectAllowed(r, cwd) {
   if (!['>', '>>', '>|'].includes(r.operator) || !r.target.startsWith('/tmp/') || r.target.length === '/tmp/'.length) return false;
   if (/[$`*?[\]{}~\\]/.test(r.target) || /(^|\/)\.\.(\/|$)/.test(r.target)) return false;
   let tmp;
@@ -95,7 +102,7 @@ function tmpRedirectAllowed(r) {
   try {
     tmp = realpathSync('/tmp');
     dir = realpathSync(r.target.slice(0, r.target.lastIndexOf('/')));
-    roots = projectRoots();
+    roots = projectRoots(cwd);
   } catch {
     return false;
   }
@@ -222,23 +229,23 @@ function readonlyArgv(words, table, top) {
   return optionsAllowed(rule, unwrapped.args);
 }
 
-function readonlySegment(segment) {
+function readonlySegment(segment, cwd) {
   if (segment.operatorBefore === '&') return refuse('background job (&)');
   if (segment.assignments.length > 0) return refuse('assignment before the command');
   if (segment.braced !== null) return refuse(`brace expansion in ${segment.braced}: bash expands it into options`);
   for (const r of segment.redirects) {
-    if (!READONLY_REDIRECTS.some((a) => a.operator === r.operator && a.fd === r.fd && a.target === r.target) && !tmpRedirectAllowed(r)) {
+    if (!READONLY_REDIRECTS.some((a) => a.operator === r.operator && a.fd === r.fd && a.target === r.target) && !tmpRedirectAllowed(r, cwd)) {
       return refuse(`redirection ${r.operator}${r.target}`);
     }
   }
   return readonlyArgv(segment.words, READONLY_COMMANDS, true);
 }
 
-function evaluateReadonly(command) {
+function evaluateReadonly(command, cwd) {
   const split = splitSimpleCommands(command);
   if (!split.ok) return refuse(split.reason);
   for (const segment of split.segments) {
-    const verdict = readonlySegment(segment);
+    const verdict = readonlySegment(segment, cwd);
     if (!verdict.ok) return verdict;
   }
   return ALLOW;
@@ -315,9 +322,9 @@ function evaluateVerify(command, depth) {
   return ALLOW;
 }
 
-// The verdict on a command text under a profile: { ok: true } or { ok: false, reason }.
-export function evaluateRoleBash(command, profile) {
-  if (profile === 'readonly') return evaluateReadonly(command);
+// The verdict on a command text under a profile: { ok: true } or { ok: false, reason }. cwd is the hook working directory (see projectRoots).
+export function evaluateRoleBash(command, profile, cwd) {
+  if (profile === 'readonly') return evaluateReadonly(command, cwd);
   if (profile === 'verify') return evaluateVerify(command, 0);
   return refuse(`unknown profile ${profile}`);
 }
@@ -370,16 +377,16 @@ export function roleGuardsTool(profile, toolName) {
 // the binary tools that change the project or run code (binary_edit, binary_script), lsp_replace_symbol, lsp_rename with apply true,
 // oc_path set unless dryRun is true, the debug actions that are not inspection, and offload_task with a target (generate writes
 // the target).
-export function evaluateRoleToolCall(profile, toolName, toolInput) {
+export function evaluateRoleToolCall(profile, toolName, toolInput, cwd) {
   if (toolName === 'Bash' || toolName === 'Monitor') {
-    return evaluateRoleBash(typeof toolInput?.command === 'string' ? toolInput.command : '', profile);
+    return evaluateRoleBash(typeof toolInput?.command === 'string' ? toolInput.command : '', profile, cwd);
   }
   if (SANDBOX_TOOL_PATTERN.test(toolName)) {
     // The bash runs of a sandbox call are read under the profile. A python or node run is refused: the profile cannot read a program
     // in those languages, and the sandbox guard checks only its imports.
     for (const run of sandboxRuns(toolName, toolInput)) {
       if (run.language !== 'bash') return refuse(`${toolName} runs ${run.language || 'code'}, which the role guard does not read`);
-      const verdict = evaluateRoleBash(run.code, profile);
+      const verdict = evaluateRoleBash(run.code, profile, cwd);
       if (!verdict.ok) return verdict;
     }
     return ALLOW;
