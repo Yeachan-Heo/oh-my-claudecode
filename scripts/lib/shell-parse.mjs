@@ -1073,20 +1073,10 @@ function powerShellBoundaries(s) {
       if (prev !== '\n') return null;
       boundary = separator - 1;
     }
+    // PowerShell block comments do not nest: the first #> closes the comment, and a <# inside it is text.
     if (block) {
-      let depth = 1;
-      let k = i + 2;
-      while (k < n) {
-        if (s.startsWith('<#', k)) { depth++; k += 2; continue; }
-        if (s.startsWith('#>', k)) {
-          depth--;
-          k += 2;
-          if (depth === 0) return { end: k, closed: true };
-          continue;
-        }
-        k++;
-      }
-      return { end: n, closed: false };
+      const close = s.indexOf('#>', i + 2);
+      return close === -1 ? { end: n, closed: false } : { end: close + 2, closed: true };
     }
     let end = i + 1;
     while (end < n && s[end] !== '\r' && s[end] !== '\n') end++;
