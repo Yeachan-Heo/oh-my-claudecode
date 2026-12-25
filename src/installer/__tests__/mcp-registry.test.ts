@@ -2082,6 +2082,32 @@ describe('unified MCP registry sync', () => {
     expect(status.codexMismatched).toEqual([]);
   });
 
+  it('keeps every registry server when ~/.claude.json has no mcpServers object', () => {
+    const registry = { a: { command: 'node', args: ['a'] }, b: { command: 'node', args: ['b'] } };
+    writeRegistry(registry);
+    writeFileSync(getClaudeMcpConfigPath(), JSON.stringify({ mcpServers: registry }, null, 2));
+    syncUnifiedMcpRegistryTargets({ theme: 'dark' });
+
+    for (const content of ['', '{}', '[]', '{', JSON.stringify({ numStartups: 1 })]) {
+      writeFileSync(getClaudeMcpConfigPath(), content);
+      syncUnifiedMcpRegistryTargets({ theme: 'dark' });
+      expect(JSON.parse(readFileSync(getUnifiedMcpRegistryPath(), 'utf8'))).toEqual(registry);
+    }
+  });
+
+  it('does not undo a server the caller wrote itself', () => {
+    const registry = { a: { command: 'node', args: ['a'] }, b: { command: 'node', args: ['b'] } };
+    writeRegistry(registry);
+    writeFileSync(getClaudeMcpConfigPath(), JSON.stringify({ mcpServers: registry }, null, 2));
+    syncUnifiedMcpRegistryTargets({ theme: 'dark' });
+
+    writeFileSync(getClaudeMcpConfigPath(), JSON.stringify({ mcpServers: { a: registry.a } }, null, 2));
+    syncUnifiedMcpRegistryTargets({ theme: 'dark' }, ['b']);
+
+    expect(JSON.parse(readFileSync(getUnifiedMcpRegistryPath(), 'utf8'))).toEqual(registry);
+    expect(JSON.parse(readFileSync(getClaudeMcpConfigPath(), 'utf8')).mcpServers).toEqual(registry);
+  });
+
   it('removes no registry server on the first sync when no last sync is saved', () => {
     writeRegistry({ a: { command: 'node', args: ['a'] }, b: { command: 'node', args: ['b'] } });
     writeFileSync(getClaudeMcpConfigPath(), JSON.stringify({ mcpServers: { a: { command: 'node', args: ['a'] } } }, null, 2));

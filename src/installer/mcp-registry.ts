@@ -456,15 +456,18 @@ interface ClaudeChanges {
 /**
  * Takes a change made in the Claude config since the last sync (a server edited or removed with `claude mcp`) into the registry,
  * when the registry entry did not change since then. A server changed on both sides keeps the registry entry.
- * A name without a recorded last sync is not in `synced`, so it keeps the registry version.
+ * A name without a recorded last sync is not in `synced`, so it keeps the registry version. A name in `explicitNames` was written
+ * by the caller itself, so its registry entry stays.
  */
 function pullClaudeChangesIntoRegistry(
   registry: UnifiedMcpRegistry,
   claudeServers: Record<string, unknown>,
   synced: Record<string, SyncedServerDigests>,
+  explicitNames: ReadonlySet<string>,
 ): ClaudeChanges {
   const changes: ClaudeChanges = { pulled: [], conflicts: [] };
   for (const [name, last] of Object.entries(synced)) {
+    if (explicitNames.has(name)) continue;
     const claudeEntry = claudeServers[name];
     if (digestEntry(claudeEntry) === last.claude) continue;
     if (digestEntry(registry[name]) !== last.registry) {
@@ -1529,6 +1532,7 @@ export function parseCodexMcpRegistryEntries(content: string): ParsedCodexMcpReg
 
 export function syncUnifiedMcpRegistryTargets(
   settings: Record<string, unknown>,
+  explicitNames: readonly string[] = [],
 ): { settings: Record<string, unknown>; result: UnifiedMcpRegistrySyncResult } {
   const registryPath = getUnifiedMcpRegistryPath();
   const claudeConfigPath = getClaudeMcpConfigPath();
@@ -1552,12 +1556,13 @@ export function syncUnifiedMcpRegistryTargets(
     ? currentClaudeConfig
     : settings;
   const registryState = loadOrBootstrapRegistry(claudeConfigForBootstrap);
-  // Changes made in the Claude config since the last sync reach the registry first. They need an existing, readable Claude config,
-  // a registry file on disk, and a recorded last sync; otherwise the registry wins as before.
+  // Changes made in the Claude config since the last sync reach the registry first. They need a readable Claude config whose
+  // mcpServers is an object, a registry file on disk, and a recorded last sync; otherwise the registry wins as before.
+  // A name the caller writes itself (explicitNames) keeps the registry entry it wrote.
   const syncedDigests = managedServerState.syncedByClaudeConfig.get(resolve(claudeConfigPath));
-  const claudeChanges: ClaudeChanges = claudeWritable && existsSync(claudeConfigPath) && syncedDigests
+  const claudeChanges: ClaudeChanges = claudeWritable && isRecord(currentClaudeConfig.mcpServers) && syncedDigests
     && registryState.registryExists && !registryState.bootstrappedFromClaude
-    ? pullClaudeChangesIntoRegistry(registryState.registry, currentClaudeServersOf(currentClaudeConfig, legacyClaudeServers), syncedDigests)
+    ? pullClaudeChangesIntoRegistry(registryState.registry, currentClaudeServersOf(currentClaudeConfig, legacyClaudeServers), syncedDigests, new Set(explicitNames))
     : { pulled: [], conflicts: [] };
   if (claudeChanges.pulled.length > 0) {
     writePulledRegistryEntries(registryState.registry, claudeChanges.pulled);
@@ -1707,7 +1712,7 @@ export function addUnifiedMcpRegistryEntry(
     throw new Error(`MCP entry ${name} needs a command or a url. Nothing was written.`);
   }
   const registry = loadRegistryForWrite();
-  return writeRegistryAndSync({ ...registry, [name]: normalized });
+  return writeRegistryAndSync({ ...registry, [name]: normalized }, name);
 }
 
 /**
@@ -1717,7 +1722,7 @@ export function addUnifiedMcpRegistryEntry(
 export function removeUnifiedMcpRegistryEntry(name: string): UnifiedMcpRegistrySyncResult {
   const registry = loadRegistryForWrite();
   delete registry[name];
-  return writeRegistryAndSync(registry);
+  return writeRegistryAndSync(registry, name);
 }
 
 /**
@@ -1766,11 +1771,11 @@ function loadRegistryForWrite(): Record<string, unknown> {
     : loadOrBootstrapRegistry(hasClaudeServers ? currentClaudeConfig : {}).registry;
 }
 
-function writeRegistryAndSync(registry: Record<string, unknown>): UnifiedMcpRegistrySyncResult {
+function writeRegistryAndSync(registry: Record<string, unknown>, changedName?: string): UnifiedMcpRegistrySyncResult {
   const registryPath = getUnifiedMcpRegistryPath();
   ensureParentDir(registryPath);
   writeMcpFileSync(registryPath, JSON.stringify(registry, null, 2), true);
-  return syncUnifiedMcpRegistryTargets({}).result;
+  return syncUnifiedMcpRegistryTargets({}, changedName === undefined ? [] : [changedName]).result;
 }
 
 export interface UnifiedMcpEntryLocation {
