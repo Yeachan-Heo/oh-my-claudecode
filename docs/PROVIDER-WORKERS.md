@@ -333,7 +333,7 @@ The Bash guard does not read these forms (a command in them runs unchecked by th
 - a wrapper with a word before its command (`flock`, `taskset`, `chrt`, `ionice`, `unshare`, `chronic`, `watch`), so the word after them is not a command;
 - rare Bash syntax: `A+=1`, `A[0]=1`, a `case` pattern with a parenthesis (`case x in (a)`), `builtin command`, and `${x:- #}` (read as a comment).
 
-A quote counts as opening a text only where the reader itself opens one: `sudo -u "bob" /usr/bin/pwsh` and `A="1" /usr/bin/pwsh` are denied, while the quote that closes a text is not read as an opening one. A here-document delimiter may be a word after a backslash (`<<\EOF`) or a quoted text (`<<'END-1'`).
+A quote before a path is read as its start unless the reader sees it close a text: `sudo -u "bob" /usr/bin/pwsh` and `A="1" /usr/bin/pwsh` are denied, while the quote that closes a text is not read as an opening one. A here-document delimiter is a word that starts with a letter or `_` (a backslash before it is allowed, as in `<<\EOF`) or a quoted text (`<<'END-1'`). `<<<` is a here-string, not a here-document, and `1<<4` is a shift.
 
 ## Session launcher
 

@@ -82,6 +82,15 @@ describe('Windows shell hosts that write to a protected path behind a Bash call'
     'cat <<\\EOF\nit\'s\nEOF\n/usr/bin/pwsh -c "Set-Content .git/x y"',
     `cat <<'END-1'\nit's\nEND-1\npwsh -c "Set-Content .git/x y"`,
     `cat <<"END 2"\nit's\nEND 2\npwsh -c "Set-Content .git/x y"`,
+    `bash <<EOF\n"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -c "Set-Content .git/x y"\nEOF`,
+    `grep -q ok <<<"$out"; "C:\\Program Files\\PowerShell\\7\\pwsh.exe" -c "Set-Content .git/x y"`,
+    `grep -q ok <<<'a b'; "C:\\Program Files\\PowerShell\\7\\pwsh.exe" -c "Set-Content .git/x y"`,
+    `grep -q ok <<< word; "C:\\Program Files\\PowerShell\\7\\pwsh.exe" -c "Set-Content .git/x y"`,
+    `echo $((1<<4)); "C:\\Program Files\\PowerShell\\7\\pwsh.exe" -c "Set-Content .git/x y"`,
+    `echo $(( 1 << 4 )); "C:\\Program Files\\PowerShell\\7\\pwsh.exe" -c "Set-Content .git/x y"`,
+    `cat <<'E.OF'\nx\nE.OF\n"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -c "Set-Content .git/x y"`,
+    `x=$(cat <<EOF\nbody\nEOF\n); "C:\\Program Files\\PowerShell\\7\\pwsh.exe" -c "Set-Content .git/x y"`,
+    `bash -c "\\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\\" -c \\"Set-Content .git/x y\\""`,
   ];
   const no = [
     'pwsh -c Set-Content a; cat .git/config',
@@ -100,6 +109,9 @@ describe('Windows shell hosts that write to a protected path behind a Bash call'
     'nohup node s.js --title "cmd > .git" > log',
     'timeout 9 gh pr create --title x --body "pwsh: Set-Content .git/config now denied"',
     'timeout 5 git log -- "docs/pwsh.md"',
+    'grep -q x <<<"$out"; echo "usage; pwsh -c Set-Content .git/x"',
+    'grep -q x <<< "$out"; git commit -m "note; pwsh Set-Content .git/x"',
+    `echo $((1<<4)); echo 'x; pwsh Set-Content .git/x'`,
   ];
 
   it.each(yes)('denies: %s', (command) => {

@@ -2396,8 +2396,9 @@ const WORD_CUT = /[\s;|&()"'<>{}`]/; // what ends a plain path in front of a hos
 // WRAPPER_VALUE_OPTIONS (env is in ENV_VALUE_OPTIONS); a wrapper with a word before its command (flock, taskset, chrt) is not read here.
 const WRAPPER_NAME = /^(?:[^\s"']*[\\/])?(env|sudo|doas|exec|command|eval|nohup|time|timeout|xargs|nice|stdbuf|setsid)$/;
 const ENV_VALUE_OPTIONS = new Set(['-u', '-C', '-S', '--unset', '--chdir', '--split-string']);
-// The delimiter of a here-document: a word (a backslash before it is allowed), or a quoted text. m[1] or m[3] is the delimiter.
-const HEREDOC_NAME = /<<-?[ \t]*(?:\\?([\w-]+)|(["'])([^"'\r\n]+)\2)/;
+// The delimiter of a here-document: a word that starts with a letter or _ (a backslash before it is allowed), or a quoted text. m[1] or m[3] is the delimiter.
+// A here-string (<<<) and a shift (1<<4) are not here-documents.
+const HEREDOC_NAME = /(?<!<)<<-?[ \t]*(?:\\?([A-Za-z_][\w-]*)|(["'])([^"'\r\n]+)\2)/;
 const HEREDOC_OPERATOR = new RegExp(HEREDOC_NAME.source, 'y');
 // The text before a host name that is the text of sh -c or bash -c: the host starts a command. A quote, a parenthesis or a word break may stand before the shell name.
 const SHELL_TEXT_BEFORE = /(?:^|[\s\\/"'(])(?:ba|z|da|k)?sh(?:\s+-\S+)*\s+-\w*c\s*$/;
@@ -2406,15 +2407,15 @@ const SHELL_CODE_BEFORE = /(?:^|[\s\\/"'(`;&|])(?:(?:ba|z|da|k)?sh(?:\s+-\S+)*\s
 
 // The start of the word that names the host at `at`, with the quote that opens the word ('' for none). `long` marks a path longer than
 // HOST_PATH_MAX: it counts as a host. A path in quotes may hold spaces ("C:\Program Files\PowerShell\7\pwsh.exe"); a relative one ends with / or \.
-// `opens` is 1 at each quote that opens a text (see commandScanner); a quote that closes a text is not an opening quote. `inner` is the start of the
+// `closes` is 1 at each quote that closes a text (see commandScanner); such a quote does not start a path. `inner` is the start of the
 // plain word before the host (after the quote, if any): a host there can stand in a command position inside $( ) of a text.
-function hostWord(command, at, opens) {
+function hostWord(command, at, closes) {
   const floor = Math.max(0, at - HOST_PATH_MAX);
   let i = at;
   while (i > floor && !HOST_CUT.test(command[i - 1])) i--;
   const cut = i > 0 && HOST_CUT.test(command[i - 1]);
   const path = command.slice(i, at);
-  const quote = cut && opens[i - 1] === 1 ? command[i - 1] : '';
+  const quote = cut && (command[i - 1] === '"' || command[i - 1] === "'") && !closes[i - 1] ? command[i - 1] : '';
   let j = at;
   while (j > floor && !WORD_CUT.test(command[j - 1])) j--;
   const plain = command.slice(j, at);
@@ -2585,7 +2586,7 @@ function commandScanner(command) {
         else separate(f, i);
         return i + 1;
       }
-      if (c === '<' && next === '<' && command[i + 2] !== '<') {
+      if (c === '<' && next === '<' && command[i + 2] !== '<' && command[i - 1] !== '<') {
         HEREDOC_OPERATOR.lastIndex = i;
         const m = HEREDOC_OPERATOR.exec(command);
         if (m) {
@@ -2647,12 +2648,11 @@ function commandScanner(command) {
       const f = frames[frames.length - 1];
       return !comment && f.kind !== 'text' && (f.state === 'start' || f.state === 'wrap');
     },
-    // Whether the character at `q` is a quote that opens a text here: outside a comment, a here-document body and the text of the frame.
-    opensAt(q) {
+    // Whether the character at `q` is the quote that closes the text of the frame here. Calls come in increasing `q`, as for commandAt.
+    closesAt(q) {
       while (pos < q) pos = step(pos);
       const f = frames[frames.length - 1];
-      const c = command[q];
-      return pos === q && !comment && !body && (c === '"' || c === "'") && f.kind !== 'text' && f.closer !== c;
+      return pos === q && f.kind === 'text' && command[q] === f.closer;
     },
   };
 }
@@ -2661,17 +2661,17 @@ function commandScanner(command) {
 function windowsShellFragments(command) {
   const names = [...command.matchAll(WINDOWS_SHELL_NAME)];
   if (names.length === 0) return [];
-  // One pass over the command gives, for every position, whether a quote there opens a text and whether a command word may start there.
+  // One pass over the command gives, for every position, whether a quote there closes a text and whether a command word may start there.
   const scan = commandScanner(command);
-  const opens = new Uint8Array(command.length + 1);
+  const closes = new Uint8Array(command.length + 1);
   const runs = new Uint8Array(command.length + 1);
   for (let q = 0; q < command.length; q++) {
-    opens[q] = scan.opensAt(q) ? 1 : 0;
+    closes[q] = scan.closesAt(q) ? 1 : 0;
     runs[q] = scan.commandAt(q) ? 1 : 0;
   }
   const hosts = [];
   for (const host of names) {
-    const word = hostWord(command, host.index, opens);
+    const word = hostWord(command, host.index, closes);
     if (!word) continue;
     const position =
       word.long ||
