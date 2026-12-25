@@ -2219,7 +2219,7 @@ async function main() {
 
     // OpenClaw wake for post-tool-use (non-blocking; loaded only when OMC_OPENCLAW=1, never awaited; AskUserQuestion has its own event).
     if (process.env.OMC_OPENCLAW === '1' && (data.session_id || data.sessionId) && (data.tool_name || data.toolName) !== 'AskUserQuestion') {
-      import('./lib/openclaw-wake.mjs').then((m) => m.wakeOpenClawForHook('post-tool-use', { sessionId: data.session_id || data.sessionId, projectPath: directory, toolName: data.tool_name || data.toolName }), () => {});
+      import('./lib/openclaw-wake.mjs').then((m) => m.wakeOpenClawForHook('post-tool-use', { sessionId: data.session_id || data.sessionId, projectPath: directory, toolName: data.tool_name || data.toolName, toolInput: data.tool_input || data.toolInput }), () => {});
     }
     // With the text cleaning switch on the message is cleaned and bounded where it is emitted, whatever branch composed it.
     console.log(JSON.stringify(contextText ? contextText.cleanHookOutput(response) : response, null, 2));

@@ -3452,7 +3452,7 @@ function emitPreToolUseOutput(output, input, space = 0) {
   {
     const wakeToolName = input.tool_name || input.toolName || '';
     if (process.env.OMC_OPENCLAW === '1' && (input.session_id || input.sessionId) && wakeToolName !== 'AskUserQuestion' && output?.hookSpecificOutput?.permissionDecision !== 'deny') {
-      import('./lib/openclaw-wake.mjs').then((m) => m.wakeOpenClawForHook('pre-tool-use', { sessionId: input.session_id || input.sessionId, projectPath: input.cwd || process.cwd(), toolName: wakeToolName }), () => {});
+      import('./lib/openclaw-wake.mjs').then((m) => m.wakeOpenClawForHook('pre-tool-use', { sessionId: input.session_id || input.sessionId, projectPath: input.cwd || process.cwd(), toolName: wakeToolName, toolInput: input.tool_input || input.toolInput }), () => {});
     }
   }
   if (!isCodexPreToolUse(input)) {
