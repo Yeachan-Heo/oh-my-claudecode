@@ -39,6 +39,7 @@ vi.mock("../../features/rate-limit-wait/tmux-detector.js", async (importOriginal
     await importOriginal<typeof import("../../features/rate-limit-wait/tmux-detector.js")>();
   return {
     ...actual,
+    providerRunningInPane: vi.fn(() => true),
     capturePaneContent: mocks.capturePaneContent,
     sendToPane: mocks.sendToPane,
     isTmuxAvailable: () => true,

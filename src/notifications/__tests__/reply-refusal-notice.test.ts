@@ -57,6 +57,7 @@ const pane = vi.hoisted(() => ({ content: "" }));
 const mockSendToPane = vi.fn((_paneId: string, _text: string, _enter: boolean) => true);
 vi.mock("../../features/rate-limit-wait/tmux-detector.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../features/rate-limit-wait/tmux-detector.js")>()),
+  providerRunningInPane: vi.fn(() => true),
   capturePaneContent: () => pane.content,
   sendToPane: (paneId: string, text: string, enter: boolean) => mockSendToPane(paneId, text, enter),
 }));
@@ -66,7 +67,7 @@ const CHAT_ID = "-1001";
 const SENDER_ID = "555";
 const REFUSAL = "Your reply was not delivered to the agent. Send it again when the agent is idle.";
 const PANEL_ACCEPTING_REPLY = "Claude Code session output\n" + "─".repeat(40) + "\n❯ \n" + "─".repeat(40) + "\n";
-const PANEL_REFUSING_REPLY = "Claude Code session output";
+const PANEL_REFUSING_REPLY = "Do you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel";
 
 type ReplyModule = typeof import("../reply-listener.js");
 type RegistryModule = typeof import("../session-registry.js");
