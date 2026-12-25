@@ -390,7 +390,7 @@ describe("wakeCommandGateway", () => {
 
   it("cleans the value in a template with a backslash", async () => {
     await wakeCommandGateway("test", { type: "command", command: "echo \\{{text}}" }, { text: "a b" });
-    expect(capturedArgs[1]).toBe("echo \\a b");
+    expect(capturedArgs[1]).toBe("echo \\'a b'");
   });
 
   it("gives the exact value inside double quotes as one shell word", async () => {
@@ -400,12 +400,12 @@ describe("wakeCommandGateway", () => {
 
   it("cleans the value inside an arithmetic expansion", async () => {
     await wakeCommandGateway("test", { type: "command", command: "echo $(( {{text}} ))" }, { text: "x; touch M" });
-    expect(capturedArgs[1]).toBe("echo $(( x  touch M ))");
+    expect(capturedArgs[1]).toBe("echo $(( 'x  touch M' ))");
   });
 
   it("cleans the payload JSON beside $(( ))", async () => {
     await wakeCommandGateway("test", { type: "command", command: "echo $((1+1)) {{payloadJson}}" }, { payloadJson: '{"a":"b c"}' });
-    expect(capturedArgs[1]).toBe("echo $((1+1))   a : b c  ");
+    expect(capturedArgs[1]).toBe("echo $((1+1)) '  a : b c  '");
   });
 
   it("leaves unresolved {{variables}} as-is in the command", async () => {

@@ -18,8 +18,8 @@ describe('OpenClaw command gate: placeholder inside double quotes', () => {
         undefined,
       );
       expect(existsSync(pwned), 'the substitution ran').toBe(false);
-      // Inside double quotes the value is cleaned and wrapped in single quotes: `$`, `(` and `)` become spaces.
-      expect(readFileSync(out, 'utf8')).toBe(`'  touch ${pwned} '`);
+      // A template without other shell syntax gives the whole content of double quotes the exact value as one word.
+      expect(readFileSync(out, 'utf8')).toBe(`$(touch ${pwned})`);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
