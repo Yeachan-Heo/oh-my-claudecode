@@ -244,4 +244,24 @@ describe('operate loop after --restart', () => {
     expect(done.status).toBe('awaiting_input');
     expect(sentTexts()).toEqual([]);
   });
+
+  it('restart with the goal not yet sent and its send not attempted: the run is blocked, and resume sends the goal', async () => {
+    writeTranscript(ctx.transcript, [TOOL_RESULT_LINE]);
+    vi.mocked(isPaneAlive).mockReturnValueOnce(false).mockReturnValue(true);
+    vi.mocked(sendToPaneOutcome).mockReturnValue('not_attempted');
+    scriptPane(EMPTY_INPUT_SCREEN);
+    const done = await run(newState({ maxIterations: 3, restart: true, promptSent: false }));
+    expect(done.status).toBe('blocked');
+    expect(done.promptSent).toBe(false);
+  });
+
+  it('restart with the goal not yet sent and a limit menu on the resumed screen: the run is blocked and types nothing', async () => {
+    writeTranscript(ctx.transcript, [TOOL_RESULT_LINE]);
+    vi.mocked(isPaneAlive).mockReturnValueOnce(false).mockReturnValue(true);
+    scriptPane("Claude Code\nYou've hit your limit · resets 5pm\n❯ 1. Stop and wait for limit to reset\n");
+    const done = await run(newState({ maxIterations: 3, restart: true, promptSent: false }));
+    expect(done.status).toBe('blocked');
+    expect(done.promptSent).toBe(false);
+    expect(vi.mocked(sendToPaneOutcome)).not.toHaveBeenCalled();
+  });
 });
