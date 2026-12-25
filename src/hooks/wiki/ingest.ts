@@ -15,6 +15,7 @@ import {
 import {
   withWikiLock,
   readPage,
+  pageFileExists,
   isActivePage,
   writePageUnsafe,
   updateIndexUnsafe,
@@ -45,6 +46,10 @@ export function ingestKnowledge(root: string, input: WikiIngestInput): WikiInges
     const existing = readPage(root, slug);
     if (existing && !isActivePage(existing)) {
       throw new Error(`${slug} is ${existing.frontmatter.lifecycle}, not active; ingest refused`);
+    }
+    // A page file whose frontmatter does not parse reads as null: creating a page over it would replace the user's text.
+    if (!existing && pageFileExists(root, slug)) {
+      throw new Error(`${slug} exists but its frontmatter is not valid; fix it by hand`);
     }
 
     // Merge into an existing page, or create a new one
