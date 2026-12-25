@@ -16,7 +16,7 @@ const PROJECT_ROOT = join(import.meta.dirname, '../../..');
 const ALL_GROUPS = OPT_IN_GROUPS.join(',');
 
 // The environment of the budget and index tests: every opt-in group on, plus every gate switch the tree knows (OMC_ACP for acp,
-// OMC_MEETINGS for meetings). A registration gated by a new OMC_* switch adds it to this object.
+// OMC_MEETINGS for meetings, OMC_VOICE_CALL for voice). A registration gated by a new OMC_* switch adds it to this object.
 // A provider key (FAL_KEY) and a fal model per kind in the config file (written in beforeAll) register the media tools.
 const ALL_GATES = { OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1', OMC_MEETINGS: '1', OMC_VOICE_CALL: '1', FAL_KEY: 'test-key' };
 
