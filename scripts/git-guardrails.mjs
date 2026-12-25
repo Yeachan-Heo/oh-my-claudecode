@@ -2911,11 +2911,12 @@ const EVALUATED_DEPTH = 8;
 // The label of the destructive command an evaluator run starts (see evaluatedTexts). Each text is read as a command, and a text that
 // runs another evaluator is read the same way, up to EVALUATED_DEPTH.
 function evaluatedTarget(command, directory, depth = 0) {
-  for (const run of evaluatedTexts(command)) {
+  for (const run of evaluatedTexts(command, directory)) {
     if (run.kind === 'unread' || depth >= EVALUATED_DEPTH) return { label: EVALUATED_UNREAD_LABEL, dir: directory, gitArgs: null, targetUncertain: true };
+    const dir = run.dir ?? directory;
     const text = run.shell === 'powershell' ? normalizePowerShell(run.text) : run.text;
-    const target = destructiveCommandLabel(text, directory) ?? evaluatedTarget(run.text, directory, depth + 1);
-    if (target) return target;
+    const target = destructiveCommandLabel(text, dir) ?? evaluatedTarget(run.text, dir, depth + 1);
+    if (target) return run.dir === null ? { ...target, targetUncertain: true } : target;
   }
   return null;
 }

@@ -67,7 +67,7 @@ const SEPARATORS = new Set([';', '|', '&']);
 const OPENERS = new Set(['(', '{']);
 const CLOSERS = new Set([')', '}']);
 // The characters a literal word is made of: names, paths, options, a leading ~ and a drive colon.
-const LITERAL_CHAR = /[\p{L}\p{N}_.\-:\\/~]/u;
+const LITERAL_CHAR = /[\p{L}\p{N}_.\-:\\/~,]/u;
 // An assignment operator at the start of a word: = and +=, -=, *=, /=, %=, ??=. The text after it is the first word of the right side.
 const ASSIGN_OP = /^(?:\+|-|\*|\/|%|\?\?)?=/u;
 
@@ -288,7 +288,7 @@ function readCommands(command, depth0) {
         if (text[i + 1] === '\n') i += 1;
         else if (text[i + 1] === '\r' && text[i + 2] === '\n') i += 2;
         else {
-          addText(text[i + 1] ?? '', false);
+          addText(text[i + 1] ?? '', LITERAL_CHAR.test(text[i + 1] ?? ''));
           i += 1;
         }
       } else if (ch === '$' && text[i + 1] === '{') {
@@ -511,68 +511,160 @@ function readWords(words, opener, depth, state, items, group) {
   }
 }
 
-// The -EncodedCommand flag of powershell and pwsh by its unambiguous prefix (-e, -enc, ...), and the -Command flag (-c, -com, ...).
-const isEncodedFlag = (text) => text.length >= 2 && '-encodedcommand'.startsWith(text.toLowerCase());
-const isCommandFlag = (text) => text.length >= 2 && '-command'.startsWith(text.toLowerCase());
-
-// The texts the evaluator commands of a PowerShell command run, for the guard (git-guardrails.mjs), which uses the EVALUATORS list above.
-// A run is { kind: 'text', shell, text }: shell is 'powershell' for a PowerShell text and 'sh' for a shell or cmd text. Each run takes the
-// words from every position on (an evaluator may take options before its text), so a text is read from each word it may start at.
-// A run is { kind: 'unread', why } when its text is not literal: a non-literal argument, a pipeline into the evaluator, or -EncodedCommand.
-export function evaluatedTexts(command) {
-  const runs = [];
-  for (const { words, opener, group } of readCommands(command, 0).commands) evaluatedRuns(words, opener, runs, group);
-  return runs;
+// The parameter a typed name stands for: its unambiguous prefix (-c for -Command), or the first full name listed when several match.
+function paramOf(typed, full) {
+  return full.find((name) => typed.length >= 2 && name.startsWith(typed)) ?? null;
 }
 
-function pushSuffixes(words, shell, runs) {
-  for (let at = 0; at < words.length; at++) {
-    runs.push({ kind: 'text', shell, text: words.slice(at).map((word) => word.text).join(' ') });
+// A switch of an evaluator's call: a dash, a doubled dash, a slash or an en or em dash, then a name. A value after a colon is part of the
+// switch (-Command:'git push'). null for a positional word.
+function switchOf(text) {
+  const m = /^(?:--|[-\u2013\u2014\/])([a-z][\w-]*)(?::([\s\S]*))?$/i.exec(text);
+  return m ? { name: `-${m[1].toLowerCase()}`, value: m[2] } : null;
+}
+
+// One run of the text: the value (when given) and the words from index from on, joined with spaces. Nothing is added for an empty text.
+function pushText(first, words, from, shell, dir, runs) {
+  const text = [first, ...words.slice(from).map((word) => word.text)].filter((part) => part !== undefined && part !== '').join(' ');
+  if (text !== '') runs.push({ kind: 'text', shell, text, dir });
+}
+
+function pushSuffixes(words, shell, dir, runs) {
+  for (let at = 0; at < words.length; at++) pushText(undefined, words, at, shell, dir, runs);
+}
+
+// Invoke-Expression: the text is its -Command value, or else the positional words.
+function iexRuns(words, dir, runs) {
+  for (let i = 0; i < words.length; i++) {
+    const sw = switchOf(words[i].text);
+    if (sw && paramOf(sw.name, ['-command']) === '-command') {
+      pushText(sw.value, words, i + 1, 'powershell', dir, runs);
+      return;
+    }
+  }
+  pushText(undefined, words, 0, 'powershell', dir, runs);
+}
+
+// powershell and pwsh: the text is the words after -Command (from its value on). -EncodedCommand is a text the guard does not read, so it is
+// unread. -File runs a script, whose arguments are data. Without -Command or -File the words from the first positional word on are the text.
+const PWSH_PARAMS = ['-encodedcommand', '-command', '-file', '-executionpolicy', '-windowstyle', '-workingdirectory', '-inputformat', '-outputformat', '-configurationname', '-settingsfile', '-version'];
+const PWSH_VALUE_PARAMS = new Set(PWSH_PARAMS.slice(3));
+// The short names of -EncodedCommand that are not its prefix (-ec is not: the prefix of -EncodedCommand is -en).
+const PWSH_ENCODED_SHORT = new Set(['-ec', '-enc']);
+function pwshRuns(leaf, words, dir, runs) {
+  let i = 0;
+  for (; i < words.length; i++) {
+    const sw = switchOf(words[i].text);
+    if (!sw) break;
+    const name = paramOf(sw.name, PWSH_PARAMS);
+    if (name === '-encodedcommand' || PWSH_ENCODED_SHORT.has(sw.name)) {
+      runs.push({ kind: 'unread', why: `${leaf} -EncodedCommand runs a text the guard does not read` });
+      return;
+    }
+    if (name === '-file') return;
+    if (name === '-command') {
+      pushText(sw.value, words, i + 1, 'powershell', dir, runs);
+      return;
+    }
+    if (name !== null && PWSH_VALUE_PARAMS.has(name) && sw.value === undefined) i += 1;
+  }
+  pushSuffixes(words.slice(i), 'powershell', dir, runs);
+}
+
+// cmd: the text is the words after /c, /k or /r, which may be glued to other switches (/d/c) or to the text (/c"git push").
+const CMD_SWITCH = /^((?:\/[a-z](?=\/))*)\/([ckr])([\s\S]*)$/i;
+function cmdRuns(words, dir, runs) {
+  for (let i = 0; i < words.length; i++) {
+    const m = CMD_SWITCH.exec(words[i].text);
+    if (m) {
+      pushText(m[3], words, i + 1, 'sh', dir, runs);
+      return;
+    }
   }
 }
 
-function evaluatedRuns(words, opener, runs, group) {
+// Start-Process, saps and start: the text is FilePath then ArgumentList, each named or positional, in any order. A value of ArgumentList
+// may start with a dash; a list of values is split at its commas.
+const START_PARAMS = ['-filepath', '-argumentlist', '-args'];
+const START_VALUE_PARAMS = new Set(['-workingdirectory', '-verb', '-windowstyle', '-redirectstandardoutput', '-redirectstandarderror', '-redirectstandardinput', '-credential']);
+function startRuns(words, dir, runs) {
+  let file;
+  const list = [];
+  for (let i = 0; i < words.length; i++) {
+    const sw = switchOf(words[i].text);
+    if (!sw) {
+      if (file === undefined) file = words[i].text;
+      else list.push(words[i].text);
+      continue;
+    }
+    const name = paramOf(sw.name, START_PARAMS);
+    const value = sw.value ?? words[i + 1]?.text;
+    const takesNext = sw.value === undefined;
+    if (name === '-filepath') {
+      file = value;
+      if (takesNext) i += 1;
+    } else if (name === '-argumentlist' || name === '-args') {
+      if (value !== undefined) list.push(...value.split(','));
+      if (takesNext) i += 1;
+    } else if (START_VALUE_PARAMS.has(sw.name) && takesNext) i += 1;
+  }
+  const text = [file, ...list].filter((part) => part !== undefined && part !== '').join(' ');
+  if (text !== '') runs.push({ kind: 'text', shell: 'sh', text, dir });
+}
+
+// The text of each evaluator call: its own words are read by the rule of the evaluator; any other evaluator runs the words from each
+// position on as shell text.
+function callRuns(leaf, words, dir, runs) {
+  if (leaf === 'iex' || leaf === 'invoke-expression') iexRuns(words, dir, runs);
+  else if (leaf === 'powershell' || leaf === 'pwsh') pwshRuns(leaf, words, dir, runs);
+  else if (leaf === 'cmd') cmdRuns(words, dir, runs);
+  else if (leaf === 'start' || leaf === 'saps' || leaf === 'start-process') startRuns(words, dir, runs);
+  else pushSuffixes(words, 'sh', dir, runs);
+}
+
+// The evaluators that run their piped input as a script: the input is the text before the pipe.
+const STDIN_SHELL = new Map([['iex', 'powershell'], ['invoke-expression', 'powershell'], ['pwsh', 'powershell'], ['powershell', 'powershell'], ['bash', 'sh'], ['sh', 'sh']]);
+
+// The texts the evaluator commands of a PowerShell command run, for the guard (git-guardrails.mjs), which uses the EVALUATORS list above.
+// A run is { kind: 'text', shell, text, dir }: shell is 'powershell' for a PowerShell text and 'sh' for a shell or cmd text; dir is the
+// directory the call runs in (the directory the command sets with Set-Location, cd or Pop-Location before it), null when unknown.
+// A run is { kind: 'unread', why } only for -EncodedCommand. A text that is not literal (a variable, a group) is read as the Bash guard reads
+// bash -c "$X": it passes. The run has no text when the call takes its text from a group or from a pipe that is not a here-string.
+export function evaluatedTexts(command, cwd) {
+  const runs = [];
+  const state = { dir: cwd };
+  let upstream = null;
+  for (const { words, opener, depth, group } of readCommands(command, 0).commands) {
+    evaluatedRuns(words, opener, group, state.dir, runs, opener === '|' ? upstream : null);
+    readWords(words, opener, depth, state, [], group);
+    upstream = words.map((word) => word.text).join(' ').replace(/^@['"]\s*|\s*['"]@$/g, '');
+  }
+  return runs;
+}
+
+// The runs of one command. piped is the text before a pipe into the command, or null.
+function evaluatedRuns(words, opener, group, dir, runs, piped) {
   if (words.length === 0) return;
   const right = assignedRight(words, opener);
   if (right !== null) {
-    evaluatedRuns(right, '=', runs, group);
+    evaluatedRuns(right, '=', group, dir, runs, piped);
     return;
   }
   const [head, ...args] = words;
   if (head.literal && head.text === '.') {
-    if (args.length > 0) evaluatedRuns(args, '&', runs, group);
+    if (args.length > 0) evaluatedRuns(args, '&', group, dir, runs, piped);
     return;
   }
   if (!head.literal) return;
   if (RETURN_WORDS.has(head.text.toLowerCase())) {
-    evaluatedRuns(args, opener, runs, group);
+    evaluatedRuns(args, opener, group, dir, runs, piped);
     return;
   }
   const leaf = leafOf(head.text);
-  if (!EVALUATORS.has(leaf)) return;
-  // A group after the evaluator (Invoke-Expression ("git push")) is its text, which is not literal.
-  if (group || opener === '|' || args.some((word) => !word.literal)) {
-    runs.push({ kind: 'unread', why: `${leaf} runs a text that is not literal` });
-    return;
-  }
-  if (leaf === 'powershell' || leaf === 'pwsh') {
-    if (args.some((word) => isEncodedFlag(word.text))) {
-      runs.push({ kind: 'unread', why: `${leaf} -EncodedCommand runs a text the guard does not read` });
-      return;
-    }
-    const at = args.findIndex((word) => isCommandFlag(word.text));
-    pushSuffixes(at === -1 ? args : args.slice(at + 1), 'powershell', runs);
-  } else if (leaf === 'cmd') {
-    const at = args.findIndex((word) => /^\/[ck]$/i.test(word.text));
-    if (at !== -1) pushSuffixes(args.slice(at + 1), 'sh', runs);
-  } else if (leaf === 'start' || leaf === 'saps' || leaf === 'start-process') {
-    // Start-Process takes -FilePath and -ArgumentList as names: their values are the words that do not start with a dash.
-    pushSuffixes(args.filter((word) => !word.text.startsWith('-')), 'sh', runs);
-  } else if (leaf === 'iex' || leaf === 'invoke-expression') {
-    pushSuffixes(args, 'powershell', runs);
-  } else {
-    pushSuffixes(args, 'sh', runs);
-  }
+  // A group after the evaluator (Invoke-Expression ("git push")) is an expression the guard does not read.
+  if (!EVALUATORS.has(leaf) || group) return;
+  if (piped && STDIN_SHELL.has(leaf)) runs.push({ kind: 'text', shell: STDIN_SHELL.get(leaf), text: piped, dir });
+  callRuns(leaf, args, dir, runs);
 }
 
 // The checks of a PowerShell command for the hook: { checks, headMoves }. A check is { stage, dir, targetUncertain, unread, why }; headMoves
