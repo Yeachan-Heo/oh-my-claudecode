@@ -5,11 +5,14 @@ import { tmpdir } from 'node:os';
 
 import {
   queueBroadcastMailboxMessage,
+  queueDirectMailboxMessage,
   runMailboxNotificationAttempt,
   type MailboxNotificationAttemptDependencies,
+  type TeamNotifier,
   type MailboxNotificationAttemptParams,
 } from '../mcp-comm.js';
 import { TeamPaths } from '../state-paths.js';
+import { patchPendingDispatchReason } from '../dispatch-queue.js';
 import type { TeamDispatchRequest } from '../dispatch-queue.js';
 import type {
   MailboxNotificationGuardResult,
@@ -553,6 +556,111 @@ describe.sequential('direct mailbox notification orchestration', () => {
     expect(outcomes[0]).toMatchObject({ to_worker: 'worker-1', reason: 'queued_for_hook_dispatch' });
     expect(outcomes[1]).toMatchObject({ to_worker: 'worker-2', reason: 'broadcast_recipient_diverged' });
     expect(effects).toEqual(['persist:worker-1', 'persist:worker-2', 'notify']);
+  });
+
+  // Stands in for the herdr leader at the notifier boundary: while busy it records
+  // leader_busy on the request exactly as the mailbox attempt does; once free it confirms.
+  function herdrLeaderNotifier(
+    cwd: string,
+    attempts: Array<{ requestId: string; trigger: string; busy: boolean }>,
+    leader: { busy: boolean },
+  ): TeamNotifier {
+    return async (_target, trigger, context) => {
+      attempts.push({ requestId: context.request.request_id, trigger, busy: leader.busy });
+      if (leader.busy) {
+        await patchPendingDispatchReason('dispatch-team', context.request.request_id, 'leader_busy', cwd);
+        return { ok: false, transport: 'tmux_send_keys', reason: 'leader_busy', notification_managed: true };
+      }
+      return { ok: true, transport: 'tmux_send_keys', reason: 'worker_pane_notified' };
+    };
+  }
+
+  it('retries a busy herdr leader request under its own request_id once and persists no second mailbox message', async () => {
+    const cwd = suiteHome;
+    await mkdir(join(suiteHome, '.omc', 'state', 'team', 'dispatch-team'), { recursive: true });
+    const attempts: Array<{ requestId: string; trigger: string; busy: boolean }> = [];
+    const leader = { busy: true };
+    let nextMessage = 0;
+    const deps = {
+      sendDirectMessage: vi.fn(async (_teamName, _fromWorker, toWorker) => ({ message_id: `leader-msg-${++nextMessage}`, to_worker: toWorker })),
+      broadcastMessage: vi.fn(async () => []),
+      markMessageNotified: vi.fn(async () => true),
+    };
+    const send = (triggerMessage: string) => queueDirectMailboxMessage({
+      teamName: 'dispatch-team',
+      fromWorker: 'worker-1',
+      toWorker: 'leader-fixed',
+      toPaneId: '%1',
+      body: triggerMessage,
+      triggerMessage,
+      cwd,
+      notify: herdrLeaderNotifier(cwd, attempts, leader),
+      deps,
+    });
+
+    const first = await send('Read mailbox first.');
+    expect(first).toMatchObject({ ok: false, reason: 'leader_busy', message_id: 'leader-msg-1' });
+    const firstRequestId = first.request_id!;
+
+    leader.busy = false;
+    const second = await send('Read mailbox second.');
+    expect(second).toMatchObject({ ok: true, message_id: 'leader-msg-2' });
+    const third = await send('Read mailbox third.');
+    expect(third).toMatchObject({ ok: true, message_id: 'leader-msg-3' });
+
+    // The first request is attempted while busy, then delivered once; the third message does not send it again.
+    const firstAttempts = attempts.filter((attempt) => attempt.requestId === firstRequestId);
+    expect(firstAttempts.map((attempt) => attempt.busy)).toEqual([true, false]);
+    expect(firstAttempts.every((attempt) => attempt.trigger === 'Read mailbox first.')).toBe(true);
+    expect(deps.sendDirectMessage).toHaveBeenCalledTimes(3);
+    expect(deps.markMessageNotified).toHaveBeenCalledWith('dispatch-team', 'leader-fixed', 'leader-msg-1', cwd);
+  });
+
+  it('retries a busy herdr leader request before a broadcast to the leader and sends that request once', async () => {
+    const cwd = suiteHome;
+    await mkdir(join(suiteHome, '.omc', 'state', 'team', 'dispatch-team'), { recursive: true });
+    const attempts: Array<{ requestId: string; trigger: string; busy: boolean }> = [];
+    const leader = { busy: true };
+    let nextMessage = 0;
+    const deps = {
+      sendDirectMessage: vi.fn(async (_teamName, _fromWorker, toWorker) => ({ message_id: `leader-msg-${++nextMessage}`, to_worker: toWorker })),
+      broadcastMessage: vi.fn(async () => []),
+      markMessageNotified: vi.fn(async () => true),
+    };
+    const notify = herdrLeaderNotifier(cwd, attempts, leader);
+
+    const direct = await queueDirectMailboxMessage({
+      teamName: 'dispatch-team',
+      fromWorker: 'worker-1',
+      toWorker: 'leader-fixed',
+      toPaneId: '%1',
+      body: 'direct body',
+      triggerMessage: 'Read mailbox direct.',
+      cwd,
+      notify,
+      deps,
+    });
+    expect(direct).toMatchObject({ ok: false, reason: 'leader_busy' });
+    const directRequestId = direct.request_id!;
+
+    leader.busy = false;
+    const outcomes = await queueBroadcastMailboxMessage({
+      teamName: 'dispatch-team',
+      fromWorker: 'worker-1',
+      recipients: [{ workerName: 'leader-fixed', workerIndex: 0, paneId: '%1' }],
+      body: 'broadcast body',
+      cwd,
+      triggerFor: () => 'Read mailbox broadcast.',
+      notify,
+      deps,
+    });
+
+    expect(outcomes).toHaveLength(1);
+    expect(outcomes[0]).toMatchObject({ ok: true, to_worker: 'leader-fixed', message_id: 'leader-msg-2' });
+    const directAttempts = attempts.filter((attempt) => attempt.requestId === directRequestId);
+    expect(directAttempts.map((attempt) => attempt.busy)).toEqual([true, false]);
+    expect(attempts.filter((attempt) => attempt.trigger === 'Read mailbox broadcast.')).toHaveLength(1);
+    expect(deps.sendDirectMessage).toHaveBeenCalledTimes(2);
   });
 
   it('does not notify a broadcast when persisting the second recipient fails', async () => {

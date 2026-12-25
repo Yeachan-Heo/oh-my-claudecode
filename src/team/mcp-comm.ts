@@ -521,6 +521,57 @@ export async function queueInboxInstruction(params: QueueInboxParams): Promise<D
   return outcome;
 }
 
+/**
+ * A busy herdr or cmux leader keeps its earlier mailbox requests pending with
+ * leader_busy (tmux-session.invokeDirectMailboxEffect). Each later notification
+ * to that recipient, direct or broadcast, notifies every such request once more
+ * under its own request_id, before the current one. The mailbox message is not
+ * persisted again. A confirmed retry is recorded as notified, so it is not sent again.
+ */
+async function retryLeaderBusyRequests(params: {
+  teamName: string;
+  toWorker: string;
+  toWorkerIndex?: number;
+  toPaneId?: string;
+  currentRequestId: string;
+  cwd: string;
+  notify: TeamNotifier;
+  deps: MailboxSender;
+}): Promise<void> {
+  const earlierRequests = await listDispatchRequests(params.teamName, params.cwd, { kind: 'mailbox', to_worker: params.toWorker });
+  for (const earlier of earlierRequests) {
+    if (earlier.request_id === params.currentRequestId || earlier.status !== 'pending') continue;
+    if (earlier.last_reason !== 'leader_busy' || !earlier.message_id) continue;
+    const outcome = await Promise.resolve(params.notify(
+      { workerName: params.toWorker, workerIndex: params.toWorkerIndex, paneId: params.toPaneId },
+      earlier.trigger_message,
+      { request: earlier, message_id: earlier.message_id },
+    )).catch((error) => ({
+      ok: false,
+      transport: fallbackTransportForPreference(earlier.transport_preference),
+      reason: notifyExceptionReason(error),
+    } as DispatchOutcome));
+    if (outcome.notification_managed) continue;
+    if (isConfirmedNotification(outcome)) {
+      await params.deps.markMessageNotified(params.teamName, params.toWorker, earlier.message_id, params.cwd);
+      await markDispatchRequestNotified(
+        params.teamName,
+        earlier.request_id,
+        { message_id: earlier.message_id, last_reason: outcome.reason },
+        params.cwd,
+      );
+    } else {
+      await markImmediateDispatchFailure({
+        teamName: params.teamName,
+        request: earlier,
+        reason: outcome.reason,
+        messageId: earlier.message_id,
+        cwd: params.cwd,
+      });
+    }
+  }
+}
+
 export interface QueueDirectMessageParams {
   teamName: string;
   fromWorker: string;
@@ -568,19 +619,16 @@ export async function queueDirectMailboxMessage(params: QueueDirectMessageParams
     };
   }
 
-  // A leader that was busy keeps its earlier request pending with leader_busy.
-  // This notification is the next chance to reach it: each such request is
-  // notified once more under its own request_id, before this one.
-  const earlierRequests = await listDispatchRequests(params.teamName, params.cwd, { kind: 'mailbox', to_worker: params.toWorker });
-  for (const earlier of earlierRequests) {
-    if (earlier.request_id === queued.request.request_id || earlier.status !== 'pending') continue;
-    if (earlier.last_reason !== 'leader_busy' || !earlier.message_id) continue;
-    await Promise.resolve(params.notify(
-      { workerName: params.toWorker, workerIndex: params.toWorkerIndex, paneId: params.toPaneId },
-      earlier.trigger_message,
-      { request: earlier, message_id: earlier.message_id },
-    )).catch(() => undefined);
-  }
+  await retryLeaderBusyRequests({
+    teamName: params.teamName,
+    toWorker: params.toWorker,
+    toWorkerIndex: params.toWorkerIndex,
+    toPaneId: params.toPaneId,
+    currentRequestId: queued.request.request_id,
+    cwd: params.cwd,
+    notify: params.notify,
+    deps: params.deps,
+  });
   const notifyOutcome = await Promise.resolve(params.notify(
     { workerName: params.toWorker, workerIndex: params.toWorkerIndex, paneId: params.toPaneId },
     params.triggerMessage,
@@ -746,6 +794,16 @@ export async function queueBroadcastMailboxMessage(params: QueueBroadcastParams)
       continue;
     }
 
+    await retryLeaderBusyRequests({
+      teamName: params.teamName,
+      toWorker: recipient.workerName,
+      toWorkerIndex: recipient.workerIndex,
+      toPaneId: recipient.paneId,
+      currentRequestId: queued.request.request_id,
+      cwd: params.cwd,
+      notify: params.notify,
+      deps: params.deps,
+    });
     const notifyOutcome = await Promise.resolve(params.notify(
       { workerName: recipient.workerName, workerIndex: recipient.workerIndex, paneId: recipient.paneId },
       recipient.triggerMessage,

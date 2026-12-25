@@ -272,6 +272,27 @@ describe('teamCommand role-only shorthand', () => {
     }
   });
 
+  it('does not mention the saved login for a team without a Claude worker, and never prints the key', async () => {
+    const previousKey = process.env.ANTHROPIC_API_KEY;
+    const previousPassthrough = process.env.OMC_TEAM_WORKER_ENV_PASSTHROUGH;
+    process.env.ANTHROPIC_API_KEY = 'sk-leader-key-not-printed';
+    delete process.env.OMC_TEAM_WORKER_ENV_PASSTHROUGH;
+    try {
+      const { teamCommand } = await import('../team.js');
+
+      await teamCommand(['1:codex:executor', 'reply with exactly: PONG']);
+
+      const stdout = logSpy.mock.calls.flat().join('\n');
+      expect(stdout).not.toContain('Claude workers use their saved login');
+      expect(stdout).not.toContain('sk-leader-key-not-printed');
+    } finally {
+      if (previousKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+      else process.env.ANTHROPIC_API_KEY = previousKey;
+      if (previousPassthrough === undefined) delete process.env.OMC_TEAM_WORKER_ENV_PASSTHROUGH;
+      else process.env.OMC_TEAM_WORKER_ENV_PASSTHROUGH = previousPassthrough;
+    }
+  });
+
   it('tells the user which folder to trust and how to rerun after the Claude directory trust dialog', async () => {
     runtimeV2Mocks.startTeamV2.mockResolvedValueOnce({
       teamName: 'fix-the-bug',
