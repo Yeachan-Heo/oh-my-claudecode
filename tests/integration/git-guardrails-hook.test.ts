@@ -2774,6 +2774,11 @@ describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', ()
     'grep -q zzz tracked.txt && cd sub; git reset --hard',
     'test -d nope && pushd sub; git reset --hard',
     'git status -s && cd sub && git reset --hard; git status -s',
+    '>/dev/null cd sub && git reset --hard',
+    'cd sub 2>/dev/null && git reset --hard',
+    'time -p cd sub && git reset --hard',
+    'command -- cd sub && git reset --hard',
+    'cd sub && ls && cd .. && git reset --hard',
   ])('copies the work tree in each directory a reset may run in, and allows it under require: %s', async (command) => {
     const repo = dirtyRepo();
     mkdirSync(join(repo, 'sub'));
@@ -2783,6 +2788,21 @@ describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', ()
     expect(result.stderr).not.toContain('target-unknown');
     const [name] = snapshots(repo);
     expect(readFileSync(join(repo, '.git', 'omc-preserve', name, 'diff.patch'), 'utf8')).toContain('tracked.txt');
+  });
+
+  // The directory of these resets is unknown: a function or a HOME set by the text may cd anywhere, so the copy is refused under require.
+  it.each([
+    'f(){ cd sub; }; f; git reset --hard',
+    'f () { cd sub; }; f; git reset --hard',
+    'function f { cd sub; }; f; git reset --hard',
+    'HOME=/tmp/h; cd; git reset --hard',
+  ])('refuses a reset whose directory is unknown under require: %s', async (command) => {
+    const repo = dirtyRepo();
+    mkdirSync(join(repo, 'sub'));
+    const result = await runHook(command, { OMC_GIT_GUARDRAILS: '0', OMC_PRESERVE_DIRTY: 'require' }, repo);
+
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('target-unknown');
   });
 
   it('copies an ignored file that the revision of a reset tracks, through the hook', async () => {
