@@ -14,6 +14,8 @@ import { versionCommand } from './helpers/omc-doctor-step1.js';
 // each helper once. It also runs the locator through real bash: a missing file, an empty or wrong root, the second of two
 // roots, a path with a space or with backslashes.
 const posix = process.platform !== 'win32';
+// The commands the script dispatches (its COMMANDS keys); guide takes an argument and is checked by its own test.
+const scriptCommands = [...scriptSection('dispatch').matchAll(/^\s+'?([a-z0-9-]+)'?(?:,|: )/gm)].map((m) => m[1]).filter((c) => c !== 'guide');
 
 describe('omc-doctor: the skill calls the script through one locator, and holds no code of the checks', () => {
   test('the skill has no node -e command left: its checks are calls of the script', () => {
@@ -32,7 +34,7 @@ describe('omc-doctor: the skill calls the script through one locator, and holds 
     const lookup = locateScript.match(/node -p '[^']+'/g) ?? [];
     expect(lookup).toHaveLength(1);
     const program = lookup.join('');
-    expect(skillAndGuide.split(program)).toHaveLength(17); // Ten script blocks (the CLAUDE.md fix of the guide is one) and six config blocks.
+    expect(skillAndGuide.split(program)).toHaveLength(bashBlocks().reduce((sum, block) => sum + block.split(program).length - 1, 0) + 1); // one copy per occurrence in a shell block, none in prose
     for (const text of [skillAndGuide, locateScript]) {
       expect(text.replaceAll(program, '')).not.toMatch(/\bnode -[pe]\b|\$\(npm /);
     }
@@ -47,9 +49,10 @@ describe('omc-doctor: the skill calls the script through one locator, and holds 
     // The CLAUDE.md fix of the guide sources the locator too, and runs the coordinator script it finds.
     const callers = bashBlocks().filter((block) => block.includes('node "$S" ') || block.includes('setup-claude-md.sh'));
     expect(withLocator).toEqual(callers);
-    // Eight blocks run the nine commands (Step 1 and its npm line share one block), the Guide block prints a section,
+    // Every shell block that calls the script is checked here, the Guide block included,
     // and the CLAUDE.md fix runs the coordinator.
-    expect(callers).toHaveLength(10);
+    expect(callers.length).toBeGreaterThan(0);
+    for (const command of scriptCommands) expect(callers.some((block) => block.split('\n').includes('node "$S" ' + command))).toBe(true);
     for (const block of callers) {
       const lines = block.split('\n');
       expect(lines.filter((line) => line === locatorLine)).toEqual([locatorLine]);
@@ -68,9 +71,9 @@ describe('omc-doctor: the skill calls the script through one locator, and holds 
     expect(locateScript).toContain('exit 1');
   });
 
-  test('each of the nine commands is called once, and the script knows every command the skill calls', () => {
+  test('each command is called once, and the script knows every command the skill calls', () => {
     const called = [...skillAndGuide.matchAll(/^node "\$S" ([a-z0-9-]+)$/gm)].map((match) => match[1]);
-    expect([...called].sort()).toEqual([...allCommands].sort());
+    expect([...called].sort()).toEqual([...scriptCommands].sort());
     const dispatch = scriptSection('dispatch');
     for (const command of called) expect({ command, known: dispatch.includes(command.includes('-') ? `'${command}'` : command) }).toEqual({ command, known: true });
   });

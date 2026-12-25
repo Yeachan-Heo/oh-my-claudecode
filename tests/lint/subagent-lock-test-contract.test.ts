@@ -183,7 +183,8 @@ describe("subagent-lock test contract", () => {
     );
     const required = extractJob(ci, "test");
     expect(required).toMatch(/^    name: Test$/m);
-    expect(required).toMatch(/^    needs: test-shard$/m);
+    expect(required).toMatch(/^    needs: \[test-shard, sqlite-fallback\]$/m);
+    expect(required).toContain('"${{ needs.sqlite-fallback.result }}" = "success"');
     expect(required).toMatch(/^    if: always\(\)/m);
     expect(required).toContain('"${{ needs.test-shard.result }}" = "success"');
   });
