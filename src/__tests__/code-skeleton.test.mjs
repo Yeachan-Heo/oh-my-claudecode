@@ -1,6 +1,6 @@
 // A repository that plants a link at the skeleton file name must not let the skeleton write reach a file outside the state root.
 // The first call names the file; the control shows that a project without a .omc folder gets its skeleton in the state folder.
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -65,5 +65,20 @@ describe('writeReadSkeleton with a link planted at the skeleton name', () => {
     // The write replaces the link itself; the file it pointed at is untouched.
     expect(lstatSync(second).isSymbolicLink()).toBe(false);
     expect(readFileSync(canary, 'utf8')).toBe('canary\n');
+  });
+
+  it.skipIf(process.platform === 'win32')('a link at the state skeleton folder refuses the write and leaves the outside folder empty', () => {
+    const repo = join(base, 'repo-dir');
+    mkdirSync(join(repo, 'src'), { recursive: true });
+    const source = join(repo, 'src', 'a.ts');
+    writeFileSync(source, tsSource(40, 72));
+    const stateRoot = join(repo, '.omc');
+    const outside = join(base, 'outside-skeleton');
+    mkdirSync(outside);
+    mkdirSync(join(stateRoot, 'state'), { recursive: true });
+    symlinkSync(outside, join(stateRoot, 'state', 'skeleton'), 'dir');
+
+    expect(() => writeReadSkeleton(source, stateRoot, 'src/a.ts')).toThrow();
+    expect(readdirSync(outside)).toEqual([]);
   });
 });

@@ -114,4 +114,17 @@ describe.skipIf(process.platform === 'win32')('design scripts through a link out
     expect(result.stderr).toContain('refusing to write');
     expect(readFileSync(join(outside, 'clusters.json'), 'utf8')).toBe('user file\n');
   });
+
+  it('extract-tokens refuses an output folder that is itself a link and leaves the outside folder unchanged', () => {
+    const project = join(root, 'project');
+    mkdirSync(project);
+    const out = join(root, 'out');
+    symlinkSync(outside, out, 'dir');
+    const result = runScript('extract-tokens.mjs', ['--project', project, '--out', out]);
+    expect(result.status).not.toBe(0);
+    expect(existsSync(join(outside, '10_design'))).toBe(false);
+    expect(existsSync(join(outside, '90_evidence'))).toBe(false);
+    expect(readFileSync(join(outside, 'tokens.json'), 'utf8')).toBe('user file\n');
+    expect(readFileSync(join(outside, 'conflicts.md'), 'utf8')).toBe('user file\n');
+  });
 });

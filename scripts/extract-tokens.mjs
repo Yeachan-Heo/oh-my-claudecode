@@ -436,6 +436,7 @@ function main(argv) {
   if (!values.out) throw new Error('usage: extract-tokens.mjs --project <dir> --out <dir>');
   const project = resolve(values.project);
   const outRoot = resolve(values.out);
+  refuseLinkAt(outRoot);
   mkdirSync(outRoot, { recursive: true });
   const { candidates, unreadable } = collect(project, outRoot);
   const { tree, conflicts } = resolveTokens(candidates);

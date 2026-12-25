@@ -91,12 +91,12 @@ function descriptorPath(root: string, id: string): string {
 /** The absolute path of a project file. Throws unless the path is relative, inside the project and an existing file. */
 function projectFile(root: string, rel: string | undefined): string {
   const invalid = `evidence path must be a project file, relative and inside the project: ${rel ?? ''}`;
-  if (!rel || isAbsolute(rel) || rel.split(/[\\/]/).includes('..')) throw new Error(invalid);
+  if (!rel || isAbsolute(rel) || rel.split(/[\\/]/).includes('..')) throw new PathRefusedError(invalid);
   const abs = resolve(root, rel);
-  if (!abs.startsWith(resolve(root) + sep) || !existsSync(abs) || !statSync(abs).isFile()) throw new Error(invalid);
+  if (!abs.startsWith(resolve(root) + sep) || !existsSync(abs) || !statSync(abs).isFile()) throw new PathRefusedError(invalid);
   // A symlink inside the project may point outside it: the real paths decide, and the real file is the one read.
   const real = realpathSync(abs);
-  if (!real.startsWith(realpathSync(root) + sep) || !statSync(real).isFile()) throw new Error(invalid);
+  if (!real.startsWith(realpathSync(root) + sep) || !statSync(real).isFile()) throw new PathRefusedError(invalid);
   return real;
 }
 
@@ -112,13 +112,16 @@ function existingAncestor(path: string): string {
   }
 }
 
+/** A path refused for lying outside the project or the wiki folder. reconcileEvidence catches this one and nothing else. */
+class PathRefusedError extends Error {}
+
 /** The real copy folder must lie inside the real wiki folder. Checked before any copy is written or removed; a folder outside throws. */
 function assertCopyFolderInWiki(root: string, folder: string): void {
   mkdirSync(getWikiDir(root), { recursive: true });
   const wiki = realpathSync(getWikiDir(root));
   const real = realpathSync(existingAncestor(folder));
   if (real !== wiki && !real.startsWith(wiki + sep)) {
-    throw new Error(`evidence copy folder lies outside the wiki folder: ${folder}`);
+    throw new PathRefusedError(`evidence copy folder lies outside the wiki folder: ${folder}`);
   }
 }
 
@@ -273,7 +276,7 @@ export function reconcileEvidence(root: string, dryRun: boolean): EvidenceReconc
     const entries: EvidenceReconcileEntry[] = [];
     for (const descriptor of listEvidence(root)) {
       if (descriptor.path === undefined) continue;
-      // A descriptor whose file or copy folder resolves outside the wiki fails alone: it is listed as not updated and the rest still reconcile.
+      // A descriptor whose path is refused (a file outside the project, or a copy folder outside the wiki) fails alone: it is listed as not updated and the rest still reconcile. Other errors, such as ENOSPC, propagate.
       let state: EvidenceReconcileEntry['state'] = 'drift';
       try {
         const current = evidenceState(root, descriptor).state;
@@ -284,7 +287,8 @@ export function reconcileEvidence(root: string, dryRun: boolean): EvidenceReconc
           continue;
         }
         refreshEvidence(root, descriptor);
-      } catch {
+      } catch (error) {
+        if (!(error instanceof PathRefusedError)) throw error;
         entries.push({ id: descriptor.id, path: descriptor.path, state, updated: false });
         continue;
       }

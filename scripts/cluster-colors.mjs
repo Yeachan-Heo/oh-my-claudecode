@@ -16,7 +16,7 @@ import { dirname, resolve } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { assertWriteInside, refuseLinkAt } from './lib/atomic-write.mjs';
+import { refuseLinkAt } from './lib/atomic-write.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
 hardenWindowsExeSearch();
@@ -262,9 +262,8 @@ function main(argv) {
   const result = clusterColors(valuesOf(JSON.parse(readFileSync(values.in, 'utf8'))), { k: Number(values.k) });
   const out = resolve(values.out);
   const outRoot = dirname(out);
-  // The folder of the output file is the output folder. Both checks run before the first write; nothing is written before them.
+  // A linked folder above the output file is allowed. A linked output file is refused before it is written.
   mkdirSync(outRoot, { recursive: true });
-  assertWriteInside(outRoot, out);
   refuseLinkAt(out);
   writeFileSync(out, `${JSON.stringify(result, null, 2)}\n`);
   console.log(`colours: ${result.input}, skipped: ${result.skipped}, clusters: ${result.clusters.length}`);
