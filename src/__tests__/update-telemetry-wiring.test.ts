@@ -11,6 +11,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('child_process', async (importOriginal) => ({
   ...(await importOriginal<typeof import('child_process')>()),
   execSync: vi.fn(),
+  // performUpdate runs the update-reconcile child through spawnSync; a fake success keeps the real omc from running.
+  spawnSync: vi.fn(() => ({ status: 0, signal: null, output: [], pid: 0, stdout: '', stderr: '' })),
 }));
 
 const realFetch = globalThis.fetch;
