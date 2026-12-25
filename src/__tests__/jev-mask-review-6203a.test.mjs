@@ -132,6 +132,62 @@ describe('refusal of a write that repeats a masked line', () => {
   });
 });
 
+// Review 6203b: _PASS/_PWD names, only the value of a mid-line assignment, placeholders and counts, comparable refusal lines, type and cache names.
+describe('review 6203b masking', () => {
+  it.each([
+    ['DB_PASS=hunter2', 'DB_PASS=***'],
+    ['SMTP_PASS=Zq7xLm92', 'SMTP_PASS=***'],
+    ['MYSQL_PWD=hunter2x', 'MYSQL_PWD=***'],
+    ['DB_PWD=hunter2x', 'DB_PWD=***'],
+    ['export API_KEY_PROD=Zq7xLm92KpRt', 'export API_KEY_PROD=***'],
+    ['FOO=1; DB_PASSWORD=hunter2!', 'FOO=1; DB_PASSWORD=***'],
+    ['docker run -e DB_PASS=hunter2 img', 'docker run -e DB_PASS=*** img'],
+    ['password: Zq7xLm92KpRt,', 'password: ***,'],
+  ])('masks %s', (input, output) => {
+    expect(maskHighConfidenceSecrets(input)).toBe(output);
+  });
+
+  it.each([
+    'PASS=0; FAIL=0',
+    'export MAX_TOKENS=4096',
+    'const MAX_TOKENS=4096;',
+    'docker run -e MAX_TOKENS=4096 -e TOKEN_LIMIT=1 img',
+    'Set API_KEY=<your key> before you start',
+    'echo set OMC_KEYWORD_QUESTION_GATE=1 node run.mjs',
+    'echo KEY="x"',
+    'credentials: S3Credentials,',
+    'apiKey: Base64Encoder,',
+    'token: Utf8TokenStream;',
+    'key: ubuntu-22-node-20-cache',
+  ])('leaves %s', (line) => {
+    expect(maskHighConfidenceSecrets(line)).toBe(line);
+  });
+
+  it('refuses a write whose line differs from the masked form only by indent or a trailing comma', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'jev-mask-6203b-'));
+    const file = join(dir, 'app.env');
+    writeFileSync(file, '  DB_PASSWORD=hunter2!,\nPORT=3000\n');
+    expect(maskedLineWriteRefusal('Write', { file_path: file, content: 'DB_PASSWORD=***\nPORT=3001\n' })).not.toBeNull();
+    expect(maskedLineWriteRefusal('Write', { file_path: file, content: '    DB_PASSWORD=***;   \n' })).not.toBeNull();
+    expect(maskedLineWriteRefusal('Write', { file_path: file, content: 'PORT=3001\n' })).toBeNull();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('allows the masked-form write when OMC_REDACT_TOOL_OUTPUT is 0', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'jev-mask-6203b-'));
+    const file = join(dir, 'app.env');
+    writeFileSync(file, 'API_KEY=abc123\n');
+    const previous = process.env.OMC_REDACT_TOOL_OUTPUT;
+    process.env.OMC_REDACT_TOOL_OUTPUT = '0';
+    try {
+      expect(maskedLineWriteRefusal('Edit', { file_path: file, old_string: 'abc123', new_string: 'API_KEY=***' })).toBeNull();
+    } finally {
+      if (previous === undefined) delete process.env.OMC_REDACT_TOOL_OUTPUT; else process.env.OMC_REDACT_TOOL_OUTPUT = previous;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('storage of a memory value', () => {
   it('stores the masked value', () => {
     expect(maskForStorage('DB_PASSWORD=hunter2!')).toBe('DB_PASSWORD=***');

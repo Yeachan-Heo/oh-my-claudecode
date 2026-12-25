@@ -25,16 +25,14 @@ const { resolveSessionStatePathsForHook, resolveOmcStateRoot } = await import(pa
 
 // The stored secret values (secret-literals.mjs, read the way the PostToolUse verifier reads them). Without the file, with the store
 // empty or with the secrets group off, nothing is masked and the hook answers as it always did. With the group on and no usable
-// module, mask() throws and the caller withholds the result.
+// module, this throws and the caller withholds the result.
 async function loadSecretMask() {
   try {
     const { loadSecretLiterals, maskStoredSecretsIn } = await import(pathToFileURL(join(__dirname, 'lib', 'secret-literals.mjs')).href);
     const { literals, notice } = loadSecretLiterals();
     return { literals, notice, mask: (value) => maskStoredSecretsIn(value, literals) };
   } catch (error) {
-    if (isToolGroupEnabled('secrets', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) {
-      return { literals: [], notice: '', mask: () => { throw error; } };
-    }
+    if (isToolGroupEnabled('secrets', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) throw error;
     return { literals: [], notice: '', mask: (value) => value };
   }
 }
@@ -333,12 +331,13 @@ async function main() {
     const toolInput = data.tool_input || data.toolInput || {};
     // tool_response may be string or object — normalize to string for .includes() check
     const rawResponse = data.tool_response || data.toolOutput || '';
-    // The stored secret values are masked in the result, and so in the notes and the state written from it.
-    const secrets = await loadSecretMask();
     // The stored secret values and, unless OMC_REDACT_TOOL_OUTPUT=0, the credential patterns are masked, as the plugin masks a result.
+    // They are masked in the result, and so in the notes and the state written from it. An unusable store withholds the result.
     const patterns = process.env.OMC_REDACT_TOOL_OUTPUT !== '0';
+    let secrets;
     let redacted;
     try {
+      secrets = await loadSecretMask();
       redacted = redactToolResponse(toolName, rawResponse, { literals: secrets.literals, patterns });
     } catch {
       // The result cannot be checked for credentials: it is withheld, and neither passed on nor written to the notes.

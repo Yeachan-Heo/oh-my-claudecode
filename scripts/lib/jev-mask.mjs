@@ -560,8 +560,10 @@ const DIGIT_OR_SPECIAL = String.raw`[0-9!#-&(-/:-@\[-^\x60{-~]`;
 // A UUID, a 40 or 64 character hex digest (git, sha256) or a `sha256-` integrity value is no secret literal; the literal rules read a value
 // only after this check.
 const NOT_UUID_OR_HASH = String.raw`(?![0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}(?![A-Za-z0-9-])|(?:[0-9A-Fa-f]{40}|[0-9A-Fa-f]{64})(?![A-Za-z0-9])|sha(?:1|224|256|384|512)-)`;
-const LITERAL_SECRET = String.raw`${NOT_UUID_OR_HASH}(?=[A-Za-z0-9]*[0-9])(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{12,}(?=["']?(?:[\s,;)}\]]|$))`;
-const LITERAL_SECRET_HYPHEN = String.raw`${NOT_UUID_OR_HASH}(?=(?:[A-Za-z0-9]-*){12})(?=[A-Za-z0-9-]*[0-9])(?=[A-Za-z0-9-]*[A-Za-z])[A-Za-z0-9-]+(?=["']?(?:[\s,;)}\]]|$))`;
+// A type name ending in a common type word and then `,` or `;` (`credentials: S3Credentials,`, `apiKey: Base64Encoder,`) is code, not a secret.
+// The rules are case-insensitive, so the test is on the suffix words, not on the capitals.
+const LITERAL_SECRET = String.raw`${NOT_UUID_OR_HASH}(?![A-Za-z0-9]*(?:Credentials?|Token|Stream|Encoder|Decoder|Options|Config|Provider|Client|Manager|Service|Handler|Builder|Parser|Factory|Store)["']?[,;])(?=[A-Za-z0-9]*[0-9])(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{12,}(?=["']?(?:[\s,;)}\]]|$))`;
+const LITERAL_SECRET_HYPHEN = String.raw`${NOT_UUID_OR_HASH}(?![A-Za-z0-9]*(?:Credentials?|Token|Stream|Encoder|Decoder|Options|Config|Provider|Client|Manager|Service|Handler|Builder|Parser|Factory|Store)["']?[,;])(?=(?:[A-Za-z0-9]-*){12})(?=[A-Za-z0-9-]*[0-9])(?=[A-Za-z0-9-]*[A-Za-z])[A-Za-z0-9-]+(?=["']?(?:[\s,;)}\]]|$))`;
 // A quoted password value, read by a scan: a name that holds PASSWORD, PASSWD or PWD (any case, not inside a longer word), `=` or `:`
 // (spaces allowed), then a quote. The value runs to the closing quote of the same kind on the same line; an escaped quote is one
 // character. It is masked from six characters with a digit or a special character, and not when it starts with `$`. One pass over the
@@ -612,16 +614,18 @@ const HIGH_CONFIDENCE_RULES = [
   // The keyword is found by a lookahead first: a name without one is read once, and a run with many keywords is not read again from each.
   [/^(?=[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL))([A-Z0-9_]*=)[^\r\n]*/gm],
   // The same assignment after a space, a tab or a `;` too (`export API_KEY_PROD=...`, `FOO=1; DB_PASSWORD=...`), in capitals only: a name
-  // in another case (`apiKey=`, `key={...}`) is left. The value is the rest of the line, unless it is a variable or empty. PASS and PWD are
-  // not in the list: `PASS=0` is code, and a bare PASS is read by the literal rules below.
-  [/(?<![^\s;])(?=[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL))([A-Z0-9_]+=)(?!["']?\$)(?![ \t]*(?:""|'')?(?:[;\r\n]|$))[^\r\n]*/g],
+  // in another case (`apiKey=`, `key={...}`) is left. Only the value is masked: its first word, or a quoted string of at least 6 characters.
+  // A number, a `<placeholder>` or a `{expression}` is left, and so are the names of a token count, a token limit, a key count and KEYWORD_*
+  // (`MAX_TOKENS=4096`, `OMC_KEYWORD_QUESTION_GATE=1`). `_PASS=` and `_PWD=` count here; a bare PASS (`PASS=0`) is code.
+  [/(?<![^\s;])(?=[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)|[A-Z0-9_]*_(?:PASS|PWD)=)(?![A-Z0-9_]*_TOKENS=)(?!(?:TOKEN_LIMIT|KEY_COUNT)=)(?![A-Z0-9_]*KEYWORD_[A-Z0-9_]*=)([A-Z0-9_]+=)(?!["']?\$)(?![ \t]*(?:""|'')?(?:[;\r\n]|$))(?:(["'])(?=[^"'\r\n]{6})[^"'\r\n]*\2|(?![0-9]+(?=[\s;,)}\]"']|$))(?![<{])[^\s;"']{6,})/g],
   // Any other case of the name, a colon, or `=` with a space around it: only a literal that looks like a secret is masked, inside its quotes
   // when it has them. A password name also masks a quoted value of at least 6 characters with a digit or a special character, spaces and
   // escaped quotes included. A value that starts with `$` stays. `password: string`, `token = getToken()` and `password = input.password`
   // keep their value.
   [new RegExp(String.raw`(${LITERAL_NAME_WORD}${LITERAL_SEPARATOR}["']?)${LITERAL_SECRET}`, 'gi')],
   [new RegExp(String.raw`(${LITERAL_NAME_WORD}(?:[ \t]*:[ \t]*|[ \t]+=[ \t]*|[ \t]*=[ \t]+)["'])${LITERAL_SECRET_HYPHEN}`, 'gi')],
-  [new RegExp(String.raw`(${LITERAL_NAME_WORD}[ \t]*:[ \t]*)${LITERAL_SECRET_HYPHEN}`, 'gi')],
+  // A lower-case hyphenated cache key after a colon (`key: ubuntu-22-node-20-cache`) is not a secret.
+  [new RegExp(String.raw`(${LITERAL_NAME_WORD}[ \t]*:[ \t]*)(?![a-z0-9]+(?:-[a-z0-9]+)+(?=["']?(?:[\s,;)}\]]|$)))${LITERAL_SECRET_HYPHEN}`, 'gi')],
   [quotedPasswordParts],
 ];
 
