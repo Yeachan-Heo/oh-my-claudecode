@@ -189,8 +189,8 @@ const STATUSES = ['experimental', 'opt-in-evidenced', 'retired'];
 const SKILL_TRIGGER_NOT_ASKED = ['gemini', 'cursor', 'antigravity'];
 
 describe('registry shape', () => {
-  it('declares the 13 judgment points with a status of the three allowed values', () => {
-    expect(JEV_POINT_NAMES).toHaveLength(13);
+  it('declares the 14 judgment points with a status of the three allowed values', () => {
+    expect(JEV_POINT_NAMES).toHaveLength(14);
     for (const name of JEV_POINT_NAMES) {
       expect(STATUSES, name).toContain(JEV_POINTS[name].status);
       expect(JEV_POINTS[name].calibrationModel.length, name).toBeGreaterThan(0);

@@ -30,8 +30,20 @@ export interface RuleMetadata {
   action?: ContentRuleAction;
   /** remind only: once per session and agent, or always (default once) */
   repeat?: ContentRuleRepeat;
+  /** Call conditions (content rules, OMC_CONTENT_RULES_WHEN=1): the keys of a `when` flow map, checked by scripts/lib/content-rule-when.mjs */
+  when?: FlowMap;
+  /** Judges (content rules, OMC_CONTENT_RULES_WHEN=1): question name to its flow map (type, question, choices) */
+  classifier?: Record<string, FlowMap>;
   /** Keys whose value is not valid for the field: the rule is skipped */
   invalidFields?: string[];
+}
+
+/** A value of an inline flow map or list in frontmatter: a string, a list, or a nested map. */
+export type FlowValue = string | FlowValue[] | FlowMap;
+
+/** An inline flow map in frontmatter, for example `{ exit_code: "!=0", lines: ">3" }`. */
+export interface FlowMap {
+  [key: string]: FlowValue;
 }
 
 /** Text a content rule reads. */

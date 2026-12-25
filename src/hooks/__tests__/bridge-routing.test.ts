@@ -1111,7 +1111,7 @@ $ ultrawork search the codebase`,
       }
     });
 
-    it.each(['/ask muse', '/oh-my-claudecode:ask muse'])('does not arm modes for keywords inside %s payloads', async (command) => {
+    it.each(['/ask muse', '/oh-my-claudecode:ask muse', '/ask copilot', '/oh-my-claudecode:ask copilot'])('does not arm modes for keywords inside %s payloads', async (command) => {
       const tempDir = mkdtempSync(join(tmpdir(), 'bridge-routing-ask-muse-'));
       try {
         execFileSync('git', ['init'], { cwd: tempDir, stdio: 'pipe' });

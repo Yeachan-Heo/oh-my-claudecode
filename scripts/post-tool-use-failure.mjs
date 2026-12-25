@@ -9,17 +9,19 @@ import { Buffer } from 'node:buffer';
 import { existsSync, readFileSync, mkdirSync } from 'fs';
 import { join, sep, resolve } from 'path';
 import { readStdin } from './lib/stdin.mjs';
+import { clearDeckEntry } from './lib/deck-events.mjs';
 import { atomicWriteFileSync, withStateFileLockAtPathSync } from './lib/atomic-write.mjs';
-import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
-import { recordTddFields, tddFieldsOfBash, tddFieldsOfTaskOutput, tddStateOn, tddTaskOutputFailed, tddTaskOutputStatus, tddTaskOutputTaskId, tddTaskOutputTerminal, tddTestNotRun, TDD_STATE_FILE, TDD_STATE_NAME } from './lib/tdd-guard.mjs';
+import { resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
+import { recordTddFields, tddFieldsOfBash, tddFieldsOfTaskOutput, tddStateOn, tddTaskOutputFailed, tddTaskOutputStatus, tddTaskOutputTaskId, tddTaskOutputTerminal, tddTestNotRun, TDD_STATE_FILE, TDD_STATE_NAME, readTddRules, tddFieldsOfBashWrite } from './lib/tdd-guard.mjs';
 // Opt-in repeated-failure series helpers (OMC_JEV_FAILURE_SERIES=1): the series key, the nudge
 // and final thresholds. Unused while the switch is off.
 import { errorSeriesKey, finalThreshold, nudgeThreshold } from './lib/jev-failure-signature.mjs';
+import { blockedErrorHint } from './lib/page-recovery-hint.mjs';
 // Opt-in computer use (OMC_COMPUTER=1): the note after a failed call of the qwen-cua-driver tools.
 import { computerUseEnabled } from './lib/computer-use.mjs';
 import { computerFailureNote } from './computer-observe.mjs';
-import { blockedErrorHint } from './lib/page-recovery-hint.mjs';
 import { loadSecretLiterals, maskedCallData } from './lib/secret-literals.mjs';
+import { unwrapSecretProxy } from './lib/secret-substitute.mjs';
 
 // ============================================================================
 // Session ID resolution (mirrors src/lib/session-id.ts — inlined for .mjs)
@@ -432,6 +434,19 @@ async function main() {
     const { literals: secretLiterals, notice: secretNotice } = loadSecretLiterals();
     const maskedData = maskedCallData(data, secretLiterals);
 
+    // A failed tool answers its own Stream Deck entry too; the failure output never reaches PostToolUse.
+    clearDeckEntry(data?.session_id || data?.sessionId, { toolUseId: data?.tool_use_id || null, toolName: data?.tool_name || null, toolInput: data?.tool_input || null });
+
+    // Recovery (OMC_RECOVER=1): a failed answer to a pending AskUserQuestion removes its saved copy.
+    if (process.env.OMC_RECOVER === '1') {
+      try {
+        const { clearPendingAskForHook } = await import(new URL('./lib/session-recover.mjs', import.meta.url));
+        await clearPendingAskForHook(data);
+      } catch {
+        // Recovery is advisory.
+      }
+    }
+
     await runAgentPool(maskedData);
 
     // Opt-in shell checks (OMC_SHELL_CHECKS=1): record known Bash/PowerShell error classes. Never affects the hook.
@@ -473,14 +488,19 @@ async function main() {
     const isInterrupt = data.is_interrupt || false;
     const directory = data.cwd || data.directory || process.cwd();
 
-    // Opt-in TDD guard (OMC_TDD_GUARD): a failed test command is a red run. A background task keeps its mapping until its
-    // TaskOutput result is recorded. A user interrupt is not a run.
+    // Opt-in TDD guard (OMC_TDD_GUARD): a failed Bash command still wrote the files it names, so a test file it wrote is a test edit as a Write
+    // does (post-tool-verifier.mjs records the same for a successful call), and a failed test command is a red run. A background task keeps
+    // its mapping until its TaskOutput result is recorded. A user interrupt is neither.
     if (!isInterrupt && (toolName === 'Bash' || toolName === 'TaskOutput') && tddStateOn(process.env)) {
       try {
-        const command = typeof toolInput?.command === 'string' ? toolInput.command : '';
+        // Under `omc secret proxy ... -- bash -c '<command>'` the writes and the test are the inner command's, as in post-tool-verifier.mjs.
+        const command = unwrapSecretProxy(typeof toolInput?.command === 'string' ? toolInput.command : '');
+        const edit = toolName === 'Bash' ? tddFieldsOfBashWrite(command, directory, readTddRules(await resolveTddRulesRoot(directory)).rules) : [];
         const fields = toolName === 'Bash' && isBashTestExecutionFailure(error, command) ? tddFieldsOfBash(command, { failed: true, output: error }) : [];
-        if (fields.length > 0) {
+        if (edit.length > 0 || fields.length > 0) {
           const { writePath } = await resolveSessionStatePathsForHook(directory, TDD_STATE_NAME, data.session_id || data.sessionId || undefined, { fileName: TDD_STATE_FILE });
+          // The edit is stamped before the run, as in post-tool-verifier.mjs: the order of the two is kept.
+          recordTddFields(writePath, edit);
           recordTddFields(writePath, fields);
         } else if (toolName === 'TaskOutput') {
           const taskId = tddTaskOutputTaskId(data.tool_input, error);
@@ -604,6 +624,13 @@ async function main() {
       console.error('[omc-tool-failure] state write skipped because the exclusive lock was unavailable');
     }
 
+    // The series that ends here (final state) marks its call as stopped when the loop guard runs in stop mode
+    // (OMC_LOOP_GUARD=stop, lib/loop-guard.mjs): the same call is refused by PreToolUse. Fail-open.
+    if (steeringText && seriesFlags.end && String(process.env.OMC_LOOP_GUARD ?? '').trim() === 'stop') {
+      try {
+        await (await import('./lib/loop-guard.mjs')).markLoopGuardStopped(data, directory);
+      } catch { /* the guard never changes the failure output */ }
+    }
     // Opt-in (OMC_PAGE_RECOVERY=1): a WebFetch error that names a block points at the recovery skill.
     const pageRecoveryHint = process.env.OMC_PAGE_RECOVERY === '1' ? blockedErrorHint(toolName, maskedData.tool_input, maskedData.error || '') : null;
 
