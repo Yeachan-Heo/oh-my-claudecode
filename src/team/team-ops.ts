@@ -19,7 +19,6 @@ import {
   advanceWorkerWorktreeToBase,
   assertWorkerWorktreeHasBase,
   autoCommitWorkerWorktree,
-  untrackedFilesUnder,
   getWorktreePath,
   isInstalledRootAgentsOverlay,
   workerWorktreeChangesOutside,
@@ -854,12 +853,12 @@ export async function teamClaimTask(
 
 /**
  * Whether a worker worktree status entry is leader overlay that completion ignores: the root AGENTS.md while it is still the installed
- * overlay, and untracked `.claude/` content. A tracked change in `.claude/` is the worker's own work.
+ * overlay, and the `.claude/settings.json` hook file OMC writes. Other `.claude/` content is the worker's own work.
  */
-function isHarnessOverlayEntry(statusPath: string, status: string, agentsIsOverlay: boolean): boolean {
+function isHarnessOverlayEntry(statusPath: string, agentsIsOverlay: boolean): boolean {
   const path = statusPath.replace(/\/$/, '');
   if (path === 'AGENTS.md') return agentsIsOverlay;
-  return (path === '.claude' || path.startsWith('.claude/')) && status === '??';
+  return path === '.claude/settings.json';
 }
 
 /** Completion retries its commit and status check while another git process holds the index lock. */
@@ -880,23 +879,14 @@ async function completionRefusalFor(
   wtPath: string,
   autoMerge: boolean,
 ): Promise<string | undefined> {
-  // The new .claude files are listed before every commit attempt and kept across the retries: a file an earlier attempt staged no
-  // longer lists as untracked, so a retry after a failed unstage would commit it unless the earlier listing still counts.
-  const claudeNewFiles = new Set<string>();
   for (let attempt = 1; ; attempt += 1) {
     const blocked = workerWorktreeCommitBlock(wtPath);
     const agentsIsOverlay = isInstalledRootAgentsOverlay(cwd, teamName, ownerName, wtPath);
     let commitError: string | undefined;
     if (blocked === undefined && autoMerge) {
-      const listed = untrackedFilesUnder(wtPath, ['.claude']);
-      if ('error' in listed) {
-        commitError = listed.error;
-      } else {
-        for (const file of listed.files) claudeNewFiles.add(file);
-        commitError = autoCommitWorkerWorktree(wtPath, agentsIsOverlay ? ['AGENTS.md'] : [], [...claudeNewFiles], COMPLETION_COMMIT_MESSAGE);
-      }
+      commitError = autoCommitWorkerWorktree(wtPath, agentsIsOverlay ? ['AGENTS.md'] : [], COMPLETION_COMMIT_MESSAGE);
     }
-    const check = workerWorktreeChangesOutside(wtPath, (statusPath, status) => isHarnessOverlayEntry(statusPath, status, agentsIsOverlay));
+    const check = workerWorktreeChangesOutside(wtPath, (statusPath) => isHarnessOverlayEntry(statusPath, agentsIsOverlay));
     const retry = blocked !== undefined || INDEX_LOCK_FAILURE.test(commitError ?? check.error ?? '');
     if (retry && attempt < COMPLETION_ATTEMPTS) {
       await new Promise<void>((resolve) => setTimeout(resolve, COMPLETION_RETRY_MS));

@@ -476,6 +476,8 @@ export function workerWorktreeHead(wtPath: string): string | undefined {
 
 /** The .omc/state hook bookkeeping of a worker worktree, which its status and its auto-commits leave out. */
 const OMC_STATE_PATH = '.omc/state';
+/** The settings file OMC writes its auto-commit hook into, relative to the worktree root. */
+const CLAUDE_HOOK_SETTINGS_PATH = '.claude/settings.json';
 const OMC_STATE_EXCLUDE = `:(exclude)${OMC_STATE_PATH}`;
 
 /** Git's stderr for a failed git command, or the error message when git wrote none. */
@@ -525,22 +527,21 @@ export function untrackedFilesUnder(wtPath: string, pathspecs: readonly string[]
 }
 
 /**
- * Commits the pending work of a worker worktree. `git add -A` stages what the repo does not ignore; then the work to leave out is
- * unstaged: the `leaveOut` paths whole, and the `untracked` files the caller listed before the first attempt, so tracked changes there still count
- * as work. The .omc/state bookkeeping is always left out. Exclude pathspecs are not given to `add`: git refuses one that names an
+ * Commits the pending work of a worker worktree. `git add -A` stages what the repo does not ignore; then the files OMC writes are
+ * unstaged, tracked or not: the `.claude/settings.json` hook file and the `leaveOut` paths. The .omc/state bookkeeping is always left out.
+ * Other `.claude/` files are the worker's work and are committed. Exclude pathspecs are not given to `add`: git refuses one that names an
  * ignored path, and that refusal fails the whole add. Returns git's failure message when a step fails, undefined when the work is
  * committed or nothing was pending.
  */
 export function autoCommitWorkerWorktree(
   wtPath: string,
   leaveOut: readonly string[],
-  untracked: readonly string[],
   message: string,
 ): string | undefined {
   const options = { cwd: wtPath, stdio: 'pipe' as const, windowsHide: true };
   try {
     execFileSync('git', ['add', '-A', '--', '.'], options);
-    const unstage = [OMC_STATE_PATH, ...leaveOut, ...untracked];
+    const unstage = [OMC_STATE_PATH, CLAUDE_HOOK_SETTINGS_PATH, ...leaveOut];
     execFileSync('git', ['--literal-pathspecs', 'reset', '-q', '--', ...unstage], options);
   } catch (error) {
     return gitFailureText(error);
