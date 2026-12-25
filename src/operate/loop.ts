@@ -148,21 +148,26 @@ function sendProblem(state: OperateState, omcRoot: string, options: { checkPid?:
   return null;
 }
 
-/** One observation of the pane. Updates the change timers kept in the state. */
-function observe(state: OperateState, now: number): PaneObservation {
+/**
+ * One observation of the pane. The iteration's observation (track true) updates the change timers kept in the state. A control
+ * read before a send (track false) changes no timer, so the quiet window keeps counting from the iteration's own observation.
+ */
+function observe(state: OperateState, now: number, track = true): PaneObservation {
   const alive = isPaneAlive(state.paneId, socketOf(state));
   const content = alive ? capturePaneContent(state.paneId, 40, socketOf(state)) : '';
 
   const contentHash = createHash('sha256').update(content).digest('hex');
-  if (state.watch.contentHash !== contentHash) {
-    state.watch.contentHash = contentHash;
-    state.watch.contentSince = now;
-  }
   const snapshot = readTranscriptSnapshot(state.transcriptPath);
   const transcriptKey = snapshot ? `${snapshot.size}:${snapshot.mtimeMs}` : null;
-  if (state.watch.transcriptKey !== transcriptKey) {
-    state.watch.transcriptKey = transcriptKey;
-    state.watch.transcriptSince = now;
+  if (track) {
+    if (state.watch.contentHash !== contentHash) {
+      state.watch.contentHash = contentHash;
+      state.watch.contentSince = now;
+    }
+    if (state.watch.transcriptKey !== transcriptKey) {
+      state.watch.transcriptKey = transcriptKey;
+      state.watch.transcriptSince = now;
+    }
   }
 
   return {
@@ -394,8 +399,9 @@ async function driveOperate(initial: OperateState, options: RunOperateOptions): 
       // Give the resumed session time to draw its prompt before the continuation is typed in.
       await clock.sleep(pollMs);
       // Reads the pane again right before the continuation is typed in. A menu on that screen waits for an answer whatever its
-      // question says, and a respawned claude draws a new screen, so the earlier observation may be gone.
-      const observed = observe(state, clock.now());
+      // question says, and a respawned claude draws a new screen, so the earlier observation may be gone. The read is a control
+      // read: it must not start the quiet window of the restarted pane, or the next iteration would repair a pane that just got its continuation.
+      const observed = observe(state, clock.now(), false);
       if (screenShowsMenu(observed)) return finish('awaiting_input', WAITING_FOR_ANSWER);
       // A live limit menu gets the limit's own handling, never the continuation typed into it. A goal that never reached the
       // restarted pane stops here as blocked instead: the limit's handling would not type it, and the resume sends it.
