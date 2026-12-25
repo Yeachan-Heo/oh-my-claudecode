@@ -93,7 +93,7 @@ describe('fresh-test reminder', () => {
   it('reminds again after a new edit', () => {
     process.env.OMC_FRESH_TEST = '1';
     edit();
-    stop();
+    endGateShown(stop());
     edit('src/b.ts');
     expect(stop()?.systemMessage).toContain('fresh test');
   });
