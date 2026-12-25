@@ -399,13 +399,24 @@ Examples:
         process.exitCode = 1;
         return;
       }
-      const { commands: feedbackCommands } = resolveFeedbackCommands(directory);
-      const rejectedFeedback = feedbackCommands.filter((command) => afkFeedbackCommands([command]).length === 0);
+      const { commands: declaredFeedback, prdError } = resolveFeedbackCommands(directory);
+      if (prdError) {
+        report(`launch refused — ${prdError}`);
+        process.exitCode = 1;
+        return;
+      }
+      const rejectedFeedback = declaredFeedback.filter((command) => afkFeedbackCommands([command]).length === 0);
       if (rejectedFeedback.length > 0) {
         report(`launch refused — feedback command(s) not accepted by the gate: ${rejectedFeedback.join('; ')}`);
         process.exitCode = 1;
         return;
       }
+      if (declaredFeedback.length > MAX_VERIFY_COMMANDS) {
+        report(`launch refused — at most ${MAX_VERIFY_COMMANDS} feedback commands are allowed (got ${declaredFeedback.length})`);
+        process.exitCode = 1;
+        return;
+      }
+      const feedbackCommands = afkFeedbackCommands(declaredFeedback);
       const composed = composeMapPrd(directory, sessionId, executablePlan, launchRecords, { feedbackCommands });
       if (!composed.written) {
         report(`launch refused — PRD not composed: ${composed.error ?? 'unknown'}`);

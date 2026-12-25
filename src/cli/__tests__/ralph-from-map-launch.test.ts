@@ -113,4 +113,61 @@ describe('ralph from-map --launch: the feedback commands reach the launched run'
       process.chdir(previousCwd);
     }
   });
+
+  it('starts the child with exactly the ten feedback commands the gate runs', async () => {
+    const previousCwd = process.cwd();
+    const dir = tempDir();
+    const ten = Array.from({ length: 10 }, (_, i) => `npm run check${i}`);
+    writeFeedbackPrd(dir, ten);
+    let childFeedbackEnv: string | undefined;
+    spawnMock.defaultSpawnFn.mockImplementationOnce(() => {
+      childFeedbackEnv = process.env[RALPH_AFK_FEEDBACK_ENV];
+      return { pid: 4242, unref: vi.fn() };
+    });
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    process.chdir(dir);
+    try {
+      await runFromMapLaunch();
+      expect(spawnMock.defaultSpawnFn).toHaveBeenCalledTimes(1);
+      expect(childFeedbackEnv).toBe(JSON.stringify(ten));
+    } finally {
+      process.chdir(previousCwd);
+    }
+  });
+
+  it('refuses more than the ten commands the gate runs and names the count', async () => {
+    const previousCwd = process.cwd();
+    const dir = tempDir();
+    writeFeedbackPrd(dir, Array.from({ length: 11 }, (_, i) => `npm run check${i}`));
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    process.chdir(dir);
+    try {
+      await runFromMapLaunch();
+      expect(spawnMock.defaultSpawnFn).not.toHaveBeenCalled();
+      expect(process.exitCode).toBe(1);
+      const output = logSpy.mock.calls.flat().join('\n');
+      expect(output).toContain('launch refused');
+      expect(output).toContain('at most 10 feedback commands are allowed (got 11)');
+    } finally {
+      process.chdir(previousCwd);
+    }
+  });
+
+  it('refuses to start when prd.json is unreadable instead of launching without feedback commands', async () => {
+    const previousCwd = process.cwd();
+    const dir = tempDir();
+    writeFileSync(join(dir, 'prd.json'), '{ not json');
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    process.chdir(dir);
+    try {
+      await runFromMapLaunch();
+      expect(spawnMock.defaultSpawnFn).not.toHaveBeenCalled();
+      expect(process.exitCode).toBe(1);
+      const output = logSpy.mock.calls.flat().join('\n');
+      expect(output).toContain('launch refused');
+      expect(output).toContain('prd.json');
+    } finally {
+      process.chdir(previousCwd);
+    }
+  });
 });
