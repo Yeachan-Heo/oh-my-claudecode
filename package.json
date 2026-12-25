@@ -139,7 +139,7 @@
   },
   "optionalDependencies": {
     "baileys": "7.0.0-rc14",
-    "mailauth": "^8.2.1",
+    "mailauth": "^8.2.3",
     "maxmind": "^5.1.1",
     "pdf-lib": "1.17.1",
     "zca-js": "2.2.0"

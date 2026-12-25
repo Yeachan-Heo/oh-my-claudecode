@@ -172,7 +172,7 @@ describe('resolveStoredSource: the saved result a source names', () => {
   it('reads only the newest version of a path after two store_add of it', async () => {
     const storeAdd = await toolFrom(STORED_ENV, 'store_add');
     for (const version of ['version one', 'version two']) {
-      vi.stubGlobal('fetch', async () => new Response(version, { headers: { 'content-type': 'text/plain' } }));
+      serveUrl(version);
       await storeAdd.handler({ url: 'https://example.com/versions', label: 'srcver' });
       vi.unstubAllGlobals();
     }
@@ -184,7 +184,7 @@ describe('resolveStoredSource: the saved result a source names', () => {
   it('reads the documents of one label one after another, each without its [path] line', async () => {
     const storeAdd = await toolFrom(STORED_ENV, 'store_add');
     for (const [url, text] of [['https://example.com/first', 'first doc'], ['https://example.com/second', 'second doc']]) {
-      vi.stubGlobal('fetch', async () => new Response(text, { headers: { 'content-type': 'text/plain' } }));
+      serveUrl(text);
       await storeAdd.handler({ url, label: 'srcmany' });
       vi.unstubAllGlobals();
     }
@@ -195,7 +195,7 @@ describe('resolveStoredSource: the saved result a source names', () => {
 
   it('counts a document limit in bytes: 1 500 characters of 2 bytes fit 3 000 and not 2 999', async () => {
     const storeAdd = await toolFrom(STORED_ENV, 'store_add');
-    vi.stubGlobal('fetch', async () => new Response('ż'.repeat(1500), { headers: { 'content-type': 'text/plain' } }));
+    serveUrl('ż'.repeat(1500));
     await storeAdd.handler({ url: 'https://example.com/wide', label: 'srcwide' });
     vi.unstubAllGlobals();
 
@@ -210,7 +210,7 @@ describe('resolveStoredSource: the saved result a source names', () => {
 
   it('refuses a doc:<label> when the index cannot be read, and does not read it as an empty source', async () => {
     const storeAdd = await toolFrom(STORED_ENV, 'store_add');
-    vi.stubGlobal('fetch', async () => new Response('stored before the damage', { headers: { 'content-type': 'text/plain' } }));
+    serveUrl('stored before the damage');
     await storeAdd.handler({ url: 'https://example.com/damaged', label: 'srcdamaged' });
     vi.unstubAllGlobals();
 

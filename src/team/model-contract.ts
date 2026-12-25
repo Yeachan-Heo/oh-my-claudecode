@@ -28,7 +28,7 @@ import {
 import { teamStateRoot } from './state-paths.js';
 import { findWorkspaceRoot, WORKSPACE_MARKER } from '../lib/worktree-paths.js';
 import type { CliHome } from '../shared/types.js';
-import { resolveWorkerPermission, type WorkerPermission } from './worker-permissions.js';
+import { isReadRoleGuarded, resolveWorkerPermission, type WorkerPermission } from './worker-permissions.js';
 
 export type CliAgentType = BuiltinAgentType | CustomProviderName;
 
@@ -938,17 +938,21 @@ const CLAUDE_WORKER_ENV_ALLOWLIST = [
   'CLAUDE_CONFIG_DIR',
   'CLAUDE_SECURESTORAGE_CONFIG_DIR',
   'CLAUDE_CODE_EFFORT_LEVEL',
+  // The loopback proxy of --headroom: a Claude worker treats it as its own proxy, not a foreign provider, with or without the account pool.
+  // The marker alone is not enough: isTransparentLoopbackProxyUrl (scripts/lib/provider-env-helpers.mjs) also needs the port below.
+  'OMC_PROXY_TRANSPARENT',
+  // The port of that loopback proxy, passed with or without the account pool.
+  'OMC_ALLOW_LOOPBACK_PROXY_PORT',
 ] as const;
 
-// The account session of the lead (the keys that provider-accounts-launch adds to its settings file; ANTHROPIC_BASE_URL is in the shared list):
+// The account session of the lead (the keys that provider-accounts-launch adds to its settings file; ANTHROPIC_BASE_URL is in the shared list,
+// OMC_ALLOW_LOOPBACK_PROXY_PORT in the Claude worker list):
 // a Claude worker of the account pool joins the same gateway session. Only when the lead is that session (the pool marker): otherwise these
 // variables are the lead's own (a corporate proxy header, a state directory of its own) and stay with it. The client token is a gateway token,
 // not an account key.
 const ACCOUNT_SESSION_ENV_ALLOWLIST = [
   'ANTHROPIC_CUSTOM_HEADERS',
   'OMC_ACCOUNT_POOL',
-  'OMC_ALLOW_LOOPBACK_PROXY_PORT',
-  'OMC_PROXY_TRANSPARENT',
   'OMC_ACCOUNTS_STATE_DIR',
   'OMC_ACCOUNTS_PROFILE',
   'OMC_ACCOUNTS_GUARD',
@@ -960,12 +964,19 @@ export function withPrFlowEnv(env: NodeJS.ProcessEnv, prFlowBaseBranch: string |
   return { ...env, OMC_TEAM_PR_FLOW: prFlowBaseBranch === undefined ? undefined : '1' };
 }
 
+// Whether the launch guards a read-role worker (OMC_TEAM_READ_GUARD). Start and scale-up decide it once and store it on the worker record
+// (read_guard), next to the flags built from the same environment. A resume passes the stored value, not the environment.
+export function readGuardDecision(agentType: CliAgentType, role: string | undefined, env: NodeJS.ProcessEnv): boolean {
+  return !!role && isReadRoleGuarded(agentType, role, env);
+}
+
 export function getWorkerEnv(
   teamName: string,
   workerName: string,
   agentType: CliAgentType,
   env: NodeJS.ProcessEnv = process.env,
   role?: string,
+  readGuard: boolean = readGuardDecision(agentType, role, env),
 ): Record<string, string> {
   validateTeamName(teamName);
   const workerEnv: Record<string, string> = {
@@ -975,6 +986,10 @@ export function getWorkerEnv(
   };
   if (role) {
     workerEnv.OMC_TEAM_ROLE = role;
+  }
+  // The PreToolUse hook judges a read-role worker only when the launch guarded it (OMC_TEAM_READ_GUARD). The caller passes the decision.
+  if (role && readGuard) {
+    workerEnv.OMC_TEAM_READ_GUARD = '1';
   }
   // The PR flow is a team-wide policy: the worker's git guard reads it (scripts/lib/pr-flow-guard.mjs).
   if (env.OMC_TEAM_PR_FLOW === '1') {

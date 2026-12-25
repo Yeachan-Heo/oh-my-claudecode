@@ -10,6 +10,7 @@ import { markSessionEndActionRunner, readSessionEndJob } from './cleanup-manifes
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { chatAdapterEnvironment, chatAdapterSwitches } from '../../notifications/platforms/registry.js';
 import { presenceEnvironmentKeys } from '../../lib/presence.js';
+import { deliveryEnvironmentKeys } from '../../notifications/config.js';
 
 const RUNNER_ARG = '--omc-session-end-action-runner';
 export interface ActionRunContext { directory: string; sessionId: string; job: SessionEndJobV1; actionName: SessionEndActionName; action: SessionEndActionState; ownerNonce: string; runnerNonce: string; deadlineAt: number; }
@@ -42,7 +43,7 @@ export function runnerEnvironment(context: ActionRunContext): NodeJS.ProcessEnv 
   const presenceKeys: string[] = notifies ? presenceEnvironmentKeys(process.env) : [];
   const keys = [
     ...baseKeys,
-    ...(notifies ? [...notificationKeys, ...presenceKeys] : []),
+    ...(notifies ? [...notificationKeys, ...presenceKeys, ...deliveryEnvironmentKeys(process.env)] : []),
     ...(context.actionName === 'foreground-cleanup' ? ['OMC_TEMP_CLEANUP', 'OMC_ATTENTION'] : []),
   ];
   // ANTHROPIC_* carries model provider auth/routing (API key, base URL, token);

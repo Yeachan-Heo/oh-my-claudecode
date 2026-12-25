@@ -684,8 +684,12 @@ describe('model-contract', () => {
         OMC_ALLOW_LOOPBACK_PROXY_PORT: '18787',
         OMC_PROXY_TRANSPARENT: '1',
       };
-      expect(getWorkerEnv('my-team', 'worker-1', 'claude', session).OMC_PROXY_TRANSPARENT).toBe('1');
-      expect(getWorkerEnv('my-team', 'worker-1', 'codex', session).OMC_PROXY_TRANSPARENT).toBeUndefined();
+      const claude = getWorkerEnv('my-team', 'worker-1', 'claude', session);
+      expect(claude.OMC_PROXY_TRANSPARENT).toBe('1');
+      expect(claude.OMC_ALLOW_LOOPBACK_PROXY_PORT).toBe('18787');
+      const codex = getWorkerEnv('my-team', 'worker-1', 'codex', session);
+      expect(codex.OMC_PROXY_TRANSPARENT).toBeUndefined();
+      expect(codex.OMC_ALLOW_LOOPBACK_PROXY_PORT).toBeUndefined();
     });
 
     it('without the account pool marker, a Claude worker gets none of the gateway keys, even when the lead carries them (a corporate proxy header stays with the lead)', () => {
@@ -774,6 +778,22 @@ describe('model-contract', () => {
         const env = getWorkerEnv('my-team', 'worker-1', 'claude', process.env, role);
         expect(env.OMC_TEAM_ROLE).toBe(role);
       }
+    });
+
+    it('takes the read guard from the stored decision, not from the environment of a resume', () => {
+      // Started guarded, resumed without the switch: the record says guarded, so the worker is guarded.
+      expect(getWorkerEnv('my-team', 'worker-1', 'claude', {}, 'critic', true).OMC_TEAM_READ_GUARD).toBe('1');
+      // Started with bypass, resumed with the switch guarded: the record says bypass, so the worker is not guarded.
+      expect(getWorkerEnv('my-team', 'worker-1', 'claude', { OMC_TEAM_WORKER_PERMISSIONS: 'guarded' }, 'critic', false).OMC_TEAM_READ_GUARD).toBeUndefined();
+    });
+
+    it('sets OMC_TEAM_READ_GUARD for a read role only when the switch is guarded or probe', () => {
+      const guarded = { OMC_TEAM_WORKER_PERMISSIONS: 'guarded' };
+      expect(getWorkerEnv('my-team', 'worker-1', 'claude', guarded, 'critic').OMC_TEAM_READ_GUARD).toBe('1');
+      expect(getWorkerEnv('my-team', 'worker-1', 'claude', { OMC_TEAM_WORKER_PERMISSIONS: 'probe' }, 'critic').OMC_TEAM_READ_GUARD).toBe('1');
+      expect(getWorkerEnv('my-team', 'worker-1', 'claude', {}, 'critic').OMC_TEAM_READ_GUARD).toBeUndefined();
+      expect(getWorkerEnv('my-team', 'worker-1', 'claude', guarded, 'executor').OMC_TEAM_READ_GUARD).toBeUndefined();
+      expect(getWorkerEnv('my-team', 'worker-1', 'claude', guarded).OMC_TEAM_READ_GUARD).toBeUndefined();
     });
   });
 

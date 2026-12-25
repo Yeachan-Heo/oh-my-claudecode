@@ -38,6 +38,8 @@ describe('omc memory palace', () => {
     if (savedSwitch === undefined) delete process.env.OMC_MEMORY_PALACE;
     else process.env.OMC_MEMORY_PALACE = savedSwitch;
     rmSync(tempDir, { recursive: true, force: true });
+    // buildProgram() is a module singleton; a fresh module keeps --out and other options from leaking into the next test.
+    vi.resetModules();
   });
 
   it('prints the hint and writes nothing without OMC_MEMORY_PALACE=1', async () => {

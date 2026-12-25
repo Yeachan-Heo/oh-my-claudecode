@@ -5,7 +5,7 @@
 - `--cap-drop ALL`, `--security-opt no-new-privileges`, `--user <uid>:<gid>` (with podman also `--userns=keep-id`, left out when the caller is root), image `node:22-bookworm`, command `sleep infinity`.
 - The container runs in the background (`run -d`) until `stop` removes it. `run` has a 10 minute limit, which includes the first pull of the image; after it the container is removed by name and `start` fails. Pull the image beforehand on a slow link.
 - Podman also gets `--http-proxy=false`, so the host proxy variables stay out of the container.
-- One mount: the PR clone at its own path, read-write. Nothing else; no runtime socket and no privileged mode.
+- One mount: the PR clone at its own path (at `/workspace` on a Windows host), read-write. Nothing else; no runtime socket and no privileged mode.
 - Environment: `LANG`, `CI=1` and `HOME=/tmp/home`; `PATH` is the image's own. No `ANTHROPIC_*`, `GH_TOKEN`, `GITHUB_TOKEN` or `*_API_KEY` is passed, and the docker client itself is started without them.
 - The nonce: 32 random bytes written to `$HOME/.omc-verify-nonce` through stdin. The host keeps only its SHA-256 in `boundary-gate.json`.
 - Network: the recipe passes no `--network`, so the container uses the runtime's default network and outbound access is not restricted.

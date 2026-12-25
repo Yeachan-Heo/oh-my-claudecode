@@ -1,10 +1,11 @@
 /**
  * Import of a memory bundle into a project. The bundle is linted first and a critical issue refuses it. Each element is written
  * through the existing paths (project memory, wiki pages, skill and notepad files, the events database) only when the live element
- * differs from the bundle once both are masked the same way, so a secret or a private block in the project is never replaced by its
- * masked form. `--prune` removes what an earlier import of the same bundle created and the bundle no longer has; an element changed
+ * differs from the bundle once both are masked the same way. A live element that holds a secret or a private block, and that the bundle
+ * changes, is kept as it is: the bundle's version goes to the sync conflicts folder and the import warns with the element's name. `--prune` removes what an earlier import of the same bundle created and the bundle no longer has; an element changed
  * locally since that import is spared.
  */
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, unlinkSync, utimesSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
@@ -25,7 +26,7 @@ import {
   openEvents,
   summaryRows,
 } from '../../../scripts/lib/observation-store.mjs';
-import { type BundleElement, canonicalJson, corpusDigest, elementsOf, rootIndexData, sha256 } from './bundle.js';
+import { type BundleElement, canonicalJson, corpusDigest, elementsOf, isConceptPath, rootIndexData, sha256 } from './bundle.js';
 import {
   collectElements,
   directiveBundleId,
@@ -161,21 +162,41 @@ export function emptyProjectMemory(projectRoot: string): ProjectMemory {
   } as ProjectMemory;
 }
 
-/** Whether a live note holds the bundle's note, the live text masked the way the bundle masks it. */
-function noteMatches(live: CustomNote, incoming: CustomNote): boolean {
-  return live.timestamp === incoming.timestamp
-    && live.source === incoming.source
-    && live.category === incoming.category
-    && maskBundleText(live.content) === incoming.content;
+/** Whether masking the whole value changes it: a text, or a text in one of its fields, holds a secret or a private block. */
+const holdsPrivate = (value: unknown): boolean => canonicalJson(maskValue(value)) !== canonicalJson(value);
+
+/** A live element that the bundle changes and that holds a secret or a private block: it stays as it is, and the warning names it. */
+interface KeptLocal {
+  key: string;
+  label: string;
 }
 
-/** Whether a live directive holds the bundle's directive, every live field masked the way the bundle masks it (the context too). */
-function directiveMatches(live: UserDirective, incoming: UserDirective): boolean {
-  return canonicalJson(maskValue(live)) === canonicalJson(incoming);
+/** The part of a conflict copy name that comes from a device, a side or an element: safe for a file name. */
+function safeName(text: string): string {
+  return text.replace(/[^A-Za-z0-9_-]/g, '-').slice(0, 80);
+}
+
+/**
+ * The file name of a conflict copy: the run, the device, the side the text is from, and the element. The digest keeps two names apart
+ * when the readable part is cut short. The sync and the import name their copies alike.
+ */
+export function copyName(stamp: string, device: string, side: 'local' | 'incoming', key: string): string {
+  return `${stamp}-${safeName(device)}-${side}-${safeName(key)}-${createHash('sha256').update(key).digest('hex').slice(0, 12)}.md`;
+}
+
+/** The concept file text of each element of a bundle, by key: what a conflict copy keeps. */
+function conceptTextsOf(files: Map<string, string>): Map<string, string> {
+  const texts = new Map<string, string>();
+  for (const path of [...files.keys()].filter(isConceptPath)) {
+    const text = files.get(path) ?? '';
+    const [element] = elementsOf(new Map([[path, text]]));
+    texts.set(keyOf(element), text);
+  }
+  return texts;
 }
 
 /** Applies the note and directive elements to the project memory. Returns the outcome of each and whether the memory changed. */
-function applyMemoryElements(memory: ProjectMemory, elements: BundleElement[]): { outcome: Map<string, Outcome>; changed: boolean } {
+function applyMemoryElements(memory: ProjectMemory, elements: BundleElement[], kept: KeptLocal[]): { outcome: Map<string, Outcome>; changed: boolean } {
   const outcome = new Map<string, Outcome>();
   let changed = false;
   for (const element of elements) {
@@ -197,12 +218,18 @@ function applyMemoryElements(memory: ProjectMemory, elements: BundleElement[]): 
         memory.customNotes.push(entry);
         outcome.set(key, 'created');
         changed = true;
-      } else if (noteMatches(memory.customNotes[index], entry)) {
-        outcome.set(key, 'unchanged');
       } else {
-        memory.customNotes[index] = entry;
-        outcome.set(key, 'updated');
-        changed = true;
+        const live = memory.customNotes[index];
+        if (canonicalJson(maskValue(live)) === canonicalJson(entry)) {
+          outcome.set(key, 'unchanged');
+        } else if (holdsPrivate(live)) {
+          outcome.set(key, 'unchanged');
+          kept.push({ key, label: `note ${element.id}` });
+        } else {
+          memory.customNotes[index] = entry;
+          outcome.set(key, 'updated');
+          changed = true;
+        }
       }
     } else if (element.kind === 'directive') {
       // The directive text is the body of the concept; the meta holds the other fields.
@@ -216,12 +243,18 @@ function applyMemoryElements(memory: ProjectMemory, elements: BundleElement[]): 
         memory.userDirectives.push(directive);
         outcome.set(key, 'created');
         changed = true;
-      } else if (directiveMatches(memory.userDirectives[index], directive)) {
-        outcome.set(key, 'unchanged');
       } else {
-        memory.userDirectives[index] = directive;
-        outcome.set(key, 'updated');
-        changed = true;
+        const live = memory.userDirectives[index];
+        if (canonicalJson(maskValue(live)) === canonicalJson(directive)) {
+          outcome.set(key, 'unchanged');
+        } else if (holdsPrivate(live)) {
+          outcome.set(key, 'unchanged');
+          kept.push({ key, label: `directive ${element.id}` });
+        } else {
+          memory.userDirectives[index] = directive;
+          outcome.set(key, 'updated');
+          changed = true;
+        }
       }
     }
   }
@@ -233,6 +266,7 @@ async function importMemoryElements(
   projectRoot: string,
   elements: BundleElement[],
   dryRun: boolean,
+  kept: KeptLocal[],
 ): Promise<{ outcome: Map<string, Outcome>; warning?: string }> {
   if (elements.length === 0) return { outcome: new Map() };
   const path = getMemoryPath(projectRoot);
@@ -241,14 +275,14 @@ async function importMemoryElements(
   if (dryRun) {
     const stored = await loadProjectMemory(projectRoot);
     if (unreadable(stored)) return { outcome: new Map(), warning: UNREADABLE_MEMORY };
-    return { outcome: applyMemoryElements(stored ?? emptyProjectMemory(projectRoot), elements).outcome };
+    return { outcome: applyMemoryElements(stored ?? emptyProjectMemory(projectRoot), elements, kept).outcome };
   }
   mkdirSync(dirname(path), { recursive: true });
   return withProjectMemoryLock(projectRoot, async () => {
     const stored = await loadProjectMemory(projectRoot);
     if (unreadable(stored)) return { outcome: new Map<string, Outcome>(), warning: UNREADABLE_MEMORY };
     const memory = stored ?? emptyProjectMemory(projectRoot);
-    const result = applyMemoryElements(memory, elements);
+    const result = applyMemoryElements(memory, elements, kept);
     if (result.changed) await saveProjectMemory(projectRoot, memory);
     return { outcome: result.outcome };
   });
@@ -272,7 +306,7 @@ function comparableFrontmatter(filename: string, frontmatter: WikiPageFrontmatte
 }
 
 /** The wiki pages of the bundle: written when the live page differs in its body (once masked) or its frontmatter. */
-function importWikiElements(projectRoot: string, elements: BundleElement[], dryRun: boolean): Map<string, Outcome> {
+function importWikiElements(projectRoot: string, elements: BundleElement[], dryRun: boolean, kept: KeptLocal[]): Map<string, Outcome> {
   const outcome = new Map<string, Outcome>();
   const toWrite: WikiPage[] = [];
   for (const element of elements) {
@@ -285,7 +319,7 @@ function importWikiElements(projectRoot: string, elements: BundleElement[], dryR
       toWrite.push({ filename, frontmatter: withLocalRecall(frontmatter, null), content: element.body });
       continue;
     }
-    // A live body or frontmatter that masks to the bundle's stays as it is: its private block or secret is not replaced by the masked form.
+    // A page whose masked form is the bundle's stays as it is. A page with a secret or a private block that the bundle changes is kept whole.
     const sameBody = maskBundleText(live.content) === element.body;
     const masked = maskValue(live.frontmatter) as WikiPageFrontmatter;
     const sameFrontmatter = comparableFrontmatter(filename, masked) === comparableFrontmatter(filename, withLiveState(masked, withLocalRecall(frontmatter, masked)));
@@ -293,11 +327,16 @@ function importWikiElements(projectRoot: string, elements: BundleElement[], dryR
       outcome.set(key, 'unchanged');
       continue;
     }
+    if (holdsPrivate(live.content) || holdsPrivate(live.frontmatter)) {
+      outcome.set(key, 'unchanged');
+      kept.push({ key, label: `wiki page ${filename}` });
+      continue;
+    }
     outcome.set(key, 'updated');
     toWrite.push({
       filename,
       frontmatter: sameFrontmatter ? live.frontmatter : withLiveState(live.frontmatter, withLocalRecall(frontmatter, live.frontmatter)),
-      content: sameBody ? live.content : element.body,
+      content: element.body,
     });
   }
   if (!dryRun && toWrite.length > 0) {
@@ -309,15 +348,20 @@ function importWikiElements(projectRoot: string, elements: BundleElement[], dryR
   return outcome;
 }
 
-/** The skill files and the notepad: written when the live file differs once masked. */
-function importFileElements(projectRoot: string, elements: BundleElement[], dryRun: boolean): Map<string, Outcome> {
+/** The skill files and the notepad: written when the live file differs once masked, keeping its lines that only masking changed. */
+function importFileElements(projectRoot: string, elements: BundleElement[], dryRun: boolean, kept: KeptLocal[]): Map<string, Outcome> {
   const outcome = new Map<string, Outcome>();
   for (const element of elements) {
     const key = keyOf(element);
     const target = element.kind === 'notepad' ? getWorktreeNotepadPath(projectRoot) : skillPathOf(projectRoot, element.meta.location);
-    const live = existsSync(target) ? maskBundleText(readFileSync(target, 'utf8')) : null;
-    if (live === element.body) {
+    const live = existsSync(target) ? readFileSync(target, 'utf8') : null;
+    if (live !== null && maskBundleText(live) === element.body) {
       outcome.set(key, 'unchanged');
+      continue;
+    }
+    if (live !== null && holdsPrivate(live)) {
+      outcome.set(key, 'unchanged');
+      kept.push({ key, label: element.kind === 'skill' ? `skill ${String(element.meta.location)}` : element.kind });
       continue;
     }
     outcome.set(key, live === null ? 'created' : 'updated');
@@ -350,7 +394,8 @@ function importEventElements(omcRoot: string, elements: BundleElement[], dryRun:
     return outcome;
   }
   try {
-    const rowKey = (kind: string, fields: unknown[]) => `${kind}\n${JSON.stringify(fields)}`;
+    const rowKey = (kind: string, fields: unknown[]) => `${kind}\n${JSON.stringify(maskValue(fields))}`;
+    // The live rows are compared masked, as the bundle carries them.
     const live = new Set<string>([
       ...observationRows(db, EVENT_ROW_LIMIT).map((row) => rowKey('observation', [row.session, row.ts, row.type, row.title, row.narrative])),
       ...summaryRows(db, EVENT_ROW_LIMIT).map((row) => rowKey('summary', [row.session, row.ts, row.investigated, row.learned, row.completed, row.notes])),
@@ -390,10 +435,13 @@ function importEventElements(omcRoot: string, elements: BundleElement[], dryRun:
   return outcome;
 }
 
-/** The digest of every element the project holds now, by key: what a prune compares with the journal. */
+/**
+ * The digest of every element the project holds now, by key: what a prune compares with the journal. The text is not masked, so a secret
+ * or a private block added after the import counts as a change.
+ */
 async function localDigests(projectRoot: string): Promise<Map<string, string>> {
   const digests = new Map<string, string>();
-  for (const element of await collectElements(projectRoot, { events: false })) digests.set(keyOf(element), sha256(element.body));
+  for (const element of await collectElements(projectRoot, { events: false, masked: false })) digests.set(keyOf(element), sha256(element.body));
   return digests;
 }
 
@@ -505,12 +553,22 @@ export async function importMemoryBundle(options: ImportOptions): Promise<Import
   }
 
   const outcome = new Map<string, Outcome>();
-  const memory = await importMemoryElements(projectRoot, byKind(['note', 'directive']), dryRun);
+  const kept: KeptLocal[] = [];
+  const memory = await importMemoryElements(projectRoot, byKind(['note', 'directive']), dryRun, kept);
   if (memory.warning !== undefined) warnings.push(memory.warning);
   for (const [key, value] of memory.outcome) outcome.set(key, value);
-  for (const [key, value] of importWikiElements(projectRoot, byKind(['wiki']), dryRun)) outcome.set(key, value);
-  for (const [key, value] of importFileElements(projectRoot, byKind(['skill', 'notepad']), dryRun)) outcome.set(key, value);
+  for (const [key, value] of importWikiElements(projectRoot, byKind(['wiki']), dryRun, kept)) outcome.set(key, value);
+  for (const [key, value] of importFileElements(projectRoot, byKind(['skill', 'notepad']), dryRun, kept)) outcome.set(key, value);
   for (const [key, value] of importEventElements(omcRoot, byKind(['observation', 'summary']), dryRun, warnings)) outcome.set(key, value);
+  // A kept element is not replaced. Its bundle version goes to the conflicts folder, as the sync keeps it, and the warning names it.
+  for (const { label } of kept) warnings.push(`${label} was not replaced: it holds a secret or a private block that the bundle changes; the bundle's version is in state/memory-sync/conflicts/`);
+  if (!dryRun && kept.length > 0) {
+    const texts = conceptTextsOf(files);
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const conflictDir = join(omcRoot, 'state', 'memory-sync', 'conflicts');
+    mkdirSync(conflictDir, { recursive: true });
+    for (const { key } of kept) atomicWriteFileSync(join(conflictDir, copyName(stamp, bundleId || 'import', 'incoming', key)), texts.get(key) ?? '');
+  }
 
   const results = [...outcome.values()];
   const written = results.filter((value) => value !== 'unchanged').length;

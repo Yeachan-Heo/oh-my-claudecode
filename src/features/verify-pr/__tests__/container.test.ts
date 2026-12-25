@@ -104,6 +104,21 @@ describe('verify-pr container', () => {
     expect(args[args.indexOf('-w') + 1]).toBe(clone);
   });
 
+  it('mounts the clone at a container path on a Windows host and runs commands there', async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+    try {
+      startContainer({ context: context(), runtime: 'docker', uid: 1000, gid: 1000 });
+      const args = runArgs();
+      expect(args).toContain(`${join(roundDir, 'clone')}:/workspace:rw`);
+      expect(args[args.indexOf('-w') + 1]).toBe('/workspace');
+      await execInRound({ roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(0)'] });
+      expect(readDockerCalls(binDir).at(-1)?.args.slice(0, 3)).toEqual(['exec', '-w', '/workspace']);
+    } finally {
+      Object.defineProperty(process, 'platform', platform);
+    }
+  });
+
   it('forwards only the allowlisted environment into the container, and not the host PATH', () => {
     startContainer({ context: context(), runtime: 'docker', uid: 1000, gid: 1000 });
     const args = runArgs();
@@ -216,6 +231,47 @@ describe('verify-pr container', () => {
     expect(scanArtifacts(roundDir, context())).toEqual(['report.md']);
     writeFileSync(join(roundDir, 'report.md'), `base ${'b'.repeat(40)} head ${'a'.repeat(40)}\n`);
     expect(scanArtifacts(roundDir, context())).toEqual([]);
+  });
+
+  // A PNG as bytes: the signature, then (type, data) chunks with zero CRCs, which the scan does not read.
+  const pngBytes = (chunks: Array<[string, string]>, after = ''): string => {
+    const encoded = chunks.map(([type, data]) => {
+      const length = Buffer.alloc(4);
+      length.writeUInt32BE(data.length);
+      return `${length.toString('latin1')}${type}${data}\0\0\0\0`;
+    });
+    return `\x89PNG\r\n\x1a\n${encoded.join('')}${after}`;
+  };
+  const writePng = (bytes: string): void => {
+    mkdirSync(join(roundDir, 'evidence'), { recursive: true });
+    writeFileSync(join(roundDir, 'evidence', 'shot.png'), bytes, 'latin1');
+  };
+  const ihdr: [string, string] = ['IHDR', '\0'.repeat(13)];
+  const shot = join('evidence', 'shot.png');
+
+  it('passes a PNG whose only secret-like text is in compressed IDAT data', () => {
+    writePng(pngBytes([ihdr, ['IDAT', 'x//a:b@y'], ['IEND', '']]));
+    expect(scanArtifacts(roundDir, context())).toEqual([]);
+  });
+
+  it('flags a token in a text chunk of a PNG', () => {
+    writePng(pngBytes([ihdr, ['tEXt', 'Comment\0sk-ant-abcdef1234567890XYZ'], ['IDAT', 'x'], ['IEND', '']]));
+    expect(scanArtifacts(roundDir, context())).toEqual([shot]);
+  });
+
+  it('flags a token appended after IEND', () => {
+    writePng(pngBytes([ihdr, ['IDAT', 'x'], ['IEND', '']], 'sk-ant-abcdef1234567890XYZ'));
+    expect(scanArtifacts(roundDir, context())).toEqual([shot]);
+  });
+
+  it('searches the whole file when a chunk length runs past the end', () => {
+    writePng('\x89PNG\r\n\x1a\n\0\0\x01\0IDATx sk-ant-abcdef1234567890XYZ');
+    expect(scanArtifacts(roundDir, context())).toEqual([shot]);
+  });
+
+  it('searches the whole file when the PNG has no IEND', () => {
+    writePng(pngBytes([ihdr, ['IDAT', 'x sk-ant-abcdef1234567890XYZ']]));
+    expect(scanArtifacts(roundDir, context())).toEqual([shot]);
   });
 
   it('passes clean artifacts', () => {

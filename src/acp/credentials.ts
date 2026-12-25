@@ -35,7 +35,8 @@ export const PROVIDER_LOGIN_FILES: Readonly<Record<string, string>> = {
 export interface StoreEntry {
   name: string;
   kind: string;
-  value: string;
+  /** Absent for a 1Password item: the store keeps only its reference. */
+  value?: string;
 }
 
 /** The store's `env` values that name this provider's key variables. A protected entry is never returned. */
@@ -43,7 +44,7 @@ export function providerCredentialEnv(alias: string, entries: readonly StoreEntr
   const names = PROVIDER_CREDENTIAL_VARS[alias] ?? [];
   const out: Record<string, string> = {};
   for (const entry of entries) {
-    if (entry.kind === 'env' && names.includes(entry.name)) out[entry.name] = entry.value;
+    if (entry.kind === 'env' && entry.value !== undefined && names.includes(entry.name)) out[entry.name] = entry.value;
   }
   return out;
 }
