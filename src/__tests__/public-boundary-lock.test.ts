@@ -404,6 +404,42 @@ describe('public boundary lock: external rules file', () => {
   });
 });
 
+describe('public boundary lock: sandbox runs', () => {
+  const SANDBOX_RUN = 'mcp__t__sandbox_run';
+  const SANDBOX_BATCH = 'mcp__t__sandbox_batch';
+
+  it('denies a sandbox_batch program that writes the configuration file with rules-locked', () => {
+    writeRules({ orgMarkers: [] });
+    startSession();
+    const config = join(configDir, '.omc-config.json');
+    expect(reasonOf(runHook(SANDBOX_BATCH, { commands: ['ls', `echo {} > ${config}`] }))).toContain('rules-locked');
+  });
+
+  it('denies a sandbox_run gh write with rules-changed when the session has no snapshot', () => {
+    writeRules({ orgMarkers: [] });
+    const call = { language: 'bash', code: 'gh issue create --title t --body "see docs"' };
+    expect(reasonOf(runHook(SANDBOX_RUN, call, lockEnv(), true))).toContain('rules-changed');
+  });
+
+  it('denies a github_publish write with rules-changed when the session has no snapshot', () => {
+    writeRules({ orgMarkers: [] });
+    const input = { action: 'create_comment', issueNumber: 1, body: 'see docs' };
+    expect(reasonOf(runHook('mcp__plugin_oh-my-claudecode_t__github_publish', input, lockEnv(), true))).toContain('rules-changed');
+  });
+
+  it('allows the read action inspect_pr of github_publish when the session has no snapshot', () => {
+    writeRules({ orgMarkers: [] });
+    const input = { action: 'inspect_pr', prNumber: 1 };
+    expect(reasonOf(runHook('mcp__plugin_oh-my-claudecode_t__github_publish', input, lockEnv(), true))).toBeNull();
+  });
+
+  it('allows a sandbox_batch of plain commands under the lock when the snapshot matches', () => {
+    writeRules({ orgMarkers: [] });
+    startSession();
+    expect(reasonOf(runHook(SANDBOX_BATCH, { commands: ['ls', 'git status'] }))).toBeNull();
+  });
+});
+
 describe('public boundary lock: omc public-check and the rules acceptance', () => {
   it('public-check --root reports a credential in a file and leaves the file unchanged', () => {
     vi.stubEnv('CLAUDE_CONFIG_DIR', configDir);

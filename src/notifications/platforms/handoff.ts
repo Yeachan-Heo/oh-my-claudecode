@@ -18,6 +18,31 @@ export interface PresenceSensor {
   presenceCommandOk(command: string): boolean;
 }
 
+/** A probe answer is reused this long, so the adapters of one dispatch share one probe instead of one each. */
+const PROBE_REUSE_MS = 2000;
+
+/**
+ * Wraps a sensor so that a probe runs again only after PROBE_REUSE_MS; the screen probe and each command have their own
+ * answer. Used for one dispatch only: a held notification is not sent again, so a later one must read the lock anew.
+ */
+export function cachedPresenceSensor(sensor: PresenceSensor, now: () => number = Date.now): PresenceSensor {
+  let screen: { at: number; value: ScreenLockReading } | undefined;
+  const commands = new Map<string, { at: number; value: boolean }>();
+  return {
+    screenLock: () => {
+      if (!screen || now() - screen.at >= PROBE_REUSE_MS) screen = { at: now(), value: sensor.screenLock() };
+      return screen.value;
+    },
+    presenceCommandOk: (command) => {
+      const hit = commands.get(command);
+      if (hit && now() - hit.at < PROBE_REUSE_MS) return hit.value;
+      const value = sensor.presenceCommandOk(command);
+      commands.set(command, { at: now(), value });
+      return value;
+    },
+  };
+}
+
 export const defaultPresenceSensor: PresenceSensor = {
   screenLock: () => readScreenLock(),
   presenceCommandOk: (command) => presenceCommandOk(command),
