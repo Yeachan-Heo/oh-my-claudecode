@@ -437,8 +437,8 @@ export function scanArtifacts(roundDir: string, context: ScanContext): string[] 
     const name = relative(roundDir, path);
     if (HOST_FILES.has(name)) continue;
     if (path.endsWith('.png')) {
-      const text = pngText(readFileSync(path));
-      if (maskHighConfidenceSecrets(text) !== text) flagged.push(name);
+      const pngContent = pngText(readFileSync(path));
+      if (maskHighConfidenceSecrets(pngContent) !== pngContent) flagged.push(name);
       continue;
     }
     const raw = readFileSync(path, 'utf8');
