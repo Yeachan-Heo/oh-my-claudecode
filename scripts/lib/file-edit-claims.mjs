@@ -2,8 +2,8 @@
  * Edit claims for parallel agents (OMC_FILE_LOCKS=1).
  *
  * One record per file under <stateDir>/file-claims/<sha256(realpath)[0:32]>.json names the owner of the file: an agent
- * (agent_id of the hook input) in a session, or the main thread ("main"). The state dir is the repository's primary root,
- * so linked worktrees of one repository share the records. A claim is live while its lease is fresh and its host session
+ * (agent_id of the hook input) in a session, or the main thread ("main"). The state dir is the one of the worktree the hook runs in,
+ * so linked worktrees do not share records: a file held in another worktree gives no warning. A claim is live while its lease is fresh and its host session
  * still runs (the host is resolveHostPid: the process that started the hook). A claim of a dead session is not live, and
  * it is taken over without a warning. The SubagentStop and SessionEnd hooks remove the claims of their owner; an agent that
  * stops without SubagentStop keeps its claim until the lease ends. A takeover appends one row to file-claims/incidents.jsonl.
@@ -122,8 +122,8 @@ export function fileClaimIsLive(record, now = Date.now()) {
 export function fileClaimWarning(filePath, holder) {
   const who = holder.owner.agent_id === 'main' ? 'the main thread' : `agent ${holder.owner.agent_id}`;
   const session = holder.owner.session_id || 'unknown';
-  const branch = holder.branch ?? 'a detached HEAD';
-  return `[FILE LOCK] "${filePath.slice(0, 300)}" is also being edited by ${who} in session ${session} on branch ${branch} since ${new Date(holder.claimed_at).toISOString()}. This is a warning only: the edit goes on.`;
+  const branch = holder.branch ? `on branch ${holder.branch}` : 'with no branch';
+  return `[FILE LOCK] "${filePath.slice(0, 300)}" is also being edited by ${who} in session ${session} ${branch} since ${new Date(holder.claimed_at).toISOString()}. This is a warning only: the edit goes on.`;
 }
 
 function sameOwner(a, b) {
@@ -162,8 +162,7 @@ export function claimFile({ stateDir, filePath, agentId, sessionId, tool, branch
         const key = `${owner.session_id}|${owner.agent_id}`;
         const warned = current.warned ?? [];
         if (warned.includes(key)) return { status: 'held_by_other', record: current, warn: false };
-        writeClaim(recordPath, { ...current, warned: [...warned, key] });
-        return { status: 'held_by_other', record: current, warn: true };
+        return { status: 'held_by_other', record: current, warn: true, warnKey: key };
       }
       const record = { schema: FILE_CLAIM_SCHEMA, path, owner, tool, branch, host_pid: hostPid, warned: [], claimed_at: now, renewed_at: now, lease_ms: leaseMsOf(env) };
       writeClaim(recordPath, record);
@@ -194,6 +193,22 @@ export function claimFile({ stateDir, filePath, agentId, sessionId, tool, branch
     return { status: current ? 'renewed' : 'claimed', record };
   });
   return outcome ?? { status: 'unavailable', record: null };
+}
+
+/**
+ * Records that the warning named by `warnKey` was emitted for `holder`, so this owner gets no second warning for that claim.
+ * The hook calls it only after the warning is in its output: a call that the hook stops earlier is warned again.
+ */
+export function markFileClaimWarned({ stateDir, holder, warnKey, env = process.env, now = Date.now() }) {
+  const recordPath = fileClaimPath(stateDir, holder.path);
+  withClaimLock(recordPath, waitMsOf(env), () => {
+    const current = readClaim(recordPath);
+    if (!current || current.claimed_at !== holder.claimed_at || !sameOwner(current.owner, holder.owner)) return;
+    if (!fileClaimIsLive(current, now)) return;
+    const warned = current.warned ?? [];
+    if (warned.includes(warnKey)) return;
+    writeClaim(recordPath, { ...current, warned: [...warned, warnKey] });
+  });
 }
 
 /** Remove every claim of one owner (agent or main thread) in one session: SubagentStop and SessionEnd. */

@@ -13,14 +13,12 @@ import { processSubagentStop } from '../hooks/subagent-tracker/index.ts';
 import { runForegroundSessionEndCleanup } from '../hooks/session-end/index.ts';
 import { getGitTopLevel, getOmcRoot } from '../lib/worktree-paths.ts';
 import { listLocks, locksCommand, releaseLock } from '../cli/commands/file-claims.ts';
-import {
-  claimFile,
+import { claimFile,
   fileClaimPath,
   fileLocksOn,
   listFileClaims,
   releaseFileClaim,
-  releaseOwnerClaims,
-} from '../../scripts/lib/file-edit-claims.mjs';
+  releaseOwnerClaims, markFileClaimWarned, fileClaimWarning } from '../../scripts/lib/file-edit-claims.mjs';
 
 const LEASE_MS = 600_000;
 let root;
@@ -98,7 +96,9 @@ describe('claimFile', () => {
   it('warns an owner about a live holder once, and gives the same owner no second warning', () => {
     trackerState('s1', { a1: 'running', a2: 'running' });
     claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a1', sessionId: 's1', tool: 'Edit', now: 1_000 });
-    expect(claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a2', sessionId: 's1', tool: 'Edit', now: 2_000 })).toMatchObject({ status: 'held_by_other', warn: true });
+    const first = claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a2', sessionId: 's1', tool: 'Edit', now: 2_000 });
+    expect(first).toMatchObject({ status: 'held_by_other', warn: true });
+    markFileClaimWarned({ stateDir, holder: first.record, warnKey: first.warnKey });
     expect(claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a2', sessionId: 's1', tool: 'Edit', now: 3_000 })).toMatchObject({ status: 'held_by_other', warn: false });
   });
 
@@ -106,6 +106,21 @@ describe('claimFile', () => {
     trackerState('s1', { a2: 'running' });
     claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a1', sessionId: 's1', tool: 'Edit', env: { OMC_SESSION_OWNER_PID: '2147483647' }, now: 1_000 });
     expect(claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a2', sessionId: 's1', tool: 'Edit', now: 2_000 }).status).toBe('taken_over');
+  });
+
+  it('records a warning as given only through markFileClaimWarned, so a warning that was not emitted comes again', () => {
+    claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a1', sessionId: 's1', tool: 'Edit', now: 1_000 });
+    const first = claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a2', sessionId: 's1', tool: 'Edit', now: 2_000 });
+    expect(first).toMatchObject({ status: 'held_by_other', warn: true });
+    expect(claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a2', sessionId: 's1', tool: 'Edit', now: 2_500 })).toMatchObject({ warn: true });
+    markFileClaimWarned({ stateDir, holder: first.record, warnKey: first.warnKey });
+    expect(claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a2', sessionId: 's1', tool: 'Edit', now: 3_000 })).toMatchObject({ warn: false });
+  });
+
+  it('names no branch in a warning given outside a git repository', () => {
+    const line = fileClaimWarning(file('src/x.ts'), { owner: { agent_id: 'a1', session_id: 's1' }, branch: null, claimed_at: 1_000 });
+    expect(line).toContain('in session s1 with no branch since ');
+    expect(line).not.toContain('detached');
   });
 
   it('renews the lease of the owner who claims again', () => {

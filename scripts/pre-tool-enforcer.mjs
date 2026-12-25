@@ -70,7 +70,7 @@ import { skillCuratorLockDeny } from './lib/skill-curator-lock.mjs';
 import { rewriteBashCommand as rtkRewriteBashCommand } from './lib/rtk-rewrite.mjs';
 import { editFileTargets, isEditFileTool } from './lib/edit-file-targets.mjs';
 import { isBroadDirectory } from './lib/broad-directory.mjs';
-import { checkedOutBranch, claimFile, fileClaimWarning, fileLocksOn } from './lib/file-edit-claims.mjs';
+import { checkedOutBranch, claimFile, fileClaimWarning, fileLocksOn, markFileClaimWarned } from './lib/file-edit-claims.mjs';
 import { absoluteClaimTargets, absoluteWriteTargets, bashWriteRels, isGuardedSource, isGuardedWrite, isTddSkill, isTddWriteCall, isTestCommand, readTddRules, readTddState, recordTddFields, tddProjectRoot, tddStateTarget, tddWriteTargets, TDD_STATE_FILE, TDD_STATE_NAME, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal, REMOVAL_TARGET } from './lib/tdd-guard.mjs';
 import { nativeMemoryWriteDecision } from './memory-write-guard.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
@@ -3697,6 +3697,18 @@ function fileEditTargets(toolName, data, directory) {
   return targets.filter((target) => typeof target === 'string' && target !== '/dev' && !PSEUDO_DEVICE.test(target));
 }
 
+// Warnings that the current call has given. commitFileClaimWarnings records them as given once the hook has written the warning
+// to its output; a call that stops before that is warned again on its next try.
+const pendingFileClaimWarnings = [];
+
+function commitFileClaimWarnings() {
+  for (const warning of pendingFileClaimWarnings) {
+    try {
+      markFileClaimWarned(warning);
+    } catch { /* fail-open: a warning that is not recorded is given again */ }
+  }
+}
+
 async function evaluateFileEditClaim(toolName, data, directory, stateDir) {
   if (!fileLocksOn(process.env)) return null;
   const targets = fileEditTargets(toolName, data, directory);
@@ -3711,7 +3723,10 @@ async function evaluateFileEditClaim(toolName, data, directory, stateDir) {
     for (const target of targets) {
       const claim = claimFile({ stateDir, filePath: target, agentId, sessionId, tool: toolName, branch, env: process.env });
       if (claim.status === 'held_by_other') {
-        if (claim.warn) notes.push(fileClaimWarning(target, claim.record));
+        if (claim.warn) {
+          notes.push(fileClaimWarning(target, claim.record));
+          pendingFileClaimWarnings.push({ stateDir, holder: claim.record, warnKey: claim.warnKey });
+        }
       } else if (claim.status === 'claimed' || claim.status === 'taken_over') {
         taken.push(target);
       }
@@ -5669,6 +5684,7 @@ async function main() {
         ...(updatedToolInput ? { updatedInput: updatedToolInput } : {})
       }
     }, data, 2);
+    commitFileClaimWarnings();
     if (slopWarning && appliedAction && appliedAction.action.to === 'warn') {
       recordJevApplied('slop-warning', appliedAction);
     }
