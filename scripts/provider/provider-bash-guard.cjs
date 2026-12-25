@@ -2304,7 +2304,7 @@ function hasEncodedCommandParameter(command) {
       if (!PS_PARAMETER_PREFIX.test(word)) continue;
       const name = word.slice(1).toLowerCase();
       if (name && ('command'.startsWith(name) || 'file'.startsWith(name))) break;
-      if (/^[a-z]+$/.test(name) && 'encodedcommand'.startsWith(name)) return true;
+      if (/^[a-z]+$/.test(name) && ('encodedcommand'.startsWith(name) || name === 'ec')) return true; // -ec is the short form the existing guard tests and PowerShell accept
     }
   }
   return false;
