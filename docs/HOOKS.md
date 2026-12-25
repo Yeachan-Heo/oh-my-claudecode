@@ -341,6 +341,8 @@ With `OMC_TASK_ADO=1` (and `OMC_TASK_LIST=1`) the main list of a session syncs w
 
 #### Model Overlay (`scripts/model-overlay.mjs`)
 
+> Deprecated: the overlay is removed in the next major; see [MIGRATION.md](MIGRATION.md). Recording the session model (`OMC_TASK_LIST_EAGER=native`) is not affected.
+
 Set `OMC_MODEL_OVERLAY=1` to enable the model-specific behavior overlay (default: off). The overlay text comes from `templates/model-overlays/` (index in `index.json`): a `<model-overlay name="...">` block is added at SessionStart for the session model, on `startup`, `compact` and `clear`, and skipped on `resume` when the session already carries the same overlay. Subagents get the overlay for their role; the model is taken from the recent `Agent` call, or from the agent's frontmatter alias when no fresh call is recorded.
 
 A file with the same name in `~/.omc/model-overlays/` replaces the shipped text.
