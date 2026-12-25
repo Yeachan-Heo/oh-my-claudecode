@@ -180,6 +180,29 @@ describe.skipIf(process.platform === 'win32')('git hooks of a merge request are 
     expect(remoteSha('refs/heads/feature')).toBe(pushed);
   });
 
+  it('an onbranch includeIf that gives the main worktree an absolute hooksPath leaves the MR hooks not run', async () => {
+    const user = join(root, 'user');
+    const mainHooks = join(root, 'main-hooks');
+    mkdirSync(mainHooks);
+    const mainHook = join(mainHooks, 'pre-push');
+    writeFileSync(mainHook, `#!/bin/sh\ntouch '${join(root, 'markers', 'main-pre-push')}'\n`);
+    chmodSync(mainHook, 0o755);
+    const include = join(root, 'main.gitconfig');
+    writeFileSync(include, `[core]\n\thooksPath = ${mainHooks}\n`);
+    git(user, 'config', '--local', 'includeIf.onbranch:main.path', include);
+    expect(git(user, 'config', '--get', 'core.hooksPath').trim()).toBe(mainHooks);
+
+    await checkoutMergeRequest(TARGET, 1);
+    expect(git(worktree, 'config', '--type=path', '--get', 'core.hooksPath').trim()).toBe('.githooks');
+    writeFileSync(join(worktree, 'README'), 'local\n');
+    git(worktree, 'commit', '-q', '-am', 'local change');
+    await pushMergeRequest(TARGET, 1);
+
+    expect(markerExists('post-checkout')).toBe(false);
+    expect(markerExists('pre-push')).toBe(false);
+    expect(markerExists('main-pre-push')).toBe(false);
+  });
+
   it('mr_push runs the pre-push hook of the user repository in .git/hooks', async () => {
     git(join(root, 'user'), 'config', '--unset', 'core.hooksPath');
     const userHook = join(root, 'user', '.git', 'hooks', 'pre-push');
