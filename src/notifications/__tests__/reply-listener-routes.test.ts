@@ -69,7 +69,8 @@ vi.mock("../../utils/paths.js", async (importOriginal) => ({
 
 vi.mock("../../features/rate-limit-wait/tmux-detector.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../features/rate-limit-wait/tmux-detector.js")>()),
-  capturePaneContent: vi.fn(() => "pane content"),
+  providerRunningInPane: vi.fn(() => true),
+  capturePaneContent: vi.fn(() => "Claude Code session output\n" + "─".repeat(40) + "\n❯ \n" + "─".repeat(40) + "\n"),
   sendToPane: vi.fn(() => true),
 }));
 
@@ -159,6 +160,7 @@ function daemonConfig(): ReplyListenerDaemonConfig {
     authorizedSlackUserIds: [],
     telegramBotToken: "123:token",
     telegramChatId: "-1",
+    authorizedTelegramUserIds: ["42"],
     routes: ROUTES,
   };
 }
@@ -304,6 +306,21 @@ describe("chat routes in the reply listener", () => {
     await deliverRoutedMessages(daemonConfig(), state, rateLimiter);
 
     expect(sendToPane).not.toHaveBeenCalled();
+  });
+
+  it("in a group, injects a message from a listed sender into the route's pane and not one from another sender", async () => {
+    const config: ReplyListenerDaemonConfig = {
+      ...daemonConfig(),
+      routes: parseReplyRoutes([{ platform: "telegram", chat: "-1", target: { pane: "%8" }, allowFrom: ["42"], activation: "always" }]),
+    };
+    telegram.updates.push(update(3, 502, "run tests", 42, -1), update(4, 503, "delete logs", 99, -1));
+    const state = daemonState();
+
+    await pollTelegram(config, state, rateLimiter);
+    await deliverRoutedMessages(config, state, rateLimiter);
+
+    expect(sendToPane).toHaveBeenCalledTimes(1);
+    expect(sendToPane).toHaveBeenCalledWith("%8", "[reply:telegram] run tests", true);
   });
 
   it("does not read getMe while no route is configured", async () => {
