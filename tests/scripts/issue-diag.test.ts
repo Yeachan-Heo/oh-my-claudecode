@@ -407,7 +407,10 @@ describe('issue-create and contribute-fix text', () => {
   it('writes the diagnostics path in full in each command, not as a variable from an earlier call', () => {
     const skill = readFileSync(ISSUE_SKILL, 'utf-8');
     expect(skill).not.toContain('"$DIAG"');
-    expect(skill).toContain('${CLAUDE_SKILL_DIR:-${CLAUDE_PLUGIN_ROOT}/skills/issue-create}/scripts/diag.mjs');
+    expect(skill).toContain('node "${CLAUDE_SKILL_DIR}/scripts/diag.mjs"');
+    // The host substitutes only the exact placeholder; a `:-` fallback form reaches the shell, where neither variable is set
+    // in a standalone install.
+    expect(skill).not.toContain('${CLAUDE_SKILL_DIR:-');
   });
 
   it('reads the template of a --repo target from that repository', () => {

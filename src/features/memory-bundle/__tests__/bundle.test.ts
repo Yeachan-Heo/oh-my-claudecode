@@ -11,6 +11,7 @@ import { runWikiLifecycle } from '../../../hooks/wiki/lifecycle.js';
 import { deletePage, readAllPages, readPage, writePage } from '../../../hooks/wiki/storage.js';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import { parseDocument, renderConcept } from '../bundle.js';
+import { importMemoryBundle } from '../import.js';
 import { readBundleDir } from '../index.js';
 import { note, tempDir, writeProjectMemory, writeText } from './test-helpers.js';
 
@@ -277,6 +278,97 @@ describe('omc memory export, lint and import', () => {
     expect(await memoryImportCommand(bundle, { project: src })).toBe(0);
     expect(logged.join('\n')).toContain('written 0');
     expect((await loadProjectMemory(src))?.customNotes.map((entry) => entry.content)).toEqual([local]);
+  });
+
+  it('keeps local secrets and private text next to a change the bundle brings', async () => {
+    const secret = 'sk-ant-api03-AAAAAAAAAAAAAAAAAAAA';
+    const skill = join(src, '.omc', 'skills', 'deploy.md');
+    writeText(skill, `key ${secret}\nold step\n`);
+    const timestamp = Date.UTC(2026, 11, 2);
+    const directive = { timestamp, directive: 'Use pnpm', context: 'Ticket <private>internal</private>', source: 'explicit' as const, priority: 'normal' as const };
+    await writeProjectMemory(src, [{ ...note('kept'), category: 'ops <private>host</private>' }], [directive]);
+    const titled = wikiPage('title.md');
+    const title = 'Deploy <private>internal host</private>';
+    writePage(src, { ...titled, frontmatter: { ...titled.frontmatter, title } });
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+
+    logged.length = 0;
+    expect(await memoryImportCommand(bundle, { project: src })).toBe(0);
+    expect(logged.join('\n')).toContain('written 0');
+
+    writeText(skill, `key ${secret}\nnew step\n`);
+    await writeProjectMemory(src, [{ ...note('kept'), category: 'ops <private>host</private>' }], [{ ...directive, priority: 'high' }]);
+    writePage(src, { ...titled, frontmatter: { ...titled.frontmatter, title, tags: ['local'] } });
+    errored.length = 0;
+    expect(await memoryImportCommand(bundle, { project: src })).toBe(1);
+    expect(errored.join('\n')).toContain('warning: skill .omc/skills/deploy.md was not replaced');
+    expect(errored.join('\n')).toMatch(/warning: directive dir-\S+ was not replaced/);
+    expect(errored.join('\n')).toContain('warning: wiki page title.md was not replaced');
+
+    expect(readFileSync(skill, 'utf8')).toBe(`key ${secret}\nnew step\n`);
+    expect((await loadProjectMemory(src))?.userDirectives).toMatchObject([{ ...directive, priority: 'high' }]);
+    expect(readPage(src, 'title.md')?.frontmatter).toMatchObject({ title, tags: ['local'] });
+  });
+
+  it('keeps a local private block that spans lines when the bundle changes the text around it', async () => {
+    const local = 'intro\n<private>\nkeep this plan\n</private>\nold step\n';
+    writeText(join(src, '.omc', 'skills', 'deploy.md'), 'intro\n<private>\nkeep this plan\n</private>\nnew step\n');
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    const dest = tempDir('omc-bundle-private-lines-');
+    writeText(join(dest, '.omc', 'skills', 'deploy.md'), local);
+
+    const report = await importMemoryBundle({ projectRoot: dest, files: readBundleDir(bundle) });
+    expect(readFileSync(join(dest, '.omc', 'skills', 'deploy.md'), 'utf8')).toBe(local);
+    expect(report.warnings.join('\n')).toContain('skill .omc/skills/deploy.md was not replaced');
+    const conflicts = join(getOmcRoot(dest), 'state', 'memory-sync', 'conflicts');
+    expect(readdirSync(conflicts).map((name) => readFileSync(join(conflicts, name), 'utf8')).join('')).toContain('new step');
+  });
+
+  it('does not move a secret when the bundle adds a line with the same mask above three secrets', async () => {
+    const lines = (...values: string[]) => values.map((value) => `api_key: ${value}\n`).join('');
+    const local = lines('sk-ant-api03-AAAAAAAAAAAAAAAAAAAA', 'sk-ant-api03-BBBBBBBBBBBBBBBBBBBB', 'sk-ant-api03-CCCCCCCCCCCCCCCCCCCC');
+    writeText(join(src, '.omc', 'skills', 'keys.md'), `${lines('sk-ant-api03-DDDDDDDDDDDDDDDDDDDD')}${local}`);
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    const dest = tempDir('omc-bundle-api-keys-');
+    writeText(join(dest, '.omc', 'skills', 'keys.md'), local);
+
+    const report = await importMemoryBundle({ projectRoot: dest, files: readBundleDir(bundle) });
+    expect(readFileSync(join(dest, '.omc', 'skills', 'keys.md'), 'utf8')).toBe(local);
+    expect(report.warnings.join('\n')).toContain('skill .omc/skills/keys.md was not replaced');
+  });
+
+  it('keeps a secret written on the line under its key when the bundle changes the text', async () => {
+    const secret = 'sk-ant-api03-AAAAAAAAAAAAAAAAAAAA';
+    writeText(join(src, '.omc', 'skills', 'under-key.md'), `api_key:\n  ${secret}\nnew step\n`);
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    const dest = tempDir('omc-bundle-under-key-');
+    const local = `api_key:\n  ${secret}\nold step\n`;
+    writeText(join(dest, '.omc', 'skills', 'under-key.md'), local);
+
+    const report = await importMemoryBundle({ projectRoot: dest, files: readBundleDir(bundle) });
+    expect(readFileSync(join(dest, '.omc', 'skills', 'under-key.md'), 'utf8')).toBe(local);
+    expect(report.warnings.join('\n')).toContain('skill .omc/skills/under-key.md was not replaced');
+  });
+
+  it('prune spares an imported skill that got a private block after the import', async () => {
+    await fixtureProject(src);
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    const dest = tempDir('omc-bundle-prune-private-');
+    expect(await memoryImportCommand(bundle, { project: dest })).toBe(0);
+
+    const imported = join(dest, '.omc', 'skills', 'review.md');
+    const edited = `${readFileSync(imported, 'utf8')}<private>own notes</private>`;
+    writeText(imported, edited);
+    rmSync(join(src, '.omc', 'skills', 'review.md'));
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    expect(await memoryImportCommand(bundle, { project: dest, prune: true })).toBe(0);
+
+    expect(readFileSync(imported, 'utf8')).toBe(edited);
   });
 
   it('refuses to export into a folder that holds files which are not a memory bundle', async () => {
