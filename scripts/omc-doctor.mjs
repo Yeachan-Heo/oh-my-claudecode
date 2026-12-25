@@ -1877,10 +1877,23 @@ const secretScanHint = () => {
 // Whether the plugin's hooks, the dist modules they import, the HUD module and the MCP server load. No hook runs: a hook
 // script is only parsed (node --check), and the modules are imported in a child process, because a hook writes state. The
 // first failure is printed and the command ends with 1. A missing dist file is CRITICAL in an installed plugin and WARN in
-// a git checkout, where the build may not have run. Only static imports of dist in the hook scripts are checked; dynamic
-// imports are not, because the scripts guard them.
+// a git checkout, where the build may not have run. Static and dynamic imports of dist in the hook scripts are checked.
+// Modules and servers run with a throwaway HOME, config dir and working directory.
 const LOAD_IMPORT_TIMEOUT_MS = 15_000;
 const LOAD_MCP_TIMEOUT_MS = 10_000;
+// Printed by the import child after its last module, so a module that ends the process early is not read as success.
+const LOAD_DONE = 'omc-doctor: modules loaded';
+// Runs the callback with a throwaway HOME, config dir and working directory, which is removed afterwards. A module or server that
+// writes state then touches neither the user's home nor the plugin.
+const withIsolatedHome = (run) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'omc-load-'));
+  try {
+    return run(home);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+};
+const isolatedEnv = (home) => ({ ...process.env, HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: path.join(home, 'config') });
 const firstLine = (text) => String(text ?? '').trim().split('\n')[0];
 // Why a child process failed: the error code of a spawn or a timeout, else the line of its stderr that names the error (the first
 // line is often a location), else the exit status.
@@ -1908,7 +1921,7 @@ const checkHooks = () => {
     if (!fs.existsSync(file)) return `hooks/hooks.json names ${rel}, which does not exist`;
     if (!/\.(m|c)?js$/.test(rel)) continue;
     // node --check reads the script and runs nothing.
-    const parsed = childProcess.spawnSync(process.execPath, ['--check', file], { encoding: 'utf8', timeout: LOAD_IMPORT_TIMEOUT_MS, windowsHide: true });
+    const parsed = childProcess.spawnSync(process.execPath, ['--check', file], { encoding: 'utf8', killSignal: 'SIGKILL', timeout: LOAD_IMPORT_TIMEOUT_MS, windowsHide: true });
     if (parsed.error || parsed.status !== 0) return `${rel} does not parse: ${failureOf(parsed)}`;
   }
   return null;
@@ -1919,7 +1932,12 @@ const checkModules = () => {
   for (const rel of hookFiles()) {
     if (!/\.(m|c)?js$/.test(rel)) continue;
     const file = path.join(SCRIPT_ROOT, rel);
-    for (const [, spec] of fs.readFileSync(file, 'utf8').matchAll(/^import\b[^\n]*?from ['"](\.\.\/dist\/[^'"]+)['"]/gm)) {
+    // Static imports may span lines; dynamic imports are checked too, so a module that a hook loads lazily is reported.
+    const source = fs.readFileSync(file, 'utf8');
+    for (const [, spec] of [
+      ...source.matchAll(/^import\s+(?:[^'";]*?\bfrom\s*)?['"](\.\.\/dist\/[^'"]+)['"]/gm),
+      ...source.matchAll(/\bimport\(\s*['"](\.\.\/dist\/[^'"]+)['"]\s*\)/g),
+    ]) {
       modules.add(path.resolve(path.dirname(file), spec));
     }
   }
@@ -1937,16 +1955,19 @@ const checkModules = () => {
     '    process.exit(1);',
     '  }',
     '}',
+    `console.log(${JSON.stringify(LOAD_DONE)});`,
     'process.exit(0);',
   ].join('\n');
-  const imported = childProcess.spawnSync(process.execPath, ['--input-type=module', '-e', code], {
-    cwd: SCRIPT_ROOT,
-    env: { ...process.env, OMC_LOAD_MODULES: JSON.stringify([...modules]) },
+  const imported = withIsolatedHome((home) => childProcess.spawnSync(process.execPath, ['--input-type=module', '-e', code], {
+    cwd: home,
+    env: { ...isolatedEnv(home), OMC_LOAD_MODULES: JSON.stringify([...modules]) },
     encoding: 'utf8',
+    killSignal: 'SIGKILL',
     timeout: LOAD_IMPORT_TIMEOUT_MS,
     windowsHide: true,
-  });
+  }));
   if (imported.error || imported.status !== 0) return `dist import failed: ${failureOf(imported)}`;
+  if (!String(imported.stdout).includes(LOAD_DONE)) return 'dist import ended before every module loaded';
   return null;
 };
 const checkMcp = () => {
@@ -1967,14 +1988,15 @@ const checkMcp = () => {
     const args = (server.args ?? []).map((arg) => String(arg).split('${CLAUDE_PLUGIN_ROOT}').join(SCRIPT_ROOT));
     // The server gets one initialize request on stdin and its answer on stdout is what counts. A server that keeps running
     // after the answer is stopped by the timeout, so the answer is read even when the call timed out.
-    const run = childProcess.spawnSync(server.command, args, {
-      cwd: SCRIPT_ROOT,
-      env: { ...process.env, CLAUDE_PLUGIN_ROOT: SCRIPT_ROOT },
+    const run = withIsolatedHome((home) => childProcess.spawnSync(server.command, args, {
+      cwd: home,
+      env: { ...isolatedEnv(home), CLAUDE_PLUGIN_ROOT: SCRIPT_ROOT },
+      killSignal: 'SIGKILL',
       input: request + '\n',
       encoding: 'utf8',
       timeout: LOAD_MCP_TIMEOUT_MS,
       windowsHide: true,
-    });
+    }));
     const answered = String(run.stdout ?? '').split('\n').some((line) => {
       try {
         const message = JSON.parse(line);
