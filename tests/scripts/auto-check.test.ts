@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 
@@ -75,7 +75,6 @@ function runHook(sb: Sandbox, args: string[], payload: Record<string, unknown>, 
       HOME: sb.home,
       LANG: 'C.UTF-8',
       CLAUDE_PLUGIN_ROOT: REPO_ROOT,
-      OMC_AUTO_CHECK: '1',
       ...env,
     },
     input: JSON.stringify({ session_id: 'sess-1', cwd: sb.proj, ...payload }),
@@ -657,21 +656,177 @@ describe('auto check: entries, worktrees, documentation files, setup answers', (
     expect(existsSync(join(sb.proj, 'ran.txt'))).toBe(true);
   });
 
+  // The test marks the directory it runs in, so each tree's run leaves its own file.
+  const MARK = "require('fs').writeFileSync('ran-' + require('path').basename(process.cwd()) + '.txt', 'x')";
+
+  // The links git writes for a worktree: the worktree's `.git` file names its gitdir; the gitdir has a `commondir` naming the main `.git`
+  // and a `gitdir` file naming the worktree's `.git` back. Returns the gitdir.
+  function linkWorktree(main: string, worktree: string): string {
+    const admin = join(main, '.git', 'worktrees', 'wt');
+    mkdirSync(admin, { recursive: true });
+    mkdirSync(worktree, { recursive: true });
+    writeFileSync(join(admin, 'commondir'), '../..\n');
+    writeFileSync(join(admin, 'gitdir'), `${join(worktree, '.git')}\n`);
+    writeFileSync(join(worktree, '.git'), `gitdir: ${admin}\n`);
+    return admin;
+  }
+
+  // A repository with one commit, so `git worktree add` works; returns the worktree path.
+  function repoWithWorktree(sb: Sandbox): string {
+    expect(spawnSync('git', ['init', '-q'], { cwd: sb.proj }).status).toBe(0);
+    expect(spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', 'commit', '-q', '--allow-empty', '-m', 'init'], { cwd: sb.proj }).status).toBe(0);
+    const worktree = join(sb.home, 'wt');
+    expect(spawnSync('git', ['worktree', 'add', '-q', '--detach', worktree], { cwd: sb.proj }).status).toBe(0);
+    return worktree;
+  }
+
   it('a git worktree of a repository with an entry runs the command in the worktree', () => {
     const sb = sandbox({ lint: { '.ts': ['node', '-e', RAN] } });
     expect(spawnSync('git', ['init', '-q'], { cwd: sb.proj }).status).toBe(0);
-    // A worktree has a `.git` file naming its gitdir; the gitdir's commondir names the main `.git` directory.
-    const gitdir = join(sb.proj, '.git', 'worktrees', 'wt');
-    mkdirSync(gitdir, { recursive: true });
-    writeFileSync(join(gitdir, 'commondir'), '../..\n');
     const worktree = join(sb.home, 'wt');
-    mkdirSync(worktree, { recursive: true });
-    writeFileSync(join(worktree, '.git'), `gitdir: ${gitdir}\n`);
+    linkWorktree(sb.proj, worktree);
     const file = join(worktree, 'a.ts');
     writeFileSync(file, 'export const a = 1;\n');
     runHook(sb, [], edit(file));
     expect(existsSync(join(worktree, 'ran.txt'))).toBe(true);
     expect(existsSync(join(sb.proj, 'ran.txt'))).toBe(false);
+  });
+
+  it('a real git worktree runs the command of its main repository in the worktree', () => {
+    const sb = sandbox({ lint: { '.ts': ['node', '-e', RAN] } });
+    const worktree = repoWithWorktree(sb);
+    const file = join(worktree, 'a.ts');
+    writeFileSync(file, 'export const a = 1;\n');
+    runHook(sb, [], edit(file));
+    expect(existsSync(join(worktree, 'ran.txt'))).toBe(true);
+    expect(existsSync(join(sb.proj, 'ran.txt'))).toBe(false);
+  });
+
+  it('a .git file that a foreign directory writes borrows no entry unless git links the worktree both ways', () => {
+    const sb = sandbox({ lint: { '.ts': ['node', '-e', RAN] } });
+    expect(spawnSync('git', ['init', '-q'], { cwd: sb.proj }).status).toBe(0);
+    const admin = linkWorktree(sb.proj, join(sb.home, 'unused'));
+    const other = join(sb.home, 'elsewhere');
+    mkdirSync(other, { recursive: true });
+    writeFileSync(join(other, '.git'), 'gitdir: x\n');
+    const cases: Array<[string, (foreign: string) => void]> = [
+      ['a gitdir outside worktrees, with a commondir that names the main .git', foreign => {
+        mkdirSync(join(foreign, 'gd'), { recursive: true });
+        writeFileSync(join(foreign, 'gd', 'commondir'), `${join(sb.proj, '.git')}\n`);
+        writeFileSync(join(foreign, '.git'), 'gitdir: ./gd\n');
+      }],
+      ['a gitdir under worktrees, without a gitdir file back', foreign => {
+        writeFileSync(join(foreign, '.git'), `gitdir: ${admin}\n`);
+      }],
+      ['a gitdir under worktrees, whose gitdir file names another .git', foreign => {
+        writeFileSync(join(admin, 'gitdir'), `${join(other, '.git')}\n`);
+        writeFileSync(join(foreign, '.git'), `gitdir: ${admin}\n`);
+      }],
+    ];
+    for (const [name, setup] of cases) {
+      rmSync(join(admin, 'gitdir'), { force: true });
+      const foreign = tmp('ac-foreign-');
+      setup(foreign);
+      const file = join(foreign, 'src', 'a.ts');
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, 'export const a = 1;\n');
+      runHook(sb, [], edit(file));
+      expect(existsSync(join(foreign, 'ran.txt')), name).toBe(false);
+    }
+    expect(existsSync(join(sb.proj, 'ran.txt'))).toBe(false);
+  });
+
+  it('a .git file in a parent directory of a file outside git borrows no entry', () => {
+    const sb = sandbox({ lint: { '.ts': ['node', '-e', RAN] } });
+    expect(spawnSync('git', ['init', '-q'], { cwd: sb.proj }).status).toBe(0);
+    const admin = linkWorktree(sb.proj, join(sb.home, 'unused'));
+    rmSync(join(admin, 'gitdir'), { force: true });
+    const outer = tmp('ac-outer-');
+    writeFileSync(join(outer, '.git'), `gitdir: ${admin}\n`);
+    const file = join(outer, 'inner', 'a.ts');
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, 'export const a = 1;\n');
+    runHook(sb, [], edit(file));
+    expect(existsSync(join(outer, 'ran.txt'))).toBe(false);
+  });
+
+  it('the pending test of each worktree of a repository stays pending until its own Stop', () => {
+    const sb = sandbox({ test: ['node', '-e', MARK] });
+    const worktree = repoWithWorktree(sb);
+    const mainFile = join(sb.proj, 'a.ts');
+    const worktreeFile = join(worktree, 'a.ts');
+    writeFileSync(mainFile, 'export const a = 1;\n');
+    writeFileSync(worktreeFile, 'export const a = 1;\n');
+    runHook(sb, [], edit(mainFile));
+    runHook(sb, [], edit(worktreeFile));
+    const run = runHook(sb, ['stop'], stop);
+    expect(run.status).toBe(0);
+    expect(run.decision).toBeUndefined();
+    expect(existsSync(join(sb.proj, `ran-${basename(sb.proj)}.txt`))).toBe(true);
+    expect(existsSync(join(worktree, 'ran-wt.txt'))).toBe(true);
+  });
+
+  it('a worktree removed before the Stop is dropped from the pending list without a note', () => {
+    const sb = sandbox({ test: ['node', '-e', MARK] });
+    const worktree = repoWithWorktree(sb);
+    const worktreeFile = join(worktree, 'a.ts');
+    writeFileSync(worktreeFile, 'export const a = 1;\n');
+    runHook(sb, [], edit(worktreeFile));
+    rmSync(worktree, { recursive: true, force: true });
+    const run = runHook(sb, ['stop'], stop);
+    expect(run.status).toBe(0);
+    expect(run.decision).toBeUndefined();
+    expect(run.json?.systemMessage ?? '').not.toContain('command not found');
+  });
+
+  it('the test commands of one Stop share its time budget; a test cut by it stays pending for the next Stop', () => {
+    const sb = sandbox({ testTimeoutMs: 60_000 });
+    const worktree = repoWithWorktree(sb);
+    const flag = join(sb.home, 'fast.flag');
+    // Sleeps until the flag exists, so the first Stop has to cut it.
+    const slow = `if (require('fs').existsSync(${JSON.stringify(flag)})) { ${MARK} } else { setTimeout(() => {}, 20000); }`;
+    userConfig(sb, JSON.stringify({ autoCheck: { repos: { [sb.proj]: { testTimeoutMs: 60_000, test: ['node', '-e', slow] } } } }));
+    const mainFile = join(sb.proj, 'a.ts');
+    const worktreeFile = join(worktree, 'a.ts');
+    writeFileSync(mainFile, 'export const a = 1;\n');
+    writeFileSync(worktreeFile, 'export const a = 1;\n');
+    runHook(sb, [], edit(mainFile));
+    runHook(sb, [], edit(worktreeFile));
+    const first = runHook(sb, ['stop'], stop, { OMC_AUTO_CHECK_STOP_BUDGET_MS: '2000' });
+    expect(first.decision).toBeUndefined();
+    expect(first.json?.systemMessage).toContain('cut at the time budget');
+    expect(first.json?.systemMessage).toContain('did not run');
+    writeFileSync(flag, '');
+    const second = runHook(sb, ['stop'], stop);
+    expect(second.decision).toBeUndefined();
+    expect(existsSync(join(sb.proj, `ran-${basename(sb.proj)}.txt`))).toBe(true);
+    expect(existsSync(join(worktree, 'ran-wt.txt'))).toBe(true);
+  });
+
+  it('a Stop with no autoCheck entry starts no git process', () => {
+    const sb = sandbox('{"autoCheck":{"repos":{}}}');
+    writeFileSync(join(sb.bin, 'git'), '#!/bin/sh\necho called >> "$HOME/git-called.txt"\nexit 1\n');
+    chmodSync(join(sb.bin, 'git'), 0o755);
+    const run = runHook(sb, ['stop'], stop);
+    expect(run.status).toBe(0);
+    expect(run.json).toEqual({ continue: true, suppressOutput: true });
+    expect(existsSync(join(sb.home, 'git-called.txt'))).toBe(false);
+  });
+
+  it('settings at the top of autoCheck, outside repos, are not read and are noted once per session', () => {
+    const sb = sandbox(JSON.stringify({ autoCheck: { lint: { '.ts': ['node', '-e', RAN] } } }));
+    const file = join(sb.proj, 'a.ts');
+    writeFileSync(file, 'export const a = 1;\n');
+    expect(runHook(sb, [], edit(file)).additionalContext).toContain('no longer read');
+    expect(runHook(sb, [], edit(file)).additionalContext).toBe('');
+    expect(existsSync(join(sb.proj, 'ran.txt'))).toBe(false);
+  });
+
+  it('an entry alone switches the hook on: OMC_AUTO_CHECK is not needed', () => {
+    const sb = sandbox({ lint: { '.ts': ['node', '-e', "console.log('E1');process.exit(1)"] } });
+    const file = join(sb.proj, 'a.ts');
+    writeFileSync(file, 'export const a = 1;\n');
+    expect(runHook(sb, [], edit(file)).additionalContext).toContain('E1');
   });
 
   it('edits of documentation files do not run the test command; other files with the same names do', () => {

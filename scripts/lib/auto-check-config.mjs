@@ -13,7 +13,7 @@
  * The presets name the linter for a language; an explicit `lint` entry for the same extension wins over the preset.
  */
 
-import { existsSync, mkdirSync, readFileSync, statSync } from 'fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'fs';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { getClaudeConfigDir } from './config-dir.mjs';
@@ -104,28 +104,24 @@ export function repoOfFile(file, sessionCwd) {
   return { root: session, key: session };
 }
 
-// A git worktree has a `.git` file with `gitdir: <path>`; that gitdir has a `commondir` file naming the main `.git` directory.
+// A git worktree has a `.git` file with `gitdir: <path>`. It counts as a worktree of its main repository only when git links the two
+// ways: the gitdir lies directly in `<main>/.git/worktrees/`, its `commondir` names `<main>/.git`, and its `gitdir` file names this
+// `.git` file back. A `.git` file that another directory wrote is not such a link: that directory is a repository of its own.
 // Read here without running git. A submodule's gitdir has no commondir: it is a repository of its own.
 function mainRootOf(root) {
-  const dotGit = join(root, '.git');
-  let text;
   try {
+    const dotGit = join(root, '.git');
     if (!statSync(dotGit).isFile()) return root;
-    text = readFileSync(dotGit, 'utf-8');
+    const gitdir = /^gitdir:\s*(.+?)\s*$/m.exec(readFileSync(dotGit, 'utf-8'))?.[1];
+    if (!gitdir) return root;
+    const admin = realpathSync(resolve(root, gitdir));
+    const mainGit = realpathSync(resolve(admin, readFileSync(join(admin, 'commondir'), 'utf-8').trim()));
+    if (basename(mainGit) !== '.git' || dirname(admin) !== join(mainGit, 'worktrees')) return root;
+    const back = realpathSync(resolve(admin, readFileSync(join(admin, 'gitdir'), 'utf-8').trim()));
+    return back === realpathSync(dotGit) ? dirname(mainGit) : root;
   } catch {
     return root;
   }
-  const gitdir = /^gitdir:\s*(.+?)\s*$/m.exec(text)?.[1];
-  if (!gitdir) return root;
-  const gitdirPath = resolve(root, gitdir);
-  let commondir;
-  try {
-    commondir = readFileSync(join(gitdirPath, 'commondir'), 'utf-8').trim();
-  } catch {
-    return root;
-  }
-  const mainGit = resolve(gitdirPath, commondir);
-  return basename(mainGit) === '.git' ? dirname(mainGit) : root;
 }
 
 /**
@@ -133,12 +129,7 @@ function mainRootOf(root) {
  * defaults for every missing or invalid field. A repository with no entry gets null: the hook does nothing for its files.
  */
 export function readAutoCheckConfig(key) {
-  let repos;
-  try {
-    repos = JSON.parse(readFileSync(join(getClaudeConfigDir(), '.omc-config.json'), 'utf-8'))?.autoCheck?.repos;
-  } catch {
-    // A file that is missing or does not parse gives the defaults.
-  }
+  const repos = userAutoCheck()?.repos;
   let section;
   if (repos && typeof repos === 'object' && !Array.isArray(repos)) {
     for (const [name, value] of Object.entries(repos)) {
@@ -146,6 +137,28 @@ export function readAutoCheckConfig(key) {
     }
   }
   return section === undefined ? null : normalize(section);
+}
+
+// The `autoCheck` object of the user config file, or null when the file is missing, does not parse or has no such object.
+function userAutoCheck() {
+  try {
+    const section = JSON.parse(readFileSync(join(getClaudeConfigDir(), '.omc-config.json'), 'utf-8'))?.autoCheck;
+    return section && typeof section === 'object' && !Array.isArray(section) ? section : null;
+  } catch {
+    return null;
+  }
+}
+
+/** True when the user config has an entry in `autoCheck.repos`. Without one the hook reads nothing else. */
+export function hasAutoCheckEntries() {
+  const repos = userAutoCheck()?.repos;
+  return !!repos && typeof repos === 'object' && !Array.isArray(repos) && Object.keys(repos).length > 0;
+}
+
+/** True when `autoCheck` has `lint`, `test` or `preset` at its top: settings of the release before the entries, which are no longer read. */
+export function hasLegacyAutoCheck() {
+  const section = userAutoCheck();
+  return !!section && ['lint', 'test', 'preset'].some(name => Object.hasOwn(section, name));
 }
 
 /** True when the auto check hook runs for `file` edited in the session at `cwd`: OMC_AUTO_CHECK is not 0 and the file's repository has an entry. */
