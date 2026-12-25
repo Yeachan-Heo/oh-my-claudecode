@@ -513,7 +513,10 @@ async function doctor() {
     leased = true;
   }
   const begin = Date.now();
-  const w = spawnSync(real, args, { encoding: 'utf8', env: childEnv, timeout: 120_000, maxBuffer: 32 * 1024 * 1024 });
+  // A .cmd or .bat claude (npm's shim on Windows) runs through the shared helper, which picks node or cmd.exe for it.
+  const { commandInvocation } = await import(require('node:url').pathToFileURL(require('node:path').resolve(__dirname, '..', 'lib', 'windows-shim.mjs')).href);
+  const invocation = commandInvocation(real, args);
+  const w = spawnSync(invocation.file, invocation.args, { encoding: 'utf8', env: childEnv, timeout: 120_000, maxBuffer: 32 * 1024 * 1024, windowsVerbatimArguments: invocation.windowsVerbatimArguments });
   if (leased) localService.release(profile, env);
   const took = ((Date.now() - begin) / 1000).toFixed(1);
   const output = `${w.stdout || ''}\n${w.stderr || ''}`;
