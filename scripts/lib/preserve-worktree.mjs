@@ -299,8 +299,11 @@ export function unquoteGitPath(text) {
 // Lists of paths the clean would remove, as git clean -n prints them, without the paths under .omc (the OMC state of the work tree).
 // The clean runs in dir, so git names its paths relative to dir: the prefix of dir (its path in the work tree) makes them paths of the tree.
 function cleanPaths(dir, cleanArgs) {
-  // -n comes first and --no-dry-run is dropped: a later flag must not turn the listing into a removal.
-  const out = runGit(dir, ['clean', '-n', ...cleanArgs.filter((arg) => arg !== '--no-dry-run')]).toString('latin1');
+  // --dry-run comes after every option and before the pathspec: a later option such as --no-dry cannot turn the listing into a removal.
+  const at = cleanArgs.indexOf('--');
+  const options = at < 0 ? cleanArgs : cleanArgs.slice(0, at);
+  const operands = at < 0 ? [] : cleanArgs.slice(at);
+  const out = runGit(dir, ['clean', ...options, '--dry-run', ...operands]).toString('latin1');
   const prefix = runGit(dir, ['rev-parse', '--show-prefix']).toString('utf8').trim();
   const paths = [];
   for (const line of out.split('\n')) {

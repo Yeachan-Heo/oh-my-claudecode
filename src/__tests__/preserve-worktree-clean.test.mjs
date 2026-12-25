@@ -42,4 +42,11 @@ describe('preserveDirtyWorktree with a git clean command that forces removal', (
     preserveDirtyWorktree(repo, { cleanArgs: ['-f', '--no-dry-run'] });
     expect(existsSync(join(repo, 'untracked.txt'))).toBe(true);
   });
+
+  it('the safety snapshot leaves untracked files in place when --no-dry abbreviates the option', () => {
+    const repo = makeRepo();
+    writeFileSync(join(repo, 'untracked.txt'), 'keep\n');
+    preserveDirtyWorktree(repo, { cleanArgs: ['-f', '--no-dry'] });
+    expect(existsSync(join(repo, 'untracked.txt'))).toBe(true);
+  });
 });
