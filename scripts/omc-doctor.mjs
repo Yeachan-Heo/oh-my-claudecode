@@ -29,6 +29,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
+import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
 // Windows executable search (the same as hardenWindowsExeSearch in src/utils/windows-search.ts, inline so that the doctor
@@ -2075,7 +2076,9 @@ const claudeCodeVersion = () => {
 // the fields of each row, like crashReportBody does; the raw JSON line never reaches the sanitizer. A line that does not parse,
 // or is not an object, is only counted. Null when there is no journal.
 const crashJournalText = () => {
-  const dir = process.env.OMC_CRASH_LOG_DIR || path.join(home, '.omc', 'state', 'crash');
+  // crash-log.cjs owns the journal directory. It is loaded here, not at start, so the other commands do not need it.
+  const { crashLogDir } = createRequire(import.meta.url)('./lib/crash-log.cjs');
+  const dir = crashLogDir(process.env);
   const file = path.join(dir, 'crashes.jsonl');
   if (!fs.existsSync(file)) return null;
   const rows = [];
