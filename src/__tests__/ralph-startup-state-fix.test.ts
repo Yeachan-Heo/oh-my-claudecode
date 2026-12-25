@@ -14,7 +14,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const getInitializeRalphStateForSkill = async () => {
-  // @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
   const { initializeRalphStateForSkill } = await import('../../scripts/lib/ralph-startup.mjs');
   return initializeRalphStateForSkill;
 };
