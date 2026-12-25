@@ -130,7 +130,6 @@ import { sessionUsageCommand } from './commands/session-usage.js';
 import { sessionCompareCommand } from './commands/session-compare.js';
 import { sessionExportCommand } from './commands/session-export.js';
 import { sessionDiscoverCommand } from './commands/session-discover.js';
-import { SPARKSHELL_USAGE, sparkshellCommand } from './commands/sparkshell.js';
 import { runAutoMemoryCommand } from './commands/memory-auto.js';
 import { registerMemoryCorpusCommand } from './commands/memory-corpus.js';
 import { registerMemoryModeCommand } from './commands/memory-mode.js';
@@ -460,20 +459,7 @@ docsCmd
     process.exit(docsExportCommand(file, options));
   });
 
-/**
- * Sparkshell command - Run one command and print a short model summary of its output (needs OMC_SPARKSHELL=1)
- */
-program
-  .command('sparkshell [args...]')
-  .description('Run a command and print a short model summary of its output (needs OMC_SPARKSHELL=1)')
-  .helpOption(false)
-  .allowUnknownOption()
-  // Commander drops a `--` after the first operand unless options pass through: the wrapped command's own `--` must stay.
-  .passThroughOptions()
-  .addHelpText('after', `\n${SPARKSHELL_USAGE}`)
-  .action(async (args: string[]) => {
-    process.exitCode = await sparkshellCommand(args || []);
-  });
+removedCommand(program, 'sparkshell', 'Run the command with plain Bash; Claude Code saves long output to a file and shows a preview.');
 
 
 /**
