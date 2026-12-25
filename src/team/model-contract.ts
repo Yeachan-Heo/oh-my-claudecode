@@ -23,6 +23,7 @@ import {
   type ContainerRuntime,
 } from './container-launch.js';
 import { teamStateRoot } from './state-paths.js';
+import { recordContainerLaunch } from './container-launch-record.js';
 import { findWorkspaceRoot, WORKSPACE_MARKER } from '../lib/worktree-paths.js';
 
 export type CliAgentType = BuiltinAgentType | CustomProviderName;
@@ -689,7 +690,7 @@ function buildContainerWorkerLaunchDescriptor(
     tty: !isPromptModeAgent(agentType),
     providerArgv: [contract.binary, ...buildLaunchArgs(agentType, config), ...appendedArgs],
   });
-  return validateWorkerLaunchDescriptor({
+  const descriptor = validateWorkerLaunchDescriptor({
     schema_version: 1,
     provider: agentType,
     model: config.model ?? null,
@@ -697,6 +698,8 @@ function buildContainerWorkerLaunchDescriptor(
     args,
     ...(isBuiltinAgentType(agentType) ? {} : { provider_config_sha256: customProviderFingerprint(agentType) }),
   });
+  recordContainerLaunch(leaderCwd, config.teamName, config.workerName, descriptor);
+  return descriptor;
 }
 
 /**

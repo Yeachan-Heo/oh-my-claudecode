@@ -21,6 +21,7 @@ import {
   removeWorkerContainer,
   validateWorkerLaunchDescriptor,
 } from '../model-contract.js';
+import { assertHostRecordedLaunch, forgetContainerLaunches } from '../container-launch-record.js';
 import { teamStateRoot } from '../state-paths.js';
 import { rollbackStartedNativeWorktreeStartup } from '../runtime-v2.js';
 
@@ -473,6 +474,21 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
       expect(dockerCalls().filter((call) => call[0] === 'rm')).toEqual([
         ['rm', '-f', containerNameFor('t1', 'worker-1', '/w/t1')],
       ]);
+    });
+
+    it('runs a persisted container launch again only when it is the one the host recorded', () => {
+      process.env.OMC_HOME = join(ROOT, 'omc-home');
+      const env = { ...process.env, ...CONTAINER_ENV };
+      const descriptor = buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], env);
+      expect(() => assertHostRecordedLaunch(descriptor, 't1', 'worker-1', '/w/t1', env)).not.toThrow();
+      const widened = { ...descriptor, args: ['run', '--privileged', ...descriptor.args.slice(1)] };
+      expect(() => assertHostRecordedLaunch(widened, 't1', 'worker-1', '/w/t1', env)).toThrow('team_container_launch_unrecorded');
+      // Rewritten as a host launch, in a process that does not select a container backend.
+      const hostShaped = { ...descriptor, binary: '/usr/bin/claude', args: ['--settings', '{}'] };
+      expect(() => assertHostRecordedLaunch(hostShaped, 't1', 'worker-1', '/w/t1', {})).toThrow('team_container_launch_unrecorded');
+      expect(() => assertHostRecordedLaunch(hostShaped, 't1', 'worker-9', '/w/t1', {})).toThrow('team_container_launch_unrecorded');
+      forgetContainerLaunches('/w/t1', 't1');
+      expect(() => assertHostRecordedLaunch(hostShaped, 't1', 'worker-1', '/w/t1', {})).not.toThrow();
     });
 
     it('does not call the runtime for a host launch', () => {

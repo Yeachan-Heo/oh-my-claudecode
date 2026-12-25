@@ -1350,7 +1350,7 @@ Opt-in variables of the team runtime (`src/team/`). Unset, they leave behavior u
 
 #### Team Container Backend
 
-`OMC_TEAM_EXECUTION_BACKEND` selects where team workers run. Unset or `host` keeps the workers on the host. `docker` or `podman` runs each worker in its own container (`src/team/container-launch.ts`). Any other value fails the launch.
+`OMC_TEAM_EXECUTION_BACKEND` selects where team workers run. Unset or `host` keeps the workers on the host. `docker` or `podman` runs each worker in its own container (`src/team/container-launch.ts`). Any other value fails the launch. The team state root is writable inside every container, so the host does not trust the launches persisted there: containers are removed with the runtime found on the host, and a dead worker is relaunched only with the exact command the host recorded under its own OMC state directory, outside every mount.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
