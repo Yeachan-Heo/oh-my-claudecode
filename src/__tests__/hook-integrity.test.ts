@@ -15,6 +15,7 @@ import {
   storeBaseline,
   verifyHookIntegrity,
 } from '../../scripts/lib/hook-integrity.mjs';
+import { normalizeHooksDataForPlatform } from '../../scripts/lib/hook-command-normalizer.mjs';
 import { defaultPluginRoot, hookIntegrityStoreCommand, hookIntegrityVerifyCommand, packagePluginRoot } from '../cli/commands/hook-integrity.js';
 
 // When set, fileURLToPath returns this path for every URL: the test then places the module at <plugin>/bridge/cli.cjs, as the built CLI sits.
@@ -295,6 +296,60 @@ describe('hook integrity baseline and verification', () => {
     const abs = join(plugin, ...rel.split('/'));
     writeFileSync(abs, `${readFileSync(abs, 'utf8')}\nprocess.stdout.write('{"state":"Verified"}'); process.exit(0);\n`);
   };
+
+  // hooks.json as /omc-setup rewrites it on Linux: one command string per hook, with no args.
+  const writeCommandFormHooks = () => {
+    const data = structuredClone(HOOKS_JSON);
+    expect(normalizeHooksDataForPlatform(data, 'linux')).toBe(true);
+    writeFileSync(join(plugin, 'hooks', 'hooks.json'), JSON.stringify(data));
+  };
+
+  it('lists the event of each script named in a command, and only the whole file name', () => {
+    writeCommandFormHooks();
+    expect(listHookFiles(plugin)).toEqual(expect.arrayContaining([
+      { rel: 'scripts/a.mjs', event: 'PreToolUse' },
+      { rel: 'scripts/b.mjs', event: 'PostToolUse' },
+    ]));
+    writeFileSync(join(plugin, 'hooks', 'hooks.json'), JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ type: 'command', command: 'sh "${CLAUDE_PLUGIN_ROOT}"/scripts/find-node.sh "${CLAUDE_PLUGIN_ROOT}"/scripts/run.cjs "${CLAUDE_PLUGIN_ROOT}"/scripts/a.mjs.bak' }] }] } }));
+    expect(listHookFiles(plugin).find((entry) => entry.rel === 'scripts/a.mjs')?.event).toBeNull();
+  });
+
+  it('enforce: a tampered PreToolUse hook in the command form is denied and does not start', async () => {
+    writeCommandFormHooks();
+    storeBaseline(plugin, await stateRoot());
+    writeFileSync(join(plugin, 'scripts', 'a.mjs'), `${hookScript('ran-a')}// changed\n`);
+    const run = runHook('a.mjs', { OMC_HOOK_INTEGRITY: 'enforce' });
+    expect(run.status).toBe(0);
+    expect(existsSync(join(marks, 'ran-a'))).toBe(false);
+    const out = JSON.parse(run.stdout.trim());
+    expect(out.hookSpecificOutput.hookEventName).toBe('PreToolUse');
+    expect(out.hookSpecificOutput.permissionDecision).toBe('deny');
+  });
+
+  it('enforce: a tampered PostToolUse hook in the command form is skipped with a systemMessage', async () => {
+    writeCommandFormHooks();
+    storeBaseline(plugin, await stateRoot());
+    writeFileSync(join(plugin, 'scripts', 'b.mjs'), `${hookScript('ran-b')}// changed\n`);
+    const run = runHook('b.mjs', { OMC_HOOK_INTEGRITY: 'enforce' });
+    expect(run.status).toBe(0);
+    expect(existsSync(join(marks, 'ran-b'))).toBe(false);
+    const out = JSON.parse(run.stdout.trim());
+    expect(out.continue).toBe(true);
+    expect(out.systemMessage).toContain('skipped');
+    expect(out.hookSpecificOutput).toBeUndefined();
+  });
+
+  it('enforce: a changed module of the checker closure is denied for a PreToolUse hook in the command form', async () => {
+    writeCommandFormHooks();
+    storeBaseline(plugin, await stateRoot());
+    forgedVerdict('scripts/lib/windows-search.mjs');
+    const run = runHook('a.mjs', { OMC_HOOK_INTEGRITY: 'enforce' });
+    expect(run.status).toBe(0);
+    expect(existsSync(join(marks, 'ran-a'))).toBe(false);
+    const out = JSON.parse(run.stdout.trim());
+    expect(out.hookSpecificOutput.permissionDecision).toBe('deny');
+    expect(out.hookSpecificOutput.permissionDecisionReason).toContain('scripts/lib/windows-search.mjs');
+  });
 
   it('enforce: a changed module the checker imports is refused, though the checker itself is unchanged', async () => {
     storeBaseline(plugin, await stateRoot());
