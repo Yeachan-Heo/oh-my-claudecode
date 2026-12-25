@@ -72,8 +72,20 @@ describe('starterCommand', () => {
 
   it('a .cmd that names no JavaScript script is an error that names the file', () => {
     const noScript = join(binDir, 'nojs.cmd');
-    writeFileSync(noScript, '@ECHO off\r\n"%dp0%\\nojs.exe" %*\r\n');
+    writeFileSync(noScript, '@ECHO off\r\n"%dp0%\\nojs.bat" %*\r\n');
     expect(() => starterCommand(noScript, ['x'], { platform: 'win32', env: {} })).toThrow(/names no JavaScript script/);
     expect(() => starterCommand(noScript, ['x'], { platform: 'win32', env: {} })).toThrow(noScript);
+  });
+
+  it('a .cmd shim that names an existing .exe starts that .exe with the arguments', () => {
+    writeFileSync(join(binDir, 'native.exe'), '');
+    writeFileSync(join(binDir, 'native.cmd'), '@ECHO off\r\n"%dp0%\\native.exe" %*\r\n');
+    expect(starterCommand(join(binDir, 'native.cmd'), ['x'], { platform: 'win32', env: {} })).toEqual({ file: join(binDir, 'native.exe'), args: ['x'] });
+  });
+
+  it('a .cmd shim that names only node.exe is refused, node.exe is not the program the shim starts', () => {
+    writeFileSync(join(binDir, 'node.exe'), '');
+    writeFileSync(join(binDir, 'nodeonly.cmd'), '@ECHO off\r\n"%dp0%\\node.exe" %*\r\n');
+    expect(() => starterCommand(join(binDir, 'nodeonly.cmd'), [], { platform: 'win32', env: {} })).toThrow(/names no JavaScript script or executable/);
   });
 });
