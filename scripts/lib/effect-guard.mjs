@@ -19,7 +19,7 @@ const MUTATING_TOOL = /(write|edit|replace|patch|delete|remove|move|rename|apply
  * match through their verb (move, rename, tee).
  */
 const WRITE_OR_REMOVE =
-  /(\b(?:rm|rmdir|unlink|mv|move|ren|rename|del|erase|rd|truncate|set-content|out-file|new-item|clean|checkout|restore|remove-item|tee|cp|touch|sed|perl|python|node|open|write\w*|append\w*|copy-item|add-content|clear-content|move-item|rename-item|tee-object)\b|>>?)/i;
+  /(\b(?:rm|rmdir|unlink|mv|move|ren|rename|del|erase|rd|truncate|set-content|out-file|new-item|clean|remove-item|tee|cp|touch|sed|perl|python|node|open|copy-item|add-content|clear-content|move-item|rename-item|tee-object)\b|>>?)/i;
 /**
  * The start of a command: the beginning, after an operator, after a PowerShell `$name =`, then an optional quote and any
  * sudo or env with its options and assignments. A word after this start is in command position.
@@ -279,9 +279,16 @@ function downloadWrites(c) {
   return c.verb === 'wget' || (c.verb === 'curl' && c.args.some((arg) => CURL_OUTPUT_OPTION.test(arg)));
 }
 
-/** Whether a command writes a file: a write verb, a download that saves a file, or a redirection to a file. */
+/** Whether a git command restores paths of the work tree: `restore`, or `checkout` given paths after `--` (a branch switch writes none). */
+function gitRestores(c) {
+  if (c.verb !== 'git') return false;
+  const sub = gitSubcommand(c);
+  return sub === 'restore' || (sub === 'checkout' && c.args.includes('--'));
+}
+
+/** Whether a command writes a file: a write verb, a download that saves a file, a git restore, or a redirection to a file. */
 function isWrite(c) {
-  return WRITE_VERBS.has(c.verb) || downloadWrites(c) || c.targets.some(isFileRedirection);
+  return WRITE_VERBS.has(c.verb) || downloadWrites(c) || gitRestores(c) || c.targets.some(isFileRedirection);
 }
 
 /** A redirection that writes a file (`>`, `>>`, `>|`, `&>`). A redirection to a descriptor (`>&1`, `2>&1`, `>&-`) or to /dev/null writes none. */

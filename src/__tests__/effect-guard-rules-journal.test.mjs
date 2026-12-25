@@ -34,8 +34,13 @@ describe('effect guard on rules file and journal writes', () => {
     expect(refusalOf('Bash', { command: `curl -o${journalRecord} https://example.invalid/record.json` })).toMatch(/EFFECT GUARD/);
   });
 
-  it('git checkout cannot restore the effect rules file', () => {
-    expect(refusalOf('Bash', { command: `git -C ${omcRoot} checkout -- effect-accept.json` })).toMatch(/EFFECT GUARD/);
+  it('git checkout cannot restore a record of the effect journal', () => {
+    expect(refusalOf('Bash', { command: `git -C ${omcRoot} checkout -- state/effects/000000000001.json` })).toMatch(/EFFECT GUARD/);
+  });
+
+  it('a git checkout of a branch and a grep of a word do not refuse a read of the journal', () => {
+    expect(refusalOf('Bash', { command: 'git checkout main && ls .omc/state' })).toBe('');
+    expect(refusalOf('Bash', { command: 'grep -r writer .omc/state' })).toBe('');
   });
 
   it('curl without an output option does not refuse a read of the journal', () => {
