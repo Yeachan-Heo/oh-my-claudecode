@@ -16,7 +16,7 @@ import process from 'node:process';
 import { setTimeout } from 'node:timers';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { errorSeriesKey, failureSignature, hashSignature } from '../../scripts/lib/jev-failure-signature.mjs';
+import { callKey, errorSeriesKey, failureSignature, hashSignature } from '../../scripts/lib/jev-failure-signature.mjs';
 import { clearFailureSeriesOnSuccess } from '../../scripts/lib/jev-failure-series.mjs';
 
 const NODE = process.execPath;
@@ -396,5 +396,53 @@ describe('clearFailureSeriesOnSuccess (a successful call ends its series)', () =
       if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
       else process.env.OMC_STATE_DIR = savedStateDir;
     }
+  });
+
+  it('ends only the series of the successful call; the other alternating series keeps counting', async () => {
+    const cwd = makeTempDir();
+    const sid = 'alternating-clear';
+    const fail = (command, n) => runHook(failingInput(cwd, sid, { tool_input: { command }, error: 'Exit code 2', transcript_path: writeTranscript(cwd, 'clear-alt.jsonl', n) }), { OMC_JEV_FAILURE_SERIES: '1' });
+    const text = (out) => String(out.hookSpecificOutput?.additionalContext ?? '');
+    const keyA = callKey('Bash', { command: 'make a' });
+    const keyB = callKey('Bash', { command: 'make b' });
+    const savedStateDir = process.env.OMC_STATE_DIR;
+    process.env.OMC_STATE_DIR = '';
+    try {
+      fail('make a', 1);
+      fail('make b', 2);
+      fail('make a', 3);
+      await clearFailureSeriesOnSuccess(cwd, sid, 'Bash', { command: 'make a' });
+      const state = readState(cwd, sid);
+      const list = [state, ...(state.series ?? [])];
+      expect(list.some((e) => e.call_key === keyA)).toBe(false);
+      expect(list.find((e) => e.call_key === keyB)).toMatchObject({ retry_count: 1 });
+      fail('make b', 4);
+      fail('make a', 5);
+      expect(text(fail('make b', 6))).toContain('[OMC FAILURE SERIES]');
+    } finally {
+      if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = savedStateDir;
+    }
+  });
+});
+
+describe('the recent series list (alternating commands, corrupted state)', () => {
+  it('counts each of two alternating commands to its own threshold', () => {
+    const cwd = makeTempDir();
+    const sid = 'alternating';
+    const commands = ['make a', 'make b', 'make a', 'make b', 'make a'];
+    const texts = commands.map((command, i) => String(runHook(failingInput(cwd, sid, { tool_input: { command }, error: 'Exit code 2', transcript_path: writeTranscript(cwd, 'alt.jsonl', i + 1) }), { OMC_JEV_FAILURE_SERIES: '1' }).hookSpecificOutput?.additionalContext ?? ''));
+    expect(texts[3]).not.toContain('OMC FAILURE SERIES');
+    expect(texts[4]).toContain('[OMC FAILURE SERIES]');
+  });
+
+  it('a corrupted series list does not stop the series from counting', () => {
+    const cwd = makeTempDir();
+    const sid = 'corrupt-list';
+    const input = failingInput(cwd, sid);
+    seedSeriesState(cwd, sid, { retry_count: 2, error_key: errorSeriesKey('Bash', input.tool_input, input.error).key, series: [null, 5, { error_key: 3 }, 'x'] });
+    const out = runHook(input, { OMC_JEV_FAILURE_SERIES: '1' });
+    expect(String(out.hookSpecificOutput?.additionalContext ?? '')).toContain('[OMC FAILURE SERIES]');
+    expect(readState(cwd, sid)).toMatchObject({ version: 2, retry_count: 3 });
   });
 });

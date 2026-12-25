@@ -86,6 +86,17 @@ async function writeToolError(sid: string, toolError: Record<string, unknown>): 
   fs.writeFileSync(path.join(dir, "last-tool-error-state.json"), JSON.stringify(toolError));
 }
 
+// Records a failed call with the real PostToolUse failure hook, so the state is the one the hook writes.
+function recordToolErrorByHook(sid: string, input: Record<string, unknown>): void {
+  const r = spawnSync(process.execPath, [path.join(WORKTREE, "scripts", "post-tool-use-failure.mjs")], {
+    input: JSON.stringify({ hook_event_name: "PostToolUseFailure", cwd: PROJECT, session_id: sid, transcript_path: "", ...input }),
+    env: hookEnv(),
+    encoding: "utf8",
+    timeout: 120000,
+  });
+  if (r.status !== 0) throw new Error(`post-tool-use-failure.mjs exited ${r.status}: ${r.stderr}`);
+}
+
 function readState(root: string, sid: string): Record<string, unknown> {
   return JSON.parse(fs.readFileSync(path.join(root, "state", "sessions", sid, "ultragoal-state.json"), "utf8"));
 }
@@ -772,13 +783,7 @@ describe("persistent-mode Stop progress with tool errors", () => {
   it("includes tool error retry guidance in the reason when a tool error is recorded", async () => {
     const sid = "tool-error-guidance";
     const root = await writeState(sid, { max_reinforcements: 50 });
-    const toolErrorTime = new Date().toISOString();
-    await writeToolError(sid, {
-      timestamp: toolErrorTime,
-      tool_name: "test-tool",
-      error: "Connection failed",
-      retry_count: 1,
-    });
+    recordToolErrorByHook(sid, { tool_name: "test-tool", tool_input: { step: 1 }, error: "Connection failed" });
     // Run the hook with OMC_JEV_STOP_PROGRESS and check that it returns a block decision
     // with tool error guidance in the reason
     const r = runHook({ OMC_JEV_STOP_PROGRESS: "1" }, sid, { transcript_path: writeTranscript(sid) });
@@ -789,7 +794,7 @@ describe("persistent-mode Stop progress with tool errors", () => {
     // The reason should include the tool error retry guidance
     expect(String(o.reason ?? "")).toMatch(/\[TOOL ERROR - RETRY REQUIRED\]/);
     expect(String(o.reason ?? "")).toMatch(/test-tool/);
-    expect(String(o.reason ?? "")).toMatch(/Connection failed/);
+    expect(String(o.reason ?? "")).toMatch(/Tool execution failed/);
   });
 
   it("reads a failure series for 30 minutes and a plain tool error for 60 seconds", async () => {
