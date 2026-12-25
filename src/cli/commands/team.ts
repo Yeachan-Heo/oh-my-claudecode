@@ -823,6 +823,15 @@ async function printTeamStartupDryRun(
   console.log(parsed.json ? JSON.stringify(preview) : JSON.stringify(preview, null, 2));
 }
 
+// The leader's ANTHROPIC_API_KEY reaches Claude workers only when it is named in
+// OMC_TEAM_WORKER_ENV_PASSTHROUGH. The value is never printed.
+function workerApiKeyHint(env: NodeJS.ProcessEnv): string | null {
+  if (!env.ANTHROPIC_API_KEY) return null;
+  const passthrough = (env.OMC_TEAM_WORKER_ENV_PASSTHROUGH ?? '').split(',').map(name => name.trim());
+  if (passthrough.includes('ANTHROPIC_API_KEY')) return null;
+  return 'Claude workers use their saved login: ANTHROPIC_API_KEY is set for the leader but is not passed to them. To pass it, add ANTHROPIC_API_KEY to OMC_TEAM_WORKER_ENV_PASSTHROUGH before starting the team; the value is not printed.';
+}
+
 async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<void> {
   const { isRuntimeV2Enabled, startTeamV2, monitorTeamV2 } = await import('../../team/runtime-v2.js');
   if (!isRuntimeV2Enabled()) {
@@ -891,6 +900,8 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
     return;
   }
 
+  const apiKeyHint = workerApiKeyHint(process.env);
+  if (apiKeyHint) console.log(apiKeyHint);
   if (!ok) {
     console.error(`Team start incomplete: ${runtime.teamName}`);
     console.error(`tmux session: ${runtime.sessionName}`);
