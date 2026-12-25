@@ -392,7 +392,7 @@ function urlPasswordParts(source) {
       while (end < source.length && !URL_SPACE.test(source[end]) && !(source[end] === '/' && source[end + 1] === '/')) end++;
       let last = end - 1;
       while (last >= from && source[last] !== '@') last--;
-      if (last > from) {
+      if (last > from && source[from] !== '$') {
         parts.push([from, last, '***']);
         next = last;
       }
@@ -552,22 +552,23 @@ export function derivedFormSource(form) {
 // The credential name of the literal rules (any case), a password name (its quoted value is masked from six characters with a digit or a
 // special character), the separator of a spaced `=` or of a colon, and the characters that count as a digit or a special character there
 // (ASCII punctuation; `_`, `"` and `'` are not one). A literal that looks like a secret: 12 characters or more of letters and digits, with
-// both, and a word end after it.
+// both, and a word end after it. Inside quotes or after a colon a hyphen belongs to the literal too.
 const LITERAL_NAME_WORD = String.raw`(?<![A-Za-z0-9_])[A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|CREDENTIALS?)`;
 const PASSWORD_NAME_WORD = String.raw`(?<![A-Za-z0-9])[A-Za-z0-9_]*(?:PASSWORD|PASSWD|PWD)`;
 const LITERAL_SEPARATOR = String.raw`(?:[ \t]+=[ \t]*|[ \t]*=[ \t]+|[ \t]*:[ \t]*)`;
 const DIGIT_OR_SPECIAL = String.raw`[0-9!#-&(-/:-@\[-^\x60{-~]`;
 const LITERAL_SECRET = String.raw`(?=[A-Za-z0-9]*[0-9])(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{12,}(?=["']?(?:[\s,;)}\]]|$))`;
+const LITERAL_SECRET_HYPHEN = String.raw`(?=(?:[A-Za-z0-9]-*){12})(?=[A-Za-z0-9-]*[0-9])(?=[A-Za-z0-9-]*[A-Za-z])[A-Za-z0-9-]+(?=["']?(?:[\s,;)}\]]|$))`;
 const HIGH_CONFIDENCE_RULES = [
   [urlPasswordParts],
-  [/((?:authorization|proxy-authorization)(?:["'][ \t]*:[ \t]*["']?|[ \t]*:[ \t]*(?:["'][ \t]*(?=(?:bearer|basic|token)[ \t]+))?)(?:(?:bearer|basic|token)[ \t]*)?)[^\s"']+/gi],
-  [/((?:authorization|proxy-authorization)(?:["'][ \t]*:[ \t]*["']?|[ \t]*:[ \t]*(?:["'][ \t]*(?=[A-Za-z][A-Za-z0-9._-]*[ \t]+))?))(?!(?:bearer|basic|token)[ \t])(?:[A-Za-z][A-Za-z0-9._-]*[ \t]+[A-Za-z][A-Za-z0-9_-]*=[^\r\n]*|[A-Za-z][A-Za-z0-9._-]*[ \t]+[^\s"']+)/gi],
-  [/((?:set-)?cookie(?:["'][ \t]*:[ \t]*["']?|[ \t]*:[ \t]*))[^\r\n"']+/gi],
+  [/((?:authorization|proxy-authorization)(?:["'][ \t]*:[ \t]*["']?|[ \t]*:[ \t]*(?:["'][ \t]*(?=(?:bearer|basic|token)[ \t]+))?)(?!`?(?:[A-Za-z][A-Za-z0-9._-]*[ \t]+)?\$)(?:(?:bearer|basic|token)[ \t]*)?)[^\s"']+/gi],
+  [/((?:authorization|proxy-authorization)(?:["'][ \t]*:[ \t]*["']?|[ \t]*:[ \t]*(?:["'][ \t]*(?=[A-Za-z][A-Za-z0-9._-]*[ \t]+))?))(?!(?:bearer|basic|token)[ \t])(?!`?(?:[A-Za-z][A-Za-z0-9._-]*[ \t]+)?\$)(?:[A-Za-z][A-Za-z0-9._-]*[ \t]+[A-Za-z][A-Za-z0-9_-]*=[^\r\n]*|[A-Za-z][A-Za-z0-9._-]*[ \t]+[^\s"']+)/gi],
+  [/((?:set-)?cookie(?:["'][ \t]*:[ \t]*["']?|[ \t]*:[ \t]*))(?!`?\$)[^\r\n"']+/gi],
   [/(\bbearer[ \t]+)[A-Za-z0-9._~+/=-]{8,}/gi],
-  [/((?:^|\s)(?:-u|--user)(?:[ \t]+|=)["']?[^\s:"']+:)[^\s"']+/g],
-  [/((?:^|\s)--(?:password|passwd|pass|token|secret|api-key|apikey|access-token|auth-token|client-secret)(?:[ \t]+|=)["']?)[^\s"']+/gi],
-  [/(\b(?:mysql|mysqldump|mysqladmin|mariadb)\b[^\n|;&]*?)(?:([ \t]-p)[^\s"']+|(?=[\n|;&]|$))/g, (m) => m[1].length + (m[2]?.length ?? Infinity)],
-  [/(\bsshpass[ \t]+-p[ \t]*["']?)[^\s"']+/g],
+  [/((?:^|\s)(?:-u|--user)(?:[ \t]+|=)["']?[^\s:"']+:)(?!`?\$)[^\s"']+/g],
+  [/((?:^|\s)--(?:password|passwd|pass|token|secret|api-key|apikey|access-token|auth-token|client-secret)(?:[ \t]+|=)["']?)(?!`?\$)[^\s"']+/gi],
+  [/(\b(?:mysql|mysqldump|mysqladmin|mariadb)\b[^\n|;&]*?)(?:([ \t]-p)(?!`?\$)[^\s"']+|(?=[\n|;&]|$))/g, (m) => m[1].length + (m[2]?.length ?? Infinity)],
+  [/(\bsshpass[ \t]+-p[ \t]*["']?)(?!`?\$)[^\s"']+/g],
   [/(?<![A-Za-z0-9])(sk-(?:ant-|proj-)?)[A-Za-z0-9_-]{12,}/g],
   [/(?<![A-Za-z0-9])(gh[pousr]_|github_pat_|glpat-|xox[abprs]-)[A-Za-z0-9_-]{10,}/g],
   [/(?<![A-Za-z0-9])((?:sk|rk|pk)_(?:live|test)_|hf_|npm_)[A-Za-z0-9]{16,}/g],
@@ -577,13 +578,15 @@ const HIGH_CONFIDENCE_RULES = [
   [/\beyJ(?:[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|[A-Za-z0-9_-]*)/g, (m) => m[0].includes('.') ? 3 : Infinity],
   // An assignment of a credential name: the name ends in KEY, TOKEN, SECRET, PASSWORD, PASSWD, PASS, PWD, CREDENTIAL or CREDENTIALS. A name
   // that only holds such a word (MAX_TOKENS, TOKEN_LIMIT, KEY_COUNT) is not one. The name starts at a word boundary, so `export NAME=` and an
-  // indented `NAME=` match. An upper-case name with `=` and no space takes the rest of the line, unless the value is a variable (`$...`) or empty.
-  [/(?<![^\s;])([A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|CREDENTIALS?)=)(?!["']?\$)(?!(?:""|'')?(?:[ \t;\r\n]|$))[^\r\n]*/g],
+  // indented `NAME=` match. A name of any case with `=` and no space takes the rest of the line, unless the value is a variable (`$...`) or empty.
+  [/(?<![^\s;])([A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|CREDENTIALS?)=)(?!["']?\$)(?!(?:""|'')?(?:[ \t;\r\n]|$))[^\r\n]*/gi],
   // Any other case of the name, a colon, or `=` with a space around it: only a literal that looks like a secret is masked, inside its quotes
   // when it has them. A password name also masks a quoted value of at least 6 characters with a digit or a special character, spaces and
   // escaped quotes included. A value that starts with `$` stays. `password: string`, `token = getToken()` and `password = input.password`
   // keep their value.
   [new RegExp(String.raw`(${LITERAL_NAME_WORD}${LITERAL_SEPARATOR}["']?)${LITERAL_SECRET}`, 'gi')],
+  [new RegExp(String.raw`(${LITERAL_NAME_WORD}(?:[ \t]*:[ \t]*|[ \t]+=[ \t]*|[ \t]*=[ \t]+)["'])${LITERAL_SECRET_HYPHEN}`, 'gi')],
+  [new RegExp(String.raw`(${LITERAL_NAME_WORD}[ \t]*:[ \t]*)${LITERAL_SECRET_HYPHEN}`, 'gi')],
   [new RegExp(String.raw`(${PASSWORD_NAME_WORD}[ \t]*[=:][ \t]*")(?!\$)(?=(?:\\"|[^"\r\n]){6,}")(?=(?:\\"|[^"\r\n])*?${DIGIT_OR_SPECIAL})(?:\\"|[^"\r\n])+`, 'gi')],
   [new RegExp(String.raw`(${PASSWORD_NAME_WORD}[ \t]*[=:][ \t]*')(?!\$)(?=(?:\\'|[^'\r\n]){6,}')(?=(?:\\'|[^'\r\n])*?${DIGIT_OR_SPECIAL})(?:\\'|[^'\r\n])+`, 'gi')],
 ];
