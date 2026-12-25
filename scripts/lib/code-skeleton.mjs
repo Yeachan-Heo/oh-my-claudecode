@@ -9,7 +9,7 @@
  */
 
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { extname, join } from 'node:path';
 import { assertWriteInside, atomicWriteFileSync } from './atomic-write.mjs';
@@ -147,6 +147,8 @@ export function codeSkeleton(filePath, source, displayName) {
 /**
  * Writes the skeleton of a file under the OMC state root and returns its path, or null when there is nothing to skeletonize.
  * The file name is the first twelve hex digits of the skeleton's SHA-256, so the same skeleton keeps the same path.
+ * A repository can ship links at these predictable paths: a link at the file name is replaced, not written through, and
+ * a `state` or `skeleton` directory that is a link gets no skeleton.
  *
  * @param {string} absolutePath - File to read.
  * @param {string} stateRoot - OMC state root; the file goes to `<stateRoot>/state/skeleton/`.
@@ -163,8 +165,14 @@ export function writeReadSkeleton(absolutePath, stateRoot, displayName) {
   mkdirSync(stateRoot, { recursive: true, mode: 0o700 });
   const dir = join(stateRoot, 'state', 'skeleton');
   const file = join(dir, `${sha12}${extname(absolutePath).toLowerCase()}`);
-  assertWriteInside(stateRoot, file);
+  // Checked before mkdir, which would create `skeleton` through a linked `state` directory.
+  try {
+    assertWriteInside(stateRoot, file);
+  } catch {
+    return null;
+  }
   mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (realpathSync(dir) !== join(realpathSync(stateRoot), 'state', 'skeleton')) return null;
   atomicWriteFileSync(file, text);
   return file;
 }

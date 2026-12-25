@@ -78,7 +78,7 @@ describe('writeReadSkeleton with a link planted at the skeleton name', () => {
     mkdirSync(join(stateRoot, 'state'), { recursive: true });
     symlinkSync(outside, join(stateRoot, 'state', 'skeleton'), 'dir');
 
-    expect(() => writeReadSkeleton(source, stateRoot, 'src/a.ts')).toThrow();
+    expect(writeReadSkeleton(source, stateRoot, 'src/a.ts')).toBeNull();
     expect(readdirSync(outside)).toEqual([]);
   });
 });
