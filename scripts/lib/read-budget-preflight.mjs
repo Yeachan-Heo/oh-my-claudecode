@@ -48,10 +48,10 @@
 // `cat f > g`, and `sed -n '1,200p' f` are all targeted reads and stay allowed.
 
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, statSync, writeFileSync } from 'fs';
-import { createRequire } from 'module';
 import { extname, isAbsolute, join, relative, resolve } from 'path';
 import { globToRegExp } from './glob.mjs';
 import { skeletonLanguage } from './code-skeleton.mjs';
+import { providerLib } from './provider-lib.mjs';
 import {
   HISTORY_BLOCK_BYTES,
   HISTORY_CONTEXT_BYTES,
@@ -60,8 +60,6 @@ import {
   shownInSession,
   timelineText,
 } from './read-gate-history.mjs';
-
-const require = createRequire(import.meta.url);
 
 const STATE_FILENAME = 'read-budget-warnings.json';
 const WARNING_RETENTION_SECONDS = 6 * 3600;
@@ -220,9 +218,9 @@ function parseSingleShellWord(text) {
  */
 export function skeletonMayShow(absolutePath, cwd, configDir, env = process.env) {
   try {
-    const { pathWithin } = require('../provider/lib/pathform.cjs');
-    const settings = require('../provider/lib/settings.cjs');
-    const { readRuleCovers } = require('../provider/lib/instructions.cjs');
+    const { pathWithin } = providerLib('pathform.cjs');
+    const settings = providerLib('settings.cjs');
+    const { readRuleCovers } = providerLib('instructions.cjs');
     const real = realpathSync(absolutePath);
     if (!pathWithin(real, realpathSync(cwd))) return false;
     if (settings.orgPolicyPresent(configDir, env)) return false;

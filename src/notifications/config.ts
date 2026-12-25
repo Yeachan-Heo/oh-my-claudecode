@@ -1153,7 +1153,7 @@ function readReplySettings(replyRaw: any) {
  * Returns null when:
  * - Reply listening is disabled
  * - No reply-capable platform is configured: a bot platform (discord-bot, telegram, slack-bot, feishu) or an
- *   active chat adapter that takes input (startInbound)
+ *   active chat adapter that takes input (startInbound); the relay adapter counts only with its URL set
  * - Notifications are globally disabled
  *
  * Reads from .omc-config.json notifications.reply section.
@@ -1175,7 +1175,10 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
   // Feishu also counts as reply-capable; getReplyPlatforms lists the three bot platforms only.
   // A chat adapter that takes input is a reply platform too: the daemon runs its inbound loop.
   const hasInboundAdapter = platformAdapters().some(
-    (adapter) => adapter.startInbound !== undefined && isAdapterActivated(adapter.id),
+    (adapter) =>
+      adapter.startInbound !== undefined &&
+      isAdapterActivated(adapter.id) &&
+      (adapter.id !== "relay" || relayInboundConfigured(notifConfig)),
   );
   const hasChatBot = platforms.length > 0 || isFeishuReplyEnabled();
   if (!hasChatBot && !hasInboundAdapter) {

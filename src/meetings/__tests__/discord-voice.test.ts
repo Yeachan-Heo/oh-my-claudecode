@@ -1073,6 +1073,8 @@ describe('Discord voice channel REST client', () => {
       );
     } finally {
       vi.doMock('@discordjs/voice', async () => voiceLib());
+      // Flush the queued mock restore now, so the next dynamic import does not race several parallel imports on it.
+      await import('@discordjs/voice');
     }
   });
 });

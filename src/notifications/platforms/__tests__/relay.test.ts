@@ -285,7 +285,10 @@ describe("relay inbound message ids", () => {
       config: { url: BASE },
       secret: SECRET,
       onMessage: (message) => {
-        if (deduper.firstSeen(`${message.platform}:${message.messageId}`)) accepted.push(message.text);
+        const key = `${message.platform}:${message.messageId}`;
+        if (deduper.has(key)) return;
+        deduper.remember(key);
+        accepted.push(message.text);
       },
       signal: controller.signal,
       log: () => {},
