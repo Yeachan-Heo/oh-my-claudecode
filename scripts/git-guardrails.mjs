@@ -2940,16 +2940,13 @@ async function commandVerdict(command, payload, guard, preserve) {
   }
   // A push and a hook-bypass commit are never snapshotted: neither discards work. Every other destructive command of the line keeps its own copy.
   const deadline = Date.now() + LINE_BUDGET_MS;
-  const snapshots =
-    preserve === 'off'
-      ? []
-      : targets
-          .filter((target) => target.label !== LABELS.push && !HOOK_LABELS.has(target.label))
-          .map((target) => snapshotTarget(target, directory, target.label === LABELS.clean, deadline));
-  const incomplete = snapshots.filter((snapshot) => !snapshot.snapshotComplete).flatMap((snapshot) => snapshot.incompleteReasons);
-  if (preserve === 'require' && incomplete.length > 0) {
+  const snapshotted = targets.filter((target) => target.label !== LABELS.push && !HOOK_LABELS.has(target.label));
+  const snapshots = preserve === 'off' ? [] : snapshotted.map((target) => snapshotTarget(target, directory, target.label === LABELS.clean, deadline));
+  // The refusal names the target whose copy is incomplete, not the first target of the line (a push is never copied).
+  const failed = snapshots.findIndex((snapshot) => !snapshot.snapshotComplete);
+  if (preserve === 'require' && failed !== -1) {
     return {
-      deny: `Git guardrail: blocked "${label}" because its snapshot of the dirty worktree is incomplete (${incomplete.join(', ')}). Free the space or the time, or run it without OMC_PRESERVE_DIRTY=require.\n`,
+      deny: `Git guardrail: blocked "${snapshotted[failed].label}" because its snapshot of the dirty worktree is incomplete (${snapshots[failed].incompleteReasons.join(', ')}). Free the space or the time, or run it without OMC_PRESERVE_DIRTY=require.\n`,
     };
   }
   const notes = snapshots.filter((snapshot) => snapshot.path || !snapshot.snapshotComplete).map((snapshot) => preservedNote(snapshot));
