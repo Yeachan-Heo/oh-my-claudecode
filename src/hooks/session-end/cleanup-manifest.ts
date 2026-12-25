@@ -221,8 +221,8 @@ export function prepareCoreManifest(directory: string, sessionId: string, payloa
   try {
     const result = withLock(jobPath, () => {
       const existing = readPath(jobPath);
-      if (existing) {
-        if (existing.phase === 'complete') return existing;
+      // A completed manifest belongs to the end that finished it. A session resumed with the same id ends again with a new job.
+      if (existing && existing.phase !== 'complete') {
         // Coexistence: a manifest created by an older OMC build (e.g. a plugin
         // install predating this version) carries a stale action list. Seed any
         // actions this build knows that the manifest lacks — otherwise new
