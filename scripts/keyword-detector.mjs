@@ -579,6 +579,15 @@ const ENGLISH_HELP_REQUEST_PATTERN =
   /\b(?:what(?:'s|\s+is)|what\s+are|how\s+(?:to|do\s+i)\s+use|explain|describe|tell\s+me\s+about)\b/iu;
 // Drive prefixes and timestamps contain colons that don't introduce payloads.
 const OMC_RU_PAYLOAD_COLON = /：|(?!(?<=\d):\d)(?!(?<=\b[a-z]):[\\/]):/iu;
+// A help header governs the example below only when its own last sentence asks for an explanation or rewrite of it
+// ("Please explain:", "Fix the parser and describe this instruction:"). Task headers ("Do this:") do not.
+function isGoverningHeader(line) {
+  const sentence = line.trim().split(/(?<=[.!?？])\s+/u).at(-1);
+  if (/^\s*(?:пожалуйста[, ]+)?объясни(?:те)?(?!\p{L})/iu.test(sentence) ||
+      /^\s*(?:пожалуйста[, ]+)?переведи(?:те)?(?=\s*[:：]|\s+(?:на|с|это|эту|этот|следующую|текст|фразу|пример|инструкцию|команду|сообщение)(?!\p{L}))/iu.test(sentence)) return true;
+  return /^\s*(?:(?:please|can\s+you|could\s+you|would\s+you)[ ,]+)?(?:explain|describe|summari[sz]e|paraphrase|proofread)\b|^\s*(?:(?:please|can\s+you|could\s+you|would\s+you)[ ,]+)?(?:translate|rewrite)(?:\s*[:：]|\s*$|\s+(?:(?:the|this|these|following|an?)\s+)*(?:examples?|instructions?|prompts?|commands?|references?|text|sentences?|messages?|documentation|phrases?|quotes?)\b)/i.test(sentence) ||
+    /\b(?:explain|describe|summari[sz]e|paraphrase|proofread|rewrite|translate)\s+(?:(?:the|this|these|following|an?|each)\s+)*(?:examples?|instructions?|prompts?|commands?|references?|text|sentences?|messages?|documentation|phrases?|quotes?)\b/i.test(sentence);
+}
 function hasGoverningReferenceRequest(text) {
   if (/^\s*(?:пожалуйста[, ]+)?объясни(?:те)?(?!\p{L})/iu.test(text)) return true;
   // A translation header can introduce quoted instructions or a localization task.
@@ -615,6 +624,8 @@ const INFORMATIONAL_CONTEXT_WINDOW = 80;
 const QUOTED_SPAN_PATTERN =
   /(?<![\d\\])"(?:[^"\\\n]|\\[^\n]){1,400}"|(?<!\\)(?=')(?:(?<![\p{L}\p{N}])|(?<=(?<![\p{L}\p{N}_])(?:[NnEeUu]|[Rr][BbFfTt]?|[BbFfTt][Rr]?)))'(?:[^'\\\n]|\\[^\n]|(?<=[\p{L}\p{N}])'(?=\p{L})){1,400}'(?![\p{L}\p{N}])|“[^”\n]{1,400}”|‘(?:[^’\n]|(?<=[\p{L}\p{N}])’(?=\p{L})){1,400}’|«[^«»\n]+»/gu;
 const REFERENCE_META_PATTERNS = [
+  // Reported speech and a retelling request quote an instruction; they do not ask to run the mode.
+  /(?<![\p{L}\p{N}_])(?:говорит|сказал[аи]?|написал[аи]?|пишет|советуют|перескажи)(?:те)?(?![\p{L}\p{N}_])/iu,
   /(?<![\p{L}\p{N}_])в\s+(?:документации|инструкции|руководстве|статье|справке)\s+(?:написано|сказано|указано|говорится|рекомендуется)(?!\p{L})/iu,
   /\b(?:vs\.?|versus|compared\s+to|comparison|compare|article|blog\s+post|documentation|docs?|reference)\b/i,
   /(?:비교|차이|설명|정리|문서|자료|가이드|이\s*(?:글|비교|문서)는|블로그)/u,
@@ -776,6 +787,17 @@ function hasRussianQuotedCommand(text, start, end, keyword) {
   return hasRussianActivation(prefix + keyword + text.slice(end, end + INFORMATIONAL_CONTEXT_WINDOW), keyword, prefix.length);
 }
 
+// A straight quote that spans lines is a whole-line quotation: it opens a line, follows a colon or ends a line,
+// and closes at a line end (optionally after punctuation). Any other straight quote is an ordinary mark.
+function isLineWrappedQuote(text, start, end) {
+  const linePrefix = text.slice(text.lastIndexOf('\n', start - 1) + 1, start);
+  const openEnd = text.indexOf('\n', start + 1);
+  const afterOpen = text.slice(start + 1, openEnd === -1 ? text.length : openEnd);
+  const closeEnd = text.indexOf('\n', end);
+  const afterClose = text.slice(end, closeEnd === -1 ? text.length : closeEnd);
+  const opens = /^[ \t]*$/.test(linePrefix) || /:[ \t]*$/.test(linePrefix) || /^[ \t]*$/.test(afterOpen);
+  return opens && /^[.!?…,;:)\]]*[ \t]*$/.test(afterClose);
+}
 // Line-local masking cannot see balanced quotes spanning several lines.
 // Keep the full prompt resident while Autopilot checks successive windows.
 let wrappedQuotes, previousWrappedQuotes;
@@ -804,6 +826,13 @@ function insideWrappedQuote(text, position) {
         if (next === text.length || /^[\p{L}\p{N}]/u.test(text.slice(next + 1, next + 3))) continue;
         quotes.lastIndex = next + 1;
         match[0] = text.slice(match.index, quotes.lastIndex);
+      }
+      // A straight quote spanning lines must be a whole-line quotation; otherwise the scan resumes inside it.
+      if ((match[0][0] === '"' || match[0][0] === "'") && match[0].includes('\n') &&
+          !isLineWrappedQuote(text, match.index, match.index + match[0].length)) {
+        quotes.lastIndex = match.index + 1;
+        next = -1;
+        continue;
       }
       // The line matcher covers only 400 body characters plus delimiters.
       if (match[0].length <= 402 && !match[0].includes('\n')) continue;
@@ -1553,6 +1582,8 @@ const AUTOPILOT_FOREIGN_VERB_BEFORE = /(?<![\p{L}\d])(?:usa|usar|utiliza|utiliza
 // The activation phrase directly before the alias: an activation verb, or please / let's / I want, optionally
 // followed by a verb, then an optional the/a/my/our/your. Allow commas after please ("please, use").
 const AUTOPILOT_ACTIVATION_BEFORE = /(?<![\p{L}\d])(?:(?:please|let['']?s|i\s+(?:want|need|would\s+like)(?:\s+to)?)[\s,]+(?:(?:use|run|start|enable|activate|invoke|trigger|launch|engage|initiate|begin|kick\s+off|fire\s+up|spin\s+up|turn\s+on|switch\s+to|go(?:\s+with|\s+for)?|set)\s+)?|(?:use|run|start|enable|activate|invoke|trigger|launch|engage|initiate|begin|kick\s+off|fire\s+up|spin\s+up|turn\s+on|switch\s+to|go(?:\s+with|\s+for)?|set)\s+)(?:(?:the|a|my|our|your)\s+)?$/iu;
+// A polite Russian request ("можешь запустить autopilot ...?") is an affirmative request, not a question.
+const OMC_RU_POLITE_ACTIVATION_BEFORE = /(?<![\p{L}\p{N}_])(?:можешь|можете|сможешь|сможете|мог(?:ла|ли)?[ \t]+бы|прошу)[ \t]+(?:запустить|запускать|включить|включать|врубить|активировать|подключить|использовать)[ \t]+(?:пожалуйста[ \t]+)?(?:режим[ \t]+)?$/iu;
 // "do not stop using autopilot" asks to keep it running, so the negation does not cancel it.
 const AUTOPILOT_KEEP_USING_BEFORE = /(?<![\p{L}\d])(?:don['’]?t|do\s+not|never)\s+(?:ever\s+)?(?:stop|quit)\s+using\s+$/iu;
 // The separable form "turn autopilot on" / "switch autopilot on": "turn" or "switch" before the alias and "on" right after it.
@@ -1610,7 +1641,8 @@ function hasExplicitAutopilotInvocationContext(text, position, keywordLength, ke
   const afterEnd = sentenceEnd === null ? '' : text.slice(sentenceEnd.index + sentenceEnd[0].length, lineEnd);
   const nestedQuestion = sentenceEnd !== null
     && ((sentenceEnd[0].length > 1 && !/^[ \t]*$/.test(afterEnd)) || /^[ \t]+\p{Ll}/u.test(afterEnd));
-  if (sentenceEnd && sentenceEnd.index < lineEnd && sentenceEnd[0][0] === '?' && !nestedQuestion && !AUTOPILOT_REQUEST_START.test(clauseHead) && !AUTOPILOT_ACTIVATION_BEFORE.test(tail)) {
+  if (sentenceEnd && sentenceEnd.index < lineEnd && sentenceEnd[0][0] === '?' && !nestedQuestion && !AUTOPILOT_REQUEST_START.test(clauseHead) && !AUTOPILOT_ACTIVATION_BEFORE.test(tail) &&
+      !OMC_RU_POLITE_ACTIVATION_BEFORE.test(tail)) {
     // A separate question can follow a command, but «Вопрос: …; или …?» is one question.
     const { masked, start } = getKeywordLine(text, position);
     const offset = position - start;
@@ -1719,7 +1751,7 @@ function hasActionableAutopilotKeyword(text, pattern) {
     const afterAlias = searchText.slice(match.index + match[0].length, match.index + match[0].length + 60);
     // A help header governs the example even when it opens with a command.
     if (/^[ \t]*$/.test(linePrefix) && /[:：]\s*$/u.test(previousLine) &&
-        hasGoverningReferenceRequest(previousLine)) continue;
+        isGoverningHeader(previousLine)) continue;
     const ownLine = /^[ \t]*$/.test(linePrefix)
       && !AUTOPILOT_REFERENCE_HEADING.test(previousLine.replace(AUTOPILOT_MARKDOWN_MARKS, '').replace(AUTOPILOT_LIST_PREFIX, '').trimEnd())
       && (AUTOPILOT_COMMAND_AFTER.test(afterAlias) || AUTOPILOT_COLON_VERB.test(afterAlias)

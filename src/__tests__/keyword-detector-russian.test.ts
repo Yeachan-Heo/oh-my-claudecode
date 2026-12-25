@@ -407,6 +407,30 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
     expect(detectedModes('The parser currently emits \\". Use autopilot to fix the escaping. The expected token is also \\".', script)).toEqual(['AUTOPILOT']);
   });
 
+  it('does not let straight quotes that open or close mid-line gate later commands', () => {
+    expect(detectedModes('The key " is broken.\ncancelomc\nAlso the " key.', script)).toEqual(['CANCEL']);
+    expect(detectedModes('The key " is broken.\nstopomc\nAlso the " key.', script)).toEqual(['CANCEL']);
+    expect(detectedModes("Port the '90s theme.\nautopilot fix the CSS\nKeep the users' settings.", script)).toEqual(['AUTOPILOT']);
+  });
+
+  it('suppresses a help header only when its last sentence asks for the explanation', () => {
+    expect(detectedModes('Build the API and describe each endpoint in the README. Do this:\nautopilot implement the endpoints', script)).toEqual(['AUTOPILOT']);
+    expect(detectedModes("Here's what is failing:\nautopilot fix the build", script)).toEqual(['AUTOPILOT']);
+    expect(detectedModes('Summarize the changes when done. Task list:\nautopilot implement the export', script)).toEqual(['AUTOPILOT']);
+  });
+
+  it('does not activate a mode from Russian reported speech or a retelling request', () => {
+    expect(detectedModes('Он говорит: запусти ralph', script)).toEqual([]);
+    expect(detectedModes('Коллега сказал, что нужно запустить ralph', script)).toEqual([]);
+    expect(detectedModes('Перескажи это:\nзапусти ralph', script)).toEqual([]);
+  });
+
+  it('activates a mode from a polite Russian request phrased with a question mark', () => {
+    expect(detectedModes('можешь запустить autopilot и собрать приложение?', script)).toEqual(['AUTOPILOT']);
+    expect(detectedModes('Можешь включить autopilot?', script)).toEqual(['AUTOPILOT']);
+    expect(detectedModes('можешь запустить ralph и починить тесты?', script)).toEqual(['RALPH']);
+  });
+
   it('finds a final cancellation after repeated informational mentions', () => {
     expect(detectedModes('Что такое stopomc?\n'.repeat(6000) + '$stopomc', script)).toEqual(['CANCEL']);
   }, 8000);
