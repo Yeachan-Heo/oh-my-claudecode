@@ -13,6 +13,7 @@ import {
   linkSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   readlinkSync,
   realpathSync,
@@ -505,6 +506,32 @@ function reconcileRuntimeCredentials(
   atomicWriteJsonSync(baseInspection.writePath ?? baseCredentialsPath, mergedBaseCredentials);
 }
 
+// Managed files are rebuilt on every prepare, and symlinks point back into the base dir.
+const OMC_MANAGED_RUNTIME_ENTRIES = new Set(['.claude.json', '.credentials.json', 'CLAUDE.md', '.omc-launch-profile.json']);
+
+function lstatOrNull(path: string): ReturnType<typeof lstatSync> | null {
+  try {
+    return lstatSync(path);
+  } catch {
+    return null;
+  }
+}
+
+// Copies session data that the next runtime dir does not provide (history, file-history, transcripts)
+// from the runtime dir the swap is about to delete. It copies instead of moving, so the old dir stays
+// intact until the swap succeeds.
+function carryOverRuntimeEntries(fromDir: string, toDir: string): void {
+  if (!existsSync(fromDir)) return;
+  for (const entry of readdirSync(fromDir)) {
+    if (OMC_MANAGED_RUNTIME_ENTRIES.has(entry)) continue;
+    const source = join(fromDir, entry);
+    if (lstatSync(source).isSymbolicLink()) continue;
+    const target = join(toDir, entry);
+    if (lstatOrNull(target)) continue;
+    cpSync(source, target, { recursive: true });
+  }
+}
+
 function swapRuntimeConfigDir(runtimeConfigDir: string, nextConfigDir: string): void {
   const previousConfigDir = `${runtimeConfigDir}.prev`;
   let movedPrevious = false;
@@ -609,6 +636,9 @@ export function prepareOmcLaunchConfigDir(baseConfigDir = getClaudeConfigDir()):
         join(nextConfigDir, '.credentials.json'),
         hasLinkableCredentials(baseCredentialInspection),
       );
+
+      carryOverRuntimeEntries(runtimeConfigDir, nextConfigDir);
+      carryOverRuntimeEntries(`${runtimeConfigDir}.prev`, nextConfigDir);
 
       const runtimeSettingsPath = join(nextConfigDir, 'settings.json');
       if (existsSync(runtimeSettingsPath)) {
