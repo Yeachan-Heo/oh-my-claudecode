@@ -1,0 +1,64 @@
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { delimiter, join } from 'path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { prepareOmcLaunchConfigDir } from '../launch.js';
+
+const ENV_KEYS = ['HOME', 'USERPROFILE', 'CLAUDE_CONFIG_DIR', 'CLAUDE_MCP_CONFIG_PATH', 'CLAUDECODE', 'PATH'] as const;
+
+describe('omc launch keeps the session state written into the runtime config dir', () => {
+  let tempRoot = '';
+  const saved: Record<string, string | undefined> = {};
+
+  beforeEach(() => {
+    for (const key of ENV_KEYS) saved[key] = process.env[key];
+    tempRoot = mkdtempSync(join(tmpdir(), 'launch-session-state-'));
+    const home = join(tempRoot, 'home');
+    const bin = join(tempRoot, 'bin');
+    mkdirSync(home, { recursive: true });
+    mkdirSync(bin, { recursive: true });
+    // Atrapy: any real claude, codex, tmux or docker on the machine must not be reached.
+    for (const name of ['claude', 'codex', 'tmux', 'docker']) {
+      writeFileSync(join(bin, name), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    }
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+    delete process.env.CLAUDE_CONFIG_DIR;
+    delete process.env.CLAUDE_MCP_CONFIG_PATH;
+    delete process.env.CLAUDECODE;
+    process.env.PATH = `${bin}${delimiter}${saved.PATH ?? ''}`;
+  });
+
+  afterEach(() => {
+    for (const key of ENV_KEYS) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+    rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  // A profile dir other than ~/.claude, so its .claude.json and credentials sit inside it.
+  function makeProfileDir(claudeJson: Record<string, unknown>): string {
+    const profileDir = join(tempRoot, 'profil');
+    mkdirSync(profileDir, { recursive: true });
+    writeFileSync(join(profileDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
+    writeFileSync(join(profileDir, '.claude.json'), JSON.stringify(claudeJson));
+    return profileDir;
+  }
+
+  function readJson(path: string): Record<string, any> {
+    return JSON.parse(readFileSync(path, 'utf-8')) as Record<string, any>;
+  }
+
+  it('an MCP server added in the session survives a relaunch when the base config has MCP servers', () => {
+    const profileDir = makeProfileDir({ mcpServers: { base: { command: 'base-mcp' } } });
+    const runtimeDir = prepareOmcLaunchConfigDir(profileDir);
+    const runtimeJson = readJson(join(runtimeDir, '.claude.json'));
+    runtimeJson.mcpServers.session = { command: 'session-mcp' };
+    writeFileSync(join(runtimeDir, '.claude.json'), JSON.stringify(runtimeJson));
+
+    const rebuiltDir = prepareOmcLaunchConfigDir(profileDir);
+
+    expect(readJson(join(rebuiltDir, '.claude.json')).mcpServers).toHaveProperty('session');
+  });
+});

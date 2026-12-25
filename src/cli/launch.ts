@@ -412,7 +412,9 @@ function refreshRuntimeClaudeJson(
 
   const sourceMcpServers = mcpServersSourceJson?.mcpServers;
   if (isJsonObject(sourceMcpServers)) {
-    runtimeClaudeJson.mcpServers = sourceMcpServers;
+    // Servers the session added survive; a base server wins over a runtime server with the same name.
+    const runtimeMcpServers = isJsonObject(runtimeClaudeJson.mcpServers) ? runtimeClaudeJson.mcpServers : {};
+    runtimeClaudeJson.mcpServers = { ...runtimeMcpServers, ...sourceMcpServers };
     changed = true;
   }
 
