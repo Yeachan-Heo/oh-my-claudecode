@@ -39,7 +39,7 @@ import { loadContextText } from './lib/context-text-loader.mjs';
 import { isAuthenticationError, isContextLimitStop, isUserAbort, stopReasonValues } from './lib/stop-reasons.mjs';
 import { denialLogDir, keyHash, writeDenialRow } from "./lib/jev-denial-counter.mjs";
 import { stalledWaiters, stalledWaitersNotice } from "./lib/stalled-waiters.mjs";
-import { DISCIPLINE_UNWRITTEN_MESSAGE, evaluateEndGates, settleEndGate, settledBlockOutput } from "./lib/end-gates.mjs";
+import { DISCIPLINE_UNWRITTEN_MESSAGE, endGateShown, evaluateEndGates, settleEndGate, settledBlockOutput } from "./lib/end-gates.mjs";
 import { yieldToDispatcher } from "./lib/stop-primary.mjs";
 import { advisorEnabled, takeAdvisorStopBlock } from "./lib/advisor.mjs";
 
@@ -2664,11 +2664,16 @@ async function main() {
         };
         const ultragoalRelease = (systemMessage) => {
           if (finalizeBlocks && finalizeBlock()) return;
-          return emitStop({ continue: true, suppressOutput: true, systemMessage: [systemMessage, finalizeText].filter(Boolean).join("\n") || undefined });
+          const out = emitStop({ continue: true, suppressOutput: true, systemMessage: [systemMessage, finalizeText].filter(Boolean).join("\n") || undefined });
+          endGateShown(finalizeGate);
+          return out;
         };
         // A soft release (acknowledged blocked exit, human_blocked, background wait) is never a block: the finalize text goes to its system message.
-        const ultragoalSoftRelease = (systemMessage, options) =>
-          emitStop({ continue: true, suppressOutput: true, systemMessage: [systemMessage, finalizeText].filter(Boolean).join("\n") || undefined }, options);
+        const ultragoalSoftRelease = (systemMessage, options) => {
+          const out = emitStop({ continue: true, suppressOutput: true, systemMessage: [systemMessage, finalizeText].filter(Boolean).join("\n") || undefined }, options);
+          endGateShown(finalizeGate);
+          return out;
+        };
         if (stopProgressEnabled()) {
           // Progress release (opt-in): the acknowledged blocked exit and a block
           // series with the progress condition replace the silent reinforcement
@@ -3133,6 +3138,7 @@ async function main() {
       output.systemMessage,
     ].filter(Boolean).join("\n");
     emit(systemMessage ? { ...output, systemMessage } : output);
+    endGateShown(endGate);
   } catch (error) {
     // On any error, allow stop rather than blocking forever
     if (stopInput) recordChannelStopRow();
