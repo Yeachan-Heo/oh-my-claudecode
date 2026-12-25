@@ -3,9 +3,10 @@ import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync,
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { copyHookLibDir } from '../../src/__tests__/helpers/hook-lib.js';
 import { provisionStandaloneStateLockBridge } from '../../src/installer/index.js';
+import { mutateSessionEndJob, prepareCoreManifest, readSessionEndJob, sealCoreManifest, sealWikiManifest } from '../../src/hooks/session-end/cleanup-manifest.js';
 
 const SESSION_START = fileURLToPath(new URL('../../scripts/session-start.mjs', import.meta.url));
 const REPO_ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)));
@@ -62,7 +63,33 @@ function readStart(sessionDir: string): { session_id: string; started_at: string
   return JSON.parse(readFileSync(join(sessionDir, 'last-start.json'), 'utf8'));
 }
 
+/** Completes one end of a session in the project, as the session-end path does: prepared, sealed, then completed. */
+function completeEnd(dir: string, sessionId: string): { jobId: string; createdAt: string } {
+  const first = prepareCoreManifest(dir, sessionId, {})!;
+  expect(sealCoreManifest(dir, sessionId)).not.toBeNull();
+  expect(sealWikiManifest(dir, sessionId)).not.toBeNull();
+  const job = readSessionEndJob(dir, sessionId)!;
+  expect(mutateSessionEndJob(dir, sessionId, job.revision, (draft) => {
+    draft.phase = 'complete';
+    draft.owner = null;
+  })).not.toBeNull();
+  return { jobId: first.jobId, createdAt: first.createdAt };
+}
+
 describe('last-start.json survives the removal of session-started.json', () => {
+  // prepareCoreManifest runs in this process and must resolve the project root as the child hooks do: no OMC_STATE_DIR, multirepo off.
+  const savedEnv = { OMC_STATE_DIR: process.env.OMC_STATE_DIR, OMC_DISABLE_MULTIREPO: process.env.OMC_DISABLE_MULTIREPO };
+  beforeEach(() => {
+    delete process.env.OMC_STATE_DIR;
+    process.env.OMC_DISABLE_MULTIREPO = '1';
+  });
+  afterEach(() => {
+    for (const [name, value] of Object.entries(savedEnv)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+
   it('a resumed session keeps its last start when another session starts in the same project', async () => {
     const { dir, home } = project();
     const sessionDir = join(dir, '.omc', 'state', 'sessions', 'sess-a');
@@ -93,5 +120,23 @@ describe('last-start.json survives the removal of session-started.json', () => {
     runHook(TEMPLATE_END, dir, home, { hook_event_name: 'SessionEnd', reason: 'other', session_id: 'sess-t' });
     expect(existsSync(join(sessionDir, 'session-started.json'))).toBe(false);
     expect(readStart(sessionDir)).toEqual(started);
+  });
+
+  it('the repeated end of a resumed session gets a new job after another session starts', async () => {
+    const { dir, home } = project();
+    const sessionDir = join(dir, '.omc', 'state', 'sessions', 'sess-a');
+    runHook(SESSION_START, dir, home, { hook_event_name: 'SessionStart', source: 'startup', session_id: 'sess-a' });
+    const first = completeEnd(dir, 'sess-a');
+    // The end of A removes its marker; the resume and the start of B come after the completed end.
+    rmSync(join(sessionDir, 'session-started.json'), { force: true });
+
+    await new Promise((wake) => setTimeout(wake, 5));
+    runHook(SESSION_START, dir, home, { hook_event_name: 'SessionStart', source: 'resume', session_id: 'sess-a' });
+    expect(Date.parse(readStart(sessionDir).started_at)).toBeGreaterThan(Date.parse(first.createdAt));
+    runHook(SESSION_START, dir, home, { hook_event_name: 'SessionStart', source: 'startup', session_id: 'sess-b' });
+
+    const second = prepareCoreManifest(dir, 'sess-a', {})!;
+    expect(second.jobId).not.toBe(first.jobId);
+    expect(second.phase).not.toBe('complete');
   });
 });
