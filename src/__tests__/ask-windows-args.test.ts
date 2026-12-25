@@ -35,6 +35,12 @@ describe('omc ask provider invocation on Windows', () => {
     expect(() => commandInvocation(SHIM, args, { platform: 'win32', comspec: CMD })).toThrow(/cannot pass/);
   });
 
+  it('doubles the backslashes that end an argument, so the closing quote is not read as escaped', () => {
+    const invocation = commandInvocation(SHIM, ['--prompt-file', 'C:\\work\\'], { platform: 'win32', comspec: CMD });
+    const line = '"C:\\tools\\cursor-agent.cmd" "--prompt-file" "C:\\work\\\\"';
+    expect(invocation).toEqual({ file: CMD, args: ['/d', '/s', '/c', `"${line}"`], windowsVerbatimArguments: true });
+  });
+
   it('an .exe provider starts as it is, with the prompt unchanged', () => {
     const args = buildProviderArgs('cursor', 'hello & echo x');
     expect(commandInvocation('C:\\tools\\cursor-agent.exe', args, { platform: 'win32' })).toEqual({

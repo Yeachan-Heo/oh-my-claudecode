@@ -88,9 +88,10 @@ export function binScriptOf(shim) {
 }
 
 // One argument for cmd.exe. Inside double quotes cmd.exe reads & | < > ( ) ^ and spaces as text, so the argument is only quoted.
+// The program that receives the line reads a backslash right before the closing quote as an escaped quote, so that run is doubled.
 function quoteForCmd(arg) {
   if (UNSAFE_FOR_CMD.test(arg)) throw new Error(`cannot pass ${JSON.stringify(arg)} through cmd.exe`);
-  return `"${arg}"`;
+  return `"${arg.replace(/\\+$/, (run) => run + run)}"`;
 }
 
 /**
