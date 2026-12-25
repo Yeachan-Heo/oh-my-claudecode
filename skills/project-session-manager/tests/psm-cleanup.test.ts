@@ -1,0 +1,128 @@
+/**
+ * Test for the PSM cleanup command (skills/project-session-manager/psm.sh cleanup).
+ * Runs the real script in a temporary HOME with a temporary source repository and stubbed gh and tmux.
+ * Nothing touches the network, the real ~/.psm, or a real tmux or gh.
+ */
+import { execFileSync, spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+const PSM = join(__dirname, '../psm.sh');
+
+interface Fixture {
+  root: string;
+  home: string;
+  local: string;
+  env: Record<string, string>;
+  worktrees: string[];
+}
+
+let fixture: Fixture;
+
+function git(cwd: string, args: string[]): void {
+  execFileSync('git', args, { cwd, env: fixture.env, stdio: 'pipe' });
+}
+
+function setup(): Fixture {
+  const root = mkdtempSync(join(tmpdir(), 's5974-psm-cleanup-'));
+  const home = join(root, 'home');
+  const bin = join(root, 'bin');
+  const local = join(root, 'local');
+  mkdirSync(home, { recursive: true });
+  mkdirSync(bin, { recursive: true });
+
+  // Stubs: gh reports every PR as merged, tmux has no session. Both are first in PATH.
+  writeFileSync(join(bin, 'gh'), '#!/bin/sh\necho \'{"merged":true}\'\n');
+  writeFileSync(join(bin, 'tmux'), '#!/bin/sh\nexit 1\n');
+  chmodSync(join(bin, 'gh'), 0o755);
+  chmodSync(join(bin, 'tmux'), 0o755);
+
+  const inherited = Object.fromEntries(
+    Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined && !entry[0].startsWith('OMC_PSM')),
+  );
+  const env = {
+    ...inherited,
+    PATH: `${bin}:${process.env.PATH ?? ''}`,
+    HOME: home,
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_AUTHOR_NAME: 'psm',
+    GIT_AUTHOR_EMAIL: 'psm@example.invalid',
+    GIT_COMMITTER_NAME: 'psm',
+    GIT_COMMITTER_EMAIL: 'psm@example.invalid',
+  };
+  const next: Fixture = { root, home, local, env, worktrees: [] };
+  fixture = next;
+
+  mkdirSync(local, { recursive: true });
+  git(local, ['init', '-q', '-b', 'main']);
+  writeFileSync(join(local, 'README.md'), 'base\n');
+  git(local, ['add', 'README.md']);
+  git(local, ['commit', '-q', '-m', 'init']);
+
+  const wtRoot = join(home, '.psm', 'worktrees', 'omc');
+  mkdirSync(wtRoot, { recursive: true });
+  for (const n of [1, 2]) {
+    const wt = join(wtRoot, `pr-${n}`);
+    git(local, ['worktree', 'add', '-q', wt, '-b', `feat-${n}`]);
+    next.worktrees.push(wt);
+  }
+
+  writeFileSync(join(home, '.psm', 'projects.json'), JSON.stringify({
+    aliases: { omc: { repo: 'acme/widget', local, default_base: 'main' } },
+    defaults: { worktree_root: join(home, '.psm', 'worktrees'), cleanup_after_days: 14, auto_cleanup_merged: true },
+  }));
+
+  const sessions: Record<string, unknown> = {};
+  for (const n of [1, 2]) {
+    const id = `omc:pr-${n}`;
+    sessions[id] = {
+      id,
+      type: 'review',
+      project: 'omc',
+      ref: `pr-${n}`,
+      branch: `feat-${n}`,
+      base: 'main',
+      tmux: `psm_omc_pr-${n}`,
+      worktree: next.worktrees[n - 1],
+      source_repo: local,
+      provider: 'github',
+      metadata: { pr_number: String(n) },
+    };
+  }
+  writeFileSync(join(home, '.psm', 'sessions.json'), JSON.stringify({
+    version: 1,
+    sessions,
+    stats: { total_created: 2, total_cleaned: 0 },
+  }));
+  return next;
+}
+
+describe('psm cleanup of merged review sessions', () => {
+  beforeEach(() => {
+    fixture = setup();
+  });
+
+  afterEach(() => {
+    rmSync(fixture.root, { recursive: true, force: true });
+  });
+
+  it('[D096-N1] cleanup removes every merged review session, not only the first one', () => {
+    const result = spawnSync('bash', [PSM, 'cleanup'], {
+      cwd: fixture.root,
+      env: fixture.env,
+      encoding: 'utf-8',
+      timeout: 120_000,
+    });
+    const output = `${result.stdout}\n${result.stderr}`;
+    const sessions = JSON.parse(readFileSync(join(fixture.home, '.psm', 'sessions.json'), 'utf-8')).sessions as Record<string, unknown>;
+
+    expect(result.status, output).toBe(0);
+    expect(Object.keys(sessions), output).toEqual([]);
+    for (const wt of fixture.worktrees) {
+      expect(existsSync(wt), `${wt} still exists\n${output}`).toBe(false);
+    }
+  }, 150_000);
+});

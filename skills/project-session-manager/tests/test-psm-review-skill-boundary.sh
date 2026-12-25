@@ -308,13 +308,11 @@ done
 
 echo ""
 echo ""
-echo "=== review worktree hooks: none run with the switch set; the PR's hooks run as before otherwise ==="
+echo "=== review worktree hooks: none run in any mode ==="
 
 for mode in unset "" off required auto requierd; do
     label="$mode"
     [[ -n "$mode" ]] || label=empty
-    want=yes
-    if [[ "$mode" != unset && -n "$mode" && "$mode" != off ]]; then want=no; fi
 
     case_dir="$(new_case "hook-${label}")"
     make_pr_repo "$case_dir" hook
@@ -337,26 +335,20 @@ for mode in unset "" off required auto requierd; do
     hook_commit="${case_dir}/hook-ran-pre-commit"
     assert_equals "hook, switch ${label}: the worktree is created" "0" "$rc"
     assert_equals "hook, switch ${label}: the checkout is there" "yes" "$(exists "${wt}/pr.txt")"
-    if [[ "$want" == no ]]; then
-        assert_equals "hook, switch ${label}: no hook runs when the worktree is created" "no" "$(exists "$hook_index")"
-    fi
+    assert_equals "hook, switch ${label}: no hook runs when the worktree is created" "no" "$(exists "$hook_index")"
     rm -f "$hook_index" "$hook_commit"
 
     touch "${wt}/pr.txt"
     git -C "$wt" status >/dev/null 2>&1
-    assert_equals "hook, switch ${label}: post-index-change runs on git status: ${want}" "$want" "$(exists "$hook_index")"
+    assert_equals "hook, switch ${label}: post-index-change runs on git status: no" "no" "$(exists "$hook_index")"
 
     commit_rc=0
     git -C "$wt" commit -q --allow-empty -m "review probe" >/dev/null 2>&1 || commit_rc=$?
     assert_equals "hook, switch ${label}: the commit succeeds" "0" "$commit_rc"
-    assert_equals "hook, switch ${label}: pre-commit runs on git commit: ${want}" "$want" "$(exists "$hook_commit")"
+    assert_equals "hook, switch ${label}: pre-commit runs on git commit: no" "no" "$(exists "$hook_commit")"
     assert_equals "hook, switch ${label}: the clone keeps its core.hooksPath" ".husky" "$(git -C "${case_dir}/local" config core.hooksPath)"
-    if [[ "$want" == no ]]; then
-        assert_equals "hook, switch ${label}: the clone turns on extensions.worktreeConfig" "yes" "$(git -C "${case_dir}/local" config --get extensions.worktreeConfig >/dev/null 2>&1 && echo yes || echo no)"
-        assert_equals "hook, switch ${label}: the worktree has core.hooksPath=/dev/null" "/dev/null" "$(git -C "$wt" config --worktree --get core.hooksPath)"
-    else
-        assert_equals "hook, switch ${label}: extensions.worktreeConfig stays unset" "no" "$(git -C "${case_dir}/local" config --get extensions.worktreeConfig >/dev/null 2>&1 && echo yes || echo no)"
-    fi
+    assert_equals "hook, switch ${label}: the clone turns on extensions.worktreeConfig" "yes" "$(git -C "${case_dir}/local" config --get extensions.worktreeConfig >/dev/null 2>&1 && echo yes || echo no)"
+    assert_equals "hook, switch ${label}: the worktree has core.hooksPath=/dev/null" "/dev/null" "$(git -C "$wt" config --worktree --get core.hooksPath)"
 done
 
 echo ""

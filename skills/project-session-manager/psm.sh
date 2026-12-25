@@ -746,7 +746,8 @@ cmd_kill() {
     log_info "Killed tmux session: $tmux_name"
 
     # Remove worktree
-    psm_remove_worktree "$source_repo" "$worktree_path"
+    # Refused for a worktree with uncommitted changes (or one already gone): the session then stays in the registry.
+    psm_remove_worktree "$source_repo" "$worktree_path" || return 1
     log_info "Removed worktree: $worktree_path"
 
     # Remove from registry
@@ -779,8 +780,11 @@ cmd_cleanup() {
         if [[ -n "$repo" && -n "$pr_number" ]]; then
             if provider_github_available && provider_call "github" pr_merged "$pr_number" "$repo"; then
                 log_info "PR #${pr_number} is merged - cleaning up $id"
-                cmd_kill "$id"
-                ((cleaned++))
+                if cmd_kill "$id"; then
+                    cleaned=$((cleaned+1))
+                else
+                    log_info "Kept $id: worktree not removed (uncommitted changes or missing)"
+                fi
             fi
         fi
     done < <(psm_get_review_sessions)
@@ -798,8 +802,11 @@ cmd_cleanup() {
             if provider_jira_available && [[ -n "$provider_ref" ]]; then
                 if provider_call "jira" issue_closed "$provider_ref"; then
                     log_info "Jira issue ${provider_ref} is done - cleaning up $id"
-                    cmd_kill "$id"
-                    ((cleaned++))
+                    if cmd_kill "$id"; then
+                        cleaned=$((cleaned+1))
+                    else
+                        log_info "Kept $id: worktree not removed (uncommitted changes or missing)"
+                    fi
                 fi
             fi
         else
@@ -808,8 +815,11 @@ cmd_cleanup() {
             if provider_github_available && [[ -n "$repo" && -n "$issue_number" ]]; then
                 if provider_call "github" issue_closed "$issue_number" "$repo"; then
                     log_info "Issue #${issue_number} is closed - cleaning up $id"
-                    cmd_kill "$id"
-                    ((cleaned++))
+                    if cmd_kill "$id"; then
+                        cleaned=$((cleaned+1))
+                    else
+                        log_info "Kept $id: worktree not removed (uncommitted changes or missing)"
+                    fi
                 fi
             fi
         fi

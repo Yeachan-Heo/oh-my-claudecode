@@ -76,7 +76,7 @@ psm_disable_worktree_hooks() {
 # Create a worktree for PR review
 # Usage: psm_create_pr_worktree <local_repo> <alias> <pr_number> <pr_branch> [assessed_sha] [skip_deps 0|1]
 # skip_deps 1 leaves the source node_modules out of the worktree (PR code must not reach host dependencies).
-# With OMC_PSM_REVIEW_SANDBOX set (not empty, not off) the worktree gets no hook from the PR tree, see psm_disable_worktree_hooks.
+# The review worktree never gets a hook from the PR tree, see psm_disable_worktree_hooks.
 psm_create_pr_worktree() {
     local local_repo="$1"
     local alias="$2"
@@ -100,14 +100,10 @@ psm_create_pr_worktree() {
 
     cd "$local_repo" || return 1
 
-    local review_sandbox=0
-    if [[ -n "${OMC_PSM_REVIEW_SANDBOX:-}" && "${OMC_PSM_REVIEW_SANDBOX}" != off ]]; then
-        review_sandbox=1
-        # Refused before anything is fetched or made: the clone's shared config would change under the extension.
-        if ! psm_review_clone_supports_worktree_config "$local_repo"; then
-            echo "error|review refused: the clone sets core.bare=true or core.worktree, which extensions.worktreeConfig would change"
-            return 1
-        fi
+    # Refused before anything is fetched or made: the clone's shared config would change under the extension.
+    if ! psm_review_clone_supports_worktree_config "$local_repo"; then
+        echo "error|review refused: the clone sets core.bare=true or core.worktree, which extensions.worktreeConfig would change"
+        return 1
     fi
 
     # Fetch the PR branch
@@ -126,17 +122,13 @@ psm_create_pr_worktree() {
         fi
     fi
 
-    # Create worktree. With the switch set, the add runs with core.hooksPath=/dev/null, and the worktree then gets its own
-    # core.hooksPath=/dev/null before any other command runs in it. The array is never empty (psm.sh runs with set -u).
-    local -a review_git=(git)
-    if [[ "$review_sandbox" == 1 ]]; then
-        review_git=(git -c core.hooksPath=/dev/null)
-    fi
-    "${review_git[@]}" worktree add "$worktree_path" "psm-pr-${pr_number}-review" >/dev/null 2>&1 || {
+    # Create worktree. The add runs with core.hooksPath=/dev/null, and the worktree then gets its own
+    # core.hooksPath=/dev/null before any other command runs in it.
+    git -c core.hooksPath=/dev/null worktree add "$worktree_path" "psm-pr-${pr_number}-review" >/dev/null 2>&1 || {
         echo "error|Failed to create worktree"
         return 1
     }
-    if [[ "$review_sandbox" == 1 ]] && ! psm_disable_worktree_hooks "$local_repo" "$worktree_path"; then
+    if ! psm_disable_worktree_hooks "$local_repo" "$worktree_path"; then
         psm_discard_new_worktree "$local_repo" "$worktree_path" >/dev/null 2>&1 || true
         git -C "$local_repo" branch -D "psm-pr-${pr_number}-review" >/dev/null 2>&1 || true
         echo "error|review refused: could not turn off the PR-tree hooks in the review worktree"
