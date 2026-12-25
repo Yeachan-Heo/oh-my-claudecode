@@ -342,6 +342,7 @@ function shellCommands(source) {
         if (end !== -1) {
           nestedSources.push(source.slice(i + 2, end));
           wordStarted = true;
+          word += '$';
           i = end;
         } else {
           unclosed = true;
@@ -352,6 +353,7 @@ function shellCommands(source) {
         if (end !== -1) {
           nestedSources.push(source.slice(i + 1, end));
           wordStarted = true;
+          word += '$';
           i = end;
         } else {
           unclosed = true;
@@ -379,6 +381,7 @@ function shellCommands(source) {
       if (end !== -1) {
         nestedSources.push(source.slice(i + 2, end));
         wordStarted = true;
+        word += '$';
         i = end;
       } else {
         unclosed = true;
@@ -390,6 +393,7 @@ function shellCommands(source) {
       if (end !== -1) {
         nestedSources.push(source.slice(i + 1, end));
         wordStarted = true;
+        word += '$';
         i = end;
       } else {
         unclosed = true;
