@@ -578,8 +578,8 @@ const HIGH_CONFIDENCE_RULES = [
   [/\beyJ(?:[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|[A-Za-z0-9_-]*)/g, (m) => m[0].includes('.') ? 3 : Infinity],
   // An assignment of a credential name: the name ends in KEY, TOKEN, SECRET, PASSWORD, PASSWD, PASS, PWD, CREDENTIAL or CREDENTIALS. A name
   // that only holds such a word (MAX_TOKENS, TOKEN_LIMIT, KEY_COUNT) is not one. The name starts at a word boundary, so `export NAME=` and an
-  // indented `NAME=` match. A name of any case with `=` and no space takes the rest of the line, unless the value is a variable (`$...`) or empty.
-  [/(?<![^\s;])([A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|CREDENTIALS?)=)(?!["']?\$)(?!(?:""|'')?(?:[ \t;\r\n]|$))[^\r\n]*/gi],
+  // indented `NAME=` match. A name of any case with `=` and no space takes the rest of the line (a quoted password the quote rule below takes is left to it), unless the value is a variable (`$...`) or empty.
+  [/(?<![^\s;])([A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|CREDENTIALS?)=)(?!["']?\$)(?!(?:""|'')?(?:[ \t;\r\n]|$))(?!(?<=(?:PASSWORD|PASSWD|PWD)=)(?:"(?=(?:\\"|[^"\r\n]){6,}")(?=(?:\\"|[^"\r\n])*?[0-9!#-&(-/:-@\[-^\x60{-~])|'(?=(?:\\'|[^'\r\n]){6,}')(?=(?:\\'|[^'\r\n])*?[0-9!#-&(-/:-@\[-^\x60{-~])))[^\r\n]*/gi],
   // Any other case of the name, a colon, or `=` with a space around it: only a literal that looks like a secret is masked, inside its quotes
   // when it has them. A password name also masks a quoted value of at least 6 characters with a digit or a special character, spaces and
   // escaped quotes included. A value that starts with `$` stays. `password: string`, `token = getToken()` and `password = input.password`
