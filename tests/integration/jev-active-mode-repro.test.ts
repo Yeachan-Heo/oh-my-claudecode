@@ -485,75 +485,14 @@ describe("jev active-mode subprocess repro", () => {
     expect(requests.length).toBeGreaterThanOrEqual(1);
   }, 15000);
 
-  it("keyword-detector.mjs: active none suppresses the baseline emitted code-review skill", async () => {
-    choice = "none";
-    const input = keywordInput();
-    const baseline = await runScript("keyword-detector.mjs", input, env, cwd);
-    expect(baseline.exitCode, baseline.stderr).toBe(0);
-    expect(
-      JSON.parse(baseline.stdout).hookSpecificOutput.additionalContext,
-    ).toContain("code-review");
-    expect(requests).toHaveLength(0);
-    const active = await runScript(
-      "keyword-detector.mjs",
-      input,
-      { ...env, OMC_JEV: "skill-trigger:active" },
-      cwd,
-    );
-    expect(active.exitCode, active.stderr).toBe(0);
-    expect(requests).toHaveLength(1);
-    assertWireContract(requests[0], "skill-trigger");
-    expect(requests[0].body.state).toEqual({
-      prompt: input.prompt.toLowerCase(),
-      source: "user-prompt-submit",
-    });
-    expect(requests[0].body.questions["skill-trigger"].criteria).toHaveProperty(
-      "none",
-    );
-    // No resolved keyword means the real script emits its pass-through output.
-    expect(JSON.parse(active.stdout)).toEqual({
-      continue: true,
-      suppressOutput: true,
-    });
-    expect(active.stdout).not.toBe(baseline.stdout);
-  }, 15000);
-
-  it("keyword-detector.mjs: active code-review choice replaces the baseline tdd and code-review selection", async () => {
-    choice = "code-review";
-    const input = {
-      ...keywordInput(),
-      prompt: "Use tdd and perform a code review of this change.",
-    };
-    const baseline = await runScript("keyword-detector.mjs", input, env, cwd);
-    expect(baseline.exitCode, baseline.stderr).toBe(0);
-    const baselineContext = JSON.parse(baseline.stdout).hookSpecificOutput
-      .additionalContext;
-    expect(baselineContext).toContain("tdd");
-    expect(baselineContext).toContain("code-review");
-    const active = await runScript(
-      "keyword-detector.mjs",
-      input,
-      { ...env, OMC_JEV: "skill-trigger:active" },
-      cwd,
-    );
-    expect(active.exitCode, active.stderr).toBe(0);
-    expect(requests).toHaveLength(1);
-    assertWireContract(requests[0], "skill-trigger");
-    const activeContext = JSON.parse(active.stdout).hookSpecificOutput
-      .additionalContext;
-    expect(activeContext).toContain("code-review");
-    expect(activeContext).not.toContain("tdd");
-    expect(active.stdout).not.toBe(baseline.stdout);
-  }, 15000);
-
-  it("keyword-detector.mjs: shadow none preserves byte-identical output to Jev unset", async () => {
-    choice = "none";
+  it("keyword-detector.mjs: shadow preserves byte-identical output to Jev unset", async () => {
+    choice = "small";
     const input = keywordInput();
     const baseline = await runScript("keyword-detector.mjs", input, env, cwd);
     const shadow = await runScript(
       "keyword-detector.mjs",
       input,
-      { ...env, OMC_JEV: "skill-trigger" },
+      { ...env, OMC_JEV: "task-size" },
       cwd,
     );
     expect(baseline.exitCode, baseline.stderr).toBe(0);
@@ -562,9 +501,9 @@ describe("jev active-mode subprocess repro", () => {
       JSON.parse(baseline.stdout).hookSpecificOutput.additionalContext,
     ).toContain("code-review");
     expect(shadow.stdout).toBe(baseline.stdout);
-    await waitForShadowLog("skill-trigger");
+    await waitForShadowLog("task-size");
     expect(requests).toHaveLength(1);
-    assertWireContract(requests[0], "skill-trigger");
+    assertWireContract(requests[0], "task-size");
   }, 15000);
 
   it("keyword-detector.mjs: endpoint failure preserves the baseline emitted skill", async () => {
@@ -574,13 +513,13 @@ describe("jev active-mode subprocess repro", () => {
     const active = await runScript(
       "keyword-detector.mjs",
       input,
-      { ...env, OMC_JEV: "skill-trigger:active" },
+      { ...env, OMC_JEV: "task-size:active" },
       cwd,
     );
     expect(baseline.exitCode, baseline.stderr).toBe(0);
     expect(active.exitCode, active.stderr).toBe(0);
     expect(requests).toHaveLength(1);
-    assertWireContract(requests[0], "skill-trigger");
+    assertWireContract(requests[0], "task-size");
     expect(
       JSON.parse(active.stdout).hookSpecificOutput.additionalContext,
     ).toContain("code-review");
@@ -636,23 +575,25 @@ describe("jev active-mode subprocess repro", () => {
     expect(requests).toHaveLength(0);
   }, 15000);
 
-  it("keyword-detector.mjs: plan mode with OMC_JEV_PLAN_MODE=shadow keeps the baseline skill when active Jev says none", async () => {
-    choice = "none";
-    const input = { ...keywordInput(), permission_mode: "plan" };
-    const baseline = await runScript("keyword-detector.mjs", input, env, cwd);
+  it("keyword-detector.mjs: plan mode with OMC_JEV_PLAN_MODE=shadow keeps the heavy keywords when active Jev says small", async () => {
+    choice = "small";
+    const input = {
+      prompt: "Please use ralph and autopilot to fix this in src/app.ts.",
+      cwd,
+      session_id: "test-sess-keyword",
+      permission_mode: "plan",
+    };
     const planShadow = await runScript(
       "keyword-detector.mjs",
       input,
-      { ...env, OMC_JEV: "skill-trigger:active", OMC_JEV_PLAN_MODE: "shadow" },
+      { ...env, OMC_JEV: "task-size:active", OMC_JEV_PLAN_MODE: "shadow" },
       cwd,
     );
-    expect(baseline.exitCode, baseline.stderr).toBe(0);
     expect(planShadow.exitCode, planShadow.stderr).toBe(0);
-    expect(
-      JSON.parse(baseline.stdout).hookSpecificOutput.additionalContext,
-    ).toContain("code-review");
-    expect(planShadow.stdout).toBe(baseline.stdout);
-    await waitForShadowLog("skill-trigger");
+    const context = JSON.parse(planShadow.stdout).hookSpecificOutput.additionalContext;
+    expect(context).toContain("ralph");
+    expect(context).toContain("autopilot");
+    await waitForShadowLog("task-size");
     expect(requests).toHaveLength(1);
   }, 15000);
 
