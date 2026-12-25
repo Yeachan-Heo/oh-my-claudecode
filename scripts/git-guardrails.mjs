@@ -296,6 +296,10 @@ function commandSubstitutionEnd(source, openingParen) {
   return -1;
 }
 
+// The words of a command of shellCommands that hold a substitution, by the command's array: the set holds the indices of those words. The words
+// themselves stay as the splitter reads them (a substitution adds nothing); only the reading of a branch name uses the marks.
+const substitutedWords = new WeakMap();
+
 function shellCommands(source) {
   // Split shell command lists while keeping quoted arguments inside their word.
   const commands = [];
@@ -303,6 +307,8 @@ function shellCommands(source) {
   let words = [];
   let word = '';
   let wordStarted = false;
+  let wordHasSubstitution = false;
+  let marks = new Set();
   let quote = null;
   // Set when a $( or a backtick cannot be closed here. An apostrophe in a here-document body does that: bash reads the body as
   // data, this scan does not, so the text after the point is read as text, and no more substitutions are taken from it. The
@@ -311,14 +317,20 @@ function shellCommands(source) {
 
   const flushWord = () => {
     if (!wordStarted) return;
+    if (wordHasSubstitution) marks.add(words.length);
     words.push(word);
     word = '';
     wordStarted = false;
+    wordHasSubstitution = false;
   };
   const flushCommand = () => {
     flushWord();
-    if (words.length > 0) commands.push(words);
+    if (words.length > 0) {
+      commands.push(words);
+      if (marks.size > 0) substitutedWords.set(words, marks);
+    }
     words = [];
+    marks = new Set();
   };
 
   for (let i = 0; i < source.length; i += 1) {
@@ -340,7 +352,7 @@ function shellCommands(source) {
         if (end !== -1) {
           nestedSources.push(source.slice(i + 2, end));
           wordStarted = true;
-          word += '$';
+          wordHasSubstitution = true;
           i = end;
         } else {
           unclosed = true;
@@ -351,7 +363,7 @@ function shellCommands(source) {
         if (end !== -1) {
           nestedSources.push(source.slice(i + 1, end));
           wordStarted = true;
-          word += '$';
+          wordHasSubstitution = true;
           i = end;
         } else {
           unclosed = true;
@@ -379,7 +391,7 @@ function shellCommands(source) {
       if (end !== -1) {
         nestedSources.push(source.slice(i + 2, end));
         wordStarted = true;
-        word += '$';
+        wordHasSubstitution = true;
         i = end;
       } else {
         unclosed = true;
@@ -391,7 +403,7 @@ function shellCommands(source) {
       if (end !== -1) {
         nestedSources.push(source.slice(i + 1, end));
         wordStarted = true;
-        word += '$';
+        wordHasSubstitution = true;
         i = end;
       } else {
         unclosed = true;
@@ -1718,6 +1730,11 @@ function destructiveTarget(label, tokens, location) {
   // A push and a branch deletion read the repository, not the work tree, so --work-tree leaves their target certain (see gitInvocation).
   if (invocation.workTree === true && WORK_TREE_LABELS.has(label)) uncertain = true;
   if (setsGitLocation(tokens, command)) uncertain = true;
+  // A branch name that holds a substitution (git branch -f "ma$(x)") is not the literal word the splitter keeps: the branch it names is uncertain.
+  if (label === LABELS.branchOverwrite) {
+    const name = overwrittenBranchIndex(invocation.args);
+    if (name !== -1 && substitutedWords.get(tokens)?.has(invocation.index + 1 + name)) uncertain = true;
+  }
   for (const value of invocation.chdirs) {
     const next = literalDirectory(value, dir);
     if (next === null) uncertain = true;
@@ -2870,11 +2887,17 @@ function isBranchMoveOption(arg) {
   return /^-[^-]+$/.test(arg) && /[mMcC]/.test(arg.split('u')[0]);
 }
 
-function overwrittenBranch(args) {
-  const words = (args ?? []).filter((arg) => arg !== '--' && !arg.startsWith('-'));
-  if (words.length === 0) return null;
+// The index in args of the branch that git branch -f, -M or -C overwrites (the new name of a move), -1 when args name no branch.
+function overwrittenBranchIndex(args) {
+  const names = (args ?? []).flatMap((arg, index) => (arg !== '--' && !arg.startsWith('-') ? [index] : []));
+  if (names.length === 0) return -1;
   const moves = (args ?? []).some(isBranchMoveOption);
-  return moves && words.length >= 2 ? words[1] : words[0];
+  return moves && names.length >= 2 ? names[1] : names[0];
+}
+
+function overwrittenBranch(args) {
+  const at = overwrittenBranchIndex(args);
+  return at === -1 ? null : args[at];
 }
 
 // Whether git branch -f, -M or -C can overwrite a branch of the target: false only when git says the branch it names does not exist.

@@ -288,6 +288,9 @@ describe('git-guardrails hook', () => {
     ["git restore '?*'", 'git restore . (working-tree discard)'],
     ['git checkout . $(git rev-parse HEAD)', 'git checkout . (working-tree discard)'],
     ['git restore . $(git diff --name-only)', 'git restore . (working-tree discard)'],
+    // A substitution glued to an option or a path keeps the word the splitter reads: the option or the whole-tree path is still there.
+    ['git reset --hard$(true)', 'git reset --hard'],
+    ['git restore "$(pwd)/."', 'git restore . (working-tree discard)'],
     // Hook bypass: commit and push with --no-verify (or -n on commit, also in a cluster). A push with the flag is blocked by its own label.
     ['git commit --no-verify -m "msg"', 'git commit --no-verify'],
     ['git commit -m "msg" --no-verify', 'git commit --no-verify'],
@@ -2591,6 +2594,8 @@ describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', ()
 
     expect((await runHook('git branch -f fresh', { OMC_GIT_GUARDRAILS: '1' }, repo)).code).toBe(0);
     expect((await runHook('git branch -f feature', { OMC_GIT_GUARDRAILS: '1' }, repo)).code).toBe(2);
+    // The name is "feature" once the substitution is read: a partial substitution in the name is refused like the name it may be.
+    expect((await runHook('git branch -f "$(echo feat)ure"', { OMC_GIT_GUARDRAILS: '1' }, repo)).code).toBe(2);
     expect(snapshots(repo)).toHaveLength(0);
 
     expect((await runHook('git branch -f feature', { OMC_GIT_GUARDRAILS: '0', ...preserve }, repo)).code).toBe(0);
