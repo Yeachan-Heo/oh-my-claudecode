@@ -8,6 +8,7 @@ This guide covers migrations from v4.x onward. Find your current version below.
 
 ## Table of Contents
 
+- [Removed CLI Commands](#removed-cli-commands)
 - [v5.9.0: Deprecated APIs](#v590-deprecated-apis)
 - [v5.9.0: Team Bridge Exports Removed from `oh-my-claude-sisyphus/team`](#v590-team-bridge-exports-removed-from-oh-my-claude-sisyphusteam)
 - [v5.9.0: Host Load Gate Threshold Values](#v590-host-load-gate-threshold-values)
@@ -23,6 +24,18 @@ This guide covers migrations from v4.x onward. Find your current version below.
 - [v5.9.0: Native Team Worktree Mode (Opt-In)](#v590-native-team-worktree-mode-opt-in)
 - [v5.9.0: Git-less State Root Recovery](#v590-git-less-state-root-recovery)
 - [v5.9.0: Team State Root Is the Repository Root](#v590-team-state-root-is-the-repository-root)
+
+---
+
+## Removed CLI Commands
+
+These commands are removed. Typing one prints a single line with its replacement and exits with code 1. Nothing on disk is deleted by the removal.
+
+| Removed | Replacement |
+| --- | --- |
+| `omc teleport` (with `list` and `remove`) | `claude --worktree "#123"` or `claude --worktree <name>`. For `node_modules` in the new worktree, set `worktree.symlinkDirectories`. |
+| `omc gui` (`gui install`) | add the server with `claude mcp add` (command `qwen-cua-driver mcp`, env `CUA_DRIVER_PERMISSION_MODE=standard`); remove it with `claude mcp remove` |
+| `omc sparkshell` (needed `OMC_SPARKSHELL=1`) | run the command with plain Bash; Claude Code saves long output to a file and shows a preview |
 
 ---
 
