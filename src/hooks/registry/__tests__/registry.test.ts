@@ -214,7 +214,7 @@ describe('hook registry — selection and ordering', () => {
     );
     expect(
       sessionStartInit.some((e) => e.entrypoint === 'setup-init.mjs'),
-    ).toBe(true);
+    ).toBe(false);
     expect(
       sessionStartInit.some((e) => e.entrypoint === 'setup-maintenance.mjs'),
     ).toBe(false);

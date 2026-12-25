@@ -164,10 +164,9 @@ Fires when a new session begins.
 | `session-start.mjs` | `*` | Session initialization, state restoration, project memory rescan and summary, wiki index, run advisories | 5s |
 | `beads-prime.mjs` | `*` | Beads task-memory context: `bd prime` output for `taskTool: beads`, static instructions for `beads-rust`, the `.beads/` hint with `OMC_BEADS_DETECT=1`; optional `bd` install in web sessions with `OMC_BEADS_WEB_INSTALL=1` | 10s |
 | `session-archive.mjs` | `*` | Copies transcripts that the host is about to clean up into the OMC archive (opt-in `OMC_SESSION_ARCHIVE=1`, async). With the switch off, `DISABLE_OMC=1` or `OMC_SKIP_HOOKS=session-archive` it exits before loading anything | 30s |
-| `setup-init.mjs` | `init` | Initial setup wizard | 30s |
 | `setup-maintenance.mjs` | `maintenance` | Maintenance tasks | 60s |
 
-The `init` and `maintenance` matchers only run in special cases. For normal session starts, `session-start.mjs` and `beads-prime.mjs` (matcher `*`) execute, and `session-archive.mjs` too, as a process that does nothing unless its switch is on.
+The `maintenance` matcher only runs in special cases. For normal session starts, `session-start.mjs` and `beads-prime.mjs` (matcher `*`) execute, and `session-archive.mjs` too, as a process that does nothing unless its switch is on.
 
 ### PreToolUse
 

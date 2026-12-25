@@ -97,20 +97,6 @@
         ]
       },
       {
-        "matcher": "init",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node",
-            "timeout": 30,
-            "args": [
-              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
-              "${CLAUDE_PLUGIN_ROOT}/scripts/setup-init.mjs"
-            ]
-          }
-        ]
-      },
-      {
         "matcher": "maintenance",
         "hooks": [
           {

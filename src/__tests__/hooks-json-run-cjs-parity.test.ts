@@ -61,7 +61,6 @@ const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'u
 // `maintenance`, which belong to the Setup event (#5290). The event and matcher are pinned
 // so moving them to Setup fails this list and forces a real scenario.
 const KNOWN_EXCEPTIONS: Record<string, { event: string; matcher: string; reason: string }> = {
-  'setup-init.mjs': { event: 'SessionStart', matcher: 'init', reason: 'SessionStart matcher "init" belongs to Setup (#5290)' },
   'setup-maintenance.mjs': { event: 'SessionStart', matcher: 'maintenance', reason: 'SessionStart matcher "maintenance" belongs to Setup (#5290)' },
 };
 
