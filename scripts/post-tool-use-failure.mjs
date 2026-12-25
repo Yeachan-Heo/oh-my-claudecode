@@ -642,7 +642,8 @@ async function main() {
         end_sent: seriesFlags.end ? 1 : 0,
       };
       const own = { version: 2, tool_name: toolName, error: GENERIC_ERROR_CLASS, timestamp: new Date(currentTime).toISOString(), retry_count: retryCount, ...fields };
-      writeFailureSeriesState(stateDir, toolName, retryCount, statePath, { ...fields, series: recentSeries(existingState, own) });
+      const others = recentSeries(existingState, own);
+      writeFailureSeriesState(stateDir, toolName, retryCount, statePath, others.length > 0 ? { ...fields, series: others } : fields); // no empty `series` list
     });
     if (!stateWriteCompleted) {
       console.error('[omc-tool-failure] state write skipped because the exclusive lock was unavailable');
