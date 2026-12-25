@@ -829,9 +829,7 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
 
     // When there are no feedback commands, current is empty; diff still evaluates properly.
     const diff = diffAgainstBaseline(gateBaseline, current);
-    // A timeout already present in the baseline is environment noise, like a
-    // baseline failure; a new one means the gate could not run at all.
-    const newlyTimedOut = timedOutCommands.filter((command) => !gateBaseline?.commands[command]?.timedOut);
+    // A timed-out command means the gate could not run it, even when the baseline recorded the same timeout.
     const closeoutBlocked = closeout.required && !closeout.satisfied;
     const closeoutNote = closeoutBlocked
       ? 'the PRD is complete but no closeout record matches its criteria revision; run `omc ralph closeout --deslop completed|skipped` before Step 7.6'
@@ -840,7 +838,7 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
     if (options.json) {
       const noCommandsNote = commands.length === 0 ? 'no feedback commands: declare feedbackCommands in the PRD or add package.json build/lint/test scripts' : null;
       console.log(JSON.stringify({ sessionId: sessionId || null, baselinePresent: Boolean(gateBaseline), commands, newFailures: diff.newSignatures, resolvedFailures: diff.resolvedSignatures, unrunnableCommands, timedOutCommands, reusedCommands, closeout, closeoutError: closeoutNote, ...(noCommandsNote ? { note: noCommandsNote } : {}) }));
-      return diff.newSignatures.length > 0 || newlyTimedOut.length > 0 || closeoutBlocked ? 1 : 0;
+      return diff.newSignatures.length > 0 || timedOutCommands.length > 0 || closeoutBlocked ? 1 : 0;
     }
     for (const command of reusedCommands) console.log(`ralph verify: reused the remembered result of "${command}" from ${cachePath} (same HEAD and tree)`);
     // Report no commands case only when not outputting JSON (JSON case is above).
@@ -856,10 +854,10 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
       }
     }
 
-    if (newlyTimedOut.length > 0) {
+    if (timedOutCommands.length > 0) {
       const budgetSeconds = Math.round((options.timeoutMs ?? DEFAULT_FEEDBACK_TIMEOUT_MS) / 1000);
-      console.log(`ralph verify: ${newlyTimedOut.length} feedback command(s) timed out after ${budgetSeconds}s; the gate could not complete`);
-      for (const command of newlyTimedOut) console.log(`  timed out: ${command}`);
+      console.log(`ralph verify: ${timedOutCommands.length} feedback command(s) timed out after ${budgetSeconds}s; the gate could not complete`);
+      for (const command of timedOutCommands) console.log(`  timed out: ${command}`);
       console.log('  raise the budget with --timeout <seconds> or OMC_RALPH_VERIFY_TIMEOUT_SECONDS');
       const otherNew = diff.newSignatures.filter((signature) => !signature.endsWith(': <command timed out>'));
       if (otherNew.length > 0 && gateBaseline) {
