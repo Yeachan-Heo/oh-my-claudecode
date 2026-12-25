@@ -76,13 +76,13 @@ function childPids(p, table) {
 }
 
 // Alive in the sense of "can still run": /proc/<pid>/stat state is not Z (zombie exists but no longer runs).
-const isAlive = (pid) => { if (!LINUX) return processTable().has(pid); try { const st = readFileSync(`/proc/${pid}/stat`, 'utf8'); return st.slice(st.lastIndexOf(')') + 2, st.lastIndexOf(')') + 3) !== 'Z'; } catch { return false; } };
+const isAlive = (pid, table) => { if (!LINUX) return table.has(pid); try { const st = readFileSync(`/proc/${pid}/stat`, 'utf8'); return st.slice(st.lastIndexOf(')') + 2, st.lastIndexOf(')') + 3) !== 'Z'; } catch { return false; } };
 
 // Field of /proc/<pid>/stat by man proc numbering (state=3, ppid=4, starttime=22); unreadable or missing: null.
 // The start time identifies a process when a SIGKILL is sent, so a recycled pid receives nothing.
 const statField = (pid, nr) => { try { const st = readFileSync(`/proc/${pid}/stat`, 'utf8'); return st.slice(st.lastIndexOf(')') + 2).split(' ')[nr - 3]; } catch { return null; } };
 const parentPid = (pid) => (LINUX ? Number(statField(pid, 4)) : Number(processTable().get(pid)?.ppid ?? 0)); // unreadable: 0, which ends the ancestor chain
-const startTimeOf = (pid) => (LINUX ? statField(pid, 22) : processTable().get(pid)?.start ?? null);
+const startTimeOf = (pid, table) => (LINUX ? statField(pid, 22) : table.get(pid)?.start ?? null);
 
 // Protected PIDs: the guard and all its ancestors (ppid chain up to and including PID 1; limit 4096 steps against loops).
 // A match on an ancestor (wrapper, the session that started the guard) must not signal it, and the descendant walk never enters it.
@@ -94,7 +94,7 @@ function protectedPids(table = null) {
 }
 
 // Command line of a process from /proc (NUL separators); process gone: ''.
-const cmdlineOf = (pid) => { if (!LINUX) return processTable().get(pid)?.cmd ?? ''; try { return readFileSync(`/proc/${pid}/cmdline`, 'utf8'); } catch { return ''; } };
+const cmdlineOf = (pid, table) => { if (!LINUX) return table.get(pid)?.cmd ?? ''; try { return readFileSync(`/proc/${pid}/cmdline`, 'utf8'); } catch { return ''; } };
 
 // Matching works like `pgrep -f`: an extended regular expression on the full command line with NULs replaced by spaces, no anchors.
 // An invalid pattern makes the process be skipped (no signal is the safe side).
@@ -102,9 +102,9 @@ const matchesPattern = (cmd, pattern) => { try { return new RegExp(pattern).test
 
 // Single candidate check after pgrep: starttime, cmdline, starttime again, then the cmdline against the pattern.
 // Readers are injected (production: /proc reads and matchesPattern). Returns { pid, cmd, start } or null (skipped).
-function checkCandidate(pid, pattern, readers = {}) {
-  const readStart = readers.starttime ?? startTimeOf;
-  const readCmd = readers.cmdline ?? cmdlineOf;
+function checkCandidate(pid, pattern, readers = {}, table = null) {
+  const readStart = readers.starttime ?? ((p) => startTimeOf(p, table));
+  const readCmd = readers.cmdline ?? ((p) => cmdlineOf(p, table));
   const matches = readers.matches ?? matchesPattern;
   const start = readStart(pid);
   const cmd = readCmd(pid);
@@ -121,7 +121,7 @@ const cwdOf = (pid) => { try { return readlinkSync(`/proc/${pid}/cwd`); } catch 
 // Entries are {pid, start}; the start time of a child is read at the same moment as its children list,
 // so the start time is the one of the moment the child was found. Visited pids stop loops and double counting.
 // A read error on one thread keeps the other children and the process itself.
-function descendantTree(pid, protectedSet = new Set(), readStart = startTimeOf, table = LINUX ? null : processTable()) {
+function descendantTree(pid, protectedSet = new Set(), readStart = startTimeOf, table = null) {
   const result = [];
   const walk = (entry, visited) => {
     const p = entry.pid;
@@ -145,10 +145,10 @@ function descendantTree(pid, protectedSet = new Set(), readStart = startTimeOf, 
 // SIGTERM to entries {pid, start} only when the start time at sending equals the one recorded when the tree was collected.
 // A pid with another start time, or gone, gets nothing and no error. A recorded start of null (unreadable at collection) gets no signal.
 // Returns the number of signals sent. Kept as a separate step so tests can check the start time rule with a dummy process.
-function sendSigterm(targets) {
+function sendSigterm(targets, table = null) {
   let sent = 0;
   for (const c of targets) {
-    if (typeof c.start !== 'string' || startTimeOf(c.pid) !== c.start) continue; // undefined from a corrupt stat is skipped too
+    if (typeof c.start !== 'string' || startTimeOf(c.pid, table) !== c.start) continue; // undefined from a corrupt stat is skipped too
     try { process.kill(c.pid, 'SIGTERM'); sent += 1; } catch { /* gone in the meantime */ }
   }
   return sent;
@@ -158,6 +158,7 @@ function sendSigterm(targets) {
 function stopMatching(pattern, dir, env, inject = {}) {
   const killDelayMs = killDelayFromEnv(env); // validated before pgrep: a bad value must not follow any signal
   const send = inject.sendSigterm ?? sendSigterm;
+  const readTable = inject.processTable ?? processTable; // one table read per stage off Linux: before SIGTERM and before SIGKILL
   // Matching processes: pgrep -f on Linux; off Linux the process table, matched the same way (the pattern against the full command line).
   let pids;
   let table = null;
@@ -166,7 +167,7 @@ function stopMatching(pattern, dir, env, inject = {}) {
     if (r.status !== 0 || !r.stdout) return 0; // 1: no match; 2 or 3: pgrep error
     pids = r.stdout.trim().split('\n').map(Number);
   } else {
-    try { table = processTable(); } catch (e) {
+    try { table = readTable(); } catch (e) {
       try { appendFileSync(join(dir, LOG_FILE), `${timestamp()} process table unreadable (${e.message}); no marked process stopped\n`); } catch { /* log failure does not block */ }
       return 0;
     }
@@ -179,12 +180,12 @@ function stopMatching(pattern, dir, env, inject = {}) {
     if (!Number.isInteger(pid) || pid < 2 || protectedSet.has(pid)) continue;
     // starttime read right after the pgrep match, then cmdline, then starttime again; the cmdline is matched to the pattern once more in code,
     // so a process taken by someone else between pgrep and the starttime read is skipped without a signal or an aborted.tsv row.
-    const k = checkCandidate(pid, pattern);
+    const k = checkCandidate(pid, pattern, {}, table);
     if (k) candidates.push(k);
   }
   // Deduplication: collect the trees of all candidates first, then drop candidates that are descendants of other candidates,
   // so the order of pgrep lines does not change the result.
-  const trees = new Map(candidates.map((k) => [k.pid, descendantTree(k.pid, protectedSet, startTimeOf, table ?? (LINUX ? null : processTable()))]));
+  const trees = new Map(candidates.map((k) => [k.pid, descendantTree(k.pid, protectedSet, startTimeOf, table)]));
   const targets = candidates.filter((k) => !candidates.some((other) => other.pid !== k.pid && trees.get(other.pid).some((w) => w.pid === k.pid)));
   let n = 0;
   let signals = 0; // total signals sent: without any signal there is no wait of killDelayMs and no SIGKILL pass
@@ -197,7 +198,7 @@ function stopMatching(pattern, dir, env, inject = {}) {
     seen.add(pid);
     for (const d of tree) seen.add(d.pid);
     // command lines of descendants are read BEFORE the signals (afterwards they are gone)
-    const descendants = tree.map((d) => ({ pid: d.pid, cmd: cmdlineOf(d.pid) }));
+    const descendants = tree.map((d) => ({ pid: d.pid, cmd: cmdlineOf(d.pid, table) }));
     // The --settings file for resuming is the ORIGINAL from the command line of the matching process (wrappers carry --settings in their
     // command line; a copy made for a child holds a secret and is working data). A child is queried only when the match has no --settings.
     let settingsCmd = target.cmd;
@@ -214,8 +215,8 @@ function stopMatching(pattern, dir, env, inject = {}) {
     // SIGTERM (to descendants and the target) goes only to a pid whose start time at sending matches the one collected.
     // The counter of aborted targets grows only when the SIGTERM to the target was actually sent; the aborted.tsv row is written
     // only after that signal, because a session row for a session nobody stopped would make a wrong --resume.
-    signals += send(tree); // post-order: deepest first
-    const sentToTarget = send([{ pid, start: target.start }]);
+    signals += send(tree, table); // post-order: deepest first
+    const sentToTarget = send([{ pid, start: target.start }], table);
     signals += sentToTarget;
     n += sentToTarget;
     if (sentToTarget > 0) { try { appendFileSync(join(dir, ABORTED_FILE), `${timestamp()}\t${pid}\t${settings}\t${cwd}\t${session}\n`); } catch { /* writing the record does not block the signals */ } }
@@ -227,16 +228,19 @@ function stopMatching(pattern, dir, env, inject = {}) {
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, killDelayMs); // blocking wait (the round is blocked anyway)
     // Descendants created while the signals were in flight (between SIGTERM and SIGKILL) are not in the collected tree: walk the
     // trees of surviving targets again before SIGKILL. Start times are compared, so a dead or reused pid gets nothing.
+    // Second table read, before SIGKILL (off Linux). When it fails, the table from before SIGTERM is used and SIGKILL still goes on.
+    let tableKill = table;
+    if (!LINUX) { try { tableKill = readTable(); } catch { /* keep the table from before SIGTERM */ } }
     const fresh = [];
     for (const entry of collected) {
-      if (!isAlive(entry.pid) || startTimeOf(entry.pid) !== entry.start) continue; // dead, or pid taken by another process
-      const subtree = descendantTree(entry.pid, protectedSet);
-      if (startTimeOf(entry.pid) !== entry.start) continue; // pid taken during the walk: its descendants are not targets
+      if (!isAlive(entry.pid, tableKill) || startTimeOf(entry.pid, tableKill) !== entry.start) continue; // dead, or pid taken by another process
+      const subtree = descendantTree(entry.pid, protectedSet, startTimeOf, tableKill);
+      if (startTimeOf(entry.pid, tableKill) !== entry.start) continue; // pid taken during the walk: its descendants are not targets
       for (const d of subtree) {
         if (!seen.has(d.pid)) { seen.add(d.pid); fresh.push(d); } // d.start is the start time found at the first walk
       }
     }
-    for (const entry of [...fresh, ...collected]) if (isAlive(entry.pid) && startTimeOf(entry.pid) === entry.start) { try { process.kill(entry.pid, 'SIGKILL'); } catch { /* gone in the meantime */ } }
+    for (const entry of [...fresh, ...collected]) if (isAlive(entry.pid, tableKill) && startTimeOf(entry.pid, tableKill) === entry.start) { try { process.kill(entry.pid, 'SIGKILL'); } catch { /* gone in the meantime */ } }
   }
   return n;
 }
