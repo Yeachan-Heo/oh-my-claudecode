@@ -545,7 +545,6 @@ Project memory is a persistent store for project-level knowledge. It survives ac
 |------|-------------|
 | `project_memory_read` | Read project memory |
 | `project_memory_write` | Overwrite entire project memory |
-| `project_memory_add_note` | Add a note |
 | `project_memory_add_directive` | Add a directive |
 
 **Lifecycle integration:**

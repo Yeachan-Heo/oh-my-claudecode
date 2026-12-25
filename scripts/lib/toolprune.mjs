@@ -39,7 +39,7 @@ const MCP_NEVER_PRUNED = [
   'lsp_diagnostics_directory', 'lsp_servers', 'lsp_rename', 'ast_grep_search', 'ast_grep_replace', 'python_repl',
   'state_read', 'state_write', 'state_clear', 'state_list_active', 'state_get_status', 'state_migrate_non_git',
   'notepad_read', 'notepad_write_priority', 'notepad_write_working', 'notepad_write_manual', 'notepad_prune', 'notepad_stats',
-  'project_memory_read', 'project_memory_write', 'project_memory_add_note', 'project_memory_add_directive',
+  'project_memory_read', 'project_memory_write', 'project_memory_add_directive',
   'trace_timeline', 'trace_summary', 'session_search',
   'wiki_ingest', 'wiki_query', 'wiki_lint', 'wiki_add', 'wiki_list', 'wiki_read', 'wiki_delete',
   'load_omc_skills_local', 'load_omc_skills_global', 'list_omc_skills',

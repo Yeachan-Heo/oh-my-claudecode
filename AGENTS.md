@@ -360,7 +360,7 @@ Tools are available via MCP when configured (`omc setup` registers all servers):
 
 State & Memory:
 - `state_read`, `state_write`, `state_clear`, `state_list_active`, `state_get_status`
-- `project_memory_read`, `project_memory_write`, `project_memory_add_note`, `project_memory_add_directive`
+- `project_memory_read`, `project_memory_write`, `project_memory_add_directive`
 - `notepad_read`, `notepad_write_priority`, `notepad_write_working`, `notepad_write_manual`, `notepad_prune`, `notepad_stats`
 
 Code Intelligence:

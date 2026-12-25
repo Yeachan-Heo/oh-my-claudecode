@@ -9,6 +9,7 @@ This guide covers migrations from v4.x onward. Find your current version below.
 ## Table of Contents
 
 - [v5.30.0: OpenClaw Command Gateway Quoted Placeholders Refused](#v5300-openclaw-command-gateway-quoted-placeholders-refused)
+- [Unreleased: `project_memory_add_note` Removed](#unreleased-project_memory_add_note-removed)
 - [v5.9.0: Deprecated APIs](#v590-deprecated-apis)
 - [v5.9.0: Team Bridge Exports Removed from `oh-my-claude-sisyphus/team`](#v590-team-bridge-exports-removed-from-oh-my-claude-sisyphusteam)
 - [v5.9.0: Host Load Gate Threshold Values](#v590-host-load-gate-threshold-values)
@@ -39,6 +40,26 @@ A `{{name}}` placeholder in an OpenClaw command gateway template (the `command` 
 The JSON row now sends the whole `{{payloadJson}}` (the payload), not only a `text` field. The curl rows use `--data-raw` because `-d` reads `@file` as the content of a file.
 
 A placeholder inside text that a second shell reads (`sh -c`, `ssh host`, `eval`, `tmux new`) is not made safe by this change; see [OPENCLAW-ROUTING.md](OPENCLAW-ROUTING.md).
+
+---
+
+## Unreleased: `project_memory_add_note` Removed
+
+The `project_memory_add_note` MCP tool is removed. Remember requests now go to one store by kind: ordinary requests go to Claude Code auto memory, stable team rules to CLAUDE.md, and project memory keeps only rules with an expiry or priority, or ones you explicitly ask to store there.
+
+What changes:
+
+- A call to `project_memory_add_note` now fails as an unknown tool. For a rule, use `project_memory_add_directive` (pass `ttl` for an expiring one). For knowledge, put it in CLAUDE.md or ask Claude Code to remember it (auto memory).
+- Existing notes are not deleted or moved. Notes already stored in `.omc/project-memory.json` under `customNotes` still load: `project_memory_read` shows them in the `notes` section, and a directive write keeps them.
+- `project_memory_write` with the default `merge: false` replaces the whole memory object. A write that omits `customNotes` removes the notes, so send them back unchanged. With `merge: true`, omitted fields are kept, and `customNotes` is merged, so a partial write leaves the notes in place.
+
+Migration path:
+
+1. List the notes: `project_memory_read` with `section: "notes"`.
+2. For each note you still need, store it in the right place above.
+3. When you no longer need a note in project memory, remove it from `customNotes` with `project_memory_write` and `merge: false`, sending the rest of the memory unchanged. Removal does not work with `merge: true`, because merged notes are kept.
+
+---
 
 ## v5.9.0: Deprecated APIs
 
