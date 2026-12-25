@@ -11,7 +11,7 @@ RULE (written before the first measurement; not to be changed after seeing a res
 
 a. Inputs. --projects DIR holds session transcripts as DIR/<project>/<session>.jsonl. Subagent transcripts
    DIR/<project>/<session>/subagents/*.jsonl are only counted, never read. --compact-log FILE is optional:
-   the compaction journal (compaction.jsonl), with fields event, session_id, ts, result and agent_id. --to
+   the compaction journal (compaction.jsonl; optional, written by older versions), with fields event, session_id, ts, result and agent_id. --to
    (ISO UTC, default: now) and --days N (default 7) define the period [to - N days, to]. An event is used
    only when its timestamp lies inside the period. Only the file given as --compact-log is read: a journal
    that OMC_JEV_LOG_MAX_MB rotated keeps its older rows in rotated files next to it, which are not read, so
@@ -21,8 +21,7 @@ a. Inputs. --projects DIR holds session transcripts as DIR/<project>/<session>.j
 b. Compaction boundary. A transcript row with type "system" and subtype "compact_boundary" is one boundary;
    its time is its timestamp. A journal row (event "compact", result "jev" or "fallback", no agent_id or
    agent_id null, a readable ts) and a transcript boundary of the same session are two observations of one
-   compaction when their times differ by at most 600 s. Pairing is the rule of the ask probe and the harm
-   monitor: pairs (transcript boundary, journal row) sort by distance, then by file and line of the boundary,
+   compaction when their times differ by at most 600 s. Pairing: pairs (transcript boundary, journal row) sort by distance, then by file and line of the boundary,
    then by journal line; a pair is taken when neither side is used yet. A transcript boundary paired with a
    "jev" row is a Jev boundary; any other transcript boundary (unpaired, or paired with a "fallback" row) is a
    host boundary. A "jev" journal row inside the period that pairs with no transcript boundary is a Jev
@@ -187,8 +186,7 @@ DAY_SECONDS = 86400.0
 # A journal row and a transcript boundary this close in time are one compaction (rule b).
 PAIR_WINDOW_S = 600.0
 MIN_TARGET_LENGTH = 3
-# Text prefixes that mark a block as not spoken by the user. The work-state marker is data, as in the
-# human-message predicate of the ask probe.
+# Text prefixes that mark a block as not spoken by the user. The work-state marker is data.
 EXCLUDED_TEXT_PREFIXES = (
     "<system-reminder>", "<command-", "<local-command", "<task-notification",
     "<cross-session", "[Request interrupted", "Caveat:", "[OMC: work state from before the compaction",
@@ -1946,7 +1944,7 @@ def build_parser():
         description="Offline count of user prohibitions broken after a compaction boundary (rule in the module docstring).")
     parser.add_argument("--projects", default=default_projects_dir(),
                         help="transcript root with <project>/<session>.jsonl (default: $CLAUDE_CONFIG_DIR/projects, else ~/.claude/projects)")
-    parser.add_argument("--compact-log", default=None, help="compaction journal, compaction.jsonl (optional)")
+    parser.add_argument("--compact-log", default=None, help="compaction journal, compaction.jsonl (optional; written by older versions)")
     parser.add_argument("--to", default=None, help="end of the period, ISO UTC (default: now)")
     parser.add_argument("--days", type=int, default=7, help="length of the period in days (default: 7)")
     parser.add_argument("--out", default=None, help="JSON report, must not exist; mode 0600 (default: stdout)")

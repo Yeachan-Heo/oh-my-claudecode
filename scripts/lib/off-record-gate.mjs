@@ -1,12 +1,12 @@
 /**
  * Off-record sessions: a session the user switched with the prompt `omc: off-record` sends nothing out
- * (notifications, Jev requests, the Jev compaction module). `omc: on-record` switches it back. `omc: no-recall` and
+ * (notifications, Jev requests). `omc: on-record` switches it back. `omc: no-recall` and
  * `omc: help` are read by parseRecordSwitch; the hooks act on them only with the switch on.
  *
  * The switch is the environment variable OMC_OFF_RECORD=1, default off: without it nothing here changes
  * behaviour. The state is one empty marker file per session, <Jev log directory>/off-record/<session id>. The Jev
- * log directory is OMC_JEV_LOG_DIR, else ~/.omc/state/jev: the same directory the compaction module uses as its
- * state directory. The marker depends only on the session id, so every reader finds it whatever the working
+ * log directory is OMC_JEV_LOG_DIR, else ~/.omc/state/jev: the Jev state directory. The marker depends only on the
+ * session id, so every reader finds it whatever the working
  * directory of the hook is. A session without a marker, or without a session id, is on record. A marker that cannot
  * be read is off-record: any error other than "no such file", and "no such file" under a path that has a file as an
  * ancestor (Windows reports that as ENOENT). Switching a session off also leaves an empty trace at
@@ -66,7 +66,7 @@ export function offRecordNearMiss(prompt) {
   return prompt.split(/\r?\n/, 1)[0].trim().toLowerCase().startsWith(OFF_RECORD_PREFIX);
 }
 
-// The session id as a file name, the same rule the compaction module applies (safeName).
+// The session id as a file name (safeName).
 function markerName(sessionId) {
   return String(sessionId ?? "").replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 80);
 }
