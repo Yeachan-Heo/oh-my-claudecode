@@ -1,6 +1,6 @@
 ---
 name: teach
-description: "Explain what something is, how it works, and why it has that shape. For onboarding."
+description: "Teach a learner what, how and why at their level, smallest complete explanation first."
 aliases: []
 metadata:
   credits:

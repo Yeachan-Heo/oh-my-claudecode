@@ -1,6 +1,6 @@
 ---
 name: fix-ci
-description: "Use when CI is red: read logs, classify failures, fix real ones, rerun to green."
+description: "Use when CI is red or PR checks fail: read logs, classify, fix real ones, rerun to green."
 aliases: []
 metadata:
   credits:

@@ -1,6 +1,6 @@
 ---
 name: diagram
-description: "Smallest visual when prose must carry structure: call tree, file tree, Mermaid, or diff."
+description: "Show control flow as tree, Mermaid diagram, or diff. Skip it when prose already answers the question"
 level: 2
 ---
 

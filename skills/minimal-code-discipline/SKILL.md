@@ -1,6 +1,6 @@
 ---
 name: minimal-code-discipline
-description: "YAGNI discipline: existence, reuse before writing, dependency ladder, shortest correct diff."
+description: "Use when writing code: YAGNI, reuse first, shortest correct diff; never cut safety essentials."
 level: 3
 ---
 

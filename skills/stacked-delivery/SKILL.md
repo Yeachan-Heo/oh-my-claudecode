@@ -1,6 +1,6 @@
 ---
 name: stacked-delivery
-description: "Deliver dependent changes as a linear PR stack, bound to base and head SHA. Land bottom-up."
+description: "Deliver dependent changes as a PR stack; receipts bound to base/head SHA; human lands bottom-up."
 aliases: []
 metadata:
   credits:

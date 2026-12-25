@@ -1,6 +1,6 @@
 ---
 name: ask
-description: "Advisor routing to Claude, Codex, Gemini, Antigravity, Grok, Cursor or Muse via `omc ask`."
+description: "Process-first advisor routing: ask Claude, Codex, Gemini, Grok, Cursor, Muse, Antigravity."
 ---
 
 # Ask

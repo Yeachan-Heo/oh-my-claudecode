@@ -1,6 +1,6 @@
 ---
 name: architect
-description: "Settle types and module shape before cross-boundary code: two shapes, pick one, log rejects."
+description: "Shape types and modules before cross-boundary code; for a large or contested design use arena."
 aliases: []
 metadata:
   credits:

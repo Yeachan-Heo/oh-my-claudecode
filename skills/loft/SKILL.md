@@ -1,6 +1,6 @@
 ---
 name: loft
-description: "Answer a design question prose cannot settle, with a throwaway artifact. Use when it stalls."
+description: "Use when prose cannot settle a design question or a map has a loft ticket: build a throwaway."
 level: 3
 ---
 

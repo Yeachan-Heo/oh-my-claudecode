@@ -1,6 +1,6 @@
 ---
 name: how
-description: "Explain how a subsystem works in one read-only walkthrough. For onboarding, 'how X works'."
+description: "Explain how X works, read-only; for onboarding or before changing unfamiliar code."
 aliases: []
 metadata:
   credits:

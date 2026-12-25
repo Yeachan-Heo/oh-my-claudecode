@@ -1,6 +1,6 @@
 ---
 name: pr
-description: "Draft a PR body from OMC's paper trail: proving visual, reversibility, glossary."
+description: "Draft a PR body or description from OMC paper trail: proof visual, reversibility, glossary."
 metadata:
   credits:
     summary-visuals: show-me

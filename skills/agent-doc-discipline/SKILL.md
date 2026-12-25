@@ -1,6 +1,6 @@
 ---
 name: agent-doc-discipline
-description: "Writing rules for documents agents consume: specs, tickets, agent-facing edits."
+description: "Rules for agent-read docs; required at drydock seed and launch C5, opt-in elsewhere."
 level: 3
 ---
 

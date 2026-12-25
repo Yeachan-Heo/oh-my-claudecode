@@ -1,6 +1,6 @@
 ---
 name: get-pr-comments
-description: "Fetch and triage PR review threads: dedupe, resolution state, fix/dismiss/ask per thread."
+description: "Use before addressing PR review comments: fetch and triage threads, fix/dismiss/ask each."
 aliases: []
 metadata:
   credits:

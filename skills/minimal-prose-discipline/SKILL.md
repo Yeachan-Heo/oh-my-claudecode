@@ -1,6 +1,6 @@
 ---
 name: minimal-prose-discipline
-description: "Writing discipline for agent replies to humans: terse, no filler, no narration."
+description: "Use for replies and reports to humans: cut filler, keep code, errors, numbers and negations."
 level: 3
 ---
 
