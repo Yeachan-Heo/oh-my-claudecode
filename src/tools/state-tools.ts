@@ -1330,13 +1330,13 @@ function specApprovalFields(path: unknown, root: string): { approved_spec_path: 
 
 // Whether an active ralph write starts a new run, which then starts from zero. Any other ralph write is an update of the active run.
 // Only an explicit `active: true` starts one, with a start marker: a prompt or task_description other than the run's (a field the write does
-// not name counts as other when it has no session_id; an anonymous start does not take an old run's owner), or iteration 1 after a later
+// not name counts as other at iteration 1 without session_id; an anonymous start does not take an old run's owner), or iteration 1 after a later
 // iteration. With session_id a start also needs iteration 1, so the owner refining the task at a later iteration keeps the run and its fields.
 function startsNewRalphRun(current: Record<string, unknown>, next: Record<string, unknown>, hasSessionId: boolean): boolean {
   if (next.active !== true) return false;
   const differs = (key: 'prompt' | 'task_description'): boolean => next[key] !== undefined
     ? next[key] !== current[key]
-    : !hasSessionId && current[key] !== undefined;
+    : !hasSessionId && next.iteration === 1 && current[key] !== undefined;
   const otherRun = differs('prompt') || differs('task_description');
   const restarted = next.iteration === 1 && typeof current.iteration === 'number' && current.iteration > 1;
   if (hasSessionId) return next.iteration === 1 && (otherRun || restarted);
