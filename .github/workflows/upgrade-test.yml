@@ -417,3 +417,56 @@ jobs:
           ' "$RUNNER_TEMP/session.stdout.log"
 
           echo "PASS: SessionStart hook is configured and executes cleanly"
+
+      # ── 7. Run the SessionStart hook from the PR-built package ──────────────
+      # When the package version is already published as latest, step 4 tests the
+      # live `omc update` path, which installs the published release rather than
+      # this PR. Run the hook shipped in the tarball built from this PR as well.
+      # When the local tarball is installed, step 6 already covers it.
+      - name: Verify SessionStart hook from PR-built package
+        run: |
+          set -euo pipefail
+
+          if [ "$OMC_UPGRADE_TEST_USE_LOCAL_TARBALL" != "false" ]; then
+            echo "SKIP: local tarball is installed; SessionStart hook already verified from the PR package"
+            exit 0
+          fi
+
+          PR_PACKAGE_DIR="$RUNNER_TEMP/pr-package"
+          rm -rf "$PR_PACKAGE_DIR"
+          mkdir -p "$PR_PACKAGE_DIR"
+          tar -xzf "$OMC_UPGRADE_TEST_TARBALL" -C "$PR_PACKAGE_DIR"
+          PR_HOOK="$PR_PACKAGE_DIR/package/scripts/session-start.mjs"
+          if [ ! -f "$PR_HOOK" ]; then
+            echo "FAIL: PR package has no scripts/session-start.mjs"
+            exit 1
+          fi
+
+          set +e
+          printf '%s' \
+            "{\"hook_event_name\":\"SessionStart\",\"session_id\":\"ci-upgrade-test-pr\",\"cwd\":\"$GITHUB_WORKSPACE\"}" \
+            | CLAUDE_PLUGIN_ROOT="$PR_PACKAGE_DIR/package" node "$PR_HOOK" 1>"$RUNNER_TEMP/pr-session.stdout.log" 2>"$RUNNER_TEMP/pr-session.stderr.log"
+          PR_SESSION_EXIT=$?
+          set -e
+
+          if [ "$PR_SESSION_EXIT" -ne 0 ]; then
+            echo "FAIL: PR SessionStart hook exited with code $PR_SESSION_EXIT"
+            cat "$RUNNER_TEMP/pr-session.stderr.log"
+            exit 1
+          fi
+
+          if [ -s "$RUNNER_TEMP/pr-session.stderr.log" ]; then
+            echo "FAIL: PR SessionStart hook produced stderr:"
+            cat "$RUNNER_TEMP/pr-session.stderr.log"
+            exit 1
+          fi
+
+          node -e '
+            const fs = require("fs");
+            const output = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            if (output.continue !== true) {
+              throw new Error("PR SessionStart hook did not return continue=true");
+            }
+          ' "$RUNNER_TEMP/pr-session.stdout.log"
+
+          echo "PASS: SessionStart hook from the PR-built package executes cleanly"
