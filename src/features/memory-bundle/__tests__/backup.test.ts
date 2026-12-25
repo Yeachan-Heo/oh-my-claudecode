@@ -66,7 +66,8 @@ describe('omc memory backup', () => {
   it('refuses OMC_MEMORY_BACKUP_RETAIN=0.5 before it writes or removes a snapshot, and keeps the existing ones', async () => {
     expect(await memoryBackupRunCommand({ project, env, now: at(0) })).toBe(0);
     const before = snapshotFiles();
-    await expect(memoryBackupRunCommand({ project, env: { ...env, OMC_MEMORY_BACKUP_RETAIN: '0.5' }, now: at(1) })).rejects.toThrow(RangeError);
+    expect(await memoryBackupRunCommand({ project, env: { ...env, OMC_MEMORY_BACKUP_RETAIN: '0.5' }, now: at(1) })).toBe(1);
+    expect(errored.join('\n')).toContain('OMC_MEMORY_BACKUP_RETAIN must be a whole number of at least 1');
     expect(snapshotFiles()).toEqual(before);
   });
 
