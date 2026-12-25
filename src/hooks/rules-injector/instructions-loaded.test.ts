@@ -51,6 +51,21 @@ describe('InstructionsLoaded journal', () => {
   const injectedForWrite = (sid: string) => createRulesInjectorHook(project)
     .processToolExecution('write', join(project, 'src', 'b.ts'), sid);
 
+  it('gives a rule to the main session and to a subagent once each, and skips a rule the session loaded natively', () => {
+    const hook = createRulesInjectorHook(project);
+    // A subagent (agent id given) keeps its own injected-rule record, while the journal is read by the session id.
+    const write = (agentId?: string) => hook.processToolExecution('write', join(project, 'src', 'b.ts'), sessionId, Infinity, undefined, undefined, agentId);
+    expect(write('agent-1')).toContain(RULE_BODY);
+    expect(write('agent-1')).not.toContain(RULE_BODY);
+    expect(write()).toContain(RULE_BODY);
+    expect(write()).not.toContain(RULE_BODY);
+
+    recordInstructionsLoaded(sessionId, join(project, '.claude', 'rules', 'r.md'), 'path_glob_match');
+    const native = createRulesInjectorHook(project).processToolExecution('write', join(project, 'src', 'b.ts'), sessionId, Infinity, undefined, undefined, 'agent-2');
+    expect(native).not.toContain(RULE_BODY);
+    expect(native).toContain(CURSOR_BODY);
+  });
+
   describe('journal file', () => {
     it('appends one JSON line with realpath, load_reason and ts', () => {
       const rule = join(project, '.claude', 'rules', 'r.md');

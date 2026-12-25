@@ -215,6 +215,7 @@ function sessionStartOmissionNotice(budget: number): string {
 }
 
 const SESSION_STARTED_MARKER_FILE = "session-started.json";
+const LAST_START_FILE = "last-start.json";
 const LINUX_BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id";
 
 interface SessionStartedMarker {
@@ -324,9 +325,16 @@ function writeSessionStartedMarker(directory: string, sessionId?: string): void 
   if (!sessionId || !SAFE_SESSION_ID_PATTERN.test(sessionId)) return;
 
   try {
+    const startedAt = new Date().toISOString();
+    // Start time of the last SessionStart: the session-end manifest reads it to tell a resumed session from a repeated end.
+    writeStateFileLockedCreateIf(
+      join(sessionStateDir(directory, sessionId), LAST_START_FILE),
+      (current) => current === null || canClearStateForSession(current, sessionId),
+      () => ({ session_id: sessionId, started_at: startedAt }),
+    );
     const marker: SessionStartedMarker = {
       session_id: sessionId,
-      started_at: new Date().toISOString(),
+      started_at: startedAt,
       cwd: directory,
       pid: process.pid,
       // Do not persist process.ppid here: installed hooks run through
