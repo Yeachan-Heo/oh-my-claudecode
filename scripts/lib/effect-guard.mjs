@@ -307,7 +307,20 @@ const WGET_VALUE_LONGS = new Set(['--output-file', '--output-document', '--appen
 /** The wget options that write a file whatever the output document: the log (-o, -a), the cookie file and a WARC archive. */
 const WGET_LOG_OPTIONS = new Set(['o', 'a', '--output-file', '--append-output', '--save-cookies', '--warc-file']);
 /** The wget long options that take no value, so a word after them is not theirs. Any other long option may take the next word as its value. */
-const WGET_FLAG_LONGS = new Set(['--spider', '--quiet', '--verbose', '--no-verbose', '--no-check-certificate', '--continue', '--server-response', '--no-clobber', '--trust-server-names', '--content-disposition', '--no-directories', '--recursive', '--no-parent', '--timestamping', '--debug', '--help', '--version', '--force-directories', '--page-requisites', '--no-cache', '--compression']);
+const WGET_FLAG_LONGS = new Set([
+  '--adjust-extension', '--ask-password', '--auth-no-challenge', '--background', '--backup-converted', '--content-disposition',
+  '--content-on-error', '--continue', '--convert-file-only', '--convert-links', '--debug', '--delete-after',
+  '--follow-ftp', '--force-directories', '--force-html', '--ftps-clear-data-connection', '--ftps-fallback-to-ftp', '--ftps-implicit',
+  '--ftps-resume-ssl', '--help', '--hsts-file', '--https-only', '--ignore-case', '--ignore-length',
+  '--inet4-only', '--inet6-only', '--keep-session-cookies', '--max-redirect', '--mirror', '--no-cache',
+  '--no-check-certificate', '--no-config', '--no-cookies', '--no-dns-cache', '--no-glob', '--no-hsts',
+  '--no-http-keep-alive', '--no-if-modified-since', '--no-iri', '--no-netrc', '--no-passive-ftp', '--no-proxy',
+  '--no-remove-listing', '--no-use-server-timestamps', '--no-warc-compression', '--no-warc-digests', '--no-warc-keep-log', '--page-requisites',
+  '--preserve-permissions', '--protocol-directories', '--quiet', '--random-wait', '--recursive', '--relative',
+  '--retr-symlinks', '--retry-connrefused', '--retry-on-host-error', '--save-headers', '--server-response', '--show-progress',
+  '--span-hosts', '--spider', '--strict-comments', '--timestamping', '--trust-server-names', '--unlink',
+  '--verbose', '--version', '--warc-cdx', '--xattr',
+]);
 
 /**
  * The options of a download command with the value each takes. A short cluster ends at its first value letter, which takes the rest of the

@@ -82,11 +82,81 @@ const commandPathAllowed = (raw) => !raw.includes('/') || /^\/(?:usr\/)?bin\/[^/
 // Options of one command, read as getopt reads them: a forbidden letter anywhere in a cluster or glued to a value counts.
 /** The most words one brace expansion may make: a longer one is refused, since the expansion runs before the command is read. */
 const MAX_BRACE_WORDS = 256;
+// The brace characters the shell does not expand are masked before a command is read: those in quotes, the one after a backslash, and the
+// `{` of ${...}. A masked character is a control character, which no command text holds (evaluateRoleBash refuses one), and restoreBraces
+// gives every word its character back, so the rules read the text as written.
+const MASKS = { '{': '\u0001', '}': '\u0002', ',': '\u0003', '.': '\u0004' };
+const UNMASKS = { '\u0001': '{', '\u0002': '}', '\u0003': ',', '\u0004': '.' };
+const MASK_CHARS = /[\u0001-\u0004]/;
+const maskChar = (c) => MASKS[c] ?? c;
+const restoreBraces = (text) => (typeof text === 'string' ? text.replace(/[\u0001-\u0004]/g, (c) => UNMASKS[c]) : text);
+
+/** The command text with the brace characters the shell does not expand masked (see MASKS). */
+function maskBraces(command) {
+  let out = '';
+  let quote = null; // "'" in single quotes, '"' in double quotes, "$'" in ANSI-C quotes
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i];
+    const next = command[i + 1] ?? '';
+    if (c === '\\' && quote !== "'") {
+      out += c + maskChar(next);
+      i++;
+    } else if (quote !== null) {
+      if (c === quote.slice(-1)) quote = null;
+      out += maskChar(c);
+    } else if (c === '$' && next === "'") {
+      quote = "$'";
+      out += c + next;
+      i++;
+    } else if (c === '$' && next === '{') {
+      out += c + maskChar(next);
+      i++;
+    } else {
+      if (c === "'" || c === '"') quote = c;
+      out += c;
+    }
+  }
+  return out;
+}
+
+/** A sequence brace content: `1..3`, `a..e`, `1..9..2`. A mix of a letter and a number, and any other text, is not one: the shell keeps those braces. */
+const SEQUENCE_TEXT = /^(-?\d+|[A-Za-z])\.\.(-?\d+|[A-Za-z])(?:\.\.(-?\d+))?$/;
+const LETTER = /^[A-Za-z]$/;
+
+/** The parts of a sequence brace content, or null when the shell does not expand it (`{1..}`, `{a..5}`, `{..}`). */
+function sequenceParts(content) {
+  const m = SEQUENCE_TEXT.exec(content);
+  if (m === null || LETTER.test(m[1]) !== LETTER.test(m[2])) return null;
+  return { from: m[1], to: m[2], step: m[3] === undefined ? 1 : Math.abs(Number(m[3])) };
+}
+
 /**
- * The first `{...}` of a word whose braces at depth one hold a comma: its start, its end and the commas at depth one; null when none.
- * One pass with a stack of open braces, so a word of unclosed braces costs linear time.
+ * The words a sequence makes, as the shell makes them; null when it is too large or reads in a way this guard does not follow (a zero step,
+ * a signed number with leading zeros, a number beyond the safe integers).
  */
-function commaGroup(word) {
+function sequenceWords({ from, to, step }) {
+  const letters = LETTER.test(from);
+  const padded = !letters && (/^-?0\d/.test(from) || /^-?0\d/.test(to));
+  if (step === 0 || (padded && (from.startsWith('-') || to.startsWith('-')))) return null;
+  const a = letters ? from.charCodeAt(0) : Number(from);
+  const b = letters ? to.charCodeAt(0) : Number(to);
+  if (!Number.isSafeInteger(a) || !Number.isSafeInteger(b)) return null;
+  if (Math.floor(Math.abs(b - a) / step) + 1 > MAX_BRACE_WORDS) return null;
+  const by = a <= b ? step : -step;
+  const width = padded ? Math.max(from.length, to.length) : 0;
+  const words = [];
+  for (let n = a; a <= b ? n <= b : n >= b; n += by) {
+    words.push(letters ? String.fromCharCode(n) : String(n).padStart(width, '0'));
+  }
+  return words;
+}
+
+/**
+ * The first brace group of a word that the shell expands: a `{...}` whose content has a comma at depth one (a list, sequence null) or is a
+ * sequence. Its start, end, commas and sequence parts; null when there is none. One pass with a stack of open braces, so a word of unclosed
+ * braces costs linear time.
+ */
+function braceGroup(word) {
   const open = [];
   let first = null;
   for (let i = 0; i < word.length; i++) {
@@ -95,21 +165,31 @@ function commaGroup(word) {
     else if (char === ',') open.at(-1)?.commas.push(i);
     else if (char === '}' && open.length > 0) {
       const group = open.pop();
-      if (group.commas.length > 0 && (first === null || group.start < first.start)) first = { start: group.start, end: i, commas: group.commas };
+      const sequence = group.commas.length === 0 ? sequenceParts(word.slice(group.start + 1, i)) : null;
+      if ((group.commas.length > 0 || sequence !== null) && (first === null || group.start < first.start)) {
+        first = { start: group.start, end: i, commas: group.commas, sequence };
+      }
     }
   }
   return first;
 }
 
-// The words a brace expansion makes of one word (`{-delete,-print}` is two words, as the shell runs them); `{}` and a group without a
-// comma stay one word; a group inside an alternative is expanded with it. null when it makes more than MAX_BRACE_WORDS words.
+// The words the shell makes of one word by brace expansion (`{-delete,-print}` is two words, `x{1..2}` is two; `{}`, `{1..}` and quoted braces
+// stay one word). A group inside an alternative is expanded with it. null when it makes more than MAX_BRACE_WORDS words or a sequence this guard
+// does not read.
 function braceWords(word) {
-  const group = commaGroup(word);
+  const group = braceGroup(word);
   if (group === null) return [word];
-  const bounds = [group.start, ...group.commas, group.end];
+  let alternatives;
+  if (group.sequence !== null) alternatives = sequenceWords(group.sequence);
+  else {
+    const bounds = [group.start, ...group.commas, group.end];
+    alternatives = bounds.slice(0, -1).map((from, k) => word.slice(from + 1, bounds[k + 1]));
+  }
+  if (alternatives === null) return null;
   const words = [];
-  for (let k = 0; k + 1 < bounds.length; k++) {
-    const expanded = braceWords(word.slice(0, group.start) + word.slice(bounds[k] + 1, bounds[k + 1]) + word.slice(group.end + 1));
+  for (const alternative of alternatives) {
+    const expanded = braceWords(word.slice(0, group.start) + alternative + word.slice(group.end + 1));
     if (expanded === null) return null;
     words.push(...expanded);
     if (words.length > MAX_BRACE_WORDS) return null;
@@ -117,10 +197,7 @@ function braceWords(word) {
   return words;
 }
 
-function optionsAllowed(rule, words) {
-  const expanded = words.map(braceWords);
-  if (expanded.includes(null)) return refuse('brace expansion too large');
-  const args = expanded.flat();
+function optionsAllowed(rule, args) {
   if (rule.words && args.some((a) => rule.words.includes(a))) return refuse(`forbidden option ${args.find((a) => rule.words.includes(a))}`);
   const { shorts, longs, operands } = parseGetopt(args);
   const letter = shorts.find((c) => rule.shorts?.includes(c));
@@ -212,14 +289,23 @@ function readonlyArgv(words, table, top) {
   return optionsAllowed(rule, unwrapped.args);
 }
 
-// A brace sequence ({1..2}, {d..d}) in an unquoted word is expanded by the shell into words the command then reads: refused in both profiles,
-// except for the commands that write nothing whatever their words are (echo, printf).
-const SEQUENCE_SAFE_COMMANDS = new Set(['echo', 'printf']);
-const braceSequenceRefused = (segment) => segment.unquotedSequence && !SEQUENCE_SAFE_COMMANDS.has(commandName(segment.words[0] ?? ''));
+const BRACE_REFUSAL = 'brace expansion this guard does not read, or too large';
 
-function readonlySegment(segment) {
+/** The segment with its words brace-expanded and its masked characters restored; null when a brace expansion is refused. */
+function expandSegment(segment) {
+  const words = [];
+  for (const word of segment.words) {
+    const expanded = braceWords(word);
+    if (expanded === null) return null;
+    for (const w of expanded) words.push(restoreBraces(w));
+  }
+  return { ...segment, words, redirects: segment.redirects.map((r) => ({ ...r, target: restoreBraces(r.target) })) };
+}
+
+function readonlySegment(raw) {
+  const segment = expandSegment(raw);
+  if (segment === null) return refuse(BRACE_REFUSAL);
   if (segment.operatorBefore === '&') return refuse('background job (&)');
-  if (braceSequenceRefused(segment)) return refuse('brace sequence ({x..y}) expands into words the command reads');
   if (segment.assignments.length > 0) return refuse('assignment before the command');
   for (const r of segment.redirects) {
     if (!READONLY_REDIRECTS.some((a) => a.operator === r.operator && a.fd === r.fd && a.target === r.target)) {
@@ -230,7 +316,7 @@ function readonlySegment(segment) {
 }
 
 function evaluateReadonly(command) {
-  const split = splitSimpleCommands(command);
+  const split = splitSimpleCommands(maskBraces(command));
   if (!split.ok) return refuse(split.reason);
   for (const segment of split.segments) {
     const verdict = readonlySegment(segment);
@@ -268,8 +354,9 @@ function shellText(args) {
   return i === -1 ? undefined : (args[i + 1] ?? '');
 }
 
-function verifySegment(segment, depth) {
-  if (braceSequenceRefused(segment)) return refuse('brace sequence ({x..y}) expands into words the command reads');
+function verifySegment(raw, depth) {
+  const segment = expandSegment(raw);
+  if (segment === null) return refuse(BRACE_REFUSAL);
   for (const r of segment.redirects) {
     const verdict = verifyRedirect(r);
     if (!verdict.ok) return verdict;
@@ -302,7 +389,7 @@ function verifySegment(segment, depth) {
 
 function evaluateVerify(command, depth) {
   if (depth > MAX_DEPTH) return refuse('shell text nested deeper than 3 levels');
-  const split = splitSimpleCommands(command, { heredocStdin: true });
+  const split = splitSimpleCommands(maskBraces(command), { heredocStdin: true });
   if (!split.ok) return refuse(split.reason);
   for (const segment of split.segments) {
     const verdict = verifySegment(segment, depth);
@@ -313,6 +400,7 @@ function evaluateVerify(command, depth) {
 
 // The verdict on a command text under a profile: { ok: true } or { ok: false, reason }.
 export function evaluateRoleBash(command, profile) {
+  if (MASK_CHARS.test(command)) return refuse('control character in the command text');
   if (profile === 'readonly') return evaluateReadonly(command);
   if (profile === 'verify') return evaluateVerify(command, 0);
   return refuse(`unknown profile ${profile}`);

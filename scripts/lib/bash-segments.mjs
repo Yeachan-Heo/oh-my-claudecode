@@ -13,7 +13,6 @@
 //     assignments: the values of the NAME=value words before the command word
 //     redirects: [{ operator, fd, target }] in source order; operator is the text of the operator (>, >>, >|, <>, >&, &>, &>>, <, <<<...)
 //     operatorBefore: the operator that joins the segment to the one before it (null for the first segment)
-//     unquotedSequence: a word has an unquoted {x..y} sequence in a literal part, which the shell expands (quoted text is not expanded)
 
 import { decodedWordValue, tokenizeBash, walkBashParts } from './shell-parse.mjs';
 
@@ -112,7 +111,6 @@ export function splitSimpleCommands(command, { heredocStdin = false, newlineSepa
     const words = [];
     const values = [];
     const assignments = [];
-    let unquotedSequence = false;
     for (const w of seg.words) {
       const value = decodedWordValue(w, src);
       if (value === null) return refused(UNDECODED_ANSI_C);
@@ -120,7 +118,6 @@ export function splitSimpleCommands(command, { heredocStdin = false, newlineSepa
       else {
         words.push(w);
         values.push(value);
-        if (w.parts.some((p) => p.kind === 'lit' && /\{[^{}]*\.\.[^{}]*\}/.test(p.text))) unquotedSequence = true;
       }
     }
     if (words.length > 0) {
@@ -132,7 +129,6 @@ export function splitSimpleCommands(command, { heredocStdin = false, newlineSepa
       assignments,
       redirects: seg.redirects,
       operatorBefore: seg.operatorBefore,
-      unquotedSequence,
     });
   }
   return { ok: true, reason: null, segments };
