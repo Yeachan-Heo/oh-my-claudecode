@@ -1,0 +1,212 @@
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as providers from '../../../providers/index.js';
+import { GitHubProvider } from '../../../providers/github.js';
+import { teleportCommand } from '../teleport.js';
+
+vi.mock('../../../config/loader.js', () => ({ loadConfig: () => ({}) }));
+
+const prUrl = 'https://github.com/parent/repo/pull/42';
+const prRef = 'refs/pull/42/head';
+const cwd = process.cwd();
+let root: string;
+let worktreePath: string;
+let origin: string;
+let upstream: string;
+
+function git(...args: string[]): string {
+  return execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', ...args], {
+    encoding: 'utf8', stdio: 'pipe',
+  }).trim();
+}
+
+// Keep the new commit exclusively on the bare remote until teleport fetches it.
+function publish(remote: string, ref = prRef): string {
+  const sha = git('-C', remote, 'commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', remote);
+  git('-C', remote, 'update-ref', ref, sha);
+  return sha;
+}
+
+describe('teleport GitHub PR worktrees', () => {
+  beforeEach(() => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'omc-teleport-')));
+    worktreePath = join(root, 'reviews');
+    origin = join(root, 'fork/repo.git');
+    upstream = join(root, 'parent/repo.git');
+    for (const name of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY']) {
+      vi.stubEnv(name, undefined);
+    }
+    vi.stubEnv('GIT_CONFIG_GLOBAL', join(root, 'gitconfig'));
+    vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1');
+    vi.stubEnv('GIT_ALLOW_PROTOCOL', 'file');
+    git('init', '--template=', '-b', 'main', join(root, 'repo'));
+    process.chdir(join(root, 'repo'));
+    writeFileSync('note', 'base');
+    git('add', 'note');
+    git('commit', '-m', 'base');
+    git('clone', '--bare', '.', origin);
+    git('clone', '--bare', '.', upstream);
+    git('remote', 'add', 'origin', 'https://github.com/fork/repo.git');
+    git('remote', 'add', 'upstream', 'https://github.com/parent/repo.git');
+
+    // Redirect transport to local Git. remote get-url also expands insteadOf,
+    // so restore the GitHub URL for provider detection only.
+    const local = pathToFileURL(root).href;
+    git('config', `url.${local}/.insteadOf`, 'https://github.com/');
+    const parseRemoteUrl = providers.parseRemoteUrl;
+    vi.spyOn(providers, 'parseRemoteUrl').mockImplementation(url => parseRemoteUrl(url.replace(local, 'https://github.com')));
+    vi.spyOn(GitHubProvider.prototype, 'viewPR').mockReturnValue({ title: 'Review', headBranch: 'topic' });
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    process.chdir(cwd);
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it.each([false, true])('checks out the requested upstream head (fork has its own #42: %s)', async sameNumber => {
+    const target = publish(upstream);
+    if (sameNumber) {
+      publish(origin);
+      git('-C', upstream, 'update-ref', `refs/heads/${prRef}`, 'HEAD');
+    }
+
+    const result = await teleportCommand(prUrl, { worktreePath, json: true });
+
+    expect(GitHubProvider.prototype.viewPR).toHaveBeenCalledWith(42, 'parent', 'repo');
+    expect(result).toMatchObject({ success: true, branch: 'topic' });
+    expect(git('rev-parse', 'refs/heads/topic')).toBe(target);
+    expect(git('-C', result.worktreePath!, 'rev-parse', 'HEAD')).toBe(target);
+    expect(git('-C', result.worktreePath!, 'branch', '--show-current')).toBe('topic');
+  });
+
+  it('uses a matching SSH fetch remote even with an HTTPS origin', async () => {
+    const target = publish(upstream);
+    git('remote', 'rename', 'upstream', 'source');
+    git('remote', 'set-url', 'source', 'ssh://git@github.com:2222/parent/repo.git');
+    // Replace the HTTPS rewrite so only the configured SSH transport reaches the bare repo.
+    git('config', `url.${pathToFileURL(root).href}/.insteadOf`, 'ssh://git@github.com:2222/');
+
+    const result = await teleportCommand(prUrl, { worktreePath, json: true });
+
+    expect(result.success).toBe(true);
+    expect(git('-C', result.worktreePath!, 'rev-parse', 'HEAD')).toBe(target);
+  });
+
+  it.each(['git@github.com:', 'ssh://git@github.com:2222/'])(
+    'keeps the origin transport %s for a renamed repository without a matching fetch remote', async prefix => {
+      const target = publish(upstream);
+      git('remote', 'set-url', 'origin', `${prefix}legacy/repo.git`);
+      git('remote', 'set-url', 'upstream', 'https://gitlab.com/parent/repo.git');
+      git('remote', 'set-url', '--push', 'upstream', 'https://github.com/parent/repo.git');
+      git('config', '--unset', `url.${pathToFileURL(root).href}/.insteadOf`);
+      git('config', `url.${pathToFileURL(upstream).href}.insteadOf`, `${prefix}parent/repo.git`);
+
+      const result = await teleportCommand(prUrl, { worktreePath, json: true });
+
+      expect(result.success).toBe(true);
+      expect(git('-C', result.worktreePath!, 'rev-parse', 'HEAD')).toBe(target);
+    },
+  );
+
+  it('checks out a PR on origin independently of --base', async () => {
+    const head = publish(origin);
+    const result = await teleportCommand('#42', { worktreePath, base: 'absent', json: true });
+    expect(result.success).toBe(true);
+    expect(git('-C', result.worktreePath!, 'rev-parse', 'HEAD')).toBe(head);
+  });
+
+  it.each([
+    ['missing', 'absent'],
+    ['offline', 'absent'],
+    ['non-commit', 'absent'],
+    ['fetch failure', 'absent'],
+    ['missing', 'existing'],
+    ['valid', 'existing'],
+    ['valid', 'checked out'],
+  ])('preserves user state on failure (remote: %s, local topic: %s)', async (remote, branch) => {
+    if (remote === 'offline') rmSync(upstream, { recursive: true });
+    if (remote === 'non-commit') git('-C', upstream, 'update-ref', prRef, 'HEAD^{tree}');
+    if (remote === 'valid') publish(upstream);
+    if (remote === 'fetch failure') {
+      // Cache the real head first, then make fetch fail while ls-remote still succeeds.
+      const target = publish(upstream);
+      git('fetch', 'upstream', prRef);
+      git('config', 'fetch.recurseSubmodules', 'invalid');
+      expect(git('ls-remote', '--refs', 'upstream', prRef)).toContain(target);
+      expect(git('rev-parse', 'FETCH_HEAD')).toBe(target);
+    }
+    if (branch === 'existing') git('branch', 'topic');
+    if (branch === 'checked out') git('switch', '-c', 'topic');
+    writeFileSync('note', 'local edits');
+    const branches = git('show-ref', '--heads');
+    const worktrees = git('worktree', 'list', '--porcelain');
+
+    const result = await teleportCommand(prUrl, { worktreePath });
+
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('#42');
+    expect(console.error).toHaveBeenCalledWith(expect.stringContaining(result.error!));
+    expect(console.log).not.toHaveBeenCalledWith(expect.stringContaining('successfully'));
+    expect(git('show-ref', '--heads')).toBe(branches);
+    expect(git('worktree', 'list', '--porcelain')).toBe(worktrees);
+    expect(readFileSync('note', 'utf8')).toBe('local edits');
+    expect(existsSync(join(worktreePath, 'pr/repo-42'))).toBe(false);
+  });
+
+  it('rejects a checkout hook moving the new worktree back to main', async () => {
+    const target = publish(upstream);
+    const base = git('rev-parse', 'HEAD');
+    git('config', 'core.hooksPath', root);
+    writeFileSync(join(root, 'post-checkout'), '#!/bin/sh\ngit update-ref HEAD refs/heads/main\n', { mode: 0o755 });
+
+    const result = await teleportCommand(prUrl, { worktreePath, json: true });
+
+    expect(result.success).toBe(false);
+    expect(result.error).toContain(target);
+    expect(result.error).toContain(base);
+    expect(console.log).not.toHaveBeenCalled();
+  });
+
+  it('reports a missing PR as JSON and exits 1 even if a branch name matches the ref suffix', async () => {
+    // Git can resolve refs/pull/42/head to refs/heads/refs/pull/42/head.
+    publish(upstream, `refs/heads/${prRef}`);
+    publish(origin);
+    vi.stubEnv('OMC_CLI_SKIP_PARSE', '1');
+    const { buildProgram } = await import('../../index.js');
+    const exitCode = process.exitCode;
+    try {
+      process.exitCode = undefined;
+      await buildProgram().parseAsync(['node', 'omc', 'teleport', prUrl, '--path', worktreePath, '--json']);
+      expect(process.exitCode).toBe(1);
+      expect(console.log).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(vi.mocked(console.log).mock.calls[0][0])).toEqual({
+        success: false, error: expect.stringContaining(prRef),
+      });
+      expect(console.error).not.toHaveBeenCalled();
+      expect(git('branch', '--list', 'topic')).toBe('');
+      expect(existsSync(join(worktreePath, 'pr/repo-42'))).toBe(false);
+    } finally {
+      process.exitCode = exitCode;
+    }
+  });
+
+  it.each([
+    ['#19', 'fix/19-issue'],
+    ['search', 'feat/search'],
+  ])('still creates %s from the requested base', async (ref, branch) => {
+    vi.mocked(GitHubProvider.prototype.viewPR).mockReturnValue(null);
+    vi.spyOn(GitHubProvider.prototype, 'viewIssue').mockReturnValue({ title: 'Issue' });
+    const base = publish(origin, 'refs/heads/release');
+    const result = await teleportCommand(ref, { worktreePath, base: 'release', json: true });
+    expect(result).toMatchObject({ success: true, branch });
+    expect(git('-C', result.worktreePath!, 'rev-parse', 'HEAD')).toBe(base);
+  });
+});
