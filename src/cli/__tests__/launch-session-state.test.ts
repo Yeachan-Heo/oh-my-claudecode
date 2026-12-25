@@ -216,6 +216,37 @@ describe('omc launch keeps the session state written into the runtime config dir
     expect(readFileSync(join(profileDir, name, 'session.json'), 'utf-8')).toBe('kept\n');
   });
 
+  it('a session file that vanishes while it is copied is skipped alone and its siblings are kept', async () => {
+    const profileDir = makeProfileDir({});
+    const runtimeDir = prepareOmcLaunchConfigDir(profileDir);
+    rmSync(join(runtimeDir, 'projects'), { force: true });
+    mkdirSync(join(runtimeDir, 'projects', 'p'), { recursive: true });
+    writeFileSync(join(runtimeDir, 'projects', 'p', 'gone.jsonl'), 'gone\n');
+    writeFileSync(join(runtimeDir, 'projects', 'p', 'kept.jsonl'), 'kept\n');
+    vi.resetModules();
+    const actualFs = await vi.importActual<typeof import('fs')>('fs');
+    vi.doMock('fs', () => ({
+      ...actualFs,
+      copyFileSync: (source: string, target: string) => {
+        if (source.endsWith('gone.jsonl')) {
+          throw Object.assign(new Error('ENOENT: no such file'), { code: 'ENOENT' });
+        }
+        return actualFs.copyFileSync(source, target);
+      },
+    }));
+
+    try {
+      const { prepareOmcLaunchConfigDir: prepareWithVanishingFile } = await import('../launch.js');
+      prepareWithVanishingFile(profileDir);
+
+      expect(readFileSync(join(profileDir, 'projects', 'p', 'kept.jsonl'), 'utf-8')).toBe('kept\n');
+      expect(existsSync(join(profileDir, 'projects', 'p', 'gone.jsonl'))).toBe(false);
+    } finally {
+      vi.doUnmock('fs');
+      vi.resetModules();
+    }
+  });
+
   it('an MCP server removed from the base config does not come back on relaunch', () => {
     const profileDir = makeProfileDir({ mcpServers: { base: { command: 'base-mcp' }, gone: { command: 'gone-mcp' } } });
     prepareOmcLaunchConfigDir(profileDir);

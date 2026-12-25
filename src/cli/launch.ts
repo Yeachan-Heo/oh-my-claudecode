@@ -22,6 +22,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'fs';
 import { tmpdir } from 'os';
@@ -584,18 +585,37 @@ function fileSha256(path: string): string | null {
 }
 
 // Copies what the target lacks. It never overwrites or deletes, and symlinks are skipped, so nothing is written
-// through a link into the base dir.
+// through a link into the base dir. A file or dir that vanishes mid-copy is skipped alone; the rest is still copied.
 function copyMissingEntry(source: string, sourceStat: ReturnType<typeof lstatSync>, target: string): void {
-  const targetStat = lstatOrNull(target);
-  if (!targetStat) {
-    cpSync(source, target, { recursive: true, preserveTimestamps: true });
+  if (!sourceStat.isDirectory()) {
+    copyMissingFile(source, sourceStat, target);
     return;
   }
-  if (!sourceStat.isDirectory() || !targetStat.isDirectory()) return;
-  for (const child of readdirSync(source)) {
+  const targetStat = lstatOrNull(target);
+  if (!targetStat) mkdirSync(target);
+  else if (!targetStat.isDirectory()) return;
+  let children: string[];
+  try {
+    children = readdirSync(source);
+  } catch (error) {
+    if (isEnoent(error)) return;
+    throw error;
+  }
+  for (const child of children) {
     const childSource = join(source, child);
     const childStat = lstatOrNull(childSource);
     if (childStat && !childStat.isSymbolicLink()) copyMissingEntry(childSource, childStat, join(target, child));
+  }
+}
+
+function copyMissingFile(source: string, sourceStat: ReturnType<typeof lstatSync>, target: string): void {
+  if (lstatOrNull(target)) return;
+  try {
+    copyFileSync(source, target);
+    utimesSync(target, sourceStat.atime, sourceStat.mtime);
+  } catch (error) {
+    if (!isEnoent(error)) throw error;
+    rmSync(target, { force: true });
   }
 }
 
