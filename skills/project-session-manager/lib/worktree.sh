@@ -136,6 +136,8 @@ psm_disable_worktree_hooks() {
     local worktree_path="$2"
     local ext enabled_by_psm=0
 
+    # Keys remembered by an earlier call must not be restored by this one: a failure before the removal restores nothing.
+    PSM_REMOVED_CORE_KEYS=()
     ext="$(git -C "$local_repo" config --local --type=bool --get extensions.worktreeConfig 2>/dev/null)" || ext=""
     if [[ "$ext" != true ]]; then
         enabled_by_psm=1
