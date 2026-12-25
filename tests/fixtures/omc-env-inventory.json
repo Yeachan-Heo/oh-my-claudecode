@@ -206,6 +206,14 @@
       "class": "public"
     },
     {
+      "name": "OMC_CHANNEL_MEDIA",
+      "class": "public"
+    },
+    {
+      "name": "OMC_CHANNEL_MESSAGE_TOOL",
+      "class": "public"
+    },
+    {
       "name": "OMC_CHANNEL_SOURCES",
       "class": "public"
     },
@@ -243,6 +251,10 @@
     },
     {
       "name": "OMC_CODE_POINTERS_AGENTS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_COMPRESS_STATS",
       "class": "public"
     },
     {
@@ -631,6 +643,10 @@
     },
     {
       "name": "OMC_GRAPH_SIGNAL_CLEANUP",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GRAPH_TARGETS",
       "class": "public"
     },
     {
@@ -1230,6 +1246,14 @@
       "class": "internal"
     },
     {
+      "name": "OMC_NOTIFY_SEND",
+      "class": "public"
+    },
+    {
+      "name": "OMC_NOTIFY_SEND_FILE_IN_PROJECT",
+      "class": "public"
+    },
+    {
       "name": "OMC_NOTIFY_TMUX_TAIL_LINES",
       "class": "internal"
     },
@@ -1256,10 +1280,6 @@
     {
       "name": "OMC_NTFY_TOPIC",
       "class": "internal"
-    },
-    {
-      "name": "OMC_OBSERVATIONS",
-      "class": "public"
     },
     {
       "name": "OMC_OBSERVER",
@@ -1647,6 +1667,10 @@
     },
     {
       "name": "OMC_REVIEW_ROUNDS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_ROOM_EVENTS",
       "class": "internal"
     },
     {

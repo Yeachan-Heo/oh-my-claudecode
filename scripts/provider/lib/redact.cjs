@@ -5,8 +5,9 @@
 // replaced; labels such as "Bearer" or "sk-" stay so the message is still readable.
 // Order matters: narrower patterns run before the generic long-token pattern.
 
+const BEARER_PATTERN = [/\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]'];
 const CREDENTIAL_SHAPE_PATTERNS = [
-  [/\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]'],
+  BEARER_PATTERN,
   [/\b(sk-(?:ant-|proj-)?)[A-Za-z0-9_-]{12,}/g, '$1[REDACTED]'],
   // Stripe-style secret and restricted keys, live and test: the prefix, then 16 or more letters and digits.
   [/\b(sk_live_|sk_test_|rk_live_|rk_test_)[A-Za-z0-9]{16,}/g, '$1[REDACTED]'],
@@ -53,4 +54,10 @@ function maskCredentialShapes(text) {
   return applyPatterns(text, CREDENTIAL_SHAPE_PATTERNS);
 }
 
-module.exports = { mask, maskSpecific, maskCredentialShapes, SECRET_PATTERNS };
+// The credential shapes without the bearer rule: a file masks only the Authorization header (advisor-input.cjs maskFileSecrets), not a bare `bearer <word>`.
+const SHAPE_PATTERNS_EXCEPT_BEARER = CREDENTIAL_SHAPE_PATTERNS.filter((pattern) => pattern !== BEARER_PATTERN);
+function maskCredentialShapesExceptBearer(text) {
+  return applyPatterns(text, SHAPE_PATTERNS_EXCEPT_BEARER);
+}
+
+module.exports = { mask, maskSpecific, maskCredentialShapes, maskCredentialShapesExceptBearer, SECRET_PATTERNS };

@@ -61,8 +61,8 @@ function makeStream(registered: unknown[] = []) {
   return new ChannelStream({
     flags: new Set(['progress']),
     destinations: [telegramDestination({ botToken: '123:TOKEN', chatId: '42' }, fakeHttp)],
-    onDraftSent: (platform, messageId, sessionId, tmuxPaneId) => {
-      registered.push({ platform, messageId, sessionId, tmuxPaneId });
+    onDraftSent: (platform, messageId, sessionId, tmuxPaneId, projectPath) => {
+      registered.push({ platform, messageId, sessionId, tmuxPaneId, projectPath });
     },
   });
 }
@@ -91,7 +91,7 @@ describe('channel stream progress draft over Telegram', () => {
     expect(count('deleteMessage')).toBe(1);
     expect(calls.find((call) => call.method === 'deleteMessage')?.body).toEqual({ chat_id: '42', message_id: 101 });
     expect(existsSync(pointerPath('s1'))).toBe(false);
-    expect(registered).toEqual([{ platform: 'telegram', messageId: '101', sessionId: 's1', tmuxPaneId: '%9' }]);
+    expect(registered).toEqual([{ platform: 'telegram', messageId: '101', sessionId: 's1', tmuxPaneId: '%9', projectPath: proj }]);
   });
 
   it('keeps the draft when the turn ends with an error', async () => {
@@ -770,17 +770,17 @@ describe('channel stream text blocks and the acceptance run over Telegram', () =
   });
 
   it('reports the id of each text block with the pane of its turn, so a reply to it reaches the session', async () => {
-    const sent: Array<[string, string, string, string | null]> = [];
+    const sent: Array<[string, string, string, string | null, string]> = [];
     const stream = new ChannelStream({
       flags: new Set(['blocks']),
       destinations: [telegramDestination({ botToken: '123:TOKEN', chatId: '42' }, fakeHttp)],
-      onBlockSent: (platform, messageId, sessionId, tmuxPaneId) => {
-        sent.push([platform, messageId, sessionId, tmuxPaneId]);
+      onBlockSent: (platform, messageId, sessionId, tmuxPaneId, projectPath) => {
+        sent.push([platform, messageId, sessionId, tmuxPaneId, projectPath]);
       },
     });
     await feed(stream, 'UserPromptSubmit', 'blk', 0);
     await feed(stream, 'Stop', 'blk', 1000, { last_assistant_message: 'final answer' });
-    expect(sent).toEqual([['telegram', '101', 'blk', '%9']]);
+    expect(sent).toEqual([['telegram', '101', 'blk', '%9', proj]]);
   });
 
   it('sends each text block once when more are appended to the transcript during the turn', async () => {

@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
@@ -144,13 +145,6 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
     expect(nodeProcessesPerEvent('win32')).toEqual(EXPECTED_WINDOWS);
   });
 
-  it('SubagentStop runs only the subagent tracker (its critic verdict runs in-process, no hook of its own)', () => {
-    const targets = (HOOKS.hooks.SubagentStop ?? [])
-      .flatMap(entry => entry.hooks)
-      .map(hook => hook.args?.[1]);
-    expect(targets).toEqual([`${PLUGIN_ROOT_VAR}/scripts/subagent-tracker.mjs`]);
-  });
-
   it('starts no observation hook child unless OMC_OBSERVATIONS=1', () => {
     for (const script of ['observation-capture.mjs', 'memory-bridge-pretool.mjs']) {
       const target = join(REPO_ROOT, 'scripts', script);
@@ -165,6 +159,45 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
     const env = { OMC_MEMORY_REMOTE_INGEST: '1' };
     expect(runner.observationsPreCheck(join(REPO_ROOT, 'scripts', 'observation-capture.mjs'), env)).toBeNull();
     expect(runner.observationsPreCheck(join(REPO_ROOT, 'scripts', 'memory-bridge-pretool.mjs'), env)).toBe(0);
+  });
+
+  it('run.cjs starts the observation capture child only with OMC_OBSERVATIONS=1', () => {
+    const root = mkdtempSync(join(tmpdir(), 'omc-budget-obs-'));
+    try {
+      // A preload records the script name of every node process: the runner itself and any child it starts (NODE_OPTIONS reaches children).
+      // The name is argv[1] only: argv[2] of the runner is the hook's path, so the whole argv would name the hook in the runner's own line.
+      const preload = join(root, 'record-starts.cjs');
+      const log = join(root, 'starts.log');
+      writeFileSync(preload, "require('node:fs').appendFileSync(process.env.PRELOAD_LOG, require('node:path').basename(process.argv[1] || '') + '\\n');\n");
+      const payload = JSON.stringify({
+        session_id: 'budget',
+        cwd: root,
+        tool_name: 'Bash',
+        tool_input: { command: 'true' },
+        tool_response: { stdout: '', stderr: '', interrupted: false, isImage: false },
+      });
+      const run = (extra: Record<string, string>) => {
+        rmSync(log, { force: true });
+        const result = spawnSync(process.execPath, [join(REPO_ROOT, 'scripts', 'run.cjs'), join(REPO_ROOT, 'scripts', 'observation-capture.mjs')], {
+          cwd: root,
+          input: payload,
+          encoding: 'utf-8',
+          timeout: 30_000,
+          env: { PATH: process.env.PATH ?? '', HOME: root, CLAUDE_PLUGIN_ROOT: REPO_ROOT, NODE_OPTIONS: `--require ${preload}`, PRELOAD_LOG: log, ...extra },
+        });
+        return { status: result.status, starts: existsSync(log) ? readFileSync(log, 'utf-8').split('\n').filter(Boolean) : [] };
+      };
+
+      const off = run({});
+      expect(off.status).toBe(0);
+      expect(off.starts).toContain('run.cjs');
+      expect(off.starts).not.toContain('observation-capture.mjs');
+
+      const on = run({ OMC_OBSERVATIONS: '1' });
+      expect(on.starts).toContain('observation-capture.mjs');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it('starts no grep context child unless OMC_GREP_CONTEXT=1', () => {

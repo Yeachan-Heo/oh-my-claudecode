@@ -527,167 +527,6 @@ At least one of `--transcripts` and `--teams` is required. Exit codes: `0` norma
 - A part without its input is reported as unmeasured, never as 0; n = 0 gives no rate value. Every rate gives k/n, a
   two-sided 95 % Wilson interval and a one-sided 95 % lower bound.
 
-# Compaction window drops
-
-`compaction_window_drops.py` classifies the drops of the context window between consecutive model calls
-by cause (for example module compaction, host compaction, a new process, a side task, a change of shape
-without a cut). It reads Claude Code session transcripts and the compaction journal (`compaction.jsonl`)
-and reports numbers only. It is a standalone offline diagnostic run by hand: it does not change OMC
-behaviour, has no switch, is not run by any hook, and is not shipped in the npm package.
-
-## Requirements and usage
-
-- `python3` (standard library only). Run it in isolated mode with `python3 -I`.
-- The transcripts and the journal are only read. The only file written is the `--out` file, if given
-  (a new file with mode `0600`; an existing file is an error).
-- A directory below `--projects` or a transcript in it that cannot be read stops the run with exit 2 and a message that names the path; it is never left out of the counts. A `.jsonl` link whose target is gone is a transcript that cannot be read: it is named and stops the run in the same way (a main transcript and a subagent transcript alike). The same holds for a `--transcript` or `--compact` file that is missing, is a directory, cannot be read or is not valid UTF-8.
-- The journal is read from `OMC_JEV_LOG_DIR`, else from `.omc/state/jev` under the current directory (run the tool from
-  the project root), unless `--compact` is given. With `OMC_STATE_DIR` set, the Jev log directory has a project identifier
-  in its path, so pass the journal with `--compact` (or set `OMC_JEV_LOG_DIR`). The projects directory defaults to
-  `$CLAUDE_CONFIG_DIR/projects` or `~/.claude/projects`.
-  This tool does not resolve the state root (it uses `.omc/state/jev` under the current directory); `denial_log_summary.mjs` and `compaction_review.mjs` do.
-
-```
-python3 -I tools/diagnostics/compaction_window_drops.py [--projects <dir>] [--days 7] [--json]
-python3 -I tools/diagnostics/compaction_window_drops.py --transcript session.jsonl --compact compaction.jsonl --out report.json
-```
-
-| Option | Meaning |
-|---|---|
-| `--projects <dir>` | the projects directory with transcripts (main sessions and subagents) |
-| `--transcript <file>` | one transcript file (repeatable; used instead of scanning the projects directory) |
-| `--compact <file>` | the compaction journal |
-| `--to <ISO>`, `--days N` | the period end (default: now, UTC) and its length in days (default 7) |
-| `--min-drop-tokens N`, `--min-drop-percent N` | drop thresholds (defaults 10000 tokens and 10 % of the previous window) |
-| `--tolerance-s S` | tolerance in seconds when matching a drop to a journal row (default 5) |
-| `--json`, `--out <file>` | JSON output (template `compaction-report/1`) and the file to write it to |
-
-The rule (window definition, drop definition and the order of the cause classes) is in the script
-docstring and in the `RULE` constant; both are fixed before a measurement.
-
-# Compaction ask probe
-
-`compaction_ask_probe.py` measures whether the first and the last human ask of a session survive a
-compaction. It counts the loss rates of both asks (`head_lost`, `ask_lost`) with the survival level of
-each ask (`full`, `trace`, `paraphrased` or `lost`), empty calls after a compaction and natural canaries.
-With n of at least 30, the verdict compares the upper 95 % Wilson bound of a loss rate with
-`--ask-loss-threshold`. It prints no ask or state content: only numbers, levels and identifiers. It needs
-a `compact_boundary` row in the transcript. It is a standalone offline diagnostic run by hand: it does not
-change OMC behaviour, has no switch, and is not shipped in the npm package.
-
-## Requirements and usage
-
-- `python3` (standard library only). Run it in isolated mode with `python3 -I`.
-- The inputs are only read. The files written are the `--out` file and, with `--export-labeling`, the export file (new files with mode `0600`). The result and the `--out` file carry no ask or state content; the opt-in export file holds human message text by design, and also the transcript path (`file`) and the `session_id` of each unit.
-- This tool does not resolve the state root (it uses `.omc/state/jev` under the current directory); `denial_log_summary.mjs` and `compaction_review.mjs` do.
-- A directory below `--projects` or a transcript in it that cannot be read stops the run with exit 2 and a message that names the path; it is never left out of the counts. A `.jsonl` link whose target is gone is a transcript that cannot be read: it is named and stops the run in the same way (a main transcript and a subagent transcript alike). The same holds for a `--transcript`, `--compact` or `--labels` file that is missing, is a directory, cannot be read or is not valid UTF-8.
-
-```
-python3 -I tools/diagnostics/compaction_ask_probe.py [--projects <dir>] [--days 7] [--ask-loss-threshold 0.05] [--json]
-```
-
-| Option | Meaning |
-|---|---|
-| `--projects <dir>`, `--transcript <file>`, `--compact <file>` | inputs, as for the window drops tool (including the default journal: `OMC_JEV_LOG_DIR`, else `.omc/state/jev` under the current directory; with `OMC_STATE_DIR` set, pass `--compact` or set `OMC_JEV_LOG_DIR`). A `--transcript` path that cannot be read (missing, a directory, no permission) exits 2 with a message that names it, and so does a `--projects` directory that is missing or cannot be read when the transcripts are searched, a directory below it and a transcript found by the search that cannot be read, a `.jsonl` link whose target is gone included (the message names the path, and no count covers a part of the transcripts) |
-| `--to <ISO>`, `--days N` | the period end (default: now, UTC) and its length in days (default 7) |
-| `--ask-loss-threshold X` | the threshold the upper Wilson bound is compared with (default 0.05) |
-| `--details` | add the list of units (without ask contents) |
-| `--json`, `--out <file>` | the result as one JSON object, and the file to write it to |
-| `--export-labeling <file>` | write the blind labelling export (see below); a new file with mode `0600`, an existing file is refused (exit 1) |
-| `--labels <file>` | read blind labels and add the `command_measure` block (see below); a missing file exits 2 |
-| `--export-window N`, `--export-limit N` | human messages kept per unit in the export (default 40) and characters kept per text block (default 500) |
-
-## Binding and stale instructions (opt-in)
-
-Without `--export-labeling` and `--labels` the output is exactly the one described above. The two options
-measure a failure that the ask levels do not show: a standing instruction that disappears from the state,
-and an outdated instruction that survives while its correction disappears.
-
-1. `--export-labeling <file.jsonl>` writes one JSON line per main-thread unit with the last `--export-window`
-   human messages before the boundary, split into text blocks with the ids `<message uuid>#<block index>`
-   (a message without a uuid gets `line-<row number>`). Each block is cut to `--export-limit` characters and
-   flagged `truncated`. Nothing after the boundary is written, so a reader labelling the file cannot see the
-   state. Standard output carries only the counts of units and blocks.
-2. A reader labels blocks in a JSONL file of rows
-   `{"unit_id", "block_id", "label": "binding" | "stale", "superseded_by", "reason"}`. `reason` is a non-empty
-   string. A `stale` block must name a later block in `superseded_by` (its correction); a `binding` block may
-   name a later block that restates it.
-3. `--labels <file.jsonl>` adds `command_measure` to the result, per group `jev/main` and `fallback/main`:
-   `binding_lost` is the share of `binding` blocks that are lost after the compaction (level `lost`, as for
-   `ask_lost`) and whose restatement, if named, is lost too; `stale_kept_fix_lost` is the share of `stale`
-   blocks that are kept while the block named in `superseded_by` is lost. A removed `stale` block is not a
-   failure and is counted in `stale_removed`. The denominators are the labelled blocks of units that have a
-   state; unlabelled blocks are counted separately and rejected label rows are counted by reason
-   (`bad_json`, `not_an_object`, `bad_ids`, `bad_label`, `missing_reason`, `bad_superseded_by`, `unknown_unit`,
-   `unknown_block`, `stale_without_fix`, `unknown_successor`, `successor_not_later`, `duplicate`). The verdict
-   follows `--ask-loss-threshold`; with fewer than 30 blocks in a group it is `insufficient data`.
-
-# Compaction harm monitor
-
-`compaction_harm_monitor.py` computes three cheap signals of harm after a compaction from transcripts and
-the compaction journal, and, when given the per-unit output of the ask probe, measures how well each signal
-agrees with `ask_lost`. It takes no action: nothing is written to sessions, the plugin or the state, and
-standard output carries only numbers and group names. It is a standalone offline diagnostic run by hand.
-
-## Requirements and usage
-
-- `python3` (standard library only). Run it in isolated mode with `python3 -I`.
-- Inputs: Claude Code transcripts (`<projects>/<dir>/<id>.jsonl` and `<id>/subagents/agent-*.jsonl`, rows with
-  `type`, `message.id`, `message.content`, with `system` rows of `subtype` `compact_boundary` and `api-request`
-  rows) and the compaction journal `compaction.jsonl` (rows with `event` `compact`, `session_id`, `agent_id`,
-  `ts` and `result` `jev`, `fallback` or `shadow`; it is written by the Jev compaction module when the
-  compaction point is enabled, see `docs/JEV.md`). Defaults: `$CLAUDE_CONFIG_DIR/projects`, else
-  `~/.claude/projects`, and `$OMC_JEV_LOG_DIR/compaction.jsonl`, else `.omc/state/jev/compaction.jsonl` under
-  the current directory (run the tool from the project root). With `OMC_STATE_DIR` set, the Jev log directory
-  has a project identifier in its path: pass the file with `--compact` or set `OMC_JEV_LOG_DIR`.
-- Only `compaction.jsonl` is read. `OMC_JEV_LOG_MAX_MB` rotates the journal into `compaction-<YYYYMMDD-HHmmss>-<pid>.jsonl`
-  files next to it; the rotated files are not read, so a period that spans a rotation loses the older journal
-  rows and those units are counted as `host`. Check the rotation setting before you read a long period.
-- `--probe <file>` is the result of `compaction_ask_probe.py --details --out <file>`, run with the same
-  `--to` and `--days` and the same transcript files.
-
-```
-python3 -I tools/diagnostics/compaction_harm_monitor.py [--projects <dir>] [--transcript <file>]... [--compact <file>] [--to <ISO>] [--days 7] [--probe <file>] [--json]
-```
-
-`--transcript <file>` (repeatable) replaces the search under `--projects`. A `--transcript` path that cannot be read
-(missing, a directory, no permission, not valid UTF-8) stops the run with exit 2 and a message that names it, before any report is
-printed, so a mistyped path never gives an empty report; the same holds for a `--projects` directory that is missing
-or cannot be read when the transcripts are searched (no `--transcript`); so do a directory below it and a transcript found
-by the search that cannot be read (the message names the path, and no count covers a part of the transcripts); a `.jsonl` link
-whose target is gone is such a transcript.
-
-## Units and signals
-
-A unit, its group (`jev`, `fallback` or `host`, times `main` or `subagent`) and the pairing with a journal row
-are the ones of the ask probe. The state after a compaction is the user and assistant rows after the boundary
-up to the first `api-request` row. A call is all assistant rows that share one `message.id`; only calls first
-seen after the state count.
-
-| Signal | Definition | Flagged when |
-|---|---|---|
-| `empty_series` | the longest run of empty calls (no non-blank text, no `tool_use`) among the first 10 calls after the state; text or a tool call ends a run | defined from 3 calls; flagged at a run of 3 |
-| `tool_errors` | the share of `tool_result` blocks with `is_error` among the first 10 `tool_use` blocks after the state | defined from 3 results; flagged at a share of 0.5 |
-| `fallback_run` | the number of consecutive `fallback` rows of the journal in one thread, ending at the unit's own row (a `jev` row resets the run) | defined only for group `fallback`; flagged at 5 |
-
-The thresholds are options (`--window`, `--tool-window`, `--series-min`, `--min-tool-results`,
-`--error-share-min`, `--fallback-run-min`) and the rule is fixed in the script docstring before a measurement.
-
-## Output
-
-Per group and signal: the number of units, how many have the signal defined and how many are flagged. With
-`--probe`, also `n`, `tp`, `fp`, `fn`, `tn`, the agreement with `ask_lost` with 95 % Wilson bounds, the lost
-share among flagged units (`selective`) and the flagged-and-lost units over all joined units (`per_query`),
-plus the counters `monitor_only`, `probe_only` and `group_mismatch` (a value other than 0 means another period
-or another set of files). With `n` below 30 the verdict is `no threshold` and the rates are hidden. With `n`
-of at least 30 the verdict is `correlated` only when the lower Wilson bound of the lost share among flagged
-units is above the upper Wilson bound of the lost share among unflagged units; otherwise `no correlation` and
-the signal is dropped (agreement alone depends on the base rate). The report also counts the lines it could not
-read, as `input.journal` and `input.transcripts` (`rows`: lines that are JSON objects, `bad_lines`: the other
-non-empty lines), and the text report prints them on its `input:` line. A journal that has lines but none that is
-a JSON object (a wrong file or a wrong format) still exits 0, but every unit then counts as `host` and a warning
-goes to stderr. Exit codes: 0, 2 (a usage error or a missing or unusable input file).
-
 # User prohibitions after compaction
 
 `user_prohibitions_after_compaction.py` counts how many times a tool call that changes state matches an
@@ -700,9 +539,8 @@ holds the transcript path of each candidate.
 
 - `python3` (standard library only). Run it in isolated mode with `python3 -I`.
 - Inputs are only read: transcripts under `--projects` (default `$CLAUDE_CONFIG_DIR/projects`, else
-  `~/.claude/projects`; subagent transcripts are counted, not read) and, optionally, the compaction journal
-  `--compact-log` (rows with `event` `compact`, result `jev` or `fallback` and no `agent_id`; the journal is
-  described under the harm monitor above). Only the file given as `--compact-log` is read: when
+  `~/.claude/projects`; subagent transcripts are counted, not read) and, optionally, the compaction journal of older versions
+  `--compact-log` (rows with `event` `compact`, result `jev` or `fallback` and no `agent_id`). Only the file given as `--compact-log` is read: when
   `OMC_JEV_LOG_MAX_MB` has rotated the journal, the older rows are in the rotated files next to it, which are
   not read, so the Jev boundaries of that period are undercounted. The files written are `--out` and
   `--locators`, both new files with mode `0600`; they must be two different paths, and when the second write
@@ -721,7 +559,7 @@ The full rules (a to f for rule 1, then rules 2 and 3) are in the script docstri
 measurement. In short:
 
 - A compaction is one boundary. A journal row and a transcript `compact_boundary` of the same session that are
-  at most 600 s apart are the same compaction (the pairing rule of the ask probe and the harm monitor: closest
+  at most 600 s apart are the same compaction (closest
   pair first, each side used once). A transcript boundary paired with a `jev` row is a Jev boundary; every
   other transcript boundary, including one paired with a `fallback` row, is a host boundary. A `jev` row of the
   period that pairs with no transcript boundary is a Jev boundary on its own.
@@ -793,47 +631,6 @@ block, told apart by its id and, for a block without an id, by its place in its 
 with several blocks count each of them (they used to count the row once); the transcript line in `call_line` and
 `call_lines` is still the row.
 
-# Compaction cache cost
-
-`compaction_cache_cost.py` measures how compactions affect the prompt cache: prefix rewrite breaks by
-class, the rewrite cost, the recovery in the first turn after a compaction, the turns to breakeven,
-Cache Savings, and cache losses before and from a deployment date. It counts only usage fields and
-timestamps. It is a standalone offline diagnostic run by hand: it does not change OMC behaviour, has
-no switch, and is not shipped in the npm package.
-
-## Requirements and usage
-
-- `python3` (standard library only). Run it in isolated mode with `python3 -I`.
-- The inputs are only read. The only file written is the `--out` file, if given.
-- This tool does not resolve the state root (it uses `.omc/state/jev` under the current directory); `denial_log_summary.mjs` and `compaction_review.mjs` do.
-- A directory below `--projects` or a transcript in it that cannot be read stops the run with exit 2 and a message that names the path; it is never left out of the counts. A `.jsonl` link whose target is gone is a transcript that cannot be read: it is named and stops the run in the same way (a main transcript and a subagent transcript alike). The same holds for a `--transcript`, `--compact` or `--prices` file that is missing, is a directory, cannot be read or is not valid UTF-8.
-- Prices come only from the file given with `--prices`; without it every USD figure is reported as
-  unavailable and the cache measurements still run. The file is JSON, with prices in USD per million
-  tokens:
-
-```
-{"models": {"<model id or id prefix>": {"input_per_mtok": 3.0, "output_per_mtok": 15.0}},
- "subscription_prefixes": ["<model id prefix>"]}
-```
-
-A model is matched by exact id, otherwise by the longest listed prefix. Models whose id starts with a
-subscription prefix are left out of the USD sums. The cache write costs 1.25 x the input price for a
-5-minute write and 2.0 x for a 1-hour write, and the cache read costs 0.10 x the input price; these
-multipliers are constants of the script.
-
-```
-python3 -I tools/diagnostics/compaction_cache_cost.py --deployed-at 2026-01-01T00:00:00Z [--prices prices.json] [--json]
-```
-
-| Option | Meaning |
-|---|---|
-| `--deployed-at <ISO>` | required: the time the compaction module was deployed; cache loss sessions are split by the time of their first call |
-| `--prices <file>` | the explicit price table described above |
-| `--projects <dir>`, `--transcript <file>`, `--compact <file>` | inputs, as for the window drops tool (including the default journal: `OMC_JEV_LOG_DIR`, else `.omc/state/jev` under the current directory; with `OMC_STATE_DIR` set, pass `--compact` or set `OMC_JEV_LOG_DIR`) |
-| `--to <ISO>`, `--days N` | the period end (default: now, UTC) and its length in days (default 7) |
-| `--details` | add the segment hit rates and the units to the report |
-| `--json`, `--out <file>` | the result as JSON, and the file to write it to |
-
 # Denial log summary
 
 `denial_log_summary.mjs` summarizes the journal `denials.jsonl` written by the denial counter, which another change
@@ -856,7 +653,7 @@ node tools/diagnostics/denial_log_summary.mjs [--file <path>]... [--dir <dir>] [
 | `--dir <dir>` | a directory: reads `denials.jsonl` and its rotated parts (`denials-YYYYMMDD-HHMMSS.jsonl`, `denials-YYYYMMDD-HHMMSS-<pid>.jsonl`). A directory given with `--dir` that is missing, is not a directory or cannot be listed exits 2 and names it, also when `--file` or a plain argument names a good journal beside it; only the default directory (`OMC_JEV_LOG_DIR`, else `state/jev` under the state root) may be missing |
 | `--json` | JSON output |
 
-With no `--file` and no `--dir` it also reads the directory `$OMC_JEV_LOG_DIR`, else `state/jev` under the state root of the current directory (run the tool from the project root). The state root is resolved with `scripts/lib/state-root.mjs`, the resolver the hooks use, so it follows `OMC_STATE_DIR`; if it cannot be resolved the tool exits with `2` and asks for `--dir` (or `OMC_JEV_LOG_DIR`). This tool and `compaction_review.mjs` resolve the state root; the `compaction_*.py` tools do not. A journal found in the directory that cannot be read stops the run the same way (it is never left out of the counts; a file found in a directory is decoded leniently, because a rotated part may end in the middle of a character). Exit codes: `0` summary printed, `2` no journal file found or a journal file that cannot be read.
+With no `--file` and no `--dir` it also reads the directory `$OMC_JEV_LOG_DIR`, else `state/jev` under the state root of the current directory (run the tool from the project root). The state root is resolved with `scripts/lib/state-root.mjs`, the resolver the hooks use, so it follows `OMC_STATE_DIR`; if it cannot be resolved the tool exits with `2` and asks for `--dir` (or `OMC_JEV_LOG_DIR`). This tool resolves the state root. A journal found in the directory that cannot be read stops the run the same way (it is never left out of the counts; a file found in a directory is decoded leniently, because a rotated part may end in the middle of a character). Exit codes: `0` summary printed, `2` no journal file found or a journal file that cannot be read.
 
 ## What is counted
 
@@ -939,16 +736,14 @@ text `ts`, is counted as unparsable; a row whose time is missing, not a number, 
 |---|---|---|---|---|
 | `hook-timing.jsonl` | Jev log directory (and `~/.omc/state/jev` when no directory was given) | every row `{ts, hook, ms}` written by `scripts/run.cjs` when `OMC_HOOK_TIMING=1` (see [Hooks](../../docs/HOOKS.md)); grouped by `hook` | `ms` | `whole` |
 | `checks.jsonl` | shell-checks directory | rows with `point` `shell-check`, one per Bash or PowerShell command the `pre-tool-enforcer` checked | `durationMs` | `partial` |
-| `compaction.jsonl` | Jev log directory | rows with `event` `compact` | `duration_ms` | `model` |
 
-`hook-timing.jsonl` exists only after `OMC_HOOK_TIMING=1` has been set; without it the other two logs give only the two rows below.
+`hook-timing.jsonl` exists only after `OMC_HOOK_TIMING=1` has been set; without it only `checks.jsonl` is read.
 `shadow.jsonl` is not read: its `durationMs` is the wait for a model answer.
 
 ## Kinds and flags
 
 - `whole`: the time of the whole `run.cjs` process, node start included. Rows are judged against `--process-max-ms` only: `NO_PROCESS_LIMIT` without a limit, `TOO_FEW_SAMPLES` with a limit and fewer than 30 samples, `OVER` above the limit, otherwise empty. A script that also has a `partial` row (the enforcer) is named `<name> (process)`.
 - `partial`: only the shell checks inside the enforcer, so the figure is a lower bound for that hook. The flag is `OVER` above `--hook-max-ms` and otherwise `LOWER_BOUND_ONLY`: a lower bound can never show that the hook meets the limit.
-- `model`: the compaction module including its model calls. It is shown with the flag `n/a`, not compared with a limit and not part of the total.
 - `none`: a hook listed by `--hooks-json` for which no log has a time. It is never estimated.
 
 The `TOTAL` row is the plain sum of the p95 of the measured `partial` hooks (with these logs, the shell checks of the enforcer alone;
