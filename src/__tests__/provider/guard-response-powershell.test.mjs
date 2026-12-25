@@ -100,3 +100,49 @@ describe('PowerShell write cmdlets and redirections to protected paths', () => {
     expect(powershell(command)).toBe(null);
   });
 });
+
+describe('PowerShell Compress-Archive sources and long texts', () => {
+  const LONG = 'lorem ipsum '.repeat(25); // 300 characters with spaces
+  const LONG_COMPONENT = 'a'.repeat(256); // one component of 256 bytes
+
+  it.each([
+    'Compress-Archive -Path .git -DestinationPath b.zip',
+    'Compress-Archive -LiteralPath .git -DestinationPath b.zip',
+  ])('lets %s through: the -Path value names no written file', (command) => {
+    expect(isDenied(command)).toBe(false);
+  });
+
+  it.each([
+    'Compress-Archive -Path src -DestinationPath .git\\hooks',
+    'Compress-Archive -Path $(Remove-Item .git/hooks/pre-commit) -DestinationPath b.zip',
+    'Compress-Archive -Path .git -DestinationPath b.zip; Remove-Item .git/hooks/pre-commit',
+    'Remove-Item -Path .git/hooks <# compress-archive #>',
+  ])('denies %s', (command) => {
+    expect(isDenied(command)).toBe(true);
+  });
+
+  it('lets a 300-character text with spaces pass in a Set-Content of notes.md', () => {
+    expect(isDenied(`Set-Content notes.md "${LONG}"`)).toBe(false);
+  });
+
+  it('lets a quoted text with one 256-byte component among other words pass', () => {
+    expect(isDenied(`Set-Content notes.md "opis ${LONG_COMPONENT} z innymi słowami"`)).toBe(false);
+  });
+
+  it('lets a 256-byte word pass as a value, and a 255-byte word too', () => {
+    expect(isDenied(`Set-Content notes.md ${LONG_COMPONENT}`)).toBe(false);
+    expect(isDenied(`Set-Content notes.md ${'a'.repeat(255)}`)).toBe(false);
+  });
+
+  it('lets a here-string with a paragraph pass', () => {
+    expect(isDenied('Set-Content notes.md @"\nPierwszy akapit opisu.\n\nDrugi akapit: bez ścieżek.\n"@')).toBe(false);
+  });
+
+  it('lets git commit -m with the word move and a long description pass', () => {
+    expect(isDenied(`git commit -m "move: ${LONG}"`)).toBe(false);
+  });
+
+  it('denies a 300-character text written to a .git hook', () => {
+    expect(isDenied(`Set-Content .git\\hooks\\pre-commit "${LONG}"`)).toBe(true);
+  });
+});

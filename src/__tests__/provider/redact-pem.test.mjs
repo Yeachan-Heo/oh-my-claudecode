@@ -38,4 +38,19 @@ describe('PEM private key blocks are masked without losing the text around them'
     expect(masked).toBe('[REDACTED]\n\n\n\nafter\n');
     expect(masked.split('\n')).toHaveLength(text.split('\n').length);
   });
+
+  it('a PEM header followed by 80 000 spaces is masked in under one second', () => {
+    const started = Date.now();
+    const masked = mask(`-----BEGIN PRIVATE KEY-----${' '.repeat(80000)}`);
+    expect(Date.now() - started).toBeLessThan(1000);
+    expect(masked).toContain('[REDACTED]');
+  });
+
+  it('a PEM header between 80 000 spaces on each side is masked in under one second', () => {
+    const started = Date.now();
+    const masked = mask(`${' '.repeat(80000)}\n-----BEGIN PRIVATE KEY-----${' '.repeat(80000)}\nafter\n`);
+    expect(Date.now() - started).toBeLessThan(1000);
+    expect(masked).toContain('[REDACTED]');
+    expect(masked.endsWith('\nafter\n')).toBe(true);
+  });
 });
