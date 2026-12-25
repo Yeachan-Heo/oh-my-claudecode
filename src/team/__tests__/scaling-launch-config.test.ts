@@ -947,6 +947,39 @@ describe('scaleUp launch config', () => {
     expect(tmuxSessionMocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
   });
 
+  // A worktree worker of a host scale-up gets the leader cwd in its argv, so the sandbox grants the team state root it writes to.
+  it('passes the leader cwd to the argv of a host scale-up worktree worker', async () => {
+    modelContractMocks.buildWorkerArgv.mockReturnValue(['/usr/bin/codex']);
+    config = makeConfig({ agent_type: 'codex', worktree_mode: 'named' });
+    gitWorktreeMocks.ensureWorkerWorktree.mockReturnValue({
+      path: createWorkerWorktreeDir(cwd),
+      branch: 'omc-team/demo-team/worker-1',
+      workerName: 'worker-1',
+      teamName: 'demo-team',
+      createdAt: new Date().toISOString(),
+      repoRoot: resolve(cwd),
+      mode: 'named',
+      detached: false,
+      created: true,
+      reused: false,
+    });
+
+    const result = await scaleUp(
+      'demo-team',
+      1,
+      'codex',
+      [{ subject: 'demo', description: 'demo task' }],
+      cwd,
+      { OMC_TEAM_SCALING_ENABLED: '1' } as NodeJS.ProcessEnv,
+    );
+
+    expect(result).toMatchObject({ ok: true, newWorkerCount: 1 });
+    expect(modelContractMocks.buildWorkerArgv).toHaveBeenCalledWith(
+      'codex',
+      expect.objectContaining({ leaderCwd: expect.any(String) }),
+    );
+  });
+
   // The team PR flow is the team's stored decision: a scale-up worker gets the flag in its pane env and the publish step in its overlay
   // only when the team stored the base branch, whatever the caller's environment says.
   it.each([

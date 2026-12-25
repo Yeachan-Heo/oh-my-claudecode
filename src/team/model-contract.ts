@@ -553,24 +553,13 @@ function realpathOfNearestAncestor(path: string): string {
 }
 
 /**
- * Directories a workspace-write Codex worker must write outside its cwd, in grant order: the team state root, the
- * worktree's own git dir (index, HEAD, per-worktree logs) when it differs from the common git dir, and the shared
- * object, ref and log stores. The common git dir as a whole is never granted, since its hooks and config would run
- * under the leader's git. Anything under cwd is already writable and is skipped.
+ * The team state root, granted with --add-dir when it lies outside the workspace-write cwd. No git directory is
+ * granted: a write under the common git dir (objects, refs, hooks, config) would let the worker run code under the
+ * leader's git, so the worker cannot commit and the leader takes its changes.
  */
 function sandboxWritableDirFlags(config: WorkerLaunchConfig): string[] {
-  const leaderCwd = config.leaderCwd ?? config.cwd;
-  const dirs = [teamStateRoot(leaderCwd, config.teamName)];
-  const gitDir = resolveGitRevPath(config.cwd, '--git-dir');
-  const commonDir = resolveGitRevPath(config.cwd, '--git-common-dir');
-  if (gitDir && commonDir && gitDir !== commonDir) dirs.push(gitDir);
-  if (commonDir) {
-    for (const name of ['objects', 'refs', 'logs']) {
-      const dir = join(commonDir, name);
-      if (existsSync(dir)) dirs.push(dir);
-    }
-  }
-  return dirs.filter((dir) => !isInsideDir(dir, config.cwd)).flatMap((dir) => ['--add-dir', dir]);
+  const stateRoot = teamStateRoot(config.leaderCwd ?? config.cwd, config.teamName);
+  return isInsideDir(stateRoot, config.cwd) ? [] : ['--add-dir', stateRoot];
 }
 
 export function buildLaunchArgs(agentType: CliAgentType, config: WorkerLaunchConfig): string[] {

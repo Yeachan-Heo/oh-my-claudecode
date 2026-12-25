@@ -818,7 +818,7 @@ OMC_INFER=1 omc infer list --json
 
 ### `omc team` (CLI runtime surface)
 
-- With `OMC_SANDBOX_MODE` set, a team worker whose CLI cannot enforce that sandbox refuses to start with an error naming the CLI and the mode; only Codex enforces it. Under `workspace-write`, Codex may write to its working directory; directories outside it are granted with `--add-dir` only for the team state directory, the git directory of its worktree, and the repository's objects, refs and logs. Git hooks and config in the common git directory are not writable.
+- With `OMC_SANDBOX_MODE` set, a team worker whose CLI cannot enforce that sandbox refuses to start with an error naming the CLI and the mode; only Codex enforces it. Under `workspace-write`, Codex may write to its working directory and, when the team state directory lies outside it, to that directory (granted with `--add-dir`). No git directory is granted: a worker cannot write git metadata, so it cannot commit. Committing its pending work is done by the team outside the sandbox.
 
 ```bash
 omc team 2:codex "review auth flow"
