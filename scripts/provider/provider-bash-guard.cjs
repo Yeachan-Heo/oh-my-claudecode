@@ -1706,7 +1706,9 @@ function canonicalPath(path, { pathApi = nodePath, lstat = lstatSync, readlink =
 }
 // The two forms of a path that the rules compare: the lexical one (~ and $HOME expanded, `..` collapsed as written) and the real one (links followed).
 // A protected file or directory that is itself a link (a dotfiles layout) is matched by its own name in the lexical form and by its target in the real form.
-const formsOf = (path) => [resolve(path), canonicalPath(path)];
+// On Windows the rules below split and prefix paths on "/"; a backslash is a separator there and an ordinary character elsewhere.
+const posix = (p) => (process.platform === 'win32' ? String(p).replace(/\\/g, '/') : p);
+const formsOf = (path) => [posix(resolve(path)), posix(canonicalPath(path))];
 const pathForms = (path, home) => formsOf(String(path).replace(/^~(?=\/|$)/, home).replace(/\$\{?HOME\}?/g, home));
 const isSettingsName = (name) => name.startsWith('settings') && name.endsWith('.json');
 // A settings file of a config directory that is itself a link (a dotfiles layout): the real file it points to is protected too, whatever its directory.
@@ -2300,8 +2302,8 @@ function fileReason(input, config = guardConfig(), env = process.env) {
   const base = root || (config.scope === 'credentials' ? process.cwd() : null); // an account session resolves a relative path against the directory of the hook
   const absolute = isAbsolute(raw) ? raw : base ? `${base}/${raw}` : null; // not join: it would collapse `..` before a link in the path is followed
   if (!absolute) return null;
-  const lexical = resolve(absolute);
-  const path = canonicalPath(absolute);
+  const lexical = posix(resolve(absolute));
+  const path = posix(canonicalPath(absolute));
   // both forms: a credential file that is itself a link is matched by its own name (lexical) and by its target (real)
   if (config.fileCredentials.some((re) => re.test(lexical) || re.test(path))) return 'reading credential files (the login of the host, copies of the session settings, provider key and profile files, process environments)';
   if (config.scope === 'credentials') { // an account session: the path rules are the executor's, but a parent of a credential file is refused
@@ -2313,14 +2315,14 @@ function fileReason(input, config = guardConfig(), env = process.env) {
   // and move the boundary to wherever the link points. It is the canonical root pinned by the trusted setup (OMC_PROVIDER_FILE_ROOT_REAL), else the root as written: a task
   // directory that is a link, or lies under one, is then refused unless it is pinned, as before the canonical form of a path was compared.
   const pinned = typeof env.OMC_PROVIDER_FILE_ROOT_REAL === 'string' && env.OMC_PROVIDER_FILE_ROOT_REAL ? env.OMC_PROVIDER_FILE_ROOT_REAL : null;
-  const boundary = pinned ? resolve(pinned) : resolve(root);
+  const boundary = pinned ? posix(resolve(pinned)) : posix(resolve(root));
   if (!underDirectory(path, boundary)) return `path outside the task directory (${root})`;
   const hasForbidden = (candidate, base) => {
     if (!underDirectory(candidate, base)) return false;
     const relative = candidate.slice(base.replace(/\/+$/, '').length).replace(/^\/+/, '');
     return relative.split('/').some((x) => FORBIDDEN_COMPONENTS.has(x));
   };
-  const lexicalBoundary = resolve(root);
+  const lexicalBoundary = posix(resolve(root));
   if (hasForbidden(path, boundary) || hasForbidden(lexical, lexicalBoundary) || hasForbidden(lexical, boundary)) return 'path in a .git, .claude or .omc directory (shared repository state and session configuration; the task directory only)';
   return null;
 }
