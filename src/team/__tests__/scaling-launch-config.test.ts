@@ -415,6 +415,7 @@ describe('scaleUp launch config', () => {
       teamName: 'demo-team',
       workerName: 'worker-1',
       cwd: resolve(cwd),
+      leaderCwd: resolve(cwd),
       resolvedBinaryPath: workerArgv[0],
     });
     expect(tmuxSessionMocks.spawnOwnedWorkerInPane).toHaveBeenCalledWith(
