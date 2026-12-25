@@ -373,6 +373,53 @@ describe('public boundary lock: external rules file', () => {
     expect(reasonOf(runHook('Write', { file_path: join(repo, 'public-boundary-rules.json'), content: '{}' }))).toContain('rules-locked');
   });
 
+  const sandboxRun = (code: string) =>
+    runHook('mcp__plugin_oh-my-claudecode_t__sandbox_run', { language: 'bash', code });
+  const sandboxBatch = (commands: string[]) => runHook('mcp__plugin_oh-my-claudecode_t__sandbox_batch', { commands });
+
+  it('denies a sandbox_run program that rewrites the external rules file', () => {
+    writeRules({ orgMarkers: [] });
+    startSession();
+    expect(reasonOf(sandboxRun(`echo '{}' > ${rulesPath}`))).toContain('rules-locked');
+  });
+
+  it('denies a sandbox_batch call whose second program rewrites the external rules file', () => {
+    writeRules({ orgMarkers: [] });
+    startSession();
+    expect(reasonOf(sandboxBatch(['ls', `echo '{}' > ${rulesPath}`]))).toContain('rules-locked');
+  });
+
+  it('reads a sandbox program from the project root too, when the session is in a subdirectory', () => {
+    writeRules({ orgMarkers: [] });
+    startSession();
+    const sub = join(repo, 'sub');
+    mkdirSync(sub, { recursive: true });
+    try {
+      // The relative path reaches the rules file from the project root only.
+      const input = { language: 'bash', code: 'echo x > ../rules/public-rules.json' };
+      const result = runHook('mcp__plugin_oh-my-claudecode_t__sandbox_run', input, lockEnv(), false, sub);
+      expect(reasonOf(result)).toContain('rules-locked');
+    } finally {
+      rmSync(sub, { recursive: true, force: true });
+    }
+  });
+
+  it('allows a harmless sandbox_run program and sandbox_batch call under the lock', () => {
+    writeRules({ orgMarkers: [] });
+    startSession();
+    expect(reasonOf(sandboxRun('ls'))).toBeNull();
+    expect(reasonOf(sandboxBatch(['ls', 'git status']))).toBeNull();
+  });
+
+  it('denies a sandbox send with rules-changed when the external file changes after SessionStart', () => {
+    writeRules({ orgMarkers: ['Projekt-Tajny'] });
+    startSession();
+    writeRules({ orgMarkers: [] });
+    const send = 'gh pr comment 5 --body "Projekt-Tajny"';
+    expect(reasonOf(sandboxRun(send))).toContain('rules-changed');
+    expect(reasonOf(sandboxBatch(['ls', send]))).toContain('rules-changed');
+  });
+
   it('does not take an empty configuration name for a rules file, so a plain command is not denied', () => {
     const denial = publicBoundaryLockDenial({
       toolName: 'Bash',
@@ -401,6 +448,42 @@ describe('public boundary lock: external rules file', () => {
     expect(reasonOf(bash('cat .omc-config.json', lockEnv(off)))).toBeNull();
     expect(reasonOf(bash('omc public-check --accept-rules', lockEnv(off)))).toBeNull();
     expect(reasonOf(runHook('Write', { file_path: join(repo, 'public-boundary-rules.json'), content: '{}' }, lockEnv(off)))).toBeNull();
+  });
+});
+
+describe('public boundary lock: sandbox runs', () => {
+  const SANDBOX_RUN = 'mcp__t__sandbox_run';
+  const SANDBOX_BATCH = 'mcp__t__sandbox_batch';
+
+  it('denies a sandbox_batch program that writes the configuration file with rules-locked', () => {
+    writeRules({ orgMarkers: [] });
+    startSession();
+    const config = join(configDir, '.omc-config.json');
+    expect(reasonOf(runHook(SANDBOX_BATCH, { commands: ['ls', `echo {} > ${config}`] }))).toContain('rules-locked');
+  });
+
+  it('denies a sandbox_run gh write with rules-changed when the session has no snapshot', () => {
+    writeRules({ orgMarkers: [] });
+    const call = { language: 'bash', code: 'gh issue create --title t --body "see docs"' };
+    expect(reasonOf(runHook(SANDBOX_RUN, call, lockEnv(), true))).toContain('rules-changed');
+  });
+
+  it('denies a github_publish write with rules-changed when the session has no snapshot', () => {
+    writeRules({ orgMarkers: [] });
+    const input = { action: 'create_comment', issueNumber: 1, body: 'see docs' };
+    expect(reasonOf(runHook('mcp__plugin_oh-my-claudecode_t__github_publish', input, lockEnv(), true))).toContain('rules-changed');
+  });
+
+  it('allows the read action inspect_pr of github_publish when the session has no snapshot', () => {
+    writeRules({ orgMarkers: [] });
+    const input = { action: 'inspect_pr', prNumber: 1 };
+    expect(reasonOf(runHook('mcp__plugin_oh-my-claudecode_t__github_publish', input, lockEnv(), true))).toBeNull();
+  });
+
+  it('allows a sandbox_batch of plain commands under the lock when the snapshot matches', () => {
+    writeRules({ orgMarkers: [] });
+    startSession();
+    expect(reasonOf(runHook(SANDBOX_BATCH, { commands: ['ls', 'git status'] }))).toBeNull();
   });
 });
 

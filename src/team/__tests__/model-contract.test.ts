@@ -678,6 +678,20 @@ describe('model-contract', () => {
       expect(codex.ANTHROPIC_CUSTOM_HEADERS).toBeUndefined();
     });
 
+    it('passes the transparent proxy marker to a Claude worker only', () => {
+      const session = {
+        ANTHROPIC_BASE_URL: 'http://127.0.0.1:18787',
+        OMC_ALLOW_LOOPBACK_PROXY_PORT: '18787',
+        OMC_PROXY_TRANSPARENT: '1',
+      };
+      const claude = getWorkerEnv('my-team', 'worker-1', 'claude', session);
+      expect(claude.OMC_PROXY_TRANSPARENT).toBe('1');
+      expect(claude.OMC_ALLOW_LOOPBACK_PROXY_PORT).toBe('18787');
+      const codex = getWorkerEnv('my-team', 'worker-1', 'codex', session);
+      expect(codex.OMC_PROXY_TRANSPARENT).toBeUndefined();
+      expect(codex.OMC_ALLOW_LOOPBACK_PROXY_PORT).toBeUndefined();
+    });
+
     it('without the account pool marker, a Claude worker gets none of the gateway keys, even when the lead carries them (a corporate proxy header stays with the lead)', () => {
       const lead = {
         ANTHROPIC_BASE_URL: 'https://proxy.corp.example/anthropic',

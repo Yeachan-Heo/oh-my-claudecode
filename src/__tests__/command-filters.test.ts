@@ -8,7 +8,6 @@
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 
-// @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
 import { commandFilters, filterFor, registerCommandFilter, runCommandFilter } from '../../scripts/lib/command-filters/index.mjs';
 
 const FIXTURES = new URL('./fixtures/command-output/', import.meta.url);

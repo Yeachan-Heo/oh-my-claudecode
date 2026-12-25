@@ -22,6 +22,7 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Agent Result](#agent-result) — Saved final report of a subagent (opt-in with `OMC_AGENT_RESULT=1`)
 - [CodeGraph](#codegraph) — Code graph questions through the CodeGraph CLI (opt-in with `OMC_ENABLE_TOOLS=codegraph`)
 - [Semantic Index](#semantic-index) — Find code by meaning from a local or remote embedding model (opt-in with `OMC_SEMANTIC_INDEX=1`)
+- [Media Memory](#media-memory) — Recalls the OCR, probe and transcript text of media files a session read (registered with `OMC_MEDIA_MEMORY=1`)
 - [Desktop](#desktop) — Read a desktop window and act on its elements (opt-in with `OMC_DESKTOP=1`, Linux X11)
 - [Research Ledger](#research-ledger) — Claim and evidence ledger for research runs (opt-in with `OMC_ENABLE_TOOLS=research`)
 - [SSH](#ssh) — Runs commands and works on files on hosts from the ssh host registry (opt-in with `OMC_ENABLE_TOOLS=ssh` or `ssh-files`)
@@ -47,6 +48,7 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Secrets](#secrets-opt-in-group-secrets) — Stored secrets kept out of the conversation (opt-in with `OMC_ENABLE_TOOLS=secrets`)
 - [Test Report](#test-report) — Vitest JSON report snapshots and bounded queries (opt-in with `OMC_ENABLE_TOOLS=testreport`)
 - [Web Search](#web-search) — Web search through a configured provider (opt-in with `OMC_ENABLE_TOOLS=web`)
+- [Stuck Report](#stuck-report) — Agent reports that it is stuck (opt-in with `OMC_REPORT_STUCK=1`)
 - [Disabling Tool Groups](#disabling-tool-groups) — Hide tool groups with `OMC_DISABLE_TOOLS`
 - [X](#x) — Reads an X page through the hosted x_search tool of xAI (opt-in with `OMC_ENABLE_TOOLS=x`)
 - [GitLab](#gitlab) — Reads and changes GitLab through the `glab` CLI (opt-in with `OMC_ENABLE_TOOLS=gitlab`)
@@ -891,6 +893,12 @@ With the guard on, `memory_blacklist {action: add, pattern, kind: substring|rege
 
 The native memory check runs inside the PreToolUse hook `scripts/pre-tool-enforcer.mjs` on Write, Edit and MultiEdit (its logic is in `scripts/memory-write-guard.mjs`) and judges the same way the native memory files that Claude Code writes itself: only `<config dir>/projects/<project>/memory/<name>.md`, at exactly that depth (the config dir is `CLAUDE_CONFIG_DIR`, else `~/.claude`). A text that matches a blacklist entry is denied with `BLACKLISTED:<id>`; a text that conflicts with a stored wiki page asks for confirmation. `OMC_MEMORY_GUARD=1` must be set in the environment of the hook process; the `OMC_MEMORY_CONFLICT_POLICY` setting does not apply to this hook. The hook loads the built modules under `dist/`, so it needs a build; without them only the blacklist is checked, and a message goes to stderr. A blacklist or allowlist file that is not a JSON array makes the hook ask instead of allowing. The check runs for every Write, Edit and MultiEdit and returns at once while the switch is off; with the switch on it starts git once per write to find the project root.
 
+### Memory utility (`OMC_MEMORY_UTILITY=1`)
+
+Set `OMC_MEMORY_UTILITY=1` when the MCP server starts and the hooks run with it too. Each recorded observation is one row in `.omc/memory/utility/observations.jsonl` (ids, label and evidence tier only). `omc memory utility` and the ranking reduce those rows on every read; `.omc/memory/utility/projection.json` is a copy of that reduction, rewritten after every row for reading by hand, and nothing reads it back. `memory_feedback {id, verdict: helpful|harmful|outdated, note?}` records the owner's verdict on one item (`wiki:<slug>`, `note:<timestamp>`, `directive:<timestamp>`, `claim:<id>`); `outdated` counts as harmful, the latest owner verdict on an item decides, and `note` is not stored. The tool carries `anthropic/requiresUserInteraction`, so the host asks the owner to confirm every call. An owner correction written from the prompt needs `OMC_MEMORY_RECALL=on` (`shadow` records no correction; see `docs/HOOKS.md`).
+
+With the switch on, `wiki_query` (with `OMC_MEMORY_INDEX=1`) multiplies each page's score by `clamp(1 + 0.5 x utility x confidence, 0.5, 1.5)`. Only the item's own evidence counts; set observations never change an item. An item whose utility is -0.5 or lower with confidence 0.6 or more is attenuated: automatic recall leaves it out, `wiki_lint` reports it as `low-utility`, and nothing is deleted. `omc memory utility [--json]` lists the conclusions.
+
 ### History (`OMC_WIKI_HISTORY=1`)
 
 Set `OMC_WIKI_HISTORY=1` when the MCP server starts. A write that replaces a page keeps the replaced bytes in `.omc/wiki/.history/<slug>/<revision>.md`, with a row in `index.jsonl`, and the page carries a `revision` number. At most 50 stored versions are kept per page; older ones fold into one range that reads report as `retention_window`. Without the switch, pages are written as before and no history is kept.
@@ -1008,7 +1016,7 @@ Compress a file of the project, or a text, on the model's request, and read the 
 
 #### `ctx_compress`
 
-Compresses `path` (a file of the project, read by the server, so its text does not pass through the model) or `content` (a text); give exactly one. The reply holds the compressed text, `hash` (12 characters), the token estimates (4 bytes per token; no tokenizer runs), the savings in percent, and the call `output_fetch {sha: <hash>}` that reads the original. The reply is at most 8 KiB: a cut text that is longer keeps its start and its end, with a line `[N bytes cut]` between them, and the savings count the bytes of the cut text the reply returns. A file outside the project is refused. A text larger than 2 MiB (after masking) is not compressed, and the reply says so. `output_fetch` belongs to the `output` category: with `OMC_DISABLE_TOOLS=output` it is not registered, so the reply omits the `retrieve` line and the group instruction does not promise it. The original is still kept in the index and the state root.
+Compresses `path` (a file of the project, read by the server, so its text does not pass through the model) or `content` (a text); give exactly one. The reply holds the compressed text, `hash` (12 characters), the token estimates (4 bytes per token; no tokenizer runs), the savings in percent, and the call `output_fetch {sha: <hash>}` that reads the original. The reply is at most 8 KiB: a cut text that is longer keeps its start and its end, with a line `[N bytes cut]` between them, and the savings count the bytes of the cut text the reply returns. A file outside the project is refused. A text larger than 2 MiB (after masking) is not compressed, and the reply says so. `output_fetch` belongs to the `output` category: with `OMC_DISABLE_TOOLS=output` it is not registered, so the reply omits the `retrieve` line. The original is still kept in the index and the state root.
 
 ```
 ctx_compress(path="logs/app.log")
@@ -1023,6 +1031,14 @@ ctx_stats(scope="all")
 ```
 
 ---
+
+## Media Memory
+
+Registered only when `OMC_MEDIA_MEMORY=1` is set when the MCP server starts. What is recorded, and when the policies run, is in [REFERENCE](./REFERENCE.md#media-memory-opt-in).
+
+### `media_memory_recall`
+
+Recalls what the session media memory holds for one media handle (`media:<8 hex>`) that a Read of the file issued: the type, size, OCR, probe and transcript text. The arguments are `handle`, an optional `session` that holds the handle, and `includeHistory` (default `false`, the current version only). Without `session` the tool looks in `CLAUDE_CODE_SESSION_ID` first, then in the other sessions of the project, and refuses when more than one of them holds the handle. Copies of one content are answered together, each under its name. An argument it does not know is refused. The answer is framed as untrusted data and bounded to 16 KB.
 
 ## CodeGraph
 
@@ -1116,6 +1132,14 @@ store_add(path="docs", label="docs")
 store_add(url="https://example.com/notes.md", label="notes")
 ```
 
+#### `sandbox_run` with `source`
+
+With `OMC_STORED_SOURCE=1` set when the server starts, `sandbox_run` takes `source`, a saved result that the program reads from the file named by `OMC_SOURCE`: `sha:<sha>` (an output named by its `sha`, of a run or of a compressed tool result), `doc:<label>` (the documents that `store_add` indexed under the label: for each path its newest version, oldest first, each without its `[path]` line; several documents follow one another, one newline apart, so a label with one document gives that document as it is, e.g. JSON or CSV) or `agent:<id>` (the saved report of a subagent; needs `OMC_AGENT_RESULT=1`; a report that was cut when it was saved is refused). The file is read-only and is removed after the run; only the program's output comes back. A source is limited to 64 MiB in UTF-8 bytes; `OMC_STORED_SOURCE_MAX_BYTES` sets another limit. The sources are read from the project of the server only.
+
+```
+sandbox_run(language="bash", code='grep -c "^ERR" "$OMC_SOURCE"', source="sha:78cfb852edf4")
+```
+
 ---
 
 ## Desktop
@@ -1159,6 +1183,22 @@ wish_capture(wish_key="ux:menu", kind="question", text="Keep the side menu?", ev
 ```
 
 `omc wish list [--json]` shows the open wishes, `omc wish done <wish_key>` and `omc wish drop <wish_key>` close them. With `OMC_ATTENTION=1`, `omc attention` shows them in a `wishes` section that does not change the queue.
+
+---
+
+## Stuck Report
+
+An agent that is blocked and cannot make progress on its own calls `report_stuck`. Registered only when `OMC_REPORT_STUCK=1` is set when the MCP server starts. The standalone server (the one the plugin starts) and the in-process server (`createOmcSession()`) both take their tools from the same registry, so both register it. Without the switch the tool does not exist, and `OMC_DISABLE_TOOLS=stuck-report` hides it.
+
+Tool: `report_stuck`.
+
+Takes `category` (`looping`, `cannot_do_request`, `invalid_tool_or_credential`, `missing_context`, `repeated_tool_failure` or `task_failure`) and an optional `detail`: one factual sentence, cut to 300 characters at a word boundary. Answers `Recorded.` and appends one row to `<state root>/state/sessions/<session id>/stuck-reports.jsonl`. The session id comes from `OMC_SESSION_ID`; without it the row goes to `<state root>/state/stuck-reports.jsonl` with a `ppid` field (the process that started the server), and the owner notice names the session `unknown`. With `OMC_OFF_RECORD=1` and no session id no owner notice is sent (the row is still written). The report never changes the work or a decision.
+
+The owner is notified only when the `agent-stuck` event is enabled under `events` in the notification config (`{"events": {"agent-stuck": {"enabled": true}}}`); an enabled platform alone does not send it. The event is sent at every verbosity level, because it is explicit. At most one notice is sent per session and category per server process; later reports in that category are still recorded. No OMC command reads either `stuck-reports.jsonl` file; the owner reads them directly.
+
+```
+report_stuck(category="looping", detail="The same grep ran three times with no new result.")
+```
 
 ---
 
@@ -1290,7 +1330,7 @@ Code navigation and diagnostics for the same code are the LSP tools, which are n
 
 ### Adapters
 
-Built-in adapters: `gdb`, `lldb-dap`, `codelldb`, `debugpy`, `dlv`. Each needs its program on `PATH`; a missing one is an error with the install hint.
+Built-in adapters: `gdb`, `lldb-dap`, `codelldb`, `debugpy`, `dlv`, `rdbg`. Each needs its program on `PATH`; a missing one is an error with the install hint.
 
 JavaScript and TypeScript have no built-in adapter. A `.js` or `.ts` program matches none, and a `js-debug` adapter defined in the user `dap.json` is not verified: the client does not answer the `startDebugging` request that such an adapter sends to open the debugged program's session, so breakpoints do not bind. Debugging Node code is not part of this tool yet.
 
@@ -1494,8 +1534,6 @@ omc ssh remove prod
 
 `add` refuses a name that is already in the same registry. `--root` must be an absolute path; the command resolves it on the host with `cd` and `pwd -P` and stores the canonical path. `--trust-host` adds the key to `~/.ssh/known_hosts` only after a yes; a no leaves the registry and known_hosts unchanged. `--scope` is `user` by default; `list` shows both registries.
 
-### Tool
-
 #### `ssh_exec`
 
 Runs one command on a registered host. The host is the registry name, never an address. ssh starts without a local shell, and host keys are checked strictly: an unknown or changed key is an error with advice.
@@ -1594,7 +1632,7 @@ Opt-in group `telegram`. It uses the Telegram notification settings (`OMC_TELEGR
 
 #### `telegram_send_file`
 
-Sends a project file to the Telegram chat as a document, without compression. Images are sent as documents too. The path must lie inside the project; files under `.git`, `.omc` and `.claude`, `.env*` files, `*.pem` and `id_rsa*` are refused. Other secret files, such as `.npmrc`, `.netrc`, `*.key`, `*.p12` or `terraform.tfstate`, are not refused: the list above is the whole refusal. Files over 50 MiB are refused. The bot token never appears in the result.
+Sends a project file to the Telegram chat, without compression. By default it goes as a document. The optional `kind` names another upload: `file` (the default, a document), `auto` (a photo for a PNG or JPEG, otherwise a document), `image` (a PNG or JPEG, sent as a photo), `video` (an MP4, sent as a video) or `voice` (an Ogg file, sent as a voice note). The bytes must match the kind, or the call is refused and nothing is sent. The path must lie inside the project; files under `.git`, `.omc` and `.claude`, `.env*` files, `*.pem` and `id_rsa*` are refused. Other secret files, such as `.npmrc`, `.netrc`, `*.key`, `*.p12` or `terraform.tfstate`, are not refused: the list above is the whole refusal. Files over 50 MiB are refused. The bot token never appears in the result.
 
 ## SQLite
 
@@ -1615,13 +1653,13 @@ The file must start with the SQLite header. The engine is `node:sqlite` when the
 
 ## GitHub
 
-Opt-in group `github`, see [Enabling Tool Groups](#enabling-tool-groups). It reads GitHub issues, pull requests and pull request diffs through the `gh` CLI, and keeps the views for a while.
+Opt-in group `github`, see [Enabling Tool Groups](#enabling-tool-groups). It reads GitHub issues, pull requests and pull request diffs through the `gh` CLI, keeps the views for a while, and writes to GitHub as a named identity.
 
-### Tool
+### Tools
 
 #### `github_view`
 
-Reads an issue (`kind: "issue"`), a pull request (`kind: "pr"`) or the diff of a pull request (`kind: "pr-diff"`). `repo` is `owner/name` or `host/owner/name`; without it, the repository of the working directory is used, including its host. With `comments: true`, an issue or a pull request also brings its comments, and a pull request its inline review comments (set `inlineComments: false` to skip the inline review comment fetch when they are read separately). `refresh: true` skips the stored view.
+Reads an issue (`kind: "issue"`), a pull request (`kind: "pr"`) or the diff of a pull request (`kind: "pr-diff"`). `repo` is `owner/name` or `host/owner/name`; without it, the repository is the one of the working directory. With the caller's login, gh picks it as its own default (`gh repo set-default`) sets it, with its host. Under a `githubIdentity` profile, the `origin` remote of the directory names it, so in a fork the fork is read. An `origin` with userinfo (`bot@` or `token@`) is read without that userinfo. With `comments: true`, an issue or a pull request also brings its comments, and a pull request its inline review comments (set `inlineComments: false` to skip the inline review comment fetch when they are read separately). `refresh: true` skips the stored view.
 
 The first line of the result says whether the view was fetched now (`Fetched live`), read from memory (`Cached: <age>`), or read from memory and refreshed in the background (`refreshing in background`). The rest is GitHub text, framed as untrusted data, and is cut to 40 KB.
 
@@ -1633,6 +1671,36 @@ Views are stored as files with mode `0600` in `github-cache/` under `CLAUDE_PLUG
 |----------|---------|-------------|
 | `OMC_GITHUB_CACHE_SOFT_TTL_SEC` | `300` | Seconds a stored view is returned without a refresh. An older view is returned and refreshed in the background. Also used for `gitlab_view`. |
 | `OMC_GITHUB_CACHE_HARD_TTL_SEC` | `604800` | Seconds after which a stored view is not used any more; the next read fetches it again, and the sweep removes it (at most once an hour). Also used for `gitlab_view`. |
+| `OMC_GITHUB_BOT_TOKEN` | unset | Token of a `pat` profile. Read from the environment, or from the secrets helper when `OMC_SECRETS_HELPER=1`. Never printed. |
+| `OMC_GITHUB_APP_PRIVATE_KEY` | unset | PEM private key of an `app-installation` profile's GitHub App. Same sources as the bot token. Never printed. |
+
+### Identity
+
+By default the github tools run `gh` with the caller's login. Name an identity in the `githubIdentity` key of `.omc-config.json` and they run as that profile instead. The profile has a private gh configuration directory, `<config dir>/.omc/gh/<profileId>`, so the caller's `gh auth` is not read or changed.
+
+```json
+{ "githubIdentity": { "profileId": "bot", "kind": "pat", "gitAuthor": { "name": "OMC Bot", "email": "bot@example.com" } } }
+```
+
+| `kind` | Credential | Writes |
+|--------|------------|--------|
+| `pat` | Token in `OMC_GITHUB_BOT_TOKEN` | yes |
+| `oauth` | `gh auth login` into the profile directory, for github.com only | yes |
+| `app-installation` | GitHub App private key in `OMC_GITHUB_APP_PRIVATE_KEY`, `appId`, `installationId`, `permissions`, optional `apiBaseUrl` | no, reads only |
+
+A profile reads only its own host. `pat` and `oauth` read github.com, and a `repo` on another host is refused before any token is read; `app-installation` reads the host of its `apiBaseUrl`. Under a profile gh runs with `GH_HOST` set to that host, whatever the caller's environment sets.
+
+An `app-installation` read mints an installation token that names only the repository being read and the configured `permissions`. The reply is refused (`installation-mismatch`, `permissions-mismatch`) unless it names exactly that repository (letter case aside) and grants no more than was asked, GitHub's own `metadata: read` aside. The token is minted for each fetch and never stored; a stored view is read without one. `apiBaseUrl` defaults to `https://api.github.com`. `apiBaseUrl` must be `https`, because gh does not read over `http`: a profile with another scheme does not load. For a GitHub Enterprise host, gh runs with `GH_HOST` set to the host and port of `apiBaseUrl`, and the token in `GH_ENTERPRISE_TOKEN`; `GH_TOKEN` serves github.com and *.ghe.com.
+
+Without a profile, `github_publish` refuses to write, so nothing is written as the caller's own login.
+
+#### `github_publish`
+
+Opt-in group `github-write`: registered only when `OMC_ENABLE_TOOLS` names `github-write`, so enabling the `github` group for reads does not enable writes. Writes as the profile on the repository of the session's working directory, read from its `origin` remote. The input has no repository field. `action` is one of `create_issue`, `create_comment`, `add_assignee`, `edit`, `ready`, `merge`, `close`, `request_review` and `inspect_pr`; each takes the fields of its own kind, and an unknown field is an error. `merge` takes `expectedHeadCommit` and writes only when the pull request head is that commit (`head-moved` otherwise), and gh is told to match the head too. `add_assignee` checks the head the same way, as a best-effort check: a push between the check and the write is not caught. `edit`, `ready`, `close` and `request_review` on a pull request have no head check. `merge` takes `method`: `merge`, `squash` or `rebase`. An `app-installation` profile is refused with `app-read-only`.
+
+#### `github_identity_status`
+
+Shows the profile, its kind, its gh configuration directory and the repository of the working directory. It shows whether the bot token is set, never its value.
 
 ---
 
@@ -1705,6 +1773,8 @@ Deletes the objects that an artifact's receipt lists, then the receipt. Data the
 ```
 artifact_delete(id="demo")
 ```
+
+---
 
 ## Conflict
 
@@ -1935,38 +2005,64 @@ With `OMC_CODE_POINTERS_AGENTS=1`, the `PreToolUse` hook (`pre-tool-enforcer.mjs
 
 ---
 
-## TTS
+## Secrets (opt-in group `secrets`)
 
-Speech audio for a text, written to a file in the project. It is registered only when the `tts` group is named in `OMC_ENABLE_TOOLS` (see [Enabling Tool Groups](#enabling-tool-groups)). The providers are tried in the order of `OMC_TTS_CHAIN`. Calls are refused for the cloud providers when `disableExternalLLM` is set in the security configuration.
+Secrets kept outside the conversation. The agent asks for a secret by name; the person types the value on a terminal with `omc secret set NAME`, which does not echo it. The agent gets metadata only. The group is off by default: set `OMC_ENABLE_TOOLS=secrets` to enable the tools and the `omc secret` commands, and the hook substitution. The store is `~/.omc/secrets/store.json` (or `$OMC_HOME/secrets/store.json`), mode 0600 in a 0700 directory, written atomically.
 
-### Environment Variables
+No tool here takes or returns a value.
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `OMC_TTS_CHAIN` | `openai,xai` | Providers in the order they are tried: `openai`, `xai`. |
-| `OMC_TTS_API_KEY` | none | Key of the OpenAI-compatible speech endpoint (`openai`). Masked in error text. |
-| `OMC_TTS_MODEL` | none | Speech model id of the OpenAI-compatible endpoint. |
-| `OMC_TTS_BASE_URL` | `https://api.openai.com/v1` | Base URL of the OpenAI-compatible endpoint. `https://` for any host; `http://` only for `localhost`, `127.0.0.1` or `::1`. |
-| `XAI_API_KEY` | none | Key of xAI speech (`xai`, `https://api.x.ai/v1`). Masked in error text. |
+#### `secret_request`
 
-A candidate whose setting is missing is skipped without a request and the reason is named in the reply.
+Ask for a secret by `name` with a one-line `reason` and optional `allowedHosts`. Replies `pending` with the command the person runs (`omc secret set NAME`, with each allowed host as `--host HOST`), or `stored` with the metadata when the value is already there. The `reason` is one line of at most 500 characters. The person sees the pending request, with its hosts and reason, in `omc secret list`; the store keeps the newest 32 requests.
 
-### Tools
+#### `secret_list`
 
-#### `tts`
+List the stored secrets: name, kind, allowed hosts and update time.
 
-Speaks `text` (1 to 15000 characters). `output_path` is resolved from the project root: a `.wav` suffix in any letter case requests WAV, any other suffix requests MP3. The output directory must exist inside the project, and a symbolic link at the file name is refused. An existing `.mp3` or `.wav` file at that path is replaced; any other existing file is refused before any request. The file is written with mode `0600`, and the reply names its path, its size and every candidate tried.
+#### `secret_delete`
 
-- `openai`: `POST <base>/audio/speech` with the model, the text, the format and `voice_id` when it is given. It does not take `sample_rate` or `bit_rate`, so it is skipped when either is set. The default endpoint (`https://api.openai.com/v1`) sends the voice `alloy` when no voice is given, since its API requires one, and it takes at most 4096 characters, so it is skipped for a longer text.
-- `xai`: `POST https://api.x.ai/v1/tts` with the text, `voice_id` (default `eve`) and `language` (default `auto`). `output_format` is sent only for WAV or for a sample rate or MP3 bit rate that is not the default.
+Delete a stored secret by `name`.
 
-Each request has a 60 second limit, and a reply over 32 MB is refused. An HTTP error text is masked and cut to 300 characters.
+A subagent cannot call `secret_request`: the PreToolUse hook refuses it while the group is enabled. Name validation: `^[A-Z][A-Z0-9_]{1,63}$`.
 
-A speech file can be sent to the Telegram chat with `telegram_send_file` when the `telegram` group is enabled too (see [Telegram](#telegram)). The file must lie inside the project, and the Telegram limit of 50 MiB applies.
+CLI: `omc secret set NAME [--kind protected|env] [--host HOST]... [--value-file FILE]`, `omc secret list` (stored secrets and pending requests), `omc secret delete NAME`. `set` reads the value from the terminal unless `--value-file` is given. `protected` is the default kind.
 
-A persona names a voice and model per provider. It is read from `voice.personas` in `.omc-config.json` (the file of the voice settings): `{ "label": "...", "provider": "openai", "providers": { "openai": { "voice": "alloy", "model": "..." } } }`. The `persona` argument selects one, else `voice.persona` applies; an undefined name is an error. `provider` is tried first among the candidates of the call, `voice_id` overrides the persona's voice, and the persona's model replaces `OMC_TTS_MODEL` for `openai`.
+### 1Password items
 
----
+CLI: `omc secret op NAME --ref op://VAULT/ITEM/FIELD --policy auto|approve|deny [--grant-ttl-hours N] [--host HOST]...`, `omc secret approve NAME`, `omc secrets audit --op`. The store keeps the reference and the policy, not the value. The hook substitutes the marker as for an env secret, but the policy decides first: `auto` items are used, `approve` items only under a grant that the person gives on a terminal with `omc secret approve NAME` (the grant lasts `--grant-ttl-hours`, default 1), and `deny` items never. The value is read with `op read` when the command runs, through a service account token in `secrets/op-token` of the secrets directory (`~/.omc/secrets`, or `$OMC_HOME/secrets`), mode 0600 or narrower. The command reads the value before it starts: when the read fails, the command does not run. A reference may contain spaces in its vault, item or field names. The output of a command that used an item is masked with its value, which the PostToolUse hook reads again in memory for that purpose (audited as `read`, reason `output masking`); when that read fails, the output is not masked for that item and a notice names it. Each decision is written to `audit.sqlite` next to the store (table `secret_audit`: time, name, decision, reason; never a value or a reference). The read itself is audited before its value is printed: when that row cannot be written, no value leaves. The `allow` row is written when the command is rewritten, before the person's approval, so it records that the policy allowed the use, not that the read happened; the read has its own row (`read` or `read-failed`). Output masking covers stored values only, so a 1Password value is not masked in tool output: a command whose output can echo the value (for example `curl -v` with the value in a header) puts it in the transcript, so use an op item only in commands whose output does not carry the request. The owner probe `node scripts/op-probe.mjs op://VAULT/ITEM/FIELD` runs one real read and prints only its status and length; the tests use a fake `op`.
+
+Notification secrets can come from 1Password as well: `secrets.op` in `.omc-config.json` maps a variable name (the same names as `secrets.command`) to an `op://` reference. It is read only while `OMC_SECRETS_OP=1`, and values are read again after 300 s; a failed read is tried again after 5 s. `helperTimeoutSeconds` (default 3) limits one helper run: the command and all reads together. Hooks cap it at 1 s; the GitHub tools and `omc factory listen` use it alone. In a hook, a name that the cap runs out before is not read in that call, and the next hook starts again in configuration order, because the order is kept only in the process. A successful `command` run is kept for the process, and a failed one is tried again after 5 s. Stopping a read does not run `command` again. `omc secrets check --helper` lists each name with its status.
+
+### Kinds
+
+- `env`: a plain value. The hook replaces `{{omc-secret:NAME}}` in a Bash command with `${OMC_SECRET_NAME}`, quoted where the marker stands bare, and reads the value before the command: `OMC_SECRET_NAME="$(omc secret get NAME --nonce N)" && { ... }`. A failed read stops the command. The nonce is one use and valid for ten minutes, the time a person may take to approve the command. A command the model writes with `omc secret get` or `omc secret proxy` (not `omc secret proxy doctor`) is refused: the model writes the marker, and the hook writes both commands. The host check reads the text of the command: every `http(s)://host` in it must be in `allowedHosts`, and at least one must be there. It is a guard, not a sandbox.
+- `protected`: the command runs as `omc secret proxy --names NAME -- bash -c '<command>'`. The command sees `NAME=__omc_secret_NAME__`, never the value. `omc secret proxy` starts an egress proxy on `127.0.0.1` for that one command. The proxy ends TLS with a leaf certificate from a local CA in `~/.omc/secrets/ca/` (made with `openssl`), and puts the value into headers and bodies only for a host in `allowedHosts`. A request that carries the placeholder for another host, or for any host over plain `http` that is not loopback, gets 403; a request without the placeholder passes unchanged. The value goes to an allowed host on any of its ports. The proxy verifies the upstream against the system CA bundle and the file that `NODE_EXTRA_CA_CERTS` names in the environment of `omc` (not the one the command gets); an unreadable file is reported and skipped. A certificate is made for a host name of letters, digits, `_`, `.` and `-` up to 253 characters, and a trailing dot is dropped before the check against `allowedHosts`, so `host.` is judged as `host`. The proxy takes a random credential for each run: `HTTP_PROXY` and `HTTPS_PROXY` carry it (`http://omc:TOKEN@127.0.0.1:PORT`), and a request without it gets 407, on CONNECT and as an absolute URL. A header value with a line break or a character outside Latin-1 gets 502 and no value is sent. Each decision is one row in `~/.omc/secrets/egress.jsonl` with names and hosts, never a value. The command's environment trusts the CA through `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE` and `NODE_EXTRA_CA_CERTS`.
+
+`omc secret proxy doctor` checks `openssl`, the CA certificate, the system CA bundle and the parent proxy variables (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and their lowercase forms). The proxy refuses to start while one of them is set: run Claude Code without these variables, or store the secret with `--kind env`. Protected secrets need openssl and a system CA bundle; `env` secrets need neither. Protected secrets are supported on Linux and macOS only: the bundle is looked up in the usual Unix places, so on Windows `omc secret proxy` stops with `no system CA bundle found`.
+
+The proxy connects to the upstream itself and cannot pass through a parent proxy. When `HTTPS_PROXY`, `https_proxy`, `HTTP_PROXY` or `http_proxy` is set in the shell, `omc secret proxy` refuses to start and names the variable; unset it in that shell and run the command again. An absolute `https://` URL sent to the proxy without CONNECT goes over TLS, verified against the system CA bundle like a tunnel, so a server with an untrusted certificate gets 502. Each secret takes at most 32 allowed hosts.
+
+Substitution covers headers and bodies only. A placeholder in a URL path or query, or inside an encoded value such as a Basic-auth header, is sent as the placeholder text and the request fails at the server.
+
+Limits: a Bash command with a marker asks the person before it runs (the decision shows the command as written), in every permission mode. For a `protected` secret the command that Claude Code checks against its permission rules is the wrapped one (`omc secret proxy ... -- bash -c ...`), so a deny rule written for the original text does not match it; the question shows the original, and the person decides. A service that echoes a request header back returns the value in its response, and the command's output then carries it. Markers run in Claude Code only: Codex refuses a command with a marker. A marker inside single quotes is refused, and so is a marker whose name is not in capitals. The file tools (Read, Grep, Glob, Edit, Write) and Bash commands that name the secrets directory or its `store.json` cannot reach the store. A Grep or Glob whose search root contains the store, such as one run in the home directory, is refused: search a narrower directory. This is a guard, not a sandbox: a command can still reach the file by indirection. `protected` values stay out of the command's process only while the command goes through the proxy.
+
+Limits of a wrapped command: it runs as `bash -c` in a child of `omc secret proxy`, not in the session's shell, so `cd`, `export`, functions and aliases from earlier Bash calls are not there, and a `cd` or `export` made in the wrapped command is lost when it ends. The proxy keeps each request body in memory up to 16 MiB; a larger request of a wrapped command gets 413 with that reason, whatever its host and placeholder, because every HTTP(S) request of the command goes through the proxy.
+
+### Masking
+
+While the group is on, the value of every stored secret (a 1Password item's value is read again for this, see 1Password items) and its base64, base64url, hex, URL-encoded and JSON-escaped forms are replaced with `[REDACTED]` in the output of tools (PostToolUse). Values shorter than four characters are not masked. `OMC_REDACT_TOOL_OUTPUT=1` adds the credential patterns on top. The same values are masked in the prompt that memory recall sends (judge, reranker, external memory search) and in the candidates that memory capture writes, where a candidate that holds a stored value is not kept. While the store cannot be read, memory recall sends nothing for the turn and memory capture writes nothing. Not masked: the output of a failed Bash call (PostToolUseFailure), and encodings other than those listed, such as a value inside a larger base64 text. When a value that the command used cannot be read to mask it (a 1Password read that fails, or a store that cannot be read), the whole output of that command is replaced by a notice that names the item or the store and the reason, and no value is shown. The 1Password reads of one command share one budget: 4 s in PostToolUse and 1.5 s in PostToolUseFailure, whose hook timeout in `hooks/hooks.json` is 3 s; an item whose read starts after the budget is spent counts as unread. A 1Password value is masked only in the output of the command that names its item (`omc secret get NAME --nonce` or a `{{omc-secret:NAME}}` marker); a later tool result, such as a file that command wrote or the output of a background task, is not masked with it.
+
+### Owner probe
+
+`OMC_SECRETS_PROBE=1` makes the standalone server record the capabilities that the client declares at initialize, in `~/.omc/state/secret-probe.json`. `node scripts/secret-probe.mjs capabilities` prints the record. `node scripts/secret-probe.mjs transcript FILE VALUE` counts how often a probe value appears in a session transcript. The probe needs a logged-in Claude Code session and is run by the owner.
+
+## Loopback tool invoke (`omc tools serve`)
+
+`omc tools serve` serves `POST /tools/invoke` on `127.0.0.1` (`--port`, default 8765). `omc tools call NAME --args '{...}'` runs one tool through the same policy and prints the response envelope. Nothing runs until one of the two commands is started. The server needs a token of at least 24 characters in `OMC_TOOLS_HTTP_TOKEN`, sent as `Authorization: Bearer`. A request with an `Origin` header, or with a `Host` that is not loopback, gets 403; ten failed token attempts in a minute answer 429 until the minute passes; a body over 1 MiB gets 413.
+
+A tool runs when it is read-only and outside the opt-in and desktop groups, or when `OMC_TOOLS_HTTP_ALLOW` names it (comma-separated). A tool of an opt-in group or of the desktop group needs its allow entry even when it is read-only, and so do `external_memory_search` and `external_memory_get`. `external_memory_forget` is never reachable here, because the host must ask the user before each deletion. `python_repl` and the secrets group are never reachable here, and a tool whose group is off in `OMC_DISABLE_TOOLS` answers 404.
+
+`idempotencyKey` replays the stored result of an idempotent tool for five minutes, for the same tool, the same arguments and the same key. An error result is not stored, and at most 256 results are kept. A `sessionId` is refused: the endpoint runs in the session of the server. `omc tools call` exits 1 when the policy refuses the call or the tool answers an error result.
 
 ## Remote Tasks
 
@@ -1997,6 +2093,9 @@ A run is `claude -p --output-format stream-json --verbose --permission-mode <mod
 ### Grants on the host
 
 `omc remote` manages the grants and live runs on the host that runs the tasks. `omc remote grant NAME --pubkey FILE` prints the authorized_keys line for a public key. `omc remote list` shows the live runs. `omc remote revoke NAME` stops the live runs of a grant; removing its line from `authorized_keys` stops new runs.
+
+---
+
 ## Image
 
 Image generation through an image provider. It is registered only when the `image` group is named in `OMC_ENABLE_TOOLS` (see [Enabling Tool Groups](#enabling-tool-groups)). It needs `OMC_IMAGE_PROVIDER` and `OMC_IMAGE_MODEL`: without them, each call returns an error that names the variable. Calls are refused when `disableExternalLLM` is set in the security configuration.
@@ -2101,6 +2200,50 @@ A provider key is read from the environment only. A key value never appears in a
 
 ---
 
+## TTS
+
+Speech audio for a text, written to a file in the project. It is registered only when the `tts` group is named in `OMC_ENABLE_TOOLS` (see [Enabling Tool Groups](#enabling-tool-groups)). The providers are tried in the order of `OMC_TTS_CHAIN`. Calls are refused for the cloud providers when `disableExternalLLM` is set in the security configuration.
+
+### Environment Variables
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_TTS_CHAIN` | `openai,xai` | Providers in the order they are tried: `openai`, `xai`, `letta`. |
+| `LETTA_BASE_URL` | none | Base URL of Letta Cloud for `letta` (https, or a loopback http address). Not read unless `letta` is in the chain. |
+| `LETTA_API_KEY` | none | Letta Cloud key for `letta`. Masked in error text. Without it and `LETTA_BASE_URL` the candidate is skipped with a sign-in message. |
+| `OMC_TTS_API_KEY` | none | Key of the OpenAI-compatible speech endpoint (`openai`). Masked in error text. |
+| `OMC_TTS_MODEL` | none | Speech model id of the OpenAI-compatible endpoint. |
+| `OMC_TTS_BASE_URL` | `https://api.openai.com/v1` | Base URL of the OpenAI-compatible endpoint. `https://` for any host; `http://` only for `localhost`, `127.0.0.1` or `::1`. |
+| `XAI_API_KEY` | none | Key of xAI speech (`xai`, `https://api.x.ai/v1`). Masked in error text. |
+
+A candidate whose setting is missing is skipped without a request and the reason is named in the reply.
+
+### Tools
+
+#### `tts`
+
+Speaks `text` (1 to 15000 characters). `output_path` is resolved from the project root: a `.wav` suffix in any letter case requests WAV, any other suffix requests MP3. The output directory must exist inside the project, and a symbolic link at the file name is refused. An existing `.mp3` or `.wav` file at that path is replaced; any other existing file is refused before any request. The file is written with mode `0600`, and the reply names its path, its size and every candidate tried.
+
+- `openai`: `POST <base>/audio/speech` with the model, the text, the format and `voice_id` when it is given. It does not take `sample_rate` or `bit_rate`, so it is skipped when either is set. The default endpoint (`https://api.openai.com/v1`) sends the voice `alloy` when no voice is given, since its API requires one, and it takes at most 4096 characters, so it is skipped for a longer text.
+- `xai`: `POST https://api.x.ai/v1/tts` with the text, `voice_id` (default `eve`) and `language` (default `auto`). `output_format` is sent only for WAV or for a sample rate or MP3 bit rate that is not the default.
+- `letta`: `POST <LETTA_BASE_URL>/v1/audio/speech` with the voice, the model (`eleven_v4` unless the persona names one), `output_format` (`mp3_44100_128` or `wav_44100`) and `language` as `language_code`. Letta Cloud charges the organization's credits. `with_timestamps` calls `/v1/audio/speech/with-timestamps` and writes the word timings to a `.json` file beside the audio. A 402 reply names the credits and is not retried; a 500 reply is retried once. `voice_id` is required. The candidate needs a voice and `LETTA_API_KEY`; without them it is skipped with a sign-in message.
+
+Each request has a 60 second limit, and a reply over 32 MB is refused. An HTTP error text is masked and cut to 300 characters.
+
+A speech file can be sent to the Telegram chat with `telegram_send_file` when the `telegram` group is enabled too (see [Telegram](#telegram)). The file must lie inside the project, and the Telegram limit of 50 MiB applies.
+
+A persona names a voice and model per provider. It is read from `voice.personas` in `.omc-config.json` (the file of the voice settings): `{ "label": "...", "provider": "openai", "providers": { "openai": { "voice": "alloy", "model": "..." } } }`. The `persona` argument selects one, else `voice.persona` applies; an undefined name is an error. `provider` is tried first among the candidates of the call, `voice_id` overrides the persona's voice, and the persona's model replaces `OMC_TTS_MODEL` for `openai`.
+
+## Music
+
+Opt-in group `music` (`OMC_ENABLE_TOOLS=music`).
+
+#### `generate_music`
+
+`generate_music` writes a song to an MP3 file in the project with Letta Cloud (see [TTS](#tts) for the file rules). It takes `prompt` with `music_length_ms` (3000 to 600000), or `composition_plan` (up to 30 chunks of 3000 to 120000 ms, length is their sum), never both, and `output_path` ending in `.mp3`. The model is `music_v2_5`; the format `mp3_48000_192` is a query parameter. The call waits for the whole song (up to 15 minutes) and returns the path and size. A 402 reply names the credits and is not retried; a 500 reply is retried once. The song never enters the model context.
+
+---
+
 ## Media
 
 The `media` group (`OMC_ENABLE_TOOLS=media`) adds `video_generate` and `music_generate`. Each tool has three actions. `generate` takes a `prompt` and returns a `job_id` at once; a detached worker runs the request. `status` takes a `job_id` and returns the job: its state (`queued`, `running`, `succeeded`, `failed`), the provider that answered, the attempts, and `outputPath` and `artifact` (MIME type, size and SHA-256) when the file is ready. `list` shows the latest jobs of that kind. A `generate` call with the same prompt while a job for it is queued or running returns the same `job_id`; a finished `music_generate` job is returned again for 120 s. `generate` also takes an optional `idempotency_key` (1 to 200 characters): a call with the same key, prompt and provider chain returns the job of the first call at any age once that job has finished, but not a failed or cancelled one.
@@ -2120,11 +2263,12 @@ A tool is registered only when a provider exists for its kind. Providers are set
 }
 ```
 
-- `fal` uses the public queue of fal and needs `FAL_KEY` in the environment and the model id in `fal`.
+- `fal` uses the public queue of fal and needs `FAL_KEY` in the environment and the model id in `fal`. The `status_url`, `response_url` and `cancel_url` in its start reply must be on the origin of `falBaseUrl` (a proxy has to rewrite them): a start reply that names another origin is cancelled through `cancel_url` when that is on the same origin, and the job then ends with that failure, since the start was paid.
 - `command` runs the executable without a shell. It gets `{"kind", "prompt"}` as JSON on stdin and must print `{"path": "<absolute file>"}` on stdout.
-- `gateway` posts to a media gateway at `media.gatewayBaseUrl` (checked like `falBaseUrl`), with the model id of `media.models.<kind>.gateway`. The start request carries the job id as `idempotency_key`, so a repeated start of one job is one request to the gateway. `retries` (0 to 5, for each kind) repeats a start that the gateway answers with 429 or a 5xx. The job is polled until the gateway reports `completed`. A transient poll error (no reply, a timed-out or reset connection, 408, 429 or a 5xx) is polled again until the timeout; any other 4xx fails the poll. The request is cancelled with DELETE on an interrupt, on a timeout or when a poll ends with an error; it is not cancelled when the gateway reports the job failed, or when the download fails.
+- `letta` makes video with Letta Cloud and is used only when `OMC_VIDEO_PROVIDER=letta` is set; it needs `LETTA_BASE_URL` and `LETTA_API_KEY`. The model is `media.models.video.letta` (default `bytedance/seedance-2.5`); when the call sets `duration`, `resolution` or `aspect_ratio`, the model must be listed by `/v1/videos/models`, and the check runs before the job is created, so a wrong value is refused without a paid request. With any of them set, the chain is letta only; without letta in it, the call is refused before the job is created. `video_generate` takes `duration`, `resolution` and `aspect_ratio`, and letta sends only the values in that model's lists. The job's failure code is `provider_error`; the Letta error text is not stored in the job file. A `model` argument or `primary` naming letta does not switch the provider on: without `OMC_VIDEO_PROVIDER=letta` the job fails with `provider_error`. A start request refused with a 429 is sent again up to `retries` times, because nothing was created; after a 5xx or a lost reply it is never sent again, because a repeat could create a second paid video. `music_generate` does not use letta.
+- `gateway` posts to a media gateway at `media.gatewayBaseUrl` (checked like `falBaseUrl`), with the model id of `media.models.<kind>.gateway`. The start request carries the job id as `idempotency_key`, so a repeated start of one job is one request to the gateway. `retries` (0 to 5, for each kind) repeats a start that the gateway answers with 429 or a 5xx: the repeat carries the same key. When the retries are spent after a 5xx, the job ends and no other provider is started. The job is polled until the gateway reports `completed`. A transient poll error (no reply, a timed-out or reset connection, 408, 429 or a 5xx) is polled again until the timeout; any other 4xx fails the poll. The request is cancelled with DELETE on an interrupt, on a timeout or when a poll ends with an error; it is not cancelled when the gateway reports the job failed, or when the download fails.
 
-The provider order is the `model` argument of the call, then `primary`, then `fallbacks`; without any of them, every provider that has its settings is tried in the order `fal`, `command`, `gateway`. A failed attempt passes the job to the next provider, except `too_large`: an output over `maxMb` (16 by default) fails the job at once and records its location (the output URL, or the file a `command` wrote) and the limit in the job's `oversized` field, so no other provider pays for it. The output is written to `.omc/media/<job_id>.<ext>`. A poll or a download that fails with a network error, a timed-out request, HTTP 408, 429 or 5xx is retried until the attempt's `timeoutMs`; a start is repeated only as `retries` allows (0 by default), because it sends paid work; it waits for the time left until the attempt's `timeoutMs`, never less than 30 s. Any other 4xx ends the attempt at once. Each fal or gateway API request (a poll, the JSON of a reply) has its own 30 s window and is not cut to the time left of its attempt; a cancel has its own 30 s too. The start gets the whole window of its attempt instead, because it is paid. The timeout is decided after each reply, so a reply that arrives late is still used. A finished result gets its file download until the later of the attempt's timeout and 60 s after it finished; that download is not cut to its own 30 s window. A fal request still running at the timeout is cancelled through its `cancel_url` before the next provider starts; a failed cancel is recorded in the attempt. Each attempt records its error message, cut to 300 characters and without `FAL_KEY`, and its cancel error. A `music` timeout below 120 s is raised to 120 s. A `status` or `list` call never starts a request. `disableExternalLLM` refuses `generate`.
+The provider order is the `model` argument of the call, then the provider that `OMC_VIDEO_PROVIDER` names (video only), then `primary`, then `fallbacks`; without any of them, every provider that has its settings is tried in the order `fal`, `command`, `gateway`. A failed attempt passes the job to the next provider, unless the provider may already have created the job: then the job ends with that failure. That is any failure after the start was accepted, a 3xx or 5xx reply to the start (a POST does not follow redirects), a 2xx reply with no usable id or a body that is not JSON, and a connection that breaks or times out after it was made. A 429 is sent again up to `retries` times after its `Retry-After` (in seconds; otherwise 1 s, 2 s, 4 s and so on); a 5xx is never sent again. A 429 that is still refused, any other 4xx, a refused connection, a host that is not found and a command that cannot start pass the job on at once. An output over `maxMb` (16 by default) fails the job at once and records its location (the output URL, or the file a `command` wrote) and the limit in the job's `oversized` field, so no other provider pays for it. The output is written to `.omc/media/<job_id>.<ext>`. A poll or a download that fails with a network error, a timed-out request, HTTP 408, 429 or 5xx is retried until the attempt's `timeoutMs`; a start is repeated only as `retries` allows (0 by default), because it sends paid work; it waits for the time left until the attempt's `timeoutMs`, never less than 30 s. Any other 4xx ends the attempt at once. Each fal or gateway API request (a poll, the JSON of a reply) has its own 30 s window and is not cut to the time left of its attempt; a cancel has its own 30 s too. The start gets the whole window of its attempt instead, because it is paid. The timeout is decided after each reply, so a reply that arrives late is still used. A finished result gets its file download until the later of the attempt's timeout and 60 s after it finished; that download is not cut to its own 30 s window. A fal request still running at the timeout is cancelled through its `cancel_url`; a failed cancel is recorded in the attempt. Each attempt records its error message, cut to 300 characters and without `FAL_KEY`, and its cancel error. A `music` timeout below 120 s is raised to 120 s. A `status` or `list` call never starts a request. `disableExternalLLM` refuses `generate`.
 
 ---
 
@@ -2158,13 +2302,13 @@ omc_info(section="tools")
 
 ## Memory Layers (`mem` group)
 
-Set `OMC_ENABLE_TOOLS=mem` to register three tools that search prior transcripts of the project in three steps: `mem_search` finds rows and returns their ids, `mem_timeline` shows the rows around one id in time order, and `mem_get` reads the chosen rows whole. Transcripts are indexed on each call, and only files that changed since the last call are read again. The index lives in the project's OMC state directory and does not expire. A row id is ten hexadecimal characters.
+Set `OMC_ENABLE_TOOLS=mem` to register three tools that search prior transcripts of the project in three steps: `mem_search` finds rows and returns their ids, `mem_timeline` shows the rows around one id in time order, and `mem_get` reads the chosen rows whole. Transcripts are indexed on each call, and only files that changed since the last call are read again. The index lives in the project's OMC state directory and does not expire. A row id is ten hexadecimal characters. With `OMC_OBSERVATIONS=1` the index also holds the observations and summaries of the project's events database. `mem_search` reads them only when `layer` is `observation` or `summary`; `layer` is absent by default, and then only transcripts are searched. In a project with its own OMC state directory (a git repository or a workspace) every observation and summary there belongs to the project, also one brought by `omc memory import`. A folder outside git and outside a workspace shares `$OMC_STATE_DIR/non-git` or `~/.omc` with other such folders; there `mem_search`, `mem_timeline` and `mem_get` return an observation or summary only when its session has transcript rows of the same project. `mem_search` filters the 50 best matching sources, so in a shared directory it can return fewer rows than `limit`, or none, although the project has more matches.
 
 A transcript row is indexed only when its entry's `cwd` is the project directory or lies inside it. Rows from other projects, including those in the `transcripts` folder, and entries without a `cwd` are left out. The tools take no project argument. A session that runs in a directory searches the project of that directory, and the host's project otherwise. The `mem-search` skill is always installed; `OMC_ENABLE_TOOLS=mem` only registers the three tools.
 
 #### `mem_search`
 
-Step 1 of 3. Returns one line per row: id, time (UTC), kind and a title of up to 80 characters. Only `transcript` rows are searched.
+Step 1 of 3. Returns one line per row: id, time (UTC), kind and a title of up to 80 characters. Without `layer` only `transcript` rows are searched; `layer` set to `observation` or `summary` searches those rows instead.
 
 ```
 mem_search(query="ECONNREFUSED", since="7d")
@@ -2190,61 +2334,6 @@ The results are framed as untrusted text, because transcripts can hold content f
 
 ---
 
-## Secrets (opt-in group `secrets`)
-
-Secrets kept outside the conversation. The agent asks for a secret by name; the person types the value on a terminal with `omc secret set NAME`, which does not echo it. The agent gets metadata only. The group is off by default: set `OMC_ENABLE_TOOLS=secrets` to enable the tools and the `omc secret` commands, and the hook substitution. The store is `~/.omc/secrets/store.json` (or `$OMC_HOME/secrets/store.json`), mode 0600 in a 0700 directory, written atomically.
-
-No tool here takes or returns a value.
-
-#### `secret_request`
-
-Ask for a secret by `name` with a one-line `reason` and optional `allowedHosts`. Replies `pending` with the command the person runs (`omc secret set NAME`, with each allowed host as `--host HOST`), or `stored` with the metadata when the value is already there. The `reason` is one line of at most 500 characters. The person sees the pending request, with its hosts and reason, in `omc secret list`; the store keeps the newest 32 requests.
-
-#### `secret_list`
-
-List the stored secrets: name, kind, allowed hosts and update time.
-
-#### `secret_delete`
-
-Delete a stored secret by `name`.
-
-A subagent cannot call `secret_request`: the PreToolUse hook refuses it while the group is enabled. Name validation: `^[A-Z][A-Z0-9_]{1,63}$`.
-
-CLI: `omc secret set NAME [--kind protected|env] [--host HOST]... [--value-file FILE]`, `omc secret list` (stored secrets and pending requests), `omc secret delete NAME`. `set` reads the value from the terminal unless `--value-file` is given. `protected` is the default kind.
-
-### Kinds
-
-- `env`: a plain value. The hook replaces `{{omc-secret:NAME}}` in a Bash command with `$(omc secret get NAME --nonce N)` inside double quotes, and with `"$(omc secret get NAME --nonce N)"` where the marker stands bare. The nonce is one use and valid for ten minutes, the time a person may take to approve the command. A command the model writes with `omc secret get` or `omc secret proxy` (not `omc secret proxy doctor`) is refused: the model writes the marker, and the hook writes both commands. The host check reads the text of the command: every `http(s)://host` in it must be in `allowedHosts`, and at least one must be there. It is a guard, not a sandbox.
-- `protected`: the command runs as `omc secret proxy --names NAME -- bash -c '<command>'`. The command sees `NAME=__omc_secret_NAME__`, never the value. `omc secret proxy` starts an egress proxy on `127.0.0.1` for that one command. The proxy ends TLS with a leaf certificate from a local CA in `~/.omc/secrets/ca/` (made with `openssl`), and puts the value into headers and bodies only for a host in `allowedHosts`. A request that carries the placeholder for another host, or for any host over plain `http` that is not loopback, gets 403; a request without the placeholder passes unchanged. The value goes to an allowed host on any of its ports. The proxy verifies the upstream against the system CA bundle and the file that `NODE_EXTRA_CA_CERTS` names in the environment of `omc` (not the one the command gets); an unreadable file is reported and skipped. A certificate is made for a host name of letters, digits, `_`, `.` and `-` up to 253 characters, and a trailing dot is dropped before the check against `allowedHosts`, so `host.` is judged as `host`. The proxy takes a random credential for each run: `HTTP_PROXY` and `HTTPS_PROXY` carry it (`http://omc:TOKEN@127.0.0.1:PORT`), and a request without it gets 407, on CONNECT and as an absolute URL. A header value with a line break or a character outside Latin-1 gets 502 and no value is sent. Each decision is one row in `~/.omc/secrets/egress.jsonl` with names and hosts, never a value. The command's environment trusts the CA through `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE` and `NODE_EXTRA_CA_CERTS`.
-
-`omc secret proxy doctor` checks `openssl`, the CA certificate, the system CA bundle and the parent proxy variables (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and their lowercase forms). The proxy refuses to start while one of them is set: run Claude Code without these variables, or store the secret with `--kind env`. Protected secrets need openssl and a system CA bundle; `env` secrets need neither. Protected secrets are supported on Linux and macOS only: the bundle is looked up in the usual Unix places, so on Windows `omc secret proxy` stops with `no system CA bundle found`.
-
-The proxy connects to the upstream itself and cannot pass through a parent proxy. When `HTTPS_PROXY`, `https_proxy`, `HTTP_PROXY` or `http_proxy` is set in the shell, `omc secret proxy` refuses to start and names the variable; unset it in that shell and run the command again. An absolute `https://` URL sent to the proxy without CONNECT goes over TLS, verified against the system CA bundle like a tunnel, so a server with an untrusted certificate gets 502. Each secret takes at most 32 allowed hosts.
-
-Substitution covers headers and bodies only. A placeholder in a URL path or query, or inside an encoded value such as a Basic-auth header, is sent as the placeholder text and the request fails at the server.
-
-Limits: a Bash command with a marker asks the person before it runs (the decision shows the command as written), in every permission mode. For a `protected` secret the command that Claude Code checks against its permission rules is the wrapped one (`omc secret proxy ... -- bash -c ...`), so a deny rule written for the original text does not match it; the question shows the original, and the person decides. A service that echoes a request header back returns the value in its response, and the command's output then carries it. Markers run in Claude Code only: Codex refuses a command with a marker. A marker inside single quotes is refused, and so is a marker whose name is not in capitals. The file tools (Read, Grep, Glob, Edit, Write) and Bash commands that name the secrets directory or its `store.json` cannot reach the store. A Grep or Glob whose search root contains the store, such as one run in the home directory, is refused: search a narrower directory. This is a guard, not a sandbox: a command can still reach the file by indirection. `protected` values stay out of the command's process only while the command goes through the proxy.
-
-Limits of a wrapped command: it runs as `bash -c` in a child of `omc secret proxy`, not in the session's shell, so `cd`, `export`, functions and aliases from earlier Bash calls are not there, and a `cd` or `export` made in the wrapped command is lost when it ends. The proxy keeps each request body in memory up to 16 MiB; a larger request of a wrapped command gets 413 with that reason, whatever its host and placeholder, because every HTTP(S) request of the command goes through the proxy.
-
-### Masking
-
-While the group is on, the value of every stored secret and its base64, base64url, hex, URL-encoded and JSON-escaped forms are replaced with `[REDACTED]` in the output of tools (PostToolUse). Values shorter than four characters are not masked. `OMC_REDACT_TOOL_OUTPUT=1` adds the credential patterns on top. Not masked: the output of a failed Bash call (PostToolUseFailure), and encodings other than those listed, such as a value inside a larger base64 text.
-
-### Owner probe
-
-`OMC_SECRETS_PROBE=1` makes the standalone server record the capabilities that the client declares at initialize, in `~/.omc/state/secret-probe.json`. `node scripts/secret-probe.mjs capabilities` prints the record. `node scripts/secret-probe.mjs transcript FILE VALUE` counts how often a probe value appears in a session transcript. The probe needs a logged-in Claude Code session and is run by the owner.
-
-## Loopback tool invoke (`omc tools serve`)
-
-`omc tools serve` serves `POST /tools/invoke` on `127.0.0.1` (`--port`, default 8765). `omc tools call NAME --args '{...}'` runs one tool through the same policy and prints the response envelope. Nothing runs until one of the two commands is started. The server needs a token of at least 24 characters in `OMC_TOOLS_HTTP_TOKEN`, sent as `Authorization: Bearer`. A request with an `Origin` header, or with a `Host` that is not loopback, gets 403; ten failed token attempts in a minute answer 429 until the minute passes; a body over 1 MiB gets 413.
-
-A tool runs when it is read-only and outside the opt-in and desktop groups, or when `OMC_TOOLS_HTTP_ALLOW` names it (comma-separated). A tool of an opt-in group or of the desktop group needs its allow entry even when it is read-only. `python_repl` and the secrets group are never reachable here, and a tool whose group is off in `OMC_DISABLE_TOOLS` answers 404.
-
-`idempotencyKey` replays the stored result of an idempotent tool for five minutes, for the same tool, the same arguments and the same key. An error result is not stored, and at most 256 results are kept. A `sessionId` is refused: the endpoint runs in the session of the server. `omc tools call` exits 1 when the policy refuses the call or the tool answers an error result.
-
----
-
 ## Enabling Tool Groups
 
 Set `OMC_ENABLE_TOOLS` to a comma-separated list of opt-in group names to register their tools on the standalone MCP server and the in-process server when the server starts. Opt-in groups are off by default, so the default tool list does not change. Names are case-insensitive. An unknown name is reported once on stderr and ignored. A group named in both `OMC_ENABLE_TOOLS` and `OMC_DISABLE_TOOLS` stays hidden.
@@ -2261,7 +2350,8 @@ While a group is enabled, the server sends one instructions line for it.
 | `mermaid` | `render_mermaid` |
 | `archive` | `archive_read` |
 | `conflict` | `conflict_list`, `conflict_resolve` |
-| `github` | `github_view` |
+| `github` | `github_view`, `github_identity_status` |
+| `github-write` | `github_publish` |
 | `gitlab` | `gitlab_view`, `gitlab_write` |
 | `telegram` | `telegram_send_file` |
 | `codegraph` | `codegraph` |
@@ -2288,6 +2378,9 @@ While a group is enabled, the server sends one instructions line for it.
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` |
 | `x` | `x_read`, and `x_search` when an xAI key is set |
 | `jq` | `jq_query` |
+| `homeassistant` | `ha_list_entities`, `ha_get_state`, `ha_list_services`, `ha_call_service` (also switched on by `OMC_HOMEASSISTANT=1`; needs `HASS_TOKEN`, and `HASS_URL` if not the default) |
+| `voice` | `voice_call` (also needs `OMC_VOICE_CALL=1`) |
+| `channels` | `room_events`, `room_send` (rooms need `OMC_ROOM_EVENTS=1`) |
 | `custom` | the tools of the [custom tool directories](#custom-tools) (standalone server only) |
 | `document` | `document_read` |
 | `mem` | `mem_search`, `mem_timeline`, `mem_get` |
@@ -2295,6 +2388,7 @@ While a group is enabled, the server sends one instructions line for it.
 | `offload` | `offload_task` |
 | `vision` | `vision_describe` |
 | `tts` | `tts` |
+| `music` | `generate_music` (needs `LETTA_BASE_URL` and `LETTA_API_KEY`) |
 | `code` | `code_search`, `code_enclosing`, `code_callers`, `code_callees`, `code_impact`, `code_tests_for`, `code_test_gate`, `code_history`, `code_diagram` |
 | `media` | `video_generate`, `music_generate` (only with a configured provider) |
 | `review` | `report_findings` |
@@ -2302,6 +2396,7 @@ While a group is enabled, the server sends one instructions line for it.
 | `meetings` | `meetings` (also needs `OMC_MEETINGS=1`) |
 | `testreport` | `test_report_import`, `test_report_query` |
 | `web` | `web_search` |
+| `a2a` | `a2a_send`, `a2a_status`, `a2a_cancel` (also needs `OMC_A2A=1`) |
 
 ### Review findings (`review`)
 
@@ -2361,6 +2456,44 @@ Run Python in the Ghidra worker on the current binary. The script can change the
 binary_script(code="print(currentProgram.getName())")
 ```
 
+## A2A send and the protected channel
+
+#### `a2a_send`
+
+Send one message to an accepted peer and return its reply.
+
+```
+a2a_send(peer="reviewer", text="Please review PR 12", idempotency_key="review-pr-12")
+```
+
+#### `a2a_status`
+
+Read the state of the task sent under an idempotency key.
+
+```
+a2a_status(agent="reviewer", idempotency_key="review-pr-12")
+```
+
+#### `a2a_cancel`
+
+Ask the peer to cancel the task sent under an idempotency key, then read its state.
+
+```
+a2a_cancel(agent="reviewer", idempotency_key="review-pr-12")
+```
+
+`a2a_send` sends one message to a peer accepted with `omc a2a peers accept`, and returns its reply framed as untrusted text. Peers run `omc a2a serve` (loopback only, with `OMC_A2A=1` and `OMC_A2A_PEERS=1`). The optional `contextId` must be a UUID from an earlier reply; the result names the task id, the state and the contextId, and a task the peer's guard holds reports that the peer holds it for its owner.
+
+With an `idempotency_key`, `a2a_send` records the send in the effect journal and sends at most once per key: a replay returns the stored task without sending, and a key used with another text is refused. A send with no recorded task is not sent again; its outcome stays unknown. `a2a_status` and `a2a_cancel` take the `agent` (a peer or a registry agent) and the key. For a registry agent, `a2a_send` needs the `idempotency_key` and returns the task id and state; the agent's answer text is not returned. `a2a_status` reads the task and sends nothing. `a2a_cancel` reports a task canceled only after a read shows that state.
+
+A name that is a peer of this state dir in any status takes the peer path only: a peer that is not accepted is refused there, and no registry agent of that name is reached. A registry agent with `enabled: false` is refused by all three tools before any request. Under `OMC_A2A_GUARD=1`, `a2a_send` refuses a registry agent, because the registry has no protected channel and the text would leave unsealed; `a2a_status` and `a2a_cancel` still read the task. The journal scope of a registry agent includes the address its card names, and the messageId of a registry send includes a random id kept in the a2a state directory, so one name and key at two addresses, or in two instances, are two sends.
+
+Set `OMC_A2A_GUARD=1` on both instances to turn on the protected channel. The message and the reply then travel as sealed envelopes (X25519, HKDF-SHA256, AES-256-GCM), and the guard checks each message in both directions: a secret scan, then an isolated `claude -p` run that answers allow or block. An outgoing message the guard does not pass is not sent. An incoming one is held for the owner: `omc a2a tasks list` shows held tasks with their text, `omc a2a tasks approve <taskId>` runs the message and `omc a2a tasks reject <taskId>` cancels it. A held task carries no reply until the owner approves it; if that run fails, the text stays and the owner can approve again. `omc a2a tasks list` writes control characters of a held text as `\xNN`. A task stored before its directory was recorded has none to run in, so approve refuses it with exit code 1; reject still cancels it. The guard and the core run on the local `claude` login: they remove the `ANTHROPIC_*` variables from their environment, so a provider key is not used. The guard fails closed. A reply the guard does not pass fails the task, and its text is never returned. Accepting a peer prints a fingerprint of both instances' keys to compare outside the channel.
+
+## ACP provider keys
+
+With `OMC_ENABLE_TOOLS=secrets`, an ACP adapter gets its provider key from the secrets store: `ANTHROPIC_API_KEY` for `claude`, `OPENAI_API_KEY` for `codex`, `GEMINI_API_KEY` for `gemini`, `OPENCODE_API_KEY` for `opencode`. The store entry must be an `env` entry named like the variable, and only that provider's built-in adapter receives it. An `acp.agents` entry in the project's `.omc/config.json` never receives a stored key, even under the alias of a built-in adapter. No stored key is added while a login file of that provider is present in the adapter's home (`.claude/.credentials.json` for `claude`, `.codex/auth.json` for `codex`, and so on). `omc acp doctor` reports the login file and says that a stored key is not added while it is present.
+
 ## Media Frames
 
 With `OMC_MEDIA_UNDERSTANDING=1` the prompt hook (`UserPromptSubmit`) reads the media files the prompt names, up to three, which must be existing regular files under the working directory or absolute files owned by the user. A symbolic link counts only when its target lies under the working directory or the home directory.
@@ -2392,6 +2525,54 @@ The text of a session keeps user and assistant text and one `[tool] Name: argume
 
 ---
 
+## Home Assistant
+
+Opt-in group `homeassistant`. It needs `HASS_TOKEN` (and `HASS_URL` when Home Assistant is not at the default address). `OMC_HOMEASSISTANT=1` switches the group on as well.
+
+#### `ha_list_entities`
+
+Lists Home Assistant entities with their states, one `entity_id -> state` line each. Optional `domain` filters by entity domain, and optional `area` matches friendly names. Needs the `homeassistant` group and `HASS_TOKEN`.
+
+#### `ha_get_state`
+
+Returns one entity state with all its attributes. `entity_id` is required and must look like `light.kitchen`.
+
+#### `ha_list_services`
+
+Lists Home Assistant services by domain, so a model can see which actions a device accepts.
+
+#### `ha_call_service`
+
+Calls a service: `domain`, `service`, optional `entity_id` and a `data` object. The domains `shell_command`, `command_line`, `python_script`, `pyscript`, `hassio`, `rest_command`, `script`, `automation` and `homeassistant` are refused. The target goes in `entity_id`: `data` may not carry `entity_id`, `device_id`, `area_id`, `floor_id` or `label_id`. The result never carries the token. In an off-record session the call is refused before anything is sent, and the text strings in `data` are masked for reply tokens before they leave.
+
+---
+
+## Rooms
+
+Opt-in group `channels`, with `OMC_ROOM_EVENTS=1` and the chat routes switched on by `OMC_REPLY_ROUTES=1`. A room is a chat listed in `notifications.reply.rooms` as `platform:chat` (for example `telegram:-100`), with the chat routes of `notifications.reply.routes` that cover it. The daemon records the messages of an allowed sender in a room without waking a session and without any automatic reply or confirmation message. A reply to a notification OMC sent into that chat is still injected into its session, as outside a room, and is not recorded. The newest `historyLimit` messages (default 50) are kept in the state folder, one file per room, with a cursor per message. A room cannot also be a route with `activation: "always"`. Each room needs a route with a pane target, and a Discord or Slack room must be the configured channel; a room that would never record a message is a configuration error.
+
+#### `room_events`
+
+Returns the messages recorded for a room after `sinceCursor` (default 0), as JSON with the newest cursor and the events, framed as untrusted data. The oldest events go first, and the result holds at most 16 KiB of JSON. `dropped` counts the events left for the next call, which starts at the returned `cursor` (the last event shown). An event alone over the cap is returned with its text cut and `textTruncated: true`. A room outside `rooms` is refused with `room-not-allowed`.
+
+#### `room_send`
+
+Sends `text` to a room through the notification chat of its platform. The room must be the chat the notification config names for that platform. A room outside `rooms` is refused with `room-not-allowed`, and nothing is sent.
+
+## Voice calls
+
+#### `voice_call`
+
+Opt-in group `voice`, with the switch `OMC_VOICE_CALL=1`. The tool `voice_call` places and steers a phone call for the owner. The provider and the public address of the local receiver are set in `<claude config dir>/.omc/voice/calls.json` (`provider`: `mock`, `twilio`, `telnyx` or `plivo`; `publicBaseUrl` over https, reached through a tunnel the owner runs; `accountId`; `from` in E.164; `telnyxPublicKey`; `language`; `voice`; `defaultPolicy`; `staleCallReaperSeconds`). `voice` is the Twilio Say voice, sent together with `language`. A pl-PL call defaults to `Polly.Ewa`, a Standard Polish voice (Amazon Polly). Twilio bills Standard voices; the free Basic voices (`man`, `woman`) do not speak Polish and are not for production. The Standard price is not checked in this document. Secrets come from the environment: `OMC_TWILIO_AUTH_TOKEN`, `OMC_TELNYX_API_KEY`, `OMC_PLIVO_AUTH_TOKEN` and, for `mode: realtime`, `OMC_VOICE_REALTIME_API_KEY`. Without `calls.json` the provider is `mock`, which places no call.
+
+Actions: `initiate_call` (`to`, `task`, optional `policy` and `mode`), `steer_call` (`callId`, `text`), `continue_call` (`callId`), `speak_to_user` (`callId`, `text`), `end_call` (`callId`; writes the report to the owner's pane and to `<stateDir>/<callId>.report.md`; the pane gets the report once, however the call ended, and a report the pane did not get is retried by the next `end_call`), `get_status` (`callId`). Calls are kept in `calls.jsonl`, mode 0600. For a long call, `get_status` keeps the first line (the state) and the end of the transcript; the start that does not fit is cut and marked as cut.
+
+Policy: `none` lets the agent speak no line of its own; `safe-read-only` and `owner` let it answer alone with no tools. `owner` also tells it to propose actions and not promise them.
+
+Mode `classic` on Twilio uses speech turns (Twilio does speech recognition and synthesis). Mode `realtime` on Twilio bridges the call to a live voice session; the session asks the agent through `agent_consult`. Telnyx and Plivo calls are outbound speech only: the opening line and the owner's lines are spoken, the callee's words are not captured.
+
+The result of every action is untrusted data.
+
 ## Disabling Tool Groups
 
 Set `OMC_DISABLE_TOOLS` to a comma-separated list of group names to hide those tools from the standalone MCP server and from the in-process server (`omcToolsServer`, `createOmcSession()`) when the server starts. Names are case-insensitive; unknown names are ignored.
@@ -2414,6 +2595,7 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `deepinit` or `deepinit-manifest` | `deepinit_manifest` |
 | `wiki` | all `wiki_*` tools |
 | `task-list` | `task_list` |
+| `stuck-report` | `report_stuck` |
 | `agent-result` | `agent_result` |
 | `desktop` | `desktop_observe`, `desktop_act` (registered only with `OMC_DESKTOP=1`) |
 | `repo-map` | `repo_map` |
@@ -2437,8 +2619,10 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `binary` | all `binary_*` tools |
 | `meetings` | `meetings` |
 | `mem` | all `mem_*` tools |
+| `voice` | `voice_call` |
 | `tts` | `tts` (opt-in group) |
-| `media` | `media_frame` (registered only with `OMC_MEDIA_UNDERSTANDING=1`) |
+| `media` | `media_frame` (registered only with `OMC_MEDIA_UNDERSTANDING=1`), `media_memory_recall` (registered with `OMC_MEDIA_MEMORY=1`) |
+| `music` | `generate_music` (opt-in group) |
 | `review` | `report_findings` |
 | `secrets` | all `secret_*` tools |
 | `conflict` | `conflict_list`, `conflict_resolve` (opt-in group) |

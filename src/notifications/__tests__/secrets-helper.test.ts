@@ -56,9 +56,25 @@ describe("notification secrets helper", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllEnvs();
     vi.restoreAllMocks();
     for (const dir of directories.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("gives the voice tool the configured timeout, and runs again with a larger budget than the hook timeout", async () => {
+    const { configDir, counter } = sandbox(
+      'setTimeout(() => process.stdout.write("OMC_TWILIO_AUTH_TOKEN=slow\\n"), 1500);',
+      { helperTimeoutSeconds: 5 },
+    );
+    vi.stubEnv("CLAUDE_CONFIG_DIR", configDir);
+    vi.stubEnv("OMC_TWILIO_AUTH_TOKEN", "");
+    const { secretsEnvironment } = await loadModules();
+    // The hook budget of 1 s ends the first run. The timeout is remembered for that budget: the value stays unset.
+    expect(secretsEnvironment().OMC_TWILIO_AUTH_TOKEN).toBe("");
+    // The voice tool runs with the configured 5 s and gets the value of the helper.
+    expect(secretsEnvironment(Number.POSITIVE_INFINITY).OMC_TWILIO_AUTH_TOKEN).toBe("slow");
+    expect(runs(counter)).toBe(2);
   });
 
   it("fills a missing telegram token from the helper and leaves PATH alone", async () => {
@@ -109,6 +125,33 @@ describe("notification secrets helper", () => {
     expect(runs(counter)).toBe(1);
   });
 
+  it("gives a tool call the configured limit, so a helper slower than the hook budget still answers", async () => {
+    const { configDir } = sandbox(
+      'setTimeout(() => process.stdout.write("OMC_GITHUB_BOT_TOKEN=late\\n"), 1500);',
+      { helperTimeoutSeconds: 3 },
+    );
+    vi.stubEnv("CLAUDE_CONFIG_DIR", configDir);
+    const { loadSecretsHelper, NO_HOOK_BUDGET_MS } = await loadModules();
+    const result = loadSecretsHelper(NO_HOOK_BUDGET_MS);
+    expect(result.status).toBe("ok");
+    expect(result.values.OMC_GITHUB_BOT_TOKEN).toBe("late");
+  });
+
+  it("does not keep a failed helper run for the whole process: it runs again after 5 s", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-19T10:00:00Z"));
+    const { configDir, counter } = sandbox("process.exit(1);", {});
+    vi.stubEnv("CLAUDE_CONFIG_DIR", configDir);
+    const { loadSecretsHelper } = await loadModules();
+    expect(loadSecretsHelper().status).toBe("failed");
+    vi.setSystemTime(new Date("2026-12-19T10:00:04Z"));
+    expect(loadSecretsHelper().status).toBe("failed");
+    expect(runs(counter)).toBe(1);
+    vi.setSystemTime(new Date("2026-12-19T10:00:06Z"));
+    loadSecretsHelper();
+    expect(runs(counter)).toBe(2);
+  });
+
   it("does not run the helper without the switch", async () => {
     vi.stubEnv("OMC_SECRETS_HELPER", "");
     const { configDir, counter } = sandbox(PRINT_TELEGRAM, {});
@@ -125,6 +168,19 @@ describe("notification secrets helper", () => {
     vi.stubEnv("CLAUDE_CONFIG_DIR", root);
     const { loadSecretsHelper } = await loadModules();
     expect(loadSecretsHelper().status).toBe("config-error");
+  });
+
+  it("runs a helper that timed out at the default budget once, not once per call", async () => {
+    const { configDir, counter } = sandbox(
+      'setTimeout(() => process.stdout.write("OMC_TWILIO_AUTH_TOKEN=late\\n"), 1500);',
+      { helperTimeoutSeconds: 5 },
+    );
+    vi.stubEnv("CLAUDE_CONFIG_DIR", configDir);
+    vi.stubEnv("OMC_TWILIO_AUTH_TOKEN", "");
+    const { secretsEnvironment } = await loadModules();
+    expect(secretsEnvironment().OMC_TWILIO_AUTH_TOKEN).toBe("");
+    expect(secretsEnvironment().OMC_TWILIO_AUTH_TOKEN).toBe("");
+    expect(runs(counter)).toBe(1);
   });
 
   it("passes the factory HMAC secret from the helper through secretsEnvironment()", async () => {

@@ -9,6 +9,7 @@ import { readFileSync, existsSync } from "fs";
 import { join } from "path";
 import { getClaudeConfigDir } from "../utils/config-dir.js";
 import { parseReplyRoutes } from "./inbound-router.js";
+import { markRoomRoutes, parseRooms } from "./room-events.js";
 import { parseXReplyConfig } from "./x-poll.js";
 import { isAdapterActivated, platformAdapters } from "./platforms/registry.js";
 import type {
@@ -23,6 +24,7 @@ import type {
   SlackBotNotificationConfig,
   VerbosityLevel,
 } from "./types.js";
+import { parseChatRef, type FollowThroughPolicy } from "../features/commitments/store.js";
 import {
   getHookConfig,
   mergeHookConfigIntoNotificationConfig,
@@ -546,6 +548,10 @@ const SESSION_EVENTS: ReadonlySet<NotificationEvent> = new Set([
   "human-ask",
   // A scheduled script's output is the reason the job exists; never dropped by verbosity.
   "cron-output",
+  // Like approval requests: sent only when the agent-stuck event is explicitly enabled, so it is never dropped by verbosity.
+  "agent-stuck",
+  // Script messages are sent on purpose by omc notify send; a coarse verbosity must not drop them.
+  "script-message",
 ]);
 
 /** Compaction events: switched on by isCompactionEventSwitchedOn, never by a verbosity level */
@@ -589,6 +595,27 @@ export function getTmuxTailLines(config: NotificationConfig): number {
 }
 
 /**
+ * Events sent by `omc event-watch`. The daemon is switched on on purpose, so
+ * these pass every verbosity level.
+ */
+const EVENT_WATCH_EVENTS: ReadonlySet<NotificationEvent> = new Set<NotificationEvent>([
+  "git-commit",
+  "git-branch",
+  "tmux-stale",
+  "tmux-keyword",
+  "github-pr",
+  "github-run",
+  "github-status",
+  "ws-event",
+  "deploy-drift",
+]);
+
+/** True for the events sent by `omc event-watch`: they take no chat reply and no pane. */
+export function isEventWatchEvent(event: NotificationEvent): boolean {
+  return EVENT_WATCH_EVENTS.has(event);
+}
+
+/**
  * Check if an event is allowed by the given verbosity level.
  *
  * Level matrix:
@@ -603,6 +630,7 @@ export function isEventAllowedByVerbosity(
   event: NotificationEvent,
 ): boolean {
   if (COMPACTION_EVENTS.has(event)) return false;
+  if (EVENT_WATCH_EVENTS.has(event)) return true;
   switch (verbosity) {
     case "verbose":
       return true;
@@ -1021,12 +1049,111 @@ function parsePositiveInt(value: unknown): number | undefined {
 }
 
 /**
+ * The reply-capable platforms (discord-bot, telegram, slack-bot) that are enabled. Empty when notifications are
+ * disabled. Supports event-level platform config (not just top-level defaults).
+ */
+export function getReplyPlatforms(): ("discord-bot" | "telegram" | "slack-bot")[] {
+  const notifConfig = getNotificationConfig();
+  if (!notifConfig?.enabled) return [];
+  const platforms: ("discord-bot" | "telegram" | "slack-bot")[] = [];
+  if (getEnabledReplyPlatformConfig<DiscordBotNotificationConfig>(notifConfig, "discord-bot")) {
+    platforms.push("discord-bot");
+  }
+  if (getEnabledReplyPlatformConfig<TelegramNotificationConfig>(notifConfig, "telegram")) {
+    platforms.push("telegram");
+  }
+  if (getEnabledReplyPlatformConfig<SlackBotNotificationConfig>(notifConfig, "slack-bot")) {
+    platforms.push("slack-bot");
+  }
+  return platforms;
+}
+
+/** Whether Feishu is an enabled reply platform. getReplyPlatforms does not list it. */
+export function isFeishuReplyEnabled(): boolean {
+  const notifConfig = getNotificationConfig();
+  return !!notifConfig?.enabled && isPlatformActivated("feishu") && !!getEnabledReplyPlatformConfig<FeishuNotificationConfig>(notifConfig, "feishu");
+}
+
+/**
+ * `notifications.followThrough` of .omc-config.json: the owner's platform id and the chats whose messages may be read.
+ * Throws on a malformed source so a typo never widens what is read.
+ */
+export function getFollowThroughConfig(): FollowThroughPolicy {
+  const raw = readRawConfig();
+  const followThrough = (raw?.notifications as any)?.followThrough;
+  const rawOwnerId = followThrough?.ownerId;
+  // Telegram ids are numbers in JSON as often as strings; a whole number is the same id as its digits.
+  const ownerId = typeof rawOwnerId === "number" && Number.isSafeInteger(rawOwnerId) ? String(rawOwnerId) : rawOwnerId;
+  if (ownerId !== undefined && (typeof ownerId !== "string" || ownerId.trim() === "")) {
+    throw new Error("notifications.followThrough.ownerId must be a non-empty platform id");
+  }
+  const sources: unknown = followThrough?.sources ?? [];
+  if (!Array.isArray(sources)) throw new Error("notifications.followThrough.sources must be an array");
+  return {
+    ownerId: typeof ownerId === "string" ? ownerId.trim() : undefined,
+    sources: sources.map((source) => parseChatRef(String(source))),
+  };
+}
+
+/** A relay connector counts as a reply source when OMC_RELAY=1 and its URL is set. */
+function relayInboundConfigured(notifConfig: NotificationConfig): boolean {
+  return process.env.OMC_RELAY === "1" && !!notifConfig.adapters?.relay?.url;
+}
+
+/**
+ * What the reply listener daemon runs, or null when there is nothing to run.
+ *
+ * With reply listening on, it is the full reply config with the platform tokens. With reply listening off and a relay
+ * configured, it is the relay inbound alone (relayOnly): no platform tokens, no routes, no X, and no other platform polled.
+ * An explicit OMC_REPLY_ENABLED=false turns the whole daemon off, relay included.
+ */
+export function getReplyListenerConfig(): (import("./types.js").ReplyConfig & ReturnType<typeof getReplyListenerPlatformConfig>) | null {
+  const notifConfig = getNotificationConfig();
+  const replyConfig = getReplyConfig();
+  if (replyConfig) return { ...replyConfig, ...getReplyListenerPlatformConfig(notifConfig) };
+  if (process.env.OMC_REPLY_ENABLED === "false") return null;
+  if (!notifConfig?.enabled || !relayInboundConfigured(notifConfig)) return null;
+  const replyRaw = (readRawConfig()?.notifications as any)?.reply;
+  return { ...readReplySettings(replyRaw), enabled: false, routes: [], rooms: [], x: undefined, relayOnly: true };
+}
+
+/** The limits and the authorized senders from the environment and the file. */
+function readReplySettings(replyRaw: any) {
+  return {
+    pollIntervalMs:
+      parsePositiveInt(process.env.OMC_REPLY_POLL_INTERVAL_MS) ??
+      parsePositiveInt(replyRaw?.pollIntervalMs) ??
+      3000,
+    maxMessageLength: replyRaw?.maxMessageLength ?? 500,
+    rateLimitPerMinute:
+      parsePositiveInt(process.env.OMC_REPLY_RATE_LIMIT) ??
+      parsePositiveInt(replyRaw?.rateLimitPerMinute) ??
+      10,
+    includePrefix:
+      process.env.OMC_REPLY_INCLUDE_PREFIX === "true"
+        ? true
+        : process.env.OMC_REPLY_INCLUDE_PREFIX === "false"
+          ? false
+          : replyRaw?.includePrefix !== false,
+    authorizedDiscordUserIds: parseDiscordUserIds(
+      process.env.OMC_REPLY_DISCORD_USER_IDS,
+      replyRaw?.authorizedDiscordUserIds,
+    ),
+    authorizedSlackUserIds: parseSlackUserIds(
+      process.env.OMC_REPLY_SLACK_USER_IDS,
+      replyRaw?.authorizedSlackUserIds,
+    ),
+    mediaMaxMb: parsePositiveInt(replyRaw?.mediaMaxMb),
+  };
+}
+
+/**
  * Get reply injection configuration.
  *
  * Returns null when:
  * - Reply listening is disabled
  * - No reply-capable platform is configured: a bot platform (discord-bot, telegram, slack-bot, feishu) or an
- *   active chat adapter that takes input (startInbound)
+ *   active chat adapter that takes input (startInbound); the relay adapter counts only with its URL set
  * - Notifications are globally disabled
  *
  * Reads from .omc-config.json notifications.reply section.
@@ -1040,31 +1167,21 @@ function parsePositiveInt(value: unknown): number | undefined {
  * SECURITY: Logs warning when Discord bot is enabled but authorizedDiscordUserIds is empty.
  */
 export function getReplyConfig(): import("./types.js").ReplyConfig | null {
+  // Check if any reply-capable platform (discord-bot, telegram, or slack-bot) is enabled.
   const notifConfig = getNotificationConfig();
   if (!notifConfig?.enabled) return null;
 
-  // Check if any reply-capable platform (discord-bot, telegram, or slack-bot) is enabled.
-  // Supports event-level platform config (not just top-level defaults).
-  const hasDiscordBot = !!getEnabledReplyPlatformConfig<DiscordBotNotificationConfig>(
-    notifConfig,
-    "discord-bot",
-  );
-  const hasTelegram = !!getEnabledReplyPlatformConfig<TelegramNotificationConfig>(
-    notifConfig,
-    "telegram",
-  );
-  const hasSlackBot = !!getEnabledReplyPlatformConfig<SlackBotNotificationConfig>(
-    notifConfig,
-    "slack-bot",
-  );
-  const hasFeishu =
-    isPlatformActivated("feishu") &&
-    !!getEnabledReplyPlatformConfig<FeishuNotificationConfig>(notifConfig, "feishu");
+  const platforms = getReplyPlatforms();
+  // Feishu also counts as reply-capable; getReplyPlatforms lists the three bot platforms only.
   // A chat adapter that takes input is a reply platform too: the daemon runs its inbound loop.
   const hasInboundAdapter = platformAdapters().some(
-    (adapter) => adapter.startInbound !== undefined && isAdapterActivated(adapter.id),
+    (adapter) =>
+      adapter.startInbound !== undefined &&
+      isAdapterActivated(adapter.id) &&
+      (adapter.id !== "relay" || relayInboundConfigured(notifConfig)),
   );
-  if (!hasDiscordBot && !hasTelegram && !hasSlackBot && !hasFeishu && !hasInboundAdapter) {
+  const hasChatBot = platforms.length > 0 || isFeishuReplyEnabled();
+  if (!hasChatBot && !hasInboundAdapter) {
     // The X adapter runs only next to a chat bot; say so when reply.x is switched on without one.
     if ((readRawConfig()?.notifications as any)?.reply?.x?.enabled === true) {
       console.warn(
@@ -1085,63 +1202,57 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
       : process.env.OMC_REPLY_ENABLED === "true" || replyRaw?.enabled === true;
   if (!enabled) return null;
 
-  const authorizedDiscordUserIds = parseDiscordUserIds(
-    process.env.OMC_REPLY_DISCORD_USER_IDS,
-    replyRaw?.authorizedDiscordUserIds,
-  );
+  const settings = readReplySettings(replyRaw);
 
   // SECURITY: If Discord bot is enabled but no authorized user IDs, log warning
-  if (hasDiscordBot && authorizedDiscordUserIds.length === 0) {
+  if (platforms.includes("discord-bot") && settings.authorizedDiscordUserIds.length === 0) {
     console.warn(
       "[notifications] Discord reply listening disabled: authorizedDiscordUserIds is empty. " +
       "Set OMC_REPLY_DISCORD_USER_IDS or add to .omc-config.json notifications.reply.authorizedDiscordUserIds"
     );
   }
 
-  const authorizedSlackUserIds = parseSlackUserIds(
-    process.env.OMC_REPLY_SLACK_USER_IDS,
-    replyRaw?.authorizedSlackUserIds,
-  );
-
-  // Routes are read only with OMC_REPLY_ROUTES=1. A route that fails validation turns the routes off and logs why; the
-  // rest of the reply configuration still starts.
+  // Routes are read only with OMC_REPLY_ROUTES=1. A route or a room that fails validation turns the routes off and logs
+  // why; the rest of the reply configuration still starts. Rooms are read only while OMC_ROOM_EVENTS=1; without the switch
+  // every route keeps its own visible replies.
   let routes: ReturnType<typeof parseReplyRoutes> = [];
+  let rooms: string[] = [];
   if (process.env.OMC_REPLY_ROUTES === "1") {
     try {
-      routes = parseReplyRoutes(replyRaw?.routes);
+      const parsed = parseReplyRoutes(replyRaw?.routes);
+      if (process.env.OMC_ROOM_EVENTS === "1") {
+        const listened = getReplyListenerPlatformConfig(notifConfig);
+        rooms = parseRooms(replyRaw?.rooms, parsed, {
+          discordChannelId: listened.discordChannelId,
+          slackChannelId: listened.slackChannelId,
+        });
+      }
+      routes = markRoomRoutes(parsed, rooms);
     } catch (error) {
       console.warn(`[notifications] Chat routes disabled: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 
   // The X adapter is read on its own: an invalid reply.x turns only X off and logs why, as invalid routes do.
+  // It needs a chat bot (docs/REFERENCE.md): the ntfy adapter alone passes the gate above, so X is not read without one.
   let x: ReturnType<typeof parseXReplyConfig> = undefined;
-  try {
-    x = parseXReplyConfig(replyRaw?.x);
-  } catch (error) {
-    console.warn(`[notifications] X reply listening disabled: ${error instanceof Error ? error.message : String(error)}`);
+  if (!hasChatBot) {
+    if (replyRaw?.x?.enabled === true) {
+      console.warn("[notifications] X reply adapter disabled: notifications.reply.x needs a chat bot (discord-bot, telegram, slack-bot or feishu) enabled");
+    }
+  } else {
+    try {
+      x = parseXReplyConfig(replyRaw?.x);
+    } catch (error) {
+      console.warn(`[notifications] X reply listening disabled: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 
   return {
     enabled: true,
-    pollIntervalMs:
-      parsePositiveInt(process.env.OMC_REPLY_POLL_INTERVAL_MS) ??
-      parsePositiveInt(replyRaw?.pollIntervalMs) ??
-      3000,
-    maxMessageLength: replyRaw?.maxMessageLength ?? 500,
-    rateLimitPerMinute:
-      parsePositiveInt(process.env.OMC_REPLY_RATE_LIMIT) ??
-      parsePositiveInt(replyRaw?.rateLimitPerMinute) ??
-      10,
-    includePrefix:
-      process.env.OMC_REPLY_INCLUDE_PREFIX === "true"
-        ? true
-        : process.env.OMC_REPLY_INCLUDE_PREFIX === "false"
-          ? false
-          : replyRaw?.includePrefix !== false,
-    authorizedDiscordUserIds,
-    authorizedSlackUserIds,
+    ...settings,
     routes,
+    rooms,
     x,
   };
 }
