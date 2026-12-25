@@ -3,7 +3,7 @@
  * better-sqlite3 is tried first. node:sqlite, built into Node 22.13 and later, takes over when the better-sqlite3 binding does
  * not load or its build has no FTS5: a plugin install runs no build step, so the binding can be missing.
  * Both engines open through one Database shape (prepare, exec, pragma, transaction, close), so a store does not know which
- * one it runs on. The engine is loaded and probed once per process.
+ * one it runs on. The engine is probed once per process, except while a test switch forces a failure (see loadSqliteEngine).
  */
 
 import { createRequire } from 'node:module';
@@ -25,6 +25,10 @@ const MESSAGE_CODES = [
 // Keyed by whether the FTS5 probe runs: the semantic index does not use FTS5, so it does not pay for the probe.
 const loadedByRequirement = new Map();
 
+// Test switches that force a failure. While one is on, the engine is probed afresh and the answer is neither read from nor
+// written to loadedByRequirement, so a forced answer cannot leak into a later load in the same process.
+const TEST_SWITCHES = ['OMC_TEST_SQLITE_NO_FTS5', 'OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE', 'OMC_TEST_NODE_SQLITE_LOAD_FAILURE'];
+
 /**
  * The engine of this process: `Database` is the constructor (`new Database(path)`), or null; `engine` names it
  * ('better-sqlite3' or 'node:sqlite'), or is null; `reason` is the text for the user when better-sqlite3 does not work (a
@@ -32,28 +36,29 @@ const loadedByRequirement = new Map();
  * With `requireFts5: false` (the semantic index) the FTS5 probe is skipped, so a better-sqlite3 build without FTS5 is accepted.
  */
 export function loadSqliteEngine({ requireFts5 = true } = {}) {
+  const forced = process.env.NODE_ENV === 'test' && TEST_SWITCHES.some((name) => process.env[name] === '1');
   const key = requireFts5 ? 'fts5' : 'plain';
-  if (loadedByRequirement.has(key)) return loadedByRequirement.get(key);
+  if (!forced && loadedByRequirement.has(key)) return loadedByRequirement.get(key);
+  const result = probeEngine(requireFts5);
+  if (!forced) loadedByRequirement.set(key, result);
+  return result;
+}
+
+function probeEngine(requireFts5) {
   let reason = null;
   for (const [engine, constructorOf] of [['better-sqlite3', betterSqlite3Constructor], ['node:sqlite', nodeSqliteConstructor]]) {
     let problem;
     try {
       const Database = constructorOf();
       problem = requireFts5 ? ftsProblem(Database, engine) : null;
-      if (problem === null) {
-        const result = { Database, engine, reason };
-        loadedByRequirement.set(key, result);
-        return result;
-      }
+      if (problem === null) return { Database, engine, reason };
     } catch (error) {
       problem = engine === 'better-sqlite3' ? bindingProblem(error) : `node:sqlite is unavailable (${firstLine(error)})`;
     }
     // better-sqlite3 is the first attempt, so its problem is the one to report; node:sqlite only ever falls back.
     if (engine === 'better-sqlite3') reason = problem;
   }
-  const result = { Database: null, engine: null, reason };
-  loadedByRequirement.set(key, result);
-  return result;
+  return { Database: null, engine: null, reason };
 }
 
 /**
