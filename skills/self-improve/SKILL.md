@@ -22,7 +22,7 @@ You are the **loop controller** for the self-improvement system. You manage the 
 - **On benchmark errors**: log the error, mark the executor as failed, continue with other executors.
 - **The only things that stop the loop** are the stop conditions in Step 11.
 - **Trust boundary**: The loop runs benchmark commands as-is inside the target repo. The user explicitly confirms the repo path and benchmark command during setup. The loop does NOT install packages, modify system config, or access network resources beyond what the benchmark command does.
-- **Sealed files**: validate.sh enforces that benchmark code cannot be modified by the loop, preventing self-modification of the evaluation.
+- **Sealed files**: the orchestrator, not the executor, checks seals against `base_sha` before any merge; benchmark code stays unmodified.
 
 ---
 
@@ -106,11 +106,11 @@ Read these files at startup and at the beginning of each iteration:
 3. Create the `<self-improve-root>/` directory structure by copying from `templates/` in this skill directory into the resolved `config/` root.
 4. Read `<self-improve-root>/state/agent-settings.json`. Check `si_setting_goal`, `si_setting_benchmark`, `si_setting_harness`.
 4. **Trust confirmation** (mandatory, cannot be skipped):
-   a. If `trust_confirmed` is already `true` in agent-settings.json, skip to step 5 (resume path).
+   a. Never read consent from the target repo (`<self-improve-root>` lives inside it). Ask in every session, including resume; changing `benchmark_command` asks again.
    b. Display the target repo path and ask user to confirm:
       `"Self-improve will run benchmark commands inside {repo_path}. This executes arbitrary code in that repository. Confirm? [yes/no]"`
    c. If user declines: abort setup and exit. Do NOT proceed.
-   d. Record consent: set `trust_confirmed: true` in agent-settings.json.
+   d. Record consent in session state only: `state_write(mode='self-improve', trust_confirmed=true)`.
 5. Persist `topic_slug` into `config/settings.json` when the resolved root is topic-scoped so future resumes stay on the same track.
 6. If goal not set → read `si-goal-clarifier.md` from this skill directory and run the 4-dimension Socratic interview directly in this context (Objective, Metric, Target, Scope). Write result to `<self-improve-root>/config/goal.md`.
 6. If benchmark not set → read `si-benchmark-builder.md` from this skill directory, spawn a custom Agent(model=opus) with its content as prompt. The agent surveys the repo, creates or wraps a benchmark, validates 3x, and records baseline.
@@ -121,8 +121,7 @@ Read these files at startup and at the beginning of each iteration:
 8. **Gate**: All of `si_setting_goal`, `si_setting_benchmark`, `si_setting_harness`, `trust_confirmed` must be true.
 9. **Create improvement branch** (if it does not exist):
    ```
-   git -C {repo_path} checkout -b improve/{goal_slug} {target_branch}
-   git -C {repo_path} checkout {target_branch}
+   git -C {repo_path} branch improve/{goal_slug} {target_branch}
    ```
    Where `{goal_slug}` is derived from the goal objective (lowercase, underscored). If the branch already exists, skip creation. Persist `goal_slug` in agent-settings.json.
 10. **Mode exclusivity**: Call `state_list_active`. If autopilot or ralph is active, refuse to start.
@@ -134,16 +133,16 @@ Read these files at startup and at the beginning of each iteration:
 
 All git operations happen inside the target repo, NOT in the OMC project root.
 
-- **Improvement branch**: `improve/{goal_slug}` — accumulates winning changes only.
-- **Experiment branches**: `experiment/round_{n}_executor_{id}` — short-lived, per executor.
-- **Archive tags**: `archive/round_{n}_executor_{id}` — losing branches tagged before deletion.
+- **Improvement branch**: `improve/{goal_slug}` — accumulates winning changes only. Never checked out in `{repo_path}`. Merges and reverts run in its worktree `{improve_wt}` = `worktrees/{session_id}_improve`, created once per run: `git -C {repo_path} worktree add worktrees/{session_id}_improve improve/{goal_slug}` (`{session_id}` = OMC_SESSION_ID).
+- **Experiment branches**: `experiment/{session_id}_round_{n}_executor_{id}` — short-lived, per executor.
+- **Archive tags**: `archive/{session_id}_round_{n}_executor_{id}` — losing branches tagged before deletion.
 - **Worktree setup** (SKILL.md creates before each executor):
   ```
-  git -C {repo_path} worktree add worktrees/round_{n}_executor_{id} -b experiment/round_{n}_executor_{id} improve/{goal_slug}
+  git -C {repo_path} worktree add worktrees/{session_id}_round_{n}_executor_{id} -b experiment/{session_id}_round_{n}_executor_{id} {base_sha}
   ```
 - **Winner merges** via `oh-my-claudecode:git-master`:
   ```
-  Merge experiment/round_{n}_executor_{winner_id} into improve/{goal_slug} with --no-ff
+  Merge experiment/{session_id}_round_{n}_executor_{winner_id} into improve/{goal_slug} with --no-ff in `{improve_wt}`
   Message: "Iteration {n}: {hypothesis} (score: {before} → {after})"
   ```
 - **Push after merge**: `git -C {repo_path} push origin improve/{goal_slug}` (backup, non-blocking)
@@ -162,7 +161,7 @@ Update `state_write(mode='self-improve', active=true, status="running")`.
 **PREREQUISITE**: This step MUST run to completion before any other step, including resume logic. It is idempotent and safe to run multiple times.
 
 1. List all worktrees in the target repo: `git -C {repo_path} worktree list`
-2. For any worktree matching `worktrees/round_*` that does NOT belong to the current iteration: remove it with `git -C {repo_path} worktree remove {path} --force`
+2. For any worktree matching `worktrees/{session_id}_round_*` that does NOT belong to the current iteration (this session only): remove it with `git -C {repo_path} worktree remove {path} --force`
 3. Run `git -C {repo_path} worktree prune` to clean up stale references
 4. This handles crash recovery — orphaned worktrees from interrupted iterations are cleaned before the new iteration starts
 
@@ -243,11 +242,11 @@ If ALL plans rejected, log and skip to Step 9.
 
 ### Step 7 — Execute
 
-For each approved plan, spawn `oh-my-claudecode:executor`(model=opus) in parallel. The `verification: parent` marker is not used here: each executor owns its worktree and runs its own validate.sh and benchmark.
+For each approved plan, spawn `oh-my-claudecode:executor`(model=opus) in parallel. The `verification: parent` marker is not used here: each executor owns its worktree and runs only its benchmark; seal checks are done by the orchestrator (Step 8, 4a).
 
-**Before spawning**, create worktree:
+**Before spawning**, record `base_sha=$(git -C {repo_path} rev-parse improve/{goal_slug})`, then create the executor worktree:
 ```
-git -C {repo_path} worktree add worktrees/round_{n}_executor_{id} -b experiment/round_{n}_executor_{id} improve/{goal_slug}
+git -C {repo_path} worktree add worktrees/{session_id}_round_{n}_executor_{id} -b experiment/{session_id}_round_{n}_executor_{id} {base_sha}
 ```
 
 Pass in each executor's prompt:
@@ -257,7 +256,7 @@ Pass in each executor's prompt:
 - Sealed files list from settings
 - Path to `scripts/validate.sh` in this skill directory
 - Data contract schema for Benchmark Result
-- **Override instructions**: Implement the plan faithfully, run validate.sh before benchmarking, run the benchmark command, produce Benchmark Result JSON as output.
+- **Override instructions**: Implement the plan faithfully, do not touch sealed files, do NOT run validate.sh (the orchestrator checks seals), run the benchmark command, produce Benchmark Result JSON as output.
 
 Expected output: Benchmark Result JSON (written by executor or returned as output).
 
@@ -269,12 +268,12 @@ SKILL.md does this directly (not delegated):
 2. **Filter** to `status: "success"` only. If zero candidates, skip to Step 9 (Record & Visualize).
 3. **Rank** by `benchmark_score` (respecting `benchmark_direction`)
 4. **Ranked-candidate loop** — for each candidate in rank order (best first):
-   a. **No-regression check**: candidate score must improve or hold even vs `best_score`, respecting `benchmark_direction` (`higher_is_better`: score >= best_score; `lower_is_better`: score <= best_score)
-   b. **Merge** via `oh-my-claudecode:git-master`: `git merge experiment/round_{n}_executor_{id} --no-ff -m "Iteration {n}: {hypothesis} (score: {before} → {after})"`
-   c. **Re-benchmark** on merged state to confirm improvement
+   a. **No-regression check**: candidate score must improve or hold even vs `best_score`, respecting `benchmark_direction` (`higher_is_better`: score >= best_score; `lower_is_better`: score <= best_score). Then seal check from the orchestrator's cwd, not the executor: `validate.sh --worktree <exp-wt> --settings <settings>`, `git -C <exp-wt> diff --name-status -M {base_sha}`, `git -C <exp-wt> status --porcelain --untracked-files=all`; any sealed path rejects the candidate.
+   b. **Merge** via `oh-my-claudecode:git-master` in `{improve_wt}`, after `pre_merge_sha=$(git -C {improve_wt} rev-parse HEAD)`: `git -C {improve_wt} merge experiment/{session_id}_round_{n}_executor_{id} --no-ff -m "Iteration {n}: {hypothesis} (score: {before} → {after})"`
+   c. **Re-benchmark** in `{improve_wt}` on merged state to confirm improvement
    d. If re-benchmark **confirms** improvement: **accept winner**, break loop
-   e. If re-benchmark shows **regression**: **revert merge** via `git -C {repo_path} reset --hard HEAD~1`, continue to next candidate
-   f. If merge **conflicts**: `git -C {repo_path} merge --abort`, continue to next candidate
+   e. If re-benchmark shows **regression**: **revert merge** via `git -C {improve_wt} reset --hard {pre_merge_sha}`, continue to next candidate
+   f. If merge **conflicts**: `git -C {improve_wt} merge --abort`, continue to next candidate
 5. If a winner was accepted AND `auto_push` is `true` in settings: **Push** improvement branch: `git -C {repo_path} push origin improve/{goal_slug}` (non-blocking).
    If `auto_push` is `false` (default): skip push. Log: `"Push skipped (auto_push: false). Run manually: git -C {repo_path} push origin improve/{goal_slug}"`
 6. **Archive** all non-winner branches via git-master: tag + delete
@@ -297,7 +296,7 @@ SKILL.md does this directly (not delegated):
 
 Remove worktrees:
 ```
-git -C {repo_path} worktree remove worktrees/round_{n}_executor_{id} --force
+git -C {repo_path} worktree remove worktrees/{session_id}_round_{n}_executor_{id} --force
 git -C {repo_path} worktree prune
 ```
 
@@ -330,7 +329,7 @@ On invocation, before entering the loop:
    - If `status: "user_stopped"`: ask user `"Previous run was stopped at iteration {N}. Resume? [yes/no]"`. If no, exit. If yes, continue.
    - If `status: "running"`: session crashed — resume automatically (no user prompt)
    - If `status: "idle"`: fresh start
-3. Re-confirm trust gate only if `trust_confirmed` is `false` in agent-settings.json
+3. Trust gate (Setup step 4) runs again in every session; never reuse stored consent.
 4. Read `<self-improve-root>/state/iteration_state.json`:
    - `status: "in_progress"` → resume from `current_step`, skip completed sub-steps
    - `status: "completed"` → start next iteration
@@ -370,7 +369,7 @@ When the loop exits:
 | Merge conflict | Reject candidate, try next. |
 | Re-benchmark regression | Reject candidate, revert merge, try next. |
 | Push failure | Log warning. Continue — push is backup. |
-| Worktree already exists | Remove and recreate. |
+| Worktree already exists | Remove only if it carries this session's id; otherwise stop. |
 | Settings corrupted | Report and stop. |
 
 ---
@@ -380,7 +379,7 @@ When the loop exits:
 - **Multi-repo workspace anchor:** drop a `.omc-workspace` marker at the parent directory so multiple sessions across sub-repos share one `.omc/`. Resolution order: `OMC_STATE_DIR > .omc-workspace > git > cwd`. See `docs/REFERENCE.md`.
 - **Session id source:** OMC_SESSION_ID env var wins in CLI contexts; hook payload data.session_id wins in hook contexts.
 - **Plan id (when applicable):** Self-improve artifact dirs are topic-slug-scoped; for parallel runs with the same topic in the same workspace, expect Wave B2's session-id suffix to land.
-- **Parallel verdict:** supported-with-caveats (topic-slug collision possible; see Wave B2)
+- **Parallel verdict:** supported-with-caveats (topic-slug collision possible; see Wave B2). Worktrees and experiment branches carry the session id; cleanup removes only this session's. A second run on the same goal stops at `worktree add` for `improve/{goal_slug}`.
 
 ## Approach Family Taxonomy
 
