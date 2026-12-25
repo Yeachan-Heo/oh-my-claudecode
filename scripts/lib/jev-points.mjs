@@ -52,6 +52,7 @@ export const POINT_DEFAULT_EXCERPT_CHARS = {
   intent: 1000,
   'learner-extraction': 2000,
   'loop-continuation': 2000,
+  'content-rule-judge': 2000,
 };
 
 /**
@@ -70,6 +71,7 @@ export const POINT_PRIORITY = {
   'learner-extraction': 'low',
   'simplifier-trigger': 'low',
   'context-pruning': 'low',
+  'content-rule-judge': 'medium',
 };
 
 /** Share of the minute's limit a priority may use under OMC_JEV_MAX_RPM. */
@@ -415,6 +417,18 @@ export const JEV_POINTS = {
     summary: 'Should this task go to an agent in this session or to a separate background session?',
     variants: {
       script: { questionSets: [DELEGATION_QUESTIONS] },
+    },
+  },
+  'content-rule-judge': {
+    status: 'experimental',
+    calibrationModel: 'not recorded',
+    blocking: false,
+    event: 'PreToolUse, PostToolUse, Stop',
+    hook: 'content-rules (scripts/lib/content-rule-judge.mjs)',
+    summary: 'Does this call or its response answer a classifier question of a content rule? The questions come from the rule file.',
+    // The questions are the classifier blocks of the rule file, so the point has no fixed question set.
+    variants: {
+      script: { questionSets: [] },
     },
   },
   'session-routing': {

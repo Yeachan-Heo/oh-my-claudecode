@@ -8,6 +8,7 @@
 // A command that cannot be split is searched for the text of gh pr create. With exactly one such create, its literal --base and --head (long
 // form) on the same line are compared; otherwise only the current branch is compared, and the refusal asks for a separate call or the ACK.
 // Exports: evaluatePrAuthorityGate(command, cwd, tool) -> null (no decision) or { reason } for a deny; tool is Bash (default) or PowerShell.
+// evaluatePrCreateAfterOtherCommand(command) -> the same shape, for a bash command of a sandbox_batch that follows another command of the batch.
 
 import { execFileSync } from 'node:child_process';
 import { homedir } from 'node:os';
@@ -497,13 +498,18 @@ function unreadableMessage(tool) {
   return `The command cannot be read exactly, so gh pr create is refused. Run gh pr create in a separate call without substitutions, or put ${ackPhrase(tool)}.`;
 }
 
+// The matches of gh pr create or gh pr new in a text the splitter cannot read: not a gh issue create, and without the ACK in front of it.
+function unreadableCreates(command) {
+  return [...command.matchAll(PR_CREATE_TEXT)].filter(
+    (match) => !ISSUE_CREATE_START.test(match[0]) && !ackBefore(command, match.index),
+  );
+}
+
 // A command the splitter cannot read. Its text is searched for gh pr create; a match in a gh issue create, or with the ACK in front of it, is not
 // checked. With exactly one such create, its literal --base and --head are compared; otherwise the default base and the current branch are
 // compared. A base or head that does not resolve is refused with the reason for an unreadable command.
 function checkUnreadable(command, cwd, tool) {
-  const creates = [...command.matchAll(PR_CREATE_TEXT)].filter(
-    (match) => !ISSUE_CREATE_START.test(match[0]) && !ackBefore(command, match.index),
-  );
+  const creates = unreadableCreates(command);
   if (creates.length === 0) return;
   const words = creates.length === 1 ? unreadableWords(command, creates[0].index) : [];
   let widened;
@@ -520,6 +526,24 @@ function checkUnreadable(command, cwd, tool) {
   if (widened) refuse(widenedReason(widened.file, tool));
 }
 
+// The segments of a parsed command that run gh pr create or gh pr new, and the text runners (bash, sh, zsh, eval, xargs) whose words hold that
+// text. Each is { end, pr }: the index of the segment, and the words of its gh command, or null for a text runner. A segment with the ACK in
+// front of it is skipped. The gate of one command and the batch check both read the command this way.
+function prCreateSegments(segments) {
+  const found = [];
+  segments.forEach(({ words, assignments }, end) => {
+    if (assignments.includes(ACK)) return;
+    const pr = ghPr(words);
+    if (pr !== null && PR_CREATE.has(pr.action)) {
+      found.push({ end, pr });
+    } else if (TEXT_RUNNERS.has(commandName(words)) && hasPrCreateText(words.join(' '))) {
+      // A text runner whose words hold the text of gh pr create runs it: it is checked like an unreadable command, with the current branch.
+      found.push({ end, pr: null });
+    }
+  });
+  return found;
+}
+
 function checkPrCreate(command, cwd, tool) {
   const parsed = splitSimpleCommands(command, { newlineSeparates: true });
   if (!parsed.ok) {
@@ -527,21 +551,14 @@ function checkPrCreate(command, cwd, tool) {
     return;
   }
   const quotedTilde = /["']~/.test(command);
-  for (let end = 0; end < parsed.segments.length; end += 1) {
-    const { words, assignments } = parsed.segments[end];
-    if (assignments.includes(ACK)) continue;
-    const pr = ghPr(words);
-    const isCreate = pr !== null && PR_CREATE.has(pr.action);
-    // A text runner whose words hold the text of gh pr create runs it: it is checked like an unreadable command, with the current branch.
-    const runsText = !isCreate && TEXT_RUNNERS.has(commandName(words)) && hasPrCreateText(words.join(' '));
-    if (!isCreate && !runsText) continue;
+  for (const { end, pr } of prCreateSegments(parsed.segments)) {
     const { dir, steps, namesSettings } = followChain(parsed.segments, end, cwd, quotedTilde);
     // A commit or an add may carry a file that an earlier word of the command named and wrote; that is not followed, so it refuses.
     if (namesSettings && steps.length > 0) {
       refuse(`The command names a .claude path before a git step that may commit it, so gh pr create is refused. ${SEPARATE_CALL}`);
     }
     checkSteps(dir, steps);
-    if (!isCreate) {
+    if (pr === null) {
       checkCurrentBranch(dir, tool);
       continue;
     }
@@ -567,6 +584,18 @@ function powerShellPaths(command) {
     .replace(POWERSHELL_GH_PATH, (match, before, dir, name) => `${before}${dir.replace(/\\/g, '/')}${name}`)
     .replace(POWERSHELL_QUOTED_GH_PATH, (match, quote, inner) =>
       /(?:^|[\\/])gh(?:\.exe)?$/i.test(inner) ? `${quote}${inner.replace(/\\/g, '/')}${quote}` : match);
+}
+
+// A bash command of a sandbox_batch after the first one. The batch runs its commands in order and the gate reads each command alone, so a settings
+// change made by an earlier command is not seen by the check of a gh pr create after it. A gh pr create segment of such a command is refused, as
+// checkPrCreate reads it, except one with the ACK in front of it: the ACK confirms its own command only. A command the splitter cannot read is
+// refused when its text holds gh pr create, as checkUnreadable reads it. The pull request then goes in a separate call.
+export function evaluatePrCreateAfterOtherCommand(command) {
+  const text = readableText(command);
+  const parsed = splitSimpleCommands(text, { newlineSeparates: true });
+  const found = parsed.ok ? prCreateSegments(parsed.segments).length > 0 : unreadableCreates(text).length > 0;
+  if (!found) return null;
+  return { reason: `[PR AUTHORITY] gh pr create comes after another command of this sandbox_batch, and that command may change the settings files before it, so gh pr create is refused. ${SEPARATE_CALL}` };
 }
 
 export function evaluatePrAuthorityGate(command, cwd, tool = 'Bash') {

@@ -1,0 +1,94 @@
+export type TranscriptKind = 'user' | 'text' | 'thinking' | 'tool_use' | 'tool_result' | 'image' | 'compaction' | 'meta' | 'notification';
+
+export interface TranscriptEntry {
+  ts: string | null;
+  role: string | null;
+  model: string | null;
+  kind: TranscriptKind;
+  tool: string | null;
+  toolUseId: string | null;
+  target: string | null;
+  input: Record<string, unknown> | null;
+  /** The serialized input of a tool call, kept only when the read asks for it (`withInput`), otherwise null. */
+  inputJson: string | null;
+  command: string | null;
+  /** The input field `target` comes from; null unless the entry is a tool_use with a target. */
+  targetKey: string | null;
+  /** Set on tool_result entries: the is_error flag of the block. */
+  isError?: boolean;
+  input: string | null;
+  text: string | null;
+  chars: number;
+  usage: Record<string, unknown> | null;
+  messageId: string | null;
+  isSidechain: boolean;
+  agent: string | null;
+  line: number;
+  origin: Record<string, unknown> | null;
+  entrypoint: string | null;
+  isMeta: boolean;
+  sessionId: string | null;
+  cwd: string | null;
+}
+
+export interface TranscriptRead {
+  entries: TranscriptEntry[];
+  skipped: number;
+  duplicates: number;
+  records: number;
+  /** User entries left out by `dedupeUserPrompts`. */
+  duplicates: number;
+  lastAssistantText: string | null;
+  filesTouched: string[];
+}
+
+export interface TranscriptStats {
+  lines: number;
+  skipped: number;
+  usageRows: number;
+  repeatedMessageIds: number;
+  sidechainRows: number;
+  compactBoundaries: number;
+  usageKeys: string[];
+}
+
+export interface BashCall {
+  command: string;
+  resultBytes: number;
+  isError: boolean;
+  agent: string | null;
+  ts: string | null;
+}
+
+export interface TranscriptListing {
+  file: string;
+  source: 'claude' | 'codex';
+  mtimeMs: number;
+}
+
+export interface OwnerStats {
+  file: string;
+  skipped: number;
+  users: number;
+  origin: Record<string, number>;
+  entrypoints: Record<string, number>;
+  isMeta: number;
+  isSidechain: number;
+}
+
+export function readTranscript(
+  file: string,
+  options?: { agent?: string | null; dedupeUserPrompts?: boolean; withInput?: boolean },
+): Promise<TranscriptRead>;
+export function readBashCalls(file: string, options?: { agent?: string | null }): Promise<BashCall[]>;
+export function transcriptStats(file: string): Promise<TranscriptStats>;
+export function listTranscripts(options?: {
+  days?: number;
+  since?: string | number | Date;
+  until?: string | number | Date;
+  claudeDir?: string | null;
+  codexDir?: string | null;
+  includeSubagents?: boolean;
+  now?: number;
+}): Promise<TranscriptListing[]>;
+export function ownerStats(file: string): Promise<OwnerStats>;

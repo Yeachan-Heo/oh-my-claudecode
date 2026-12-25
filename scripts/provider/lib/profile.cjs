@@ -1,3 +1,4 @@
+/* global process, URL, require, module */
 'use strict';
 // Provider profile: loads the JSONC profile file, applies OMC_PROVIDER_* overrides,
 // validates the result and derives state paths. Nothing here reads a key file or
@@ -7,7 +8,7 @@
 const { existsSync, readFileSync } = require('node:fs');
 const { homedir } = require('node:os');
 const { isAbsolute, join, resolve } = require('node:path');
-const { catalogEnabled, hasOneMillionMarker, limitsFor, loadModelCatalog, promptWindowOf } = require('./model-catalog.cjs');
+const { PROVIDER_CATALOG_ID, catalogEnabled, hasOneMillionMarker, limitsFor, loadModelCatalog, promptWindowOf, providerCatalogEntry, readPins, writePins } = require('./model-catalog.cjs');
 const { normalizeMoa } = require('./moa.cjs');
 
 class ProfileError extends Error {
@@ -21,6 +22,21 @@ class ProfileError extends Error {
 
 const LOOPBACK_HOSTS = Object.freeze(['127.0.0.1', 'localhost', '[::1]']);
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const CATALOG_REF = 'catalog:';
+const URL_RULE = 'an https URL, or an http URL for a loopback host (127.0.0.1, localhost or [::1])';
+// The address that receives a key: https, or plain http only for a loopback host (the key must not travel in clear text to a remote host).
+const isKeyEndpoint = (url) => url.protocol === 'https:' || (url.protocol === 'http:' && LOOPBACK_HOSTS.includes(url.hostname));
+// Headers and body fields that the gateway sets itself: a profile's extra values may not replace them.
+const GATEWAY_HEADERS = Object.freeze(['authorization', 'x-api-key', 'host', 'content-length']);
+const GATEWAY_BODY_FIELDS = Object.freeze(['model', 'messages', 'stream']);
+// IPv4 of a private network (RFC 1918). Only a profile without a key may send plain http there.
+function isPrivateNetworkHost(hostname) {
+  const match = /^(\d{1,3})\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/.exec(hostname);
+  if (!match) return false;
+  const first = Number(match[1]);
+  const second = Number(match[2]);
+  return first === 10 || (first === 172 && second >= 16 && second <= 31) || (first === 192 && second === 168);
+}
 const WORKER_TOOLS = Object.freeze(['Bash', 'Read', 'Edit', 'Write', 'Grep', 'Glob']);
 const GUARD_BLOCKED = Object.freeze(['claude', 'claude-code', 'provider-launch', 'provider-worker', 'provider-team', 'provider-task', 'provider-slot-hold', 'provider-accounts-launch', 'provider-local-service']);
 
@@ -31,6 +47,8 @@ const PROFILE_DEFAULTS = Object.freeze({
   claudeBinary: null,
   stateDir: null,
   models: Object.freeze({ default: 'sonnet' }),
+  extraModels: Object.freeze({}),
+  vision: Object.freeze({ timeoutMs: 30000 }),
   modelIdPrefixes: Object.freeze([]),
   contextWindow: 200000,
   requestTimeoutMs: 3000000,
@@ -45,6 +63,7 @@ const PROFILE_DEFAULTS = Object.freeze({
     mcp: 'none',
     disableJev: true,
     ruleFile: null,
+    baseUrl: null,
   }),
   launch: Object.freeze({ disableJevInPrintMode: false }),
   envPassthrough: Object.freeze({ names: Object.freeze([]), prefixes: Object.freeze([]) }),
@@ -100,6 +119,9 @@ const PROFILE_DEFAULTS = Object.freeze({
     limits: Object.freeze({ perTask: 4, perGroup: 4, topSlots: 2, queueWaitMs: 15000 }),
   }),
   rescue: Object.freeze({ mode: 'off', threshold: 2, advisorLimit: 2 }),
+  extraHeaders: Object.freeze({}),
+  extraBody: Object.freeze({}),
+  sessionAffinityHeader: null,
   accountPool: Object.freeze({
     enabled: false,
     transport: 'gateway',
@@ -119,7 +141,9 @@ const PROFILE_DEFAULTS = Object.freeze({
     module: null,
     virtualModels: Object.freeze([]),
     timeoutMs: 2000,
+    visionModel: false,
   }),
+  offload: Object.freeze({ tasks: Object.freeze({}) }),
   moa: Object.freeze({ presets: Object.freeze({}) }),
 });
 
@@ -150,8 +174,13 @@ const rule = {
     if (typeof v !== 'string') fail(p, 'a URL string');
     let parsed;
     try { parsed = new URL(v); } catch { fail(p, 'a URL string'); }
-    // https, or plain http only for a loopback host: the key is sent to this address, so it must not travel in clear text to a remote host.
-    if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && LOOPBACK_HOSTS.includes(parsed.hostname))) fail(p, 'an https URL, or an http URL for a loopback host (127.0.0.1, localhost or [::1])');
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') fail(p, URL_RULE);
+    return v;
+  },
+  // An endpoint that receives the key (batch.baseUrl): https, or plain http only for a loopback host.
+  keyUrl: (v, p) => {
+    rule.url(v, p);
+    if (!isKeyEndpoint(new URL(v))) fail(p, URL_RULE);
     return v;
   },
   // An absolute path: a relative command would depend on the working directory of the launcher.
@@ -204,11 +233,40 @@ const rule = {
     }
     return [...v];
   },
+  // A header name the profile may add or use; the gateway's own headers are not allowed.
+  headerName: (v, p) => {
+    const lower = typeof v === 'string' ? v.toLowerCase() : '';
+    if (!/^[a-z0-9!#$%&'*+.^_`|~-]+$/.test(lower)) fail(p, 'a valid header name');
+    if (GATEWAY_HEADERS.includes(lower)) fail(p, 'a header the gateway sets itself (authorization, x-api-key, host, content-length) is not allowed here');
+    return lower;
+  },
+  // Extra request headers and body fields of the profile, sent with each provider request (openclaw docs/concepts/model-providers/custom-providers.md).
+  extraHeaders: (v, p) => {
+    if (!isPlain(v)) fail(p, 'an object of header names to strings');
+    const out = {};
+    for (const [name, value] of Object.entries(v)) {
+      const lower = rule.headerName(name, `${p}.${name}`);
+      // Node sends only tab, 0x20-0x7E and 0x80-0xFF in a header value; anything else would throw when the request is made.
+      if (typeof value !== 'string' || /[^\t\x20-\x7e\x80-\xff]/.test(value)) fail(`${p}.${name}`, 'a string of printable characters (no line breaks, no characters above U+00FF)');
+      out[lower] = value;
+    }
+    return out;
+  },
+  extraBody: (v, p) => {
+    if (!isPlain(v)) fail(p, 'an object');
+    for (const name of Object.keys(v)) {
+      if (GATEWAY_BODY_FIELDS.includes(name)) fail(`${p}.${name}`, 'a field the gateway sets itself (model, messages, stream) is not allowed here');
+    }
+    return { ...v };
+  },
   apiKey: (v, p) => {
-    if (!isPlain(v)) fail(p, 'an object with exactly one of file, env, command');
+    const shape = 'an object with exactly one of file, env, command, or none: true';
+    if (!isPlain(v)) fail(p, shape);
     const keys = Object.keys(v);
-    if (keys.length !== 1 || !['file', 'env', 'command'].includes(keys[0])) {
-      fail(p, 'an object with exactly one of file, env, command');
+    if (keys.length !== 1 || !['file', 'env', 'command', 'none'].includes(keys[0])) fail(p, shape);
+    if (keys[0] === 'none') {
+      if (v.none !== true) fail(`${p}.none`, 'true');
+      return { none: true };
     }
     return { [keys[0]]: rule.str(v[keys[0]], `${p}.${keys[0]}`) };
   },
@@ -243,18 +301,67 @@ const rule = {
       return checked;
     });
   },
+  // Extra models, keyed by a local name that is not a tier name: the model id the provider knows, its wire format, and whether
+  // the model reads images (vision) and may take a whole image turn as its agent (agent). Used by lib/vision.cjs.
+  extraModels: (v, p) => {
+    if (!isPlain(v)) fail(p, 'an object of extra models keyed by name');
+    const out = {};
+    for (const [name, entry] of Object.entries(v)) {
+      const here = `${p}.${name}`;
+      if (!EXTRA_NAME.test(name) || TIERS.includes(name)) fail(here, 'a name of 1 to 32 letters, digits, _ or - that is not a tier name');
+      if (!isPlain(entry)) fail(here, `an object with the fields ${EXTRA_FIELDS.join(', ')}`);
+      for (const key of Object.keys(entry)) {
+        if (!EXTRA_FIELDS.includes(key)) fail(`${here}.${key}`, `a known extra model field (${EXTRA_FIELDS.join(', ')})`);
+      }
+      if (typeof entry.id !== 'string' || entry.id === '') fail(`${here}.id`, 'a non-empty model id');
+      const checked = { id: entry.id, wireApi: 'anthropic', vision: false, agent: false };
+      if (entry.wireApi !== undefined) checked.wireApi = rule.oneOf('anthropic', 'chat-completions', 'responses')(entry.wireApi, `${here}.wireApi`);
+      if (entry.vision !== undefined) checked.vision = rule.bool(entry.vision, `${here}.vision`);
+      if (entry.agent !== undefined) checked.agent = rule.bool(entry.agent, `${here}.agent`);
+      if (checked.agent && !checked.vision) fail(`${here}.agent`, 'true only together with vision true');
+      out[name] = checked;
+    }
+    return out;
+  },
 };
 
 const ACCOUNT_FIELDS = ['id', 'label', 'type', 'key', 'priority', 'maxUsedPercent', 'roles'];
 const ACCOUNT_TYPES = ['api-key', 'oauth-token'];
 const ACCOUNT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+const EXTRA_NAME = /^[A-Za-z][A-Za-z0-9_-]{0,31}$/;
+const EXTRA_FIELDS = ['id', 'wireApi', 'vision', 'agent'];
+
+// Named tasks of the offload worker (provider-offload.cjs): the kind, the tier, and the limits of the file and of the answer.
+const OFFLOAD_KINDS = ['summarize', 'digest', 'generate'];
+const OFFLOAD_FIELDS = ['kind', 'model', 'temperature', 'instructions', 'maxFileBytes', 'maxResultChars'];
+const offloadTask = (v, p) => {
+  if (!isPlain(v)) fail(p, 'an object with kind and model');
+  const unknown = Object.keys(v).find((k) => !OFFLOAD_FIELDS.includes(k));
+  if (unknown !== undefined) fail(`${p}.${unknown}`, `one of ${OFFLOAD_FIELDS.join(', ')}`);
+  return {
+    kind: rule.oneOf(...OFFLOAD_KINDS)(v.kind, `${p}.kind`),
+    model: rule.oneOf('opus', 'sonnet', 'haiku')(v.model, `${p}.model`),
+    temperature: v.temperature === undefined ? null : rule.num(0, 2)(v.temperature, `${p}.temperature`),
+    instructions: v.instructions === undefined ? '' : (typeof v.instructions === 'string' ? v.instructions : fail(`${p}.instructions`, 'a string')),
+    maxFileBytes: v.maxFileBytes === undefined ? 65536 : rule.int(64, 1048576)(v.maxFileBytes, `${p}.maxFileBytes`),
+    maxResultChars: v.maxResultChars === undefined ? 4000 : rule.int(1, 16384)(v.maxResultChars, `${p}.maxResultChars`),
+  };
+};
+const offloadTasks = (v, p) => {
+  if (!isPlain(v)) fail(p, 'an object of named tasks');
+  const out = {};
+  for (const [name, task] of Object.entries(v)) out[name] = offloadTask(task, `${p}.${name}`);
+  return out;
+};
 
 const TIER = {
   id: rule.str,
   name: rule.str,
   description: rule.str,
   contextWindow: rule.int(1),
-  wireApi: rule.oneOf('anthropic', 'chat-completions', 'responses'),
+  wireApi: rule.oneOf('anthropic', 'chat-completions', 'responses', 'kiro'),
+  toolShim: rule.bool,
+  vision: rule.bool,
 };
 const TIERS = Object.freeze(['opus', 'sonnet', 'haiku']);
 
@@ -263,6 +370,9 @@ const SCHEMA = {
   baseUrl: rule.url,
   apiKey: rule.apiKey,
   accounts: rule.accounts,
+  extraHeaders: rule.extraHeaders,
+  extraBody: rule.extraBody,
+  sessionAffinityHeader: (v, p) => (v === null ? null : rule.headerName(v, p)),
   shimNames: rule.strs,
   claudeBinary: rule.nullableStr,
   stateDir: rule.nullableStr,
@@ -271,6 +381,10 @@ const SCHEMA = {
     sonnet: TIER,
     haiku: TIER,
     default: rule.oneOf('opus', 'sonnet', 'haiku'),
+  },
+  extraModels: rule.extraModels,
+  vision: {
+    timeoutMs: rule.int(1, 2 ** 31),
   },
   modelIdPrefixes: rule.strs,
   contextWindow: rule.int(1),
@@ -286,6 +400,7 @@ const SCHEMA = {
     mcp: rule.oneOf('none', 'inherit'),
     disableJev: rule.bool,
     ruleFile: rule.nullableStr,
+    baseUrl: (v, p) => (v === null ? null : rule.keyUrl(v, p)),
   },
   launch: {
     disableJevInPrintMode: rule.bool,
@@ -299,7 +414,7 @@ const SCHEMA = {
     slotWaitMs: rule.int(0),
   },
   quota: {
-    adapter: rule.oneOf('monitor-limits', 'none'),
+    adapter: rule.oneOf('monitor-limits', 'clawrouter-usage', 'none'),
     url: rule.nullableStr,
     authScheme: rule.oneOf('bearer', 'raw'),
     thresholds: {
@@ -392,9 +507,9 @@ const SCHEMA = {
     sharedDir: rule.nullableStr,
     fallbackProfile: rule.nullableStr,
   },
-  // Batch engine (provider-batch): the endpoint, the wire name (absent: the default wire) and the name of the environment variable that holds its key.
+  // Batch engine (provider-batch): the endpoint (it receives the key: https, or loopback http), the wire name (absent: the default wire) and the name of the environment variable that holds its key.
   batch: {
-    baseUrl: (v, p) => (v === null ? null : rule.url(v, p)),
+    baseUrl: (v, p) => (v === null ? null : rule.keyUrl(v, p)),
     wireApi: rule.nullableStr,
     apiKeyEnv: rule.nullableStr,
   },
@@ -403,6 +518,10 @@ const SCHEMA = {
     module: rule.nullableStr,
     virtualModels: rule.strs,
     timeoutMs: rule.int(1, 2 ** 31),
+    visionModel: rule.bool,
+  },
+  offload: {
+    tasks: offloadTasks,
   },
   moa: (v, p) => normalizeMoa(v, p, fail),
 };
@@ -517,7 +636,7 @@ const ENV_OVERRIDES = [
   ['OMC_PROVIDER_STOP_PATTERN', 'quota.stopPattern', (v, p) => rule.regexes([v], p)[0]],
   // Batch engine (provider-batch): the wire, the endpoint and the name of the key variable, for one run without editing the profile.
   ['OMC_BATCH_PROVIDER', 'batch.wireApi', rule.str],
-  ['OMC_BATCH_BASE_URL', 'batch.baseUrl', rule.url],
+  ['OMC_BATCH_BASE_URL', 'batch.baseUrl', rule.keyUrl],
   ['OMC_BATCH_API_KEY_ENV', 'batch.apiKeyEnv', rule.str],
 ];
 
@@ -542,29 +661,6 @@ function requireFields(profile, name) {
   }
 }
 
-// Mixture-of-agents calls go to <baseUrl>/v1/messages without translation. A preset whose calls reach a profile that translates its models cannot be
-// served, so with the MoA switch on such an enabled preset is refused at load. The aggregator always runs on the main profile: a translated main profile
-// refuses every enabled preset. A reference with its own profile is checked on that profile's models.
-function checkMoaTranslation(profile, name, profiles) {
-  const translates = (models) => {
-    const wire = (tier) => (models[tier] ?? models.sonnet)?.wireApi ?? 'anthropic';
-    return wire('opus') !== 'anthropic';
-  };
-  const refuse = (presetName, role) => {
-    throw new ProfileError('bad_field', `provider profile "${name}" moa preset "${presetName}": ${role} translates its models (wireApi other than anthropic); mixture-of-agents calls are not translated, so the preset needs anthropic models there`);
-  };
-  for (const [presetName, preset] of Object.entries(profile.moa.presets)) {
-    if (!preset.enabled) continue;
-    if (translates(profile.models)) refuse(presetName, 'the main profile (aggregator and references without a profile)');
-    for (const slot of preset.reference_models) {
-      const target = profiles[slot.profile];
-      if (slot.profile && isPlain(target) && translates(isPlain(target.models) ? target.models : {})) refuse(presetName, `reference profile "${slot.profile}"`);
-    }
-  }
-}
-
-// The fallback profile serves the requests that the pool of this profile cannot serve. It needs the pool switched on, must be
-// another defined profile, and must have no fallback of its own (no chains). The chain is off while the field is null.
 // The router needs an absolute module path and at least one virtual model id, and a virtual id is not a model id of the profile.
 function checkRouter(profile, name) {
   const router = profile.router;
@@ -577,6 +673,23 @@ function checkRouter(profile, name) {
   if (router.virtualModels.some((id) => ids.includes(id))) throw new ProfileError('bad_field', `provider profile field ${field}.virtualModels: expected ids that are not model ids of the profile`);
 }
 
+// The tool shim writes the calls into the answer text, so its model must be translated (a wireApi other than anthropic).
+function checkToolShim(profile, name) {
+  for (const tier of ['opus', 'sonnet', 'haiku']) {
+    const entry = profile.models[tier];
+    if (!isPlain(entry) || entry.toolShim !== true) continue;
+    if ((entry.wireApi ?? 'anthropic') === 'anthropic') {
+      throw new ProfileError('bad_field', `provider profile field profiles.${name}.models.${tier}.toolShim: expected a wireApi other than anthropic`);
+    }
+    // Kiro has native tool calling and its own translator, which does not run the shim.
+    if (entry.wireApi === 'kiro') {
+      throw new ProfileError('bad_field', `provider profile field profiles.${name}.models.${tier}.toolShim: the kiro wire format does not take the tool shim`);
+    }
+  }
+}
+
+// The fallback profile serves the requests that the pool of this profile cannot serve. It needs the pool switched on, must be
+// another defined profile, and must have no fallback of its own (no chains). The chain is off while the field is null.
 function checkFallback(profile, name, profiles) {
   const fallback = profile.accountPool.fallbackProfile;
   if (fallback === null) return;
@@ -589,9 +702,90 @@ function checkFallback(profile, name, profiles) {
   if (!isPlain(target) || !isPlain(target.accountPool) || target.accountPool.enabled !== true) {
     throw new ProfileError('bad_field', `provider profile field ${field}: the fallback profile needs accountPool.enabled true`);
   }
+  // The fallback pool needs a key for each account: a keyless account (apiKey none) cannot take the fallback route.
+  const keyless = target.apiKey?.none === true || (Array.isArray(target.accounts) && target.accounts.some((entry) => entry?.key?.none === true));
+  if (keyless) {
+    throw new ProfileError('bad_field', `provider profile field ${field}: the fallback profile may not use apiKey none (its account pool needs a key)`);
+  }
   const other = isPlain(target) && isPlain(target.accountPool) ? target.accountPool.fallbackProfile : undefined;
   if (other !== undefined && other !== null) {
     throw new ProfileError('bad_field', `provider profile field ${field}: the fallback profile must not have a fallback of its own`);
+  }
+}
+
+// A profile's state directory, read from the profiles file without validating the profile. The provider catalog command uses it
+// to reach the catalog even when the profile itself does not load (for example when a catalog host changed and must be accepted).
+function profileStateDir(env = process.env, { name, file } = {}) {
+  const doc = readDocument(file ?? profilesFilePath(env));
+  if (!doc) throw new ProfileError('missing_profile', 'no provider profiles file; create providers.jsonc or set OMC_PROVIDER_PROFILES_FILE');
+  const chosen = chooseProfileName(doc, env, name);
+  const own = isPlain(doc.profiles[chosen]) ? doc.profiles[chosen].stateDir : undefined;
+  return stateDirOf({ stateDir: own, name: chosen }, env);
+}
+
+function chooseProfileName(doc, env, name) {
+  const names = Object.keys(doc.profiles);
+  const chosen = nonEmpty(name) ?? nonEmpty(env.OMC_PROVIDER_PROFILE) ?? nonEmpty(doc.defaultProfile) ?? (names.length === 1 ? names[0] : null);
+  if (!chosen) throw new ProfileError('missing_profile', 'no provider profile selected; set OMC_PROVIDER_PROFILE or defaultProfile');
+  if (!names.includes(chosen)) throw new ProfileError('missing_profile', `provider profile "${chosen}" is not defined`);
+  return chosen;
+}
+
+// `extends: "catalog:<id>"`: the catalog provider fills the fields the profile leaves out (baseUrl, and for each tier its wire format,
+// name and window from the tier's model id); the profile's own fields win. A baseUrl taken from the catalog is
+// pinned to its host (returned as `pin`), so a changed host cannot receive the key unnoticed.
+function applyCatalogExtends(input, chosen, env) {
+  if (input.extends === undefined) return { input, pin: null };
+  const ref = typeof input.extends === 'string' ? input.extends : '';
+  const id = ref.startsWith(CATALOG_REF) ? ref.slice(CATALOG_REF.length) : '';
+  if (!PROVIDER_CATALOG_ID.test(id)) fail(`profiles.${chosen}.extends`, `"${CATALOG_REF}<id>"`);
+  const stateDir = stateDirOf({ stateDir: input.stateDir, name: chosen }, env);
+  const entry = providerCatalogEntry(stateDir, id);
+  if (!entry) throw new ProfileError('bad_field', `provider profile "${chosen}" extends ${ref}, which the provider catalog does not have; run provider-catalog.cjs update`);
+  const own = { ...input };
+  delete own.extends;
+  const merged = { ...own, baseUrl: own.baseUrl === undefined ? entry.baseUrl : own.baseUrl };
+  if (isPlain(own.models)) {
+    merged.models = { ...own.models };
+    for (const tier of TIERS) {
+      const tierInput = own.models[tier];
+      if (!isPlain(tierInput) || typeof tierInput.id !== 'string') continue;
+      const model = entry.models.find((candidate) => candidate.id === tierInput.id);
+      merged.models[tier] = { ...catalogTier(entry, model), ...tierInput };
+    }
+  }
+  const pin = own.baseUrl === undefined ? { id, host: new URL(entry.baseUrl).host, stateDir } : null;
+  return { input: merged, pin };
+}
+
+// The tier fields that a catalog provider and model supply.
+function catalogTier(entry, model) {
+  const fields = { wireApi: entry.wireApi };
+  if (model) {
+    if (model.name !== undefined) fields.name = model.name;
+    if (model.contextWindow !== undefined) fields.contextWindow = model.contextWindow;
+  }
+  return fields;
+}
+
+// The first use of a catalog host pins it; a later different host stops the start until `accept` pins the new one.
+// The pins are read again just before a first-use write, so a pin another process wrote meanwhile is kept; a failed write is
+// a warning, because the check itself passed.
+function enforcePin(pin, chosen, warn) {
+  let pins = readPins(pin.stateDir);
+  if (pins[pin.id] === undefined) {
+    pins = readPins(pin.stateDir);
+    if (pins[pin.id] === undefined) {
+      try {
+        writePins(pin.stateDir, { ...pins, [pin.id]: pin.host });
+      } catch (error) {
+        warn(`provider profile "${chosen}": the catalog host of "${pin.id}" was not pinned: ${error.message}`);
+      }
+      return;
+    }
+  }
+  if (pins[pin.id] !== pin.host) {
+    throw new ProfileError('bad_field', `provider profile "${chosen}" field baseUrl: the catalog host of "${pin.id}" is not the pinned one; check the catalog, then run provider-catalog.cjs accept ${pin.id}`);
   }
 }
 
@@ -604,13 +798,10 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
     // profiles file exists and no usable profile was selected.
     throw Object.assign(new ProfileError('missing_profile', 'no provider profiles file; create providers.jsonc or set OMC_PROVIDER_PROFILES_FILE'), { unconfigured: true });
   }
-  const names = Object.keys(doc.profiles);
-  const chosen = nonEmpty(name) ?? nonEmpty(env.OMC_PROVIDER_PROFILE) ?? nonEmpty(doc.defaultProfile) ?? (names.length === 1 ? names[0] : null);
-  if (!chosen) throw new ProfileError('missing_profile', 'no provider profile selected; set OMC_PROVIDER_PROFILE or defaultProfile');
-  if (!names.includes(chosen)) throw new ProfileError('missing_profile', `provider profile "${chosen}" is not defined`);
+  const chosen = chooseProfileName(doc, env, name);
   if (!isPlain(doc.profiles[chosen])) throw new ProfileError('bad_field', `provider profile "${chosen}" must be an object`);
 
-  const input = doc.profiles[chosen];
+  const { input, pin } = applyCatalogExtends(doc.profiles[chosen], chosen, env);
   if (input.apiKey !== undefined && input.accounts !== undefined) {
     throw new ProfileError('bad_field', `provider profile "${chosen}" sets both accounts and apiKey; keep the accounts list only`);
   }
@@ -621,7 +812,7 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   profile.contextWindowExplicit = input.contextWindow !== undefined;
   for (const preset of Object.values(profile.moa.presets)) {
     for (const slot of preset.reference_models) {
-      if (slot.profile && !names.includes(slot.profile)) {
+      if (slot.profile && !Object.hasOwn(doc.profiles, slot.profile)) {
         throw new ProfileError('bad_field', `provider profile "${chosen}" moa reference names profile "${slot.profile}", which is not defined`);
       }
     }
@@ -631,26 +822,43 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
     profile.accounts = [singleAccount(profile.apiKey)];
     delete profile.apiKey;
   }
-  // The process transport puts the account token into the child as CLAUDE_CODE_OAUTH_TOKEN: an api-key account there would be sent as a login token.
-  if (profile.accountPool.transport === 'process' && accountsOf(profile).some((entry) => entry.type !== 'oauth-token')) {
-    throw new ProfileError('bad_field', `provider profile "${chosen}": accountPool.transport "process" takes only oauth-token accounts; an api-key account cannot be its login token`);
-  }
   for (const field of warnings) warn(`provider profile: unknown field ${field} ignored`);
 
   for (const [variable, dotted, check] of ENV_OVERRIDES) {
     const raw = nonEmpty(env[variable]);
     if (raw) setPath(profile, dotted, check(raw, variable));
   }
+  // The Kiro wire is a switch of its own: a profile with a kiro model needs OMC_KIRO=1 (docs/PROVIDER-WORKERS.md, "Kiro").
+  if (env.OMC_KIRO !== '1' && Object.values(profile.models).some((entry) => entry && entry.wireApi === 'kiro')) {
+    throw new ProfileError('bad_field', `provider profile "${chosen}" uses wireApi kiro: set OMC_KIRO=1 to allow it`);
+  }
   const keyFile = nonEmpty(env.OMC_PROVIDER_API_KEY_FILE);
   const testUrl = testBaseUrl(env);
   if (keyFile) profile.accounts = [singleAccount({ file: keyFile })];
   if (testUrl) profile.baseUrl = testUrl;
   if (nonEmpty(env.OMC_PROVIDER_ROUTER) === '1') profile.router.enabled = true;
+  if (nonEmpty(env.OMC_PROVIDER_VISION) === '1') profile.router.visionModel = true;
 
   requireFields(profile, chosen);
   profile.localService = profile.localService ? localServiceOf(profile.localService, profile.baseUrl, chosen) : null;
   checkFallback(profile, chosen, doc.profiles);
+  checkEndpoint(profile, chosen);
+  checkKeylessPool(profile, chosen);
+  // The process transport hands the account token to the child as CLAUDE_CODE_OAUTH_TOKEN: only a subscription (oauth-token) account has one.
+  // Checked after the key-file override, so it covers the account the child would get.
+  if (profile.accountPool.transport === 'process') {
+    const other = accountsOf(profile).find((entry) => entry.type !== 'oauth-token');
+    if (other) throw new ProfileError('bad_field', `provider profile field profiles.${chosen}.accountPool.transport: the process transport takes only oauth-token accounts; account ${other.id} is ${other.type}`);
+  }
+  if (pin) enforcePin(pin, chosen, warn);
   checkRouter(profile, chosen);
+  checkToolShim(profile, chosen);
+  // The tool shim is opt-in twice: models.<tier>.toolShim and OMC_PROVIDER_TOOL_SHIM=1. Without the switch every tier is off.
+  if (nonEmpty(env.OMC_PROVIDER_TOOL_SHIM) !== '1') {
+    for (const tier of ['opus', 'sonnet', 'haiku']) {
+      if (isPlain(profile.models[tier]) && profile.models[tier].toolShim === true) profile.models[tier].toolShim = false;
+    }
+  }
   profile.name = chosen;
   profile.file = path;
   profile.stateDir = profile.stateDir ? resolve(expandHome(profile.stateDir)) : null;
@@ -658,13 +866,13 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   profile.quota.pool.dir = profile.quota.pool.dir ? resolve(expandHome(profile.quota.pool.dir)) : null;
   profile.worker.ruleFile = expandHome(profile.worker.ruleFile);
   profile.accounts = profile.accounts.map((entry) => (entry.key.file ? { ...entry, key: { file: resolve(expandHome(entry.key.file)) } } : entry));
-  if (env.OMC_MOA === '1') checkMoaTranslation(profile, chosen, doc.profiles);
   if (catalogEnabled(env)) {
     profile.windows = resolveWindows(profile, loadModelCatalog(stateDirOf(profile, env)));
     profile.contextWindow = profile.windows[profile.models.default].contextWindow;
   }
   return { name: chosen, file: path, profile, fromFile: true };
 }
+
 
 // The pool of 1 account that a single key source stands for (the old apiKey, or the test-only key file).
 function singleAccount(key) {
@@ -702,10 +910,44 @@ function resolveWindows(profile, catalogDoc) {
   return windows;
 }
 
+// True when no account of the profile carries a key (apiKey none): the gateway then sends no credential.
+function isKeyless(profile) {
+  return accountsOf(profile).every((entry) => entry.key.none === true);
+}
+
+// Where the key goes: an https address, or a loopback address over http. A keyless profile (apiKey none) may also use a private network
+// address over http, because no secret travels there. The rule follows claw-code docs/local-openai-compatible-providers.md (MIT).
+// worker.baseUrl, the address of the provider workers, follows the same rule as baseUrl.
+function checkEndpoint(profile, chosen) {
+  const keyless = isKeyless(profile);
+  for (const [field, value] of [['baseUrl', profile.baseUrl], ['worker.baseUrl', profile.worker.baseUrl]]) {
+    if (value === null) continue;
+    const url = new URL(value);
+    if (!keyless) {
+      if (!isKeyEndpoint(url)) fail(`profiles.${chosen}.${field}`, URL_RULE);
+    } else if (!LOOPBACK_HOSTS.includes(url.hostname) && !isPrivateNetworkHost(url.hostname)) {
+      fail(`profiles.${chosen}.apiKey`, `none only with a ${field} on a loopback or private network host (127.0.0.1, localhost, [::1], 10/8, 172.16/12, 192.168/16)`);
+    }
+  }
+}
+
+// The account pool rotates keys: with accountPool.enabled every account needs a key source, so apiKey none is refused there.
+function checkKeylessPool(profile, chosen) {
+  if (profile.accountPool.enabled && accountsOf(profile).some((entry) => entry.key.none === true)) {
+    fail(`profiles.${chosen}.accounts`, 'a key source for every account while accountPool.enabled is true (apiKey none is not allowed with the pool)');
+  }
+}
+
 // True when the account pool is on and the profile has a subscription account (type oauth-token): without the gateway that account's token would be
 // copied into a settings file, so the start is refused. With the pool off the profile starts as before (no refusal).
 function subscriptionNeedsGateway(profile) {
   return profile.accountPool.enabled === true && accountsOf(profile).some((entry) => entry.type === 'oauth-token');
+}
+
+// True when a model of the profile is translated (wireApi other than anthropic): its requests reach the provider only through the
+// account gateway, so a start without a running gateway is refused by the caller.
+function translatesModels(profile) {
+  return TIERS.some((tier) => isPlain(profile.models[tier]) && profile.models[tier].wireApi !== undefined && profile.models[tier].wireApi !== 'anthropic');
 }
 
 // Test-only pair: a loopback base URL (OMC_PROVIDER_BASE_URL) is accepted only together with
@@ -756,8 +998,13 @@ module.exports = {
   WORKER_TOOLS,
   GUARD_BLOCKED,
   loadProfile,
+  profileStateDir,
+  readDocument,
   accountsOf,
+  isKeyless,
+  isPrivateNetworkHost,
   subscriptionNeedsGateway,
+  translatesModels,
   profilesFilePath,
   stateDirOf,
   statePath,

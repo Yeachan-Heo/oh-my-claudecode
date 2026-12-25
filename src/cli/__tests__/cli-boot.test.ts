@@ -83,8 +83,8 @@ describe('CLI runtime boot', () => {
   });
 });
 
-describe('scheduled-cron and plans command switches', () => {
-  const SWITCHES = ['OMC_CRON', 'OMC_PLANS'] as const;
+describe('scheduled-cron, plans, team-report and mobile command switches', () => {
+  const SWITCHES = ['OMC_CRON', 'OMC_PLANS', 'OMC_TEAM_REPORT', 'OMC_MOBILE'] as const;
   const saved = new Map<string, string | undefined>();
 
   beforeEach(() => {
@@ -121,6 +121,18 @@ describe('scheduled-cron and plans command switches', () => {
     expect(await commandNames({ OMC_CRON: '0' })).not.toContain('cron');
   });
 
+  it('registers team-report only when OMC_TEAM_REPORT is exactly 1', async () => {
+    expect(await commandNames({})).not.toContain('team-report');
+    expect(await commandNames({ OMC_TEAM_REPORT: '0' })).not.toContain('team-report');
+    expect(await commandNames({ OMC_TEAM_REPORT: '1' })).toContain('team-report');
+  });
+
+  it('registers mobile only when OMC_MOBILE is exactly 1', async () => {
+    expect(await commandNames({})).not.toContain('mobile');
+    expect(await commandNames({ OMC_MOBILE: '0' })).not.toContain('mobile');
+    expect(await commandNames({ OMC_MOBILE: '1' })).toContain('mobile');
+  });
+
   it('registers plans only when OMC_PLANS is exactly 1', async () => {
     expect(await commandNames({ OMC_PLANS: '1' })).toEqual(expect.arrayContaining(['plans']));
     expect(await commandNames({ OMC_PLANS: '1' })).not.toContain('cron');
@@ -155,6 +167,17 @@ describe('CLI command visibility', () => {
     expect(top).toContain('moa');
     const escalate = program.commands.find((command) => command.name() === 'escalate');
     expect(escalate?.commands.map((command) => command.name())).toEqual(expect.arrayContaining(['ack', 'list', 'stale', 'close']));
+  });
+
+  it('registers the locks command on the top-level program, with its list and release subcommands', async () => {
+    vi.stubEnv('OMC_CLI_SKIP_PARSE', '1');
+    vi.resetModules();
+    const { buildProgram } = await import('../index.js');
+    const program = buildProgram();
+    vi.unstubAllEnvs();
+
+    const locks = program.commands.find((command) => command.name() === 'locks');
+    expect(locks?.commands.map((command) => command.name())).toEqual(expect.arrayContaining(['list', 'release']));
   });
 });
 

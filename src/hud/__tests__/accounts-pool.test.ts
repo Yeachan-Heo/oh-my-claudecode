@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import {
   accountPoolView,
   accountsStateDir,
+  noticeCommandOf,
   renderAccountPool,
   type AccountPoolView,
 } from '../accounts-pool.js';
@@ -158,10 +159,17 @@ describe('accountPoolView and renderAccountPool', () => {
     writePid(`${process.pid}\n`);
     writeState({ sessions: { s2: { account: 'a', lastSeen: T0 } }, bench: { accounts: {}, models: {} } });
     writeJournal([]);
-    writeNotice('s2', { t: new Date(T0).toISOString(), session_id: 's2', error: 'rate_limit', account: 'a', next: 'b', command: 'provider-accounts-launch --resume-on b --session s2' });
+    // The command the hook writes: the profile variable, the node binary, the launcher path, the resume arguments (no secret).
+    const command = "OMC_PROVIDER_PROFILE='acme' '/usr/bin/node' '/opt/omc/scripts/provider/provider-accounts-launch.cjs' --resume-on b --session s2";
+    writeNotice('s2', { t: new Date(T0).toISOString(), session_id: 's2', error: 'rate_limit', account: 'a', next: 'b', command });
     const view = accountPoolView(accounts, 's2', T0 + 60_000, {});
-    expect(view.notice).toEqual({ session: 's2', account: 'a', next: 'b', command: 'provider-accounts-launch --resume-on b --session s2', file: join(accounts, 'notices', 's2.json') });
-    expect(renderAccountPool(view)).toBe('pool: a · auto · limit on a, continue: provider-accounts-launch --resume-on b --session s2');
+    const file = join(accounts, 'notices', 's2.json');
+    expect(view.notice).toEqual({ session: 's2', account: 'a', next: 'b', command, file });
+    // The line shows the command the notice carries, which runs as written (not a bare launcher name).
+    expect(renderAccountPool(view)).toBe('pool: a · auto · limit on a, continue with the command printed below');
+    expect(noticeCommandOf(view)).toBe(command);
+    writeNotice('s2', { t: new Date(T0).toISOString(), session_id: 's2', error: 'rate_limit', account: 'a', next: 'b', command: 'node\u0007 --resume-on b' });
+    expect(accountPoolView(accounts, 's2', T0 + 60_000, {}).notice).toEqual({ session: 's2', account: 'a', next: 'b', command: 'node --resume-on b', file });
   });
 
   it('shows the notice command without control characters', () => {
@@ -179,7 +187,8 @@ describe('accountPoolView and renderAccountPool', () => {
     writeNotice('s6', { t: new Date(T0).toISOString(), session_id: 's6', error: 'rate_limit', account: 'a', next: 'b', command });
     const view = accountPoolView(accounts, 's6', T0, {});
     expect(view.notice?.command).toBe(command);
-    expect(renderAccountPool(view)).toContain("--session '11111111-2222-4333-8444-555555555555'");
+    expect(noticeCommandOf(view)).toBe(command);
+    expect(renderAccountPool(view)).toContain('continue with the command printed below');
   });
 
   it('a command longer than 4096 characters is no command: the line names the notice file instead', () => {
