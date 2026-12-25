@@ -2596,6 +2596,9 @@ describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', ()
     expect((await runHook('git branch -f feature', { OMC_GIT_GUARDRAILS: '1' }, repo)).code).toBe(2);
     // The name is "feature" once the substitution is read: a partial substitution in the name is refused like the name it may be.
     expect((await runHook('git branch -f "$(echo feat)ure"', { OMC_GIT_GUARDRAILS: '1' }, repo)).code).toBe(2);
+    // A rename or a copy without force overwrites nothing: git refuses an existing target itself, and the name it cannot read is not a branch overwrite.
+    expect((await runHook('git -C "$WT" branch -m a b', { OMC_GIT_GUARDRAILS: '1' }, repo)).code).toBe(0);
+    expect((await runHook('git branch -c a b', { OMC_GIT_GUARDRAILS: '1' }, repo)).code).toBe(0);
     expect(snapshots(repo)).toHaveLength(0);
 
     expect((await runHook('git branch -f feature', { OMC_GIT_GUARDRAILS: '0', ...preserve }, repo)).code).toBe(0);

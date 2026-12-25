@@ -1532,7 +1532,8 @@ function destructiveLabel(tokens, inherited = new Map(), topLevel = false) {
         option === '--delete' ||
         (/^-[^-]+$/.test(option) && /[dD]/.test(option.slice(1))),
     );
-    if (!deletes && options.some((option) => option === '--force' || isBranchMoveOption(option) || (/^-[^-]+$/.test(option) && /f/.test(option.split('u')[0])))) {
+    // A move or a copy overwrites only with -M or -C, or with force (-f, --force): git branch -m and -c, and --move and --copy alone, refuse nothing.
+    if (!deletes && options.some((option) => option === '--force' || (/^-[^-]+$/.test(option) && /[fMC]/.test(option.split('u')[0])))) {
       return LABELS.branchOverwrite;
     }
     return deletes &&
