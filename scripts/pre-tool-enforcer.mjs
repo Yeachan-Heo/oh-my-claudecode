@@ -65,11 +65,11 @@ import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-
 import { writeDeckEntry } from './lib/deck-events.mjs';
 import { hookIntegrityMode, integrityStateDir } from './lib/hook-integrity.mjs';
 import { SANDBOX_TOOL_PATTERN, sandboxImportDenial, sandboxRuns } from './lib/sandbox-guard.mjs';
+import { rewriteBashCommand as rtkRewriteBashCommand } from './lib/rtk-rewrite.mjs';
 import { isToolGroupEnabled } from './lib/tool-groups.mjs';
 import { hasPlanId, ultragoalPlanDir, ultragoalPlanTerminal } from './lib/ultragoal-plan.mjs';
 import { evaluateEffectGuard } from './lib/effect-guard.mjs';
 import { skillCuratorLockDeny } from './lib/skill-curator-lock.mjs';
-import { rewriteBashCommand as rtkRewriteBashCommand } from './lib/rtk-rewrite.mjs';
 import { editFileTargets, isEditFileTool } from './lib/edit-file-targets.mjs';
 import { isBroadDirectory } from './lib/broad-directory.mjs';
 import { claimFile, fileLocksOn, unclaimFile } from './lib/file-edit-claims.mjs';
@@ -4414,7 +4414,7 @@ function evaluateAcpRunGuard(toolName, data, stateDir) {
 
 // The egress tools an off-record session refuses (docs/JEV.md, "Off-record sessions"). An MCP tool name is mcp__<server>__<tool>:
 // the tool is the part after the last "__". Hindsight has three tools, all with the hindsight_ prefix.
-const OFF_RECORD_EGRESS_TOOLS = new Set(['telegram_send_file', 'message_channel', 'room_send', 'artifact_publish', 'semantic_search', 'external_memory_search', 'external_memory_get', 'external_memory_forget', 'acp_run', 'effect_commit', 'ha_call_service', 'generate_image', 'x_read', 'video_generate', 'music_generate', 'remote_task', 'github_publish', 'voice_call']);
+const OFF_RECORD_EGRESS_TOOLS = new Set(['telegram_send_file', 'message_channel', 'room_send', 'artifact_publish', 'semantic_search', 'external_memory_search', 'external_memory_get', 'external_memory_forget', 'acp_run', 'effect_commit', 'ha_call_service', 'generate_image', 'x_read', 'video_generate', 'music_generate', 'remote_task', 'github_publish', 'voice_call', 'a2a_send']);
 function offRecordEgressToolName(toolName) {
   const name = String(toolName || '');
   return name.startsWith('mcp__') ? name.slice(name.lastIndexOf('__') + 2) : name;

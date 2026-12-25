@@ -59,6 +59,7 @@ import { buildWebSearchTools } from './web-search-tools.js';
 import { researchCompleteTool, researchExecTool, researchStartTool } from './research-notebook-tools.js';
 import { imageTools } from './image/tool.js';
 import { ttsTools } from './tts/tool.js';
+import { a2aTools } from './a2a-tools.js';
 import { omcInfoTool } from './info-tools.js';
 import { mediaToolsFor } from './media/tool.js';
 import { musicTools } from './media/music.js';
@@ -205,6 +206,7 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.SECRETS, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(secretTools as unknown as ToolDef[], TOOL_CATEGORIES.SECRETS) : []),
+    ...(groupOn(TOOL_CATEGORIES.A2A, env) ? tagCategory(a2aTools, TOOL_CATEGORIES.A2A) : []),
     // The media group is not named in OMC_ENABLE_TOOLS: its tool follows the media switch of the prompt hook.
     ...(env.OMC_MEDIA_UNDERSTANDING === '1' ? tagCategory([mediaFrameTool], TOOL_CATEGORIES.MEDIA) : []),
     ...(groupOn(TOOL_CATEGORIES.MEETINGS, env)

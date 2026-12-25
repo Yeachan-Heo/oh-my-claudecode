@@ -23,6 +23,8 @@ const cardSchema = z
     name: nameSchema,
     address: z.string().url().regex(/^[\x21-\x7e]+$/, 'address must not contain spaces or control characters').optional(),
     publicKey: z.string().min(1),
+    /** X25519 key of the protected channel (OMC_A2A_GUARD=1); absent on a card made without it. */
+    channelKey: z.string().min(1).optional(),
   })
   .strict();
 
@@ -75,7 +77,16 @@ export function encodeCard(card: object): string {
   return `${CARD_PREFIX}${Buffer.from(JSON.stringify(card), 'utf8').toString('base64')}`;
 }
 
-/** Parses and validates a card. Unknown fields are refused, so a card can never smuggle a private key in. */
+/** Validates a card object. Unknown fields are refused, so a card can never smuggle a private key in. */
+export function parseCard(json: unknown): PeerCard {
+  const parsed = cardSchema.safeParse(json);
+  if (!parsed.success) throw new Error('the card has a missing, unknown or invalid field');
+  const publicKey = canonicalEd25519PublicKey(parsed.data.publicKey);
+  if (publicKey === undefined) throw new Error('the card public key is not an ed25519 key');
+  return { ...parsed.data, publicKey };
+}
+
+/** Parses and validates a card. */
 export function decodeCard(text: string): PeerCard {
   const trimmed = text.trim();
   if (!trimmed.startsWith(CARD_PREFIX)) throw new Error(`a card starts with ${CARD_PREFIX}`);
@@ -85,15 +96,16 @@ export function decodeCard(text: string): PeerCard {
   } catch {
     throw new Error('the card is not base64-encoded JSON');
   }
-  const parsed = cardSchema.safeParse(json);
-  if (!parsed.success) throw new Error('the card has a missing, unknown or invalid field');
-  const publicKey = canonicalEd25519PublicKey(parsed.data.publicKey);
-  if (publicKey === undefined) throw new Error('the card public key is not an ed25519 key');
-  return { ...parsed.data, publicKey };
+  return parseCard(json);
 }
 
-export function cardOf(identity: Identity): PeerCard {
-  return { name: identity.name, address: identity.address, publicKey: identity.publicKey };
+export function cardOf(identity: Identity, channelKey?: string): PeerCard {
+  return {
+    name: identity.name,
+    address: identity.address,
+    publicKey: identity.publicKey,
+    ...(channelKey !== undefined ? { channelKey } : {}),
+  };
 }
 
 export function readIdentity(stateDir: string): Identity | undefined {
@@ -127,11 +139,24 @@ export function writeTrust(stateDir: string, store: TrustStore): void {
   atomicWriteFileSync(trustFile(stateDir), `${JSON.stringify(store, null, 2)}\n`);
 }
 
-/** Adds a card as a pending peer. A peer may not reuse this identity's key or name, or another peer's name or key. */
+/**
+ * Adds a card as a pending peer. A peer may not reuse this identity's key or name, or another peer's name or key.
+ * A card of a known peer with the same key that brings a channel key the peer did not have, or a different one, sets that key
+ * and returns the peer to pending: the owner accepts it again, and the fingerprint is compared again.
+ */
 export function addPendingPeer(store: TrustStore, card: PeerCard, identity: Identity): TrustStore {
   if (card.publicKey === identity.publicKey) throw new Error('that card is this identity');
   if (card.name === identity.name) throw new Error(`a peer cannot use this identity's name "${card.name}"`);
-  if (store.peers.some((peer) => peer.name === card.name)) throw new Error(`a peer named "${card.name}" already exists`);
+  const known = store.peers.find((peer) => peer.name === card.name);
+  if (known) {
+    const channelKey = card.channelKey;
+    if (known.publicKey !== card.publicKey || channelKey === undefined || channelKey === known.channelKey) {
+      throw new Error(`a peer named "${card.name}" already exists`);
+    }
+    return {
+      peers: store.peers.map((peer) => (peer === known ? { ...peer, channelKey, status: 'pending' as const } : peer)),
+    };
+  }
   if (store.peers.some((peer) => peer.publicKey === card.publicKey)) throw new Error('that key is already a peer');
   return { peers: [...store.peers, { ...card, status: 'pending' }] };
 }

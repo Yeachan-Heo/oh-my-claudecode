@@ -2446,6 +2446,7 @@ While a group is enabled, the server sends one instructions line for it.
 | `meetings` | `meetings` (also needs `OMC_MEETINGS=1`) |
 | `testreport` | `test_report_import`, `test_report_query` |
 | `web` | `web_search` |
+| `a2a` | `a2a_send` (also needs `OMC_A2A=1`) |
 
 ### Review findings (`review`)
 
@@ -2504,6 +2505,24 @@ Run Python in the Ghidra worker on the current binary. The script can change the
 ```
 binary_script(code="print(currentProgram.getName())")
 ```
+
+## A2A send and the protected channel
+
+#### `a2a_send`
+
+Send one message to an accepted peer and return its reply.
+
+```
+a2a_send(peer="reviewer", text="Please review PR 12")
+```
+
+`a2a_send` sends one message to a peer accepted with `omc a2a peers accept`, and returns its reply framed as untrusted text. Peers run `omc a2a serve` (loopback only, with `OMC_A2A=1` and `OMC_A2A_PEERS=1`). The optional `contextId` must be a UUID from an earlier reply; the result names the task id, the state and the contextId, and a task the peer's guard holds reports that the peer holds it for its owner.
+
+Set `OMC_A2A_GUARD=1` on both instances to turn on the protected channel. The message and the reply then travel as sealed envelopes (X25519, HKDF-SHA256, AES-256-GCM), and the guard checks each message in both directions: a secret scan, then an isolated `claude -p` run that answers allow or block. An outgoing message the guard does not pass is not sent. An incoming one is held for the owner: `omc a2a tasks list` shows held tasks with their text, `omc a2a tasks approve <taskId>` runs the message and `omc a2a tasks reject <taskId>` cancels it. A held task carries no reply until the owner approves it; if that run fails, the text stays and the owner can approve again. `omc a2a tasks list` writes control characters of a held text as `\xNN`. A task stored before its directory was recorded has none to run in, so approve refuses it with exit code 1; reject still cancels it. The guard and the core run on the local `claude` login: they remove the `ANTHROPIC_*` variables from their environment, so a provider key is not used. The guard fails closed. A reply the guard does not pass fails the task, and its text is never returned. Accepting a peer prints a fingerprint of both instances' keys to compare outside the channel.
+
+## ACP provider keys
+
+With `OMC_ENABLE_TOOLS=secrets`, an ACP adapter gets its provider key from the secrets store: `ANTHROPIC_API_KEY` for `claude`, `OPENAI_API_KEY` for `codex`, `GEMINI_API_KEY` for `gemini`, `OPENCODE_API_KEY` for `opencode`. The store entry must be an `env` entry named like the variable, and only that provider's built-in adapter receives it. An `acp.agents` entry in the project's `.omc/config.json` never receives a stored key, even under the alias of a built-in adapter. No stored key is added while a login file of that provider is present in the adapter's home (`.claude/.credentials.json` for `claude`, `.codex/auth.json` for `codex`, and so on). `omc acp doctor` reports the login file and says that a stored key is not added while it is present.
 
 ## Media Frames
 
