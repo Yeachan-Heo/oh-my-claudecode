@@ -579,6 +579,10 @@ The note is a fixed block of at most 520 bytes. It names the agent roles to use 
 - `whatsNewNotice()` (`notice.ts`): returns `''` while `OMC_WHATS_NEW_NOTICE` is not `1` (reading no ledger), otherwise returns a one-line count of offered switches or `''` when none wait; a malformed ledger throws to the caller.
 - `whatsNewList({ json })` and `whatsNewRecord({ id, decision, force })` (`src/cli/commands/whats-new.ts`): CLI handlers for `omc whats-new [--json]` and `omc whats-new record <id> on|off|later [--force]`. Recording takes the ledger file lock across the ledger read, settings write and ledger write so concurrent sessions cannot lose an answer.
 
+### Feature panel (`omc features`)
+
+`omc features list [--json]` shows the features of `src/features/feature-panel/registry.ts` with their state: `on`, `off`, `not set` (the code default applies) or `other` (a value the registry does not know). `omc features enable <id>` and `omc features disable <id>` write the feature's switch into the `env` block of the user's `settings.json` and keep the other keys. The file from before the first change is kept as `settings.json.bak`, the copy that `omc whats-new record` also uses. A value the registry does not know is kept unless `--force` is given. A `settings.json` that cannot be read is left as it was. A change applies to the next Claude Code session. Each registry entry names `id`, `env`, the `on` and `off` values and a `summary`; a feature that gets a switch adds one entry.
+
 ## Task List
 
 Opt-in task lists of agents: an MCP tool the agent sends its list to, and the `PostToolUse` verifier that saves the list of every agent. Off unless `OMC_TASK_LIST=1`; without it the tool does not exist and the hook writes nothing.
