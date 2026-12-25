@@ -911,7 +911,7 @@ export async function reconcileCommittedTeamServices(
         config.name,
         context,
         installedCadence.method === "fallback-poll"
-          ? startFallbackPoller(context.worktreePath, context.workerName)
+          ? startFallbackPoller(context.worktreePath, context.workerName, cwd)
           : undefined,
       );
     }
@@ -2408,7 +2408,7 @@ async function spawnV2Worker(
     const cadence = await installCommitCadence(cadenceContext);
     const poller =
       cadence.method === "fallback-poll"
-        ? startFallbackPoller(opts.worktreePath, opts.workerName)
+        ? startFallbackPoller(opts.worktreePath, opts.workerName, opts.cwd)
         : undefined;
     registerTeamCadence(opts.teamName, cadenceContext, poller);
   }

@@ -219,7 +219,7 @@ function isRegisteredWorktreePath(repoRoot: string, wtPath: string): boolean {
  * Returns the owning common dir, or undefined when the path is not registered elsewhere or the registration its pointer names is gone. Fails closed: an unreadable
  * pointer or an undeterminable gitRoot counts as foreign, so the caller preserves the directory.
  */
-function foreignWorktreeRegistration(gitRoot: string, wtPath: string): string | undefined {
+export function foreignWorktreeRegistration(gitRoot: string, wtPath: string): string | undefined {
   const dotGit = join(wtPath, '.git');
   if (!existsSync(dotGit) || !statSync(dotGit).isFile()) return undefined;
   const pointer = /^gitdir:\s*(.+?)\s*$/m.exec(readFileSync(dotGit, 'utf-8'));
