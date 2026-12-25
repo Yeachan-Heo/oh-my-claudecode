@@ -26,9 +26,9 @@ describe("self-improve worktree, merge and trust doc-lint", () => {
   });
 
   it(`${SKILL_PATH}: records the pre-merge SHA in the improve worktree`, () => {
-    expect(SKILL).toContain("Non-null `pre_merge_sha`: `git -C {repo_path}/worktrees/{owner}_improve reset --hard {pre_merge_sha}`");
-    expect(SKILL).toContain("runs only if `git -C {repo_path}/worktrees/{owner}_improve rev-parse --show-toplevel` gives exactly what `cd {repo_path}/worktrees/{owner}_improve && pwd -P` gives");
-    expect(SKILL).toContain("run no git command in that directory and stop with a message to the user");
+    expect(SKILL).toContain("Non-null `pre_merge_sha`: run `bash {skill_dir}/scripts/check-improve-worktree.sh {repo_path} {owner}_improve` first. Only on exit 0 run `git -C {repo_path}/worktrees/{owner}_improve reset --hard {pre_merge_sha}`");
+    expect(SKILL).toContain("bash {skill_dir}/scripts/check-improve-worktree.sh {repo_path} {session_id}_improve");
+    expect(SKILL).toContain("run no git command in that directory and stop with the script's message to the user");
     expect(SKILL).toContain("worktrees/{session_id}_improve");
     expect(SKILL).toContain("pre_merge_sha=$(git -C {improve_wt} rev-parse HEAD)");
     expect(SKILL).toContain("git -C {improve_wt} merge --abort");
@@ -60,12 +60,14 @@ describe("self-improve worktree, merge and trust doc-lint", () => {
   it(`${SKILL_PATH}: asks about a takeover before any reset, and does not trust improve_wt from state`, () => {
     const check = SKILL.indexOf("**Takeover check**");
     const apply = SKILL.indexOf("**Apply the saved state**");
-    const reset = SKILL.indexOf("Non-null `pre_merge_sha`: `git -C {repo_path}/worktrees/{owner}_improve reset");
+    const guard = SKILL.indexOf("check-improve-worktree.sh {repo_path} {owner}_improve");
+    const reset = SKILL.indexOf("Only on exit 0 run `git -C {repo_path}/worktrees/{owner}_improve reset");
     expect(check).toBeGreaterThan(-1);
     expect(check).toBeLessThan(apply);
-    expect(apply).toBeLessThan(reset);
+    expect(apply).toBeLessThan(guard);
+    expect(guard).toBeLessThan(reset);
     expect(SKILL).toContain("`improve_wt` from state is not trusted");
-    expect(SKILL).toContain("rev-parse --show-toplevel");
+    expect(SKILL).not.toContain("rev-parse --show-toplevel");
     expect(SKILL).not.toContain("worktree list --porcelain");
   });
 

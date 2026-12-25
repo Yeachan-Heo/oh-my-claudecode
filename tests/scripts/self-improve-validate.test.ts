@@ -3,7 +3,7 @@
  * out in its own worktree, so `git branch --list` marks it with "+".
  */
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -31,6 +31,104 @@ function validate(worktree: string, settings: string, ...extra: string[]) {
     encoding: "utf8",
   });
 }
+
+describe("check-improve-worktree.sh guards reset --hard in a self-improve worktree", () => {
+  const CHECK = join(import.meta.dirname, "../../skills/self-improve/scripts/check-improve-worktree.sh");
+  const env = {
+    ...process.env,
+    GIT_AUTHOR_NAME: "test",
+    GIT_AUTHOR_EMAIL: "test@example.invalid",
+    GIT_COMMITTER_NAME: "test",
+    GIT_COMMITTER_EMAIL: "test@example.invalid",
+  };
+  const root = mkdtempSync(join(tmpdir(), "si-check-wt-"));
+  let counter = 0;
+
+  afterAll(() => rmSync(root, { recursive: true, force: true }));
+
+  const git = (cwd: string, ...args: string[]): string =>
+    execFileSync("git", args, { cwd, env, encoding: "utf8" }).trim();
+
+  function commitFile(dir: string, name: string, text: string): string {
+    writeFileSync(join(dir, name), text);
+    git(dir, "add", name);
+    git(dir, "commit", "-q", "-m", `write ${name}`);
+    return git(dir, "rev-parse", "HEAD");
+  }
+
+  function makeRepo(): { repo: string; first: string } {
+    const repo = join(root, `repo-${counter++}`);
+    mkdirSync(repo);
+    git(repo, "init", "-q");
+    const first = commitFile(repo, "f.txt", "v1\n");
+    mkdirSync(join(repo, "worktrees"));
+    return { repo, first };
+  }
+
+  // Mirrors the skill: reset --hard only when the guard exits 0.
+  function guardedReset(repo: string, name: string, sha: string) {
+    const r = spawnSync("bash", [CHECK, repo, name], { encoding: "utf8", env });
+    if (r.status === 0) {
+      git(join(repo, "worktrees", name), "reset", "--hard", sha);
+    }
+    return r;
+  }
+
+  it("refuses a worktrees entry that symlinks to another checkout and leaves that checkout alone", () => {
+    const user = makeRepo();
+    const userHead = commitFile(user.repo, "f.txt", "user work\n");
+    const target = makeRepo();
+    symlinkSync(user.repo, join(target.repo, "worktrees", "owner_improve"));
+    const r = guardedReset(target.repo, "owner_improve", user.first);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("symlink");
+    expect(git(user.repo, "rev-parse", "HEAD")).toBe(userHead);
+  });
+
+  it("refuses a worktrees entry that symlinks to the repository root", () => {
+    const { repo, first } = makeRepo();
+    const head = commitFile(repo, "f.txt", "v2\n");
+    symlinkSync(repo, join(repo, "worktrees", "owner_improve"));
+    const r = guardedReset(repo, "owner_improve", first);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("symlink");
+    expect(git(repo, "rev-parse", "HEAD")).toBe(head);
+  });
+
+  it("refuses a plain directory that is not a registered worktree", () => {
+    const { repo, first } = makeRepo();
+    mkdirSync(join(repo, "worktrees", "owner_improve"));
+    const r = guardedReset(repo, "owner_improve", first);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("not a registered");
+  });
+
+  it("refuses a registered worktree whose .git file is gone, even when the main checkout is on improve/x", () => {
+    const { repo, first } = makeRepo();
+    git(repo, "checkout", "-q", "-b", "improve/x");
+    const wt = join(repo, "worktrees", "owner_improve");
+    git(repo, "worktree", "add", "-q", wt, "-b", "improve/goal");
+    commitFile(wt, "g.txt", "x\n");
+    renameSync(join(wt, ".git"), join(root, `saved-git-${counter++}`));
+    const repoHead = git(repo, "rev-parse", "HEAD");
+    const r = guardedReset(repo, "owner_improve", first);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("no .git of its own");
+    expect(git(repo, "rev-parse", "HEAD")).toBe(repoHead);
+  });
+
+  it("accepts a registered improve worktree and resets only that worktree", () => {
+    const { repo, first } = makeRepo();
+    const wt = join(repo, "worktrees", "owner_improve");
+    git(repo, "worktree", "add", "-q", wt, "-b", "improve/goal");
+    commitFile(wt, "g.txt", "x\n");
+    const repoHead = git(repo, "rev-parse", "HEAD");
+    const r = guardedReset(repo, "owner_improve", first);
+    expect(r.status).toBe(0);
+    expect(git(wt, "rev-parse", "HEAD")).toBe(first);
+    expect(git(repo, "rev-parse", "HEAD")).toBe(repoHead);
+  });
+});
 
 describe("validate.sh sealed-file check with an improve worktree", () => {
   const root = mkdtempSync(join(tmpdir(), "si-validate-"));
