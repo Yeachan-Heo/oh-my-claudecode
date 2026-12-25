@@ -184,9 +184,8 @@ export function settingsWithoutAutoCommitHook(text: string | undefined): string 
   const hooks = settings.hooks;
   if (hooks && Array.isArray(hooks.PostToolUse)) {
     const postToolUse = withoutAutoCommitHooks(hooks.PostToolUse);
-    const remaining: Record<string, unknown> = { ...hooks };
-    if (postToolUse.length > 0) remaining.PostToolUse = postToolUse;
-    else delete remaining.PostToolUse;
+    const remaining: Partial<ClaudeHooksConfig> = { ...hooks, PostToolUse: postToolUse };
+    if (postToolUse.length === 0) delete remaining.PostToolUse;
     if (Object.keys(remaining).length > 0) settings.hooks = remaining as ClaudeHooksConfig;
     else delete settings.hooks;
   }
