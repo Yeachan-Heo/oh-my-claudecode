@@ -43,6 +43,10 @@ describe('effect guard on rules file and journal writes', () => {
     expect(refusalOf('Bash', { command: 'grep -r writer .omc/state' })).toBe('');
   });
 
+  it('a write call without parentheses (ruby File.write) to a journal record is refused', () => {
+    expect(refusalOf('Bash', { command: `ruby -e "File.write '${journalRecord}', '{}'"` })).toMatch(/EFFECT GUARD/);
+  });
+
   it('curl without an output option does not refuse a read of the journal', () => {
     expect(refusalOf('Bash', { command: 'curl -s https://example.invalid/rules.json && ls .omc/state' })).toBe('');
   });
