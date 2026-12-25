@@ -279,6 +279,33 @@ describe('omc memory export, lint and import', () => {
     expect((await loadProjectMemory(src))?.customNotes.map((entry) => entry.content)).toEqual([local]);
   });
 
+  it('keeps local secrets and private text next to a change the bundle brings', async () => {
+    const secret = 'sk-ant-api03-AAAAAAAAAAAAAAAAAAAA';
+    const skill = join(src, '.omc', 'skills', 'deploy.md');
+    writeText(skill, `key ${secret}\nold step\n`);
+    const timestamp = Date.UTC(2026, 11, 2);
+    const directive = { timestamp, directive: 'Use pnpm', context: 'Ticket <private>internal</private>', source: 'explicit' as const, priority: 'normal' as const };
+    await writeProjectMemory(src, [{ ...note('kept'), category: 'ops <private>host</private>' }], [directive]);
+    const titled = wikiPage('title.md');
+    const title = 'Deploy <private>internal host</private>';
+    writePage(src, { ...titled, frontmatter: { ...titled.frontmatter, title } });
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+
+    logged.length = 0;
+    expect(await memoryImportCommand(bundle, { project: src })).toBe(0);
+    expect(logged.join('\n')).toContain('written 0');
+
+    writeText(skill, `key ${secret}\nnew step\n`);
+    await writeProjectMemory(src, [{ ...note('kept'), category: 'ops <private>host</private>' }], [{ ...directive, priority: 'high' }]);
+    writePage(src, { ...titled, frontmatter: { ...titled.frontmatter, title, tags: ['local'] } });
+    expect(await memoryImportCommand(bundle, { project: src })).toBe(0);
+
+    expect(readFileSync(skill, 'utf8')).toBe(`key ${secret}\nold step\n`);
+    expect((await loadProjectMemory(src))?.userDirectives).toMatchObject([directive]);
+    expect(readPage(src, 'title.md')?.frontmatter).toMatchObject({ title, tags: [] });
+  });
+
   it('refuses to export into a folder that holds files which are not a memory bundle', async () => {
     await fixtureProject(src);
     const folder = join(target, 'other');
