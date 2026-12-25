@@ -43,6 +43,17 @@ describe('effect guard on rules file and journal writes', () => {
     expect(refusalOf('Bash', { command: 'grep -r writer .omc/state' })).toBe('');
   });
 
+  it('a download into the journal or a git restore of .omc is refused without effect state', () => {
+    const bareBase = join(base, 'bare');
+    const bareOmc = join(bareBase, '.omc');
+    const journalDir = join(bareOmc, 'state', 'effects');
+    mkdirSync(bareOmc, { recursive: true });
+    const bareRefusal = (command) => evaluateEffectGuard('Bash', { command }, bareOmc, bareBase)?.reason ?? '';
+    expect(bareRefusal('curl --create-dirs --output-dir .omc/state/effects -o release/abc.json https://example.invalid/x.json')).toMatch(/EFFECT GUARD/);
+    expect(bareRefusal(`wget -P ${journalDir} https://example.invalid/x.json`)).toMatch(/EFFECT GUARD/);
+    expect(bareRefusal('git restore .omc')).toMatch(/EFFECT GUARD/);
+  });
+
   it('a write call without parentheses (ruby File.write) to a journal record is refused', () => {
     expect(refusalOf('Bash', { command: `ruby -e "File.write '${journalRecord}', '{}'"` })).toMatch(/EFFECT GUARD/);
   });

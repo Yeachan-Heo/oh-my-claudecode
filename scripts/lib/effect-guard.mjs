@@ -573,14 +573,14 @@ function mentionsJournal(paths, effectsDir, enabled, always) {
 /**
  * Whether a simple command may run in a call that names a journal root while no effect state exists. It may read or remove, and it may
  * move a path out of a root; its redirections and the destination of a move must not name a root or lie below the journal. Any command
- * that writes a file (a write verb, or find or xargs given one, or given a move) is refused. A path is read from each directory the call
+ * that writes a file (a write verb, a download that saves a file, a git restore, or find or xargs given one or a move) is refused. A path is read from each directory the call
  * runs in; a path that cannot be read is refused when its text names the state (`STATE_TEXT`).
  */
 function leavesJournalRootsAlone(c, dirs, effectsDir) {
   const roots = journalRoots(effectsDir);
   const effects = resolve(effectsDir);
   const movesOrWrites = (word) => WRITE_VERBS.has(commandName(word)) || MOVE_VERBS.has(commandName(word));
-  if (WRITE_VERBS.has(c.verb) || ((c.verb === 'find' || c.verb === 'xargs') && c.args.some(movesOrWrites))) return false;
+  if (WRITE_VERBS.has(c.verb) || downloadWrites(c) || gitRestores(c) || ((c.verb === 'find' || c.verb === 'xargs') && c.args.some(movesOrWrites))) return false;
   // Only the destination of a move is checked: a source that is a journal root leaves it, which is what this allows.
   const destination = MOVE_VERBS.has(c.verb) ? moveOperands(c.args).destination : undefined;
   const moved = destination === undefined ? [] : [destination];
