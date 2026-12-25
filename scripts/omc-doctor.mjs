@@ -2071,16 +2071,41 @@ const claudeCodeVersion = () => {
   const first = String(run.stdout ?? '').trim().split('\n')[0];
   return run.status === 0 && first ? first : 'unknown';
 };
-// The last rows of the crash journal (scripts/lib/crash-log.cjs writes crashes.jsonl in this directory); null when there is none.
-const crashJournalRows = () => {
+// The last rows of the crash journal (scripts/lib/crash-log.cjs writes crashes.jsonl in this directory), as plain text built from
+// the fields of each row, like crashReportBody does; the raw JSON line never reaches the sanitizer. A line that does not parse,
+// or is not an object, is only counted. Null when there is no journal.
+const crashJournalText = () => {
   const dir = process.env.OMC_CRASH_LOG_DIR || path.join(home, '.omc', 'state', 'crash');
   const file = path.join(dir, 'crashes.jsonl');
   if (!fs.existsSync(file)) return null;
-  return fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).slice(-REPORT_CRASH_ROWS);
+  const rows = [];
+  let unreadable = 0;
+  for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
+    if (!line.trim()) continue;
+    let row;
+    try {
+      row = JSON.parse(line);
+    } catch {
+      unreadable += 1;
+      continue;
+    }
+    if (row && typeof row === 'object') rows.push(row);
+    else unreadable += 1;
+  }
+  const blocks = rows.slice(-REPORT_CRASH_ROWS).map((row) => [
+    `kind: ${row.kind}`,
+    `component: ${row.component}`,
+    `hook: ${row.hook}`,
+    `exit code: ${row.exit_code ?? 'none'}`,
+    `time: ${row.ts}`,
+    `omc version: ${row.version}, node ${row.node}, platform ${row.platform}`,
+    `message: ${row.message}`,
+  ].join('\n'));
+  return { text: blocks.join('\n\n'), unreadable };
 };
 const issueReport = async () => {
   const { sanitizeCrashText } = await import(new URL('./lib/crash-sanitize.mjs', import.meta.url).href);
-  const rows = crashJournalRows();
+  const journal = crashJournalText();
   const checks = [
     ['Step 1: channel and version', step1],
     ['CLAUDE.md opt-out', claudeMdOptOut],
@@ -2095,7 +2120,7 @@ const issueReport = async () => {
     `System: ${os.platform()} ${os.release()} ${os.arch()}`,
     `Node: ${process.version}`,
     ...checks.flatMap(([title, check]) => [`### ${title}`, collectedOutput(check)]),
-    ...(rows ? ['### Crash journal, last rows', ...rows] : []),
+    ...(journal ? ['### Crash journal, last rows', journal.text, `unreadable rows skipped: ${journal.unreadable}`] : []),
   ].join('\n');
   const clean = sanitizeCrashText(text);
   if (clean.refused) {
