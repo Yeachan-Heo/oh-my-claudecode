@@ -5,7 +5,7 @@
  * The source runs only when OMC_CHANNEL_SOURCES names it, and it is a singleton: one session holds the port.
  */
 
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { type AddressInfo, BlockList, isIP } from 'node:net';
 import { createGraphClient, readGraphCredentials, SUBSCRIPTION_LIFETIME_MS } from '../../integrations/msgraph/client.js';
@@ -225,9 +225,12 @@ export function createMsgraphSource(env: NodeJS.ProcessEnv): ChannelSourceFactor
     // under its own event id. A transient failure forgets the Graph id, so Graph's next reminder is taken and renews again.
     // That reminder is a new delivery: every accepted lifecycle delivery has its own event id, so it is not swallowed by the
     // still pending entry of the first one. A refused renewal keeps the id, and the subscription ends at its expiry.
-    // The attempt count is per process: a delivery still pending across a restart is redelivered with its old id.
+    // The run id is new at each start of the source: a delivery pending from an earlier start keeps its old id and is
+    // redelivered, so a reminder of this start never matches it.
+    const run = randomUUID();
     const lifecycleAttempts = new Map<string, number>();
-    const lifecycleEventId = (notificationId: string): string => `${notificationId}:${lifecycleAttempts.get(notificationId) ?? 1}`;
+    const lifecycleEventId = (notificationId: string): string =>
+      `${notificationId}:${run}:${lifecycleAttempts.get(notificationId) ?? 1}`;
     const renewSubscription = async (subscriptionId: string, notificationId: string, eventId: string): Promise<void> => {
       try {
         await graph.updateSubscriptionExpiration(subscriptionId, new Date(Date.now() + SUBSCRIPTION_LIFETIME_MS).toISOString());
