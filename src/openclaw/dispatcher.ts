@@ -96,23 +96,25 @@ const WHOLE_WORD_PLACEHOLDER = /'\{\{(\w+)\}\}'(?=\s|$)/y;
 
 /**
  * Escape an already shell-escaped value for the quoting layers around its
- * placeholder, innermost layer first. The body of $( ... ) is parsed as a
- * command, so double-quote escaping does not apply to text inside it.
+ * placeholder, innermost layer first. The body of $( ... ) and of a backquote
+ * pair is parsed as a command of its own, so the escaping of double quotes
+ * around it does not apply to text inside it.
  */
 function escapeForLayers(text: string, layers: readonly TemplateLayer[]): string {
   let out = text;
-  let insideCmd = false;
+  let insideSubstitution = false;
   for (let i = layers.length - 1; i >= 0; i--) {
     const layer = layers[i];
     if (layer.kind === "cmd") {
-      insideCmd = true;
+      insideSubstitution = true;
     } else if (layer.kind === "sq") {
       out = out.replace(/'/g, "'\\''");
     } else if (layer.kind === "dq") {
-      if (!insideCmd) out = out.replace(/[\\"$`]/g, "\\$&");
+      if (!insideSubstitution) out = out.replace(/[\\"$`]/g, "\\$&");
     } else {
       const pattern = i > 0 && layers[i - 1].kind === "dq" ? /[\\"$`]/g : /[\\$`]/g;
       out = out.replace(pattern, "\\$&");
+      insideSubstitution = true;
     }
   }
   return out;
