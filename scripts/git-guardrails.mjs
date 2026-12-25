@@ -2953,11 +2953,13 @@ function snapshotTarget(target, directory, cleanLabel, deadline) {
     return { path, stashRef: null, snapshotComplete: path !== null, incompleteReasons: path === null ? ['no-repository'] : [] };
   }
   if (target.label === LABELS.worktreeForce) {
-    // git worktree remove --force deletes the work tree it names, not the directory it runs in: that work tree is what the snapshot copies.
+    // git worktree remove --force deletes the work tree it names, not the directory it runs in: that work tree is what the snapshot copies,
+    // its ignored files too (-x), since the removal deletes them as well.
     const path = worktreePathOf(target);
     if (path === null) return { path: null, stashRef: null, snapshotComplete: false, incompleteReasons: ['target-unknown'] };
     return preserveDirtyWorktree(resolve(target.dir, path), {
       maxBytes: preserveMaxBytesFromEnv(process.env.OMC_PRESERVE_MAX_BYTES),
+      cleanArgs: ['-fdx'],
       budgetMs,
     });
   }

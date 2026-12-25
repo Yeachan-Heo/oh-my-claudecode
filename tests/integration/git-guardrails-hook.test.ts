@@ -2560,8 +2560,10 @@ describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', ()
   it('records every stash entry in the copy of each git stash drop of one line', async () => {
     const repo = dirtyRepo();
     const head = git(repo, ['rev-parse', 'HEAD']).trim();
+    // The second stash is a commit of its own: storing the same commit twice would leave one entry.
+    const second = git(repo, ['commit-tree', `${head}^{tree}`, '-p', head, '-m', 'second']).trim();
     git(repo, ['stash', 'store', '-m', 'first', head]);
-    git(repo, ['stash', 'store', '-m', 'second', head]);
+    git(repo, ['stash', 'store', '-m', 'second', second]);
 
     const result = await runHook('git stash drop && git stash drop', { OMC_GIT_GUARDRAILS: '0', OMC_PRESERVE_DIRTY: '1' }, repo);
 
@@ -2569,7 +2571,7 @@ describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', ()
     expect(snapshots(repo)).toHaveLength(2);
     for (const name of snapshots(repo)) {
       expect(JSON.parse(readFileSync(join(repo, '.git', 'omc-preserve', name, 'branch-tips.json'), 'utf8'))).toEqual({
-        'stash@{0}': head,
+        'stash@{0}': second,
         'stash@{1}': head,
       });
     }
@@ -2580,11 +2582,15 @@ describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', ()
     const wt = join(repo, 'wt');
     git(repo, ['worktree', 'add', '-q', '-b', 'side', wt]);
     writeFileSync(join(wt, 'unsaved.txt'), 'only in the worktree\n');
+    // An ignored file goes with the removal too, so the copy keeps it.
+    writeFileSync(join(repo, '.git', 'info', 'exclude'), 'ignored.log\n');
+    writeFileSync(join(wt, 'ignored.log'), 'ignored\n');
 
     const result = await runHook(`git worktree remove --force ${wt}`, { OMC_GIT_GUARDRAILS: '0', ...preserve }, repo);
 
     expect(result.code).toBe(0);
     expect(JSON.stringify(manifestOf(repo))).toContain('unsaved.txt');
+    expect(JSON.stringify(manifestOf(repo))).toContain('ignored.log');
   });
 
   it('refuses git branch -f only for a branch that exists, and snapshots the tip it overwrites', async () => {
