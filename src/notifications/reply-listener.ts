@@ -1423,6 +1423,11 @@ export async function injectReplyIntoHerdrPane(
   const steps = buildReplyInjectionSteps(text, platform, config, mapping);
   const preview = steps.find((step) => step.kind === "literal")?.value ?? "";
 
+  if (!paneAcceptsReply(content, mapping?.event === "ask-user-question")) {
+    log(`WARN: Herdr pane ${paneId} is not at the agent input field. Skipping injection.`);
+    return false;
+  }
+
   try {
     await herdrSendPrompt(paneId, preview);
     log(
