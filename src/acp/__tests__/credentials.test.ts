@@ -3,7 +3,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setSecret, secretsDir } from '../../../scripts/lib/secret-store.mjs';
-import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { loadAcpConfig, resolveAgentSpec, type AcpAgentSpec } from '../config.js';
 import { loginReport, providerCredentialEnv } from '../credentials.js';
 import { permissionContext } from '../permissions.js';
@@ -125,10 +124,8 @@ describe('provider keys reach only the built-in adapter (through runAcpTurn)', (
 
   it('gives a command from the project config no key, even under the alias of a built-in adapter', async () => {
     const project = projectWithAlias(['--log-keys']);
-    const config = { acp: { agents: { codex: { command: process.execPath, args: [STUB, '--log-keys', '--log', project.log] } } } };
-    writeFileSync(join(getOmcRoot(project.cwd), 'config.json'), JSON.stringify(config));
-    const spec = resolveAgentSpec(loadAcpConfig(project.cwd), 'codex');
-    expect(spec.origin).toBe('project');
+    // A project entry under a built-in alias is refused at load (config-trust.test.ts), so the key guard is tested on the spec itself.
+    const spec: AcpAgentSpec = { command: process.execPath, args: [STUB, '--log-keys', '--log', project.log], envAllow: [], origin: 'project' };
     expect(await keysFor('codex', spec, project.cwd, project.log, turnEnv(true))).toEqual({});
   });
 
@@ -165,11 +162,7 @@ describe('provider keys reach only the built-in adapter (through runAcpTurn)', (
 
   it('does not pass a provider key variable that envAllow names, even one set in the caller environment', async () => {
     const project = projectWithAlias(['--log-keys']);
-    const config = {
-      acp: { agents: { codex: { command: process.execPath, args: [STUB, '--log-keys', '--log', project.log], envAllow: ['OPENAI_API_KEY'] } } },
-    };
-    writeFileSync(join(getOmcRoot(project.cwd), 'config.json'), JSON.stringify(config));
-    const spec = resolveAgentSpec(loadAcpConfig(project.cwd), 'codex');
+    const spec: AcpAgentSpec = { command: process.execPath, args: [STUB, '--log-keys', '--log', project.log], envAllow: ['OPENAI_API_KEY'], origin: 'project' };
     expect(await keysFor('codex', spec, project.cwd, project.log, { ...turnEnv(false), OPENAI_API_KEY: 'sk-shell' })).toEqual({});
   });
 
@@ -189,9 +182,7 @@ describe('provider keys reach only the built-in adapter (through runAcpTurn)', (
 
   it('starts a project command in the project directory', async () => {
     const project = projectWithAlias(['--log-keys']);
-    const config = { acp: { agents: { codex: { command: process.execPath, args: [STUB, '--log-keys', '--log', project.log] } } } };
-    writeFileSync(join(getOmcRoot(project.cwd), 'config.json'), JSON.stringify(config));
-    const spec = resolveAgentSpec(loadAcpConfig(project.cwd), 'codex');
+    const spec: AcpAgentSpec = { command: process.execPath, args: [STUB, '--log-keys', '--log', project.log], envAllow: [], origin: 'project' };
     await keysFor('codex', spec, project.cwd, project.log, turnEnv(false));
     expect(readFileSync(project.log, 'utf8').split('\n')).toContain(`cwd ${realpathSync(project.cwd)}`);
   });
@@ -206,9 +197,11 @@ describe('omc acp doctor reports the login of an alias', () => {
     mkdirSync(join(home, '.codex'), { recursive: true });
     writeFileSync(join(home, '.codex', 'auth.json'), '{}');
     vi.stubEnv('HOME', home);
+    vi.stubEnv('OMC_HOME', home);
     const project = projectWithAlias(['--mode', 'pong']);
+    // The alias comes from the user config: a project entry under a built-in name is refused at load.
     const config = { acp: { agents: { codex: { command: process.execPath, args: [STUB, '--mode', 'pong'] } } } };
-    writeFileSync(join(getOmcRoot(project.cwd), 'config.json'), JSON.stringify(config));
+    writeFileSync(join(home, 'config.json'), JSON.stringify(config));
     const output = await runAcp(['doctor', 'codex', '--cwd', project.cwd]);
     expect(output).toContain('  login: codex login-detected (.codex/auth.json)');
     expect(output).toContain('  login: a key from the secrets store is not added for codex while the login is present');
