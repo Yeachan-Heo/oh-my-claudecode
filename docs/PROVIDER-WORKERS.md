@@ -555,6 +555,7 @@ provider-accounts.cjs disable --settings <file>
 - `provider-worker.cjs` refuses to start `claude` with a foreign `ANTHROPIC_BASE_URL` in the environment when no provider settings are present (exit 3), and `provider-team.cjs` refuses to run in a provider process (exit 2): reviewers on Claude would otherwise receive the provider address without provider credentials.
 - A worker's environment is built from an allow-list. Unknown variables are not passed.
 - The advisor runs on the login of the host with its environment cleared of the provider variables, the credentials and every `ANTHROPIC_*` variable, in an empty temporary directory, without tools; it refuses a foreign `ANTHROPIC_BASE_URL` in the incoming environment (other than the address of the calling worker's own provider session) and never reads a provider key.
+- The Bash guard reads the text of a command; it is not a sandbox, and a path assembled entirely from variables is not recognised.
 - The provider tools do not guarantee the quota or provider behavior; they only check what the profile and the responses say.
 
 ## Preset: Z.ai
