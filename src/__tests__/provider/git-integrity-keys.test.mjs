@@ -44,4 +44,23 @@ describe('git integrity digest covers config keys that run programs', () => {
     const afterHeaderLine = gitDigest(repo);
     expect(afterHeaderLine.digest, 'key written on the section line').not.toBe(afterFilter.digest);
   });
+
+  it('config.worktree and the files named by include.path change the digest, while branch and user keys do not', () => {
+    const base = gitDigest(repo);
+    git(repo, ['config', 'user.name', 'worker']);
+    git(repo, ['config', 'branch.main.remote', 'origin']);
+    expect(gitDigest(repo).digest, 'branch and user keys are tolerated').toBe(base.digest);
+
+    appendFileSync(join(repo, '.git', 'config.worktree'), '[core]\n\tpager = echo worktree\n');
+    const afterWorktree = gitDigest(repo);
+    expect(afterWorktree.digest, 'config.worktree').not.toBe(base.digest);
+
+    appendFileSync(join(repo, '.git', 'extra.cfg'), '[core]\n\tfsmonitor = echo extra\n');
+    appendFileSync(join(repo, '.git', 'config'), '[include]\n\tpath = extra.cfg\n');
+    const afterInclude = gitDigest(repo);
+    expect(afterInclude.digest, 'include.path entry').not.toBe(afterWorktree.digest);
+
+    appendFileSync(join(repo, '.git', 'extra.cfg'), '\tsshcommand = echo extra\n');
+    expect(gitDigest(repo).digest, 'a change of the included file').not.toBe(afterInclude.digest);
+  });
 });

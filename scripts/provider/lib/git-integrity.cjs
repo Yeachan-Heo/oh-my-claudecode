@@ -7,12 +7,15 @@
 const { spawnSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
 const { chmodSync, mkdirSync, readdirSync, readFileSync, rmdirSync, statSync, unlinkSync, writeFileSync } = require('node:fs');
-const { join, resolve } = require('node:path');
+const { dirname, join, resolve } = require('node:path');
+const { homedir } = require('node:os');
 
-// Only config keys that matter for identity and isolation are hashed, not the whole file: unrelated
-// keys changed during a run (for example an upstream set by another session) do not count as a change.
-// fsmonitor, pager, filter drivers and diff/merge drivers name a program that git runs, so their keys are hashed too.
-const RELEVANT_CONFIG_KEYS = /^(user\.|remote\.|core\.(hookspath|sshcommand|fsmonitor|pager)|alias\.|include|credential\.|url\.|filter\.|diff\.|merge\.)/;
+// The config files are hashed whole: the shared config, config.worktree of the repository and of each linked worktree, and the files named by
+// include.path or includeIf.*.path. Only the keys that ordinary work of the worker changes are left out: the branch it works on (branch.*) and its
+// identity (user.*). Every other key may name a program that git runs (core.fsmonitor, core.pager, filter and diff drivers, core.hooksPath, editors).
+const TOLERATED_CONFIG_KEYS = /^(branch|user)\./;
+// The most include files followed from one config file (an include of an include counts one level more).
+const MAX_INCLUDE_DEPTH = 5;
 
 // Files that ordinary housekeeping of the repository writes and that run nothing: `git gc`, `git repack -a -d` and `git maintenance run` rewrite
 // info/refs (update-server-info, a listing for dumb HTTP serving). They are not part of the digest, so cleaning by the lead is not a violation.
@@ -34,10 +37,28 @@ function gitDigest(cwd) {
     try { return sha256(readFileSync(path)); } catch { return 'unreadable'; }
   };
 
+  // config and config.worktree of the repository (shared by all worktrees), and config.worktree of each linked worktree.
+  const configFiles = [['config', join(common, 'config')], ['config.worktree', join(common, 'config.worktree')]];
   try {
-    const text = readFileSync(join(common, 'config'), 'utf8');
+    for (const item of readdirSync(join(common, 'worktrees'), { withFileTypes: true })) {
+      if (item.isDirectory()) configFiles.push([`worktrees/${item.name}/config.worktree`, join(common, 'worktrees', item.name, 'config.worktree')]);
+    }
+  } catch { /* no linked worktree */ }
+  const seen = new Set();
+  // A missing file is no entry, so a file that appears later is an added entry; an unreadable file is recorded as a marker.
+  const addConfig = (label, file, depth) => {
+    if (seen.has(file)) return;
+    seen.add(file);
+    let text;
+    try {
+      text = readFileSync(file, 'utf8');
+    } catch (error) {
+      if (error?.code !== 'ENOENT') entries.push([label, 'unreadable']);
+      return;
+    }
     let section = '';
     const lines = [];
+    const includes = [];
     for (const raw of text.split('\n')) {
       let line = raw.trim();
       if (!line || line.startsWith('#') || line.startsWith(';')) continue;
@@ -49,16 +70,25 @@ function gitDigest(cwd) {
         if (!line) continue;
       }
       const entry = /^([A-Za-z][A-Za-z0-9-]*)\s*(?:=(.*))?$/.exec(line);
-      if (!entry || !section) continue;
+      if (!entry || !section) {
+        lines.push(line); // a line that is not a key is hashed as written
+        continue;
+      }
       const key = `${section}.${entry[1].toLowerCase()}`;
-      if (RELEVANT_CONFIG_KEYS.test(key)) lines.push(`${key}${entry[2] !== undefined ? ` = ${entry[2].trim()}` : ''}`);
+      if (TOLERATED_CONFIG_KEYS.test(key)) continue;
+      const value = entry[2] === undefined ? undefined : entry[2].trim();
+      if (value && /^include(if\..*)?\.path$/.test(key)) includes.push(value);
+      lines.push(value === undefined ? key : `${key} = ${value}`);
     }
     lines.sort();
-    entries.push(['config (relevant keys)', sha256(lines.join('\n'))]);
-  } catch {
-    // Missing or unreadable config: digest of the whole file (behaviour before the key filter).
-    entries.push(['config', markerOf(join(common, 'config'))]);
-  }
+    entries.push([label, sha256(lines.join('\n'))]);
+    if (depth >= MAX_INCLUDE_DEPTH) return;
+    for (const value of includes) {
+      const target = value.startsWith('~/') ? join(homedir(), value.slice(2)) : resolve(dirname(file), value);
+      addConfig(`include ${target}`, target, depth + 1);
+    }
+  };
+  for (const [label, file] of configFiles) addConfig(label, file, 0);
 
   const readDir = (dir, prefix) => {
     let list;
@@ -159,4 +189,4 @@ function liveChange(stateDir, team) {
   return null;
 }
 
-module.exports = { gitDigest, compareDigest, RELEVANT_CONFIG_KEYS, baselineFile, writeBaseline, markBaselineChecked, sweepBaselines, liveChange };
+module.exports = { gitDigest, compareDigest, TOLERATED_CONFIG_KEYS, baselineFile, writeBaseline, markBaselineChecked, sweepBaselines, liveChange };
