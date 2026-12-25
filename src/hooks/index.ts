@@ -354,33 +354,6 @@ export {
 } from './directory-readme-injector/index.js';
 
 export {
-  // Thinking Block Validator
-  createThinkingBlockValidatorHook,
-  isExtendedThinkingModel,
-  hasContentParts,
-  startsWithThinkingBlock,
-  findPreviousThinkingContent,
-  prependThinkingBlock,
-  validateMessage,
-  validateMessages,
-  getValidationStats,
-  HOOK_NAME as THINKING_BLOCK_VALIDATOR_HOOK_NAME,
-  CONTENT_PART_TYPES,
-  THINKING_PART_TYPES,
-  THINKING_MODEL_PATTERNS,
-  DEFAULT_THINKING_CONTENT,
-  SYNTHETIC_THINKING_ID_PREFIX,
-  PREVENTED_ERROR,
-  type MessagePart as ThinkingValidatorMessagePart,
-  type MessageInfo as ThinkingValidatorMessageInfo,
-  type MessageWithParts as ThinkingValidatorMessageWithParts,
-  type MessagesTransformInput,
-  type MessagesTransformOutput,
-  type MessagesTransformHook,
-  type ValidationResult
-} from './thinking-block-validator/index.js';
-
-export {
   // Non-Interactive Environment
   nonInteractiveEnvHook,
   isNonInteractive,

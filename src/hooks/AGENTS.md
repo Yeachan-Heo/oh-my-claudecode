@@ -38,7 +38,6 @@ Hooks intercept Claude Code events to enable:
 
 | Directory | Purpose |
 |-----------|---------|
-| `thinking-block-validator/` | Validates thinking blocks in responses |
 | `comment-checker/` | Checks code comment quality |
 | `permission-handler/` | Handles permission requests and validation |
 
