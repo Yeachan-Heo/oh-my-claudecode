@@ -960,7 +960,7 @@ agent_result(id="<agent_id>", structured=true)
 
 ## Output Index
 
-Search and read the outputs kept from compressed tool results. Registered when `OMC_OUTPUT_INDEX=1` is set when the MCP server starts, and with the `sandbox-run` group (its replies name these tools); the index is the `output` index (`<state root>/state/fts/output.db`), kept for 7 days. A compressed tool result (`OMC_COMPRESS_OUTPUT`) names the `sha` to read with `output_fetch`: in the marker that ends a cut, or, for a JSON cut that carries its own marker, in the line after it. A JSON result cut by its whitespace only has no marker and names no sha.
+Search and read the outputs kept from compressed tool results. Registered when `OMC_OUTPUT_INDEX=1` is set when the MCP server starts, and with the `sandbox-run` group (its replies name these tools); the [compress group](#compress-on-request) registers `output_fetch` alone; the index is the `output` index (`<state root>/state/fts/output.db`), kept for 7 days. A compressed tool result (`OMC_COMPRESS_OUTPUT`) names the `sha` to read with `output_fetch`: in the marker that ends a cut, or, for a JSON cut that carries its own marker, in the line after it. A JSON result cut by its whitespace only has no marker and names no sha.
 
 ### Tools
 
@@ -996,6 +996,30 @@ Hits for `query` (at most `limit`, 1 to 10, default 5). A reply is at most 3 000
 ```
 recall_search(query="blue green deploy")
 recall_search(query="blue green deploy", scopes=["wiki"])
+```
+
+---
+
+## Compress on Request
+
+Compress a file of the project, or a text, on the model's request, and read the original back. Registered with `OMC_ENABLE_TOOLS=compress` (see [Enabling Tool Groups](#enabling-tool-groups)). The cut is the one of compressed tool results (`OMC_COMPRESS_OUTPUT`): a log, search result, diff or JSON document is cut, and a text that the cut does not shrink by 20% and 1 KiB is not returned. The masked original is kept in the `output` index for 7 days and in `<state root>/state/compress/<session>/<sha12>.txt`. Each call appends a row to `<state root>/state/compress/savings.jsonl` (30 days), which `ctx_stats` sums. While the `secrets` group is on, stored secret values are masked before the text is cut or kept; when the secret store cannot be read, `ctx_compress` keeps nothing and returns no content.
+
+### Tools
+
+#### `ctx_compress`
+
+Compresses `path` (a file of the project, read by the server, so its text does not pass through the model) or `content` (a text); give exactly one. The reply holds the compressed text, `hash` (12 characters), the token estimates (4 bytes per token; no tokenizer runs), the savings in percent, and the call `output_fetch {sha: <hash>}` that reads the original. The reply is at most 8 KiB: a cut text that is longer keeps its start and its end, with a line `[N bytes cut]` between them, and the savings count the bytes of the cut text the reply returns. A file outside the project is refused. A text larger than 2 MiB (after masking) is not compressed, and the reply says so. `output_fetch` belongs to the `output` category: with `OMC_DISABLE_TOOLS=output` it is not registered, so the reply omits the `retrieve` line and the group instruction does not promise it. The original is still kept in the index and the state root.
+
+```
+ctx_compress(path="logs/app.log")
+```
+
+#### `ctx_stats`
+
+Sums of `ctx_compress`: compressions and bytes before and after, for the session (`scope="session"`, the default) or for every session in the savings log (`scope="all"`). The session is `OMC_SESSION_ID`: the savings row and the stored original carry it. Without `OMC_SESSION_ID` the calls write the session `unknown`, and `scope="session"` counts every session instead; the reply says so. `OMC_COMPRESS_STATS=off` hides this tool; `output_fetch` stays.
+
+```
+ctx_stats(scope="all")
 ```
 
 ---
@@ -2268,6 +2292,7 @@ The standalone server sends one instructions line, `Opt-in tool groups on: sqlit
 | `custom` | the tools of the [custom tool directories](#custom-tools) (standalone server only) |
 | `document` | `document_read` |
 | `mem` | `mem_search`, `mem_timeline`, `mem_get` |
+| `compress` | `ctx_compress`, `ctx_stats`, `output_fetch` (unless `OMC_OUTPUT_INDEX=1` or `sandbox-run` already registers it) |
 | `offload` | `offload_task` |
 | `vision` | `vision_describe` |
 | `tts` | `tts` |
@@ -2417,6 +2442,7 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `wish` | `wish_capture` (registered with `OMC_WISHLIST=1`) |
 | `output` | `output_search`, `output_fetch` |
 | `recall` | `recall_search` |
+| `compress` | `ctx_compress`, `ctx_stats`, and `output_fetch` when the group registers it |
 | `sandbox` | `sandbox_snapshot`, `sandbox_fork`, `sandbox_destroy`, `sandbox_release`, `sandbox_list` |
 | `sandbox-run` | `sandbox_run`, `sandbox_batch`, `store_add` |
 | `interop` | interop tools of the in-process server (registered with `OMC_INTEROP_TOOLS_ENABLED=1`) |
