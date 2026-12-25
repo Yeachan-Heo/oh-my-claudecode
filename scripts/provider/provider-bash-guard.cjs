@@ -2398,8 +2398,16 @@ const WRAPPER_NAME = /^(?:[^\s"']*[\\/])?(env|sudo|doas|exec|command|eval|nohup|
 const ENV_VALUE_OPTIONS = new Set(['-u', '-C', '-S', '--unset', '--chdir', '--split-string']);
 // The delimiter of a here-document: a word that starts with a letter or _ (a backslash before it is allowed), or a quoted text. m[1] or m[3] is the delimiter.
 // A here-string (<<<) and a shift (1<<4) are not here-documents.
-const HEREDOC_NAME = /(?<!<)<<-?[ \t]*(?:\\?([A-Za-z_][\w-]*)|(["'])([^"'\r\n]+)\2)/;
-const HEREDOC_OPERATOR = new RegExp(HEREDOC_NAME.source, 'y');
+const HEREDOC_OPERATOR = /(?<!<)<<-?[ \t]*(?:\\?([\w-]+)|(["'])([^"'\r\n]+)\2)/y;
+// A << after an open (( with no )) before it is a shift in arithmetic ($((1<<4)), (( x<<2 ))), not a here-document.
+const ARITHMETIC_BEFORE = /\(\((?:(?!\)\)).)*$/;
+// The here-document that starts with the << at i: { end, delim } (delim is the word or the quoted text), or null.
+function heredocAt(command, i) {
+  if (ARITHMETIC_BEFORE.test(command.slice(Math.max(0, i - 200), i))) return null;
+  HEREDOC_OPERATOR.lastIndex = i;
+  const m = HEREDOC_OPERATOR.exec(command);
+  return m ? { end: i + m[0].length, delim: m[1] ?? m[3] } : null;
+}
 // The text before a host name that is the text of sh -c or bash -c: the host starts a command. A quote, a parenthesis or a word break may stand before the shell name.
 const SHELL_TEXT_BEFORE = /(?:^|[\s\\/"'(])(?:ba|z|da|k)?sh(?:\s+-\S+)*\s+-\w*c\s*$/;
 // The text before a quote that opens the text of sh -c, bash -c or eval: the quoted text is shell code, and its separators split segments.
@@ -2409,13 +2417,19 @@ const SHELL_CODE_BEFORE = /(?:^|[\s\\/"'(`;&|])(?:(?:ba|z|da|k)?sh(?:\s+-\S+)*\s
 // HOST_PATH_MAX: it counts as a host. A path in quotes may hold spaces ("C:\Program Files\PowerShell\7\pwsh.exe"); a relative one ends with / or \.
 // `closes` is 1 at each quote that closes a text (see commandScanner); such a quote does not start a path. `inner` is the start of the
 // plain word before the host (after the quote, if any): a host there can stand in a command position inside $( ) of a text.
+// Whether the character at k is escaped: an odd number of backslashes stands before it.
+function escapedAt(command, k) {
+  let n = 0;
+  while (k - n - 1 >= 0 && command[k - n - 1] === '\\') n++;
+  return n % 2 === 1;
+}
 function hostWord(command, at, closes) {
   const floor = Math.max(0, at - HOST_PATH_MAX);
   let i = at;
   while (i > floor && !HOST_CUT.test(command[i - 1])) i--;
   const cut = i > 0 && HOST_CUT.test(command[i - 1]);
   const path = command.slice(i, at);
-  const quote = cut && (command[i - 1] === '"' || command[i - 1] === "'") && !closes[i - 1] ? command[i - 1] : '';
+  const quote = cut && (command[i - 1] === '"' || command[i - 1] === "'") && !closes[i - 1] && !escapedAt(command, i - 1) ? command[i - 1] : '';
   let j = at;
   while (j > floor && !WORD_CUT.test(command[j - 1])) j--;
   const plain = command.slice(j, at);
@@ -2446,7 +2460,8 @@ function fragmentEnd(command, from, quote) {
     else if (/[;&|\r\n]/.test(c)) break;
   }
   if (i >= command.length) return command.length;
-  const doc = HEREDOC_NAME.exec(command.slice(from, i));
+  let doc = null;
+  for (let k = from; k < i && !doc; k++) if (command[k] === '<') doc = heredocAt(command, k);
   if (!doc) return i;
   const lineEnd = command.indexOf('\n', i);
   if (lineEnd < 0) return command.length;
@@ -2454,7 +2469,7 @@ function fragmentEnd(command, from, quote) {
   while (line < command.length) {
     let stop = command.indexOf('\n', line);
     if (stop < 0) stop = command.length;
-    if (command.slice(line, stop).trim() === (doc[1] ?? doc[3])) return stop;
+    if (command.slice(line, stop).trim() === doc.delim) return stop;
     line = stop + 1;
   }
   return command.length;
@@ -2586,13 +2601,12 @@ function commandScanner(command) {
         else separate(f, i);
         return i + 1;
       }
-      if (c === '<' && next === '<' && command[i + 2] !== '<' && command[i - 1] !== '<') {
-        HEREDOC_OPERATOR.lastIndex = i;
-        const m = HEREDOC_OPERATOR.exec(command);
-        if (m) {
-          heredocs.push(m[1] ?? m[3]);
+      if (c === '<' && next === '<') {
+        const doc = heredocAt(command, i);
+        if (doc) {
+          heredocs.push(doc.delim);
           startToken(f, i);
-          return i + m[0].length;
+          return doc.end;
         }
       }
       if ((c === '&' || c === '|') && (command[i - 1] === '>' || command[i - 1] === '<')) {

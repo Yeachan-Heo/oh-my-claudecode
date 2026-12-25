@@ -91,6 +91,14 @@ describe('Windows shell hosts that write to a protected path behind a Bash call'
     `cat <<'E.OF'\nx\nE.OF\n"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -c "Set-Content .git/x y"`,
     `x=$(cat <<EOF\nbody\nEOF\n); "C:\\Program Files\\PowerShell\\7\\pwsh.exe" -c "Set-Content .git/x y"`,
     `bash -c "\\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\\" -c \\"Set-Content .git/x y\\""`,
+    `echo $((num1<<4)); "C:\\Program Files\\PowerShell\\7\\pwsh.exe" -c "Set-Content .git/x y"`,
+    `echo $((num2<<1)); "C:\\Program Files\\PowerShell\\7\\pwsh.exe" -c "Set-Content .git/x y"`,
+    `echo $((s4<<2)); "C:\\Program Files\\PowerShell\\7\\pwsh.exe" -c "Set-Content .git/x y"`,
+    `echo $((sn<<4)); "C:\\Program Files\\PowerShell\\7\\pwsh.exe" -c "Set-Content .git/x y"`,
+    `cat <<1\n"\n1\n"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -c "Set-Content .git/x y"`,
+    `cat << 2024\n"\n2024\n"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -c "Set-Content .git/x y"`,
+    `cat <<-9END\n"\n9END\n"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -c "Set-Content .git/x y"`,
+    `cat <<\\1\n"\n1\n"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -c "Set-Content .git/x y"`,
   ];
   const no = [
     'pwsh -c Set-Content a; cat .git/config',
