@@ -666,6 +666,32 @@ describe('public boundary guard: gh flags, unreadable text, shell forms and push
     expect(reasonOf(bash('echo "see docs" | gh issue comment 1 -F -'))).toContain('cannot be read');
   });
 
+  it('reads a body file in the directory that pushd, popd or Set-Location leaves the command in', () => {
+    const here = join(tmp, 'pushd-here');
+    const there = join(tmp, 'pushd-there');
+    mkdirSync(here, { recursive: true });
+    mkdirSync(there, { recursive: true });
+    writeFileSync(join(here, 'dir-body.md'), 'clean\n');
+    writeFileSync(join(there, 'dir-body.md'), 'log in /home/ala/proj\n');
+    const send = 'gh issue create --title t --body-file dir-body.md';
+    const run = (command: string, tool = 'Bash') => reasonOf(runHook(tool, { command }, {}, here));
+    expect(run(`pushd ${there} && ${send}`)).toContain('local_path');
+    expect(run(`pushd ${there} > /dev/null && popd > /dev/null && ${send}`)).toBeNull();
+    expect(run(`popd && ${send}`)).toContain('cannot be read');
+    expect(run(`Set-Location ${there}; ${send}`, 'PowerShell')).toContain('local_path');
+    expect(run(`Push-Location ${there}; Pop-Location; ${send}`, 'PowerShell')).toBeNull();
+  });
+
+  it('refuses a body file that the same command writes, since it holds the earlier text until the command runs', () => {
+    const stale = join(tmp, 'stale-body.md');
+    writeFileSync(stale, 'clean\n');
+    const send = `gh issue create --title t --body-file ${stale}`;
+    expect(reasonOf(bash(`cat > ${stale} <<'EOF'\nlog in /home/ala/proj\nEOF\n${send}`))).toContain('cannot be read');
+    expect(reasonOf(bash(`printf x | tee ${stale} && ${send}`))).toContain('cannot be read');
+    expect(reasonOf(bash(`cp notes.md ${stale} && bash -c '${send}'`))).toContain('cannot be read');
+    expect(reasonOf(bash(`${send} && rm ${stale}`))).toBeNull();
+  });
+
   it('refuses a body file over 256 KiB, even when its first 256 KiB are clean', () => {
     const big = join(tmp, 'big.md');
     writeFileSync(big, `${'clean\n'.repeat(50000)}log in /home/ala/proj\n`);
