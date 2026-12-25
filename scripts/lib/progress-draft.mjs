@@ -40,8 +40,12 @@ const ARG_SECRET_RULES = [
   [/(\bsshpass\s+-p\s*)(?:"[^"]*"|'[^']*'|\S+)/g, '$1****'],
   [/(\bX-API-Key:\s*)[^\s"']+/gi, '$1****'],
   [/(\s-p)(?=\S)\S+/g, '$1****'],
-  [/\b([A-Za-z_][A-Za-z0-9_]*(?:PASSWORD|PASS|SECRET|TOKEN|API_?KEY|PW)[A-Za-z0-9_]*=)\S+/gi, '$1****'],
+  [/\b([A-Za-z_][A-Za-z0-9_]*(?:PASSWORD|PASS|SECRET|TOKEN|API_?KEY|PW)[A-Za-z0-9_]*=)(?:"[^"]*"|'[^']*'|\S+)/gi, '$1****'],
 ];
+// A login command takes its password after -p, with a space: docker or podman login, mysql, sshpass. Only a command segment that
+// starts with one of them is checked, so docker run -p 80:80 and mkdir -p src keep their arguments.
+const LOGIN_COMMAND = /^\s*(?:(?:docker|podman)\s+login|mysql|sshpass)(?=\s|$)/;
+const LOGIN_PASSWORD_FLAG = /(\s-p\s+)(?!-)(?:"[^"]*"|'[^']*'|\S+)/g;
 const TARGET_KEYS = ['command', 'file_path', 'path', 'notebook_path', 'pattern', 'url', 'description'];
 const ROW_KINDS = new Map([
   ['UserPromptSubmit', 'start'],
@@ -76,9 +80,13 @@ function fieldsFor(kind, data) {
   return {};
 }
 
-/** A tool argument with the secrets of ARG_SECRET_RULES masked. */
+/** A tool argument with the secrets of ARG_SECRET_RULES masked, and the -p password of each login command segment. */
 function maskToolArgSecrets(value) {
-  return ARG_SECRET_RULES.reduce((text, [pattern, replacement]) => text.replace(pattern, replacement), value);
+  const masked = ARG_SECRET_RULES.reduce((text, [pattern, replacement]) => text.replace(pattern, replacement), value);
+  return masked
+    .split(/([;&|\n])/)
+    .map((part) => (LOGIN_COMMAND.test(part) ? part.replace(LOGIN_PASSWORD_FLAG, '$1****') : part))
+    .join('');
 }
 
 /** A field with its secrets masked: a tool argument by the argument rules, assistant text as conversation text. */

@@ -145,6 +145,35 @@ describe('channel stream hook rows', () => {
     });
   });
 
+  it('masks a quoted KEY=value secret in full and the -p password of a login command, even with a space', () => {
+    enable();
+    const commands = [
+      'docker login -p haslo42 registry.example.test',
+      'podman login -p "dwa slowa" registry.example.test',
+      'mysql -p "dwa slowa" db',
+      'sshpass -p "dwa slowa" ssh host',
+      'PGPASSWORD="dwa slowa" psql -h db.example.test',
+      "PGPASSWORD='dwa slowa' psql -h db.example.test",
+    ];
+    const secrets = ['haslo42', 'slowa', 'slowa', 'slowa', 'slowa', 'slowa'];
+    commands.forEach((command, i) => {
+      const sid = `s-login-${i}`;
+      recordChannelStreamRow('PostToolUse', { session_id: sid, cwd: proj, tool_name: 'Bash', tool_input: { command } }, proj);
+      const [row] = rowsOf(sid);
+      expect(row.arg).not.toContain(secrets[i]);
+    });
+  });
+
+  it('leaves the -p flag of a command that is not a login readable', () => {
+    enable();
+    const commands = ['mkdir -p src', 'docker run -p 80:80 mysql', 'docker run -p 80:80 nginx'];
+    commands.forEach((command, i) => {
+      const sid = `s-plain-${i}`;
+      recordChannelStreamRow('PostToolUse', { session_id: sid, cwd: proj, tool_name: 'Bash', tool_input: { command } }, proj);
+      expect(rowsOf(sid)[0].arg).toBe(command);
+    });
+  });
+
   it('caps every row at 2 KB even when the last assistant text is long', () => {
     enable();
     recordChannelStreamRow('Stop', { session_id: 's-end', cwd: proj, last_assistant_message: 'é'.repeat(5000) }, proj);
