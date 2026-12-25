@@ -298,7 +298,8 @@ export function unquoteGitPath(text) {
 
 // Lists of paths the clean would remove, as git clean -n prints them, without the paths under .omc (the OMC state of the work tree).
 function cleanPaths(dir, cleanArgs) {
-  const out = runGit(dir, ['clean', '-n', ...cleanArgs]).toString('latin1');
+  // -n comes first and --no-dry-run is dropped: a later flag must not turn the listing into a removal.
+  const out = runGit(dir, ['clean', '-n', ...cleanArgs.filter((arg) => arg !== '--no-dry-run')]).toString('latin1');
   const paths = [];
   for (const line of out.split('\n')) {
     if (!line.startsWith('Would remove ')) continue;
