@@ -118,7 +118,7 @@ export function toolPolicySetEnabled(name: string, scope: string, enabled: boole
   }
 }
 
-/** Enables or disables the guard set in the user switch file. Enabling starts in observe mode unless that file already has a mode. */
+/** Enables or disables the guard set in the user switch file. Enabling logs the set's rules in observe (per rule) and never changes the global mode. */
 export function toolPolicyGuardSet(action: string, ctx: ToolPolicyContext): number {
   const out = printerOf(ctx);
   const home = homeOf(ctx);
@@ -139,7 +139,13 @@ export function toolPolicyGuardSet(action: string, ctx: ToolPolicyContext): numb
     }
     const path = setGuardSet({ cwd: ctx.cwd, home, enabled }) as string;
     out(`${enabled ? "enabled" : "disabled"} the guard set (${GUARD_SET.join(", ")}) in ${path}`);
-    if (enabled) out(`mode: ${loadToolPolicyConfig(ctx.cwd, home).mode}`);
+    if (enabled) {
+      const config = loadToolPolicyConfig(ctx.cwd, home);
+      const logged = GUARD_SET.filter((name: string) => config.observe.has(name));
+      const enforced = GUARD_SET.filter((name: string) => config.enabled.has(name) && !config.observe.has(name));
+      out(`observe (logged, not refused): ${logged.join(", ") || "none"}`);
+      if (enforced.length > 0) out(`already enforced by your rules, unchanged: ${enforced.join(", ")}`);
+    }
     return 0;
   } catch (error) {
     out(`omc tool-policy: ${error instanceof Error ? error.message : String(error)}`);

@@ -16,11 +16,12 @@ let cwd = '';
 let home = '';
 
 const userFile = () => join(home, '.omc', 'tool-policies.json');
+const projectFile = () => join(cwd, '.omc', 'tool-policies.json');
 const userData = () => JSON.parse(readFileSync(userFile(), 'utf8'));
 
-function writeUser(data) {
-  mkdirSync(dirname(userFile()), { recursive: true });
-  writeFileSync(userFile(), `${JSON.stringify(data, null, 2)}\n`);
+function writeJson(path, data) {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, `${JSON.stringify(data, null, 2)}\n`);
 }
 
 beforeEach(() => {
@@ -36,37 +37,66 @@ afterEach(() => {
 });
 
 describe('setGuardSet', () => {
-  it('enables the five guards and starts in observe mode when the user file has no mode', () => {
+  it('enables the five guards, logs them in observe per rule, and leaves the global mode alone', () => {
     setGuardSet({ cwd, home, enabled: true });
-    expect([...userData().enabledPolicies].sort()).toEqual([...GUARD_SET].sort());
-    expect(userData().mode).toBe('observe');
-    expect(loadToolPolicyConfig(cwd, home).mode).toBe('observe');
+    expect(userData().enabledPolicies).toEqual([...GUARD_SET]);
+    expect(userData().observePolicies).toEqual([...GUARD_SET]);
+    expect(userData().guardSetAdded).toEqual([...GUARD_SET]);
+    expect(userData()).not.toHaveProperty('mode');
+    const config = loadToolPolicyConfig(cwd, home);
+    expect(config.mode).toBe('enforce');
+    for (const name of GUARD_SET) expect(config.observe.has(name)).toBe(true);
   });
 
-  it('keeps a mode the user file already has', () => {
-    setMode({ cwd, home, mode: 'enforce' });
+  it('does not observe or change a rule the user file already enables, and keeps the enforce mode', () => {
+    writeJson(userFile(), { enabledPolicies: ['block-sudo'], mode: 'enforce' });
     setGuardSet({ cwd, home, enabled: true });
     expect(userData().mode).toBe('enforce');
+    expect(userData().enabledPolicies).toContain('block-sudo');
+    expect(userData().observePolicies).not.toContain('block-sudo');
+    expect(loadToolPolicyConfig(cwd, home).observe.has('block-sudo')).toBe(false);
   });
 
-  it('returns the path of the user file', () => {
-    expect(setGuardSet({ cwd, home, enabled: true })).toBe(userFile());
-    expect(setGuardSet({ cwd, home, enabled: false })).toBe(userFile());
-  });
-
-  it('disable removes only the guard names and keeps the rules written by hand', () => {
-    writeUser({ enabledPolicies: ['block-sudo', ...GUARD_SET], mode: 'observe' });
-    setGuardSet({ cwd, home, enabled: false });
-    expect(userData().enabledPolicies).toEqual(['block-sudo']);
-    expect(userData().mode).toBe('observe');
+  it('does not observe a rule that a project file enables, and enforces it', () => {
+    writeJson(projectFile(), { enabledPolicies: ['protect-env-files'] });
+    setGuardSet({ cwd, home, enabled: true });
     const config = loadToolPolicyConfig(cwd, home);
-    expect(config.enabled.has('block-sudo')).toBe(true);
-    for (const name of GUARD_SET) expect(config.enabled.has(name)).toBe(false);
+    expect(config.enabled.has('protect-env-files')).toBe(true);
+    expect(config.observe.has('protect-env-files')).toBe(false);
+    expect(config.observe.has('block-curl-pipe-sh')).toBe(true);
+  });
+
+  it('enabling twice does not duplicate names or drop the record of what was added', () => {
+    setGuardSet({ cwd, home, enabled: true });
+    setGuardSet({ cwd, home, enabled: true });
+    expect(userData().enabledPolicies).toEqual([...GUARD_SET]);
+    expect(userData().guardSetAdded).toEqual([...GUARD_SET]);
+  });
+
+  it('disable removes only the names the set added, and removes the file when nothing else is in it', () => {
+    setGuardSet({ cwd, home, enabled: true });
+    setGuardSet({ cwd, home, enabled: false });
+    expect(existsSync(userFile())).toBe(false);
+  });
+
+  it('disable restores the file as it was before enabling, with the rules written by hand and the hint kept', () => {
+    const before = { enabledPolicies: ['block-sudo', 'protect-env-files'], hint: 'keep me', policyParams: {} };
+    writeJson(userFile(), before);
+    setGuardSet({ cwd, home, enabled: true });
+    setGuardSet({ cwd, home, enabled: false });
+    expect(userData()).toEqual(before);
   });
 
   it('disable writes nothing when the user file does not exist', () => {
     setGuardSet({ cwd, home, enabled: false });
     expect(existsSync(userFile())).toBe(false);
+  });
+
+  it('refuses a user file that does not read as a JSON object, and does not overwrite it', () => {
+    mkdirSync(dirname(userFile()), { recursive: true });
+    writeFileSync(userFile(), '{ "enabledPolicies": [');
+    expect(() => setGuardSet({ cwd, home, enabled: true })).toThrow('does not read as a JSON object');
+    expect(readFileSync(userFile(), 'utf8')).toBe('{ "enabledPolicies": [');
   });
 });
 
@@ -75,7 +105,7 @@ describe('setMode', () => {
     setGuardSet({ cwd, home, enabled: true });
     setMode({ cwd, home, mode: 'enforce' });
     expect(userData().mode).toBe('enforce');
-    expect(userData().enabledPolicies).toHaveLength(GUARD_SET.length);
+    expect(userData().enabledPolicies).toEqual([...GUARD_SET]);
     setMode({ cwd, home, mode: 'observe' });
     expect(userData().mode).toBe('observe');
   });
@@ -100,19 +130,17 @@ describe('omc tool-policy guard-set and mode', () => {
     return { lines, ctx: { cwd, home, out: (line) => lines.push(line) } };
   };
 
-  it('guard-set enable prints the file and the effective mode', () => {
+  it('guard-set enable prints the rules logged in observe, and the file it wrote', () => {
     const { lines, ctx: c } = ctx();
     expect(toolPolicyGuardSet('enable', c)).toBe(0);
     expect(lines[0]).toContain(userFile());
-    expect(lines).toContain('mode: observe');
-    expect(userData().mode).toBe('observe');
+    expect(lines).toContain(`observe (logged, not refused): ${GUARD_SET.join(', ')}`);
   });
 
   it('guard-set disable is refused while another switch file enables one of the guards, and writes nothing', () => {
     const { lines, ctx: c } = ctx();
     toolPolicyGuardSet('enable', c);
-    mkdirSync(join(cwd, '.omc'), { recursive: true });
-    writeFileSync(join(cwd, '.omc', 'tool-policies.json'), JSON.stringify({ enabledPolicies: ['infra-terraform-destroy'] }));
+    writeJson(projectFile(), { enabledPolicies: ['infra-terraform-destroy'] });
     const before = readFileSync(userFile(), 'utf8');
     lines.length = 0;
     expect(toolPolicyGuardSet('disable', c)).toBe(1);
@@ -138,8 +166,7 @@ describe('omc tool-policy guard-set and mode', () => {
 
   it('mode says when a project switch file sets the effective mode', () => {
     const { lines, ctx: c } = ctx();
-    mkdirSync(join(cwd, '.omc'), { recursive: true });
-    writeFileSync(join(cwd, '.omc', 'tool-policies.json'), JSON.stringify({ mode: 'enforce' }));
+    writeJson(projectFile(), { mode: 'enforce' });
     expect(toolPolicyMode('observe', c)).toBe(0);
     expect(lines.at(-1)).toContain('the effective mode is enforce');
   });
