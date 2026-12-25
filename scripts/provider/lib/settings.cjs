@@ -295,6 +295,11 @@ function removeAccountsSession(settings) {
 // The real `claude` binary: OMC_PROVIDER_CLAUDE_BIN (override, also used by tests), then
 // profile.claudeBinary, then the first `claude` on PATH outside the shim directories. Returns
 // null when there is none, or when it resolves to `selfPath` (the wrapper must never start itself).
+// Windows PATH entries: ';'-separated, surrounding double quotes removed; relative and empty entries are skipped (as findWindowsCommand in scripts/lib does).
+function windowsPathDirs(env) {
+  return String(env.PATH || '').split(';').map((d) => d.trim().replace(/^"(.*)"$/, '$1')).filter((d) => /^(?:[A-Za-z]:[\\/]|\\\\)/.test(d));
+}
+
 function resolveClaudeBinary(profile, env = process.env, selfPath = null) {
   const set = (value) => (typeof value === 'string' && value.trim() !== '' ? value.trim() : null);
   let self = null;
@@ -306,13 +311,23 @@ function resolveClaudeBinary(profile, env = process.env, selfPath = null) {
     } catch { return false; }
   };
   // A generated shim is never the real binary, wherever its directory is on PATH.
-  const isShim = (file) => { try { return readFileSync(file, 'utf8').slice(0, 200).includes('Generated provider shim'); } catch { return false; } };
+  // Only the first 200 bytes are read: a native claude.exe can be far larger than the shim text it is checked for.
+  const isShim = (file) => {
+    const { openSync, readSync, closeSync } = require('node:fs');
+    let fd;
+    try {
+      fd = openSync(file, 'r');
+      const head = Buffer.alloc(200);
+      const n = readSync(fd, head, 0, 200, 0);
+      return head.subarray(0, n).toString('utf8').includes('Generated provider shim');
+    } catch { return false; } finally { if (fd !== undefined) closeSync(fd); }
+  };
   const explicit = set(env.OMC_PROVIDER_CLAUDE_BIN) ?? set(profile.claudeBinary);
   if (explicit) return existsSync(explicit) && usable(explicit) ? explicit : null;
   // Windows: PATH is ';'-separated (node's delimiter), and the program carries .exe or .cmd; the extensionless file npm writes beside a shim is a script.
   const names = process.platform === 'win32' ? ['claude.exe', 'claude.cmd'] : ['claude'];
   // Every directory is searched for the .exe before any .cmd: a .cmd in an earlier directory does not hide a .exe in a later one.
-  const dirs = String(env.PATH || '').split(delimiter).filter(Boolean);
+  const dirs = process.platform === 'win32' ? windowsPathDirs(env) : String(env.PATH || '').split(delimiter).filter(Boolean);
   for (const name of names) {
     for (const dir of dirs) {
       const candidate = join(dir, name);
@@ -977,8 +992,9 @@ function starterCommand(program, args, { platform = process.platform, env = proc
   if (platform !== 'win32') return { file: program, args };
   let file = program;
   if (!/[\\/]/.test(program)) {
-    const dirs = String(env.PATH || '').split(delimiter).filter(Boolean);
-    file = ['.exe', '.cmd'].flatMap((ext) => dirs.map((dir) => join(dir, program + ext))).find((candidate) => existsSync(candidate)) || program;
+    // Each PATH directory is tried for .exe, then .cmd, in PATH order (as resolveClaudeBinary and findWindowsCommand do).
+    const dirs = windowsPathDirs(env);
+    file = dirs.flatMap((dir) => ['.exe', '.cmd'].map((ext) => join(dir, program + ext))).find((candidate) => existsSync(candidate)) || program;
   }
   if (!/\.cmd$/i.test(file)) return { file, args };
   let text;

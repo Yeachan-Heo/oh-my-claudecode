@@ -1713,7 +1713,11 @@ function canonicalPath(path, { pathApi = nodePath, lstat = lstatSync, readlink =
 // On Windows the rules below split and prefix paths on "/"; a backslash is a separator there and an ordinary character elsewhere.
 // On Windows a backslash also ends the ~ of a path (~\.omc), so the home form is expanded there too.
 const tildeOf = () => (process.platform === 'win32' ? /^~(?=[\\/]|$)/ : /^~(?=\/|$)/);
-const posix = (p) => (process.platform === 'win32' ? String(p).replace(/\\/g, '/') : p);
+// Windows and macOS volumes are case-insensitive by default: there every comparison of components and boundaries (writesGit, hasForbidden, isSettingsName, writesSupervision, underDirectory) is done in lower case; Linux keeps the spelling.
+const posix = (p) => {
+  const s = process.platform === 'win32' ? String(p).replace(/\\/g, '/') : p;
+  return process.platform === 'win32' || process.platform === 'darwin' ? String(s).toLowerCase() : s;
+};
 const formsOf = (path) => [posix(resolve(path)), posix(canonicalPath(path))];
 const pathForms = (path, home) => formsOf(String(path).replace(tildeOf(), home).replace(/\$\{?HOME\}?/g, home));
 const isSettingsName = (name) => name.startsWith('settings') && name.endsWith('.json');

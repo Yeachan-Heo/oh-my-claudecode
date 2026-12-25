@@ -87,9 +87,13 @@ function isExecutableFile(file) {
 function childBinary(env) {
   const explicit = String(env.OMC_CLAUDE_CHILD_BIN || '').trim();
   if (explicit) return explicit;
-  for (const dir of childPath(env)) {
-    const candidate = resolve(dir, 'claude');
-    if (isExecutableFile(candidate)) return candidate;
+  // Windows: the program carries its extension; every directory is searched for claude.exe before any claude.cmd (the extensionless npm script is not a program).
+  const names = process.platform === 'win32' ? ['claude.exe', 'claude.cmd'] : ['claude'];
+  for (const name of names) {
+    for (const dir of childPath(env)) {
+      const candidate = resolve(dir, name);
+      if (isExecutableFile(candidate)) return candidate;
+    }
   }
   return 'claude';
 }
