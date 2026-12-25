@@ -134,38 +134,44 @@ export async function wakeGateway(
   }
 }
 
-/** Escapes a value for the inside of a double-quoted shell string: `$`, backtick, `"` and `\` lose their meaning. */
-function escapeForDoubleQuotes(value: string): string {
-  return value.replace(/[\\"$`]/g, "\\$&");
-}
+/** Name prefix of the environment variables that carry command-gateway placeholder values. */
+const OPENCLAW_VAR_PREFIX = "OPENCLAW_VAR_";
 
-/** Whether `offset` in a command template lies inside double quotes, following the template's own quoting. */
-function isInsideDoubleQuotes(template: string, offset: number): boolean {
-  let inSingle = false;
-  let inDouble = false;
+/** Shell quoting at `offset` of a command template: plain, inside double quotes, or inside single quotes. */
+function quoteContextAt(template: string, offset: number): "plain" | "double" | "single" {
+  let context: "plain" | "double" | "single" = "plain";
   for (let i = 0; i < offset; i++) {
     const c = template[i];
-    if (inSingle) {
-      if (c === "'") inSingle = false;
-    } else if (inDouble) {
-      if (c === "\\") i++;
-      else if (c === '"') inDouble = false;
+    if (context === "single") {
+      if (c === "'") context = "plain";
     } else if (c === "\\") {
       i++;
+    } else if (context === "double") {
+      if (c === '"') context = "plain";
     } else if (c === "'") {
-      inSingle = true;
+      context = "single";
     } else if (c === '"') {
-      inDouble = true;
+      context = "double";
     }
   }
-  return inDouble;
+  return context;
+}
+
+/**
+ * Whether `offset` lies where a value would be parsed again by a second shell: inside command substitution or
+ * backticks, or after `eval`, `ssh` or `sh -c`.
+ */
+function isNestedShellContext(template: string, offset: number): boolean {
+  return /\$\(|`|(?:^|[\s;&|(])(?:eval|ssh)(?=\s|$)|(?:^|[\s;&|(])(?:sh|bash|zsh|dash|ksh)(?=\s)[^;&|]*\s-\w*c/.test(
+    template.slice(0, offset),
+  );
 }
 
 /**
  * Wake a command-type OpenClaw gateway by executing a shell command.
  *
- * The command template supports {{variable}} placeholders. All variable
- * values are shell-escaped before interpolation to prevent injection.
+ * The command template supports {{variable}} placeholders. Each value travels in an OPENCLAW_VAR_<name>
+ * environment variable and the command references it in quotes. A placeholder inside a nested shell is refused.
  */
 export async function wakeCommandGateway(
   gatewayName: string,
@@ -178,15 +184,23 @@ export async function wakeCommandGateway(
     const { promisify } = await import("util");
     const execFileAsync = promisify(execFile);
 
-    // Interpolate variables with shell escaping
+    // The command only references each value; the values themselves go in the environment below.
     const command = gatewayConfig.command.replace(
       /\{\{(\w+)\}\}/g,
       (match, key: string, offset: number) => {
-        const value = variables[key];
-        if (value === undefined) return match;
-        return isInsideDoubleQuotes(gatewayConfig.command, offset)
-          ? escapeForDoubleQuotes(value)
-          : shellEscapeArg(value);
+        if (variables[key] === undefined) return match;
+        if (isNestedShellContext(gatewayConfig.command, offset)) {
+          throw new Error(`{{${key}}} sits in a nested shell (command substitution, backticks, eval, ssh or sh -c); refused`);
+        }
+        const ref = `\${${OPENCLAW_VAR_PREFIX}${key}}`;
+        switch (quoteContextAt(gatewayConfig.command, offset)) {
+          case "double":
+            return ref;
+          case "single":
+            return `'"${ref}"'`;
+          default:
+            return `"${ref}"`;
+        }
       },
     );
 
@@ -194,10 +208,16 @@ export async function wakeCommandGateway(
 
     const payloadJson = payload ? JSON.stringify(payload) : variables.payloadJson;
 
+    const variableEnv: Record<string, string> = {};
+    for (const [key, value] of Object.entries(variables)) {
+      if (value !== undefined) variableEnv[`${OPENCLAW_VAR_PREFIX}${key}`] = value;
+    }
+
     await execFileAsync("sh", ["-c", command], {
       timeout,
       env: {
         ...process.env,
+        ...variableEnv,
         ...(payloadJson ? { OPENCLAW_PAYLOAD_JSON: payloadJson } : {}),
         ...(variables.signalRouteKey ? { OPENCLAW_SIGNAL_ROUTE_KEY: variables.signalRouteKey } : {}),
         ...(variables.signalPhase ? { OPENCLAW_SIGNAL_PHASE: variables.signalPhase } : {}),

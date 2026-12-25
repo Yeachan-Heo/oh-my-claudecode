@@ -380,8 +380,8 @@ describe("wakeCommandGateway", () => {
     };
     const result = await wakeCommandGateway("test", config, { instruction: "hello world" });
     expect(result.success).toBe(true);
-    // The interpolated command is passed as the -c argument to sh
-    expect(capturedArgs[1]).toContain("'hello world'");
+    // The command references the value by its environment variable; the value itself stays out of the command
+    expect(capturedArgs[1]).toBe('notify "${OPENCLAW_VAR_instruction}"');
   });
 
   it("leaves unresolved {{variables}} as-is in the command", async () => {
