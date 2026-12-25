@@ -74,9 +74,9 @@ They also receive convenience env vars:
 
 That lets native Clawhip routing consume one contract whether the transport is HTTP or shell-command based.
 
-Each `{{name}}` placeholder is replaced by its value. A value made only of the characters `A-Z`, `a-z`, `0-9`, `_`, `.`, `/`, `:` and `@`, with `-` allowed after the first character, is inserted as it is. Any other value is shell-escaped and inserted as one word, the same as on origin/dev, so the quotes around the placeholder decide how the value reads.
+Each `{{name}}` placeholder is replaced by its value. A value made only of the characters `A-Z`, `a-z`, `0-9`, `_`, `.`, `/`, `:` and `@`, with `-` allowed after the first character, is inserted as it is; any other value is shell-escaped and inserted as one word.
 
-The rule does not look at the command around the placeholder, so it cannot tell whether a second shell reads the value. Measured on 60 templates and 15 values in dash and bash (1800 runs per implementation): origin/dev ran an injected command in 439 runs. This rule runs the same 439 injected commands, none of them new, closes none of them, and gives 751 exact results against 731 on origin/dev. The 20 added exact results are a plain value in double quotes or in a here-document, which origin/dev printed with quote characters. No exact result is lost. The 439 remaining runs are placeholders inside double quotes or `$( )`, a pipe into a shell, `sh -c` or `eval` of a substitution, a here-document, and `tmux new`, `neww` and `new-session`, which run the value as a command. A value with shell metacharacters in such a place can run commands, so keep such values out of command gateways.
+Write the placeholder without quotes around it, and do not put it inside text that a second shell reads again, such as `sh -c "..."`, `ssh host "..."`, `eval` or `tmux new`. Shell escaping protects only the shell that reads the template itself, not the shell that reads the text inside it.
 
 ## Current high-priority route keys
 
