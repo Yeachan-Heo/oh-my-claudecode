@@ -221,8 +221,9 @@ export function prepareCoreManifest(directory: string, sessionId: string, payloa
   try {
     const result = withLock(jobPath, () => {
       const existing = readPath(jobPath);
-      if (existing) {
-        if (existing.phase === 'complete') return existing;
+      // A complete manifest belongs to an earlier end of this session. A resumed session that ends again starts a new round, so its
+      // worker actions (teams, notifications, chain) run; the old round is replaced (D05392).
+      if (existing && existing.phase !== 'complete') {
         // Coexistence: a manifest created by an older OMC build (e.g. a plugin
         // install predating this version) carries a stale action list. Seed any
         // actions this build knows that the manifest lacks — otherwise new
@@ -284,7 +285,7 @@ export function sealWikiManifest(directory: string, sessionId: string, payload?:
   try {
     const result = withLock(jobPath, () => {
       const existing = readPath(jobPath);
-      if (!existing) {
+      if (!existing || existing.phase === 'complete') {
         const now = nowIso();
         const actions = Object.fromEntries(ACTIONS.map(([name, klass]) => [name, newAction(name, klass, {}, sessionId)])) as SessionEndJobV1['actions'];
         const wiki = payload ? { state: 'sealed' as const, intentKey: digest(payload), payloadDigest: digest(payload), sealedAt: now, sealedBy: 'wiki-producer' as const } : { state: 'no-op' as const, sealedAt: now, sealedBy: 'wiki-producer' as const };
@@ -292,7 +293,7 @@ export function sealWikiManifest(directory: string, sessionId: string, payload?:
         const job: SessionEndJobV1 = { version: 1, jobId: randomUUID(), sessionId, scopeKey: digest(directory), revision: 0, createdAt: now, updatedAt: now, ...initialDeadlines(), producers: { core: { state: 'absent' }, wiki }, actions, owner: null, phase: 'collecting' };
         atomicWriteJsonSync(jobPath, job); return readPath(jobPath);
       }
-      if (existing.phase === 'complete' || ['sealed', 'no-op'].includes(existing.producers.wiki.state)) return existing;
+      if (['sealed', 'no-op'].includes(existing.producers.wiki.state)) return existing;
       const now = nowIso(); const next = structuredClone(existing); next.revision++; next.updatedAt = now;
       next.producers.wiki = payload ? { state: 'sealed', intentKey: digest(payload), payloadDigest: digest(payload), sealedAt: now, sealedBy: 'wiki-producer' } : { state: 'no-op', sealedAt: now, sealedBy: 'wiki-producer' };
       if (payload) next.actions['wiki-capture'].payload = payload; else { next.actions['wiki-capture'].status = 'completed'; next.actions['wiki-capture'].completedAt = now; }
