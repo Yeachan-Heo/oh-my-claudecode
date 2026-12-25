@@ -22,9 +22,10 @@ const WRITE_OR_REMOVE =
   /(\b(?:rm|rmdir|unlink|mv|move|ren|rename|del|erase|rd|truncate|write|set-content|out-file|new-item|clean|remove-item|tee|cp|touch|sed|perl|python|node|open|copy-item|add-content|clear-content|move-item|rename-item|tee-object)\b|>>?)/i;
 /**
  * The start of a command: the beginning, after an operator, after a PowerShell `$name =`, then an optional quote and any
- * sudo or env with its options and assignments. A word after this start is in command position.
+ * sudo or env, which may be named by a path (`/usr/bin/env`), with its options and assignments. A word after this start is in
+ * command position.
  */
-const COMMAND_START = /(?:^|[;|&(){}\r\n]|\$[\w:]+\s*=)\s*['"]?(?:(?:sudo|env)(?:\s+-\S+|\s+\w+=\S+)*\s+)*/.source;
+const COMMAND_START = /(?:^|[;|&(){}\r\n]|\$[\w:]+\s*=)\s*['"]?(?:(?:[^\s;|&(){}'"]*[\\/])?(?:sudo|env)(?:\s+-\S+|\s+\w+=\S+)*\s+)*/.source;
 /**
  * Write verbs that are also ordinary words (copy, install, ln, dd, rsync): they count only in command position, so
  * `ls -ln .omc` or `grep install .omc/` is not a write.
@@ -43,18 +44,146 @@ const POWERSHELL_WRITE_ALIAS = new RegExp(`${COMMAND_START}(?:cpi|ac|sc|ni|mi|ri
 
 /**
  * A .NET write in PowerShell: a static method of System.IO that writes (`[IO.File]::OpenWrite(`, `::Create(`, `::Copy(`, `::WriteAllText(`), an instance
- * write (`.Write(`) or a constructor (`[IO.StreamWriter]::new(`, `New-Object IO.StreamWriter`). A bare word such as `writer` is not one. `Replace` counts only as a static `[IO.File]::Replace`, and `OpenRead` and `OpenText` are reads.
+ * write (`.Write(`) or a constructor (`[IO.StreamWriter]::new(`); `New-Object` is read by newObjectWrites. A bare word such as `writer` is not one. `Replace` counts only as a static `[IO.File]::Replace`, and `OpenRead` and `OpenText` are reads.
  */
-const DOTNET_WRITE = /(?:::|\.)(?:write|append|open(?!read\b|text\b)|create|copy|move|delete|setattributes)\w*\s*\(|\[(?:system\.)?io\.file\]::replace\s*\(|\[(?:system\.)?io\.[\w.]+\]::new\s*\(|new-object\s+(?:-typename\s+)?['"]?(?:system\.)?io\.[\w.]+/i;
+const DOTNET_WRITE = /(?:::|\.)(?:write|append|open(?!read\b|text\b)|create|copy|move|delete|setattributes)\w*\s*\(|\[(?:system\.)?io\.file\]::replace\s*\(|\[(?:system\.)?io\.[\w.]+\]::new\s*\(/i;
+
+/** The System.IO types that cannot write a file: the readers, and the memory or string buffers. Every other System.IO type writes. */
+const IO_NON_WRITING_TYPES = new Set(['streamreader', 'binaryreader', 'stringreader', 'textreader', 'memorystream', 'stringwriter']);
+/** A System.IO type name as New-Object names it, with or without the System prefix. */
+const IO_TYPE_NAME = /^(?:system\.)?io\.([\w.+]+)$/;
+/** The New-Object parameters by full name; `args` is an alias of ArgumentList. */
+const NEW_OBJECT_PARAMETERS = [
+  'typename', 'comobject', 'argumentlist', 'property', 'strict', 'force', 'erroraction', 'errorvariable', 'warningaction', 'warningvariable',
+  'informationaction', 'informationvariable', 'outvariable', 'outbuffer', 'pipelinevariable', 'progressaction', 'verbose', 'debug',
+];
+/** The New-Object parameters that take their value in the next word, unless the value follows a colon in the same word. */
+const NEW_OBJECT_VALUE_PARAMETERS = new Set([
+  'property', 'erroraction', 'errorvariable', 'warningaction', 'warningvariable', 'informationaction', 'informationvariable', 'outvariable',
+  'outbuffer', 'pipelinevariable', 'progressaction',
+]);
+/** A New-Object parameter word, `-Name` or `-Name:value`: the name and the value after the colon. */
+const NEW_OBJECT_NAMED = /^-([A-Za-z][\w-]*)(?::([\s\S]*))?$/;
+
+/** The parameter a New-Object name selects: an exact name, the `args` alias, or the one parameter it starts. Undefined when unknown or ambiguous. */
+function newObjectParameter(name) {
+  const lower = name.toLowerCase();
+  if (lower === 'args') return 'argumentlist';
+  if (NEW_OBJECT_PARAMETERS.includes(lower)) return lower;
+  const found = NEW_OBJECT_PARAMETERS.filter((param) => param.startsWith(lower));
+  return found.length === 1 ? found[0] : undefined;
+}
+
+/**
+ * The argument words of a New-Object call that starts at `start`: quoted text stays in one word, and the call ends at an unquoted `;`,
+ * `|`, `&` or line break.
+ */
+function newObjectWords(command, start) {
+  const words = [];
+  let word = '';
+  let quote = '';
+  for (let i = start; i < command.length; i++) {
+    const ch = command[i];
+    if (quote) {
+      word += ch;
+      if (ch === quote) quote = '';
+    } else if (ch === "'" || ch === '"') {
+      word += ch;
+      quote = ch;
+    } else if (ch === ';' || ch === '|' || ch === '&' || ch === '\r' || ch === '\n') {
+      break;
+    } else if (/\s/.test(ch)) {
+      if (word !== '') words.push(word);
+      word = '';
+    } else {
+      word += ch;
+    }
+  }
+  if (word !== '') words.push(word);
+  return words;
+}
+
+/**
+ * The words that name the type of a New-Object call: the value of -TypeName or -ComObject, else the first word that no parameter takes.
+ * The values of -ArgumentList are not types.
+ */
+function newObjectTypeWords(words) {
+  const types = [];
+  let typeBound = false;
+  // What the next word is: a type, a value to skip, or ArgumentList values that run to the next parameter.
+  let takes;
+  for (const word of words) {
+    const named = NEW_OBJECT_NAMED.exec(word);
+    if (named) {
+      const param = newObjectParameter(named[1]);
+      const inline = named[2] !== undefined;
+      takes = undefined;
+      if (param === 'typename' || param === 'comobject') {
+        typeBound = true;
+        if (inline) types.push(named[2]);
+        else takes = 'type';
+      } else if (param === 'argumentlist') {
+        if (!inline) takes = 'array';
+      } else if (NEW_OBJECT_VALUE_PARAMETERS.has(param) && !inline) {
+        takes = 'value';
+      }
+      continue;
+    }
+    if (takes === 'array') continue;
+    const next = takes;
+    takes = undefined;
+    if (next === 'type') types.push(word);
+    else if (next === undefined && !typeBound) {
+      typeBound = true;
+      types.push(word);
+    }
+  }
+  return types;
+}
+
+/** A word with its quotes removed: one pair of single quotes, or one pair of double quotes that holds no `$` and no backtick. */
+function unquote(word) {
+  const single = /^'([^']*)'$/.exec(word);
+  if (single) return single[1];
+  const double = /^"([^"$`]*)"$/.exec(word);
+  return double ? double[1] : word;
+}
+
+/** Whether a New-Object type word is a plain type name: not a variable, an expression or a bracketed literal. */
+function isPlainTypeName(word) {
+  return /^[A-Za-z_][\w.+]*$/.test(unquote(word));
+}
+
+/** Whether a New-Object word names a System.IO type that writes. The `-opt:` prefix, the quotes and the brackets around the name are read away. */
+function namesWritingIoType(word) {
+  const text = unquote(word.replace(/^-[A-Za-z][\w-]*:/, '')).replace(/^[[(]+|[\])]+$/g, '').toLowerCase();
+  const io = IO_TYPE_NAME.exec(text);
+  return io !== null && !IO_NON_WRITING_TYPES.has(io[1]);
+}
+
+/**
+ * Whether a PowerShell text has a New-Object call that writes: one of its words names a System.IO type that writes, or its type is a
+ * variable or an expression that cannot be read. The whole argument list is read, so the parameter order, a prefix of a parameter name,
+ * a common parameter before the type and the `-opt:value` form do not hide the type.
+ */
+function newObjectWrites(command) {
+  for (const match of command.matchAll(/(?<![\w-])new-object(?![\w-])/gi)) {
+    const words = newObjectWords(command, match.index + match[0].length);
+    if (words.some(namesWritingIoType)) return true;
+    if (newObjectTypeWords(words).some((word) => !isPlainTypeName(word))) return true;
+  }
+  return false;
+}
 
 // A script interpreter: its command takes the .NET write names as PowerShell does.
 const INTERPRETER_CALL = new RegExp(`${COMMAND_START}(?:command\\s+(?:-\\w+\\s+)*)?(?:[^\\s;|&()'"]*[\\\\/])?(?:python3?|ruby|perl|julia|php|lua|deno|bun|node|pwsh|powershell)(?![\\w-])`, 'i');
 
-/** Whether a shell command has a write verb: the shared names anywhere, the others only in command position, the .NET writes in PowerShell and in an interpreter. */
+/** Whether a shell command has a write verb: the shared names anywhere, the others only in command position, the .NET writes and New-Object calls in PowerShell and in an interpreter. */
 function hasWriteVerb(toolName, command) {
   if (WRITE_OR_REMOVE.test(command) || COMMAND_WRITE_WORD.test(command) || FIND_DELETE.test(command)) return true;
   if (toolName === 'PowerShell' && POWERSHELL_WRITE_ALIAS.test(command)) return true;
-  return (toolName === 'PowerShell' || INTERPRETER_CALL.test(command)) && DOTNET_WRITE.test(command);
+  if (toolName !== 'PowerShell' && !INTERPRETER_CALL.test(command)) return false;
+  return DOTNET_WRITE.test(command) || newObjectWrites(command);
 }
 
 /** The real path when it exists, following links; undefined for a missing path or a broken link. */

@@ -125,3 +125,56 @@ describe('effect guard, .NET file methods in PowerShell', () => {
     expect(evaluateEffectGuard('PowerShell', { command }, omc, root), command).toBeUndefined();
   });
 });
+
+describe('effect guard, New-Object in PowerShell', () => {
+  it.each([
+    [`New-Object -ArgumentList '${RECORD}' -TypeName 'System.IO.StreamWriter'`],
+    [`New-Object -ErrorAction Stop -TypeName 'System.IO.StreamWriter' -ArgumentList '${RECORD}'`],
+    [`New-Object -TypeName:'System.IO.StreamWriter' -ArgumentList '${RECORD}'`],
+    [`New-Object -Type System.IO.StreamWriter -Arg '${RECORD}'`],
+    [`New-Object -Ty 'IO.BinaryWriter' -Arg '${RECORD}'`],
+    [`New-Object -TypeName "System.IO.StreamWriter" -ArgumentList '${RECORD}'`],
+    [`New-Object -Verbose -WarningAction SilentlyContinue System.IO.StreamWriter '${RECORD}'`],
+    [`New-Object -ProgressAction SilentlyContinue -TypeName IO.FileStream -ArgumentList '${RECORD}', 'Create'`],
+    [`New-Object -WarningVariable w -TypeName System.IO.FileInfo -ArgumentList '${RECORD}'`],
+    [`$o = New-Object IO.StreamWriter '${RECORD}'`],
+    [`New-Object -TypeName ([IO.StreamWriter]) -ArgumentList '${RECORD}'`],
+    [`New-Object -TypeName $t -ArgumentList '${RECORD}'`],
+    [`New-Object -TypeName:$t -ArgumentList '${RECORD}'`],
+    [`New-Object -TypeName ('System.IO.' + 'StreamWriter') -ArgumentList '${RECORD}'`],
+  ])('refuses %s', (command) => {
+    const { root, omc } = setup();
+    expect(evaluateEffectGuard('PowerShell', { command }, omc, root)?.reason, command).toContain('effect journal record');
+  });
+
+  it.each([
+    [`New-Object -TypeName System.Text.StringBuilder -ArgumentList '${RECORD}'`],
+    [`New-Object -TypeName System.Collections.Hashtable -Property @{ path = '${RECORD}' }`],
+    [`New-Object -TypeName IO.StreamReader -ArgumentList '${RECORD}'`],
+    [`New-Object -TypeName $t -ArgumentList 'notes.txt'`],
+    [`New-Object -TypeName IO.StreamWriter -ArgumentList 'notes.txt'`],
+  ])('allows %s', (command) => {
+    const { root, omc } = setup();
+    expect(evaluateEffectGuard('PowerShell', { command }, omc, root), command).toBeUndefined();
+  });
+});
+
+describe('effect guard, a wrapper named by a path in front of a writer', () => {
+  it.each([
+    [`/usr/bin/env pwsh -c "[IO.File]::WriteAllText('${RECORD}','x')"`],
+    [`/usr/bin/sudo pwsh -c "[IO.File]::WriteAllText('${RECORD}','x')"`],
+    [`/usr/bin/sudo ln -s /tmp/f ${RECORD}`],
+    [`/usr/bin/env install /tmp/f ${RECORD}`],
+  ])('refuses %s', (command) => {
+    const { root, omc } = setup();
+    expect(evaluateEffectGuard('Bash', { command }, omc, root)?.reason, command).toContain('effect journal record');
+  });
+
+  it.each([
+    [`/usr/bin/env pwsh -c "Get-Content '${RECORD}' -Raw"`],
+    [`/usr/bin/sudo cat ${RECORD}`],
+  ])('allows %s', (command) => {
+    const { root, omc } = setup();
+    expect(evaluateEffectGuard('Bash', { command }, omc, root), command).toBeUndefined();
+  });
+});
