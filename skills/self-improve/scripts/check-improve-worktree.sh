@@ -71,6 +71,7 @@ fi
 
 # Without its own .git file a worktree resolves to the enclosing repository, so the toplevel must be the worktree itself.
 top=$(git -C "$real" rev-parse --show-toplevel 2>/dev/null) || refuse "cannot read the toplevel of $real"
+top=$(cd -P -- "$top" 2>/dev/null && pwd -P) || refuse "cannot resolve the toplevel of $real"
 if [ "$top" != "$real" ]; then
   refuse "toplevel of $real is $top: the worktree has no .git of its own"
 fi
