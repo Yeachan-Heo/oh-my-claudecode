@@ -79,6 +79,21 @@ describe('effect guard on rules file and journal writes', () => {
     expect(refusalOf('Bash', { command: `curl --stderr ${journalRecord} https://example.invalid/record.json` })).toMatch(/EFFECT GUARD/);
   });
 
+  it('curl --remote-name-all and --output-dir write into the journal, with or without effect state', () => {
+    const bareBase = join(base, 'bare-remote');
+    const bareOmc = join(bareBase, '.omc');
+    mkdirSync(bareOmc, { recursive: true });
+    const bareRefusal = (command) => evaluateEffectGuard('Bash', { command }, bareOmc, bareBase)?.reason ?? '';
+    expect(bareRefusal('curl --remote-name-all --output-dir .omc/state/effects https://example.invalid/abc.json')).toMatch(/EFFECT GUARD/);
+    expect(refusalOf('Bash', { command: `curl --remote-name-all --output-dir ${dirname(journalRecord)} https://example.invalid/abc.json` })).toMatch(/EFFECT GUARD/);
+  });
+
+  it('curl -XDELETE and -D - write no file, so a read of the journal beside them passes', () => {
+    expect(refusalOf('Bash', { command: 'curl -XDELETE https://example.invalid/x && ls .omc/state' })).toBe('');
+    expect(refusalOf('Bash', { command: 'curl -sD - https://example.invalid/x && ls .omc/state' })).toBe('');
+    expect(refusalOf('Bash', { command: `curl -sD${journalRecord} https://example.invalid/x` })).toMatch(/EFFECT GUARD/);
+  });
+
   it('wget -O- and --spider write no file beside the journal, a wget that saves into it is refused', () => {
     expect(refusalOf('Bash', { command: 'wget -qO- https://example.invalid/x.json && ls .omc/state' })).toBe('');
     expect(refusalOf('Bash', { command: 'wget --spider https://example.invalid/x.json && ls .omc/state' })).toBe('');

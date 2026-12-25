@@ -275,8 +275,47 @@ function commandsOf(command, powershell) {
   return commands;
 }
 
-/** The option of curl that saves a file: `-o`, `-O`, `-D`, `-c`, `--output`, `--remote-name`, `--trace`, `--stderr`, `--dump-header` and `--cookie-jar`, alone, clustered (`-sLo`) or glued (`-o<file>`). */
-const CURL_OUTPUT_OPTION = /^(?:-[A-Za-z]*[oOcD]|--(?:output|remote-name|trace(?:-ascii)?|stderr|dump-header|cookie-jar)(?:=|$))/;
+/** The curl short options that take a value: the rest of a cluster after one is its value, so `-XDELETE` is -X with DELETE. */
+const CURL_VALUE_LETTERS = new Set('AbcCdDeEFHKmoPQrtTuUwxXyYz');
+/** The curl long options that take a value, after `=` or in the next word. */
+const CURL_VALUE_LONGS = new Set(['--output', '--output-dir', '--cookie-jar', '--dump-header', '--stderr', '--trace', '--trace-ascii']);
+/** The curl options that save their value as a file; `-` is stdout, not a file. */
+const CURL_FILE_OPTIONS = new Set(['o', 'c', 'D', '--output', '--cookie-jar', '--dump-header', '--stderr', '--trace', '--trace-ascii']);
+/** The curl options that save a file under its remote name: -O, --remote-name and --remote-name-all. */
+const CURL_REMOTE_NAME_OPTIONS = new Set(['O', '--remote-name', '--remote-name-all']);
+
+/**
+ * The options of a download command with the value each takes. A short cluster ends at its first value letter, which takes the rest of the
+ * cluster or the next word; a long option takes its value after `=`, or in the next word when it is in valueLongs.
+ * @returns {{ name: string, value?: string }[]}
+ */
+function downloadOptions(args, valueLetters, valueLongs) {
+  const options = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg.startsWith('--')) {
+      const eq = arg.indexOf('=');
+      if (eq >= 0) options.push({ name: arg.slice(0, eq), value: arg.slice(eq + 1) });
+      else if (valueLongs.has(arg)) options.push({ name: arg, value: args[++i] });
+      else options.push({ name: arg });
+    } else if (arg.startsWith('-')) {
+      for (let k = 1; k < arg.length; k++) {
+        if (!valueLetters.has(arg[k])) {
+          options.push({ name: arg[k] });
+          continue;
+        }
+        options.push({ name: arg[k], value: k + 1 < arg.length ? arg.slice(k + 1) : args[++i] });
+        break;
+      }
+    }
+  }
+  return options;
+}
+
+/** Whether a curl run writes a file: by remote name, or through an option that names one whose file is not `-` (stdout). */
+function curlWrites(args) {
+  return downloadOptions(args, CURL_VALUE_LETTERS, CURL_VALUE_LONGS).some(({ name, value }) => CURL_REMOTE_NAME_OPTIONS.has(name) || (CURL_FILE_OPTIONS.has(name) && value !== '-'));
+}
 
 /** Whether a wget run writes a file: it saves one unless it only checks the URL (`--spider`) or sends the file to stdout (`-O-`, `-qO-`, `-O -`, `--output-document=-`). */
 function wgetWrites(args) {
@@ -284,10 +323,10 @@ function wgetWrites(args) {
   return !args.some((arg, i) => /^-[A-Za-z]*O-$/.test(arg) || arg === '--output-document=-' || (/^(-[A-Za-z]*O|--output-document)$/.test(arg) && args[i + 1] === '-'));
 }
 
-/** Whether a download writes a file: wget (see wgetWrites), or curl with an option that saves one. */
+/** Whether a download writes a file: wget (see wgetWrites), or curl (see curlWrites). */
 function downloadWrites(c) {
   if (c.verb === 'wget') return wgetWrites(c.args);
-  return c.verb === 'curl' && c.args.some((arg) => CURL_OUTPUT_OPTION.test(arg));
+  return c.verb === 'curl' && curlWrites(c.args);
 }
 
 /** Whether an argument names the .omc directory or a path below it, which holds the rules file and the journal. */
