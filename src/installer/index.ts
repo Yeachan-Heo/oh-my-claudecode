@@ -411,8 +411,9 @@ function isShippedStandaloneHookPayload(targetPath: string, filename: string, lo
 }
 
 /**
- * Command names that OMC installed in earlier releases (hook files and the CLI). A path segment must equal one of these
- * exactly; a fragment such as "omc" inside my-omc-guard.mjs does not match.
+ * Basenames of OMC's CLI and hook scripts. Matched exactly, and only as the executable or as the script an interpreter
+ * runs from OMC's hooks directory. A fragment such as "omc" inside my-omc-guard.mjs does not match, and neither does a
+ * folder such as the "omc" in `git -C ~/dev/omc pull`.
  */
 const OMC_LEGACY_COMMAND_NAMES = new Set([
   'omc',
@@ -423,13 +424,29 @@ const OMC_LEGACY_COMMAND_NAMES = new Set([
   'omc-pre-tool-use.mjs',
 ]);
 
-/** The final segment of each path-like token of a lowercase command, e.g. `omc` for `/usr/local/bin/omc`. */
-function commandPathSegments(lowerCommand: string): string[] {
-  return lowerCommand
+/** Interpreters whose first argument is the script that runs, e.g. `node <script>`. */
+const COMMAND_INTERPRETERS = new Set(['node', 'node.exe', 'bun', 'deno', 'bash', 'sh', 'zsh']);
+
+function lastPathSegment(path: string): string {
+  return path.split(/[\\/]/).pop() ?? '';
+}
+
+/**
+ * Basenames that name a lowercase command: its executable, and the script an interpreter runs when that script sits in
+ * a Claude config hooks directory. Other arguments are not command names.
+ */
+function commandNameSegments(lowerCommand: string, inHooksDir: boolean): string[] {
+  const [executable, ...args] = lowerCommand
     .split(/\s+/)
     .map(token => token.replace(/["']/g, ''))
-    .filter(token => token.includes('/') || token.includes('\\'))
-    .map(token => token.split(/[\\/]/).pop() ?? '');
+    .filter(token => token.length > 0);
+  if (!executable) return [];
+  const names = [lastPathSegment(executable)];
+  const script = args.find(arg => !arg.startsWith('-'));
+  if (inHooksDir && COMMAND_INTERPRETERS.has(names[0]) && script) {
+    names.push(lastPathSegment(script));
+  }
+  return names;
 }
 
 /**
@@ -455,7 +472,7 @@ export function isOmcHook(command: string): boolean {
   if (containsHooksDir && hookFilenameMatch && OMC_HOOK_FILENAMES.has(hookFilenameMatch[1])) {
     return true;
   }
-  if (commandPathSegments(lowerCommand).some(segment => OMC_LEGACY_COMMAND_NAMES.has(segment))) {
+  if (commandNameSegments(lowerCommand, containsHooksDir).some(name => OMC_LEGACY_COMMAND_NAMES.has(name))) {
     return true;
   }
   return isShippedOmcHookPayloadCommand(command);
@@ -476,16 +493,15 @@ function isShippedOmcHookPayloadCommand(command: string): boolean {
 }
 
 /**
- * True when a hook command points into a Claude config hooks directory: the
- * resolved HOOKS_DIR, or a `claude*` config directory such as `.claude` or
- * `${CLAUDE_CONFIG_DIR:-$HOME/.claude}`. A bare `hooks/` segment is not enough,
- * so a project's own hooks/ directory is not taken for OMC's.
- * Handles both Unix and Windows separators.
+ * True when a hook command points into the Claude config hooks directory: the resolved HOOKS_DIR, or one of the literal
+ * forms the installer writes for the default directory (`~/.claude`, `$HOME/.claude`, `%USERPROFILE%\\.claude`,
+ * `${CLAUDE_CONFIG_DIR:-$HOME/.claude}`). Another directory, such as a foreign `hooks/` or a `claude*` profile, is not
+ * taken for OMC's even when the filename matches. Handles both Unix and Windows separators.
  */
 function isClaudeHooksDirCommand(lowerCommand: string): boolean {
   const forwardCommand = lowerCommand.replace(/\\/g, '/');
   return forwardCommand.includes(normalizePath(HOOKS_DIR).toLowerCase())
-    || /claude[^/]*\/hooks\//.test(forwardCommand);
+    || /(?:~|\$home|%userprofile%)\/\.claude\/hooks\/|\$\{claude_config_dir:-(?:~|\$home)\/\.claude\}\/hooks\//.test(forwardCommand);
 }
 
 function isStandaloneOmcHookCommand(command: string): boolean {

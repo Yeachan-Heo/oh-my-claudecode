@@ -125,8 +125,13 @@ describe('isOmcHook()', () => {
     expect(isOmcHook('node "%USERPROFILE%\\.claude\\hooks\\keyword-detector.mjs"')).toBe(true);
   });
 
-  it('recognises custom-profile hook paths by known filename', () => {
-    expect(isOmcHook('node "/tmp/custom-claude/hooks/keyword-detector.mjs"')).toBe(true);
+  it('does not recognise an OMC-named hook in a foreign claude-named hooks directory', () => {
+    expect(isOmcHook('node "/tmp/custom-claude/hooks/keyword-detector.mjs"')).toBe(false);
+    expect(isOmcHook('node "/tmp/custom-claude/hooks/omc-hook.mjs"')).toBe(false);
+  });
+
+  it('does not take a folder named omc for the OMC command', () => {
+    expect(isOmcHook('git -C ~/dev/omc pull')).toBe(false);
   });
 
   it('recognises CLAUDE_CONFIG_DIR-aware hook commands', () => {
