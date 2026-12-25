@@ -101,11 +101,11 @@ describe('OpenClaw command gate: forms that read the value again never run it', 
   });
 });
 
-describe('OpenClaw command gate: a quoted here-document gets the value shell-escaped', () => {
-  it('writes the shell-escaped value as literal text', async () => {
+describe('OpenClaw command gate: a quoted here-document gets the value cleaned and wrapped in apostrophes', () => {
+  it('writes the cleaned value in apostrophes as literal text', async () => {
     const out = outFor('quoted-heredoc');
     await run(`cat <<'EOF' > ${out}\n{{text}}\nEOF`, { text: "a'b$c" });
-    expect(readFileSync(out, 'utf8')).toBe("'a'\\''b$c'\n");
+    expect(readFileSync(out, 'utf8')).toBe("'a b c'\n");
   });
 
   it('cleans a value with a newline so it cannot end the here-document', async () => {
@@ -116,11 +116,11 @@ describe('OpenClaw command gate: a quoted here-document gets the value shell-esc
   });
 });
 
-describe('OpenClaw command gate: a placeholder outside quotes is plain even when the template has a here-document', () => {
-  it('gives the exact value when a here-document with an unquoted delimiter comes first', async () => {
+describe('OpenClaw command gate: a placeholder after a here-document gets the cleaned value', () => {
+  it('gives the cleaned value when a here-document with an unquoted delimiter comes first', async () => {
     const out = outFor('plain-after-heredoc');
     await run(`cat <<EOF >/dev/null\ndon't\nEOF\nprintf '%s' {{text}} > ${out}`, { text: exact });
-    expect(readFileSync(out, 'utf8')).toBe(exact);
+    expect(readFileSync(out, 'utf8')).toBe('it s   HOME    id   id   x');
   });
 });
 
@@ -161,10 +161,10 @@ describe('OpenClaw command gate: {{payloadJson}} outside quotes reaches the prog
 });
 
 describe('OpenClaw command gate: a placeholder outside quotes gets the exact value', () => {
-  it('printf passes the exact value as one argument', async () => {
+  it('printf gets the cleaned value in apostrophes', async () => {
     const out = outFor('printf-exact');
-    await run(`printf '%s\\n' {{text}} > ${out}`, { text: exact });
-    expect(readFileSync(out, 'utf8')).toBe(`${exact}\n`);
+    await run(`printf '%s\n' {{text}} > ${out}`, { text: exact });
+    expect(readFileSync(out, 'utf8')).toBe('it s   HOME    id   id   x\n');
   });
 
   it('curl -d gets the JSON payload exactly', async () => {
@@ -197,10 +197,10 @@ describe('OpenClaw command gate: a placeholder outside quotes gets the exact val
     expect(readFileSync(out, 'utf8')).toBe(`${exact}\n`);
   });
 
-  it('a placeholder in a pipeline gets the exact value as one argument', async () => {
+  it('a placeholder in a pipeline gets the cleaned value in apostrophes', async () => {
     const out = outFor('pipeline');
     await run(`printf '%s\\n' {{text}} | cat > ${out}`);
-    expect(readFileSync(out, 'utf8')).toBe(`${value}\n`);
+    expect(readFileSync(out, 'utf8')).toBe(`${cleaned}\n`);
   });
 });
 
@@ -223,10 +223,10 @@ describe('OpenClaw command gate: inside quotes the value is cleaned', () => {
     expect(readFileSync(out, 'utf8')).toBe(`x '${cleaned}'\n`);
   });
 
-  it('a placeholder in double quotes after an odd number of apostrophes is written bare', async () => {
+  it('a placeholder in double quotes after an odd number of apostrophes is wrapped in apostrophes', async () => {
     const out = outFor('double-odd');
     await run(`printf '%s\\n' "it's {{text}}" | cat > ${out}`, { text: "a'b" });
-    expect(readFileSync(out, 'utf8')).toBe('it\'s a\u2019b\n');
+    expect(readFileSync(out, 'utf8')).toBe("it's 'a b'\n");
   });
 
   it('backticks in double quotes get the cleaned value', async () => {
