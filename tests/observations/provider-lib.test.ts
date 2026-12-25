@@ -12,10 +12,7 @@ describe('provider/lib modules loaded by the observation code', () => {
     // scripts/pre-tool-enforcer.mjs and scripts/lib/read-dedup.mjs, hook scripts run from the source tree, and no src/ module imports
     // either of them (git grep), so no bundle entry of scripts/build-*.mjs reaches it. Its require resolves from scripts/lib/ at
     // runtime, so it is excluded here on purpose. A src/ import of it would make this exclusion wrong.
-    // batch-autocollect.mjs does not either: its only importer is scripts/lib/session-advisory.mjs, which
-    // scripts/session-start.mjs forks as a hook script run from the source tree, and no src/ module imports either
-    // of them, so no bridge/*.cjs bundle reaches it. Its require resolves from scripts/lib/ at runtime.
-    const NOT_BUNDLED = new Set(['read-budget-preflight.mjs', 'batch-autocollect.mjs']);
+    const NOT_BUNDLED = new Set(['read-budget-preflight.mjs']);
     const offenders = readdirSync(LIB)
       .filter(file => file.endsWith('.mjs') && !NOT_BUNDLED.has(file))
       .filter(file => /require\(['"]\.\.\/provider\//.test(readFileSync(join(LIB, file), 'utf8')));
