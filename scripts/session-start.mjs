@@ -2453,14 +2453,17 @@ async function main() {
     // After a compaction the rule files that Claude Code loaded natively are no longer in the context: clear the
     // InstructionsLoaded journal of this session (scripts/instructions-loaded-journal.mjs). Without it the injectors
     // inject as before.
+    // The rules the injectors already put into the context (the injected-rules state) are gone with the compaction too: clear it,
+    // or Cursor and Copilot rules are never injected again in this session (D194-N2).
     if (data.source === 'compact' && sessionId) {
       try {
-        const { clearInstructionsLoaded } = await import(
+        const { clearInstructionsLoaded, clearInjectedRules } = await import(
           pathToFileURL(join(getRuntimeBaseDir(), 'dist', 'hooks', 'rules-injector', 'index.js')).href
         );
         clearInstructionsLoaded(sessionId);
+        clearInjectedRules(sessionId);
       } catch {
-        // No dist build: the journal writer needs the same build, so there is no journal to clear.
+        // No dist build: the journal writer and the injectors need the same build, so there is nothing to clear.
       }
     }
 
