@@ -5,7 +5,7 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as L from '../../scripts/lib/jev-task-list.mjs';
 import { tasksCommand } from '../cli/commands/tasks.js';
 
@@ -59,6 +59,29 @@ describe('omc tasks export without a name', () => {
     const result = await tasksCommand(['export'], { cwd: CWD, processEnv: env(), settings: {}, session: sid, force: true });
 
     expect(result.code).toBe(0);
+    expect(readFileSync(todo(), 'utf8')).toContain('Alpha');
+    expect(readFileSync(todo(), 'utf8')).not.toContain('Moje notatki');
+  });
+
+  it('overwrites a hand-written TODO.md through the CLI parser when --force is given', async () => {
+    const sid = `s5959n2-tasks-cli-${process.pid}-${counter}`;
+    saveList(sid, [{ content: 'Alpha', status: 'pending' }]);
+    writeFileSync(todo(), 'Moje notatki\n');
+
+    vi.stubEnv('OMC_CLI_SKIP_PARSE', '1');
+    const { buildProgram } = await import('../cli/index.js');
+    vi.unstubAllEnvs();
+    vi.stubEnv('OMC_TASK_LIST', '1');
+    vi.stubEnv('OMC_TASK_LIST_LOG_DIR', LOGS);
+    vi.spyOn(process, 'cwd').mockReturnValue(CWD);
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      await buildProgram().parseAsync(['node', 'omc', 'tasks', 'export', '--force', '-s', sid], { from: 'node' });
+    } finally {
+      vi.unstubAllEnvs();
+      vi.restoreAllMocks();
+    }
+
     expect(readFileSync(todo(), 'utf8')).toContain('Alpha');
     expect(readFileSync(todo(), 'utf8')).not.toContain('Moje notatki');
   });
