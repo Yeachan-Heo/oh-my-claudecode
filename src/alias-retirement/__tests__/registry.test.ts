@@ -216,6 +216,8 @@ describe('alias-retirement registry', () => {
     // Raised 192 -> 195 canonical when memory-review shipped as a real skill
     // directory; an addition, not an alias retirement.
     // Raised 195 -> 206 canonical when bash-stats shipped as a real skill.
+    // Raised 192 -> 194 canonical when knowledge-agent and contribute-fix shipped as real skill
+    // directories; an addition, not an alias retirement.
     const all = createBuiltinSkills();
     // Raised 195 -> 206 canonical when contribute-fix shipped as a real skill
     // directory; this is an addition, not an alias retirement.
