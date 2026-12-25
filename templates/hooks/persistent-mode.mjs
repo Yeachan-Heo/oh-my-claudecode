@@ -1893,7 +1893,11 @@ async function main() {
 
           skillState.state.reinforcement_count = count + 1;
           skillState.state.last_checked_at = new Date().toISOString();
-          writeJsonFile(skillState.path, skillState.state);
+          // Block only once the count is saved: if the write fails, the next Stop would block again past the limit.
+          if (!writeJsonFile(skillState.path, skillState.state)) {
+            console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+            return;
+          }
 
           const skillName = skillState.state.skill_name || "unknown";
           let reason = `[SKILL ACTIVE: ${skillName}] The "${skillName}" skill is still executing (reinforcement ${count + 1}/${maxReinforcements}). Continue working on the skill's instructions. Do not stop until the skill completes its workflow.`;
