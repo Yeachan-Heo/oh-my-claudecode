@@ -139,7 +139,7 @@ Fires when the user submits a prompt.
 | Script | Role | Timeout |
 |--------|------|---------|
 | `keyword-detector.mjs` | Detects magic keywords and invokes the corresponding skill | 30s outer host fuse; 8s trusted Worker limit |
-| `skill-injector.mjs` | Injects skill prompts, and the media context when `OMC_MEDIA_UNDERSTANDING=1` and, when its switches are set, the top-of-mind block, and the reply references when `OMC_MESSAGE_REF=1` (see below) | 120s outer host fuse; 12s trusted Worker limit, lifted to 120s while `OMC_MEDIA_UNDERSTANDING=1` |
+| `skill-injector.mjs` | Injects skill prompts, and the media context when `OMC_MEDIA_UNDERSTANDING=1` and, when its switches are set, the top-of-mind block (see below) | 120s outer host fuse; 12s trusted Worker limit, lifted to 120s while `OMC_MEDIA_UNDERSTANDING=1` |
 
 Runs on all user input (`matcher: "*"`). When the keyword detector finds keywords like "ralph" or "autopilot", it injects the corresponding skill invocation instruction via `additionalContext`. Parallel work is invoked explicitly with `/oh-my-claudecode:team` and is not auto-detected. The off-record switch (`omc: off-record`, `omc: on-record`) works only with the plugin: the standalone copy of this hook answers either command with a systemMessage that the switch did not start (see `docs/JEV.md`, Off-record sessions).
 
