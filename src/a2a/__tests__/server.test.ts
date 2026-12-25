@@ -49,6 +49,16 @@ describe('A2A server contract', () => {
     expect(core).toHaveBeenCalledTimes(1);
   });
 
+  it('answers 413 to a body over the limit, on a live socket', async () => {
+    const response = await fetch(`${server!.url}${A2A_PATH}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: 'x'.repeat(1024 * 1024 + 1),
+    });
+    expect(response.status).toBe(413);
+    expect(await response.json()).toEqual({ error: 'body-too-large' });
+  });
+
   it('serves the legacy method name the same way', async () => {
     const legacy = await rpc(
       server!.url,
