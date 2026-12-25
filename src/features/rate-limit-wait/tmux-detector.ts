@@ -1253,6 +1253,47 @@ function windowsShellScript(name: string, commandLine: string): string | null {
   return file === -1 ? null : (words[file + 1] ?? null);
 }
 
+/**
+ * Whether the shell was started with a script or a `-c` command, not as a plain interactive shell. Arguments are read from the
+ * start. `-i` (also inside a cluster such as `-ci`) and `--rcfile`, `--init-file`, `--emulate` mean an interactive shell. `-o`,
+ * `+o`, `-O` and `+O` take the next argument as their value (`-euo pipefail` included), which is skipped and not read as a
+ * script. Any child of such a shell counts as its provider, so a background job of the shell counts too.
+ */
+function shellRunsCommand(shellPid: string): boolean {
+  const argv = execFileSync('ps', ['-o', 'args=', '-p', shellPid], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+    timeout: 3000,
+  })
+    .trim()
+    .split(/\s+/)
+    .slice(1);
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    // The first operand that is not an option is the script the shell runs.
+    if (!/^[-+]/.test(arg)) return true;
+    if (/^--(rcfile|init-file|emulate)(=|$)/.test(arg)) return false;
+    if (arg.startsWith('--')) continue;
+    const letters = arg.slice(1);
+    if (letters.includes('i')) return false;
+    if (arg.startsWith('-') && letters.includes('c')) return true;
+    // -o and -O take the next argument as their value, so that argument is not read as a script.
+    if (/[oO]/.test(letters)) i += 1;
+  }
+  return false;
+}
+
+/** Whether any process has the shell as its parent. */
+function shellHasChild(shellPid: string): boolean {
+  return execFileSync('ps', ['-A', '-o', 'ppid='], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+    timeout: 3000,
+  })
+    .split('\n')
+    .some((line) => line.trim() === shellPid);
+}
+
 /** True when a job other than the shell itself holds the terminal of the pane's shell; null when ps cannot tell. */
 function shellHasForegroundJob(shellPid: string): boolean | null {
   if (!/^\d+$/.test(shellPid)) {
@@ -1270,7 +1311,10 @@ function shellHasForegroundJob(shellPid: string): boolean | null {
       return null;
     }
     // tpgid is -1 when the process has no controlling terminal.
-    return Number(tpgid) < 0 ? null : tpgid !== pgid;
+    if (Number(tpgid) < 0) return null;
+    if (tpgid !== pgid) return true;
+    // A script or `-c` shell runs its child in its own group, so the terminal's group does not show the child.
+    return shellRunsCommand(shellPid) && shellHasChild(shellPid);
   } catch {
     return null;
   }

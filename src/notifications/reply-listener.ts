@@ -47,6 +47,7 @@ import {
   sendToPaneOutcome,
   isTmuxAvailable,
   listTmuxPanesStrict,
+  providerRunningInPane,
   type PaneSendOutcome,
 } from "../features/rate-limit-wait/tmux-detector.js";
 import {
@@ -173,6 +174,8 @@ import {
 import { getReplyConfig, parseMentionAllowedMentions } from "./config.js";
 import { loadSecretsHelper } from "./secrets-helper.js";
 import { keyShapesEnabled, redactedPrefix, redactedPreview, redactTokens } from "./redact.js";
+import { paneAcceptsReply } from "../team/pane-readiness.js";
+import { INGRESS_MAX_ATTEMPTS } from "./ingress-queue.js";
 import {
   getProcessStartIdentity,
   isProcessAlive,
@@ -365,6 +368,8 @@ export interface ReplyListenerDaemonConfig extends ReplyConfig {
   slackSigningSecret?: string;
   /** Authorized Slack user IDs for reply injection (empty = all channel users allowed) */
   authorizedSlackUserIds: string[];
+  /** Authorized Telegram user IDs for reply injection (fail-closed when empty) */
+  authorizedTelegramUserIds?: string[];
   /** Feishu / Lark app credentials and group chat (OMC_FEISHU=1 only) */
   feishuAppId?: string;
   feishuAppSecret?: string;
@@ -1800,6 +1805,18 @@ export async function injectReplyIntoHerdrPane(
   const steps = buildReplyInjectionSteps(text, platform, config, mapping);
   const preview = steps.find((step) => step.kind === "literal")?.value ?? "";
 
+  // A Herdr pane whose agent has exited shows its shell; Herdr tells whether the agent still runs.
+  let running = false;
+  try {
+    running = await isHerdrWorkerAlive(paneId);
+  } catch {
+    running = false;
+  }
+  if (!running || !paneAcceptsReply(content, mapping?.event === "ask-user-question")) {
+    log(`WARN: Herdr pane ${paneId} is not at the agent input field. Skipping injection.`);
+    return false;
+  }
+
   try {
     await herdrSendPrompt(paneId, preview);
     log(
@@ -1871,6 +1888,37 @@ export async function sendInterruptToPane(paneId: string): Promise<boolean> {
   }
 }
 
+/** The chat text for a reply the pane did not take. After an `unconfirmed` send, part of it may have been typed. */
+export function replyRefusalText(outcome: PaneSendOutcome): string {
+  return outcome === "unconfirmed"
+    ? "Part of your reply may have reached the agent. Check the agent's panel before sending it again."
+    : "Your reply was not delivered to the agent. Send it again when the agent is idle.";
+}
+
+/** Tells the chat of a queued reply that the pane did not take it. Only Telegram chats are told so far. */
+async function refuseIngress(
+  config: ReplyListenerDaemonConfig,
+  payload: IngressPayload,
+  outcome: PaneSendOutcome,
+): Promise<void> {
+  if (payload.platform === "telegram") {
+    await sendTelegramReply(config, Number(payload.messageRef), replyRefusalText(outcome));
+  }
+}
+
+/** Sends one reply and reports its outcome; `unconfirmed` means some keys were typed into the pane. */
+export async function injectReplyResult(
+  paneId: string,
+  text: string,
+  platform: string,
+  config: ReplyListenerDaemonConfig,
+  mapping?: SessionMapping,
+): Promise<PaneSendOutcome> {
+  return injectReplyOutcome(paneId, text, platform, config, mapping, (pane, value) =>
+    sendToPane(pane, value, true) ? "delivered" : "not_attempted",
+  );
+}
+
 /** Sends one reply; `sendText` types the text into a tmux pane and reports how far it got. */
 async function injectReplyOutcome(
   paneId: string,
@@ -1905,6 +1953,16 @@ async function injectReplyOutcome(
   }
 
   if (interrupt) return sendInterrupt();
+
+  // Type only into a pane whose agent still runs: a pane whose agent exited shows its shell, which the screen
+  // cannot tell apart. A trust prompt or a choice dialog gets no reply, except the ask-user-question dialog that the reply answers.
+  if (
+    providerRunningInPane(paneId) !== true ||
+    !paneAcceptsReply(content, mapping?.event === "ask-user-question")
+  ) {
+    log(`WARN: Pane ${paneId} is not at the agent input field. Skipping injection.`);
+    return "not_attempted";
+  }
 
   const steps = buildReplyInjectionSteps(text, platform, config, mapping);
   const preview = steps.find((step) => step.kind === "literal")?.value ?? "";
@@ -2067,8 +2125,17 @@ async function replyToTelegramMessage(
       replyReq.end();
     });
   } catch (e) {
-    log(`WARN: Failed to send confirmation reply: ${e}`);
+    log(`WARN: Failed to send Telegram reply: ${e}`);
   }
+}
+
+/** Posts `body` as a reply to a Telegram message. Non-critical: a failure is logged and the caller's result stands. */
+async function sendTelegramReply(
+  config: ReplyListenerDaemonConfig,
+  messageId: number,
+  body: string,
+): Promise<void> {
+  await replyToTelegramMessage(config, { chat_id: config.telegramChatId, text: body, reply_to_message_id: messageId });
 }
 
 /**
@@ -2218,9 +2285,14 @@ export async function drainIngressQueue(
     );
     if (outcome === "unconfirmed") {
       log(`WARN: Reply for pane ${payload.paneId} may have reached the pane, not retried`);
+      await refuseIngress(config, payload, outcome);
       return "dead";
     }
-    if (outcome !== "delivered") return "retry";
+    if (outcome !== "delivered") {
+      // The row goes dead after its last attempt, so the chat hears about the refusal once.
+      if (row.attempts + 1 >= INGRESS_MAX_ATTEMPTS) await refuseIngress(config, payload, outcome);
+      return "retry";
+    }
     state.messagesInjected++;
     if (payload.voice && payload.mapping) {
       state.voiceOrigin = { at: new Date().toISOString(), sessionId: payload.mapping.sessionId };
@@ -2658,6 +2730,19 @@ export async function pollTelegram(
         continue;
       }
 
+      // Filter: sender is in authorizedTelegramUserIds. A private chat (from.id equals chat.id) needs no list.
+      // In a group an empty list rejects every sender, and the rejection is logged.
+      const authorizedIds = config.authorizedTelegramUserIds ?? [];
+      const privateChat = msg.from !== undefined && msg.from.id === msg.chat.id;
+      if (!msg.from || !(privateChat || authorizedIds.includes(String(msg.from.id)))) {
+        if (authorizedIds.length === 0) {
+          log("WARN: Telegram group message ignored: authorizedTelegramUserIds is empty (set OMC_REPLY_TELEGRAM_USER_IDS).");
+        }
+        state.telegramLastUpdateId = update.update_id;
+        writeDaemonState(state);
+        continue;
+      }
+
       noteObservedContact({
         platform: "telegram",
         kind: Number(msg.chat.id) < 0 ? "group" : "peer",
@@ -2792,19 +2877,21 @@ export async function pollTelegram(
 
       // Inject reply
       const injectedAt = Date.now();
-      const success = await injectReply(
+      const outcome = await injectReplyResult(
         mapping.tmuxPaneId,
         text,
         "telegram",
         config,
         mapping,
       );
-      if (success) {
+      if (outcome === "delivered") {
         state.messagesInjected++;
 
         await acknowledgeTelegramInjection(config, msg.message_id, text);
         followPhaseReactions(config, "telegram", String(msg.message_id), mapping, injectedAt, text);
       } else {
+        // The sender learns that the reply did not reach the agent, through the same chat path as the confirmation.
+        await sendTelegramReply(config, msg.message_id, replyRefusalText(outcome));
         state.errors++;
       }
     }
@@ -3101,13 +3188,14 @@ async function handleTelegramMedia(
     return;
   }
   const injectedAt = Date.now();
-  const success = await injectReply(mapping.tmuxPaneId, text, "telegram", config, mapping);
-  if (success) {
+  const outcome = await injectReplyResult(mapping.tmuxPaneId, text, "telegram", config, mapping);
+  if (outcome === "delivered") {
     state.messagesInjected++;
     writeDaemonState(state);
     await acknowledgeTelegramInjection(config, messageId, text);
     followPhaseReactions(config, "telegram", String(messageId), mapping, injectedAt, text);
   } else {
+    await sendTelegramReply(config, messageId, replyRefusalText(outcome));
     state.errors++;
     writeDaemonState(state);
   }
@@ -3166,14 +3254,15 @@ async function handleTelegramVoice(
       });
     } else {
       const injectedAt = Date.now();
-      const success = await injectReply(mapping.tmuxPaneId, text, "telegram", config, mapping);
-      if (success) {
+      const outcome = await injectReplyResult(mapping.tmuxPaneId, text, "telegram", config, mapping);
+      if (outcome === "delivered") {
         state.messagesInjected++;
         state.voiceOrigin = { at: new Date().toISOString(), sessionId: mapping.sessionId };
         writeDaemonState(state);
         await acknowledgeTelegramInjection(config, messageId, text);
         followPhaseReactions(config, "telegram", String(messageId), mapping, injectedAt, text);
       } else {
+        await sendTelegramReply(config, messageId, replyRefusalText(outcome));
         state.errors++;
       }
     }

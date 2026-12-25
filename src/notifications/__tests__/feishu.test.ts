@@ -31,7 +31,8 @@ vi.mock("../lark-consume.js", async (importOriginal) => ({
 }));
 vi.mock("../../features/rate-limit-wait/tmux-detector.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../features/rate-limit-wait/tmux-detector.js")>()),
-  capturePaneContent: vi.fn(() => "> prompt"),
+  providerRunningInPane: vi.fn(() => true),
+  capturePaneContent: vi.fn(() => "Claude Code session output\n" + "─".repeat(40) + "\n❯ \n" + "─".repeat(40) + "\n"),
   sendToPane: vi.fn(() => true),
 }));
 // The real decision writer runs; the spy only records the calls

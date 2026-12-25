@@ -459,7 +459,7 @@ describe("reply-listener", () => {
       // Channel notification is in try/catch
       expect(source).toContain("Failed to send injection channel notification");
       // Telegram confirmation is in try/catch
-      expect(source).toContain("Failed to send confirmation reply");
+      expect(source).toContain("Failed to send Telegram reply");
     });
 
     it("feedback uses 5-second timeout", () => {
@@ -503,8 +503,8 @@ describe("reply-listener", () => {
 
       // Confirmation/feedback code is inside "if (success)" blocks
       // The else blocks only increment error counters
-      // A match stops at the next "if (success)" and at "} else", so the injectReply log branch (no counter, then else) is not joined to the ingress counter, while nested braces inside a block are allowed
-      const successPattern = /if \(success\) \{(?:(?!if \(success\)|\} else)[\s\S])*?messagesInjected/g;
+      // A match stops at the next delivery block and at "} else", so the injectReply log branch (no counter, then else) is not joined to the ingress counter, while nested braces inside a block are allowed
+      const successPattern = /if \((?:success|outcome === "delivered")\) \{(?:(?!if \((?:success|outcome === "delivered")\)|\} else)[\s\S])*?messagesInjected/g;
       const successBlocks = source.match(successPattern);
       expect(successBlocks).not.toBeNull();
       expect("if (success) { if (x) { y(); } state.messagesInjected++; } else { z(); }".match(successPattern)).toHaveLength(1);
@@ -624,9 +624,9 @@ describe("reply-listener", () => {
       );
 
       // Telegram sendMessage body should not reference discordMention
-      // Find the Telegram reply body - it uses a simple text string
+      // Find the Telegram confirmation call - it passes the confirmation text to sendTelegramReply
       const telegramReplyMatch = source.match(
-        /text:\s*replyConfirmationText\(text\)/g,
+        /sendTelegramReply\(config, messageId, replyConfirmationText\(text\)\)/g,
       );
       expect(telegramReplyMatch).not.toBeNull();
       // Should have exactly 1 match (Telegram only; Discord now uses template)
