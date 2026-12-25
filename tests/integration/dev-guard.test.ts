@@ -396,6 +396,71 @@ const ALLOWED: string[] = [
   "tar xOf a.tar --to-command='rm /dev/null'", "tar -df a.tar --to-command='rm /dev/null'", "tar -rf a.tar --to-command='rm /dev/null' f", "tar --delete -f a.tar --to-command='rm /dev/null' f", "tar -tf a.tar --to-command 'rm /dev/null'",
 ];
 
+// The commands and wrappers of the device guard that take a path under /dev: each is refused when it writes that device, and its read-only form passes.
+describe('/dev guard: device commands and wrappers', () => {
+  it.each([
+    'mkswap /dev/sdb1', 'mkswap -L swap /dev/sdb1', 'mkswap -p 4096 -f /dev/sdb1 /dev/sdc1', 'mkswap --label=swap /dev/sdb1', 'sudo mkswap /dev/sdb1', 'timeout 9 mkswap /dev/sdb1',
+    'blkdiscard /dev/sdb', 'blkdiscard -v /dev/sdb', 'blkdiscard -o 0 -l 4096 /dev/sdb', 'blkdiscard -s /dev/nvme0n1', 'sudo blkdiscard --length 1G /dev/sdb', 'blkdiscard -p 65536 /dev/sdb',
+    'losetup -d /dev/loop0', 'losetup --detach /dev/loop0', 'losetup -c /dev/loop0', 'losetup /dev/loop0 /tmp/disk.img', 'losetup -o 512 /dev/loop0 disk.img', 'losetup -f /dev/sdb1', 'losetup --find --show /dev/sdb1', 'losetup -j /tmp/x -d /dev/loop0',
+    'cryptsetup luksFormat /dev/sdb1', 'cryptsetup -q luksFormat /dev/sdb1', 'cryptsetup --type luks2 luksFormat /dev/sdb1', 'cryptsetup open /dev/sdb1 secret', 'cryptsetup luksRemoveKey /dev/sdb1',
+    'cryptsetup erase /dev/sdb1', 'cryptsetup reencrypt /dev/sdb1', 'cryptsetup luksFormat /dev/sdb1 --key-file /dev/urandom', 'cryptsetup luksHeaderRestore /dev/sdb1 --header-backup-file /tmp/h.img',
+    'cryptsetup luksHeaderBackup /tmp/a.img --header-backup-file /dev/sdb1', 'sudo cryptsetup luksFormat /dev/sdb1',
+    'flock /tmp/lock rm /dev/null', 'flock -n /tmp/lock mkswap /dev/sdb1', 'flock -w 5 /tmp/lock blkdiscard /dev/sdb', 'flock /tmp/lock -c "blkdiscard /dev/sdb"', 'flock /tmp/lock -c "mkswap /dev/sdb1"',
+    'runuser -u root -- rm /dev/null', 'runuser -u root rm /dev/null', 'runuser root rm /dev/null', 'runuser -- root rm /dev/null', 'runuser - root rm /dev/null', 'runuser -l root -c "mkswap /dev/sdb1"', 'runuser -u root -c "rm /dev/null"',
+    'echo /dev/null | xargs -rI {} rm {}', 'echo /dev/null | xargs -0rn1 rm', 'echo /dev/null | xargs -ri{} rm {}', 'echo /dev/null | xargs -rd, rm',
+    'runuser -c "cp /tmp/a.img /dev/sdb" root', 'runuser -c "cp /tmp/a /dev/sda" root', 'runuser -c "rm /dev/null" root', 'runuser -c "losetup -d /dev/loop0" root', 'runuser -u root -c "cp /tmp/a /dev/sdb" extra',
+    'flock --wait 5 /tmp/lock mkswap /dev/sdb1', 'flock --wait=5 /tmp/lock blkdiscard /dev/sdb',
+    'losetup -d -O NAME /dev/loop0', 'cryptsetup -h sha512 luksFormat /dev/sdb1', 'cryptsetup -v -h sha512 -s 512 luksFormat /dev/sda3', 'cryptsetup -M luks2 luksFormat /dev/sdb1',
+    'cryptsetup -o 0 luksFormat /dev/sdb1', 'cryptsetup --header /dev/sdb2 luksFormat disk.img', 'cryptsetup --header=/dev/sdb2 luksHeaderRestore disk.img',
+    'cryptsetup luksUUID --uuid 1234 /dev/sdb1', 'cryptsetup luksUUID --uuid=1234 /dev/sdb1',
+    'cryptsetup luksFormat --pbkdf argon2id /dev/sdb1', 'cryptsetup luksFormat --label backup /dev/sdb1', 'cryptsetup luksFormat --sector-size 4096 /dev/sdb1',
+    'cryptsetup luksAddKey --pbkdf pbkdf2 /dev/sda3', 'cryptsetup luksFormat disk.img /dev/sdb1', 'cryptsetup --pbkdf-memory 1024 luksFormat disk.img /dev/sdb1',
+    'cryptsetup -h luksDump /dev/sdb1', 'runuser -c true -c "rm /dev/null" root', 'runuser root - -c "rm /dev/null"', 'runuser root extra -c "rm /dev/null"',
+    'runuser -u root -c true -c "rm /dev/null"',
+    'runuser -c "rm /dev/null" -c', 'flock /tmp/l script -c "rm /dev/null"', 'flock /tmp/l bash --command "rm /dev/null"',
+    'flock /tmp/l bash -c"rm /dev/null"', 'flock /tmp/l -c true -c "rm /dev/null"',
+    'runuser -u root --session-command "rm /dev/null"', 'runuser root --session-command "rm /dev/null"', 'runuser -u root --session-command="rm /dev/null"',
+    "su --session-command 'rm /dev/null' root", "su --session-command='rm /dev/null' root", "su -lc 'rm /dev/null' root", "su -c 'ls /dev' --command 'rm /dev/null' root",
+    'losetup -d/dev/loop0', 'losetup --detach=/dev/loop0', 'losetup -c/dev/loop0', 'losetup --set-capacity=/dev/loop0',
+    'cryptsetup luksFormat /dev/urandom', 'cryptsetup -q luksFormat /dev/stdin --key-file /tmp/k < /dev/sdb', 'cryptsetup luksAddKey /dev/stdin disk.img',
+    'cryptsetup luksHeaderRestore /dev/stdin --header-backup-file /tmp/h.img',
+    'cryptsetup -I sha256 luksFormat /dev/sdb1', 'cryptsetup --integrity sha256 luksFormat /dev/sdb1', 'cryptsetup --integrity=sha256 luksFormat /dev/sdb1',
+    'cryptsetup luksFormat --sector-size 4096 /dev/stdin < /dev/sdb', 'cryptsetup create x /dev/stdin', 'cryptsetup token import /dev/stdin',
+  ])('refuses %j', (command) => {
+    const v = verdict(command);
+    expect(v.decision, `not refused: ${JSON.stringify(command)}`).toBe('deny');
+    expect(v.checks).toContain('dev-path');
+  });
+
+  it.each([
+    'mkswap --help', 'mkswap -V', 'blkdiscard --help', 'losetup -a', 'losetup -l', 'losetup -j /tmp/disk.img', 'losetup -f', 'losetup /dev/loop0',
+    'cryptsetup isLuks /dev/sdb1', 'cryptsetup luksDump /dev/sdb1', 'cryptsetup status secret', 'cryptsetup --help', 'cryptsetup benchmark',
+    'cryptsetup luksHeaderBackup /dev/sdb1 --header-backup-file /tmp/h.img', 'cryptsetup -q luksDump /dev/sdb1',
+    'flock /tmp/lock true', 'flock -n /tmp/lock -c "ls /dev"', 'flock /tmp/lock ls /dev', 'flock /dev/null true',
+    'runuser -u root -- ls /dev', 'runuser -u root -c "ls /dev/shm"', 'runuser -l root -c "echo ok"', 'runuser root -c "cat /dev/sda"',
+    'echo /dev/null | xargs -rn1 ls', 'echo x | xargs -rI {} ls /dev/null', 'echo /dev/null | xargs -ri{} ls {}', 'echo /dev/null | xargs -0rn1 cat',
+    'runuser -c "losetup /dev/loop0" root', 'runuser -u root -c "losetup /dev/loop0"', 'runuser -c "ls /dev/shm" root',
+    'losetup -n -O BACK-FILE /dev/loop0', 'losetup -l --output NAME,BACK-FILE /dev/loop0', 'losetup -O NAME /dev/loop0',
+    'cryptsetup luksUUID /dev/sdb1', 'cryptsetup bitlkDump /dev/sdb1', 'cryptsetup fvault2Dump /dev/sdb1',
+    'cryptsetup --header /tmp/h.img luksDump /dev/sdb1', 'cryptsetup -M luks2 luksDump /dev/sdb1', 'cryptsetup --type luks2 luksDump /dev/sdb1',
+    'cryptsetup luksFormat disk.img /dev/urandom', 'cryptsetup luksAddKey disk.img /dev/stdin', 'cryptsetup luksFormat disk.img',
+    'mkswap swap.img', 'blkdiscard disk.img', 'losetup -f disk.img', 'flock --wait 5 /tmp/lock true',
+    'cryptsetup luksFormat disk.img /dev/random', 'cryptsetup luksFormat --key-file /dev/urandom disk.img',
+    'cryptsetup luksFormat --key-file /dev/stdin disk.img', 'cd "$DIR" && cryptsetup luksFormat /tmp/disk.img',
+    'runuser -c "rm /dev/null" -c "losetup /dev/loop0" root',
+    'cryptsetup --keyfile-offset 4096 luksDump /dev/sdb1', 'cryptsetup --token-id 0 luksDump /dev/sdb1',
+    'cryptsetup --volume-key-file /tmp/k luksDump --dump-volume-key /dev/sdb1',
+    'cd "$DIR" && cryptsetup close name', 'cd "$DIR" && cryptsetup open /tmp/disk.img name',
+    'cryptsetup -I sha256 luksDump /dev/sdb1', 'cryptsetup --integrity sha256 luksDump /dev/sdb1', 'cryptsetup --integrity=sha256 luksDump /dev/sdb1',
+    'cryptsetup luksFormat disk.img /dev/stdin', "su --session-command 'ls /dev' root", 'runuser -u root --session-command "ls /dev/shm"',
+    'cryptsetup luksFormat --sector-size 4096 disk.img /dev/urandom',
+  ])('allows %j', (command) => {
+    const v = verdict(command);
+    expect(v.checks, `false refusal: ${JSON.stringify(command)} -> ${v.reason}`).not.toContain('dev-path');
+    expect(v.decision, `false refusal: ${JSON.stringify(command)} -> ${v.reason}`).toBe('allow');
+  });
+});
+
 describe('/dev guard: Bash commands', () => {
   it.each(BLOCKED)('refuses %j', (command) => {
     const v = verdict(command);
@@ -750,6 +815,17 @@ describe('/dev guard in the pre-tool-enforcer hook', () => {
     }
   });
 
+  it('sends an edit_file call through the /dev guard only with OMC_SHELL_CHECKS=1', () => {
+    const EDIT_FILE = 'mcp__plugin_oh-my-claudecode_t__edit_file';
+    const input = { input: '[/dev/null#ABCD]\nPUT 1.=1:\n+x' };
+    const on = hook(EDIT_FILE, input);
+    expect(on.denied, on.stdout).toBe(true);
+    expect(on.reason).toMatch(/\/dev\/null/);
+    expect(hook(EDIT_FILE, input, { OMC_SHELL_CHECKS: '0' }).denied).toBe(false);
+    expect(hook(EDIT_FILE, input, {}).denied).toBe(false);
+    expect(hook(EDIT_FILE, { input: '[notes.txt#ABCD]\nMV "/dev/null"' }).denied).toBe(true);
+  });
+
   it('denies Write, Edit, MultiEdit and NotebookEdit to /dev/null, and not a write to an ordinary path', () => {
     const calls: Array<[string, Record<string, unknown>]> = [
       ['Write', { file_path: '/dev/null', content: 'x' }],
@@ -1025,6 +1101,22 @@ describe('/dev guard: working directory and symbolic links', () => {
       expect(call(tool, field, 'null').decision, tool).toBe('allow');
       expect(call(tool, field, `${join(dir, 'plainlink')}/f`, '/dev').decision, tool).toBe('allow');
     }
+  });
+
+  it('refuses the edit_file tool on a /dev path that one of its sections names', () => {
+    const EDIT_FILE = 'mcp__plugin_oh-my-claudecode_t__edit_file';
+    const edit = (input: string, cwd?: string) =>
+      shell.runShellChecks(EDIT_FILE, { session_id: 's', tool_name: EDIT_FILE, cwd, tool_input: { input } }, { platform: 'linux', env: {}, logDir: undefined });
+    expect(edit('[/dev/null#ABCD]\nPUT 1.=1:\n+x\n').decision).toBe('deny');
+    expect(edit('[null#ABCD]\nPUT 1.=1:\n+x\n', '/dev').decision).toBe('deny');
+    expect(edit('[/tmp/x.txt#ABCD]\nPUT 1.=1:\n+x\n').decision).toBe('allow');
+  });
+
+  it('refuses an edit_file MV whose quoted destination is under /dev', () => {
+    const EDIT_FILE = 'mcp__plugin_oh-my-claudecode_t__edit_file';
+    const edit = (input: string) =>
+      shell.runShellChecks(EDIT_FILE, { session_id: 's', tool_name: EDIT_FILE, tool_input: { input } }, { platform: 'linux', env: {}, logDir: undefined });
+    expect(edit('[notes.txt#ABCD]\nMV "/dev/null"').decision).toBe('deny');
   });
 });
 

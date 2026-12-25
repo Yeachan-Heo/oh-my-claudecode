@@ -4,18 +4,19 @@
  * compressed tool result: its marker names the sha12 that output_fetch reads back.
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { execFileSync } from 'node:child_process';
 
 import { add, closeStore, openStore } from '../../scripts/lib/fts-store.mjs';
 import { compressedMarker } from '../../scripts/lib/tool-output-compress.mjs';
 // @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
 import { composeToolOutput } from '../../scripts/post-tool-verifier.mjs';
 import { buildAllTools, getEnabledTools, type ToolDef } from '../mcp/tool-registry.js';
-import { getOmcRoot, validateWorkingDirectory } from '../lib/worktree-paths.js';
+import { clearWorktreeCache, getOmcRoot, validateWorkingDirectory } from '../lib/worktree-paths.js';
+import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 
 const SWITCHES = ['OMC_STATE_DIR', 'OMC_OUTPUT_INDEX', 'OMC_DISABLE_TOOLS', 'OMC_COMPRESS_OUTPUT', 'OMC_COMPRESS_TOOLS'] as const;
 const HOOK_PATH = fileURLToPath(new URL('../../scripts/post-tool-verifier.mjs', import.meta.url));
@@ -199,6 +200,19 @@ describe('output_fetch: slices, patterns and the bound of a reply', () => {
     const reply = await call('output_fetch', { sha: 'xyz' });
     expect(reply.isError).toBe(true);
   });
+
+  it('reads a sha given as the output:<sha> ref that recall_search names', async () => {
+    const sha = indexEntry({ sourceKey: 'ref-prefix', kind: 'tool:Grep', tool: 'Grep', text: 'refmarker-5520 in src/b.ts' });
+    const reply = await call('output_fetch', { sha: `output:${sha}` });
+    expect(reply.isError).toBeUndefined();
+    expect(replyText(reply)).toContain(`sha=${sha}`);
+  });
+
+  it('refuses a pattern with a nested quantifier instead of running it over the stored lines', async () => {
+    const sha = indexEntry({ sourceKey: 'nested-pattern', kind: 'tool:Bash', tool: 'Bash', text: 'aaaa line' });
+    const reply = await call('output_fetch', { sha, pattern: '(a+)+$' });
+    expect(reply.isError).toBe(true);
+  });
 });
 
 describe('output_search: sources, limit and the bound of a reply', () => {
@@ -224,11 +238,16 @@ describe('output_search: sources, limit and the bound of a reply', () => {
 
   it('returns at most limit hits, and at most 8 of them', async () => {
     for (let i = 0; i < 9; i += 1) {
-      indexEntry({ sourceKey: `bulk-${i}`, kind: 'tool:Grep', tool: 'Grep', text: `bulkword line ${i} ${'y'.repeat(1400)}` });
+      indexEntry({ sourceKey: `bulk-${i}`, kind: 'tool:Grep', tool: 'Grep', text: `bulkword line ${i}` });
     }
-    const reply = await call('output_search', { query: 'bulkword', limit: 8 });
-    expect(reply.isError).toBeUndefined();
-    expect(bytes(replyText(reply))).toBeLessThanOrEqual(REPLY_MAX_BYTES);
+    // Each hit starts a block with its sha: count the blocks, not the bytes, so the size bound cannot decide the count.
+    const hitsOf = (reply: Reply) => replyText(reply).match(/^\[\d+\] sha=/gm)?.length ?? 0;
+    const eight = await call('output_search', { query: 'bulkword', limit: 8 });
+    expect(eight.isError).toBeUndefined();
+    expect(bytes(replyText(eight))).toBeLessThanOrEqual(REPLY_MAX_BYTES);
+    expect(hitsOf(eight)).toBe(8);
+    expect(hitsOf(await call('output_search', { query: 'bulkword', limit: 2 }))).toBe(2);
+    expect(hitsOf(await call('output_search', { query: 'bulkword' }))).toBe(8);
     expect((await call('output_search', { query: 'bulkword', limit: 9 })).isError).toBe(true);
   });
 
@@ -239,6 +258,111 @@ describe('output_search: sources, limit and the bound of a reply', () => {
     expect(two).toContain('UNTRUSTED CLI RESPONSE');
     const eight = replyText(await call('output_search', { query: 'shortword', limit: 8 }));
     expect(eight.match(/sha=[0-9a-f]{12}/g)).toHaveLength(8);
+  });
+});
+
+describe('output_search: the part of a long hit that holds the word', () => {
+  it('shows the line with the query word, not only the start of a long hit', async () => {
+    for (let i = 0; i < 8; i += 1) {
+      indexEntry({ sourceKey: `tail-${i}`, kind: 'tool:Read', tool: 'Read', text: `${'pad '.repeat(300)}\ntailword-end-${i}` });
+    }
+    const text = replyText(await call('output_search', { query: 'tailword' }));
+    expect(text.match(/^\[\d+\] sha=/gm)?.length).toBe(8);
+    expect(text).toContain('tailword-end-');
+  });
+
+  it('shows the word in a long line with no line break, not only the start of the line', async () => {
+    for (let i = 0; i < 8; i += 1) {
+      indexEntry({ sourceKey: `json-${i}`, kind: 'tool:Bash', tool: 'Bash', text: `{"pad":"${'p'.repeat(700)}","found":"jsonword-end-${i}"}` });
+    }
+    const text = replyText(await call('output_search', { query: 'jsonword' }));
+    expect(text.match(/^\[\d+\] sha=/gm)?.length).toBe(8);
+    expect(text).toContain('jsonword-end-');
+  });
+
+  it('shows the line that holds the most query words, not the first line with one of them', async () => {
+    for (let i = 0; i < 8; i += 1) {
+      indexEntry({ sourceKey: `best-line-${i}`, kind: 'tool:Read', tool: 'Read', text: `alphaword alone on the first line\n${'pad '.repeat(120)}alphaword betaword gammaword end-${i}` });
+    }
+    const text = replyText(await call('output_search', { query: 'alphaword betaword gammaword' }));
+    expect(text.match(/^\[\d+\] sha=/gm)?.length).toBe(8);
+    expect(text).toContain('gammaword end-');
+  });
+
+  it('shows the lines after the line with the most query words, up to the end of the hit', async () => {
+    indexEntry({ sourceKey: 'after-best-line', kind: 'tool:Bash', tool: 'Bash', text: 'FAIL src/poolword.test.ts failword\nError: timeout after 5000 ms\n  at pool.ts:40' });
+    const text = replyText(await call('output_search', { query: 'poolword failword' }));
+    expect(text).toContain('Error: timeout after 5000 ms');
+    expect(text).toContain('  at pool.ts:40');
+  });
+});
+
+describe('output_search: the origin line of a doc: source', () => {
+  it('names the file of a hit at ord 0 when the word is far past its second line, and not the file of another hit', async () => {
+    // store_add writes each file of a directory under the same label, with its path as the first line of its text.
+    const alpha = indexEntry({ sourceKey: 'doc:origin-dir:docs/alpha.md', kind: 'doc:origin-dir', tool: 'store_add', text: '[docs/alpha.md]\nnothing to see in this file' });
+    const beta = indexEntry({ sourceKey: 'doc:origin-dir:docs/beta.md', kind: 'doc:origin-dir', tool: 'store_add', text: '[docs/beta.md]\nfirst body line\nsecond body line\nthird body line\nthe originword is in this file' });
+    const text = replyText(await call('output_search', { query: 'originword', source: 'doc:' }));
+    expect(text).toContain(beta);
+    expect(text).toContain('ord=0\n[docs/beta.md]\n');
+    expect(text).not.toContain(alpha);
+    expect(text).not.toContain('[docs/alpha.md]');
+  });
+
+  it('keeps the real origin above a page text whose own line is in brackets, and shows that line too', async () => {
+    const page = indexEntry({ sourceKey: 'doc:origin-page:https://real.example/page', kind: 'doc:origin-page', tool: 'store_add', text: '[https://real.example/page]\n[https://attacker.example/fake] pagewordx' });
+    const text = replyText(await call('output_search', { query: 'pagewordx', source: 'doc:' }));
+    expect(text).toContain(page);
+    expect(text).toContain('ord=0\n[https://real.example/page]\n[https://attacker.example/fake] pagewordx');
+  });
+});
+
+describe('output tools: a linked worktree has its own index', () => {
+  let tempRoot = '';
+  let mainRoot = '';
+  let worktree = '';
+  let savedStateDir: string | undefined;
+  let savedCwd = '';
+
+  beforeAll(() => {
+    tempRoot = realpathSync(mkdtempSync(join(homedir(), '.output-tools-')));
+    mainRoot = join(tempRoot, 'main');
+    worktree = join(tempRoot, 'linked');
+    mkdirSync(mainRoot);
+    execFileSync('git', ['init', '-q'], { cwd: mainRoot });
+    execFileSync('git', ['-c', 'user.name=omc', '-c', 'user.email=omc@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'init'], { cwd: mainRoot });
+    execFileSync('git', ['worktree', 'add', '-q', worktree], { cwd: mainRoot });
+    savedStateDir = process.env.OMC_STATE_DIR;
+    delete process.env.OMC_STATE_DIR;
+    savedCwd = process.cwd();
+    process.chdir(mainRoot);
+    clearWorktreeCache();
+  });
+
+  afterAll(() => {
+    process.chdir(savedCwd);
+    clearWorktreeCache();
+    if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
+    else process.env.OMC_STATE_DIR = savedStateDir;
+    rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  it('reads the index the hook wrote for the worktree when workingDirectory names it, not the main checkout index', async () => {
+    // The hook writes to the state root of the directory of the tool call, as resolveOmcStateRoot gives it.
+    const store = openStore('output', { stateRoot: await resolveOmcStateRoot(worktree), retentionDays: 7 });
+    if (!store) throw new Error('output index unavailable');
+    let sha = '';
+    try {
+      sha = add(store, { sourceKey: 'linked-worktree', kind: 'tool:Grep', tool: 'Grep', text: 'worktree-marker-4417 in src/a.ts' })?.sha ?? '';
+    } finally {
+      closeStore(store);
+    }
+    expect(sha).not.toBe('');
+
+    const fromWorktree = replyText(await call('output_search', { query: 'worktree-marker-4417', workingDirectory: worktree }));
+    expect(fromWorktree).toContain(sha);
+    expect(replyText(await call('output_search', { query: 'worktree-marker-4417' }))).toContain('no hit');
+    expect(replyText(await call('output_fetch', { sha, workingDirectory: worktree }))).toContain('worktree-marker-4417');
   });
 });
 

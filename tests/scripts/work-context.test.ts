@@ -10,11 +10,53 @@ import {
   detectWorkContext,
   projectScanDirectory,
   scanProjectFiles,
+  stageHintNoteFor,
+  suggestStageSkill,
   workContextNoteFor,
   writeWorkContextMode,
 } from '../../scripts/lib/work-context.mjs';
 
 const REPORT_PROMPT = 'Napisz raport badawczy z podsumowaniem literatury';
+const STACK_PROMPT = 'TypeError: x is undefined\n    at foo (src/a.ts:3:5) why?';
+
+describe('suggestStageSkill', () => {
+  const cases: Array<[string, 'dev' | 'knowledge', string | null]> = [
+    [STACK_PROMPT, 'dev', 'debug'],
+    ['Błąd: brak pliku konfiguracji', 'dev', 'debug'],
+    ['przygotuj wydanie 5.11', 'dev', 'release'],
+    ['ship it', 'dev', 'release'],
+    ['zaplanuj migrację', 'dev', 'plan'],
+    ['ideas for the onboarding flow', 'dev', 'brainstorm'],
+    ['zbadaj źródła o rynku', 'knowledge', 'research'],
+    ['zbadaj źródła o rynku', 'dev', null],
+    ['opisz proces wdrożenia', 'knowledge', 'technical-writing'],
+    ['dokumentacja biblioteki', 'knowledge', 'external-context'],
+    ['napraw literówkę w pliku', 'knowledge', null],
+  ];
+
+  it.each(cases)('maps %j in %s context to %s', (prompt, context, skill) => {
+    const suggestion = suggestStageSkill({ prompt, context });
+    expect(suggestion?.skill ?? null).toBe(skill);
+    if (suggestion) {
+      expect(Buffer.byteLength(suggestion.note, 'utf8')).toBeLessThanOrEqual(160);
+      expect(suggestion.note).toContain(`/oh-my-claudecode:${suggestion.skill}`);
+      expect(existsSync(join(ROOT, 'skills', suggestion.skill, 'SKILL.md'))).toBe(true);
+    }
+  });
+});
+
+describe('stageHintNoteFor', () => {
+  it('gives the hint once per state file and nothing when the state is unreadable', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'stage-hint-state-'));
+    cwds.push(dir);
+    const path = join(dir, 'stage-hints-state.json');
+    expect(stageHintNoteFor(path, { prompt: STACK_PROMPT, context: 'dev' })).toContain('oh-my-claudecode:debug');
+    expect(stageHintNoteFor(path, { prompt: STACK_PROMPT, context: 'dev' })).toBe('');
+
+    writeFileSync(path, '{not json');
+    expect(stageHintNoteFor(path, { prompt: STACK_PROMPT, context: 'dev' })).toBe('');
+  });
+});
 
 describe('detectWorkContext', () => {
   it('counts a term stem once, however many of its inflections the prompt uses', () => {
@@ -394,6 +436,7 @@ function runDetectorHook(detectorPath: string, cwd: string, prompt: string, sess
         OMC_TEAM_WORKER: '',
         OMC_STATE_DIR: '',
         OMC_KNOWLEDGE_MODE: '',
+        OMC_STAGE_HINTS: '',
         CLAUDE_PLUGIN_ROOT: '',
         HOME: home,
         USERPROFILE: home,
@@ -567,3 +610,91 @@ function projectWith(files: Record<string, string>): string {
   }
   return cwd;
 }
+
+describe('keyword detector stage hints (OMC_STAGE_HINTS=1)', () => {
+  const ON = { OMC_STAGE_HINTS: '1' };
+  const HINT_END = 'Off: unset OMC_STAGE_HINTS.';
+
+  it('adds a debug hint of at most 160 bytes to a plain code prompt, once per session', () => {
+    const cwd = fixtureProject();
+    writeFileSync(join(cwd, 'package.json'), '{}\n');
+    const first = runKeywordHook(cwd, STACK_PROMPT, 'session-stage-debug', ON);
+    const line = first.split('\n').find((text) => text.includes('oh-my-claudecode:debug'));
+    expect(line).toBeDefined();
+    expect(Buffer.byteLength(line ?? '', 'utf8')).toBeLessThanOrEqual(160);
+    expect(line).toContain(HINT_END);
+
+    expect(runKeywordHook(cwd, 'TypeError: y is undefined\n    at bar (src/b.ts:4:1) why?', 'session-stage-debug', ON)).toBe('');
+  });
+
+  it('gives no hint when a workflow keyword is recognized', () => {
+    const cwd = fixtureProject();
+    writeFileSync(join(cwd, 'package.json'), '{}\n');
+    expect(runKeywordHook(cwd, 'ralph fix the failing test', 'session-stage-ralph', ON)).not.toContain(HINT_END);
+  });
+
+  it('suggests release for a Polish release prompt', () => {
+    const cwd = fixtureProject();
+    const output = runKeywordHook(cwd, 'przygotuj wydanie 5.11', 'session-stage-release', ON);
+    expect(output).toContain('oh-my-claudecode:release');
+  });
+
+  it('suggests research, not debug or release, for knowledge work without code', () => {
+    const cwd = fixtureProject();
+    const output = runKeywordHook(cwd, 'zbadaj źródła o rynku', 'session-stage-research', ON);
+    expect(output).toContain('oh-my-claudecode:research');
+    expect(output).not.toContain('oh-my-claudecode:debug');
+    expect(output).not.toContain('oh-my-claudecode:release');
+  });
+
+  it('gives no hint without the switch', () => {
+    const cwd = fixtureProject();
+    writeFileSync(join(cwd, 'package.json'), '{}\n');
+    expect(runKeywordHook(cwd, STACK_PROMPT, 'session-stage-off')).toBe('');
+  });
+
+  it('gives no hint when keyword-detector is skipped', () => {
+    const cwd = fixtureProject();
+    writeFileSync(join(cwd, 'package.json'), '{}\n');
+    expect(runKeywordHook(cwd, STACK_PROMPT, 'session-stage-skip', { ...ON, OMC_SKIP_HOOKS: 'keyword-detector' })).toBe('');
+  });
+
+  it('resolves the stage state path only for a prompt that a stage rule can match', () => {
+    const cwd = fixtureProject();
+    writeFileSync(join(cwd, 'package.json'), '{}\n');
+    const plugin = mkdtempSync(join(tmpdir(), 'work-context-plugin-'));
+    cwds.push(plugin);
+    const log = join(plugin, 'stage-path-calls.log');
+    mkdirSync(join(plugin, 'dist', 'lib'), { recursive: true });
+    writeFileSync(join(plugin, 'package.json'), '{"type":"module"}\n');
+    writeFileSync(join(plugin, 'dist', 'lib', 'worktree-paths.js'), [
+      "import { appendFileSync, mkdirSync } from 'node:fs';",
+      "import { join } from 'node:path';",
+      'export function getOmcRoot(directory) {',
+      "  return join(directory, '.omc');",
+      '}',
+      'export function resolveSessionStatePaths(stateName, sessionId, directory) {',
+      "  const path = join(directory, '.omc', 'state', 'sessions', sessionId, stateName + '.json');",
+      "  if (stateName === 'stage-hints') {",
+      `    appendFileSync(${JSON.stringify(log)}, 'call\\n');`,
+      '    mkdirSync(join(directory, \'.omc\', \'state\', \'sessions\', sessionId), { recursive: true });',
+      '  }',
+      '  return { effectiveRead: path, effectiveWrite: path, sessionScoped: path, legacy: path };',
+      '}',
+      '',
+    ].join('\n'));
+    const env = { ...ON, CLAUDE_PLUGIN_ROOT: plugin };
+    expect(runKeywordHook(cwd, 'thanks, continue', 'session-stage-plain', env)).toBe('');
+    expect(existsSync(log)).toBe(false);
+    expect(runKeywordHook(cwd, STACK_PROMPT, 'session-stage-path', env)).toContain('oh-my-claudecode:debug');
+    expect(existsSync(log)).toBe(true);
+  });
+
+  it('reads the project root for the hint when the session runs in a subdirectory', () => {
+    const root = fixtureProject();
+    writeFileSync(join(root, 'package.json'), '{}\n');
+    mkdirSync(join(root, 'docs'));
+    writeFileSync(join(root, 'docs', 'notes.md'), '# Notes\n');
+    expect(runKeywordHook(join(root, 'docs'), STACK_PROMPT, 'session-stage-subdir', ON)).toContain('oh-my-claudecode:debug');
+  });
+});

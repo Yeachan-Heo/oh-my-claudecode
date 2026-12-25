@@ -7,8 +7,8 @@
  * Scoring: a criterion score is a number from 0 to 4 or null. Null means no tool or source could check the
  * criterion, so it is unverified; it adds 0 to the aggregate and is listed by name. The aggregate is the sum of
  * weight * score / 4 over the scored criteria, rounded to two decimals. The verdict is fail when a scored criterion
- * is below the minimum; otherwise unverified when any criterion is null; otherwise pass when the aggregate reaches
- * the target, and fail when it does not. A null never gives pass.
+ * is below the minimum, even beside a null; otherwise unverified when any criterion is null; otherwise pass when the
+ * aggregate reaches the target, and fail when it does not. A null never gives pass.
  *
  * Freezing: the first freezeRubric call in a run directory writes rubric.json and rubric.lock (the sha256 of
  * rubric.json). A later call with a different rubric throws RubricChangedError.
@@ -185,10 +185,11 @@ function runCli(argv) {
   }
 }
 
-// realpath on both sides: when the script is reached through a symlink, argv[1] is the link path.
+// The file name, not the module URL: the CLI bundle (bridge/cli.cjs) imports this module, and in the bundle import.meta.url is the bundle's
+// URL, so a URL comparison would run the rubric CLI on the bundle's own arguments. realpath: a symlink to the script has the link path in argv[1].
 const isMain = (() => {
   try {
-    return process.argv[1] !== undefined && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
+    return process.argv[1] !== undefined && /rubric-score\.mjs$/.test(realpathSync(process.argv[1]));
   } catch {
     return false;
   }

@@ -8,7 +8,7 @@ import { createHash, randomBytes } from 'crypto';
 import { existsSync, lstatSync, mkdtempSync, readdirSync, realpathSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'path';
-import { createCheckpoint } from '../checkpoint/index.js';
+import { createCheckpoint, UnbornNestedRepositoryError } from '../checkpoint/index.js';
 import { readRegularFile } from '../../../scripts/lib/regular-file.mjs';
 import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
 import { OmcPaths, findWorkspaceRoot, resolveOmcPath } from '../../lib/worktree-paths.js';
@@ -773,11 +773,26 @@ export function createLocalWorktreeProvider(cwd: string, options: LocalWorktreeO
       // the same shadow commit, so a release that ran between the two could delete that very ref, and the update would
       // then register a snapshot whose commit no longer exists.
       return withGitTimeout(gitTimeoutMs, () => update((registry) => {
-        const shortId = createCheckpoint(root, `sandbox:${handle.sandbox_id}`, {
-          exclude: ownPaths,
-          refPrefix,
-          gitTimeoutMs,
-        });
+        // A nested repository is recorded, not skipped: the checks below refuse what a fork cannot restore. The OMC state
+        // directory is kept, so a fork restores the state the run left behind, uncommitted changes included.
+        let shortId: string;
+        try {
+          shortId = createCheckpoint(root, `sandbox:${handle.sandbox_id}`, {
+            exclude: ownPaths,
+            refPrefix,
+            gitTimeoutMs,
+            nested: 'record',
+            includeOmcState: true,
+          });
+        } catch (error) {
+          if (error instanceof UnbornNestedRepositoryError) {
+            throw new SandboxError(
+              'embedded_repository',
+              `nested repository ${error.path} has no commit checked out, so a fork cannot restore it`,
+            );
+          }
+          throw error;
+        }
         const nativeRef = git(root, ['rev-parse', '--verify', `${shortId}^{commit}`]);
         // An unchanged tree gives the same shadow commit, so the record may already exist with its branch holders.
         const existing = registry.snapshots[nativeRef];
