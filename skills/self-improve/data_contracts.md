@@ -174,6 +174,8 @@ Custom families from harness.md are also valid.
 ```json
 {
   "iteration": 1,
+  "base_sha": "git SHA of improve/{goal_slug} before execution",
+  "pre_merge_sha": "improve HEAD before the current winner merge, null otherwise",
   "status": "in_progress|completed|failed|interrupted",
   "current_step": "research|planning|critic_review|execution|tournament|recording|stop_check",
   "started_at": "ISO 8601",
