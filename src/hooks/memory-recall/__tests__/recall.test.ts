@@ -701,7 +701,7 @@ describe('secrets in previews and hints are masked before the window is cut', ()
       return judgeAnswer('{"verdicts":[{"n":1,"verdict":"relevant"}]}');
     });
     try {
-      const result = await runRecall({ root, sessionId: SESSION, prompt: PAST_PROMPT, env: JUDGE_ENV, now: Date.now() });
+      const result = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: JUDGE_ENV, now: Date.now() });
       expect(bodies.length).toBeGreaterThan(0);
       for (const text of [...bodies, result.context ?? '']) expect(text).not.toContain(secret);
       expect(bodies.join('')).toContain('[redacted]');
@@ -723,7 +723,7 @@ describe('secrets in previews and hints are masked before the window is cut', ()
       return judgeAnswer('{"verdicts":[{"n":1,"verdict":"relevant"}]}');
     });
     try {
-      const result = await runRecall({ root, sessionId: SESSION, prompt: PAST_PROMPT, env: JUDGE_ENV, now: Date.now() });
+      const result = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: JUDGE_ENV, now: Date.now() });
       expect(bodies.length).toBeGreaterThan(0);
       for (const text of [...bodies, result.context ?? '']) expect(text).not.toContain(TOKEN.slice(0, 10));
       expect(bodies.join('')).toContain('[redacted]');
@@ -738,7 +738,7 @@ describe('secrets in previews and hints are masked before the window is cut', ()
     // The token starts at index 480, so a 500-character cut before masking would leave its first 20 characters.
     const summary = `Deploy checklist. ${'ok '.repeat(154)}${TOKEN} end`;
     // The first run records the candidates seen so far; the page written next is new to the hint.
-    await runRecall({ root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
+    await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
     writePage(root, wikiPage('deploy.md', 'Deploy', 'Deploy notes in full.', { recall: true, recall_summary: summary }));
     const bodies: string[] = [];
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
@@ -746,7 +746,7 @@ describe('secrets in previews and hints are masked before the window is cut', ()
       return judgeAnswer('{"changes":true,"sentence":"ok"}');
     });
     try {
-      await runRecall({ root, sessionId: SESSION, prompt: PAST_PROMPT, env: JUDGE_ENV, now: Date.now() });
+      await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: JUDGE_ENV, now: Date.now() });
       expect(bodies.length).toBeGreaterThan(0);
       for (const body of bodies) expect(body).not.toContain(TOKEN.slice(0, 10));
       expect(bodies.join('')).toContain('[redacted]');
