@@ -33,7 +33,7 @@ This guide covers migrations from v4.x onward. Find your current version below.
 
 The `trace_timeline` and `trace_summary` tools no longer have a `hooks` filter and no longer print a hook count. To check whether hooks ran, use `/debug` in Claude Code (or start it with `--debug`). After a hook crash, set `OMC_CRASH_LOG=1` and read the crash journal with `omc crash`.
 
-The replay summary no longer has the `hooks_fired`, `tool_summary`, or `bottlenecks` fields. `recordToolEvent` is removed, and no code writes `tool_start` or `tool_end` replay events any more, so `trace_timeline` has no `tools` filter. Lines already in old replay files stay there; `trace_timeline` prints them as raw JSON, and the friction report no longer counts them.
+The replay summary no longer has the `hooks_fired`, `tool_summary`, or `bottlenecks` fields. `recordToolEvent` is removed, and no code writes `tool_start` or `tool_end` replay events any more, so `trace_timeline` has no `tools` filter. Lines already in old replay files stay there; `trace_timeline` skips them, and the friction report no longer counts them. The friction report JSON also no longer has `replayToolCalls` or `replayHooksFired`.
 
 ## v5.9.0: Deprecated APIs
 
