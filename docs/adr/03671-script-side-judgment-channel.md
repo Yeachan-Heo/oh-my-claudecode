@@ -9,15 +9,13 @@ TypeScript hook bridge. Those scripts share the opt-in and secure request-file
 spawn path in `scripts/lib/jev-shadow.mjs`. The registered points reach it at
 these existing event/twin sites:
 
-- `intent`, `skill-trigger`, and `task-size`: `scripts/keyword-detector.mjs`
+- `intent` and `task-size`: `scripts/keyword-detector.mjs`
   (`UserPromptSubmit`)
 - `model-routing` and `slop-warning`: `scripts/pre-tool-enforcer.mjs`
   (`PreToolUse`). Model-routing is recorded only when the actual explicit,
   configured, or agent-definition model maps to a declared `haiku`, `sonnet`,
   or `opus` tier.
-- `loop-continuation` (Noul only) and `learner-extraction`:
-  `scripts/persistent-mode.mjs` (`Stop`); learner detection uses the event's
-  `last_assistant_message`.
+- `loop-continuation` (Noul only): `scripts/persistent-mode.mjs` (`Stop`)
 - `context-pruning`: `scripts/post-tool-verifier.mjs` (`PostToolUse`), where the
   existing context-usage threshold and tool-result candidate are available;
   `PreCompact` only preserves state and has no pruning candidate/twin.

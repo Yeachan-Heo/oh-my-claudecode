@@ -1,6 +1,8 @@
 # Evidence: learner-extraction
 
-Registry status: `opt-in-evidenced` (positive labelled evidence; any promotion beyond explicit opt-in requires new measurement). The point asks whether an assistant message contains an extractable, memory-worthy moment; an explicit opt-in may turn the answer into a non-blocking hint.
+The `learner-extraction` point has been removed; this report stays as the record of its measurement.
+
+Registry status at removal: `opt-in-evidenced` (positive labelled evidence). The point asked whether an assistant message contains an extractable, memory-worthy moment; an explicit opt-in could turn the answer into a non-blocking hint.
 
 Primary source: [issue #4928](https://github.com/Yeachan-Heo/oh-my-claudecode/issues/4928) (labelled measurements of three points). The measurement background is listed in the [negative results table](../negative-results/README.md), which this point is not part of: it is the only point of the three with a positive signal.
 

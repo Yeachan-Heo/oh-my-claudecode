@@ -9,6 +9,7 @@ This guide covers migrations from v4.x onward. Find your current version below.
 ## Table of Contents
 
 - [v5.9.0: Deprecated APIs](#v590-deprecated-apis)
+- [v5.9.0: Removed Jev Points and Variables](#v590-removed-jev-points-and-variables)
 - [v5.9.0: Team Bridge Exports Removed from `oh-my-claude-sisyphus/team`](#v590-team-bridge-exports-removed-from-oh-my-claude-sisyphusteam)
 - [v5.9.0: Host Load Gate Threshold Values](#v590-host-load-gate-threshold-values)
 - [v5.9.0: Rule Glob Brace Alternation](#v590-rule-glob-brace-alternation)
@@ -62,6 +63,19 @@ These symbols are deprecated in this release, and nothing below is removed yet. 
 | `PersistentModeResult.mode` value `'todo-continuation'`, `PersistentModeResult.metadata.todoContinuationAttempts` | no replacement; `'todo-continuation'` is no longer produced and the metadata field is no longer set; both removed in the next major | #5507 |
 | `OMC_JEV=intent` (Jev point), `OMC_JEV_INTENT_APPLY` (env var) | no replacement; the intent point is retired (#5039), so both settings are ignored; SessionStart prints one notice per session (not from the HUD or per prompt); removed two minor releases after this release | #5474 |
 | Project memory helpers (3): `inferDirectiveFromPattern` (internal: not exported from the package root or its exports map), `updateDirectoryAccess`, `decayHotPaths` (the last two are exported from the package root) | no replacement; removed in the next major | #5523 |
+
+---
+
+## v5.9.0: Removed Jev Points and Variables
+
+The Jev points `skill-trigger` and `learner-extraction` are removed. The registry keeps eleven points. There is no replacement for the settings below; each one is ignored:
+
+- `skill-trigger` and `learner-extraction` entries in `OMC_JEV`. `omc jev status` and `omc doctor jev` list them as ignored, unknown points.
+- `OMC_JEV_PROFILE=evidenced`. The profile is gone with the `opt-in-evidenced` status, so the value is unknown and adds no points. `all-shadow` is the only profile.
+- `OMC_JEV_LEARNER_HINT`. No `/oh-my-claudecode:remember` hint is added to the Stop output.
+- `OMC_JEV_EXCERPT_CHARS_SKILL_TRIGGER` and `OMC_JEV_EXCERPT_CHARS_LEARNER_EXTRACTION`.
+
+Keyword detection and the learner work as they do without Jev.
 
 ---
 
