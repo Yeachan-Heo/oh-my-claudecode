@@ -1677,12 +1677,23 @@ function checkBashCommand(command, directory) {
 // Codex identifies plugin hooks with PLUGIN_ROOT and does not accept the
 // common continue/suppressOutput fields on PreToolUse. Its updatedInput shape
 // also requires an explicit allow decision.
+// Opt-in secrets group (OMC_ENABLE_TOOLS=secrets): secret-hook.mjs loads only while the group is on, else nothing of the secrets rules loads.
+let secretHook = null;
+let secretCommandRules = null;
+async function loadSecretHook() {
+  if (!process.env.OMC_ENABLE_TOOLS) return null;
+  const { isToolGroupEnabled } = await import(pathToFileURL(path.join(__dirname, 'lib', 'tool-groups.mjs')).href);
+  if (!isToolGroupEnabled('secrets', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) return null;
+  return import(pathToFileURL(path.join(__dirname, 'lib', 'secret-hook.mjs')).href);
+}
+
 function isCodexPreToolUse(input) {
   return Boolean(process.env.PLUGIN_ROOT) ||
     Boolean(input && typeof input === 'object' && typeof input.turn_id === 'string');
 }
 
 function emitPreToolUseOutput(output, input, space = 0) {
+  if (secretHook) output = secretHook.withSecretCommand(output, input, secretCommandRules);
   if (!isCodexPreToolUse(input)) {
     console.log(JSON.stringify(output, null, space));
     return;
@@ -1751,6 +1762,21 @@ async function main() {
   const toolName = data.tool_name || data.toolName || '';
   const worker = teamWorkerIdentity();
   const directory = data.cwd || data.directory || data.tool_input?.cwd || data.toolInput?.cwd || data.tool_input?.directory || data.toolInput?.directory || process.cwd();
+  // Opt-in secrets group: a subagent may not ask for a secret, and the agent may not read, search or change the secret store.
+  secretHook = await loadSecretHook();
+  secretCommandRules = secretHook ? await secretHook.loadSecretCommandRules() : null;
+  if (secretHook) {
+    const subagentDeny = await secretHook.evaluateSecretSubagentCall(toolName, data);
+    if (subagentDeny) {
+      emitPreToolUseOutput(subagentDeny, data);
+      return;
+    }
+    const storeDeny = secretCommandRules?.secretStoreDenial(toolName, data.tool_input ?? data.toolInput ?? {}, { cwd: directory });
+    if (storeDeny) {
+      emitPreToolUseOutput(secretHook.secretDenyOutput(storeDeny), data);
+      return;
+    }
+  }
   const sessionId = data.session_id || data.sessionId || data.sessionid || '';
   if (sessionGuardUnavailable) {
     emitPreToolUseOutput({
