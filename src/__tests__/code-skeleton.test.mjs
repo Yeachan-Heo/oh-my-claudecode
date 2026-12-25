@@ -1,8 +1,8 @@
 // A repository that plants a link at the skeleton file name must not let the skeleton write reach a file outside the state root.
-// The first call names the file; the control shows that the second call reaches that same name.
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+// The first call names the file; the control shows that a project without a .omc folder gets its skeleton in the state folder.
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { writeReadSkeleton } from '../../scripts/lib/code-skeleton.mjs';
 
@@ -33,17 +33,19 @@ function tsSource(functions, bodyLines) {
 }
 
 describe('writeReadSkeleton with a link planted at the skeleton name', () => {
-  it('control: the first call writes the skeleton under state/skeleton and names it', () => {
+  it('control: a project without a .omc folder gets its skeleton under the state folder', () => {
     const repo = join(base, 'repo-control');
     mkdirSync(join(repo, 'src'), { recursive: true });
     writeFileSync(join(repo, 'src', 'a.ts'), tsSource(40, 72));
-    const first = writeReadSkeleton(join(repo, 'src', 'a.ts'), join(repo, '.omc'), 'src/a.ts');
-    expect(first).not.toBeNull();
-    expect(first.startsWith(join(repo, '.omc', 'state', 'skeleton') + '/')).toBe(true);
+    const stateRoot = join(repo, '.omc');
+    expect(existsSync(stateRoot)).toBe(false);
+    const first = writeReadSkeleton(join(repo, 'src', 'a.ts'), stateRoot, 'src/a.ts');
+    expect(dirname(first)).toBe(join(stateRoot, 'state', 'skeleton'));
     expect(first.endsWith('.ts')).toBe(true);
+    expect(readFileSync(first, 'utf8').length).toBeGreaterThan(0);
   });
 
-  it('a skeleton write does not follow a link at the skeleton name out of the state root', () => {
+  it.skipIf(process.platform === 'win32')('a skeleton write does not follow a link at the skeleton name out of the state root', () => {
     const repo = join(base, 'repo');
     mkdirSync(join(repo, 'src'), { recursive: true });
     const source = join(repo, 'src', 'a.ts');
@@ -60,6 +62,8 @@ describe('writeReadSkeleton with a link planted at the skeleton name', () => {
 
     const second = writeReadSkeleton(source, stateRoot, 'src/a.ts');
     expect(second).toBe(first);
+    // The write replaces the link itself; the file it pointed at is untouched.
+    expect(lstatSync(second).isSymbolicLink()).toBe(false);
     expect(readFileSync(canary, 'utf8')).toBe('canary\n');
   });
 });
