@@ -11,12 +11,12 @@
 // authors. The reference pair in the tests comes from that paper.
 
 import console from 'node:console';
-import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { atomicWriteFileSync } from './lib/atomic-write.mjs';
+import { assertWriteInside } from './lib/atomic-write.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
 hardenWindowsExeSearch();
@@ -253,6 +253,18 @@ function valuesOf(json) {
   return list.map((item) => (typeof item === 'string' ? item : item && typeof item === 'object' ? item.value : undefined));
 }
 
+// Refuses a path that is a link: writeFileSync would follow it and write outside the output folder.
+function refuseLinkAt(path) {
+  let stat;
+  try {
+    stat = lstatSync(path);
+  } catch (error) {
+    if (error.code === 'ENOENT') return;
+    throw error;
+  }
+  if (stat.isSymbolicLink()) throw new Error(`refusing to write ${path}: it is a link`);
+}
+
 function main(argv) {
   const { values } = parseArgs({
     args: argv,
@@ -260,8 +272,13 @@ function main(argv) {
   });
   if (!values.in || !values.out) throw new Error('usage: cluster-colors.mjs --in <colors.json> --out <clusters.json> [--k 8]');
   const result = clusterColors(valuesOf(JSON.parse(readFileSync(values.in, 'utf8'))), { k: Number(values.k) });
-  mkdirSync(dirname(values.out), { recursive: true });
-  atomicWriteFileSync(values.out, `${JSON.stringify(result, null, 2)}\n`);
+  const out = resolve(values.out);
+  const outRoot = dirname(out);
+  // The folder of the output file is the output folder. Both checks run before the first write; nothing is written before them.
+  mkdirSync(outRoot, { recursive: true });
+  assertWriteInside(outRoot, out);
+  refuseLinkAt(out);
+  writeFileSync(out, `${JSON.stringify(result, null, 2)}\n`);
   console.log(`colours: ${result.input}, skipped: ${result.skipped}, clusters: ${result.clusters.length}`);
 }
 
