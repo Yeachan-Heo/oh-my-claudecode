@@ -379,6 +379,25 @@ describe('preserveDirtyWorktree', () => {
     expect(result.incompleteReasons).toEqual(expect.arrayContaining(['max-bytes', 'ignored-omitted']));
   });
 
+  it('keeps the history of a nested repository after git gc, with its empty directories restored', () => {
+    for (const gc of [false, true]) {
+      const repo = makeRepo();
+      const sub = join(repo, 'sub');
+      mkdirSync(sub);
+      git(sub, ['init', '-q']);
+      writeFileSync(join(sub, 'only.txt'), 'only here\n');
+      git(sub, ['add', 'only.txt']);
+      git(sub, ['-c', 'user.name=p', '-c', 'user.email=p@p', 'commit', '-q', '-m', 'only-in-nested-repo']);
+      if (gc) git(sub, ['gc', '-q', '--prune=now']);
+      writeFileSync(join(repo, 'new.txt'), 'untracked\n');
+
+      const result = preserveDirtyWorktree(repo, { commonDirOf: repo });
+
+      expect(result.snapshotComplete).toBe(true);
+      expect(git(join(result.path, 'untracked', 'sub'), ['log', '--format=%s'])).toContain('only-in-nested-repo');
+    }
+  });
+
   it('copies on past a nested repository whose .git cannot be read, and marks the snapshot incomplete', () => {
     for (const cleanArgs of [undefined, ['-ffdx']]) {
       const repo = makeRepo();

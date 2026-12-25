@@ -191,6 +191,11 @@ function isIgnoredDirectory(parent, name) {
   return result.status === 0;
 }
 
+// True when path is the .git of a nested repository, or lies inside it.
+function inNestedGit(path, nested) {
+  return nested.some((repo) => path === `${repo}/.git` || path.startsWith(`${repo}/.git/`));
+}
+
 // Walks a path (a file, a symbolic link or a directory; '' is the root) into entries. Paths are posix-style, relative to the root.
 function walkInto(root, rel, out, ctx) {
   const abs = rel === '' ? root : join(root, ...rel.split('/'));
@@ -217,6 +222,11 @@ function walkInto(root, rel, out, ctx) {
     }
     // A nested repository is recorded: git ignores its files by its own rules, and its .git holds commits that exist nowhere else.
     if (rel !== '' && existsSync(join(abs, '.git'))) ctx.nested.push(rel);
+    // An empty directory of a nested .git (refs/ or objects/ after git gc) is kept: git does not take a .git without them for a repository.
+    if (children.length === 0 && rel !== '' && inNestedGit(rel, ctx.nested)) {
+      out.push({ path: rel, type: 'directory' });
+      return;
+    }
     for (const child of children) {
       const childRel = rel === '' ? child : `${rel}/${child}`;
       if (ctx.skip.has(childRel)) continue;
@@ -249,7 +259,7 @@ function inventory(root, rels, ctx) {
   for (const entry of walked) entry.ignored = ctx.ignored(entry.path);
   // Budget order: work-tree files git does not ignore, then the .git of nested repositories, then the other ignored files. When the byte
   // limit or the time budget runs out, the ignored files are left out first, then the history of nested repositories.
-  const isNestedGit = (path) => ctx.nested.some((repo) => path === `${repo}/.git` || path.startsWith(`${repo}/.git/`));
+  const isNestedGit = (path) => inNestedGit(path, ctx.nested);
   const entries = [
     ...walked.filter((entry) => !entry.ignored && !isNestedGit(entry.path)),
     ...walked.filter((entry) => isNestedGit(entry.path)),
@@ -258,6 +268,8 @@ function inventory(root, rels, ctx) {
   for (const entry of entries) {
     if (entry.type === 'symlink') {
       entry.sha256 = sha256(entry.target);
+      entry.copyable = true;
+    } else if (entry.type === 'directory') {
       entry.copyable = true;
     } else if (entry.type === 'file') {
       if (ctx.overBudget()) {
@@ -294,7 +306,8 @@ function copyEntries(entries, srcRoot, destRoot, ctx) {
     const dest = join(destRoot, ...entry.path.split('/'));
     try {
       mkdirSync(dirname(dest), { recursive: true, mode: 0o700 });
-      if (entry.type === 'symlink') symlinkSync(entry.target, dest);
+      if (entry.type === 'directory') mkdirSync(dest, { recursive: true, mode: 0o700 });
+      else if (entry.type === 'symlink') symlinkSync(entry.target, dest);
       else {
         copyFileSync(join(srcRoot, ...entry.path.split('/')), dest);
         if (process.platform !== 'win32') chmodSync(dest, entry.executable ? 0o700 : 0o600);
