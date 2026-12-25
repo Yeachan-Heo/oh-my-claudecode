@@ -57,6 +57,13 @@ describe.skipIf(process.platform === 'win32')('git reads do not run core.fsmonit
     for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
   });
 
+  it('control: a plain git status on the same repository runs it', () => {
+    // Without this, the three tests below could pass because the marker never fires in this environment.
+    const { dir, marker } = makeRepo();
+    execFileSync('git', ['status', '--porcelain'], { cwd: dir });
+    expect(existsSync(marker)).toBe(true);
+  });
+
   it('the HUD status read does not run it', () => {
     const { dir, marker } = makeRepo();
     expect(renderGitStatus(dir)).not.toBeNull();
