@@ -108,6 +108,27 @@ describe('resolveTeamStartupPlan', () => {
     expect(existsSync(join(cwd, '.omc'))).toBe(false);
   });
 
+  it('refuses a Codex worker reached through role routing under a sandbox with the stack base', () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'omc-startup-sandbox-'));
+    const config: StartTeamV2Config = {
+      teamName: 'startup-plan',
+      workerCount: 1,
+      agentTypes: ['claude'],
+      tasks: [{ subject: 'Implement parser', description: 'Add the parser.', role: 'executor' }],
+      cwd,
+    };
+    const sandboxed = {
+      ...deps,
+      env: { OMC_SANDBOX_MODE: 'workspace-write', OMC_TEAM_STACK_BASE: '1' },
+      pluginConfig: { team: { ops: { worktreeMode: 'named' }, roleRouting: { executor: { provider: 'codex' } } } },
+    };
+
+    expect(() => resolveTeamStartupPlan(config, sandboxed)).toThrow(
+      /OMC_SANDBOX_MODE=workspace-write cannot run a worktree worker under OMC_TEAM_STACK_BASE=1/,
+    );
+    expect(() => resolveTeamStartupPlan(config, { ...sandboxed, pluginConfig: { team: { ops: { worktreeMode: 'named' } } } })).not.toThrow();
+  });
+
   it('startTeamV2 rejects with the profiles path before any side effect when the routing file is corrupt', async () => {
     const cwd = mkdtempSync(join(tmpdir(), 'omc-startup-corrupt-'));
     const profilesPath = teamProfilesPath(cwd);

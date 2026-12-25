@@ -580,6 +580,55 @@ describe('model-contract', () => {
     });
   });
 
+  describe('worker sandbox restriction', () => {
+    const base = { teamName: 't', workerName: 'w', cwd: '/tmp' };
+
+    it('codex keeps the bypass when no restriction is requested', () => {
+      expect(buildLaunchArgs('codex', base)).toEqual(['--dangerously-bypass-approvals-and-sandbox']);
+    });
+
+    it('codex runs under the sandbox OMC_SANDBOX_MODE names', () => {
+      expect(buildLaunchArgs('codex', { ...base, sandboxMode: 'workspace-write' }))
+        .toEqual(['--sandbox', 'workspace-write', '--ask-for-approval', 'never']);
+    });
+
+    it('a read-only role leaves the codex launch arguments unchanged', () => {
+      expect(buildLaunchArgs('codex', { ...base, role: 'code-reviewer' })).toEqual(['--dangerously-bypass-approvals-and-sandbox']);
+    });
+
+    it('refuses OMC_SANDBOX_MODE=read-only because a team worker must write its verdict', () => {
+      expect(() => buildLaunchArgs('codex', { ...base, sandboxMode: 'read-only' }))
+        .toThrow('would stop this worker writing its verdict');
+    });
+
+    it('a read-only role leaves the gemini launch arguments unchanged', () => {
+      expect(buildLaunchArgs('gemini', { ...base, role: 'critic' })).toEqual(['--approval-mode', 'yolo']);
+    });
+
+    it('gemini keeps yolo when no restriction is requested', () => {
+      expect(buildLaunchArgs('gemini', base)).toEqual(['--approval-mode', 'yolo']);
+    });
+
+    it('gemini refuses to start under workspace-write', () => {
+      expect(() => buildLaunchArgs('gemini', { ...base, sandboxMode: 'workspace-write' }))
+        .toThrow('gemini cannot enforce OMC_SANDBOX_MODE=workspace-write');
+    });
+
+    it.each(['grok', 'antigravity', 'claude'])('refuses to start %s under a requested sandbox', (agent) => {
+      expect(() => buildLaunchArgs(agent as Parameters<typeof buildLaunchArgs>[0], { ...base, sandboxMode: 'workspace-write' }))
+        .toThrow(`${agent} cannot enforce OMC_SANDBOX_MODE=workspace-write`);
+    });
+
+    it('rejects an unknown OMC_SANDBOX_MODE value', () => {
+      expect(() => buildLaunchArgs('codex', { ...base, sandboxMode: 'danger-full-access' }))
+        .toThrow("OMC_SANDBOX_MODE 'danger-full-access' is not supported");
+    });
+
+    it('treats a blank OMC_SANDBOX_MODE as no restriction', () => {
+      expect(buildLaunchArgs('codex', { ...base, sandboxMode: '  ' })).toEqual(['--dangerously-bypass-approvals-and-sandbox']);
+    });
+  });
+
   describe('getWorkerEnv', () => {
     it('returns correct env vars', () => {
       const env = getWorkerEnv('my-team', 'worker-1', 'codex');
