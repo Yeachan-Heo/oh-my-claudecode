@@ -2727,7 +2727,7 @@ function printedTexts(words) {
     let start = 0;
     while (start < args.length && /^-[neE]+$/.test(args[start])) start += 1;
     const rest = args.slice(start);
-    return [unescapeText(rest.join(' ')), ...rest];
+    return [rest.join(' '), unescapeText(rest.join(' ')), ...rest];
   }
   if (name === 'printf') {
     if (args.length === 0) return [];
@@ -2740,15 +2740,18 @@ function printedTexts(words) {
       const before = next;
       for (let k = 0; k < format.length; k += 1) {
         const char = format[k];
-        if (char === '\\' && k + 1 < format.length) {
-          out += unescapeChar(format[k + 1]);
-          k += 1;
+        const escape = char === '\\' ? escapeAt(format, k) : null;
+        if (escape !== null) {
+          out += escape.text;
+          k = escape.end - 1;
         } else if (char === '%' && k + 1 < format.length) {
           const conversion = format[k + 1];
           k += 1;
           if (conversion === '%') out += '%';
           else if ('sbdqc'.includes(conversion)) {
-            out += values[next] ?? '';
+            // %b reads the escapes of its argument, as printf does
+            const value = values[next] ?? '';
+            out += conversion === 'b' ? unescapeText(value) : value;
             next += 1;
           } else out += `%${conversion}`;
         } else out += char;
@@ -2760,14 +2763,36 @@ function printedTexts(words) {
   return null;
 }
 
-// The character a backslash escape stands for in echo or printf output; an unknown escape stands for its character.
-function unescapeChar(char) {
-  const escapes = { n: '\n', t: '\t', r: '\r', a: '\x07', b: '\b', f: '\f', v: '\v' };
-  return escapes[char] ?? char;
+// The body of an escape after its backslash: \xH or \xHH (hex), \0NNN or \NNN (octal), or one character (\e, \n and the other C escapes, or an
+// unknown character that stands for itself). A sticky match, so the alternatives never overlap under a repeat.
+const ESCAPE_BODY = /x[0-9a-fA-F]{1,2}|0[0-7]{0,3}|[1-7][0-7]{0,2}|[\s\S]/y;
+const SIMPLE_ESCAPES = { a: '\x07', b: '\b', e: '\x1b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v' };
+
+function decodeEscape(body) {
+  if (body[0] === 'x' && body.length > 1) return String.fromCharCode(Number.parseInt(body.slice(1), 16));
+  if (/^[0-7]+$/.test(body)) return String.fromCharCode(Number.parseInt(body, 8) & 0xff);
+  return SIMPLE_ESCAPES[body] ?? body;
+}
+
+// The escape a backslash at index at of text starts, as echo or printf reads it: its text and the index after it. Null when no character follows.
+function escapeAt(text, at) {
+  ESCAPE_BODY.lastIndex = at + 1;
+  const match = ESCAPE_BODY.exec(text);
+  if (match === null) return null;
+  return { text: decodeEscape(match[0]), end: ESCAPE_BODY.lastIndex };
 }
 
 function unescapeText(text) {
-  return text.replace(/\\(.)/gs, (_, char) => unescapeChar(char));
+  let out = '';
+  for (let k = 0; k < text.length; k += 1) {
+    const escape = text[k] === '\\' ? escapeAt(text, k) : null;
+    if (escape === null) out += text[k];
+    else {
+      out += escape.text;
+      k = escape.end - 1;
+    }
+  }
+  return out;
 }
 
 // The pipelines of a token list, each a run of its tokens. A pipeline ends at a list operator (LIST_ENDS) or at a newline outside a group ( ) or { }.
