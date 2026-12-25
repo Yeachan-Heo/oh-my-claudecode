@@ -2352,7 +2352,7 @@ omc_info(section="tools")
 
 ## Memory Layers (`mem` group)
 
-Set `OMC_ENABLE_TOOLS=mem` to register three tools that search prior transcripts of the project in three steps: `mem_search` finds rows and returns their ids, `mem_timeline` shows the rows around one id in time order, and `mem_get` reads the chosen rows whole. Transcripts are indexed on each call, and only files that changed since the last call are read again. The index lives in the project's OMC state directory and does not expire. A row id is ten hexadecimal characters. With `OMC_OBSERVATIONS=1` the index also holds the observations and summaries of the project's events database. `mem_search` reads them only when `layer` is `observation` or `summary`; `layer` is absent by default, and then only transcripts are searched. A row found through `layer` is returned only when its session has transcript rows of the same project, so observations of other projects that share the state directory are left out.
+Set `OMC_ENABLE_TOOLS=mem` to register three tools that search prior transcripts of the project in three steps: `mem_search` finds rows and returns their ids, `mem_timeline` shows the rows around one id in time order, and `mem_get` reads the chosen rows whole. Transcripts are indexed on each call, and only files that changed since the last call are read again. The index lives in the project's OMC state directory and does not expire. A row id is ten hexadecimal characters. With `OMC_OBSERVATIONS=1` the index also holds the observations and summaries of the project's events database. `mem_search` reads them only when `layer` is `observation` or `summary`; `layer` is absent by default, and then only transcripts are searched. In a project with its own OMC state directory (a git repository or a workspace) every observation and summary there belongs to the project, also one brought by `omc memory import`. A folder outside git and outside a workspace shares `$OMC_STATE_DIR/non-git` or `~/.omc` with other such folders; there `mem_search`, `mem_timeline` and `mem_get` return an observation or summary only when its session has transcript rows of the same project. `mem_search` filters the 50 best matching sources, so in a shared directory it can return fewer rows than `limit`, or none, although the project has more matches.
 
 A transcript row is indexed only when its entry's `cwd` is the project directory or lies inside it. Rows from other projects, including those in the `transcripts` folder, and entries without a `cwd` are left out. The tools take no project argument. A session that runs in a directory searches the project of that directory, and the host's project otherwise. The `mem-search` skill is always installed; `OMC_ENABLE_TOOLS=mem` only registers the three tools.
 
@@ -2506,29 +2506,6 @@ Run Python in the Ghidra worker on the current binary. The script can change the
 binary_script(code="print(currentProgram.getName())")
 ```
 
-## Media Frames
-
-With `OMC_MEDIA_UNDERSTANDING=1` the prompt hook (`UserPromptSubmit`) reads the media files the prompt names, up to three, which must be existing regular files under the working directory or absolute files owned by the user. A symbolic link counts only when its target lies under the working directory or the home directory.
-
-- Audio (`mp3 wav m4a ogg opus flac aac`) is transcribed by `OMC_VOICE_STT_CMD` or `OMC_VOICE_STT_URL` when set, then by the first of `parakeet-mlx` and `whisper` found on the PATH. A local recognizer runs in an empty scratch directory and writes `<file name>.txt`; that file is its transcript. A recognizer that prints no text hands the file to the next one. On Windows a `.exe` or `.com` program on the PATH is found; a `.cmd` or `.bat` wrapper is not run. The first run of `whisper` downloads its default model. The transcript is added as untrusted data, cut to `OMC_MEDIA_MAX_CHARS` (default 6000), and cached by file hash; an empty transcript is not cached. Files over `OMC_MEDIA_MAX_BYTES` (default 20 MB) are refused before they are read, and files under 1024 bytes are not transcribed.
-- Video (`mp4 mov webm mkv avi`, up to 50 MB) gets a 4x4 contact sheet of 16 frames from `ffmpeg`, written under `.omc/artifacts/media`. Its path is given in the context for the Read tool.
-- The hook stops at `OMC_MEDIA_DEADLINE_MS` (default 110000, never more than 110000) and says so in one line, because the host drops a hook's whole output at its own timeout.
-- The media text shares the hook's one context field with the learned skills and the top-of-mind block. It takes only the room they leave, and while the top-of-mind switch is on, 4000 characters stay free for that block. A transcript is cut to fit that room, with room kept for the short lines of the files after it; a file with no room left is not recognized and is named in a short line.
-- A file is named by its path or with a leading `@`, as Claude Code writes a file mention. UNC names (`\\host\share`, `//host/share`) are never read.
-
-`media_frame` writes one frame of a video as a PNG under `.omc/artifacts/media` and returns its path. `at` is a frame number (`412`), a time (`1h5m42s`) or seconds (`12.5`).
-
-| Variable | Default | Meaning |
-|----------|---------|---------|
-| `OMC_MEDIA_UNDERSTANDING` | off | Set to `1` to turn the hook and `media_frame` on |
-| `OMC_VOICE_STT_CMD` | none | Recognizer argv template with `{audio_path}`; prints the text on stdout; run without a shell |
-| `OMC_VOICE_STT_URL` | none | OpenAI-compatible `/v1/audio/transcriptions` endpoint |
-| `OMC_VOICE_STT_KEY` | none | Bearer token for `OMC_VOICE_STT_URL` |
-| `OMC_VOICE_LANG` | `en` | Language sent to the recognizer |
-| `OMC_MEDIA_MAX_BYTES` | 20971520 | Largest audio file that is transcribed |
-| `OMC_MEDIA_MAX_CHARS` | 6000 | Transcript characters kept in the context per file |
-| `OMC_MEDIA_DEADLINE_MS` | 110000 | Time the hook may run before it stops (capped at 110000) |
-
 ## A2A send and the protected channel
 
 #### `a2a_send`
@@ -2555,17 +2532,40 @@ Ask the peer to cancel the task sent under an idempotency key, then read its sta
 a2a_cancel(agent="reviewer", idempotency_key="review-pr-12")
 ```
 
-`a2a_send` sends one message to a peer accepted with `omc a2a peers accept`, and returns its reply framed as untrusted text. Peers run `omc a2a serve` (loopback only, with `OMC_A2A=1` and `OMC_A2A_PEERS=1`).
+`a2a_send` sends one message to a peer accepted with `omc a2a peers accept`, and returns its reply framed as untrusted text. Peers run `omc a2a serve` (loopback only, with `OMC_A2A=1` and `OMC_A2A_PEERS=1`). The optional `contextId` must be a UUID from an earlier reply; the result names the task id, the state and the contextId, and a task the peer's guard holds reports that the peer holds it for its owner.
 
 With an `idempotency_key`, `a2a_send` records the send in the effect journal and sends at most once per key: a replay returns the stored task without sending, and a key used with another text is refused. A send with no recorded task is not sent again; its outcome stays unknown. `a2a_status` and `a2a_cancel` take the `agent` (a peer or a registry agent) and the key. For a registry agent, `a2a_send` needs the `idempotency_key` and returns the task id and state; the agent's answer text is not returned. `a2a_status` reads the task and sends nothing. `a2a_cancel` reports a task canceled only after a read shows that state.
 
 A name that is a peer of this state dir in any status takes the peer path only: a peer that is not accepted is refused there, and no registry agent of that name is reached. A registry agent with `enabled: false` is refused by all three tools before any request. Under `OMC_A2A_GUARD=1`, `a2a_send` refuses a registry agent, because the registry has no protected channel and the text would leave unsealed; `a2a_status` and `a2a_cancel` still read the task. The journal scope of a registry agent includes the address its card names, and the messageId of a registry send includes a random id kept in the a2a state directory, so one name and key at two addresses, or in two instances, are two sends.
 
-Set `OMC_A2A_GUARD=1` on both instances to turn on the protected channel. The message and the reply then travel as sealed envelopes (X25519, HKDF-SHA256, AES-256-GCM), and the guard checks each message in both directions: a secret scan, then an isolated `claude -p` run that answers allow or block. An outgoing message the guard does not pass is not sent. An incoming one is held for the owner. The guard fails closed. Accepting a peer prints a fingerprint of both instances' keys to compare outside the channel.
+Set `OMC_A2A_GUARD=1` on both instances to turn on the protected channel. The message and the reply then travel as sealed envelopes (X25519, HKDF-SHA256, AES-256-GCM), and the guard checks each message in both directions: a secret scan, then an isolated `claude -p` run that answers allow or block. An outgoing message the guard does not pass is not sent. An incoming one is held for the owner: `omc a2a tasks list` shows held tasks with their text, `omc a2a tasks approve <taskId>` runs the message and `omc a2a tasks reject <taskId>` cancels it. A held task carries no reply until the owner approves it; if that run fails, the text stays and the owner can approve again. `omc a2a tasks list` writes control characters of a held text as `\xNN`. A task stored before its directory was recorded has none to run in, so approve refuses it with exit code 1; reject still cancels it. The guard and the core run on the local `claude` login: they remove the `ANTHROPIC_*` variables from their environment, so a provider key is not used. The guard fails closed. A reply the guard does not pass fails the task, and its text is never returned. Accepting a peer prints a fingerprint of both instances' keys to compare outside the channel.
 
 ## ACP provider keys
 
-With `OMC_ENABLE_TOOLS=secrets`, an ACP adapter gets its provider key from the secrets store: `ANTHROPIC_API_KEY` for `claude`, `OPENAI_API_KEY` for `codex`, `GEMINI_API_KEY` for `gemini`, `OPENCODE_API_KEY` for `opencode`. The store entry must be an `env` entry named like the variable, and only that provider's adapter receives it. `omc acp doctor` reports a login file of an adapter and notes that the login takes precedence over the key.
+With `OMC_ENABLE_TOOLS=secrets`, an ACP adapter gets its provider key from the secrets store: `ANTHROPIC_API_KEY` for `claude`, `OPENAI_API_KEY` for `codex`, `GEMINI_API_KEY` for `gemini`, `OPENCODE_API_KEY` for `opencode`. The store entry must be an `env` entry named like the variable, and only that provider's built-in adapter receives it. An `acp.agents` entry in the project's `.omc/config.json` never receives a stored key, even under the alias of a built-in adapter. No stored key is added while a login file of that provider is present in the adapter's home (`.claude/.credentials.json` for `claude`, `.codex/auth.json` for `codex`, and so on). `omc acp doctor` reports the login file and says that a stored key is not added while it is present.
+
+## Media Frames
+
+With `OMC_MEDIA_UNDERSTANDING=1` the prompt hook (`UserPromptSubmit`) reads the media files the prompt names, up to three, which must be existing regular files under the working directory or absolute files owned by the user. A symbolic link counts only when its target lies under the working directory or the home directory.
+
+- Audio (`mp3 wav m4a ogg opus flac aac`) is transcribed by `OMC_VOICE_STT_CMD` or `OMC_VOICE_STT_URL` when set, then by the first of `parakeet-mlx` and `whisper` found on the PATH. A local recognizer runs in an empty scratch directory and writes `<file name>.txt`; that file is its transcript. A recognizer that prints no text hands the file to the next one. On Windows a `.exe` or `.com` program on the PATH is found; a `.cmd` or `.bat` wrapper is not run. The first run of `whisper` downloads its default model. The transcript is added as untrusted data, cut to `OMC_MEDIA_MAX_CHARS` (default 6000), and cached by file hash; an empty transcript is not cached. Files over `OMC_MEDIA_MAX_BYTES` (default 20 MB) are refused before they are read, and files under 1024 bytes are not transcribed.
+- Video (`mp4 mov webm mkv avi`, up to 50 MB) gets a 4x4 contact sheet of 16 frames from `ffmpeg`, written under `.omc/artifacts/media`. Its path is given in the context for the Read tool.
+- The hook stops at `OMC_MEDIA_DEADLINE_MS` (default 110000, never more than 110000) and says so in one line, because the host drops a hook's whole output at its own timeout.
+- The media text shares the hook's one context field with the learned skills and the top-of-mind block. It takes only the room they leave, and while the top-of-mind switch is on, 4000 characters stay free for that block. A transcript is cut to fit that room, with room kept for the short lines of the files after it; a file with no room left is not recognized and is named in a short line.
+- A file is named by its path or with a leading `@`, as Claude Code writes a file mention. UNC names (`\\host\share`, `//host/share`) are never read.
+
+`media_frame` writes one frame of a video as a PNG under `.omc/artifacts/media` and returns its path. `at` is a frame number (`412`), a time (`1h5m42s`) or seconds (`12.5`).
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `OMC_MEDIA_UNDERSTANDING` | off | Set to `1` to turn the hook and `media_frame` on |
+| `OMC_VOICE_STT_CMD` | none | Recognizer argv template with `{audio_path}`; prints the text on stdout; run without a shell |
+| `OMC_VOICE_STT_URL` | none | OpenAI-compatible `/v1/audio/transcriptions` endpoint |
+| `OMC_VOICE_STT_KEY` | none | Bearer token for `OMC_VOICE_STT_URL` |
+| `OMC_VOICE_LANG` | `en` | Language sent to the recognizer |
+| `OMC_MEDIA_MAX_BYTES` | 20971520 | Largest audio file that is transcribed |
+| `OMC_MEDIA_MAX_CHARS` | 6000 | Transcript characters kept in the context per file |
+| `OMC_MEDIA_DEADLINE_MS` | 110000 | Time the hook may run before it stops (capped at 110000) |
 
 ## Session Resources
 

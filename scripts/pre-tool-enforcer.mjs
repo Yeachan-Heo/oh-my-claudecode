@@ -65,11 +65,11 @@ import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-
 import { writeDeckEntry } from './lib/deck-events.mjs';
 import { hookIntegrityMode, integrityStateDir } from './lib/hook-integrity.mjs';
 import { SANDBOX_TOOL_PATTERN, sandboxImportDenial, sandboxRuns } from './lib/sandbox-guard.mjs';
+import { rewriteBashCommand as rtkRewriteBashCommand } from './lib/rtk-rewrite.mjs';
 import { isToolGroupEnabled } from './lib/tool-groups.mjs';
 import { hasPlanId, ultragoalPlanDir, ultragoalPlanTerminal } from './lib/ultragoal-plan.mjs';
 import { evaluateEffectGuard } from './lib/effect-guard.mjs';
 import { skillCuratorLockDeny } from './lib/skill-curator-lock.mjs';
-import { rewriteBashCommand as rtkRewriteBashCommand } from './lib/rtk-rewrite.mjs';
 import { editFileTargets, isEditFileTool } from './lib/edit-file-targets.mjs';
 import { isBroadDirectory } from './lib/broad-directory.mjs';
 import { claimFile, fileLocksOn, unclaimFile } from './lib/file-edit-claims.mjs';

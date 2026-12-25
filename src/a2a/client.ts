@@ -3,28 +3,46 @@
  * goes through the guard before it leaves, and it travels as a sealed envelope both ways. The request goes to the peer's
  * address from the trust file; no other address is ever used.
  *
+ * The peer answers SendMessage at once with the task in state working. This side then reads the task with GetTask until it
+ * is no longer working, or until TASK_WAIT_MS passes. Every reply from the peer is checked against the peer's key, and with the
+ * guard on, the reply is opened and checked by the guard too. A task view from the peer is used only when its ids are UUIDs and
+ * its state is an A2A state. The error or refusal text a peer writes is shown only after the guard has passed it, with the guard on;
+ * otherwise only the reason is shown.
+ *
  * With an idempotency key the send is recorded in the effect journal (scope `a2a-<peer>`). The guard runs before the record
  * is written, so a message the guard blocks leaves no record. A replay under the same key reads the stored task and sends
- * nothing. A send with no recorded task is not sent again: its outcome is unknown.
+ * nothing. A send with no recorded task is not sent again: its outcome is unknown. The keyed send and the cancel are tried
+ * once, not ATTEMPTS times.
  */
 
 import { randomUUID } from 'node:crypto';
 import { beginEffect, readEffectRecord, sha256Hex, transitionEffect } from '../features/effect-journal/journal.js';
 import type { EffectReceipt } from '../features/effect-journal/types.js';
-import { open, readChannel, seal } from './channel.js';
+import { open, readChannel, seal, type Envelope } from './channel.js';
 import { checkMessage, guardEnabled } from './guard.js';
 import { rpcMethods } from './rpc.js';
-import { A2A_PATH, signRequest } from './request-sig.js';
-import type { A2aTaskState } from './tasks.js';
+import { A2A_PATH, REPLY_SIGNATURE_HEADER, signedHeaders, verifyReply } from './request-sig.js';
+import { isUuid } from './tasks.js';
 import { cardOf, readIdentity, readTrust, type Identity, type TrustedPeer } from './trust.js';
 
 const REQUEST_TIMEOUT_MS = 120_000;
-
-/** The task states a peer can report, as this instance's server reports them. Any other state reads as `unknown`. */
-const PEER_TASK_STATES: ReadonlySet<string> = new Set<A2aTaskState>(['submitted', 'working', 'input-required', 'completed', 'canceled', 'failed']);
-
-/** A task id from a peer: a short run of plain characters, so no text from the peer reaches the tool output through it. */
-const PEER_TASK_ID = /^[A-Za-z0-9_-]{1,64}$/;
+/** Longest wait for a task. The peer's own limits add up to less: guard on the message, core, guard on the reply. */
+const TASK_WAIT_MS = 600_000;
+const POLL_INTERVAL_MS = 1_000;
+/** Attempts of one request. A retry repeats the same messageId, so the peer returns the task it already has. */
+const ATTEMPTS = 3;
+/** The task states of the A2A protocol. A state outside this list is refused. */
+const A2A_STATES: ReadonlyArray<string> = [
+  'submitted',
+  'working',
+  'input-required',
+  'completed',
+  'canceled',
+  'failed',
+  'rejected',
+  'auth-required',
+  'unknown',
+];
 
 export class PeerNotApprovedError extends Error {
   constructor() {
@@ -33,6 +51,21 @@ export class PeerNotApprovedError extends Error {
 }
 
 export class BlockedByGuardError extends Error {}
+
+/** A refusal that the peer put in its own words. The tool frames it as untrusted text. */
+export class PeerTextError extends Error {
+  constructor(
+    readonly peer: string,
+    readonly detail: string,
+    /** The peer decided not to take the request: HTTP 403, or a JSON-RPC error in a 2xx answer. Any other status is a failure. */
+    readonly refused: boolean,
+  ) {
+    super(`peer ${peer} refused the message`);
+  }
+}
+
+/** A knock that the peer refused. The refusal stands for this card, so the caller stops knocking. */
+export class KnockRefusedError extends Error {}
 
 /** The key was used before with another message. Nothing was sent. */
 export class IdempotencyConflictError extends Error {
@@ -53,6 +86,8 @@ export interface A2aSendOptions {
   peer: string;
   text: string;
   contextId?: string;
+  messageId?: string;
+  /** Send at most once under this key; it replaces messageId. */
   idempotencyKey?: string;
   env: NodeJS.ProcessEnv;
 }
@@ -60,8 +95,12 @@ export interface A2aSendOptions {
 export interface A2aSendResult {
   taskId: string;
   contextId: string;
+  /** The A2A task state: working, input-required (held or a question), completed, failed or canceled. */
   state: string;
-  reply: string;
+  /** The reply, when the peer sent one for this state. */
+  reply?: string;
+  /** The error the peer gave for a failed task. */
+  error?: string;
 }
 
 /**
@@ -75,25 +114,24 @@ export type StoredPeerTask =
   | { kind: 'cancel_unknown'; taskId: string }
   | ({ kind: 'task' } & A2aSendResult);
 
-interface RpcResult {
+interface TaskView {
   id: string;
   contextId: string;
   status: { state: string };
   reply?: string;
   sealed?: unknown;
+  error?: string;
 }
 
 interface RpcResponse {
-  result?: RpcResult;
-  error?: { message: string };
+  result?: TaskView;
+  error?: { message: string } | string;
 }
-
-/** The peer's answer to a call: its result, or the refusal it gave. A transport failure throws instead. */
-type PeerAnswer = { ok: true; result: RpcResult } | { ok: false; refusal: string };
 
 /**
  * Asks the instance at `address` to accept this one: a signed knock carrying this instance's card. The peer keeps it as pending
- * until its owner accepts it; a known instance gets its current status back.
+ * until its owner accepts it; a known instance gets its current status back. A refusal throws KnockRefusedError; a peer that is
+ * down or fails (HTTP 5xx) or a network error throws any other error, and the caller knocks again.
  */
 export async function sendKnock(options: {
   stateDir: string;
@@ -108,199 +146,246 @@ export async function sendKnock(options: {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
-      'x-a2a-peer': identity.name,
-      'x-a2a-sig': signRequest(identity.privateKey, A2A_PATH, body),
+      ...signedHeaders(identity, A2A_PATH, body, ''),
     },
     body,
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
   const json = (await response.json()) as RpcResponse & { result?: { status?: string } };
   if (!response.ok || json.error || typeof json.result?.status !== 'string') {
-    throw new Error(`the knock was refused: ${json.error?.message ?? `HTTP ${response.status}`}`);
+    if (response.status >= 500) throw new Error(`the peer failed the knock: HTTP ${response.status}`);
+    const detail = typeof json.error === 'string' ? json.error : json.error?.message;
+    const reason = typeof detail === 'string' ? detail : `HTTP ${response.status}`;
+    throw new KnockRefusedError(visibleControls(reason.slice(0, 200), { singleLine: true }));
   }
   return json.result.status;
 }
 
-export async function sendA2aMessage(options: A2aSendOptions): Promise<A2aSendResult> {
-  const identity = identityOf(options.stateDir);
-  const peer = acceptedPeer(options.stateDir, options.peer);
-  const guard = guardEnabled(options.env);
-  if (guard && !peer.channelKey) throw new PeerNotApprovedError();
-  if (guard) {
-    const verdict = await checkMessage(options.text, options.env);
-    if (!verdict.ok) throw new BlockedByGuardError(`blocked-by-guard: ${verdict.reason}`);
+/**
+ * Writes C0 and C1 control characters, ESC and DEL as \xNN, so text a peer sent cannot hide or rewrite what the owner reads in a
+ * terminal. Newline and tab stay as they are in a text of several lines. With `singleLine` they are written as \xNN too, for a field
+ * printed on one line, so a peer cannot start a second line of output.
+ */
+export function visibleControls(text: string, options: { singleLine?: boolean } = {}): string {
+  let out = '';
+  for (const char of text) {
+    const code = char.codePointAt(0) ?? 0;
+    const layout = !options.singleLine && (code === 0x09 || code === 0x0a);
+    const control = (code < 0x20 && !layout) || (code >= 0x7f && code <= 0x9f);
+    out += control ? `\\x${code.toString(16).padStart(2, '0')}` : char;
   }
-  // Scoped to this sender: the peer keeps one owner per message id, so the same key from two senders is two messages.
-  const messageId =
-    options.idempotencyKey === undefined ? randomUUID() : sha256Hex(JSON.stringify([identity.name, options.idempotencyKey]));
-  const contextId = options.contextId;
-  const ctx = { stateDir: options.stateDir, identity, peer, guard, env: options.env };
-  if (options.idempotencyKey === undefined) {
-    const answer = await peerCall(ctx, rpcMethods({}).send, messageParams(ctx, options.text, messageId, contextId));
-    if (!answer.ok) throw new Error(`peer ${peer.name} refused the message: ${answer.refusal}`);
-    return resultOf(ctx, answer.result);
-  }
-  return sendRecorded(ctx, options.text, contextId, options.idempotencyKey, messageId);
+  return out;
 }
 
-/** The task a key was sent as, read from the peer. Nothing is sent; the record only gains the state the peer reports. */
-export async function readA2aTask(options: { stateDir: string; peer: string; idempotencyKey: string; env: NodeJS.ProcessEnv }): Promise<StoredPeerTask> {
-  const identity = identityOf(options.stateDir);
-  const peer = acceptedPeer(options.stateDir, options.peer);
-  const stored = storedTaskId(options.stateDir, peer.name, options.idempotencyKey);
-  if (stored.kind !== 'task') return stored;
-  const ctx = { stateDir: options.stateDir, identity, peer, guard: guardEnabled(options.env), env: options.env };
-  return readStored(ctx, options.idempotencyKey, stored.taskId);
-}
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
- * Ask the peer to cancel the task of a key. The cancel answer is not the confirmation: the state reported is the one read
- * after the cancel, so only a read that shows canceled is reported as canceled. When the cancel or its read fails, the
- * outcome is unknown and the task id is returned with it.
+ * The task view a peer sent, checked before any of its fields is used: the id and the contextId are UUIDs, and the state is an
+ * A2A state. The messages name the field and never its value.
  */
-export async function cancelA2aTask(options: { stateDir: string; peer: string; idempotencyKey: string; env: NodeJS.ProcessEnv }): Promise<StoredPeerTask> {
-  const identity = identityOf(options.stateDir);
-  const peer = acceptedPeer(options.stateDir, options.peer);
-  const stored = storedTaskId(options.stateDir, peer.name, options.idempotencyKey);
-  if (stored.kind !== 'task') return stored;
-  const ctx = { stateDir: options.stateDir, identity, peer, guard: guardEnabled(options.env), env: options.env };
-  try {
-    await peerCall(ctx, rpcMethods({}).cancel, { id: stored.taskId });
-    return await readStored(ctx, options.idempotencyKey, stored.taskId);
-  } catch {
-    return { kind: 'cancel_unknown', taskId: stored.taskId };
+function checkedView(peer: string, view: TaskView): TaskView {
+  if (!isUuid(view.id)) throw new Error(`peer ${peer} sent a task id that is not a UUID`);
+  if (!isUuid(view.contextId)) throw new Error(`peer ${peer} sent a contextId that is not a UUID`);
+  const state: unknown = (view as { status?: { state?: unknown } }).status?.state;
+  if (typeof state !== 'string' || !A2A_STATES.includes(state)) {
+    throw new Error(`peer ${peer} sent a task state that is not an A2A state`);
+  }
+  return view;
+}
+
+/** One signed JSON-RPC call to the peer. The reply must carry the peer's signature over this request. */
+async function rpcCall(
+  peer: TrustedPeer,
+  identity: Identity,
+  address: string,
+  method: string,
+  params: Record<string, unknown>,
+): Promise<TaskView> {
+  const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method, params });
+  const headers = signedHeaders(identity, A2A_PATH, body, peer.publicKey);
+  const response = await fetch(`${address}${A2A_PATH}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...headers },
+    body,
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
+  const text = await response.text();
+  const replySignature = response.headers.get(REPLY_SIGNATURE_HEADER);
+  if (!replySignature || !verifyReply(peer.publicKey, headers['x-a2a-sig'], text, replySignature)) {
+    throw new Error(`peer ${peer.name} sent a reply that its key does not sign`);
+  }
+  const json = JSON.parse(text) as RpcResponse;
+  if (!response.ok || !json.result) {
+    const detail = typeof json.error === 'string' ? json.error : (json.error?.message ?? `HTTP ${response.status}`);
+    throw new PeerTextError(peer.name, detail, response.ok || response.status === 403);
+  }
+  return checkedView(peer.name, json.result);
+}
+
+/** Repeats a call that failed in transit. A refusal from the peer is final and is not repeated. */
+async function callWithRetry<T>(call: () => Promise<T>, attempts: number): Promise<T> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await call();
+    } catch (error) {
+      if (error instanceof PeerTextError || attempt >= attempts) throw error;
+    }
   }
 }
 
-interface PeerContext {
+/** The reply of a task that carries one: opened and checked by the guard when it is on. */
+async function replyOf(options: { stateDir: string; env: NodeJS.ProcessEnv }, peer: TrustedPeer, view: TaskView): Promise<string> {
+  if (!guardEnabled(options.env)) {
+    if (view.reply === undefined) throw new Error(`peer ${peer.name} sent only a sealed reply: set OMC_A2A_GUARD=1 here too`);
+    return view.reply;
+  }
+  const keys = readChannel(options.stateDir);
+  if (!keys || typeof view.sealed !== 'object' || view.sealed === null) {
+    throw new Error(`peer ${peer.name} sent no sealed reply`);
+  }
+  const text = open(view.sealed as Envelope, keys.privateKey);
+  const verdict = await checkMessage(text, options.env);
+  if (!verdict.ok) {
+    throw new BlockedByGuardError(`blocked-by-guard: the reply from peer ${peer.name} was withheld (${verdict.reason})`);
+  }
+  return text;
+}
+
+/** An accepted peer with an address, and the signed calls to it. */
+interface PeerLink {
   stateDir: string;
   identity: Identity;
   peer: TrustedPeer;
   guard: boolean;
   env: NodeJS.ProcessEnv;
+  /** With the guard on, peer text that the guard does not pass shows only the reason. */
+  screened(text: string): Promise<string>;
+  /** One signed call; a refusal the peer wrote is screened before it leaves. */
+  call(method: string, params: Record<string, unknown>, attempts?: number): Promise<TaskView>;
 }
 
-function identityOf(stateDir: string): Identity {
-  const identity = readIdentity(stateDir);
+function linkTo(options: { stateDir: string; peer: string; env: NodeJS.ProcessEnv }): PeerLink {
+  const identity = readIdentity(options.stateDir);
   if (!identity) throw new Error('no identity in this state dir; run omc a2a id first');
-  return identity;
-}
-
-function acceptedPeer(stateDir: string, name: string): TrustedPeer {
-  const peer = readTrust(stateDir).peers.find((entry) => entry.name === name && entry.status === 'accepted');
+  const peer = readTrust(options.stateDir).peers.find((entry) => entry.name === options.peer && entry.status === 'accepted');
   if (!peer) throw new PeerNotApprovedError();
   if (!peer.address) throw new Error(`peer ${peer.name} has no address`);
-  return peer;
+  const address = peer.address.replace(/\/$/, '');
+  const guard = guardEnabled(options.env);
+  const screened = async (text: string): Promise<string> => {
+    if (!guard) return text;
+    const verdict = await checkMessage(text, options.env);
+    return verdict.ok ? text : `withheld (${verdict.reason})`;
+  };
+  const call = (method: string, params: Record<string, unknown>, attempts: number = ATTEMPTS): Promise<TaskView> =>
+    callWithRetry(() => rpcCall(peer, identity, address, method, params), attempts).catch(async (error: unknown) => {
+      if (error instanceof PeerTextError) throw new PeerTextError(peer.name, await screened(error.detail), error.refused);
+      throw error;
+    });
+  return { stateDir: options.stateDir, identity, peer, guard, env: options.env, screened, call };
 }
 
-function messageParams(ctx: PeerContext, text: string, messageId: string, contextId: string | undefined): Record<string, unknown> {
-  const message = { messageId, ...(contextId !== undefined ? { contextId } : {}) };
-  if (!ctx.guard) return { message: { ...message, parts: [{ kind: 'text', text }] } };
-  if (!ctx.peer.channelKey) throw new PeerNotApprovedError();
-  return { message, sealed: seal(text, ctx.peer.channelKey) };
-}
-
-/**
- * One signed JSON-RPC call to the peer. A 403, or a 2xx with a JSON-RPC error, is a refusal and is returned. Any other answer,
- * a transport failure and a body that is not JSON throw: the outcome of the call is then unknown.
- */
-async function peerCall(ctx: PeerContext, method: string, params: Record<string, unknown>): Promise<PeerAnswer> {
-  const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method, params });
-  if (!ctx.peer.address) throw new Error(`peer ${ctx.peer.name} has no address`);
-  const response = await fetch(`${ctx.peer.address.replace(/\/$/, '')}${A2A_PATH}`, {
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      'x-a2a-peer': ctx.identity.name,
-      'x-a2a-sig': signRequest(ctx.identity.privateKey, A2A_PATH, body),
-    },
-    body,
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-  });
-  if (response.status === 403) {
-    await response.body?.cancel();
-    return { ok: false, refusal: 'HTTP 403' };
+/** Reads the task until it is no longer working, or until TASK_WAIT_MS passes. */
+async function untilSettled(link: PeerLink, first: TaskView): Promise<TaskView> {
+  let view = first;
+  const deadline = Date.now() + TASK_WAIT_MS;
+  while (view.status.state === 'working' && Date.now() < deadline) {
+    await sleep(POLL_INTERVAL_MS);
+    view = await link.call('GetTask', { id: first.id });
   }
-  const json = (await response.json()) as RpcResponse;
-  if (response.ok && json.error) return { ok: false, refusal: json.error.message };
-  if (!response.ok || !json.result) throw new Error(`peer ${ctx.peer.name} answered HTTP ${response.status} without a result`);
-  return { ok: true, result: checkedResult(ctx, json.result) };
+  return view;
 }
 
-/** The peer's task as this instance accepts it: a task id in the accepted form, and a state from the peer's list. */
-function checkedResult(ctx: PeerContext, result: RpcResult): RpcResult {
-  if (typeof result.id !== 'string' || !PEER_TASK_ID.test(result.id)) {
-    throw new Error(`peer ${ctx.peer.name} answered with a task id outside the accepted form`);
+/** What a task view says: the state, and the reply or the error the peer gave, checked by the guard. */
+async function resultOf(link: PeerLink, view: TaskView): Promise<A2aSendResult> {
+  const state = view.status.state;
+  const base: A2aSendResult = { taskId: view.id, contextId: view.contextId, state };
+  if (state === 'failed') return { ...base, error: await link.screened(view.error ?? 'the peer failed the task') };
+  // Under the guard a reply comes only sealed, so a completed task without a sealed reply is refused.
+  if (link.guard && state === 'completed' && view.sealed === undefined) {
+    throw new Error(`peer ${link.peer.name} sent no sealed reply`);
   }
-  const state = PEER_TASK_STATES.has(result.status?.state) ? result.status.state : 'unknown';
-  return { ...result, status: { state } };
+  if (view.reply === undefined && view.sealed === undefined) return base;
+  return { ...base, reply: await replyOf(link, link.peer, view) };
 }
 
-/**
- * The reply of a peer's task. Under the guard a reply comes only sealed: a plain reply is refused, and so is a completed task
- * without a sealed reply. A task with no reply yet, or one held for its owner, returns its state with an empty reply.
- */
-function resultOf(ctx: PeerContext, result: RpcResult): A2aSendResult {
-  const state = result.status.state;
-  if (!ctx.guard) return { taskId: result.id, contextId: result.contextId, state, reply: result.reply ?? '' };
-  if (result.reply !== undefined) throw new Error(`peer ${ctx.peer.name} sent a plain reply on the protected channel`);
-  let reply = '';
-  if (typeof result.sealed === 'object' && result.sealed !== null) {
-    const keys = readChannel(ctx.stateDir);
-    if (!keys) throw new Error('the protected channel has no keys: run omc a2a id with OMC_A2A_GUARD=1 first');
-    reply = open(result.sealed as Parameters<typeof open>[0], keys.privateKey);
-  } else if (state === 'completed') {
-    throw new Error(`peer ${ctx.peer.name} completed the task without a sealed reply`);
+export async function sendA2aMessage(options: A2aSendOptions): Promise<A2aSendResult> {
+  if (options.contextId !== undefined && !isUuid(options.contextId)) throw new Error('contextId must be a UUID');
+  const link = linkTo(options);
+  const { identity, peer, guard } = link;
+  const key = options.idempotencyKey;
+  const message = {
+    // Scoped to this sender: the peer keeps one owner per message id, so the same key from two senders is two messages.
+    messageId: key === undefined ? (options.messageId ?? randomUUID()) : sha256Hex(JSON.stringify([identity.name, key])),
+    ...(options.contextId !== undefined ? { contextId: options.contextId } : {}),
+  };
+  let params: Record<string, unknown>;
+  if (guard) {
+    if (!peer.channelKey) throw new PeerNotApprovedError();
+    const verdict = await checkMessage(options.text, options.env);
+    if (!verdict.ok) throw new BlockedByGuardError(`blocked-by-guard: ${verdict.reason}`);
+    params = { message, sealed: seal(options.text, peer.channelKey) };
+  } else {
+    params = { message: { ...message, parts: [{ kind: 'text', text: options.text }] } };
   }
-  return { taskId: result.id, contextId: result.contextId, state, reply };
+
+  if (key !== undefined) return sendRecorded(link, key, params, options.text, options.contextId);
+  const view = await link.call(rpcMethods({}).send, params);
+  return resultOf(link, await untilSettled(link, view));
 }
 
 /** Records the peer's task id and state under the key, so a replay and the status read find the task. */
-function recordTask(ctx: PeerContext, scope: string, key: string, bindingSha256: string | undefined, result: RpcResult): void {
+function recordTask(link: PeerLink, key: string, bindingSha256: string | undefined, view: TaskView): void {
   const receipt: EffectReceipt = {
     decision: 'accepted',
-    receipt_id: result.id,
-    projection: { a2a_state: result.status.state },
+    receipt_id: view.id,
+    projection: { a2a_state: view.status.state },
     source: 'provider',
   };
-  transitionEffect({ stateDir: ctx.stateDir, scope, key, bindingSha256, to: 'accepted', receipt });
+  transitionEffect({ stateDir: link.stateDir, scope: `a2a-${link.peer.name}`, key, bindingSha256, to: 'accepted', receipt });
 }
 
-async function sendRecorded(ctx: PeerContext, text: string, contextId: string | undefined, key: string, messageId: string): Promise<A2aSendResult> {
-  const scope = `a2a-${ctx.peer.name}`;
-  const bindingSha256 = sha256Hex(JSON.stringify([ctx.peer.name, text, contextId ?? null]));
-  const begun = beginEffect({ stateDir: ctx.stateDir, scope, key, bindingSha256 });
+async function sendRecorded(
+  link: PeerLink,
+  key: string,
+  params: Record<string, unknown>,
+  text: string,
+  contextId: string | undefined,
+): Promise<A2aSendResult> {
+  const { stateDir, peer } = link;
+  const scope = `a2a-${peer.name}`;
+  const bindingSha256 = sha256Hex(JSON.stringify([peer.name, text, contextId ?? null]));
+  const begun = beginEffect({ stateDir, scope, key, bindingSha256 });
   if (begun.status === 'binding_conflict') throw new IdempotencyConflictError();
+  let view: TaskView;
   if (begun.record.receipt?.receipt_id) {
-    const answer = await peerCall(ctx, rpcMethods({}).get, { id: begun.record.receipt.receipt_id });
-    if (!answer.ok) throw new Error(`peer ${ctx.peer.name} refused the read: ${answer.refusal}`);
-    recordTask(ctx, scope, key, bindingSha256, answer.result);
-    return resultOf(ctx, answer.result);
+    view = await link.call(rpcMethods({}).get, { id: begun.record.receipt.receipt_id });
+  } else {
+    if (begun.record.state === 'rejected') throw new Error(`peer ${peer.name} refused the earlier send under this key`);
+    if (begun.status === 'existing') throw new OutcomeUnknownError();
+    transitionEffect({ stateDir, scope, key, bindingSha256, to: 'dispatched' });
+    try {
+      view = await link.call(rpcMethods({}).send, params, 1);
+    } catch (error) {
+      if (!(error instanceof PeerTextError && error.refused)) {
+        transitionEffect({ stateDir, scope, key, bindingSha256, to: 'outcome_unknown' });
+        throw new OutcomeUnknownError();
+      }
+      transitionEffect({
+        stateDir,
+        scope,
+        key,
+        bindingSha256,
+        to: 'rejected',
+        receipt: { decision: 'rejected', receipt_id: null, projection: null, source: 'provider' },
+      });
+      throw error;
+    }
   }
-  if (begun.record.state === 'rejected') throw new Error(`peer ${ctx.peer.name} refused the earlier send under this key`);
-  if (begun.status === 'existing') throw new OutcomeUnknownError();
-
-  transitionEffect({ stateDir: ctx.stateDir, scope, key, bindingSha256, to: 'dispatched' });
-  let answer: PeerAnswer;
-  try {
-    answer = await peerCall(ctx, rpcMethods({}).send, messageParams(ctx, text, messageId, contextId));
-  } catch {
-    transitionEffect({ stateDir: ctx.stateDir, scope, key, bindingSha256, to: 'outcome_unknown' });
-    throw new OutcomeUnknownError();
-  }
-  if (!answer.ok) {
-    transitionEffect({
-      stateDir: ctx.stateDir,
-      scope,
-      key,
-      bindingSha256,
-      to: 'rejected',
-      receipt: { decision: 'rejected', receipt_id: null, projection: null, source: 'provider' },
-    });
-    throw new Error(`peer ${ctx.peer.name} refused the message: ${answer.refusal}`);
-  }
-  recordTask(ctx, scope, key, bindingSha256, answer.result);
-  return resultOf(ctx, answer.result);
+  recordTask(link, key, bindingSha256, view);
+  const settled = await untilSettled(link, view);
+  recordTask(link, key, bindingSha256, settled);
+  return resultOf(link, settled);
 }
 
 /** The task id stored under a key, or what the journal says when there is none. Writes nothing. */
@@ -312,9 +397,36 @@ function storedTaskId(stateDir: string, peer: string, key: string): { kind: 'tas
   return taskId ? { kind: 'task', taskId } : { kind: 'outcome_unknown' };
 }
 
-async function readStored(ctx: PeerContext, key: string, taskId: string): Promise<StoredPeerTask> {
-  const answer = await peerCall(ctx, rpcMethods({}).get, { id: taskId });
-  if (!answer.ok) throw new Error(`peer ${ctx.peer.name} refused the read: ${answer.refusal}`);
-  recordTask(ctx, `a2a-${ctx.peer.name}`, key, undefined, answer.result);
-  return { kind: 'task', ...resultOf(ctx, answer.result) };
+async function readStored(link: PeerLink, key: string, taskId: string): Promise<StoredPeerTask> {
+  const view = await link.call(rpcMethods({}).get, { id: taskId });
+  recordTask(link, key, undefined, view);
+  return { kind: 'task', ...(await resultOf(link, view)) };
+}
+
+/** The task a key was sent as, read from the peer. Nothing is sent; the record only gains the state the peer reports. */
+export async function readA2aTask(options: { stateDir: string; peer: string; idempotencyKey: string; env: NodeJS.ProcessEnv }): Promise<StoredPeerTask> {
+  const link = linkTo(options);
+  const stored = storedTaskId(options.stateDir, link.peer.name, options.idempotencyKey);
+  if (stored.kind !== 'task') return stored;
+  return readStored(link, options.idempotencyKey, stored.taskId);
+}
+
+/**
+ * Ask the peer to cancel the task of a key. The cancel answer is not the confirmation: the state reported is the one read
+ * after the cancel, so only a read that shows canceled is reported as canceled. When the cancel or its read fails, the
+ * outcome is unknown and the task id is returned with it.
+ */
+export async function cancelA2aTask(options: { stateDir: string; peer: string; idempotencyKey: string; env: NodeJS.ProcessEnv }): Promise<StoredPeerTask> {
+  const link = linkTo(options);
+  const stored = storedTaskId(options.stateDir, link.peer.name, options.idempotencyKey);
+  if (stored.kind !== 'task') return stored;
+  try {
+    await link.call(rpcMethods({}).cancel, { id: stored.taskId }, 1).catch((error: unknown) => {
+      // A refused cancel is not an unknown outcome: the read below says what state the task is in.
+      if (!(error instanceof PeerTextError && error.refused)) throw error;
+    });
+    return await readStored(link, options.idempotencyKey, stored.taskId);
+  } catch {
+    return { kind: 'cancel_unknown', taskId: stored.taskId };
+  }
 }

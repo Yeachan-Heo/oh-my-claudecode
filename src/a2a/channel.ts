@@ -43,6 +43,8 @@ export interface Envelope {
 }
 
 const KNOCK_INTERVAL_MS = 30_000;
+/** The longest wait for the owner's decision on a knock. */
+const KNOCK_TIMEOUT_MS = 30 * 60_000;
 const HKDF_INFO = Buffer.from('omc-a2a-channel-v1', 'utf8');
 
 function channelFile(stateDir: string): string {
@@ -116,17 +118,24 @@ export function open(envelope: Envelope, privateKey: string): string {
 }
 
 /**
- * Sends the knock now and then every intervalMs, until isDecided reports that the peer is accepted or revoked. Resolves when
- * it is decided.
+ * Sends the knock now and then every intervalMs, until isDecided reports that the peer is accepted or revoked, or until timeoutMs
+ * has passed. Resolves 'decided' or 'timeout'. A send that throws ends the wait with that error: the send decides which failures
+ * are worth another knock, and a refusal is not one of them.
  */
 export async function knockUntilDecided(options: {
   send(): Promise<void>;
   isDecided(): boolean;
   intervalMs?: number;
-}): Promise<void> {
+  timeoutMs?: number;
+}): Promise<'decided' | 'timeout'> {
   const interval = options.intervalMs ?? KNOCK_INTERVAL_MS;
+  const deadline = Date.now() + (options.timeoutMs ?? KNOCK_TIMEOUT_MS);
   while (!options.isDecided()) {
+    if (Date.now() >= deadline) return 'timeout';
     await options.send();
+    // An answer that decides the peer ends the wait at once, without another interval.
+    if (options.isDecided()) return 'decided';
     await new Promise<void>((resolve) => setTimeout(resolve, interval));
   }
+  return 'decided';
 }

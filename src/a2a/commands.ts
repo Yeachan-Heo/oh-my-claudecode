@@ -11,7 +11,8 @@ import { mkdirSync, existsSync, readFileSync, writeFileSync } from 'fs';
 import { dirname } from 'path';
 import { getGlobalOmcStatePath } from '../utils/paths.js';
 import { fetchAgentCard } from './card.js';
-import { channelFingerprint, ensureChannelKeys, readChannel } from './channel.js';
+import { channelFingerprint, ensureChannelKeys, knockUntilDecided, readChannel } from './channel.js';
+import { KnockRefusedError, sendKnock, visibleControls } from './client.js';
 import { guardEnabled } from './guard.js';
 import { requireSecureEndpoint, runAuthorizationCodeFlow, writeStoredTokens } from './oauth.js';
 import { rpcMethods } from './rpc.js';
@@ -253,12 +254,12 @@ export async function discoverAgent(ctx: A2aCommandContext, url: string, addName
     verifyAgentCardSignature(card, ctx.env);
     methods = rpcMethods(card);
   } catch (error) {
-    ctx.err(`discover failed: ${error instanceof Error ? error.message : String(error)}`);
+    ctx.err(`discover failed: ${visibleControls(error instanceof Error ? error.message : String(error), { singleLine: true })}`);
     return 1;
   }
 
-  ctx.out(`card name: ${JSON.stringify(card.name ?? null)}`);
-  ctx.out(`protocolVersion: ${JSON.stringify(card.protocolVersion ?? null)}`);
+  ctx.out(`card name: ${visibleControls(JSON.stringify(card.name ?? null), { singleLine: true })}`);
+  ctx.out(`protocolVersion: ${visibleControls(JSON.stringify(card.protocolVersion ?? null), { singleLine: true })}`);
   ctx.out(`methods: ${methods.send}, ${methods.get}, ${methods.cancel}`);
 
   if (addName === undefined) return 0;
@@ -365,6 +366,56 @@ export async function setPeerStatusCommand(ctx: A2aCommandContext, name: string,
   }
 }
 
+/**
+ * Knocks at the address of another instance until its owner accepts or revokes this one. Each answer is printed: the first knock
+ * goes now, and the next one every 30 seconds while the answer is pending. Exits 0 when accepted; 1 when revoked, when the peer
+ * refuses the knock (the reason is printed), or when no decision comes within 30 minutes.
+ */
+export async function knockCommand(ctx: A2aCommandContext, address: string): Promise<number> {
+  const stateDir = peersStateDirOrRefuse(ctx);
+  if (!stateDir) return 1;
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(address);
+  } catch {
+    ctx.err(`not a URL: ${address}`);
+    return 1;
+  }
+  if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
+    ctx.err('the address must be http or https');
+    return 1;
+  }
+  if (!readIdentity(stateDir)) {
+    ctx.err('no identity in this state dir; run omc a2a id first');
+    return 1;
+  }
+  const answer: { status?: string } = {};
+  let outcome: 'decided' | 'timeout';
+  try {
+    outcome = await knockUntilDecided({
+      send: async () => {
+        try {
+          answer.status = await sendKnock({ stateDir, address, env: ctx.env });
+        } catch (error) {
+          if (error instanceof KnockRefusedError) throw error;
+          ctx.err(`knock failed, trying again: ${visibleControls(messageOf(error), { singleLine: true })}`);
+          return;
+        }
+        ctx.out(`${address} answered ${visibleControls(answer.status ?? '', { singleLine: true })}`);
+      },
+      isDecided: () => answer.status === 'accepted' || answer.status === 'revoked',
+    });
+  } catch (error) {
+    ctx.err(`knock refused: ${visibleControls(messageOf(error), { singleLine: true })}`);
+    return 1;
+  }
+  if (outcome === 'timeout') {
+    ctx.err('no decision on this knock within 30 minutes');
+    return 1;
+  }
+  return answer.status === 'accepted' ? 0 : 1;
+}
+
 /** Lists peers as name, status and address. */
 export async function listPeersCommand(ctx: A2aCommandContext): Promise<number> {
   const stateDir = peersStateDirOrRefuse(ctx);
@@ -373,7 +424,7 @@ export async function listPeersCommand(ctx: A2aCommandContext): Promise<number> 
     const { peers } = readTrust(stateDir);
     if (peers.length === 0) ctx.out('no peers');
     for (const peer of peers) {
-      ctx.out(`${peer.name}\t${peer.status}\t${peer.address ?? '-'}`);
+      ctx.out(`${peer.name}\t${peer.status}\t${visibleControls(peer.address ?? '-', { singleLine: true })}`);
     }
     return 0;
   } catch (error) {

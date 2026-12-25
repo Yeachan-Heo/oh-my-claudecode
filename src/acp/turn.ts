@@ -114,7 +114,7 @@ export async function runAcpTurn(options: TurnOptions): Promise<TurnResult> {
       spec: options.spec,
       cwd,
       ...(options.env ? { env: options.env } : {}),
-      credentials: storedProviderCredentials(options.alias),
+      credentials: storedProviderCredentials(options.alias, options.spec, options.env ?? process.env),
       onUpdate: (params) => {
         appendFileSync(eventsPath, `${JSON.stringify({ method: 'session/update', params })}\n`);
         // params may be missing in a malformed update: the optional chain keeps that from throwing into the stream.

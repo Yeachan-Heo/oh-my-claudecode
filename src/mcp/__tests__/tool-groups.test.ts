@@ -73,6 +73,7 @@ describe('group names', () => {
     expect(OPT_IN_GROUPS).toContain('code');
     expect(OPT_IN_GROUPS).toContain('review');
     expect(OPT_IN_GROUPS).toContain('secrets');
+    expect(OPT_IN_GROUPS).toContain('a2a');
     expect(OPT_IN_GROUPS).toContain('testreport');
     expect(OPT_IN_GROUPS).toContain('web');
     expect(OPT_IN_GROUPS).toContain('jq');
@@ -89,7 +90,6 @@ describe('group names', () => {
     expect(OPT_IN_GROUPS).toContain('homeassistant');
     expect(OPT_IN_GROUPS).toContain('channels');
     expect(OPT_IN_GROUPS).toContain('voice');
-    expect(OPT_IN_GROUPS).toContain('a2a');
     for (const group of OPT_IN_GROUPS) {
       expect(Object.values(TOOL_CATEGORIES)).toContain(group);
       expect(SHARED_GROUP_MAP[group], group).toBe(group);

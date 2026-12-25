@@ -2852,11 +2852,18 @@ Off unless `OMC_A2A=1` and `OMC_A2A_PEERS=1` are both set. Each instance has an 
 omc a2a id --name alpha --address http://10.0.0.1:8080   # first run creates the identity and prints the card
 omc a2a peers add omc-a2a://...                          # the peer's card; stays pending
 omc a2a peers accept beta
-omc a2a peers revoke beta                                # records the state; no request path enforces it yet
+omc a2a peers revoke beta                                # takes effect for the next request
 omc a2a peers list
+omc a2a knock https://10.0.0.2:8080                       # ask beta to accept this instance; waits for beta's owner
 ```
 
-Peer states are `pending`, `accepted` and `revoked`; they are stored in `a2a/trust.json` (mode 0600). A peer cannot reuse this instance's name or key. Without `--name` the identity is named `omc-` plus 12 hex digits of its public key. The trust state is only recorded for now; no request path reads it.
+Peer states are `pending`, `accepted` and `revoked`; they are stored in `a2a/trust.json` (mode 0600). A peer cannot reuse this instance's name or key. Without `--name` the identity is named `omc-` plus 12 hex digits of its public key.
+
+`omc a2a knock <address>` sends this instance's card to the other instance, signed with its identity key, and asks it to accept this one. The other instance keeps the card as pending; at most 20 pending peers wait at once, and a knock beyond that is refused. The command prints each answer and knocks again every 30 seconds while the answer is pending. It exits 0 when the owner accepts (`accepted`) and 1 when the owner revokes (`revoked`). It also exits 1, with the reason printed, when the peer refuses the knock for good (a name held by another key, this instance's own card, the pending limit), and when no decision comes within 30 minutes; a peer that is down or fails is knocked again. The answer is not checked against a key, because the other instance's key is not known before the first knock. Compare the fingerprint that `omc a2a peers accept` prints on both sides before the channel is used.
+
+Every request to a peer carries `X-A2A-Peer` (the sender's name), `X-A2A-To` (the recipient's public key; empty for a knock), `X-A2A-Time` (milliseconds) and `X-A2A-Sig`, an ed25519 signature over the path, the body, the recipient and the time. The server accepts a request only from an accepted peer, addressed to this instance, and with a time within five minutes of its clock. The server signs each reply with its own key over the request signature and the SHA-256 of the reply body (`X-A2A-Reply-Sig`), and the client checks that signature against the peer's key before it reads the reply.
+
+`omc a2a tasks list` shows the tasks of remote peers. A message that the guard held (`OMC_A2A_GUARD=1`) waits there with its text until `omc a2a tasks approve <taskId>` runs it or `omc a2a tasks reject <taskId>` cancels it. A run that fails keeps the text, so approve can run it again, and the approve command exits with code 1 while the task is failed. The reply of an approved message passes the guard before it leaves, whatever `OMC_A2A_GUARD` is set to in the owner's shell. With `OMC_A2A_GUARD=1` the messages travel sealed (X25519 and AES-256-GCM) and pass the guard in both directions. The guard and the reply core run `claude -p` on the login of `claude`; ANTHROPIC_* variables are removed from their environment, CLAUDE_CODE_OAUTH_TOKEN is kept.
 
 ### HUD Presets
 
@@ -2888,7 +2895,7 @@ Permission requests (`session/request_permission`) follow `acp.permissions` in `
 - `deny`: refuses every request. `approve-all`: allows every request.
 - `ask`: needs a person. A non-interactive run fails the turn with `PermissionPromptUnavailableError`; with `acp.nonInteractivePermissions: "deny"` the request is refused instead.
 
-The adapter receives only `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LANGUAGE`, `TZ`, `TMPDIR`, `TMP`, `TEMP`, `LC_*`, `XDG_*` and the names listed in the alias's `envAllow`.
+The adapter receives only `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LANGUAGE`, `TZ`, `TMPDIR`, `TMP`, `TEMP`, `LC_*`, `XDG_*` and the names listed in the alias's `envAllow`. A name in `envAllow` that ends in `_API_KEY`, `_AUTH_TOKEN` or `_OAUTH_TOKEN`, or is `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` or `AWS_BEARER_TOKEN_BEDROCK`, is not passed: a credential reaches an adapter only from the secrets store. A built-in adapter starts in the home directory (npx reads the working directory's `node_modules/.bin` and `.npmrc`); a project command starts in the project directory. Either way the session directory goes over the protocol.
 
 Sessions: `omc acp spawn [alias] --cwd <dir> --task <text> [--mode run|session] [--label <name>] [--resume <target>] [--model <id>] [--timeout <seconds>]`. `--mode run` is one-shot; `--mode session` keeps the agent session, so `--resume <target>` continues it in a later turn (`session/load` on a v1 agent that advertises `loadSession`, `session/resume` on protocol v2; any other agent fails with `ACP_RESUME_UNSUPPORTED` instead of starting a new session). There is no daemon: the process that runs a turn listens on `.omc/state/acp/<id>.sock` while the turn runs (on Windows, a named pipe `\\.\pipe\omc-acp-<id>-<random>` instead of a file; the endpoint is saved in the record as `controlEndpoint` while the turn runs, and `steer`, `cancel` and `close` read it there).
 

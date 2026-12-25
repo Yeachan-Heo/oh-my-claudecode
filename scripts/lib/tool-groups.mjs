@@ -72,6 +72,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'mem': 'mem',
   'compress': 'compress',
   'secrets': 'secrets',
+  'a2a': 'a2a',
   'testreport': 'testreport',
   'web': 'web',
   'offload': 'offload',
@@ -82,7 +83,6 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'skill-mcp': 'skill-mcp',
   'tts': 'tts',
   'music': 'music',
-  'a2a': 'a2a',
 };
 
 // Groups that are off until OMC_ENABLE_TOOLS names them.
@@ -127,6 +127,7 @@ const OPT_IN_GROUPS = [
   'compress',
   'review',
   'secrets',
+  'a2a',
   'testreport',
   'web',
   'offload',
@@ -136,7 +137,6 @@ const OPT_IN_GROUPS = [
   'meetings',
   'tts',
   'music',
-  'a2a',
 ];
 
 function parseGroupList(value) {
