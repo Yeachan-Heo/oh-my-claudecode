@@ -290,12 +290,13 @@ describe('role Bash guard (pre-tool-enforcer.mjs)', () => {
   });
 });
 
-// A team worker of a read role: OMC_TEAM_ROLE names it, OMC_TEAM_WORKER and OMC_TEAM_STATE_ROOT place its worker directory. OMC_ROLE_BASH_GUARD is
-// unset in these calls: the team check is judged in every mode. worker null leaves OMC_TEAM_WORKER unset (a default parameter would not:
-// it replaces undefined).
+// A team worker of a read role: OMC_TEAM_ROLE names it, OMC_TEAM_WORKER and OMC_TEAM_STATE_ROOT place its worker directory, and OMC_TEAM_READ_GUARD=1
+// (set by the launch under the guarded or probe switch) makes the check judge it. OMC_ROLE_BASH_GUARD is unset in these calls. worker null leaves
+// OMC_TEAM_WORKER unset (a default parameter would not: it replaces undefined).
 function teamEnv(role: string, worker: string | null = 'team-a/w1'): Record<string, string | undefined> {
   return {
     OMC_ROLE_BASH_GUARD: undefined,
+    OMC_TEAM_READ_GUARD: '1',
     OMC_TEAM_ROLE: role,
     OMC_TEAM_WORKER: worker ?? undefined,
     OMC_TEAM_STATE_ROOT: join(projectDir, 'team-state'),
@@ -345,5 +346,18 @@ describe('team worker of a read role (pre-tool-enforcer.mjs)', () => {
   it('judges a role that may write (executor) and a missing role not at all', () => {
     expect(verdictOf(callTool('Edit', { file_path: join(projectDir, 'a.ts') }, null, teamEnv('executor')))).toBe('allow');
     expect(verdictOf(callTool('Edit', { file_path: join(projectDir, 'a.ts') }, null, teamEnv('')))).toBe('allow');
+  });
+
+  it('lets a read-role worker run Write, Edit and plain Bash when the launch did not guard it (bypass)', () => {
+    const bypass = { ...teamEnv('critic'), OMC_TEAM_READ_GUARD: undefined };
+    expect(verdictOf(callTool('Write', { file_path: join(projectDir, 'a.ts') }, null, bypass))).toBe('allow');
+    expect(verdictOf(callTool('Edit', { file_path: join(projectDir, 'a.ts') }, null, bypass))).toBe('allow');
+    expect(verdictOf(callBash('ls', null, bypass))).toBe('allow');
+  });
+
+  it('refuses the same role when the launch guarded it (guarded or probe)', () => {
+    expect(verdictOf(callTool('Write', { file_path: join(projectDir, 'a.ts') }, null, teamEnv('critic')))).toBe('deny');
+    expect(verdictOf(callTool('Edit', { file_path: join(projectDir, 'a.ts') }, null, teamEnv('critic')))).toBe('deny');
+    expect(verdictOf(callBash('rm -rf x', null, teamEnv('critic')))).toBe('deny');
   });
 });

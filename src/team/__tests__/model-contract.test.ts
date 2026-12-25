@@ -765,6 +765,15 @@ describe('model-contract', () => {
         expect(env.OMC_TEAM_ROLE).toBe(role);
       }
     });
+
+    it('sets OMC_TEAM_READ_GUARD for a read role only when the switch is guarded or probe', () => {
+      const guarded = { OMC_TEAM_WORKER_PERMISSIONS: 'guarded' };
+      expect(getWorkerEnv('my-team', 'worker-1', 'claude', guarded, 'critic').OMC_TEAM_READ_GUARD).toBe('1');
+      expect(getWorkerEnv('my-team', 'worker-1', 'claude', { OMC_TEAM_WORKER_PERMISSIONS: 'probe' }, 'critic').OMC_TEAM_READ_GUARD).toBe('1');
+      expect(getWorkerEnv('my-team', 'worker-1', 'claude', {}, 'critic').OMC_TEAM_READ_GUARD).toBeUndefined();
+      expect(getWorkerEnv('my-team', 'worker-1', 'claude', guarded, 'executor').OMC_TEAM_READ_GUARD).toBeUndefined();
+      expect(getWorkerEnv('my-team', 'worker-1', 'claude', guarded).OMC_TEAM_READ_GUARD).toBeUndefined();
+    });
   });
 
   describe('buildWorkerArgv', () => {

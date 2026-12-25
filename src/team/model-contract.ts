@@ -28,7 +28,7 @@ import {
 import { teamStateRoot } from './state-paths.js';
 import { findWorkspaceRoot, WORKSPACE_MARKER } from '../lib/worktree-paths.js';
 import type { CliHome } from '../shared/types.js';
-import { resolveWorkerPermission, type WorkerPermission } from './worker-permissions.js';
+import { isReadRoleGuarded, resolveWorkerPermission, type WorkerPermission } from './worker-permissions.js';
 
 export type CliAgentType = BuiltinAgentType | CustomProviderName;
 
@@ -972,6 +972,10 @@ export function getWorkerEnv(
   };
   if (role) {
     workerEnv.OMC_TEAM_ROLE = role;
+  }
+  // The PreToolUse hook judges a read-role worker only when the launch guarded it (isReadRoleGuarded, OMC_TEAM_READ_GUARD).
+  if (role && isReadRoleGuarded(agentType, role, env)) {
+    workerEnv.OMC_TEAM_READ_GUARD = '1';
   }
   // The PR flow is a team-wide policy: the worker's git guard reads it (scripts/lib/pr-flow-guard.mjs).
   if (env.OMC_TEAM_PR_FLOW === '1') {
