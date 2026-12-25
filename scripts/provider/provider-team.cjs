@@ -82,7 +82,10 @@ if (process.env.OMC_TEAM_PR_FLOW === '1') {
   } catch { /* no helper: the gate passes */ }
   const verdict = await gate(profile, env, key);
   if (verdict.refuse) { console.error(`provider-team: ${verdict.message}`); process.exit(verdict.code); }
-  const run = spawnSync('omc', ['team', ...process.argv.slice(2)], { stdio: 'inherit', env });
+  // An npm .cmd omc on Windows runs its package script through node (settings.cjs starterCommand); the PATH of `env` finds it.
+  let invocation;
+  try { invocation = settingsLib.starterCommand('omc', ['team', ...process.argv.slice(2)], { env }); } catch (error) { fail(127, `cannot start omc (${error.message})`); }
+  const run = spawnSync(invocation.file, invocation.args, { stdio: 'inherit', env });
   if (run.error) fail(127, `cannot start omc (${run.error.code || run.error.message})`);
   process.exit(run.status ?? 1);
 })();

@@ -965,8 +965,32 @@ function guardEnv(profile, extra = [], dirs = [], { accountSession = false } = {
   });
 }
 
+// The program and arguments that spawn starts for a claude or omc command, without a shell (so nothing is quoted). On Windows a bare name is
+// looked up on the PATH of `env` (.exe first, then .cmd, as resolveClaudeBinary does). An npm .cmd shim names its package script in its text
+// ("%~dp0\..\pkg\bin\x.js"): node starts that script with the arguments. An .exe and every program off Windows start as they are. A .cmd that
+// names no script would need cmd.exe, so it is refused, and so is a shim that cannot be read; both errors name the file.
+const SHIM_SCRIPT = /"%(?:~dp0|dp0%)\\([^"]+)"/gi;
+const JAVASCRIPT_SCRIPT = /\.(?:c|m)?js$/i;
+function starterCommand(program, args, { platform = process.platform, env = process.env } = {}) {
+  if (platform !== 'win32') return { file: program, args };
+  let file = program;
+  if (!/[\\/]/.test(program)) {
+    const dirs = String(env.PATH || '').split(delimiter).filter(Boolean);
+    file = ['.exe', '.cmd'].flatMap((ext) => dirs.map((dir) => join(dir, program + ext))).find((candidate) => existsSync(candidate)) || program;
+  }
+  if (!/\.cmd$/i.test(file)) return { file, args };
+  let text;
+  try { text = readFileSync(file, 'utf8'); } catch (e) { throw new Error(`cannot read the command shim ${file}: ${e.code || e.message}`); }
+  for (const match of text.matchAll(SHIM_SCRIPT)) {
+    const script = resolve(dirname(file), ...match[1].split('\\'));
+    if (JAVASCRIPT_SCRIPT.test(script) && existsSync(script)) return { file: process.execPath, args: [script, ...args] };
+  }
+  throw new Error(`${file} names no JavaScript script; it cannot start without cmd.exe`);
+}
+
 module.exports = {
   DEFAULT_HELPER,
+  starterCommand,
   COMMAND_NAMES,
   COPY_PATTERN,
   EXECUTOR_TOOLS,

@@ -87,9 +87,9 @@ function guardConfig(env = process.env) {
   if (scope === 'credentials' && env.OMC_ACCOUNTS_STATE_DIR) {
     const dir = env.OMC_ACCOUNTS_STATE_DIR;
     derived.push(...formsOf(dir).map((f) => ESCAPE_RE(f)));
-    const home = (env.HOME || homedir()).replace(/\/+$/, '');
-    if (home && dir.startsWith(`${home}/`)) {
-      const rest = dir.slice(home.length);
+    const home = posix(env.HOME || homedir()).replace(/\/+$/, '');
+    if (home && posix(dir).startsWith(`${home}/`)) {
+      const rest = posix(dir).slice(home.length);
       derived.push(ESCAPE_RE(`~${rest}`), ESCAPE_RE(`$HOME${rest}`), ESCAPE_RE(`\${HOME}${rest}`));
     }
   }
@@ -111,6 +111,7 @@ function guardConfig(env = process.env) {
     scope,
     blocked,
     allowed,
+    extra,
     credentials: [new RegExp(GENERAL_CREDENTIAL_PATTERN), ...extra],
     fileCredentials: [new RegExp(GENERAL_FILE_CREDENTIAL_PATTERN), ...extra],
     extraPaths,
@@ -1125,7 +1126,9 @@ function reason(command, config = guardConfig(), depth = 0) {
   const joined = raw.replace(/\\\n/g, ''); // a backslash before a newline is removed with the newline (kill \<newline>-9 -1 runs kill -9 -1)
   const plain = decodeAnsiC(joined).replace(/["'\\]/g, ''); // cla""ude, \claude, 'claude': the words the programs receive
   const plainWin = decodeAnsiC(joined).replace(/["']/g, ''); // the same words with the backslashes kept: in a Windows path (C:\Windows\System32\taskkill.exe) the program name stays whole
-  if (config.credentials.some((re) => re.test(plain))) return 'reading credential files and the environment of a process (the login of the host, copies of the session settings, provider key and profile files, /proc/*/environ); instead ask the lead for the value you need';
+  // User patterns (and the derived ones) are matched in the native spelling and in the slash spelling of the command text.
+  const slashWin = posix(plainWin);
+  if (config.credentials.some((re) => re.test(plain)) || config.extra.some((re) => re.test(plainWin) || re.test(slashWin))) return 'reading credential files and the environment of a process (the login of the host, copies of the session settings, provider key and profile files, /proc/*/environ); instead ask the lead for the value you need';
   // Globs (* ? [) in a word with .cred: `cat /home/u/.claude/.cred*` reads credentials although the patterns above need the full name; denial fail-closed.
   if (/[*?[]/.test(plain) && /(^|[^A-Za-z0-9_])\.cred/.test(plain)) return 'glob on credential files (the patterns * ? [ cover key and login files)';
   if (credentialGlobDenial(plain)) return CREDENTIAL_GLOB_MESSAGE; // a glob whose member can spell a credential file name (.cr*.json spells .credentials.json)
@@ -1708,9 +1711,11 @@ function canonicalPath(path, { pathApi = nodePath, lstat = lstatSync, readlink =
 // The two forms of a path that the rules compare: the lexical one (~ and $HOME expanded, `..` collapsed as written) and the real one (links followed).
 // A protected file or directory that is itself a link (a dotfiles layout) is matched by its own name in the lexical form and by its target in the real form.
 // On Windows the rules below split and prefix paths on "/"; a backslash is a separator there and an ordinary character elsewhere.
+// On Windows a backslash also ends the ~ of a path (~\.omc), so the home form is expanded there too.
+const tildeOf = () => (process.platform === 'win32' ? /^~(?=[\\/]|$)/ : /^~(?=\/|$)/);
 const posix = (p) => (process.platform === 'win32' ? String(p).replace(/\\/g, '/') : p);
 const formsOf = (path) => [posix(resolve(path)), posix(canonicalPath(path))];
-const pathForms = (path, home) => formsOf(String(path).replace(/^~(?=\/|$)/, home).replace(/\$\{?HOME\}?/g, home));
+const pathForms = (path, home) => formsOf(String(path).replace(tildeOf(), home).replace(/\$\{?HOME\}?/g, home));
 const isSettingsName = (name) => name.startsWith('settings') && name.endsWith('.json');
 // A settings file of a config directory that is itself a link (a dotfiles layout): the real file it points to is protected too, whatever its directory.
 // A missing config directory has no settings files; any other read error throws (the caller denies).
@@ -1744,7 +1749,7 @@ function inExtraPaths(path, config, home = homedir()) {
   if (!config.extraPaths.length) return false;
   try {
     const forms = pathForms(path, home);
-    const dirs = config.extraPaths.flatMap((dir) => formsOf(String(dir).replace(/^~(?=\/|$)/, home)));
+    const dirs = config.extraPaths.flatMap((dir) => formsOf(String(dir).replace(tildeOf(), home)));
     return forms.some((p) => dirs.some((d) => p === d || p.startsWith(`${d}/`)));
   } catch { return true; } // an unparsable path or a link that cannot be followed: denial (fail-closed)
 }

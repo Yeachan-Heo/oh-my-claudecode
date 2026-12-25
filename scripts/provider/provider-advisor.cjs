@@ -174,7 +174,8 @@ const isShimFile = (file) => { try { return readFileSync(file, 'utf8').slice(0, 
 const shimDirs = new Set([shimDir(profile, env, 'session'), shimDir(profile, env, 'worker')].map((d) => resolve(d)));
 const pathEntries = String(env.PATH || '/usr/bin:/bin').split(require('node:path').delimiter).filter((p) => p && !shimDirs.has(resolve(p)) && !isShimFile(join(p, 'claude')));
 const explicitBinary = String(env.OMC_PROVIDER_ADVISOR_CLAUDE_BIN || '').trim() || profile.advisor.claudeBinary || null;
-const chosenBinary = explicitBinary || pathEntries.map((p) => join(p, 'claude')).find((c) => existsSync(c)) || null;
+const claudeNames = process.platform === 'win32' ? ['claude.exe', 'claude.cmd'] : ['claude'];
+const chosenBinary = explicitBinary || claudeNames.flatMap((n) => pathEntries.map((p) => join(p, n))).find((c) => existsSync(c)) || null;
 // Resolved now, while the working directory is still the caller's: the child runs in a temporary directory.
 const binary = chosenBinary && resolve(chosenBinary);
 if (!binary || !existsSync(binary)) finish(127, S.NO_BINARY, `no claude binary (${env.OMC_PROVIDER_ADVISOR_CLAUDE_BIN ? 'OMC_PROVIDER_ADVISOR_CLAUDE_BIN' : explicitBinary ? 'advisor.claudeBinary' : 'none found on PATH'})`, question.length, 0);
