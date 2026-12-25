@@ -339,7 +339,8 @@ function hasLiteralText(value: string): boolean {
 }
 
 // Each pattern captures a value as its last group. `X-API-Key: value` and `X-Auth-Token: value`:
-const HEADER_VALUE = /\b[\w-]*(?:api-?key|token|secret)\s*:\s*(["']?)((?:\$\([^)]*\)|[^"'\s;&|])*)/gi;
+// The header name starts after a space, a quote or `-H`, so `${NAME_TOKEN:-}`, `/run/secrets/token:` and `https://x-access-token:` are not headers.
+const HEADER_VALUE = /(?<=^|[\s"']|-H)[\w-]*(?:api-?key|token|secret)\s*:\s*(["']?)((?:\$\([^)]*\)|[^"'\s;&|])*)/gi;
 // `--token value`, `--token=value`, `--api-key value`; `--sort-key` and `--token-file` do not match.
 const FLAG_VALUE = /(?:^|\s)--(?:[a-z0-9]+-)*(?:token|secret|password|passwd|api-?key)(?:=|\s+)(["']?)((?:\$\([^)]*\)|[^"'\s;&|])*)/gi;
 // `curl -u user:password`, `curl -su user:password`, `curl -uuser:password` and `--user user:password`: the password follows

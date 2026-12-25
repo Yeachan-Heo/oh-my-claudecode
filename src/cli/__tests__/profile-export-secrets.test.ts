@@ -184,6 +184,11 @@ describe('omc profile export keeps hooks without a literal secret', () => {
     ['date -u in an echoed timestamp', 'echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) done" >> hook.log'],
     ['date -u with a format', 'date -u +%H:%M'],
     ['docker run --user', 'docker run --user 1000:1000 img lint'],
+    ['token variable with an empty default in a test', '[ -n "${SLACK_TOKEN:-}" ] && ./notify.sh'],
+    ['token variable with an empty default before &&', 'test -n "${GITHUB_TOKEN:-}" && ./x.sh'],
+    ['token variable with an empty default in a curl header', 'curl -sS -H "Authorization: Bearer ${GH_TOKEN:-}" https://hooks.example/notify'],
+    ['docker volume path that contains token', 'docker run -v /run/secrets/token:/run/token:ro img lint'],
+    ['git push URL whose user is a token name', 'git push https://x-access-token:${GITHUB_TOKEN}@github.com/o/r.git'],
   ])('keeps the hook (%s)', async (_label, command) => {
     const settings = JSON.parse(await exportSettings(hookSettings(command))) as {
       hooks: { PreToolUse: Array<{ hooks: Array<{ command: string }> }> };
