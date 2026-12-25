@@ -250,8 +250,9 @@ function patternProbeText(pattern: string): string {
 
 /**
  * Runs findAll() with the pattern in a child process that loads the same @ast-grep/napi.
- * "accepted" when the child exits cleanly, "rejected" when it aborts or exits non-zero, and "inconclusive"
- * when the child could not start or hit PATTERN_PROBE_TIMEOUT_MS (spawnSync reports both through probe.error).
+ * "accepted" when the child exits cleanly, "rejected" when it exits non-zero or aborts (SIGABRT), and
+ * "inconclusive" when the child could not start, hit PATTERN_PROBE_TIMEOUT_MS (spawnSync reports both through
+ * probe.error), or was killed by any other signal, such as SIGKILL from outside.
  */
 function patternRunsInChild(
   sg: typeof import("@ast-grep/napi"),
@@ -273,7 +274,9 @@ function patternRunsInChild(
     windowsHide: true,
   });
   if (probe.error !== undefined) return "inconclusive";
-  return probe.status === 0 ? "accepted" : "rejected";
+  if (probe.status === 0) return "accepted";
+  if (probe.status === null && probe.signal !== "SIGABRT") return "inconclusive";
+  return "rejected";
 }
 
 /**

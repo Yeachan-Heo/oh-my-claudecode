@@ -159,7 +159,8 @@ describe('ast tool pattern validation', () => {
 
   it('does not remember a probe that could not start or timed out, and reports it apart from an invalid pattern', async () => {
     const directory = createProject({ 'sample.py': 'x = 1\n' });
-    const pattern = 'let $ALPHA = $BETA';
+    // Not used by any other case: a remembered verdict would skip the child process this test mocks.
+    const pattern = 'let $OMEGA = $PSI';
     const real = vi.mocked(spawnSync).getMockImplementation();
     if (real === undefined) throw new Error('spawnSync mock has no original implementation');
     const probeCalls = () => vi.mocked(spawnSync).mock.calls.filter(([command]) => command === process.execPath);
@@ -193,6 +194,34 @@ describe('ast tool pattern validation', () => {
     const second = await astGrepSearchTool.handler({ pattern, language: 'python', path: directory });
     expect(probeCalls().length - before).toBe(2);
     expect(second.content[0]?.text).toContain('Patterns must be valid AST nodes for the language');
+  });
+
+  it('does not remember a probe that another signal killed, and reports it as not finished', async () => {
+    const directory = createProject({ 'sample.py': 'x = 1\n' });
+    const pattern = 'let $SIGMA = $TAU';
+    const real = vi.mocked(spawnSync).getMockImplementation();
+    if (real === undefined) throw new Error('spawnSync mock has no original implementation');
+    const killed = {
+      status: null,
+      signal: 'SIGKILL',
+      stdout: '',
+      stderr: '',
+      pid: 0,
+      output: [],
+    } as unknown as ReturnType<typeof spawnSync>;
+
+    vi.mocked(spawnSync).mockImplementation(((command: string, args: readonly string[], options: object) =>
+      command === process.execPath ? killed : real(command, args, options)) as typeof spawnSync);
+    let first: string;
+    try {
+      const result = await astGrepSearchTool.handler({ pattern, language: 'python', path: directory });
+      first = result.content[0]?.text ?? '';
+    } finally {
+      vi.mocked(spawnSync).mockImplementation(real);
+    }
+
+    expect(first).toContain('Pattern check did not finish');
+    expect(first).not.toContain('Patterns must be valid AST nodes');
   });
 
   it('rejects an invalid replace pattern without modifying the file', async () => {
