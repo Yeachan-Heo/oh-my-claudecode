@@ -34,7 +34,7 @@ Upload:
 OMC_PR_EVIDENCE_UPLOAD=1 OMC_GH_WEB_COOKIE_FILE=<cookie file> node "${CLAUDE_PLUGIN_ROOT}/scripts/pr-evidence-upload.mjs" <pr-url> <file>... [--reviewed]
 ```
 
-Stdout has one line per uploaded file: the attachment URL `https://github.com/user-attachments/assets/<uuid>`, the file name, the size in bytes and the content type, separated by tabs. Put the URL in the PR body as a Markdown image (for an image) or a link (for a log).
+Stdout has one line per uploaded file: the attachment URL (`https://github.com/user-attachments/assets/<uuid>` for an image, `https://github.com/user-attachments/files/<number>/<name>` for a text file), the file name, the size in bytes and the content type, separated by tabs. Put the URL in the PR body as a Markdown image (for an image) or a link (for a log).
 
 ## Exit codes
 

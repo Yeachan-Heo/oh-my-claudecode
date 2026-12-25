@@ -47,7 +47,10 @@ const IMAGE_TYPES = new Map([
   ['.gif', 'image/gif'],
   ['.webp', 'image/webp'],
 ]);
-const ASSET_URL = /^https:\/\/github\.com\/user-attachments\/assets\/[A-Za-z0-9-]+$/;
+// The two forms GitHub gives an attachment: images are `assets/<id>`, text files are `files/<number>/<name>`
+// (as in https://github.com/IPADS-SAI/Mobiinfer-Android/issues/436, which has both). The name is one path segment without
+// white space or control characters, so the URL stays one field of the output line.
+const ASSET_URL = /^https:\/\/github\.com\/user-attachments\/(?:assets\/[A-Za-z0-9-]+|files\/\d+\/[^/?#\s\p{Cc}]+)$/u;
 const MAX_BYTES = 25 * 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 120_000;
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];

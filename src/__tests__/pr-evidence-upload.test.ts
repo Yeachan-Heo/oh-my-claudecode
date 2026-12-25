@@ -579,6 +579,7 @@ describe('pr evidence upload', () => {
   });
 
   it('stops when the asset finish gives no user-attachments URL: the file and the files after it are not sent (exit 1)', async () => {
+    // A query makes a files URL another form: the address is not an exact attachment URL.
     finishHref = 'https://github.com/user-attachments/files/1/log.txt?token=QUERY-SECRET';
     const result = await run([`${base}/o/r/pull/1`, imagePath, logPath, '--reviewed']);
     expect(result.code).toBe(1);
@@ -586,6 +587,31 @@ describe('pr evidence upload', () => {
     expect(result.stderr).toContain('gave no user-attachments URL (href: https://github.com/user-attachments/files/1/log.txt)');
     expect(result.stderr).not.toContain('QUERY-SECRET');
     expect(seen.filter((s) => s.path === '/s3')).toHaveLength(1);
+  });
+
+  it('accepts the files/<number>/<name> URL that GitHub gives a text attachment', async () => {
+    finishHref = 'https://github.com/user-attachments/files/36747815/log.txt';
+    const result = await run([`${base}/o/r/pull/1`, logPath]);
+    expect(result.stderr).toBe('');
+    expect(result.code).toBe(0);
+    expect(result.stdout.startsWith(`${finishHref}\tlog.txt\t`)).toBe(true);
+  });
+
+  it.each([
+    'https://github.com.example.com/user-attachments/files/1/log.txt',
+    'http://github.com/user-attachments/files/1/log.txt',
+    'https://github.com/user-attachments/files/abc/log.txt',
+    'https://github.com/user-attachments/files/1',
+    'https://github.com/user-attachments/files/1/a/log.txt',
+    'https://github.com/user-attachments/files/1/log.txt#part',
+    'https://github.com/user-attachments/files/1/log.txt\nhttps://example.com/',
+    'https://github.com/user-attachments/files/1/log\u0007.txt',
+  ])('refuses the finish href %j (exit 1)', async (href) => {
+    finishHref = href;
+    const result = await run([`${base}/o/r/pull/1`, logPath]);
+    expect(result.code).toBe(1);
+    expect(result.stdout).toBe('');
+    expect(result.stderr).toContain('gave no user-attachments URL');
   });
 
   it('sends the storage form with the key, the policy and the file last, as the file part', async () => {
