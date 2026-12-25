@@ -4,11 +4,11 @@
 // the provider worker (settings.cjs), and the cover test is readRuleCovers (instructions.cjs), which answers yes whenever
 // it cannot tell: a file is refused rather than read past a rule.
 
-import { createRequire } from 'node:module';
 import { realpathSync } from 'node:fs';
 import { join } from 'node:path';
-
-const require = createRequire(import.meta.url);
+// Static imports, so the bundler (scripts/build-mcp-server.mjs) includes both files in bridge/mcp-server.cjs.
+import settings from '../provider/lib/settings.cjs';
+import instructions from '../provider/lib/instructions.cjs';
 
 /**
  * The reason a Read rule refuses the file, or null when no rule can cover it. A path that does not resolve names no file
@@ -27,8 +27,7 @@ export function readRuleRefusal(absolutePath, cwd, configDir, env = process.env)
     return null;
   }
   try {
-    const settings = require('../provider/lib/settings.cjs');
-    const { readRuleCovers } = require('../provider/lib/instructions.cjs');
+    const { readRuleCovers } = instructions;
     // The Read rules of an organization policy source are not read here, so the presence of one refuses the file.
     if (settings.orgPolicyPresent(configDir, env)) {
       return 'an organization policy of this host may set Read rules, and they are not read here';
