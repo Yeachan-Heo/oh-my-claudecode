@@ -3448,6 +3448,13 @@ function emitPreToolUseOutput(output, input, space = 0) {
   if (contextText) output = contextText.cleanHookOutput(output, { whole: wholeTexts });
   output = withSecretCommand(output, input);
   flushJevRouting(output);
+  // OpenClaw wake for pre-tool-use: allowed tools only, AskUserQuestion has its own event (non-blocking; OMC_OPENCLAW=1 only).
+  {
+    const wakeToolName = input.tool_name || input.toolName || '';
+    if (process.env.OMC_OPENCLAW === '1' && (input.session_id || input.sessionId) && wakeToolName !== 'AskUserQuestion' && output?.hookSpecificOutput?.permissionDecision !== 'deny') {
+      import('./lib/openclaw-wake.mjs').then((m) => m.wakeOpenClawForHook('pre-tool-use', { sessionId: input.session_id || input.sessionId, projectPath: input.cwd || process.cwd(), toolName: wakeToolName }), () => {});
+    }
+  }
   if (!isCodexPreToolUse(input)) {
     console.log(JSON.stringify(output, null, space));
     return;
@@ -5326,6 +5333,11 @@ async function main() {
       }
     }
 
+    // OpenClaw wake for ask-user-question (non-blocking; loaded only when OMC_OPENCLAW=1, never awaited).
+    if (toolName === 'AskUserQuestion' && process.env.OMC_OPENCLAW === '1' && (data.session_id || data.sessionId)) {
+      const askQuestions = (data.toolInput || data.tool_input || {}).questions || [];
+      import('./lib/openclaw-wake.mjs').then((m) => m.wakeOpenClawForHook('ask-user-question', { sessionId: data.session_id || data.sessionId, projectPath: directory, question: askQuestions.map((q) => q.question || '').filter(Boolean).join('; ') || 'User input requested' }), () => {});
+    }
     // Send notification when AskUserQuestion is about to execute (user input needed)
     // Fires in PreToolUse so users get notified BEFORE the tool blocks for input (#597)
     if (toolName === 'AskUserQuestion') {

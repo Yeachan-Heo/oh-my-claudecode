@@ -3086,6 +3086,8 @@ async function main() {
 
     // No blocking needed. A finalize release keeps its system message; the idle notification and the learner hint still go out.
     if (sessionId && shouldSendIdleNotification(stateDir)) {
+      // OpenClaw wake for stop (non-blocking; loaded only when OMC_OPENCLAW=1, never awaited).
+      if (process.env.OMC_OPENCLAW === '1') import('./lib/openclaw-wake.mjs').then((m) => m.wakeOpenClawForHook('stop', { sessionId, projectPath: directory }), () => {});
       if (dispatchIdleNotificationInBackground(sessionId, directory, data.last_assistant_message)) {
         recordIdleNotificationSent(stateDir);
       }
