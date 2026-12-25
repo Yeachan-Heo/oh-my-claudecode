@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -80,6 +80,7 @@ import { processSessionEndWorker, reconcileSessionEndJobs, workerEnvironment } f
 import { runnerEnvironment } from '../action-runner.js';
 import { AFK_INCLUDE_USER_SETTINGS_ENV, executeSpawnNext } from '../spawn-next.js';
 import { getGlobalOmcStateRoot } from '../../../utils/paths.js';
+import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import { readSessionEndPresence } from '../../../lib/presence.js';
 import { getNotificationConfig } from '../../../notifications/config.js';
 import { setOffRecord } from '../../../../scripts/lib/off-record-gate.mjs';
@@ -405,6 +406,22 @@ describe('SessionEnd durable worker', () => {
     expect(vi.mocked(executeSpawnNext)).toHaveBeenCalledTimes(1);
     expect(vi.mocked(executeSpawnNext)).toHaveBeenCalledWith(chain, directory);
     expect(readSessionEndJob(directory, sessionId)!.actions['spawn-next']).toMatchObject({ status: 'completed', attempts: 1 });
+  });
+
+  it('completes a legacy wiki-capture payload without writing a session-log page', async () => {
+    const directory = project();
+    const sessionId = 'legacy-wiki-capture';
+    expect(prepareCoreManifest(directory, sessionId, { initialTeamNames: [] })).not.toBeNull();
+    expect(sealCoreManifest(directory, sessionId)).not.toBeNull();
+    // A manifest sealed before the wiki capture was removed still carries its old page payload.
+    expect(sealWikiManifest(directory, sessionId, { filename: 'session-log-2026-12-25-00000001.md', content: 'legacy page' })).not.toBeNull();
+
+    await processSessionEndWorker({ directory, sessionId });
+
+    expect(readSessionEndJob(directory, sessionId)?.actions['wiki-capture']).toMatchObject({ status: 'completed' });
+    const wikiDir = join(getOmcRoot(directory), 'wiki');
+    const sessionLogs = existsSync(wikiDir) ? readdirSync(wikiDir).filter((name) => name.startsWith('session-log-')) : [];
+    expect(sessionLogs).toEqual([]);
   });
 
   it('fails closed after grace when a wiki-first manifest never receives core, without a 250ms recovery loop', async () => {

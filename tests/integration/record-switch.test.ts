@@ -1,6 +1,6 @@
 /**
  * The record switch (OMC_OFF_RECORD=1): the `omc: help` and `omc: no-recall <prompt>` prompt commands, the skill
- * injection skipped for a no-recall prompt, the remember and wiki guards of an off-record session. The hook scripts run
+ * injection skipped for a no-recall prompt, the remember guard of an off-record session. The hook scripts run
  * as spawned processes with HOME in a temp directory; the session-end guard runs in process with its dist modules
  * replaced. Needs dist/ (the test run builds it).
  */
@@ -17,9 +17,6 @@ vi.mock("../../scripts/lib/stdin.mjs", async (importOriginal) => ({
   readSessionEndFrame: vi.fn(),
 }));
 vi.mock("../../dist/hooks/session-end/cleanup-manifest.js", () => ({ sealWikiManifest: vi.fn() }));
-vi.mock("../../dist/hooks/wiki/session-hooks.js", () => ({
-  buildWikiSessionEndCaptureIntent: vi.fn(() => ({ kind: "wiki-session-end-capture" })),
-}));
 vi.mock("../../dist/hooks/session-end/foreground-bootstrap.js", () => ({
   publishSessionEndBootstrap: vi.fn(async () => ({ continue: true, suppressOutput: true })),
 }));
@@ -117,7 +114,7 @@ describe("record switch: prompt commands and skill injection", () => {
 
   it("the help list says what the off-record switch does and does not cover", async () => {
     const out = hookOutput(await runScript("keyword-detector.mjs", { prompt: "omc: help", cwd, session_id: SESSION }, env, cwd));
-    expect(out.reason).toContain("- omc: off-record: this session sends nothing out and writes no <remember> entry or wiki capture");
+    expect(out.reason).toContain("- omc: off-record: this session sends nothing out and writes no <remember> entry.");
     expect(out.reason).toContain("- omc: no-recall <prompt>: no learned skills for this prompt");
     expect(out.reason).not.toContain("writes no memory");
     expect(out.reason).not.toContain("without memory recall");
@@ -274,22 +271,15 @@ describe("record switch: session end of an off-record session", () => {
     return manifest.sealWikiManifest;
   }
 
-  it("an off-record session seals the manifest without a wiki capture intent", async () => {
+  it("an off-record session seals the wiki producer with no work", async () => {
     setOffRecord({ sessionId: "s1", offRecord: true }, process.env);
     const seal = await endSession("s1");
     expect(seal).toHaveBeenCalledTimes(1);
     expect(seal).toHaveBeenLastCalledWith(cwd, "s1", undefined);
   });
 
-  it("control: a session that is not off-record gets the wiki capture intent", async () => {
+  it("a session that is not off-record seals the wiki producer with no work too", async () => {
     const seal = await endSession("s2");
-    expect(seal).toHaveBeenLastCalledWith(cwd, "s2", expect.objectContaining({ kind: "wiki-session-end-capture" }));
-  });
-
-  it("control: the off-record state without OMC_OFF_RECORD keeps the wiki capture intent", async () => {
-    setOffRecord({ sessionId: "s3", offRecord: true }, process.env);
-    delete process.env.OMC_OFF_RECORD;
-    const seal = await endSession("s3");
-    expect(seal).toHaveBeenLastCalledWith(cwd, "s3", expect.objectContaining({ kind: "wiki-session-end-capture" }));
+    expect(seal).toHaveBeenLastCalledWith(cwd, "s2", undefined);
   });
 });

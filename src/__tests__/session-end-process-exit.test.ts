@@ -476,7 +476,6 @@ describe('SessionEnd run.cjs process exit regressions (#3477)', () => {
       configureDeferredAdapters(cwd);
       const wikiDir = join(getOmcRoot(cwd), 'wiki');
       mkdirSync(wikiDir, { recursive: true });
-      writeFileSync(join(getOmcRoot(cwd), '.omc-config.json'), JSON.stringify({ wiki: { autoCapture: true } }));
       writeFileSync(join(wikiDir, '.wiki-lock.lock'), JSON.stringify({ pid: process.pid, timestamp: Date.now() }));
     });
   }, SAMPLED_TEST_TIMEOUT_MS);
@@ -489,25 +488,19 @@ describe('SessionEnd run.cjs process exit regressions (#3477)', () => {
     expect(distImports).toEqual([
       '../dist/hooks/session-end/cleanup-manifest.js',
       '../dist/hooks/session-end/foreground-bootstrap.js',
-      '../dist/hooks/wiki/session-hooks.js',
       '../dist/lib/worktree-paths.js',
     ]);
     expect(script).not.toContain('session-end/index.js');
-    // The wiki intent is sealed before the core bootstrap, which starts the worker.
-    const sealIndex = script.indexOf('sealWikiManifest(cwd, sessionId, intent');
+    // The wiki producer is sealed with no work before the core bootstrap, which starts the worker.
+    const sealIndex = script.indexOf('sealWikiManifest(cwd, frame.value.session_id, undefined)');
     expect(sealIndex).toBeGreaterThanOrEqual(0);
     expect(script.indexOf('publishSessionEndBootstrap(frame')).toBeGreaterThan(sealIndex);
-    const bootstrap = readFileSync(join(REPO_ROOT, 'src', 'hooks', 'session-end', 'wiki-foreground-bootstrap.ts'), 'utf-8');
-    expect(bootstrap).not.toMatch(/from '\.\/index\.js'|import\('\.\/index\.js'\)/);
   });
 
-  it.each([
-    ['success', false],
-    ['wiki failure', true],
-  ] as const)('runSessionEndHook prepares core and spawns one worker on %s', async (_name, wikiFails) => {
+  it('runSessionEndHook prepares core and spawns one worker', async () => {
     vi.resetModules();
     const cwd = createProject();
-    const sessionId = wikiFails ? 'wiki-failure' : 'wiki-success';
+    const sessionId = 'wiki-success';
     const input = JSON.parse(validSessionEndInput(cwd, sessionId));
     const readSessionEndFrame = vi.fn().mockResolvedValue({ status: 'ok', value: input });
     // Keep manifest paths real without invoking git for this temporary workspace.
@@ -515,22 +508,17 @@ describe('SessionEnd run.cjs process exit regressions (#3477)', () => {
       ...await importOriginal<typeof import('../lib/worktree-paths.js')>(),
       resolveToWorktreeRoot: () => cwd,
     }));
-    const buildWikiSessionEndCaptureIntent = vi.fn(() => {
-      if (wikiFails) throw new Error('wiki intent failed');
-      return undefined;
-    });
     const { readSessionEndJob } = await import('../hooks/session-end/cleanup-manifest.js');
     const spawnSessionEndWorker = vi.fn(() => {
       const job = readSessionEndJob(cwd, sessionId);
       expect(job?.producers.core.state).toBe('prepared');
-      expect(job?.producers.wiki.state).toBe(wikiFails ? 'absent' : 'no-op');
+      expect(job?.producers.wiki.state).toBe('no-op');
       return true;
     });
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
     const error = vi.spyOn(console, 'error').mockImplementation(() => {});
     vi.doMock('node:worker_threads', () => ({ isMainThread: true }));
     vi.doMock('../../scripts/lib/stdin.mjs', () => ({ readSessionEndFrame }));
-    vi.doMock('../../dist/hooks/wiki/session-hooks.js', () => ({ buildWikiSessionEndCaptureIntent }));
     vi.doMock('../../dist/hooks/session-end/cleanup-manifest.js', () => import('../hooks/session-end/cleanup-manifest.js'));
     vi.doMock('../../dist/lib/worktree-paths.js', () => import('../lib/worktree-paths.js'));
     vi.doMock('../../dist/hooks/session-end/foreground-bootstrap.js', () => import('../hooks/session-end/foreground-bootstrap.js'));
@@ -540,25 +528,19 @@ describe('SessionEnd run.cjs process exit regressions (#3477)', () => {
       const { runSessionEndHook } = await import(scriptPath);
       await runSessionEndHook();
       expect(readSessionEndFrame).toHaveBeenCalledTimes(1);
-      expect(buildWikiSessionEndCaptureIntent).toHaveBeenCalledExactlyOnceWith({ cwd, session_id: sessionId });
       expect(spawnSessionEndWorker).toHaveBeenCalledExactlyOnceWith({ directory: cwd, sessionId });
       const job = readSessionEndJob(cwd, sessionId);
       expect(job?.producers.core.state).toBe('prepared');
-      expect(job?.producers.wiki.state).toBe(wikiFails ? 'absent' : 'no-op');
+      expect(job?.producers.wiki.state).toBe('no-op');
       expect(log).toHaveBeenCalledExactlyOnceWith(JSON.stringify({ continue: true }));
-      if (wikiFails) {
-        expect(error).toHaveBeenCalledExactlyOnceWith('[session-end] Wiki capture intent not sealed:', 'wiki intent failed');
-      } else {
-        expect(error).not.toHaveBeenCalled();
-        expect(job?.producers.wiki.sealedBy).toBe('wiki-producer');
-        expect(job?.actions['wiki-capture'].status).toBe('completed');
-      }
+      expect(error).not.toHaveBeenCalled();
+      expect(job?.producers.wiki.sealedBy).toBe('wiki-producer');
+      expect(job?.actions['wiki-capture'].status).toBe('completed');
     } finally {
       log.mockRestore();
       error.mockRestore();
       vi.doUnmock('node:worker_threads');
       vi.doUnmock('../../scripts/lib/stdin.mjs');
-      vi.doUnmock('../../dist/hooks/wiki/session-hooks.js');
       vi.doUnmock('../../dist/hooks/session-end/cleanup-manifest.js');
       vi.doUnmock('../../dist/lib/worktree-paths.js');
       vi.doUnmock('../../dist/hooks/session-end/foreground-bootstrap.js');
@@ -568,20 +550,18 @@ describe('SessionEnd run.cjs process exit regressions (#3477)', () => {
     }
   });
 
-  // End-to-end through run.cjs and the shipped dist: the wiki hook seals its
-  // capture intent and the session-log page gets written. The foreground budget
+  // End-to-end through run.cjs and the shipped dist: the wiki producer is sealed with no work,
+  // so the wiki-capture action completes and no session-log page is written. The foreground budget
   // is widened via the test-only knob so this stays independent of host speed;
-  // the 300ms behaviour itself is pinned by the lean-import guard above and by
-  // the seal-before-worker-load ordering tests in wiki-foreground-bootstrap.test.ts.
+  // the 300ms behaviour itself is pinned by the lean-import guard above.
   // If the hook's own worker spawn is missed, the loop drives the recovery pass.
-  it.skipIf(!HAS_GENERATED_DIST)('session-end seals its wiki capture intent and the session-log page is written', async () => {
+  it.skipIf(!HAS_GENERATED_DIST)('session-end seals the wiki producer with no work and writes no session-log page', async () => {
     const distWorker = pathToFileURL(join(REPO_ROOT, 'dist', 'hooks', 'session-end', 'worker.js')).href;
     const { processSessionEndWorker } = await import(distWorker) as typeof import('../hooks/session-end/worker.js');
 
     for (let run = 0; run < 3; run += 1) {
       const cwd = createProject();
       mkdirSync(join(getOmcRoot(cwd), 'wiki'), { recursive: true });
-      writeFileSync(join(getOmcRoot(cwd), '.omc-config.json'), JSON.stringify({ wiki: { autoCapture: true } }));
       const sessionId = `wiki-budget-${run}`;
 
       const result = await runUntilClose(
@@ -598,12 +578,10 @@ describe('SessionEnd run.cjs process exit regressions (#3477)', () => {
       expectPromptExit(result, DETACHED_WORKER_CEILING_MS);
 
       const manifestPath = join(getOmcRoot(cwd), 'state', 'session-end-jobs', `${sessionId}.json`);
-      type WikiJob = { phase: string; owner: unknown; producerGraceExpiresAt: string; producers: { wiki: { state: string; sealedBy?: string } }; actions: { 'wiki-capture': { status: string; payload: { filename?: string } } } };
+      type WikiJob = { phase: string; owner: unknown; producerGraceExpiresAt: string; producers: { wiki: { state: string; sealedBy?: string } }; actions: { 'wiki-capture': { status: string } } };
       const readJob = (): WikiJob => JSON.parse(readFileSync(manifestPath, 'utf-8')) as WikiJob;
       const sealed = readJob();
-      expect(sealed.producers.wiki).toMatchObject({ state: 'sealed', sealedBy: 'wiki-producer' });
-      const filename = sealed.actions['wiki-capture'].payload.filename;
-      expect(filename).toMatch(/^session-log-.*\.md$/);
+      expect(sealed.producers.wiki).toMatchObject({ state: 'no-op', sealedBy: 'wiki-producer' });
 
       // Same hard ceiling as waitForTerminalCallback.
       const deadline = Date.now() + DETACHED_WORKER_CEILING_MS * 2;
@@ -617,7 +595,7 @@ describe('SessionEnd run.cjs process exit regressions (#3477)', () => {
         try { job = readJob(); } catch { /* concurrent atomic write; retry */ }
       }
       expect(job.actions['wiki-capture'], `phase=${job.phase} owner=${job.owner === null ? 'none' : 'held'}`).toMatchObject({ status: 'completed' });
-      expect(existsSync(join(getOmcRoot(cwd), 'wiki', filename!))).toBe(true);
+      expect(existsSync(join(getOmcRoot(cwd), 'wiki', 'log.md'))).toBe(false);
     }
   }, IS_CI ? 120_000 : 60_000);
 
