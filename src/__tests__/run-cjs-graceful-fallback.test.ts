@@ -592,6 +592,49 @@ describe('run.cjs trusted hook Worker selection', () => {
     expect(run(target, { CLAUDE_PLUGIN_ROOT: root })).toMatchObject({ status: 0, stdout: 'worker' });
   });
 
+  it('codeSimplifierPreCheck exits unless the global config enables codeSimplifier', () => {
+    const omcHome = join(tmpDir, 'cs-precheck-home');
+    const config = join(omcHome, 'config.json');
+    const target = '/plugin/scripts/code-simplifier.mjs';
+    const env = { OMC_HOME: omcHome };
+    mkdirSync(omcHome, { recursive: true });
+    expect(runCjsModule.codeSimplifierPreCheck(target, env)).toBe(0);
+    writeFileSync(config, '{ not json');
+    expect(runCjsModule.codeSimplifierPreCheck(target, env)).toBe(0);
+    writeFileSync(config, JSON.stringify({ codeSimplifier: { enabled: false } }));
+    expect(runCjsModule.codeSimplifierPreCheck(target, env)).toBe(0);
+    writeFileSync(config, JSON.stringify({ codeSimplifier: { enabled: true } }));
+    expect(runCjsModule.codeSimplifierPreCheck(target, env)).toBeNull();
+    expect(runCjsModule.codeSimplifierPreCheck('/plugin/scripts/budget-guard.mjs', env)).toBeNull();
+  });
+
+  it('codeSimplifierPreCheck agrees with the hook reading global-omc-config.mjs', async () => {
+    const { readGlobalOmcConfig, isCodeSimplifierEnabled } = await import('../../scripts/lib/global-omc-config.mjs');
+    const bodies: Array<string | undefined> = [undefined, '{ not json', JSON.stringify({ codeSimplifier: { enabled: true } })];
+    const previous = process.env.OMC_HOME;
+    try {
+      bodies.forEach((body, index) => {
+        const omcHome = join(tmpDir, `cs-drift-${index}`);
+        mkdirSync(omcHome, { recursive: true });
+        if (body !== undefined) writeFileSync(join(omcHome, 'config.json'), body);
+        process.env.OMC_HOME = omcHome;
+        const hookEnabled = isCodeSimplifierEnabled(readGlobalOmcConfig());
+        expect(runCjsModule.codeSimplifierPreCheck('/plugin/scripts/code-simplifier.mjs', { OMC_HOME: omcHome })).toBe(hookEnabled ? null : 0);
+      });
+    } finally {
+      if (previous === undefined) delete process.env.OMC_HOME;
+      else process.env.OMC_HOME = previous;
+    }
+  });
+
+  it('budgetGuardPreCheck exits only for OMC_BUDGET_ENFORCE=off outside stop-primary', () => {
+    const target = '/plugin/scripts/budget-guard.mjs';
+    expect(runCjsModule.budgetGuardPreCheck(target, { OMC_BUDGET_ENFORCE: 'off' })).toBe(0);
+    expect(runCjsModule.budgetGuardPreCheck(target, { OMC_BUDGET_ENFORCE: 'off', OMC_STOP_PRIMARY: '1' })).toBeNull();
+    expect(runCjsModule.budgetGuardPreCheck(target, { OMC_BUDGET_ENFORCE: 'shadow' })).toBeNull();
+    expect(runCjsModule.budgetGuardPreCheck(target, {})).toBeNull();
+  });
+
   it.each([
     ['budget-guard.mjs', 'Stop'],
     ['workflow-drift-guard.mjs', 'Stop'],
@@ -601,7 +644,11 @@ describe('run.cjs trusted hook Worker selection', () => {
     const target = join(root, 'scripts', script);
     createTrustedPlugin(root, { [script]: workerProbe }, event);
 
-    expect(run(target, { CLAUDE_PLUGIN_ROOT: root })).toMatchObject({ status: 0, stdout: 'child' });
+    // code-simplifier.mjs starts its child only while the global config enables codeSimplifier.
+    const omcHome = join(root, 'omc-home');
+    mkdirSync(omcHome, { recursive: true });
+    writeFileSync(join(omcHome, 'config.json'), JSON.stringify({ codeSimplifier: { enabled: true } }));
+    expect(run(target, { CLAUDE_PLUGIN_ROOT: root, OMC_HOME: omcHome })).toMatchObject({ status: 0, stdout: 'child' });
   });
 
   it('keeps the real budget-guard exit code 2 and stderr when it blocks', () => {
