@@ -36,7 +36,7 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | Finished work needs judgment | `review` |
 | Something claims to be done | `verify` |
 | Work is landing as a PR | `pr` |
-| An open PR needs driving to merge-ready | `fix-ci` for red checks; review threads: `get-pr-comments`; conflicts: `fix-merge-conflicts` |
+| An open PR needs driving to merge-ready | [readiness loop](#drive-a-pr-to-merge-ready) |
 | The run taught the environment something | `refit`; run `/oh-my-claudecode:refit` manually |
 
 ## On-ramps (off the main loop)
@@ -106,7 +106,7 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | Reference pages need their pattern and structure taken apart | `content-anatomy` (manual: `/oh-my-claudecode:content-anatomy`) |
 | The owner's own asks across sessions need a goal map or a request progress ledger | `owner-goals` (manual: `/oh-my-claudecode:owner-goals`) |
 | The project's history needs a narrative report, weekly chapters or a local year review | `project-journey` (manual: `/oh-my-claudecode:project-journey`) |
-| A queue must land as one stacked PR chain | `stacked-delivery`; per-PR repairs: `fix-ci`, `get-pr-comments`, `fix-merge-conflicts` |
+| A queue must land as one stacked PR chain | `stacked-delivery`; each PR's repairs: [readiness loop](#drive-a-pr-to-merge-ready) |
 | A measured target needs climbing over multiple rounds | `hillclimb` |
 | A hook must be written or its misfire debugged | `hook-author` — run `/oh-my-claudecode:hook-author` manually |
 | A long session's lessons should be banked as skill edits | `reflect`; extraction: `skillify` |
@@ -116,6 +116,21 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | The user asks what was on screen or heard earlier | `screenpipe`; a note to keep: `remember`; run `/oh-my-claudecode:screenpipe` manually |
 | Several PRs in several repositories need one inventory and change watch | `pr-program` — run `/oh-my-claudecode:pr-program` manually |
 | A source query needs routing, evidence cards or an ops brief | `connectors` — manual only: run `/oh-my-claudecode:connectors` manually, needs `OMC_CONNECTORS=1` |
+
+## Drive a PR to merge-ready
+
+For one open PR. Every read is an explicit step: no polling, no watcher, no merge, no rebase, no force-push, no review approval.
+
+1. Read the gates once. Set `$root` to the installed package root and run:
+   ```sh
+   node "$root/dist/features/watch-pr/capture-cli.js" --repo OWNER/REPO --pr N > observation.json
+   node "$root/dist/features/watch-pr/cli.js" --status-only --input observation.json
+   ```
+   In a source checkout, run `node --import tsx src/features/watch-pr/capture-cli.ts` and `node --import tsx src/features/watch-pr/cli.ts` with the same arguments. Capture prints the observation; the status step prints the verdict. Exit 0 is clear, 2 conflicts, 3 unresolved threads, 4 CI blockers, 5 waiting, 6 other gates, 7 query failure, 1 invalid input. A nonzero exit is not readiness.
+2. Fix one blocker at a time, in this order: conflicts, review threads, CI. Check that the checkout sits on the observed head before any change. Conflicts go to `fix-merge-conflicts`, merge commit only (no rebase, no force-push). Threads: `get-pr-comments` triages, then `execute` makes the fix. CI: `fix-ci`.
+3. After each fix, read the gates again. Never act on an earlier observation.
+4. Stop when the verdict is clear (report merge-ready; the human decides the merge) or a person must decide: missing required approval, a conflict on a branch you do not own, a query failure, or a blocker that a fix did not clear. Report the head, the verdict, and the blockers.
+5. Gates no code fixes: BEHIND means the branch lacks the base's newest commits; bring them in with a merge commit on the owned checkout, then read again. A draft waits; marking it ready needs the user's acceptance. Pending checks and unknown mergeability wait. Missing required approval waits; never approve.
 
 ## Rules
 

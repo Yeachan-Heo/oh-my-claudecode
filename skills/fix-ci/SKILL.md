@@ -56,7 +56,8 @@ Red CI has exactly three causes; classify before touching anything.
 When the caller runs this lane for a PR under the opt-in fleet (`OMC_FLEET=1`),
 record the round after the lane actually ran, never for a bare read:
 `omc fleet record --repo HOST/OWNER/REPO --pr N --round K --verdict progress|blocked|failed`.
-The caller supplies the round number K (1-based).
+Round K: 1 without earlier context for this PR; otherwise the `N rounds` count
+from the last `omc fleet record` output for this PR, plus 1.
 `progress` means a lane pushed, `blocked` means a lane ran and nothing was pushed,
 `failed` means a lane errored; `blocked` and `failed` both count as failed rounds.
 After three failed rounds in a row, or `OMC_FLEET_MAX_ROUNDS` records (default 8),
@@ -68,6 +69,8 @@ Recording starts no poller: the host owns observation timing.
 
 ## Rules
 
+- Never merge, rebase, force-push, or approve a review from this lane. A
+  conflict goes to `fix-merge-conflicts`, merge commit only (no rebase, no force-push).
 - A rerun that turns green without a change is a flake confession, not a
   fix — it gets the flaky-classification handling.
 - Never weaken an assertion or skip a test to go green; that is a real

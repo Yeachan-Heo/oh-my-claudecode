@@ -83,12 +83,12 @@ Exit codes are 0 for clear or allMerged, 1 for invalid input, 2 for conflicts, 3
 Verify the exact repository, PR, base, head branch, and SHA before any mutation. Pass that identity to each fix lane. Use one fix lane at a time and wait for its result before accepting another observation.
 
 - CI blocker. Use `fix-ci` to classify real, flaky, or environmental failures and run the relevant checks.
-- Review blocker. Use `get-pr-comments` on the explicit repository and PR. Triage each in-scope thread. Fix real bugs and dismiss non-issues with a concrete reason. Approval does not resolve threads.
+- Review blocker. Use `get-pr-comments` on the explicit repository and PR. Triage each in-scope thread, then `execute` makes the fixes. Dismiss non-issues with a concrete reason. Reply in a thread or resolve it only when the PR owner authorizes it. Approval does not resolve threads.
 - Conflict. Use `fix-merge-conflicts` in its no-rebase mode on an owned checkout. Resolve through a merge commit only. Report to the owner if the branch is not yours.
 - Waiting. Report the missing gate and return control for the next authorized external observation. Do not self-approve or start a watcher.
 - Clear. Report merge-readiness and stop. The user retains the merge decision.
 
-Fleet round recording moved to `fix-ci`, which records a round after its fix lane actually ran. This skill does not record rounds itself, so a round is never recorded twice.
+When a host driver records rounds of this skill with the opt-in fleet (`OMC_FLEET=1`), record a round only after a fix lane actually ran, never for a bare observation, and only for the review-thread and conflict lanes. A CI lane is recorded by `fix-ci`, so no round counts twice. Use `omc fleet record --repo HOST/OWNER/REPO --pr N --round K --verdict progress|blocked|failed`, with K as `fix-ci` defines it. `progress` means a lane pushed, `blocked` means a lane ran and nothing was pushed, `failed` means a lane errored; `blocked` and `failed` both count as failed rounds. `omc:needs-human` and a comment appear after three failed rounds in a row or `OMC_FLEET_MAX_ROUNDS` records (default 8) — stop and report the escalation. A person clears it with `omc fleet rearm`; `omc fleet list` shows the takeovers and `omc fleet sweep` releases takeovers stopped longer than `OMC_FLEET_AUTO_RELEASE_DAYS` (default 3). Without the switch, skip the record. None of this starts a poller: the host still owns observation timing.
 
 Never merge, rebase, force-push, or approve a review through this skill.
 

@@ -33,7 +33,7 @@ The `babysit` skill and its `--playbook babysit` recipe are deprecated. Both sti
 
 | Deprecated | Replacement |
 | --- | --- |
-| `babysit` skill (`/oh-my-claudecode:babysit`) and `--playbook babysit` | `fix-ci` for red checks, `get-pr-comments` for review threads, `fix-merge-conflicts` for conflicts, and `stacked-delivery` for queued stacks. Round recording for `omc fleet record` moved to `fix-ci`. The watch-pr observation and verdict code (`src/features/watch-pr`) is unchanged. |
+| `babysit` skill (`/oh-my-claudecode:babysit`) and `--playbook babysit` | `fix-ci` for red checks, `get-pr-comments` for review threads, `fix-merge-conflicts` for conflicts (merge commit only), and `stacked-delivery` for queued stacks. Round recording: `fix-ci` records the CI rounds; `babysit` keeps recording the review-thread and conflict rounds of its host driver, so no round is counted twice. The watch-pr observation and verdict code (`src/features/watch-pr`) is unchanged. |
 
 ---
 
