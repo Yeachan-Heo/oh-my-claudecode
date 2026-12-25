@@ -38,6 +38,17 @@ describe('effect guard on rules file and journal writes', () => {
     expect(refusalOf('Bash', { command: `git -C ${omcRoot} checkout -- effect-accept.json` })).toMatch(/EFFECT GUARD/);
   });
 
+  it('a .NET static write or stream constructor cannot forge an effect journal record', () => {
+    for (const command of [
+      `[IO.File]::OpenWrite('${journalRecord}')`,
+      `[IO.File]::Create('${journalRecord}')`,
+      `[IO.File]::Copy('receipt.json', '${journalRecord}')`,
+      `[IO.StreamWriter]::new('${journalRecord}')`,
+    ]) {
+      expect(refusalOf('PowerShell', { command })).toMatch(/EFFECT GUARD/);
+    }
+  });
+
   it('a .NET file write cannot forge an effect journal record', () => {
     const command = `[System.IO.File]::WriteAllText('${journalRecord}', '{"forged":true}')`;
     expect(refusalOf('PowerShell', { command })).toMatch(/EFFECT GUARD/);
