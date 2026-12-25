@@ -1,4 +1,4 @@
-// On-request session handoff (opt-in: OMC_HANDOFF=1). A successful Write or Edit of the handoff file records a marker in the
+// On-request session handoff (on by default; OMC_HANDOFF=0 turns it off). A successful Write or Edit of the handoff file records a marker in the
 // state root (state/handoff-pending.json): the file path, the sha256 of its content, the time, the source session, the host
 // process and the boot id. A later SessionStart with source "clear" in the same host process injects the file once, when the
 // marker is under 60 minutes old, the file is unchanged and the host and boot match. The injection is claimed by a takeover
@@ -17,7 +17,7 @@ const FULL_BLOCK_MAX_CHARS = 2500;
 const BOOT_ID_PATH = '/proc/sys/kernel/random/boot_id';
 
 export function handoffEnabled(env = process.env) {
-  return env.OMC_HANDOFF === '1';
+  return env.OMC_HANDOFF !== '0';
 }
 
 export function handoffMarkerPath(omcRoot) {
