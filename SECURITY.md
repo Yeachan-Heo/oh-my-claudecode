@@ -77,7 +77,7 @@ Blocks Codex (OpenAI), Gemini (Google), and Grok (xAI, "Grok Build") CLI workers
 
 ### Worker Sandbox (`OMC_SANDBOX_MODE`)
 
-With `OMC_SANDBOX_MODE` set, a team worker whose CLI cannot enforce that sandbox refuses to start with an error naming the CLI and the mode; only Codex enforces it. Under `workspace-write`, Codex may write to its working directory and, when the team state directory lies outside it, to that directory (granted with `--add-dir`). No git directory is granted: a worker cannot write git metadata, so it cannot commit. Committing its pending work is done by the team outside the sandbox.
+With `OMC_SANDBOX_MODE` set, a team worker whose CLI cannot enforce that sandbox refuses to start with an error naming the CLI and the mode; only Codex enforces it. Under `workspace-write`, Codex may write to its working directory and, when the team state directory lies outside it, to that directory (granted with `--add-dir`). No git directory is granted, so a worker cannot commit from its sandbox. With auto-merge, the leader process commits the worker's pending work from a poller (Codex has no commit hook); without auto-merge nothing commits it, and the work stays in the worker's worktree for the leader or the user. A team that combines `OMC_SANDBOX_MODE=workspace-write` with `OMC_TEAM_PR_FLOW=1` or `OMC_TEAM_STACK_BASE=1` refuses to start a Codex worker that gets a worktree, with an error naming the switches.
 
 ### Auto-Update Disable (`disableAutoUpdate`)
 
