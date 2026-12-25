@@ -1,15 +1,27 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
+import { copyHookLibDir } from '../../src/__tests__/helpers/hook-lib.js';
+import { provisionStandaloneStateLockBridge } from '../../src/installer/index.js';
 
 const SESSION_START = fileURLToPath(new URL('../../scripts/session-start.mjs', import.meta.url));
-const TEMPLATE_START = fileURLToPath(new URL('../../templates/hooks/session-start.mjs', import.meta.url));
-const TEMPLATE_END = fileURLToPath(new URL('../../templates/hooks/session-end.mjs', import.meta.url));
+const REPO_ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)));
 
 const fixtures: string[] = [];
+
+// The standalone templates import ./lib/* and read package.json from their own root, so they run from a copy laid out as the installer lays them out.
+const TEMPLATE_ROOT = mkdtempSync(join(tmpdir(), 'omc-session-resume-template-'));
+fixtures.push(TEMPLATE_ROOT);
+const TEMPLATE_HOOKS_ROOT = join(TEMPLATE_ROOT, 'hooks');
+copyHookLibDir(join(TEMPLATE_HOOKS_ROOT, 'lib'));
+cpSync(join(REPO_ROOT, 'templates', 'hooks'), TEMPLATE_HOOKS_ROOT, { recursive: true });
+copyFileSync(join(REPO_ROOT, 'package.json'), join(TEMPLATE_ROOT, 'package.json'));
+provisionStandaloneStateLockBridge(REPO_ROOT, join(TEMPLATE_HOOKS_ROOT, 'lib', 'state-lock.mjs'));
+const TEMPLATE_START = join(TEMPLATE_HOOKS_ROOT, 'session-start.mjs');
+const TEMPLATE_END = join(TEMPLATE_HOOKS_ROOT, 'session-end.mjs');
 
 afterAll(() => {
   for (const dir of fixtures) rmSync(dir, { recursive: true, force: true });
