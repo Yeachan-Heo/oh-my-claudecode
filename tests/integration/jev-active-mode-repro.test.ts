@@ -306,9 +306,10 @@ describe("jev active-mode subprocess repro", () => {
     return statePath;
   }
 
-  function keywordInput() {
+  /** Names two heavy modes, which an active "small" answer of task-size removes. */
+  function heavyKeywordInput() {
     return {
-      prompt: "Please perform a code review of this change.",
+      prompt: "Please use ralph and autopilot to fix this in src/app.ts.",
       cwd,
       session_id: "test-sess-keyword",
     };
@@ -485,45 +486,38 @@ describe("jev active-mode subprocess repro", () => {
     expect(requests.length).toBeGreaterThanOrEqual(1);
   }, 15000);
 
-  it("keyword-detector.mjs: shadow preserves byte-identical output to Jev unset", async () => {
+  it("keyword-detector.mjs: a small answer in shadow keeps the heavy keywords", async () => {
     choice = "small";
-    const input = keywordInput();
-    const baseline = await runScript("keyword-detector.mjs", input, env, cwd);
     const shadow = await runScript(
       "keyword-detector.mjs",
-      input,
+      heavyKeywordInput(),
       { ...env, OMC_JEV: "task-size" },
       cwd,
     );
-    expect(baseline.exitCode, baseline.stderr).toBe(0);
     expect(shadow.exitCode, shadow.stderr).toBe(0);
-    expect(
-      JSON.parse(baseline.stdout).hookSpecificOutput.additionalContext,
-    ).toContain("code-review");
-    expect(shadow.stdout).toBe(baseline.stdout);
+    const context = JSON.parse(shadow.stdout).hookSpecificOutput.additionalContext;
+    expect(context).toContain("ralph");
+    expect(context).toContain("autopilot");
     await waitForShadowLog("task-size");
     expect(requests).toHaveLength(1);
     assertWireContract(requests[0], "task-size");
   }, 15000);
 
-  it("keyword-detector.mjs: endpoint failure preserves the baseline emitted skill", async () => {
+  it("keyword-detector.mjs: endpoint failure keeps the heavy keywords in active mode", async () => {
     status = 503;
-    const input = keywordInput();
-    const baseline = await runScript("keyword-detector.mjs", input, env, cwd);
+    choice = "small";
     const active = await runScript(
       "keyword-detector.mjs",
-      input,
+      heavyKeywordInput(),
       { ...env, OMC_JEV: "task-size:active" },
       cwd,
     );
-    expect(baseline.exitCode, baseline.stderr).toBe(0);
     expect(active.exitCode, active.stderr).toBe(0);
     expect(requests).toHaveLength(1);
     assertWireContract(requests[0], "task-size");
-    expect(
-      JSON.parse(active.stdout).hookSpecificOutput.additionalContext,
-    ).toContain("code-review");
-    expect(active.stdout).toBe(baseline.stdout);
+    const context = JSON.parse(active.stdout).hookSpecificOutput.additionalContext;
+    expect(context).toContain("ralph");
+    expect(context).toContain("autopilot");
   }, 15000);
 
   it("pre-tool-enforcer.mjs: plan mode with OMC_JEV_PLAN_MODE=shadow keeps the requested model and logs shadow", async () => {

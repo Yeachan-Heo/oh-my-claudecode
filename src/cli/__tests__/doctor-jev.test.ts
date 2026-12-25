@@ -445,6 +445,21 @@ describe('diagnoseJev', () => {
     expect(checkOf(checks, 'probe')).toMatchObject({ status: 'skip', message: 'not sent: no point is enabled' });
   });
 
+  it('names the removed points of OMC_JEV as ignored, with and without an enabled point', async () => {
+    const { fetchFn } = fakeFetch(status(200));
+    const env = { TYPESAFE_API_KEY: KEY, OMC_JEV_ENDPOINT: ENDPOINT };
+    const none = await diagnoseJev(envFor({ ...env, OMC_JEV: 'skill-trigger:active' }), fetchFn);
+    expect(checkOf(none, 'points')).toMatchObject({
+      status: 'warn',
+      message: 'no point is enabled: set OMC_JEV or OMC_JEV_PROFILE (a key alone sends nothing); ignored, unknown points: skill-trigger',
+    });
+    const one = await diagnoseJev(envFor({ ...env, OMC_JEV: 'task-size,learner-extraction' }), fetchFn);
+    expect(checkOf(one, 'points')).toMatchObject({
+      status: 'ok',
+      message: '1 enabled (0 active, 1 shadow); ignored, unknown points: learner-extraction',
+    });
+  });
+
   it('prints no part of a profile that holds the key, and sends nothing', async () => {
     const { fetchFn, calls } = fakeFetch(status(200));
     const checks = await diagnoseJev(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV_ENDPOINT: ENDPOINT, OMC_JEV_PROFILE: `minimal-${KEY}` }), fetchFn);
