@@ -156,6 +156,28 @@ describe('state_write keeps the run fields of the same session', () => {
     expect(state.started_at).not.toBe(STARTED);
   });
 
+  it('an active ralph write without session_id at a later iteration keeps the run fields it does not name', async () => {
+    const started = await stateWriteTool.handler({
+      mode: 'ralph',
+      active: true,
+      iteration: 5,
+      max_iterations: 10,
+      task_description: 'zadanie A',
+      started_at: STARTED,
+      state: { session_id: SESSION, prompt: 'zadanie A', linked_ultrawork: true },
+      workingDirectory: dir,
+    });
+    expect(started.isError).toBeUndefined();
+
+    const progress = await stateWriteTool.handler({ mode: 'ralph', active: true, iteration: 6, workingDirectory: dir });
+    expect(progress.isError).toBeUndefined();
+
+    expect(readState('ralph')).toMatchObject({
+      active: true, iteration: 6, max_iterations: 10, task_description: 'zadanie A', prompt: 'zadanie A',
+      linked_ultrawork: true, started_at: STARTED, session_id: SESSION,
+    });
+  });
+
   it('a ralph write without session_id that repeats the prompt at iteration 1 continues the run', async () => {
     const started = await stateWriteTool.handler({
       mode: 'ralph',
