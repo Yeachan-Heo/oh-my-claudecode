@@ -151,9 +151,6 @@ resolve_settings_path() {
 }
 
 check_sealed_files() {
-    local top
-    top=$(git -C "${GIT_DIR}" rev-parse --show-toplevel 2>/dev/null) || { err "Not a git worktree: ${GIT_DIR}"; exit 1; }
-
     resolve_settings_path || true
 
     if [[ -z "${SETTINGS}" || ! -f "${SETTINGS}" ]]; then
@@ -168,28 +165,34 @@ check_sealed_files() {
         return 0
     fi
 
-    if ! git -C "${GIT_DIR}" rev-parse --git-dir &>/dev/null 2>&1; then
-        ok "Not a git repository — skipping sealed file check."
-        return 0
-    fi
+    local top
+    top=$(git -C "${GIT_DIR}" rev-parse --show-toplevel 2>/dev/null) || { err "Not a git worktree: ${GIT_DIR}"; exit 1; }
 
-    # Baseline: the commit the experiment branched from; without --worktree, HEAD.
-    # `git diff <commit>` compares that commit with the working tree, so staged and unstaged changes are included.
-    local base_commit="HEAD"
-    if [[ -n "${WORKTREE_PATH}" ]]; then
-        # Find the correct baseline: the improvement branch this experiment branched from.
-        # Try improve/* branches first, then fall back to main/master.
+    # Git output and the sorted path list go to files in this directory; the trap removes it on every exit path.
+    SEAL_TMP=$(mktemp -d)
+    trap 'rm -rf "${SEAL_TMP}"' EXIT
+
+    # Baseline: an explicit --base (verified); else HEAD without --worktree. With --worktree: the merge-base with the
+    # first improve/* branch, or the root commit when there is none. A repo without commits uses the empty tree.
+    local base_commit empty_tree="4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+    if [[ -n "${BASE_SHA}" ]]; then
         base_commit="${BASE_SHA}"
-        if [[ -n "${base_commit}" ]]; then
-            git -C "${GIT_DIR}" rev-parse --verify -q "${base_commit}^{commit}" >/dev/null || { err "--base is not a commit: ${base_commit}"; exit 1; }
+        git -C "${top}" rev-parse --verify -q "${base_commit}^{commit}" >/dev/null || { err "--base is not a commit: ${base_commit}"; exit 1; }
+    elif ! git -C "${top}" rev-parse --verify -q HEAD >/dev/null; then
+        base_commit="${empty_tree}"
+    elif [[ -z "${WORKTREE_PATH}" ]]; then
+        base_commit="HEAD"
+    else
+        # --format drops the "+" (checked out in another worktree) and "*" markers.
+        local branches improve_branch
+        branches=$(git -C "${top}" branch --list 'improve/*' --format='%(refname:short)') || { err "git branch --list failed in ${top}"; exit 1; }
+        improve_branch="${branches%%$'\n'*}"
+        if [[ -n "${improve_branch}" ]]; then
+            base_commit=$(git -C "${top}" merge-base HEAD "${improve_branch}") || { err "git merge-base HEAD ${improve_branch} failed in ${top}"; exit 1; }
         else
-            # --format drops the "+" (checked out in another worktree) and "*" markers.
-            local improve_branch
-            improve_branch=$(git -C "${GIT_DIR}" branch --list 'improve/*' --format='%(refname:short)' 2>/dev/null | head -1 || true)
-            if [[ -z "${improve_branch}" ]]; then
-                improve_branch=$(git -C "${GIT_DIR}" symbolic-ref refs/remotes/origin/HEAD 2>/dev/null | sed 's|refs/remotes/origin/||' || echo "main")
-            fi
-            base_commit=$(git -C "${GIT_DIR}" merge-base HEAD "${improve_branch}" 2>/dev/null || echo "HEAD~1")
+            local roots
+            roots=$(git -C "${top}" rev-list --max-parents=0 HEAD) || { err "git rev-list --max-parents=0 HEAD failed in ${top}"; exit 1; }
+            base_commit="${roots##*$'\n'}"
         fi
     fi
 
@@ -202,11 +205,12 @@ check_sealed_files() {
         exit 1
     fi
 
+    jq -j '.sealed_files[] + "\u0000"' "${SETTINGS}" > "${SEAL_TMP}/sealed" || { err "cannot read sealed_files from ${SETTINGS}"; exit 1; }
     local sealed_files=()
     local sealed
     while IFS= read -r -d '' sealed; do
         sealed_files+=("${sealed}")
-    done < <(jq -j '.sealed_files[] + "\u0000"' "${SETTINGS}" 2>/dev/null)
+    done < "${SEAL_TMP}/sealed"
 
     # NUL-separated so names with spaces or newlines survive. Four sources: committed changes, staged
     # changes, working-tree changes and untracked files. --no-renames lists both sides of a rename.
@@ -214,10 +218,31 @@ check_sealed_files() {
     # Duplicates are removed by sort -u over a newline-separated stream: the NUL record separator becomes \n
     # and a newline inside a name becomes byte 1 (\001), so it cannot split a record. Both are mapped back after
     # sorting. sort -z is not available on macOS, hence this pipeline instead of a bash scan.
+    # Each git command writes its own file; a failing command stops the script and names itself.
+    run_git() {
+        local out="$1" label="$2"
+        shift 2
+        if ! git -C "${top}" "$@" > "${out}"; then
+            err "${label} failed in ${top}"
+            exit 1
+        fi
+    }
+    : > "${SEAL_TMP}/committed"
+    if git -C "${top}" rev-parse --verify -q HEAD >/dev/null; then
+        run_git "${SEAL_TMP}/committed" "git diff HEAD" diff --no-renames --name-only -z "${base_commit}" HEAD
+    fi
+    run_git "${SEAL_TMP}/staged" "git diff --cached" diff --no-renames --name-only -z --cached "${base_commit}"
+    run_git "${SEAL_TMP}/worktree" "git diff" diff --no-renames --name-only -z "${base_commit}"
+    run_git "${SEAL_TMP}/untracked" "git ls-files --others" ls-files --others --exclude-standard -z
+
+    if ! cat "${SEAL_TMP}/committed" "${SEAL_TMP}/staged" "${SEAL_TMP}/worktree" "${SEAL_TMP}/untracked" | LC_ALL=C tr '\n\0' '\001\n' | LC_ALL=C sort -u | LC_ALL=C tr '\n\001' '\0\n' > "${SEAL_TMP}/paths"; then
+        err "could not merge changed-path lists in ${top}"
+        exit 1
+    fi
     local paths=() path i
     while IFS= read -r -d '' path; do
         paths+=("${path}")
-    done < <({ git -C "${top}" diff --no-renames --name-only -z "${base_commit}" HEAD 2>/dev/null || true; git -C "${top}" diff --no-renames --name-only -z --cached "${base_commit}" 2>/dev/null || true; git -C "${top}" diff --no-renames --name-only -z "${base_commit}" 2>/dev/null || true; git -C "${top}" ls-files --others --exclude-standard -z 2>/dev/null || true; } | LC_ALL=C tr '\n\0' '\001\n' | LC_ALL=C sort -u | LC_ALL=C tr '\n\001' '\0\n')
+    done < "${SEAL_TMP}/paths"
 
     local changed=${#paths[@]} violations="" modified hit n
     for ((n = 0; n < ${#paths[@]}; n++)); do
