@@ -181,11 +181,36 @@ function hasReservationMarker(pid: string, scratch: string): boolean {
 
 interface TrackedWriter { pid: number; start: string }
 
-function trackedWriters(scratch: string): TrackedWriter[] {
+// Linux allocates PIDs upwards, so a command's descendants have PIDs above the
+// command's own PID. Scanning only that window keeps finish() independent of the
+// number of host processes. Returns undefined when a full scan is required.
+const RECENT_PID_SCAN_LIMIT = 4096;
+export function pidScanRange(since: number, lastPid: number | undefined): string[] | undefined {
+  if (lastPid === undefined || !Number.isSafeInteger(since) || since <= 0) return undefined;
+  // A PID below the command's own PID means the counter wrapped since it started.
+  if (lastPid < since || lastPid - since > RECENT_PID_SCAN_LIMIT) return undefined;
+  const ids: string[] = [];
+  for (let pid = since; pid <= lastPid; pid++) ids.push(String(pid));
+  return ids;
+}
+
+// /proc/loadavg field 5 is the most recently allocated PID.
+function lastAllocatedPid(): number | undefined {
+  try {
+    const pid = Number(readFileSync('/proc/loadavg', 'utf8').trim().split(/\s+/)[4]);
+    return Number.isSafeInteger(pid) && pid > 0 ? pid : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function trackedWriters(scratch: string, since?: number): TrackedWriter[] {
   if (process.platform !== 'linux') return [];
   const writers: TrackedWriter[] = [];
   try {
-    for (const id of readdirSync('/proc')) {
+    const ids = (since === undefined ? undefined : pidScanRange(since, lastAllocatedPid())) ??
+      readdirSync('/proc');
+    for (const id of ids) {
       if (!/^\d+$/.test(id)) continue;
       try {
         const comm = readFileSync(`/proc/${id}/comm`, 'utf8').trim();
@@ -608,7 +633,7 @@ exec git "$@"`;
       // (including git-pid for restart) until no writer can still be running.
       const finish = (status: number | null) => {
         const writersAlive = Boolean((child.pid && !exited(child.pid, true)) ||
-          (scratch && trackedWriters(scratch).length > 0));
+          (scratch && trackedWriters(scratch, child.pid).length > 0));
         if (writersAlive) {
           if (Date.now() < terminationDeadline) {
             setTimeout(() => finish(status), 10);
