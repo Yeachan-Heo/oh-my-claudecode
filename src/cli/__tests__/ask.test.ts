@@ -157,6 +157,7 @@ function writeSpawnSyncCapturePrelude(dir: string): string {
       "      stdio: options.stdio ?? null,",
       "      windowsHide: options.windowsHide ?? false,",
       "      input: options.input ?? null,",
+      "      windowsVerbatimArguments: options.windowsVerbatimArguments ?? false,",
       '      env: {',
       "        CLAUDECODE: options.env?.CLAUDECODE ?? null,",
       "        CLAUDE_SESSION_ID: options.env?.CLAUDE_SESSION_ID ?? null,",
@@ -227,6 +228,7 @@ function writeSpawnSyncCapturePreludeNative(dir: string): string {
       "      stdio: options.stdio ?? null,",
       "      windowsHide: options.windowsHide ?? false,",
       "      input: options.input ?? null,",
+      "      windowsVerbatimArguments: options.windowsVerbatimArguments ?? false,",
       "      timeout: options.timeout ?? null,",
       "      killSignal: options.killSignal ?? null,",
       '    },',
@@ -781,7 +783,7 @@ describe('run-provider-advisor script contract', () => {
     }
   });
 
-  it.each(['grok', 'muse'])('quotes the %s prompt-file path for Windows shell launches', (provider) => {
+  it.each(['grok', 'muse'])('passes the %s prompt-file path as one argument for Windows shell launches', (provider) => {
     const wd = mkdtempSync(join(tmpdir(), 'omc ask file args '));
     try {
       const capturePath = join(wd, 'spawn-sync-calls.json');
@@ -807,12 +809,12 @@ describe('run-provider-advisor script contract', () => {
       if (!launch) throw new Error('Missing provider launch');
       expect(launch.command).toBe(provider);
       const promptFile = launch.args[launch.args.indexOf('--prompt-file') + 1];
-      expect(promptFile).toMatch(/^".*omc ask file args .*prompt\.md"$/);
+      expect(promptFile).toMatch(/omc ask file args .*prompt\.md$/);
       expect(launch.args).toEqual(provider === 'muse'
         ? ['exec', '--prompt-file', promptFile, '--approval-mode', 'never', '--user-input-auto-resolve']
         : ['--prompt-file', promptFile, '--always-approve']);
       expect(launch.options.input ?? null).toBeNull();
-      expect(existsSync(promptFile.slice(1, -1))).toBe(false);
+      expect(existsSync(promptFile)).toBe(false);
     } finally {
       rmSync(wd, { recursive: true, force: true });
     }
@@ -917,7 +919,7 @@ describe('run-provider-advisor script contract', () => {
       expect(calls[1]).toMatchObject({
         command: 'codex',
         args: ['exec', '--dangerously-bypass-approvals-and-sandbox', '-'],
-        options: { shell: true, encoding: 'utf8', stdio: null, input: 'windows cmd support 你好', windowsHide: true },
+        options: { shell: false, encoding: 'utf8', stdio: null, input: 'windows cmd support 你好', windowsHide: true },
       });
     } finally {
       rmSync(wd, { recursive: true, force: true });
@@ -998,7 +1000,7 @@ describe('run-provider-advisor script contract', () => {
       expect(calls[1]).toMatchObject({
         command: 'gemini',
         args: ['--yolo'],
-        options: { shell: true, encoding: 'utf8', stdio: null, input: 'ship safely 你好' },
+        options: { shell: false, encoding: 'utf8', stdio: null, input: 'ship safely 你好' },
       });
     } finally {
       rmSync(wd, { recursive: true, force: true });
@@ -1031,7 +1033,7 @@ describe('run-provider-advisor script contract', () => {
       expect(calls[1]).toMatchObject({
         command: 'codex',
         args: ['exec', '--dangerously-bypass-approvals-and-sandbox', '-'],
-        options: { shell: true, encoding: 'utf8', stdio: null, input: multilinePrompt },
+        options: { shell: false, encoding: 'utf8', stdio: null, input: multilinePrompt },
       });
     } finally {
       rmSync(wd, { recursive: true, force: true });
