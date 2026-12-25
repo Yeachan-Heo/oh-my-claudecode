@@ -9,6 +9,7 @@ import {
   recordInstructionsLoaded,
 } from './instructions-loaded.js';
 import { getRulesInjectorStoragePath } from './constants.js';
+import { clearInjectedRules } from './storage.js';
 import { createDirectoryReadmeInjectorHook } from '../directory-readme-injector/index.js';
 
 const ENV_KEYS = ['OMC_HOME', 'CLAUDE_CONFIG_DIR', 'OMC_RULES_NATIVE_DEDUPE'] as const;
@@ -124,6 +125,13 @@ describe('InstructionsLoaded journal', () => {
       recordInstructionsLoaded(sessionId, join(project, '.claude', 'rules', 'r.md'), 'path_glob_match');
       clearInstructionsLoaded(sessionId);
       expect(injectedForWrite(sessionId)).toContain(RULE_BODY);
+    });
+
+    it('injects a cleared rule again after the injected-rules state is cleared at a compaction', () => {
+      expect(injectedForWrite(sessionId)).toContain(CURSOR_BODY);
+      expect(injectedForWrite(sessionId)).not.toContain(CURSOR_BODY);
+      clearInjectedRules(sessionId);
+      expect(injectedForWrite(sessionId)).toContain(CURSOR_BODY);
     });
 
     it('does not persist journal entries as injected, so a cleared journal does not hide the rule later', () => {

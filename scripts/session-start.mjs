@@ -2671,8 +2671,10 @@ async function main() {
     let pendingRestoreMessage = null;
 
     // After a compaction the rule files that Claude Code loaded natively are no longer in the context: clear the
-    // InstructionsLoaded journal of this session (scripts/instructions-loaded-journal.mjs), and the list of rules this
-    // session has injected, so the injectors inject them again. Without it the injectors inject as before.
+    // InstructionsLoaded journal of this session (scripts/instructions-loaded-journal.mjs). Without it the injectors
+    // inject as before.
+    // The rules the injectors already put into the context (the injected-rules state) are gone with the compaction too: clear it,
+    // or Cursor and Copilot rules are never injected again in this session.
     if (data.source === 'compact' && sessionId) {
       try {
         const { clearInstructionsLoaded, clearInjectedRules } = await import(
@@ -2681,7 +2683,7 @@ async function main() {
         clearInstructionsLoaded(sessionId);
         clearInjectedRules(sessionId);
       } catch {
-        // No dist build: the journal writer needs the same build, so there is no journal to clear.
+        // No dist build: the journal writer and the injectors need the same build, so there is nothing to clear.
       }
     }
 
@@ -2785,10 +2787,10 @@ async function main() {
       if (spendAlert !== null) userMessages.push(spendAlert);
     } catch { /* the spend alert is advisory */ }
 
-    // On-request handoff (opt-in OMC_HANDOFF=1): a clear in the same host process injects the handoff file the session recorded.
+    // On-request handoff (on by default; OMC_HANDOFF=0 turns it off): a clear in the same host process injects the handoff file the session recorded.
     // The block is fitted after the other messages, and claimed only once the final context carries it (see below).
     let handoffClaim = null;
-    if (data.source === 'clear' && sessionId && process.env.OMC_HANDOFF === '1') {
+    if (data.source === 'clear' && sessionId && process.env.OMC_HANDOFF !== '0') {
       try {
         const { prepareHandoffClaim } = await import(
           pathToFileURL(join(__dirname, 'lib', 'handoff-inject.mjs')).href
@@ -3339,10 +3341,10 @@ ${framed}
       additionalContext = buildSessionStartAdditionalContext(messages, isStable);
     }
 
-    // Plan reminder (opt-in OMC_PLAN_REMINDER=1, scripts/lib/plan-reminder.mjs): on startup and clear, the project's latest plan
-    // is fitted after the handoff block and before the advisories. It is claimed once the final context carries it.
+    // Plan reminder (on by default; OMC_PLAN_REMINDER=0 turns it off, scripts/lib/plan-reminder.mjs): on startup and clear, the
+    // project's latest open plan is fitted after the handoff block and before the advisories. It is claimed once the final context carries it.
     let planClaim = null;
-    if ((data.source === 'startup' || data.source === 'clear') && sessionId && process.env.OMC_PLAN_REMINDER === '1') {
+    if ((data.source === 'startup' || data.source === 'clear') && sessionId && process.env.OMC_PLAN_REMINDER !== '0') {
       try {
         const { preparePlanReminder } = await import(pathToFileURL(join(__dirname, 'lib', 'plan-reminder.mjs')).href);
         planClaim = preparePlanReminder({ directory, omcRoot, data, env: process.env });
