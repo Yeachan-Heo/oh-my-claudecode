@@ -137,10 +137,10 @@ describe('the profile in the status', () => {
 });
 
 describe('removed points named in OMC_JEV', () => {
-  it('lists skill-trigger and learner-extraction as ignored, and says nothing about another unknown name', () => {
-    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger,learner-extraction:active,no-such-point,model-routing' }), NOW);
-    expect(status.ignoredPoints).toEqual(['skill-trigger', 'learner-extraction']);
-    expect(renderJevStatus(status)).toMatch(/^ignored, unknown points: skill-trigger, learner-extraction$/m);
+  it('lists every removed point as ignored, and says nothing about another unknown name', () => {
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger,learner-extraction:active,task-size:shadow,slop-warning,no-such-point,model-routing' }), NOW);
+    expect(status.ignoredPoints).toEqual(['skill-trigger', 'learner-extraction', 'task-size', 'slop-warning']);
+    expect(renderJevStatus(status)).toMatch(/^ignored, unknown points: skill-trigger, learner-extraction, task-size, slop-warning$/m);
     expect(renderJevStatus(status)).not.toContain('no-such-point');
 
     const unknownOnly = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'no-such-point,model-routing' }), NOW);
