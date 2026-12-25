@@ -2890,11 +2890,13 @@ Enable a supported preset for agent and context visibility in your status line:
 
 ## ACP client (`omc acp`)
 
-Off unless `OMC_ACP=1`. `omc acp run <alias> --cwd <dir> --task <text> [--model <id>] [--timeout <seconds>]` starts the ACP adapter configured under `acp.agents` in `.omc/config.json` (defaults: `claude`, `codex`, `gemini`, `opencode`), runs one prompt, prints the reply, and stops the adapter's process group when the turn ends. Each run writes its `session/update` events to `.omc/state/acp/<id>.jsonl`.
+Off unless `OMC_ACP=1`. `omc acp run <alias> --cwd <dir> --task <text> [--model <id>] [--timeout <seconds>]` starts the ACP adapter configured under `acp.agents` (defaults: `claude`, `codex`, `gemini`, `opencode`; see Config below), runs one prompt, prints the reply, and stops the adapter's process group when the turn ends. Each run writes its `session/update` events to `.omc/state/acp/<id>.jsonl`.
+
+Config: the user config (`config.json` in the global OMC config directory, `OMC_HOME` or the default one) sets `acp.agents` and `acp.permissions` for every alias. The project `.omc/config.json` may add aliases that neither the defaults nor the user config name, and may set `acp.permissions` only to a policy at or below the user's. Such an alias runs only with `OMC_TRUST_PROJECT_TOOLS=1` in the environment; without it, `run`, `spawn`, `doctor <alias>` and `acp_run` refuse it and name that variable, and `omc acp doctor` without an alias does not probe any project alias. A project entry that changes the command, args or `envAllow` of a known alias, or a project policy looser than the user's, fails with `ACP_CONFIG_INVALID`. Under `disableExternalLLM` (`OMC_SECURITY=strict`, the security config, or the project file of the `--cwd` directory), `omc acp run|spawn` and `acp_run` refuse every alias except `claude`, and `omc acp doctor` lists such an alias as blocked without running it.
 
 An incoming protocol message larger than `OMC_ACP_MAX_MESSAGE_BYTES` (default 67108864, 64 MiB) fails the run with `ACP_MESSAGE_TOO_LARGE`; `0` removes the limit.
 
-Permission requests (`session/request_permission`) follow `acp.permissions` in `.omc/config.json`:
+Permission requests (`session/request_permission`) follow `acp.permissions` (user config, see Config):
 
 - `approve-reads` (default): allows tool calls of kind `read`, `search` or `think`; refuses the others.
 - `deny`: refuses every request. `approve-all`: allows every request.
@@ -2911,7 +2913,7 @@ Sessions: `omc acp spawn [alias] --cwd <dir> --task <text> [--mode run|session] 
 - `omc acp doctor [alias]` prints each adapter command with its `--version` and the session the target resolves to.
 - `omc acp doctor --reap` stops the adapters of orphaned records: status running, owner process gone, not updated for 15 minutes. The records are closed. Nothing else is probed.
 
-MCP tool `acp_run {agent, task, cwd?, mode?, resume?}` is in the `acp` group: it is registered only with `OMC_ACP=1` and `OMC_ENABLE_TOOLS=acp`. Its reply is plain text, clipped to 8000 bytes; the full stream stays in `.omc/state/acp/<id>.jsonl`. The PreToolUse hook refuses `acp_run` in plan mode and for an agent type whose definition disallows both `Write` and `Edit`, because an ACP run works with the agent's own permissions.
+MCP tool `acp_run {agent, task, cwd?, mode?, resume?}` is in the `acp` group: it is registered only with `OMC_ACP=1` and `OMC_ENABLE_TOOLS=acp`. Its reply is plain text, clipped to 8000 bytes; the full stream stays in `.omc/state/acp/<id>.jsonl`. Under `disableExternalLLM`, `acp_run` refuses every agent except `claude`. The PreToolUse hook refuses `acp_run` in plan mode and for an agent type whose definition disallows both `Write` and `Edit`, because an ACP run works with the agent's own permissions.
 
 ## Session advisor (`omc advisor`)
 
