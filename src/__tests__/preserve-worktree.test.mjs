@@ -53,6 +53,91 @@ function stampFor(ageDays) {
   return new Date(Date.now() - ageDays * 24 * 60 * 60 * 1000).toISOString().replace(/[:.]/g, '-');
 }
 
+describe('git clean arguments in the snapshot', () => {
+  function nestedRepo() {
+    const repo = makeRepo();
+    writeFileSync(join(repo, 'a.txt'), 'a\n');
+    writeFileSync(join(repo, 'a.log'), 'log\n');
+    mkdirSync(join(repo, 'dir'), { recursive: true });
+    writeFileSync(join(repo, 'dir', 'b.txt'), 'b\n');
+    mkdirSync(join(repo, 'sub', 'deep'), { recursive: true });
+    git(join(repo, 'sub'), ['init', '-q']);
+    writeFileSync(join(repo, 'sub', 'x.txt'), 'x\n');
+    writeFileSync(join(repo, 'sub', 'deep', 'y.txt'), 'y\n');
+    return repo;
+  }
+
+  function copiedFiles(path) {
+    const out = [];
+    const walk = (dir, rel) => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const name = rel ? `${rel}/${entry.name}` : entry.name;
+        if (entry.isDirectory()) walk(join(dir, entry.name), name);
+        else out.push(name);
+      }
+    };
+    if (existsSync(join(path, 'untracked'))) walk(join(path, 'untracked'), '');
+    return out.sort();
+  }
+
+  it('copies a nested repository with its .git when the clean has two force options', () => {
+    for (const cleanArgs of [['-ffd'], ['-fd', '--force']]) {
+      const repo = nestedRepo();
+      const result = preserveDirtyWorktree(repo, { cleanArgs, commonDirOf: repo });
+      expect(result.snapshotComplete).toBe(true);
+      expect(copiedFiles(result.path)).toEqual(
+        expect.arrayContaining(['a.txt', 'dir/b.txt', 'sub/x.txt', 'sub/deep/y.txt', 'sub/.git/HEAD']),
+      );
+      expect(existsSync(join(repo, 'sub', 'x.txt'))).toBe(true);
+    }
+  });
+
+  it('leaves a nested repository out of the snapshot with one force option', () => {
+    const repo = nestedRepo();
+    const result = preserveDirtyWorktree(repo, { cleanArgs: ['-fd'], commonDirOf: repo });
+    expect(copiedFiles(result.path)).toEqual(expect.arrayContaining(['a.txt', 'dir/b.txt']));
+    expect(copiedFiles(result.path)).not.toContain('sub/x.txt');
+  });
+
+  it('resets the force count with --no-force', () => {
+    const repo = nestedRepo();
+    const result = preserveDirtyWorktree(repo, { cleanArgs: ['-ffd', '--no-force'], commonDirOf: repo });
+    expect(copiedFiles(result.path)).not.toContain('sub/x.txt');
+  });
+
+  it.each([
+    [['--for', '-d'], ['a.txt', 'dir/b.txt'], ['sub/x.txt']],
+    [['--f', '-d'], ['a.txt', 'dir/b.txt'], ['sub/x.txt']],
+    [['-fd', '--exc=a.log'], ['a.txt', 'dir/b.txt'], ['a.log']],
+    [['-fd', '--exc', 'a.log'], ['a.txt', 'dir/b.txt'], ['a.log']],
+    [['-fd', '--quiet'], ['a.txt', 'a.log', 'dir/b.txt'], []],
+    [['-d', '--no-quiet', '-f'], ['a.txt', 'dir/b.txt'], ['sub/x.txt']],
+    [['-fd', '--end-of-options', 'sub'], [], ['a.txt']],
+  ])('lists the same files as git clean -n for long options and abbreviations', (cleanArgs, present, absent) => {
+    const repo = nestedRepo();
+    const result = preserveDirtyWorktree(repo, { cleanArgs, commonDirOf: repo });
+    expect(result.snapshotComplete).toBe(true);
+    const copied = copiedFiles(result.path);
+    for (const file of present) expect(copied).toContain(file);
+    for (const file of absent) expect(copied).not.toContain(file);
+    expect(existsSync(join(repo, 'a.txt'))).toBe(true);
+  });
+
+  it.each([
+    [['-fd', '-e']],
+    [['-fd', '--exclude']],
+    [['-fd', '--exc']],
+    [['-d', '--no']],
+    [['-fd', '--e']],
+    [['-d', '--bogus']],
+  ])('marks the snapshot incomplete for a clean option git rejects or cannot resolve', (cleanArgs) => {
+    const repo = nestedRepo();
+    const result = preserveDirtyWorktree(repo, { cleanArgs, commonDirOf: repo });
+    expect(result.snapshotComplete).toBe(false);
+    expect(existsSync(join(repo, 'a.txt'))).toBe(true);
+  });
+});
+
 describe('preserveDirtyWorktree', () => {
   it('records tracked and untracked changes without touching the work tree or the stash list', () => {
     const repo = makeRepo();
