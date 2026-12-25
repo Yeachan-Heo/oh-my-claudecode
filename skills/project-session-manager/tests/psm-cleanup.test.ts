@@ -153,4 +153,26 @@ describe('psm cleanup of merged review sessions', () => {
     expect(existsSync(join(dirty, 'user-notes.txt')), output).toBe(true);
     expect(Object.keys(sessions), output).toEqual(['omc:pr-2']);
   }, 150_000);
+
+  it('kill of a session whose worktree directory is gone kills its tmux session and removes its record', () => {
+    rmSync(fixture.worktrees[0], { recursive: true, force: true });
+    // A tmux that reports every session and logs the calls made to it.
+    const bin = join(fixture.root, 'tmux-bin');
+    const log = join(fixture.root, 'tmux.log');
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(join(bin, 'tmux'), `#!/bin/sh\necho "$@" >> '${log}'\n`);
+    chmodSync(join(bin, 'tmux'), 0o755);
+    const result = spawnSync('bash', [PSM, 'kill', 'omc:pr-1'], {
+      cwd: fixture.root,
+      env: { ...fixture.env, PATH: `${bin}:${fixture.env.PATH}` },
+      encoding: 'utf-8',
+      timeout: 120_000,
+    });
+    const output = `${result.stdout}\n${result.stderr}`;
+    const sessions = JSON.parse(readFileSync(join(fixture.home, '.psm', 'sessions.json'), 'utf-8')).sessions as Record<string, unknown>;
+
+    expect(result.status, output).toBe(0);
+    expect(readFileSync(log, 'utf-8'), output).toContain('kill-session');
+    expect(Object.keys(sessions), output).toEqual(['omc:pr-2']);
+  }, 150_000);
 });

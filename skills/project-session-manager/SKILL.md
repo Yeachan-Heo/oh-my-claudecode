@@ -612,17 +612,19 @@ Parse `{{ARGUMENTS}}` to determine:
 
 **Steps**:
 
-1. **Remove worktree** (first, so that a dirty or missing worktree stops the kill before tmux is touched; never with `--force`: a worktree with uncommitted or untracked changes stops this step, and the user decides what happens to that work):
+1. **Remove worktree** (first, so that a dirty worktree stops the kill before tmux is touched; a directory already gone is skipped; never with `--force`: a worktree with uncommitted or untracked changes stops this step, and the user decides what happens to that work):
    ```bash
    worktree_path=$(jq -r ".sessions[\"$session_id\"].worktree" ~/.psm/sessions.json)
    source_repo=$(jq -r ".sessions[\"$session_id\"].source_repo" ~/.psm/sessions.json)
 
    cd "$source_repo"
-   if [[ -n $(git -C "$worktree_path" status --porcelain 2>/dev/null) ]]; then
-     echo "Uncommitted changes in $worktree_path: stop and ask the user"
-     exit 1
+   if [[ -d "$worktree_path" ]]; then
+     if [[ -n $(git -C "$worktree_path" status --porcelain --untracked-files=normal 2>/dev/null) ]]; then
+       echo "Uncommitted changes in $worktree_path: stop and ask the user"
+       exit 1
+     fi
+     git worktree remove "$worktree_path" || exit 1
    fi
-   git worktree remove "$worktree_path"
    ```
 
 2. **Kill tmux session** (only after the removal succeeded):

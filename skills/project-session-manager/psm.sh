@@ -741,9 +741,14 @@ cmd_kill() {
     local worktree_path=$(echo "$session_json" | jq -r '.worktree')
     local source_repo=$(echo "$session_json" | jq -r '.source_repo')
 
-    # Remove worktree first: a dirty or missing one is refused before tmux is touched, and the session stays registered.
-    psm_remove_worktree "$source_repo" "$worktree_path" || return 1
-    log_info "Removed worktree: $worktree_path"
+    # Remove the worktree first: a dirty one, or one git cannot read, is refused before tmux is touched, and the session
+    # stays registered. A worktree directory that is already gone is no reason to keep the tmux session or the record.
+    if [[ -d "$worktree_path" ]]; then
+        psm_remove_worktree "$source_repo" "$worktree_path" || return 1
+        log_info "Removed worktree: $worktree_path"
+    else
+        log_info "Worktree already gone: $worktree_path"
+    fi
 
     # Kill tmux
     psm_kill_tmux_session "$tmux_name"
