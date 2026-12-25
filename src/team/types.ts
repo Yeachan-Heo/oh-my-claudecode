@@ -456,6 +456,17 @@ export interface WorkerInfo {
   launch_descriptor?: WorkerLaunchDescriptor;
   /** CLI home of the account this worker's role names. Kept on the worker so a recovered worker gets the same home. */
   cli_home?: CliHome;
+  /**
+   * Explicit task role (task.role) that every owned task of the worker names, set at start and scale-up. Recovery reads it to
+   * rebuild OMC_TEAM_ROLE and the read profile. Absent on older records, which get no role.
+   */
+  permission_role?: CanonicalTeamRole;
+  /**
+   * Whether the launch guarded this worker's read role (OMC_TEAM_READ_GUARD). Start and scale-up decide it from the same environment as
+   * the launch flags and store it here; a resume reads it back instead of the environment. Absent on older records: a resume then
+   * guards a read-role worker (isReadOnlyTeamWorker) and leaves any other worker unguarded.
+   */
+  read_guard?: boolean;
 }
 
 export interface TeamScaleDownAttempt {

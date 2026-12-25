@@ -1,6 +1,8 @@
 import { spawnSync } from 'child_process';
 import { realpathSync } from 'fs';
-import { isAbsolute, normalize, resolve, sep, win32 as win32Path } from 'path';
+import { existsSync } from 'fs';
+import { homedir } from 'os';
+import { isAbsolute, join, normalize, resolve, sep, win32 as win32Path } from 'path';
 import { validateTeamName } from './team-name.js';
 import { normalizeToCcAlias } from '../features/delegation-enforcer.js';
 import { isBedrock, isVertexAI, isProviderSpecificModelId } from '../config/models.js';
@@ -10,6 +12,7 @@ import { isDefaultClaudeConfigDirPath } from '../installer/mcp-registry.js';
 import type { WorkerLaunchDescriptor } from './types.js';
 import type { ExternalModelsDefaults } from '../shared/types.js';
 import { isBuiltinAgentType, type BuiltinAgentType, type CustomProviderName } from './providers.js';
+import { extractOpenhandsAnswer } from '../../scripts/lib/provider-args.mjs';
 import { customProviderFingerprint, getCustomProviderContract } from './custom-providers.js';
 import { parseCodexJsonlOutput } from './cli-output-parsers.js';
 import {
@@ -24,14 +27,56 @@ import {
 } from './container-launch.js';
 import { teamStateRoot } from './state-paths.js';
 import { findWorkspaceRoot, WORKSPACE_MARKER } from '../lib/worktree-paths.js';
+import type { CliHome } from '../shared/types.js';
+import { isReadRoleGuarded, resolveWorkerPermission, type WorkerPermission } from './worker-permissions.js';
 
 export type CliAgentType = BuiltinAgentType | CustomProviderName;
+
+/** Flags that widen a worker's permissions. A profile launch drops them from the caller's extra flags. */
+const PERMISSION_WIDENING_FLAGS: ReadonlySet<string> = new Set([
+  '--dangerously-skip-permissions',
+  '--dangerously-bypass-approvals-and-sandbox',
+  '--allow-dangerously-skip-permissions',
+  '--yolo',
+  '--full-auto',
+]);
+
+/** Options that set the permission mode, sandbox or approval policy. A profile owns them, so its launch drops them with their value. */
+const PERMISSION_VALUE_FLAGS: ReadonlySet<string> = new Set(['--permission-mode', '-s', '--sandbox', '-a', '--ask-for-approval']);
+
+const PERMISSION_VALUE_FLAG_INLINE = /^--(?:permission-mode|sandbox|ask-for-approval)=/;
+
+/** Claude options that take a list of values, so the next positional argument would be read as one more value. */
+const CLAUDE_VARIADIC_OPTIONS: ReadonlySet<string> = new Set([
+  '--allowedTools',
+  '--allowed-tools',
+  '--add-dir',
+  '--disallowedTools',
+  '--disallowed-tools',
+  '--mcp-config',
+  '--betas',
+  '--file',
+]);
+
+function withoutWideningFlags(extraFlags: string[]): string[] {
+  const kept: string[] = [];
+  for (let i = 0; i < extraFlags.length; i++) {
+    const flag = extraFlags[i]!;
+    if (PERMISSION_WIDENING_FLAGS.has(flag) || PERMISSION_VALUE_FLAG_INLINE.test(flag)) continue;
+    if (PERMISSION_VALUE_FLAGS.has(flag)) {
+      i++;
+      continue;
+    }
+    kept.push(flag);
+  }
+  return kept;
+}
 
 export interface CliAgentContract {
   agentType: CliAgentType;
   binary: string;
   installInstructions: string;
-  buildLaunchArgs(model?: string, reasoningEffort?: string, extraFlags?: string[]): string[];
+  buildLaunchArgs(model?: string, reasoningEffort?: string, extraFlags?: string[], permission?: WorkerPermission): string[];
   parseOutput(rawOutput: string): string;
   /** Whether this agent supports a prompt/headless mode that bypasses TUI input */
   supportsPromptMode?: boolean;
@@ -51,6 +96,12 @@ export interface WorkerLaunchConfig {
    */
   leaderCwd?: string;
   extraFlags?: string[];
+  /** Role of the worker (an agent name) for its permission profile. */
+  role?: string;
+  /** Team state root; a guarded worker may write its state there. */
+  stateRoot?: string;
+  /** CLI account of the worker; its CLI home holds the Codex policy a probe reads and the MCP servers a read role switches off. */
+  cliHome?: CliHome;
   /**
    * Optional pre-validated absolute CLI binary path.
    * Used by runtime preflight validation to ensure spawns are pinned.
@@ -262,8 +313,9 @@ const CONTRACTS: Record<BuiltinAgentType, CliAgentContract> = {
     agentType: 'claude',
     binary: 'claude',
     installInstructions: 'Install Claude CLI: https://claude.ai/download',
-    buildLaunchArgs(model?: string, reasoningEffort?: string, extraFlags: string[] = []): string[] {
-      const args = ['--dangerously-skip-permissions'];
+    buildLaunchArgs(model?: string, reasoningEffort?: string, extraFlags: string[] = [], permission?: WorkerPermission): string[] {
+      const profile = permission && permission.mode !== 'bypass' ? permission : undefined;
+      const args = profile ? [...profile.flags] : ['--dangerously-skip-permissions'];
       if (shouldUseClaudeBareMode() && !extraFlags.includes('--bare')) {
         args.push('--bare');
       }
@@ -278,7 +330,7 @@ const CONTRACTS: Record<BuiltinAgentType, CliAgentContract> = {
       if (reasoningEffort) {
         args.push('--effort', reasoningEffort);
       }
-      return [...args, ...extraFlags];
+      return [...args, ...(profile ? withoutWideningFlags(extraFlags) : extraFlags)];
     },
     parseOutput(rawOutput: string): string {
       return rawOutput.trim();
@@ -292,13 +344,14 @@ const CONTRACTS: Record<BuiltinAgentType, CliAgentContract> = {
     // or positional prompt mode here; runtime dispatch writes inbox.md and nudges
     // the live Codex TUI with `codex` as the worker process.
     supportsPromptMode: false,
-    buildLaunchArgs(model?: string, reasoningEffort?: string, extraFlags: string[] = []): string[] {
-      const args = ['--dangerously-bypass-approvals-and-sandbox'];
+    buildLaunchArgs(model?: string, reasoningEffort?: string, extraFlags: string[] = [], permission?: WorkerPermission): string[] {
+      const profile = permission && permission.mode !== 'bypass' ? permission : undefined;
+      const args = profile ? [...profile.flags] : ['--dangerously-bypass-approvals-and-sandbox'];
       if (model) args.push('--model', model);
       if (reasoningEffort) {
         args.push('-c', `model_reasoning_effort="${reasoningEffort}"`);
       }
-      return [...args, ...extraFlags];
+      return [...args, ...(profile ? withoutWideningFlags(extraFlags) : extraFlags)];
     },
     // Codex outputs JSONL — extract the last assistant message
     parseOutput: parseCodexJsonlOutput,
@@ -383,6 +436,48 @@ const CONTRACTS: Record<BuiltinAgentType, CliAgentContract> = {
     },
     parseOutput(rawOutput: string): string {
       return rawOutput.trim();
+    },
+  },
+  // Hermes docs (MIT) describe opencode as a TUI with its own model config; the TUI stays up, so it is a persistent pane.
+  opencode: {
+    agentType: 'opencode',
+    binary: 'opencode',
+    installInstructions: 'Install the opencode CLI, configure its model, and set its permission rules in its own config (the launch passes no permission flag); then verify with `opencode --version`.',
+    supportsPromptMode: false,
+    buildLaunchArgs(model?: string, _reasoningEffort?: string, extraFlags: string[] = []): string[] {
+      return [...(model ? ['--model', model] : []), ...extraFlags];
+    },
+    parseOutput(rawOutput: string): string {
+      return rawOutput.trim();
+    },
+  },
+  // blackbox is interactive; --yolo approves its actions, as it does for the other providers.
+  blackbox: {
+    agentType: 'blackbox',
+    binary: 'blackbox',
+    installInstructions: 'Install the Blackbox CLI with `npm install -g @blackbox_ai/blackbox-cli`, run `blackbox configure`, then verify with `blackbox --version`.',
+    supportsPromptMode: false,
+    buildLaunchArgs(model?: string, _reasoningEffort?: string, extraFlags: string[] = []): string[] {
+      refuseModelOption('blackbox', model);
+      return ['--yolo', ...extraFlags];
+    },
+    parseOutput(rawOutput: string): string {
+      return rawOutput.trim();
+    },
+  },
+  // openhands runs one task per `-t` call; its JSON stream ends with a FinishAction whose message is the answer.
+  openhands: {
+    agentType: 'openhands',
+    binary: 'openhands',
+    installInstructions: 'Install OpenHands with `uv tool install openhands --python 3.12`, configure it with `openhands` (it writes agent_settings.json under ~/.openhands, or under OPENHANDS_PERSISTENCE_DIR when set), then verify with `openhands --version`.',
+    supportsPromptMode: true,
+    promptModeFlag: '-t',
+    buildLaunchArgs(model?: string, _reasoningEffort?: string, extraFlags: string[] = []): string[] {
+      refuseModelOption('openhands', model);
+      return ['--headless', '--json', '--exit-without-confirmation', ...extraFlags];
+    },
+    parseOutput(rawOutput: string): string {
+      return extractOpenhandsAnswer(rawOutput) ?? rawOutput.trim();
     },
   },
 };
@@ -486,15 +581,64 @@ export function validateCliAvailable(agentType: CliAgentType): void {
       `CLI agent '${agentType}' not found. ${contract.installInstructions}`
     );
   }
+  if (agentType === 'openhands') assertOpenhandsSettings();
+}
+
+/**
+ * OPENHANDS_PERSISTENCE_DIR resolved against the leader's cwd. The preflight and the worker both take this path: the worker may
+ * start elsewhere, and its launch environment carries no other copy of a relative value.
+ */
+function openhandsPersistenceDir(env: NodeJS.ProcessEnv): string | undefined {
+  const value = env.OPENHANDS_PERSISTENCE_DIR?.trim();
+  return value ? resolve(value) : undefined;
+}
+
+/** The settings file OpenHands CLI reads its model and key from: the persistence directory when set, else ~/.openhands. */
+function openhandsSettingsPath(): string {
+  return join(openhandsPersistenceDir(process.env) ?? join(homedir(), '.openhands'), 'agent_settings.json');
+}
+
+/**
+ * Workers receive no LLM_* variables (the launch allow-list does not carry them), so openhands must find its
+ * model in its own settings file. Without the file it waits for input.
+ */
+function assertOpenhandsSettings(): void {
+  const settings = openhandsSettingsPath();
+  if (!existsSync(settings)) {
+    throw new Error(
+      `CLI agent 'openhands' needs ${settings} (its model and key); workers do not receive LLM_MODEL. ` +
+      `Create the file with openhands, then start the team again.`,
+    );
+  }
+}
+
+/** blackbox and openhands take no model option from OMC; a configured model is refused, never dropped. */
+function refuseModelOption(agentType: 'blackbox' | 'openhands', model: string | undefined): void {
+  if (!model) return;
+  throw new Error(
+    `CLI agent '${agentType}' takes no model option from OMC; its CLI picks the model from its own configuration. Remove the model.`,
+  );
 }
 
 export function resolveValidatedBinaryPath(agentType: CliAgentType): string {
   const contract = getContract(agentType);
+  // Scale-up and the fresh-launch preflight reach openhands here, not through validateCliAvailable.
+  // The settings check runs first: it needs no PATH probe, and a binary in a temp dir is refused by the trust check below.
+  if (agentType === 'openhands') assertOpenhandsSettings();
   return resolveCliBinaryPath(contract.binary);
 }
 
 export function buildLaunchArgs(agentType: CliAgentType, config: WorkerLaunchConfig): string[] {
-  return getContract(agentType).buildLaunchArgs(config.model, config.reasoningEffort, config.extraFlags);
+  const permission = resolveWorkerPermission({
+    agentType,
+    role: config.role,
+    workerName: config.workerName,
+    cwd: config.cwd,
+    stateRoot: config.stateRoot,
+    outputFile: config.output_file,
+    cliHome: config.cliHome,
+  });
+  return getContract(agentType).buildLaunchArgs(config.model, config.reasoningEffort, config.extraFlags, permission);
 }
 
 export function buildWorkerArgv(agentType: CliAgentType, config: WorkerLaunchConfig): string[] {
@@ -639,6 +783,17 @@ function outsideWorkspaceMarkers(workspace: string, dirs: readonly string[]): st
 }
 
 /**
+ * The launch args followed by the appended ones. Claude's variadic options take lists, so a positional prompt after
+ * them would be read as one more rule, directory or path. `--` ends the lists. This guard is defensive: no current
+ * caller appends a prompt for claude, and launches without a variadic option keep their argv.
+ */
+function appendToLaunchArgs(agentType: CliAgentType, args: readonly string[], appendedArgs: readonly string[]): string[] {
+  const listEnd = agentType === 'claude' && appendedArgs.length > 0
+    && args.some(arg => CLAUDE_VARIADIC_OPTIONS.has(arg)) ? ['--'] : [];
+  return [...args, ...listEnd, ...appendedArgs];
+}
+
+/**
  * Launch descriptor for a worker in a container. The descriptor binary is the runtime, and the
  * provider runs inside the image under its contract name, so this descriptor pins no host provider path.
  * The team start and scale-up validate the host provider binary and attest the runtime this descriptor pins (see
@@ -687,7 +842,7 @@ function buildContainerWorkerLaunchDescriptor(
     uid,
     gid,
     tty: !isPromptModeAgent(agentType),
-    providerArgv: [contract.binary, ...buildLaunchArgs(agentType, config), ...appendedArgs],
+    providerArgv: [contract.binary, ...appendToLaunchArgs(agentType, buildLaunchArgs(agentType, config), appendedArgs)],
   });
   return validateWorkerLaunchDescriptor({
     schema_version: 1,
@@ -741,7 +896,7 @@ export function buildValidatedWorkerLaunchDescriptor(
     provider: agentType,
     model: config.model ?? null,
     binary,
-    args: [...args, ...appendedArgs],
+    args: appendToLaunchArgs(agentType, args, appendedArgs),
     ...(isBuiltinAgentType(agentType) ? {} : { provider_config_sha256: customProviderFingerprint(agentType) }),
   });
 }
@@ -793,6 +948,7 @@ const ACCOUNT_SESSION_ENV_ALLOWLIST = [
   'ANTHROPIC_CUSTOM_HEADERS',
   'OMC_ACCOUNT_POOL',
   'OMC_ALLOW_LOOPBACK_PROXY_PORT',
+  'OMC_PROXY_TRANSPARENT',
   'OMC_ACCOUNTS_STATE_DIR',
   'OMC_ACCOUNTS_PROFILE',
   'OMC_ACCOUNTS_GUARD',
@@ -804,12 +960,19 @@ export function withPrFlowEnv(env: NodeJS.ProcessEnv, prFlowBaseBranch: string |
   return { ...env, OMC_TEAM_PR_FLOW: prFlowBaseBranch === undefined ? undefined : '1' };
 }
 
+// Whether the launch guards a read-role worker (OMC_TEAM_READ_GUARD). Start and scale-up decide it once and store it on the worker record
+// (read_guard), next to the flags built from the same environment. A resume passes the stored value, not the environment.
+export function readGuardDecision(agentType: CliAgentType, role: string | undefined, env: NodeJS.ProcessEnv): boolean {
+  return !!role && isReadRoleGuarded(agentType, role, env);
+}
+
 export function getWorkerEnv(
   teamName: string,
   workerName: string,
   agentType: CliAgentType,
   env: NodeJS.ProcessEnv = process.env,
   role?: string,
+  readGuard: boolean = readGuardDecision(agentType, role, env),
 ): Record<string, string> {
   validateTeamName(teamName);
   const workerEnv: Record<string, string> = {
@@ -819,6 +982,10 @@ export function getWorkerEnv(
   };
   if (role) {
     workerEnv.OMC_TEAM_ROLE = role;
+  }
+  // The PreToolUse hook judges a read-role worker only when the launch guarded it (OMC_TEAM_READ_GUARD). The caller passes the decision.
+  if (role && readGuard) {
+    workerEnv.OMC_TEAM_READ_GUARD = '1';
   }
   // The PR flow is a team-wide policy: the worker's git guard reads it (scripts/lib/pr-flow-guard.mjs).
   if (env.OMC_TEAM_PR_FLOW === '1') {
@@ -855,6 +1022,11 @@ export function getWorkerEnv(
     if (workerEnv.CLAUDE_CONFIG_DIR === undefined && typeof leadConfigDir === 'string' && leadConfigDir.length > 0 && !isDefaultClaudeConfigDirPath(leadConfigDir)) {
       workerEnv.CLAUDE_CONFIG_DIR = leadConfigDir;
     }
+  }
+
+  if (agentType === 'openhands') {
+    const persistenceDir = openhandsPersistenceDir(env);
+    if (persistenceDir) workerEnv.OPENHANDS_PERSISTENCE_DIR = persistenceDir;
   }
 
   return workerEnv;
@@ -940,12 +1112,15 @@ export function resolveDefaultWorkerModel(
   if (agentType === 'claude') return resolveClaudeWorkerModel(env);
   // A custom provider has no configured default model; its model comes from the role routing.
   if (!isBuiltinAgentType(agentType)) return undefined;
-  const providerConfigKeys: Record<Exclude<BuiltinAgentType, 'claude'>, keyof ExternalModelsDefaults> = {
+  // blackbox and openhands take no model option from OMC, so they have no default model key.
+  if (agentType === 'blackbox' || agentType === 'openhands') return undefined;
+  const providerConfigKeys: Record<Exclude<BuiltinAgentType, 'claude' | 'blackbox' | 'openhands'>, keyof ExternalModelsDefaults> = {
     codex: 'codexModel',
     gemini: 'geminiModel',
     antigravity: 'antigravityModel',
     grok: 'grokModel',
     cursor: 'cursorModel',
+    opencode: 'opencodeModel',
   };
   const configuredValue = defaults?.[providerConfigKeys[agentType]];
   const configured = typeof configuredValue === 'string' ? configuredValue.trim() : undefined;
@@ -967,7 +1142,7 @@ export function resolveDefaultWorkerModel(
 export function normalizeExternalModelsDefaults(defaults?: ExternalModelsDefaults): ExternalModelsDefaults | undefined {
   if (!defaults || typeof defaults !== 'object') return undefined;
   const normalized: ExternalModelsDefaults = {};
-  for (const key of ['codexModel', 'geminiModel', 'grokModel', 'antigravityModel', 'cursorModel'] as const) {
+  for (const key of ['codexModel', 'geminiModel', 'grokModel', 'antigravityModel', 'cursorModel', 'opencodeModel'] as const) {
     const value = defaults[key];
     if (typeof value === 'string' && value.trim()) normalized[key] = value.trim();
   }
@@ -986,6 +1161,7 @@ export function resolveExternalModelsDefaults(
   for (const [provider, key] of [
     ['CODEX', 'codexModel'], ['GEMINI', 'geminiModel'], ['GROK', 'grokModel'],
     ['CURSOR', 'cursorModel'], ['ANTIGRAVITY', 'antigravityModel'],
+    ['OPENCODE', 'opencodeModel'],
   ] as const) {
     if (normalized[key]) continue;
     const value = [env[`OMC_EXTERNAL_MODELS_DEFAULT_${provider}_MODEL`], env[`OMC_${provider}_DEFAULT_MODEL`]]

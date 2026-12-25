@@ -26,6 +26,7 @@
  */
 
 import { createHmac, timingSafeEqual } from 'crypto';
+import { channelMediaEnabled, type SlackFile } from './inbound-media.js';
 
 // ============================================================================
 // Constants
@@ -394,6 +395,8 @@ export interface SlackMessageEvent {
   text: string;
   ts: string;
   thread_ts?: string;
+  /** Files of the message; read only when OMC_CHANNEL_MEDIA=1. */
+  files?: SlackFile[];
 }
 
 /** Socket Mode configuration */
@@ -412,6 +415,18 @@ import { redactTokens } from './redact.js';
 
 /** Timeout for Slack API calls */
 const API_TIMEOUT_MS = 10_000;
+
+/** Slack errors that refuse the app token for good. Any other error is transient and is retried. */
+const REFUSAL_ERRORS = new Set([
+  'invalid_auth',
+  'not_authed',
+  'token_revoked',
+  'account_inactive',
+  'missing_scope',
+  'not_allowed_token_type',
+  'token_expired',
+  'no_permission',
+]);
 
 /** Confirmation reaction timeout */
 const REACTION_TIMEOUT_MS = 5_000;
@@ -532,9 +547,11 @@ export class SlackSocketClient {
         signal: AbortSignal.timeout(API_TIMEOUT_MS),
       });
 
+      // HTTP 401 and 403 refuse the token whatever the body says, so the status is read before a body that is not JSON can fail.
+      if (resp.status === 401 || resp.status === 403) refused = true;
       const data = await resp.json() as { ok: boolean; url?: string; error?: string };
       if (!data.ok || !data.url) {
-        refused = !data.ok;
+        if (!data.ok && REFUSAL_ERRORS.has(data.error ?? '')) refused = true;
         throw new Error(`apps.connections.open failed: ${data.error || 'no url returned'}`);
       }
 
@@ -667,12 +684,14 @@ export class SlackSocketClient {
       if (envelope.type === 'events_api' && envelope.payload?.event) {
         const event = envelope.payload.event;
 
-        // Filter: only 'message' type in our channel, no subtypes (edits, joins, etc.)
+        // Filter: only 'message' type in our channel, no subtypes (edits, joins, etc.). With OMC_CHANNEL_MEDIA=1 a
+        // file upload (subtype file_share) and a message with files and no text are taken too.
+        const withFiles = channelMediaEnabled() && (event.files?.length ?? 0) > 0;
         if (
           event.type === 'message' &&
           event.channel === this.config.channelId &&
-          !event.subtype &&
-          event.text
+          (!event.subtype || (withFiles && event.subtype === 'file_share')) &&
+          (event.text || withFiles)
         ) {
           // Fire-and-forget: don't block the WebSocket handler
           Promise.resolve(this.onMessage(event)).catch(err => {

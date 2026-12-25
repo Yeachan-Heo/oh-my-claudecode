@@ -6,7 +6,9 @@
  * blocking hooks.
  */
 
+import { randomUUID } from "node:crypto";
 import { request as httpsRequest, type RequestOptions } from "https";
+import { chatSessionsEnabled, taskSourceLabel, type ChatTaskChannel } from "./chat-tasks.js";
 import { connect as netConnect } from "net";
 import { connect as tlsConnect } from "tls";
 import { createReadStream, statSync } from "fs";
@@ -42,8 +44,23 @@ import {
   invalidateTenantToken,
   sendText as sendFeishuText,
 } from "./feishu.js";
-import { handoffAllows } from "./platforms/handoff.js";
+import { cachedPresenceSensor, defaultPresenceSensor, handoffAllows } from "./platforms/handoff.js";
+import { channelMediaEnabled } from "./inbound-media.js";
+import { chunkBlock } from "./progress-draft.js";
 import { isAdapterActivated, platformAdapters } from "./platforms/registry.js";
+import { sendApprovalCard } from "./lark-cards.js";
+import { larkProviderEnabled } from "./lark-profiles.js";
+import { getGlobalOmcStateRoot } from "../utils/paths.js";
+import {
+  drainAfterSuccess,
+  isAcceptedWebhookUrl,
+  outboxEnabled,
+  postDelivery,
+  queueDelivery,
+  resolveSecret,
+} from "./outbox.js";
+import { redactReplyTokens } from "./redact.js";
+import { loadSecretLiterals, maskStoredSecretsIn } from "../../scripts/lib/secret-literals.mjs";
 
 /** Per-request timeout for individual platform sends */
 const SEND_TIMEOUT_MS = 10_000;
@@ -53,8 +70,17 @@ const DOCUMENT_RESPONSE_TIMEOUT_MS = 60_000;
 /** Overall dispatch timeout for all platforms combined. Must be >= SEND_TIMEOUT_MS */
 const DISPATCH_TIMEOUT_MS = 15_000;
 
+/** Time for all parts of one split message together, kept below DISPATCH_TIMEOUT_MS so the other platforms' results survive. */
+const CHUNK_SERIES_BUDGET_MS = DISPATCH_TIMEOUT_MS - 2_000;
+
 /** Discord maximum content length */
 const DISCORD_MAX_CONTENT_LENGTH = 2000;
+
+/** Telegram's limit for one text message. */
+const TELEGRAM_MAX_TEXT_LENGTH = 4096;
+
+/** Slack's default limit for one text message, used when the config names none. */
+const SLACK_DEFAULT_TEXT_CHUNK_LIMIT = 8000;
 
 const TELEGRAM_API_HOST = "api.telegram.org";
 const TELEGRAM_API_PORT = 443;
@@ -251,7 +277,7 @@ function telegramRequestOptions(
   bodyLength: number,
   botToken: string,
   timeoutMs: number = SEND_TIMEOUT_MS,
-  method: "sendMessage" | "sendDocument" | "sendVoice" = "sendMessage",
+  method: "sendMessage" | TelegramFileUpload["method"] = "sendMessage",
   contentType = "application/json",
 ): RequestOptions {
   return telegramApiRequestOptions(`/bot${botToken}/${method}`, bodyLength, contentType, timeoutMs);
@@ -383,15 +409,11 @@ function validateSlackUrl(webhookUrl: string): boolean {
 }
 
 /**
- * Validate generic webhook URL. Must be HTTPS.
+ * Validate generic webhook URL. Must be HTTPS, or plain http to a loopback
+ * literal when OMC_NOTIFY_OUTBOX=1.
  */
 function validateWebhookUrl(url: string): boolean {
-  try {
-    const parsed = new URL(url);
-    return parsed.protocol === "https:";
-  } catch {
-    return false;
-  }
+  return isAcceptedWebhookUrl(url);
 }
 
 /**
@@ -450,11 +472,58 @@ export async function sendDiscord(
   }
 }
 
+let taskLabelWarned = false;
+
 /**
- * Send notification via Discord Bot API (token + channel ID).
- * Bot token and channel ID should be resolved in config layer.
+ * Puts the task name in front of a result when the sender has several named tasks in that chat (OMC_CHAT_SESSIONS=1).
+ * A chat task file that cannot be read costs the label, never the result: the message is sent without it.
+ */
+function withTaskLabel(
+  message: string,
+  channel: ChatTaskChannel,
+  chatId: string | undefined,
+  paneId: string | undefined,
+  format: (label: string) => string = (label) => label,
+): string {
+  if (!chatSessionsEnabled() || chatId === undefined) return message;
+  let label: string;
+  try {
+    label = taskSourceLabel(channel, chatId, paneId);
+  } catch (error) {
+    if (!taskLabelWarned) {
+      taskLabelWarned = true;
+      console.warn(`[notifications] chat task labels are left off: the chat task file cannot be read (${String(error)})`);
+    }
+    return message;
+  }
+  return `${format(label)}${message}`;
+}
+
+/**
+ * Escapes a task label for the Telegram parse mode in use. Legacy Markdown (the default) reads an unpaired _, *, ` or [ as the
+ * start of an entity, and Telegram then refuses the whole message with HTTP 400. HTML needs no escape for these labels.
+ */
+function escapeTelegramLabel(label: string, parseMode: string): string {
+  return parseMode === "HTML" ? label : label.replace(/[_*`[]/g, "\\$&");
+}
+
+/**
+ * Send notification via Discord Bot API (token + channel ID). Bot token and channel ID should be resolved in config layer.
+ * With OMC_CHANNEL_MEDIA=1 a long text goes out as several messages, each with the mention; without it the text is cut
+ * to one message, as before.
  */
 export async function sendDiscordBot(
+  config: DiscordBotNotificationConfig,
+  payload: NotificationPayload,
+): Promise<NotificationResult> {
+  if (!channelMediaEnabled()) return sendDiscordBotText(config, payload);
+  const overhead = config.mention ? config.mention.length + 1 : 0;
+  return sendChunks("discord-bot", chunkBlock(payload.message, DISCORD_MAX_CONTENT_LENGTH - overhead), (text) =>
+    sendDiscordBotText(config, { ...payload, message: text }),
+  );
+}
+
+async function sendDiscordBotText(
   config: DiscordBotNotificationConfig,
   payload: NotificationPayload,
 ): Promise<NotificationResult> {
@@ -475,7 +544,7 @@ export async function sendDiscordBot(
 
   try {
     const { content, allowed_mentions } = composeDiscordContent(
-      payload.message,
+      withTaskLabel(payload.message, "discord-bot", channelId, payload.tmuxPaneId),
       config.mention,
     );
     const url = `https://discord.com/api/v10/channels/${channelId}/messages`;
@@ -579,11 +648,69 @@ function postTelegram(botToken: string, message: Record<string, unknown>, timeou
   });
 }
 
+/** Waits for `pending` for at most `ms`. Resolves undefined when the time runs out first; the late result is dropped. */
+function withinBudget(pending: Promise<NotificationResult>, ms: number): Promise<NotificationResult | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => resolve(undefined), ms);
+  });
+  return Promise.race([pending, expired]).finally(() => clearTimeout(timer));
+}
+
 /**
- * Send notification via Telegram bot API.
- * Uses native https module with IPv4 to avoid fetch/undici IPv6 connectivity issues.
+ * Sends the parts of one text in order and stops at the first failure. The result lists the id of every part that went
+ * out, also when a later part failed, so each one can be registered for reply correlation. The parts share one
+ * CHUNK_SERIES_BUDGET_MS, so the series ends before the dispatch deadline.
+ */
+async function sendChunks(
+  platform: NotificationPlatform,
+  chunks: readonly string[],
+  send: (text: string) => Promise<NotificationResult>,
+): Promise<NotificationResult> {
+  const deadline = Date.now() + CHUNK_SERIES_BUDGET_MS;
+  const messageIds: string[] = [];
+  for (const text of chunks) {
+    const remaining = deadline - Date.now();
+    const sent = remaining > 0 ? await withinBudget(send(text), remaining) : undefined;
+    if (sent?.success) {
+      if (sent.messageId) messageIds.push(sent.messageId);
+      continue;
+    }
+    return {
+      platform,
+      success: false,
+      error: sent?.error ?? "Chunk series timeout",
+      messageId: messageIds[messageIds.length - 1],
+      messageIds,
+    };
+  }
+  return { platform, success: true, messageId: messageIds[messageIds.length - 1], messageIds };
+}
+
+/** The message ids that reply correlation registers for a result: every part of a split message, also a partial one. */
+export function replyMessageIds(result: NotificationResult): string[] {
+  if (result.messageIds !== undefined) return result.messageIds;
+  return result.success && result.messageId ? [result.messageId] : [];
+}
+
+/**
+ * Send notification via Telegram bot API. With OMC_CHANNEL_MEDIA=1 a text longer than one message goes out in
+ * several messages, cut at line ends; without it the text goes out whole, as before.
  */
 export async function sendTelegram(
+  config: TelegramNotificationConfig,
+  payload: NotificationPayload,
+): Promise<NotificationResult> {
+  if (!channelMediaEnabled()) return sendTelegramText(config, payload);
+  return sendChunks("telegram", chunkBlock(payload.message, TELEGRAM_MAX_TEXT_LENGTH), (text) =>
+    sendTelegramText(config, { ...payload, message: text }),
+  );
+}
+
+/**
+ * One Telegram text message. Uses native https module with IPv4 to avoid fetch/undici IPv6 connectivity issues.
+ */
+async function sendTelegramText(
   config: TelegramNotificationConfig,
   payload: NotificationPayload,
 ): Promise<NotificationResult> {
@@ -603,7 +730,15 @@ export async function sendTelegram(
     const parseMode = config.parseMode || "Markdown";
     // Same rule as sendDiscord: the legacy tags go on the session-end message only.
     const tags = payload.event === "session-end" ? normalizeTelegramTagList(config.tagList) : [];
-    const message = { chat_id: config.chatId, text: prefixMessageWithTags(payload.message, tags) };
+    // The task label is escaped for the parse mode that sends it; the plain-text retry below sends it unescaped.
+    const textFor = (mode: string | undefined): string =>
+      prefixMessageWithTags(
+        withTaskLabel(payload.message, "telegram", config.chatId, payload.tmuxPaneId, (label) =>
+          mode === undefined ? label : escapeTelegramLabel(label, mode),
+        ),
+        tags,
+      );
+    const message = { chat_id: config.chatId, text: textFor(parseMode) };
     // Both attempts share one SEND_TIMEOUT_MS budget, so a Markdown refusal followed by a plain-text retry cannot outlive
     // the overall dispatch deadline and discard deliveries that already succeeded on other platforms.
     const deadline = Date.now() + SEND_TIMEOUT_MS;
@@ -618,7 +753,7 @@ export async function sendTelegram(
     // Telegram refuses Markdown it cannot parse (an unpaired _, * or backtick) with HTTP 400. The same text is then sent once
     // as plain text, so the user still gets the message.
     if (sent.status === 400 && /can't parse entities/i.test(sent.description ?? "")) {
-      sent = await sendWithinDeadline(message);
+      sent = await sendWithinDeadline({ chat_id: config.chatId, text: textFor(undefined) });
     }
     return sent.result;
   } catch (error) {
@@ -639,6 +774,8 @@ export interface TelegramDocumentInput {
   /** Name shown in the chat. Quotes and line breaks are replaced. */
   fileName: string;
   caption?: string;
+  /** Message id to reply to, sent as reply_to_message_id. Telegram refuses an id that is not a message of the chat. */
+  replyTo?: string;
 }
 
 /**
@@ -653,14 +790,45 @@ export async function sendTelegramDocument(
     fileField: "document",
     filePath: input.filePath,
     fileName: input.fileName,
+    fields: [
+      ...(input.caption ? [["caption", input.caption] as [string, string]] : []),
+      ...(input.replyTo ? [["reply_to_message_id", input.replyTo] as [string, string]] : []),
+    ],
+  });
+}
+
+/** How a file is sent to Telegram: as a document, a photo, a video or a voice note. */
+export type TelegramUploadKind = "document" | "photo" | "video" | "voice";
+
+const TELEGRAM_UPLOAD_METHOD: Record<TelegramUploadKind, "sendDocument" | "sendPhoto" | "sendVideo" | "sendVoice"> = {
+  document: "sendDocument",
+  photo: "sendPhoto",
+  video: "sendVideo",
+  voice: "sendVoice",
+};
+
+export interface TelegramFileInput extends TelegramDocumentInput {
+  kind: TelegramUploadKind;
+}
+
+/**
+ * Send a file to a Telegram chat as the kind it names. The caller checks that the bytes fit the kind. Error texts
+ * never contain the bot token.
+ */
+export async function sendTelegramFile(config: TelegramNotificationConfig, input: TelegramFileInput): Promise<NotificationResult> {
+  return uploadTelegramFile(config, {
+    method: TELEGRAM_UPLOAD_METHOD[input.kind],
+    fileField: input.kind,
+    filePath: input.filePath,
+    fileName: input.fileName,
     fields: input.caption ? [["caption", input.caption]] : [],
   });
 }
 
 /** One file of a Telegram multipart upload. `fields` are sent after chat_id, in order. */
 interface TelegramFileUpload {
-  method: "sendDocument" | "sendVoice";
-  fileField: "document" | "voice";
+  method: "sendDocument" | "sendPhoto" | "sendVideo" | "sendVoice";
+  fileField: TelegramUploadKind;
   filePath: string;
   fileName: string;
   fields: Array<[name: string, value: string]>;
@@ -905,10 +1073,23 @@ export async function sendSlack(
 }
 
 /**
- * Send notification via Slack Bot Web API (chat.postMessage).
- * Returns message timestamp (ts) as messageId for reply correlation.
+ * Send notification via Slack Bot Web API (chat.postMessage). Returns message timestamp (ts) as messageId for reply
+ * correlation. With OMC_CHANNEL_MEDIA=1 a long text goes out as several messages, each
+ * with the mention, of at most `textChunkLimit` characters (default 8000); without it the text goes out whole, as before.
  */
 export async function sendSlackBot(
+  config: SlackBotNotificationConfig,
+  payload: NotificationPayload,
+): Promise<NotificationResult> {
+  if (!channelMediaEnabled()) return sendSlackBotText(config, payload);
+  const limit = Math.max(1000, config.textChunkLimit ?? SLACK_DEFAULT_TEXT_CHUNK_LIMIT);
+  const overhead = composeSlackText("", config.mention).length;
+  return sendChunks("slack-bot", chunkBlock(payload.message, limit - overhead), (text) =>
+    sendSlackBotText(config, { ...payload, message: text }),
+  );
+}
+
+async function sendSlackBotText(
   config: SlackBotNotificationConfig,
   payload: NotificationPayload,
 ): Promise<NotificationResult> {
@@ -928,7 +1109,7 @@ export async function sendSlackBot(
   }
 
   try {
-    const text = composeSlackText(payload.message, config.mention);
+    const text = composeSlackText(withTaskLabel(payload.message, "slack-bot", channelId, payload.tmuxPaneId), config.mention);
     const response = await fetch("https://slack.com/api/chat.postMessage", {
       method: "POST",
       headers: {
@@ -996,6 +1177,28 @@ export async function sendFeishu(
       domain,
       now: Date.now(),
     });
+    // An approval gate is a card with two buttons; the click decides it (lark-cards.ts). Only the card consumer reads the
+    // clicks, and it runs with OMC_FEISHU_CONSUME=1; without a listed operator no button could be pressed. Otherwise the
+    // gate goes out as text.
+    const operators = config.authorizedOpenIds ?? [];
+    const clicksRead = larkProviderEnabled(process.env) && process.env.OMC_FEISHU_CONSUME === "1";
+    if (payload.approval && operators.length > 0 && clicksRead) {
+      const messageId = await sendApprovalCard({
+        // The click is read by the reply daemon, which runs in another directory: both use the global state root
+        stateDir: getGlobalOmcStateRoot(),
+        domain,
+        token,
+        appId,
+        chatId,
+        operators,
+        approvalRef: payload.approval,
+        title: "Approval requested",
+        summary: payload.message,
+        mention: config.mention,
+        nowMs: Date.now(),
+      });
+      return { platform: "feishu", success: true, messageId };
+    }
     const text = config.mention
       ? `${config.mention} ${payload.message}`
       : payload.message;
@@ -1032,37 +1235,58 @@ export async function sendWebhook(
     };
   }
 
-  try {
-    const headers: Record<string, string> = {
-      "Content-Type": "application/json",
-      ...config.headers,
-    };
+  const outbox = outboxEnabled();
+  let secret: string | undefined;
+  if (outbox && config.secretEnv) {
+    secret = resolveSecret(config.secretEnv);
+    if (secret === undefined) {
+      return { platform: "webhook", success: false, error: "Signing secret is not set" };
+    }
+  }
+  const requestId = randomUUID();
+  const createdAt = new Date().toISOString();
+  const body = {
+    event: payload.event,
+    session_id: payload.sessionId,
+    message: payload.message,
+    timestamp: payload.timestamp,
+    tmux_session: payload.tmuxSession,
+    project_name: payload.projectName,
+    project_path: payload.projectPath,
+    modes_used: payload.modesUsed,
+    duration_ms: payload.durationMs,
+    reason: payload.reason,
+    active_mode: payload.activeMode,
+    question: payload.question,
+    ask_user_question_prompts: payload.askUserQuestionPrompts,
+    ...(payload.replyChannel && { channel: payload.replyChannel }),
+    ...(payload.replyTarget && { to: payload.replyTarget }),
+    ...(payload.replyThread && { thread_id: payload.replyThread }),
+  };
 
-    const response = await fetch(config.url, {
-      method: config.method || "POST",
-      headers,
-      body: JSON.stringify({
-        event: payload.event,
-        session_id: payload.sessionId,
-        message: payload.message,
-        timestamp: payload.timestamp,
-        tmux_session: payload.tmuxSession,
-        project_name: payload.projectName,
-        project_path: payload.projectPath,
-        modes_used: payload.modesUsed,
-        duration_ms: payload.durationMs,
-        reason: payload.reason,
-        active_mode: payload.activeMode,
-        question: payload.question,
-        ask_user_question_prompts: payload.askUserQuestionPrompts,
-        ...(payload.replyChannel && { channel: payload.replyChannel }),
-        ...(payload.replyTarget && { to: payload.replyTarget }),
-        ...(payload.replyThread && { thread_id: payload.replyThread }),
-      }),
-      signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
-    });
+  try {
+    const method = config.method || "POST";
+    const response = outbox
+      ? await postDelivery({
+          id: requestId,
+          url: config.url,
+          method,
+          headers: { ...config.headers },
+          body,
+          createdAt,
+          secret,
+        })
+      : await fetch(config.url, {
+          method,
+          headers: { "Content-Type": "application/json", ...config.headers },
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
+        });
 
     if (!response.ok) {
+      if (outbox && shouldQueueWebhookStatus(response.status)) {
+        queueWebhook(requestId, config, body, createdAt);
+      }
       return {
         platform: "webhook",
         success: false,
@@ -1070,14 +1294,62 @@ export async function sendWebhook(
       };
     }
 
+    if (outbox) drainAfterSuccess();
     return { platform: "webhook", success: true };
   } catch (error) {
+    if (outbox) queueWebhook(requestId, config, body, createdAt);
     return {
       platform: "webhook",
       success: false,
       error: error instanceof Error ? error.message : "Unknown error",
     };
   }
+}
+
+/** Failures worth a later retry: 401, 403, 408, 429 and 5xx. Other 4xx answers would fail again. */
+function shouldQueueWebhookStatus(status: number): boolean {
+  return status === 401 || status === 403 || status === 408 || status === 429 || status >= 500;
+}
+
+function queueWebhook(
+  requestId: string,
+  config: WebhookNotificationConfig,
+  body: Record<string, unknown>,
+  createdAt: string,
+): void {
+  if (config.retry === false) return;
+  // Custom headers may carry credentials, so the queue never stores them (see outbox.ts). A
+  // delivery queued without them would be refused on every try and expire silently.
+  if (config.headers !== undefined && Object.keys(config.headers).length > 0) return;
+  // A secret store that cannot be read leaves nothing to mask with: the delivery is not written.
+  const secrets = loadSecretLiterals();
+  if (secrets.notice !== "" || secrets.withheld !== "") return;
+  const mask = (text: string): string => redactReplyTokens(maskStoredSecretsIn(text, secrets.literals));
+  // Both ids are kept: the payload's (a graph run, a cron job) and the Claude Code session that sent it, as notify()
+  // checks both at send time. The ids are read before the body is masked.
+  const sessionIds = [body.session_id, process.env.CLAUDE_CODE_SESSION_ID].filter(
+    (id, index, all): id is string => typeof id === "string" && id !== "" && all.indexOf(id) === index,
+  );
+  queueDelivery(requestId, {
+    kind: "notify",
+    url: config.url,
+    method: config.method === "PUT" ? "PUT" : "POST",
+    secretEnv: config.secretEnv ?? null,
+    sessionIds,
+    createdAt,
+    // The queued copy lies on disk until a later drain sends it.
+    body: maskForQueue(body, mask) as Record<string, unknown>,
+  });
+}
+
+/** Every string of a queued delivery with the stored secrets and the token shapes masked. */
+function maskForQueue(value: unknown, mask: (text: string) => string): unknown {
+  if (typeof value === "string") return mask(value);
+  if (Array.isArray(value)) return value.map((entry) => maskForQueue(entry, mask));
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, maskForQueue(entry, mask)]));
+  }
+  return value;
 }
 
 /**
@@ -1212,9 +1484,11 @@ export async function dispatchNotifications(
   }
 
   // Chat adapters (platforms/): each one whose OMC_<ID>=1 switch is set and that the caller's platforms list names sends
-  // the payload, unless its handoff gate holds it (the screen is unlocked, or locked for less than the idle time).
+  // the payload, unless its handoff gate holds it (the screen is unlocked) or the event has notifications off.
+  const eventOff = config.events?.[event]?.enabled === false;
+  const presence = cachedPresenceSensor(defaultPresenceSensor);
   for (const adapter of platformAdapters()) {
-    if (!allowed(adapter.id) || !isAdapterActivated(adapter.id) || !handoffAllows(adapter.id)) continue;
+    if (eventOff || !allowed(adapter.id) || !isAdapterActivated(adapter.id) || !handoffAllows(adapter.id, presence)) continue;
     sends.set(adapter.id, adapter.send(payloadFor(adapter.id)));
   }
 

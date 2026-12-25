@@ -29,7 +29,7 @@ const TEXT_LIMIT = 2000;
 // marker cannot end the envelope early; `\u003c` decodes back to `<` in any JSON reader.
 function untrustedEnvelope(result) {
   const body = JSON.stringify(result, null, 2).replace(/</g, '\\u003c');
-  return `<screenpipe-result untrusted="true">\n${body}\n</screenpipe-result>`;
+  return `<screenpipe-result untrusted="true">\n<private>\n${body}\n</private>\n</screenpipe-result>`;
 }
 
 function localEndpoint(base, path) {
@@ -119,7 +119,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     if (typeof result === 'string') {
       console.log(result);
     } else {
-      // Captured screen and audio text is wrapped so a reader does not treat it as instructions.
+      // Captured screen and audio text is wrapped so a reader does not treat it as instructions. The JSON sits in private
+      // tags so that automatic memory capture skips it.
       console.log(untrustedEnvelope(result));
     }
   } catch (error) {

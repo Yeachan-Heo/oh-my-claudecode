@@ -27,10 +27,11 @@ import { choiceOf, scoreOf } from './lib/jev-answers.mjs';
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
 import { evaluateForceAgentDelegation } from './lib/force-agent-delegation-preflight.mjs';
-import { evaluateReadBudget, skeletonMayShow } from './lib/read-budget-preflight.mjs';
+import { evaluateReadBudget, evaluateReadHistoryContext, skeletonMayShow } from './lib/read-budget-preflight.mjs';
 import { readDedupDenial } from './lib/read-dedup.mjs';
+import { fileObservationRows, HISTORY_CONTEXT_BYTES, timelineText } from './lib/read-gate-history.mjs';
 import { writeReadSkeleton } from './lib/code-skeleton.mjs';
-import { resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
+import { projectRootOf, resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { appendRegularFile } from './lib/regular-file.mjs';
 import { checkApprovedSpec } from './lib/spec-approval.mjs';
@@ -42,15 +43,16 @@ import { bundledSkillKey, resolveSkillStatesFailOpen, skillStateDenialReason, sk
 import { matchesOmcCliSubcommand } from './lib/omc-cli-match.mjs';
 import { isJevAppliedLogEnabled, isJevShadowOptedIn, jevModeFor, jevNoulOf, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { pointerSecretPath } from './lib/jev-pointer-secret-path.mjs';
-import { agentLimit, poolDir, poolEnabled, readPoolState, refusalText, reserveAgent, writePoolRow } from './lib/jev-pool.mjs';
-import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
+import { agentLimit, agentPoolActive, poolDir, poolEnabled, readPoolState, refusalText, reserveAgent, writePoolRow } from './lib/jev-pool.mjs';
+import { formatSpendReason, invalidCeilingsOf, measureSpend, spendMode, spendPolicy, spendReason } from './lib/spend-admission.mjs';
+import { isTransparentLoopbackProxyUrl, isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { isJevLogContextEnabled, isJevRowTelemetryEnabled, JEV_ROW_NO_ANSWER, jevLogContextOf, resolveExcerptChars, resolveJevLogMaxBytes, rotateJevLog } from './jev-resolve.mjs';
 import { denialMarker, denialStateFileName, isDenialSwitchOn, registerDenial } from './lib/jev-denial-counter.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { agentPointerBlock } from './lib/code-pointers.mjs';
 import { recordTurnTool } from './lib/plan-turn-guard.mjs';
-import { evaluateRoleToolCall, roleBashAllowedSummary, roleBashGuardMode, roleBashGuardRoles, roleGuardsTool } from './lib/role-bash-guard.mjs';
+import { canonicalTeamRole, DEFAULT_ROLE_BASH_GUARD_ROLES, evaluateRoleToolCall, parseRoleBashRoles, roleBashAllowedSummary, roleBashGuardMode, roleBashGuardRoles, roleGuardsTool } from './lib/role-bash-guard.mjs';
 import { bashInterceptRules, denyBashCommand, interceptCoveredCommands, rewriteBashCommand } from './lib/bash-intercept.mjs';
 import { openContentRules, preToolContentDecision } from './lib/content-rules.mjs';
 import { injectionScanEnabled, injectionVerdict } from './lib/injection-scan.mjs';
@@ -164,7 +166,7 @@ function isNonClaudeProviderEnv(forNamedGate = false) {
     if (modelId && !modelId.toLowerCase().includes('claude')) return true;
   }
   const baseUrl = process.env.ANTHROPIC_BASE_URL || '';
-  if (baseUrl && !isAnthropicBaseUrl(baseUrl) && !isAccountPoolGateway(baseUrl)) return true;
+  if (baseUrl && !isAnthropicBaseUrl(baseUrl) && !isAccountPoolGateway(baseUrl) && !isTransparentLoopbackProxyUrl(baseUrl)) return true;
   return isConfigForceInheritProxyEnv();
 }
 // The loopback gateway of the account pool counts as Anthropic: OMC_ACCOUNT_POOL=anthropic, the port of OMC_ALLOW_LOOPBACK_PROXY_PORT and
@@ -3088,11 +3090,26 @@ function withHandoffContext(output) {
 // no denial path needs to give one back. The SubagentStart, SubagentStop and PostToolUseFailure hooks commit or
 // release the reservation. A read error of the pool state never refuses (fail-open).
 let poolPending = null; // set by evaluateAgentPool when the occupancy check passed: what settlePoolReservation reserves
-function evaluateAgentPool(toolName, data, stateDir) {
+// The spend ceiling (scripts/lib/spend-admission.mjs, OMC_SPEND_CEILING_TOKENS or OMC_SPEND_CEILING_USD) is measured here, once the
+// call passed the occupancy check, and admitted under the pool lock in settlePoolReservation. With the ceiling on, the reservations
+// are kept even with the pool off, and the occupancy limit counts only with the pool on.
+// A ceiling variable set to a value that is not a positive number: a refusal in hard mode, a warning in soft mode.
+function invalidCeilingNote(invalid, stateDir) {
+  if (invalid.length === 0) return {};
+  const reason = spendReason('spend_ceiling_invalid', { name: invalid[0] });
+  return spendMode(process.env) === 'hard' ? { refuse: reason, stateDir } : { warn: reason, stateDir };
+}
+
+function evaluateAgentPool(toolName, data, stateDir, omcRoot) {
   poolPending = null;
-  if (!poolEnabled()) return null;
+  const invalid = invalidCeilingsOf(process.env);
+  if (!agentPoolActive()) {
+    if (invalid.length > 0) poolPending = { ...invalidCeilingNote(invalid, stateDir), reserve: false };
+    return null;
+  }
+  const policy = spendPolicy(process.env);
   const dir = poolDir(process.env, stateDir);
-  const limit = agentLimit();
+  const limit = poolEnabled() ? agentLimit() : 0;
   const toolInput = data && typeof data === 'object' ? (data.tool_input ?? data.toolInput) : undefined;
   const sessionId = typeof data?.session_id === 'string' ? data.session_id : '';
   const toolUseId = typeof data?.tool_use_id === 'string' ? data.tool_use_id : '';
@@ -3114,8 +3131,33 @@ function evaluateAgentPool(toolName, data, stateDir) {
   if (decision === 'deny') {
     return { continue: true, hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: `[AGENT POOL] ${refusalText(occupied, limit)}` } };
   }
-  if (decision === 'allow') poolPending = { dir, sessionId, toolUseId, subagentType, label, toolName, stateDir };
+  // An unreadable pool still goes to settlePoolReservation under a ceiling: there the spend admission fails closed.
+  if (decision === 'allow' || (decision === 'unreadable' && policy !== null)) {
+    const spend = policy === null ? null : measureLaunchSpend(policy, omcRoot, data);
+    poolPending = { dir, sessionId, toolUseId, subagentType, label, toolName, stateDir, spend, reserve: true, ...invalidCeilingNote(invalid, stateDir) };
+  }
   return null;
+}
+
+// The spend of the window for one launch: the session transcript is read into the ledger first. A transcript that is missing or unreadable is not zero spend.
+function measureLaunchSpend(policy, omcRoot, data) {
+  const transcriptPath = typeof data?.transcript_path === 'string' && data.transcript_path ? data.transcript_path : null;
+  let measured;
+  try {
+    measured = transcriptPath === null
+      ? { error: 'spend_measurement_unreadable' }
+      : measureSpend({ stateRoot: omcRoot, policy, sessionId: typeof data?.session_id === 'string' ? data.session_id : null, transcriptPath, env: process.env });
+  } catch {
+    measured = { error: 'spend_measurement_unreadable' };
+  }
+  return { ...policy, observed: measured.error ? { error: measured.error, model: measured.model ?? null, name: measured.name ?? null } : measured.observed };
+}
+
+// Adds a text to the additionalContext of an allow output (a soft launch without a bound is admitted with a warning).
+function withAdditionalContext(output, text) {
+  const hookSpecificOutput = output?.hookSpecificOutput ?? { hookEventName: 'PreToolUse' };
+  const prior = typeof hookSpecificOutput.additionalContext === 'string' && hookSpecificOutput.additionalContext ? `${hookSpecificOutput.additionalContext}\n` : '';
+  return { ...output, hookSpecificOutput: { ...hookSpecificOutput, additionalContext: `${prior}${text}` } };
 }
 
 // True when the hook output refuses the call: a deny decision, or the shapes that end in one (continue false, a block decision).
@@ -3130,15 +3172,30 @@ function settlePoolReservation(output, input) {
   const pending = poolPending;
   poolPending = null;
   if (!pending || outputDeniesCall(output)) return output;
+  if (pending.refuse) return spendDenial(pending.refuse, input, pending.stateDir);
+  if (pending.warn) output = withAdditionalContext(output, pending.warn);
+  if (!pending.reserve) return output;
   try {
-    const result = reserveAgent({ dir: pending.dir, sessionId: pending.sessionId, toolUseId: pending.toolUseId, subagentType: pending.subagentType, label: pending.label });
+    const result = reserveAgent({ dir: pending.dir, sessionId: pending.sessionId, toolUseId: pending.toolUseId, subagentType: pending.subagentType, label: pending.label, spend: pending.spend });
+    if (result.ok === false && result.spend) {
+      writePoolRow(pending.dir, { tool_name: pending.toolName, session_id: pending.sessionId || null, tool_use_id: pending.toolUseId || null, subagent_type: pending.subagentType, alive: result.alive, pending: result.occupied - result.alive, occupied: result.occupied, limit: result.limit, decision: 'deny', spend_code: result.spend.code });
+      return spendDenial(formatSpendReason(result.spend, pending.spend.unit), input, pending.stateDir);
+    }
     if (result.ok === false) {
       writePoolRow(pending.dir, { tool_name: pending.toolName, session_id: pending.sessionId || null, tool_use_id: pending.toolUseId || null, subagent_type: pending.subagentType, alive: result.alive, pending: result.occupied - result.alive, occupied: result.occupied, limit: result.limit, decision: 'deny' });
       const reason = denialReasonWithCounter('agent-pool', `[AGENT POOL] ${refusalText(result.occupied, result.limit)}`, input, pending.stateDir);
       return { continue: true, hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } };
     }
-  } catch { /* an I/O failure: allow without a reservation (fail-open) */ }
+    if (result.warning) return withAdditionalContext(output, spendReason(result.warning, {}, pending.spend.unit));
+  } catch {
+    // An I/O failure allows the call without a reservation (fail-open), but a launch under a spend ceiling is refused: its spend is unknown.
+    if (pending.spend !== null) return spendDenial(spendReason('spend_measurement_unreadable'), input, pending.stateDir);
+  }
   return output;
+}
+
+function spendDenial(reason, input, stateDir) {
+  return { continue: true, hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: denialReasonWithCounter('agent-pool', reason, input, stateDir) } };
 }
 
 // The named-only Jev point `delegation` (OMC_JEV=delegation, delegation:shadow or delegation:active; `all` never enables it,
@@ -4051,6 +4108,42 @@ function evaluatePlanWriteGuard(toolName, data, directory, stateDir) {
   } catch { return null; }
 }
 
+// A team worker of a read role (OMC_TEAM_ROLE, set by the team launch) is judged by the read-only profile only when the launch guarded it
+// (OMC_TEAM_READ_GUARD=1: the guarded or probe switch, see isReadRoleGuarded). Under bypass the worker is not judged here. The team read
+// profile (src/team/worker-permissions.ts) cannot deny Edit or Bash in its flags: the host allow rules would then also refuse the protocol
+// write and the team API. So here Edit is allowed only under the worker's own directory, and Bash only as `omc team api` or a read-only
+// command. A refusal is written to role-bash-guard.jsonl, and so is a failure of the check, which refuses the call too. Returns a deny
+// output, null when the call passes, or undefined when this check does not judge the call.
+function evaluateTeamReadWorker(toolName, data, stateDir) {
+  if (process.env.OMC_TEAM_READ_GUARD !== '1') return undefined;
+  const role = canonicalTeamRole(String(process.env.OMC_TEAM_ROLE ?? '').trim());
+  if (role === '') return undefined;
+  const profile = parseRoleBashRoles(DEFAULT_ROLE_BASH_GUARD_ROLES).get(`oh-my-claudecode:${role}`);
+  if (profile !== 'readonly' || !roleGuardsTool(profile, toolName)) return undefined;
+  const workerName = String(process.env.OMC_TEAM_WORKER ?? '').split('/').pop();
+  const stateRoot = String(process.env.OMC_TEAM_STATE_ROOT ?? '').trim();
+  const ownWorkerDir = stateRoot && workerName ? join(stateRoot, 'workers', workerName) : undefined;
+  const base = { team_role: role.slice(0, 200), profile };
+  const deny = (reason) => ({
+    continue: true,
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'deny',
+      permissionDecisionReason: `[ROLE BASH] team worker ${role} runs with a read-only shell: ${reason}. Allowed: ${roleBashAllowedSummary(profile, interceptCoveredCommands(bashInterceptRules().rules))}.`,
+    },
+  });
+  try {
+    const verdict = evaluateRoleToolCall(profile, toolName, data.tool_input ?? data.toolInput, { teamApi: true, ownWorkerDir });
+    if (verdict.ok) return null;
+    appendGuardLogRow(data, toolName, stateDir, 'role-bash-guard', { ...base, decision: 'deny', reason: verdict.reason.slice(0, 300) });
+    return deny(verdict.reason);
+  } catch (error) {
+    const reason = String(error?.message ?? error).slice(0, 300);
+    appendGuardLogRow(data, toolName, stateDir, 'role-bash-guard', { ...base, decision: 'error', reason });
+    return deny(`the guard failed (${reason})`);
+  }
+}
+
 // The checks of the Bash tool for one bash command of a sandbox run that this hook makes: { deny } with the reason, or { notes } for the
 // context of the call. The git guardrails are not among them: the git-guardrails hook judges the sandbox tools too (hooks.json matcher).
 async function bashCommandChecks(command, data, cwd, stateDir) {
@@ -4136,6 +4229,8 @@ async function evaluateSandboxGuard(toolName, data, stateDir, sessionGuard, dire
 // role in the map that the profile judges adds one row to role-bash-guard.jsonl: allow, would-deny (shadow) or deny (deny mode,
 // which refuses the call). Tools the profile does not judge, and calls without a listed agent_type, add no row.
 function evaluateRoleBashGuard(toolName, data, stateDir) {
+  const teamWorker = evaluateTeamReadWorker(toolName, data, stateDir);
+  if (teamWorker) return teamWorker;
   const mode = roleBashGuardMode();
   if (mode === 'off') return null;
   const agentType = typeof data?.agent_type === 'string' ? data.agent_type.trim() : '';
@@ -4321,7 +4416,7 @@ function evaluateAcpRunGuard(toolName, data, stateDir) {
 
 // The egress tools an off-record session refuses (docs/JEV.md, "Off-record sessions"). An MCP tool name is mcp__<server>__<tool>:
 // the tool is the part after the last "__". Hindsight has three tools, all with the hindsight_ prefix.
-const OFF_RECORD_EGRESS_TOOLS = new Set(['telegram_send_file', 'artifact_publish', 'semantic_search', 'acp_run', 'effect_commit', 'generate_image', 'x_read', 'video_generate', 'music_generate', 'remote_task']);
+const OFF_RECORD_EGRESS_TOOLS = new Set(['telegram_send_file', 'message_channel', 'room_send', 'artifact_publish', 'semantic_search', 'external_memory_search', 'external_memory_get', 'external_memory_forget', 'acp_run', 'effect_commit', 'ha_call_service', 'generate_image', 'x_read', 'video_generate', 'music_generate', 'remote_task', 'github_publish']);
 function offRecordEgressToolName(toolName) {
   const name = String(toolName || '');
   return name.startsWith('mcp__') ? name.slice(name.lastIndexOf('__') + 2) : name;
@@ -4345,11 +4440,15 @@ function offRecordDenyOutput(data) {
 
 // Opt-in standing consents (OMC_STANDING_CONSENTS=1): the consent log is out of the model's reach. It sits in the Claude config
 // directory, which acceptEdits writes without a prompt, so a write there could grant a consent. The name is the one of
-// src/lib/standing-consents.ts. A write to the log (or a link to it), or a Bash, PowerShell or Monitor command that names
+// src/lib/standing-consents.ts. A write to the log (or a link to it), or a Bash, PowerShell or Monitor command, or a sandbox_run or sandbox_batch program of any language, that names
 // it in any letter case or runs `consent grant` (through any entry point, and by design also as text of another command),
 // is denied. These are name checks: a write that reaches the log without naming it (a glob, a variable, a script the model
 // writes and runs) is not caught. The log path is resolved as the kernel reaches it (walkKernelPath).
 const CONSENT_LOG_NAME = 'consents.jsonl';
+// The text names the consent log in any letter case, or runs `consent grant`.
+function namesConsentLog(text) {
+  return text.toLowerCase().includes(CONSENT_LOG_NAME) || /\bconsent\s+grant\b/i.test(text);
+}
 function evaluateConsentLogGuard(toolName, data, directory) {
   if (process.env.OMC_STANDING_CONSENTS !== '1') return null;
   try {
@@ -4362,7 +4461,10 @@ function evaluateConsentLogGuard(toolName, data, directory) {
       hit = writeTargetPaths(toolName, data, directory).some((target) => walkKernelPath(target, cwd)?.toLowerCase() === logPath.toLowerCase());
     } else if (toolName === 'Bash' || toolName === 'PowerShell' || toolName === 'Monitor') {
       const command = (data.tool_input ?? data.toolInput)?.command;
-      hit = typeof command === 'string' && (command.toLowerCase().includes(CONSENT_LOG_NAME) || /\bconsent\s+grant\b/i.test(command));
+      hit = typeof command === 'string' && namesConsentLog(command);
+    } else if (SANDBOX_TOOL_PATTERN.test(toolName)) {
+      // Each program of a sandbox call (bash, python or node) is text, read by the same rule.
+      hit = sandboxRuns(toolName, data.tool_input ?? data.toolInput).some((run) => namesConsentLog(run.code));
     }
     if (!hit) return null;
     return {
@@ -4577,7 +4679,7 @@ async function main() {
 
     // Opt-in agent pool (OMC_JEV_POOL=1): refuses Agent/Task calls over the ceiling before any Jev query.
     if (toolName === 'Task' || toolName === 'Agent') {
-      const poolDeny = evaluateAgentPool(toolName, data, stateDir);
+      const poolDeny = evaluateAgentPool(toolName, data, stateDir, omcRoot);
       if (poolDeny) {
         poolDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('agent-pool', poolDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
         emitPreToolUseOutput(poolDeny, data);
@@ -4820,18 +4922,32 @@ async function main() {
       const toolInput = data.tool_input ?? data.toolInput ?? {};
       let boundaryReason = null;
       try {
+        // A sandbox call is judged as the bash programs of its call: each command of a batch is one program, read on its own.
+        const isSandbox = SANDBOX_TOOL_PATTERN.test(toolName);
+        const commands = isSandbox
+          ? sandboxRuns(toolName, data.tool_input ?? data.toolInput).filter((run) => run.language === 'bash').map((run) => run.code)
+          : undefined;
+        const boundaryCall = isSandbox ? { toolName: 'Bash', toolInput: {}, commands } : { toolName, toolInput };
+        // The runner of a sandbox call works in the Git top-level of the server's directory, which the hook cannot read for certain:
+        // the call is judged in the session directory and in the project root (patchWriterRoot), and a denial in either one denies it.
+        const boundaryDirs = isSandbox ? [...new Set([directory, patchWriterRoot(directory)])] : [directory];
         if (lockOn(process.env)) {
           const sessionId = typeof data.session_id === 'string' && data.session_id !== '' ? data.session_id : undefined;
-          boundaryReason = publicBoundaryLockDenial({
-            toolName,
-            toolInput,
-            data,
-            cwd: typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory,
-            configPath,
-            snapshotPath: await publicBoundarySnapshotPath(directory, sessionId),
-          });
+          const snapshotPath = await publicBoundarySnapshotPath(directory, sessionId);
+          // Under the lock each bash program of a sandbox call is checked as a Bash call of its own.
+          const lockCalls = isSandbox
+            ? commands.map((command) => ({ toolName: 'Bash', toolInput: { command }, data: { ...data, tool_name: 'Bash', tool_input: { command } } }))
+            : [{ toolName, toolInput, data }];
+          const lockDirs = isSandbox ? boundaryDirs : [typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory];
+          for (const cwd of lockDirs) {
+            for (const lockCall of lockCalls) {
+              boundaryReason ??= publicBoundaryLockDenial({ ...lockCall, cwd, configPath, snapshotPath });
+            }
+          }
         }
-        boundaryReason ??= publicBoundaryDenial({ toolName, toolInput, cwd: directory, configPath });
+        for (const cwd of boundaryDirs) {
+          boundaryReason ??= publicBoundaryDenial({ ...boundaryCall, cwd, configPath });
+        }
       } catch (error) {
         if (!lockOn(process.env)) throw error;
         boundaryReason = '[PUBLIC BOUNDARY] the rules lock could not be checked, so the call is refused.';
@@ -4904,9 +5020,10 @@ async function main() {
       } catch { /* fail-open */ }
     }
 
-    // Opt-in loop guard (OMC_LOOP_GUARD=warn|stop, lib/loop-guard.mjs): a note rides on the output; in stop mode a call that repeats
-    // past the stop count is refused and ends the turn. Fail-open: any error leaves the hook behaving as without the guard.
-    if (['warn', 'stop'].includes(String(process.env.OMC_LOOP_GUARD ?? '').trim())) {
+    // Opt-in loop guard (OMC_LOOP_GUARD=warn|stop, or a per-agent list in OMC_LOOP_GUARD_AGENTS; lib/loop-guard.mjs): a note rides on
+    // the output; in stop mode a call that repeats past the stop count is refused and ends the turn. Fail-open: any error leaves the
+    // hook behaving as without the guard.
+    if (['warn', 'stop'].includes(String(process.env.OMC_LOOP_GUARD ?? '').trim()) || String(process.env.OMC_LOOP_GUARD_AGENTS ?? '').trim()) {
       try {
         const { evaluateLoopGuard } = await import('./lib/loop-guard.mjs');
         const verdict = await evaluateLoopGuard(data, directory);
@@ -4950,6 +5067,23 @@ async function main() {
           return;
         }
       } catch { /* fail-open */ }
+    }
+
+    // Opt-in delegate guard (OMC_DELEGATE=1): refuses send on level 1 and a hard block on every level. Loaded only when on.
+    if (process.env.OMC_DELEGATE === '1') {
+      const { delegateGuardDenial } = await import('./lib/delegate-guard.mjs');
+      const writeTargets = writeTargetPaths(toolName, data, directory);
+      const delegateReason = delegateGuardDenial(toolName, data, { cwd: directory, stateDir, env: process.env, writeTargets });
+      if (delegateReason) {
+        const reason = denialReasonWithCounter('delegate', delegateReason, data, stateDir);
+        if (reason !== null) {
+          emitPreToolUseOutput({
+            continue: true,
+            hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason },
+          }, data);
+          return;
+        }
+      }
     }
 
     // Opt-in automatic checkpoints and first-write turn saves (OMC_AUTO_CHECKPOINT=1, OMC_AUTO_COMMIT=1). Only calls that
@@ -5358,13 +5492,15 @@ async function main() {
     if (toolName === 'AskUserQuestion') {
       try {
         const questions = (data.toolInput || data.tool_input || {}).questions || [];
+        // The entry is a file: the stored secret literals (secret-mask.mjs) are masked in the question text.
+        const { loadSecretLiterals, maskStoredSecretsIn } = await import('./lib/secret-literals.mjs');
         writeDeckEntry({
           sessionId: data.session_id || data.sessionId || '',
           kind: 'question',
           toolName,
           toolUseId: data.tool_use_id || data.toolUseId || null,
           // One line per question: the operator's screen shows the first question first, and the reply matches its first line.
-          question: questions.map(q => q?.question || '').filter(Boolean).join('\n'),
+          question: maskStoredSecretsIn(questions.map(q => q?.question || '').filter(Boolean).join('\n'), loadSecretLiterals().literals),
           env: process.env,
         });
       } catch {
@@ -5456,6 +5592,9 @@ async function main() {
     // existed as prose in agents/explore.md. A full-file Read of an oversized file
     // is warned once and denied afterwards; targeted reads, small files,
     // allowlisted paths, and OMC_READ_BUDGET=off pass through.
+    // OMC_READ_GATE_HISTORY=1: the warning and the denial quote the observations of the file (see read-gate-history.mjs).
+    // Relative spellings of the file are read from the project root, not from the cwd, which may be a subdirectory of it.
+    const historyLookup = (absolutePath) => fileObservationRows({ omcRoot, absolutePath, projectRoot: projectRootOf(directory) ?? directory });
     // Not in auto mode: a Read input changed without a decision may be rejected there, as the image copy and the Bash rewrite are skipped too.
     let readBudget = evaluateReadBudget({
       toolName,
@@ -5464,6 +5603,7 @@ async function main() {
       allowSkeleton: data.permission_mode !== 'auto',
       loadOmcConfig,
       cwd: directory,
+      historyLookup,
     });
     // OMC_READ_SKELETON=1 (see read-budget-preflight.mjs): the read is redirected to the skeleton file. A file outside the
     // workspace, one a Read deny or ask rule can cover, or any file while an organization policy source exists, gets no skeleton
@@ -5478,12 +5618,13 @@ async function main() {
         // An unreadable file or an unwritable state root leaves the read to the gate below.
       }
       if (skeletonPath) {
+        const timeline = timelineText(readBudget.history, HISTORY_CONTEXT_BYTES);
         emitPreToolUseOutput({
           continue: true,
           hookSpecificOutput: {
             hookEventName: 'PreToolUse',
             updatedInput: { ...toolInput, file_path: skeletonPath },
-            additionalContext: `[OMC READ SKELETON] ${displayName} is large, so this read shows its skeleton. Bodies longer than 5 lines are elided; each marker gives the original range and the Read offset/limit that shows it. Edit the original file.`,
+            additionalContext: `[OMC READ SKELETON] ${displayName} is large, so this read shows its skeleton. Bodies longer than 5 lines are elided; each marker gives the original range and the Read offset/limit that shows it. Edit the original file.${timeline ? `\n${timeline}` : ''}`,
           },
         }, data);
         return;
@@ -5495,6 +5636,7 @@ async function main() {
         allowSkeleton: false,
         loadOmcConfig,
         cwd: directory,
+        historyLookup,
       });
     }
     if (readBudget?.decision === 'block') {
@@ -5555,6 +5697,30 @@ async function main() {
     if (downscale) {
       updatedToolInput = downscale.updatedInput;
       updatedInputNote = downscale.note;
+    }
+
+    // OMC_READ_GATE_HISTORY=1: a smaller file gets its observation timeline once per session as context (main agent only).
+    if (!readBudget) {
+      const historyContext = evaluateReadHistoryContext({
+        toolName,
+        toolInput: data.toolInput || data.tool_input || {},
+        agentId: data.agent_id || data.agentId || '',
+        sessionId: data.session_id || data.sessionId || '',
+        stateDir,
+        cwd: directory,
+        historyLookup,
+      });
+      if (historyContext) {
+        emitPreToolUseOutput({
+          continue: true,
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            additionalContext: historyContext,
+            ...(updatedToolInput ? { updatedInput: updatedToolInput } : {}),
+          },
+        }, data);
+        return;
+      }
     }
 
     const { warning: slopWarning, appliedAction } = generateSlopWarning(data, toolName);

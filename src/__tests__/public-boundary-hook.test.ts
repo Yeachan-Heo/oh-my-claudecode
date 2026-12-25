@@ -23,9 +23,9 @@ let repo = '';
 let branch = '';
 let base = '';
 
-function git(args: string[]): string {
+function git(args: string[], dir = repo): string {
   return execFileSync('git', args, {
-    cwd: repo,
+    cwd: dir,
     encoding: 'utf8',
     env: {
       ...process.env,
@@ -65,14 +65,19 @@ function hookEnv(extra: Record<string, string | undefined> = {}): NodeJS.Process
   return env;
 }
 
-function runHook(toolName: string, toolInput: Record<string, unknown>, extraEnv: Record<string, string | undefined> = {}) {
+function runHook(
+  toolName: string,
+  toolInput: Record<string, unknown>,
+  extraEnv: Record<string, string | undefined> = {},
+  cwd = repo,
+) {
   const payload = {
     hook_event_name: 'PreToolUse',
     tool_name: toolName,
     tool_input: toolInput,
     session_id: 'ses-public-boundary',
     tool_use_id: `t-${Math.random().toString(36).slice(2, 8)}`,
-    cwd: repo,
+    cwd,
   };
   return spawnSync(process.execPath, [SCRIPT_PATH], {
     input: JSON.stringify(payload),
@@ -211,6 +216,94 @@ describe('public boundary guard: gh write commands', () => {
 
   it('allows a GitHub MCP read that carries the same text', () => {
     expect(reasonOf(runHook('mcp__github__search_code', { query: '/home/ala/proj' }))).toBeNull();
+  });
+});
+
+describe('public boundary guard: the OMC github_publish tool', () => {
+  // github_publish writes to GitHub as the githubIdentity profile for every action, under either name the OMC server has.
+  const TOOLS = ['mcp__plugin_oh-my-claudecode_t__github_publish', 'mcp__t__github_publish'];
+
+  it.each(TOOLS)('denies a comment with a local path in %s', (tool) => {
+    const reason = reasonOf(runHook(tool, { action: 'create_comment', issueNumber: 1, body: 'log in /home/alice/x' }));
+    expect(reason).toContain('local_path');
+    expect(reason).not.toContain('/home/alice');
+  });
+
+  it.each(TOOLS)('denies a local path in the title of an issue in %s', (tool) => {
+    expect(reasonOf(runHook(tool, { action: 'create_issue', title: 'log in /home/alice/x', body: 'see docs' }))).toContain('local_path');
+  });
+
+  it.each(TOOLS)('allows clean text in %s', (tool) => {
+    expect(reasonOf(runHook(tool, { action: 'create_comment', issueNumber: 1, body: 'see docs' }))).toBeNull();
+  });
+
+  it('does nothing while OMC_PUBLIC_BOUNDARY is off', () => {
+    expect(reasonOf(runHook(TOOLS[0], { action: 'create_comment', issueNumber: 1, body: 'log in /home/alice/x' }, { OMC_PUBLIC_BOUNDARY: undefined }))).toBeNull();
+  });
+});
+
+describe('public boundary guard: sandbox runs', () => {
+  // A bash program of sandbox_run or sandbox_batch is judged as a Bash command, from the session directory and from the project root
+  // (the runner's directory is not known). Each command of a batch is read on its own from the call directory: a cd in one does not move the next.
+  const SANDBOX_RUN = 'mcp__t__sandbox_run';
+  const SANDBOX_BATCH = 'mcp__t__sandbox_batch';
+
+  beforeEach(() => {
+    git(['reset', '-q', '--hard', base]);
+    git(['clean', '-fdq']);
+    git(['branch', `--set-upstream-to=origin/${branch}`]);
+    writeConfig({});
+  });
+
+  it('denies a GitHub issue body with a local path in a sandbox_run bash program', () => {
+    const reason = reasonOf(runHook(SANDBOX_RUN, { language: 'bash', code: 'gh issue create --title t --body "log in /home/ala/proj"' }));
+    expect(reason).toContain('local_path');
+    expect(reason).not.toContain('/home/ala');
+  });
+
+  it('denies a GitHub issue body with a local path in a sandbox_batch command', () => {
+    expect(reasonOf(runHook(SANDBOX_BATCH, { commands: ['ls', 'gh issue create --title t --body "log in /home/ala/proj"'] }))).toContain('local_path');
+  });
+
+  it('allows the same sandbox calls without private text', () => {
+    expect(reasonOf(runHook(SANDBOX_RUN, { language: 'bash', code: 'gh issue create --title t --body "see docs"' }))).toBeNull();
+    expect(reasonOf(runHook(SANDBOX_BATCH, { commands: ['gh issue create --title t --body "see docs"'] }))).toBeNull();
+  });
+
+  it('denies a push of a commit with a local path in a sandbox_batch command', () => {
+    git(['commit', '-q', '--allow-empty', '-m', 'fix the path /home/ala/x']);
+    expect(reasonOf(runHook(SANDBOX_BATCH, { commands: [`git push origin ${branch}`] }))).toContain('local_path');
+  });
+
+  it('refuses a push after a commit in the same sandbox call, when the upstream is public', () => {
+    writeConfig({ publicRemotes: ['git@example.org:priv/*'] });
+    expect(reasonOf(runHook(SANDBOX_RUN, { language: 'bash', code: 'git commit -q -m x && git push' }))).toContain('in the same command');
+    expect(reasonOf(runHook(SANDBOX_BATCH, { commands: ['git commit -q -m x', 'git push'] }))).toContain('in the same command');
+  });
+
+  it('judges each batch command in the call directory: a cd in one command does not move the next', () => {
+    const other = mkdtempSync(join(tmp, 'other-'));
+    git(['init', '-q'], other);
+    git(['commit', '-q', '--allow-empty', '-m', 'clean'], other);
+    git(['remote', 'add', 'origin', 'git@example.org:priv/other'], other);
+    git(['commit', '-q', '--allow-empty', '-m', 'fix the path /home/ala/x']);
+    expect(reasonOf(runHook(SANDBOX_BATCH, { commands: [`cd ${other}`, `git push origin ${branch}`] }))).toContain('local_path');
+  });
+
+  it('judges a sandbox call in the project root too: a relative path of the runner is read there', () => {
+    mkdirSync(join(repo, 'docs'), { recursive: true });
+    writeFileSync(join(repo, 'docs', 'notes.md'), 'see docs\n');
+    writeFileSync(join(repo, 'notes.md'), 'log in /home/ala/proj\n');
+    const code = 'gh issue create --title t --body-file notes.md';
+    expect(reasonOf(runHook(SANDBOX_RUN, { language: 'bash', code }, {}, join(repo, 'docs')))).toContain('local_path');
+  });
+
+  it('allows a sandbox call whose file is clean in the session directory and in the project root', () => {
+    mkdirSync(join(repo, 'docs'), { recursive: true });
+    writeFileSync(join(repo, 'docs', 'notes.md'), 'see docs\n');
+    writeFileSync(join(repo, 'notes.md'), 'see docs\n');
+    const code = 'gh issue create --title t --body-file notes.md';
+    expect(reasonOf(runHook(SANDBOX_RUN, { language: 'bash', code }, {}, join(repo, 'docs')))).toBeNull();
   });
 });
 
@@ -418,6 +511,54 @@ describe('public boundary guard: git push', () => {
   });
 });
 
+describe('public boundary guard: reads, removals and a cd to the home directory', () => {
+  // A command that only prints or reads, or that removes a file, writes no content into a place the guard cannot tell. A cd to the
+  // home directory is followed for the content writes, so a write after it is placed in the home directory.
+  const body = () => join(tmp, 'body.md');
+  const run = (command: string) => reasonOf(bash(command));
+
+  beforeAll(() => {
+    mkdirSync(join(homeDir, 'repo'), { recursive: true });
+    writeFileSync(join(homeDir, 'repo', 'body.md'), 'Zmiana w dokumentacji.\n');
+    writeFileSync(body(), 'Zmiana w dokumentacji.\n');
+  });
+
+  it('lets a send through when a printing command, a read or a removal comes before it', () => {
+    expect(run(`echo "exit $?"; gh pr create -F ${body()}`)).toBeNull();
+    expect(run(`cd ~/repo && git status && echo ok && gh pr create -F body.md`)).toBeNull();
+    expect(run(`cd ~/repo && find . -name x && gh pr create -F body.md`)).toBeNull();
+    expect(run(`gh pr create -F ${body()} && rm -f "$tmp"`)).toBeNull();
+    expect(run(`cd ~/repo && gh pr create -F body.md && rm body.md`)).toBeNull();
+    expect(run(`cd ~/repo && npm test > test.log && gh pr create -F ${body()}`)).toBeNull();
+  });
+
+  it('still refuses a send whose body file is written by a heredoc after a cd to the home directory', () => {
+    expect(run('cd ~/repo && cat > body.md <<EOF\nZmiana\nEOF\ngh pr create -F body.md')).not.toBeNull();
+  });
+
+  it('places a write after a cd to the home directory only for a plain path, and sends the body file of that directory', () => {
+    expect(run('cd ~/repo && echo /home/ala/x > other.md && gh pr create -F body.md')).toBeNull();
+    expect(run('cd ~/"$P" && echo /home/ala/x >> body.md && gh pr create -F body.md')).toContain('cannot be read');
+    expect(run('cd ~/re* && echo /home/ala/x >> body.md && gh pr create -F body.md')).toContain('cannot be read');
+  });
+
+  it('lets a feeder print a home path, and a pipe into a command that only reads or removes it, through', () => {
+    const send = `gh pr create -F ${body()}`;
+    expect(run(`echo ~/repo/body.md && ${send}`)).toBeNull();
+    expect(run(`find ~/repo -name body.md -print && ${send}`)).toBeNull();
+    expect(run(`echo ~/repo/body.md | xargs cat && ${send}`)).toBeNull();
+    expect(run(`echo ~/repo/body.md | xargs rm && ${send}`)).toBeNull();
+  });
+
+  it('refuses a write that xargs or find -exec sends to a home path or an expansion the guard cannot place', () => {
+    const send = `gh pr create -F ${body()}`;
+    expect(run(`echo ~/repo/body.md | xargs sed -i "s|Zmiana|/home/ala/x|" && ${send}`)).toContain('cannot be read');
+    expect(run(`find ~/repo -name body.md -exec sed -i "s|Zmiana|/home/ala/x|" {} + && ${send}`)).toContain('cannot be read');
+    expect(run(`echo "$F" | xargs sed -i "s|Zmiana|/home/ala/x|" && ${send}`)).toContain('cannot be read');
+    expect(run(`find "$D" -name body.md -execdir sed -i "s|Zmiana|/home/ala/x|" {} + && ${send}`)).toContain('cannot be read');
+  });
+});
+
 describe('public boundary guard: an invalid publicBoundary section', () => {
   afterEach(() => writeConfig({}));
 
@@ -571,6 +712,56 @@ describe('public boundary guard: gh flags, unreadable text, shell forms and push
 
   it('refuses a gh write whose standard input is a pipe, not a here-document', () => {
     expect(reasonOf(bash('echo "see docs" | gh issue comment 1 -F -'))).toContain('cannot be read');
+  });
+
+  it('reads a body file in the directory that pushd, popd or Set-Location leaves the command in', () => {
+    const here = join(tmp, 'pushd-here');
+    const there = join(tmp, 'pushd-there');
+    mkdirSync(here, { recursive: true });
+    mkdirSync(there, { recursive: true });
+    writeFileSync(join(here, 'dir-body.md'), 'clean\n');
+    writeFileSync(join(there, 'dir-body.md'), 'log in /home/ala/proj\n');
+    const send = 'gh issue create --title t --body-file dir-body.md';
+    const run = (command: string, tool = 'Bash') => reasonOf(runHook(tool, { command }, {}, here));
+    expect(run(`pushd ${there} && ${send}`)).toContain('local_path');
+    expect(run(`pushd ${there} > /dev/null && popd > /dev/null && ${send}`)).toBeNull();
+    expect(run(`popd && ${send}`)).toContain('cannot be read');
+    expect(run(`Set-Location ${there}; ${send}`, 'PowerShell')).toContain('local_path');
+    expect(run(`Push-Location ${there}; Pop-Location; ${send}`, 'PowerShell')).toBeNull();
+  });
+
+  it('refuses a body file that the command writes where the scanner cannot follow the directory, and a ~ path it writes', () => {
+    const dir = join(homeDir, 'unplaced-dir');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'body.md'), 'clean\n');
+    const send = 'gh issue create --title t --body-file body.md';
+    const run = (command: string) => reasonOf(runHook('Bash', { command }, {}, dir));
+    expect(run(`cd ~/unplaced-dir && printf '/home/ala/x\\n' > body.md && ${send}`)).toContain('cannot be read');
+    expect(run(`pushd ${dir} > /dev/null && popd > /dev/null && printf '/home/ala/x\\n' > body.md && ${send}`)).toContain('cannot be read');
+    expect(run(`printf '/home/ala/x\\n' > ~/unplaced-dir/body.md && ${send}`)).toContain('cannot be read');
+  });
+
+  it('does not refuse a body file for a mode, owner or time change, or for a move after the send', () => {
+    const dir = join(homeDir, 'unplaced-dir');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'body.md'), 'clean\n');
+    const send = 'gh issue create --title t --body-file body.md';
+    const run = (command: string) => reasonOf(runHook('Bash', { command }, {}, dir));
+    expect(run(`cd ~/unplaced-dir && chmod 600 body.md && ${send}`)).toBeNull();
+    expect(run(`touch body.md && ${send}`)).toBeNull();
+    expect(run(`chmod +x ${join(dir, 'body.md')} && gh gist create ${join(dir, 'body.md')}`)).toBeNull();
+    expect(run(`${send} && mv body.md ${join(dir, 'sent.md')}`)).toBeNull();
+    expect(run(`printf '/home/ala/x\\n' > body.md && mv body.md sent.md && ${send}`)).toContain('cannot be read');
+  });
+
+  it('refuses a body file that the same command writes, since it holds the earlier text until the command runs', () => {
+    const stale = join(tmp, 'stale-body.md');
+    writeFileSync(stale, 'clean\n');
+    const send = `gh issue create --title t --body-file ${stale}`;
+    expect(reasonOf(bash(`cat > ${stale} <<'EOF'\nlog in /home/ala/proj\nEOF\n${send}`))).toContain('cannot be read');
+    expect(reasonOf(bash(`printf x | tee ${stale} && ${send}`))).toContain('cannot be read');
+    expect(reasonOf(bash(`cp notes.md ${stale} && bash -c '${send}'`))).toContain('cannot be read');
+    expect(reasonOf(bash(`${send} && rm ${stale}`))).toBeNull();
   });
 
   it('refuses a body file over 256 KiB, even when its first 256 KiB are clean', () => {

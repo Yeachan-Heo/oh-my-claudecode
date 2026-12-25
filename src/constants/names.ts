@@ -31,6 +31,7 @@ export const TOOL_CATEGORIES = {
   ARCHIVE: 'archive',
   CONFLICT: 'conflict',
   GITHUB: 'github',
+  GITHUB_WRITE: 'github-write',
   GITLAB: 'gitlab',
   TELEGRAM: 'telegram',
   CODEGRAPH: 'codegraph',
@@ -60,11 +61,14 @@ export const TOOL_CATEGORIES = {
   ARTIFACT: 'artifact',
   X: 'x',
   MEDIA: 'media',
+  HOMEASSISTANT: 'homeassistant',
+  CHANNELS: 'channels',
   CUSTOM: 'custom',
   DOCUMENT: 'document',
   SKILL_MCP: 'skill-mcp',
   MEM: 'mem',
   COMPRESS: 'compress',
+  STUCK_REPORT: 'stuck-report',
   REVIEW: 'review',
   SECRETS: 'secrets',
   TEST_REPORT: 'testreport',
@@ -75,6 +79,7 @@ export const TOOL_CATEGORIES = {
   EXT: 'ext',
   MEETINGS: 'meetings',
   TTS: 'tts',
+  MUSIC: 'music',
 } as const;
 export type ToolCategory = typeof TOOL_CATEGORIES[keyof typeof TOOL_CATEGORIES];
 

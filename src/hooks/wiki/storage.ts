@@ -197,6 +197,8 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
       ...(fm.lifecycle_reason ? { lifecycle_reason: fm.lifecycle_reason } : {}),
       ...(fm.conflicted === 'true' ? { conflicted: true } : {}),
       ...(conflictWith.length > 0 ? { conflict_with: conflictWith } : {}),
+      ...(fm.recall === 'true' ? { recall: true } : {}),
+      ...(fm.recall_summary ? { recall_summary: fm.recall_summary } : {}),
       ...(extra.length > 0 ? { extra } : {}),
     };
     return { frontmatter, content };
@@ -210,7 +212,7 @@ const KNOWN_FRONTMATTER_KEYS = new Set([
   'title', 'tags', 'created', 'updated', 'sources', 'links', 'category', 'confidence', 'schemaVersion',
   'aliases', 'relations', 'merged_from',
   'revision', 'lifecycle', 'superseded_by', 'supersedes', 'valid_from', 'valid_until', 'lifecycle_at', 'lifecycle_reason',
-  'conflicted', 'conflict_with',
+  'conflicted', 'conflict_with', 'recall', 'recall_summary',
 ]);
 
 const LIFECYCLE_VALUES: readonly WikiLifecycle[] = ['active', 'superseded', 'withdrawn'];
@@ -341,6 +343,8 @@ export function serializePage(page: WikiPage): string {
     ...(fm.lifecycle_reason ? [`lifecycle_reason: "${escapeYamlString(fm.lifecycle_reason)}"`] : []),
     ...(fm.conflicted ? ['conflicted: true'] : []),
     ...(fm.conflict_with?.length ? [`conflict_with: [${fm.conflict_with.map(c => `"${escapeYamlString(c)}"`).join(', ')}]`] : []),
+    ...(fm.recall ? ['recall: true'] : []),
+    ...(fm.recall_summary ? [`recall_summary: "${escapeYamlString(fm.recall_summary)}"`] : []),
     ...(fm.aliases?.length ? [`aliases: [${fm.aliases.map(a => `"${escapeYamlString(a)}"`).join(', ')}]`] : []),
     ...(fm.relations?.length ? [`relations: ${JSON.stringify(fm.relations)}`] : []),
     ...(fm.merged_from?.length ? [`merged_from: [${fm.merged_from.map(m => `"${escapeYamlString(m)}"`).join(', ')}]`] : []),
@@ -414,6 +418,18 @@ export function listPages(root: string): string[] {
   return readdirSync(wikiDir)
     .filter(f => isPageFilename(f) && !isSchemaFile(wikiDir, f))
     .sort();
+}
+
+/** Read a page from its file, for a page outside the project wiki (the global library). Null when it cannot be read. */
+export function readPageFile(filePath: string, filename: string): WikiPage | null {
+  if (!existsSync(filePath)) return null;
+  try {
+    const parsed = parseFrontmatter(readFileSync(filePath, 'utf-8'));
+    if (!parsed) return null;
+    return { filename, frontmatter: parsed.frontmatter, content: parsed.content };
+  } catch {
+    return null;
+  }
 }
 
 /** Read all wiki pages. */
@@ -521,7 +537,11 @@ export function updateIndexUnsafe(root: string): void {
 /** True for a page that is served by default: not superseded and not withdrawn. */
 export function isActivePage(page: WikiPage): boolean {
   // Without the history switch a page is always served; lifecycle values only count with it on.
-  if (!historyEnabled()) return true;
+  return !historyEnabled() || hasActiveLifecycle(page);
+}
+
+/** False for a superseded or withdrawn page, whatever the history switch says. */
+export function hasActiveLifecycle(page: WikiPage): boolean {
   return page.frontmatter.lifecycle === undefined || page.frontmatter.lifecycle === 'active';
 }
 

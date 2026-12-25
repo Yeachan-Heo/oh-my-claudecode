@@ -85,6 +85,8 @@ Switch: `OMC_NTFY=1`.
 The sender identity is the topic. Allow-listing a topic trusts every publisher on it. Messages carrying the tag `omc`
 are this adapter's own output and are not delivered.
 
+ntfy does not pair senders: `omc notify pair approve ntfy` changes nothing, so a sender is listed by hand in `OMC_NTFY_ALLOWED_USERS`, as docs/HOOKS.md describes. A reply to a chat command goes only to the topic the command came from, and only when that topic is the publish topic.
+
 ### IRC
 
 Switch: `OMC_IRC=1`.

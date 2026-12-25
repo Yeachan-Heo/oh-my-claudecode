@@ -167,6 +167,7 @@ export async function requestPairing(
   paths: PairingPaths = pairingPaths(adapter.id),
   now: number = Date.now(),
 ): Promise<NotificationResult | null> {
+  if (adapter.allowsPairing === false) return null;
   const issued = issuePairingCode(adapter.id, senderId, paths, now);
   if (issued === null || !issued.created) return null;
   const { code } = issued;

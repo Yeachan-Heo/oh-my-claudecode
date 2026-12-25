@@ -1,0 +1,142 @@
+import { execFileSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { Command } from 'commander';
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
+import { getOmcRoot } from '../../../lib/worktree-paths.js';
+import { closeEvents, insertObservation, openEvents } from '../../../../scripts/lib/observation-store.mjs';
+import { registerMemoryCorpusCommand } from '../memory-corpus.js';
+
+// The flags that keep a corpus session free of tools, MCP servers and settings. Each call must carry them as one block.
+const NO_TOOLS_SESSION = ['--tools', '', '--disable-slash-commands', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--setting-sources', '', '--permission-mode', 'plan', '--output-format', 'json'];
+
+// The command runs the real way: commander parses the arguments, the corpus functions read and write the store of the worktree
+// root, and the model calls go to a fake claude binary (OMC_CLAUDE_CHILD_BIN) that records its arguments.
+describe('omc memory corpus (command)', () => {
+  let root: string;
+  let subdir: string;
+  let argvFile: string;
+  let log: MockInstance<typeof console.log>;
+  let errorLog: MockInstance<typeof console.error>;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(homedir(), 'omc-corpus-cmd-'));
+    execFileSync('git', ['init', '-q'], { cwd: root, stdio: 'ignore' });
+    subdir = join(root, 'src', 'nested');
+    mkdirSync(subdir, { recursive: true });
+    argvFile = join(root, 'argv.txt');
+    vi.stubEnv('OMC_OBSERVATIONS', '1');
+    vi.stubEnv('OMC_STATE_DIR', '');
+    const db = openEvents(getOmcRoot(root))!;
+    try {
+      insertObservation(db, 's1', Date.UTC(2026, 11, 21, 9), { type: 'decision', title: 'auth jwt', narrative: 'n', files: 'src/auth.ts', concepts: 'auth' });
+      insertObservation(db, 's1', Date.UTC(2026, 11, 22, 10), { type: 'bugfix', title: 'cache crash', narrative: 'n', files: 'src/cache.ts', concepts: 'cache' });
+      insertObservation(db, 's1', Date.UTC(2026, 11, 23, 0), { type: 'decision', title: 'auth crash', narrative: 'n', files: 'src/auth.ts', concepts: 'auth' });
+    } finally {
+      closeEvents(db);
+    }
+    log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    process.exitCode = undefined;
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  async function omc(...args: string[]): Promise<void> {
+    const program = new Command();
+    registerMemoryCorpusCommand(program.command('memory'));
+    await program.parseAsync(['memory', 'corpus', ...args], { from: 'user' });
+  }
+
+  // A stand-in for claude: appends each call's arguments (one per line, after a marker line) and answers with a JSON reply.
+  function fakeClaude(answer: string): void {
+    const bin = join(root, 'fake-claude');
+    writeFileSync(bin, `#!/bin/sh\nprintf '%s\\n' '--- call' "$@" >> '${argvFile}'\nprintf '%s' '${JSON.stringify({ is_error: false, result: answer })}'\n`);
+    chmodSync(bin, 0o755);
+    vi.stubEnv('OMC_CLAUDE_CHILD_BIN', bin);
+  }
+
+  it('builds from a subdirectory into the store of the worktree root', async () => {
+    await omc('build', '--name', 'auth', '--project', subdir);
+
+    expect(log).toHaveBeenCalledWith('corpus auth: 3 observations');
+    expect(existsSync(join(getOmcRoot(root), 'corpora', 'auth.json'))).toBe(true);
+    expect(existsSync(join(subdir, '.omc'))).toBe(false);
+  });
+
+  it('lists from a subdirectory the corpora that were built at the root', async () => {
+    await omc('build', '--name', 'auth', '--project', root);
+    log.mockClear();
+
+    await omc('list', '--project', subdir);
+
+    expect(log).toHaveBeenCalledWith('auth\t3 observations\tnot primed');
+  });
+
+  it('maps the type and limit options onto the filters, newest first', async () => {
+    await omc('build', '--name', 'dec', '--types', 'decision', '--limit', '1', '--project', root);
+
+    expect(log).toHaveBeenCalledWith('corpus dec: 1 observations');
+    const file = JSON.parse(readFileSync(join(getOmcRoot(root), 'corpora', 'dec.json'), 'utf8'));
+    expect(file.observations.map((o: { title: string }) => o.title)).toEqual(['auth crash']);
+  });
+
+  it('takes a bare end date to mean the whole day', async () => {
+    await omc('build', '--name', 'day', '--date-start', '2026-12-22', '--date-end', '2026-12-22', '--project', root);
+
+    expect(log).toHaveBeenCalledWith('corpus day: 1 observations');
+  });
+
+  it('refuses to run without OMC_OBSERVATIONS=1', async () => {
+    vi.stubEnv('OMC_OBSERVATIONS', '0');
+
+    await omc('build', '--name', 'auth', '--project', root);
+
+    expect(errorLog).toHaveBeenCalledWith('observation corpora are off: set OMC_OBSERVATIONS=1');
+    expect(process.exitCode).toBe(2);
+  });
+
+  it('exits 1 with the message when the limit is outside 1 to 500', async () => {
+    await omc('build', '--name', 'auth', '--limit', '0', '--project', root);
+
+    expect(errorLog).toHaveBeenCalledWith('limit must be 1..500');
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('rebuilds with the filters the corpus was built with when no filter option is given', async () => {
+    await omc('build', '--name', 'auth', '--query', 'auth', '--project', root);
+    fakeClaude('ok');
+
+    await omc('rebuild', 'auth', '--project', root);
+
+    expect(log.mock.calls.flat().join('\n')).toContain('corpus auth: 2 observations, primed');
+  });
+
+  it('primes and queries the corpus session with no tools, MCP servers or settings', async () => {
+    fakeClaude('answer text');
+    await omc('build', '--name', 'auth', '--project', root);
+
+    await omc('prime', 'auth', '--project', root);
+    await omc('query', 'auth', 'why', 'jwt?', '--project', root);
+
+    expect(log).toHaveBeenCalledWith('answer text');
+    const argv = readFileSync(argvFile, 'utf8');
+    expect(argv.split(NO_TOOLS_SESSION.join('\n'))).toHaveLength(3);
+    expect(argv).toContain('--session-id');
+    expect(argv).toContain('--resume');
+  });
+
+  it('exits 1 when the corpus is queried before it is primed', async () => {
+    await omc('build', '--name', 'auth', '--project', root);
+
+    await omc('query', 'auth', 'why', '--project', root);
+
+    expect(errorLog).toHaveBeenCalledWith(expect.stringContaining('not primed'));
+    expect(process.exitCode).toBe(1);
+  });
+});
