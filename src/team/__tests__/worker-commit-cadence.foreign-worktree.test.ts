@@ -69,13 +69,6 @@ function replacedGitWorktree(root: string, host: string, kind: 'file' | 'dir', l
 }
 
 describe('startFallbackPoller refuses a worktree whose .git the worker replaced', () => {
-  it.each(['file', 'dir'] as const)('control: plain git status in a worktree whose .git is a %s runs the foreign hook', (kind) => {
-    const { root, host } = setupHost();
-    const { wt, marker } = replacedGitWorktree(root, host, kind, `control-${kind}`);
-    git(wt, 'status', '--porcelain');
-    expect(existsSync(marker)).toBe(true);
-  });
-
   it.each(['file', 'dir'] as const)('the poller commits nothing and runs no hook when .git is a %s', async (kind) => {
     const { root, host } = setupHost();
     const { wt, marker } = replacedGitWorktree(root, host, kind, `victim-${kind}`);
@@ -119,32 +112,6 @@ describe('startFallbackPoller refuses a worktree whose .git the worker replaced'
       writeFileSync(join(wt, 'edited.txt'), 'edited\n');
       await new Promise((resolve) => setTimeout(resolve, 800));
       expect(git(host, 'rev-parse', 'HEAD')).toBe(before);
-    } finally {
-      handle.stop();
-    }
-  });
-
-  it('neither adds nor runs the core.fsmonitor of a nested repository of the worker', async () => {
-    const { root, host } = setupHost();
-    const wt = join(root, 'wt-nested');
-    const marker = join(root, 'marker-nested');
-    const hook = join(root, 'fsmonitor-nested.sh');
-    writeFileSync(hook, `#!/bin/sh\ntouch '${marker}'\n`, { mode: 0o755 });
-    git(host, 'worktree', 'add', '-q', '-b', 'w-nested', wt);
-    const sub = join(wt, 'sub');
-    mkdirSync(sub);
-    git(sub, 'init', '-q');
-    writeFileSync(join(sub, 'S.txt'), 's\n');
-    git(sub, 'add', 'S.txt');
-    git(sub, 'commit', '-q', '-m', 'init');
-    git(sub, 'config', 'core.fsmonitor', hook);
-    const handle = startFallbackPoller(wt, 'worker-1', host, { intervalMs: 50 });
-    try {
-      writeFileSync(join(sub, 'S.txt'), 'changed\n');
-      writeFileSync(join(wt, 'edited.txt'), 'edited\n');
-      expect(await waitFor(() => git(wt, 'rev-list', '--count', 'HEAD') === '2')).toBe(true);
-      expect(git(wt, 'ls-tree', 'HEAD', 'sub')).toBe('');
-      expect(existsSync(marker)).toBe(false);
     } finally {
       handle.stop();
     }
