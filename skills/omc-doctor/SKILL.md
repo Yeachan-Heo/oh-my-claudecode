@@ -270,6 +270,15 @@ After running all checks, output a report:
 
 ---
 
+## Report for an issue
+
+The user can paste this text into the issue report. The block prints the versions, the install channel, the system, the results of the checks above and the last rows of the crash journal, with paths, addresses and secrets removed; nothing is sent.
+
+```bash
+for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/omc-doctor" "${OMC_PLUGIN_ROOT:-}/skills/omc-doctor"; do [ -f "$H/locate.sh" ] && break; H=; done; [ -n "$H" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] || exit 1; H="$N/oh-my-claude-sisyphus/skills/omc-doctor"; }; . "$H/locate.sh" "${CLAUDE_PLUGIN_ROOT}" || exit 1
+node "$S" report
+```
+
 ## Auto-Fix (if user confirms)
 
 If issues found, ask user: "Would you like me to fix these issues automatically?"

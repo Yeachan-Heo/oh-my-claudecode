@@ -2027,6 +2027,85 @@ const loadCheck = () => {
   }
 };
 
+// == report ==
+// The text for an issue report: the OMC and Claude Code versions, the system, Node, the results of the checks above and the
+// last rows of the crash journal, when there is one. The whole text goes through sanitizeCrashText (scripts/lib/crash-sanitize.mjs),
+// and the sanitized text is printed for the user to paste into the issue. Nothing is sent. A refusal of the sanitizer prints
+// no text, only its reason, and ends with exit code 1.
+const REPORT_CRASH_ROWS = 10;
+// The output of a check as text: the lines it prints are collected, in order, instead of shown; its exit code is kept as it was.
+const collectedOutput = (check) => {
+  const lines = [];
+  const savedLog = console.log;
+  const savedError = console.error;
+  const savedWrite = process.stdout.write;
+  const exitCode = process.exitCode;
+  const collect = (...args) => lines.push(args.join(' '));
+  console.log = collect;
+  console.error = collect;
+  process.stdout.write = (chunk) => {
+    lines.push(String(chunk).replace(/\n$/, ''));
+    return true;
+  };
+  try {
+    check();
+  } catch (failure) {
+    lines.push(`check failed: ${failure && failure.message ? failure.message : String(failure)}`);
+  } finally {
+    console.log = savedLog;
+    console.error = savedError;
+    process.stdout.write = savedWrite;
+    process.exitCode = exitCode;
+  }
+  return lines.join('\n');
+};
+const omcVersion = () => {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(SCRIPT_ROOT, 'package.json'), 'utf8')).version || 'unknown';
+  } catch {
+    return 'unknown';
+  }
+};
+const claudeCodeVersion = () => {
+  const run = childProcess.spawnSync('claude', ['--version'], { encoding: 'utf8', timeout: 10000, windowsHide: true });
+  const first = String(run.stdout ?? '').trim().split('\n')[0];
+  return run.status === 0 && first ? first : 'unknown';
+};
+// The last rows of the crash journal (scripts/lib/crash-log.cjs writes crashes.jsonl in this directory); null when there is none.
+const crashJournalRows = () => {
+  const dir = process.env.OMC_CRASH_LOG_DIR || path.join(home, '.omc', 'state', 'crash');
+  const file = path.join(dir, 'crashes.jsonl');
+  if (!fs.existsSync(file)) return null;
+  return fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).slice(-REPORT_CRASH_ROWS);
+};
+const issueReport = async () => {
+  const { sanitizeCrashText } = await import(new URL('./lib/crash-sanitize.mjs', import.meta.url).href);
+  const rows = crashJournalRows();
+  const checks = [
+    ['Step 1: channel and version', step1],
+    ['CLAUDE.md opt-out', claudeMdOptOut],
+    ['CLAUDE.md version', claudeMdVersion],
+    ['Cache versions', cacheVersions],
+    ['Load check', loadCheck],
+  ];
+  const text = [
+    '## OMC Doctor report',
+    `OMC version: ${omcVersion()}`,
+    `Claude Code: ${claudeCodeVersion()}`,
+    `System: ${os.platform()} ${os.release()} ${os.arch()}`,
+    `Node: ${process.version}`,
+    ...checks.flatMap(([title, check]) => [`### ${title}`, collectedOutput(check)]),
+    ...(rows ? ['### Crash journal, last rows', ...rows] : []),
+  ].join('\n');
+  const clean = sanitizeCrashText(text);
+  if (clean.refused) {
+    console.error(`omc-doctor: the report was not printed, because the sanitizer refused it: ${clean.reason}. Nothing was sent.`);
+    process.exitCode = 1;
+    return;
+  }
+  process.stdout.write(`${clean.text}\n`);
+};
+
 // == dispatch ==
 const COMMANDS = {
   step1,
@@ -2038,19 +2117,18 @@ const COMMANDS = {
   'cache-stale': () => cacheRepair('stale'),
   'contained-fs': containedFs,
   'load-check': loadCheck,
+  report: issueReport,
   guide,
   'secret-scan-hint': secretScanHint,
 };
 const name = process.argv[2];
 if (Object.hasOwn(COMMANDS, name)) {
-  try {
-    COMMANDS[name]();
-  } catch (error) {
+  Promise.resolve().then(() => COMMANDS[name]()).catch((error) => {
     // process.cwd(), and every path.resolve of a relative path, throws ENOENT (uv_cwd) once the working directory is deleted.
     if (!error || error.syscall != 'uv_cwd') throw error;
     console.error('omc-doctor: current directory no longer exists, so a relative path (the configuration directory, a plugin root or an install path that is not absolute) cannot be resolved; change to a directory that exists and run the command again');
     process.exitCode = 1;
-  }
+  });
 } else {
   console.error('omc-doctor.mjs: unknown command ' + JSON.stringify(name) + '; use one of ' + Object.keys(COMMANDS).join(', '));
   process.exitCode = 2;
