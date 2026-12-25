@@ -14,7 +14,7 @@ import { spawn, spawnSync, type SpawnSyncReturns } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync, mkdirSync } from 'node:fs';
 import { basename, join, relative } from 'node:path';
 import { buildContainerRunArgv, type ContainerRuntime } from '../../team/container-launch.js';
-import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
+import { maskHighConfidenceSecrets, maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
 import { sha256Hex } from './check.js';
 import { readConsent, type PrepareContext, type RoundConsent } from './prepare.js';
 
@@ -386,7 +386,9 @@ export interface ScanContext {
 }
 
 /**
- * Names (relative to the round) of PR-produced artifacts in which maskSecrets changes the text. PNG files are skipped.
+ * Names (relative to the round) of PR-produced artifacts in which maskSecrets changes the text. A PNG file is uploaded
+ * as it is, so its bytes are checked too, with the narrow maskHighConfidenceSecrets profile that binary data does not trip:
+ * this finds a secret stored as plain bytes (a tEXt chunk, data appended to the image), not one that shows in the picture.
  * The report's `Verified head`, mutations.json and the per-commit list carry git object ids of the round's own context, and
  * those are let through. Any other 40- or 64-digit hex string is treated as a possible secret.
  */
@@ -396,7 +398,12 @@ export function scanArtifacts(roundDir: string, context: ScanContext): string[] 
   const flagged: string[] = [];
   for (const path of listFiles(roundDir, roundDir)) {
     const name = relative(roundDir, path);
-    if (HOST_FILES.has(name) || path.endsWith('.png')) continue;
+    if (HOST_FILES.has(name)) continue;
+    if (path.endsWith('.png')) {
+      const bytes = readFileSync(path, 'latin1');
+      if (maskHighConfidenceSecrets(bytes) !== bytes) flagged.push(name);
+      continue;
+    }
     const raw = readFileSync(path, 'utf8');
     // Only the host's own nonce line is left out: a line whose value hashes to the gate's nonce hash.
     const text = STRUCTURED_FILES.has(name)
