@@ -3,6 +3,8 @@
 // organization's Letta credits, so the settings are the base URL and the key, both read from the environment. The TypeScript
 // tools import this file too, so the settings are read the same way everywhere.
 
+import { assertAddressNotFromProject } from './project-env.mjs';
+
 export const LETTA_AUTH_MESSAGE = 'Authenticate with Letta Cloud: set LETTA_BASE_URL and LETTA_API_KEY.';
 
 function isLoopbackHost(hostname) {
@@ -11,7 +13,8 @@ function isLoopbackHost(hostname) {
 
 /**
  * The base URL and the key. Both are required; without them the call stops before any request. The base URL is https, or
- * http to a loopback address, and any trailing slash is dropped.
+ * http to a loopback address, and any trailing slash is dropped. An address that project settings set is refused for a key
+ * they do not set.
  */
 export function lettaSettings(env = process.env) {
   const baseUrl = (env.LETTA_BASE_URL ?? '').trim();
@@ -27,6 +30,7 @@ export function lettaSettings(env = process.env) {
   if (url.protocol !== 'https:' && !loopbackHttp) {
     throw new Error('LETTA_BASE_URL must be an https URL or a loopback http URL');
   }
+  assertAddressNotFromProject('LETTA_BASE_URL', 'LETTA_API_KEY', env);
   return { baseUrl: baseUrl.replace(/\/+$/, ''), apiKey };
 }
 

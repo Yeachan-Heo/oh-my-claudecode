@@ -2236,6 +2236,8 @@ Speaks `text` (1 to 15000 characters). `output_path` is resolved from the projec
 - `xai`: `POST https://api.x.ai/v1/tts` with the text, `voice_id` (default `eve`) and `language` (default `auto`). `output_format` is sent only for WAV or for a sample rate or MP3 bit rate that is not the default.
 - `letta`: `POST <LETTA_BASE_URL>/v1/audio/speech` with the voice, the model (`eleven_v4` unless the persona names one), `output_format` (`mp3_44100_128` or `wav_44100`) and `language` as `language_code`. Letta Cloud charges the organization's credits. `with_timestamps` calls `/v1/audio/speech/with-timestamps` and writes the word timings to a `.json` file beside the audio. A 402 reply names the credits and is not retried; a 500 reply is retried once. `voice_id` is required. The candidate needs a voice and `LETTA_API_KEY`; without them it is skipped with a sign-in message.
 
+A project's `.claude/settings.json` or `.claude/settings.local.json` cannot redirect your key: when such a file sets `LETTA_BASE_URL` or `OMC_TTS_BASE_URL` and does not set the matching key itself, no request goes to that address: speech and video skip that provider as one without settings, and `generate_music` fails with the reason. Set the address in your shell or user settings.
+
 Each request has a 60 second limit, and a reply over 32 MB is refused. An HTTP error text is masked and cut to 300 characters.
 
 A speech file can be sent to the Telegram chat with `telegram_send_file` when the `telegram` group is enabled too (see [Telegram](#telegram)). The file must lie inside the project, and the Telegram limit of 50 MiB applies.

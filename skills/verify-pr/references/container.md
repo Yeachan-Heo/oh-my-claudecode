@@ -3,7 +3,7 @@
 `omc verify-pr start --context <context.json>` builds the run with `buildContainerRunArgv` from `src/team/container-launch.ts`:
 
 - `--cap-drop ALL`, `--security-opt no-new-privileges`, `--user <uid>:<gid>` (with podman also `--userns=keep-id`, left out when the caller is root), image `node:22-bookworm`, command `sleep infinity`.
-- One mount: the PR clone at its own path, read-write. Nothing else; no runtime socket and no privileged mode.
+- One mount: the PR clone at its own path (at `/workspace` on a Windows host), read-write. Nothing else; no runtime socket and no privileged mode.
 - Environment: `LANG`, `CI=1` and `HOME=/tmp/home`; `PATH` is the image's own. No `ANTHROPIC_*`, `GH_TOKEN`, `GITHUB_TOKEN` or `*_API_KEY` is passed, and the docker client itself is started without them.
 - The nonce: 32 random bytes written to `$HOME/.omc-verify-nonce` through stdin. The host keeps only its SHA-256 in `boundary-gate.json`.
 - Network: the recipe passes no `--network`, so the container uses the runtime's default network and outbound access is not restricted.
