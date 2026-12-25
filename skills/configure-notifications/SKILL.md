@@ -1050,6 +1050,16 @@ Offer to send a test notification with the new template.
 
 ---
 
+## No chat replies
+
+If replies from Telegram, Discord or Slack do not reach the session:
+
+- At session start, a configured reply listener that did not start prints `Chat replies are not being received: <reason>. Run /oh-my-claudecode:configure-notifications for help.` With no tmux or Herdr, start the session inside tmux or with Herdr.
+- Read the listener log `reply-listener.log` in the OMC state directory.
+- Check the listener with `OMC_CHANNELS_OPS=1 omc channel status --probe`. The `channel` commands are hidden until `OMC_CHANNELS_OPS=1` is set.
+
+No line at session start does not prove the listener is running: it can mean the listener was already running, no reply is configured, or the daemon stopped after it started. Check the status with the command above and read `reply-listener.log` before assuming replies work.
+
 ## Webhook
 
 Generic webhook notifications use the built-in `webhook` platform. It POSTs (or PUTs) a JSON body to one URL.

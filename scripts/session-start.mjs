@@ -3144,7 +3144,19 @@ ${framed}
           const { startReplyListener, buildDaemonConfig } = await import(pathToFileURL(join(pluginRoot, 'dist', 'notifications', 'reply-listener.js')).href);
           const replyConfig = await buildDaemonConfig();
           if (replyConfig) {
-            startReplyListener(replyConfig);
+            // A configured reply needs a visible reason when the listener does not start (no tmux or Herdr, the process could not be created).
+            let startFailure = null;
+            try {
+              const started = startReplyListener(replyConfig);
+              if (started?.success === false) startFailure = [started.message, started.error].filter(Boolean).join(': ');
+            } catch (err) {
+              startFailure = err instanceof Error ? err.message : String(err);
+            }
+            if (startFailure !== null) {
+              const { redactTokens } = await import(pathToFileURL(join(pluginRoot, 'dist', 'notifications', 'redact.js')).href);
+              const reason = redactTokens(String(startFailure || 'unknown error')).slice(0, 200).replace(/\.+$/, '');
+              userMessages.push(`Chat replies are not being received: ${reason}. Run /oh-my-claudecode:configure-notifications for help.`);
+            }
           }
         } catch {
           // Reply listener not available or not configured, skip silently
