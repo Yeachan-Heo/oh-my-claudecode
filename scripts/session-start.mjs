@@ -2062,19 +2062,13 @@ function sendAdvisoryStep(child, step, options, budgetMs) {
 }
 
 // Stale-run and run-reconciliation advisories for one state root, both in one child. Each step has its own budget; a step that fails
-// or times out adds nothing. The child is killed once both steps have settled.
+// or times out adds nothing.
 async function absorbedAdvisoryMessages(location, sessionId) {
-  if (!stepHasBudget(ABSORBED_STEP_BUDGET_MS)) return [];
-  const child = forkAdvisoryChild();
-  try {
-    const results = await Promise.all([
-      sendAdvisoryStep(child, 'stale', { ...location, sessionId }, ABSORBED_STEP_BUDGET_MS),
-      sendAdvisoryStep(child, 'reconcile', location, ABSORBED_STEP_BUDGET_MS),
-    ]);
-    return results.flatMap((result) => (result?.value ? [result.value] : []));
-  } finally {
-    killAdvisoryChild(child);
-  }
+  const results = await Promise.allSettled([
+    runAbsorbedStep('stale', { ...location, sessionId }),
+    runAbsorbedStep('reconcile', location),
+  ]);
+  return results.flatMap((result) => (result.status === 'fulfilled' && result.value ? [result.value] : []));
 }
 
 // The rescan and the wiki index share one write child. The child is kept for wiki only when the rescan answers within its budget.
