@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import type { ArchiveEntry, OpenArchive } from '../../archive-reader.js';
-import { parseXml, readOoxml } from '../ooxml.js';
+import { readOoxml } from '../ooxml.js';
+import { renderUnits } from '../units.js';
+import { parseXml } from '../xml.js';
 
 /** A zip-like package of the given parts, as readOoxml sees it: entries by path, with their sizes and bytes. */
 function packageOf(parts: Record<string, string>): OpenArchive {
@@ -25,6 +27,12 @@ function stylesPart(styles: number): string {
   return `<w:styles>${'<w:style/>'.repeat(styles)}</w:styles>`;
 }
 
+/** The Markdown of the whole document. */
+async function textOfPackage(archive: OpenArchive, elementLimit: number): Promise<string> {
+  const doc = await readOoxml(archive, 'docx', elementLimit);
+  return renderUnits(doc, 0, doc.units.length);
+}
+
 describe('OOXML element budget of a package', () => {
   it('reads a worksheet of 1.05 million elements, as a normal worksheet is read', () => {
     // A 16 MB worksheet holds about this many cells, so a part this size must not be refused.
@@ -37,14 +45,14 @@ describe('OOXML element budget of a package', () => {
     // The document of 4 paragraphs holds 14 elements, more than the budget of 10.
     const archive = packageOf({ 'word/document.xml': documentPart(4) });
 
-    await expect(readOoxml(archive, 'docx', 1_000_000, 10)).rejects.toThrow(/too large/);
+    await expect(textOfPackage(archive, 10)).rejects.toThrow(/too large/);
   });
 
   it('reads one part of exactly the budget, so the budget itself is not refused', async () => {
     // The document of 3 paragraphs holds 11 elements: exactly the budget.
     const archive = packageOf({ 'word/document.xml': documentPart(3) });
 
-    await expect(readOoxml(archive, 'docx', 1_000_000, 11)).resolves.toContain('x');
+    await expect(textOfPackage(archive, 11)).resolves.toContain('x');
   });
 
   it('refuses two parts that are each within the budget but together exceed it', async () => {
@@ -54,7 +62,7 @@ describe('OOXML element budget of a package', () => {
       'word/styles.xml': stylesPart(4),
     });
 
-    await expect(readOoxml(archive, 'docx', 1_000_000, 10)).rejects.toThrow(/too large/);
+    await expect(textOfPackage(archive, 10)).rejects.toThrow(/too large/);
   });
 
   it('reads two parts whose elements add up to exactly the budget', async () => {
@@ -64,6 +72,6 @@ describe('OOXML element budget of a package', () => {
       'word/styles.xml': stylesPart(1),
     });
 
-    await expect(readOoxml(archive, 'docx', 1_000_000, 10)).resolves.toContain('x');
+    await expect(textOfPackage(archive, 10)).resolves.toContain('x');
   });
 });

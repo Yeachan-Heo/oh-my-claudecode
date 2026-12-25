@@ -84,6 +84,8 @@ export async function startServe(options: ServeOptions): Promise<ServeHandle> {
 class ServeApp {
   private readonly runs = new Map<string, Run>();
   private readonly named = new Map<string, NamedSession>();
+  /** Set by close(): a session that finishes starting after this is closed at once, and no run starts on it. */
+  private closed = false;
 
   constructor(
     private readonly token: string,
@@ -126,6 +128,7 @@ class ServeApp {
 
   /** Ends the sessions and the listening socket, and drops the open connections. */
   async close(server: Server): Promise<void> {
+    this.closed = true;
     // A running turn is interrupted first, so the SDK does not keep working after the server is gone.
     for (const run of this.runs.values()) if (run.state === 'running') void run.session.cancel().catch(() => undefined);
     for (const entry of this.named.values()) {
@@ -147,21 +150,52 @@ class ServeApp {
 
   private async createRun(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const body = await readJson(req);
+    if (this.closed) throw new HttpError(503, 'server_closing', 'the server is closing');
     const prompt = requireString(body, 'prompt');
     const sessionName = optionalString(body, 'session');
-    const session = sessionName === undefined ? new AgentSession({ cwd: this.cwd }) : this.namedSession(sessionName);
+    const { session, created } =
+      sessionName === undefined ? { session: await this.startSession(), created: true } : await this.namedSession(sessionName);
+    // A client that left while the session started gets no run. A session this request started is closed;
+    // a resumed one stays, since someone else may be using it.
+    if (res.destroyed) {
+      if (created) this.discardSession(session, sessionName);
+      return;
+    }
     if (session.busy) throw new HttpError(409, 'session_busy', 'the session is running a prompt');
+    if (sessionName !== undefined) clearTimeout(this.named.get(sessionName)?.idle);
     const run = this.startRun(session, prompt, sessionName);
     send(res, 202, { run_id: run.id, ...(sessionName !== undefined ? { session: sessionName } : {}) });
   }
 
-  private namedSession(name: string): AgentSession {
+  /** Returns the named session and whether this call started it. The idle timer is cleared only once a run is started. */
+  private async namedSession(name: string): Promise<{ session: AgentSession; created: boolean }> {
     const existing = this.named.get(name);
-    if (existing) clearTimeout(existing.idle);
-    if (existing && !existing.session.finished) return existing.session;
-    const session = new AgentSession({ cwd: this.cwd });
+    if (existing && !existing.session.finished) return { session: existing.session, created: false };
+    const session = await this.startSession();
+    // Two requests may start the same name while the session loads: the first one registered wins.
+    const raced = this.named.get(name);
+    if (raced && !raced.session.finished) {
+      session.close();
+      return { session: raced.session, created: false };
+    }
     this.named.set(name, { session });
+    return { session, created: true };
+  }
+
+  /** Starts a session for a request. If the server closed while it started, the session is closed and the request fails. */
+  private async startSession(): Promise<AgentSession> {
+    const session = await AgentSession.start({ cwd: this.cwd });
+    if (this.closed) {
+      session.close();
+      throw new HttpError(503, 'server_closing', 'the server is closing');
+    }
     return session;
+  }
+
+  /** Closes a session that no run uses, and removes it from the named sessions if it is registered there. */
+  private discardSession(session: AgentSession, sessionName: string | undefined): void {
+    if (sessionName !== undefined && this.named.get(sessionName)?.session === session) this.named.delete(sessionName);
+    session.close();
   }
 
   private startRun(session: AgentSession, prompt: string, sessionName: string | undefined): Run {
@@ -261,7 +295,12 @@ class ServeApp {
     const model = typeof body.model === 'string' ? body.model : 'omc';
     const id = `chatcmpl-${randomUUID()}`;
     const created = Math.floor(Date.now() / 1000);
-    const session = new AgentSession({ cwd: this.cwd });
+    const session = await this.startSession();
+    // A client that left while the session started gets no turn: its close event has already passed.
+    if (res.destroyed) {
+      session.close();
+      return;
+    }
     // A client that goes away stops its turn: nobody reads the rest of it.
     res.on('close', () => {
       if (!res.writableFinished) void session.cancel().catch(() => undefined);

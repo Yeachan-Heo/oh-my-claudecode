@@ -61,7 +61,12 @@ describe('permissions, cancel and modes (06.3)', () => {
     expect(requests).toHaveLength(1);
     expect(requests[0].sessionId).toBe(sessionId);
     expect(requests[0].toolCall.toolCallId).toBe('t9');
-    expect(requests[0].options.map((option: Message) => option.kind)).toEqual(['allow_once', 'reject_once']);
+    expect(requests[0].options.map((option: Message) => option.kind)).toEqual([
+      'allow_once',
+      'reject_once',
+      'allow_always',
+      'reject_always',
+    ]);
     expect(verdict).toMatchObject({ behavior: 'deny' });
     await agent.close();
   });

@@ -27,6 +27,8 @@ function makeConfig(cwd: string): StartTeamV2Config {
   };
 }
 
+const trackRecordEntry = (completions: number) => ({ completions, failures: 0, reopened: 0, total_ms: 0 });
+
 describe('resolveTeamStartupPlan', () => {
   it('assigns each role-matched task to the worker with that role', () => {
     const cwd = mkdtempSync(join(tmpdir(), 'omc-startup-plan-'));
@@ -34,6 +36,69 @@ describe('resolveTeamStartupPlan', () => {
 
     expect(plan.startupByWorker.get('worker-1')).toBe(0);
     expect(plan.startupByWorker.get('worker-2')).toBe(1);
+  });
+
+  it('reads a worker trust under the role its startup task stores it with, not the configured role', () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'omc-startup-plan-'));
+    const config: StartTeamV2Config = {
+      teamName: 'startup-plan',
+      workerCount: 2,
+      agentTypes: ['codex'],
+      tasks: [
+        { subject: 'Implement parser', description: 'Add the parser.' },
+        { subject: 'Implement lexer', description: 'Add the lexer.' },
+      ],
+      workerRoles: ['codex', 'codex'],
+      cwd,
+    };
+    const plan = resolveTeamStartupPlan(config, {
+      ...deps,
+      routing: { profiles: {}, trackRecord: { 'codex:executor': trackRecordEntry(11) } },
+    });
+
+    expect(plan.startupAssignments.get('worker-1')?.role).toBe('executor');
+    expect(plan.workerTrust.get('worker-1')).toBe('proven');
+  });
+
+  it('reads a worker trust under the CLI its startup task is routed to', () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'omc-startup-plan-'));
+    const config: StartTeamV2Config = {
+      teamName: 'startup-plan',
+      workerCount: 1,
+      agentTypes: ['codex'],
+      tasks: [{ subject: 'Implement parser', description: 'Add the parser.', role: 'executor' }],
+      cwd,
+    };
+    const plan = resolveTeamStartupPlan(config, {
+      ...deps,
+      pluginConfig: { team: { roleRouting: { executor: { provider: 'claude' } } } },
+      routing: { profiles: {}, trackRecord: { 'claude:executor': trackRecordEntry(11) } },
+    });
+
+    expect(plan.startupAssignments.get('worker-1')?.agentType).toBe('claude');
+    expect(plan.workerTrust.get('worker-1')).toBe('proven');
+  });
+
+  it.each([
+    ['without track record', undefined],
+    ['with track record', { profiles: {}, trackRecord: {} }],
+  ])('allocates by configured role when tasks are listed in reverse order, %s', (_label, routing) => {
+    const cwd = mkdtempSync(join(tmpdir(), 'omc-startup-plan-'));
+    const config: StartTeamV2Config = {
+      teamName: 'startup-plan',
+      workerCount: 2,
+      agentTypes: ['codex'],
+      tasks: [
+        { subject: 'Review parser', description: 'Review the parser.', role: 'reviewer' },
+        { subject: 'Implement parser', description: 'Add the parser.', role: 'executor' },
+      ],
+      workerRoles: ['executor', 'reviewer'],
+      cwd,
+    };
+    const plan = resolveTeamStartupPlan(config, { ...deps, routing });
+
+    expect(plan.startupByWorker.get('worker-2')).toBe(0);
+    expect(plan.startupByWorker.get('worker-1')).toBe(1);
   });
 
   it('has no side effects: it creates no team state under cwd', () => {

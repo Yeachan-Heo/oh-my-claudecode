@@ -135,7 +135,7 @@ import type { SessionEndInput } from "./session-end/index.js";
 import type { StopContext } from "./todo-continuation/index.js";
 // Security: wrap untrusted file content to prevent prompt injection
 import { wrapUntrustedFileContent } from "../agents/prompt-helpers.js";
-import { isOffRecordEgress } from "../../scripts/lib/off-record-gate.mjs";
+import { isOffRecordEgress, offRecordMarkedSync } from "../../scripts/lib/off-record-gate.mjs";
 import { setJudgmentSessionId } from "./jev/resolver.js";
 import {
   isHookShadowEnabled,
@@ -1323,6 +1323,11 @@ function bashSubstitutionBodies(command: string): string[] {
 
 const WORKER_BASH_MAX_DEPTH = 8;
 
+/** The calls whose command text the team-worker guard reads: Bash, and Monitor when it carries a command string. */
+function isShellCommandCall(toolName: string | undefined, toolInput: unknown): boolean {
+  return toolName === "Bash" || (toolName === "Monitor" && typeof (toolInput as { command?: unknown } | undefined)?.command === "string");
+}
+
 /**
  * Returns why the team worker may not run `command`, or null. `depth` counts the texts this command is nested in. `quotedWord`
  * marks text read from a quoted word (`watch 'CMD'`, `git commit -m "TEXT"`): it may be data, so a command with an unknown
@@ -1570,7 +1575,7 @@ function getPromptText(input: HookInput): string {
 }
 
 function isExplicitAskSlashInvocation(promptText: string): boolean {
-  return /^\s*\/(?:oh-my-claudecode:)?ask\s+(?:claude|codex|gemini|antigravity|agy|grok|cursor|muse)\b/i.test(promptText);
+  return /^\s*\/(?:oh-my-claudecode:)?ask\s+(?:claude|codex|gemini|antigravity|agy|grok|cursor|muse|copilot)\b/i.test(promptText);
 }
 
 function activateRalplanStartupState(directory: string, sessionId?: string): void {
@@ -2020,8 +2025,9 @@ async function processKeywordDetector(input: HookInput): Promise<HookOutput> {
     }
   }
 
-  // Wake OpenClaw gateway for keyword-detector (non-blocking, fires for all prompts)
-  if (input.sessionId) {
+  // Wake OpenClaw gateway for keyword-detector (non-blocking, fires for all prompts). The off-record command
+  // prompt itself sends nothing, so the prompt is passed to the gate; the wake gate sees no prompt.
+  if (input.sessionId && !isOffRecordEgress({ sessionId: input.sessionId, prompt: promptText })) {
     _openclaw.wake("keyword-detector", {
       sessionId: input.sessionId,
       projectPath: directory,
@@ -2245,7 +2251,8 @@ async function processPersistentMode(input: HookInput): Promise<HookOutput> {
         if (shouldWakeOpenClawOnStop(stateDir, sessionId, idleRepoState)) {
           _openclaw.wake("stop", { sessionId, projectPath: directory });
         }
-        if (shouldSendIdleNotification(stateDir, sessionId, idleRepoState)) {
+        // An off-record session sends no idle notification and records no cooldown for it.
+        if (!isOffRecordEgress({ sessionId }) && shouldSendIdleNotification(stateDir, sessionId, idleRepoState)) {
           recordIdleNotificationSent(stateDir, sessionId, idleRepoState);
           dispatchNotificationInBackground("session-idle", {
             sessionId,
@@ -2335,11 +2342,14 @@ async function processSessionStart(input: HookInput): Promise<HookOutput> {
   const { checkIncompleteTodos } = await import("./todo-continuation/index.js");
   const { buildAgentsOverlay } = await import("./agents-overlay.js");
 
-  // Trigger silent auto-update check (non-blocking, checks config internally)
-  initSilentAutoUpdate();
+  // An off-record session sends nothing: the marker is read once and gates the auto-update check, the notification, the OpenClaw wake and the reply listener below.
+  const offRecord = offRecordMarkedSync(sessionId);
 
-  // Send session-start notification (non-blocking, swallows errors)
-  if (sessionId) {
+  // Trigger silent auto-update check (non-blocking, checks config internally)
+  if (!offRecord) initSilentAutoUpdate();
+
+  // Send session-start notification and wake OpenClaw gateway (non-blocking, swallows errors)
+  if (sessionId && !offRecord) {
     dispatchNotificationInBackground("session-start", {
       sessionId,
       projectPath: directory,
@@ -2350,7 +2360,7 @@ async function processSessionStart(input: HookInput): Promise<HookOutput> {
   }
 
   // Start reply listener daemon if configured (non-blocking, swallows errors)
-  if (sessionId) {
+  if (sessionId && !offRecord) {
     Promise.all([
       import("../notifications/reply-listener.js"),
       import("../notifications/config.js"),
@@ -2721,7 +2731,7 @@ function processPreToolUse(input: HookInput): HookOutput {
       };
     }
 
-    if (input.toolName === "Bash") {
+    if (isShellCommandCall(input.toolName, input.toolInput)) {
       const command =
         (input.toolInput as { command?: string } | undefined)?.command ?? "";
       const reason = workerBashBlockReason(command);
@@ -2910,7 +2920,7 @@ function processPreToolUse(input: HookInput): HookOutput {
 
   // Notify when AskUserQuestion is about to execute (issue #597)
   // Fire-and-forget: notify users that input is needed BEFORE the tool blocks
-  if (input.toolName === "AskUserQuestion" && input.sessionId) {
+  if (input.toolName === "AskUserQuestion" && input.sessionId && !isOffRecordEgress({ sessionId: input.sessionId })) {
     _notify.askUserQuestion(input.sessionId, directory, input.toolInput);
     // Wake OpenClaw gateway for ask-user-question (non-blocking)
     _openclaw.wake("ask-user-question", {
@@ -2974,8 +2984,8 @@ function processPreToolUse(input: HookInput): HookOutput {
   }
 
   // Notify when a new agent is spawned via Task tool (issue #761)
-  // Fire-and-forget: verbosity filtering is handled inside notify()
-  if (isDelegationToolName(input.toolName) && input.sessionId) {
+  // Fire-and-forget: verbosity filtering is handled inside notify(); an off-record session sends nothing.
+  if (isDelegationToolName(input.toolName) && input.sessionId && !isOffRecordEgress({ sessionId: input.sessionId })) {
     const taskInput = input.toolInput as
       | {
           subagent_type?: string;

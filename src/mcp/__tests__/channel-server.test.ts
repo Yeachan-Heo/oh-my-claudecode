@@ -456,6 +456,23 @@ describe('omc-channel server', () => {
     expect(existsSync(join(inbox, 'b.json'))).toBe(true);
   });
 
+  it('delivers the other entries when a stranded claim cannot be released', async () => {
+    const { server, received } = await connect();
+    const exited = spawnSync(process.execPath, ['-e', '']).pid as number;
+    // The claim is released to stuck.json; a directory of that name makes the rename fail.
+    mkdirSync(join(inbox, 'stuck.json'));
+    writeFileSync(join(inbox, `stuck.json.${exited}-0123456789ab.claim`), JSON.stringify({ content: 'stranded', meta: { kind: 'note' } }));
+    writeFileSync(join(inbox, 'a.json'), JSON.stringify({ content: 'fine', meta: { kind: 'note' } }));
+
+    await deliverChannelInbox(server, inbox).catch(() => undefined);
+
+    expect(received).toHaveLength(1);
+    // The release failed, so the claim stays in the inbox under its claim name, which no poll lists.
+    expect(readdirSync(inbox).filter((name) => name.includes('.claim'))).toEqual([`stuck.json.${exited}-0123456789ab.claim`]);
+    // The directory named stuck.json is an inbox entry of its own: it cannot be read, so it moves to done/ unsent, as in 'keeps delivering the inbox when an entry cannot be read'.
+    expect(readdirSync(join(inbox, 'done')).sort()).toEqual(['a.json', 'stuck.json']);
+  });
+
   it('keeps delivering the inbox when a stranded claim cannot be put back', async () => {
     const { server, received } = await connect();
     writeFileSync(join(inbox, `bad.json.${NO_PROCESS}-0123456789ab.claim`), JSON.stringify({ content: 'stuck', meta: { kind: 'note' } }));

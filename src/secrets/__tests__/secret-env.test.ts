@@ -38,7 +38,7 @@ afterEach(() => {
 });
 
 describe('the store is out of reach of the MCP file, patch and folder tools', () => {
-  const FILE_TOOL_NAMES = ['text_read', 'text_edit', 'archive_read', 'sqlite_read', 'binary_open', 'telegram_send_file', 'conflict_list', 'conflict_resolve', 'mcp__t__text_read', 'mcp__plugin_oh-my-claudecode_t__text_edit'];
+  const FILE_TOOL_NAMES = ['text_read', 'text_edit', 'archive_read', 'sqlite_read', 'binary_open', 'telegram_send_file', 'conflict_list', 'conflict_resolve', 'mcp__t__text_read', 'mcp__plugin_oh-my-claudecode_t__text_edit', 'mcp__t__conflict_resolve'];
   let project: string;
   let storeFile: string;
 
@@ -74,16 +74,42 @@ describe('the store is out of reach of the MCP file, patch and folder tools', ()
     expect(denial(tool, patch('*** Add File: notes.txt', '+ok'))).toBeNull();
   });
 
+  it.each(['edit_file', 'mcp__t__edit_file', 'mcp__plugin_oh-my-claudecode_t__edit_file'])('refuses %s when a section names the store file, as a header, an open or a move', (tool) => {
+    const edit = (...lines: string[]) => ({ input: lines.join('\n') });
+    expect(denial(tool, edit('[../omc/secrets/store.json#AB12]', 'REM'))).not.toBeNull();
+    expect(denial(tool, edit(`[${storeFile}#AB12]`, 'REM'))).not.toBeNull();
+    expect(denial(tool, edit('@@:open ../omc/secrets/store.json', '@@:find', 'x', '@@:rep', 'y'))).not.toBeNull();
+    expect(denial(tool, edit('[notes.txt#AB12]', `MV "${storeFile}"`))).not.toBeNull();
+  });
+
+  it.each(['edit_file', 'mcp__t__edit_file', 'mcp__plugin_oh-my-claudecode_t__edit_file'])('allows %s on sections that name ordinary files of the project', (tool) => {
+    expect(denial(tool, { input: '[notes.txt#AB12]\nREM\n@@:open notes.txt\n@@:find\nx\n@@:rep\ny' })).toBeNull();
+    expect(denial(tool, { input: '[notes.txt#AB12]\nMV "moved.txt"\nREM' })).toBeNull();
+  });
+
+  it.each([['jq_query', 'file'], ['mcp__t__jq_query', 'file'], ['test_report_import', 'relativePath'], ['mcp__t__test_report_import', 'relativePath']])('refuses %s on the store file in its %s field, by absolute and by relative path', (tool, field) => {
+    expect(denial(tool, { [field]: storeFile })).not.toBeNull();
+    expect(denial(tool, { [field]: '../omc/secrets/store.json' })).not.toBeNull();
+  });
+
+  it.each([['jq_query', 'file'], ['mcp__t__jq_query', 'file'], ['test_report_import', 'relativePath'], ['mcp__t__test_report_import', 'relativePath']])('allows %s on an ordinary file of the project in its %s field', (tool, field) => {
+    expect(denial(tool, { [field]: 'notes.txt' })).toBeNull();
+    expect(denial(tool, { [field]: join(project, 'notes.txt') })).toBeNull();
+  });
+
   it('refuses a folder that holds the store file or lies in the store folder', () => {
     expect(denial('artifact_publish', { dir: home, provider: 's3' })).not.toBeNull();
     expect(denial('artifact_publish', { dir, provider: 's3' })).not.toBeNull();
     expect(denial('repo_map', { path: home })).not.toBeNull();
     expect(denial('mcp__t__repo_map', { path: dir })).not.toBeNull();
+    expect(denial('mcp__t__store_add', { label: 'x', path: home })).not.toBeNull();
+    expect(denial('store_add', { label: 'x', path: storeFile })).not.toBeNull();
   });
 
   it('allows a folder that neither holds the store file nor lies in the store folder', () => {
     expect(denial('artifact_publish', { dir: project, provider: 's3' })).toBeNull();
     expect(denial('repo_map', { path: project })).toBeNull();
+    expect(denial('store_add', { label: 'x', path: 'notes.txt' })).toBeNull();
   });
 });
 

@@ -1,4 +1,11 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+
+// The handoff gate holds a notification only while the screen is unlocked; pin the screen state so the test does not
+// depend on the machine's display session.
+vi.mock("../../lib/presence.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../lib/presence.js")>();
+  return { ...actual, readScreenLock: () => ({ state: "unlocked" }) };
+});
 import type { NotificationConfig } from "../../notifications/types.js";
 
 // One fake Telegram endpoint: every https.request is recorded with its path and the text written to it.
@@ -427,7 +434,9 @@ describe("notifyCommand", () => {
     registerPlatform({ id: "pair-chat", send: async () => ({ platform: "pair-chat", success: true }) });
     const paths = pairingPaths("pair-chat");
     try {
-      const { code } = issuePairingCode("pair-chat", "alice", paths);
+      const issued = issuePairingCode("pair-chat", "alice", paths);
+      if (!issued) throw new Error("pairing code was not issued");
+      const { code } = issued;
 
       await notifyCommand().parseAsync(["pair", "approve", "pair-chat", code], { from: "user" });
 

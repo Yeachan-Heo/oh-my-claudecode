@@ -24,7 +24,7 @@ beforeEach(() => {
 
 describe('AgentSession steer (06.6)', () => {
   it('a steered message belongs to the running turn, which ends at the result of the last message', async () => {
-    const session = new AgentSession({ cwd: mkdtempSync(join(tmpdir(), 'omc-engine-')) });
+    const session = await AgentSession.start({ cwd: mkdtempSync(join(tmpdir(), 'omc-engine-')) });
     const texts: string[] = [];
     const done = session.prompt('first', {
       onEvent: (event) => {
@@ -55,7 +55,7 @@ describe('AgentSession steer (06.6)', () => {
         absorbed.push(...control.takeQueued());
         yield resultMessage('s');
       })) as typeof query);
-    const session = new AgentSession({ cwd: mkdtempSync(join(tmpdir(), 'omc-engine-')) });
+    const session = await AgentSession.start({ cwd: mkdtempSync(join(tmpdir(), 'omc-engine-')) });
     const texts: string[] = [];
     const done = session.prompt('tool', {
       onEvent: (event) => {
@@ -85,7 +85,7 @@ describe('AgentSession steer that the turn ends before sending', () => {
         await control.interrupted;
         yield resultMessage('s', 'error_during_execution');
       })) as typeof query);
-    const session = new AgentSession({ cwd: mkdtempSync(join(tmpdir(), 'omc-engine-')) });
+    const session = await AgentSession.start({ cwd: mkdtempSync(join(tmpdir(), 'omc-engine-')) });
     const events: AgentEvent[] = [];
     const done = session.prompt('first', {
       onEvent: (event) => {
@@ -107,7 +107,7 @@ describe('AgentSession steer that the turn ends before sending', () => {
         yield assistantText('s', 'one');
         yield resultMessage('s', 'error_max_turns');
       })) as typeof query);
-    const session = new AgentSession({ cwd: mkdtempSync(join(tmpdir(), 'omc-engine-')) });
+    const session = await AgentSession.start({ cwd: mkdtempSync(join(tmpdir(), 'omc-engine-')) });
     const events: AgentEvent[] = [];
     const done = session.prompt('first', {
       onEvent: (event) => {
@@ -127,11 +127,11 @@ describe('AgentSession steer that the turn ends before sending', () => {
 });
 
 describe('AgentSession tool server', () => {
-  it('gives two sessions in one directory their own tool server, with the same tools', () => {
+  it('gives two sessions in one directory their own tool server, with the same tools', async () => {
     vi.mocked(query).mockClear();
     const cwd = mkdtempSync(join(tmpdir(), 'omc-engine-tools-'));
-    const first = new AgentSession({ cwd });
-    const second = new AgentSession({ cwd });
+    const first = await AgentSession.start({ cwd });
+    const second = await AgentSession.start({ cwd });
 
     const [firstServer, secondServer] = vi.mocked(query).mock.calls.map(
       ([params]) => (params.options?.mcpServers as unknown as Record<string, ToolServer>).t,
@@ -152,7 +152,7 @@ describe('AgentSession turn results', () => {
       makeQuery(params as never, async function* () {
         yield resultMessage('s', 'error_during_execution');
       })) as typeof query);
-    const session = new AgentSession({ cwd: mkdtempSync(join(tmpdir(), 'omc-engine-')) });
+    const session = await AgentSession.start({ cwd: mkdtempSync(join(tmpdir(), 'omc-engine-')) });
 
     await expect(session.prompt('go', handlers)).rejects.toMatchObject({ code: 'ACP_TURN_FAILED' });
     session.close();
@@ -163,7 +163,7 @@ describe('AgentSession turn results', () => {
       makeQuery(params as never, async function* () {
         yield resultMessage('s', 'success', { is_error: true, result: 'Invalid API key' });
       })) as typeof query);
-    const session = new AgentSession({ cwd: mkdtempSync(join(tmpdir(), 'omc-engine-')) });
+    const session = await AgentSession.start({ cwd: mkdtempSync(join(tmpdir(), 'omc-engine-')) });
 
     await expect(session.prompt('go', handlers)).rejects.toThrow('the turn failed: Invalid API key');
     session.close();

@@ -29,6 +29,8 @@ const respond = async function* () {
 };
 
 beforeEach(() => {
+  // A temp cwd has no state of its own; pin the state root so session records never land in the shared home.
+  vi.stubEnv('OMC_STATE_DIR', mkdtempSync(join(tmpdir(), 'omc-acp-agent-state-')));
   vi.mocked(query).mockImplementation(((params: Parameters<typeof query>[0]) =>
     makeQuery(params as never, respond)) as typeof query);
 });

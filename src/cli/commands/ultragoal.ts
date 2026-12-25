@@ -1,4 +1,19 @@
 import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { readPublicBoundarySettings } from '../../../scripts/lib/public-boundary.mjs';
+import {
+  applyHumanReward,
+  applyRefusal,
+  parseRewardArgs,
+  previewHumanReward,
+  readHumanRewards,
+  RewardError,
+  type PublicTextSettings,
+} from '../../features/decision-write/reward.js';
+import { getClaudeConfigDir } from '../../utils/config-dir.js';
+import { quotaHorizonEnabled } from '../../../scripts/lib/quota-horizon.mjs';
+import { usageSummaryOf, type UsageSummary, type UsageTotals } from '../../features/usage-ledger/index.js';
+import { getOmcRoot } from '../../lib/worktree-paths.js';
 import {
   ClaudeGoalSnapshotError,
   formatClaudeGoalReconciliation,
@@ -27,6 +42,7 @@ import {
   ULTRAGOAL_DONE_LINE,
   UltragoalError,
 } from '../../ultragoal/artifacts.js';
+import { inspectUltragoal } from '../../ultragoal/inspect.js';
 import { buildValidationPlan, type ValidationLevel } from '../../ultragoal/validation-policy.js';
 
 export const ULTRAGOAL_HELP = `omc ultragoal - Durable repo-native multi-goal workflow with Claude Code /goal handoff
@@ -45,7 +61,10 @@ Usage:
   omc ultragoal checkpoint --goal-id <id> --status <complete|failed|blocked> [--evidence <text>] [--claude-goal-json <json-or-path>] [--quality-gate-json <json-or-path>] [--strict] [--plan-id <id>] [--json]
   omc ultragoal validation-plan [--base <ref>] [--risk <low|medium|high>] [--json]
   omc ultragoal status [--claude-goal-json <json-or-path>] [--plan-id <id>] [--json]
+  omc ultragoal inspect [--plan-id <id>] [--json]   (needs OMC_ULTRAGOAL_INSPECT=1)
   omc ultragoal list-plans [--json]
+  omc ultragoal reward preview --goal-id <id> --target <goal_started ts> --reward <n> --reason <text> [--decision <text>] [--follow-up <text>] [--plan-id <id>] [--json]
+  omc ultragoal reward apply --preview-id <id> <the same options as preview> [--plan-id <id>] [--json]   (terminal only; exit 2 under an agent)
 
 Aliases:
   create -> create-goals, complete|next|start-next -> complete-goals
@@ -81,6 +100,7 @@ Claude /goal integration:
 Environment:
   OMC_ULTRAGOAL_MAX_CANDIDATES=<n>  create-goals without --goal refuses a brief whose loose
     list yields more than <n> goals (unset or 0: no limit). Explicit --goal values are not limited.
+  OMC_ULTRAGOAL_INSPECT=1           enables inspect: a read-only check of goals.json against ledger.jsonl (exit 1 on findings).
   OMC_ULTRAGOAL_MAX_REVIEW_BLOCKERS=<n>  record-review-blockers refuses once <n> goals of the plan are review_blocked
     (unset, empty or 0: no limit; a value that is not digits only, negatives included, is invalid: no limit with a warning).
     Past the limit the refused findings stay in the ledger; hand the remaining blockers to the user, who ends the goal
@@ -127,6 +147,12 @@ function readRepeated(args: readonly string[], flag: string): string[] {
   return values;
 }
 
+/** The public-boundary settings of the configuration: the organization markers and the allowed private documentation URLs. */
+function publicTextSettings(): PublicTextSettings {
+  const settings = readPublicBoundarySettings(join(getClaudeConfigDir(), '.omc-config.json'));
+  return { orgMarkers: settings.orgMarkers, allowedUrls: settings.allowPrivateDocUrls };
+}
+
 function parseGoalArg(raw: string): { title?: string; objective: string; tokenBudget?: number } {
   const [title, ...rest] = raw.split('::');
   if (rest.length === 0) return { objective: raw.trim() };
@@ -140,7 +166,7 @@ async function readStdin(): Promise<string> {
 }
 
 function positionalText(args: readonly string[]): string {
-  const valueTaking = new Set(['--brief', '--brief-file', '--goal', '--goal-id', '--status', '--evidence', '--rationale', '--kind', '--child', '--order', '--classification', '--claude-goal-json', '--claude-goal-mode', '--title', '--objective', '--quality-gate-json', '--plan-id']);
+  const valueTaking = new Set(['--brief', '--brief-file', '--goal', '--goal-id', '--status', '--evidence', '--rationale', '--kind', '--child', '--order', '--classification', '--claude-goal-json', '--claude-goal-mode', '--title', '--objective', '--quality-gate-json', '--plan-id', '--basis']);
   const words: string[] = [];
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
@@ -161,6 +187,16 @@ function normalizeClaudeGoalMode(raw: string | undefined): 'aggregate' | 'per_st
   if (raw === 'aggregate') return 'aggregate';
   if (raw === 'per-story' || raw === 'per_story') return 'per_story';
   throw new UltragoalError('Invalid --claude-goal-mode; expected aggregate or per-story.');
+}
+
+function formatUsageLine(label: string, totals: UsageTotals): string {
+  const cost = totals.costUsd === null ? 'cost n/a' : `cost $${totals.costUsd.toFixed(4)}${totals.costPartial ? ' (partial)' : ''}`;
+  return `${label}: input ${totals.input}, output ${totals.output}, cache creation ${totals.cacheCreation}, cache read ${totals.cacheRead}, ${cost}, ${totals.durationMs} ms`;
+}
+
+function printUsage(usage: UsageSummary): void {
+  for (const [goalId, totals] of Object.entries(usage.goals)) console.log(formatUsageLine(`usage ${goalId}`, totals));
+  console.log(formatUsageLine('usage total', usage.total));
 }
 
 function printStatus(plan: Awaited<ReturnType<typeof readUltragoalPlan>>): void {
@@ -264,16 +300,63 @@ export async function ultragoalCommand(args: string[]): Promise<void> {
         })
         : null;
       const blockerClassification = await lastBlockerClassification(cwd, planId);
-      if (json) printJson({ plan, summary: summarizeUltragoalPlan(plan), reconciliation, blockerClassification });
+      const usage = await usageSummaryOf(getOmcRoot(cwd), { pricingFile: process.env.OMC_PRICING_FILE || undefined });
+      if (json) printJson({ plan, summary: summarizeUltragoalPlan(plan), reconciliation, blockerClassification, usage_summary: usage });
       else {
         printStatus(plan);
+        for (const reward of await readHumanRewards(cwd, planId)) {
+          console.log(`human reward ${reward.goal_id}: ${reward.reward} (${reward.reason_summary})`);
+        }
         if (blockerClassification) {
           const state = blockerClassification.valid ? 'current' : 'stale: a later event changed the goal';
           console.log(`blocker classification: ${blockerClassification.classification} for ${blockerClassification.goalId} (${state}): ${blockerClassification.evidence}`);
         }
+        printUsage(usage);
         if (reconciliation && !reconciliation.ok) console.log(`claude goal warning: ${formatClaudeGoalReconciliation(reconciliation)}`);
         else if (reconciliation?.warnings.length) console.log(`claude goal warning: ${formatClaudeGoalReconciliation(reconciliation)}`);
       }
+      return;
+    }
+
+    if (command === 'reward') {
+      const parsed = parseRewardArgs(rest);
+      if (parsed.action === 'apply') {
+        const refusal = applyRefusal(process.env, process.stdin.isTTY === true);
+        if (refusal) {
+          console.error(`[ultragoal] reward apply refused: ${refusal}`);
+          process.exitCode = 2;
+          return;
+        }
+      }
+      const planId = await resolveActivePlanId(cwd, parsed.planId);
+      const options = { planId, settings: publicTextSettings() };
+      if (parsed.action === 'preview') {
+        const preview = await previewHumanReward(cwd, parsed.input, options);
+        if (json) printJson({ ok: true, preview });
+        else {
+          console.log(`ultragoal reward preview: ${preview.goal_id} ${preview.reward} (preview_id ${preview.preview_id})`);
+          console.log('Nothing is written yet. Run reward apply with the same options and --preview-id.');
+        }
+        return;
+      }
+      if (!parsed.previewId) throw new RewardError('invalid_input', 'Missing --preview-id; run reward preview first.');
+      const record = await applyHumanReward(cwd, parsed.input, parsed.previewId, options);
+      if (json) printJson({ ok: true, record });
+      else console.log(`ultragoal reward recorded: ${record.goal_id} ${record.reward} (decisions.jsonl)`);
+      return;
+    }
+
+    if (command === 'inspect' && process.env.OMC_ULTRAGOAL_INSPECT === '1') {
+      const report = await inspectUltragoal(cwd, readValue(rest, '--plan-id'));
+      if (json) printJson(report);
+      else {
+        console.log(report.findings.length === 0 ? 'ultragoal inspect: none' : `ultragoal inspect: ${report.findings.length} finding(s)`);
+        for (const finding of report.findings) {
+          console.log(`${finding.code} ${finding.goalId ?? '-'}: expected ${finding.expected}, actual ${finding.actual}`);
+        }
+        console.log(`recovery: ${report.recovery_decision}`);
+      }
+      process.exitCode = report.findings.length === 0 ? 0 : 1;
       return;
     }
 
@@ -379,7 +462,10 @@ export async function ultragoalCommand(args: string[]): Promise<void> {
       const planId = await resolveActivePlanId(cwd, readValue(rest, '--plan-id'));
       const goalId = positionalText(rest);
       if (goalId.split(/\s+/).filter(Boolean).length > 1) throw new UltragoalError('Expected at most one positional ultragoal id.');
-      const result = await startNextUltragoal(cwd, { retryFailed: hasFlag(rest, '--retry-failed'), goalId: goalId || undefined, planId });
+      // --basis is checked only with OMC_QUOTA_HORIZON=1; without the switch it is not read. A bare --basis or --basis= is refused as a stale basis.
+      const basisGiven = rest.some((arg) => arg === '--basis' || arg.startsWith('--basis='));
+      const basis = quotaHorizonEnabled() && basisGiven ? readValue(rest, '--basis') ?? '' : undefined;
+      const result = await startNextUltragoal(cwd, { retryFailed: hasFlag(rest, '--retry-failed'), goalId: goalId || undefined, planId, basis });
       recordSessionPlanId(cwd, planId);
       if (!result.goal) {
         if (json) printJson({ ok: true, done: result.done, summary: summarizeUltragoalPlan(result.plan) });
@@ -445,7 +531,7 @@ export async function ultragoalCommand(args: string[]): Promise<void> {
 
     throw new UltragoalError(`Unknown ultragoal command: ${command}\n\n${ULTRAGOAL_HELP}`);
   } catch (error) {
-    if (error instanceof UltragoalError || error instanceof ClaudeGoalSnapshotError) {
+    if (error instanceof UltragoalError || error instanceof ClaudeGoalSnapshotError || error instanceof RewardError) {
       console.error(`[ultragoal] ${error.message}`);
       process.exitCode = 1;
       return;

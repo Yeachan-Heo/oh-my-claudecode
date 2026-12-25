@@ -2,27 +2,26 @@
  * ntfy adapter: publishes notifications to a topic and reads the topic's JSON stream for inbound messages.
  * Settings come from the environment: OMC_NTFY_TOPIC, OMC_NTFY_SERVER_URL (default https://ntfy.sh),
  * OMC_NTFY_TOKEN (Bearer token, or user:password for Basic), OMC_NTFY_PUBLISH_TOPIC, OMC_NTFY_MARKDOWN=1.
- * The topic is the sender identity; the Title header is not used for authorization. OMC_NTFY_TOKEN authenticates this
- * client to the server, not the sender: the topic must be reserved, or its write access restricted, on the server.
- * OMC's own publications carry the tag omc-own, and the subscription drops messages with that tag.
+ * The topic is the sender identity; the Title header is not used for authorization. Inbound needs OMC_NTFY_TOKEN:
+ * without a token the subscription is not opened, because on a public topic the name is the only secret. Allow-listing
+ * a topic trusts every publisher on it. Each publication carries the tag "omc"; inbound messages with that tag are
+ * this adapter's own output and are not delivered.
  */
 
 import type { NotificationPayload, NotificationResult } from "../types.js";
 import type { InboundHandler, PlatformAdapter } from "./registry.js";
 
-/** ntfy caps one message at 4096 characters; longer text is published as several messages. */
-export const NTFY_MAX_MESSAGE_CHARS = 4096;
+/** ntfy caps one message at 4096 bytes; longer text is published as several messages. */
+export const NTFY_MAX_MESSAGE_BYTES = 4096;
+/** Tag on every publication; inbound messages carrying it were published by this adapter and are dropped. */
+const OWN_TAG = "omc";
 const DEFAULT_SERVER_URL = "https://ntfy.sh";
-/** Tag of OMC's own publications; a subscription drops a message that carries it, so OMC never takes its own output as input. */
-const NTFY_OWN_TAG = "omc-own";
-/** Longest wait for a publication to be accepted before the send fails. */
-const NTFY_PUBLISH_TIMEOUT_MS = 10_000;
-/** Longest silence on the subscription before it is reopened. ntfy sends keepalive lines, so silence means a dead stream. */
-const NTFY_IDLE_LIMIT_MS = 120_000;
 /** Reconnect pauses after a failed subscribe, in milliseconds; the last value repeats. */
 const RETRY_DELAYS_MS = [2000, 5000, 10000, 30000, 60000];
 /** Statuses after which the subscription is not retried: the token or the topic is wrong. */
 const STOP_STATUSES = new Set([401, 404]);
+/** A publish request is aborted after this long: the dispatcher stops waiting after 15 s but does not cancel the request. */
+const SEND_TIMEOUT_MS = 10_000;
 
 export interface NtfySettings {
   serverUrl: string;
@@ -44,17 +43,6 @@ export function ntfySettings(env: NodeJS.ProcessEnv = process.env): NtfySettings
   };
 }
 
-/** Startup warnings for inbound: the topic is the sender identity, and a token does not make it private. */
-export function ntfyInboundWarnings(settings: NtfySettings): string[] {
-  const warnings = [
-    "WARN: ntfy inbound: the topic name is the sender identity, and OMC_NTFY_TOKEN only authenticates this client to the server. Reserve the topic or restrict its write access on the server.",
-  ];
-  if (!settings.token) {
-    warnings.push("WARN: ntfy inbound without OMC_NTFY_TOKEN: this client sends no credentials to the server.");
-  }
-  return warnings;
-}
-
 /** Basic for "user:password", Bearer for an access token. */
 export function ntfyAuthorization(token: string | undefined): string | undefined {
   if (!token) return undefined;
@@ -62,14 +50,23 @@ export function ntfyAuthorization(token: string | undefined): string | undefined
   return `Bearer ${token}`;
 }
 
-/** Split text into publications of at most NTFY_MAX_MESSAGE_CHARS characters, never inside a code point. */
+/** Split text into publications of at most NTFY_MAX_MESSAGE_BYTES UTF-8 bytes, never inside a character. */
 export function splitForNtfy(text: string): string[] {
-  const characters = Array.from(text);
   const parts: string[] = [];
-  for (let i = 0; i < characters.length; i += NTFY_MAX_MESSAGE_CHARS) {
-    parts.push(characters.slice(i, i + NTFY_MAX_MESSAGE_CHARS).join(""));
+  let current = "";
+  let bytes = 0;
+  for (const character of text) {
+    const size = Buffer.byteLength(character, "utf8");
+    if (bytes + size > NTFY_MAX_MESSAGE_BYTES && current !== "") {
+      parts.push(current);
+      current = "";
+      bytes = 0;
+    }
+    current += character;
+    bytes += size;
   }
-  return parts.length > 0 ? parts : [""];
+  parts.push(current);
+  return parts;
 }
 
 function requestHeaders(settings: NtfySettings): Record<string, string> {
@@ -95,16 +92,11 @@ export async function sendNtfy(
       ...requestHeaders(settings),
       Title: payload.event,
       Priority: "3",
-      Tags: NTFY_OWN_TAG,
+      Tags: OWN_TAG,
     };
     if (settings.markdown) headers["X-Markdown"] = "yes";
     try {
-      const response = await fetchImpl(url, {
-        method: "POST",
-        headers,
-        body: part,
-        signal: AbortSignal.timeout(NTFY_PUBLISH_TIMEOUT_MS),
-      });
+      const response = await fetchImpl(url, { method: "POST", headers, body: part, signal: AbortSignal.timeout(SEND_TIMEOUT_MS) });
       if (!response.ok) {
         return { platform: "ntfy", success: false, error: `ntfy publish failed: HTTP ${response.status}` };
       }
@@ -134,49 +126,21 @@ export interface NtfyInboundOptions {
   fetchImpl?: typeof fetch;
   /** Waits between reconnects; injected by tests. */
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
-  /** Longest silence before the stream is reopened; injected by tests. */
-  idleMs?: number;
 }
 
-/** The next chunk of the stream. Rejects, and cancels the stream, when no chunk comes within idleMs. */
-function readWithIdle(
-  reader: ReadableStreamDefaultReader<Uint8Array>,
-  idleMs: number,
-): Promise<Awaited<ReturnType<ReadableStreamDefaultReader<Uint8Array>["read"]>>> {
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      reject(new Error(`no event for ${idleMs} ms`));
-      reader.cancel().catch(() => {});
-    }, idleMs);
-    reader.read().then(
-      (result) => {
-        clearTimeout(timer);
-        resolve(result);
-      },
-      (error: unknown) => {
-        clearTimeout(timer);
-        reject(error);
-      },
-    );
-  });
-}
-
-/**
- * Read newline-delimited JSON from the stream and hand each "message" event to onMessage. The last message id is
- * kept in state, so a reconnect can ask the server for what came after it.
- */
+/** Read newline-delimited JSON from the stream and hand each "message" event to onMessage. */
+/** Read the JSON lines of a subscription; cursor.since follows the id of each message, so a reconnect resumes after it. */
 async function readEvents(
   body: ReadableStream<Uint8Array>,
   settings: NtfySettings,
   onMessage: InboundHandler,
-  idleMs: number,
-  state: { lastId?: string },
+  cursor: { since: string },
 ): Promise<void> {
   const decoder = new TextDecoder();
   const reader = body.getReader();
   let buffered = "";
   for (;;) {
-    const { done, value } = await readWithIdle(reader, idleMs);
+    const { done, value } = await reader.read();
     if (done) break;
     buffered += decoder.decode(value, { stream: true });
     let newline = buffered.indexOf("\n");
@@ -191,9 +155,10 @@ async function readEvents(
       } catch {
         continue;
       }
+      // Only a message moves the cursor. open and keepalive carry ids that are not messages; ntfy replays the topic's cache for an unknown id.
+      if (event.event === "message" && typeof event.id === "string") cursor.since = event.id;
       if (event.event !== "message" || typeof event.message !== "string" || typeof event.id !== "string") continue;
-      state.lastId = event.id;
-      if (Array.isArray(event.tags) && event.tags.includes(NTFY_OWN_TAG)) continue;
+      if (Array.isArray(event.tags) && event.tags.includes(OWN_TAG)) continue;
       onMessage({
         platform: "ntfy",
         chat: settings.topic,
@@ -212,20 +177,20 @@ async function readEvents(
  */
 export async function runNtfyInbound(options: NtfyInboundOptions): Promise<void> {
   const { settings, onMessage, signal, log } = options;
+  if (settings.token === undefined) {
+    log("WARN: ntfy inbound not started: OMC_NTFY_TOKEN is not set (inbound needs an access-controlled topic)");
+    return;
+  }
   const fetchImpl = options.fetchImpl ?? fetch;
   const sleep = options.sleep ?? delay;
-  const idleMs = options.idleMs ?? NTFY_IDLE_LIMIT_MS;
-  // Until a message has been seen, a reconnect asks for the messages from the start of this run on, so a gap before
-  // the first message loses nothing. Messages from before the start are not replayed.
-  const state: { lastId?: string; startedAt: number } = { startedAt: Math.floor(Date.now() / 1000) };
+  const url = `${settings.serverUrl}/${encodeURIComponent(settings.topic)}/json`;
+  // Start from now: messages published before the adapter started are not wanted; later reconnects resume after the last id.
+  const cursor = { since: String(Math.floor(Date.now() / 1000)) };
   let failures = 0;
   while (!signal.aborted) {
-    // A reconnect asks for the messages after the last one seen, so a gap in the stream loses nothing.
-    const since = state.lastId === undefined ? `?since=${state.startedAt}` : `?since=${encodeURIComponent(state.lastId)}`;
-    const url = `${settings.serverUrl}/${encodeURIComponent(settings.topic)}/json${since}`;
     let response: Response;
     try {
-      response = await fetchImpl(url, { headers: requestHeaders(settings), signal });
+      response = await fetchImpl(`${url}?since=${encodeURIComponent(cursor.since)}`, { headers: requestHeaders(settings), signal });
     } catch (error) {
       if (signal.aborted) return;
       log(`WARN: ntfy subscribe failed: ${String(error)}`);
@@ -243,7 +208,7 @@ export async function runNtfyInbound(options: NtfyInboundOptions): Promise<void>
     }
     failures = 0;
     try {
-      await readEvents(response.body, settings, onMessage, idleMs, state);
+      await readEvents(response.body, settings, onMessage, cursor);
     } catch (error) {
       if (signal.aborted) return;
       log(`WARN: ntfy stream interrupted: ${String(error)}`);
@@ -261,7 +226,6 @@ export const ntfyAdapter: PlatformAdapter = {
   async startInbound(onMessage, signal, log) {
     const settings = ntfySettings();
     if (!settings) return;
-    for (const warning of ntfyInboundWarnings(settings)) log(warning);
     await runNtfyInbound({ settings, onMessage, signal, log });
   },
 };

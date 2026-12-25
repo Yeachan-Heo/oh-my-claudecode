@@ -1,5 +1,5 @@
 import type { StartTeamV2Config, TeamStartupPlan } from './runtime-v2.js';
-import type { TrustLevel } from './track-record.js';
+import { workerRoleOf, type TrustLevel } from './track-record.js';
 
 /**
  * Read-only projection of the launch `startTeamV2` would perform. `launch_preview`
@@ -56,8 +56,8 @@ export function buildTeamStartupPreview(
     return {
       worker,
       agent_type: agentType,
-      role: config.workerRoles?.[index] ?? agentType,
-      binary_path: plan.resolvedBinaryPaths[agentType] ?? null,
+      role: workerRoleOf(plan.startupAssignments.get(worker)!.role, config.workerRoles?.[index], agentType),
+      binary_path: plan.resolvedBinaryPaths.get(agentType) ?? null,
       binary_error: binaryError?.reason ?? null,
       trust_level: plan.workerTrust.get(worker) ?? null,
     };
@@ -110,8 +110,8 @@ export function buildTeamStartupPreview(
       ok: plan.missingBinaryReasons.length === 0,
     },
     future_gates: [
-      'assert_team_spawn_allowed',
       'cli_binary_preflight',
+      'worker_binary_attestation',
       'team_instance_reservation',
       'tmux_session',
       'worker_launch',

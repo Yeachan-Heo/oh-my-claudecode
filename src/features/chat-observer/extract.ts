@@ -86,7 +86,8 @@ export function transcriptOf(window: ChatWindow, contacts: Contacts): string {
 
 function failure(reason: string, result: ChildResult): Error {
   const firstLine = (result.stderr ?? '').trim().split('\n')[0] ?? '';
-  const detail = redactTokens(firstLine.slice(0, 200), MASK);
+  // Mask first: cutting first could leave a fragment of a secret that the token rules no longer match.
+  const detail = redactTokens(firstLine, MASK).slice(0, 200);
   return new Error(detail ? `${reason}: ${detail}` : reason);
 }
 
