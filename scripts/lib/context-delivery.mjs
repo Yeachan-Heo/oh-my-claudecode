@@ -10,9 +10,11 @@
 import { Buffer } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
 import { appendFileSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 
-import { stateDirOf } from './jev-compaction-state.mjs';
+// The Jev log directory, where the compaction spool lives (OMC_JEV_LOG_DIR, else ~/.omc/state/jev).
+const stateDirOf = (env = process.env) => env.OMC_JEV_LOG_DIR || join(homedir(), '.omc', 'state', 'jev');
 
 const sha256 = (text) => createHash('sha256').update(text).digest('hex');
 const safeSegment = (session) => String(session ?? '').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 80) || 'session';

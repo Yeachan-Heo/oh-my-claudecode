@@ -52,17 +52,17 @@ describe('wiki_query and wiki_read with OMC_MEMORY_INDEX=1', () => {
     expect(read).toContain('Deploy with the release script.');
   });
 
-  it('says how many indexed documents and which scopes it searched when nothing matches', async () => {
+  it('says how many indexed wiki pages and which scopes it searched when nothing matches', async () => {
     await wikiAddTool.handler({ title: 'deploy', content: 'Deploy with the release script.', workingDirectory: root });
 
     const text = textOf(await wikiQueryTool.handler({ query: 'zzzqqq', workingDirectory: root }));
 
     expect(text).toContain('No wiki pages match "zzzqqq".');
-    expect(text).toContain('searched 1 indexed document in scopes project');
+    expect(text).toContain('searched 1 indexed wiki page in scopes project');
     expect(text).not.toContain('in .omc/wiki');
   });
 
-  it('counts only the documents its filter passes, not project notes or library pages of another scope', async () => {
+  it('counts only the wiki pages its filter passes, not project notes or library pages of another scope', async () => {
     const home = realpathSync(mkdtempSync(join(tmpdir(), 'wiki-tools-index-home-')));
     process.env.OMC_HOME = home;
     try {
@@ -93,9 +93,30 @@ describe('wiki_query and wiki_read with OMC_MEMORY_INDEX=1', () => {
 
       const text = textOf(await wikiQueryTool.handler({ query: 'zzzqqq', workingDirectory: root }));
 
-      expect(text).toContain('searched 1 indexed document in scopes project');
+      expect(text).toContain('searched 1 indexed wiki page in scopes project');
     } finally {
       rmSync(home, { recursive: true, force: true });
     }
+  });
+
+  it('counts only the wiki pages it searched when a project note is indexed too', async () => {
+    await wikiAddTool.handler({ title: 'deploy', content: 'Deploy with the release script.', workingDirectory: root });
+    await saveProjectMemory(root, {
+      version: '1.0.0',
+      lastScanned: Date.now(),
+      projectRoot: root,
+      techStack: { languages: [], frameworks: [], packageManager: null, runtime: null },
+      build: { buildCommand: null, testCommand: null, lintCommand: null, devCommand: null, scripts: {} },
+      conventions: { namingStyle: null, importStyle: null, testPattern: null, fileOrganization: null },
+      structure: { isMonorepo: false, workspaces: [], mainDirectories: [], gitBranches: null },
+      customNotes: [{ timestamp: 5, source: 'manual', category: 'env', content: 'Use pnpm.' }],
+      directoryMap: {},
+      hotPaths: [],
+      userDirectives: [],
+    } as never);
+
+    const text = textOf(await wikiQueryTool.handler({ query: 'zzzqqq', workingDirectory: root }));
+
+    expect(text).toContain('searched 1 indexed wiki page in scopes project');
   });
 });

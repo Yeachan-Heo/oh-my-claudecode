@@ -1097,6 +1097,19 @@ describe('wiki_graph after a withdraw, a correct or a merge (OMC_WIKI_HISTORY=1)
     expect(liveRelations(tempDir)).toEqual([]);
   });
 
+  it('serves no frontmatter relation that leads to a withdrawn page', () => {
+    runWikiLifecycle(tempDir, {
+      action: 'withdraw',
+      page: 'billing.md',
+      expectedRevision: 1,
+      requestId: 'req-withdraw-target',
+      reason: 'service never existed',
+    });
+
+    expect(runWikiGraph(tempDir, { op: 'neighbors', node: 'alice.md' })).toBe('no relations');
+    expect(liveRelations(tempDir)).toEqual([]);
+  });
+
   it('serves no relation of a page that a correct replaced, and the replacement carries none', () => {
     runWikiLifecycle(tempDir, {
       action: 'correct',

@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { existsSync, writeFileSync } from 'fs';
 import { chmod, lstat, mkdtemp, mkdir, readdir, readFile, realpath, rename, rm, writeFile } from 'fs/promises';
 import { join, resolve } from 'path';
+import { removeWithPushGuards } from './push-guard-cleanup.js';
 
 import { execFileSync } from 'child_process';
 import { tmpdir } from 'os';
@@ -132,8 +133,9 @@ import { hashTaskRecoveryCheckpointPayload, taskRecoveryClaimTokenHash } from '.
 import { absPath, TeamPaths } from '../state-paths.js';
 import { withProcessIdentityFileLock } from '../process-identity-lock.js';
 import { createTeamInstanceBinding, reserveTeamInstance } from '../team-instance.js';
+import { assertHostRecordedLaunch, recordContainerLaunch } from '../container-launch-record.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
-import type { TmuxServerIdentity } from '../types.js';
+import type { TmuxServerIdentity, WorkerLaunchDescriptor } from '../types.js';
 import {
   buildStartupInboxTrigger,
   getWorkerStartupEvidencePolicy,
@@ -196,6 +198,16 @@ const mocks = vi.hoisted(() => {
     input: WorkerPaneMembershipInput,
   ): Promise<boolean> => input.provider !== 'tmux' || Boolean(input.tmuxServerIdentity));
   const captureTeamPane = vi.fn(async (_paneId: string) => '');
+  // spawnSync as the fake environment answers it. `git rev-parse --git-common-dir` prints the common git directory
+  // on stdout, as git does (the push guard reads it there); every other call succeeds without output.
+  const spawnSyncReply = (
+    ...args: Parameters<typeof import('node:child_process').spawnSync>
+  ): Partial<Pick<ReturnType<typeof import('node:child_process').spawnSync>, 'status' | 'stdout' | 'stderr'>> => {
+    const [command, argv] = args;
+    return command === 'git' && Array.isArray(argv) && argv.includes('--git-common-dir')
+      ? { status: 0, stdout: '/fake-team-repo/.git\n', stderr: '' }
+      : { status: 0 };
+  };
   return {
     tmuxServerIdentity,
     createTeamSession: vi.fn(),
@@ -231,7 +243,8 @@ const mocks = vi.hoisted(() => {
     observeTmuxServerIdentity: vi.fn(async () => 'matching' as const),
     observeTeamSessionTargetPresence: vi.fn(async () => ({ kind: 'owned' as const })),
     execFile: vi.fn(),
-    spawnSync: vi.fn((..._args: Parameters<typeof import('node:child_process').spawnSync>): Pick<ReturnType<typeof import('node:child_process').spawnSync>, 'status'> => ({ status: 0 })),
+    spawnSync: vi.fn(spawnSyncReply),
+    spawnSyncReply,
     tmuxExecAsync: vi.fn(),
     autoStartupEvidence: true,
     // How the fake recovery gate publishes its provider: launched (live), exited before its first
@@ -377,12 +390,13 @@ vi.mock('../../cli/tmux-utils.js', async (importOriginal) => {
   };
 });
 
-vi.mock('../model-contract.js', () => ({
+vi.mock('../model-contract.js', async (importOriginal) => ({
   buildWorkerArgv: modelContractMocks.buildWorkerArgv,
   resolveValidatedBinaryPath: modelContractMocks.resolveValidatedBinaryPath,
   clearResolvedPathCache: modelContractMocks.clearResolvedPathCache,
   getWorkerEnv: modelContractMocks.getWorkerEnv,
   withPrFlowEnv: (env: NodeJS.ProcessEnv) => env,
+  hostLaunchBinary: (await importOriginal<typeof import('../model-contract.js')>()).hostLaunchBinary,
   isPromptModeAgent: modelContractMocks.isPromptModeAgent,
   getPromptModeArgs: modelContractMocks.getPromptModeArgs,
   resolveClaudeWorkerModel: modelContractMocks.resolveClaudeWorkerModel,
@@ -391,6 +405,7 @@ vi.mock('../model-contract.js', () => ({
   resolveDefaultWorkerModel: modelContractMocks.resolveDefaultWorkerModel,
   buildValidatedWorkerLaunchDescriptor: modelContractMocks.buildValidatedWorkerLaunchDescriptor,
   validateWorkerLaunchDescriptor: modelContractMocks.validateWorkerLaunchDescriptor,
+  removeWorkerContainer: () => {},
   assertHeadlessSupported: () => {},
   isHeadlessSupportedOnPlatform: () => true,
 }));
@@ -1411,7 +1426,7 @@ describe('runtime v2 startup inbox dispatch', () => {
     mocks.sendToWorker.mockResolvedValue(true);
     mocks.applyMainVerticalLayout.mockResolvedValue(undefined);
     mocks.spawnSync.mockImplementation((...args: Parameters<typeof processActual.spawnSync>) => (
-      args[0] === 'ps' ? processActual.spawnSync(...args) : { status: 0 }
+      args[0] === 'ps' ? processActual.spawnSync(...args) : mocks.spawnSyncReply(...args)
     ));
     modelContractMocks.buildWorkerArgv.mockImplementation((agentType?: string) => [`/usr/bin/${agentType ?? 'claude'}`]);
     modelContractMocks.resolveValidatedBinaryPath.mockImplementation((agentType?: string) => `/usr/bin/${agentType ?? 'claude'}`);
@@ -1465,7 +1480,7 @@ describe('runtime v2 startup inbox dispatch', () => {
     restoreFixtureEnv?.();
     restoreFixtureEnv = undefined;
     process.chdir(originalCwd);
-    if (cwd) await rm(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    if (cwd) removeWithPushGuards(cwd);
   });
 
   it('starts a team from the repository root with its work and state in the root', async () => {
@@ -1513,6 +1528,25 @@ describe('runtime v2 startup inbox dispatch', () => {
     const config = JSON.parse(await readFile(join(repo, '.omc', 'state', 'team', 'dispatch-team', 'config.json'), 'utf8')) as { leader_cwd?: string };
     expect(config.leader_cwd).toBe(pkg);
     expect(existsSync(join(pkg, '.omc'))).toBe(false);
+  });
+
+  it('starts a team without containers after an earlier container team of the same name left its launch records', async () => {
+    cwd = await mkdtempFixture('omc-runtime-v2-stale-records-');
+    // The earlier container team was shut down without forgetting its records. A host worker of the new team must not be bound by them.
+    const staleContainerDescriptor = { schema_version: 1, provider: 'claude', model: null, binary: '/usr/bin/docker', args: ['run', '--name', 'stale-worker-1'] } as WorkerLaunchDescriptor;
+    recordContainerLaunch(cwd, 'dispatch-team', 'worker-1', staleContainerDescriptor);
+    const { startTeamV2 } = await import('../runtime-v2.js');
+
+    await startTeamV2({
+      teamName: 'dispatch-team',
+      workerCount: 1,
+      agentTypes: ['claude'],
+      tasks: [{ subject: 'Stale records', description: 'Verify the earlier container launch records are dropped at start' }],
+      cwd,
+    });
+
+    const hostDescriptor = { ...staleContainerDescriptor, binary: '/usr/bin/claude', args: [] } as WorkerLaunchDescriptor;
+    expect(() => assertHostRecordedLaunch(hostDescriptor, 'dispatch-team', 'worker-1', cwd, {})).not.toThrow();
   });
 
   it('writes durable inbox dispatch evidence when startup worker notification succeeds', async () => {
@@ -5254,17 +5288,18 @@ describe('runtime v2 startup inbox dispatch', () => {
         const runPath = gateSpec ? (JSON.parse(gateSpec) as { runPath?: string }).runPath : undefined;
         expect(runPath && existsSync(runPath)).toBe(true);
         expect(vi.getTimerCount()).toBeGreaterThan(0);
-      }, { timeout: 10_000, interval: 10 });
+      }, { timeout: 30_000, interval: 10 });
       await vi.advanceTimersByTimeAsync(30_000);
     }
-    await vi.waitFor(() => expect(settled).toBe(true), { timeout: 10_000, interval: 10 });
+    await vi.waitFor(() => expect(settled).toBe(true), { timeout: 30_000, interval: 10 });
 
     await expect(recovery).resolves.toMatchObject({ outcome: 'failed', committed: false, error: 'runtime_owner_unavailable', message });
     expect(mocks.captureOwnedTeamPane).not.toHaveBeenCalled();
     expect(readRecoveryOutcome(cwd, fixture.requestId)).not.toMatchObject({ kind: 'final' });
     expect(mocks.killOwnedWorkerPane).not.toHaveBeenCalled();
-  }, 20_000);
+  }, 60_000);
 
+  // Two recoveries take about 11 s each in CI.
   it('relaunches the adopted task on a second recover after a grok known-error ended the first', async () => {
     let providerExited = false;
     mocks.probeStartupPaneActivity.mockImplementation(async () => (providerExited ? 'dead' : 'busy'));
@@ -5313,7 +5348,7 @@ describe('runtime v2 startup inbox dispatch', () => {
       checkpoint_path: adopted.recovery_adoption.checkpoint_path,
       continuation_sequence: 1,
     });
-  });
+  }, 90_000);
 
   it.each(['codex', 'cursor'] as const)(
     'fails closed at the restart pending-dispatch checkpoint for %s before notify or evidence polling',

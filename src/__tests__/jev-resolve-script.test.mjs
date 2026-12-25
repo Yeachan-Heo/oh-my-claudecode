@@ -164,30 +164,6 @@ describe('parseJevEnv tri-state parity', () => {
     expect(parseJevEnv('model-routing', strict)).toBe('shadow');
     expect(pointState('model-routing', parseJevConfig(strict))).toBe('shadow');
   });
-
-  it.each([
-    ['released', {}],
-    ['strict', STRICT],
-  ])('named-only compaction: all and all:active leave it off; only its own entry enables it, in its own mode (%s)', (_reading, extra) => {
-    const cases = [
-      ['all', 'off'],
-      ['all:active', 'off'],
-      ['all:active,compaction', 'shadow'],
-      ['all,compaction:active', 'active'],
-      ['compaction', 'shadow'],
-      ['compaction:active', 'active'],
-      ['compaction:off', 'off'],
-      ['compaction:active,compaction:off', 'off'],
-      ['model-routing:active', 'off'],
-    ];
-    for (const [value, expected] of cases) {
-      const env = baseEnv({ OMC_JEV: value, ...extra });
-      expect(parseJevEnv('compaction', env), value).toBe(expected);
-      expect(pointState('compaction', parseJevConfig(env)), value).toBe(expected);
-      // Every other point keeps the `all` semantics.
-      expect(parseJevEnv('task-size', env), value).toBe(pointState('task-size', parseJevConfig(env)));
-    }
-  });
 });
 
 describe('entry modifiers: the script channel reads them as the TS config does', () => {
@@ -283,12 +259,12 @@ describe('point:shadow: a named shadow entry wins over all:active; the last entr
   const env = (omcJev, extra = {}) => ({ OMC_JEV: omcJev, TYPESAFE_API_KEY: 'test-key', ...extra });
 
   it.each([
-    ['all:active,task-size:shadow', { 'task-size': 'shadow', intent: 'off', 'model-routing': 'active', compaction: 'off' }],
-    ['all:active,compaction:active,context-pruning:off,intent:off,ralph-verdict:off,slop-warning:off,task-size:shadow', { 'task-size': 'shadow', intent: 'off', 'slop-warning': 'off', 'context-pruning': 'off', 'model-routing': 'active', 'skill-trigger': 'active', compaction: 'active' }],
-    ['all:active,intent:off', { intent: 'off', 'task-size': 'active', compaction: 'off' }],
-    ['all:active', { intent: 'off', 'task-size': 'active', compaction: 'off' }],
-    ['all:active,compaction:shadow', { compaction: 'shadow', intent: 'off', 'model-routing': 'active' }],
-    ['all:active,compaction:active', { compaction: 'active', intent: 'off', 'model-routing': 'active' }],
+    ['all:active,task-size:shadow', { 'task-size': 'shadow', intent: 'off', 'model-routing': 'active' }],
+    ['all:active,compaction:active,context-pruning:off,intent:off,ralph-verdict:off,slop-warning:off,task-size:shadow', { 'task-size': 'shadow', intent: 'off', 'slop-warning': 'off', 'context-pruning': 'off', 'model-routing': 'active', 'skill-trigger': 'active' }],
+    ['all:active,intent:off', { intent: 'off', 'task-size': 'active' }],
+    ['all:active', { intent: 'off', 'task-size': 'active' }],
+    ['all:active,compaction:shadow', { intent: 'off', 'model-routing': 'active' }],
+    ['all:active,compaction:active', { intent: 'off', 'model-routing': 'active' }],
     ['all:active,skill-trigger', { 'skill-trigger': 'active', 'task-size': 'active' }],
     ['all:active,skill-trigger:abc', { 'skill-trigger': 'active' }],
     ['all:active,skill-trigger:shadow,skill-trigger:active,task-size:active,task-size:shadow', { 'skill-trigger': 'active', 'task-size': 'shadow', 'model-routing': 'active' }],
@@ -331,8 +307,6 @@ describe('point:shadow: a named shadow entry wins over all:active; the last entr
     expect(state('all:active', 'intent')).toBe('off');
     expect(state('all:active,intent:shadow,intent:active', 'intent')).toBe('off');
     expect(state('all:active,intent:active,intent:shadow', 'intent')).toBe('off');
-    expect(state('all:active,compaction:active', 'compaction')).toBe('active');
-    expect(state('all:active,compaction:shadow', 'compaction')).toBe('shadow');
   });
 
   it('TS track: a later entry of the same name takes the point back from :off; the last entry wins, as in parseJevEnv', () => {

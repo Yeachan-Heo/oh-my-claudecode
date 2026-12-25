@@ -16,7 +16,6 @@ import type {
   DelegationProvider,
   TeamRoleAssignmentSpec,
   ModelType,
-  TeamRoleProvider,
 } from "../shared/types.js";
 import {
   CANONICAL_TEAM_ROLES,
@@ -25,6 +24,8 @@ import {
   TEAM_CLI_ACCOUNT_ID,
 } from "../shared/types.js";
 import { getConfigDir } from "../utils/paths.js";
+import { isBuiltinAgentType, isKnownProvider, listKnownProviders } from "../team/providers.js";
+import { customProviderAcceptsEffort, registerCustomProviders } from "../team/custom-providers.js";
 import { parseJsonc } from "../utils/jsonc.js";
 import {
   getDefaultTierModels,
@@ -35,6 +36,7 @@ import { normalizeDelegationRole } from "../features/delegation-routing/types.js
 import { isDeprecatedMcpProvider } from "../features/delegation-routing/index.js";
 import {
   listModelProfileNames,
+  modelProfileProblem,
   pickModelProfileOverlay,
   selectModelProfileName,
 } from "./model-profiles.js";
@@ -521,7 +523,6 @@ function warnOnDeprecatedDelegationRouting(config: PluginConfig): void {
 const CANONICAL_TEAM_ROLE_SET = new Set<string>(CANONICAL_TEAM_ROLES);
 const KNOWN_AGENT_NAME_SET = new Set<string>(KNOWN_AGENT_NAMES);
 // /team CLI workers — codex/gemini/grok/cursor here are CLI integrations, NOT the deprecated MCP delegationRouting providers.
-const TEAM_ROLE_PROVIDERS = new Set(["claude", "codex", "gemini", "grok", "cursor", "antigravity"]);
 const TEAM_ROLE_TIERS = new Set(["HIGH", "MEDIUM", "LOW"]);
 // Only providers whose CLI has a verified effort flag (see model-contract.ts buildLaunchArgs).
 // Grok lists its CLI-wide levels; each grok model accepts a subset and grok rejects the rest at launch.
@@ -573,10 +574,35 @@ function validateTeamAccounts(accounts: unknown): Set<string> {
   return ids;
 }
 
+// A `team` map keyed by provider (providerBilling, providerMinVersions): every key is a known provider and every value passes `check`.
+function validateTeamProviderMap(
+  team: Record<string, unknown>,
+  key: string,
+  check: (value: unknown) => boolean,
+  expected: string,
+): void {
+  const map = team[key];
+  if (map === undefined) return;
+  if (!map || typeof map !== "object" || Array.isArray(map)) {
+    throw new Error(`[OMC] team.${key}: must be an object keyed by provider`);
+  }
+  for (const [provider, value] of Object.entries(map as Record<string, unknown>)) {
+    if (!isKnownProvider(provider)) {
+      throw new Error(`[OMC] team.${key}: unknown provider "${provider}". Allowed: ${listKnownProviders().join(", ")}`);
+    }
+    if (!check(value)) {
+      throw new Error(`[OMC] team.${key}.${provider}: must be ${expected}, got ${JSON.stringify(value)}`);
+    }
+  }
+}
+
 export function validateTeamConfig(config: PluginConfig): void {
   const team = (config as Record<string, unknown>).team as
     | Record<string, unknown>
     | undefined;
+  // Registers the custom providers before the role and ops checks, which accept their names.
+  // The registry is process-wide and the last validated config replaces it.
+  registerCustomProviders(team?.customProviders);
   if (!team || typeof team !== "object") return;
   const accountIds = validateTeamAccounts(team.accounts);
 
@@ -585,10 +611,10 @@ export function validateTeamConfig(config: PluginConfig): void {
     if (ops.defaultAgentType !== undefined) {
       if (
         typeof ops.defaultAgentType !== "string" ||
-        !TEAM_ROLE_PROVIDERS.has(ops.defaultAgentType)
+        !isKnownProvider(ops.defaultAgentType)
       ) {
         throw new Error(
-          `[OMC] team.ops.defaultAgentType: invalid value "${String(ops.defaultAgentType)}". Allowed: ${[...TEAM_ROLE_PROVIDERS].join(", ")}`,
+          `[OMC] team.ops.defaultAgentType: invalid value "${String(ops.defaultAgentType)}". Allowed: ${listKnownProviders().join(", ")}`,
         );
       }
     }
@@ -609,6 +635,14 @@ export function validateTeamConfig(config: PluginConfig): void {
       }
     }
   }
+
+  validateTeamProviderMap(team, "providerBilling", (value) => value === "included" || value === "paid", "included or paid");
+  validateTeamProviderMap(
+    team,
+    "providerMinVersions",
+    (value) => typeof value === "string" && /^\d+\.\d+\.\d+$/.test(value),
+    "an x.y.z version string",
+  );
 
   const roleRouting = team.roleRouting as Record<string, unknown> | undefined;
   if (!roleRouting || typeof roleRouting !== "object") return;
@@ -648,9 +682,9 @@ export function validateTeamConfig(config: PluginConfig): void {
     const provider = (spec.provider ?? "claude") as string;
 
     if (spec.provider !== undefined) {
-      if (typeof spec.provider !== "string" || !TEAM_ROLE_PROVIDERS.has(spec.provider)) {
+      if (typeof spec.provider !== "string" || !isKnownProvider(spec.provider)) {
         throw new Error(
-          `[OMC] team.roleRouting.${rawRoleKey}.provider: invalid value "${String(spec.provider)}". Allowed: ${[...TEAM_ROLE_PROVIDERS].join(", ")}`,
+          `[OMC] team.roleRouting.${rawRoleKey}.provider: invalid value "${String(spec.provider)}". Allowed: ${listKnownProviders().join(", ")}`,
         );
       }
     }
@@ -662,7 +696,7 @@ export function validateTeamConfig(config: PluginConfig): void {
     }
 
     if (spec.account !== undefined) {
-      if (CLI_HOME_VARIABLE_BY_PROVIDER[provider as TeamRoleProvider] === undefined) {
+      if (!isBuiltinAgentType(provider) || CLI_HOME_VARIABLE_BY_PROVIDER[provider] === undefined) {
         throw new Error(
           `[OMC] team.roleRouting.${rawRoleKey}.account: provider "${provider}" has no CLI home variable. Allowed providers: ${Object.keys(CLI_HOME_VARIABLE_BY_PROVIDER).join(", ")}`,
         );
@@ -688,12 +722,21 @@ export function validateTeamConfig(config: PluginConfig): void {
           `[OMC] team.roleRouting.${rawRoleKey}.reasoningEffort: must be a string, got ${typeof spec.reasoningEffort}`,
         );
       }
-      const allowedForProvider = REASONING_EFFORT_BY_PROVIDER[provider];
-      if (!allowedForProvider || !allowedForProvider.has(spec.reasoningEffort)) {
-        const allowed = allowedForProvider ? [...allowedForProvider].join("|") : "(not supported for this provider)";
-        throw new Error(
-          `[OMC] team.roleRouting.${rawRoleKey}.reasoningEffort: invalid value "${spec.reasoningEffort}" for provider "${provider}". Allowed: ${allowed}`,
-        );
+      // A custom provider accepts a non-empty effort value only when its entry names an effortFlag.
+      if (!isBuiltinAgentType(provider)) {
+        if (!customProviderAcceptsEffort(provider) || spec.reasoningEffort.trim() === "") {
+          throw new Error(
+            `[OMC] team.roleRouting.${rawRoleKey}.reasoningEffort: invalid value "${spec.reasoningEffort}" for provider "${provider}". Allowed: (not supported for this provider)`,
+          );
+        }
+      } else {
+        const allowedForProvider = REASONING_EFFORT_BY_PROVIDER[provider];
+        if (!allowedForProvider || !allowedForProvider.has(spec.reasoningEffort)) {
+          const allowed = allowedForProvider ? [...allowedForProvider].join("|") : "(not supported for this provider)";
+          throw new Error(
+            `[OMC] team.roleRouting.${rawRoleKey}.reasoningEffort: invalid value "${spec.reasoningEffort}" for provider "${provider}". Allowed: ${allowed}`,
+          );
+        }
       }
     }
   }
@@ -701,14 +744,6 @@ export function validateTeamConfig(config: PluginConfig): void {
 
 const AUTOPILOT_EXECUTION_BACKENDS = new Set(["team", "solo"]);
 const AUTOPILOT_PLANNING_MODES = new Set(["ralplan", "direct"]);
-const AUTOPILOT_TEAM_AGENT_TYPES = new Set([
-  "claude",
-  "codex",
-  "gemini",
-  "grok",
-  "cursor",
-  "antigravity",
-]);
 
 const AUTOPILOT_WORKFLOW_NAME = /^[a-z][a-z0-9-]{0,62}$/;
 const AUTOPILOT_WORKFLOW_RESERVED_NAMES = new Set([
@@ -903,10 +938,10 @@ export function validateAutopilotConfig(config: PluginConfig): void {
     for (const agentType of team.agentTypes) {
       if (
         typeof agentType !== "string" ||
-        !AUTOPILOT_TEAM_AGENT_TYPES.has(agentType)
+        !isKnownProvider(agentType)
       ) {
         throw new Error(
-          `[OMC] autopilot.team.agentTypes: invalid value "${String(agentType)}". Allowed: ${[...AUTOPILOT_TEAM_AGENT_TYPES].join(", ")}`,
+          `[OMC] autopilot.team.agentTypes: invalid value "${String(agentType)}". Allowed: ${listKnownProviders().join(", ")}`,
         );
       }
     }
@@ -952,8 +987,7 @@ function applyModelProfile(config: PluginConfig, envName: string | undefined): P
   const name = selectModelProfileName(config, envName);
   if (!name) return config;
 
-  const profile = config.modelProfiles?.[name];
-  if (!profile) {
+  if (config.modelProfiles === undefined || !Object.hasOwn(config.modelProfiles, name)) {
     const known = listModelProfileNames(config).join(", ") || "none defined";
     if (envName?.trim()) {
       console.warn(`[OMC] OMC_MODEL_PROFILE: unknown profile "${name}" (defined: ${known}); continuing without a profile.`);
@@ -961,7 +995,10 @@ function applyModelProfile(config: PluginConfig, envName: string | undefined): P
     }
     throw new Error(`activeModelProfile "${name}" is not defined in modelProfiles (defined: ${known})`);
   }
-  const overlay = pickModelProfileOverlay(profile);
+  // Only the selected profile is checked here: an unselected entry never blocks a load.
+  const problem = modelProfileProblem(name, config.modelProfiles[name]);
+  if (problem !== undefined) throw new Error(problem);
+  const overlay = pickModelProfileOverlay(config.modelProfiles[name]);
   return deepMerge(dropAccountsOfChangedProviders(config, overlay), overlay);
 }
 
@@ -974,6 +1011,31 @@ function rejectProjectTeamAccounts(projectConfig: PluginConfig): void {
   if (team && typeof team === "object" && (team as Record<string, unknown>).accounts !== undefined) {
     throw new Error("[OMC] project team.accounts: not allowed in .claude/omc.jsonc; define CLI accounts in the user config");
   }
+}
+
+/**
+ * `team.customProviders` names an executable and its launch arguments, which a worker runs. The project file is part
+ * of the repository, so only the user config may define custom providers. Without the switch the section is ignored
+ * (see registerCustomProviders), so there is nothing to reject.
+ */
+function rejectProjectTeamCustomProviders(projectConfig: PluginConfig): void {
+  if (process.env.OMC_TEAM_CUSTOM_PROVIDERS !== "1") return;
+  const team = (projectConfig as Record<string, unknown>).team;
+  if (team && typeof team === "object" && (team as Record<string, unknown>).customProviders !== undefined) {
+    throw new Error("[OMC] project team.customProviders: not allowed in .claude/omc.jsonc; define custom providers in the user config");
+  }
+}
+
+/**
+ * Register the custom providers for a team directory. Recovery owners, service repair and scale-up
+ * run in processes that never started the team, so they call this before they resolve a provider.
+ * Only the user config is read, and only when the switch is on: an error in any other section or in
+ * the project file must not stop recovery, repair, scale-up or the Stop hook.
+ */
+export function registerTeamCustomProviders(teamCwd: string): void {
+  if (process.env.OMC_TEAM_CUSTOM_PROVIDERS !== "1") return;
+  const userConfig = loadJsoncFile(getConfigPaths(teamCwd).user);
+  registerCustomProviders(userConfig?.team?.customProviders);
 }
 
 export function loadConfig(workingDirectory?: string): PluginConfig {
@@ -994,6 +1056,7 @@ export function loadConfig(workingDirectory?: string): PluginConfig {
   if (projectConfig) {
     validateAutopilotWorkflows(projectConfig, "project");
     rejectProjectTeamAccounts(projectConfig);
+    rejectProjectTeamCustomProviders(projectConfig);
     config = deepMerge(config, projectConfig);
   }
 

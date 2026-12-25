@@ -34,24 +34,33 @@ function panelSessions(): Set<string> {
   return new Set(loadAllMappings().filter((mapping) => !!mapping.tmuxPaneId).map((mapping) => mapping.sessionId));
 }
 
-/** One group per location, in the order the items arrive. A host that did not answer is named first. */
+/**
+ * One group per location, in the order the items arrive. A host that did not answer is named first. The open wishes
+ * follow in their own section, after the queue.
+ */
 export function renderAttentionText(result: AttentionResult): string {
   const lines: string[] = [];
   if (result.host !== 'ok') lines.push(`host: ${result.host}`);
-  if (result.items.length === 0) return [...lines, '(nothing waits for you)'].join('\n');
-
-  const groups = new Map<string, AttentionItem[]>();
-  for (const item of result.items) {
-    const key = item.location ?? '(no location)';
-    groups.set(key, [...(groups.get(key) ?? []), item]);
-  }
-  for (const [location, items] of groups) {
-    lines.push(location);
-    for (const item of items) {
-      lines.push(`  ${item.severity} ${item.kind} ${item.session_id ?? '-'} -> ${item.recommended_action}`);
-      if (item.summary !== '') lines.push(`      ${item.summary}`);
-      if (item.operator_question !== null) lines.push(`      ? ${item.operator_question}`);
+  if (result.items.length === 0) {
+    lines.push('(nothing waits for you)');
+  } else {
+    const groups = new Map<string, AttentionItem[]>();
+    for (const item of result.items) {
+      const key = item.location ?? '(no location)';
+      groups.set(key, [...(groups.get(key) ?? []), item]);
     }
+    for (const [location, items] of groups) {
+      lines.push(location);
+      for (const item of items) {
+        lines.push(`  ${item.severity} ${item.kind} ${item.session_id ?? '-'} -> ${item.recommended_action}`);
+        if (item.summary !== '') lines.push(`      ${item.summary}`);
+        if (item.operator_question !== null) lines.push(`      ? ${item.operator_question}`);
+      }
+    }
+  }
+  if (result.wishes.length > 0) {
+    lines.push(`wishes (${result.wishes.length} open)`);
+    for (const wish of result.wishes) lines.push(`  ${wish.kind} ${wish.wish_key}: ${wish.text}`);
   }
   return lines.join('\n');
 }

@@ -2,6 +2,8 @@
  * Shared types for Oh-My-ClaudeCode
  */
 
+import type { BuiltinAgentType, CustomProviderName } from "../team/providers.js";
+
 export type ModelType = "sonnet" | "opus" | "haiku" | "fable" | "inherit";
 
 export interface AgentConfig {
@@ -18,13 +20,7 @@ export interface AgentConfig {
 
 export type AutopilotExecutionBackend = "team" | "solo";
 export type AutopilotPlanningMode = "ralplan" | "direct" | false;
-export type AutopilotTeamAgentType =
-  | "claude"
-  | "codex"
-  | "gemini"
-  | "grok"
-  | "cursor"
-  | "antigravity";
+export type AutopilotTeamAgentType = TeamRoleProvider;
 
 /** Built-in stages admitted by version 1 named autopilot workflows. */
 export type AutopilotWorkflowStage = "ralplan" | "execution" | "ralph" | "qa";
@@ -492,7 +488,7 @@ export const CANONICAL_TEAM_ROLES = [
 export type CanonicalTeamRole = typeof CANONICAL_TEAM_ROLES[number];
 
 /** Provider for /team role routing. */
-export type TeamRoleProvider = 'claude' | 'codex' | 'gemini' | 'grok' | 'cursor' | 'antigravity';
+export type TeamRoleProvider = BuiltinAgentType | CustomProviderName;
 
 /** Tier name accepted in role-assignment `model` field. */
 export type TeamRoleTier = 'HIGH' | 'MEDIUM' | 'LOW';
@@ -558,7 +554,7 @@ export interface TeamOpsConfig {
 }
 
 /** Environment variable that points a CLI provider at its home directory, per provider. Only these providers accept a role `account`. */
-export const CLI_HOME_VARIABLE_BY_PROVIDER: Partial<Record<TeamRoleProvider, string>> = {
+export const CLI_HOME_VARIABLE_BY_PROVIDER: Partial<Record<BuiltinAgentType, string>> = {
   codex: 'CODEX_HOME',
 };
 
@@ -572,10 +568,28 @@ export interface TeamCliAccount {
   key: { dir: string };
 }
 
+/** One user-defined CLI provider in `team.customProviders`, keyed by provider name. */
+export interface TeamCustomProviderConfig {
+  /** Bare executable name resolved on PATH. */
+  binary: string;
+  installInstructions?: string;
+  /** Arguments placed before the model, effort and prompt flags. */
+  launchArgs?: string[];
+  modelFlag?: string;
+  effortFlag?: string;
+  promptModeFlag?: string;
+  supportsPromptMode?: boolean;
+}
+
 /** `team` config block in PluginConfig. */
 export interface TeamConfigBlock {
   ops?: TeamOpsConfig;
   accounts?: TeamCliAccount[];
+  customProviders?: Record<string, TeamCustomProviderConfig>;
+  /** Billing of each provider's CLI: `included` (covered by a plan) or `paid` (per use). Without an entry the cost is unknown. */
+  providerBilling?: Partial<Record<TeamRoleProvider, 'included' | 'paid'>>;
+  /** Minimum CLI version per provider (x.y.z). `omc doctor providers` reports a CLI below its floor. Empty by default. */
+  providerMinVersions?: Partial<Record<TeamRoleProvider, string>>;
   roleRouting?: Partial<Record<CanonicalTeamRole, TeamRoleAssignmentSpec>> & {
     orchestrator?: OrchestratorSpec;
   };
@@ -586,12 +600,19 @@ export interface TeamConfigBlock {
  * routing values are layered over the base config when the profile is active.
  */
 export interface ModelProfileConfig {
-  /** Main-loop model. Read only by `omc launch --model-profile`. */
+  /** Main-loop model. Read by `omc launch --model-profile` and `omc acp agent --profile`. */
   main?: string;
+  /** Permission mode of an ACP agent session started with `omc acp agent --profile`. Unset keeps the default. */
+  permissionMode?: ProfilePermissionMode;
+  /** OMC agent (a key of the agent definitions, for example `executor`) whose prompt the ACP session adds to its system prompt. */
+  role?: string;
   routing?: { tierModels?: NonNullable<PluginConfig['routing']>['tierModels'] };
   agents?: PluginConfig['agents'];
   team?: { roleRouting?: TeamConfigBlock['roleRouting'] };
 }
+
+/** Permission modes a profile can set. bypassPermissions is not offered to a profile. */
+export type ProfilePermissionMode = 'default' | 'acceptEdits' | 'plan' | 'dontAsk';
 
 /** CLI home of a role's worker: the variable and the directory of the account that the role uses. */
 export interface CliHome {

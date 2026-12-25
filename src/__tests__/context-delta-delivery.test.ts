@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { tmpdir, homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -87,6 +87,26 @@ describe('deliverContext', () => {
       utimesSync(record, future, future);
       expect(deliver(STAGE_PROMPT)).toBe(STAGE_PROMPT);
     } finally {
+      if (previous === undefined) delete process.env.OMC_JEV_LOG_DIR;
+      else process.env.OMC_JEV_LOG_DIR = previous;
+    }
+  });
+
+  it('reads the compaction spool from the default Jev log dir when OMC_JEV_LOG_DIR is unset', () => {
+    const previous = process.env.OMC_JEV_LOG_DIR;
+    delete process.env.OMC_JEV_LOG_DIR;
+    session = 'default-spool';
+    const record = join(homedir(), '.omc', 'state', 'jev', 'compaction-spool', `${session}--default.json`);
+    try {
+      deliver(STAGE_PROMPT);
+      approveContextBaselines({ stateRoot, session });
+      mkdirSync(dirname(record), { recursive: true });
+      writeFileSync(record, '{}');
+      const future = new Date(Date.now() + 60_000);
+      utimesSync(record, future, future);
+      expect(deliver(STAGE_PROMPT)).toBe(STAGE_PROMPT);
+    } finally {
+      rmSync(record, { force: true });
       if (previous === undefined) delete process.env.OMC_JEV_LOG_DIR;
       else process.env.OMC_JEV_LOG_DIR = previous;
     }
