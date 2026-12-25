@@ -35,6 +35,8 @@ function seriesCallKey(statePath) {
  * started by. Fail-open: an unreadable state or a busy lock leaves the state as it is.
  */
 export async function clearFailureSeriesOnSuccess(directory, sessionId, toolName, toolInput) {
+  // A background launch reports before the command runs: its PostToolUse is not a result, so it does not end the series.
+  if (toolInput && toolInput.run_in_background === true) return;
   try {
     if (!sessionId || !SESSION_ID_REGEX.test(sessionId)) return;
     const root = await resolveOmcStateRoot(failureHookDirectory(directory));
