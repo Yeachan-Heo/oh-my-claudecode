@@ -251,7 +251,7 @@ describe('default OMC state, team roles and worker profiles', () => {
   let root = '';
   let userDir = '';
   let savedSwitch: string | undefined;
-  let savedConfigDir: string | undefined;
+  let savedXdgConfigHome: string | undefined;
 
   /** Replaces the user configuration: under a guarded switch the project file cannot choose a worker's provider. */
   function writeConfig(config: object): void {
@@ -262,8 +262,8 @@ describe('default OMC state, team roles and worker profiles', () => {
     root = mkdtempSync(join(homedir(), 'omc-state-profile-'));
     userDir = mkdtempSync(join(homedir(), 'omc-state-user-'));
     mkdirSync(join(userDir, 'claude-omc'), { recursive: true });
-    savedConfigDir = process.env.CLAUDE_CONFIG_DIR;
-    process.env.CLAUDE_CONFIG_DIR = userDir;
+    savedXdgConfigHome = process.env.XDG_CONFIG_HOME;
+    process.env.XDG_CONFIG_HOME = userDir;
     writeConfig({ team: { roleRouting: { critic: { provider: 'gemini' }, executor: { provider: 'codex' } } } });
     savedSwitch = process.env.OMC_TEAM_WORKER_PERMISSIONS;
     process.env.OMC_TEAM_WORKER_PERMISSIONS = 'guarded';
@@ -272,8 +272,8 @@ describe('default OMC state, team roles and worker profiles', () => {
   afterEach(() => {
     if (savedSwitch === undefined) delete process.env.OMC_TEAM_WORKER_PERMISSIONS;
     else process.env.OMC_TEAM_WORKER_PERMISSIONS = savedSwitch;
-    if (savedConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
-    else process.env.CLAUDE_CONFIG_DIR = savedConfigDir;
+    if (savedXdgConfigHome === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = savedXdgConfigHome;
     rmSync(root, { recursive: true, force: true });
     rmSync(userDir, { recursive: true, force: true });
   });
