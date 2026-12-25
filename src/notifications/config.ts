@@ -987,7 +987,9 @@ function parseTelegramUserIds(
   }
 
   if (Array.isArray(configValue)) {
+    // Telegram reports user ids as JSON numbers, so a configured integer id counts the same as its string form.
     const ids = configValue
+      .map((id) => (typeof id === "number" && Number.isSafeInteger(id) ? String(id) : id))
       .filter((id) => typeof id === "string" && /^\d{5,15}$/.test(id));
     if (ids.length > 0) return ids;
   }

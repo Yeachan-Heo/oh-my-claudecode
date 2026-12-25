@@ -558,3 +558,24 @@ export function paneLooksReady(
   if (signals.bootstrapping) return false;
   return signals.idlePrompt;
 }
+
+// A numbered choice drawn with the focus marker ("❯ 1. Yes") or the footer of a choice dialog.
+const CHOICE_DIALOG_LINE = /^\s*(?:[│┃║▌▐▏▕╎┆┊]\s*)?❯\s*\d+\.\s|Esc to cancel/iu;
+
+/**
+ * Whether a chat reply may be typed into this pane. The agent's own input field must be among the last drawn
+ * lines, no trust prompt or startup status line may be drawn, and no choice dialog may be open unless the reply
+ * answers an ask-user-question dialog. A word such as "loading" counts only on a status line, and an old prompt
+ * line higher on the screen does not count.
+ */
+export function paneAcceptsReply(
+  captured: string,
+  askUserQuestion: boolean,
+  provider?: CliAgentType,
+): boolean {
+  const signals = observePane(captured, provider);
+  if (signals.trust || signals.startupStatus) return false;
+  const tail = paneLines(captured).filter((line) => line.trim() !== '').slice(-8);
+  if (!tail.some((line) => patternsFor(provider).idlePromptLine.test(line))) return false;
+  return askUserQuestion || !tail.some((line) => CHOICE_DIALOG_LINE.test(line));
+}

@@ -118,7 +118,7 @@ import type { DiscordVoiceSession } from "../meetings/discord-voice.js";
 import { getReplyConfig, parseMentionAllowedMentions } from "./config.js";
 import { loadSecretsHelper } from "./secrets-helper.js";
 import { keyShapesEnabled, redactedPrefix, redactedPreview, redactTokens } from "./redact.js";
-import { paneHasTrustPrompt, paneLooksReady } from "../team/pane-readiness.js";
+import { paneAcceptsReply } from "../team/pane-readiness.js";
 import {
   getProcessStartIdentity,
   isProcessAlive,
@@ -1529,8 +1529,9 @@ async function injectReplyOutcome(
 
   if (interrupt) return sendInterrupt();
 
-  // Type only into the agent's ready input field. A shell prompt, a permission prompt or a trust prompt gets no reply.
-  if (!paneLooksReady(content) || paneHasTrustPrompt(content)) {
+  // Type only into the agent's ready input field. A trust prompt or a choice dialog gets no reply, except the
+  // ask-user-question dialog that the reply answers.
+  if (!paneAcceptsReply(content, mapping?.event === "ask-user-question")) {
     log(`WARN: Pane ${paneId} is not at the agent input field. Skipping injection.`);
     return "not_attempted";
   }
@@ -2156,8 +2157,14 @@ export async function pollTelegram(
         continue;
       }
 
-      // Filter: sender is in authorizedTelegramUserIds (fail-closed: an empty list rejects every sender)
-      if (!msg.from || !(config.authorizedTelegramUserIds ?? []).includes(String(msg.from.id))) {
+      // Filter: sender is in authorizedTelegramUserIds. A private chat (from.id equals chat.id) needs no list.
+      // In a group an empty list rejects every sender, and the rejection is logged.
+      const authorizedIds = config.authorizedTelegramUserIds ?? [];
+      const privateChat = msg.from !== undefined && msg.from.id === msg.chat.id;
+      if (!msg.from || !(privateChat || authorizedIds.includes(String(msg.from.id)))) {
+        if (authorizedIds.length === 0) {
+          log("WARN: Telegram group message ignored: authorizedTelegramUserIds is empty (set OMC_REPLY_TELEGRAM_USER_IDS).");
+        }
         state.telegramLastUpdateId = update.update_id;
         writeDaemonState(state);
         continue;
