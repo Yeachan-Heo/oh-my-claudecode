@@ -2397,16 +2397,38 @@ const WORD_CUT = /[\s;|&()"'<>{}`]/; // what ends a plain path in front of a hos
 const WRAPPER_NAME = /^(?:[^\s"']*[\\/])?(env|sudo|doas|exec|command|eval|nohup|time|timeout|xargs|nice|stdbuf|setsid)$/;
 const ENV_VALUE_OPTIONS = new Set(['-u', '-C', '-S', '--unset', '--chdir', '--split-string']);
 // The delimiter of a here-document: a word that starts with a letter or _ (a backslash before it is allowed), or a quoted text. m[1] or m[3] is the delimiter.
-// A here-string (<<<) and a shift (1<<4) are not here-documents.
+// A here-string (<<<) is not a here-document.
 const HEREDOC_OPERATOR = /(?<!<)<<-?[ \t]*(?:\\?([\w-]+)|(["'])([^"'\r\n]+)\2)/y;
-// A << after an open (( with no )) before it is a shift in arithmetic ($((1<<4)), (( x<<2 ))), not a here-document.
-const ARITHMETIC_BEFORE = /\(\((?:(?!\)\)).)*$/;
-// The here-document that starts with the << at i: { end, delim } (delim is the word or the quoted text), or null.
+// The here-document that starts with the << at i: { end, delim } (delim is the word or the quoted text), or null. A shift of arithmetic is none.
 function heredocAt(command, i) {
-  if (ARITHMETIC_BEFORE.test(command.slice(Math.max(0, i - 200), i))) return null;
   HEREDOC_OPERATOR.lastIndex = i;
   const m = HEREDOC_OPERATOR.exec(command);
-  return m ? { end: i + m[0].length, delim: m[1] ?? m[3] } : null;
+  if (!m || isArithmeticShift(command, i)) return null;
+  return { end: i + m[0].length, delim: m[1] ?? m[3] };
+}
+// The << at i is a shift of an arithmetic command (( )) or $(( )) when a (( opens before it and a )) closes after it on the same line, each within
+// ARITHMETIC_SCAN characters. The text between them has no quote, backtick, ;, #, backslash or line break, and its parentheses are balanced.
+// Anything else is read as a here-document: a shift that is not proven one is refused.
+const ARITHMETIC_SCAN = 200;
+const ARITHMETIC_TEXT_REFUSED = /["'`;#\\\r\n]/;
+function isArithmeticShift(command, i) {
+  const before = command.slice(Math.max(0, i - ARITHMETIC_SCAN), i);
+  const open = before.lastIndexOf('((');
+  if (open < 0) return false;
+  const after = command.slice(i + 2, i + 2 + ARITHMETIC_SCAN);
+  const close = after.indexOf('))');
+  if (close < 0) return false;
+  const text = before.slice(open + 2) + '<<' + after.slice(0, close);
+  if (ARITHMETIC_TEXT_REFUSED.test(text)) return false;
+  let depth = 0;
+  for (const c of text) {
+    if (c === '(') depth++;
+    else if (c === ')') {
+      depth--;
+      if (depth < 0) return false;
+    }
+  }
+  return depth === 0;
 }
 // The text before a host name that is the text of sh -c or bash -c: the host starts a command. A quote, a parenthesis or a word break may stand before the shell name.
 const SHELL_TEXT_BEFORE = /(?:^|[\s\\/"'(])(?:ba|z|da|k)?sh(?:\s+-\S+)*\s+-\w*c\s*$/;
