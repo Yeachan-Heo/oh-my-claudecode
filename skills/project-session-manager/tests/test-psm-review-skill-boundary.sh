@@ -443,6 +443,7 @@ assert_equals "step 4 with PR hooks: the block succeeds" "0" "$BLOCK_RC"
 assert_equals "step 4 with PR hooks: the checkout is there" "yes" "$(exists "${case_dir}/home/.psm/worktrees/demo/pr-1/pr.txt")"
 assert_equals "step 4 with PR hooks: post-index-change does not run" "no" "$(exists "${case_dir}/hook-ran-post-index-change")"
 assert_equals "step 4 with PR hooks: pre-commit does not run" "no" "$(exists "${case_dir}/hook-ran-pre-commit")"
+assert_equals "step 4 with PR hooks: the worktree config holds core.hooksPath=/dev/null" "/dev/null" "$(git -C "${case_dir}/home/.psm/worktrees/demo/pr-1" config --worktree --get core.hooksPath)"
 
 echo ""
 echo "Results: ${PASS} passed, ${FAIL} failed"
