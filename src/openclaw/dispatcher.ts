@@ -137,22 +137,27 @@ export async function wakeGateway(
 /** Name prefix of the environment variables that carry command-gateway placeholder values. */
 const OPENCLAW_VAR_PREFIX = "OPENCLAW_VAR_";
 
-/**
- * Matches a command template that the shell may read a second time as code. A command word counts at the start,
- * after whitespace, or after one of `/ \ " ' ` ( ; | &`; it may carry a `.exe` suffix; case is ignored.
- * - a shell (sh, bash, ..., fish) unless a script file follows it;
- * - ssh, eval, su, sudo, doas, runuser, xargs, watch, flock, parallel, tmux, screen, osascript, awk, gawk, mawk, cmd;
- * - powershell and pwsh unless `-File` follows them;
- * - python (any version), node, nodejs, deno, bun, perl, ruby, php with a code option (-c, -e, -r, -p, --eval, eval,
- *   also clustered);
- * - `$SHELL`, a here-document (`<<`, not `<<<`) and arithmetic `$((`.
- * One match anywhere in the template switches every placeholder of that template to the literal form.
- */
-const SECOND_READ_TEMPLATE =
-  /(?:^|[\s\\/"'`(;|&])(?:(?:ssh|eval|su|sudo|doas|runuser|xargs|watch|flock|parallel|tmux|screen|osascript|awk|gawk|mawk|cmd)(?:\.exe)?(?![\w.-])|(?:sh|bash|zsh|dash|ash|ksh|csh|tcsh|fish)(?:\.exe)?(?![\w.-])(?![ \t]+[^\s<;&|()-])|(?:powershell|pwsh)(?:\.exe)?(?![\w.-])(?![ \t]+-file(?![\w.-]))|(?:python[\d.]*|nodejs|node|deno|bun|perl|ruby|php)(?:\.exe)?(?![\w.-])(?=[^\n]*?(?:[ \t]-[a-z]*[cerp][a-z]*\b|[ \t]--eval\b|[ \t]eval\b)))|\$\{?SHELL\b|(?<!<)<<(?!<)|\$\(\(/i;
+/** Simple command: optional `NAME=value` assignments, then a listed command or a script file, optionally after a shell or interpreter. */
+const EXACT_VALUE_TEMPLATE =
+  /^(?:[A-Za-z_]\w*=\S*\s+)*(?:(?:curl|wget|echo|printf|notify-send|logger|openclaw|clawhip)(?=\s|$)|(?:(?:sh|bash|zsh|python3?|node|bun|ruby|perl)\s+)?\S+\.(?:sh|bash|py|js|mjs|cjs|ts|rb|pl)(?=\s|$))/;
 
-/** Characters that survive in a value written into a template that is read a second time. Every other one becomes a space. */
-const UNSAFE_CODE_CHARS = /[^\p{L}\p{N} .,:_/@+=-]/gu;
+/** Whether the whole template is one simple command: no newline, `;`, `|`, `&`, `(`, `)`, `<` or `#` outside quotes. */
+function isSimpleCommand(template: string): boolean {
+  const body = template.replace(/\s+2>&1\s*$/, "");
+  if (/`|\$\(|\\(?:\n|$)/.test(template) || !EXACT_VALUE_TEMPLATE.test(body)) return false;
+  let quote = "";
+  for (let i = 0; i < body.length; i++) {
+    const c = body[i];
+    if (c === "\\" && quote !== "'") {
+      if (!quote && /[\n;|&()<#]/.test(body[i + 1] ?? "")) return false;
+      i++;
+    } else if (quote) {
+      if (c === quote) quote = "";
+    } else if (c === '"' || c === "'") quote = c;
+    else if (/[\n;|&()<#]/.test(c)) return false;
+  }
+  return quote === "";
+}
 
 /** Quoting at a point of a command template. */
 type ShellQuote = "plain" | "double" | "single";
@@ -187,6 +192,8 @@ function quoteAt(template: string, offset: number): ShellQuote {
         outer.push({ quote, closer: "`" });
         quote = "plain";
       }
+    } else if (c === "#" && quote === "plain" && (i === 0 || /\s/.test(template[i - 1]))) {
+      while (i + 1 < offset && template[i + 1] !== "\n") i++;
     } else if (c === "(" && quote === "plain") {
       outer.push({ quote, closer: ")" });
     } else if (c === ")" && quote === "plain" && outer[outer.length - 1]?.closer === ")") {
@@ -200,9 +207,7 @@ function quoteAt(template: string, offset: number): ShellQuote {
  * Wake a command-type OpenClaw gateway by executing a shell command.
  *
  * The command template supports {{variable}} placeholders. The raw value of each one is set in an OPENCLAW_VAR_<name>
- * environment variable. A template the shell may read a second time as code (see SECOND_READ_TEMPLATE) gets the value
- * cleaned of every unsafe character and written literally. Any other template gets a reference to the variable,
- * quoted to match the placeholder's position.
+ * environment variable. A simple command (see EXACT_VALUE_TEMPLATE) references it; other templates get it cleaned.
  */
 export async function wakeCommandGateway(
   gatewayName: string,
@@ -216,24 +221,19 @@ export async function wakeCommandGateway(
     const execFileAsync = promisify(execFile);
 
     const template = gatewayConfig.command;
-    const readTwice = SECOND_READ_TEMPLATE.test(template);
+    const exact = isSimpleCommand(template);
     const command = template.replace(/\{\{(\w+)\}\}/g, (match, key: string, offset: number) => {
       const value = variables[key];
       if (value === undefined) return match;
       const quote = quoteAt(template, offset);
-      if (readTwice) {
-        const literal = value.replace(UNSAFE_CODE_CHARS, " ");
-        return quote === "plain" ? `'${literal}'` : literal;
+      if (!exact) {
+        const literal = value.replace(/[^\p{L}\p{M}\p{N} .,:_/@+=?!-]/gu, (ch) => (ch === "'" ? "\u2019" : " "));
+        const apostrophes = template.slice(template.lastIndexOf('"', offset - 1) + 1, offset).split("'").length - 1;
+        return quote === "plain" || (quote === "double" && apostrophes % 2 === 0) ? `'${literal}'` : literal;
       }
       const ref = `\${${OPENCLAW_VAR_PREFIX}${key}}`;
-      switch (quote) {
-        case "double":
-          return ref;
-        case "single":
-          return `'"${ref}"'`;
-        default:
-          return `"${ref}"`;
-      }
+      if (quote === "double") return ref;
+      return quote === "single" ? `'"${ref}"'` : `"${ref}"`;
     });
 
     const timeout = gatewayConfig.timeout ?? DEFAULT_TIMEOUT_MS;
