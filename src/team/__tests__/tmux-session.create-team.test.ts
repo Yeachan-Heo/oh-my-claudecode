@@ -393,7 +393,7 @@ describe('createTeamSession context resolution', () => {
       expect(socket).toMatch(/^\/tmp\/o-/);
       const calls = mockedCalls.execFileArgs.filter(args => args[0] === '-S' && args[1] === socket);
       const bootstrap = calls.find(args => args.includes('new-session'));
-      expect(bootstrap).toEqual(expect.arrayContaining(['-d', '-s', '-c', '/', '/bin/sleep', '15']));
+      expect(bootstrap).toEqual(expect.arrayContaining(['-d', '-s', '-c', '/', 'sleep', '15']));
       const name = bootstrap![bootstrap!.indexOf('-s') + 1];
       const guarded = calls.filter(args => args.includes('if-shell')).map(args => args.join(' '));
       expect(guarded.find(cmd => cmd.includes('new-session'))).toContain('omc-team-race-team-');

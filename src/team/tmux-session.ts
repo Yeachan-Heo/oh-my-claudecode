@@ -3275,7 +3275,7 @@ export async function createTeamSession(
           // Multiple argv entries bypass the shell and its startup files.
           return tmuxExecAsync([
             "-S", freshSocketPathForEvidence,
-            "new-session", "-d", "-s", bootstrapSession, "-c", "/", "/bin/sleep", "15",
+            "new-session", "-d", "-s", bootstrapSession, "-c", "/", "sleep", "15",
             ";", "set-option", "-g", "exit-empty", "on",
             ";", "set-window-option", "-t", `=${bootstrapSession}:`, "remain-on-exit", "off",
           ], options);
