@@ -26,8 +26,11 @@ describe('reprobrakteam D06053: leader injection keeps a working leader running'
   });
 
   it('does not send Ctrl+C to a herdr leader that is running a task', async () => {
-    await injectToLeaderPane('herdr:ws1', 'w1:p1', 'Inbox ready');
+    const delivered = await injectToLeaderPane('herdr:ws1', 'w1:p1', 'Inbox ready');
 
+    expect(herdrMocks.capture).toHaveBeenCalledWith('w1:p1');
+    expect(delivered).toBe(false);
+    expect(herdrMocks.sendPrompt).not.toHaveBeenCalled();
     const ctrlC = herdrMocks.sendKey.mock.calls.filter(([, key]) => key === 'ctrl+c');
     expect(ctrlC).toEqual([]);
   });
