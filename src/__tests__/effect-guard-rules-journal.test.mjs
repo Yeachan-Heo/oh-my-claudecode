@@ -1,6 +1,6 @@
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { evaluateEffectGuard } from '../../scripts/lib/effect-guard.mjs';
 
@@ -9,6 +9,11 @@ const omcRoot = join(base, '.omc');
 const rules = join(omcRoot, 'effect-accept.json');
 const journalRecord = join(omcRoot, 'state', 'effects', '000000000001.json');
 mkdirSync(omcRoot, { recursive: true });
+// The rules file is a link to a file of another name, so the target of the link is a name the command can write.
+const policy = join(base, 'policy', 'policy-target.json');
+mkdirSync(dirname(policy), { recursive: true });
+writeFileSync(policy, '{}');
+symlinkSync(policy, rules);
 
 afterAll(() => {
   rmSync(base, { recursive: true, force: true });
@@ -17,8 +22,16 @@ afterAll(() => {
 const refusalOf = (toolName, toolInput) => evaluateEffectGuard(toolName, toolInput, omcRoot, base)?.reason ?? '';
 
 describe('effect guard on rules file and journal writes', () => {
-  it('curl -o cannot write the effect rules file', () => {
-    expect(refusalOf('Bash', { command: `curl -o ${rules} https://example.invalid/rules.json` })).toMatch(/EFFECT GUARD/);
+  it('curl -o cannot write a record of the effect journal', () => {
+    expect(refusalOf('Bash', { command: `curl -o ${journalRecord} https://example.invalid/record.json` })).toMatch(/EFFECT GUARD/);
+  });
+
+  it('curl -o cannot write the target of the symlinked rules file', () => {
+    expect(refusalOf('Bash', { command: `curl -o ${policy} https://example.invalid/rules.json` })).toMatch(/EFFECT GUARD/);
+  });
+
+  it('curl with a glued -o cannot write a record of the effect journal', () => {
+    expect(refusalOf('Bash', { command: `curl -o${journalRecord} https://example.invalid/record.json` })).toMatch(/EFFECT GUARD/);
   });
 
   it('git checkout cannot restore the effect rules file', () => {

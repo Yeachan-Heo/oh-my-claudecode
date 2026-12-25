@@ -90,6 +90,10 @@ function shellTokens(command) {
 
 /** A prefix that names the operand of a command: `of=` (dd), `--option=` (GNU), `-Name:` (PowerShell). */
 const OPERAND_PREFIX = /^(?:of=|--[\w-]+=|-[A-Za-z][\w-]*:)/;
+/** The download commands: curl and wget, which write the file that an output option names. */
+const DOWNLOAD_VERBS = new Set(['curl', 'wget']);
+/** An output option of curl or wget glued to its operand: `-o<file>`, `-O<file>`, `-P<dir>`. */
+const GLUED_OUTPUT_OPTION = /^-[oOP](?=.)/;
 
 const CD_VERBS = new Set(['cd', 'chdir', 'pushd', 'set-location', 'sl']);
 /** The commands that remove, move or rename a path. The verb is the command word, so a flag such as `--rm` is not one. */
@@ -348,7 +352,8 @@ function shellScope(command, commands, baseDir) {
  * guard cannot read is resolved as written, so a literal journal path with a variable file name still names the journal.
  */
 function shellCandidates(command, commands, dirs, powershell) {
-  const values = [...commands.flatMap((c) => c.values), ...shellTokens(command)];
+  // A curl or wget output option glued to its operand (`-o.omc/x`, `-O<file>`, `-P<dir>`) names the file after the option letter.
+  const values = [...commands.flatMap((c) => c.values.map((value) => (DOWNLOAD_VERBS.has(c.verb) ? value.replace(GLUED_OUTPUT_OPTION, '') : value))), ...shellTokens(command)];
   const paths = [];
   for (const value of values) {
     const text = powershell ? value.replace(/\\/g, '/') : value;
@@ -724,7 +729,7 @@ function policyTargetReason(toolName, toolInput, rulesPath, baseDir) {
     return undefined;
   }
   if (SHELL_TOOLS.has(toolName) && typeof input.command === 'string' && targetName !== EFFECT_ACCEPT_RULES_FILE) {
-    if (input.command.toLowerCase().includes(targetName) && hasWriteVerb(toolName, input.command)) {
+    if (input.command.toLowerCase().includes(targetName) && (hasWriteVerb(toolName, input.command) || commandsOf(input.command, toolName === 'PowerShell').some(isWrite))) {
       return `[EFFECT GUARD] this ${toolName} call can replace or remove the target of ${EFFECT_ACCEPT_RULES_FILE}. The effect rules file is owner-managed.`;
     }
   }
