@@ -15,7 +15,7 @@ const { homedir } = require('node:os');
 // that git runs (core.fsmonitor, core.pager, filter and diff drivers, core.hooksPath, editors) and user.* names the identity a commit is made and signed under.
 const TOLERATED_CONFIG_KEYS = /^branch\./;
 // The most include files followed from one config file (an include of an include counts one level more).
-const MAX_INCLUDE_DEPTH = 5;
+const MAX_INCLUDE_DEPTH = 10;
 
 // Files that ordinary housekeeping of the repository writes and that run nothing: `git gc`, `git repack -a -d` and `git maintenance run` rewrite
 // info/refs (update-server-info, a listing for dumb HTTP serving). They are not part of the digest, so cleaning by the lead is not a violation.
