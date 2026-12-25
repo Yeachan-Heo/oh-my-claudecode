@@ -29,6 +29,11 @@ export interface ViewRequest {
   refresh: boolean;
   /** Session working directory used to resolve relative gh configuration paths. Default process.cwd(). */
   workingDirectory?: string;
+  /**
+   * The view-cache key and gh credential of this read, for a read that is not made with the caller's login (a GitHub
+   * identity profile). Default: the caller's gh login. undefined as a result turns the view cache off for the read.
+   */
+  resolveAuth?: () => Promise<{ key: string; credential?: ViewCredential } | undefined>;
   /** Fetches the view text from gh with the fingerprinted credential, or ambient auth when the cache is disabled. */
   fetchView: (credential?: ViewCredential) => Promise<string>;
 }
@@ -501,7 +506,9 @@ export function formatFreshnessNote(status: ViewStatus, fetchedAt: number, now: 
  * from memory when `refresh` is set. A failed fetch rejects, and nothing is stored.
  */
 export async function getGithubView(request: ViewRequest): Promise<ViewResult> {
-  const auth = await resolveAuth(request.repo, request.workingDirectory ?? process.cwd());
+  const auth = request.resolveAuth
+    ? await request.resolveAuth()
+    : await resolveAuth(request.repo, request.workingDirectory ?? process.cwd());
   if (auth === undefined) {
     return { text: await request.fetchView(), status: 'disabled', fetchedAt: Date.now() };
   }

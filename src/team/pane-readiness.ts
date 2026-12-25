@@ -105,6 +105,9 @@ export const PANE_PATTERNS: Readonly<Record<BuiltinAgentType, ProviderPanePatter
   // `grok -p` 2.0.13 at xhigh drew a blank pane for its whole ~20s run.
   grok: { ...SHARED_PATTERNS, startupActivity: 'live_process' },
   antigravity: SHARED_PATTERNS,
+  opencode: SHARED_PATTERNS,
+  blackbox: SHARED_PATTERNS,
+  openhands: SHARED_PATTERNS,
 };
 
 // A caller that does not know the provider accepts every provider's trust dialog.

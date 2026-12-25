@@ -5,7 +5,8 @@ import { join } from "path";
 import type { NotificationConfig } from "../types.js";
 
 const mockDispatchNotifications = vi.fn();
-vi.mock("../dispatcher.js", () => ({
+vi.mock("../dispatcher.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../dispatcher.js")>()),
   dispatchNotifications: (...args: unknown[]) => mockDispatchNotifications(...args),
   sendDiscord: vi.fn(),
   sendDiscordBot: vi.fn(),

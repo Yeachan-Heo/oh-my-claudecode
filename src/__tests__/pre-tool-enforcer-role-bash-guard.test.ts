@@ -245,6 +245,22 @@ describe('role Bash guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(callTool('mcp__t__debug', { action: 'launch', program: 'x' }, VERIFIER))).toBe('allow');
   });
 
+  it('deny: refuses the tools that always write, for the read-only profile only', () => {
+    for (const tool of ['apply_patch', 'apply_patch_undo', 'text_edit', 'edit_file', 'store_add', 'github_publish', 'message_channel', 'room_send', 'telegram_send_file', 'ha_call_service']) {
+      expect(verdictOf(callTool(`mcp__t__${tool}`, {}, EXPLORE)), tool).toBe('deny');
+      expect(verdictOf(callTool(`mcp__plugin_oh-my-claudecode_t__${tool}`, {}, EXPLORE)), tool).toBe('deny');
+      expect(verdictOf(callTool(`mcp__t__${tool}`, {}, SCIENTIST)), tool).toBe('allow');
+    }
+  });
+
+  it('deny: refuses conflict_resolve, which rewrites a conflict block, for the read-only profile only', () => {
+    const resolve = { path: 'a.ts', block: 1, hash: 'h', take: 'ours' };
+    expect(verdictOf(callTool('mcp__t__conflict_resolve', resolve, EXPLORE))).toBe('deny');
+    expect(verdictOf(callTool('mcp__plugin_oh-my-claudecode_t__conflict_resolve', { ...resolve, content: 'x' }, EXPLORE))).toBe('deny');
+    expect(verdictOf(callTool('mcp__t__conflict_list', { path: 'a.ts' }, EXPLORE))).toBe('allow');
+    expect(verdictOf(callTool('mcp__t__conflict_resolve', resolve, SCIENTIST))).toBe('allow');
+  });
+
   it('deny: python_repl stays allowed (the bridge refuses open() without the strict sandbox)', () => {
     expect(verdictOf(callTool('mcp__t__python_repl', { code: "open('x.txt','w').write('1')" }, EXPLORE))).toBe('allow');
     expect(verdictOf(callTool('mcp__t__python_repl', { code: '1+1' }, SCIENTIST))).toBe('allow');
@@ -271,5 +287,63 @@ describe('role Bash guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(sandbox('bash', 'rm -rf src', VERIFIER))).toBe('deny');
     expect(verdictOf(callTool('mcp__t__sandbox_batch', { commands: ['rm -rf src'] }, EXPLORE))).toBe('deny');
     expect(verdictOf(callTool('mcp__t__sandbox_batch', { commands: ['ls'] }, EXPLORE))).toBe('allow');
+  });
+});
+
+// A team worker of a read role: OMC_TEAM_ROLE names it, OMC_TEAM_WORKER and OMC_TEAM_STATE_ROOT place its worker directory. OMC_ROLE_BASH_GUARD is
+// unset in these calls: the team check is judged in every mode. worker null leaves OMC_TEAM_WORKER unset (a default parameter would not:
+// it replaces undefined).
+function teamEnv(role: string, worker: string | null = 'team-a/w1'): Record<string, string | undefined> {
+  return {
+    OMC_ROLE_BASH_GUARD: undefined,
+    OMC_TEAM_ROLE: role,
+    OMC_TEAM_WORKER: worker ?? undefined,
+    OMC_TEAM_STATE_ROOT: join(projectDir, 'team-state'),
+  };
+}
+
+describe('team worker of a read role (pre-tool-enforcer.mjs)', () => {
+  const ownStatus = () => join(projectDir, 'team-state', 'workers', 'w1', 'status.json');
+
+  it('refuses Edit and Write outside the worker directory, and logs the refusal with the team role', () => {
+    resetLog();
+    expect(verdictOf(callTool('Edit', { file_path: join(projectDir, 'a.ts') }, null, teamEnv('architect')))).toBe('deny');
+    expect(verdictOf(callTool('Write', { file_path: join(projectDir, 'a.ts') }, null, teamEnv('architect')))).toBe('deny');
+    expect(verdictOf(callTool('NotebookEdit', { notebook_path: join(projectDir, 'n.ipynb') }, null, teamEnv('architect')))).toBe('deny');
+    expect(logRows()).toEqual([
+      expect.objectContaining({ point: 'role-bash-guard', team_role: 'architect', profile: 'readonly', decision: 'deny' }),
+      expect.objectContaining({ team_role: 'architect', decision: 'deny' }),
+      expect.objectContaining({ team_role: 'architect', decision: 'deny' }),
+    ]);
+  });
+
+  it('lets Edit of its own status file through', () => {
+    expect(verdictOf(callTool('Edit', { file_path: ownStatus() }, null, teamEnv('architect')))).toBe('allow');
+  });
+
+  it('refuses Edit when the worker name is missing, since there is no worker directory', () => {
+    expect(verdictOf(callTool('Edit', { file_path: ownStatus() }, null, teamEnv('architect', null)))).toBe('deny');
+  });
+
+  it('refuses Bash writes and lets the team API and the read commands through', () => {
+    expect(verdictOf(callBash('rm -rf x', null, teamEnv('architect')))).toBe('deny');
+    expect(verdictOf(callBash('ls > out.txt', null, teamEnv('architect')))).toBe('deny');
+    expect(verdictOf(callBash('omc team api claim-task --json', null, teamEnv('architect')))).toBe('allow');
+    expect(verdictOf(callBash('git status && rg foo src', null, teamEnv('architect')))).toBe('allow');
+  });
+
+  it('refuses Monitor and PowerShell writes', () => {
+    expect(verdictOf(callTool('Monitor', { command: 'rm x' }, null, teamEnv('architect')))).toBe('deny');
+    expect(verdictOf(callTool('PowerShell', { command: 'Remove-Item x' }, null, teamEnv('architect')))).toBe('deny');
+  });
+
+  it('reads the Read, Grep and Glob tools as allowed', () => {
+    expect(verdictOf(callTool('Read', { file_path: join(projectDir, 'a.ts') }, null, teamEnv('architect')))).toBe('allow');
+    expect(verdictOf(callTool('Grep', { pattern: 'x' }, null, teamEnv('architect')))).toBe('allow');
+  });
+
+  it('judges a role that may write (executor) and a missing role not at all', () => {
+    expect(verdictOf(callTool('Edit', { file_path: join(projectDir, 'a.ts') }, null, teamEnv('executor')))).toBe('allow');
+    expect(verdictOf(callTool('Edit', { file_path: join(projectDir, 'a.ts') }, null, teamEnv('')))).toBe('allow');
   });
 });
