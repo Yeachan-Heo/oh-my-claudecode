@@ -544,7 +544,8 @@ Examples:
     console.log(chalk.blue('Current configuration:\n'));
     const activeProfile = describeActiveModelProfile(config);
     if (activeProfile) console.log(chalk.gray(`${activeProfile}\n`));
-    console.log(JSON.stringify(config, null, 2));
+    // The Exa key may come from EXA_API_KEY, so apiKey values are masked before printing.
+    console.log(JSON.stringify(config, (key, value: unknown) => (key === 'apiKey' && typeof value === 'string' && value !== '' ? '***' : value), 2));
   });
 
 /**
