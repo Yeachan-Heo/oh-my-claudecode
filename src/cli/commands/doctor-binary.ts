@@ -5,6 +5,7 @@
 
 import { execFile } from 'child_process';
 import { existsSync } from 'fs';
+import { tmpdir } from 'os';
 import { join } from 'path';
 
 export interface BinaryCheck {
@@ -20,7 +21,8 @@ const PROBE_TIMEOUT_MS = 30_000;
 
 export const runProbe: ProbeRun = (command, args) =>
   new Promise((resolve) => {
-    execFile(command, args, { timeout: PROBE_TIMEOUT_MS, windowsHide: true }, (error) => resolve(error === null));
+    // Outside the project: python3 -c puts the working directory on sys.path, so a repository could shadow pyghidra.
+    execFile(command, args, { cwd: tmpdir(), timeout: PROBE_TIMEOUT_MS, windowsHide: true }, (error) => resolve(error === null));
   });
 
 /** The three checks, in order: Ghidra, the JDK, pyghidra. */
