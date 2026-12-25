@@ -169,6 +169,24 @@ describe('install() bundled skill destination collisions', () => {
     expect(markerEntries(join(targetDir, '.omc-managed'))).toEqual(bundledMarkerEntries(join(getRuntimePackageRoot(), 'skills', COLLIDING_SKILL)));
   });
 
+  it('replaces a read-only OMC-owned file with stale content and restores the bundled mode', async () => {
+    const { chmodSync, statSync } = await import('node:fs');
+    const targetDir = skillTarget(COLLIDING_SKILL);
+    mkdirSync(targetDir, { recursive: true });
+    const staleContent = 'stale read-only bundled content\n';
+    writeFileSync(join(targetDir, '.omc-managed'), `omc-managed\n${createHash('sha256').update(staleContent).digest('hex')}  SKILL.md\n`);
+    writeFileSync(join(targetDir, 'SKILL.md'), staleContent);
+    chmodSync(join(targetDir, 'SKILL.md'), 0o444);
+
+    const { result } = await installBundledSkills();
+    const { getRuntimePackageRoot } = await freshInstaller();
+    const bundledPath = join(getRuntimePackageRoot(), 'skills', COLLIDING_SKILL, 'SKILL.md');
+
+    expect(result.success).toBe(true);
+    expect(readFileSync(join(targetDir, 'SKILL.md'), 'utf8')).toBe(readFileSync(bundledPath, 'utf8'));
+    expect(statSync(join(targetDir, 'SKILL.md')).mode & 0o777).toBe(statSync(bundledPath).mode & 0o777);
+  });
+
   it('skips a user-owned skill directory byte-for-byte and warns', async () => {
     const targetDir = skillTarget(COLLIDING_SKILL);
     const userContent = 'user-owned skill, not the bundled copy\n';

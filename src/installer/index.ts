@@ -2496,9 +2496,19 @@ function installBundledSkillFiles(sourceDir: string, targetDir: string): void {
     // Compare raw bytes before copying: a CRLF copy that matches the LF bundle by digest is still rewritten here.
     if (existing === undefined || !readFileSync(to).equals(sourceBytes)) {
       mkdirSync(join(to, '..'), { recursive: true });
+      // Replace the file itself, as cpSync does: a read-only or foreign-owned copy that OMC owns must not block the update.
+      rmSync(to, { force: true });
       copyFileSync(from, to);
     }
-    chmodSync(to, statSync(from).mode & 0o777);
+    const mode = statSync(from).mode & 0o777;
+    if ((statSync(to).mode & 0o777) !== mode) {
+      try {
+        chmodSync(to, mode);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        console.warn(`Warning: could not set the mode of ${to}: ${message}`);
+      }
+    }
     placed.push([file, normalizedSkillSha256(sourceBytes)]);
   }
   writeSkillMarker(targetDir, placed);
@@ -2644,7 +2654,10 @@ function isSameSkillTree(sourceDir: string, targetDir: string): boolean {
   return source.size === target.size && [...source].every(([path, hash]) => target.get(path) === hash);
 }
 
-function syncBundledSkillDefinitions(log: (msg: string) => void, options?: { safeStandaloneNames?: boolean }): string[] {
+function syncBundledSkillDefinitions(
+  log: (msg: string) => void,
+  options?: { safeStandaloneNames?: boolean; errors?: string[] },
+): string[] {
   const skillsDir = join(getPackageDir(), 'skills');
   const installedSkills: string[] = [];
 
@@ -2703,7 +2716,15 @@ function syncBundledSkillDefinitions(log: (msg: string) => void, options?: { saf
       log(`  Warning: ${targetDir} is a user-managed entry; the bundled skill was not installed. Remove or rename it to enable OMC's version.`);
       continue;
     }
-    installBundledSkillFiles(sourceDir, targetDir);
+    try {
+      installBundledSkillFiles(sourceDir, targetDir);
+    } catch (error) {
+      // One skill that cannot be written must not leave the other skills uninstalled.
+      const message = error instanceof Error ? error.message : String(error);
+      log(`  Warning: could not install ${relativePath}: ${message}`);
+      options?.errors?.push(`Failed to install ${relativePath}: ${message}`);
+      continue;
+    }
     installedSkills.push(relativePath.replace(/\\/g, '/'));
     log(`  Synced ${relativePath}`);
   }
@@ -3073,6 +3094,7 @@ export function install(options: InstallOptions = {}): InstallResult {
           : 'Installing bundled skills from local package (enabled plugin skill files not found)...');
       result.installedSkills.push(...syncBundledSkillDefinitions(log, {
         safeStandaloneNames: useSafeStandaloneSkillNames,
+        errors: result.errors,
       }));
     } else if (pluginProvidesSkillFiles) {
       log('Skipping bundled skill installation (plugin-provided skills are available). Use --no-plugin to force local skill sync.');
