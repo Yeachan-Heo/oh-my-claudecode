@@ -1,24 +1,10 @@
 /**
- * gh credential discovery for github_view: hosts.yml lookup, active-account token lookup and fingerprinting.
+ * gh's hosts.yml reader: gh's default host and the canonical names of the hosts configured in hosts.yml.
  */
 
-import { createHash } from 'crypto';
 import { readFileSync } from 'fs';
 import { homedir } from 'os';
 import { join, resolve } from 'path';
-import { runGhProcess } from './gh-process.js';
-
-export interface ViewCredential {
-  /** The highest-precedence token variable for the target host; the fetch subprocess is bound to this token. */
-  variable: 'GH_TOKEN' | 'GH_ENTERPRISE_TOKEN';
-  token: string;
-  /** The resolved target host, pinned as GH_HOST so an unqualified repository cannot drift to another host. */
-  host: string;
-}
-
-const GH_TOKEN_TIMEOUT_MS = 5_000;
-const PUBLIC_TOKEN_VARIABLES = ['GH_TOKEN', 'GITHUB_TOKEN'] as const;
-const ENTERPRISE_TOKEN_VARIABLES = ['GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN'] as const;
 
 function ghConfigDir(cwd: string): string {
   if (process.env.GH_CONFIG_DIR) return resolve(cwd, process.env.GH_CONFIG_DIR);
@@ -34,25 +20,6 @@ function readHostsFile(cwd: string, strict = false): string | undefined {
   } catch (error) {
     // A missing file is an empty configuration; other read errors surface only to a caller that asked for strictness.
     if (strict && (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    return undefined;
-  }
-}
-
-/**
- * The token of the active gh account when the target host has no token environment variable. gh may keep the token in
- * the system keyring, so the hosts file alone does not identify the credential: a replaced token must change the
- * fingerprint.
- */
-async function activeGhToken(host: string, cwd: string): Promise<string | undefined> {
-  try {
-    const stdout = await runGhProcess(['auth', 'token', '--hostname', host], {
-      timeoutMs: GH_TOKEN_TIMEOUT_MS,
-      maxBufferBytes: 1024 * 1024,
-      cwd,
-    });
-    const token = stdout.trim();
-    return token || undefined;
-  } catch {
     return undefined;
   }
 }
@@ -296,66 +263,3 @@ export function resolveDefaultGhHost(cwd = process.cwd(), strictRead = false): s
   const configured = hostsFile === undefined ? [] : configuredHosts(hostsFile);
   return configured === undefined ? undefined : defaultGhHost(configured);
 }
-
-/** The host of a `[HOST/]OWNER/REPO` repository, or gh's default host when none is given. */
-function targetHost(repo: string | undefined, hosts: string[]): string {
-  const parts = repo?.split('/') ?? [];
-  if (parts.length === 3 && parts[0]) return normalizeGhHost(parts[0]);
-  return defaultGhHost(hosts);
-}
-
-/** gh treats github.com, its ghe.com subdomains and github.localhost as public hosts; all others are Enterprise. */
-function isPublicHost(host: string): boolean {
-  const normalized = normalizeGhHost(host);
-  return normalized === 'github.com' || normalized === 'github.localhost' || normalized.endsWith('.ghe.com');
-}
-
-export interface ResolvedAuth {
-  key: string;
-  credential: ViewCredential;
-}
-
-export async function resolveAuth(repo?: string, cwd = process.cwd()): Promise<ResolvedAuth | undefined> {
-  const hostsFile = readHostsFile(cwd);
-  const configured = hostsFile === undefined ? [] : configuredHosts(hostsFile);
-  if (configured === undefined) return undefined;
-  const host = targetHost(repo, configured);
-  const parts = [`host:${host}`];
-  let found = false;
-  let effective: { name: string; value: string } | undefined;
-  const variables = isPublicHost(host) ? PUBLIC_TOKEN_VARIABLES : ENTERPRISE_TOKEN_VARIABLES;
-  for (const name of variables) {
-    const value = process.env[name];
-    if (value) {
-      found = true;
-      effective = { name, value };
-      parts.push(`${name}=${value}`);
-      break;
-    }
-  }
-  if (hostsFile !== undefined) {
-    found = true;
-    parts.push(`hosts:${hostsFile}`);
-  }
-  if (!found) return undefined;
-  let token = effective?.value;
-  if (token === undefined) {
-    token = await activeGhToken(host, cwd);
-    if (token === undefined) return undefined;
-    parts.push(`token:${token}`);
-  }
-  const key = createHash('sha256').update(JSON.stringify(parts)).digest('hex');
-  const variable = isPublicHost(host) ? 'GH_TOKEN' : 'GH_ENTERPRISE_TOKEN';
-  return { key, credential: { variable, token, host } };
-}
-
-/**
- * Fingerprint of the gh credentials of the requested repository host, or undefined when there is none, and then
- * nothing is stored. It hashes the target host, its effective token variable or active token from gh, and the gh hosts
- * file, so a stored view is handed out only to the same credentials. Without a token that can be included, reuse is
- * disabled.
- */
-export async function credentialAuthKey(repo?: string, cwd = process.cwd()): Promise<string | undefined> {
-  return (await resolveAuth(repo, cwd))?.key;
-}
-

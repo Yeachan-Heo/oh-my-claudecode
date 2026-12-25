@@ -30,7 +30,6 @@ export const TOOL_CATEGORIES = {
   MERMAID: 'mermaid',
   ARCHIVE: 'archive',
   CONFLICT: 'conflict',
-  GITHUB: 'github',
   GITLAB: 'gitlab',
   TELEGRAM: 'telegram',
   CODEGRAPH: 'codegraph',
