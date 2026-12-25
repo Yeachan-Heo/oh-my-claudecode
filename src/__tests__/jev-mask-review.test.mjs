@@ -60,6 +60,8 @@ const MASK = [
   ['echo SECRET=\\"abc\\"', 'echo SECRET=\\"***\\"'],
   ['env X=1 DB_PASSWORD=x y', 'env X=1 DB_PASSWORD=*** y'],
   ['echo CREDENTIALS=uvw', 'echo CREDENTIALS=***'],
+  ['echo DB_PASSWORD=trueish', 'echo DB_PASSWORD=***'],
+  ['  const proxyUrl = `http://omc:${token}@127.0.0.1:${port}`;', '  const proxyUrl = `http://omc:***@127.0.0.1:${port}`;'],
 ];
 
 // Lines that stay as they are: plain code, references and placeholders as a whole value, counters with a number, empty values, and the
@@ -78,6 +80,10 @@ const KEEP = [
   'PASS=0',
   'monkey=banana',
   'bypass=true',
+  'echo DB_PASSWORD=true',
+  'export TOKEN=No;',
+  'echo API_KEY="OFF"',
+  'echo SECRET=0 DB_PASS=1',
   '+ <li key={x}>',
   'git show 3f2a9c7e1b4d8f0a6c5e2b9d7a1f4c8e0b3d6a9f',
   'password = input.password',

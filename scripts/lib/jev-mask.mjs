@@ -392,7 +392,7 @@ function urlPasswordParts(source) {
       while (end < source.length && !URL_SPACE.test(source[end]) && !(source[end] === '/' && source[end + 1] === '/')) end++;
       let last = end - 1;
       while (last >= from && source[last] !== '@') last--;
-      if (last > from && source[from] !== '$') {
+      if (last > from && !/^\$[A-Za-z_][A-Za-z0-9_]*$/.test(source.slice(from, last))) {
         parts.push([from, last, '***']);
         next = last;
       }
@@ -560,6 +560,8 @@ const UPPER_SECRET_NAME = /^[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDEN
 const COUNTER_NAME = /_(?:TOKENS|LIMIT|COUNT|GATE|TTL|TIMEOUT)$/;
 const KEPT_VALUE = /^(?:\$[A-Za-z_][A-Za-z0-9_]*|\$\{[^}]*\}|\$\([^)]*\)|<[^<>]*>)$/;
 const TRAILING_PUNCTUATION = ';,)}]"';
+// A switch value stays under any name: 0, 1, true, false, on, off, yes, no in any case.
+const SWITCH_VALUE = /^(?:0|1|true|false|on|off|yes|no)$/i;
 // The index of the closing quote of a value that opens at `from` on this line: a quote that no backslash precedes, or a `\"` (or `\'`)
 // when the value opened with one (`escaped`). -1 when the line ends first.
 function closingQuote(source, from, quote, escaped) {
@@ -614,7 +616,7 @@ function uppercaseAssignmentParts(source) {
     }
     UPPER_ASSIGNMENT.lastIndex = end;
     const value = source.slice(from, to);
-    if (value === '' || KEPT_VALUE.test(value) || (COUNTER_NAME.test(name) && /^\d+$/.test(value))) continue;
+    if (value === '' || KEPT_VALUE.test(value) || SWITCH_VALUE.test(value) || (COUNTER_NAME.test(name) && /^\d+$/.test(value))) continue;
     parts.push([from, to, '***']);
   }
   return parts;
