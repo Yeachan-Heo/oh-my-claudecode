@@ -189,6 +189,8 @@ const SCENARIOS: Scenario[] = [
   },
   { id: 'pm-read', script: 'project-memory-posttool.mjs', seed: ['project-memory'], payload: post('Read', { file_path: '$PROJ/src/a.ts' }, readResponse('$PROJ/src/a.ts')) },
   { id: 'pm-bash', script: 'project-memory-posttool.mjs', seed: ['project-memory'], payload: post('Bash', { command: 'python --version' }, { stdout: 'Python 3.12.1', stderr: '', interrupted: false, isImage: false }) },
+  { id: 'obs-capture-off', script: 'observation-capture.mjs', payload: post('Bash', { command: 'npm test' }, { exit_code: 0, stdout: 'ok' }) },
+  { id: 'mb-read-src', script: 'memory-bridge-pretool.mjs', payload: pre('Read', { file_path: '$PROJ/src/a.ts' }) },
   { id: 'rules-read', script: 'post-tool-rules-injector.mjs', seed: ['rules'], payload: post('Read', { file_path: '$PROJ/src/a.ts' }, readResponse('$PROJ/src/a.ts')) },
   { id: 'ac-edit', script: 'auto-check.mjs', env: { OMC_AUTO_CHECK: '1' }, payload: post('Edit', { file_path: '$PROJ/src/a.ts', old_string: '1', new_string: '2' }, { filePath: '$PROJ/src/a.ts', oldString: '1', newString: '2', structuredPatch: [] }) },
   { id: 'vision-read', script: 'vision-bridge.mjs', payload: post('Read', { file_path: '$PROJ/red.png' }, { type: 'image', file: { base64: 'iVBORw0KGgo=', type: 'image/png' } }) },

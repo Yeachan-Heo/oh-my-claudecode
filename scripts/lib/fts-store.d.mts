@@ -159,6 +159,12 @@ export function listSources(
   options?: { session?: string | null; limit?: number },
 ): { sha: string; kind: string; tool: string | null; created: number; bytes: number }[];
 
+/** Whether the store holds a source of this kind for this session; false for a null store. */
+export function hasSource(
+  store: FtsStore | null,
+  options: { session?: string | null; kind: string },
+): boolean;
+
 /**
  * Reads a stored source by its sha prefix. Returns null for an unknown sha, a null store or a damaged index. Throws a TypeError
  * for a malformed sha or option, and a SyntaxError for an invalid `pattern`.
