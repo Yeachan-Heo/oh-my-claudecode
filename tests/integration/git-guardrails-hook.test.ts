@@ -2327,6 +2327,14 @@ describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', ()
     }
   });
 
+  it('refuses git reset --hard after a printf of 200 000 zeros within 2 s', async () => {
+    const repo = dirtyRepo();
+    const started = Date.now();
+    const result = await runHook(`printf '%${'0'.repeat(200_000)}'; git reset --hard`, { OMC_GIT_GUARDRAILS: '1' }, repo);
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(result.code).toBe(2);
+  });
+
   it('keeps the ignored and untracked files that git clean -fdx removes, copied with the same hashes', async () => {
     const repo = dirtyRepo();
     writeFileSync(join(repo, '.gitignore'), 'ignored.log\n');

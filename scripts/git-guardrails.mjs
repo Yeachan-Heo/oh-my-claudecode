@@ -2802,7 +2802,8 @@ function printedTexts(words) {
 // The longest text that echo or printf writes and the guard reads; a longer one is OVERSIZED, which the caller refuses when it feeds a shell.
 const PRINTED_LIMIT = 64 * 1024;
 // A conversion of printf: %%, or flags, width and precision, then one of s, b, d, q, c.
-const CONVERSION = /%(?:%|[-+ #0]*\d*(?:\.\d+)?[sbdqc])/y;
+// A width starts at 1-9: the zeros before it are flags, so a run of zeros is matched in one pass (no quadratic backtracking).
+const CONVERSION = /%(?:%|[-+ #0]*(?:[1-9]\d*)?(?:\.\d+)?[sbdqc])/y;
 
 // The body of an escape after its backslash: \xH or \xHH (hex), \0NNN or \NNN (octal), or one character (\e, \n and the other C escapes, or an
 // unknown character that stands for itself). A sticky match, so the alternatives never overlap under a repeat.
