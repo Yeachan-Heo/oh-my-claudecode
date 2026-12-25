@@ -222,15 +222,22 @@ export function createMsgraphSource(env: NodeJS.ProcessEnv): ChannelSourceFactor
     };
     // Graph asks for a new expiry when a subscription needs reauthorization. The renewal runs after the lifecycle event is
     // taken and after Graph's 202, so the answer does not wait for it. A failed renewal is logged and reported to the session
-    // under its own event id. A transient failure forgets the lifecycle id, so Graph's next reminder is taken and renews again;
-    // a refused renewal keeps the id, and the subscription ends at its expiry.
-    const renewSubscription = async (subscriptionId: string, eventId: string): Promise<void> => {
+    // under its own event id. A transient failure forgets the Graph id, so Graph's next reminder is taken and renews again.
+    // That reminder is a new delivery: every accepted lifecycle delivery has its own event id, so it is not swallowed by the
+    // still pending entry of the first one. A refused renewal keeps the id, and the subscription ends at its expiry.
+    // The attempt count is per process: a delivery still pending across a restart is redelivered with its old id.
+    const lifecycleAttempts = new Map<string, number>();
+    const lifecycleEventId = (notificationId: string): string => `${notificationId}:${lifecycleAttempts.get(notificationId) ?? 1}`;
+    const renewSubscription = async (subscriptionId: string, notificationId: string, eventId: string): Promise<void> => {
       try {
         await graph.updateSubscriptionExpiration(subscriptionId, new Date(Date.now() + SUBSCRIPTION_LIFETIME_MS).toISOString());
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
         console.error(`[omc-channel] msgraph subscription ${subscriptionId} was not renewed: ${reason}`);
-        if (isTransient(error)) receiver.forget(eventId);
+        if (isTransient(error)) {
+          receiver.forget(notificationId);
+          lifecycleAttempts.set(notificationId, (lifecycleAttempts.get(notificationId) ?? 1) + 1);
+        }
         await ctx
           .emit({
             eventId: `${eventId}:renewal-failed`,
@@ -244,14 +251,15 @@ export function createMsgraphSource(env: NodeJS.ProcessEnv): ChannelSourceFactor
       config,
       onNotification: async (notification) => {
         if (notification.kind === 'lifecycle') {
+          const eventId = lifecycleEventId(notification.id);
           const delivered = await ctx.emit({
-            eventId: notification.id,
+            eventId,
             content: `Microsoft Graph lifecycle event ${notification.lifecycleEvent} for subscription ${notification.subscriptionId}`,
             meta: { lifecycle_event: notification.lifecycleEvent },
           });
           if (!delivered) throw new Error(`the channel did not take notification ${notification.id}`);
           if (notification.lifecycleEvent === 'reauthorizationRequired') {
-            void renewSubscription(notification.subscriptionId, notification.id);
+            void renewSubscription(notification.subscriptionId, notification.id, eventId);
           }
           return;
         }
