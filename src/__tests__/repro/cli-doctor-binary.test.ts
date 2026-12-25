@@ -38,7 +38,8 @@ describe.skipIf(process.platform === 'win32')('omc doctor binary probes', () => 
   });
 
   it('[D00177] the pyghidra check runs python3 outside the project directory', async () => {
-    await diagnoseBinary({}, runProbe);
+    // The probe needs the caller's PATH to find the python3 stub; an env without PATH runs the real python3.
+    await diagnoseBinary({ ...process.env, PYTHONPATH: '' }, runProbe);
 
     expect(existsSync(probeCwdFile)).toBe(true);
     const recorded = readFileSync(probeCwdFile, 'utf8');
