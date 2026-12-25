@@ -23,8 +23,8 @@ these existing event/twin sites:
 - `simplifier-trigger`: `scripts/code-simplifier.mjs` (`Stop`)
 
 The plugin's minimal `persistent-mode.mjs` has no PRD verifier or reviewer
-verdict result. the ralph completion point therefore remains unwired for plugin installs;
-do not infer a negative completion verdict from a generic Stop or a continuation
+verdict result.
+Do not infer a negative completion verdict from a generic Stop or a continuation
 block. Its `loop-continuation` path likewise has no substantive-progress Score
 twin, so it records only the existing completion Noul rather than inventing a
 score from the iteration counter or block decision.

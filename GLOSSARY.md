@@ -38,7 +38,7 @@ One entry per term: definition, boundaries, resolved ambiguity. Vocabulary here 
 
 ## Jev integration
 - **Jev**: TypeSafe's System One decision model: send state plus typed questions (Choice/Score/Noul), receive structured judgments with calibrated probabilities. Not a text generator; external dependency at `api.typesafe.ai`, authenticated by `TYPESAFE_API_KEY`.
-- **Judgment point**: A narrow, bounded decision inside OMC's orchestration currently made by keywords, rules, or prompt instructions. Enumerated set: intent detection, model-tier routing, loop continuation, context pruning, ralph completion verdict, fact-forcing gate. Each judgment point is implemented twice: a heuristic twin and a Jev implementation.
+- **Judgment point**: A narrow, bounded decision inside OMC's orchestration currently made by keywords, rules, or prompt instructions. Enumerated set: intent detection, model-tier routing, loop continuation, context pruning, fact-forcing gate. Each judgment point is implemented twice: a heuristic twin and a Jev implementation.
 - **Advisory point**: A judgment point whose answer is only injected as context for the main model or a human and never gates behavior; it has no active state (off/shadow only).
 - **Script-side judgment channel**: The planned way for plain-Node hook scripts (which cannot import TS) to consult the judgment resolver, via a subprocess reading stdin JSON; gated on a hook latency budget set by the owner.
 - **Point registry**: The single declaration site where every judgment point's name, questions, and latency class are defined; recorders are generated from it, and adding a judgment point means adding one registry entry.

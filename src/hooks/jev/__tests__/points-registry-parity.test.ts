@@ -180,8 +180,8 @@ function tsQuestionSets(point: JudgmentPointName): unknown[] {
 const STATUSES = ['experimental', 'opt-in-evidenced', 'retired'];
 
 describe('registry shape', () => {
-  it('declares the 10 judgment points with a status of the three allowed values', () => {
-    expect(JEV_POINT_NAMES).toHaveLength(10);
+  it('declares the 9 judgment points with a status of the three allowed values', () => {
+    expect(JEV_POINT_NAMES).toHaveLength(9);
     for (const name of JEV_POINT_NAMES) {
       expect(STATUSES, name).toContain(JEV_POINTS[name].status);
       expect(JEV_POINTS[name].calibrationModel.length, name).toBeGreaterThan(0);
