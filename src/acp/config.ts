@@ -9,6 +9,7 @@
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { isExternalLLMDisabled } from '../lib/security-config.js';
 import { getOmcRoot } from '../lib/worktree-paths.js';
 import { getGlobalOmcConfigPath } from '../utils/paths.js';
 import { AcpError } from './jsonrpc.js';
@@ -112,4 +113,18 @@ export function resolveAgentSpec(config: AcpConfig, alias: string): AcpAgentSpec
     throw new AcpError('ACP_UNKNOWN_AGENT', `ACP_UNKNOWN_AGENT: Unknown ACP agent alias "${alias}" (set it under acp.agents in .omc/config.json)`);
   }
   return spec;
+}
+
+/** Under disableExternalLLM (OMC_SECURITY=strict or the security config), every alias but claude is an external provider. */
+export function externalAliasBlocked(alias: string): boolean {
+  return alias !== 'claude' && isExternalLLMDisabled();
+}
+
+export function assertAgentAllowed(alias: string): void {
+  if (externalAliasBlocked(alias)) {
+    throw new AcpError(
+      'ACP_EXTERNAL_LLM_DISABLED',
+      `External LLM provider "${alias}" is blocked by security policy (disableExternalLLM). Only "claude" is allowed in the current security configuration.`,
+    );
+  }
 }

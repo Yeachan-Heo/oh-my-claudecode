@@ -8,7 +8,7 @@ import { resolve } from 'node:path';
 import { Command } from 'commander';
 import type { AcpAgentCommandOptions } from '../../acp/agent/command.js';
 import { getRuntimePackageVersion } from '../../lib/version.js';
-import { assertAcpEnabled, loadAcpConfig, resolveAgentSpec } from '../../acp/config.js';
+import { assertAcpEnabled, assertAgentAllowed, externalAliasBlocked, loadAcpConfig, resolveAgentSpec } from '../../acp/config.js';
 import { permissionContext } from '../../acp/permissions.js';
 import { sendControl } from '../../acp/control.js';
 import { runAcpTurn } from '../../acp/turn.js';
@@ -60,6 +60,7 @@ async function spawnTurn(alias: string | undefined, options: SpawnOptions): Prom
   const resumed = options.resume === undefined ? undefined : resolveSessionTarget(cwd, options.resume);
   const agentAlias = alias ?? resumed?.alias;
   if (agentAlias === undefined) throw new AcpError('ACP_UNKNOWN_AGENT', 'name an agent alias, or resume a session that has one');
+  assertAgentAllowed(agentAlias);
   const timeoutMs = turnTimeoutMs(options.timeout);
   const result = await runAcpTurn({
     alias: agentAlias,
@@ -203,6 +204,10 @@ export function acpCommand(): Command {
       const config = loadAcpConfig(options.cwd);
       const aliases = alias === undefined ? Object.keys(config.agents) : [alias];
       for (const name of aliases) {
+        if (externalAliasBlocked(name)) {
+          console.log(`${name}: blocked by security policy (disableExternalLLM); not probed`);
+          continue;
+        }
         const spec = resolveAgentSpec(config, name);
         console.log(`${name}: ${[spec.command, ...spec.args].join(' ')}`);
         console.log(`  --version: ${await probeAdapter(spec)}`);

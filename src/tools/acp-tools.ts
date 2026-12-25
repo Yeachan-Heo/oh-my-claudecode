@@ -5,7 +5,7 @@
  */
 import { resolve } from 'node:path';
 import { z } from 'zod';
-import { assertAcpEnabled, loadAcpConfig, resolveAgentSpec } from '../acp/config.js';
+import { assertAcpEnabled, assertAgentAllowed, loadAcpConfig, resolveAgentSpec } from '../acp/config.js';
 import { AcpError } from '../acp/jsonrpc.js';
 import { permissionContext } from '../acp/permissions.js';
 import { resolveSessionTarget } from '../acp/registry.js';
@@ -49,6 +49,7 @@ const acpRunTool: ToolDef = {
     try {
       const input = z.object(schema).parse(args);
       assertAcpEnabled();
+      assertAgentAllowed(input.agent);
       const cwd = resolve(input.cwd ?? process.cwd());
       const config = loadAcpConfig(cwd);
       const resumed = input.resume === undefined ? undefined : resolveSessionTarget(cwd, input.resume);
