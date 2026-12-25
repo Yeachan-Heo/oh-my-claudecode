@@ -18,6 +18,7 @@ let browser: string;
 let server: Server;
 let base: string;
 let authorizeQuery: URLSearchParams | undefined;
+let authorizeMode: 'ok' | 'foreign-state' | 'access-denied' = 'ok';
 let tokenForms: URLSearchParams[];
 let resourceAuth: Array<string | undefined>;
 let out: string[];
@@ -29,8 +30,12 @@ function handle(req: IncomingMessage, res: ServerResponse): void {
   if (url.pathname === '/authorize') {
     authorizeQuery = url.searchParams;
     const target = new URL(url.searchParams.get('redirect_uri') ?? '');
-    target.searchParams.set('code', CODE);
-    target.searchParams.set('state', url.searchParams.get('state') ?? '');
+    if (authorizeMode === 'access-denied') {
+      target.searchParams.set('error', 'access_denied');
+    } else {
+      target.searchParams.set('code', CODE);
+      target.searchParams.set('state', authorizeMode === 'foreign-state' ? 'not-the-state' : (url.searchParams.get('state') ?? ''));
+    }
     res.writeHead(302, { location: target.toString() });
     res.end();
     return;
@@ -81,6 +86,30 @@ function handle(req: IncomingMessage, res: ServerResponse): void {
     res.end();
     return;
   }
+  if (url.pathname === '/card.json') {
+    res.setHeader('content-type', 'application/json');
+    res.end(
+      JSON.stringify({
+        name: 'Card',
+        protocolVersion: '0.3.0',
+        securitySchemes: {
+          oauth: {
+            type: 'oauth2',
+            flows: {
+              authorizationCode: { authorizationUrl: `${base}/authorize`, tokenUrl: `${base}/token`, scopes: { tasks: 'Run tasks' } },
+            },
+          },
+        },
+      }),
+    );
+    return;
+  }
+  if (url.pathname === '/protected-card.json') {
+    // A card that needs a credential: a fetch without one is refused.
+    res.writeHead(401);
+    res.end();
+    return;
+  }
   if (url.pathname === '/task') {
     resourceAuth.push(req.headers.authorization);
     res.writeHead(200);
@@ -120,7 +149,7 @@ function writeJson(path: string, value: unknown): void {
 }
 
 function writeTokens(tokens: Record<string, unknown>): void {
-  writeJson(oauthTokenFile('oauth-agent'), tokens);
+  writeJson(oauthTokenFile('oauth-agent'), { client_id: 'omc', agent_card_url: `${base}/card.json`, ...tokens });
 }
 
 beforeEach(async () => {
@@ -131,6 +160,7 @@ beforeEach(async () => {
   writeFileSync(browser, '#!/usr/bin/env node\nfetch(process.argv[2]).catch(() => process.exit(1));\n', 'utf8');
   chmodSync(browser, 0o755);
   authorizeQuery = undefined;
+  authorizeMode = 'ok';
   tokenForms = [];
   resourceAuth = [];
   out = [];
@@ -225,6 +255,88 @@ describe('omc a2a login', () => {
     expect(authorizeQuery).toBeUndefined();
   });
 
+  it('reads the endpoints and the scopes from the card when the entry sets none', async () => {
+    writeJson(userAgentsFile(), [{ name: 'oauth-agent', agent_card_url: `${base}/card.json`, auth: { type: 'oauth', client_id: 'omc' } }]);
+    expect(await loginAgent(ctx(), 'oauth-agent')).toBe(0);
+    expect(authorizeQuery?.get('scope')).toBe('tasks');
+    expect(JSON.parse(readFileSync(oauthTokenFile('oauth-agent'), 'utf8')).access_token).toBe('AT-1');
+  });
+
+  it('reads the endpoints from an agent card in the 1.0 shape (oauth2SecurityScheme)', async () => {
+    const card = {
+      name: 'Card',
+      protocolVersion: '1.0',
+      securitySchemes: {
+        oauth: {
+          oauth2SecurityScheme: {
+            flows: { authorizationCode: { authorizationUrl: `${base}/authorize`, tokenUrl: `${base}/token`, scopes: {} } },
+          },
+        },
+      },
+    };
+    writeJson(userAgentsFile(), [{ name: 'oauth-agent', agent_card_json: card, auth: { type: 'oauth', client_id: 'omc' } }]);
+    expect(await loginAgent(ctx(), 'oauth-agent')).toBe(0);
+    expect(JSON.parse(readFileSync(oauthTokenFile('oauth-agent'), 'utf8')).access_token).toBe('AT-1');
+  });
+
+  it('names the fix when a protected card is read for login, and opens no browser', async () => {
+    writeJson(userAgentsFile(), [{ name: 'oauth-agent', agent_card_url: `${base}/protected-card.json`, auth: { type: 'oauth', client_id: 'omc' } }]);
+    expect(await loginAgent(ctx(), 'oauth-agent')).toBe(1);
+    expect(err.join('\n')).toContain('is protected (HTTP 401)');
+    expect(err.join('\n')).toContain('authorization_url and token_url');
+    expect(authorizeQuery).toBeUndefined();
+  });
+
+  it('refuses a callback with another state or with error=access_denied, and stores nothing', async () => {
+    writeJson(userAgentsFile(), [
+      {
+        name: 'oauth-agent',
+        agent_card_url: `${base}/card.json`,
+        auth: { type: 'oauth', client_id: 'omc', authorization_url: `${base}/authorize`, token_url: `${base}/token` },
+      },
+    ]);
+    for (const mode of ['foreign-state', 'access-denied'] as const) {
+      authorizeMode = mode;
+      err = [];
+      expect(await loginAgent(ctx(), 'oauth-agent')).toBe(1);
+      expect(err.join('\n')).toContain('login failed');
+      expect(() => readFileSync(oauthTokenFile('oauth-agent'))).toThrow();
+    }
+    expect(tokenForms).toHaveLength(0);
+  });
+
+  it('refuses a token URL that is plain http off loopback before opening the browser', async () => {
+    writeJson(userAgentsFile(), [
+      {
+        name: 'oauth-agent',
+        agent_card_url: `${base}/card.json`,
+        auth: { type: 'oauth', client_id: 'omc', authorization_url: `${base}/authorize`, token_url: 'http://example.com/token' },
+      },
+    ]);
+    expect(await loginAgent(ctx(), 'oauth-agent')).toBe(1);
+    expect(err.join('\n')).toContain('must use https');
+    expect(authorizeQuery).toBeUndefined();
+  });
+
+  it('sends client_id and client_secret with the code exchange and with the refresh', async () => {
+    writeJson(userAgentsFile(), [
+      {
+        name: 'oauth-agent',
+        agent_card_url: `${base}/card.json`,
+        auth: { type: 'oauth', client_id: 'omc', client_secret: 'CS-1', authorization_url: `${base}/authorize`, token_url: `${base}/token` },
+      },
+    ]);
+    expect(await loginAgent(ctx(), 'oauth-agent')).toBe(0);
+    expect(tokenForms[0].get('client_id')).toBe('omc');
+    expect(tokenForms[0].get('client_secret')).toBe('CS-1');
+
+    writeTokens({ access_token: 'AT-1', refresh_token: 'RT-1', expires_at: Date.now() - 1000, token_url: `${base}/token` });
+    await buildAuthHeaders(oauthAgent({ type: 'oauth', client_id: 'omc', client_secret: 'CS-1' }), `${base}/task`);
+    expect(tokenForms.at(-1)?.get('grant_type')).toBe('refresh_token');
+    expect(tokenForms.at(-1)?.get('client_id')).toBe('omc');
+    expect(tokenForms.at(-1)?.get('client_secret')).toBe('CS-1');
+  });
+
   it('refuses while OMC_A2A is off and for an entry that does not use oauth', async () => {
     writeJson(userAgentsFile(), [{ name: 'oauth-agent', agent_card_url: `${base}/card.json`, auth: { type: 'apiKey', key: 'k' } }]);
     expect(await loginAgent(ctx({}), 'oauth-agent')).toBe(1);
@@ -253,6 +365,21 @@ describe('oauth access tokens', () => {
     expect(stored.access_token).toBe('AT-2');
     expect(stored.refresh_token).toBe('RT-1');
     expect(stored.expires_at).toBeGreaterThan(Date.now());
+  });
+
+  it('refuses a stored token once the entry names another client, card or token URL, without a request', async () => {
+    writeTokens({ access_token: 'AT-1', refresh_token: 'RT-1', expires_at: Date.now() - 1000, token_url: `${base}/token` });
+    await expect(buildAuthHeaders(oauthAgent({ type: 'oauth', client_id: 'other' }), `${base}/task`)).rejects.toThrow(
+      'omc a2a login oauth-agent',
+    );
+    await expect(
+      buildAuthHeaders(oauthAgent({ type: 'oauth', client_id: 'omc' }, { agentCardUrl: `${base}/moved.json` }), `${base}/task`),
+    ).rejects.toThrow('another agent card');
+    await expect(
+      buildAuthHeaders(oauthAgent({ type: 'oauth', client_id: 'omc', token_url: `${base}/elsewhere` }), `${base}/task`),
+    ).rejects.toThrow('another agent card');
+    expect(tokenForms).toHaveLength(0);
+    expect(resourceAuth).toHaveLength(0);
   });
 
   it('refuses to send a refresh to a token URL that is plain http and not loopback', async () => {

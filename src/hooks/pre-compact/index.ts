@@ -21,8 +21,8 @@ import {
   statSync,
 } from "fs";
 import { createHash } from "crypto";
-import { join } from "path";
-import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { join, relative } from "path";
+import { getOmcRoot, resolveSessionStateAnchor } from '../../lib/worktree-paths.js';
 import { readModeState } from '../../lib/mode-state-io.js';
 import type { AutopilotState } from '../autopilot/types.js';
 import type { RalphLoopState } from '../ralph/loop.js';
@@ -34,6 +34,7 @@ import { readAgentList } from '../../lib/task-list-read.js';
 import { isTaskIncomplete, readTaskFiles } from '../todo-continuation/index.js';
 import { dispatchNotificationInBackground } from '../background-notifications.js';
 import { getNotificationConfig, isCompactionEventSwitchedOn } from '../../notifications/config.js';
+import { offRecordMarkedSync } from '../../../scripts/lib/off-record-gate.mjs';
 
 // ============================================================================
 // Types
@@ -141,7 +142,7 @@ const compactionQueueDepth = new Map<string, number>();
  * Get the checkpoint directory path
  */
 export function getCheckpointPath(directory: string): string {
-  const checkpointDir = join(getOmcRoot(directory), "state", CHECKPOINT_DIR);
+  const checkpointDir = join(getOmcRoot(resolveSessionStateAnchor(directory)), "state", CHECKPOINT_DIR);
   if (!existsSync(checkpointDir)) {
     mkdirSync(checkpointDir, { recursive: true });
   }
@@ -154,7 +155,7 @@ export function getCheckpointPath(directory: string): string {
 export async function exportWisdomToNotepad(
   directory: string,
 ): Promise<{ wisdom: string; exported: boolean }> {
-  const notepadsDir = join(getOmcRoot(directory), "notepads");
+  const notepadsDir = join(getOmcRoot(resolveSessionStateAnchor(directory)), "notepads");
 
   if (!existsSync(notepadsDir)) {
     return { wisdom: "", exported: false };
@@ -268,7 +269,7 @@ async function activeUltragoalMode(
   if (!state?.active) return undefined;
   // Loaded here, not at the top of the module: the ultragoal module imports the subagent tracker, and this runs only with
   // OMC_PRECOMPACT_MODES=1.
-  const { readUltragoalPlan, resolveActivePlanId } = await import("../../ultragoal/artifacts.js");
+  const { readUltragoalPlan, resolveActivePlanId, ultragoalGoalsPath } = await import("../../ultragoal/artifacts.js");
   let plan: Awaited<ReturnType<typeof readUltragoalPlan>>;
   try {
     plan = await readUltragoalPlan(directory, await resolveActivePlanId(directory));
@@ -279,7 +280,13 @@ async function activeUltragoalMode(
   const cycle = typeof state.stopProgress?.blocks === "number" ? state.stopProgress.blocks : 0;
   // goals.json is project data: control characters become spaces, so the restore line stays one line.
   const oneLine = (text: string) => text.replace(/[\u0000-\u001f\u007f]/g, " ");
-  return { cycle, story: oneLine(plan.activeGoalId), artifact: oneLine(plan.goalsPath) };
+  // The artifact is the plan file as seen from the cwd (the same file a restore at the git root reads). From a git subdirectory
+  // it is the absolute path, so a restore from any directory reads the same file.
+  const goalsFile = ultragoalGoalsPath(directory, plan.planId);
+  const artifact = resolveSessionStateAnchor(directory) === directory
+    ? relative(directory, goalsFile).split("\\").join("/")
+    : goalsFile;
+  return { cycle, story: oneLine(plan.activeGoalId), artifact: oneLine(artifact) };
 }
 
 /**
@@ -313,7 +320,7 @@ async function readTodoSummary(directory: string, sessionId?: string): Promise<{
 
   const todoPaths = [
     join(directory, ".claude", "todos.json"),
-    join(getOmcRoot(directory), "state", "todos.json"),
+    join(getOmcRoot(resolveSessionStateAnchor(directory)), "state", "todos.json"),
   ];
 
   for (const todoPath of todoPaths) {
@@ -728,9 +735,10 @@ async function doProcessPreCompact(
   }
 
   // Notify the start of the compaction. Off by default: the switch is checked here, so with it off no
-  // child is spawned. The child keeps this hook's output empty.
+  // child is spawned. The child keeps this hook's output empty. An off-record session sends nothing.
   if (
     process.env.OMC_NOTIFY !== "0" &&
+    !offRecordMarkedSync(input.session_id) &&
     isCompactionEventSwitchedOn(getNotificationConfig(), "compact-start")
   ) {
     dispatchNotificationInBackground("compact-start", {

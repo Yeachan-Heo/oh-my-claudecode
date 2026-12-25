@@ -6,7 +6,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { execFileSync } from 'child_process';
+import { execFileSync, spawnSync } from 'child_process';
 import { readFileSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
@@ -66,6 +66,20 @@ describe('CLI runtime boot', () => {
 
     // Should output a semver-like version string
     expect(result.trim()).toMatch(/^\d+\.\d+\.\d+/);
+  });
+
+  it('omc --version does not run the PR precheck', () => {
+    // This test needs a fresh bridge/cli.cjs, built from the current source (the CI build step does this before the tests).
+    // The precheck library is bundled into this file; importing it must not start its command-line run.
+    const run = spawnSync('node', [CLI_ENTRY, '--version'], {
+      timeout: 10_000,
+      encoding: 'utf-8',
+      env: { ...process.env, NODE_NO_WARNINGS: '1' },
+    });
+
+    expect(run.status).toBe(0);
+    expect(run.stdout).not.toContain('Decision:');
+    expect(run.stderr).not.toContain('Unexpected argument');
   });
 });
 
@@ -153,6 +167,17 @@ describe('CLI command visibility', () => {
     expect(top).toContain('moa');
     const escalate = program.commands.find((command) => command.name() === 'escalate');
     expect(escalate?.commands.map((command) => command.name())).toEqual(expect.arrayContaining(['ack', 'list', 'stale', 'close']));
+  });
+
+  it('registers the locks command on the top-level program, with its list and release subcommands', async () => {
+    vi.stubEnv('OMC_CLI_SKIP_PARSE', '1');
+    vi.resetModules();
+    const { buildProgram } = await import('../index.js');
+    const program = buildProgram();
+    vi.unstubAllEnvs();
+
+    const locks = program.commands.find((command) => command.name() === 'locks');
+    expect(locks?.commands.map((command) => command.name())).toEqual(expect.arrayContaining(['list', 'release']));
   });
 });
 

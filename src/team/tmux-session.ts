@@ -13,8 +13,10 @@ import { execFile } from "child_process";
 import { promisify } from "util";
 import { join, basename, dirname, isAbsolute, win32 } from "path";
 import { tmpdir } from "os";
+import { CLI_HOME_VARIABLE_BY_PROVIDER } from "../shared/types.js";
 import { loadConfig } from "../config/loader.js";
 import { validateTeamName } from "./team-name.js";
+import { readWindowsProcessRecords } from "../platform/windows-process-table.js";
 import {
   captureHerdrWorkerPane,
   ensureHerdrServer,
@@ -198,10 +200,10 @@ export function buildPrivateTmuxSocketPath(): string {
 
 /**
  * Escape `#` in a value that tmux format-expands itself (for example the
- * `-c` start directory of new-window, split-window and new-session). Literal
- * arguments are not format-expanded and must not be escaped.
+ * `-c` start directory of new-window, split-window and new-session, or the
+ * `-T` title of select-pane). Literal arguments are not format-expanded and must not be escaped.
  */
-function tmuxFormatEscape(value: string): string {
+export function tmuxFormatEscape(value: string): string {
   return value.replace(/#/g, "##");
 }
 
@@ -2273,6 +2275,11 @@ function getLaunchWords(config: WorkerPaneConfig): string[] {
   );
 }
 
+// Variables that point a CLI at the home of a role's account (CODEX_HOME). They are exported again after the login shell and the rc file.
+const CLI_HOME_VARIABLES = new Set<string>(
+  Object.values(CLI_HOME_VARIABLE_BY_PROVIDER).filter((name): name is string => name !== undefined),
+);
+
 export function buildWorkerStartCommand(config: WorkerPaneConfig): string {
   const shell = getDefaultShell();
   const launchSpec = buildWorkerLaunchSpec(process.env.SHELL);
@@ -2347,13 +2354,19 @@ export function buildWorkerStartCommand(config: WorkerPaneConfig): string {
       ? `${process.env.HOME}/.config/fish/config.fish`
       : `${process.env.HOME}/.${shellName}rc`;
   }
-  const script = isFish
-    ? shouldSourceRc && rcFile
-      ? `test -f ${shellEscape(rcFile)}; and source ${shellEscape(rcFile)}; ${execArgsCommand}`
-      : execArgsCommand
-    : shouldSourceRc && rcFile
-      ? `[ -f ${shellEscape(rcFile)} ] && . ${shellEscape(rcFile)}; ${execArgsCommand}`
-      : execArgsCommand;
+  const sourceRc = shouldSourceRc && rcFile
+    ? isFish
+      ? `test -f ${shellEscape(rcFile)}; and source ${shellEscape(rcFile)}`
+      : `[ -f ${shellEscape(rcFile)} ] && . ${shellEscape(rcFile)}`
+    : "";
+  // The env prefix runs before the login shell and the rc file, which can export the same variable again. The account home of the
+  // role is therefore exported after them, so the worker runs on the account the team configuration names.
+  const cliHomeExports = Object.entries(envVars)
+    .filter(([key]) => CLI_HOME_VARIABLES.has(key))
+    .map(([key, value]) =>
+      isFish ? `set -gx ${key} ${shellEscape(value)}` : `export ${key}=${shellEscape(value)}`,
+    );
+  const script = [sourceRc, ...cliHomeExports, execArgsCommand].filter((part) => part !== "").join("; ");
   const shellFlags = isFish ? ["-l", "-c"] : ["-lc"];
   return [
     shellEscape("env"),
@@ -4535,6 +4548,8 @@ export async function killWorkerPaneProcessTree(
 }
 
 function readProcessRecords(): Promise<Map<number, { ppid: number }>> {
+  // Native Windows has no `ps`: its parent links come from Win32_Process, one powershell call per read (see windows-process-table.ts).
+  if (process.platform === "win32") return readWindowsProcessRecords();
   return execFileAsync("ps", ["-eo", "pid=,ppid="], { timeout: 2e3 }).then(
     (result) => {
       const records = new Map<number, { ppid: number }>();

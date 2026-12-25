@@ -38,12 +38,18 @@ export function toolsCommand(options: ToolsCommandOptions = {}): Command {
       }
       const { buildAllTools } = await import('../../mcp/tool-registry.js');
       const { invokeTool, policyFromEnv } = await import('../../tools/http-invoke.js');
-      const tools = options.tools ?? buildAllTools(env);
-      const outcome = await invokeTool({ tool: name, args }, policyFromEnv(env, tools));
-      console.log(JSON.stringify(outcome.body, null, 2));
-      // A tool that ran and answered an error result is a failed call too.
-      const failed = outcome.status !== 200 || (outcome.body.ok && outcome.body.result.isError === true);
-      process.exitCode = failed ? 1 : 0;
+      const { disconnectAll } = await import('../../tools/lsp/client.js');
+      try {
+        const tools = options.tools ?? buildAllTools(env);
+        const outcome = await invokeTool({ tool: name, args }, policyFromEnv(env, tools));
+        console.log(JSON.stringify(outcome.body, null, 2));
+        // A tool that ran and answered an error result is a failed call too.
+        const failed = outcome.status !== 200 || (outcome.body.ok && outcome.body.result.isError === true);
+        process.exitCode = failed ? 1 : 0;
+      } finally {
+        // A language server that a tool started keeps the event loop busy until its idle timeout: close them so the call returns.
+        await disconnectAll();
+      }
     });
 
   cmd

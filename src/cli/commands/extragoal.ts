@@ -6,9 +6,11 @@
  */
 import { spawnSync } from 'child_process';
 import { createHash } from 'crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
-import { dirname, join, resolve } from 'path';
+import { existsSync, readFileSync } from 'fs';
+import { join, resolve } from 'path';
 import { getPackageRoot } from '../ask.js';
+import { atomicWriteFileSync } from '../../lib/atomic-write.js';
+import { acquireFileLockSync, lockPathFor, releaseFileLockSync } from '../../lib/file-lock.js';
 import { getGitTopLevel, getOmcRoot } from '../../lib/worktree-paths.js';
 import * as advisorInput from '../../../scripts/provider/lib/advisor-input.cjs';
 import * as advisorVerdict from '../../../scripts/provider/lib/advisor-verdict.cjs';
@@ -26,7 +28,8 @@ export const EXTRAGOAL_EXIT = Object.freeze({
 
 // Round 1 plus at most two re-sign rounds.
 const MAX_ROUNDS = 3;
-// The whole prompt (role and input) passed to the provider as one argument; Linux limits one argument to 131 072 bytes.
+// The whole prompt (role and input) is the review budget. It reaches the provider on stdin (`omc ask --prompt-stdin`), so no argument
+// or environment limit applies to it; Windows caps a command line at 32 767 characters.
 const PROMPT_BYTES = 100_000;
 // The end of the provider's stderr printed when its run fails: enough for the reason, not a whole log.
 const PROVIDER_STDERR_TAIL = 2_000;
@@ -61,7 +64,7 @@ Exit codes:
   13  round limit reached; escalate to the user
   14  refused: a changed file is not shown to the reviewer in full (named on stderr); the provider was not called
 
-Windows: not supported yet. The whole prompt is one command-line argument, and the Windows limit is about 32 000 characters.
+Windows: the prompt goes to the reviewer on stdin, so the Windows command-line limit does not apply to it.
 `;
 
 class GateExit extends Error {
@@ -158,19 +161,47 @@ function statePath(root: string, branch: string): string {
   return join(getOmcRoot(root), 'state', 'extragoal', repo, `${readable}-${name}.json`);
 }
 
+// The round state of a branch. A file that is not a round state stops the gate with a configuration error: the rounds of a broken
+// record are not guessed.
+function readStateFile(path: string): GateState {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(path, 'utf8'));
+  } catch {
+    throw new GateExit(EXTRAGOAL_EXIT.CONFIG, `round state unreadable or not JSON: ${path}`);
+  }
+  const state = parsed as Partial<GateState> | null;
+  if (state === null || typeof state !== 'object' || typeof state.round !== 'number' || !Array.isArray(state.rounds)) {
+    throw new GateExit(EXTRAGOAL_EXIT.CONFIG, `round state has no round count or rounds: ${path}`);
+  }
+  return state as GateState;
+}
+
 // Rounds count per repository and branch. A different spelling of the base (main, origin/main) names the same review, so
 // it does not reset the rounds; the base of the latest round is kept in the state.
 function loadState(path: string, branch: string, base: string): GateState {
   if (existsSync(path)) {
-    const state = JSON.parse(readFileSync(path, 'utf8')) as GateState;
-    return { ...state, base };
+    return { ...readStateFile(path), base };
   }
   return { branch, base, round: 0, rounds: [] };
 }
 
 function saveState(path: string, state: GateState): void {
-  mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
+  // Written whole and atomically (temporary file, then rename): a crash leaves the old state or the new one, never a cut file.
+  atomicWriteFileSync(path, `${JSON.stringify(state, null, 2)}\n`);
+}
+
+// One review of a branch at a time: the rounds read, the review and the round written are one step under the lock, so two reviews
+// cannot take the same round. A review that finds the lock held is refused, not queued: its round count would be stale.
+function withStateLock(path: string, review: () => number): number {
+  const lockPath = lockPathFor(path);
+  const handle = acquireFileLockSync(lockPath);
+  if (!handle) throw new GateExit(EXTRAGOAL_EXIT.CONFIG, `another review of this branch is running (lock ${lockPath}); wait for it to finish`);
+  try {
+    return review();
+  } finally {
+    releaseFileLockSync(handle);
+  }
 }
 
 function previousConcernIds(state: GateState): string[] {
@@ -319,6 +350,11 @@ function runReview(args: readonly string[]): number {
   const mergeBase = gitText(root, ['merge-base', base, 'HEAD'], `no merge-base between ${base} and HEAD`);
 
   const path = statePath(root, branch);
+  return withStateLock(path, () => reviewRound(root, provider, options, branch, base, mergeBase, path));
+}
+
+// One review round, run under the state lock of the branch (see withStateLock).
+function reviewRound(root: string, provider: string, options: Options, branch: string, base: string, mergeBase: string, path: string): number {
   const state = loadState(path, branch, base);
   if (state.round >= MAX_ROUNDS) {
     throw new GateExit(EXTRAGOAL_EXIT.ROUND_LIMIT, `round limit reached (${MAX_ROUNDS} rounds for base ${base}); escalate to the user`);
@@ -373,7 +409,7 @@ function runReview(args: readonly string[]): number {
     );
   }
   const prompt = `${role}\n\n${built.prompt}`;
-  // The input cap counts characters; the prompt goes to the provider as one argument, which is limited in bytes. A prompt over
+  // The input cap counts characters; PROMPT_BYTES is the review budget for the whole prompt, counted in bytes. A prompt over
   // the byte limit is not sent: the review is incomplete, not failed.
   if (Buffer.byteLength(prompt) > PROMPT_BYTES) {
     throw new GateExit(
@@ -388,19 +424,21 @@ function runReview(args: readonly string[]): number {
   if (!cli) throw new GateExit(EXTRAGOAL_EXIT.CONFIG, 'cannot locate the omc entry point');
   const ask = spawnSync(
     process.execPath,
-    [...process.execArgv, cli, 'ask', provider, '--read-only', '--prompt', prompt],
-    { cwd: root, encoding: 'utf8', maxBuffer: 20 * 1024 * 1024, env: { ...process.env, OMC_ASK_ARTIFACT_JSON: '1' }, timeout: ASK_TIMEOUT_MS },
+    [...process.execArgv, cli, 'ask', provider, '--read-only', '--prompt-stdin'],
+    { cwd: root, encoding: 'utf8', maxBuffer: 20 * 1024 * 1024, input: prompt, env: { ...process.env, OMC_ASK_ARTIFACT_JSON: '1' }, timeout: ASK_TIMEOUT_MS },
   );
   const artifact = (ask.stdout ?? '').split('\n').map((line) => line.trim()).filter((line) => line.endsWith('.md')).at(-1) ?? null;
   const run = readProviderRun(artifact);
   // A failed run is explained even when the advisor wrote an artifact (auth, quota or model errors): the reason the provider
   // gave is on its stderr; without it a config problem and a bad answer look the same.
-  if (!run || ask.status !== 0 || run.exitCode !== 0 || run.stdout.trim() === '') {
+  // Only a run that exited 0 gives an answer: an answer written before a failed exit (an auth or cleanup error) is not a verdict.
+  const failed = !run || ask.status !== 0 || run.exitCode !== 0 || run.stdout.trim() === '';
+  if (failed) {
     const reason = ask.error ? ask.error.message : `exit status ${run?.exitCode ?? ask.status ?? ask.signal}`;
     const providerStderr = (run?.stderr ?? '').slice(-PROVIDER_STDERR_TAIL);
     process.stderr.write(`[extragoal] provider ${provider} produced no answer (${reason}).\n${ask.stderr ?? ''}${providerStderr}`);
   }
-  const answer = run?.stdout ?? '';
+  const answer = !failed && run ? run.stdout : '';
 
   // Any change of the diff while the reviewer ran (a file written by the reviewer, a new commit) makes the verdict stale.
   const stale = advisorInput.compareDiffHash({ base: root, diffBase: mergeBase, startHash, startHead: built.meta.head });
@@ -432,7 +470,7 @@ function runStatus(): number {
   const branch = currentBranch(root);
   const path = statePath(root, branch);
   const state: GateState = existsSync(path)
-    ? (JSON.parse(readFileSync(path, 'utf8')) as GateState)
+    ? readStateFile(path)
     : { branch, base: '', round: 0, rounds: [] };
   console.log(JSON.stringify(state, null, 2));
   return EXTRAGOAL_EXIT.APPROVED;

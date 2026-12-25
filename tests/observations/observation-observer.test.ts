@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -69,6 +70,7 @@ describe('observer run', () => {
 
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), 'omc-observer-'));
+    execFileSync('git', ['init', '-q'], { cwd: root, stdio: 'ignore' });
     omcRoot = join(root, '.omc');
   });
 
@@ -249,11 +251,11 @@ describe('observer run', () => {
       closeEvents(db);
     }
     const reference = eventsDbPath(omcRoot);
-    const store = openStore('mem', { stateRoot: omcRoot, retentionDays: null })!;
+    const store = openStore('mem-v2', { stateRoot: omcRoot, retentionDays: null })!;
     try {
-      const hits = searchMem(store, { query: 'Choice', kind: 'observation', limit: 10 });
+      const hits = searchMem(store, root, { query: 'Choice', kind: 'observation', limit: 10 });
       expect(hits.map((hit) => hit.id).sort()).toEqual(rows.map((row) => memRowId('observation', reference, row.id)).sort());
-      expect(getMem(store, memRowId('observation', reference, rows[0].id))?.text).toContain('Choice');
+      expect(getMem(store, root, memRowId('observation', reference, rows[0].id))?.text).toContain('Choice');
     } finally {
       closeStore(store);
     }

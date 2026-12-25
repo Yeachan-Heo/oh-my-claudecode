@@ -10,14 +10,14 @@ import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import process from 'node:process';
-import { TOOLPRUNE_CANDIDATES } from '../../scripts/lib/toolprune.mjs';
+import { TOOLPRUNE_CANDIDATES, toolPruneRecordPath } from '../../scripts/lib/toolprune.mjs';
 
 const SCRIPT_PATH = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts', 'session-start.mjs');
-const LSP_RENAME = 'mcp__plugin_oh-my-claudecode_t__lsp_rename';
-// Every candidate is used by the sessions except NotebookEdit and lsp_rename, so those two are the proposal.
+const LSP_CODE_ACTIONS = 'mcp__plugin_oh-my-claudecode_t__lsp_code_actions';
+// Every candidate is used by the sessions except NotebookEdit and lsp_code_actions, so those two are the proposal.
 const USAGE = Object.fromEntries([
   ['Read', 20],
-  ...TOOLPRUNE_CANDIDATES.filter((tool) => tool !== 'NotebookEdit' && tool !== LSP_RENAME).map((tool) => [tool, 1]),
+  ...TOOLPRUNE_CANDIDATES.filter((tool) => tool !== 'NotebookEdit' && tool !== LSP_CODE_ACTIONS).map((tool) => [tool, 1]),
 ]);
 
 // A sandbox with a git project and a statistics file. `sessionCount` sessions of the project and `otherCount` sessions of another
@@ -56,16 +56,33 @@ function makeFixture({ sessionCount = 6, otherCount = 0, sessionUpdatedAgo = 720
   return { sandbox, projectDir, claudeDir };
 }
 
-// Runs the hook once in the fixture project and reads back its context line and the project's settings.
+// The record follows OMC_STATE_DIR, so it is resolved here with the value the hook ran under.
+function readRecord(projectDir, stateDir) {
+  const previous = process.env.OMC_STATE_DIR;
+  process.env.OMC_STATE_DIR = stateDir;
+  try {
+    const recordPath = toolPruneRecordPath(projectDir);
+    return existsSync(recordPath) ? JSON.parse(readFileSync(recordPath, 'utf8')) : null;
+  } finally {
+    if (previous === undefined) delete process.env.OMC_STATE_DIR;
+    else process.env.OMC_STATE_DIR = previous;
+  }
+}
+
+// Runs the hook once in the fixture project and reads back its context line, the project's settings and the ownership record.
 function runSessionStart(fixture, env) {
   const { sandbox, projectDir, claudeDir } = fixture;
+  const stateDir = join(sandbox, 'state');
   const childEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(OMC_|TYPESAFE_|CLAUDE|ANTHROPIC_|CODEX|DISABLE_OMC)/i.test(key)));
   Object.assign(childEnv, {
     HOME: sandbox,
     USERPROFILE: sandbox,
     CLAUDE_CONFIG_DIR: claudeDir,
-    OMC_STATE_DIR: join(sandbox, 'state'),
+    OMC_STATE_DIR: stateDir,
     OMC_NOTIFY: '0',
+    // No registry fetch and no detached children: this case tests the hook itself.
+    OMC_UPDATE_REGISTRY_BASE: 'http://127.0.0.1:9',
+    OMC_HOOK_BACKGROUND_CHILD: '1',
     ...env,
   });
   const result = spawnSync(process.execPath, [SCRIPT_PATH], {
@@ -77,11 +94,10 @@ function runSessionStart(fixture, env) {
   });
   expect(result.status, `stderr: ${result.stderr}`).toBe(0);
   const settingsPath = join(projectDir, '.claude', 'settings.local.json');
-  const statePath = join(projectDir, '.omc', 'state', 'toolprune.json');
   return {
     context: String(JSON.parse(result.stdout.trim()).hookSpecificOutput?.additionalContext ?? ''),
     settings: existsSync(settingsPath) ? JSON.parse(readFileSync(settingsPath, 'utf8')) : null,
-    state: existsSync(statePath) ? JSON.parse(readFileSync(statePath, 'utf8')) : null,
+    state: readRecord(projectDir, stateDir),
   };
 }
 
@@ -89,7 +105,7 @@ function withFixture(fixture, fn) {
   try {
     return fn(fixture);
   } finally {
-    rmSync(fixture.sandbox, { recursive: true, force: true });
+    rmSync(fixture.sandbox, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 }
 
@@ -99,15 +115,15 @@ describe('session-start tool pruning (OMC_TOOLPRUNE)', () => {
       const { context, settings } = runSessionStart(fixture, { OMC_TOOLPRUNE: 'apply' });
       expect(context).toContain('Tool pruning removed 2 unused tool(s)');
       expect(context).toContain('omc toolprune restore');
-      expect(settings.permissions.deny).toEqual(['NotebookEdit', LSP_RENAME]);
+      expect(settings.permissions.deny).toEqual(['NotebookEdit', LSP_CODE_ACTIONS]);
     });
   }, 120000);
 
   it('keeps the deny rule the user wrote, and records only the two tools this module added', () => {
     withFixture(makeFixture({ settings: { permissions: { deny: ['Bash(rm:*)'] } } }), (fixture) => {
       const { settings, state } = runSessionStart(fixture, { OMC_TOOLPRUNE: 'apply' });
-      expect(settings.permissions.deny).toEqual(['Bash(rm:*)', 'NotebookEdit', LSP_RENAME]);
-      expect(state.tools).toEqual(['NotebookEdit', LSP_RENAME]);
+      expect(settings.permissions.deny).toEqual(['Bash(rm:*)', 'NotebookEdit', LSP_CODE_ACTIONS]);
+      expect(state.tools).toEqual(['NotebookEdit', LSP_CODE_ACTIONS]);
     });
   }, 120000);
 

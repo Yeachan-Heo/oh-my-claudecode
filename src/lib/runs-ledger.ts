@@ -14,6 +14,7 @@
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'fs';
 import { join } from 'path';
+import { uptime } from 'os';
 
 /** The unattended modes whose lifecycle edges are recorded. */
 export const WATCHED_RUN_MODES = ['ralph', 'autopilot', 'team', 'ultragoal'] as const;
@@ -27,6 +28,8 @@ export interface RunLedgerEntry {
   event: 'start' | 'end';
   outcome?: 'running' | 'completed' | 'failed' | 'cancelled';
   closeoutWritten?: boolean;
+  /** Seconds since the epoch at which the machine booted; set on start edges (session recovery compares it). */
+  bootTime?: number;
 }
 
 const LEDGER_TAIL_LINES = 1000;
@@ -105,7 +108,8 @@ export function appendRunLedger(omcRoot: string, entry: RunLedgerEntry): void {
     mkdirSync(dir, { recursive: true });
     const path = ledgerPath(omcRoot);
     rotateIfNeeded(path);
-    appendFileSync(path, `${JSON.stringify(entry)}\n`, 'utf8');
+    const row = entry.event === 'start' ? { ...entry, bootTime: Math.round(Date.now() / 1000 - uptime()) } : entry;
+    appendFileSync(path, `${JSON.stringify(row)}\n`, 'utf8');
   } catch {
     // evidence by contract
   }

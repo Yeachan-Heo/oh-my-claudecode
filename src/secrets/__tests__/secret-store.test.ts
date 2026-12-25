@@ -51,6 +51,13 @@ describe('secret store', () => {
     expect(() => store.setSecret(dir, { name: 'ABC', kind: 'env', value: 'v', allowedHosts: ['https://x.y'] })).toThrow(/host/);
   });
 
+  it('takes at most 32 distinct hosts for one secret, and counts a repeated host once', () => {
+    const hosts = Array.from({ length: 32 }, (_, index) => `h${index}.example.test`);
+    expect(store.normalizeHosts([...hosts, hosts[0]])).toHaveLength(32);
+    expect(() => store.setSecret(dir, { name: 'ABC_KEY', kind: 'env', value: 'v', allowedHosts: [...hosts, 'extra.example.test'] })).toThrow(/at most 32/);
+    expect(() => store.normalizeHosts(Array.from({ length: 200_000 }, (_, index) => `h${index}.example.test`))).toThrow(/at most 32/);
+  });
+
   it('replaces the value and moves updatedAt on a second set', () => {
     store.setSecret(dir, { name: 'ABC_KEY', kind: 'env', value: 'first-value' }, 1000);
     const second = store.setSecret(dir, { name: 'ABC_KEY', kind: 'env', value: 'second-value' }, 2000);

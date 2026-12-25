@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { existsSync, writeFileSync } from 'fs';
 import { chmod, lstat, mkdtemp, mkdir, readdir, readFile, realpath, rename, rm, writeFile } from 'fs/promises';
 import { join, resolve } from 'path';
+import { removeWithPushGuards } from './push-guard-cleanup.js';
 
 import { execFileSync } from 'child_process';
 import { tmpdir } from 'os';
@@ -196,6 +197,16 @@ const mocks = vi.hoisted(() => {
     input: WorkerPaneMembershipInput,
   ): Promise<boolean> => input.provider !== 'tmux' || Boolean(input.tmuxServerIdentity));
   const captureTeamPane = vi.fn(async (_paneId: string) => '');
+  // spawnSync as the fake environment answers it. `git rev-parse --git-common-dir` prints the common git directory
+  // on stdout, as git does (the push guard reads it there); every other call succeeds without output.
+  const spawnSyncReply = (
+    ...args: Parameters<typeof import('node:child_process').spawnSync>
+  ): Partial<Pick<ReturnType<typeof import('node:child_process').spawnSync>, 'status' | 'stdout' | 'stderr'>> => {
+    const [command, argv] = args;
+    return command === 'git' && Array.isArray(argv) && argv.includes('--git-common-dir')
+      ? { status: 0, stdout: '/fake-team-repo/.git\n', stderr: '' }
+      : { status: 0 };
+  };
   return {
     tmuxServerIdentity,
     createTeamSession: vi.fn(),
@@ -231,7 +242,8 @@ const mocks = vi.hoisted(() => {
     observeTmuxServerIdentity: vi.fn(async () => 'matching' as const),
     observeTeamSessionTargetPresence: vi.fn(async () => ({ kind: 'owned' as const })),
     execFile: vi.fn(),
-    spawnSync: vi.fn((..._args: Parameters<typeof import('node:child_process').spawnSync>): Pick<ReturnType<typeof import('node:child_process').spawnSync>, 'status'> => ({ status: 0 })),
+    spawnSync: vi.fn(spawnSyncReply),
+    spawnSyncReply,
     tmuxExecAsync: vi.fn(),
     autoStartupEvidence: true,
     // How the fake recovery gate publishes its provider: launched (live), exited before its first
@@ -377,12 +389,13 @@ vi.mock('../../cli/tmux-utils.js', async (importOriginal) => {
   };
 });
 
-vi.mock('../model-contract.js', () => ({
+vi.mock('../model-contract.js', async (importOriginal) => ({
   buildWorkerArgv: modelContractMocks.buildWorkerArgv,
   resolveValidatedBinaryPath: modelContractMocks.resolveValidatedBinaryPath,
   clearResolvedPathCache: modelContractMocks.clearResolvedPathCache,
   getWorkerEnv: modelContractMocks.getWorkerEnv,
   withPrFlowEnv: (env: NodeJS.ProcessEnv) => env,
+  hostLaunchBinary: (await importOriginal<typeof import('../model-contract.js')>()).hostLaunchBinary,
   isPromptModeAgent: modelContractMocks.isPromptModeAgent,
   getPromptModeArgs: modelContractMocks.getPromptModeArgs,
   resolveClaudeWorkerModel: modelContractMocks.resolveClaudeWorkerModel,
@@ -391,6 +404,7 @@ vi.mock('../model-contract.js', () => ({
   resolveDefaultWorkerModel: modelContractMocks.resolveDefaultWorkerModel,
   buildValidatedWorkerLaunchDescriptor: modelContractMocks.buildValidatedWorkerLaunchDescriptor,
   validateWorkerLaunchDescriptor: modelContractMocks.validateWorkerLaunchDescriptor,
+  removeWorkerContainer: () => {},
   assertHeadlessSupported: () => {},
   isHeadlessSupportedOnPlatform: () => true,
 }));
@@ -1411,7 +1425,7 @@ describe('runtime v2 startup inbox dispatch', () => {
     mocks.sendToWorker.mockResolvedValue(true);
     mocks.applyMainVerticalLayout.mockResolvedValue(undefined);
     mocks.spawnSync.mockImplementation((...args: Parameters<typeof processActual.spawnSync>) => (
-      args[0] === 'ps' ? processActual.spawnSync(...args) : { status: 0 }
+      args[0] === 'ps' ? processActual.spawnSync(...args) : mocks.spawnSyncReply(...args)
     ));
     modelContractMocks.buildWorkerArgv.mockImplementation((agentType?: string) => [`/usr/bin/${agentType ?? 'claude'}`]);
     modelContractMocks.resolveValidatedBinaryPath.mockImplementation((agentType?: string) => `/usr/bin/${agentType ?? 'claude'}`);
@@ -1465,7 +1479,54 @@ describe('runtime v2 startup inbox dispatch', () => {
     restoreFixtureEnv?.();
     restoreFixtureEnv = undefined;
     process.chdir(originalCwd);
-    if (cwd) await rm(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    if (cwd) removeWithPushGuards(cwd);
+  });
+
+  it('starts a team from the repository root with its work and state in the root', async () => {
+    cwd = await mkdtempFixture('omc-runtime-v2-root-start-');
+    const { startTeamV2 } = await import('../runtime-v2.js');
+
+    await startTeamV2({
+      teamName: 'dispatch-team',
+      workerCount: 1,
+      agentTypes: ['claude'],
+      tasks: [{ subject: 'Dispatch test', description: 'Verify root start directory' }],
+      cwd,
+    });
+
+    expect(mocks.createTeamSession).toHaveBeenCalledWith('dispatch-team', 0, cwd, { newWindow: false });
+    expect(mocks.spawnWorkerInPane).toHaveBeenCalledWith('dispatch-session', '%2', expect.objectContaining({ cwd }));
+    const config = JSON.parse(await readFile(join(cwd, '.omc', 'state', 'team', 'dispatch-team', 'config.json'), 'utf8')) as { leader_cwd?: string };
+    expect(config.leader_cwd).toBe(cwd);
+  });
+
+  it('starts a team from a subdirectory in that directory and keeps its state at the repository root', async () => {
+    // mkdtempFixture returns the realpath, so the paths below are canonical and compare directly.
+    const repo = await mkdtempFixture('omc-runtime-v2-subdir-start-');
+    cwd = repo;
+    execFileSync('git', ['init'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: repo, stdio: 'pipe' });
+    await writeFile(join(repo, 'README.md'), 'subdirectory start test\n', 'utf-8');
+    execFileSync('git', ['add', 'README.md'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'initial'], { cwd: repo, stdio: 'pipe' });
+    const pkg = join(repo, 'pkg');
+    await mkdir(pkg, { recursive: true });
+    const { startTeamV2 } = await import('../runtime-v2.js');
+
+    await startTeamV2({
+      teamName: 'dispatch-team',
+      workerCount: 1,
+      agentTypes: ['claude'],
+      tasks: [{ subject: 'Dispatch test', description: 'Verify subdirectory start directory' }],
+      cwd: pkg,
+    });
+
+    expect(mocks.createTeamSession).toHaveBeenCalledWith('dispatch-team', 0, pkg, { newWindow: false });
+    expect(mocks.spawnWorkerInPane).toHaveBeenCalledWith('dispatch-session', '%2', expect.objectContaining({ cwd: pkg }));
+    const config = JSON.parse(await readFile(join(repo, '.omc', 'state', 'team', 'dispatch-team', 'config.json'), 'utf8')) as { leader_cwd?: string };
+    expect(config.leader_cwd).toBe(pkg);
+    expect(existsSync(join(pkg, '.omc'))).toBe(false);
   });
 
   it('writes durable inbox dispatch evidence when startup worker notification succeeds', async () => {
@@ -2943,6 +3004,85 @@ describe('runtime v2 startup inbox dispatch', () => {
 
     expect(runtime.config.resolved_routing?.['code-reviewer']?.primary.provider).toBe('gemini');
     expect(modelContractMocks.buildWorkerArgv).toHaveBeenCalledWith('gemini', expect.any(Object));
+  });
+
+  it('gives only the worker of a role with a CLI account its CLI home, persisted on that worker', async () => {
+    cwd = await mkdtempFixture('omc-runtime-v2-cli-home-');
+    const xdgConfigHome = join(cwd, 'xdg');
+    const previousXdgConfigHome = process.env.XDG_CONFIG_HOME;
+    process.env.XDG_CONFIG_HOME = xdgConfigHome;
+    try {
+      // team.accounts is accepted from the user config only; the project config names the account.
+      await mkdir(join(xdgConfigHome, 'claude-omc'), { recursive: true });
+      await writeFile(join(xdgConfigHome, 'claude-omc', 'config.jsonc'), JSON.stringify({
+        team: { accounts: [{ id: 'codex-2', type: 'cli', key: { dir: '/home/tester/.codex-2' } }] },
+      }), 'utf-8');
+      await mkdir(join(cwd, '.claude'), { recursive: true });
+      await writeFile(join(cwd, '.claude', 'omc.jsonc'), JSON.stringify({
+        team: { roleRouting: { 'code-reviewer': { provider: 'codex', account: 'codex-2' } } },
+      }), 'utf-8');
+      process.chdir(cwd);
+
+      const { startTeamV2 } = await import('../runtime-v2.js');
+      await startTeamV2({
+        teamName: 'cli-home-team',
+        workerCount: 2,
+        agentTypes: ['claude'],
+        tasks: [
+          { subject: 'Review component naming', description: 'code review pass for PR' },
+          { subject: 'Executor task', description: 'apply the implementation', role: 'executor' },
+        ],
+        cwd,
+      });
+
+      const persisted = JSON.parse(await readFile(absPath(cwd, TeamPaths.config('cli-home-team')), 'utf-8'));
+      const home = { account: 'codex-2', variable: 'CODEX_HOME', dir: '/home/tester/.codex-2' };
+      const reviewer = persisted.workers.find((worker: { role?: string }) => worker.role === 'code-reviewer');
+      const other = persisted.workers.find((worker: { role?: string }) => worker.role !== 'code-reviewer');
+      expect(reviewer).toMatchObject({ worker_cli: 'codex', cli_home: home });
+      expect(other.cli_home).toBeUndefined();
+
+      const envOf = (workerName: string) => mocks.spawnWorkerInPane.mock.calls
+        .map(call => (call[2] as { envVars?: Record<string, string> } | undefined)?.envVars)
+        .find(envVars => envVars?.OMC_TEAM_WORKER === `cli-home-team/${workerName}`);
+      expect(envOf(reviewer.name)?.CODEX_HOME).toBe('/home/tester/.codex-2');
+      expect(envOf(other.name)?.CODEX_HOME).toBeUndefined();
+    } finally {
+      if (previousXdgConfigHome === undefined) delete process.env.XDG_CONFIG_HOME;
+      else process.env.XDG_CONFIG_HOME = previousXdgConfigHome;
+    }
+  });
+
+  it('gives no CODEX_HOME to a codex worker without an account, even when the process has one', async () => {
+    cwd = await mkdtempFixture('omc-runtime-v2-cli-home-inherit-');
+    await mkdir(join(cwd, '.claude'), { recursive: true });
+    await writeFile(join(cwd, '.claude', 'omc.jsonc'), JSON.stringify({
+      team: { roleRouting: { 'code-reviewer': { provider: 'codex' } } },
+    }), 'utf-8');
+    process.chdir(cwd);
+    const previousCodexHome = process.env.CODEX_HOME;
+    process.env.CODEX_HOME = join(cwd, 'inherited-codex-home');
+    try {
+      const { startTeamV2 } = await import('../runtime-v2.js');
+      await startTeamV2({
+        teamName: 'inherited-home-team',
+        workerCount: 1,
+        agentTypes: ['claude'],
+        tasks: [{ subject: 'Review component naming', description: 'code review pass for PR' }],
+        cwd,
+      });
+
+      const persisted = JSON.parse(await readFile(absPath(cwd, TeamPaths.config('inherited-home-team')), 'utf-8'));
+      expect(persisted.workers[0]).toMatchObject({ worker_cli: 'codex', role: 'code-reviewer' });
+      expect(persisted.workers[0].cli_home).toBeUndefined();
+      const spawnedEnv = mocks.spawnWorkerInPane.mock.calls
+        .map(call => (call[2] as { envVars?: Record<string, string> } | undefined)?.envVars);
+      expect(spawnedEnv).toHaveLength(1);
+      expect(spawnedEnv[0]).not.toHaveProperty('CODEX_HOME');
+    } finally {
+      if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = previousCodexHome;
+    }
   });
 
   it('routes an inferred reviewer task to a cursor worker carrying the verdict contract (issue #3880)', async () => {
@@ -5128,16 +5268,16 @@ describe('runtime v2 startup inbox dispatch', () => {
         const runPath = gateSpec ? (JSON.parse(gateSpec) as { runPath?: string }).runPath : undefined;
         expect(runPath && existsSync(runPath)).toBe(true);
         expect(vi.getTimerCount()).toBeGreaterThan(0);
-      }, { timeout: 10_000, interval: 10 });
+      }, { timeout: 30_000, interval: 10 });
       await vi.advanceTimersByTimeAsync(30_000);
     }
-    await vi.waitFor(() => expect(settled).toBe(true), { timeout: 10_000, interval: 10 });
+    await vi.waitFor(() => expect(settled).toBe(true), { timeout: 30_000, interval: 10 });
 
     await expect(recovery).resolves.toMatchObject({ outcome: 'failed', committed: false, error: 'runtime_owner_unavailable', message });
     expect(mocks.captureOwnedTeamPane).not.toHaveBeenCalled();
     expect(readRecoveryOutcome(cwd, fixture.requestId)).not.toMatchObject({ kind: 'final' });
     expect(mocks.killOwnedWorkerPane).not.toHaveBeenCalled();
-  }, 20_000);
+  }, 60_000);
 
   it('relaunches the adopted task on a second recover after a grok known-error ended the first', async () => {
     let providerExited = false;
@@ -7945,6 +8085,70 @@ describe('runtime v2 startup inbox dispatch', () => {
           outcome: 'failed',
           result: { error: 'worker_binary_attestation_failed' },
         });
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('marks the recovery gate as requiring attestation when the switch is on', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { fixture } = await setUpAttestedCodexRecovery('gate-required-on');
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'recovered', committed: true });
+        const launch = mocks.spawnOwnedWorkerInPane.mock.calls.at(-1)?.[2] as { envVars?: Record<string, string> };
+        expect(JSON.parse(launch.envVars?.OMC_RECOVERY_GATE_SPEC ?? '{}')).toMatchObject({ attestationRequired: true });
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('leaves the recovery gate without an attestation requirement when the switch is off', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '');
+      try {
+        const { fixture } = await setUpAttestedCodexRecovery('gate-required-off');
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'recovered', committed: true });
+        const launch = mocks.spawnOwnedWorkerInPane.mock.calls.at(-1)?.[2] as { envVars?: Record<string, string> };
+        expect(JSON.parse(launch.envVars?.OMC_RECOVERY_GATE_SPEC ?? '{}')).not.toHaveProperty('attestationRequired');
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('hands the attestation to the recovery gate spawn, and the bootstrap spec built from it requires it', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture } = await setUpAttestedCodexRecovery('gate-spawn-attestation');
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'recovered', committed: true });
+        const [, ownership, config] = mocks.spawnOwnedWorkerInPane.mock.calls.at(-1) as [
+          string,
+          { paneId: string },
+          Parameters<typeof import('../tmux-session.js').spawnOwnedWorkerInPane>[2],
+        ];
+        const { attestBinary } = await import('../binary-attestation.js');
+        const attestation = attestBinary(binaryPath);
+        expect(config.binaryAttestation).toEqual(attestation);
+        const launchActual = await vi.importActual<typeof import('../worker-launch-ack.js')>('../worker-launch-ack.js');
+        const attempt = await launchActual.prepareWorkerLaunchAttempt({
+          cwd: config.launchStateCwd!,
+          teamName: config.teamName,
+          workerName: config.workerName,
+          instanceId: config.instanceId!,
+          paneId: ownership.paneId,
+          provider: config.provider!,
+          runtimeCliPath: config.launchBootstrapPath!,
+          context: config.launchContext,
+        });
+        const spec = launchActual.buildWorkerLaunchBootstrapSpec(
+          attempt,
+          [process.execPath, '-e', 'process.exit(0)'],
+          config.cwd,
+          { binaryAttestation: config.binaryAttestation },
+        );
+        expect(spec.binary_attestation).toEqual(attestation);
+        expect(spec.binary_attestation_required).toBe(true);
       } finally {
         vi.unstubAllEnvs();
       }

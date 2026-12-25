@@ -141,9 +141,14 @@ async function sendOnce(
 /**
  * The agent card: the inline `agent_card_json` when given, otherwise the card at
  * `agent_card_url`. The URL is fetched without credentials first; only a 401 or
- * 403 on that fetch leads to a retry with the configured auth.
+ * 403 on that fetch leads to a retry with the configured auth. A redirect is not
+ * followed: the card is read from the URL in the entry, and a 3xx is an error.
  */
-export async function fetchAgentCard(agent: A2aAgentEntry, env: NodeJS.ProcessEnv = process.env): Promise<unknown> {
+export async function fetchAgentCard(
+  agent: A2aAgentEntry,
+  env: NodeJS.ProcessEnv = process.env,
+  options: { withCredentials?: boolean } = {},
+): Promise<unknown> {
   if (agent.agentCardJson) {
     verifyAgentCardSignature(agent.agentCardJson, env);
     return agent.agentCardJson;
@@ -151,11 +156,20 @@ export async function fetchAgentCard(agent: A2aAgentEntry, env: NodeJS.ProcessEn
   const url = agent.agentCardUrl;
   if (!url) throw new Error(`remote agent "${agent.name}" has no agent card location`);
 
-  const anonymous = await fetch(url, { signal: AbortSignal.timeout(agent.timeoutSeconds * 1000) });
+  const anonymous = await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(agent.timeoutSeconds * 1000) });
   let response = anonymous;
   if (AUTH_STATUSES.has(anonymous.status) && hasAuth(agent)) {
     await anonymous.body?.cancel();
+    if (options.withCredentials === false) {
+      throw new Error(
+        `agent card for "${agent.name}" is protected (HTTP ${anonymous.status}); set authorization_url and token_url in the entry, then run omc a2a login again`,
+      );
+    }
     response = await fetchWithAuthRetry(agent, url, {}, env, false);
+  }
+  if (response.status >= 300 && response.status < 400) {
+    await response.body?.cancel();
+    throw new Error(`agent card for "${agent.name}" redirected (HTTP ${response.status}); redirects are not followed, set agent_card_url to the final address`);
   }
   if (!response.ok) {
     throw new Error(`agent card for "${agent.name}" returned HTTP ${response.status}`);

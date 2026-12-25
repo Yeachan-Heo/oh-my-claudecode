@@ -21,9 +21,15 @@ const BUDGET_MS = 2500;
 const MAX_LINES = 40;
 const BLOCK_MAX_BYTES = 2000;
 const REPEAT_WINDOW_MS = 10 * 60 * 1000;
+// After a search that found no usable @ast-grep/napi, the hook adds nothing for this long and does not ask npm again.
+const MISSING_WINDOW_MS = 10 * 60 * 1000;
 const SWEEP_AGE_MS = 24 * 60 * 60 * 1000;
 const SEARCH_COMMANDS = new Set(['grep', 'rg', 'ugrep']);
 const MOVE_COMMANDS = new Set(['cd', 'pushd', 'popd']);
+// Words that may stand before the command word of a stage. `builtin` runs its command as it is; the others run it under a condition
+// or in a group, so a move behind them may not apply.
+const COMMAND_PREFIXES = new Set(['builtin', '!', '{', 'if', 'then', 'else', 'elif', 'do', 'while', 'until', 'time', 'command']);
+const ASSIGNMENT_WORD = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const HIT_LINE = /^(.+?):([1-9]\d*):/;
 const REPEAT_NOTE = 'Powtórzone to samo zapytanie w ciągu 10 minut nie dostanie tego bloku.';
 const SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/;
@@ -55,9 +61,26 @@ function movedTo(directory, stage, command) {
 }
 
 /**
+ * The index of the command word of a stage, and whether only `builtin` stands before it. The index is -1 when the stage has no
+ * command word. A word that is only an argument (`echo cd`) is never the command word.
+ */
+function commandWordOf(stage, command) {
+  let plain = true;
+  for (let index = 0; index < stage.length; index += 1) {
+    const word = wordValue(stage[index], command);
+    if (word === 'builtin') continue;
+    // An option after a prefix word (`command -p`, `time -p`, `builtin --`) belongs to that prefix, and the command after it does not run plain.
+    if (index > 0 && word.startsWith('-')) { plain = false; continue; }
+    if (!COMMAND_PREFIXES.has(word) && !ASSIGNMENT_WORD.test(word)) return { index, plain };
+    plain = false;
+  }
+  return { index: -1, plain };
+}
+
+/**
  * Whether the last command of the last pipeline of a Bash command is grep, rg or ugrep, and the directory it ran in: the
  * session directory moved by every `cd` or `pushd` that came before it as a command of its own. The directory is null when
- * it cannot be told (a `cd` with a variable, `-`, no argument, or one that only runs on a failure or in the background).
+ * it cannot be told (a `cd` with a variable, `-`, no argument, one that only runs on a failure or in the background, or an `eval`).
  * Returns null when the command does not end in a search.
  */
 function searchOf(command, sessionDirectory) {
@@ -76,14 +99,17 @@ function searchOf(command, sessionDirectory) {
       continue;
     }
     if (token.type !== 'op') continue;
-    // A `cd` behind a reserved word, `!`, `builtin` or `{` has another word first, so the first three words are read.
-    const head = stage.slice(0, 3).map((word) => basename(wordValue(word, command)));
-    if (!SEARCH_COMMANDS.has(head[0]) && head.some((name) => MOVE_COMMANDS.has(name))) {
+    // Only a `cd`, `pushd` or `popd` that is the command of the stage moves the directory; one that is an argument does not.
+    const { index, plain } = commandWordOf(stage, command);
+    const name = index === -1 ? null : basename(wordValue(stage[index], command));
+    // `eval` runs text that the hook does not read (a quoted `cd src` is one word), so the directory after it cannot be told.
+    if (name === 'eval') directory = null;
+    if (MOVE_COMMANDS.has(name)) {
       moved = true;
-      // The move is certain only when the shell runs this stage: it starts the command or follows `;` or a newline, and ends the same way.
-      const certain = MOVE_COMMANDS.has(head[0]) && (before === null || before === ';' || before === '\n') && ['&&', ';', '\n'].includes(token.value);
+      // The move is certain only when the shell runs this stage: it starts the command (or follows only `builtin`) and follows `;` or a newline, and ends the same way.
+      const certain = plain && (before === null || before === ';' || before === '\n') && ['&&', ';', '\n'].includes(token.value);
       // A stage inside a pipeline runs in a subshell, and a `cd` that runs only on a failure or in the background may not apply.
-      if (certain && !afterPipe) directory = head[0] === 'popd' ? null : movedTo(directory, stage, command);
+      if (certain && !afterPipe) directory = name === 'popd' ? null : movedTo(directory, stage.slice(index), command);
       else if (!['|', '|&'].includes(token.value) && !afterPipe) directory = null;
     }
     if (token.value === '(' || token.value === ')') grouped = true;
@@ -98,7 +124,7 @@ function searchOf(command, sessionDirectory) {
 /**
  * The text of the search result, the key of the search and the directory its relative paths are read from, or null
  * when the call is not a search whose output the hook reads (directory null: the search ran in a directory that cannot
- * be told). The key is the sha256 of the command, or of the Grep inputs that select the search.
+ * be told). The key is the sha256 of the command and its search directory, or of the Grep input and the directory it runs in.
  */
 function searchOfCall(data, cwd) {
   const input = data.tool_input && typeof data.tool_input === 'object' ? data.tool_input : {};
@@ -107,12 +133,11 @@ function searchOfCall(data, cwd) {
     if (typeof input.command !== 'string') return null;
     const search = searchOf(input.command, cwd);
     if (search === null || typeof response.stdout !== 'string') return null;
-    return { text: response.stdout, key: keyOf({ command: input.command }), directory: search.directory };
+    return { text: response.stdout, key: keyOf({ command: input.command, directory: search.directory }), directory: search.directory };
   }
   if (data.tool_name === 'Grep') {
     if (response.mode !== 'content' || typeof response.content !== 'string') return null;
-    const { pattern, path, glob, type, output_mode: outputMode } = input;
-    return { text: response.content, key: keyOf({ pattern, path, glob, type, output_mode: outputMode }), directory: cwd };
+    return { text: response.content, key: keyOf({ input, directory: cwd }), directory: cwd };
   }
   return null;
 }
@@ -370,6 +395,12 @@ function rememberSearch(file, key, now) {
   }
 }
 
+/** True when the last search ended unavailable (ast-grep did not load) within MISSING_WINDOW_MS: its status is not renewed, so the window ends. */
+function unavailableRecently(now) {
+  const last = readJson(join(stateDirectory(), 'last.json'), null);
+  return last?.status === 'unavailable' && now - Date.parse(last.at) < MISSING_WINDOW_MS;
+}
+
 /** Writes the status of the last search, read by `omc doctor grep-context`. Fails open. */
 function recordLast(status, toolName, now) {
   try {
@@ -395,6 +426,7 @@ async function main() {
   if (hits.length === 0) return emit(null);
 
   const now = Date.now();
+  if (unavailableRecently(now)) return emit(null);
   const file = sessionFile(data);
   if (isRepeat(file, search.key, now)) {
     recordLast('skipped-repeat', data.tool_name, now);

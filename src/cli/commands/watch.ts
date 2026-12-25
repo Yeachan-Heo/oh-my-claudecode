@@ -1,8 +1,11 @@
-import { existsSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { Command } from 'commander';
 import { getGitTopLevel, getOmcRoot } from '../../lib/worktree-paths.js';
+import {
+  CHANNEL_SERVER_NAME,
+  type ChannelServerEntry,
+  channelServerEntry,
+  runningModuleDir,
+} from '../../mcp/channel-config.js';
 
 interface WatchCommentsOptions {
   sink: string;
@@ -59,7 +62,13 @@ async function runWatchComments(options: WatchCommentsOptions): Promise<void> {
   // The watcher and its sinks load on this command only: the reply listener they reach is not needed by any other command.
   const { deliverToChannelInbox } = await import('../../features/ai-comments/channel-inbox.js');
   const { deliverToTmuxPane, startAiCommentWatch } = await import('../../features/ai-comments/watch.js');
-  const root = getGitTopLevel() ?? process.cwd();
+  const top = getGitTopLevel();
+  if (top === null) {
+    console.error('omc watch comments needs a git repository: run it inside one.');
+    process.exitCode = 1;
+    return;
+  }
+  const root = top;
   const omcRoot = getOmcRoot(root);
 
   let deliver: Parameters<typeof startAiCommentWatch>[0]['deliver'];
@@ -69,16 +78,16 @@ async function runWatchComments(options: WatchCommentsOptions): Promise<void> {
     deliver = (delivery) => deliverToChannelInbox(omcRoot, delivery);
     target = 'the omc-channel server';
   } else {
-    // Without --pane there is no default target: the pane the watcher runs in (TMUX_PANE) is refused, so nothing is typed into it.
-    const ownPane = process.env.TMUX_PANE?.trim();
-    if (options.pane === undefined && ownPane) {
-      console.error(`omc watch comments: pane ${ownPane} is the watcher's own pane; nothing was sent. Pass --pane %<id> of the pane that runs the agent.`);
-      process.exitCode = 1;
-      return;
-    }
+    // There is no default target: the pane is the one named by --pane.
     const paneId = options.pane;
     if (!paneId || !/^%\d+$/.test(paneId)) {
       console.error('No tmux pane to send to. Pass --pane %<id> of the pane that runs the agent.');
+      process.exitCode = 1;
+      return;
+    }
+    // The watcher's own pane (TMUX_PANE) is refused even when it is named: typing into it would type into the watcher.
+    if (paneId === process.env.TMUX_PANE?.trim()) {
+      console.error(`omc watch comments: pane ${paneId} is the watcher's own pane; nothing was sent. Pass --pane %<id> of the pane that runs the agent.`);
       process.exitCode = 1;
       return;
     }
@@ -86,15 +95,22 @@ async function runWatchComments(options: WatchCommentsOptions): Promise<void> {
     target = `tmux pane ${paneId}`;
   }
 
+  let fatal = false;
   const handle = startAiCommentWatch({
     root,
     omcRoot,
     deliver,
     includeCommitted: options.includeCommitted === true,
     onFatal: () => {
+      fatal = true;
       process.exitCode = 1;
     },
   });
+  // A watch that stopped while it started (out of inotify watches) covers nothing: it must not say that it watches.
+  if (fatal) {
+    handle.close();
+    return;
+  }
   console.log(`Watching ${root} for AI comments; sending to ${target}.`);
 
   const stop = () => {
@@ -112,25 +128,13 @@ function requireEnv(name: string, message: string): boolean {
   return false;
 }
 
-/** Directory of the running module: __dirname in the esbuild bundle (bridge/cli.cjs), the file URL in dist/ and src/. */
-function runningModuleDir(): string {
-  return typeof __dirname !== 'undefined' ? __dirname : dirname(fileURLToPath(import.meta.url));
-}
-
 /**
- * The .mcp.json entry for the omc-channel server, or null when its bundle is missing. The bundle is
- * bridge/channel-mcp.cjs of the package: beside the module in the esbuild bundle, and in the bridge/ of an
- * ancestor from dist/ or src/. argv[1] is the bin shim (bin/oh-my-claudecode.js), so it is not used.
+ * The .mcp.json entry for the omc-channel server with the inbox source, or null when its bundle is missing.
+ * The entry starts the inbox source only when the shell that starts Claude Code exports OMC_CHANNEL=1: the entry itself does not set it.
  */
 export function channelMcpConfig(
   moduleDir: string,
-): { mcpServers: Record<string, { command: string; args: string[] }> } | null {
-  const bundle = [
-    join(moduleDir, 'channel-mcp.cjs'),
-    join(moduleDir, '..', 'bridge', 'channel-mcp.cjs'),
-    join(moduleDir, '..', '..', 'bridge', 'channel-mcp.cjs'),
-    join(moduleDir, '..', '..', '..', 'bridge', 'channel-mcp.cjs'),
-  ].find((path) => existsSync(path));
-  if (bundle === undefined) return null;
-  return { mcpServers: { 'omc-channel': { command: process.execPath, args: [bundle] } } };
+): { mcpServers: Record<string, ChannelServerEntry> } | null {
+  const entry = channelServerEntry(['inbox'], moduleDir);
+  return entry === null ? null : { mcpServers: { [CHANNEL_SERVER_NAME]: entry } };
 }

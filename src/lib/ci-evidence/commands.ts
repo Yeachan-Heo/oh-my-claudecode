@@ -11,6 +11,7 @@ import { readDocument, readOwnerOnlyFile, writeOwnerOnlyFile } from './files.js'
 import { readCiPolicy } from './policy.js';
 import { loadSigningKey, readChallenge, signChallenge } from './sign.js';
 import { verifySignedEvidence } from './verify.js';
+import { projectRoot } from '../../../scripts/lib/finalize-config.mjs';
 import { getOmcRoot } from '../worktree-paths.js';
 
 export type CiEvidenceLog = (line: string) => void;
@@ -45,7 +46,7 @@ export function ciEvidenceChallenge(options: ChallengeOptions): number {
   const log = options.log ?? defaultLog;
   try {
     const bundle = readBundle(readDocument(options.bundlePath, 'ci bundle'));
-    const omcRoot = options.omcRoot ?? getOmcRoot(process.cwd());
+    const omcRoot = options.omcRoot ?? getOmcRoot(projectRoot(process.cwd()));
     writeOwnerOnlyFile(options.outPath, issueChallenge(bundle, omcRoot, options.now ?? Date.now()));
     return 0;
   } catch (error) {
@@ -74,7 +75,7 @@ export function ciEvidenceSign(options: SignOptions): number {
     const challenge = readChallenge(readOwnerOnlyFile(options.challengePath, 'ci challenge'));
     const privateKey = loadSigningKey(readOwnerOnlyFile(options.keyPath, 'ci signing key'));
     const policy = readCiPolicy(options.policyPath);
-    const omcRoot = options.omcRoot ?? getOmcRoot(process.cwd());
+    const omcRoot = options.omcRoot ?? getOmcRoot(projectRoot(process.cwd()));
     const signed = signChallenge({
       bundle, challenge, privateKey, policy, omcRoot, now: options.now ?? Date.now(), ghBinary: options.ghBinary,
     });

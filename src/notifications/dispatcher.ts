@@ -12,6 +12,7 @@ import { connect as netConnect } from "net";
 import { connect as tlsConnect } from "tls";
 import { createReadStream, statSync } from "fs";
 import { randomBytes } from "crypto";
+import { basename } from "path";
 import type { Socket } from "net";
 import type {
   DiscordNotificationConfig,
@@ -42,6 +43,8 @@ import {
   invalidateTenantToken,
   sendText as sendFeishuText,
 } from "./feishu.js";
+import { handoffAllows } from "./platforms/handoff.js";
+import { isAdapterActivated, platformAdapters } from "./platforms/registry.js";
 import {
   isAcceptedWebhookUrl,
   outboxEnabled,
@@ -222,16 +225,19 @@ function createTelegramProxyConnection(
   }) as RequestOptions["createConnection"];
 }
 
-function telegramRequestOptions(
+/**
+ * Request options for a JSON POST to a Telegram Bot API path: IPv4, the send timeout and the configured proxy.
+ * Used by sendTelegram and by the channel stream transport (channel-transports.ts).
+ */
+export function telegramApiRequestOptions(
+  path: string,
   bodyLength: number,
-  botToken: string,
-  timeoutMs: number = SEND_TIMEOUT_MS,
-  method: "sendMessage" | "sendDocument" = "sendMessage",
   contentType = "application/json",
+  timeoutMs: number = SEND_TIMEOUT_MS,
 ): RequestOptions {
   const options: RequestOptions = {
     hostname: TELEGRAM_API_HOST,
-    path: `/bot${botToken}/${method}`,
+    path,
     method: "POST",
     family: 4, // Force IPv4 - fetch/undici has IPv6 issues on some systems
     headers: {
@@ -247,6 +253,56 @@ function telegramRequestOptions(
   }
 
   return options;
+}
+
+function telegramRequestOptions(
+  bodyLength: number,
+  botToken: string,
+  timeoutMs: number = SEND_TIMEOUT_MS,
+  method: "sendMessage" | "sendDocument" | "sendVoice" = "sendMessage",
+  contentType = "application/json",
+): RequestOptions {
+  return telegramApiRequestOptions(`/bot${botToken}/${method}`, bodyLength, contentType, timeoutMs);
+}
+
+/** Normalized Discord tags as the legacy stop callback sends them: `role:ID` becomes `<@&ID>`, a bare numeric id `<@ID>`. */
+export function normalizeDiscordTagList(tagList?: string[]): string[] {
+  return (tagList ?? []).map((tag) => tag.trim()).filter(Boolean).map((tag) => {
+    if (tag === "@here" || tag === "@everyone") return tag;
+    const roleMatch = tag.match(/^role:(\d+)$/);
+    if (roleMatch) return `<@&${roleMatch[1]}>`;
+    return /^\d+$/.test(tag) ? `<@${tag}>` : tag;
+  });
+}
+
+/** Telegram tags as the legacy stop callback sends them: each with a leading `@`. */
+export function normalizeTelegramTagList(tagList?: string[]): string[] {
+  return (tagList ?? []).map((tag) => tag.trim()).filter(Boolean).map((tag) => (tag.startsWith("@") ? tag : `@${tag}`));
+}
+
+/** Puts the tags on their own line above the message, as the legacy stop callback does. */
+export function prefixMessageWithTags(message: string, tags: string[]): string {
+  return tags.length === 0 ? message : `${tags.join(" ")}\n${message}`;
+}
+
+/** Discord allowed_mentions extended by what the tags ping: @here and @everyone through parse, `<@ID>` users, `<@&ID>` roles. */
+function addTagMentions(
+  allowed: { parse: string[]; users?: string[]; roles?: string[] },
+  tags: string[],
+): { parse: string[]; users?: string[]; roles?: string[] } {
+  if (tags.length === 0) return allowed;
+  const ids = (pattern: RegExp): string[] =>
+    tags.flatMap((tag) => {
+      const match = tag.match(pattern);
+      return match ? [match[1]] : [];
+    });
+  const users = [...(allowed.users ?? []), ...ids(/^<@!?(\d+)>$/)];
+  const roles = [...(allowed.roles ?? []), ...ids(/^<@&(\d+)>$/)];
+  return {
+    parse: tags.some((tag) => tag === "@here" || tag === "@everyone") ? ["everyone"] : allowed.parse,
+    users: users.length > 0 ? users : undefined,
+    roles: roles.length > 0 ? roles : undefined,
+  };
 }
 
 /**
@@ -362,11 +418,13 @@ export async function sendDiscord(
   }
 
   try {
+    // Legacy tags go on the session-end message only, as the legacy stop callback sends them; other events go untagged.
+    const tags = payload.event === "session-end" ? normalizeDiscordTagList(config.tagList) : [];
     const { content, allowed_mentions } = composeDiscordContent(
-      payload.message,
+      prefixMessageWithTags(payload.message, tags),
       config.mention,
     );
-    const body: Record<string, unknown> = { content, allowed_mentions };
+    const body: Record<string, unknown> = { content, allowed_mentions: addTagMentions(allowed_mentions, tags) };
     if (config.username) {
       body.username = config.username;
     }
@@ -547,7 +605,9 @@ export async function sendTelegram(
 
   try {
     const parseMode = config.parseMode || "Markdown";
-    const message = { chat_id: config.chatId, text: payload.message };
+    // Same rule as sendDiscord: the legacy tags go on the session-end message only.
+    const tags = payload.event === "session-end" ? normalizeTelegramTagList(config.tagList) : [];
+    const message = { chat_id: config.chatId, text: prefixMessageWithTags(payload.message, tags) };
     // Both attempts share one SEND_TIMEOUT_MS budget, so a Markdown refusal followed by a plain-text retry cannot outlive
     // the overall dispatch deadline and discard deliveries that already succeeded on other platforms.
     const deadline = Date.now() + SEND_TIMEOUT_MS;
@@ -586,13 +646,37 @@ export interface TelegramDocumentInput {
 }
 
 /**
- * Send a file to a Telegram chat with sendDocument. The file is streamed from disk as multipart/form-data, so it is
- * never held in memory. Each refusal (configuration, token, not a regular file, over the Bot API limit) sends no request.
- * Error texts never contain the bot token.
+ * Send a file to a Telegram chat with sendDocument. Error texts never contain the bot token.
  */
 export async function sendTelegramDocument(
   config: TelegramNotificationConfig,
   input: TelegramDocumentInput,
+): Promise<NotificationResult> {
+  return uploadTelegramFile(config, {
+    method: "sendDocument",
+    fileField: "document",
+    filePath: input.filePath,
+    fileName: input.fileName,
+    fields: input.caption ? [["caption", input.caption]] : [],
+  });
+}
+
+/** One file of a Telegram multipart upload. `fields` are sent after chat_id, in order. */
+interface TelegramFileUpload {
+  method: "sendDocument" | "sendVoice";
+  fileField: "document" | "voice";
+  filePath: string;
+  fileName: string;
+  fields: Array<[name: string, value: string]>;
+}
+
+/**
+ * Streams a file to a Telegram method as multipart/form-data, so it is never held in memory. Each refusal
+ * (configuration, token, not a regular file, over the Bot API limit) sends no request.
+ */
+async function uploadTelegramFile(
+  config: TelegramNotificationConfig,
+  upload: TelegramFileUpload,
 ): Promise<NotificationResult> {
   const fail = (error: string): NotificationResult => ({
     platform: "telegram",
@@ -609,7 +693,7 @@ export async function sendTelegramDocument(
 
   let size: number;
   try {
-    const stats = statSync(input.filePath);
+    const stats = statSync(upload.filePath);
     if (!stats.isFile()) return fail("Not a regular file");
     if (stats.size > TELEGRAM_MAX_DOCUMENT_BYTES) return fail("File is larger than 50 MiB");
     size = stats.size;
@@ -619,13 +703,13 @@ export async function sendTelegramDocument(
   }
 
   const boundary = `omc${randomBytes(16).toString("hex")}`;
-  const safeName = input.fileName.replace(/["\r\n]/g, "_");
+  const safeName = upload.fileName.replace(/["\r\n]/g, "_");
   const fieldPart = (name: string, value: string): string =>
     `--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`;
   const head = Buffer.from(
     fieldPart("chat_id", config.chatId) +
-      (input.caption ? fieldPart("caption", input.caption) : "") +
-      `--${boundary}\r\nContent-Disposition: form-data; name="document"; filename="${safeName}"\r\n` +
+      upload.fields.map(([name, value]) => fieldPart(name, value)).join("") +
+      `--${boundary}\r\nContent-Disposition: form-data; name="${upload.fileField}"; filename="${safeName}"\r\n` +
       "Content-Type: application/octet-stream\r\n\r\n",
     "utf-8",
   );
@@ -640,7 +724,7 @@ export async function sendTelegramDocument(
         head.length + size + tail.length,
         config.botToken,
         SEND_TIMEOUT_MS,
-        "sendDocument",
+        upload.method,
         `multipart/form-data; boundary=${boundary}`,
       ),
       (res) => {
@@ -673,7 +757,7 @@ export async function sendTelegramDocument(
 
     // Every path that ends the upload stops the file read too, so a failed request does not leave the file open.
     // `end` is the last byte, inclusive. An empty file has none: end 0 reads at most one byte, and the size check catches it.
-    const fileStream = createReadStream(input.filePath, { start: 0, end: Math.max(size - 1, 0) });
+    const fileStream = createReadStream(upload.filePath, { start: 0, end: Math.max(size - 1, 0) });
     let readBytes = 0;
     fileStream.on("data", (chunk: Buffer | string) => {
       readBytes += Buffer.byteLength(chunk);
@@ -726,6 +810,27 @@ export async function sendTelegramDocument(
     });
     req.write(head);
     fileStream.pipe(req, { end: false });
+  });
+}
+
+export interface TelegramVoiceInput {
+  /** Absolute path of an OGG/Opus file. The caller removes it after the send. */
+  oggPath: string;
+  /** Message id of the text notification this voice note answers. */
+  replyTo?: string;
+}
+
+/** Send an OGG/Opus file to a Telegram chat with sendVoice (a voice note). Error texts never contain the bot token. */
+export async function sendTelegramVoice(
+  config: TelegramNotificationConfig,
+  input: TelegramVoiceInput,
+): Promise<NotificationResult> {
+  return uploadTelegramFile(config, {
+    method: "sendVoice",
+    fileField: "voice",
+    filePath: input.oggPath,
+    fileName: basename(input.oggPath),
+    fields: input.replyTo ? [["reply_to_message_id", input.replyTo]] : [],
   });
 }
 
@@ -1023,7 +1128,7 @@ function queueWebhook(
  * Get the effective platform config for an event.
  * Event-level config overrides top-level defaults.
  */
-function getEffectivePlatformConfig<T>(
+export function getEffectivePlatformConfig<T>(
   platform: NotificationPlatform,
   config: NotificationConfig,
   event: NotificationEvent,
@@ -1067,7 +1172,7 @@ export async function dispatchNotifications(
   /** When given, only these platforms are sent to; omitted means every configured platform. */
   platforms?: readonly NotificationPlatform[] | ReadonlySet<NotificationPlatform>,
 ): Promise<DispatchResult> {
-  const promises: Promise<NotificationResult>[] = [];
+  const sends = new Map<NotificationPlatform, Promise<NotificationResult>>();
   const allowed = (platform: NotificationPlatform): boolean =>
     !platforms ||
     (platforms instanceof Set ? platforms.has(platform) : (platforms as readonly NotificationPlatform[]).includes(platform));
@@ -1085,7 +1190,7 @@ export async function dispatchNotifications(
     event,
   );
   if (discordConfig?.enabled && allowed("discord")) {
-    promises.push(sendDiscord(discordConfig, payloadFor("discord")));
+    sends.set("discord", sendDiscord(discordConfig, payloadFor("discord")));
   }
 
   // Telegram
@@ -1095,7 +1200,7 @@ export async function dispatchNotifications(
     event,
   );
   if (telegramConfig?.enabled && allowed("telegram")) {
-    promises.push(sendTelegram(telegramConfig, payloadFor("telegram")));
+    sends.set("telegram", sendTelegram(telegramConfig, payloadFor("telegram")));
   }
 
   // Slack
@@ -1105,7 +1210,7 @@ export async function dispatchNotifications(
     event,
   );
   if (slackConfig?.enabled && allowed("slack")) {
-    promises.push(sendSlack(slackConfig, payloadFor("slack")));
+    sends.set("slack", sendSlack(slackConfig, payloadFor("slack")));
   }
 
   // Webhook
@@ -1115,7 +1220,7 @@ export async function dispatchNotifications(
     event,
   );
   if (webhookConfig?.enabled && allowed("webhook")) {
-    promises.push(sendWebhook(webhookConfig, payloadFor("webhook")));
+    sends.set("webhook", sendWebhook(webhookConfig, payloadFor("webhook")));
   }
 
   // Discord Bot
@@ -1126,7 +1231,7 @@ export async function dispatchNotifications(
       event,
     );
   if (discordBotConfig?.enabled && allowed("discord-bot")) {
-    promises.push(sendDiscordBot(discordBotConfig, payloadFor("discord-bot")));
+    sends.set("discord-bot", sendDiscordBot(discordBotConfig, payloadFor("discord-bot")));
   }
 
   // Slack Bot
@@ -1137,7 +1242,7 @@ export async function dispatchNotifications(
       event,
     );
   if (slackBotConfig?.enabled && allowed("slack-bot")) {
-    promises.push(sendSlackBot(slackBotConfig, payloadFor("slack-bot")));
+    sends.set("slack-bot", sendSlackBot(slackBotConfig, payloadFor("slack-bot")));
   }
 
   // Feishu / Lark
@@ -1147,61 +1252,51 @@ export async function dispatchNotifications(
     event,
   );
   if (feishuConfig?.enabled && allowed("feishu")) {
-    promises.push(sendFeishu(feishuConfig, payloadFor("feishu")));
+    sends.set("feishu", sendFeishu(feishuConfig, payloadFor("feishu")));
   }
 
-  if (promises.length === 0) {
+  // Chat adapters (platforms/): each one whose OMC_<ID>=1 switch is set and that the caller's platforms list names sends
+  // the payload, unless its handoff gate holds it (the screen is unlocked, or locked for less than the idle time).
+  for (const adapter of platformAdapters()) {
+    if (!allowed(adapter.id) || !isAdapterActivated(adapter.id) || !handoffAllows(adapter.id)) continue;
+    sends.set(adapter.id, adapter.send(payloadFor(adapter.id)));
+  }
+
+  if (sends.size === 0) {
     return { event, results: [], anySuccess: false };
   }
 
-  // Race all sends against a timeout. Timer is cleared when allSettled wins.
+  // Each send settles into the slot of its platform. At the deadline the settled results are kept, and only the
+  // platforms still pending get a "Dispatch timeout" result, so one hanging adapter cannot erase the others.
+  const settled = new Map<NotificationPlatform, NotificationResult>();
+  const tracked = [...sends].map(([platform, send]) =>
+    send.then(
+      (result) => {
+        settled.set(platform, result);
+      },
+      (error: unknown) => {
+        settled.set(platform, { platform, success: false, error: String(error) });
+      },
+    ),
+  );
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const results = await Promise.race([
-      Promise.allSettled(promises).then((settled) =>
-        settled.map((s) =>
-          s.status === "fulfilled"
-            ? s.value
-            : {
-                platform: "unknown" as NotificationPlatform,
-                success: false,
-                error: String(s.reason),
-              },
-        ),
-      ),
-      new Promise<NotificationResult[]>((resolve) => {
-        timer = setTimeout(
-          () =>
-            resolve([
-              {
-                platform: "unknown" as NotificationPlatform,
-                success: false,
-                error: "Dispatch timeout",
-              },
-            ]),
-          DISPATCH_TIMEOUT_MS,
-        );
+    await Promise.race([
+      Promise.allSettled(tracked),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(() => resolve(), DISPATCH_TIMEOUT_MS);
       }),
     ]);
-
-    return {
-      event,
-      results,
-      anySuccess: results.some((r) => r.success),
-    };
-  } catch (error) {
-    return {
-      event,
-      results: [
-        {
-          platform: "unknown" as NotificationPlatform,
-          success: false,
-          error: String(error),
-        },
-      ],
-      anySuccess: false,
-    };
   } finally {
     if (timer) clearTimeout(timer);
   }
+
+  const results = [...sends.keys()].map(
+    (platform) => settled.get(platform) ?? { platform, success: false, error: "Dispatch timeout" },
+  );
+  return {
+    event,
+    results,
+    anySuccess: results.some((r) => r.success),
+  };
 }

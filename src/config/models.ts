@@ -70,7 +70,7 @@ const TIER_ENV_KEYS: Record<ModelTier, readonly string[]> = {
  * This matches SessionStart's behavior: CLAUDE_CODE_USE_BEDROCK=true
  * or CLAUDE_CODE_USE_BEDROCK=1 both enable Bedrock.
  */
-function isTruthyProviderFlag(value: string | undefined): boolean {
+export function isTruthyProviderFlag(value: string | undefined): boolean {
   const normalized = String(value ?? '').trim().toLowerCase();
   return normalized === '1' || normalized === 'true';
 }

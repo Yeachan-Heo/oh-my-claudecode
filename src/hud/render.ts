@@ -32,12 +32,13 @@ import { renderThinking } from "./elements/thinking.js";
 import { renderSession } from "./elements/session.js";
 import { renderTokenUsage } from "./elements/token-usage.js";
 import { renderEnterpriseCost } from "./elements/enterprise-cost.js";
+import { renderCostForecast } from "./elements/cost-forecast.js";
 import { renderPromptTime } from "./elements/prompt-time.js";
 import { renderAutopilot } from "./elements/autopilot.js";
 import { renderCwd } from "./elements/cwd.js";
 import { renderHostname } from "./elements/hostname.js";
 import { renderAccount } from "./elements/account.js";
-import { renderAccountPool } from "./accounts-pool.js";
+import { noticeCommandOf, renderAccountPool } from "./accounts-pool.js";
 import { renderGitRepo, renderGitBranch, renderGitStatus } from "./elements/git.js";
 import { renderMultiRepo } from "./elements/multi-repo.js";
 import { renderModel } from "./elements/model.js";
@@ -53,6 +54,7 @@ import { renderMissionBoard } from "./mission-board.js";
 import { renderSessionSummary } from "./elements/session-summary.js";
 import { renderLastTool } from "./elements/last-tool.js";
 import { renderJev } from "./elements/jev.js";
+import { renderAttention } from "./elements/attention.js";
 
 /**
  * ANSI escape sequence regex (matches SGR and other CSI sequences).
@@ -458,6 +460,11 @@ export async function render(
     if (tokenUsage) rendered.set("tokens", tokenUsage);
   }
 
+  if (context.costForecast) {
+    const costForecast = renderCostForecast(context.costForecast);
+    if (costForecast) rendered.set("costForecast", costForecast);
+  }
+
   if (enabledElements.ralph && context.ralph) {
     const ralph = renderRalph(context.ralph, config.thresholds, hudLabels);
     if (ralph) rendered.set("ralph", ralph);
@@ -555,6 +562,11 @@ export async function render(
 
   if (enabledElements.accountPool && context.accountPool) {
     rendered.set("accountPool", renderAccountPool(context.accountPool));
+  }
+
+  if (enabledElements.attention && context.attention) {
+    const attention = renderAttention(context.attention);
+    if (attention) rendered.set("attention", attention);
   }
 
   // -- detail-group elements --
@@ -704,5 +716,17 @@ export async function render(
         )
       : limitedLines;
 
-  return finalLines.join("\n");
+  // The resume command goes out whole, on a line of its own after the other lines: the width limit above does not cut it.
+  const notice = enabledElements.accountPool && context.accountPool ? noticeCommandOf(context.accountPool) : null;
+  return [...finalLines, ...(notice ? [notice] : [])].join("\n");
+}
+
+/**
+ * Terminal output with spaces turned into non-breaking spaces (safeMode false). The resume command that render() puts last keeps
+ * its plain spaces: it is copied from the terminal, and a non-breaking space in it would not run.
+ */
+export function alignHudOutput(output: string, resumeCommand: string | null): string {
+  if (resumeCommand === null || !output.endsWith(resumeCommand)) return output.replace(/ /g, "\u00A0");
+  const body = output.slice(0, output.length - resumeCommand.length);
+  return body.replace(/ /g, "\u00A0") + resumeCommand;
 }

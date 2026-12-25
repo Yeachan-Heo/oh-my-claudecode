@@ -1,15 +1,27 @@
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { channelInboxDir } from '../features/ai-comments/channel-inbox.js';
 import { getGitTopLevel, getOmcRoot } from '../lib/worktree-paths.js';
 import { hardenWindowsExeSearch } from '../utils/windows-search.js';
-import { createChannelServer, runChannelServer } from './channel-server.js';
+import { parseAllowedSenders } from './channel-gate.js';
+import { planChannelSourcesFromEnv, registerInboxSource, runChannelSources } from './channel-runtime.js';
 
 hardenWindowsExeSearch();
+registerInboxSource();
 
 async function main(): Promise<void> {
-  const server = createChannelServer();
-  const inbox = channelInboxDir(getOmcRoot(getGitTopLevel() ?? process.cwd()));
-  await runChannelServer({ server, transport: new StdioServerTransport(), inboxDir: inbox });
+  if (process.env.OMC_CHANNEL !== '1') console.error('[omc-channel] OMC_CHANNEL is not 1: the entries stay in the inbox in this session');
+  const plan = planChannelSourcesFromEnv(
+    { OMC_CHANNEL: process.env.OMC_CHANNEL, OMC_CHANNEL_SOURCES: process.env.OMC_CHANNEL_SOURCES },
+    { omcRoot: getOmcRoot(getGitTopLevel() ?? process.cwd()) },
+  );
+  for (const name of plan.unknown) {
+    console.error(`[omc-channel] unknown channel source: ${name}`);
+  }
+
+  await runChannelSources({
+    plan,
+    transport: new StdioServerTransport(),
+    allowedSenders: parseAllowedSenders(process.env.OMC_CHANNEL_ALLOWED_SENDERS),
+  });
   process.exit(0);
 }
 

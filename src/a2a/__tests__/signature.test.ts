@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { createServer, type Server } from 'http';
-import { mkdtempSync, readFileSync, rmSync } from 'fs';
+import { generateKeyPairSync, sign as cryptoSign, type KeyObject } from 'crypto';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
@@ -23,6 +24,44 @@ function card(name: string): Record<string, unknown> {
 
 function trusted(): NodeJS.ProcessEnv {
   return { OMC_A2A_TRUSTED_SIGNERS: jwksPath };
+}
+
+/** Canonical JSON with sorted keys, as the card signature payload is built. */
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
+  if (value !== null && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${canonical(record[key])}`)
+      .join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
+/** A card whose signature is valid for its body under `key`, with the header alg and kid as given. */
+function signCard(body: Record<string, unknown>, key: KeyObject, headerAlg: string, kid: string): Record<string, unknown> {
+  const protectedHeader = Buffer.from(JSON.stringify({ alg: headerAlg, kid, typ: 'JOSE' })).toString('base64url');
+  const input = Buffer.from(`${protectedHeader}.${Buffer.from(canonical(body)).toString('base64url')}`);
+  const signature = cryptoSign('sha256', input, key.asymmetricKeyType === 'ec' ? { key, dsaEncoding: 'ieee-p1363' } : key);
+  return { ...body, signatures: [{ protected: protectedHeader, signature: signature.toString('base64url') }] };
+}
+
+/** A JWKS in the test root with one EC key (kid probe-ec) and one RSA key (kid probe-rsa); the private keys are returned. */
+function probeTrust(): { env: NodeJS.ProcessEnv; ec: KeyObject; rsa: KeyObject } {
+  const ec = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const rsa = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const file = join(root, 'probe-jwks.json');
+  writeFileSync(
+    file,
+    JSON.stringify({
+      keys: [
+        { ...ec.publicKey.export({ format: 'jwk' }), kid: 'probe-ec' },
+        { ...rsa.publicKey.export({ format: 'jwk' }), kid: 'probe-rsa' },
+      ],
+    }),
+  );
+  return { env: { OMC_A2A_TRUSTED_SIGNERS: file }, ec: ec.privateKey, rsa: rsa.privateKey };
 }
 
 beforeEach(() => {
@@ -49,21 +88,22 @@ describe('agent card signature with the official SDK output', () => {
     expect(() => verifyAgentCardSignature(tampered, trusted())).toThrow('No valid signature');
   });
 
-  it('refuses a signature whose kid is not in the trusted set', () => {
-    const signed = card('es-streaming-true');
-    const [first] = signed.signatures as Array<{ protected: string; signature: string }>;
-    const header = Buffer.from(JSON.stringify({ alg: 'ES256', kid: 'unknown', typ: 'JOSE' })).toString('base64url');
-    const relabelled = { ...signed, signatures: [{ ...first, protected: header }] };
-    expect(() => verifyAgentCardSignature(relabelled, trusted())).toThrow('No valid signature');
+  it('refuses a valid signature whose kid is not in the trusted set', () => {
+    const probe = probeTrust();
+    const body = { name: 'Probe', protocolVersion: '1.0' };
+    expect(() => verifyAgentCardSignature(signCard(body, probe.ec, 'ES256', 'probe-ec'), probe.env)).not.toThrow();
+    expect(() => verifyAgentCardSignature(signCard(body, probe.ec, 'ES256', 'unknown'), probe.env)).toThrow(
+      'No valid signature',
+    );
   });
 
-  it('refuses an algorithm that does not match the key type, so an RSA key cannot be used as an EC key', () => {
-    const signed = card('es-streaming-true');
-    const [first] = signed.signatures as Array<{ protected: string; signature: string }>;
-    const header = Buffer.from(JSON.stringify({ alg: 'RS256', kid: 'probe-es', typ: 'JOSE' })).toString('base64url');
-    expect(() =>
-      verifyAgentCardSignature({ ...signed, signatures: [{ ...first, protected: header }] }, trusted()),
-    ).toThrow('No valid signature');
+  it('refuses an algorithm that does not match the key type, so a valid RSA signature cannot pass as ES256', () => {
+    const probe = probeTrust();
+    const body = { name: 'Probe', protocolVersion: '1.0' };
+    expect(() => verifyAgentCardSignature(signCard(body, probe.rsa, 'RS256', 'probe-rsa'), probe.env)).not.toThrow();
+    expect(() => verifyAgentCardSignature(signCard(body, probe.rsa, 'ES256', 'probe-rsa'), probe.env)).toThrow(
+      'No valid signature',
+    );
   });
 
   it('does nothing while OMC_A2A_TRUSTED_SIGNERS is unset, so a tampered card still passes', () => {

@@ -18,10 +18,25 @@ export async function runSessionEndHook() {
     console.log(JSON.stringify(fallback));
     return;
   }
+  // The team hand-over marker is the first action: the SessionStart of the successor session may run while the rest of this hook is still going.
+  // One load of the foreground bootstrap serves both the marker and the publish below. A failed load leaves it undefined.
+  let foreground;
+  try {
+    foreground = await import('../dist/hooks/session-end/foreground-bootstrap.js');
+    foreground.recordTeamLeaderTransition(frame.value.cwd, frame.value.session_id, frame.value.reason);
+  } catch (error) {
+    console.error('[session-end] Team leader transition marker not recorded:', error?.message ?? error);
+  }
   // The Stream Deck entry of a session that ends is removed: no prompt of it can be answered any more.
   clearDeckEntry(frame.value.session_id);
   // The observer of the project turns the queued tool calls of this session into observations, in the background.
   startObserverInBackground({ directory: frame.value.cwd });
+  if (process.env.OMC_KEEP_AWAKE === '1') {
+    try {
+      const { releaseLease } = await import('./lib/keep-awake.mjs');
+      releaseLease(frame.value.session_id);
+    } catch { /* keep-awake never breaks the hook */ }
+  }
   // Session ownership (OMC_SESSION_OWNERSHIP): the owning host removes the owner file. No probe runs here: the SessionEnd
   // budget is short, so only the PID recorded in the file is compared.
   try {
@@ -47,11 +62,13 @@ export async function runSessionEndHook() {
     console.error('[session-end] Wiki capture intent not sealed:', error?.message ?? error);
   }
   try {
-    const { publishSessionEndBootstrap } = await import('../dist/hooks/session-end/foreground-bootstrap.js');
-    console.log(JSON.stringify(await publishSessionEndBootstrap(frame.value)));
+    // With no loaded module the property read throws, and the catch prints the fallback.
+    console.log(JSON.stringify(await foreground.publishSessionEndBootstrap(frame.value)));
   } catch {
     console.log(JSON.stringify(fallback));
   }
+  // The Herdr report comes last: it is advisory, and a slow Herdr socket or a contended seq lock must not delay the seal.
+  if (process.env.OMC_HERDR_BRIDGE === '1') await import('./lib/herdr-bridge.mjs').then((m) => m.reportHerdrHook('SessionEnd', frame.value), () => {});
 }
 
 if (!isMainThread || (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url))) void runSessionEndHook();

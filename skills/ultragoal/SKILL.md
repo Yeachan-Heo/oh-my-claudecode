@@ -9,6 +9,8 @@ level: 3
 Ultragoal breaks a brief into an ordered set of goals, records start/checkpoint/blocker/failure events in a durable append-only ledger, and tells the active Claude agent how to drive the Claude Code `/goal` slash command alongside the plan. It does not — and cannot — mutate Claude `/goal` state from the shell; it persists durable repo state and prints a model-facing handoff that the active agent must act on in-session.
 </Purpose>
 
+Before any work, read [enforcement.md](enforcement.md); it binds every step.
+
 <Use_When>
 - The user wants a durable, repo-native way to track an ultragoal across multiple Claude sessions or worktrees
 - The work is large enough to warrant multiple ordered "stories" with attempt counts and per-story evidence
@@ -17,13 +19,13 @@ Ultragoal breaks a brief into an ordered set of goals, records start/checkpoint/
 </Use_When>
 
 <Do_Not_Use_When>
-- The task is a single small change — use direct delegation or `ralph` instead
+- The task is a single small change — use direct delegation instead
 - The user wants the assistant to literally invoke `/goal` itself from the shell — that is not possible; `omc ultragoal` only writes artifacts and prints handoff text
 - The user wants a planning-only artifact with no execution loop — use `plan` instead
 </Do_Not_Use_When>
 
 <Why_This_Exists>
-Claude Code `/goal` is a session-scoped Stop hook: it blocks the session from stopping until a condition holds, and auto-clears on success. That is a great single-session execution primitive, but it loses state across sessions and does not by itself enforce a final review gate. `omc ultragoal` adds a durable plan, ledger, and gating layer so a long multi-step initiative can survive session restarts, fresh worktrees, and review iterations while still leveraging Claude `/goal` to keep the active agent focused.
+Claude Code `/goal` is a session-scoped Stop hook: it blocks the session from stopping until a condition holds, and auto-clears on success. That is a great single-session execution primitive, but it loses state across sessions and does not by itself enforce a final review gate. `omc ultragoal` adds a durable plan, ledger, and gating layer so a long multi-step initiative can survive session restarts, fresh worktrees, and review iterations while using Claude `/goal`.
 </Why_This_Exists>
 
 <How_To_Use>
@@ -55,8 +57,7 @@ the commands below and in generated handoffs with `oh-my-claudecode.js`, or use
    With no goal id, this preserves the default behavior of resuming the active story or starting the first pending story. With a goal id, OMC targets exactly that named eligible story (a pending story may be started out of order); it never falls through to another story. An active different story, unknown id, completed or review-blocked story, or failed story without `--retry-failed` is rejected without state mutation. An in-progress named story is resumed without changing its attempt. This prints a model-facing handoff. The active Claude agent must read it and:
    - Set the native Claude `/goal` for this session — in standalone Claude Code neither the
      shell nor the agent can do it, so ask the user to type `/goal <aggregate objective>` and
-     wait. `--claude-goal-json` (below) reconciles the ledger only and does not satisfy the
-     PreToolUse `/goal` guard, which blocks tool calls until it observes an active `/goal`.
+     wait.
    - Work the story.
    - When the story is complete (and for the final story, after the full quality gate), share back a snapshot of the active `/goal` state and call `checkpoint`.
 
@@ -69,9 +70,7 @@ the commands below and in generated handoffs with `oh-my-claudecode.js`, or use
    For the final story, run `ai-slop-cleaner`, rerun verification, then run
    the code-reviewer agent (`recommendation`) and the architect agent
    (`architectStatus`), and pass `--quality-gate-json` containing
-   `aiSlopCleaner`, `verification`, and `codeReview` evidence (all clean).
-
-   Optional, before the final checkpoint: `omc ultragoal validation-plan --json` adds lanes to these gates; see [references/validation-plan.md](references/validation-plan.md).
+   `aiSlopCleaner`, `verification`, and `codeReview` evidence (all clean). Optional lanes: [validation-lanes.md](validation-lanes.md).
 
 4. If the final review is not clean, do NOT mark complete. Record blockers:
    ```
@@ -94,6 +93,8 @@ the commands below and in generated handoffs with `oh-my-claudecode.js`, or use
 6. When a blocker stops the active goal, classify it with `omc ultragoal classify-blocker --classification <resolvable|human_blocked> --evidence <text>`, then steer before you stop: `omc ultragoal steer --kind add_subgoal --title <title> --objective <text> --evidence <text> --rationale <text>`. A `human_blocked` blocker does not go through `add_subgoal`. The blocked goal stays in progress until released: `omc ultragoal checkpoint --goal-id <id> --status failed --evidence <text>`, then `omc ultragoal complete-goals <new-goal-id>`; retry it later with `--retry-failed`. Other steer kinds, the ceiling: [steering.md](steering.md). Classification: [triage.md](triage.md).
 
 </How_To_Use>
+
+After `ultragoal: DONE`, invoke `verify` before reporting completion.
 
 <Important_Limitations>
 - Snapshots passed via `--claude-goal-json` are model-supplied proof of the active `/goal` state; OMC validates them for textual consistency with the plan's expected objective and ledger event, but it cannot independently observe Claude `/goal` state. They do not satisfy the PreToolUse `/goal` guard, which requires an actual active `/goal` — a host-injected snapshot or the native `/goal` the user set in-session.

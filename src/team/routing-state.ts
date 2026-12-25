@@ -1,12 +1,13 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { getOmcRoot } from '../lib/worktree-paths.js';
+import { getOmcRoot, resolveSessionStateAnchor } from '../lib/worktree-paths.js';
 import type { WorkerProfile } from './allocation-policy.js';
 import { readTrackRecord, type TrackRecord } from './track-record.js';
 
 /**
- * Routing inputs read from disk at startup. Loaded only when OMC_TEAM_TRACK_RECORD=1;
- * `undefined` means the switch is off and routing uses the built-in rules alone.
+ * Routing inputs read from disk when a team starts. Loaded only when the leader has OMC_TEAM_TRACK_RECORD=1;
+ * `undefined` means the switch is off and routing uses the built-in rules alone. Outcome writes do not read
+ * this switch: the team config stores the decision (`track_record_enabled`), since worker processes never get it.
  */
 export interface TeamRoutingState {
   /** Profiles keyed by worker role or agent type. */
@@ -19,7 +20,7 @@ export function isTeamRoutingEnabled(env: NodeJS.ProcessEnv = process.env): bool
 }
 
 export function teamProfilesPath(cwd: string): string {
-  return join(getOmcRoot(cwd), 'team', 'profiles.json');
+  return join(getOmcRoot(resolveSessionStateAnchor(cwd)), 'team', 'profiles.json');
 }
 
 export async function loadTeamRoutingState(
