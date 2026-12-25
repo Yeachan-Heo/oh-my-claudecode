@@ -1793,7 +1793,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `council`                 | Manual multi-model council: several provider CLIs answer one task, check each other's quotes against the evidence, and a chair synthesises; needs `OMC_COUNCIL=1`; manual only | `/oh-my-claudecode:council` |
 | `create-formal-verification-skill` | Generate a project-local skill that formally verifies one high-risk property (TLA+/Lean/Kani) | `/oh-my-claudecode:create-formal-verification-skill` |
 | `create-verification-skill` | Generate the project's own verify skill: commands discovered by execution, with a feature map | `/oh-my-claudecode:create-verification-skill` |
-| `graph`                   | Deterministic orchestration graph runtime - declarative DAG pipelines with journal-based crash recovery| `/oh-my-claudecode:graph`                   |
+| `graph`                   | Deterministic DAG pipeline runtime with journal-based crash recovery.| `/oh-my-claudecode:graph`                   |
 | `maintain-formal-verification-skill` | Re-sync an existing formal verification skill after the covered code changed | `/oh-my-claudecode:maintain-formal-verification-skill` |
 | `maintain-verification-skill` | Re-sync the project verify skill when its commands drift | `/oh-my-claudecode:maintain-verification-skill` |
 | `curate-skills`           | Manual-only review of learned skills: proposes merges and patches, applies only after the user agrees, backs up and archives instead of deleting | `/oh-my-claudecode:curate-skills`           |
@@ -1904,7 +1904,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `research`                | Investigate an open question and return grounded findings                       | `/oh-my-claudecode:research`               |
 | `screenpipe`              | Search screen (OCR) and audio history recorded by a local Screenpipe service    | `/oh-my-claudecode:screenpipe`              |
 | `sciomc`                  | Retired in 5.0.0; stub points to `research`                                    | `/oh-my-claudecode:sciomc`                  |
-| `sdd`                     | Spec-Driven Development. Interview → spec with acceptance criteria → plan → test-first execution. `/sdd full` runs the 6-phase pipeline instead.| `/oh-my-claudecode:sdd`                     |
+| `sdd`                     | Spec-Driven Development: interview, spec, plan, test-first. `/sdd full` runs 6 phases.| `/oh-my-claudecode:sdd`                     |
 | `self-improve`            | Autonomous evolutionary code improvement engine                                | `/oh-my-claudecode:self-improve`           |
 | `semantic-grep-install`   | Install zvec-grep (zg) semantic code search after explicit consent              | `/oh-my-claudecode:semantic-grep-install`   |
 | `session-audit`           | Audit the session premises in a fresh context (critic verdict)                 | `/oh-my-claudecode:session-audit`          |

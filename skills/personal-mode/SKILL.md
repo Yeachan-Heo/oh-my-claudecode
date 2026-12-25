@@ -1,6 +1,6 @@
 ---
 name: personal-mode
-description: "Draft or update an opt-in working-style profile from corroborated transcripts in the active workspace. Cross-project evidence requires an explicit grant naming the projects and span."
+description: "Draft or update an opt-in working-style profile from transcripts; cross-project needs a grant."
 aliases: []
 metadata:
   credits:

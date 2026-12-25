@@ -1,6 +1,6 @@
 ---
 name: minimal-code-discipline
-description: YAGNI-ladder coding discipline for writing changes — existence-first, reuse before writing, dependency ladder, shortest correct diff, with non-negotiables that must never be minimized away
+description: "YAGNI discipline: existence, reuse before writing, dependency ladder, shortest correct diff."
 level: 3
 ---
 

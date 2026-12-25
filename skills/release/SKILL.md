@@ -1,6 +1,6 @@
 ---
 name: release
-description: Generic release assistant — analyzes repo release rules, caches them in .omc/RELEASE_RULE.md, then guides the release
+description: "Release assistant: caches repo release rules in .omc/RELEASE_RULE.md, then guides release."
 level: 3
 ---
 

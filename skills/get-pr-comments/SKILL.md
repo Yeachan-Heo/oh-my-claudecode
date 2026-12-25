@@ -1,6 +1,6 @@
 ---
 name: get-pr-comments
-description: "Fetch and triage review threads on a PR: threads deduped with resolution state, each with a fix/dismiss/ask recommendation, bot findings read skeptically. Before addressing review feedback."
+description: "Fetch and triage PR review threads: dedupe, resolution state, fix/dismiss/ask per thread."
 aliases: []
 metadata:
   credits:

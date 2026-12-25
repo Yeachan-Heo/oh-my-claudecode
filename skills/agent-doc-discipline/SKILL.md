@@ -1,6 +1,6 @@
 ---
 name: agent-doc-discipline
-description: "Writing-time discipline for documents agents consume (specs, tickets, the five surfaces) — every rule checkable with a why, steps before reference. Mandatory at drydock seed and launch C5; opt-in for other agent-facing edits."
+description: "Writing rules for documents agents consume: specs, tickets, agent-facing edits."
 level: 3
 ---
 

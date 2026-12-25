@@ -1,6 +1,6 @@
 ---
 name: loft
-description: 'Loft the shape before cutting steel — answer a design question prose cannot settle with a throwaway artifact. Use when a design question stalls in words, a navigator map carries a loft ticket, or a spec reaches "we would have to see it".'
+description: "Answer a design question prose cannot settle, with a throwaway artifact. Use when it stalls."
 level: 3
 ---
 

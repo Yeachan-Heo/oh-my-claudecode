@@ -1,6 +1,6 @@
 ---
 name: recall
-description: "Reconstruct working context from artifacts in trust order — state files, notepad, verification ledger, decision trail, transcript tail — then report where work stands and the next action. After a break or crash."
+description: "Reconstruct working context from artifacts after a break or crash, then name the next action."
 aliases: []
 metadata:
   credits:

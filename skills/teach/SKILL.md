@@ -1,6 +1,6 @@
 ---
 name: teach
-description: "Explain what something is, how it works, and why it has that shape. Use how and why investigations, infer the learner's baseline, and give the smallest complete explanation first. For onboarding and knowledge transfer."
+description: "Explain what something is, how it works, and why it has that shape. For onboarding."
 aliases: []
 metadata:
   credits:

@@ -1,6 +1,6 @@
 ---
 name: maintain-verification-skill
-description: "Keep a project's verification skill and feature map current. Run old instructions first, compare changed source, drive every feature live, and separate doc drift, driver gaps, product regressions, and blocked prerequisites."
+description: "Keep the project's verify skill and feature map current; split drift from regressions."
 aliases: []
 metadata:
   credits:

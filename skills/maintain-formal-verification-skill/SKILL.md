@@ -1,6 +1,6 @@
 ---
 name: maintain-formal-verification-skill
-description: "Re-sync formal checks after code changes. Run the old check first, inspect changes since the synchronization commit, update bindings and justified promise changes, replay failures, and report bugs or blocked checks."
+description: "Re-sync formal checks after code changes: replay, update bindings, report bugs, blocked checks."
 aliases: []
 metadata:
   credits:

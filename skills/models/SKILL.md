@@ -1,6 +1,6 @@
 ---
 name: models
-description: "Interactive setup for role-based model routing: edit team.roleRouting (provider, tier, per-provider reasoning effort; orchestrator model-only), check panel diversity, warn on missing provider CLIs."
+description: "Set model routing per role (team.roleRouting): provider, tier, effort; check panel diversity."
 aliases: []
 metadata:
   credits:

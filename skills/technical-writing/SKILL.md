@@ -1,6 +1,6 @@
 ---
 name: technical-writing
-description: "Write docs, RFCs, readmes, PR descriptions, and commit messages with one layered standard. Outcome first, one meaning one home, checkable statements, no filler. Use --unslop for AI writing patterns. Composes with minimal-prose-discipline."
+description: "Write docs, RFCs, readmes, PR text, commit messages: outcome first. --unslop for AI prose."
 aliases: []
 metadata:
   credits:
