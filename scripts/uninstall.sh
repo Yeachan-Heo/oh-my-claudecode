@@ -212,7 +212,8 @@ const strings = (value) => {
   if (Array.isArray(value)) return value.flatMap(strings);
   return value && typeof value === 'object' ? Object.values(value).flatMap(strings) : [];
 };
-const readSettings = () => JSON.parse(fs.readFileSync(file, 'utf8'));
+// A byte order mark is not JSON; Claude Code writes settings.json with one on some systems.
+const readSettings = () => JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
 // Copies the file to a backup name that no file has yet: <file>.bak, then <file>.bak-<date>, then <file>.bak-<date>-<n>.
 const backupOf = (target) => {
   const stamp = new Date().toISOString().replace(/\.\d+Z$/, '').replace(/[-:]/g, '');
@@ -277,7 +278,9 @@ if (mode === 'filter') {
 } else if (mode === 'claude-md') {
   const START = '<!-- OMC:START -->';
   const END = '<!-- OMC:END -->';
-  const lines = fs.readFileSync(file, 'utf8').split('\n');
+  const text = fs.readFileSync(file, 'utf8');
+  const bom = text.startsWith('\uFEFF') ? '\uFEFF' : '';
+  const lines = text.slice(bom.length).split('\n');
   const bare = lines.map((line) => line.replace(/\r$/, ''));
   const starts = bare.flatMap((line, index) => (line === START ? [index] : []));
   const ends = bare.flatMap((line, index) => (line === END ? [index] : []));
@@ -288,7 +291,7 @@ if (mode === 'filter') {
     process.exitCode = 3;
   } else {
     const backup = backupOf(file);
-    fs.writeFileSync(file, lines.filter((_, index) => index < starts[0] || index > ends[0]).join('\n'));
+    fs.writeFileSync(file, bom + lines.filter((_, index) => index < starts[0] || index > ends[0]).join('\n'));
     process.stdout.write(`CLAUDE.md: removed the OMC block; backup: ${backup}\n`);
   }
 } else if (mode === 'backup') {

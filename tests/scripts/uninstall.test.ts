@@ -284,6 +284,27 @@ describe.skipIf(process.platform !== 'linux')('scripts/uninstall.sh', () => {
   });
 
   describe('settings cleanup', () => {
+    it('removes OMC hooks from a settings.json that starts with a byte order mark', () => {
+      const file = join(config, 'settings.json');
+      writeFileSync(file, `\uFEFF${JSON.stringify({
+        model: 'kept',
+        hooks: { SessionEnd: [{ hooks: [{ type: 'command', command: `node "${config}/hooks/session-end.mjs"` }] }] },
+      })}`);
+
+      uninstall();
+
+      expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ model: 'kept' });
+    });
+
+    it('removes the OMC block from a CLAUDE.md with a byte order mark and keeps the mark', () => {
+      const file = join(config, 'CLAUDE.md');
+      writeFileSync(file, '\uFEFF<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\nmy notes\n');
+
+      uninstall();
+
+      expect(readFileSync(file, 'utf8')).toBe('\uFEFFmy notes\n');
+    });
+
     it('never overwrites an existing CLAUDE.md.bak and names the new backup by date', () => {
       const file = join(config, 'CLAUDE.md');
       writeFileSync(file, '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\nmy notes\n');
