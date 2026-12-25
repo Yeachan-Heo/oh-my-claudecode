@@ -1658,10 +1658,19 @@ async function acknowledgeTelegramInjection(
   messageId: number,
   text: string,
 ): Promise<void> {
+  await sendTelegramReply(config, messageId, replyConfirmationText(text));
+}
+
+/** Posts `body` as a reply to a Telegram message. Non-critical: a failure is logged and the caller's result stands. */
+async function sendTelegramReply(
+  config: ReplyListenerDaemonConfig,
+  messageId: number,
+  body: string,
+): Promise<void> {
   try {
     const replyBody = JSON.stringify({
       chat_id: config.telegramChatId,
-      text: replyConfirmationText(text),
+      text: body,
       reply_to_message_id: messageId,
     });
 
@@ -1694,7 +1703,7 @@ async function acknowledgeTelegramInjection(
       replyReq.end();
     });
   } catch (e) {
-    log(`WARN: Failed to send confirmation reply: ${e}`);
+    log(`WARN: Failed to send Telegram reply: ${e}`);
   }
 }
 
@@ -2308,6 +2317,12 @@ export async function pollTelegram(
 
         await acknowledgeTelegramInjection(config, msg.message_id, text);
       } else {
+        // The sender learns that the reply did not reach the agent, through the same chat path as the confirmation.
+        await sendTelegramReply(
+          config,
+          msg.message_id,
+          "Your reply was not delivered to the agent. Send it again when the agent is idle.",
+        );
         state.errors++;
       }
     }
