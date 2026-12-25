@@ -1838,7 +1838,12 @@ Reads GitLab. `op` selects the operation:
 
 `project` is `group/project` (nested groups allowed); without it, the origin remote of the working directory is used. `host` names another GitLab host. The host is fixed once per call, in this order: `host`; the host of the origin remote, when the project is taken from it (no `project` given, and not a search over all projects, which takes no project); the environment (`GITLAB_HOST` and its siblings); the origin remote of the working directory, when its host says GitLab (its user, port and path do not count) or is one under `hosts:` in glab's `config.yml`; the top-level `host:` of glab's `config.yml`. When none of these gives a host and the environment, the config, or an origin on a host that no forge claims names a host other than gitlab.com, the call is refused and asks for `host` or `GITLAB_HOST`. gitlab.com is used only when nothing names another server; an origin on github.com, bitbucket.org or another known forge names no GitLab host. Every request is sent to that host.
 
-`mr`, `mr_diff` and `issue` are kept in the view memory, with the same `OMC_GITHUB_CACHE_*` variables; `refresh: true` skips the stored view. The first line of a stored view says how fresh it is. The rest is GitLab text, framed as untrusted data and cut to 40 KB.
+`mr`, `mr_diff` and `issue` are kept in the view memory; `refresh: true` skips the stored view. The first line of a stored view says how fresh it is. The rest is GitLab text, framed as untrusted data and cut to 40 KB.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_GITHUB_CACHE_SOFT_TTL_SEC` | `300` | Seconds a stored view is returned without a refresh. An older view is returned and refreshed in the background. |
+| `OMC_GITHUB_CACHE_HARD_TTL_SEC` | `604800` | Seconds after which a stored view is not used any more; the next read fetches it again, and the sweep removes it (at most once an hour in each process). |
 
 Lists are read page by page, up to 2000 entries; a list cut at that limit says so in its answer. `mr_diff` names the files GitLab leaves out (too large or collapsed) and says when GitLab's diff limits were reached.
 
