@@ -703,9 +703,10 @@ def execute_code(
     elif timeout:
         timer = _ThreadTimeout(timeout)
         old_sigint_handler = signal.signal(signal.SIGINT, timer.on_sigint)
-        timer.start()
 
     try:
+        if timer is not None:
+            timer.start()
         # Redirect stdout/stderr for user code
         with contextlib.redirect_stdout(stdout_capture), contextlib.redirect_stderr(
             stderr_capture
