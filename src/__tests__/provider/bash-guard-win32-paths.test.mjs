@@ -22,4 +22,19 @@ describe.runIf(process.platform === 'win32')('provider file guard on Windows pat
     expect(reasonOf(gitWrite), 'the denial comes from the .git rule').toMatch(/\.git/);
     expect(denied(answer(`${TASK}\\src\\a.txt`)), 'write inside the task directory is allowed').toBe(false);
   });
+
+  it('a user pattern written in the native spelling denies a Read of the file it names', () => {
+    const guarded = { OMC_PROVIDER_FILE_ROOT: TASK, OMC_PROVIDER_GUARD: JSON.stringify({ extraProtectedPatterns: ['win32-task\\\\secret'] }) };
+    const r = guard.guardResponse({ tool_name: 'Read', tool_input: { file_path: `${TASK}\\secret.txt` } }, guarded);
+    expect(denied(r), 'the native spelling of the file matches the pattern').toBe(true);
+  });
+});
+
+// The POSIX side of the same change: a pattern written for the Windows spelling is matched on the command text, not on its backslashes kept.
+describe.runIf(process.platform !== 'win32')('provider Bash guard on POSIX commands', () => {
+  it('a pattern in the Windows spelling does not deny a command that matches it only with backslashes kept', () => {
+    const guarded = { OMC_PROVIDER_GUARD: JSON.stringify({ extraProtectedPatterns: ['win32-task\\\\secret'] }) };
+    const r = guard.guardResponse({ tool_name: 'Bash', tool_input: { command: 'cat /tmp/win32-task\\secret.txt' } }, guarded);
+    expect(denied(r), 'the command is not denied on POSIX').toBe(false);
+  });
 });

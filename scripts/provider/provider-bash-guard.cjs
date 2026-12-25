@@ -1128,7 +1128,7 @@ function reason(command, config = guardConfig(), depth = 0) {
   const plainWin = decodeAnsiC(joined).replace(/["']/g, ''); // the same words with the backslashes kept: in a Windows path (C:\Windows\System32\taskkill.exe) the program name stays whole
   // User patterns (and the derived ones) are matched in the native spelling and in the slash spelling of the command text.
   const slashWin = posix(plainWin);
-  if (config.credentials.some((re) => re.test(plain)) || config.extra.some((re) => re.test(plainWin) || re.test(slashWin))) return 'reading credential files and the environment of a process (the login of the host, copies of the session settings, provider key and profile files, /proc/*/environ); instead ask the lead for the value you need';
+  if (config.credentials.some((re) => re.test(plain)) || (process.platform === 'win32' && config.extra.some((re) => re.test(plainWin) || re.test(slashWin)))) return 'reading credential files and the environment of a process (the login of the host, copies of the session settings, provider key and profile files, /proc/*/environ); instead ask the lead for the value you need';
   // Globs (* ? [) in a word with .cred: `cat /home/u/.claude/.cred*` reads credentials although the patterns above need the full name; denial fail-closed.
   if (/[*?[]/.test(plain) && /(^|[^A-Za-z0-9_])\.cred/.test(plain)) return 'glob on credential files (the patterns * ? [ cover key and login files)';
   if (credentialGlobDenial(plain)) return CREDENTIAL_GLOB_MESSAGE; // a glob whose member can spell a credential file name (.cr*.json spells .credentials.json)
@@ -2311,7 +2311,9 @@ function fileReason(input, config = guardConfig(), env = process.env) {
   const lexical = posix(resolve(absolute));
   const path = posix(canonicalPath(absolute));
   // both forms: a credential file that is itself a link is matched by its own name (lexical) and by its target (real)
-  if (config.fileCredentials.some((re) => re.test(lexical) || re.test(path))) return 'reading credential files (the login of the host, copies of the session settings, provider key and profile files, process environments)';
+  // the user patterns also see the native spelling of the path (backslashes on Windows), the one a pattern written for Windows names
+  const native = [resolve(absolute), canonicalPath(absolute)];
+  if (config.fileCredentials.some((re) => [lexical, path, ...native].some((form) => re.test(form)))) return 'reading credential files (the login of the host, copies of the session settings, provider key and profile files, process environments)';
   if (config.scope === 'credentials') { // an account session: the path rules are the executor's, but a parent of a credential file is refused
     if (config.protectedPaths.some((entry) => reaches(path, entry))) return 'a directory that holds credential files (the login of the host, the provider key and profile files, the gateway token, the accounts directory); read the file by its own name';
     return null;
