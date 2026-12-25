@@ -11,6 +11,7 @@
  */
 
 import { createRequire } from 'module';
+import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import { readStdin } from './lib/stdin.mjs';
 import { isOffRecordEgress } from './lib/off-record-gate.mjs';
@@ -35,7 +36,7 @@ const WORKER_SCRIPT = fileURLToPath(new URL('./lib/memory-recall-worker.mjs', im
 function loadUtilityBridge() {
   try {
     const require = createRequire(import.meta.url);
-    return require('../dist/hooks/memory-utility-bridge.cjs');
+    return require(join(dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'hooks', 'memory-utility-bridge.cjs'));
   } catch {
     return null;
   }

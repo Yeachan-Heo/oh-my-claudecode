@@ -5,11 +5,13 @@
  */
 
 import { createRequire } from 'module';
+import { dirname, join } from 'path';
+import { fileURLToPath } from 'url';
 
 export function loadRecallBridge() {
   try {
     const require = createRequire(import.meta.url);
-    return require('../../dist/hooks/memory-recall-bridge.cjs');
+    return require(join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'dist', 'hooks', 'memory-recall-bridge.cjs'));
   } catch (error) {
     const code = error && typeof error === 'object' && 'code' in error ? `${error.code}: ` : '';
     console.error(`[omc memory-recall] dist/ unavailable: ${code}${error instanceof Error ? error.message : String(error)}`);

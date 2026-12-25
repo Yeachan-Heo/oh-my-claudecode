@@ -6,6 +6,8 @@
  * inbox as candidates. Candidates wait there for `omc memory inbox`; nothing reaches a trusted store from this hook.
  */
 
+import { dirname, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { readStdin } from './lib/stdin.mjs';
 
 // Debug logging helper - gated behind OMC_DEBUG env var
@@ -28,7 +30,7 @@ async function main() {
     const input = await readStdin();
     if (process.env.OMC_MEMORY_CAPTURE === '1') {
       const data = JSON.parse(input);
-      const { captureMemoryCandidates } = await import('../dist/hooks/memory-capture/capture.js');
+      const { captureMemoryCandidates } = await import(pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'hooks', 'memory-capture', 'capture.js')).href);
       await captureMemoryCandidates({
         cwd: data.cwd || data.directory || process.cwd(),
         sessionId: data.session_id || data.sessionId || '',
