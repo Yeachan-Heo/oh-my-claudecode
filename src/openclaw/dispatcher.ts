@@ -166,10 +166,11 @@ function cleanValue(value: string): string {
  * - In a template with no `$`, backtick, backslash, `<<`, `#`, parentheses or braces outside placeholders, a
  *   placeholder that is a whole word outside quotes, or the whole content of "..." or '...', gets the exact value as
  *   one shell word (shellEscapeArg). The enclosing quotes are replaced by that word.
- * - Every other placeholder gets the cleaned value (see `cleanValue`), written in place of the placeholder with its
- *   quotes kept. In a template with other shell syntax the cleaned value is also wrapped in apostrophes, unless the
- *   placeholder already has them on both sides, so it is one word outside quotes; inside "..." the apostrophes stay
- *   visible. A cleaned value cannot start a command, expansion, comment or quote.
+ * - Every other placeholder gets the cleaned value (see `cleanValue`) wrapped in apostrophes, unless the placeholder
+ *   already has them on both sides, so it is one word outside quotes; inside "..." the apostrophes stay visible.
+ *   A cleaned value cannot start a command, expansion, comment or quote.
+ * - A placeholder right after a backslash refuses the template before the command runs; the error names
+ *   "$OPENCLAW_VAR_<name>" as the way to pass the exact value.
  *   Use "$OPENCLAW_VAR_<name>" where the exact value is needed in another position.
  *
  * The raw value, without NUL bytes, is set in OPENCLAW_VAR_<name> for every placeholder. A command that reads its
@@ -189,6 +190,15 @@ export async function wakeCommandGateway(
     const execFileAsync = promisify(execFile);
 
     const template = gatewayConfig.command;
+    for (const [, key] of template.matchAll(/\\\{\{(\w+)\}\}/g)) {
+      if (variables[key] !== undefined) {
+        return {
+          gateway: gatewayName,
+          success: false,
+          error: `Placeholder {{${key}}} follows a backslash; use "$OPENCLAW_VAR_${key}" instead`,
+        };
+      }
+    }
     const simple = isSimpleTemplate(template);
     const command = template.replace(
       /(["']?)\{\{(\w+)\}\}(["']?)/g,
@@ -202,9 +212,9 @@ export async function wakeCommandGateway(
           return shellEscapeArg(value);
         }
         const cleaned = cleanValue(value);
-        // A template with other shell syntax always gets the cleaned value in apostrophes, so it is one word outside
-        // quotes. Apostrophes already on both sides of the placeholder are not doubled.
-        if (simple || (open === "'" && close === "'")) return open + cleaned + close;
+        // Every other placeholder gets the cleaned value in apostrophes, so it is one word outside quotes. Apostrophes
+        // already on both sides of the placeholder are not doubled.
+        if (open === "'" && close === "'") return open + cleaned + close;
         return `${open}'${cleaned}'${close}`;
       },
     );
