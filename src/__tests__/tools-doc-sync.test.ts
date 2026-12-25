@@ -60,8 +60,10 @@ afterEach(() => {
 describe('docs/TOOLS.md', () => {
   it('has a tool heading for every registered tool and no other, with OMC_TASK_LIST=1, OMC_OUTPUT_INDEX=1, OMC_RECALL_SEARCH=1, OMC_SEMANTIC_INDEX=1, OMC_WISHLIST=1, every opt-in group and graph mode enabled', async () => {
     // The recall and semantic tools are registered only with their switches; the other switch-gated tools take their switches as arguments.
+    // OMC_VOICE_CALL=1 is the switch of the voice group, like OMC_MEETINGS=1 for meetings.
     process.env.OMC_RECALL_SEARCH = '1';
     process.env.OMC_SEMANTIC_INDEX = '1';
+    process.env.OMC_VOICE_CALL = '1';
     try {
       const registry = await loadRegistry('1', OPT_IN_GROUPS.join(','), '1', '1', '1', '1');
       const documented = [...doc.matchAll(/^#### `([a-z_0-9]+)`$/gm)].map((m) => m[1]).sort();
@@ -69,6 +71,8 @@ describe('docs/TOOLS.md', () => {
       expect(documented).toEqual(registered);
     } finally {
       delete process.env.OMC_RECALL_SEARCH;
+      delete process.env.OMC_SEMANTIC_INDEX;
+      delete process.env.OMC_VOICE_CALL;
     }
   });
 
@@ -77,6 +81,18 @@ describe('docs/TOOLS.md', () => {
     const withTaskList = (await loadRegistry('1')).allTools.map((t) => t.name);
     expect(doc).toContain('exposes its tools by default, with one more when `OMC_TASK_LIST=1` is set');
     expect(withTaskList.filter((name) => !byDefault.includes(name))).toEqual(['task_list']);
+  });
+
+  it('lists every opt-in group in the enabling table', () => {
+    const start = doc.indexOf('## Enabling Tool Groups');
+    const end = doc.indexOf('\n## ', start + 1);
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const rows = doc.slice(start, end).split('\n').filter((line) => /^\| `[a-z-]+` \|/.test(line));
+    for (const group of OPT_IN_GROUPS) {
+      const listed = rows.some((row) => row.split('|')[1].trim() === `\`${group}\``);
+      expect(listed, `group ${group}`).toBe(true);
+    }
   });
 
   it('gives every row of the memory index table the same cells as its header', () => {

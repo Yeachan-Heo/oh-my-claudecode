@@ -4,8 +4,16 @@ import { hardenWindowsExeSearch } from '../utils/windows-search.js';
 import { registerMessageChannelTool } from './channel-message-tool.js';
 import { parseAllowedSenders } from './channel-gate.js';
 import { planChannelSourcesFromEnv, registerInboxSource, runChannelSources } from './channel-runtime.js';
+import './sources/homeassistant.js';
+// Registers the msgraph source; it starts only when OMC_CHANNEL_SOURCES names it.
+import './sources/msgraph.js';
+import { emailSourceEnabled, registerEmailSource } from './sources/email.js';
 
 hardenWindowsExeSearch();
+
+// The mailbox source is registered only with OMC_EMAIL=1; without the switch, `email` in OMC_CHANNEL_SOURCES is unknown.
+if (emailSourceEnabled(process.env)) registerEmailSource();
+
 registerInboxSource();
 
 async function main(): Promise<void> {

@@ -58,9 +58,8 @@ vi.mock("https", async () => {
           answer(callback, 200, json({ ok: true, result: telegram.batches.shift() ?? [] }));
         } else if (path.includes("/getFile?file_id=")) {
           if (telegram.offsetSeenAtFirstDownload === undefined) {
-            telegram.offsetSeenAtFirstDownload = existsSync(telegram.stateFile)
-              ? JSON.parse(readFileSync(telegram.stateFile, "utf-8")).telegramLastUpdateId
-              : null;
+            telegram.offsetSeenAtFirstDownload = JSON.parse(readFileSync(telegram.stateFile, "utf-8"))
+              .telegramLastUpdateId;
           }
           const fileId = decodeURIComponent(path.split("file_id=")[1]);
           const file = telegram.files[fileId];
@@ -85,7 +84,8 @@ vi.mock("https", async () => {
 const mockSendToPane = vi.fn((_paneId: string, _text: string, _enter: boolean) => true);
 vi.mock("../../features/rate-limit-wait/tmux-detector.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../features/rate-limit-wait/tmux-detector.js")>()),
-  capturePaneContent: () => "$ ready",
+  providerRunningInPane: vi.fn(() => true),
+  capturePaneContent: () => "Claude Code session output\n" + "─".repeat(40) + "\n❯ \n" + "─".repeat(40) + "\n",
   sendToPane: (paneId: string, text: string, enter: boolean) => mockSendToPane(paneId, text, enter),
   sendToPaneOutcome: (paneId: string, text: string, enter: boolean) =>
     mockSendToPane(paneId, text, enter) ? "delivered" : "not_attempted",
@@ -431,7 +431,7 @@ describe("Telegram voice messages with OMC_CHANNELS_OPS=1", () => {
     expect(mockSendToPane).not.toHaveBeenCalled();
     expect(state.telegramLastUpdateId).toBe(10);
 
-    await reply.drainIngressQueue(daemonConfig(), state);
+    await reply.drainIngressQueue(daemonConfig(), state, new reply.RateLimiter(60));
 
     expect(mockSendToPane).toHaveBeenCalledTimes(1);
     expect(mockSendToPane.mock.calls[0][1]).toContain("[voice] list the files");

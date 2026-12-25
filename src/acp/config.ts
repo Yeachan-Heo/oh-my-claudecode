@@ -15,6 +15,11 @@ export interface AcpAgentSpec {
   args: string[];
   /** Extra environment variable names passed to the adapter on top of the base allowlist. */
   envAllow: string[];
+  /**
+   * Where the spec came from. Only a built-in adapter ('default') may receive a provider key from the secrets store; a spec read from
+   * the project's config ('project') never does.
+   */
+  origin: 'default' | 'project';
 }
 
 export type PermissionPolicyName = 'approve-reads' | 'deny' | 'approve-all' | 'ask';
@@ -27,10 +32,10 @@ export interface AcpConfig {
 }
 
 const DEFAULT_AGENTS: Record<string, AcpAgentSpec> = {
-  claude: { command: 'npx', args: ['-y', '@agentclientprotocol/claude-agent-acp'], envAllow: [] },
-  codex: { command: 'npx', args: ['-y', '@agentclientprotocol/codex-acp'], envAllow: [] },
-  gemini: { command: 'npx', args: ['-y', '@google/gemini-cli', '--acp'], envAllow: [] },
-  opencode: { command: 'npx', args: ['-y', 'opencode-ai', 'acp'], envAllow: [] },
+  claude: { command: 'npx', args: ['-y', '@agentclientprotocol/claude-agent-acp'], envAllow: [], origin: 'default' },
+  codex: { command: 'npx', args: ['-y', '@agentclientprotocol/codex-acp'], envAllow: [], origin: 'default' },
+  gemini: { command: 'npx', args: ['-y', '@google/gemini-cli', '--acp'], envAllow: [], origin: 'default' },
+  opencode: { command: 'npx', args: ['-y', 'opencode-ai', 'acp'], envAllow: [], origin: 'default' },
 };
 
 const POLICIES: readonly PermissionPolicyName[] = ['approve-reads', 'deny', 'approve-all', 'ask'];
@@ -58,7 +63,7 @@ export function loadAcpConfig(cwd: string): AcpConfig {
     if (typeof entry?.command !== 'string' || entry.command === '') {
       throw new AcpError('ACP_CONFIG_INVALID', `acp.agents.${alias}.command must be a non-empty string`);
     }
-    userAgents[alias] = { command: entry.command, args: entry.args ?? [], envAllow: entry.envAllow ?? [] };
+    userAgents[alias] = { command: entry.command, args: entry.args ?? [], envAllow: entry.envAllow ?? [], origin: 'project' };
   }
   const permissions = (acp.permissions ?? 'approve-reads') as PermissionPolicyName;
   if (!POLICIES.includes(permissions)) {

@@ -29,6 +29,17 @@ describe('adapterEnv', () => {
     expect(adapterEnv(['api_key'], { API_KEY: 'k' }, 'win32')).toEqual({ API_KEY: 'k' });
   });
 
+  it.each(['CLAUDE_CODE_OAUTH_TOKEN', 'MY_OAUTH_TOKEN', 'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN', 'AWS_BEARER_TOKEN_BEDROCK'])(
+    'does not pass the credential %s from envAllow',
+    (name) => {
+      expect(adapterEnv([name], { [name]: 'secret-value' }, 'linux')).toEqual({});
+    },
+  );
+
+  it('still passes an ordinary name from envAllow', () => {
+    expect(adapterEnv(['AWS_REGION'], { AWS_REGION: 'eu-central-1' }, 'linux')).toEqual({ AWS_REGION: 'eu-central-1' });
+  });
+
   it('keeps POSIX names case-sensitive', () => {
     expect(adapterEnv([], { Path: 'x', PATH: '/bin' }, 'linux')).toEqual({ PATH: '/bin' });
   });
