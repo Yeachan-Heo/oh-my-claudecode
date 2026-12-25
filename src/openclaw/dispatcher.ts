@@ -145,9 +145,20 @@ function isSimpleTemplate(template: string): boolean {
   return !/[$`\\#(){}]|<</.test(template.replace(/\{\{\w+\}\}/g, ""));
 }
 
-/** Whether the text after `prefix` is outside quotes: `prefix` has an even number of `'` and of `"`. */
-function isOutsideQuotes(prefix: string): boolean {
-  return (prefix.split("'").length - 1) % 2 === 0 && (prefix.split('"').length - 1) % 2 === 0;
+/**
+ * Quote state after `prefix`: "" outside quotes, "'" inside '...', '"' inside "...". Only used for a simple template,
+ * which has no backslash, so no quote is escaped.
+ */
+function quoteStateAfter(prefix: string): string {
+  let q = "";
+  for (const c of prefix) {
+    if (q) {
+      if (c === q) q = "";
+    } else if (c === "'" || c === '"') {
+      q = c;
+    }
+  }
+  return q;
 }
 
 /**
@@ -162,16 +173,17 @@ function cleanValue(value: string): string {
 /**
  * Wake a command-type OpenClaw gateway by executing a shell command.
  *
- * The command template supports {{variable}} placeholders:
- * - In a template with no `$`, backtick, backslash, `<<`, `#`, parentheses or braces outside placeholders, a
- *   placeholder that is a whole word outside quotes, or the whole content of "..." or '...', gets the exact value as
- *   one shell word (shellEscapeArg). The enclosing quotes are replaced by that word.
- * - Every other placeholder gets the cleaned value (see `cleanValue`) wrapped in apostrophes, unless the placeholder
- *   already has them on both sides, so it is one word outside quotes; inside "..." the apostrophes stay visible.
- *   A cleaned value cannot start a command, expansion, comment or quote.
- * - A placeholder right after a backslash refuses the template before the command runs; the error names
- *   "$OPENCLAW_VAR_<name>" as the way to pass the exact value.
- *   Use "$OPENCLAW_VAR_<name>" where the exact value is needed in another position.
+ * The command template supports {{variable}} placeholders. A template is simple when it has no `$`, backtick,
+ * backslash, `<<`, `#`, parentheses or braces outside placeholders.
+ * - Simple template, placeholder outside quotes as a whole word, or as the whole content of "..." or '...': the exact
+ *   value as one shell word (shellEscapeArg); the enclosing quotes are replaced by that word.
+ * - Simple template, placeholder inside '...' or "..." with other text: the cleaned value (see `cleanValue`) with no
+ *   added apostrophes; the enclosing quotes keep it one word.
+ * - Simple template, placeholder outside quotes but not a whole word: the cleaned value in apostrophes.
+ * - Complex template: the cleaned value with every space, `,` and `=` replaced by `_`, with no apostrophes, so it is one
+ *   word at every position. A template containing `((` accepts only a value of digits.
+ * - A placeholder right after a backslash, or a value refused by the `((` rule, refuses the gateway before the command
+ *   runs; the error names "$OPENCLAW_VAR_<name>" as the way to pass the exact value.
  *
  * The raw value, without NUL bytes, is set in OPENCLAW_VAR_<name> for every placeholder. A command that reads its
  * argument again as shell or interpreter code (`sh -c` with the value as its script, `eval`, `ssh host`, a pipe into a
@@ -190,13 +202,18 @@ export async function wakeCommandGateway(
     const execFileAsync = promisify(execFile);
 
     const template = gatewayConfig.command;
+    const refuse = (key: string): OpenClawResult => ({
+      gateway: gatewayName,
+      success: false,
+      error: `Placeholder {{${key}}} follows a backslash; use "$OPENCLAW_VAR_${key}" instead`,
+    });
     for (const [, key] of template.matchAll(/\\\{\{(\w+)\}\}/g)) {
-      if (variables[key] !== undefined) {
-        return {
-          gateway: gatewayName,
-          success: false,
-          error: `Placeholder {{${key}}} follows a backslash; use "$OPENCLAW_VAR_${key}" instead`,
-        };
+      if (variables[key] !== undefined) return refuse(key);
+    }
+    if (template.includes("((")) {
+      for (const [, key] of template.matchAll(/\{\{(\w+)\}\}/g)) {
+        const value = variables[key];
+        if (value !== undefined && !/^[0-9]+$/.test(value)) return refuse(key);
       }
     }
     const simple = isSimpleTemplate(template);
@@ -205,16 +222,16 @@ export async function wakeCommandGateway(
       (match, open: string, key: string, close: string, offset: number) => {
         const value = variables[key];
         if (value === undefined) return match;
+        const cleaned = cleanValue(value);
+        if (!simple) return open + cleaned.replace(/[ ,=]/g, "_") + close;
         const end = offset + match.length;
         const wholeWord =
           (offset === 0 || /\s/.test(template[offset - 1])) && (end === template.length || /\s/.test(template[end]));
-        if (simple && open === close && wholeWord && isOutsideQuotes(template.slice(0, offset))) {
+        if (open === close && wholeWord && quoteStateAfter(template.slice(0, offset)) === "") {
           return shellEscapeArg(value);
         }
-        const cleaned = cleanValue(value);
-        // Every other placeholder gets the cleaned value in apostrophes, so it is one word outside quotes. Apostrophes
-        // already on both sides of the placeholder are not doubled.
-        if (open === "'" && close === "'") return open + cleaned + close;
+        // Inside '...' or "..." the cleaned value stays one word without added apostrophes.
+        if (quoteStateAfter(template.slice(0, offset + open.length)) !== "") return open + cleaned + close;
         return `${open}'${cleaned}'${close}`;
       },
     );
