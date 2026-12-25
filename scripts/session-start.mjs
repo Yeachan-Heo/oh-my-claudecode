@@ -13,10 +13,12 @@ import { join, dirname, basename, resolve, relative, isAbsolute } from 'path';
 import { homedir } from 'os';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'url';
-import { getClaudeConfigDir, getUpdateCheckCachePath } from './lib/config-dir.mjs';
+import { getClaudeConfigDir, getOmcConfigDir, getUpdateCheckCachePath } from './lib/config-dir.mjs';
 import { emitUpdateTelemetry, flushUpdateTelemetry } from './lib/update-telemetry.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { commitDeliveredStartBlocks, fitStartBlocks } from './lib/start-blocks.mjs';
+// onboarding: checklist for the first startup (opt-in OMC_ONBOARDING=1)
+import { loadOnboardingBlock } from './lib/onboarding.mjs';
 import { markMediaJobsDelivered } from './lib/media-jobs.mjs';
 import { isToolGroupEnabled } from './lib/tool-groups.mjs';
 // model-overlay: block for the session model (opt-in OMC_MODEL_OVERLAY=1)
@@ -68,6 +70,7 @@ import { startObserverInBackground } from './lib/observer-launch.mjs';
 import { observationIndexLines, INDEX_ROWS } from './lib/observation-index.mjs';
 import { clearBridgeContext } from './lib/memory-bridge.mjs';
 import { closeEvents, eventsDbPath, observationRows, observationsOn, openEvents, unmarkSessionEnded } from './lib/observation-store.mjs';
+import { explicitMode, resolveMode } from './lib/memory-modes.mjs';
 import { SEMANTIC_INDEX_BUILD_FLAG, startSemanticIndexBuild } from './lib/semantic-index-start.mjs';
 import { spendAlertMessage } from './lib/spend-alert.mjs';
 import { batchDeliver } from './lib/batch-deliver.mjs';
@@ -2074,7 +2077,7 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
     autoMemoryMessage(directory),
     treeEnabled ? settledStep(workspaceTreeBlock(directory, projectMemoryModules)) : null,
     repoMapEnabled ? settledStep(runAbsorbedStep('repo-map', { directory, budgetTokens: repoMapStartTokens() })) : null,
-    observationIndexMessage(omcRoot),
+    observationIndexMessage(omcRoot, directory),
   ]);
   const wikiMessage = wiki && envelopeText ? envelopeText.untrustedEnvelopeAround(wiki, 'file-content') : wiki;
   if (wikiMessage && envelopeText) indivisibleMessages.add(wikiMessage);
@@ -2144,8 +2147,12 @@ async function workspaceTreeBlock(directory, projectMemoryModules) {
   return tree?.full ? tree : null;
 }
 
+function settledStep(step) {
+  return step.catch(() => null);
+}
+
 // The observation index (OMC_OBSERVATIONS=1): the newest observations of the project. Null without the switch, the store or rows.
-async function observationIndexMessage(omcRoot) {
+async function observationIndexMessage(omcRoot, directory) {
   if (!observationsOn(process.env)) return null;
   // The store opens inside the guard: a damaged or foreign events database leaves out the index, never the start context.
   let db = null;
@@ -2154,7 +2161,8 @@ async function observationIndexMessage(omcRoot) {
     if (!db) return null;
     const rows = observationRows(db, INDEX_ROWS);
     if (rows.length === 0) return null;
-    return observationIndexLines(rows, { maxBytes: 2000, reference: eventsDbPath(omcRoot) });
+    const mode = explicitMode(await resolveMode({ cwd: directory, env: process.env }));
+    return observationIndexLines(rows, { maxBytes: 2000, reference: eventsDbPath(omcRoot), mode: mode?.id ?? null });
   } catch {
     return null;
   } finally {
@@ -2181,10 +2189,6 @@ function observationSessionStart(omcRoot, source, sessionId) {
   } finally {
     closeEvents(db);
   }
-}
-
-function settledStep(step) {
-  return step.catch(() => null);
 }
 
 // Summary of the autonomous memory (OMC_AUTO_MEMORY=1): the file that the background rebuild wrote for this project. It is a
@@ -2425,9 +2429,6 @@ async function main() {
     if (readDedupEnabled() && sessionId && ['compact', 'clear', 'resume', 'fork'].includes(data.source)) {
       await clearReadDedupSession(directory, sessionId);
     }
-    observationSessionStart(omcRoot, data.source, sessionId);
-    // The observer takes the queue of the sessions before this one; the current session is still running.
-    startObserverInBackground({ directory, exclude: sessionId ?? '' });
     // Session recovery record (OMC_RECOVER=1): where the session runs, so `omc recover` can resume it after a restart.
     try {
       const recover = await import(pathToFileURL(join(__dirname, 'lib', 'session-recover.mjs')).href);
@@ -2435,7 +2436,10 @@ async function main() {
     } catch {
       // Recovery records are advisory: never break session start on a write error.
     }
+    observationSessionStart(omcRoot, data.source, sessionId);
     startAutoMemoryInBackground(directory, sessionId);
+    // The observer takes the queue of the sessions before this one; the current session is still running.
+    startObserverInBackground({ directory, exclude: sessionId ?? '' });
     // Changed files of the semantic index, in a detached child. Starts nothing unless OMC_SEMANTIC_INDEX=1. An
     // off-record session sends nothing to the embedding provider.
     if (!offRecord) startSemanticIndexBuild(directory, { script: __filename });
@@ -3204,6 +3208,22 @@ ${framed}
     const treeDelivered = tree ? fitStartBlocks(messages, [tree], sessionStartBudgetFor(messages)) : [];
     if (treeDelivered.length > 0) {
       messages = [...messages, ...treeDelivered];
+    }
+
+    // Onboarding checklist (opt-in OMC_ONBOARDING=1): startup of a top-level session only, fitted last so it never displaces a block
+    // above it. It has no short form, so the whole checklist is shown or none of it. A failure to write its files leaves session start unchanged.
+    if (data.source === 'startup' && isTopLevelSession(data)) {
+      let onboarding = null;
+      try {
+        onboarding = loadOnboardingBlock(getOmcConfigDir());
+      } catch {
+        // Silently ignore onboarding file errors
+      }
+      const onboardingDelivered = onboarding ? fitStartBlocks(messages, [{ id: 'onboarding', full: onboarding, short: null }], sessionStartBudgetFor(messages)) : [];
+      if (onboardingDelivered.length > 0) {
+        messages = [...messages, ...onboardingDelivered];
+        additionalContext = buildSessionStartAdditionalContext(messages, isStable);
+      }
     }
 
     // The printed context and the fingerprint come from one selection, so the fingerprint records the order that was printed.

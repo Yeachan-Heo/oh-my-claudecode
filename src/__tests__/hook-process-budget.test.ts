@@ -26,8 +26,8 @@ interface RunnerExports {
   resolveTrustedSessionEndTarget(resolution: Resolution, extraArgs: string[]): unknown;
   resolveGenericChildCommand(targetPath: string, extraArgs: string[], platform: NodeJS.Platform): string[];
   grepContextPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
-  accountsNoticePreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
   observationsPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
+  accountsNoticePreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
   deliveryCheckPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
   visionBridgePreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
   resolveHookTimeoutMs(targetPath: string, extraArgs: string[]): { event: string; timeoutMs: number } | null;
@@ -100,10 +100,10 @@ function nodeProcessesForHook(hook: HookCommand, platform: NodeJS.Platform): num
   }
   const targetPath = scriptArg.replace(PLUGIN_ROOT_VAR, REPO_ROOT);
   if (!existsSync(targetPath)) throw new Error(`hook target is missing: ${targetPath}`);
-  // Outside an account session (no OMC_ACCOUNTS_STATE_DIR) the account notice exits in run.cjs, before its own process starts.
-  if (runner.accountsNoticePreCheck(targetPath, {}) === 0) return 1;
   // With OMC_OBSERVATIONS unset the observation hooks exit in run.cjs: only the runner process starts.
   if (runner.observationsPreCheck(targetPath, {}) === 0) return 1;
+  // Outside an account session (no OMC_ACCOUNTS_STATE_DIR) the account notice exits in run.cjs, before its own process starts.
+  if (runner.accountsNoticePreCheck(targetPath, {}) === 0) return 1;
   // With OMC_DELIVERY_CHECK_COMMAND unset the delivery check exits in run.cjs too; the budget is pinned with the switch unset.
   if (runner.deliveryCheckPreCheck(targetPath, {}) === 0) return 1;
   // The vision bridge stops in run.cjs unless OMC_VISION_BRIDGE is 1, as it does in every session that has not turned it on.
@@ -134,47 +134,6 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
 
   it('pins node processes per hook event on Windows', () => {
     expect(nodeProcessesPerEvent('win32')).toEqual(EXPECTED_WINDOWS);
-  });
-
-  it('starts no grep context child unless OMC_GREP_CONTEXT=1', () => {
-    const target = join(REPO_ROOT, 'scripts', 'post-tool-grep-context.mjs');
-    expect(runner.grepContextPreCheck(target, {})).toBe(0);
-    expect(runner.grepContextPreCheck(target, { OMC_GREP_CONTEXT: '0' })).toBe(0);
-    expect(runner.grepContextPreCheck(target, { OMC_GREP_CONTEXT: '1' })).toBeNull();
-    expect(runner.grepContextPreCheck(join(REPO_ROOT, 'scripts', 'post-tool-verifier.mjs'), {})).toBeNull();
-  });
-
-  it('run.cjs exits before the grep context hook unless OMC_GREP_CONTEXT=1 (a hook child would answer continue)', () => {
-    const env = Object.fromEntries(
-      Object.entries(process.env).filter(([key]) => key !== 'OMC_GREP_CONTEXT' && key !== 'DISABLE_OMC'),
-    );
-    const payload = JSON.stringify({
-      session_id: 'grep-budget',
-      cwd: REPO_ROOT,
-      tool_name: 'Bash',
-      tool_input: { command: 'grep -rn export src' },
-      tool_response: { stdout: '', stderr: '', interrupted: false, isImage: false },
-    });
-    const args = [join(REPO_ROOT, 'scripts', 'run.cjs'), join(REPO_ROOT, 'scripts', 'post-tool-grep-context.mjs')];
-    const run = (extra: Record<string, string>) => spawnSync(process.execPath, args, {
-      cwd: REPO_ROOT,
-      env: { ...env, CLAUDE_PLUGIN_ROOT: REPO_ROOT, ...extra },
-      input: payload,
-      encoding: 'utf-8',
-      timeout: 30_000,
-    });
-
-    const off = run({});
-    expect(off.status).toBe(0);
-    expect(off.stdout).toBe('');
-
-    const on = run({ OMC_GREP_CONTEXT: '1' });
-    expect(on.status).toBe(0);
-    expect(JSON.parse(on.stdout.trim())).toMatchObject({ continue: true });
-  });
-
-  it('registers no code-pointers hook: with the switches off it would cost a node process per prompt and per Agent call', () => {
-    expect(JSON.stringify(HOOKS.hooks)).not.toContain('code-pointers');
   });
 
   it('starts no observation hook child unless OMC_OBSERVATIONS=1', () => {
@@ -224,6 +183,47 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  it('starts no grep context child unless OMC_GREP_CONTEXT=1', () => {
+    const target = join(REPO_ROOT, 'scripts', 'post-tool-grep-context.mjs');
+    expect(runner.grepContextPreCheck(target, {})).toBe(0);
+    expect(runner.grepContextPreCheck(target, { OMC_GREP_CONTEXT: '0' })).toBe(0);
+    expect(runner.grepContextPreCheck(target, { OMC_GREP_CONTEXT: '1' })).toBeNull();
+    expect(runner.grepContextPreCheck(join(REPO_ROOT, 'scripts', 'post-tool-verifier.mjs'), {})).toBeNull();
+  });
+
+  it('run.cjs exits before the grep context hook unless OMC_GREP_CONTEXT=1 (a hook child would answer continue)', () => {
+    const env = Object.fromEntries(
+      Object.entries(process.env).filter(([key]) => key !== 'OMC_GREP_CONTEXT' && key !== 'DISABLE_OMC'),
+    );
+    const payload = JSON.stringify({
+      session_id: 'grep-budget',
+      cwd: REPO_ROOT,
+      tool_name: 'Bash',
+      tool_input: { command: 'grep -rn export src' },
+      tool_response: { stdout: '', stderr: '', interrupted: false, isImage: false },
+    });
+    const args = [join(REPO_ROOT, 'scripts', 'run.cjs'), join(REPO_ROOT, 'scripts', 'post-tool-grep-context.mjs')];
+    const run = (extra: Record<string, string>) => spawnSync(process.execPath, args, {
+      cwd: REPO_ROOT,
+      env: { ...env, CLAUDE_PLUGIN_ROOT: REPO_ROOT, ...extra },
+      input: payload,
+      encoding: 'utf-8',
+      timeout: 30_000,
+    });
+
+    const off = run({});
+    expect(off.status).toBe(0);
+    expect(off.stdout).toBe('');
+
+    const on = run({ OMC_GREP_CONTEXT: '1' });
+    expect(on.status).toBe(0);
+    expect(JSON.parse(on.stdout.trim())).toMatchObject({ continue: true });
+  });
+
+  it('registers no code-pointers hook: with the switches off it would cost a node process per prompt and per Agent call', () => {
+    expect(JSON.stringify(HOOKS.hooks)).not.toContain('code-pointers');
   });
 
   it('the account notice exits in run.cjs outside an account session, and only there', () => {
