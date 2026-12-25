@@ -78,7 +78,8 @@ afterAll(() => {
 
 const withEnv = <T>(env: Record<string, string>, fn: () => T): T => {
   for (const name of SWITCHES) delete process.env[name];
-  Object.assign(process.env, env);
+  // The masking switch is off unless a test names it: the tests of masked output set OMC_REDACT_TOOL_OUTPUT to 1.
+  Object.assign(process.env, { OMC_REDACT_TOOL_OUTPUT: '0' }, env);
   try {
     return fn();
   } finally {
@@ -164,14 +165,14 @@ describe('composeToolOutput: the replacement of a Bash result', () => {
   it('keeps the masked result and the message when the original cannot be stored', () => {
     const blocker = join(stateDir, 'not-a-directory');
     writeFileSync(blocker, 'x');
-    const out = withEnv({ OMC_COMPRESS_OUTPUT: '1' }, () =>
+    const out = withEnv({ OMC_COMPRESS_OUTPUT: '1', OMC_REDACT_TOOL_OUTPUT: '1' }, () =>
       composeToolOutput({ tool_name: 'Bash', session_id: 's', tool_response: bashResult(bigLog()) }, 'message', { stateRoot: blocker }),
     );
     // bigLog holds a key, so masking changed the result and its masked replacement stays; the cut is not made.
     expect(out.updatedToolOutput.stdout).not.toContain(KEY);
     expect(out.updatedToolOutput.stdout).not.toContain('[omc-compressed: ');
     expect(out.updatedToolOutput.stdout).toContain('ERROR: connection refused on port 5432');
-    expect(out.message).toBe('message');
+    expect(out.message).toMatch(/^message \| \[REDACT\] Masked credential values/);
   });
 
   it('keeps the result as it was when masking changed nothing and the original cannot be stored', () => {
@@ -306,7 +307,7 @@ describe('composeToolOutput: masking and content rules with the cut', () => {
   });
 
   it('writes a budget row when the withheld text replaces the result with the compression alone', () => {
-    const out = withEnv({ OMC_COMPRESS_OUTPUT: '1' }, () =>
+    const out = withEnv({ OMC_COMPRESS_OUTPUT: '1', OMC_REDACT_TOOL_OUTPUT: '1' }, () =>
       composeToolOutput({ tool_name: 'Bash', session_id: 'sess-budget', tool_response: bashResult(bigLog()) }, '', { stateRoot, budgetMs: 0 }),
     );
     expect(out.updatedToolOutput.stdout).toBe('[output withheld: masking time budget (3 s) ran out before this part was scanned]');
@@ -568,7 +569,7 @@ describe('composeToolOutput: a stored secret literal in the shadow and on modes,
   const LIT = 'stored-literal-7f3a9c2e';
   const MASK_NOTICE = '[REDACT] masking failed';
   const withLiteral = (data: Record<string, unknown>, env: Record<string, string>) =>
-    withEnv(env, () => composeToolOutput(data, '', { stateRoot, literals: [LIT] }));
+    withEnv({ OMC_REDACT_TOOL_OUTPUT: '1', ...env }, () => composeToolOutput(data, '', { stateRoot, literals: [LIT] }));
   const literalStdout = bigLog().replace('ERROR: connection refused on port 5432', `ERROR: ${LIT} refused on port 5432`);
   const failingResponse = () => {
     const response = {};
@@ -617,9 +618,9 @@ describe('composeToolOutput: a stored secret literal in the shadow and on modes,
     expect(out.message).toContain(MASK_NOTICE);
   });
 
-  it('sets no replacement when masking fails with the compression alone and no stored literal', () => {
-    const out = withEnv({ OMC_COMPRESS_OUTPUT: '1' }, () => composeToolOutput({ tool_name: 'Bash', tool_response: failingResponse() }, '', { stateRoot }));
-    expect(out.updatedToolOutput).toBeUndefined();
+  it('replaces the result with the masking notice when masking fails with the compression alone', () => {
+    const out = withEnv({ OMC_COMPRESS_OUTPUT: '1', OMC_REDACT_TOOL_OUTPUT: '1' }, () => composeToolOutput({ tool_name: 'Bash', tool_response: failingResponse() }, '', { stateRoot }));
+    expect(out.updatedToolOutput).toBe('[REDACT] masking failed');
   });
 });
 

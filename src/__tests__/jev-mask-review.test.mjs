@@ -67,6 +67,7 @@ const MASK = [
 // Lines that stay as they are: plain code, references and placeholders as a whole value, counters with a number, empty values, and the
 // lowercase forms that no rule of this table masks.
 const KEEP = [
+  String.raw`  SESSION_KEY=$(printf '%s\n' "$TRANSCRIPT_PATH" | sed -n 's/.*\([0-9a-fA-F][0-9a-fA-F-]\{35\}\).*/\1/p' | head -1)`,
   '<li key={item.id}>{item.n}</li>',
   'sorted(items, key=lambda x: x[1])',
   'login(user, password=password)',

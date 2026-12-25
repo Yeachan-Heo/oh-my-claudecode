@@ -50,7 +50,8 @@ const comparable = (line) => withoutCr(line).trim().replace(/[,;]$/, '').trimEnd
 /**
  * Refuses a Write, Edit or MultiEdit whose new text holds a line of the file in masked form (`DB_PASSWORD=***`) that the file does not
  * hold as it is: the write would put the masked text in place of the real value. Returns the refusal, or null when the write may go on.
- * A file that does not exist yet has no line to compare.
+ * A file that does not exist yet has no line to compare. A masked assignment (`NAME=***`) of a name that the file holds with a real value
+ * is refused too, unless the file already holds that masked assignment itself.
  */
 export function maskedLineWriteRefusal(toolName, toolInput) {
   if (process.env.OMC_REDACT_TOOL_OUTPUT === '0') return null;
@@ -71,17 +72,36 @@ export function maskedLineWriteRefusal(toolName, toolInput) {
     const form = comparable(masked[i]);
     if (masked[i] !== lines[i] && form && !raw.has(form)) forms.add(form);
   }
-  if (forms.size === 0) return null;
+  // The names the file holds with a real value (on a line that masking changes), and the names it already holds in masked form.
+  const realNames = new Set();
+  const maskedInFile = new Set();
+  for (let i = 0; i < lines.length; i += 1) {
+    if (masked[i] === lines[i]) for (const name of namesMaskedIn(lines[i])) maskedInFile.add(name);
+    else for (const name of namesMaskedIn(masked[i])) realNames.add(name);
+  }
+  if (forms.size === 0 && realNames.size === 0) return null;
   for (const text of texts) {
     for (const written of text.split('\n')) {
       const line = withoutCr(written);
       const compared = comparable(line);
+      for (const name of namesMaskedIn(line)) {
+        if (realNames.has(name) && !maskedInFile.has(name)) {
+          return `[REDACT] Refused: the new text writes ${name}=*** in masked form, and ${toolInput.file_path.slice(0, 300)} holds the real value of ${name}. Writing it would overwrite that value. Write the real value from its source, or change only the other lines, with Edit.`;
+        }
+      }
       if (compared && maskedFormOf(compared, forms)) {
         return `[REDACT] Refused: the new text repeats the line "${line.slice(0, 200)}" of ${toolInput.file_path.slice(0, 300)} in masked form, and the file holds the real value on that line. Writing it would overwrite the value. Keep that line as it is: change only the other lines, with Edit (an old_string without the masked line), or write back the real value from its source.`;
       }
     }
   }
   return null;
+}
+
+// The names of the masked assignments (`NAME=***`, `NAME="***"`) in a text. A name is read after a line start, a space or a `;`, as the
+// masking reads it, so a quoted assignment such as `-e "API_KEY=x"` is not a name here.
+const MASKED_ASSIGNMENT = /(?<![^\s;])([A-Za-z0-9_]+)=(["']?)\*\*\*\2/g;
+function namesMaskedIn(text) {
+  return [...text.matchAll(MASKED_ASSIGNMENT)].map((match) => match[1]);
 }
 
 // A line that is a masked form of a file line, or starts with one and then a space, a `;` or a `,` (`DB_PASSWORD=*** # db`).

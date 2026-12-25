@@ -592,6 +592,8 @@ function uppercaseAssignmentParts(source) {
     const name = match[1];
     const start = UPPER_ASSIGNMENT.lastIndex;
     if (!UPPER_SECRET_NAME.test(name)) continue;
+    // A command substitution that starts the value (`SESSION_KEY=$(cat f)`) is code, not a secret: it stays as it is.
+    if (source[start] === '$' && source[start + 1] === '(') continue;
     const first = source[start];
     const escaped = first === '\\' && (source[start + 1] === '"' || source[start + 1] === "'");
     const quoted = first === '"' || first === "'" || escaped;
