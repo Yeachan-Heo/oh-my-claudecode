@@ -44,6 +44,7 @@ function writeUltragoalState(repo: string, sessionId: string | null): void {
 function makeRepo(name: string): string {
   const dir = join(root, name);
   mkdirSync(dir, { recursive: true });
+  spawnSync('git', ['init', '-q'], { cwd: dir, stdio: 'pipe' });
   return dir;
 }
 
