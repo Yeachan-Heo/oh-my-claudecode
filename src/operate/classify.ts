@@ -125,8 +125,8 @@ function selectedOptionIsMenu(content: string): boolean {
   const lines = screenLines(content).slice(-MENU_BLOCK_LINES);
   const selected = lines.findLastIndex((line) => SELECTED_OPTION_LINE.test(line));
   if (selected < 0) return false;
-  const below = lines.slice(selected + 1).find((line) => !/^\s*[-─━═]{3,}\s*$/.test(line));
-  return below === undefined || !isEmptyInputField(below);
+  // An empty input field anywhere below the selected option marks a reply or an echo, not a menu.
+  return !lines.slice(selected + 1).some((line) => isEmptyInputField(line));
 }
 
 /** The provider's idle prompt with nothing typed after it, in an optional frame: the place where the next message goes. */
