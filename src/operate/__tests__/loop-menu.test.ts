@@ -17,7 +17,7 @@ import { tmuxExec } from '../../cli/tmux-utils.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { runOperate, startPrompt } from '../loop.js';
 import { createOperateState, readOperateState, saveOperateState, type OperateState } from '../state.js';
-import { TOOL_RESULT_LINE, fakeClock, makeRepo, TEST_TMUX_SOCKET, writeMarker, writeTranscript } from './helpers.js';
+import { ASSISTANT_TEXT_LINE, TOOL_RESULT_LINE, fakeClock, makeRepo, TEST_TMUX_SOCKET, writeMarker, writeTranscript } from './helpers.js';
 
 vi.mock('../../features/rate-limit-wait/tmux-detector.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../features/rate-limit-wait/tmux-detector.js')>()),
@@ -175,6 +175,40 @@ describe('operate loop menu frames', () => {
     scriptPane(QUOTED_REPLY_SCREEN);
     const done = await run(newState({ maxIterations: 1 }));
     expect(done.status).not.toBe('awaiting_input');
+  });
+});
+
+describe('operate loop: an answer line that starts like a menu option', () => {
+  /** An answer that starts like a menu option, above an empty input field: a reply, not a menu. */
+  const ANSWER_LINE_SCREEN = 'Claude Code\n❯ 1. fix the parser\n───────\n❯ \n───────\n';
+  /** The same option line with no input field below it: a menu that waits for a key. */
+  const ANSWER_MENU_SCREEN = 'Claude Code\n❯ 1. fix the parser\n  2. Skip it\n';
+  /** A turn that ended on a live limit menu. */
+  const LIMIT_MENU_SCREEN = "Claude Code\nYou've hit your limit · resets 5pm\n❯ 1. Stop and wait for limit to reset\n";
+
+  it('an answer line above an empty input field in a finished turn completes the run', async () => {
+    writeTranscript(ctx.transcript, [ASSISTANT_TEXT_LINE]);
+    scriptPane(ANSWER_LINE_SCREEN);
+    const done = await run(newState({ maxIterations: 3 }));
+    expect(done.status).toBe('complete');
+    expect(vi.mocked(sendToPaneOutcome)).not.toHaveBeenCalled();
+  });
+
+  it('an option line with no input field below it waits for the answer', async () => {
+    writeTranscript(ctx.transcript, [TOOL_RESULT_LINE]);
+    scriptPane(ANSWER_MENU_SCREEN);
+    const done = await run(newState({ maxIterations: 3 }));
+    expect(done.status).toBe('awaiting_input');
+    expect(vi.mocked(sendToPaneOutcome)).not.toHaveBeenCalled();
+  });
+
+  it('a finished turn with a live limit menu on screen is handled as a limit, not as completed or as an empty loop', async () => {
+    writeTranscript(ctx.transcript, [ASSISTANT_TEXT_LINE]);
+    scriptPane(LIMIT_MENU_SCREEN);
+    const done = await run(newState({ maxIterations: 3 }));
+    expect(vi.mocked(sendResumeSequence)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(evaluateFinalize)).not.toHaveBeenCalled();
+    expect(done.status).toBe('window_closed');
   });
 });
 
