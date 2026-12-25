@@ -2457,6 +2457,26 @@ function ensureStandaloneSkillScriptHelpers(): void {
   writeFileSync(packageRootRecord, `${JSON.stringify({ packageRoot: getPackageDir() }, null, 2)}\n`);
 }
 
+/** Hashes every file under a skill directory, keyed by path relative to the root. */
+function hashSkillTree(root: string, dir = root, files = new Map<string, string>()): Map<string, string> {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      hashSkillTree(root, path, files);
+    } else {
+      files.set(relative(root, path), hashFileContents(path) ?? '');
+    }
+  }
+  return files;
+}
+
+/** True when a skill directory holds exactly the bundled files with the same bytes (an earlier OMC copy). */
+function isSameSkillTree(sourceDir: string, targetDir: string): boolean {
+  const source = hashSkillTree(sourceDir);
+  const target = hashSkillTree(targetDir);
+  return source.size === target.size && [...source].every(([path, hash]) => target.get(path) === hash);
+}
+
 function syncBundledSkillDefinitions(log: (msg: string) => void, options?: { safeStandaloneNames?: boolean }): string[] {
   const skillsDir = join(getPackageDir(), 'skills');
   const installedSkills: string[] = [];
@@ -2506,12 +2526,18 @@ function syncBundledSkillDefinitions(log: (msg: string) => void, options?: { saf
       }
     }
 
-    // A directory without the OMC marker is the user's own skill; it is never overwritten.
-    if (targetStat && (targetStat.isSymbolicLink() || !targetStat.isDirectory() || !isOmcManagedSkillDir(targetDir))) {
+    // A real directory without the marker is an earlier OMC copy when it matches the bundled skill; otherwise it is the user's.
+    if (targetStat && (targetStat.isSymbolicLink() || !targetStat.isDirectory())) {
       log(`  Warning: ${targetDir} is a user-managed entry; the bundled skill was not installed. Remove or rename it to enable OMC's version.`);
       continue;
     }
 
+    if (targetStat && !isOmcManagedSkillDir(targetDir) && !isSameSkillTree(sourceDir, targetDir)) {
+      // Keep the user's own files beside the skill before the bundled copy overwrites same-named files.
+      const backupDir = join(SKILLS_DIR, `.${targetDirName}.bak-${new Date().toISOString().replace(/[:.]/g, '-')}`);
+      cpSync(targetDir, backupDir, { recursive: true });
+      log(`  Backed up user-owned skill ${targetDir} to ${backupDir} before installing OMC's version`);
+    }
     cpSync(sourceDir, targetDir, { recursive: true, force: true });
     markSkillAsOmcManaged(targetDir);
     installedSkills.push(relativePath.replace(/\\/g, '/'));
