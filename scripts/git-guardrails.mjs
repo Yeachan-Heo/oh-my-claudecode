@@ -20,6 +20,10 @@
  *   git clean -f / --force        - destroys untracked files
  *   git branch -D                 - force-deletes a branch
  *   git checkout/restore .        - discards working-tree changes
+ *   git checkout -f, switch -f|--discard-changes, checkout/restore --pathspec-from-file - discards working-tree changes
+ *   git stash drop|clear          - removes stash entries
+ *   git worktree remove --force   - removes a worktree that may hold changes
+ *   git branch -f, -M, -C         - overwrites a branch that exists (a new name is allowed)
  *   git commit --no-verify, -n    - bypasses the pre-commit and commit-msg hooks (git merge, pull and rebase --no-verify, git am -n or --no-verify: the same bypass)
  *                                   (OMC_GIT_GUARDRAILS=1 only)
  *   omc checkpoint rollback --force - restores the tree and removes files made after the checkpoint
@@ -40,10 +44,13 @@ import { resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import { SANDBOX_TOOL_PATTERN, sandboxRuns } from './lib/sandbox-guard.mjs';
 import { isToolGroupEnabled } from './lib/tool-groups.mjs';
 import {
+  branchPresence,
   preserveBranchTips,
   preserveDirtyWorktree,
   preserveMaxBytesFromEnv,
   preserveModeFromEnv,
+  preserveRefTips,
+  stashSelectors,
 } from './lib/preserve-worktree.mjs';
 import { ansiValue, RESERVED_BEFORE_COMMAND, tokenizeBash, wordValue } from './lib/shell-parse.mjs';
 import {
@@ -76,6 +83,12 @@ export const LABELS = {
   forceDelete: 'git branch -D',
   checkout: 'git checkout . (working-tree discard)',
   restore: 'git restore . (working-tree discard)',
+  checkoutForce: 'git checkout -f (discards local changes)',
+  switchForce: 'git switch -f (discards local changes)',
+  pathspecFromFile: 'git checkout/restore --pathspec-from-file (working-tree discard)',
+  stashRemove: 'git stash drop/clear (removes stash entries)',
+  worktreeForce: 'git worktree remove --force',
+  branchOverwrite: 'git branch -f/-M/-C (overwrites a branch)',
   commit: 'git commit --no-verify',
   merge: 'git merge --no-verify',
   pull: 'git pull --no-verify',
@@ -102,6 +115,8 @@ function chargeScan(words) {
   activeBudget.scan -= words;
   return activeBudget.scan >= 0;
 }
+// The time budget of all the snapshots of one command line, shared by its targets (the default of preserveDirtyWorktree for one snapshot).
+const LINE_BUDGET_MS = 15000;
 // A shell text that exceeds MAX_SHELL_TEXT: refused rather than allocated unboundedly.
 const OVERSIZED = '\u0003';
 const OVERSIZED_LABEL = 'shell text too large to inspect';
@@ -281,6 +296,10 @@ function commandSubstitutionEnd(source, openingParen) {
   return -1;
 }
 
+// The words of a command of shellCommands that hold a substitution, by the command's array: the set holds the indices of those words. The words
+// themselves stay as the splitter reads them (a substitution adds nothing); only the reading of a branch name uses the marks.
+const substitutedWords = new WeakMap();
+
 function shellCommands(source) {
   // Split shell command lists while keeping quoted arguments inside their word.
   const commands = [];
@@ -288,6 +307,8 @@ function shellCommands(source) {
   let words = [];
   let word = '';
   let wordStarted = false;
+  let wordHasSubstitution = false;
+  let marks = new Set();
   let quote = null;
   // Set when a $( or a backtick cannot be closed here. An apostrophe in a here-document body does that: bash reads the body as
   // data, this scan does not, so the text after the point is read as text, and no more substitutions are taken from it. The
@@ -296,14 +317,20 @@ function shellCommands(source) {
 
   const flushWord = () => {
     if (!wordStarted) return;
+    if (wordHasSubstitution) marks.add(words.length);
     words.push(word);
     word = '';
     wordStarted = false;
+    wordHasSubstitution = false;
   };
   const flushCommand = () => {
     flushWord();
-    if (words.length > 0) commands.push(words);
+    if (words.length > 0) {
+      commands.push(words);
+      if (marks.size > 0) substitutedWords.set(words, marks);
+    }
     words = [];
+    marks = new Set();
   };
 
   for (let i = 0; i < source.length; i += 1) {
@@ -325,6 +352,7 @@ function shellCommands(source) {
         if (end !== -1) {
           nestedSources.push(source.slice(i + 2, end));
           wordStarted = true;
+          wordHasSubstitution = true;
           i = end;
         } else {
           unclosed = true;
@@ -335,6 +363,7 @@ function shellCommands(source) {
         if (end !== -1) {
           nestedSources.push(source.slice(i + 1, end));
           wordStarted = true;
+          wordHasSubstitution = true;
           i = end;
         } else {
           unclosed = true;
@@ -362,6 +391,7 @@ function shellCommands(source) {
       if (end !== -1) {
         nestedSources.push(source.slice(i + 2, end));
         wordStarted = true;
+        wordHasSubstitution = true;
         i = end;
       } else {
         unclosed = true;
@@ -373,6 +403,7 @@ function shellCommands(source) {
       if (end !== -1) {
         nestedSources.push(source.slice(i + 1, end));
         wordStarted = true;
+        wordHasSubstitution = true;
         i = end;
       } else {
         unclosed = true;
@@ -963,13 +994,22 @@ function expandGitAliases(tokens, assigned, depth = 0) {
   const aliases = aliasValues(invocation, assigned);
   const values = aliases.get(invocation.subcommand.toLowerCase());
   if (values === undefined) return [tokens];
+  if (substitutedWords.get(tokens)?.has(invocation.index)) return [tokens, unknownAlias(tokens, invocation)]; // not the name the shell runs
   // git reads one value per alias name. Several values, which the command gives in more than one place, are not read: each of them would branch the chain.
   if (values.length > 1) return [tokens, unknownAlias(tokens, invocation)];
   return [tokens, ...expandAliasValue(tokens, invocation, values[0], aliases, assigned, depth)];
 }
 
 // The words of a git command with the mark of a refused alias in place of its subcommand (gitInvocation refuses them).
-const unknownAlias = (tokens, invocation) => [...tokens.slice(0, invocation.index), GIT_ALIAS_UNKNOWN, ...tokens.slice(invocation.index + 1)];
+const unknownAlias = (tokens, invocation) => spliceWords(tokens, invocation.index, [GIT_ALIAS_UNKNOWN]);
+
+// The words of tokens with the word at index replaced by words; the substitution marks of the other words move with them.
+function spliceWords(tokens, index, words) {
+  const spliced = [...tokens.slice(0, index), ...words, ...tokens.slice(index + 1)];
+  const marks = substitutedWords.get(tokens);
+  if (marks) substitutedWords.set(spliced, new Set([...marks].filter((at) => at !== index).map((at) => (at < index ? at : at - 1 + words.length))));
+  return spliced;
+}
 
 // The commands one value of an alias runs. A value git splits into words replaces the subcommand, and the words after it stay. A '!' value is a shell
 // text run with the words after the alias as its arguments: git passes its config on to the commands it runs, so every alias the command defines is
@@ -987,7 +1027,7 @@ function expandAliasValue(tokens, invocation, value, aliases, assigned, depth) {
   }
   const words = splitAliasValue(value);
   if (words === null) return [unknownAlias(tokens, invocation)];
-  return expandGitAliases([...tokens.slice(0, invocation.index), ...words, ...tokens.slice(invocation.index + 1)], assigned, depth + 1);
+  return expandGitAliases(spliceWords(tokens, invocation.index, words), assigned, depth + 1);
 }
 
 // The label of a git command read where a scanning wrapper finds it (scanLabel): the words as they stand, then each alias expansion, and the shell
@@ -1449,6 +1489,21 @@ function excludesPath(pathspec) {
   return false;
 }
 
+// The labels dev does not know. The second detector (parsedDestructiveLabel) leaves them out of the line it reads when the first detector found
+// only such labels: it reads the rest of the line, so git checkout -f . still gives the checkout label. skipNewLabels is set only for that reading.
+const NEW_LABELS = new Set([
+  LABELS.checkoutForce,
+  LABELS.switchForce,
+  LABELS.pathspecFromFile,
+  LABELS.stashRemove,
+  LABELS.worktreeForce,
+  LABELS.branchOverwrite,
+]);
+let skipNewLabels = false;
+function isSkipped(label) {
+  return skipNewLabels && NEW_LABELS.has(label);
+}
+
 // topLevel: the tokens are one simple command of the command line itself, not a command that a wrapper or a shell text runs. Only such a push
 // can be exempt under the team PR flow: its wrapper and directory were read by scripts/lib/pr-flow-guard.mjs, which refuses the rest.
 function destructiveLabel(tokens, inherited = new Map(), topLevel = false) {
@@ -1501,6 +1556,10 @@ function destructiveLabel(tokens, inherited = new Map(), topLevel = false) {
         option === '--delete' ||
         (/^-[^-]+$/.test(option) && /[dD]/.test(option.slice(1))),
     );
+    // A move or a copy overwrites only with -M or -C, or with force (-f, --force): git branch -m and -c, and --move and --copy alone, refuse nothing.
+    if (!isSkipped(LABELS.branchOverwrite) && !deletes && options.some((option) => option === '--force' || (/^-[^-]+$/.test(option) && /[fMC]/.test(option.split('u')[0])))) {
+      return LABELS.branchOverwrite;
+    }
     return deletes &&
       (containsForceFlag(options) ||
         options.some(
@@ -1508,6 +1567,25 @@ function destructiveLabel(tokens, inherited = new Map(), topLevel = false) {
         ))
       ? LABELS.forceDelete
       : null;
+  }
+
+  if (subcommand === 'switch') {
+    const options = optionsBeforeSeparator(args, ['-c', '-C', '--create', '--force-create', '--orphan', '--conflict'], [
+      '--create',
+      '--force-create',
+      '--orphan',
+      '--conflict',
+      '--discard-changes',
+      '--force',
+      '--detach',
+      '--track',
+    ]);
+    return !isSkipped(LABELS.switchForce) && (options.includes('--discard-changes') || containsForceFlag(options, ['c', 'C'])) ? LABELS.switchForce : null;
+  }
+
+  if (!isSkipped(LABELS.stashRemove) && subcommand === 'stash' && (args[0] === 'drop' || args[0] === 'clear')) return LABELS.stashRemove;
+  if (!isSkipped(LABELS.worktreeForce) && subcommand === 'worktree' && args[0] === 'remove' && containsForceFlag(optionsBeforeSeparator(args.slice(1), [], ['--force']))) {
+    return LABELS.worktreeForce;
   }
 
   if (subcommand === 'checkout' || subcommand === 'restore') {
@@ -1545,11 +1623,34 @@ function destructiveLabel(tokens, inherited = new Map(), topLevel = false) {
     }
   }
 
+  // The new labels come after the label dev gives the same checkout or restore (git checkout -f . is checkout .).
+  if (!isSkipped(LABELS.checkoutForce) && subcommand === 'checkout' && containsForceFlag(optionsBeforeSeparator(args, ['-b', '-B', '--orphan', '--conflict'], ['--force', '--orphan', '--conflict']), ['b', 'B'])) {
+    return LABELS.checkoutForce;
+  }
+
+  if (subcommand === 'checkout' || subcommand === 'restore') {
+    const beforeSeparator = args.includes('--') ? args.slice(0, args.indexOf('--')) : args;
+    if (!isSkipped(LABELS.pathspecFromFile) && beforeSeparator.some((arg) => arg.startsWith('--') && fullLongOption(arg.split('=')[0], ['--pathspec-from-file']) === '--pathspec-from-file')) {
+      return LABELS.pathspecFromFile;
+    }
+  }
+
   return null;
 }
 
 function appendAll(target, source) {
   for (const item of source) target.push(item);
+}
+
+// The texts a shell runs that the splitter does not read: a here-string, or the text an echo or printf pipes to a shell (not here-document bodies).
+function fedTexts(source, tokens) {
+  const texts = [];
+  for (const pipeline of pipelinesOf(source, tokens)) {
+    // echo and printf also return their arguments on their own, and a printed newline ends the same command: a text that repeats is read once.
+    const fed = [...new Set([...hereStringTexts(source, pipeline), ...pipedEchoTexts(source, pipeline)].map((text) => text.replace(/\n+$/, '')))];
+    if (fed.length > 0 && pipelineShells(source, pipeline).length > 0) appendAll(texts, fed);
+  }
+  return texts;
 }
 
 // The splitter above stays the first detector. The shared parser (scripts/lib/shell-parse.mjs) is the second one and
@@ -1558,11 +1659,11 @@ function appendAll(target, source) {
 // substitution in an arithmetic expansion or an array assignment) is still caught. The two verdicts only add up: a
 // command blocked today stays blocked, except a substitution after a $( or a backtick that the splitter cannot close: shellCommands
 // takes none from there, and the second detector decides them.
-// The directory a destructive command acts on, and the arguments of its subcommand. The result is { label, dir, gitArgs, targetUncertain }:
+// The directory a destructive command acts on, and the arguments of its subcommand. The result is the list of { label, dir, gitArgs, targetUncertain }, one for each destructive command of the line in order (empty when there is none):
 // dir is the directory git runs in (cwd when nothing moves it), gitArgs the arguments after the subcommand (the removal options of clean), and
 // targetUncertain is true when dir may not be the directory git acts on: a nested shell text, a label the guard cannot read, or a directory
 // that is an expansion or an empty word. The label is what the guard reports; the directory is what the snapshot of the worktree reads.
-function destructiveCommandLabel(command, cwd) {
+function destructiveCommandTargets(command, cwd) {
   const previousBudget = activeBudget;
   activeBudget = freshBudget();
   try {
@@ -1579,32 +1680,67 @@ function destructiveCommandLabel(command, cwd) {
     const grouped = /[()|]/.test(command);
     let location = { dir: cwd, uncertain: false };
     let oversized = false;
+    // The commands fedTexts reads, and the commands nested in them: their targets never decide the second detector or the oversized refusal.
+    const fedCommands = new Set();
+    for (const text of fedTexts(command, parsed.tokens)) {
+      activeBudget.remaining -= text.length;
+      if (activeBudget.remaining < 0) oversized = true;
+      else {
+        const fed = shellCommands(text);
+        for (const fedCommand of fed) fedCommands.add(fedCommand);
+        appendAll(commands, fed);
+      }
+    }
+    const targets = [];
+    const fromFed = new Set();
     for (let index = 0; index < commands.length; index += 1) {
       const own = ownAssigned(commands[index], assigned);
+      const parentFed = fedCommands.has(commands[index]);
       for (const tokens of expandGitAliases(commands[index], own)) {
         const nestedCommand = shellCommand(tokens);
         if (nestedCommand !== null) {
           if (nestedCommand.includes(OVERSIZED)) oversized = true;
-          else appendAll(commands, shellCommands(nestedCommand));
+          else {
+            const nested = shellCommands(nestedCommand);
+            if (parentFed) for (const nestedFed of nested) fedCommands.add(nestedFed);
+            appendAll(commands, nested);
+          }
         }
         // Only the words as written are a command of the command line: the command an alias expands to is not exempt under the team PR flow.
         const label = destructiveLabel(tokens, own, index < topLevel && tokens === commands[index]);
         // A hook-bypass label is decided by the second detector alone (parsedDestructiveLabel, the fallback below). The splitter may cut a commit
         // message at an apostrophe, so the search goes on: a destructive command later in the same line still blocks.
         if (label && !HOOK_LABELS.has(label)) {
-          return index < topLevel
-            ? destructiveTarget(label, tokens, location)
-            : { label, dir: location.dir, gitArgs: gitTarget(tokens)?.args ?? null, targetUncertain: true };
+          const target =
+            index < topLevel
+              ? destructiveTarget(label, tokens, location)
+              : { label, dir: location.dir, gitArgs: gitTarget(tokens)?.args ?? null, targetUncertain: true };
+          targets.push(target);
+          if (parentFed) fromFed.add(target);
+          break;
         }
       }
       if (index < topLevel) location = moveLocation(location, commands[index], grouped);
     }
-    if (oversized) return { label: OVERSIZED_LABEL, dir: location.dir, gitArgs: null, targetUncertain: true };
-    activeBudget = freshBudget();
-    // The second detector starts from the variables of the whole command, here-document lines included, as the first one reads them. A nested body
-    // is read once for each set of variables it inherits, and each reading is charged to the text budget (see parsedDestructiveLabel).
-    const label = parsedDestructiveLabel(command, new Set(), assigned, true);
-    return label ? { label, dir: cwd, gitArgs: null, targetUncertain: true } : null;
+    // The targets of the labels dev knows are the ones the second detector does not replace. The reason of an oversized text is never dropped beside a new label.
+    // Only the targets of the command line's own commands decide: a target of a fedTexts command never stops the second detector.
+    const ownKnown = targets.some((target) => !fromFed.has(target) && !NEW_LABELS.has(target.label));
+    if (oversized && !ownKnown) return [...targets, { label: OVERSIZED_LABEL, dir: location.dir, gitArgs: null, targetUncertain: true }];
+    // The second detector reads the command line as text, and only when the splitter found no target of a label dev knows: it gives one target, the first label it finds.
+    // With targets of new labels it reads the line without those labels.
+    if (!ownKnown) {
+      activeBudget = freshBudget();
+      const previousSkip = skipNewLabels;
+      skipNewLabels = targets.length > 0;
+      let label;
+      try {
+        label = parsedDestructiveLabel(command, new Set(), assigned, true);
+      } finally {
+        skipNewLabels = previousSkip;
+      }
+      if (label) targets.push({ label, dir: cwd, gitArgs: null, targetUncertain: true });
+    }
+    return targets;
   } finally {
     activeBudget = previousBudget;
   }
@@ -1627,7 +1763,28 @@ function gitTarget(tokens) {
 }
 
 // The labels that discard or rewrite the work tree: a --work-tree or core.worktree option moves the tree they act on.
-const WORK_TREE_LABELS = new Set([LABELS.hardReset, LABELS.clean, LABELS.checkout, LABELS.restore]);
+const WORK_TREE_LABELS = new Set([
+  LABELS.hardReset,
+  LABELS.clean,
+  LABELS.checkout,
+  LABELS.restore,
+  LABELS.checkoutForce,
+  LABELS.switchForce,
+  LABELS.pathspecFromFile,
+]);
+
+// The indexes of the words before the subcommand that hold the directory or the worktree git acts on: the value of -C, --git-dir or --work-tree
+// (also when the option and its value are joined by =), and the value of -c core.worktree=...
+function locationWordIndexes(tokens, end) {
+  const found = [];
+  for (let at = 0; at < end; at += 1) {
+    const word = tokens[at];
+    if (word === '-C' || word === '--git-dir' || word === '--work-tree') found.push(at + 1);
+    else if (/^(--git-dir|--work-tree)=/.test(word)) found.push(at);
+    else if (word === '-c' && /^core\.worktree=/.test(tokens[at + 1] ?? '')) found.push(at + 1);
+  }
+  return found;
+}
 
 function destructiveTarget(label, tokens, location) {
   const command = commandStart(tokens);
@@ -1641,6 +1798,13 @@ function destructiveTarget(label, tokens, location) {
   // A push and a branch deletion read the repository, not the work tree, so --work-tree leaves their target certain (see gitInvocation).
   if (invocation.workTree === true && WORK_TREE_LABELS.has(label)) uncertain = true;
   if (setsGitLocation(tokens, command)) uncertain = true;
+  // A substitution in the value of -C, --git-dir, --work-tree or core.worktree (before the subcommand) makes the directory unknown; in another word before it (-c user.name, sudo -u) it does not.
+  if (locationWordIndexes(tokens, invocation.index).some((at) => substitutedWords.get(tokens)?.has(at))) uncertain = true;
+  // A branch name that holds a substitution (git branch -f "ma$(x)") is not the literal word the splitter keeps: the branch it names is uncertain.
+  if (label === LABELS.branchOverwrite) {
+    const name = overwrittenBranchIndex(invocation.args);
+    if (name !== -1 && substitutedWords.get(tokens)?.has(invocation.index + 1 + name)) uncertain = true;
+  }
   for (const value of invocation.chdirs) {
     const next = literalDirectory(value, dir);
     if (next === null) uncertain = true;
@@ -2487,10 +2651,12 @@ function scriptBodies(source, tokens, docAt) {
   const bodies = [];
   for (const pipeline of pipelinesOf(source, tokens)) {
     const docs = pipeline.flatMap((token) => (token.type === 'redir' && docAt.has(token.start) ? [docAt.get(token.start)] : []));
-    const shells = docs.length > 0 ? pipelineShells(source, pipeline) : [];
+    const fed = [...hereStringTexts(source, pipeline), ...pipedEchoTexts(source, pipeline)];
+    const shells = docs.length > 0 || fed.length > 0 ? pipelineShells(source, pipeline) : [];
     if (shells.length === 0) continue;
     const sourced = shells.some(setsSource);
     appendAll(bodies, docs.map((doc) => ({ text: heredocText(doc), sourced })));
+    appendAll(bodies, fed.map((text) => ({ text, sourced })));
   }
   appendAll(bodies, listBodies(source, tokenLists(tokens), docAt));
   // The substitutions of an unquoted body are read whatever reads the body: bash runs them when it expands the body, so a shell in one of them
@@ -2500,6 +2666,108 @@ function scriptBodies(source, tokens, docAt) {
     if (doc && !doc.quoted && doc.parts) appendAll(bodies, listBodies(source, heldLists(doc.parts), docAt));
   }
   return bodies;
+}
+
+// The text of the here-strings of a pipeline (bash <<< 'text'): a shell in the pipeline reads it as a script.
+function hereStringTexts(source, pipeline) {
+  const texts = [];
+  pipeline.forEach((token, index) => {
+    const next = pipeline[index + 1];
+    if (token.type === 'redir' && token.value === '<<<' && next?.type === 'word') texts.push(decodedWordValue(next, source));
+  });
+  return texts;
+}
+
+// The texts a pipe hands to the next command when an echo or printf writes them (echo 'git reset --hard' | sh). The last echo or printf that
+// ends before a pipe is the one that writes to it; a group ({ echo ...; } | sh) hands over its last command. A shell at the end of the pipe reads
+// the text as a script.
+function pipedEchoTexts(source, pipeline) {
+  const texts = [];
+  let words = [];
+  let depth = 0; // the groups ( ) and { } open at the token being read
+  let candidate = null; // the texts of the last command that ended since the last pipe, when it is an echo or printf outside a group
+  let grouped = []; // the texts of the echo and printf commands of the groups since the last pipe: a group hands all of them to the pipe
+  const endCommand = () => {
+    if (words.length === 0) return;
+    const printed = printedTexts(words);
+    words = [];
+    if (depth > 0) {
+      if (printed !== null) grouped.push(...printed);
+      candidate = null;
+    } else candidate = printed;
+  };
+  for (const token of pipeline) {
+    if (token.type === 'op') {
+      endCommand();
+      if (token.value === '|' || token.value === '|&') {
+        if (candidate !== null) texts.push(...candidate);
+        texts.push(...grouped);
+        candidate = null;
+        grouped = [];
+      } else if (token.value === '(') depth += 1;
+      else if (token.value === ')') depth = Math.max(0, depth - 1);
+    } else if (token.type === 'word') {
+      const text = decodedWordValue(token, source);
+      if (words.length === 0 && text === '{') depth += 1;
+      else if (words.length === 0 && text === '}') depth = Math.max(0, depth - 1);
+      else words.push(text);
+    }
+  }
+  return texts;
+}
+
+// The texts that echo or printf writes for its words (the first word names the command, a path such as /bin/echo counts by its last part),
+// or null for another command. echo drops its leading -n, -e and -E options and writes its arguments joined by spaces, with escapes read;
+// printf writes its format with each conversion taking the next argument, and repeats the format while arguments remain. The arguments are
+// also returned on their own, so a text read word by word is not missed. Escapes are read as an interpreting shell (dash echo, echo -e, printf) reads them.
+function printedTexts(words) {
+  const name = words[0].split('/').pop();
+  const args = words.slice(1);
+  if (name === 'echo') {
+    let start = 0;
+    while (start < args.length && /^-[neE]+$/.test(args[start])) start += 1;
+    const rest = args.slice(start);
+    return [unescapeText(rest.join(' ')), ...rest];
+  }
+  if (name === 'printf') {
+    if (args.length === 0) return [];
+    const format = args[0];
+    const values = args.slice(1);
+    let out = '';
+    let next = 0;
+    let consumed;
+    do {
+      const before = next;
+      for (let k = 0; k < format.length; k += 1) {
+        const char = format[k];
+        if (char === '\\' && k + 1 < format.length) {
+          out += unescapeChar(format[k + 1]);
+          k += 1;
+        } else if (char === '%' && k + 1 < format.length) {
+          const conversion = format[k + 1];
+          k += 1;
+          if (conversion === '%') out += '%';
+          else if ('sbdqc'.includes(conversion)) {
+            out += values[next] ?? '';
+            next += 1;
+          } else out += `%${conversion}`;
+        } else out += char;
+      }
+      consumed = next > before;
+    } while (consumed && next < values.length);
+    return [out, ...values];
+  }
+  return null;
+}
+
+// The character a backslash escape stands for in echo or printf output; an unknown escape stands for its character.
+function unescapeChar(char) {
+  const escapes = { n: '\n', t: '\t', r: '\r', a: '\x07', b: '\b', f: '\f', v: '\v' };
+  return escapes[char] ?? char;
+}
+
+function unescapeText(text) {
+  return text.replace(/\\(.)/gs, (_, char) => unescapeChar(char));
 }
 
 // The pipelines of a token list, each a run of its tokens. A pipeline ends at a list operator (LIST_ENDS) or at a newline outside a group ( ) or { }.
@@ -2613,7 +2881,10 @@ function parsedDestructiveLabel(command, seen = new Set(), inherited = new Map()
 // The snapshot of a destructive command's target. Push changes no tree and is not snapshotted. A branch deletion keeps the tips of the
 // branches (branch-tips.json), not the tree. Any other label keeps the tree: the tracked changes, diff.patch, and the untracked files the
 // command would remove.
-function snapshotTarget(target, directory, cleanLabel) {
+function snapshotTarget(target, directory, cleanLabel, deadline) {
+  // The snapshots of a line share one time budget: one that starts after it is spent copies nothing and says so.
+  const budgetMs = deadline - Date.now();
+  if (budgetMs <= 0) return { path: null, stashRef: null, snapshotComplete: false, incompleteReasons: ['budget'] };
   if (target.label === LABELS.forceDelete) {
     const dir = target.targetUncertain ? directory : target.dir;
     const branches = (target.gitArgs ?? []).filter((arg) => arg !== '--' && !arg.startsWith('-'));
@@ -2623,11 +2894,91 @@ function snapshotTarget(target, directory, cleanLabel) {
     if (path === null) reasons.push('no-repository');
     return { path, stashRef: null, snapshotComplete: reasons.length === 0, incompleteReasons: reasons };
   }
+  if (target.label === LABELS.stashRemove) {
+    // git stash drop and clear remove the entries they name (every entry for clear): the commit of each entry is what the snapshot keeps.
+    const refs = stashRefsOf(target);
+    if (refs === null) return { path: null, stashRef: null, snapshotComplete: false, incompleteReasons: ['target-unknown'] };
+    const path = preserveRefTips(target.dir, refs);
+    return { path, stashRef: null, snapshotComplete: path !== null, incompleteReasons: path === null ? ['no-repository'] : [] };
+  }
+  if (target.label === LABELS.branchOverwrite) {
+    // git branch -f, -M or -C overwrites the branch it names: the tip of that branch is what the snapshot keeps.
+    const name = overwrittenBranch(target.gitArgs);
+    if (name === null || target.targetUncertain || !LITERAL_PATH.test(name)) {
+      return { path: null, stashRef: null, snapshotComplete: false, incompleteReasons: ['target-unknown'] };
+    }
+    const path = preserveBranchTips(target.dir, [name]);
+    return { path, stashRef: null, snapshotComplete: path !== null, incompleteReasons: path === null ? ['no-repository'] : [] };
+  }
+  if (target.label === LABELS.worktreeForce) {
+    // git worktree remove --force deletes the work tree it names, not the directory it runs in: that work tree is what the snapshot copies.
+    const path = worktreePathOf(target);
+    if (path === null) return { path: null, stashRef: null, snapshotComplete: false, incompleteReasons: ['target-unknown'] };
+    return preserveDirtyWorktree(resolve(target.dir, path), {
+      maxBytes: preserveMaxBytesFromEnv(process.env.OMC_PRESERVE_MAX_BYTES),
+      budgetMs,
+    });
+  }
   return preserveDirtyWorktree(target.targetUncertain ? directory : target.dir, {
     maxBytes: preserveMaxBytesFromEnv(process.env.OMC_PRESERVE_MAX_BYTES),
     cleanArgs: cleanLabel && target.gitArgs ? target.gitArgs : undefined,
     targetUncertain: target.targetUncertain,
+    budgetMs,
   });
+}
+
+const STASH_SELECTOR = /^stash@\{\d+\}$/;
+
+// The refs of every stash entry, for a drop or a clear: a drop removes the entry it names, and the entries after it shift, so a second drop in
+// the same line can remove another entry (git stash drop && git stash drop). The selector of a drop must be read as written; null when it is not,
+// or when the entries cannot be listed.
+function stashRefsOf(target) {
+  if (target.targetUncertain) return null;
+  const args = target.gitArgs ?? [];
+  if (args[0] !== 'clear') {
+    const word = args.slice(1).find((arg) => !arg.startsWith('-')) ?? 'stash@{0}';
+    const selector = /^\d+$/.test(word) ? `stash@{${word}}` : word;
+    if (!STASH_SELECTOR.test(selector)) return null;
+  }
+  const selectors = stashSelectors(target.dir);
+  return selectors === null ? null : Object.fromEntries(selectors.map((selector) => [selector, selector]));
+}
+
+// The branch that git branch -f, -M or -C overwrites: the first word that is not an option, or with -M or -C (which take two names, old and
+// new) the second. Null when the command names no branch.
+// Whether a word of git branch moves or copies a branch: -m, -M, -c or -C in a short cluster, or --move, --copy and their prefixes. A -u takes the
+// rest of its cluster as the upstream, so the letters after it are not read.
+function isBranchMoveOption(arg) {
+  if (arg.startsWith('--')) return arg.length > 2 && ('--move'.startsWith(arg) || '--copy'.startsWith(arg));
+  return /^-[^-]+$/.test(arg) && /[mMcC]/.test(arg.split('u')[0]);
+}
+
+// The index in args of the branch that git branch -f, -M or -C overwrites (the new name of a move), -1 when args name no branch.
+function overwrittenBranchIndex(args) {
+  const names = (args ?? []).flatMap((arg, index) => (arg !== '--' && !arg.startsWith('-') ? [index] : []));
+  if (names.length === 0) return -1;
+  const moves = (args ?? []).some(isBranchMoveOption);
+  return moves && names.length >= 2 ? names[1] : names[0];
+}
+
+function overwrittenBranch(args) {
+  const at = overwrittenBranchIndex(args);
+  return at === -1 ? null : args[at];
+}
+
+// Whether git branch -f, -M or -C can overwrite a branch of the target: false only when git says the branch it names does not exist.
+function branchMayExist(target) {
+  const name = overwrittenBranch(target.gitArgs);
+  if (name === null || target.targetUncertain || !LITERAL_PATH.test(name)) return true;
+  return branchPresence(target.dir, name) !== 'absent';
+}
+
+// The path of the work tree that git worktree remove names (the last word after remove that is not an option), or null when that path is not
+// read as written or the directory of the command is not known.
+function worktreePathOf(target) {
+  const words = (target.gitArgs ?? []).slice(1).filter((arg) => arg !== '--' && !arg.startsWith('-'));
+  const path = words.at(-1);
+  return path !== undefined && !target.targetUncertain && LITERAL_PATH.test(path) ? path : null;
 }
 
 // The verdict on the bash commands of a hook input: { deny } with the text that refuses the first refused command, { note } with the
@@ -2665,9 +3016,10 @@ async function commandVerdict(command, payload, guard, preserve) {
     activePrFlow = prFlow;
   }
 
-  const target = destructiveCommandLabel(command, directory);
-  if (!target) return null;
-  const { label } = target;
+  // git branch -f, -M and -C refuse only when the branch they overwrite exists or cannot be checked: a new name loses nothing.
+  const targets = destructiveCommandTargets(command, directory).filter((target) => target.label !== LABELS.branchOverwrite || branchMayExist(target));
+  if (targets.length === 0) return null;
+  const { label } = targets[0];
 
   let activeMode = null;
   if (guard === '1') activeMode = 'explicit';
@@ -2675,20 +3027,24 @@ async function commandVerdict(command, payload, guard, preserve) {
     const sessionId = typeof data.session_id === 'string' ? data.session_id : undefined;
     activeMode = await activeUnattendedMode(directory, sessionId);
   }
-  // A push and a commit are never snapshotted: neither discards work (a push publishes history, a commit records the index).
-  const snapshot =
-    preserve === 'off' || label === LABELS.push || HOOK_LABELS.has(label) ? null : snapshotTarget(target, directory, label === LABELS.clean);
-  const incomplete = snapshot !== null && !snapshot.snapshotComplete ? snapshot.incompleteReasons.join(', ') : null;
-  if (preserve === 'require' && incomplete !== null) {
+  // The verdict is taken before any snapshot: a refused command makes no copy of the worktree.
+  if (activeMode !== null && guard !== '0') {
+    return { deny: `${guardMessage(label, activeMode === 'explicit' ? null : activeMode)}\n` };
+  }
+  // A push and a hook-bypass commit are never snapshotted: neither discards work. Every other destructive command of the line keeps its own copy.
+  const deadline = Date.now() + LINE_BUDGET_MS;
+  const snapshotted = targets.filter((target) => target.label !== LABELS.push && !HOOK_LABELS.has(target.label));
+  const snapshots = preserve === 'off' ? [] : snapshotted.map((target) => snapshotTarget(target, directory, target.label === LABELS.clean, deadline));
+  // The refusal names the target whose copy is incomplete, not the first target of the line (a push is never copied).
+  const failed = snapshots.findIndex((snapshot) => !snapshot.snapshotComplete);
+  if (preserve === 'require' && failed !== -1) {
     return {
-      deny: `Git guardrail: blocked "${label}" because its snapshot of the dirty worktree is incomplete (${incomplete}). Free the space or the time, or run it without OMC_PRESERVE_DIRTY=require.\n`,
+      deny: `Git guardrail: blocked "${snapshotted[failed].label}" because its snapshot of the dirty worktree is incomplete (${snapshots[failed].incompleteReasons.join(', ')}). Free the space or the time, or run it without OMC_PRESERVE_DIRTY=require.\n`,
     };
   }
-  if (activeMode !== null && guard !== '0') {
-    const note = snapshot?.path ? `\n${preservedNote(snapshot)}` : '';
-    return { deny: `${guardMessage(label, activeMode === 'explicit' ? null : activeMode)}${note}\n` };
-  }
-  return snapshot?.path ? { note: preservedNote(snapshot) } : null;
+  // Two targets of one copy share its note: the same text is written once.
+  const notes = [...new Set(snapshots.filter((snapshot) => snapshot.path || !snapshot.snapshotComplete).map((snapshot) => preservedNote(snapshot)))];
+  return notes.length > 0 ? { note: notes.join('\n') } : null;
 }
 
 async function main() {
@@ -2718,8 +3074,17 @@ async function main() {
 }
 
 function preservedNote(snapshot) {
+  const reasons = snapshot.incompleteReasons.join(', ');
+  // When the target is unknown, no copy of the command's target exists: a copy of another directory is not the target, and the note says so.
+  if (snapshot.incompleteReasons.includes('target-unknown')) {
+    return snapshot.path
+      ? `The target of the command was not preserved (${reasons}). The copy at ${snapshot.path} does not hold the target.`
+      : `The target of the command was not preserved (${reasons}).`;
+  }
+  if (!snapshot.path) return `Dirty worktree not preserved (${reasons}).`;
   const ref = snapshot.stashRef ? ` (stash ref ${snapshot.stashRef})` : '';
-  return `Dirty worktree preserved at ${snapshot.path}${ref}.`;
+  const note = `Dirty worktree preserved at ${snapshot.path}${ref}.`;
+  return snapshot.snapshotComplete ? note : `${note} The copy is incomplete (${reasons}): it does not hold all of the dirty worktree.`;
 }
 
 // Entry-point check: importing this module (the delivery check reads commandLabels) must not run the guard or read stdin.
