@@ -135,7 +135,12 @@ function guardProviderPlatform(provider) {
 function windowsInvocation(provider, binary, args) {
   const file = SHOULD_USE_WINDOWS_SHELL && provider !== 'antigravity' ? findWindowsCommand(binary) : null;
   if (file === null) return { file: binary, args, windowsVerbatimArguments: false };
-  return commandInvocation(file, args);
+  try {
+    return commandInvocation(file, args);
+  } catch (error) {
+    // The message names the characters only: the prompt itself is never printed.
+    throw new Error(`[ask-${provider}] ${error.message}. ${provider} starts through cmd.exe on Windows, so its prompt cannot hold these characters (see omc ask in the README).`);
+  }
 }
 
 function ensureBinary(provider, binary) {

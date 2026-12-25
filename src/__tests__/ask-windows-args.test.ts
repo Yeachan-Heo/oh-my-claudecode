@@ -32,7 +32,7 @@ describe('omc ask provider invocation on Windows', () => {
 
   it('a prompt cmd.exe cannot carry unchanged is refused before anything starts', () => {
     const args = buildProviderArgs('cursor', 'say "hi"');
-    expect(() => commandInvocation(SHIM, args, { platform: 'win32', comspec: CMD })).toThrow(/cannot pass/);
+    expect(() => commandInvocation(SHIM, args, { platform: 'win32', comspec: CMD })).toThrow('cannot pass an argument through cmd.exe: it holds a double quote');
   });
 
   it('doubles the backslashes that end an argument, so the closing quote is not read as escaped', () => {

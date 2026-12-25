@@ -18,8 +18,15 @@ const NODE_SHEBANG = /^#!\s*(?:\S*\/)?(?:env\s+(?:-S\s+)?)?node\s*$/;
 const SHIM_TARGET = /"%(?:~dp0|dp0%)\\([^"]+)"/gi;
 // cmd.exe reads these even inside double quotes: a percent sign expands a variable, a bang does when delayed expansion is on
 // (a registry setting), and a double quote ends the argument. A Windows file name cannot hold a double quote, so a path with one
-// is refused as well. A line break or a NUL is refused too, since it ends the command line.
-const UNSAFE_FOR_CMD = /[\r\n\0"%!]/;
+// is refused as well. A line break or a NUL is refused too, since it ends the command line. The message names the character only,
+// never the text, since the text may be a prompt.
+const UNSAFE_FOR_CMD = [
+  [/[\r\n]/, 'a line break'],
+  [/\0/, 'a NUL character'],
+  [/"/, 'a double quote'],
+  [/%/, 'a percent sign'],
+  [/!/, 'a bang'],
+];
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -90,7 +97,8 @@ export function binScriptOf(shim) {
 // One argument for cmd.exe. Inside double quotes cmd.exe reads & | < > ( ) ^ and spaces as text, so the argument is only quoted.
 // The program that receives the line reads a backslash right before the closing quote as an escaped quote, so that run is doubled.
 function quoteForCmd(arg) {
-  if (UNSAFE_FOR_CMD.test(arg)) throw new Error(`cannot pass ${JSON.stringify(arg)} through cmd.exe`);
+  const found = UNSAFE_FOR_CMD.filter(([pattern]) => pattern.test(arg)).map(([, name]) => name);
+  if (found.length > 0) throw new Error(`cannot pass an argument through cmd.exe: it holds ${found.join(', ')}`);
   return `"${arg.replace(/\\+$/, (run) => run + run)}"`;
 }
 
