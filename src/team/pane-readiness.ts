@@ -564,12 +564,25 @@ const CHOICE_DIALOG_LINE = /^\s*(?:[│┃║▌▐▏▕╎┆┊]\s*)?❯\s*\d
 // The agent's input field is drawn inside a box, or directly under a horizontal rule. A shell prompt has neither.
 const INPUT_BOX_LINE = /^\s*[│┃║▌▐▏▕╎┆┊]/u;
 const INPUT_RULE_LINE = /^\s*[─━]{5,}/u;
+// Codex and Cursor draw their input without a frame, after a glyph that no shell prompt uses.
+const BARE_INPUT_GLYPH_LINE = /^\s*[›→]/u;
+// The footer of an ask-user-question dialog.
+const ASK_USER_QUESTION_FOOTER_LINE = /^Enter to select\b.*\bEsc to cancel\s*$/u;
+
+// An ask-user-question dialog: a numbered choice above its footer, and no input line drawn below the footer.
+function askUserQuestionDialogIsOpen(lines: readonly string[]): boolean {
+  const footer = lines.findLastIndex((line) => ASK_USER_QUESTION_FOOTER_LINE.test(line));
+  if (footer < 0) return false;
+  if (!lines.slice(0, footer).some((line) => CHOICE_DIALOG_LINE.test(line))) return false;
+  return !lines.slice(footer + 1).some((line) => LEGACY_IDLE_PROMPT_LINE.test(line));
+}
 
 /**
- * Whether a chat reply may be typed into this pane. The agent's own input field must be among the last drawn
- * lines, no trust prompt or startup status line may be drawn, and no choice dialog may be open unless the reply
- * answers an ask-user-question dialog. A word such as "loading" counts only on a status line, and an old prompt
- * line higher on the screen does not count.
+ * Whether a chat reply may be typed into this pane. The agent's input field is the last prompt line drawn, and it
+ * must be framed: inside a box, under a horizontal rule, or a bare Codex or Cursor glyph. No trust prompt or
+ * startup status line may be drawn, and no choice dialog may be drawn below the prompt. An ask-user-question
+ * dialog (its choices above the "Enter to select" footer) is accepted only when the reply answers it. A word such
+ * as "loading" counts only on a status line.
  */
 export function paneAcceptsReply(
   captured: string,
@@ -578,12 +591,16 @@ export function paneAcceptsReply(
 ): boolean {
   const signals = observePane(captured, provider);
   if (signals.trust || signals.startupStatus) return false;
-  const tail = paneLines(captured).filter((line) => line.trim() !== '').slice(-8);
-  const prompt = tail.findLastIndex((line) => patternsFor(provider).idlePromptLine.test(line));
+  const lines = paneLines(captured);
+  if (askUserQuestion && askUserQuestionDialogIsOpen(lines)) return true;
+  const prompt = lines.findLastIndex((line) => patternsFor(provider).idlePromptLine.test(line));
   if (prompt < 0) return false;
-  const framed =
-    INPUT_BOX_LINE.test(tail[prompt]!) ||
-    INPUT_RULE_LINE.test(tail[prompt - 1] ?? '') ||
-    (askUserQuestion && CHOICE_DIALOG_LINE.test(tail[prompt]!));
-  return framed && (askUserQuestion || !tail.some((line) => CHOICE_DIALOG_LINE.test(line)));
+  // A choice drawn below the last prompt is a dialog that replaced the input field.
+  if (lines.slice(prompt + 1).some((line) => CHOICE_DIALOG_LINE.test(line))) return false;
+  const input = lines[prompt]!;
+  return (
+    INPUT_BOX_LINE.test(input) ||
+    INPUT_RULE_LINE.test(lines[prompt - 1] ?? '') ||
+    BARE_INPUT_GLYPH_LINE.test(input)
+  );
 }

@@ -74,7 +74,9 @@ Reply listening is off by default. It is enabled by `OMC_REPLY_ENABLED=true` or 
   in the update to learn your id.
 - A reply is typed only into the agent's input field. A trust prompt, a choice dialog (`❯ 1. Yes`, `Esc to cancel`) or a
   startup status line refuses it. The exception is an ask-user-question dialog, which the reply answers. A refused reply
-  is logged and the chat is not told yet.
+  is logged. A Telegram chat is told to send the reply again when the agent is idle. After an `unconfirmed` send, part
+  of the reply may already be typed, so the chat is told to check the agent's panel first. Discord and Slack chats are
+  not told yet.
 
 ## Adapters
 
