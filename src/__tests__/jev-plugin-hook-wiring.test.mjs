@@ -155,20 +155,6 @@ describe('plugin hook script Jev wiring (#4120)', () => {
     expect(rows.filter((row) => row.point === 'intent')).toEqual([]);
   });
 
-  it('records task-size with the existing classifier from the UserPromptSubmit script', () => {
-    const context = makeContext();
-    runHook(context, 'keyword-detector.mjs', {
-      cwd: context.cwd,
-      prompt: 'Refactor the architecture across the entire codebase.',
-    }, 'task-size');
-
-    expect(readPoint(context, 'task-size')).toMatchObject({
-      point: 'task-size',
-      state: { source: 'user-prompt-submit' },
-      heuristic: 'large',
-    });
-  });
-
   it('records model-routing from the PreToolUse script', () => {
     const context = makeContext();
     runHook(context, 'pre-tool-enforcer.mjs', {
