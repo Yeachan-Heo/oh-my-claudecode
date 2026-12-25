@@ -1,6 +1,6 @@
 ---
 name: remember
-description: "Review reusable project knowledge; decide what goes to Claude Code auto memory, project memory, notepad, CLAUDE.md, or durable docs."
+description: "Route knowledge to auto memory, project memory, notepad, CLAUDE.md, or durable docs."
 ---
 
 # Remember
