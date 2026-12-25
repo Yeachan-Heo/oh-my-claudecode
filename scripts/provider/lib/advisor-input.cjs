@@ -675,11 +675,29 @@ function maskSecrets(text) {
 
 // File masks (maskFileSecrets) are separate from maskSecrets: maskSecrets also serves text that is not a file, and its rules match ordinary words
 // such as `sk-` inside `task-size-...` or `bearer authentication`.
-const PEM_BLOCK_PATTERN = /-----BEGIN [A-Za-z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Za-z ]*PRIVATE KEY-----/g;
+// The label may carry a prefix and a suffix (`-----BEGIN PGP PRIVATE KEY BLOCK-----`).
+const KEY_BLOCK_BEGIN = /-----BEGIN [A-Za-z ]{0,100}PRIVATE KEY[A-Za-z ]{0,100}-----/g;
+const KEY_BLOCK_END = /-----END [A-Za-z ]{0,100}PRIVATE KEY[A-Za-z ]{0,100}-----/g;
+// Masks each private key block that has its END line. A BEGIN line alone, such as a string in source code, stays. Each search goes on
+// from the last match, so the time is linear in the length of the text.
+function maskKeyBlocks(text) {
+  let out = '';
+  let from = 0;
+  KEY_BLOCK_BEGIN.lastIndex = 0;
+  for (let begin = KEY_BLOCK_BEGIN.exec(text); begin; begin = KEY_BLOCK_BEGIN.exec(text)) {
+    KEY_BLOCK_END.lastIndex = KEY_BLOCK_BEGIN.lastIndex;
+    if (!KEY_BLOCK_END.test(text)) break;
+    out += `${text.slice(from, begin.index)}[REDACTED]`;
+    from = KEY_BLOCK_END.lastIndex;
+    KEY_BLOCK_BEGIN.lastIndex = from;
+  }
+  return out + text.slice(from);
+}
 const CODE_FILE = /\.(?:[cm]?[jt]sx?|c|cc|cpp|cs|go|h|hpp|java|kt|md|php|py|rb|rs|sh|swift|vue|svelte|bash|zsh|ps1|lua|scala)$/i;
-// `key$` names a key such as `signing_key`; `(?:^|[_.-])key(?:[_.-]|$)` names a key with KEY as a word part (PRIVATE_KEY_B64, R2_ACCESS_KEY_ID).
-const CONFIG_SECRET_KEY = /password|passwd|secret|token|_auth|api_?key|key$|(?:^|[_.-])key(?:[_.-]|$)/i;
-const FILE_AUTH_HEADER_PATTERN = /(\bauthorization["']?\]?\s*[:=]\s*["']?bearer\s+)[A-Za-z0-9._~+/=-]{20,}/gi;
+// `key$` names a key such as `signing_key`, `apiKey` or `accesskey`, but not an ordinary word that ends in key;
+// `(?:^|[_.-])key(?:[_.-]|$)` names a key with KEY as a word part (PRIVATE_KEY_B64, R2_ACCESS_KEY_ID).
+const CONFIG_SECRET_KEY = /password|passwd|secret|token|_auth|api_?key|(?<!(?:^|[_.-])(?:mon|tur|don|hoc|joc|whis|hot))key$|(?:^|[_.-])key(?:[_.-]|$)/i;
+const FILE_AUTH_HEADER_PATTERN = /(\bauthorization["']?\]?\s*[:=]\s*["']?(?:bearer|basic)\s+)[A-Za-z0-9._~+/=-]{20,}/gi;
 const FILE_NAME_VALUE_PATTERN = /((?:^|[+\- \t])[A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD)[A-Za-z0-9_]*\s*=\s*)(["']?)(\S{12,})\2(\s*)$/gm;
 // A value looks like a credential when it has only token characters and isCredentialValue accepts it: a regex or code such as
 // `/^[0-9a-f]{64}$/;` has other characters and stays.
@@ -703,7 +721,7 @@ function maskConfigLine(line) {
 // value looks like a credential. Any other file (a configuration file, a file with an unknown name or without an extension) masks the whole value of a
 // line whose key names a secret, whatever the value looks like.
 function maskFileSecrets(text, file) {
-  let s = String(text ?? '').replace(PEM_BLOCK_PATTERN, '[REDACTED]');
+  let s = maskKeyBlocks(String(text ?? ''));
   s = maskCredentialShapesExceptBearer(s);
   s = s.replace(FILE_AUTH_HEADER_PATTERN, '$1[REDACTED]');
   if (CODE_FILE.test(basename(file))) {
