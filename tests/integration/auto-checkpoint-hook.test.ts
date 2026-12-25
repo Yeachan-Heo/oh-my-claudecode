@@ -6,6 +6,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -14,6 +15,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   createCheckpoint,
   listCheckpoints,
+  recordTurnPoint,
   rollbackToCheckpoint,
 } from '../../src/features/checkpoint/index.js';
 import { AUTO_CHECKPOINT_FILTER_NOTICE, AUTO_CHECKPOINT_TIMEOUT_NOTICE, onPreTool, onTurn } from '../../scripts/lib/auto-checkpoint.mjs';
@@ -346,8 +348,53 @@ describe('automatic checkpoints: whole-tree rollback, index, merges, filters, se
       expect(autoCheckpointsOn(home, {})).toBe(false);
       expect(autoCheckpointsOn(join(home, 'sub'), {})).toBe(false);
       expect(autoCheckpointsOn(home, { OMC_AUTO_CHECKPOINT: '1' })).toBe(false);
-      expect(() => createCheckpoint(home, 'manual')).toThrow(/refusing to checkpoint/);
+      // A manual point, a list and a rollback in the home directory work as in any repository; only the automatic point is refused.
+      expect(createCheckpoint(home, 'manual')).toMatch(/^[0-9a-f]{12}$/);
+      expect(() => recordTurnPoint(home, 's1', 1, 'auto t1 s1/main: fix bug')).toThrow(/refusing an automatic checkpoint/);
       expect(autoCheckpointsOn(project, {})).toBe(true);
+    } finally {
+      if (previous === undefined) delete process.env.HOME;
+      else process.env.HOME = previous;
+    }
+  });
+
+  it('takes no automatic checkpoint when the repository filter comes from include.path or from a worktree config, and says so once', async () => {
+    for (const source of ['include', 'worktree'] as const) {
+      const dir = gitRepo();
+      writeFileSync(join(dir, '.gitattributes'), '* filter=plain\n');
+      git(dir, ['add', '.gitattributes']);
+      git(dir, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'attributes']);
+      if (source === 'include') {
+        writeFileSync(join(dir, '.git', 'extra.cfg'), '[filter "plain"]\n\tclean = cat\n');
+        git(dir, ['config', 'include.path', 'extra.cfg']);
+      } else {
+        git(dir, ['config', 'extensions.worktreeConfig', 'true']);
+        git(dir, ['config', '--worktree', 'filter.plain.clean', 'cat']);
+      }
+      const stateDir = tempDir('omc-auto-state-');
+      await onTurn({ sessionId: 's1', prompt: 'fix bug', cwd: dir, stateDir });
+      const first = await onPreTool({ sessionId: 's1', toolName: 'Write', agentId: 'ag1', cwd: dir, stateDir });
+      await onTurn({ sessionId: 's1', prompt: 'again', cwd: dir, stateDir });
+      const second = await onPreTool({ sessionId: 's1', toolName: 'Write', agentId: 'ag1', cwd: dir, stateDir });
+
+      expect(first).toBe(AUTO_CHECKPOINT_FILTER_NOTICE);
+      expect(second).toBeUndefined();
+      expect(listCheckpoints(dir)).toHaveLength(0);
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('takes no automatic checkpoint in a repository that a link to the home directory reaches', () => {
+    const real = gitRepo();
+    mkdirSync(join(real, 'proj'));
+    const link = join(tempDir('omc-auto-link-'), 'home');
+    symlinkSync(real, link);
+    const previous = process.env.HOME;
+    process.env.HOME = link;
+    try {
+      expect(autoCheckpointsOn(join(real, 'proj'), {})).toBe(false);
+      expect(autoCheckpointsOn(join(link, 'proj'), { OMC_AUTO_CHECKPOINT: '1' })).toBe(false);
+      expect(() => recordTurnPoint(join(real, 'proj'), 's1', 1, 'auto t1 s1/main: fix bug')).toThrow(/refusing an automatic checkpoint/);
+      expect(createCheckpoint(join(real, 'proj'), 'manual')).toMatch(/^[0-9a-f]{12}$/);
     } finally {
       if (previous === undefined) delete process.env.HOME;
       else process.env.HOME = previous;
