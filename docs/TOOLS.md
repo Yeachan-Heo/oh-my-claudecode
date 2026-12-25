@@ -544,6 +544,8 @@ ast_grep_search(pattern="const [$STATE, $SETTER] = useState($INIT)", lang="tsx")
 ast_grep_search(pattern="try { $$$ } catch($ERR) { $$$ }", lang="typescript")
 ```
 
+A directory search has a 20-second time budget. When it is reached, the output says `... (time limit reached; results may be incomplete)` and tells you to narrow `path`, so a `No matches found` line is not mistaken for a complete search. A result cut by `maxResults` says `Showing the first N match(es) (result limit reached; ...)`.
+
 #### `ast_grep_replace`
 
 Replaces code using structural AST patterns.
@@ -558,6 +560,8 @@ ast_grep_replace(
 ```
 
 > **Always run with `dryRun=true` first to review changes before applying.**
+
+The same 20-second time budget applies to the directory walk and the file scan. When it is reached, the output names the number of files searched and says that results may be incomplete.
 
 When applying (`dryRun=false`), a file that cannot be written safely is reported as `Failed to write <file>: <reason>` and is not counted as replaced. Files are refused when they are not writable, or when they have other hard links (the write would split them). The new content is written to a new file that replaces the old one, so file watchers see a rename rather than a change, and the file keeps its mode and owner. On Windows, when the rename is refused because another process holds the file open, the content is written into the existing file instead and the file is listed as `Written in place (rename refused)`.
 
