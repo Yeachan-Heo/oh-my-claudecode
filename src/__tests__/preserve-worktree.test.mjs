@@ -1,13 +1,18 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { Buffer } from 'node:buffer';
 import process from 'node:process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { mkdirSync as makeDir, readdirSync as listDir } from 'node:fs';
-import { preserveDirtyWorktree, prunePreserved, unquoteGitPath } from '../../scripts/lib/preserve-worktree.mjs';
+import {
+  preserveDirtyWorktree,
+  preserveMaxBytesFromEnv,
+  prunePreserved,
+  unquoteGitPath,
+} from '../../scripts/lib/preserve-worktree.mjs';
 
 const created = [];
 afterAll(() => {
@@ -278,6 +283,70 @@ describe('preserveDirtyWorktree', () => {
     expect(readFileSync(join(result.path, 'untracked', 'ignored.log'), 'utf8')).toBe('ignored\n');
   });
 
+  it('copies untracked files before ignored ones when the byte limit runs out', () => {
+    const repo = makeRepo();
+    writeFileSync(join(repo, '.gitignore'), 'aaa/\n');
+    git(repo, ['add', '.gitignore']);
+    git(repo, ['commit', '-q', '-m', 'ignore']);
+    mkdirSync(join(repo, 'aaa'));
+    writeFileSync(join(repo, 'aaa', '1.bin'), Buffer.alloc(600, 1));
+    writeFileSync(join(repo, 'zzz.txt'), Buffer.alloc(600, 2));
+
+    const result = preserveDirtyWorktree(repo, { commonDirOf: repo, cleanArgs: ['-fdx'], maxBytes: 1000 });
+
+    expect(existsSync(join(result.path, 'untracked', 'zzz.txt'))).toBe(true);
+    expect(existsSync(join(result.path, 'untracked', 'aaa', '1.bin'))).toBe(false);
+    expect(result.snapshotComplete).toBe(false);
+    expect(result.incompleteReasons).toContain('max-bytes');
+    expect(result.incompleteReasons).toContain('ignored-omitted');
+    const manifest = JSON.parse(readFileSync(join(result.path, 'manifest.json'), 'utf8'));
+    expect(manifest.untracked).toContainEqual(
+      expect.objectContaining({ path: 'aaa/1.bin', ignored: true, copied: false, reason: 'max-bytes' }),
+    );
+  });
+
+  (process.platform === 'win32' ? it.skip : it)(
+    'gives snapshot directories mode 0700, copied and written files mode 0600, and keeps the owner execute bit',
+    () => {
+      const repo = makeRepo();
+      writeFileSync(join(repo, 'tracked.txt'), 'two\n');
+      mkdirSync(join(repo, 'dir'));
+      writeFileSync(join(repo, 'dir', 'a.txt'), 'a\n');
+      writeFileSync(join(repo, 'run.sh'), '#!/bin/sh\n');
+      chmodSync(join(repo, 'run.sh'), 0o755);
+
+      const result = preserveDirtyWorktree(repo, { commonDirOf: repo });
+      const mode = (path) => statSync(path).mode & 0o777;
+
+      expect(mode(result.path)).toBe(0o700);
+      expect(mode(join(result.path, 'untracked'))).toBe(0o700);
+      expect(mode(join(result.path, 'untracked', 'dir'))).toBe(0o700);
+      expect(mode(join(result.path, 'untracked', 'dir', 'a.txt'))).toBe(0o600);
+      expect(mode(join(result.path, 'untracked', 'run.sh'))).toBe(0o700);
+      expect(mode(join(result.path, 'diff.patch'))).toBe(0o600);
+      expect(mode(join(result.path, 'manifest.json'))).toBe(0o600);
+    },
+  );
+
+  it('skips an ignored node_modules inside a nested repository and reports it as skipped', () => {
+    const repo = makeRepo();
+    const nested = join(repo, 'sub');
+    mkdirSync(nested);
+    git(nested, ['init', '-q']);
+    writeFileSync(join(nested, '.gitignore'), 'node_modules/\n');
+    mkdirSync(join(nested, 'node_modules'));
+    writeFileSync(join(nested, 'node_modules', 'n.js'), 'x\n');
+    writeFileSync(join(nested, 'keep.txt'), 'kept\n');
+    writeFileSync(join(repo, 'new.txt'), 'untracked\n');
+
+    const result = preserveDirtyWorktree(repo, { commonDirOf: repo, skipIgnoredDirs: ['node_modules'] });
+
+    expect(readFileSync(join(result.path, 'untracked', 'sub', 'keep.txt'), 'utf8')).toBe('kept\n');
+    expect(existsSync(join(result.path, 'untracked', 'sub', 'node_modules'))).toBe(false);
+    expect(result.skipped).toContain('sub/node_modules');
+    expect(result.snapshotComplete).toBe(true);
+  });
+
   it('reports an exhausted budget as an incomplete snapshot', () => {
     const repo = makeRepo();
     writeFileSync(join(repo, 'new.txt'), 'untracked\n');
@@ -327,6 +396,132 @@ describe('preserveDirtyWorktree', () => {
 
     expect(readFileSync(join(result.path, 'plain', 'a.txt'), 'utf8')).toBe('kept\n');
     expect(result.snapshotComplete).toBe(true);
+  });
+
+  it('orders the files of a nested repository by its own ignore rules before the byte limit', () => {
+    const repo = makeRepo();
+    const sub = join(repo, 'sub');
+    mkdirSync(sub);
+    git(sub, ['init', '-q']);
+    writeFileSync(join(sub, '.gitignore'), '*.bin\n');
+    writeFileSync(join(sub, 'a.bin'), 'a'.repeat(40));
+    writeFileSync(join(sub, 'z.txt'), 'z'.repeat(30));
+
+    const result = preserveDirtyWorktree(repo, { commonDirOf: repo, maxBytes: preserveMaxBytesFromEnv('50') });
+
+    expect(readFileSync(join(result.path, 'untracked', 'sub', 'z.txt'), 'utf8')).toBe('z'.repeat(30));
+    expect(existsSync(join(result.path, 'untracked', 'sub', 'a.bin'))).toBe(false);
+    expect(result.incompleteReasons).toContain('max-bytes');
+    const manifest = JSON.parse(readFileSync(join(result.path, 'manifest.json'), 'utf8'));
+    expect(manifest.untracked).toContainEqual(expect.objectContaining({ path: 'sub/a.bin', copied: false, ignored: true }));
+  });
+
+  it('keeps the history of a nested repository that exists nowhere else, readable from the copy', () => {
+    const repo = makeRepo();
+    const sub = join(repo, 'sub');
+    mkdirSync(sub);
+    git(sub, ['init', '-q']);
+    writeFileSync(join(sub, 'only.txt'), 'only here\n');
+    git(sub, ['add', 'only.txt']);
+    git(sub, ['-c', 'user.name=p', '-c', 'user.email=p@p', 'commit', '-q', '-m', 'only-in-nested-repo']);
+    writeFileSync(join(repo, 'new.txt'), 'untracked\n');
+
+    const result = preserveDirtyWorktree(repo, { commonDirOf: repo });
+
+    expect(result.snapshotComplete).toBe(true);
+    expect(git(join(result.path, 'untracked', 'sub'), ['log', '--format=%s'])).toContain('only-in-nested-repo');
+  });
+
+  it('copies the work-tree file first and marks the snapshot incomplete when the nested history does not fit', () => {
+    const repo = makeRepo();
+    const sub = join(repo, 'sub');
+    mkdirSync(sub);
+    git(sub, ['init', '-q']);
+    writeFileSync(join(sub, 'only.txt'), 'only here\n');
+    git(sub, ['add', 'only.txt']);
+    git(sub, ['-c', 'user.name=p', '-c', 'user.email=p@p', 'commit', '-q', '-m', 'only-in-nested-repo']);
+    writeFileSync(join(repo, 'z.txt'), 'z'.repeat(30));
+
+    const result = preserveDirtyWorktree(repo, { commonDirOf: repo, maxBytes: preserveMaxBytesFromEnv('200') });
+
+    expect(readFileSync(join(result.path, 'untracked', 'z.txt'), 'utf8')).toBe('z'.repeat(30));
+    expect(result.snapshotComplete).toBe(false);
+    expect(result.incompleteReasons).toContain('max-bytes');
+  });
+
+  it('treats the files of a nested repository that the outer repository ignores as ignored, after new work', () => {
+    const repo = makeRepo();
+    writeFileSync(join(repo, '.gitignore'), 'deps/\n');
+    git(repo, ['add', '.gitignore']);
+    git(repo, ['-c', 'user.name=p', '-c', 'user.email=p@p', 'commit', '-q', '-m', 'ignore deps']);
+    const lib = join(repo, 'deps', 'lib');
+    mkdirSync(lib, { recursive: true });
+    git(lib, ['init', '-q']);
+    writeFileSync(join(lib, 'big.dat'), 'a'.repeat(40));
+    writeFileSync(join(repo, 'z.txt'), 'z'.repeat(30));
+
+    const result = preserveDirtyWorktree(repo, { commonDirOf: repo, cleanArgs: ['-ffdx'], maxBytes: preserveMaxBytesFromEnv('50') });
+
+    expect(readFileSync(join(result.path, 'untracked', 'z.txt'), 'utf8')).toBe('z'.repeat(30));
+    expect(existsSync(join(result.path, 'untracked', 'deps', 'lib', 'big.dat'))).toBe(false);
+    expect(result.incompleteReasons).toEqual(expect.arrayContaining(['max-bytes', 'ignored-omitted']));
+  });
+
+  it('keeps the history of a nested repository after git gc, with its empty directories restored', () => {
+    for (const gc of [false, true]) {
+      const repo = makeRepo();
+      const sub = join(repo, 'sub');
+      mkdirSync(sub);
+      git(sub, ['init', '-q']);
+      writeFileSync(join(sub, 'only.txt'), 'only here\n');
+      git(sub, ['add', 'only.txt']);
+      git(sub, ['-c', 'user.name=p', '-c', 'user.email=p@p', 'commit', '-q', '-m', 'only-in-nested-repo']);
+      if (gc) git(sub, ['gc', '-q', '--prune=now']);
+      writeFileSync(join(repo, 'new.txt'), 'untracked\n');
+
+      const result = preserveDirtyWorktree(repo, { commonDirOf: repo });
+
+      expect(result.snapshotComplete).toBe(true);
+      expect(git(join(result.path, 'untracked', 'sub'), ['log', '--format=%s'])).toContain('only-in-nested-repo');
+    }
+  });
+
+  it('copies on past a nested repository whose .git cannot be read, and marks the snapshot incomplete', () => {
+    for (const cleanArgs of [undefined, ['-ffdx']]) {
+      const repo = makeRepo();
+      writeFileSync(join(repo, 'tracked.txt'), 'one\n');
+      git(repo, ['add', 'tracked.txt']);
+      git(repo, ['-c', 'user.name=p', '-c', 'user.email=p@p', 'commit', '-q', '-m', 'tracked']);
+      writeFileSync(join(repo, 'tracked.txt'), 'two\n');
+      const dead = join(repo, 'dead');
+      mkdirSync(dead);
+      writeFileSync(join(dead, '.git'), 'gitdir: /nonexistent/dead\n');
+      writeFileSync(join(dead, 'work.txt'), 'work\n');
+      writeFileSync(join(repo, 'z.txt'), 'z\n');
+
+      const result = preserveDirtyWorktree(repo, { commonDirOf: repo, cleanArgs });
+
+      expect(readFileSync(join(result.path, 'untracked', 'dead', 'work.txt'), 'utf8')).toBe('work\n');
+      expect(readFileSync(join(result.path, 'untracked', 'z.txt'), 'utf8')).toBe('z\n');
+      expect(result.stashRef).not.toBeNull();
+      expect(result.snapshotComplete).toBe(false);
+      expect(result.incompleteReasons).toContain('nested-ignore-unknown');
+      expect(result.incompleteReasons).not.toContain('failed');
+    }
+  });
+
+  it('copies the untracked file of a directory that also holds an ignored file, with a small byte limit', () => {
+    const repo = makeRepo();
+    writeFileSync(join(repo, '.git', 'info', 'exclude'), '*.bin\n');
+    mkdirSync(join(repo, 'mix'));
+    writeFileSync(join(repo, 'mix', 'a.bin'), 'a'.repeat(40));
+    writeFileSync(join(repo, 'mix', 'z.txt'), 'z'.repeat(30));
+
+    for (const cleanArgs of [undefined, ['-fd']]) {
+      const result = preserveDirtyWorktree(repo, { commonDirOf: repo, cleanArgs, maxBytes: preserveMaxBytesFromEnv('50') });
+      expect(readFileSync(join(result.path, 'untracked', 'mix', 'z.txt'), 'utf8')).toBe('z'.repeat(30));
+      expect(existsSync(join(result.path, 'untracked', 'mix', 'a.bin'))).toBe(false);
+    }
   });
 });
 
