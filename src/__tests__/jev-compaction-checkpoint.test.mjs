@@ -65,11 +65,17 @@ describe('the switch and the gates of the checkpoint stage', () => {
     expect(run.seen).toHaveLength(1);
   });
 
-  it('the module only calls the methods complete and fork of $.model: Claude Code refuses to load a module that reads $.model as a value', () => {
+  it('the module and the libraries it imports only call the methods complete and fork of $.model: Claude Code refuses to load a module that reads $.model as a value', () => {
     // `typeof $.model?.complete` made `claude plugin validate` and the 2.1.353 loader reject the whole module (#5668).
-    const source = readFileSync(new URL('../../hooks/jev-compaction.mjs', import.meta.url), 'utf8');
-    const reads = source.split('\n').filter((line) => /\$\.model(?!\.(?:complete|fork)\()/.test(line));
-    expect(reads.filter((line) => !line.trim().startsWith('//'))).toEqual([]);
+    // The loader follows `$` into the functions the module imports, so their files count as well.
+    const moduleUrl = new URL('../../hooks/jev-compaction.mjs', import.meta.url);
+    const source = readFileSync(moduleUrl, 'utf8');
+    const libraries = [...source.matchAll(/^import .* from '(\.\.\/scripts\/lib\/[^']+)';$/gm)].map((match) => new URL(match[1], moduleUrl));
+    expect(libraries.map((url) => url.pathname.split('/').pop())).toContain('jev-step-summary.mjs');
+    for (const text of [source, ...libraries.map((url) => readFileSync(url, 'utf8'))]) {
+      const reads = text.split('\n').filter((line) => /\$\.model(?!\.(?:complete|fork)\()/.test(line));
+      expect(reads.filter((line) => !/^(?:\/\/|\/?\*)/.test(line.trim()))).toEqual([]);
+    }
     expect(source).not.toMatch(/\$(?:\?\.)?\[/);
   });
 

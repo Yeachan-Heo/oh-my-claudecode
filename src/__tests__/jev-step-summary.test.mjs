@@ -92,7 +92,7 @@ describe('summarizeCells: one model request for the batch', () => {
     expect(await summarizeCells(fakeHost(async () => { throw new Error('boom'); }), [CELL], { model: 'haiku', deadline }))
       .toEqual({ reason: 'model_rejected', texts: [undefined] });
     expect(await summarizeCells(fakeHost(undefined), [CELL], { model: 'haiku', deadline }))
-      .toEqual({ reason: 'no_model_api', texts: [undefined] });
+      .toEqual({ reason: 'model_rejected', texts: [undefined] });
   });
 
   it('a request past the deadline gives no line', async () => {

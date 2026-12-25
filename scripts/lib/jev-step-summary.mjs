@@ -60,7 +60,6 @@ export function parseStepSummaries(text, count) {
 export async function summarizeCells($, cells, { model, deadline }) {
   const none = () => Array.from({ length: cells.length });
   if (cells.length === 0) return { texts: [] };
-  if (typeof $.model?.complete !== 'function') return { reason: 'no_model_api', texts: none() };
   const timeoutMs = Math.max(1, deadline - Date.now());
   let timer;
   const timed = new Promise((resolve) => {
