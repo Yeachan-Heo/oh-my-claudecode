@@ -2176,6 +2176,8 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 
 `--print-mcp-config` prints the `.mcp.json` entry of the `omc-channel` server (it needs `OMC_CHANNEL=1`). To run a session with the channel: export `OMC_CHANNEL=1` in the shell that starts Claude Code, add the printed entry to the project's `.mcp.json`, and start an interactive Claude Code session from that project with `claude --dangerously-load-development-channels server:omc-channel`. The flag is needed because `omc-channel` is a development channel, not on Claude Code's list of approved channels; the organization's `channelsEnabled` policy must also allow channels. Without the flag, Claude Code drops the channel events without an error: the server still moves each entry to `done/`, and the watch counts the comment as sent. The `omc-channel` server delivers the inbox (`state/channel-inbox`) only when `OMC_CHANNEL=1` is set in its environment; otherwise the entries stay there. An entry that git tracks, or that is older than a day, is moved to `done/` without a notification and logged. The watch does not read the files of a submodule or of another repository inside the root, because git in the root does not see their lines; it logs each such directory once.
 
+`omc event-watch` watches git repositories, tmux panes, GitHub, the GitHub status page and websocket subscriptions and sends one notification per change. It is off unless `OMC_EVENT_WATCH=1`; it needs `notifications.enabled` and a platform switch, and its events never take a chat reply or a tmux pane. See [EVENT-WATCH.md](EVENT-WATCH.md) for the events, their ids and the configuration. Event sources: a websocket frame takes the `id` its adapter returns; a pull request reopened after it was closed takes the time it was reopened; a workflow run takes the start of its attempt (`startedAt` from `gh`, `run_started_at` from the webhook); deploy drift reads the registered plugin from `installed_plugins.json`; tmux keyword lines are every new line of the pane sample.
+
 ## Slash Commands
 
 Most installed skills are exposed as `/oh-my-claudecode:<registered-name>`. The plugin ships command files alongside the skill entrypoints listed above; the commands below list both surfaces. Compatibility keyword modes like `deep-analyze` and `tdd` are prompt-triggered behaviors, not standalone slash commands. OMC's manual compaction helper is plugin-scoped as `/oh-my-claudecode:compact`; bare `/compact` remains Claude Code's native command and is not shadowed by OMC. The helper preserves the user's note and instructs them to run bare `/compact`; OMC does not invoke native compaction itself because Claude Code's built-in `/compact` is not a prompt skill.
@@ -2828,6 +2830,20 @@ Agents come from `.omc/a2a-agents.json` at the worktree root and from `a2a-agent
 `oauth` is the authorization code flow with PKCE: `client_id` is required; `authorization_url`, `token_url` and `scopes` are read from the agent card's `oauth2` `authorizationCode` flow (the 0.3 `type: oauth2` scheme or the 1.0 `oauth2SecurityScheme`) when the entry does not set them. The card is read without credentials, and a redirect is not followed. If it is protected, login asks for `authorization_url` and `token_url` in the entry. When the entry sets both, a card that cannot give the scopes is a warning, and login goes on without scopes. `omc a2a login <name>` opens the browser, receives the code on a loopback port and stores the tokens in `a2a-tokens/<name>.json` (mode 0600) under the OMC config directory. No command refreshes a token yet: the refresh before expiry has no caller until a command sends tokens. A stored token is used only with the `client_id`, `agent_card_url` and `token_url` it was issued for; after a change to the entry, run `omc a2a login` again. OAuth endpoints must be https, or plain http on loopback, and so must the `agent_card_url` of an entry with `auth`.
 
 Card signatures (A2A v1.0 section 8.4) are off by default. `OMC_A2A_TRUSTED_SIGNERS=<file>` names a JWKS (ES256, EdDSA or RS256 keys, matched by `kid`); a fetched or discovered card that has signatures is accepted when at least one of them verifies against it. A card with no signature is still accepted, and so is a card whose signatures were removed, which is a downgrade a man in the middle can make. `OMC_A2A_REQUIRE_CARD_SIGNATURE=1` (with the trusted set) also refuses an unsigned card. Without the trusted set, `OMC_A2A_REQUIRE_CARD_SIGNATURE=1` is an error.
+
+#### Peers (`OMC_A2A_PEERS=1`)
+
+Off unless `OMC_A2A=1` and `OMC_A2A_PEERS=1` are both set. Each instance has an ed25519 identity in `a2a/identity.json` under the OMC state directory (mode 0600). Its card (`omc-a2a://...`) holds the name, the optional address and the public key, never the private key.
+
+```bash
+omc a2a id --name alpha --address http://10.0.0.1:8080   # first run creates the identity and prints the card
+omc a2a peers add omc-a2a://...                          # the peer's card; stays pending
+omc a2a peers accept beta
+omc a2a peers revoke beta                                # records the state; no request path enforces it yet
+omc a2a peers list
+```
+
+Peer states are `pending`, `accepted` and `revoked`; they are stored in `a2a/trust.json` (mode 0600). A peer cannot reuse this instance's name or key. Without `--name` the identity is named `omc-` plus 12 hex digits of its public key. The trust state is only recorded for now; no request path reads it.
 
 ### HUD Presets
 

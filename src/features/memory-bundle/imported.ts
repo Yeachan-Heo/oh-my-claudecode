@@ -10,6 +10,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
+import { STATE_KEYS } from '../../hooks/wiki/lifecycle.js';
 import { getWikiDir, readPage, resolvePageFilename, updateIndexUnsafe, withWikiLock, writePageUnsafe } from '../../hooks/wiki/storage.js';
 import type { WikiPage, WikiPageFrontmatter } from '../../hooks/wiki/types.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
@@ -103,7 +104,13 @@ function pageFor(projectRoot: string, item: ImportItem, now: string): WikiPage {
     const filename = resolvePageFilename(projectRoot, title);
     if (!existsSync(join(wikiDir, filename))) return pageOf(filename, title, item, now);
     const owner = readPage(projectRoot, filename);
-    if (owner !== null && (owner.frontmatter.sources ?? []).includes(item.source)) return pageOf(filename, title, item, now);
+    if (owner !== null && (owner.frontmatter.sources ?? []).includes(item.source)) {
+      // A new version of the source keeps the lifecycle state: a withdrawn or superseded page does not come back as active.
+      const page = pageOf(filename, title, item, now);
+      const state = STATE_KEYS.filter((key) => owner.frontmatter[key] !== undefined).map((key) => [key, owner.frontmatter[key]]);
+      Object.assign(page.frontmatter, Object.fromEntries(state));
+      return page;
+    }
   }
   throw new Error(`no free wiki page for "${item.title}"`);
 }

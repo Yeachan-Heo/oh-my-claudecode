@@ -595,6 +595,27 @@ export function getTmuxTailLines(config: NotificationConfig): number {
 }
 
 /**
+ * Events sent by `omc event-watch`. The daemon is switched on on purpose, so
+ * these pass every verbosity level.
+ */
+const EVENT_WATCH_EVENTS: ReadonlySet<NotificationEvent> = new Set<NotificationEvent>([
+  "git-commit",
+  "git-branch",
+  "tmux-stale",
+  "tmux-keyword",
+  "github-pr",
+  "github-run",
+  "github-status",
+  "ws-event",
+  "deploy-drift",
+]);
+
+/** True for the events sent by `omc event-watch`: they take no chat reply and no pane. */
+export function isEventWatchEvent(event: NotificationEvent): boolean {
+  return EVENT_WATCH_EVENTS.has(event);
+}
+
+/**
  * Check if an event is allowed by the given verbosity level.
  *
  * Level matrix:
@@ -609,6 +630,7 @@ export function isEventAllowedByVerbosity(
   event: NotificationEvent,
 ): boolean {
   if (COMPACTION_EVENTS.has(event)) return false;
+  if (EVENT_WATCH_EVENTS.has(event)) return true;
   switch (verbosity) {
     case "verbose":
       return true;

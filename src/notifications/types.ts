@@ -22,7 +22,16 @@ export type NotificationEvent =
   | "human-ask"
   | "cron-output"
   | "agent-stuck"
-  | "script-message";
+  | "script-message"
+  | "git-commit"
+  | "git-branch"
+  | "tmux-stale"
+  | "tmux-keyword"
+  | "github-pr"
+  | "github-run"
+  | "github-status"
+  | "ws-event"
+  | "deploy-drift";
 
 /** Notification platform id: a built-in platform or an adapter registered under platforms/ */
 export type NotificationPlatform = string;
@@ -205,6 +214,15 @@ export interface NotificationConfig {
     /** Sent only when explicitly enabled: a report_stuck call (OMC_REPORT_STUCK=1). */
     "agent-stuck"?: EventNotificationConfig;
     "script-message"?: EventNotificationConfig;
+    "git-commit"?: EventNotificationConfig;
+    "git-branch"?: EventNotificationConfig;
+    "tmux-stale"?: EventNotificationConfig;
+    "tmux-keyword"?: EventNotificationConfig;
+    "github-pr"?: EventNotificationConfig;
+    "github-run"?: EventNotificationConfig;
+    "github-status"?: EventNotificationConfig;
+    "ws-event"?: EventNotificationConfig;
+    "deploy-drift"?: EventNotificationConfig;
   };
 }
 

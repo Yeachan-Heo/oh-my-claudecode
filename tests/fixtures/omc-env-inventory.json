@@ -6,6 +6,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_A2A_PEERS",
+      "class": "public"
+    },
+    {
       "name": "OMC_A2A_REQUIRE_CARD_SIGNATURE",
       "class": "public"
     },
@@ -551,6 +555,10 @@
     },
     {
       "name": "OMC_EVENT_LEDGER",
+      "class": "public"
+    },
+    {
+      "name": "OMC_EVENT_WATCH",
       "class": "public"
     },
     {
@@ -2680,10 +2688,6 @@
     {
       "name": "OMC_VOICE_TELEGRAM_REPLY",
       "class": "public"
-    },
-    {
-      "name": "OMC_VOICE_TTS_CMD",
-      "class": "internal"
     },
     {
       "name": "OMC_VOICE_TTS_WAV_CMD",
