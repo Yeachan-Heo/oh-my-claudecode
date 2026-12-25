@@ -64,14 +64,12 @@ describe('git guardrails: destructive forms missing from the block list', () => 
 
   it('[D01101, D01099, D01111] the hooks.json matcher of the git guard also covers PowerShell', () => {
     const hooks = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'utf8')) as {
-      hooks: { PreToolUse: Array<{ matcher: string; hooks: Array<{ command: string }> }> };
+      hooks: { PreToolUse: Array<{ matcher: string; hooks: Array<{ args?: string[] }> }> };
     };
     const guardEntries = hooks.hooks.PreToolUse.filter((entry) =>
-      entry.hooks.some((h) => h.command.includes('git-guardrails')),
+      entry.hooks.some((h) => h.args?.some((arg) => arg.includes('git-guardrails'))),
     );
     expect(guardEntries.length).toBeGreaterThan(0);
-    for (const entry of guardEntries) {
-      expect(entry.matcher.split('|')).toContain('PowerShell');
-    }
+    expect(guardEntries.flatMap((entry) => entry.matcher.split('|'))).toContain('PowerShell');
   });
 });

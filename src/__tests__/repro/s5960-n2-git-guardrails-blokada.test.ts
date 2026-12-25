@@ -100,15 +100,14 @@ function guardMatchers(node: unknown, out: string[] = []): string[] {
 }
 
 describe('[D00923] PowerShell calls reach the git guardrails', () => {
-  it('[D00923] hooks.json matcher of git-guardrails lists PowerShell', () => {
+  it('[D00923] the hooks.json matchers of git-guardrails list PowerShell', () => {
     const matchers = guardMatchers(JSON.parse(readFileSync(HOOKS_JSON, 'utf8')));
     expect(matchers.length, 'git-guardrails hook entries in hooks.json').toBeGreaterThan(0);
-    for (const matcher of matchers) {
-      const names = matcher.split('|');
-      expect(names, `matcher ${matcher}`).toContain('PowerShell');
-      expect(names, `matcher ${matcher} keeps Bash`).toContain('Bash');
-      expect(names, `matcher ${matcher} keeps Monitor`).toContain('Monitor');
-    }
+    // PowerShell has a registration of its own beside the Bash one: the names of all guard matchers count.
+    const names = matchers.flatMap((matcher) => matcher.split('|'));
+    expect(names).toContain('PowerShell');
+    expect(names).toContain('Bash');
+    expect(names).toContain('Monitor');
   });
 
   it('[D00923] refuses a destructive command sent through a PowerShell call', () => {
