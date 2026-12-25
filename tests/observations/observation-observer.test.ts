@@ -1,9 +1,10 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { acquireLease } from '../../scripts/lib/auto-memory-store.mjs';
-import { closeStore, openStore } from '../../scripts/lib/fts-store.mjs';
+import { closeStore } from '../../scripts/lib/fts-store.mjs';
 import { parseObserverOutput, runObserver } from '../../scripts/lib/observer.mjs';
 import {
   appendEvent,
@@ -16,8 +17,7 @@ import {
   pendingEvents,
   summaryRows,
 } from '../../scripts/lib/observation-store.mjs';
-import { getMem, indexMemSources, searchMem } from '../../src/features/mem-search/index.js';
-import { encodeProjectPath } from '../../src/utils/encode-project-path.js';
+import { getMem, indexMemSources, openMemStore, searchMem } from '../../src/features/mem-search/index.js';
 
 const ON = { OMC_OBSERVATIONS: '1' };
 const DAY = 24 * 60 * 60 * 1000;
@@ -238,12 +238,10 @@ describe('observer run', () => {
   });
 
   it('stores the observations under the ids that mem_get reads', async () => {
-    // mem reads an observation only when the project holds a transcript of its session.
-    vi.stubEnv('OMC_OBSERVATIONS', '');
+    // A git root has its own state directory, root/.omc, where the observer writes and the mem tools read.
+    execFileSync('git', ['init', '-q'], { cwd: root, stdio: 'ignore' });
+    vi.stubEnv('OMC_STATE_DIR', '');
     vi.stubEnv('CLAUDE_CONFIG_DIR', join(root, 'claude'));
-    const projects = join(root, 'claude', 'projects', encodeProjectPath(root));
-    mkdirSync(projects, { recursive: true });
-    writeFileSync(join(projects, 's1.jsonl'), `${JSON.stringify({ type: 'user', sessionId: 's1', timestamp: '2026-12-01T10:00:00.000Z', cwd: root, message: { role: 'user', content: 'start' } })}\n`);
     seed('s1', 3);
     const runModel = vi.fn(async () => answer(observationXml(3)));
 
@@ -257,7 +255,8 @@ describe('observer run', () => {
       closeEvents(db);
     }
     const reference = eventsDbPath(omcRoot);
-    const store = openStore('mem', { stateRoot: omcRoot, retentionDays: null })!;
+    vi.stubEnv('OMC_OBSERVATIONS', '1');
+    const store = openMemStore(root)!;
     try {
       indexMemSources(store, root);
       const hits = searchMem(store, root, { query: 'Choice', kind: 'observation', limit: 10 });
