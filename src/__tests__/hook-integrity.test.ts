@@ -541,6 +541,17 @@ describe('hook integrity baseline and verification', () => {
     expect(run.stdout).toContain('"permissionDecision":"deny"');
   });
 
+  it('pre-tool-enforcer refuses a Monitor write into the baseline directory', async () => {
+    const sr = integrityStateDir();
+    const command = `printf '{}' > ${join(sr, 'hook-integrity', 'x.json')}`;
+    const input = JSON.stringify({ tool_name: 'Monitor', tool_input: { command, description: 'watch' }, cwd: plugin, session_id: 'sess-1' });
+    const run = spawnSync(process.execPath, [PRE_TOOL_ENFORCER], {
+      cwd: plugin, encoding: 'utf8', input, timeout: 20000,
+      env: { PATH: process.env.PATH, HOME: join(root, 'home'), USERPROFILE: join(root, 'home'), OMC_STATE_DIR: state, OMC_HOOK_INTEGRITY: 'warn' },
+    });
+    expect(run.stdout).toContain('"permissionDecision":"deny"');
+  });
+
   it('the baseline is one for every working directory: a changed hook is refused from another project', async () => {
     storeBaseline(plugin, await stateRoot());
     writeFileSync(join(plugin, 'scripts', 'a.mjs'), `${hookScript('ran-a')}// changed\n`);
