@@ -119,7 +119,7 @@ Read these files at startup and at the beginning of each iteration:
    git -C {repo_path} branch improve/{goal_slug} {target_branch}
    ```
    Where `{goal_slug}` is derived from the goal objective (lowercase, underscored). If the branch already exists, skip creation. Takeover first if the saved `session_id` differs (Resumability, step 5). Persist `goal_slug`, `session_id` and `improve_wt` in agent-settings.json. Create `{improve_wt}` if it is not registered in `git worktree list` (idempotent; a resumed run reuses it): `git -C {repo_path} worktree add {improve_wt} improve/{goal_slug}`.
-10. **Mode exclusivity**: Call `state_list_active(session_id={session_id})`. If autopilot or ralph is active, refuse to start.
+10. **Mode exclusivity**: `state_list_active()`, all sessions. If autopilot or ralph is active, refuse to start.
 11. Write initial state: `state_write(mode='self-improve', session_id={session_id}, active=true, iteration=0, started_at=<now>)`
 
 ---
@@ -152,7 +152,6 @@ Update `state_write(mode='self-improve', session_id={session_id}, active=true, s
 1. List all worktrees in the target repo: `git -C {repo_path} worktree list`
 2. For any worktree matching `worktrees/{session_id}_round_*` that does NOT belong to the current iteration (this session only): remove it with `git -C {repo_path} worktree remove {path} --force`. Same for `worktrees/<old>_round_*` of a dead session (Resumability, step 5).
 3. Run `git -C {repo_path} worktree prune` to clean up stale references
-4. Clears worktrees orphaned by crashes.
 
 ### Step 1 — Refresh State
 
@@ -319,11 +318,12 @@ On invocation, before entering the loop:
    - If `status: "idle"`: fresh start
 3. Trust gate (Setup step 4) runs again in every session; never reuse stored consent.
 4. Read `<self-improve-root>/state/iteration_state.json`:
+   - Any resume with non-null `pre_merge_sha`: `git -C <improve_wt> reset --hard {pre_merge_sha}` first (takeover: step 5).
    - `status: "in_progress"` → resume from `current_step`, skip completed sub-steps
    - `status: "completed"` → start next iteration
    - `status: "failed"` → complete recording step if needed, start next iteration
    - File missing → start from iteration 1
-5. **Takeover** (`session_id` in agent-settings.json differs from this session): read the old state with `state_read(mode='self-improve', session_id=<old>)`. The old session is dead only when its last state write is older than 30 minutes (the TTL Step 1 refreshes). A recent write means it is alive: stop and report that session. If the time is missing or unclear, ask the user whether the old session is dead; without that verdict, never run `reset --hard` or `worktree remove --force` on its worktrees. On a dead verdict: if `iteration_state.json` holds a non-null `pre_merge_sha`, run `git -C <improve_wt> reset --hard {pre_merge_sha}`; then remove its `<old improve_wt>` and `worktrees/<old>_round_*` with `git -C {repo_path} worktree remove --force`, run `git -C {repo_path} worktree prune`, then store this session's `session_id` and `improve_wt`.
+5. **Takeover** (`session_id` in agent-settings.json differs from this session): read the old state with `state_read(mode='self-improve', session_id=<old>)`. A last write younger than 30 minutes means the other run is alive: stop and report it. Otherwise show the user its session id, write age (`_meta.updatedAt`) and branches; ask whether it is dead. Age alone never suffices. Until a yes, never run `reset --hard` or `worktree remove --force` on its worktrees. On a yes: a non-null `pre_merge_sha` gets `git -C <old improve_wt> reset --hard {pre_merge_sha}`; remove `<old improve_wt>` and `worktrees/<old>_round_*` with `git -C {repo_path} worktree remove --force`. Round stopped in Step 7 or 8: `status: "failed"`. Then store this session's `session_id` and `improve_wt`.
 
 ---
 

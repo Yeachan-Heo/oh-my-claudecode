@@ -26,6 +26,8 @@ describe("self-improve worktree, merge and trust doc-lint", () => {
   });
 
   it(`${SKILL_PATH}: records the pre-merge SHA in the improve worktree`, () => {
+    expect(SKILL).toContain("Any resume with non-null `pre_merge_sha`");
+    expect(SKILL).toContain("`git -C <old improve_wt> reset --hard {pre_merge_sha}`");
     expect(SKILL).toContain("worktrees/{session_id}_improve");
     expect(SKILL).toContain("pre_merge_sha=$(git -C {improve_wt} rev-parse HEAD)");
     expect(SKILL).toContain("git -C {improve_wt} merge --abort");
@@ -47,8 +49,9 @@ describe("self-improve worktree, merge and trust doc-lint", () => {
     expect(SKILL.indexOf("Takeover first if the saved `session_id` differs")).toBeGreaterThan(-1);
     expect(SKILL.indexOf("Takeover first if the saved")).toBeLessThan(SKILL.indexOf("Persist `goal_slug`, `session_id` and `improve_wt`"));
     expect(SKILL).toContain("state_read(mode='self-improve', session_id=<old>)");
-    expect(SKILL).toContain("older than 30 minutes");
-    expect(SKILL).toContain("ask the user whether the old session is dead");
+    expect(SKILL).toContain("younger than 30 minutes");
+    expect(SKILL).toContain("Age alone never suffices");
+    expect(SKILL).toContain("stopped in Step 7 or 8");
     expect(SKILL).not.toContain("Otherwise that session is dead");
   });
 
@@ -59,9 +62,10 @@ describe("self-improve worktree, merge and trust doc-lint", () => {
     expect(SKILL).not.toContain("OMC_SESSION_ID");
   });
 
-  it(`${SKILL_PATH}: passes session_id to every state_write, state_read and state_list_active`, () => {
+  it(`${SKILL_PATH}: passes session_id to every state_write and state_read; state_list_active stays global`, () => {
     expect(SKILL).not.toMatch(/state_(?:write|read)\(mode='self-improve'(?!, session_id=)/);
-    expect(SKILL).toContain("state_list_active(session_id={session_id})");
+    expect(SKILL).toContain("`state_list_active()`, all sessions");
+    expect(SKILL).not.toContain("state_list_active(session_id=");
   });
 
   it(`${SKILL_PATH}: keeps the manual push instruction when auto_push is false`, () => {
