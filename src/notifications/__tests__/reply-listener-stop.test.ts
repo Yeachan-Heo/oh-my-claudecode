@@ -118,7 +118,7 @@ describe("injectReply with OMC_REPLY_STOP=1", () => {
   });
 
   it("sends a single Escape to a tmux pane and types nothing", async () => {
-    mocks.capturePaneContent.mockReturnValue("Claude Code session output");
+    mocks.capturePaneContent.mockReturnValue("Claude Code session output\n" + "─".repeat(40) + "\n❯ \n" + "─".repeat(40) + "\n");
     mocks.tmuxExec.mockReturnValue("");
 
     await expect(injectReply("%3", "/stop", "telegram", config)).resolves.toBe(true);
@@ -130,7 +130,7 @@ describe("injectReply with OMC_REPLY_STOP=1", () => {
   });
 
   it("returns false when tmux rejects the Escape key", async () => {
-    mocks.capturePaneContent.mockReturnValue("Claude Code session output");
+    mocks.capturePaneContent.mockReturnValue("Claude Code session output\n" + "─".repeat(40) + "\n❯ \n" + "─".repeat(40) + "\n");
     mocks.tmuxExec.mockImplementation(() => {
       throw new Error("no server running");
     });
@@ -164,7 +164,7 @@ describe("injectReply with OMC_REPLY_STOP=1", () => {
   });
 
   it("pastes a reply that only contains the word stop as ordinary text", async () => {
-    mocks.capturePaneContent.mockReturnValue("Claude Code session output");
+    mocks.capturePaneContent.mockReturnValue("Claude Code session output\n" + "─".repeat(40) + "\n❯ \n" + "─".repeat(40) + "\n");
     mocks.sendToPane.mockReturnValue(true);
 
     await expect(injectReply("%3", "please stop", "telegram", config)).resolves.toBe(true);
@@ -188,7 +188,7 @@ describe("injectReply without OMC_REPLY_STOP", () => {
   });
 
   it("pastes /stop as ordinary text", async () => {
-    mocks.capturePaneContent.mockReturnValue("Claude Code session output");
+    mocks.capturePaneContent.mockReturnValue("Claude Code session output\n" + "─".repeat(40) + "\n❯ \n" + "─".repeat(40) + "\n");
     mocks.sendToPane.mockReturnValue(true);
 
     await expect(injectReply("%3", "/stop", "telegram", config)).resolves.toBe(true);
