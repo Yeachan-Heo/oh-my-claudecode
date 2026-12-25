@@ -230,8 +230,30 @@ function commandName(word: string): string {
  * The command word that refuses a placeholder after it in the same segment: a nested shell, or an interpreter with a
  * code option before the placeholder. Returns undefined when the placeholder may be passed as data.
  */
+/** Command words of a segment: whitespace separates them outside quotes, and the quotes themselves are removed. */
+function commandWords(segment: string): string[] {
+  const words: string[] = [];
+  let word = "";
+  let quote: string | null = null;
+  for (const c of segment) {
+    if (quote !== null) {
+      if (c === quote) quote = null;
+      else word += c;
+    } else if (c === "'" || c === '"') {
+      quote = c;
+    } else if (/\s/.test(c)) {
+      if (word !== "") words.push(word);
+      word = "";
+    } else {
+      word += c;
+    }
+  }
+  if (word !== "") words.push(word);
+  return words.map(commandName);
+}
+
 function refusingCommand(segment: string): string | undefined {
-  const words = segment.split(/\s+/).filter(Boolean).map(commandName);
+  const words = commandWords(segment);
   for (let i = 0; i < words.length; i++) {
     if (NESTED_SHELL_WORDS.has(words[i])) return words[i];
     if (CODE_INTERPRETERS.has(words[i]) && words.slice(i + 1).some((w) => CODE_OPTION.test(w))) return words[i];

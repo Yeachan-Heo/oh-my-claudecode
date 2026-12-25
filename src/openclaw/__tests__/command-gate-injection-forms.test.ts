@@ -48,6 +48,16 @@ describe('OpenClaw command gate: forms that pass the value as data', () => {
   });
 });
 
+describe('OpenClaw command gate: a quoted word that names a shell is data', () => {
+  it('passes the value after an echo whose quoted text mentions ssh', async () => {
+    const out = outFor('quoted-ssh-word');
+    const result = await run(`echo "connect via ssh now" {{text}} > ${out}`);
+    expect(result.success).toBe(true);
+    expect(existsSync(marker)).toBe(false);
+    expect(readFileSync(out, 'utf8')).toBe(`connect via ssh now ${value}\n`);
+  });
+});
+
 describe('OpenClaw command gate: placeholders after a nested shell, remote or code interpreter are refused', () => {
   it.each([
     ['sh -c argument', (out: string) => `sh -c "printf '%s' {{text}} > ${out}"`],
