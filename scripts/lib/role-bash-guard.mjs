@@ -82,14 +82,34 @@ const commandPathAllowed = (raw) => !raw.includes('/') || /^\/(?:usr\/)?bin\/[^/
 // Options of one command, read as getopt reads them: a forbidden letter anywhere in a cluster or glued to a value counts.
 /** The most words one brace expansion may make: a longer one is refused, since the expansion runs before the command is read. */
 const MAX_BRACE_WORDS = 256;
-// The words a brace expansion makes of one word (`{-delete,-print}` is two words, as the shell runs them); `{}` stays one word.
-// null when it makes more than MAX_BRACE_WORDS words.
+/** The first `{...}` of a word whose braces at depth one hold a comma: its start, its end and the commas at depth one; null when none. */
+function commaGroup(word) {
+  for (let start = word.indexOf('{'); start !== -1; start = word.indexOf('{', start + 1)) {
+    let depth = 0;
+    const commas = [];
+    for (let i = start; i < word.length; i++) {
+      if (word[i] === '{') depth += 1;
+      else if (word[i] === '}') {
+        depth -= 1;
+        if (depth === 0) {
+          if (commas.length > 0) return { start, end: i, commas };
+          break;
+        }
+      } else if (word[i] === ',' && depth === 1) commas.push(i);
+    }
+  }
+  return null;
+}
+
+// The words a brace expansion makes of one word (`{-delete,-print}` is two words, as the shell runs them); `{}` and a group without a
+// comma stay one word; a group inside an alternative is expanded with it. null when it makes more than MAX_BRACE_WORDS words.
 function braceWords(word) {
-  const m = /^(.*?)\{([^{}]*,[^{}]*)\}(.*)$/.exec(word);
-  if (!m) return [word];
+  const group = commaGroup(word);
+  if (group === null) return [word];
+  const bounds = [group.start, ...group.commas, group.end];
   const words = [];
-  for (const alt of m[2].split(',')) {
-    const expanded = braceWords(m[1] + alt + m[3]);
+  for (let k = 0; k + 1 < bounds.length; k++) {
+    const expanded = braceWords(word.slice(0, group.start) + word.slice(bounds[k] + 1, bounds[k + 1]) + word.slice(group.end + 1));
     if (expanded === null) return null;
     words.push(...expanded);
     if (words.length > MAX_BRACE_WORDS) return null;

@@ -53,6 +53,12 @@ describe('readonly profile: commands and pipelines', () => {
 });
 
 describe('readonly profile: options of the listed commands', () => {
+  it('expands a comma group with nested braces, so a forbidden option in it is refused and a brace without a comma is a word', () => {
+    expect(ro('find . {-delete,-name,{x}}')).toBe(false);
+    expect(ro('find . {-name,{-delete,x}}')).toBe(false);
+    expect(ro('find . -name {x}')).toBe(true);
+  });
+
   it('refuses the forbidden options of rg, tree, file, sort, date and find', () => {
     expect(ro('rg --pre cat x')).toBe(false);
     expect(ro('rg --pre-glob "*" x')).toBe(false);
