@@ -215,7 +215,7 @@ function agentTypeGuidance(agentType: CliAgentType, reviewerRole = false): strin
     case 'claude':
     default:
       return [
-        '### Agent-Type Guidance (claude)',
+        `### Agent-Type Guidance (${agentType})`,
         '- Keep reasoning focused on assigned task IDs and send concise progress acks to leader-fixed.',
         '- Before any risky command, send a blocker/proposal message to leader-fixed and wait for updated inbox instructions.',
       ].join('\n');

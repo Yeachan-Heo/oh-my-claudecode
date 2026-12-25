@@ -14,12 +14,14 @@ import { readFile, mkdir, rm, writeFile, rename } from 'fs/promises';
 import { randomUUID } from 'node:crypto';
 import { dirname, isAbsolute } from 'path';
 import { CANONICAL_TEAM_ROLES, CLI_HOME_VARIABLE_BY_PROVIDER, KNOWN_AGENT_NAMES, TEAM_CLI_ACCOUNT_ID } from '../shared/types.js';
-import type { CliHome, RoleAssignment, TeamRoleProvider } from '../shared/types.js';
+import type { CliHome, RoleAssignment } from '../shared/types.js';
+import { isBuiltinAgentType, isProviderName } from './providers.js';
 
 import { WORKER_NAME_SAFE_PATTERN } from './contracts.js';
 
 import { TeamPaths, absPath, canonicalTeamStatePath, teamIdentityCwd } from './state-paths.js';
 import { withProcessIdentityFileLock } from './process-identity-lock.js';
+import { PROCESS_START_PROBE_TIMEOUT_MS } from './team-owner-epoch.js';
 import type {
   TeamConfig,
   TeamInstanceBinding,
@@ -165,7 +167,7 @@ function isWorkerInfo(value: unknown): boolean {
   return (value.role === undefined || typeof value.role === 'string')
     && (value.assigned_tasks === undefined || isStringArray(value.assigned_tasks))
     && (value.permission_role === undefined || typeof value.permission_role === 'string')
-    && (value.worker_cli === undefined || ['claude', 'codex', 'gemini', 'cursor', 'grok', 'antigravity'].includes(value.worker_cli as string))
+    && (value.worker_cli === undefined || isProviderName(value.worker_cli))
     && (value.pid === undefined || (isSafeCounter(value.pid) && value.pid > 0))
     && (value.pane_id === undefined || typeof value.pane_id === 'string')
     && (value.working_dir === undefined || typeof value.working_dir === 'string')
@@ -188,7 +190,7 @@ function isWorkerInfo(value: unknown): boolean {
 
 /** A CLI home names the account directory under the variable that its provider reads its home from. */
 function isCliHome(value: unknown, provider: unknown): value is CliHome {
-  const variable = typeof provider === 'string' ? CLI_HOME_VARIABLE_BY_PROVIDER[provider as TeamRoleProvider] : undefined;
+  const variable = typeof provider === 'string' && isBuiltinAgentType(provider) ? CLI_HOME_VARIABLE_BY_PROVIDER[provider] : undefined;
   return isRecord(value) && variable !== undefined && value.variable === variable
     && typeof value.account === 'string' && TEAM_CLI_ACCOUNT_ID.test(value.account)
     && typeof value.dir === 'string' && isAbsolute(value.dir);
@@ -196,7 +198,7 @@ function isCliHome(value: unknown, provider: unknown): value is CliHome {
 
 function isLaunchDescriptor(value: unknown): boolean {
   return isRecord(value) && value.schema_version === 1
-    && ['claude', 'codex', 'gemini', 'cursor', 'grok', 'antigravity'].includes(value.provider as string)
+    && isProviderName(value.provider)
     && (value.model === null || typeof value.model === 'string')
     && isNonEmptyString(value.binary) && isStringArray(value.args);
 }
@@ -231,7 +233,7 @@ function isScaleDownAttempt(value: unknown): boolean {
       && (worker.worktree_path === undefined || typeof worker.worktree_path === 'string')
       && (worker.worktree_created === undefined || typeof worker.worktree_created === 'boolean')
       && (worker.launch_attempt_id === undefined || isNonEmptyString(worker.launch_attempt_id))
-      && (worker.provider === undefined || ['claude', 'codex', 'gemini', 'cursor', 'grok', 'antigravity'].includes(worker.provider as string))
+      && (worker.provider === undefined || isProviderName(worker.provider))
       && (worker.launch_descriptor === undefined || isLaunchDescriptor(worker.launch_descriptor)))
     && isSafeCounter(value.state_revision) && isTimestamp(value.created_at) && isTimestamp(value.updated_at)
     && (value.failure_reason === undefined || typeof value.failure_reason === 'string');
@@ -363,7 +365,7 @@ function isResolvedRoleRoute(value: unknown): value is { primary: RoleAssignment
 function isRoleAssignment(value: unknown, allowEmptyExternalModel = false): value is RoleAssignment {
   const provider = isRecord(value) ? value.provider as string : undefined;
   return isRecord(value)
-    && ['claude', 'codex', 'gemini', 'grok', 'cursor', 'antigravity'].includes(provider as string)
+    && isProviderName(provider)
     && (isNonEmptyString(value.model) || (allowEmptyExternalModel && provider !== 'claude' && value.model === ''))
     && KNOWN_AGENT_NAMES.some(agent => agent === value.agent)
     && (value.cliHome === undefined || isCliHome(value.cliHome, provider));
@@ -572,9 +574,14 @@ export async function readRevisionedTeamConfig(teamName: string, cwd: string): P
   return null;
 }
 
-/** Reject a stale recovery writer before projecting config/manifest. */
-export function withTeamConfigMutationLock<T>(teamName: string, cwd: string, fn: () => Promise<T> | T): Promise<T> {
-  return withProcessIdentityFileLock(absPath(cwd, TeamPaths.configMutationLock(teamName)), fn);
+/** Reject a stale recovery writer before projecting config/manifest. `bound` is documented on SaveTeamConfigAtRevisionOptions. */
+export function withTeamConfigMutationLock<T>(
+  teamName: string,
+  cwd: string,
+  fn: () => Promise<T> | T,
+  bound?: LockBound,
+): Promise<T> {
+  return withProcessIdentityFileLock(absPath(cwd, TeamPaths.configMutationLock(teamName)), fn, bound?.waitMs, bound?.probeTimeoutMs);
 }
 
 /** Establish revision authority from a locked re-read of a legacy config. */
@@ -637,6 +644,16 @@ export interface SaveTeamConfigAtRevisionOptions {
    * Authorizes the one leader_session_id change a /clear or /resume makes: from the ending session to its successor.
    */
   leaderSessionRebind?: { from: string };
+  /**
+   * Bounds the config lock for a caller that must finish inside a hook budget: the wait for the lock and every process-start
+   * read it makes. A read that does not answer in time is unknown; the lock is neither taken nor released, and the call throws.
+   */
+  lockBound?: LockBound;
+}
+
+export interface LockBound {
+  waitMs: number;
+  probeTimeoutMs: number;
 }
 
 const SCALE_UP_PHASES = ['reserved', 'effects', 'committed', 'failed'] as const;
@@ -811,12 +828,16 @@ export async function saveTeamConfigAtRevision(
     Object.assign(config, locked);
     await afterCommit?.();
     return true;
-  });
+  }, options.lockBound);
 }
 
 /**
  * Moves a team's leader_session_id from the session that ended with /clear or /resume to its successor.
  * The write goes through saveTeamConfigAtRevision: the team config lock and the revision CAS both apply.
+ * Returns false when the team already has another leader (nothing to move). Throws when the leader cannot be moved:
+ * the config is missing or not revisioned, or every attempt lost a revision race.
+ * The config lock is bounded by PROCESS_START_PROBE_TIMEOUT_MS for its wait and its process-start reads, so the SessionStart
+ * hook finishes in its budget; a lock that cannot be checked in time throws and the caller keeps its marker.
  */
 const REBIND_LEADER_ATTEMPTS = 3;
 
@@ -824,12 +845,15 @@ export async function rebindTeamLeaderSession(teamName: string, cwd: string, fro
   for (let attempt = 1; attempt <= REBIND_LEADER_ATTEMPTS; attempt++) {
     // Each attempt reads the config again: another writer may have moved the revision between the read and the write.
     const current = await readRevisionedTeamConfig(teamName, cwd);
-    if (!current || current.config.leader_session_id !== fromSessionId) return false;
+    if (!current) throw new Error('team config is missing or not revisioned; the leader was not moved');
+    if (current.config.leader_session_id !== fromSessionId) return false;
     const proposed: TeamConfig = { ...current.config, leader_session_id: toSessionId, state_revision: current.stateRevision + 1 };
-    if (await saveTeamConfigAtRevision(proposed, current.stateRevision, cwd, undefined, { leaderSessionRebind: { from: fromSessionId } })) return true;
+    if (await saveTeamConfigAtRevision(proposed, current.stateRevision, cwd, undefined, {
+      leaderSessionRebind: { from: fromSessionId },
+      lockBound: { waitMs: PROCESS_START_PROBE_TIMEOUT_MS, probeTimeoutMs: PROCESS_START_PROBE_TIMEOUT_MS },
+    })) return true;
   }
-  process.stderr.write(`[omc] team ${teamName}: leader hand-over to session ${toSessionId} lost ${REBIND_LEADER_ATTEMPTS} revision races; the team keeps its previous leader.\n`);
-  return false;
+  throw new Error(`lost ${REBIND_LEADER_ATTEMPTS} revision races; the leader was not moved`);
 }
 
 export async function readTeamManifest(teamName: string, cwd: string): Promise<TeamManifestV2 | null> {

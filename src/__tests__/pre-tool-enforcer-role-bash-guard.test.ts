@@ -132,6 +132,13 @@ describe('role Bash guard (pre-tool-enforcer.mjs)', () => {
     expect(rows[0]).toMatchObject({ point: 'role-bash-guard', agent_type: EXPLORE, profile: 'readonly', decision: 'would-deny' });
   });
 
+  it('deny: offload_task with a target is refused for a read-only role, and a call without a target passes', () => {
+    resetLog();
+    const tool = 'mcp__omc__offload_task';
+    expect(verdictOf(callTool(tool, { task: 'gen', text: 'spec', files: ['tpl.md'], target: 'out.md' }, EXPLORE))).toBe('deny');
+    expect(verdictOf(callTool(tool, { task: 'sum', text: 'q', files: ['package.json'] }, EXPLORE))).toBe('allow');
+  });
+
   it('shadow: a call without agent_type passes without a row', () => {
     resetLog();
     expect(verdictOf(callBash('rm -rf x', null, { OMC_ROLE_BASH_GUARD: 'shadow' }))).toBe('allow');
@@ -228,6 +235,21 @@ describe('role Bash guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(callTool('mcp__t__conflict_resolve', resolve, EXPLORE))).toBe('deny');
     expect(verdictOf(callTool('mcp__t__conflict_list', { path: 'a.ts' }, EXPLORE))).toBe('allow');
     expect(verdictOf(callTool('mcp__t__conflict_resolve', resolve, SCIENTIST))).toBe('allow');
+  });
+
+  it('deny: the debug tool of the read-only profile allows only the inspection actions', () => {
+    for (const name of ['mcp__t__debug', 'mcp__plugin_oh-my-claudecode_t__debug', 'debug']) {
+      expect(verdictOf(callTool(name, { action: 'launch', program: 'x' }, EXPLORE))).toBe('deny');
+      expect(verdictOf(callTool(name, { action: 'evaluate', expression: '1' }, EXPLORE))).toBe('deny');
+      expect(verdictOf(callTool(name, { action: 'continue' }, EXPLORE))).toBe('deny');
+      expect(verdictOf(callTool(name, { action: 'terminate' }, EXPLORE))).toBe('deny');
+      expect(verdictOf(callTool(name, { action: 'set_breakpoint', file: 'a.ts', line: 1 }, EXPLORE))).toBe('deny');
+      expect(verdictOf(callTool(name, { action: 'remove_breakpoint' }, EXPLORE))).toBe('deny');
+      expect(verdictOf(callTool(name, {}, EXPLORE))).toBe('deny');
+      expect(verdictOf(callTool(name, { action: 'variables', variable_ref: 1 }, EXPLORE))).toBe('allow');
+      expect(verdictOf(callTool(name, { action: 'stack_trace' }, EXPLORE))).toBe('allow');
+    }
+    expect(verdictOf(callTool('mcp__t__debug', { action: 'launch', program: 'x' }, VERIFIER))).toBe('allow');
   });
 
   it('deny: python_repl stays allowed (the bridge refuses open() without the strict sandbox)', () => {

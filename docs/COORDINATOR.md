@@ -91,6 +91,9 @@ A turn ends when the event log holds `turn_completed` (written by the plugin's S
 the host reports the session `done`. Either alone does not end it: a Stop hook may block, and a `done` host with no event
 means the hook did not run. Three reads of `done` without an event give `turn_ended_without_event`.
 
+A turn can hold more than one `turn_completed` row: when a later Stop of the same turn is released again, it writes another.
+The last row of the turn is the one that counts; readers take it and do not expect a single row.
+
 ## Approval gates
 
 A session started by the coordinator gets hooks in its `--settings` file, written as `node scripts/coordinator-gate.mjs

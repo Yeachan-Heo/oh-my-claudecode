@@ -14,6 +14,7 @@ import { loadSecretsHelper } from '../notifications/secrets-helper.js';
 import { sendTelegramDocument } from '../notifications/dispatcher.js';
 import { redactTokens } from '../notifications/redact.js';
 import { validateWorkingDirectory } from '../lib/worktree-paths.js';
+import { isOffRecordEgress } from '../../scripts/lib/off-record-gate.mjs';
 import { verifyPath } from '../../scripts/provider/lib/advisor-input.cjs';
 import { capToolText, frameUntrusted, resolveToolFile } from './tool-output.js';
 
@@ -41,6 +42,10 @@ async function handler(args: unknown) {
   const parsed = argsSchema.safeParse(args);
   if (!parsed.success) {
     return reply('Invalid arguments: path is required; caption is at most 1024 characters.', true);
+  }
+
+  if (isOffRecordEgress({ sessionId: process.env.CLAUDE_CODE_SESSION_ID })) {
+    return reply('Not sent: this session is off-record.', true);
   }
 
   // The helper runs on the first use of this tool, so a server without the telegram group never runs it. The server is

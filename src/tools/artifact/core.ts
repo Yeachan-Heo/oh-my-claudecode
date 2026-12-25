@@ -11,6 +11,7 @@ import { randomBytes } from 'crypto';
 import { existsSync, lstatSync, readdirSync, readFileSync, statSync, unlinkSync } from 'fs';
 import { join, posix, resolve } from 'path';
 import { z } from 'zod';
+import { isOffRecordEgress } from '../../../scripts/lib/off-record-gate.mjs';
 import { atomicWriteJsonSync, ensureDirSync } from '../../lib/atomic-write.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { redactTokens } from '../../notifications/redact.js';
@@ -213,6 +214,11 @@ export function requiredCapabilities(manifest: ArtifactManifest): ArtifactCapabi
 /** What a publish saved: where it went, and the provider's own state for the next update or delete. */
 export const artifactReceiptSchema = z.object({
   id: z.string(),
+  /**
+   * `published` when the provider sent the files; `local` when no credentials let it send anything. A receipt written
+   * before this field existed came from a provider that sent the files, so it reads as `published`.
+   */
+  status: z.enum(['published', 'local']).default('published'),
   provider: z.string(),
   /** The pinned destination. An update or delete against another destination is refused. */
   target: z.string(),
@@ -235,12 +241,17 @@ export interface ArtifactPublishRequest {
   readonly manifest: ArtifactManifest;
   /** The receipt of the previous publish of this artifact, if any. */
   readonly previous?: ArtifactReceipt;
+  /** Saves a result before the provider does work that can fail after the upload, such as deleting earlier versions. */
+  readonly record?: (result: ArtifactPublishResult) => void;
 }
 
 export interface ArtifactPublishResult {
+  readonly status: 'published' | 'local';
   readonly url: string;
   readonly objects: readonly string[];
   readonly state: unknown;
+  /** Earlier versions the provider could not delete. They stay public and are named in the publish output. */
+  readonly leftPublic?: readonly string[];
 }
 
 export interface ArtifactProvider {
@@ -250,7 +261,7 @@ export interface ArtifactProvider {
   /** The destination this provider publishes to right now, such as s3:host/bucket/prefix. */
   target(): Promise<string>;
   publish(request: ArtifactPublishRequest): Promise<ArtifactPublishResult>;
-  /** Removes what the receipt lists. Anything the receipt does not list stays. */
+  /** Removes what the receipt lists. Anything the receipt does not list stays. Throws, naming what stays public, when a removal fails. */
   remove(receipt: ArtifactReceipt): Promise<void>;
 }
 
@@ -359,6 +370,9 @@ function splitFiles(
 
 /** Publishes one folder through `args.provider`. Every refusal happens before the provider is called. */
 export async function publishArtifact(args: ArtifactPublishArgs, deps: ArtifactDeps): Promise<string> {
+  if (isOffRecordEgress({ sessionId: process.env.CLAUDE_CODE_SESSION_ID })) {
+    throw new Error('This session is off-record: nothing is published.');
+  }
   if (args.confirm_public !== true) {
     throw new Error(
       'artifact_publish makes the files public: anyone with the link can open them. Set confirm_public to true to confirm.',
@@ -397,7 +411,8 @@ export async function publishArtifact(args: ArtifactPublishArgs, deps: ArtifactD
   }
   const target = await provider.target();
   const previous = readReceipt(deps.root, id);
-  if (previous !== undefined) {
+  // A local record was never sent anywhere, so it pins no destination.
+  if (previous !== undefined && previous.status === 'published') {
     if (previous.provider !== provider.id) {
       throw new Error(`Artifact ${id} was published to ${previous.provider}, not ${provider.id}.`);
     }
@@ -407,17 +422,38 @@ export async function publishArtifact(args: ArtifactPublishArgs, deps: ArtifactD
   }
   const sorted = [...served].sort((a, b) => a.path.localeCompare(b.path));
   const entry = sorted.some((file) => file.path === 'index.html') ? 'index.html' : (sorted[0]?.path ?? '');
-  const result = await provider.publish({ id, entry, files: sorted, serverFiles, manifest, previous });
-  writeReceipt(deps.root, {
+  // A local record was never sent, so the provider reads only the receipt of a published artifact.
+  const sentBefore = previous?.status === 'published' ? previous : undefined;
+  const receiptOf = (saved: ArtifactPublishResult): ArtifactReceipt => ({
     id,
+    status: saved.status,
     provider: provider.id,
     target,
-    url: result.url,
-    objects: [...result.objects],
-    state: result.state,
+    url: saved.url,
+    objects: [...saved.objects],
+    state: saved.state,
     updated: new Date().toISOString(),
   });
-  return `Published ${id} with ${provider.name}: ${result.url}\n${sorted.length} file(s); receipt .omc/artifacts/${id}.json`;
+  const result = await provider.publish({
+    id,
+    entry,
+    files: sorted,
+    serverFiles,
+    manifest,
+    previous: sentBefore,
+    record: (saved) => writeReceipt(deps.root, receiptOf(saved)),
+  });
+  writeReceipt(deps.root, receiptOf(result));
+  if (result.status === 'local') {
+    return `Recorded ${id} locally for ${provider.name}; no credentials, so nothing was sent. Receipt .omc/artifacts/${id}.json`;
+  }
+  const left = result.leftPublic ?? [];
+  const warning =
+    left.length > 0
+      ? `\nWarning: ${left.length} earlier deployment(s) of ${id} could not be deleted and stay public: ${left.join(', ')}. ` +
+        'They stay in the receipt; the next publish or artifact_delete tries them again.'
+      : '';
+  return `Published ${id} with ${provider.name}: ${result.url}\n${sorted.length} file(s); receipt .omc/artifacts/${id}.json${warning}`;
 }
 
 /** Lists the receipts under `.omc/artifacts`. */
@@ -440,6 +476,10 @@ export async function deleteArtifact(id: string, deps: ArtifactDeps): Promise<st
   assertArtifactId(id);
   const receipt = readReceipt(deps.root, id);
   if (receipt === undefined) throw new Error(`No artifact ${id} is recorded under .omc/artifacts.`);
+  if (receipt.status === 'local') {
+    unlinkSync(receiptPath(deps.root, id));
+    return `Deleted the local record ${id}; nothing was sent, so nothing remote is removed.`;
+  }
   const provider = deps.providers[receipt.provider];
   if (!provider) {
     throw new Error(`Provider ${receipt.provider} is not configured, so ${id} cannot be deleted from here.`);

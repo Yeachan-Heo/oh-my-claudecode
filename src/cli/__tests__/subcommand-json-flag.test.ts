@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => ({
   teleportRemoveCommand: vi.fn(),
   doctorConflictsCommand: vi.fn(),
   doctorPolicyCommand: vi.fn(),
+  doctorCacheCommand: vi.fn(),
 }));
 
 vi.mock('../commands/wait.js', async (importOriginal) => ({
@@ -27,6 +28,9 @@ vi.mock('../commands/doctor-policy.js', () => ({
 }));
 vi.mock('../commands/doctor-conflicts.js', () => ({
   doctorConflictsCommand: mocks.doctorConflictsCommand,
+}));
+vi.mock('../commands/doctor-cache.js', () => ({
+  doctorCacheCommand: mocks.doctorCacheCommand,
 }));
 
 const originalSkipParse = process.env.OMC_CLI_SKIP_PARSE;
@@ -56,6 +60,11 @@ describe('--json on subcommands whose parent also defines --json', () => {
   afterAll(() => {
     if (originalSkipParse === undefined) delete process.env.OMC_CLI_SKIP_PARSE;
     else process.env.OMC_CLI_SKIP_PARSE = originalSkipParse;
+  });
+
+  it('passes --json, --runs and --sessions to doctor cache', async () => {
+    await parse(['doctor', 'cache', '--json', '--runs', '2', '--sessions', '3']);
+    expect(mocks.doctorCacheCommand).toHaveBeenCalledWith({ json: true, runs: 2, sessions: 3 });
   });
 
   it('passes --json to wait status', async () => {

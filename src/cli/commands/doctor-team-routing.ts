@@ -5,6 +5,7 @@ import { loadConfig } from '../../config/loader.js';
 import { probeTeamCli } from '../../team/cli-detection.js';
 import { getCliBinaryName } from '../../team/model-contract.js';
 import { parseWorkerPermissionSwitch, type WorkerPermissionSwitch } from '../../team/worker-permissions.js';
+import { isKnownProvider } from '../../team/providers.js';
 import type { TeamRoleProvider } from '../../shared/types.js';
 
 interface ProviderProbe {
@@ -46,7 +47,7 @@ function collectConfiguredProviders(): Set<TeamRoleProvider> {
   const roleRouting = cfg.team?.roleRouting ?? {};
   for (const spec of Object.values(roleRouting)) {
     const provider = spec?.provider as TeamRoleProvider | undefined;
-    if (provider === 'claude' || provider === 'codex' || provider === 'gemini' || provider === 'grok' || provider === 'cursor' || provider === 'antigravity') {
+    if (isKnownProvider(provider)) {
       providers.add(provider);
     }
   }

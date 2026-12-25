@@ -46,6 +46,11 @@ export const DEFAULT_ROLE_BASH_GUARD_ROLES = [
   ...['verifier', 'scientist'].map((r) => `oh-my-claudecode:${r}=verify`),
 ].join(',');
 
+// The debug tool (src/tools/debug): the read-only profile lets through only the actions that read the session. launch and continue run
+// the program, evaluate runs an expression in it, and the breakpoint and terminate actions change the session.
+const DEBUG_TOOL = /(^|__)debug$/;
+const DEBUG_READONLY_ACTIONS = new Set(['sessions', 'threads', 'stack_trace', 'scopes', 'variables', 'output']);
+
 const MAX_DEPTH = 3; // nested bash -c, sh -c, zsh -c and eval texts the verify profile reads; deeper refuses
 
 const refuse = (reason) => ({ ok: false, reason });
@@ -337,21 +342,26 @@ const LSP_RENAME_TOOL = /(^|__)lsp_rename$/;
 const OC_PATH_TOOL = /(^|__)oc_path$/;
 // The conflict_resolve tool rewrites one conflict block of a file (conflict_list only reads).
 const CONFLICT_RESOLVE_TOOL = /(^|__)conflict_resolve$/;
+// The offload_task tool writes its target when the task is generate. The guard does not know the kind of the task, so the read-only
+// profile refuses every call that names a target (a summary or a digest takes no target).
+const OFFLOAD_TOOL = /(^|__)offload_task$/;
 
-// Whether a profile judges a tool at all: Bash, Monitor and PowerShell always; the read-only profile also the file writers it refuses.
+// Whether a profile judges a tool at all: Bash, Monitor and PowerShell always; the read-only profile also the file writers and the debug tool it refuses.
 export function roleGuardsTool(profile, toolName) {
   if (toolName === 'Bash' || toolName === 'Monitor' || toolName === 'PowerShell' || SANDBOX_TOOL_PATTERN.test(toolName)) return true;
   return profile === 'readonly' && (
     toolName === 'Edit' || toolName === 'Write' || toolName === 'NotebookEdit' || toolName === 'MultiEdit' || /(^|__)ast_grep_replace$/.test(toolName)
     || BINARY_WRITE_TOOL.test(toolName) || LSP_REPLACE_TOOL.test(toolName) || LSP_RENAME_TOOL.test(toolName)
-    || OC_PATH_TOOL.test(toolName) || CONFLICT_RESOLVE_TOOL.test(toolName)
+    || OC_PATH_TOOL.test(toolName) || DEBUG_TOOL.test(toolName) || OFFLOAD_TOOL.test(toolName)
+    || CONFLICT_RESOLVE_TOOL.test(toolName)
   );
 }
 
 // The verdict on one tool call of a role: { ok, reason }. Bash and Monitor run the command text under the profile. PowerShell is refused
 // in both profiles, because its text is not read. The read-only profile refuses the file writers, ast_grep_replace unless dryRun is true,
 // the binary tools that change the project or run code (binary_edit, binary_script), lsp_replace_symbol, lsp_rename with apply true,
-// oc_path set unless dryRun is true, and conflict_resolve.
+// oc_path set unless dryRun is true, the debug actions that are not inspection, offload_task with a target (generate writes
+// the target), and conflict_resolve.
 export function evaluateRoleToolCall(profile, toolName, toolInput, options = {}) {
   if (toolName === 'Bash' || toolName === 'Monitor') {
     return evaluateRoleBash(typeof toolInput?.command === 'string' ? toolInput.command : '', profile, options);
@@ -371,6 +381,9 @@ export function evaluateRoleToolCall(profile, toolName, toolInput, options = {})
     return ownWorkerFile(options.ownWorkerDir, toolInput?.file_path) ? ALLOW : refuse('Edit writes files outside the worker directory');
   }
   if (profile === 'readonly' && (toolName === 'Write' || toolName === 'NotebookEdit' || toolName === 'MultiEdit')) return refuse(`${toolName} writes files`);
+  if (profile === 'readonly' && DEBUG_TOOL.test(toolName) && !DEBUG_READONLY_ACTIONS.has(toolInput?.action)) {
+    return refuse(`debug action ${String(toolInput?.action)} is refused for the read-only profile; allowed: ${[...DEBUG_READONLY_ACTIONS].join(', ')}`);
+  }
   if (profile === 'readonly' && /(^|__)ast_grep_replace$/.test(toolName) && toolInput?.dryRun === false) {
     return refuse('ast_grep_replace with dryRun false writes files');
   }
@@ -383,6 +396,9 @@ export function evaluateRoleToolCall(profile, toolName, toolInput, options = {})
     return refuse(`${toolName} set writes the file unless dryRun is true`);
   }
   if (profile === 'readonly' && CONFLICT_RESOLVE_TOOL.test(toolName)) return refuse(`${toolName} rewrites a conflict block of a file`);
+  if (profile === 'readonly' && OFFLOAD_TOOL.test(toolName) && toolInput?.target !== undefined && toolInput?.target !== null && toolInput?.target !== '') {
+    return refuse(`${toolName} with a target writes a file (generate)`);
+  }
   return ALLOW;
 }
 

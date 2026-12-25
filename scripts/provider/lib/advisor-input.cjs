@@ -68,6 +68,9 @@ const trimTrailing = (name) => name.replace(/[. ]+$/, '');
 const CREDENTIAL_REFUSAL = 'credential pattern (login of the host, copies of the session settings, provider key and profile files)';
 const COMPONENT_REFUSAL = 'component .git, .claude or .omc (shared repository state and session configuration)';
 const KEY_REFUSAL = 'key file (.env*, *.pem, id_rsa*)';
+const ALIAS_REFUSAL = 'Windows alias of a protected name (a short 8.3 name such as GIT~1, or an alternate data stream such as .env::$DATA)';
+// A component with `:` is an alternate data stream on NTFS, and one with `~` and a digit may be a short 8.3 name.
+const NTFS_ALIAS = /~\d|:/;
 const credentialRefusal = (raw, env) => (credentialPatterns(env).some((re) => caseless(re).test(raw)) ? CREDENTIAL_REFUSAL : null);
 // Fold a single path component for the name comparisons: without case on every platform, without trailing dots or spaces
 // everywhere (`.git.` and `.env ` name `.git` and `.env` on Windows, and the write rules refuse the same spelling on every
@@ -103,6 +106,10 @@ const GIT_DIFF_FORMAT = ['--no-ext-diff', '--no-color', '--no-textconv', '--no-r
 // ' ', '+' or '-', and the line numbers depend on every context row.
 const GIT_DIFF_CONFIG = ['-c', 'diff.suppressBlankEmpty=false'];
 
+// The drive letter of a Windows path in upper case, so containment compares c: and C: as the same volume. The rest of the path
+// keeps its case: a native realpath returns the on-disk casing, and case-sensitive directories can hold distinct siblings.
+const driveCase = (p, platform) => (platform === 'win32' ? String(p).replace(/^([a-z]):/, (_, d) => `${d.toUpperCase()}:`) : p);
+
 // Verification of the path of a named file: the credential pattern on the raw path, then realpath (symlinks resolved),
 // which must lie under realpath(the base directory); the credential pattern again on the resolved path (a symlink target
 // or an 8.3 alias can spell a protected name the raw form hid); the components .git/.claude/.omc under the base and the
@@ -123,11 +130,8 @@ function verifyPath(raw, base, options = {}) {
   try { real = resolveReal(absolute); } catch { return { refusal: 'inaccessible (missing file, permissions or a broken symlink)' }; }
   let baseReal;
   try { baseReal = resolveReal(base); } catch { return { refusal: 'base directory inaccessible' }; }
-  // Containment is separator-aware the way the platform names paths. Native Windows realpath returns the actual on-disk
-  // casing, so compare segments case-sensitively (case-sensitive NTFS directories can hold distinct siblings); only the
-  // drive letter compares without case, since c: and C: name the same volume.
-  const driveCase = (p) => (platform === 'win32' ? String(p).replace(/^([a-z]):/, (_, d) => `${d.toUpperCase()}:`) : p);
-  if (!pathWithin(driveCase(real), driveCase(baseReal), platform, { caseInsensitive: false })) return { refusal: `outside the worktree (${base})` };
+  // Containment is separator-aware the way the platform names paths; segments compare case-sensitively (see driveCase).
+  if (!pathWithin(driveCase(real, platform), driveCase(baseReal, platform), platform, { caseInsensitive: false })) return { refusal: `outside the worktree (${base})` };
   // The resolved path can spell a credential name that the raw form hid (a Windows 8.3 alias, a symlink target).
   if (credentials.some((re) => caseless(re).test(real))) return { refusal: CREDENTIAL_REFUSAL };
   const rel = pathApi.relative(baseReal, real);
@@ -136,11 +140,41 @@ function verifyPath(raw, base, options = {}) {
   return { real };
 }
 
+// Verification of the target of a write (generate): the target need not exist yet. Its directory must resolve, symlinks followed,
+// under the real base, and the name, joined to that real directory, then passes the checks of verifyPath. The write replaces the
+// entry at the name (rename), so a link at the name is replaced and never followed. Returns { real } (the path to write) or
+// { refusal: reason }. Fail-closed, as verifyPath.
+function verifyTarget(raw, base, { realpathFn, env = process.env, platform = process.platform } = {}) {
+  const pathApi = platform === 'win32' ? win32Path : posixPath;
+  const resolveReal = realpathFn || realpathFor(platform);
+  const credentials = credentialPatterns(env);
+  if (credentials.some((re) => caseless(re).test(raw))) return { refusal: CREDENTIAL_REFUSAL };
+  const absolute = pathApi.isAbsolute(raw) ? raw : pathApi.join(base, raw);
+  const lexical = pathApi.relative(base, absolute);
+  if (lexical === '' || lexical === '..' || lexical.startsWith(`..${pathApi.sep}`) || pathApi.isAbsolute(lexical)) {
+    return { refusal: `outside the worktree (${base})` };
+  }
+  let baseReal;
+  let parent;
+  try { baseReal = resolveReal(base); } catch { return { refusal: 'base directory inaccessible' }; }
+  try { parent = resolveReal(pathApi.dirname(absolute)); } catch { return { refusal: 'the directory of the target does not exist or cannot be resolved' }; }
+  if (!pathWithin(driveCase(parent, platform), driveCase(baseReal, platform), platform, { caseInsensitive: false })) {
+    return { refusal: `the directory of the target leads outside the worktree (${base}) through a symlink` };
+  }
+  const real = pathApi.join(parent, pathApi.basename(absolute));
+  if (credentials.some((re) => caseless(re).test(real))) return { refusal: CREDENTIAL_REFUSAL };
+  const location = locationRefusal(slashed(pathApi.relative(baseReal, real), pathApi), platform);
+  return location ? { refusal: location } : { real };
+}
+
 // The refusal of a path that an answer may write: the name rules of verifyPath, for a path that may not exist yet (so there
-// is no realpath). rel is the slash-separated path relative to the worktree; the caller refuses symbolic links and paths
-// outside it. Returns the refusal reason, or null when the path may be written.
+// is no realpath). Without a realpath no Windows alias can be expanded, so 8.3 short names and alternate data streams are
+// refused on every platform. rel is the slash-separated path relative to the worktree; the caller refuses symbolic links
+// and paths outside it. Returns the refusal reason, or null when the path may be written.
 function writeRefusal(raw, rel, env = process.env) {
-  return credentialRefusal(raw, env) ?? locationRefusal(rel);
+  const refusal = credentialRefusal(raw, env) ?? locationRefusal(rel);
+  if (refusal !== null) return refusal;
+  return rel.split('/').some((x) => NTFS_ALIAS.test(x)) ? ALIAS_REFUSAL : null;
 }
 
 // Question fields: a line `NAME: text` starts a field only when NAME is one of the template fields (TEMPLATE); other
@@ -677,4 +711,4 @@ function compareDiffHash({ base, diffBase = 'HEAD', startHash, startHead = null,
   return false;
 }
 
-module.exports = { enabled, caps, parseFields, trimMaterial, verifyPath, writeRefusal, embedFile, embedDiffFile, parseDiff, shownFromPrompt, buildInput, secretsInText, redactPatterns, maskSecrets, collectTaskDiff, compareDiffHash, TEMPLATE, FIELD_NAMES, credentialPatterns };
+module.exports = { enabled, caps, parseFields, trimMaterial, verifyPath, verifyTarget, writeRefusal, embedFile, embedDiffFile, parseDiff, shownFromPrompt, buildInput, secretsInText, redactPatterns, maskSecrets, collectTaskDiff, compareDiffHash, TEMPLATE, FIELD_NAMES, credentialPatterns, FORBIDDEN_COMPONENTS, KEY_NAME_PATTERN };

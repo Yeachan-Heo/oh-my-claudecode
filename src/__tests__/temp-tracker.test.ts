@@ -217,6 +217,10 @@ describe('classifyTempFile', () => {
     const inScratch = makeFile('test_s.py', scratch);
     expect(classifyTempFile(inScratch, { scratchpadDir: scratch })).toBeNull();
 
+    // The session scratchpad lives under a claude-* tree of the temp root, so the segment rule excludes it too.
+    const scratchpad = makeFile('test_s.py', join(root, 'claude-1000', 'session', 'scratchpad'));
+    expect(classifyTempFile(scratchpad, { tmpRoot: root })).toBeNull();
+
     // The alternative root exists and the file is real and outside it, so only the isInside rule refuses it.
     const elsewhere = join(root, 'elsewhere');
     mkdirSync(elsewhere);
@@ -768,6 +772,27 @@ describe('sweepTempCleanup', () => {
   });
 });
 
+describe('markTempRewrite', () => {
+  it('does not throw, marks no row and keeps the file when a tracked file no longer classifies as a temp file', () => {
+    // A .git entry appears in the file's folder, so classifyTempFile refuses the file and dropReason takes its out-of-scope branch.
+    // That branch needs the temp root the call passes; without it, realpathOr(undefined) throws a TypeError.
+    const file = makeFile('tmp_rewrite.txt');
+    trackTempFile({ stateDir, sessionId: 'sRewrite', filePath: file });
+    expect(entriesOf('sRewrite')).toHaveLength(1);
+    const before = lstatSync(file);
+    mkdirSync(join(root, 'work', '.git'));
+
+    expect(() =>
+      markTempRewrite({ stateDir, sessionId: 'sRewrite', toolName: 'Edit', toolInput: { file_path: file }, toolUseId: 'uStale', tmpRoot: root }),
+    ).not.toThrow();
+
+    expect(entriesOf('sRewrite')).toHaveLength(1);
+    expect(entriesOf('sRewrite')[0].rewriteTag).toBeUndefined();
+    expect(readFileSync(file, 'utf8')).toBe('x');
+    expect(lstatSync(file).ino).toBe(before.ino);
+  });
+});
+
 describe('forgetTempPath', () => {
   it('removes the row and keeps the file', () => {
     const file = makeFile('test_a.py');
@@ -795,6 +820,9 @@ describe('session end', () => {
     OMC_TEMP_CLEANUP: process.env.OMC_TEMP_CLEANUP,
     HOME: process.env.HOME,
     USERPROFILE: process.env.USERPROFILE,
+    TMPDIR: process.env.TMPDIR,
+    TMP: process.env.TMP,
+    TEMP: process.env.TEMP,
   };
 
   beforeEach(() => {
@@ -822,6 +850,29 @@ describe('session end', () => {
 
     expect(existsSync(file)).toBe(false);
     expect(outcome).toHaveProperty('tempCleanup');
+  });
+
+  it('neither tracks nor deletes a test file outside the temp directory', async () => {
+    const project = join(root, 'project-outside');
+    initProject(project);
+    // os.tmpdir() reads TMPDIR (POSIX) or TEMP and TMP (Windows) on each call: the session's temp root is `tmp`, and the file lies beside it, not under it.
+    const tmp = join(root, 'tmp');
+    mkdirSync(tmp);
+    process.env.TMPDIR = tmp;
+    process.env.TMP = tmp;
+    process.env.TEMP = tmp;
+    const inside = makeFile('test_in.py', join(tmp, 'work'));
+    const outside = makeFile('test_out.py', join(root, 'home-user'));
+    const projectState = join(project, '.omc', 'state');
+    // Control: the same kind of file under the temp directory is tracked, so the refusal below comes from the root check.
+    expect(trackTempFile({ stateDir: projectState, sessionId: 'sOut', filePath: inside })).toBe(true);
+    expect(trackTempFile({ stateDir: projectState, sessionId: 'sOut', filePath: outside })).toBe(false);
+
+    process.env.OMC_TEMP_CLEANUP = 'clean';
+    await runForegroundSessionEndCleanup(project, 'sOut', false);
+
+    expect(existsSync(inside)).toBe(false);
+    expect(existsSync(outside)).toBe(true);
   });
 
   it('keeps tracked files with the track switch, which records only, and adds no tempCleanup key', async () => {

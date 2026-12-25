@@ -13,23 +13,39 @@
  * branches, all refs and the tags; a deletion sends none). A bare push takes its remote from the push configuration. Not
  * read: a command inside a command substitution and the script file of a shell. A text that cannot be read (a shell expansion, a file that does not exist, a
  * file over 256 KiB) refuses the write.
- * The denial reason names the category and the line, never the matched text.
+ * The denial reason names the category and the line, never the matched text. With
+ * OMC_PUBLIC_BOUNDARY_LOCK=1 the rules are fixed for the session (publicBoundaryLockDenial).
  */
 
 import { execFileSync } from 'child_process';
+import { createHash } from 'crypto';
 import { Buffer } from 'buffer';
-import { closeSync, existsSync, fstatSync, readFileSync, readSync } from 'fs';
+import { closeSync, existsSync, fstatSync, readdirSync, readFileSync, readSync, realpathSync } from 'fs';
 import { homedir } from 'os';
-import { basename, join, resolve } from 'path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'path';
+import { fileURLToPath } from 'url';
+import { atomicWriteFileSync } from './atomic-write.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './bounded-git-timeout.mjs';
 import { openRegularFile } from './regular-file.mjs';
+import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './state-root.mjs';
 import { classifyPrivateText, compileExpressions, PUBLIC_BOUNDARY_CATEGORIES } from './public-safe-text.mjs';
+import { absoluteWriteTargets, tddProjectRoot } from './tdd-guard.mjs';
 import { RESERVED_BEFORE_COMMAND, tokenizeBash, tokenizePowerShell, wordValue } from './shell-parse.mjs';
 
 // The largest body or gist file that is read. A longer file is unreadable, so the write it belongs to is refused.
 export const PUBLIC_BOUNDARY_READ_BYTES = 256 * 1024;
 // The largest output read from git for a push. A larger range is refused, not skipped.
 const PUSH_GIT_MAX_BUFFER = 64 * 1024 * 1024;
+
+// The owner of the rules: a write to it is refused under the lock, as a write to the rules files is.
+export const PUBLIC_SAFE_TEXT_PATH = fileURLToPath(new URL('./public-safe-text.mjs', import.meta.url));
+// The owner of the rules as a project-relative path: a command that names it is refused, whether it reads or writes it.
+const PUBLIC_SAFE_TEXT_NAME = 'scripts/lib/public-safe-text.mjs';
+export const PUBLIC_BOUNDARY_RULES_STATE = 'public-boundary-rules';
+export const PUBLIC_BOUNDARY_RULES_FILE = 'public-boundary-rules.json';
+
+const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
+const EXTERNAL_RULE_KEYS = new Set(['orgMarkers', 'privatePaths']);
 
 const GH_GROUPS = new Set(['issue', 'pr', 'release', 'gist']);
 const GH_ACTIONS = new Set(['create', 'edit', 'comment', 'review', 'close', 'merge', 'reopen']);
@@ -60,13 +76,28 @@ const GH_COMMAND_SWITCH_FLAGS = new Map([
 ]);
 // Wrappers that run the command after them, and the options of a wrapper that take a value.
 const WRAPPERS = new Set(['env', 'command', 'exec', 'nohup', 'nice', 'time', 'sudo']);
-const WRAPPER_VALUE_OPTIONS = new Set(['-u', '-C', '-n', '-g']);
+const WRAPPER_VALUE_OPTIONS = new Set(['-u', '-C', '-n', '-g', '-D', '--chdir']);
 // `timeout [option] duration command`: the options that take a value; the duration follows the options.
 const TIMEOUT_VALUE_OPTIONS = new Set(['-s', '-k', '--signal', '--kill-after']);
 const ENV_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const GIT_VALUE_OPTIONS = new Set(['-C', '-c', '--namespace']);
 // The git option that names the repository git works in: `--git-dir=<dir>` or `--git-dir <dir>`, and the same for --work-tree.
 const GIT_REPO_OPTION = /^--(?:git-dir|work-tree)(?:=|$)/;
+// A GIT_DIR or GIT_WORK_TREE assignment (its value is read). Bash names are case-sensitive: a word that names one of them is the
+// name a builtin sets (`export GIT_DIR`, `read GIT_DIR`), see setsRepositoryVariable.
+const REPOSITORY_ASSIGNMENT = /^(GIT_DIR|GIT_WORK_TREE)=([\s\S]*)$/;
+const REPOSITORY_NAME = /^GIT_(?:DIR|WORK_TREE)(?:=|$)/;
+// The PowerShell variable `$env:GIT_DIR` or `${env:GIT_DIR}`, with or without `=`. PowerShell names are not case-sensitive. The word
+// starts with UNKNOWN_WORD where its `$` is (see powerShellCommands), so the marker is removed before the test.
+const POWERSHELL_REPOSITORY_VARIABLE = /^\$\{?env:GIT_(?:DIR|WORK_TREE)(?:\}|=|$)/i;
+// The builtins that set the variables they name.
+const SETTING_BUILTINS = new Set(['declare', 'export', 'local', 'mapfile', 'readarray', 'read', 'readonly', 'typeset']);
+// The options of read, mapfile and readarray that take a value. A value is no name the builtin sets (`read -p "$MSG" ans` sets ans).
+const BUILTIN_VALUE_OPTIONS = new Map([
+  ['read', new Set('adinNptu')],
+  ['mapfile', new Set('cCdnOsu')],
+  ['readarray', new Set('cCdnOsu')],
+]);
 // The body of `$(cat <<'DELIM' ... DELIM)` with a quoted delimiter, when it is alone in a word.
 const CAT_HEREDOC = /^\$\(\s*cat\s+<<-?(['"])([^'"\s]+)\1[ \t]*\n([\s\S]*?)\n[ \t]*\2[ \t]*\s*\)$/;
 // Marks a word that a shell expansion may change (a parameter, a command substitution, an arithmetic expansion, a
@@ -108,11 +139,11 @@ const PUSH_LONG_VALUE = new Set(['--push-option', '--repo', '--receive-pack', '-
 const MCP_GITHUB_TOOL = /^mcp__.*github.*__(.+)$/i;
 const MCP_GITHUB_READ = /^(?:get|list|search|read|view|fetch|download)(?:_|$)/i;
 
-function listOf(section, key) {
+function listOf(section, key, label = 'publicBoundary') {
   const value = section[key];
   if (value === undefined) return [];
   if (!Array.isArray(value) || !value.every((item) => typeof item === 'string')) {
-    throw new Error(`publicBoundary.${key} must be a list of strings`);
+    throw new Error(`${label}.${key} must be a list of strings`);
   }
   return value;
 }
@@ -122,10 +153,10 @@ function listOf(section, key) {
  * or invalid one throws (the message names the file, not its path).
  *
  * @param {string} configPath
- * @returns {{ orgMarkers: string[], allowPrivateDocUrls: string[], publicRemotes: string[] }}
+ * @returns {{ orgMarkers: string[], allowPrivateDocUrls: string[], publicRemotes: string[], privatePaths: string[] }}
  */
 export function readPublicBoundarySettings(configPath) {
-  const settings = { orgMarkers: [], allowPrivateDocUrls: [], publicRemotes: [] };
+  const settings = { orgMarkers: [], allowPrivateDocUrls: [], publicRemotes: [], privatePaths: [] };
   if (!existsSync(configPath)) return settings;
   let parsed;
   try {
@@ -143,7 +174,87 @@ export function readPublicBoundarySettings(configPath) {
   // Compiled here with the flags of the scan, so an expression that does not compile fails the read, not the scan.
   compileExpressions('publicBoundary.orgMarkers', orgMarkers, 'gi');
   compileExpressions('publicBoundary.allowPrivateDocUrls', allowPrivateDocUrls, 'i');
-  return { orgMarkers, allowPrivateDocUrls, publicRemotes: listOf(section, 'publicRemotes') };
+  return { orgMarkers, allowPrivateDocUrls, publicRemotes: listOf(section, 'publicRemotes'), privatePaths: [] };
+}
+
+/** True when the rules lock is on (OMC_PUBLIC_BOUNDARY_LOCK=1). Only the value 1 counts. */
+export function lockOn(env = process.env) {
+  return env.OMC_PUBLIC_BOUNDARY_LOCK === '1';
+}
+
+/** The external rules file named by OMC_PUBLIC_BOUNDARY_CONFIG while the lock is on, else null. */
+export function externalRulesPath(env = process.env) {
+  if (!lockOn(env)) return null;
+  const value = env.OMC_PUBLIC_BOUNDARY_CONFIG;
+  return value === undefined || value.trim() === '' ? null : value;
+}
+
+function realOrResolved(path) {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+// True when `child` lies under `parent` (both real paths).
+function isUnder(child, parent) {
+  const rel = relative(parent, child);
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+/**
+ * The external rules file: a JSON object with the lists `orgMarkers` and `privatePaths` (regular expressions). It must be
+ * an absolute path outside the project directory, so the agent cannot edit it from the project. Throws when it cannot be
+ * read or is invalid.
+ */
+function readExternalRules(path, cwd) {
+  if (!isAbsolute(path)) throw new Error('OMC_PUBLIC_BOUNDARY_CONFIG must be an absolute path');
+  let real;
+  try {
+    real = realpathSync(path);
+  } catch {
+    throw new Error('the external rules file cannot be read');
+  }
+  // The project is the repository of cwd, not cwd itself: a hook run in a subdirectory still sees the whole project.
+  if (isUnder(real, realOrResolved(tddProjectRoot(cwd)))) {
+    throw new Error('the external rules file is inside the project; move it out of the project directory');
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(readFileSync(real, 'utf8'));
+  } catch {
+    throw new Error('the external rules file cannot be read or is not valid JSON');
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('the external rules file must hold a JSON object');
+  }
+  for (const key of Object.keys(parsed)) {
+    if (!EXTERNAL_RULE_KEYS.has(key)) throw new Error(`the external rules file has an unknown key: ${key}`);
+  }
+  const orgMarkers = listOf(parsed, 'orgMarkers', 'externalRules');
+  const privatePaths = listOf(parsed, 'privatePaths', 'externalRules');
+  compileExpressions('externalRules.orgMarkers', orgMarkers, 'gi');
+  compileExpressions('externalRules.privatePaths', privatePaths, 'gi');
+  return { orgMarkers, privatePaths };
+}
+
+/**
+ * The rules the boundary applies: the `publicBoundary` section of the configuration file, and while the lock is on, the
+ * external rules file with its organization markers and private paths. Throws when a file cannot be read or is invalid.
+ *
+ * @param {{ configPath: string, cwd: string, env?: NodeJS.ProcessEnv }} call
+ */
+export function loadPublicBoundaryRules({ configPath, cwd, env = process.env }) {
+  const settings = readPublicBoundarySettings(configPath);
+  const path = externalRulesPath(env);
+  if (path === null) return settings;
+  const external = readExternalRules(path, cwd);
+  return {
+    ...settings,
+    orgMarkers: [...settings.orgMarkers, ...external.orgMarkers],
+    privatePaths: external.privatePaths,
+  };
 }
 
 /**
@@ -190,6 +301,7 @@ function scanGroup(lines, settings) {
   const hits = classifyPrivateText(text, PUBLIC_BOUNDARY_CATEGORIES, {
     orgMarkers: settings.orgMarkers,
     allowedUrls: settings.allowPrivateDocUrls,
+    privatePaths: settings.privatePaths,
   });
   return hits.map((hit) => {
     let k = starts.length - 1;
@@ -256,11 +368,12 @@ function readBoundedFile(path) {
   }
 }
 
-// One git call with the bounded timeout; null when git fails or runs past the limit.
-function git(cwd, args, maxBuffer) {
+// One git call with the bounded timeout, in the repository of gitInvocation; null when git fails or runs past the limit.
+function git(repo, args, maxBuffer) {
   try {
     return execFileSync('git', ['-c', 'core.quotePath=off', ...args], {
-      cwd,
+      cwd: repo.dir,
+      env: { ...process.env, ...repo.env },
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: BOUNDED_GIT_TIMEOUT_MS,
@@ -412,7 +525,8 @@ function unwrapped(words) {
   let i = 0;
   while (i < words.length) {
     const word = words[i];
-    const name = commandName(word);
+    // An option is never a command name: `--chdir=/srv/env` names a directory, not the env wrapper.
+    const name = word.startsWith('-') ? '' : commandName(word);
     if (ENV_ASSIGNMENT.test(word.replace(UNKNOWN_WORD, ''))) {
       i += 1;
     } else if (WRAPPERS.has(name)) {
@@ -450,26 +564,127 @@ function cdTarget(argv, dir) {
   return directoryOf(dir, operand);
 }
 
+// The directory option of a wrapper, read as getopt reads it: `-C<dir>` or `-C <dir>` for env, `-D<dir>` or `-D <dir>` for sudo,
+// and `--chdir=<dir>` or `--chdir <dir>` for both. Returns the value (null when the word that holds it is missing) and how many
+// words the option takes from `at`; null when the word at `at` is not that option.
+function chdirOption(wrapper, words, at) {
+  const short = wrapper === 'env' ? '-C' : '-D';
+  const word = words[at];
+  if (word === short || word === '--chdir') return { value: words[at + 1] ?? null, count: 2 };
+  if (word.startsWith('--chdir=')) return { value: word.slice('--chdir='.length), count: 1 };
+  if (word.startsWith(short)) return { value: word.slice(short.length), count: 1 };
+  return null;
+}
+
+// The directory a command runs in after the wrappers before its name, from their directory options (chdirOption). Null when such
+// a directory is not known. A `cd` in the shell is not a wrapper (see shellSends).
+function wrapperDirectory(words, argv, dir) {
+  const prefix = words.slice(0, words.length - argv.length);
+  let current = dir;
+  let wrapper = null;
+  for (let i = 0; i < prefix.length; i += 1) {
+    const option = wrapper === null ? null : chdirOption(wrapper, prefix, i);
+    if (option !== null) {
+      current = option.value === null ? null : directoryOf(current, option.value);
+      i += option.count - 1;
+    } else if (WRAPPERS.has(commandName(prefix[i]))) {
+      wrapper = commandName(prefix[i]);
+    }
+  }
+  return current;
+}
+
 // The git subcommand of an argument vector (after `-C <dir>`, `-c <key=value>` and similar), with its index and the
-// directory git runs in (null when that is not known).
-function gitInvocation(argv, cwd) {
+// repository git reads (see repositoryOf). `assigned` holds the GIT_DIR and GIT_WORK_TREE values set before the command.
+function gitInvocation(argv, cwd, assigned = {}) {
   let dir = cwd;
+  // The values the command sets. An option wins over the variable of the same name, as git reads it.
+  const variables = { ...assigned };
   for (let i = 1; i < argv.length; i += 1) {
     const word = argv[i];
     if (GIT_REPO_OPTION.test(word)) {
-      // The repository git works in: an unknown value makes the repository, and so the directory, unknown.
       const attached = word.includes('=');
-      const value = attached ? word : (argv[i + 1] ?? '');
+      const value = attached ? word.slice(word.indexOf('=') + 1) : (argv[i + 1] ?? '');
       if (!attached) i += 1;
-      if (value.includes(UNKNOWN_WORD)) dir = null;
+      variables[word.startsWith('--git-dir') ? 'GIT_DIR' : 'GIT_WORK_TREE'] = value;
     } else if (GIT_VALUE_OPTIONS.has(word)) {
       if (word === '-C') dir = directoryOf(dir, argv[i + 1] ?? '.');
       i += 1;
     } else if (!word.startsWith('-')) {
-      return { subcommand: word, index: i, dir };
+      return { subcommand: word, index: i, repo: repositoryOf(dir, variables) };
     }
   }
-  return { subcommand: null, index: -1, dir };
+  return { subcommand: null, index: -1, repo: null };
+}
+
+// The repository a git call reads: the directory it runs in and the GIT_DIR and GIT_WORK_TREE values that name it, made absolute
+// from that directory (git reads a relative one from there). Null when the directory is not known, or a value is unknown or empty.
+function repositoryOf(dir, variables) {
+  if (dir === null) return null;
+  const env = {};
+  for (const [key, value] of Object.entries(variables)) {
+    const path = value === '' ? null : directoryOf(dir, value);
+    if (path === null) return null;
+    env[key] = path;
+  }
+  return { dir, env };
+}
+
+// The GIT_DIR and GIT_WORK_TREE assignments before the command name (`GIT_DIR=<dir> git push`, `env GIT_DIR=<dir> git push`). When an
+// earlier command of the line set one (`exported`, see shellSends), both are unknown unless this command assigns them.
+function assignedRepository(words, argv, exported) {
+  const variables = exported ? { GIT_DIR: UNKNOWN_WORD, GIT_WORK_TREE: UNKNOWN_WORD } : {};
+  for (const word of words.slice(0, words.length - argv.length)) {
+    const match = REPOSITORY_ASSIGNMENT.exec(word);
+    if (match) variables[match[1]] = match[2];
+  }
+  return variables;
+}
+
+// Whether a simple command sets GIT_DIR or GIT_WORK_TREE for the commands after it on the line. In PowerShell, a word with
+// `$env:GIT_DIR` or `${env:GIT_DIR}` does. In Bash, a standalone assignment (`GIT_DIR=<dir>`) does, and so does a builtin that names
+// one of them (`export GIT_DIR=<dir>`, `declare -x`, `read GIT_DIR`, `printf -v GIT_DIR`). An assignment before a command
+// (`GIT_DIR=<dir> git log`) sets it for that command only; unset, grep, echo and `git_dir=` do not set it.
+function setsRepositoryVariable(words, argv, powershell) {
+  if (powershell) return words.some((word) => POWERSHELL_REPOSITORY_VARIABLE.test(word.replace(UNKNOWN_WORD, '')));
+  if (argv.length === 0) return words.some((word) => REPOSITORY_ASSIGNMENT.test(word));
+  // `builtin` and `eval` run the command that follows them, so that command is the one read (`eval export GIT_DIR=<dir>`).
+  let at = 0;
+  while (argv[at] === 'builtin' || argv[at] === 'eval') at += 1;
+  const command = argv.slice(at);
+  if (command.length === 0) return false;
+  const name = commandName(command[0]);
+  if (name === 'printf') {
+    const v = command.indexOf('-v');
+    return v >= 0 && namesRepositoryVariable(command[v + 1]);
+  }
+  if (!SETTING_BUILTINS.has(name)) return false;
+  const operands = BUILTIN_VALUE_OPTIONS.has(name)
+    ? operandsAfterOptions(command.slice(1), BUILTIN_VALUE_OPTIONS.get(name))
+    : command.slice(1);
+  return operands.some(namesRepositoryVariable);
+}
+
+// Whether a word that a builtin sets names GIT_DIR or GIT_WORK_TREE. A name that a shell expansion makes (`export $NAME=<dir>`) is
+// taken as one: its value is not known.
+function namesRepositoryVariable(word) {
+  return word !== undefined && (word.startsWith(UNKNOWN_WORD) || REPOSITORY_NAME.test(word));
+}
+
+// The operands of a builtin after its options, read as getopt reads them: an option is a word that starts with -, and an option in
+// valueLetters takes the rest of its word or the next word. Options end at the first operand or at --.
+function operandsAfterOptions(args, valueLetters) {
+  let at = 0;
+  while (at < args.length && args[at].startsWith('-') && args[at] !== '-') {
+    if (args[at] === '--') {
+      at += 1;
+      break;
+    }
+    const letters = [...args[at].slice(1)];
+    const value = letters.findIndex((letter) => valueLetters.has(letter));
+    at += value === letters.length - 1 ? 2 : 1;
+  }
+  return args.slice(at);
 }
 
 // The global flags of gh that take their value from the next word: the repository and the host. Their value is no group or verb.
@@ -637,13 +852,13 @@ function ghEntries(argv, cwd, heredocs, powershell) {
 
 // The remote of a push that names none: the remote of the upstream (`@{push}`), else the push remote of the branch
 // (branch.<b>.pushRemote), the push default (remote.pushDefault), the remote of the branch (branch.<b>.remote), the only remote the repository has, and origin.
-function defaultPushRemote(dir, remotes) {
-  const upstream = git(dir, ['rev-parse', '--abbrev-ref', '@{push}']);
+function defaultPushRemote(repo, remotes) {
+  const upstream = git(repo, ['rev-parse', '--abbrev-ref', '@{push}']);
   if (upstream !== null && upstream.includes('/')) return upstream.trim().split('/')[0];
-  const branch = git(dir, ['symbolic-ref', '--short', '-q', 'HEAD'])?.trim() ?? '';
+  const branch = git(repo, ['symbolic-ref', '--short', '-q', 'HEAD'])?.trim() ?? '';
   const keys = branch === '' ? ['remote.pushDefault'] : [`branch.${branch}.pushRemote`, 'remote.pushDefault', `branch.${branch}.remote`];
   for (const key of keys) {
-    const value = git(dir, ['config', '--get', key])?.trim();
+    const value = git(repo, ['config', '--get', key])?.trim();
     if (value) return value;
   }
   return remotes.length === 1 ? remotes[0].name : 'origin';
@@ -652,8 +867,8 @@ function defaultPushRemote(dir, remotes) {
 // The configured remotes of the repository that have an address, each with its fetch URLs and its push URLs, read from one
 // `git remote -v`. A configuration section that names no URL (such as `[remote "x"] prune = true`) is no remote here. Null
 // when git cannot list them (the directory of the push is unknown or is not a repository), so the push cannot be read.
-function configuredRemotes(dir) {
-  const listing = git(dir, ['remote', '-v']);
+function configuredRemotes(repo) {
+  const listing = git(repo, ['remote', '-v']);
   if (listing === null) return null;
   const remotes = new Map();
   for (const line of listing.split('\n')) {
@@ -780,51 +995,51 @@ function remoteMatches(url, patterns) {
 
 // Whether a source names no commit: no ref or revision has that name, or the name is an object that is not a commit (a tree
 // or a blob). A name whose object is missing is still a commit; git cannot read it, which is a different reason.
-function namesNoCommit(dir, source) {
-  const sha = git(dir, ['rev-parse', '--verify', '--quiet', source]);
+function namesNoCommit(repo, source) {
+  const sha = git(repo, ['rev-parse', '--verify', '--quiet', source]);
   if (sha === null) return true;
   const id = sha.trim();
-  if (git(dir, ['cat-file', '-e', id]) === null) return false;
-  return git(dir, ['rev-parse', '--verify', '--quiet', `${id}^{commit}`]) === null;
+  if (git(repo, ['cat-file', '-e', id]) === null) return false;
+  return git(repo, ['rev-parse', '--verify', '--quiet', `${id}^{commit}`]) === null;
 }
 
 // The reason for a push whose commit range git cannot read in time. A remote with no fetched refs leaves nothing out, so it
 // is fetched first. An address that no remote names is added as a remote first.
-function unreadablePushDenial(dir, remote, sources) {
+function unreadablePushDenial(repo, remote, sources) {
   // A source that names no commit (a tag or branch that does not exist, a pattern) is the reason, whatever the fetched refs
   // are. A source whose object is missing is not one: its commits cannot be read. A source that starts with -- is a git log
   // option (--all, --branches, --tags), not a ref.
-  if (sources.some((source) => !source.startsWith('--') && namesNoCommit(dir, source))) {
+  if (sources.some((source) => !source.startsWith('--') && namesNoCommit(repo, source))) {
     return SOURCE_DENIAL;
   }
   if (remote === null) return UNNAMED_ADDRESS_DENIAL;
-  const fetched = git(dir, ['for-each-ref', '--count=1', '--format=%(refname)', `refs/remotes/${remote}/`]);
+  const fetched = git(repo, ['for-each-ref', '--count=1', '--format=%(refname)', `refs/remotes/${remote}/`]);
   return fetched !== null && fetched.trim() === '' ? UNFETCHED_REMOTE_DENIAL : UNREADABLE_DENIAL;
 }
 
 // The texts of a push: the added lines of each commit that the remote does not have, and the commit messages. The commits
-// are the revisions of the refspecs (see pushSources), without the remote-tracking refs of the remote the push names and of
-// each configured remote that publicRemotes names (those refs are public already). The remote is the one named, the remote
+// are the revisions of the refspecs (see pushSources), without the remote-tracking refs that are public already (see `left`
+// below). The remote is the one named, the remote
 // whose push URL is the address named, or the default remote of a bare push (see defaultPushRemote). A push to a remote that
 // publicRemotes does not name has no text here. A deletion sends nothing. A bare push after a branch change has no known
 // remote. When the range cannot be read, the push is refused with the reason of unreadablePushDenial.
-function pushTexts(argv, cwd, settings, afterChange, afterBranch) {
-  const { index, dir } = gitInvocation(argv, cwd);
-  if (dir === null) return [{ unreadable: true }];
+function pushTexts(argv, cwd, settings, afterChange, afterBranch, assigned) {
+  const { index, repo } = gitInvocation(argv, cwd, assigned);
+  if (repo === null) return [{ unreadable: true }];
   const words = argv.slice(index + 1);
   const sources = pushSources(words);
   if (sources !== null && sources.length === 0) return [];
-  const { operands, repo } = pushOperands(words);
+  const { operands, repo: repoOption } = pushOperands(words);
   // The repository is the first operand; with none, the value of --repo names it, as git reads it.
-  const named = operands[0] ?? repo;
+  const named = operands[0] ?? repoOption;
   // A bare push after a branch change in the same command has no known target: the upstream it would name is the one of the
   // branch before that change, so the remote is not known whatever that upstream is. After a commit or a merge the branch and
   // its upstream stay, so the upstream decides as for any push.
   if (afterBranch && named === undefined) return [{ refused: BRANCH_BEFORE_PUSH_DENIAL }];
   // The remotes name the target and the refs to leave out. When git cannot list them, the push is unreadable.
-  const table = configuredRemotes(dir);
+  const table = configuredRemotes(repo);
   if (table === null) return [{ unreadable: true }];
-  const target = named ?? defaultPushRemote(dir, table);
+  const target = named ?? defaultPushRemote(repo, table);
   if (target.includes(UNKNOWN_WORD)) return [{ unreadable: true }];
   // A name that no remote has is an address: it is read as the remote whose push URL it is, when there is one. A push goes to
   // every push URL of the remote; the remote's fetch URL is not the one that receives the push.
@@ -835,19 +1050,23 @@ function pushTexts(argv, cwd, settings, afterChange, afterBranch) {
   // A commit or a branch change before this push refuses it above when the remote is public, so a source named HEAD is read
   // here only when the branch has not moved since the hook started.
   if (sources === null) return [{ unreadable: true }];
-  const left = new Set(owner === undefined ? [] : [owner.name]);
-  // The refs of another remote are left out only when it is public in full: its fetch URL and all its push URLs match.
-  if (settings.publicRemotes.length > 0) {
+  // With an empty publicRemotes, the refs of the remote the push names are left out. With publicRemotes, the refs of a remote are
+  // left out only when it is public in full: its fetch URL and all its push URLs match. The named remote is no exception then:
+  // its tracking refs follow its fetch URL, so a private fetch URL puts its commits there.
+  const left = new Set();
+  if (settings.publicRemotes.length === 0) {
+    if (owner !== undefined) left.add(owner.name);
+  } else {
     for (const entry of table) {
       const urls = [...entry.fetch, ...entry.urls];
       if (entry.fetch.length > 0 && urls.every((url) => remoteMatches(url, settings.publicRemotes))) left.add(entry.name);
     }
   }
   const range = [...sources, '--not', ...[...left].map((name) => `--remotes=${name}`), '--'];
-  const diff = git(dir, ['log', '-p', '-m', '--unified=0', '--no-color', '--no-ext-diff', '--format=', ...range], PUSH_GIT_MAX_BUFFER);
-  const messages = git(dir, ['log', '--format=%B', ...range], PUSH_GIT_MAX_BUFFER);
+  const diff = git(repo, ['log', '-p', '-m', '--unified=0', '--no-color', '--no-ext-diff', '--format=', ...range], PUSH_GIT_MAX_BUFFER);
+  const messages = git(repo, ['log', '--format=%B', ...range], PUSH_GIT_MAX_BUFFER);
   // A range that git cannot read is refused: a source that names no commit yet (a ref the command makes, a pattern) is not known.
-  if (diff === null || messages === null) return [{ refused: unreadablePushDenial(dir, owner?.name ?? null, sources) }];
+  if (diff === null || messages === null) return [{ refused: unreadablePushDenial(repo, owner?.name ?? null, sources) }];
   const texts = [];
   for (const [file, lines] of addedLinesByFile(diff)) texts.push({ where: `pushed diff of ${file}`, lines });
   texts.push({ where: 'pushed commit message', lines: numbered(messages) });
@@ -1005,39 +1224,45 @@ function shellSends(command, cwd, powershell, heredocs, state = { changed: false
   for (let index = 0; index < commands.length; index += 1) {
     const { words } = commands[index];
     const argv = unwrapped(words);
+    // A repository variable that an earlier command of the line sets is exported to this one (`export GIT_DIR=<dir>`), so the
+    // repository of a push after it is not known. The variables this command sets before its name are read by assignedRepository.
+    const exported = state.exported;
+    if (setsRepositoryVariable(words, argv, powershell)) state.exported = true;
     if (argv.length === 0) continue;
     const name = commandName(argv[0]);
+    const commandDir = wrapperDirectory(words, argv, dir);
+    const assigned = assignedRepository(words, argv, exported);
     // A command word that a shell expansion sets is unknown when the expansion is the name (`$CMD`). With an expansion in its
     // directory (`$DIR/gh`), the name is the basename, read as it is.
     const unknown = name.includes(UNKNOWN_WORD);
     // Under xargs the input fills the replace strings, or else is appended to the command: a gh write, a git push, an unknown
     // command word, or an action that the input fills is not read.
     const xargs = xargsOf(words, argv);
-    if (xargs !== null && (unknown || sendsText(argv, dir) || (xargs.length > 0 ? replaceInAction(argv, xargs, dir) : inputIsAction(argv, dir)))) {
-      sends.push({ unreadable: true, dir });
+    if (xargs !== null && (unknown || sendsText(argv, commandDir) || (xargs.length > 0 ? replaceInAction(argv, xargs, commandDir) : inputIsAction(argv, commandDir)))) {
+      sends.push({ unreadable: true, dir: commandDir });
       continue;
     }
     // A shell that xargs runs with -c: with no text, the input becomes the command. With a replace string, the input goes into
     // the text, which is refused when it sends or holds the string in a command word. Any other shell text is read below.
     const text = SHELLS.has(name) ? shellText(argv) : null;
-    if (xargs !== null && SHELLS.has(name) && hasShellText(argv) && (text === null || (xargs.length > 0 && replaceUnsafe(text, xargs, dir, depth)))) {
-      sends.push({ unreadable: true, dir });
+    if (xargs !== null && SHELLS.has(name) && hasShellText(argv) && (text === null || (xargs.length > 0 && replaceUnsafe(text, xargs, commandDir, depth)))) {
+      sends.push({ unreadable: true, dir: commandDir });
       continue;
     }
     // A command word that a shell expansion sets is not known inside a shell text, where it may be a gh write or a push.
     if (unknown && depth > 0) {
-      sends.push({ unreadable: true, dir });
+      sends.push({ unreadable: true, dir: commandDir });
       continue;
     }
     if (name === 'cd') {
       dir = cdTarget(argv, dir);
       continue;
     }
-    if (sendsText(argv, dir)) {
-      sends.push({ argv, dir, afterChange: state.changed, afterBranch: state.branched, stdin: stdinHeredocs(commands, index, heredocs, command) });
+    if (sendsText(argv, commandDir)) {
+      sends.push({ argv, dir: commandDir, assigned, afterChange: state.changed, afterBranch: state.branched, stdin: stdinHeredocs(commands, index, heredocs, command) });
     }
     if (name === 'git') {
-      const { subcommand, index: at } = gitInvocation(argv, dir);
+      const { subcommand, index: at } = gitInvocation(argv, commandDir, assigned);
       if (COMMIT_MAKERS.has(subcommand) || makesRef(subcommand, argv, at)) state.changed = true;
       if (BRANCH_MAKERS.has(subcommand) || (subcommand === 'rebase' && rebaseNamesBranch(argv, at)) || (subcommand === 'branch' && setsUpstream(argv, at))) {
         state.branched = true;
@@ -1047,12 +1272,16 @@ function shellSends(command, cwd, powershell, heredocs, state = { changed: false
     // branch change it makes counts for the commands after it; a directory it changes does not.
     if (text !== null) {
       if (depth >= MAX_SHELL_DEPTH) {
-        sends.push({ unreadable: true, dir });
+        sends.push({ unreadable: true, dir: commandDir });
       } else {
-        const inner = { ...state };
-        sends.push(...shellSends(text, dir, false, heredocsOf(text), inner, depth + 1));
+        // The variables this command sets before its name (`GIT_DIR=<dir> bash -c '...'`) reach that text, where the repository is not
+        // known. Only what the text itself sets reaches the commands after it.
+        const inherits = Object.keys(assigned).length > 0;
+        const inner = { ...state, exported: state.exported || inherits };
+        sends.push(...shellSends(text, commandDir, false, heredocsOf(text), inner, depth + 1));
         state.changed = inner.changed;
         state.branched = inner.branched;
+        if (!inherits) state.exported = inner.exported;
       }
     }
   }
@@ -1081,31 +1310,46 @@ const UNFETCHED_REMOTE_DENIAL =
 const UNNAMED_ADDRESS_DENIAL =
   '[PUBLIC BOUNDARY] the commits of this push cannot be read in time, and its address is no remote name. Add the address as a remote (git remote add <remote> <address>), run git fetch <remote>, then push to <remote> by its name.';
 
+// The parts of a tool call that send text outside the machine, or null when it sends none: a GitHub MCP write, or the gh
+// writes and git pushes of a shell command. A read (git status) is no send, so no setting or rule refuses it.
+// `commands` (the bash commands of a sandbox_batch, in order) takes the place of `toolInput.command`; each command is read
+// from `cwd` on its own: a commit or a branch change made by an earlier one counts for the later ones, a `cd` does not.
+function boundaryCall(toolName, toolInput, cwd, commands) {
+  const powershell = toolName === 'PowerShell';
+  const isMcpWrite = MCP_GITHUB_TOOL.test(toolName) && !MCP_GITHUB_READ.test(MCP_GITHUB_TOOL.exec(toolName)[1]);
+  if (isMcpWrite) return { isMcpWrite, sends: [], powershell, heredocs: [] };
+  if (toolName !== 'Bash' && !powershell) return null;
+  const texts = commands ?? [typeof toolInput?.command === 'string' ? toolInput.command : ''];
+  const state = { changed: false, branched: false };
+  const heredocs = [];
+  // A here-document inside a word (`--title "$(cat <<'T' ...)"`) feeds that substitution, not a command of the line.
+  const sends = texts.flatMap((command) => {
+    const docs = powershell ? [] : heredocsOf(command);
+    if (!powershell) heredocs.push(...docs);
+    return shellSends(command, cwd, powershell, docs, state);
+  });
+  return sends.length === 0 ? null : { isMcpWrite, sends, powershell, heredocs };
+}
+
 /**
  * The denial reason for a tool call that would send text outside the machine, or null when it may go.
  *
  * A shell call reads `toolInput.command`; `commands` (the bash commands of a sandbox_batch, in order) takes its place. Each command is
  * read from `cwd` on its own: a commit or a branch change made by an earlier one counts for the later ones, a `cd` does not.
  *
- * @param {{ toolName: string, toolInput: Record<string, unknown>, commands?: string[], cwd: string, configPath: string }} call
+ * @param {{ toolName: string, toolInput: Record<string, unknown>, commands?: string[], cwd: string, configPath: string, env?: NodeJS.ProcessEnv }} call
  * @returns {string | null}
  */
-export function publicBoundaryDenial({ toolName, toolInput, commands, cwd, configPath }) {
-  const isShell = toolName === 'Bash' || toolName === 'PowerShell';
-  const powershell = toolName === 'PowerShell';
-  const isMcpWrite = MCP_GITHUB_TOOL.test(toolName) && !MCP_GITHUB_READ.test(MCP_GITHUB_TOOL.exec(toolName)[1]);
-  if (!isShell && !isMcpWrite) return null;
+export function publicBoundaryDenial({ toolName, toolInput, commands, cwd, configPath, env = process.env }) {
   // The commands that send text are found before the settings are read: a read (git status) is never refused by them.
-  const texts = isShell ? (commands ?? [typeof toolInput.command === 'string' ? toolInput.command : '']) : [];
-  const state = { changed: false, branched: false };
-  // A here-document inside a word (`--title "$(cat <<'T' ...)"`) feeds that substitution, not a command of the line.
-  const sends = texts.flatMap((command) => shellSends(command, cwd, powershell, powershell ? [] : heredocsOf(command), state));
-  if (!isMcpWrite && sends.length === 0) return null;
+  const call = boundaryCall(toolName, toolInput, cwd, commands);
+  if (call === null) return null;
+  const { isMcpWrite, sends, powershell } = call;
   let settings;
   try {
-    settings = readPublicBoundarySettings(configPath);
+    settings = loadPublicBoundaryRules({ configPath, cwd, env });
   } catch (error) {
-    return `[PUBLIC BOUNDARY] the configuration cannot be read (${error.message}); fix publicBoundary in the configuration file.`;
+    return `[PUBLIC BOUNDARY] the configuration cannot be read (${error.message}); nothing is sent until the rules load.`;
   }
   if (isMcpWrite) {
     for (const text of stringValues(toolInput)) {
@@ -1115,13 +1359,189 @@ export function publicBoundaryDenial({ toolName, toolInput, commands, cwd, confi
   }
   for (const send of sends) {
     if (send.unreadable || send.dir === null) return UNREADABLE_DENIAL;
-    const { argv, dir, afterChange, afterBranch, stdin } = send;
-    const entries = isGhWrite(argv) ? ghEntries(argv, dir, stdin, powershell) : pushTexts(argv, dir, settings, afterChange, afterBranch);
+    const { argv, dir, afterChange, afterBranch, stdin, assigned } = send;
+    const entries = isGhWrite(argv) ? ghEntries(argv, dir, stdin, powershell) : pushTexts(argv, dir, settings, afterChange, afterBranch, assigned);
     for (const entry of entries) {
       if (entry.refused) return entry.refused;
       if (entry.unreadable) return UNREADABLE_DENIAL;
       for (const hit of scanLines(entry.lines, settings)) return denialFor({ ...hit, where: entry.where });
     }
+  }
+  return null;
+}
+
+// The fingerprint of the rules a session starts with: the external rules file, the publicBoundary section of the
+// configuration file and the owner of the rules. A file that cannot be read has the fingerprint null.
+function fileSha256(path) {
+  try {
+    return createHash('sha256').update(readFileSync(path)).digest('hex');
+  } catch {
+    return null;
+  }
+}
+
+function sectionSha256(configPath) {
+  try {
+    const parsed = JSON.parse(readFileSync(configPath, 'utf8'));
+    return createHash('sha256').update(JSON.stringify(parsed?.publicBoundary ?? null)).digest('hex');
+  } catch {
+    return null;
+  }
+}
+
+export function rulesFingerprint({ configPath, env = process.env }) {
+  const external = externalRulesPath(env);
+  return {
+    external: external === null ? null : { path: external, sha256: fileSha256(external) },
+    section: existsSync(configPath) ? sectionSha256(configPath) : null,
+    owner: fileSha256(PUBLIC_SAFE_TEXT_PATH),
+  };
+}
+
+// The primary checkout of the repository of a directory. Every linked worktree of one repository maps to the same one, so a session
+// that runs in a worktree reads the snapshot its SessionStart wrote; resolveOmcStateRoot alone gives each worktree its own root.
+// Outside git, or for a submodule, it is the directory itself.
+function primaryCheckout(directory) {
+  try {
+    const commonDir = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
+      cwd: directory,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
+      timeout: BOUNDED_GIT_TIMEOUT_MS,
+    }).trim();
+    if (basename(commonDir) === '.git') return dirname(commonDir);
+  } catch {}
+  return directory;
+}
+
+/** The snapshot file of the session, or null when there is no session id. */
+export async function publicBoundarySnapshotPath(directory, sessionId) {
+  if (!sessionId) return null;
+  const paths = await resolveSessionStatePathsForHook(directory, PUBLIC_BOUNDARY_RULES_STATE, sessionId, {
+    fileName: PUBLIC_BOUNDARY_RULES_FILE,
+    omcRoot: await resolveOmcStateRoot(primaryCheckout(directory)),
+  });
+  return paths.sessionScopedPath ?? null;
+}
+
+function writeSnapshot(path, fingerprint) {
+  atomicWriteFileSync(path, JSON.stringify({ fingerprint }, null, 2));
+}
+
+function readSnapshot(path) {
+  if (path === null) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(path, 'utf8'));
+    return parsed?.fingerprint && typeof parsed.fingerprint === 'object' ? parsed.fingerprint : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * SessionStart with the lock on: takes the rules of the session into its snapshot. Does nothing while the lock is off.
+ *
+ * keepExisting (a compact or resume start) keeps a snapshot the session already has; a startup or clear takes the rules as they are.
+ *
+ * @param {{ directory: string, sessionId: string | undefined, configPath: string, env?: NodeJS.ProcessEnv, keepExisting?: boolean }} call
+ */
+export async function snapshotPublicBoundaryRules({ directory, sessionId, configPath, env = process.env, keepExisting = false }) {
+  if (!lockOn(env)) return;
+  const path = await publicBoundarySnapshotPath(directory, sessionId);
+  if (path === null) return;
+  if (keepExisting && existsSync(path)) return;
+  writeSnapshot(path, rulesFingerprint({ configPath, env }));
+}
+
+/**
+ * `omc public-check --accept-rules`: takes the current rules into the snapshot of every session of the project, so the
+ * sessions go on after a deliberate change. A snapshot whose external rules file is not the one the environment names is
+ * refused: the call throws and writes nothing, since the session would then be checked against rules it never had.
+ * Returns the number of snapshots written.
+ */
+export async function acceptPublicBoundaryRules({ directory, configPath, env = process.env }) {
+  const sessionsDir = join(await resolveOmcStateRoot(primaryCheckout(directory)), 'state', 'sessions');
+  if (!existsSync(sessionsDir)) return 0;
+  const fingerprint = rulesFingerprint({ configPath, env });
+  const paths = [];
+  for (const entry of readdirSync(sessionsDir, { withFileTypes: true })) {
+    const path = join(sessionsDir, entry.name, PUBLIC_BOUNDARY_RULES_FILE);
+    if (!entry.isDirectory() || !existsSync(path)) continue;
+    const snapshot = readSnapshot(path);
+    const sessionRules = snapshot?.external?.path ?? null;
+    const environmentRules = fingerprint.external?.path ?? null;
+    if (snapshot !== null && sessionRules !== environmentRules) {
+      throw new Error(
+        `session ${entry.name} has the external rules file ${sessionRules ?? 'none'}, the environment gives ${environmentRules ?? 'none'}; ` +
+          'set OMC_PUBLIC_BOUNDARY_LOCK and OMC_PUBLIC_BOUNDARY_CONFIG as the session has them',
+      );
+    }
+    paths.push(path);
+  }
+  for (const path of paths) writeSnapshot(path, fingerprint);
+  return paths.length;
+}
+
+function rulesChangedDenial(detail) {
+  return `[PUBLIC BOUNDARY] rules-changed: ${detail}. Start a new session, or run \`omc public-check --accept-rules\` in a terminal to take the current rules.`;
+}
+
+// The rules files by path: the configuration file, the external rules file and the owner of the rules.
+function rulesPaths(configPath, env) {
+  return [configPath, externalRulesPath(env), PUBLIC_SAFE_TEXT_PATH].filter((path) => path !== null);
+}
+
+// True when the call would change a rules file: one of rulesPaths, or a session snapshot (a file of the snapshot name, in any session).
+function writesRulesFile(toolName, data, cwd, configPath, env) {
+  if (!WRITE_TOOLS.has(toolName) && toolName !== 'Bash') return false;
+  const rulesFiles = rulesPaths(configPath, env);
+  const targets = absoluteWriteTargets(toolName, data, cwd);
+  return targets.some(
+    ({ path }) => basename(path) === PUBLIC_BOUNDARY_RULES_FILE || rulesFiles.some((file) => realOrResolved(path) === realOrResolved(file)),
+  );
+}
+
+// True when a shell command names a rules file or a snapshot: by full path, by the owner's project-relative path, or by the
+// snapshot or configuration file name. The scanner of the write targets does not read every interpreter or variable, so a
+// command that names the file is refused whatever it does with it.
+// This is a substring match and best effort only: a name built by a glob, a concatenation or a variable, or a session directory copied
+// whole, is not matched.
+function namesRulesFile(command, configPath, env) {
+  const names = [
+    ...rulesPaths(configPath, env),
+    PUBLIC_BOUNDARY_RULES_FILE,
+    basename(configPath),
+    PUBLIC_SAFE_TEXT_NAME,
+    PUBLIC_SAFE_TEXT_NAME.replaceAll('/', '\\'),
+  ].filter((name) => name !== '');
+  return names.some((name) => command.includes(name));
+}
+
+/**
+ * The denial reason of the rules lock (OMC_PUBLIC_BOUNDARY_LOCK=1), or null when the call may go on to publicBoundaryDenial.
+ * A call may not change a rules file. A call that sends text must run under the rules of its session: a missing snapshot or a
+ * snapshot that differs from the rules now is refused.
+ *
+ * @param {{ toolName: string, toolInput: Record<string, unknown>, data: Record<string, unknown>, cwd: string, configPath: string, env?: NodeJS.ProcessEnv, snapshotPath: string | null }} call
+ * @returns {string | null}
+ */
+export function publicBoundaryLockDenial({ toolName, toolInput, data, cwd, configPath, env = process.env, snapshotPath }) {
+  if (writesRulesFile(toolName, data, cwd, configPath, env)) {
+    return '[PUBLIC BOUNDARY] rules-locked: the public boundary rules change only outside the session, so this write is refused. Reading them with the Read tool stays allowed.';
+  }
+  const command = (toolName === 'Bash' || toolName === 'PowerShell') && typeof toolInput?.command === 'string' ? toolInput.command : null;
+  if (command !== null && /accept-rules/.test(command)) {
+    return '[PUBLIC BOUNDARY] rules-locked: the rules are accepted from a terminal only, so a session may not run --accept-rules.';
+  }
+  if (command !== null && namesRulesFile(command, configPath, env)) {
+    return '[PUBLIC BOUNDARY] rules-locked: this command names a rules file or a session snapshot, so it is refused. Read the rules with the Read tool.';
+  }
+  if (boundaryCall(toolName, toolInput, cwd) === null) return null;
+  const snapshot = readSnapshot(snapshotPath);
+  if (snapshot === null) return rulesChangedDenial('there is no rules snapshot for this session');
+  if (JSON.stringify(snapshot) !== JSON.stringify(rulesFingerprint({ configPath, env }))) {
+    return rulesChangedDenial('the rules changed after SessionStart');
   }
   return null;
 }

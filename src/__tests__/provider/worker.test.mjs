@@ -210,6 +210,74 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
     }
   });
 
+  // The account pool falls back to a profile without baseUrl (its load fails); the main profile itself is sound.
+  const brokenFallback = (f) => {
+    const doc = { defaultProfile: 'acme', profiles: { acme: { ...f.profile, accountPool: { enabled: true, fallbackProfile: 'zapas' } }, zapas: { ...f.profile, baseUrl: undefined, accountPool: { enabled: true }, stateDir: join(f.dir, 'state-zapas') } } };
+    writeFileSync(f.file, `${json(doc, null, 2)}\n`, { mode: 0o600 });
+  };
+
+  it('(1h) a broken fallback profile without a running gateway: a warning names it with its role, the worker starts without it (exit 0, claude called)', () => {
+    const f = fixture();
+    brokenFallback(f);
+    const r = f.run({ ...TEAM });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.called).toBe(true);
+    expect(r.stderr).toContain('fallback profile "zapas" (fallback of "acme") is unusable');
+    expect(r.stderr).toContain('the worker starts without it');
+  });
+
+  it('(1i) a broken fallback profile through a running gateway: a warning names it and the fix, the worker starts through the gateway (exit 0, claude called, no aborted row)', async () => {
+    const f = fixture();
+    brokenFallback(f);
+    const stub = stubProxyProcess(join(f.dir, 'stub'));
+    try {
+      const proxy = join(f.state, 'proxy');
+      mkdirSync(proxy, { recursive: true, mode: 0o700 });
+      writeFileSync(join(proxy, 'proxy.pid'), `${stub.pid}\n`);
+      writeFileSync(join(proxy, 'proxy.port'), '41779\n');
+      writeFileSync(join(proxy, 'proxy.target'), 'https://api.anthropic.com\n');
+      writeFileSync(join(proxy, 'client-token'), 'client-token-0123456789\n', { mode: 0o600 });
+      const r = f.run({ ...TEAM });
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.called).toBe(true);
+      expect(r.stderr).toContain('fallback profile "zapas" (fallback of "acme") is unusable');
+      expect(r.stderr).toContain('the running gateway may still use the copy of "zapas" it read at its start');
+      expect(r.stderr).toContain('then stop and start the gateway');
+      expect(r.stderr).not.toContain('starts without it');
+      expect(f.rows().some((row) => row.result === 'aborted-bad-config')).toBe(false);
+    } finally {
+      await stub.stop();
+    }
+  });
+
+  it('(1j) a translated fallback profile without a running gateway: a warning names it, the worker starts without it (exit 0, claude called)', () => {
+    const f = fixture();
+    const translated = { default: 'sonnet', opus: { id: 'acme-large', wireApi: 'chat-completions' }, sonnet: { id: 'acme-large', wireApi: 'chat-completions' }, haiku: { id: 'acme-small', wireApi: 'chat-completions' } };
+    const doc = { defaultProfile: 'acme', profiles: { acme: { ...f.profile, accountPool: { enabled: true, fallbackProfile: 'zapas' } }, zapas: { ...f.profile, models: translated, accountPool: { enabled: true }, stateDir: join(f.dir, 'state-zapas') } } };
+    writeFileSync(f.file, `${json(doc, null, 2)}\n`, { mode: 0o600 });
+    const r = f.run({ ...TEAM });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.called).toBe(true);
+    expect(r.stderr).toContain('fallback profile "zapas" (fallback of "acme") translates its models');
+  });
+
+  it('(1f) a translated profile (wireApi other than anthropic) with no gateway: exit 3, claude not called, a row with the refusal', () => {
+    const f = fixture({ models: { default: 'sonnet', opus: { id: 'acme-large', wireApi: 'chat-completions' }, sonnet: { id: 'acme-large', wireApi: 'chat-completions' }, haiku: { id: 'acme-large', wireApi: 'chat-completions' } } });
+    const r = f.run({ ...TEAM });
+    expect(r.status).toBe(3);
+    expect(r.stderr).toMatch(/translates its models/);
+    expect(r.called).toBe(false);
+    expect(f.rows().at(-1)?.result).toBe('aborted-bad-config');
+  });
+
+  it('(1g) an anthropic profile with no gateway starts as before: exit 0, claude called, no refusal row', () => {
+    const f = fixture({ models: { default: 'sonnet', opus: { id: 'acme-large', wireApi: 'anthropic' }, sonnet: { id: 'acme-large', wireApi: 'anthropic' }, haiku: { id: 'acme-large', wireApi: 'anthropic' } } });
+    const r = f.run({ ...TEAM });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.called).toBe(true);
+    expect(f.rows().some((row) => row.result === 'aborted-bad-config')).toBe(false);
+  });
+
   it('(2) executor worker: --settings with the provider env, marker, PATH with the shims, Bash guard, --session-id, an event row with the provider, the key only in the process env (not in the file, the log or the output)', () => {
     const f = fixture();
     const r = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'a', ANTHROPIC_AUTH_TOKEN: 'b', CLAUDE_CODE_OAUTH_TOKEN: 'c' });
