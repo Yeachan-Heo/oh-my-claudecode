@@ -119,15 +119,20 @@ function assertSafeWorkerName(workerName: string): void {
 function buildHookCommand(workerName: string): string {
   assertSafeWorkerName(workerName);
   // Single-line POSIX sh command (no newlines — settings.json is a flat string).
+  // The worktree belongs to the worker, so every git process here runs with core.fsmonitor and core.hooksPath
+  // neutralised: GIT_CONFIG_COUNT reaches the git processes the script spawns. Nested repositories of the worker
+  // are excluded from the add, so no gitlink is recorded for them.
   // The sentinel must be tested with one dot (`..hook-paused` never matches). It is tested
   // under the worktree root, because the hook runs from the agent's cwd, which may be a
   // subdirectory, while the pause writes the sentinel to the root.
   return (
-    `sh -c 'top=$(git rev-parse --show-toplevel 2>/dev/null || printf %s .); ` +
+    `sh -c 'export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=core.fsmonitor GIT_CONFIG_VALUE_0=false GIT_CONFIG_KEY_1=core.hooksPath GIT_CONFIG_VALUE_1=; ` +
+    `top=$(git rev-parse --show-toplevel 2>/dev/null || printf %s .); ` +
     `rebase_dir=$(git rev-parse --git-path rebase-merge 2>/dev/null || printf %s .git/rebase-merge); ` +
     `merge_head=$(git rev-parse --git-path MERGE_HEAD 2>/dev/null || printf %s .git/MERGE_HEAD); ` +
     `if [ -d "$rebase_dir" ] || [ -f "$merge_head" ] || [ -e "$top/${SENTINEL_FILENAME}" ]; then exit 0; fi; ` +
-    `git add -A && (git diff --cached --quiet || git commit -m "${AUTO_COMMIT_MARKER}${workerName} at $(date -Iseconds)")'`
+    `set -- .; for p in $(git ls-files --others --directory --exclude-standard); do [ -e "$p.git" ] && set -- "$@" ":(exclude)$p"; done; ` +
+    `git add -A -- "$@" && (git diff --cached --quiet || git commit -m "${AUTO_COMMIT_MARKER}${workerName} at $(date -Iseconds)")'`
   );
 }
 

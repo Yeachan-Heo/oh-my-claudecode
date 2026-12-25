@@ -13,7 +13,7 @@
  * worker changes.
  */
 
-import { existsSync, realpathSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, realpathSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { atomicWriteJson, ensureDirWithMode, validateResolvedPath } from './fs-utils.js';
@@ -239,13 +239,19 @@ export function foreignWorktreeRegistration(gitRoot: string, wtPath: string): st
 
 /**
  * Refusal reason for running host git inside the worker worktree at wtPath, or undefined when git may run there.
- * A `.git` directory is a repository the worker controls (its config, hooks and core.fsmonitor run on status and add),
- * so it is refused outright; `foreignWorktreeRegistration` only understands a `.git` file and keeps the cleanup behavior.
+ * The worker controls its `.git`, so git runs there only when `.git` is a regular file whose `gitdir:` pointer names a
+ * registration of repoRoot. A missing `.git`, a directory, a symlink (including a dangling one) or a pointer to another
+ * repository or to a vanished registration is refused and returns the offending path.
  */
 export function untrustedWorktreeGit(repoRoot: string, wtPath: string): string | undefined {
   const dotGit = join(wtPath, '.git');
-  if (existsSync(dotGit) && !statSync(dotGit).isFile()) return dotGit;
-  return foreignWorktreeRegistration(repoRoot, wtPath);
+  const entry = lstatSync(dotGit, { throwIfNoEntry: false });
+  if (!entry || !entry.isFile()) return dotGit;
+  const pointer = /^gitdir:\s*(.+?)\s*$/m.exec(readFileSync(dotGit, 'utf-8'));
+  if (!pointer || !existsSync(resolve(wtPath, pointer[1]))) return dotGit;
+  const foreign = foreignWorktreeRegistration(repoRoot, wtPath);
+  if (foreign) return foreign;
+  return isRegisteredWorktreePath(repoRoot, wtPath) ? undefined : dotGit;
 }
 
 function isDetached(wtPath: string): boolean {
@@ -682,6 +688,13 @@ function assertCompatibleExistingWorktree(
   if (!registeredBranch) {
     const error = new Error(`worktree_path_mismatch: existing path is not a registered git worktree: ${wtPath}`);
     (error as Error & { code?: string }).code = 'worktree_path_mismatch';
+    throw error;
+  }
+
+  const untrusted = untrustedWorktreeGit(repoRoot, wtPath);
+  if (untrusted) {
+    const error = new Error(`worktree_untrusted: refusing git in worker worktree at ${wtPath}, .git does not name a registration of this repository (${untrusted})`);
+    (error as Error & { code?: string }).code = 'worktree_untrusted';
     throw error;
   }
 
