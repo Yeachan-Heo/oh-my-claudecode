@@ -236,6 +236,7 @@ export function prepareCoreManifest(directory: string, sessionId: string, payloa
   const durablePayload = withOpenClawRouting(payload);
   let jobPath: string; try { jobPath = sessionEndJobPath(directory, sessionId); } catch { return null; }
   try {
+    let written = false;
     const result = withLock(jobPath, () => {
       const existing = readPath(jobPath);
       // A completed manifest is final for the end that finished it: a repeated end returns it and sends nothing twice.
@@ -252,19 +253,19 @@ export function prepareCoreManifest(directory: string, sessionId: string, payloa
           if (missing.length === 0) return existing;
           const next: SessionEndJobV1 = { ...existing, actions: { ...existing.actions }, revision: existing.revision + 1, updatedAt: nowIso() };
           for (const [name, klass] of missing) next.actions[name] = newAction(name, klass, durablePayload, sessionId);
-          atomicWriteJsonSync(jobPath, next); const reread = readPath(jobPath); if (!reread || reread.revision !== next.revision) throw new Error('session-end-manifest-reread-mismatch'); return reread;
+          atomicWriteJsonSync(jobPath, next); written = true; const reread = readPath(jobPath); if (!reread || reread.revision !== next.revision) throw new Error('session-end-manifest-reread-mismatch'); return reread;
         }
         const next = { ...existing, producers: { ...existing.producers, core: { state: 'prepared' as const, intentKey: digest(durablePayload), payloadDigest: digest(durablePayload) } }, actions: { ...existing.actions }, revision: existing.revision + 1, updatedAt: nowIso() };
         for (const [name, klass] of missing) next.actions[name] = newAction(name, klass, durablePayload, sessionId);
         // A wiki-first manifest seeded these actions with an empty payload, so their key must follow the merged payload and session.
         for (const [name, action] of Object.entries(next.actions)) if (name !== 'wiki-capture') { action.payload = durablePayload; action.idempotencyKey = digest([name, sessionId, durablePayload]); }
-        atomicWriteJsonSync(jobPath, next); const reread = readPath(jobPath); if (!reread || reread.revision !== next.revision) throw new Error('session-end-manifest-reread-mismatch'); return reread;
+        atomicWriteJsonSync(jobPath, next); written = true; const reread = readPath(jobPath); if (!reread || reread.revision !== next.revision) throw new Error('session-end-manifest-reread-mismatch'); return reread;
       }
       const now = nowIso(); const actions = Object.fromEntries(ACTIONS.map(([name, klass]) => [name, newAction(name, klass, durablePayload, sessionId)])) as SessionEndJobV1['actions'];
       const job: SessionEndJobV1 = { version: 1, jobId: randomUUID(), sessionId, scopeKey: digest(directory), revision: 0, createdAt: now, updatedAt: now, ...initialDeadlines(), producers: { core: { state: 'prepared', intentKey: digest(durablePayload), payloadDigest: digest(durablePayload) }, wiki: { state: 'absent' } }, actions, owner: null, phase: 'collecting' };
-      atomicWriteJsonSync(jobPath, job); return readPath(jobPath);
+      atomicWriteJsonSync(jobPath, job); written = true; return readPath(jobPath);
     });
-    if (result) updateTicket(directory, sessionId, true);
+    if (result && written) updateTicket(directory, sessionId, true);
     return result;
   } catch { return null; }
 }
@@ -301,6 +302,7 @@ export function sealCoreManifest(directory: string, sessionId: string): SessionE
 export function sealWikiManifest(directory: string, sessionId: string, payload?: Record<string, unknown>): SessionEndJobV1 | null {
   let jobPath: string; try { jobPath = sessionEndJobPath(directory, sessionId); } catch { return null; }
   try {
+    let written = false;
     const result = withLock(jobPath, () => {
       const existing = readPath(jobPath);
       // A completed manifest is final for its end; a session that started again after it (a resume) seals its wiki intent into a new manifest.
@@ -311,15 +313,15 @@ export function sealWikiManifest(directory: string, sessionId: string, payload?:
         const wiki = payload ? { state: 'sealed' as const, intentKey: digest(payload), payloadDigest: digest(payload), sealedAt: now, sealedBy: 'wiki-producer' as const } : { state: 'no-op' as const, sealedAt: now, sealedBy: 'wiki-producer' as const };
         if (payload) actions['wiki-capture'].payload = payload; else { actions['wiki-capture'].status = 'completed'; actions['wiki-capture'].completedAt = now; }
         const job: SessionEndJobV1 = { version: 1, jobId: randomUUID(), sessionId, scopeKey: digest(directory), revision: 0, createdAt: now, updatedAt: now, ...initialDeadlines(), producers: { core: { state: 'absent' }, wiki }, actions, owner: null, phase: 'collecting' };
-        atomicWriteJsonSync(jobPath, job); return readPath(jobPath);
+        atomicWriteJsonSync(jobPath, job); written = true; return readPath(jobPath);
       }
       if (['sealed', 'no-op'].includes(existing.producers.wiki.state)) return existing;
       const now = nowIso(); const next = structuredClone(existing); next.revision++; next.updatedAt = now;
       next.producers.wiki = payload ? { state: 'sealed', intentKey: digest(payload), payloadDigest: digest(payload), sealedAt: now, sealedBy: 'wiki-producer' } : { state: 'no-op', sealedAt: now, sealedBy: 'wiki-producer' };
       if (payload) next.actions['wiki-capture'].payload = payload; else { next.actions['wiki-capture'].status = 'completed'; next.actions['wiki-capture'].completedAt = now; }
-      atomicWriteJsonSync(jobPath, next); return readPath(jobPath);
+      atomicWriteJsonSync(jobPath, next); written = true; return readPath(jobPath);
     });
-    if (result) updateTicket(directory, sessionId, true);
+    if (result && written) updateTicket(directory, sessionId, true);
     return result;
   } catch { return null; }
 }

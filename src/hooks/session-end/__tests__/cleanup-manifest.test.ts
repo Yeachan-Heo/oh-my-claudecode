@@ -28,6 +28,20 @@ beforeEach(() => {
   vi.stubEnv('OMC_STATE_DIR', stateRoot);
 });
 
+describe('discovery ticket on a repeated end', () => {
+  it('does not put a ticket back for a repeated end that returns the manifest unchanged', () => {
+    const directory = project();
+    const sessionId = 'session-unchanged';
+    preparedAndSealed(directory, sessionId);
+    const discovery = join(sessionEndJobsDirectory(directory), 'discovery.json');
+    expect(JSON.parse(readFileSync(discovery, 'utf8')).tickets).toHaveLength(1);
+    writeFileSync(discovery, JSON.stringify({ version: 2, cursor: 0, tickets: [] }));
+    expect(prepareCoreManifest(directory, sessionId, { transcriptPath: '/tmp/transcript' })).not.toBeNull();
+    expect(sealWikiManifest(directory, sessionId)).not.toBeNull();
+    expect(JSON.parse(readFileSync(discovery, 'utf8')).tickets).toEqual([]);
+  });
+});
+
 function project(): string {
   const directory = mkdtempSync(join(tmpdir(), 'omc-cleanup-manifest-'));
   directories.push(directory);
