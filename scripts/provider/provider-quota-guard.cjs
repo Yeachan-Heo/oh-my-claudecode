@@ -38,26 +38,60 @@ function killDelayFromEnv(env) {
   return ms;
 }
 
+// Linux reads /proc and pgrep. macOS has no /proc, Windows has no pgrep and no ps: off Linux one process table gives pid, parent, start and command line
+// (`ps` on macOS, Win32_Process on Windows). The start is the text the table prints; it is compared only with itself. An unreadable table throws.
+const LINUX = process.platform === 'linux';
+function processTable() {
+  const rows = new Map();
+  if (process.platform === 'win32') {
+    const script = "$rows = @(Get-CimInstance -ClassName Win32_Process | ForEach-Object { $s = ''; if ($null -ne $_.CreationDate) { $s = $_.CreationDate.ToUniversalTime().ToString('ddd MMM d HH:mm:ss yyyy', [System.Globalization.CultureInfo]::InvariantCulture) }; [pscustomobject]@{ pid = [uint32]$_.ProcessId; ppid = [uint32]$_.ParentProcessId; start = $s; args = [string]$_.CommandLine } }); ConvertTo-Json -InputObject $rows -Compress";
+    const r = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8', windowsHide: true, timeout: 15_000, maxBuffer: 64 * 1024 * 1024 });
+    if (r.status !== 0 || !r.stdout) throw new Error('Win32_Process table unreadable');
+    for (const row of [].concat(JSON.parse(r.stdout.trim() || '[]'))) rows.set(row.pid, { ppid: row.ppid, start: row.start || null, cmd: row.args ?? '' });
+    return rows;
+  }
+  const r = spawnSync('ps', ['-axww', '-o', 'pid=,ppid=,lstart=,command='], { encoding: 'utf8', timeout: 15_000, maxBuffer: 64 * 1024 * 1024 });
+  if (r.status !== 0 || !r.stdout) throw new Error('ps process table unreadable');
+  for (const line of r.stdout.split('\n')) {
+    const m = /^\s*(\d+)\s+(\d+)\s+(\w{3} \w{3} +\d+ \d{2}:\d{2}:\d{2} \d{4})\s(.*)$/.exec(line);
+    if (m) rows.set(Number(m[1]), { ppid: Number(m[2]), start: m[3].replace(/ +/g, ' '), cmd: m[4] });
+  }
+  return rows;
+}
+// Child pids of `p`: from the table off Linux, else from /proc/<p>/task/*/children. null when the process is gone.
+function childPids(p, table) {
+  if (table) return table.has(p) ? [...table].filter(([, row]) => row.ppid === p).map(([pid]) => pid) : null;
+  let task;
+  try { task = readdirSync(`/proc/${p}/task`); } catch { return null; }
+  const pids = [];
+  for (const tid of task) {
+    let content;
+    try { content = readFileSync(`/proc/${p}/task/${tid}/children`, 'utf8'); } catch { continue; } // thread gone: only this thread is skipped
+    for (const c of content.trim().split(/\s+/)) pids.push(Number(c));
+  }
+  return pids;
+}
+
 // Alive in the sense of "can still run": /proc/<pid>/stat state is not Z (zombie exists but no longer runs).
-const isAlive = (pid) => { try { const st = readFileSync(`/proc/${pid}/stat`, 'utf8'); return st.slice(st.lastIndexOf(')') + 2, st.lastIndexOf(')') + 3) !== 'Z'; } catch { return false; } };
+const isAlive = (pid) => { if (!LINUX) return processTable().has(pid); try { const st = readFileSync(`/proc/${pid}/stat`, 'utf8'); return st.slice(st.lastIndexOf(')') + 2, st.lastIndexOf(')') + 3) !== 'Z'; } catch { return false; } };
 
 // Field of /proc/<pid>/stat by man proc numbering (state=3, ppid=4, starttime=22); unreadable or missing: null.
 // The start time identifies a process when a SIGKILL is sent, so a recycled pid receives nothing.
 const statField = (pid, nr) => { try { const st = readFileSync(`/proc/${pid}/stat`, 'utf8'); return st.slice(st.lastIndexOf(')') + 2).split(' ')[nr - 3]; } catch { return null; } };
-const parentPid = (pid) => Number(statField(pid, 4)); // unreadable: Number(null) = 0, which ends the ancestor chain
-const startTimeOf = (pid) => statField(pid, 22);
+const parentPid = (pid) => (LINUX ? Number(statField(pid, 4)) : Number(processTable().get(pid)?.ppid ?? 0)); // unreadable: 0, which ends the ancestor chain
+const startTimeOf = (pid) => (LINUX ? statField(pid, 22) : processTable().get(pid)?.start ?? null);
 
 // Protected PIDs: the guard and all its ancestors (ppid chain up to and including PID 1; limit 4096 steps against loops).
 // A match on an ancestor (wrapper, the session that started the guard) must not signal it, and the descendant walk never enters it.
-function protectedPids() {
+function protectedPids(table = null) {
   const pids = new Set([1]);
   let p = process.pid;
-  for (let i = 0; p > 0 && p !== 1 && i < 4096; i += 1) { pids.add(p); p = parentPid(p) || 0; }
+  for (let i = 0; p > 0 && p !== 1 && i < 4096; i += 1) { pids.add(p); p = (table ? Number(table.get(p)?.ppid) : parentPid(p)) || 0; }
   return pids;
 }
 
 // Command line of a process from /proc (NUL separators); process gone: ''.
-const cmdlineOf = (pid) => { try { return readFileSync(`/proc/${pid}/cmdline`, 'utf8'); } catch { return ''; } };
+const cmdlineOf = (pid) => { if (!LINUX) return processTable().get(pid)?.cmd ?? ''; try { return readFileSync(`/proc/${pid}/cmdline`, 'utf8'); } catch { return ''; } };
 
 // Matching works like `pgrep -f`: an extended regular expression on the full command line with NULs replaced by spaces, no anchors.
 // An invalid pattern makes the process be skipped (no signal is the safe side).
@@ -84,23 +118,18 @@ const cwdOf = (pid) => { try { return readlinkSync(`/proc/${pid}/cwd`); } catch 
 // Entries are {pid, start}; the start time of a child is read at the same moment as its children list,
 // so the start time is the one of the moment the child was found. Visited pids stop loops and double counting.
 // A read error on one thread keeps the other children and the process itself.
-function descendantTree(pid, protectedSet = new Set(), readStart = startTimeOf) {
+function descendantTree(pid, protectedSet = new Set(), readStart = startTimeOf, table = LINUX ? null : processTable()) {
   const result = [];
   const walk = (entry, visited) => {
     const p = entry.pid;
     if (visited.has(p)) return;
     visited.add(p);
-    let task;
-    try { task = readdirSync(`/proc/${p}/task`); } catch { return; } // process gone (no /proc/<p>): no children and no entry
+    const pids = childPids(p, table);
+    if (pids === null) return; // process gone (no entry)
     const children = [];
-    for (const tid of task) {
-      let content;
-      try { content = readFileSync(`/proc/${p}/task/${tid}/children`, 'utf8'); } catch { continue; } // thread gone: only this thread is skipped
-      for (const c of content.trim().split(/\s+/)) {
-        const d = Number(c);
-        if (Number.isInteger(d) && d > 1 && !protectedSet.has(d)) children.push({ pid: d, start: readStart(d) });
-        else if (protectedSet.has(d)) continue; // protected ancestor: the walk does not enter it
-      }
+    for (const d of pids) {
+      if (Number.isInteger(d) && d > 1 && !protectedSet.has(d)) children.push({ pid: d, start: table ? (table.get(d)?.start ?? null) : readStart(d) });
+      else if (protectedSet.has(d)) continue; // protected ancestor: the walk does not enter it
     }
     for (const d of children) walk(d, visited);
     result.push({ pid: p, start: entry.start }); // post-order: leaves before the parent (p exists: its task directory was read); the root entry is removed by pop()
@@ -126,13 +155,24 @@ function sendSigterm(targets) {
 function stopMatching(pattern, dir, env, inject = {}) {
   const killDelayMs = killDelayFromEnv(env); // validated before pgrep: a bad value must not follow any signal
   const send = inject.sendSigterm ?? sendSigterm;
-  const r = spawnSync('pgrep', ['-f', '--', pattern], { encoding: 'utf8' }); // `--` before the pattern (a pattern starting with `-` would be an option)
-  if (r.status !== 0 || !r.stdout) return 0; // 1: no match; 2 or 3: pgrep error
-  const protectedSet = protectedPids();
+  // Matching processes: pgrep -f on Linux; off Linux the process table, matched the same way (the pattern against the full command line).
+  let pids;
+  let table = null;
+  if (LINUX) {
+    const r = spawnSync('pgrep', ['-f', '--', pattern], { encoding: 'utf8' }); // `--` before the pattern (a pattern starting with `-` would be an option)
+    if (r.status !== 0 || !r.stdout) return 0; // 1: no match; 2 or 3: pgrep error
+    pids = r.stdout.trim().split('\n').map(Number);
+  } else {
+    try { table = processTable(); } catch (e) {
+      try { appendFileSync(join(dir, LOG_FILE), `${timestamp()} process table unreadable (${e.message}); no marked process stopped\n`); } catch { /* log failure does not block */ }
+      return 0;
+    }
+    pids = [...table].filter(([, row]) => matchesPattern(row.cmd, pattern)).map(([p]) => p);
+  }
+  const protectedSet = protectedPids(table);
   const settingsFromCmd = (cmd) => (cmd.replaceAll('\0', ' ').match(/--settings ([^ ]*)/) ?? [])[1] ?? '';
   const candidates = []; // {pid, cmd, start}: processes matching the pattern (without protected ancestors and dead ones)
-  for (const line of r.stdout.trim().split('\n')) {
-    const pid = Number(line);
+  for (const pid of pids) {
     if (!Number.isInteger(pid) || pid < 2 || protectedSet.has(pid)) continue;
     // starttime read right after the pgrep match, then cmdline, then starttime again; the cmdline is matched to the pattern once more in code,
     // so a process taken by someone else between pgrep and the starttime read is skipped without a signal or an aborted.tsv row.
@@ -141,7 +181,7 @@ function stopMatching(pattern, dir, env, inject = {}) {
   }
   // Deduplication: collect the trees of all candidates first, then drop candidates that are descendants of other candidates,
   // so the order of pgrep lines does not change the result.
-  const trees = new Map(candidates.map((k) => [k.pid, descendantTree(k.pid, protectedSet)]));
+  const trees = new Map(candidates.map((k) => [k.pid, descendantTree(k.pid, protectedSet, startTimeOf, table ?? (LINUX ? null : processTable()))]));
   const targets = candidates.filter((k) => !candidates.some((other) => other.pid !== k.pid && trees.get(other.pid).some((w) => w.pid === k.pid)));
   let n = 0;
   let signals = 0; // total signals sent: without any signal there is no wait of killDelayMs and no SIGKILL pass
@@ -186,14 +226,14 @@ function stopMatching(pattern, dir, env, inject = {}) {
     // trees of surviving targets again before SIGKILL. Start times are compared, so a dead or reused pid gets nothing.
     const fresh = [];
     for (const entry of collected) {
-      if (!isAlive(entry.pid) || statField(entry.pid, 22) !== entry.start) continue; // dead, or pid taken by another process
+      if (!isAlive(entry.pid) || startTimeOf(entry.pid) !== entry.start) continue; // dead, or pid taken by another process
       const subtree = descendantTree(entry.pid, protectedSet);
-      if (statField(entry.pid, 22) !== entry.start) continue; // pid taken during the walk: its descendants are not targets
+      if (startTimeOf(entry.pid) !== entry.start) continue; // pid taken during the walk: its descendants are not targets
       for (const d of subtree) {
         if (!seen.has(d.pid)) { seen.add(d.pid); fresh.push(d); } // d.start is the start time found at the first walk
       }
     }
-    for (const entry of [...fresh, ...collected]) if (isAlive(entry.pid) && statField(entry.pid, 22) === entry.start) { try { process.kill(entry.pid, 'SIGKILL'); } catch { /* gone in the meantime */ } }
+    for (const entry of [...fresh, ...collected]) if (isAlive(entry.pid) && startTimeOf(entry.pid) === entry.start) { try { process.kill(entry.pid, 'SIGKILL'); } catch { /* gone in the meantime */ } }
   }
   return n;
 }
