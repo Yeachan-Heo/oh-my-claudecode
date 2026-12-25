@@ -12,6 +12,7 @@ import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { getWikiDir, readPage, resolvePageFilename, updateIndexUnsafe, withWikiLock, writePageUnsafe } from '../../hooks/wiki/storage.js';
 import type { WikiPage, WikiPageFrontmatter } from '../../hooks/wiki/types.js';
+import { assertNotBlacklisted } from '../../lib/memory-guard/blacklist.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { stripPrivate } from '../../../scripts/lib/private-tags.mjs';
 
@@ -115,6 +116,14 @@ export function storeImported(projectRoot: string, provider: string, items: Impo
   const pending = items.filter((item) => !isImported(versions, item));
   const unchanged = items.length - pending.length;
   if (pending.length === 0) return { written: 0, unchanged };
+  // Before the first write: one text on the blacklist refuses every pending item.
+  for (const item of pending) {
+    try {
+      assertNotBlacklisted(projectRoot, [item.title, item.content]);
+    } catch (error) {
+      throw new Error(`${(error as Error).message} in import item ${item.source} "${item.title}"`);
+    }
+  }
   const now = new Date().toISOString();
   withWikiLock(projectRoot, () => {
     for (const item of pending) {
