@@ -65,6 +65,16 @@ These symbols are deprecated in this release, and nothing below is removed yet. 
 
 ---
 
+## Unreleased: Dead Hook Modules Removed
+
+These exports were deprecated in v5.9.0 and are removed by this change. OMC did not call them, and no replacement exists.
+
+| Removed | Replacement |
+| --- | --- |
+| `background-notification` hook: `createBackgroundNotificationHook`, `processBackgroundNotification`, `processBackgroundNotificationHook`, `checkBackgroundNotifications`, `handleBackgroundEvent`, `BACKGROUND_NOTIFICATION_HOOK_NAME`, and its types | none |
+| `empty-message-sanitizer` hook: `createEmptyMessageSanitizerHook`, `sanitizeMessages`, `sanitizeMessage`, `hasTextContent`, `isToolPart`, `hasValidContent`, `TOOL_PART_TYPES`, `EMPTY_MESSAGE_SANITIZER_*` constants, and its types | none |
+| `thinking-block-validator` hook: `createThinkingBlockValidatorHook`, `isExtendedThinkingModel`, `hasContentParts`, `startsWithThinkingBlock`, `findPreviousThinkingContent`, `prependThinkingBlock`, `validateMessage`, `validateMessages`, `getValidationStats`, `THINKING_BLOCK_VALIDATOR_HOOK_NAME`, the `THINKING_*` and `CONTENT_PART_TYPES` constants, and its types | none |
+
 ## v5.9.0: Team Bridge Exports Removed from `oh-my-claude-sisyphus/team`
 
 The MCP team bridge (`bridge/team-bridge.cjs`) was never spawned by any OMC
