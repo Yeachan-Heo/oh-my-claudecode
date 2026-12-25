@@ -35,14 +35,14 @@ async function main() {
   const { event, context: { stateDir, ...rest } } = JSON.parse(await readStdin());
   const context = { ...rest, projectPath: worktreeRootOf(rest.projectPath) };
   await routeDebugLogToFile(context.projectPath);
-  const { wakeOpenClawForHook } = await import(new URL('../../dist/openclaw/hook-wake.js', import.meta.url).href);
+  const { wakeOpenClawForHook } = await import(new URL('../../dist/openclaw/hook-wake.js', import.meta.url));
   if (event !== 'stop') {
     wakeOpenClawForHook(event, context);
     return;
   }
   // The bridge rule (shouldWakeOpenClawOnStop): an unchanged zero-backlog repo state stays silent. The idle cooldown does not apply.
-  const { shouldWakeOpenClawOnStop, recordRepoStateSent } = await import(new URL('../../dist/hooks/persistent-mode/index.js', import.meta.url).href);
-  const { getIdleNotificationRepoState } = await import(new URL('../../dist/hooks/persistent-mode/idle-repo-state.js', import.meta.url).href);
+  const { shouldWakeOpenClawOnStop, recordRepoStateSent } = await import(new URL('../../dist/hooks/persistent-mode/index.js', import.meta.url));
+  const { getIdleNotificationRepoState } = await import(new URL('../../dist/hooks/persistent-mode/idle-repo-state.js', import.meta.url));
   const repoState = getIdleNotificationRepoState(context.projectPath);
   if (!shouldWakeOpenClawOnStop(stateDir, context.sessionId, repoState)) return;
   wakeOpenClawForHook(event, context);
