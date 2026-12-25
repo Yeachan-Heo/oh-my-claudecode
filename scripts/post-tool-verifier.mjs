@@ -1929,8 +1929,8 @@ async function main() {
       } catch { /* never breaks the hook */ }
     }
 
-    // On-request handoff (opt-in OMC_HANDOFF=1): a successful write of the handoff file records the marker that a later /clear injects.
-    if (process.env.OMC_HANDOFF === '1' && structuredWriteSuccess) {
+    // On-request handoff (on by default; OMC_HANDOFF=0 turns it off): a successful write of the handoff file records the marker that a later /clear injects.
+    if (process.env.OMC_HANDOFF !== '0' && structuredWriteSuccess) {
       try {
         const { recordHandoffWrite } = await import(pathToFileURL(join(__dirname, 'lib', 'handoff-inject.mjs')).href);
         recordHandoffWrite(await resolveOmcStateRoot(directory), {
@@ -1942,8 +1942,8 @@ async function main() {
       } catch { /* best-effort: never breaks the hook */ }
     }
 
-    // Plan pointer (opt-in OMC_PLAN_REMINDER=1): the plan that ExitPlanMode names, or a Write or Edit of a plan file, is tied to this project.
-    if (process.env.OMC_PLAN_REMINDER === '1') {
+    // Plan pointer (on by default; OMC_PLAN_REMINDER=0 turns it off): the plan that ExitPlanMode names, or a Write or Edit of a plan file, is tied to this project.
+    if (process.env.OMC_PLAN_REMINDER !== '0') {
       try {
         const { recordPlanPointer } = await import(pathToFileURL(join(__dirname, 'lib', 'plan-reminder.mjs')).href);
         recordPlanPointer(await resolveOmcStateRoot(directory), {
