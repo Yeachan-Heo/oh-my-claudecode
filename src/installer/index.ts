@@ -37,7 +37,7 @@ import { renderPlaybookSelector } from '../agents/native-guidance.js';
 import { loadPlaybookCatalog, type PlaybookCatalog } from '../features/builtin-skills/playbooks.js';
 import { executeClaudeMdTransaction, isClaudeMdEnabledInConfig } from './claude-md-transaction.js';
 import { HISTORICAL_AGENT_OWNERSHIP, type HistoricalAgentOwnership } from './historical-agent-ownership.js';
-import { isHistoricalSkillSha256, skillFileSha256 } from './skill-file-sha256.js';
+import { isHistoricalSkillSha256, normalizedSkillSha256, skillFileSha256 } from './skill-file-sha256.js';
 import entitlementManifest from '../config/builtin-skill-entitlements.json' with { type: 'json' };
 import { parseHookInvocation } from '../../scripts/lib/hook-command-normalizer.mjs';
 import { hookIntegrityMode, integrityStateDir, readBaseline, storeBaseline } from '../../scripts/lib/hook-integrity.mjs';
@@ -2467,7 +2467,7 @@ function isOmcSkillSha256(sha256: string, owned: ReadonlySet<string>): boolean {
  * Installs each bundled file into a skill directory, overwriting only files OMC owns. A file the user changed is kept with
  * a warning while the other files still update. The marker is then rewritten to list the files OMC placed.
  */
-function installBundledSkillFiles(sourceDir: string, targetDir: string, log: (msg: string) => void): void {
+function installBundledSkillFiles(sourceDir: string, targetDir: string): void {
   const files = listSkillTreeFiles(sourceDir);
   if (files === null) throw new Error(`Bundled skill ${sourceDir} holds an entry that is neither a file nor a directory`);
   mkdirSync(targetDir, { recursive: true });
@@ -2476,25 +2476,46 @@ function installBundledSkillFiles(sourceDir: string, targetDir: string, log: (ms
   for (const file of files) {
     const from = join(sourceDir, file);
     const to = join(targetDir, file);
-    const sourceSha256 = skillFileSha256(from);
-    if (sourceSha256 === null) throw new Error(`Cannot read bundled skill file ${from}`);
+    const sourceBytes = readFileSync(from);
+    const blocked = unsafeSkillAncestor(targetDir, file);
+    if (blocked !== null) {
+      console.warn(`Warning: ${blocked} is a symbolic link or not a directory; ${to} was not installed through it.`);
+      continue;
+    }
     const existing = lstatSync(to, { throwIfNoEntry: false });
-    const currentSha256 = existing?.isFile() ? skillFileSha256(to) : null;
-    if (existing !== undefined && currentSha256 === null) {
-      log(`  Warning: ${to} is not a readable regular file; it was kept and the bundled file was not installed over it.`);
+    if (existing !== undefined && !existing.isFile()) {
+      console.warn(`Warning: ${to} is not a regular file; it was kept and the bundled file was not installed over it.`);
       continue;
     }
-    if (currentSha256 !== null && currentSha256 !== sourceSha256 && !isOmcSkillSha256(currentSha256, owned)) {
-      log(`  Warning: ${to} has user edits; it was kept and the bundled version was not installed over it. Remove or rename it to enable OMC's version.`);
+    if (existing !== undefined && !readFileSync(to).equals(sourceBytes)
+      && !isOmcSkillSha256(normalizedSkillSha256(readFileSync(to)), owned)) {
+      console.warn(`Warning: ${to} has user edits; it was kept and the bundled version was not installed over it. Remove or rename it to enable OMC's version.`);
       continue;
     }
-    if (currentSha256 !== sourceSha256) {
+    // Compare raw bytes before copying: a CRLF copy that matches the LF bundle by digest is still rewritten here.
+    if (existing === undefined || !readFileSync(to).equals(sourceBytes)) {
       mkdirSync(join(to, '..'), { recursive: true });
       copyFileSync(from, to);
     }
-    placed.push([file, sourceSha256]);
+    chmodSync(to, statSync(from).mode & 0o777);
+    placed.push([file, normalizedSkillSha256(sourceBytes)]);
   }
   writeSkillMarker(targetDir, placed);
+}
+
+/**
+ * First directory between a skill root and a file (relative path, '/' separated) that is a symbolic link or not a directory,
+ * or null when the file can be written inside the root. Writing through such a directory would touch the user's files.
+ */
+function unsafeSkillAncestor(root: string, file: string): string | null {
+  let dir = root;
+  for (const part of file.split('/').slice(0, -1)) {
+    dir = join(dir, part);
+    const stat = lstatSync(dir, { throwIfNoEntry: false });
+    if (stat === undefined) return null;
+    if (stat.isSymbolicLink() || !stat.isDirectory()) return dir;
+  }
+  return null;
 }
 
 /** Relative file paths under a skill directory, or null when it holds anything other than files and directories. */
@@ -2525,14 +2546,22 @@ function listSkillTreeFiles(skillDir: string): string[] | null {
  * directory may be removed. The marker itself is OMC's. A directory holding a user's file is kept whole.
  */
 function isOwnedSkillTree(skillDir: string, sourceDir: string | null): boolean {
+  // The marker is required: a directory without it is never OMC's, whatever its content.
+  if (!isOmcManagedSkillDir(skillDir)) return false;
   const files = listSkillTreeFiles(skillDir);
   if (files === null) return false;
   const owned = ownedSkillSums(skillDir, sourceDir);
   return files.every((file) => {
-    if (file === OMC_MANAGED_SKILL_MARKER) return true;
+    if (file === OMC_MANAGED_SKILL_MARKER || isIgnoredSkillFile(file)) return true;
     const sha256 = skillFileSha256(join(skillDir, file));
     return sha256 !== null && isOmcSkillSha256(sha256, owned);
   });
+}
+
+/** OS and interpreter debris that is not the user's content: a skill directory holding only this is still OMC's. */
+function isIgnoredSkillFile(file: string): boolean {
+  const parts = file.split('/');
+  return parts[parts.length - 1] === '.DS_Store' || parts[parts.length - 1] === 'Thumbs.db' || parts.includes('__pycache__');
 }
 
 function isOmcManagedSkillDir(skillDir: string): boolean {
@@ -2655,7 +2684,7 @@ function syncBundledSkillDefinitions(log: (msg: string) => void, options?: { saf
       log(`  Warning: ${targetDir} is a user-managed entry; the bundled skill was not installed. Remove or rename it to enable OMC's version.`);
       continue;
     }
-    installBundledSkillFiles(sourceDir, targetDir, log);
+    installBundledSkillFiles(sourceDir, targetDir);
     installedSkills.push(relativePath.replace(/\\/g, '/'));
     log(`  Synced ${relativePath}`);
   }

@@ -56,7 +56,7 @@ function createUserSkillDir(dir: string, skillName: string): void {
 
 function createManagedSkillMarker(dir: string, skillName: string): void {
   const sha256 = createHash('sha256').update(readFileSync(join(dir, skillName, 'SKILL.md'))).digest('hex');
-  writeFileSync(join(dir, skillName, '.omc-managed'), `omc-managed\nsha256:${sha256}\n`);
+  writeFileSync(join(dir, skillName, '.omc-managed'), `omc-managed\n${sha256}  SKILL.md\n`);
 }
 
 function historicalAgent(filename: string, fixturePath = filename): Buffer {
@@ -555,6 +555,47 @@ describe('cleanupStaleSkills', () => {
 
     expect(removed).toContain('removed-skill');
     expect(existsSync(join(skillsDir, 'removed-skill'))).toBe(false);
+  });
+
+  it('keeps an unmarked directory whose SKILL.md is a historical OMC copy, under its own name or another name', async () => {
+    vi.resetModules();
+    const { cleanupStaleSkills: cleanup, SKILLS_DIR: skillsDir } = await import('../index.js');
+
+    for (const name of ['analyze', 'moj-trace']) {
+      mkdirSync(join(skillsDir, name), { recursive: true });
+      writeFileSync(join(skillsDir, name, 'SKILL.md'), historicalSkillFixture('analyze'));
+    }
+
+    expect(cleanup(log)).toEqual([]);
+    expect(readFileSync(join(skillsDir, 'analyze', 'SKILL.md'))).toEqual(historicalSkillFixture('analyze'));
+    expect(existsSync(join(skillsDir, 'moj-trace', 'SKILL.md'))).toBe(true);
+  });
+
+  it('keeps an unmarked standalone copy of a current skill whose SKILL.md is a historical OMC copy', async () => {
+    vi.resetModules();
+    const { prunePluginDuplicateSkills: prune, SKILLS_DIR: skillsDir } = await import('../index.js');
+
+    mkdirSync(join(skillsDir, 'deep-interview'), { recursive: true });
+    writeFileSync(join(skillsDir, 'deep-interview', 'SKILL.md'), historicalSkillFixture('deep-interview.v5.29.1'));
+
+    expect(prune(log)).toEqual([]);
+    expect(existsSync(join(skillsDir, 'deep-interview', 'SKILL.md'))).toBe(true);
+  });
+
+  it('removes a marked retired skill despite .DS_Store, Thumbs.db and __pycache__ files beside it', async () => {
+    vi.resetModules();
+    const { cleanupStaleSkills: cleanup, SKILLS_DIR: skillsDir } = await import('../index.js');
+
+    const dir = join(skillsDir, 'analyze');
+    mkdirSync(join(dir, '__pycache__'), { recursive: true });
+    writeFileSync(join(dir, 'SKILL.md'), historicalSkillFixture('analyze'));
+    writeFileSync(join(dir, '.omc-managed'), 'omc-managed\n');
+    writeFileSync(join(dir, '.DS_Store'), 'finder\n');
+    writeFileSync(join(dir, 'Thumbs.db'), 'thumbs\n');
+    writeFileSync(join(dir, '__pycache__', 'helper.cpython-312.pyc'), 'bytecode\n');
+
+    expect(cleanup(log)).toEqual(['analyze']);
+    expect(existsSync(dir)).toBe(false);
   });
 
   it('preserves skill directories that are in the current package', async () => {
