@@ -388,24 +388,73 @@ describe("wakeCommandGateway", () => {
     expect(capturedArgs[1]).toBe("notify 'hello world'");
   });
 
-  it("cleans the value in a template with a backslash", async () => {
-    await wakeCommandGateway("test", { type: "command", command: "echo \\{{text}}" }, { text: "a b" });
-    expect(capturedArgs[1]).toBe("echo \\'a b'");
+  it("refuses a placeholder after a backslash before the command runs", async () => {
+    execFileMock.mockClear();
+    const result = await wakeCommandGateway("test", { type: "command", command: "echo \\{{text}}" }, { text: "a b" });
+    expect(result.success).toBe(false);
+    expect(result.error).toBe('Placeholder {{text}} follows a backslash; use "$OPENCLAW_VAR_text" instead');
+    expect(execFileMock).not.toHaveBeenCalled();
   });
 
   it("gives the exact value inside double quotes as one shell word", async () => {
+    let capturedArgs: string[] = [];
+    execFileMock.mockImplementation(
+      (_cmd: string, args: string[], _opts: unknown, cb: (err: null, result: { stdout: string; stderr: string }) => void) => {
+        capturedArgs = args;
+        cb(null, { stdout: "", stderr: "" });
+      },
+    );
     await wakeCommandGateway("test", { type: "command", command: 'echo "{{text}}"' }, { text: "a$b" });
     expect(capturedArgs[1]).toBe("echo 'a$b'");
   });
 
-  it("cleans the value inside an arithmetic expansion", async () => {
-    await wakeCommandGateway("test", { type: "command", command: "echo $(( {{text}} ))" }, { text: "x; touch M" });
-    expect(capturedArgs[1]).toBe("echo $(( 'x  touch M' ))");
+  it("refuses a value that is not digits in an arithmetic expansion", async () => {
+    execFileMock.mockClear();
+    const result = await wakeCommandGateway("test", { type: "command", command: "echo $(( {{text}} ))" }, { text: "x; touch M" });
+    expect(result.success).toBe(false);
+    expect(result.error).toBe('Placeholder {{text}} follows a backslash; use "$OPENCLAW_VAR_text" instead');
+    expect(execFileMock).not.toHaveBeenCalled();
   });
 
-  it("cleans the payload JSON beside $(( ))", async () => {
-    await wakeCommandGateway("test", { type: "command", command: "echo $((1+1)) {{payloadJson}}" }, { payloadJson: '{"a":"b c"}' });
-    expect(capturedArgs[1]).toBe("echo $((1+1)) '  a : b c  '");
+  it("gives digits in an arithmetic expansion unchanged", async () => {
+    let capturedArgs: string[] = [];
+    execFileMock.mockImplementation(
+      (_cmd: string, args: string[], _opts: unknown, cb: (err: null, result: { stdout: string; stderr: string }) => void) => {
+        capturedArgs = args;
+        cb(null, { stdout: "", stderr: "" });
+      },
+    );
+    await wakeCommandGateway("test", { type: "command", command: "echo $(( {{text}} ))" }, { text: "42" });
+    expect(capturedArgs[1]).toBe("echo $(( 42 ))");
+  });
+
+  it("refuses a payload JSON beside $(( )) before the command runs", async () => {
+    execFileMock.mockClear();
+    const result = await wakeCommandGateway("test", { type: "command", command: "echo $((1+1)) {{payloadJson}}" }, { payloadJson: '{"a":"b c"}' });
+    expect(result.success).toBe(false);
+    expect(result.error).toBe('Placeholder {{payloadJson}} follows a backslash; use "$OPENCLAW_VAR_payloadJson" instead');
+    expect(execFileMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [`echo "don't" '[ {{t}} ]'`, `$(touch M)`, `echo "don't" '[   touch M  ]'`],
+    [`printf '<%s>' '"' " {{t}} "`, `$(touch M)`, `printf '<%s>' '"' "   touch M  "`],
+    [`printf '<%s>' "it's" ' {{t}} '`, `$(touch M)`, `printf '<%s>' "it's" '   touch M  '`],
+    [`MSG='OMC {{t}}' printf '<%s>'`, `x touch M`, `MSG='OMC x touch M' printf '<%s>'`],
+    [`env 'A={{t}}' true`, `x touch M`, `env 'A=x touch M' true`],
+    [`printf '<%s>' -d 'text={{t}}'`, `hi -T /etc/hostname`, `printf '<%s>' -d 'text=hi -T /etc/hostname'`],
+    [`echo $(date +%Y) {{t}}`, `FOO=1 x`, `echo $(date +%Y) FOO_1_x`],
+    [`echo $(date) {{t}}`, `-rf`, `echo $(date) rf`],
+  ])("builds %j from value %j", async (template, value, expected) => {
+    let capturedArgs: string[] = [];
+    execFileMock.mockImplementation(
+      (_cmd: string, args: string[], _opts: unknown, cb: (err: null, result: { stdout: string; stderr: string }) => void) => {
+        capturedArgs = args;
+        cb(null, { stdout: "", stderr: "" });
+      },
+    );
+    await wakeCommandGateway("test", { type: "command", command: template }, { t: value });
+    expect(capturedArgs[1]).toBe(expected);
   });
 
   it("leaves unresolved {{variables}} as-is in the command", async () => {
