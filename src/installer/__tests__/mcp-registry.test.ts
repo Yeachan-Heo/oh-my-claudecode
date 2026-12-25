@@ -2082,6 +2082,18 @@ describe('unified MCP registry sync', () => {
     expect(status.codexMismatched).toEqual([]);
   });
 
+  it('removes no registry server on the first sync when no last sync is saved', () => {
+    writeRegistry({ a: { command: 'node', args: ['a'] }, b: { command: 'node', args: ['b'] } });
+    writeFileSync(getClaudeMcpConfigPath(), JSON.stringify({ mcpServers: { a: { command: 'node', args: ['a'] } } }, null, 2));
+
+    syncUnifiedMcpRegistryTargets({ theme: 'dark' });
+
+    expect(JSON.parse(readFileSync(getUnifiedMcpRegistryPath(), 'utf8'))).toEqual({
+      a: { command: 'node', args: ['a'] },
+      b: { command: 'node', args: ['b'] },
+    });
+  });
+
   it('keeps the registry version when the Claude entry still equals the last sync', () => {
     writeRegistry({ srv: { command: 'node', args: ['a'] } });
     syncUnifiedMcpRegistryTargets({ theme: 'dark' });
