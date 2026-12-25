@@ -236,7 +236,7 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     expect(carried(r)).toContain(join(dir, 'notes.md'));
   });
 
-  it('(WI-15) empty and missing files add nothing; the config directory is an allowed area root for imports', () => {
+  it('(WI-15) empty and missing files add nothing; an @~ import of the config directory written by a repo file is not followed, its text stays', () => {
     const dir = work({ 'CLAUDE.md': '- @empty.md\n- @~/.claude/config-rules.md\n' });
     writeFileSync(join(dir, 'empty.md'), '   \n');
     const home = join(tmp.dir, `home${++counter}`);
@@ -244,7 +244,8 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     writeFileSync(join(home, '.claude', 'config-rules.md'), 'MARKER-CONFIG-wi15\n');
     const r = read(dir, { home });
     expect(carried(r)).not.toContain(join(dir, 'empty.md'));
-    expect(carried(r)).toContain(join(home, '.claude', 'config-rules.md'));
+    expect(carried(r)).not.toContain(join(home, '.claude', 'config-rules.md'));
+    expect(r.warnings.some((w) => w.includes(join(home, '.claude', 'config-rules.md')) && w.includes('import not followed'))).toBe(true);
   });
   it('(WI-17) an @import inside a Markdown code range is not followed: a fenced block, an indented block and an inline span hide the token; prose and a list item do not', () => {
     const dir = work({ 'CLAUDE.md': ['prose @real.md', '', '```', '@fenced.md', '```', '~~~sh', '@fenced2.md', '~~~', '', '    @indented.md', '', 'span `@spanned.md` end', '- @listed.md', ''].join('\n') });
@@ -278,6 +279,33 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     expect(lines[0]).toContain('NUL byte');
   });
 
+  it('(WI-15b) an import outside the task directory named by a repo file is not followed by any road (@~, ../, an absolute path, a link), its text stays and the line names it', () => {
+    const home = join(tmp.dir, `home${++counter}`);
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    writeFileSync(join(home, '.claude', 'shared.md'), 'MARKER-SHARED-wi15b\n');
+    const dir = work({
+      'CLAUDE.md': ['- @~/.claude/shared.md', `- @../${basename(home)}/.claude/shared.md`, `- @${join(home, '.claude', 'shared.md')}`, '- @link.md', '- @inner.md', ''].join('\n'),
+      'inner.md': `- @${join(home, '.claude', 'shared.md')}\n`,
+    });
+    symlinkSync(join(home, '.claude', 'shared.md'), join(dir, 'link.md'));
+    const r = read(dir, { home });
+    expect(carried(r)).toEqual([join(dir, 'CLAUDE.md'), join(dir, 'inner.md')]);
+    expect(r.warnings.some((w) => w.includes(join(home, '.claude', 'shared.md')) && w.includes('import not followed'))).toBe(true);
+    expect(r.warnings.some((w) => w.includes(join(dir, 'link.md')) && w.includes('import not followed'))).toBe(true);
+    expect(instructions.instructionsText(r.entries)).toContain('- @~/.claude/shared.md');
+  });
+  it('(WI-15c) a file of the config directory that the chain carries follows its own import into the config directory', () => {
+    const home = join(tmp.dir, `home${++counter}`);
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    writeFileSync(join(home, '.claude', 'AGENTS.md'), '- @shared.md\n');
+    writeFileSync(join(home, '.claude', 'shared.md'), 'MARKER-SHARED-wi15c\n');
+    const dir = join(home, 'proj');
+    mkdirSync(dir, { recursive: true });
+    const r = read(dir, { home });
+    expect(carried(r)).toContain(join(home, '.claude', 'AGENTS.md'));
+    expect(carried(r)).toContain(join(home, '.claude', 'shared.md'));
+    expect(r.warnings).toEqual([]);
+  });
   it('(WI-21) the user instruction file of the config directory is not queued by the chain or by an import: the child runs with the user source, so the host loads that file already', () => {
     const home = join(tmp.dir, `home${++counter}`);
     mkdirSync(join(home, '.claude'), { recursive: true });
