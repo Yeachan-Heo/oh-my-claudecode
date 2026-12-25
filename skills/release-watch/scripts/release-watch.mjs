@@ -8,8 +8,8 @@
  * Apache-2.0): 45 s while a surface is unsettled, 180 s in a steady first hour, 1800 s in hours 1 to 6 and 7200 s in
  * hours 6 to 24.
  *
- *   release-watch.mjs start --repo OWNER/REPO --tag TAG [--package NAME] [--probe-json ARGV]... [--window-hours 24]
- *   release-watch.mjs sweep [--repo OWNER/REPO] TAG [--acknowledge-gaps]
+ *   release-watch.mjs start --repo OWNER/REPO --tag TAG [--package NAME] [--window-hours 24]
+ *   release-watch.mjs sweep [--repo OWNER/REPO] [--probe-json ARGV]... TAG [--acknowledge-gaps]
  *   release-watch.mjs triage [--repo OWNER/REPO] TAG ISSUE...
  *
  * Exit codes: 0 when the sweep printed and no surface failed, 1 when a surface failed or the state cannot be used,
@@ -47,12 +47,13 @@ const OK_CONCLUSIONS = new Set(['success', 'skipped', 'neutral']);
 const VALUE_OPTIONS = new Set(['--repo', '--tag', '--package', '--probe-json', '--window-hours']);
 const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const TAG_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$/;
+const NPM_NAME_PATTERN = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/;
 const SEMVER_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 const PACKAGE_PATTERN = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/;
 const ISSUE_PATTERN = /^[1-9]\d*$/;
 const USAGE =
-  'usage: release-watch.mjs start --repo OWNER/REPO --tag TAG [--package NAME] [--probe-json ARGV]... [--window-hours 1-24]' +
-  ' | sweep [--repo OWNER/REPO] TAG [--acknowledge-gaps] | triage [--repo OWNER/REPO] TAG ISSUE...';
+  'usage: release-watch.mjs start --repo OWNER/REPO --tag TAG [--package NAME] [--window-hours 1-24]' +
+  ' | sweep [--repo OWNER/REPO] [--probe-json ARGV]... TAG [--acknowledge-gaps] | triage [--repo OWNER/REPO] TAG ISSUE...';
 
 /**
  * Seconds until the next check. A surface that is pending, failing or new keeps the 45 s cadence at any age; a steady
@@ -122,6 +123,7 @@ function parseRepo(value) {
 
 function parseStart(args) {
   const { values, probes, positional } = parseOptions(args);
+  if (probes.length > 0) throw usage('start takes no --probe-json; sweep takes it');
   if (positional.length > 0) throw usage(`unexpected argument ${positional[0]}`);
   const repo = parseRepo(values.get('--repo'));
   const tag = values.get('--tag');
@@ -137,7 +139,7 @@ function parseStart(args) {
   if (!Number.isInteger(windowHours) || windowHours < 1 || windowHours > 24) {
     throw usage('--window-hours must be an integer from 1 to 24');
   }
-  return { repo, tag, version, packageName, windowHours, probes: probes.map(parseProbe) };
+  return { repo, tag, version, packageName, windowHours };
 }
 
 async function statePath(repo, tag) {
@@ -288,6 +290,15 @@ async function readStateAt(path, tag) {
   if (state === null || typeof state !== 'object' || state.schema_version !== SCHEMA_VERSION) {
     throw new Error(`${path} has an unknown schema version`);
   }
+  // The state file is not trusted: its values reach gh, npm (through a shell on Windows) and file paths.
+  if (
+    !REPO_PATTERN.test(state.repo) ||
+    !TAG_PATTERN.test(state.tag) ||
+    (state.version !== null && !SEMVER_PATTERN.test(state.version)) ||
+    (state.package !== null && !NPM_NAME_PATTERN.test(state.package))
+  ) {
+    throw new Error(`${path} has values that are not valid for a release watch`);
+  }
   return state;
 }
 
@@ -308,7 +319,6 @@ async function start(options) {
       commit,
       package: options.packageName,
       window_hours: options.windowHours,
-      probes: options.probes,
       started_at: iso(now),
       next_check_at: nextCheckAt,
       last_delay_seconds: UNSETTLED_DELAY_S,
@@ -336,12 +346,12 @@ function parseSweep(args) {
   for (const option of values.keys()) {
     if (option !== '--repo') throw usage(`unknown option ${option}`);
   }
-  if (positional.length !== 1 || probes.length > 0) {
-    throw usage('sweep takes exactly one TAG and optionally --repo OWNER/REPO and --acknowledge-gaps');
+  if (positional.length !== 1) {
+    throw usage('sweep takes exactly one TAG and optionally --repo OWNER/REPO, --probe-json ARGV and --acknowledge-gaps');
   }
   if (!TAG_PATTERN.test(positional[0])) throw usage('TAG must be a release tag such as v1.2.3');
   const repo = values.has('--repo') ? parseRepo(values.get('--repo')) : null;
-  return { repo, tag: positional[0], acknowledgeGaps };
+  return { repo, tag: positional[0], acknowledgeGaps, probes: probes.map(parseProbe) };
 }
 
 function parseTriage(args) {
@@ -546,11 +556,11 @@ async function probeCommand(argv, name) {
   }
 }
 
-async function probeSurfaces(state) {
+async function probeSurfaces(state, probes) {
   const surfaces = [await probeSourceAndCi(state)];
   if (state.package !== null) surfaces.push(await probeNpm(state));
   surfaces.push(await probeNewIssues(state));
-  for (const [index, argv] of state.probes.entries()) {
+  for (const [index, argv] of probes.entries()) {
     surfaces.push(await probeCommand(argv, `probe-${index + 1}`));
   }
   return surfaces;
@@ -570,7 +580,7 @@ function countMissed(state, nowMs) {
  * --acknowledge-gaps is the explicit way out of a window that missed checks: the gaps are recorded in the history and
  * the count is cleared, so a finished window can be done. Without it the count is kept and the window stays open.
  */
-async function sweep({ repo, tag, acknowledgeGaps }) {
+async function sweep({ repo, tag, acknowledgeGaps, probes }) {
   const path = await resolveStatePath(repo, tag);
   return withWatchLock(path, async () => {
     const state = await readStateAt(path, tag);
@@ -580,7 +590,7 @@ async function sweep({ repo, tag, acknowledgeGaps }) {
     const gaps = state.missed_checks + countMissed(state, sweepStartedMs);
     const acknowledged = acknowledgeGaps ? gaps : 0;
     const missedChecks = acknowledgeGaps ? 0 : gaps;
-    const surfaces = await probeSurfaces(state);
+    const surfaces = await probeSurfaces(state, probes);
     const completedMs = Date.now();
     const unsettled = surfaces.some((item) => item.status === 'fail' || item.status === 'pending');
     const clean = surfaces.every((item) => item.status === 'ok');
