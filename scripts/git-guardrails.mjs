@@ -2538,10 +2538,12 @@ function scriptBodies(source, tokens, docAt) {
   const bodies = [];
   for (const pipeline of pipelinesOf(source, tokens)) {
     const docs = pipeline.flatMap((token) => (token.type === 'redir' && docAt.has(token.start) ? [docAt.get(token.start)] : []));
-    const shells = docs.length > 0 ? pipelineShells(source, pipeline) : [];
+    const fed = [...hereStringTexts(source, pipeline), ...pipedEchoTexts(source, pipeline)];
+    const shells = docs.length > 0 || fed.length > 0 ? pipelineShells(source, pipeline) : [];
     if (shells.length === 0) continue;
     const sourced = shells.some(setsSource);
     appendAll(bodies, docs.map((doc) => ({ text: heredocText(doc), sourced })));
+    appendAll(bodies, fed.map((text) => ({ text, sourced })));
   }
   appendAll(bodies, listBodies(source, tokenLists(tokens), docAt));
   // The substitutions of an unquoted body are read whatever reads the body: bash runs them when it expands the body, so a shell in one of them
@@ -2551,6 +2553,36 @@ function scriptBodies(source, tokens, docAt) {
     if (doc && !doc.quoted && doc.parts) appendAll(bodies, listBodies(source, heldLists(doc.parts), docAt));
   }
   return bodies;
+}
+
+// The text of the here-strings of a pipeline (bash <<< 'text'): a shell in the pipeline reads it as a script.
+function hereStringTexts(source, pipeline) {
+  const texts = [];
+  pipeline.forEach((token, index) => {
+    const next = pipeline[index + 1];
+    if (token.type === 'redir' && token.value === '<<<' && next?.type === 'word') texts.push(decodedWordValue(next, source));
+  });
+  return texts;
+}
+
+// The text a pipe hands to the next command when an echo or printf writes it (echo 'git reset --hard' | sh): the arguments of each echo or printf
+// that a pipe ends. A shell at the end of the pipe reads that text as a script.
+function pipedEchoTexts(source, pipeline) {
+  const texts = [];
+  let name = null;
+  let args = [];
+  for (const token of pipeline) {
+    if (token.type === 'op' && (token.value === '|' || token.value === '|&')) {
+      if (name === 'echo' || name === 'printf') texts.push(args.join(' '));
+      name = null;
+      args = [];
+    } else if (token.type === 'word') {
+      const text = decodedWordValue(token, source);
+      if (name === null) name = text;
+      else args.push(text);
+    }
+  }
+  return texts;
 }
 
 // The pipelines of a token list, each a run of its tokens. A pipeline ends at a list operator (LIST_ENDS) or at a newline outside a group ( ) or { }.
