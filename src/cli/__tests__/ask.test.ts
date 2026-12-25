@@ -2054,6 +2054,34 @@ describe('scripts/lib/provider-args.mjs', () => {
     }
   });
 
+  it('on Windows pipes a short claude prompt with & and | over stdin, never argv', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-claude-win32-stdin-'));
+    const prompt = 'hello & echo second | more 100%';
+    try {
+      const capturePath = join(wd, 'spawn-sync-calls.json');
+      const preludePath = writeSpawnSyncCapturePrelude(wd); // sets process.platform = win32
+      const result = runAdvisorScriptWithPrelude(preludePath, ['claude', '--prompt', prompt], wd, {
+        SPAWN_CAPTURE_PATH: capturePath,
+      });
+
+      expect(result.error).toBeUndefined();
+      expect(result.status).toBe(0);
+      const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{
+        command: string;
+        args: string[];
+        options: { windowsVerbatimArguments: boolean; input: string | null };
+      }>;
+      expect(calls).toHaveLength(2);
+      expect(calls[1]).toMatchObject({
+        command: 'claude',
+        args: ['-p'],
+        options: { windowsVerbatimArguments: false, input: prompt },
+      });
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
   it('on Windows refuses a copilot model with cmd.exe metacharacters before the launch', () => {
     const wd = mkdtempSync(join(tmpdir(), 'omc-ask-copilot-win32-model-'));
     try {
