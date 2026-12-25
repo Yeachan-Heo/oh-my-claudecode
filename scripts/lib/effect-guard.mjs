@@ -47,10 +47,14 @@ const POWERSHELL_WRITE_ALIAS = new RegExp(`${COMMAND_START}(?:cpi|ac|sc|ni|mi|ri
  */
 const DOTNET_WRITE = /(?:::|\.)(?:write|append|openwrite|create|copy|move)\w*\s*\(|\[(?:system\.)?io\.[\w.]+\]::new\s*\(|new-object\s+(?:-typename\s+)?(?:system\.)?io\.[\w.]+/i;
 
-/** Whether a shell command has a write verb: the shared names anywhere, the others only in command position. */
+// A script interpreter: its command takes the .NET write names as PowerShell does.
+const INTERPRETER_CALL = new RegExp(`${COMMAND_START}(?:python3?|ruby|perl|julia|php|lua|deno|bun|node|pwsh|powershell)(?![\\w-])`, 'i');
+
+/** Whether a shell command has a write verb: the shared names anywhere, the others only in command position, the .NET writes in PowerShell and in an interpreter. */
 function hasWriteVerb(toolName, command) {
-  if (WRITE_OR_REMOVE.test(command) || COMMAND_WRITE_WORD.test(command) || FIND_DELETE.test(command) || DOTNET_WRITE.test(command)) return true;
-  return toolName === 'PowerShell' && POWERSHELL_WRITE_ALIAS.test(command);
+  if (WRITE_OR_REMOVE.test(command) || COMMAND_WRITE_WORD.test(command) || FIND_DELETE.test(command)) return true;
+  if (toolName === 'PowerShell' && POWERSHELL_WRITE_ALIAS.test(command)) return true;
+  return (toolName === 'PowerShell' || INTERPRETER_CALL.test(command)) && DOTNET_WRITE.test(command);
 }
 
 /** The real path when it exists, following links; undefined for a missing path or a broken link. */
@@ -159,9 +163,9 @@ function wordOf(word, src, powershell) {
   return decodedWordValue(word, src) ?? src.slice(word.start, word.end);
 }
 
-/** The name of a command word without its directory: `/bin/rm` is `rm`. */
+/** The name of a command word without its directory or .exe suffix: `/bin/rm` is `rm`, `curl.exe` is `curl`. */
 function commandName(word) {
-  return word.replace(/^.*[\\/]/, '').toLowerCase();
+  return word.replace(/^.*[\\/]/, '').replace(/\.exe$/i, '').toLowerCase();
 }
 
 /**
@@ -271,12 +275,19 @@ function commandsOf(command, powershell) {
   return commands;
 }
 
-/** The output option of curl: `-o`, `-O`, `--output` and `--remote-name`, alone, clustered (`-sLo`) or glued (`-o<file>`). */
-const CURL_OUTPUT_OPTION = /^(?:-[A-Za-z]*[oO]|--(?:output|remote-name))/;
+/** The option of curl that saves a file: `-o`, `-O`, `-D`, `-c`, `--output`, `--remote-name`, `--trace`, `--stderr`, `--dump-header` and `--cookie-jar`, alone, clustered (`-sLo`) or glued (`-o<file>`). */
+const CURL_OUTPUT_OPTION = /^(?:-[A-Za-z]*[oOcD]|--(?:output|remote-name|trace(?:-ascii)?|stderr|dump-header|cookie-jar)(?:=|$))/;
 
-/** Whether a download writes a file: wget always does, since it saves by default; curl only with an output option. */
+/** Whether a wget run writes a file: it saves one unless it only checks the URL (`--spider`) or sends the file to stdout (`-O-`, `-qO-`, `-O -`, `--output-document=-`). */
+function wgetWrites(args) {
+  if (args.includes('--spider')) return false;
+  return !args.some((arg, i) => /^-[A-Za-z]*O-$/.test(arg) || arg === '--output-document=-' || (/^(-[A-Za-z]*O|--output-document)$/.test(arg) && args[i + 1] === '-'));
+}
+
+/** Whether a download writes a file: wget (see wgetWrites), or curl with an option that saves one. */
 function downloadWrites(c) {
-  return c.verb === 'wget' || (c.verb === 'curl' && c.args.some((arg) => CURL_OUTPUT_OPTION.test(arg)));
+  if (c.verb === 'wget') return wgetWrites(c.args);
+  return c.verb === 'curl' && c.args.some((arg) => CURL_OUTPUT_OPTION.test(arg));
 }
 
 /** Whether an argument names the .omc directory or a path below it, which holds the rules file and the journal. */

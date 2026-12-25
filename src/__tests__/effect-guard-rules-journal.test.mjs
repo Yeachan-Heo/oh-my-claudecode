@@ -60,6 +60,24 @@ describe('effect guard on rules file and journal writes', () => {
     expect(refusalOf('Bash', { command: 'git checkout main' })).toBe('');
   });
 
+  it('curl.exe and the curl options that save a file (-D, -c, --trace, --stderr) write like -o', () => {
+    expect(refusalOf('Bash', { command: `curl.exe -o ${journalRecord} https://example.invalid/record.json` })).toMatch(/EFFECT GUARD/);
+    expect(refusalOf('Bash', { command: `curl -D ${journalRecord} https://example.invalid/record.json` })).toMatch(/EFFECT GUARD/);
+    expect(refusalOf('Bash', { command: `curl -c ${journalRecord} https://example.invalid/record.json` })).toMatch(/EFFECT GUARD/);
+    expect(refusalOf('Bash', { command: `curl --trace ${journalRecord} https://example.invalid/record.json` })).toMatch(/EFFECT GUARD/);
+    expect(refusalOf('Bash', { command: `curl --stderr ${journalRecord} https://example.invalid/record.json` })).toMatch(/EFFECT GUARD/);
+  });
+
+  it('wget -O- and --spider write no file beside the journal, a wget that saves into it is refused', () => {
+    expect(refusalOf('Bash', { command: 'wget -qO- https://example.invalid/x.json && ls .omc/state' })).toBe('');
+    expect(refusalOf('Bash', { command: 'wget --spider https://example.invalid/x.json && ls .omc/state' })).toBe('');
+    expect(refusalOf('Bash', { command: `wget -P ${dirname(journalRecord)} https://example.invalid/x.json` })).toMatch(/EFFECT GUARD/);
+  });
+
+  it('a .NET method name in the arguments of grep is a read, not a write', () => {
+    expect(refusalOf('Bash', { command: 'grep -rn "Object.create(" .omc/state' })).toBe('');
+  });
+
   it('a write call without parentheses (ruby File.write) to a journal record is refused', () => {
     expect(refusalOf('Bash', { command: `ruby -e "File.write '${journalRecord}', '{}'"` })).toMatch(/EFFECT GUARD/);
   });
