@@ -2528,6 +2528,8 @@ async function main() {
       }
       // An off-record session sends nothing: the marker is read once, for this path's session id, before any registry request.
       const noWorkspaceOffRecord = offRecordMarkedSync(noWorkspaceSessionId);
+      // OpenClaw wake for session-start outside a workspace (non-blocking; loaded only when OMC_OPENCLAW=1, never awaited). This path returns before the wake below.
+      if (noWorkspaceSessionId && !noWorkspaceOffRecord && process.env.OMC_OPENCLAW === '1') import('./lib/openclaw-wake.mjs').then((m) => m.wakeOpenClawForHook('session-start', { sessionId: noWorkspaceSessionId, projectPath: rawDirectory }), () => {});
       if (!noWorkspaceOffRecord) refreshUpdateCacheInBackground();
       runSkillCuratorInBackground(data.source, data.session_id || data.sessionId || '');
       // Unchanged-file read placeholder (OMC_READ_DEDUP=1): the records of this session sit under the root the hooks resolve for its cwd,
