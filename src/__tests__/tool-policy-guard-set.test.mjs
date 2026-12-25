@@ -8,7 +8,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { GUARD_SET } from '../../scripts/lib/tool-policy-catalog.mjs';
-import { loadToolPolicyConfig, setGuardSet, setMode } from '../../scripts/lib/tool-policy.mjs';
+import { loadToolPolicyConfig, setGuardSet, setMode, setPolicyEnabled } from '../../scripts/lib/tool-policy.mjs';
 import { toolPolicyGuardSet, toolPolicyMode } from '../cli/commands/tool-policy.js';
 
 let tmp = '';
@@ -97,6 +97,18 @@ describe('setGuardSet', () => {
     writeFileSync(userFile(), '{ "enabledPolicies": [');
     expect(() => setGuardSet({ cwd, home, enabled: true })).toThrow('does not read as a JSON object');
     expect(readFileSync(userFile(), 'utf8')).toBe('{ "enabledPolicies": [');
+  });
+});
+
+describe('project scope in the home directory', () => {
+  it('an enable with the default project scope writes the user file, so it clears the observe and added records of that rule', () => {
+    setGuardSet({ cwd: home, home, enabled: true });
+    expect(userData().observePolicies).toContain('infra-terraform-destroy');
+    setPolicyEnabled({ cwd: home, home, scope: 'project', name: 'infra-terraform-destroy', enabled: true });
+    expect(userData().enabledPolicies).toContain('infra-terraform-destroy');
+    expect(userData().observePolicies ?? []).not.toContain('infra-terraform-destroy');
+    expect(userData().guardSetAdded ?? []).not.toContain('infra-terraform-destroy');
+    expect(loadToolPolicyConfig(home, home).observe.has('infra-terraform-destroy')).toBe(false);
   });
 });
 

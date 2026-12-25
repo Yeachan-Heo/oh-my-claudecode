@@ -102,9 +102,13 @@ export function loadToolPolicyConfig(cwd, home = homedir()) {
 }
 
 // Writes a switch file in one atomic step, so a cut-off write never leaves a file that does not read as a JSON object.
+// The file a switch path writes to: the file it points to when it is a symlink to an existing file. Two switch paths with the same target are
+// the same switch, whatever their scope name.
+const targetOf = (path) => (existsSync(path) ? realpathSync(path) : path);
+
 // A symlink is followed: the file it points to is the one written, so a link to a dotfiles copy keeps working.
 function writeScope(path, data) {
-  const target = existsSync(path) ? realpathSync(path) : path;
+  const target = targetOf(path);
   mkdirSync(dirname(target), { recursive: true });
   atomicWriteFileSync(target, `${JSON.stringify(data, null, 2)}\n`);
 }
@@ -125,8 +129,9 @@ export function setPolicyEnabled({ cwd, home = homedir(), scope, name, enabled }
   }
   const current = Array.isArray(data.enabledPolicies) ? data.enabledPolicies.filter((value) => typeof value === 'string') : [];
   data.enabledPolicies = enabled ? [...new Set([...current, name])] : current.filter((value) => value !== name);
-  if (scope === 'user') {
-    // An explicit switch makes the rule the user's own setting: it is no longer observed and no longer counted as added by the guard set.
+  // An explicit switch makes the rule the user's own setting: it is no longer observed and no longer counted as added by the guard set.
+  // This holds for the user file under any scope name, so a project-scope switch run in the home directory clears it too.
+  if (targetOf(path) === targetOf(scopePath('user', cwd, home))) {
     for (const key of ['observePolicies', 'guardSetAdded']) {
       if (!Array.isArray(data[key])) continue;
       data[key] = data[key].filter((value) => value !== name);
