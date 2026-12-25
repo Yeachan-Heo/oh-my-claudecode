@@ -155,7 +155,10 @@ function filesTouchedOf(entries) {
   return [...paths];
 }
 
-async function scanTranscript(file, visit, { agent, withInput }) {
+// Calls `visit(entry)` for each entry of a transcript file, in order, without keeping the entries. Each entry carries `line`, the
+// number of its record. Returns the counts of records and of skipped lines. Throws the file system error when the file cannot be read
+// (ENOENT for a missing file).
+export async function forEachTranscriptEntry(file, visit, { agent = null, withInput = false } = {}) {
   await stat(file);
   let skipped = 0;
   let records = 0;
@@ -166,16 +169,9 @@ async function scanTranscript(file, visit, { agent, withInput }) {
     try { record = JSON.parse(raw); } catch { skipped += 1; continue; }
     if (!isObject(record)) { skipped += 1; continue; }
     records += 1;
-    for (const entry of entriesOf(record, agent, withInput)) visit(entry, records);
+    for (const entry of entriesOf(record, agent, withInput)) visit({ ...entry, line: records });
   }
   return { skipped, records };
-}
-
-// Calls `visit(entry)` for each entry of a transcript file, in order, without keeping the entries. Returns the number of skipped
-// lines. Throws the file system error when the file cannot be read (ENOENT for a missing file).
-export async function forEachTranscriptEntry(file, visit, { agent = null } = {}) {
-  const { skipped } = await scanTranscript(file, (entry) => visit(entry), { agent, withInput: false });
-  return skipped;
 }
 
 // Reads a transcript file. Throws the file system error when the file cannot be read (ENOENT for a missing file).
@@ -186,13 +182,13 @@ export async function readTranscript(file, { agent = null, dedupeUserPrompts = f
   const entries = [];
   const seen = new Set();
   let duplicates = 0;
-  const { skipped, records } = await scanTranscript(file, (entry, line) => {
+  const { skipped, records } = await forEachTranscriptEntry(file, (entry) => {
     if (dedupeUserPrompts && entry.kind === 'user') {
       const key = `${entry.ts}\n${entry.text}`;
       if (seen.has(key)) { duplicates += 1; return; }
       seen.add(key);
     }
-    entries.push({ ...entry, line });
+    entries.push(entry);
   }, { agent, withInput });
   return { entries, skipped, records, duplicates, lastAssistantText: lastAssistantTextOf(entries), filesTouched: filesTouchedOf(entries) };
 }

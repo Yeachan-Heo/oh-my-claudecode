@@ -321,10 +321,10 @@ ${getVerificationAgentStep(state.critic_mode)}
    - Are there any obvious bugs or issues?
    - Does the code compile/run without errors?
    - Are tests passing (if applicable)?
-   - Return ONLY a concise review summary under 100 words with verdict, evidence highlights, files checked, and blockers. Do not paste long logs inline.
+   - Return ONLY a concise review summary under 100 words with verdict, evidence highlights, files checked, and blockers. If you approve, the summary must contain the exact approval tag \`${approvalTag}\` on its own line. Do not paste long logs inline.
 
 3. **Based on ${criticLabel}'s response:**
-   - If APPROVED: Output the exact correlated approval tag \`${approvalTag}\`, then run \`/oh-my-claudecode:cancel\` to cleanly exit
+   - If APPROVED: the approval tag \`${approvalTag}\` is in the reviewer's report. Do not output it yourself; run \`/oh-my-claudecode:cancel\` to cleanly exit
    - If REJECTED: Continue working on the identified issues
 
 </ralph-verification>
@@ -424,7 +424,7 @@ export function detectArchitectApproval(
 // A failure keyword preceded by a negation or a resolution word, with at most two words between
 // them on the same line and sentence ("No issues found", "zero bugs detected", "fixed the bug found"),
 // is not a rejection. A standalone 0 counts; a version such as v1.0 does not.
-const NEGATION_CONTEXT = String.raw`(?<!(?:\b(?:no|zero|none|without|fixed|resolved)\b|(?<![\w.-])0(?![\w-]|\.\d))(?:[^\S\n]+[^\s.;:!?,]+){0,2}[^\S\n]+)`;
+const NEGATION_CONTEXT = String.raw`(?<!(?:\b(?:no|nothing|zero|none|without|fixed|resolved)\b|(?<![\w.-])0(?![\w-]|\.\d))(?:[^\S\n]+[^\s.;:!?,]+){0,2}[^\S\n]+)`;
 
 /**
  * Rejection wording the detector recognizes. Exported so the transcript
@@ -432,7 +432,7 @@ const NEGATION_CONTEXT = String.raw`(?<!(?:\b(?:no|zero|none|without|fixed|resol
  * patterns and drifting from them.
  */
 const REJECTION_PATTERNS: readonly RegExp[] = [
-  /(architect|critic|codex|reviewer).*?(rejected|found issues|not complete|incomplete)/i,
+  new RegExp(`(architect|critic|codex|reviewer).*?(rejected|found issues|${NEGATION_CONTEXT}(not complete|incomplete))`, 'i'),
   new RegExp(`${NEGATION_CONTEXT}issues? (found|identified|detected)`, 'i'),
   /not yet complete/i,
   new RegExp(`${NEGATION_CONTEXT}missing.*?(implementation|feature|test)`, 'i'),

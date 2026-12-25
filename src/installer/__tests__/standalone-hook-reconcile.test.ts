@@ -87,6 +87,7 @@ const STANDALONE_HOOK_LIB_FILES = [
   'regular-file.mjs',
   'research-gate.mjs',
   'sandbox-guard.mjs',
+  'secret-audit.mjs',
   'secret-hook.mjs',
   'secret-literals.mjs',
   'secret-mask.mjs',

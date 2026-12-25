@@ -263,7 +263,7 @@ describe("auto-update hardening", () => {
           version: 2,
           plugins: {
             "oh-my-claudecode@omc": [
-              { installPath: `${join(pluginCacheRoot, "5.21.0")}//`, version: "5.21.0" },
+              { installPath: `${join(pluginCacheRoot, "5.21.0")}//`, version: "5.21.0", gitCommitSha: "1".repeat(40) },
               {
                 installPath: join(configDir, "plugins", "cache", "custom-mkt", "oh-my-claudecode", "5.21.0"),
                 version: "5.21.0",
@@ -281,6 +281,7 @@ describe("auto-update hardening", () => {
       ) as { plugins: Record<string, Array<{ installPath: string; version: string }>> };
       for (const entry of registry.plugins["oh-my-claudecode@omc"]) {
         expect(entry.version).toBe(sourceVersion);
+        expect(entry).not.toHaveProperty("gitCommitSha");
         expect(entry.installPath.replace(/[\\/]+$/, "")).toBe(activeRoot);
       }
     });

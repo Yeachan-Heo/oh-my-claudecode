@@ -6,7 +6,7 @@ import { deflateRawSync } from 'zlib';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { documentTools } from '../document-tools.js';
 import { addTable, addText, MAX_DOCUMENT_TEXT_BYTES, newDocument } from '../document/units.js';
-import { buildOptInTools } from '../opt-in-tools.js';
+import { buildDefaultOnTools, buildOptInTools } from '../opt-in-tools.js';
 
 const REPO_ROOT = join(import.meta.dirname, '../../..');
 const documentRead = documentTools[0];
@@ -1137,15 +1137,12 @@ describe('document_read on legacy Office files', () => {
   });
 });
 
-describe('document_read is an opt-in group', () => {
-  it('is not registered by default', () => {
-    expect(buildOptInTools({}).map((tool) => tool.name)).not.toContain('document_read');
-  });
-
-  it('is registered by default and when OMC_ENABLE_TOOLS names it, and hidden when OMC_DISABLE_TOOLS names it', () => {
-    expect(buildOptInTools({}).map((tool) => tool.name)).toEqual(['document_read']);
-    expect(buildOptInTools({ OMC_ENABLE_TOOLS: 'document' }).map((tool) => tool.name)).toEqual(['document_read']);
-    const disabled = buildOptInTools({ OMC_ENABLE_TOOLS: 'document', OMC_DISABLE_TOOLS: 'document' });
+describe('document_read is a default-on group', () => {
+  it('is not an opt-in tool, is listed by buildDefaultOnTools by default, and hidden when OMC_DISABLE_TOOLS names it', () => {
+    expect(buildOptInTools({}).map((tool) => tool.name)).toEqual([]);
+    expect(buildDefaultOnTools({}).map((tool) => tool.name)).toEqual(['document_read']);
+    expect(buildDefaultOnTools({ OMC_ENABLE_TOOLS: 'document' }).map((tool) => tool.name)).toEqual(['document_read']);
+    const disabled = buildDefaultOnTools({ OMC_ENABLE_TOOLS: 'document', OMC_DISABLE_TOOLS: 'document' });
     expect(disabled).toEqual([]);
   });
 });

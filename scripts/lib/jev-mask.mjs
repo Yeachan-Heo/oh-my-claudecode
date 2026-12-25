@@ -510,9 +510,8 @@ export { maskSplitValues, SPLIT_BREAK };
 // The spellings of a path with a drive letter that name one place: "C:/x" as Windows writes it, "/c/x" as Git Bash
 // writes it and "/mnt/c/x" under WSL. The input is a path normalized as the path mask normalizes it (single slashes, none
 // at the end). A bare drive ("C:", "/c", "/mnt/c") has the same three spellings and names the whole drive. Shared by the path
-// mask (scripts/lib/jev-private-paths.mjs). The path mask ignores an
-// entry shorter than three characters before it is expanded, so a bare drive entry ("C:") is ignored there; the compaction
-// hook keeps it.
+// mask (scripts/lib/jev-private-paths.mjs), which ignores an entry shorter than three characters before it is expanded, so a
+// bare drive entry ("C:") is ignored there.
 export function driveForms(form) {
   const drive = /^([a-z]):(\/.*)?$/i.exec(form);
   if (drive) return [form, `/${drive[1]}${drive[2] ?? ''}`, `/mnt/${drive[1]}${drive[2] ?? ''}`];
@@ -523,7 +522,7 @@ export function driveForms(form) {
   return [form];
 }
 
-// The right end of a listed form, one definition for the path mask and the compaction hook: no name character after it, nor a dot
+// The right end of a listed form in the path mask: no name character after it, nor a dot
 // and a name character ("/c/src.bak" is not "/c/src"). A form followed by more dots and a name is a longer name the mask hides too.
 export const NAME_END = '(?![\\p{L}\\p{N}_-])(?!\\.[\\p{L}\\p{N}_-])';
 // The left boundary of a Git Bash form ("/c/x") that driveForms derives from a drive letter, read on text where every run of slashes
@@ -539,7 +538,7 @@ export function derivedFormLeft(form) {
 }
 /**
  * The source of a RegExp that finds a form derived from a drive letter in text read with every run of slashes as one "/": its left
- * boundary, the form with each "/" as a run of slashes, and NAME_END. The path mask and the compaction hook both build their matches from it.
+ * boundary, the form with each "/" as a run of slashes, and NAME_END. The path mask builds its matches from it.
  */
 export function derivedFormSource(form) {
   const body = form.split('/').map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('/+');

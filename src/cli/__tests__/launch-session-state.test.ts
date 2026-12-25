@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { delimiter, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -409,6 +409,181 @@ describe('omc launch keeps the session state written into the runtime config dir
     writeFileSync(join(runtimeDir, 'history.jsonl'), '\n');
 
     expect(() => prepareOmcLaunchConfigDir(profileDir)).not.toThrow();
+  });
+
+  it.skipIf(process.platform === 'win32')('a credentials file the session wrote to the runtime dir survives a relaunch as 0600 when the base has none', () => {
+    const profileDir = makeProfileDir({});
+    const runtimeDir = prepareOmcLaunchConfigDir(profileDir);
+    const credentials = JSON.stringify({ claudeAiOauth: { accessToken: 'session-token', expiresAt: 1 } });
+    rmSync(join(runtimeDir, '.credentials.json'), { force: true });
+    writeFileSync(join(runtimeDir, '.credentials.json'), credentials);
+
+    const rebuiltDir = prepareOmcLaunchConfigDir(profileDir);
+
+    expect(readFileSync(join(profileDir, '.credentials.json'), 'utf-8')).toBe(credentials);
+    expect(statSync(join(profileDir, '.credentials.json')).mode & 0o777).toBe(0o600);
+    expect(lstatSync(join(rebuiltDir, '.credentials.json')).isSymbolicLink()).toBe(true);
+  });
+
+  it('a base credentials file is not replaced by a credentials file the session wrote to the runtime dir', () => {
+    const profileDir = makeProfileDir({});
+    writeFileSync(join(profileDir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'base-token', expiresAt: 1 } }));
+    const runtimeDir = prepareOmcLaunchConfigDir(profileDir);
+    rmSync(join(runtimeDir, '.credentials.json'), { force: true });
+    writeFileSync(join(runtimeDir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'session-token', expiresAt: 1 } }));
+
+    prepareOmcLaunchConfigDir(profileDir);
+
+    expect(readJson(join(profileDir, '.credentials.json')).claudeAiOauth.accessToken).toBe('base-token');
+  });
+
+  function relaunchCredentialsAccessToken(baseCredentials: Record<string, unknown>, runtimeCredentials: Record<string, unknown>) {
+    const profileDir = makeProfileDir({ oauthAccount: { accountUuid: 'acc-1' } });
+    writeFileSync(join(profileDir, '.credentials.json'), JSON.stringify({ claudeAiOauth: baseCredentials }));
+    const runtimeDir = prepareOmcLaunchConfigDir(profileDir);
+    rmSync(join(runtimeDir, '.credentials.json'), { force: true });
+    writeFileSync(join(runtimeDir, '.credentials.json'), JSON.stringify({ claudeAiOauth: runtimeCredentials }));
+    prepareOmcLaunchConfigDir(profileDir);
+    return readJson(join(profileDir, '.credentials.json')).claudeAiOauth.accessToken;
+  }
+
+  it('base credentials stay when the runtime token expires earlier for the same account', () => {
+    expect(
+      relaunchCredentialsAccessToken(
+        { accessToken: 'base-token', accountUuid: 'acc-1', expiresAt: 2 },
+        { accessToken: 'session-token', accountUuid: 'acc-1', expiresAt: 1 },
+      ),
+    ).toBe('base-token');
+  });
+
+  it('base credentials stay when the runtime token expires at the same time for the same account', () => {
+    expect(
+      relaunchCredentialsAccessToken(
+        { accessToken: 'base-token', accountUuid: 'acc-1', expiresAt: 2 },
+        { accessToken: 'session-token', accountUuid: 'acc-1', expiresAt: 2 },
+      ),
+    ).toBe('base-token');
+  });
+
+  it('base credentials stay when the runtime token belongs to another account', () => {
+    expect(
+      relaunchCredentialsAccessToken(
+        { accessToken: 'base-token', accountUuid: 'acc-1', expiresAt: 1 },
+        { accessToken: 'session-token', accountUuid: 'acc-2', expiresAt: 5 },
+      ),
+    ).toBe('base-token');
+  });
+
+  it('an unknown top-level dir the session wrote to the runtime dir survives a relaunch in the base dir', () => {
+    const profileDir = makeProfileDir({});
+    const runtimeDir = prepareOmcLaunchConfigDir(profileDir);
+    mkdirSync(join(runtimeDir, 'agent-memory'));
+    writeFileSync(join(runtimeDir, 'agent-memory', 'notes.md'), 'remember\n');
+
+    prepareOmcLaunchConfigDir(profileDir);
+
+    expect(readFileSync(join(profileDir, 'agent-memory', 'notes.md'), 'utf-8')).toBe('remember\n');
+  });
+
+  it.skipIf(process.platform === 'win32')('an unknown dir moved to the base dir stays visible in the runtime dir on the next starts', () => {
+    const profileDir = makeProfileDir({});
+    const runtimeDir = prepareOmcLaunchConfigDir(profileDir);
+    mkdirSync(join(runtimeDir, 'agent-memory'));
+    writeFileSync(join(runtimeDir, 'agent-memory', 'notes.md'), 'remember\n');
+
+    prepareOmcLaunchConfigDir(profileDir);
+    const secondDir = prepareOmcLaunchConfigDir(profileDir);
+
+    expect(lstatSync(join(secondDir, 'agent-memory')).isSymbolicLink()).toBe(true);
+    expect(readFileSync(join(secondDir, 'agent-memory', 'notes.md'), 'utf-8')).toBe('remember\n');
+    expect(readdirSync(profileDir).some((name) => name.includes('session-copy'))).toBe(false);
+  });
+
+  it('a file launch.ts writes into the runtime dir is not moved to the base dir', () => {
+    const profileDir = makeProfileDir({});
+    prepareOmcLaunchConfigDir(profileDir);
+
+    prepareOmcLaunchConfigDir(profileDir);
+
+    expect(existsSync(join(profileDir, 'CLAUDE.md'))).toBe(false);
+    expect(existsSync(join(profileDir, '.omc-launch-profile.json'))).toBe(false);
+  });
+
+  it('an unknown file the base also has keeps the base content, and the session copy is kept beside it', () => {
+    const profileDir = makeProfileDir({});
+    writeFileSync(join(profileDir, 'notes.txt'), 'base\n');
+    const runtimeDir = prepareOmcLaunchConfigDir(profileDir);
+    writeFileSync(join(runtimeDir, 'notes.txt'), 'session\n');
+
+    prepareOmcLaunchConfigDir(profileDir);
+
+    expect(readFileSync(join(profileDir, 'notes.txt'), 'utf-8')).toBe('base\n');
+    const copies = readdirSync(profileDir).filter((name) => name.startsWith('notes.txt.session-copy-'));
+    expect(copies).toHaveLength(1);
+    expect(readFileSync(join(profileDir, copies[0]), 'utf-8')).toBe('session\n');
+  });
+
+  it('an unknown dir the base already holds with the same content is linked back and nothing is copied again', () => {
+    const profileDir = makeProfileDir({});
+    mkdirSync(join(profileDir, 'scratch-notes'));
+    writeFileSync(join(profileDir, 'scratch-notes', 'a.md'), 'same\n');
+    const runtimeDir = prepareOmcLaunchConfigDir(profileDir);
+    mkdirSync(join(runtimeDir, 'scratch-notes'));
+    writeFileSync(join(runtimeDir, 'scratch-notes', 'a.md'), 'same\n');
+    const relaunchedDir = prepareOmcLaunchConfigDir(profileDir);
+    expect(lstatSync(join(relaunchedDir, 'scratch-notes')).isSymbolicLink()).toBe(true);
+    expect(readFileSync(join(relaunchedDir, 'scratch-notes', 'a.md'), 'utf-8')).toBe('same\n');
+    expect(readdirSync(profileDir).some((name) => name.includes('session-copy'))).toBe(false);
+  });
+
+  it('a session dir the base also has merges the files the base lacks and keeps a conflicting file beside the base copy', () => {
+    const profileDir = makeProfileDir({});
+    mkdirSync(join(profileDir, 'scratch-notes'));
+    writeFileSync(join(profileDir, 'scratch-notes', 'a.md'), 'base\n');
+    const runtimeDir = prepareOmcLaunchConfigDir(profileDir);
+    mkdirSync(join(runtimeDir, 'scratch-notes'));
+    writeFileSync(join(runtimeDir, 'scratch-notes', 'a.md'), 'session\n');
+    writeFileSync(join(runtimeDir, 'scratch-notes', 'b.md'), 'new\n');
+    const relaunchedDir = prepareOmcLaunchConfigDir(profileDir);
+    expect(readFileSync(join(profileDir, 'scratch-notes', 'a.md'), 'utf-8')).toBe('base\n');
+    expect(readFileSync(join(profileDir, 'scratch-notes', 'b.md'), 'utf-8')).toBe('new\n');
+    const copies = readdirSync(join(profileDir, 'scratch-notes')).filter((name) => name.startsWith('a.md.session-copy-'));
+    expect(copies).toHaveLength(1);
+    expect(readFileSync(join(profileDir, 'scratch-notes', copies[0]), 'utf-8')).toBe('session\n');
+    expect(readFileSync(join(relaunchedDir, 'scratch-notes', 'b.md'), 'utf-8')).toBe('new\n');
+  });
+
+  it('a file the session rewrote after it was linked back is carried to the base on the next start', () => {
+    const profileDir = makeProfileDir({});
+    const firstDir = prepareOmcLaunchConfigDir(profileDir);
+    writeFileSync(join(firstDir, 'notes.txt'), 'v1\n');
+    const secondDir = prepareOmcLaunchConfigDir(profileDir);
+    rmSync(join(secondDir, 'notes.txt'), { force: true });
+    writeFileSync(join(secondDir, 'notes.txt'), 'v2\n');
+    const thirdDir = prepareOmcLaunchConfigDir(profileDir);
+    expect(readFileSync(join(profileDir, 'notes.txt'), 'utf-8')).toBe('v2\n');
+    expect(readFileSync(join(thirdDir, 'notes.txt'), 'utf-8')).toBe('v2\n');
+    expect(readdirSync(profileDir).some((name) => name.includes('session-copy'))).toBe(false);
+  });
+
+  it('a login the runtime dir holds for another account is not moved into a base that names an account', () => {
+    const profileDir = makeProfileDir({ oauthAccount: { accountUuid: 'acc-1' } });
+    const runtimeDir = prepareOmcLaunchConfigDir(profileDir);
+    writeFileSync(join(runtimeDir, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'acc-2' } }));
+    rmSync(join(runtimeDir, '.credentials.json'), { force: true });
+    writeFileSync(join(runtimeDir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'session-token', expiresAt: 5 } }));
+    prepareOmcLaunchConfigDir(profileDir);
+    expect(existsSync(join(profileDir, '.credentials.json'))).toBe(false);
+  });
+
+  it('a login the runtime dir holds for the same account as the base moves into the base', () => {
+    const profileDir = makeProfileDir({ oauthAccount: { accountUuid: 'acc-1' } });
+    const runtimeDir = prepareOmcLaunchConfigDir(profileDir);
+    writeFileSync(join(runtimeDir, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'acc-1' } }));
+    rmSync(join(runtimeDir, '.credentials.json'), { force: true });
+    writeFileSync(join(runtimeDir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'session-token', expiresAt: 5 } }));
+    prepareOmcLaunchConfigDir(profileDir);
+    expect(JSON.parse(readFileSync(join(profileDir, '.credentials.json'), 'utf-8')).claudeAiOauth.accessToken).toBe('session-token');
   });
 
   it('an MCP server removed from the base config does not come back on relaunch', () => {

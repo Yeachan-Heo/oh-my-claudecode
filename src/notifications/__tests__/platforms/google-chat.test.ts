@@ -312,6 +312,7 @@ describe("google chat inbound", () => {
       mentionPatterns: [],
       historyLimit: 50,
       maxInjectChars: 4000,
+      visibleReplies: "auto",
     };
     const decisions: string[] = [];
     let pulls = 0;

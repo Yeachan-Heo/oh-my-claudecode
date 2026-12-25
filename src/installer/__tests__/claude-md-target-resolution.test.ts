@@ -90,13 +90,14 @@ describe('install() CLAUDE.md target resolution', () => {
 
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     let result: ReturnType<typeof install>;
+    let warnings: string[] = [];
     try {
       result = install({ force: true, skipClaudeCheck: true, skipHud: true });
+      warnings = warn.mock.calls.map(call => String(call[0]));
     } finally {
       warn.mockRestore();
     }
 
-    const warnings = warn.mock.calls.map(call => String(call[0]));
     const handEdit = warnings.find(text => text.includes('the OMC block was edited by hand'));
     expect(result.success).toBe(true);
     expect(handEdit).toBeDefined();

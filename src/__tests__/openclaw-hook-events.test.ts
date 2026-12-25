@@ -49,6 +49,7 @@ describe('OpenClaw wake from the script hooks', () => {
   beforeEach(() => {
     for (const key of ENV_KEYS) saved[key] = process.env[key];
     tempRoot = mkdtempSync(join(tmpdir(), 'openclaw-hook-events-'));
+    execFileSync('git', ['init', '-q'], { cwd: tempRoot });
     const home = join(tempRoot, 'home');
     const bin = join(tempRoot, 'bin');
     mkdirSync(home, { recursive: true });

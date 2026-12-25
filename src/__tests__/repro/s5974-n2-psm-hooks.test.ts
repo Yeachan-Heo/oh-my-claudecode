@@ -57,8 +57,8 @@ describe('s5974-n2 review worktree of a PR tree with hooks', () => {
     // The clone is made the way the PR tree is set up: core.hooksPath points at the tracked .husky directory.
     git(root, ['clone', '-q', origin, local]);
     git(local, ['config', 'core.hooksPath', '.husky']);
-    // The review branch that psm_create_pr_worktree adds the worktree from.
-    git(local, ['branch', 'psm-pr-7-review', 'main']);
+    // The PR head that psm_create_pr_worktree fetches from origin (refs/pull/7/head).
+    git(origin, ['update-ref', 'refs/pull/7/head', 'main']);
 
     const script = [
       'set -u',

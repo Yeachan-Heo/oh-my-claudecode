@@ -31,7 +31,7 @@ const schema = {
     .string()
     .min(1)
     .describe(
-      'Alias of an agent under acp.agents: a default or one of the user config. An alias the project .omc/config.json adds runs only with OMC_TRUST_PROJECT_TOOLS=1',
+      'acp.agents alias; project: OMC_TRUST_PROJECT_TOOLS=1',
     ),
   task: z.string().min(1).describe('The prompt'),
   cwd: z.string().optional().describe('Project directory (default: the server working directory)'),

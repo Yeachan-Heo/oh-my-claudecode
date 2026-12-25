@@ -17,6 +17,7 @@ import {
   pollTelegram,
   routeDisposition,
   RateLimiter,
+  processAdapterMessage,
   routeInbound,
   type ReplyListenerDaemonConfig,
   type ReplyListenerState,
@@ -103,6 +104,7 @@ describe("routeDisposition: a message accepted into a route names its pane, and 
       mentionPatterns: [],
       historyLimit: 50,
       maxInjectChars: 4000,
+      visibleReplies: "auto",
     } as ReplyRoute,
     key: "telegram:123",
     paneId,
@@ -311,7 +313,7 @@ describe("chat routes in the reply listener", () => {
   it("in a group, injects a message from a listed sender into the route's pane and not one from another sender", async () => {
     const config: ReplyListenerDaemonConfig = {
       ...daemonConfig(),
-      routes: parseReplyRoutes([{ platform: "telegram", chat: "-1", target: { pane: "%8" }, allowFrom: ["42"], activation: "always" }]),
+      routes: parseReplyRoutes([{ platform: "telegram", chat: "-1", target: { pane: "%97" }, allowFrom: ["42"], activation: "always" }]),
     };
     telegram.updates.push(update(3, 502, "run tests", 42, -1), update(4, 503, "delete logs", 99, -1));
     const state = daemonState();
@@ -320,7 +322,7 @@ describe("chat routes in the reply listener", () => {
     await deliverRoutedMessages(config, state, rateLimiter);
 
     expect(sendToPane).toHaveBeenCalledTimes(1);
-    expect(sendToPane).toHaveBeenCalledWith("%8", "[reply:telegram] run tests", true);
+    expect(sendToPane).toHaveBeenCalledWith("%97", "[reply:telegram] run tests", true);
   });
 
   it("does not read getMe while no route is configured", async () => {
@@ -889,6 +891,43 @@ describe("chat routes on Slack", () => {
     await deliverRoutedMessages(config, state, rateLimiter);
 
     expect(sendToPane).not.toHaveBeenCalled();
+  });
+});
+
+describe("chat routes of an adapter message whose session has no pane", () => {
+  it("is dropped, not delivered, and accepted by no route", async () => {
+    const config: ReplyListenerDaemonConfig = {
+      ...daemonConfig(),
+      routes: parseReplyRoutes([
+        { platform: "slack-bot", chat: "C904", target: { session: "s-route-no-pane" }, allowFrom: ["U1"], activation: "always" },
+      ]),
+    };
+    const message: InboundMessage = {
+      platform: "slack-bot",
+      chat: "C904",
+      senderId: "U1",
+      sender: "alice",
+      messageId: "1.4",
+      text: "omc run tests",
+      sentAt: Date.now(),
+    };
+
+    // The sender must pass the adapter's allow list, or the message is rejected before any route is reached.
+    const previousAllowed = process.env.OMC_SLACK_BOT_ALLOWED_USERS;
+    process.env.OMC_SLACK_BOT_ALLOWED_USERS = "U1";
+    try {
+      vi.mocked(sendToPane).mockClear();
+      const outcome = await processAdapterMessage(message, config, daemonState(), rateLimiter);
+
+      expect(outcome).toEqual({ prompt: "dropped", disposition: { accepted: false } });
+      // The route's no-pane warning tells this case apart from a sender rejection, which also ends as dropped.
+      expect(readFileSync(join(sandbox.root, "reply-listener.log"), "utf-8")).toContain("the session of its route has no pane (s-route-no-pane)");
+      await deliverRoutedMessages(config, daemonState(), rateLimiter);
+      expect(sendToPane).not.toHaveBeenCalled();
+    } finally {
+      if (previousAllowed === undefined) delete process.env.OMC_SLACK_BOT_ALLOWED_USERS;
+      else process.env.OMC_SLACK_BOT_ALLOWED_USERS = previousAllowed;
+    }
   });
 });
 

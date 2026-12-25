@@ -109,7 +109,7 @@ fi
 # Commands that older releases shipped. Their bundled files are gone, so a file goes only when its bytes equal a version
 # committed in git history (sha256): under commands/, or as COMMAND_DEFINITIONS written by the installer. The digests
 # cover the revisions git log finds for the names in this table, except templates with interpolation, which cannot be
-# hashed from source. Names outside this table, such as coordinator.md and omc.md, stay.
+# hashed from source. An edited copy of any name in this table stays.
 file_sha256() {
   if command -v sha256sum >/dev/null 2>&1; then
     sha256sum "$1" | cut -d' ' -f1
@@ -153,11 +153,29 @@ remove_if_retired_command() {
 
 # Remove commands (older releases only; current installs write none)
 echo -e "${BLUE}Removing commands...${NC}"
+# Older OMC command files name the plugin; a user's own file with the same name does not. Used where no digest exists.
+is_omc_command() {
+  local file="$1"
+  [[ -f "$file" && ! -L "$file" ]] && grep -Fq 'oh-my-claudecode' "$file"
+}
 # A linked commands directory may be shared with another config; never delete through it.
 if [[ ! -L "$CLAUDE_CONFIG_DIR/commands" ]]; then
   for name in ultrawork deepsearch analyze sisyphus sisyphus-default plan review prometheus orchestrator ralph-loop cancel-ralph update planner; do
     remove_if_retired_command "$CLAUDE_CONFIG_DIR/commands/$name.md" "$name"
   done
+  # coordinator.md and omc.md have no digests to compare with; an OMC copy of either names the plugin.
+  for name in coordinator omc; do
+    command_file="$CLAUDE_CONFIG_DIR/commands/$name.md"
+    if is_omc_command "$command_file"; then rm -f "$command_file"; fi
+  done
+  kept_commands=()
+  for name in coordinator omc ultrawork deepsearch analyze sisyphus sisyphus-default plan review prometheus orchestrator ralph-loop cancel-ralph update planner; do
+    command_file="$CLAUDE_CONFIG_DIR/commands/$name.md"
+    if [[ -e "$command_file" || -L "$command_file" ]]; then kept_commands+=("$name.md"); fi
+  done
+  if [[ ${#kept_commands[@]} -gt 0 ]]; then
+    echo "Kept ${kept_commands[*]} in $CLAUDE_CONFIG_DIR/commands: not recognized as OMC commands."
+  fi
 fi
 
 # Installation merges into existing directories. Walk only bundled entries, never user links.
@@ -475,7 +493,7 @@ if [[ ! -L "$CLAUDE_CONFIG_DIR/hooks" ]]; then
   if [[ "$keep_helpers" == false && ! -L "$CLAUDE_CONFIG_DIR/hooks/lib" ]]; then
     remove_if_bundled "$CLAUDE_CONFIG_DIR/hooks/find-node.sh" "$SCRIPT_DIR/find-node.sh"
     # Must match STANDALONE_HOOK_LIB_FILES in src/installer/index.ts (enforced by tests/scripts/uninstall.test.ts).
-    for name in atomic-write.mjs beads-detect.mjs bounded-git-timeout.mjs cache-occupancy.mjs completion-claim.mjs config-dir.mjs conflict-scan.mjs context-text-sanitize.mjs discipline.mjs edit-apply.mjs edit-file-targets.mjs effect-accept.mjs effect-guard.mjs end-gates.mjs finalize-config.mjs finalize-receipts.mjs finalize-verdict.mjs kernel-path.mjs model-routing-override-message.mjs patch-targets.mjs precompact-publisher.mjs precompact-restore.mjs private-tags.mjs regular-file.mjs research-gate.mjs sandbox-guard.mjs secret-hook.mjs secret-literals.mjs secret-mask.mjs secret-store.mjs secret-substitute.mjs session-guard.mjs shell-options.mjs shell-parse.mjs shell-wrappers.mjs skill-curator-lock.mjs skill-entitlements.mjs skill-state-gates.mjs skill-states.mjs state-root.mjs stdin.mjs tool-groups.mjs utf8-bom.mjs whats-new-manifest.mjs whats-new-notice.mjs windows-search.mjs work-context.mjs workflow-profile-runtime.mjs workflow-stage-prompts.mjs wishlist.mjs; do
+    for name in atomic-write.mjs beads-detect.mjs bounded-git-timeout.mjs cache-occupancy.mjs completion-claim.mjs config-dir.mjs conflict-scan.mjs context-text-sanitize.mjs discipline.mjs edit-apply.mjs edit-file-targets.mjs effect-accept.mjs effect-guard.mjs end-gates.mjs finalize-config.mjs finalize-receipts.mjs finalize-verdict.mjs kernel-path.mjs model-routing-override-message.mjs patch-targets.mjs precompact-publisher.mjs precompact-restore.mjs private-tags.mjs regular-file.mjs research-gate.mjs sandbox-guard.mjs secret-audit.mjs secret-hook.mjs secret-literals.mjs secret-mask.mjs secret-store.mjs secret-substitute.mjs session-guard.mjs shell-options.mjs shell-parse.mjs shell-wrappers.mjs skill-curator-lock.mjs skill-entitlements.mjs skill-state-gates.mjs skill-states.mjs state-root.mjs stdin.mjs tool-groups.mjs utf8-bom.mjs whats-new-manifest.mjs whats-new-notice.mjs windows-search.mjs work-context.mjs workflow-profile-runtime.mjs workflow-stage-prompts.mjs wishlist.mjs; do
       remove_if_bundled "$CLAUDE_CONFIG_DIR/hooks/lib/$name" "$SCRIPT_DIR/lib/$name"
     done
     # Retired: an earlier standalone install copied it (RETIRED_STANDALONE_HOOK_LIB_FILES).

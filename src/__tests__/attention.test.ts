@@ -22,7 +22,7 @@ import { ultragoalGoalsPath } from '../ultragoal/artifacts.js';
 
 vi.mock('../features/rate-limit-wait/tmux-detector.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../features/rate-limit-wait/tmux-detector.js')>();
-  return { ...actual, capturePaneContent: vi.fn(() => 'prompt'), sendToPane: vi.fn(() => true) };
+  return { ...actual, capturePaneContent: vi.fn(() => '─'.repeat(40) + '\n❯ \n' + '─'.repeat(40) + '\n'), providerRunningInPane: vi.fn(() => true), sendToPane: vi.fn(() => true) };
 });
 
 vi.mock('../notifications/session-registry.js', async (importOriginal) => {

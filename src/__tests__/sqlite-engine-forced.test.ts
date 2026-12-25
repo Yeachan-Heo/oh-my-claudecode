@@ -75,20 +75,22 @@ describe.skipIf(!MUST_LOAD_NODE_SQLITE)('node:sqlite fallback (Node 22+)', () =>
     await loadWithoutBetterSqlite3();
     const { openFtsDatabase } = await import('../lib/fts-store.js');
     tempDir = mkdtempSync(join(tmpdir(), 'omc-sqlite-fallback-'));
-    const db = openFtsDatabase(join(tempDir, 'fts.db'), 'DELETE');
+    const fts = openFtsDatabase(join(tempDir, 'fts.db'), 'DELETE');
+    const db = fts.db;
     try {
       db.exec("CREATE VIRTUAL TABLE docs USING fts5(text, tokenize = 'trigram')");
       db.prepare('INSERT INTO docs (text) VALUES (?)').run('sqlite fallback phrase');
       const rows = db.prepare('SELECT text FROM docs WHERE docs MATCH ?').all('fallback');
       expect(rows).toEqual([{ text: 'sqlite fallback phrase' }]);
     } finally {
-      db.close();
+      fts.close();
     }
   });
 
   it('waits for a writer that holds the lock, as better-sqlite3 does by default', async () => {
     const engine = await loadWithoutBetterSqlite3();
     const { Database } = engine.loadSqliteEngine();
+    if (Database === null) throw new Error('node:sqlite engine did not load');
     tempDir = mkdtempSync(join(tmpdir(), 'omc-sqlite-busy-'));
     const file = join(tempDir, 'busy.db');
     const holder = new Database(file);

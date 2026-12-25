@@ -5,12 +5,13 @@
 // permissions (and the writes outside /tmp, .omc and /dev/null) but lets the test runners and scripts run. The profile
 // 'verify' is weaker than 'readonly' by design; the limits are listed in docs/HOOKS.md.
 //
-// Exports: evaluateRoleBash(command, profile, cwd) and evaluateRoleToolCall(profile, toolName, toolInput, cwd) -> { ok, reason };
+// Exports: evaluateRoleBash(command, profile, options) and evaluateRoleToolCall(profile, toolName, toolInput, options) -> { ok, reason };
+// options: { cwd } is the hook working directory; { teamApi: true } lets a team worker run `omc team api`; { ownWorkerDir } lets it Edit files under its own worker directory;
 // roleGuardsTool(profile, toolName); roleBashGuardMode(env), roleBashGuardRoles(env) -> Map<agentType, profile>; roleBashAllowedSummary(profile, omitted);
 // parseRoleBashRoles(text); ROLE_BASH_GUARD_MODES, ROLE_BASH_GUARD_PROFILES, DEFAULT_ROLE_BASH_GUARD_ROLES.
 
 import { existsSync, lstatSync, realpathSync } from 'node:fs';
-import { dirname, join, sep } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
 import process from 'node:process';
 import { splitSimpleCommands } from './bash-segments.mjs';
 import { parseGetopt, perlInPlaceFiles, sedInPlaceFiles, unwrapCommand } from './bash-write-targets.mjs';
@@ -19,6 +20,28 @@ import { SANDBOX_TOOL_PATTERN, sandboxRuns } from './sandbox-guard.mjs';
 
 export const ROLE_BASH_GUARD_MODES = ['off', 'shadow', 'deny'];
 export const ROLE_BASH_GUARD_PROFILES = ['readonly', 'verify'];
+// The deprecated role aliases of the delegation routing (DEPRECATED_ROLE_ALIASES in src/features/delegation-routing/types.ts). The hook
+// cannot import that TypeScript module, so the map is copied here; tests/scripts/role-bash-guard-alias.test.ts keeps the two in step.
+export const DELEGATION_ROLE_ALIASES = Object.freeze({
+  researcher: 'document-specialist',
+  'tdd-guide': 'test-engineer',
+  'api-reviewer': 'code-reviewer',
+  'performance-reviewer': 'code-reviewer',
+  'dependency-expert': 'document-specialist',
+  'quality-strategist': 'code-reviewer',
+  vision: 'document-specialist',
+  'quality-reviewer': 'code-reviewer',
+  'deep-executor': 'executor',
+  'build-fixer': 'debugger',
+  'harsh-critic': 'critic',
+  reviewer: 'code-reviewer',
+});
+
+// The canonical name of a role, as normalizeDelegationRole reads it. The guard's profile map is keyed by canonical names.
+export function canonicalTeamRole(role) {
+  return Object.prototype.hasOwnProperty.call(DELEGATION_ROLE_ALIASES, role) ? DELEGATION_ROLE_ALIASES[role] : role;
+}
+
 export const DEFAULT_ROLE_BASH_GUARD_ROLES = [
   ...['analyst', 'architect', 'code-reviewer', 'critic', 'document-specialist', 'explore', 'security-reviewer'].map((r) => `oh-my-claudecode:${r}=readonly`),
   ...['verifier', 'scientist'].map((r) => `oh-my-claudecode:${r}=verify`),
@@ -61,7 +84,10 @@ const XARGS_COMMANDS = new Map(
 );
 
 const GIT_READONLY_SUBCOMMANDS = new Set(['status', 'log', 'show', 'diff', 'blame', 'rev-parse', 'ls-files', 'grep', 'describe', 'cat-file', 'merge-base', 'shortlog']);
+// The global options that name a config, an exec path or a git directory: refused in both forms, as on 17346eb94b.
 const GIT_GLOBAL_FORBIDDEN_LONGS = ['--config-env', '--exec-path', '--git-dir', '--work-tree'];
+// The global options that take their value in the next word: that word would be read as the subcommand, so only the = form is allowed.
+const GIT_GLOBAL_SEPARATE_VALUE_LONGS = ['--namespace', '--super-prefix', '--attr-source'];
 const GIT_SUB_FORBIDDEN_LONGS = ['--output', '--ext-diff', '--textconv', '--no-index', '--open-files-in-pager'];
 
 // The read-only redirections: the descriptor duplication 2>&1 and the sinks to /dev/null.
@@ -162,10 +188,36 @@ function braceWords(word) {
   return words;
 }
 
-function optionsAllowed(rule, words) {
+// A brace sequence ({1..3}, {a..c}, {1..3..2}) is not expanded here: its words are left as written. A word left with one refuses the
+// command when it starts with - or {- (it can be an option) or when the command has an operand limit (uniq has no room for it).
+// The check runs on the words after the comma groups are expanded, as the shell passes them; the other words pass as before.
+// Each brace group is matched on its own, so a word of many dots and no closing brace costs linear time.
+function hasBraceSequence(word) {
+  for (const group of word.matchAll(/\{[^{},]*\}/g)) if (group[0].includes('..')) return true;
+  return false;
+}
+
+// The words of a command as the shell passes them after brace expansion, or a refusal: { ok: true, reason: null, args }.
+function braceArgs(words, operandLimited) {
   const expanded = words.map(braceWords);
   if (expanded.includes(null)) return refuse('brace expansion too large');
   const args = expanded.flat();
+  if (args.some((a) => hasBraceSequence(a) && (a.startsWith('-') || a.startsWith('{-') || operandLimited))) {
+    return refuse('brace sequence ({x..y}) makes an option or an operand the command reads');
+  }
+  return { ok: true, reason: null, args };
+}
+
+// A command name with a brace sequence, or one that a brace expansion makes of such a name, is refused in both profiles.
+const commandSequence = (name) => {
+  const words = braceWords(name);
+  return words === null || words.some(hasBraceSequence);
+};
+
+function optionsAllowed(rule, words) {
+  const braced = braceArgs(words, rule.operands !== undefined);
+  if (!braced.ok) return braced;
+  const args = braced.args;
   if (rule.words && args.some((a) => rule.words.includes(a))) return refuse(`forbidden option ${args.find((a) => rule.words.includes(a))}`);
   const { shorts, longs, operands } = parseGetopt(args);
   const letter = shorts.find((c) => rule.shorts?.includes(c));
@@ -180,12 +232,15 @@ function optionsAllowed(rule, words) {
 // leading ~ before git reads the value (`-C{/etc,.}` becomes `-C/etc -C.`), so those are refused too, and so are $ and backtick.
 const gitDirAllowed = (dir) => dir === '.' || (dir !== '' && !dir.startsWith('/') && !dir.startsWith('~') && !/[$`{}*?[\]]/.test(dir) && !/(^|\/)\.\.(\/|$)/.test(dir));
 
-function gitArgv(args) {
+// The global options and the subcommand are read from the words as the shell passes them, before brace expansion: a brace in them is
+// refused, so `git -C '{.,status}' push` is not read as `git -C . status push`. The words after the subcommand are expanded first.
+function gitArgv(words) {
   let i = 0;
-  while (i < args.length && args[i].startsWith('-')) {
-    const a = args[i];
+  while (i < words.length && words[i].startsWith('-')) {
+    const a = words[i];
+    if (/[{}]/.test(a)) return refuse('brace in a git global option');
     if (a === '-C') {
-      if (args[i + 1] === undefined || !gitDirAllowed(args[i + 1])) return refuse('git -C outside the working directory');
+      if (words[i + 1] === undefined || !gitDirAllowed(words[i + 1])) return refuse('git -C outside the working directory');
       i += 2;
       continue;
     }
@@ -197,12 +252,16 @@ function gitArgv(args) {
     if (a.startsWith('-c')) return refuse('git -c sets configuration for the command');
     const name = a.split('=')[0];
     if (name.startsWith('--') && longOption(GIT_GLOBAL_FORBIDDEN_LONGS, name) !== undefined) return refuse(`git ${name}`);
+    if (!a.includes('=') && longOption(GIT_GLOBAL_SEPARATE_VALUE_LONGS, name) !== undefined) return refuse(`git ${name} with its value in the next word`);
     i++;
   }
-  const sub = args[i];
+  const sub = words[i];
   if (sub === undefined) return refuse('git without a subcommand');
+  if (/[{}]/.test(sub)) return refuse('brace in the git subcommand');
   if (!GIT_READONLY_SUBCOMMANDS.has(sub)) return refuse(`git ${sub} is not read-only`);
-  const { shorts, longs } = parseGetopt(args.slice(i + 1));
+  const braced = braceArgs(words.slice(i + 1), false);
+  if (!braced.ok) return braced;
+  const { shorts, longs } = parseGetopt(braced.args);
   if (shorts.includes('O')) return refuse(`git ${sub} -O`);
   const long = longs.find((l) => longOption(GIT_SUB_FORBIDDEN_LONGS, l) !== undefined);
   if (long !== undefined) return refuse(`git ${sub} ${long}`);
@@ -269,23 +328,39 @@ function readonlyArgv(words, table, top) {
   return optionsAllowed(rule, unwrapped.args);
 }
 
-function readonlySegment(segment, cwd) {
+// The team API of a team worker (`omc team api ...`): the protocol calls that claim tasks and write the worker's status. Only a team worker
+// gets it (options.teamApi); a role that runs as a subagent does not change the team state.
+// The bridge form of the same call, which OMC writes when `omc` is not on PATH (formatOmcCliInvocation, src/utils/omc-cli-rendering.ts):
+// `node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs team api ...`. The program word must be spelled that way in the source text (rawWords): a single-quoted
+// or unquoted spelling names a file called `$CLAUDE_PLUGIN_ROOT` in the working directory, not the plugin, and is refused. Nothing else counts as the team API.
+const TEAM_API_BRIDGE_PROGRAM_TEXT = '"$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs';
+const teamApiCommand = (segment) => {
+  const { words, rawWords } = segment;
+  if (words.length >= 3 && commandPathAllowed(words[0]) && commandName(words[0]) === 'omc' && words[1] === 'team' && words[2] === 'api') return true;
+  return words.length >= 4 && words[0] === 'node' && rawWords[1] === TEAM_API_BRIDGE_PROGRAM_TEXT && words[2] === 'team' && words[3] === 'api';
+};
+
+// The protocol file of a team worker: an Edit under its own worker directory (the read profile writes its status and heartbeat there).
+const ownWorkerFile = (dir, file) => typeof dir === 'string' && dir !== '' && typeof file === 'string' && resolve(file).startsWith(resolve(dir) + sep);
+
+function readonlySegment(segment, options) {
   if (segment.operatorBefore === '&') return refuse('background job (&)');
   if (segment.assignments.length > 0) return refuse('assignment before the command');
   if (segment.braced !== null) return refuse(`brace expansion in ${segment.braced}: bash expands it into options`);
   for (const r of segment.redirects) {
-    if (!READONLY_REDIRECTS.some((a) => a.operator === r.operator && a.fd === r.fd && a.target === r.target) && !tmpRedirectAllowed(r, cwd)) {
+    if (!READONLY_REDIRECTS.some((a) => a.operator === r.operator && a.fd === r.fd && a.target === r.target) && !tmpRedirectAllowed(r, options.cwd)) {
       return refuse(`redirection ${r.operator}${r.target}`);
     }
   }
+  if (options.teamApi && teamApiCommand(segment)) return ALLOW;
   return readonlyArgv(segment.words, READONLY_COMMANDS, true);
 }
 
-function evaluateReadonly(command, cwd) {
+function evaluateReadonly(command, options) {
   const split = splitSimpleCommands(command);
   if (!split.ok) return refuse(split.reason);
   for (const segment of split.segments) {
-    const verdict = readonlySegment(segment, cwd);
+    const verdict = readonlySegment(segment, options);
     if (!verdict.ok) return verdict;
   }
   return ALLOW;
@@ -329,6 +404,7 @@ function verifySegment(segment, depth) {
   const unwrapped = unwrapCommand(segment.words);
   if (!unwrapped) return ALLOW;
   const { name, args } = unwrapped;
+  if (commandSequence(name)) return refuse('brace sequence in the command name');
   if (segment.redirects.some((r) => r.operator === '<<' || r.operator === '<<-') && !HEREDOC_INTERPRETERS.has(name)) {
     return refuse(`${name} reads a here-document`);
   }
@@ -362,9 +438,9 @@ function evaluateVerify(command, depth) {
   return ALLOW;
 }
 
-// The verdict on a command text under a profile: { ok: true } or { ok: false, reason }. cwd is the hook working directory (see projectRoots).
-export function evaluateRoleBash(command, profile, cwd) {
-  if (profile === 'readonly') return evaluateReadonly(command, cwd);
+// The verdict on a command text under a profile: { ok: true } or { ok: false, reason }. options.cwd is the hook working directory (see projectRoots).
+export function evaluateRoleBash(command, profile, options = {}) {
+  if (profile === 'readonly') return evaluateReadonly(command, options);
   if (profile === 'verify') return evaluateVerify(command, 0);
   return refuse(`unknown profile ${profile}`);
 }
@@ -401,38 +477,45 @@ const OC_PATH_TOOL = /(^|__)oc_path$/;
 // The offload_task tool writes its target when the task is generate. The guard does not know the kind of the task, so the read-only
 // profile refuses every call that names a target (a summary or a digest takes no target).
 const OFFLOAD_TOOL = /(^|__)offload_task$/;
+// The conflict_resolve tool rewrites one conflict block of a file (conflict_list only reads).
+const CONFLICT_RESOLVE_TOOL = /(^|__)conflict_resolve$/;
+// Tools that write whatever their arguments are: files (the patch tools, edit_file), the search index (store_add), GitHub, chats and the devices of the home.
+const ALWAYS_WRITE_TOOL = /(^|__)(apply_patch|apply_patch_undo|text_edit|edit_file|store_add|github_publish|message_channel|room_send|telegram_send_file|ha_call_service|voice_call|a2a_send|a2a_cancel)$/;
 
 // Whether a profile judges a tool at all: Bash, Monitor and PowerShell always; the read-only profile also the file writers and the debug tool it refuses.
 export function roleGuardsTool(profile, toolName) {
   if (toolName === 'Bash' || toolName === 'Monitor' || toolName === 'PowerShell' || SANDBOX_TOOL_PATTERN.test(toolName)) return true;
   return profile === 'readonly' && (
-    toolName === 'NotebookEdit' || toolName === 'MultiEdit' || /(^|__)ast_grep_replace$/.test(toolName)
+    toolName === 'Edit' || toolName === 'Write' || toolName === 'NotebookEdit' || toolName === 'MultiEdit' || /(^|__)ast_grep_replace$/.test(toolName)
     || BINARY_WRITE_TOOL.test(toolName) || LSP_REPLACE_TOOL.test(toolName) || LSP_RENAME_TOOL.test(toolName)
-    || OC_PATH_TOOL.test(toolName) || DEBUG_TOOL.test(toolName) || OFFLOAD_TOOL.test(toolName)
+    || OC_PATH_TOOL.test(toolName) || DEBUG_TOOL.test(toolName) || OFFLOAD_TOOL.test(toolName) || CONFLICT_RESOLVE_TOOL.test(toolName) || ALWAYS_WRITE_TOOL.test(toolName)
   );
 }
 
 // The verdict on one tool call of a role: { ok, reason }. Bash and Monitor run the command text under the profile. PowerShell is never refused: its
 // text is not read, so its verdict carries enforce false and the call is only logged (would-deny). The read-only profile refuses the file writers, ast_grep_replace unless dryRun is true,
 // the binary tools that change the project or run code (binary_edit, binary_script), lsp_replace_symbol, lsp_rename with apply true,
-// oc_path set unless dryRun is true, the debug actions that are not inspection, and offload_task with a target (generate writes
-// the target).
-export function evaluateRoleToolCall(profile, toolName, toolInput, cwd) {
+// oc_path set unless dryRun is true, the debug actions that are not inspection, offload_task with a target (generate writes
+// the target), conflict_resolve, and the tools that always write (ALWAYS_WRITE_TOOL).
+export function evaluateRoleToolCall(profile, toolName, toolInput, options = {}) {
   if (toolName === 'Bash' || toolName === 'Monitor') {
-    return evaluateRoleBash(typeof toolInput?.command === 'string' ? toolInput.command : '', profile, cwd);
+    return evaluateRoleBash(typeof toolInput?.command === 'string' ? toolInput.command : '', profile, options);
   }
   if (SANDBOX_TOOL_PATTERN.test(toolName)) {
     // The bash runs of a sandbox call are read under the profile. A python or node run is refused: the profile cannot read a program
     // in those languages, and the sandbox guard checks only its imports.
     for (const run of sandboxRuns(toolName, toolInput)) {
       if (run.language !== 'bash') return refuse(`${toolName} runs ${run.language || 'code'}, which the role guard does not read`);
-      const verdict = evaluateRoleBash(run.code, profile, cwd);
+      const verdict = evaluateRoleBash(run.code, profile, { cwd: options.cwd });
       if (!verdict.ok) return verdict;
     }
     return ALLOW;
   }
   if (toolName === 'PowerShell') return { ...refuse('PowerShell commands are not read by the role guard'), enforce: false };
-  if (profile === 'readonly' && (toolName === 'NotebookEdit' || toolName === 'MultiEdit')) return refuse(`${toolName} writes files`);
+  if (profile === 'readonly' && toolName === 'Edit') {
+    return ownWorkerFile(options.ownWorkerDir, toolInput?.file_path) ? ALLOW : refuse('Edit writes files outside the worker directory');
+  }
+  if (profile === 'readonly' && (toolName === 'Write' || toolName === 'NotebookEdit' || toolName === 'MultiEdit')) return refuse(`${toolName} writes files`);
   if (profile === 'readonly' && DEBUG_TOOL.test(toolName) && !DEBUG_READONLY_ACTIONS.has(toolInput?.action)) {
     return refuse(`debug action ${String(toolInput?.action)} is refused for the read-only profile; allowed: ${[...DEBUG_READONLY_ACTIONS].join(', ')}`);
   }
@@ -450,6 +533,8 @@ export function evaluateRoleToolCall(profile, toolName, toolInput, cwd) {
   if (profile === 'readonly' && OFFLOAD_TOOL.test(toolName) && toolInput?.target !== undefined && toolInput?.target !== null && toolInput?.target !== '') {
     return refuse(`${toolName} with a target writes a file (generate)`);
   }
+  if (profile === 'readonly' && CONFLICT_RESOLVE_TOOL.test(toolName)) return refuse(`${toolName} rewrites a conflict block of a file`);
+  if (profile === 'readonly' && ALWAYS_WRITE_TOOL.test(toolName)) return refuse(`${toolName} writes`);
   return ALLOW;
 }
 

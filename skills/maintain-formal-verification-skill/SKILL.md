@@ -1,6 +1,6 @@
 ---
 name: maintain-formal-verification-skill
-description: "Re-sync formal checks after code changes: replay, update bindings, report bugs, blocked checks."
+description: "Re-sync formal checks after promise changes: replay, update bindings, report bugs, blocked checks."
 aliases: []
 metadata:
   credits:

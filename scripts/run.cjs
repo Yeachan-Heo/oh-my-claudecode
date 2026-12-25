@@ -1034,16 +1034,18 @@ function visionBridgePreCheck(targetPath, env = process.env) {
 // { continue: true } (its stdin read and state-root probe write nothing), so run.cjs writes that same line and starts no child.
 // The paths match readGlobalOmcConfig in scripts/lib/global-omc-config.mjs; that module is ESM and cannot be required here (sync decision).
 const CONTINUE_LINE = `${JSON.stringify({ continue: true })}\n`;
-function readGlobalOmcConfigSync(env = process.env) {
+function getGlobalOmcConfigCandidates(env = process.env) {
   const { homedir } = require('os');
   const explicitRoot = String(env.OMC_HOME ?? '').trim();
   const home = process.platform === 'win32' ? env.USERPROFILE || env.HOME || homedir() : env.HOME || homedir();
   const legacy = join(home, '.omc', 'config.json');
-  let candidates;
-  if (explicitRoot) candidates = [join(explicitRoot, 'config.json')];
-  else if (process.platform === 'win32' || process.platform === 'darwin') candidates = [legacy];
-  else candidates = [...new Set([join(env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'omc', 'config.json'), legacy])];
-  const configPath = candidates.find((candidate) => existsSync(candidate));
+  if (explicitRoot) return [join(explicitRoot, 'config.json')];
+  if (process.platform === 'win32' || process.platform === 'darwin') return [legacy];
+  return [...new Set([join(env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'omc', 'config.json'), legacy])];
+}
+
+function readGlobalOmcConfigSync(env = process.env) {
+  const configPath = getGlobalOmcConfigCandidates(env).find((candidate) => existsSync(candidate));
   if (configPath === undefined) return null;
   try {
     return JSON.parse(readFileSync(configPath, 'utf-8'));
@@ -1073,18 +1075,17 @@ function disableOmcPreCheck(targetPath, env = process.env) {
 }
 
 // post-tool-grep-context.mjs is off unless OMC_GREP_CONTEXT=1. Returns 0 to exit without starting it, or null to run it.
+// The Stop hook pr-watch-wake.mjs is registered for every Stop, and it reads OMC_PR_WATCH only after its own process starts.
+// With the switch off (anything but exactly 1) no child process is started for it.
+function prWatchWakePreCheck(targetPath, env = process.env) {
+  if (basename(targetPath) !== 'pr-watch-wake.mjs') return null;
+  return env.OMC_PR_WATCH === '1' ? null : 0;
+}
+
 // The hook is registered for every Bash and Grep call, so with the switch off no child process is started for it.
 function grepContextPreCheck(targetPath, env = process.env) {
   if (basename(targetPath) !== 'post-tool-grep-context.mjs') return null;
   return String(env.OMC_GREP_CONTEXT ?? '').trim() === '1' ? null : 0;
-}
-
-// observation-capture.mjs and memory-bridge-pretool.mjs are off unless OMC_OBSERVATIONS=1. They are registered for every tool call,
-// so with the switch off run.cjs exits here and starts no child for them. Returns 0 to exit, or null to run the hook.
-const OBSERVATION_HOOKS = new Set(['observation-capture.mjs', 'memory-bridge-pretool.mjs']);
-function observationsPreCheck(targetPath, env = process.env) {
-  if (!OBSERVATION_HOOKS.has(basename(targetPath))) return null;
-  return String(env.OMC_OBSERVATIONS ?? '').trim() === '1' ? null : 0;
 }
 
 // channel-stream-hook.mjs does nothing unless OMC_CHANNEL_STREAM is set (the same test the script makes). Returns 0 to exit
@@ -1093,6 +1094,31 @@ function observationsPreCheck(targetPath, env = process.env) {
 function channelStreamPreCheck(targetPath, env = process.env) {
   if (basename(targetPath) !== 'channel-stream-hook.mjs') return null;
   return env.OMC_CHANNEL_STREAM ? null : 0;
+}
+
+// The memory hooks are registered on every prompt, compaction and stop. With their switch off they exit here, before
+// node starts the script: memory-recall.mjs runs for OMC_MEMORY_RECALL=on or shadow, memory-capture.mjs for OMC_MEMORY_CAPTURE=1,
+// memory-utility-posttool.mjs (after tool calls) for OMC_MEMORY_UTILITY=1.
+function memoryHookPreCheck(targetPath, env = process.env) {
+  const name = basename(targetPath);
+  if (name === 'memory-recall.mjs') {
+    const value = String(env.OMC_MEMORY_RECALL ?? '').trim().toLowerCase();
+    return value === 'on' || value === 'shadow' ? null : 0;
+  }
+  if (name === 'memory-capture.mjs') return env.OMC_MEMORY_CAPTURE === '1' ? null : 0;
+  if (name === 'memory-utility-posttool.mjs') return env.OMC_MEMORY_UTILITY === '1' ? null : 0;
+  return null;
+}
+
+// observation-capture.mjs and memory-bridge-pretool.mjs are off unless OMC_OBSERVATIONS=1; observation-capture.mjs also runs for
+// the remote spool (OMC_MEMORY_REMOTE_INGEST=1). They are registered for every tool call, so with the switches off run.cjs exits
+// here and starts no child for them. Returns 0 to exit, or null to run the hook.
+const OBSERVATION_HOOKS = new Set(['observation-capture.mjs', 'memory-bridge-pretool.mjs']);
+function observationsPreCheck(targetPath, env = process.env) {
+  const name = basename(targetPath);
+  if (!OBSERVATION_HOOKS.has(name)) return null;
+  if (name === 'observation-capture.mjs' && String(env.OMC_MEMORY_REMOTE_INGEST ?? '').trim() === '1') return null;
+  return String(env.OMC_OBSERVATIONS ?? '').trim() === '1' ? null : 0;
 }
 
 async function runWorker(targetPath, manifestHook, timeoutMs) {
@@ -1345,13 +1371,10 @@ function hookIntegrityOutcome(entryPath) {
   if (verdict?.state !== 'Tampered') return null;
   const name = basename(entryPath);
   if (mode === 'warn') return { stderr: `[run.cjs] hook ${name} differs from its baseline (hook-integrity): ${verdict.tampered}\n` };
-  // A plugin updated in place without a version change differs as a tampered one does, and under enforce the session cannot run the store
-  // itself. So the message names the way out, with the root: the omc on PATH may belong to another install.
-  const wayOut = `run omc hook-integrity verify --root "${pluginRoot}"; after a deliberate change, run omc hook-integrity store --root "${pluginRoot}" in a terminal outside this session`;
   if (verdict.event === 'PreToolUse') {
-    return { stdout: `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: `hook-integrity: ${name} differs from its baseline (${verdict.tampered}); ${wayOut}` } })}\n` };
+    return { stdout: `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: `hook-integrity: ${name} differs from its baseline (${verdict.tampered}); run omc hook-integrity verify` } })}\n` };
   }
-  return { stdout: `${JSON.stringify({ continue: true, systemMessage: `hook-integrity: ${name} skipped (${verdict.tampered} differs from its baseline); ${wayOut}` })}\n` };
+  return { stdout: `${JSON.stringify({ continue: true, systemMessage: `hook-integrity: ${name} skipped (${verdict.tampered} differs from its baseline)` })}\n` };
 }
 
 if (require.main === module) {
@@ -1364,7 +1387,7 @@ if (require.main === module) {
     else process.exitCode = 0;
   } else if (!target) {
     process.exit(0);
-  } else if (disableOmcPreCheck(target) === 0 || grepContextPreCheck(target) === 0 || channelStreamPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0 || observationsPreCheck(target) === 0 || deliveryCheckPreCheck(target) === 0 || visionBridgePreCheck(target) === 0 || budgetGuardPreCheck(target) === 0) {
+  } else if (disableOmcPreCheck(target) === 0 || grepContextPreCheck(target) === 0 || channelStreamPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0 || deliveryCheckPreCheck(target) === 0 || visionBridgePreCheck(target) === 0 || memoryHookPreCheck(target) === 0 || observationsPreCheck(target) === 0 || prWatchWakePreCheck(target) === 0 || budgetGuardPreCheck(target) === 0) {
     process.exitCode = 0;
   } else if (codeSimplifierPreCheck(target) === 0) {
     process.stdout.write(CONTINUE_LINE);
@@ -1445,9 +1468,11 @@ module.exports = {
   grepContextPreCheck,
   channelStreamPreCheck,
   accountsNoticePreCheck,
-  observationsPreCheck,
   deliveryCheckPreCheck,
   visionBridgePreCheck,
+  memoryHookPreCheck,
+  observationsPreCheck,
+  prWatchWakePreCheck,
   budgetGuardPreCheck,
   codeSimplifierPreCheck,
   releaseGenericChild,

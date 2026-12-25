@@ -184,13 +184,12 @@ describe('session-start.mjs off-record session', () => {
     expect(existsSync(replyMarker)).toBe(false);
   }, 30_000);
 
-  it('control: an on-record session with the switch on runs the update check, star check, notification, and reply listener', async () => {
+  it('control: an on-record session with the switch on runs the update check, notification, and reply listener', async () => {
     const out = await runSessionStart(hookEnv(true));
     expect(out.status).toBe(0);
     expect(JSON.parse(out.lastLine).continue).toBe(true);
 
     expect(registryRequests).toBeGreaterThan(0);
-    await waitForFile(ghMarker);
     await waitForFile(notifyMarker);
     await waitForFile(replyMarker);
   }, 30_000);
@@ -228,7 +227,6 @@ describe('session-start.mjs off-record session', () => {
     expect(JSON.parse(out.lastLine).continue).toBe(true);
 
     expect(registryRequests).toBeGreaterThan(0);
-    await waitForFile(ghMarker);
     await waitForFile(notifyMarker);
     await waitForFile(replyMarker);
   }, 30_000);

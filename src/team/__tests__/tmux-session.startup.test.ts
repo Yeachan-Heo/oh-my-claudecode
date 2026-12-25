@@ -1441,7 +1441,7 @@ describe('worker pane startup safety', () => {
     ['the fullscreen renderer offer', 'claude/2.1.328/fullscreen-renderer.txt', 'selector_persistent'],
     ['Claude Code onboarding', 'claude/2.1.329/onboarding-theme.txt', 'claude_onboarding_required'],
     ['the Bypass Permissions warning', 'claude/2.1.328/bypass-permissions.txt', 'claude_bypass_permissions_consent_required'],
-    ['the folder trust dialog', 'claude/2.1.328/trust-yes-focused.txt', 'selector_persistent'],
+    ['the folder trust dialog', 'claude/2.1.328/trust-yes-focused.txt', 'claude_directory_consent_required'],
   ] as const;
 
   strictTmuxIt.each(postInjectionDialogs.flatMap(([dialog, file, reason]) => [

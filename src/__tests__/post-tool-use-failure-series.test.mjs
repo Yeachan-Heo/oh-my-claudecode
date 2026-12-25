@@ -351,7 +351,7 @@ describe('post-tool-use-failure.mjs failure series (on by default)', () => {
   it('keeps the series state under the 4 KiB limit (pathologically long tool name)', () => {
     const cwd = makeTempDir();
     const sid = 'state-limit';
-    runHook(failingInput(cwd, sid, { tool_name: 'B'.repeat(4000) }), { OMC_JEV_FAILURE_SERIES: '1' });
+    runHook(failingInput(cwd, sid, { tool_name: 'B'.repeat(5000) }), { OMC_JEV_FAILURE_SERIES: '1' });
     const statePath = sessionStatePath(cwd, sid);
     const size = statSync(statePath).size;
     expect(size).toBeLessThanOrEqual(4096);
@@ -373,6 +373,35 @@ describe('post-tool-use-failure.mjs failure series (on by default)', () => {
     expect(texts[1]).toContain('[OMC FAILURE SERIES]');
     expect(texts[2]).toContain('[OMC FAILURE SERIES: FINAL]');
   }, 40000);
+});
+
+describe('post-tool-use-failure.mjs stuck-report line (OMC_REPORT_STUCK=1)', () => {
+  it('adds the report_stuck line to the final state of a series only with the switch', () => {
+    const finalText = (extraEnv, sid) => {
+      const cwd = makeTempDir();
+      const env = { OMC_JEV_FAILURE_SERIES: '1', OMC_JEV_FAILURE_SERIES_FINAL: '2', ...extraEnv };
+      let last;
+      for (let i = 1; i <= 2; i++) {
+        const transcript = writeTranscript(cwd, `resp-${sid}-${i}.jsonl`, 1); // one model response per call
+        last = runHook(failingInput(cwd, sid, { transcript_path: transcript }), env);
+      }
+      return String(last.hookSpecificOutput?.additionalContext ?? '');
+    };
+    const on = finalText({ OMC_REPORT_STUCK: '1' }, 'stuck-on');
+    expect(on).toContain('[OMC FAILURE SERIES: FINAL]');
+    expect(on).toContain('If you are stuck, call report_stuck with a category.');
+    const off = finalText({ OMC_REPORT_STUCK: '' }, 'stuck-off');
+    expect(off).toContain('[OMC FAILURE SERIES: FINAL]');
+    expect(off).not.toContain('report_stuck');
+  }, 40000);
+});
+
+describe('callKey (the key of a successful call)', () => {
+  it('keys the tool name too: two tools with one input get two keys', () => {
+    const input = { file_path: '/p/a.txt' };
+    expect(callKey('Read', input)).not.toBe(callKey('Grep', input));
+    expect(callKey('Read', input)).toBe(callKey('Read', { file_path: '/p/a.txt' }));
+  });
 });
 
 describe('clearFailureSeriesOnSuccess (a successful call ends its series)', () => {
@@ -444,5 +473,16 @@ describe('the recent series list (alternating commands, corrupted state)', () =>
     const out = runHook(input, { OMC_JEV_FAILURE_SERIES: '1' });
     expect(String(out.hookSpecificOutput?.additionalContext ?? '')).toContain('[OMC FAILURE SERIES]');
     expect(readState(cwd, sid)).toMatchObject({ version: 2, retry_count: 3 });
+  });
+
+  it('a 5000-character tool name is cut in the state, yet a repeat of the call still counts', () => {
+    const cwd = makeTempDir();
+    const sid = 'long-name';
+    const tool_name = 'L'.repeat(5000);
+    const first = failingInput(cwd, sid, { tool_name, tool_input: { command: 'make a' }, error: 'Exit code 2', transcript_path: writeTranscript(cwd, 'long-1.jsonl', 1) });
+    const second = failingInput(cwd, sid, { tool_name, tool_input: { command: 'make a' }, error: 'Exit code 2', transcript_path: writeTranscript(cwd, 'long-2.jsonl', 2) });
+    runHook(first, { OMC_JEV_FAILURE_SERIES: '1' });
+    runHook(second, { OMC_JEV_FAILURE_SERIES: '1' });
+    expect(readState(cwd, sid)).toMatchObject({ retry_count: 2 });
   });
 });

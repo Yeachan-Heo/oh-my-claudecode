@@ -60,6 +60,7 @@ function runVerifierAfterTask(repo: string, output: string) {
 async function repoWithPriority(name: string): Promise<{ dir: string; notepad: NotepadModule }> {
   const dir = join(root, name);
   mkdirSync(dir, { recursive: true });
+  spawnSync('git', ['init', '-q'], { cwd: dir, stdio: 'pipe' });
   const notepad = await loadNotepad();
   notepad.initNotepad(dir);
   notepad.setPriorityContext(dir, OLD_PRIORITY);

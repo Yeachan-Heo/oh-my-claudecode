@@ -11,6 +11,7 @@ import { performance } from 'node:perf_hooks';
 import { mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { closeEvents, eventsDbPath, memRowId, observationRowsForFile, observationsOn, openEvents } from './observation-store.mjs';
+import { neutral } from './observation-index.mjs';
 
 // The timeline lists at most this many observations: mem_get reads at most POINTER_IDS ids in one call.
 export const HISTORY_ROWS = 10;
@@ -82,8 +83,7 @@ export function timelineText(rows, maxBytes) {
   let bytes = Buffer.byteLength(HEADING) + POINTER_RESERVE_BYTES;
   for (const row of rows) {
     if (lines.length === POINTER_IDS) break;
-    const title = String(row.title).replace(/\s+/g, ' ').slice(0, TITLE_CHARS);
-    const line = `- ${new Date(row.ts).toISOString()} | ${row.type} | ${title} | ${row.id}`;
+    const line = `- ${new Date(row.ts).toISOString()} | ${neutral(row.type)} | ${neutral(row.title, TITLE_CHARS)} | ${row.id}`;
     const size = Buffer.byteLength(line) + 1;
     if (bytes + size > maxBytes) break;
     bytes += size;

@@ -1,12 +1,12 @@
+import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import {
-  clearInjectedRules,
-  clearInstructionsLoaded,
-  createRulesInjectorHook,
-} from '../../hooks/rules-injector/index.js';
+import { clearInjectedRules, createRulesInjectorHook } from '../../hooks/rules-injector/index.js';
+
+const SESSION_START = fileURLToPath(new URL('../../../scripts/session-start.mjs', import.meta.url));
 
 const CURSOR_BODY = 'CURSOR RULE BODY FOR S5966-N2';
 
@@ -32,12 +32,22 @@ function injectForWrite(): string {
   return createRulesInjectorHook(project).processToolExecution('write', join(project, 'src', 'b.ts'), sessionId);
 }
 
+/** Runs the real SessionStart hook for a compaction of this session, the way Claude Code does. */
+function startAfterCompaction(): void {
+  const result = spawnSync(process.execPath, [SESSION_START], {
+    cwd: project,
+    input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: sessionId, cwd: project, source: 'compact' }),
+    encoding: 'utf-8',
+    timeout: 20_000,
+  });
+  expect(result.status).toBe(0);
+}
+
 describe('[D194-N2] rules injected before a compaction are injected again after it', () => {
   it('re-injects a Cursor rule once the compaction has cleared the InstructionsLoaded journal', () => {
     expect(injectForWrite()).toContain(CURSOR_BODY);
 
-    // session-start at source=compact clears the journal and nothing else that tracks what was injected.
-    clearInstructionsLoaded(sessionId);
+    startAfterCompaction();
 
     expect(injectForWrite()).toContain(CURSOR_BODY);
   });

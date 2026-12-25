@@ -59,13 +59,7 @@ gajae-code (https://github.com/Yeachan-Heo/gajae-code), MIT License
   Gajae Code Contributors.
   - src/cli/aside.ts (the aside helper);
   - src/features/session-import/ (claude, codex, detect, discover, render, types);
-  - src/lib/research-ledger.ts, src/lib/ssh-host-info.ts;
-  - src/tools/archive-reader.ts, src/tools/codegraph-tools.ts,
+  - src/lib/github-view-cache.ts, src/lib/research-ledger.ts, src/lib/ssh-host-info.ts;
+  - src/tools/archive-reader.ts, src/tools/codegraph-tools.ts, src/tools/github-tools.ts,
     src/tools/sqlite-sql.ts, src/tools/ssh-tools.ts;
   - skills/ui-design-qa/SKILL.md (adapted from docs/ui-design-visual-qa.md).
-
-loopx (https://github.com/loopx-project/loopx), Apache License 2.0
-  (http://www.apache.org/licenses/LICENSE-2.0), created by huangruiteng, copyright 2026 LoopX contributors.
-  src/lib/egress/proxy.ts and src/lib/egress/supervisor.ts are ported from
-  examples/ssh_reverse_proxy_supervisor.py. The code is rewritten in TypeScript on the Node.js network API,
-  and the sudo branch of the stale-listener cleanup is left out.

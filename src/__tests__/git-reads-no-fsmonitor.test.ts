@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createCheckpoint } from '../features/checkpoint/index.js';
 import { renderGitStatus, resetGitCache } from '../hud/elements/git.js';
+// @ts-expect-error -- .mjs helper without a declaration file (repo pattern)
 import * as autoCommit from '../../scripts/lib/auto-commit.mjs';
 
 const tempDirs: string[] = [];

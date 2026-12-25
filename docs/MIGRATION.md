@@ -8,10 +8,12 @@ This guide covers migrations from v4.x onward. Find your current version below.
 
 ## Table of Contents
 
-- [Hook Recording Functions Deprecated](#hook-recording-functions-deprecated)
+- [v5.30.0: OpenClaw Command Gateway Quoted Placeholders Refused](#v5300-openclaw-command-gateway-quoted-placeholders-refused)
 - [Unreleased: `project_memory_add_note` Removed](#unreleased-project_memory_add_note-removed)
+- [Hook Recording Functions Deprecated](#hook-recording-functions-deprecated)
 - [Unreleased: Removed CLI Commands](#unreleased-removed-cli-commands)
 - [v5.9.0: Deprecated APIs](#v590-deprecated-apis)
+- [Unreleased: Removed Jev Points and Variables](#unreleased-removed-jev-points-and-variables)
 - [v5.9.0: Team Bridge Exports Removed from `oh-my-claude-sisyphus/team`](#v590-team-bridge-exports-removed-from-oh-my-claude-sisyphusteam)
 - [v5.9.0: Host Load Gate Threshold Values](#v590-host-load-gate-threshold-values)
 - [v5.9.0: Rule Glob Brace Alternation](#v590-rule-glob-brace-alternation)
@@ -29,13 +31,20 @@ This guide covers migrations from v4.x onward. Find your current version below.
 
 ---
 
-## Hook Recording Functions Deprecated
+## v5.30.0: OpenClaw Command Gateway Quoted Placeholders Refused
 
-`recordHookFire` and `recordHookResult` (`src/hooks/subagent-tracker/flow-tracer.ts`, exported from `src/hooks/index.ts`) are marked `@deprecated`. No code in OMC calls them, so they are not a source of hook data. They are removed in the next major release. Replacement: none.
+A `{{name}}` placeholder in an OpenClaw command gateway template (the `command` of a `type: "command"` gateway) must now stand unquoted, because OMC quotes the value itself. A template that puts a placeholder inside quotes, in a comment, after a backslash or a quote, or after `$(...)`, `${...}` (other than a plain `${NAME}`, which is a normal word), `$'`, a backtick, a here-doc, `((`, `[` or `[[` is refused: the gateway returns `success: false` with an error, runs no shell, and writes one line to stderr that names the gateway. Only keys that OMC supplies are checked.
 
-The `trace_timeline` and `trace_summary` tools no longer have a `hooks` filter and no longer print a hook count. To check whether hooks ran, use `/debug` in Claude Code (or start it with `--debug`). After a hook crash, set `OMC_CRASH_LOG=1` and read the crash journal with `omc crash`.
+| Before (refused) | After |
+| --- | --- |
+| `"mycmd \"{{instruction}}\""` | `mycmd {{instruction}}` |
+| `"curl -d '{\"text\":\"{{instruction}}\"}' http://x"` | `curl -H 'Content-Type: application/json' --data-raw {{payloadJson}} http://x` |
 
-The replay summary no longer has the `hooks_fired`, `tool_summary`, or `bottlenecks` fields. `recordToolEvent` is removed, and no code writes `tool_start` or `tool_end` replay events any more, so `trace_timeline` has no `tools` filter. Lines already in old replay files stay there; `trace_timeline` skips them, and the friction report no longer counts them. The friction report JSON also no longer has `replayToolCalls` or `replayHooksFired`.
+The JSON row now sends the whole `{{payloadJson}}` (the payload), not only a `text` field. The curl rows use `--data-raw` because `-d` reads `@file` as the content of a file.
+
+A placeholder inside text that a second shell reads (`sh -c`, `ssh host`, `eval`, `tmux new`) is not made safe by this change; see [OPENCLAW-ROUTING.md](OPENCLAW-ROUTING.md).
+
+---
 
 ## Unreleased: `project_memory_add_note` Removed
 
@@ -52,6 +61,16 @@ Migration path:
 1. List the notes: `project_memory_read` with `section: "notes"`.
 2. For each note you still need, store it in the right place above.
 3. When you no longer need a note in project memory, remove it from `customNotes` with `project_memory_write` and `merge: false`, sending the rest of the memory unchanged. Removal does not work with `merge: true`, because merged notes are kept.
+
+---
+
+## Hook Recording Functions Deprecated
+
+`recordHookFire` and `recordHookResult` (`src/hooks/subagent-tracker/flow-tracer.ts`, exported from `src/hooks/index.ts`) are marked `@deprecated`. No code in OMC calls them, so they are not a source of hook data. They are removed in the next major release. Replacement: none.
+
+The `trace_timeline` and `trace_summary` tools no longer have a `hooks` filter and no longer print a hook count. To check whether hooks ran, use `/debug` in Claude Code (or start it with `--debug`). After a hook crash, set `OMC_CRASH_LOG=1` and read the crash journal with `omc crash`.
+
+The replay summary no longer has the `hooks_fired`, `tool_summary`, or `bottlenecks` fields. `recordToolEvent` is removed, and no code writes `tool_start` or `tool_end` replay events any more, so `trace_timeline` has no `tools` filter. Lines already in old replay files stay there; `trace_timeline` skips them, and the friction report no longer counts them. The friction report JSON also no longer has `replayToolCalls` or `replayHooksFired`.
 
 ---
 
@@ -102,6 +121,19 @@ These symbols are deprecated in this release, and nothing below is removed yet. 
 | Setup module (10 functions and 3 types): `processSetupInit`, `processSetup`, `processSetupMaintenance`, `pruneOldStateFiles`, `cleanupOrphanedState`, `ensureDirectoryStructure`, `validateConfigFiles`, `setEnvironmentVariables`, `patchHooksJsonForWindows`, `ensureStdinSymlink`, `SetupInput`, `SetupResult`, `HookOutput` | no replacement; the setup hooks no longer run, and stale session state is swept at session end; removed in the next major | #6173 |
 | `OMC_JEV=intent` (Jev point), `OMC_JEV_INTENT_APPLY` (env var) | no replacement; the intent point is retired (#5039), so both settings are ignored; SessionStart prints one notice per session (not from the HUD or per prompt); removed two minor releases after this release | #5474 |
 | Project memory helpers (3): `inferDirectiveFromPattern` (internal: not exported from the package root or its exports map), `updateDirectoryAccess`, `decayHotPaths` (the last two are exported from the package root) | no replacement; removed in the next major | #5523 |
+
+---
+
+## Unreleased: Removed Jev Points and Variables
+
+The Jev points `skill-trigger`, `task-size`, `slop-warning` and `ralph-verdict` are removed. The registry keeps nine points. There is no replacement for the settings below; each one is ignored:
+
+- `skill-trigger`, `task-size`, `slop-warning` and `ralph-verdict` entries in `OMC_JEV`. `omc jev status` and `omc doctor jev` list them as ignored, unknown points.
+- `OMC_JEV_TASK_SIZE_NOTICE`, `OMC_JEV_TASK_SIZE_PREFIX_WINS` and `OMC_JEV_TASK_SIZE_SLASH_ANYWHERE`. The `keyword-detector.mjs` hook script no longer drops heavy modes on a Jev size answer.
+- `OMC_JEV_SLOP_WARNING_APPLY` and `OMC_JEV_SLOP_WARNING_THRESHOLD`. The word-pattern heuristic alone decides whether `[SLOP WARNING]` is shown.
+- `OMC_JEV_EXCERPT_CHARS_SKILL_TRIGGER`, `OMC_JEV_EXCERPT_CHARS_TASK_SIZE` and `OMC_JEV_EXCERPT_CHARS_SLOP_WARNING`.
+
+Keyword detection, the small-task heuristic of the TypeScript bridge (`taskSizeDetection`) and the `[SLOP WARNING]` advisory work as they do without Jev.
 
 ---
 

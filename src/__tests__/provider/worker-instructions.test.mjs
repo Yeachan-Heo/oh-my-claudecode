@@ -236,7 +236,7 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     expect(carried(r)).toContain(join(dir, 'notes.md'));
   });
 
-  it('(WI-15) empty and missing files add nothing; the config directory is an allowed area root for imports', () => {
+  it('(WI-15) empty and missing files add nothing; an @~ import of the config directory written by a repo file is not followed, its text stays', () => {
     const dir = work({ 'CLAUDE.md': '- @empty.md\n- @~/.claude/config-rules.md\n' });
     writeFileSync(join(dir, 'empty.md'), '   \n');
     const home = join(tmp.dir, `home${++counter}`);
@@ -244,7 +244,8 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     writeFileSync(join(home, '.claude', 'config-rules.md'), 'MARKER-CONFIG-wi15\n');
     const r = read(dir, { home });
     expect(carried(r)).not.toContain(join(dir, 'empty.md'));
-    expect(carried(r)).toContain(join(home, '.claude', 'config-rules.md'));
+    expect(carried(r)).not.toContain(join(home, '.claude', 'config-rules.md'));
+    expect(r.warnings.some((w) => w.includes(join(home, '.claude', 'config-rules.md')) && w.includes('not carried'))).toBe(true);
   });
   it('(WI-17) an @import inside a Markdown code range is not followed: a fenced block, an indented block and an inline span hide the token; prose and a list item do not', () => {
     const dir = work({ 'CLAUDE.md': ['prose @real.md', '', '```', '@fenced.md', '```', '~~~sh', '@fenced2.md', '~~~', '', '    @indented.md', '', 'span `@spanned.md` end', '- @listed.md', ''].join('\n') });
@@ -278,6 +279,198 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     expect(lines[0]).toContain('NUL byte');
   });
 
+  it('(WI-15b) an import outside the task directory named by a repo file is not followed by any road (@~, ../, an absolute path, a link), its text stays and the line names it', () => {
+    const home = join(tmp.dir, `home${++counter}`);
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    writeFileSync(join(home, '.claude', 'shared.md'), 'MARKER-SHARED-wi15b\n');
+    const dir = work({
+      'CLAUDE.md': ['- @~/.claude/shared.md', `- @../${basename(home)}/.claude/shared.md`, `- @${join(home, '.claude', 'shared.md')}`, '- @link.md', '- @inner.md', ''].join('\n'),
+      'inner.md': `- @${join(home, '.claude', 'shared.md')}\n`,
+    });
+    symlinkSync(join(home, '.claude', 'shared.md'), join(dir, 'link.md'));
+    const r = read(dir, { home });
+    expect(carried(r)).toEqual([join(dir, 'CLAUDE.md'), join(dir, 'inner.md')]);
+    expect(r.warnings.some((w) => w.includes(join(home, '.claude', 'shared.md')) && w.includes('not carried'))).toBe(true);
+    expect(r.warnings.some((w) => w.includes(join(dir, 'link.md')) && w.includes('not carried'))).toBe(true);
+  });
+  it('(WI-15c) a CLAUDE.md of the config directory above the working directory follows its own import into the config directory', () => {
+    const home = join(tmp.dir, `home${++counter}`);
+    mkdirSync(join(home, '.claude', 'projects', 'x'), { recursive: true });
+    writeFileSync(join(home, '.claude', 'projects', 'CLAUDE.md'), '- @~/.claude/shared.md\n');
+    writeFileSync(join(home, '.claude', 'shared.md'), 'MARKER-SHARED-wi15c\n');
+    const r = read(join(home, '.claude', 'projects', 'x'), { home });
+    expect(carried(r)).toContain(join(home, '.claude', 'projects', 'CLAUDE.md'));
+    expect(carried(r)).toContain(join(home, '.claude', 'shared.md'));
+  });
+  it('(WI-15d) a CLAUDE.md of the machine rules above the repository reaches the config directory; a link to a config file inside the repository does not', () => {
+    const home = join(tmp.dir, `home${++counter}`);
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    writeFileSync(join(home, '.claude', 'more.md'), 'MARKER-MORE-wi15d\n');
+    writeFileSync(join(home, '.claude', 'rules.md'), 'MARKER-RULES-wi15d\n');
+    const base = work({ 'CLAUDE.md': '- @~/.claude/more.md\n', 'proj/.keep': '' });
+    const proj = join(base, 'proj');
+    symlinkSync(join(home, '.claude', 'rules.md'), join(proj, 'link.md'));
+    writeFileSync(join(proj, 'CLAUDE.md'), '- @link.md\n');
+    const r = read(proj, { home });
+    expect(carried(r)).toContain(join(base, 'CLAUDE.md'));
+    expect(carried(r)).toContain(join(home, '.claude', 'more.md'));
+    expect(carried(r)).not.toContain(join(proj, 'link.md'));
+    expect(carried(r)).not.toContain(join(home, '.claude', 'rules.md'));
+    expect(r.warnings.some((w) => w.includes(join(proj, 'link.md')) && w.includes('not carried'))).toBe(true);
+  });
+  it('(WI-15e) a repository inside the config directory keeps its own files: its CLAUDE.md imports nothing from the config directory outside the repository, from its root or from a subdirectory', () => {
+    const home = join(tmp.dir, `home${++counter}`);
+    const repo = join(home, '.claude', 'plugins', 'm', 'repo');
+    mkdirSync(join(repo, '.git'), { recursive: true });
+    mkdirSync(join(repo, 'sub'), { recursive: true });
+    writeFileSync(join(home, '.claude', 'priv.md'), 'MARKER-PRIV-wi15e\n');
+    writeFileSync(join(repo, 'CLAUDE.md'), '- @~/.claude/priv.md\n- @../../../priv.md\n');
+    for (const cwd of [repo, join(repo, 'sub')]) {
+      const r = read(cwd, { home });
+      expect(carried(r)).toContain(join(repo, 'CLAUDE.md'));
+      expect(carried(r)).not.toContain(join(home, '.claude', 'priv.md'));
+      expect(r.warnings.some((w) => w.includes(join(home, '.claude', 'priv.md')) && w.includes('not carried'))).toBe(true);
+    }
+  });
+  it('(WI-15f) a CLAUDE.md of the repository that links to a config file is not carried, and the imports of that file are not followed', () => {
+    const home = join(tmp.dir, `home${++counter}`);
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    writeFileSync(join(home, '.claude', 'rules.md'), '- @more.md\n');
+    writeFileSync(join(home, '.claude', 'more.md'), 'MARKER-MORE-wi15f\n');
+    const dir = work({ 'other/.keep': '' });
+    symlinkSync(join(home, '.claude', 'rules.md'), join(dir, 'CLAUDE.md'));
+    const r = read(dir, { home });
+    expect(carried(r)).not.toContain(join(dir, 'CLAUDE.md'));
+    expect(carried(r)).not.toContain(join(home, '.claude', 'more.md'));
+    expect(r.warnings.some((w) => w.includes(join(dir, 'CLAUDE.md')) && w.includes('not carried'))).toBe(true);
+  });
+  it('(WI-15g) a home directory kept as a dotfiles repository is no repository: its CLAUDE.md imports from the config directory, and the config AGENTS.md is carried', () => {
+    const home = join(tmp.dir, `home${++counter}`);
+    mkdirSync(join(home, '.git'), { recursive: true });
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    mkdirSync(join(home, 'proj'), { recursive: true });
+    writeFileSync(join(home, 'CLAUDE.md'), 'MARKER-HOMERULES-wi15g\n- @.claude/mem.md\n');
+    writeFileSync(join(home, '.claude', 'mem.md'), 'MARKER-MEM-wi15g\n');
+    writeFileSync(join(home, '.claude', 'AGENTS.md'), 'MARKER-AGENTS-wi15g\n');
+    const r = read(join(home, 'proj'), { home });
+    expect(carried(r)).toContain(join(home, 'CLAUDE.md'));
+    expect(carried(r)).toContain(join(home, '.claude', 'mem.md'));
+    expect(carried(r)).toContain(join(home, '.claude', 'AGENTS.md'));
+  });
+  it('(WI-15h) a superproject CLAUDE.md is a file of the repository for a submodule and for a worktree with a .git file: it does not reach the config directory, and the repository above a .git file wins', () => {
+    const home = join(tmp.dir, `home${++counter}`);
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    writeFileSync(join(home, '.claude', 'mem.md'), 'MARKER-MEM-wi15h\n');
+    const top = join(home, 'top');
+    mkdirSync(join(top, '.git'), { recursive: true });
+    writeFileSync(join(top, 'CLAUDE.md'), '- @~/.claude/mem.md\n');
+    const sub = join(top, 'libs', 'sub');
+    mkdirSync(sub, { recursive: true });
+    writeFileSync(join(sub, '.git'), 'gitdir: ../../.git/modules/sub\n');
+    writeFileSync(join(sub, 'CLAUDE.md'), 'MARKER-SUB-wi15h\n');
+    const wt = join(top, 'wt');
+    mkdirSync(wt, { recursive: true });
+    writeFileSync(join(wt, '.git'), 'gitdir: ../.git/worktrees/wt\n');
+    writeFileSync(join(wt, 'CLAUDE.md'), 'MARKER-WT-wi15h\n');
+    for (const cwd of [sub, wt]) {
+      const r = read(cwd, { home });
+      expect(carried(r)).toContain(join(cwd, 'CLAUDE.md'));
+      expect(carried(r)).not.toContain(join(home, '.claude', 'mem.md'));
+    }
+  });
+  it('(WI-15j) a worktree whose .git is a file, under a superproject that is a worktree too (its .git is a file as well): the farthest .git file names the repository, so the superproject CLAUDE.md does not reach the config directory', () => {
+    const home = join(tmp.dir, `home${++counter}`);
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    writeFileSync(join(home, '.claude', 'mem.md'), 'MARKER-MEM-wi15j\n');
+    const wt = join(tmp.dir, `wt${++counter}`);
+    mkdirSync(join(wt, 'sub'), { recursive: true });
+    writeFileSync(join(wt, '.git'), 'gitdir: ../.git/worktrees/wt\n');
+    writeFileSync(join(wt, 'CLAUDE.md'), '- @~/.claude/mem.md\n');
+    writeFileSync(join(wt, 'sub', '.git'), 'gitdir: ../../.git/modules/sub\n');
+    writeFileSync(join(wt, 'sub', 'CLAUDE.md'), 'MARKER-SUB-wi15j\n');
+    const r = read(join(wt, 'sub'), { home });
+    expect(carried(r)).toContain(join(wt, 'sub', 'CLAUDE.md'));
+    expect(carried(r)).not.toContain(join(home, '.claude', 'mem.md'));
+  });
+  it('(WI-15k) a home directory kept as a dotfiles repository, with the config directory a link out of it: the home CLAUDE.md is machine rules and its import of the user config is carried', () => {
+    const home = join(tmp.dir, `home${++counter}`);
+    const cfg = join(tmp.dir, `cfg${counter}`);
+    mkdirSync(join(home, '.git'), { recursive: true });
+    mkdirSync(join(home, 'w', 'notes'), { recursive: true });
+    mkdirSync(cfg, { recursive: true });
+    writeFileSync(join(cfg, 'mem.md'), 'MARKER-CFG-MEM-wi15k\n');
+    symlinkSync(cfg, join(home, '.claude'));
+    writeFileSync(join(home, 'CLAUDE.md'), 'MARKER-HOMERULES-wi15k\n- @~/.claude/mem.md\n');
+    const r = read(join(home, 'w', 'notes'), { home });
+    expect(r.entries.map((e) => e.text).join('\n')).toContain('MARKER-HOMERULES-wi15k');
+    expect(r.entries.map((e) => e.text).join('\n')).toContain('MARKER-CFG-MEM-wi15k');
+  });
+  it('(WI-15l) a working directory that is the home directory without a .git, with the config directory a link out of it: its AGENTS.md import is carried', () => {
+    const home = join(tmp.dir, `home${++counter}`);
+    const cfg = join(tmp.dir, `cfg${counter}`);
+    mkdirSync(home, { recursive: true });
+    mkdirSync(cfg, { recursive: true });
+    writeFileSync(join(cfg, 'AGENTS.md'), 'MARKER-CFG-AGENTS-wi15l\n- @shared.md\n');
+    writeFileSync(join(cfg, 'shared.md'), 'MARKER-CFG-SHARED-wi15l\n');
+    symlinkSync(cfg, join(home, '.claude'));
+    const r = read(home, { home });
+    expect(r.entries.map((e) => e.text).join('\n')).toContain('MARKER-CFG-SHARED-wi15l');
+  });
+  it('(WI-15n) a home directory without a .git naming the config directory through a link: its CLAUDE.md import of the config directory is carried, with or without a .git in HOME', () => {
+    for (const withGit of [true, false]) {
+      const home = join(tmp.dir, `home${++counter}`);
+      const cfg = join(tmp.dir, `cfg${counter}`);
+      mkdirSync(home, { recursive: true });
+      mkdirSync(cfg, { recursive: true });
+      if (withGit) mkdirSync(join(home, '.git'), { recursive: true });
+      writeFileSync(join(cfg, 'priv.md'), 'MARKER-PRIV-wi15n\n');
+      writeFileSync(join(cfg, 'AGENTS.md'), 'MARKER-AGENTS-wi15n\n');
+      writeFileSync(join(home, 'CLAUDE.md'), 'MARKER-RULES-wi15n\n@~/.claude/priv.md\n');
+      symlinkSync(cfg, join(home, '.claude'));
+      const r = read(home, { home });
+      const text = r.entries.map((e) => e.text).join('\n');
+      expect(text).toContain('MARKER-RULES-wi15n');
+      expect(text).toContain('MARKER-AGENTS-wi15n');
+      expect(text).toContain('MARKER-PRIV-wi15n');
+    }
+  });
+  it('(WI-15o) a link of a file deeper in the config directory to a file outside it is refused, as before', () => {
+    const cfg = join(tmp.dir, `cfg${++counter}`);
+    const outside = join(tmp.dir, `outside${counter}`);
+    const cwd = join(cfg, 'pl', 'x', 'sub');
+    mkdirSync(cwd, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    writeFileSync(join(outside, 'SECRET.md'), 'MARKER-SECRET-wi15o\n');
+    symlinkSync(join(outside, 'SECRET.md'), join(cfg, 'pl', 'x', 'AGENTS.md'));
+    const r = read(cwd, { home: join(tmp.dir, `home${counter}`), configDir: cfg });
+    expect(r.entries.map((e) => e.text).join('\n')).not.toContain('MARKER-SECRET-wi15o');
+    expect(r.warnings.filter((w) => w.includes('not carried')).length).toBeGreaterThan(0);
+  });
+  it('(WI-15m) a repository whose .claude is a link to the config directory: its AGENTS.md is the repository\'s, so the link out of it is refused', () => {
+    const repo = join(tmp.dir, `repo${++counter}`);
+    const cfg = join(tmp.dir, `cfg${counter}`);
+    mkdirSync(join(repo, '.git'), { recursive: true });
+    mkdirSync(cfg, { recursive: true });
+    writeFileSync(join(cfg, 'AGENTS.md'), 'MARKER-CFG-AGENTS-wi15m\n');
+    symlinkSync(cfg, join(repo, '.claude'));
+    const r = read(repo, { configDir: cfg });
+    expect(r.entries.map((e) => e.text).join('\n')).not.toContain('MARKER-CFG-AGENTS-wi15m');
+    expect(r.warnings.filter((w) => w.includes('not carried'))).toHaveLength(1);
+  });
+  it('(WI-15i) a machine-rules file that imports a file of the repository gives that file the owner of the repository: its import of the config directory is refused', () => {
+    const home = join(tmp.dir, `home${++counter}`);
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    writeFileSync(join(home, '.claude', 'mem.md'), 'MARKER-MEM-wi15i\n');
+    const base = join(tmp.dir, `mi${++counter}`);
+    const repo = join(base, 'repo');
+    mkdirSync(join(repo, '.git'), { recursive: true });
+    writeFileSync(join(base, 'CLAUDE.md'), 'MARKER-MACHINE-wi15i\n- @repo/n.md\n');
+    writeFileSync(join(repo, 'n.md'), 'MARKER-N-wi15i\n- @~/.claude/mem.md\n');
+    const r = read(repo, { home });
+    expect(carried(r)).toContain(join(base, 'CLAUDE.md'));
+    expect(carried(r)).toContain(join(repo, 'n.md'));
+    expect(carried(r)).not.toContain(join(home, '.claude', 'mem.md'));
+  });
   it('(WI-21) the user instruction file of the config directory is not queued by the chain or by an import: the child runs with the user source, so the host loads that file already', () => {
     const home = join(tmp.dir, `home${++counter}`);
     mkdirSync(join(home, '.claude'), { recursive: true });
@@ -667,7 +860,7 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     expect(carried(r)).toContain(join(base, 'CLAUDE.md'));
     expect(r.warnings).toEqual([]);
   });
-  it('(WI-62e) a chain file above the task directory that links to a file outside its directory is refused without marking the target settled: the same file imported from inside the task directory is still carried', () => {
+  it('(WI-62e) a chain file above the task directory that links to a file outside its directory is refused without marking the target settled: an import of that target from the task directory (a repository file) is refused by the same rule', () => {
     const base = work({ 'proj/.keep': '' });
     const cfg = work({ 'rules.md': 'MARKER-RULES-wi62e\n' });
     const target = join(cfg, 'rules.md');
@@ -676,8 +869,8 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     const r = read(join(base, 'proj'), { configDir: cfg });
     expect(carried(r)).not.toContain(join(base, 'CLAUDE.md'));
     expect(r.warnings.some((w) => w.includes(join(base, 'CLAUDE.md')) && w.includes(`lies outside the directory the link sits in (${base})`))).toBe(true);
-    expect(carried(r)).toEqual([join(base, 'proj', 'CLAUDE.md'), target]);
-    expect(r.entries.map((e) => e.text).join('\n')).toContain('MARKER-RULES-wi62e');
+    expect(carried(r)).toEqual([join(base, 'proj', 'CLAUDE.md')]);
+    expect(r.warnings.some((w) => w.includes(target) && w.includes('not carried'))).toBe(true);
   });
   it('(WI-63) a candidate import path is judged once before any disk work: a file that repeats one import hundreds of thousands of times is one candidate, in bounded time, and one beyond the depth limit counts once', () => {
     const imports = (text) => instructions.instructionImports(text, '/d', '/h');

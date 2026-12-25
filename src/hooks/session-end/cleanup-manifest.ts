@@ -223,7 +223,8 @@ function mutateLatest(directory: string, sessionId: string, mutate: (job: Sessio
 
 /**
  * Prepares the core manifest of a session end and returns it. The off-record flag is read here, where the hook still has the
- * real environment: the deferred actions run in children without OMC_OFF_RECORD. A repeated end of an unfinished job gets that job back, a completed job is replaced by a new one, so the flag of this end is written to the egress actions when it differs.
+ * real environment: the deferred actions run in children without OMC_OFF_RECORD. A repeated end of an unfinished round gets that round's job
+ * back, and a completed job is replaced only for a resumed session, so the flag of this end is written to the egress actions when it differs.
  */
 export function prepareSessionEndManifest(directory: string, sessionId: string, payload: Record<string, unknown>): SessionEndJobV1 | null {
   const offRecord = isOffRecordEgress({ sessionId });

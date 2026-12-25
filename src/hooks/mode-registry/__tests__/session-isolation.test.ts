@@ -22,7 +22,6 @@ import {
   forceRemoveMarker,
   clearAllModeStates,
   canStartMode,
-  getStateFilePath,
 } from '../index.js';
 
 import {

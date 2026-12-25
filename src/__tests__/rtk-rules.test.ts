@@ -12,7 +12,7 @@ import { join } from 'node:path';
 
 import { commandFilters, filterFor, runCommandFilter } from '../../scripts/lib/command-filters/index.mjs';
 import { applyChain, applyCompressRules, compileChain, parseRulesText } from '../../scripts/lib/compress-rules.mjs';
-import { COMPRESS_MIN_SAVED_BYTES, COMPRESS_MIN_SAVED_RATIO } from '../../scripts/lib/tool-output-compress.mjs';
+import { COMPRESS_MIN_SAVED_BYTES, COMPRESS_MIN_SAVED_RATIO } from '../../scripts/lib/tool-output-cut.mjs';
 import { loadRtkRules } from '../../scripts/lib/command-filters/rtk-rules.mjs';
 // @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
 import { composeToolOutput } from '../../scripts/post-tool-verifier.mjs';

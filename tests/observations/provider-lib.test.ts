@@ -12,12 +12,18 @@ describe('provider/lib modules loaded by the observation code', () => {
     // scripts/pre-tool-enforcer.mjs and scripts/lib/read-dedup.mjs, hook scripts run from the source tree, and no src/ module imports
     // either of them (git grep), so no bundle entry of scripts/build-*.mjs reaches it. Its require resolves from scripts/lib/ at
     // runtime, so it is excluded here on purpose. A src/ import of it would make this exclusion wrong.
-    // background-model.mjs and openai-compat-client.mjs are only loaded from scripts/ (auto-memory.mjs, never through bridge/*.cjs);
-    // batch-autocollect.mjs is loaded by scripts/lib/session-advisory.mjs, which session-start.mjs forks from the source tree.
-    const NOT_BUNDLED = new Set(['read-budget-preflight.mjs', 'background-model.mjs', 'openai-compat-client.mjs', 'batch-autocollect.mjs']);
+    const NOT_BUNDLED = new Set(['read-budget-preflight.mjs']);
     const offenders = readdirSync(LIB)
       .filter(file => file.endsWith('.mjs') && !NOT_BUNDLED.has(file))
       .filter(file => /require\(['"]\.\.\/provider\//.test(readFileSync(join(LIB, file), 'utf8')));
+    expect(offenders).toEqual([]);
+  });
+
+  it('no module under src requires a file relative to its own import.meta.url', () => {
+    // esbuild rewrites import.meta.url to the bundle file, so a relative require from src names the wrong folder in bridge/cli.cjs.
+    const offenders = (readdirSync(join(REPO_ROOT, 'src'), { recursive: true }) as string[])
+      .filter((file) => file.endsWith('.ts') && !file.endsWith('.test.ts') && !file.includes('__tests__'))
+      .filter((file) => /createRequire\(import\.meta\.url\)\(\s*['"]\.\.?\//.test(readFileSync(join(REPO_ROOT, 'src', file), 'utf8')));
     expect(offenders).toEqual([]);
   });
 

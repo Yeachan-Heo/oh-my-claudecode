@@ -51,6 +51,22 @@ export function openEventsFile(file: string, options?: { create?: boolean }): Ev
 
 export function closeEvents(db: EventsDb | null): void;
 
+/** Writes a consistent copy of the events database at `file` to `target` (VACUUM INTO, read-only). The target must not exist. */
+export function vacuumEventsInto(file: string, target: string): void;
+/** One captured tool event, as stored in the events table. */
+export interface ObservationEvent {
+  session: string;
+  ts: number;
+  tool: string;
+  paths: string | null;
+  command: string | null;
+  exit_code: number | null;
+  result_tail: string;
+}
+
+/** Stores one captured tool event (no dedupe: the caller decides). */
+export function appendEvent(db: EventsDb, event: ObservationEvent): void;
+
 /** Observations, newest first. */
 export function observationRows(db: EventsDb, limit?: number): ObservationRow[];
 
@@ -59,6 +75,9 @@ export function observationRowsForFile(db: EventsDb, files: string[], limit: num
 
 /** Summaries, newest first. */
 export function summaryRows(db: EventsDb, limit?: number): SummaryRow[];
+
+/** Cleans text before it is stored: private blocks are removed, then credentials are masked. */
+export function sanitizeText(text: unknown): string;
 
 /** Failed observer calls of a session since its last answered call. */
 export function failuresUsed(db: EventsDb, session: string): number;
@@ -91,4 +110,12 @@ export function insertObservation(
   session: string,
   ts: number,
   observation: { type: string; title: string; narrative?: string; files?: string; concepts?: string },
+): number;
+
+/** Stores one summary (its text is cleaned first) and returns its row id. */
+export function insertSummary(
+  db: EventsDb,
+  session: string,
+  ts: number,
+  summary: { investigated: string; learned: string; completed: string; notes: string },
 ): number;

@@ -178,6 +178,12 @@ const REFUSED = [
   { tool: PS, command: "switch ($x) {'a'{ git push }}" },
   { tool: PS, command: 'switch ($x) { default{ git push } }' },
   { tool: PS, command: 'function f(){ git push }; f' },
+  { tool: PS, command: 'function f(){ git push }' },
+  { tool: PS, command: 'function f($a){ git push }; f' },
+  { tool: PS, command: 'function f{ git push }; f' },
+  { tool: PS, command: 'function f(){ gh pr create --title x --body-file sekret.md }; f' },
+  { tool: PS, command: 'filter f(){ git push }; f' },
+  { tool: PS, command: 'try { function f(){ git push }; f } catch {}' },
   { tool: PS, command: 'Copy-Item in/body.md .; gh pr create --title x --body-file body.md' },
   { tool: PS, command: '$s | Set-Content -Encoding utf8 body.md; gh pr create --title x --body-file body.md' },
   { tool: PS, command: 'copy sekret.md body.md; gh pr create --title x --body-file body.md' },
@@ -191,7 +197,6 @@ const REFUSED = [
   { tool: SHELL, command: 'curl -sSLo body.md https://example.invalid/x && gh pr create --title x --body-file body.md' },
   { tool: SHELL, command: 'ln -sf sekret.md body.md && gh pr create --title x --body-file body.md' },
   { tool: SHELL, command: 'git checkout HEAD -- body.md && gh pr create --title x --body-file body.md' },
-  { tool: SHELL, command: 'git commit -F clean.md && gh pr create --title x --body-file clean.md' },
   { tool: SHELL, command: 'cp clean.md sekret.md; gh pr create --title x --body-file clean.md' },
   { tool: SHELL, command: 'cp sekret.md /tmp/inny/clean.md && gh pr create --title x --body-file clean.md' },
   { tool: SHELL, command: 'cp a.md /tmp/inny/clean.md && gh pr create --title x --body-file clean.md' },
@@ -247,6 +252,7 @@ const FILE_FLOW_REFUSED = [
   [SHELL, 'sed -i s/a/b/ body.md; gh pr create --title x --body-file body.md'],
   [SHELL, 'sort -o body.md body.md; gh pr create --title x --body-file body.md'],
   [SHELL, 'git commit -F msg.txt && git push'],
+  [PS, 'git --git-dir=.git push origin main'],
   [PS, 'ls | xargs -I{} git {} origin HEAD'],
   [PS, 'ls | xargs -I{} gh -R {} issue create --title t --body x'],
   [SHELL, `cat <<'EOF' | gh issue create --title t -F -\n${TOKEN}\nEOF`],
@@ -278,6 +284,7 @@ const FILE_FLOW_ALLOWED = [
   [SHELL, 'git -c core.pager=cat diff body.md; gh pr create --title x --body-file body.md'],
   [SHELL, 'git add msg.txt && git commit -F msg.txt'],
   [SHELL, 'git commit -F msg.txt && gh pr create --title x --body-file msg.txt'],
+  [SHELL, 'git commit -F clean.md && gh pr create --title x --body-file clean.md'],
   [PS, 'gc body.md; gh pr create --title x --body-file body.md'],
   [PS, 'type body.md; gh pr create --title x --body-file body.md'],
   [PS, 'dir body.md; gh pr create --title x --body-file body.md'],
@@ -285,7 +292,7 @@ const FILE_FLOW_ALLOWED = [
   [PS, 'Select-String x body.md; gh pr create --title x --body-file body.md'],
   [PS, 'if ($x) { gh -R {owner} issue create --title t --body T }'],
   [PS, '$r = git -c {a} push'],
-  [PS, 'git --git-dir=${relative(repo, gitDir)} push origin main'],
+  [PS, 'git --git-dir=.git status; gh pr create --title x --body-file body.md'],
 ];
 
 describe('file-flow commands, each refused or allowed on its own', () => {
@@ -294,6 +301,7 @@ describe('file-flow commands, each refused or allowed on its own', () => {
     writeFileSync(join(repo, 'sekret.md'), `token=${TOKEN}\n`);
     writeFileSync(join(repo, 'body.md'), 'clean body\n');
     writeFileSync(join(repo, 'clean.md'), 'clean\n');
+    writeFileSync(join(repo, 'msg.txt'), 'clean\n');
   });
   it.each(FILE_FLOW_REFUSED)('refuses %s', (tool, command) => {
     expect(denial(tool, command)).not.toBeNull();

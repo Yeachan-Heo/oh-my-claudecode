@@ -1,6 +1,6 @@
 ---
 name: create-formal-verification-skill
-description: "Create a project-local formal check for one high-risk code promise that catches a real break."
+description: "Create a project-local formal check for one high-risk code promise that catches actual code breaks."
 aliases: []
 metadata:
   credits:

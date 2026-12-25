@@ -22,7 +22,9 @@ import { isKnownProvider, listKnownProviders } from '../../team/providers.js';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmuxExec } from '../tmux-utils.js';
-import { teamOmcRoot } from '../../team/state-paths.js';
+import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { canonicalTeamOmcRoot, teamOmcRoot } from '../../team/state-paths.js';
+import { replanStateAnchor } from '../../features/replan-hints/config.js';
 
 const HELP_TOKENS = new Set(['--help', '-h', 'help']);
 const RESERVED_TEAM_SUBCOMMANDS = new Set(['list', 'ls', 'resume', 'logs', 'attach']);
@@ -62,6 +64,7 @@ Examples:
   omc team 1:codex,1:gemini "compare approaches"
   omc team 1:cursor:executor "apply the implementation"
   omc team 1:antigravity:executor "apply the implementation"
+  omc team 1:openhands:executor "apply the implementation"
   omc team 2:codex "review auth flow" --new-window
   omc team status fix-failing-tests
   omc team shutdown fix-failing-tests
@@ -811,9 +814,19 @@ async function printTeamStartupDryRun(
   teamName: string,
   cwd: string,
 ): Promise<void> {
+  const { buildTeamStartupPreview } = await import('../../team/startup-preview.js');
+  const { config, plan } = await startupPlanOf(parsed, tasks, workerCount, teamName, cwd);
+  const preview = buildTeamStartupPreview(config, plan);
+  console.log(parsed.json ? JSON.stringify(preview) : JSON.stringify(preview, null, 2));
+}
+
+/**
+ * The startup plan of a team, resolved the way the runtime resolves it (team.roleRouting included). The dry run prints it and
+ * the spend admission counts the agent types it names, so both see the workers that actually start.
+ */
+async function startupPlanOf(parsed: ParsedTeamArgs, tasks: TeamLaunchTask[], workerCount: number, teamName: string, cwd: string) {
   const { resolveTeamStartupPlan, resolveLeaderBranch } = await import('../../team/runtime-v2.js');
   const { resolvePreflightBinaryPath } = await import('../../team/cli-detection.js');
-  const { buildTeamStartupPreview } = await import('../../team/startup-preview.js');
   const { loadTeamRoutingState } = await import('../../team/routing-state.js');
   const config = {
     teamName,
@@ -831,8 +844,7 @@ async function printTeamStartupDryRun(
     resolveLeaderBranch,
     routing: await loadTeamRoutingState(cwd),
   });
-  const preview = buildTeamStartupPreview(config, plan);
-  console.log(parsed.json ? JSON.stringify(preview) : JSON.stringify(preview, null, 2));
+  return { config, plan };
 }
 
 // The leader's ANTHROPIC_API_KEY reaches Claude workers only when it is named in
@@ -874,6 +886,24 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
 
   const rolePromptOptions = await collectStartRolePromptOptions(parsed);
 
+  // The spend ceiling (OMC_SPEND_CEILING_*) admits the start with one launch bound per worker, for the agent types the runtime
+  // starts (team.roleRouting can send a worker to another CLI). The reservation is alive from its admission and is released when
+  // the start fails or when the team is shut down (shutdownTeamV2).
+  const { admitTeamStartOf, releaseTeamStartOf } = await import('../../features/usage-ledger/index.js');
+  // The reservation lives in the pool of the repo root (the hook reads it there, as in the shutdown below), and it is keyed by the
+  // team's own state root: the canonical OMC root of the directory the team state is written under, the same root the shutdown
+  // computes. A directory with another state root never releases it.
+  const stateRoot = getOmcRoot(replanStateAnchor(cwd));
+  const launchStateRoot = canonicalTeamOmcRoot(cwd);
+  const { plan } = await startupPlanOf(parsed, tasks, effectiveWorkerCount, launchTeamName, cwd);
+  const spend = await admitTeamStartOf(stateRoot, {
+    agentTypes: [...plan.startupAssignments.values()].map((assignment) => assignment.agentType),
+    teamName: launchTeamName,
+    teamStateRoot: launchStateRoot,
+  });
+  if (!spend.ok) throw new Error(spend.reason);
+  for (const warning of spend.warnings) console.error(warning);
+
   let runtime: Awaited<ReturnType<typeof startTeamV2>>;
   try {
     runtime = await startTeamV2({
@@ -888,6 +918,10 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
       ...(parsed.autoMerge ? { autoMerge: true } : {}),
     });
   } catch (error) {
+    // Only this start's reservation: a parallel start of the same team name may be running.
+    if (spend.startId) {
+      await releaseTeamStartOf(stateRoot, { teamStateRoot: launchStateRoot, teamName: launchTeamName, startId: spend.startId });
+    }
     // A provider that exits before it reports started aborts the start; its error names a fixed code.
     printProviderErrorHints([/\bprovider_error=([a-z0-9_]+)/.exec(String((error as Error)?.message ?? error))?.[1]]);
     throw error;
@@ -1036,6 +1070,10 @@ async function handleTeamShutdown(teamName: string, cwd: string, force: boolean)
   
   // If team doesn't exist, report cleanly without error (like team status)
   if (!config) {
+    // With the state gone, no shutdown is left to release the team's spend reservation.
+    const { releaseTeamStartOf } = await import('../../features/usage-ledger/index.js');
+    // The team state is not under this directory: only the reservation of the state root of this directory is released.
+    await releaseTeamStartOf(getOmcRoot(replanStateAnchor(cwd)), { teamStateRoot: canonicalTeamOmcRoot(cwd), teamName });
     console.log(`No team state found for ${teamName}`);
     return;
   }

@@ -269,15 +269,15 @@ SKILL.md does this directly (not delegated):
 
 ### Step 9 — Record & Visualize
 
-1. Write iteration history to `<self-improve-root>/state/iteration_history/round_{n}.json`
+1. Write `<self-improve-root>/state/iteration_history/round_{n}.json`
 2. Update `<self-improve-root>/state/agent-settings.json`:
-   - Increment `iterations` by 1
-   - If winner AND improvement exceeds `plateau_threshold` (`abs(new_score - best_score) >= plateau_threshold`): update `best_score`, reset `plateau_consecutive_count = 0`, reset `circuit_breaker_count = 0`
-   - If winner AND improvement below threshold (`abs(new_score - best_score) < plateau_threshold`): update `best_score` if better, increment `plateau_consecutive_count += 1`, reset `circuit_breaker_count = 0`
-   - If no winner (all rejected, all failed, or all regressed): increment `circuit_breaker_count += 1` (do NOT increment `plateau_consecutive_count` — plateau tracks stagnating wins, not failures)
-3. Append to `<self-improve-root>/tracking/raw_data.json` (one entry per candidate)
-4. Run `python3 {skill_dir}/scripts/plot_progress.py --tracking-dir <self-improve-root>/tracking` for visualization
-5. Archive plans: copy current round plans to `state/plan_archive/round_{n}/`
+   - `iterations += 1`
+   - Winner, `abs(new_score - best_score) >= plateau_threshold`: set `best_score`, reset `plateau_consecutive_count = 0` and `circuit_breaker_count = 0`
+   - Winner, `abs(new_score - best_score) < plateau_threshold`: set `best_score` if better, `plateau_consecutive_count += 1`, reset `circuit_breaker_count = 0`
+   - No winner (all rejected, failed or regressed): increment `circuit_breaker_count`; do NOT increment `plateau_consecutive_count` (plateau tracks stagnating wins, not failures)
+3. Append `<self-improve-root>/tracking/raw_data.json` (one per candidate)
+4. Plot: `python3 {skill_dir}/scripts/plot_progress.py --tracking-dir <self-improve-root>/tracking`
+5. Archive round plans: `state/plan_archive/round_{n}/`
 
 ### Step 10 — Cleanup
 

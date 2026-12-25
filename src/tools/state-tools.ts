@@ -380,6 +380,7 @@ function isConvergedCandidateActiveForSession(mode: StateToolMode, root: string,
   }
   return canClearStateForSession(raw, sessionId);
 }
+
 function emergencyRecoveryOptionsForProject(mode: StateToolMode, path: string, root: string): { authorizeState: (state: Record<string, unknown>) => boolean } | undefined {
   if (mode !== 'autopilot' || !isSharedHomeAutopilotCandidate(path, root)) return undefined;
   return { authorizeState: (state) => isStateCandidateForProject(mode, path, state, root) };

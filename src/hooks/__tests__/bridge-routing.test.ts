@@ -1109,14 +1109,14 @@ $ ultrawork search the codebase`,
       }
     });
 
-    it.each(['/ask muse', '/oh-my-claudecode:ask muse', '/ask copilot', '/oh-my-claudecode:ask copilot'])('does not arm modes for keywords inside %s payloads', async (command) => {
+    it.each(['/ask muse', '/oh-my-claudecode:ask muse', '/ask copilot', '/oh-my-claudecode:ask copilot', '/ask opencode', '/ask blackbox', '/ask openhands'])('does not arm modes for keywords inside %s payloads', async (command) => {
       const tempDir = mkdtempSync(join(tmpdir(), 'bridge-routing-ask-muse-'));
       try {
         execFileSync('git', ['init'], { cwd: tempDir, stdio: 'pipe' });
         const sessionId = 'ask-muse-session';
         const result = await processHook('keyword-detector', {
           sessionId, directory: tempDir,
-          prompt: `${command} ralplan ralph ultrawork autopilot review`,
+          prompt: `${command} code review ralplan ralph ultrawork autopilot`,
         });
         expect(result.continue).toBe(true);
         expect(result.message).toBeUndefined();

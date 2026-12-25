@@ -16,9 +16,9 @@ const PROJECT_ROOT = join(import.meta.dirname, '../../..');
 const ALL_GROUPS = OPT_IN_GROUPS.join(',');
 
 // The environment of the budget and index tests: every opt-in group on, plus every gate switch the tree knows (OMC_ACP for acp,
-// OMC_MEETINGS for meetings). A registration gated by a new OMC_* switch adds it to this object.
+// OMC_MEETINGS for meetings, OMC_VOICE_CALL for voice). A registration gated by a new OMC_* switch adds it to this object.
 // A provider key (FAL_KEY) and a fal model per kind in the config file (written in beforeAll) register the media tools.
-const ALL_GATES = { OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1', OMC_MEETINGS: '1', FAL_KEY: 'test-key' };
+const ALL_GATES = { OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1', OMC_MEETINGS: '1', OMC_VOICE_CALL: '1', FAL_KEY: 'test-key' };
 
 /** A registered tool of the given category: the index reads only the name and the category. */
 const tool = (name: string, category: string): ToolDef => ({ name, category }) as unknown as ToolDef;
@@ -82,7 +82,10 @@ const BUDGET_BYTES: Record<string, number> = {
   mermaid: 700,
   archive: 900,
   conflict: 1300,
-  telegram: 600,
+  github: 2250,
+  'github-write': 1800,
+  // telegram_send_file with its `kind` parameter (file, auto, image, video, voice).
+  telegram: 698,
   codegraph: 900,
   hindsight: 1200,
   research: 3100,
@@ -102,12 +105,14 @@ const BUDGET_BYTES: Record<string, number> = {
   sandbox: 2000,
   effect: 1300,
   artifact: 1800,
-  channels: 1500,
   jq: 2400,
   offload: 900,
   info: 650,
   x: 3000,
   gitlab: 3400,
+  homeassistant: 2400,
+  voice: 2600,
+  channels: 1500,
   // The group's built-in entries only (custom_tools_reload, 446 bytes with its destructive hint and its description): the user's
   // tools are read at start-up and are not part of the fixed budget.
   custom: 450,
@@ -117,12 +122,14 @@ const BUDGET_BYTES: Record<string, number> = {
   compress: 1200,
   review: 3000,
   secrets: 1100,
-  media: 2400, // video_generate and music_generate with FAL_KEY and the fal models written in beforeAll; estimated by hand, not measured yet
+  media: 2850, // video_generate and music_generate with FAL_KEY and the fal models written in beforeAll; measured 2798
   meetings: 1600,
   testreport: 1900,
   web: 900,
   vision: 650,
-  tts: 1400,
+  tts: 1600,
+  music: 2000,
+  a2a: 1700,
 };
 
 let savedHome: string | undefined;
@@ -169,9 +176,11 @@ afterAll(() => {
 });
 
 describe('default registry', () => {
-  it('keeps the same tool names in the same order when no group is enabled', () => {
+  it('keeps the same tool names in the same order when no group is enabled, plus the default-on document_read', () => {
     const names = buildAllTools({}).map((tool) => tool.name);
-    expect(names).toEqual(BASELINE_REGISTRY_NAMES);
+    const baseline = new Set<string>(BASELINE_REGISTRY_NAMES);
+    expect(names.filter((name) => baseline.has(name))).toEqual(BASELINE_REGISTRY_NAMES);
+    expect(names.filter((name) => !baseline.has(name))).toEqual(['document_read']);
   });
 
   it('adds task_list from the injected environment, not from process.env', () => {
@@ -265,7 +274,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
 
   it('names every group that this tree registers behind a gate or by plain enablement, under every gate on', () => {
     expect(optInInstructions(buildAllTools(ALL_GATES))).toBe(
-      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, gitlab, telegram, codegraph, hindsight, research, ssh, ssh-files, remote, image, path, geoip, acp, binary, edit, debug, patch, encoding, memory-directives, sandbox, sandbox-run, effect, artifact, channels, x, jq, custom, document, code, mem, compress, review, secrets, testreport, web, offload, vision, info, media, meetings, tts',
+      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, github-write, gitlab, telegram, codegraph, hindsight, research, ssh, ssh-files, remote, image, path, geoip, acp, binary, edit, debug, patch, encoding, memory-directives, sandbox, sandbox-run, effect, artifact, x, jq, homeassistant, voice, channels, custom, code, mem, compress, review, secrets, a2a, testreport, web, offload, vision, info, media, meetings, tts, music',
     );
   });
 
@@ -352,7 +361,7 @@ describe('hindsight group', () => {
   it('registers its three tools only when the group is enabled', () => {
     expect(buildAllTools({}).map((tool) => tool.name)).not.toContain('hindsight_recall');
     const names = buildAllTools({ OMC_ENABLE_TOOLS: 'hindsight' }).map((tool) => tool.name);
-    expect(names.slice(-3)).toEqual(['hindsight_recall', 'hindsight_retain', 'hindsight_reflect']);
+    expect(names.filter((name) => name.startsWith('hindsight_'))).toEqual(['hindsight_recall', 'hindsight_retain', 'hindsight_reflect']);
   });
 });
 

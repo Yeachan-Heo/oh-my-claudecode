@@ -435,7 +435,7 @@ describe("Telegram voice messages with OMC_CHANNELS_OPS=1", () => {
     expect(mockSendToPane).not.toHaveBeenCalled();
     expect(state.telegramLastUpdateId).toBe(10);
 
-    await reply.drainIngressQueue(daemonConfig(), state);
+    await reply.drainIngressQueue(daemonConfig(), state, new reply.RateLimiter(60));
 
     expect(mockSendToPane).toHaveBeenCalledTimes(1);
     expect(mockSendToPane.mock.calls[0][1]).toContain("[voice] list the files");

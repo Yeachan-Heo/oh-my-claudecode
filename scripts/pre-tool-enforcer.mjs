@@ -28,8 +28,8 @@ import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
 import { evaluateForceAgentDelegation } from './lib/force-agent-delegation-preflight.mjs';
 import { evaluateReadBudget, evaluateReadHistoryContext, skeletonMayShow } from './lib/read-budget-preflight.mjs';
-import { fileObservationRows, HISTORY_CONTEXT_BYTES, timelineText } from './lib/read-gate-history.mjs';
 import { readDedupDenial } from './lib/read-dedup.mjs';
+import { fileObservationRows, HISTORY_CONTEXT_BYTES, timelineText } from './lib/read-gate-history.mjs';
 import { writeReadSkeleton } from './lib/code-skeleton.mjs';
 import { projectRootOf, resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
 import { readStdin } from './lib/stdin.mjs';
@@ -42,17 +42,18 @@ import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
 import { isSkillVisibleToUser } from './lib/skill-entitlements.mjs';
 import { bundledSkillKey, resolveSkillStatesFailOpen, skillStateDenialReason, skillStateOf, skillStatesEnabled } from './lib/skill-states.mjs';
 import { matchesOmcCliSubcommand } from './lib/omc-cli-match.mjs';
-import { isJevAppliedLogEnabled, isJevShadowOptedIn, jevModeFor, jevNoulOf, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
+import { isJevAppliedLogEnabled, isJevShadowOptedIn, jevModeFor, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { pointerSecretPath } from './lib/jev-pointer-secret-path.mjs';
-import { agentLimit, poolDir, poolEnabled, readPoolState, refusalText, reserveAgent, writePoolRow } from './lib/jev-pool.mjs';
-import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
+import { agentLimit, agentPoolActive, poolDir, poolEnabled, readPoolState, refusalText, reserveAgent, writePoolRow } from './lib/jev-pool.mjs';
+import { formatSpendReason, invalidCeilingsOf, measureSpend, spendMode, spendPolicy, spendReason } from './lib/spend-admission.mjs';
+import { isTransparentLoopbackProxyUrl, isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { isJevLogContextEnabled, isJevRowTelemetryEnabled, JEV_ROW_NO_ANSWER, jevLogContextOf, resolveExcerptChars, resolveJevLogMaxBytes, rotateJevLog } from './jev-resolve.mjs';
 import { denialMarker, denialStateFileName, isDenialSwitchOn, registerDenial } from './lib/jev-denial-counter.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { agentPointerBlock } from './lib/code-pointers.mjs';
 import { recordTurnTool } from './lib/plan-turn-guard.mjs';
-import { evaluateRoleToolCall, roleBashAllowedSummary, roleBashGuardMode, roleBashGuardRoles, roleGuardsTool } from './lib/role-bash-guard.mjs';
+import { canonicalTeamRole, DEFAULT_ROLE_BASH_GUARD_ROLES, evaluateRoleToolCall, parseRoleBashRoles, roleBashAllowedSummary, roleBashGuardMode, roleBashGuardRoles, roleGuardsTool } from './lib/role-bash-guard.mjs';
 import { bashInterceptRules, denyBashCommand, interceptCoveredCommands, rewriteBashCommand } from './lib/bash-intercept.mjs';
 import { openContentRules, preToolContentDecision } from './lib/content-rules.mjs';
 import { injectionScanEnabled, injectionVerdict } from './lib/injection-scan.mjs';
@@ -65,12 +66,12 @@ import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-
 import { writeDeckEntry } from './lib/deck-events.mjs';
 import { hookIntegrityMode, integrityStateDir } from './lib/hook-integrity.mjs';
 import { SANDBOX_TOOL_PATTERN, sandboxImportDenial, sandboxRuns } from './lib/sandbox-guard.mjs';
+import { rewriteBashCommand as rtkRewriteBashCommand } from './lib/rtk-rewrite.mjs';
 import { isToolGroupEnabled } from './lib/tool-groups.mjs';
 import { evaluateSecretSubagentCall, isCodexPreToolUse, loadSecretCommandRules, secretDenyOutput, secretSandboxDeny, withSecretCommand } from './lib/secret-hook.mjs';
 import { hasPlanId, ultragoalPlanDir, ultragoalPlanTerminal } from './lib/ultragoal-plan.mjs';
 import { evaluateEffectGuard } from './lib/effect-guard.mjs';
 import { skillCuratorLockDeny } from './lib/skill-curator-lock.mjs';
-import { rewriteBashCommand as rtkRewriteBashCommand } from './lib/rtk-rewrite.mjs';
 import { editFileTargets, isEditFileTool } from './lib/edit-file-targets.mjs';
 import { isBroadDirectory } from './lib/broad-directory.mjs';
 import { checkedOutBranch, claimFile, fileClaimWarning, fileLocksOn, markFileClaimWarned } from './lib/file-edit-claims.mjs';
@@ -167,7 +168,7 @@ function isNonClaudeProviderEnv(forNamedGate = false) {
     if (modelId && !modelId.toLowerCase().includes('claude')) return true;
   }
   const baseUrl = process.env.ANTHROPIC_BASE_URL || '';
-  if (baseUrl && !isAnthropicBaseUrl(baseUrl) && !isAccountPoolGateway(baseUrl)) return true;
+  if (baseUrl && !isAnthropicBaseUrl(baseUrl) && !isAccountPoolGateway(baseUrl) && !isTransparentLoopbackProxyUrl(baseUrl)) return true;
   return isConfigForceInheritProxyEnv();
 }
 // The loopback gateway of the account pool counts as Anthropic: OMC_ACCOUNT_POOL=anthropic, the port of OMC_ALLOW_LOOPBACK_PROXY_PORT and
@@ -859,8 +860,6 @@ function shouldWarnForSlopFallbackLanguage(data, toolName, inspectedText) {
 
 // --- Jev script-side shadow points ---
 
-const SLOP_WARNING_QUESTIONS = JEV_POINTS['slop-warning'].variants.script.questionSets[0];
-
 const MODEL_ROUTING_QUESTIONS_BASE = JEV_POINTS['model-routing'].variants.script.questionSets[0];
 
 // OMC_JEV_MODEL_ROUTING_HINTS=1 adds two sentences to the effort question and a clause to
@@ -965,38 +964,6 @@ function effortFromScore(score, maxEffort) {
   const fraction = score - below;
   const index = fraction < 0.5 ? below : fraction > 0.5 ? below + 1 : below % 2 === 0 ? below : below + 1;
   return capEffort(EFFORT_LEVELS[index], maxEffort);
-}
-
-// OMC_JEV_SLOP_WARNING_APPLY=1 lets the active `slop-warning` answer decide whether the
-// warning is shown. Off by default: the heuristic decides and the answer is only logged.
-function isSlopWarningApplyEnabled(env = process.env) {
-  return ['1', 'true'].includes(String(env.OMC_JEV_SLOP_WARNING_APPLY ?? '').trim().toLowerCase());
-}
-
-// Probability of "yes" at or above which the active answer warns. Default 0.8;
-// OMC_JEV_SLOP_WARNING_THRESHOLD overrides it with a number above 0 up to 1.
-const DEFAULT_SLOP_WARNING_THRESHOLD = 0.8;
-
-function resolveSlopWarningThreshold(env = process.env) {
-  const raw = String(env.OMC_JEV_SLOP_WARNING_THRESHOLD ?? '').trim();
-  if (!raw) return DEFAULT_SLOP_WARNING_THRESHOLD;
-  const value = Number(raw);
-  if (Number.isFinite(value) && value > 0 && value <= 1) return value;
-  if (env.OMC_JEV_QUIET !== '1') {
-    console.error('[jev] slop-warning: OMC_JEV_SLOP_WARNING_THRESHOLD=' + raw.slice(0, 40) + ' is not a number above 0 up to 1; using ' + DEFAULT_SLOP_WARNING_THRESHOLD);
-  }
-  return DEFAULT_SLOP_WARNING_THRESHOLD;
-}
-
-function recordSlopWarningShadow(toolName, toolInput, warned, permissionMode, waitForAnswer) {
-  return recordJevShadow({
-    point: 'slop-warning',
-    state: { toolName, toolInput },
-    questions: SLOP_WARNING_QUESTIONS,
-    heuristic: warned,
-    permissionMode,
-    waitForAnswer,
-  });
 }
 
 const MODEL_ROUTING_METADATA_MAX_CHARS = 500;
@@ -1661,31 +1628,12 @@ function generateSlopWarning(data, toolName) {
   const inspectedText = collectStringValues(toolInput)
     .concat(collectStringValues(promptLikeFields))
     .join('\n');
-  let warned = shouldWarnForSlopFallbackLanguage(data, toolName, inspectedText);
-  let appliedAction = null;
-  // The heuristic inspects only SLOP_RISK_TOOL_NAMES, so only their calls wait for and take the active answer.
-  const applyAnswer = isSlopWarningApplyEnabled() && SLOP_RISK_TOOL_NAMES.has(toolName);
-  const jevResult = recordSlopWarningShadow(toolName, toolInput, warned, data.permission_mode, applyAnswer);
-  if (applyAnswer) {
-    // Only an active answer decides; shadow, degraded and missing answers keep the heuristic.
-    const noul = jevNoulOf(jevResult, 'slop_advisory');
-    if (noul !== undefined) {
-      const activeWarning = noul >= resolveSlopWarningThreshold();
-      if (activeWarning !== warned) {
-        appliedAction = {
-          action: { from: warned ? 'warn' : 'none', to: activeWarning ? 'warn' : 'none', noul },
-        };
-      }
-      warned = activeWarning;
-    }
-  }
-  if (!warned) return { warning: '', appliedAction };
+  if (!shouldWarnForSlopFallbackLanguage(data, toolName, inspectedText)) return '';
 
-  const warning = '[SLOP WARNING] Detected fallback/workaround language in this tool input. ' +
+  return '[SLOP WARNING] Detected fallback/workaround language in this tool input. ' +
     'Do not make potential slop: avoid ad-hoc fallback layers, workaround shims, or environment-specific patches unless explicitly justified. ' +
     'For architecture concerns, consult the architect for a concrete design first. ' +
     'If this seems environment-specific, ask the user to confirm constraints before proceeding.';
-  return { warning, appliedAction };
 }
 
 function combineHookMessages(...messages) {
@@ -3100,11 +3048,26 @@ function withHandoffContext(output) {
 // no denial path needs to give one back. The SubagentStart, SubagentStop and PostToolUseFailure hooks commit or
 // release the reservation. A read error of the pool state never refuses (fail-open).
 let poolPending = null; // set by evaluateAgentPool when the occupancy check passed: what settlePoolReservation reserves
-function evaluateAgentPool(toolName, data, stateDir) {
+// The spend ceiling (scripts/lib/spend-admission.mjs, OMC_SPEND_CEILING_TOKENS or OMC_SPEND_CEILING_USD) is measured here, once the
+// call passed the occupancy check, and admitted under the pool lock in settlePoolReservation. With the ceiling on, the reservations
+// are kept even with the pool off, and the occupancy limit counts only with the pool on.
+// A ceiling variable set to a value that is not a positive number: a refusal in hard mode, a warning in soft mode.
+function invalidCeilingNote(invalid, stateDir) {
+  if (invalid.length === 0) return {};
+  const reason = spendReason('spend_ceiling_invalid', { name: invalid[0] });
+  return spendMode(process.env) === 'hard' ? { refuse: reason, stateDir } : { warn: reason, stateDir };
+}
+
+function evaluateAgentPool(toolName, data, stateDir, omcRoot) {
   poolPending = null;
-  if (!poolEnabled()) return null;
+  const invalid = invalidCeilingsOf(process.env);
+  if (!agentPoolActive()) {
+    if (invalid.length > 0) poolPending = { ...invalidCeilingNote(invalid, stateDir), reserve: false };
+    return null;
+  }
+  const policy = spendPolicy(process.env);
   const dir = poolDir(process.env, stateDir);
-  const limit = agentLimit();
+  const limit = poolEnabled() ? agentLimit() : 0;
   const toolInput = data && typeof data === 'object' ? (data.tool_input ?? data.toolInput) : undefined;
   const sessionId = typeof data?.session_id === 'string' ? data.session_id : '';
   const toolUseId = typeof data?.tool_use_id === 'string' ? data.tool_use_id : '';
@@ -3126,8 +3089,33 @@ function evaluateAgentPool(toolName, data, stateDir) {
   if (decision === 'deny') {
     return { continue: true, hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: `[AGENT POOL] ${refusalText(occupied, limit)}` } };
   }
-  if (decision === 'allow') poolPending = { dir, sessionId, toolUseId, subagentType, label, toolName, stateDir };
+  // An unreadable pool still goes to settlePoolReservation under a ceiling: there the spend admission fails closed.
+  if (decision === 'allow' || (decision === 'unreadable' && policy !== null)) {
+    const spend = policy === null ? null : measureLaunchSpend(policy, omcRoot, data);
+    poolPending = { dir, sessionId, toolUseId, subagentType, label, toolName, stateDir, spend, reserve: true, ...invalidCeilingNote(invalid, stateDir) };
+  }
   return null;
+}
+
+// The spend of the window for one launch: the session transcript is read into the ledger first. A transcript that is missing or unreadable is not zero spend.
+function measureLaunchSpend(policy, omcRoot, data) {
+  const transcriptPath = typeof data?.transcript_path === 'string' && data.transcript_path ? data.transcript_path : null;
+  let measured;
+  try {
+    measured = transcriptPath === null
+      ? { error: 'spend_measurement_unreadable' }
+      : measureSpend({ stateRoot: omcRoot, policy, sessionId: typeof data?.session_id === 'string' ? data.session_id : null, transcriptPath, env: process.env });
+  } catch {
+    measured = { error: 'spend_measurement_unreadable' };
+  }
+  return { ...policy, observed: measured.error ? { error: measured.error, model: measured.model ?? null, name: measured.name ?? null } : measured.observed };
+}
+
+// Adds a text to the additionalContext of an allow output (a soft launch without a bound is admitted with a warning).
+function withAdditionalContext(output, text) {
+  const hookSpecificOutput = output?.hookSpecificOutput ?? { hookEventName: 'PreToolUse' };
+  const prior = typeof hookSpecificOutput.additionalContext === 'string' && hookSpecificOutput.additionalContext ? `${hookSpecificOutput.additionalContext}\n` : '';
+  return { ...output, hookSpecificOutput: { ...hookSpecificOutput, additionalContext: `${prior}${text}` } };
 }
 
 // True when the hook output refuses the call: a deny decision, or the shapes that end in one (continue false, a block decision).
@@ -3142,15 +3130,30 @@ function settlePoolReservation(output, input) {
   const pending = poolPending;
   poolPending = null;
   if (!pending || outputDeniesCall(output)) return output;
+  if (pending.refuse) return spendDenial(pending.refuse, input, pending.stateDir);
+  if (pending.warn) output = withAdditionalContext(output, pending.warn);
+  if (!pending.reserve) return output;
   try {
-    const result = reserveAgent({ dir: pending.dir, sessionId: pending.sessionId, toolUseId: pending.toolUseId, subagentType: pending.subagentType, label: pending.label });
+    const result = reserveAgent({ dir: pending.dir, sessionId: pending.sessionId, toolUseId: pending.toolUseId, subagentType: pending.subagentType, label: pending.label, spend: pending.spend });
+    if (result.ok === false && result.spend) {
+      writePoolRow(pending.dir, { tool_name: pending.toolName, session_id: pending.sessionId || null, tool_use_id: pending.toolUseId || null, subagent_type: pending.subagentType, alive: result.alive, pending: result.occupied - result.alive, occupied: result.occupied, limit: result.limit, decision: 'deny', spend_code: result.spend.code });
+      return spendDenial(formatSpendReason(result.spend, pending.spend.unit), input, pending.stateDir);
+    }
     if (result.ok === false) {
       writePoolRow(pending.dir, { tool_name: pending.toolName, session_id: pending.sessionId || null, tool_use_id: pending.toolUseId || null, subagent_type: pending.subagentType, alive: result.alive, pending: result.occupied - result.alive, occupied: result.occupied, limit: result.limit, decision: 'deny' });
       const reason = denialReasonWithCounter('agent-pool', `[AGENT POOL] ${refusalText(result.occupied, result.limit)}`, input, pending.stateDir);
       return { continue: true, hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } };
     }
-  } catch { /* an I/O failure: allow without a reservation (fail-open) */ }
+    if (result.warning) return withAdditionalContext(output, spendReason(result.warning, {}, pending.spend.unit));
+  } catch {
+    // An I/O failure allows the call without a reservation (fail-open), but a launch under a spend ceiling is refused: its spend is unknown.
+    if (pending.spend !== null) return spendDenial(spendReason('spend_measurement_unreadable'), input, pending.stateDir);
+  }
   return output;
+}
+
+function spendDenial(reason, input, stateDir) {
+  return { continue: true, hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: denialReasonWithCounter('agent-pool', reason, input, stateDir) } };
 }
 
 // The named-only Jev point `delegation` (OMC_JEV=delegation, delegation:shadow or delegation:active; `all` never enables it,
@@ -3849,24 +3852,23 @@ function runsBaselineStore(src, depth = 0, heredocBody = false) {
 }
 
 // Hook integrity (OMC_HOOK_INTEGRITY=warn|enforce): the baseline directory <integrityStateDir()>/hook-integrity is written by the hooks
-// and by omc hook-integrity only. A write tool call, or a Bash or Monitor command, that writes into that directory, into one of its parents (rm -rf
-// of the state root) or by a wildcard that matches one of them is refused. So is a command with a target the scanner cannot place
+// and by omc hook-integrity only. A write tool call, or a Bash command, that writes into that directory, into one of its parents (rm -rf
+// of the state root) or by a wildcard that matches one of them is refused. So is a Bash command with a target the scanner cannot place
 // (a variable, ~user, a relative path after a cd it cannot follow) when it names the baseline or .omc. Fail-open: an error gives no refusal.
 async function evaluateHookIntegrityGuard(toolName, data, directory) {
-  const shell = isShellCommandCall(toolName, data?.tool_input ?? data?.toolInput);
-  if (!hookIntegrityMode(process.env) || (!shell && !isWriteTool(toolName))) return null;
+  if (!hookIntegrityMode(process.env) || (toolName !== 'Bash' && !isWriteTool(toolName))) return null;
   try {
     const cwd = typeof data?.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
     const baselineDir = join(integrityStateDir(), 'hook-integrity');
-    const command = shell ? (data?.tool_input?.command ?? data?.toolInput?.command) : null;
+    const command = toolName === 'Bash' ? (data?.tool_input?.command ?? data?.toolInput?.command) : null;
     const scanned = typeof command === 'string' ? bashWriteTargets(tokenizeBash(command), { cwd, judge: integrityJudge }) : [];
-    const paths = shell
+    const paths = toolName === 'Bash'
       ? scanned.filter((target) => !target.unread).map((target) => target.path)
       : absoluteWriteTargets(toolName, data, cwd).map((target) => target.path);
     const inside = paths.some((path) => overlapsBaseline(path, baselineDir));
     const unreadNamed = scanned.some((target) => target.unread || !isAbsolute(target.path) || target.path.includes('\u0000'))
       && /hook-integrity|\.omc/.test(command);
-    // `omc hook-integrity store` replaces the baseline from the current files, so a command that runs it is refused too.
+    // `omc hook-integrity store` replaces the baseline from the current files, so a Bash command that runs it is refused too.
     const storesBaseline = typeof command === 'string' && runsBaselineStore(command);
     if (!inside && !unreadNamed && !storesBaseline) return null;
     return {
@@ -3912,8 +3914,7 @@ function editWriteTargets(toolName, data) {
 // `stateRoot` is the state root of the hook (resolveOmcStateRoot). Fail-open: an error gives no refusal.
 async function evaluateTddHardening(toolName, data, directory, stateRoot) {
   if (!tddStateOn(process.env) || process.env.OMC_TDD_GUARD_HARDEN !== '1') return null;
-  const toolInput = data.tool_input ?? data.toolInput;
-  if (!isShellCommandCall(toolName, toolInput) && !isTddWriteCall(toolName, toolInput)) return null;
+  if (toolName !== 'Bash' && !isTddWriteCall(toolName, data.tool_input ?? data.toolInput)) return null;
   try {
     const rulesRoot = await resolveTddRulesRoot(directory);
     const guardCwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
@@ -3953,16 +3954,15 @@ async function evaluateTddGuard(toolName, data, directory, stateRoot) {
     // offload_task with a target writes one file, so it is judged like a Write of that file. Only this gate reads it: the PostToolUse
     // hooks do not count it as a test edit.
     const [offloadTarget] = OFFLOAD_WRITE_TOOL.test(toolName) ? offloadTargetsOf(toolInput) : [];
-    const shell = isShellCommandCall(toolName, toolInput);
-    if (!shell && offloadTarget === undefined && !isTddWriteCall(toolName, toolInput)) return null;
+    if (toolName !== 'Bash' && offloadTarget === undefined && !isTddWriteCall(toolName, toolInput)) return null;
     const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
     const [writeTool, writeData] = offloadTarget === undefined
       ? [toolName, data]
       : ['Write', { tool_input: { file_path: resolve(offloadWriteRoot(cwd), offloadTarget) } }];
     const { rules, error: rulesError } = readTddRules(rulesRoot);
     if (rulesError !== null) appendGuardLogRow(data, toolName, stateDir, 'tdd-guard', { decision: 'rules-default', reason: rulesError });
-    // A Bash or Monitor command names every path its write targets name (the unread ones pass); a write call names its files (tddWriteTargets).
-    const sources = shell
+    // A Bash command names every path its write targets name (the unread ones pass); a write call names its files (tddWriteTargets).
+    const sources = toolName === 'Bash'
       ? bashWriteRels((data.toolInput || data.tool_input || {}).command, cwd).filter((rel) => isGuardedSource(rel, rules))
       : tddWriteTargets(writeTool, writeData, cwd).filter((rel) => isGuardedWrite(writeTool, rel, tddProjectRoot(cwd), rules));
     if (sources.length === 0) return null;
@@ -4040,6 +4040,42 @@ function evaluatePlanWriteGuard(toolName, data, directory, stateDir) {
       },
     };
   } catch { return null; }
+}
+
+// A team worker of a read role (OMC_TEAM_ROLE, set by the team launch) is judged by the read-only profile only when the launch guarded it
+// (OMC_TEAM_READ_GUARD=1: the guarded or probe switch, see isReadRoleGuarded). Under bypass the worker is not judged here. The team read
+// profile (src/team/worker-permissions.ts) cannot deny Edit or Bash in its flags: the host allow rules would then also refuse the protocol
+// write and the team API. So here Edit is allowed only under the worker's own directory, and Bash only as `omc team api` or a read-only
+// command. A refusal is written to role-bash-guard.jsonl, and so is a failure of the check, which refuses the call too. Returns a deny
+// output, null when the call passes, or undefined when this check does not judge the call.
+function evaluateTeamReadWorker(toolName, data, stateDir) {
+  if (process.env.OMC_TEAM_READ_GUARD !== '1') return undefined;
+  const role = canonicalTeamRole(String(process.env.OMC_TEAM_ROLE ?? '').trim());
+  if (role === '') return undefined;
+  const profile = parseRoleBashRoles(DEFAULT_ROLE_BASH_GUARD_ROLES).get(`oh-my-claudecode:${role}`);
+  if (profile !== 'readonly' || !roleGuardsTool(profile, toolName)) return undefined;
+  const workerName = String(process.env.OMC_TEAM_WORKER ?? '').split('/').pop();
+  const stateRoot = String(process.env.OMC_TEAM_STATE_ROOT ?? '').trim();
+  const ownWorkerDir = stateRoot && workerName ? join(stateRoot, 'workers', workerName) : undefined;
+  const base = { team_role: role.slice(0, 200), profile };
+  const deny = (reason) => ({
+    continue: true,
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'deny',
+      permissionDecisionReason: `[ROLE BASH] team worker ${role} runs with a read-only shell: ${reason}. Allowed: ${roleBashAllowedSummary(profile, interceptCoveredCommands(bashInterceptRules().rules))}.`,
+    },
+  });
+  try {
+    const verdict = evaluateRoleToolCall(profile, toolName, data.tool_input ?? data.toolInput, { teamApi: true, ownWorkerDir, cwd: typeof data.cwd === 'string' && data.cwd ? data.cwd : data.directory });
+    if (verdict.ok) return null;
+    appendGuardLogRow(data, toolName, stateDir, 'role-bash-guard', { ...base, decision: 'deny', reason: verdict.reason.slice(0, 300) });
+    return deny(verdict.reason);
+  } catch (error) {
+    const reason = String(error?.message ?? error).slice(0, 300);
+    appendGuardLogRow(data, toolName, stateDir, 'role-bash-guard', { ...base, decision: 'error', reason });
+    return deny(`the guard failed (${reason})`);
+  }
 }
 
 // The checks of the Bash tool for one bash command of a sandbox run that this hook makes: { deny } with the reason, or { notes } for the
@@ -4127,6 +4163,8 @@ async function evaluateSandboxGuard(toolName, data, stateDir, sessionGuard, dire
 // role in the map that the profile judges adds one row to role-bash-guard.jsonl: allow, would-deny (shadow) or deny (deny mode,
 // which refuses the call; a PowerShell call is only logged). Tools the profile does not judge, and calls without a listed agent_type, add no row.
 function evaluateRoleBashGuard(toolName, data, stateDir) {
+  const teamWorker = evaluateTeamReadWorker(toolName, data, stateDir);
+  if (teamWorker) return teamWorker;
   const mode = roleBashGuardMode();
   if (mode === 'off') return null;
   const agentType = typeof data?.agent_type === 'string' ? data.agent_type.trim() : '';
@@ -4134,7 +4172,7 @@ function evaluateRoleBashGuard(toolName, data, stateDir) {
   if (profile === undefined || !roleGuardsTool(profile, toolName)) return null;
   const base = { agent_type: agentType.slice(0, 200), profile };
   try {
-    const verdict = evaluateRoleToolCall(profile, toolName, data.tool_input ?? data.toolInput, typeof data.cwd === 'string' && data.cwd ? data.cwd : data.directory);
+    const verdict = evaluateRoleToolCall(profile, toolName, data.tool_input ?? data.toolInput, { cwd: typeof data.cwd === 'string' && data.cwd ? data.cwd : data.directory });
     if (verdict.ok) {
       appendGuardLogRow(data, toolName, stateDir, 'role-bash-guard', { ...base, decision: 'allow' });
       return null;
@@ -4314,16 +4352,23 @@ function evaluateAcpRunGuard(toolName, data, stateDir) {
 
 // The egress tools an off-record session refuses (docs/JEV.md, "Off-record sessions"). An MCP tool name is mcp__<server>__<tool>:
 // the tool is the part after the last "__". Hindsight has three tools, all with the hindsight_ prefix.
-const OFF_RECORD_EGRESS_TOOLS = new Set(['telegram_send_file', 'message_channel', 'room_send', 'artifact_publish', 'semantic_search', 'acp_run', 'effect_commit', 'generate_image', 'x_read', 'video_generate', 'music_generate', 'remote_task']);
+const OFF_RECORD_EGRESS_TOOLS = new Set(['telegram_send_file', 'message_channel', 'room_send', 'artifact_publish', 'semantic_search', 'external_memory_search', 'external_memory_get', 'external_memory_forget', 'acp_run', 'effect_commit', 'ha_call_service', 'generate_image', 'x_read', 'video_generate', 'music_generate', 'remote_task', 'github_publish', 'voice_call', 'tts', 'a2a_send', 'a2a_status', 'a2a_cancel']);
 function offRecordEgressToolName(toolName) {
   const name = String(toolName || '');
   return name.startsWith('mcp__') ? name.slice(name.lastIndexOf('__') + 2) : name;
+}
+// The voice_call actions that hand nothing to the call: get_status reads the local call store, and end_call hangs up, which stops
+// the audio of a call that is already running. end_call with text, a task or a pane is refused like every other action.
+function endsOrReadsVoiceCall(input) {
+  if (input?.action === 'get_status') return true;
+  return input?.action === 'end_call' && input.text === undefined && input.task === undefined && input.pane === undefined;
 }
 // The refusal of an egress tool call in an off-record session. The session is the one of the hook input (data.session_id), never
 // CLAUDE_CODE_SESSION_ID: an MCP server keeps the id it had at its start. Undefined when the call may go on.
 function offRecordEgressRefusal(data) {
   const tool = offRecordEgressToolName(data?.tool_name ?? data?.toolName);
   if (!OFF_RECORD_EGRESS_TOOLS.has(tool) && !tool.startsWith('hindsight_')) return undefined;
+  if (tool === 'voice_call' && endsOrReadsVoiceCall(data?.tool_input ?? data?.toolInput)) return undefined;
   const sessionId = typeof data?.session_id === 'string' ? data.session_id : typeof data?.sessionId === 'string' ? data.sessionId : '';
   // A marker that cannot be read counts as present, as in every other gate: the call is refused.
   if (!offRecordMarkedSync(sessionId)) return undefined;
@@ -4338,11 +4383,15 @@ function offRecordDenyOutput(data) {
 
 // Opt-in standing consents (OMC_STANDING_CONSENTS=1): the consent log is out of the model's reach. It sits in the Claude config
 // directory, which acceptEdits writes without a prompt, so a write there could grant a consent. The name is the one of
-// src/lib/standing-consents.ts. A write to the log (or a link to it), or a Bash, PowerShell or Monitor command that names
+// src/lib/standing-consents.ts. A write to the log (or a link to it), or a Bash, PowerShell or Monitor command, or a sandbox_run or sandbox_batch program of any language, that names
 // it in any letter case or runs `consent grant` (through any entry point, and by design also as text of another command),
 // is denied. These are name checks: a write that reaches the log without naming it (a glob, a variable, a script the model
 // writes and runs) is not caught. The log path is resolved as the kernel reaches it (walkKernelPath).
 const CONSENT_LOG_NAME = 'consents.jsonl';
+// The text names the consent log in any letter case, or runs `consent grant`.
+function namesConsentLog(text) {
+  return text.toLowerCase().includes(CONSENT_LOG_NAME) || /\bconsent\s+grant\b/i.test(text);
+}
 function evaluateConsentLogGuard(toolName, data, directory) {
   if (process.env.OMC_STANDING_CONSENTS !== '1') return null;
   try {
@@ -4355,7 +4404,10 @@ function evaluateConsentLogGuard(toolName, data, directory) {
       hit = writeTargetPaths(toolName, data, directory).some((target) => walkKernelPath(target, cwd)?.toLowerCase() === logPath.toLowerCase());
     } else if (toolName === 'Bash' || toolName === 'PowerShell' || toolName === 'Monitor') {
       const command = (data.tool_input ?? data.toolInput)?.command;
-      hit = typeof command === 'string' && (command.toLowerCase().includes(CONSENT_LOG_NAME) || /\bconsent\s+grant\b/i.test(command));
+      hit = typeof command === 'string' && namesConsentLog(command);
+    } else if (SANDBOX_TOOL_PATTERN.test(toolName)) {
+      // Each program of a sandbox call (bash, python or node) is text, read by the same rule.
+      hit = sandboxRuns(toolName, data.tool_input ?? data.toolInput).some((run) => namesConsentLog(run.code));
     }
     if (!hit) return null;
     return {
@@ -4547,7 +4599,7 @@ async function main() {
 
     // Opt-in agent pool (OMC_JEV_POOL=1): refuses Agent/Task calls over the ceiling before any Jev query.
     if (toolName === 'Task' || toolName === 'Agent') {
-      const poolDeny = evaluateAgentPool(toolName, data, stateDir);
+      const poolDeny = evaluateAgentPool(toolName, data, stateDir, omcRoot);
       if (poolDeny) {
         poolDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('agent-pool', poolDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
         emitPreToolUseOutput(poolDeny, data);
@@ -4790,18 +4842,32 @@ async function main() {
       const toolInput = data.tool_input ?? data.toolInput ?? {};
       let boundaryReason = null;
       try {
+        // A sandbox call is judged as the bash programs of its call: each command of a batch is one program, read on its own.
+        const isSandbox = SANDBOX_TOOL_PATTERN.test(toolName);
+        const commands = isSandbox
+          ? sandboxRuns(toolName, data.tool_input ?? data.toolInput).filter((run) => run.language === 'bash').map((run) => run.code)
+          : undefined;
+        const boundaryCall = isSandbox ? { toolName: 'Bash', toolInput: {}, commands } : { toolName, toolInput };
+        // The runner of a sandbox call works in the Git top-level of the server's directory, which the hook cannot read for certain:
+        // the call is judged in the session directory and in the project root (patchWriterRoot), and a denial in either one denies it.
+        const boundaryDirs = isSandbox ? [...new Set([directory, patchWriterRoot(directory)])] : [directory];
         if (lockOn(process.env)) {
           const sessionId = typeof data.session_id === 'string' && data.session_id !== '' ? data.session_id : undefined;
-          boundaryReason = publicBoundaryLockDenial({
-            toolName,
-            toolInput,
-            data,
-            cwd: typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory,
-            configPath,
-            snapshotPath: await publicBoundarySnapshotPath(directory, sessionId),
-          });
+          const snapshotPath = await publicBoundarySnapshotPath(directory, sessionId);
+          // Under the lock each bash program of a sandbox call is checked as a Bash call of its own.
+          const lockCalls = isSandbox
+            ? commands.map((command) => ({ toolName: 'Bash', toolInput: { command }, data: { ...data, tool_name: 'Bash', tool_input: { command } } }))
+            : [{ toolName, toolInput, data }];
+          const lockDirs = isSandbox ? boundaryDirs : [typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory];
+          for (const cwd of lockDirs) {
+            for (const lockCall of lockCalls) {
+              boundaryReason ??= publicBoundaryLockDenial({ ...lockCall, cwd, configPath, snapshotPath });
+            }
+          }
         }
-        boundaryReason ??= publicBoundaryDenial({ toolName, toolInput, cwd: directory, configPath });
+        for (const cwd of boundaryDirs) {
+          boundaryReason ??= publicBoundaryDenial({ ...boundaryCall, cwd, configPath });
+        }
       } catch (error) {
         if (!lockOn(process.env)) throw error;
         boundaryReason = '[PUBLIC BOUNDARY] the rules lock could not be checked, so the call is refused.';
@@ -4921,6 +4987,23 @@ async function main() {
           return;
         }
       } catch { /* fail-open */ }
+    }
+
+    // Opt-in delegate guard (OMC_DELEGATE=1): refuses send on level 1 and a hard block on every level. Loaded only when on.
+    if (process.env.OMC_DELEGATE === '1') {
+      const { delegateGuardDenial } = await import('./lib/delegate-guard.mjs');
+      const writeTargets = writeTargetPaths(toolName, data, directory);
+      const delegateReason = delegateGuardDenial(toolName, data, { cwd: directory, stateDir, env: process.env, writeTargets });
+      if (delegateReason) {
+        const reason = denialReasonWithCounter('delegate', delegateReason, data, stateDir);
+        if (reason !== null) {
+          emitPreToolUseOutput({
+            continue: true,
+            hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason },
+          }, data);
+          return;
+        }
+      }
     }
 
     // Opt-in automatic checkpoints and first-write turn saves (OMC_AUTO_CHECKPOINT=1, OMC_AUTO_COMMIT=1). Only calls that
@@ -5334,13 +5417,15 @@ async function main() {
     if (toolName === 'AskUserQuestion') {
       try {
         const questions = (data.toolInput || data.tool_input || {}).questions || [];
+        // The entry is a file: the stored secret literals (secret-mask.mjs) are masked in the question text.
+        const { loadSecretLiterals, maskStoredSecretsIn } = await import('./lib/secret-literals.mjs');
         writeDeckEntry({
           sessionId: data.session_id || data.sessionId || '',
           kind: 'question',
           toolName,
           toolUseId: data.tool_use_id || data.toolUseId || null,
           // One line per question: the operator's screen shows the first question first, and the reply matches its first line.
-          question: questions.map(q => q?.question || '').filter(Boolean).join('\n'),
+          question: maskStoredSecretsIn(questions.map(q => q?.question || '').filter(Boolean).join('\n'), loadSecretLiterals().literals),
           env: process.env,
         });
       } catch {
@@ -5552,9 +5637,7 @@ async function main() {
       }
     }
 
-    const { warning: slopWarning, appliedAction } = generateSlopWarning(data, toolName);
-    // A suppressed warning is applied as soon as it is decided; an added one only once it reaches the output.
-    if (appliedAction && appliedAction.action.to === 'none') recordJevApplied('slop-warning', appliedAction);
+    const slopWarning = generateSlopWarning(data, toolName);
     let message;
     let delegationHint = '';
     if (BUILT_IN_TASK_LIST_TOOL_NAMES.has(toolName)) {
@@ -5664,9 +5747,6 @@ async function main() {
       }
     }, data, 2);
     commitFileClaimWarnings();
-    if (slopWarning && appliedAction && appliedAction.action.to === 'warn') {
-      recordJevApplied('slop-warning', appliedAction);
-    }
   } catch (error) {
     // On error, always continue. A decision noted before the error is not applied, so it is not recorded either.
     pendingJevRouting = undefined;

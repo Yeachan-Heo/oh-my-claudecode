@@ -20,6 +20,11 @@ export interface AcpAgentSpec {
   args: string[];
   /** Extra environment variable names passed to the adapter on top of the base allowlist. */
   envAllow: string[];
+  /**
+   * Where the spec came from. Only a built-in adapter ('default') may receive a provider key from the secrets store; a spec read from
+   * the project's config ('project') never does.
+   */
+  origin: 'default' | 'user' | 'project';
 }
 
 export type PermissionPolicyName = 'approve-reads' | 'deny' | 'approve-all' | 'ask';
@@ -35,10 +40,10 @@ export interface AcpConfig {
 }
 
 const DEFAULT_AGENTS: Record<string, AcpAgentSpec> = {
-  claude: { command: 'npx', args: ['-y', '@agentclientprotocol/claude-agent-acp'], envAllow: [] },
-  codex: { command: 'npx', args: ['-y', '@agentclientprotocol/codex-acp'], envAllow: [] },
-  gemini: { command: 'npx', args: ['-y', '@google/gemini-cli', '--acp'], envAllow: [] },
-  opencode: { command: 'npx', args: ['-y', 'opencode-ai', 'acp'], envAllow: [] },
+  claude: { command: 'npx', args: ['-y', '@agentclientprotocol/claude-agent-acp'], envAllow: [], origin: 'default' },
+  codex: { command: 'npx', args: ['-y', '@agentclientprotocol/codex-acp'], envAllow: [], origin: 'default' },
+  gemini: { command: 'npx', args: ['-y', '@google/gemini-cli', '--acp'], envAllow: [], origin: 'default' },
+  opencode: { command: 'npx', args: ['-y', 'opencode-ai', 'acp'], envAllow: [], origin: 'default' },
 };
 
 /** Least to most permissive: a project file may choose a policy only at or below the user's. */
@@ -62,13 +67,13 @@ function readAcpSection(file: string): Record<string, unknown> {
   return parsed.acp ?? {};
 }
 
-function readAgents(acp: Record<string, unknown>): Record<string, AcpAgentSpec> {
+function readAgents(acp: Record<string, unknown>, origin: 'user' | 'project'): Record<string, AcpAgentSpec> {
   const agents: Record<string, AcpAgentSpec> = {};
   for (const [alias, entry] of Object.entries((acp.agents ?? {}) as Record<string, Partial<AcpAgentSpec>>)) {
     if (typeof entry?.command !== 'string' || entry.command === '') {
       throw new AcpError('ACP_CONFIG_INVALID', `acp.agents.${alias}.command must be a non-empty string`);
     }
-    agents[alias] = { command: entry.command, args: entry.args ?? [], envAllow: entry.envAllow ?? [] };
+    agents[alias] = { command: entry.command, args: entry.args ?? [], envAllow: entry.envAllow ?? [], origin };
   }
   return agents;
 }
@@ -87,8 +92,8 @@ export function loadAcpConfig(cwd: string): AcpConfig {
   const user = readAcpSection(userFile);
   // Outside git the project root is the home directory, which can also hold the user config: that one file is the user's only.
   const project = sameCanonicalPath(userFile, projectFile) ? {} : readAcpSection(projectFile);
-  const userAgents = readAgents(user);
-  const projectAgents = readAgents(project);
+  const userAgents = readAgents(user, 'user');
+  const projectAgents = readAgents(project, 'project');
   const known = new Set([...Object.keys(DEFAULT_AGENTS), ...Object.keys(userAgents)]);
   for (const alias of Object.keys(projectAgents)) {
     if (known.has(alias)) {

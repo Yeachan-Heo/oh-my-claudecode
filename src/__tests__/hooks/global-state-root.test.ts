@@ -3,7 +3,7 @@ import { mkdtempSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { getGlobalOmcStatePath, getGlobalOmcStateRoot } from '../../utils/paths.js';
-import { getGlobalOmcStatePath as getGlobalOmcStateRoot as getHookStateRoot } from '../../../scripts/lib/global-state-root.mjs';
+import { getGlobalOmcStateRoot as getHookStateRoot } from '../../../scripts/lib/global-state-root.mjs';
 
 const ENV_NAMES = ['HOME', 'USERPROFILE', 'OMC_HOME', 'XDG_STATE_HOME'] as const;
 

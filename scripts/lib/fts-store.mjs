@@ -16,7 +16,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { assertNoNestedQuantifier } from './regex-guard.mjs';
+import { assertNoNestedQuantifier } from './compress-rules-compile.mjs';
 import { loadSqliteEngine, sqliteErrorCode } from './sqlite-engine.mjs';
 
 const SCHEMA_VERSION = 2;
@@ -657,6 +657,35 @@ export function fetch(store, sha, { offset = 0, limit = DEFAULT_FETCH_LIMIT, pat
     if (!row) return null;
     return regex === null ? fetchChars(row, offset, limit) : fetchLines(row, regex, offset, limit, contextLines);
   });
+}
+
+function checkKind(kind) {
+  if (typeof kind !== 'string' || !KIND_PATTERN.test(kind)) throw new TypeError('kind must start with tool:, run: or doc:');
+}
+
+// A store_add document is one source per path, stored as `[<where>]` and a newline, then its text.
+
+/** Total bytes of the documents of one kind (`doc:<label>`), the `[path]` line not counted; 0 when there are none. Null for a null store or a damaged index. */
+export function kindBytes(store, kind) {
+  checkKind(kind);
+  if (!store) return null;
+  return run(store, null, (db) => db.prepare(
+    'SELECT COALESCE(SUM(bytes - length(CAST(substr(body, 1, instr(body, char(10))) AS BLOB))), 0) AS total FROM sources WHERE kind = ?',
+  ).get(kind).total);
+}
+
+/**
+ * The texts of the documents of one kind, oldest first, each without its `[path]` line; [] for none. Null for a null store or a
+ * damaged index. A document without its `[path]` line is an error.
+ */
+export function kindTexts(store, kind) {
+  checkKind(kind);
+  if (!store) return null;
+  return run(store, null, (db) => db.prepare('SELECT body FROM sources WHERE kind = ? ORDER BY created, id').all(kind).map(({ body }) => {
+    const end = body.indexOf('\n');
+    if (!body.startsWith('[') || end === -1) throw new Error(`a document of ${kind} has no [path] line`);
+    return body.slice(end + 1);
+  }));
 }
 
 // Deletes the sources older than the index's retention (none for a null retention). Returns the number of sources removed.

@@ -28,6 +28,9 @@ import { deepinitManifestTool } from '../tools/deepinit-manifest.js';
 import { wikiToolsFor } from '../tools/wiki-tools.js';
 import { wikiGraphTools } from '../tools/wiki-graph-tools.js';
 import { memoryGuardTools } from '../tools/memory-guard-tools.js';
+import { mediaMemoryTools } from '../tools/media-memory-tools.js';
+import { memoryUtilityTools } from '../tools/memory-utility-tools.js';
+import { externalMemoryToolsFor } from '../tools/external-memory-tools.js';
 import { skillsTools } from '../tools/skills-tools.js';
 import { taskListTool } from '../tools/task-list-tools.js';
 import { agentResultTool } from '../tools/agent-result-tools.js';
@@ -39,18 +42,21 @@ import { agentYieldTool } from '../tools/agent-yield-tools.js';
 import { wishCaptureTool } from '../tools/wish-tools.js';
 import { outputTools } from '../tools/output-tools.js';
 import { recallTools } from '../tools/recall-tools.js';
+import { stuckReportTool } from '../tools/stuck-tools.js';
+import { sessionResumeTool } from '../tools/session-history-tools.js';
 import { isSharedMemoryEnabled } from '../lib/shared-memory.js';
 import { TOOL_CATEGORIES, type ToolCategory } from '../constants/index.js';
 import { filterDisabledTools, tagCategory } from './disable-tools.js';
 import { OPT_IN_GROUPS } from '../../scripts/lib/tool-groups.mjs';
 import { getCustomTools } from '../tools/custom/state.js';
-import { buildCustomTools, buildOptInTools, outputToolsEnabled, type OptInEnv } from '../tools/opt-in-tools.js';
+import { buildCustomTools, buildDefaultOnTools, buildOptInTools, outputToolsEnabled, type OptInEnv } from '../tools/opt-in-tools.js';
 import { extManagerTools, getExtTools } from './ext-manager.js';
 import { isExtManagerEnabled } from '../installer/mcp-registry.js';
 import { musicGenerateTool, videoGenerateTool } from '../tools/media/tool.js';
 import { skillMcpTools } from './skill-mcp.js';
 import { z } from 'zod';
 import { zodToJsonSchema } from '../tools/zod-json-schema.js';
+import type { ToolMeta } from '../tools/types.js';
 import { desktopTools, desktopToolsEnabled } from '../tools/desktop/index.js';
 
 /** Minimal tool definition shape shared across all tool families. */
@@ -69,11 +75,13 @@ export interface ToolDef {
     idempotentHint?: boolean;
     openWorldHint?: boolean;
   };
+  _meta?: ToolMeta;
   schema: z.ZodRawShape | z.ZodObject<z.ZodRawShape>;
   /** A raw JSON Schema for a tool proxied from another server. ListTools sends it instead of schema. */
   inputSchema?: Record<string, unknown>;
   handler: (
     args: unknown,
+    options?: { signal?: AbortSignal },
   ) => Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }>;
 }
 
@@ -92,6 +100,16 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
     // Opt-in: the memory conflict tool is registered only when OMC_MEMORY_GUARD=1 is set when the server starts.
     ...(env.OMC_MEMORY_GUARD === '1'
       ? tagCategory(memoryGuardTools as unknown as ToolDef[], TOOL_CATEGORIES.MEMORY)
+      : []),
+    // Opt-in: the memory_feedback tool is registered only when OMC_MEMORY_UTILITY=1 is set when the server starts.
+    ...(env.OMC_MEMORY_UTILITY === '1'
+      ? tagCategory(memoryUtilityTools as unknown as ToolDef[], TOOL_CATEGORIES.MEMORY)
+      : []),
+    // Opt-in: the external memory tools exist only when OMC_MEMORY_EXTERNAL_CONFIG names a valid configuration.
+    ...tagCategory(externalMemoryToolsFor(env) as unknown as ToolDef[], TOOL_CATEGORIES.MEMORY),
+    // Opt-in: the media memory recall tool exists only when OMC_MEDIA_MEMORY=1 is set when the server starts.
+    ...(env.OMC_MEDIA_MEMORY === '1'
+      ? tagCategory(mediaMemoryTools as unknown as ToolDef[], TOOL_CATEGORIES.MEDIA)
       : []),
     ...tagCategory(traceTools as unknown as ToolDef[], TOOL_CATEGORIES.TRACE),
     // Opt-out: agents.sharedMemory.enabled=false in the OMC config leaves the shared_memory_* tools out when the server starts.
@@ -151,10 +169,18 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
     // Opt-in: the recall tool is registered only when OMC_RECALL_SEARCH=1 is set when the server starts.
     ...(env.OMC_RECALL_SEARCH === '1'
       ? tagCategory(recallTools as unknown as ToolDef[], TOOL_CATEGORIES.RECALL)
-
+      : []),
+    // Opt-in: the report_stuck tool is registered only when OMC_REPORT_STUCK=1 is set when the server starts.
+    ...(env.OMC_REPORT_STUCK === '1'
+      ? [{ ...(stuckReportTool as unknown as ToolDef), category: TOOL_CATEGORIES.STUCK_REPORT }]
+      : []),
+    // Opt-in: session_resume is registered only when OMC_COMPACT_STATE=1 is set when the server starts (the session journal).
+    ...(env.OMC_COMPACT_STATE === '1'
+      ? tagCategory([sessionResumeTool] as unknown as ToolDef[], TOOL_CATEGORIES.OUTPUT)
       : []),
     // Opt-in groups (OMC_ENABLE_TOOLS): off unless named.
     ...buildOptInTools(env),
+    ...buildDefaultOnTools(env),
     ...buildCustomTools(env),
   ];
 }
@@ -209,6 +235,7 @@ export interface ListToolsEntry {
   description: string;
   inputSchema: { type: 'object'; properties: Record<string, unknown>; required: string[] };
   annotations?: ToolDef['annotations'];
+  _meta?: ToolMeta;
 }
 
 /**
@@ -222,6 +249,7 @@ export function buildListToolsResponse(envValue?: string, tools: ToolDef[] = all
       description: tool.describe?.() ?? tool.description,
       inputSchema: (tool.inputSchema ?? zodToJsonSchema(tool.schema)) as ListToolsEntry['inputSchema'],
       ...(tool.annotations ? { annotations: tool.annotations } : {}),
+      ...(tool._meta ? { _meta: tool._meta } : {}),
     })),
   };
 }

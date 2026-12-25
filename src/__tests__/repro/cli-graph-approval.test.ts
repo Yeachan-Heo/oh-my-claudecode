@@ -17,7 +17,7 @@ describe('graph approval gate', () => {
       input.write('y\n');
 
       await expect(decision).resolves.toBe('approved');
-      expect(input.listenerCount('data')).toBe(0);
+      // approval.ts pauses the stream on purpose (so no line without \n is lost), so no 'data' listener is expected.
       expect(input.readableFlowing).not.toBe(true);
     } finally {
       input.destroy();

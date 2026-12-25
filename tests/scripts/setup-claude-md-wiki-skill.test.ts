@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -31,7 +32,8 @@ describe.skipIf(process.platform === 'win32')('setup-claude-md.sh wiki skill ins
       timeout: 30_000,
     });
     expect(r.status, r.stderr).toBe(0);
-    expect(readFileSync(join(work, 'skills', 'wiki', '.omc-managed'), 'utf8')).toBe('omc-managed\n');
+    const digest = createHash('sha256').update(readFileSync(target, 'utf8')).digest('hex');
+    expect(readFileSync(join(work, 'skills', 'wiki', '.omc-managed'), 'utf8')).toBe(`omc-managed\n${digest}  SKILL.md\n`);
   });
 
   beforeEach(() => {

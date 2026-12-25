@@ -22,7 +22,8 @@ vi.mock('fs', async () => {
     lstatSync: fsMocks.lstatSync,
   };
 });
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync, readFileSync, rmSync, symlinkSync } from 'fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, writeFileSync, readFileSync, rmSync, symlinkSync } from 'fs';
+import { createHash } from 'crypto';
 import { join } from 'path';
 import { tmpdir } from 'os';
 
@@ -54,7 +55,8 @@ function createUserSkillDir(dir: string, skillName: string): void {
 }
 
 function createManagedSkillMarker(dir: string, skillName: string): void {
-  writeFileSync(join(dir, skillName, '.omc-managed'), 'omc-managed\n');
+  const sha256 = createHash('sha256').update(readFileSync(join(dir, skillName, 'SKILL.md'))).digest('hex');
+  writeFileSync(join(dir, skillName, '.omc-managed'), `omc-managed\n${sha256}  SKILL.md\n`);
 }
 
 function historicalAgent(filename: string, fixturePath = filename): Buffer {
@@ -95,6 +97,70 @@ function createPluginRoot(dir: string, agentContents: Record<string, Buffer>): v
     writeFileSync(join(dir, 'agents', filename), content);
   }
 }
+
+// ── Stale Skill Cleanup: legacy markers, user edits, historical copies ─────
+
+function historicalSkillFixture(name: string): Buffer {
+  return readFileSync(join(process.cwd(), 'src', 'installer', '__tests__', 'fixtures', 'historical-skills', `${name}.SKILL.md`));
+}
+
+describe('cleanupStaleSkills with legacy markers and historical OMC skill copies', () => {
+  let tempDir: string;
+  let originalConfigDir: string | undefined;
+  const log = vi.fn();
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), 'omc-stale-skills-'));
+    originalConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = tempDir;
+    log.mockClear();
+  });
+
+  afterEach(() => {
+    if (originalConfigDir === undefined) {
+      delete process.env.CLAUDE_CONFIG_DIR;
+    } else {
+      process.env.CLAUDE_CONFIG_DIR = originalConfigDir;
+    }
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  function writeRetiredSkill(content: Buffer, marker: string | null): string {
+    const dir = join(tempDir, 'skills', 'analyze');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'SKILL.md'), content);
+    if (marker !== null) writeFileSync(join(dir, '.omc-managed'), marker);
+    return dir;
+  }
+
+  it('removes a retired skill with a legacy marker when SKILL.md is the committed copy', async () => {
+    vi.resetModules();
+    const { cleanupStaleSkills: cleanup } = await import('../index.js');
+    const dir = writeRetiredSkill(historicalSkillFixture('analyze'), 'omc-managed\n');
+
+    expect(cleanup(log)).toEqual(['analyze']);
+    expect(existsSync(dir)).toBe(false);
+  });
+
+  it('keeps the same retired skill once the user appended a line to SKILL.md', async () => {
+    vi.resetModules();
+    const { cleanupStaleSkills: cleanup } = await import('../index.js');
+    const dir = writeRetiredSkill(Buffer.concat([historicalSkillFixture('analyze'), Buffer.from('my note\n')]), 'omc-managed\n');
+
+    expect(cleanup(log)).toEqual([]);
+    expect(readFileSync(join(dir, 'SKILL.md'), 'utf8').endsWith('my note\n')).toBe(true);
+  });
+
+  it('keeps a removable copy when its directory holds a file OMC did not place', async () => {
+    vi.resetModules();
+    const { cleanupStaleSkills: cleanup } = await import('../index.js');
+    const dir = writeRetiredSkill(historicalSkillFixture('analyze'), 'omc-managed\n');
+    writeFileSync(join(dir, 'notes.md'), 'mine\n');
+
+    expect(cleanup(log)).toEqual([]);
+    expect(existsSync(join(dir, 'notes.md'))).toBe(true);
+  });
+});
 
 // ── Stale Agent Cleanup ──────────────────────────────────────────────────────
 
@@ -491,6 +557,47 @@ describe('cleanupStaleSkills', () => {
     expect(existsSync(join(skillsDir, 'removed-skill'))).toBe(false);
   });
 
+  it('keeps an unmarked directory whose SKILL.md is a historical OMC copy, under its own name or another name', async () => {
+    vi.resetModules();
+    const { cleanupStaleSkills: cleanup, SKILLS_DIR: skillsDir } = await import('../index.js');
+
+    for (const name of ['analyze', 'moj-trace']) {
+      mkdirSync(join(skillsDir, name), { recursive: true });
+      writeFileSync(join(skillsDir, name, 'SKILL.md'), historicalSkillFixture('analyze'));
+    }
+
+    expect(cleanup(log)).toEqual([]);
+    expect(readFileSync(join(skillsDir, 'analyze', 'SKILL.md'))).toEqual(historicalSkillFixture('analyze'));
+    expect(existsSync(join(skillsDir, 'moj-trace', 'SKILL.md'))).toBe(true);
+  });
+
+  it('keeps an unmarked standalone copy of a current skill whose SKILL.md is a historical OMC copy', async () => {
+    vi.resetModules();
+    const { prunePluginDuplicateSkills: prune, SKILLS_DIR: skillsDir } = await import('../index.js');
+
+    mkdirSync(join(skillsDir, 'deep-interview'), { recursive: true });
+    writeFileSync(join(skillsDir, 'deep-interview', 'SKILL.md'), historicalSkillFixture('deep-interview.v5.29.1'));
+
+    expect(prune(log)).toEqual([]);
+    expect(existsSync(join(skillsDir, 'deep-interview', 'SKILL.md'))).toBe(true);
+  });
+
+  it('removes a marked retired skill despite .DS_Store, Thumbs.db and __pycache__ files beside it', async () => {
+    vi.resetModules();
+    const { cleanupStaleSkills: cleanup, SKILLS_DIR: skillsDir } = await import('../index.js');
+
+    const dir = join(skillsDir, 'analyze');
+    mkdirSync(join(dir, '__pycache__'), { recursive: true });
+    writeFileSync(join(dir, 'SKILL.md'), historicalSkillFixture('analyze'));
+    writeFileSync(join(dir, '.omc-managed'), 'omc-managed\n');
+    writeFileSync(join(dir, '.DS_Store'), 'finder\n');
+    writeFileSync(join(dir, 'Thumbs.db'), 'thumbs\n');
+    writeFileSync(join(dir, '__pycache__', 'helper.cpython-312.pyc'), 'bytecode\n');
+
+    expect(cleanup(log)).toEqual(['analyze']);
+    expect(existsSync(dir)).toBe(false);
+  });
+
   it('preserves skill directories that are in the current package', async () => {
     vi.resetModules();
     const { cleanupStaleSkills: cleanup, SKILLS_DIR: skillsDir } = await import('../index.js');
@@ -789,6 +896,57 @@ describe('prunePluginDuplicateSkills', () => {
 
     expect(removed).not.toContain('omc-plan');
     expect(existsSync(aliasSkillDir)).toBe(true);
+  });
+
+  it('removes an unmarked copy that is identical to the bundled skill, file for file (#2252)', async () => {
+    vi.resetModules();
+    const { prunePluginDuplicateSkills: prune, SKILLS_DIR: skillsDir } = await import('../index.js');
+
+    mkdirSync(skillsDir, { recursive: true });
+    cpSync(join(process.cwd(), 'skills', 'ultragoal'), join(skillsDir, 'ultragoal'), { recursive: true });
+
+    expect(prune(log)).toContain('ultragoal');
+    expect(existsSync(join(skillsDir, 'ultragoal'))).toBe(false);
+  });
+
+  it('ignores .DS_Store, Thumbs.db and __pycache__ when comparing an unmarked copy with the bundled skill', async () => {
+    vi.resetModules();
+    const { prunePluginDuplicateSkills: prune, SKILLS_DIR: skillsDir } = await import('../index.js');
+
+    mkdirSync(skillsDir, { recursive: true });
+    const dir = join(skillsDir, 'ultragoal');
+    cpSync(join(process.cwd(), 'skills', 'ultragoal'), dir, { recursive: true });
+    mkdirSync(join(dir, '__pycache__'), { recursive: true });
+    writeFileSync(join(dir, '__pycache__', 'helper.cpython-312.pyc'), 'bytecode\n');
+    writeFileSync(join(dir, '.DS_Store'), 'finder\n');
+    writeFileSync(join(dir, 'Thumbs.db'), 'thumbs\n');
+
+    expect(prune(log)).toContain('ultragoal');
+    expect(existsSync(dir)).toBe(false);
+  });
+
+  it('keeps an unmarked copy of the bundled skill that holds one extra user file', async () => {
+    vi.resetModules();
+    const { prunePluginDuplicateSkills: prune, SKILLS_DIR: skillsDir } = await import('../index.js');
+
+    mkdirSync(skillsDir, { recursive: true });
+    const dir = join(skillsDir, 'ultragoal');
+    cpSync(join(process.cwd(), 'skills', 'ultragoal'), dir, { recursive: true });
+    writeFileSync(join(dir, 'notes.txt'), 'mine\n');
+
+    expect(prune(log)).not.toContain('ultragoal');
+    expect(existsSync(join(dir, 'notes.txt'))).toBe(true);
+  });
+
+  it('keeps an identical unmarked copy under a name the bundle does not ship', async () => {
+    vi.resetModules();
+    const { prunePluginDuplicateSkills: prune, SKILLS_DIR: skillsDir } = await import('../index.js');
+
+    mkdirSync(skillsDir, { recursive: true });
+    cpSync(join(process.cwd(), 'skills', 'ultragoal'), join(skillsDir, 'moj-trace'), { recursive: true });
+
+    expect(prune(log)).not.toContain('moj-trace');
+    expect(existsSync(join(skillsDir, 'moj-trace', 'SKILL.md'))).toBe(true);
   });
 
   it('preserves omc-learned directory', async () => {

@@ -168,7 +168,7 @@ const hardeningJudge = { ...anyPathJudge, keep: () => true };
 
 // The judge of the file edit claims (OMC_FILE_LOCKS=1): the hardening's paths, with the file that a copy or move writes into a directory named after
 // its source, and no claim of the directory of an archive extraction (bash-write-targets.mjs, namesEntries).
-const claimJudge = {
+export const claimJudge = {
   ...hardeningJudge,
   namesEntries: true,
   isDirectory: (path) => {
@@ -188,14 +188,13 @@ export function absoluteClaimTargets(data, cwd) {
 }
 
 /**
- * The writes of a write tool call (isTddWriteCall) or a Bash or Monitor command, whatever their place, as `{what, path}`: `what` is the
+ * The writes of a write tool call (isTddWriteCall) or a Bash command, whatever their place, as `{what, path}`: `what` is the
  * command the scanner found (the tool name for a write tool), `path` an absolute path. The Bash targets the scanner cannot read to its end are not
  * listed. Other tools write nothing and give no path.
  */
 export function absoluteWriteTargets(toolName, data, cwd) {
   if (typeof cwd !== 'string') return [];
-  // Monitor runs a shell command as Bash does; a Monitor call without one has no text to read.
-  if (toolName === 'Bash' || toolName === 'Monitor') {
+  if (toolName === 'Bash') {
     const command = data?.tool_input?.command ?? data?.toolInput?.command;
     if (typeof command !== 'string' || command.trim() === '') return [];
     return bashWriteTargets(tokenizeBash(command), { cwd, judge: hardeningJudge }).filter((t) => !t.unread).map((t) => ({ what: t.what, path: t.path }));

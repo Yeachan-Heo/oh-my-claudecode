@@ -1313,20 +1313,6 @@ describe('TDD guard, switch off (OMC_TDD_GUARD unset, empty, true or 0)', () => 
   });
 });
 
-describe('TDD guard, Monitor commands', () => {
-  const monitor = (command: string, env: Record<string, string>) => runHook('pre-tool-enforcer.mjs', { tool_name: 'Monitor', tool_input: { command, description: 'watch' } }, env);
-
-  it('refuses a Monitor command that writes a source file before the test step, as it refuses the Bash command', () => {
-    const run = monitor('echo x > src/a.ts', TDD_ALWAYS);
-    expect(run.denied, run.detail).toBe(true);
-  });
-
-  it('refuses a Monitor write to the guard state with OMC_TDD_GUARD_HARDEN=1', () => {
-    const run = monitor('echo {} > .omc/tdd-guard/rules.json', { ...TDD_ALWAYS, OMC_TDD_GUARD_HARDEN: '1' });
-    expect(run.reason, run.detail).toContain('changed by hooks and by omc tdd-guard only');
-  });
-});
-
 describe('TDD guard, redirections, test layouts and MCP writes (order and strict modes)', () => {
   const STRICT = { OMC_TDD_GUARD: 'always-strict' };
   const PASS = 'Test Files 1 passed (1)\n Tests 6 passed (6)';

@@ -14,10 +14,9 @@ const ENV_KEYS = [
   'OMC_JEV_EXCERPT_CHARS',
   'OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING',
   'OMC_JEV_EXCERPT_CHARS_LOOP_CONTINUATION',
-  'OMC_JEV_EXCERPT_CHARS_TASK_SIZE',
-  'OMC_JEV_EXCERPT_CHARS_SKILL_TRIGGER',
   'OMC_JEV_EXCERPT_CHARS_INTENT',
   'OMC_JEV_EXCERPT_CHARS_LEARNER_EXTRACTION',
+  'OMC_JEV_EXCERPT_CHARS_CONTENT_RULE_JUDGE',
   'OMC_JEV_LOG_DIR',
   'OMC_JEV_ENDPOINT',
   // The opt-in shared breaker and limit read the machine's real state when these are set in the shell that runs the tests.
@@ -47,7 +46,7 @@ beforeEach(async () => {
   }
   // Strict opt-in (owner review of #4058): a key alone enables nothing;
   // tests that need a point opt in explicitly. Default here = the four enabled points.
-  process.env.OMC_JEV = 'skill-trigger,loop-continuation,model-routing,context-pruning';
+  process.env.OMC_JEV = 'simplifier-trigger,loop-continuation,model-routing,context-pruning';
   process.env.OMC_JEV_LOG_DIR = logDir;
 });
 
@@ -219,9 +218,9 @@ describe('resolveJudgment', () => {
 
   it('OMC_JEV=<points> opt-in enables only listed points', async () => {
     process.env.TYPESAFE_API_KEY = 'test-key';
-    process.env.OMC_JEV = 'skill-trigger';
+    process.env.OMC_JEV = 'simplifier-trigger';
     const { fetchFn, calls } = captureFetch(() => jevOk({ choice: 'x' }));
-    const enabled = await call({ point: 'skill-trigger', fetchFn });
+    const enabled = await call({ point: 'simplifier-trigger', fetchFn });
     expect(enabled.mode).toBe('shadow');
     // Retired (#5039): an OMC_JEV entry naming intent does not enable it.
     const retired = await call({ point: 'intent', fetchFn });
@@ -367,9 +366,8 @@ describe('resolveJudgment', () => {
   });
 
   it.each([
-    ['task-size', 4000, 'OMC_JEV_EXCERPT_CHARS_TASK_SIZE'],
-    ['skill-trigger', 1000, 'OMC_JEV_EXCERPT_CHARS_SKILL_TRIGGER'],
     ['learner-extraction', 2000, 'OMC_JEV_EXCERPT_CHARS_LEARNER_EXTRACTION'],
+    ['content-rule-judge', 2000, 'OMC_JEV_EXCERPT_CHARS_CONTENT_RULE_JUDGE'],
   ])('bounds %s state to %i characters by default, whatever OMC_JEV_EXCERPT_CHARS is, and %s changes it', async (point, limit, variable) => {
     process.env.TYPESAFE_API_KEY = 'test-key';
     process.env.OMC_JEV = point;
@@ -441,7 +439,7 @@ describe('resolveJudgment', () => {
     process.env.OMC_JEV = 'all';
     const { fetchFn, calls } = captureFetch(() => jevOk({ choice: 'x' }));
     const a = await call({ point: 'model-routing', fetchFn });
-    const b = await call({ point: 'task-size', fetchFn });
+    const b = await call({ point: 'simplifier-trigger', fetchFn });
     expect(a.mode).toBe('shadow');
     expect(b.mode).toBe('shadow');
     expect(calls).toHaveLength(2);
@@ -464,10 +462,10 @@ describe('resolveJudgment', () => {
 
   it('OMC_JEV=point:active activates that point only; other opted-in point stays shadow', async () => {
     process.env.TYPESAFE_API_KEY = 'test-key';
-    process.env.OMC_JEV = 'model-routing:active,skill-trigger';
+    process.env.OMC_JEV = 'model-routing:active,simplifier-trigger';
     const { fetchFn } = captureFetch(() => jevOk({ choice: 'opus' }));
     const active = await call({ point: 'model-routing', fetchFn, mapAnswer: (a) => ({ tier: a.choice ?? '' }) });
-    const shadow = await call({ point: 'skill-trigger', fetchFn });
+    const shadow = await call({ point: 'simplifier-trigger', fetchFn });
     expect(active).toEqual({ answer: { tier: 'opus' }, source: 'jev', mode: 'active' });
     expect(shadow.mode).toBe('shadow');
   });

@@ -30,7 +30,7 @@ describe('provider guard coverage: review 6145 points', () => {
     expect(redact.mask(`${HEADER}QUFBQUE=\nafter\n`)).toBe('[REDACTED]\n\nafter\n');
     expect(redact.mask(`${HEADER}AB1\nafter\n`)).toBe('[REDACTED]\n\nafter\n');
     expect(redact.mask(`${HEADER}Ab\nafter\n`)).toBe('[REDACTED]\n\nafter\n');
-    expect(redact.mask(`${HEADER}after\n`)).toBe('[REDACTED]\nafter\n');
+    expect(redact.mask(`${HEADER}after\n`)).toBe(`${HEADER}after\n`);
     expect(redact.mask(`${HEADER}ABCDE\n`)).toBe('[REDACTED]\nABCDE\n');
   });
 
@@ -341,12 +341,27 @@ describe('provider guard: PEM without an END line', () => {
   });
 
   it('masks a short last line', () => {
-    expect(redact.mask(`${HEADER}MIIEAAAAAAAAAAAAAAAAAAAA\nQUFB`)).not.toContain('QUFB');
+    expect(redact.mask(`${HEADER}MIIEAAAAAAAAAAAAAAAAAAAA\nQUFB9`)).not.toContain('QUFB9');
   });
 
   it('masks a short last line before a line break, plain or JSON-escaped', () => {
     expect(redact.mask(`${HEADER}MIIEAAAAAAAAAAAAAAAAAAAA\nQUFBQUE=\n`)).not.toContain('QUFBQUE=');
     expect(redact.mask(`${HEADER.replace(/\n/g, '\\n')}MIIEAAAAAAAAAAAAAAAAAAAA\\nQUFBQUE=\\n`)).not.toContain('QUFBQUE=');
+  });
+
+  it('masks a key body cut from its header, with blank lines and PEM headers between', () => {
+    const body = 'MIIEpAIBAAKCAQEA7Zk3v9Qm1xYt5rPw8sLd2fGh4jKn6bVc0aXe';
+    const header = '-----BEGIN RSA PRIVATE KEY-----';
+    expect(redact.mask(`${header}\n${body}\n${body}`)).toBe('[REDACTED]\n\n');
+    expect(redact.mask(`${header}\n\n${body}`)).toBe('[REDACTED]\n\n');
+    expect(redact.mask(`${header}\n${body}\n\n${body}`)).toBe('[REDACTED]\n\n\n');
+    expect(redact.mask(`${header}\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,AB12\n\n${body}\n${body}`)).toBe('[REDACTED]\n\n\n\n\n');
+    expect(redact.mask(`${header}\\nProc-Type: 4,ENCRYPTED\\nDEK-Info: AES-128-CBC,AB12\\n\\n${body}`)).toBe('[REDACTED]');
+  });
+
+  it('keeps a header with no key line after it, inline or before a sentence', () => {
+    expect(redact.mask('see -----BEGIN RSA PRIVATE KEY----- in the docs')).toBe('see -----BEGIN RSA PRIVATE KEY----- in the docs');
+    expect(redact.mask('-----BEGIN RSA PRIVATE KEY-----\n\nThis line is prose and stays.')).toBe('-----BEGIN RSA PRIVATE KEY-----\n\nThis line is prose and stays.');
   });
 
   it('keeps a plain sentence after the header', () => {

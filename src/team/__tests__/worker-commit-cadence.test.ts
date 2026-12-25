@@ -18,7 +18,8 @@ vi.mock('../git-worktree.js', async (importOriginal) => ({
   untrustedWorktreeGit: vi.fn(() => undefined),
 }));
 
-vi.mock('child_process', () => ({
+vi.mock('child_process', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('child_process')>()),
   exec: vi.fn((_cmd: string, _opts: unknown, cb?: (err: null) => void) => {
     if (typeof cb === 'function') cb(null);
   }),
@@ -485,7 +486,7 @@ describe('worker name validation (shell injection guard)', () => {
   it('accepts safe alphanumeric/dash/underscore names', async () => {
     await expect(
       installPostToolUseHook(worktreePath, 'alice-1_writer'),
-    ).resolves.toBeUndefined();
+    ).resolves.toBe('hook');
   });
 });
 

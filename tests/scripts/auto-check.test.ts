@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 
@@ -31,10 +31,11 @@ interface Sandbox {
   bin: string;
 }
 
-// A project with an optional `autoCheck` section in the user config file: the only file that sets the commands.
+// A project whose repository has `autoCheck` settings in the user config file: the only file that sets the commands.
 function sandbox(autoCheck?: unknown): Sandbox {
   const sb = { home: tmp('ac-home-'), proj: tmp('ac-proj-'), bin: tmp('ac-bin-') };
-  if (autoCheck !== undefined) userConfig(sb, typeof autoCheck === 'string' ? autoCheck : JSON.stringify({ autoCheck }));
+  // Without an argument the repository has an entry with no command: the syntax report still runs.
+  userConfig(sb, typeof autoCheck === 'string' ? autoCheck : JSON.stringify({ autoCheck: { repos: { [sb.proj]: autoCheck ?? {} } } }));
   return sb;
 }
 
@@ -74,7 +75,6 @@ function runHook(sb: Sandbox, args: string[], payload: Record<string, unknown>, 
       HOME: sb.home,
       LANG: 'C.UTF-8',
       CLAUDE_PLUGIN_ROOT: REPO_ROOT,
-      OMC_AUTO_CHECK: '1',
       ...env,
     },
     input: JSON.stringify({ session_id: 'sess-1', cwd: sb.proj, ...payload }),
@@ -113,24 +113,23 @@ function requireSyntaxBuild(): void {
 }
 
 describe('auto check: switch and config', () => {
-  it('with the switch off it exits at once and runs no lint command', () => {
+  it('with OMC_AUTO_CHECK=0 it exits at once and runs no lint command', () => {
     const sb = sandbox({ lint: { '.ts': ['node', '-e', "require('fs').writeFileSync('ran.txt','x');process.exit(1)"] } });
     const file = join(sb.proj, 'a.ts');
     writeFileSync(file, 'export const a = 1;\n');
-    const run = runHook(sb, [], edit(file), { OMC_AUTO_CHECK: '' });
+    const run = runHook(sb, [], edit(file), { OMC_AUTO_CHECK: '0' });
     expect(run.status).toBe(0);
     expect(run.json).toEqual({ continue: true });
     expect(existsSync(join(sb.proj, 'ran.txt'))).toBe(false);
   });
 
-  it('an unreadable config file is ignored: the defaults apply and the syntax report still runs', () => {
-    requireSyntaxBuild();
+  it('an unreadable config file counts as no entry: nothing runs', () => {
     const sb = sandbox('{ not json');
     const file = join(sb.proj, 'bad.py');
     writeFileSync(file, 'def f(:\n    pass\n');
     const run = runHook(sb, [], edit(file, 'Write'));
     expect(run.status).toBe(0);
-    expect(run.additionalContext).toMatch(/line 1\b/);
+    expect(run.additionalContext).toBe('');
   });
 
   it('a lint or test command in the project file does not run, and the same commands in the user file do', () => {
@@ -158,6 +157,20 @@ describe('auto check: switch and config', () => {
     expect(userStop.status).toBe(0);
     expect(existsSync(join(user.proj, 'lint.txt'))).toBe(true);
     expect(existsSync(join(user.proj, 'test.txt'))).toBe(true);
+  });
+  it('the commands of one repository never run in another', () => {
+    const lintRan = "require('fs').writeFileSync('lint.txt','x');process.exit(1)";
+    const testRan = "require('fs').writeFileSync('test.txt','x');process.exit(1)";
+    const other = tmp('ac-proj-');
+    const mine = tmp('ac-proj-');
+    const sb: Sandbox = { home: tmp('ac-home-'), proj: other, bin: tmp('ac-bin-') };
+    userConfig(sb, JSON.stringify({ autoCheck: { repos: { [mine]: { lint: { '.ts': ['node', '-e', lintRan] }, test: ['node', '-e', testRan] } } } }));
+    const file = join(other, 'a.ts');
+    writeFileSync(file, 'export const a = 1;\n');
+    expect(runHook(sb, [], edit(file)).status).toBe(0);
+    expect(runHook(sb, ['stop'], stop).status).toBe(0);
+    expect(existsSync(join(other, 'lint.txt'))).toBe(false);
+    expect(existsSync(join(other, 'test.txt'))).toBe(false);
   });
 });
 
@@ -313,7 +326,7 @@ function userFormatter(sb: Sandbox, formatter: unknown): void {
 
 describe('auto check: formatter before lint (OMC_FORMATTER=1 with OMC_AUTO_CHECK=1)', () => {
   it('formats the edited file before the lint command reads it', () => {
-    const sb = sandbox(JSON.stringify({ autoCheck: { lint: { '.ts': FORMATTED_LINT } } }));
+    const sb = sandbox({ lint: { '.ts': FORMATTED_LINT } });
     userFormatter(sb, { stub: { command: [process.execPath, 'stub-fmt.mjs', '$FILE'], extensions: ['.ts'] } });
     writeFileSync(join(sb.proj, 'stub-fmt.mjs'), FORMAT_STUB);
     const file = join(sb.proj, 'a.ts');
@@ -365,7 +378,7 @@ describe('auto check: formatter before lint (OMC_FORMATTER=1 with OMC_AUTO_CHECK
   });
 
   it('a failing formatter is logged, and the lint command still runs', () => {
-    const sb = sandbox(JSON.stringify({ autoCheck: { lint: { '.ts': FORMATTED_LINT } } }));
+    const sb = sandbox({ lint: { '.ts': FORMATTED_LINT } });
     userFormatter(sb, { failing: { command: [process.execPath, 'fail-fmt.mjs', '$FILE'], extensions: ['.ts'] } });
     writeFileSync(join(sb.proj, 'fail-fmt.mjs'), "process.stderr.write('boom\\n');\nprocess.exit(1);\n");
     const file = join(sb.proj, 'a.ts');
@@ -378,7 +391,7 @@ describe('auto check: formatter before lint (OMC_FORMATTER=1 with OMC_AUTO_CHECK
   });
 
   it('a formatter that changes nothing adds no note', () => {
-    const sb = sandbox(JSON.stringify({ autoCheck: { lint: { '.ts': FORMATTED_LINT } } }));
+    const sb = sandbox({ lint: { '.ts': FORMATTED_LINT } });
     userFormatter(sb, { noop: { command: [process.execPath, 'noop-fmt.mjs', '$FILE'], extensions: ['.ts'] } });
     writeFileSync(join(sb.proj, 'noop-fmt.mjs'), 'process.exitCode = 0;\n');
     const file = join(sb.proj, 'a.ts');
@@ -563,5 +576,421 @@ describe('auto check: registration in hooks/hooks.json', () => {
     const hook = HOOKS.hooks.Stop?.flatMap(group => group.hooks)
       .find(candidate => candidate.args?.at(-1) === 'stop' && candidate.args.includes('${CLAUDE_PLUGIN_ROOT}/scripts/auto-check.mjs'));
     expect(hook?.timeout).toBe(130);
+  });
+});
+
+describe('auto check: documentation edits, Windows package managers, setup question', () => {
+  it('an edit of a documentation file does not run the test command on Stop', () => {
+    const sb = sandbox({ test: ['node', '-e', "require('fs').writeFileSync('ran.txt','x');process.exit(1)"] });
+    const file = join(sb.proj, 'README.md');
+    writeFileSync(file, '# doc\n');
+    runHook(sb, [], edit(file));
+    expect(runHook(sb, ['stop'], stop).status).toBe(0);
+    expect(existsSync(join(sb.proj, 'ran.txt'))).toBe(false);
+  });
+
+  it('npm and npx start through cmd.exe on Windows, and an argument cmd.exe would expand is refused', async () => {
+    // @ts-expect-error the auto check config is a standalone JavaScript module
+    const { spawnSpecFor } = await import('../../scripts/lib/auto-check-config.mjs');
+    const shims = tmp('ac-shims-');
+    writeFileSync(join(shims, 'npm.cmd'), '');
+    writeFileSync(join(shims, 'npx.cmd'), '');
+    const pathEnv = shims;
+    expect(spawnSpecFor(['npm', 'test'], 'win32', 'cmd.exe', pathEnv)).toEqual({ command: 'cmd.exe', args: ['/d', '/s', '/c', '"npm.cmd "test""'], windowsVerbatimArguments: true });
+    expect(spawnSpecFor(['npx', 'eslint', 'a%b.ts'], 'win32', 'cmd.exe', pathEnv)).toEqual({ refused: 'npx argument has a character cmd.exe would expand' });
+    expect(spawnSpecFor(['pnpm', 'test'], 'win32', 'cmd.exe', shims)).toEqual({ missing: 'pnpm' });
+    expect(spawnSpecFor(['yarn', 'test'], 'win32', 'cmd.exe', '')).toEqual({ missing: 'yarn' });
+    expect(spawnSpecFor(['npm', 'test'], 'linux')).toEqual({ command: 'npm', args: ['test'], windowsVerbatimArguments: false });
+  });
+
+  it('detect names the eslint preset and the npm test command of a repository', () => {
+    const repo = tmp('ac-detect-');
+    writeFileSync(join(repo, 'eslint.config.js'), 'export default [];\n');
+    writeFileSync(join(repo, 'package.json'), JSON.stringify({ scripts: { test: 'vitest run' } }));
+    const home = tmp('ac-home-');
+    const out = spawnSync(process.execPath, [SCRIPT, 'detect'], { cwd: repo, env: { ...process.env, CLAUDE_CONFIG_DIR: join(home, '.claude') }, encoding: 'utf-8' });
+    expect(out.status).toBe(0);
+    expect(JSON.parse(out.stdout)).toMatchObject({ preset: 'eslint', test: ['npm', 'test'] });
+  });
+
+  it('save writes the answered entry of the repository and keeps the other keys of the user config', () => {
+    const repo = tmp('ac-save-');
+    const home = tmp('ac-home-');
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    writeFileSync(join(home, '.claude', '.omc-config.json'), JSON.stringify({ keep: 1 }));
+    const out = spawnSync(process.execPath, [SCRIPT, 'save'], { cwd: repo, env: { ...process.env, CLAUDE_CONFIG_DIR: join(home, '.claude') }, input: JSON.stringify({ preset: 'eslint' }), encoding: 'utf-8' });
+    expect(out.status).toBe(0);
+    const saved = JSON.parse(readFileSync(join(home, '.claude', '.omc-config.json'), 'utf-8'));
+    expect(saved.keep).toBe(1);
+    expect(Object.values(saved.autoCheck.repos)).toEqual([{ preset: 'eslint' }]);
+  });
+});
+
+describe('auto check: entries, worktrees, documentation files, setup answers', () => {
+  const RAN = "require('fs').writeFileSync('ran.txt','x');process.exit(1)";
+
+  it('a file of a repository without an entry runs nothing, even in a session inside a repository with one', () => {
+    const sb = sandbox({ lint: { '.ts': ['node', '-e', RAN] }, test: ['node', '-e', RAN] });
+    expect(spawnSync('git', ['init', '-q'], { cwd: sb.proj }).status).toBe(0);
+    const nested = join(sb.proj, 'vendor', 'b');
+    mkdirSync(nested, { recursive: true });
+    expect(spawnSync('git', ['init', '-q'], { cwd: nested }).status).toBe(0);
+    const file = join(nested, 'x.ts');
+    writeFileSync(file, 'export const x = 1;\n');
+    const run = runHook(sb, [], edit(file));
+    expect(run.status).toBe(0);
+    expect(run.additionalContext).toBe('');
+    expect(runHook(sb, ['stop'], stop).decision).toBeUndefined();
+    expect(existsSync(join(nested, 'ran.txt'))).toBe(false);
+    expect(existsSync(join(sb.proj, 'ran.txt'))).toBe(false);
+  });
+
+  it('a file of a repository with an entry runs the command in that repository, from a session elsewhere', () => {
+    const sb = sandbox({ lint: { '.ts': ['node', '-e', RAN] } });
+    expect(spawnSync('git', ['init', '-q'], { cwd: sb.proj }).status).toBe(0);
+    const elsewhere = tmp('ac-elsewhere-');
+    const file = join(sb.proj, 'src', 'a.ts');
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, 'export const a = 1;\n');
+    runHook(sb, [], { ...edit(file), cwd: elsewhere });
+    expect(existsSync(join(sb.proj, 'ran.txt'))).toBe(true);
+  });
+
+  // The test marks the directory it runs in, so each tree's run leaves its own file.
+  const MARK = "require('fs').writeFileSync('ran-' + require('path').basename(process.cwd()) + '.txt', 'x')";
+
+  // The links git writes for a worktree: the worktree's `.git` file names its gitdir; the gitdir has a `commondir` naming the main `.git`
+  // and a `gitdir` file naming the worktree's `.git` back. Returns the gitdir.
+  function linkWorktree(main: string, worktree: string): string {
+    const admin = join(main, '.git', 'worktrees', 'wt');
+    mkdirSync(admin, { recursive: true });
+    mkdirSync(worktree, { recursive: true });
+    writeFileSync(join(admin, 'commondir'), '../..\n');
+    writeFileSync(join(admin, 'gitdir'), `${join(worktree, '.git')}\n`);
+    writeFileSync(join(worktree, '.git'), `gitdir: ${admin}\n`);
+    return admin;
+  }
+
+  // A repository with one commit, so `git worktree add` works; returns the worktree path.
+  function repoWithWorktree(sb: Sandbox): string {
+    expect(spawnSync('git', ['init', '-q'], { cwd: sb.proj }).status).toBe(0);
+    expect(spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', 'commit', '-q', '--allow-empty', '-m', 'init'], { cwd: sb.proj }).status).toBe(0);
+    const worktree = join(sb.home, 'wt');
+    expect(spawnSync('git', ['worktree', 'add', '-q', '--detach', worktree], { cwd: sb.proj }).status).toBe(0);
+    return worktree;
+  }
+
+  it('a git worktree of a repository with an entry runs the command in the worktree', () => {
+    const sb = sandbox({ lint: { '.ts': ['node', '-e', RAN] } });
+    expect(spawnSync('git', ['init', '-q'], { cwd: sb.proj }).status).toBe(0);
+    const worktree = join(sb.home, 'wt');
+    linkWorktree(sb.proj, worktree);
+    const file = join(worktree, 'a.ts');
+    writeFileSync(file, 'export const a = 1;\n');
+    runHook(sb, [], edit(file));
+    expect(existsSync(join(worktree, 'ran.txt'))).toBe(true);
+    expect(existsSync(join(sb.proj, 'ran.txt'))).toBe(false);
+  });
+
+  it('a real git worktree runs the command of its main repository in the worktree', () => {
+    const sb = sandbox({ lint: { '.ts': ['node', '-e', RAN] } });
+    const worktree = repoWithWorktree(sb);
+    const file = join(worktree, 'a.ts');
+    writeFileSync(file, 'export const a = 1;\n');
+    runHook(sb, [], edit(file));
+    expect(existsSync(join(worktree, 'ran.txt'))).toBe(true);
+    expect(existsSync(join(sb.proj, 'ran.txt'))).toBe(false);
+  });
+
+  it('a .git file that a foreign directory writes borrows no entry unless git links the worktree both ways', () => {
+    const sb = sandbox({ lint: { '.ts': ['node', '-e', RAN] } });
+    expect(spawnSync('git', ['init', '-q'], { cwd: sb.proj }).status).toBe(0);
+    const admin = linkWorktree(sb.proj, join(sb.home, 'unused'));
+    const other = join(sb.home, 'elsewhere');
+    mkdirSync(other, { recursive: true });
+    writeFileSync(join(other, '.git'), 'gitdir: x\n');
+    const cases: Array<[string, (foreign: string) => void]> = [
+      ['a gitdir outside worktrees, with a commondir that names the main .git', foreign => {
+        mkdirSync(join(foreign, 'gd'), { recursive: true });
+        writeFileSync(join(foreign, 'gd', 'commondir'), `${join(sb.proj, '.git')}\n`);
+        writeFileSync(join(foreign, '.git'), 'gitdir: ./gd\n');
+      }],
+      ['a gitdir under worktrees, without a gitdir file back', foreign => {
+        writeFileSync(join(foreign, '.git'), `gitdir: ${admin}\n`);
+      }],
+      ['a gitdir under worktrees, whose gitdir file names another .git', foreign => {
+        writeFileSync(join(admin, 'gitdir'), `${join(other, '.git')}\n`);
+        writeFileSync(join(foreign, '.git'), `gitdir: ${admin}\n`);
+      }],
+    ];
+    for (const [name, setup] of cases) {
+      rmSync(join(admin, 'gitdir'), { force: true });
+      const foreign = tmp('ac-foreign-');
+      setup(foreign);
+      const file = join(foreign, 'src', 'a.ts');
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, 'export const a = 1;\n');
+      runHook(sb, [], edit(file));
+      expect(existsSync(join(foreign, 'ran.txt')), name).toBe(false);
+    }
+    expect(existsSync(join(sb.proj, 'ran.txt'))).toBe(false);
+  });
+
+  it('a .git file in a parent directory of a file outside git borrows no entry', () => {
+    const sb = sandbox({ lint: { '.ts': ['node', '-e', RAN] } });
+    expect(spawnSync('git', ['init', '-q'], { cwd: sb.proj }).status).toBe(0);
+    const admin = linkWorktree(sb.proj, join(sb.home, 'unused'));
+    rmSync(join(admin, 'gitdir'), { force: true });
+    const outer = tmp('ac-outer-');
+    writeFileSync(join(outer, '.git'), `gitdir: ${admin}\n`);
+    const file = join(outer, 'inner', 'a.ts');
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, 'export const a = 1;\n');
+    runHook(sb, [], edit(file));
+    expect(existsSync(join(outer, 'ran.txt'))).toBe(false);
+  });
+
+  it('the pending test of each worktree of a repository stays pending until its own Stop', () => {
+    const sb = sandbox({ test: ['node', '-e', MARK] });
+    const worktree = repoWithWorktree(sb);
+    const mainFile = join(sb.proj, 'a.ts');
+    const worktreeFile = join(worktree, 'a.ts');
+    writeFileSync(mainFile, 'export const a = 1;\n');
+    writeFileSync(worktreeFile, 'export const a = 1;\n');
+    runHook(sb, [], edit(mainFile));
+    runHook(sb, [], edit(worktreeFile));
+    const run = runHook(sb, ['stop'], stop);
+    expect(run.status).toBe(0);
+    expect(run.decision).toBeUndefined();
+    expect(existsSync(join(sb.proj, `ran-${basename(sb.proj)}.txt`))).toBe(true);
+    expect(existsSync(join(worktree, 'ran-wt.txt'))).toBe(true);
+  });
+
+  it('a worktree removed before the Stop is dropped from the pending list without a note', () => {
+    const sb = sandbox({ test: ['node', '-e', MARK] });
+    const worktree = repoWithWorktree(sb);
+    const worktreeFile = join(worktree, 'a.ts');
+    writeFileSync(worktreeFile, 'export const a = 1;\n');
+    runHook(sb, [], edit(worktreeFile));
+    rmSync(worktree, { recursive: true, force: true });
+    const run = runHook(sb, ['stop'], stop);
+    expect(run.status).toBe(0);
+    expect(run.decision).toBeUndefined();
+    expect(run.json?.systemMessage ?? '').not.toContain('command not found');
+  });
+
+  it('the test commands of one Stop share its time budget; a test cut by its own limit ends unknown, a test that lost its time waits', () => {
+    const sb = sandbox({ testTimeoutMs: 60_000 });
+    const worktree = repoWithWorktree(sb);
+    const flag = join(sb.home, 'fast.flag');
+    // Sleeps until the flag exists, so the first Stop has to cut it.
+    const slow = `if (require('fs').existsSync(${JSON.stringify(flag)})) { ${MARK} } else { setTimeout(() => {}, 20000); }`;
+    userConfig(sb, JSON.stringify({ autoCheck: { repos: { [sb.proj]: { testTimeoutMs: 60_000, test: ['node', '-e', slow] } } } }));
+    const mainFile = join(sb.proj, 'a.ts');
+    const worktreeFile = join(worktree, 'a.ts');
+    writeFileSync(mainFile, 'export const a = 1;\n');
+    writeFileSync(worktreeFile, 'export const a = 1;\n');
+    runHook(sb, [], edit(mainFile));
+    runHook(sb, [], edit(worktreeFile));
+    const first = runHook(sb, ['stop'], stop, { OMC_AUTO_CHECK_STOP_BUDGET_MS: '2000' });
+    expect(first.decision).toBeUndefined();
+    expect(first.json?.systemMessage).toContain('result is unknown');
+    expect(first.json?.systemMessage).toContain('did not run');
+    writeFileSync(flag, '');
+    const second = runHook(sb, ['stop'], stop);
+    expect(second.decision).toBeUndefined();
+    // The main repository's test was cut by its own limit: its result is unknown and it is not run again.
+    expect(existsSync(join(sb.proj, `ran-${basename(sb.proj)}.txt`))).toBe(false);
+    expect(existsSync(join(worktree, 'ran-wt.txt'))).toBe(true);
+  });
+
+  it('a .git symlink to another worktree or to a main .git directory borrows no entry', () => {
+    const sb = sandbox({ lint: { '.ts': ['node', '-e', RAN] } });
+    const worktree = repoWithWorktree(sb);
+    // A symbolic link is not a worktree link, whatever it points to.
+    const linkAbsolute = join(sb.home, 'foreign-abs');
+    const linkRelative = join(sb.home, 'foreign-rel');
+    const linkMainDir = join(sb.home, 'foreign-dir');
+    for (const dir of [linkAbsolute, linkRelative, linkMainDir]) mkdirSync(join(dir, 'src'), { recursive: true });
+    symlinkSync(join(worktree, '.git'), join(linkAbsolute, '.git'));
+    symlinkSync(join('..', 'wt', '.git'), join(linkRelative, '.git'));
+    symlinkSync(join(sb.proj, '.git'), join(linkMainDir, '.git'));
+    for (const dir of [linkAbsolute, linkRelative, linkMainDir]) {
+      const file = join(dir, 'src', 'a.ts');
+      writeFileSync(file, 'export const a = 1;\n');
+      expect(runHook(sb, [], { ...edit(file), cwd: dir }).additionalContext).toBe('');
+      expect(existsSync(join(dir, 'ran.txt'))).toBe(false);
+    }
+  });
+
+  it('a worktree replaced by another repository before the Stop runs no test of the entry', () => {
+    const sb = sandbox({ test: ['node', '-e', MARK] });
+    const worktree = repoWithWorktree(sb);
+    const file = join(worktree, 'a.ts');
+    writeFileSync(file, 'export const a = 1;\n');
+    runHook(sb, [], edit(file));
+    rmSync(worktree, { recursive: true, force: true });
+    mkdirSync(worktree, { recursive: true });
+    expect(spawnSync('git', ['init', '-q'], { cwd: worktree }).status).toBe(0);
+    const run = runHook(sb, ['stop'], stop);
+    expect(run.decision).toBeUndefined();
+    expect(run.json?.systemMessage).toBeUndefined();
+    expect(existsSync(join(worktree, 'ran-wt.txt'))).toBe(false);
+  });
+
+  it('a test that lost its time to an earlier test of the same Stop waits for the next Stop once', () => {
+    const sb = sandbox();
+    const worktree = repoWithWorktree(sb);
+    // The main repository's test passes after 300 ms; the worktree's test hangs, so each Stop cuts it or leaves it.
+    const hang = "if (require('path').basename(process.cwd()) === 'wt') { setTimeout(() => {}, 600000); } else { setTimeout(() => {}, 300); }";
+    userConfig(sb, JSON.stringify({ autoCheck: { repos: { [sb.proj]: { test: ['node', '-e', hang] } } } }));
+    const mainFile = join(sb.proj, 'a.ts');
+    const worktreeFile = join(worktree, 'a.ts');
+    writeFileSync(mainFile, 'export const a = 1;\n');
+    writeFileSync(worktreeFile, 'export const a = 1;\n');
+    runHook(sb, [], edit(mainFile));
+    runHook(sb, [], edit(worktreeFile));
+    const budget = { OMC_AUTO_CHECK_STOP_BUDGET_MS: '2000' };
+    const first = runHook(sb, ['stop'], stop, budget);
+    expect(first.json?.systemMessage).toContain('were cut at the time budget');
+    const second = runHook(sb, ['stop'], stop, budget);
+    expect(second.json?.systemMessage).toContain('the test result is unknown');
+    const third = runHook(sb, ['stop'], stop, budget);
+    expect(third.json?.systemMessage).toBeUndefined();
+  }, 30_000);
+
+  it('with the default limits, a test cut by a small Stop budget ends unknown and leaves the pending list', () => {
+    const sb = sandbox({ test: ['node', '-e', 'setTimeout(() => {}, 600000)'] });
+    const file = join(sb.proj, 'a.ts');
+    writeFileSync(file, 'export const a = 1;\n');
+    runHook(sb, [], edit(file));
+    const budget = { OMC_AUTO_CHECK_STOP_BUDGET_MS: '1000' };
+    const first = runHook(sb, ['stop'], stop, budget);
+    expect(first.decision).toBeUndefined();
+    expect(first.json?.systemMessage).toContain('the test result is unknown');
+    const second = runHook(sb, ['stop'], stop, budget);
+    expect(second.json?.systemMessage).toBeUndefined();
+  }, 30_000);
+
+  it('a test that ignores SIGTERM is killed at its limit, so the Stop ends in time', () => {
+    const sb = sandbox({ test: ['node', '-e', "process.on('SIGTERM', () => {}); setTimeout(() => {}, 600000)"] });
+    const file = join(sb.proj, 'a.ts');
+    writeFileSync(file, 'export const a = 1;\n');
+    runHook(sb, [], edit(file));
+    const began = Date.now();
+    const run = runHook(sb, ['stop'], stop, { OMC_AUTO_CHECK_STOP_BUDGET_MS: '1000' });
+    expect(Date.now() - began).toBeLessThan(20_000);
+    expect(run.json?.systemMessage).toContain('the test result is unknown');
+  }, 30_000);
+
+  it('the Stop budget is kept between 1000 and 115000 ms; a missing or invalid value gives 115000', async () => {
+    // @ts-expect-error the auto check config is a standalone JavaScript module
+    const { stopBudgetMs } = await import('../../scripts/lib/auto-check-config.mjs');
+    expect(stopBudgetMs(undefined)).toBe(115_000);
+    expect(stopBudgetMs('abc')).toBe(115_000);
+    expect(stopBudgetMs('-1')).toBe(115_000);
+    expect(stopBudgetMs('Infinity')).toBe(115_000);
+    expect(stopBudgetMs('999999999')).toBe(115_000);
+    expect(stopBudgetMs('1')).toBe(1_000);
+    expect(stopBudgetMs('500')).toBe(1_000);
+    expect(stopBudgetMs('2000')).toBe(2_000);
+  });
+
+  it('a budget below 1000 ms is raised to 1000 ms, so a first test that takes 300 ms still passes', () => {
+    const sb = sandbox({ test: ['node', '-e', "setTimeout(() => require('fs').writeFileSync('ran.txt', 'x'), 300)"] });
+    const file = join(sb.proj, 'a.ts');
+    writeFileSync(file, 'export const a = 1;\n');
+    runHook(sb, [], edit(file));
+    runHook(sb, ['stop'], stop, { OMC_AUTO_CHECK_STOP_BUDGET_MS: '1' });
+    expect(existsSync(join(sb.proj, 'ran.txt'))).toBe(true);
+  });
+
+  it('the note about settings at the top of autoCheck stops once the user config has an entry', () => {
+    const sb = sandbox();
+    userConfig(sb, JSON.stringify({ autoCheck: { lint: { '.ts': PASS_LINT }, repos: { [sb.proj]: { lint: { '.ts': PASS_LINT } } } } }));
+    const other = tmp('ac-other-');
+    const file = join(other, 'a.ts');
+    writeFileSync(file, 'export const a = 1;\n');
+    const run = runHook(sb, [], { ...edit(file), cwd: other });
+    expect(run.additionalContext).not.toContain('no longer read');
+  });
+
+  it('a session opened through a symbolic link runs the command of the repository its real path names', () => {
+    const sb = sandbox({ lint: { '.ts': ['node', '-e', RAN] } });
+    expect(spawnSync('git', ['init', '-q'], { cwd: sb.proj }).status).toBe(0);
+    const link = join(sb.home, 'link');
+    symlinkSync(sb.proj, link);
+    writeFileSync(join(sb.proj, 'a.ts'), 'export const a = 1;\n');
+    runHook(sb, [], { ...edit(join(link, 'a.ts')), cwd: link });
+    expect(existsSync(join(sb.proj, 'ran.txt'))).toBe(true);
+  });
+
+  it('a Stop with no autoCheck entry starts no git process', () => {
+    const sb = sandbox('{"autoCheck":{"repos":{}}}');
+    writeFileSync(join(sb.bin, 'git'), '#!/bin/sh\necho called >> "$HOME/git-called.txt"\nexit 1\n');
+    chmodSync(join(sb.bin, 'git'), 0o755);
+    const run = runHook(sb, ['stop'], stop);
+    expect(run.status).toBe(0);
+    expect(run.json).toEqual({ continue: true, suppressOutput: true });
+    expect(existsSync(join(sb.home, 'git-called.txt'))).toBe(false);
+  });
+
+  it('settings at the top of autoCheck, outside repos, are not read and are noted once per session', () => {
+    const sb = sandbox(JSON.stringify({ autoCheck: { lint: { '.ts': ['node', '-e', RAN] } } }));
+    const file = join(sb.proj, 'a.ts');
+    writeFileSync(file, 'export const a = 1;\n');
+    expect(runHook(sb, [], edit(file)).additionalContext).toContain('no longer read');
+    expect(runHook(sb, [], edit(file)).additionalContext).toBe('');
+    expect(existsSync(join(sb.proj, 'ran.txt'))).toBe(false);
+  });
+
+  it('an entry alone switches the hook on: OMC_AUTO_CHECK is not needed', () => {
+    const sb = sandbox({ lint: { '.ts': ['node', '-e', "console.log('E1');process.exit(1)"] } });
+    const file = join(sb.proj, 'a.ts');
+    writeFileSync(file, 'export const a = 1;\n');
+    expect(runHook(sb, [], edit(file)).additionalContext).toContain('E1');
+  });
+
+  it('edits of documentation files do not run the test command; other files with the same names do', () => {
+    const cases: Array<[string, boolean]> = [
+      ['README.md', false], ['docs/guide.rst', false], ['LICENSE.txt', false], ['README.txt', false],
+      ['pages/a.mdx', true], ['CMakeLists.txt', true], ['requirements.txt', true], ['requirements-dev.txt', true],
+      ['tests/golden/out.txt', true], ['tests/readme.md', true],
+    ];
+    for (const [name, runs] of cases) {
+      const sb = sandbox({ test: ['node', '-e', RAN] });
+      const file = join(sb.proj, name);
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, 'x\n');
+      runHook(sb, [], edit(file));
+      runHook(sb, ['stop'], stop);
+      expect(existsSync(join(sb.proj, 'ran.txt')), name).toBe(runs);
+    }
+  });
+
+  it('detect suggests the golangci-lint and rubocop presets from their config files', () => {
+    for (const [file, preset] of [['.golangci.yml', 'golangci-lint'], ['.rubocop.yml', 'rubocop']]) {
+      const repo = tmp('ac-detect-');
+      writeFileSync(join(repo, file), '');
+      const home = tmp('ac-home-');
+      const out = spawnSync(process.execPath, [SCRIPT, 'detect'], { cwd: repo, env: { ...process.env, CLAUDE_CONFIG_DIR: join(home, '.claude') }, encoding: 'utf-8' });
+      expect(JSON.parse(out.stdout)).toMatchObject({ preset });
+    }
+  });
+
+  it('save keeps the other fields of the entry, a null answer removes its field, and an entry without fields is removed', () => {
+    const repo = tmp('ac-save-');
+    const configDir = join(tmp('ac-home-'), '.claude');
+    mkdirSync(configDir, { recursive: true });
+    const cfg = join(configDir, '.omc-config.json');
+    const save = (answer: unknown) => spawnSync(process.execPath, [SCRIPT, 'save'], { cwd: repo, env: { ...process.env, CLAUDE_CONFIG_DIR: configDir }, input: JSON.stringify(answer), encoding: 'utf-8' });
+    const repos = () => JSON.parse(readFileSync(cfg, 'utf-8')).autoCheck.repos;
+    writeFileSync(cfg, JSON.stringify({ autoCheck: { repos: { [repo]: { preset: 'eslint', maxFixRounds: 1, test: ['npm', 'test'] } } } }));
+    expect(save({ preset: null }).status).toBe(0);
+    expect(Object.values(repos())).toEqual([{ maxFixRounds: 1, test: ['npm', 'test'] }]);
+    expect(save({ test: null }).status).toBe(0);
+    expect(Object.values(repos())).toEqual([{ maxFixRounds: 1 }]);
+    expect(save({ preset: null, test: null }).status).toBe(0);
+    expect(repos()).toEqual({});
   });
 });

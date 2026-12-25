@@ -34,7 +34,7 @@ describe('reprobrakteam D05371: subagent rule delivery is scoped to the subagent
     try {
       writeFileSync(join(root, 'package.json'), '{"type":"module"}');
       mkdirSync(join(root, '.claude', 'rules'), { recursive: true });
-      writeFileSync(join(root, '.claude', 'rules', 'shared.md'), `${RULE_MARKER}\n`);
+      writeFileSync(join(root, '.claude', 'rules', 'shared.md'), `---\nglobs: src/**\n---\n${RULE_MARKER}\n`);
       mkdirSync(join(root, 'src'), { recursive: true });
       writeFileSync(join(root, 'src', 'a.ts'), 'export {};\n');
 

@@ -3,10 +3,11 @@
  * A later write that does not name a field must keep it: started_at, session_id, task_description, max_iterations.
  * The state file is written under a temporary directory only.
  */
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { stateWriteTool } from '../../tools/state-tools.js';
 
 const STARTED = '2026-12-25T10:00:00.000Z';
@@ -25,9 +26,13 @@ function readState(): Record<string, unknown> {
 describe('s5974-n2 state_write keeps the ralph run fields', () => {
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 's5974-ralph-state-'));
+    // The state tools validate the working directory against the git repository of the process cwd.
+    spawnSync('git', ['init', '-q', dir], { stdio: 'pipe' });
+    vi.spyOn(process, 'cwd').mockReturnValue(dir);
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     rmSync(dir, { recursive: true, force: true });
   });
 

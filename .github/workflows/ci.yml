@@ -237,6 +237,7 @@ jobs:
           src/acp/__tests__/sessions-windows.test.ts
           src/acp/__tests__/claim.test.ts
           tests/integration/delivery-check-windows.test.ts
+          src/cli/commands/__tests__/headroom-windows.test.ts
           tests/statechart/native-suite.test.ts
           tests/statechart/windows-smoke.test.ts
           src/__tests__/global-node-modules.test.ts

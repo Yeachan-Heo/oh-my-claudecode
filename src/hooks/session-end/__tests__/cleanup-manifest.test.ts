@@ -119,10 +119,13 @@ describe('durable SessionEnd cleanup manifest', () => {
     }
     const finished = readSessionEndJob(directory, sessionId);
     expect(finished?.phase).toBe('complete');
-    // The resume: SessionStart records last-start.json after the job was created.
-    const sessionDir = join(directory, '.omc', 'state', 'sessions', sessionId);
-    mkdirSync(sessionDir, { recursive: true });
-    writeFileSync(join(sessionDir, 'last-start.json'), JSON.stringify({ session_id: sessionId, started_at: new Date(Date.parse(finished!.createdAt) + 1000).toISOString() }));
+
+    // A resume is recorded by SessionStart as last-start.json with a start after the job was created; without it a completed manifest is returned as is.
+    const startedDir = join(sessionEndJobsDirectory(directory), '..', 'sessions', sessionId);
+    mkdirSync(startedDir, { recursive: true });
+    writeFileSync(join(startedDir, 'last-start.json'), JSON.stringify({
+      started_at: new Date(Date.parse(finished!.createdAt) + 1_000).toISOString(),
+    }));
 
     const second = prepareCoreManifest(directory, sessionId, { transcriptPath: '/tmp/second-end' });
     expect(second?.phase).not.toBe('complete');

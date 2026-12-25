@@ -1,8 +1,14 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { astGrepReplaceTool, astGrepSearchTool } from '../ast-tools.js';
+
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  return { ...actual, spawnSync: vi.fn(actual.spawnSync) };
+});
 
 describe('ast tool pattern validation', () => {
   const directories: string[] = [];
@@ -87,6 +93,135 @@ describe('ast tool pattern validation', () => {
     const text = result.content[0]?.text ?? '';
     expect(text).toContain('Found 1 match');
     expect(text).toContain('sample.py');
+  });
+
+  it('rejects a pattern tree-sitter cannot parse instead of aborting the process (python)', async () => {
+    const directory = createProject({ 'sample.py': 'x = 1\n' });
+
+    const result = await astGrepSearchTool.handler({
+      pattern: 'let $X = $Y',
+      language: 'python',
+      path: directory,
+    });
+
+    const text = result.content[0]?.text ?? '';
+    expect(text).toContain('Patterns must be valid AST nodes for the language');
+    expect(text).not.toContain('No matches found');
+  });
+
+  it('rejects a pattern tree-sitter cannot parse instead of aborting the process (go)', async () => {
+    const directory = createProject({ 'sample.go': 'package main\n\nfunc main() {}\n' });
+
+    const result = await astGrepSearchTool.handler({
+      pattern: 'let $X = $Y',
+      language: 'go',
+      path: directory,
+    });
+
+    const text = result.content[0]?.text ?? '';
+    expect(text).toContain('Patterns must be valid AST nodes for the language');
+    expect(text).not.toContain('No matches found');
+  });
+
+  it('accepts valid patterns that tree-sitter reports with a parse error', async () => {
+    const cases = [
+      { file: 'sample.java', language: 'java', pattern: 'System.out.println($X)', content: 'class A { void f() { System.out.println(1); } }\n' },
+      { file: 'sample.c', language: 'c', pattern: '$X->$Y', content: 'int f(struct s *p) { return p->x; }\n' },
+      { file: 'sample.rs', language: 'rust', pattern: 'Some($X)', content: 'fn f() -> Option<i32> { Some(1) }\n' },
+      { file: 'sample.cs', language: 'csharp', pattern: 'Console.WriteLine($X)', content: 'class A { void F() { Console.WriteLine(1); } }\n' },
+      { file: 'sample.css', language: 'css', pattern: 'color: $C', content: 'a { color: red; }\n' },
+    ];
+    for (const { file, language, pattern, content } of cases) {
+      const directory = createProject({ [file]: content });
+      const result = await astGrepSearchTool.handler({ pattern, language, path: directory });
+      const text = result.content[0]?.text ?? '';
+      expect(text, pattern).not.toContain('Patterns must be valid AST nodes for the language');
+      expect(text, pattern).toContain('Found 1 match');
+    }
+  });
+
+  it('runs the child-process check once for a pattern and language', async () => {
+    const directory = createProject({ 'sample.py': 'x = 1\n' });
+    const probes = () =>
+      vi.mocked(spawnSync).mock.calls.filter(([command]) => command === process.execPath).length;
+    const pattern = 'let $ALPHA = $BETA';
+
+    const before = probes();
+    const first = await astGrepSearchTool.handler({ pattern, language: 'python', path: directory });
+    const afterFirst = probes();
+    const second = await astGrepSearchTool.handler({ pattern, language: 'python', path: directory });
+
+    expect(first.content[0]?.text).toContain('Patterns must be valid AST nodes for the language');
+    expect(afterFirst - before).toBe(1);
+    expect(probes()).toBe(afterFirst);
+    expect(second.content[0]?.text).toBe(first.content[0]?.text);
+  });
+
+  it('does not remember a probe that could not start or timed out, and reports it apart from an invalid pattern', async () => {
+    const directory = createProject({ 'sample.py': 'x = 1\n' });
+    // Not used by any other case: a remembered verdict would skip the child process this test mocks.
+    const pattern = 'let $OMEGA = $PSI';
+    const real = vi.mocked(spawnSync).getMockImplementation();
+    if (real === undefined) throw new Error('spawnSync mock has no original implementation');
+    const probeCalls = () => vi.mocked(spawnSync).mock.calls.filter(([command]) => command === process.execPath);
+    const timedOut = {
+      status: null,
+      signal: 'SIGTERM',
+      stdout: '',
+      stderr: '',
+      pid: 0,
+      output: [],
+      error: Object.assign(new Error('spawnSync ETIMEDOUT'), { code: 'ETIMEDOUT' }),
+    } as unknown as ReturnType<typeof spawnSync>;
+    const before = probeCalls().length;
+
+    vi.mocked(spawnSync).mockImplementation(((command: string, args: readonly string[], options: object) =>
+      command === process.execPath ? timedOut : real(command, args, options)) as typeof spawnSync);
+    let first: string;
+    try {
+      const result = await astGrepSearchTool.handler({ pattern, language: 'python', path: directory });
+      first = result.content[0]?.text ?? '';
+    } finally {
+      vi.mocked(spawnSync).mockImplementation(real);
+    }
+
+    expect(first).toContain('Pattern check did not finish');
+    expect(first).not.toContain('Patterns must be valid AST nodes');
+    const [firstProbe] = probeCalls().slice(before);
+    expect(firstProbe?.[2]).toMatchObject({ windowsHide: true });
+
+    // Not memoized: the same pattern runs the probe again, and the real probe now rejects it.
+    const second = await astGrepSearchTool.handler({ pattern, language: 'python', path: directory });
+    expect(probeCalls().length - before).toBe(2);
+    expect(second.content[0]?.text).toContain('Patterns must be valid AST nodes for the language');
+  });
+
+  it('does not remember a probe that another signal killed, and reports it as not finished', async () => {
+    const directory = createProject({ 'sample.py': 'x = 1\n' });
+    const pattern = 'let $SIGMA = $TAU';
+    const real = vi.mocked(spawnSync).getMockImplementation();
+    if (real === undefined) throw new Error('spawnSync mock has no original implementation');
+    const killed = {
+      status: null,
+      signal: 'SIGKILL',
+      stdout: '',
+      stderr: '',
+      pid: 0,
+      output: [],
+    } as unknown as ReturnType<typeof spawnSync>;
+
+    vi.mocked(spawnSync).mockImplementation(((command: string, args: readonly string[], options: object) =>
+      command === process.execPath ? killed : real(command, args, options)) as typeof spawnSync);
+    let first: string;
+    try {
+      const result = await astGrepSearchTool.handler({ pattern, language: 'python', path: directory });
+      first = result.content[0]?.text ?? '';
+    } finally {
+      vi.mocked(spawnSync).mockImplementation(real);
+    }
+
+    expect(first).toContain('Pattern check did not finish');
+    expect(first).not.toContain('Patterns must be valid AST nodes');
   });
 
   it('rejects an invalid replace pattern without modifying the file', async () => {

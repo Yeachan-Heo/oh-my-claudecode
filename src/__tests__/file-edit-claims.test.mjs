@@ -98,7 +98,7 @@ describe('claimFile', () => {
     claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a1', sessionId: 's1', tool: 'Edit', now: 1_000 });
     const first = claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a2', sessionId: 's1', tool: 'Edit', now: 2_000 });
     expect(first).toMatchObject({ status: 'held_by_other', warn: true });
-    markFileClaimWarned({ stateDir, holder: first.record, warnKey: first.warnKey });
+    markFileClaimWarned({ stateDir, holder: first.record, warnKey: first.warnKey, now: 2_000 });
     expect(claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a2', sessionId: 's1', tool: 'Edit', now: 3_000 })).toMatchObject({ status: 'held_by_other', warn: false });
   });
 
@@ -113,7 +113,7 @@ describe('claimFile', () => {
     const first = claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a2', sessionId: 's1', tool: 'Edit', now: 2_000 });
     expect(first).toMatchObject({ status: 'held_by_other', warn: true });
     expect(claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a2', sessionId: 's1', tool: 'Edit', now: 2_500 })).toMatchObject({ warn: true });
-    markFileClaimWarned({ stateDir, holder: first.record, warnKey: first.warnKey });
+    markFileClaimWarned({ stateDir, holder: first.record, warnKey: first.warnKey, now: 2_000 });
     expect(claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a2', sessionId: 's1', tool: 'Edit', now: 3_000 })).toMatchObject({ warn: false });
   });
 
@@ -240,6 +240,8 @@ describe('pre-tool hook (OMC_FILE_LOCKS=1)', () => {
     return JSON.parse(r.stdout).hookSpecificOutput?.permissionDecision ?? null;
   };
   const warningOf = (r) => (r.stdout.trim() ? JSON.parse(r.stdout).hookSpecificOutput?.additionalContext ?? null : null);
+  // The [FILE LOCK] note is one line; the Edit reminder follows it after a blank line.
+  const lockNoteOf = (r) => warningOf(r)?.split('\n').find((l) => l.includes('[FILE LOCK]')) ?? null;
   const editOf = (agent, name) => ({
     tool_name: 'Edit',
     agent_id: agent,
@@ -337,7 +339,7 @@ describe('pre-tool hook (OMC_FILE_LOCKS=1)', () => {
     stateDir = join(project, '.omc', 'state');
     trackerState('s1', { a1: 'running', a2: 'running' });
     hook(editOf('a1', 'src/x.ts'));
-    const line = warningOf(hook(editOf('a2', 'src/x.ts')));
+    const line = lockNoteOf(hook(editOf('a2', 'src/x.ts')));
     expect(line).toContain('in session s1 on branch feat/holder since ');
     expect(line).not.toContain('\n');
   });
@@ -346,10 +348,10 @@ describe('pre-tool hook (OMC_FILE_LOCKS=1)', () => {
     trackerState('s1', { a1: 'running' });
     hook(editOf('a1', 'src/x.ts'));
     const other = { ...editOf('b1', 'src/x.ts'), session_id: 's2' };
-    expect(warningOf(hook(other))).toContain('in session s1');
-    expect(warningOf(hook(other))).toBeNull();
+    expect(lockNoteOf(hook(other))).toContain('in session s1');
+    expect(lockNoteOf(hook(other))).toBeNull();
     expect(releaseOwnerClaims({ stateDir, agentId: 'a1', sessionId: 's1' })).toBe(1);
-    expect(warningOf(hook(other))).toBeNull();
+    expect(lockNoteOf(hook(other))).toBeNull();
     expect(readRecord(file('src/x.ts')).owner).toMatchObject({ agent_id: 'b1', session_id: 's2' });
   });
 

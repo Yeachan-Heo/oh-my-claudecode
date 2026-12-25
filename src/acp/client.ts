@@ -6,6 +6,7 @@
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
+import { homedir } from 'node:os';
 import type { AcpAgentSpec } from './config.js';
 import { PermissionGate, type PermissionContext, type PermissionParams } from './permissions.js';
 import { AcpError, JsonRpcPeer, maxMessageBytes } from './jsonrpc.js';
@@ -20,6 +21,12 @@ const BASE_ENV_NAMES = [
   'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'PATHEXT', 'USERPROFILE', 'USERNAME', 'APPDATA', 'LOCALAPPDATA', 'PROGRAMDATA',
 ];
 const BASE_ENV_PREFIXES = ['LC_', 'XDG_'];
+/**
+ * Credential names (provider keys such as ANTHROPIC_API_KEY, OAuth tokens such as CLAUDE_CODE_OAUTH_TOKEN, and the AWS secrets). An adapter
+ * gets them only from the secrets store, never through envAllow.
+ */
+const PROVIDER_KEY_NAME =
+  /(?:_(?:API_KEY|AUTH_TOKEN|OAUTH_TOKEN)|^AWS_(?:ACCESS_KEY_ID|SECRET_ACCESS_KEY|SESSION_TOKEN|BEARER_TOKEN_BEDROCK))$/i;
 
 /**
  * Environment for an adapter: the base names, the prefixes and the alias's envAllow names only. Windows env names are not case-sensitive
@@ -31,7 +38,7 @@ export function adapterEnv(
   platform: NodeJS.Platform = process.platform,
 ): NodeJS.ProcessEnv {
   const fold = (name: string) => (platform === 'win32' ? name.toUpperCase() : name);
-  const allowed = new Set(envAllow.map(fold));
+  const allowed = new Set(envAllow.map(fold).filter((name) => !PROVIDER_KEY_NAME.test(name)));
   const out: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(env)) {
     if (value === undefined) continue;
@@ -40,6 +47,15 @@ export function adapterEnv(
     if (base || allowed.has(name)) out[key] = value;
   }
   return out;
+}
+
+/**
+ * The directory the adapter process starts in. npx runs a built-in adapter from its working directory and reads that directory's
+ * node_modules/.bin and .npmrc, so a built-in adapter starts in the home directory. A project command starts in the project. The
+ * session directory goes over the protocol either way; with no project directory (doctor) the caller's default applies.
+ */
+export function adapterStartDir(spec: AcpAgentSpec, projectCwd: string | undefined, home: string): string | undefined {
+  return spec.origin === 'default' ? home : projectCwd;
 }
 
 /**
@@ -99,6 +115,8 @@ export interface OpenOptions {
   spec: AcpAgentSpec;
   cwd: string;
   env?: NodeJS.ProcessEnv;
+  /** Provider credentials of this adapter only (see credentials.ts); added after the base allowlist. */
+  credentials?: Record<string, string>;
   onUpdate(params: unknown): void;
   permission: PermissionContext;
   /** Limit for the spawn and the initialize handshake: the turn's timeout, so a silent adapter cannot block the start. */
@@ -145,8 +163,8 @@ export class AcpConnection {
     // Read before the spawn: an invalid limit (ACP_CONFIG_INVALID) must not leave an adapter running.
     const limit = maxMessageBytes(env);
     const child = spawn(options.spec.command, options.spec.args, {
-      cwd: options.cwd,
-      env: adapterEnv(options.spec.envAllow, env),
+      cwd: adapterStartDir(options.spec, options.cwd, env.HOME ?? homedir()),
+      env: { ...adapterEnv(options.spec.envAllow, env), ...(options.credentials ?? {}) },
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
       // Windows starts a command such as npx through its .cmd shim, which needs a shell (as in hooks/plugin-patterns). The command and

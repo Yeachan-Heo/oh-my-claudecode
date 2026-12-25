@@ -149,7 +149,7 @@ describe("notifications.reply.rooms", () => {
 
   it("rejects a Slack room that is not the configured channel", () => {
     const slackRoutes = parseReplyRoutes([
-      { platform: "slack-bot", chat: "C1234567890", target: { pane: "%9" }, allowFrom: ["7"], activation: "mention", mentionPatterns: ["@omc"] },
+      { platform: "slack-bot", chat: "C1234567890", target: { pane: "%9" }, allowFrom: ["7"], activation: "mention", mentionPatterns: ["bot"] },
     ]);
     expect(() => parseRooms(["slack-bot:C1234567890"], slackRoutes, { slackChannelId: "C0000000000" })).toThrow("not the Slack channel");
   });
