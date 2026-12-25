@@ -13,9 +13,9 @@ import { clearDeckEntry } from './lib/deck-events.mjs';
 import { atomicWriteFileSync, withStateFileLockAtPathSync } from './lib/atomic-write.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
 import { recordTddFields, tddFieldsOfBash, tddFieldsOfTaskOutput, tddStateOn, tddTaskOutputFailed, tddTaskOutputStatus, tddTaskOutputTaskId, tddTaskOutputTerminal, tddTestNotRun, TDD_STATE_FILE, TDD_STATE_NAME, readTddRules, tddFieldsOfBashWrite } from './lib/tdd-guard.mjs';
-// Opt-in repeated-failure series helpers (OMC_JEV_FAILURE_SERIES=1): the series key, the nudge
-// and final thresholds. Unused while the switch is off.
-import { errorSeriesKey, finalThreshold, nudgeThreshold } from './lib/jev-failure-signature.mjs';
+// Repeated-failure series helpers: the series key, the call key that a successful call ends the series
+// with (jev-failure-series.mjs), and the nudge and final thresholds.
+import { callKey, errorSeriesKey, finalThreshold, nudgeThreshold, SERIES_WINDOW_MS } from './lib/jev-failure-signature.mjs';
 import { blockedErrorHint } from './lib/page-recovery-hint.mjs';
 // Opt-in computer use (OMC_COMPUTER=1): the note after a failed call of the qwen-cua-driver tools.
 import { computerUseEnabled } from './lib/computer-use.mjs';
@@ -122,7 +122,6 @@ function resolveErrorStatePaths(omcRoot, sessionId) {
 }
 
 // Constants
-const RETRY_WINDOW_MS = 60000; // 60 seconds
 // Package gap of the one-attempt-per-model-response rule: two failures of one series within this
 // window count as a single attempt when no stronger package key is available.
 const PACKAGE_GAP_MS = 2000;
@@ -237,37 +236,17 @@ function readErrorState(statePath) {
   }
 }
 
-// Calculate retry count
-function calculateRetryCount(existingState, toolName, currentTime) {
-  if (!existingState || existingState.tool_name !== toolName) {
-    return 1; // First failure for this tool
-  }
-
-  const lastErrorTime = new Date(existingState.timestamp).getTime();
-  // Guard against NaN from invalid timestamps
-  if (!Number.isFinite(lastErrorTime)) {
-    return 1; // Treat as first failure if timestamp is invalid
-  }
-  const timeDiff = currentTime - lastErrorTime;
-
-  if (timeDiff > RETRY_WINDOW_MS) {
-    return 1; // Outside retry window, reset count
-  }
-
-  return (existingState.retry_count || 1) + 1;
-}
-
 // Repeated-failure series, keyed by (tool, error signature) instead of the bare tool name. A
 // mutating command with a recognized target path keys the series by the path instead, so one file
-// ground in a circle by different methods is one series. The window and the package rule (one
-// attempt per model response) follow the retry window above.
+// ground in a circle by different methods is one series. The package rule (one attempt per model
+// response) is kept; the series window is SERIES_WINDOW_MS.
 function countFailureSeries(existingState, toolName, seriesKey, currentTime, packageKey) {
   const sameSeries = existingState
     && existingState.version === 2 // an old (pre-series) or broken state starts a fresh series
     && existingState.tool_name === toolName
     && existingState.error_key === seriesKey
     && Number.isFinite(new Date(existingState.timestamp).getTime());
-  if (!sameSeries || currentTime - new Date(existingState.timestamp).getTime() > RETRY_WINDOW_MS) {
+  if (!sameSeries || currentTime - new Date(existingState.timestamp).getTime() > SERIES_WINDOW_MS) {
     return { n: 1, newAttempt: true, newSeries: true };
   }
   const samePackage = packageKey
@@ -316,6 +295,36 @@ function writeFailureSeriesState(stateDir, toolName, retryCount, statePath, addi
     }
     atomicWriteFileSync(resolvedPath, text);
   } catch {}
+}
+
+// The state keeps the recent series in `series` (newest first, at most SERIES_KEEP, under SERIES_LIST_LIMIT_BYTES),
+// so alternating failures of two commands each reach the threshold. The top-level fields hold the latest call.
+const SERIES_KEEP = 5;
+const SERIES_LIST_LIMIT_BYTES = 4096;
+
+// The stored series of an error key: the top level or an entry of `series`, or null.
+function seriesOf(state, seriesKey) {
+  const entries = [state, ...(Array.isArray(state?.series) ? state.series : [])];
+  return entries.find((e) => e && e.error_key === seriesKey) ?? null;
+}
+
+// The series list written with this call: the call's own series first, then the other kept series by recency.
+function recentSeries(state, own) {
+  const seen = new Set([own.error_key]);
+  const others = [state, ...(Array.isArray(state?.series) ? state.series : [])]
+    .filter((e) => e && typeof e === 'object' && typeof e.error_key === 'string')
+    .sort((a, b) => (Date.parse(b.timestamp) || 0) - (Date.parse(a.timestamp) || 0));
+  const list = [own];
+  for (const e of others) {
+    if (seen.has(e.error_key)) continue;
+    seen.add(e.error_key);
+    const entry = { ...e };
+    delete entry.series;
+    list.push(entry);
+  }
+  let kept = list.slice(0, SERIES_KEEP);
+  while (kept.length > 1 && Buffer.byteLength(JSON.stringify(kept)) > SERIES_LIST_LIMIT_BYTES) kept = kept.slice(0, -1);
+  return kept;
 }
 
 // Write error state to a pre-resolved statePath (session-scoped or legacy)
@@ -544,11 +553,11 @@ async function main() {
       try { mkdirSync(stateDir, { recursive: true }); } catch {}
     }
 
-    // Opt-in repeated-failure series (OMC_JEV_FAILURE_SERIES=1, default off): failures of the
-    // same tool call signature are counted per session; at the nudge threshold the hook adds a
-    // nudge to the guidance, at the final threshold it escalates once per series. Without the
-    // variable the hook behaves exactly as before.
-    const failureSeriesEnabled = String(process.env.OMC_JEV_FAILURE_SERIES ?? '').trim() === '1';
+    // Repeated-failure series (on unless OMC_JEV_FAILURE_SERIES=0): failures of the same tool call
+    // signature are counted per session; at the nudge threshold the hook adds a nudge to the
+    // guidance, at the final threshold it escalates once per series. With the switch at 0 the hook
+    // counts nothing and keeps the base guidance.
+    const failureSeriesEnabled = String(process.env.OMC_JEV_FAILURE_SERIES ?? '').trim() !== '0';
 
     // Hoist retryCount so it is accessible for guidance generation after the lock
     let retryCount = 1;
@@ -574,20 +583,20 @@ async function main() {
 
     // Read-compute-write under lock to prevent concurrent retryCount corruption
     const stateWriteCompleted = withFileLockSync(statePath, () => {
-      // Read existing state and calculate the retry count (or the series number when enabled)
-      const existingState = readErrorState(statePath);
-      const currentTime = Date.now();
       if (!failureSeriesEnabled) {
-        retryCount = calculateRetryCount(existingState, toolName, currentTime);
         writeErrorState(stateDir, toolName, retryCount, statePath);
         return;
       }
-      const series = countFailureSeries(existingState, toolName, seriesKey, currentTime, packageKey);
+      // Read existing state and count the series number
+      const existingState = readErrorState(statePath);
+      const prior = seriesOf(existingState, seriesKey); // this call's series among the recent ones
+      const currentTime = Date.now();
+      const series = countFailureSeries(prior, toolName, seriesKey, currentTime, packageKey);
       retryCount = series.n;
       // A fresh series starts with fresh flags; flags are latched per series (each fires once).
-      const previous = (series.newSeries || !existingState)
+      const previous = (series.newSeries || !prior)
         ? { nudge: false, end: false }
-        : { nudge: existingState.nudge_sent === 1, end: existingState.end_sent === 1 };
+        : { nudge: prior.nudge_sent === 1, end: prior.end_sent === 1 };
       if (series.newAttempt) { // a package member fires nothing (one attempt per model response)
         if (series.n >= finalThreshold() && !previous.end) { // final state fires once per series
           steeringText = seriesEndStateText(toolName, series.n);
@@ -603,15 +612,18 @@ async function main() {
       }
 
       // Write the failure-series state (version 2)
-      writeFailureSeriesState(stateDir, toolName, retryCount, statePath, {
+      const fields = {
         signature_hash: signatureHash,
         path_hash: pathHash,
         error_key: seriesKey,
+        call_key: callKey(toolName, maskedData.tool_input),
         package_key: packageKey || null,
         package_ts: currentTime,
         nudge_sent: seriesFlags.nudge ? 1 : 0,
         end_sent: seriesFlags.end ? 1 : 0,
-      });
+      };
+      const own = { version: 2, tool_name: toolName, error: GENERIC_ERROR_CLASS, timestamp: new Date(currentTime).toISOString(), retry_count: retryCount, ...fields };
+      writeFailureSeriesState(stateDir, toolName, retryCount, statePath, { ...fields, series: recentSeries(existingState, own) });
     });
     if (!stateWriteCompleted) {
       console.error('[omc-tool-failure] state write skipped because the exclusive lock was unavailable');
@@ -636,8 +648,6 @@ async function main() {
     if (steeringText) {
       // A fired nudge or final state replaces the base text (each fires once per series).
       guidance = steeringText;
-    } else if (!failureSeriesEnabled && retryCount >= 5) {
-      guidance = `Tool "${toolName}" has failed ${retryCount} times. Stop retrying the same approach — try a different command, check dependencies, or ask the user for guidance.`;
     } else {
       guidance = `Tool "${toolName}" failed. Analyze the error, fix the issue, and continue working.`;
     }

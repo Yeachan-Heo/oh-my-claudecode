@@ -19,6 +19,8 @@ import { tokenizeBash, tokenizePowerShell } from './shell-parse.mjs';
 export const SIGNATURE_MAX = 200; // cut length of the masked signature
 export const DEFAULT_NUDGE_THRESHOLD = 3; // series repetition that fires the nudge
 export const DEFAULT_FINAL_THRESHOLD = 4; // series repetition that fires the final state
+// A failure more than this long after the previous one of its series starts a new series.
+export const SERIES_WINDOW_MS = 30 * 60 * 1000;
 
 const hash16 = (text) => createHash('sha256').update(String(text ?? '')).digest('hex').slice(0, 16);
 
@@ -2315,4 +2317,13 @@ export function errorSeriesKey(toolName, toolInput, error) {
       ? `${toolName}|${hash}|${commandHash(toolName, toolInput)}`
       : `${toolName}|${hash}`;
   return { signature, hash, path, pathHash, key };
+}
+
+/**
+ * The key of one call, for the successful call that ends its series: the collapsed command of a
+ * Bash or PowerShell call, the whole input of any other call. Only its hash is persisted.
+ */
+export function callKey(toolName, toolInput) {
+  if (toolName === 'Bash' || toolName === 'PowerShell') return commandHash(toolName, toolInput);
+  return hash16(JSON.stringify(toolInput ?? null));
 }
