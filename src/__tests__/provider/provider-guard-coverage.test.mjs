@@ -71,6 +71,10 @@ describe('provider guard coverage: review 6145 points', () => {
     expect(denied(mcp({ code: 'pwsh -c "Set-Content out.txt y"' }))).toBe(false);
     expect(denied(mcp({ script: 'pwsh -c "Set-Content out.txt y"' }))).toBe(false);
     expect(denied(mcp({ command: 'pwsh -c "Set-Content .git/x y"' }))).toBe(true);
+    expect(denied(mcp({ code: '~/.claude/.credentials.json' }))).toBe(true);
+    expect(denied(mcp({ code: '.git/hooks/pre-commit' }))).toBe(true);
+    expect(denied(mcp({ script: '~/.claude/.credentials.json' }))).toBe(true);
+    expect(denied(mcp({ script: '.git/hooks/pre-commit' }))).toBe(true);
   });
 
   it('the content keys named in the review pass as text', () => {

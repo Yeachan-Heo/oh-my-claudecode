@@ -1,6 +1,7 @@
 /* global process */
 // guardResponse on PowerShell calls: write cmdlets, their short aliases and redirections that name a protected path are refused;
 // reads and ordinary writes pass. The guard runs with an empty environment, so the worker scope applies.
+// A Bash call that starts a Windows shell (pwsh, cmd, sudo, bash -c) and writes to .git is refused; the tables below run through a Bash call.
 import { describe, expect, it } from 'vitest';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -10,6 +11,67 @@ const guard = require(fileURLToPath(new URL('../../../scripts/provider/provider-
 
 const powershell = (command) => guard.guardResponse({ tool_name: 'PowerShell', tool_input: { command } }, {});
 const isDenied = (command) => powershell(command)?.hookSpecificOutput?.permissionDecision === 'deny';
+
+// Windows shell hosts behind a Bash call: the cases of the review 6145 trial (szkic-6145-proba.cjs), run with an empty env.
+const shell = (command) => guard.guardResponse({ tool_name: 'Bash', tool_input: { command } }, {});
+const isShellDenied = (command) => shell(command)?.hookSpecificOutput?.permissionDecision === 'deny';
+
+describe('Windows shell hosts that write to a protected path behind a Bash call', () => {
+  const yes = [
+    'pwsh -c "Set-Content .git/x y"',
+    '"/usr/bin/pwsh" -c "cd src; Set-Content .git/x y"',
+    '"C:\\Windows\\System32\\cmd.exe" /c "ver & echo x > .git\\config"',
+    '"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -c "Set-Content .git/x y"',
+    '"C:\\Program Files (x86)\\PowerShell\\7\\pwsh.exe" -c "a; Set-Content .git/x y"',
+    'pwsh -c "Write-Host \\"a; b\\"; Set-Content .git/x y"',
+    'pwsh -c echo 1\\; Set-Content .git/x y',
+    "pwsh -Command - <<'X'\nSet-Content .git/x y\nX\necho",
+    'pwsh -NoProfile \\\n -c "Set-Content .git/x y"',
+    'sudo --preserve-env pwsh -c "Set-Content .git/x y"',
+    'sudo -- pwsh -c "Set-Content .git/x y"',
+    'env -u FOO pwsh -c "Set-Content .git/x y"',
+    'bash -c "pwsh -c Set-Content .git/x"',
+    'bash -c "pwsh -c \\"cd src; Set-Content .git/x y\\""',
+    "bash -lc 'cd a; pwsh -c \"b; Set-Content .git/x y\"'",
+    'A="b c" pwsh -c "Set-Content .git/x y"',
+    'export A=1 && pwsh -c "Set-Content .git/x y"',
+    'if true; then pwsh -c "Set-Content .git/x y"; fi',
+    '(pwsh -c "Set-Content .git/x y")',
+    '{ pwsh -c "Set-Content .git/x y"; }',
+    'echo "$(pwsh -c Set-Content .git/x y)"',
+    "cat > n <<E\ndon't\nE\npwsh -c 'a; Set-Content .git/x y'",
+    'timeout -s KILL 5 nice -n 5 pwsh -c "Set-Content .git/x y"',
+    'ls | xargs -I{} pwsh -c "Set-Content .git/x y"',
+    'cmd /c echo x ^& echo y ^> .git/config',
+    'true && ./bin/pwsh.exe -c "Set-Content .git/x y"',
+  ];
+  const no = [
+    'pwsh -c Set-Content a; cat .git/config',
+    'echo pwsh .git/x',
+    'git commit -m "pwsh -c Set-Content .git/x"',
+    'cat docs/pwsh .git/x',
+    'grep -r cmd .git/x',
+    'cmd-tool .git',
+    'node $cmd .git',
+    'npm run cmd .git',
+  ];
+
+  it.each(yes)('denies: %s', (command) => {
+    expect(isShellDenied(command)).toBe(true);
+  });
+
+  it.each(no)('lets through: %s', (command) => {
+    expect(isShellDenied(command)).toBe(false);
+  });
+
+  it('answers a chain of 20000 nice and timeout flags in under 2 s', () => {
+    for (const command of ['nice ' + '-1 '.repeat(20000) + 'true', 'timeout ' + '-s '.repeat(20000) + '; true']) {
+      const started = performance.now();
+      shell(command);
+      expect(performance.now() - started).toBeLessThan(2000);
+    }
+  });
+});
 
 describe('PowerShell write forms', () => {
   it('expands $env:USERPROFILE and reads a quoted path with spaces whole', () => {
