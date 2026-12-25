@@ -244,6 +244,8 @@ describe('hook integrity baseline and verification', () => {
     expect(out.hookSpecificOutput.hookEventName).toBe('PreToolUse');
     expect(out.hookSpecificOutput.permissionDecision).toBe('deny');
     expect(out.hookSpecificOutput.permissionDecisionReason).toContain('differs from its baseline');
+    // The way out is in the message: the store for this root, run outside the session.
+    expect(out.hookSpecificOutput.permissionDecisionReason).toContain(`omc hook-integrity store --root "${plugin}" in a terminal outside this session`);
   });
 
   it('enforce: a tampered PostToolUse hook is skipped with a systemMessage and no permission decision', async () => {
@@ -255,6 +257,7 @@ describe('hook integrity baseline and verification', () => {
     const out = JSON.parse(run.stdout.trim());
     expect(out.continue).toBe(true);
     expect(out.systemMessage).toContain('skipped');
+    expect(out.systemMessage).toContain(`omc hook-integrity store --root "${plugin}" in a terminal outside this session`);
     expect(out.hookSpecificOutput).toBeUndefined();
     expect(run.stdout).not.toContain('permissionDecision');
   });
