@@ -1436,7 +1436,7 @@ describe('browser launcher repo and install rules', () => {
     expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
   }, 60_000);
 
-  it.runIf(typeof globalThis.WebSocket === 'function')('the dialog guard attaches through the global WebSocket of Node.js 22 from a copy with no node_modules', async () => {
+  it.runIf(NODE_22_OR_NEWER)('the dialog guard attaches through the global WebSocket of Node.js 22 from a copy with no node_modules', async () => {
     const server = createHttpServer();
     const wss = new WebSocketServer({ server, path: '/devtools/browser/global' });
     wss.on('connection', (socket) => {
@@ -1465,7 +1465,7 @@ describe('browser launcher repo and install rules', () => {
     }
   }, 60_000);
 
-  it.runIf(typeof globalThis.WebSocket === 'function')('the dialog guard releases an unresponsive native WebSocket at its close deadline', async () => {
+  it.runIf(NODE_22_OR_NEWER)('the dialog guard releases an unresponsive native WebSocket at its close deadline', async () => {
     const server = createHttpServer();
     const wss = new WebSocketServer({ server, path: '/devtools/browser/unresponsive' });
     const peers: WebSocket[] = [];
