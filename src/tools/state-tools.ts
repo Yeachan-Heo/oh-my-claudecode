@@ -1493,8 +1493,9 @@ export const stateWriteTool: ToolDefinition<{
           statePath,
           (current) => !sessionId || !current || canClearStateForSession(current, sessionId),
           (current) => {
-            if (mode !== 'ralph') return stateWithMeta;
-            // A ralph update keeps the fields the call does not name (counters, prompt, start time) (D066-N1).
+            // A ralph update within an active run keeps the fields the call does not name (counters, prompt, start time) (D066-N1).
+            // A run started after a finished one takes only its own fields, so counters and completion time do not carry over (1495).
+            if (mode !== 'ralph' || current?.active !== true) return stateWithMeta;
             writtenState = { ...(current ?? {}), ...stateWithMeta, started_at: stateWithMeta.started_at ?? current?.started_at ?? new Date().toISOString() };
             return writtenState;
           },

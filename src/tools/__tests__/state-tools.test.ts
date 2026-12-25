@@ -559,6 +559,17 @@ describe('state-tools', () => {
       expect(stored.started_at).toBe(startedAt);
     });
 
+    it('does not carry the fields of a finished ralph run into a new run (1495)', async () => {
+      const sessionId = 'state-write-new-ralph-run';
+      await stateWriteTool.handler({ mode: 'ralph', state: { active: true, iteration: 7, max_iterations: 9, prompt: 'old run' }, session_id: sessionId, workingDirectory: TEST_DIR });
+      await stateWriteTool.handler({ mode: 'ralph', state: { active: false, completed_at: '2026-12-20T10:00:00.000Z' }, session_id: sessionId, workingDirectory: TEST_DIR });
+      await stateWriteTool.handler({ mode: 'ralph', state: { active: true, prompt: 'new run' }, session_id: sessionId, workingDirectory: TEST_DIR });
+      const written = JSON.parse(readFileSync(join(TEST_DIR, '.omc', 'state', 'sessions', sessionId, 'ralph-state.json'), 'utf-8'));
+      expect(written.prompt).toBe('new run');
+      expect(written.iteration).toBeUndefined();
+      expect(written.completed_at).toBeUndefined();
+    });
+
     it('preserves Team resume fields during an intentional partial update', async () => {
       const sessionId = 'team-resume-proof';
       await withIsolatedStateDir(async () => {
