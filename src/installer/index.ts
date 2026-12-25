@@ -2459,7 +2459,7 @@ function readSkillMarkerSums(skillDir: string): Set<string> {
 }
 
 /** Digests OMC may own in a skill directory: the marker's records and the digests of the bundled skill's files. */
-function ownedSkillSums(skillDir: string, sourceDir: string | null): Set<string> {
+export function ownedSkillSums(skillDir: string, sourceDir: string | null): Set<string> {
   const sums = readSkillMarkerSums(skillDir);
   if (sourceDir !== null) {
     for (const file of listSkillTreeFiles(sourceDir) ?? []) {
