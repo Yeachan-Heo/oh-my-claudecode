@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -105,6 +105,13 @@ describe('durable SessionEnd cleanup manifest', () => {
     }
     const finished = readSessionEndJob(directory, sessionId);
     expect(finished?.phase).toBe('complete');
+
+    // A resume is recorded by SessionStart as last-start.json with a start after the job was created; without it a completed manifest is returned as is.
+    const startedDir = join(sessionEndJobsDirectory(directory), '..', 'sessions', sessionId);
+    mkdirSync(startedDir, { recursive: true });
+    writeFileSync(join(startedDir, 'last-start.json'), JSON.stringify({
+      started_at: new Date(Date.parse(finished!.createdAt) + 1_000).toISOString(),
+    }));
 
     const second = prepareCoreManifest(directory, sessionId, { transcriptPath: '/tmp/second-end' });
     expect(second?.phase).not.toBe('complete');
