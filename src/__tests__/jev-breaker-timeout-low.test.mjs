@@ -56,7 +56,7 @@ describe('breaker low scope for missing responses', () => {
   it('is off without the variable: three no-response failures of a low point hold back every point, nothing is logged', () => {
     const settings = settingsOf();
     expect(settings.timeoutLow).toBe(false);
-    timeouts(settings, ['slop-warning', 'slop-warning', 'slop-warning']);
+    timeouts(settings, ['simplifier-trigger', 'simplifier-trigger', 'simplifier-trigger']);
     const state = readState(settings);
     expect(state.reason).toBe('no-response');
     expect('scope' in state).toBe(false);
@@ -70,16 +70,16 @@ describe('breaker low scope for missing responses', () => {
   it('three missing responses of a low point in a minute hold back low points only (scope low), logged once', () => {
     const settings = lowSettings();
     const t0 = Date.now();
-    timeouts(settings, ['slop-warning', 'slop-warning', 'slop-warning'], t0);
+    timeouts(settings, ['simplifier-trigger', 'simplifier-trigger', 'simplifier-trigger'], t0);
     const state = readState(settings);
     expect(state.reason).toBe('no-response');
     expect(state.scope).toBe('low');
     const rows = openings(settings);
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ reason: 'no-response', scope: 'low', seconds: 60, until: state.until, since: state.since });
-    expect(admitRequest(settings, 'slop-warning').skip?.mode).toBe('circuit-open');
-    expect(admitRequest(settings, 'slop-warning').skip?.breaker.scope).toBe('low');
-    for (const point of ['model-routing', 'task-size', 'content-rule-judge', 'loop-continuation']) {
+    expect(admitRequest(settings, 'simplifier-trigger').skip?.mode).toBe('circuit-open');
+    expect(admitRequest(settings, 'simplifier-trigger').skip?.breaker.scope).toBe('low');
+    for (const point of ['model-routing', 'content-rule-judge', 'loop-continuation']) {
       expect(admitRequest(settings, point).skip).toBeUndefined();
     }
     expect(openings(settings)).toHaveLength(1);
@@ -93,7 +93,7 @@ describe('breaker low scope for missing responses', () => {
     expect('scope' in state).toBe(false);
     expect(openings(settings)).toHaveLength(1);
     expect(openings(settings)[0].scope).toBe('all');
-    for (const point of ['slop-warning', 'model-routing', 'task-size']) {
+    for (const point of ['simplifier-trigger', 'model-routing', 'content-rule-judge']) {
       expect(admitRequest(settings, point).skip?.mode).toBe('circuit-open');
     }
   });
@@ -101,7 +101,7 @@ describe('breaker low scope for missing responses', () => {
   it('mixed failures: two low and one high give scope low; the third high one widens it to every point', () => {
     const settings = lowSettings();
     const t0 = Date.now();
-    timeouts(settings, ['slop-warning', 'slop-warning', 'model-routing'], t0);
+    timeouts(settings, ['simplifier-trigger', 'simplifier-trigger', 'model-routing'], t0);
     const low = readState(settings);
     expect(low.scope).toBe('low');
     recordFailure(settings, NO_RESPONSE, t0 + 300, 'model-routing');
@@ -124,7 +124,7 @@ describe('breaker low scope for missing responses', () => {
     const t0 = Date.now();
     recordFailure(settings, { reason: 'http-429', opens: true, seconds: 20 }, t0 - 1000);
     const before = readState(settings);
-    timeouts(settings, ['slop-warning', 'slop-warning', 'slop-warning'], t0);
+    timeouts(settings, ['simplifier-trigger', 'simplifier-trigger', 'simplifier-trigger'], t0);
     const after = readState(settings);
     expect('scope' in after).toBe(false);
     expect(after.reason).toBe('http-429');
@@ -134,7 +134,7 @@ describe('breaker low scope for missing responses', () => {
   it('an opening for every point widens an open low scope and keeps its later end; since_all starts at the widening', () => {
     const settings = lowSettings();
     const t = Date.now();
-    timeouts(settings, ['slop-warning', 'slop-warning', 'slop-warning'], t);
+    timeouts(settings, ['simplifier-trigger', 'simplifier-trigger', 'simplifier-trigger'], t);
     const low = readBreaker(settings, t + 1000);
     expect(low.scope).toBe('low');
     expect('since_all' in low).toBe(false);
@@ -178,11 +178,11 @@ describe('breaker low scope for missing responses', () => {
 describe('breakerCovers and noticeWanted', () => {
   it('scope low covers only low points; a breaker without scope covers every point', () => {
     const low = { until: 2, reason: 'no-response', since: 1, scope: 'low' };
-    expect(breakerCovers(low, 'slop-warning') && breakerCovers(low, 'simplifier-trigger') && breakerCovers(low, 'context-pruning')).toBe(true);
-    expect(breakerCovers(low, 'model-routing') || breakerCovers(low, 'compaction') || breakerCovers(low, 'task-size') || breakerCovers(low, 'unknown') || breakerCovers(low, undefined)).toBe(false);
+    expect(breakerCovers(low, 'simplifier-trigger') && breakerCovers(low, 'context-pruning')).toBe(true);
+    expect(breakerCovers(low, 'model-routing') || breakerCovers(low, 'compaction') || breakerCovers(low, 'content-rule-judge') || breakerCovers(low, 'unknown') || breakerCovers(low, undefined)).toBe(false);
     expect(breakerCovers({ until: 2, reason: 'http-429', since: 1 }, 'model-routing')).toBe(true);
     expect(breakerCovers({ until: 2, reason: 'no-response', since: 1 }, 'model-routing')).toBe(true);
-    expect(breakerCovers(undefined, 'slop-warning')).toBe(false);
+    expect(breakerCovers(undefined, 'simplifier-trigger')).toBe(false);
   });
 
   it('a notice only for reasons other than no-response and for no-response longer than ten minutes', () => {
