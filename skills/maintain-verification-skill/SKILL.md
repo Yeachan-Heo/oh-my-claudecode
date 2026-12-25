@@ -1,6 +1,6 @@
 ---
 name: maintain-verification-skill
-description: "Keep the project's verify skill and feature map current; split drift from regressions."
+description: "Keep the verification skill and feature map live; split drift, regressions, blocked checks."
 aliases: []
 metadata:
   credits:

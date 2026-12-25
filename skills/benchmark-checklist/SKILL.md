@@ -1,6 +1,6 @@
 ---
 name: benchmark-checklist
-description: "Vet a measurement before running, reporting or acting on it: claim, threshold, repeats, limiter."
+description: "Vet a measurement before running, reporting or acting on it: claim, threshold, repeated, limiter."
 aliases: []
 metadata:
   credits:

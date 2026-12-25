@@ -1,6 +1,6 @@
 ---
 name: teach
-description: "Teach a learner what, how and why at their level, smallest complete explanation first."
+description: "Explain to a learner what, how and why at their level, smallest complete explanation first."
 aliases: []
 metadata:
   credits:

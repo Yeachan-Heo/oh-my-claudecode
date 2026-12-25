@@ -1,6 +1,6 @@
 ---
 name: blast-radius
-description: "Find what a change could break beyond the diff: pinned deps, timing, format consumers."
+description: "Find what real code a change could break beyond the diff: pinned deps, timing, format consumers."
 aliases: []
 metadata:
   credits:
