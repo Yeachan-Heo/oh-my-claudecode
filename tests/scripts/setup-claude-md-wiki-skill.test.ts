@@ -22,6 +22,18 @@ function allFiles(dir: string): string[] {
 describe.skipIf(process.platform === 'win32')('setup-claude-md.sh wiki skill install', () => {
   let work: string;
 
+  it('writes the OMC marker beside the wiki skill it installs', () => {
+    const target = join(work, 'skills', 'wiki', 'SKILL.md');
+    const fn = extract(/^install_reference_skill\(\) \{\n[\s\S]*?\n\}\n/m);
+    const r = spawnSync('bash', ['-c', `set -euo pipefail\n${fn}\ninstall_reference_skill "$SRC"\n`], {
+      encoding: 'utf8',
+      env: { ...process.env, SKILL_TARGET_PATH: target, SRC: SCRIPT },
+      timeout: 30_000,
+    });
+    expect(r.status, r.stderr).toBe(0);
+    expect(readFileSync(join(work, 'skills', 'wiki', '.omc-managed'), 'utf8')).toBe('omc-managed\n');
+  });
+
   beforeEach(() => {
     work = mkdtempSync(join(tmpdir(), 's5964-n2-setup-'));
   });
