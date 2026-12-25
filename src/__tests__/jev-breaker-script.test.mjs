@@ -1331,7 +1331,7 @@ describe('outage notice in a hook script', () => {
     writeFileSync(join(caseDir, 'worker.mjs'), [
       "import { recordJevShadow, setJevSessionId } from " + JSON.stringify(shadowUrl) + ";",
       "setJevSessionId('worker-session');",
-      "recordJevShadow({ point: 'task-size', state: { prompt: 'x' }, questions: { skill_trigger: { type: 'noul', criteria: { yes: 'a', no: 'b' } } }, heuristic: false });",
+      "recordJevShadow({ point: 'task-size', state: { prompt: 'x' }, questions: { task_size: { type: 'noul', criteria: { yes: 'a', no: 'b' } } }, heuristic: false });",
       "console.log(JSON.stringify({ continue: true }));",
     ].join('\n'));
     writeFileSync(join(caseDir, 'runner.mjs'), [
