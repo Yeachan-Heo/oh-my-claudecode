@@ -336,44 +336,87 @@ export function getFilesForLanguages(
   return files;
 }
 
+/** Upper bound for the output of `git check-ignore`: one line per ignored file, and the walk bounds the file count. */
+const CHECK_IGNORE_MAX_BUFFER = 256 * 1024 * 1024;
+
 /**
- * Files a repo-wide rewrite must leave alone: the ones git ignores, and the ones inside a nested checkout
- * (another session's worktree below the searched root, which has its own .git entry). Git cannot restore
- * changes made there, so the rewrite does not touch them.
+ * The nearest directory at or above `dir` with a .git entry (a repository, submodule or worktree), or null outside git.
  */
-function rewriteExcludedFiles(searchRoot: string, files: string[]): Set<string> {
-  const excluded = new Set<string>();
-  const resolved = resolve(searchRoot);
-  const root = statSync(resolved).isDirectory() ? resolved : dirname(resolved);
+function checkoutOf(dir: string, cache: Map<string, string | null>): string | null {
+  const known = cache.get(dir);
+  if (known !== undefined) return known;
+  const parent = dirname(dir);
+  const found = existsSync(join(dir, ".git"))
+    ? dir
+    : parent === dir
+      ? null
+      : checkoutOf(parent, cache);
+  cache.set(dir, found);
+  return found;
+}
 
-  // check-ignore exits 1 when no path is ignored and 128 outside a repository: both print nothing.
-  let ignored = "";
-  try {
-    ignored = execFileSync("git", ["check-ignore", "-z", "--stdin"], {
-      cwd: root,
-      input: files.join("\0"),
-      encoding: "utf-8",
-      stdio: ["pipe", "pipe", "ignore"],
-    });
-  } catch (error) {
-    ignored = (error as { stdout?: string }).stdout ?? "";
-  }
-  for (const path of ignored.split("\0")) {
-    if (path !== "") excluded.add(path);
-  }
+/**
+ * Files a repo-wide rewrite leaves alone, each with its reason. Git cannot restore changes made in a nested checkout
+ * (a submodule or another worktree below the searched directory), so those are excluded when the searched directory is
+ * inside git. A searched directory outside git is a workspace: the repositories below it are rewritten. A file named as
+ * the path is never excluded.
+ */
+function rewriteExcludedFiles(searchRoot: string, files: string[]): Map<string, string> {
+  const excluded = new Map<string, string>();
+  const root = resolve(searchRoot);
+  if (statSync(root).isFile()) return excluded;
 
-  const nested = new Map<string, boolean>();
-  const inNestedCheckout = (dir: string): boolean => {
-    if (dir === root || !dir.startsWith(root + sep)) return false;
-    let known = nested.get(dir);
-    if (known === undefined) {
-      known = existsSync(join(dir, ".git")) || inNestedCheckout(dirname(dir));
-      nested.set(dir, known);
-    }
-    return known;
-  };
+  const checkouts = new Map<string, string | null>();
+  const inNestedCheckout = (dir: string): boolean =>
+    dir !== root &&
+    dir.startsWith(root + sep) &&
+    (existsSync(join(dir, ".git")) || inNestedCheckout(dirname(dir)));
+  const rootInGit = checkoutOf(root, checkouts) !== null;
+
+  const candidates: string[] = [];
   for (const file of files) {
-    if (inNestedCheckout(dirname(file))) excluded.add(file);
+    if (rootInGit && inNestedCheckout(dirname(file))) {
+      excluded.set(file, "inside a nested checkout");
+    } else {
+      candidates.push(file);
+    }
+  }
+
+  // Each file is asked of the nearest checkout above it: its own repository's .gitignore decides.
+  const byCheckout = new Map<string, string[]>();
+  for (const file of candidates) {
+    const repo = checkoutOf(dirname(file), checkouts);
+    if (repo === null) continue;
+    const group = byCheckout.get(repo);
+    if (group) group.push(file);
+    else byCheckout.set(repo, [file]);
+  }
+
+  for (const [repo, group] of byCheckout) {
+    const relToFile = new Map(group.map((file): [string, string] => [relative(repo, file), file]));
+    let ignored = "";
+    try {
+      ignored = execFileSync("git", ["check-ignore", "-z", "--stdin"], {
+        cwd: repo,
+        input: [...relToFile.keys()].join("\0"),
+        encoding: "utf-8",
+        maxBuffer: CHECK_IGNORE_MAX_BUFFER,
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+    } catch (error) {
+      // Exit 1 means no path is ignored. Any other failure means git gave no answer: the error stops the
+      // rewrite before it writes a file.
+      const { status, stderr } = error as { status?: number | null; stderr?: string };
+      if (status !== 1) {
+        throw new Error(
+          `git check-ignore failed in ${repo} (exit ${status ?? "unknown"}): ${String(stderr ?? "").trim()}`,
+        );
+      }
+    }
+    for (const path of ignored.split("\0")) {
+      const file = relToFile.get(path);
+      if (file !== undefined) excluded.set(file, "ignored by git");
+    }
   }
   return excluded;
 }
