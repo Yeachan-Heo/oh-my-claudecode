@@ -1,4 +1,4 @@
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { delimiter, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -96,7 +96,18 @@ describe('omc launch keeps the session state written into the runtime config dir
     const rebuiltDir = prepareOmcLaunchConfigDir(profileDir);
 
     expect(lstatSync(join(rebuiltDir, 'history.jsonl')).isSymbolicLink()).toBe(true);
-    expect(readFileSync(join(profileDir, '.omc-session-data', 'history.jsonl'), 'utf-8')).toBe('first\n');
+    expect(readFileSync(join(profileDir, 'history.jsonl'), 'utf-8')).toBe('first\n');
+  });
+
+  it('session data the base lacks is created in the base dir and linked, with no store dir beside it', () => {
+    const profileDir = makeProfileDir({});
+    const runtimeDir = prepareOmcLaunchConfigDir(profileDir);
+
+    expect(existsSync(join(profileDir, '.omc-session-data'))).toBe(false);
+    expect(lstatSync(join(profileDir, 'projects')).isDirectory()).toBe(true);
+    expect(lstatSync(join(runtimeDir, 'projects')).isSymbolicLink()).toBe(true);
+    expect(readFileSync(join(profileDir, 'history.jsonl'), 'utf-8')).toBe('');
+    expect(lstatSync(join(runtimeDir, 'history.jsonl')).isSymbolicLink()).toBe(true);
   });
 
   it('transcripts an older runtime dir holds move to the store once and keep their timestamps', () => {
@@ -112,7 +123,7 @@ describe('omc launch keeps the session state written into the runtime config dir
     const rebuiltDir = prepareOmcLaunchConfigDir(profileDir);
 
     expect(lstatSync(join(rebuiltDir, 'projects')).isSymbolicLink()).toBe(true);
-    const stored = join(profileDir, '.omc-session-data', 'projects', 'p', 't.jsonl');
+    const stored = join(profileDir, 'projects', 'p', 't.jsonl');
     expect(readFileSync(stored, 'utf-8')).toBe('old\n');
     expect(statSync(stored).mtimeMs).toBe(past.getTime());
   });

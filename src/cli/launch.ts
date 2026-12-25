@@ -554,9 +554,8 @@ const OMC_MIRRORED_ENTRIES = [
   'settings.local.json',
 ];
 
-// Session state Claude Code keeps in its config dir. It lives in a store beside the base dir, not in the runtime
-// dir that prepare swaps, so a relaunch neither deletes it nor copies it again.
-const OMC_SESSION_STORE_DIRNAME = '.omc-session-data';
+// Session state Claude Code keeps in its config dir. It lives in the base dir and the runtime dir links to it, so
+// the swap of the runtime dir never deletes it.
 const OMC_SESSION_DATA_ENTRIES = [
   { name: 'history.jsonl', kind: 'file' },
   { name: 'file-history', kind: 'dir' },
@@ -601,16 +600,12 @@ function copyMissingEntry(source: string, sourceStat: ReturnType<typeof lstatSyn
 function migrateSessionData(runtimeConfigDir: string, baseConfigDir: string): void {
   // An unfinished swap leaves the previous dir behind; read it only when the runtime dir is gone.
   const fromDir = pathExists(runtimeConfigDir) ? runtimeConfigDir : `${runtimeConfigDir}.prev`;
-  const storeDir = join(baseConfigDir, OMC_SESSION_STORE_DIRNAME);
   for (const { name } of OMC_SESSION_DATA_ENTRIES) {
     try {
       const sourcePath = join(fromDir, name);
       const sourceStat = lstatOrNull(sourcePath);
       if (!sourceStat || sourceStat.isSymbolicLink()) continue;
-      // Base-provided entries take the missing data; the rest goes to the store.
-      const target = lstatOrNull(join(baseConfigDir, name)) ? join(baseConfigDir, name) : join(storeDir, name);
-      mkdirSync(dirname(target), { recursive: true });
-      copyMissingEntry(sourcePath, sourceStat, target);
+      copyMissingEntry(sourcePath, sourceStat, join(baseConfigDir, name));
     } catch (error) {
       // An entry the session removed mid-copy is not data to keep.
       if (!isEnoent(error)) throw error;
@@ -618,17 +613,14 @@ function migrateSessionData(runtimeConfigDir: string, baseConfigDir: string): vo
   }
 }
 
-// Links the next runtime dir to session data the way base entries are linked. Data the base lacks lives in the
-// store, created empty on first use and never deleted by launch.
+// Links the next runtime dir to session data in the base dir, the way base entries are linked. An entry the base
+// lacks is created there first, so the session has somewhere to write and launch never deletes it.
 function linkSessionData(nextConfigDir: string, baseConfigDir: string): void {
-  const storeDir = join(baseConfigDir, OMC_SESSION_STORE_DIRNAME);
   for (const { name, kind } of OMC_SESSION_DATA_ENTRIES) {
-    let source = join(baseConfigDir, name);
+    const source = join(baseConfigDir, name);
     if (!lstatOrNull(source)) {
-      source = join(storeDir, name);
-      mkdirSync(storeDir, { recursive: true });
       if (kind === 'dir') mkdirSync(source, { recursive: true });
-      else if (!existsSync(source)) writeFileSync(source, '');
+      else writeFileSync(source, '');
     }
     // No copy fallback: a copied dir would be copied again on every start.
     ensureMirroredPath(source, join(nextConfigDir, name), { allowCopyFallback: false });
