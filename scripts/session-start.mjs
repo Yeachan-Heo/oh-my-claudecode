@@ -2002,11 +2002,14 @@ function forkAdvisoryChild() {
   try {
     // A synchronous state read can block even worker-thread shutdown. Keep it
     // outside this process, with no inherited hook pipes and no wait for reap.
-    return fork(new URL('./lib/session-advisory.mjs', import.meta.url), {
+    const child = fork(new URL('./lib/session-advisory.mjs', import.meta.url), {
       stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
       windowsHide: true,
       execArgv: [],
     });
+    // A fork or send failure after the steps have detached their listeners must not surface as an unhandled 'error' in the hook.
+    child.on('error', () => {});
+    return child;
   } catch {
     return null;
   }
@@ -2059,12 +2062,11 @@ function sendAdvisoryStep(child, step, options, budgetMs) {
     child.on('exit', lost);
     child.on('error', lost);
     child.on('disconnect', lost);
-    child.send({ id, step, options, deadline: Date.now() + budgetMs, budgetMs });
+    child.send({ id, step, options, deadline: Date.now() + budgetMs, budgetMs }, () => {});
   });
 }
 
-// Stale-run and run-reconciliation advisories for one state root, both in one child. Each step has its own budget; a step that fails
-// or times out adds nothing.
+// Stale-run and run-reconciliation advisories for one state root. Each has its own budget; a step that fails or times out adds nothing.
 async function absorbedAdvisoryMessages(location, sessionId) {
   const results = await Promise.allSettled([
     runAbsorbedStep('stale', { ...location, sessionId }),
@@ -2095,6 +2097,7 @@ async function absorbedWikiIndex(data, rescanChild) {
   const reply = await sendAdvisoryStep(rescanChild, 'wiki', { data }, ABSORBED_STEP_BUDGET_MS);
   disconnectAdvisoryChild(rescanChild);
   if (reply) return reply.value ?? null;
+  if (deadline - Date.now() <= 0) return null;
   return wikiOnOwnChild(data, deadline - Date.now());
 }
 

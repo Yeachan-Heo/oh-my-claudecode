@@ -60,6 +60,7 @@ async function runStep({ step, options, deadline, budgetMs }) {
 
 // A message with an id is one of several steps the parent sends to this child: the reply is { id, result } and the child stays up for
 // the next message. A message without an id is one step answered with its bare result; the child then ends, or waits for the batch ack.
+// A child whose step never settles stays alive until the parent's limit ends it.
 process.on('message', async (message) => {
   // The batch ack carries no step; the batch step reads it below.
   if (typeof message?.step !== 'string') return;

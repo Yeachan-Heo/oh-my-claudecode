@@ -1,12 +1,11 @@
 import { describe, it, expect } from "vitest";
-import { execFileSync, fork, spawnSync } from "child_process";
+import { execFileSync, spawnSync } from "child_process";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
 import { detectProjectEnvironment } from "../hooks/project-memory/detector.js";
 
 const SCRIPT_PATH = join(process.cwd(), "scripts", "session-start.mjs");
-const ADVISORY_PATH = join(process.cwd(), "scripts", "lib", "session-advisory.mjs");
 const TWO_DAYS_MS = 2 * 24 * 60 * 60 * 1000;
 
 async function withProject(run: (projectDir: string, runHook: (pluginRoot?: string) => string) => Promise<void> | void, env: NodeJS.ProcessEnv = {}) {
@@ -32,26 +31,6 @@ async function withProject(run: (projectDir: string, runHook: (pluginRoot?: stri
   } finally {
     rmSync(sandbox, { recursive: true, force: true });
   }
-}
-
-// Runs session-advisory.mjs in one child, sending the messages one after another; resolves with the replies in arrival order.
-function advisoryReplies(messages: Array<Record<string, unknown>>): Promise<unknown[]> {
-  return new Promise((resolve, reject) => {
-    const child = fork(ADVISORY_PATH, { stdio: ["ignore", "ignore", "ignore", "ipc"], execArgv: [] });
-    const replies: unknown[] = [];
-    child.on("message", (reply) => {
-      replies.push(reply);
-      if (replies.length === messages.length) {
-        child.kill("SIGKILL");
-        resolve(replies);
-      }
-    });
-    child.on("error", reject);
-    child.on("exit", () => {
-      if (replies.length < messages.length) reject(new Error("advisory child exited before every reply"));
-    });
-    for (const message of messages) child.send(message);
-  });
 }
 
 describe("session-start with stale project memory", () => {
