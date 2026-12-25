@@ -66,6 +66,8 @@ describe('worker auto-commit hook: harness overlay files stay out of worker comm
     mkdirSync(join(wt, 'src'), { recursive: true });
     writeFileSync(join(wt, 'src', 'app.ts'), 'export const app = 1;\n');
     writeFileSync(join(wt, 'AGENTS.md'), '# worker overlay\n');
+    mkdirSync(join(wt, '.claude', 'commands'), { recursive: true });
+    writeFileSync(join(wt, '.claude', 'commands', 'review.md'), '# review\n');
 
     execFileSync('sh', ['-c', command], { cwd: wt, stdio: 'pipe' });
 
@@ -75,6 +77,29 @@ describe('worker auto-commit hook: harness overlay files stay out of worker comm
       .filter(Boolean);
     expect(committed).toContain('src/app.ts');
     expect(committed).not.toContain('AGENTS.md');
-    expect(committed.some((p) => p.startsWith('.claude/'))).toBe(false);
+    expect(committed).toContain('.claude/commands/review.md');
+    expect(committed).not.toContain('.claude/settings.json');
+  }, 30_000);
+
+  it('commits the worker work when the repo git-ignores .claude/ and AGENTS.md', async () => {
+    writeFileSync(join(wt, '.gitignore'), '.claude/\nAGENTS.md\n');
+    git(['add', '.gitignore']);
+    git(['commit', '-q', '-m', 'ignore harness files']);
+    await installPostToolUseHook(wt, 'worker-1');
+    const command = autoCommitCommand();
+
+    mkdirSync(join(wt, 'src'), { recursive: true });
+    writeFileSync(join(wt, 'src', 'app.ts'), 'export const app = 1;\n');
+    writeFileSync(join(wt, 'AGENTS.md'), '# worker overlay\n');
+    mkdirSync(join(wt, '.claude', 'commands'), { recursive: true });
+    writeFileSync(join(wt, '.claude', 'commands', 'review.md'), '# review\n');
+
+    execFileSync('sh', ['-c', command], { cwd: wt, stdio: 'pipe' });
+
+    const committed = git(['show', '--name-only', '--format=', 'HEAD'])
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean);
+    expect(committed).toEqual(['src/app.ts']);
   }, 30_000);
 });
