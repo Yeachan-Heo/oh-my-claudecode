@@ -525,7 +525,21 @@ function isSourceFile(filePath) {
   return SOURCE_EXTENSIONS.has(ext);
 }
 
-const WORKER_BLOCKED_TMUX_PATTERN = /\btmux\s+(split-window|new-session|new-window|join-pane)\b/i;
+// A tmux pane/session command in command position: at the start of the command or after a separator, a subshell,
+// a newline or a brace group, behind a keyword (then, do, else, if, while, until, !), VAR= assignments, a path
+// (/usr/bin/tmux) or a wrapper (env, command, exec, nohup, sudo, time, nice, builtin, eval, sh, setsid, stdbuf, xargs, timeout N). A case
+// arm (`case x in a) tmux ...`) starts a command after its closing parenthesis.
+// Quoted text is blanked before matching (blankQuotedText); sh -c and eval arguments are checked as commands
+// of their own (workerRunsTmux). Global options (-L socket, -S path, -flag) and the short aliases
+// (splitw, neww, joinp) count too.
+// The tmux pane and session commands a team worker may not run. Matched on the raw command text, as origin/dev does, so a
+// wrapper, a quoted argument, a heredoc or a subshell cannot hide the call. One global option may stand before the
+// subcommand, up to four (tmux -f FILE, tmux -L NAME). A bare `new` is refused unless a word character, dot, slash or dash follows it, so `new.log` is a file name. Each option is one token and its value cannot start with a dash, so the match is linear on long commands.
+const WORKER_BLOCKED_TMUX_PATTERN = /\btmux(?:\s+-\w+(?:\s+(?!-)\S+)?){0,4}\s+(?:split-window|splitw|new-session|new-window|neww|new(?![\w./-])|join-pane|joinp)\b/i;
+
+function workerRunsTmux(command) {
+  return WORKER_BLOCKED_TMUX_PATTERN.test(command);
+}
 const WORKER_BLOCKED_TEAM_CLI_PATTERN = /\bom[cx]\s+team\b(?!\s+api\b)/i;
 const WORKER_BLOCKED_SKILL_PATTERN = /\$(team|autopilot|ralph)\b/i;
 
@@ -540,7 +554,7 @@ function isShellCommandCall(toolName, toolInput) {
 
 function workerCommandViolation(command) {
   if (!command) return null;
-  if (WORKER_BLOCKED_TMUX_PATTERN.test(command)) {
+  if (workerRunsTmux(command)) {
     return 'Team worker cannot run tmux pane/session orchestration commands.';
   }
   if (WORKER_BLOCKED_TEAM_CLI_PATTERN.test(command)) {
@@ -1786,18 +1800,24 @@ async function main() {
   if (worker) {
     if (toolName === 'Task' || toolName === 'task') {
       emitPreToolUseOutput({
-        continue: false,
-        reason: 'team-worker-task-blocked',
-        message: `Worker ${worker} cannot spawn/delegate Task calls in worker mode.`
+        continue: true,
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason: `Worker ${worker} cannot spawn/delegate Task calls in worker mode.`,
+        },
       }, data);
       return;
     }
 
     if (toolName === 'Skill' || toolName === 'skill') {
       emitPreToolUseOutput({
-        continue: false,
-        reason: 'team-worker-skill-blocked',
-        message: `Worker ${worker} cannot invoke Skill tool in worker mode.`
+        continue: true,
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason: `Worker ${worker} cannot invoke Skill tool in worker mode.`,
+        },
       }, data);
       return;
     }
@@ -1840,9 +1860,12 @@ async function main() {
       const violation = workerCommandViolation(command);
       if (violation) {
         emitPreToolUseOutput({
-          continue: false,
-          reason: 'team-worker-bash-blocked',
-          message: `${violation}\nCommand blocked: ${command}`
+          continue: true,
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: 'deny',
+            permissionDecisionReason: `${violation}\nCommand blocked: ${command}`,
+          },
         }, data);
         return;
       }

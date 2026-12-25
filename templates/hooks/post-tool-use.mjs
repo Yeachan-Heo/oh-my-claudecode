@@ -185,19 +185,35 @@ async function activateState(directory, stateName, state, sessionId) {
   } catch {}
 }
 
-// Set priority context
-function setPriorityContext(notepadPath, content) {
-  try {
-    let notepad = readFileSync(notepadPath, 'utf-8');
+// Priority Context keeps what the user wrote. An agent note is appended to it while the section stays within
+// PRIORITY_MAX_CHARS; otherwise it goes to MANUAL. Keep in sync with addPriorityNote in src/hooks/notepad/index.ts.
+const PRIORITY_MAX_CHARS = 500;
 
-    // Find and replace Priority Context section
-    const priorityMatch = notepad.match(/## Priority Context[\s\S]*?(?=## Working Memory)/);
-    if (priorityMatch) {
-      const newPriority = '## Priority Context\n' +
-        '<!-- ALWAYS loaded. Keep under 500 chars. Critical discoveries only. -->\n' +
-        content.trim() + '\n\n';
-      notepad = notepad.replace(priorityMatch[0], newPriority);
-      atomicWriteFileSync(notepadPath, notepad);
+// Agent output is untrusted text: a remember tag is stored with its source and a frame that says so.
+function framedAgentText(text, source) {
+  return `[untrusted agent output from ${source}]\n${text}`;
+}
+
+// True when the body already holds the note as whole lines; line endings do not matter.
+function holdsNote(body, note) {
+  return `\n${body.replace(/\r\n/g, '\n')}\n`.includes(`\n${note.replace(/\r\n/g, '\n')}\n`);
+}
+
+function addPriorityNote(notepadPath, content) {
+  try {
+    const notepad = readFileSync(notepadPath, 'utf-8');
+    const match = notepad.match(/## Priority Context\r?\n(<!--[\s\S]*?-->\r?\n)?([\s\S]*?)(?=## Working Memory)/);
+    const body = match ? match[2].replace(/\s+$/, '') : '';
+    if (match && holdsNote(body, content)) return;
+    const next = body ? `${body}\n${content}` : content;
+    if (match && next.length <= PRIORITY_MAX_CHARS) {
+      // The header and the comment keep their own line endings; only the body is rewritten.
+      const head = match[0].slice(0, match[0].length - match[2].length);
+      const replaced = `${head}${next}\n\n`;
+      atomicWriteFileSync(notepadPath, notepad.slice(0, match.index) + replaced + notepad.slice(match.index + match[0].length));
+    } else if (notepad.includes('## MANUAL')) {
+      const timestamp = new Date().toISOString().slice(0, 16).replace('T', ' ');
+      atomicWriteFileSync(notepadPath, notepad.replace(/\s*$/, '\n') + `### ${timestamp}\n${content}\n`);
     }
   } catch {}
 }
@@ -220,7 +236,7 @@ function addWorkingMemoryEntry(notepadPath, content) {
 }
 
 // Process remember tags
-function processRememberTags(output, notepadPath) {
+function processRememberTags(output, notepadPath, source) {
   if (!output) return;
 
   // Process priority remember tags
@@ -229,7 +245,7 @@ function processRememberTags(output, notepadPath) {
   while ((match = priorityRegex.exec(output)) !== null) {
     const content = match[1].trim().replace(NOTE_STRUCTURE_SPACES, '\t');
     if (content) {
-      setPriorityContext(notepadPath, content);
+      addPriorityNote(notepadPath, framedAgentText(content, source));
     }
   }
 
@@ -238,7 +254,7 @@ function processRememberTags(output, notepadPath) {
   while ((match = regularRegex.exec(output)) !== null) {
     const content = match[1].trim().replace(NOTE_STRUCTURE_SPACES, '\t');
     if (content) {
-      addWorkingMemoryEntry(notepadPath, content);
+      addWorkingMemoryEntry(notepadPath, framedAgentText(content, source));
     }
   }
 }
@@ -360,7 +376,7 @@ async function main() {
 
     // Initialize notepad and process tags
     const notepadPath = await initNotepad(directory);
-    processRememberTags(toolOutput, notepadPath);
+    processRememberTags(toolOutput, notepadPath, toolName);
 
     console.log(JSON.stringify({ continue: true, suppressOutput: true }));
   } catch (error) {

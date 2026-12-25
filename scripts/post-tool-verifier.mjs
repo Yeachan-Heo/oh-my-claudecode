@@ -223,13 +223,13 @@ const __dirname = dirname(__filename);
 const distDir = join(__dirname, '..', 'dist', 'hooks', 'notepad');
 
 // Try to import notepad functions (may fail if not built)
-let setPriorityContext = null;
 let addWorkingMemoryEntry = null;
+let addPriorityNote = null;
 if (!HOOK_DISABLED) {
   try {
     const notepadModule = await import(pathToFileURL(join(distDir, 'index.js')).href);
-    setPriorityContext = notepadModule.setPriorityContext;
     addWorkingMemoryEntry = notepadModule.addWorkingMemoryEntry;
+    addPriorityNote = notepadModule.addPriorityNote;
   } catch {
     // Notepad module not available - remember tags will be silently ignored
   }
@@ -1036,15 +1036,23 @@ function clipToolOutputForAnalysis(toolName, output) {
   };
 }
 
+// Agent output is untrusted text: a remember tag is stored with its source and a frame that says so.
+function framedAgentText(text, source) {
+  return `[untrusted agent output from ${source}]\n${text}`;
+}
+
 /**
  * Process <remember> tags from agent output
  * <remember>content</remember> -> Working Memory
- * <remember priority>content</remember> -> Priority Context
+ * <remember priority>content</remember> -> Priority Context: the framed note is appended under the user's text;
+ * a note that does not fit the section limit goes to MANUAL, so no user text is replaced.
  */
-function processRememberTags(output, directory) {
-  if (!setPriorityContext || !addWorkingMemoryEntry) {
+function processRememberTags(output, directory, source) {
+  if (!addWorkingMemoryEntry) {
     return; // Notepad module not available
   }
+  // Without addPriorityNote (a module built before it) priority notes go to Working Memory instead of being lost.
+  const addPriority = addPriorityNote ?? addWorkingMemoryEntry;
 
   if (!output || !directory) {
     return;
@@ -1057,7 +1065,7 @@ function processRememberTags(output, directory) {
     const content = match[1].trim();
     if (content) {
       try {
-        setPriorityContext(directory, content);
+        addPriority(directory, framedAgentText(content, source));
       } catch {}
     }
   }
@@ -1068,7 +1076,7 @@ function processRememberTags(output, directory) {
     const content = match[1].trim();
     if (content) {
       try {
-        addWorkingMemoryEntry(directory, content);
+        addWorkingMemoryEntry(directory, framedAgentText(content, source));
       } catch {}
     }
   }
@@ -2084,7 +2092,7 @@ async function main() {
       toolName === 'TaskUpdate'
     ) {
       // An off-record session (OMC_OFF_RECORD=1) writes no <remember> entry.
-      if (!offRecordMarkedSync(sessionId)) processRememberTags(clippedToolOutput, directory);
+      if (!offRecordMarkedSync(sessionId)) processRememberTags(clippedToolOutput, directory, toolName);
     }
 
     if (toolName === 'Skill' || toolName === 'skill') {
