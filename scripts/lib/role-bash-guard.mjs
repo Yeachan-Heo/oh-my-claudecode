@@ -5,10 +5,12 @@
 // permissions (and the writes outside /tmp, .omc and /dev/null) but lets the test runners and scripts run. The profile
 // 'verify' is weaker than 'readonly' by design; the limits are listed in docs/HOOKS.md.
 //
-// Exports: evaluateRoleBash(command, profile) and evaluateRoleToolCall(profile, toolName, toolInput) -> { ok, reason };
+// Exports: evaluateRoleBash(command, profile, cwd) and evaluateRoleToolCall(profile, toolName, toolInput, cwd) -> { ok, reason };
 // roleGuardsTool(profile, toolName); roleBashGuardMode(env), roleBashGuardRoles(env) -> Map<agentType, profile>; roleBashAllowedSummary(profile, omitted);
 // parseRoleBashRoles(text); ROLE_BASH_GUARD_MODES, ROLE_BASH_GUARD_PROFILES, DEFAULT_ROLE_BASH_GUARD_ROLES.
 
+import { existsSync, lstatSync, realpathSync } from 'node:fs';
+import { dirname, join, sep } from 'node:path';
 import process from 'node:process';
 import { splitSimpleCommands } from './bash-segments.mjs';
 import { parseGetopt, perlInPlaceFiles, sedInPlaceFiles, unwrapCommand } from './bash-write-targets.mjs';
@@ -50,6 +52,7 @@ const READONLY_COMMANDS = new Map([
   ['basename', {}], ['dirname', {}], ['realpath', {}], ['which', {}],
   ['date', { shorts: 's', longs: ['--set'] }],
   ['git', {}], // the subcommand and its options are read by gitArgv
+  ['gh', {}], // the subcommand is read by ghArgv
 ]);
 
 // The commands that xargs may run: xargs appends the words of its input, so only commands that write and run nothing are listed.
@@ -70,8 +73,50 @@ const READONLY_REDIRECTS = [
   { operator: '&>', fd: null, target: '/dev/null' },
 ];
 
+// A write to a file under /tmp/ with '>', '>>' or '>|': the scratch directory of a reviewer. No expansion, glob or '..' in the path.
+// The directory must resolve (symlinks followed) to a place under /tmp and outside the project: the hook working directory and the process directory, and the
+// repository root above it. The file must be a plain file with one link, or not exist yet.
+// This is checked when the guard judges the command, not when the shell opens the file.
+const under = (dir, root) => dir === root || dir.startsWith(root.endsWith(sep) ? root : root + sep);
+// The real directories a /tmp redirect must not write into: the hook's working directory (cwd, from the hook input) and the process
+// directory, each with the first directory above it that has a .git entry. A directory that does not resolve throws (the redirect is refused).
+function projectRoots(cwd) {
+  const roots = [];
+  for (const start of [cwd, process.cwd()]) {
+    if (typeof start !== 'string' || start === '') continue;
+    const real = realpathSync(start);
+    roots.push(real);
+    for (let d = real; ; d = dirname(d)) {
+      if (existsSync(join(d, '.git'))) { roots.push(d); break; }
+      if (dirname(d) === d) break;
+    }
+  }
+  return roots;
+}
+function tmpRedirectAllowed(r, cwd) {
+  if (!['>', '>>', '>|'].includes(r.operator) || !r.target.startsWith('/tmp/') || r.target.length === '/tmp/'.length) return false;
+  if (/[$`*?[\]{}~\\]/.test(r.target) || /(^|\/)\.\.(\/|$)/.test(r.target)) return false;
+  let tmp;
+  let dir;
+  let roots;
+  try {
+    tmp = realpathSync('/tmp');
+    dir = realpathSync(r.target.slice(0, r.target.lastIndexOf('/')));
+    roots = projectRoots(cwd);
+  } catch {
+    return false;
+  }
+  if (!under(dir, tmp) || roots.some((root) => under(dir, root))) return false;
+  try {
+    const st = lstatSync(r.target);
+    return st.isFile() && st.nlink === 1;
+  } catch (e) {
+    return e.code === 'ENOENT';
+  }
+}
+
 // The read-only sentence without the commands in omitted (those that OMC_BASH_INTERCEPT refuses): the refusal must not name them as allowed.
-const readonlyAllowedSummary = (omitted) => `read-only commands (${[...READONLY_COMMANDS.keys()].filter((name) => !omitted.has(name)).join(', ')}), xargs with those commands, omc state read/list-active/get-status, git ${[...GIT_READONLY_SUBCOMMANDS].join(', ')}`;
+const readonlyAllowedSummary = (omitted) => `read-only commands (${[...READONLY_COMMANDS.keys()].filter((name) => !omitted.has(name)).join(', ')}), xargs with those commands, omc state read/list-active/get-status, git ${[...GIT_READONLY_SUBCOMMANDS].join(', ')}, gh pr view, diff, list and checks, gh run view and list`;
 export const VERIFY_ALLOWED_SUMMARY = 'tests, builds and scripts; file writes only to /tmp/, .omc/ and /dev/null';
 
 const commandName = (word) => word.split(/[\\/]/).pop().toLowerCase();
@@ -164,6 +209,17 @@ function gitArgv(args) {
   return ALLOW;
 }
 
+// gh pr view, diff, list and checks, and gh run view and list: the subcommands that read a pull request or a workflow run.
+const GH_READONLY_SUBCOMMANDS = new Map([['pr', new Set(['view', 'diff', 'list', 'checks'])], ['run', new Set(['view', 'list'])]]);
+
+function ghArgv(args) {
+  // --web (also --web=...) and -w (also inside a bundle of short flags) open the page in a browser instead of printing it
+  if (args.some((a) => /^--web(=|$)/.test(a) || /^-[A-Za-z]*w/.test(a))) return refuse('gh --web opens a browser');
+  const [group, sub] = args;
+  if (!GH_READONLY_SUBCOMMANDS.get(group)?.has(sub)) return refuse(`gh ${group ?? ''} ${sub ?? ''} is not read-only`.trim());
+  return ALLOW;
+}
+
 // omc state read, list-active and get-status (the CLI of this plugin, as an executable name or as node with its script).
 function omcStateCommand(words) {
   let k = 0;
@@ -209,25 +265,27 @@ function readonlyArgv(words, table, top) {
   const raw = words[words.length - 1 - unwrapped.args.length];
   if (!commandPathAllowed(raw)) return refuse(`${raw} is not a command of the system path`);
   if (unwrapped.name === 'git') return gitArgv(unwrapped.args);
+  if (unwrapped.name === 'gh') return ghArgv(unwrapped.args);
   return optionsAllowed(rule, unwrapped.args);
 }
 
-function readonlySegment(segment) {
+function readonlySegment(segment, cwd) {
   if (segment.operatorBefore === '&') return refuse('background job (&)');
   if (segment.assignments.length > 0) return refuse('assignment before the command');
+  if (segment.braced !== null) return refuse(`brace expansion in ${segment.braced}: bash expands it into options`);
   for (const r of segment.redirects) {
-    if (!READONLY_REDIRECTS.some((a) => a.operator === r.operator && a.fd === r.fd && a.target === r.target)) {
+    if (!READONLY_REDIRECTS.some((a) => a.operator === r.operator && a.fd === r.fd && a.target === r.target) && !tmpRedirectAllowed(r, cwd)) {
       return refuse(`redirection ${r.operator}${r.target}`);
     }
   }
   return readonlyArgv(segment.words, READONLY_COMMANDS, true);
 }
 
-function evaluateReadonly(command) {
+function evaluateReadonly(command, cwd) {
   const split = splitSimpleCommands(command);
   if (!split.ok) return refuse(split.reason);
   for (const segment of split.segments) {
-    const verdict = readonlySegment(segment);
+    const verdict = readonlySegment(segment, cwd);
     if (!verdict.ok) return verdict;
   }
   return ALLOW;
@@ -304,9 +362,9 @@ function evaluateVerify(command, depth) {
   return ALLOW;
 }
 
-// The verdict on a command text under a profile: { ok: true } or { ok: false, reason }.
-export function evaluateRoleBash(command, profile) {
-  if (profile === 'readonly') return evaluateReadonly(command);
+// The verdict on a command text under a profile: { ok: true } or { ok: false, reason }. cwd is the hook working directory (see projectRoots).
+export function evaluateRoleBash(command, profile, cwd) {
+  if (profile === 'readonly') return evaluateReadonly(command, cwd);
   if (profile === 'verify') return evaluateVerify(command, 0);
   return refuse(`unknown profile ${profile}`);
 }
@@ -321,10 +379,10 @@ export function parseRoleBashRoles(text) {
   return roles;
 }
 
-// OMC_ROLE_BASH_GUARD: off (default; any other value too), shadow (rows only), deny (refuses).
+// OMC_ROLE_BASH_GUARD: shadow (default; any other value too; rows only), deny (refuses) or off (no judging).
 export function roleBashGuardMode(env = process.env) {
   const value = String(env.OMC_ROLE_BASH_GUARD ?? '').trim();
-  return ROLE_BASH_GUARD_MODES.includes(value) ? value : 'off';
+  return ROLE_BASH_GUARD_MODES.includes(value) ? value : 'shadow';
 }
 
 // The role map in force: OMC_ROLE_BASH_GUARD_ROLES when it is set, else the default map.
@@ -354,26 +412,26 @@ export function roleGuardsTool(profile, toolName) {
   );
 }
 
-// The verdict on one tool call of a role: { ok, reason }. Bash and Monitor run the command text under the profile. PowerShell is refused
-// in both profiles, because its text is not read. The read-only profile refuses the file writers, ast_grep_replace unless dryRun is true,
+// The verdict on one tool call of a role: { ok, reason }. Bash and Monitor run the command text under the profile. PowerShell is never refused: its
+// text is not read, so its verdict carries enforce false and the call is only logged (would-deny). The read-only profile refuses the file writers, ast_grep_replace unless dryRun is true,
 // the binary tools that change the project or run code (binary_edit, binary_script), lsp_replace_symbol, lsp_rename with apply true,
 // oc_path set unless dryRun is true, the debug actions that are not inspection, and offload_task with a target (generate writes
 // the target).
-export function evaluateRoleToolCall(profile, toolName, toolInput) {
+export function evaluateRoleToolCall(profile, toolName, toolInput, cwd) {
   if (toolName === 'Bash' || toolName === 'Monitor') {
-    return evaluateRoleBash(typeof toolInput?.command === 'string' ? toolInput.command : '', profile);
+    return evaluateRoleBash(typeof toolInput?.command === 'string' ? toolInput.command : '', profile, cwd);
   }
   if (SANDBOX_TOOL_PATTERN.test(toolName)) {
     // The bash runs of a sandbox call are read under the profile. A python or node run is refused: the profile cannot read a program
     // in those languages, and the sandbox guard checks only its imports.
     for (const run of sandboxRuns(toolName, toolInput)) {
       if (run.language !== 'bash') return refuse(`${toolName} runs ${run.language || 'code'}, which the role guard does not read`);
-      const verdict = evaluateRoleBash(run.code, profile);
+      const verdict = evaluateRoleBash(run.code, profile, cwd);
       if (!verdict.ok) return verdict;
     }
     return ALLOW;
   }
-  if (toolName === 'PowerShell') return refuse('PowerShell commands are not read by the role guard');
+  if (toolName === 'PowerShell') return { ...refuse('PowerShell commands are not read by the role guard'), enforce: false };
   if (profile === 'readonly' && (toolName === 'NotebookEdit' || toolName === 'MultiEdit')) return refuse(`${toolName} writes files`);
   if (profile === 'readonly' && DEBUG_TOOL.test(toolName) && !DEBUG_READONLY_ACTIONS.has(toolInput?.action)) {
     return refuse(`debug action ${String(toolInput?.action)} is refused for the read-only profile; allowed: ${[...DEBUG_READONLY_ACTIONS].join(', ')}`);

@@ -2,10 +2,104 @@
  * Tests of scripts/lib/role-bash-guard.mjs: the read-only profile (readonly) and the verify profile (verify).
  */
 import { describe, expect, it } from 'vitest';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
 import { evaluateRoleBash, parseRoleBashRoles } from '../../scripts/lib/role-bash-guard.mjs';
 
 const ro = (command: string) => evaluateRoleBash(command, 'readonly').ok;
 const vf = (command: string) => evaluateRoleBash(command, 'verify').ok;
+const roIn = (command: string, cwd: string) => evaluateRoleBash(command, 'readonly', cwd).ok;
+
+describe('role Bash guard: brace lists, uniq, --web= and /tmp checkouts', () => {
+  it('refuses brace lists that expand into options, quoted, nested or empty words', () => {
+    for (const command of [
+      "find . {'-delete','-true'}",
+      'find . {,}-delete',
+      'find . {-delete,-true{,}}',
+      'find . -{delete,{x}}',
+      "git diff {'--output=pwn',HEAD}",
+      'git diff {,}--output=pwn',
+      'git log {--output=pwn,HEAD{,}}',
+      'git diff --outpu{t,t}=pwn',
+      'sort --outpu{t,t}=pwn src/a.ts',
+      'find . -delet{e,e}',
+      'find . {-delete,-print}',
+      'uniq src/a.ts{,.bak}',
+      'uniq a{,.bak{}}',
+    ]) {
+      expect(ro(command), command).toBe(false);
+    }
+  });
+
+  it('keeps plain brace lists', () => {
+    for (const command of ['ls {src,tests}', 'git diff HEAD -- {src,tests}', 'grep -n x {src,scripts}/a.ts', 'echo {1..3}']) {
+      expect(ro(command), command).toBe(true);
+    }
+  });
+
+  it('refuses gh --web= and keeps gh --json', () => {
+    expect(ro('gh pr view 1 --web=true')).toBe(false);
+    expect(ro('gh pr view 1 --json title')).toBe(true);
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses a /tmp redirect into the hook working directory, and keeps redirects into other directories', () => {
+    const base = mkdtempSync('/tmp/omc-rbg-');
+    const proj = join(base, 'proj');
+    const other = join(base, 'other');
+    mkdirSync(join(proj, '.git'), { recursive: true });
+    mkdirSync(join(proj, 'src'));
+    mkdirSync(other);
+    try {
+      expect(roIn(`git diff >| ${proj}/out.diff`, proj)).toBe(false);
+      expect(roIn(`git diff > ${proj}/src/a.ts`, proj)).toBe(false);
+      expect(roIn(`git diff > ${base}/plain.diff`, proj)).toBe(true);
+      expect(roIn(`git diff > ${other}/plain.diff`, proj)).toBe(true);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('role Bash guard: brace expansion, gh and /tmp redirections', () => {
+  it('refuses a brace expansion that turns into options, and passes a quoted or non-option one', () => {
+    expect(ro('find . {-delete,-print}')).toBe(false);
+    expect(ro('find . -{delete,print}')).toBe(false);
+    expect(ro('find . "{-delete,-print}"')).toBe(true);
+    expect(ro("find . -name '*.{ts,js}' -print")).toBe(true);
+    expect(ro('grep -r foo src/*.{ts,js}')).toBe(true);
+    expect(ro('git diff --outpu{t,t}=pwn')).toBe(false);
+    expect(ro('git log --ou{tput=pwn,tput=pwn}')).toBe(false);
+    expect(ro('sort --outpu{t,t}=pwn src/a.ts')).toBe(false);
+    expect(ro('find . -delet{e,e}')).toBe(false);
+    expect(ro('find . -{delete,print}')).toBe(false);
+    expect(ro('uniq src/a.ts{,.bak}')).toBe(false);
+    expect(ro('ls {src,tests}')).toBe(true);
+    expect(ro('git diff HEAD -- {src,tests}')).toBe(true);
+    expect(ro('grep -n x {src,scripts}/a.ts')).toBe(true);
+    expect(ro('echo {1..3}')).toBe(true);
+  });
+
+  it('allows the gh pr and gh run reads, and refuses other gh subcommands', () => {
+    expect(ro('gh pr view 12')).toBe(true);
+    expect(ro('gh pr diff 12 --name-only')).toBe(true);
+    expect(ro('gh run view 9 --log')).toBe(true);
+    expect(ro('gh pr merge 12')).toBe(false);
+    expect(ro('gh api repos/x/y -X POST')).toBe(false);
+    expect(ro('gh')).toBe(false);
+    expect(ro('gh pr view 1 --web')).toBe(false);
+    expect(ro('gh run view 9 -w')).toBe(false);
+    expect(ro('gh pr view 1 -Rw')).toBe(false);
+    expect(ro('gh pr view 1 --json title')).toBe(true);
+  });
+
+  it('lets a read-only command write a file under /tmp, and refuses other writes', () => {
+    expect(ro('git diff HEAD > /tmp/review.diff')).toBe(true);
+    expect(ro('git diff >> /tmp/review.diff')).toBe(true);
+    expect(ro('git diff > docs/out.patch')).toBe(false);
+    expect(ro('git diff > /tmp/../etc/passwd')).toBe(false);
+    expect(ro('git diff > /tmp/$USER.diff')).toBe(false);
+  });
+});
 
 describe('brace expansion of a long word', () => {
   it('decides a word of 100000 unclosed braces in linear time', () => {
