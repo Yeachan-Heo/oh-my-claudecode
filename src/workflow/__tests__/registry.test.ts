@@ -136,8 +136,7 @@ describe('workflow registry — aliases and classification', () => {
     expect(getEntry('ralplan', 'skill')?.tier).toBe(0);
     expect(resolveCanonical('deep-interview', 'skill')?.name).toBe('deep-interview');
     expect(resolveCanonical('ralplan', 'skill')?.name).toBe('ralplan');
-    // ultraqa and merge-readiness were retired in 5.0.0 and ship as manual stubs
-    // that announce the removal and carry out the task with their successor; verify/review are canonical.
+    // ultraqa and merge-readiness were retired in 5.0.0 and ship no skill; verify/review are canonical.
     expect(getEntry('ultraqa', 'skill')).toBeUndefined();
     expect(getEntry('merge-readiness', 'skill')).toBeUndefined();
     expect(resolveCanonical('verify', 'skill')?.name).toBe('verify');
