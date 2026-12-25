@@ -14,7 +14,7 @@ const SEARCH_LIMIT = 5;
 
 /** The envelope text for one prompt, or null when the service is off, out of scope, failing, or empty. */
 export async function externalRecallText(root: string, query: string, env: NodeJS.ProcessEnv): Promise<string | null> {
-  const claudeMem = loadClaudeMemConfig(env);
+  const claudeMem = loadClaudeMemConfig(env, root);
   if (claudeMem !== null) {
     if (!isInsideRepository(claudeMem.repositoryRoot, root) || getSecurityConfig(root).disableExternalLLM) return null;
     const context = await claudeMemContext(claudeMem, env, { scope: 'agent', query });
@@ -30,7 +30,7 @@ export async function externalRecallText(root: string, query: string, env: NodeJ
 
 /** The claude-mem context of a session start, as the envelope text; null when the service is off, out of scope, or empty. */
 export async function externalSessionStartText(cwd: string, env: NodeJS.ProcessEnv): Promise<string | null> {
-  const config = loadClaudeMemConfig(env);
+  const config = loadClaudeMemConfig(env, cwd);
   if (config === null || !isInsideRepository(config.repositoryRoot, cwd) || getSecurityConfig(cwd).disableExternalLLM) return null;
   const context = await claudeMemContext(config, env, { scope: 'session-start' });
   return context === null ? null : claudeMemEnvelope(context);

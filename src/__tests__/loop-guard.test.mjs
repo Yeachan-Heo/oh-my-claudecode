@@ -394,6 +394,18 @@ describe('loop guard per agent type (OMC_LOOP_GUARD_AGENTS=typ=mode[:warnAt[:sto
     expect(readFileSync(journal, 'utf8')).toBe('');
   }, LONG);
 
+  it('journals a malformed value on a later call when the first row could not be written', () => {
+    const dirs = lane();
+    const env = { OMC_LOOP_GUARD_AGENTS: 'Explore=xyz' };
+    const journal = join(dirs.home, '.omc', 'state', 'loop-guard', 'loop-guard.jsonl');
+    // A directory at the journal path makes the append fail.
+    mkdirSync(journal, { recursive: true });
+    pre(dirs, env, 's1');
+    rmSync(journal, { recursive: true });
+    pre(dirs, env, 's1');
+    expect(readFileSync(journal, 'utf8')).toContain('Explore=xyz');
+  }, LONG);
+
   it('a malformed list without the global switch behaves as no list at all', () => {
     const dirs = lane();
     const unset = Array.from({ length: 4 }, () => JSON.stringify(pre(dirs, {}, 's1', { agentType: 'Explore' })));
@@ -421,6 +433,13 @@ describe('loop guard per agent type (OMC_LOOP_GUARD_AGENTS=typ=mode[:warnAt[:sto
     expect(refused(same)).toBe(true);
     expect(same.continue).toBe(false);
     expect(refused(pre(dirs, env, 's1', { tool: 'Bash', input: { command: 'npm run build' }, agentType: 'Explore' }))).toBe(false);
+  }, LONG);
+
+  it('marks the failed call of a type that the failure payload names as agentType', () => {
+    const dirs = lane();
+    const env = { OMC_LOOP_GUARD_AGENTS: 'Explore=stop', OMC_JEV_FAILURE_SERIES: '1', OMC_JEV_FAILURE_SERIES_FINAL: '2' };
+    for (const index of [1, 2]) runHook(POST_FAILURE, dirs, env, { ...failureInput(dirs, 's1', index), agentType: 'Explore' });
+    expect(refused(pre(dirs, env, 's1', { tool: 'Bash', input: { command: 'npm test' }, camelType: 'Explore' }))).toBe(true);
   }, LONG);
 
   it('a stop entry whose warn count is not below its stop count is malformed: the list is ignored and the global mode applies', () => {

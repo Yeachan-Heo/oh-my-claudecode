@@ -150,6 +150,15 @@ describe('ctx_compress: a project file', () => {
     const text = replyText(reply);
     expect(reply.isError).toBeUndefined();
     expect(text).toContain('not compressed');
+    expect(text).toContain('the time limit ran out, or the original could not be stored');
+    expect(text).not.toContain('hash=');
+  });
+
+  it('says that a text that already carries the compression marker is a compressed output', async () => {
+    const reply = await compress({ content: `${'ERROR one\n'.repeat(1000)}[omc-compressed: 3 of 9 items]` });
+    const text = replyText(reply);
+    expect(reply.isError).toBeUndefined();
+    expect(text).toContain('already a compressed output');
     expect(text).not.toContain('hash=');
   });
 

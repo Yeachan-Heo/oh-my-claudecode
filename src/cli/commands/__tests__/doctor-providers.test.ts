@@ -114,13 +114,16 @@ describe.skipIf(isWindows)('omc doctor providers', () => {
     process.env.OMC_SECURITY = 'strict';
     clearSecurityConfigCache();
     mocks.probeTeamCli.mockReturnValue({ found: false, error: 'blocked' });
+    process.env.OMC_COPILOT_CLI = '1';
     try {
       const code = await doctorProvidersCommand({ json: true });
       const report = JSON.parse(logs.join('\n')) as Report;
       expect(code).toBe(0);
       expect(report.providers.find((p) => p.provider === 'codex')).toMatchObject({ kind: 'cli', status: 'blocked' });
       expect(report.providers.find((p) => p.provider === 'claude')).toMatchObject({ kind: 'cli', status: 'missing' });
-      expect(report.fixes.join('\n')).not.toMatch(/codex/i);
+      expect(report.providers.find((p) => p.provider === 'muse')).toMatchObject({ kind: 'cli', status: 'blocked' });
+      expect(report.providers.find((p) => p.provider === 'copilot')).toMatchObject({ kind: 'copilot', status: 'blocked' });
+      expect(report.fixes.join('\n')).not.toMatch(/codex|copilot/i);
     } finally {
       delete process.env.OMC_SECURITY;
       clearSecurityConfigCache();

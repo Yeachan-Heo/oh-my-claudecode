@@ -154,29 +154,33 @@ function projectRootOf(cwd: string): string {
 }
 
 /**
- * The real path of the configuration file. Refused when it lies inside the project, which is the directory whose
- * settings may have named it.
+ * The real path of the configuration file. Refused when it lies inside the project of any of these directories, whose
+ * settings may have named it: the working directory of the process and each directory given. None replaces another,
+ * because project settings can set CLAUDE_PROJECT_DIR too.
  */
-function configFileOutsideProject(file: string, projectRoot: string | undefined): string {
+function configFileOutsideProjects(file: string, directories: Array<string | undefined>): string {
   if (!isAbsolute(file)) throw new Error('path must be absolute');
   const real = realpathSync(file);
-  const project = projectRootOf(projectRoot ?? process.cwd());
-  if (isInsideRepository(project, real)) throw new Error('configuration must not lie inside the project');
+  for (const directory of [process.cwd(), ...directories]) {
+    if (directory && isInsideRepository(projectRootOf(directory), real)) {
+      throw new Error('configuration must not lie inside the project');
+    }
+  }
   return real;
 }
 
 type ConfigFile = z.infer<typeof configSchema>;
 
 /**
- * The configuration file named by the environment, validated, or null when it is off or invalid. projectRoot is the project
- * whose settings may name the file, as any directory inside it; the default is the working directory. The project is the
- * nearest directory with a .git entry at or above that directory.
+ * The configuration file named by the environment, validated, or null when it is off or invalid. The file must lie outside
+ * the project of the working directory, of CLAUDE_PROJECT_DIR, and of projectRoot (any directory inside the project the
+ * caller works on). A project is the nearest directory with a .git entry at or above that directory.
  */
 function readConfigFile(env: NodeJS.ProcessEnv, projectRoot?: string): ConfigFile | null {
   const named = (env.OMC_MEMORY_EXTERNAL_CONFIG ?? '').trim();
   if (named === '') return null;
   try {
-    return configSchema.parse(JSON.parse(readBounded(configFileOutsideProject(named, projectRoot))));
+    return configSchema.parse(JSON.parse(readBounded(configFileOutsideProjects(named, [env.CLAUDE_PROJECT_DIR, projectRoot]))));
   } catch {
     return null;
   }
@@ -218,8 +222,8 @@ export interface ClaudeMemConfig {
 }
 
 /** The claude-mem configuration with automatic recall, or null when it is off, invalid, or names another provider. */
-export function loadClaudeMemConfig(env: NodeJS.ProcessEnv = process.env): ClaudeMemConfig | null {
-  const parsed = readConfigFile(env);
+export function loadClaudeMemConfig(env: NodeJS.ProcessEnv = process.env, projectRoot?: string): ClaudeMemConfig | null {
+  const parsed = readConfigFile(env, projectRoot);
   if (parsed === null || parsed.provider.type !== 'claude-mem' || parsed.autoRecall === undefined) return null;
   try {
     const baseUrl = originOf(parsed.provider.baseUrl);

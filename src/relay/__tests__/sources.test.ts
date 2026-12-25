@@ -358,6 +358,48 @@ describe("source shutdown and bad frames", () => {
     await run.done;
   });
 
+  it("passes the shutdown signal to every request of runPlatformSources", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "relay-signals-"));
+    const controller = new AbortController();
+    const signals: Record<string, AbortSignal> = {};
+    const release: Array<() => void> = [];
+    // Every request stays open until the signals have been read; a Slack refusal then ends that loop as well.
+    const fetchImpl = vi.fn((url: string, init: RequestInit) => {
+      const platform = url.includes("telegram") ? "telegram" : url.includes("discord") ? "discord" : "slack";
+      signals[platform] = init.signal!;
+      const body = platform === "telegram" ? { ok: true, result: [] } : platform === "discord" ? [] : { ok: false };
+      return new Promise<Response>((resolve) => release.push(() => resolve(new Response(JSON.stringify(body)))));
+    });
+    const running = runPlatformSources({
+      telegram: { enabled: true, botToken: ["123", "abc"].join(":"), chatId: "42" } as TelegramNotificationConfig,
+      discord: { enabled: true, botToken: "bot-token", channelId: "c1" } as DiscordBotNotificationConfig,
+      slack,
+      buffer: createInboundBuffer(join(dir, "inbound.jsonl")),
+      cursorFile: join(dir, "cursors.json"),
+      signal: controller.signal,
+      log: () => {},
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      WebSocketImpl: class {
+        onopen = null;
+        onmessage = null;
+        onclose = null;
+        onerror = null;
+        send(): void {}
+        close(): void {}
+      },
+    });
+    try {
+      await vi.waitFor(() => expect(Object.keys(signals).sort()).toEqual(["discord", "slack", "telegram"]));
+      controller.abort();
+      expect([signals.telegram.aborted, signals.discord.aborted, signals.slack.aborted]).toEqual([true, true, true]);
+    } finally {
+      controller.abort();
+      for (const open of release) open();
+      await running;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("aborts the Telegram and Discord polls with the shutdown signal", async () => {
     const signals: AbortSignal[] = [];
     const fetchImpl = vi.fn(async (_url: string, init: RequestInit) => {

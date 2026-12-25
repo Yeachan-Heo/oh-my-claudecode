@@ -172,7 +172,8 @@ function askOnlyRow(name: string): { row: ProviderRow; fixes: Fix[] } {
     row: {
       provider: name,
       kind: 'cli',
-      status: probe.found ? 'ok' : 'missing',
+      // `omc ask` refuses every provider but claude when external LLMs are disabled.
+      status: isExternalLLMDisabled() ? 'blocked' : probe.found ? 'ok' : 'missing',
       auth: 'unknown',
       model: '-',
       cost: 'unknown',
@@ -272,18 +273,18 @@ function profileRows(): ProviderRow[] {
 function copilotRow(): { row: ProviderRow; fixes: Fix[] } | null {
   if (process.env.OMC_COPILOT_CLI !== '1') return null;
   const probe = probeCli('copilot');
-  const found = probe.found;
+  const blocked = isExternalLLMDisabled();
   return {
     row: {
       provider: 'copilot',
       kind: 'copilot',
-      status: found ? 'ok' : 'missing',
+      status: blocked ? 'blocked' : probe.found ? 'ok' : 'missing',
       auth: 'unknown',
       model: '-',
       cost: 'unknown',
       version: nonEmpty(probe.version) ?? '-',
     },
-    fixes: found ? [] : [{ rank: 2, text: 'install the GitHub Copilot CLI (copilot) on PATH, or unset OMC_COPILOT_CLI' }],
+    fixes: blocked || probe.found ? [] : [{ rank: 2, text: 'install the GitHub Copilot CLI (copilot) on PATH, or unset OMC_COPILOT_CLI' }],
   };
 }
 

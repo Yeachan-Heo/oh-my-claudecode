@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import fsp from 'fs/promises';
 import os from 'os';
 import path from 'path';
+import { externalRecallText, externalSessionStartText } from '../external.js';
 import { runRecall } from '../recall.js';
 import { startFakeService, writeProviderFiles, SCOPE_USER, type FakeService } from '../../../lib/memory-provider/__tests__/fake-memory-service.js';
 
@@ -83,6 +84,24 @@ describe('external memory in runRecall', () => {
     const result = await runRecall({ root, utilityRoot: root, sessionId: 'session-external-inside', prompt: PAST_PROMPT, env, now: Date.now() });
     expect(result.context).toBeNull();
     expect(service.requests).toHaveLength(0);
+  });
+
+  it('sends nothing to claude-mem for a configuration inside the project, at a prompt or at session start', async () => {
+    service = await startFakeService(() => ({ status: 200, body: JSON.stringify({ context: 'earlier work' }) }));
+    const config = JSON.stringify({
+      provider: { type: 'claude-mem', baseUrl: service.origin, tokenEnv: 'OMC_TEST_CMEM_TOKEN' },
+      scope: { userId: SCOPE_USER },
+      autoRecall: { repositoryRoot: root },
+    });
+    const inside = path.join(root, 'external-memory.json');
+    const outside = path.join(home, 'external-memory.json');
+    await fsp.writeFile(inside, config);
+    await fsp.writeFile(outside, config);
+    const env = { OMC_TEST_CMEM_TOKEN: 'cmem-token', OMC_MEMORY_EXTERNAL_CONFIG: inside };
+    expect(await externalRecallText(root, PAST_PROMPT, env)).toBeNull();
+    expect(await externalSessionStartText(root, env)).toBeNull();
+    expect(service.requests).toHaveLength(0);
+    expect(await externalSessionStartText(root, { ...env, OMC_MEMORY_EXTERNAL_CONFIG: outside })).toContain('earlier work');
   });
 
   it('does not search in shadow mode, which injects nothing', async () => {

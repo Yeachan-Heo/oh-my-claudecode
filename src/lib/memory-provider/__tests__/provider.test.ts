@@ -8,7 +8,7 @@ import { mkdtempSync, rmSync, writeFileSync, mkdirSync, symlinkSync } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { isInsideRepository, loadProviderConfig } from '../config.js';
+import { isInsideRepository, loadClaudeMemConfig, loadProviderConfig } from '../config.js';
 import { externalMemoryToolsFor } from '../../../tools/external-memory-tools.js';
 import { createMemoryProvider, externalEnvelope, MAX_ENVELOPE_BYTES } from '../provider.js';
 import {
@@ -101,13 +101,44 @@ describe('administrator configuration', () => {
     expect(loadProviderConfig(inside, join(repo, 'src'))).toBeNull();
   });
 
-  it('checks the external tools configuration against CLAUDE_PROJECT_DIR, not the server directory', () => {
+  it('checks the external tools configuration against CLAUDE_PROJECT_DIR too', () => {
     const project = join(dir, 'project');
     const env = writeProviderFiles(project, 'https://memory.example.com', { autoRecall: false });
     expect(externalMemoryToolsFor({ ...env, CLAUDE_PROJECT_DIR: project })).toEqual([]);
     expect(externalMemoryToolsFor({ ...env, CLAUDE_PROJECT_DIR: join(dir, 'other-project') })).toEqual([]);
     mkdirSync(join(dir, 'other-project'));
     expect(externalMemoryToolsFor({ ...env, CLAUDE_PROJECT_DIR: join(dir, 'other-project') })).toHaveLength(1);
+  });
+
+  it('refuses a configuration in the project of the process, of CLAUDE_PROJECT_DIR or of the caller, whatever the others name', () => {
+    const repo = join(dir, 'repo');
+    mkdirSync(join(repo, '.git'), { recursive: true });
+    const other = join(dir, 'other-project');
+    mkdirSync(other);
+    const env = writeProviderFiles(join(repo, '.claude'), 'https://memory.example.com', { autoRecall: false });
+    expect(loadProviderConfig({ ...env, CLAUDE_PROJECT_DIR: repo }, other)).toBeNull();
+    const previousCwd = process.cwd();
+    process.chdir(repo);
+    try {
+      expect(loadProviderConfig({ ...env, CLAUDE_PROJECT_DIR: other }, other)).toBeNull();
+      expect(externalMemoryToolsFor({ ...env, CLAUDE_PROJECT_DIR: other })).toEqual([]);
+    } finally {
+      process.chdir(previousCwd);
+    }
+  });
+
+  it('refuses a claude-mem configuration inside the project of the caller', () => {
+    const project = join(dir, 'project');
+    mkdirSync(project);
+    const config = JSON.stringify({
+      provider: { type: 'claude-mem', baseUrl: 'https://memory.example.com', tokenEnv: TOKEN_ENV },
+      scope: { userId: SCOPE_USER },
+      autoRecall: { repositoryRoot: project },
+    });
+    writeFileSync(join(project, 'external-memory.json'), config);
+    writeFileSync(join(dir, 'external-memory.json'), config);
+    expect(loadClaudeMemConfig({ OMC_MEMORY_EXTERNAL_CONFIG: join(project, 'external-memory.json') }, project)).toBeNull();
+    expect(loadClaudeMemConfig({ OMC_MEMORY_EXTERNAL_CONFIG: join(dir, 'external-memory.json') }, project)).not.toBeNull();
   });
 
   it('takes the project from the git working tree, so GIT_WORK_TREE cannot move it under a configuration in the repository', () => {

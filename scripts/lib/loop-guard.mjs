@@ -17,7 +17,7 @@
 // digests, counters and the file paths of the edit spiral are kept; no tool input or output.
 
 import { createHash } from 'node:crypto';
-import { appendFileSync, readFileSync, mkdirSync, writeFileSync } from 'node:fs';
+import { appendFileSync, readFileSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import process from 'node:process';
 import { atomicWriteFileSync } from './atomic-write.mjs';
@@ -129,7 +129,8 @@ export function resolveGuardSettings(agentType, env = process.env) {
 
 /**
  * One row in the guard journal (<state root>/state/loop-guard/loop-guard.jsonl) for a malformed OMC_LOOP_GUARD_AGENTS value.
- * A value is journaled once: a later call with the same value adds no row. Fail-open.
+ * A value is journaled once: a later call with the same value adds no row. A row that cannot be written leaves no marker,
+ * so a later call writes it. Fail-open.
  */
 async function journalInvalidAgents(value, directory) {
   try {
@@ -138,8 +139,13 @@ async function journalInvalidAgents(value, directory) {
     mkdirSync(dirname(path), { recursive: true });
     // One marker per value: the exclusive create lets one of two concurrent hooks write, and no call reads the journal.
     const digest = createHash('sha256').update(text).digest('hex').slice(0, 16);
-    writeFileSync(join(dirname(path), `invalid-agents-${digest}`), '', { flag: 'wx' });
-    appendFileSync(path, `${JSON.stringify({ at: new Date().toISOString(), event: JOURNAL_EVENT_INVALID_AGENTS, value: text })}\n`, 'utf8');
+    const marker = join(dirname(path), `invalid-agents-${digest}`);
+    writeFileSync(marker, '', { flag: 'wx' });
+    try {
+      appendFileSync(path, `${JSON.stringify({ at: new Date().toISOString(), event: JOURNAL_EVENT_INVALID_AGENTS, value: text })}\n`, 'utf8');
+    } catch {
+      rmSync(marker, { force: true });
+    }
   } catch {
     // the journal never breaks the hook
   }
