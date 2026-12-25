@@ -25,6 +25,7 @@ import {
   removeWorkerContainer,
   resolveValidatedBinaryPath,
   validateWorkerLaunchDescriptor,
+  hostLaunchBinary,
   type CliAgentType,
 } from "./model-contract.js";
 import {
@@ -95,8 +96,9 @@ import { parseReadyTimeoutMs } from "./ready-timeout.js";
 import {
   TeamPaths,
   absPath,
-  canonicalTeamCwd,
   canonicalTeamStatePath,
+  teamIdentityCwd,
+  teamOmcRoot,
   teamStateRoot as resolveTeamStateRoot,
 } from "./state-paths.js";
 import { writeWorkerOverlay } from "./worker-bootstrap.js";
@@ -112,7 +114,7 @@ import {
   restoreWorktreeRootAgents,
   type TeamWorktreeMode,
 } from "./git-worktree.js";
-import { getOmcRoot } from "../lib/worktree-paths.js";
+import { externalWorkerPushGuardEnv } from "./external-push-guard.js";
 import {
   currentProcessStartIdentity,
   isProcessIdentityDead,
@@ -130,7 +132,9 @@ import {
   TeamInstanceError,
   withTeamInstanceLifecycleLock,
 } from "./team-instance.js";
-import { isKnownProvider, listKnownProviders } from "./providers.js";
+import { isBuiltinAgentType, isKnownProvider, listKnownProviders } from "./providers.js";
+import { customProviderFingerprint } from "./custom-providers.js";
+import { registerTeamCustomProviders } from "../config/loader.js";
 
 // ── Environment gate ──────────────────────────────────────────────────────────
 
@@ -289,7 +293,7 @@ async function assertScalingInstanceUnderLock(
   if (
     config.name !== teamName ||
     (config.leader_cwd !== undefined &&
-      canonicalTeamCwd(config.leader_cwd) !== canonicalTeamCwd(cwd))
+      teamIdentityCwd(config.leader_cwd) !== teamIdentityCwd(cwd))
   ) {
     throw new Error("team_instance_mismatch");
   }
@@ -414,6 +418,7 @@ export async function scaleUpOwned(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<ScaleUpResult | ScaleError> {
   assertScalingEnabled(env);
+  registerTeamCustomProviders(cwd);
   const cliAgentType = asCliAgentType(agentType);
 
   if (!Number.isInteger(count) || count < 1) {
@@ -436,6 +441,8 @@ export async function scaleUpOwned(
       }
       let config = revisioned.config;
       let configRevision = revisioned.stateRevision;
+      // New workers start in the directory the team was started from (leader_cwd), not in the caller's cwd.
+      const workCwd = revisioned.config.leader_cwd ?? leaderCwd;
       if (!config.instance_id)
         return { ok: false, error: "team_instance_authority_missing" };
       let originalInstanceId = config.instance_id;
@@ -790,6 +797,11 @@ export async function scaleUpOwned(
         }
       };
 
+      // Containers started by this scale-up, removed by name on rollback: the pane kill stops only the runtime client.
+      const createdContainers: Array<{
+        workerName: string;
+        descriptor: Parameters<typeof removeWorkerContainer>[0];
+      }> = [];
       const rollbackScaleUp = async (
         error: string,
         paneId?: string,
@@ -998,6 +1010,18 @@ export async function scaleUpOwned(
           await cleanupIdentity(worker.name);
           if (idx >= 0 && !preserveIdentity.has(worker.name))
             config.workers.splice(idx, 1);
+        }
+        for (const container of createdContainers) {
+          try {
+            removeWorkerContainer(
+              container.descriptor,
+              sanitized,
+              container.workerName,
+              workCwd,
+            );
+          } catch {
+            cleanupFailures.push(`${container.workerName}:container:remove_failed`);
+          }
         }
         for (const pending of pendingWorktrees) {
           if (preserveIdentity.has(pending.workerName)) {
@@ -1259,12 +1283,16 @@ export async function scaleUpOwned(
           if (routedPair) {
             const { primary } = routedPair;
             const primaryProvider = primary.provider;
-            if (isKnownProvider(primaryProvider)) {
-              workerAgentType = primaryProvider;
-              workerModel = primary.model;
-              workerReasoningEffort = primary.reasoningEffort;
-              workerCliHome = primary.cliHome;
+            if (!isKnownProvider(primaryProvider)) {
+              // A stored route names the provider the team runs on; starting another CLI would silently change it.
+              return await rollbackScaleUp(
+                `Routed provider ${primaryProvider} for ${workerName} is not a registered team provider`,
+              );
             }
+            workerAgentType = primaryProvider;
+            workerModel = primary.model;
+            workerReasoningEffort = primary.reasoningEffort;
+            workerCliHome = primary.cliHome;
             if (!workerModel) {
               const modelEnv =
                 workerAgentType === "claude" ||
@@ -1297,7 +1325,7 @@ export async function scaleUpOwned(
             assertHeadlessSupported(workerAgentType);
             clearResolvedPathCache();
             launchBinary = resolveValidatedBinaryPath(workerAgentType);
-            launchAttestation = attestWorkerBinary(workerAgentType, launchBinary);
+            launchAttestation = attestWorkerBinary(workerAgentType, hostLaunchBinary(launchBinary, env));
           } catch (error) {
             return await rollbackScaleUp(
               `Failed strict provider preflight for ${workerName} (${workerAgentType}): ${error instanceof Error ? error.message : String(error)}`,
@@ -1313,7 +1341,7 @@ export async function scaleUpOwned(
           let worktree: ReturnType<typeof ensureWorkerWorktree> = null;
           if (worktreeMode !== "disabled") {
             const worktreePath = join(
-              getOmcRoot(leaderCwd),
+              teamOmcRoot(leaderCwd),
               "team",
               sanitized,
               "worktrees",
@@ -1327,7 +1355,7 @@ export async function scaleUpOwned(
               path: worktreePath,
             };
             pendingWorktrees.push(pending);
-            worktree = ensureWorkerWorktree(sanitized, workerName, leaderCwd, {
+            worktree = ensureWorkerWorktree(sanitized, workerName, workCwd, {
               mode: worktreeMode,
               requireCleanLeader: true,
             });
@@ -1336,7 +1364,7 @@ export async function scaleUpOwned(
               pending.path = worktree.path;
             }
           }
-          const workerCwd = worktree?.path ?? leaderCwd;
+          const workerCwd = worktree?.path ?? workCwd;
           let launchDescriptor;
           if (resolveExecutionBackend(env) === "host") {
             let launchArgs: string[];
@@ -1364,6 +1392,9 @@ export async function scaleUpOwned(
                 model: workerModel ?? null,
                 binary: launchBinary,
                 args: [...launchArgs],
+                ...(isBuiltinAgentType(workerAgentType)
+                  ? {}
+                  : { provider_config_sha256: customProviderFingerprint(workerAgentType) }),
                 ...(launchAttestation ? { binary_attestation: launchAttestation } : {}),
               });
             } catch (error) {
@@ -1380,6 +1411,7 @@ export async function scaleUpOwned(
                   teamName: sanitized,
                   workerName,
                   cwd: workerCwd,
+                  leaderCwd: workCwd,
                   resolvedBinaryPath: launchBinary,
                   ...(workerModel ? { model: workerModel } : {}),
                   ...(workerReasoningEffort
@@ -1398,6 +1430,7 @@ export async function scaleUpOwned(
               );
             }
           }
+          createdContainers.push({ workerName, descriptor: launchDescriptor });
           // Re-attest before the split allocates a pane, as startup does: a refusal then leaves no pane whose
           // termination a failed scale-up would have to track without a launch receipt.
           try {
@@ -1429,7 +1462,7 @@ export async function scaleUpOwned(
             team_state_root: teamStateRoot,
             ...(worktree
               ? {
-                  worktree_repo_root: leaderCwd,
+                  worktree_repo_root: workCwd,
                   worktree_path: worktree.path,
                   worktree_branch: worktree.branch,
                   worktree_detached: worktree.detached,
@@ -1467,7 +1500,7 @@ export async function scaleUpOwned(
             ),
             ...cliHomeEnv(workerCliHome),
             OMC_TEAM_STATE_ROOT: teamStateRoot,
-            OMC_TEAM_LEADER_CWD: leaderCwd,
+            OMC_TEAM_LEADER_CWD: workCwd,
             ...(worktree
               ? {
                   OMC_TEAM_WORKTREE_PATH: worktree.path,
@@ -1476,6 +1509,23 @@ export async function scaleUpOwned(
               : {}),
             ...containerForwardedEnv(env),
           };
+          let guardEnv: Record<string, string>;
+          try {
+            guardEnv = externalWorkerPushGuardEnv({
+              agentType: workerAgentType,
+              cwd: leaderCwd,
+              teamName: sanitized,
+              workerName,
+              worktree: workerCwd,
+              prFlow: extraEnv.OMC_TEAM_PR_FLOW === "1",
+              inherited: extraEnv,
+            });
+          } catch (error) {
+            return await rollbackScaleUp(
+              error instanceof Error ? error.message : String(error),
+            );
+          }
+          Object.assign(extraEnv, guardEnv);
 
           if (worktree) {
             try {
@@ -1488,7 +1538,7 @@ export async function scaleUpOwned(
                   subject: t.subject,
                   description: t.description,
                 })),
-                cwd: leaderCwd,
+                cwd: workCwd,
                 instructionStateRoot: "$OMC_TEAM_STATE_ROOT",
                 // A reviewer role gets no publication step, as at team start (runtime-v2 startTeamV2 and spawnV2Worker).
                 ...(prFlowPublishBase(canonical, config.pr_flow_base_branch) !== undefined
@@ -1503,7 +1553,7 @@ export async function scaleUpOwned(
               installWorktreeRootAgents(
                 sanitized,
                 workerName,
-                leaderCwd,
+                workCwd,
                 worktree.path,
                 overlayContent,
               );
@@ -1631,7 +1681,7 @@ export async function scaleUpOwned(
             team_state_root: teamStateRoot,
             ...(worktree
               ? {
-                  worktree_repo_root: leaderCwd,
+                  worktree_repo_root: workCwd,
                   worktree_path: worktree.path,
                   worktree_branch: worktree.branch,
                   worktree_detached: worktree.detached,
@@ -2721,10 +2771,12 @@ export async function scaleDownOwned(
         return { ok: false, error };
       }
 
+      // Container names are keyed on the team's leader_cwd, as at team start and scale-up.
+      const workCwd = config.leader_cwd ?? leaderCwd;
       for (const w of targetWorkers) {
-        if (w.launch_descriptor && isContainerLaunch(w.launch_descriptor, sanitized, w.name)) {
+        if (w.launch_descriptor && isContainerLaunch(w.launch_descriptor, sanitized, w.name, workCwd)) {
           try {
-            removeWorkerContainer(w.launch_descriptor, sanitized, w.name);
+            removeWorkerContainer(w.launch_descriptor, sanitized, w.name, workCwd);
           } catch (err) {
             const reason = `Failed to remove container for ${w.name}: ${err instanceof Error ? err.message : String(err)}`;
             await markScaleDownFailed(reason);

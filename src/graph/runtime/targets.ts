@@ -409,9 +409,12 @@ export function graphTargetCommandLaunch(
     binary: spec.kind,
     argv: buildContainerRunArgv({
       name,
+      runtime: spec.kind,
       image: spec.image,
       workspace: target.workspace,
       workdir: CONTAINER_WORKDIR,
+      mountWorkspaceAtWorkdir: true,
+      includeTeamEnvironment: false,
       envNames: options.envNames,
       mounts: [],
       maskGit: false,

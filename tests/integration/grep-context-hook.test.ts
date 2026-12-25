@@ -53,10 +53,14 @@ interface HookRun {
 }
 
 function runHook(payload: unknown, options: { cwd: string; env?: Record<string, string>; tmp?: string }): HookRun {
+  const tmp = options.tmp ?? tempDir('omc-grep-tmp-');
+  // os.tmpdir() reads TMPDIR on POSIX and TEMP or TMP on Windows: all three point at the same folder.
   const env: Record<string, string> = {
     PATH: process.env.PATH ?? '',
     HOME: options.cwd,
-    TMPDIR: options.tmp ?? tempDir('omc-grep-tmp-'),
+    TMPDIR: tmp,
+    TEMP: tmp,
+    TMP: tmp,
     OMC_GREP_CONTEXT: '1',
     ...options.env,
   };
@@ -111,6 +115,32 @@ describe('grep context hook', () => {
     expect(run.status).toBe(0);
     expect(run.context).toContain('a.ts:3 w funkcji alpha');
     expect(run.updated).toBe(false);
+  });
+
+  it('adds nothing, and does not renew its status, while a search within 10 minutes found no ast-grep', () => {
+    const cwd = project();
+    const tmp = tempDir('omc-grep-tmp-');
+    const state = join(tmp, `omc-grep-context-${process.getuid?.() ?? 'user'}`);
+    mkdirSync(state, { recursive: true, mode: 0o700 });
+    const recorded = JSON.stringify({ status: 'unavailable', tool: 'Grep', at: new Date().toISOString() });
+    writeFileSync(join(state, 'last.json'), recorded);
+
+    const run = runHook(grepTool('a.ts:3:  return needle(x);'), { cwd, tmp });
+    expect(run.context).toBe('');
+    expect(readFileSync(join(state, 'last.json'), 'utf8')).toBe(recorded);
+  });
+
+  it('tries ast-grep again once 10 minutes have passed since the search that found none', () => {
+    const cwd = project();
+    const tmp = tempDir('omc-grep-tmp-');
+    const state = join(tmp, `omc-grep-context-${process.getuid?.() ?? 'user'}`);
+    mkdirSync(state, { recursive: true, mode: 0o700 });
+    const old = new Date(Date.now() - 11 * 60_000).toISOString();
+    writeFileSync(join(state, 'last.json'), JSON.stringify({ status: 'unavailable', tool: 'Grep', at: old }));
+
+    runHook(grepTool('a.ts:3:  return needle(x);'), { cwd, tmp });
+    const after = JSON.parse(readFileSync(join(state, 'last.json'), 'utf8')) as { at: string };
+    expect(after.at).not.toBe(old);
   });
 
   it('adds the same block for a Grep tool result in content mode', () => {
@@ -198,12 +228,20 @@ describe('grep context hook', () => {
       ['true || cd src; rg -n needle .', null],
       ['if true; then cd src; fi; rg -n needle .', null],
       ['{ cd src; }; rg -n needle .', null],
-      ['builtin cd src && rg -n needle .', null],
+      ['builtin cd src && rg -n needle .', 'nestedFn'],
+      ['builtin -- cd src && rg -n needle .', null],
+      ['command -p cd src && rg -n needle .', null],
+      ['time -p cd src; rg -n needle .', null],
+      ['eval cd src && rg -n needle .', null],
+      ['eval "cd src" && rg -n needle .', null],
       ['pushd src && popd; rg -n needle .', null],
       ['pushd src; popd; rg -n needle .', null],
       ['cd src && cd ..; rg -n needle .', null],
       ['cd -; rg -n needle .', null],
       ['cd; rg -n needle .', null],
+      ['echo cd; rg -n needle .', 'rootFn'],
+      ['echo pushd src && rg -n needle .', 'rootFn'],
+      ['FOO=1 cd src; rg -n needle .', null],
     ];
     it.each(cases)('reads the search directory of %j', (command, expected) => {
       const cwd = nested();
@@ -233,6 +271,23 @@ describe('grep context hook', () => {
     const second = runHook(payload, { cwd, tmp });
     expect(second.context).toBe('');
     expect(lastStatus(tmp)).toBe('skipped-repeat');
+  });
+
+  it('annotates the same Bash search run in another directory', () => {
+    const cwd = project();
+    const tmp = tempDir('omc-grep-dir-key-');
+    const command = 'grep -rn needle .';
+    expect(runHook(bash(command, './a.ts:3:  return needle(x);'), { cwd, tmp }).context).toContain('a.ts:3 w funkcji alpha');
+    const other = project();
+    expect(runHook(bash(command, './a.ts:3:  return needle(x);'), { cwd: other, tmp }).context).toContain('a.ts:3 w funkcji alpha');
+  });
+
+  it('annotates a Grep search that repeats the first one with another option', () => {
+    const cwd = project();
+    const tmp = tempDir('omc-grep-input-key-');
+    expect(runHook(grepTool('a.ts:3:  return needle(x);'), { cwd, tmp }).context).toContain('a.ts:3 w funkcji alpha');
+    const insensitive = grepTool('a.ts:3:  return needle(x);', { pattern: 'needle', '-i': true });
+    expect(runHook(insensitive, { cwd, tmp }).context).toContain('a.ts:3 w funkcji alpha');
   });
 
   it('skips a hit in a file type it does not read (README.md) and records skipped-unsupported', () => {

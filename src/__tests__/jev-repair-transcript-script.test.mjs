@@ -7,7 +7,7 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { chmodSync, copyFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -243,6 +243,11 @@ describe('planRepair', () => {
     expect(hasRepeatedServerId(applyRepair(Buffer.from(text), plan.fixes).toString('utf8'))).toBe(false);
   });
 
+  it('refuses the rows of one stretch when they would share a new id and repeat a server_tool_use id', () => {
+    // Two off-chain rows of MA with the same advisor call get one new id, so the host would join them and repeat it.
+    expect(() => planRepair(Buffer.from(manyOutsideRows(2)))).toThrow(/would share one new id and repeat a server_tool_use id/);
+  });
+
   it('refuses a row of the message off the chain that stands after the start of the chain', () => {
     // A sibling of row 11 behind the boundary shares MA with the chain, but it is not a copy from before it.
     const lines = compactedTranscript().split('\n');
@@ -383,6 +388,15 @@ describe('command line', () => {
     expect(readFileSync(stranger, 'utf8')).toBe('not ours');
     expect(readFileSync(blocked.path, 'utf8')).toBe(compactedTranscript());
     expect(readdirSync(blocked.dir).sort()).toEqual(['transcript.jsonl', `transcript.jsonl.repair-${process.pid}.tmp`]);
+  });
+
+  it('runs when started through a symlink, as a wrapper on PATH starts it', () => {
+    const { dir, path } = writeTranscript(compactedTranscript());
+    const link = join(dir, 'link-to-repair.mjs');
+    symlinkSync(SCRIPT, link);
+    const result = spawnSync(NODE, [link, path], { encoding: 'utf8' });
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain('5 rows outside the chain (of 1 messages)');
   });
 
   it('exits 2 on a usage error', () => {

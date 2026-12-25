@@ -1,5 +1,5 @@
 import { generateKeyPairSync, createVerify } from "node:crypto";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -14,7 +14,8 @@ import {
   splitForGoogleChat,
   type GoogleChatSettings,
 } from "../../platforms/google-chat.js";
-import { decideAdapterMessage, senderAllowed, MessageDeduper } from "../../platforms/inbound.js";
+import { adapterMessageKey, decideAdapterMessage, recordAdapterMessage, senderAllowed, MessageDeduper } from "../../platforms/inbound.js";
+import { lookupByMessageId, registerMessage } from "../../session-registry.js";
 import type { NotificationPayload, ReplyRoute } from "../../types.js";
 
 const TOKEN_URL = "https://oauth2.googleapis.com/token";
@@ -127,6 +128,17 @@ describe("google chat outbound", () => {
     expect(tokenCalls).toHaveLength(1);
   });
 
+  it("bounds the token and publish requests with a timeout signal", async () => {
+    const { file } = serviceAccountFile();
+    const fetchImpl = vi.fn(async (url: string) =>
+      url === TOKEN_URL ? json({ access_token: "ya29.timeout", expires_in: 3600 }) : json({ name: "spaces/AAA/messages/M4" }),
+    );
+    await sendGoogleChat({ ...payload, message: "one" }, env(file), fetchImpl as unknown as typeof fetch);
+    const calls = fetchImpl.mock.calls as unknown as [string, RequestInit][];
+    expect(calls).toHaveLength(2);
+    for (const [, init] of calls) expect(init.signal).toBeInstanceOf(AbortSignal);
+  });
+
   it("puts clarify choices on the last message as Card v2 buttons", async () => {
     const { file } = serviceAccountFile();
     const fetchImpl = vi.fn(async (url: string) =>
@@ -150,6 +162,35 @@ describe("google chat outbound", () => {
       { text: "A", onClick: { action: { function: "omc_choice", parameters: [{ key: "choice", value: "A" }] } } },
       { text: "B", onClick: { action: { function: "omc_choice", parameters: [{ key: "choice", value: "B" }] } } },
     ]);
+  });
+
+  it("offers choice buttons only for one single-choice question", async () => {
+    const { file } = serviceAccountFile();
+    const fetchImpl = vi.fn(async (url: string) =>
+      url === TOKEN_URL ? json({ access_token: "ya29.multi", expires_in: 3600 }) : json({ name: "spaces/AAA/messages/M5" }),
+    );
+    const twoQuestions: NotificationPayload = {
+      event: "ask-user-question",
+      sessionId: "s1",
+      message: "Two questions",
+      timestamp: "2026-12-18T00:00:00.000Z",
+      askUserQuestionPrompts: [
+        { question: "First?", options: [{ label: "A" }, { label: "B" }] },
+        { question: "Second?", options: [{ label: "C" }, { label: "D" }, { label: "E" }] },
+      ],
+    };
+    const multiSelect: NotificationPayload = {
+      ...twoQuestions,
+      message: "Multi",
+      askUserQuestionPrompts: [{ question: "Which?", options: [{ label: "A" }, { label: "B" }], multiSelect: true }],
+    };
+    await sendGoogleChat(twoQuestions, env(file), fetchImpl as unknown as typeof fetch);
+    await sendGoogleChat(multiSelect, env(file), fetchImpl as unknown as typeof fetch);
+    const bodies = (fetchImpl.mock.calls as unknown as [string, RequestInit][])
+      .filter(([url]) => url === CHAT_URL)
+      .map(([, init]) => JSON.parse(String(init.body)) as Record<string, unknown>);
+    expect(bodies.map((body) => body.text)).toEqual(["Two questions", "Multi"]);
+    for (const body of bodies) expect(body).not.toHaveProperty("cardsV2");
   });
 
   it("reports the first failed post and stops", async () => {
@@ -243,7 +284,7 @@ describe("google chat inbound", () => {
     space: "spaces/AAA",
   };
 
-  function pubsubMessage(ackId: string, messageId: string, email: string, text: string) {
+  function pubsubMessage(ackId: string, messageId: string, email: string, text: string, publishedAt = new Date().toISOString()) {
     const data = Buffer.from(
       JSON.stringify({
         type: "MESSAGE",
@@ -251,7 +292,7 @@ describe("google chat inbound", () => {
         message: { name: `spaces/AAA/messages/${messageId}`, text, sender: { name: "users/1", email, displayName: email } },
       }),
     ).toString("base64");
-    return { ackId, message: { data, messageId, publishTime: "2026-12-18T00:00:00Z" } };
+    return { ackId, message: { data, messageId, publishTime: publishedAt } };
   }
 
   it("delivers messages from every sender, acks them all, and only injects the listed sender", async () => {
@@ -305,10 +346,11 @@ describe("google chat inbound", () => {
         const decision = decideAdapterMessage(message, {
           routes: [route],
           allowed: (platform, senderId) => senderAllowed(platform, senderId, inboundEnv, pairingFile),
-          firstSeen: (platform, messageId) => deduper.firstSeen(`${platform}:${messageId}`),
+          firstSeen: (platform, messageId) => !deduper.has(adapterMessageKey(platform, messageId)),
           lookupReply: () => null,
           paneOfSession: () => undefined,
         });
+        recordAdapterMessage(deduper, message, "handled");
         decisions.push(`${message.senderId}:${decision.action}`);
       },
     });
@@ -318,6 +360,103 @@ describe("google chat inbound", () => {
     ]);
     expect(decisions).toEqual(["alice@example.com:route", "mallory@example.com:drop"]);
     expect(acked).toEqual([["ack-a", "ack-m"]]);
+  });
+
+  it("answers a thread reply with the session of the notification that started the thread, and not a message that starts a thread of its own", async () => {
+    const { file } = serviceAccountFile();
+    const root = mkdtempSync(join(tmpdir(), "gchat-thread-"));
+    const previousRegistryDir = process.env.OMC_TEST_REGISTRY_DIR;
+    process.env.OMC_TEST_REGISTRY_DIR = root;
+    try {
+      const fetchImpl = (async (url: string) => {
+        if (url === TOKEN_URL) return json({ access_token: "ya29.thread", expires_in: 3600 });
+        if (url === CHAT_URL) return json({ name: "spaces/AAA/messages/M1", thread: { name: "spaces/AAA/threads/T1" } });
+        throw new Error(`unexpected ${url}`);
+      }) as unknown as typeof fetch;
+      const sent = await sendGoogleChat({ ...payload, message: "done" }, env(file), fetchImpl);
+      expect(sent).toEqual({ platform: "google-chat", success: true, messageId: "spaces/AAA/messages/M1", threadId: "spaces/AAA/threads/T1" });
+      registerMessage({
+        platform: "google-chat",
+        messageId: sent.messageId ?? "",
+        threadId: sent.threadId,
+        sessionId: "s1",
+        tmuxPaneId: "%1",
+        tmuxSessionName: "",
+        event: "session-idle",
+        createdAt: new Date().toISOString(),
+      });
+      const chatEvent = (messageName: string, thread: string): string =>
+        Buffer.from(
+          JSON.stringify({
+            type: "MESSAGE",
+            space: { name: "spaces/AAA" },
+            user: { email: "alice@example.com" },
+            message: { name: messageName, text: "continue", thread: { name: thread } },
+          }),
+        ).toString("base64");
+      const context = {
+        routes: [],
+        allowed: () => true,
+        firstSeen: () => true,
+        lookupReply: (platform: string, messageId: string) => lookupByMessageId(platform, messageId),
+        paneOfSession: () => undefined,
+      };
+      const inThread = parseChatEvent(chatEvent("spaces/AAA/messages/U1", "spaces/AAA/threads/T1"), "pubsub-thread");
+      const ownThread = parseChatEvent(chatEvent("spaces/AAA/messages/U2", "spaces/AAA/threads/U2"), "pubsub-own");
+      expect(decideAdapterMessage(inThread!, context)).toMatchObject({ action: "reply", mapping: { sessionId: "s1" } });
+      expect(decideAdapterMessage(ownThread!, context)).toEqual({ action: "none" });
+    } finally {
+      if (previousRegistryDir === undefined) delete process.env.OMC_TEST_REGISTRY_DIR;
+      else process.env.OMC_TEST_REGISTRY_DIR = previousRegistryDir;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("drops a message published over an hour ago, logs it, and still acknowledges it with a timeout", async () => {
+    const { file } = serviceAccountFile();
+    const controller = new AbortController();
+    const delivered: string[] = [];
+    const acked: string[][] = [];
+    const ackSignals: (AbortSignal | undefined)[] = [];
+    const log = vi.fn();
+    const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+    let pulls = 0;
+    const fetchImpl = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === TOKEN_URL) return json({ access_token: "ya29.stale", expires_in: 3600 });
+      if (url === PULL_URL) {
+        pulls++;
+        if (pulls > 1) {
+          controller.abort();
+          return json({});
+        }
+        return json({
+          receivedMessages: [
+            pubsubMessage("ack-old", "pub-old", "alice@example.com", "old", twoHoursAgo),
+            pubsubMessage("ack-new", "pub-new", "alice@example.com", "new"),
+          ],
+        });
+      }
+      if (url === ACK_URL) {
+        acked.push(JSON.parse(String(init?.body)).ackIds as string[]);
+        ackSignals.push(init?.signal ?? undefined);
+        return json({});
+      }
+      throw new Error(`unexpected ${url}`);
+    });
+    await runGoogleChatInbound({
+      settings: { ...settings, serviceAccountFile: file },
+      signal: controller.signal,
+      log,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleep: async () => {},
+      onMessage: (message) => {
+        delivered.push(message.messageId);
+      },
+    });
+    expect(delivered).toEqual(["pub-new"]);
+    expect(acked).toEqual([["ack-old", "ack-new"]]);
+    expect(ackSignals[0]).toBeInstanceOf(AbortSignal);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("dropped message pub-old"));
   });
 
   it("stops at 401 after one log line and does not pull again", async () => {

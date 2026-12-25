@@ -11,6 +11,7 @@ import {
   forgetTempPath,
   listDeepCandidates,
   listTempTracked,
+  previewDeepCandidates,
   recordTempFile,
   sweepTempCleanup,
 } from '../../../scripts/lib/temp-tracker.mjs';
@@ -32,8 +33,21 @@ export interface TmpResult {
 /** Rows written by `omc tmp track` belong to this session id; no session ends under it, so its rows wait for `forget`. */
 const MANUAL_SESSION_ID = 'manual';
 
+/**
+ * A path as it is printed: C0, DEL and C1 control characters are written as \xNN, so a file name cannot clear or move the
+ * lines around it in the terminal.
+ */
+function printable(path: string): string {
+  let out = '';
+  for (const ch of path) {
+    const code = ch.codePointAt(0) ?? 0;
+    out += code < 0x20 || (code >= 0x7f && code <= 0x9f) ? '\\x' + code.toString(16).padStart(2, '0') : ch;
+  }
+  return out;
+}
+
 function formatPaths(paths: string[]): string {
-  return paths.map((path) => `  ${path}`).join('\n');
+  return paths.map((path) => `  ${printable(path)}`).join('\n');
 }
 
 function done(output: string, exitCode = 0): TmpResult {
@@ -67,7 +81,7 @@ export function runTmpCommand(action: TmpAction, options: TmpCommandOptions): Tm
       if (rows.length === 0) return done('No tracked temp files.');
       return done(
         rows
-          .map((row) => `[${row.category}] ${row.path} (${row.size} B, tracked ${row.trackedAt}, session ${row.sessionId})`)
+          .map((row) => `[${row.category}] ${printable(row.path)} (${row.size} B, tracked ${row.trackedAt}, session ${row.sessionId})`)
           .join('\n'),
       );
     }
@@ -85,7 +99,7 @@ export function runTmpCommand(action: TmpAction, options: TmpCommandOptions): Tm
       if (!options.filePath) throw new Error('omc tmp forget needs a path');
       const removed = forgetTempPath({ stateDir, filePath: options.filePath });
       return done(
-        removed > 0 ? `Forgot ${removed} tracked row(s); the file stays.` : `Not tracked: ${options.filePath}`,
+        removed > 0 ? `Forgot ${removed} tracked row(s); the file stays.` : `Not tracked: ${printable(options.filePath)}`,
       );
     }
     case 'track': {
@@ -98,19 +112,28 @@ export function runTmpCommand(action: TmpAction, options: TmpCommandOptions): Tm
         category: options.category,
         projectDir: projectDirOf(options.cwd),
       });
-      if (!result.ok) return done(`Refused by rule ${result.rule}: ${path}`, 1);
-      return done(result.added ? `Tracked ${result.path} as ${options.category}.` : `Already tracked: ${result.path}`);
+      if (!result.ok) return done(`Refused by rule ${result.rule}: ${printable(path)}`, 1);
+      if (result.added) return done(`Tracked ${printable(result.path)} as ${options.category}.`);
+      if (result.refreshed) return done(`Updated ${printable(result.path)} as ${options.category}.`);
+      return done(`Already tracked: ${printable(result.path)}`);
     }
     case 'deep': {
+      if (!options.yes) {
+        // Lists only what --yes deletes: a tracked row that --yes would only drop is not shown.
+        const preview = previewDeepCandidates({ stateDir });
+        const shown = [...preview.dirs, ...preview.files];
+        if (shown.length === 0) return done('Nothing to delete.');
+        return done(`Would delete ${shown.length} item(s); run with --yes to delete:\n${formatPaths(shown)}`, 1);
+      }
       const candidates = listDeepCandidates({ stateDir });
       const items = [...candidates.dirs, ...candidates.files];
       if (items.length === 0) return done('Nothing to delete.');
-      if (!options.yes) {
-        return done(`Would delete ${items.length} item(s); run with --yes to delete:\n${formatPaths(items)}`, 1);
-      }
       const deleted = deleteDeepCandidates({ stateDir, ...candidates });
-      if (deleted.length === 0) return done('Nothing deleted; see temp-cleanup.log.', 1);
-      return done(`Deleted ${deleted.length} item(s):\n${formatPaths(deleted)}`);
+      const left = items.filter((item) => !deleted.includes(item));
+      if (left.length === 0) return done(`Deleted ${deleted.length} item(s):\n${formatPaths(deleted)}`);
+      // Some items were not deleted; the cleanup log records the reason for each.
+      const head = deleted.length === 0 ? '' : `Deleted ${deleted.length} item(s):\n${formatPaths(deleted)}\n`;
+      return done(`${head}Not deleted; see temp-cleanup.log:\n${formatPaths(left)}`, 1);
     }
   }
 }

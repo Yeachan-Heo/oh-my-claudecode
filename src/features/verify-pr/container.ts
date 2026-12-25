@@ -80,10 +80,12 @@ export function startContainer(options: {
   const name = `omc-verify-${context.pr}-${basename(context.roundDir)}`;
   const argv = buildContainerRunArgv({
     name,
+    runtime,
     image,
     workspace: join(context.roundDir, 'clone'),
     envNames: FORWARDED_ENV,
     env: { CI: '1' },
+    includeTeamEnvironment: false,
     mounts: [],
     maskGit: false,
     uid: options.uid,

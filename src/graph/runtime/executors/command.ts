@@ -335,6 +335,7 @@ function runCommandProcess(
  */
 function runShellCommand(
   command: string,
+  cwd: string,
   timeoutMs: number,
   stdoutTail: StreamTail,
   stderrTail: StreamTail,
@@ -346,7 +347,7 @@ function runShellCommand(
         spawn(command, {
           shell: true,
           windowsHide: true,
-          cwd: process.cwd(),
+          cwd,
           env: childEnv(buildCommandEnv(idempotencyKey)),
           stdio: ["ignore", "pipe", "pipe"],
           // Detached => own process group => the NEGATIVE-pid group kill in
@@ -425,9 +426,19 @@ function runTargetCommand(
 export class CommandNodeExecutor implements NodeExecutor {
   readonly kinds: readonly ExecutableKind[] = ["command"];
 
-  /** Without a target, command nodes run on this host through the local shell. */
-  constructor(private readonly target?: ResolvedGraphTarget) {}
+  private readonly cwd: string;
+  private readonly target?: ResolvedGraphTarget;
 
+  /** The working directory of local commands, and optionally the container or pod target they run on. */
+  constructor(cwdOrTarget: string | ResolvedGraphTarget = process.cwd(), target?: ResolvedGraphTarget) {
+    if (typeof cwdOrTarget === "string") {
+      this.cwd = cwdOrTarget;
+      this.target = target;
+    } else {
+      this.cwd = process.cwd();
+      this.target = cwdOrTarget;
+    }
+  }
   async execute(context: NodeExecutionContext): Promise<NodeExecutionOutput> {
     const dispatched = context.node;
     if (dispatched.kind !== "command") {
@@ -457,6 +468,7 @@ export class CommandNodeExecutor implements NodeExecutor {
       this.target === undefined
         ? await runShellCommand(
             node.command,
+            this.cwd,
             node.timeout_ms,
             stdoutTail,
             stderrTail,

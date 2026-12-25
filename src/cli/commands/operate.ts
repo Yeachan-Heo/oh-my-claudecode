@@ -1,11 +1,10 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { statSync } from "node:fs";
-// @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
 import { readProjectFinalizeSection } from "../../../scripts/lib/finalize-config.mjs";
 import { analyzePaneContent, capturePaneContent, isPaneAlive } from "../../features/rate-limit-wait/tmux-detector.js";
-import { getOmcRoot } from "../../lib/worktree-paths.js";
+import { getOmcRoot, resolveSessionStateAnchor } from "../../lib/worktree-paths.js";
 import { runOperate, type FinalizeConfig } from "../../operate/loop.js";
-import { findSessionForPane, sessionMarkerForPane, startClaudeSession } from "../../operate/session-link.js";
+import { callerTmuxSocket, findSessionForPane, sessionMarkerForPane, startClaudeSession, type LinkResult } from "../../operate/session-link.js";
 import {
   createOperateState,
   listOperateStates,
@@ -21,6 +20,14 @@ import {
 import { classifyPane, observePane } from "../../team/pane-readiness.js";
 
 type Out = (line: string) => void;
+
+/**
+ * The state root of the project `cwd` belongs to: the root the SessionStart and SessionEnd hooks and `omc finalize` use, so a
+ * command started in a subdirectory reads the same runs and markers as one started at the root. `cwd` itself is not changed.
+ */
+function omcRootOf(cwd: string): string {
+  return getOmcRoot(resolveSessionStateAnchor(cwd));
+}
 
 function transcriptAgeSec(transcriptPath: string | null): number | null {
   if (!transcriptPath) return null;
@@ -43,8 +50,9 @@ export interface OperateObserveOptions {
  * Exit code 0 when the pane is linked to a session, 1 when it is blocked.
  */
 export function operateObserve({ cwd, pane, json = false, out = console.log }: OperateObserveOptions): number {
-  const marker = sessionMarkerForPane(getOmcRoot(cwd), pane);
-  const socket = marker?.tmuxSocket ?? undefined;
+  // A pane id names a pane only on its tmux server: the pane is read on the server of the caller.
+  const socket = callerTmuxSocket();
+  const marker = sessionMarkerForPane(omcRootOf(cwd), pane, socket);
   const content = capturePaneContent(pane, 40, socket);
   const observed = {
     pane,
@@ -96,6 +104,21 @@ function earlyExit(child: ChildProcess, windowMs: number): Promise<{ code: numbe
   });
 }
 
+/**
+ * The link of the most recent run that drove pane `paneId` on the tmux server `socket`. A restart of a pane whose marker is
+ * gone takes its session from that run.
+ */
+function previousRunLink(omcRoot: string, paneId: string, socket: string): LinkResult {
+  const previous = listOperateStates(omcRoot).find((state) => state.paneId === paneId && state.tmuxSocket === socket && state.sessionId !== "");
+  if (previous === undefined) {
+    return { ok: false, reason: `no session start marker names pane ${paneId} on tmux server ${socket}, and no earlier run drove that pane` };
+  }
+  return {
+    ok: true,
+    link: { paneId, panePid: previous.panePid, tmuxSocket: socket, sessionId: previous.sessionId, transcriptPath: previous.transcriptPath },
+  };
+}
+
 export interface OperateStartOptions {
   cwd: string;
   goal: string;
@@ -129,7 +152,7 @@ export async function operateStart(options: OperateStartOptions): Promise<number
     return 1;
   }
 
-  const omcRoot = getOmcRoot(options.cwd);
+  const omcRoot = omcRootOf(options.cwd);
   const base = {
     goal,
     maxIterations: options.maxIterations,
@@ -138,9 +161,16 @@ export async function operateStart(options: OperateStartOptions): Promise<number
     noFinalize: options.noFinalize,
     restart: options.restart,
   };
-  const linked = options.pane !== undefined
-    ? findSessionForPane(omcRoot, options.pane)
-    : await startClaudeSession({ cwd: options.cwd, omcRoot });
+  let linked: LinkResult;
+  if (options.pane !== undefined) {
+    const socket = callerTmuxSocket();
+    linked = findSessionForPane(omcRoot, options.pane, socket);
+    // SessionEnd removes the marker of a claude that exited normally. A restart of that pane takes its session from the
+    // last run that drove the pane on this tmux server.
+    if (!linked.ok && options.restart) linked = previousRunLink(omcRoot, options.pane, socket);
+  } else {
+    linked = await startClaudeSession({ cwd: options.cwd, omcRoot });
+  }
 
   if (!linked.ok) {
     const state = createOperateState({
@@ -207,7 +237,7 @@ export interface OperateResumeOptions {
 
 /** `omc operate resume <id>` — continues a run that stopped in a state that can be resumed. */
 export async function operateResume({ cwd, id, out = console.log }: OperateResumeOptions): Promise<number> {
-  const omcRoot = getOmcRoot(cwd);
+  const omcRoot = omcRootOf(cwd);
   const state = readOperateState(omcRoot, id);
   if (!state) {
     out(`omc operate resume: no run with id ${id}.`);
@@ -255,7 +285,7 @@ export interface OperateStatusOptions {
 
 /** `omc operate status [id]` — one run, or every saved run when no id is given. */
 export function operateStatus({ cwd, id, json = false, out = console.log }: OperateStatusOptions): number {
-  const omcRoot = getOmcRoot(cwd);
+  const omcRoot = omcRootOf(cwd);
   if (id !== undefined) {
     const state = readOperateState(omcRoot, id);
     if (!state) {
@@ -292,7 +322,7 @@ export interface OperateStopOptions {
 
 /** `omc operate stop <id>` — asks the running loop to end at its next observation. */
 export function operateStop({ cwd, id, out = console.log }: OperateStopOptions): number {
-  const omcRoot = getOmcRoot(cwd);
+  const omcRoot = omcRootOf(cwd);
   const state = readOperateState(omcRoot, id);
   if (!state) {
     out(`omc operate stop: no run with id ${id}.`);

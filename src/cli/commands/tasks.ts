@@ -1,6 +1,7 @@
 /**
  * `omc tasks` - the task lists of the agents of a session, as the hooks saved them (opt-in: OMC_TASK_LIST=1), and the edits of the user on
- * the main list (done, drop, start, rm, append, import), which can be exported to TODO.md. The session is --session, else the
+ * the main list (done, drop, start, rm, append, import), which can be exported to TODO.md, and the sync of the main list with Azure DevOps
+ * work items (ado, opt-in: OMC_TASK_ADO=1). The session is --session, else the
  * CLAUDE_CODE_SESSION_ID that the host sets in Bash. The list directory comes from taskListEnv, so a value set only in the env block of
  * settings.json is found too.
  */
@@ -9,6 +10,7 @@ import { appendFileSync, readFileSync, renameSync, rmSync, writeFileSync } from 
 import { resolve } from 'node:path';
 import { ITEMS_MAX, MAIN, PHASE_MAX, listPath, pruneJournal, readJournal, recordListCall, updateRejection } from '../../../scripts/lib/jev-task-list.mjs';
 import { startTaskEventsServer } from '../../lib/task-events-server.js';
+import { adoCommand, type AdoFlags } from '../../features/ado-sync/command.js';
 import type { TaskListItem, TaskListRecord } from '../../../scripts/lib/jev-task-list.mjs';
 import {
   listSessionKeys,
@@ -35,8 +37,10 @@ export interface TasksOptions {
   exitOnStdinEof?: boolean;
   /** The stream exitOnStdinEof watches (default: process.stdin). */
   stdin?: NodeJS.ReadableStream;
-  /** Where events tail writes its records (default: process.stdout). */
-  write?: (text: string) => void;
+  /** Where events tail and export write their records (default: process.stdout, awaiting drain on backpressure). */
+  write?: (text: string) => unknown;
+  /** The flags of omc tasks ado (the sync with Azure DevOps). */
+  ado?: AdoFlags;
 }
 
 export interface TasksResult {
@@ -75,11 +79,54 @@ function compareKeys(a: string, b: string): number {
   return a < b ? -1 : 1;
 }
 
+/** `blocked: <type>` for a task whose gate is not satisfied yet; '' otherwise. */
+function gateBlock(item: TaskListItem): string {
+  const gate = (item as { gate?: { type?: string; state?: string; until?: string } }).gate;
+  if (gate === undefined || gate.state === 'satisfied') return '';
+  // A timer whose time has come is satisfied whatever state was stored (the same comparison as `omc gate check`).
+  if (gate.type === 'timer' && gate.state !== 'failed' && Date.parse(gate.until ?? '') <= Date.now()) return '';
+  return `  blocked: ${gate.type}${gate.state === 'failed' ? ' (failed)' : ''}`;
+}
+
+/**
+ * Runs a command that writes records: to `options.write` when given, else to stdout. Stdout holds one error listener and one drain listener for the
+ * whole run: a reader that closed the pipe (EPIPE) reports it on the stream, possibly after a write that returned true. A write resolves once the
+ * stream has room for the next batch (backpressure), and rejects with the stream's error once the stream has failed.
+ */
+function toSink<T>(options: TasksOptions, run: (write: (text: string) => unknown) => Promise<T>): Promise<T> {
+  if (options.write) return run(options.write);
+  const stdout = process.stdout;
+  let broken: Error | null = null;
+  let wake: ((error?: Error) => void) | null = null;
+  const onDrain = () => wake?.();
+  const onError = (error: Error) => {
+    broken = error;
+    wake?.(error);
+  };
+  stdout.on('drain', onDrain);
+  stdout.on('error', onError);
+  const write = (text: string): Promise<void> => {
+    if (broken !== null) return Promise.reject(broken);
+    if (stdout.write(text)) return Promise.resolve();
+    return new Promise<void>((resolve, reject) => {
+      wake = (error) => {
+        wake = null;
+        if (error) reject(error);
+        else resolve();
+      };
+    });
+  };
+  return run(write).finally(() => {
+    stdout.off('drain', onDrain);
+    stdout.off('error', onError);
+  });
+}
+
 function renderList(record: TaskListRecord): string {
   const done = record.items.filter((item: TaskListItem) => item.status === 'completed').length;
   const header = `${record.agent}  agent_type: ${record.agent_type ?? '-'}  updated: ${record.updated}  Tasks ${done}/${record.items.length} done`;
   const rows = record.items.map(
-    (item, index) => `  ${index + 1}. ${STATUS_MARKS[item.status] ?? UNKNOWN_MARK} ${item.content}`,
+    (item, index) => `  ${index + 1}. ${STATUS_MARKS[item.status] ?? UNKNOWN_MARK} ${item.content}${gateBlock(item)}`,
   );
   return [header, ...rows].join('\n');
 }
@@ -251,6 +298,7 @@ export async function tasksCommand(argv: string[], options: TasksOptions = {}): 
   const [action, ...words] = argv;
   const value = words.join(' ').trim();
   if (action === 'events') return eventsCommand(words, cwd, env, options);
+  if (action === 'ado') return adoCommand(words, { env, flags: options.ado ?? {}, agent: options.agent, session: () => sessionOf(options, env) });
   if (action === 'export') return exportMainList(value, cwd, env, options);
   if (action === 'import') return importMainList(value, cwd, env, options);
   if (EDITS.includes(action) && value !== '') return editMainList(action, value, cwd, env, options);
@@ -271,11 +319,14 @@ function numberOption(value: string | undefined, fallback: number, min: number, 
 }
 
 /** The refusal of a checkpoint below the retained window: code 2 and the window as one JSON line on stderr. */
-const windowRefused = (window: { since: number; floor: number; head: number }): TasksResult => ({
+const windowRefused = (window: { since: number; floor: number | null; head: number }): TasksResult => ({
   code: 2,
   stdout: '',
   stderr: JSON.stringify({ code: 'events_journal_truncated', since: window.since, floor: window.floor, head: window.head }),
 });
+
+/** The refusal of a record missing from the middle of the journal: code 2 and its number on stderr. */
+const holeRefused = (seq: number): TasksResult => ({ code: 2, stdout: '', stderr: JSON.stringify({ code: 'events_journal_hole', seq }) });
 
 /** `omc tasks events tail|export|prune`: the event journal of the task lists (opt-in: OMC_TASK_JOURNAL=1). */
 async function eventsCommand(words: string[], cwd: string, env: NodeJS.ProcessEnv, options: TasksOptions): Promise<TasksResult> {
@@ -284,7 +335,11 @@ async function eventsCommand(words: string[], cwd: string, env: NodeJS.ProcessEn
   if (env.OMC_TASK_JOURNAL !== '1') return { code: 1, stdout: '', stderr: JSON.stringify({ code: 'events_journal_disabled' }) };
   if (sub === 'serve') return serveJournal(options, env);
   if (sub === 'prune') return { code: 0, stdout: `Pruned ${pruneJournal(env)} records` };
-  if (sub === 'export') return exportJournal(rest.join(' ').trim(), cwd, env, options.write ?? ((text: string) => { process.stdout.write(text); }));
+  if (sub === 'export') {
+    const since = numberOption(options.since, 0, 0, Number.MAX_SAFE_INTEGER);
+    if (since === null) return { code: 1, stdout: EVENTS_USAGE };
+    return toSink(options, (write) => exportJournal(rest.join(' ').trim(), cwd, env, since, write));
+  }
   return tailJournal(options, env);
 }
 
@@ -313,7 +368,10 @@ async function tailJournal(options: TasksOptions, env: NodeJS.ProcessEnv): Promi
   const since = numberOption(options.since, 0, 0, Number.MAX_SAFE_INTEGER);
   const limit = numberOption(options.limit, LIMIT_DEFAULT, 1, LIMIT_MAX);
   if (since === null || limit === null) return { code: 1, stdout: EVENTS_USAGE };
-  const write = options.write ?? ((text: string) => { process.stdout.write(text); });
+  return toSink(options, (write) => followRecords(since, limit, options, env, write));
+}
+
+async function followRecords(since: number, limit: number, options: TasksOptions, env: NodeJS.ProcessEnv, write: (text: string) => unknown): Promise<TasksResult> {
   // Stdin is watched only by a follow run that asked to stop at its end. Every exit below releases it (listener removed,
   // stream paused), so a returned command never keeps the process alive on an open pipe or terminal.
   const stdin = options.follow && options.exitOnStdinEof ? (options.stdin ?? process.stdin) : null;
@@ -328,8 +386,15 @@ async function tailJournal(options: TasksOptions, env: NodeJS.ProcessEnv): Promi
     for (;;) {
       const batch = readJournal(cursor, limit, env);
       if (batch.truncated) return windowRefused(batch);
-      for (const record of batch.records) write(`${JSON.stringify(record)}\n`);
+      try {
+        for (const record of batch.records) await write(`${JSON.stringify(record)}\n`);
+      } catch (error) {
+        // A reader that closed the pipe (`| head -n 1`) ends the output; that is not a failure of the command.
+        if ((error as NodeJS.ErrnoException | undefined)?.code === 'EPIPE') return { code: 0, stdout: '' };
+        throw error;
+      }
       if (batch.records.length > 0) cursor = batch.records[batch.records.length - 1].seq;
+      if (batch.hole !== undefined) return holeRefused(batch.hole);
       if (!options.follow || stdinEnded) return { code: 0, stdout: '' };
       // A batch that filled the limit may have more behind it: the next read is at once. Only a short batch waits for the next change.
       if (batch.records.length < limit) await new Promise((resolve) => setTimeout(resolve, FOLLOW_MS));
@@ -350,7 +415,7 @@ const EXPORT_BATCH = 1000;
  * name and renamed once the whole journal is read. A journal whose start is pruned, or that holds a record that cannot be read, is refused as
  * tail refuses it: nothing is handed over as whole that is not.
  */
-async function exportJournal(value: string, cwd: string, env: NodeJS.ProcessEnv, write: (text: string) => void): Promise<TasksResult> {
+async function exportJournal(value: string, cwd: string, env: NodeJS.ProcessEnv, since: number, write: (text: string) => unknown): Promise<TasksResult> {
   const path = value === '' ? null : resolve(cwd, value);
   const temporary = path === null ? null : `${path}.${randomBytes(6).toString('hex')}.tmp`;
   const refuse = (result: TasksResult): TasksResult => {
@@ -358,21 +423,23 @@ async function exportJournal(value: string, cwd: string, env: NodeJS.ProcessEnv,
     return result;
   };
   let count = 0;
-  let cursor = 0;
+  let cursor = since;
   try {
     if (temporary !== null) writeFileSync(temporary, '');
     for (;;) {
       const batch = readJournal(cursor, EXPORT_BATCH, env);
       if (batch.truncated) return refuse(windowRefused(batch));
-      if (batch.hole !== undefined) return refuse({ code: 2, stdout: '', stderr: JSON.stringify({ code: 'events_journal_hole', seq: batch.hole }) });
+      if (batch.hole !== undefined) return refuse(holeRefused(batch.hole));
       if (batch.records.length === 0) break;
       const text = batch.records.map((record) => `${JSON.stringify(record)}\n`).join('');
       if (temporary !== null) appendFileSync(temporary, text);
-      else write(text);
+      else await write(text);
       count += batch.records.length;
       cursor = batch.records[batch.records.length - 1].seq;
     }
   } catch (error) {
+    // A reader that closed the pipe ends the export with code 0, as tail does; the temporary file is removed.
+    if ((error as NodeJS.ErrnoException | undefined)?.code === 'EPIPE') return refuse({ code: 0, stdout: '' });
     return refuse({ code: 1, stdout: '', stderr: `Not exported: ${error instanceof Error ? error.message : String(error)}` });
   }
   if (path === null || temporary === null) return { code: 0, stdout: '' };

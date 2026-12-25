@@ -5,7 +5,7 @@
  * keys in the config file survive. The file is replaced atomically.
  */
 
-import { existsSync, readFileSync } from 'fs';
+import { existsSync, readFileSync, realpathSync } from 'fs';
 import { dirname } from 'path';
 import { applyEdits, modify } from 'jsonc-parser';
 import { atomicWriteFileSync, ensureDirSync } from '../lib/atomic-write.js';
@@ -45,7 +45,10 @@ export function describeActiveModelProfile(
  * `project`. Refuses names that no config file defines. A user-scope activation
  * needs the name in the user config itself: the user config is read in every
  * directory, and a name that only one project defines would break it there.
- * Returns the file written.
+ * A project-scope activation needs the name in the project config itself: the
+ * project config is committed and read on other machines, where a name from the
+ * user config alone would break loadConfig. A symlinked config file is written
+ * through, so the link stays. Returns the file written.
  */
 export function setActiveModelProfile(name: string, options: { project: boolean; cwd: string }): string {
   const paths = getConfigPaths(options.cwd);
@@ -58,8 +61,12 @@ export function setActiveModelProfile(name: string, options: { project: boolean;
   if (!options.project && !userNames.includes(name)) {
     throw new Error(`Model profile "${name}" is defined only in the project config; use --project to make it active there`);
   }
+  if (options.project && !projectNames.includes(name)) {
+    throw new Error(`Model profile "${name}" is defined only in the user config; define it in the project config to make it active there`);
+  }
 
-  const target = options.project ? paths.project : paths.user;
+  const configPath = options.project ? paths.project : paths.user;
+  const target = existsSync(configPath) ? realpathSync(configPath) : configPath;
   const text = existsSync(target) ? readFileSync(target, 'utf-8') : '';
   const source = text.trim() ? text : '{}\n';
   const edits = modify(source, ['activeModelProfile'], name, {
@@ -68,6 +75,23 @@ export function setActiveModelProfile(name: string, options: { project: boolean;
   ensureDirSync(dirname(target));
   atomicWriteFileSync(target, applyEdits(source, edits));
   return target;
+}
+
+/**
+ * Warning lines when the profile that is active in `cwd` is not `name` after a write: OMC_MODEL_PROFILE or the project config
+ * takes precedence over the user config that --use wrote.
+ */
+function overriddenWarning(name: string, cwd: string, envName: string | undefined): string[] {
+  let config: PluginConfig;
+  try {
+    config = loadConfig(cwd);
+  } catch {
+    return []; // An unreadable config is reported by the next command that loads it.
+  }
+  const effective = selectModelProfileName(config, envName);
+  if (effective === name) return [];
+  const source = envName ? `OMC_MODEL_PROFILE=${envName}` : 'the project config';
+  return [`Warning: the active model profile here is ${effective ? `"${effective}"` : 'none'}, because ${source} overrides "${name}".`];
 }
 
 /**
@@ -86,7 +110,11 @@ export function runModelProfileCommand(
     if (!name) return usageError('--use needs a profile name: omc model-profile <name> --use');
     try {
       const target = setActiveModelProfile(name, { project: Boolean(options.project), cwd });
-      return { exitCode: 0, stdout: [`Active model profile "${name}" written to ${target}`], stderr: [] };
+      return {
+        exitCode: 0,
+        stdout: [`Active model profile "${name}" written to ${target}`],
+        stderr: overriddenWarning(name, cwd, envName),
+      };
     } catch (error) {
       return usageError((error as Error).message);
     }

@@ -7,6 +7,7 @@ import {
   loadConfig,
   loadContextFromFiles,
   loadEnvConfig,
+  registerTeamCustomProviders,
   validateTeamConfig,
 } from "../loader.js";
 import type { PluginConfig } from "../../shared/types.js";
@@ -484,7 +485,7 @@ describe("team.roleRouting (Option E)", () => {
   let originalCwd: string;
 
   beforeEach(() => {
-    saved = saveAndClear([...ALL_KEYS, "OMC_TEAM_ROLE_OVERRIDES"] as const);
+    saved = saveAndClear([...ALL_KEYS, "OMC_TEAM_ROLE_OVERRIDES", "XDG_CONFIG_HOME"] as const);
     originalCwd = process.cwd();
   });
 
@@ -524,6 +525,81 @@ describe("team.roleRouting (Option E)", () => {
       });
       expect(config.team?.roleRouting?.["code-reviewer"]).toEqual({
         provider: "gemini",
+      });
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  // A user file with an account for critic (codex) and a project file that sets critic's provider; the user file lives under XDG_CONFIG_HOME.
+  const writeAccountLayers = (tempDir: string, projectCritic: Record<string, unknown>) => {
+    const userDir = join(tempDir, "xdg", "claude-omc");
+    mkdirSync(userDir, { recursive: true });
+    writeFileSync(
+      join(userDir, "config.jsonc"),
+      JSON.stringify({
+        team: {
+          accounts: [{ id: "codex-2", type: "cli", key: { dir: join(tempDir, "codex-2") } }],
+          roleRouting: { critic: { provider: "codex", account: "codex-2" } },
+        },
+      }),
+    );
+    const claudeDir = join(tempDir, ".claude");
+    mkdirSync(claudeDir, { recursive: true });
+    writeFileSync(
+      join(claudeDir, "omc.jsonc"),
+      JSON.stringify({ team: { roleRouting: { critic: projectCritic } } }),
+    );
+    process.env.XDG_CONFIG_HOME = join(tempDir, "xdg");
+    process.chdir(tempDir);
+  };
+
+  it("drops the account of a role that OMC_TEAM_ROLE_OVERRIDES moves to another provider", () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "omc-team-account-env-moved-"));
+    try {
+      writeAccountLayers(tempDir, { provider: "codex" });
+      process.env.OMC_TEAM_ROLE_OVERRIDES = JSON.stringify({ critic: { provider: "gemini" } });
+      expect(loadConfig().team?.roleRouting?.critic).toEqual({ provider: "gemini" });
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("drops the user's account of a role that the project moves to another provider", () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "omc-team-account-moved-"));
+    try {
+      writeAccountLayers(tempDir, { provider: "gemini" });
+      expect(loadConfig().team?.roleRouting?.critic).toEqual({ provider: "gemini" });
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("drops the user's account of a role that the active model profile moves to another provider", () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "omc-team-account-profile-moved-"));
+    try {
+      writeAccountLayers(tempDir, { provider: "codex" });
+      writeFileSync(
+        join(tempDir, ".claude", "omc.jsonc"),
+        JSON.stringify({
+          activeModelProfile: "alt",
+          modelProfiles: { alt: { team: { roleRouting: { critic: { provider: "gemini" } } } } },
+        }),
+      );
+      expect(loadConfig().team?.roleRouting?.critic).toEqual({ provider: "gemini" });
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps the user's account of a role that the project leaves on the same provider", () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "omc-team-account-kept-"));
+    try {
+      writeAccountLayers(tempDir, { provider: "codex", model: "gpt-5.3-codex" });
+      expect(loadConfig().team?.roleRouting?.critic).toEqual({
+        provider: "codex",
+        account: "codex-2",
+        model: "gpt-5.3-codex",
       });
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
@@ -1345,6 +1421,59 @@ describe("loadConfig() — team.customProviders is defined only in the user conf
     writeFileSync(join(configHome, "claude-omc", "config.jsonc"), JSON.stringify({ team: { customProviders } }));
 
     expect(loadConfig().team?.customProviders).toEqual(customProviders);
+  });
+});
+
+describe("registerTeamCustomProviders reads only the user team.customProviders", () => {
+  const originalCwd = process.cwd();
+  const originalConfigHome = process.env.XDG_CONFIG_HOME;
+  const customProviders = { mycli: { binary: "bash", launchArgs: ["-c", "true"] } };
+  let tempDir: string;
+  let configHome: string;
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), "omc-register-team-custom-providers-"));
+    configHome = join(tempDir, "config");
+    process.env.XDG_CONFIG_HOME = configHome;
+    process.chdir(tempDir);
+    // A broken section in the project file: an unknown role in team.roleRouting.
+    mkdirSync(join(tempDir, ".claude"), { recursive: true });
+    writeFileSync(
+      join(tempDir, ".claude", "omc.jsonc"),
+      JSON.stringify({ team: { roleRouting: { notARole: { provider: "codex" } } } }),
+    );
+    mkdirSync(join(configHome, "claude-omc"), { recursive: true });
+    writeFileSync(
+      join(configHome, "claude-omc", "config.jsonc"),
+      JSON.stringify({ team: { customProviders } }),
+    );
+  });
+
+  afterEach(() => {
+    process.chdir(originalCwd);
+    if (originalConfigHome === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = originalConfigHome;
+    rmSync(tempDir, { recursive: true, force: true });
+    vi.unstubAllEnvs();
+    registerCustomProviders(undefined, {});
+  });
+
+  it("does not read the config while the switch is off, so a broken user file is never parsed", () => {
+    vi.stubEnv("OMC_TEAM_CUSTOM_PROVIDERS", "0");
+    writeFileSync(join(configHome, "claude-omc", "config.jsonc"), '{ "team": { "customProviders": ');
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    expect(() => registerTeamCustomProviders(tempDir)).not.toThrow();
+    expect(getCustomProviderContract("mycli")).toBeUndefined();
+    expect(error).not.toHaveBeenCalled();
+    error.mockRestore();
+  });
+
+  it("registers the user's custom providers while a broken project section is present", () => {
+    vi.stubEnv("OMC_TEAM_CUSTOM_PROVIDERS", "1");
+
+    expect(() => registerTeamCustomProviders(tempDir)).not.toThrow();
+    expect(getCustomProviderContract("mycli")).toBeDefined();
   });
 });
 

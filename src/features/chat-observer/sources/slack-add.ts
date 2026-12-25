@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { checkSlackSource, SlackError, type SlackChannel, type SlackFetch } from './slack.js';
+import { checkSlackSource, SlackError, type SlackChannel, type SlackFetch, type SlackProgress } from './slack.js';
 
 /**
  * `omc observe slack add`: a channel is read only after its members are told. The command prints the notice to post;
@@ -23,13 +23,13 @@ export interface SlackSourceRecord {
 
 export function slackNotice(input: { name: string; backfillDays: number }): string {
   const reach = input.backfillDays === 0
-    ? 'Messages posted from now on are read'
-    : `Messages posted from now on are read, and so are threads started in the ${input.backfillDays} days before today`;
+    ? 'Messages and threads started from now on are read, with their replies'
+    : `Messages and threads started from ${input.backfillDays} days before today on are read, with their replies`;
   return [
     `OMC now reads the public messages of the Slack channels of "${input.name}" that its app is invited to. ${reach},`,
     `so that people with access to "${input.name}" in OMC can search and cite them. A language model reads them to write`,
     'notes on decisions, commitments and requests. OMC reads a channel only while the app is in it, and never reads private',
-    'channels or direct messages. To have a thread left out of the notes, ask the person who runs this OMC project.',
+    'channels or direct messages.',
   ].join(' ');
 }
 
@@ -37,6 +37,33 @@ export function readSlackSources(file: string): SlackSourceRecord[] {
   if (!existsSync(file)) return [];
   const parsed = JSON.parse(readFileSync(file, 'utf8')) as { sources?: SlackSourceRecord[] };
   return parsed.sources ?? [];
+}
+
+/** Progress of each saved source, kept beside the sources file. A progress saved for an earlier add of the same name is dropped. */
+interface SlackProgressFile {
+  sources?: Record<string, { addedAt: string; channels: SlackProgress }>;
+}
+
+export function readSlackProgress(file: string, name: string, addedAt: string): SlackProgress {
+  if (!existsSync(file)) return {};
+  const record = (JSON.parse(readFileSync(file, 'utf8')) as SlackProgressFile).sources?.[name];
+  return record && record.addedAt === addedAt ? record.channels : {};
+}
+
+/** Writes through a temporary file and a rename: a crash leaves the old file or the new one, never a cut one. */
+function writeFileAtomic(file: string, content: string): void {
+  const temp = `${file}.${process.pid}.tmp`;
+  writeFileSync(temp, content, { mode: 0o600 });
+  renameSync(temp, file);
+}
+
+export function writeSlackProgress(file: string, name: string, addedAt: string, progress: SlackProgress): void {
+  const sources: NonNullable<SlackProgressFile['sources']> = existsSync(file)
+    ? (JSON.parse(readFileSync(file, 'utf8')) as SlackProgressFile).sources ?? {}
+    : {};
+  sources[name] = { addedAt, channels: progress };
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileAtomic(file, `${JSON.stringify({ sources }, null, 2)}\n`);
 }
 
 export interface SlackAddInput {

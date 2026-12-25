@@ -5,7 +5,7 @@
  * progress.jsonl and leaves a pointer the reply daemon reads. Cases: flag
  * parsing, start and tool rows with redaction and the 120-character cut,
  * the 2 KB row cap, rotation at 256 KB, unsafe session ids, and the hook
- * entry for Interrupt and StopFailure run as a subprocess.
+ * entry for StopFailure runs as a subprocess.
  */
 import { spawnSync } from 'node:child_process';
 import { Buffer } from 'node:buffer';
@@ -108,9 +108,23 @@ describe('channel stream hook rows', () => {
       proj,
     );
     const [redacted, long] = rowsOf('s-tool').slice(-2);
-    expect(redacted).toMatchObject({ kind: 'tool', tool: 'Bash', arg: 'echo sk-ant-api****' });
+    expect(redacted).toMatchObject({ kind: 'tool', tool: 'Bash', arg: 'echo sk-****' });
     expect(long.arg).toHaveLength(120);
     expect(long.arg.startsWith('ls aaa')).toBe(true);
+  });
+
+  it('leaves a --user-data-dir flag unmasked by the --user rule', () => {
+    enable();
+    recordChannelStreamRow('PostToolUse', { session_id: 's-userdir', cwd: proj, tool_name: 'Bash', tool_input: { command: 'chrome --user-data-dir=C:/tmp/x' } }, proj);
+    const [row] = rowsOf('s-userdir');
+    expect(row.arg).toBe('chrome --user-data-dir=C:/tmp/x');
+  });
+
+  it('masks a token-shaped Bearer value in the end row of an assistant message', () => {
+    enable();
+    recordChannelStreamRow('Stop', { session_id: 's-bearer', cwd: proj, last_assistant_message: 'use Bearer 9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c now' }, proj);
+    const [row] = rowsOf('s-bearer');
+    expect(row).toMatchObject({ kind: 'end', text: 'use Bearer **** now' });
   });
 
   it('masks the secrets in a tool argument that the token rules do not match', () => {
@@ -166,21 +180,15 @@ describe('channel stream hook entry', () => {
     env: { ...process.env, ...extraEnv },
   });
 
-  it('records an interrupt row for the Interrupt event and an error row with the code for StopFailure', () => {
+  it('records an error row with the code for StopFailure', () => {
     enable();
-    const interrupt = runHook({ hook_event_name: 'Interrupt', session_id: 's-hook' }, { OMC_CHANNEL_STREAM: 'progress' });
-    expect(interrupt.status).toBe(0);
-    expect(interrupt.stdout).toBe('');
     const failure = runHook({ hook_event_name: 'StopFailure', session_id: 's-hook', error: 'rate_limit' }, { OMC_CHANNEL_STREAM: 'progress' });
     expect(failure.status).toBe(0);
-    expect(rowsOf('s-hook').map((row) => [row.kind, row.error])).toEqual([
-      ['interrupt', undefined],
-      ['error', 'rate_limit'],
-    ]);
+    expect(rowsOf('s-hook').map((row) => [row.kind, row.error])).toEqual([['error', 'rate_limit']]);
   });
 
   it('exits 0 with no output and writes nothing when the switch is off or stdin is empty', () => {
-    const off = runHook({ hook_event_name: 'Interrupt', session_id: 's-off-hook' });
+    const off = runHook({ hook_event_name: 'StopFailure', session_id: 's-off-hook' });
     expect(off.status).toBe(0);
     expect(off.stdout).toBe('');
     const empty = spawnSync(process.execPath, [HOOK], { input: '', encoding: 'utf8', env: { ...process.env, OMC_CHANNEL_STREAM: 'progress' } });
@@ -191,7 +199,7 @@ describe('channel stream hook entry', () => {
   it('starts no child through run.cjs while the switch is off, and one when it is on', () => {
     const timing = join(base, 'jev');
     const viaRunner = (extraEnv) => spawnSync(process.execPath, [join(ROOT, 'scripts', 'run.cjs'), HOOK], {
-      input: JSON.stringify({ hook_event_name: 'Interrupt', session_id: 's-runner', cwd: proj }),
+      input: JSON.stringify({ hook_event_name: 'StopFailure', session_id: 's-runner', cwd: proj }),
       encoding: 'utf8',
       env: { ...process.env, OMC_HOOK_TIMING: '1', OMC_JEV_LOG_DIR: timing, ...extraEnv },
     });
@@ -210,12 +218,11 @@ describe('channel stream hook entry', () => {
 describe('channel stream hook registration', () => {
   const HOOKS_DOC = new URL('../../docs/HOOKS.md', import.meta.url);
 
-  it('registers the channel stream hook under Interrupt and StopFailure', () => {
+  it('registers the channel stream hook under StopFailure and not under Interrupt', () => {
     const hooks = JSON.parse(readFileSync(new URL('../../hooks/hooks.json', import.meta.url), 'utf8')).hooks;
-    for (const event of ['Interrupt', 'StopFailure']) {
-      const commands = hooks[event].flatMap((entry) => entry.hooks.map((hook) => hook.args.join(' ')));
-      expect(commands.some((command) => command.endsWith('channel-stream-hook.mjs'))).toBe(true);
-    }
+    const registered = (event) => (hooks[event] ?? []).some((entry) => entry.hooks.some((hook) => hook.args.some((arg) => arg.endsWith('channel-stream-hook.mjs'))));
+    expect(registered('StopFailure')).toBe(true);
+    expect(registered('Interrupt')).toBe(false);
   });
 
   it('the hooks reference documents StopFailure in the row of the stop-failure record', () => {

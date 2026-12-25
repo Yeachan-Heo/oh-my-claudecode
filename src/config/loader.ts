@@ -36,6 +36,7 @@ import { normalizeDelegationRole } from "../features/delegation-routing/types.js
 import { isDeprecatedMcpProvider } from "../features/delegation-routing/index.js";
 import {
   listModelProfileNames,
+  modelProfileProblem,
   pickModelProfileOverlay,
   selectModelProfileName,
 } from "./model-profiles.js";
@@ -241,6 +242,7 @@ export function readUserVerifyPrConfig(): UserVerifyPrConfig {
     assetsBranch: parsed?.verifyPr?.assetsBranch,
   };
 }
+
 
 /**
  * Load and parse a JSONC file
@@ -589,6 +591,28 @@ function validateTeamAccounts(accounts: unknown): Set<string> {
   return ids;
 }
 
+// A `team` map keyed by provider (providerBilling, providerMinVersions): every key is a known provider and every value passes `check`.
+function validateTeamProviderMap(
+  team: Record<string, unknown>,
+  key: string,
+  check: (value: unknown) => boolean,
+  expected: string,
+): void {
+  const map = team[key];
+  if (map === undefined) return;
+  if (!map || typeof map !== "object" || Array.isArray(map)) {
+    throw new Error(`[OMC] team.${key}: must be an object keyed by provider`);
+  }
+  for (const [provider, value] of Object.entries(map as Record<string, unknown>)) {
+    if (!isKnownProvider(provider)) {
+      throw new Error(`[OMC] team.${key}: unknown provider "${provider}". Allowed: ${listKnownProviders().join(", ")}`);
+    }
+    if (!check(value)) {
+      throw new Error(`[OMC] team.${key}.${provider}: must be ${expected}, got ${JSON.stringify(value)}`);
+    }
+  }
+}
+
 export function validateTeamConfig(config: PluginConfig): void {
   const team = (config as Record<string, unknown>).team as
     | Record<string, unknown>
@@ -628,6 +652,14 @@ export function validateTeamConfig(config: PluginConfig): void {
       }
     }
   }
+
+  validateTeamProviderMap(team, "providerBilling", (value) => value === "included" || value === "paid", "included or paid");
+  validateTeamProviderMap(
+    team,
+    "providerMinVersions",
+    (value) => typeof value === "string" && /^\d+\.\d+\.\d+$/.test(value),
+    "an x.y.z version string",
+  );
 
   const roleRouting = team.roleRouting as Record<string, unknown> | undefined;
   if (!roleRouting || typeof roleRouting !== "object") return;
@@ -822,6 +854,46 @@ export function validateAutopilotWorkflows(config: unknown, source: string): voi
   }
 }
 
+/** The plain-object value of a role entry, or null for anything else. */
+function roleRecordOf(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+}
+
+/**
+ * A role's `account` is the CLI home of the provider the user set it for. When a later layer (the project file, a model profile, or the environment) moves that role to another provider
+ * and sets no account of its own, the inherited account would name a home variable the new provider does not have. It is dropped from
+ * the layer it is given, so the later layer alone decides the role. A layer without such a role is returned unchanged.
+ */
+function dropAccountsOfChangedProviders(userConfig: PluginConfig, projectConfig: Partial<PluginConfig> | null): PluginConfig {
+  const userRouting = roleRecordOf((userConfig.team as Record<string, unknown> | undefined)?.roleRouting);
+  const projectRouting = roleRecordOf((projectConfig?.team as Record<string, unknown> | undefined)?.roleRouting);
+  if (!userRouting || !projectRouting) return userConfig;
+
+  const projectSpecs = new Map<string, Record<string, unknown>>();
+  for (const [rawRole, rawSpec] of Object.entries(projectRouting)) {
+    const spec = roleRecordOf(rawSpec);
+    if (spec) projectSpecs.set(normalizeDelegationRole(rawRole), spec);
+  }
+
+  let changed = false;
+  const roleRouting: Record<string, unknown> = { ...userRouting };
+  for (const [rawRole, rawSpec] of Object.entries(userRouting)) {
+    const spec = roleRecordOf(rawSpec);
+    // An account without a provider is invalid in the user file on its own: it is left for validation to report.
+    if (!spec || spec.account === undefined || spec.provider === undefined) continue;
+    const projectSpec = projectSpecs.get(normalizeDelegationRole(rawRole));
+    if (!projectSpec || projectSpec.provider === undefined || projectSpec.provider === spec.provider) continue;
+    if (projectSpec.account !== undefined) continue;
+    const withoutAccount = { ...spec };
+    delete withoutAccount.account;
+    roleRouting[rawRole] = withoutAccount;
+    changed = true;
+  }
+
+  if (!changed) return userConfig;
+  return { ...userConfig, team: { ...userConfig.team, roleRouting } } as PluginConfig;
+}
+
 function composeAutopilotWorkflows(
   config: PluginConfig,
   userConfig: PluginConfig | null,
@@ -922,6 +994,32 @@ function parseTeamRoleOverridesFromEnv(): Record<string, TeamRoleAssignmentSpec>
 }
 
 /**
+ * Layer the selected named model profile over the merged files config.
+ * Runs before env overrides, so OMC_TEAM_ROLE_OVERRIDES still wins.
+ */
+function applyModelProfile(config: PluginConfig, envName: string | undefined): PluginConfig {
+  if (config.activeModelProfile !== undefined && typeof config.activeModelProfile !== "string") {
+    throw new Error("activeModelProfile must be a profile name (string)");
+  }
+  const name = selectModelProfileName(config, envName);
+  if (!name) return config;
+
+  if (config.modelProfiles === undefined || !Object.hasOwn(config.modelProfiles, name)) {
+    const known = listModelProfileNames(config).join(", ") || "none defined";
+    if (envName?.trim()) {
+      console.warn(`[OMC] OMC_MODEL_PROFILE: unknown profile "${name}" (defined: ${known}); continuing without a profile.`);
+      return config;
+    }
+    throw new Error(`activeModelProfile "${name}" is not defined in modelProfiles (defined: ${known})`);
+  }
+  // Only the selected profile is checked here: an unselected entry never blocks a load.
+  const problem = modelProfileProblem(name, config.modelProfiles[name]);
+  if (problem !== undefined) throw new Error(problem);
+  const overlay = pickModelProfileOverlay(config.modelProfiles[name]);
+  return deepMerge(dropAccountsOfChangedProviders(config, overlay), overlay);
+}
+
+/**
  * `team.accounts` names credential directories that become a worker's CODEX_HOME. The project file is part of the
  * repository, so only the user config may define accounts.
  */
@@ -946,26 +1044,15 @@ function rejectProjectTeamCustomProviders(projectConfig: PluginConfig): void {
 }
 
 /**
- * Layer the selected named model profile over the merged files config.
- * Runs before env overrides, so OMC_TEAM_ROLE_OVERRIDES still wins.
+ * Register the custom providers for a team directory. Recovery owners, service repair and scale-up
+ * run in processes that never started the team, so they call this before they resolve a provider.
+ * Only the user config is read, and only when the switch is on: an error in any other section or in
+ * the project file must not stop recovery, repair, scale-up or the Stop hook.
  */
-function applyModelProfile(config: PluginConfig, envName: string | undefined): PluginConfig {
-  if (config.activeModelProfile !== undefined && typeof config.activeModelProfile !== "string") {
-    throw new Error("activeModelProfile must be a profile name (string)");
-  }
-  const name = selectModelProfileName(config, envName);
-  if (!name) return config;
-
-  const profile = config.modelProfiles?.[name];
-  if (!profile) {
-    const known = listModelProfileNames(config).join(", ") || "none defined";
-    if (envName?.trim()) {
-      console.warn(`[OMC] OMC_MODEL_PROFILE: unknown profile "${name}" (defined: ${known}); continuing without a profile.`);
-      return config;
-    }
-    throw new Error(`activeModelProfile "${name}" is not defined in modelProfiles (defined: ${known})`);
-  }
-  return deepMerge(config, pickModelProfileOverlay(profile));
+export function registerTeamCustomProviders(teamCwd: string): void {
+  if (process.env.OMC_TEAM_CUSTOM_PROVIDERS !== "1") return;
+  const userConfig = loadJsoncFile(getConfigPaths(teamCwd).user);
+  registerCustomProviders(userConfig?.team?.customProviders);
 }
 
 export function loadConfig(workingDirectory?: string): PluginConfig {
@@ -977,12 +1064,12 @@ export function loadConfig(workingDirectory?: string): PluginConfig {
   // Validate workflow profiles in each file before ordinary merging so a malformed
   // project replacement can never mask a malformed user profile.
   const userConfig = loadJsoncFile(paths.user);
+  const projectConfig = loadJsoncFile(paths.project);
   if (userConfig) {
     validateAutopilotWorkflows(userConfig, "user");
-    config = deepMerge(config, userConfig);
+    config = deepMerge(config, dropAccountsOfChangedProviders(userConfig, projectConfig));
   }
 
-  const projectConfig = loadJsoncFile(paths.project);
   if (projectConfig) {
     validateAutopilotWorkflows(projectConfig, "project");
     rejectProjectTeamAccounts(projectConfig);
@@ -1000,7 +1087,7 @@ export function loadConfig(workingDirectory?: string): PluginConfig {
   // Merge environment variables (highest precedence); environment has no workflow
   // profile inputs and therefore cannot define or replace profiles.
   const envConfig = loadEnvConfig();
-  config = deepMerge(config, envConfig);
+  config = deepMerge(dropAccountsOfChangedProviders(config, envConfig), envConfig);
 
   // Auto-enable forceInherit for non-standard providers (issues #1201, #1025)
   // Only auto-enable if user hasn't explicitly set it via config or env var.

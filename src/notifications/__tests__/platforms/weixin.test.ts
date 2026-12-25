@@ -1,5 +1,8 @@
-import { describe, expect, it, vi } from "vitest";
-import { createWeixinAdapter } from "../../platforms/weixin.js";
+import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createWeixinAdapter, weixinStatePath } from "../../platforms/weixin.js";
 import type { InboundMessage } from "../../inbound-router.js";
 import type { NotificationPayload } from "../../types.js";
 
@@ -16,6 +19,26 @@ const payload: NotificationPayload = {
 };
 
 const BASE = "https://ilinkai.weixin.qq.com/";
+
+const KEYS = ["HOME", "XDG_STATE_HOME"];
+let saved: Record<string, string | undefined>;
+let home: string;
+
+beforeEach(() => {
+  saved = Object.fromEntries(KEYS.map((key): [string, string | undefined] => [key, process.env[key]]));
+  // The state root follows HOME and XDG_STATE_HOME at call time; both point into a throwaway directory under the home directory.
+  home = mkdtempSync(join(homedir(), "omc-weixin-adapter-"));
+  Object.assign(process.env, { HOME: home, XDG_STATE_HOME: join(home, "state") });
+});
+
+afterEach(() => {
+  for (const key of KEYS) {
+    const value = saved[key];
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  rmSync(home, { recursive: true, force: true });
+});
 
 interface Call {
   url: string;
@@ -100,15 +123,20 @@ describe("Weixin iLink adapter", () => {
     expect(JSON.parse(String(calls[1].init.body)).get_updates_buf).toBe("buf-1");
   });
 
-  it("sends the text to the allowed user with the context token of their last message", async () => {
-    const calls: Call[] = [];
-    const adapter = createWeixinAdapter({ env, fetchImpl: fakeFetch(calls), sleep: async () => {} });
+  it("sends the text to the allowed user with the context token of their last message, received by another instance", async () => {
+    // The daemon receives the message and keeps the token in the state file; the hook process sends with a second instance.
+    const receiving: Call[] = [];
+    const daemon = createWeixinAdapter({ env, fetchImpl: fakeFetch(receiving), sleep: async () => {} });
     const controller = new AbortController();
-    const running = adapter.startInbound!(() => {}, controller.signal, () => {});
-    await until(() => calls.length >= 2);
+    const running = daemon.startInbound!(() => {}, controller.signal, () => {});
+    await until(() => receiving.length >= 2);
+    controller.abort();
+    await running;
 
-    expect(await adapter.send(payload)).toEqual({ platform: "weixin", success: true });
-    const sendCall = calls.find((call) => call.url.endsWith("/ilink/bot/sendmessage"));
+    const sending: Call[] = [];
+    const hook = createWeixinAdapter({ env, fetchImpl: fakeFetch(sending), sleep: async () => {} });
+    expect(await hook.send(payload)).toEqual({ platform: "weixin", success: true });
+    const sendCall = sending.find((call) => call.url.endsWith("/ilink/bot/sendmessage"));
     expect(sendCall).toBeDefined();
     const body = JSON.parse(String(sendCall?.init.body));
     expect(body.msg).toMatchObject({
@@ -118,9 +146,41 @@ describe("Weixin iLink adapter", () => {
       message_state: 2,
       item_list: [{ type: 1, text_item: { text: "done" } }],
     });
+  });
 
-    controller.abort();
-    await running;
+  it("resumes getupdates from the saved cursor after a restart, in an owner-only state file", async () => {
+    const first: Call[] = [];
+    const firstAdapter = createWeixinAdapter({ env, fetchImpl: fakeFetch(first), sleep: async () => {} });
+    const firstController = new AbortController();
+    const firstRun = firstAdapter.startInbound!(() => {}, firstController.signal, () => {});
+    await until(() => first.length >= 2);
+    firstController.abort();
+    await firstRun;
+    expect(JSON.parse(readFileSync(weixinStatePath(), "utf-8")).cursor).toBe("buf-1");
+    expect(statSync(weixinStatePath()).mode & 0o777).toBe(0o600);
+
+    const second: Call[] = [];
+    const restarted = createWeixinAdapter({ env, fetchImpl: fakeFetch(second), sleep: async () => {} });
+    const secondController = new AbortController();
+    const secondRun = restarted.startInbound!(() => {}, secondController.signal, () => {});
+    await until(() => second.length >= 1);
+    secondController.abort();
+    await secondRun;
+    expect(JSON.parse(String(second[0].init.body)).get_updates_buf).toBe("buf-1");
+  });
+
+  it("gives every recipient of one send the same deadline", async () => {
+    const calls: Call[] = [];
+    const adapter = createWeixinAdapter({
+      env: { ...env, OMC_WEIXIN_ALLOWED_USERS: "wx-user-1,wx-user-2" },
+      fetchImpl: fakeFetch(calls),
+      sleep: async () => {},
+    });
+    expect(await adapter.send(payload)).toEqual({ platform: "weixin", success: true });
+    const signals = calls.map((call) => call.init.signal);
+    expect(signals).toHaveLength(2);
+    expect(signals[0]).toBeInstanceOf(AbortSignal);
+    expect(signals[1]).toBe(signals[0]);
   });
 
   it("reports a non-zero ret from sendmessage as a failed send", async () => {

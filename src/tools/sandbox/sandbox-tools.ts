@@ -2,16 +2,17 @@
  * Sandbox tools. `sandbox_run` runs python, node or bash code in a child process of the project; `sandbox_batch` runs bash
  * commands in order and answers with the hits of its queries. The output of a large run, and every output of a batch, is kept
  * in the output index (`output`, source `run:`), so the reply holds only the best chunks and the sha of each output.
- * Registered only with OMC_ENABLE_TOOLS=sandbox (opt-in-tools.ts).
+ * Registered only with OMC_ENABLE_TOOLS=sandbox-run (opt-in-tools.ts).
  */
 
-import { randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import { add, ftsStoreUnavailableReason, search, type FtsStore } from '../../../scripts/lib/fts-store.mjs';
+import { ftsStoreUnavailableReason, replaceSource, search, type FtsStore } from '../../../scripts/lib/fts-store.mjs';
+import { loadSecretLiterals, maskStoredSecretsIn } from '../../../scripts/lib/secret-literals.mjs';
+import { UNMASKABLE_REFUSAL, withOutputIndex } from '../output-tools.js';
 import { validateWorkingDirectory } from '../../lib/worktree-paths.js';
-import { withOutputIndex } from '../output-tools.js';
-import { capToolText } from '../tool-output.js';
 import { resolveStoredSource, storedSourceEnabled, withSourceFile } from '../stored-source.js';
+import { capToolText } from '../tool-output.js';
 import { RUN_TIMEOUT_MS, runProgram, type RunResult, type SandboxLanguage } from './runner.js';
 import { storeAddTool } from './store-add.js';
 
@@ -91,18 +92,57 @@ function tailWithin(text: string, max: number): string {
   return text.slice(start);
 }
 
-// The words of a query or an intent that a match is looked for: lower case, two characters or more.
-const termsOf = (text: string) => text.toLowerCase().split(/\s+/).filter((term) => term.length >= 2);
+// A word of a text: a run of letters, digits and underscores. The terms of a query or an intent are taken from these words.
+const WORD = /[\p{L}\p{N}_]+/gu;
 
-// The part of `text` around its first word of `terms`, at most `budget` bytes; the head when no term is in it.
-function excerpt(text: string, terms: string[], budget: number): string {
+// The words of a query or an intent that a match is looked for: lower case, two characters or more.
+const termsOf = (text: string) => new Set([...text.matchAll(WORD)].map((match) => match[0].toLowerCase()).filter((word) => word.length >= 2));
+
+// The offset of the word whose window (one side of `side` characters around it) holds the most different terms. The window
+// slides over the sorted offsets of the found words, so the cost stays linear in their number.
+function bestAnchor(found: Array<{ at: number; word: string }>, side: number): number {
+  const counts = new Map<string, number>();
+  let best = { at: found[0].at, count: 0 };
+  let lo = 0;
+  let hi = 0;
+  for (const anchor of found) {
+    while (hi < found.length && found[hi].at <= anchor.at + side) {
+      counts.set(found[hi].word, (counts.get(found[hi].word) ?? 0) + 1);
+      hi += 1;
+    }
+    while (found[lo].at < anchor.at - side) {
+      const left = found[lo].word;
+      const remaining = (counts.get(left) ?? 1) - 1;
+      if (remaining === 0) counts.delete(left);
+      else counts.set(left, remaining);
+      lo += 1;
+    }
+    if (counts.size > best.count) best = { at: anchor.at, count: counts.size };
+  }
+  return best.at;
+}
+
+// The matches of `terms` in `text`, in order of offset. A term of three characters or more matches inside a longer word
+// ("error" in "TypeError", "fail" in "FAILED"); a shorter one matches only a whole word ("in" is not found in "info").
+function termMatches(text: string, terms: Set<string>): Array<{ at: number; word: string }> {
+  const found: Array<{ at: number; word: string }> = [];
+  for (const term of terms) {
+    const escaped = term.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&');
+    const pattern = term.length >= 3 ? escaped : `(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`;
+    for (const match of text.matchAll(new RegExp(pattern, 'giu'))) found.push({ at: match.index ?? 0, word: term });
+  }
+  return found.sort((a, b) => a.at - b.at);
+}
+
+// The part of `text` around the match of `terms` that brings the most different terms, at most `budget` bytes; the head
+// when no term is in it.
+function excerpt(text: string, terms: Set<string>, budget: number): string {
   if (bytes(text) <= budget) return text;
-  const lower = text.toLowerCase();
-  const found = terms.map((term) => lower.indexOf(term)).filter((at) => at >= 0);
+  const found = termMatches(text, terms);
   if (found.length === 0) return capToolText(text, budget);
-  const at = Math.min(...found);
-  // A character takes at most 4 bytes: a quarter of the budget on each side keeps the window within the budget.
-  const side = Math.floor(budget / 4);
+  // A character takes at most 4 bytes: an eighth of the budget on each side keeps the window within the budget.
+  const side = Math.floor(budget / 8);
+  const at = bestAnchor(found, side);
   const start = Math.max(0, at - side);
   const end = Math.min(text.length, at + side);
   return capToolText(`${start > 0 ? '...' : ''}${text.slice(start, end)}${end < text.length ? '...' : ''}`, budget);
@@ -110,9 +150,7 @@ function excerpt(text: string, terms: string[], budget: number): string {
 
 // The chunks of the run `sha` that match `intent`, best first, with an equal share of `budget` for each.
 function bestChunks(store: FtsStore, intent: string, sha: string, budget: number): string | null {
-  const hits = search(store, intent, { limit: SEARCH_LIMIT, source: 'run:', sort: 'rank' })
-    .filter((hit) => hit.sha === sha)
-    .slice(0, CHUNKS_MAX);
+  const hits = search(store, intent, { limit: SEARCH_LIMIT, source: 'run:', shas: [sha], sort: 'rank' }).slice(0, CHUNKS_MAX);
   if (hits.length === 0) return null;
   const share = Math.floor((budget - bytes(CHUNK_SEPARATOR) * (hits.length - 1)) / hits.length);
   return hits.map((hit) => excerpt(hit.text, termsOf(intent), share)).join(CHUNK_SEPARATOR);
@@ -125,6 +163,9 @@ function headAndTail(text: string): string {
   const omitted = bytes(text) - bytes(head) - bytes(tail);
   return `${head}\n[... ${omitted} bytes omitted ...]\n${tail}`;
 }
+
+// A run is keyed by the sha256 of its text: the same output kept twice is one source, dated by its last run, so a search finds one copy of it.
+const runSourceKey = (text: string) => `run:${createHash('sha256').update(text).digest('hex')}`;
 
 // Runs the program with the text of a stored source in the file OMC_SOURCE names. A source that cannot be read stops the run before it starts.
 async function runWithStoredSource(language: SandboxLanguage, code: string, source: string): Promise<RunResult> {
@@ -148,18 +189,24 @@ async function runAndAnswer(language: SandboxLanguage, code: string, intent: str
   const whole = status === '' ? text : `${text}\n${status}`;
   if (bytes(whole) <= REPLY_MAX_BYTES && !result.cut) return reply(whole);
 
+  // The stored secret literals are masked in the output before it is kept, answered or hashed. A store that cannot be read leaves
+  // the output neither kept nor answered: it cannot be masked.
+  const secrets = loadSecretLiterals();
+  if (secrets.notice !== '') return reply(`sandbox_run: ${UNMASKABLE_REFUSAL}`, true);
+  const kept = maskStoredSecretsIn(text, secrets.literals);
+
   // The run has already happened: with the index off, its output is answered as head and tail, without a sha, not lost.
   if (ftsStoreUnavailableReason() !== null) {
-    return reply(`[sandbox_run ${language} bytes=${bytes(text)}${result.cut ? ' cut at 4 MB' : ''}${status === '' ? '' : ` ${status}`} no sha: the output index is off]\n${headAndTail(text)}`);
+    return reply(`[sandbox_run ${language} bytes=${bytes(kept)}${result.cut ? ' cut at 4 MB' : ''}${status === '' ? '' : ` ${status}`} no sha: the output index is off]\n${headAndTail(kept)}`);
   }
 
   return withOutputIndex((store) => {
-    const stored = add(store, { sourceKey: `run:${randomUUID()}`, kind: `run:${language}`, tool: 'sandbox_run', text });
+    const stored = replaceSource(store, { sourceKey: runSourceKey(kept), kind: `run:${language}`, tool: 'sandbox_run', text: kept });
     if (!stored) return reply('sandbox_run: the output index did not keep the output', true);
-    const header = `[sandbox_run ${language} sha=${stored.sha} bytes=${bytes(text)}${result.cut ? ' cut at 4 MB' : ''}${status === '' ? '' : ` ${status}`}]`;
+    const header = `[sandbox_run ${language} sha=${stored.sha} bytes=${bytes(kept)}${result.cut ? ' cut at 4 MB' : ''}${status === '' ? '' : ` ${status}`}]`;
     const budget = REPLY_MAX_BYTES - bytes(header) - 1;
     const chunks = intent === undefined ? null : bestChunks(store, intent, stored.sha, budget);
-    return reply(`${header}\n${chunks ?? headAndTail(text)}`);
+    return reply(`${header}\n${chunks ?? headAndTail(kept)}`);
   });
 }
 
@@ -187,6 +234,9 @@ const sandboxRunTool = {
 async function runBatch(commands: string[], queries: string[]): Promise<Reply> {
   const unavailable = ftsStoreUnavailableReason();
   if (unavailable !== null) return reply(`sandbox_batch: ${unavailable}`, true);
+  // Checked before any command runs: every output of the batch is kept in the index, so none of them can be kept unmasked.
+  const secrets = loadSecretLiterals();
+  if (secrets.notice !== '') return reply(`sandbox_batch: ${UNMASKABLE_REFUSAL}`, true);
 
   const runs: RunResult[] = [];
   for (const command of commands) {
@@ -201,19 +251,17 @@ async function runBatch(commands: string[], queries: string[]): Promise<Reply> {
     const shas: string[] = [];
     const lines: string[] = [];
     for (const [index, run] of runs.entries()) {
-      const status = run.timedOut ? `timed out after ${RUN_TIMEOUT_MS / 1000} s` : `exit ${run.exitCode ?? 'signal'}`;
-      const text = fullText(run);
-      const stored = add(store, { sourceKey: `run:${randomUUID()}`, kind: 'run:bash', tool: 'sandbox_batch', text: `[${status}]\n${text}` });
+      const status = `${run.timedOut ? `timed out after ${RUN_TIMEOUT_MS / 1000} s` : `exit ${run.exitCode ?? 'signal'}`}${run.cut ? ' cut at 4 MB' : ''}`;
+      const text = maskStoredSecretsIn(fullText(run), secrets.literals);
+      const body = `[${status}]\n${text}`;
+      const stored = replaceSource(store, { sourceKey: runSourceKey(body), kind: 'run:bash', tool: 'sandbox_batch', text: body });
       if (!stored) return reply('sandbox_batch: the output index did not keep an output', true, BATCH_REPLY_MAX_BYTES);
       shas.push(stored.sha);
       lines.push(`[${index + 1}] ${status} sha=${stored.sha} bytes=${bytes(text)}\n${headWithin(text, COMMAND_HEAD_BYTES)}`);
     }
 
-    const batch = new Set(shas);
     for (const query of queries) {
-      const hits = search(store, query, { limit: SEARCH_LIMIT, source: 'run:', sort: 'rank' })
-        .filter((hit) => batch.has(hit.sha))
-        .slice(0, QUERY_HITS_MAX);
+      const hits = search(store, query, { limit: SEARCH_LIMIT, source: 'run:', shas, sort: 'rank' }).slice(0, QUERY_HITS_MAX);
       if (hits.length === 0) {
         lines.push(`query "${query}": no hit among the ${SEARCH_LIMIT} best hits of the index`);
         continue;
@@ -239,5 +287,5 @@ const sandboxBatchTool = {
   },
 };
 
-/** The sandbox tools, registered only with OMC_ENABLE_TOOLS=sandbox. */
+/** The sandbox-run tools, registered only with OMC_ENABLE_TOOLS=sandbox-run. */
 export const sandboxTools = [sandboxRunTool, sandboxBatchTool, storeAddTool];

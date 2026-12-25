@@ -2,7 +2,7 @@ import { mkdir, readFile, rename } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { atomicWriteJson } from '../lib/atomic-write.js';
 import { lockPathFor, withFileLock } from '../lib/file-lock.js';
-import { getOmcRoot } from '../lib/worktree-paths.js';
+import { getOmcRoot, resolveSessionStateAnchor } from '../lib/worktree-paths.js';
 
 /**
  * Trust tiers follow the completion-count idea from gastown (MIT): a worker gains
@@ -34,6 +34,18 @@ export function trackRecordKey(workerCli: string, role: string): string {
   return `${workerCli}:${role}`;
 }
 
+/**
+ * Role a worker is stored with, which keys its track record and profile: the role of its startup task,
+ * else the configured role, else the agent type. Every site that reads or writes a worker's role uses this.
+ */
+export function workerRoleOf(
+  assignedRole: string | null | undefined,
+  configuredRole: string | undefined,
+  agentType: string,
+): string {
+  return assignedRole || configuredRole || agentType;
+}
+
 /** Tier from completions only: failures are recorded but do not lower trust. */
 export function trustLevelFor(completions: number): TrustLevel {
   if (completions > 10) return 'proven';
@@ -43,7 +55,7 @@ export function trustLevelFor(completions: number): TrustLevel {
 }
 
 export function trackRecordPath(cwd: string): string {
-  return join(getOmcRoot(cwd), 'state', 'team-track-record.json');
+  return join(getOmcRoot(resolveSessionStateAnchor(cwd)), 'state', 'team-track-record.json');
 }
 
 export async function readTrackRecord(cwd: string): Promise<TrackRecord> {

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { Command } from 'commander';
-import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { getOmcRoot, resolveSessionStateAnchor } from '../../lib/worktree-paths.js';
 import { ChatObserver, replayEvents, runSource } from '../../features/chat-observer/observer.js';
 import { windowOptionsFromEnv } from '../../features/chat-observer/constants.js';
 import { loadContacts, type Contacts } from '../../features/chat-observer/contacts.js';
@@ -14,7 +14,7 @@ import { ImessageSource, loadPhotonSdk, type PhotonLineConfig } from '../../feat
 import { dedicatedLines } from '../../features/chat-observer/sources/imessage-cloud.js';
 import { imessageConfigPath, readImessageConfig, runImessageSetup } from '../../features/chat-observer/sources/imessage-setup.js';
 import { checkSlackSource, SlackSource, SLACK_POLL_MS, windowStartOf } from '../../features/chat-observer/sources/slack.js';
-import { readSlackSources, runSlackAdd, slackNotice } from '../../features/chat-observer/sources/slack-add.js';
+import { readSlackProgress, readSlackSources, runSlackAdd, slackNotice, writeSlackProgress } from '../../features/chat-observer/sources/slack-add.js';
 import type { ChatWindow } from '../../features/chat-observer/windows.js';
 
 /** The chat observer is off unless OMC_OBSERVER is exactly 1. */
@@ -79,6 +79,10 @@ async function runReplay(options: ObserveOptions & { replay: string }): Promise<
     replay: true,
   });
   await replayEvents(readReplayFile(options.replay), observer);
+  // A window the model never wrote is a failed replay, not a success with an empty wiki.
+  if (observer.abandoned > 0) {
+    fail(`${observer.abandoned} window(s) were not written; see the log above.`, 1);
+  }
 }
 
 async function runImessage(options: ObserveOptions): Promise<void> {
@@ -114,6 +118,11 @@ function slackSourcesFile(root: string): string {
   return join(getOmcRoot(root), 'observer', 'slack.json');
 }
 
+/** The progress of the saved Slack sources, kept beside slack.json. */
+function slackProgressFile(root: string): string {
+  return join(getOmcRoot(root), 'observer', 'slack-progress.json');
+}
+
 /** Listens to the public channels of one saved Slack source, after the token and the channels are checked again. */
 async function runSlack(options: ObserveOptions & { slackSource: string }): Promise<void> {
   const token = process.env.OMC_OBSERVER_SLACK_TOKEN;
@@ -128,11 +137,14 @@ async function runSlack(options: ObserveOptions & { slackSource: string }): Prom
   if (!Number.isFinite(addedAt)) throw new Error(`The Slack source "${options.slackSource}" has no valid addedAt time.`);
   await checkSlackSource({ token, channelIds: record.channels.map(channel => channel.id) });
   const { contacts, registry } = pathsFor(options.root);
+  const progressFile = slackProgressFile(options.root);
   const source = new SlackSource({
     token,
     channels: record.channels,
     windowStart: windowStartOf(addedAt, record.backfillDays),
     pollMs: SLACK_POLL_MS,
+    progress: readSlackProgress(progressFile, record.name, record.addedAt),
+    saveProgress: progress => writeSlackProgress(progressFile, record.name, record.addedAt, progress),
     log: logLine,
   });
   const observer = new ChatObserver({
@@ -143,7 +155,8 @@ async function runSlack(options: ObserveOptions & { slackSource: string }): Prom
     handle: wikiHandler({ root: options.root, sourceId: 'slack', registry, contacts, extract: window => extractNotes(window, contacts) }),
     log: logLine,
   });
-  await runSource(source, observer);
+  // The backfill is handed over without the live queue limit; a window counts as read only once the wiki stored it.
+  await runSource(source, observer, { replay: true, onStored: window => source.markStored(window) });
 }
 
 function requireSwitch(): boolean {
@@ -182,12 +195,14 @@ export function observeCommand(): Command {
         return;
       }
       try {
+        // The state of a repository lives at its root, so a run from a subdirectory writes there and creates no .omc of its own.
+        const root = resolveSessionStateAnchor(options.root);
         if (options.replay) {
-          await runReplay({ ...options, replay: options.replay });
+          await runReplay({ ...options, root, replay: options.replay });
         } else if (options.source === 'imessage') {
-          await runImessage(options);
+          await runImessage({ ...options, root });
         } else if (options.source === 'slack' && options.slackSource) {
-          await runSlack({ ...options, slackSource: options.slackSource });
+          await runSlack({ ...options, root, slackSource: options.slackSource });
         } else {
           fail('pass --replay <file.jsonl>, --source imessage, or --source slack --slack-source <name>.', 2);
         }
@@ -227,8 +242,15 @@ export function observeCommand(): Command {
     .option('--dry-run', 'print the notice and check the channels; save nothing')
     .option('--members-notified', 'confirm that the notice was posted in each channel')
     .option('--root <dir>', 'project whose state holds the source', process.cwd())
-    .action(async (options: { name: string; channel: string[]; backfillDays: string; dryRun?: boolean; membersNotified?: boolean; root: string }) => {
+    .action(async (options: { name: string; channel: string[]; backfillDays: string; dryRun?: boolean; membersNotified?: boolean; root: string }, command: Command) => {
       if (!requireSwitch()) return;
+      // --dry-run or --root given before `slack` belong to the parent, which does not pass them on: refuse, do not save without them.
+      const parent = command.parent?.parent;
+      if (parent?.opts().dryRun === true || parent?.getOptionValueSource('root') === 'cli') {
+        fail('pass --dry-run and --root after `slack add`: the parent command does not pass them on.', 2);
+        return;
+      }
+      const root = resolveSessionStateAnchor(options.root);
       process.exitCode = await runSlackAdd({
         name: options.name,
         channelIds: options.channel,
@@ -236,7 +258,7 @@ export function observeCommand(): Command {
         dryRun: options.dryRun ?? false,
         membersNotified: options.membersNotified ?? false,
         token: process.env.OMC_OBSERVER_SLACK_TOKEN,
-        sourcesFile: slackSourcesFile(options.root),
+        sourcesFile: slackSourcesFile(root),
         now: Date.now,
         log: logLine,
         error: logLine,

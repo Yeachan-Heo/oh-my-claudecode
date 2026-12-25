@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { instructionsPlanCommand, instructionsProposeCommand } from '../../../cli/commands/instructions.js';
 import { addDeclined, decisionsPath, readInstructionsDecisions, updateRemoved } from '../decisions.js';
+import { INSTRUCTIONS_END, INSTRUCTIONS_START } from '../file.js';
 import {
   captureLogger,
   createSandbox,
@@ -62,7 +63,8 @@ describe('reviewer decisions', () => {
   });
 });
 
-describe('omc instructions decisions from the PR', () => {
+// The fake gh is a POSIX shell script. On Windows spawnSync('gh') does not run it, so the suite is skipped there.
+describe.skipIf(process.platform === 'win32')('omc instructions decisions from the PR', () => {
   let sandbox: Sandbox;
 
   beforeEach(() => {
@@ -160,6 +162,29 @@ describe('omc instructions decisions from the PR', () => {
     expect(logger.logs.filter((line) => line.startsWith('+- ')).join('\n')).toContain(RULE_TESTS);
   });
 
+  it('accepts a declined rule whose line is merged into the file, even after its branch is deleted', async () => {
+    await writeMemory(sandbox.root, [directiveFixture(RULE_PNPM, PNPM_ID)]);
+    expect(await instructionsProposeCommand({ cwd: sandbox.root }, captureLogger())).toBe(0);
+    const tip = git(sandbox.origin, ['rev-parse', INSTRUCTIONS_BRANCH]);
+    sandbox.setGh('closed.json', closedPrs(tip));
+    sandbox.setGh('view-7.json', declineComment([PNPM_ID]));
+    // A person merges the PR: the rule line lands on main, and the branch is deleted.
+    writeFileSync(
+      join(sandbox.root, 'AGENTS.md'),
+      `# Project\n\nKeep the build green.\n${INSTRUCTIONS_START}\n- ${RULE_PNPM} <!-- omc:${PNPM_ID} -->\n${INSTRUCTIONS_END}\n`,
+    );
+    git(sandbox.root, ['commit', '--quiet', '-am', 'Merge the rules PR']);
+    git(sandbox.root, ['push', '--quiet', 'origin', 'main']);
+    git(sandbox.origin, ['update-ref', '-d', `refs/heads/${INSTRUCTIONS_BRANCH}`]);
+    const logger = captureLogger();
+
+    expect(await instructionsPlanCommand({ cwd: sandbox.root }, logger)).toBe(0);
+
+    expect(git(sandbox.origin, ['branch', '--list', INSTRUCTIONS_BRANCH])).toBe('');
+    expect(readInstructionsDecisions(sandbox.root).declined).toEqual([]);
+    expect(logger.logs.join('\n')).toMatch(/No change to AGENTS.md/);
+  });
+
   it('keeps the decisions in the omc state dir when OMC_STATE_DIR is set, not in the repository', async () => {
     const stateDir = join(sandbox.base, 'central-state');
     process.env.OMC_STATE_DIR = stateDir;
@@ -205,6 +230,8 @@ describe('omc instructions decisions from the PR', () => {
 
       expect(logger.logs.filter((line) => line.startsWith('+- ')).join('\n')).toContain(RULE_PNPM);
       expect(readInstructionsDecisions(sibling).declined).toEqual([]);
+      // Both repositories must write into the same workspace .omc; a repository of its own would make the test pass vacuously.
+      expect(dirname(decisionsPath(sibling))).toBe(dirname(decisionsPath(sandbox.root)));
     } finally {
       rmSync(parent, { recursive: true, force: true });
     }

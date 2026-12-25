@@ -11,10 +11,12 @@ import { basename, isAbsolute, join } from 'path';
 import { z } from 'zod';
 import type { ToolDef } from '../mcp/tool-registry.js';
 import { getNotificationConfig } from '../notifications/config.js';
+import { loadSecretsHelper } from '../notifications/secrets-helper.js';
 import { sendTelegramFile, type TelegramUploadKind } from '../notifications/dispatcher.js';
 import { readMediaKind } from '../notifications/media-classify.js';
 import { redactTokens } from '../notifications/redact.js';
 import { validateWorkingDirectory } from '../lib/worktree-paths.js';
+import { isOffRecordEgress } from '../../scripts/lib/off-record-gate.mjs';
 import { verifyPath } from '../../scripts/provider/lib/advisor-input.cjs';
 import { capToolText, frameUntrusted, resolveToolFile } from './tool-output.js';
 
@@ -28,7 +30,7 @@ const kindSchema = z.enum(['file', 'auto', 'image', 'video', 'voice']);
 type KindChoice = z.infer<typeof kindSchema>;
 
 const telegramSendFileSchema = {
-  path: z.string().min(1).describe('Project file, relative or absolute.'),
+  path: z.string().min(1).describe('Project file path.'),
   caption: z.string().max(1024).optional().describe('Caption, max 1024 chars.'),
   kind: kindSchema
     .optional()
@@ -63,6 +65,13 @@ async function handler(args: unknown) {
     return reply('Invalid arguments: path is required; caption is at most 1024 characters.', true);
   }
 
+  if (isOffRecordEgress({ sessionId: process.env.CLAUDE_CODE_SESSION_ID })) {
+    return reply('Not sent: this session is off-record.', true);
+  }
+
+  // The helper runs on the first use of this tool, so a server without the telegram group never runs it. The server is
+  // long-lived: the helper gets its configured timeout, not the 1 s hook budget. The first call decides.
+  loadSecretsHelper(Number.POSITIVE_INFINITY);
   const telegram = getNotificationConfig()?.telegram;
   if (!telegram?.enabled) {
     return reply(
@@ -103,7 +112,7 @@ export const telegramTools: ToolDef[] = [
   {
     name: TOOL_NAME,
     description:
-      'Send a project file to Telegram. Needs OMC_TELEGRAM_BOT_TOKEN and OMC_TELEGRAM_CHAT_ID. Refuses secret and over-50-MiB files.',
+      'Send a project file to Telegram (OMC_TELEGRAM_BOT_TOKEN, OMC_TELEGRAM_CHAT_ID). Refuses secret or >50 MiB files.',
     annotations: { openWorldHint: true },
     schema: telegramSendFileSchema,
     handler,

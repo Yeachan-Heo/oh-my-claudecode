@@ -22,17 +22,21 @@ export interface InboundMessage {
   sender: string;
   messageId: string;
   text: string;
-  /** The message replies to a message the bot sent; in a conversation this counts as a mention */
+  /** The message replies to a message of this bot account; in a conversation this counts as a mention */
   replyToBot?: boolean;
+  /** The message names this bot account (a Telegram @username mention or text mention); this counts as a mention */
+  mentionsBot?: boolean;
+  /** When the platform says the message was sent, in epoch milliseconds */
+  sentAt?: number;
 }
 
 /** A message matched to the route that covers it. */
 export interface RouteMatch {
   route: ReplyRoute;
-  /** Conversation key: the unit of activation, history and debounce */
+  /** Conversation key: the unit of activation, history and debounce; it names the route, so two routes of one chat never share one */
   key: string;
-  /** Pane that receives the injection */
-  paneId: string;
+  /** Pane that receives the injection; null when the route's session has no pane yet */
+  paneId: string | null;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -108,6 +112,11 @@ function parseRoute(entry: unknown, index: number): ReplyRoute {
     }
   });
 
+  // Slack events carry no reply-to-bot signal here, so a mention route on Slack needs a pattern to match.
+  if (platform === "slack-bot" && activation === "mention" && mentionPatterns.length === 0) {
+    throw new Error(`${field}: a slack-bot route with activation mention needs mentionPatterns`);
+  }
+
   return {
     platform,
     chat: idString(entry.chat, `${field}.chat`),
@@ -142,8 +151,18 @@ export function conversationKey(message: InboundMessage, scope: ReplyRoute["scop
 }
 
 /**
+ * Name of a route in the conversation keys: its position in the configured list and what it covers. Two routes of one
+ * chat then keep apart their history, debounce and activation mode, and an edited route does not inherit another's state.
+ */
+function routeName(index: number, route: ReplyRoute): string {
+  const target = route.target.pane !== undefined ? `pane=${route.target.pane}` : `session=${route.target.session}`;
+  return `route:${index}:${route.platform}:${route.chat}:thread=${route.thread ?? ""}:${target}`;
+}
+
+/**
  * The first route that covers the message: same platform and chat, same thread when the route names one, and the
  * sender is in its allowFrom. `paneOfSession` resolves a session target to the pane of its latest registry entry.
+ * The covering route decides even when it has no pane (paneId null): a later route never takes the message.
  * Returns null when no route covers the message, which leaves the message to the reply path.
  */
 export function resolveRoute(
@@ -151,14 +170,15 @@ export function resolveRoute(
   routes: readonly ReplyRoute[],
   paneOfSession: (sessionId: string) => string | undefined,
 ): RouteMatch | null {
-  for (const route of routes) {
+  for (const [index, route] of routes.entries()) {
     if (route.platform !== message.platform || route.chat !== message.chat) continue;
     if (route.thread !== undefined && route.thread !== message.thread) continue;
     if (!route.allowFrom.includes(message.senderId)) continue;
 
-    const paneId = route.target.pane ?? paneOfSession(route.target.session ?? "");
-    if (!paneId) continue;
-    return { route, key: conversationKey(message, route.scope), paneId };
+    // An empty pane id is no pane: a session registered without a tmux pane reports "", which must not reach the pane calls.
+    const paneId = route.target.pane ?? (paneOfSession(route.target.session ?? "") || null);
+    const key = `${routeName(index, route)}|${conversationKey(message, route.scope)}`;
+    return { route, key, paneId };
   }
   return null;
 }
@@ -269,14 +289,37 @@ export class InboundBatcher {
 const COMMAND_ACTIVATION = /^\/activation (mention|always)$/;
 
 function isMention(message: InboundMessage, route: ReplyRoute): boolean {
-  return message.replyToBot === true || route.mentionPatterns.some((pattern) => new RegExp(pattern).test(message.text));
+  return message.replyToBot === true || message.mentionsBot === true || route.mentionPatterns.some((pattern) => new RegExp(pattern).test(message.text));
+}
+
+/**
+ * The longest prefix of text whose encoded form fits maxChars. The encoded length grows with the prefix, so a binary
+ * search needs about log2(text.length) calls of encode. A prefix never ends inside a surrogate pair.
+ */
+function fitToBudget(text: string, maxChars: number, encode: (text: string) => string): string {
+  let low = 0;
+  let high = text.length;
+  while (low < high) {
+    const mid = (low + high + 1) >> 1;
+    if (encode(text.slice(0, mid)).length <= maxChars) low = mid;
+    else high = mid - 1;
+  }
+  const last = text.charCodeAt(low - 1);
+  const cutsPair = low > 0 && last >= 0xd800 && last <= 0xdbff;
+  return text.slice(0, cutsPair ? low - 1 : low);
 }
 
 /**
  * The text injected for one mention: the messages since the last injection as context, then the mention. The oldest
- * context is dropped until the text fits maxChars; the mention itself is kept.
+ * context is dropped until the encoded text (prefix and escapes, as typed into the pane) fits maxChars, so the
+ * injection step never cuts the mention. A mention longer than maxChars on its own is cut at the end.
  */
-function withContext(history: readonly InboundMessage[], current: InboundMessage, maxChars: number): string {
+function withContext(
+  history: readonly InboundMessage[],
+  current: InboundMessage,
+  maxChars: number,
+  encode: (text: string) => string,
+): string {
   const currentLine = `${current.sender}: ${current.text}`;
   for (let first = 0; ; first++) {
     const entries = history.slice(first).map((message) => `${message.sender}: ${message.text}`);
@@ -284,7 +327,8 @@ function withContext(history: readonly InboundMessage[], current: InboundMessage
     if (entries.length > 0) parts.push(`[Chat messages since your last reply - for context] ${entries.join(" | ")}`);
     parts.push(`[Current message - respond to this] ${currentLine}`);
     const text = parts.join(" ");
-    if (text.length <= maxChars || first >= history.length) return text.slice(0, maxChars);
+    if (encode(text).length <= maxChars) return text;
+    if (first >= history.length) return fitToBudget(text, maxChars, encode);
   }
 }
 
@@ -298,8 +342,15 @@ export class ChatActivation {
   private readonly history = new Map<string, InboundMessage[]>();
   private readonly modes = new Map<string, ReplyRoute["activation"]>();
 
-  /** The texts to inject for one delivered batch; empty when the batch is only kept as context or is a command. */
-  consider(match: RouteMatch, messages: readonly InboundMessage[]): string[] {
+  /**
+   * The texts to inject for one delivered batch; empty when the batch is only kept as context or is a command. `encode`
+   * gives the form a text takes when it is typed into the pane, so the length budget counts what the pane receives.
+   */
+  consider(
+    match: RouteMatch,
+    messages: readonly InboundMessage[],
+    encode: (text: string) => string = (text) => text,
+  ): string[] {
     const { route, key } = match;
     const [first] = messages;
     const command = messages.length === 1 ? COMMAND_ACTIVATION.exec(first.text) : null;
@@ -310,14 +361,16 @@ export class ChatActivation {
 
     const mode = this.modes.get(key) ?? route.activation;
     if (mode === "always") {
-      return [messages.map((message) => message.text).join(" / ").slice(0, route.maxInjectChars)];
+      const text = fitToBudget(messages.map((message) => message.text).join(" / "), route.maxInjectChars, encode);
+      return text === "" ? [] : [text];
     }
 
     const history = this.history.get(key) ?? [];
     const injections: string[] = [];
     for (const message of messages) {
       if (isMention(message, route)) {
-        injections.push(withContext(history, message, route.maxInjectChars));
+        const text = withContext(history, message, route.maxInjectChars, encode);
+        if (text !== "") injections.push(text);
         history.length = 0;
       } else {
         history.push(message);
@@ -326,5 +379,15 @@ export class ChatActivation {
     }
     this.history.set(key, history);
     return injections;
+  }
+
+  /**
+   * Whether `consider` would inject this message if it arrived alone now. Reads the state and changes nothing: a command
+   * never injects, an "always" conversation injects every text, a "mention" one only a mention.
+   */
+  injects(match: RouteMatch, message: InboundMessage): boolean {
+    if (COMMAND_ACTIVATION.test(message.text)) return false;
+    const mode = this.modes.get(match.key) ?? match.route.activation;
+    return mode === "always" || isMention(message, match.route);
   }
 }

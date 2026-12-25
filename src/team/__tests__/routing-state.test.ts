@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -56,6 +57,26 @@ describe('loadTeamRoutingState', () => {
     const state = await loadTeamRoutingState(cwd, { OMC_TEAM_TRACK_RECORD: '1' });
 
     expect(state?.trackRecord['codex:executor']?.completions).toBe(5);
+  });
+
+  it('reads profiles and the track record from the repository root when the team runs in a subdirectory', async () => {
+    vi.stubEnv('OMC_STATE_DIR', '');
+    const repo = mkdtempSync(join(tmpdir(), 'omc-routing-repo-'));
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    mkdirSync(dirname(teamProfilesPath(repo)), { recursive: true });
+    writeFileSync(teamProfilesPath(repo), JSON.stringify({ executor: { handles: ['css'] } }));
+    mkdirSync(dirname(trackRecordPath(repo)), { recursive: true });
+    writeFileSync(
+      trackRecordPath(repo),
+      JSON.stringify({ 'codex:executor': { completions: 2, failures: 0, reopened: 0, total_ms: 0 } }),
+    );
+    const subdir = join(repo, 'packages', 'app');
+    mkdirSync(subdir, { recursive: true });
+
+    const state = await loadTeamRoutingState(subdir, { OMC_TEAM_TRACK_RECORD: '1' });
+
+    expect(state?.profiles.executor).toEqual({ handles: ['css'] });
+    expect(state?.trackRecord['codex:executor']?.completions).toBe(2);
   });
 
   it('names the profiles file when it is not JSON', async () => {

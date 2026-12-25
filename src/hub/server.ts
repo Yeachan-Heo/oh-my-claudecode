@@ -29,7 +29,6 @@ const BODY_LIMIT_BYTES = 64 * 1024;
 const WATCH_TIMEOUT_MS = 25_000;
 /** How many coordinator calls one open-items read runs at the same time. */
 const SESSION_CALLS_AT_ONCE = 4;
-const LOOPBACK_HOSTNAMES = ['localhost', '127.0.0.1', '[::1]'];
 
 /** Loopback addresses in the forms a host argument and a Host header use. */
 export function isLoopbackHost(host: string): boolean {
@@ -169,10 +168,27 @@ function afterSeqOf(req: IncomingMessage, url: URL): number {
   return Number.isInteger(value) && value >= 0 ? value : 0;
 }
 
+/** The prompts a host reads as its own commands are refused before they reach the coordinator, in a message or a new session. */
+function refuseCommandPrompt(prompt: unknown): void {
+  const text = typeof prompt === 'string' ? prompt.trimStart() : '';
+  if (/^[/!]/.test(text)) {
+    throw new HubError(400, 'prompt_not_allowed', 'a prompt that starts with / or ! is a command of the host, not a message: it is not sent');
+  }
+}
+
+/** The environment the coordinator's processes get. The hub secret stays out: an agent that can run commands could read it and approve its own requests. */
+export function coordinatorEnvOf(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const out = { ...env };
+  delete out.OMC_HUB_SECRET;
+  return out;
+}
+
 export function createHubServer(options: HubServerOptions): Server {
   const { env, secret, publicUrl } = options;
-  const call: HubCall = options.call ?? ((name, args) => callCoordinatorTool(name, args, { env }));
-  const allowedHostnames = new Set([...LOOPBACK_HOSTNAMES, ...(publicUrl ? [publicUrl.hostname.toLowerCase()] : [])]);
+  const coordinatorEnv = coordinatorEnvOf(env);
+  const call: HubCall = options.call ?? ((name, args) => callCoordinatorTool(name, args, { env: coordinatorEnv }));
+  // A Host header is accepted when isLoopbackHost, the same predicate the CLI uses for --host, or when it is the public URL host.
+  const publicHostname = publicUrl?.hostname.toLowerCase();
   const secretDigest = secret === undefined ? undefined : digest(secret);
   const secureCookie = publicUrl?.protocol === 'https:';
 
@@ -279,16 +295,14 @@ export function createHubServer(options: HubServerOptions): Server {
 
   async function changeRoute(res: ServerResponse, req: IncomingMessage, url: URL): Promise<void> {
     if (url.pathname === '/api/sessions') {
-      return sendResult(res, await call('start_session', pick(await readJsonBody(req), START_FIELDS)));
+      const body = await readJsonBody(req);
+      refuseCommandPrompt(body.prompt);
+      return sendResult(res, await call('start_session', pick(body, START_FIELDS)));
     }
     const prompt = /^\/api\/sessions\/([^/]+)\/prompt$/.exec(url.pathname);
     if (prompt) {
       const body = await readJsonBody(req);
-      const text = typeof body.prompt === 'string' ? body.prompt : '';
-      // The coordinator refuses the same prompts (send_prompt); refusing here keeps them away from it.
-      if (/^[/!]/.test(text.trimStart())) {
-        throw new HubError(400, 'prompt_not_allowed', 'a prompt that starts with / or ! is a command of the host, not a message: it is not sent');
-      }
+      refuseCommandPrompt(body.prompt);
       return sendResult(res, await call('send_prompt', { session: segmentOf(prompt[1]), ...pick(body, ['prompt', 'on_fork']) }));
     }
     const stop = /^\/api\/sessions\/([^/]+)\/stop$/.exec(url.pathname);
@@ -308,7 +322,7 @@ export function createHubServer(options: HubServerOptions): Server {
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const hostname = hostnameOf(headerText(req, 'host'));
-    if (hostname === undefined || !allowedHostnames.has(hostname)) {
+    if (hostname === undefined || !(isLoopbackHost(hostname) || hostname === publicHostname)) {
       return sendError(res, 403, 'host_not_allowed', 'the Host header is neither loopback nor the public URL host');
     }
     const url = new URL(req.url ?? '/', 'http://hub.invalid');

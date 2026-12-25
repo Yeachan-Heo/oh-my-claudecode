@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeAll, beforeEach, afterAll, afterEach } 
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import type { TelegramNotificationConfig } from "../types.js";
+import type { DispatchResult, NotificationPlatform, TelegramNotificationConfig } from "../types.js";
 
 // One fake Telegram endpoint: every request is recorded with its path and body. sendMessage and sendVoice succeed.
 const telegram = vi.hoisted(() => ({
@@ -61,7 +61,13 @@ vi.mock("../tmux.js", async (importOriginal) => ({
   getCurrentTmuxSession: () => "main",
 }));
 
-import { sendTelegramVoice } from "../dispatcher.js";
+import { dispatchNotifications, sendTelegramVoice } from "../dispatcher.js";
+
+// The real dispatch runs unless a test queues its result, so a dispatch timeout can be produced without waiting for it.
+vi.mock("../dispatcher.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../dispatcher.js")>();
+  return { ...actual, dispatchNotifications: vi.fn(actual.dispatchNotifications) };
+});
 
 // Loaded in beforeAll: the reply listener reads its state directory when it is first imported, so OMC_HOME must be set first.
 let notify: typeof import("../index.js").notify;
@@ -73,7 +79,7 @@ let emptyDir: string;
 let oldPath: string | undefined;
 let consoleError: ReturnType<typeof vi.spyOn>;
 
-const SAVED_KEYS = ["OMC_HOME", "HOME", "USERPROFILE", "OMC_TELEGRAM", "OMC_NOTIFY_VERBOSITY", "OMC_NOTIFY_LAST_REPLY", "OMC_VOICE_TELEGRAM_REPLY", "OMC_VOICE_TTS_CMD", "OMC_VOICE_TTS_WAV_CMD", "FAKE_FFMPEG_LOG", "FAKE_TTS_LOG", "CLAUDE_CONFIG_DIR"];
+const SAVED_KEYS = ["OMC_HOME", "HOME", "USERPROFILE", "OMC_TELEGRAM", "OMC_NOTIFY_VERBOSITY", "OMC_NOTIFY_LAST_REPLY", "OMC_VOICE_TELEGRAM_REPLY", "OMC_VOICE_TTS_WAV_CMD", "FAKE_FFMPEG_LOG", "FAKE_TTS_LOG", "CLAUDE_CONFIG_DIR"];
 const oldEnv: Record<string, string | undefined> = {};
 
 /** A tiny executable run by the same Node binary: no shell, no PATH lookup of node. */
@@ -191,6 +197,62 @@ describe("sendTelegramVoice", () => {
   });
 });
 
+describe("session-idle voice note after a dispatch timeout", () => {
+  const timedOut: DispatchResult = {
+    event: "session-idle",
+    anySuccess: false,
+    results: [{ platform: "unknown" as NotificationPlatform, success: false, error: "Dispatch timeout" }],
+  };
+
+  it("logs why no voice note was sent, because the timed-out result carries no Telegram message id to reply to", async () => {
+    writeVoiceOrigin(new Date().toISOString());
+    vi.mocked(dispatchNotifications).mockResolvedValueOnce(timedOut);
+
+    await notify("session-idle", { sessionId: "s", lastAssistantMessage: "Done." });
+
+    expect(bodyOf("/sendVoice")).toHaveLength(0);
+    expect(consoleError.mock.calls.map((call: unknown[]) => String(call[0] ?? "")).join("\n")).toContain(
+      "Dispatch timeout: no Telegram text result, so no voice note was sent",
+    );
+    expect(readFileSync(join(home, "state", "reply-listener.log"), "utf-8")).toContain(
+      "voice reply not sent: Dispatch timeout: no Telegram text result",
+    );
+  });
+
+  it("logs nothing about the voice note when Telegram is off for session-idle", async () => {
+    mockGetNotificationConfig.mockReturnValueOnce({
+      enabled: true,
+      telegram: telegramConfig,
+      events: { "session-idle": { enabled: true, telegram: { enabled: false } } },
+    });
+    writeVoiceOrigin(new Date().toISOString());
+    vi.mocked(dispatchNotifications).mockResolvedValueOnce(timedOut);
+
+    await notify("session-idle", { sessionId: "s", lastAssistantMessage: "Done." });
+
+    expect(consoleError.mock.calls.map((call: unknown[]) => String(call[0] ?? "")).join("\n")).not.toContain("Dispatch timeout");
+  });
+
+  it("logs nothing about the voice note when no voice message is waiting for a reply", async () => {
+    writeVoiceOrigin(new Date(Date.now() - 20 * 60_000).toISOString());
+    vi.mocked(dispatchNotifications).mockResolvedValueOnce(timedOut);
+
+    await notify("session-idle", { sessionId: "s", lastAssistantMessage: "Done." });
+
+    expect(consoleError.mock.calls.map((call: unknown[]) => String(call[0] ?? "")).join("\n")).not.toContain("voice reply not sent");
+  });
+
+  it("logs nothing about the voice note when Telegram is not switched on for the session", async () => {
+    delete process.env.OMC_TELEGRAM;
+    writeVoiceOrigin(new Date().toISOString());
+    vi.mocked(dispatchNotifications).mockResolvedValueOnce(timedOut);
+
+    await notify("session-idle", { sessionId: "s", lastAssistantMessage: "Done." });
+
+    expect(consoleError.mock.calls.map((call: unknown[]) => String(call[0] ?? "")).join("\n")).not.toContain("voice reply not sent");
+  });
+});
+
 describe("session-idle reply as a voice note", () => {
   it("sends the reply as OGG/Opus when the last voice message is less than 10 minutes old", async () => {
     writeVoiceOrigin(new Date(Date.now() - 2 * 60_000).toISOString());
@@ -268,7 +330,7 @@ describe("session-idle reply as a voice note", () => {
     expect(bodyOf("/sendMessage")).toHaveLength(1);
   });
 
-  it("renders the voice note in the voice chosen with omc voice set", async () => {
+  it("renders the voice note in the voice set in voice.voiceId", async () => {
     writeFileSync(join(home, "claude", ".omc-config.json"), JSON.stringify({ voice: { voiceId: "pl-voice" } }));
     writeVoiceOrigin(new Date().toISOString());
 

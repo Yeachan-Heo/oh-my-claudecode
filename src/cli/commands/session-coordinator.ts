@@ -26,11 +26,14 @@ export async function sessionCoordinatorCommand(subcommand: string | undefined, 
   if (subcommand === 'setup') {
     const flags = new Set(args);
     const client = args.includes('--client') ? args[args.indexOf('--client') + 1] : undefined;
-    if (client !== 'codex' && client !== 'claude') {
+    // --check and --smoke probe the host and need no client; a registration needs one.
+    const probe = flags.has('--check') || flags.has('--smoke');
+    const clientKnown = client === 'codex' || client === 'claude';
+    if ((client !== undefined && !clientKnown) || (!probe && !clientKnown)) {
       console.error('usage: omc session-coordinator setup --client codex|claude [--write] [--check] [--smoke]');
       return 2;
     }
-    const result = await runSetup({ client, write: flags.has('--write'), check: flags.has('--check'), smoke: flags.has('--smoke') });
+    const result = await runSetup({ client: client === 'codex' ? 'codex' : 'claude', write: flags.has('--write'), check: flags.has('--check'), smoke: flags.has('--smoke') });
     result.lines.forEach((line) => console.log(line));
     return result.exitCode;
   }

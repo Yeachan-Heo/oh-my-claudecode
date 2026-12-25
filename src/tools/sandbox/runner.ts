@@ -25,10 +25,10 @@ export interface RunResult {
   cut: boolean;
 }
 
-const INTERPRETERS: Record<SandboxLanguage, { command: string; args: string[] }> = {
-  python: { command: process.platform === 'win32' ? 'python' : 'python3', args: ['-'] },
-  node: { command: process.execPath, args: ['-'] },
-  bash: { command: 'bash', args: ['-s'] },
+const INTERPRETERS: Record<SandboxLanguage, { command: string; args: string[]; codeInArgs: boolean }> = {
+  python: { command: process.platform === 'win32' ? 'python' : 'python3', args: ['-'], codeInArgs: false },
+  node: { command: process.execPath, args: ['-'], codeInArgs: false },
+  bash: { command: 'bash', args: ['-c'], codeInArgs: true },
 };
 
 /**
@@ -36,11 +36,11 @@ const INTERPRETERS: Record<SandboxLanguage, { command: string; args: string[] }>
  * to the environment of the child.
  */
 export function runProgram(language: SandboxLanguage, code: string, extraEnv: Record<string, string> = {}): Promise<RunResult> {
-  const { command, args } = INTERPRETERS[language];
+  const { command, args, codeInArgs } = INTERPRETERS[language];
   return new Promise((resolve, reject) => {
     const cwd = validateWorkingDirectory();
     const env = { ...process.env, ...extraEnv };
-    const child = spawn(command, args, { cwd, env, detached: true, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    const child = spawn(command, codeInArgs ? [...args, code] : args, { cwd, env, detached: true, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     const out: Buffer[] = [];
     const err: Buffer[] = [];
     let outSize = 0;
@@ -88,6 +88,7 @@ export function runProgram(language: SandboxLanguage, code: string, extraEnv: Re
     child.on('close', (exitCode) => answer(exitCode));
     // The program may exit before it reads its stdin; that write error is not a failure of the run.
     child.stdin.on('error', () => {});
-    child.stdin.end(code);
+    if (codeInArgs) child.stdin.end();
+    else child.stdin.end(code);
   });
 }

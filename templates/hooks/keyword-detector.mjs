@@ -23,14 +23,24 @@
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 import { writeFileSync, mkdirSync, existsSync, unlinkSync, readFileSync } from 'fs';
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
-import { detectWorkContext, readWorkContextMode, scanProjectFiles, workContextNoteFor } from './lib/work-context.mjs';
+import { detectWorkContext, projectScanDirectory, readWorkContextMode, scanProjectFiles, workContextNoteFor } from './lib/work-context.mjs';
 import { join, dirname, resolve, isAbsolute } from 'path';
+import { keywordSkillDenied } from './lib/skill-state-gates.mjs';
 import { homedir } from 'os';
 import { fileURLToPath, pathToFileURL } from 'url';
 
 hardenWindowsExeSearch();
 
 const __filename = fileURLToPath(import.meta.url);
+
+// Completion criteria per workflow on knowledge work (OMC_KNOWLEDGE_GATES=1). The idea follows claude-octopus (MIT),
+// .claude/skills/skill-context-detection/SKILL.md: quality gates depend on the work context. The lines are written here.
+// Only the workflows this detector emits have a line. Review keywords are spliced out before the gate runs, so they get none.
+const KNOWLEDGE_QUALITY_GATES = new Map([
+  ['ralplan', 'Quality gate: the plan names the deliverable, audience, sources and acceptance criteria.'],
+  ['autopilot', 'Quality gate: completion evidence is a review of the deliverable against the stated criteria, not a test run.'],
+  ['ralph', 'Quality gate: completion evidence is a review of the deliverable against the stated criteria, not a test run.'],
+]);
 const __dirname = dirname(__filename);
 
 // Dynamic import for the shared stdin module (use pathToFileURL for Windows compatibility, #524)
@@ -38,6 +48,7 @@ const { readStdin } = await import(pathToFileURL(join(__dirname, 'lib', 'stdin.m
 const { atomicWriteFileSync, getStateFileLockFailureMessage, recoverEmergencyStateFile, withStateFileLockSync } = await import(pathToFileURL(join(__dirname, 'lib', 'atomic-write.mjs')).href);
 const { getClaudeConfigDir } = await import(pathToFileURL(join(__dirname, 'lib', 'config-dir.mjs')).href);
 const { resolveOmcStateRoot, resolveSessionStatePathsForHook } = await import(pathToFileURL(join(__dirname, 'lib', 'state-root.mjs')).href);
+const { stripPrivate } = await import(pathToFileURL(join(__dirname, 'lib', 'private-tags.mjs')).href);
 const { renewCacheOccupancy } = await import(pathToFileURL(join(__dirname, 'lib', 'cache-occupancy.mjs')).href);
 const { parseWorkflowInvocation, selectWorkflowProfile, createWorkflowState, isValidWorkflowTrackingState, isWorkflowRuntimeSupported, resolveWorkflowStagePrompt, takeWorkflowTranscriptFailure } = await import(pathToFileURL(join(__dirname, 'lib', 'workflow-profile-runtime.mjs')).href);
 
@@ -133,7 +144,7 @@ function extractPrompt(input) {
 }
 
 function isExplicitAskSlashInvocation(prompt) {
-  return /^\s*\/(?:oh-my-claudecode:)?ask\s+(?:claude|codex|gemini|antigravity|agy|grok|cursor|muse)\b/i.test(prompt);
+  return /^\s*\/(?:oh-my-claudecode:)?ask\s+(?:claude|codex|gemini|antigravity|agy|grok|cursor|muse|copilot)\b/i.test(prompt);
 }
 
 function isRetiredSlashInvocation(prompt) {
@@ -216,6 +227,9 @@ const ROLE_BOUNDARY_PATTERN =
 const SKILL_TRANSCRIPT_LINE_PATTERN =
   /^\s*Skill:\s+oh-my-(?:claudecode|codex):/i;
 const USER_REQUEST_LINE_PATTERN = /^\s*User request(?:\s*\([^)]*\))?:\s*$/i;
+// The template footer after a pasted request, and a typed emergency stop that ends a pasted block.
+const MAGIC_KEYWORD_FOOTER_PATTERN = /^IMPORTANT: (?:Start the \S.* workflow immediately\.|Complete ALL skills listed above in order\.)/;
+const MAGIC_BLOCK_STOP_LINE_PATTERN = /^(?:cancelomc|stopomc)[.!]?$/i;
 const SHELL_TRANSCRIPT_LINE_PATTERN = /^\s*[$%❯]\s+/;
 const GIT_DIFF_START_PATTERNS = [
   /^diff\s+--git\s+a\//,
@@ -241,10 +255,30 @@ function stripPastedCommandPayloads(text) {
   let insideMagicKeywordBlock = false;
   let magicBlockSawUserRequest = false;
   let magicBlockSawRequestPayload = false;
+  let magicBlockPayloadEnded = false;
+  let sawPastedMagicHeader = false;
   let previousLineWasUserRequest = false;
 
-  for (const line of lines) {
+  const lastFooterIndex = lines.findLastIndex((line) => MAGIC_KEYWORD_FOOTER_PATTERN.test(line.trim()));
+
+  for (const [index, line] of lines.entries()) {
     const trimmed = line.trim();
+
+    // A typed emergency stop, or the first text line after the payload's blank line, ends the pasted block.
+    // A stop that is the first payload line stays payload, as on dev: the echo of a cancel is that line.
+    // The template footer closes it silently; any other line is the user's own and stays visible.
+    // A stop that a template footer still follows is the echo of a cancel too, so it stays payload.
+    const stopLineEndsBlock = MAGIC_BLOCK_STOP_LINE_PATTERN.test(trimmed) && !(magicBlockSawUserRequest && !magicBlockSawRequestPayload) && lastFooterIndex < index;
+    if (insideMagicKeywordBlock && trimmed && (magicBlockPayloadEnded || stopLineEndsBlock)) {
+      const isTemplateFooter = magicBlockPayloadEnded && MAGIC_KEYWORD_FOOTER_PATTERN.test(trimmed);
+      insideMagicKeywordBlock = false;
+      magicBlockSawUserRequest = false;
+      magicBlockSawRequestPayload = false;
+      magicBlockPayloadEnded = false;
+      if (isTemplateFooter) {
+        continue;
+      }
+    }
 
     if (insideMagicKeywordBlock) {
       if (ROLE_BOUNDARY_PATTERN.test(trimmed)) {
@@ -268,9 +302,7 @@ function stripPastedCommandPayloads(text) {
         }
 
         if (magicBlockSawRequestPayload) {
-          insideMagicKeywordBlock = false;
-          magicBlockSawUserRequest = false;
-          magicBlockSawRequestPayload = false;
+          magicBlockPayloadEnded = true;
           sanitized.push(line);
           continue;
         }
@@ -279,10 +311,17 @@ function stripPastedCommandPayloads(text) {
       continue;
     }
 
+    // Once a pasted header is in this prompt, its template footer is pasted text wherever it sits after the block.
+    if (sawPastedMagicHeader && MAGIC_KEYWORD_FOOTER_PATTERN.test(trimmed)) {
+      continue;
+    }
+
     if (PASTED_MAGIC_KEYWORD_HEADER_PATTERN.test(line)) {
       insideMagicKeywordBlock = true;
+      sawPastedMagicHeader = true;
       magicBlockSawUserRequest = false;
       magicBlockSawRequestPayload = false;
+      magicBlockPayloadEnded = false;
       continue;
     }
 
@@ -1811,12 +1850,31 @@ function loadDisabledKeywords(directory) {
   return new Set();
 }
 
+// The off-record switch (`omc: off-record`, `omc: on-record`) exists only in the plugin. A standalone install has no gate behind it,
+// so the command is answered with a systemMessage that the switch did not start, never passed silently.
+const OFF_RECORD_NOT_IN_STANDALONE = {
+  off: 'omc: off-record did not start: this standalone install has no off-record switch, so this session still sends as usual. The switch works only with the OMC plugin.',
+  on: 'omc: on-record did not start: this standalone install has no off-record switch. The switch works only with the OMC plugin.',
+};
+
+function offRecordNotInStandalone(prompt) {
+  if (typeof prompt !== 'string') return undefined;
+  const firstLine = prompt.split(/\r?\n/, 1)[0].trim();
+  if (firstLine === 'omc: off-record') return OFF_RECORD_NOT_IN_STANDALONE.off;
+  if (firstLine === 'omc: on-record') return OFF_RECORD_NOT_IN_STANDALONE.on;
+  return undefined;
+}
+
 // Main
 async function main() {
   // Skip guard: check OMC_SKIP_HOOKS env var (see issue #838)
   const _skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
   if (process.env.DISABLE_OMC === '1' || _skipHooks.includes('keyword-detector')) {
-    console.log(JSON.stringify({ continue: true }));
+    // A skipped hook still answers the off-record command, so the session is not taken for private.
+    let skippedPrompt;
+    try { skippedPrompt = extractPrompt(await readStdin()); } catch { skippedPrompt = undefined; }
+    const skippedNotice = offRecordNotInStandalone(skippedPrompt);
+    console.log(JSON.stringify(skippedNotice ? { continue: true, systemMessage: skippedNotice } : { continue: true }));
     return;
   }
 
@@ -1843,10 +1901,57 @@ async function main() {
     try { data = JSON.parse(input); } catch {}
     const directory = data.cwd || data.directory || process.cwd();
 
-    const prompt = extractPrompt(input);
+    // One wish turn per user prompt (OMC_WISHLIST=1). Counted before the prompt checks below, as in scripts/keyword-detector.mjs.
+    if (process.env.OMC_WISHLIST === '1') {
+      try {
+        const { advanceWishTurn } = await import(pathToFileURL(join(__dirname, 'lib', 'wishlist.mjs')).href);
+        advanceWishTurn(await resolveOmcStateRoot(directory));
+      } catch {
+        // The counter never breaks the hook.
+      }
+    }
+
+    // With OMC_PRIVATE_TAGS=1 the private text is removed once, here, so the state files never keep it (same as scripts/keyword-detector.mjs).
+    const prompt = process.env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(extractPrompt(input)) : extractPrompt(input);
     if (!prompt) {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
       return;
+    }
+
+    const offRecordNotice = offRecordNotInStandalone(prompt);
+    if (offRecordNotice) {
+      console.log(JSON.stringify({ continue: true, systemMessage: offRecordNotice }));
+      return;
+    }
+
+    const cleanPrompt = sanitizeForKeywordDetection(prompt).toLowerCase();
+    const sessionId = data.sessionId || data.session_id || data.sessionid || '';
+
+    // Knowledge Work context (OMC_KNOWLEDGE_MODE=1): a note for document work, given once per session and context change.
+    // It is computed before the named workflow paths, which include it in their output; its seen record is committed only
+    // when that output is emitted. A retired or /ask prompt gets no output from this hook and is not counted, so it writes
+    // no record.
+    let workContextNoteText = '';
+    let commitWorkContextNote = () => {};
+    if (process.env.OMC_KNOWLEDGE_MODE === '1' && !isRetiredSlashInvocation(prompt) && !isExplicitAskSlashInvocation(prompt)) {
+      const omcRoot = await resolveOmcStateRoot(directory);
+      const workContext = detectWorkContext({
+        prompt: cleanPrompt,
+        files: () => scanProjectFiles(projectScanDirectory(directory)),
+        state: readWorkContextMode(omcRoot),
+      });
+      const safeSessionId = sessionId && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/.test(sessionId) ? sessionId : '';
+      let seenPaths = null;
+      if (safeSessionId) {
+        try {
+          seenPaths = await resolveSessionStatePathsForHook(directory, 'work-context', safeSessionId, { fileName: 'work-context-seen.json' });
+        } catch {
+          // The hook fails open: without paths the note may repeat, which is bounded by the block size.
+        }
+      }
+      const workContextNote = workContextNoteFor(seenPaths, workContext);
+      workContextNoteText = workContextNote.text;
+      commitWorkContextNote = workContextNote.commit;
     }
 
     // Named profiles are parsed before generic autopilot detection so a failed
@@ -1858,6 +1963,11 @@ async function main() {
       )));
       return;
     }
+    // An off autopilot starts no named workflow, as the plugin keyword detector does.
+    if (workflowInvocation.kind === 'valid' && keywordSkillDenied('autopilot', directory)) {
+      console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+      return;
+    }
     if (workflowInvocation.kind === 'valid') {
       try {
         if (!isWorkflowRuntimeSupported()) throw new Error('named autopilot workflow profiles require Linux with flock');
@@ -1865,7 +1975,8 @@ async function main() {
         const resumedPrompt = await resumeWorkflowProfile(directory, invocationSessionId, workflowInvocation.workflowName);
         if (resumedPrompt === false) throw new Error('workflow_descriptor_integrity_failed');
         if (resumedPrompt) {
-          console.log(JSON.stringify(createHookOutput(resumedPrompt)));
+          commitWorkContextNote();
+          console.log(JSON.stringify(createHookOutput(workContextNoteText + resumedPrompt)));
           return;
         }
         const workflow = selectWorkflowProfile(directory, workflowInvocation.workflowName);
@@ -1873,7 +1984,8 @@ async function main() {
         if (!stagePrompt) {
           throw new Error('Could not persist workflow state.');
         }
-        console.log(JSON.stringify(createHookOutput(stagePrompt)));
+        commitWorkContextNote();
+        console.log(JSON.stringify(createHookOutput(workContextNoteText + stagePrompt)));
       } catch (error) {
         const message = error instanceof Error ? error.message : 'Workflow activation failed.';
         console.log(JSON.stringify(createHookOutput(
@@ -1896,36 +2008,15 @@ async function main() {
       return;
     }
 
-    const cleanPrompt = sanitizeForKeywordDetection(prompt).toLowerCase();
-    const sessionId = data.sessionId || data.session_id || data.sessionid || '';
     const taskSizeNotes = [];
     const taskSizeNoteCommits = [];
     const commitTaskSizeNotes = () => {
       for (const commit of taskSizeNoteCommits) commit();
     };
 
-    // Knowledge Work context (OMC_KNOWLEDGE_MODE=1): a note for document work, given once per session and context change.
-    if (process.env.OMC_KNOWLEDGE_MODE === '1') {
-      const omcRoot = await resolveOmcStateRoot(directory);
-      const workContext = detectWorkContext({
-        prompt: cleanPrompt,
-        files: () => scanProjectFiles(directory),
-        state: readWorkContextMode(omcRoot),
-      });
-      const safeSessionId = sessionId && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/.test(sessionId) ? sessionId : '';
-      let seenPaths = null;
-      if (safeSessionId) {
-        try {
-          seenPaths = await resolveSessionStatePathsForHook(directory, 'work-context', safeSessionId, { fileName: 'work-context-seen.json' });
-        } catch {
-          // The hook fails open: without paths the note may repeat, which is bounded by the block size.
-        }
-      }
-      const workContextNotes = workContextNoteFor(seenPaths, workContext);
-      if (workContextNotes.text) {
-        taskSizeNotes.push(workContextNotes.text);
-        taskSizeNoteCommits.push(workContextNotes.commit);
-      }
+    if (workContextNoteText) {
+      taskSizeNotes.push(workContextNoteText);
+      taskSizeNoteCommits.push(commitWorkContextNote);
     }
 
     // Collect all matching keywords
@@ -2032,7 +2123,7 @@ async function main() {
     }
 
     // Resolve conflicts
-    const resolved = resolveConflicts(uniqueMatches);
+    const resolved = resolveConflicts(uniqueMatches.filter((m) => !keywordSkillDenied(m.name, directory)));
 
     // Route cancellation without mutating state; the cancel workflow commits the primary mode first.
     if (resolved.length > 0 && resolved[0].name === 'cancel') {
@@ -2078,6 +2169,24 @@ async function main() {
       console.log(JSON.stringify(createHookOutput(additionalContextParts.join(''))));
       commitTaskSizeNotes();
       return;
+    }
+
+    // Quality gate for knowledge work (OMC_KNOWLEDGE_GATES=1): a workflow started on document work names its completion
+    // criteria. The detection is the work-context function itself; when it fails, no line is added.
+    if (process.env.OMC_KNOWLEDGE_GATES === '1' && resolved.length > 0) {
+      try {
+        const workContext = detectWorkContext({
+          prompt: cleanPrompt,
+          files: () => scanProjectFiles(projectScanDirectory(directory)),
+          state: readWorkContextMode(await resolveOmcStateRoot(directory)),
+        });
+        const gate = workContext.context === 'knowledge' && workContext.confidence !== 'low'
+          ? resolved.map((match) => KNOWLEDGE_QUALITY_GATES.get(match.name)).find(Boolean)
+          : undefined;
+        if (gate) additionalContextParts.push(`[OMC CONTEXT: knowledge]\n${gate}\n\n`);
+      } catch {
+        // Fail open: the workflow runs without the gate line.
+      }
     }
 
     if (resolved.length > 0) {

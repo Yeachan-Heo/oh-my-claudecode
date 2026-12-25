@@ -5,27 +5,34 @@ import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { buildAllTools } from '../tool-registry.js';
 
-const SANDBOX_TOOL_NAMES = ['sandbox_batch', 'sandbox_destroy', 'sandbox_fork', 'sandbox_list', 'sandbox_release', 'sandbox_run', 'sandbox_snapshot', 'store_add'];
+// The sandbox group has the worktree tools; the sandbox-run group has the run tools and store_add.
+const SANDBOX_TOOL_NAMES = ['sandbox_destroy', 'sandbox_fork', 'sandbox_list', 'sandbox_release', 'sandbox_snapshot'];
+const SANDBOX_RUN_TOOL_NAMES = ['sandbox_batch', 'sandbox_run', 'store_add'];
 
-function sandboxToolNames(env: Record<string, string | undefined>): string[] {
+function groupToolNames(env: Record<string, string | undefined>, category: string): string[] {
   return buildAllTools(env)
-    .filter((tool) => tool.category === 'sandbox')
+    .filter((tool) => tool.category === category)
     .map((tool) => tool.name)
     .sort();
 }
 
-describe('sandbox tool group', () => {
-  it('is not registered unless OMC_ENABLE_TOOLS names it', () => {
-    expect(sandboxToolNames({})).toEqual([]);
-    expect(sandboxToolNames({ OMC_ENABLE_TOOLS: 'sqlite' })).toEqual([]);
+describe('sandbox tool groups', () => {
+  it('are not registered unless OMC_ENABLE_TOOLS names them', () => {
+    expect(groupToolNames({}, 'sandbox')).toEqual([]);
+    expect(groupToolNames({}, 'sandbox-run')).toEqual([]);
+    expect(groupToolNames({ OMC_ENABLE_TOOLS: 'sqlite' }, 'sandbox-run')).toEqual([]);
   });
 
-  it('registers the tools of both sandbox families when OMC_ENABLE_TOOLS names sandbox', () => {
-    expect(sandboxToolNames({ OMC_ENABLE_TOOLS: 'sandbox' })).toEqual(SANDBOX_TOOL_NAMES);
+  it('register the worktree tools with sandbox and the run tools with sandbox-run, and no tool of the other group', () => {
+    expect(groupToolNames({ OMC_ENABLE_TOOLS: 'sandbox' }, 'sandbox')).toEqual(SANDBOX_TOOL_NAMES);
+    expect(groupToolNames({ OMC_ENABLE_TOOLS: 'sandbox' }, 'sandbox-run')).toEqual([]);
+    expect(groupToolNames({ OMC_ENABLE_TOOLS: 'sandbox-run' }, 'sandbox-run')).toEqual(SANDBOX_RUN_TOOL_NAMES);
+    expect(groupToolNames({ OMC_ENABLE_TOOLS: 'sandbox-run' }, 'sandbox')).toEqual([]);
   });
 
   it('is off when OMC_DISABLE_TOOLS names it too', () => {
-    expect(sandboxToolNames({ OMC_ENABLE_TOOLS: 'sandbox', OMC_DISABLE_TOOLS: 'sandbox' })).toEqual([]);
+    expect(groupToolNames({ OMC_ENABLE_TOOLS: 'sandbox', OMC_DISABLE_TOOLS: 'sandbox' }, 'sandbox')).toEqual([]);
+    expect(groupToolNames({ OMC_ENABLE_TOOLS: 'sandbox-run', OMC_DISABLE_TOOLS: 'sandbox-run' }, 'sandbox-run')).toEqual([]);
   });
 });
 

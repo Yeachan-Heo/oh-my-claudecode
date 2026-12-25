@@ -2,13 +2,16 @@
 // repo_map tool writes (src/tools/repo-map-tools.ts); this module never parses a source file. A cached file that changed or
 // disappeared since it was cached is left out, and a detached child refreshes the cache for the next session. The switch
 // and the budget are in repo-map-config.mjs; session-start.mjs loads this module only with the switch on.
-import { execSync, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { homedir } from 'node:os';
 import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import process from 'node:process';
 import { cleanHostText } from './context-text-sanitize.mjs';
+import { npmGlobalRoot } from './global-node-modules.mjs';
+import { maskSecrets } from './jev-mask.mjs';
 import { BYTES_PER_TOKEN, CACHE_VERSION, DEFAULT_BUDGET_TOKENS } from './repo-map-config.mjs';
 import { orderByRank, recentGitFiles, renderBody } from './repo-map-core.mjs';
 
@@ -44,7 +47,7 @@ function freshFiles(directory, cache) {
     }
     files.push({
       rel: cleanHostText(rel, PATH_CHARS),
-      defs: entry.defs.map((def) => ({ ...def, signature: cleanHostText(def.signature, SIGNATURE_CHARS) })),
+      defs: entry.defs.map((def) => ({ ...def, signature: cleanHostText(maskSecrets(def.signature), SIGNATURE_CHARS) })),
       refs: entry.refs,
     });
   }
@@ -59,17 +62,14 @@ export function repoMapStartBlock(directory, stateRoot, { budgetTokens = DEFAULT
   return { full: ['<repo-map>', ...body, '</repo-map>'].join('\n') };
 }
 
-// The global npm root, read once per process the way the bundle's banner reads it. '' when npm is not available.
-let globalRootCache;
-export function npmGlobalRoot() {
-  if (globalRootCache === undefined) {
-    try {
-      globalRootCache = execSync('npm root -g', { encoding: 'utf8', timeout: 5000, windowsHide: true }).trim();
-    } catch {
-      globalRootCache = '';
-    }
-  }
-  return globalRootCache;
+// The block cut to at most maxChars: whole definition lines go from its end, and the closing tag stays. Null when no definition
+// line is left.
+export function cutRepoMapBlock(full, maxChars) {
+  if (full.length <= maxChars) return full;
+  const lines = full.split('\n');
+  const close = lines.pop();
+  while (lines.length > 1 && [...lines, close].join('\n').length > maxChars) lines.pop();
+  return lines.length > 1 ? [...lines, close].join('\n') : null;
 }
 
 // True when the refresh bundle's bare import of @ast-grep/napi resolves: from the bundle's own node_modules lookup, or in a
@@ -83,7 +83,9 @@ export function astGrepResolves(runtimeBase, { env = process.env, globalRoot = n
   }
   const hasNapi = (dir) => dir !== '' && existsSync(join(dir, '@ast-grep', 'napi', 'package.json'));
   if ((env.NODE_PATH ?? '').split(delimiter).some(hasNapi)) return true;
-  return hasNapi(globalRoot());
+  // null while the global root is unknown: the caller then neither starts a refresh nor reports that the refresh is off.
+  const root = globalRoot();
+  return root === null ? null : hasNapi(root);
 }
 
 // One refresh child per folder at a time. False while a lock younger than REFRESH_LOCK_MS is held.
@@ -104,6 +106,17 @@ function takeRefreshLock(lock) {
   }
 }
 
+// The folder the automatic refresh may map: a folder inside a git repository, never the home folder or a filesystem root.
+export function refreshableFolder(directory) {
+  if (!directory) return false;
+  const folder = resolve(directory);
+  if (folder === resolve(homedir()) || dirname(folder) === folder) return false;
+  for (let dir = folder; ; dir = dirname(dir)) {
+    if (existsSync(join(dir, '.git'))) return true;
+    if (dirname(dir) === dir) return false;
+  }
+}
+
 // Starts a detached child that runs the refresh bundle (bridge/repo-map-refresh.cjs) over the directory. The bundle maps the
 // folder with repo_map, which writes the cache for the next session, and removes the lock when it exits. Returns false inside
 // a background child; when the bundle is missing from the plugin root; when @ast-grep/napi does not resolve (see
@@ -112,6 +125,7 @@ function takeRefreshLock(lock) {
 export function refreshRepoMapInBackground(directory, runtimeBase, { stateRoot, env = process.env, spawnFn = spawn, globalRoot } = {}) {
   if (env.OMC_HOOK_BACKGROUND_CHILD === '1') return false;
   const bundle = join(runtimeBase, 'bridge', 'repo-map-refresh.cjs');
+  if (!refreshableFolder(directory)) return false;
   if (!existsSync(bundle) || !astGrepResolves(runtimeBase, { env, globalRoot })) return false;
   const lock = `${repoMapCachePath(stateRoot, directory)}.lock`;
   const release = () => {
@@ -132,6 +146,8 @@ export function refreshRepoMapInBackground(directory, runtimeBase, { stateRoot, 
     });
     // A spawn that fails (EMFILE, EAGAIN) arrives as this event; without a listener it would end the hook.
     child.on('error', release);
+    // From here the lock names the child: the child removes the lock only while it still holds it.
+    if (child.pid !== undefined) writeFileSync(lock, String(child.pid));
     child.unref();
     return true;
   } catch {

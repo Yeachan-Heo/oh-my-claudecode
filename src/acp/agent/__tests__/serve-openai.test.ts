@@ -12,6 +12,7 @@ import {
   queryControls,
   type Responder,
   resultMessage,
+  waitFor,
 } from './helpers/agent-harness.js';
 
 vi.mock('@anthropic-ai/claude-agent-sdk', async (importOriginal) => ({
@@ -375,8 +376,10 @@ describe('omc serve: capabilities and jobs', () => {
     expect(queryControls).toHaveLength(0);
 
     scheduler.advance(120_000);
+    await waitFor(() => (queryControls.length === 1 ? true : undefined), 'first job run');
     expect(queryControls).toHaveLength(1);
     scheduler.advance(120_000);
+    await waitFor(() => (queryControls.length === 2 ? true : undefined), 'second job run');
     expect(queryControls).toHaveLength(2);
   });
 
