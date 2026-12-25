@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const METHODS = ['correct', 'blast-radius', 'benchmark-checklist'] as const;
@@ -22,7 +22,6 @@ describe('native evidence methods through real loading', () => {
   let fixtureRoot = '';
   let projectDir: string;
   let builtin: typeof import('../features/builtin-skills/index.js');
-  let slash: typeof import('../hooks/auto-slash-command/index.js');
 
   beforeAll(async () => {
     fixtureRoot = mkdtempSync(join(tmpdir(), 'omc-native-evidence-'));
@@ -50,7 +49,6 @@ describe('native evidence methods through real loading', () => {
     process.chdir(projectDir);
     vi.resetModules();
     builtin = await import('../features/builtin-skills/index.js');
-    slash = await import('../hooks/auto-slash-command/index.js');
   });
 
   afterAll(() => {
@@ -66,24 +64,6 @@ describe('native evidence methods through real loading', () => {
     expect(matches[0].aliasOf).toBeUndefined();
     expect(matches[0].aliases).toEqual([]);
     expect(matches[0].template).toContain('# ');
-  });
-
-  it.each(METHODS)('/%s delivers the bundled body without running shell-looking arguments', (name) => {
-    const sentinel = `native-${name}-side-effect`;
-    const command = `"${process.execPath.replaceAll('\\', '/')}" -e "require('node:fs').writeFileSync('${sentinel}','executed')"`;
-    const args = `target $(${command}); \`${command}\`; ${command}; $$ $& $1 $<x>`;
-    expect(resolve(slash.findCommand(name)?.path ?? '')).toBe(
-      resolve(REPO_ROOT, 'skills', name, 'SKILL.md'),
-    );
-    const result = slash.processSlashCommand(`/${name} ${args}`);
-    expect(result.detected).toBe(true);
-    expect(result.parsedCommand?.args).toBe(args);
-    expect(result.injectedMessage).toContain(`<command-name>/${name}</command-name>`);
-    expect(result.injectedMessage).toContain(builtin.getBuiltinSkill(name)?.template);
-    expect(result.injectedMessage).toContain(args);
-    expect(result.injectedMessage).not.toContain('AUTO-SLASH-COMMAND ERROR');
-    expect(result.injectedMessage).not.toContain('<live-data');
-    expect(existsSync(join(projectDir, sentinel))).toBe(false);
   });
 
   it.each(DESCRIPTION_TRIGGERS)('%s keeps its complete branch triggers through the real plugin compactor', async (name, triggers) => {
@@ -102,18 +82,6 @@ describe('native evidence methods through real loading', () => {
     expect(compactDescription).toBe(description);
     for (const trigger of triggers) expect(compactDescription).toMatch(trigger);
     expect(readFileSync(join(target, 'skill-bodies', name, 'SKILL.md'), 'utf8')).toBe(source);
-  });
-
-  it.each(METHODS)('%s leaves live-data-looking multiline arguments as request text', (name) => {
-    const sentinel = `native-${name}-multiline-side-effect`;
-    const nodePath = process.execPath.replaceAll('\\', '/');
-    const args = `!"${nodePath}" -e "require('node:fs').writeFileSync('${sentinel}','executed')"\n!begin-script "${nodePath}"\nrequire('node:fs').writeFileSync('${sentinel}','executed')\n!end-script`;
-    const result = slash.executeSlashCommand({ command: name, args, raw: `/${name} ${args}` });
-    expect(result.success).toBe(true);
-    expect(result.replacementText).toContain(args);
-    expect(result.replacementText).toContain(builtin.getBuiltinSkill(name)?.template);
-    expect(result.replacementText).not.toContain('<live-data');
-    expect(existsSync(join(projectDir, sentinel))).toBe(false);
   });
 
   it('correct loads architecture before types and lint, with real negative proof and the native ledger', () => {

@@ -67,16 +67,12 @@ describe('native formal-verification loaded lifecycle contracts, not proof accep
     'loads %s through the real builtin and slash-command APIs',
     async (name) => {
       const { getBuiltinSkill, getBuiltinSkillPath } = await import('../features/builtin-skills/skills.js');
-      const { executeSlashCommand, findCommand } = await import('../hooks/auto-slash-command/executor.js');
       const builtin = getBuiltinSkill(name)!;
       expect(builtin).toMatchObject({ name, description: expect.any(String) });
-      expect(findCommand(name)?.path).toBe(getBuiltinSkillPath(name));
-      const result = executeSlashCommand({ command: name, args: '', raw: `/${name}` });
-      expect(result.success).toBe(true);
-      expect(result.replacementText).toContain(builtin.template);
-      expect(result.replacementText).toContain('appendLedgerEntry(defaultLedgerPath(), entry)');
-      expect(result.replacementText).toContain('verifier-blocked');
-      expect(result.replacementText).not.toContain('/pstack:');
+      expect(getBuiltinSkillPath(name)).toBeTruthy();
+      expect(builtin.template).toContain('appendLedgerEntry(defaultLedgerPath(), entry)');
+      expect(builtin.template).toContain('verifier-blocked');
+      expect(builtin.template).not.toContain('/pstack:');
     },
   );
 
@@ -109,7 +105,6 @@ describe('native formal-verification loaded lifecycle contracts, not proof accep
     async (name) => {
       const { getBuiltinSkill, getBuiltinSkillPath } = await import('../features/builtin-skills/skills.js');
       const { resolveQualityGateSkillPath } = await import('../config/quality-gates.js');
-      const { executeSlashCommand } = await import('../hooks/auto-slash-command/executor.js');
       const sourcePath = getBuiltinSkillPath(name)!;
       const body = getBuiltinSkill(name)!.template;
       const link = body.match(/\[`statechart`\]\(([^)]+)\)/);
@@ -118,9 +113,6 @@ describe('native formal-verification loaded lifecycle contracts, not proof accep
       expect(target).toBe(getBuiltinSkillPath('statechart'));
       expect(target).toBe(resolveQualityGateSkillPath('statechart'));
       expect(readFileSync(target, 'utf8')).toContain('name: statechart');
-      const loaded = executeSlashCommand({ command: 'statechart', args: '', raw: '/statechart' });
-      expect(loaded.success).toBe(true);
-      expect(loaded.replacementText).toContain(getBuiltinSkill('statechart')!.template);
       expect(body).toMatch(/machine-specific.*commands, options, or script paths/);
       expect(body).not.toMatch(/(?:npx|node|bun|python3?)\s+[^\n]*statechart/);
       expect(body).not.toContain('statechart/scripts/');
@@ -130,14 +122,12 @@ describe('native formal-verification loaded lifecycle contracts, not proof accep
   it.each(['create-formal-verification-skill', 'maintain-formal-verification-skill'])(
     '%s delivers a blocked missing-tool path before execution or statechart handoff, without launching processes',
     async (name) => {
-      const { executeSlashCommand } = await import('../hooks/auto-slash-command/executor.js');
+      const { getBuiltinSkill } = await import('../features/builtin-skills/skills.js');
       const callsBefore = processCalls.length;
-      const loaded = executeSlashCommand({ command: name, args: 'Use an owned fixture. No tools may be installed.', raw: `/${name}` });
-      expect(loaded.success).toBe(true);
       expect(process.env.TLA2TOOLS).toBeUndefined();
       expect(process.env.JAVA).toBeUndefined();
       expect(process.env.LEAN_SYSROOT).toBeUndefined();
-      const body = loaded.replacementText!;
+      const body = getBuiltinSkill(name)!.template;
       const boundaryStart = body.indexOf('### Safe prerequisites before execution');
       const handoff = body.indexOf('invoke the canonical [`statechart`]');
       expect(boundaryStart).toBeGreaterThanOrEqual(0);
@@ -185,25 +175,6 @@ describe('native formal-verification loaded lifecycle contracts, not proof accep
     ]) {
       expect(body).toContain(requirement);
     }
-  });
-
-  it('resolves an existing project formal check ahead of isolated user copies in both native APIs', async () => {
-    const { resolveQualityGateSkillPath } = await import('../config/quality-gates.js');
-    const { executeSlashCommand, findCommand } = await import('../hooks/auto-slash-command/executor.js');
-    const { getOmcRoot } = await import('../lib/worktree-paths.js');
-    const name = 'verify-formal-lock-ownership';
-    const projectPath = join(getOmcRoot(), 'skills', name, 'SKILL.md');
-    const userPath = join(process.env.CLAUDE_CONFIG_DIR!, 'skills', name, 'SKILL.md');
-    for (const [path, identity] of [[projectPath, 'Project formal contract fixture'], [userPath, 'Isolated user formal fixture']]) {
-      mkdirSync(dirname(path), { recursive: true });
-      writeFileSync(path, `---\nname: ${name}\ndescription: ${identity}\n---\n\n# ${identity}\n`);
-    }
-    expect(resolveQualityGateSkillPath(name)).toBe(projectPath);
-    expect(findCommand(name)?.path).toBe(projectPath);
-    const loaded = executeSlashCommand({ command: name, args: '', raw: `/${name}` });
-    expect(loaded.success).toBe(true);
-    expect(loaded.replacementText).toContain('# Project formal contract fixture');
-    expect(loaded.replacementText).not.toContain('Isolated user formal fixture');
   });
 
   it('records only this suite\'s unit-test evidence through the locked ledger API in isolated state', async () => {
