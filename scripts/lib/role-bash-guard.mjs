@@ -134,10 +134,11 @@ const MAX_BRACE_WORDS = 256;
  * The first `{...}` of a word whose braces at depth one hold a comma: its start, its end and the commas at depth one; null when none.
  * One pass with a stack of open braces, so a word of unclosed braces costs linear time.
  */
-function commaGroup(word) {
+function commaGroup(word, braceChars) {
   const open = [];
   let first = null;
   for (let i = 0; i < word.length; i++) {
+    if (braceChars && !braceChars[i]) continue;
     const char = word[i];
     if (char === '{') open.push({ start: i, commas: [] });
     else if (char === ',') open.at(-1)?.commas.push(i);
@@ -151,13 +152,16 @@ function commaGroup(word) {
 
 // The words a brace expansion makes of one word (`{-delete,-print}` is two words, as the shell runs them); `{}` and a group without a
 // comma stay one word; a group inside an alternative is expanded with it. null when it makes more than MAX_BRACE_WORDS words.
-function braceWords(word) {
-  const group = commaGroup(word);
+function braceWords(word, braceChars) {
+  const group = commaGroup(word, braceChars);
   if (group === null) return [word];
   const bounds = [group.start, ...group.commas, group.end];
   const words = [];
   for (let k = 0; k + 1 < bounds.length; k++) {
-    const expanded = braceWords(word.slice(0, group.start) + word.slice(bounds[k] + 1, bounds[k + 1]) + word.slice(group.end + 1));
+    const expanded = braceWords(
+      word.slice(0, group.start) + word.slice(bounds[k] + 1, bounds[k + 1]) + word.slice(group.end + 1),
+      braceChars && [...braceChars.slice(0, group.start), ...braceChars.slice(bounds[k] + 1, bounds[k + 1]), ...braceChars.slice(group.end + 1)],
+    );
     if (expanded === null) return null;
     words.push(...expanded);
     if (words.length > MAX_BRACE_WORDS) return null;
@@ -174,10 +178,11 @@ function hasBraceSequence(word) {
   return false;
 }
 
-// The words of a command as the shell passes them after brace expansion, or a refusal: { ok: true, reason: null, args }. quoted[k] is true for a
-// word with a quoted part: the shell passes it as written, so it is not expanded. An escaped brace (\{) is not a quoted part and keeps its refusal. Without flags (undefined) every word expands.
-function braceArgs(words, operandLimited, quoted) {
-  const expanded = words.map((w, k) => (quoted?.[k] ? [w] : braceWords(w)));
+// The words of a command as the shell passes them after brace expansion, or a refusal: { ok: true, reason: null, args }. braceChars[k] holds one
+// flag per character of words[k] (see bash-segments.mjs): only a brace or a comma flagged true, that is one the shell reads as written, opens or
+// separates a brace list; a quoted or escaped brace is passed as written. Without flags (undefined) every word expands.
+function braceArgs(words, operandLimited, braceChars) {
+  const expanded = words.map((w, k) => braceWords(w, braceChars?.[k]));
   if (expanded.includes(null)) return refuse('brace expansion too large');
   const args = expanded.flat();
   if (args.some((a) => hasBraceSequence(a) && (a.startsWith('-') || a.startsWith('{-') || operandLimited))) {
@@ -192,8 +197,8 @@ const commandSequence = (name) => {
   return words === null || words.some(hasBraceSequence);
 };
 
-function optionsAllowed(rule, words, quoted) {
-  const braced = braceArgs(words, rule.operands !== undefined, quoted);
+function optionsAllowed(rule, words, braceChars) {
+  const braced = braceArgs(words, rule.operands !== undefined, braceChars);
   if (!braced.ok) return braced;
   const args = braced.args;
   if (rule.words && args.some((a) => rule.words.includes(a))) return refuse(`forbidden option ${args.find((a) => rule.words.includes(a))}`);
@@ -212,7 +217,7 @@ const gitDirAllowed = (dir) => dir === '.' || (dir !== '' && !dir.startsWith('/'
 
 // The global options and the subcommand are read from the words as the shell passes them, before brace expansion: a brace in them is
 // refused, so `git -C '{.,status}' push` is not read as `git -C . status push`. The words after the subcommand are expanded first.
-function gitArgv(words, quoted) {
+function gitArgv(words, braceChars) {
   let i = 0;
   while (i < words.length && words[i].startsWith('-')) {
     const a = words[i];
@@ -237,7 +242,7 @@ function gitArgv(words, quoted) {
   if (sub === undefined) return refuse('git without a subcommand');
   if (/[{}]/.test(sub)) return refuse('brace in the git subcommand');
   if (!GIT_READONLY_SUBCOMMANDS.has(sub)) return refuse(`git ${sub} is not read-only`);
-  const braced = braceArgs(words.slice(i + 1), false, quoted?.slice(i + 1));
+  const braced = braceArgs(words.slice(i + 1), false, braceChars?.slice(i + 1));
   if (!braced.ok) return braced;
   const { shorts, longs } = parseGetopt(braced.args);
   if (shorts.includes('O')) return refuse(`git ${sub} -O`);
@@ -272,7 +277,7 @@ function omcStateCommand(words) {
 }
 
 // xargs [-0] [-r] [-n N] [-P N] COMMAND ...: the options that feed the command from the input only; -I, -i and --replace are refused.
-function xargsArgv(args, quoted) {
+function xargsArgv(args, braceChars) {
   let i = 0;
   while (i < args.length && args[i].startsWith('-')) {
     const a = args[i];
@@ -286,34 +291,34 @@ function xargsArgv(args, quoted) {
     return refuse(`xargs option ${a}`);
   }
   if (i >= args.length) return refuse('xargs without a command');
-  return readonlyArgv(args.slice(i), XARGS_COMMANDS, false, quoted?.slice(i));
+  return readonlyArgv(args.slice(i), XARGS_COMMANDS, false, braceChars?.slice(i));
 }
 
 // One simple command (its words, without redirections and assignments) against the command table.
 // The flags of the arguments an unwrapper returned: they keep the flags of the segment words only while the arguments are the last words, in
 // order. A rebuilt list (env -S, eval) has none, so its words expand as before.
-function argsFlags(words, quoted, args) {
-  return quoted && args.length <= words.length && args.every((a, j) => a === words[words.length - args.length + j])
-    ? quoted.slice(words.length - args.length)
+function argsFlags(words, braceChars, args) {
+  return braceChars && args.length <= words.length && args.every((a, j) => a === words[words.length - args.length + j])
+    ? braceChars.slice(words.length - args.length)
     : undefined;
 }
 
-// quoted: the flags of words (see braceArgs), or undefined.
-function readonlyArgv(words, table, top, quoted) {
+// braceChars: the flags of words (see braceArgs), or undefined.
+function readonlyArgv(words, table, top, braceChars) {
   if (words.length === 0) return refuse('no command');
-  if (top && commandName(words[0]) === 'xargs') return xargsArgv(words.slice(1), quoted?.slice(1));
+  if (top && commandName(words[0]) === 'xargs') return xargsArgv(words.slice(1), braceChars?.slice(1));
   if (top && omcStateCommand(words)) return ALLOW;
   const unwrapped = unwrapCommand(words);
   if (!unwrapped) return refuse(`${words[0]} runs nothing`);
   if (unwrapped.xargs) return refuse('xargs behind a wrapper');
-  const argsQuoted = argsFlags(words, quoted, unwrapped.args);
+  const argsChars = argsFlags(words, braceChars, unwrapped.args);
   const rule = table.get(unwrapped.name);
   if (rule === undefined) return refuse(`${unwrapped.name} is not read-only`);
   const raw = words[words.length - 1 - unwrapped.args.length];
   if (!commandPathAllowed(raw)) return refuse(`${raw} is not a command of the system path`);
-  if (unwrapped.name === 'git') return gitArgv(unwrapped.args, argsQuoted);
+  if (unwrapped.name === 'git') return gitArgv(unwrapped.args, argsChars);
   if (unwrapped.name === 'gh') return ghArgv(unwrapped.args);
-  return optionsAllowed(rule, unwrapped.args, argsQuoted);
+  return optionsAllowed(rule, unwrapped.args, argsChars);
 }
 
 function readonlySegment(segment, cwd) {
@@ -325,7 +330,7 @@ function readonlySegment(segment, cwd) {
       return refuse(`redirection ${r.operator}${r.target}`);
     }
   }
-  return readonlyArgv(segment.words, READONLY_COMMANDS, true, segment.quoted);
+  return readonlyArgv(segment.words, READONLY_COMMANDS, true, segment.braceChars);
 }
 
 function evaluateReadonly(command, cwd) {
@@ -376,7 +381,7 @@ function verifySegment(segment, depth) {
   const unwrapped = unwrapCommand(segment.words);
   if (!unwrapped) return ALLOW;
   const { name, args } = unwrapped;
-  const argsQuoted = argsFlags(segment.words, segment.quoted, args);
+  const argsChars = argsFlags(segment.words, segment.braceChars, args);
   if (commandSequence(name)) return refuse('brace sequence in the command name');
   if (segment.redirects.some((r) => r.operator === '<<' || r.operator === '<<-') && !HEREDOC_INTERPRETERS.has(name)) {
     return refuse(`${name} reads a here-document`);
@@ -395,8 +400,8 @@ function verifySegment(segment, depth) {
   }
   if (name === 'sed' && sedInPlaceFiles(args).length > 0) return refuse('sed -i changes files');
   if (name === 'perl' && perlInPlaceFiles(args).length > 0) return refuse('perl -i changes files');
-  if (name === 'find') return optionsAllowed(READONLY_COMMANDS.get('find'), args, argsQuoted);
-  if (name === 'git') return gitArgv(args, argsQuoted);
+  if (name === 'find') return optionsAllowed(READONLY_COMMANDS.get('find'), args, argsChars);
+  if (name === 'git') return gitArgv(args, argsChars);
   return ALLOW;
 }
 

@@ -79,6 +79,23 @@ describe('role Bash guard: brace expansion, gh and /tmp redirections', () => {
     expect(ro('echo {1..3}')).toBe(true);
   });
 
+  it('refuses a verify-profile brace list that makes an option from its unquoted braces, and expands its unquoted alternatives past quotes', () => {
+    for (const command of [
+      "find . {-delete,'-print'}",
+      "find . -name x {-delete,''}",
+      'find . {-exec,rm,"{}",+}',
+      'find . -{delete,"x"}',
+      'git diff {--output=out,"HEAD"}',
+      'git log {--output,"out"}',
+      'git grep {-O,"x"} foo',
+    ]) {
+      expect(vf(command), command).toBe(false);
+    }
+    // A quoted or escaped brace is text, not a brace list: the shell passes it as written.
+    expect(vf('find . "{-delete,-print}"')).toBe(true);
+    expect(vf('find . \\{-delete,-print\\}')).toBe(true);
+  });
+
   it('allows the gh pr and gh run reads, and refuses other gh subcommands', () => {
     expect(ro('gh pr view 12')).toBe(true);
     expect(ro('gh pr diff 12 --name-only')).toBe(true);

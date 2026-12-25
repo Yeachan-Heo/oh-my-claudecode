@@ -8,7 +8,9 @@
 // Exports: splitSimpleCommands(command, { heredocStdin, newlineSeparates }) -> { ok, reason, segments }.
 //   newlineSeparates: a newline outside quotes ends a simple command as ';' does. An empty line adds nothing, and a line after '&&', '|' or the
 //     like continues that operator. Without it a newline is refused.
-//   segment: { words, quoted, assignments, redirects, operatorBefore }; quoted[k] is true when word k has a quoted part (a '...', "...", $'...' or expansion)
+//   segment: { words, braceChars, assignments, redirects, operatorBefore }; braceChars[k] has one flag per character of words[k]: true
+//     when the character is text the shell reads as written (not in quotes, not escaped by a backslash, not from an expansion), so only such a { , }
+//     opens, closes or separates a brace list.
 //     words: the values of the command words (quote removal and the $'...' escapes applied; expansions read as written in the text)
 //     assignments: the values of the NAME=value words before the command word
 //     redirects: [{ operator, fd, target }] in source order; operator is the text of the operator (>, >>, >|, <>, >&, &>, &>>, <, <<<...)
@@ -52,6 +54,29 @@ function commandWordExpands(word) {
   let expands = false;
   walkBashParts([word], (p) => { if (EXPANSION_KINDS.has(p.kind)) expands = true; });
   return expands;
+}
+
+// One flag per character of the value of a word (decodedWordValue): true for a character the shell reads as written, that is not in a quoted or
+// expanded part and not escaped by a backslash. Only such a { , } opens, closes or separates a brace list.
+function braceCharFlags(word, src) {
+  const flags = [];
+  for (const p of word.parts) {
+    if (p.kind !== 'lit') {
+      const piece = decodedWordValue({ parts: [p] }, src);
+      for (let i = 0; i < piece.length; i++) flags.push(false);
+      continue;
+    }
+    for (let index = 0; index < p.text.length; index++) {
+      if (p.text[index] === '\\' && index + 1 < p.text.length) {
+        // An escaped character is one flag and a backslash-newline gives none, as unescapeLiteralQuote reads the text.
+        if (p.text[index + 1] !== '\n') flags.push(false);
+        index++;
+        continue;
+      }
+      flags.push(true);
+    }
+  }
+  return flags;
 }
 
 // Builds the result from the words and operators of the list: segments in source order.
@@ -124,7 +149,7 @@ export function splitSimpleCommands(command, { heredocStdin = false, newlineSepa
     const values = [];
     const assignments = [];
     const wordTexts = [];
-    const quoted = [];
+    const braceChars = [];
     for (const w of seg.words) {
       const value = decodedWordValue(w, src);
       if (value === null) return refused(UNDECODED_ANSI_C);
@@ -133,7 +158,7 @@ export function splitSimpleCommands(command, { heredocStdin = false, newlineSepa
       else {
         words.push(w);
         values.push(value);
-        quoted.push(w.parts.some((p) => p.kind !== 'lit'));
+        braceChars.push(braceCharFlags(w, src));
       }
     }
     if (words.length > 0) {
@@ -145,7 +170,7 @@ export function splitSimpleCommands(command, { heredocStdin = false, newlineSepa
     const braced = wordTexts.find((w) => braceWordRefused(w.text, uniq))?.value ?? null;
     segments.push({
       words: values,
-      quoted,
+      braceChars,
       assignments,
       braced,
       redirects: seg.redirects,
