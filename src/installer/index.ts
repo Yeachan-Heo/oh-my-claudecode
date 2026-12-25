@@ -941,6 +941,9 @@ function configureInstallerSettings(
   for (const unreadablePath of mcpSync.result.unreadablePaths) {
     context.log(`  Skipped MCP sync, unreadable JSON (left untouched): ${unreadablePath}`);
   }
+  if (mcpSync.result.claudeConflictNotice) {
+    context.log(`  ${mcpSync.result.claudeConflictNotice}`);
+  }
   if (mcpSync.result.claudeChanged) {
     context.log(`  Synced ${mcpSync.result.serverNames.length} MCP server(s) into Claude MCP config: ${mcpSync.result.claudeConfigPath}`);
   }

@@ -426,6 +426,8 @@ The narrow, coherent answer today is:
 - **Not implemented**: a general "OMC cluster", shared remote filesystem view, or automatic remote-OMC federation
 - **Still appropriate for full remote shell workflows**: SSH, worktrees, or a mounted/network filesystem
 
+A server that `claude mcp` edits or removes is carried into the registry at the next sync (`omc setup`, `omc update`) when the registry entry did not change since the last sync; if both changed, the registry version wins and the sync result says so.
+
 If a remote host already exposes an MCP endpoint, add it to your MCP registry (or Claude settings and then re-run setup so OMC syncs the registry to Codex too):
 
 ```json
