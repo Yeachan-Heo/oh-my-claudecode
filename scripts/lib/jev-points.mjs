@@ -61,7 +61,6 @@ export const POINT_DEFAULT_EXCERPT_CHARS = {
 export const POINT_PRIORITY = {
   'model-routing': 'high',
   'loop-continuation': 'high',
-  'ralph-verdict': 'high',
   intent: 'medium',
   'learner-extraction': 'low',
   'simplifier-trigger': 'low',
@@ -184,17 +183,6 @@ const CONTEXT_PRUNING_QUESTIONS = {
   },
 };
 
-const VERDICT_QUESTIONS = {
-  completion_criteria_met: {
-    type: 'noul',
-    instructions: 'Does the completion claim satisfy the PRD acceptance criteria for this mode?',
-    criteria: {
-      true: 'All acceptance criteria are demonstrably satisfied by the evidence',
-      false: 'At least one criterion is unmet or evidence is missing',
-    },
-  },
-};
-
 const LEARNER_EXTRACTION_QUESTIONS = {
   extractable_moment: {
     type: 'noul',
@@ -278,17 +266,6 @@ export const JEV_POINTS = {
     variants: {
       ts: { questionSets: [CONTEXT_PRUNING_QUESTIONS] },
       script: { questionSets: [CONTEXT_PRUNING_QUESTIONS] },
-    },
-  },
-  'ralph-verdict': {
-    status: 'experimental',
-    calibrationModel: 'not recorded',
-    blocking: true,
-    event: 'Stop',
-    hook: 'ralph',
-    summary: 'Does the completion claim satisfy the PRD acceptance criteria?',
-    variants: {
-      ts: { questionSets: [VERDICT_QUESTIONS] },
     },
   },
   'learner-extraction': {

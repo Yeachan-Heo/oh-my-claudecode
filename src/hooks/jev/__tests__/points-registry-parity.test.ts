@@ -212,11 +212,10 @@ describe('TypeScript runtime parity', () => {
       'loop-continuation',
       'model-routing',
       'context-pruning',
-      'ralph-verdict',
       'learner-extraction',
       'simplifier-trigger',
     ];
-    expect(points).toHaveLength(7);
+    expect(points).toHaveLength(6);
     let compared = 0;
     for (const point of points) {
       const sets = tsQuestionSets(point);
@@ -224,7 +223,7 @@ describe('TypeScript runtime parity', () => {
       expect(JEV_POINTS[point].blocking, point).toBe(JUDGMENT_POINTS[point].blocking);
       compared += sets.length;
     }
-    expect(compared).toBe(8); // loop-continuation declares two question sets, the other six declare one
+    expect(compared).toBe(7); // loop-continuation declares two question sets, the other five declare one
   });
 
   it('matches the excerpt defaults and the shared constants of the TS config and client', () => {

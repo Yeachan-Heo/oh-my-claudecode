@@ -58,25 +58,6 @@
       },
       "model": "jev-latest"
     },
-    "ts/ralph-verdict": {
-      "state": {
-        "verdict": false,
-        "prd_criteria": "All golden tests pass in CI.",
-        "claim": "Done; the suite is green.",
-        "critic_mode": null
-      },
-      "questions": {
-        "completion_criteria_met": {
-          "type": "noul",
-          "instructions": "Does the completion claim satisfy the PRD acceptance criteria for this mode?",
-          "criteria": {
-            "true": "All acceptance criteria are demonstrably satisfied by the evidence",
-            "false": "At least one criterion is unmet or evidence is missing"
-          }
-        }
-      },
-      "model": "jev-latest"
-    },
     "ts/learner-extraction": {
       "state": {
         "assistant_message": "Learned: the flaky test fails when the clock is mocked; pin the timer before assertions.",

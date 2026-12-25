@@ -251,18 +251,6 @@ describe('plugin hook script Jev wiring (#4120)', () => {
     expect(entry.state.assistant_message).toHaveLength(expected);
   });
 
-  it('does not fabricate a Ralph verdict when the plugin Stop hook has no verifier', () => {
-    const context = makeContext();
-    const sessionId = createRalphState(context);
-    runHook(context, 'persistent-mode.mjs', {
-      cwd: context.cwd,
-      session_id: sessionId,
-      last_assistant_message: 'The task is complete.',
-    }, 'ralph-verdict');
-
-    expect(existsSync(join(context.logDir, 'shadow.jsonl'))).toBe(false);
-  });
-
   it('records learner-extraction from the Stop hook assistant message', () => {
     const context = makeContext();
     runHook(context, 'persistent-mode.mjs', {

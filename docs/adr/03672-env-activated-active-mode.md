@@ -15,6 +15,6 @@ Judgment points default to shadow, and the only path to active was the compile-t
 
 **Rejected alternatives**:
 - Separate `OMC_JEV_ACTIVE` env (two opt-in channels fork the opt-in semantics)
-- Global `OMC_JEV_MODE=active` (too coarse — would flip gate-type points like ralph-verdict with no per-point control)
+- Global `OMC_JEV_MODE=active` (too coarse — would flip gate-type points with no per-point control)
 
 Status: accepted and implemented.

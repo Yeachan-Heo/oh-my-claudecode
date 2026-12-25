@@ -105,7 +105,7 @@ export function jevPointNames(): string[] {
 }
 
 /** Points that no longer exist: an OMC_JEV entry that names one is ignored, and this command and `omc doctor jev` say so. */
-const REMOVED_POINTS: readonly string[] = ['skill-trigger', 'task-size', 'slop-warning'];
+const REMOVED_POINTS: readonly string[] = ['skill-trigger', 'task-size', 'slop-warning', 'ralph-verdict'];
 
 /** The removed points that OMC_JEV names. Empty when Jev is switched off, since every entry is then ignored. */
 export function ignoredPointNames(env: NodeJS.ProcessEnv, masterOff: boolean): string[] {

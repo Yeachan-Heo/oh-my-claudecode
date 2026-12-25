@@ -24,7 +24,6 @@ const ALL_SHADOW = [
   'loop-continuation',
   'model-routing',
   'context-pruning',
-  'ralph-verdict',
   'learner-extraction',
   'simplifier-trigger',
   'content-rule-judge',

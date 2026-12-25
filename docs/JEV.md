@@ -346,7 +346,7 @@ Each plugin hook runs as a fresh process, so the resolver's own breaker (three c
 
 | Priority | Points |
 |----------|--------|
-| high | `model-routing`, `loop-continuation`, `ralph-verdict` |
+| high | `model-routing`, `loop-continuation` |
 | medium | `intent`, `content-rule-judge` (and any point not listed) |
 | low | `learner-extraction`, `simplifier-trigger`, `context-pruning` |
 
@@ -378,7 +378,6 @@ Every registered judgment point with its status, lifecycle hook, decision, and b
 | `loop-continuation` | `experimental` | Stop | persistent-mode | Is the task complete, and how much progress did the iteration make? | ts: Noul + Score; node: Noul | **Yes** | 2000 | high | not recorded |
 | `model-routing` | `experimental` | PreToolUse | pre-tool-enforcer | Which is the cheapest model that does the work well, and how much reasoning effort does it need? | Choice + Score | No | 12000 | high | not recorded |
 | `context-pruning` | `experimental` | PostToolUse | post-tool-verifier | How stale is this context candidate? | Score | No | 200 | low | not recorded |
-| `ralph-verdict` | `experimental` | Stop | ralph | Does the completion claim satisfy the PRD acceptance criteria? | Noul | **Yes** | 200 | high | not recorded |
 | `learner-extraction` | `opt-in-evidenced` | Stop | learner | Does this assistant message contain an extractable memory-worthy moment? | Noul | No | 2000 | low | not recorded |
 | `simplifier-trigger` | `experimental` | Stop | code-simplifier | Is this change simplification-worthy? | Noul | No | 200 | low | not recorded |
 | `delegation`* | `experimental` | PreToolUse | pre-tool-enforcer (coordinator sessions) | Should this task go to an agent in this session or to a separate background session? | Choice | No | 200 | medium | not recorded |
@@ -394,7 +393,7 @@ Statuses: `experimental` (shadow or opt-in, still collecting evidence), `opt-in-
 
 **Advisory vs. Blocking**:
 - **Advisory points** (Blocking=No): Jev answers are recorded in shadow log but do not affect workflow, except where you opt in to an action (see [Advisory points: opt-in actions](#advisory-points-opt-in-actions)). Useful for collecting calibration data.
-- **Blocking points** (Blocking=Yes): In active mode, Jev's yes/no answer gates behavior (e.g., ralph stops when `ralph-verdict` decides completion is met). Timeout, unavailability, or budget exhaustion reverts to heuristic twin.
+- **Blocking points** (Blocking=Yes): In active mode, Jev's yes/no answer gates behavior (e.g., loop-continuation stops the loop when Jev decides the work is done). Timeout, unavailability, or budget exhaustion reverts to heuristic twin.
 
 ### Model routing: subagent effort
 

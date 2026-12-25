@@ -210,7 +210,6 @@ const states: Record<string, unknown> = {
     candidateCount: 1,
     candidates: [{ tool: 'bash', tokens: 900, excerpt: 'git status --porcelain' }],
   },
-  'ts/ralph-verdict': { verdict: false, prd_criteria: 'All golden tests pass in CI.', claim: 'Done; the suite is green.', critic_mode: null },
   'ts/learner-extraction': {
     assistant_message: 'Learned: the flaky test fails when the clock is mocked; pin the timer before assertions.',
     user_message: null,
@@ -359,7 +358,6 @@ describe('golden request bodies: TypeScript paths', () => {
   it('captures every TypeScript sending path', async () => {
     await captureTs('ts/model-routing', 'model-routing');
     await captureTs('ts/context-pruning', 'context-pruning');
-    await captureTs('ts/ralph-verdict', 'ralph-verdict');
     await captureTs('ts/learner-extraction', 'learner-extraction');
     await captureTs('ts/simplifier-trigger', 'simplifier-trigger');
     await captureTs('ts/loop-continuation#noul', 'loop-continuation', { questionSet: 0 });

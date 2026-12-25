@@ -249,7 +249,7 @@ describe('jev-breaker library', () => {
 
   it('derives per-priority thresholds from the limit', () => {
     expect([thresholdFor(10, 'simplifier-trigger'), thresholdFor(10, 'intent'), thresholdFor(10, 'model-routing')]).toEqual([6, 9, 10]);
-    expect([thresholdFor(48, 'context-pruning'), thresholdFor(48, 'content-rule-judge'), thresholdFor(48, 'ralph-verdict')]).toEqual([29, 41, 48]);
+    expect([thresholdFor(48, 'context-pruning'), thresholdFor(48, 'content-rule-judge')]).toEqual([29, 41]);
     expect([thresholdFor(1, 'simplifier-trigger'), thresholdFor(1, 'content-rule-judge'), thresholdFor(1, 'loop-continuation')]).toEqual([1, 1, 1]);
     expect(thresholdFor(10, 'some-new-point')).toBe(9);
   });

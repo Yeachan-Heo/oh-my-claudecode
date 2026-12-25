@@ -214,24 +214,6 @@ describe('active mode integration', () => {
     expect(result.answer.reason).toBe('heuristic');
   });
 
-  it('ralph-verdict: active mode uses Jev noul over heuristic verdict', async () => {
-    process.env.TYPESAFE_API_KEY = 'test-key';
-    process.env.OMC_JEV = 'ralph-verdict:active';
-    const { fetchFn } = captureFetch(() => jevOk({ noul: false }));
-    
-    const result = await recordJudgment<boolean>('ralph-verdict', {
-      state: { verdict: true, prd_criteria: 'test', claim: 'all done' },
-      twin: () => true, // Heuristic says approved
-      mapAnswer: (answer) => answer.noul === true,
-      fetchFn,
-    });
-    
-    // Active mode: Jev's noul=false should override the true heuristic
-    expect(result.mode).toBe('active');
-    expect(result.source).toBe('jev');
-    expect(result.answer).toBe(false);
-  });
-
   it('loop-continuation: active mode uses Jev completion noul over heuristic', async () => {
     process.env.TYPESAFE_API_KEY = 'test-key';
     process.env.OMC_JEV = 'loop-continuation:active';

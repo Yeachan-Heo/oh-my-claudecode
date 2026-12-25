@@ -56,9 +56,6 @@ const MODEL_ROUTING_QUESTIONS: JevQuestions = tsQuestionSet('model-routing');
  */
 const STALENESS_QUESTIONS: JevQuestions = tsQuestionSet('context-pruning');
 
-/** Point "ralph-verdict" (ticket 08): Noul over the completion claim. */
-const VERDICT_QUESTIONS: JevQuestions = tsQuestionSet('ralph-verdict');
-
 /**
  * Advisory points (ticket 12) — off/shadow only. Answers are context-only
  * and never gate behavior.
@@ -106,7 +103,6 @@ export const JUDGMENT_POINTS: Readonly<Record<JudgmentPointName, JudgmentPointDe
   }),
   'model-routing': defineJudgmentPoint({ name: 'model-routing', questions: MODEL_ROUTING_QUESTIONS, blocking: false }),
   'context-pruning': defineJudgmentPoint({ name: 'context-pruning', questions: STALENESS_QUESTIONS, blocking: false }),
-  'ralph-verdict': defineJudgmentPoint({ name: 'ralph-verdict', questions: VERDICT_QUESTIONS, blocking: true }),
   'learner-extraction': defineJudgmentPoint({
     name: 'learner-extraction',
     questions: LEARNER_EXTRACTION_QUESTIONS,

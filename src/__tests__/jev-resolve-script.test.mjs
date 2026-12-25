@@ -260,7 +260,7 @@ describe('point:shadow: a named shadow entry wins over all:active; the last entr
 
   it.each([
     ['all:active,content-rule-judge:shadow', { 'content-rule-judge': 'shadow', intent: 'off', 'model-routing': 'active' }],
-    ['all:active,compaction:active,context-pruning:off,intent:off,ralph-verdict:off,content-rule-judge:shadow', { 'content-rule-judge': 'shadow', intent: 'off', 'context-pruning': 'off', 'model-routing': 'active', 'simplifier-trigger': 'active' }],
+    ['all:active,compaction:active,context-pruning:off,intent:off,content-rule-judge:shadow', { 'content-rule-judge': 'shadow', intent: 'off', 'context-pruning': 'off', 'model-routing': 'active', 'simplifier-trigger': 'active' }],
     ['all:active,intent:off', { intent: 'off', 'content-rule-judge': 'active' }],
     ['all:active', { intent: 'off', 'content-rule-judge': 'active' }],
     ['all:active,compaction:shadow', { intent: 'off', 'model-routing': 'active' }],
@@ -300,8 +300,8 @@ describe('point:shadow: a named shadow entry wins over all:active; the last entr
     const state = (omcJev, point) => pointState(point, parseJevConfig(env(omcJev)));
     expect(state('all:active,content-rule-judge:shadow', 'content-rule-judge')).toBe('shadow');
     expect(state('all:active,content-rule-judge:shadow', 'model-routing')).toBe('active');
-    expect(state('all:active,compaction:active,context-pruning:off,intent:off,ralph-verdict:off,content-rule-judge:shadow', 'content-rule-judge')).toBe('shadow');
-    expect(state('all:active,compaction:active,context-pruning:off,intent:off,ralph-verdict:off,content-rule-judge:shadow', 'intent')).toBe('off');
+    expect(state('all:active,compaction:active,context-pruning:off,intent:off,content-rule-judge:shadow', 'content-rule-judge')).toBe('shadow');
+    expect(state('all:active,compaction:active,context-pruning:off,intent:off,content-rule-judge:shadow', 'intent')).toBe('off');
     expect(state('all:active,intent:off', 'intent')).toBe('off');
     // intent is retired (#5039): no entry, not even `all:active`, makes it run.
     expect(state('all:active', 'intent')).toBe('off');
@@ -334,13 +334,11 @@ describe('excerpt limit parity with the TS config contract', () => {
     [{ OMC_JEV_EXCERPT_CHARS: '512' }, 'intent'],
     [{ OMC_JEV_EXCERPT_CHARS: '512' }, 'learner-extraction'],
     [{ OMC_JEV_EXCERPT_CHARS: '512' }, 'content-rule-judge'],
-    [{ OMC_JEV_EXCERPT_CHARS: '512' }, 'ralph-verdict'],
     [{}, 'intent'],
     [{}, 'learner-extraction'],
     [{}, 'content-rule-judge'],
     [{ OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING: '12000' }, 'model-routing'],
     [{ OMC_JEV_EXCERPT_CHARS: '512', OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING: '12000' }, 'model-routing'],
-    [{ OMC_JEV_EXCERPT_CHARS: '512', OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING: '12000' }, 'ralph-verdict'],
     [{ OMC_JEV_EXCERPT_CHARS_SIMPLIFIER_TRIGGER: '300' }, 'simplifier-trigger'],
     [{ OMC_JEV_EXCERPT_CHARS: '512', OMC_JEV_EXCERPT_CHARS_CONTENT_RULE_JUDGE: '300' }, 'content-rule-judge'],
     [{ OMC_JEV_EXCERPT_CHARS: '512', OMC_JEV_EXCERPT_CHARS_LEARNER_EXTRACTION: '300' }, 'learner-extraction'],
@@ -395,7 +393,7 @@ describe('parseJevEnv plan mode (OMC_JEV_PLAN_MODE)', () => {
 describe('OMC_JEV_PROFILE: the script channel and the TS channel agree on every point', () => {
   // Every registered point: a point a later change adds joins the matrix without an edit here.
   const POINTS = JEV_POINT_NAMES;
-  const ALL_SHADOW = ['loop-continuation', 'model-routing', 'context-pruning', 'ralph-verdict', 'learner-extraction', 'simplifier-trigger', 'content-rule-judge'];
+  const ALL_SHADOW = ['loop-continuation', 'model-routing', 'context-pruning', 'learner-extraction', 'simplifier-trigger', 'content-rule-judge'];
   const PROFILES = [undefined, '', 'evidenced', 'all-shadow', 'minimal', 'off'];
   const OMC_JEV_VALUES = [
     undefined, '', 'off', 'all', 'all:active', 'all:off', 'intent:active', 'learner-extraction:off', 'learner-extraction:active',

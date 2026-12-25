@@ -11,7 +11,6 @@ export type JudgmentPointName =
   | 'loop-continuation'
   | 'model-routing'
   | 'context-pruning'
-  | 'ralph-verdict'
   | 'learner-extraction'
   | 'simplifier-trigger'
   | 'content-rule-judge';
