@@ -30,7 +30,7 @@ import {
   writeBundleDir,
 } from './bundle.js';
 import { buildMemoryBundle, collectElements, hasSkillLink, maskElement, skillPathOf } from './collect.js';
-import { importMemoryBundle, unreadableReason } from './import.js';
+import { blacklistRefusalOf, importMemoryBundle, unreadableReason } from './import.js';
 import { lintBundle } from './lint.js';
 
 export interface SyncOptions {
@@ -255,6 +255,12 @@ export async function syncMemory(options: SyncOptions): Promise<SyncReport> {
       const unreadable = unreadableReason(incoming);
       if (unreadable !== undefined) {
         report.rejected.push({ device: entry, reason: `unreadable: ${unreadable}` });
+        continue;
+      }
+      // The blacklist is checked on the whole bundle, dropped elements included, before any conflict copy is written.
+      const blacklisted = blacklistRefusalOf(options.projectRoot, incoming);
+      if (blacklisted !== undefined) {
+        report.rejected.push({ device: entry, reason: blacklisted });
         continue;
       }
       try {

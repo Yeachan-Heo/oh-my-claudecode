@@ -83,6 +83,18 @@ function assertBundleNotBlacklisted(projectRoot: string, elements: BundleElement
 }
 
 /**
+ * Why the blacklist refuses the bundle, or undefined when it does not. The sync asks before it writes any conflict copy.
+ */
+export function blacklistRefusalOf(projectRoot: string, files: Map<string, string>): string | undefined {
+  try {
+    assertBundleNotBlacklisted(projectRoot, elementsOf(files));
+    return undefined;
+  } catch (error) {
+    return (error as Error).message;
+  }
+}
+
+/**
  * The recall approval belongs to this device: a bundle does not carry it over, and a page keeps the approval it has here (a new page has none).
  */
 function withLocalRecall(frontmatter: WikiPageFrontmatter, live: WikiPageFrontmatter | null): WikiPageFrontmatter {

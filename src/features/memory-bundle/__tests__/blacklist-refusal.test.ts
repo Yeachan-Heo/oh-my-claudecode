@@ -1,6 +1,6 @@
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { getMemoryPath, loadProjectMemory } from '../../../hooks/project-memory/storage.js';
 import { getWikiDir, readPage, writePage } from '../../../hooks/wiki/storage.js';
@@ -11,6 +11,7 @@ import { restoreMemoryBackup, runMemoryBackup } from '../backup.js';
 import { buildMemoryBundle } from '../collect.js';
 import { importMemoryBundle } from '../import.js';
 import { type ImportItem, storeImported } from '../imported.js';
+import { syncMemory } from '../sync.js';
 import { note, tempDir, writeProjectMemory } from './test-helpers.js';
 
 const items: ImportItem[] = [
@@ -36,7 +37,7 @@ describe('import refused by the memory blacklist', () => {
   });
 
   it('refuses the whole watch import when one text is blacklisted, with no partial write', () => {
-    expect(() => storeImported(project, 'watch', items)).toThrow(/^BLACKLISTED:bl-[0-9a-f]{8}$/);
+    expect(() => storeImported(project, 'watch', items)).toThrow(/^BLACKLISTED:bl-[0-9a-f]{8} in import item import:watch:bbbbbbbbbbbb "bad page"$/);
     expect(existsSync(getWikiDir(project))).toBe(false);
     expect(existsSync(join(getOmcRoot(project), 'state', 'memory-import', 'watch.json'))).toBe(false);
   });
@@ -117,6 +118,37 @@ describe('bundle import with a blacklisted text', () => {
   });
 });
 
+describe('sync with a blacklisted text', () => {
+  let previous: string | undefined;
+
+  beforeEach(() => {
+    previous = process.env.OMC_MEMORY_GUARD;
+    process.env.OMC_MEMORY_GUARD = '1';
+  });
+
+  afterEach(() => {
+    if (previous === undefined) delete process.env.OMC_MEMORY_GUARD;
+    else process.env.OMC_MEMORY_GUARD = previous;
+  });
+
+  it('refuses a device bundle with a blacklisted text before it writes any conflict copy', async () => {
+    const source = tempDir('omc-blacklist-sync-src-');
+    await writeProjectMemory(source, [note(`note with ${FORBIDDEN} inside`, Date.UTC(2026, 11, 2))]);
+    const files = await buildMemoryBundle({ projectRoot: source, bundleId: 'blacklist-sync', now: AT });
+    const shared = tempDir('omc-blacklist-sync-shared-');
+    for (const [path, text] of files) {
+      mkdirSync(dirname(join(shared, 'other-device', path)), { recursive: true });
+      writeFileSync(join(shared, 'other-device', path), text);
+    }
+    const target = tempDir('omc-blacklist-sync-dst-');
+    await writeProjectMemory(target, [note('local note')]);
+    addBlacklistEntry(target, { pattern: FORBIDDEN, kind: 'substring', reason: 'test' });
+    const report = await syncMemory({ projectRoot: target, dir: shared, pull: true, push: false, now: AT });
+    expect(report.rejected).toEqual([expect.objectContaining({ device: 'other-device', reason: expect.stringMatching(/^BLACKLISTED:bl-/) })]);
+    expect(existsSync(join(getOmcRoot(target), 'state', 'memory-sync', 'conflicts'))).toBe(false);
+  });
+});
+
 describe('snapshot restore with a blacklisted text', () => {
   let previous: string | undefined;
 
@@ -141,6 +173,28 @@ describe('snapshot restore with a blacklisted text', () => {
     await expect(restoreMemoryBackup({ projectRoot: project, name: snap.name })).rejects.toThrow(/BLACKLISTED:bl-/);
     expect(stateOf(project)).toBe(before);
     expect(readdirSync(join(getOmcRoot(project), 'backups', 'memory')).some((name) => name.startsWith('pre-restore-'))).toBe(false);
+  });
+
+  it('restores a generated wiki log that holds a text the sweep left in it', async () => {
+    const project = tempDir('omc-blacklist-restore-log-');
+    await writeProjectMemory(project, [note('clean note')]);
+    mkdirSync(getWikiDir(project), { recursive: true });
+    writeFileSync(join(getWikiDir(project), 'log.md'), `ingested ${FORBIDDEN}\n`);
+    const snap = runMemoryBackup({ projectRoot: project, now: AT });
+    addBlacklistEntry(project, { pattern: FORBIDDEN, kind: 'substring', reason: 'test' });
+    process.env.OMC_MEMORY_GUARD = '1';
+    await restoreMemoryBackup({ projectRoot: project, name: snap.name });
+    expect(readFileSync(join(getWikiDir(project), 'log.md'), 'utf8')).toContain(FORBIDDEN);
+  });
+
+  it('names the snapshot file that holds the blacklisted text', async () => {
+    const project = tempDir('omc-blacklist-restore-file-');
+    await writeProjectMemory(project, [note('clean note')]);
+    writePage(project, page('kept.md', `kept ${FORBIDDEN} text\n`));
+    const snap = runMemoryBackup({ projectRoot: project, now: AT });
+    addBlacklistEntry(project, { pattern: FORBIDDEN, kind: 'substring', reason: 'test' });
+    process.env.OMC_MEMORY_GUARD = '1';
+    await expect(restoreMemoryBackup({ projectRoot: project, name: snap.name })).rejects.toThrow(/BLACKLISTED:bl-.*snapshot file .*kept\.md/);
   });
 });
 

@@ -117,7 +117,13 @@ export function storeImported(projectRoot: string, provider: string, items: Impo
   const unchanged = items.length - pending.length;
   if (pending.length === 0) return { written: 0, unchanged };
   // Before the first write: one text on the blacklist refuses every pending item.
-  for (const item of pending) assertNotBlacklisted(projectRoot, [item.title, item.content]);
+  for (const item of pending) {
+    try {
+      assertNotBlacklisted(projectRoot, [item.title, item.content]);
+    } catch (error) {
+      throw new Error(`${(error as Error).message} in import item ${item.source} "${item.title}"`);
+    }
+  }
   const now = new Date().toISOString();
   withWikiLock(projectRoot, () => {
     for (const item of pending) {
