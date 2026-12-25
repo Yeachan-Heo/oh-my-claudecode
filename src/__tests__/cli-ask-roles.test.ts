@@ -44,6 +44,28 @@ function advisorPrompt(): string {
   return argv[argv.length - 1];
 }
 
+describe('omc ask --agent-prompt reads a role from $CODEX_HOME/prompts when the user has the file', () => {
+  it('a user prompt file replaces the package role of the same name', async () => {
+    process.env.CODEX_HOME = join(work, 'codex-home');
+    mkdirSync(join(process.env.CODEX_HOME, 'prompts'), { recursive: true });
+    writeFileSync(join(process.env.CODEX_HOME, 'prompts', 'executor.md'), 'USER-EXECUTOR-ROLE');
+
+    await askCommand(['claude', '--agent-prompt', 'executor', 'zadanie']);
+
+    expect(advisorPrompt()).toBe('USER-EXECUTOR-ROLE\n\nzadanie');
+  });
+
+  it('a user prompt file with a role name the package lacks is used', async () => {
+    process.env.CODEX_HOME = join(work, 'codex-home');
+    mkdirSync(join(process.env.CODEX_HOME, 'prompts'), { recursive: true });
+    writeFileSync(join(process.env.CODEX_HOME, 'prompts', 'my-reviewer.md'), 'MY-REVIEWER-ROLE');
+
+    await askCommand(['claude', '--agent-prompt', 'my-reviewer', 'zadanie']);
+
+    expect(advisorPrompt()).toBe('MY-REVIEWER-ROLE\n\nzadanie');
+  });
+});
+
 describe('omc ask --agent-prompt takes role text from the package', () => {
   it('a repository scope file and prompts directory cannot supply the role text', async () => {
     mkdirSync(join(projectDir, '.omx'));

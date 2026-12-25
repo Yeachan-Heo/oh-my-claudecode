@@ -81,6 +81,17 @@ export function getPackageRoot(): string {
   }
 }
 
+/** The directory of a role prompt: $CODEX_HOME/prompts when it holds the role's file, else the package agents. */
+function resolveAskPromptsDir(role: string | undefined, packageRoot: string, env: NodeJS.ProcessEnv): string {
+  const codexHome = env.CODEX_HOME?.trim();
+  const normalizedRole = role?.trim().toLowerCase();
+  if (codexHome && normalizedRole && SAFE_ROLE_PATTERN.test(normalizedRole)
+    && existsSync(join(codexHome, 'prompts', `${normalizedRole}.md`))) {
+    return join(codexHome, 'prompts');
+  }
+  return join(packageRoot, 'agents');
+}
+
 async function resolveAgentPromptContent(role: string, promptsDir: string): Promise<string> {
   const normalizedRole = role.trim().toLowerCase();
   if (!SAFE_ROLE_PATTERN.test(normalizedRole)) {
@@ -260,7 +271,7 @@ export async function askCommand(args: string[]): Promise<void> {
 
   const packageRoot = getPackageRoot();
   const advisorScriptPath = resolveAskAdvisorScriptPath(packageRoot);
-  const promptsDir = join(packageRoot, 'agents');
+  const promptsDir = resolveAskPromptsDir(parsed.agentPromptRole, packageRoot, process.env);
 
   if (!existsSync(advisorScriptPath)) {
     throw new Error(`[ask] advisor script not found: ${advisorScriptPath}`);
