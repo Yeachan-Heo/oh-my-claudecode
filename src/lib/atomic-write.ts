@@ -490,6 +490,7 @@ export function atomicWriteFileSync(
   content: string | Uint8Array,
   hooks?: AtomicWriteHooks,
   operations?: AtomicWriteOperations,
+  requirePrivateMode = false,
 ): void {
   if (operations && (!filePath || path.basename(filePath) !== filePath || filePath === "." || filePath === "..")) throw new RangeError("contained atomic write requires a basename");
   const dir = path.dirname(filePath);
@@ -510,6 +511,9 @@ export function atomicWriteFileSync(
       : fsSync.openSync(tempPath, "wx", 0o600);
 
     const modeEnforced = privateModeEnforced(fd);
+    if (requirePrivateMode && !modeEnforced) {
+      throw new Error("atomic write target requires a filesystem that enforces 0600 mode");
+    }
 
     // Write content
     writeAllSync(fd, content, "atomic write");
@@ -812,9 +816,10 @@ export function atomicWriteJsonSync(
   data: unknown,
   hooks?: AtomicWriteHooks,
   operations?: AtomicWriteOperations,
+  requirePrivateMode = false,
 ): void {
   const jsonContent = JSON.stringify(data, null, 2);
-  atomicWriteFileSync(filePath, jsonContent, hooks, operations);
+  atomicWriteFileSync(filePath, jsonContent, hooks, operations, requirePrivateMode);
 }
 
 /**

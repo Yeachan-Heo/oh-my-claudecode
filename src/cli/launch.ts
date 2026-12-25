@@ -502,7 +502,7 @@ function reconcileRuntimeCredentials(
     Object.assign(mergedBaseCredentials, runtimeCandidate.fields);
   }
 
-  atomicWriteJsonSync(baseInspection.writePath ?? baseCredentialsPath, mergedBaseCredentials);
+  atomicWriteJsonSync(baseInspection.writePath ?? baseCredentialsPath, mergedBaseCredentials, undefined, undefined, true);
 }
 
 function swapRuntimeConfigDir(runtimeConfigDir: string, nextConfigDir: string): void {
