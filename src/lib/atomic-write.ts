@@ -142,10 +142,13 @@ function writeAllSync(
 const MODE_UNSUPPORTED_CODES = new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EINVAL"]);
 
 /**
- * Probe, right after this process created a temp file with mode 0600, whether the
- * filesystem enforces Unix modes. A chmod that leaves the mode unchanged proves it
- * does not; the caller then skips the 0600 check for this one file. A file that
- * already has mode 0600, or whose mode a chmod changed, keeps the check.
+ * Decide whether the filesystem enforces Unix modes for this temp file. A file already
+ * at mode 0600 keeps the check. Any other mode is probed with a chmod to 0600: when the
+ * chmod is refused with an unsupported-filesystem code, or leaves the mode unchanged,
+ * the filesystem does not enforce modes and the check is skipped for this file.
+ * When the chmod DOES change the mode, the filesystem enforces modes, so the mode we
+ * found was set after creation (by someone other than us). The probe restores that
+ * mode instead of keeping its repair, so the verification refuses the file.
  */
 function privateModeEnforced(fd: number): boolean {
   if (process.platform === "win32") return true;
@@ -157,7 +160,10 @@ function privateModeEnforced(fd: number): boolean {
     if (MODE_UNSUPPORTED_CODES.has((error as NodeJS.ErrnoException).code ?? "")) return false;
     throw error;
   }
-  return (Number(fsSync.fstatSync(fd).mode) & 0o777) !== before;
+  const after = Number(fsSync.fstatSync(fd).mode) & 0o777;
+  if (after === before) return false;
+  fsSync.fchmodSync(fd, before);
+  return true;
 }
 
 /**
