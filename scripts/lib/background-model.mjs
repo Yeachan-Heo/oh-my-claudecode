@@ -6,16 +6,15 @@
  * of scripts/lib/openai-compat-client.mjs. Without it (or with `claude`) the call goes to the claude child of
  * scripts/provider/lib/claude-child.cjs, as before. The text of the messages is masked before it leaves this process.
  */
-import { createRequire } from 'node:module';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { EndpointProfileError, isLocalEndpoint, keysFor, loadEndpointRegistry, poolOf } from './endpoint-profiles.mjs';
 import { ProviderCallError, complete } from './openai-compat-client.mjs';
 import { resolveOmcStateRoot } from './state-root.mjs';
+import { providerLib } from './provider-lib.mjs';
 
-const require = createRequire(import.meta.url);
-const { mask } = require('../provider/lib/redact.cjs');
-const { runClaudeChild } = require('../provider/lib/claude-child.cjs');
+const { mask } = providerLib('redact.cjs');
+const { runClaudeChild } = providerLib('claude-child.cjs');
 
 const BACKENDS = ['claude', 'endpoint'];
 
