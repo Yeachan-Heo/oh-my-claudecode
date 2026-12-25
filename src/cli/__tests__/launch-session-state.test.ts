@@ -1,4 +1,4 @@
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { delimiter, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -96,10 +96,33 @@ describe('omc launch keeps the session state written into the runtime config dir
     const rebuiltDir = prepareOmcLaunchConfigDir(profileDir);
 
     expect(lstatSync(join(rebuiltDir, 'history.jsonl')).isSymbolicLink()).toBe(true);
-    expect(readFileSync(join(profileDir, '.omc-session-data', 'history.jsonl'), 'utf-8')).toBe('first\n');
+    expect(readFileSync(join(profileDir, 'history.jsonl'), 'utf-8')).toBe('first\n');
   });
 
-  it('transcripts an older runtime dir holds move to the store once and keep their timestamps', () => {
+  it('session data the base lacks is created in the base dir and linked, with no store dir beside it', () => {
+    const profileDir = makeProfileDir({});
+    const runtimeDir = prepareOmcLaunchConfigDir(profileDir);
+
+    expect(existsSync(join(profileDir, '.omc-session-data'))).toBe(false);
+    expect(lstatSync(join(profileDir, 'projects')).isDirectory()).toBe(true);
+    expect(lstatSync(join(runtimeDir, 'projects')).isSymbolicLink()).toBe(true);
+    expect(readFileSync(join(profileDir, 'history.jsonl'), 'utf-8')).toBe('');
+    expect(lstatSync(join(runtimeDir, 'history.jsonl')).isSymbolicLink()).toBe(true);
+  });
+
+  it('history lines an older runtime dir has and the base history lacks are appended to the base history', () => {
+    const profileDir = makeProfileDir({});
+    writeFileSync(join(profileDir, 'history.jsonl'), 'a\n');
+    const runtimeDir = prepareOmcLaunchConfigDir(profileDir);
+    rmSync(join(runtimeDir, 'history.jsonl'), { force: true });
+    writeFileSync(join(runtimeDir, 'history.jsonl'), 'a\nb\n');
+
+    prepareOmcLaunchConfigDir(profileDir);
+
+    expect(readFileSync(join(profileDir, 'history.jsonl'), 'utf-8')).toBe('a\nb\n');
+  });
+
+  it('transcripts an older runtime dir holds move to the base once and keep their timestamps', () => {
     const profileDir = makeProfileDir({});
     const runtimeDir = prepareOmcLaunchConfigDir(profileDir);
     rmSync(join(runtimeDir, 'projects'), { force: true });
@@ -112,7 +135,7 @@ describe('omc launch keeps the session state written into the runtime config dir
     const rebuiltDir = prepareOmcLaunchConfigDir(profileDir);
 
     expect(lstatSync(join(rebuiltDir, 'projects')).isSymbolicLink()).toBe(true);
-    const stored = join(profileDir, '.omc-session-data', 'projects', 'p', 't.jsonl');
+    const stored = join(profileDir, 'projects', 'p', 't.jsonl');
     expect(readFileSync(stored, 'utf-8')).toBe('old\n');
     expect(statSync(stored).mtimeMs).toBe(past.getTime());
   });
@@ -131,6 +154,114 @@ describe('omc launch keeps the session state written into the runtime config dir
 
     expect(readFileSync(join(profileDir, 'projects', 'shared.jsonl'), 'utf-8')).toBe('base\n');
     expect(readFileSync(join(profileDir, 'projects', 'new.jsonl'), 'utf-8')).toBe('new\n');
+  });
+
+  // Loads launch with symbolic links refused, and hard links too when hardLinksRefused is set (Windows without privilege).
+  async function loadLaunchWithLinksRefused(hardLinksRefused: boolean): Promise<typeof import('../launch.js').prepareOmcLaunchConfigDir> {
+    vi.resetModules();
+    const actualFs = await vi.importActual<typeof import('fs')>('fs');
+    const refused = (): never => {
+      throw Object.assign(new Error('EPERM: operation not permitted'), { code: 'EPERM' });
+    };
+    vi.doMock('fs', () => ({
+      ...actualFs,
+      symlinkSync: vi.fn(refused),
+      ...(hardLinksRefused ? { linkSync: vi.fn(refused) } : {}),
+    }));
+    return (await import('../launch.js')).prepareOmcLaunchConfigDir;
+  }
+
+  it('session history is hard linked when symlinks are refused and survives two starts', async () => {
+    try {
+      const prepareWithoutSymlinks = await loadLaunchWithLinksRefused(false);
+      const profileDir = makeProfileDir({});
+      writeFileSync(join(profileDir, 'history.jsonl'), 'old\n');
+      const runtimeDir = prepareWithoutSymlinks(profileDir);
+      writeFileSync(join(runtimeDir, 'history.jsonl'), 'old\nfirst\n');
+
+      const rebuiltDir = prepareWithoutSymlinks(profileDir);
+
+      expect(readFileSync(join(profileDir, 'history.jsonl'), 'utf-8')).toBe('old\nfirst\n');
+      expect(statSync(join(rebuiltDir, 'history.jsonl')).ino).toBe(statSync(join(profileDir, 'history.jsonl')).ino);
+    } finally {
+      vi.doUnmock('fs');
+      vi.resetModules();
+    }
+  });
+
+  it('session history is copied into the runtime dir when symlinks and hard links are refused', async () => {
+    try {
+      const prepareWithoutLinks = await loadLaunchWithLinksRefused(true);
+      const profileDir = makeProfileDir({});
+      writeFileSync(join(profileDir, 'history.jsonl'), 'old\n');
+
+      const runtimeDir = prepareWithoutLinks(profileDir);
+
+      expect(readFileSync(join(runtimeDir, 'history.jsonl'), 'utf-8')).toBe('old\n');
+    } finally {
+      vi.doUnmock('fs');
+      vi.resetModules();
+    }
+  });
+
+  it.each(['plans', 'image-cache', 'usage-data'])('session %s written during a session survives a relaunch', (name) => {
+    const profileDir = makeProfileDir({});
+    const runtimeDir = prepareOmcLaunchConfigDir(profileDir);
+    rmSync(join(runtimeDir, name), { force: true });
+    mkdirSync(join(runtimeDir, name));
+    writeFileSync(join(runtimeDir, name, 'session.json'), 'kept\n');
+
+    prepareOmcLaunchConfigDir(profileDir);
+
+    expect(readFileSync(join(profileDir, name, 'session.json'), 'utf-8')).toBe('kept\n');
+  });
+
+  it('a session file that vanishes while it is copied is skipped alone and its siblings are kept', async () => {
+    const profileDir = makeProfileDir({});
+    const runtimeDir = prepareOmcLaunchConfigDir(profileDir);
+    rmSync(join(runtimeDir, 'projects'), { force: true });
+    mkdirSync(join(runtimeDir, 'projects', 'p'), { recursive: true });
+    writeFileSync(join(runtimeDir, 'projects', 'p', 'gone.jsonl'), 'gone\n');
+    writeFileSync(join(runtimeDir, 'projects', 'p', 'kept.jsonl'), 'kept\n');
+    vi.resetModules();
+    const actualFs = await vi.importActual<typeof import('fs')>('fs');
+    vi.doMock('fs', () => ({
+      ...actualFs,
+      copyFileSync: (source: string, target: string) => {
+        if (source.endsWith('gone.jsonl')) {
+          throw Object.assign(new Error('ENOENT: no such file'), { code: 'ENOENT' });
+        }
+        return actualFs.copyFileSync(source, target);
+      },
+    }));
+
+    try {
+      const { prepareOmcLaunchConfigDir: prepareWithVanishingFile } = await import('../launch.js');
+      prepareWithVanishingFile(profileDir);
+
+      expect(readFileSync(join(profileDir, 'projects', 'p', 'kept.jsonl'), 'utf-8')).toBe('kept\n');
+      expect(existsSync(join(profileDir, 'projects', 'p', 'gone.jsonl'))).toBe(false);
+    } finally {
+      vi.doUnmock('fs');
+      vi.resetModules();
+    }
+  });
+
+  it('a profile written before sourceMcpServerNames existed takes the base server map over its runtime servers', () => {
+    const profileDir = makeProfileDir({ mcpServers: { base: { command: 'base-mcp' } } });
+    const runtimeDir = prepareOmcLaunchConfigDir(profileDir);
+    const runtimeJson = readJson(join(runtimeDir, '.claude.json'));
+    runtimeJson.mcpServers.session = { command: 'session-mcp' };
+    runtimeJson.mcpServers.gone = { command: 'gone-mcp' };
+    writeFileSync(join(runtimeDir, '.claude.json'), JSON.stringify(runtimeJson));
+    const profilePath = join(runtimeDir, '.omc-launch-profile.json');
+    const oldProfile = readJson(profilePath);
+    delete oldProfile.sourceMcpServerNames;
+    writeFileSync(profilePath, JSON.stringify(oldProfile));
+
+    const rebuiltDir = prepareOmcLaunchConfigDir(profileDir);
+
+    expect(readJson(join(rebuiltDir, '.claude.json')).mcpServers).toEqual({ base: { command: 'base-mcp' } });
   });
 
   it('an MCP server removed from the base config does not come back on relaunch', () => {
