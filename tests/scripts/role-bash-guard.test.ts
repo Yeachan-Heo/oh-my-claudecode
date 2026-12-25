@@ -14,6 +14,16 @@ describe('role Bash guard: brace expansion, gh and /tmp redirections', () => {
     expect(ro('find . "{-delete,-print}"')).toBe(true);
     expect(ro("find . -name '*.{ts,js}' -print")).toBe(true);
     expect(ro('grep -r foo src/*.{ts,js}')).toBe(true);
+    expect(ro('git diff --outpu{t,t}=pwn')).toBe(false);
+    expect(ro('git log --ou{tput=pwn,tput=pwn}')).toBe(false);
+    expect(ro('sort --outpu{t,t}=pwn src/a.ts')).toBe(false);
+    expect(ro('find . -delet{e,e}')).toBe(false);
+    expect(ro('find . -{delete,print}')).toBe(false);
+    expect(ro('uniq src/a.ts{,.bak}')).toBe(false);
+    expect(ro('ls {src,tests}')).toBe(true);
+    expect(ro('git diff HEAD -- {src,tests}')).toBe(true);
+    expect(ro('grep -n x {src,scripts}/a.ts')).toBe(true);
+    expect(ro('echo {1..3}')).toBe(true);
   });
 
   it('allows the gh pr and gh run reads, and refuses other gh subcommands', () => {
