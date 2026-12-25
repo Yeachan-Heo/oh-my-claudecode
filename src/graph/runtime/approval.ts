@@ -62,8 +62,9 @@ export function createStdinApprovalGate(
    */
   function getInterface(): ReadlineInterface {
     if (readlineInterface === null) {
-      readlineInterface = createInterface({ input: stream });
-      readlineInterface.on("line", (line: string) => {
+      const rl = createInterface({ input: stream });
+      readlineInterface = rl;
+      rl.on("line", (line: string) => {
         if (waitingReader !== null) {
           const reader = waitingReader;
           waitingReader = null;
@@ -72,7 +73,11 @@ export function createStdinApprovalGate(
           bufferedLines.push(line);
         }
       });
-      readlineInterface.on("close", () => {
+      rl.on("close", () => {
+        // releaseInterface closes the interface itself; that close is not the end of the stream.
+        if (readlineInterface !== rl) {
+          return;
+        }
         streamClosed = true;
         if (waitingReader !== null) {
           const reader = waitingReader;
@@ -82,6 +87,16 @@ export function createStdinApprovalGate(
       });
     }
     return readlineInterface;
+  }
+
+  /**
+   * Closes the interface after each answer. An open readline keeps the stream flowing and the process alive.
+   * The next prompt opens a new interface on the same stream.
+   */
+  function releaseInterface(): void {
+    const rl = readlineInterface;
+    readlineInterface = null;
+    rl?.close();
   }
 
   /** Resolves with the next line, or null when the stream hit EOF/closed. */
@@ -104,18 +119,22 @@ export function createStdinApprovalGate(
       process.stdout.write(
         `\n[approval] ${request.node_id}: ${request.prompt_text}\nApprove? [y/n] `,
       );
-      let answer = await readLine();
-      if (answer !== null) {
-        const parsed = parseAnswer(answer);
-        if (parsed !== null) {
-          return parsed;
+      try {
+        let answer = await readLine();
+        if (answer !== null) {
+          const parsed = parseAnswer(answer);
+          if (parsed !== null) {
+            return parsed;
+          }
+          // Unrecognized answer: re-prompt once, then default to denied.
+          process.stdout.write("Approve? [y/n] ");
+          answer = await readLine();
         }
-        // Unrecognized answer: re-prompt once, then default to denied.
-        process.stdout.write("Approve? [y/n] ");
-        answer = await readLine();
+        const retryParsed = answer === null ? null : parseAnswer(answer);
+        return retryParsed === "approved" ? "approved" : "denied";
+      } finally {
+        releaseInterface();
       }
-      const retryParsed = answer === null ? null : parseAnswer(answer);
-      return retryParsed === "approved" ? "approved" : "denied";
     },
   };
 }
