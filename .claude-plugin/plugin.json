@@ -38,6 +38,7 @@
     "./skills/autopilot/",
     "./skills/autoresearch/",
     "./skills/babysit/",
+    "./skills/bash-stats/",
     "./skills/beads/",
     "./skills/benchmark-checklist/",
     "./skills/blast-radius/",

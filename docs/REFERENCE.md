@@ -17,7 +17,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-- [Skills (194 Total)](#skills-194-total)
+- [Skills (195 Total)](#skills-195-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -1741,7 +1741,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (194 Total)
+## Skills (195 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -1771,6 +1771,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `autopilot`               | Full autonomous execution from idea to working code                            | `/oh-my-claudecode:autopilot`               |
 | `autoresearch`            | Stateful evaluator-driven improvement loop                                     | `/oh-my-claudecode:autoresearch`            |
 | `babysit`                 | Drive an open PR to merge-ready: watch-pr verdicts, fix CI, address comments; never merges | `/oh-my-claudecode:babysit`       |
+| `bash-stats`              | Show the tool-result compression savings (`omc compress stats`); manual only                  | `/oh-my-claudecode:bash-stats`    |
 | `beads`                   | Persistent task memory with the bd tracker for multi-session work, dependencies and compaction recovery | `/oh-my-claudecode:beads`        |
 | `benchmark-checklist`     | Vet a measured speedup or regression before reporting or acting on it          | `/oh-my-claudecode:benchmark-checklist`     |
 | `blast-radius`            | Map what a change could break beyond the diff; prove safety by running code     | `/oh-my-claudecode:blast-radius`            |
@@ -1984,6 +1985,7 @@ Most installed skills are exposed as `/oh-my-claudecode:<registered-name>`. The 
 | `/oh-my-claudecode:brainstorm <topic> [--team]`          | Explore one idea through questions and export the session; `--team` adds a multi-provider round |
 | `/oh-my-claudecode:bro`                                  | Restate the last message in plain language                                                    |
 | `/oh-my-claudecode:babysit <PR>`                         | Drive an open PR to merge-ready; watch verdicts, fix CI, never merges                          |
+| `/oh-my-claudecode:bash-stats`                           | Show the tool-result compression savings; manual only                                         |
 | `/oh-my-claudecode:beads [task or command]`             | Track multi-session work in bd: ready tasks, claims, compaction recovery, Dolt conflicts       |
 | `/oh-my-claudecode:benchmark-checklist`                  | Vet a measured number before reporting or acting on it                                        |
 | `/oh-my-claudecode:cancel [--force] [--all]`            | Cancel current-session modes; `--force` skips graceful waits, `--all` explicitly selects all sessions |
@@ -2484,11 +2486,18 @@ User rules come first, and the first matching rule applies to a result. A rule m
 
 Methods: `ansi` (strips colour codes), `dedup` (collapses repeated lines), `grep-group` (writes the path of a run of search hits once), `cap` (`{"head": n, "tail": n}`, keeps the first and last lines), `errors-only` (a regex; when no line matches, the rule changes nothing and the filter and the generic cut run). A rule with `"passthrough": true` and no chain leaves the result unchanged.
 
+Stage methods ported from rtk (Apache-2.0): `replace` (`[{"pattern", "replacement"}]`), `match_output` (`[{"pattern", "message"}]`; the first match replaces the whole result), `strip_lines_matching` and `keep_lines_matching` (lists of regexes), `truncate_lines_at` (characters per line), `tail_lines`, `max_lines` (each names the lines it cuts by one `[… N lines elided …]` line), `on_empty` (a message for an empty result). A chain lists the rtk stages in the rtk order: `ansi`, `replace`, `match_output`, the line filter, `truncate_lines_at`, `tail_lines`, `max_lines`, `on_empty`. A regex of a rule with a nested quantifier (such as `(a+)+`) is refused. A rule may carry `tests` (`[{"name", "input", "expected"}]`) for `omc compress rules test`.
+
+Fifteen command rules ported from rtk run as command filters: `gcc`, `pre-commit`, `uv-sync`, `poetry-install`, `nx`, `biome`, `oxlint`, `ty`, `basedpyright`, `yamllint`, `markdownlint`, `hadolint`, `df`, `du`, `ps` (`scripts/lib/command-filters/rules/`). Each file names its rtk source.
+
 Commands:
 
 - `omc compress rules validate` checks both files. Exit 1 names the rule and the method or key that fails.
+- `omc compress rules test [--rule <id>]` runs the tests of the built-in, user and trusted project rules. Exit 1 names the rule and the test that fails.
 - `omc compress rules explain "<command>"` prints the rule that a Bash command matches.
 - `omc compress trust` shows the rules of the project file and, after a `yes` typed in an interactive terminal, trusts the file as it is now. Without a terminal it changes nothing; the model is told to ask the user to run it.
+- `omc compress stats --by day|week|month --csv` groups the savings by local day, by the Monday of the week or by month, as CSV.
+- `omc compress stats --discover [--json]` lists the Bash commands of this project's transcripts that no rule or filter cuts and whose result is 1 KiB or more, largest first. It takes only `--json`: with `--since`, `--by` or `--csv` it exits 1. A call without a result in its transcript is left out and counted on stderr; only when no call has a result does it count the savings-log rows with rule null instead.
 
 A saving row in `savings.jsonl` names the rule in its `rule` field, for example `project#1`.
 
