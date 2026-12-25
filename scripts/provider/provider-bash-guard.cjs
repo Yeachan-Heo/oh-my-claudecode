@@ -2291,7 +2291,7 @@ const COMMAND_TOOLS = new Set(['Bash', 'Monitor', 'PowerShell']);
 // directory, a .git component) is a denial. A word that starts with `-` is a parameter, not a path.
 const POWERSHELL_WRITE = /(?<![\w-])(?:set-content|add-content|out-file|clear-content|set-item|new-item|remove-item|copy-item|move-item|rename-item|tee-object|export-csv|export-clixml|sc|ac|ni|ri|rm|rd|rmdir|del|erase|cpi|cp|copy|mi|mv|move|ren|rni|tee|clc|si|expand-archive|start-bitstransfer)(?![\w-])|-outfile(?![\w-])|-destinationpath(?![\w-])|\[(?:system\.)?io\.file\]::(?:write|append|copy|move|delete|create|replace|open(?!read|text))|>/i;
 function powershellWriteReason(command, config) {
-  if (!POWERSHELL_WRITE.test(command.replace(/[\d*]*>>?\s*\$null\b/gi, ' '))) return null; // a stream sent to $null writes nothing
+  if (!POWERSHELL_WRITE.test(command.replace(/[\d*]*>>?\s*\$null\b/gi, ' ').replace(/[\d*]*>&\d+/g, ' '))) return null; // a stream sent to $null, or merged into another stream, writes nothing
   const text = command.replace(/\$\{HOME\}|\$env:(?:USERPROFILE|HOME)\b/gi, '$HOME').replace(/\\/g, '/');
   // Every word between separators is a candidate, and so is each quoted text whole, spaces included: `pwsh -c "Set-Content .git/x"` names its path inside the quotes.
   const quoted = (text.match(/"[^"]*"|'[^']*'|`[^`]*`/g) ?? []).map((q) => q.slice(1, -1));

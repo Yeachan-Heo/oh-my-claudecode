@@ -28,6 +28,11 @@ describe('PowerShell write forms', () => {
     expect(isDenied('Test-Path .git 2>$null')).toBe(false);
   });
 
+  it('a merge of streams (2>&1) does not make a read a write', () => {
+    expect(isDenied('Test-Path .git 2>&1')).toBe(false);
+    expect(isDenied('Set-Content .git\\hooks\\pre-commit x 2>&1')).toBe(true);
+  });
+
   it('denies a protected path given as the value of a -Name:value parameter', () => {
     expect(isDenied('Set-Content -Path:.git\\hooks\\pre-commit -Value x')).toBe(true);
     expect(isDenied('Copy-Item evil.sh -Destination:.git\\hooks\\pre-commit')).toBe(true);
