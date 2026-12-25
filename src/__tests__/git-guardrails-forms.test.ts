@@ -72,6 +72,8 @@ describe('git guardrails: destructive forms missing from the block list', () => 
     ['branch -c -f', 'git branch -c -f old main'],
     ['branch -mf', 'git branch -mf old main'],
     ['branch --force -m', 'git branch --force -m old main'],
+    ['printf -- without the option end', "printf -- 'git reset --hard' | bash"],
+    ['printf with a width and a string conversion', "printf '%-5s\\n' 'git reset --hard' | bash"],
   ];
 
   // -u takes the rest of its cluster as the upstream: the letters of origin/feature are not git branch -f flags.
@@ -86,6 +88,7 @@ describe('git guardrails: destructive forms missing from the block list', () => 
     'git branch -f --show-current',
     'git branch -f -l',
     'git branch -f -u main renamed',
+    'for f in a; do echo x; done | cat',
   ])('lets %s through', (command) => {
     expect(runGuard(command).status).toBe(0);
   });
@@ -93,5 +96,14 @@ describe('git guardrails: destructive forms missing from the block list', () => 
   it.each(refused)('[D01101, D01099, D01111] refuses %s (exit 2)', (_label, command) => {
     const r = runGuard(command);
     expect(r.status, `${command}: ${r.stderr}`).toBe(2);
+  });
+
+  // The format is repeated over 25 000 arguments: the expansion is refused once it passes 64 KiB, so it never grows to the full size.
+  it('refuses a 100 kB printf that repeats its format before a pipe to bash, within 2 seconds', () => {
+    const command = `printf '${'x'.repeat(50_000)}%s' ${'a '.repeat(25_000)}| bash`;
+    const started = Date.now();
+    const r = runGuard(command);
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(r.status, r.stderr).toBe(2);
   });
 });

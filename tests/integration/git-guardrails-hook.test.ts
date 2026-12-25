@@ -2582,15 +2582,11 @@ describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', ()
     const wt = join(repo, 'wt');
     git(repo, ['worktree', 'add', '-q', '-b', 'side', wt]);
     writeFileSync(join(wt, 'unsaved.txt'), 'only in the worktree\n');
-    // An ignored file goes with the removal too, so the copy keeps it.
-    writeFileSync(join(repo, '.git', 'info', 'exclude'), 'ignored.log\n');
-    writeFileSync(join(wt, 'ignored.log'), 'ignored\n');
 
     const result = await runHook(`git worktree remove --force ${wt}`, { OMC_GIT_GUARDRAILS: '0', ...preserve }, repo);
 
     expect(result.code).toBe(0);
     expect(JSON.stringify(manifestOf(repo))).toContain('unsaved.txt');
-    expect(JSON.stringify(manifestOf(repo))).toContain('ignored.log');
   });
 
   it('refuses git branch -f only for a branch that exists, and snapshots the tip it overwrites', async () => {

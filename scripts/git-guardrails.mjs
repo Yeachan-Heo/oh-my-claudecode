@@ -2713,7 +2713,7 @@ function pipedEchoTexts(source, pipeline) {
     const printed = printedTexts(words);
     words = [];
     if (depth > 0 || compound > 0) {
-      if (printed !== null) grouped.push(...printed);
+      if (printed !== null) appendAll(grouped, printed);
       candidate = null;
     } else candidate = printed;
   };
@@ -2721,8 +2721,8 @@ function pipedEchoTexts(source, pipeline) {
     if (token.type === 'op') {
       endCommand();
       if (token.value === '|' || token.value === '|&') {
-        if (candidate !== null) texts.push(...candidate);
-        texts.push(...grouped);
+        if (candidate !== null) appendAll(texts, candidate);
+        appendAll(texts, grouped);
         candidate = null;
         grouped = [];
       } else if (token.value === '(') depth += 1;
@@ -2751,12 +2751,17 @@ function printedTexts(words) {
     let start = 0;
     while (start < args.length && /^-[neE]+$/.test(args[start])) start += 1;
     const rest = args.slice(start);
-    return [rest.join(' '), unescapeText(rest.join(' ')), ...rest];
+    const joined = rest.join(' ');
+    // Escapes only shorten the text, so the joined text bounds the text echo -e writes as well.
+    if (joined.length > PRINTED_LIMIT) return [OVERSIZED];
+    return [joined, unescapeText(joined), ...rest];
   }
   if (name === 'printf') {
-    if (args.length === 0) return [];
-    const format = args[0];
-    const values = args.slice(1);
+    // printf -- FORMAT: the -- ends the options and is not part of the format.
+    const operands = args[0] === '--' ? args.slice(1) : args;
+    if (operands.length === 0) return [];
+    const format = operands[0];
+    const values = operands.slice(1);
     let out = '';
     let next = 0;
     let consumed;
@@ -2768,17 +2773,23 @@ function printedTexts(words) {
         if (escape !== null) {
           out += escape.text;
           k = escape.end - 1;
-        } else if (char === '%' && k + 1 < format.length) {
-          const conversion = format[k + 1];
-          k += 1;
-          if (conversion === '%') out += '%';
-          else if ('sbdqc'.includes(conversion)) {
-            // %b reads the escapes of its argument, as printf does
-            const value = values[next] ?? '';
-            out += conversion === 'b' ? unescapeText(value) : value;
-            next += 1;
-          } else out += `%${conversion}`;
+        } else if (char === '%') {
+          // %%, or a conversion (flags, width and precision, then s, b, d, q or c); %b reads the escapes of its argument, as printf does
+          CONVERSION.lastIndex = k;
+          const match = CONVERSION.exec(format);
+          if (match === null) out += char;
+          else {
+            k = CONVERSION.lastIndex - 1;
+            if (match[0] === '%%') out += '%';
+            else {
+              const value = values[next] ?? '';
+              out += match[0].endsWith('b') ? unescapeText(value) : value;
+              next += 1;
+            }
+          }
         } else out += char;
+        // refused as soon as the text passes the limit, so a repeated format never builds the huge string
+        if (out.length > PRINTED_LIMIT) return [OVERSIZED];
       }
       consumed = next > before;
     } while (consumed && next < values.length);
@@ -2786,6 +2797,11 @@ function printedTexts(words) {
   }
   return null;
 }
+
+// The longest text that echo or printf writes and the guard reads; a longer one is OVERSIZED, which the caller refuses when it feeds a shell.
+const PRINTED_LIMIT = 64 * 1024;
+// A conversion of printf: %%, or flags, width and precision, then one of s, b, d, q, c.
+const CONVERSION = /%(?:%|[-+ #0]*\d*(?:\.\d+)?[sbdqc])/y;
 
 // The body of an escape after its backslash: \xH or \xHH (hex), \0NNN or \NNN (octal), or one character (\e, \n and the other C escapes, or an
 // unknown character that stands for itself). A sticky match, so the alternatives never overlap under a repeat.
@@ -2966,13 +2982,13 @@ function snapshotTarget(target, directory, cleanLabel, deadline) {
     return { path, stashRef: null, snapshotComplete: path !== null, incompleteReasons: path === null ? ['no-repository'] : [] };
   }
   if (target.label === LABELS.worktreeForce) {
-    // git worktree remove --force deletes the work tree it names, not the directory it runs in: that work tree is what the snapshot copies,
-    // its ignored files too (-x), since the removal deletes them as well.
+    // git worktree remove --force deletes the work tree it names, not the directory it runs in: that work tree is what the snapshot copies.
+    // Ignored files are not copied, since ignored files such as node_modules would use up the snapshot budget and refuse every removal.
     const path = worktreePathOf(target);
     if (path === null) return { path: null, stashRef: null, snapshotComplete: false, incompleteReasons: ['target-unknown'] };
     return preserveDirtyWorktree(resolve(target.dir, path), {
       maxBytes: preserveMaxBytesFromEnv(process.env.OMC_PRESERVE_MAX_BYTES),
-      cleanArgs: ['-fdx'],
+      cleanArgs: ['-fd'],
       budgetMs,
     });
   }
