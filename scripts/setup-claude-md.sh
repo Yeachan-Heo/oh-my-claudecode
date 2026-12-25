@@ -326,10 +326,11 @@ install_reference_skill() {
     return 0
   fi
   cp "$source" "$SKILL_TARGET_PATH"
-  # The marker tells the installer that this copy is OMC's, so later installs update it instead of skipping it.
-  # The sha256 line lets later installs tell an unedited copy from one the user changed.
-  skill_sha256=$( (sha256sum "$SKILL_TARGET_PATH" || shasum -a 256 "$SKILL_TARGET_PATH") | cut -d' ' -f1)
-  printf 'omc-managed\nsha256:%s\n' "$skill_sha256" > "$(dirname "$SKILL_TARGET_PATH")/.omc-managed"
+  # The marker tells the installer that this copy is OMC's. Its digest line lets later installs tell an unedited copy
+  # from one the user changed. The digest is read from stdin with CRLF read as LF, the same form the installer uses.
+  if command -v sha256sum >/dev/null 2>&1; then digest_cmd="sha256sum"; else digest_cmd="shasum -a 256"; fi
+  skill_sha256=$(sed "s/$(printf '\r')\$//" < "$SKILL_TARGET_PATH" | $digest_cmd | cut -d' ' -f1)
+  printf 'omc-managed\n%s  SKILL.md\n' "$skill_sha256" > "$(dirname "$SKILL_TARGET_PATH")/.omc-managed"
   echo "Installed wiki skill to $SKILL_TARGET_PATH"
 }
 

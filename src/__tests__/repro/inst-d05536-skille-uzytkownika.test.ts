@@ -37,9 +37,9 @@ function skillMdHash(dir: string): string {
   return createHash('sha256').update(readFileSync(join(dir, 'SKILL.md'))).digest('hex');
 }
 
-// Writes the marker the way the installer does: the OMC line plus the hash of the SKILL.md it installed.
+// Writes the marker the way the installer does: the OMC line plus the digest of the SKILL.md it installed.
 function markInstalled(dir: string): void {
-  writeFileSync(join(dir, '.omc-managed'), `omc-managed\nsha256:${skillMdHash(dir)}\n`);
+  writeFileSync(join(dir, '.omc-managed'), `omc-managed\n${skillMdHash(dir)}  SKILL.md\n`);
 }
 
 function writeOmcSkill(name: string): string {

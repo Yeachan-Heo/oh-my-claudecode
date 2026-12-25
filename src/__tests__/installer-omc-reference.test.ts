@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync, readdirSync } from 'node:fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
+import { createHash } from 'node:crypto';
 
 vi.mock('fs', async () => {
   const actual = await vi.importActual<typeof import('fs')>('fs');
@@ -263,8 +264,9 @@ describe('installer bundled + standalone skill sync', () => {
   it('re-syncs bundled skills on repeated noPlugin installs so local skill edits can be validated', async () => {
     const installedSkillDir = join(claudeConfigDir, 'skills', 'ultragoal');
     mkdirSync(installedSkillDir, { recursive: true });
-    writeFileSync(join(installedSkillDir, 'SKILL.md'), 'name: ultragoal\n\nstale content\n');
-    writeFileSync(join(installedSkillDir, '.omc-managed'), 'omc-managed\n');
+    const staleSkill = 'name: ultragoal\n\nstale content\n';
+    writeFileSync(join(installedSkillDir, 'SKILL.md'), staleSkill);
+    writeFileSync(join(installedSkillDir, '.omc-managed'), `omc-managed\n${createHash('sha256').update(staleSkill).digest('hex')}  SKILL.md\n`);
 
     const installer = await loadInstallerWithEnv(claudeConfigDir, homeDir);
     const result = installer.install({

@@ -582,12 +582,13 @@ describe('Contract 10: installer manages stale OMC-created agents and skills', (
     const installerSource = readFileSync(join(REPO_ROOT, 'src', 'installer', 'index.ts'), 'utf-8');
     const targetCheck = installerSource.indexOf('targetStat = lstatSync(targetDir)');
     const collisionGuard = installerSource.indexOf('targetStat.isSymbolicLink() || !targetStat.isDirectory()');
-    const forceCopy = installerSource.indexOf('cpSync(sourceDir, targetDir, { recursive: true, force: true })');
-    const markerWrite = installerSource.indexOf('markSkillAsOmcManaged(targetDir)');
+    const forceCopy = installerSource.indexOf('installBundledSkillFiles(sourceDir, targetDir, log)');
+    const installFunction = installerSource.indexOf('function installBundledSkillFiles(');
+    const markerWrite = installerSource.indexOf('writeSkillMarker(targetDir, placed)');
     expect(targetCheck).toBeGreaterThanOrEqual(0);
     expect(collisionGuard).toBeGreaterThan(targetCheck);
     expect(forceCopy).toBeGreaterThan(collisionGuard);
-    expect(markerWrite).toBeGreaterThan(collisionGuard);
+    expect(markerWrite).toBeGreaterThan(installFunction);
   });
 
   it('install() overwrites existing agent files when force option is used', () => {
