@@ -2155,13 +2155,14 @@ function isUltragoalTerminalState(state, omcRoot) {
 function readSessionModeState(stateDir, mode, sessionId) {
   const filename = `${mode}-state.json`;
   const safeSessionId = isValidSessionId(sessionId) ? sessionId : '';
-  const candidates = safeSessionId
-    ? [join(stateDir, 'sessions', safeSessionId, filename), join(stateDir, filename)]
-    : [join(stateDir, filename)];
+  const scopedPath = safeSessionId ? join(stateDir, 'sessions', safeSessionId, filename) : '';
+  const candidates = safeSessionId ? [scopedPath, join(stateDir, filename)] : [join(stateDir, filename)];
   for (const statePath of candidates) {
     const state = readJsonFile(statePath);
     if (!state) continue;
-    if (safeSessionId && state.session_id && state.session_id !== safeSessionId) continue;
+    // A state in the session's own directory may omit session_id; any other state must name this session, so a repository
+    // state without one never blocks a session it does not name.
+    if (safeSessionId && (statePath !== scopedPath || state.session_id) && state.session_id !== safeSessionId) continue;
     return { state, path: statePath };
   }
   return { state: null, path: '' };
