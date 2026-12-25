@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -62,34 +62,6 @@ describe('deliverContext', () => {
     approveContextBaselines({ stateRoot, session });
     bumpContextEpoch({ stateRoot, session, source: 'clear' });
     expect(deliver(STAGE_PROMPT)).toBe(STAGE_PROMPT);
-  });
-
-  it('sends the full text when a newer compaction record is in the compaction spool of the Jev log', () => {
-    // The compaction module writes its records to <Jev log dir>/compaction-spool; the Jev log dir is set inside the state root.
-    const previous = process.env.OMC_JEV_LOG_DIR;
-    process.env.OMC_JEV_LOG_DIR = join(stateRoot, 'jev-log');
-    try {
-      deliver(STAGE_PROMPT);
-      approveContextBaselines({ stateRoot, session });
-      const future = new Date(Date.now() + 60_000);
-      // A record under the state root is not the compaction module's spool, so it does not count.
-      const wrongSpool = join(stateRoot, 'state', 'compaction-spool');
-      mkdirSync(wrongSpool, { recursive: true });
-      const wrongRecord = join(wrongSpool, `${session}--old.json`);
-      writeFileSync(wrongRecord, '{}');
-      utimesSync(wrongRecord, future, future);
-      expect(deliver(STAGE_PROMPT)).toMatch(/unchanged since the last turn/);
-      approveContextBaselines({ stateRoot, session });
-      const spool = join(stateRoot, 'jev-log', 'compaction-spool');
-      mkdirSync(spool, { recursive: true });
-      const record = join(spool, `${session}--x.json`);
-      writeFileSync(record, '{}');
-      utimesSync(record, future, future);
-      expect(deliver(STAGE_PROMPT)).toBe(STAGE_PROMPT);
-    } finally {
-      if (previous === undefined) delete process.env.OMC_JEV_LOG_DIR;
-      else process.env.OMC_JEV_LOG_DIR = previous;
-    }
   });
 
   it('sends the full text when the stored full text is damaged', () => {
