@@ -15,6 +15,11 @@ const telegram = vi.hoisted(() => ({
   responseBody: JSON.stringify({ ok: true, result: { message_id: 7 } }),
 }));
 
+vi.mock("../../lib/presence.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../lib/presence.js")>()),
+  readScreenLock: () => ({ state: "unlocked" }),
+}));
+
 vi.mock("https", async () => {
   const { EventEmitter } = await import("events");
   return {
@@ -434,9 +439,7 @@ describe("notifyCommand", () => {
     registerPlatform({ id: "pair-chat", send: async () => ({ platform: "pair-chat", success: true }) });
     const paths = pairingPaths("pair-chat");
     try {
-      const issued = issuePairingCode("pair-chat", "alice", paths);
-      if (!issued) throw new Error("pairing code was not issued");
-      const { code } = issued;
+      const { code } = issuePairingCode("pair-chat", "alice", paths)!;
 
       await notifyCommand().parseAsync(["pair", "approve", "pair-chat", code], { from: "user" });
 

@@ -157,8 +157,7 @@ describe("pairing limits and adapters", () => {
   });
 
   it("refuses a code older than one hour and writes no allow file", () => {
-    const issued = issuePairingCode("fake-chat", "alice", paths, 0);
-    if (!issued) throw new Error("pairing code was not issued");
+    const issued = issuePairingCode("fake-chat", "alice", paths, 0)!;
 
     expect(approvePairing("fake-chat", issued.code, paths, 60 * 60 * 1000 + 1).ok).toBe(false);
     expect(existsSync(paths.allowFile)).toBe(false);
