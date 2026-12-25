@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { wakeCommandGateway } from '../../openclaw/dispatcher.js';
@@ -12,14 +12,16 @@ describe('[D01475, D118-N2] OpenClaw command gate: placeholder inside double quo
       const out = join(dir, 'out.txt');
       const pwned = join(dir, 'pwned');
       const text = `$(touch ${pwned})`;
-      await wakeCommandGateway(
+      const result = await wakeCommandGateway(
         'gateway',
         { type: 'command', command: `printf '%s' "{{text}}" > ${out}` } as never,
         { text },
         undefined,
       );
+      // A quoted placeholder is refused (#6004): a value expanded inside quotes would run in a nested shell such as `ssh host "cmd {{text}}"`.
+      expect(result.success).toBe(false);
       expect(existsSync(pwned), 'the substitution ran').toBe(false);
-      expect(readFileSync(out, 'utf8')).toBe(text);
+      expect(existsSync(out), 'the command ran').toBe(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
