@@ -81,3 +81,73 @@ describe("validate.sh sealed-file check with an improve worktree", () => {
     expect(r.stderr).toContain("--base is not a commit");
   });
 });
+
+describe("validate.sh sealed-file check: renames, untracked files and unusual names", () => {
+  const root = mkdtempSync(join(tmpdir(), "si-validate-paths-"));
+  let counter = 0;
+
+  afterAll(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  // A fresh repo with a sealed file and a sealed directory. Returns the baseline commit and a settings file.
+  function setup(sealedFiles: string[] = ["sealed.txt", "sealed/"]): { wt: string; base: string; settings: string } {
+    counter += 1;
+    const wt = join(root, `wt-${counter}`);
+    mkdirSync(join(wt, "sealed"), { recursive: true });
+    git(wt, "init", "-q", "-b", "main");
+    commitFile(wt, "sealed.txt", "v0\n");
+    commitFile(wt, "sealed/a.txt", "v0\n");
+    commitFile(wt, "other.txt", "v0\n");
+    const base = git(wt, "rev-parse", "HEAD");
+    const settings = join(root, `settings-${counter}.json`);
+    writeFileSync(settings, JSON.stringify({ sealed_files: sealedFiles }));
+    return { wt, base, settings };
+  }
+
+  it("rejects a committed rename of a sealed file", () => {
+    const { wt, base, settings } = setup();
+    git(wt, "mv", "sealed.txt", "moved.txt");
+    git(wt, "commit", "-q", "-m", "rename sealed file");
+    const r = validate(wt, settings, "--base", base);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("sealed.txt");
+  });
+
+  it("rejects an untracked file under a sealed directory", () => {
+    const { wt, base, settings } = setup();
+    writeFileSync(join(wt, "sealed", "new.txt"), "x\n");
+    const r = validate(wt, settings, "--base", base);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("sealed/new.txt");
+  });
+
+  it("passes an ordinary change to an unsealed file", () => {
+    const { wt, base, settings } = setup();
+    commitFile(wt, "other.txt", "v1\n");
+    const r = validate(wt, settings, "--base", base);
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain("Sealed file check passed (1 modified, none sealed)");
+  });
+
+  it("passes an unsealed untracked file whose name has a space and a newline", () => {
+    const { wt, base, settings } = setup();
+    writeFileSync(join(wt, "odd name\nfile.txt"), "x\n");
+    const r = validate(wt, settings, "--base", base);
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain("Sealed file check passed (1 modified, none sealed)");
+  });
+
+  it("detects sealed files whose names have a space or a newline", () => {
+    const { wt, base, settings } = setup(["my sealed.txt", "odd\nsealed.txt"]);
+    commitFile(wt, "my sealed.txt", "v1\n");
+    const spaced = validate(wt, settings, "--base", base);
+    expect(spaced.status).toBe(1);
+    expect(spaced.stderr).toContain("my sealed.txt");
+
+    commitFile(wt, "odd\nsealed.txt", "v1\n");
+    const newline = validate(wt, settings, "--base", base);
+    expect(newline.status).toBe(1);
+    expect(newline.stderr).toContain("odd\nsealed.txt");
+  });
+});

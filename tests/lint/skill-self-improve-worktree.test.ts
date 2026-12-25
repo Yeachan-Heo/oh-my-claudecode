@@ -26,8 +26,7 @@ describe("self-improve worktree, merge and trust doc-lint", () => {
   });
 
   it(`${SKILL_PATH}: records the pre-merge SHA in the improve worktree`, () => {
-    expect(SKILL).toContain("Any resume with non-null `pre_merge_sha`");
-    expect(SKILL).toContain("`git -C <old improve_wt> reset --hard {pre_merge_sha}`");
+    expect(SKILL).toContain("Non-null `pre_merge_sha`: `git -C {repo_path}/worktrees/{owner}_improve reset --hard {pre_merge_sha}`");
     expect(SKILL).toContain("worktrees/{session_id}_improve");
     expect(SKILL).toContain("pre_merge_sha=$(git -C {improve_wt} rev-parse HEAD)");
     expect(SKILL).toContain("git -C {improve_wt} merge --abort");
@@ -45,7 +44,8 @@ describe("self-improve worktree, merge and trust doc-lint", () => {
   it(`${SKILL_PATH}: limits cleanup to this session's worktrees`, () => {
     expect(SKILL).toContain("worktrees/{session_id}_round_*` that does NOT belong");
     expect(SKILL).toContain("(this session only)");
-    expect(SKILL).toContain("(Resumability, step 5)");
+    expect(SKILL).toContain("Step 0 touches no other session's worktrees");
+    expect(SKILL).toContain("Resumability step 5, after an explicit yes");
     expect(SKILL.indexOf("Takeover first if the saved `session_id` differs")).toBeGreaterThan(-1);
     expect(SKILL.indexOf("Takeover first if the saved")).toBeLessThan(SKILL.indexOf("Persist `goal_slug`, `session_id` and `improve_wt`"));
     expect(SKILL).toContain("state_read(mode='self-improve', session_id=<old>)");
@@ -53,6 +53,17 @@ describe("self-improve worktree, merge and trust doc-lint", () => {
     expect(SKILL).toContain("Age alone never suffices");
     expect(SKILL).toContain("stopped in Step 7 or 8");
     expect(SKILL).not.toContain("Otherwise that session is dead");
+  });
+
+  it(`${SKILL_PATH}: asks about a takeover before any reset, and does not trust improve_wt from state`, () => {
+    const check = SKILL.indexOf("**Takeover check**");
+    const apply = SKILL.indexOf("**Apply the saved state**");
+    const reset = SKILL.indexOf("Non-null `pre_merge_sha`: `git -C {repo_path}/worktrees/{owner}_improve reset");
+    expect(check).toBeGreaterThan(-1);
+    expect(check).toBeLessThan(apply);
+    expect(apply).toBeLessThan(reset);
+    expect(SKILL).toContain("`improve_wt` from state is not trusted");
+    expect(SKILL).toContain("git -C {repo_path} worktree list --porcelain");
   });
 
   it(`${SKILL_PATH}: takes the session id from the host, with a Bash fallback`, () => {

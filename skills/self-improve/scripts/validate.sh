@@ -170,11 +170,13 @@ check_sealed_files() {
         return 0
     fi
 
-    local modified_files_str=""
+    # Baseline: the commit the experiment branched from; without --worktree, HEAD.
+    # `git diff <commit>` compares that commit with the working tree, so staged and unstaged changes are included.
+    local base_commit="HEAD"
     if [[ -n "${WORKTREE_PATH}" ]]; then
         # Find the correct baseline: the improvement branch this experiment branched from.
         # Try improve/* branches first, then fall back to main/master.
-        local base_commit="${BASE_SHA}"
+        base_commit="${BASE_SHA}"
         if [[ -n "${base_commit}" ]]; then
             git -C "${GIT_DIR}" rev-parse --verify -q "${base_commit}^{commit}" >/dev/null || { err "--base is not a commit: ${base_commit}"; exit 1; }
         else
@@ -186,51 +188,45 @@ check_sealed_files() {
             fi
             base_commit=$(git -C "${GIT_DIR}" merge-base HEAD "${improve_branch}" 2>/dev/null || echo "HEAD~1")
         fi
-        modified_files_str=$(git -C "${GIT_DIR}" diff --name-only "${base_commit}" 2>/dev/null || true)
-        local uncommitted
-        uncommitted=$(git -C "${GIT_DIR}" diff --name-only 2>/dev/null || true)
-        if [[ -n "${uncommitted}" ]]; then
-            modified_files_str="${modified_files_str}"$'\n'"${uncommitted}"
-        fi
-    else
-        modified_files_str=$(git -C "${GIT_DIR}" diff --name-only HEAD 2>/dev/null || true)
-        local staged
-        staged=$(git -C "${GIT_DIR}" diff --name-only --cached 2>/dev/null || true)
-        if [[ -n "${staged}" ]]; then
-            modified_files_str="${modified_files_str}"$'\n'"${staged}"
-        fi
     fi
 
-    if [[ -n "${modified_files_str}" ]]; then
-        modified_files_str=$(echo "${modified_files_str}" | sort -u)
-    fi
+    # NUL-separated so names with spaces or newlines survive. --no-renames lists both the old and the
+    # new name of a rename. ls-files adds untracked files, which git diff never lists.
+    local sealed_files=()
+    local sealed
+    while IFS= read -r -d '' sealed; do
+        sealed_files+=("${sealed}")
+    done < <(jq -j '.sealed_files[] + "\u0000"' "${SETTINGS}" 2>/dev/null)
 
-    if [[ -z "${modified_files_str}" ]]; then
-        ok "No modified files detected."
-        return 0
-    fi
-
-    violations=""
-    while IFS= read -r sealed; do
-        [[ -z "${sealed}" ]] && continue
-        while IFS= read -r modified; do
-            [[ -z "${modified}" ]] && continue
+    local changed=0 violations="" modified hit i
+    while IFS= read -r -d '' modified; do
+        changed=$((changed + 1))
+        for ((i = 0; i < ${#sealed_files[@]}; i++)); do
+            sealed="${sealed_files[$i]}"
+            hit=0
             if [[ "${sealed}" == */ ]]; then
-                [[ "${modified}" == "${sealed}"* ]] && violations="${violations} ${modified}"
-            else
-                [[ "${modified}" == "${sealed}" ]] && violations="${violations} ${modified}"
+                if [[ "${modified}" == "${sealed}"* ]]; then hit=1; fi
+            elif [[ "${modified}" == "${sealed}" ]]; then
+                hit=1
             fi
-        done <<< "${modified_files_str}"
-    done < <(jq -r '.sealed_files[]' "${SETTINGS}" 2>/dev/null)
+            if [[ ${hit} -eq 1 ]]; then
+                violations="${violations}"$'\n  '"${modified}"
+                break
+            fi
+        done
+    done < <({ git -C "${GIT_DIR}" diff --no-renames --name-only -z "${base_commit}" 2>/dev/null || true; git -C "${GIT_DIR}" ls-files --others --exclude-standard -z 2>/dev/null || true; })
 
     if [[ -n "${violations}" ]]; then
         err "Sealed file(s) were modified:${violations}"
         exit 1
     fi
 
-    local modified_count
-    modified_count=$(echo "${modified_files_str}" | wc -l | tr -d ' ')
-    ok "Sealed file check passed (${modified_count} modified, none sealed)."
+    if [[ ${changed} -eq 0 ]]; then
+        ok "No modified files detected."
+        return 0
+    fi
+
+    ok "Sealed file check passed (${changed} modified, none sealed)."
 }
 
 check_plan_schema() {
