@@ -43,9 +43,9 @@ const POWERSHELL_WRITE_ALIAS = new RegExp(`${COMMAND_START}(?:cpi|ac|sc|ni|mi|ri
 
 /**
  * A .NET write in PowerShell: a static method of System.IO that writes (`[IO.File]::OpenWrite(`, `::Create(`, `::Copy(`, `::WriteAllText(`), an instance
- * write (`.Write(`) or a constructor (`[IO.StreamWriter]::new(`, `New-Object IO.StreamWriter`). A bare word such as `writer` is not one.
+ * write (`.Write(`) or a constructor (`[IO.StreamWriter]::new(`, `New-Object IO.StreamWriter`). A bare word such as `writer` is not one. `Replace` counts only as a static `[IO.File]::Replace`, and `OpenRead` and `OpenText` are reads.
  */
-const DOTNET_WRITE = /(?:::|\.)(?:write|append|open|create|copy|move|delete|replace|setattributes)\w*\s*\(|\[(?:system\.)?io\.[\w.]+\]::new\s*\(|new-object\s+(?:-typename\s+)?(?:system\.)?io\.[\w.]+/i;
+const DOTNET_WRITE = /(?:::|\.)(?:write|append|open(?!read\b|text\b)|create|copy|move|delete|setattributes)\w*\s*\(|\[(?:system\.)?io\.file\]::replace\s*\(|\[(?:system\.)?io\.[\w.]+\]::new\s*\(|new-object\s+(?:-typename\s+)?(?:system\.)?io\.[\w.]+/i;
 
 // A script interpreter: its command takes the .NET write names as PowerShell does.
 const INTERPRETER_CALL = new RegExp(`${COMMAND_START}(?:python3?|ruby|perl|julia|php|lua|deno|bun|node|pwsh|powershell)(?![\\w-])`, 'i');
@@ -724,18 +724,34 @@ function leavesJournalRootsAlone(c, dirs, effectsDir) {
 function restoreMayReachJournal(c, dirs, effectsDir) {
   const subcommand = c.verb === 'git' ? c.args[gitSubcommandIndex(c)] : undefined;
   if (subcommand !== 'checkout' && !gitRestores(c)) return false;
-  if (subcommand === 'restore' && c.args.includes('--staged') && !c.args.includes('--worktree')) return false;
   if (c.args.some(readsPathspecFile)) return true;
   const roots = journalRoots(effectsDir);
   const effects = resolve(effectsDir);
   const pathspecs = subcommand === 'checkout' ? checkoutPathspecs(c, dirs, effectsDir) : gitPathspecs(c);
   return pathspecs.some((value) => value.startsWith(':') || dirs.some((dir) => {
     const text = readWord(value, dir);
-    if (text === undefined) return STATE_TEXT.test(value);
-    const target = resolve(dir, text);
-    return roots.has(target) || isWithin(effects, target) || [...roots].some((root) => isWithin(target, root));
+    if (text === undefined) return STATE_TEXT.test(value) || GLOB_CHARS.test(value);
+    if (GLOB_CHARS.test(text)) return globMayReachJournal(text, dir, roots, effects);
+    return pathHitsJournal(resolve(dir, text), roots, effects);
   }));
 }
+
+/** Whether a path is a journal root, a record below the journal, or a directory that holds a root or lies in the journal. */
+function pathHitsJournal(target, roots, effects) {
+  return roots.has(target) || isWithin(effects, target) || [...roots].some((root) => isWithin(target, root));
+}
+
+/**
+ * Whether a pathspec with a glob (`*`, `?`, `[`) may reach the journal. Git expands the glob in the directory that holds the pathspec's
+ * stable prefix, so the pathspec is clear only when that directory is clear and no `..` segment leaves it.
+ */
+function globMayReachJournal(text, dir, roots, effects) {
+  if (text.split(/[\\/]/).includes('..')) return true;
+  const stable = text.slice(0, text.search(GLOB_CHARS));
+  return pathHitsJournal(resolve(dir, stable.replace(/[^\\/]*$/, '')), roots, effects);
+}
+
+const GLOB_CHARS = /[*?[]/;
 
 /**
  * The pathspecs of a `git checkout`. The words after `--` are paths. Otherwise `-b`, `-B` and `--orphan` take a new branch name, and the
@@ -753,11 +769,11 @@ function checkoutPathspecs(c, dirs, effectsDir) {
 }
 
 /**
- * Whether the first positional word of a checkout is a path rather than a revision: `.`, a magic `:` pathspec, or a word that names an
+ * Whether the first positional word of a checkout is a path rather than a revision: `.`, a magic `:` pathspec, a glob (no branch name has one), or a word that names an
  * existing path, a journal directory or record, or a directory that holds a journal root.
  */
 function isCheckoutPath(word, dirs, effectsDir) {
-  if (word === '.' || word.startsWith(':')) return true;
+  if (word === '.' || word.startsWith(':') || GLOB_CHARS.test(word)) return true;
   const effects = resolve(effectsDir);
   const roots = journalRoots(effectsDir);
   return dirs.some((dir) => {

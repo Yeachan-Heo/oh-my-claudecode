@@ -33,12 +33,23 @@ describe('effect guard, git restore and checkout that may reach the journal', ()
     ['git checkout HEAD .'],
     ['git restore :/'],
     ['git restore --worktree .'],
+    ['git restore --staged -W .'],
+    ['git restore --staged --worktr .'],
+    ['git restore -S -qW .'],
     ['git restore --pathspec-from-file=list.txt'],
     [`git checkout HEAD :(top)${RECORD}`],
     [`cd .omc && git checkout HEAD state/effects/000000000001.json`],
     [`git -C .omc checkout HEAD state/effects/000000000001.json`],
     [`git checkout HEAD ${RECORD}`],
     ['git restore .omc'],
+    ["git restore '*'"],
+    ["git restore -- '*.json'"],
+    ["git restore '.o*'"],
+    ["git restore '**/x'"],
+    ["git checkout '*'"],
+    ["git checkout '*.json'"],
+    ["git checkout -- '*'"],
+    ["git checkout HEAD '*.json'"],
   ])('refuses %s', (command) => {
     const { root, omc } = setup();
     expect(evaluateEffectGuard('Bash', { command }, omc, root)?.reason, command).toContain('effect journal record');
@@ -51,6 +62,9 @@ describe('effect guard, git restore and checkout that may reach the journal', ()
     ['git checkout HEAD src/a.ts'],
     ['git restore src/a.ts'],
     ['git restore --staged .'],
+    ['git restore --staged src/a.ts'],
+    ["git restore 'src/*.ts'"],
+    ["git checkout 'src/*.ts'"],
     ['git switch main'],
   ])('allows %s', (command) => {
     const { root, omc } = setup();
@@ -76,11 +90,24 @@ describe('effect guard, .NET file methods in PowerShell', () => {
   it.each([
     [`[System.IO.File]::Delete('${RECORD}')`],
     [`[System.IO.File]::Replace('${RECORD}','a','b')`],
+    [`[IO.File]::Replace('${RECORD}','a','b')`],
+    [`[System.IO.File]::OpenWrite('${RECORD}')`],
+    [`[IO.File]::Open('${RECORD}', 'Create')`],
     [`(Get-Item '${RECORD}').Delete()`],
     [`[System.IO.File]::Move('${RECORD}','x')`],
     [`[System.IO.File]::SetAttributes('${RECORD}', 'Normal')`],
   ])('refuses %s', (command) => {
     const { root, omc } = setup();
     expect(evaluateEffectGuard('PowerShell', { command }, omc, root)?.reason, command).toContain('effect journal record');
+  });
+
+  it.each([
+    [`[IO.File]::OpenRead('${RECORD}')`],
+    [`[IO.File]::OpenText('${RECORD}').ReadToEnd()`],
+    [`(Get-Content '${RECORD}' -Raw).Replace('a','b')`],
+    [`[regex]::Replace('${RECORD}','a','b')`],
+  ])('allows %s', (command) => {
+    const { root, omc } = setup();
+    expect(evaluateEffectGuard('PowerShell', { command }, omc, root), command).toBeUndefined();
   });
 });
