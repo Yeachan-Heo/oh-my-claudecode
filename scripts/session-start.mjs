@@ -107,14 +107,13 @@ try {
 /**
  * Entrypoints of Claude Code runs that no user reads: `claude -p` (print mode) reports `sdk-cli`, Agent SDK runs report `sdk-ts` or `sdk-py`, and the OMC helper that
  * runs `claude -p` for a session summary sets `session-summary`. The interactive CLI reports `cli`.
- * The SDK runs are left out of the startup extras on purpose: they are not the user's own session, so the star request and
- * the import pointer have no reader there.
+ * The SDK runs are left out of the startup extras on purpose: they are not the user's own session, so the import pointer has no reader there.
  */
 const HEADLESS_ENTRYPOINTS = new Set(['sdk-cli', 'sdk-ts', 'sdk-py', 'session-summary']);
 
 /**
  * A top-level session: neither a subagent, a team worker nor a headless run. The startup extras for the user's own session (the
- * star request and the queued import pointer) run only for it, so no other run takes or clears them.
+ * queued import pointer) run only for it, so no other run takes or clears them.
  */
 function isTopLevelSession(data) {
   return !data.agent_id && !data.agentId && !process.env.OMC_TEAM_WORKER && !HEADLESS_ENTRYPOINTS.has(process.env.CLAUDE_CODE_ENTRYPOINT);

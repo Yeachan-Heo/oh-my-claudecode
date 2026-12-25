@@ -5,7 +5,7 @@ description: "Desktop control through the qwen-cua-driver MCP server, opt-in wit
 
 # Computer Use
 
-Desktop control is off unless `OMC_COMPUTER=1` is set. The `qwen-cua-driver` server (`qwen-cua-driver mcp`, `CUA_DRIVER_PERMISSION_MODE=standard`) is added with `claude mcp add` and removed with `claude mcp remove`. The `omc gui` command was removed.
+Desktop control is off unless `OMC_COMPUTER=1` is set. The `qwen-cua-driver` server (`qwen-cua-driver mcp`, `CUA_DRIVER_PERMISSION_MODE=standard`) is added with `claude mcp add` and removed with `claude mcp remove`.
 
 ## Which tools count
 
