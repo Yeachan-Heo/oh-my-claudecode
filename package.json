@@ -46,6 +46,7 @@
     "scripts",
     "skills",
     "!skills/statechart/scripts/test/**",
+  "!skills/project-session-manager/tests/*.test.*",
     "templates",
     "docs",
     "!docs/jev/evidence/**",
