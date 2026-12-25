@@ -66,7 +66,6 @@ vi.mock('../tmux-session.js', async importOriginal => ({
 }));
 
 vi.mock('../model-contract.js', async (importOriginal) => ({
-  assertSandboxAllowsWorktreeFlow: vi.fn(),
   ...await importOriginal<typeof import('../model-contract.js')>(),
   resolveValidatedBinaryPath: (agentType?: string) => `/usr/bin/${agentType ?? 'claude'}`,
   resolveContainerRuntimeBinary: (runtime: string) => `/opt/omc/${runtime}`,
