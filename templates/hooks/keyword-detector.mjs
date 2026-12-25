@@ -453,7 +453,7 @@ function isGoverningHeader(line) {
   // The verb opens the sentence and stands right before the colon: "Please explain:".
   if (/^\s*(?:(?:please|can\s+you|could\s+you|would\s+you)[ ,]+)?(?:explain|describe|summari[sz]e|paraphrase|proofread|translate|rewrite)\s*[:：]\s*$/i.test(sentence)) return true;
   // Otherwise the verb must govern an instruction, example, prompt or text that closes the header ("Rewrite this example instruction:").
-  return /\b(?:explain|describe|summari[sz]e|paraphrase|proofread|translate|rewrite)\s+(?:(?:the|this|these|following|an?|each|that|those|my|your)\s+)*(?:[\p{L}-]+\s+){0,2}(?:instructions?|examples?|prompts?|text)(?:\s+below)?\s*[:：]\s*$/iu.test(sentence);
+  return /\b(?:explain|describe|summari[sz]e|paraphrase|proofread|translate|rewrite)\s+(?:(?:the|this|these|following|an?|each|that|those|my|your)\s+)*(?:example\s+)?(?:instructions?|examples?|prompts?|text)(?:\s+below)?\s*[:：]\s*$/iu.test(sentence);
 }
 function hasGoverningReferenceRequest(text) {
   if (/^\s*(?:пожалуйста[, ]+)?объясни(?:те)?(?!\p{L})/iu.test(text)) return true;
@@ -501,8 +501,10 @@ const REFERENCE_META_PATTERNS = [
 ];
 // Reported speech quotes an instruction only when its verb ends the clause right before the command:
 // «Он говорит: запусти ralph», «Коллега сказал, что нужно запустить ralph». Other clauses are ordinary text.
-const REPORTED_SPEECH_QUOTE = /(?<![\p{L}\p{N}_])(?:говор(?:ит|ят)|сказал[аи]?|написал[аи]?|пишет|пишут|напишет|советует|советуют|посоветовали)(?:те)?(?:\s*:|\s*,\s*что\s+(?:нужно|надо))/iu;
-const REPORTED_SPEECH_BEFORE_COMMAND = new RegExp(REPORTED_SPEECH_QUOTE.source + '\\s*$', 'iu');
+const REPORTED_SPEECH_QUOTE = /(?<![\p{L}\p{N}_])(?:говор(?:ит|ят)|сказал[аи]?|написал[аи]?|пишет|пишут|напишет|советует|советуют|посоветовали)(?:те)?(?:[ \t]*:|[ \t]*,[ \t]*что[ \t]+(?:нужно|надо))/iu;
+const REPORTED_SPEECH_BEFORE_COMMAND = new RegExp(REPORTED_SPEECH_QUOTE.source + '[ \\t]*$', 'iu');
+// The report's colon (or «что нужно») must be followed on the same line by a launch verb: the command itself.
+const REPORTED_SPEECH_COMMAND = new RegExp(REPORTED_SPEECH_QUOTE.source + '[ \\t]*[«"]?[ \\t]*(?:запус|включ|вруб|активир|используй|юзай|стартуй|начин|начни|подключ|давай)', 'iu');
 const REFERENCE_EXPLANATION_PATTERNS = [
   // Korean section labels (conclusion, features, example, summary, pros, cons, explanation). Only the
   // whitespace of the label's own line is skipped: every earlier line break is its own start position.
@@ -775,7 +777,7 @@ function looksLikeReferenceContent(text) {
 }
 
 function classifyReferenceContent(text) {
-  const hasReferenceMeta = REFERENCE_META_PATTERNS.some((pattern) => pattern.test(text)) || REPORTED_SPEECH_QUOTE.test(text);
+  const hasReferenceMeta = REFERENCE_META_PATTERNS.some((pattern) => pattern.test(text)) || REPORTED_SPEECH_COMMAND.test(text);
   const hasExplanationShape = REFERENCE_EXPLANATION_PATTERNS.some((pattern) => pattern.test(text));
   const hasAnyModeMention = countDistinctModeReferences(text) >= 1;
   const hasMultipleModeMentions = countDistinctModeReferences(text) >= 2;

@@ -607,6 +607,15 @@ const RU_BOUNDARY_CASES: [string, string[], string[]][] = [
   ['ты не можешь запустить autopilot, пока идут тесты, верно?', [], []],
   ['Почему вы не можете включить autopilot?', [], []],
   ['Зачем ты можешь включить autopilot?', [], []],
+  // Reported speech gates only a command on the same clause; a report with a line break or a question stays open.
+  ['Тестировщик написал:\n«кнопка не работает»\nautopilot почини кнопку', ['AUTOPILOT'], ['AUTOPILOT']],
+  ['Ревьюер сказал: слишком сложно. ralph: упрости модуль', ['RALPLAN'], ['RALPH']],
+  ['Компилятор пишет: undefined symbol. autopilot почини это', ['AUTOPILOT'], ['AUTOPILOT']],
+  ['Клиент пишет: всё падает.\nralph fix the crash', ['RALPLAN'], ['RALPH']],
+  // A help header governs only its own verb phrase before the colon.
+  ['Implement the ticket and summarize the changes as text:\nautopilot add rate limiting to the API', ['AUTOPILOT'], ['AUTOPILOT']],
+  ['Read the ticket, then rewrite the placeholder text:\nautopilot fix the signup form', ['AUTOPILOT'], ['AUTOPILOT']],
+  ['Make sure the tests pass and rewrite the README examples:\nautopilot do it', ['AUTOPILOT'], ['AUTOPILOT']],
 ];
 
 describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.mjs')])('Russian boundary table in %s', (script) => {
