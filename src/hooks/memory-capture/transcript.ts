@@ -30,7 +30,7 @@ const HOST_BLOCK = new RegExp(`<(${HOST_TAGS.join('|')})\\b[^>]*>[\\s\\S]*?</\\1
 /** A host block the host never closed (cut by the host or by a size limit): everything from its opening tag is host text. */
 const HOST_OPEN_TO_END = new RegExp(`<(${HOST_TAGS.join('|')})\\b[^>]*>[\\s\\S]*$`);
 
-/** Messages that start with one of these are notices of the host or the desktop app, not the user's words (as in hooks/jev-compaction.mjs). */
+/** Messages that start with one of these are notices of the host or the desktop app, not the user's words. */
 const NOT_USER_PREFIXES = [
   'Base directory for this skill:',
   'Caveat:',

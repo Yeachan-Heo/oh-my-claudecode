@@ -1187,20 +1187,6 @@ function formatUpdateNoticeForUser(updateInfo, options = {}) {
   return `[OMC UPDATE AVAILABLE] oh-my-claudecode v${latestVersion} is available (current: v${currentVersion}). ${action}`;
 }
 
-// The facts saved before a compaction (OMC_MEMORY_FLUSH=active, scripts/lib/memory-flush-restore.mjs) as a start block: the facts in their
-// session-restore frame, read but not confirmed. The caller commits it once the final context carries it. Advisory: null on any failure.
-async function readFactsRestoreClaim(source, sessionId) {
-  if (source !== 'compact' || !sessionId) return null;
-  try {
-    const { readMemoryFlushRestore } = await import(pathToFileURL(join(__dirname, 'lib', 'memory-flush-restore.mjs')).href);
-    const claim = readMemoryFlushRestore(process.env, homedir(), sessionId);
-    if (!claim) return null;
-    return { ...claim, full: `<session-restore kind="facts">\n\n${cleanBlock(claim.full)}\n\n</session-restore>\n\n---\n` };
-  } catch {
-    return null;
-  }
-}
-
 function buildSessionStartAdditionalContext(messages, isStable = null) {
   if (!Array.isArray(messages) || messages.length === 0) return '';
   return selectSessionStartSections(messages, isStable).join('\n');
@@ -1899,21 +1885,6 @@ async function checkHudInstallation(retryCount = 0) {
 }
 
 /**
- * Jev compaction bookkeeping (scripts/lib/jev-compaction-state.mjs). Loaded only when OMC_JEV
- * mentions the opt-in point `compaction`; any failure leaves session start unchanged.
- * Returns {context?, systemMessage?}.
- */
-async function jevCompactionAfterSessionStart(data, logDirOf, omcRoot, journal = false) {
-  if (!(process.env.OMC_JEV || '').includes('compaction')) return {};
-  try {
-    const { afterSessionStart } = await import(pathToFileURL(join(__dirname, 'lib', 'jev-compaction-state.mjs')).href);
-    return afterSessionStart(data, { logDir: process.env.OMC_JEV_LOG_DIR || logDirOf(), writers: contextText ?? undefined, omcRoot, journal }) || {};
-  } catch {
-    return {};
-  }
-}
-
-/**
  * Deprecation notice for OMC_AGENT_PREFLIGHT_CONTEXT_THRESHOLD. The setting was retired with
  * the agent-spawn preflight context gate and has no effect. Printed once per session here.
  * Returns the notice text or null when the variable is unset or blank.
@@ -1925,14 +1896,13 @@ function retiredAgentPreflightNotice(env = process.env) {
 
 /**
  * The session journal's block after a compaction (scripts/lib/session-journal.mjs, OMC_COMPACT_STATE=1), of the agent this SessionStart is for
- * (journalAgentOf: the transcript's or the SessionStart's agent, else the agent of the compaction record it claims). '' when the session has
+ * (journalAgentOf: the transcript's or the SessionStart's agent). '' when the session has
  * no rows; any failure leaves session start unchanged.
  */
 async function journalStateBlock(omcRoot, sessionId, data) {
   try {
     const { journalAgentOf, journalBlock } = await import(pathToFileURL(join(__dirname, 'lib', 'session-journal.mjs')).href);
-    const { claimedCompactionAgent } = await import(pathToFileURL(join(__dirname, 'lib', 'jev-compaction-state.mjs')).href);
-    return journalBlock(omcRoot, sessionId, journalAgentOf(data, claimedCompactionAgent(data)));
+    return journalBlock(omcRoot, sessionId, journalAgentOf(data));
   } catch {
     return '';
   }
@@ -2439,35 +2409,22 @@ async function main() {
           observationSessionStart(await resolveOmcStateRoot(rawDirectory), data.source, noWorkspaceSessionId);
         } catch { /* best-effort: session start goes on */ }
       }
-      // Jev compaction needs no workspace: a session outside a repository compacts too.
-      const compaction = await jevCompactionAfterSessionStart(data, () => join(unscopedOmcRoot, 'state', 'jev'), unscopedOmcRoot, journalText !== '');
       const guardMessage = await jevDeliveryGuardAtSessionStart(data);
-      const noWorkspaceMessage = boundMessages(cleanBlock([compaction.systemMessage, guardMessage].filter(Boolean).join('\n')));
+      const noWorkspaceMessage = boundMessages(cleanBlock([guardMessage].filter(Boolean).join('\n')));
       // validateCwd stops before HOME, which can itself be a checkout. Resolve
       // read-only advisory roots inside the workers, without redirecting cleanup.
       const advisories = await absorbedAdvisoryMessages({ directory: rawDirectory }, data.session_id || data.sessionId || '');
       // Finished media jobs live under the state root the media tool writes to, the one the workspace path resolves.
       const mediaBlock = isTopLevelSession(data) && mediaGroupEnabled() ? await mediaStartBlock(await resolveOmcStateRoot(rawDirectory)) : null;
-      const beforeMedia = [
-        outsidePendingBlock,
-        compaction.context ? cleanBlock(compaction.context) : '',
-        journalText && compaction.registryDue !== false ? cleanBlock(journalText) : '',
-        ...advisories,
-      ].filter(Boolean);
+      const beforeMedia = [outsidePendingBlock, journalText ? cleanBlock(journalText) : '', ...advisories].filter(Boolean);
       // The project references do not need a workspace: their clones are started here too (OMC_REFERENCES=1).
       const afterMedia = [await whatsNewNoticeMessage(), referencesMessage(rawDirectory)].filter(Boolean);
       // The media notice is delivered only when it fits the final context, as in the workspace path.
       const mediaDelivered = mediaBlock ? fitStartBlocks([...beforeMedia, ...afterMedia], [mediaBlock], resolveSessionStartContextBudget()) : [];
-      const noWorkspaceBlocks = [...beforeMedia, ...mediaDelivered, ...afterMedia];
-      // The facts before a compaction are fitted after the other blocks; their file is confirmed only once the final context carries them.
-      const factsClaim = await readFactsRestoreClaim(data.source, data.session_id || data.sessionId || '');
-      const factsDelivered = factsClaim ? fitStartBlocks(noWorkspaceBlocks, [factsClaim], resolveSessionStartContextBudget()) : [];
-      const noWorkspaceSections = [...noWorkspaceBlocks, ...factsDelivered];
+      const noWorkspaceSections = [...beforeMedia, ...mediaDelivered, ...afterMedia];
       const noWorkspaceIsStable = startStableFirstPredicate(unscopedOmcRoot);
       const additionalContext = buildSessionStartAdditionalContext(noWorkspaceSections, noWorkspaceIsStable);
       if (mediaDelivered.length > 0) commitDeliveredStartBlocks([mediaBlock], mediaDelivered, additionalContext);
-      // The facts file goes only when the whole block is in the final context: a block the budget cut keeps its file.
-      if (factsDelivered.length > 0 && additionalContext.includes(factsDelivered[0])) factsClaim.commit();
       recordStartFingerprintSafely(
         unscopedOmcRoot,
         data.session_id || data.sessionId || '',
@@ -2573,16 +2530,11 @@ async function main() {
     // The pending question's place among the messages. Its text is read after the occupancy probe below (see there).
     const pendingQuestionSlot = messages.length;
 
-    // Jev compaction (opt-in point `compaction`): move the hooks module's records to
-    // compaction.jsonl; after a compaction that used the built-in summary, add the work-state registry.
-    // Session journal (OMC_COMPACT_STATE=1, see scripts/lib/session-journal.mjs): after a compaction its block replaces the registry text.
-    // The block goes in only where the registry rule would have put the work state in (compaction.registryDue).
+    // Session journal (OMC_COMPACT_STATE=1, see scripts/lib/session-journal.mjs): after a compaction its block goes back into the context.
     const journalText = data.source === 'compact' && sessionId && process.env.OMC_COMPACT_STATE === '1'
       ? await journalStateBlock(omcRoot, sessionId, data)
       : '';
-    const compaction = await jevCompactionAfterSessionStart(data, () => join(omcRoot, 'state', 'jev'), omcRoot, journalText !== '');
-    if (compaction.context) messages.push(`<session-restore>\n\n${cleanBlock(compaction.context)}\n\n</session-restore>\n\n---\n`);
-    if (journalText && compaction.registryDue !== false) messages.push(`<session-restore>\n\n${cleanBlock(journalText)}\n\n</session-restore>\n\n---\n`);
+    if (journalText) messages.push(`<session-restore>\n\n${cleanBlock(journalText)}\n\n</session-restore>\n\n---\n`);
     // After /clear: the verdict of the last premise audit, shown once (session-audit-verdict.mjs writes the pointer).
     // The pointer is committed only after the complete block survives the final context budget (see below).
     let auditBlock = null;
@@ -2608,15 +2560,9 @@ async function main() {
         // The pointers are advisory.
       }
     }
-    // Facts saved before the compaction (OMC_MEMORY_FLUSH=active): the model's note of the session, one block of at most 1200 bytes, fitted like
-    // the handoff block, after the checkpoint restore and the compaction registry (no priority of its own). Its file is confirmed only when the whole block is in the final context (below).
-    const factsClaim = await readFactsRestoreClaim(data.source, sessionId);
-    const factsDelivered = factsClaim ? fitStartBlocks(messages, [factsClaim], resolveSessionStartContextBudget()) : [];
-    if (factsDelivered.length > 0) messages = [...messages, ...factsDelivered];
     // Opt-in task list (OMC_TASK_LIST=1): after a compaction or a resume the open tasks of this agent go back into the context, once.
     // The session journal's block, when it went in, carries the open tasks too.
-    let listLineAdded = (compaction.context || '').includes('Open tasks: ')
-      || (compaction.registryDue !== false && /^Open tasks:$/m.test(journalText));
+    let listLineAdded = /^Open tasks:$/m.test(journalText);
     if (process.env.OMC_TASK_LIST === '1' && (data.source === 'compact' || data.source === 'resume') && sessionId && !listLineAdded) {
       try {
         const lib = await import(pathToFileURL(join(__dirname, 'lib', 'jev-task-list.mjs')).href);
@@ -2646,7 +2592,6 @@ async function main() {
         // The pointer is advisory: session start goes on without it.
       }
     }
-    if (compaction.systemMessage) userMessages.push(cleanBlock(compaction.systemMessage));
     const guardMessage = await jevDeliveryGuardAtSessionStart(data);
     if (guardMessage) userMessages.push(cleanBlock(guardMessage));
     const retiredIntent = await jevRetiredIntentAtSessionStart();
@@ -3323,8 +3268,6 @@ ${framed}
     if (quota && additionalContext.includes(quota.text)) quota.commit();
 
     // Claim only what the final context carries (after the context is built, as the restore claim is).
-    // The facts file goes only when the whole block is in the final context: a block the budget cut keeps its file.
-    if (factsDelivered.length > 0 && additionalContext.includes(factsDelivered[0])) factsClaim.commit();
     if (handoffDelivered.length > 0) {
       commitDeliveredStartBlocks([handoffClaim.block], handoffDelivered, additionalContext);
     }
