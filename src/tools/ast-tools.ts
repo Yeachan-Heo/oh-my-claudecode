@@ -225,7 +225,9 @@ function hasParseError(node: import("@ast-grep/napi").SgNode): boolean {
 }
 
 // Verdict of the child-process check, keyed by language and pattern: at most one process per pair.
-const patternVerdicts = new Map<string, boolean>();
+// Only "accepted" and "rejected" are cached; an "inconclusive" probe (could not start or timed out) runs again next time.
+type ProbeVerdict = "accepted" | "rejected" | "inconclusive";
+const patternVerdicts = new Map<string, ProbeVerdict>();
 
 const PATTERN_PROBE_TIMEOUT_MS = 5_000;
 
@@ -246,26 +248,32 @@ function patternProbeText(pattern: string): string {
   return pattern.replace(/\$\$\$[A-Z_0-9]*/g, "a").replace(/\$[A-Z_][A-Z_0-9]*/g, "x");
 }
 
-/** True when findAll() with the pattern exits cleanly in a child process that loads the same @ast-grep/napi. */
+/**
+ * Runs findAll() with the pattern in a child process that loads the same @ast-grep/napi.
+ * "accepted" when the child exits cleanly, "rejected" when it aborts or exits non-zero, and "inconclusive"
+ * when the child could not start or hit PATTERN_PROBE_TIMEOUT_MS (spawnSync reports both through probe.error).
+ */
 function patternRunsInChild(
   sg: typeof import("@ast-grep/napi"),
   lang: import("@ast-grep/napi").Lang,
   pattern: string,
-): boolean {
+): ProbeVerdict {
   const langName = Object.entries(sg.Lang).find(([, value]) => value === lang)?.[0];
-  if (langName === undefined) return false;
+  if (langName === undefined) return "rejected";
   let napiPath: string;
   try {
     napiPath = createRequire(import.meta.url || __filename || process.cwd() + "/").resolve("@ast-grep/napi");
   } catch {
-    return false;
+    return "rejected";
   }
   const probe = spawnSync(process.execPath, ["-e", PATTERN_PROBE_SCRIPT, napiPath], {
     input: JSON.stringify({ lang: langName, pattern, text: patternProbeText(pattern) }),
     stdio: ["pipe", "ignore", "ignore"],
     timeout: PATTERN_PROBE_TIMEOUT_MS,
+    windowsHide: true,
   });
-  return probe.status === 0;
+  if (probe.error !== undefined) return "inconclusive";
+  return probe.status === 0 ? "accepted" : "rejected";
 }
 
 /**
@@ -285,12 +293,15 @@ export function assertValidAstPattern(
   if (!hasParseError(root) && topLevel.length === 1) return;
 
   const key = `${language}\n${pattern}`;
-  let runs = patternVerdicts.get(key);
-  if (runs === undefined) {
-    runs = patternRunsInChild(sg, lang, pattern);
-    patternVerdicts.set(key, runs);
+  let verdict = patternVerdicts.get(key);
+  if (verdict === undefined) {
+    verdict = patternRunsInChild(sg, lang, pattern);
+    if (verdict !== "inconclusive") patternVerdicts.set(key, verdict);
   }
-  if (!runs) {
+  if (verdict === "inconclusive") {
+    throw new Error("Pattern check did not finish: the validation process could not start or timed out. Try again.");
+  }
+  if (verdict === "rejected") {
     throw new Error("Patterns must be valid AST nodes for the language");
   }
 }
