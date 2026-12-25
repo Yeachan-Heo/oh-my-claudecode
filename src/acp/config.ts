@@ -11,7 +11,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { getSecurityConfig, isExternalLLMDisabled } from '../lib/security-config.js';
-import { getOmcRoot } from '../lib/worktree-paths.js';
+import { getOmcRoot, sameCanonicalPath } from '../lib/worktree-paths.js';
 import { getGlobalOmcConfigPath } from '../utils/paths.js';
 import { AcpError } from './jsonrpc.js';
 
@@ -82,8 +82,11 @@ function readPolicy(value: unknown): PermissionPolicyName | undefined {
 }
 
 export function loadAcpConfig(cwd: string): AcpConfig {
-  const user = readAcpSection(getGlobalOmcConfigPath('config.json'));
-  const project = readAcpSection(join(getOmcRoot(cwd), 'config.json'));
+  const userFile = getGlobalOmcConfigPath('config.json');
+  const projectFile = join(getOmcRoot(cwd), 'config.json');
+  const user = readAcpSection(userFile);
+  // Outside git the project root is the home directory, which can also hold the user config: that one file is the user's only.
+  const project = sameCanonicalPath(userFile, projectFile) ? {} : readAcpSection(projectFile);
   const userAgents = readAgents(user);
   const projectAgents = readAgents(project);
   const known = new Set([...Object.keys(DEFAULT_AGENTS), ...Object.keys(userAgents)]);

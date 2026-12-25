@@ -173,6 +173,37 @@ describe('ACP external providers under disableExternalLLM', () => {
   });
 });
 
+describe('ACP config outside git: the user config is not read twice as the project config', () => {
+  const saved = { HOME: process.env.HOME, OMC_HOME: process.env.OMC_HOME, OMC_STATE_DIR: process.env.OMC_STATE_DIR };
+  let base: string;
+
+  beforeEach(() => {
+    base = mkdtempSync(join(tmpdir(), 'omc-acp-nogit-'));
+    // Outside git the OMC root is HOME/.omc, and OMC_HOME points at the same directory: the user config is in the project root.
+    process.env.HOME = join(base, 'home');
+    process.env.OMC_HOME = join(base, 'home', '.omc');
+    delete process.env.OMC_STATE_DIR;
+    mkdirSync(process.env.OMC_HOME, { recursive: true });
+    writeFileSync(join(process.env.OMC_HOME, 'config.json'), JSON.stringify({ acp: { agents: { mine: { command: 'user-agent' } } } }));
+  });
+
+  afterEach(() => {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  it('loads a user alias without a conflict when the directory is not a repository', () => {
+    const cwd = join(base, 'plain');
+    mkdirSync(cwd);
+    const config = loadAcpConfig(cwd);
+    expect(config.agents.mine).toEqual({ command: 'user-agent', args: [], envAllow: [] });
+    expect(config.projectAliases).toEqual([]);
+  });
+});
+
 describe('ACP project aliases run only with OMC_TRUST_PROJECT_TOOLS=1', () => {
   useAcpEnv();
 
