@@ -549,6 +549,9 @@ export function derivedFormSource(form) {
 // The narrow profile: credential shapes that are certain by their form. Unlike maskSecrets it has no long-string rule, no rule for
 // field names in other languages, no keyword assignment rule and no rule for names that are not environment names. No rule matches
 // across a line end, so a text cut after a line end masks the same as the whole text (the tool-result masker scans long results in parts).
+// The credential name of the literal rules (any case) and the type names a literal value is not (`password: string`).
+const LITERAL_NAME_WORD = String.raw`(?<![A-Za-z0-9_])[A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|CREDENTIALS?)`;
+const LITERAL_TYPE_NAME = String.raw`(?:string|str|integer|int|number|boolean|bool|bytes|float|any|optional|undefined|unknown|null|none|object|dict|list|array|text|true|false)(?![A-Za-z0-9_])`;
 const HIGH_CONFIDENCE_RULES = [
   [urlPasswordParts],
   [/((?:authorization|proxy-authorization)(?:["'][ \t]*:[ \t]*["']?|[ \t]*:[ \t]*(?:["'][ \t]*(?=(?:bearer|basic|token)[ \t]+))?)(?:(?:bearer|basic|token)[ \t]*)?)[^\s"']+/gi],
@@ -566,9 +569,16 @@ const HIGH_CONFIDENCE_RULES = [
   [/(?<![A-Za-z0-9])(AIza)[0-9A-Za-z_-]{35}/g],
   [/(?<![A-Za-z0-9])(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b/g, 4],
   [/\beyJ(?:[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|[A-Za-z0-9_-]*)/g, (m) => m[0].includes('.') ? 3 : Infinity],
-  // An assignment (`NAME=value` or `name: value`, indented or not, any case): the name ends in a credential word (KEY, TOKEN, SECRET, PASSWORD, PASSWD, PASS, PWD, CREDENTIAL, CREDENTIALS); the value is the rest of the line. A name that only holds such a word (MAX_TOKENS, TOKEN_LIMIT, KEY_COUNT) is not one. The name starts at a word boundary, so `export NAME=` and an indented `NAME=` match.
-  // The name is read only from a word boundary, so a run of letters is read once.
-  [/(?<![A-Za-z0-9_])([A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|CREDENTIALS?)[ \t]*[=:][ \t]*)[^\r\n]*/gi],
+  // An assignment of a credential name: the name ends in KEY, TOKEN, SECRET, PASSWORD, PASSWD, PASS, PWD, CREDENTIAL or CREDENTIALS. A name
+  // that only holds such a word (MAX_TOKENS, TOKEN_LIMIT, KEY_COUNT) is not one. The name starts at a word boundary, so `export NAME=` and an
+  // indented `NAME=` match. An upper-case name with `=` takes the rest of the line.
+  [/(?<![A-Za-z0-9_])([A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|CREDENTIALS?)[ \t]*=[ \t]*)[^\r\n]*/g],
+  // Any other case of the name, and a colon: only a literal value is masked. A quoted value is masked inside its quotes, unless it is a type
+  // name. An unquoted value is one word of at least 8 characters with a digit or a special character, with no bracket, dot, `$`, parenthesis
+  // or space, and not a type name. `password: string`, `token = getToken()` and `password = input.password` keep their value.
+  [new RegExp(String.raw`(${LITERAL_NAME_WORD}[ \t]*[=:][ \t]*")(?!${LITERAL_TYPE_NAME}")(?:\\"|[^"\r\n])+`, 'gi')],
+  [new RegExp(String.raw`(${LITERAL_NAME_WORD}[ \t]*[=:][ \t]*')(?!${LITERAL_TYPE_NAME}')(?:\\'|[^'\r\n])+`, 'gi')],
+  [new RegExp(String.raw`(${LITERAL_NAME_WORD}[ \t]*[=:][ \t]*)(?!["'\s])(?!${LITERAL_TYPE_NAME})(?=[^\s"'\[\](){}<>,;.$&|]*[0-9\-_/+=@#%!^*~:?])[^\s"'\[\](){}<>,;.$&|]{8,}(?=[\s"'\],;)}]|$)`, 'gi')],
 ];
 
 /**
