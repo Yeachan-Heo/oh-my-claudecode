@@ -716,23 +716,56 @@ function leavesJournalRootsAlone(c, dirs, effectsDir) {
 }
 
 /**
- * Whether a git command may restore a file that holds a journal root or record: a `git restore` or `git checkout` whose pathspec names a
- * root, a record below the journal, or a directory that holds a root (`git restore .`); a magic pathspec (`:/`) or a pathspec file, which
- * reach the roots whatever they name; or a pathspec that cannot be read while it names the state. A `git restore --staged` without
- * `--worktree` writes only the index, so it is not one.
+ * Whether a git command may restore or check out a file that holds a journal root or record: a `git restore` or `git checkout` whose
+ * pathspec names a root, a record below the journal, or a directory that holds a root (`git restore .`); a magic pathspec (`:/`) or a
+ * pathspec file, which reach the roots whatever they name; or a pathspec that cannot be read while it names the state. A `git restore
+ * --staged` without `--worktree` writes only the index, so it is not one. The pathspecs of a `git checkout` are read by checkoutPathspecs.
  */
 function restoreMayReachJournal(c, dirs, effectsDir) {
-  if (!gitRestores(c)) return false;
-  if (c.args[gitSubcommandIndex(c)] === 'restore' && c.args.includes('--staged') && !c.args.includes('--worktree')) return false;
+  const subcommand = c.verb === 'git' ? c.args[gitSubcommandIndex(c)] : undefined;
+  if (subcommand !== 'checkout' && !gitRestores(c)) return false;
+  if (subcommand === 'restore' && c.args.includes('--staged') && !c.args.includes('--worktree')) return false;
   if (c.args.some(readsPathspecFile)) return true;
   const roots = journalRoots(effectsDir);
   const effects = resolve(effectsDir);
-  return gitPathspecs(c).some((value) => value.startsWith(':') || dirs.some((dir) => {
+  const pathspecs = subcommand === 'checkout' ? checkoutPathspecs(c, dirs, effectsDir) : gitPathspecs(c);
+  return pathspecs.some((value) => value.startsWith(':') || dirs.some((dir) => {
     const text = readWord(value, dir);
     if (text === undefined) return STATE_TEXT.test(value);
     const target = resolve(dir, text);
     return roots.has(target) || isWithin(effects, target) || [...roots].some((root) => isWithin(target, root));
   }));
+}
+
+/**
+ * The pathspecs of a `git checkout`. The words after `--` are paths. Otherwise `-b`, `-B` and `--orphan` take a new branch name, and the
+ * first positional word is a revision (`HEAD`, `main`) unless it is a path (isCheckoutPath); every later positional word is a path.
+ */
+function checkoutPathspecs(c, dirs, effectsDir) {
+  const rest = c.args.slice(gitSubcommandIndex(c) + 1);
+  const dashes = rest.indexOf('--');
+  if (dashes !== -1) return rest.slice(dashes + 1);
+  const branch = rest.findIndex((arg) => arg === '-b' || arg === '-B' || arg === '--orphan');
+  const named = branch === -1 ? rest : rest.filter((_, k) => k !== branch && k !== branch + 1);
+  const words = named.filter((arg) => !arg.startsWith('-'));
+  if (words.length === 0) return [];
+  return isCheckoutPath(words[0], dirs, effectsDir) ? words : words.slice(1);
+}
+
+/**
+ * Whether the first positional word of a checkout is a path rather than a revision: `.`, a magic `:` pathspec, or a word that names an
+ * existing path, a journal directory or record, or a directory that holds a journal root.
+ */
+function isCheckoutPath(word, dirs, effectsDir) {
+  if (word === '.' || word.startsWith(':')) return true;
+  const effects = resolve(effectsDir);
+  const roots = journalRoots(effectsDir);
+  return dirs.some((dir) => {
+    const text = readWord(word, dir);
+    if (text === undefined) return STATE_TEXT.test(word);
+    const target = resolve(dir, text);
+    return existsSync(target) || isWithin(effects, target) || [...roots].some((root) => target === root || isWithin(target, root));
+  });
 }
 
 /**

@@ -34,23 +34,28 @@ describe('effect guard, git restore and checkout that may reach the journal', ()
     ['git restore :/'],
     ['git restore --worktree .'],
     ['git restore --pathspec-from-file=list.txt'],
-    [`git checkout HEAD :(top).${RECORD}`],
+    [`git checkout HEAD :(top)${RECORD}`],
     [`cd .omc && git checkout HEAD state/effects/000000000001.json`],
     [`git -C .omc checkout HEAD state/effects/000000000001.json`],
     [`git checkout HEAD ${RECORD}`],
     ['git restore .omc'],
   ])('refuses %s', (command) => {
     const { root, omc } = setup();
-    expect(evaluateEffectGuard('Bash', { command }, omc, root)?.reason, command).toContain('restores paths');
+    expect(evaluateEffectGuard('Bash', { command }, omc, root)?.reason, command).toContain('effect journal record');
   });
 
-  it.each([['git checkout main'], ['git checkout -b x'], ['git restore src/a.ts'], ['git restore --staged .']])(
-    'allows %s',
-    (command) => {
-      const { root, omc } = setup();
-      expect(evaluateEffectGuard('Bash', { command }, omc, root), command).toBeUndefined();
-    },
-  );
+  it.each([
+    ['git checkout main'],
+    ['git checkout -b x'],
+    ['git checkout -- src/a.ts'],
+    ['git checkout HEAD src/a.ts'],
+    ['git restore src/a.ts'],
+    ['git restore --staged .'],
+    ['git switch main'],
+  ])('allows %s', (command) => {
+    const { root, omc } = setup();
+    expect(evaluateEffectGuard('Bash', { command }, omc, root), command).toBeUndefined();
+  });
 });
 
 describe('effect guard, curl options that save a file', () => {
