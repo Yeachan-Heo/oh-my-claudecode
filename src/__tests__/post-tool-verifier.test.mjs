@@ -1544,6 +1544,26 @@ describe('background operation detection (issue #3578)', () => {
 });
 
 describe('headings inside <remember> notes in the template hook', () => {
+  it('a regular <remember> tag from the template hook is framed as untrusted agent output', () => {
+    withTempDir((tempDir) => {
+      execFileSync(process.execPath, [TEMPLATE_HOOK_PATH], {
+        input: JSON.stringify({
+          hook_event_name: 'PostToolUse',
+          session_id: 'template-regular-frame',
+          cwd: tempDir,
+          tool_name: 'Task',
+          tool_input: {},
+          tool_response: '<remember>plain agent note</remember>',
+        }),
+        env: { PATH: process.env.PATH ?? '', HOME: tempDir, USERPROFILE: tempDir },
+        stdio: 'pipe',
+        timeout: 60_000,
+      });
+      const notepad = readFileSync(join(tempDir, '.omc', 'notepad.md'), 'utf-8');
+      expect(notepad).toContain('[untrusted agent output from Task]\nplain agent note');
+    });
+  });
+
   it('keeps them in their section', () => {
     withTempDir((tempDir) => {
       const remember = (text) => runHookScript(TEMPLATE_HOOK_PATH, {
@@ -1567,8 +1587,9 @@ describe('headings inside <remember> notes in the template hook', () => {
       expect(section('## Working Memory', '## MANUAL')).toContain('\nsecond note\n');
 
       remember('<remember priority>plain</remember>');
-      expect(notepad()).not.toContain('Rules');
-      expect(notepad()).not.toContain('- always');
+      expect(section('## Priority Context', '## Working Memory')).toContain('- always');
+      expect(notepad()).toContain('Rules');
+      expect(notepad()).toContain('[untrusted agent output from Task]\nplain');
     });
   });
 
@@ -1577,6 +1598,55 @@ describe('headings inside <remember> notes in the template hook', () => {
 
     expect(pattern('templates/hooks/post-tool-use.mjs')).toBeTruthy();
     expect(pattern('templates/hooks/post-tool-use.mjs')).toBe(pattern('src/hooks/notepad/index.ts'));
+  });
+});
+
+describe('agent priority notes keep the user text', () => {
+  const runs = {
+    script: (input) => runPostToolVerifier(input),
+    template: (input) => runHookScript(TEMPLATE_HOOK_PATH, input),
+  };
+
+  it.each(['script', 'template'])('%s appends a note under the user text and sends a long note to MANUAL', (runner) => {
+    withTempDir((tempDir) => {
+      const remember = (text) => runs[runner]({ tool_name: 'Task', tool_input: {}, tool_response: text, cwd: tempDir });
+      remember('<remember>seed</remember>');
+      const notepadFile = join(tempDir, '.omc', 'notepad.md');
+      writeFileSync(notepadFile, '# Notepad\n\n## Priority Context\n<!-- ALWAYS loaded. -->\nUser rule: keep tests green\n\n## Working Memory\n\n## MANUAL\n');
+
+      remember('<remember priority>short agent note</remember>');
+      remember(`<remember priority>${'x'.repeat(600)}</remember>`);
+
+      const notepad = readFileSync(notepadFile, 'utf-8');
+      const priority = notepad.split('## Working Memory')[0];
+      expect(priority).toContain('User rule: keep tests green');
+      expect(priority).toContain('[untrusted agent output from Task]\nshort agent note');
+      expect(priority).not.toContain('xxxx');
+      expect(notepad.split('## MANUAL')[1]).toContain('x'.repeat(600));
+    });
+  });
+});
+
+describe('repeated agent priority notes are stored once', () => {
+  const runs = {
+    script: (input) => runPostToolVerifier(input),
+    template: (input) => runHookScript(TEMPLATE_HOOK_PATH, input),
+  };
+
+  it.each(['script', 'template'])('%s keeps one copy of a note that is sent twice', (runner) => {
+    withTempDir((tempDir) => {
+      const remember = (text) => runs[runner]({ tool_name: 'Task', tool_input: {}, tool_response: text, cwd: tempDir });
+      remember('<remember>seed</remember>');
+      const notepadFile = join(tempDir, '.omc', 'notepad.md');
+      writeFileSync(notepadFile, '# Notepad\r\n\r\n## Priority Context\r\nUser rule: keep tests green\r\n\r\n## Working Memory\r\n\r\n## MANUAL\r\n');
+
+      remember('<remember priority>agent rule</remember>');
+      remember('<remember priority>agent rule</remember>');
+
+      const notepad = readFileSync(notepadFile, 'utf-8');
+      expect(notepad.split('agent rule')).toHaveLength(2);
+      expect(notepad.split('## MANUAL')[1]).not.toContain('agent rule');
+    });
   });
 });
 
@@ -1623,6 +1693,7 @@ describe('Agent is handled like Task', () => {
       const [priority, working] = readFileSync(join(tempDir, '.omc', 'notepad.md'), 'utf-8').split('## Working Memory');
       expect(priority).toContain('## Priority Context');
       expect(priority).toContain('keep this rule');
+      expect(priority).toContain(`[untrusted agent output from ${toolName}]`);
       expect(working).toContain('second note');
     });
   });

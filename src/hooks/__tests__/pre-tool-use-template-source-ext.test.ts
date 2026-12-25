@@ -17,6 +17,14 @@ copyFileSync(resolve(__dirname, '../../../templates/hooks/pre-tool-use.mjs'), jo
 afterAll(() => rmSync(STANDALONE_ROOT, { recursive: true, force: true }));
 const hookScript = join(STANDALONE_ROOT, 'pre-tool-use.mjs');
 
+type PreToolUseOutput = Record<string, unknown> & {
+  hookSpecificOutput?: {
+    permissionDecision?: string;
+    permissionDecisionReason?: string;
+    additionalContext?: string;
+  };
+};
+
 function runPreToolUseHookRaw(
   tool_name: string,
   tool_input: Record<string, unknown>,
@@ -37,7 +45,7 @@ function runPreToolUseHookRaw(
 
   expect(result.status).toBe(0);
   expect(result.stdout).toBeTruthy();
-  return JSON.parse(result.stdout.trim()) as Record<string, unknown>;
+  return JSON.parse(result.stdout.trim()) as PreToolUseOutput;
 }
 
 function runPreToolUseHook(command: string, cwd = process.cwd()) {
@@ -102,18 +110,132 @@ describe('pre-tool-use template Monitor commands', () => {
 
   it('blocks a team worker Monitor command the same way as the same Bash command', () => {
     const output = runPreToolUseHookRaw('Monitor', { command: 'tmux split-window -h' }, process.cwd(), worker);
-    expect(output.continue).toBe(false);
-    expect(output.reason).toBe('team-worker-bash-blocked');
+    expect(output.continue).toBe(true);
+    expect(output.hookSpecificOutput?.permissionDecision).toBe('deny');
+  });
+
+  it.each([
+    'tmux -L work new-session -d',
+    'echo ok && tmux join-pane -s 1',
+    'echo $(tmux split-window)',
+    'TMUX= tmux new-session -d',
+    '/usr/bin/tmux split-window',
+    'command tmux split-window',
+    'exec tmux new-window',
+    'nohup tmux new-session -d',
+    '{ tmux split-window; }',
+    'if true; then tmux new-window; fi',
+    'timeout 5 tmux new-session',
+    'timeout -s KILL 5 tmux split-window',
+    "bash -c 'tmux split-window'",
+    'sh -c "tmux split-window -h"',
+    'eval "tmux split-window"',
+    'eval tmux split-window',
+    'echo "$(tmux split-window)"',
+    'timeout 30s tmux split-window',
+    'env -u TMUX tmux new-session -d',
+    "timeout 5 bash -c 'tmux split-window'",
+    "TMUX= bash -c 'tmux split-window'",
+    "bash -euo pipefail -c 'tmux split-window'",
+    'sudo -u x tmux split-window',
+    'nice -n 10 tmux split-window',
+    'sudo -n tmux split-window',
+    'case "$x" in a) tmux split-window ;; esac',
+    'setsid tmux new-session -d',
+    'stdbuf -oL tmux split-window',
+    'xargs tmux new-window',
+    "# don't stop\ntmux split-window\necho 'ok'",
+    "echo can\\'t; tmux split-window; echo 'x'",
+    "cat > n.md <<'EOF'\ndon't\nEOF\ntmux split-window -P -F '#{pane_id}'",
+    '/usr/bin/env tmux split-window',
+    '/bin/env tmux split-window',
+    '/usr/bin/timeout 5 tmux split-window',
+    'nohup /usr/bin/env tmux split-window',
+    '$(/usr/bin/env tmux split-window)',
+    '\\tmux split-window',
+    'env -S "tmux split-window"',
+    'tmux -f /tmp/conf split-window',
+    'tmux splitw -h',
+    'tmux neww',
+    'tmux new',
+    'env tmux neww',
+    'FOO=1 BAR=2 tmux joinp -t 1',
+    'ls /usr/bin/tmux new',
+    "printf '%s' 'env tmux neww'",
+    'echo "tmux split-window -h"',
+    'echo tmux split-window',
+    'echo "x; tmux split-window"',
+    "echo 'x; tmux new-session -d'",
+    'echo "a && tmux new-window"',
+    'echo "tmux split-window"',
+    'rg \'tmux split-window\' src',
+    'git log --grep="tmux new-window"',
+    'env -S tmux split-window',
+    'env -S "echo tmux split-window"',
+    'env -iS "tmux split-window"',
+    'env -S "-i tmux split-window"',
+    'env --split-string=tmux split-window',
+    'env --split-string="tmux split-window"',
+    'find . -maxdepth 0 -exec tmux split-window \\;',
+    'flock /tmp/l tmux split-window',
+    'su -c "tmux new-window"',
+    'coproc tmux new-session -d',
+    '>/dev/null tmux split-window',
+    'bash <<< "tmux split-window"',
+    'echo "tmux split-window" | bash',
+    "bash -c $'tmux split-window'",
+    '"/usr/bin/env" tmux split-window',
+    'watch tmux split-window',
+    'ionice tmux split-window',
+    '/usr/bin/env -i tmux new-window',
+    'command \\tmux new-window',
+    'command \\\\tmux new-window',
+  ])('denies the worker tmux command %s without stopping the turn', (command) => {
+    const output = runPreToolUseHookRaw('Bash', { command }, process.cwd(), worker);
+    expect(output.continue).toBe(true);
+    expect(output.hookSpecificOutput?.permissionDecision).toBe('deny');
+  });
+
+  it.each([
+    'echo \'tmux\' split-window',
+    "cat <<'EOF' > n.md\ndon't\nEOF",
+    'sudo -n grep tmux new.log',
+    'grep tmux new.log',
+    'tmux list-panes',
+    'tmux capture-pane -t x -p',
+    'tmux -f /tmp/c list-panes',
+    'cat docs/tmux.md',
+    'tmux send-keys -t x "new" Enter',
+  ])('lets the plain text %s through the worker tmux guard', (command) => {
+    const output = runPreToolUseHookRaw('Bash', { command }, process.cwd(), worker);
+    expect(output.hookSpecificOutput?.permissionDecision).not.toBe('deny');
+  });
+
+  it('keeps a long run of env wrappers fast and lets it through', () => {
+    const started = performance.now();
+    const output = runPreToolUseHookRaw('Bash', { command: `${'env -i '.repeat(40)}ls` }, process.cwd(), worker);
+    expect(performance.now() - started).toBeLessThan(1000);
+    expect(output.hookSpecificOutput?.permissionDecision).not.toBe('deny');
+  });
+
+  it('decides a 20 000-character worker command within the time limit', () => {
+    for (const unit of ['tmux -a b ', 'tmux -a ']) {
+      const command = unit.repeat(Math.ceil(20000 / unit.length));
+      const started = performance.now();
+      const output = runPreToolUseHookRaw('Bash', { command }, process.cwd(), worker);
+      expect(performance.now() - started).toBeLessThan(3000);
+      expect(output.hookSpecificOutput?.permissionDecision).not.toBe('deny');
+    }
   });
 
   it('lets a worker-safe Monitor command through the worker guard', () => {
     const output = runPreToolUseHookRaw('Monitor', { command: 'omc team api claim-task --input \'{"team_name":"demo-team","task_id":"1","worker":"worker-1"}\' --json' }, process.cwd(), worker);
-    expect(output.reason).not.toBe('team-worker-bash-blocked');
+    expect(output.hookSpecificOutput?.permissionDecision).not.toBe('deny');
   });
 
   it('lets a Monitor without a command through the worker guard', () => {
     const output = runPreToolUseHookRaw('Monitor', { description: 'watch the build' }, process.cwd(), worker);
-    expect(output.reason).not.toBe('team-worker-bash-blocked');
+    expect(output.hookSpecificOutput?.permissionDecision).not.toBe('deny');
   });
 
   it('asks before a destructive Monitor command in careful mode, and gives no decision for a harmless one', () => {
