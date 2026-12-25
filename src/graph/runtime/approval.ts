@@ -62,9 +62,8 @@ export function createStdinApprovalGate(
    */
   function getInterface(): ReadlineInterface {
     if (readlineInterface === null) {
-      const rl = createInterface({ input: stream });
-      readlineInterface = rl;
-      rl.on("line", (line: string) => {
+      readlineInterface = createInterface({ input: stream });
+      readlineInterface.on("line", (line: string) => {
         if (waitingReader !== null) {
           const reader = waitingReader;
           waitingReader = null;
@@ -73,11 +72,7 @@ export function createStdinApprovalGate(
           bufferedLines.push(line);
         }
       });
-      rl.on("close", () => {
-        // releaseInterface closes the interface itself; that close is not the end of the stream.
-        if (readlineInterface !== rl) {
-          return;
-        }
+      readlineInterface.on("close", () => {
         streamClosed = true;
         if (waitingReader !== null) {
           const reader = waitingReader;
@@ -86,17 +81,16 @@ export function createStdinApprovalGate(
         }
       });
     }
+    readlineInterface.resume();
     return readlineInterface;
   }
 
   /**
-   * Closes the interface after each answer. An open readline keeps the stream flowing and the process alive.
-   * The next prompt opens a new interface on the same stream.
+   * Pauses the interface after each answer, so a paused stdin does not keep the process alive. The interface is kept
+   * rather than closed: closing it drops a last line that has no newline yet (`printf 'y\ny'`) before the next prompt.
    */
   function releaseInterface(): void {
-    const rl = readlineInterface;
-    readlineInterface = null;
-    rl?.close();
+    readlineInterface?.pause();
   }
 
   /** Resolves with the next line, or null when the stream hit EOF/closed. */
