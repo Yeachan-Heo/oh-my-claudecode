@@ -2087,13 +2087,13 @@ describe('setup-claude-md.sh Volta shim + re-exec loop regression (issue #3743)'
     mkdirSync(join(configDir, 'skills', 'wiki'), { recursive: true });
     writeFileSync(skillPath, '# User-managed wiki skill\n');
 
+    // Not a doctor run: the wiki skill install (and its warning) only runs outside OMC_SETUP_DOCTOR_ROOT.
     const result = spawnSync('bash', [join(fixture.checkoutRoot, 'scripts', 'setup-claude-md.sh'), 'global', 'overwrite'], {
       cwd: fixture.projectRoot,
       env: {
         ...process.env,
         HOME: fixture.homeRoot,
         CLAUDE_CONFIG_DIR: configDir,
-        OMC_SETUP_DOCTOR_ROOT: fixture.checkoutRoot,
       },
       encoding: 'utf-8',
       timeout: 10_000,
