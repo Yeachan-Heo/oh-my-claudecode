@@ -2507,6 +2507,29 @@ describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', ()
     expect(existsSync(join(repo, '.git', 'omc-preserve', name, 'manifest.json'))).toBe(false);
   });
 
+  it('refuses a destructive command that echo, printf or a group pipes into a shell', async () => {
+    const repo = dirtyRepo();
+    const env = { OMC_GIT_GUARDRAILS: '1' };
+    for (const line of [
+      "echo -e 'git reset --hard' | sh",
+      "echo -n 'git reset --hard' | sh",
+      "printf '%s\\n' 'git reset --hard' | bash",
+      "printf 'git clean -fd\\n' | sh",
+      "/bin/echo 'git reset --hard' | sh",
+      "{ echo 'git reset --hard'; } | sh",
+    ]) {
+      expect((await runHook(line, env, repo)).code, line).toBe(2);
+    }
+  });
+
+  it('allows echo or printf that writes a destructive text without a shell after it', async () => {
+    const repo = dirtyRepo();
+    const env = { OMC_GIT_GUARDRAILS: '1' };
+    expect((await runHook("echo 'git reset --hard'", env, repo)).code).toBe(0);
+    expect((await runHook("echo -e 'git reset --hard' | cat", env, repo)).code).toBe(0);
+    expect((await runHook("printf '%s\\n' 'git reset --hard' | wc -l", env, repo)).code).toBe(0);
+  });
+
   it('takes no snapshot before git push', async () => {
     const repo = dirtyRepo();
     const result = await runHook('git push origin main', preserve, repo);

@@ -2570,24 +2570,86 @@ function hereStringTexts(source, pipeline) {
   return texts;
 }
 
-// The text a pipe hands to the next command when an echo or printf writes it (echo 'git reset --hard' | sh): the arguments of each echo or printf
-// that a pipe ends. A shell at the end of the pipe reads that text as a script.
+// The texts a pipe hands to the next command when an echo or printf writes them (echo 'git reset --hard' | sh). The last echo or printf that
+// ends before a pipe is the one that writes to it; a group ({ echo ...; } | sh) hands over its last command. A shell at the end of the pipe reads
+// the text as a script.
 function pipedEchoTexts(source, pipeline) {
   const texts = [];
-  let name = null;
-  let args = [];
+  let words = [];
+  let candidate = null; // the texts of the last command that ended since the last pipe, when it is an echo or printf
+  const endCommand = () => {
+    if (words.length === 0) return;
+    candidate = printedTexts(words);
+    words = [];
+  };
   for (const token of pipeline) {
     if (token.type === 'op' && (token.value === '|' || token.value === '|&')) {
-      if (name === 'echo' || name === 'printf') texts.push(args.join(' '));
-      name = null;
-      args = [];
+      endCommand();
+      if (candidate !== null) texts.push(...candidate);
+      candidate = null;
+    } else if (token.type === 'op') {
+      endCommand();
     } else if (token.type === 'word') {
       const text = decodedWordValue(token, source);
-      if (name === null) name = text;
-      else args.push(text);
+      if (words.length === 0 && (text === '{' || text === '}')) continue;
+      words.push(text);
     }
   }
   return texts;
+}
+
+// The texts that echo or printf writes for its words (the first word names the command, a path such as /bin/echo counts by its last part),
+// or null for another command. echo drops its leading -n, -e and -E options and writes its arguments joined by spaces, with escapes read;
+// printf writes its format with each conversion taking the next argument, and repeats the format while arguments remain. The arguments are
+// also returned on their own, so a text read word by word is not missed. Escapes are read as an interpreting shell (dash echo, echo -e, printf) reads them.
+function printedTexts(words) {
+  const name = words[0].split('/').pop();
+  const args = words.slice(1);
+  if (name === 'echo') {
+    let start = 0;
+    while (start < args.length && /^-[neE]+$/.test(args[start])) start += 1;
+    const rest = args.slice(start);
+    return [unescapeText(rest.join(' ')), ...rest];
+  }
+  if (name === 'printf') {
+    if (args.length === 0) return [];
+    const format = args[0];
+    const values = args.slice(1);
+    let out = '';
+    let next = 0;
+    let consumed;
+    do {
+      const before = next;
+      for (let k = 0; k < format.length; k += 1) {
+        const char = format[k];
+        if (char === '\\' && k + 1 < format.length) {
+          out += unescapeChar(format[k + 1]);
+          k += 1;
+        } else if (char === '%' && k + 1 < format.length) {
+          const conversion = format[k + 1];
+          k += 1;
+          if (conversion === '%') out += '%';
+          else if ('sbdqc'.includes(conversion)) {
+            out += values[next] ?? '';
+            next += 1;
+          } else out += `%${conversion}`;
+        } else out += char;
+      }
+      consumed = next > before;
+    } while (consumed && next < values.length);
+    return [out, ...values];
+  }
+  return null;
+}
+
+// The character a backslash escape stands for in echo or printf output; an unknown escape stands for its character.
+function unescapeChar(char) {
+  const escapes = { n: '\n', t: '\t', r: '\r', a: '\x07', b: '\b', f: '\f', v: '\v' };
+  return escapes[char] ?? char;
+}
+
+function unescapeText(text) {
+  return text.replace(/\\(.)/gs, (_, char) => unescapeChar(char));
 }
 
 // The pipelines of a token list, each a run of its tokens. A pipeline ends at a list operator (LIST_ENDS) or at a newline outside a group ( ) or { }.
