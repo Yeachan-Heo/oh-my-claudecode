@@ -1142,9 +1142,9 @@ describe('document_read is an opt-in group', () => {
     expect(buildOptInTools({}).map((tool) => tool.name)).not.toContain('document_read');
   });
 
-  it('is registered when OMC_ENABLE_TOOLS names document, and hidden when OMC_DISABLE_TOOLS names it too', () => {
-    const enabled = buildOptInTools({ OMC_ENABLE_TOOLS: 'document' }).map((tool) => tool.name);
-    expect(enabled).toEqual(['document_read']);
+  it('is registered by default and when OMC_ENABLE_TOOLS names it, and hidden when OMC_DISABLE_TOOLS names it', () => {
+    expect(buildOptInTools({}).map((tool) => tool.name)).toEqual(['document_read']);
+    expect(buildOptInTools({ OMC_ENABLE_TOOLS: 'document' }).map((tool) => tool.name)).toEqual(['document_read']);
     const disabled = buildOptInTools({ OMC_ENABLE_TOOLS: 'document', OMC_DISABLE_TOOLS: 'document' });
     expect(disabled).toEqual([]);
   });
