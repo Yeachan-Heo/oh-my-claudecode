@@ -12,8 +12,8 @@
  */
 
 import { createHash } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
-import { join, resolve, sep } from 'node:path';
+import { lstatSync, mkdirSync, readlinkSync, statSync } from 'node:fs';
+import { dirname, join, resolve, sep } from 'node:path';
 import { classifyDelegateTool, DELEGATE_CONFIG_RELATIVE_PATH, findDelegateConfigPath, readDelegateConfig } from './delegate-config.mjs';
 import { appendRegularFile } from './regular-file.mjs';
 import { walkKernelPath, WRITE_TOOLS } from './kernel-path.mjs';
@@ -74,18 +74,49 @@ function namedWriteTargets(toolName, input, cwd) {
   return [];
 }
 
+const LINK_HOPS = 40;
+
+/** The path a chain of symlinks points at, read one link at a time, for a link whose target does not exist. */
+function danglingLinkTarget(path) {
+  let current = path;
+  for (let hop = 0; hop < LINK_HOPS; hop++) {
+    let stat;
+    try {
+      stat = lstatSync(current);
+    } catch {
+      return current;
+    }
+    if (!stat.isSymbolicLink()) return current;
+    current = resolve(dirname(current), readlinkSync(current));
+  }
+  return current;
+}
+
+/** True when both paths name one existing file by device and inode (a hard link, or a symlink that reaches it). */
+function sameFile(a, b) {
+  try {
+    const left = statSync(a);
+    const right = statSync(b);
+    return left.ino !== 0 && left.dev === right.dev && left.ino === right.ino;
+  } catch {
+    return false;
+  }
+}
+
 function namesDelegateFile(toolName, data, cwd, writeTargets) {
   const input = data?.tool_input ?? data?.toolInput ?? {};
   if (SHELL_TOOLS.has(toolName)) return typeof input.command === 'string' && input.command.toLowerCase().includes(DELEGATE_FILE_NAME);
   if (SANDBOX_TOOL_PATTERN.test(toolName)) return sandboxRuns(toolName, input).some((run) => run.code.toLowerCase().includes(DELEGATE_FILE_NAME));
   const own = WRITE_TOOLS.has(toolName) ? input.file_path ?? input.notebook_path : undefined;
   const targets = [...(typeof own === 'string' ? [resolve(cwd, own)] : []), ...namedWriteTargets(toolName, input, cwd), ...writeTargets];
+  const project = join(cwd, DELEGATE_CONFIG_RELATIVE_PATH);
   return targets.some((path) => {
-    const reached = (walkKernelPath(path, cwd) ?? path).toLowerCase();
+    const reached = (walkKernelPath(path, cwd) ?? danglingLinkTarget(path)).toLowerCase();
     if (path.toLowerCase().endsWith(DELEGATE_FILE_SUFFIX) || reached.endsWith(DELEGATE_FILE_SUFFIX)) return true;
     const governing = findDelegateConfigPath(cwd);
-    if (governing === null) return false;
-    return reached === (walkKernelPath(governing, cwd) ?? governing).toLowerCase();
+    if (governing !== null && reached === (walkKernelPath(governing, cwd) ?? governing).toLowerCase()) return true;
+    // A hard link has the inode of the delegate file under another name; compare the files, not the strings.
+    return [project, governing].some((file) => file !== null && sameFile(path, file));
   });
 }
 
