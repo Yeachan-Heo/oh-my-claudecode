@@ -611,6 +611,16 @@ export function buildTeamLaunchTasks(
     );
   }
 
+  // A numbered or bulleted list longer than the worker count would lose its later scopes: refuse instead.
+  if (!parsed.explicitWorkerSpec
+    && !parsed.noDecompose
+    && isPreauthoredScopeList
+    && decomposition.subtasks.length > effectiveWorkerCount) {
+    throw new Error(
+      `Pre-authored task scope count (${decomposition.subtasks.length}) is larger than worker count (${effectiveWorkerCount}); raise the worker count to match, or use --no-decompose to give every worker the full launch text.`,
+    );
+  }
+
   const canUseDecomposition = !parsed.noDecompose
     && decomposition.strategy !== 'atomic'
     && decomposition.subtasks.length > 1
