@@ -58,13 +58,7 @@ const RUN_TIMEOUT_MARKER = /\[run\.cjs\] Hook \S+ timed out after \d+ms/;
 const runner: RunnerExports = require('../../scripts/run.cjs');
 const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'utf-8')) as HooksJson;
 
-// Commands that never fire on a SessionStart payload: their matchers are `init` and
-// `maintenance`, which belong to the Setup event (#5290). The event and matcher are pinned
-// so moving them to Setup fails this list and forces a real scenario.
-const KNOWN_EXCEPTIONS: Record<string, { event: string; matcher: string; reason: string }> = {
-  'setup-init.mjs': { event: 'SessionStart', matcher: 'init', reason: 'SessionStart matcher "init" belongs to Setup (#5290)' },
-  'setup-maintenance.mjs': { event: 'SessionStart', matcher: 'maintenance', reason: 'SessionStart matcher "maintenance" belongs to Setup (#5290)' },
-};
+const KNOWN_EXCEPTIONS: Record<string, { event: string; matcher: string; reason: string }> = {};
 
 // Hooks whose first awaited call in main is not a payload-dependent effect in any scenario.
 // For these the static check replaces the empty-stdin check.

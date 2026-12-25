@@ -753,6 +753,27 @@ function cleanupMissionStateForSession(omcRoot, sessionId) {
   }
 }
 
+/** Epoch ms of a time field of a JSON record, or of the file mtime when the field is missing or unreadable. */
+function timeOf(filePath, field) {
+  const parsed = Date.parse(String(readJsonFile(filePath)?.[field] ?? ''));
+  if (!Number.isNaN(parsed)) return parsed;
+  try {
+    return statSync(filePath).mtimeMs;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * True when the session-started marker was written after the session-end record, or when that cannot be told.
+ * A marker written after the end belongs to a session resumed under the same id.
+ */
+function markerStartedAfterSessionEnd(omcRoot, sessionId) {
+  const started = timeOf(sessionStartedMarkerPath(omcRoot, sessionId), 'started_at');
+  const ended = timeOf(join(omcRoot, 'sessions', `${sessionId}.json`), 'ended_at');
+  return started === undefined || ended === undefined || started > ended;
+}
+
 function reconcileAbandonedSessionStarts(omcRoot, currentSessionId) {
   const sessionsDir = join(omcRoot, 'state', 'sessions');
   if (!existsSync(sessionsDir)) return;
@@ -771,7 +792,7 @@ function reconcileAbandonedSessionStarts(omcRoot, currentSessionId) {
     if (!marker || marker.session_id !== sessionId) continue;
 
     if (existsSync(join(omcRoot, 'sessions', `${sessionId}.json`))) {
-      removeSessionStartedMarker(omcRoot, sessionId);
+      if (!markerStartedAfterSessionEnd(omcRoot, sessionId)) removeSessionStartedMarker(omcRoot, sessionId);
       continue;
     }
 
@@ -779,6 +800,16 @@ function reconcileAbandonedSessionStarts(omcRoot, currentSessionId) {
 
     cleanupSessionModeState(omcRoot, sessionId);
     cleanupMissionStateForSession(omcRoot, sessionId);
+    // Leave the record SessionEnd leaves, so the stale-state sweep can tell this session ended.
+    try {
+      const endedPath = join(omcRoot, 'sessions', `${sessionId}.json`);
+      if (!existsSync(endedPath) && SAFE_SESSION_ID_PATTERN.test(sessionId)) {
+        mkdirSync(join(omcRoot, 'sessions'), { recursive: true });
+        writeFileSync(endedPath, JSON.stringify({ session_id: sessionId, ended_at: new Date().toISOString(), reason: 'abandoned' }));
+      }
+    } catch {
+      // Best-effort: without the record the sweep keeps these files as unknown.
+    }
     removeSessionStartedMarker(omcRoot, sessionId);
 
     try {
