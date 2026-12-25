@@ -459,6 +459,22 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
       expect(() => removeWorkerContainer(descriptor, 't1', 'worker-1', '/w/t1')).toThrow('team_container_remove_failed');
     });
 
+    it('runs the runtime the host resolves, never the program a persisted descriptor names', () => {
+      const env = { ...process.env, ...CONTAINER_ENV };
+      const descriptor = buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], env);
+      // A worker container can write config.json, so it can put its own file behind the runtime name.
+      const planted = join(ROOT, 'planted', 'docker');
+      const marker = join(ROOT, 'planted', 'ran');
+      mkdirSync(join(ROOT, 'planted'), { recursive: true });
+      writeFileSync(planted, `#!/bin/sh\ntouch '${marker}'\n`);
+      chmodSync(planted, 0o755);
+      removeWorkerContainer({ ...descriptor, binary: planted }, 't1', 'worker-1', '/w/t1');
+      expect(existsSync(marker)).toBe(false);
+      expect(dockerCalls().filter((call) => call[0] === 'rm')).toEqual([
+        ['rm', '-f', containerNameFor('t1', 'worker-1', '/w/t1')],
+      ]);
+    });
+
     it('does not call the runtime for a host launch', () => {
       const descriptor = buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], {});
       removeWorkerContainer(descriptor, 't1', 'worker-1', '/w/t1');

@@ -702,6 +702,8 @@ function buildContainerWorkerLaunchDescriptor(
 /**
  * Removes a worker's container by its deterministic name. Stopping the pane only stops the runtime
  * client, so every teardown path calls this. A container that is already gone counts as removed.
+ * The descriptor is read from the team state root, which a worker container can write: it only
+ * says whether docker or podman ran the worker, and the host resolves that program itself.
  */
 export function removeWorkerContainer(
   descriptor: WorkerLaunchDescriptor,
@@ -710,8 +712,9 @@ export function removeWorkerContainer(
   leaderCwd: string,
 ): void {
   const name = containerNameFor(teamName, workerName, leaderCwd);
-  if (!containerRuntimeOfDescriptor(descriptor, name)) return;
-  const result = spawnSync(descriptor.binary, buildContainerRemoveArgv(name), {
+  const runtime = containerRuntimeOfDescriptor(descriptor, name);
+  if (!runtime) return;
+  const result = spawnSync(resolveContainerRuntimeBinary(runtime), buildContainerRemoveArgv(name), {
     encoding: 'utf8',
     timeout: 30_000,
     stdio: ['ignore', 'pipe', 'pipe'],
