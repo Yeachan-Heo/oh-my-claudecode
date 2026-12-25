@@ -1,0 +1,200 @@
+/**
+ * state_write of the ralph and ralplan modes (src/tools/state-tools.ts, the generic branch).
+ * A later write of the same session keeps the fields of its active run; a finished run is not merged into.
+ * The state files are written under a temporary directory only.
+ */
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { stateWriteTool } from '../tools/state-tools.js';
+
+// Trust the temporary directory as the workingDirectory root, as src/tools/__tests__/state-tools.test.ts does.
+vi.mock('../lib/worktree-paths.js', async () => {
+  const actual = await vi.importActual<typeof import('../lib/worktree-paths.js')>('../lib/worktree-paths.js');
+  return {
+    ...actual,
+    getOmcRoot: vi.fn((workingDirectory?: string) => process.env.OMC_STATE_DIR
+      ? actual.getOmcRoot(workingDirectory)
+      : join(workingDirectory || process.cwd(), '.omc')),
+    validateWorkingDirectory: vi.fn((workingDirectory?: string) => workingDirectory || process.cwd()),
+    resolveNonGitStateAnchor: vi.fn((workingDirectory?: string) => workingDirectory || process.cwd()),
+    resolveStateWorkingDirectory: vi.fn((workingDirectory?: string) => workingDirectory || process.cwd()),
+  };
+});
+
+const STARTED = '2026-12-25T10:00:00.000Z';
+const FINISHED = '2026-12-25T11:00:00.000Z';
+const SESSION = 'sess-ralph-1';
+
+let dir: string;
+
+function statePath(mode: string, sessionId?: string): string {
+  return sessionId
+    ? join(dir, '.omc', 'state', 'sessions', sessionId, `${mode}-state.json`)
+    : join(dir, '.omc', 'state', `${mode}-state.json`);
+}
+
+function readState(mode: string, sessionId?: string): Record<string, unknown> {
+  expect(existsSync(statePath(mode, sessionId)), `missing ${statePath(mode, sessionId)}`).toBe(true);
+  return JSON.parse(readFileSync(statePath(mode, sessionId), 'utf-8')) as Record<string, unknown>;
+}
+
+describe('state_write keeps the run fields of the same session', () => {
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'omc-ralph-state-merge-'));
+    // Make the temporary directory a git repository, so the state path resolved inside worktree-paths lands under dir.
+    execFileSync('git', ['init', '-q'], { cwd: dir });
+  });
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('[D066-N1] a write of the same session that omits started_at and session_id keeps both of them', async () => {
+    const first = await stateWriteTool.handler({
+      mode: 'ralph',
+      active: true,
+      iteration: 1,
+      started_at: STARTED,
+      session_id: SESSION,
+      workingDirectory: dir,
+    });
+    expect(first.isError).toBeUndefined();
+
+    const second = await stateWriteTool.handler({
+      mode: 'ralph',
+      iteration: 2,
+      session_id: SESSION,
+      workingDirectory: dir,
+    });
+    expect(second.isError).toBeUndefined();
+
+    expect(readState('ralph', SESSION)).toMatchObject({
+      active: true,
+      iteration: 2,
+      started_at: STARTED,
+      session_id: SESSION,
+    });
+  });
+
+  it('[D01819] a write that omits the prompt and the limit keeps them and the active flag', async () => {
+    const first = await stateWriteTool.handler({
+      mode: 'ralph',
+      active: true,
+      iteration: 1,
+      max_iterations: 10,
+      task_description: 'napraw parser',
+      started_at: STARTED,
+      workingDirectory: dir,
+    });
+    expect(first.isError).toBeUndefined();
+
+    const second = await stateWriteTool.handler({
+      mode: 'ralph',
+      iteration: 2,
+      workingDirectory: dir,
+    });
+    expect(second.isError).toBeUndefined();
+
+    expect(readState('ralph')).toMatchObject({
+      active: true,
+      iteration: 2,
+      max_iterations: 10,
+      task_description: 'napraw parser',
+    });
+  });
+
+  it('[D066-N1] an active write without started_at and session_id records both', async () => {
+    const started = await stateWriteTool.handler({
+      mode: 'ralph',
+      active: true,
+      iteration: 1,
+      session_id: SESSION,
+      workingDirectory: dir,
+    });
+    expect(started.isError).toBeUndefined();
+
+    const state = readState('ralph', SESSION);
+    expect(state.session_id).toBe(SESSION);
+    expect(typeof state.started_at).toBe('string');
+    expect(Number.isNaN(Date.parse(state.started_at as string))).toBe(false);
+  });
+
+  it('an active write without session_id records the start time and no owner', async () => {
+    const started = await stateWriteTool.handler({
+      mode: 'ralph',
+      active: true,
+      iteration: 1,
+      workingDirectory: dir,
+    });
+    expect(started.isError).toBeUndefined();
+
+    const state = readState('ralph');
+    expect(typeof state.started_at).toBe('string');
+    expect(state).not.toHaveProperty('session_id');
+  });
+
+  it('a write without session_id does not merge into a state that has an owner', async () => {
+    const owned = await stateWriteTool.handler({
+      mode: 'ralph',
+      active: true,
+      iteration: 1,
+      task_description: 'zadanie innej sesji',
+      state: { session_id: SESSION },
+      workingDirectory: dir,
+    });
+    expect(owned.isError).toBeUndefined();
+
+    const anonymous = await stateWriteTool.handler({
+      mode: 'ralph',
+      iteration: 2,
+      workingDirectory: dir,
+    });
+    expect(anonymous.isError).toBeUndefined();
+
+    const state = readState('ralph');
+    expect(state).toMatchObject({ iteration: 2 });
+    expect(state).not.toHaveProperty('task_description');
+    expect(state).not.toHaveProperty('session_id');
+  });
+
+  it('a ralplan run started after a finished one starts from zero', async () => {
+    const started = await stateWriteTool.handler({
+      mode: 'ralplan',
+      active: true,
+      current_phase: 'plan',
+      task_description: 'plan A',
+      started_at: STARTED,
+      session_id: SESSION,
+      workingDirectory: dir,
+    });
+    expect(started.isError).toBeUndefined();
+
+    const finished = await stateWriteTool.handler({
+      mode: 'ralplan',
+      active: false,
+      current_phase: 'complete',
+      completed_at: FINISHED,
+      session_id: SESSION,
+      workingDirectory: dir,
+    });
+    expect(finished.isError).toBeUndefined();
+    expect(readState('ralplan', SESSION)).toMatchObject({ active: false, task_description: 'plan A' });
+
+    const next = await stateWriteTool.handler({
+      mode: 'ralplan',
+      active: true,
+      current_phase: 'plan',
+      session_id: SESSION,
+      workingDirectory: dir,
+    });
+    expect(next.isError).toBeUndefined();
+
+    const state = readState('ralplan', SESSION);
+    expect(state).toMatchObject({ active: true, current_phase: 'plan' });
+    expect(state).not.toHaveProperty('completed_at');
+    expect(state).not.toHaveProperty('task_description');
+  });
+});

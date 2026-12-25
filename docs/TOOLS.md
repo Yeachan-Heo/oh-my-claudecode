@@ -97,6 +97,8 @@ Returns an empty response if no state file exists.
 
 Saves the state for a given mode.
 
+A write merges into the active run of the same `session_id`: fields the call does not name are kept. When the current state is finished (not active), or the write carries no `session_id` and the state has an owner, the state is replaced and the new run starts from zero. A write with a `session_id` to state owned by another session is rejected with an error in every mode. The replace rule does not apply to `autopilot` (it always merges) or `team` (its own write path). An active write records `started_at` and, when `session_id` is given, the owning session, if they are missing. A field set to `null` is cleared to `null`; `state_clear` removes the whole state.
+
 ```
 state_write(mode="ralph", state={
   active: true,
