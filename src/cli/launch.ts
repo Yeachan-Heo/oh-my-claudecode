@@ -607,9 +607,14 @@ function fileSha256(path: string): string | null {
   }
 }
 
-// Copies what the target lacks. It never overwrites or deletes, and symlinks are skipped, so nothing is written
-// through a link into the base dir. A file or dir that vanishes mid-copy is skipped alone; the rest is still copied.
-function copyMissingEntry(source: string, sourceStat: ReturnType<typeof lstatSync>, target: string): void {
+// Copies what the target lacks. It never overwrites or deletes, so nothing is written through a link into the base
+// dir. A link inside a session dir is moved as a link (see copyMissingLink). A file or dir that vanishes mid-copy is skipped alone; the rest is still copied.
+function copyMissingEntry(
+  source: string,
+  sourceStat: ReturnType<typeof lstatSync>,
+  target: string,
+  unmovedLinks: string[],
+): void {
   if (!sourceStat.isDirectory()) {
     copyMissingFile(source, sourceStat, target);
     return;
@@ -627,7 +632,23 @@ function copyMissingEntry(source: string, sourceStat: ReturnType<typeof lstatSyn
   for (const child of children) {
     const childSource = join(source, child);
     const childStat = lstatOrNull(childSource);
-    if (childStat && !childStat.isSymbolicLink()) copyMissingEntry(childSource, childStat, join(target, child));
+    if (!childStat) continue;
+    const childTarget = join(target, child);
+    if (childStat.isSymbolicLink()) copyMissingLink(childSource, childTarget, unmovedLinks);
+    else copyMissingEntry(childSource, childStat, childTarget, unmovedLinks);
+  }
+}
+
+// A link a session made inside a session dir moves to the base dir as a link, so the base never gets a copy of what it
+// points to. A link the base already has is kept as it is. A link that cannot be made (Windows without privilege) is
+// recorded in unmovedLinks and does not stop the launch.
+function copyMissingLink(source: string, target: string, unmovedLinks: string[]): void {
+  if (lstatOrNull(target)) return;
+  try {
+    const isDirectory = statSync(source, { throwIfNoEntry: false })?.isDirectory() ?? false;
+    symlinkSync(readlinkSync(source), target, isDirectory ? 'dir' : 'file');
+  } catch (error) {
+    if (!isEnoent(error)) unmovedLinks.push(source);
   }
 }
 
@@ -659,7 +680,9 @@ function appendMissingLines(sourcePath: string, targetPath: string): void {
 
 // Moves session data an older runtime dir holds into the base dir. Only the missing part is copied; later starts find
 // links in the runtime dir and copy nothing.
-function migrateSessionData(runtimeConfigDir: string, baseConfigDir: string): void {
+// Returns the session links that could not be moved into the base dir.
+function migrateSessionData(runtimeConfigDir: string, baseConfigDir: string): string[] {
+  const unmovedLinks: string[] = [];
   // An unfinished swap leaves the previous dir behind; read it only when the runtime dir is gone.
   const fromDir = pathExists(runtimeConfigDir) ? runtimeConfigDir : `${runtimeConfigDir}.prev`;
   for (const { name, kind } of OMC_SESSION_DATA_ENTRIES) {
@@ -669,12 +692,13 @@ function migrateSessionData(runtimeConfigDir: string, baseConfigDir: string): vo
       if (!sourceStat || sourceStat.isSymbolicLink()) continue;
       const targetPath = join(baseConfigDir, name);
       if (kind === 'file' && lstatOrNull(targetPath)) appendMissingLines(sourcePath, targetPath);
-      else copyMissingEntry(sourcePath, sourceStat, targetPath);
+      else copyMissingEntry(sourcePath, sourceStat, targetPath, unmovedLinks);
     } catch (error) {
       // An entry the session removed mid-copy is not data to keep.
       if (!isEnoent(error)) throw error;
     }
   }
+  return unmovedLinks;
 }
 
 // A session file is linked symbolically, then by hard link, which needs no privilege on Windows. When neither works
@@ -807,6 +831,7 @@ export function prepareOmcLaunchConfigDir(baseConfigDir = getClaudeConfigDir()):
     );
 
     rmSync(nextConfigDir, { recursive: true, force: true });
+    let unmovedSessionLinks: string[] = [];
     try {
       mkdirSync(nextConfigDir, { recursive: true });
       const nextClaudeJsonPath = join(nextConfigDir, '.claude.json');
@@ -839,7 +864,7 @@ export function prepareOmcLaunchConfigDir(baseConfigDir = getClaudeConfigDir()):
       );
 
       carrySessionFileWrites(runtimeConfigDir, nextConfigDir, baseConfigDir, previousFileHashes);
-      migrateSessionData(runtimeConfigDir, baseConfigDir);
+      unmovedSessionLinks = migrateSessionData(runtimeConfigDir, baseConfigDir);
       linkSessionData(nextConfigDir, baseConfigDir);
 
       const runtimeSettingsPath = join(nextConfigDir, 'settings.json');
@@ -876,6 +901,9 @@ export function prepareOmcLaunchConfigDir(baseConfigDir = getClaudeConfigDir()):
     }
 
     swapRuntimeConfigDir(runtimeConfigDir, nextConfigDir);
+    if (unmovedSessionLinks.length > 0) {
+      console.error(`[omc] Could not move ${unmovedSessionLinks.length} session symlink(s) to ${baseConfigDir}; they are not kept.`);
+    }
     return runtimeConfigDir;
   }, { timeoutMs: 5000, retryDelayMs: 50 });
 }

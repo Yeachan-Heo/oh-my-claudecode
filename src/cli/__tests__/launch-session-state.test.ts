@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { delimiter, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -274,6 +274,27 @@ describe('omc launch keeps the session state written into the runtime config dir
     const servers = readJson(join(rebuiltDir, '.claude.json')).mcpServers;
     expect(servers).toHaveProperty('base');
     expect(servers).not.toHaveProperty('gone');
+  });
+
+  it('a symlink a session made inside a session dir moves to the base dir as a link, and a base file of the same name is kept', () => {
+    const profileDir = makeProfileDir({});
+    const runtimeDir = prepareOmcLaunchConfigDir(profileDir);
+    const outside = join(tempRoot, 'outside.jsonl');
+    writeFileSync(outside, 'outside\n');
+    rmSync(join(runtimeDir, 'projects'), { force: true });
+    mkdirSync(join(runtimeDir, 'projects', 'p'), { recursive: true });
+    symlinkSync(outside, join(runtimeDir, 'projects', 'p', 'link.jsonl'));
+    symlinkSync(outside, join(runtimeDir, 'projects', 'p', 'kept.jsonl'));
+    mkdirSync(join(profileDir, 'projects', 'p'), { recursive: true });
+    writeFileSync(join(profileDir, 'projects', 'p', 'kept.jsonl'), 'base\n');
+
+    prepareOmcLaunchConfigDir(profileDir);
+
+    expect(lstatSync(join(profileDir, 'projects', 'p', 'link.jsonl')).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(join(profileDir, 'projects', 'p', 'link.jsonl'))).toBe(outside);
+    expect(readFileSync(join(profileDir, 'projects', 'p', 'link.jsonl'), 'utf-8')).toBe('outside\n');
+    expect(lstatSync(join(profileDir, 'projects', 'p', 'kept.jsonl')).isSymbolicLink()).toBe(false);
+    expect(readFileSync(join(profileDir, 'projects', 'p', 'kept.jsonl'), 'utf-8')).toBe('base\n');
   });
 
   it('per-project state the session saved in .claude.json survives a relaunch, and a base change after the last start wins', () => {
