@@ -44,6 +44,8 @@ describe("self-improve worktree, merge and trust doc-lint", () => {
     expect(SKILL).toContain("worktrees/{session_id}_round_*` that does NOT belong");
     expect(SKILL).toContain("(this session only)");
     expect(SKILL).toContain("(Resumability, step 5)");
+    expect(SKILL.indexOf("Takeover first if the saved `session_id` differs")).toBeGreaterThan(-1);
+    expect(SKILL.indexOf("Takeover first if the saved")).toBeLessThan(SKILL.indexOf("Persist `goal_slug`, `session_id` and `improve_wt`"));
     expect(SKILL).toContain("state_read(mode='self-improve', session_id=<old>)");
     expect(SKILL).toContain("older than 30 minutes");
     expect(SKILL).toContain("ask the user whether the old session is dead");

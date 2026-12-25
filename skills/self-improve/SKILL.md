@@ -118,7 +118,7 @@ Read these files at startup and at the beginning of each iteration:
    ```
    git -C {repo_path} branch improve/{goal_slug} {target_branch}
    ```
-   Where `{goal_slug}` is derived from the goal objective (lowercase, underscored). If the branch already exists, skip creation. Persist `goal_slug`, `session_id` and `improve_wt` in agent-settings.json. Create `{improve_wt}` if it is not registered in `git worktree list` (idempotent; a resumed run reuses it): `git -C {repo_path} worktree add {improve_wt} improve/{goal_slug}`.
+   Where `{goal_slug}` is derived from the goal objective (lowercase, underscored). If the branch already exists, skip creation. Takeover first if the saved `session_id` differs (Resumability, step 5). Persist `goal_slug`, `session_id` and `improve_wt` in agent-settings.json. Create `{improve_wt}` if it is not registered in `git worktree list` (idempotent; a resumed run reuses it): `git -C {repo_path} worktree add {improve_wt} improve/{goal_slug}`.
 10. **Mode exclusivity**: Call `state_list_active(session_id={session_id})`. If autopilot or ralph is active, refuse to start.
 11. Write initial state: `state_write(mode='self-improve', session_id={session_id}, active=true, iteration=0, started_at=<now>)`
 
