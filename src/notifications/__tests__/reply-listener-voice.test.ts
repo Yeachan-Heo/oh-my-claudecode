@@ -25,7 +25,7 @@ const telegram = vi.hoisted(() => ({
 
 vi.mock("https", async () => {
   const { EventEmitter } = await import("node:events");
-  const { readFileSync } = await import("node:fs");
+  const { existsSync, readFileSync } = await import("node:fs");
   const answer = (callback: (res: unknown) => void, status: number, body: Buffer) => {
     setImmediate(() => {
       const res = new EventEmitter() as import("node:events").EventEmitter & Record<string, unknown>;
@@ -58,8 +58,9 @@ vi.mock("https", async () => {
           answer(callback, 200, json({ ok: true, result: telegram.batches.shift() ?? [] }));
         } else if (path.includes("/getFile?file_id=")) {
           if (telegram.offsetSeenAtFirstDownload === undefined) {
-            telegram.offsetSeenAtFirstDownload = JSON.parse(readFileSync(telegram.stateFile, "utf-8"))
-              .telegramLastUpdateId;
+            telegram.offsetSeenAtFirstDownload = existsSync(telegram.stateFile)
+              ? JSON.parse(readFileSync(telegram.stateFile, "utf-8")).telegramLastUpdateId
+              : null;
           }
           const fileId = decodeURIComponent(path.split("file_id=")[1]);
           const file = telegram.files[fileId];
