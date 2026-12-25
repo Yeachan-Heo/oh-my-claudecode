@@ -24,8 +24,14 @@ describe.skipIf(process.platform !== 'linux')('scripts/uninstall.sh', () => {
 
   it('makes the omc-setup uninstall step give the user an absolute path to the script', () => {
     const skill = readFileSync('skills/omc-setup/SKILL.md', 'utf8');
-    expect(skill).toContain('absolute path');
-    expect(skill).not.toContain('OMC_SETUP_PLUGIN_ROOT');
+    const start = skill.indexOf('## Uninstall');
+    const end = skill.indexOf('## Pre-Setup Check');
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThan(start);
+    const uninstallSection = skill.slice(start, end);
+    expect(uninstallSection).toContain('absolute path');
+    expect(uninstallSection).toContain('${CLAUDE_PLUGIN_ROOT}');
+    expect(uninstallSection).not.toContain('OMC_SETUP_PLUGIN_ROOT');
   });
 
   it('preserves bundled copies through a linked agents directory', () => {
