@@ -7,6 +7,7 @@ import {
   discordInboundFiles,
   mediaLimitBytes,
   renderInboundParts,
+  safeFileName,
   slackInboundFiles,
   type InboundFile,
 } from "../inbound-media.js";
@@ -154,6 +155,27 @@ describe("discordInboundFiles", () => {
 
     await expect(file.download(join(inbox, "a.bin"), 16)).rejects.toThrow("larger than the limit");
     expect(existsSync(join(inbox, "a.bin"))).toBe(false);
+  });
+});
+
+describe("safeFileName", () => {
+  it("keeps the extension when a long name is clipped to 120 characters", () => {
+    const name = safeFileName(`${"a".repeat(200)}.pdf`);
+    expect(name.length).toBe(120);
+    expect(name.endsWith(".pdf")).toBe(true);
+  });
+
+  it("cuts a long extension, so the name never runs past 120 characters", () => {
+    const name = safeFileName(`a.${"e".repeat(200)}`);
+    expect(name.length).toBeLessThanOrEqual(120);
+    expect(name.startsWith("a.")).toBe(true);
+  });
+
+  it("prefixes Windows device names, with or without an extension", () => {
+    expect(safeFileName("CON")).toBe("_CON");
+    expect(safeFileName("nul.txt")).toBe("_nul.txt");
+    expect(safeFileName("COM1.log")).toBe("_COM1.log");
+    expect(safeFileName("CONSOLE.txt")).toBe("CONSOLE.txt");
   });
 });
 

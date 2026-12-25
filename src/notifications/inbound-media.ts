@@ -106,6 +106,9 @@ async function transcribeInbound(file: InboundFile, options: InboundOptions): Pr
   }
 }
 
+/** Device names Windows refuses as file names, with or without an extension (`NUL.txt` too). */
+const WINDOWS_RESERVED_NAME = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
+
 /**
  * The base name of a platform file name, limited to letters, digits, dots, dashes and underscores. A name that
  * starts with a dot gets no leading dot, so the file is never hidden.
@@ -114,8 +117,14 @@ export function safeFileName(name: string): string {
   const base = basename(name.replace(/\\/g, "/"))
     .replace(/[^A-Za-z0-9._-]+/g, "_")
     .replace(/^\.+/, "");
-  const clipped = base.length > NAME_MAX_CHARS ? `${base.slice(0, NAME_MAX_CHARS - extname(base).length)}${extname(base)}` : base;
-  return clipped === "" ? "file" : clipped;
+  if (base === "") return "file";
+  const device = base.includes(".") ? base.slice(0, base.indexOf(".")) : base;
+  const named = WINDOWS_RESERVED_NAME.test(device) ? `_${base}` : base;
+  if (named.length <= NAME_MAX_CHARS) return named;
+  // The extension is cut to a quarter of the limit first, so the stem keeps room for the rest of the name.
+  const ext = extname(named).slice(0, NAME_MAX_CHARS / 4);
+  const stem = named.slice(0, named.length - extname(named).length);
+  return `${stem.slice(0, NAME_MAX_CHARS - ext.length)}${ext}`;
 }
 
 /** `dir/name`, or `dir/name-2`, `dir/name-3`... when a file of that name is already there. */
