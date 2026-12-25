@@ -15,7 +15,6 @@ import { runAcpTurn } from '../../acp/turn.js';
 import { probeAdapter, reapOrphans } from '../../acp/doctor.js';
 import { isPidAlive, listSessions, resolveSessionTarget, saveSession, touch } from '../../acp/registry.js';
 import { AcpError } from '../../acp/jsonrpc.js';
-import { isAgentAliasBlocked } from '../../acp/config.js';
 
 /** Exit code of a turn that was cancelled (SIGINT convention). */
 const EXIT_CANCELLED = 130;
@@ -204,10 +203,6 @@ export function acpCommand(): Command {
       const config = loadAcpConfig(options.cwd);
       const aliases = alias === undefined ? Object.keys(config.agents) : [alias];
       for (const name of aliases) {
-        if (alias === undefined && isAgentAliasBlocked(name)) {
-          console.log(`${name}: blocked by security policy (disableExternalLLM)`);
-          continue;
-        }
         const spec = resolveAgentSpec(config, name);
         console.log(`${name}: ${[spec.command, ...spec.args].join(' ')}`);
         console.log(`  --version: ${await probeAdapter(spec)}`);
