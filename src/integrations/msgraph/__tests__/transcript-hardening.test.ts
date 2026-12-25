@@ -1,0 +1,151 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { GraphError, type GraphClient } from '../client.js';
+import {
+  handleTranscriptNotification,
+  TRANSCRIPT_NOTICE,
+  TRANSCRIPT_RETRY_DELAYS_MS,
+  type TranscriptEvent,
+} from '../transcript.js';
+
+const RESOURCE = "communications/onlineMeetings('MEET-1')/transcripts('TR-1')";
+const OTHER_RESOURCE = "communications/onlineMeetings('MEET-1')/transcripts('TR-2')";
+const VTT = 'WEBVTT\n\n00:00.000 --> 00:02.000\nhello team\n';
+
+let omcRoot: string;
+
+beforeEach(() => {
+  omcRoot = mkdtempSync(join(tmpdir(), 'omc-transcript-hardening-'));
+});
+
+afterEach(() => {
+  rmSync(omcRoot, { recursive: true, force: true });
+  vi.useRealTimers();
+});
+
+function graphWith(transcriptContent: () => Promise<string | null>): GraphClient {
+  return {
+    transcriptContent: vi.fn(transcriptContent),
+    recordingIds: vi.fn(async () => []),
+    recordingContent: vi.fn(),
+  } as unknown as GraphClient;
+}
+
+function depsFor(graph: GraphClient, emit = vi.fn(async (_id: string, _event: TranscriptEvent) => true), extra = {}) {
+  return { omcRoot, graph, env: {}, emit, ...extra };
+}
+
+const outage = async (): Promise<string | null> => {
+  throw new GraphError('Graph transcript: HTTP 503', 503);
+};
+
+describe('transcript retries are opt-in and bounded', () => {
+  it('makes one attempt by default, so a failed fetch is not retried', async () => {
+    const graph = graphWith(outage);
+    expect(await handleTranscriptNotification({ id: 'h-1', resource: RESOURCE }, depsFor(graph))).toBe('failed');
+    expect(graph.transcriptContent).toHaveBeenCalledTimes(1);
+  });
+
+  it('waits 30 s, 2 min and 10 min between the four attempts with the default delays', async () => {
+    expect(TRANSCRIPT_RETRY_DELAYS_MS).toEqual([30_000, 120_000, 600_000]);
+    vi.useFakeTimers();
+    let calls = 0;
+    const graph = graphWith(async () => {
+      calls += 1;
+      if (calls < 4) throw new GraphError('Graph transcript: HTTP 503', 503);
+      return VTT;
+    });
+    const pending = handleTranscriptNotification(
+      { id: 'h-2', resource: RESOURCE },
+      depsFor(graph, undefined, { retryDelaysMs: TRANSCRIPT_RETRY_DELAYS_MS }),
+    );
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(graph.transcriptContent).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(graph.transcriptContent).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(120_000 - 1);
+    expect(graph.transcriptContent).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(graph.transcriptContent).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(graph.transcriptContent).toHaveBeenCalledTimes(4);
+    expect(await pending).toBe('delivered');
+  });
+
+  it('answers a repeat of the notification during the wait with skipped', async () => {
+    vi.useFakeTimers();
+    let calls = 0;
+    const graph = graphWith(async () => {
+      calls += 1;
+      if (calls === 1) throw new GraphError('Graph transcript: HTTP 503', 503);
+      return VTT;
+    });
+    const pending = handleTranscriptNotification(
+      { id: 'h-3', resource: RESOURCE },
+      depsFor(graph, undefined, { retryDelaysMs: TRANSCRIPT_RETRY_DELAYS_MS }),
+    );
+    expect(await handleTranscriptNotification({ id: 'h-3', resource: RESOURCE }, depsFor(graph))).toBe('skipped');
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(await pending).toBe('delivered');
+    expect(graph.transcriptContent).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not retry a 403 from Graph, because a permission error does not heal by waiting', async () => {
+    const graph = graphWith(async () => {
+      throw new GraphError('Graph transcript: HTTP 403', 403);
+    });
+    expect(await handleTranscriptNotification({ id: 'h-4', resource: RESOURCE }, depsFor(graph, undefined, { retryDelaysMs: [0, 0] }))).toBe(
+      'failed',
+    );
+    expect(graph.transcriptContent).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not emit again when emit threw after it had delivered the event', async () => {
+    const graph = graphWith(async () => VTT);
+    const emit = vi.fn(async (_id: string, _event: TranscriptEvent): Promise<boolean> => {
+      throw new Error('write failed after delivery');
+    });
+    expect(await handleTranscriptNotification({ id: 'h-5', resource: RESOURCE }, depsFor(graph, emit, { retryDelaysMs: [0, 0] }))).toBe(
+      'failed',
+    );
+    expect(emit).toHaveBeenCalledTimes(1);
+  });
+
+  it('retries only the emit when the channel refuses it, and reuses the stored transcript', async () => {
+    const graph = graphWith(async () => VTT);
+    let accepted = false;
+    const emit = vi.fn(async (_id: string, _event: TranscriptEvent) => {
+      const ok = accepted;
+      accepted = true;
+      return ok;
+    });
+    expect(await handleTranscriptNotification({ id: 'h-6', resource: RESOURCE }, depsFor(graph, emit, { retryDelaysMs: [0] }))).toBe(
+      'delivered',
+    );
+    expect(graph.transcriptContent).toHaveBeenCalledTimes(1);
+    expect(emit).toHaveBeenCalledTimes(2);
+    expect(emit.mock.calls[0][1].meta.transcript_path).toBe(emit.mock.calls[1][1].meta.transcript_path);
+  });
+
+  it('keeps two transcripts of one meeting in separate files', async () => {
+    const graph = graphWith(async () => VTT);
+    const emit = vi.fn(async (_id: string, _event: TranscriptEvent) => true);
+    const deps = depsFor(graph, emit);
+    expect(await handleTranscriptNotification({ id: 'h-7a', resource: RESOURCE }, deps)).toBe('delivered');
+    expect(await handleTranscriptNotification({ id: 'h-7b', resource: OTHER_RESOURCE }, deps)).toBe('delivered');
+    const [first, second] = emit.mock.calls.map((call) => call[1].meta.transcript_path);
+    expect(first).toBeDefined();
+    expect(second).toBeDefined();
+    expect(first).not.toBe(second);
+  });
+
+  it('marks the event content as untrusted meeting speech before the transcript text', async () => {
+    const emit = vi.fn(async (_id: string, _event: TranscriptEvent) => true);
+    await handleTranscriptNotification({ id: 'h-8', resource: RESOURCE }, depsFor(graphWith(async () => VTT), emit));
+    const content = emit.mock.calls[0][1].content;
+    expect(content.startsWith(TRANSCRIPT_NOTICE)).toBe(true);
+    expect(content).toContain('hello team');
+  });
+});

@@ -145,6 +145,80 @@ describe("telegram_send_file", () => {
     expect(telegram.requests[0].options.path).toBe(`/bot${TOKEN}/sendDocument`);
   });
 
+  it("sends a PNG with kind auto through sendPhoto, in the photo field", async () => {
+    writeFileSync(join(project, "shot.png"), Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+
+    const result = await send({ path: "shot.png", kind: "auto" });
+
+    expect(result.isError).toBeFalsy();
+    expect(telegram.requests[0].options.path).toBe(`/bot${TOKEN}/sendPhoto`);
+    expect(bodyText()).toContain('name="photo"; filename="shot.png"');
+  });
+
+  it("sends a JPEG with kind image through sendPhoto", async () => {
+    writeFileSync(join(project, "a.jpg"), Buffer.from([0xff, 0xd8, 0xff, 0xe0]));
+
+    const result = await send({ path: "a.jpg", kind: "image" });
+
+    expect(result.isError).toBeFalsy();
+    expect(telegram.requests[0].options.path).toBe(`/bot${TOKEN}/sendPhoto`);
+  });
+
+  it("sends an MP4 with kind video through sendVideo", async () => {
+    writeFileSync(join(project, "clip.mp4"), Buffer.from("\x00\x00\x00\x18ftypisom", "latin1"));
+
+    const result = await send({ path: "clip.mp4", kind: "video" });
+
+    expect(result.isError).toBeFalsy();
+    expect(telegram.requests[0].options.path).toBe(`/bot${TOKEN}/sendVideo`);
+    expect(bodyText()).toContain('name="video"; filename="clip.mp4"');
+  });
+
+  it("sends an Ogg file with kind voice through sendVoice", async () => {
+    writeFileSync(join(project, "reply.ogg"), Buffer.from("OggS\x00\x02", "latin1"));
+
+    const result = await send({ path: "reply.ogg", kind: "voice" });
+
+    expect(result.isError).toBeFalsy();
+    expect(telegram.requests[0].options.path).toBe(`/bot${TOKEN}/sendVoice`);
+  });
+
+  it("refuses a PNG with kind voice before any request", async () => {
+    writeFileSync(join(project, "shot.png"), Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+
+    const result = await send({ path: "shot.png", kind: "voice" });
+
+    expect(result.isError).toBe(true);
+    expect(telegram.requests).toHaveLength(0);
+  });
+
+  it("refuses a PNG with kind video before any request", async () => {
+    writeFileSync(join(project, "shot.png"), Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+
+    const result = await send({ path: "shot.png", kind: "video" });
+
+    expect(result.isError).toBe(true);
+    expect(telegram.requests).toHaveLength(0);
+  });
+
+  it("sends unknown bytes with kind auto as a document", async () => {
+    writeFileSync(join(project, "notes.txt"), "plain text");
+
+    const result = await send({ path: "notes.txt", kind: "auto" });
+
+    expect(result.isError).toBeFalsy();
+    expect(telegram.requests[0].options.path).toBe(`/bot${TOKEN}/sendDocument`);
+  });
+
+  it("refuses a kind outside file, auto, image, video and voice", async () => {
+    writeFileSync(join(project, "notes.txt"), "x");
+
+    const result = await send({ path: "notes.txt", kind: "sticker" });
+
+    expect(result.isError).toBe(true);
+    expect(telegram.requests).toHaveLength(0);
+  });
+
   it("returns an error and sends nothing when no Telegram configuration exists, and names the variables", async () => {
     vi.mocked(getNotificationConfig).mockReturnValue(null);
     writeFileSync(join(project, "notes.txt"), "x");

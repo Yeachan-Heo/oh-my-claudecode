@@ -21,6 +21,7 @@ import {
   runChannelServer,
   sendChannelEvent,
 } from './channel-server.js';
+import { rememberEmittedChat } from '../notifications/channel-actions.js';
 import {
   type ChannelSourceContext,
   channelSourceNames,
@@ -136,6 +137,8 @@ export function startChannelSources(
           return false;
         }
         const meta = event.meta ?? {};
+        // A reply through message_channel is allowed only to a chat that a source emitted in this session.
+        if (meta.chat_id !== undefined) rememberEmittedChat(source.name, String(meta.chat_id));
         if (!store) {
           await sendChannelEvent(server, { source: source.name, content: event.content, meta });
           return true;
@@ -222,8 +225,10 @@ export function runChannelSources(options: {
   transport: RunChannelServerOptions['transport'];
   allowedSenders: ReadonlySet<string>;
   processRef?: RunChannelServerOptions['processRef'];
+  configureServer?: (server: Server) => void;
 }): Promise<string> {
   const server = createChannelServer(sourceInstructions(options.plan));
+  options.configureServer?.(server);
   let runtime: ChannelRuntime | undefined;
   return runChannelServer({
     server,

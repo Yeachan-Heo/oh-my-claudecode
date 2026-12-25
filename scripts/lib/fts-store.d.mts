@@ -187,6 +187,15 @@ export function getMeta(store: FtsStore | null, key: string): string | null;
 export function setMeta(store: FtsStore | null, key: string, value: string): void;
 
 /**
+ * Total bytes of the sources of one kind (`doc:<label>`), 0 when there are none. Null for a null store or a damaged index. Throws
+ * a TypeError for a kind that does not start with tool:, run: or doc:.
+ */
+export function kindBytes(store: FtsStore | null, kind: string): number | null;
+
+/** The texts of the sources of one kind, oldest first; [] for none, a null store or a damaged index. */
+export function kindTexts(store: FtsStore | null, kind: string): string[];
+
+/**
  * Deletes the sources older than each index's retention under `<stateRoot>/state/fts`. Returns the number removed; 0 when the
  * index is off or has no files.
  */

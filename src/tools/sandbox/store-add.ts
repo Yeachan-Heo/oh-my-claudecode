@@ -24,7 +24,7 @@ const URL_TIMEOUT_MS = 15_000;
 const REDIRECTS_MAX = 5;
 /** The list of indexed sources in a reply: one line each, within the bound of a batch reply. */
 const REPLY_MAX_BYTES = 16584;
-const LABEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$/;
+export const LABEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$/;
 const TEXT_TYPE = /^(text\/|application\/(json|xml|javascript)|application\/xhtml\+xml)/;
 
 const storeAddSchema = {

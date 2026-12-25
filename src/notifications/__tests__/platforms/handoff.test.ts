@@ -45,3 +45,4 @@ describe("handoff gate", () => {
     expect(presenceCommandOk("exit 3")).toBe(false);
   });
 });
+

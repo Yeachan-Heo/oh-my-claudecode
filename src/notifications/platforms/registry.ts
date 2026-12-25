@@ -23,14 +23,48 @@ export interface InboundDisposition {
  */
 export type InboundHandler = (message: InboundMessage) => unknown;
 
+/** Final outcome of a durable inbound message. A message whose reply failed is retried by the queue and gets none. */
+export type PromptOutcome = "delivered" | "dropped";
+
 export interface PlatformAdapter {
   /** Platform id: the value of the route `platform` field and of the notification platform name. */
   readonly id: string;
+  /**
+   * Set on adapters that receive HTTP webhooks: each inbound message is written to the durable queue before the webhook
+   * is answered, and the poll loop hands it to the reply path later.
+   */
+  readonly durableInbound?: true;
+  /** Durable inbound only: awaited before the message is handled; false drops it. */
+  readonly beforePrompt?: (message: InboundMessage) => Promise<boolean>;
+  /** Durable inbound only: awaited once the message is delivered or dropped for good. */
+  readonly onPromptSettled?: (message: InboundMessage, outcome: PromptOutcome) => Promise<void>;
   /** Deliver one notification. Errors are reported in the result, never thrown. */
   send(payload: NotificationPayload): Promise<NotificationResult>;
   /** Receive messages until `signal` aborts. Only adapters that take input implement it. */
   startInbound?(onMessage: InboundHandler, signal: AbortSignal, log: (message: string) => void): Promise<void>;
+  /** False when a pairing code must not be issued for this adapter, because its sender is not a single person. */
+  readonly allowsPairing?: boolean;
+  /**
+   * Sends text to one conversation, named by its chat id (`InboundMessage.chat`). With `replyTo` the text answers that
+   * inbound message; without it the text starts a new message. Errors are reported in the result.
+   */
+  sendToChat?(chat: string, text: string, replyTo?: ReplyTarget): Promise<NotificationResult>;
+  /** Sends one media file to a conversation, with the same `replyTo` rule as sendToChat. Errors are reported in the result, never thrown. */
+  sendMediaToChat?(chat: string, media: ChatMedia, replyTo?: ReplyTarget): Promise<NotificationResult>;
+  /** Scheduled sends may start a conversation with no message from the user first. Off unless set to true. */
+  canColdSend?: boolean;
 }
+
+/** A file to send to a chat: its kind as the adapter names it, and either an https URL the platform fetches or the bytes. */
+export type ChatMedia = { kind: string; url: string } | { kind: string; bytes: Buffer };
+
+/** The inbound message a reply answers, by its platform id. Only a platform with passive replies uses it. */
+export interface ReplyTarget {
+  messageId: string;
+}
+
+/** An adapter that answers in a chat by its chat id: the group persona and the schedules need it. */
+export type ChatAdapter = PlatformAdapter & { sendToChat: NonNullable<PlatformAdapter["sendToChat"]> };
 
 const adapters = new Map<string, PlatformAdapter>();
 for (const adapter of BUILTIN_PLATFORM_ADAPTERS) adapters.set(adapter.id, adapter);
@@ -46,6 +80,12 @@ export function platformAdapter(id: string): PlatformAdapter | undefined {
 
 export function platformAdapters(): PlatformAdapter[] {
   return [...adapters.values()];
+}
+
+/** The adapter with this id when it can answer in a chat by chat id. */
+export function chatAdapter(id: string): ChatAdapter | undefined {
+  const adapter = platformAdapter(id);
+  return adapter?.sendToChat ? (adapter as ChatAdapter) : undefined;
 }
 
 /** The environment switch of a platform: OMC_<ID>, with dashes read as underscores. */

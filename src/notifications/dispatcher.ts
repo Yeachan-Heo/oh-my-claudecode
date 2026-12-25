@@ -43,6 +43,8 @@ import {
   sendText as sendFeishuText,
 } from "./feishu.js";
 import { handoffAllows } from "./platforms/handoff.js";
+import { channelMediaEnabled } from "./inbound-media.js";
+import { chunkBlock } from "./progress-draft.js";
 import { isAdapterActivated, platformAdapters } from "./platforms/registry.js";
 
 /** Per-request timeout for individual platform sends */
@@ -55,6 +57,12 @@ const DISPATCH_TIMEOUT_MS = 15_000;
 
 /** Discord maximum content length */
 const DISCORD_MAX_CONTENT_LENGTH = 2000;
+
+/** Telegram's limit for one text message. */
+const TELEGRAM_MAX_TEXT_LENGTH = 4096;
+
+/** Slack's default limit for one text message, used when the config names none. */
+const SLACK_DEFAULT_TEXT_CHUNK_LIMIT = 8000;
 
 const TELEGRAM_API_HOST = "api.telegram.org";
 const TELEGRAM_API_PORT = 443;
@@ -251,7 +259,7 @@ function telegramRequestOptions(
   bodyLength: number,
   botToken: string,
   timeoutMs: number = SEND_TIMEOUT_MS,
-  method: "sendMessage" | "sendDocument" | "sendVoice" = "sendMessage",
+  method: "sendMessage" | TelegramFileUpload["method"] = "sendMessage",
   contentType = "application/json",
 ): RequestOptions {
   return telegramApiRequestOptions(`/bot${botToken}/${method}`, bodyLength, contentType, timeoutMs);
@@ -451,10 +459,22 @@ export async function sendDiscord(
 }
 
 /**
- * Send notification via Discord Bot API (token + channel ID).
- * Bot token and channel ID should be resolved in config layer.
+ * Send notification via Discord Bot API (token + channel ID). Bot token and channel ID should be resolved in config layer.
+ * With OMC_CHANNEL_MEDIA=1 a long text goes out as several messages, each with the mention; without it the text is cut
+ * to one message, as before.
  */
 export async function sendDiscordBot(
+  config: DiscordBotNotificationConfig,
+  payload: NotificationPayload,
+): Promise<NotificationResult> {
+  if (!channelMediaEnabled()) return sendDiscordBotText(config, payload);
+  const overhead = config.mention ? config.mention.length + 1 : 0;
+  return sendChunks(chunkBlock(payload.message, DISCORD_MAX_CONTENT_LENGTH - overhead), (text) =>
+    sendDiscordBotText(config, { ...payload, message: text }),
+  );
+}
+
+async function sendDiscordBotText(
   config: DiscordBotNotificationConfig,
   payload: NotificationPayload,
 ): Promise<NotificationResult> {
@@ -580,10 +600,38 @@ function postTelegram(botToken: string, message: Record<string, unknown>, timeou
 }
 
 /**
- * Send notification via Telegram bot API.
- * Uses native https module with IPv4 to avoid fetch/undici IPv6 connectivity issues.
+ * Sends the chunks of one text in order and stops at the first failure. The result is the last one sent.
+ */
+async function sendChunks(
+  chunks: readonly string[],
+  send: (text: string) => Promise<NotificationResult>,
+): Promise<NotificationResult> {
+  let result = await send(chunks[0] ?? "");
+  for (const text of chunks.slice(1)) {
+    if (!result.success) return result;
+    result = await send(text);
+  }
+  return result;
+}
+
+/**
+ * Send notification via Telegram bot API. With OMC_CHANNEL_MEDIA=1 a text longer than one message goes out in
+ * several messages, cut at line ends; without it the text goes out whole, as before.
  */
 export async function sendTelegram(
+  config: TelegramNotificationConfig,
+  payload: NotificationPayload,
+): Promise<NotificationResult> {
+  if (!channelMediaEnabled()) return sendTelegramText(config, payload);
+  return sendChunks(chunkBlock(payload.message, TELEGRAM_MAX_TEXT_LENGTH), (text) =>
+    sendTelegramText(config, { ...payload, message: text }),
+  );
+}
+
+/**
+ * One Telegram text message. Uses native https module with IPv4 to avoid fetch/undici IPv6 connectivity issues.
+ */
+async function sendTelegramText(
   config: TelegramNotificationConfig,
   payload: NotificationPayload,
 ): Promise<NotificationResult> {
@@ -657,10 +705,38 @@ export async function sendTelegramDocument(
   });
 }
 
+/** How a file is sent to Telegram: as a document, a photo, a video or a voice note. */
+export type TelegramUploadKind = "document" | "photo" | "video" | "voice";
+
+const TELEGRAM_UPLOAD_METHOD: Record<TelegramUploadKind, "sendDocument" | "sendPhoto" | "sendVideo" | "sendVoice"> = {
+  document: "sendDocument",
+  photo: "sendPhoto",
+  video: "sendVideo",
+  voice: "sendVoice",
+};
+
+export interface TelegramFileInput extends TelegramDocumentInput {
+  kind: TelegramUploadKind;
+}
+
+/**
+ * Send a file to a Telegram chat as the kind it names. The caller checks that the bytes fit the kind. Error texts
+ * never contain the bot token.
+ */
+export async function sendTelegramFile(config: TelegramNotificationConfig, input: TelegramFileInput): Promise<NotificationResult> {
+  return uploadTelegramFile(config, {
+    method: TELEGRAM_UPLOAD_METHOD[input.kind],
+    fileField: input.kind,
+    filePath: input.filePath,
+    fileName: input.fileName,
+    fields: input.caption ? [["caption", input.caption]] : [],
+  });
+}
+
 /** One file of a Telegram multipart upload. `fields` are sent after chat_id, in order. */
 interface TelegramFileUpload {
-  method: "sendDocument" | "sendVoice";
-  fileField: "document" | "voice";
+  method: "sendDocument" | "sendPhoto" | "sendVideo" | "sendVoice";
+  fileField: TelegramUploadKind;
   filePath: string;
   fileName: string;
   fields: Array<[name: string, value: string]>;
@@ -905,10 +981,23 @@ export async function sendSlack(
 }
 
 /**
- * Send notification via Slack Bot Web API (chat.postMessage).
- * Returns message timestamp (ts) as messageId for reply correlation.
+ * Send notification via Slack Bot Web API (chat.postMessage). Returns message timestamp (ts) as messageId for reply
+ * correlation. With OMC_CHANNEL_MEDIA=1 a long text goes out as several messages, each
+ * with the mention, of at most `textChunkLimit` characters (default 8000); without it the text goes out whole, as before.
  */
 export async function sendSlackBot(
+  config: SlackBotNotificationConfig,
+  payload: NotificationPayload,
+): Promise<NotificationResult> {
+  if (!channelMediaEnabled()) return sendSlackBotText(config, payload);
+  const limit = Math.max(1000, config.textChunkLimit ?? SLACK_DEFAULT_TEXT_CHUNK_LIMIT);
+  const overhead = composeSlackText("", config.mention).length;
+  return sendChunks(chunkBlock(payload.message, limit - overhead), (text) =>
+    sendSlackBotText(config, { ...payload, message: text }),
+  );
+}
+
+async function sendSlackBotText(
   config: SlackBotNotificationConfig,
   payload: NotificationPayload,
 ): Promise<NotificationResult> {
@@ -1212,9 +1301,11 @@ export async function dispatchNotifications(
   }
 
   // Chat adapters (platforms/): each one whose OMC_<ID>=1 switch is set and that the caller's platforms list names sends
-  // the payload, unless its handoff gate holds it (the screen is unlocked, or locked for less than the idle time).
+  // the payload, unless its handoff gate holds it (the screen is unlocked, or locked for less than the idle time), or the
+  // event has notifications off.
+  const eventOff = config.events?.[event]?.enabled === false;
   for (const adapter of platformAdapters()) {
-    if (!allowed(adapter.id) || !isAdapterActivated(adapter.id) || !handoffAllows(adapter.id)) continue;
+    if (eventOff || !allowed(adapter.id) || !isAdapterActivated(adapter.id) || !handoffAllows(adapter.id)) continue;
     sends.set(adapter.id, adapter.send(payloadFor(adapter.id)));
   }
 

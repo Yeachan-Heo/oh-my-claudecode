@@ -59,6 +59,9 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'sandbox-run': 'sandbox-run',
   'effect': 'effect',
   'artifact': 'artifact',
+  'homeassistant': 'homeassistant',
+  'voice': 'voice',
+  'channels': 'channels',
   'x': 'x',
   'media': 'media',
   'jq': 'jq',
@@ -124,6 +127,9 @@ const OPT_IN_GROUPS = [
   'media',
   'meetings',
   'tts',
+  'homeassistant',
+  'voice',
+  'channels',
 ];
 
 function parseGroupList(value) {

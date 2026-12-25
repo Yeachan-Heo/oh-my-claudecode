@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  NTFY_INBOUND_WARNING,
   NTFY_MAX_MESSAGE_BYTES,
+  ntfyAdapter,
   ntfyAuthorization,
   runNtfyInbound,
   sendNtfy,
@@ -68,7 +70,8 @@ describe("ntfy publish", () => {
     const headers = init.headers as Record<string, string>;
     expect(headers.Authorization).toBe("Bearer tk_x");
     expect(headers.Title).toBe("session-idle");
-    expect(headers.Tags).toBe("omc");
+    expect(headers.Tags).toBe("omc-own");
+    expect(init.signal).toBeDefined();
     expect(headers["X-Markdown"]).toBeUndefined();
   });
 
@@ -133,12 +136,12 @@ describe("ntfy inbound", () => {
     expect((init.headers as Record<string, string>).Authorization).toBe("Bearer tk_x");
   });
 
-  it("drops a message the adapter published itself, tagged omc", async () => {
+  it("drops a message the adapter published itself, tagged omc-own", async () => {
     const controller = new AbortController();
     const received: string[] = [];
     const fetchImpl = vi.fn(async () =>
       streamResponse([
-        `{"id":"m1","time":1,"event":"message","topic":"omc-topic","message":"own notice","tags":["omc"]}\n`,
+        `{"id":"m1","time":1,"event":"message","topic":"omc-topic","message":"own notice","tags":["omc-own"]}\n`,
         `{"id":"m2","time":2,"event":"message","topic":"omc-topic","message":"continue"}\n`,
       ]),
     );
@@ -216,5 +219,43 @@ describe("ntfy inbound", () => {
     expect(fetchImpl).toHaveBeenCalledTimes(1);
     expect(log).toHaveBeenCalledTimes(1);
     expect(onMessage).not.toHaveBeenCalled();
+  });
+
+  it("reconnects when the stream stays silent past the idle limit", async () => {
+    const controller = new AbortController();
+    const log = vi.fn();
+    const fetchImpl = vi.fn(async () => {
+      if (fetchImpl.mock.calls.length >= 3) controller.abort();
+      return new Response(new ReadableStream<Uint8Array>({ start() {} }), { status: 200 });
+    });
+    await runNtfyInbound({
+      settings,
+      signal: controller.signal,
+      log,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleep: async () => {},
+      idleMs: 10,
+      onMessage: () => {},
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("no event"));
+  });
+
+  it("warns at inbound start that the topic is the sender check, also with a token", async () => {
+    process.env.OMC_NTFY_TOPIC = "omc-topic";
+    process.env.OMC_NTFY_SERVER_URL = "https://ntfy.example";
+    process.env.OMC_NTFY_TOKEN = "tk_x";
+    const controller = new AbortController();
+    controller.abort();
+    const log = vi.fn();
+    try {
+      await ntfyAdapter.startInbound?.(() => {}, controller.signal, log);
+    } finally {
+      delete process.env.OMC_NTFY_TOPIC;
+      delete process.env.OMC_NTFY_SERVER_URL;
+      delete process.env.OMC_NTFY_TOKEN;
+    }
+    expect(NTFY_INBOUND_WARNING).toContain("Reserve the topic");
+    expect(log).toHaveBeenCalledWith(NTFY_INBOUND_WARNING);
   });
 });

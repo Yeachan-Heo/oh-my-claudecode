@@ -10,7 +10,9 @@ import { z } from 'zod';
 import { ftsStoreUnavailableReason, replaceSource, search, type FtsStore } from '../../../scripts/lib/fts-store.mjs';
 import { loadSecretLiterals, maskStoredSecretsIn } from '../../../scripts/lib/secret-literals.mjs';
 import { UNMASKABLE_REFUSAL, withOutputIndex } from '../output-tools.js';
+import { validateWorkingDirectory } from '../../lib/worktree-paths.js';
 import { capToolText } from '../tool-output.js';
+import { resolveStoredSource, storedSourceEnabled, withSourceFile } from '../stored-source.js';
 import { RUN_TIMEOUT_MS, runProgram, type RunResult, type SandboxLanguage } from './runner.js';
 import { storeAddTool } from './store-add.js';
 
@@ -38,6 +40,10 @@ const sandboxRunSchema = {
   language: z.enum(['python', 'node', 'bash']).describe('python, node or bash'),
   code: z.string().min(1).max(CODE_MAX).describe('The program; 30 s limit'),
   intent: z.string().min(1).max(200).optional().describe('Text whose best chunks a large output shows'),
+  // Advertised only with OMC_STORED_SOURCE=1 when the server starts: the program reads the named result from the file OMC_SOURCE.
+  ...(storedSourceEnabled()
+    ? { source: z.string().min(1).max(300).optional().describe('Saved result the program reads from the file OMC_SOURCE: sha:<sha> (a sandbox run or tool output), doc:<label> (store_add) or agent:<id> (a subagent report)') }
+    : {}),
 };
 
 const sandboxBatchSchema = {
@@ -158,14 +164,20 @@ function headAndTail(text: string): string {
   return `${head}\n[... ${omitted} bytes omitted ...]\n${tail}`;
 }
 
+// Runs the program with the text of a stored source in the file OMC_SOURCE names. A source that cannot be read stops the run before it starts.
+async function runWithStoredSource(language: SandboxLanguage, code: string, source: string): Promise<RunResult> {
+  const stored = resolveStoredSource(source, validateWorkingDirectory());
+  if ('error' in stored) throw new Error(stored.error);
+  return withSourceFile(stored.text, (path) => runProgram(language, code, { OMC_SOURCE: path }));
+}
 // A run is keyed by the sha256 of its text: the same output kept twice is one source, dated by its last run, so a search finds one copy of it.
 const runSourceKey = (text: string) => `run:${createHash('sha256').update(text).digest('hex')}`;
 
 /** Runs one program and answers with its output: whole when it is short, else its best chunks and the sha of the stored output. */
-async function runAndAnswer(language: SandboxLanguage, code: string, intent: string | undefined): Promise<Reply> {
+async function runAndAnswer(language: SandboxLanguage, code: string, intent: string | undefined, source?: string): Promise<Reply> {
   let result: RunResult;
   try {
-    result = await runProgram(language, code);
+    result = source === undefined ? await runProgram(language, code) : await runWithStoredSource(language, code, source);
   } catch (error) {
     return reply(`sandbox_run: ${errorText(error)}`, true);
   }
@@ -207,7 +219,13 @@ const sandboxRunTool = {
     if (!parsed.success) {
       return reply(`sandbox_run: ${parsed.error.issues.map((issue) => `${issue.path.join('.') || 'arguments'}: ${issue.message}`).join('; ')}`, true);
     }
-    return runAndAnswer(parsed.data.language, parsed.data.code, parsed.data.intent);
+    // A source argument reaches the schema only with OMC_STORED_SOURCE=1 at start; without it the argument is refused, not dropped.
+    const rawSource = typeof args === 'object' && args !== null ? (args as { source?: unknown }).source : undefined;
+    if (rawSource !== undefined && parsed.data.source === undefined) {
+      return reply('sandbox_run: source needs OMC_STORED_SOURCE=1 in the environment the server starts with.', true);
+    }
+    const source = typeof parsed.data.source === 'string' ? parsed.data.source : undefined;
+    return runAndAnswer(parsed.data.language, parsed.data.code, parsed.data.intent, source);
   },
 };
 

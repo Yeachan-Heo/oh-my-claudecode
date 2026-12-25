@@ -180,6 +180,19 @@ function page(text: string, offset: number, limit: number): string {
   return `${text.slice(start, end)}\n\n${footer}`;
 }
 
+/**
+ * The saved report of one agent, as text, for another tool that takes a result as input (stored source). It is looked up as
+ * agent_result looks it up in the project of `projectRoot`, and returns the same error text when the report is not there or damaged.
+ */
+export function readStoredAgentReport(agentId: string, projectRoot: string): { text: string } | { error: string } {
+  if (!AGENT_ID_PATTERN.test(agentId)) return { error: 'agent id: 1 to 128 letters, digits, "_" or "-".' };
+  const located = locate(join(getOmcRoot(projectRoot), 'state', 'sessions'), agentId, undefined, process.env.CLAUDE_CODE_SESSION_ID);
+  if ('error' in located) return { error: located.error };
+  const read = readResult(located.file);
+  if ('error' in read) return { error: read.error };
+  return { text: read.record.text };
+}
+
 // One line per saved result, newest first: id, type, time and size, read from each file (a file that does not parse is named as such).
 function listResults(root: string, session: string | undefined): string {
   const sessions = session !== undefined ? [session] : sessionNames(root);

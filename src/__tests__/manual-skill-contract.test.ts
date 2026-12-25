@@ -17,6 +17,7 @@ const SKILLS_DIR = join(REPO_ROOT, 'skills');
 export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'actions-audit', maxBytes: 7000 },
   { name: 'adversarial-qa', maxBytes: 6500 },
+  { name: 'agent-mailbox', maxBytes: 4096 },
   { name: 'agent-reproduce-align', maxBytes: 8192 },
   { name: 'agent-reproduce-feature', maxBytes: 8192 },
   { name: 'api-debug', maxBytes: 7000 },
@@ -38,6 +39,7 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'eval-integrity', maxBytes: 5000 },
   { name: 'figma', maxBytes: 3584 },
   { name: 'find-simplifications', maxBytes: 6000 },
+  { name: 'follow-through', maxBytes: 4096 },
   { name: 'goal-draft', maxBytes: 9500 },
   { name: 'graph-design', maxBytes: 8000 },
   { name: 'healthcheck', maxBytes: 3600 },
@@ -73,6 +75,7 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'test-failures', maxBytes: 4000 },
   { name: 'ultraqa', maxBytes: 700 },
   { name: 'ultrawork', maxBytes: 700 },
+  { name: 'verify-pr', maxBytes: 8192 },
   { name: 'visual-qa', maxBytes: 8000 },
   { name: 'webchat', maxBytes: 1400 },
   { name: 'writer-memory', maxBytes: 700 },

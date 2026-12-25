@@ -673,6 +673,26 @@ export function fetch(store, sha, { offset = 0, limit = DEFAULT_FETCH_LIMIT, pat
   });
 }
 
+function checkKind(kind) {
+  if (typeof kind !== 'string' || !KIND_PATTERN.test(kind)) throw new TypeError('kind must start with tool:, run: or doc:');
+}
+
+/**
+ * Total bytes of the sources of one kind (`doc:<label>`), 0 when there are none. Returns null for a null store or a damaged index.
+ */
+export function kindBytes(store, kind) {
+  checkKind(kind);
+  if (!store) return null;
+  return run(store, null, (db) => db.prepare('SELECT COALESCE(SUM(bytes), 0) AS total FROM sources WHERE kind = ?').get(kind).total);
+}
+
+/** The texts of the sources of one kind, oldest first. [] for none, a null store or a damaged index. */
+export function kindTexts(store, kind) {
+  checkKind(kind);
+  if (!store) return [];
+  return run(store, [], (db) => db.prepare('SELECT body FROM sources WHERE kind = ? ORDER BY created, id').all(kind).map((row) => row.body));
+}
+
 // Deletes the sources older than the index's retention (none for a null retention). Returns the number of sources removed.
 function purgeFile(Database, file, now) {
   const db = openFile(Database, file);
