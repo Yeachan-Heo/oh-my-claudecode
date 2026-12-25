@@ -47,7 +47,8 @@ if (process.platform === 'win32') {
 // ~ and a backslash means the home directory, and any other value is used as given, normalized as text like the
 // runtime does (a .. after a link folds the link away, a ~ anywhere else is literal).
 const home = os.homedir();
-const configured = (process.env.CLAUDE_CONFIG_DIR || '').trim();
+const CONFIG_DIR_VAR = 'CLAUDE_CONFIG_DIR';
+const configured = (process.env[CONFIG_DIR_VAR] || '').trim();
 const configDir = !configured
   ? path.join(home, '.claude')
   : configured === '~'
@@ -1893,7 +1894,7 @@ const withIsolatedHome = (run) => {
     fs.rmSync(home, { recursive: true, force: true });
   }
 };
-const isolatedEnv = (home) => ({ ...process.env, HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: path.join(home, 'config') });
+const isolatedEnv = (home) => ({ ...process.env, HOME: home, USERPROFILE: home, [CONFIG_DIR_VAR]: path.join(home, 'config') });
 const firstLine = (text) => String(text ?? '').trim().split('\n')[0];
 // Why a child process failed: the error code of a spawn or a timeout, else the line of its stderr that names the error (the first
 // line is often a location), else the exit status.
@@ -1907,7 +1908,7 @@ const hookFiles = () => {
   const config = readJson(path.join(SCRIPT_ROOT, 'hooks', 'hooks.json'));
   const files = new Set();
   for (const [, rel] of JSON.stringify(config).matchAll(/\$\{CLAUDE_PLUGIN_ROOT\}\/([^\s"'\\]+)/g)) files.add(rel);
-  return [...files].sort();
+  return [...files];
 };
 const checkHooks = () => {
   let files;
