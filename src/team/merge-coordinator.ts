@@ -77,10 +77,18 @@ function gitCommonDirOf(repoRoot: string): string {
 }
 
 function readHarnessMergeLedger(ledgerPath: string): HarnessMergeLedger | undefined {
+  let raw: string;
   try {
-    return JSON.parse(readFileSync(ledgerPath, 'utf-8')) as HarnessMergeLedger;
-  } catch {
-    return undefined;
+    raw = readFileSync(ledgerPath, 'utf-8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  }
+  try {
+    return JSON.parse(raw) as HarnessMergeLedger;
+  } catch (error) {
+    // An unreadable record is not an absent one: starting over would keep OMC's driver and attribute lines for good.
+    throw new Error(`harness merge ledger ${ledgerPath} is unreadable: ${error instanceof Error ? error.message : String(error)}`);
   }
 }
 

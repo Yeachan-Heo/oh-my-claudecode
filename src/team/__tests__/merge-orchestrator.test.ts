@@ -5,7 +5,7 @@
 // the mocked exec*Sync surface.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, mkdirSync, rmSync, existsSync, readFileSync, realpathSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, existsSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
@@ -114,6 +114,7 @@ import {
 } from '../merge-orchestrator.js';
 import { sanitizeName } from '../tmux-session.js';
 import { atomicWriteJson } from '../fs-utils.js';
+import { configureHarnessMergeAttributes } from '../merge-coordinator.js';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -1295,6 +1296,16 @@ describe('drainAndStop suppresses fan-out rebase', () => {
       );
       expect(mergeIndexes.length).toBeGreaterThan(0);
       expect(unsetIndex).toBeGreaterThan(Math.max(...mergeIndexes));
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses to start on an unreadable harness merge ledger instead of treating it as absent', () => {
+    const repoRoot = makeRepoRoot();
+    try {
+      writeFileSync(join(repoRoot, 'omc-harness-merge.json'), '{"leases": [');
+      expect(() => configureHarnessMergeAttributes(repoRoot)).toThrow(/is unreadable/);
     } finally {
       rmSync(repoRoot, { recursive: true, force: true });
     }
