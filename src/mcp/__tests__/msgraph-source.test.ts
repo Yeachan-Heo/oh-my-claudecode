@@ -253,8 +253,12 @@ describe('msgraph source, end to end on fakes', () => {
     expect(status).toBe(202);
     await waitFor(() => received.length === 2);
     const [event, failure] = received.map((notification) => notification.params as { content: string; meta: Record<string, string> });
-    expect(event.meta).toMatchObject({ lifecycle_event: 'reauthorizationRequired', event_id: 'msgraph:lc-1:1' });
-    expect(failure.meta.event_id).toBe('msgraph:lc-1:1:renewal-failed');
+    // The id carries the run id of this start of the source, so it is matched by pattern, not by value.
+    expect(event.meta).toMatchObject({
+      lifecycle_event: 'reauthorizationRequired',
+      event_id: expect.stringMatching(/^msgraph:lc-1:[0-9a-f-]{36}:1$/),
+    });
+    expect(failure.meta.event_id).toMatch(/^msgraph:lc-1:[0-9a-f-]{36}:1:renewal-failed$/);
     expect(failure.content).toContain('sub-e2e');
     expect(failure.content).toContain('HTTP 403');
     expect(errorLog).toHaveBeenCalledWith(expect.stringContaining('sub-e2e'));
@@ -288,7 +292,12 @@ describe('msgraph source, end to end on fakes', () => {
     expect(received).toHaveLength(3);
     const events = received.map((notification) => notification.params as { content: string; meta: Record<string, string> });
     // The reminder after the transient failure is a new delivery with its own id, so the session takes it.
-    expect(events.map((event) => event.meta.event_id)).toEqual(['msgraph:lc-2:1', 'msgraph:lc-2:1:renewal-failed', 'msgraph:lc-2:2']);
+    // The reminder after the transient failure is a new delivery with its own id, so the session takes it.
+    expect(events.map((event) => event.meta.event_id)).toEqual([
+      expect.stringMatching(/^msgraph:lc-2:[0-9a-f-]{36}:1$/),
+      expect.stringMatching(/^msgraph:lc-2:[0-9a-f-]{36}:1:renewal-failed$/),
+      expect.stringMatching(/^msgraph:lc-2:[0-9a-f-]{36}:2$/),
+    ]);
     expect(events[1].content).toContain('HTTP 503');
     errorLog.mockRestore();
   });

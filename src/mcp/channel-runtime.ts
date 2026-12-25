@@ -144,11 +144,12 @@ export function startChannelSources(
           return true;
         }
         // The event is stored before it is sent, so a crash after the send does not lose it. The id starts with the source
-        // name, so two sources that use the same id do not share an entry.
+        // name, so two sources that use the same id do not share an entry. A repeated id goes out again only when its earlier
+        // send failed; a failed send rejects, so the caller can answer with a failure and the sender tries again.
         const eventId = `${source.name}:${event.eventId ?? randomUUID()}`;
-        // A repeated id is already pending, so it was sent in this session or redelivered at its start: it is not sent again.
-        if (!store.append({ eventId, content: event.content, meta })) return true;
-        await sendChannelEvent(server, { source: source.name, content: event.content, meta: { ...meta, event_id: eventId } });
+        await store.deliver({ eventId, content: event.content, meta }, () =>
+          sendChannelEvent(server, { source: source.name, content: event.content, meta: { ...meta, event_id: eventId } }),
+        );
         return true;
       },
       admits: (sender) => gate.admit(source.name, source.trusted, sender),
@@ -158,18 +159,22 @@ export function startChannelSources(
       Promise.resolve()
         .then(async () => {
           // Unacknowledged events from earlier runs go out before this run's events.
-          for (const row of store?.takeForRedelivery() ?? []) {
-            try {
-              // The redelivered event keeps its reply chat, so a reply to it is allowed as it was before the restart.
-              if (row.meta.chat_id !== undefined) rememberEmittedChat(source.name, String(row.meta.chat_id));
-              await sendChannelEvent(server, {
-                source: source.name,
-                content: row.content,
-                meta: { ...row.meta, event_id: row.eventId, redelivery: String(row.redeliveries) },
-              });
-            } catch (error) {
-              // The row stays pending, so the next start sends it again; the other rows and the source still run.
-              console.error(`[omc-channel] redelivery of ${row.eventId} failed: ${error instanceof Error ? error.message : String(error)}`);
+          if (store) {
+            for (const row of store.takeForRedelivery()) {
+              try {
+                // The redelivered event keeps its reply chat, so a reply to it is allowed as it was before the restart.
+                if (row.meta.chat_id !== undefined) rememberEmittedChat(source.name, String(row.meta.chat_id));
+                await store.deliver({ eventId: row.eventId, content: row.content, meta: row.meta }, () =>
+                  sendChannelEvent(server, {
+                    source: source.name,
+                    content: row.content,
+                    meta: { ...row.meta, event_id: row.eventId, redelivery: String(row.redeliveries) },
+                  }),
+                );
+              } catch (error) {
+                // The row stays pending, so the next send of its id or the next start sends it; the other rows and the source still run.
+                console.error(`[omc-channel] redelivery of ${row.eventId} failed: ${error instanceof Error ? error.message : String(error)}`);
+              }
             }
           }
           await source.factory(ctx);
