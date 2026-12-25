@@ -782,11 +782,15 @@ function outsideWorkspaceMarkers(workspace: string, dirs: readonly string[]): st
   return [...markers];
 }
 
-// Claude's variadic options take lists, so a positional prompt after them would be read as one more rule, directory or path.
-// `--` ends the lists. This guard is defensive: no current caller appends a prompt for claude, and launches without a variadic
-// option keep their argv.
-function appendedListEnd(agentType: CliAgentType, args: readonly string[], appendedArgs: readonly string[]): string[] {
-  return agentType === 'claude' && appendedArgs.length > 0 && args.some(arg => CLAUDE_VARIADIC_OPTIONS.has(arg)) ? ['--'] : [];
+/**
+ * The launch args followed by the appended ones. Claude's variadic options take lists, so a positional prompt after
+ * them would be read as one more rule, directory or path. `--` ends the lists. This guard is defensive: no current
+ * caller appends a prompt for claude, and launches without a variadic option keep their argv.
+ */
+function appendToLaunchArgs(agentType: CliAgentType, args: readonly string[], appendedArgs: readonly string[]): string[] {
+  const listEnd = agentType === 'claude' && appendedArgs.length > 0
+    && args.some(arg => CLAUDE_VARIADIC_OPTIONS.has(arg)) ? ['--'] : [];
+  return [...args, ...listEnd, ...appendedArgs];
 }
 
 /**
@@ -820,7 +824,6 @@ function buildContainerWorkerLaunchDescriptor(
   }
   const binary = resolveContainerRuntimeBinary(runtime);
   assertContainerImageAvailable(binary, containerConfig.image);
-  const launchArgs = buildLaunchArgs(agentType, config);
   const gitCommonDir = resolveGitCommonDir(config.cwd);
   const workspace = resolveGitToplevel(config.cwd);
   const args = buildContainerRunArgv({
@@ -839,7 +842,7 @@ function buildContainerWorkerLaunchDescriptor(
     uid,
     gid,
     tty: !isPromptModeAgent(agentType),
-    providerArgv: [contract.binary, ...launchArgs, ...appendedListEnd(agentType, launchArgs, appendedArgs), ...appendedArgs],
+    providerArgv: [contract.binary, ...appendToLaunchArgs(agentType, buildLaunchArgs(agentType, config), appendedArgs)],
   });
   return validateWorkerLaunchDescriptor({
     schema_version: 1,
@@ -888,13 +891,12 @@ export function buildValidatedWorkerLaunchDescriptor(
     return buildContainerWorkerLaunchDescriptor(backend, agentType, config, appendedArgs, env);
   }
   const [binary, ...args] = buildWorkerArgv(agentType, config);
-  const listEnd = appendedListEnd(agentType, args, appendedArgs);
   return validateWorkerLaunchDescriptor({
     schema_version: 1,
     provider: agentType,
     model: config.model ?? null,
     binary,
-    args: [...args, ...listEnd, ...appendedArgs],
+    args: appendToLaunchArgs(agentType, args, appendedArgs),
     ...(isBuiltinAgentType(agentType) ? {} : { provider_config_sha256: customProviderFingerprint(agentType) }),
   });
 }
