@@ -133,8 +133,9 @@ import { hashTaskRecoveryCheckpointPayload, taskRecoveryClaimTokenHash } from '.
 import { absPath, TeamPaths } from '../state-paths.js';
 import { withProcessIdentityFileLock } from '../process-identity-lock.js';
 import { createTeamInstanceBinding, reserveTeamInstance } from '../team-instance.js';
+import { assertHostRecordedLaunch, recordContainerLaunch } from '../container-launch-record.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
-import type { TmuxServerIdentity } from '../types.js';
+import type { TmuxServerIdentity, WorkerLaunchDescriptor } from '../types.js';
 import {
   buildStartupInboxTrigger,
   getWorkerStartupEvidencePolicy,
@@ -1527,6 +1528,25 @@ describe('runtime v2 startup inbox dispatch', () => {
     const config = JSON.parse(await readFile(join(repo, '.omc', 'state', 'team', 'dispatch-team', 'config.json'), 'utf8')) as { leader_cwd?: string };
     expect(config.leader_cwd).toBe(pkg);
     expect(existsSync(join(pkg, '.omc'))).toBe(false);
+  });
+
+  it('starts a team without containers after an earlier container team of the same name left its launch records', async () => {
+    cwd = await mkdtempFixture('omc-runtime-v2-stale-records-');
+    // The earlier container team was shut down without forgetting its records. A host worker of the new team must not be bound by them.
+    const staleContainerDescriptor = { schema_version: 1, provider: 'claude', model: null, binary: '/usr/bin/docker', args: ['run', '--name', 'stale-worker-1'] } as WorkerLaunchDescriptor;
+    recordContainerLaunch(cwd, 'dispatch-team', 'worker-1', staleContainerDescriptor);
+    const { startTeamV2 } = await import('../runtime-v2.js');
+
+    await startTeamV2({
+      teamName: 'dispatch-team',
+      workerCount: 1,
+      agentTypes: ['claude'],
+      tasks: [{ subject: 'Stale records', description: 'Verify the earlier container launch records are dropped at start' }],
+      cwd,
+    });
+
+    const hostDescriptor = { ...staleContainerDescriptor, binary: '/usr/bin/claude', args: [] } as WorkerLaunchDescriptor;
+    expect(() => assertHostRecordedLaunch(hostDescriptor, 'dispatch-team', 'worker-1', cwd, {})).not.toThrow();
   });
 
   it('writes durable inbox dispatch evidence when startup worker notification succeeds', async () => {
@@ -5279,6 +5299,7 @@ describe('runtime v2 startup inbox dispatch', () => {
     expect(mocks.killOwnedWorkerPane).not.toHaveBeenCalled();
   }, 60_000);
 
+  // Two recoveries take about 11 s each in CI.
   it('relaunches the adopted task on a second recover after a grok known-error ended the first', async () => {
     let providerExited = false;
     mocks.probeStartupPaneActivity.mockImplementation(async () => (providerExited ? 'dead' : 'busy'));
@@ -5327,7 +5348,7 @@ describe('runtime v2 startup inbox dispatch', () => {
       checkpoint_path: adopted.recovery_adoption.checkpoint_path,
       continuation_sequence: 1,
     });
-  });
+  }, 90_000);
 
   it.each(['codex', 'cursor'] as const)(
     'fails closed at the restart pending-dispatch checkpoint for %s before notify or evidence polling',
