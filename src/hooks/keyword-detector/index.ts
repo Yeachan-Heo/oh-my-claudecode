@@ -95,10 +95,7 @@ const KEYWORD_SKIP_PREDICATES: Partial<Record<KeywordType, (text: string) => boo
   'deep-interview': (text) => OUROBOROS_BRAND_AT_START.test(text),
 };
 
-/**
- * Priority order for keyword detection. The skill-trigger criteria list in the
- * judgment-point registry is checked against it (points-registry-parity test).
- */
+/** Priority order for keyword detection. */
 export const KEYWORD_PRIORITY: KeywordType[] = [
   'cancel', 'ralph', 'autopilot', 'team',
   'ralplan', 'tdd', 'code-review', 'security-review',

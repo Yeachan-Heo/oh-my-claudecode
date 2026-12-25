@@ -2288,7 +2288,6 @@ function createHookOutput(additionalContext) {
   };
 }
 
-const SKILL_TRIGGER_QUESTIONS = JEV_POINTS['skill-trigger'].variants.script.questionSets[0];
 
 const TASK_SIZE_QUESTIONS = JEV_POINTS['task-size'].variants.script.questionSets[0];
 
@@ -2872,7 +2871,6 @@ async function main() {
     }
 
     // Resolve conflicts
-    let pendingSkillTriggerApplied;
     let resolved = resolveConflicts(uniqueMatches);
     if (NO_IMPLEMENT_PATTERN.test(cleanPrompt) && !/^\s*\//.test(prompt)) {
       resolved = resolved.filter((m) => !CODE_EDITING_SKILLS.has(m.name));
@@ -2880,36 +2878,6 @@ async function main() {
     resolved = resolved.filter((m) => !keywordSkillOff(m.name, directory));
 
     const permissionMode = data.permission_mode;
-    if (isJevShadowOptedIn('skill-trigger', process.env, permissionMode)) {
-      const keywords = resolved.map((match) => match.name);
-      const jevResult = recordJevShadow({
-        point: 'skill-trigger',
-        state: { prompt: cleanPrompt, source: 'user-prompt-submit' },
-        questions: SKILL_TRIGGER_QUESTIONS,
-        heuristic: keywords.length > 0 ? keywords[0] : 'none',
-        permissionMode,
-      });
-      
-      // In active mode, use Jev's skill choice
-      if (jevResult && jevResult.mode === 'active' && jevResult.answer) {
-        const jevChoice = choiceOf(jevResult.answer);
-        const keywordsBefore = resolved.map((match) => match.name);
-        if (jevChoice && jevChoice !== 'none') {
-          // Override with Jev's chosen skill
-          // Only a skill the skill states leave on: resolved has the off ones filtered out, and Jev must not bring them back.
-          const matchedKeyword = uniqueMatches.find((m) => m.name === jevChoice && !keywordSkillOff(m.name, directory));
-          resolved = matchedKeyword ? [matchedKeyword] : resolved;
-        } else if (jevChoice === 'none') {
-          // Jev says no trigger
-          resolved = [];
-        }
-        const keywordsAfter = resolved.map((match) => match.name);
-        if (keywordsAfter.join(',') !== keywordsBefore.join(',')) {
-          // Staged: the follow-up routing below can end the hook without using the keywords.
-          pendingSkillTriggerApplied = { keywords: { from: keywordsBefore, to: keywordsAfter }, choice: jevChoice };
-        }
-      }
-    }
     // The intent point is retired (#5039): no Jev call and no intent skill from Jev.
 
     // Apply task-size filtering: suppress heavy keywords for small tasks (issue #4805)
@@ -3177,9 +3145,6 @@ async function main() {
         }
       }
     }
-
-    // The keywords reach the rest of the hook: now the skill-trigger application counts.
-    if (pendingSkillTriggerApplied) recordJevApplied('skill-trigger', pendingSkillTriggerApplied);
 
     const listNotes = await taskListPromptNotes(data, prompt, { keywords: resolved.length, omcRoot });
 

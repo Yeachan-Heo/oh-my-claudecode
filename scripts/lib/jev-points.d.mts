@@ -4,7 +4,7 @@
  * registry the same way it imports scripts/lib/jev-breaker.mjs.
  */
 
-export type JevPointStatus = 'experimental' | 'opt-in-evidenced' | 'retired';
+export type JevPointStatus = 'experimental' | 'retired';
 
 /** The endpoint's documented shape for a named score question's instructions. */
 export interface JevNamedInstructions {

@@ -21,7 +21,7 @@
  * share one literal between their variants; paths with extra sets
  * (loop-continuation) carry their own.
  *
- * Statuses (`experimental | opt-in-evidenced | retired`) and the calibration
+ * Statuses (`experimental | retired`) and the calibration
  * model version are recorded per point; the calibration model is "not
  * recorded" everywhere until a measurement pins it (measurements so far ran on
  * the `jev-latest` alias without logging the served version).
@@ -48,9 +48,7 @@ export const DEFAULT_EXCERPT_CHARS = 200;
 export const POINT_DEFAULT_EXCERPT_CHARS = {
   'model-routing': 12000,
   'task-size': 4000,
-  'skill-trigger': 1000,
   intent: 1000,
-  'learner-extraction': 2000,
   'loop-continuation': 2000,
   'content-rule-judge': 2000,
 };
@@ -65,10 +63,8 @@ export const POINT_PRIORITY = {
   'loop-continuation': 'high',
   'ralph-verdict': 'high',
   intent: 'medium',
-  'skill-trigger': 'medium',
   'task-size': 'medium',
   'slop-warning': 'low',
-  'learner-extraction': 'low',
   'simplifier-trigger': 'low',
   'context-pruning': 'low',
   'content-rule-judge': 'medium',
@@ -118,35 +114,6 @@ const LOOP_CONTINUATION_SCORE_QUESTIONS = {
       minor_progress: 'Minor progress',
       moderate_progress: 'Moderate progress',
       substantial_progress: 'Substantial progress',
-    },
-  },
-};
-
-// One list for both paths. gemini, cursor and antigravity are not in it: the
-// script path has no detector and no action for them, so neither path asks Jev
-// about them. TypeScript detection and action for them are unchanged. codex
-// stays as the script list had it, although the script has no detector for it.
-const SKILL_TRIGGER_QUESTIONS = {
-  'skill-trigger': {
-    type: 'choice',
-    instructions: 'Which skill or mode should this user prompt trigger?',
-    criteria: {
-      cancel: 'The prompt explicitly invokes the cancel trigger.',
-      ralph: 'The prompt explicitly invokes the ralph trigger.',
-      autopilot: 'The prompt explicitly invokes the autopilot trigger.',
-      ralplan: 'The prompt explicitly invokes the ralplan trigger.',
-      tdd: 'The prompt explicitly invokes the tdd trigger.',
-      'code-review': 'The prompt explicitly invokes the code-review trigger.',
-      'security-review': 'The prompt explicitly invokes the security-review trigger.',
-      ultrathink: 'The prompt explicitly invokes the ultrathink trigger.',
-      deepsearch: 'The prompt explicitly invokes the deepsearch trigger.',
-      analyze: 'The prompt explicitly invokes the analyze trigger.',
-      'deep-interview': 'The prompt explicitly invokes the deep-interview trigger.',
-      codex: 'The prompt explicitly invokes the codex trigger.',
-      ultragoal: 'The prompt explicitly invokes the ultragoal trigger.',
-      'ai-slop-cleaner': 'The prompt explicitly invokes the ai-slop-cleaner trigger.',
-      wiki: 'The prompt explicitly invokes the wiki trigger.',
-      none: 'No trigger fires; handle the prompt without a mode or skill.',
     },
   },
 };
@@ -241,17 +208,6 @@ const TASK_SIZE_QUESTIONS = {
   },
 };
 
-const LEARNER_EXTRACTION_QUESTIONS = {
-  extractable_moment: {
-    type: 'noul',
-    instructions: 'Does this assistant message contain an extractable memory-worthy moment?',
-    criteria: {
-      true: 'Contains a reusable pattern, decision, or correction worth persisting',
-      false: 'Routine work with nothing worth extracting',
-    },
-  },
-};
-
 const SLOP_WARNING_QUESTIONS = {
   slop_advisory: {
     type: 'noul',
@@ -313,18 +269,6 @@ export const JEV_POINTS = {
       script: { questionSets: [LOOP_CONTINUATION_NOUL_QUESTIONS] },
     },
   },
-  'skill-trigger': {
-    status: 'experimental',
-    calibrationModel: 'not recorded',
-    blocking: false,
-    event: 'UserPromptSubmit',
-    hook: 'keyword-detector',
-    summary: 'Which skill or mode should this prompt trigger?',
-    variants: {
-      ts: { questionSets: [SKILL_TRIGGER_QUESTIONS] },
-      script: { questionSets: [SKILL_TRIGGER_QUESTIONS] },
-    },
-  },
   'model-routing': {
     status: 'experimental',
     calibrationModel: 'not recorded',
@@ -370,18 +314,6 @@ export const JEV_POINTS = {
     variants: {
       ts: { questionSets: [TASK_SIZE_QUESTIONS] },
       script: { questionSets: [TASK_SIZE_QUESTIONS] },
-    },
-  },
-  'learner-extraction': {
-    status: 'opt-in-evidenced',
-    calibrationModel: 'not recorded',
-    blocking: false,
-    event: 'Stop',
-    hook: 'learner',
-    summary: 'Does this assistant message contain an extractable memory-worthy moment?',
-    variants: {
-      ts: { questionSets: [LEARNER_EXTRACTION_QUESTIONS] },
-      script: { questionSets: [LEARNER_EXTRACTION_QUESTIONS] },
     },
   },
   'slop-warning': {
@@ -454,19 +386,15 @@ export const JEV_POINT_NAMES = Object.keys(JEV_POINTS);
  * The OMC_JEV_PROFILE names. A profile opts a set of points in, in shadow
  * only: no profile enables active, a named-only point or a retired point.
  */
-export const JEV_PROFILE_NAMES = ['evidenced', 'all-shadow'];
+export const JEV_PROFILE_NAMES = ['all-shadow'];
 
 /**
  * The points a profile opts in, in registry order; undefined for a name that is
  * not a profile. The sets come from the point statuses, so a point joins or
  * leaves a profile by its status alone:
- * - evidenced: the points whose status is opt-in-evidenced;
  * - all-shadow: every point except the named-only ones and the retired ones.
  */
 export function profilePoints(profile) {
-  if (profile === 'evidenced') {
-    return JEV_POINT_NAMES.filter((name) => JEV_POINTS[name].status === 'opt-in-evidenced');
-  }
   if (profile === 'all-shadow') {
     return JEV_POINT_NAMES.filter((name) => !NAMED_ONLY_POINTS.includes(name) && JEV_POINTS[name].status !== 'retired');
   }

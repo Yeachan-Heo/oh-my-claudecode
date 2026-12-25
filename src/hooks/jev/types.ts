@@ -9,12 +9,10 @@
 export type JudgmentPointName =
   | 'intent'
   | 'loop-continuation'
-  | 'skill-trigger'
   | 'model-routing'
   | 'context-pruning'
   | 'task-size'
   | 'ralph-verdict'
-  | 'learner-extraction'
   | 'slop-warning'
   | 'simplifier-trigger'
   | 'content-rule-judge';

@@ -29,7 +29,7 @@ import { join, dirname, resolve, normalize, sep } from "path";
 import { homedir } from "os";
 import { fileURLToPath, pathToFileURL } from "url";
 import { offRecordMarkedSync } from "./lib/off-record-gate.mjs";
-import { isJevShadowOptedIn, jevLastModel, jevLastRequestId, jevNoulOf, jevStateIds, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from "./lib/jev-shadow.mjs";
+import { jevLastModel, jevLastRequestId, jevNoulOf, jevStateIds, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from "./lib/jev-shadow.mjs";
 import { ProgressState, classifyTranscript, isAcknowledgedBlockedExit, MAX_BLOCKS_WITHOUT_PROGRESS } from "./lib/jev-progress.mjs";
 import { CADENCE_WINDOW, cadenceHint, trailingThinStreak } from "./lib/cadence-hint.mjs";
 import { currentBlockerClassification, hasPlanId, isCappedReviewRefusalCurrent, ultragoalPlanDir, ultragoalPlanTerminal } from "./lib/ultragoal-plan.mjs";
@@ -69,36 +69,9 @@ const safeContinueWaiters = [];
 /** Shared budget for all bridge delegation attempts inside one Stop event. */
 const BRIDGE_DELEGATION_TIMEOUT_MS = 6000;
 const LOOP_CONTINUATION_NOUL_QUESTIONS = JEV_POINTS["loop-continuation"].variants.script.questionSets[0];
-const LEARNER_EXTRACTION_QUESTIONS = JEV_POINTS["learner-extraction"].variants.script.questionSets[0];
 
 function isJevFlagOn(name, env = process.env) {
   return ["1", "true"].includes(String(env[name] ?? "").trim().toLowerCase());
-}
-
-// OMC_JEV_LEARNER_HINT=1: when the active learner-extraction answer is at or above
-// this probability of "yes", the non-blocking Stop output carries a systemMessage
-// that points to /oh-my-claudecode:remember, at most once per session.
-const LEARNER_HINT_MIN_NOUL = 0.8;
-const LEARNER_HINT_MESSAGE =
-  "[JEV: LEARNER] The last response looks worth keeping; save it with /oh-my-claudecode:remember.";
-const LEARNER_HINT_MARKER = "jev-learner-hint.json";
-let learnerHintNoul;
-
-/** Stop output that releases the stop, with the learner hint when one is due and not yet shown in this session. */
-async function releaseOutput(directory, sessionId, hasValidSessionId) {
-  if (learnerHintNoul === undefined || !hasValidSessionId) return SAFE_CONTINUE;
-  const { sessionScopedPath: markerPath } = await resolveSessionStatePathsForHook(
-    directory,
-    "jev-learner-hint",
-    sessionId,
-    { fileName: LEARNER_HINT_MARKER },
-  );
-  if (!markerPath) return SAFE_CONTINUE;
-  if (existsSync(markerPath)) return SAFE_CONTINUE;
-  if (!writeJsonFile(markerPath, { ts: new Date().toISOString(), noul: learnerHintNoul })) return SAFE_CONTINUE;
-  // OMC_JEV_APPLIED_LOG: the active answer added the hint to this Stop's output.
-  recordJevApplied("learner-extraction", { action: { from: "none", to: "hint", noul: learnerHintNoul } });
-  return { ...SAFE_CONTINUE, systemMessage: LEARNER_HINT_MESSAGE };
 }
 
 function boundLastAssistantMessage(text, maxChars = 2000) {
@@ -120,37 +93,6 @@ function recordLoopContinuationShadow(state, heuristic, permissionMode) {
     permissionMode,
   });
 }
-
-async function recordLearnerExtractionShadow(data) {
-  const assistantMessage = data.last_assistant_message;
-  if (typeof assistantMessage !== "string" || !assistantMessage.trim() || !isJevShadowOptedIn("learner-extraction", process.env, data.permission_mode)) {
-    return;
-  }
-
-  try {
-    const detectorPath = join(__dirname, "..", "dist", "hooks", "learner", "detector.js");
-    if (!existsSync(detectorPath)) return;
-    const { detectExtractableMoment } = await import(pathToFileURL(detectorPath).href);
-    const detectionResult = detectExtractableMoment(assistantMessage);
-    const heuristic = detectionResult.detected;
-    const jevResult = recordJevShadow({
-      point: "learner-extraction",
-      state: { assistant_message: assistantMessage, user_message: null },
-      questions: LEARNER_EXTRACTION_QUESTIONS,
-      heuristic,
-      permissionMode: data.permission_mode,
-      // The answer is read only for the learner hint; without it the Stop does not wait for it.
-      waitForAnswer: isJevFlagOn("OMC_JEV_LEARNER_HINT"),
-    });
-    if (isJevFlagOn("OMC_JEV_LEARNER_HINT")) {
-      const noul = jevNoulOf(jevResult, "extractable_moment");
-      if (noul !== undefined && noul >= LEARNER_HINT_MIN_NOUL) learnerHintNoul = noul;
-    }
-  } catch {
-    // Missing optional detector output or resolver plumbing must not affect Stop.
-  }
-}
-
 
 function getSafetyTimeoutMs() {
   const raw = (process.env.OMC_PERSISTENT_MODE_TIMEOUT_MS || "").trim();
@@ -2171,10 +2113,6 @@ async function main() {
 
     await setJevHookContext(data);
 
-    // Stop supplies the assistant response text directly; only load the
-    // existing detector when this advisory point is explicitly enabled.
-    await recordLearnerExtractionShadow(data);
-
     const directory = data.cwd || data.directory || process.cwd();
     const sessionIdRaw = data.sessionId || data.session_id || data.sessionid || "";
     const sessionId = sanitizeSessionId(sessionIdRaw);
@@ -3084,7 +3022,7 @@ async function main() {
       return;
     }
 
-    // No blocking needed. A finalize release keeps its system message; the idle notification and the learner hint still go out.
+    // No blocking needed. A finalize release keeps its system message; the idle notification still goes out.
     if (sessionId && shouldSendIdleNotification(stateDir)) {
       if (dispatchIdleNotificationInBackground(sessionId, directory, data.last_assistant_message)) {
         recordIdleNotificationSent(stateDir);
@@ -3092,13 +3030,11 @@ async function main() {
     }
     // No mode blocked: a child Ralph that Jev released was what let this Stop through.
     writeChildRalphRelease();
-    const output = await releaseOutput(directory, sessionId, hasValidSessionId);
     const systemMessage = [
       endGate?.systemMessage,
       researchGate?.decision === "release" ? researchGate.systemMessage : undefined,
-      output.systemMessage,
     ].filter(Boolean).join("\n");
-    emit(systemMessage ? { ...output, systemMessage } : output);
+    emit(systemMessage ? { ...SAFE_CONTINUE, systemMessage } : SAFE_CONTINUE);
   } catch (error) {
     // On any error, allow stop rather than blocking forever
     if (stopInput) recordChannelStopRow();

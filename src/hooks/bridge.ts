@@ -59,7 +59,6 @@ import {
 } from "./keyword-detector/index.js";
 import {
   recordIntentShadow,
-  recordSkillTriggerShadow,
 } from "./keyword-detector/jev-shadow.js";
 import { recordTaskSizeShadow } from "./task-size-detector/jev-shadow.js";
 import {
@@ -1977,10 +1976,9 @@ async function processKeywordDetector(input: HookInput): Promise<HookOutput> {
     }
   }
 
-  // Jev shadow points (issue #3669): record skill-trigger and intent
-  // comparisons for later eval (task-size already recorded above).
+  // Jev shadow point (issue #3669): record the intent comparison for later
+  // eval (task-size already recorded above).
   // Fire-and-forget for shadow/off mode; awaited for active mode.
-  void recordSkillTriggerShadow(cleanedText).catch(() => {});
   void recordIntentShadow(cleanedText).catch(() => {});
 
   const promptPrerequisiteParse = parsePromptPrerequisiteSections(promptText, promptPrerequisiteConfig);
