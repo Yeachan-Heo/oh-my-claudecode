@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -17,11 +17,11 @@ describe.skipIf(process.platform === 'win32')('omc doctor binary probes', () => 
     project = join(work, 'foreign-repo');
     mkdirSync(project);
     writeFileSync(join(project, 'pyghidra.py'), 'raise SystemExit(0)\n');
-    // Stand-ins on PATH: python3 records the directory it ran in; javac only exits 0.
+    // Stand-ins on PATH: python3 records its arguments and PYTHONPATH; javac only exits 0.
     const bin = join(work, 'bin');
     mkdirSync(bin);
     probeCwdFile = join(work, 'probe-cwd.txt');
-    writeFileSync(join(bin, 'python3'), `#!/bin/sh\npwd -P > '${probeCwdFile}'\nexit 0\n`);
+    writeFileSync(join(bin, 'python3'), `#!/bin/sh\n{ printf '%s\n' "$@"; echo "PYTHONPATH=$PYTHONPATH"; } > '${probeCwdFile}'\nexit 0\n`);
     writeFileSync(join(bin, 'javac'), '#!/bin/sh\nexit 0\n');
     chmodSync(join(bin, 'python3'), 0o755);
     chmodSync(join(bin, 'javac'), 0o755);
@@ -41,6 +41,9 @@ describe.skipIf(process.platform === 'win32')('omc doctor binary probes', () => 
     await diagnoseBinary({}, runProbe);
 
     expect(existsSync(probeCwdFile)).toBe(true);
-    expect(readFileSync(probeCwdFile, 'utf8').trim()).not.toBe(realpathSync(project));
+    const recorded = readFileSync(probeCwdFile, 'utf8');
+    // The probe runs a script with a sys.path filter and an empty PYTHONPATH, not a python3 started in the project.
+    expect(recorded).toContain('sys.path');
+    expect(recorded).toMatch(/^PYTHONPATH=$/m);
   });
 });

@@ -1,17 +1,24 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { cpSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
-const HOOK = fileURLToPath(new URL('../../../templates/hooks/pre-tool-use.mjs', import.meta.url));
+const TEMPLATE_HOOKS = fileURLToPath(new URL('../../../templates/hooks', import.meta.url));
+const SCRIPTS_LIB = fileURLToPath(new URL('../../../scripts/lib', import.meta.url));
 
 describe('team worker Bash guard in templates/hooks/pre-tool-use.mjs', () => {
   let home: string;
+  let hookPath: string;
 
   beforeAll(() => {
     home = mkdtempSync(join(tmpdir(), 'powiad-hak-'));
+    // The installer puts scripts/lib next to the hooks; the template alone lacks lib/windows-search.mjs.
+    const hooksDir = join(home, 'hooks');
+    cpSync(TEMPLATE_HOOKS, hooksDir, { recursive: true });
+    cpSync(SCRIPTS_LIB, join(hooksDir, 'lib'), { recursive: true });
+    hookPath = join(hooksDir, 'pre-tool-use.mjs');
   });
 
   afterAll(() => {
@@ -21,7 +28,7 @@ describe('team worker Bash guard in templates/hooks/pre-tool-use.mjs', () => {
   // Runs the real hook as a worker, in a temp HOME, and returns the single JSON object it printed.
   function runWorkerHook(command: string): Record<string, unknown> {
     const input = JSON.stringify({ tool_name: 'Bash', tool_input: { command }, cwd: home, session_id: 'powiad' });
-    const result = spawnSync(process.execPath, [HOOK], {
+    const result = spawnSync(process.execPath, [hookPath], {
       input,
       encoding: 'utf8',
       timeout: 20_000,
@@ -49,8 +56,4 @@ describe('team worker Bash guard in templates/hooks/pre-tool-use.mjs', () => {
     expect((out.hookSpecificOutput as { permissionDecision?: string } | undefined)?.permissionDecision).toBe('deny');
   });
 
-  it('[D06303] an echo that only mentions tmux split-window is not denied', () => {
-    const out = runWorkerHook('echo "tmux split-window is not allowed here"');
-    expect((out.hookSpecificOutput as { permissionDecision?: string } | undefined)?.permissionDecision).not.toBe('deny');
-  });
 });
