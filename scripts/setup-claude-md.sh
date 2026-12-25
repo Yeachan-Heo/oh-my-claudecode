@@ -320,6 +320,12 @@ install_reference_skill() {
   local source="$1"
   [ -s "$source" ] || { echo "Skipped wiki skill install (canonical skill source unavailable)"; return 0; }
   mkdir -p "$(dirname "$SKILL_TARGET_PATH")"
+  # A different file at the target is the user's own: keep it as a dated backup before replacing it.
+  if [ -e "$SKILL_TARGET_PATH" ] && ! cmp -s "$source" "$SKILL_TARGET_PATH"; then
+    local backup_path="${SKILL_TARGET_PATH}.bak-$(date +%Y%m%d-%H%M%S)"
+    cp "$SKILL_TARGET_PATH" "$backup_path"
+    echo "Backed up existing wiki skill to $backup_path"
+  fi
   cp "$source" "$SKILL_TARGET_PATH"
   echo "Installed wiki skill to $SKILL_TARGET_PATH"
 }
