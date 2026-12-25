@@ -16,6 +16,7 @@ const { accessSync, closeSync, constants: fsConstants, mkdtempSync, openSync, re
 const { tmpdir } = require('node:os');
 const { delimiter, join, resolve } = require('node:path');
 const { stripOverrides, stripProviderEnv } = require('./env.cjs');
+const { starterCommand } = require('./settings.cjs');
 
 // Limit of one call, in milliseconds (the audit reads a bundle of up to 120 000 characters in one call).
 const CHILD_TIMEOUT_MS = 240000;
@@ -95,7 +96,8 @@ function childBinary(env) {
 
 // Starts the child with the prompt written to its stdin and returns it. The caller collects stdout and stderr.
 function startChild({ binary, args, env, cwd, prompt }) {
-  const child = spawn(binary, args, { stdio: ['pipe', 'pipe', 'pipe'], env, cwd });
+  const invocation = starterCommand(binary, args, { env });
+  const child = spawn(invocation.file, invocation.args, { stdio: ['pipe', 'pipe', 'pipe'], env, cwd });
   child.stdin.on('error', () => { /* the child closed stdin before the write ended: the result comes in the exit */ });
   child.stdin.end(prompt);
   return child;
