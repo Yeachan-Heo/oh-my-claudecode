@@ -134,7 +134,6 @@ async function serve(
     send(response, status, status === 401 ? { 'WWW-Authenticate': 'Bearer' } : {});
     return;
   }
-  }
   const onPath = routes.filter((route) => route.path === path);
   const needsBearer =
     onPath.length === 0 ? expected !== undefined : onPath.some((route) => (route.auth ?? 'bearer') === 'bearer');
