@@ -1,4 +1,4 @@
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -283,7 +283,7 @@ describe.skipIf(process.platform !== 'linux')('scripts/uninstall.sh', () => {
     expect(existsSync(helper)).toBe(true);
   });
 
-  describe.skipIf(spawnSync('jq', ['--version']).status !== 0)('settings cleanup', () => {
+  describe('settings cleanup', () => {
     it('keeps custom hooks that only reference an installed script as data', () => {
       const file = join(config, 'settings.json');
       const hook = `"${config}/hooks/session-end.mjs"`;
@@ -603,6 +603,28 @@ describe.skipIf(process.platform !== 'linux')('scripts/uninstall.sh', () => {
         Stop: [{ matcher: '.*', hooks: [custom, prompt] }],
       } });
       expect(JSON.parse(readFileSync(`${file}.bak`, 'utf8'))).toEqual(settings);
+    });
+
+    it('removes only the OMC block from CLAUDE.md and keeps a backup of the whole file', () => {
+      const file = join(config, 'CLAUDE.md');
+      const original = 'my notes before\n<!-- OMC:START -->\n<!-- OMC:VERSION:9.9.9 -->\n# OMC\n<!-- OMC:END -->\nmy notes after\n';
+      writeFileSync(file, original);
+
+      uninstall();
+
+      expect(readFileSync(file, 'utf8')).toBe('my notes before\nmy notes after\n');
+      expect(readFileSync(`${file}.bak`, 'utf8')).toBe(original);
+    });
+
+    it('leaves CLAUDE.md untouched when its OMC markers are unpaired', () => {
+      const file = join(config, 'CLAUDE.md');
+      const original = 'my notes\n<!-- OMC:START -->\nno end marker\n';
+      writeFileSync(file, original);
+
+      uninstall();
+
+      expect(readFileSync(file, 'utf8')).toBe(original);
+      expect(existsSync(`${file}.bak`)).toBe(false);
     });
 
     it('removes the HUD status and last hook event without disturbing other settings', () => {

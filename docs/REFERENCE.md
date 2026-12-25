@@ -2762,19 +2762,14 @@ To manually update, re-run the plugin install command or use Claude Code's built
 
 ### Uninstall
 
-Use Claude Code's plugin management:
+Run `bash <plugin root>/scripts/uninstall.sh` first and answer `y` at its prompt: it removes OMC's hooks and HUD statusLine from settings.json and the OMC block from CLAUDE.md, which `/plugin uninstall` leaves in place (`<plugin root>` is the plugin's install directory, the one that contains `scripts/`).
+
+Then use Claude Code's plugin management:
 
 ```
 /plugin uninstall oh-my-claudecode@oh-my-claudecode
 ```
 
-Or remove only files left by an older standalone OMC install:
-
-```bash
-# Leave Claude Code native commands untouched; OMC uses `omc-plan`/`omc-review`.
-rm ~/.claude/agents/{architect,document-specialist,explore,designer,writer,vision,critic,analyst,executor,qa-tester}.md
-rm ~/.claude/commands/{analyze,autopilot,deepsearch}.md
-```
 
 ---
 
