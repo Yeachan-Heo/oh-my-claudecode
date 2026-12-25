@@ -930,20 +930,20 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
   }
 
   // Auto-merge outlives this command: a detached owner takes the service over, so the caller gets its shell back.
-  let autoMergeDetached = false;
+  let autoMergeError: string | undefined;
   if (parsed.autoMerge) {
     try {
       await handOffAutoMergeService(runtime.teamName, cwd, runtime.instanceId);
-      autoMergeDetached = true;
     } catch (error) {
+      autoMergeError = error instanceof Error ? error.message : String(error);
       process.exitCode = 1;
-      console.error(`auto-merge service not started: ${error instanceof Error ? error.message : String(error)}; stop the team with: omc team shutdown ${runtime.teamName}`);
+      console.error(`auto-merge service not started: ${autoMergeError}; stop the team with: omc team shutdown ${runtime.teamName}`);
     }
   }
 
   const uniqueTypes = [...new Set(parsed.agentTypes)].join(',');
   const startupFailures = runtime.startupFailures ?? [];
-  const ok = startupFailures.length === 0;
+  const ok = startupFailures.length === 0 && autoMergeError === undefined;
   if (!ok) process.exitCode = 1;
   const snapshot = await monitorTeamV2(runtime.teamName, cwd, runtime.instanceId);
 
@@ -959,12 +959,15 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
       tasks: snapshot ? snapshot.tasks : null,
       ok,
       startupFailures,
+      ...(parsed.autoMerge
+        ? { autoMerge: autoMergeError === undefined ? { detached: true } : { detached: false, error: autoMergeError } }
+        : {}),
     }));
     return;
   }
 
   if (apiKeyHint) console.log(apiKeyHint);
-  if (autoMergeDetached) console.log(`auto-merge: running in a detached service; stop it with: omc team shutdown ${runtime.teamName}`);
+  if (parsed.autoMerge && autoMergeError === undefined) console.log(`auto-merge: running in a detached service; stop it with: omc team shutdown ${runtime.teamName}`);
   if (!ok) {
     console.error(`Team start incomplete: ${runtime.teamName}`);
     console.error(`tmux session: ${runtime.sessionName}`);
@@ -1012,7 +1015,7 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
 async function handleTeamStatus(teamName: string, cwd: string): Promise<void> {
   const { isRuntimeV2Enabled } = await import('../../team/runtime-v2.js');
   if (isRuntimeV2Enabled()) {
-    const { monitorTeamV2 } = await import('../../team/runtime-v2.js');
+    const { monitorTeamV2, describeAutoMergeService } = await import('../../team/runtime-v2.js');
     const { deriveTeamLeaderGuidance } = await import('../../team/leader-nudge-guidance.js');
     const { readTeamEventsByType } = await import('../../team/events.js');
     const snapshot = await monitorTeamV2(teamName, cwd);
@@ -1041,6 +1044,8 @@ async function handleTeamStatus(teamName: string, cwd: string): Promise<void> {
     console.log(`team=${snapshot.teamName} instance_id=${config?.instance_id ?? 'n/a'} phase=${snapshot.phase}`);
     console.log(`workspace_mode=${config?.workspace_mode ?? 'single'} worktree_mode=${config?.worktree_mode ?? 'disabled'} team_state_root=${config?.team_state_root ?? 'n/a'}`);
     console.log(`workers: total=${snapshot.workers.length}`);
+    const autoMerge = describeAutoMergeService(teamName, cwd);
+    if (autoMerge) console.log(autoMerge);
     for (const worker of config?.workers ?? []) {
       console.log(`worker=${worker.name} working_dir=${worker.working_dir ?? 'n/a'} worktree_repo_root=${worker.worktree_repo_root ?? 'n/a'} worktree_path=${worker.worktree_path ?? 'n/a'} worktree_branch=${worker.worktree_branch ?? 'n/a'} worktree_detached=${String(worker.worktree_detached ?? false)} worktree_created=${String(worker.worktree_created ?? false)}`);
     }

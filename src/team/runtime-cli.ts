@@ -1398,6 +1398,8 @@ export async function runRecoveryOwnerFromEnvironment(): Promise<void> {
 /** Detached auto-merge owner entry point. It never starts a team; it keeps one service generation until the durable state ends it. */
 export async function runAutoMergeServiceFromEnvironment(): Promise<void> {
   const raw = process.env.OMC_AUTO_MERGE_SERVICE_INPUT;
+  // Read once: the merges and hooks this process starts must not inherit the mode.
+  delete process.env.OMC_AUTO_MERGE_SERVICE_INPUT;
   if (!raw) throw new Error('OMC_AUTO_MERGE_SERVICE_INPUT is required');
   await runAutoMergeServiceLoop(JSON.parse(raw) as AutoMergeServiceInput);
   process.exit(0);
