@@ -1,14 +1,15 @@
 /**
- * Hook-level tests for the opt-in repeated-failure series (OMC_JEV_FAILURE_SERIES=1) in
- * scripts/post-tool-use-failure.mjs: the unchanged default behavior (state v1, old text at the
- * 5th failure), the per-signature series with one nudge at the third failure and one final state
+ * Hook-level tests for the repeated-failure series (on by default; OMC_JEV_FAILURE_SERIES=0 turns it
+ * off) in
+ * scripts/post-tool-use-failure.mjs: the switch off (no counting), the 30-minute window, the success that ends a series
+ * the per-signature series with one nudge at the third failure and one final state
  * at the fourth, separate series for different errors of one tool, the path-keyed series for
  * mutating commands, the package rule (one attempt per model response) by the transcript message
  * id and via its time-gap fallback, the 4 KiB state limit, and the threshold overrides.
  */
 
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import process from 'node:process';
@@ -16,6 +17,7 @@ import { setTimeout } from 'node:timers';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { errorSeriesKey, failureSignature, hashSignature } from '../../scripts/lib/jev-failure-signature.mjs';
+import { clearFailureSeriesOnSuccess } from '../../scripts/lib/jev-failure-series.mjs';
 
 const NODE = process.execPath;
 const REPO_ROOT = join(fileURLToPath(import.meta.url), '..', '..', '..');
@@ -86,27 +88,46 @@ function readState(cwd, sessionId) {
   return JSON.parse(readFileSync(sessionStatePath(cwd, sessionId), 'utf-8'));
 }
 
-describe('post-tool-use-failure.mjs failure series (opt-in)', () => {
-  it('keeps the hook unchanged when the switch is unset or 0 (state v1, old text at the 5th failure)', () => {
-    for (const extraEnv of [{}, { OMC_JEV_FAILURE_SERIES: '0' }]) {
-      const cwd = makeTempDir();
-      const sid = `off-${extraEnv.OMC_JEV_FAILURE_SERIES ?? 'unset'}`;
-      for (let i = 1; i <= 5; i++) {
-        const out = runHook(failingInput(cwd, sid), extraEnv);
-        const text = String(out.hookSpecificOutput?.additionalContext ?? '');
-        if (i < 5) {
-          expect(text).toBe('Tool "Bash" failed. Analyze the error, fix the issue, and continue working.');
-        } else {
-          expect(text).toContain('has failed 5 times');
-          expect(text).toContain('ask the user for guidance');
-          expect(text).not.toContain('OMC FAILURE SERIES');
-        }
-      }
-      const state = readState(cwd, sid);
-      expect('version' in state).toBe(false);
-      expect('error_key' in state).toBe(false);
-      expect(state.retry_count).toBe(5);
+// A series state (version 2) written before the hook runs; the fields not given keep the defaults.
+function seedSeriesState(cwd, sessionId, fields) {
+  mkdirSync(join(cwd, '.omc', 'state', 'sessions', sessionId), { recursive: true });
+  writeFileSync(sessionStatePath(cwd, sessionId), JSON.stringify({
+    version: 2,
+    tool_name: 'Bash',
+    error: 'Tool execution failed (details omitted for privacy).',
+    timestamp: new Date().toISOString(),
+    retry_count: 1,
+    signature_hash: 'seeded',
+    path_hash: null,
+    package_key: null,
+    package_ts: 0,
+    nudge_sent: 0,
+    end_sent: 0,
+    ...fields,
+  }, null, 2));
+}
+
+describe('post-tool-use-failure.mjs failure series (on by default)', () => {
+  it('counts a series when the switch is unset: the nudge fires at the third failure, state v2', () => {
+    const cwd = makeTempDir();
+    const sid = 'default-on';
+    const outs = [1, 2, 3].map((n) => runHook(failingInput(cwd, sid, { transcript_path: writeTranscript(cwd, 'default.jsonl', n) })));
+    expect(String(outs[1].hookSpecificOutput?.additionalContext ?? '')).not.toContain('OMC FAILURE SERIES');
+    expect(String(outs[2].hookSpecificOutput?.additionalContext ?? '')).toContain('[OMC FAILURE SERIES]');
+    expect(readState(cwd, sid)).toMatchObject({ version: 2, retry_count: 3, nudge_sent: 1 });
+  });
+
+  it('OMC_JEV_FAILURE_SERIES=0 turns all counting off: base text every time, retry_count 1, state v1', () => {
+    const cwd = makeTempDir();
+    const sid = 'switch-off';
+    for (let n = 1; n <= 5; n++) {
+      const out = runHook(failingInput(cwd, sid, { transcript_path: writeTranscript(cwd, 'off-all.jsonl', n) }), { OMC_JEV_FAILURE_SERIES: '0' });
+      expect(String(out.hookSpecificOutput?.additionalContext ?? '')).toBe('Tool "Bash" failed. Analyze the error, fix the issue, and continue working.');
     }
+    const state = readState(cwd, sid);
+    expect('version' in state).toBe(false);
+    expect('error_key' in state).toBe(false);
+    expect(state.retry_count).toBe(1);
   });
 
   it('fires the nudge at the third failure and the final state at the fourth, once per series', async () => {
@@ -178,7 +199,7 @@ describe('post-tool-use-failure.mjs failure series (opt-in)', () => {
     const cwd = makeTempDir();
     const sid = 'package-key-off';
     const transcript = writeTranscript(cwd, 'off.jsonl', 2);
-    runHook(failingInput(cwd, sid, { transcript_path: transcript }));
+    runHook(failingInput(cwd, sid, { transcript_path: transcript }), { OMC_JEV_FAILURE_SERIES: '0' });
     const state = readState(cwd, sid);
     expect('package_key' in state).toBe(false);
     expect(state.retry_count).toBe(1);
@@ -298,6 +319,35 @@ describe('post-tool-use-failure.mjs failure series (opt-in)', () => {
     expect(String(next.hookSpecificOutput?.additionalContext ?? '')).not.toContain('OMC FAILURE SERIES');
   }, 30000);
 
+  it('keeps counting a repeat more than one minute after the last one (the window is 30 minutes)', () => {
+    const cwd = makeTempDir();
+    const sid = 'window-minute';
+    const input = failingInput(cwd, sid);
+    seedSeriesState(cwd, sid, {
+      retry_count: 2,
+      error_key: errorSeriesKey('Bash', input.tool_input, input.error).key,
+      timestamp: new Date(Date.now() - 61 * 1000).toISOString(),
+    });
+    const out = runHook(input);
+    expect(String(out.hookSpecificOutput?.additionalContext ?? '')).toContain('[OMC FAILURE SERIES]');
+    expect(readState(cwd, sid).retry_count).toBe(3);
+  });
+
+  it('starts a new series after 30 minutes without a failure of the same signature', () => {
+    const cwd = makeTempDir();
+    const sid = 'window-30min';
+    const input = failingInput(cwd, sid);
+    seedSeriesState(cwd, sid, {
+      retry_count: 3,
+      error_key: errorSeriesKey('Bash', input.tool_input, input.error).key,
+      timestamp: new Date(Date.now() - 31 * 60 * 1000).toISOString(),
+      nudge_sent: 1,
+    });
+    const out = runHook(input);
+    expect(String(out.hookSpecificOutput?.additionalContext ?? '')).not.toContain('OMC FAILURE SERIES');
+    expect(readState(cwd, sid)).toMatchObject({ retry_count: 1, nudge_sent: 0 });
+  });
+
   it('keeps the series state under the 4 KiB limit (pathologically long tool name)', () => {
     const cwd = makeTempDir();
     const sid = 'state-limit';
@@ -323,4 +373,28 @@ describe('post-tool-use-failure.mjs failure series (opt-in)', () => {
     expect(texts[1]).toContain('[OMC FAILURE SERIES]');
     expect(texts[2]).toContain('[OMC FAILURE SERIES: FINAL]');
   }, 40000);
+});
+
+describe('clearFailureSeriesOnSuccess (a successful call ends its series)', () => {
+  it('removes the series when the successful call has the key of the failing call; a repeat starts over', async () => {
+    const cwd = makeTempDir();
+    const sid = 'success-clears';
+    const statePath = sessionStatePath(cwd, sid);
+    const fail = (command) => runHook(failingInput(cwd, sid, { tool_input: { command }, error: 'Exit code 1' }), { OMC_JEV_FAILURE_SERIES: '1' });
+    const savedStateDir = process.env.OMC_STATE_DIR;
+    process.env.OMC_STATE_DIR = '';
+    try {
+      fail('npm test');
+      expect(existsSync(statePath)).toBe(true);
+      await clearFailureSeriesOnSuccess(cwd, sid, 'Bash', { command: 'npm run lint' });
+      expect(existsSync(statePath)).toBe(true); // another command leaves the series
+      await clearFailureSeriesOnSuccess(cwd, sid, 'Bash', { command: 'npm test' });
+      expect(existsSync(statePath)).toBe(false);
+      fail('npm test');
+      expect(readState(cwd, sid).retry_count).toBe(1); // the next failure starts a new series
+    } finally {
+      if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = savedStateDir;
+    }
+  });
 });

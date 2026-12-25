@@ -4,13 +4,21 @@
 // is removed under the same lock the failure hook takes, so the next failure of that command starts a
 // new series. A different call, or a state without the key, leaves the state alone.
 import { existsSync, readFileSync, unlinkSync } from 'fs';
-import { join } from 'path';
+import { join, resolve, sep } from 'path';
 import { withStateFileLockAtPathSync } from './atomic-write.mjs';
 import { callKey } from './jev-failure-signature.mjs';
 import { resolveOmcStateRoot } from './state-root.mjs';
 
 const SESSION_ID_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
 const SERIES_STATE_FILE = 'last-tool-error-state.json';
+
+// The failure hook takes the state root of the call's directory only when it lies inside the hook's
+// own working directory, and of the working directory otherwise. This resolves the same root.
+function failureHookDirectory(directory) {
+  const base = resolve(process.cwd());
+  const target = resolve(directory);
+  return target === base || target.startsWith(base + sep) ? directory : process.cwd();
+}
 
 // The call key of a series state written by post-tool-use-failure.mjs (version 2), or undefined.
 function seriesCallKey(statePath) {
@@ -29,7 +37,8 @@ function seriesCallKey(statePath) {
 export async function clearFailureSeriesOnSuccess(directory, sessionId, toolName, toolInput) {
   try {
     if (!sessionId || !SESSION_ID_REGEX.test(sessionId)) return;
-    const statePath = join(await resolveOmcStateRoot(directory), 'state', 'sessions', sessionId, SERIES_STATE_FILE);
+    const root = await resolveOmcStateRoot(failureHookDirectory(directory));
+    const statePath = join(root, 'state', 'sessions', sessionId, SERIES_STATE_FILE);
     if (!existsSync(statePath)) return;
     const key = callKey(toolName, toolInput);
     if (seriesCallKey(statePath) !== key) return;
