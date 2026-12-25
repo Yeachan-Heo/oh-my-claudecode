@@ -115,10 +115,15 @@ export function formatChange(oldState: HaState | null, newState: HaState): strin
   return `${name}: ${phrase}`;
 }
 
-/** The WebSocket endpoint for an HTTP base URL: http becomes ws, https becomes wss. */
+/**
+ * The WebSocket endpoint for a base URL: http becomes ws, https becomes wss, and ws and wss stay as they are. Any other
+ * scheme is an error: the access token is sent over this connection, so it is never sent over a guessed protocol.
+ */
 export function wsUrl(httpUrl: string): string {
   const url = new URL('/api/websocket', httpUrl);
-  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+  if (url.protocol === 'https:' || url.protocol === 'wss:') url.protocol = 'wss:';
+  else if (url.protocol === 'http:' || url.protocol === 'ws:') url.protocol = 'ws:';
+  else throw new Error(`HASS_URL must use http, https, ws or wss, not ${url.protocol}`);
   return url.toString();
 }
 

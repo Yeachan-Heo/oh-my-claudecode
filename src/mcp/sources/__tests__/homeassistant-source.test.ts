@@ -150,6 +150,15 @@ describe('wsUrl', () => {
     expect(wsUrl('http://homeassistant.local:8123')).toBe('ws://homeassistant.local:8123/api/websocket');
     expect(wsUrl('https://ha.example')).toBe('wss://ha.example/api/websocket');
   });
+
+  it('keeps wss: as wss: and ws: as ws:, so the token is not sent over a weaker protocol', () => {
+    expect(wsUrl('wss://ha.example')).toBe('wss://ha.example/api/websocket');
+    expect(wsUrl('ws://ha.example:8123')).toBe('ws://ha.example:8123/api/websocket');
+  });
+
+  it('refuses an unknown scheme instead of guessing a WebSocket one', () => {
+    expect(() => wsUrl('ftp://ha.example')).toThrow('HASS_URL must use http, https, ws or wss, not ftp:');
+  });
 });
 
 describe('source start', () => {
