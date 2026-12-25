@@ -949,7 +949,6 @@ import { join, relative, resolve, isAbsolute, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 const PACKAGE_ROOT = ${JSON.stringify(identity.root)};
 const EXPECTED_PACKAGE_NAME = ${JSON.stringify(identity.name)};
-const EXPECTED_PACKAGE_VERSION = ${JSON.stringify(identity.version)};
 const PACKAGE_JSON = join(PACKAGE_ROOT, 'package.json');
 const HELPER_PATH = join(PACKAGE_ROOT, 'scripts', 'lib', 'state-lock.mjs');
 function samePath(left, right) {
@@ -963,7 +962,7 @@ function validatePackageOwnedHelper() {
   if (isAbsolute(helperRelative) || helperRelative === '..' || helperRelative.startsWith('..' + sep)) throw new Error('OMC state-lock bridge helper escapes package root');
   let manifest;
   try { manifest = JSON.parse(readFileSync(PACKAGE_JSON, 'utf8')); } catch { throw new Error('OMC state-lock bridge package manifest is invalid'); }
-  if (!manifest || manifest.name !== EXPECTED_PACKAGE_NAME || manifest.version !== EXPECTED_PACKAGE_VERSION) throw new Error('OMC state-lock bridge package identity mismatch');
+  if (!manifest || manifest.name !== EXPECTED_PACKAGE_NAME) throw new Error('OMC state-lock bridge package identity mismatch');
 }
 validatePackageOwnedHelper();
 const canonical = await import(pathToFileURL(HELPER_PATH).href);
