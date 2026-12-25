@@ -1,15 +1,21 @@
 /**
- * Removes state files that no live session still uses. Called by cleanupTransientState at session end.
+ * Removes stale files from the OMC state directory at session end. cleanupTransientState calls this.
  *
- * A file in the state root is removed only when all of these hold:
- * - it is a .json file and not work-context.json or plan-attest.json (a user preference and the attestation registry);
- * - it is older than its threshold: STATE_MAX_AGE_MS, or ORPHAN_AGE_MS for a session-suffixed `*-session-<id>.json`;
- * - its session is known: the id in its name, or its `session_id` field. A file with no valid id stays;
- * - its session shows no life sign: the session-started.json of that session, or the transcript that marker names,
- *   was changed within LIFE_WINDOW_MS;
- * - it is not an active mode state (`active: true`, or a live skill slot in skill-active-state.json).
+ * A .json file is removed only when all of these hold:
+ * - it is older than its threshold: STATE_MAX_AGE_MS, or ORPHAN_AGE_MS for a `*-session-<id>.json` file;
+ * - it is not work-context.json or plan-attest.json (a user preference and the attestation registry);
+ * - it is not active: its `active` field is not true, and a skill-active-state.json has no live skill slot;
+ * - its owner is gone:
+ *   - a file that names a session (in its name, or in `session_id`) is removed only when that session shows no life sign;
+ *   - a mode state file that names no session is removed only when its `active` field is exactly false.
  *
- * SQLite databases, lock files and every file this module cannot attribute to a session are never removed.
+ * Everything else stays: non-JSON files (SQLite databases, lock files), unparseable files, foreign files,
+ * and files whose session cannot be determined.
+ *
+ * A session shows a life sign when its session-started.json was written within LIFE_WINDOW_MS, or when the
+ * transcript that the marker names (`transcript_path`) changed within LIFE_WINDOW_MS. A session without a
+ * marker is gone. A marker that names no transcript and is itself older than LIFE_WINDOW_MS (a marker written
+ * before transcript_path was recorded) is unknown, so its files stay.
  */
 import * as fs from 'fs';
 import * as path from 'path';
@@ -22,6 +28,8 @@ const SESSION_STARTED_MARKER_FILE = 'session-started.json';
 const SESSION_NAME_PATTERN = /-session-([a-zA-Z0-9_-]+)\.json$/;
 const SAFE_SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
 const KEPT_STATE_FILES: ReadonlySet<string> = new Set(['work-context.json', 'plan-attest.json']);
+
+type Liveness = 'alive' | 'gone' | 'unknown';
 
 function readJsonObject(filePath: string): Record<string, any> | undefined {
   try {
@@ -40,18 +48,19 @@ function changedWithin(filePath: string, now: number): boolean {
   }
 }
 
-/** A session shows life when its SessionStart marker, or the transcript that marker names, changed recently. */
-function sessionShowsLife(stateDir: string, sessionId: string, now: number): boolean {
-  const marker = path.join(stateDir, 'sessions', sessionId, SESSION_STARTED_MARKER_FILE);
-  if (changedWithin(marker, now)) return true;
-  const transcript = readJsonObject(marker)?.transcript_path;
-  return typeof transcript === 'string' && transcript.length > 0 && changedWithin(transcript, now);
+function sessionLiveness(stateDir: string, sessionId: string, now: number): Liveness {
+  const markerPath = path.join(stateDir, 'sessions', sessionId, SESSION_STARTED_MARKER_FILE);
+  if (!fs.existsSync(markerPath)) return 'gone';
+  if (changedWithin(markerPath, now)) return 'alive';
+  const transcript = readJsonObject(markerPath)?.transcript_path;
+  if (typeof transcript !== 'string' || transcript.length === 0) return 'unknown';
+  return changedWithin(transcript, now) ? 'alive' : 'gone';
 }
 
-/** The session a state file belongs to: the id in its name, else its session_id field. Undefined when neither is a valid id. */
-function sessionOf(file: string, body: Record<string, any> | undefined): string | undefined {
+/** The session a state file names: the id in its name, else its session_id field, if that is a safe id. */
+function sessionOf(file: string, body: Record<string, any>): string | undefined {
   const named = SESSION_NAME_PATTERN.exec(file)?.[1];
-  const id = named ?? (typeof body?.session_id === 'string' ? body.session_id : undefined);
+  const id = named ?? (typeof body.session_id === 'string' ? body.session_id : undefined);
   return id !== undefined && SAFE_SESSION_ID_PATTERN.test(id) ? id : undefined;
 }
 
@@ -62,8 +71,8 @@ function hasLiveSkillSlot(state: Record<string, any>): boolean {
 }
 
 /**
- * Removes the stale state files of `stateDir` (the `.omc/state` directory) and returns how many it removed.
- * `modeStateFiles` names the mode state files whose `active` flag keeps them.
+ * Removes stale state files from `stateDir` (the `.omc/state` directory) and returns how many it removed.
+ * `modeStateFiles` names the mode state files, which may be removed without a session when inactive.
  */
 export function sweepStaleSessionState(stateDir: string, modeStateFiles: ReadonlySet<string>, now: number = Date.now()): number {
   let files: string[];
@@ -84,11 +93,14 @@ export function sweepStaleSessionState(stateDir: string, modeStateFiles: Readonl
       if (now - stats.mtimeMs < threshold) continue;
 
       const body = readJsonObject(filePath);
+      if (body === undefined) continue;
+      if (body.active === true || (file === 'skill-active-state.json' && hasLiveSkillSlot(body))) continue;
+
       const sessionId = sessionOf(file, body);
-      if (sessionId === undefined) continue;
-      if (sessionShowsLife(stateDir, sessionId, now)) continue;
-      if (modeStateFiles.has(file) && body !== undefined
-        && (body.active === true || (file === 'skill-active-state.json' && hasLiveSkillSlot(body)))) continue;
+      const gone = sessionId === undefined
+        ? modeStateFiles.has(file) && body.active === false
+        : sessionLiveness(stateDir, sessionId, now) === 'gone';
+      if (!gone) continue;
 
       fs.unlinkSync(filePath);
       removed++;

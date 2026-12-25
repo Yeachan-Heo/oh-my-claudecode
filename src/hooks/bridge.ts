@@ -224,6 +224,7 @@ interface SessionStartedMarker {
   pid?: number;
   ppid?: number;
   boot_id?: string;
+  transcript_path?: string;
 }
 
 function compactBudgetedText(text: string, maxChars: number): string {
@@ -320,7 +321,7 @@ function readJsonObject(filePath: string): Record<string, unknown> | null {
   }
 }
 
-function writeSessionStartedMarker(directory: string, sessionId?: string): void {
+function writeSessionStartedMarker(directory: string, sessionId?: string, transcriptPath?: unknown): void {
   if (!sessionId || !SAFE_SESSION_ID_PATTERN.test(sessionId)) return;
 
   try {
@@ -334,6 +335,7 @@ function writeSessionStartedMarker(directory: string, sessionId?: string): void 
       // hook returns. Treating that runner PID as owner liveness caused
       // later SessionStart hooks to falsely clean live session state.
       boot_id: readLinuxBootId(),
+      transcript_path: typeof transcriptPath === "string" && transcriptPath ? transcriptPath : undefined,
     };
     const markerPath = sessionStartedMarkerPath(directory, sessionId);
     writeStateFileLockedCreateIf(
@@ -2328,7 +2330,8 @@ async function processSessionStart(input: HookInput): Promise<HookOutput> {
   const sessionId = input.sessionId;
   const directory = resolveToWorktreeRoot(input.directory);
 
-  writeSessionStartedMarker(directory, sessionId);
+  const transcript = input as { transcriptPath?: unknown; transcript_path?: unknown };
+  writeSessionStartedMarker(directory, sessionId, transcript.transcriptPath ?? transcript.transcript_path);
   await reconcileAbandonedSessionStarts(directory, sessionId);
   void import('./session-end/worker.js')
     .then(({ reconcileSessionEndJobs }) => reconcileSessionEndJobs(directory))
