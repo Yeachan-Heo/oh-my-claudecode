@@ -509,6 +509,24 @@ function pathExists(path: string): boolean {
   }
 }
 
+// The first login of a session writes .credentials.json into the runtime dir, which the swap deletes. When the base has
+// no credentials file, the runtime file moves to the base dir here, as 0600, so the next start links it. A base file
+// is never replaced by this step.
+function adoptRuntimeCredentials(baseConfigDir: string, runtimeCredentialsPath: string): void {
+  if (!lstatOrNull(runtimeCredentialsPath)?.isFile()) return;
+  const baseCredentialsPath = join(baseConfigDir, '.credentials.json');
+  if (lstatOrNull(baseCredentialsPath)) return;
+  const tempPath = `${baseCredentialsPath}.${process.pid}.tmp`;
+  rmSync(tempPath, { force: true });
+  try {
+    writeFileSync(tempPath, readFileSync(runtimeCredentialsPath), { mode: 0o600 });
+    renameSync(tempPath, baseCredentialsPath);
+  } finally {
+    rmSync(tempPath, { force: true });
+  }
+  rmSync(runtimeCredentialsPath, { force: true });
+}
+
 function reconcileRuntimeCredentials(
   baseConfigDir: string,
   runtimeCredentialsPath: string,
@@ -599,6 +617,18 @@ const OMC_SESSION_DATA_ENTRIES = [
   { name: 'plans', kind: 'dir' },
   { name: 'image-cache', kind: 'dir' },
   { name: 'usage-data', kind: 'dir' },
+] as const;
+
+// Top-level entries launch.ts writes into the runtime dir itself. They are never moved to the base dir from an old runtime
+// dir: .claude.json (preserved copy merged on each start), CLAUDE.md (copy of CLAUDE-omc.md), .omc-launch-profile.json
+// (launch record), and .credentials.json (linked, and promoted by adoptRuntimeCredentials and reconcileRuntimeCredentials).
+// Mirrored entries (OMC_MIRRORED_ENTRIES, including settings.json and .omc-version.json) and session entries
+// (OMC_SESSION_DATA_ENTRIES) are excluded by name in keepUnknownRuntimeEntries.
+const OMC_LAUNCH_WRITTEN_ENTRIES = [
+  '.claude.json',
+  'CLAUDE.md',
+  '.omc-launch-profile.json',
+  '.credentials.json',
 ] as const;
 
 function isEnoent(error: unknown): boolean {
@@ -825,6 +855,32 @@ function carrySessionFileWrites(
   }
 }
 
+// The swap deletes the old runtime dir, so an entry it holds that no known list names (for example agent-memory) is
+// copied to the base dir first. Only regular files and dirs move; links are left to the swap, as the spec of this
+// step says. A base entry of the same name is kept as it is, and the old entry is copied beside it under a name with a
+// timestamp. Returns the links that could not be made.
+function keepUnknownRuntimeEntries(runtimeConfigDir: string, baseConfigDir: string): string[] {
+  // An unfinished swap leaves the previous dir behind; read it only when the runtime dir is gone.
+  const fromDir = pathExists(runtimeConfigDir) ? runtimeConfigDir : `${runtimeConfigDir}.prev`;
+  if (!pathExists(fromDir)) return [];
+  const known = new Set<string>([
+    ...OMC_MIRRORED_ENTRIES.map((entry) => basename(entry)),
+    ...OMC_SESSION_DATA_ENTRIES.map(({ name }) => name),
+    ...OMC_LAUNCH_WRITTEN_ENTRIES,
+  ]);
+  const unmovedLinks: string[] = [];
+  for (const name of readdirSync(fromDir)) {
+    if (known.has(name)) continue;
+    const sourcePath = join(fromDir, name);
+    const sourceStat = lstatOrNull(sourcePath);
+    if (!sourceStat || sourceStat.isSymbolicLink() || !(sourceStat.isFile() || sourceStat.isDirectory())) continue;
+    const basePath = join(baseConfigDir, name);
+    const targetPath = lstatOrNull(basePath) ? join(baseConfigDir, `${name}.session-copy-${Date.now()}`) : basePath;
+    copyMissingEntry(sourcePath, sourceStat, targetPath, unmovedLinks);
+  }
+  return unmovedLinks;
+}
+
 function swapRuntimeConfigDir(runtimeConfigDir: string, nextConfigDir: string): void {
   const previousConfigDir = `${runtimeConfigDir}.prev`;
   let movedPrevious = false;
@@ -896,6 +952,7 @@ export function prepareOmcLaunchConfigDir(baseConfigDir = getClaudeConfigDir()):
       ? sourceClaudeJson
       : readJsonObject(mcpServersSourcePath);
 
+    adoptRuntimeCredentials(baseConfigDir, runtimeCredentialsPath);
     reconcileRuntimeCredentials(
       baseConfigDir,
       runtimeCredentialsPath,
@@ -938,6 +995,7 @@ export function prepareOmcLaunchConfigDir(baseConfigDir = getClaudeConfigDir()):
 
       carrySessionFileWrites(runtimeConfigDir, nextConfigDir, baseConfigDir, previousFileHashes);
       unmovedSessionLinks = migrateSessionData(runtimeConfigDir, baseConfigDir);
+      unmovedSessionLinks.push(...keepUnknownRuntimeEntries(runtimeConfigDir, baseConfigDir));
       linkSessionData(nextConfigDir, baseConfigDir);
 
       const runtimeSettingsPath = join(nextConfigDir, 'settings.json');
