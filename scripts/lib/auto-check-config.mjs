@@ -13,7 +13,7 @@
  * The presets name the linter for a language; an explicit `lint` entry for the same extension wins over the preset.
  */
 
-import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync } from 'fs';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { getClaudeConfigDir } from './config-dir.mjs';
@@ -24,6 +24,16 @@ export const DEFAULT_TEST_TIMEOUT_MS = 120_000;
 export const MAX_TEST_TIMEOUT_MS = 120_000;
 // The lint step of one edit has a 30 s hook budget; the command gets 20 s of it.
 export const LINT_TIMEOUT_MS = 20_000;
+// The time budget of one Stop, in ms: the test commands of all repositories share it (scripts/auto-check.mjs).
+export const STOP_BUDGET_MAX_MS = 115_000;
+export const STOP_BUDGET_MIN_MS = 1_000;
+
+/** The Stop budget from OMC_AUTO_CHECK_STOP_BUDGET_MS: kept between 1000 and 115000 ms; a missing, non-numeric or non-positive value gives 115000. */
+export function stopBudgetMs(raw) {
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value <= 0) return STOP_BUDGET_MAX_MS;
+  return Math.min(Math.max(value, STOP_BUDGET_MIN_MS), STOP_BUDGET_MAX_MS);
+}
 
 // A preset entry: `argv`, and `bin` when the command needs a tool the project installs (node_modules/.bin, at or above the
 // session directory). Without that tool the lint step is skipped with a note instead of reporting a failure.
@@ -69,6 +79,16 @@ function normalize(raw) {
   };
 }
 
+// The physical path of `path`: a link to a directory is named by its target, the way git and the saved entries name it.
+function realDir(path) {
+  const absolute = resolve(path);
+  try {
+    return realpathSync(absolute);
+  } catch {
+    return absolute;
+  }
+}
+
 /** The nearest directory at or above `dir` with a `.git` entry, or null outside git. */
 export function gitRootOf(dir) {
   let current = resolve(dir);
@@ -86,7 +106,7 @@ export function gitRootOf(dir) {
  * main repository.
  */
 export function repoOf(dir) {
-  const root = gitRootOf(dir) ?? resolve(dir);
+  const root = gitRootOf(realDir(dir)) ?? realDir(dir);
   return { root, key: mainRootOf(root) };
 }
 
@@ -95,11 +115,10 @@ export function repoOf(dir) {
  * to it. A file outside git belongs to the session directory when it lies under it; any other file belongs to no repository.
  */
 export function repoOfFile(file, sessionCwd) {
-  const path = resolve(file);
-  const root = gitRootOf(dirname(path));
-  if (root) return { root, key: mainRootOf(root) };
-  const session = resolve(sessionCwd);
-  const inside = relative(session, path);
+  const dir = realDir(dirname(resolve(file)));
+  if (gitRootOf(dir)) return repoOf(dir);
+  const session = realDir(sessionCwd);
+  const inside = relative(session, join(dir, basename(resolve(file))));
   if (inside === '' || inside.startsWith('..') || isAbsolute(inside)) return null;
   return { root: session, key: session };
 }
@@ -111,7 +130,8 @@ export function repoOfFile(file, sessionCwd) {
 function mainRootOf(root) {
   try {
     const dotGit = join(root, '.git');
-    if (!statSync(dotGit).isFile()) return root;
+    // lstat: a symbolic link named .git is not a worktree link, whatever it points to.
+    if (!lstatSync(dotGit).isFile()) return root;
     const gitdir = /^gitdir:\s*(.+?)\s*$/m.exec(readFileSync(dotGit, 'utf-8'))?.[1];
     if (!gitdir) return root;
     const admin = realpathSync(resolve(root, gitdir));
@@ -133,7 +153,7 @@ export function readAutoCheckConfig(key) {
   let section;
   if (repos && typeof repos === 'object' && !Array.isArray(repos)) {
     for (const [name, value] of Object.entries(repos)) {
-      if (resolve(name) === key) section = value;
+      if (realDir(name) === key) section = value;
     }
   }
   return section === undefined ? null : normalize(section);
@@ -155,10 +175,10 @@ export function hasAutoCheckEntries() {
   return !!repos && typeof repos === 'object' && !Array.isArray(repos) && Object.keys(repos).length > 0;
 }
 
-/** True when `autoCheck` has `lint`, `test` or `preset` at its top: settings of the release before the entries, which are no longer read. */
+/** True when `autoCheck` has `lint`, `test` or `preset` at its top and the user config has no entry: the settings of the release before the entries, which are no longer read once an entry exists. */
 export function hasLegacyAutoCheck() {
   const section = userAutoCheck();
-  return !!section && ['lint', 'test', 'preset'].some(name => Object.hasOwn(section, name));
+  return !hasAutoCheckEntries() && !!section && ['lint', 'test', 'preset'].some(name => Object.hasOwn(section, name));
 }
 
 /** True when the auto check hook runs for `file` edited in the session at `cwd`: OMC_AUTO_CHECK is not 0 and the file's repository has an entry. */
@@ -263,7 +283,7 @@ export function saveAutoCheckEntry(cwd, text) {
   const { key } = repoOf(cwd);
   const section = config.autoCheck && typeof config.autoCheck === 'object' && !Array.isArray(config.autoCheck) ? config.autoCheck : {};
   const repos = section.repos && typeof section.repos === 'object' && !Array.isArray(section.repos) ? section.repos : {};
-  const name = Object.keys(repos).find(k => resolve(k) === key) ?? key;
+  const name = Object.keys(repos).find(k => realDir(k) === key) ?? key;
   const entry = repos[name] && typeof repos[name] === 'object' && !Array.isArray(repos[name]) ? { ...repos[name] } : {};
   if (Object.hasOwn(answer, 'preset')) {
     if (typeof answer.preset === 'string' && Object.hasOwn(PRESETS, answer.preset)) entry.preset = answer.preset;

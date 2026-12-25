@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -779,7 +779,7 @@ describe('auto check: entries, worktrees, documentation files, setup answers', (
     expect(run.json?.systemMessage ?? '').not.toContain('command not found');
   });
 
-  it('the test commands of one Stop share its time budget; a test cut by it stays pending for the next Stop', () => {
+  it('the test commands of one Stop share its time budget; a test cut by its own limit ends unknown, a test that lost its time waits', () => {
     const sb = sandbox({ testTimeoutMs: 60_000 });
     const worktree = repoWithWorktree(sb);
     const flag = join(sb.home, 'fast.flag');
@@ -794,13 +794,135 @@ describe('auto check: entries, worktrees, documentation files, setup answers', (
     runHook(sb, [], edit(worktreeFile));
     const first = runHook(sb, ['stop'], stop, { OMC_AUTO_CHECK_STOP_BUDGET_MS: '2000' });
     expect(first.decision).toBeUndefined();
-    expect(first.json?.systemMessage).toContain('cut at the time budget');
+    expect(first.json?.systemMessage).toContain('result is unknown');
     expect(first.json?.systemMessage).toContain('did not run');
     writeFileSync(flag, '');
     const second = runHook(sb, ['stop'], stop);
     expect(second.decision).toBeUndefined();
-    expect(existsSync(join(sb.proj, `ran-${basename(sb.proj)}.txt`))).toBe(true);
+    // The main repository's test was cut by its own limit: its result is unknown and it is not run again.
+    expect(existsSync(join(sb.proj, `ran-${basename(sb.proj)}.txt`))).toBe(false);
     expect(existsSync(join(worktree, 'ran-wt.txt'))).toBe(true);
+  });
+
+  it('a .git symlink to another worktree or to a main .git directory borrows no entry', () => {
+    const sb = sandbox({ lint: { '.ts': ['node', '-e', RAN] } });
+    const worktree = repoWithWorktree(sb);
+    // A symbolic link is not a worktree link, whatever it points to.
+    const linkAbsolute = join(sb.home, 'foreign-abs');
+    const linkRelative = join(sb.home, 'foreign-rel');
+    const linkMainDir = join(sb.home, 'foreign-dir');
+    for (const dir of [linkAbsolute, linkRelative, linkMainDir]) mkdirSync(join(dir, 'src'), { recursive: true });
+    symlinkSync(join(worktree, '.git'), join(linkAbsolute, '.git'));
+    symlinkSync(join('..', 'wt', '.git'), join(linkRelative, '.git'));
+    symlinkSync(join(sb.proj, '.git'), join(linkMainDir, '.git'));
+    for (const dir of [linkAbsolute, linkRelative, linkMainDir]) {
+      const file = join(dir, 'src', 'a.ts');
+      writeFileSync(file, 'export const a = 1;\n');
+      expect(runHook(sb, [], { ...edit(file), cwd: dir }).additionalContext).toBe('');
+      expect(existsSync(join(dir, 'ran.txt'))).toBe(false);
+    }
+  });
+
+  it('a worktree replaced by another repository before the Stop runs no test of the entry', () => {
+    const sb = sandbox({ test: ['node', '-e', MARK] });
+    const worktree = repoWithWorktree(sb);
+    const file = join(worktree, 'a.ts');
+    writeFileSync(file, 'export const a = 1;\n');
+    runHook(sb, [], edit(file));
+    rmSync(worktree, { recursive: true, force: true });
+    mkdirSync(worktree, { recursive: true });
+    expect(spawnSync('git', ['init', '-q'], { cwd: worktree }).status).toBe(0);
+    const run = runHook(sb, ['stop'], stop);
+    expect(run.decision).toBeUndefined();
+    expect(run.json?.systemMessage).toBeUndefined();
+    expect(existsSync(join(worktree, 'ran-wt.txt'))).toBe(false);
+  });
+
+  it('a test that lost its time to an earlier test of the same Stop waits for the next Stop once', () => {
+    const sb = sandbox();
+    const worktree = repoWithWorktree(sb);
+    // The main repository's test passes after 300 ms; the worktree's test hangs, so each Stop cuts it or leaves it.
+    const hang = "if (require('path').basename(process.cwd()) === 'wt') { setTimeout(() => {}, 600000); } else { setTimeout(() => {}, 300); }";
+    userConfig(sb, JSON.stringify({ autoCheck: { repos: { [sb.proj]: { test: ['node', '-e', hang] } } } }));
+    const mainFile = join(sb.proj, 'a.ts');
+    const worktreeFile = join(worktree, 'a.ts');
+    writeFileSync(mainFile, 'export const a = 1;\n');
+    writeFileSync(worktreeFile, 'export const a = 1;\n');
+    runHook(sb, [], edit(mainFile));
+    runHook(sb, [], edit(worktreeFile));
+    const budget = { OMC_AUTO_CHECK_STOP_BUDGET_MS: '2000' };
+    const first = runHook(sb, ['stop'], stop, budget);
+    expect(first.json?.systemMessage).toContain('were cut at the time budget');
+    const second = runHook(sb, ['stop'], stop, budget);
+    expect(second.json?.systemMessage).toContain('the test result is unknown');
+    const third = runHook(sb, ['stop'], stop, budget);
+    expect(third.json?.systemMessage).toBeUndefined();
+  }, 30_000);
+
+  it('with the default limits, a test cut by a small Stop budget ends unknown and leaves the pending list', () => {
+    const sb = sandbox({ test: ['node', '-e', 'setTimeout(() => {}, 600000)'] });
+    const file = join(sb.proj, 'a.ts');
+    writeFileSync(file, 'export const a = 1;\n');
+    runHook(sb, [], edit(file));
+    const budget = { OMC_AUTO_CHECK_STOP_BUDGET_MS: '1000' };
+    const first = runHook(sb, ['stop'], stop, budget);
+    expect(first.decision).toBeUndefined();
+    expect(first.json?.systemMessage).toContain('the test result is unknown');
+    const second = runHook(sb, ['stop'], stop, budget);
+    expect(second.json?.systemMessage).toBeUndefined();
+  }, 30_000);
+
+  it('a test that ignores SIGTERM is killed at its limit, so the Stop ends in time', () => {
+    const sb = sandbox({ test: ['node', '-e', "process.on('SIGTERM', () => {}); setTimeout(() => {}, 600000)"] });
+    const file = join(sb.proj, 'a.ts');
+    writeFileSync(file, 'export const a = 1;\n');
+    runHook(sb, [], edit(file));
+    const began = Date.now();
+    const run = runHook(sb, ['stop'], stop, { OMC_AUTO_CHECK_STOP_BUDGET_MS: '1000' });
+    expect(Date.now() - began).toBeLessThan(20_000);
+    expect(run.json?.systemMessage).toContain('the test result is unknown');
+  }, 30_000);
+
+  it('the Stop budget is kept between 1000 and 115000 ms; a missing or invalid value gives 115000', async () => {
+    // @ts-expect-error the auto check config is a standalone JavaScript module
+    const { stopBudgetMs } = await import('../../scripts/lib/auto-check-config.mjs');
+    expect(stopBudgetMs(undefined)).toBe(115_000);
+    expect(stopBudgetMs('abc')).toBe(115_000);
+    expect(stopBudgetMs('-1')).toBe(115_000);
+    expect(stopBudgetMs('Infinity')).toBe(115_000);
+    expect(stopBudgetMs('999999999')).toBe(115_000);
+    expect(stopBudgetMs('1')).toBe(1_000);
+    expect(stopBudgetMs('500')).toBe(1_000);
+    expect(stopBudgetMs('2000')).toBe(2_000);
+  });
+
+  it('a budget below 1000 ms is raised to 1000 ms, so a first test that takes 300 ms still passes', () => {
+    const sb = sandbox({ test: ['node', '-e', "setTimeout(() => require('fs').writeFileSync('ran.txt', 'x'), 300)"] });
+    const file = join(sb.proj, 'a.ts');
+    writeFileSync(file, 'export const a = 1;\n');
+    runHook(sb, [], edit(file));
+    runHook(sb, ['stop'], stop, { OMC_AUTO_CHECK_STOP_BUDGET_MS: '1' });
+    expect(existsSync(join(sb.proj, 'ran.txt'))).toBe(true);
+  });
+
+  it('the note about settings at the top of autoCheck stops once the user config has an entry', () => {
+    const sb = sandbox();
+    userConfig(sb, JSON.stringify({ autoCheck: { lint: { '.ts': PASS_LINT }, repos: { [sb.proj]: { lint: { '.ts': PASS_LINT } } } } }));
+    const other = tmp('ac-other-');
+    const file = join(other, 'a.ts');
+    writeFileSync(file, 'export const a = 1;\n');
+    const run = runHook(sb, [], { ...edit(file), cwd: other });
+    expect(run.additionalContext).not.toContain('no longer read');
+  });
+
+  it('a session opened through a symbolic link runs the command of the repository its real path names', () => {
+    const sb = sandbox({ lint: { '.ts': ['node', '-e', RAN] } });
+    expect(spawnSync('git', ['init', '-q'], { cwd: sb.proj }).status).toBe(0);
+    const link = join(sb.home, 'link');
+    symlinkSync(sb.proj, link);
+    writeFileSync(join(sb.proj, 'a.ts'), 'export const a = 1;\n');
+    runHook(sb, [], { ...edit(join(link, 'a.ts')), cwd: link });
+    expect(existsSync(join(sb.proj, 'ran.txt'))).toBe(true);
   });
 
   it('a Stop with no autoCheck entry starts no git process', () => {

@@ -37,6 +37,7 @@ import {
   repoOfFile,
   saveAutoCheckEntry,
   spawnSpecFor,
+  stopBudgetMs,
 } from './lib/auto-check-config.mjs';
 import { formatAfterEdit, loadFormatterSetting } from './lib/formatter.mjs';
 import { isAuthenticationError, isContextLimitStop, isUserAbort } from './lib/stop-reasons.mjs';
@@ -52,8 +53,9 @@ const DOC_EXTENSIONS = new Set(['.md', '.rst', '.adoc']);
 const DOC_TXT_NAMES = new Set(['license.txt', 'readme.txt', 'changelog.txt', 'notice.txt', 'authors.txt', 'contributing.txt', 'copying.txt', 'history.txt', 'news.txt']);
 const TEST_DIR = /^(tests?|__tests__|specs?)$/i;
 // One Stop runs the test commands of all its repositories within this budget: hooks/hooks.json gives Stop 130 s, the rest is left for
-// the state writes and the output. OMC_AUTO_CHECK_STOP_BUDGET_MS shortens it in the tests. A test starts only with MIN_TEST_MS left.
-const STOP_BUDGET_MS = Number(process.env.OMC_AUTO_CHECK_STOP_BUDGET_MS) > 0 ? Number(process.env.OMC_AUTO_CHECK_STOP_BUDGET_MS) : 115_000;
+// the state writes and the output. OMC_AUTO_CHECK_STOP_BUDGET_MS shortens it (kept between 1 s and the 115 s maximum, see stopBudgetMs).
+// The first test of a Stop starts with the whole budget; a later one starts only with MIN_TEST_MS left.
+const STOP_BUDGET_MS = stopBudgetMs(process.env.OMC_AUTO_CHECK_STOP_BUDGET_MS);
 const MIN_TEST_MS = 1_000;
 
 // `root` is the repository of `file`; the test directories are looked up below it.
@@ -111,10 +113,12 @@ function runArgv(argv, cwd, timeout) {
   const spec = spawnSpecFor(argv);
   if (spec.missing) return { unavailable: true, output: `command not found: ${spec.missing}` };
   if (spec.refused) return { unavailable: true, output: spec.refused };
+  // SIGTERM can be ignored, so a command that does not stop at its limit is killed. Only the command itself: its descendants are not.
   const result = spawnSync(spec.command, spec.args, {
     cwd,
     encoding: 'utf-8',
     timeout,
+    killSignal: 'SIGKILL',
     maxBuffer: 8 * 1024 * 1024,
     windowsHide: true,
     windowsVerbatimArguments: spec.windowsVerbatimArguments,
@@ -138,6 +142,7 @@ function readState(path) {
     dirty: parsed.dirty && typeof parsed.dirty === 'object' ? parsed.dirty : {},
     testFailures: parsed.testFailures && typeof parsed.testFailures === 'object' ? parsed.testFailures : {},
     noted: parsed.noted && typeof parsed.noted === 'object' ? parsed.noted : {},
+    deferred: parsed.deferred && typeof parsed.deferred === 'object' ? parsed.deferred : {},
   };
 }
 
@@ -147,6 +152,12 @@ function toolNote(state, key, text) {
   if (state.noted[key]) return '';
   state.noted[key] = true;
   return `[AUTO CHECK] ${text}`;
+}
+
+// A code edit marks its tree dirty, and starts afresh the count of Stops in which it may lose its test time.
+function markDirty(state, root, key) {
+  state.dirty[root] = key;
+  delete state.deferred[root];
 }
 
 function writeState(path, state) {
@@ -222,7 +233,7 @@ async function postToolUse(data) {
   const command = lintArgvFor(config, file, root);
   if (command?.skip) {
     const state = readState(statePath);
-    if (!docOnly) state.dirty[root] = key;
+    if (!docOnly) markDirty(state, root, key);
     const note = toolNote(state, `lint:${command.argv[0]}`, `${command.skip}: the lint step does not run here; this note is shown once per session.`);
     writeState(statePath, state);
     // Without a lint step the syntax report is the only check of the file, so it follows the note.
@@ -231,7 +242,7 @@ async function postToolUse(data) {
   }
   const lint = command ? runArgv(command.argv, command.cwd, LINT_TIMEOUT_MS) : null;
   const state = readState(statePath);
-  if (!docOnly) state.dirty[root] = key;
+  if (!docOnly) markDirty(state, root, key);
 
   if (!lint) {
     writeState(statePath, state);
@@ -266,10 +277,8 @@ async function postToolUse(data) {
 
 // The test step on Stop: one run of autoCheck.test for each repository with a code edit since its last run, in its working tree. A
 // failure blocks the Stop with the last 60 lines of output, up to maxFixRounds times in a row; a passing run clears the count.
-// The test step on Stop: one run of autoCheck.test for each repository with a code edit since its last run, in its working tree. A
-// failure blocks the Stop with the last 60 lines of output, up to maxFixRounds times in a row; a passing run clears the count.
-// The repositories share one time budget. A test starts with the time left and is cut at it; a repository that did not run, or was
-// cut, stays dirty for the next Stop.
+// The repositories share one time budget, in the order of their edits. A test starts with the time left. A test that lost its time to
+// the tests before it stays pending for the next Stop, once. A test cut by its own limit, or cut a second time, has an unknown result.
 async function stop(data) {
   // A Stop that no hook may block passes before any state is read or written: blocking it would hold the compaction or the re-auth.
   if (isContextLimitStop(data) || isUserAbort(data) || isAuthenticationError(data)) return emitContinue();
@@ -279,10 +288,12 @@ async function stop(data) {
   const cwd = data.cwd || process.cwd();
   const statePath = await stateFileFor(cwd, data.session_id || data.sessionId || '');
   const before = readState(statePath);
-  // A tree that is gone, or whose entry has no test command now, has nothing to run: it leaves the dirty list.
+  // A tree stays pending only while `repoOf` names it again with the same root and key. A tree that is gone, moved or now another
+  // repository, and a tree whose entry has no test command, has nothing to run: it leaves the dirty list.
   const pending = [];
   for (const [root, key] of Object.entries(before.dirty)) {
-    const config = existsSync(root) ? readAutoCheckConfig(key) : null;
+    const now = existsSync(root) ? repoOf(root) : null;
+    const config = now?.root === root && now.key === key ? readAutoCheckConfig(key) : null;
     if (config?.test) pending.push([root, key, config]);
     else delete before.dirty[root];
   }
@@ -290,30 +301,48 @@ async function stop(data) {
   if (pending.length === 0) return emitContinue();
 
   const notes = [];
-  for (let i = 0; i < pending.length; i += 1) {
-    const [root, key, config] = pending[i];
+  let started = 0;
+  for (const [root, key, config] of pending) {
     const left = deadline - Date.now();
-    if (left < MIN_TEST_MS) {
-      notes.push(`[AUTO CHECK] The tests in ${root} did not run: the time budget of this Stop is spent. They stay pending for the next Stop.`);
+    // Only the first test of a Stop has the whole budget. A later one that finds less than MIN_TEST_MS left lost its time to the tests
+    // before it: it stays pending for the next Stop, once. A second loss ends with the result unknown.
+    if (started > 0 && left < MIN_TEST_MS) {
+      const state = readState(statePath);
+      if (state.deferred[root]) {
+        delete state.dirty[root];
+        delete state.deferred[root];
+        notes.push(`[AUTO CHECK] The tests in ${root} did not get their time twice: the test result is unknown.`);
+      } else {
+        state.dirty[root] = key;
+        state.deferred[root] = true;
+        notes.push(`[AUTO CHECK] The tests in ${root} did not run: the time budget of this Stop is spent. They stay pending for the next Stop.`);
+      }
+      writeState(statePath, state);
       continue;
     }
+    started += 1;
     // The tree leaves the dirty list just before its own test: an edit made meanwhile sets it again, so the next Stop runs the test.
     const marked = readState(statePath);
+    const deferredBefore = marked.deferred[root] === true;
     delete marked.dirty[root];
     writeState(statePath, marked);
     const limit = Math.min(config.testTimeoutMs, left);
+    // Lost to the tests before it: the limit is below the test's own full allowance, the lower of its timeout and the whole budget.
+    const lost = started > 1 && limit < Math.min(config.testTimeoutMs, STOP_BUDGET_MS);
     const run = runArgv(config.test, root, limit);
     // Read again after the run: only this repository's result is written on top of the current state.
     const state = readState(statePath);
+    delete state.deferred[root];
     if (run.unavailable) {
-      if (run.timedOut && limit < config.testTimeoutMs) {
-        // Cut by the budget of this Stop, not by the test's own limit: the result is unknown, so the tree stays pending.
+      if (run.timedOut && lost && !deferredBefore) {
+        // Cut after losing time to the tests before it: the tree waits for the next Stop, once.
         state.dirty[root] = key;
+        state.deferred[root] = true;
         notes.push(`[AUTO CHECK] The tests in ${root} were cut at the time budget of this Stop; they run on the next Stop.`);
+      } else if (run.timedOut) {
+        notes.push(`[AUTO CHECK] The tests in ${root} ${run.output}: the test result is unknown.`);
       } else {
-        const note = run.timedOut
-          ? `[AUTO CHECK] ${run.output}: the test result is unknown.`
-          : toolNote(state, `test:${config.test[0]}`, `${run.output}: the test command could not start; this note is shown once per session.`);
+        const note = toolNote(state, `test:${config.test[0]}`, `${run.output}: the test command could not start; this note is shown once per session.`);
         if (note) notes.push(note);
       }
       writeState(statePath, state);
