@@ -624,6 +624,8 @@ export function buildTeamLaunchTasks(
   const canUseDecomposition = !parsed.noDecompose
     && decomposition.strategy !== 'atomic'
     && decomposition.subtasks.length > 1
+    // A conjunction with more parts than workers would lose the later parts: every worker gets the full text instead.
+    && (isPreauthoredScopeList || decomposition.subtasks.length <= effectiveWorkerCount)
     && (!parsed.explicitWorkerSpec
       || (isPreauthoredScopeList && decomposition.subtasks.length === effectiveWorkerCount));
 
