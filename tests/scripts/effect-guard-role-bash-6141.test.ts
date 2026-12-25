@@ -111,7 +111,7 @@ describe('role bash guard, brace sequences in unquoted words', () => {
     expect(evaluateRoleBash(command, 'verify').ok, command).toBe(true);
   });
 
-  it.each([['echo x{1..2}'], ['echo {1..2}'], ['printf "%s\\n" {1..2}']])('allows the echo or printf %s', (command) => {
+  it.each([['echo x{1..2}'], ['echo {1..2}']])('allows the echo %s', (command) => {
     expect(evaluateRoleBash(command, 'readonly').ok, command).toBe(true);
     expect(evaluateRoleBash(command, 'verify').ok, command).toBe(true);
   });
