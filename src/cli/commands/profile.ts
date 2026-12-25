@@ -337,18 +337,45 @@ function hasLiteralText(value: string): boolean {
   return value.replace(SHELL_EXPANSION, '').replace(/["'\s]/g, '').length > 0;
 }
 
+// Each pattern captures a value as its last group. `X-API-Key: value` and `X-Auth-Token: value`:
+const HEADER_VALUE = /\b[\w-]*(?:api-?key|token|secret)\s*:\s*(["']?)((?:\$\([^)]*\)|[^"'\s;&|])*)/gi;
+// `--token value`, `--token=value`, `--api-key value`; `--sort-key` and `--token-file` do not match.
+const FLAG_VALUE = /(?:^|\s)--(?:[a-z0-9]+-)*(?:token|secret|password|passwd|api-?key)(?:=|\s+)(["']?)((?:\$\([^)]*\)|[^"'\s;&|])*)/gi;
+// `curl -u user:password` and `--user user:password`: the password follows the first colon.
+const CURL_USER = /(?:^|\s)(?:-u|--user)(?:=|\s+)(["']?)[^\s:"';&|]*:((?:\$\([^)]*\)|[^"'\s;&|])*)/g;
+// `https://user:password@host`.
+const URL_PASSWORD = /\b[a-z][a-z0-9+.-]*:\/\/[^\s:\/@'"]*:((?:\$\([^)]*\)|[^\s\/@'"])*)@/gi;
+// A Slack or Discord webhook URL: the part after the fixed prefix is the secret.
+const WEBHOOK_URL = /https?:\/\/(?:hooks\.slack\.com\/services\/|(?:[\w-]+\.)?discord(?:app)?\.com\/api\/webhooks\/)((?:\$\([^)]*\)|[^\s"'])*)/gi;
+const SECRET_VALUE_PATTERNS = [AUTHORIZATION_VALUE, HEADER_VALUE, FLAG_VALUE, CURL_USER, URL_PASSWORD, WEBHOOK_URL];
+
 /**
- * True for a hook command that carries a literal credential: an Authorization header or Bearer value, or an assignment
- * to a variable whose name matches SECRET_KEY_PATTERN. A value that comes only from a shell expansion is not a credential.
+ * True for a hook command that carries a literal credential: an Authorization or Bearer value, a secret header, flag,
+ * password or webhook URL, or an assignment to a variable whose name matches SECRET_KEY_PATTERN. A value that comes
+ * only from a shell expansion is not a credential.
  */
 function hasSecretInCommand(command: string): boolean {
-  for (const match of command.matchAll(AUTHORIZATION_VALUE)) {
-    if (hasLiteralText(match[2])) return true;
+  for (const pattern of SECRET_VALUE_PATTERNS) {
+    for (const match of command.matchAll(pattern)) {
+      if (hasLiteralText(match[match.length - 1])) return true;
+    }
   }
   for (const match of command.matchAll(ASSIGNMENT)) {
     if (SECRET_KEY_PATTERN.test(match[1]) && hasLiteralText(match[2])) return true;
   }
   return false;
+}
+
+/** True for a hook whose command, URL or header values carry a literal credential. */
+function hookHasSecret(hook: Record<string, unknown>): boolean {
+  if (typeof hook.command === 'string' && hasSecretInCommand(hook.command)) return true;
+  if (typeof hook.url === 'string' && hasSecretInCommand(hook.url)) return true;
+  return (
+    isJsonObject(hook.headers) &&
+    Object.entries(hook.headers).some(
+      ([name, value]) => typeof value === 'string' && hasSecretInCommand(`${name}: ${value}`),
+    )
+  );
 }
 
 /**
@@ -363,7 +390,7 @@ function redactHookCommands(settings: Record<string, unknown>, removed: string[]
     for (const group of groups) {
       if (!isJsonObject(group) || !Array.isArray(group.hooks)) continue;
       group.hooks = group.hooks.filter((hook: unknown) => {
-        if (!isJsonObject(hook) || typeof hook.command !== 'string' || !hasSecretInCommand(hook.command)) return true;
+        if (!isJsonObject(hook) || !hookHasSecret(hook)) return true;
         const matcher = typeof group.matcher === 'string' ? ` matcher ${group.matcher}` : '';
         removed.push(`hook ${event}${matcher}`);
         return false;

@@ -82,6 +82,20 @@ describe('omc profile export drops secrets from hook commands', () => {
       'SLACK_WEBHOOK_URL=https://hooks.example/services/HOOK-SECRET-WEBHOOK-VALUE ./notify.sh',
       'HOOK-SECRET-WEBHOOK-VALUE',
     ],
+    [
+      'webhook URL as an argument',
+      'curl -sS -X POST -d @msg.json https://hooks.slack.com/services/ARG-WEBHOOK-SECRET/B0/XYZ',
+      'ARG-WEBHOOK-SECRET',
+    ],
+    ['token as a flag value', './deploy.sh --token FLAG-TOKEN-SECRET', 'FLAG-TOKEN-SECRET'],
+    ['api key as a flag value', './deploy.sh --api-key=FLAG-APIKEY-SECRET', 'FLAG-APIKEY-SECRET'],
+    [
+      'api key in a custom header',
+      'curl -sS -H "X-API-Key: HEADER-APIKEY-SECRET" https://api.example/notify',
+      'HEADER-APIKEY-SECRET',
+    ],
+    ['password for curl -u', 'curl -sS -u user:CURL-USER-SECRET https://api.example/notify', 'CURL-USER-SECRET'],
+    ['password in the URL', 'curl -sS https://user:URL-PASSWORD-SECRET@api.example/notify', 'URL-PASSWORD-SECRET'],
   ])('removes the secret of a hook command (%s) and keeps the innocent hook', async (_label, command, secret) => {
     const settings = await exportSettings(hookSettings(command));
     expect(settings).not.toContain(secret);
@@ -101,6 +115,26 @@ describe('omc profile export drops secrets from hook commands', () => {
     const printed = log.mock.calls.map((args) => args.join(' ')).join('\n');
     expect(printed).toContain('hook PreToolUse matcher Bash');
     expect(printed).not.toContain(secret);
+  });
+});
+
+describe('omc profile export drops secrets from http hooks', () => {
+  it.each([
+    ['URL with a password', { url: 'https://user:HTTP-URL-PASSWORD@api.example/notify' }, 'HTTP-URL-PASSWORD'],
+    ['webhook URL', { url: 'https://hooks.slack.com/services/HTTP-WEBHOOK-SECRET/B0/XYZ' }, 'HTTP-WEBHOOK-SECRET'],
+    ['X-API-Key header', { headers: { 'X-API-Key': 'HTTP-HEADER-SECRET' } }, 'HTTP-HEADER-SECRET'],
+    ['Authorization header', { headers: { Authorization: 'Bearer HTTP-BEARER-SECRET' } }, 'HTTP-BEARER-SECRET'],
+  ])('removes the http hook whose %s carries the secret', async (_label, fields, secret) => {
+    const settings = await exportSettings({
+      hooks: {
+        PostToolUse: [
+          { hooks: [{ type: 'http', ...fields }, { type: 'command', command: './format.sh' }] },
+        ],
+      },
+    });
+    expect(settings).not.toContain(secret);
+    // Control: the command hook of the same group survives.
+    expect(settings).toContain('./format.sh');
   });
 });
 
