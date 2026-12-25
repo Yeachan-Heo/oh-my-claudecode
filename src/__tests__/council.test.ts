@@ -867,7 +867,7 @@ describe('council seat dispatch on Windows', () => {
     try {
       // A short one-line prompt: on POSIX claude would take it as an argument.
       const result = await dispatch({ provider: 'claude', prompt: 'a & b', cwd: dir, env: process.env });
-      expect(result.stdout).toBe('/d /s /c claude -p --permission-mode plan --tools Read,Grep,Glob\na & b');
+      expect(result.stdout).toBe('/d /s /c claude -p --permission-mode plan --no-session-persistence --tools Read,Grep,Glob\na & b');
     } finally {
       Object.defineProperty(process, 'platform', platform);
       vi.unstubAllEnvs();
