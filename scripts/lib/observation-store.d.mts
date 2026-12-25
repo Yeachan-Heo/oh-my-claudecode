@@ -3,6 +3,7 @@
 /** An open events database. Opaque: use it only through the functions below. */
 export interface EventsDb {
   close(): void;
+  prepare(sql: string): { run(...params: unknown[]): { lastInsertRowid?: number | bigint } };
 }
 
 export interface ObservationRow {
