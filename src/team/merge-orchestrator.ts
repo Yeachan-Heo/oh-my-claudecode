@@ -852,15 +852,19 @@ export async function startMergeOrchestrator(
   // handle is returned, so a failed start cannot leak it; stop() releases it.
   const harnessLease = configureHarnessMergeAttributes(config.repoRoot);
   let pollTickCount = 0;
+  // The timer is referenced on purpose: the poll loop keeps the process alive
+  // until drainAndStop clears it, or until a superseding owner takes the service.
   const interval = setInterval(() => {
+    if (!ownsService()) {
+      clearInterval(interval);
+      return;
+    }
     pollTickCount += 1;
     void runPollOnce().catch(() => {
       // Errors bubble up here as a defence; per-worker failures already
       // emit events and bump consecutiveFailures inside pollOnce().
     });
   }, pollIntervalMs);
-  // Don't keep the event loop alive on its own.
-  // The poll timer stays referenced: the process runs auto-merge until drainAndStop clears it, so it does not exit right after start.
 
   // ----- Public handle -----
   return {
@@ -905,9 +909,9 @@ export async function startMergeOrchestrator(
     },
 
     async drainAndStop(): Promise<{ unmerged: Array<{ workerName: string; reason: string }> }> {
-      if (!ownsService()) return { unmerged: [] };
       stopped = true;
       clearInterval(interval);
+      if (!ownsService()) return { unmerged: [] };
 
       const deadline = Date.now() + drainTimeoutMs;
       const unmerged: Array<{ workerName: string; reason: string }> = [];
