@@ -88,7 +88,6 @@ vi.mock('../worker-launch-ack.js', async importOriginal => ({
 }));
 
 vi.mock('../model-contract.js', async importOriginal => ({
-  assertSandboxAllowsWorktreeFlow: vi.fn(),
   ...await importOriginal<typeof import('../model-contract.js')>(),
   resolveValidatedBinaryPath: modelMocks.resolveValidatedBinaryPath,
   buildValidatedWorkerLaunchDescriptor: modelMocks.buildValidatedWorkerLaunchDescriptor,

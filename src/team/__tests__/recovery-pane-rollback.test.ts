@@ -79,7 +79,6 @@ vi.mock('../tmux-session.js', async importOriginal => ({
   ...paneMocks,
 }));
 vi.mock('../model-contract.js', async importOriginal => ({
-  assertSandboxAllowsWorktreeFlow: vi.fn(),
   ...await importOriginal<typeof import('../model-contract.js')>(),
   getContract: vi.fn(() => ({})),
   resolveValidatedBinaryPath: vi.fn((agentType?: string) => agentType === 'gemini' ? process.execPath : '/bin/echo'),
