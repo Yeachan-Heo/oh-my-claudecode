@@ -519,9 +519,6 @@ function reconcileRuntimeCredentials(
   atomicWriteJsonSync(baseInspection.writePath ?? baseCredentialsPath, mergedBaseCredentials);
 }
 
-// Managed files are rebuilt on every prepare, and symlinks point back into the base dir.
-const OMC_MANAGED_RUNTIME_ENTRIES = new Set(['.claude.json', '.credentials.json', 'CLAUDE.md', '.omc-launch-profile.json']);
-
 function lstatOrNull(path: string): ReturnType<typeof lstatSync> | null {
   try {
     return lstatSync(path);
