@@ -131,7 +131,10 @@ async function pollRecord(ctx: PrWatchCycleContext, record: PrWatchRecord): Prom
       const handled = new Set([...locked.postedCommentIds, ...locked.seenCommentKeys]);
       events.push(...commentsEvents({ number: locked.number, comments: read.comments, postedKeys: handled, gapExceeded }));
       locked.commentCursors = read.cursors;
-      locked.seenCommentKeys = [...new Set([...locked.seenCommentKeys, ...read.comments.map((comment) => comment.key)])].slice(-SEEN_KEYS_KEEP);
+      // Keys of this read go last and are all kept: reviews are read whole each time, so a dropped one would be delivered again.
+      const readKeys = new Set(read.comments.map((comment) => comment.key));
+      locked.seenCommentKeys = [...locked.seenCommentKeys.filter((seen) => !readKeys.has(seen)), ...readKeys]
+        .slice(-Math.max(SEEN_KEYS_KEEP, readKeys.size));
     }
     locked.pending.push(...events);
     locked.lastPollMs = nowMs;

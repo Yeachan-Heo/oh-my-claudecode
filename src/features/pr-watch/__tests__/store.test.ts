@@ -40,6 +40,12 @@ describe('pr-watch store', () => {
     expect(() => addWatch(input, root)).toThrow('pr-watch record is locked');
   }, 60_000);
 
+  it('lists the records while a wake waiter file is half written', () => {
+    addWatch({ ...pr(), url: 'https://github.com/acme/app/pull/12', cwd: root, nowMs: 1 }, root);
+    writeFileSync(join(root, 'waiter-s1.json'), '{"pid":');
+    expect(listRecords(root).map((record) => record.number)).toEqual([12]);
+  });
+
   it('stores one JSON file per PR under <host>__<owner>__<repo>__<number>.json', () => {
     addWatch({ ...pr(), url: url(), cwd: '/w/app', nowMs: 1 }, root);
     const file = join(root, 'github.com__acme__app__12.json');

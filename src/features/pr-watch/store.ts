@@ -191,7 +191,8 @@ function isRecord(value: PrWatchRecord | undefined): value is PrWatchRecord {
 export function listRecords(root: string = prWatchRoot()): PrWatchRecord[] {
   if (!existsSync(root)) return [];
   const records = readdirSync(root)
-    .filter((name) => name.endsWith('.json'))
+    // Only record names are read: the wake script rewrites its waiter-<session>.json here, and a half-written one must not be parsed.
+    .filter((name) => /__\d+\.json$/.test(name))
     .map((name) => readRecordFile(join(root, name)))
     .filter(isRecord);
   return records.sort((a, b) => a.addedAtMs - b.addedAtMs || a.number - b.number);

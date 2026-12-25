@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createDaemonState, runPrWatchCycle, type PrWatchCycleContext } from '../daemon.js';
 import type { GhRunner } from '../gh.js';
-import { addWatch, claimPending, readRecord, recordPostedComments, type PrKey } from '../store.js';
+import { addWatch, claimPending, mutateRecord, readRecord, recordPostedComments, type PrKey } from '../store.js';
 
 const RATE_OK = JSON.stringify({ resources: { core: { remaining: 4000 }, graphql: { remaining: 4000 } } });
 const RATE_LOW = JSON.stringify({ resources: { core: { remaining: 4000 }, graphql: { remaining: 50 } } });
@@ -90,6 +90,24 @@ describe('runPrWatchCycle', () => {
       log: (entry) => { logged.push(entry); },
     };
   }
+
+  it('does not deliver a review again after more comments than the kept keys', async () => {
+    const script: Script = {
+      checks: '[]',
+      comments: [],
+      reviews: [{ id: 9, html_url: `${URL_12}#pullrequestreview-9`, user: { login: 'alice' }, body: 'change this', state: 'CHANGES_REQUESTED', submitted_at: stamp(1) }],
+      rate: RATE_OK,
+      head: 'abc123',
+    };
+    const gh = scriptedGh(script);
+    await runPrWatchCycle(context(gh.run), createDaemonState());
+    expect(readRecord(GITHUB_12, root)?.pending).toHaveLength(1);
+    script.comments = Array.from({ length: 2000 }, (_, i) => commentRow(100 + i, 'bob', `c${i}`, stamp(10 + i)));
+    await runPrWatchCycle(context(gh.run), createDaemonState());
+    mutateRecord(GITHUB_12, (record) => { record.pending = []; }, root);
+    await runPrWatchCycle(context(gh.run), createDaemonState());
+    expect(readRecord(GITHUB_12, root)?.pending).toEqual([]);
+  });
 
   it('turns a failing check into one pending ci_failure that mentions the PR number', async () => {
     const gh = scriptedGh({ checks: JSON.stringify([{ name: 'build', bucket: 'fail' }]), comments: [], rate: RATE_OK, head: 'abc123' });
