@@ -54,6 +54,17 @@ describe('effect guard on rules file and journal writes', () => {
     expect(bareRefusal('git restore .omc')).toMatch(/EFFECT GUARD/);
   });
 
+  it('without effect state a git restore that leaves the journal alone passes, and one that reaches a root or holds one is refused', () => {
+    const bareBase = join(base, 'bare-restore');
+    const bareOmc = join(bareBase, '.omc');
+    mkdirSync(bareOmc, { recursive: true });
+    const bareRefusal = (command) => evaluateEffectGuard('Bash', { command }, bareOmc, bareBase)?.reason ?? '';
+    expect(bareRefusal('git restore --staged . && ls .omc')).toBe('');
+    expect(bareRefusal('git checkout -- src/a.ts && ls .omc/state')).toBe('');
+    expect(bareRefusal('git checkout -- .omc/state/effects/000000000001.json && ls .omc')).toMatch(/EFFECT GUARD/);
+    expect(bareRefusal('git checkout -- . && ls .omc')).toMatch(/EFFECT GUARD/);
+  });
+
   it('a git checkout without -- that names a journal record or the state is a write, a branch checkout is not', () => {
     expect(refusalOf('Bash', { command: `git checkout HEAD ${journalRecord}` })).toMatch(/EFFECT GUARD/);
     expect(refusalOf('Bash', { command: 'git checkout HEAD .omc/state' })).toMatch(/EFFECT GUARD/);

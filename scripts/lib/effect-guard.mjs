@@ -295,11 +295,20 @@ function namesOmcPath(arg) {
   return /(^|[\\/])\.omc([\\/]|$)/i.test(arg) || basename(arg) === EFFECT_ACCEPT_RULES_FILE;
 }
 
-/** Whether a git command restores paths of the work tree: `restore`, or `checkout` given paths after `--` or naming .omc, its state or its rules file (a branch switch writes none). */
+/**
+ * Whether a git command restores paths of the work tree: `restore` that reaches the work tree (`--staged` alone only touches the index), or
+ * `checkout` given paths after `--` or naming .omc, its state or its rules file (a branch switch writes none).
+ */
 function gitRestores(c) {
   if (c.verb !== 'git') return false;
   const sub = gitSubcommand(c);
-  return sub === 'restore' || (sub === 'checkout' && (c.args.includes('--') || c.args.slice(gitSubcommandIndex(c) + 1).some(namesOmcPath)));
+  if (sub === 'restore') return !c.args.some((arg) => arg === '--staged' || arg === '-S') || c.args.some((arg) => arg === '--worktree' || arg === '-W');
+  return sub === 'checkout' && (c.args.includes('--') || c.args.slice(gitSubcommandIndex(c) + 1).some(namesOmcPath));
+}
+
+/** The pathspecs of a git command: its words after the subcommand, without options and the `--` separator. */
+function gitPathspecs(c) {
+  return c.args.slice(gitSubcommandIndex(c) + 1).filter((arg) => arg !== '--' && !arg.startsWith('-'));
 }
 
 /** Whether a command writes a file: a write verb, a download that saves a file, a git restore, or a redirection to a file. */
@@ -596,12 +605,12 @@ function leavesJournalRootsAlone(c, dirs, effectsDir) {
   const roots = journalRoots(effectsDir);
   const effects = resolve(effectsDir);
   const movesOrWrites = (word) => WRITE_VERBS.has(commandName(word)) || MOVE_VERBS.has(commandName(word));
-  if (WRITE_VERBS.has(c.verb) || downloadWrites(c) || gitRestores(c) || ((c.verb === 'find' || c.verb === 'xargs') && c.args.some(movesOrWrites))) return false;
+  if (WRITE_VERBS.has(c.verb) || downloadWrites(c) || ((c.verb === 'find' || c.verb === 'xargs') && c.args.some(movesOrWrites))) return false;
   // Only the destination of a move is checked: a source that is a journal root leaves it, which is what this allows.
   const destination = MOVE_VERBS.has(c.verb) ? moveOperands(c.args).destination : undefined;
   const moved = destination === undefined ? [] : [destination];
   const written = c.targets.filter(isFileRedirection).map((target) => target.value);
-  return [...moved, ...written].every((value) =>
+  const movedOrWritten = [...moved, ...written].every((value) =>
     dirs.every((dir) => {
       const text = readWord(value, dir);
       if (text === undefined) return !STATE_TEXT.test(value);
@@ -609,6 +618,16 @@ function leavesJournalRootsAlone(c, dirs, effectsDir) {
       return !roots.has(target) && !isWithin(effects, target);
     }),
   );
+  // A git restore may not name a journal root, a record below the journal, or a directory that holds a root (`git restore .`).
+  const restoresClear = !gitRestores(c) || gitPathspecs(c).every((value) =>
+    dirs.every((dir) => {
+      const text = readWord(value, dir);
+      if (text === undefined) return !STATE_TEXT.test(value);
+      const target = resolve(dir, text);
+      return !roots.has(target) && !isWithin(effects, target) && ![...roots].some((root) => isWithin(target, root));
+    }),
+  );
+  return movedOrWritten && restoresClear;
 }
 
 /**
