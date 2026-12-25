@@ -249,16 +249,21 @@ describe('policy file, OMC state sections', () => {
 
 describe('default OMC state, team roles and worker profiles', () => {
   let root = '';
+  let userDir = '';
   let savedSwitch: string | undefined;
+  let savedConfigDir: string | undefined;
 
-  /** Replaces the project configuration of the temporary repository. */
+  /** Replaces the user configuration: under a guarded switch the project file cannot choose a worker's provider. */
   function writeConfig(config: object): void {
-    writeFileSync(join(root, '.claude', 'omc.jsonc'), JSON.stringify(config));
+    writeFileSync(join(userDir, 'claude-omc', 'config.jsonc'), JSON.stringify(config));
   }
 
   beforeEach(() => {
     root = mkdtempSync(join(homedir(), 'omc-state-profile-'));
-    mkdirSync(join(root, '.claude'), { recursive: true });
+    userDir = mkdtempSync(join(homedir(), 'omc-state-user-'));
+    mkdirSync(join(userDir, 'claude-omc'), { recursive: true });
+    savedConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = userDir;
     writeConfig({ team: { roleRouting: { critic: { provider: 'gemini' }, executor: { provider: 'codex' } } } });
     savedSwitch = process.env.OMC_TEAM_WORKER_PERMISSIONS;
     process.env.OMC_TEAM_WORKER_PERMISSIONS = 'guarded';
@@ -267,7 +272,10 @@ describe('default OMC state, team roles and worker profiles', () => {
   afterEach(() => {
     if (savedSwitch === undefined) delete process.env.OMC_TEAM_WORKER_PERMISSIONS;
     else process.env.OMC_TEAM_WORKER_PERMISSIONS = savedSwitch;
+    if (savedConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = savedConfigDir;
     rmSync(root, { recursive: true, force: true });
+    rmSync(userDir, { recursive: true, force: true });
   });
 
   it('gives a role routed to another provider its bypass, and a role on codex or on the default claude its guarded profile', () => {
