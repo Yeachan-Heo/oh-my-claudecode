@@ -1,17 +1,19 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // Teleport still works after the removal notice was added. The notice goes to stderr (console.error), so stdout
-// (console.log) keeps the --json output of `omc teleport` exactly as before. Both `teleport <ref>` and the
-// subcommands print the notice.
+// (console.log) keeps the --json output of `omc teleport` exactly as before. The notice comes from one parent
+// preAction hook, which Commander runs for `teleport <ref>`, `list` and `remove` alike.
 const mocks = vi.hoisted(() => ({
   teleportCommand: vi.fn(),
   teleportListCommand: vi.fn(),
+  teleportRemoveCommand: vi.fn(),
 }));
 
 vi.mock('../commands/teleport.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../commands/teleport.js')>()),
   teleportCommand: mocks.teleportCommand,
   teleportListCommand: mocks.teleportListCommand,
+  teleportRemoveCommand: mocks.teleportRemoveCommand,
 }));
 
 const NOTICE = 'omc teleport is removed in the next major release';
@@ -32,6 +34,7 @@ describe('omc teleport removal notice', () => {
   beforeEach(() => {
     mocks.teleportCommand.mockReset();
     mocks.teleportListCommand.mockReset();
+    mocks.teleportRemoveCommand.mockReset();
     process.exitCode = undefined;
     errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
@@ -61,7 +64,7 @@ describe('omc teleport removal notice', () => {
     expect(process.exitCode).toBe(1);
   });
 
-  it('writes the notice to stderr for `teleport list` and adds nothing to stdout', async () => {
+  it('writes the notice to stderr once for `teleport list` and adds nothing to stdout', async () => {
     mocks.teleportListCommand.mockResolvedValue(undefined);
 
     await parse(['teleport', 'list', '--json']);
@@ -69,6 +72,17 @@ describe('omc teleport removal notice', () => {
     expect(errorSpy).toHaveBeenCalledTimes(1);
     expect(errorSpy.mock.calls[0][0]).toContain(NOTICE);
     expect(mocks.teleportListCommand).toHaveBeenCalledWith({ json: true });
+    expect(logSpy).not.toHaveBeenCalled();
+  });
+
+  it('writes the notice to stderr once for `teleport remove` and adds nothing to stdout', async () => {
+    mocks.teleportRemoveCommand.mockResolvedValue(0);
+
+    await parse(['teleport', 'remove', 'my-worktree', '--json']);
+
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+    expect(errorSpy.mock.calls[0][0]).toContain(NOTICE);
+    expect(mocks.teleportRemoveCommand).toHaveBeenCalledWith('my-worktree', expect.objectContaining({ json: true }));
     expect(logSpy).not.toHaveBeenCalled();
   });
 });

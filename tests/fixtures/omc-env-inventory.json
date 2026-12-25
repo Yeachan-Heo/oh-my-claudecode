@@ -1774,6 +1774,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_SPARKSHELL",
+      "class": "public"
+    },
+    {
       "name": "OMC_SSH_BIN",
       "class": "public"
     },

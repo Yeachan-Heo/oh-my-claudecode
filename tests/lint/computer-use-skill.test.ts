@@ -22,7 +22,7 @@ const DRIVER_CODES = [
   'screen_recording_permission_denied',
 ];
 // The source files the skill names as the contract.
-const NAMED_FILES = ['scripts/computer-guard.mjs', 'scripts/computer-observe.mjs', 'scripts/lib/computer-use.mjs'];
+const NAMED_FILES = ['scripts/computer-guard.mjs', 'scripts/computer-observe.mjs', 'scripts/lib/computer-use.mjs', 'src/cli/commands/gui.ts'];
 
 describe('computer-use skill', () => {
   it('ships SKILL.md with name computer-use and a description within the shim budget', () => {

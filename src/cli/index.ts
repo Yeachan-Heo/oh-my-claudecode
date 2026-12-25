@@ -130,6 +130,7 @@ import { sessionUsageCommand } from './commands/session-usage.js';
 import { sessionCompareCommand } from './commands/session-compare.js';
 import { sessionExportCommand } from './commands/session-export.js';
 import { sessionDiscoverCommand } from './commands/session-discover.js';
+import { SPARKSHELL_USAGE, sparkshellCommand } from './commands/sparkshell.js';
 import { runAutoMemoryCommand } from './commands/memory-auto.js';
 import { registerMemoryCorpusCommand } from './commands/memory-corpus.js';
 import { registerMemoryModeCommand } from './commands/memory-mode.js';
@@ -233,6 +234,7 @@ import { mcpCommand } from './commands/mcp-registry.js';
 import { mobileCommand } from './commands/mobile.js';
 import { addMcpCallCommands } from './commands/mcp-call.js';
 import { remoteCommand } from './commands/remote.js';
+import { guiCommand } from './commands/gui.js';
 import { registerTermCommand } from './commands/term.js';
 import { verifyTreeCommand } from '../verify-tree/command.js';
 import { toolsCommand } from './commands/tools-serve.js';
@@ -463,7 +465,20 @@ docsCmd
     process.exit(docsExportCommand(file, options));
   });
 
-removedCommand(program, 'sparkshell', 'Run the command with plain Bash.');
+/**
+ * Sparkshell command - Run one command and print a short model summary of its output (needs OMC_SPARKSHELL=1)
+ */
+program
+  .command('sparkshell [args...]')
+  .description('Run a command and print a short model summary of its output (needs OMC_SPARKSHELL=1)')
+  .helpOption(false)
+  .allowUnknownOption()
+  // Commander drops a `--` after the first operand unless options pass through: the wrapped command's own `--` must stay.
+  .passThroughOptions()
+  .addHelpText('after', `\n${SPARKSHELL_USAGE}`)
+  .action(async (args: string[]) => {
+    process.exitCode = await sparkshellCommand(args || []);
+  });
 
 
 /**
@@ -942,6 +957,8 @@ Examples:
     }
   });
 
+
+removedCommand(program, 'config-star-reminder', 'There is no replacement: the GitHub star request was removed.');
 
 /**
  * Model-profile subcommand - list, show, and activate named model profiles
@@ -1469,12 +1486,10 @@ Note:
   });
 
 // Teleport still works in this release. The notice goes to stderr only, so --json and list output stay unchanged.
-// preAction covers `teleport <ref>`; preSubcommand covers `teleport list` and `teleport remove`.
-const teleportNotice = (): void => {
+// Commander runs a parent preAction hook for subcommands too, so this prints once for `teleport <ref>`, `list` and `remove`.
+teleportCmd.hook('preAction', () => {
   console.error('omc teleport is removed in the next major release. Use `claude --worktree "#123"` or `claude --worktree <name>` instead.');
-};
-teleportCmd.hook('preAction', teleportNotice);
-teleportCmd.hook('preSubcommand', teleportNotice);
+});
 
 teleportCmd
   .command('list')
@@ -3895,7 +3910,7 @@ addMcpCallCommands(mcp);
 program.addCommand(mcp);
 program.addCommand(instructionsCommand());
 program.addCommand(councilCommand());
-removedCommand(program, 'gui', 'Add the driver with `claude mcp add` (command `qwen-cua-driver mcp`, env `CUA_DRIVER_PERMISSION_MODE=standard`) and remove it with `claude mcp remove`.');
+program.addCommand(guiCommand());
 program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
 if (process.env.OMC_MOBILE === '1') program.addCommand(mobileCommand());

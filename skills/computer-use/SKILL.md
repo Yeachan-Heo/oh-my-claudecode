@@ -5,7 +5,7 @@ description: "Desktop control through the qwen-cua-driver MCP server, opt-in wit
 
 # Computer Use
 
-Desktop control is off unless `OMC_COMPUTER=1` is set. The `qwen-cua-driver` server (`qwen-cua-driver mcp`, `CUA_DRIVER_PERMISSION_MODE=standard`) is added with `claude mcp add` and removed with `claude mcp remove`.
+Desktop control is off unless `OMC_COMPUTER=1` is set. With the switch set, `omc gui install` adds the `qwen-cua-driver` server (`qwen-cua-driver mcp`, `CUA_DRIVER_PERMISSION_MODE=standard`) to the OMC MCP registry and syncs the Claude and Codex config. Without the switch, install exits with status 1 and adds nothing.
 
 ## Which tools count
 
