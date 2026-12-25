@@ -55,8 +55,8 @@ function capBytes(buffer, maxBytes, total = buffer.length) {
   return `${buffer.subarray(0, keep).toString('utf8')}\n[${total - keep} bytes cut]`;
 }
 
-// The file masks of the advisor package (maskFileSecrets). A private key block without its END line (the file was cut inside it) is masked to the end.
-const maskFile = (text) => maskFileSecrets(text).replace(/-----BEGIN [A-Za-z ]*PRIVATE KEY-----[\s\S]*$/, '[REDACTED]');
+// The file masks of the advisor package (maskFileSecrets, by the file name). A private key block without its END line (the file was cut inside it) is masked to the end.
+const maskFile = (text, file) => maskFileSecrets(text, file).replace(/-----BEGIN [A-Za-z ]*PRIVATE KEY-----[\s\S]*$/, '[REDACTED]');
 
 // The first maxBytes + 1 bytes of a regular file and the size of the file. Only regular files are read: a FIFO or a device
 // would block the read, and a large file is not loaded whole.
@@ -149,7 +149,7 @@ async function run(request) {
     } catch (e) {
       return refuse(`file ${raw}: ${e.refusal || e.code || 'unreadable'}`);
     }
-    const masked = maskFile(content);
+    const masked = maskFile(content, raw);
     if (task.kind === 'generate' && masked !== content) return refuse(`file ${raw}: suspected secret in the content`);
     content = masked;
     blocks.push(`--- FILE ${raw} ---\n${content}\n--- END FILE ${raw} ---`);

@@ -673,23 +673,43 @@ function maskSecrets(text) {
   return redactPatterns(s);
 }
 
-// The masking of a file the offload worker reads or writes (maskFile in provider-offload.cjs). maskSecrets also serves text that is not a file, and
-// its rules match ordinary words: `sk-` inside `task-size-...`, `NAME = value` on a code line, `bearer authentication`. A file keeps the credential
-// shapes and the PEM blocks. A rule that matches a word is masked only when its value looks like a credential (looksLikeCredential), and an
-// unquoted password, passwd, secret, _password or _auth in YAML or .npmrc is masked the same way.
+// File masks (maskFileSecrets) are separate from maskSecrets: maskSecrets also serves text that is not a file, and its rules match ordinary words
+// such as `sk-` inside `task-size-...` or `bearer authentication`.
 const PEM_BLOCK_PATTERN = /-----BEGIN [A-Za-z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Za-z ]*PRIVATE KEY-----/g;
-const FILE_BEARER_PATTERN = /(\bbearer\s+)([A-Za-z0-9._~+/=-]{8,})/gi;
+const CODE_FILE = /\.(?:[cm]?[jt]sx?|c|cc|cpp|cs|go|h|hpp|java|kt|md|php|py|rb|rs|sh|swift)$/i;
+const CONFIG_SECRET_KEY = /password|passwd|secret|token|_auth|api_?key|key$/i;
+const FILE_AUTH_HEADER_PATTERN = /(\bauthorization\s*:\s*bearer\s+)[^\s"']{20,}/gi;
 const FILE_NAME_VALUE_PATTERN = /((?:^|[+\- \t])[A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD)[A-Za-z0-9_]*\s*=\s*)(["']?)(\S{12,})\2(\s*)$/gm;
-const FILE_UNQUOTED_SECRET_PATTERN = /((?<![A-Za-z0-9])(?:[A-Za-z0-9]+_)?(?:password|passwd|secret)|_auth)(\s*[:=]\s*)([^\s"'`,;}#]+)/gi;
 // A value looks like a credential when it has only token characters and isCredentialValue accepts it: a regex or code such as
 // `/^[0-9a-f]{64}$/;` has other characters and stays.
 const looksLikeCredential = (value) => /^[\w+/=.~-]+$/.test(value) && isCredentialValue(value);
-function maskFileSecrets(text) {
+// A line of a configuration file: the first key on it that names a secret masks the rest of the line, value included. A key is a name that has
+// no word character, dot or dash before it and is followed by `:` or `=` (a quote may sit around the key). A key with an empty value stays.
+function maskConfigLine(line) {
+  const keyPattern = /(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]+)(["']?\s*[:=]\s*)/g;
+  for (let m = keyPattern.exec(line); m; m = keyPattern.exec(line)) {
+    if (!CONFIG_SECRET_KEY.test(m[1])) continue;
+    const start = m.index + m[0].length;
+    const rest = line.slice(start);
+    if (rest.trim() === '') return line;
+    return `${line.slice(0, start)}[REDACTED]${rest.match(/\s*$/)[0]}`;
+  }
+  return line;
+}
+
+// The masking of a file by its name (file is the path the offload worker reads or writes). A code file (CODE_FILE) keeps the credential shapes, the
+// PEM blocks, an Authorization bearer header and a quoted value after a password, secret or API key name, and masks a NAME=value line only when the
+// value looks like a credential. Any other file (a configuration file, a file with an unknown name or without an extension) masks the whole value of a
+// line whose key names a secret, whatever the value looks like.
+function maskFileSecrets(text, file) {
   let s = String(text ?? '').replace(PEM_BLOCK_PATTERN, '[REDACTED]');
   s = maskCredentialShapesExceptBearer(s);
-  s = s.replace(FILE_BEARER_PATTERN, (match, label, value) => (isCredentialValue(value) ? `${label}[REDACTED]` : match));
-  s = s.replace(FILE_NAME_VALUE_PATTERN, (match, head, quote, value, tail) => (looksLikeCredential(value) ? `${head}${quote}[REDACTED]${quote}${tail}` : match));
-  s = s.replace(FILE_UNQUOTED_SECRET_PATTERN, (match, name, sep, value) => (looksLikeCredential(value) ? `${name}${sep}[REDACTED]` : match));
+  s = s.replace(FILE_AUTH_HEADER_PATTERN, '$1[REDACTED]');
+  if (CODE_FILE.test(basename(file))) {
+    s = s.replace(FILE_NAME_VALUE_PATTERN, (match, head, quote, value, tail) => (looksLikeCredential(value) ? `${head}${quote}[REDACTED]${quote}${tail}` : match));
+  } else {
+    s = s.split('\n').map(maskConfigLine).join('\n');
+  }
   for (const [pattern, replacement] of PACKAGE_INLINE_PATTERNS) s = s.replace(pattern, replacement);
   return s;
 }

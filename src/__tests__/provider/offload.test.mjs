@@ -7,6 +7,9 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync,
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { fakeKeyFile, fakeProvider, makeTmp } from './_helpers.mjs';
+import advisorInput from '../../../scripts/provider/lib/advisor-input.cjs';
+
+const { maskFileSecrets } = advisorInput;
 
 const SCRIPT = fileURLToPath(new URL('../../../scripts/provider/provider-offload.cjs', import.meta.url));
 const KEY = 'FAKE-KEY-OFFLOAD-0123456789';
@@ -171,6 +174,22 @@ describe.skipIf(process.platform === 'win32')('offload worker (provider-offload.
     expect(body).toContain('password: [REDACTED]');
     expect(body).toContain('_password=[REDACTED]');
     expect(body).toContain('user: admin');
+  });
+
+  it('masks a configuration file by its secret key names, whatever the value looks like', () => {
+    expect(maskFileSecrets('DB_PASSWORD=p@ssw0rd!2345\nJWT_SECRET=supersecretvalue\nBOT_TOKEN=123456:AAHdqTcvCH1vGW\n_auth=dXNlcjpwYXNzMQ==\nPUBLIC_NAME=demo\n', '.env'))
+      .toBe('DB_PASSWORD=[REDACTED]\nJWT_SECRET=[REDACTED]\nBOT_TOKEN=[REDACTED]\n_auth=[REDACTED]\nPUBLIC_NAME=demo\n');
+    expect(maskFileSecrets('password: s3cr3t!Pass\nadminPassword: x\nclientSecret: abc\nname: demo\n', 'app.yaml'))
+      .toBe('password: [REDACTED]\nadminPassword: [REDACTED]\nclientSecret: [REDACTED]\nname: demo\n');
+    expect(maskFileSecrets('token: abc\n', 'Dockerfile')).toBe('token: [REDACTED]\n');
+  });
+
+  it('masks a code file only by credential shapes, quoted secrets, a NAME=value credential and the Authorization header', () => {
+    const code = 'secret: Uint8Array;\npassword: md5,\nconst CONTENT_KEY = /^[0-9a-f]{64}$/;\nRun the bearer authentication step.\n';
+    expect(maskFileSecrets(code, 'plain.ts')).toBe(code);
+    expect(maskFileSecrets('const cfg = { password: "hunter2-hunter2" };\nAuthorization: Bearer abcdefghijklmnopqrstuvwxyz\n', 'client.ts'))
+      .toBe('const cfg = { password: "[REDACTED]" };\nAuthorization: Bearer [REDACTED]\n');
+    expect(maskFileSecrets('API_KEY=abcdef1234567890\n', 'run.sh')).toBe('API_KEY=[REDACTED]\n');
   });
 
   it('digest sends the log file to the model', async () => {
