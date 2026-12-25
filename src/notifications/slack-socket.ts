@@ -392,12 +392,15 @@ export interface SlackMessageEvent {
   type: string;
   channel: string;
   user: string;
-  text: string;
+  text?: string;
   ts: string;
   thread_ts?: string;
   /** Files of the message; read only when OMC_CHANNEL_MEDIA=1. */
   files?: SlackFile[];
 }
+
+/** A message event whose text is always a string: a message with files and no text gets "". */
+export type SlackInboundMessage = SlackMessageEvent & { text: string };
 
 /** Socket Mode configuration */
 export interface SlackSocketConfig {
@@ -408,7 +411,7 @@ export interface SlackSocketConfig {
   signingSecret?: string;
 }
 
-type MessageHandler = (event: SlackMessageEvent) => void | Promise<void>;
+type MessageHandler = (event: SlackInboundMessage) => void | Promise<void>;
 type LogFn = (message: string) => void;
 
 import { redactTokens } from './redact.js';
@@ -680,7 +683,7 @@ export class SlackSocketClient {
           (event.text || withFiles)
         ) {
           // Fire-and-forget: don't block the WebSocket handler
-          Promise.resolve(this.onMessage(event)).catch(err => {
+          Promise.resolve(this.onMessage({ ...event, text: event.text ?? "" })).catch(err => {
             this.log(`Slack message handler error: ${err instanceof Error ? err.message : String(err)}`);
           });
         }
