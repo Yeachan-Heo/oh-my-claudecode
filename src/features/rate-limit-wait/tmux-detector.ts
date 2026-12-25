@@ -1253,7 +1253,11 @@ function windowsShellScript(name: string, commandLine: string): string | null {
   return file === -1 ? null : (words[file + 1] ?? null);
 }
 
-/** Whether the shell was started with a script or a `-c` command, not as a plain interactive shell. */
+/**
+ * Whether the shell was started with a script or a `-c` command, not as a plain interactive shell. Arguments are read from the
+ * start: `-i` and options that take a value (`-o`, `+o`, `-O`, `+O`, `--rcfile`, `--init-file`, `--emulate`) mean an interactive
+ * shell; other options are skipped. Any child of such a shell counts as its provider, so a background job of the shell counts too.
+ */
 function shellRunsCommand(shellPid: string): boolean {
   const argv = execFileSync('ps', ['-o', 'args=', '-p', shellPid], {
     encoding: 'utf8',
@@ -1263,7 +1267,16 @@ function shellRunsCommand(shellPid: string): boolean {
     .trim()
     .split(/\s+/)
     .slice(1);
-  return argv.some((arg) => /^-[a-zA-Z]*c/.test(arg) || !arg.startsWith('-'));
+  for (const arg of argv) {
+    // The first operand that is not an option is the script the shell runs.
+    if (!/^[-+]/.test(arg)) return true;
+    if (/^--(rcfile|init-file|emulate)(=|$)/.test(arg)) return false;
+    if (arg.startsWith('--')) continue;
+    const letters = arg.slice(1);
+    if (/[iOo]/.test(letters)) return false;
+    if (arg.startsWith('-') && letters.includes('c')) return true;
+  }
+  return false;
 }
 
 /** Whether any process has the shell as its parent. */
