@@ -2178,10 +2178,6 @@
       "class": "internal"
     },
     {
-      "name": "OMC_TEAM_READ_GUARD",
-      "class": "internal"
-    },
-    {
       "name": "OMC_TEAM_REPORT",
       "class": "public"
     },
