@@ -58,7 +58,7 @@ describe('ACP config trust: the project .omc/config.json cannot change a known a
   it('uses the defaults and approve-reads when neither file exists', () => {
     const config = loadAcpConfig(cwd);
     expect(config.permissions).toBe('approve-reads');
-    expect(config.agents.claude).toEqual({ command: 'npx', args: ['-y', '@agentclientprotocol/claude-agent-acp'], envAllow: [] });
+    expect(config.agents.claude).toEqual({ command: 'npx', args: ['-y', '@agentclientprotocol/claude-agent-acp'], envAllow: [], origin: 'default' });
   });
 
   it('refuses a project entry that changes the program of a built-in alias', () => {
@@ -74,7 +74,7 @@ describe('ACP config trust: the project .omc/config.json cannot change a known a
 
   it('takes the program, args and envAllow of a built-in alias from the user config', () => {
     writeUser({ agents: { codex: { command: '/usr/local/bin/codex-acp', args: ['--x'], envAllow: ['K'] } } });
-    expect(loadAcpConfig(cwd).agents.codex).toEqual({ command: '/usr/local/bin/codex-acp', args: ['--x'], envAllow: ['K'] });
+    expect(loadAcpConfig(cwd).agents.codex).toEqual({ command: '/usr/local/bin/codex-acp', args: ['--x'], envAllow: ['K'], origin: 'user' });
   });
 
   it('keeps a project alias out of the config until OMC_TRUST_PROJECT_TOOLS=1', () => {
@@ -88,7 +88,7 @@ describe('ACP config trust: the project .omc/config.json cannot change a known a
   it('lets a trusted project add an alias that no other file names', () => {
     process.env.OMC_TRUST_PROJECT_TOOLS = '1';
     writeProject({ agents: { mine: { command: 'mine-agent' } } });
-    expect(loadAcpConfig(cwd).agents.mine).toEqual({ command: 'mine-agent', args: [], envAllow: [] });
+    expect(loadAcpConfig(cwd).agents.mine).toEqual({ command: 'mine-agent', args: [], envAllow: [], origin: 'project' });
   });
 
   it('refuses approve-all from the project when the user config does not set it', () => {
@@ -199,7 +199,7 @@ describe('ACP config outside git: the user config is not read twice as the proje
     const cwd = join(base, 'plain');
     mkdirSync(cwd);
     const config = loadAcpConfig(cwd);
-    expect(config.agents.mine).toEqual({ command: 'user-agent', args: [], envAllow: [] });
+    expect(config.agents.mine).toEqual({ command: 'user-agent', args: [], envAllow: [], origin: 'user' });
     expect(config.projectAliases).toEqual([]);
   });
 });
