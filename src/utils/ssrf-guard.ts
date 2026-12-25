@@ -120,7 +120,7 @@ function inIpv6Range(groups: number[], base: number[], prefix: number): boolean 
 }
 
 /** True for an address outside the public internet, or for a value that is not an IP address at all. */
-function isNonPublicAddress(address: string): boolean {
+export function isNonPublicAddress(address: string): boolean {
   const family = isIP(address);
   if (family === 4) {
     const value = ipv4ToNumber(address);

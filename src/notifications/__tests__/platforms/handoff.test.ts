@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { handoffAllows, handoffSettings, type PresenceSensor } from "../../platforms/handoff.js";
+import { cachedPresenceSensor, handoffAllows, handoffSettings, type PresenceSensor } from "../../platforms/handoff.js";
 import { presenceCommandOk, type ScreenLockReading } from "../../../lib/presence.js";
 
 const SWITCH_ENV = { OMC_FAKE_CHAT_HANDOFF_IDLE_SECONDS: "60" };
@@ -43,5 +43,28 @@ describe("handoff gate", () => {
   it("runs the presence command through the shell and reads its status", () => {
     expect(presenceCommandOk("exit 0")).toBe(true);
     expect(presenceCommandOk("exit 3")).toBe(false);
+  });
+});
+
+describe("cachedPresenceSensor", () => {
+  it("answers probes inside the reuse window from one call", () => {
+    let locks = 0;
+    let clock = 0;
+    const base: PresenceSensor = {
+      screenLock: () => {
+        locks += 1;
+        return locked;
+      },
+      presenceCommandOk: () => false,
+    };
+    const cached = cachedPresenceSensor(base, () => clock);
+
+    expect(cached.screenLock()).toEqual(locked);
+    expect(cached.screenLock()).toEqual(locked);
+    expect(locks).toBe(1);
+
+    clock = 5000;
+    cached.screenLock();
+    expect(locks).toBe(2);
   });
 });

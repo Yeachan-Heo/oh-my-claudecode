@@ -7,7 +7,7 @@
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import process from 'node:process';
@@ -564,6 +564,43 @@ describe('the hook process', () => {
   });
 });
 
+describe('composeToolOutput: a stored secret literal in a compressed result', () => {
+  // A value outside every secret pattern: only the literal masks it. It sits in the head, the middle and the tail of the log.
+  const PLAIN = 'zaq-plain-4411';
+  const plainLog = () => {
+    const lines = Array.from({ length: 700 }, (_, i) => `${i} ${'x'.repeat(80)} ok`);
+    lines[0] = `token ${PLAIN} at the start`;
+    lines[300] = `middle ${PLAIN}`;
+    lines[699] = `summary ${PLAIN}`;
+    return lines.join('\n');
+  };
+  const filesUnder = (dir: string): string[] =>
+    readdirSync(dir, { withFileTypes: true }).flatMap((entry) => (entry.isDirectory() ? filesUnder(join(dir, entry.name)) : [join(dir, entry.name)]));
+
+  it('answers the cut without the stored value, and keeps the original and the index row masked', () => {
+    const root = mkdtempSync(join(tmpdir(), 'omc-compress-index-'));
+    process.env.OMC_OUTPUT_INDEX = '1';
+    try {
+      const out = withEnv({ OMC_COMPRESS_OUTPUT: '1' }, () =>
+        composeToolOutput({ tool_name: 'Bash', session_id: 'sess-plain', tool_response: bashResult(plainLog()) }, '', { stateRoot: root, literals: [PLAIN] }),
+      );
+      expect(out.updatedToolOutput.stdout).toContain('[omc-compressed: ');
+      expect(out.updatedToolOutput.stdout).not.toContain(PLAIN);
+      const dir = join(root, 'state', 'compress', 'sess-plain');
+      expect(readdirSync(dir).filter((name) => name.endsWith('.txt'))).toHaveLength(1);
+      const files = filesUnder(root);
+      expect(files.length).toBeGreaterThan(0);
+      for (const file of files) expect(readFileSync(file).includes(PLAIN), file).toBe(false);
+      expect(readFileSync(join(dir, readdirSync(dir).find((name) => name.endsWith('.txt')) as string), 'utf8')).toContain('[REDACTED]');
+      expect(existsSync(join(root, 'state', 'fts', 'output.db'))).toBe(true);
+    } finally {
+      delete process.env.OMC_OUTPUT_INDEX;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+});
+
 describe('composeToolOutput: a stored secret literal in the shadow and on modes, and a failed masking', () => {
   const LIT = 'stored-literal-7f3a9c2e';
   const MASK_NOTICE = '[REDACT] masking failed';
@@ -628,5 +665,36 @@ describe('composeToolOutput: a Bash command wrapped by secret proxy keeps its fi
     const command = "omc secret proxy --names API_KEY -- bash -c 'git status'";
     const out = compressed({ tool_name: 'Bash', session_id: 'sess-wrapped', tool_input: { command }, tool_response: bashResult(gitStatusOutput()) }, { OMC_COMPRESS_OUTPUT: 'shadow' });
     expect(out.savings).toEqual([expect.objectContaining({ tool: 'Bash', kind: 'filter', rule: 'git-status', shadow: true })]);
+  });
+});
+
+describe('the hook with an unreadable secret store', () => {
+  it.each(['1', 'shadow'])('stores, indexes and references no original while the store cannot be read (OMC_COMPRESS_OUTPUT=%s)', (mode) => {
+    const omcHome = mkdtempSync(join(tmpdir(), 'omc-compress-secrets-'));
+    try {
+      mkdirSync(join(omcHome, 'secrets'), { recursive: true });
+      writeFileSync(join(omcHome, 'secrets', 'store.json'), 'not json');
+      // Not a credential pattern, so only the stored literals could mask it, and the store that holds them cannot be read.
+      const VALUE = 'plain-stored-value-4c1e9b';
+      const session = `sess-broken-store-${mode}`;
+      const stdout = bigLog().replace('ERROR: connection refused on port 5432', `ERROR: ${VALUE} refused on port 5432`);
+      const out = runHook(
+        { tool_name: 'Bash', session_id: session, tool_response: bashResult(stdout) },
+        { OMC_HOME: omcHome, OMC_ENABLE_TOOLS: 'secrets', OMC_COMPRESS_OUTPUT: mode, OMC_OUTPUT_INDEX: '1' },
+      );
+
+      expect(out.hookSpecificOutput.additionalContext).toContain('[SECRETS] the secret store cannot be read');
+      expect(JSON.stringify(out)).not.toContain('[omc-compressed: ');
+      expect(JSON.stringify(out)).not.toContain('output_fetch');
+      expect(existsSync(join(stateRoot, 'state', 'compress', session))).toBe(false);
+      expect(existsSync(join(stateRoot, 'state', 'fts', 'output.db'))).toBe(false);
+      const written = existsSync(stateRoot) ? (readdirSync(stateRoot, { recursive: true }) as string[]) : [];
+      for (const name of written) {
+        const file = join(stateRoot, name);
+        if (statSync(file).isFile()) expect(readFileSync(file, 'utf8')).not.toContain(VALUE);
+      }
+    } finally {
+      rmSync(omcHome, { recursive: true, force: true });
+    }
   });
 });

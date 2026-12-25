@@ -149,15 +149,22 @@ import {
 import { isOffRecordEgress } from "../../scripts/lib/off-record-gate.mjs";
 import { isAdapterActivated, platformAdapter, platformAdapters } from "./platforms/registry.js";
 
-// session-idle is sent by a detached process whose stdio is ignored, so a skipped notification is written to the OMC state
-// directory: a console line would be lost there.
-function logPresenceSkip(message: string): void {
-  try {
-    const dir = getGlobalOmcStateRoot();
-    mkdirSync(dir, { recursive: true });
-    appendFileSync(join(dir, "presence-gate.log"), `${new Date().toISOString()} [notifications] ${message}\n`);
-  } catch {
-    // The log is diagnostics only: a failed write must not change the notification outcome.
+import { replyMessageIds } from "./dispatcher.js";
+
+/**
+ * Registers every message id of each dispatch result for reply correlation. A split message has one id per part, so a
+ * reply to any part, not only the last, reaches the session that sent it.
+ */
+export async function registerDispatchReplies(
+  payload: NotificationPayload,
+  results: ReadonlyArray<Parameters<typeof replyMessageIds>[0]>,
+): Promise<void> {
+  for (const r of results) {
+    if (r.platform === "discord-bot" || r.platform === "telegram" || r.platform === "slack-bot" || r.platform === "feishu" || platformAdapter(r.platform) !== undefined) {
+      for (const messageId of replyMessageIds(r)) {
+        await registerReplyMessage(payload, r.platform, messageId, r.threadId);
+      }
+    }
   }
 }
 
@@ -234,6 +241,18 @@ async function reportVoiceFailure(error: string): Promise<void> {
   }
 }
 
+// session-idle is sent by a detached process whose stdio is ignored, so a skipped notification is written to the OMC state
+// directory: a console line would be lost there.
+function logPresenceSkip(message: string): void {
+  try {
+    const dir = getGlobalOmcStateRoot();
+    mkdirSync(dir, { recursive: true });
+    appendFileSync(join(dir, "presence-gate.log"), `${new Date().toISOString()} [notifications] ${message}\n`);
+  } catch {
+    // The log is diagnostics only: a failed write must not change the notification outcome.
+  }
+}
+
 // Cuts text to at most length UTF-16 units. A cut between the two halves of a surrogate pair would leave a lone
 // surrogate, so the cut moves one unit back in that case.
 function cutReply(text: string, length: number): string {
@@ -287,6 +306,10 @@ export async function notify(
 
     const config = getNotificationConfig(profileName);
     if (!config || !isEventEnabled(config, event)) {
+      return null;
+    }
+    // agent-stuck is sent only when its entry is explicitly enabled in the profile selected above (a missing entry is not enough).
+    if (event === "agent-stuck" && config.events?.["agent-stuck"]?.enabled !== true) {
       return null;
     }
 
@@ -356,6 +379,10 @@ export async function notify(
       incompleteTasks: data.incompleteTasks,
       agentName: data.agentName,
       agentType: data.agentType,
+      // The detail is text written by the agent and leaves the machine: redact it like the other texts.
+      stuckReport: data.stuckReport
+        ? { category: data.stuckReport.category, detail: redactTokens(data.stuckReport.detail) }
+        : undefined,
       replyChannel: data.replyChannel ?? process.env.OPENCLAW_REPLY_CHANNEL ?? undefined,
       replyTarget: data.replyTarget ?? process.env.OPENCLAW_REPLY_TARGET ?? undefined,
       replyThread: data.replyThread ?? process.env.OPENCLAW_REPLY_THREAD ?? undefined,
@@ -453,21 +480,14 @@ export async function notify(
 
     // NEW: Register message IDs for reply correlation. A cron output takes no reply, so it never registers
     // a pane: a chat reply to it would otherwise be typed into that shell.
+    // A series that failed after some parts went out still registers those parts, so a reply to them reaches the session.
     if (
-      result.anySuccess &&
+      result.results.some((r) => replyMessageIds(r).length > 0) &&
       payload.event !== "cron-output" &&
       (payload.tmuxPaneId || payload.event === "approval-request")
     ) {
       try {
-        for (const r of result.results) {
-          if (
-            r.success &&
-            r.messageId &&
-            (r.platform === "discord-bot" || r.platform === "telegram" || r.platform === "slack-bot" || r.platform === "feishu" || platformAdapter(r.platform) !== undefined)
-          ) {
-            await registerReplyMessage(payload, r.platform, r.messageId, r.threadId);
-          }
-        }
+        await registerDispatchReplies(payload, result.results);
       } catch {
         // Non-fatal: reply correlation is best-effort
       }
