@@ -136,6 +136,8 @@ describe('pre-tool-use template Monitor commands', () => {
     'sudo -u x tmux split-window',
     'nice -n 10 tmux split-window',
     'sudo -n tmux split-window',
+    "# don't stop\ntmux split-window\necho 'ok'",
+    "echo can\\'t; tmux split-window; echo 'x'",
   ])('denies the worker tmux command %s without stopping the turn', (command) => {
     const output = runPreToolUseHookRaw('Bash', { command }, process.cwd(), worker);
     expect(output.continue).toBe(true);

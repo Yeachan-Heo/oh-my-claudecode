@@ -542,11 +542,15 @@ const WORKER_BLOCKED_TMUX_PATTERN = new RegExp(
   'i',
 );
 
-// Quoted text is data for these checks: single-quoted text always, double-quoted text unless it holds $ or a backtick.
+// Quoted text and comments are data for these checks. Single-quoted text always, double-quoted text unless it holds $ or
+// a backtick; a # that starts a word runs to the end of its line. A backslash outside quotes escapes the next character.
+// One left-to-right pass, so an apostrophe in a comment or an escaped \' cannot pair with a later quote.
 function blankQuotedText(command) {
-  return command.replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, (quoted) => {
-    if (quoted.startsWith("'")) return "''";
-    return /[$`]/.test(quoted) ? quoted : '""';
+  return command.replace(/\\[\s\S]|(?<![^\s;&|()`])#[^\n]*|'[^']*'|"(?:[^"\\]|\\.)*"/g, (token) => {
+    if (token[0] === '\\') return token;
+    if (token[0] === '#') return '';
+    if (token[0] === "'") return "''";
+    return /[$`]/.test(token) ? token : '""';
   });
 }
 
