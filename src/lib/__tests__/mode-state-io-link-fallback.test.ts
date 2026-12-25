@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'fs';
+import { randomUUID } from 'crypto';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { getStateMutationLockFailureMessage, withStateFileMutationLock } from '../mode-state-io.js';
@@ -21,6 +22,8 @@ vi.mock('fs', async (importOriginal) => {
   };
 });
 
+const LINK_CODES = ['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EINVAL'];
+
 describe('mutation lock on a filesystem without hard links', () => {
   let root: string;
   let filePath: string;
@@ -38,15 +41,40 @@ describe('mutation lock on a filesystem without hard links', () => {
     rmSync(root, { recursive: true, force: true });
   });
 
-  it.each(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EINVAL'])('publishes the owner by exclusive create when linkSync fails with %s', (code) => {
+  it.each(LINK_CODES)('publishes the owner by exclusive create when linkSync fails with %s', (code) => {
     linkFault.code = code;
-    let inner: { acquired: boolean } | undefined;
     const outer = withStateFileMutationLock(filePath, () => {
       expect(JSON.parse(readFileSync(lockPath, 'utf8')).pid).toBe(process.pid);
-      inner = withStateFileMutationLock(filePath, () => 'second');
     });
     expect(outer.acquired).toBe(true);
-    expect(inner?.acquired).toBe(false);
+    expect(existsSync(lockPath)).toBe(false);
+  });
+
+  it.each(LINK_CODES)('a second live owner blocks acquisition when linkSync fails with %s', (code) => {
+    linkFault.code = code;
+    let owner = {} as Record<string, unknown>;
+    withStateFileMutationLock(filePath, () => {
+      owner = JSON.parse(readFileSync(lockPath, 'utf8'));
+    });
+    expect(existsSync(lockPath)).toBe(false);
+    // Same live process identity, different nonce: a second owner record that the
+    // reclaim path must not touch.
+    writeFileSync(lockPath, JSON.stringify({ ...owner, nonce: randomUUID() }));
+    expect(withStateFileMutationLock(filePath, () => 'second').acquired).toBe(false);
+    expect(existsSync(lockPath)).toBe(true);
+  });
+
+  it('refuses to take over a dead owner when the filesystem has no hard links', () => {
+    linkFault.code = 'EPERM';
+    writeFileSync(lockPath, JSON.stringify({ version: 1, pid: 2147483646, processStart: 'dead', createdAt: new Date().toISOString(), nonce: randomUUID() }));
+    expect(withStateFileMutationLock(filePath, () => 'x').acquired).toBe(false);
+    expect(existsSync(lockPath)).toBe(true);
+    expect(getStateMutationLockFailureMessage()).toContain(lockPath);
+  });
+
+  it('takes over a dead owner when hard links work', () => {
+    writeFileSync(lockPath, JSON.stringify({ version: 1, pid: 2147483646, processStart: 'dead', createdAt: new Date().toISOString(), nonce: randomUUID() }));
+    expect(withStateFileMutationLock(filePath, () => 'x').acquired).toBe(true);
     expect(existsSync(lockPath)).toBe(false);
   });
 
