@@ -758,19 +758,23 @@ const GLOB_CHARS = /[*?[]/;
 /** The extensions of the journal's files: a record is `<sha256>.json` and its lock is that name with `.lock`. */
 const JOURNAL_EXTENSIONS = new Set(['json', 'lock']);
 
+/** A simple `${NAME}` or `${NAME[index]}` part, matched at the position after its `${`. */
+const SIMPLE_PART = /[A-Za-z_]\w*(?:\[[\w@*]+\])?\}/y;
+
 /**
- * Whether a word that holds an expansion has a glob character outside its `${...}` parts. The value of a `${...}` is not read, so the
- * glob characters inside it are not the word's; an unclosed `${` leaves the rest of the word to the check. Each part is read once, so the
- * scan is linear in the length of the word. A `$(...)` is not skipped: the shell runs it and globs its output, so its glob counts.
+ * Whether a word that holds an expansion has a glob character outside its simple `${NAME}` and `${NAME[index]}` parts. The value of such a
+ * part names a variable, so its characters are not the word's. Any other `${...}` (`${X:-*}`, `${X-*.json}`, a nested `${A:-${B:-*}}`) is
+ * scanned as ordinary text, so a glob in it counts. An unclosed `${` leaves the rest of the word to the check. The scan is linear in the
+ * length of the word. A `$(...)` is not skipped: the shell runs it and globs its output, so its glob counts.
  */
 function hasGlobOutsideBraces(value) {
   let from = 0;
   for (;;) {
     const open = value.indexOf('${', from);
-    const close = open === -1 ? -1 : value.indexOf('}', open + 2);
-    if (close === -1) return GLOB_CHARS.test(value.slice(from));
+    if (open === -1) return GLOB_CHARS.test(value.slice(from));
     if (GLOB_CHARS.test(value.slice(from, open))) return true;
-    from = close + 1;
+    SIMPLE_PART.lastIndex = open + 2;
+    from = SIMPLE_PART.test(value) ? SIMPLE_PART.lastIndex : open + 2;
   }
 }
 
