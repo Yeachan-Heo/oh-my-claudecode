@@ -22,6 +22,7 @@ import {
   forceRemoveMarker,
   clearAllModeStates,
   canStartMode,
+  getStateFilePath,
 } from '../index.js';
 
 import {
@@ -145,7 +146,10 @@ describe('Session-Scoped State Isolation', () => {
 
       expect(listSessionIds(docs)).toContain('session-sub');
       expect(getActiveSessionsForMode('autoresearch', docs)).toContain('session-sub');
-      expect(canStartMode('autopilot', docs)).toMatchObject({ allowed: false, blockedBy: 'autoresearch' });
+      const blocked = canStartMode('autopilot', docs);
+      expect(blocked).toMatchObject({ allowed: false, blockedBy: 'autoresearch' });
+      expect(blocked.message).toContain(`The blocking state is ${getStateFilePath(docs, 'autoresearch', 'session-sub')}.`);
+      expect(blocked.message).toContain(`run from ${docs}.`);
     });
   });
 
