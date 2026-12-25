@@ -215,7 +215,7 @@ Print guide section `step-9` with the Guide block above, then run the secret-sca
 
 ### Step 10: Check That the Plugin Loads
 
-The load check reads the plugin's `hooks/hooks.json` and `.mcp.json`, parses every hook script without running it (`node --check`), imports the `dist` modules the hook scripts import statically and the HUD module in one child process, and starts each MCP server with an `initialize` request. No hook and no tool runs. It stops at the first failing stage.
+The load check reads the plugin's `hooks/hooks.json` and `.mcp.json`, parses every hook script without running it (`node --check`), imports the `dist` modules the hook scripts import, statically or dynamically, and the HUD module in one child process with a throwaway HOME, and starts each MCP server with an `initialize` request. No hook and no tool runs. It stops at the first failing stage.
 
 ```bash
 for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/omc-doctor" "${OMC_PLUGIN_ROOT:-}/skills/omc-doctor"; do [ -f "$H/locate.sh" ] && break; H=; done; [ -n "$H" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] || exit 1; H="$N/oh-my-claude-sisyphus/skills/omc-doctor"; }; . "$H/locate.sh" "${CLAUDE_PLUGIN_ROOT}" || exit 1
@@ -228,7 +228,7 @@ node "$S" load-check
 - If it prints `load: modules FAILED: CRITICAL missing <path>` or `load: modules FAILED: WARN missing <path>`: CRITICAL for an installed plugin, WARN in a git checkout whose build has not run (the detail carries the severity). Name the path; the fix is to reinstall the plugin through `/plugin`, or to run the build in a checkout
 - If it prints `load: modules FAILED: dist import failed: <detail>`: CRITICAL - a dist module throws when imported; name the module from the detail and reinstall the plugin through `/plugin` if the build is broken
 - If it prints `load: mcp FAILED: <detail>`: CRITICAL - the MCP server of `.mcp.json` does not start or does not answer `initialize`; name the server and the detail. A `.mcp.json` that cannot be read is a manifest error: point to `/plugin`
-- If it prints neither a `load:` line nor a failure, or the command fails: WARN - the load check could not run; say so, name no cause
+- If no `load:` line says FAILED but the output lacks one of the three `ok` lines, or the command fails: WARN - the load check could not run; say so, name no cause
 
 ---
 
