@@ -765,7 +765,7 @@ describe('model-contract', () => {
       mockSpawnSync.mockRestore();
     });
 
-    it('builds claude interactive worker argv without the exec subcommand', () => {
+    it('builds claude interactive worker argv without the exec subcommand or --bare', () => {
       const mockSpawnSync = vi.mocked(spawnSync);
       mockSpawnSync.mockReturnValueOnce({ status: 1, stdout: '', stderr: '', pid: 0, output: [], signal: null } as any);
 
