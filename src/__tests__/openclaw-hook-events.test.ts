@@ -11,6 +11,12 @@ import { tmpdir } from 'os';
 import { delimiter, join } from 'path';
 import { pathToFileURL } from 'url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import {
+  recordIdleNotificationSent,
+  recordRepoStateSent,
+  shouldSendIdleNotification,
+  shouldWakeOpenClawOnStop,
+} from '../hooks/persistent-mode/index.js';
 
 const ENV_KEYS = [
   'HOME', 'USERPROFILE', 'CLAUDE_CONFIG_DIR', 'CLAUDECODE', 'PATH', 'NODE_OPTIONS',
@@ -221,5 +227,58 @@ describe('OpenClaw wake from the script hooks', () => {
 
     expect(startedScripts().filter(isSender)).toHaveLength(0);
     expect(wakeLines()).toHaveLength(0);
+  });
+});
+
+describe('idle notification cooldown with the OpenClaw stop wake', () => {
+  type RepoState = NonNullable<Parameters<typeof shouldSendIdleNotification>[2]>;
+  const open = { signature: 'sig-open', backlogZero: false } as RepoState;
+  const zero = { signature: 'sig-zero', backlogZero: true } as RepoState;
+  const sessionId = 'oc-idle-cooldown';
+  let tempRoot = '';
+  let stateDir = '';
+  let savedOmcHome: string | undefined;
+
+  beforeEach(() => {
+    tempRoot = mkdtempSync(join(tmpdir(), 'openclaw-idle-cooldown-'));
+    stateDir = join(tempRoot, 'state');
+    mkdirSync(stateDir, { recursive: true });
+    savedOmcHome = process.env.OMC_HOME;
+    process.env.OMC_HOME = join(tempRoot, 'omc-home');
+  });
+
+  afterEach(() => {
+    if (savedOmcHome === undefined) delete process.env.OMC_HOME;
+    else process.env.OMC_HOME = savedOmcHome;
+    rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  function storedRecord(): Record<string, unknown> {
+    return JSON.parse(readFileSync(join(stateDir, 'sessions', sessionId, 'idle-notif-cooldown.json'), 'utf-8'));
+  }
+
+  it('a stop wake does not hold the regular idle notification', () => {
+    recordRepoStateSent(stateDir, sessionId, open);
+
+    expect(storedRecord()).toEqual({ repoSignature: 'sig-open', backlogZero: false });
+    expect(shouldSendIdleNotification(stateDir, sessionId, open)).toBe(true);
+  });
+
+  it('after a regular notification the next stop with the same repo state does not send', () => {
+    recordIdleNotificationSent(stateDir, sessionId, open);
+    expect(shouldSendIdleNotification(stateDir, sessionId, open)).toBe(false);
+
+    recordRepoStateSent(stateDir, sessionId, open);
+
+    expect(storedRecord()).toMatchObject({ repoSignature: 'sig-open', backlogZero: false, lastSentAt: expect.any(String) });
+    expect(shouldSendIdleNotification(stateDir, sessionId, open)).toBe(false);
+  });
+
+  it('a regular notification keeps the repo state, and the next stop with a zero backlog stays silent', () => {
+    recordIdleNotificationSent(stateDir, sessionId, zero);
+
+    expect(storedRecord()).toMatchObject({ repoSignature: 'sig-zero', backlogZero: true });
+    expect(shouldWakeOpenClawOnStop(stateDir, sessionId, zero)).toBe(false);
+    expect(shouldSendIdleNotification(stateDir, sessionId, zero)).toBe(false);
   });
 });

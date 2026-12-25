@@ -640,9 +640,12 @@ function shouldSendIdleNotification(stateDir) {
   return true;
 }
 
+// Keeps the fields this write does not change (repoSignature, backlogZero, written by the OpenClaw stop wake).
 function recordIdleNotificationSent(stateDir) {
   const cooldownPath = join(stateDir, "idle-notif-cooldown.json");
-  writeJsonFile(cooldownPath, { lastSentAt: new Date().toISOString() });
+  const stored = readJsonFile(cooldownPath);
+  const kept = stored && typeof stored === "object" && !Array.isArray(stored) ? stored : {};
+  writeJsonFile(cooldownPath, { ...kept, lastSentAt: new Date().toISOString() });
 }
 
 function dispatchIdleNotificationInBackground(sessionId, directory, lastMessage) {
