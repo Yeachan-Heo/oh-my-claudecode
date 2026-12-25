@@ -5,10 +5,12 @@
 // permissions (and the writes outside /tmp, .omc and /dev/null) but lets the test runners and scripts run. The profile
 // 'verify' is weaker than 'readonly' by design; the limits are listed in docs/HOOKS.md.
 //
-// Exports: evaluateRoleBash(command, profile) and evaluateRoleToolCall(profile, toolName, toolInput) -> { ok, reason };
+// Exports: evaluateRoleBash(command, profile, cwd) and evaluateRoleToolCall(profile, toolName, toolInput, cwd) -> { ok, reason };
 // roleGuardsTool(profile, toolName); roleBashGuardMode(env), roleBashGuardRoles(env) -> Map<agentType, profile>; roleBashAllowedSummary(profile, omitted);
 // parseRoleBashRoles(text); ROLE_BASH_GUARD_MODES, ROLE_BASH_GUARD_PROFILES, DEFAULT_ROLE_BASH_GUARD_ROLES.
 
+import { existsSync, lstatSync, realpathSync } from 'node:fs';
+import { dirname, join, sep } from 'node:path';
 import process from 'node:process';
 import { splitSimpleCommands } from './bash-segments.mjs';
 import { parseGetopt, perlInPlaceFiles, sedInPlaceFiles, unwrapCommand } from './bash-write-targets.mjs';
@@ -50,6 +52,7 @@ const READONLY_COMMANDS = new Map([
   ['basename', {}], ['dirname', {}], ['realpath', {}], ['which', {}],
   ['date', { shorts: 's', longs: ['--set'] }],
   ['git', {}], // the subcommand and its options are read by gitArgv
+  ['gh', {}], // the subcommand is read by ghArgv
 ]);
 
 // The commands that xargs may run: xargs appends the words of its input, so only commands that write and run nothing are listed.
@@ -58,7 +61,10 @@ const XARGS_COMMANDS = new Map(
 );
 
 const GIT_READONLY_SUBCOMMANDS = new Set(['status', 'log', 'show', 'diff', 'blame', 'rev-parse', 'ls-files', 'grep', 'describe', 'cat-file', 'merge-base', 'shortlog']);
+// The global options that name a config, an exec path or a git directory: refused in both forms, as on 17346eb94b.
 const GIT_GLOBAL_FORBIDDEN_LONGS = ['--config-env', '--exec-path', '--git-dir', '--work-tree'];
+// The global options that take their value in the next word: that word would be read as the subcommand, so only the = form is allowed.
+const GIT_GLOBAL_SEPARATE_VALUE_LONGS = ['--namespace', '--super-prefix', '--attr-source'];
 const GIT_SUB_FORBIDDEN_LONGS = ['--output', '--ext-diff', '--textconv', '--no-index', '--open-files-in-pager'];
 
 // The read-only redirections: the descriptor duplication 2>&1 and the sinks to /dev/null.
@@ -70,8 +76,50 @@ const READONLY_REDIRECTS = [
   { operator: '&>', fd: null, target: '/dev/null' },
 ];
 
+// A write to a file under /tmp/ with '>', '>>' or '>|': the scratch directory of a reviewer. No expansion, glob or '..' in the path.
+// The directory must resolve (symlinks followed) to a place under /tmp and outside the project: the hook working directory and the process directory, and the
+// repository root above it. The file must be a plain file with one link, or not exist yet.
+// This is checked when the guard judges the command, not when the shell opens the file.
+const under = (dir, root) => dir === root || dir.startsWith(root.endsWith(sep) ? root : root + sep);
+// The real directories a /tmp redirect must not write into: the hook's working directory (cwd, from the hook input) and the process
+// directory, each with the first directory above it that has a .git entry. A directory that does not resolve throws (the redirect is refused).
+function projectRoots(cwd) {
+  const roots = [];
+  for (const start of [cwd, process.cwd()]) {
+    if (typeof start !== 'string' || start === '') continue;
+    const real = realpathSync(start);
+    roots.push(real);
+    for (let d = real; ; d = dirname(d)) {
+      if (existsSync(join(d, '.git'))) { roots.push(d); break; }
+      if (dirname(d) === d) break;
+    }
+  }
+  return roots;
+}
+function tmpRedirectAllowed(r, cwd) {
+  if (!['>', '>>', '>|'].includes(r.operator) || !r.target.startsWith('/tmp/') || r.target.length === '/tmp/'.length) return false;
+  if (/[$`*?[\]{}~\\]/.test(r.target) || /(^|\/)\.\.(\/|$)/.test(r.target)) return false;
+  let tmp;
+  let dir;
+  let roots;
+  try {
+    tmp = realpathSync('/tmp');
+    dir = realpathSync(r.target.slice(0, r.target.lastIndexOf('/')));
+    roots = projectRoots(cwd);
+  } catch {
+    return false;
+  }
+  if (!under(dir, tmp) || roots.some((root) => under(dir, root))) return false;
+  try {
+    const st = lstatSync(r.target);
+    return st.isFile() && st.nlink === 1;
+  } catch (e) {
+    return e.code === 'ENOENT';
+  }
+}
+
 // The read-only sentence without the commands in omitted (those that OMC_BASH_INTERCEPT refuses): the refusal must not name them as allowed.
-const readonlyAllowedSummary = (omitted) => `read-only commands (${[...READONLY_COMMANDS.keys()].filter((name) => !omitted.has(name)).join(', ')}), xargs with those commands, omc state read/list-active/get-status, git ${[...GIT_READONLY_SUBCOMMANDS].join(', ')}`;
+const readonlyAllowedSummary = (omitted) => `read-only commands (${[...READONLY_COMMANDS.keys()].filter((name) => !omitted.has(name)).join(', ')}), xargs with those commands, omc state read/list-active/get-status, git ${[...GIT_READONLY_SUBCOMMANDS].join(', ')}, gh pr view, diff, list and checks, gh run view and list`;
 export const VERIFY_ALLOWED_SUMMARY = 'tests, builds and scripts; file writes only to /tmp/, .omc/ and /dev/null';
 
 const commandName = (word) => word.split(/[\\/]/).pop().toLowerCase();
@@ -80,7 +128,88 @@ const commandName = (word) => word.split(/[\\/]/).pop().toLowerCase();
 const commandPathAllowed = (raw) => !raw.includes('/') || /^\/(?:usr\/)?bin\/[^/]+$/.test(raw);
 
 // Options of one command, read as getopt reads them: a forbidden letter anywhere in a cluster or glued to a value counts.
-function optionsAllowed(rule, args) {
+/** The most words one brace expansion may make: a longer one is refused, since the expansion runs before the command is read. */
+const MAX_BRACE_WORDS = 256;
+/**
+ * The first `{...}` of a word whose braces at depth one hold a comma: its start, its end and the commas at depth one; null when none.
+ * One pass with a stack of open braces, so a word of unclosed braces costs linear time.
+ */
+function commaGroup(word, braceChars) {
+  const open = [];
+  let first = null;
+  for (let i = 0; i < word.length; i++) {
+    if (braceChars && !braceChars[i]) continue;
+    const char = word[i];
+    if (char === '{') open.push({ start: i, commas: [] });
+    else if (char === ',') open.at(-1)?.commas.push(i);
+    else if (char === '}' && open.length > 0) {
+      const group = open.pop();
+      if (group.commas.length > 0 && (first === null || group.start < first.start)) first = { start: group.start, end: i, commas: group.commas };
+    }
+  }
+  return first;
+}
+
+// The words a brace expansion makes of one word (`{-delete,-print}` is two words, as the shell runs them); `{}` and a group without a
+// comma stay one word; a group inside an alternative is expanded with it. null when it makes more than MAX_BRACE_WORDS words.
+function braceWords(word, braceChars) {
+  const group = commaGroup(word, braceChars);
+  if (group === null) return [word];
+  const bounds = [group.start, ...group.commas, group.end];
+  const words = [];
+  for (let k = 0; k + 1 < bounds.length; k++) {
+    const expanded = braceWords(
+      word.slice(0, group.start) + word.slice(bounds[k] + 1, bounds[k + 1]) + word.slice(group.end + 1),
+      braceChars && [...braceChars.slice(0, group.start), ...braceChars.slice(bounds[k] + 1, bounds[k + 1]), ...braceChars.slice(group.end + 1)],
+    );
+    if (expanded === null) return null;
+    words.push(...expanded);
+    if (words.length > MAX_BRACE_WORDS) return null;
+  }
+  return words;
+}
+
+// A brace sequence ({1..3}, {a..c}, {1..3..2}) is not expanded here: its words are left as written. A word left with one refuses the
+// command when it starts with - or {- (it can be an option) or when the command has an operand limit (uniq has no room for it).
+// The check runs on the words after the comma groups are expanded, as the shell passes them; the other words pass as before.
+// Each brace group is matched on its own, so a word of many dots and no closing brace costs linear time.
+function hasBraceSequence(word) {
+  for (const group of word.matchAll(/\{[^{},]*\}/g)) if (group[0].includes('..')) return true;
+  return false;
+}
+
+// The words of a command as the shell passes them after brace expansion, or a refusal: { ok: true, reason: null, args }. braceChars[k] holds one
+// flag per character of words[k] (see bash-segments.mjs): only a brace or a comma flagged true, that is one the shell reads as written, opens or
+// separates a brace list; a quoted or escaped brace is passed as written. Without flags (undefined) every word expands.
+function braceArgs(words, operandLimited, braceChars) {
+  const expanded = words.map((w, k) => braceWords(w, braceChars?.[k]));
+  if (expanded.includes(null)) return refuse('brace expansion too large');
+  const args = expanded.flat();
+  if (args.some((a) => hasBraceSequence(a) && (a.startsWith('-') || a.startsWith('{-') || operandLimited))) {
+    return refuse('brace sequence ({x..y}) makes an option or an operand the command reads');
+  }
+  return { ok: true, reason: null, args };
+}
+
+// A command name with a brace sequence, or one that a brace expansion makes of such a name, is refused in both profiles.
+const commandSequence = (name) => {
+  const words = braceWords(name);
+  return words === null || words.some(hasBraceSequence);
+};
+
+// The command name is a word with an unquoted brace list: the shell runs one of its alternatives (`{rm,x}` runs rm or x), so verify refuses it as it
+// refuses a brace sequence. The name is the word before the unwrapped arguments; its flags are those of the segment (braceChars), or none when the
+// name is rebuilt by an unwrapper, and then every brace counts.
+function braceListName(words, braceChars, name, args) {
+  const at = words.length - 1 - args.length;
+  if (at >= 0 && argsFlags(words, braceChars, args) !== undefined) return commaGroup(words[at], braceChars[at]) !== null;
+  return commaGroup(name, undefined) !== null;
+}
+
+function optionsAllowed(rule, words, braceChars) {
+  const braced = braceArgs(words, rule.operands !== undefined, braceChars);
+  if (!braced.ok) return braced;
+  const args = braced.args;
   if (rule.words && args.some((a) => rule.words.includes(a))) return refuse(`forbidden option ${args.find((a) => rule.words.includes(a))}`);
   const { shorts, longs, operands } = parseGetopt(args);
   const letter = shorts.find((c) => rule.shorts?.includes(c));
@@ -95,12 +224,15 @@ function optionsAllowed(rule, args) {
 // leading ~ before git reads the value (`-C{/etc,.}` becomes `-C/etc -C.`), so those are refused too, and so are $ and backtick.
 const gitDirAllowed = (dir) => dir === '.' || (dir !== '' && !dir.startsWith('/') && !dir.startsWith('~') && !/[$`{}*?[\]]/.test(dir) && !/(^|\/)\.\.(\/|$)/.test(dir));
 
-function gitArgv(args) {
+// The global options and the subcommand are read from the words as the shell passes them, before brace expansion: a brace in them is
+// refused, so `git -C '{.,status}' push` is not read as `git -C . status push`. The words after the subcommand are expanded first.
+function gitArgv(words, braceChars) {
   let i = 0;
-  while (i < args.length && args[i].startsWith('-')) {
-    const a = args[i];
+  while (i < words.length && words[i].startsWith('-')) {
+    const a = words[i];
+    if (/[{}]/.test(a)) return refuse('brace in a git global option');
     if (a === '-C') {
-      if (args[i + 1] === undefined || !gitDirAllowed(args[i + 1])) return refuse('git -C outside the working directory');
+      if (words[i + 1] === undefined || !gitDirAllowed(words[i + 1])) return refuse('git -C outside the working directory');
       i += 2;
       continue;
     }
@@ -112,15 +244,30 @@ function gitArgv(args) {
     if (a.startsWith('-c')) return refuse('git -c sets configuration for the command');
     const name = a.split('=')[0];
     if (name.startsWith('--') && longOption(GIT_GLOBAL_FORBIDDEN_LONGS, name) !== undefined) return refuse(`git ${name}`);
+    if (!a.includes('=') && longOption(GIT_GLOBAL_SEPARATE_VALUE_LONGS, name) !== undefined) return refuse(`git ${name} with its value in the next word`);
     i++;
   }
-  const sub = args[i];
+  const sub = words[i];
   if (sub === undefined) return refuse('git without a subcommand');
+  if (/[{}]/.test(sub)) return refuse('brace in the git subcommand');
   if (!GIT_READONLY_SUBCOMMANDS.has(sub)) return refuse(`git ${sub} is not read-only`);
-  const { shorts, longs } = parseGetopt(args.slice(i + 1));
+  const braced = braceArgs(words.slice(i + 1), false, braceChars?.slice(i + 1));
+  if (!braced.ok) return braced;
+  const { shorts, longs } = parseGetopt(braced.args);
   if (shorts.includes('O')) return refuse(`git ${sub} -O`);
   const long = longs.find((l) => longOption(GIT_SUB_FORBIDDEN_LONGS, l) !== undefined);
   if (long !== undefined) return refuse(`git ${sub} ${long}`);
+  return ALLOW;
+}
+
+// gh pr view, diff, list and checks, and gh run view and list: the subcommands that read a pull request or a workflow run.
+const GH_READONLY_SUBCOMMANDS = new Map([['pr', new Set(['view', 'diff', 'list', 'checks'])], ['run', new Set(['view', 'list'])]]);
+
+function ghArgv(args) {
+  // --web (also --web=...) and -w (also inside a bundle of short flags) open the page in a browser instead of printing it
+  if (args.some((a) => /^--web(=|$)/.test(a) || /^-[A-Za-z]*w/.test(a))) return refuse('gh --web opens a browser');
+  const [group, sub] = args;
+  if (!GH_READONLY_SUBCOMMANDS.get(group)?.has(sub)) return refuse(`gh ${group ?? ''} ${sub ?? ''} is not read-only`.trim());
   return ALLOW;
 }
 
@@ -139,7 +286,7 @@ function omcStateCommand(words) {
 }
 
 // xargs [-0] [-r] [-n N] [-P N] COMMAND ...: the options that feed the command from the input only; -I, -i and --replace are refused.
-function xargsArgv(args) {
+function xargsArgv(args, braceChars) {
   let i = 0;
   while (i < args.length && args[i].startsWith('-')) {
     const a = args[i];
@@ -153,41 +300,53 @@ function xargsArgv(args) {
     return refuse(`xargs option ${a}`);
   }
   if (i >= args.length) return refuse('xargs without a command');
-  return readonlyArgv(args.slice(i), XARGS_COMMANDS, false);
+  return readonlyArgv(args.slice(i), XARGS_COMMANDS, false, braceChars?.slice(i));
 }
 
 // One simple command (its words, without redirections and assignments) against the command table.
-function readonlyArgv(words, table, top) {
+// The flags of the arguments an unwrapper returned: they keep the flags of the segment words only while the arguments are the last words, in
+// order. A rebuilt list (env -S, eval) has none, so its words expand as before.
+function argsFlags(words, braceChars, args) {
+  return braceChars && args.length <= words.length && args.every((a, j) => a === words[words.length - args.length + j])
+    ? braceChars.slice(words.length - args.length)
+    : undefined;
+}
+
+// braceChars: the flags of words (see braceArgs), or undefined.
+function readonlyArgv(words, table, top, braceChars) {
   if (words.length === 0) return refuse('no command');
-  if (top && commandName(words[0]) === 'xargs') return xargsArgv(words.slice(1));
+  if (top && commandName(words[0]) === 'xargs') return xargsArgv(words.slice(1), braceChars?.slice(1));
   if (top && omcStateCommand(words)) return ALLOW;
   const unwrapped = unwrapCommand(words);
   if (!unwrapped) return refuse(`${words[0]} runs nothing`);
   if (unwrapped.xargs) return refuse('xargs behind a wrapper');
+  const argsChars = argsFlags(words, braceChars, unwrapped.args);
   const rule = table.get(unwrapped.name);
   if (rule === undefined) return refuse(`${unwrapped.name} is not read-only`);
   const raw = words[words.length - 1 - unwrapped.args.length];
   if (!commandPathAllowed(raw)) return refuse(`${raw} is not a command of the system path`);
-  if (unwrapped.name === 'git') return gitArgv(unwrapped.args);
-  return optionsAllowed(rule, unwrapped.args);
+  if (unwrapped.name === 'git') return gitArgv(unwrapped.args, argsChars);
+  if (unwrapped.name === 'gh') return ghArgv(unwrapped.args);
+  return optionsAllowed(rule, unwrapped.args, argsChars);
 }
 
-function readonlySegment(segment) {
+function readonlySegment(segment, cwd) {
   if (segment.operatorBefore === '&') return refuse('background job (&)');
   if (segment.assignments.length > 0) return refuse('assignment before the command');
+  if (segment.braced !== null) return refuse(`brace expansion in ${segment.braced}: bash expands it into options`);
   for (const r of segment.redirects) {
-    if (!READONLY_REDIRECTS.some((a) => a.operator === r.operator && a.fd === r.fd && a.target === r.target)) {
+    if (!READONLY_REDIRECTS.some((a) => a.operator === r.operator && a.fd === r.fd && a.target === r.target) && !tmpRedirectAllowed(r, cwd)) {
       return refuse(`redirection ${r.operator}${r.target}`);
     }
   }
-  return readonlyArgv(segment.words, READONLY_COMMANDS, true);
+  return readonlyArgv(segment.words, READONLY_COMMANDS, true, segment.braceChars);
 }
 
-function evaluateReadonly(command) {
+function evaluateReadonly(command, cwd) {
   const split = splitSimpleCommands(command);
   if (!split.ok) return refuse(split.reason);
   for (const segment of split.segments) {
-    const verdict = readonlySegment(segment);
+    const verdict = readonlySegment(segment, cwd);
     if (!verdict.ok) return verdict;
   }
   return ALLOW;
@@ -231,6 +390,9 @@ function verifySegment(segment, depth) {
   const unwrapped = unwrapCommand(segment.words);
   if (!unwrapped) return ALLOW;
   const { name, args } = unwrapped;
+  const argsChars = argsFlags(segment.words, segment.braceChars, args);
+  if (commandSequence(name)) return refuse('brace sequence in the command name');
+  if (braceListName(segment.words, segment.braceChars, name, args)) return refuse('brace list in the command name');
   if (segment.redirects.some((r) => r.operator === '<<' || r.operator === '<<-') && !HEREDOC_INTERPRETERS.has(name)) {
     return refuse(`${name} reads a here-document`);
   }
@@ -248,8 +410,8 @@ function verifySegment(segment, depth) {
   }
   if (name === 'sed' && sedInPlaceFiles(args).length > 0) return refuse('sed -i changes files');
   if (name === 'perl' && perlInPlaceFiles(args).length > 0) return refuse('perl -i changes files');
-  if (name === 'find') return optionsAllowed(READONLY_COMMANDS.get('find'), args);
-  if (name === 'git') return gitArgv(args);
+  if (name === 'find') return optionsAllowed(READONLY_COMMANDS.get('find'), args, argsChars);
+  if (name === 'git') return gitArgv(args, argsChars);
   return ALLOW;
 }
 
@@ -264,9 +426,9 @@ function evaluateVerify(command, depth) {
   return ALLOW;
 }
 
-// The verdict on a command text under a profile: { ok: true } or { ok: false, reason }.
-export function evaluateRoleBash(command, profile) {
-  if (profile === 'readonly') return evaluateReadonly(command);
+// The verdict on a command text under a profile: { ok: true } or { ok: false, reason }. cwd is the hook working directory (see projectRoots).
+export function evaluateRoleBash(command, profile, cwd) {
+  if (profile === 'readonly') return evaluateReadonly(command, cwd);
   if (profile === 'verify') return evaluateVerify(command, 0);
   return refuse(`unknown profile ${profile}`);
 }
@@ -281,10 +443,10 @@ export function parseRoleBashRoles(text) {
   return roles;
 }
 
-// OMC_ROLE_BASH_GUARD: off (default; any other value too), shadow (rows only), deny (refuses).
+// OMC_ROLE_BASH_GUARD: shadow (default; any other value too; rows only), deny (refuses) or off (no judging).
 export function roleBashGuardMode(env = process.env) {
   const value = String(env.OMC_ROLE_BASH_GUARD ?? '').trim();
-  return ROLE_BASH_GUARD_MODES.includes(value) ? value : 'off';
+  return ROLE_BASH_GUARD_MODES.includes(value) ? value : 'shadow';
 }
 
 // The role map in force: OMC_ROLE_BASH_GUARD_ROLES when it is set, else the default map.
@@ -314,26 +476,26 @@ export function roleGuardsTool(profile, toolName) {
   );
 }
 
-// The verdict on one tool call of a role: { ok, reason }. Bash and Monitor run the command text under the profile. PowerShell is refused
-// in both profiles, because its text is not read. The read-only profile refuses the file writers, ast_grep_replace unless dryRun is true,
+// The verdict on one tool call of a role: { ok, reason }. Bash and Monitor run the command text under the profile. PowerShell is never refused: its
+// text is not read, so its verdict carries enforce false and the call is only logged (would-deny). The read-only profile refuses the file writers, ast_grep_replace unless dryRun is true,
 // the binary tools that change the project or run code (binary_edit, binary_script), lsp_replace_symbol, lsp_rename with apply true,
 // oc_path set unless dryRun is true, the debug actions that are not inspection, and offload_task with a target (generate writes
 // the target).
-export function evaluateRoleToolCall(profile, toolName, toolInput) {
+export function evaluateRoleToolCall(profile, toolName, toolInput, cwd) {
   if (toolName === 'Bash' || toolName === 'Monitor') {
-    return evaluateRoleBash(typeof toolInput?.command === 'string' ? toolInput.command : '', profile);
+    return evaluateRoleBash(typeof toolInput?.command === 'string' ? toolInput.command : '', profile, cwd);
   }
   if (SANDBOX_TOOL_PATTERN.test(toolName)) {
     // The bash runs of a sandbox call are read under the profile. A python or node run is refused: the profile cannot read a program
     // in those languages, and the sandbox guard checks only its imports.
     for (const run of sandboxRuns(toolName, toolInput)) {
       if (run.language !== 'bash') return refuse(`${toolName} runs ${run.language || 'code'}, which the role guard does not read`);
-      const verdict = evaluateRoleBash(run.code, profile);
+      const verdict = evaluateRoleBash(run.code, profile, cwd);
       if (!verdict.ok) return verdict;
     }
     return ALLOW;
   }
-  if (toolName === 'PowerShell') return refuse('PowerShell commands are not read by the role guard');
+  if (toolName === 'PowerShell') return { ...refuse('PowerShell commands are not read by the role guard'), enforce: false };
   if (profile === 'readonly' && (toolName === 'NotebookEdit' || toolName === 'MultiEdit')) return refuse(`${toolName} writes files`);
   if (profile === 'readonly' && DEBUG_TOOL.test(toolName) && !DEBUG_READONLY_ACTIONS.has(toolInput?.action)) {
     return refuse(`debug action ${String(toolInput?.action)} is refused for the read-only profile; allowed: ${[...DEBUG_READONLY_ACTIONS].join(', ')}`);

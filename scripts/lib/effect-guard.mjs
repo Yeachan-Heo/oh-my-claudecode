@@ -19,12 +19,13 @@ const MUTATING_TOOL = /(write|edit|replace|patch|delete|remove|move|rename|apply
  * match through their verb (move, rename, tee).
  */
 const WRITE_OR_REMOVE =
-  /(\b(?:rm|rmdir|unlink|mv|move|ren|rename|del|erase|rd|truncate|set-content|out-file|new-item|clean|remove-item|tee|cp|touch|sed|perl|python|node|open|write|copy-item|add-content|clear-content|move-item|rename-item|tee-object)\b|>>?)/i;
+  /(\b(?:rm|rmdir|unlink|mv|move|ren|rename|del|erase|rd|truncate|write|set-content|out-file|new-item|clean|remove-item|tee|cp|touch|sed|perl|python|node|open|copy-item|add-content|clear-content|move-item|rename-item|tee-object)\b|>>?)/i;
 /**
  * The start of a command: the beginning, after an operator, after a PowerShell `$name =`, then an optional quote and any
- * sudo or env with its options and assignments. A word after this start is in command position.
+ * sudo or env, which may be named by a path (`/usr/bin/env`), with its options and assignments. A word after this start is in
+ * command position.
  */
-const COMMAND_START = /(?:^|[;|&(){}\r\n]|\$[\w:]+\s*=)\s*['"]?(?:(?:sudo|env)(?:\s+-\S+|\s+\w+=\S+)*\s+)*/.source;
+const COMMAND_START = /(?:^|[;|&(){}\r\n]|\$[\w:]+\s*=)\s*['"]?(?:(?:[^\s;|&(){}'"]*[\\/])?(?:sudo|env)(?:\s+-\S+|\s+\w+=\S+)*\s+)*/.source;
 /**
  * Write verbs that are also ordinary words (copy, install, ln, dd, rsync): they count only in command position, so
  * `ls -ln .omc` or `grep install .omc/` is not a write.
@@ -41,10 +42,148 @@ const FIND_DELETE = new RegExp(`${COMMAND_START}find\\b[^;|&\\r\\n]*\\s-delete(?
  */
 const POWERSHELL_WRITE_ALIAS = new RegExp(`${COMMAND_START}(?:cpi|ac|sc|ni|mi|ri|clc|rni)\\b`, 'i');
 
-/** Whether a shell command has a write verb: the shared names anywhere, the others only in command position. */
+/**
+ * A .NET write in PowerShell: a static method of System.IO that writes (`[IO.File]::OpenWrite(`, `::Create(`, `::Copy(`, `::WriteAllText(`), an instance
+ * write (`.Write(`) or a constructor (`[IO.StreamWriter]::new(`); `New-Object` is read by newObjectWrites. A bare word such as `writer` is not one. `Replace` counts only as a static `[IO.File]::Replace`, and `OpenRead` and `OpenText` are reads.
+ */
+const DOTNET_WRITE = /(?:::|\.)(?:write|append|open(?!read\b|text\b)|create|copy|move|delete|setattributes)\w*\s*\(|\[(?:system\.)?io\.file\]::replace\s*\(|\[(?:system\.)?io\.[\w.]+\]::new\s*\(/i;
+
+/** The System.IO types that cannot write a file: the readers, and the memory or string buffers. Every other System.IO type writes. */
+const IO_NON_WRITING_TYPES = new Set(['streamreader', 'binaryreader', 'stringreader', 'textreader', 'memorystream', 'stringwriter']);
+/** A System.IO type name as New-Object names it, with or without the System prefix. */
+const IO_TYPE_NAME = /^(?:system\.)?io\.([\w.+]+)$/;
+/** The New-Object parameters by full name; `args` is an alias of ArgumentList. */
+const NEW_OBJECT_PARAMETERS = [
+  'typename', 'comobject', 'argumentlist', 'property', 'strict', 'force', 'erroraction', 'errorvariable', 'warningaction', 'warningvariable',
+  'informationaction', 'informationvariable', 'outvariable', 'outbuffer', 'pipelinevariable', 'progressaction', 'verbose', 'debug',
+];
+/** The New-Object parameters that take their value in the next word, unless the value follows a colon in the same word. */
+const NEW_OBJECT_VALUE_PARAMETERS = new Set([
+  'property', 'erroraction', 'errorvariable', 'warningaction', 'warningvariable', 'informationaction', 'informationvariable', 'outvariable',
+  'outbuffer', 'pipelinevariable', 'progressaction',
+]);
+/** A New-Object parameter word, `-Name` or `-Name:value`: the name and the value after the colon. */
+const NEW_OBJECT_NAMED = /^-([A-Za-z][\w-]*)(?::([\s\S]*))?$/;
+
+/** The parameter a New-Object name selects: an exact name, the `args` alias, or the one parameter it starts. Undefined when unknown or ambiguous. */
+function newObjectParameter(name) {
+  const lower = name.toLowerCase();
+  if (lower === 'args') return 'argumentlist';
+  if (NEW_OBJECT_PARAMETERS.includes(lower)) return lower;
+  const found = NEW_OBJECT_PARAMETERS.filter((param) => param.startsWith(lower));
+  return found.length === 1 ? found[0] : undefined;
+}
+
+/**
+ * The argument words of a New-Object call that starts at `start`: quoted text stays in one word, and the call ends at an unquoted `;`,
+ * `|`, `&` or line break.
+ */
+function newObjectWords(command, start) {
+  const words = [];
+  let word = '';
+  let quote = '';
+  for (let i = start; i < command.length; i++) {
+    const ch = command[i];
+    if (quote) {
+      word += ch;
+      if (ch === quote) quote = '';
+    } else if (ch === "'" || ch === '"') {
+      word += ch;
+      quote = ch;
+    } else if (ch === ';' || ch === '|' || ch === '&' || ch === '\r' || ch === '\n') {
+      break;
+    } else if (/\s/.test(ch)) {
+      if (word !== '') words.push(word);
+      word = '';
+    } else {
+      word += ch;
+    }
+  }
+  if (word !== '') words.push(word);
+  return words;
+}
+
+/**
+ * The words that name the type of a New-Object call: the value of -TypeName or -ComObject, else the first word that no parameter takes.
+ * The values of -ArgumentList are not types.
+ */
+function newObjectTypeWords(words) {
+  const types = [];
+  let typeBound = false;
+  // What the next word is: a type, a value to skip, or ArgumentList values that run to the next parameter.
+  let takes;
+  for (const word of words) {
+    const named = NEW_OBJECT_NAMED.exec(word);
+    if (named) {
+      const param = newObjectParameter(named[1]);
+      const inline = named[2] !== undefined;
+      takes = undefined;
+      if (param === 'typename' || param === 'comobject') {
+        typeBound = true;
+        if (inline) types.push(named[2]);
+        else takes = 'type';
+      } else if (param === 'argumentlist') {
+        if (!inline) takes = 'array';
+      } else if (NEW_OBJECT_VALUE_PARAMETERS.has(param) && !inline) {
+        takes = 'value';
+      }
+      continue;
+    }
+    if (takes === 'array') continue;
+    const next = takes;
+    takes = undefined;
+    if (next === 'type') types.push(word);
+    else if (next === undefined && !typeBound) {
+      typeBound = true;
+      types.push(word);
+    }
+  }
+  return types;
+}
+
+/** A word with its quotes removed: one pair of single quotes, or one pair of double quotes that holds no `$` and no backtick. */
+function unquote(word) {
+  const single = /^'([^']*)'$/.exec(word);
+  if (single) return single[1];
+  const double = /^"([^"$`]*)"$/.exec(word);
+  return double ? double[1] : word;
+}
+
+/** Whether a New-Object type word is a plain type name: not a variable, an expression or a bracketed literal. */
+function isPlainTypeName(word) {
+  return /^[A-Za-z_][\w.+]*$/.test(unquote(word));
+}
+
+/** Whether a New-Object word names a System.IO type that writes. The `-opt:` prefix, the quotes and the brackets around the name are read away. */
+function namesWritingIoType(word) {
+  const text = unquote(word.replace(/^-[A-Za-z][\w-]*:/, '')).replace(/^[[(]+|[\])]+$/g, '').toLowerCase();
+  const io = IO_TYPE_NAME.exec(text);
+  return io !== null && !IO_NON_WRITING_TYPES.has(io[1]);
+}
+
+/**
+ * Whether a PowerShell text has a New-Object call that writes: one of its words names a System.IO type that writes, or its type is a
+ * variable or an expression that cannot be read. The whole argument list is read, so the parameter order, a prefix of a parameter name,
+ * a common parameter before the type and the `-opt:value` form do not hide the type.
+ */
+function newObjectWrites(command) {
+  for (const match of command.matchAll(/(?<![\w-])new-object(?![\w-])/gi)) {
+    const words = newObjectWords(command, match.index + match[0].length);
+    if (words.some(namesWritingIoType)) return true;
+    if (newObjectTypeWords(words).some((word) => !isPlainTypeName(word))) return true;
+  }
+  return false;
+}
+
+// A script interpreter: its command takes the .NET write names as PowerShell does.
+const INTERPRETER_CALL = new RegExp(`${COMMAND_START}(?:command\\s+(?:-\\w+\\s+)*)?(?:[^\\s;|&()'"]*[\\\\/])?(?:python3?|ruby|perl|julia|php|lua|deno|bun|node|pwsh|powershell)(?![\\w-])`, 'i');
+
+/** Whether a shell command has a write verb: the shared names anywhere, the others only in command position, the .NET writes and New-Object calls in PowerShell and in an interpreter. */
 function hasWriteVerb(toolName, command) {
   if (WRITE_OR_REMOVE.test(command) || COMMAND_WRITE_WORD.test(command) || FIND_DELETE.test(command)) return true;
-  return toolName === 'PowerShell' && POWERSHELL_WRITE_ALIAS.test(command);
+  if (toolName === 'PowerShell' && POWERSHELL_WRITE_ALIAS.test(command)) return true;
+  if (toolName !== 'PowerShell' && !INTERPRETER_CALL.test(command)) return false;
+  return DOTNET_WRITE.test(command) || newObjectWrites(command);
 }
 
 /** The real path when it exists, following links; undefined for a missing path or a broken link. */
@@ -90,6 +229,8 @@ function shellTokens(command) {
 
 /** A prefix that names the operand of a command: `of=` (dd), `--option=` (GNU), `-Name:` (PowerShell). */
 const OPERAND_PREFIX = /^(?:of=|--[\w-]+=|-[A-Za-z][\w-]*:)/;
+/** The download commands: curl and wget, which write the file that an output option names. */
+const DOWNLOAD_VERBS = new Set(['curl', 'wget']);
 
 const CD_VERBS = new Set(['cd', 'chdir', 'pushd', 'set-location', 'sl']);
 /** The commands that remove, move or rename a path. The verb is the command word, so a flag such as `--rm` is not one. */
@@ -149,9 +290,9 @@ function wordOf(word, src, powershell) {
   return decodedWordValue(word, src) ?? src.slice(word.start, word.end);
 }
 
-/** The name of a command word without its directory: `/bin/rm` is `rm`. */
+/** The name of a command word without its directory or .exe suffix: `/bin/rm` is `rm`, `curl.exe` is `curl`. */
 function commandName(word) {
-  return word.replace(/^.*[\\/]/, '').toLowerCase();
+  return word.replace(/^.*[\\/]/, '').replace(/\.exe$/i, '').toLowerCase();
 }
 
 /**
@@ -261,9 +402,163 @@ function commandsOf(command, powershell) {
   return commands;
 }
 
-/** Whether a command writes a file: a write verb, or a redirection to a file. */
+/** The curl short options that take a value: the rest of a cluster after one is its value, so `-XDELETE` is -X with DELETE. */
+const CURL_VALUE_LETTERS = new Set('AbcCdDeEFHKmoPQrtTuUwxXyYz');
+/** The curl long options that take a value, after `=` or in the next word. */
+const CURL_VALUE_LONGS = new Set([
+  '--alt-svc',
+  '--etag-save',
+  '--hsts',
+  '--libcurl',
+  '--output',
+  '--output-dir',
+  '--cookie-jar',
+  '--dump-header',
+  '--stderr',
+  '--trace',
+  '--trace-ascii',
+  '--user-agent',
+  '--connect-timeout',
+  '--max-time',
+  '--retry',
+  '--referer',
+  '--cacert',
+  '--cert',
+  '--key',
+]);
+/** The curl options that save their value as a file; `-` is stdout, not a file. */
+const CURL_FILE_OPTIONS = new Set(['o', 'c', 'D', '--output', '--output-dir', '--cookie-jar', '--dump-header', '--stderr', '--trace', '--trace-ascii', '--alt-svc', '--etag-save', '--hsts', '--libcurl']);
+/** The curl options that save a file under its remote name: -O, --remote-name and --remote-name-all. */
+const CURL_REMOTE_NAME_OPTIONS = new Set(['O', '--remote-name', '--remote-name-all']);
+/** The wget short options that take a value; `-O-` is -O with `-`. */
+const WGET_VALUE_LETTERS = new Set('aABDeiIlOoPQRtTUwX');
+const WGET_VALUE_LONGS = new Set(['--output-file', '--output-document', '--append-output', '--save-cookies', '--warc-file']);
+/** The wget options that write a file whatever the output document: the log (-o, -a), the cookie file and a WARC archive. */
+const WGET_LOG_OPTIONS = new Set(['o', 'a', '--output-file', '--append-output', '--save-cookies', '--warc-file']);
+/** The wget long options that take no value, so a word after them is not theirs. Any other long option may take the next word as its value. */
+const WGET_FLAG_LONGS = new Set([
+  '--adjust-extension', '--ask-password', '--auth-no-challenge', '--background', '--backup-converted', '--content-disposition',
+  '--content-on-error', '--continue', '--convert-file-only', '--convert-links', '--debug', '--delete-after',
+  '--follow-ftp', '--force-directories', '--force-html', '--ftps-clear-data-connection', '--ftps-fallback-to-ftp', '--ftps-implicit',
+  '--ftps-resume-ssl', '--help', '--https-only', '--ignore-case', '--ignore-length',
+  '--inet4-only', '--inet6-only', '--keep-session-cookies', '--mirror', '--no-cache', '--no-clobber', '--no-directories', '--no-host-directories',
+  '--no-check-certificate', '--no-config', '--no-cookies', '--no-dns-cache', '--no-glob', '--no-hsts',
+  '--no-http-keep-alive', '--no-if-modified-since', '--no-iri', '--no-netrc', '--no-parent', '--no-passive-ftp', '--no-proxy', '--no-verbose',
+  '--no-remove-listing', '--no-use-server-timestamps', '--no-warc-compression', '--no-warc-digests', '--no-warc-keep-log', '--page-requisites',
+  '--preserve-permissions', '--protocol-directories', '--quiet', '--random-wait', '--recursive', '--relative',
+  '--retr-symlinks', '--retry-connrefused', '--retry-on-host-error', '--save-headers', '--server-response', '--show-progress',
+  '--span-hosts', '--spider', '--strict-comments', '--timestamping', '--trust-server-names', '--unlink',
+  '--verbose', '--version', '--warc-cdx', '--xattr',
+]);
+
+/**
+ * The options of a download command with the value each takes. A short cluster ends at its first value letter, which takes the rest of the
+ * cluster or the next word; a long option takes its value after `=`, or in the next word when it is in valueLongs.
+ * @returns {{ name: string, value?: string }[]}
+ */
+function downloadOptions(args, valueLetters, valueLongs) {
+  const options = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg.startsWith('--')) {
+      const eq = arg.indexOf('=');
+      if (eq >= 0) options.push({ name: arg.slice(0, eq), value: arg.slice(eq + 1) });
+      else if (valueLongs.has(arg)) options.push({ name: arg, value: args[++i] });
+      else options.push({ name: arg });
+    } else if (arg.startsWith('-')) {
+      for (let k = 1; k < arg.length; k++) {
+        if (!valueLetters.has(arg[k])) {
+          options.push({ name: arg[k] });
+          continue;
+        }
+        options.push({ name: arg[k], value: k + 1 < arg.length ? arg.slice(k + 1) : args[++i] });
+        break;
+      }
+    }
+  }
+  return options;
+}
+
+/** Whether a curl run writes a file: by remote name, or through an option that names one whose file is not `-` (stdout). */
+function curlWrites(args) {
+  return downloadOptions(args, CURL_VALUE_LETTERS, CURL_VALUE_LONGS).some(({ name, value }) => CURL_REMOTE_NAME_OPTIONS.has(name) || (CURL_FILE_OPTIONS.has(name) && value !== '-'));
+}
+
+/**
+ * Whether a wget run writes a file: a log, cookie file or WARC archive does, unless it names `-` or `/dev/null`. Otherwise it saves one unless it only checks the URL
+ * (`--spider`) or its last output document is stdout (`-O-`, `-qO-`, `-O -`, `--output-document=-`).
+ */
+function wgetWrites(args) {
+  // A long option this guard does not know may take the next word as its value, so a word that starts with `-` after it can be that value
+  // (`--user -O- url`): the command may then save a file, so it is judged as a write.
+  if (args.some((arg, i) => /^--[^=]+$/.test(arg) && !WGET_FLAG_LONGS.has(arg) && !WGET_VALUE_LONGS.has(arg) && (args[i + 1] ?? '').startsWith('-'))) return true;
+  const options = downloadOptions(args, WGET_VALUE_LETTERS, WGET_VALUE_LONGS);
+  if (options.some(({ name, value }) => WGET_LOG_OPTIONS.has(name) && value !== '-' && value !== '/dev/null')) return true;
+  if (options.some(({ name }) => name === '--spider')) return false;
+  const document = options.filter(({ name }) => name === 'O' || name === '--output-document').at(-1);
+  return document === undefined || document.value !== '-';
+}
+
+/** Whether a download writes a file: wget (see wgetWrites), or curl (see curlWrites). */
+function downloadWrites(c) {
+  if (c.verb === 'wget') return wgetWrites(c.args);
+  return c.verb === 'curl' && curlWrites(c.args);
+}
+
+/** The operands of a curl or wget command's options, as the option parser reads them: `-sD<file>` has the operand `<file>`. */
+function downloadOptionValues(c) {
+  const options = c.verb === 'wget' ? downloadOptions(c.args, WGET_VALUE_LETTERS, WGET_VALUE_LONGS) : downloadOptions(c.args, CURL_VALUE_LETTERS, CURL_VALUE_LONGS);
+  return options.flatMap(({ value }) => (value === undefined ? [] : [value]));
+}
+
+/** Whether an argument names the .omc directory or a path below it, which holds the rules file and the journal. */
+function namesOmcPath(arg) {
+  return /(^|[\\/])\.omc([\\/]|$)/i.test(arg) || basename(arg) === EFFECT_ACCEPT_RULES_FILE;
+}
+
+/**
+ * Whether a git command restores paths of the work tree: `restore` that reaches the work tree (`--staged` alone only touches the index), or
+ * `checkout` given paths after `--` or naming .omc, its state or its rules file (a branch switch writes none).
+ */
+function gitRestores(c) {
+  if (c.verb !== 'git') return false;
+  const sub = gitSubcommand(c);
+  if (sub === 'restore') return c.args.some((arg) => gitOptionIs(arg, '--worktree', 'W', 's')) || !c.args.some((arg) => gitOptionIs(arg, '--staged', 'S', 's'));
+  return sub === 'checkout' && (c.args.includes('--') || c.args.slice(gitSubcommandIndex(c) + 1).some(namesOmcPath));
+}
+
+/**
+ * Whether a git option is the long option `longName`, or an unambiguous prefix of it as git reads it (at least three characters), or a
+ * short cluster that holds `letter` before any of `valueLetters` (`-qW` holds W; `-sS` does not, since -s takes S as its value).
+ */
+function gitOptionIs(arg, longName, letter, valueLetters = '') {
+  if (arg.startsWith('--')) {
+    const name = arg.split('=')[0];
+    return name.length >= 3 && longName.startsWith(name);
+  }
+  if (!/^-[^-]/.test(arg)) return false;
+  // git reads a short cluster from the left: a letter that takes a value ends the flags, so a letter inside that value is not a flag
+  for (const c of arg.slice(1)) {
+    if (c === letter) return true;
+    if (valueLetters.includes(c)) return false;
+  }
+  return false;
+}
+
+/** Whether a git option reads its pathspecs from a file (`--pathspec-from-file`, or a prefix of it), so the guard cannot read them. */
+function readsPathspecFile(arg) {
+  const name = arg.split('=')[0];
+  return arg.startsWith('--') && name.length >= 3 && '--pathspec-from-file'.startsWith(name);
+}
+
+/** The pathspecs of a git command: its words after the subcommand, without options and the `--` separator. */
+function gitPathspecs(c) {
+  return c.args.slice(gitSubcommandIndex(c) + 1).filter((arg) => arg !== '--' && !arg.startsWith('-'));
+}
+
+/** Whether a command writes a file: a write verb, a download that saves a file, a git restore, or a redirection to a file. */
 function isWrite(c) {
-  return WRITE_VERBS.has(c.verb) || c.targets.some(isFileRedirection);
+  return WRITE_VERBS.has(c.verb) || downloadWrites(c) || gitRestores(c) || c.targets.some(isFileRedirection);
 }
 
 /** A redirection that writes a file (`>`, `>>`, `>|`, `&>`). A redirection to a descriptor (`>&1`, `2>&1`, `>&-`) or to /dev/null writes none. */
@@ -348,7 +643,8 @@ function shellScope(command, commands, baseDir) {
  * guard cannot read is resolved as written, so a literal journal path with a variable file name still names the journal.
  */
 function shellCandidates(command, commands, dirs, powershell) {
-  const values = [...commands.flatMap((c) => c.values), ...shellTokens(command)];
+  // The operand of each curl or wget option is read as its parser reads it, so a glued operand (`-o.omc/x`, `-sD<file>`, `-P<dir>`) names its file.
+  const values = [...commands.flatMap((c) => (DOWNLOAD_VERBS.has(c.verb) ? [...c.values, ...downloadOptionValues(c)] : c.values)), ...shellTokens(command)];
   const paths = [];
   for (const value of values) {
     const text = powershell ? value.replace(/\\/g, '/') : value;
@@ -547,19 +843,19 @@ function mentionsJournal(paths, effectsDir, enabled, always) {
 /**
  * Whether a simple command may run in a call that names a journal root while no effect state exists. It may read or remove, and it may
  * move a path out of a root; its redirections and the destination of a move must not name a root or lie below the journal. Any command
- * that writes a file (a write verb, or find or xargs given one, or given a move) is refused. A path is read from each directory the call
+ * that writes a file (a write verb, a download that saves a file, a git restore, or find or xargs given one or a move) is refused. A path is read from each directory the call
  * runs in; a path that cannot be read is refused when its text names the state (`STATE_TEXT`).
  */
 function leavesJournalRootsAlone(c, dirs, effectsDir) {
   const roots = journalRoots(effectsDir);
   const effects = resolve(effectsDir);
   const movesOrWrites = (word) => WRITE_VERBS.has(commandName(word)) || MOVE_VERBS.has(commandName(word));
-  if (WRITE_VERBS.has(c.verb) || ((c.verb === 'find' || c.verb === 'xargs') && c.args.some(movesOrWrites))) return false;
+  if (WRITE_VERBS.has(c.verb) || downloadWrites(c) || ((c.verb === 'find' || c.verb === 'xargs') && c.args.some(movesOrWrites))) return false;
   // Only the destination of a move is checked: a source that is a journal root leaves it, which is what this allows.
   const destination = MOVE_VERBS.has(c.verb) ? moveOperands(c.args).destination : undefined;
   const moved = destination === undefined ? [] : [destination];
   const written = c.targets.filter(isFileRedirection).map((target) => target.value);
-  return [...moved, ...written].every((value) =>
+  const movedOrWritten = [...moved, ...written].every((value) =>
     dirs.every((dir) => {
       const text = readWord(value, dir);
       if (text === undefined) return !STATE_TEXT.test(value);
@@ -567,6 +863,103 @@ function leavesJournalRootsAlone(c, dirs, effectsDir) {
       return !roots.has(target) && !isWithin(effects, target);
     }),
   );
+  // A git restore that may reach a journal root, a record or a directory that holds one is not clear (restoreMayReachJournal).
+  const restoresClear = !restoreMayReachJournal(c, dirs, effectsDir);
+  return movedOrWritten && restoresClear;
+}
+
+/**
+ * Whether a git command may restore or check out a file that holds a journal root or record: a `git restore` or `git checkout` whose
+ * pathspec names a root, a record below the journal, or a directory that holds a root (`git restore .`); a magic pathspec (`:/`) or a
+ * pathspec file, which reach the roots whatever they name; or a pathspec that cannot be read while it names the state. A `git restore
+ * --staged` without `--worktree` writes only the index, so it is not one. The pathspecs of a `git checkout` are read by checkoutPathspecs.
+ */
+function restoreMayReachJournal(c, dirs, effectsDir) {
+  const subcommand = c.verb === 'git' ? c.args[gitSubcommandIndex(c)] : undefined;
+  if (subcommand !== 'checkout' && !gitRestores(c)) return false;
+  if (c.args.some(readsPathspecFile)) return true;
+  const roots = journalRoots(effectsDir);
+  const effects = resolve(effectsDir);
+  const pathspecs = subcommand === 'checkout' ? checkoutPathspecs(c, dirs, effectsDir) : gitPathspecs(c);
+  return pathspecs.some((value) => value.startsWith(':') || dirs.some((dir) => {
+    const text = readWord(value, dir);
+    if (text === undefined) return STATE_TEXT.test(value) || hasGlobOutsideBraces(value);
+    if (GLOB_CHARS.test(text)) return globMayReachJournal(text, dir, roots, effects);
+    return pathHitsJournal(resolve(dir, text), roots, effects);
+  }));
+}
+
+/** Whether a path is a journal root, a record below the journal, or a directory that holds a root or lies in the journal. */
+function pathHitsJournal(target, roots, effects) {
+  return roots.has(target) || isWithin(effects, target) || [...roots].some((root) => isWithin(target, root));
+}
+
+/**
+ * Whether a pathspec with a glob (`*`, `?`, `[`) may reach the journal. Git expands the glob in the directory that holds the pathspec's
+ * stable prefix, so the pathspec is clear only when that directory is clear and no `..` segment leaves it. A last segment with a literal
+ * extension that no journal file has (`*.ts`) names no journal file, whatever the glob before the dot, so it is clear.
+ */
+function globMayReachJournal(text, dir, roots, effects) {
+  if (text.split(/[\\/]/).includes('..')) return true;
+  const extension = /\.([a-z0-9]+)$/i.exec(text.split(/[\\/]/).pop())?.[1].toLowerCase();
+  if (extension !== undefined && !JOURNAL_EXTENSIONS.has(extension)) return false;
+  const stable = text.slice(0, text.search(GLOB_CHARS));
+  return pathHitsJournal(resolve(dir, stable.replace(/[^\\/]*$/, '')), roots, effects);
+}
+
+const GLOB_CHARS = /[*?[]/;
+/** The extensions of the journal's files: a record is `<sha256>.json` and its lock is that name with `.lock`. */
+const JOURNAL_EXTENSIONS = new Set(['json', 'lock']);
+
+/** A simple `${NAME}` or `${NAME[index]}` part, matched at the position after its `${`. */
+const SIMPLE_PART = /[A-Za-z_]\w*(?:\[[\w@*]+\])?\}/y;
+
+/**
+ * Whether a word that holds an expansion has a glob character outside its simple `${NAME}` and `${NAME[index]}` parts. The value of such a
+ * part names a variable, so its characters are not the word's. Any other `${...}` (`${X:-*}`, `${X-*.json}`, a nested `${A:-${B:-*}}`) is
+ * scanned as ordinary text, so a glob in it counts. An unclosed `${` leaves the rest of the word to the check. The scan is linear in the
+ * length of the word. A `$(...)` is not skipped: the shell runs it and globs its output, so its glob counts.
+ */
+function hasGlobOutsideBraces(value) {
+  let from = 0;
+  for (;;) {
+    const open = value.indexOf('${', from);
+    if (open === -1) return GLOB_CHARS.test(value.slice(from));
+    if (GLOB_CHARS.test(value.slice(from, open))) return true;
+    SIMPLE_PART.lastIndex = open + 2;
+    from = SIMPLE_PART.test(value) ? SIMPLE_PART.lastIndex : open + 2;
+  }
+}
+
+/**
+ * The pathspecs of a `git checkout`. The words after `--` are paths. Otherwise `-b`, `-B` and `--orphan` take a new branch name, and the
+ * first positional word is a revision (`HEAD`, `main`) unless it is a path (isCheckoutPath); every later positional word is a path.
+ */
+function checkoutPathspecs(c, dirs, effectsDir) {
+  const rest = c.args.slice(gitSubcommandIndex(c) + 1);
+  const dashes = rest.indexOf('--');
+  if (dashes !== -1) return rest.slice(dashes + 1);
+  const branch = rest.findIndex((arg) => arg === '-b' || arg === '-B' || arg === '--orphan');
+  const named = branch === -1 ? rest : rest.filter((_, k) => k !== branch && k !== branch + 1);
+  const words = named.filter((arg) => !arg.startsWith('-'));
+  if (words.length === 0) return [];
+  return isCheckoutPath(words[0], dirs, effectsDir) ? words : words.slice(1);
+}
+
+/**
+ * Whether the first positional word of a checkout is a path rather than a revision: `.`, a magic `:` pathspec, a glob (no branch name has one), or a word that names an
+ * existing path, a journal directory or record, or a directory that holds a journal root.
+ */
+function isCheckoutPath(word, dirs, effectsDir) {
+  if (word === '.' || word.startsWith(':') || GLOB_CHARS.test(word)) return true;
+  const effects = resolve(effectsDir);
+  const roots = journalRoots(effectsDir);
+  return dirs.some((dir) => {
+    const text = readWord(word, dir);
+    if (text === undefined) return STATE_TEXT.test(word);
+    const target = resolve(dir, text);
+    return existsSync(target) || isWithin(effects, target) || [...roots].some((root) => target === root || isWithin(target, root));
+  });
 }
 
 /**
@@ -692,6 +1085,9 @@ function journalWriteReason(toolName, toolInput, effectsDir, baseDir, enabled, a
     if (mentionsJournal(shellPaths, effectsDir, enabled, always) && writes) {
       return `[EFFECT GUARD] this ${toolName} call can replace or remove an effect journal record under ${effectsDir}. Only effect_commit writes the journal.`;
     }
+    if (enabled && shellCommands.some((c) => restoreMayReachJournal(c, shellDirs, effectsDir))) {
+      return `[EFFECT GUARD] this ${toolName} call restores paths that may hold an effect journal record under ${effectsDir}. Only effect_commit writes the journal.`;
+    }
     const roots = journalRoots(effectsDir);
     if (always && !enabled && writes && shellPaths.some((path) => roots.has(path)) && (shellCommands.length === 0 || !shellCommands.every((c) => leavesJournalRootsAlone(c, shellDirs, effectsDir)))) {
       return `[EFFECT GUARD] this ${toolName} call writes into ${effectsDir} or the .omc that holds it, and no effect state exists. Without state only a removal, or a move out of those paths, passes, so a first journal record cannot be forged.`;
@@ -724,7 +1120,7 @@ function policyTargetReason(toolName, toolInput, rulesPath, baseDir) {
     return undefined;
   }
   if (SHELL_TOOLS.has(toolName) && typeof input.command === 'string' && targetName !== EFFECT_ACCEPT_RULES_FILE) {
-    if (input.command.toLowerCase().includes(targetName) && hasWriteVerb(toolName, input.command)) {
+    if (input.command.toLowerCase().includes(targetName) && (hasWriteVerb(toolName, input.command) || commandsOf(input.command, toolName === 'PowerShell').some(isWrite))) {
       return `[EFFECT GUARD] this ${toolName} call can replace or remove the target of ${EFFECT_ACCEPT_RULES_FILE}. The effect rules file is owner-managed.`;
     }
   }

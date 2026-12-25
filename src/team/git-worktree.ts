@@ -1012,6 +1012,7 @@ export function removeWorkerWorktree(
     if (preserving) {
       const snapshot = preserveDirtyWorktree(wtPath, {
         commonDirOf: gitRoot,
+        workTreeRoot: true,
         maxBytes: preserveMaxBytesFromEnv(process.env.OMC_PRESERVE_MAX_BYTES),
       });
       if (preserveMode === 'require' && !snapshot.snapshotComplete) {
