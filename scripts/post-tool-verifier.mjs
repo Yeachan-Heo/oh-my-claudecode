@@ -220,10 +220,12 @@ const distDir = join(__dirname, '..', 'dist', 'hooks', 'notepad');
 
 // Try to import notepad functions (may fail if not built)
 let addWorkingMemoryEntry = null;
+let addPriorityNote = null;
 if (!HOOK_DISABLED) {
   try {
     const notepadModule = await import(pathToFileURL(join(distDir, 'index.js')).href);
     addWorkingMemoryEntry = notepadModule.addWorkingMemoryEntry;
+    addPriorityNote = notepadModule.addPriorityNote;
   } catch {
     // Notepad module not available - remember tags will be silently ignored
   }
@@ -1042,7 +1044,7 @@ function framedAgentText(text, source) {
  * so agent output never replaces it.
  */
 function processRememberTags(output, directory, source) {
-  if (!addWorkingMemoryEntry) {
+  if (!addWorkingMemoryEntry || !addPriorityNote) {
     return; // Notepad module not available
   }
 
@@ -1057,7 +1059,7 @@ function processRememberTags(output, directory, source) {
     const content = match[1].trim();
     if (content) {
       try {
-        addWorkingMemoryEntry(directory, framedAgentText(content, source));
+        addPriorityNote(directory, framedAgentText(content, source));
       } catch {}
     }
   }

@@ -296,6 +296,45 @@ export function setPriorityContext(
 }
 
 /**
+ * Add an agent note to the end of Priority Context without replacing the user's text. The section stays within
+ * priorityMaxChars; a note that does not fit goes to MANUAL, so nothing is dropped.
+ */
+export function addPriorityNote(
+  directory: string,
+  content: string,
+  config: NotepadConfig = DEFAULT_CONFIG,
+): boolean {
+  if (!existsSync(getNotepadPath(directory))) {
+    if (!initNotepad(directory)) {
+      return false;
+    }
+  }
+
+  const notepadPath = getNotepadPath(directory);
+  const note = keepInsideNote(content.trim());
+
+  try {
+    const appended = withFileLockSync(lockPathFor(notepadPath), () => {
+      const section = findSection(readFileSync(notepadPath, "utf-8"), PRIORITY_HEADER);
+      if (!section) {
+        return false;
+      }
+
+      const next = section.body ? `${section.body}${section.eol}${note}` : note;
+      if (next.length > config.priorityMaxChars) {
+        return false;
+      }
+
+      atomicWriteFileSync(notepadPath, section.replace(next));
+      return true;
+    }, { timeoutMs: 5000 });
+    return appended || addManualEntry(directory, content);
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Add entry to Working Memory with timestamp
  */
 export function addWorkingMemoryEntry(
