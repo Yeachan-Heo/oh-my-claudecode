@@ -531,6 +531,31 @@ export function resolveWorkerSandboxMode(config: Pick<WorkerLaunchConfig, 'sandb
   return 'workspace-write';
 }
 
+/**
+ * Refuses a Codex worker that would run in a worktree under a sandbox while a flow needs the worker's own git writes:
+ * the PR flow (the worker pushes and opens its pull request) and the stacked base (the worker commits when it finishes).
+ * The sandbox denies those writes, so the work would stay uncommitted. Auto-merge alone is fine: the leader commits the
+ * worker's leftovers.
+ */
+export function assertSandboxAllowsWorktreeFlow(input: {
+  agentType: CliAgentType;
+  sandboxMode: string | undefined;
+  hasWorktree: boolean;
+  prFlow: boolean;
+  stackBase: boolean;
+}): void {
+  if (input.agentType !== 'codex' || !input.sandboxMode?.trim() || !input.hasWorktree) return;
+  const flows: string[] = [];
+  if (input.prFlow) flows.push('OMC_TEAM_PR_FLOW=1');
+  if (input.stackBase) flows.push('OMC_TEAM_STACK_BASE=1');
+  if (flows.length === 0) return;
+  throw new Error(
+    `OMC_SANDBOX_MODE=${input.sandboxMode.trim()} cannot run a worktree worker under ${flows.join(' and ')}: ` +
+      'the sandbox denies the worker the git writes that flow needs (commit, push, pull request), so its work would stay uncommitted. ' +
+      `Unset OMC_SANDBOX_MODE, or unset ${flows.join(' and ')}; auto-merge alone is allowed.`,
+  );
+}
+
 /** Whether `path` is `dir` or lies under it, compared by real path so a symlinked root such as macOS /var matches. */
 function isInsideDir(path: string, dir: string): boolean {
   const target = realpathOfNearestAncestor(path);

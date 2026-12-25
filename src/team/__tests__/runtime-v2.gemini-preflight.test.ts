@@ -88,6 +88,7 @@ vi.mock('../tmux-session.js', async importOriginal => ({
 }));
 
 vi.mock('../model-contract.js', async (importOriginal) => ({
+  assertSandboxAllowsWorktreeFlow: vi.fn(),
   buildWorkerArgv: modelContractMocks.buildWorkerArgv,
   resolveValidatedBinaryPath: modelContractMocks.resolveValidatedBinaryPath,
   clearResolvedPathCache: modelContractMocks.clearResolvedPathCache,

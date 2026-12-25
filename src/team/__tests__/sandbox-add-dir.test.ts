@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { buildLaunchArgs } from '../model-contract.js';
+import { assertSandboxAllowsWorktreeFlow, buildLaunchArgs } from '../model-contract.js';
 import { teamStateRoot } from '../state-paths.js';
 
 const git = (cwd: string, ...args: string[]) =>
@@ -56,5 +56,37 @@ describe('workspace-write Codex workers', () => {
     symlinkSync(outside, join(repo, '.omc'));
     expect(buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: repo, leaderCwd: repo, sandboxMode: 'workspace-write' }))
       .toEqual([...WORKSPACE_WRITE, '--add-dir', teamStateRoot(repo, 't')]);
+  });
+});
+
+describe('assertSandboxAllowsWorktreeFlow', () => {
+  const sandboxed = { agentType: 'codex' as const, sandboxMode: 'workspace-write', hasWorktree: true, prFlow: false, stackBase: false };
+
+  const allowed: Array<[string, Partial<typeof sandboxed>]> = [
+    ['no sandbox', { sandboxMode: undefined, prFlow: true, stackBase: true }],
+    ['a blank sandbox', { sandboxMode: '  ', prFlow: true, stackBase: true }],
+    ['no worktree', { hasWorktree: false, prFlow: true, stackBase: true }],
+    ['both switches off, so auto-merge alone', {}],
+    ['a non-Codex worker', { agentType: 'claude' as const, prFlow: true, stackBase: true }],
+  ];
+  it.each(allowed)('allows %s', (_label, override) => {
+    expect(() => assertSandboxAllowsWorktreeFlow({ ...sandboxed, ...override })).not.toThrow();
+  });
+
+  it('refuses the PR flow under a sandbox and names both switches', () => {
+    expect(() => assertSandboxAllowsWorktreeFlow({ ...sandboxed, prFlow: true }))
+      .toThrow('OMC_SANDBOX_MODE=workspace-write cannot run a worktree worker under OMC_TEAM_PR_FLOW=1');
+  });
+
+  it('refuses the stacked base under a sandbox', () => {
+    expect(() => assertSandboxAllowsWorktreeFlow({ ...sandboxed, stackBase: true }))
+      .toThrow('cannot run a worktree worker under OMC_TEAM_STACK_BASE=1');
+  });
+
+  it('refuses both switches together and says what to unset', () => {
+    expect(() => assertSandboxAllowsWorktreeFlow({ ...sandboxed, prFlow: true, stackBase: true }))
+      .toThrow('under OMC_TEAM_PR_FLOW=1 and OMC_TEAM_STACK_BASE=1: ');
+    expect(() => assertSandboxAllowsWorktreeFlow({ ...sandboxed, prFlow: true, stackBase: true }))
+      .toThrow('Unset OMC_SANDBOX_MODE, or unset OMC_TEAM_PR_FLOW=1 and OMC_TEAM_STACK_BASE=1; auto-merge alone is allowed.');
   });
 });

@@ -160,6 +160,7 @@ const workerLaunchMocks = vi.hoisted(() => ({
 }));
 
 vi.mock('../model-contract.js', async (importOriginal) => ({
+  assertSandboxAllowsWorktreeFlow: vi.fn(),
   buildWorkerArgv: modelContractMocks.buildWorkerArgv,
   clearResolvedPathCache: modelContractMocks.clearResolvedPathCache,
   resolveValidatedBinaryPath: modelContractMocks.resolveValidatedBinaryPath,
@@ -970,13 +971,13 @@ describe('scaleUp launch config', () => {
       'codex',
       [{ subject: 'demo', description: 'demo task' }],
       cwd,
-      { OMC_TEAM_SCALING_ENABLED: '1' } as NodeJS.ProcessEnv,
+      { OMC_TEAM_SCALING_ENABLED: '1', OMC_SANDBOX_MODE: 'workspace-write' } as NodeJS.ProcessEnv,
     );
 
     expect(result).toMatchObject({ ok: true, newWorkerCount: 1 });
     expect(modelContractMocks.buildWorkerArgv).toHaveBeenCalledWith(
       'codex',
-      expect.objectContaining({ leaderCwd: expect.any(String) }),
+      expect.objectContaining({ leaderCwd: cwd, sandboxMode: 'workspace-write' }),
     );
   });
 

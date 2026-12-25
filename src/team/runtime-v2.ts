@@ -126,6 +126,7 @@ import {
   resolveContainerRuntimeBinary,
   resolveDefaultWorkerModel,
   resolveExternalModelsDefaults,
+  assertSandboxAllowsWorktreeFlow,
 } from "./model-contract.js";
 import {
   containerForwardedEnv,
@@ -8295,6 +8296,16 @@ export function resolveTeamStartupPlan(
     worktreeMode === "disabled" ? ("single" as const) : ("worktree" as const);
 
   const agentTypes = config.agentTypes as CliAgentType[];
+  // A sandboxed Codex worker cannot commit or push, so a flow that needs those writes must not start with one.
+  for (const agentType of agentTypes) {
+    assertSandboxAllowsWorktreeFlow({
+      agentType,
+      sandboxMode: process.env.OMC_SANDBOX_MODE,
+      hasWorktree: workspaceMode === "worktree",
+      prFlow,
+      stackBase: isStackBaseEnabled(),
+    });
+  }
   const externalModelsDefaults = resolveExternalModelsDefaults(
     pluginCfg.externalModels?.defaults,
     deps.env,

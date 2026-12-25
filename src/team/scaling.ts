@@ -26,6 +26,7 @@ import {
   resolveValidatedBinaryPath,
   validateWorkerLaunchDescriptor,
   hostLaunchBinary,
+  assertSandboxAllowsWorktreeFlow,
   type CliAgentType,
 } from "./model-contract.js";
 import {
@@ -1326,6 +1327,14 @@ export async function scaleUpOwned(
             clearResolvedPathCache();
             launchBinary = resolveValidatedBinaryPath(workerAgentType);
             launchAttestation = attestWorkerBinary(workerAgentType, hostLaunchBinary(launchBinary, env));
+            // Refused before any worktree or argv is built: a sandboxed Codex worker cannot commit or push for the flow.
+            assertSandboxAllowsWorktreeFlow({
+              agentType: workerAgentType,
+              sandboxMode: env.OMC_SANDBOX_MODE,
+              hasWorktree: worktreeMode !== "disabled",
+              prFlow: config.pr_flow_base_branch !== undefined,
+              stackBase: config.stack_base === true,
+            });
           } catch (error) {
             return await rollbackScaleUp(
               `Failed strict provider preflight for ${workerName} (${workerAgentType}): ${error instanceof Error ? error.message : String(error)}`,
