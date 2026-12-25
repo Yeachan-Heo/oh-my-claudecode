@@ -61,6 +61,7 @@ function runHook(
   payload: Record<string, unknown>,
   enableTools?: string,
   disableTools?: string,
+  redactOutput?: string,
 ): string {
   const env: NodeJS.ProcessEnv = { ...process.env };
   for (const key of Object.keys(env)) {
@@ -70,6 +71,7 @@ function runHook(
   Object.assign(env, { HOME: home, USERPROFILE: home, OMC_HOME: join(sb.root, "omc-home") });
   if (enableTools !== undefined) env.OMC_ENABLE_TOOLS = enableTools;
   if (disableTools !== undefined) env.OMC_DISABLE_TOOLS = disableTools;
+  if (redactOutput !== undefined) env.OMC_REDACT_TOOL_OUTPUT = redactOutput;
   const result = spawnSync(process.execPath, [join(sb.hooks, hook)], {
     input: JSON.stringify({ cwd: sb.cwd, ...payload }),
     env,
@@ -96,7 +98,7 @@ describe("post-tool-use template with stored secrets", () => {
   it("replaces a tool result that holds a stored value, in the verifier's field", () => {
     const sb = sandbox();
     const out = JSON.parse(
-      runHook(sb, "post-tool-use.mjs", { tool_name: "Bash", tool_input: { command: "env" }, tool_response: `token=${SECRET} ok` }, "secrets"),
+      runHook(sb, "post-tool-use.mjs", { tool_name: "Bash", tool_input: { command: "env" }, tool_response: `token=${SECRET} ok` }, "secrets", undefined, "0"),
     );
     expect(out.hookSpecificOutput).toEqual({ hookEventName: "PostToolUse", updatedToolOutput: `token=${MASK} ok` });
     expect(filesHoldingSecret(sb.root)).toEqual([]);
@@ -119,8 +121,15 @@ describe("post-tool-use template with stored secrets", () => {
 
   it("answers as before when the secrets group is off", () => {
     const sb = sandbox();
-    const out = runHook(sb, "post-tool-use.mjs", { tool_name: "Bash", tool_response: `token=${SECRET}` });
+    const out = runHook(sb, "post-tool-use.mjs", { tool_name: "Bash", tool_response: `token=${SECRET}` }, undefined, undefined, "0");
     expect(JSON.parse(out)).toEqual(DEV_ANSWER);
+  });
+
+  it("masks the credential patterns by default when the secrets group is off", () => {
+    const sb = sandbox();
+    const out = runHook(sb, "post-tool-use.mjs", { tool_name: "Bash", tool_response: "token=sk-live-abcdef123456" });
+    expect(out).not.toContain("abcdef123456");
+    expect(JSON.parse(out).hookSpecificOutput.updatedToolOutput).toBe("token=sk-***");
   });
 
   it("withholds the result when secret-literals.mjs is not copied beside the hook", () => {
@@ -147,7 +156,7 @@ describe("post-tool-use template with stored secrets", () => {
 
   it("answers as before with the secrets group disabled when secret-literals.mjs is not copied beside the hook", () => {
     const sb = sandbox({ omitSecretLiterals: true });
-    const out = runHook(sb, "post-tool-use.mjs", { tool_name: "Bash", tool_response: `token=${SECRET}` }, "secrets", "secrets");
+    const out = runHook(sb, "post-tool-use.mjs", { tool_name: "Bash", tool_response: `token=${SECRET}` }, "secrets", "secrets", "0");
     expect(JSON.parse(out)).toEqual(DEV_ANSWER);
   });
 });

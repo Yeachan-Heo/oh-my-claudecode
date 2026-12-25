@@ -35,6 +35,7 @@ import {
   resolveExpiry,
 } from '../hooks/project-memory/directive-lifecycle.js';
 import { mergeProjectMemory } from '../lib/project-memory-merge.js';
+import { maskForStorage } from '../../scripts/lib/tool-output-redact.mjs';
 import { guardWikiRoot } from './wiki-root.js';
 import { ToolDefinition } from './types.js';
 
@@ -127,7 +128,8 @@ export const projectMemoryWriteTool: ToolDefinition<{
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
   },
   handler: async (args) => {
-    const { memory, merge = false, workingDirectory } = args;
+    const { merge = false, workingDirectory } = args;
+    const memory = maskForStorage(args.memory);
 
     try {
       const root = memoryRootOf(workingDirectory);
@@ -207,7 +209,9 @@ export const projectMemoryAddDirectiveTool: ToolDefinition<{
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
   },
   handler: async (args) => {
-    const { directive, context = '', priority = 'normal', ttl, expiresAt, workingDirectory } = args;
+    const { priority = 'normal', ttl, expiresAt, workingDirectory } = args;
+    const directive = maskForStorage(args.directive);
+    const context = maskForStorage(args.context ?? '');
 
     try {
       const root = memoryRootOf(workingDirectory);

@@ -51,7 +51,7 @@ function hookEnv(home, extra = {}) {
     CLAUDE_PLUGIN_ROOT: '',
     DISABLE_OMC: '',
     OMC_SKIP_HOOKS: '',
-    OMC_REDACT_TOOL_OUTPUT: '',
+    OMC_REDACT_TOOL_OUTPUT: '0',
     OMC_COMPUTER: '',
     ...extra,
   };
@@ -319,7 +319,7 @@ describe('computer observation failure (composeToolOutput, OMC_COMPUTER=1)', () 
     const unreadable = { get content() { throw new Error('unreadable'); } };
     const saved = { OMC_COMPUTER: process.env.OMC_COMPUTER, OMC_REDACT_TOOL_OUTPUT: process.env.OMC_REDACT_TOOL_OUTPUT };
     process.env.OMC_COMPUTER = '1';
-    process.env.OMC_REDACT_TOOL_OUTPUT = '';
+    process.env.OMC_REDACT_TOOL_OUTPUT = '0';
     try {
       const out = composeToolOutput({ tool_name: CUA_TREE, tool_response: unreadable }, 'tree');
       expect(out.updatedToolOutput).toBeUndefined();

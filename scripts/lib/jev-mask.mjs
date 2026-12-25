@@ -548,8 +548,84 @@ export function derivedFormSource(form) {
 // The narrow profile: credential shapes that are certain by their form. Unlike maskSecrets it has no long-string rule, no rule for
 // field names in other languages, no keyword assignment rule and no rule for names that are not environment names. No rule matches
 // across a line end, so a text cut after a line end masks the same as the whole text (the tool-result masker scans long results in parts).
+// The uppercase assignment (`NAME=value`) of a credential name: a name in capitals that holds KEY, TOKEN, SECRET, PASSWORD, PASSWD or
+// CREDENTIAL, or ends in _PASS or _PWD (`API_KEY_PROD`, `DB_PASSWORD`). It counts after a line start, a space or a `;`, so `export`, `-e`
+// and `env` count through the space before the name. The value is a quoted string (read to its closing quote, an escaped `\"` too, or
+// to the end of the line when none closes) or a word read to the next whitespace; a trailing `;`, `,`, `)`, `}`, `]` or `"` stays
+// visible. A value stays when it is empty, when it is a reference or a placeholder as a whole (`$X`, `${...}`, `$(...)`, `<...>`), or
+// when it is a number at a counter name (*_TOKENS, *_LIMIT, *_COUNT, *_GATE, *_TTL, *_TIMEOUT). No other value is kept.
+const UPPER_ASSIGNMENT = /(?<![^\s;])([A-Z0-9_]+)=/g;
+const UPPER_SECRET_NAME = /^[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)[A-Z0-9_]*$|^[A-Z0-9_]*_(?:PASS|PWD)$/;
+const COUNTER_NAME = /_(?:TOKENS|LIMIT|COUNT|GATE|TTL|TIMEOUT)$/;
+const KEPT_VALUE = /^(?:\$[A-Za-z_][A-Za-z0-9_]*|\$\{[^}]*\}|\$\([^)]*\)|<[^<>]*>)$/;
+const TRAILING_PUNCTUATION = ';,)}]"';
+// A switch value stays under any name: 0, 1, true, false, on, off, yes, no in any case.
+const SWITCH_VALUE = /^(?:0|1|true|false|on|off|yes|no)$/i;
+// The index of the closing quote of a value that opens at `from` on this line: a quote that no backslash precedes, or a `\"` (or `\'`)
+// when the value opened with one (`escaped`). -1 when the line ends first.
+function closingQuote(source, from, quote, escaped) {
+  for (let k = from; k < source.length && source[k] !== '\n' && source[k] !== '\r'; k += 1) {
+    if (escaped ? source[k] === '\\' && source[k + 1] === quote : source[k] === quote && source[k - 1] !== '\\') return k;
+  }
+  return -1;
+}
+// The end of a reference or placeholder that holds spaces (`$(cat x)`, `<your key>`) when it closes on this line within 256 characters and
+// stands as a whole value (a space, a line end or a trailing punctuation follows it), or -1.
+function referenceEnd(source, start) {
+  const opener = source[start] === '$' ? source[start + 1] : source[start];
+  const closer = opener === '(' ? ')' : opener === '{' ? '}' : opener === '<' ? '>' : '';
+  if (!closer) return -1;
+  const stop = Math.min(source.length, start + 256);
+  for (let k = start + 1; k < stop && source[k] !== '\n' && source[k] !== '\r'; k += 1) {
+    if (source[k] !== closer) continue;
+    const end = k + 1;
+    return KEPT_VALUE.test(source.slice(start, end)) && (end === source.length || /[\s;,)}\]"]/.test(source[end])) ? end : -1;
+  }
+  return -1;
+}
+function uppercaseAssignmentParts(source) {
+  const parts = [];
+  UPPER_ASSIGNMENT.lastIndex = 0;
+  let match;
+  while ((match = UPPER_ASSIGNMENT.exec(source)) !== null) {
+    const name = match[1];
+    const start = UPPER_ASSIGNMENT.lastIndex;
+    if (!UPPER_SECRET_NAME.test(name)) continue;
+    // A command substitution that starts the value (`SESSION_KEY=$(cat f)`) is code, not a secret: it stays as it is.
+    if (source[start] === '$' && source[start + 1] === '(') continue;
+    const first = source[start];
+    const escaped = first === '\\' && (source[start + 1] === '"' || source[start + 1] === "'");
+    const quoted = first === '"' || first === "'" || escaped;
+    const close = quoted ? closingQuote(source, escaped ? start + 2 : start + 1, escaped ? source[start + 1] : first, escaped) : -1;
+    let from = start;
+    let to;
+    let end;
+    if (close >= 0) {
+      from = escaped ? start + 2 : start + 1;
+      to = close;
+      end = close + (escaped ? 2 : 1);
+    } else {
+      end = start;
+      while (end < source.length && !/\s/.test(source[end])) end += 1;
+      const spanEnd = KEPT_VALUE.test(source.slice(start, end)) ? end : referenceEnd(source, start);
+      if (spanEnd >= 0) {
+        UPPER_ASSIGNMENT.lastIndex = spanEnd;
+        continue;
+      }
+      to = end;
+      while (to > start && TRAILING_PUNCTUATION.includes(source[to - 1])) to -= 1;
+    }
+    UPPER_ASSIGNMENT.lastIndex = end;
+    const value = source.slice(from, to);
+    if (value === '' || KEPT_VALUE.test(value) || SWITCH_VALUE.test(value) || (COUNTER_NAME.test(name) && /^\d+$/.test(value))) continue;
+    parts.push([from, to, '***']);
+  }
+  return parts;
+}
+
 const HIGH_CONFIDENCE_RULES = [
   [urlPasswordParts],
+  [uppercaseAssignmentParts],
   [/((?:authorization|proxy-authorization)(?:["'][ \t]*:[ \t]*["']?|[ \t]*:[ \t]*(?:["'][ \t]*(?=(?:bearer|basic|token)[ \t]+))?)(?:(?:bearer|basic|token)[ \t]*)?)[^\s"']+/gi],
   [/((?:authorization|proxy-authorization)(?:["'][ \t]*:[ \t]*["']?|[ \t]*:[ \t]*(?:["'][ \t]*(?=[A-Za-z][A-Za-z0-9._-]*[ \t]+))?))(?!(?:bearer|basic|token)[ \t])(?:[A-Za-z][A-Za-z0-9._-]*[ \t]+[A-Za-z][A-Za-z0-9_-]*=[^\r\n]*|[A-Za-z][A-Za-z0-9._-]*[ \t]+[^\s"']+)/gi],
   [/((?:set-)?cookie(?:["'][ \t]*:[ \t]*["']?|[ \t]*:[ \t]*))[^\r\n"']+/gi],

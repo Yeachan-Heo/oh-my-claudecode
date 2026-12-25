@@ -7,6 +7,7 @@ import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 import { scanConflictLines } from './lib/conflict-scan.mjs';
 import { isToolGroupEnabled } from './lib/tool-groups.mjs';
 import { escapeIdentifier } from './lib/context-text-sanitize.mjs';
+import { MASKED_WRITE_WARNING, redactToolResponse } from './lib/tool-output-redact.mjs';
 import { existsSync, readFileSync, mkdirSync, writeFileSync, unlinkSync, statSync } from 'fs';
 import { join, dirname, isAbsolute } from 'path';
 import { homedir } from 'os';
@@ -24,16 +25,14 @@ const { resolveSessionStatePathsForHook, resolveOmcStateRoot } = await import(pa
 
 // The stored secret values (secret-literals.mjs, read the way the PostToolUse verifier reads them). Without the file, with the store
 // empty or with the secrets group off, nothing is masked and the hook answers as it always did. With the group on and no usable
-// module, mask() throws and the caller withholds the result.
+// module, this throws and the caller withholds the result.
 async function loadSecretMask() {
   try {
     const { loadSecretLiterals, maskStoredSecretsIn } = await import(pathToFileURL(join(__dirname, 'lib', 'secret-literals.mjs')).href);
     const { literals, notice } = loadSecretLiterals();
     return { literals, notice, mask: (value) => maskStoredSecretsIn(value, literals) };
   } catch (error) {
-    if (isToolGroupEnabled('secrets', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) {
-      return { literals: [], notice: '', mask: () => { throw error; } };
-    }
+    if (isToolGroupEnabled('secrets', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) throw error;
     return { literals: [], notice: '', mask: (value) => value };
   }
 }
@@ -46,11 +45,6 @@ function withheldShape(toolName) {
   return isMcp ? [{ type: 'text', text: SECRET_MASK_WITHHELD }] : SECRET_MASK_WITHHELD;
 }
 
-// A replacement takes the shape the verifier sends (maskedValueOf in tool-output-redact.mjs): an MCP result is replaced by its content.
-function replacementShape(toolName, value) {
-  const isMcpContent = typeof toolName === 'string' && toolName.startsWith('mcp__') && value !== null && typeof value === 'object' && Array.isArray(value.content);
-  return isMcpContent ? value.content : value;
-}
 
 // Writes the answer. A masked result goes out as hookSpecificOutput.updatedToolOutput, the field the verifier uses; a store that cannot be
 // read goes out as a notice. Without either, the answer is the one the hook always wrote.
@@ -353,20 +347,26 @@ async function main() {
     const toolInput = data.tool_input || data.toolInput || {};
     // tool_response may be string or object — normalize to string for .includes() check
     const rawResponse = data.tool_response || data.toolOutput || '';
-    // The stored secret values are masked in the result, and so in the notes and the state written from it.
-    const secrets = await loadSecretMask();
-    let maskedResponse;
+    // The stored secret values and, unless OMC_REDACT_TOOL_OUTPUT=0, the credential patterns are masked, as the plugin masks a result.
+    // They are masked in the result, and so in the notes and the state written from it. An unusable store withholds the result.
+    const patterns = process.env.OMC_REDACT_TOOL_OUTPUT !== '0';
+    let secrets;
+    let redacted;
     try {
-      maskedResponse = secrets.mask(rawResponse);
+      secrets = await loadSecretMask();
+      redacted = redactToolResponse(toolName, rawResponse, { literals: secrets.literals, patterns });
     } catch {
-      // The result cannot be checked for stored values: it is withheld, and neither passed on nor written to the notes.
+      // The result cannot be checked for credentials: it is withheld, and neither passed on nor written to the notes.
       answerHook({ continue: true, suppressOutput: true }, undefined, withheldShape(toolName));
       return;
     }
+    const maskedResponse = redacted.value;
     const toolOutput = typeof maskedResponse === 'string' ? maskedResponse : JSON.stringify(maskedResponse);
-    const replacement = secrets.literals.length > 0 && JSON.stringify(maskedResponse) !== JSON.stringify(rawResponse)
-      ? replacementShape(toolName, maskedResponse)
-      : undefined;
+    const replacement = redacted.changed ? maskedResponse : undefined;
+    const redactNotice = redacted.changed && patterns
+      ? `[REDACT] Masked credential values (tokens, keys, passwords) in this output; to read it unmasked, start the session with OMC_REDACT_TOOL_OUTPUT=0. ${MASKED_WRITE_WARNING}`
+      : '';
+    const answerNotice = [secrets.notice, redactNotice].filter(Boolean).join('\n') || undefined;
     const directory = data.cwd || data.directory || process.cwd();
     const sessionId = data.session_id || data.sessionId || data.sessionid || '';
 
@@ -400,14 +400,14 @@ async function main() {
           project_path: directory,
         }, sessionId);
       }
-      answerHook({ continue: true, suppressOutput: true }, secrets.notice, replacement);
+      answerHook({ continue: true, suppressOutput: true }, answerNotice, replacement);
       return;
     }
 
     // Conflict hint for a Read (OMC_CONFLICT_HINT=1). Without the switch or a conflict the output stays as before.
     const conflictHint = secrets.mask(conflictHintFor(toolName, toolInput, directory));
     if (conflictHint) {
-      answerHook({ continue: true, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: conflictHint } }, secrets.notice, replacement);
+      answerHook({ continue: true, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: conflictHint } }, answerNotice, replacement);
       return;
     }
 
@@ -418,13 +418,13 @@ async function main() {
       toolName !== 'TaskCreate' &&
       toolName !== 'TaskUpdate'
     ) {
-      answerHook({ continue: true, suppressOutput: true }, secrets.notice, replacement);
+      answerHook({ continue: true, suppressOutput: true }, answerNotice, replacement);
       return;
     }
 
     // Check for remember tags
     if (!toolOutput.includes('<remember')) {
-      answerHook({ continue: true, suppressOutput: true }, secrets.notice, replacement);
+      answerHook({ continue: true, suppressOutput: true }, answerNotice, replacement);
       return;
     }
 
@@ -432,7 +432,7 @@ async function main() {
     const notepadPath = await initNotepad(directory);
     processRememberTags(toolOutput, notepadPath, toolName);
 
-    answerHook({ continue: true, suppressOutput: true }, secrets.notice, replacement);
+    answerHook({ continue: true, suppressOutput: true }, answerNotice, replacement);
   } catch (error) {
     console.log(JSON.stringify({ continue: true, suppressOutput: true }));
   }
