@@ -1588,17 +1588,6 @@ function destructiveLabel(tokens, inherited = new Map(), topLevel = false) {
     return LABELS.worktreeForce;
   }
 
-  if (!isSkipped(LABELS.checkoutForce) && subcommand === 'checkout' && containsForceFlag(optionsBeforeSeparator(args, ['-b', '-B', '--orphan', '--conflict'], ['--force', '--orphan', '--conflict']), ['b', 'B'])) {
-    return LABELS.checkoutForce;
-  }
-
-  if (subcommand === 'checkout' || subcommand === 'restore') {
-    const beforeSeparator = args.includes('--') ? args.slice(0, args.indexOf('--')) : args;
-    if (!isSkipped(LABELS.pathspecFromFile) && beforeSeparator.some((arg) => arg.startsWith('--') && fullLongOption(arg.split('=')[0], ['--pathspec-from-file']) === '--pathspec-from-file')) {
-      return LABELS.pathspecFromFile;
-    }
-  }
-
   if (subcommand === 'checkout' || subcommand === 'restore') {
     const separator = args.indexOf('--');
     const pathspecArgs = separator === -1 ? args : args.slice(separator + 1);
@@ -1631,6 +1620,18 @@ function destructiveLabel(tokens, inherited = new Map(), topLevel = false) {
           (pathspecs.every(excludesPath) && pathspecs.length > 0);
     if (refused) {
       return subcommand === 'checkout' ? LABELS.checkout : LABELS.restore;
+    }
+  }
+
+  // The new labels come after the label dev gives the same checkout or restore (git checkout -f . is checkout .).
+  if (!isSkipped(LABELS.checkoutForce) && subcommand === 'checkout' && containsForceFlag(optionsBeforeSeparator(args, ['-b', '-B', '--orphan', '--conflict'], ['--force', '--orphan', '--conflict']), ['b', 'B'])) {
+    return LABELS.checkoutForce;
+  }
+
+  if (subcommand === 'checkout' || subcommand === 'restore') {
+    const beforeSeparator = args.includes('--') ? args.slice(0, args.indexOf('--')) : args;
+    if (!isSkipped(LABELS.pathspecFromFile) && beforeSeparator.some((arg) => arg.startsWith('--') && fullLongOption(arg.split('=')[0], ['--pathspec-from-file']) === '--pathspec-from-file')) {
+      return LABELS.pathspecFromFile;
     }
   }
 
@@ -1679,46 +1680,64 @@ function destructiveCommandTargets(command, cwd) {
     const grouped = /[()|]/.test(command);
     let location = { dir: cwd, uncertain: false };
     let oversized = false;
+    // The commands fedTexts reads, and the commands nested in them: their targets never decide the second detector or the oversized refusal.
+    const fedCommands = new Set();
     for (const text of fedTexts(command, parsed.tokens)) {
       activeBudget.remaining -= text.length;
       if (activeBudget.remaining < 0) oversized = true;
-      else appendAll(commands, shellCommands(text));
+      else {
+        const fed = shellCommands(text);
+        for (const fedCommand of fed) fedCommands.add(fedCommand);
+        appendAll(commands, fed);
+      }
     }
     const targets = [];
+    const fromFed = new Set();
     for (let index = 0; index < commands.length; index += 1) {
       const own = ownAssigned(commands[index], assigned);
+      const parentFed = fedCommands.has(commands[index]);
       for (const tokens of expandGitAliases(commands[index], own)) {
         const nestedCommand = shellCommand(tokens);
         if (nestedCommand !== null) {
           if (nestedCommand.includes(OVERSIZED)) oversized = true;
-          else appendAll(commands, shellCommands(nestedCommand));
+          else {
+            const nested = shellCommands(nestedCommand);
+            if (parentFed) for (const nestedFed of nested) fedCommands.add(nestedFed);
+            appendAll(commands, nested);
+          }
         }
         // Only the words as written are a command of the command line: the command an alias expands to is not exempt under the team PR flow.
         const label = destructiveLabel(tokens, own, index < topLevel && tokens === commands[index]);
         // A hook-bypass label is decided by the second detector alone (parsedDestructiveLabel, the fallback below). The splitter may cut a commit
         // message at an apostrophe, so the search goes on: a destructive command later in the same line still blocks.
         if (label && !HOOK_LABELS.has(label)) {
-          targets.push(
+          const target =
             index < topLevel
               ? destructiveTarget(label, tokens, location)
-              : { label, dir: location.dir, gitArgs: gitTarget(tokens)?.args ?? null, targetUncertain: true },
-          );
+              : { label, dir: location.dir, gitArgs: gitTarget(tokens)?.args ?? null, targetUncertain: true };
+          targets.push(target);
+          if (parentFed) fromFed.add(target);
           break;
         }
       }
       if (index < topLevel) location = moveLocation(location, commands[index], grouped);
     }
     // The targets of the labels dev knows are the ones the second detector does not replace. The reason of an oversized text is never dropped beside a new label.
-    const onlyNew = targets.every((target) => NEW_LABELS.has(target.label));
-    if (oversized && onlyNew) return [...targets, { label: OVERSIZED_LABEL, dir: location.dir, gitArgs: null, targetUncertain: true }];
+    // Only the targets of the command line's own commands decide: a target of a fedTexts command never stops the second detector.
+    const ownKnown = targets.some((target) => !fromFed.has(target) && !NEW_LABELS.has(target.label));
+    if (oversized && !ownKnown) return [...targets, { label: OVERSIZED_LABEL, dir: location.dir, gitArgs: null, targetUncertain: true }];
     // The second detector reads the command line as text, and only when the splitter found no target of a label dev knows: it gives one target, the first label it finds.
     // With targets of new labels it reads the line without those labels.
-    if (onlyNew) {
+    if (!ownKnown) {
       activeBudget = freshBudget();
       const previousSkip = skipNewLabels;
       skipNewLabels = targets.length > 0;
-      const label = parsedDestructiveLabel(command, new Set(), assigned, true);
-      skipNewLabels = previousSkip;
+      let label;
+      try {
+        label = parsedDestructiveLabel(command, new Set(), assigned, true);
+      } finally {
+        skipNewLabels = previousSkip;
+      }
       if (label) targets.push({ label, dir: cwd, gitArgs: null, targetUncertain: true });
     }
     return targets;
@@ -3023,7 +3042,8 @@ async function commandVerdict(command, payload, guard, preserve) {
       deny: `Git guardrail: blocked "${snapshotted[failed].label}" because its snapshot of the dirty worktree is incomplete (${snapshots[failed].incompleteReasons.join(', ')}). Free the space or the time, or run it without OMC_PRESERVE_DIRTY=require.\n`,
     };
   }
-  const notes = snapshots.filter((snapshot) => snapshot.path || !snapshot.snapshotComplete).map((snapshot) => preservedNote(snapshot));
+  // Two targets of one copy share its note: the same text is written once.
+  const notes = [...new Set(snapshots.filter((snapshot) => snapshot.path || !snapshot.snapshotComplete).map((snapshot) => preservedNote(snapshot)))];
   return notes.length > 0 ? { note: notes.join('\n') } : null;
 }
 

@@ -2760,6 +2760,35 @@ describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', ()
     expect(result.code).toBe(0);
   });
 
+  it('refuses a hard reset glued to a redirection after a push fed to sh', async () => {
+    const result = await runHook("echo 'git push' | sh; git reset --hard>/dev/null", { OMC_GIT_GUARDRAILS: '0', OMC_PRESERVE_DIRTY: 'require' }, dirtyRepo());
+
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('target-unknown');
+  });
+
+  it('refuses a hard reset glued to a redirection after a push in a here-string', async () => {
+    const result = await runHook("bash <<< 'git push'; git reset --hard>/dev/null", { OMC_GIT_GUARDRAILS: '0', OMC_PRESERVE_DIRTY: 'require' }, dirtyRepo());
+
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('target-unknown');
+  });
+
+  it('allows a force checkout of the whole tree on a clean tree', async () => {
+    for (const command of ['git checkout -f .', 'git checkout -f HEAD -- .']) {
+      const result = await runHook(command, { OMC_GIT_GUARDRAILS: '0', OMC_PRESERVE_DIRTY: 'require' }, committedRepo());
+      expect(result.code, command).toBe(0);
+    }
+  });
+
+  it('keeps exactly one copy for a force checkout of the whole tree on a dirty tree', async () => {
+    for (const command of ['git checkout -f .', 'git checkout -f HEAD -- .']) {
+      const repo = dirtyRepo();
+      await runHook(command, { OMC_GIT_GUARDRAILS: '0', OMC_PRESERVE_DIRTY: '1' }, repo);
+      expect(snapshots(repo), command).toHaveLength(1);
+    }
+  });
+
   it('allows a sudo-wrapped hard reset whose user holds a substitution on a clean tree', async () => {
     const result = await runHook('sudo -u "$(id -un)" git reset --hard', { OMC_PRESERVE_DIRTY: 'require' }, committedRepo());
 
