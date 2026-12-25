@@ -868,7 +868,7 @@ export async function startMergeOrchestrator(
     });
   }, pollIntervalMs);
   // Don't keep the event loop alive on its own.
-  if (typeof interval.unref === 'function') interval.unref();
+  // The poll timer stays referenced: the process runs auto-merge until drainAndStop clears it, so it does not exit right after start.
 
   // ----- Public handle -----
   return {
