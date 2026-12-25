@@ -500,7 +500,8 @@ async function doctor() {
   } catch (e) { fail(EXIT.CONFIG, `cannot prepare the provider settings (${e.message}); the smoke test is aborted`); }
   // The environment of the child is built from the allow-list of the executor; the key goes in explicitly: a process with the provider key does not get the rest of the environment of the lead.
   const childEnv = executorEnv(env, { explicit: { ANTHROPIC_AUTH_TOKEN: endpoint.viaProxy ? endpoint.clientToken : read.key }, profile });
-  const args = ['-p', 'Reply with just: ok', '--output-format', 'json', '--model', alias, '--effort', effort, '--settings', file, '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}'];
+  // The smoke test loads the user settings source only, as the worker does: the hooks and settings of this directory do not run with the provider token.
+  const args = ['-p', 'Reply with just: ok', '--output-format', 'json', '--model', alias, '--effort', effort, '--setting-sources', 'user', '--settings', file, '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}'];
   // The managed local model service of the profile must answer before claude starts, as in provider-launch and the provider worker: the lease
   // is given back once claude has ended, or before the doctor fails on the service.
   let leased = false;
