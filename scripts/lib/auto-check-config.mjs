@@ -126,3 +126,21 @@ export function lintArgvFor(config, file, cwd) {
     : null;
   return { argv, cwd: inFileDir ? dirname(file) : cwd, skip };
 }
+
+// Windows starts these package managers through a `.cmd` shim, which spawnSync cannot start without a shell.
+const WINDOWS_SHIMS = new Set(['npm', 'npx', 'pnpm', 'yarn']);
+// Inside cmd.exe's double quotes `%` and `!` still expand, and a `"` ends the quoted argument, so an argument with one of them is refused.
+const CMD_UNSAFE = /["%!\r\n]/;
+
+/**
+ * How to start `argv` on `platform`: `{ command, args, windowsVerbatimArguments }`, or `{ refused }` when an argument cannot be
+ * given to cmd.exe as it is. Only the Windows package managers go through cmd.exe, and every argument is quoted there.
+ */
+export function spawnSpecFor(argv, platform = process.platform, comspec = process.env.ComSpec || 'cmd.exe') {
+  if (platform !== 'win32' || !WINDOWS_SHIMS.has(argv[0])) {
+    return { command: argv[0], args: argv.slice(1), windowsVerbatimArguments: false };
+  }
+  if (argv.some(arg => CMD_UNSAFE.test(arg))) return { refused: `${argv[0]} argument has a character cmd.exe would expand` };
+  const line = [`${argv[0]}.cmd`, ...argv.slice(1).map(arg => `"${arg}"`)].join(' ');
+  return { command: comspec, args: ['/d', '/s', '/c', `"${line}"`], windowsVerbatimArguments: true };
+}

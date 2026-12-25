@@ -25,7 +25,7 @@ import { atomicWriteFileSync } from './lib/atomic-write.mjs';
 import { appendRegularFile } from './lib/regular-file.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
-import { LINT_TIMEOUT_MS, lintArgvFor, readAutoCheckConfig } from './lib/auto-check-config.mjs';
+import { LINT_TIMEOUT_MS, lintArgvFor, readAutoCheckConfig, spawnSpecFor } from './lib/auto-check-config.mjs';
 import { formatAfterEdit, loadFormatterSetting } from './lib/formatter.mjs';
 import { isAuthenticationError, isContextLimitStop, isUserAbort } from './lib/stop-reasons.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
@@ -35,8 +35,6 @@ const CONTEXT_BYTES = 1800;
 const TEST_OUTPUT_LINES = 60;
 const TEST_REASON_BYTES = 6000;
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
-// Package managers that Windows starts through a `.cmd` shim, which spawnSync cannot start without a shell.
-const WINDOWS_SHIMS = new Set(['npm', 'npx', 'pnpm', 'yarn']);
 
 function emit(output) {
   console.log(JSON.stringify(output));
@@ -81,17 +79,17 @@ function lastLines(text, count) {
 // Runs an argv without a shell. A command that is not installed or runs out of time is a tool problem: `unavailable` is set
 // and the check is not a failure. A command that exits non-zero has failed.
 function runArgv(argv, cwd, timeout) {
-  const result = spawnSync(argv[0], argv.slice(1), {
+  const spec = spawnSpecFor(argv);
+  if (spec.refused) return { unavailable: true, output: spec.refused };
+  const result = spawnSync(spec.command, spec.args, {
     cwd,
     encoding: 'utf-8',
     timeout,
     maxBuffer: 8 * 1024 * 1024,
     windowsHide: true,
+    windowsVerbatimArguments: spec.windowsVerbatimArguments,
   });
-  if (result.error?.code === 'ENOENT') {
-    const shim = process.platform === 'win32' && WINDOWS_SHIMS.has(argv[0]) ? ' (on Windows this is a .cmd shim, which a hook cannot start)' : '';
-    return { unavailable: true, output: `command not found: ${argv[0]}${shim}` };
-  }
+  if (result.error?.code === 'ENOENT') return { unavailable: true, output: `command not found: ${argv[0]}` };
   if (result.error?.code === 'ETIMEDOUT') return { unavailable: true, timedOut: true, output: `timed out after ${timeout} ms: ${argv[0]}` };
   const output = `${result.stdout ?? ''}${result.stderr ?? ''}`;
   if (result.error) return { failed: true, output: `${output}\n${result.error.message}` };
