@@ -1,6 +1,6 @@
 import { spawnSync } from 'child_process';
-import { realpathSync, statSync } from 'fs';
-import { isAbsolute, normalize, resolve, sep, win32 as win32Path } from 'path';
+import { existsSync, realpathSync, statSync } from 'fs';
+import { basename, dirname, isAbsolute, join, normalize, resolve, sep, win32 as win32Path } from 'path';
 import { validateTeamName } from './team-name.js';
 import { normalizeToCcAlias } from '../features/delegation-enforcer.js';
 import { isBedrock, isVertexAI, isProviderSpecificModelId } from '../config/models.js';
@@ -531,23 +531,44 @@ export function resolveWorkerSandboxMode(config: Pick<WorkerLaunchConfig, 'sandb
   return 'workspace-write';
 }
 
-/** Whether `path` is `dir` or lies under it. */
+/** Whether `path` is `dir` or lies under it, compared by real path so a symlinked root such as macOS /var matches. */
 function isInsideDir(path: string, dir: string): boolean {
-  const target = resolve(path);
-  const base = resolve(dir);
+  const target = realpathOfNearestAncestor(path);
+  const base = realpathOfNearestAncestor(dir);
   return target === base || target.startsWith(base + sep);
 }
 
+/** `path` with its longest existing ancestor resolved to a real path and the missing remainder appended. */
+function realpathOfNearestAncestor(path: string): string {
+  const absolute = resolve(path);
+  let existing = absolute;
+  const missing: string[] = [];
+  while (!existsSync(existing)) {
+    const parent = dirname(existing);
+    if (parent === existing) return absolute;
+    missing.unshift(basename(existing));
+    existing = parent;
+  }
+  return join(realpathSync(existing), ...missing);
+}
+
 /**
- * A workspace-write sandbox confines Codex to its cwd. A worker still writes the team state root (under the leader)
- * and, in a worktree, commits to the shared git dir, so those are granted with --add-dir unless they lie under cwd.
+ * Directories a workspace-write Codex worker must write outside its cwd, in grant order: the team state root, the
+ * worktree's own git dir (index, HEAD, per-worktree logs) when it differs from the common git dir, and the shared
+ * object, ref and log stores. The common git dir as a whole is never granted, since its hooks and config would run
+ * under the leader's git. Anything under cwd is already writable and is skipped.
  */
 function sandboxWritableDirFlags(config: WorkerLaunchConfig): string[] {
   const leaderCwd = config.leaderCwd ?? config.cwd;
   const dirs = [teamStateRoot(leaderCwd, config.teamName)];
-  if (resolve(config.cwd) !== resolve(leaderCwd)) {
-    const commonDir = resolveGitCommonDir(config.cwd);
-    if (commonDir) dirs.push(commonDir);
+  const gitDir = resolveGitRevPath(config.cwd, '--git-dir');
+  const commonDir = resolveGitRevPath(config.cwd, '--git-common-dir');
+  if (gitDir && commonDir && gitDir !== commonDir) dirs.push(gitDir);
+  if (commonDir) {
+    for (const name of ['objects', 'refs', 'logs']) {
+      const dir = join(commonDir, name);
+      if (existsSync(dir)) dirs.push(dir);
+    }
   }
   return dirs.filter((dir) => !isInsideDir(dir, config.cwd)).flatMap((dir) => ['--add-dir', dir]);
 }
@@ -660,8 +681,9 @@ function assertContainerImageAvailable(runtimePath: string, image: string): void
   }
 }
 
-function resolveGitCommonDir(cwd: string): string | undefined {
-  const result = spawnSync('git', ['rev-parse', '--git-common-dir'], {
+/** The path git reports for `flag` (`--git-dir` or `--git-common-dir`) from `cwd`, resolved, or undefined outside a repository. */
+function resolveGitRevPath(cwd: string, flag: '--git-dir' | '--git-common-dir'): string | undefined {
+  const result = spawnSync('git', ['rev-parse', flag], {
     cwd,
     encoding: 'utf8',
     timeout: 5000,
@@ -669,8 +691,8 @@ function resolveGitCommonDir(cwd: string): string | undefined {
     windowsHide: true,
   });
   if (result.status !== 0) return undefined;
-  const commonDir = result.stdout.trim();
-  return commonDir ? resolve(cwd, commonDir) : undefined;
+  const reported = result.stdout.trim();
+  return reported ? resolve(cwd, reported) : undefined;
 }
 
 /** The git top level of `cwd`, or `cwd` itself outside a repository. Mounting the top level keeps `git` working from a subdirectory. */
@@ -733,7 +755,7 @@ function buildContainerWorkerLaunchDescriptor(
   }
   const binary = resolveContainerRuntimeBinary(runtime);
   assertContainerImageAvailable(binary, containerConfig.image);
-  const gitCommonDir = resolveGitCommonDir(config.cwd);
+  const gitCommonDir = resolveGitRevPath(config.cwd, '--git-common-dir');
   const workspace = resolveGitToplevel(config.cwd);
   const gitPointer = resolve(workspace, '.git');
   const gitPointerIsFile = statSync(gitPointer, { throwIfNoEntry: false })?.isFile() === true;

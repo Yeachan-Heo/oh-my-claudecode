@@ -1373,6 +1373,7 @@ export async function scaleUpOwned(
                 teamName: sanitized,
                 workerName,
                 cwd: workerCwd,
+                leaderCwd: workCwd,
                 resolvedBinaryPath: launchBinary,
                 ...(canonical ?? inferredRole ? { role: canonical ?? inferredRole } : {}),
                 ...(env.OMC_SANDBOX_MODE ? { sandboxMode: env.OMC_SANDBOX_MODE } : {}),
