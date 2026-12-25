@@ -64,6 +64,7 @@ import {
   UNDECODED,
 } from './lib/shell-options.mjs';
 import { GIT_WRAPPERS, longOption, wrapperTakesValue } from './lib/shell-wrappers.mjs';
+import { evaluatedTexts } from './lib/delivery-powershell.mjs';
 import { prFlowContext, prFlowMessage, prFlowViolation, pushAllowed } from './lib/pr-flow-guard.mjs';
 
 // The PR flow context of this call (scripts/lib/pr-flow-guard.mjs), set by main when a team worker runs under OMC_TEAM_PR_FLOW=1.
@@ -262,7 +263,7 @@ function unwrapPowerShellGroups(body, depth) {
   return body;
 }
 
-function normalizePowerShell(command, depth = 0, argumentPosition = false, legacy = false) {
+export function normalizePowerShell(command, depth = 0, argumentPosition = false, legacy = false) {
   // Never turn executable subexpressions into literal text at the recursion cap.
   if (depth >= 32) throw new RangeError(TOO_DEEP_LABEL);
   const expression = (body, asArgument = false) => normalizePowerShell(body, depth + 1, asArgument, legacy);
@@ -405,7 +406,12 @@ function normalizePowerShell(command, depth = 0, argumentPosition = false, legac
       // Null native arguments disappear, but redirects still consume a target.
 
       .replace(/(?:(>[ \t]+)|[ \t])\$(?:null|\{null\})(?=\s|[;|&]|$)/gi,
-        (match, redirect) => redirect ? match : ' ').slice(prefix.length);
+        (match, redirect) => redirect ? match : ' ')
+      // Location changes track the directory as cd, pushd and popd do: the -Path and -LiteralPath parameters are dropped.
+      .replace(/(^|[;|&(\n])([ \t]*)(?:set-location|sl|chdir)(?![\p{L}\p{Nd}_.-])(?:[ \t]+-(?:literal)?path(?![\p{L}\p{Nd}_-]))?/giu, '$1$2cd')
+      .replace(/(^|[;|&(\n])([ \t]*)push-location(?![\p{L}\p{Nd}_.-])(?:[ \t]+-(?:literal)?path(?![\p{L}\p{Nd}_-]))?/giu, '$1$2pushd')
+      .replace(/(^|[;|&(\n])([ \t]*)pop-location(?![\p{L}\p{Nd}_.-])/giu, '$1$2popd')
+      .slice(prefix.length);
   }
   // Comments are whitespace, including between an assignment target and '='.
   const parts = [];
@@ -2898,6 +2904,22 @@ export async function guardrailsVerdict(payload) {
   return notes.length > 0 ? { note: notes.join('\n') } : null;
 }
 
+// The label refused for a PowerShell evaluator run whose text the guard does not read (-EncodedCommand, a non-literal text).
+const EVALUATED_UNREAD_LABEL = 'a PowerShell text the guard cannot read';
+const EVALUATED_DEPTH = 8;
+
+// The label of the destructive command an evaluator run starts (see evaluatedTexts). Each text is read as a command, and a text that
+// runs another evaluator is read the same way, up to EVALUATED_DEPTH.
+function evaluatedTarget(command, directory, depth = 0) {
+  for (const run of evaluatedTexts(command)) {
+    if (run.kind === 'unread' || depth >= EVALUATED_DEPTH) return { label: EVALUATED_UNREAD_LABEL, dir: directory, gitArgs: null, targetUncertain: true };
+    const text = run.shell === 'powershell' ? normalizePowerShell(run.text) : run.text;
+    const target = destructiveCommandLabel(text, directory) ?? evaluatedTarget(run.text, directory, depth + 1);
+    if (target) return target;
+  }
+  return null;
+}
+
 // The verdict on one command of a hook input (see guardrailsVerdict).
 async function commandVerdict(command, payload, guard, preserve) {
   // Blocking requires both a destructive command and an active guard. The
@@ -2920,10 +2942,12 @@ async function commandVerdict(command, payload, guard, preserve) {
     target = destructiveCommandLabel(shellCommand, directory);
     // The hook cannot know the native binding mode. Inspect both forms:
     // legacy drops empty arguments, while modern PowerShell preserves them.
-    if (!target && isPowerShell && /''|""|/.test(shellCommand)) {
+    if (!target && isPowerShell && /''|""/.test(shellCommand)) {
       const legacy = normalizePowerShell(command, 0, false, true);
       if (legacy !== shellCommand) target = destructiveCommandLabel(legacy, directory);
     }
+    // A text that a PowerShell evaluator runs (Invoke-Expression, pwsh -Command, cmd /c, Start-Process) is read as a command of its own.
+    if (!target && isPowerShell) target = evaluatedTarget(command, directory);
   } catch (error) {
     if (!(error instanceof RangeError && error.message === TOO_DEEP_LABEL)) throw error;
     target = { label: TOO_DEEP_LABEL, dir: directory, gitArgs: null, targetUncertain: true };

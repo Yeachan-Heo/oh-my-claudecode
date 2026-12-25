@@ -511,6 +511,70 @@ function readWords(words, opener, depth, state, items, group) {
   }
 }
 
+// The -EncodedCommand flag of powershell and pwsh by its unambiguous prefix (-e, -enc, ...), and the -Command flag (-c, -com, ...).
+const isEncodedFlag = (text) => text.length >= 2 && '-encodedcommand'.startsWith(text.toLowerCase());
+const isCommandFlag = (text) => text.length >= 2 && '-command'.startsWith(text.toLowerCase());
+
+// The texts the evaluator commands of a PowerShell command run, for the guard (git-guardrails.mjs), which uses the EVALUATORS list above.
+// A run is { kind: 'text', shell, text }: shell is 'powershell' for a PowerShell text and 'sh' for a shell or cmd text. Each run takes the
+// words from every position on (an evaluator may take options before its text), so a text is read from each word it may start at.
+// A run is { kind: 'unread', why } when its text is not literal: a non-literal argument, a pipeline into the evaluator, or -EncodedCommand.
+export function evaluatedTexts(command) {
+  const runs = [];
+  for (const { words, opener, group } of readCommands(command, 0).commands) evaluatedRuns(words, opener, runs, group);
+  return runs;
+}
+
+function pushSuffixes(words, shell, runs) {
+  for (let at = 0; at < words.length; at++) {
+    runs.push({ kind: 'text', shell, text: words.slice(at).map((word) => word.text).join(' ') });
+  }
+}
+
+function evaluatedRuns(words, opener, runs, group) {
+  if (words.length === 0) return;
+  const right = assignedRight(words, opener);
+  if (right !== null) {
+    evaluatedRuns(right, '=', runs, group);
+    return;
+  }
+  const [head, ...args] = words;
+  if (head.literal && head.text === '.') {
+    if (args.length > 0) evaluatedRuns(args, '&', runs, group);
+    return;
+  }
+  if (!head.literal) return;
+  if (RETURN_WORDS.has(head.text.toLowerCase())) {
+    evaluatedRuns(args, opener, runs, group);
+    return;
+  }
+  const leaf = leafOf(head.text);
+  if (!EVALUATORS.has(leaf)) return;
+  // A group after the evaluator (Invoke-Expression ("git push")) is its text, which is not literal.
+  if (group || opener === '|' || args.some((word) => !word.literal)) {
+    runs.push({ kind: 'unread', why: `${leaf} runs a text that is not literal` });
+    return;
+  }
+  if (leaf === 'powershell' || leaf === 'pwsh') {
+    if (args.some((word) => isEncodedFlag(word.text))) {
+      runs.push({ kind: 'unread', why: `${leaf} -EncodedCommand runs a text the guard does not read` });
+      return;
+    }
+    const at = args.findIndex((word) => isCommandFlag(word.text));
+    pushSuffixes(at === -1 ? args : args.slice(at + 1), 'powershell', runs);
+  } else if (leaf === 'cmd') {
+    const at = args.findIndex((word) => /^\/[ck]$/i.test(word.text));
+    if (at !== -1) pushSuffixes(args.slice(at + 1), 'sh', runs);
+  } else if (leaf === 'start' || leaf === 'saps' || leaf === 'start-process') {
+    // Start-Process takes -FilePath and -ArgumentList as names: their values are the words that do not start with a dash.
+    pushSuffixes(args.filter((word) => !word.text.startsWith('-')), 'sh', runs);
+  } else if (leaf === 'iex' || leaf === 'invoke-expression') {
+    pushSuffixes(args, 'powershell', runs);
+  } else {
+    pushSuffixes(args, 'sh', runs);
+  }
+}
+
 // The checks of a PowerShell command for the hook: { checks, headMoves }. A check is { stage, dir, targetUncertain, unread, why }; headMoves
 // says that a move of HEAD comes before a push or merge in the same call (the hook refuses such a call, as the Bash guard does).
 // A text the sieve passes has no checks. A text the reader cannot read at all is one unread check, in the directory of the hook payload.
