@@ -366,7 +366,30 @@ describe("wakeCommandGateway", () => {
     expect(result.error).toContain("Command failed");
   });
 
-  it("interpolates {{instruction}} variable with shell escaping", async () => {
+  // The command string sent to `sh -c`. A plain value is inserted as it is; any other value is
+  // shell-escaped as one word, so the quoting around the placeholder decides the rest.
+  it.each([
+    ["echo {{instruction}}", "text", "echo text"],
+    ["echo {{instruction}}", "hello world", "echo 'hello world'"],
+    ["mycmd {{instruction}}", "", "mycmd ''"],
+    ["mycmd {{instruction}}", "-x", "mycmd '-x'"],
+    ["mycmd {{instruction}}", "x; touch M", "mycmd 'x; touch M'"],
+    ["mycmd '{{instruction}}'", "text", "mycmd 'text'"],
+    ["mycmd '{{instruction}}'", "hello world", "mycmd ''hello world''"],
+    ["mycmd \"{{instruction}}\"", "x; touch M", "mycmd \"'x; touch M'\""],
+    ["tmux new -d \"mycmd {{instruction}}\"", "text", "tmux new -d \"mycmd text\""],
+    ["tmux new -d \"mycmd {{instruction}}\"", "hello world", "tmux new -d \"mycmd 'hello world'\""],
+    ["tmux send-keys -t s {{instruction}} Enter", "hello world", "tmux send-keys -t s 'hello world' Enter"],
+    ["sh -c \"$(echo \"{{instruction}}\")\"", "text", "sh -c \"$(echo \"text\")\""],
+    ["timeout 5 ssh host \"mycmd {{instruction}}\"", "$(touch M)", "timeout 5 ssh host \"mycmd '$(touch M)'\""],
+    ["curl -d '{\"text\":\"{{instruction}}\"}' http://x", "text", "curl -d '{\"text\":\"text\"}' http://x"],
+    ["echo {{instruction}} | sh", "text", "echo text | sh"],
+    ["curl -d \"{{instruction}}\" http://x", "@.env", "curl -d \"'@.env'\" http://x"],
+    ["curl -d \"{{instruction}}\" http://x", "q=@.env", "curl -d \"'q=@.env'\" http://x"],
+    ["curl -d \"{{instruction}}\" http://x", "q@.env", "curl -d \"'q@.env'\" http://x"],
+    ["curl -d \"{{instruction}}\" http://x", "abc", "curl -d \"abc\" http://x"],
+    ["curl -d \"{{instruction}}\" http://x", "42", "curl -d \"42\" http://x"],
+  ])("builds %s with value %j as %s", async (template, value, command) => {
     let capturedArgs: string[] = [];
     execFileMock.mockImplementation(
       (_cmd: string, args: string[], _opts: unknown, cb: (err: null, result: { stdout: string; stderr: string }) => void) => {
@@ -376,12 +399,11 @@ describe("wakeCommandGateway", () => {
     );
     const config: OpenClawCommandGatewayConfig = {
       type: "command",
-      command: "notify {{instruction}}",
+      command: template,
     };
-    const result = await wakeCommandGateway("test", config, { instruction: "hello world" });
+    const result = await wakeCommandGateway("test", config, { instruction: value });
     expect(result.success).toBe(true);
-    // The interpolated command is passed as the -c argument to sh
-    expect(capturedArgs[1]).toContain("'hello world'");
+    expect(capturedArgs[1]).toBe(command);
   });
 
   it("leaves unresolved {{variables}} as-is in the command", async () => {

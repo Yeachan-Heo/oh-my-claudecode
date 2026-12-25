@@ -135,10 +135,18 @@ export async function wakeGateway(
 }
 
 /**
+ * A value made only of these characters is inserted as it is. Every other value
+ * is shell-escaped and inserted as one word. The first character cannot be `-`,
+ * so a value is never read as an option. `@` is excluded because curl reads
+ * `@file` as the content of a file.
+ */
+const PLAIN_VALUE = /^[A-Za-z0-9_./:][A-Za-z0-9_./:-]*$/;
+
+/**
  * Wake a command-type OpenClaw gateway by executing a shell command.
  *
- * The command template supports {{variable}} placeholders. All variable
- * values are shell-escaped before interpolation to prevent injection.
+ * The command template supports {{variable}} placeholders. A value made only of
+ * plain characters is inserted as it is; any other value is shell-escaped (see PLAIN_VALUE).
  */
 export async function wakeCommandGateway(
   gatewayName: string,
@@ -157,7 +165,7 @@ export async function wakeCommandGateway(
       (match, key: string) => {
         const value = variables[key];
         if (value === undefined) return match;
-        return shellEscapeArg(value);
+        return PLAIN_VALUE.test(value) ? value : shellEscapeArg(value);
       },
     );
 
