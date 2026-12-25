@@ -42,6 +42,14 @@ describe('provider credentials of the ACP adapters', () => {
     expect(lines.join('\n')).not.toMatch(/precedence/);
   });
 
+  it('takes no key and no login for an inherited name such as constructor or __proto__', () => {
+    const home = mkdtempSync(join(tmpdir(), 'acp-home-inherited-'));
+    for (const alias of ['constructor', '__proto__']) {
+      expect(providerCredentialEnv(alias, entries)).toEqual({});
+      expect(loginReport({ alias, home })).toEqual([]);
+    }
+  });
+
   it('reports nothing when no login file exists', () => {
     const home = mkdtempSync(join(tmpdir(), 'acp-home-empty-'));
     expect(loginReport({ alias: 'codex', home })).toEqual([]);
