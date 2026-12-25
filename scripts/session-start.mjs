@@ -772,6 +772,16 @@ function reconcileAbandonedSessionStarts(omcRoot, currentSessionId) {
 
     cleanupSessionModeState(omcRoot, sessionId);
     cleanupMissionStateForSession(omcRoot, sessionId);
+    // Leave the record SessionEnd leaves, so the stale-state sweep can tell this session ended.
+    try {
+      const endedPath = join(omcRoot, 'sessions', `${sessionId}.json`);
+      if (!existsSync(endedPath) && SAFE_SESSION_ID_PATTERN.test(sessionId)) {
+        mkdirSync(join(omcRoot, 'sessions'), { recursive: true });
+        writeFileSync(endedPath, JSON.stringify({ session_id: sessionId, ended_at: new Date().toISOString(), reason: 'abandoned' }));
+      }
+    } catch {
+      // Best-effort: without the record the sweep keeps these files as unknown.
+    }
     removeSessionStartedMarker(omcRoot, sessionId);
 
     try {
