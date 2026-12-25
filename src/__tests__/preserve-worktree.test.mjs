@@ -6,6 +6,7 @@ import process from 'node:process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
+import { mkdirSync as makeDir, readdirSync as listDir } from 'node:fs';
 import { preserveDirtyWorktree, prunePreserved, unquoteGitPath } from '../../scripts/lib/preserve-worktree.mjs';
 
 const created = [];
@@ -51,6 +52,93 @@ function snapshotNames(repo) {
 function stampFor(ageDays) {
   return new Date(Date.now() - ageDays * 24 * 60 * 60 * 1000).toISOString().replace(/[:.]/g, '-');
 }
+
+describe('git clean arguments in the snapshot', () => {
+  function nestedRepo() {
+    const repo = makeRepo();
+    writeFileSync(join(repo, 'a.txt'), 'a\n');
+    writeFileSync(join(repo, 'a.log'), 'log\n');
+    mkdirSync(join(repo, 'dir'), { recursive: true });
+    writeFileSync(join(repo, 'dir', 'b.txt'), 'b\n');
+    mkdirSync(join(repo, 'sub', 'deep'), { recursive: true });
+    git(join(repo, 'sub'), ['init', '-q']);
+    writeFileSync(join(repo, 'sub', 'x.txt'), 'x\n');
+    writeFileSync(join(repo, 'sub', 'deep', 'y.txt'), 'y\n');
+    return repo;
+  }
+
+  function copiedFiles(path) {
+    const out = [];
+    const walk = (dir, rel) => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const name = rel ? `${rel}/${entry.name}` : entry.name;
+        if (entry.isDirectory()) walk(join(dir, entry.name), name);
+        else out.push(name);
+      }
+    };
+    if (existsSync(join(path, 'untracked'))) walk(join(path, 'untracked'), '');
+    return out.sort();
+  }
+
+  it('copies a nested repository with its .git when the clean has two force options', () => {
+    for (const cleanArgs of [['-ffd'], ['-fd', '--force']]) {
+      const repo = nestedRepo();
+      const result = preserveDirtyWorktree(repo, { cleanArgs, commonDirOf: repo });
+      expect(result.snapshotComplete).toBe(true);
+      expect(copiedFiles(result.path)).toEqual(
+        expect.arrayContaining(['a.txt', 'dir/b.txt', 'sub/x.txt', 'sub/deep/y.txt', 'sub/.git/HEAD']),
+      );
+      expect(existsSync(join(repo, 'sub', 'x.txt'))).toBe(true);
+    }
+  });
+
+  it('leaves a nested repository out of the snapshot with one force option', () => {
+    const repo = nestedRepo();
+    const result = preserveDirtyWorktree(repo, { cleanArgs: ['-fd'], commonDirOf: repo });
+    expect(copiedFiles(result.path)).toEqual(expect.arrayContaining(['a.txt', 'dir/b.txt']));
+    expect(copiedFiles(result.path)).not.toContain('sub/x.txt');
+  });
+
+  it('resets the force count with --no-force', () => {
+    const repo = nestedRepo();
+    const result = preserveDirtyWorktree(repo, { cleanArgs: ['-ffd', '--no-force'], commonDirOf: repo });
+    expect(copiedFiles(result.path)).not.toContain('sub/x.txt');
+  });
+
+  it.each([
+    [['--for', '-d'], ['a.txt', 'dir/b.txt'], ['sub/x.txt']],
+    [['--f', '-d'], ['a.txt', 'dir/b.txt'], ['sub/x.txt']],
+    [['-fd', '--exc=a.log'], ['a.txt', 'dir/b.txt'], ['a.log']],
+    [['-fd', '--exc', 'a.log'], ['a.txt', 'dir/b.txt'], ['a.log']],
+    [['-fd', '--e=a.log'], ['a.txt', 'dir/b.txt'], ['a.log']],
+    [['-fd', '--e', 'a.log'], ['a.txt', 'dir/b.txt'], ['a.log']],
+    [['-fd', '--quiet'], ['a.txt', 'a.log', 'dir/b.txt'], []],
+    [['-d', '--no-quiet', '-f'], ['a.txt', 'dir/b.txt'], ['sub/x.txt']],
+    [['-fd', '--end-of-options', 'sub'], [], ['a.txt']],
+  ])('lists the same files as git clean -n for long options and abbreviations', (cleanArgs, present, absent) => {
+    const repo = nestedRepo();
+    const result = preserveDirtyWorktree(repo, { cleanArgs, commonDirOf: repo });
+    expect(result.snapshotComplete).toBe(true);
+    const copied = copiedFiles(result.path);
+    for (const file of present) expect(copied).toContain(file);
+    for (const file of absent) expect(copied).not.toContain(file);
+    expect(existsSync(join(repo, 'a.txt'))).toBe(true);
+  });
+
+  it.each([
+    [['-fd', '-e']],
+    [['-fd', '--exclude']],
+    [['-fd', '--exc']],
+    [['-d', '--no']],
+    [['-fd', '--e']],
+    [['-d', '--bogus']],
+  ])('marks the snapshot incomplete for a clean option git rejects or cannot resolve', (cleanArgs) => {
+    const repo = nestedRepo();
+    const result = preserveDirtyWorktree(repo, { cleanArgs, commonDirOf: repo });
+    expect(result.snapshotComplete).toBe(false);
+    expect(existsSync(join(repo, 'a.txt'))).toBe(true);
+  });
+});
 
 describe('preserveDirtyWorktree', () => {
   it('records tracked and untracked changes without touching the work tree or the stash list', () => {
@@ -240,6 +328,88 @@ describe('preserveDirtyWorktree', () => {
     expect(readFileSync(join(result.path, 'plain', 'a.txt'), 'utf8')).toBe('kept\n');
     expect(result.snapshotComplete).toBe(true);
   });
+});
+
+describe('the snapshot of a git clean', () => {
+  // The files a clean with these arguments removes, as git clean -n names them; a listed directory stands for its files.
+  // The listing never carries --no-dry-run, so git clean -n only lists.
+  function cleanListing(repo, args) {
+    const files = [];
+    for (const line of git(repo, ['clean', '-n', ...args]).split('\n')) {
+      if (!line.startsWith('Would remove ')) continue;
+      const path = line.slice('Would remove '.length);
+      if (path.endsWith('/')) files.push(...filesUnder(repo, path.slice(0, -1)));
+      else files.push(path);
+    }
+    return files.sort();
+  }
+
+  function filesUnder(root, rel = '') {
+    const out = [];
+    const walk = (name) => {
+      for (const entry of listDir(join(root, name), { withFileTypes: true })) {
+        const path = name === '' ? entry.name : `${name}/${entry.name}`;
+        if (entry.isDirectory()) walk(path);
+        else out.push(path);
+      }
+    };
+    walk(rel);
+    return out;
+  }
+
+  function copiedFiles(result) {
+    return filesUnder(join(result.path, 'untracked')).sort();
+  }
+
+  function makeTree() {
+    const repo = makeRepo();
+    writeFileSync(join(repo, '.gitignore'), 'ignored.tmp\n');
+    git(repo, ['add', '.gitignore']);
+    git(repo, ['commit', '-q', '-m', 'ignore']);
+    writeFileSync(join(repo, 'ignored.tmp'), 'ignored\n');
+    writeFileSync(join(repo, 'victim.txt'), 'victim\n');
+    writeFileSync(join(repo, 'a.log'), 'log\n');
+    makeDir(join(repo, 'sub'));
+    writeFileSync(join(repo, 'sub', 's.txt'), 's\n');
+    return repo;
+  }
+
+  it('copies exactly the files that git clean -n lists for -fdx, ignored ones included', () => {
+    const repo = makeTree();
+    const result = preserveDirtyWorktree(repo, { commonDirOf: repo, cleanArgs: ['-fdx'] });
+    expect(result.dirty).toBe(true);
+    expect(result.snapshotComplete).toBe(true);
+    expect(copiedFiles(result)).toEqual(cleanListing(repo, ['-fdx']));
+    expect(copiedFiles(result)).toContain('ignored.tmp');
+  });
+
+  it('copies exactly the files that git clean -n lists for -fd -e *.log, leaving out the excluded log', () => {
+    const repo = makeTree();
+    const result = preserveDirtyWorktree(repo, { commonDirOf: repo, cleanArgs: ['-fd', '-e', '*.log'] });
+    expect(result.snapshotComplete).toBe(true);
+    expect(copiedFiles(result)).toEqual(cleanListing(repo, ['-fd', '-e', '*.log']));
+    expect(copiedFiles(result)).toEqual(['sub/s.txt', 'victim.txt']);
+  });
+
+  it('copies exactly the files that git clean -n lists for -fd -- sub', () => {
+    const repo = makeTree();
+    const result = preserveDirtyWorktree(repo, { commonDirOf: repo, cleanArgs: ['-fd', '--', 'sub'] });
+    expect(result.snapshotComplete).toBe(true);
+    expect(copiedFiles(result)).toEqual(cleanListing(repo, ['-fd', '--', 'sub']));
+    expect(copiedFiles(result)).toEqual(['sub/s.txt']);
+  });
+
+  for (const args of [['-fd', '-e'], ['-fd', '--exclude']]) {
+    it(`fails the snapshot and keeps every file for ${args.join(' ')} without a pattern`, () => {
+      const repo = makeTree();
+      const result = preserveDirtyWorktree(repo, { commonDirOf: repo, cleanArgs: args });
+      expect(result.dirty).toBe(true);
+      expect(result.snapshotComplete).toBe(false);
+      expect(result.incompleteReasons).toEqual(['failed']);
+      expect(result.path).toBeNull();
+      expect(readFileSync(join(repo, 'victim.txt'), 'utf8')).toBe('victim\n');
+    });
+  }
 });
 
 describe('unquoteGitPath', () => {
