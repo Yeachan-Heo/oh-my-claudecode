@@ -127,6 +127,54 @@ describe('kiro request transform', () => {
   });
 });
 
+describe('kiro translated-wire parity', () => {
+  it('refuses a request whose only tool is a server tool, or that forces one, and leaves a server tool out beside the functions', () => {
+    const webSearch = { type: 'web_search_20250305', name: 'web_search' };
+    const messages = [{ role: 'user', content: 'Search' }];
+    expect(() => kiro.prepareRequest({ model: 'auto', messages, tools: [webSearch] }, new wire.ToolIds())).toThrow(/server tools/);
+    const forced = { model: 'auto', messages, tools: [{ name: 'Read', input_schema: { type: 'object' } }, webSearch], tool_choice: { type: 'tool', name: 'web_search' } };
+    expect(() => kiro.prepareRequest(forced, new wire.ToolIds())).toThrow(/server tools/);
+    const request = kiro.prepareRequest({ model: 'auto', messages, tools: [{ name: 'Read', input_schema: { type: 'object' } }, webSearch] }, new wire.ToolIds());
+    const names = request.conversationState.currentMessage.userInputMessage.userInputMessageContext.tools.map((tool) => tool.toolSpecification.name);
+    expect(names).toEqual(['Read']);
+  });
+
+  it('a block Kiro cannot carry becomes the shared placeholder text in its turn; a thinking block is dropped as on the other wires', () => {
+    const body = {
+      model: 'auto',
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: 'Read this' }, { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: 'AA==' } }] },
+        { role: 'assistant', content: [{ type: 'thinking', thinking: 'hmm', signature: 'x' }, { type: 'text', text: 'Done.' }] },
+        { role: 'user', content: 'Thanks' },
+      ],
+    };
+    const state = kiro.prepareRequest(body, new wire.ToolIds()).conversationState;
+    expect(state.history[0].userInputMessage.content).toBe('Read this\n\n[content block of type document was not passed on because the model cannot read it]\n');
+    expect(state.history[1].assistantResponseMessage.content).toBe('Done.');
+    expect(state.currentMessage.userInputMessage.content).toBe('Thanks');
+  });
+
+  it('a block of a tool result that Kiro cannot carry is named in the result text', () => {
+    const ids = new wire.ToolIds();
+    const body = {
+      model: 'auto',
+      messages: [
+        { role: 'assistant', content: [{ type: 'tool_use', id: ids.toClient('kiro-tool-2'), name: 'Fetch', input: {} }] },
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: ids.toClient('kiro-tool-2'), content: [{ type: 'text', text: 'ok' }, { type: 'document', source: {} }] }] },
+      ],
+    };
+    const current = kiro.prepareRequest(body, ids).conversationState.currentMessage.userInputMessage;
+    expect(current.userInputMessageContext.toolResults[0].content).toEqual([
+      { text: 'ok\n\n[content block of type document was not passed on because the model cannot read it]\n' },
+    ]);
+  });
+
+  it('sends the provider model name: the local/ prefix and the context-window suffix are dropped', () => {
+    const body = { model: 'local/auto[1m]', messages: [{ role: 'user', content: 'Hi' }] };
+    expect(kiro.prepareRequest(body, new wire.ToolIds()).conversationState.currentMessage.userInputMessage.modelId).toBe('auto');
+  });
+});
+
 describe('kiro event stream', () => {
   const stream = Buffer.concat([
     event('assistantResponseEvent', { content: 'Hel' }),

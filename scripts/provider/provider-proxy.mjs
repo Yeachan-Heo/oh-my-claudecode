@@ -545,7 +545,6 @@ function resolveOptions(parsed, env) {
   opts.recordHeadersFile = recordHeaders ? resolve(expandHome(recordHeaders)) : null;
   opts.moaEnabled = env.OMC_MOA === '1';
   opts.moaTargets = resolveMoaTargets(profile, env);
-  opts.fallbackModels = null;
   opts.fallbackWarning = null;
   opts.fallbackProfile = null;
   if (opts.pool && profile.accountPool.fallbackProfile) {
@@ -553,14 +552,12 @@ function resolveOptions(parsed, env) {
     if (fallback.profile) {
       checkFallbackStateDir(profile, fallback.profile, env);
       opts.fallbackProfile = fallback.profile;
-      opts.fallbackModels = fallback.profile.models;
     } else {
       opts.fallbackWarning = fallback.warning;
     }
   }
   return opts;
 }
-
 function fileStamp(file) {
   try {
     const st = statSync(file, { bigint: true });
@@ -818,9 +815,12 @@ function wireRoute(models, method, pathOnly, body, ids) {
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
   const wireApi = wire.wireApiFor(models, parsed.model);
   if (wireApi === 'anthropic') return null;
-  const prepared = wireApi === 'kiro' ? kiroWire.prepareRuntimeRequest(parsed, ids) : wire.prepareRequest(wireApi, parsed, ids);
+  const toolShim = wireApi !== 'kiro' && wire.toolShimFor(models, parsed.model);
+  const prepared = wireApi === 'kiro' ? kiroWire.prepareRuntimeRequest(parsed, ids) : wire.prepareRequest(wireApi, parsed, ids, { toolShim });
   return {
     wireApi, path: prepared.path, body: Buffer.from(JSON.stringify(prepared.body)), model: parsed.model, stream: parsed.stream === true, ids,
+    // The answer is read for calls only when the request offers tools (tool_choice none offers none).
+    toolShim: toolShim && wire.offersCalls(parsed),
   };
 }
 
@@ -873,7 +873,7 @@ function sendTranslatedError(res, upstreamRes, buffer, secrets) {
 // socket pauses the provider read until it drains. The provider may stay silent for idleMs at most (pings do not count);
 // after that the answer ends with an error, unless its stop reason has arrived. The answer also ends as soon as the translator has finished, even while the
 // provider keeps its connection open.
-function streamTranslated(res, upstreamRes, translator, idleMs) {
+export function streamTranslated(res, upstreamRes, translator, idleMs) {
   return new Promise((done) => {
     res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
     let closed = false;
@@ -894,8 +894,11 @@ function streamTranslated(res, upstreamRes, translator, idleMs) {
           return;
         }
         // A stream that has named its stop reason is complete: the silence after it ends the answer, not as an error.
-        if (translator.stopKnown) write(translator.end(''));
-        else write(translator.fail('upstream stream is silent'));
+        if (!translator.stopKnown) {
+          fail('upstream stream is silent');
+          return;
+        }
+        write(translator.end(''));
         upstreamRes.destroy();
         close();
       }, idleMs);
@@ -932,8 +935,8 @@ function streamTranslated(res, upstreamRes, translator, idleMs) {
     write(translator.start());
     armIdle();
     upstreamRes.on('data', (chunk) => {
-      armIdle();
       if (closed) return;
+      armIdle();
       let frame;
       try {
         // A binary translator (Kiro) takes the raw bytes; a text translator takes decoded text.
@@ -974,7 +977,7 @@ function streamTranslated(res, upstreamRes, translator, idleMs) {
 // The stream translator of a translated route. redact(text) removes the known secrets from every error text.
 function translatorFor(route, redact) {
   if (route.wireApi === 'kiro') return new kiroWire.KiroStream(route.model, route.ids, redact);
-  return wire.createStreamTranslator(route.wireApi, { model: route.model, ids: route.ids, redact });
+  return wire.createStreamTranslator(route.wireApi, { model: route.model, ids: route.ids, redact, toolShim: route.toolShim });
 }
 
 // A Kiro 200 answer read to its first frame: its failure (null when the answer is fine) and the response to answer with.
@@ -1030,7 +1033,7 @@ async function answerTranslated(res, upstreamRes, route, opts, secrets) {
     }
     const text = decodeBody(buffer, upstreamRes.headers['content-encoding']);
     if (text === null) throw new wire.WireError('upstream answer could not be decoded', 502);
-    sendJson(res, 200, wire.toAnthropicResponse(route.wireApi, JSON.parse(text), route.model, route.ids, (value) => redactText(value, secrets)));
+    sendJson(res, 200, wire.toAnthropicResponse(route.wireApi, JSON.parse(text), route.model, route.ids, (value) => redactText(value, secrets), { toolShim: route.toolShim }));
   } catch (error) {
     const status = error instanceof wire.WireError ? error.status : 502;
     const message = error instanceof wire.WireError ? error.message : 'upstream answer could not be translated';
@@ -1263,7 +1266,9 @@ function forwardRouted(res, upstreamRes, virtualModel, maxBytes, idleMs) {
 function startServer(opts, auth, clientToken, onReady) {
   const { stateDir } = opts;
   const { key = null, pool = null, env = {}, fallback = null } = auth;
-  if (opts.profile && Object.values(opts.profile.models).some((entry) => entry && entry.wireApi === 'kiro')) noteKiroFirstUse(stateDir);
+  // A Kiro model of the profile or of its fallback profile (the pool's fallback route) carries the Kiro CLI identity.
+  const kiroModels = (profile) => !!profile && Object.values(profile.models).some((entry) => entry && entry.wireApi === 'kiro');
+  if (kiroModels(opts.profile) || kiroModels(opts.fallbackProfile ?? null)) noteKiroFirstUse(stateDir);
   const perAccount = pool ? opts.profile.accountPool.maxConcurrencyPerAccount : null;
   const limit = perAccount ?? opts.maxConcurrency;
   // Every text the log may print is redacted against the keys of the pools in use and the client token.
@@ -1773,7 +1778,6 @@ function startServer(opts, auth, clientToken, onReady) {
         }
         if (prepared) upstreamBody = prepared.body;
       }
-      // The aggregator request of a preset is translated like any other request, so the route is read from the body that goes on.
       // A mixture-of-agents request is rewritten first (the aggregator model plus the advice), then the router goes: the model it names
       // decides the account route and the wire translation below.
       let clientBody = upstreamBody;
@@ -2372,6 +2376,7 @@ function checkFallbackStateDir(profile, fallback, env) {
   if (stateDirOf(fallback, fallbackEnvOf(env)) === stateDirOf(profile, env)) {
     throw new OptionError(`the fallback profile ${fallback.name} and the profile ${profile.name} share a state directory; give ${fallback.name} its own stateDir`);
   }
+  return fallback;
 }
 
 // ClawRouter identity headers for the profile a request goes to, from the client's agent and session ids, and only with
@@ -2419,7 +2424,7 @@ function serve(opts, env) {
       return EXIT.MISSING;
     }
     let fallback = null;
-    if (opts.fallbackModels) {
+    if (opts.fallbackProfile) {
       try {
         fallback = openFallback(opts, env, token);
       } catch (error) {
@@ -2577,38 +2582,39 @@ const normalizeTarget = (text) => String(text ?? '').trim().replace(/\/+$/, '');
 // Concurrency limit of the server: per account with the pool, otherwise the global limit.
 const limitOf = (opts) => (opts.pool ? opts.profile.accountPool.maxConcurrencyPerAccount : opts.maxConcurrency);
 
-// What the server serves: the model id and wireApi of each tier of the profile and of the fallback profile, the router
-// settings, and a digest of the request values (extra headers and body, affinity header, keyless mode) of each of the two
-// profiles. A running server keeps what it started with; `start` compares it (see alreadyRunning) and replaces it for another
-// target, another wire API, another model id of a translated tier or other request values. The health document carries it as `settings`.
+// What the server serves: the model id, wireApi and tool shim switch of each tier of the profile and of the fallback profile, the
+// router settings, and a digest of the extra values of each of the two profiles (see valuesDigestOf). A running server keeps what it
+// started with; `start` compares it (see alreadyRunning) and replaces it for another target, another wire API, another model id of a
+// translated tier, another tool shim switch or other extra values. The health document carries it as `settings`.
 const TIER_ORDER = ['opus', 'sonnet', 'haiku'];
-const tiersOf = (models) => TIER_ORDER.map((tier) => [models?.[tier]?.id ?? null, models?.[tier]?.wireApi ?? 'anthropic']);
-
-// Digest of the values the server applies to each request of the given profiles: the extra headers and body, the affinity header and the
-// keyless mode. Empty while they all keep their defaults, so a server that predates this digest matches them.
-const valuesOf = (...profiles) => {
-  const plain = (profile) => Object.keys(profile.extraHeaders).length === 0 && Object.keys(profile.extraBody).length === 0
-    && profile.sessionAffinityHeader === null && !isKeyless(profile);
-  if (profiles.every((profile) => profile === null || plain(profile))) return '';
-  const shape = (profile) => (profile === null ? null : {
-    extraHeaders: profile.extraHeaders, extraBody: profile.extraBody, sessionAffinityHeader: profile.sessionAffinityHeader, keyless: isKeyless(profile),
-  });
-  return createHash('sha256').update(JSON.stringify(profiles.map(shape))).digest('hex');
+// A tier with the tool shim on adds a field, so switching the shim on or off changes the value and `start` replaces the server.
+const tiersOf = (models) => TIER_ORDER.map((tier) => {
+  const entry = [models?.[tier]?.id ?? null, models?.[tier]?.wireApi ?? 'anthropic'];
+  return models?.[tier]?.toolShim === true ? [...entry, 'toolShim'] : entry;
+});
+// A digest of the values the server applies to each request of a profile: the extra headers and body, the affinity header and the keyless
+// mode. Empty without a profile and while the profile keeps their defaults. Only the digest reaches the health document.
+const valuesDigestOf = (profile) => {
+  if (!profile) return '';
+  const { extraHeaders, extraBody, sessionAffinityHeader } = profile;
+  const keyless = isKeyless(profile);
+  if (Object.keys(extraHeaders).length === 0 && Object.keys(extraBody).length === 0 && sessionAffinityHeader === null && !keyless) return '';
+  return createHash('sha256').update(JSON.stringify({ extraHeaders, extraBody, sessionAffinityHeader, keyless })).digest('hex');
 };
-
-const SETTINGS_PARTS = ['models', 'fallback', 'router', 'values', 'fallbackValues'];
+const SETTINGS_PARTS = ['models', 'fallback', 'router'];
 const settingsObjectOf = (opts) => {
   const router = opts.profile ? opts.profile.router : null;
   return {
     models: opts.profile ? tiersOf(opts.profile.models) : null,
-    fallback: opts.fallbackModels ? tiersOf(opts.fallbackModels) : null,
+    fallback: opts.fallbackProfile ? tiersOf(opts.fallbackProfile.models) : null,
     router: {
       enabled: router?.enabled ?? false, module: router?.module ?? null, virtualModels: router?.virtualModels ?? [], timeoutMs: router?.timeoutMs ?? null,
     },
-    values: valuesOf(opts.profile ?? null),
-    fallbackValues: valuesOf(opts.fallbackProfile ?? null),
+    values: valuesDigestOf(opts.profile),
+    fallbackValues: valuesDigestOf(opts.fallbackProfile),
   };
 };
+
 const settingsOf = (opts) => JSON.stringify(settingsObjectOf(opts));
 // The settings a health document reports, parsed; null when it reports none (a server of an older version).
 const parsedSettingsOf = (health) => {
@@ -2629,12 +2635,16 @@ const wireApisDiffer = (running, wanted) => tierWireApisOf(running.models) !== t
 const translatedIdsOf = (tiers) => JSON.stringify(tiers?.filter((tier) => tier[1] !== 'anthropic').map((tier) => tier[0]) ?? null);
 const translatedIdsDiffer = (running, wanted) => translatedIdsOf(running.models) !== translatedIdsOf(wanted.models)
   || Boolean(running.fallback && wanted.fallback && translatedIdsOf(running.fallback) !== translatedIdsOf(wanted.fallback));
+// The tool shim switch of each tier of a settings part: a tier with the shim on carries the 'toolShim' field (see tiersOf).
+const toolShimsOf = (tiers) => JSON.stringify(tiers?.map((tier) => tier[2] === 'toolShim') ?? null);
+const toolShimsDiffer = (running, wanted) => toolShimsOf(running.models) !== toolShimsOf(wanted.models)
+  || Boolean(running.fallback && wanted.fallback && toolShimsOf(running.fallback) !== toolShimsOf(wanted.fallback));
 // The request values of the profile, and those of the fallback profile when both sides have one. A server that does not report a digest
 // counts as one with default values.
 const valuesDiffer = (running, wanted) => (running.values ?? '') !== wanted.values
   || Boolean(running.fallback && wanted.fallback && (running.fallbackValues ?? '') !== wanted.fallbackValues);
 // True when the profile or the fallback profile translates a tier.
-const translatesOf = (opts) => wire.usesTranslation(opts.profile ? opts.profile.models : null) || wire.usesTranslation(opts.fallbackModels);
+const translatesOf = (opts) => wire.usesTranslation(opts.profile?.models) || wire.usesTranslation(opts.fallbackProfile?.models);
 
 // Start check. Without the pool one key source must yield a key. With the pool at least one account must; accounts
 // without a usable key are named by id and left out of the pool.
@@ -2661,10 +2671,12 @@ export async function commandStart(opts, env) {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
 
   // Returns the exit code when start is finished (a live server is reused, or it could not be stopped), null to start.
-  // A running server on another target, with other wire APIs, other ids of a translated tier or other request values is replaced. The wire
-  // APIs, translated ids and request values of the fallback profile count only when the running server and this start both have one. A
-  // server that reports no settings is replaced when this start translates. Any other difference (router, ids of an anthropic tier, or a fallback profile that
-  // appears, disappears or breaks) keeps the server with a warning: stopping it would cut the sessions that use it.
+  // A running server on another target, with other wire APIs, with other ids of a translated tier, another tool shim switch or with
+  // other extra values (extra headers and body, affinity header, keyless mode) is replaced. The wire APIs, translated ids, tool shim
+  // switches and extra values of the fallback profile count only when the running server and this start both have one. A server that
+  // reports no settings is replaced when this start translates or sets extra values. Any other difference (router, ids of an anthropic
+  // tier, or a fallback profile that appears, disappears or breaks) keeps the server with a warning: stopping it would cut the sessions
+  // that use it.
   const replaceServer = async (state, what) => {
     if (await stopServer(dir, state)) return null;
     process.stderr.write(`provider-proxy: pid=${state.pid} runs ${what} and could not be stopped; its state files are kept\n`);
@@ -2676,21 +2688,15 @@ export async function commandStart(opts, env) {
     if (health && health.settings !== settingsOf(opts)) {
       const running = parsedSettingsOf(health);
       const wanted = settingsObjectOf(opts);
-      if (running === null && typeof health.values === 'string') {
-        // An older server reports `values`, one digest of both profiles, rather than `settings`.
-        if (health.values !== (opts.profile ? valuesOf(opts.profile, opts.fallbackProfile ?? null) : '')) return replaceServer(state, 'other request values');
-      } else if (running && wireApisDiffer(running, wanted)) {
-        return replaceServer(state, 'other wire APIs');
-      } else if (running ? translatedIdsDiffer(running, wanted) : translatesOf(opts)) {
-        return replaceServer(state, running ? 'other model ids of a translated tier' : 'settings it does not report while the profile translates');
-      } else if (running && valuesDiffer(running, wanted)) {
-        return replaceServer(state, 'other request values');
-      } else {
-        // A part an older server does not report counts as empty, so it is no difference while this start has nothing to put there.
-        const differing = running ? SETTINGS_PARTS.filter((part) => JSON.stringify(running[part] ?? '') !== JSON.stringify(wanted[part] ?? '')) : null;
-        const what = differing ? `other ${differing.join(', ')}` : 'settings that it does not report (an older server)';
-        if (differing?.length !== 0) process.stderr.write(`provider-proxy: pid=${state.pid} runs ${what}; it is kept, because stopping it would cut the sessions that use it. Run stop and then start to apply the profile\n`);
+      if (running && (wireApisDiffer(running, wanted) || toolShimsDiffer(running, wanted))) return replaceServer(state, 'other wire APIs or another tool shim switch');
+      if (running && valuesDiffer(running, wanted)) return replaceServer(state, 'other request values');
+      if (running ? translatedIdsDiffer(running, wanted) : translatesOf(opts) || wanted.values !== '' || wanted.fallbackValues !== '') {
+        return replaceServer(state, running ? 'other model ids of a translated tier' : 'settings it does not report while the profile translates or sets extra values');
       }
+      // A part an older server does not report counts as empty, so it is no difference while this start has nothing to put there.
+      const differing = running ? SETTINGS_PARTS.filter((part) => JSON.stringify(running[part] ?? '') !== JSON.stringify(wanted[part] ?? '')) : null;
+      const what = differing ? `other ${differing.join(', ')}` : 'settings that it does not report (an older server)';
+      if (differing?.length !== 0) process.stderr.write(`provider-proxy: pid=${state.pid} runs ${what}; it is kept, because stopping it would cut the sessions that use it. Run stop and then start to apply the profile\n`);
     }
     const limit = health ? health.limit : '?';
     const note = health && limit !== limitOf(opts) ? '; changing the limit requires stop and start' : '';

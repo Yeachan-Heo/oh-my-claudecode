@@ -6,6 +6,7 @@
 // Field names follow the public OpenAI Chat Completions and Responses formats.
 
 const { createHash, randomBytes } = require('node:crypto');
+const textShim = require('./tool-shim.cjs');
 
 const WIRE_APIS = Object.freeze(['anthropic', 'chat-completions', 'responses', 'kiro']);
 const TIERS = Object.freeze(['opus', 'sonnet', 'haiku']);
@@ -16,6 +17,9 @@ const ERROR_TYPES = Object.freeze({
   413: 'request_too_large', 429: 'rate_limit_error',
 });
 const OVERFLOW = /context_length_exceeded|maximum context length|input is too long/i;
+const PROMPT_TOO_LONG = 'capability_rejected: prompt_too_long.';
+// Content blocks the translation leaves out on purpose, without a text notice (see knownBlocks).
+const DROPPED_BLOCKS = new Set(['thinking', 'redacted_thinking']);
 const TOOL_ID_LIMIT = 10000;
 const MAX_ERROR_TEXT = 2000;
 // Largest line or event a stream translator holds. A Responses completed event carries the whole answer, so the limit is generous.
@@ -26,8 +30,6 @@ const PING_FRAME = 'event: ping\ndata: {"type":"ping"}\n\n';
 const CONTEXT_SUFFIX = /\[\d+[mk]\]$/i;
 // The prefix of a local server's model name; the server knows the id without it.
 const LOCAL_PREFIX = 'local/';
-// Content blocks with no provider equivalent that are dropped on purpose: the model's own reasoning.
-const DROPPED_BLOCKS = Object.freeze(['thinking', 'redacted_thinking']);
 // OpenAI reasoning models (o-series and gpt-5) refuse max_tokens and take max_completion_tokens instead.
 const REASONING_MODEL = /^(o\d|gpt-5)/i;
 
@@ -42,6 +44,7 @@ class WireError extends Error {
 
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const count = (value) => (Number.isFinite(value) ? value : 0);
+const isOverflow = (code, message) => OVERFLOW.test(code) || OVERFLOW.test(message);
 const bareModelId = (id) => id.trim().replace(CONTEXT_SUFFIX, '');
 
 // The model entries a request can name: the tiers (opus, sonnet, haiku order), then the extra models in models.extra
@@ -56,18 +59,27 @@ function usesTranslation(models) {
   return isObject(models) && entriesOf(models).some((entry) => (entry.wireApi ?? 'anthropic') !== 'anthropic');
 }
 
-// wireApi of the entry whose id is the requested model. The context-window suffix is ignored on both sides. A model that no
-// entry names gets the wireApi of the sonnet tier when the profile translates (a profile translates all of its tiers or none),
-// else anthropic.
-function wireApiFor(models, modelId) {
-  if (!isObject(models) || typeof modelId !== 'string') return 'anthropic';
+// The profile model entry that serves the requested model: the entry whose id it is (tiers first, then extra models), with the
+// context-window suffix ignored on both sides. A model that no entry names is served by the sonnet tier when the profile
+// translates (a profile translates all of its tiers or none), else by no entry (null).
+function tierEntry(models, modelId) {
+  if (!isObject(models) || typeof modelId !== 'string') return null;
   const wanted = bareModelId(modelId);
   for (const entry of entriesOf(models)) {
-    if (typeof entry.id === 'string' && bareModelId(entry.id) === wanted) return entry.wireApi ?? 'anthropic';
+    if (typeof entry.id === 'string' && bareModelId(entry.id) === wanted) return entry;
   }
-  if (!usesTranslation(models)) return 'anthropic';
-  const fallback = isObject(models.sonnet) ? models.sonnet : TIERS.map((tier) => models[tier]).find(isObject);
-  return fallback?.wireApi ?? 'anthropic';
+  if (!usesTranslation(models)) return null;
+  return isObject(models.sonnet) ? models.sonnet : TIERS.map((tier) => models[tier]).find(isObject);
+}
+
+// wireApi of the entry that serves the requested model; anthropic when none does.
+function wireApiFor(models, modelId) {
+  return tierEntry(models, modelId)?.wireApi ?? 'anthropic';
+}
+
+// True when the entry that serves the requested model runs the tool shim (models.<tier>.toolShim, see shimRequest).
+function toolShimFor(models, modelId) {
+  return tierEntry(models, modelId)?.toolShim === true;
 }
 
 // The model name the provider knows: the context-window suffix and the local/ prefix are dropped.
@@ -105,17 +117,22 @@ function blocksOf(content) {
   return Array.isArray(content) ? content.filter(isObject) : [];
 }
 
-// The blocks this wire format can carry. A block it cannot carry becomes a text block that names it and says its content was not
-// sent, so the loss is never silent and the session goes on. Dropped blocks are skipped.
+// The text that stands in for a block the translation cannot carry. Brackets and line breaks keep it apart from the text
+// around it, because chat messages join their text parts without a separator.
+function noticeBlock(block) {
+  if (block.type === 'tool_reference') {
+    return { type: 'text', text: `\n[tool reference: ${typeof block.tool_name === 'string' ? block.tool_name : 'unknown'}]\n` };
+  }
+  const type = typeof block.type === 'string' ? block.type : 'unknown';
+  return { type: 'text', text: `\n[content block of type ${type} was not passed on because the model cannot read it]\n` };
+}
+
+// The blocks one message role can carry in the provider format. A translated block type the role cannot carry (an image in an
+// assistant turn, for example) becomes the same text notice as an unknown one, so the loss is never silent. Dropped blocks are skipped.
 function knownBlocks(blocks, allowed) {
   return blocks.flatMap((block) => {
     if (allowed.includes(block.type)) return [block];
-    if (DROPPED_BLOCKS.includes(block.type)) return [];
-    if (block.type === 'tool_reference') {
-      return [{ type: 'text', text: `\n[tool reference: ${typeof block.tool_name === 'string' ? block.tool_name : 'unknown'}]\n` }];
-    }
-    const type = typeof block.type === 'string' ? block.type : 'unknown';
-    return [{ type: 'text', text: `\n[content block of type ${type} was not passed on because the model cannot read it]\n` }];
+    return DROPPED_BLOCKS.has(block.type) ? [] : [noticeBlock(block)];
   });
 }
 
@@ -140,10 +157,6 @@ function imageUrl(block) {
 }
 
 function toolDefinition(tool) {
-  // Only custom tools reach the provider. A server tool (web_search, ...) would become a function the provider cannot run.
-  if (typeof tool.type === 'string' && tool.type !== 'custom') {
-    throw new WireError(`tool "${tool.name}" is a server tool (${tool.type}) and cannot be translated`);
-  }
   const definition = {
     name: tool.name,
     parameters: isObject(tool.input_schema) ? tool.input_schema : { type: 'object', properties: {} },
@@ -160,10 +173,8 @@ function functionToolsOf(body) {
   const choice = isObject(body.tool_choice) ? body.tool_choice : null;
   const forced = choice !== null && choice.type === 'tool' && !functions.some((tool) => tool.name === choice.name);
   if (tools.length > 0 && (functions.length === 0 || forced)) {
-    const blocked = tools.filter((tool) => !functions.includes(tool));
-    const names = blocked.map((tool) => (typeof tool.name === 'string' ? tool.name : '')).filter(Boolean);
-    if (forced && !functions.some((tool) => tool.name === choice.name)) names.push(String(choice.name));
-    throw new WireError(`server tools (${names.join(', ') || 'web search and the like'}) are not supported by this wire format`);
+    const refused = forced ? choice.name : tools[0].name;
+    throw new WireError(`server tools (web search and the like) are not supported by this wire format: "${refused}"`);
   }
   return functions;
 }
@@ -316,12 +327,53 @@ function toResponsesRequest(body, ids) {
   return out;
 }
 
+// --- tool shim: a model without native tool calling ------------------------------------------------
+// The provider gets no tools field. The tool definitions go into the system prompt, the calls and results of the
+// turn go in as text, and a call the answer writes as <tool_call>{json}</tool_call> becomes a tool_use block.
+
+// Turn history without tools: a call becomes its <tool_call> text and a result its <tool_result> text.
+function shimMessages(messages) {
+  return messages.map((message) => {
+    const content = blocksOf(message.content).flatMap((b) => {
+      if (b.type === 'tool_use') return [{ type: 'text', text: textShim.callText(b.name, b.input ?? {}) }];
+      if (b.type === 'tool_result') {
+        const text = { type: 'text', text: `<tool_result tool_use_id="${b.tool_use_id}">\n${resultText(b.content)}\n</tool_result>` };
+        return [text, ...blocksOf(b.content).filter((x) => x.type === 'image')];
+      }
+      return [b];
+    });
+    return { ...message, content };
+  });
+}
+
+// The tools the model may call: the function tools (see functionToolsOf for server tools), none when tool_choice is none.
+function callableTools(body) {
+  const tools = functionToolsOf(body);
+  return isObject(body.tool_choice) && body.tool_choice.type === 'none' ? [] : tools;
+}
+
+// True when the request lets the model call a tool; only then is the answer read for calls.
+const offersCalls = (body) => callableTools(body).length > 0;
+
+// The request body for a model that runs the tool shim: no tools, and the tool prompt in the system text.
+function shimRequest(body) {
+  const tools = callableTools(body);
+  const parts = [systemText(body.system), tools.length > 0 ? textShim.toolShimPrompt(tools, body.tool_choice) : ''].filter((part) => part !== '');
+  return { ...body, system: parts.join('\n\n'), messages: shimMessages(body.messages ?? []), tools: undefined, tool_choice: undefined };
+}
+
+function shimToolUse(call, ids) {
+  return { type: 'tool_use', id: ids.toClient(`shim-${randomBytes(12).toString('hex')}`), name: call.name, input: call.input };
+}
+
 // The provider request for an Anthropic request body: { path, body } with path relative to the provider base URL.
-// Fields without a provider equivalent (thinking, cache_control, metadata, output_config except effort) are not copied.
+// Fields without a provider equivalent (thinking, cache_control, metadata) are not copied. output_config.effort becomes
+// reasoning.effort on Responses only: the profile has no switch that says a chat-completions provider accepts reasoning_effort.
+// options.toolShim: the model runs the tool shim (see shimRequest).
 // The model name goes out without the context-window suffix and without the local/ prefix (see providerModel).
 // The local/ rule follows claw-code docs/local-openai-compatible-providers.md (MIT).
-function prepareRequest(wireApi, body, ids) {
-  const sent = { ...body, model: providerModel(body.model) };
+function prepareRequest(wireApi, body, ids, { toolShim = false } = {}) {
+  const sent = { ...(toolShim ? shimRequest(body) : body), model: providerModel(body.model) };
   if (wireApi === 'responses') return { path: PATHS.responses, body: toResponsesRequest(sent, ids) };
   if (wireApi === 'chat-completions') return { path: PATHS['chat-completions'], body: toChatRequest(sent, ids) };
   throw new WireError(`wireApi "${wireApi}" needs no translation`);
@@ -404,13 +456,27 @@ function answerFailure(json, redact) {
   return new WireError(failure.error.message, failure.status);
 }
 
+// The calls of a shim answer become tool_use blocks after its text; the stop reason is tool_use when there is a call.
+function shimMessage(message, ids) {
+  const text = message.content.filter((b) => b.type === 'text').map((b) => b.text).join('');
+  const parsed = textShim.parseToolShim(text);
+  if (parsed.calls.length === 0) return message;
+  const content = [
+    ...(parsed.text === '' ? [] : [{ type: 'text', text: parsed.text }]),
+    ...parsed.calls.map((call) => shimToolUse(call, ids)),
+    ...message.content.filter((b) => b.type !== 'text'),
+  ];
+  return { ...message, content, stop_reason: 'tool_use' };
+}
+
 // The Anthropic message for a complete provider answer of the given wire format.
-function toAnthropicResponse(wireApi, json, model, ids, redact) {
+// options.toolShim: the answer text may hold calls of the tool shim (see tool-shim.cjs).
+function toAnthropicResponse(wireApi, json, model, ids, redact = (text) => text, { toolShim = false } = {}) {
   if (!isObject(json)) throw new WireError('upstream answer is not a JSON object', 502);
   const failure = answerFailure(json, redact);
   if (failure) throw failure;
-  if (wireApi === 'responses') return responsesToAnthropic(json, model, ids);
-  return chatToAnthropic(json, model, ids);
+  const message = wireApi === 'responses' ? responsesToAnthropic(json, model, ids) : chatToAnthropic(json, model, ids);
+  return toolShim ? shimMessage(message, ids) : message;
 }
 
 // --- answers: provider stream -> Anthropic events -----------------------------------------------
@@ -464,16 +530,18 @@ function messageOf(error) {
 // A context overflow becomes a 400 invalid_request_error that carries the capability token the host recognizes.
 function errorEnvelope(status, message, code, redact) {
   const text = redact(message).slice(0, MAX_ERROR_TEXT);
-  if (OVERFLOW.test(code) || OVERFLOW.test(message)) {
-    return { status: 400, error: { type: 'invalid_request_error', message: `capability_rejected: prompt_too_long. ${text}` } };
+  if (isOverflow(code, message)) {
+    return { status: 400, error: { type: 'invalid_request_error', message: `${PROMPT_TOO_LONG} ${text}` } };
   }
   return { status, error: { type: ERROR_TYPES[status] ?? 'api_error', message: text } };
 }
 
 // Anthropic event writer shared by both stream translators. Blocks stay open until their stop: text
 // closes when a tool starts; tool blocks close at the end of the answer.
+// shim: null, or { ids } when the model runs the tool shim. A shim answer is held back as text until it is complete,
+// then sent as its text without the calls and one tool_use block per call (see tool-shim.cjs).
 class AnthropicEvents {
-  constructor(model, redact = (text) => text) {
+  constructor(model, redact = (text) => text, shim = null) {
     this.model = model;
     this.redact = redact;
     this.frames = [];
@@ -485,6 +553,8 @@ class AnthropicEvents {
     this.outputTokens = 0;
     this.finished = false;
     this.messageId = `msg_${randomBytes(12).toString('hex')}`;
+    this.shimIds = shim === null ? null : shim.ids;
+    this.shimText = shim === null ? null : '';
   }
 
   emit(type, data) {
@@ -543,17 +613,39 @@ class AnthropicEvents {
   }
 
   text(delta) {
+    if (this.shimText !== null) this.shimText += delta;
+    else this.emitText(delta);
+  }
+
+  emitText(delta) {
     if (this.textBlock === null) this.textBlock = this.openBlock({ type: 'text', text: '' });
     this.blockEvent(this.textBlock, 'content_block_delta', { delta: { type: 'text_delta', text: delta } });
   }
 
+  stopText() {
+    if (this.textBlock === null) return;
+    this.closeBlock(this.textBlock);
+    this.textBlock = null;
+  }
+
   tool(key, id, name) {
     if (this.toolBlocks.has(key)) return;
-    if (this.textBlock !== null) {
-      this.closeBlock(this.textBlock);
-      this.textBlock = null;
-    }
+    this.stopText();
     this.toolBlocks.set(key, this.openBlock({ type: 'tool_use', id, name, input: {} }));
+  }
+
+  // Sends the held shim answer and returns the stop reason of the answer.
+  emitShimAnswer(stopReason) {
+    const parsed = textShim.parseToolShim(this.shimText);
+    this.shimText = null;
+    if (parsed.text !== '') this.emitText(parsed.text);
+    for (const call of parsed.calls) {
+      this.stopText();
+      const block = this.openBlock({ type: 'tool_use', id: this.shimIds.toClient(`shim-${randomBytes(12).toString('hex')}`), name: call.name, input: {} });
+      this.blockEvent(block, 'content_block_delta', { delta: { type: 'input_json_delta', partial_json: JSON.stringify(call.input) } });
+      this.closeBlock(block);
+    }
+    return parsed.calls.length > 0 ? 'tool_use' : stopReason;
   }
 
   toolArgs(key, partial) {
@@ -575,9 +667,10 @@ class AnthropicEvents {
 
   finish(stopReason) {
     if (this.finished) return;
+    const reason = this.shimText !== null ? this.emitShimAnswer(stopReason) : stopReason;
     this.closeAll();
     this.emit('message_delta', {
-      delta: { stop_reason: stopReason, stop_sequence: null },
+      delta: { stop_reason: reason, stop_sequence: null },
       usage: { input_tokens: this.inputTokens, output_tokens: this.outputTokens },
     });
     this.emit('message_stop', {});
@@ -609,8 +702,8 @@ class AnthropicEvents {
 // Chat Completions chunks: text deltas, tool_calls with index and argument fragments, finish_reason, a usage
 // chunk (when include_usage was sent) and the [DONE] line.
 class ChatStream extends AnthropicEvents {
-  constructor(model, ids, redact) {
-    super(model, redact);
+  constructor(model, ids, redact, shim) {
+    super(model, redact, shim);
     this.ids = ids;
     this.parser = new SseParser();
     this.stopReason = null;
@@ -723,8 +816,8 @@ class ChatStream extends AnthropicEvents {
 
 // Responses stream events, told apart by their type field.
 class ResponsesStream extends AnthropicEvents {
-  constructor(model, ids, redact) {
-    super(model, redact);
+  constructor(model, ids, redact, shim) {
+    super(model, redact, shim);
     this.ids = ids;
     this.parser = new SseParser();
   }
@@ -803,9 +896,11 @@ class ResponsesStream extends AnthropicEvents {
 // Translator for one streamed answer: start() once, push(text) for each provider chunk, end(rest) at the end of the
 // provider stream, fail(message) when the stream breaks. Each call returns the Anthropic event text to send; `finished`
 // turns true at the answer's end. redact(text) removes the known secrets from every error text before it is sent.
-function createStreamTranslator(wireApi, { model, ids, redact }) {
-  if (wireApi === 'responses') return new ResponsesStream(model, ids, redact);
-  return new ChatStream(model, ids, redact);
+// options.toolShim: the model runs the tool shim, so the answer text is held back and read for calls.
+function createStreamTranslator(wireApi, { model, ids, redact, toolShim = false }) {
+  const shim = toolShim ? { ids } : null;
+  if (wireApi === 'responses') return new ResponsesStream(model, ids, redact, shim);
+  return new ChatStream(model, ids, redact, shim);
 }
 
 // --- errors ---------------------------------------------------------------------------------------
@@ -835,7 +930,13 @@ module.exports = {
   ToolIds,
   PING_FRAME,
   wireApiFor,
+  toolShimFor,
+  offersCalls,
   usesTranslation,
+  providerModel,
+  blocksOf,
+  knownBlocks,
+  functionToolsOf,
   prepareRequest,
   toAnthropicResponse,
   createStreamTranslator,

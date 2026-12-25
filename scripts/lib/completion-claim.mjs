@@ -53,7 +53,8 @@ function questionExemptionOn() {
 }
 
 // The finalize gate passes { finalize: true }: its English check skips negated and deferred claims, and questions are read
-// clause by clause without the environment switch. The drift guard calls it with no options, as on dev.
+// clause by clause without the environment switch. The drift guard calls it with no options: with the switch off it matches dev,
+// with OMC_DRIFT_GUARD_QUESTION_EXEMPT=1 it also reads questions clause by clause, which dev does not.
 export function claimsCompletion(message, { finalize = false } = {}) {
   const exempt = finalize || questionExemptionOn();
   const english = finalize ? ENGLISH_FINALIZE_RE : ENGLISH_COMPLETION_RE;

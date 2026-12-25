@@ -156,6 +156,30 @@ describe('shell checks in the hooks', () => {
     }
   });
 
+  it('checks a Monitor command as a Bash command, and leaves a Monitor without one alone', () => {
+    const logDir = join(cwd, 'logs');
+    const extra = { OMC_SHELL_CHECKS: '1', OMC_SHELL_CHECKS_LOG_DIR: logDir, OMC_SHELL_SYNTAX_TIMEOUT_MS: SYNTAX_LIMIT };
+    const unclosed = 'echo "this command is longer than two hundred characters so that the syntax check also runs on Windows, where it covers only longer commands; the double quote is never closed until the end of the command';
+    const sid = session();
+    const denied = runHook('pre-tool-enforcer.mjs', preInput(unclosed, 'Monitor', sid), extra);
+    expect(denied.code, denied.stderr).toBe(0);
+    expect(decision(denied)).toBe(haveBash ? 'deny' : undefined);
+    if (haveBash) {
+      expect(String(denied.json?.hookSpecificOutput?.permissionDecisionReason).startsWith('[SHELL CHECK] ')).toBe(true);
+      expect(rows(join(logDir, 'checks.jsonl')).filter((row) => row.session_id === sid)).toEqual([expect.objectContaining({ tool_name: 'Monitor', decision: 'deny' })]);
+    }
+
+    const valid = runHook('pre-tool-enforcer.mjs', preInput('printf %s ok', 'Monitor', session()), extra);
+    expect(valid.code, valid.stderr).toBe(0);
+    expect(decision(valid)).not.toBe('deny');
+    expect(context(valid).includes('[SHELL CHECK]')).toBe(false);
+
+    const noCommand = runHook('pre-tool-enforcer.mjs', { hook_event_name: 'PreToolUse', tool_name: 'Monitor', tool_input: { description: 'watch the build' }, tool_use_id: 'toolu_monitor_nocommand', cwd, session_id: session(), permission_mode: 'bypassPermissions' }, extra);
+    expect(noCommand.code, noCommand.stderr).toBe(0);
+    expect(decision(noCommand)).not.toBe('deny');
+    expect(context(noCommand).includes('[SHELL CHECK]')).toBe(false);
+  });
+
   it('writes the log under the state root when OMC_SHELL_CHECKS_LOG_DIR is not set', () => {
     const sid = session();
     const extra = { OMC_SHELL_CHECKS: '1' };

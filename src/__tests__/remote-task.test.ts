@@ -14,6 +14,7 @@ import { buildOptInTools } from '../tools/opt-in-tools.js';
 import { addReplyPart, remoteTools, type ReplyParts } from '../tools/remote-tools.js';
 import { remoteCommand } from '../cli/commands/remote.js';
 import { acquireSlot, releaseSlot } from '../../scripts/lib/remote-runs.mjs';
+import { setOffRecord } from '../../scripts/lib/off-record-gate.mjs';
 
 // The takeover lock is checked with statSync. A test sets afterLockStat to act between that check and the next step,
 // which is how another taker's move is reproduced in one process. The hook runs once.
@@ -52,6 +53,9 @@ const ENV_KEYS = [
   'FAKE_CLAUDE_RELEASE',
   'FAKE_CLAUDE_HOLD',
   'FAKE_CLAUDE_RESULT_FILE',
+  'OMC_OFF_RECORD',
+  'OMC_JEV_LOG_DIR',
+  'CLAUDE_CODE_SESSION_ID',
 ] as const;
 
 // The last argument of ssh is the target, which is the grant name in these tests. Three targets behave differently:
@@ -323,6 +327,21 @@ describe.skipIf(!posix)('remote_task with a fake ssh and a fake claude', () => {
     expect(completions.map((event) => event.text ?? '').join('')).toBe(text);
   });
 
+  it('refuses the task in an off-record session before ssh starts, and runs it in an unmarked one', async () => {
+    process.env.OMC_OFF_RECORD = '1';
+    process.env.OMC_JEV_LOG_DIR = join(root, 'jev');
+    process.env.CLAUDE_CODE_SESSION_ID = 'sid-off';
+    setOffRecord({ sessionId: 'sid-off', offRecord: true }, process.env);
+    const refused = await remoteTask.handler({ host: 'b', workspace: ws, task: 'x' });
+    expect(refused.isError).toBe(true);
+    expect(refused.content[0].text).toContain('off-record');
+    expect(existsSync(claudeLog)).toBe(false);
+    process.env.CLAUDE_CODE_SESSION_ID = 'sid-on';
+    const allowed = await remoteTask.handler({ host: 'b', workspace: ws, task: 'x' });
+    expect(allowed.isError).toBeFalsy();
+    expect(claudeRuns()).toHaveLength(1);
+  });
+
   it('refuses a workspace outside the trusted list before claude starts', async () => {
     const result = await remoteTask.handler({ host: 'b', workspace: otherWs, task: 'x' });
     expect(result.isError).toBe(true);
@@ -576,6 +595,13 @@ describe.skipIf(!posix)('run slots', () => {
     expect(existsSync(slot)).toBe(true);
   });
 
+  it('holds the slot of a record that has no start identity: its pid may still be that run, so the slot is not freed', () => {
+    const legacy = writeSlot('legacy', 0, { pid: process.pid, id: 'older-writer', started: new Date().toISOString(), workspace: ws });
+    const slot = acquireSlot('legacy', { pid: process.pid, id: 'new', started: new Date().toISOString(), workspace: ws }) as string;
+    expect(slot).not.toBe(legacy);
+    expect(JSON.parse(readFileSync(legacy, 'utf8')).id).toBe('older-writer');
+  });
+
   it('does not take over a dead slot while another taker holds the takeover lock', () => {
     const dir = join(home, 'remote-runs', 'lock');
     const dead = writeSlot('lock', 0, { pid: 999_999_999, id: 'dead', started: new Date().toISOString(), workspace: ws });
@@ -702,12 +728,9 @@ describe.skipIf(!posix)('omc remote', () => {
   it('list shows the live runs of the grants, and revoke stops the runs of one grant', async () => {
     const run = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
     try {
-      const dir = join(home, 'remote-runs', 'ops');
-      mkdirSync(dir, { recursive: true });
-      writeFileSync(
-        join(dir, 'slot-0.json'),
-        JSON.stringify({ pid: run.pid, id: 'run-listed', started: new Date().toISOString(), workspace: ws }),
-      );
+      // acquireSlot records the start identity of the pid, as the runner does, so revoke may signal this run.
+      const slot = acquireSlot('ops', { pid: run.pid, id: 'run-listed', started: new Date().toISOString(), workspace: ws });
+      expect(slot).toBe(join(home, 'remote-runs', 'ops', 'slot-0.json'));
       const listed = await captureLog(() => remoteCommand().parseAsync(['list'], { from: 'user' }));
       expect(listed.join('\n')).toContain('run-listed');
       const exited = once(run, 'exit');
@@ -715,6 +738,24 @@ describe.skipIf(!posix)('omc remote', () => {
       expect(revoked.join('\n')).toContain('stopped 1 run');
       await exited;
     } finally {
+      run.kill();
+    }
+  });
+
+  it('revoke does not signal a run whose slot record has no start identity', async () => {
+    const run = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    const pid = run.pid as number;
+    const savedExitCode = process.exitCode;
+    try {
+      writeSlot('ops', 0, { pid, id: 'older-writer', started: new Date().toISOString(), workspace: ws });
+      const revoked = await captureLog(() => remoteCommand().parseAsync(['revoke', 'ops'], { from: 'user' }));
+      expect(revoked.join('\n')).toContain('stopped 0 runs');
+      expect(revoked.join('\n')).toContain(`not stopped: pid ${pid} (run older-writer)`);
+      // A run that is still alive after revoke makes the command fail.
+      expect(process.exitCode).toBe(1);
+      expect(processAlive(pid)).toBe(true);
+    } finally {
+      process.exitCode = savedExitCode;
       run.kill();
     }
   });

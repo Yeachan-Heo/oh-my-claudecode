@@ -32,6 +32,7 @@ import { renderThinking } from "./elements/thinking.js";
 import { renderSession } from "./elements/session.js";
 import { renderTokenUsage } from "./elements/token-usage.js";
 import { renderEnterpriseCost } from "./elements/enterprise-cost.js";
+import { renderCostForecast } from "./elements/cost-forecast.js";
 import { renderPromptTime } from "./elements/prompt-time.js";
 import { renderAutopilot } from "./elements/autopilot.js";
 import { renderCwd } from "./elements/cwd.js";
@@ -53,6 +54,7 @@ import { renderMissionBoard } from "./mission-board.js";
 import { renderSessionSummary } from "./elements/session-summary.js";
 import { renderLastTool } from "./elements/last-tool.js";
 import { renderJev } from "./elements/jev.js";
+import { renderAttention } from "./elements/attention.js";
 
 /**
  * ANSI escape sequence regex (matches SGR and other CSI sequences).
@@ -458,6 +460,11 @@ export async function render(
     if (tokenUsage) rendered.set("tokens", tokenUsage);
   }
 
+  if (context.costForecast) {
+    const costForecast = renderCostForecast(context.costForecast);
+    if (costForecast) rendered.set("costForecast", costForecast);
+  }
+
   if (enabledElements.ralph && context.ralph) {
     const ralph = renderRalph(context.ralph, config.thresholds, hudLabels);
     if (ralph) rendered.set("ralph", ralph);
@@ -555,6 +562,11 @@ export async function render(
 
   if (enabledElements.accountPool && context.accountPool) {
     rendered.set("accountPool", renderAccountPool(context.accountPool));
+  }
+
+  if (enabledElements.attention && context.attention) {
+    const attention = renderAttention(context.attention);
+    if (attention) rendered.set("attention", attention);
   }
 
   // -- detail-group elements --

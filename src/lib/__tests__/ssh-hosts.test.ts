@@ -456,6 +456,26 @@ describe('sshTargetArgs', () => {
     expect(sshTargetArgs({ name: 'prod', host: 'example.com' })).toEqual([...FIXED_OPTIONS, '--', 'example.com']);
   });
 
+  it('quotes the known_hosts path, so a temporary directory with a space stays one ssh argument', () => {
+    expect(sshTargetArgs({ name: 'prod', host: 'example.com' }, '/tmp/John Smith/omc-ssh-root-1/known_hosts')).toEqual([
+      ...FIXED_OPTIONS,
+      '-o',
+      'UserKnownHostsFile="/tmp/John Smith/omc-ssh-root-1/known_hosts"',
+      '--',
+      'example.com',
+    ]);
+  });
+
+  it('escapes a backslash and a quote inside the quoted known_hosts path', () => {
+    expect(sshTargetArgs({ name: 'prod', host: 'example.com' }, 'C:\\Users\\a "b"\\known_hosts')).toEqual([
+      ...FIXED_OPTIONS,
+      '-o',
+      'UserKnownHostsFile="C:\\\\Users\\\\a \\"b\\"\\\\known_hosts"',
+      '--',
+      'example.com',
+    ]);
+  });
+
   it('adds -p and -i before "--", and user@host as the target', () => {
     expect(sshTargetArgs({ name: 'prod', host: 'example.com', user: 'deploy', port: 2222, key: '/keys/id' })).toEqual([
       ...FIXED_OPTIONS,

@@ -360,6 +360,7 @@ const TIER = {
   description: rule.str,
   contextWindow: rule.int(1),
   wireApi: rule.oneOf('anthropic', 'chat-completions', 'responses', 'kiro'),
+  toolShim: rule.bool,
   vision: rule.bool,
 };
 const TIERS = Object.freeze(['opus', 'sonnet', 'haiku']);
@@ -661,8 +662,6 @@ function requireFields(profile, name) {
   }
 }
 
-// The fallback profile serves the requests that the pool of this profile cannot serve. It needs the pool switched on, must be
-// another defined profile, and must have no fallback of its own (no chains). The chain is off while the field is null.
 // The router needs an absolute module path and at least one virtual model id, and a virtual id is not a model id of the profile.
 function checkRouter(profile, name) {
   const router = profile.router;
@@ -675,6 +674,23 @@ function checkRouter(profile, name) {
   if (router.virtualModels.some((id) => ids.includes(id))) throw new ProfileError('bad_field', `provider profile field ${field}.virtualModels: expected ids that are not model ids of the profile`);
 }
 
+// The tool shim writes the calls into the answer text, so its model must be translated (a wireApi other than anthropic).
+function checkToolShim(profile, name) {
+  for (const tier of ['opus', 'sonnet', 'haiku']) {
+    const entry = profile.models[tier];
+    if (!isPlain(entry) || entry.toolShim !== true) continue;
+    if ((entry.wireApi ?? 'anthropic') === 'anthropic') {
+      throw new ProfileError('bad_field', `provider profile field profiles.${name}.models.${tier}.toolShim: expected a wireApi other than anthropic`);
+    }
+    // Kiro has native tool calling and its own translator, which does not run the shim.
+    if (entry.wireApi === 'kiro') {
+      throw new ProfileError('bad_field', `provider profile field profiles.${name}.models.${tier}.toolShim: the kiro wire format does not take the tool shim`);
+    }
+  }
+}
+
+// The fallback profile serves the requests that the pool of this profile cannot serve. It needs the pool switched on, must be
+// another defined profile, and must have no fallback of its own (no chains). The chain is off while the field is null.
 function checkFallback(profile, name, profiles) {
   const fallback = profile.accountPool.fallbackProfile;
   if (fallback === null) return;
@@ -833,10 +849,17 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   // Checked after the key-file override, so it covers the account the child would get.
   if (profile.accountPool.transport === 'process') {
     const other = accountsOf(profile).find((entry) => entry.type !== 'oauth-token');
-    if (other) throw new ProfileError('bad_field', `provider profile field profiles.${chosen}.accountPool.transport: the process transport takes oauth-token accounts only; account ${other.id} is ${other.type}`);
+    if (other) throw new ProfileError('bad_field', `provider profile field profiles.${chosen}.accountPool.transport: the process transport takes only oauth-token accounts; account ${other.id} is ${other.type}`);
   }
-  checkRouter(profile, chosen);
   if (pin) enforcePin(pin, chosen, warn);
+  checkRouter(profile, chosen);
+  checkToolShim(profile, chosen);
+  // The tool shim is opt-in twice: models.<tier>.toolShim and OMC_PROVIDER_TOOL_SHIM=1. Without the switch every tier is off.
+  if (nonEmpty(env.OMC_PROVIDER_TOOL_SHIM) !== '1') {
+    for (const tier of ['opus', 'sonnet', 'haiku']) {
+      if (isPlain(profile.models[tier]) && profile.models[tier].toolShim === true) profile.models[tier].toolShim = false;
+    }
+  }
   profile.name = chosen;
   profile.file = path;
   profile.stateDir = profile.stateDir ? resolve(expandHome(profile.stateDir)) : null;
@@ -895,16 +918,18 @@ function isKeyless(profile) {
 
 // Where the key goes: an https address, or a loopback address over http. A keyless profile (apiKey none) may also use a private network
 // address over http, because no secret travels there. The rule follows claw-code docs/local-openai-compatible-providers.md (MIT).
+// worker.baseUrl, the address of the provider workers, follows the same rule as baseUrl.
 function checkEndpoint(profile, chosen) {
-  const url = new URL(profile.baseUrl);
-  const loopback = LOOPBACK_HOSTS.includes(url.hostname);
-  if (isKeyless(profile)) {
-    if (!loopback && !isPrivateNetworkHost(url.hostname)) {
-      fail(`profiles.${chosen}.apiKey`, 'none only with a base URL on a loopback or private network host (127.0.0.1, localhost, [::1], 10/8, 172.16/12, 192.168/16)');
+  const keyless = isKeyless(profile);
+  for (const [field, value] of [['baseUrl', profile.baseUrl], ['worker.baseUrl', profile.worker.baseUrl]]) {
+    if (value === null) continue;
+    const url = new URL(value);
+    if (!keyless) {
+      if (!isKeyEndpoint(url)) fail(`profiles.${chosen}.${field}`, URL_RULE);
+    } else if (!LOOPBACK_HOSTS.includes(url.hostname) && !isPrivateNetworkHost(url.hostname)) {
+      fail(`profiles.${chosen}.apiKey`, `none only with a ${field} on a loopback or private network host (127.0.0.1, localhost, [::1], 10/8, 172.16/12, 192.168/16)`);
     }
-    return;
   }
-  if (!isKeyEndpoint(url)) fail(`profiles.${chosen}.baseUrl`, URL_RULE);
 }
 
 // The account pool rotates keys: with accountPool.enabled every account needs a key source, so apiKey none is refused there.
@@ -975,6 +1000,7 @@ module.exports = {
   GUARD_BLOCKED,
   loadProfile,
   profileStateDir,
+  readDocument,
   accountsOf,
   isKeyless,
   isPrivateNetworkHost,

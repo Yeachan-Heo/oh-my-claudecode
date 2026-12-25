@@ -858,14 +858,19 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     expect((await start(wide, fake, ['--retry-max-attempts', '2'])).code).toBe(0);
     expect((await call(wide)).status).toBe(502);
     expect(fake.requests).toEqual([]);
-    expect(readFileSync(join(wide.stateDir, 'proxy.log'), 'utf8')).toContain('attempts=1');
+    // The proxy writes the line of a request after it sends the answer, so wait for it.
+    const wideLog = () => readFileSync(join(wide.stateDir, 'proxy.log'), 'utf8');
+    await waitFor(() => wideLog().includes('attempts='), 3000);
+    expect(wideLog()).toContain('attempts=1');
 
     const refused = newCase('t-refused-retry');
     const gone = await makeFake();
     expect((await start(refused, gone, ['--retry-max-attempts', '2'])).code).toBe(0);
     await gone.close();
     expect((await call(refused)).status).toBe(502);
-    expect(readFileSync(join(refused.stateDir, 'proxy.log'), 'utf8')).toContain('attempts=3');
+    const refusedLog = () => readFileSync(join(refused.stateDir, 'proxy.log'), 'utf8');
+    await waitFor(() => refusedLog().includes('attempts='), 3000);
+    expect(refusedLog()).toContain('attempts=3');
   });
 
   it('(32b) extraHeaders and extraBody of the profile reach the upstream request; the client model and messages stay', async () => {
@@ -1140,7 +1145,7 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     expect((await run(['stop', '--profile', 'acme'], { env })).code).toBe(0);
   });
 
-  it('a running server keeps an anthropic model id change of the fallback profile and is replaced when its wire changes; the same models leave it alone', async () => {
+  it('a running server is replaced when the fallback profile changes a wire or the id of a translated tier; the same models and an anthropic id keep it', async () => {
     const dir = join(tmp.dir, 'fallback-models-restart');
     mkdirSync(dir, { recursive: true });
     const fake = await makeFake();
@@ -1174,20 +1179,26 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     expect((await boot()).out).toContain('already running');
     expect(await pidNow()).toBe(first);
 
-    // A renamed anthropic model is sent unchanged and only reported: the running server is kept.
+    // A renamed model of an anthropic tier keeps the server: stopping it would cut the sessions that use it.
     write({ ...plain, opus: { id: 'beta-xl' } });
     const renamed = await boot();
-    expect(renamed.code, renamed.err).toBe(0);
     expect(renamed.out).toContain('already running');
     expect(renamed.err).toContain('other fallback');
+    expect(await pidNow()).toBe(first);
 
     // The fallback moves to the chat-completions wire: a profile translates all of its tiers or none, so every tier names it.
     const translated = (tiers) => ({ ...tiers, ...Object.fromEntries(['opus', 'sonnet', 'haiku'].map((tier) => [tier, { ...tiers[tier], wireApi: 'chat-completions' }])) });
-    write(translated({ ...plain, opus: { id: 'beta-xl' } }));
+    write(translated(plain));
     const replaced = await boot();
     expect(replaced.code, replaced.err).toBe(0);
     expect(replaced.out).not.toContain('already running');
-    expect(await pidNow()).not.toBe(first);
+    const second = await pidNow();
+    expect(second).not.toBe(first);
+
+    // A renamed model of a translated tier: requests that move to the fallback use the id the running server started with.
+    write(translated({ ...plain, opus: { id: 'beta-xl' } }));
+    expect((await boot()).out).not.toContain('already running');
+    expect(await pidNow()).not.toBe(second);
     expect((await run(['stop', '--profile', 'acme'], { env })).code).toBe(0);
   });
 
@@ -1390,7 +1401,7 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     const answer = await streamAnswer(c);
     expect(answer.status).toBe(200);
     expect(answer.text).toContain('hello');
-    expect(answer.text.match(/message_stop/g)).toHaveLength(1);
+    expect(answer.text.match(/^event: message_stop$/gm)).toHaveLength(1);
     expect(answer.text).not.toContain('upstream stream');
     expect(answer.text).not.toContain('translation failed');
   });

@@ -327,7 +327,7 @@ export function isForbiddenOperationalArchivePath(path) {
     path === 'logs' || path.startsWith('logs/') ||
     path === 'sessions' || path.startsWith('sessions/') ||
     basenamePart.endsWith('.log') ||
-    /(?:^|\/)(?:release-)?evidence(?:[-_./]|$)/i.test(path) ||
+    (!/^(?:dist|src)\//.test(path) && /(?:^|\/)(?:release-)?evidence(?:[-_./]|$)/i.test(path)) ||
     /(?:^|\/)session(?:[-_.].*)?\.(?:json|log|txt)$/i.test(path)
   );
 }

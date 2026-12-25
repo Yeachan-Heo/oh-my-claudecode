@@ -38,6 +38,7 @@ import { getUsage, getSubscriptionInfo } from "./usage-api.js";
 import { accountPoolView, accountsStateDir, noticeCommandOf } from "./accounts-pool.js";
 import { executeCustomProvider } from "./custom-rate-provider.js";
 import { alignHudOutput, render } from "./render.js";
+import { resolveCostForecastSettings, updateCostForecast } from "./cost-forecast.js";
 import { detectApiKeySource } from "./elements/api-key-source.js";
 import { refreshMissionBoardState } from "./mission-board.js";
 import { sanitizeOutput } from "./sanitize.js";
@@ -65,6 +66,8 @@ import { join, basename, dirname } from "path";
 import { spawn } from "child_process";
 import { fileURLToPath } from "url";
 import { getOmcRoot } from "../lib/worktree-paths.js";
+import { offRecordMarkedSync } from "../../scripts/lib/off-record-gate.mjs";
+import { claimAttentionRefresh, readAttentionForHud } from "../features/attention/index.js";
 import { getClaudeConfigDir, getUpdateCheckCachePath } from "../utils/config-dir.js";
 
 hardenWindowsExeSearch();
@@ -196,6 +199,21 @@ export function _getSummaryProcessPid(): number | null {
 }
 
 /**
+ * Whether the HUD spawns the session summary now. Debounced: the cache must be absent or older than 60 seconds, so the
+ * HUD does not spawn a child on every poll (every ~1s); the child script still checks turn-count freshness itself.
+ * An off-record session sends nothing, so its summary is not generated (OMC_OFF_RECORD=1 and the session is switched off).
+ * @internal Exported for tests.
+ */
+export function sessionSummarySpawnDue(
+  sessionId: string,
+  sessionSummary: SessionSummaryState | null,
+  now: number,
+): boolean {
+  const stale = !sessionSummary?.generatedAt || now - new Date(sessionSummary.generatedAt).getTime() > 60_000;
+  return stale && !offRecordMarkedSync(sessionId);
+}
+
+/**
  * Spawn the session-summary script in the background to generate/update summary.
  * Fire-and-forget: does not block HUD rendering.
  * Guards against duplicate spawns by tracking the last spawn timestamp.
@@ -263,6 +281,30 @@ function spawnSessionSummaryScript(
         error instanceof Error ? error.message : error,
       );
     }
+  }
+}
+
+/**
+ * Start the attention refresh of `cwd` in the background, by a detached `omc attention --refresh-cache`. Like the session
+ * summary, the HUD never waits for it. Each statusline render is a new process, so the window is kept in the state root
+ * (claimAttentionRefresh), not in memory.
+ */
+function spawnAttentionRefresh(cwd: string): void {
+  // In compiled output: dist/hud/index.js -> ../cli/index.js
+  const cliPath = join(dirname(fileURLToPath(import.meta.url)), "..", "cli", "index.js");
+  if (!existsSync(cliPath) || !claimAttentionRefresh(cwd)) return;
+
+  try {
+    const child = spawn(process.execPath, [cliPath, "attention", "--refresh-cache"], {
+      cwd,
+      stdio: "ignore",
+      detached: true,
+      windowsHide: true,
+      env: process.env,
+    });
+    child.unref();
+  } catch {
+    // The HUD keeps showing the cache it has; the next claim after the window starts a refresh again.
   }
 }
 
@@ -516,14 +558,7 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
       const omcStateDir = join(getOmcRoot(cwd), "state");
       sessionSummary = readSessionSummary(omcStateDir, currentSessionId);
 
-      // Debounce: only spawn script if cache is absent or older than 60 seconds.
-      // This prevents spawning a child process on every HUD poll (every ~1s).
-      // The child script still checks turn-count freshness internally.
-      const shouldSpawn =
-        !sessionSummary?.generatedAt ||
-        Date.now() - new Date(sessionSummary.generatedAt).getTime() > 60_000;
-
-      if (shouldSpawn) {
+      if (sessionSummarySpawnDue(currentSessionId, sessionSummary, Date.now())) {
         spawnSessionSummaryScript(
           resolvedTranscriptPath,
           omcStateDir,
@@ -544,6 +579,9 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
       ? (await import("./metric-charts.js")).readVisibleMetricCharts(cwd, currentSessionId)
       : null;
     const jevState = config.elements.jev ? readJevStateForHud(process.env, Date.now(), settings) : null;
+    const attentionOn = config.elements.attention === true;
+    if (attentionOn && process.env.OMC_ATTENTION === "1") spawnAttentionRefresh(cwd);
+    const attention = attentionOn ? readAttentionForHud(process.env, cwd) : null;
     const contextPercent = getContextPercent(stdin);
     const payloadEstimate = estimatePayloadFromTranscriptPath(resolvedTranscriptPath);
 
@@ -559,6 +597,18 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
             return { subscriptionType: null, rateLimitTier: null };
           }
         })();
+
+    // Cost forecast for the rest of the run (opt-in: OMC_COST_FORECAST=1 or showCostForecast).
+    const costForecastSettings = resolveCostForecastSettings(process.env, config.elements, config.thresholds);
+    const costForecast = costForecastSettings.enabled
+      ? updateCostForecast({
+          directory: cwd,
+          sessionId: stdin.session_id || currentSessionId || undefined,
+          todos,
+          costUsd: stdin.cost?.total_cost_usd,
+          settings: costForecastSettings,
+        })
+      : null;
 
     // Build render context
     const context: HudRenderContext = {
@@ -609,9 +659,11 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
       sessionSummary,
       lastToolName: transcriptData.lastToolName,
       jevState,
+      costForecast,
       // The journals are read only when the element is shown: a status line with the element off would parse them on every refresh for nothing.
       accountSession: accountsDir !== null,
       accountPool: accountsDir && config.elements.accountPool !== false ? accountPoolView(accountsDir, stdin.session_id ?? null, Date.now()) : null,
+      attention,
       payloadEstimate,
       sessionId: stdin.session_id,
     };

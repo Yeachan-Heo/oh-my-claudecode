@@ -33,14 +33,7 @@ function startFakeServer() {
   return spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', 'provider-proxy', '_serve'], { stdio: 'ignore' });
 }
 
-// A real process that answers GET /health with a document whose request values differ from the ones start is given, so start
-// must replace it. It prints ready once it listens.
-function startHealthServer(port) {
-  const script = "require('node:http').createServer((q, r) => { r.setHeader('content-type', 'application/json'); r.end(JSON.stringify({ translation: '', values: 'other-values', limit: 4 })); }).listen(Number(process.argv[3]), '127.0.0.1', () => process.stdout.write('ready\\n'));";
-  return spawn(process.execPath, ['-e', script, 'provider-proxy', '_serve', String(port)], { stdio: ['ignore', 'pipe', 'ignore'] });
-}
-
-// A real process that answers GET /health with the given `settings` string.
+// A real process that answers GET /health with the given `settings` string. It prints ready once it listens.
 function startSettingsServer(port, settings) {
   const script = "require('node:http').createServer((q, r) => { r.setHeader('content-type', 'application/json'); r.end(JSON.stringify({ settings: process.argv[4], limit: 4 })); }).listen(Number(process.argv[3]), '127.0.0.1', () => process.stdout.write('ready\\n'));";
   return spawn(process.execPath, ['-e', script, 'provider-proxy', '_serve', String(port), settings], { stdio: ['ignore', 'pipe', 'ignore'] });
@@ -192,7 +185,8 @@ describe.skipIf(process.platform === 'win32')('provider proxy: stop keeps a serv
   it('start: a server with other request values that cannot be stopped keeps its state, fails with a message, and no new server starts', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'proxy-start-values-'));
     const port = await freePort();
-    const server = startHealthServer(port);
+    const router = { enabled: false, module: null, virtualModels: [], timeoutMs: null };
+    const server = startSettingsServer(port, JSON.stringify({ models: null, fallback: null, router, values: 'other-values' }));
     try {
       await new Promise((done) => server.stdout.once('data', done));
       writeState(dir, server.pid, port);

@@ -10,6 +10,7 @@ const { createHash } = require('node:crypto');
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { callModel } = require('./model-call.cjs');
+const { loadProfile, stateDirOf } = require('./profile.cjs');
 
 const PLACEHOLDER = '[image omitted: handled by the vision model in an earlier turn]';
 const TIER_NAMES = ['opus', 'sonnet', 'haiku'];
@@ -18,12 +19,22 @@ const TIER_NAMES = ['opus', 'sonnet', 'haiku'];
 // every tool continuation carries the images of its turn again, so an image is described once while it is kept, and the
 // text put in its place stays the same. Concurrent requests for one image share one call.
 const DESCRIPTION_LIMIT = 6000;
+// Output tokens: 1024 for one image; a document gets 1024 per page it sends.
+const IMAGE_MAX_TOKENS = 1024;
+const DOCUMENT_MAX_TOKENS_PER_PAGE = 1024;
+// The token budget of one PDF request grows with its pages up to this cap: a longer answer is cut short by the model's limit.
+const DOCUMENT_MAX_TOKENS = 4096;
+const INCOMPLETE_NOTE = '[answer cut short: the vision model output is incomplete]';
 const DESCRIPTION_CACHE_LIMIT = 256;
 const descriptionCache = new Map();
 const BRIDGE_ATTEMPTS = 2;
 const DESCRIBE_PROMPT = 'Describe this image in plain text: visible text, numbers, paths and layout. Answer with the description only.';
+const QUESTION_PROMPT = 'Answer this question about the image in plain text, with the answer only:';
 const MAX_TIMEOUT_MS = 2 ** 31 - 1;
 const SETTINGS_FILE = join('route', 'vision-settings.json');
+// PDF pages: one request sends at most PDF_PAGE_LIMIT pages, the most the Read tool shows at once.
+const PDF_PAGE_LIMIT = 20;
+const PAGE_ITEM = /^(\d+)(?:-(\d+))?$/;
 
 // A request the gateway cannot serve as asked; status and message go to the client, the message holds no key or body text.
 // providerStatus: the status the provider answered on the last failed bridge call (null when none), so the gateway can apply its
@@ -153,10 +164,17 @@ function remember(key, entry) {
   return entry;
 }
 
-// Text of one image from the vision model (the bridge). Throws VisionError 502 when every attempt fails; only the status of
-// the failed call is named, never its text.
-async function askVision(profile, ref, image, { env, timeoutMs, apiKey }) {
-  const request = { max_tokens: 1024, messages: [{ role: 'user', content: [image, { type: 'text', text: DESCRIBE_PROMPT }] }] };
+// The text of an answer, at most DESCRIPTION_LIMIT characters; a cut text, or one stopped at the output limit, says so.
+function completeText(text, stoppedAtLimit) {
+  if (!stoppedAtLimit && text.length <= DESCRIPTION_LIMIT) return text;
+  return `${text.slice(0, DESCRIPTION_LIMIT)}\n${INCOMPLETE_NOTE}`;
+}
+
+// Text of one image or document from the vision model. Throws VisionError 502 when every attempt fails; only the status of
+// the failed call is named, never its text. `question` replaces the description prompt with a question about the block.
+async function askVision(profile, ref, image, { env, timeoutMs, apiKey, question, maxTokens = IMAGE_MAX_TOKENS }) {
+  const prompt = question === undefined ? DESCRIBE_PROMPT : `${QUESTION_PROMPT} ${question}`;
+  const request = { max_tokens: maxTokens, messages: [{ role: 'user', content: [image, { type: 'text', text: prompt }] }] };
   let status = null;
   for (let attempt = 0; attempt < BRIDGE_ATTEMPTS; attempt++) {
     try {
@@ -164,7 +182,7 @@ async function askVision(profile, ref, image, { env, timeoutMs, apiKey }) {
       const text = Array.isArray(answer.content)
         ? answer.content.filter((block) => isObject(block) && block.type === 'text' && typeof block.text === 'string').map((block) => block.text).join('\n').trim()
         : '';
-      if (text !== '') return text.slice(0, DESCRIPTION_LIMIT);
+      if (text !== '') return completeText(text, answer.stop_reason === 'max_tokens');
     } catch (error) {
       // retried below; the error text can hold the request, so only the status is kept
       status = error.status ?? status;
@@ -173,8 +191,8 @@ async function askVision(profile, ref, image, { env, timeoutMs, apiKey }) {
   throw new VisionError(502, status === null ? 'vision bridge failed' : `vision bridge failed (provider answered ${status})`, status);
 }
 
-// Text of one image, from the cache when the image was described before (or is being described: concurrent requests share
-// one call). The shared call is tied to no request: a client that goes away stops waiting (waitFor), and the call goes on for the
+// Text of one image for the bridge, from the cache when the image was described before (or is being described: concurrent
+// requests share one call). The shared call is tied to no request: a client that goes away stops waiting (waitFor), and the call goes on for the
 // others. A failed call is dropped from the cache, so the next request tries again.
 function describe(profile, ref, image, { env, timeoutMs, apiKey, signal }) {
   const key = descriptionKey(ref, image);
@@ -207,6 +225,33 @@ function waitFor(pending, signal) {
       },
     );
   });
+}
+
+// The vision model a caller without the gateway uses: `model` (OMC_VISION_MODEL, the name of an extra model with vision true), or else
+// the first extra model with vision true, as the bridge of prepareTurn does. Throws VisionError 400 when there is none.
+function visionRef(profile, model) {
+  const visionModels = Object.keys(profile.extraModels).filter((name) => profile.extraModels[name].vision === true);
+  if (typeof model === 'string' && model.trim() !== '') {
+    const name = model.trim();
+    if (!visionModels.includes(name)) throw new VisionError(400, 'OMC_VISION_MODEL names no vision model of the profile');
+    return name;
+  }
+  if (visionModels.length === 0) throw new VisionError(400, 'the profile has no vision model');
+  return visionModels[0];
+}
+
+// Text of one image or PDF document block from the profile's vision model, with no gateway: the vision tool and the Read hook call it.
+// The timeout is the one of the bridge (visionTimeoutFor), with the profile's vision.timeoutMs as the fallback. Throws VisionError or
+// the profile error.
+async function describeWithProfile(block, { env = process.env, model, question, maxTokens } = {}) {
+  const { profile } = loadProfile(env);
+  const ref = visionRef(profile, model);
+  // The wire of a PDF document is the Anthropic Messages wire: the other wire protocols take no document block, so the call is refused here.
+  if (block.type === 'document' && profile.extraModels[ref].wireApi !== 'anthropic') {
+    throw new VisionError(501, 'the vision model speaks a wire protocol that takes no PDF documents: set OMC_VISION_MODEL to a vision model with wireApi anthropic');
+  }
+  const timeoutMs = visionTimeoutFor(stateDirOf(profile, env), ref, profile.vision.timeoutMs);
+  return askVision(profile, ref, block, { env, timeoutMs, question, maxTokens });
 }
 
 // The body to send for an image request, or null when it goes as it came (no images, or a model that reads images).
@@ -265,6 +310,64 @@ async function prepareTurn(body, profile, { env = process.env, stateDir, fallbac
   return { body: Buffer.from(JSON.stringify(next)), virtualModel: null };
 }
 
+// The pdf-lib module, an optional dependency. Without it a PDF is refused, so no page of it is sent.
+function loadPdfLib() {
+  try {
+    require.resolve('pdf-lib');
+  } catch {
+    throw new VisionError(501, 'pdf-lib is not installed: PDF pages cannot be selected');
+  }
+  return require('pdf-lib');
+}
+
+// The page numbers of a pages text such as "1-3,5": 1-based, in the order written, at most PDF_PAGE_LIMIT in all.
+function pageNumbers(text) {
+  const malformed = new VisionError(400, `pages must be numbers like "1-3,5": ${text}`);
+  const numbers = [];
+  for (const item of String(text).split(',')) {
+    const match = PAGE_ITEM.exec(item.trim());
+    if (!match) throw malformed;
+    const first = Number(match[1]);
+    const last = match[2] === undefined ? first : Number(match[2]);
+    if (first < 1 || last < first) throw malformed;
+    for (let page = first; page <= last; page++) {
+      numbers.push(page);
+      if (numbers.length > PDF_PAGE_LIMIT) throw new VisionError(400, `pages: at most ${PDF_PAGE_LIMIT} pages in one request`);
+    }
+  }
+  return numbers;
+}
+
+// The pages of a PDF named by pagesText, copied into a new PDF with pdf-lib. Without pagesText every page is taken, up to the limit.
+// Throws VisionError for a bad pages text, a page past the last page, or more than PDF_PAGE_LIMIT pages; the source is never sent.
+async function selectPages(bytes, pagesText) {
+  const pdfLib = loadPdfLib();
+  const source = await pdfLib.PDFDocument.load(bytes);
+  const count = source.getPageCount();
+  const numbers = pagesText === undefined ? Array.from({ length: count }, (_, index) => index + 1) : pageNumbers(pagesText);
+  if (numbers.length === 0) throw new VisionError(400, 'the PDF has no pages');
+  if (numbers.length > PDF_PAGE_LIMIT) throw new VisionError(400, `pages: at most ${PDF_PAGE_LIMIT} pages in one request`);
+  for (const page of numbers) {
+    if (page > count) throw new VisionError(400, `PDF has ${count} pages: page ${page} is out of range`);
+  }
+  const out = await pdfLib.PDFDocument.create();
+  const copied = await out.copyPages(source, numbers.map((page) => page - 1));
+  for (const page of copied) out.addPage(page);
+  return { bytes: Buffer.from(await out.save()), count: numbers.length };
+}
+
+async function selectPdfPages(bytes, pagesText) {
+  return (await selectPages(bytes, pagesText)).bytes;
+}
+
+// Text of the pages of a PDF from the profile's vision model: the selected pages go as one document block.
+async function describePdfPages(bytes, pagesText, options) {
+  const { bytes: pages, count } = await selectPages(bytes, pagesText);
+  const block = { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: pages.toString('base64') } };
+  return describeWithProfile(block, { ...options, maxTokens: Math.min(DOCUMENT_MAX_TOKENS_PER_PAGE * count, DOCUMENT_MAX_TOKENS) });
+}
+
 module.exports = {
   PLACEHOLDER, VisionError, prepareTurn, turnStart, imagesFrom, rewriteImages, mainHasVision, parseTimeoutMs, readVisionSettings, visionTimeoutFor, SETTINGS_FILE,
+  describeWithProfile, selectPdfPages, describePdfPages,
 };

@@ -316,6 +316,35 @@ describe('Kiro through the gateway', () => {
     });
   });
 
+  describe('a Kiro fallback profile of an account pool', () => {
+    let mainState;
+    beforeAll(async () => {
+      mainState = join(dir, 'fallback-main');
+      mkdirSync(mainState, { recursive: true });
+      const accountKey = join(dir, 'fallback-account-key');
+      writeFileSync(accountKey, `${POOL_KEYS.alpha}\n`, { mode: 0o600 });
+      const anthropic = { id: 'claude-sonnet-4-5' };
+      const kiroModel = { id: 'auto', wireApi: 'kiro' };
+      const profilesFile = join(dir, 'fallback-providers.json');
+      const profiles = {
+        main: { baseUrl: upstreamUrl, stateDir: mainState, models: { opus: anthropic, sonnet: anthropic, haiku: anthropic, default: 'sonnet' }, accounts: [{ id: 'alpha', label: 'alpha label', type: 'api-key', key: { file: accountKey } }], accountPool: { enabled: true, fallbackProfile: 'kiro-fallback' } },
+        'kiro-fallback': { baseUrl: upstreamUrl, stateDir: join(dir, 'fallback-kiro'), apiKey: { file: join(dir, 'key') }, accountPool: { enabled: true }, models: { opus: kiroModel, sonnet: kiroModel, haiku: kiroModel, default: 'sonnet' } },
+      };
+      writeFileSync(profilesFile, JSON.stringify({ defaultProfile: 'main', profiles }), { mode: 0o600 });
+      const started = await runProxy(['start', '--profile', 'main', '--state-dir', mainState, '--port', '0', '--client-token', 'none', '--idle-timeout', '120', '--retry-base-delay-ms', '5', '--retry-max-delay-ms', '20'], { OMC_KIRO: '1', OMC_PROVIDER_PROFILES_FILE: profilesFile });
+      expect(started.code, started.err).toBe(0);
+    });
+
+    afterAll(async () => {
+      await runProxy(['stop', '--state-dir', mainState], {});
+    });
+
+    it('a Kiro fallback profile writes the Kiro notice once to the server.out of the gateway', () => {
+      const text = readFileSync(join(mainState, 'server.out'), 'utf8');
+      expect(text.split('Kiro requests carry the Kiro CLI identity').length - 1).toBe(1);
+    });
+  });
+
   it('the Kiro notice is one line in server.out, and a restart of the gateway on the same state directory adds none', async () => {
     const count = () => readFileSync(join(stateDir, 'server.out'), 'utf8').split('Kiro requests carry the Kiro CLI identity').length - 1;
     expect(count()).toBe(1);
