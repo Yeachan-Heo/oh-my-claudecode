@@ -108,14 +108,25 @@ fi
 
 # Remove commands (older releases only; current installs write none)
 echo -e "${BLUE}Removing commands...${NC}"
+# Older OMC command files name the plugin; a user's own file with the same name does not. Unrecognized files are kept.
+is_omc_command() {
+  local file="$1"
+  [[ -f "$file" && ! -L "$file" ]] && grep -Fq 'oh-my-claudecode' "$file"
+}
 # A linked commands directory may be shared with another config; never delete through it.
 if [[ ! -L "$CLAUDE_CONFIG_DIR/commands" ]]; then
-  rm -f "$CLAUDE_CONFIG_DIR/commands/coordinator.md"
-  rm -f "$CLAUDE_CONFIG_DIR/commands/omc.md"
-  rm -f "$CLAUDE_CONFIG_DIR/commands/ultrawork.md"
-  rm -f "$CLAUDE_CONFIG_DIR/commands/deepsearch.md"
-  rm -f "$CLAUDE_CONFIG_DIR/commands/planner.md"
-  rm -f "$CLAUDE_CONFIG_DIR/commands/orchestrator.md"
+  kept_commands=()
+  for name in coordinator omc ultrawork deepsearch planner orchestrator; do
+    command_file="$CLAUDE_CONFIG_DIR/commands/$name.md"
+    if is_omc_command "$command_file"; then
+      rm -f "$command_file"
+    elif [[ -e "$command_file" || -L "$command_file" ]]; then
+      kept_commands+=("$name.md")
+    fi
+  done
+  if [[ ${#kept_commands[@]} -gt 0 ]]; then
+    echo "Kept ${kept_commands[*]} in $CLAUDE_CONFIG_DIR/commands: not recognized as OMC commands."
+  fi
 fi
 
 # Installation merges into existing directories. Walk only bundled entries, never user links.
