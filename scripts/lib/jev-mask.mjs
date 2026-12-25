@@ -554,16 +554,48 @@ export function derivedFormSource(form) {
 // (ASCII punctuation; `_`, `"` and `'` are not one). A literal that looks like a secret: 12 characters or more of letters and digits, with
 // both, and a word end after it. Inside quotes or after a colon a hyphen belongs to the literal too.
 const LITERAL_NAME_WORD = String.raw`(?<![A-Za-z0-9_])[A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|CREDENTIALS?)`;
-const PASSWORD_NAME_WORD = String.raw`(?<![A-Za-z0-9])[A-Za-z0-9_]*(?:PASSWORD|PASSWD|PWD)`;
+
 const LITERAL_SEPARATOR = String.raw`(?:[ \t]+=[ \t]*|[ \t]*=[ \t]+|[ \t]*:[ \t]*)`;
 const DIGIT_OR_SPECIAL = String.raw`[0-9!#-&(-/:-@\[-^\x60{-~]`;
-const LITERAL_SECRET = String.raw`(?=[A-Za-z0-9]*[0-9])(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{12,}(?=["']?(?:[\s,;)}\]]|$))`;
-const LITERAL_SECRET_HYPHEN = String.raw`(?=(?:[A-Za-z0-9]-*){12})(?=[A-Za-z0-9-]*[0-9])(?=[A-Za-z0-9-]*[A-Za-z])[A-Za-z0-9-]+(?=["']?(?:[\s,;)}\]]|$))`;
+// A UUID, a 40 or 64 character hex digest (git, sha256) or a `sha256-` integrity value is no secret literal; the literal rules read a value
+// only after this check.
+const NOT_UUID_OR_HASH = String.raw`(?![0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}(?![A-Za-z0-9-])|(?:[0-9A-Fa-f]{40}|[0-9A-Fa-f]{64})(?![A-Za-z0-9])|sha(?:1|224|256|384|512)-)`;
+const LITERAL_SECRET = String.raw`${NOT_UUID_OR_HASH}(?=[A-Za-z0-9]*[0-9])(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{12,}(?=["']?(?:[\s,;)}\]]|$))`;
+const LITERAL_SECRET_HYPHEN = String.raw`${NOT_UUID_OR_HASH}(?=(?:[A-Za-z0-9]-*){12})(?=[A-Za-z0-9-]*[0-9])(?=[A-Za-z0-9-]*[A-Za-z])[A-Za-z0-9-]+(?=["']?(?:[\s,;)}\]]|$))`;
+// A quoted password value, read by a scan: a name that holds PASSWORD, PASSWD or PWD (any case, not inside a longer word), `=` or `:`
+// (spaces allowed), then a quote. The value runs to the closing quote of the same kind on the same line; an escaped quote is one
+// character. It is masked from six characters with a digit or a special character, and not when it starts with `$`. One pass over the
+// line, so a long value costs no stack and no backtracking.
+const DIGIT_OR_SPECIAL_CHAR = new RegExp(DIGIT_OR_SPECIAL);
+function quotedPasswordParts(source) {
+  const parts = [];
+  const name = /(?<![A-Za-z0-9_])[A-Za-z0-9_]*(?:PASSWORD|PASSWD|PWD)[ \t]*[=:][ \t]*(["'])/gi;
+  for (let m = name.exec(source); m; m = name.exec(source)) {
+    const quote = m[1];
+    const start = m.index + m[0].length;
+    let units = 0;
+    let special = false;
+    let close = -1;
+    let i = start;
+    while (i < source.length) {
+      const c = source[i];
+      if (c === quote) { close = i; break; }
+      if (c === '\r' || c === '\n') break;
+      if (DIGIT_OR_SPECIAL_CHAR.test(c)) special = true;
+      i += c === '\\' && source[i + 1] === quote ? 2 : 1;
+      units += 1;
+    }
+    if (close >= 0 && source[start] !== '$' && units >= 6 && special) parts.push([start, close, '***']);
+    name.lastIndex = close >= 0 ? close + 1 : start;
+  }
+  return parts;
+}
+
 const HIGH_CONFIDENCE_RULES = [
   [urlPasswordParts],
   [/((?:authorization|proxy-authorization)(?:["'][ \t]*:[ \t]*["']?|[ \t]*:[ \t]*(?:["'][ \t]*(?=(?:bearer|basic|token)[ \t]+))?)(?!`?(?:[A-Za-z][A-Za-z0-9._-]*[ \t]+)?\$)(?:(?:bearer|basic|token)[ \t]*)?)[^\s"']+/gi],
   [/((?:authorization|proxy-authorization)(?:["'][ \t]*:[ \t]*["']?|[ \t]*:[ \t]*(?:["'][ \t]*(?=[A-Za-z][A-Za-z0-9._-]*[ \t]+))?))(?!(?:bearer|basic|token)[ \t])(?!`?(?:[A-Za-z][A-Za-z0-9._-]*[ \t]+)?\$)(?:[A-Za-z][A-Za-z0-9._-]*[ \t]+[A-Za-z][A-Za-z0-9_-]*=[^\r\n]*|[A-Za-z][A-Za-z0-9._-]*[ \t]+[^\s"']+)/gi],
-  [/((?:set-)?cookie(?:["'][ \t]*:[ \t]*["']?|[ \t]*:[ \t]*))(?!`?\$)[^\r\n"']+/gi],
+  [/((?:set-)?cookie(?:["'][ \t]*:[ \t]*["']?|[ \t]*:[ \t]*))(?![ \t]*`?\$)[^\r\n"']+/gi],
   [/(\bbearer[ \t]+)[A-Za-z0-9._~+/=-]{8,}/gi],
   [/((?:^|\s)(?:-u|--user)(?:[ \t]+|=)["']?[^\s:"']+:)(?!`?\$)[^\s"']+/g],
   [/((?:^|\s)--(?:password|passwd|pass|token|secret|api-key|apikey|access-token|auth-token|client-secret)(?:[ \t]+|=)["']?)(?!`?\$)[^\s"']+/gi],
@@ -576,10 +608,13 @@ const HIGH_CONFIDENCE_RULES = [
   [/(?<![A-Za-z0-9])(AIza)[0-9A-Za-z_-]{35}/g],
   [/(?<![A-Za-z0-9])(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b/g, 4],
   [/\beyJ(?:[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|[A-Za-z0-9_-]*)/g, (m) => m[0].includes('.') ? 3 : Infinity],
-  // An assignment of a credential name: the name ends in KEY, TOKEN, SECRET, PASSWORD, PASSWD, PASS, PWD, CREDENTIAL or CREDENTIALS. A name
-  // that only holds such a word (MAX_TOKENS, TOKEN_LIMIT, KEY_COUNT) is not one. The name starts at a word boundary, so `export NAME=` and an
-  // indented `NAME=` match. A name of any case with `=` and no space takes the rest of the line (a quoted password the quote rule below takes is left to it), unless the value is a variable (`$...`) or empty.
-  [/(?<![^\s;])([A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|CREDENTIALS?)=)(?!["']?\$)(?!(?:""|'')?(?:[ \t;\r\n]|$))(?!(?<=(?:PASSWORD|PASSWD|PWD)=)(?:"(?=(?:\\"|[^"\r\n]){6,}")(?=(?:\\"|[^"\r\n])*?[0-9!#-&(-/:-@\[-^\x60{-~])|'(?=(?:\\'|[^'\r\n]){6,}')(?=(?:\\'|[^'\r\n])*?[0-9!#-&(-/:-@\[-^\x60{-~])))[^\r\n]*/gi],
+  // An environment assignment: the name is upper case and holds one of the credential words; the value is the rest of the line.
+  // The keyword is found by a lookahead first: a name without one is read once, and a run with many keywords is not read again from each.
+  [/^(?=[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL))([A-Z0-9_]*=)[^\r\n]*/gm],
+  // The same assignment after a space, a tab or a `;` too (`export API_KEY_PROD=...`, `FOO=1; DB_PASSWORD=...`), in capitals only: a name
+  // in another case (`apiKey=`, `key={...}`) is left. The value is the rest of the line, unless it is a variable or empty. PASS and PWD are
+  // not in the list: `PASS=0` is code, and a bare PASS is read by the literal rules below.
+  [/(?<![^\s;])(?=[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL))([A-Z0-9_]+=)(?!["']?\$)(?![ \t]*(?:""|'')?(?:[;\r\n]|$))[^\r\n]*/g],
   // Any other case of the name, a colon, or `=` with a space around it: only a literal that looks like a secret is masked, inside its quotes
   // when it has them. A password name also masks a quoted value of at least 6 characters with a digit or a special character, spaces and
   // escaped quotes included. A value that starts with `$` stays. `password: string`, `token = getToken()` and `password = input.password`
@@ -587,8 +622,7 @@ const HIGH_CONFIDENCE_RULES = [
   [new RegExp(String.raw`(${LITERAL_NAME_WORD}${LITERAL_SEPARATOR}["']?)${LITERAL_SECRET}`, 'gi')],
   [new RegExp(String.raw`(${LITERAL_NAME_WORD}(?:[ \t]*:[ \t]*|[ \t]+=[ \t]*|[ \t]*=[ \t]+)["'])${LITERAL_SECRET_HYPHEN}`, 'gi')],
   [new RegExp(String.raw`(${LITERAL_NAME_WORD}[ \t]*:[ \t]*)${LITERAL_SECRET_HYPHEN}`, 'gi')],
-  [new RegExp(String.raw`(${PASSWORD_NAME_WORD}[ \t]*[=:][ \t]*")(?!\$)(?=(?:\\"|[^"\r\n]){6,}")(?=(?:\\"|[^"\r\n])*?${DIGIT_OR_SPECIAL})(?:\\"|[^"\r\n])+`, 'gi')],
-  [new RegExp(String.raw`(${PASSWORD_NAME_WORD}[ \t]*[=:][ \t]*')(?!\$)(?=(?:\\'|[^'\r\n]){6,}')(?=(?:\\'|[^'\r\n])*?${DIGIT_OR_SPECIAL})(?:\\'|[^'\r\n])+`, 'gi')],
+  [quotedPasswordParts],
 ];
 
 /**

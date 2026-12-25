@@ -32,6 +32,7 @@ import { readDedupDenial } from './lib/read-dedup.mjs';
 import { writeReadSkeleton } from './lib/code-skeleton.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
 import { readStdin } from './lib/stdin.mjs';
+import { maskedLineWriteRefusal } from './lib/tool-output-redact.mjs';
 import { appendRegularFile } from './lib/regular-file.mjs';
 import { checkApprovedSpec } from './lib/spec-approval.mjs';
 import { resolveConfiguredAgentModel } from './lib/agent-model-config.mjs';
@@ -4500,6 +4501,13 @@ async function main() {
         : typeof data.sessionId === 'string'
           ? data.sessionId
           : '';
+
+    // A Write, Edit or MultiEdit whose new text repeats a masked line of the file is refused: the real value would be overwritten.
+    const maskedRefusal = maskedLineWriteRefusal(data.tool_name || data.toolName || '', data.tool_input || data.toolInput || {});
+    if (maskedRefusal) {
+      emitPreToolUseOutput({ continue: true, hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: maskedRefusal } }, data);
+      return;
+    }
 
     // Opt-in temp tracking (OMC_TEMP_CLEANUP=track|clean): an Edit, MultiEdit or Write of a tracked temp file is marked for the PostToolUse of this call.
     if (process.env.OMC_TEMP_CLEANUP && sessionId) {

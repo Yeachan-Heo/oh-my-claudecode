@@ -8,7 +8,7 @@
  * WITHHELD_MARKER, and the number of characters left out is reported.
  */
 
-import { appendFileSync, mkdirSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 
 import { maskHighConfidenceSecrets, maskPrivateKeys } from './jev-mask.mjs';
@@ -24,9 +24,58 @@ export const NO_REPLACE = new Set();
  * The value a memory tool stores: masked with the tool-output profile, under the same switch (OMC_REDACT_TOOL_OUTPUT=0 turns it off).
  * A masking that fails throws, so nothing is stored unmasked.
  */
-export function maskForStorage(value) {
+export function maskForStorage(value, budgetMs = REDACT_BUDGET_MS) {
   if (process.env.OMC_REDACT_TOOL_OUTPUT === '0') return value;
-  return redactToolResponse('memory-store', value).value;
+  const masked = redactToolResponse('memory-store', value, { budgetMs });
+  if (masked.unscanned > 0) {
+    throw new Error(`the text was not fully scanned (${masked.unscanned} characters withheld), so nothing is stored`);
+  }
+  return masked.value;
+}
+
+// The warning every masked result carries: a masked line written back would overwrite the real value, so such a write is refused.
+export const MASKED_WRITE_WARNING = 'Do not write masked text back into a file: a Write, Edit or MultiEdit whose new text repeats a masked line is refused, because it would overwrite the real value. Change only the other lines, with Edit.';
+
+// The new text of a Write, Edit or MultiEdit call.
+function newTextsOf(toolName, toolInput) {
+  if (toolName === 'Write') return [toolInput.content];
+  if (toolName === 'Edit') return [toolInput.new_string];
+  return (Array.isArray(toolInput.edits) ? toolInput.edits : []).map((edit) => edit?.new_string);
+}
+
+const withoutCr = (line) => line.replace(/\r$/, '');
+
+/**
+ * Refuses a Write, Edit or MultiEdit whose new text holds a line of the file in masked form (`DB_PASSWORD=***`) that the file does not
+ * hold as it is: the write would put the masked text in place of the real value. Returns the refusal, or null when the write may go on.
+ * A file that does not exist yet has no line to compare.
+ */
+export function maskedLineWriteRefusal(toolName, toolInput) {
+  if (!['Write', 'Edit', 'MultiEdit'].includes(toolName) || typeof toolInput?.file_path !== 'string') return null;
+  const texts = newTextsOf(toolName, toolInput).filter((text) => typeof text === 'string');
+  if (texts.length === 0) return null;
+  let file;
+  try {
+    file = readFileSync(toolInput.file_path, 'utf8');
+  } catch {
+    return null;
+  }
+  const lines = file.split('\n').map(withoutCr);
+  const masked = maskHighConfidenceSecrets(file).split('\n').map(withoutCr);
+  const raw = new Set(lines);
+  const forms = new Set();
+  for (let i = 0; i < lines.length; i += 1) {
+    if (masked[i] !== lines[i] && !raw.has(masked[i])) forms.add(masked[i]);
+  }
+  if (forms.size === 0) return null;
+  for (const text of texts) {
+    for (const line of text.split('\n').map(withoutCr)) {
+      if (forms.has(line)) {
+        return `[REDACT] Refused: the new text repeats the line "${line.slice(0, 200)}" of ${toolInput.file_path.slice(0, 300)} in masked form, and the file holds the real value on that line. Writing it would overwrite the value. Keep that line as it is: change only the other lines, with Edit (an old_string without the masked line), or write back the real value from its source.`;
+      }
+    }
+  }
+  return null;
 }
 
 const SEGMENT_CHARS = 64 * 1024;

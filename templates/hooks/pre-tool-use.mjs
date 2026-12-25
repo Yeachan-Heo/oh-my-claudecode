@@ -17,6 +17,7 @@ import { renewCacheOccupancy } from './lib/cache-occupancy.mjs';
 import { isSkillVisibleToUser } from './lib/skill-entitlements.mjs';
 import { skillStateDenialForName } from './lib/skill-state-gates.mjs';
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
+import { maskedLineWriteRefusal } from './lib/tool-output-redact.mjs';
 
 hardenWindowsExeSearch();
 
@@ -1788,6 +1789,12 @@ async function main() {
 
   // Extract tool name (handle both cases)
   const toolName = data.tool_name || data.toolName || '';
+  // A Write, Edit or MultiEdit whose new text repeats a masked line of the file is refused: the real value would be overwritten.
+  const maskedRefusal = maskedLineWriteRefusal(toolName, data.tool_input || data.toolInput || {});
+  if (maskedRefusal) {
+    emitPreToolUseOutput({ continue: true, hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: maskedRefusal } }, data);
+    return;
+  }
   const worker = teamWorkerIdentity();
   const directory = data.cwd || data.directory || data.tool_input?.cwd || data.toolInput?.cwd || data.tool_input?.directory || data.toolInput?.directory || process.cwd();
   // Opt-in secrets group: a subagent may not ask for a secret, and the agent may not read, search or change the secret store.

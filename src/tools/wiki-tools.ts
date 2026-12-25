@@ -167,6 +167,16 @@ export const wikiIngestTool: ToolDefinition<{
           isError: true,
         };
       }
+      // The tags, sources and aliases go into the page as they are, so each is read by the same rule as the title.
+      if ([...args.tags, ...(args.sources ?? []), ...(args.aliases ?? [])].some(titleHoldsCredential)) {
+        return {
+          content: [{
+            type: 'text' as const,
+            text: 'Error ingesting into wiki: a tag, a source or an alias holds a credential, so the page was not written.',
+          }],
+          isError: true,
+        };
+      }
       const resolved = resolveWikiRoot(args.workingDirectory);
       if (!resolved.ok) {
         return {
