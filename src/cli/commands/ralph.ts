@@ -815,7 +815,9 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
     // The deslop record is written before Step 7.6, so only a successful final
     // verification ends the run and releases the sibling ralph state.
     const deactivateAfterSuccessfulVerification = () => {
-      if (sessionId && closeout.required && closeout.satisfied) {
+      // A command that could not run proves nothing, so the state is released only when at least one command ran.
+      const ranAny = Object.values(current).some((entry) => !entry.unrunnable);
+      if (sessionId && closeout.required && closeout.satisfied && ranAny) {
         deactivateRalphStateForCloseout(closeoutPath(stateRoot, sessionId), sessionId, now);
       }
     };
@@ -868,6 +870,7 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
         console.log(`ralph verify: ${closeoutNote}`);
         return 1;
       }
+      if (diff.newSignatures.length === 0) deactivateAfterSuccessfulVerification();
       return 0;
     }
     if (diff.newSignatures.length > 0) {
