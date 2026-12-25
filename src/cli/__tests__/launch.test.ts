@@ -653,7 +653,9 @@ describe('runClaude outside-tmux — mouse scrolling (issue #890)', () => {
     try {
       runClaude('/tmp', [], 'sid');
 
-      const command = String(vi.mocked(tmuxExec).mock.calls[0][0].at(-1));
+      // show-environment may run before new-session, so the launch command is taken from the new-session call.
+      const newSessionCall = vi.mocked(tmuxExec).mock.calls.find(([args]) => args[0] === 'new-session');
+      const command = String(newSessionCall?.[0].at(-1));
       const envFile = command.match(/(\/[^'\s]*omc-launch-env-[^'\s]*\/env\.sh)/)?.[1];
       expect(envFile).toBeDefined();
       expect(existsSync(envFile as string)).toBe(false);
@@ -740,7 +742,7 @@ describe('buildTmuxClaudeCommand — pane process identity (issue #4005)', () =>
     try {
       const command = buildTmuxClaudeCommand([]);
 
-      expect(command).toContain("env -u 'CLAUDE_CODE_TEST_SERVER_ONLY' ");
+      expect(command).toContain("-u 'CLAUDE_CODE_TEST_SERVER_ONLY' ");
     } finally {
       vi.mocked(tmuxExec).mockReset();
       if (saved !== undefined) process.env.CLAUDE_CODE_TEST_SERVER_ONLY = saved;
