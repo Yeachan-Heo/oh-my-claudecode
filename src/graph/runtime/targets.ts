@@ -11,7 +11,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync }
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import { atomicWriteFileSync } from "../../lib/atomic-write.js";
-import { projectOmcRoot } from "../../lib/worktree-paths.js";
+import { getOmcRoot } from "../../lib/worktree-paths.js";
 import {
   buildContainerRemoveArgv,
   buildContainerRunArgv,
@@ -59,9 +59,18 @@ export function assertGraphTargetsEnabled(env: NodeJS.ProcessEnv): void {
   }
 }
 
+/** Repo root of `cwd`, or `cwd` itself outside a git repository. */
+function repoTopLevel(cwd: string): string {
+  try {
+    return gitOutput(cwd, ["rev-parse", "--show-toplevel"]).trim();
+  } catch {
+    return cwd;
+  }
+}
+
 /** Registry location for the project in `cwd`: the OMC state root of its repo, so a start below the root uses the same file. */
 export function graphTargetRegistryPath(cwd: string): string {
-  return join(projectOmcRoot(cwd), "graph-targets.json");
+  return join(getOmcRoot(repoTopLevel(cwd)), "graph-targets.json");
 }
 
 /** Validates one registry entry and returns it in its canonical shape. */
