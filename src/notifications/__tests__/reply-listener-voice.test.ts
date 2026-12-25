@@ -447,7 +447,7 @@ describe("Telegram voice messages with OMC_CHANNELS_OPS=1", () => {
 describe("Telegram text messages", () => {
   it("cuts a long reply at maxMessageLength even when the sender types the separator", async () => {
     telegram.batches.push([
-      { update_id: 60, message: { message_id: 560, chat: { id: Number(CHAT_ID) }, reply_to_message: { message_id: 77 }, text: `${"x".repeat(30)}\uE000tail` } },
+      { update_id: 60, message: { message_id: 560, chat: { id: Number(CHAT_ID) }, from: { id: Number(SENDER_ID) }, reply_to_message: { message_id: 77 }, text: `${"x".repeat(30)}\uE000tail` } },
     ]);
 
     await reply.pollTelegram({ ...daemonConfig(), includePrefix: false, maxMessageLength: 20 }, daemonState(), new reply.RateLimiter(60));

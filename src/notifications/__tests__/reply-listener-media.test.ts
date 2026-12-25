@@ -107,7 +107,7 @@ function photoUpdate(updateId: number, fileId: string, extra: Record<string, unk
     update_id: updateId,
     message: {
       message_id: 600 + updateId,
-      chat: { id: Number(CHAT_ID) },
+      chat: { id: Number(CHAT_ID) }, from: { id: Number(CHAT_ID) },
       reply_to_message: { message_id: 77 },
       media_group_id: "g1",
       ...(updateId === 1 ? { caption: "co tu jest" } : {}),
@@ -125,7 +125,7 @@ function documentUpdate(updateId: number, fileSize: number): Record<string, unkn
     update_id: updateId,
     message: {
       message_id: 600 + updateId,
-      chat: { id: Number(CHAT_ID) },
+      chat: { id: Number(CHAT_ID) }, from: { id: Number(CHAT_ID) },
       reply_to_message: { message_id: 77 },
       document: { file_id: "doc-big", file_name: "big.zip", file_size: fileSize },
     },
@@ -213,7 +213,7 @@ afterAll(() => {
 function locationUpdate(updateId: number, parts: Record<string, unknown>): Record<string, unknown> {
   return {
     update_id: updateId,
-    message: { message_id: 700 + updateId, chat: { id: Number(CHAT_ID) }, reply_to_message: { message_id: 77 }, ...parts },
+    message: { message_id: 700 + updateId, chat: { id: Number(CHAT_ID) }, from: { id: Number(CHAT_ID) }, reply_to_message: { message_id: 77 }, ...parts },
   };
 }
 
@@ -245,7 +245,7 @@ describe("Phase reactions through the reply daemon with OMC_CHANNEL_MEDIA=1", ()
     rmSync(pointerFile(), { force: true });
     turnStartsOnInjection(join(home, "progress-telegram.jsonl"), ["Read", "Edit"], "end");
     telegram.batches.push([
-      { update_id: 9, message: { message_id: 909, chat: { id: Number(CHAT_ID) }, reply_to_message: { message_id: 77 }, text: "go on" } },
+      { update_id: 9, message: { message_id: 909, chat: { id: Number(CHAT_ID) }, from: { id: Number(CHAT_ID) }, reply_to_message: { message_id: 77 }, text: "go on" } },
     ]);
 
     await reply.pollTelegram(daemonConfig(), daemonState(), new reply.RateLimiter(60));
@@ -384,7 +384,7 @@ describe("Phase reactions through the reply daemon with OMC_CHANNEL_MEDIA=1", ()
       rmSync(pointerFile(), { force: true });
       turnStartsOnInjection(join(home, "progress-ops.jsonl"), ["Read", "Edit"], "end");
       telegram.batches.push([
-        { update_id: 19, message: { message_id: 919, chat: { id: Number(CHAT_ID) }, reply_to_message: { message_id: 77 }, text: "go on" } },
+        { update_id: 19, message: { message_id: 919, chat: { id: Number(CHAT_ID) }, from: { id: Number(CHAT_ID) }, reply_to_message: { message_id: 77 }, text: "go on" } },
       ]);
 
       await reply.pollTelegram(daemonConfig(), daemonState(), new reply.RateLimiter(60));

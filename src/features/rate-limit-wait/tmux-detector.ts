@@ -1255,8 +1255,9 @@ function windowsShellScript(name: string, commandLine: string): string | null {
 
 /**
  * Whether the shell was started with a script or a `-c` command, not as a plain interactive shell. Arguments are read from the
- * start: `-i` and options that take a value (`-o`, `+o`, `-O`, `+O`, `--rcfile`, `--init-file`, `--emulate`) mean an interactive
- * shell; other options are skipped. Any child of such a shell counts as its provider, so a background job of the shell counts too.
+ * start. `-i` (also inside a cluster such as `-ci`) and `--rcfile`, `--init-file`, `--emulate` mean an interactive shell. `-o`,
+ * `+o`, `-O` and `+O` take the next argument as their value (`-euo pipefail` included), which is skipped and not read as a
+ * script. Any child of such a shell counts as its provider, so a background job of the shell counts too.
  */
 function shellRunsCommand(shellPid: string): boolean {
   const argv = execFileSync('ps', ['-o', 'args=', '-p', shellPid], {
@@ -1267,14 +1268,17 @@ function shellRunsCommand(shellPid: string): boolean {
     .trim()
     .split(/\s+/)
     .slice(1);
-  for (const arg of argv) {
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
     // The first operand that is not an option is the script the shell runs.
     if (!/^[-+]/.test(arg)) return true;
     if (/^--(rcfile|init-file|emulate)(=|$)/.test(arg)) return false;
     if (arg.startsWith('--')) continue;
     const letters = arg.slice(1);
-    if (/[iOo]/.test(letters)) return false;
+    if (letters.includes('i')) return false;
     if (arg.startsWith('-') && letters.includes('c')) return true;
+    // -o and -O take the next argument as their value, so that argument is not read as a script.
+    if (/[oO]/.test(letters)) i += 1;
   }
   return false;
 }

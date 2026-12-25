@@ -379,6 +379,10 @@ describe('panelQuotaTmux adapter', () => {
     expect(ask('bash', ' 4242  4242\n', { argv: 'bash -o vi', ppids: '4242\n' }), 'a -o shell with a child').toBe(false);
     expect(ask('zsh', ' 4242  4242\n', { argv: 'zsh --emulate sh', ppids: '4242\n' }), 'a --emulate shell with a child').toBe(false);
     expect(ask('bash', ' 4242  4242\n', { argv: 'bash -i', ppids: '4242\n' }), 'an interactive shell with a child').toBe(false);
+    expect(ask('bash', ' 4242  4242\n', { argv: 'bash -euo pipefail -c x', ppids: '4242\n' }), 'a -euo shell running -c with a child').toBe(true);
+    expect(ask('bash', ' 4242  4242\n', { argv: 'bash -o pipefail run.sh', ppids: '4242\n' }), 'a -o option before a wrapper script').toBe(true);
+    expect(ask('bash', ' 4242  4242\n', { argv: 'bash -O extglob run.sh', ppids: '4242\n' }), 'a -O option before a wrapper script').toBe(true);
+    expect(ask('bash', ' 4242  4242\n', { argv: 'bash -o pipefail -i', ppids: '4242\n' }), 'a -o option before -i').toBe(false);
     expect(ask('bash', ' 4242  5151\n'), 'a wrapper script that runs the provider').toBe(true);
     expect(ask('bash', ' 4242    -1\n'), 'no controlling terminal').toBeNull();
     expect(ask('bash', 'garbage\n')).toBeNull();
