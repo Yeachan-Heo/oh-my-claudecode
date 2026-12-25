@@ -2136,7 +2136,8 @@ async function main() {
     // Stop gate (lib/discipline.mjs). Loaded only here, so the hook stays cheap while the mode is off.
     try {
       const discipline = await import(pathToFileURL(join(__dirname, 'lib', 'discipline.mjs')).href);
-      if (discipline.disciplineOn()) {
+      // The fresh-test check (OMC_FRESH_TEST) reads the same counts, so they are kept when only it is on.
+      if (discipline.disciplineOn() || discipline.freshTestMode() !== 'off') {
         const { writePath } = await resolveSessionStatePathsForHook(directory, discipline.DISCIPLINE_STATE_NAME, data.session_id || data.sessionId || undefined, { fileName: discipline.DISCIPLINE_STATE_FILE });
         discipline.recordDisciplineEvent(writePath, {
           toolName,
