@@ -1518,7 +1518,7 @@ function destructiveLabel(tokens, inherited = new Map(), topLevel = false) {
         option === '--delete' ||
         (/^-[^-]+$/.test(option) && /[dD]/.test(option.slice(1))),
     );
-    if (!deletes && options.some((option) => option === '--force' || (/^-[^-]+$/.test(option) && /[fCM]/.test(option.slice(1))))) {
+    if (!deletes && options.some((option) => option === '--force' || (/^-[^-]+$/.test(option) && /[fCM]/.test(option.slice(1).split('u')[0])))) {
       return LABELS.branchOverwrite;
     }
     return deletes &&

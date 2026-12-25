@@ -57,6 +57,11 @@ describe('git guardrails: destructive forms missing from the block list', () => 
     ['branch -M', 'git branch -M renamed'],
   ];
 
+  // -u takes the rest of its cluster as the upstream: the letters of origin/feature are not git branch -f flags.
+  it('lets git branch -uorigin/feature through', () => {
+    expect(runGuard('git branch -uorigin/feature').status).toBe(0);
+  });
+
   it.each(refused)('[D01101, D01099, D01111] refuses %s (exit 2)', (_label, command) => {
     const r = runGuard(command);
     expect(r.status, `${command}: ${r.stderr}`).toBe(2);
