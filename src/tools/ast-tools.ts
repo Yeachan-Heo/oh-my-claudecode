@@ -11,6 +11,7 @@ import { z } from "zod";
 import { closeSync, fstatSync, openSync, readFileSync, readdirSync, statSync } from "fs";
 import { join, extname, resolve, normalize, relative, isAbsolute } from "path";
 import { createRequire } from "module";
+import { spawnSync } from "node:child_process";
 import { probeGitTopLevel } from "../lib/worktree-paths.js";
 import {
   formatGroupedFiles,
@@ -223,10 +224,54 @@ function hasParseError(node: import("@ast-grep/napi").SgNode): boolean {
   return children.some(hasParseError);
 }
 
+// Verdict of the child-process check, keyed by language and pattern: at most one process per pair.
+const patternVerdicts = new Map<string, boolean>();
+
+const PATTERN_PROBE_TIMEOUT_MS = 5_000;
+
+// Runs in a child process: parses the sample text and calls findAll() with the pattern read from stdin.
+// An abort of @ast-grep/napi ends the process with a signal, so only a clean exit counts as accepted.
+const PATTERN_PROBE_SCRIPT = `const chunks = [];
+process.stdin.on("data", (chunk) => chunks.push(chunk));
+process.stdin.on("end", () => {
+  const { lang, pattern, text } = JSON.parse(Buffer.concat(chunks).toString("utf-8"));
+  const sg = require(process.argv[1]);
+  sg.parse(sg.Lang[lang], text).root().findAll(pattern);
+});`;
+
+/**
+ * Sample text for the probe: each meta-variable becomes a plain node, so the text has the shape of the pattern.
+ */
+function patternProbeText(pattern: string): string {
+  return pattern.replace(/\$\$\$[A-Z_0-9]*/g, "a").replace(/\$[A-Z_][A-Z_0-9]*/g, "x");
+}
+
+/** True when findAll() with the pattern exits cleanly in a child process that loads the same @ast-grep/napi. */
+function patternRunsInChild(
+  sg: typeof import("@ast-grep/napi"),
+  lang: import("@ast-grep/napi").Lang,
+  pattern: string,
+): boolean {
+  const langName = Object.entries(sg.Lang).find(([, value]) => value === lang)?.[0];
+  if (langName === undefined) return false;
+  let napiPath: string;
+  try {
+    napiPath = createRequire(import.meta.url || __filename || process.cwd() + "/").resolve("@ast-grep/napi");
+  } catch {
+    return false;
+  }
+  const probe = spawnSync(process.execPath, ["-e", PATTERN_PROBE_SCRIPT, napiPath], {
+    input: JSON.stringify({ lang: langName, pattern, text: patternProbeText(pattern) }),
+    stdio: ["pipe", "ignore", "ignore"],
+    timeout: PATTERN_PROBE_TIMEOUT_MS,
+  });
+  return probe.status === 0;
+}
+
 /**
  * Reject patterns that @ast-grep/napi would abort on before calling findAll().
- * A pattern is rejected when its tree has a parse error (ERROR or MISSING node)
- * or when it has more than one top-level node after dropping the trailing empty line.
+ * A pattern with one top-level node and no parse error goes straight to findAll(). Any other pattern is
+ * checked once per language in a child process and rejected unless that process exits cleanly.
  */
 export function assertValidAstPattern(
   sg: typeof import("@ast-grep/napi"),
@@ -237,7 +282,15 @@ export function assertValidAstPattern(
   const root = sg.parse(lang, preProcessAstPattern(language, pattern)).root();
   // The empty node that ends the line is not a pattern node.
   const topLevel = root.children().filter((node) => node.text() !== "");
-  if (hasParseError(root) || topLevel.length !== 1) {
+  if (!hasParseError(root) && topLevel.length === 1) return;
+
+  const key = `${language}\n${pattern}`;
+  let runs = patternVerdicts.get(key);
+  if (runs === undefined) {
+    runs = patternRunsInChild(sg, lang, pattern);
+    patternVerdicts.set(key, runs);
+  }
+  if (!runs) {
     throw new Error("Patterns must be valid AST nodes for the language");
   }
 }
