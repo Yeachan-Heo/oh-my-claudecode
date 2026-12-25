@@ -153,6 +153,26 @@ describe('omc launch keeps the session state written into the runtime config dir
     }
   });
 
+  it('a profile without sourceProjectSha256 keeps the session project entries and adds the base projects it lacks', () => {
+    const profileDir = makeProfileDir({
+      projects: { '/base-only': { allowedTools: ['Read'] }, '/shared': { allowedTools: ['Base'] } },
+    });
+    const runtimeDir = prepareOmcLaunchConfigDir(profileDir);
+    const profilePath = join(runtimeDir, '.omc-launch-profile.json');
+    const profile = readJson(profilePath);
+    delete profile.sourceProjectSha256;
+    writeFileSync(profilePath, JSON.stringify(profile));
+    const runtimeJson = readJson(join(runtimeDir, '.claude.json'));
+    runtimeJson.projects['/shared'] = { allowedTools: ['Session'] };
+    writeFileSync(join(runtimeDir, '.claude.json'), JSON.stringify(runtimeJson));
+
+    const rebuiltDir = prepareOmcLaunchConfigDir(profileDir);
+
+    const projects = readJson(join(rebuiltDir, '.claude.json')).projects;
+    expect(projects['/shared']).toEqual({ allowedTools: ['Session'] });
+    expect(projects['/base-only']).toEqual({ allowedTools: ['Read'] });
+  });
+
   it('history lines an older runtime dir has and the base history lacks are appended to the base history', () => {
     const profileDir = makeProfileDir({});
     writeFileSync(join(profileDir, 'history.jsonl'), 'a\n');

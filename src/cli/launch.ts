@@ -389,7 +389,7 @@ function refreshRuntimeClaudeJson(
   sourceClaudeJson = readJsonObject(getClaudeJsonPathForConfigDir(baseConfigDir)),
   mcpServersSourceJson = readJsonObject(getClaudeMcpConfigPath(baseConfigDir)),
   previousMcpServerNames: readonly string[] | null = [],
-  previousProjectSha256: Record<string, unknown> = {},
+  previousProjectSha256: Record<string, unknown> | null = null,
 ): void {
   if (!sourceClaudeJson && !mcpServersSourceJson) return;
 
@@ -447,6 +447,11 @@ function refreshRuntimeClaudeJson(
   if (Object.keys(sourceProjects).length > 0) {
     const mergedProjects: Record<string, unknown> = { ...jsonObjectField(runtimeClaudeJson, 'projects') };
     for (const [projectPath, baseEntry] of Object.entries(sourceProjects)) {
+      // A profile without sourceProjectSha256 has no record of what the last start took, so session entries stay.
+      if (previousProjectSha256 === null) {
+        if (!hasOwn(mergedProjects, projectPath)) mergedProjects[projectPath] = baseEntry;
+        continue;
+      }
       if (previousProjectSha256[projectPath] === sha256Json(baseEntry)) continue;
       mergedProjects[projectPath] = baseEntry;
     }
@@ -822,7 +827,7 @@ export function prepareOmcLaunchConfigDir(baseConfigDir = getClaudeConfigDir()):
     const previousFileHashes = previousProfile?.mirroredFileSha256;
     const storedMcpNames = previousProfile?.sourceMcpServerNames;
     const storedProjectSha256 = previousProfile?.sourceProjectSha256;
-    const previousProjectSha256: Record<string, unknown> = isJsonObject(storedProjectSha256) ? storedProjectSha256 : {};
+    const previousProjectSha256: Record<string, unknown> | null = isJsonObject(storedProjectSha256) ? storedProjectSha256 : null;
     // A profile written before sourceMcpServerNames existed does not record the base servers. Then null tells the
     // refresh that the base map replaces every runtime server, instead of the runtime servers counting as session servers.
     let previousMcpServerNames: string[] | null = [];
