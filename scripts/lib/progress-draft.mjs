@@ -48,11 +48,11 @@ const ARG_SECRET_RULES = [
 // Its alternatives never match the same character: an overlap makes the match time double with every quoted string.
 const SHELL_WORD = String.raw`(?:"[^"]*"|'[^']*'|[^\s"'])`;
 const LOGIN_COMMAND = new RegExp(
-  String.raw`^\s*(?:(?:sudo|[A-Za-z_]\w*=${SHELL_WORD}*)\s+)*(?:(?:docker|podman)(?:\s+-{1,2}[\w-]+(?:\s+(?!-)${SHELL_WORD}+)?)*\s+login|mysql|sshpass)(?=\s|$)`,
+  String.raw`^\s*(?:(?:sudo|[A-Za-z_]\w*=${SHELL_WORD}*)\s+)*(?:(?:docker|podman)(?:\s+-{1,2}\w[\w-]*(?:\s+(?!-)${SHELL_WORD}+)?)*\s+login|mysql|sshpass)(?=\s|$)`,
 );
 // A backslash at the end of a line continues the command on the next line.
 const LINE_CONTINUATION = /\\\r?\n/g;
-const LOGIN_PASSWORD_FLAG = /(\s-p\s+)(?!-)(?:"[^"]*"|'[^']*'|\S+)/g;
+const LOGIN_PASSWORD_FLAG = /(\s-p\s+)(?!-)(?=\S)(?:"(?:\\.|[^"\\])*"|'[^']*'|\\.|[^\s"'\\])*\S*/g;
 const TARGET_KEYS = ['command', 'file_path', 'path', 'notebook_path', 'pattern', 'url', 'description'];
 const ROW_KINDS = new Map([
   ['UserPromptSubmit', 'start'],

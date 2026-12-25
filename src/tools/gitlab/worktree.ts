@@ -58,7 +58,9 @@ async function hookArgs(cwd: string): Promise<string[]> {
   } catch {
     // git exits 1 when core.hooksPath is not set
   }
-  return hooksPath !== '' && !isAbsolute(hooksPath) ? NO_HOOKS : [];
+  if (hooksPath === '') return [];
+  // An absolute path goes on the command line: a relative core.hooksPath set by an includeIf of the merge request's worktree cannot win over it.
+  return isAbsolute(hooksPath) ? ['-c', `core.hooksPath=${hooksPath}`] : NO_HOOKS;
 }
 
 /** The worktree of a merge request: host, project and number under WORKTREE_ROOT. A path outside that directory is refused. */
