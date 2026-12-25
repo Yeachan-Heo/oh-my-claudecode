@@ -274,17 +274,13 @@ locations and descendants of system temp/OS roots are never used as roots.
 
 ### TL;DR
 
-17 workflow names were **retired**, not kept as aliases; eleven of them keep a manual stub and the rest are removed. The public
+17 workflow names were **retired**, not kept as aliases. All of them are removed: none keeps a stub or an alias. The public
 surface is now four canonical workflows — `plan` → `execute` → `review` →
 `verify` — plus a small set of independent workflows and utilities.
 
 If you use `/ultrawork`, `/ultraqa`, `/ccg`, `/sciomc`, `/deep-dive`,
 `/omc-teams`, `/setup`, `/mcp-setup`, `/learner`, or `/writer-memory`, those
-names no longer run their own workflow. Eleven of the removed names (`ultrawork`,
-`ultraqa`, `merge-readiness`, `deep-dive`, `sciomc`, `ccg`, `omc-teams`,
-`mcp-setup`, `omc-reference`, `learner`, `writer-memory`) ship as manual stubs
-that say the name was removed, then carry out the task with the replacement in the table below. `ultrapilot`, `swarm`,
-`pipeline`, `setup` and `local-build-reminder` have no stub.
+names no longer run their own workflow and no longer exist as commands: typing one gives an unknown-command error. Run the replacement in the table below.
 
 ### Removed skills and commands
 
@@ -341,12 +337,7 @@ Claude Code native commands:
 ### Migration Steps
 
 1. Update any scripts, docs, or prompts that invoke a removed name.
-2. Run `omc setup` (or `/oh-my-claudecode:omc-setup`). The installer prunes the
-   retired skill directories: `ultrapilot`, `swarm`, `pipeline`, `setup`,
-   `local-build-reminder`, and the eleven former stubs (`ultrawork`, `ultraqa`,
-   `merge-readiness`, `deep-dive`, `sciomc`, `ccg`, `omc-teams`, `mcp-setup`,
-   `omc-reference`, `learner`, `writer-memory`). A copy without the
-   `.omc-managed` marker is not pruned; remove it by hand.
+2. Run `omc setup`. The installer removes standalone copies of skills that are no longer shipped, but only the copies that carry the `.omc-managed` marker. A copy of a retired name without that marker is kept: remove it by hand.
 3. If you pinned a removed skill in `.claude/settings.json` or a project
    `CLAUDE.md`, replace it using the table above.
 
