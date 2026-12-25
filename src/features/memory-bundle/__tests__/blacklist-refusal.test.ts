@@ -37,7 +37,7 @@ describe('import refused by the memory blacklist', () => {
   });
 
   it('refuses the whole watch import when one text is blacklisted, with no partial write', () => {
-    expect(() => storeImported(project, 'watch', items)).toThrow(/^BLACKLISTED:bl-[0-9a-f]{8} in import item import:watch:bbbbbbbbbbbb "bad page"$/);
+    expect(() => storeImported(project, 'watch', items)).toThrow(/^BLACKLISTED:bl-[0-9a-f]{8} in import item import:watch:bbbbbbbbbbbb$/);
     expect(existsSync(getWikiDir(project))).toBe(false);
     expect(existsSync(join(getOmcRoot(project), 'state', 'memory-import', 'watch.json'))).toBe(false);
   });
@@ -134,6 +134,8 @@ describe('sync with a blacklisted text', () => {
   it('refuses a device bundle with a blacklisted text before it writes any conflict copy', async () => {
     const source = tempDir('omc-blacklist-sync-src-');
     await writeProjectMemory(source, [note(`note with ${FORBIDDEN} inside`, Date.UTC(2026, 11, 2))]);
+    // The same page differs on both sides, so the plan of this sync has a conflict copy to write.
+    writePage(source, page('kept.md', `kept ${FORBIDDEN} text\n`, { updated: '2026-12-02T00:00:00.000Z' }));
     const files = await buildMemoryBundle({ projectRoot: source, bundleId: 'blacklist-sync', now: AT });
     const shared = tempDir('omc-blacklist-sync-shared-');
     for (const [path, text] of files) {
@@ -142,6 +144,7 @@ describe('sync with a blacklisted text', () => {
     }
     const target = tempDir('omc-blacklist-sync-dst-');
     await writeProjectMemory(target, [note('local note')]);
+    writePage(target, page('kept.md', 'local page text\n'));
     addBlacklistEntry(target, { pattern: FORBIDDEN, kind: 'substring', reason: 'test' });
     const report = await syncMemory({ projectRoot: target, dir: shared, pull: true, push: false, now: AT });
     expect(report.rejected).toEqual([expect.objectContaining({ device: 'other-device', reason: expect.stringMatching(/^BLACKLISTED:bl-/) })]);

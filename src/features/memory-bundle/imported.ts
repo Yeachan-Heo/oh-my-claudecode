@@ -121,7 +121,8 @@ export function storeImported(projectRoot: string, provider: string, items: Impo
     try {
       assertNotBlacklisted(projectRoot, [item.title, item.content]);
     } catch (error) {
-      throw new Error(`${(error as Error).message} in import item ${item.source} "${item.title}"`);
+      // The source only: the title may be the blacklisted text itself.
+      throw new Error(`${(error as Error).message} in import item ${item.source}`);
     }
   }
   const now = new Date().toISOString();
