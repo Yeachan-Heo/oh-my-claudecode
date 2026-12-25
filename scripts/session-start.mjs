@@ -22,6 +22,7 @@ import { isToolGroupEnabled } from './lib/tool-groups.mjs';
 // model-overlay: block for the session model (opt-in OMC_MODEL_OVERLAY=1)
 import { isModelOverlayEnabled, prepareOverlay, recordsSessionModel, resolveSessionOwnerPid, resolveStartModel, sessionDirFor, writeHostModel, writeSessionModel } from './lib/model-overlay.mjs';
 import { clearReadDedupSession, readDedupEnabled } from './lib/read-dedup.mjs';
+import { atomicWriteFileSync } from './lib/atomic-write.mjs';
 import { quotaHorizonNote } from './lib/quota-horizon.mjs';
 import { offRecordMarkedSync } from './lib/off-record-gate.mjs';
 import { ensureBaseline, hookIntegrityMode, integrityStateDir } from './lib/hook-integrity.mjs';
@@ -646,11 +647,7 @@ function writeSessionStartedMarker(omcRoot, directory, sessionId, transcriptPath
     const tmuxPane = process.env.TMUX_PANE ?? '';
     const tmuxSocket = tmuxSocketFromEnv(process.env.TMUX);
     const startedAt = new Date().toISOString();
-    writeFileSync(
-      join(dir, LAST_START_FILE),
-      JSON.stringify({ session_id: sessionId, started_at: startedAt }),
-      { encoding: 'utf-8', mode: 0o600 },
-    );
+    atomicWriteFileSync(join(dir, LAST_START_FILE), JSON.stringify({ session_id: sessionId, started_at: startedAt }));
     writeFileSync(
       sessionStartedMarkerPath(omcRoot, sessionId),
       JSON.stringify({

@@ -6,6 +6,7 @@
 import { beadsDetectMessage } from './lib/beads-detect.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 import { whatsNewNotice } from './lib/whats-new-notice.mjs';
+import { atomicWriteFileSync } from './lib/atomic-write.mjs';
 
 import { existsSync, readFileSync, readdirSync, writeFileSync, mkdirSync, renameSync, unlinkSync, rmSync, statSync, lstatSync } from 'fs';
 import { join, dirname, normalize, resolve } from 'path';
@@ -984,11 +985,7 @@ function writeSessionStartedMarker(omcRoot, directory, sessionId, transcriptPath
     const tmuxPane = process.env.TMUX_PANE ?? '';
     const tmuxSocket = tmuxSocketFromEnv(process.env.TMUX);
     const startedAt = new Date().toISOString();
-    writeFileSync(
-      join(dir, LAST_START_FILE),
-      JSON.stringify({ session_id: sessionId, started_at: startedAt }),
-      { encoding: 'utf-8', mode: 0o600 },
-    );
+    atomicWriteFileSync(join(dir, LAST_START_FILE), JSON.stringify({ session_id: sessionId, started_at: startedAt }));
     writeFileSync(
       join(dir, SESSION_STARTED_MARKER_FILE),
       JSON.stringify({
