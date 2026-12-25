@@ -4,8 +4,7 @@
  * taken while the shared breaker of the primary endpoint is open. Without these variables the answer is the environment
  * as before. (OMC_JEV_PROFILE is not used here: it already selects a set of judgment points.)
  *
- * resolveJevProfile is pure: the caller reads the registry text and says whether the breaker is open. The hooks module
- * (hooks/jev-compaction.mjs) carries a copy of it, because it may import no other file; a test pins both to the same answers.
+ * resolveJevProfile is pure: the caller reads the registry text and says whether the breaker is open.
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { endpointProfilesFilePath, keysFor, registryProfile } from './endpoint-profiles.mjs';
