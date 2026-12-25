@@ -2811,8 +2811,11 @@ async function main() {
 }
 
 function preservedNote(snapshot) {
+  const reasons = snapshot.incompleteReasons.join(', ');
+  if (!snapshot.path) return `Dirty worktree not preserved (${reasons}).`;
   const ref = snapshot.stashRef ? ` (stash ref ${snapshot.stashRef})` : '';
-  return `Dirty worktree preserved at ${snapshot.path}${ref}.`;
+  const note = `Dirty worktree preserved at ${snapshot.path}${ref}.`;
+  return snapshot.snapshotComplete ? note : `${note} The copy is incomplete (${reasons}): it does not hold all of the dirty worktree.`;
 }
 
 // Entry-point check: importing this module (the delivery check reads commandLabels) must not run the guard or read stdin.
