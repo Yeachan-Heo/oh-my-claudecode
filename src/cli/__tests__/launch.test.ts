@@ -719,6 +719,18 @@ describe('runClaude inside-tmux — mouse configuration (issue #890)', () => {
 // buildTmuxClaudeCommand — pane process identity (issue #4005)
 // ---------------------------------------------------------------------------
 describe('buildTmuxClaudeCommand — pane process identity (issue #4005)', () => {
+  it('unsets a supported variable the launching shell lacks, so a reused pane drops its stale value', () => {
+    const saved = process.env.CLAUDE_CONFIG_DIR;
+    delete process.env.CLAUDE_CONFIG_DIR;
+    try {
+      const command = buildTmuxClaudeCommand([]);
+
+      expect(command).toContain('unset CLAUDE_CONFIG_DIR; ');
+    } finally {
+      if (saved !== undefined) process.env.CLAUDE_CONFIG_DIR = saved;
+    }
+  });
+
   it('uses real nested POSIX quoting and exec-replaces into claude', () => {
     const args = ['--model', 'sonnet', 'prompt with spaces', "it's"];
     const savedConfigDir = process.env.CLAUDE_CONFIG_DIR;

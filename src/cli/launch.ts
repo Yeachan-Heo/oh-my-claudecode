@@ -1635,6 +1635,19 @@ interface TmuxClaudeLaunch {
   cleanup(): void;
 }
 
+// Basics a shell needs stay out of the unset list, so a pane keeps PATH, HOME and the like.
+const TMUX_ENV_NEVER_UNSET = new Set([
+  'PATH', 'HOME', 'USERPROFILE', 'SHELL', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ', 'TMPDIR', 'TMP', 'TEMP',
+]);
+
+// Supported variables this launcher's shell does not set, as they may still sit in a reused pane.
+function tmuxEnvironmentNamesToUnset(): string[] {
+  return TMUX_ENV_FORWARD.filter((name) => (
+    !TMUX_ENV_NEVER_UNSET.has(normalizeTmuxEnvironmentName(name))
+    && getProcessEnvironmentValue(name) === undefined
+  ));
+}
+
 function withoutSensitiveEnv(env: Record<string, string>): Record<string, string> {
   return Object.fromEntries(
     Object.entries(env).filter(([name, value]) => !isSensitiveTmuxEnvironmentVariable(name, value)),
@@ -1647,17 +1660,17 @@ function buildTmuxClaudeLaunch(
 ): TmuxClaudeLaunch {
   const forwardedEnv = getEffectiveTmuxEnvironment();
   const forwardedEnvNames = Object.keys(forwardedEnv);
+  // Supported variables this shell lacks are unset in the pane; a reused pane would keep their stale values.
+  const unsetNames = tmuxEnvironmentNamesToUnset();
   const nativeWindows = isNativeWindowsShell();
   const transport = buildSensitiveEnvFilePrefix(forwardedEnvNames);
   try {
     const rawClaudeCmd = nativeWindows
       ? buildTmuxShellCommandWithEnv('claude', args, withoutSensitiveEnv(forwardedEnv))
       : buildTmuxShellCommand('claude', args);
-    const envPrefix = forwardedEnvNames.length === 0
-      ? ''
-      : nativeWindows
-        ? transport.prefix
-        : `${buildEnvExportPrefix(forwardedEnvNames)}${transport.prefix}`;
+    const envPrefix = nativeWindows
+      ? `${unsetNames.map((name) => `set "${name}=" & `).join('')}${transport.prefix}`
+      : `${buildEnvExportPrefix([...forwardedEnvNames, ...unsetNames])}${transport.prefix}`;
     // On Windows, set NoDefaultCurrentDirectoryInExePath=1 BEFORE the 'where claude' check
     // to prevent execution of planted executables in the current directory.
     const windowsSecurityPrefix = nativeWindows
