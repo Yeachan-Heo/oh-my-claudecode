@@ -1,11 +1,15 @@
 /**
  * document_read: reads the text of a document file without unpacking it to disk, one page at a time. The tool is in the
- * opt-in group `document`. The read runs in the tool worker, with a time limit: a conversion by LibreOffice has its own
- * limit inside it.
+ * group `document`, on by default (OMC_DISABLE_TOOLS=document turns it off). The read runs in the tool worker, with a
+ * time limit: a conversion by LibreOffice has its own limit inside it. A file that a Read rule of the settings may cover
+ * is refused, as the Read tool refuses it.
  */
 
 import { z } from 'zod';
 import { singleErrorBlock } from '../agents/prompt-helpers.js';
+import { readRuleRefusal } from '../../scripts/lib/read-rule-guard.mjs';
+import { validateWorkingDirectory } from '../lib/worktree-paths.js';
+import { getClaudeConfigDir } from '../utils/config-dir.js';
 import { DOCUMENT_EXTENSIONS, documentKindOf } from './document/extract.js';
 import { withoutControls } from './document/units.js';
 import { runInWorker } from './run-in-worker.js';
@@ -16,6 +20,8 @@ import type { ToolDefinition } from './types.js';
 const DOCUMENT_TIMEOUT_MS = 180_000;
 /** The most of an error message that is returned. A message can carry text of the document, such as a sheet name. */
 const MAX_ERROR_BYTES = 1024;
+/** The binary Office formats: reading one runs LibreOffice, so it needs OMC_ENABLE_LEGACY_OFFICE=1. */
+const LEGACY_KINDS: readonly string[] = ['doc', 'xls', 'ppt'];
 
 export const documentReadTool: ToolDefinition<{
   path: z.ZodString;
@@ -24,7 +30,7 @@ export const documentReadTool: ToolDefinition<{
 }> = {
   name: 'document_read',
   description:
-    'Reads docx, xlsx, pptx, odt, ods, odp, epub, rtf, doc, xls or ppt files as Markdown; the last three need soffice on PATH. 40 KB pages: offset, limit, next_offset.',
+    'Reads docx, xlsx, pptx, odt, ods, odp, epub or rtf files as Markdown. doc, xls and ppt need soffice on PATH and OMC_ENABLE_LEGACY_OFFICE=1. 40 KB pages: offset, limit, next_offset.',
   annotations: { readOnlyHint: true },
   schema: {
     path: z.string().describe('Document file path'),
@@ -37,10 +43,18 @@ export const documentReadTool: ToolDefinition<{
       if (!kind) {
         return singleErrorBlock(`Unsupported document format: ${args.path}. Supported: ${DOCUMENT_EXTENSIONS}`);
       }
+      if (LEGACY_KINDS.includes(kind) && process.env.OMC_ENABLE_LEGACY_OFFICE !== '1') {
+        return singleErrorBlock(`${args.path} is a legacy Office file: reading it runs LibreOffice, so it needs OMC_ENABLE_LEGACY_OFFICE=1.`);
+      }
+      const file = resolveToolFile(args.path, { insideProject: false });
+      const refusal = readRuleRefusal(file, validateWorkingDirectory(), getClaudeConfigDir());
+      if (refusal !== null) {
+        return singleErrorBlock(`document_read refuses ${args.path}: ${refusal}.`);
+      }
       const text = (await runInWorker(
         'document',
         {
-          path: resolveToolFile(args.path, { insideProject: false }),
+          path: file,
           kind,
           offset: args.offset ?? 0,
           limit: args.limit,
