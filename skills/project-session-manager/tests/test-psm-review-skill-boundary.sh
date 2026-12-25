@@ -446,6 +446,34 @@ assert_equals "step 4 with PR hooks: pre-commit does not run" "no" "$(exists "${
 assert_equals "step 4 with PR hooks: the worktree config holds core.hooksPath=/dev/null" "/dev/null" "$(git -C "${case_dir}/home/.psm/worktrees/demo/pr-1" config --worktree --get core.hooksPath)"
 
 echo ""
+echo "=== bare clone with a linked worktree as local_repo: the keys move to the main worktree's config.worktree ==="
+
+for key in core.bare core.worktree; do
+    case_dir="$(new_case "bare-linked-${key//./-}")"
+    make_pr_repo "$case_dir"
+    bare="${case_dir}/bare.git"
+    extra="${case_dir}/extra"
+    if [[ "$key" == core.bare ]]; then value=true; else value="${case_dir}/elsewhere"; fi
+    git clone -q --bare "${case_dir}/origin.git" "$bare"
+    git -C "$bare" worktree add -q -b extra "$extra" main
+    git --git-dir="$bare" config "$key" "$value"
+    rc=0
+    (
+        export HOME="${case_dir}/home"
+        source "${SCRIPT_DIR}/../lib/worktree.sh"
+        psm_disable_worktree_hooks "$extra" "$extra"
+    ) > "${case_dir}/out" 2>&1 || rc=$?
+    assert_equals "linked ${key}: the review hooks are turned off" "0" "$rc"
+    assert_equals "linked ${key}: config.worktree of the main worktree sets it" "$value" "$(git --git-dir="$bare" config --file "${bare}/config.worktree" --get "$key")"
+    assert_equals "linked ${key}: the shared config no longer sets it" "" "$(git --git-dir="$bare" config --local --get "$key" 2>/dev/null)"
+    assert_equals "linked ${key}: the linked worktree does not hold it" "" "$(git -C "$extra" config --worktree --get "$key" 2>/dev/null)"
+    if [[ "$key" == core.bare ]]; then
+        assert_equals "linked core.bare: the linked worktree is not bare" "false" "$(git -C "$extra" rev-parse --is-bare-repository)"
+        assert_equals "linked core.bare: the linked worktree is clean" "" "$(git -C "$extra" status --porcelain)"
+    fi
+done
+
+echo ""
 echo "Results: ${PASS} passed, ${FAIL} failed"
 
 if (( FAIL > 0 )); then

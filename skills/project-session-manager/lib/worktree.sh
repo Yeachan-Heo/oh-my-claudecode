@@ -53,16 +53,21 @@ psm_bootstrap_review_dependencies() {
 }
 
 # Moves core.bare and core.worktree from the clone's shared config to config.worktree of its main worktree, the file git
-# reads them from once extensions.worktreeConfig is set. Git makes the same move itself. Call it after the extension is
-# set: the key then stays readable in one of the two files at every step, so a failure never drops it from both.
+# reads them from once extensions.worktreeConfig is set. Git makes the same move itself: core.bare only when it is true,
+# core.worktree whenever it is set. The main worktree's config.worktree is in the common git dir, also when local_repo is
+# a linked worktree. Call it after the extension is set: the key then stays readable in one of the two files at every
+# step, so a failure never drops it from both.
 # Usage: psm_move_core_keys_to_worktree_config <local_repo>
 psm_move_core_keys_to_worktree_config() {
     local local_repo="$1"
-    local git_dir key value
-    git_dir="$(cd "$local_repo" && cd "$(git rev-parse --git-dir)" && pwd)" || return 1
+    local common_dir key value
+    common_dir="$(cd "$local_repo" && cd "$(git rev-parse --git-common-dir)" && pwd)" || return 1
     for key in core.bare core.worktree; do
         value="$(git -C "$local_repo" config --local --get "$key" 2>/dev/null)" || continue
-        git config --file "${git_dir}/config.worktree" "$key" "$value" || return 1
+        if [[ "$key" == core.bare ]] && [[ "$(git -C "$local_repo" config --local --type=bool --get "$key" 2>/dev/null)" != true ]]; then
+            continue
+        fi
+        git config --file "${common_dir}/config.worktree" "$key" "$value" || return 1
         git -C "$local_repo" config --local --unset "$key" || return 1
     done
     return 0
