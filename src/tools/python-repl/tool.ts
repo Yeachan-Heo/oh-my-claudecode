@@ -6,7 +6,7 @@
  *
  * Actions:
  * - execute: Run Python code in the persistent environment
- * - interrupt: Send interrupt to running code with signal escalation
+ * - interrupt: Stop running code; the session state is kept, signals only escalate
  * - reset: Clear the execution namespace
  * - get_state: Get memory usage and variable list
  *
@@ -308,7 +308,9 @@ function formatInterruptResult(
   }
   lines.push('');
 
-  lines.push('=== Execution Interrupted ===');
+  if (result.status === 'interrupted' || result.status === 'force_killed') {
+    lines.push('=== Execution Interrupted ===');
+  }
   if (result.status === 'force_killed') {
     lines.push('The bridge was stopped: the variables of this session are lost. The next execute starts a new bridge.');
   }
@@ -535,43 +537,45 @@ async function handleGetState(sessionId: string, socketPath: string): Promise<st
 }
 
 /**
- * Handle the 'interrupt' action - stop running code with signal escalation.
+ * Handle the 'interrupt' action. The bridge stops the running execute and keeps the session
+ * namespace. Signal escalation is only for a bridge that does not answer or code that does not
+ * stop within the grace period (for example a long C call).
  */
 async function handleInterrupt(
   sessionId: string,
   socketPath: string,
   gracePeriodMs: number = 5000
 ): Promise<string> {
-  // First try graceful interrupt via socket
+  let result: InterruptResult | null = null;
   try {
-    const result = await sendSocketRequest<InterruptResult>(
+    result = await sendSocketRequest<InterruptResult>(
       socketPath,
       'interrupt',
       {},
       Math.min(gracePeriodMs, 5000)
     );
-
-    return formatInterruptResult(
-      {
-        ...result,
-        status: result.status || 'interrupted',
-        terminatedBy: 'graceful',
-      },
-      sessionId
-    );
   } catch {
-    // Graceful interrupt failed - escalate with signals
-    const escalationResult = await killBridgeWithEscalation(sessionId, { gracePeriodMs });
+    result = null;
+  }
 
+  if (result && result.status !== 'still_running') {
     return formatInterruptResult(
-      {
-        status: 'force_killed',
-        terminatedBy: escalationResult.terminatedBy,
-        terminationTimeMs: escalationResult.terminationTimeMs,
-      },
+      result.status === 'interrupted' ? { ...result, terminatedBy: 'graceful' } : result,
       sessionId
     );
   }
+
+  // Graceful interrupt failed - escalate with signals
+  const escalationResult = await killBridgeWithEscalation(sessionId, { gracePeriodMs });
+
+  return formatInterruptResult(
+    {
+      status: 'force_killed',
+      terminatedBy: escalationResult.terminatedBy,
+      terminationTimeMs: escalationResult.terminationTimeMs,
+    },
+    sessionId
+  );
 }
 
 // =============================================================================
@@ -680,7 +684,7 @@ export async function pythonReplHandler(
     return formatGeneralError(error as Error, sessionId, action);
   }
 
-  // The interrupt a cancel starts for this call's execute. The lock is released only after it has finished.
+  // The bridge stop a cancel starts for this call's execute. The lock is released only after it has finished.
   let stopping: Promise<unknown> | undefined;
   try {
     // A call cancelled after it took the lock neither starts a bridge nor runs its code.
@@ -717,10 +721,11 @@ export async function pythonReplHandler(
     switch (action) {
       case 'execute': {
         if (signal?.aborted) return formatCancelledResult(sessionId, CANCELLED_BEFORE_RUN);
-        // Only this call's own execute is stopped by a cancel. The interrupt is sent here, not by the task store, so it
+        // Only this call's own execute is stopped by a cancel. The stop starts here, not in the task store, so it
         // never reaches the code of another call. It is added right before the request, so no other request is in between.
+        // A cancel stops the bridge itself: an interrupt request that arrives before the code runs is answered idle.
         const stopBridge = (): void => {
-          stopping = handleInterrupt(sessionId, meta.socketPath).catch(() => undefined);
+          stopping = killBridgeWithEscalation(sessionId).catch(() => undefined);
         };
         signal?.addEventListener('abort', stopBridge, { once: true });
         try {
@@ -788,7 +793,7 @@ export async function pythonReplHandler(
         ].join('\n');
     }
   } finally {
-    // Step 7: Always release lock. After a cancel, that waits for the interrupt to finish, including signal escalation
+    // Step 7: Always release lock. After a cancel, that waits for the bridge stop to finish, including signal escalation
     // and removal of the old bridge's socket, so the next call never binds a new bridge to a path still being cleaned up.
     if (stopping) await stopping;
     await lock.release();

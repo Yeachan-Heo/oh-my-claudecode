@@ -72,9 +72,17 @@ export async function startIngress(options: IngressOptions): Promise<IngressServ
   if (options.upgrade !== undefined) {
     const upgrade = options.upgrade;
     server.on('upgrade', (request, socket, head) => {
-      // A bad address or a failing upgrade closes that one socket; the server keeps running.
+      const path = pathOf(request.url ?? '/');
+      if (path === undefined) {
+        const status = badPathStatus(request, expected) === 401 ? '401 Unauthorized\r\nWWW-Authenticate: Bearer' : '400 Bad Request';
+        // The http server no longer listens on an upgraded socket, so a reset by the client is handled here.
+        socket.on('error', () => socket.destroy());
+        socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`, () => socket.destroy());
+        return;
+      }
+      // A failing upgrade closes that one socket; the server keeps running.
       try {
-        upgrade(new URL(request.url ?? '/', 'http://127.0.0.1').pathname, request, socket, head);
+        upgrade(path, request, socket, head);
       } catch {
         socket.destroy();
       }
@@ -97,6 +105,20 @@ export async function startIngress(options: IngressOptions): Promise<IngressServ
   });
 }
 
+/** The path of a request target, or undefined when the target is not a valid URL (`//`). */
+function pathOf(target: string): string | undefined {
+  try {
+    return new URL(target, 'http://127.0.0.1').pathname;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The answer to a target without a path. A request without the receiver token learns nothing about its path. */
+function badPathStatus(request: IncomingMessage, expected: Buffer | undefined): 400 | 401 {
+  return expected !== undefined && !sameToken(request.headers.authorization ?? '', expected) ? 401 : 400;
+}
+
 async function serve(
   request: IncomingMessage,
   response: ServerResponse,
@@ -105,11 +127,12 @@ async function serve(
   maxBytes: number,
 ): Promise<void> {
   const target = request.url ?? '/';
-  let path: string | undefined;
-  try {
-    path = new URL(target, 'http://127.0.0.1').pathname;
-  } catch {
-    path = undefined;
+  const path = pathOf(target);
+  if (path === undefined) {
+    request.resume();
+    const status = badPathStatus(request, expected);
+    send(response, status, status === 401 ? { 'WWW-Authenticate': 'Bearer' } : {});
+    return;
   }
   const onPath = routes.filter((route) => route.path === path);
   const needsBearer =
@@ -117,11 +140,6 @@ async function serve(
   if (needsBearer && (expected === undefined || !sameToken(request.headers.authorization ?? '', expected))) {
     request.resume();
     send(response, 401, { 'WWW-Authenticate': 'Bearer' });
-    return;
-  }
-  if (path === undefined) {
-    request.resume();
-    send(response, 400);
     return;
   }
   if (onPath.length === 0) {

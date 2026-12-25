@@ -6,6 +6,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_A2A_GUARD",
+      "class": "public"
+    },
+    {
       "name": "OMC_A2A_PEERS",
       "class": "public"
     },
@@ -208,6 +212,10 @@
     {
       "name": "OMC_CHANNEL_ALLOWED_SENDERS",
       "class": "public"
+    },
+    {
+      "name": "OMC_CHANNEL_GITHUB",
+      "class": "internal"
     },
     {
       "name": "OMC_CHANNEL_MEDIA",
@@ -1774,6 +1782,26 @@
       "class": "public"
     },
     {
+      "name": "OMC_PR_WATCH",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_PR_WATCH_BUDGET_RESERVE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_PR_WATCH_CYCLE_MS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_PR_WATCH_LIMIT",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_PR_WATCH_WAKE_MAX_MS",
+      "class": "internal"
+    },
+    {
       "name": "OMC_PUBLIC_BOUNDARY",
       "class": "public"
     },
@@ -2050,6 +2078,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_SANDBOX_GIT_TIMEOUT_MS",
+      "class": "public"
+    },
+    {
       "name": "OMC_SANDBOX_MODE",
       "class": "internal"
     },
@@ -2111,6 +2143,10 @@
     },
     {
       "name": "OMC_SESSION_OWNER_PID",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_SESSION_PR",
       "class": "internal"
     },
     {

@@ -8,6 +8,8 @@
  */
 
 import { createRequire } from 'module';
+import { dirname, join } from 'path';
+import { fileURLToPath } from 'url';
 import { readStdin } from './lib/stdin.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 import { offRecordMarkedSync } from './lib/off-record-gate.mjs';
@@ -29,7 +31,7 @@ const FAILED_BASH_LINE = /^Error: Exit code [1-9]\d*\s*$/m;
 function loadBridge() {
   try {
     const require = createRequire(import.meta.url);
-    return require('../dist/hooks/memory-utility-bridge.cjs');
+    return require(join(dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'hooks', 'memory-utility-bridge.cjs'));
   } catch (error) {
     const code = error && typeof error === 'object' && 'code' in error ? `${error.code}: ` : '';
     console.error(`[omc memory-utility] dist/ unavailable: ${code}${error instanceof Error ? error.message : String(error)}`);

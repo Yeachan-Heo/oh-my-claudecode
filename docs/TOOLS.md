@@ -2302,7 +2302,7 @@ omc_info(section="tools")
 
 ## Memory Layers (`mem` group)
 
-Set `OMC_ENABLE_TOOLS=mem` to register three tools that search prior transcripts of the project in three steps: `mem_search` finds rows and returns their ids, `mem_timeline` shows the rows around one id in time order, and `mem_get` reads the chosen rows whole. Transcripts are indexed on each call, and only files that changed since the last call are read again. The index lives in the project's OMC state directory and does not expire. A row id is ten hexadecimal characters. With `OMC_OBSERVATIONS=1` the index also holds the observations and summaries of the project's events database. `mem_search` reads them only when `layer` is `observation` or `summary`; `layer` is absent by default, and then only transcripts are searched. A row found through `layer` is returned only when its session has transcript rows of the same project, so observations of other projects that share the state directory are left out.
+Set `OMC_ENABLE_TOOLS=mem` to register three tools that search prior transcripts of the project in three steps: `mem_search` finds rows and returns their ids, `mem_timeline` shows the rows around one id in time order, and `mem_get` reads the chosen rows whole. Transcripts are indexed on each call, and only files that changed since the last call are read again. The index lives in the project's OMC state directory and does not expire. A row id is ten hexadecimal characters. With `OMC_OBSERVATIONS=1` the index also holds the observations and summaries of the project's events database. `mem_search` reads them only when `layer` is `observation` or `summary`; `layer` is absent by default, and then only transcripts are searched. In a project with its own OMC state directory (a git repository or a workspace) every observation and summary there belongs to the project, also one brought by `omc memory import`. A folder outside git and outside a workspace shares `$OMC_STATE_DIR/non-git` or `~/.omc` with other such folders; there `mem_search`, `mem_timeline` and `mem_get` return an observation or summary only when its session has transcript rows of the same project. `mem_search` filters the 50 best matching sources, so in a shared directory it can return fewer rows than `limit`, or none, although the project has more matches.
 
 A transcript row is indexed only when its entry's `cwd` is the project directory or lies inside it. Rows from other projects, including those in the `transcripts` folder, and entries without a `cwd` are left out. The tools take no project argument. A session that runs in a directory searches the project of that directory, and the host's project otherwise. The `mem-search` skill is always installed; `OMC_ENABLE_TOOLS=mem` only registers the three tools.
 
@@ -2396,6 +2396,7 @@ While a group is enabled, the server sends one instructions line for it.
 | `meetings` | `meetings` (also needs `OMC_MEETINGS=1`) |
 | `testreport` | `test_report_import`, `test_report_query` |
 | `web` | `web_search` |
+| `a2a` | `a2a_send`, `a2a_status`, `a2a_cancel` (also needs `OMC_A2A=1`) |
 
 ### Review findings (`review`)
 
@@ -2454,6 +2455,44 @@ Run Python in the Ghidra worker on the current binary. The script can change the
 ```
 binary_script(code="print(currentProgram.getName())")
 ```
+
+## A2A send and the protected channel
+
+#### `a2a_send`
+
+Send one message to an accepted peer and return its reply.
+
+```
+a2a_send(peer="reviewer", text="Please review PR 12", idempotency_key="review-pr-12")
+```
+
+#### `a2a_status`
+
+Read the state of the task sent under an idempotency key.
+
+```
+a2a_status(agent="reviewer", idempotency_key="review-pr-12")
+```
+
+#### `a2a_cancel`
+
+Ask the peer to cancel the task sent under an idempotency key, then read its state.
+
+```
+a2a_cancel(agent="reviewer", idempotency_key="review-pr-12")
+```
+
+`a2a_send` sends one message to a peer accepted with `omc a2a peers accept`, and returns its reply framed as untrusted text. Peers run `omc a2a serve` (loopback only, with `OMC_A2A=1` and `OMC_A2A_PEERS=1`). The optional `contextId` must be a UUID from an earlier reply; the result names the task id, the state and the contextId, and a task the peer's guard holds reports that the peer holds it for its owner.
+
+With an `idempotency_key`, `a2a_send` records the send in the effect journal and sends at most once per key: a replay returns the stored task without sending, and a key used with another text is refused. A send with no recorded task is not sent again; its outcome stays unknown. `a2a_status` and `a2a_cancel` take the `agent` (a peer or a registry agent) and the key. For a registry agent, `a2a_send` needs the `idempotency_key` and returns the task id and state; the agent's answer text is not returned. `a2a_status` reads the task and sends nothing. `a2a_cancel` reports a task canceled only after a read shows that state.
+
+A name that is a peer of this state dir in any status takes the peer path only: a peer that is not accepted is refused there, and no registry agent of that name is reached. A registry agent with `enabled: false` is refused by all three tools before any request. Under `OMC_A2A_GUARD=1`, `a2a_send` refuses a registry agent, because the registry has no protected channel and the text would leave unsealed; `a2a_status` and `a2a_cancel` still read the task. The journal scope of a registry agent includes the address its card names, and the messageId of a registry send includes a random id kept in the a2a state directory, so one name and key at two addresses, or in two instances, are two sends.
+
+Set `OMC_A2A_GUARD=1` on both instances to turn on the protected channel. The message and the reply then travel as sealed envelopes (X25519, HKDF-SHA256, AES-256-GCM), and the guard checks each message in both directions: a secret scan, then an isolated `claude -p` run that answers allow or block. An outgoing message the guard does not pass is not sent. An incoming one is held for the owner: `omc a2a tasks list` shows held tasks with their text, `omc a2a tasks approve <taskId>` runs the message and `omc a2a tasks reject <taskId>` cancels it. A held task carries no reply until the owner approves it; if that run fails, the text stays and the owner can approve again. `omc a2a tasks list` writes control characters of a held text as `\xNN`. A task stored before its directory was recorded has none to run in, so approve refuses it with exit code 1; reject still cancels it. The guard and the core run on the local `claude` login: they remove the `ANTHROPIC_*` variables from their environment, so a provider key is not used. The guard fails closed. A reply the guard does not pass fails the task, and its text is never returned. Accepting a peer prints a fingerprint of both instances' keys to compare outside the channel.
+
+## ACP provider keys
+
+With `OMC_ENABLE_TOOLS=secrets`, an ACP adapter gets its provider key from the secrets store: `ANTHROPIC_API_KEY` for `claude`, `OPENAI_API_KEY` for `codex`, `GEMINI_API_KEY` for `gemini`, `OPENCODE_API_KEY` for `opencode`. The store entry must be an `env` entry named like the variable, and only that provider's built-in adapter receives it. An `acp.agents` entry in the project's `.omc/config.json` never receives a stored key, even under the alias of a built-in adapter. No stored key is added while a login file of that provider is present in the adapter's home (`.claude/.credentials.json` for `claude`, `.codex/auth.json` for `codex`, and so on). `omc acp doctor` reports the login file and says that a stored key is not added while it is present.
 
 ## Media Frames
 
