@@ -47,7 +47,6 @@ export const DEFAULT_EXCERPT_CHARS = 200;
  */
 export const POINT_DEFAULT_EXCERPT_CHARS = {
   'model-routing': 12000,
-  'task-size': 4000,
   intent: 1000,
   'loop-continuation': 2000,
   'content-rule-judge': 2000,
@@ -63,8 +62,6 @@ export const POINT_PRIORITY = {
   'loop-continuation': 'high',
   'ralph-verdict': 'high',
   intent: 'medium',
-  'task-size': 'medium',
-  'slop-warning': 'low',
   'simplifier-trigger': 'low',
   'context-pruning': 'low',
   'content-rule-judge': 'medium',
@@ -196,29 +193,6 @@ const VERDICT_QUESTIONS = {
   },
 };
 
-const TASK_SIZE_QUESTIONS = {
-  'task-size': {
-    type: 'choice',
-    instructions: 'What size is this task — how much orchestration does it warrant?',
-    criteria: {
-      small: 'Single-file or few-line change; run directly without heavy modes',
-      medium: 'Multi-file but single-area change; standard delegation',
-      large: 'Multi-area or architectural change; heavy orchestration (ralph/autopilot/team) is warranted',
-    },
-  },
-};
-
-const SLOP_WARNING_QUESTIONS = {
-  slop_advisory: {
-    type: 'noul',
-    instructions: 'Does this tool input contain fallback/workaround language worth an advisory warning?',
-    criteria: {
-      true: 'Contains fallback/workaround phrasing outside doc or self-referential context',
-      false: 'No advisory-worthy language',
-    },
-  },
-};
-
 const SIMPLIFIER_TRIGGER_QUESTIONS = {
   simplification_worthy: {
     type: 'noul',
@@ -302,30 +276,6 @@ export const JEV_POINTS = {
     summary: 'Does the completion claim satisfy the PRD acceptance criteria?',
     variants: {
       ts: { questionSets: [VERDICT_QUESTIONS] },
-    },
-  },
-  'task-size': {
-    status: 'experimental',
-    calibrationModel: 'not recorded',
-    blocking: false,
-    event: 'UserPromptSubmit',
-    hook: 'task-size-detector',
-    summary: 'Is this task small, medium or large?',
-    variants: {
-      ts: { questionSets: [TASK_SIZE_QUESTIONS] },
-      script: { questionSets: [TASK_SIZE_QUESTIONS] },
-    },
-  },
-  'slop-warning': {
-    status: 'experimental',
-    calibrationModel: 'not recorded',
-    blocking: false,
-    event: 'PreToolUse',
-    hook: 'pre-tool-enforcer',
-    summary: 'Does this tool input contain fallback/workaround language worth an advisory warning?',
-    variants: {
-      ts: { questionSets: [SLOP_WARNING_QUESTIONS] },
-      script: { questionSets: [SLOP_WARNING_QUESTIONS] },
     },
   },
   'simplifier-trigger': {
