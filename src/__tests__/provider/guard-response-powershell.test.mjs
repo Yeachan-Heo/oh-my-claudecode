@@ -72,6 +72,16 @@ describe('Windows shell hosts that write to a protected path behind a Bash call'
     `doas -u root pwsh -c "Set-Content .git/x y"`,
     `setsid pwsh -c "Set-Content .git/x y"`,
     `cmd/c echo x > .git/config`,
+    'sudo -u "bob" /usr/bin/pwsh -c "Set-Content .git/x y"',
+    'sudo -u "bob" pwsh -c "Set-Content .git/x y"',
+    'A="1" /usr/bin/pwsh -c "Set-Content .git/x y"',
+    'timeout "5" ./pwsh -c "Set-Content .git/x y"',
+    'echo "a" $(/opt/pwsh -c "Set-Content .git/x y")',
+    'echo "$(/usr/bin/pwsh -c "Set-Content .git/x y")"',
+    'cat <<\\EOF\nit\'s\nEOF\npwsh -c "Set-Content .git/x y"',
+    'cat <<\\EOF\nit\'s\nEOF\n/usr/bin/pwsh -c "Set-Content .git/x y"',
+    `cat <<'END-1'\nit's\nEND-1\npwsh -c "Set-Content .git/x y"`,
+    `cat <<"END 2"\nit's\nEND 2\npwsh -c "Set-Content .git/x y"`,
   ];
   const no = [
     'pwsh -c Set-Content a; cat .git/config',

@@ -327,6 +327,14 @@ Shims: each shim checks that its target exists and runs it with `node`; a missin
 
 Copies of settings files are named `provider-*.json`, `worker-*.json`, `doctor-*.json` or `*-provider.json`; copies older than two days are removed at the next start. The session launcher keeps its copies in `<stateDir>/copies` instead (see below).
 
+The Bash guard does not read these forms (a command in them runs unchecked by the PowerShell and cmd write rules):
+
+- a shell with an option that takes a value before `-c` (`bash -o pipefail -c "pwsh ..."`), a shell name in quotes (`"bash" -c "pwsh ..."`), or `--` between `-c` and its text;
+- a wrapper with a word before its command (`flock`, `taskset`, `chrt`, `ionice`, `unshare`, `chronic`, `watch`), so the word after them is not a command;
+- rare Bash syntax: `A+=1`, `A[0]=1`, a `case` pattern with a parenthesis (`case x in (a)`), `builtin command`, and `${x:- #}` (read as a comment).
+
+A quote counts as opening a text only where the reader itself opens one: `sudo -u "bob" /usr/bin/pwsh` and `A="1" /usr/bin/pwsh` are denied, while the quote that closes a text is not read as an opening one. A here-document delimiter may be a word after a backslash (`<<\EOF`) or a quoted text (`<<'END-1'`).
+
 ## Session launcher
 
 `provider-launch.cjs` runs `claude` on the provider. It takes the `--settings <file>` of the arguments it is given (so it can be used as the starter of a launcher that passes such a file), writes a copy to `<stateDir>/copies/<profile>-<launcher pid>.json` (0600; a repeated start writes its own copy, never next to the `--settings` file) and starts the real `claude` with the copy. The copy carries the provider environment, `PATH` with the shim directory first, the Bash, Monitor and PowerShell guard hook and, in the env block, the key as `ANTHROPIC_AUTH_TOKEN` (the apiKeyHelper entry is removed then). While the local proxy of the profile runs, the copy carries the proxy address and the client token instead, and the key stays with the proxy. The copy is removed when a session without `--bg` ends and whenever a start is refused or fails; a `--bg` session keeps its copy until a later start removes copies older than two days whose launcher is gone.
