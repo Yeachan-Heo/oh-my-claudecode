@@ -3070,7 +3070,7 @@ async function main() {
       }
     }
 
-    // Research gate (OMC_RESEARCH_GATE=1): the last check, after every mode, so an open research run keeps the session
+    // Research gate (OMC_RESEARCH_GATE=1): the last check, after every mode and the finalize gate, so an open research run keeps the session
     // from ending. A Stop blocks once per turn: the re-entry of a continuation was released above. A block returns before
     // the child Ralph release below, as a mode block does. The module is loaded only with the switch on; a failed load releases the Stop.
     let researchGate = null;
@@ -3087,7 +3087,7 @@ async function main() {
       return;
     }
 
-    // No blocking needed. A finalize release keeps its system message; the idle notification and the learner hint still go out.
+    // No blocking needed. A finalize or research release keeps its system message; the idle notification and the learner hint still go out.
     // OpenClaw wake for stop (non-blocking; loaded only when OMC_OPENCLAW=1, never awaited). The bridge rule runs in the
     // sender, so the idle cooldown below does not gate it.
     if (sessionId && process.env.OMC_OPENCLAW === '1') import('./lib/openclaw-wake.mjs').then((m) => m.wakeOpenClawForHook('stop', { sessionId, projectPath: directory, stateDir }), () => {});

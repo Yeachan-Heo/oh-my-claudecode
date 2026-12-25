@@ -31,7 +31,7 @@ import {
   renameSync,
 } from "fs";
 import { tmpdir } from "os";
-import { join } from "path";
+import { dirname, join } from "path";
 import { homedir, hostname } from "os";
 import { fileURLToPath, pathToFileURL } from "url";
 import { spawn } from "child_process";
@@ -40,6 +40,7 @@ import { quoteForCmd, tmuxExec } from "../cli/tmux-utils.js";
 import { request as httpsRequest } from "https";
 import { resolveDaemonModulePath } from "../utils/daemon-module-path.js";
 import { getGlobalOmcStateRoot } from "../utils/paths.js";
+import { getOmcRoot } from "../lib/worktree-paths.js";
 import {
   capturePaneContent,
   sendToPane,
@@ -73,6 +74,7 @@ import {
   type InboundMessage,
   type RouteMatch,
 } from "./inbound-router.js";
+import { appendRoomEvent, roomsDir } from "./room-events.js";
 import { pollXMentions } from "./x-poll.js";
 import {
   adapterMessageKey,
@@ -107,14 +109,40 @@ import {
 import { writeApprovalDecision } from "../graph/runtime/remote-approval.js";
 import { transcribe } from "../voice/stt.js";
 import {
+  locationFromTelegram,
+  locationPart,
+  type TelegramLocationParts,
+} from "./inbound-location.js";
+import {
+  channelMediaEnabled,
+  discordInboundFiles,
+  mediaLimitBytes,
+  renderInboundParts,
+  slackInboundFiles,
+  type DiscordAttachment,
+  type InboundFile,
+  type SlackFile,
+} from "./inbound-media.js";
+import {
   downloadTelegramFile,
   runFfmpeg,
   VOICE_MAX_BYTES,
   VOICE_MAX_SECONDS,
 } from "./telegram-voice.js";
 
-import type { ReplyConfig, XReplyConfig } from "./types.js";
+import type { NotificationConfig, ReplyConfig, ReplyRoute, XReplyConfig } from "./types.js";
 import type { DiscordVoiceSession } from "../meetings/discord-voice.js";
+import { defaultChannelHttp } from "./channel-transports.js";
+import { runChannelAction } from "./channel-actions.js";
+import {
+  INJECTION_REACTIONS,
+  POINTER_WAIT_MS,
+  PhaseReactor,
+  followTurnPhases,
+  reactionEmoji,
+  waitForPointerProgressPath,
+  type ReactionPlatform,
+} from "./phase-reactions.js";
 import { getReplyConfig, parseMentionAllowedMentions } from "./config.js";
 import { loadSecretsHelper } from "./secrets-helper.js";
 import { keyShapesEnabled, redactedPrefix, redactedPreview, redactTokens } from "./redact.js";
@@ -423,7 +451,7 @@ export function getVoiceOrigin(): VoiceOrigin | null {
   return readDaemonState()?.voiceOrigin ?? null;
 }
 
-/** Writes one line to the reply-listener log. The voice-reply path uses it because its Stop-hook child discards stderr. */
+/** Appends a line to the reply listener log (the same redaction and rotation as the daemon). */
 export function logReplyListener(message: string): void {
   log(message);
 }
@@ -716,7 +744,13 @@ export function routeInbound(
     log(`WARN: ${match.route.platform} message dropped: the session of its route has no pane (${match.route.target.session ?? ""})`);
     return true;
   }
-  chatRouting().batcher.push(message, match);
+  const routing = chatRouting();
+  if (!routing.batcher.accept(message)) return true;
+  if (match.route.visibleReplies === "message_tool") {
+    recordRoomMessage(match.route, message);
+    return true;
+  }
+  routing.batcher.enqueue(message, match);
   return true;
 }
 
@@ -738,6 +772,25 @@ export function routeDisposition(match: PanedMatch): InboundDisposition {
 
 /** Messages of the chat adapters that are already handled: a redelivered message is injected once. */
 const adapterDeduper = new MessageDeduper();
+
+/**
+ * Keep a message of a room for room_events. It is never injected and never answered. A write failure is logged without
+ * the message text, and the message is not retried.
+ */
+function recordRoomMessage(route: ReplyRoute, message: InboundMessage): void {
+  try {
+    appendRoomEvent(roomsDir(), `${route.platform}:${route.chat}`, route.historyLimit, {
+      platform: message.platform,
+      chat: message.chat,
+      senderId: message.senderId,
+      sender: message.sender,
+      messageId: message.messageId,
+      text: message.text,
+    });
+  } catch (error) {
+    log(`WARN: room ${route.platform}:${route.chat} message ${message.messageId} was not recorded: ${redactTokens(String(error))}`);
+  }
+}
 
 /**
  * Start the inbound loop of every active chat adapter that takes input. Each message is bound to its adapter and passed
@@ -779,6 +832,7 @@ export function startAdapterInbound(
  * Handle one message of a chat adapter: the sender gate, deduplication, then a reply to a registered notification
  * (approval or injection) or the chat route. A message with no route is logged and injects nothing.
  */
+
 async function handleAdapterMessage(
   message: InboundMessage,
   config: ReplyListenerDaemonConfig,
@@ -846,6 +900,8 @@ async function actOnAdapterDecision(
       }
       // routeInbound logs a route without a pane and queues nothing: that message is dropped, so it is not accepted.
       if (!hasPane(match)) break;
+      // A room message is only recorded for room_events, never injected, so no waiting entry is made for it.
+      if (match.route.visibleReplies === "message_tool") break;
       // A message the activation keeps as context is queued but not accepted: no waiting entry is made for it.
       if (chatRouting().activation.injects(match, message)) disposition = routeDisposition(match);
       break;
@@ -865,7 +921,7 @@ async function actOnAdapterDecision(
         outcome = "failed";
         break;
       }
-      const success = await injectReply(mapping.tmuxPaneId, message.text, message.platform, config, mapping);
+      const success = await injectReply(mapping.tmuxPaneId, composeInboundText(message.text, []), message.platform, config, mapping);
       if (success) {
         state.messagesInjected++;
         disposition = { accepted: true, sessionId: mapping.sessionId };
@@ -964,8 +1020,9 @@ export async function deliverRoutedMessages(
     const label = ROUTE_PLATFORM_LABEL[route.platform] ?? route.platform;
     const injectionConfig = { ...config, maxMessageLength: route.maxInjectChars };
     // consider() decides first, so a batch that injects nothing takes no token; each injection takes one token below.
+    // The budget counts the text without the separator a sender may type, as the pane receives it.
     const texts = routing.activation.consider(batch.match, batch.messages, (text) =>
-      sanitizeReplyText(text, label, injectionConfig),
+      sanitizeReplyText(composeInboundText(text, []), label, injectionConfig),
     );
     for (const text of texts) {
       if (!rateLimiter.canProceed()) {
@@ -973,7 +1030,7 @@ export async function deliverRoutedMessages(
         state.errors++;
         break;
       }
-      const success = await injectReply(paneId, text, label, injectionConfig);
+      const success = await injectReply(paneId, composeInboundText(text, []), label, injectionConfig);
       if (success) {
         state.messagesInjected++;
         setImmediate(() => nameSessionPane(paneId, batch.text));
@@ -1044,6 +1101,12 @@ function nameSessionPane(paneId: string, requestText: string): void {
   }
 }
 
+/** A chat route or a room takes the text only. A message with files says so, so the sender knows they were left out. */
+function routedText(text: string, hasFiles: boolean): string {
+  if (!channelMediaEnabled() || !hasFiles) return text;
+  return [text, "[attachment: omitted]"].filter((part) => part !== "").join(" ");
+}
+
 /** The Telegram bot account behind the token: replies and mentions are matched against its id and username. */
 interface TelegramBot {
   id: string;
@@ -1105,9 +1168,11 @@ async function telegramBotAccount(token: string): Promise<TelegramBot> {
 
 /** A message names the bot when it has an @username mention of the bot or a text mention of its account. */
 function telegramMentionsBot(msg: any, bot: TelegramBot): boolean {
-  const text: string = msg.text ?? "";
+  // With OMC_CHANNEL_MEDIA=1 a caption is the text of the message (telegramInbound), so it can name the bot too.
+  const caption = msg.text === undefined && channelMediaEnabled();
+  const text: string = (caption ? msg.caption : msg.text) ?? "";
   const mention = `@${bot.username}`.toLowerCase();
-  return (msg.entities ?? []).some((entity: any) =>
+  return ((caption ? msg.caption_entities : msg.entities) ?? []).some((entity: any) =>
     entity.type === "mention"
       ? text.slice(entity.offset, entity.offset + entity.length).toLowerCase() === mention
       : entity.type === "text_mention" && String(entity.user?.id) === bot.id,
@@ -1124,7 +1189,8 @@ function telegramInbound(msg: any, bot: TelegramBot): InboundMessage {
     senderId: String(sender.id ?? ""),
     sender: String(sender.username ?? sender.first_name ?? sender.id ?? ""),
     messageId: String(msg.message_id),
-    text: msg.text ?? "",
+    // A caption is text only with OMC_CHANNEL_MEDIA=1; without it a photo message carries no text, as before.
+    text: routedText(msg.text ?? (channelMediaEnabled() ? msg.caption : undefined) ?? "", telegramHasFiles(msg)),
     // Only a reply to a message of this bot account counts as a mention; replies to other bots do not.
     replyToBot: repliedToId !== undefined && String(repliedToId) === bot.id,
     mentionsBot: telegramMentionsBot(msg, bot),
@@ -1140,6 +1206,19 @@ function telegramInbound(msg: any, bot: TelegramBot): InboundMessage {
 export type ReplyInjectionStep =
   | { kind: "literal"; value: string }
   | { kind: "key"; value: string };
+
+/**
+ * Marks where the attachment parts start in an inbound text. composeInboundText removes it from the sender's text, so
+ * buildReplyInjectionSteps can cut the sender's text to maxMessageLength and keep every saved file's part whole.
+ */
+export const PARTS_SEPARATOR = "\uE000";
+
+/** The sender's text, then its attachment parts after PARTS_SEPARATOR. Empty parts are dropped. */
+export function composeInboundText(text: string, parts: readonly string[]): string {
+  const head = text.replace(/\uE000/g, "");
+  const tail = parts.filter((part) => part !== "").join(" ");
+  return tail === "" ? head : `${head}${PARTS_SEPARATOR}${tail}`;
+}
 
 function prefixedReply(
   text: string,
@@ -1311,10 +1390,13 @@ export function buildReplyInjectionSteps(
     "event" | "askUserQuestionOptionCount" | "askUserQuestionAllowOther"
   >,
 ): ReplyInjectionStep[] {
-  const truncated = sanitizeReplyText(text, platform, config).slice(
-    0,
-    config.maxMessageLength,
-  );
+  // Only the sender's text is cut to maxMessageLength; the attachment parts after PARTS_SEPARATOR are kept whole.
+  const at = text.indexOf(PARTS_SEPARATOR);
+  const senderText = at < 0 ? text : text.slice(0, at);
+  const partsText = at < 0 ? "" : text.slice(at + PARTS_SEPARATOR.length);
+  const truncated =
+    sanitizeReplyText(senderText, platform, config).slice(0, config.maxMessageLength) +
+    (partsText === "" ? "" : ` ${sanitizeReplyText(partsText, platform, { includePrefix: false })}`);
   let steps: ReplyInjectionStep[];
 
   if (
@@ -1576,6 +1658,8 @@ interface IngressPayload {
   platform: "telegram" | "discord" | "slack";
   mapping?: SessionMapping;
   messageRef: string;
+  /** A Telegram voice transcript: the voice origin is recorded when it is delivered. */
+  voice?: boolean;
 }
 
 let ingressQueue: IngressQueue | null = null;
@@ -1593,6 +1677,15 @@ function enqueueInjection(payload: IngressPayload): void {
   log(`Queued ${payload.platform} reply for pane ${payload.paneId}`);
 }
 
+/**
+ * The reaction that confirms an injected Discord or Slack reply. With OMC_CHANNEL_MEDIA=1 it is the inbox emoji, which the
+ * first phase replaces; without it, the check mark.
+ */
+function injectionReaction(platform: "discord-bot" | "slack-bot"): string {
+  if (channelMediaEnabled()) return INJECTION_REACTIONS[platform];
+  return platform === "discord-bot" ? "✅" : "white_check_mark";
+}
+
 /** Confirmation reaction and channel notice after a Discord reply was injected (non-critical). */
 async function acknowledgeDiscordInjection(
   config: ReplyListenerDaemonConfig,
@@ -1601,7 +1694,7 @@ async function acknowledgeDiscordInjection(
   // Send confirmation reaction (non-critical)
   try {
     await fetch(
-      `https://discord.com/api/v10/channels/${config.discordChannelId}/messages/${msg.id}/reactions/%E2%9C%85/@me`,
+      `https://discord.com/api/v10/channels/${config.discordChannelId}/messages/${msg.id}/reactions/${encodeURIComponent(injectionReaction("discord-bot"))}/@me`,
       {
         method: "PUT",
         headers: { Authorization: `Bot ${config.discordBotToken}` },
@@ -1696,7 +1789,7 @@ async function acknowledgeSlackInjection(
 ): Promise<void> {
   try {
     const { addSlackReaction } = await import("./slack-socket.js");
-    await addSlackReaction(botToken, channelId, ts);
+    await addSlackReaction(botToken, channelId, ts, injectionReaction("slack-bot"));
   } catch (e) {
     log(`WARN: Failed to add Slack reaction: ${e}`);
   }
@@ -1720,6 +1813,21 @@ async function acknowledgeIngress(
 }
 
 /**
+ * Phase reactions for a reply that the ingress queue injected; the queue path has no follow of its own. Called after the
+ * confirmation, so the first phase replaces the confirmation reaction.
+ */
+function followIngressPhases(config: ReplyListenerDaemonConfig, payload: IngressPayload, injectedAt: number): void {
+  if (payload.mapping === undefined) return;
+  if (payload.platform === "telegram") {
+    followPhaseReactions(config, "telegram", payload.messageRef, payload.mapping, injectedAt, payload.text);
+  } else if (payload.platform === "discord") {
+    followPhaseReactions(config, "discord-bot", payload.messageRef, payload.mapping, injectedAt, payload.text);
+  } else if (config.slackBotToken && config.slackChannelId) {
+    followPhaseReactions(config, "slack-bot", payload.messageRef, payload.mapping, injectedAt, payload.text);
+  }
+}
+
+/**
  * True when the session of a queued reply is still registered on the pane the reply was queued for. A tmux pane id
  * is reused after the server restarts, so a reply must not be typed into whatever pane now carries that id.
  */
@@ -1729,7 +1837,7 @@ function sessionStillOnPane(payload: IngressPayload): boolean {
 }
 
 /** Injects every queued reply that is due. Called once per poll cycle while OMC_CHANNELS_OPS=1. */
-async function drainIngressQueue(
+export async function drainIngressQueue(
   config: ReplyListenerDaemonConfig,
   state: ReplyListenerState,
 ): Promise<void> {
@@ -1739,6 +1847,7 @@ async function drainIngressQueue(
       log(`WARN: Queued reply for pane ${payload.paneId} no longer belongs to its session, not injected`);
       return "dead";
     }
+    const injectedAt = Date.now();
     const outcome = await injectReplyOutcome(
       payload.paneId,
       payload.text,
@@ -1753,7 +1862,12 @@ async function drainIngressQueue(
     }
     if (outcome !== "delivered") return "retry";
     state.messagesInjected++;
+    if (payload.voice && payload.mapping) {
+      state.voiceOrigin = { at: new Date().toISOString(), sessionId: payload.mapping.sessionId };
+      writeDaemonState(state);
+    }
     await acknowledgeIngress(config, payload);
+    followIngressPhases(config, payload, injectedAt);
     return "delivered";
   });
   state.errors += result.failed;
@@ -1916,6 +2030,7 @@ export async function pollDiscord(
       author: { id: string; username?: string; bot?: boolean };
       content: string;
       message_reference?: { message_id: string };
+      attachments?: DiscordAttachment[];
       referenced_message?: { author: { id: string; bot?: boolean } } | null;
       mentions?: Array<{ id: string }>;
     }>;
@@ -1943,7 +2058,7 @@ export async function pollDiscord(
             senderId: msg.author.id,
             sender: msg.author.username ?? msg.author.id,
             messageId: msg.id,
-            text: msg.content,
+            text: routedText(msg.content, (msg.attachments?.length ?? 0) > 0),
             // Only a reply to a message of this bot account counts as a mention; replies to other bots do not.
             replyToBot: msg.referenced_message?.author.id === botId,
             // A mention is a user entry of the message whose id is this bot account (Discord's `mentions` array).
@@ -2035,20 +2150,33 @@ export async function pollDiscord(
         continue;
       }
 
+      // AT-MOST-ONCE: without the ingress queue the offset is persisted before the download and the injection
+      if (!channelOpsEnabled()) {
+        state.discordLastMessageId = msg.id;
+        writeDaemonState(state);
+      }
+
+      const withFiles = channelMediaEnabled() && (msg.attachments?.length ?? 0) > 0;
+      const text = withFiles ? await discordMessageText(config, mapping, msg) : composeInboundText(msg.content, []);
+
       if (channelOpsEnabled()) {
-        // Queued before the offset is saved: when the queue refuses the reply, the offset stays and the message is fetched again
-        enqueueInjection({
-          paneId: mapping.tmuxPaneId,
-          text: msg.content,
-          platform: "discord",
-          mapping,
-          messageRef: msg.id,
-        });
-        rateLimiter.record();
+        // Queued before the offset is saved: when the queue refuses the reply, the offset stays and the message is fetched again.
+        // Files that left no text queue nothing.
+        if (!withFiles || text !== "") {
+          enqueueInjection({
+            paneId: mapping.tmuxPaneId,
+            text,
+            platform: "discord",
+            mapping,
+            messageRef: msg.id,
+          });
+          rateLimiter.record();
+        }
         state.discordLastMessageId = msg.id;
         writeDaemonState(state);
         continue;
       }
+      if (withFiles && text === "") continue;
 
       // AT-MOST-ONCE: persist offset BEFORE injection
       rateLimiter.record();
@@ -2056,9 +2184,10 @@ export async function pollDiscord(
       writeDaemonState(state);
 
       // Inject reply
+      const injectedAt = Date.now();
       const success = await injectReply(
         mapping.tmuxPaneId,
-        msg.content,
+        text,
         "discord",
         config,
         mapping,
@@ -2066,6 +2195,7 @@ export async function pollDiscord(
       if (success) {
         state.messagesInjected++;
         await acknowledgeDiscordInjection(config, msg);
+        followPhaseReactions(config, "discord-bot", msg.id, mapping, injectedAt, text);
       } else {
         state.errors++;
       }
@@ -2111,6 +2241,7 @@ export async function pollTelegram(
       ? await routeIdentity("telegram", () => telegramBotAccount(botToken))
       : null;
 
+    const handledAlbums = new Set<string>();
     // The cutoff is set once, by the first poll that finds the cursor empty, and kept for every later page and poll.
     if (state.telegramLastUpdateId === null && state.telegramCutoffAt === undefined) state.telegramCutoffAt = state.startedAt;
     const cutoff = routeCutoff(state.telegramCutoffAt);
@@ -2121,6 +2252,19 @@ export async function pollTelegram(
         state.telegramLastUpdateId = update.update_id;
         writeDaemonState(state);
         continue;
+      }
+
+      // An album is one update per photo, all with one media_group_id. The first update of the album handles it all.
+      const albumId: string | undefined = channelMediaEnabled() ? msg.media_group_id : undefined;
+      if (albumId !== undefined) {
+        if (handledAlbums.has(albumId)) {
+          if ((state.telegramLastUpdateId ?? 0) < update.update_id) {
+            state.telegramLastUpdateId = update.update_id;
+            writeDaemonState(state);
+          }
+          continue;
+        }
+        handledAlbums.add(albumId);
       }
 
       // Chat routes: a message that is not a reply to a registered notification goes to the route that covers it
@@ -2221,7 +2365,14 @@ export async function pollTelegram(
         continue;
       }
 
-      const text = msg.text || "";
+      if (channelMediaEnabled() && (albumId !== undefined || telegramHasFiles(msg) || locationFromTelegram(msg) !== null)) {
+        const members = albumId === undefined ? [update] : updates.filter((u) => u.message?.media_group_id === albumId);
+        await handleTelegramMedia(config, state, rateLimiter, mapping, members);
+        continue;
+      }
+
+      // composeInboundText drops the separator, so the sender's text is cut to maxMessageLength
+      const text = composeInboundText(msg.text || "", []);
       if (!text) {
         const media = msg.voice ?? msg.audio;
         if (media && process.env.OMC_VOICE_TELEGRAM === "1") {
@@ -2273,6 +2424,7 @@ export async function pollTelegram(
       writeDaemonState(state);
 
       // Inject reply
+      const injectedAt = Date.now();
       const success = await injectReply(
         mapping.tmuxPaneId,
         text,
@@ -2282,8 +2434,8 @@ export async function pollTelegram(
       );
       if (success) {
         state.messagesInjected++;
-
         await acknowledgeTelegramInjection(config, msg.message_id, text);
+        followPhaseReactions(config, "telegram", String(msg.message_id), mapping, injectedAt, text);
       } else {
         state.errors++;
       }
@@ -2301,6 +2453,270 @@ export async function pollTelegram(
   }
 }
 
+/** A file of a Telegram message: a photo size or a document, as the Bot API describes it. */
+interface TelegramFileRef {
+  file_id: string;
+  file_unique_id?: string;
+  file_name?: string;
+  mime_type?: string;
+  file_size?: number;
+}
+
+/**
+ * Shows the phase of the turn that an injected message started, as a reaction on that message (OMC_CHANNEL_MEDIA=1).
+ * `injectedAt` (ms, taken before the injection) keeps only the progress rows of this turn. The follow ends with the turn.
+ * An answer to AskUserQuestion enters a running turn with no start row of its own, so its follow takes the turn's rows as
+ * they come. /stop (with OMC_REPLY_STOP=1) shows Stopped at once and starts no follow: on an idle session no interrupt row
+ * comes, and a follow would take the next turn's rows for this message.
+ * The turn's progress rows come from the channel stream (OMC_CHANNEL_STREAM=progress). A failed reaction is logged;
+ * the reply is not affected.
+ */
+export function followPhaseReactions(
+  config: ReplyListenerDaemonConfig,
+  platform: ReactionPlatform,
+  messageRef: string,
+  mapping: SessionMapping,
+  injectedAt: number,
+  text: string,
+): void {
+  if (!channelMediaEnabled()) return;
+  const chat = reactionChat(config, platform);
+  if (chat === null) return;
+  // Discord and Slack keep the injection confirmation until the first phase removes it; Telegram has none.
+  let shown: string | null = platform === "telegram" ? null : INJECTION_REACTIONS[platform];
+  const reactOn = (emoji: string, remove: boolean): Promise<string> =>
+    runChannelAction(
+      { action: "react", channel: platform, target: chat.target, messageId: messageRef, emoji, remove },
+      { config: chat.config, http: defaultChannelHttp },
+    );
+  const reactor = new PhaseReactor(
+    async (phase) => {
+      const emoji = reactionEmoji(platform, phase);
+      // Telegram replaces its whole set of reactions with each call; Discord and Slack add each one and need a removal.
+      if (platform !== "telegram" && shown !== null && shown !== emoji) {
+        const previous = shown;
+        await reactOn(previous, true).catch((error: unknown) =>
+          log(`WARN: ${platform} phase reaction removal failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`),
+        );
+      }
+      await reactOn(emoji, false);
+      shown = emoji;
+    },
+    (error) => log(`WARN: ${platform} phase reaction failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`),
+  );
+  if (replyStopEnabled() && isStopCommand(text)) {
+    reactor.setPhase("stopped");
+    return;
+  }
+  // The hook writes the pointer when the injected prompt starts its turn, so the pointer is waited for after the injection.
+  void waitForPointerProgressPath(mapping.sessionId, POINTER_WAIT_MS).then((progressPath) => {
+    if (progressPath !== null) {
+      followTurnPhases({
+        progressPath,
+        since: injectedAt,
+        awaitStart: mapping.event !== "ask-user-question",
+        setPhase: (phase) => reactor.setPhase(phase),
+      });
+    }
+  });
+}
+
+/** The chat of a platform with the token the reaction needs, or null when the platform has no configured chat. */
+function reactionChat(
+  config: ReplyListenerDaemonConfig,
+  platform: ReactionPlatform,
+): { target: string; config: NotificationConfig } | null {
+  if (platform === "telegram") {
+    if (!config.telegramBotToken || !config.telegramChatId) return null;
+    return {
+      target: config.telegramChatId,
+      config: { enabled: true, telegram: { enabled: true, botToken: config.telegramBotToken, chatId: config.telegramChatId } },
+    };
+  }
+  if (platform === "discord-bot") {
+    if (!config.discordBotToken || !config.discordChannelId) return null;
+    return {
+      target: config.discordChannelId,
+      config: {
+        enabled: true,
+        "discord-bot": { enabled: true, botToken: config.discordBotToken, channelId: config.discordChannelId },
+      },
+    };
+  }
+  if (!config.slackBotToken || !config.slackChannelId) return null;
+  return {
+    target: config.slackChannelId,
+    config: {
+      enabled: true,
+      "slack-bot": { enabled: true, botToken: config.slackBotToken, channelId: config.slackChannelId },
+    },
+  };
+}
+
+/** Converts a downloaded audio file to 16 kHz mono WAV and returns what the recognizer heard. */
+async function transcribeChannelAudio(audioPath: string): Promise<string> {
+  // Not audio.wav: a .wav upload is already audio.wav, and ffmpeg cannot write its output over its input.
+  const wavPath = join(dirname(audioPath), "stt-input.wav");
+  await runFfmpeg(["-i", audioPath, "-ar", "16000", "-ac", "1", wavPath]);
+  return (await transcribe(wavPath)).text;
+}
+
+/**
+ * The text of a Discord message with its attachments: the content, then one part per saved file. Its files go to the
+ * inbox of the session's project under the message id.
+ */
+export async function discordMessageText(
+  config: ReplyListenerDaemonConfig,
+  mapping: SessionMapping,
+  message: { id: string; content: string; attachments?: DiscordAttachment[] },
+): Promise<string> {
+  if (!mapping.projectPath) {
+    log(`Discord files of message ${message.id} dropped: the session has no project path`);
+    return composeInboundText(message.content, []);
+  }
+  const parts = await renderInboundParts(discordInboundFiles(message.attachments ?? []), {
+    inboxDir: join(getOmcRoot(mapping.projectPath), "inbox", message.id),
+    maxBytes: mediaLimitBytes(config.mediaMaxMb),
+    maxVoiceChars: config.maxMessageLength,
+    transcribe: transcribeChannelAudio,
+  });
+  return composeInboundText(message.content, parts);
+}
+
+/**
+ * The text of a Slack message with its files: the text, then one part per saved file. Files go to the inbox of the
+ * session's project under the message timestamp. Without a project path the text is injected alone.
+ */
+export async function slackMessageText(
+  config: ReplyListenerDaemonConfig,
+  botToken: string,
+  mapping: SessionMapping | undefined,
+  event: { ts: string; text: string; files?: SlackFile[] },
+): Promise<string> {
+  if (!mapping?.projectPath) {
+    log(`Slack files of message ${event.ts} dropped: the session has no project path`);
+    return composeInboundText(event.text, []);
+  }
+  const parts = await renderInboundParts(slackInboundFiles(event.files ?? [], botToken), {
+    inboxDir: join(getOmcRoot(mapping.projectPath), "inbox", event.ts),
+    maxBytes: mediaLimitBytes(config.mediaMaxMb),
+    maxVoiceChars: config.maxMessageLength,
+    transcribe: transcribeChannelAudio,
+  });
+  return composeInboundText(event.text, parts);
+}
+
+/** The parts of a Telegram message this module reads. */
+interface TelegramMessageParts extends TelegramLocationParts {
+  message_id: number;
+  text?: string;
+  caption?: string;
+  media_group_id?: string;
+  photo?: TelegramFileRef[];
+  document?: TelegramFileRef;
+}
+
+/** True when the message carries a photo or a document. */
+function telegramHasFiles(message: TelegramMessageParts): boolean {
+  return (message.photo?.length ?? 0) > 0 || message.document !== undefined;
+}
+
+/** The largest photo size and the document of a message as inbound files. Photos are JPEG. */
+function telegramFiles(message: TelegramMessageParts, botToken: string): InboundFile[] {
+  const files: InboundFile[] = [];
+  const sizes = message.photo ?? [];
+  const photo = sizes[sizes.length - 1];
+  if (photo) {
+    files.push({
+      name: `${photo.file_unique_id ?? photo.file_id}.jpg`,
+      size: photo.file_size,
+      download: (dest, maxBytes) => downloadTelegramFile(botToken, photo.file_id, dest, maxBytes),
+    });
+  }
+  const document = message.document;
+  if (document) {
+    files.push({
+      name: document.file_name ?? document.file_unique_id ?? document.file_id,
+      mime: document.mime_type,
+      size: document.file_size,
+      download: (dest, maxBytes) => downloadTelegramFile(botToken, document.file_id, dest, maxBytes),
+    });
+  }
+  return files;
+}
+
+/**
+ * Injects one Telegram message (or an album) with its caption, its files and its location. The files are saved in the
+ * project inbox: "<caption> [attachment: <path>] ... [location] <lat>,<lon>". The offset is persisted before the first
+ * download (AT-MOST-ONCE); with the ingress queue on, after the text is queued. Files without a project path are not
+ * saved, and that is logged.
+ */
+async function handleTelegramMedia(
+  config: ReplyListenerDaemonConfig,
+  state: ReplyListenerState,
+  rateLimiter: RateLimiter,
+  mapping: SessionMapping,
+  updates: Array<{ update_id: number; message: TelegramMessageParts }>,
+): Promise<void> {
+  const lastUpdateId = Math.max(...updates.map((update) => update.update_id));
+  const messageId = updates[0].message.message_id;
+  if (!rateLimiter.canProceed()) {
+    log(`WARN: Rate limit exceeded, dropping Telegram media of message ${messageId}`);
+    state.telegramLastUpdateId = lastUpdateId;
+    writeDaemonState(state);
+    state.errors++;
+    return;
+  }
+
+  const saveOffset = (): void => {
+    state.telegramLastUpdateId = lastUpdateId;
+    writeDaemonState(state);
+  };
+  // AT-MOST-ONCE: without the ingress queue the offset is persisted before the download
+  if (!channelOpsEnabled()) saveOffset();
+
+  const caption = updates.map((update) => update.message.caption ?? update.message.text ?? "").find((part) => part !== "") ?? "";
+  const files = updates.flatMap((update) => telegramFiles(update.message, config.telegramBotToken ?? ""));
+  let parts: string[] = [];
+  if (files.length > 0) {
+    if (!mapping.projectPath) {
+      log(`Telegram files of message ${messageId} dropped: the session has no project path`);
+    } else {
+      parts = await renderInboundParts(files, {
+        inboxDir: join(getOmcRoot(mapping.projectPath), "inbox", String(messageId)),
+        maxBytes: mediaLimitBytes(config.mediaMaxMb),
+        maxVoiceChars: config.maxMessageLength,
+        transcribe: transcribeChannelAudio,
+      });
+    }
+  }
+  const location = updates.map((update) => locationFromTelegram(update.message)).find((found) => found !== null);
+  if (location) parts.push(await locationPart(location));
+  const text = composeInboundText(caption, parts);
+  if (text === "") {
+    saveOffset();
+    return;
+  }
+
+  if (channelOpsEnabled()) {
+    // Queued before the offset is saved, as for a text reply
+    enqueueInjection({ paneId: mapping.tmuxPaneId, text, platform: "telegram", mapping, messageRef: String(messageId) });
+    saveOffset();
+    return;
+  }
+  const injectedAt = Date.now();
+  const success = await injectReply(mapping.tmuxPaneId, text, "telegram", config, mapping);
+  if (success) {
+    state.messagesInjected++;
+    writeDaemonState(state);
+    await acknowledgeTelegramInjection(config, messageId, text);
+    followPhaseReactions(config, "telegram", String(messageId), mapping, injectedAt, text);
+  } else {
+    state.errors++;
+    writeDaemonState(state);
+  }
+}
+
 /** Telegram voice note or audio file as the Bot API describes it. */
 interface TelegramVoiceMedia {
   file_id: string;
@@ -2309,10 +2725,11 @@ interface TelegramVoiceMedia {
 }
 
 /**
- * Transcribes one Telegram voice message and injects it as "[voice] <text>". The offset is persisted before the
- * download (AT-MOST-ONCE). Each refusal or failure is logged and leaves nothing in the pane. Each network and
- * process step has a 60 s limit, and the steps run in sequence inside the poll loop, so one voice message can hold the
- * loop for several minutes.
+ * Transcribes one Telegram voice message and injects it as "[voice] <text>", through the ingress queue with
+ * OMC_CHANNELS_OPS=1. Without the queue the offset is persisted before the download (AT-MOST-ONCE); with it, after the
+ * transcript is queued, and on every drop. Each refusal or failure is logged and leaves nothing in the pane. Each network
+ * and process step has a 60 s limit, and the steps run in sequence inside the poll loop, so one voice message can hold
+ * the loop for several minutes.
  */
 async function handleTelegramVoice(
   config: ReplyListenerDaemonConfig,
@@ -2331,18 +2748,60 @@ async function handleTelegramVoice(
     return;
   }
 
-  // AT-MOST-ONCE: persist offset BEFORE the download
-  state.telegramLastUpdateId = updateId;
-  writeDaemonState(state);
+  const saveOffset = (): void => {
+    state.telegramLastUpdateId = updateId;
+    writeDaemonState(state);
+  };
+  // AT-MOST-ONCE without the ingress queue: persist offset BEFORE the download
+  if (!channelOpsEnabled()) saveOffset();
 
+  const transcript = await transcribeTelegramVoice(config, messageId, media);
+  if (transcript !== "") {
+    const text = composeInboundText(`[voice] ${transcript}`, []);
+    if (channelOpsEnabled()) {
+      // Queued before the offset is saved, as for a text reply: when the queue refuses it, the update is fetched again
+      enqueueInjection({
+        paneId: mapping.tmuxPaneId,
+        text,
+        platform: "telegram",
+        mapping,
+        messageRef: String(messageId),
+        voice: true,
+      });
+    } else {
+      const injectedAt = Date.now();
+      const success = await injectReply(mapping.tmuxPaneId, text, "telegram", config, mapping);
+      if (success) {
+        state.messagesInjected++;
+        state.voiceOrigin = { at: new Date().toISOString(), sessionId: mapping.sessionId };
+        writeDaemonState(state);
+        await acknowledgeTelegramInjection(config, messageId, text);
+        followPhaseReactions(config, "telegram", String(messageId), mapping, injectedAt, text);
+      } else {
+        state.errors++;
+      }
+    }
+  }
+  if (channelOpsEnabled()) saveOffset();
+}
+
+/**
+ * Downloads and transcribes one Telegram voice message and returns its text. Returns "" when the message is dropped or
+ * yields no text; each drop is logged.
+ */
+async function transcribeTelegramVoice(
+  config: ReplyListenerDaemonConfig,
+  messageId: number,
+  media: TelegramVoiceMedia,
+): Promise<string> {
   const label = `Voice message ${messageId}`;
   if ((media.duration ?? 0) > VOICE_MAX_SECONDS) {
     log(`${label} dropped: longer than ${VOICE_MAX_SECONDS} seconds`);
-    return;
+    return "";
   }
   if ((media.file_size ?? 0) > VOICE_MAX_BYTES) {
     log(`${label} dropped: larger than 20 MB`);
-    return;
+    return "";
   }
 
   const workDir = mkdtempSync(join(tmpdir(), "omc-voice-telegram-"));
@@ -2355,25 +2814,12 @@ async function handleTelegramVoice(
     const transcript = await transcribe(wavPath);
     if (transcript.text === "") {
       log(`${label} produced no text; nothing injected`);
-      return;
+      return "";
     }
-    const success = await injectReply(
-      mapping.tmuxPaneId,
-      `[voice] ${transcript.text}`,
-      "telegram",
-      config,
-      mapping,
-    );
-    if (success) {
-      state.messagesInjected++;
-      state.voiceOrigin = { at: new Date().toISOString(), sessionId: mapping.sessionId };
-      writeDaemonState(state);
-      await acknowledgeTelegramInjection(config, messageId, `[voice] ${transcript.text}`);
-    } else {
-      state.errors++;
-    }
+    return transcript.text;
   } catch (error) {
     log(`${label} dropped: ${error instanceof Error ? error.message : String(error)}`);
+    return "";
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }
@@ -2572,7 +3018,7 @@ async function handleFeishuMessage(
 
   // The envelope names the sender, the chat and the send time; injectReply applies sanitizeReplyInput
   const sentAt = new Date(Number(msg.create_time)).toISOString();
-  const envelope = `[Feishu | ${senderId} | ${msg.chat_id} | ${sentAt}] ${text}`;
+  const envelope = `[Feishu | ${senderId} | ${msg.chat_id} | ${sentAt}] ${composeInboundText(text, [])}`;
   const success = await injectReply(mapping.tmuxPaneId, envelope, "feishu", config, mapping);
   if (!success) {
     state.errors++;
@@ -2775,7 +3221,7 @@ async function pollLoop(): Promise<void> {
                   senderId: event.user,
                   sender: event.user,
                   messageId: event.ts,
-                  text: event.text,
+                  text: routedText(event.text, (event.files?.length ?? 0) > 0),
                 },
                 config,
                 null,
@@ -2838,10 +3284,14 @@ async function pollLoop(): Promise<void> {
               return;
             }
 
+            const withFiles = channelMediaEnabled() && (event.files?.length ?? 0) > 0;
+            const text = withFiles ? await slackMessageText(config, slackBotToken ?? "", targetMapping, event) : composeInboundText(event.text, []);
+            if (withFiles && text === "") return;
+
             if (channelOpsEnabled()) {
               enqueueInjection({
                 paneId: targetPaneId,
-                text: event.text,
+                text,
                 platform: "slack",
                 mapping: targetMapping,
                 messageRef: event.ts,
@@ -2850,9 +3300,10 @@ async function pollLoop(): Promise<void> {
             }
 
             // Inject reply
+            const injectedAt = Date.now();
             const success = await injectReply(
               targetPaneId,
-              event.text,
+              text,
               "slack",
               config,
               targetMapping,
@@ -2861,6 +3312,7 @@ async function pollLoop(): Promise<void> {
               state.messagesInjected++;
               writeDaemonState(state);
               await acknowledgeSlackInjection(slackBotToken, slackChannelId, event.ts);
+              if (targetMapping) followPhaseReactions(config, "slack-bot", event.ts, targetMapping, injectedAt, text);
             } else {
               state.errors++;
               writeDaemonState(state);
@@ -2937,7 +3389,11 @@ async function pollLoop(): Promise<void> {
           configuredPlatforms(config),
           state.startupFailures ?? [],
         );
-        if (channelOpsEnabled() && verdict === "all-failed") {
+        // A chat adapter that takes input has no startup failure to report, so it keeps the daemon up
+        const adapterListening = platformAdapters().some(
+          (adapter) => adapter.startInbound && isAdapterActivated(adapter.id),
+        );
+        if (channelOpsEnabled() && verdict === "all-failed" && !adapterListening) {
           log("ERROR: Every configured platform refused its credentials, exiting");
           state.isRunning = false;
           writeDaemonState(state);
@@ -3366,7 +3822,7 @@ export async function processSlackSocketMessage(
   }
 
   // 5. Inject reply (applies sanitization + pane verification)
-  const success = await injectReply(paneId, text, "slack", config);
+  const success = await injectReply(paneId, composeInboundText(text, []), "slack", config);
   if (success) {
     state.messagesInjected++;
   } else {
