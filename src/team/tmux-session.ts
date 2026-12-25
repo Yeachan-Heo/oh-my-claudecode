@@ -1559,16 +1559,6 @@ export async function invokeDirectMailboxEffect(
       };
     }
   }
-  // A cmux or herdr leader that runs a task is not interrupted by a message.
-  // not_attempted keeps the request pending with leader_busy. The next
-  // notification to this leader sends it again (mcp-comm queueDirectMailboxMessage).
-  if (
-    target.recipientRole === "leader" &&
-    target.provider !== "tmux" &&
-    (await leaderPaneBusy(target.paneId))
-  ) {
-    return { kind: "not_attempted", reason: "leader_busy" };
-  }
   try {
     const notified =
       target.recipientRole === "leader"
@@ -5458,19 +5448,6 @@ export async function sendToWorker(
 }
 
 /**
- * True while the leader runs a task: copy mode, or "esc to interrupt" on the pane.
- * A pane that cannot be read is not busy, and the caller sends as before.
- */
-async function leaderPaneBusy(paneId: string): Promise<boolean> {
-  try {
-    if (await paneInCopyMode(paneId)) return true;
-    return paneHasActiveTask(await capturePaneAsync(paneId));
-  } catch {
-    return false;
-  }
-}
-
-/**
  * Inject a status message into the leader Claude pane.
  * The message is typed into the leader's input, triggering a new conversation turn.
  * Prefixes with [OMC_TMUX_INJECT] marker to distinguish from user input.
@@ -5496,9 +5473,23 @@ export async function injectToLeaderPane(
   }
 
   // A leader running a task (e.g. omc_run_team_wait shows "esc to interrupt")
-  // is not interrupted to receive a message: Ctrl+C would stop its work.
-  // The injection is skipped for every pane kind while the task runs.
-  if (await leaderPaneBusy(leaderPaneId)) return false;
+  // is not interrupted to receive a message: no Ctrl+C is sent. sendToWorker
+  // types the message into a busy cmux or herdr pane. A busy tmux pane is skipped.
+  try {
+    if (await paneInCopyMode(leaderPaneId)) {
+      return false;
+    }
+    const captured = await capturePaneAsync(leaderPaneId);
+    if (
+      paneHasActiveTask(captured) &&
+      !isCmuxSurfaceTarget(leaderPaneId) &&
+      !isHerdrPaneId(leaderPaneId)
+    ) {
+      return false;
+    }
+  } catch {
+    /* best-effort */
+  }
 
   return sendToWorker(sessionName, leaderPaneId, prefixed);
 }
