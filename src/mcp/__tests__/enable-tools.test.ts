@@ -18,7 +18,7 @@ const ALL_GROUPS = OPT_IN_GROUPS.join(',');
 // The environment of the budget and index tests: every opt-in group on, plus every gate switch the tree knows (OMC_ACP for acp,
 // OMC_MEETINGS for meetings). A registration gated by a new OMC_* switch adds it to this object.
 // A provider key (FAL_KEY) and a fal model per kind in the config file (written in beforeAll) register the media tools.
-const ALL_GATES = { OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1', OMC_MEETINGS: '1', FAL_KEY: 'test-key' };
+const ALL_GATES = { OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1', OMC_MEETINGS: '1', OMC_VOICE_CALL: '1', FAL_KEY: 'test-key' };
 
 /** A registered tool of the given category: the index reads only the name and the category. */
 const tool = (name: string, category: string): ToolDef => ({ name, category }) as unknown as ToolDef;
@@ -113,6 +113,7 @@ const BUDGET_BYTES: Record<string, number> = {
   x: 3000,
   gitlab: 3400,
   homeassistant: 2400,
+  voice: 2600,
   channels: 1500,
   // The group's built-in entries only (custom_tools_reload, 446 bytes with its destructive hint and its description): the user's
   // tools are read at start-up and are not part of the fixed budget.
@@ -273,7 +274,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
 
   it('names every group that this tree registers behind a gate or by plain enablement, under every gate on', () => {
     expect(optInInstructions(buildAllTools(ALL_GATES))).toBe(
-      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, github-write, gitlab, telegram, codegraph, hindsight, research, ssh, ssh-files, remote, image, path, geoip, acp, binary, edit, debug, patch, encoding, memory-directives, sandbox, sandbox-run, effect, artifact, x, jq, homeassistant, channels, custom, document, code, mem, compress, review, secrets, testreport, web, offload, vision, info, media, meetings, tts, music',
+      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, github-write, gitlab, telegram, codegraph, hindsight, research, ssh, ssh-files, remote, image, path, geoip, acp, binary, edit, debug, patch, encoding, memory-directives, sandbox, sandbox-run, effect, artifact, x, jq, homeassistant, voice, channels, custom, document, code, mem, compress, review, secrets, testreport, web, offload, vision, info, media, meetings, tts, music',
     );
   });
 

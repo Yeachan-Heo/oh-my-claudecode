@@ -3,7 +3,8 @@
  * .omc-config.json. Two sources, each behind its own switch:
  *
  * - `command` (OMC_SECRETS_HELPER=1): an argv array that prints KEY=VALUE lines. A successful run is kept for the
- *   process; a failed or timed-out run is tried again after 5 s.
+ *   process; a failed or timed-out run is tried again after 5 s, a timed-out one at once for a caller with a larger
+ *   limit.
  * - `op` (OMC_SECRETS_OP=1): a map from variable name to a 1Password reference (op://vault/item/field), read with
  *   `op read` under a service account (see ../secrets/onepassword.ts). Each value is kept for 300 s, then read again;
  *   a failed or skipped read is tried again after 5 s. A name that a run did not reach is read first in the next run.
@@ -49,6 +50,10 @@ const HELPER_NAMES = [
   "OMC_SLACK_APP_TOKEN",
   "OMC_FEISHU_APP_SECRET",
   "OMC_FACTORY_HMAC_SECRET",
+  "OMC_TWILIO_AUTH_TOKEN",
+  "OMC_TELNYX_API_KEY",
+  "OMC_PLIVO_AUTH_TOKEN",
+  "OMC_VOICE_REALTIME_API_KEY",
 ] as const;
 
 /** Names that config.ts reads as alternatives for one value. A value set under any name of a group fills the group. */
@@ -84,6 +89,8 @@ interface CommandMemo {
   values: Record<string, string>;
   status: SecretsHelperStatus;
   expiresAt: number;
+  /** The limit the run had: a timed-out run is started again at once for a caller with a larger one. */
+  limitMs: number;
 }
 
 /** The last `op` read of one name. `at` orders the next run: the least recently tried name goes first. */
@@ -159,11 +166,11 @@ function runCommand(argv: string[], timeoutMs: number): CommandMemo {
     for (const [name, value] of Object.entries(readEnvLines(run.stdout))) {
       if ((HELPER_NAMES as readonly string[]).includes(name)) values[name] = value;
     }
-    return { values, status: "ok", expiresAt: Number.POSITIVE_INFINITY };
+    return { values, status: "ok", expiresAt: Number.POSITIVE_INFINITY, limitMs: timeoutMs };
   }
   const status: SecretsHelperStatus = run.timedOut ? "timeout" : "failed";
   console.warn(`[notifications] secrets helper ${status} (exit ${run.status ?? "none"}, signal ${run.signal ?? "none"})`);
-  return { values: {}, status, expiresAt: Date.now() + FAILURE_CACHE_MS };
+  return { values: {}, status, expiresAt: Date.now() + FAILURE_CACHE_MS, limitMs: timeoutMs };
 }
 
 /**
@@ -195,8 +202,9 @@ export function loadSecretsHelper(budgetMs: number = HOOK_BUDGET_MS): SecretsHel
   let status: SecretsHelperStatus = "ok";
 
   if (useCommand && settings.argv) {
-    const command =
-      commandMemo && commandMemo.expiresAt > now ? commandMemo : (commandMemo = runCommand(settings.argv, timeoutMs));
+    const kept =
+      commandMemo && commandMemo.expiresAt > now && !(commandMemo.status === "timeout" && timeoutMs > commandMemo.limitMs);
+    const command = kept && commandMemo ? commandMemo : (commandMemo = runCommand(settings.argv, timeoutMs));
     Object.assign(values, command.values);
     status = command.status;
   }

@@ -85,9 +85,16 @@ import {
   MessageDeduper,
   recordAdapterMessage,
   senderAllowed,
-  type AdapterMessageOutcome,
 } from "./platforms/inbound.js";
-import { isAdapterActivated, platformAdapter, platformAdapters, type InboundDisposition } from "./platforms/registry.js";
+import {
+  isAdapterActivated,
+  platformAdapter,
+  platformAdapters,
+  type InboundDisposition,
+  type InboundHandler,
+  type PromptOutcome,
+} from "./platforms/registry.js";
+import { durableInbound, isAdapterInboundPayload } from "./platforms/durable-inbound.js";
 import { requestPairing } from "./platforms/pairing.js";
 import { channelOpsEnabled, ingressQueuePath } from "./channel-state.js";
 import {
@@ -900,7 +907,8 @@ const adapterDeduper = new MessageDeduper();
 
 /**
  * Start the inbound loop of every active chat adapter that takes input. Each message is bound to its adapter and passed
- * to `handle` (handleAdapterMessage in the daemon). The loops run until `signal` aborts.
+ * to `handle` (handleAdapterMessage in the daemon); a durable adapter's message goes to `store` instead, which writes it
+ * to the ingress queue. The loops run until `signal` aborts.
  */
 export function startAdapterInbound(
   config: ReplyListenerDaemonConfig,
@@ -914,23 +922,22 @@ export function startAdapterInbound(
     state: ReplyListenerState,
     rateLimiter: RateLimiter,
   ) => Promise<InboundDisposition> = handleAdapterMessage,
+  store: InboundHandler = durableInbound(ingress),
 ): void {
   for (const adapter of platformAdapters()) {
     if (!adapter.startInbound || !isAdapterActivated(adapter.id)) continue;
     // A relay-only daemon runs the relay inbound and no other adapter.
     if (config.relayOnly && adapter.id !== "relay") continue;
-    adapter
-      .startInbound(
-        (message) => {
+    const onMessage: InboundHandler = adapter.durableInbound
+      ? (message) => store(bindMessageToAdapter(message, adapter.id))
+      : (message) =>
           // The adapter gets the disposition back: it keeps a waiting entry only for a message a route accepted.
-          return handle(bindMessageToAdapter(message, adapter.id), config, state, rateLimiter).catch((error) => {
+          handle(bindMessageToAdapter(message, adapter.id), config, state, rateLimiter).catch((error) => {
             log(`ERROR: ${adapter.id} message failed: ${String(error)}`);
             return { accepted: false };
           });
-        },
-        signal,
-        log,
-      )
+    adapter
+      .startInbound(onMessage, signal, log)
       .catch((error) => log(`ERROR: ${adapter.id} inbound stopped: ${String(error)}`));
     log(`${adapter.id} adapter inbound starting`);
   }
@@ -946,6 +953,16 @@ async function handleAdapterMessage(
   state: ReplyListenerState,
   rateLimiter: RateLimiter,
 ): Promise<InboundDisposition> {
+  return (await processAdapterMessage(message, config, state, rateLimiter)).disposition;
+}
+
+/** handleAdapterMessage with the result the durable queue acts on next to the disposition the adapter gets back. */
+export async function processAdapterMessage(
+  message: InboundMessage,
+  config: ReplyListenerDaemonConfig,
+  state: ReplyListenerState,
+  rateLimiter: RateLimiter,
+): Promise<AdapterActionResult> {
   const decision = decideAdapterMessage(message, {
     routes: config.routes ?? [],
     allowed: (platform, senderId) => senderAllowed(platform, senderId),
@@ -953,7 +970,7 @@ async function handleAdapterMessage(
     lookupReply: (platform, messageId) => lookupByMessageId(platform, messageId),
     paneOfSession: (sessionId) => lookupBySessionId(sessionId)?.tmuxPaneId,
   });
-  if (decision.action === "drop" && decision.reason === "duplicate") return { accepted: false };
+  if (decision.action === "drop" && decision.reason === "duplicate") return { prompt: "dropped", disposition: { accepted: false } };
   // An action holds its message in flight: a copy that arrives before the action ends is a duplicate. A drop holds nothing.
   if (decision.action !== "drop") adapterDeduper.reserve(adapterMessageKey(message.platform, message.messageId));
   let result: AdapterActionResult;
@@ -963,17 +980,18 @@ async function handleAdapterMessage(
     recordAdapterMessage(adapterDeduper, message, "failed");
     throw error;
   }
-  recordAdapterMessage(adapterDeduper, message, result.outcome);
-  return result.disposition;
+  recordAdapterMessage(adapterDeduper, message, result.prompt === "failed" ? "failed" : "handled");
+  return result;
 }
 
-/** What the action of a decided adapter message ended with: the outcome that settles the message, and its disposition. */
+/** What the action of a decided adapter message ended with: the prompt result that settles the message, and its disposition. */
 interface AdapterActionResult {
-  outcome: AdapterMessageOutcome;
+  /** "failed" releases the message: the durable queue retries it, and a redelivery is not a duplicate. */
+  prompt: PromptOutcome | "failed";
   disposition: InboundDisposition;
 }
 
-/** Perform the action of a decided adapter message. A failed action reports the outcome that releases the message. */
+/** Perform the action of a decided adapter message. A failed action reports the result that releases the message. */
 async function actOnAdapterDecision(
   message: InboundMessage,
   decision: ReturnType<typeof decideAdapterMessage>,
@@ -981,7 +999,7 @@ async function actOnAdapterDecision(
   state: ReplyListenerState,
   rateLimiter: RateLimiter,
 ): Promise<AdapterActionResult> {
-  let outcome: AdapterMessageOutcome = "handled";
+  let prompt: PromptOutcome | "failed" = "dropped";
   let disposition: InboundDisposition = { accepted: false };
   switch (decision.action) {
     case "drop":
@@ -1002,12 +1020,13 @@ async function actOnAdapterDecision(
       const { match } = decision;
       if (!routeInbound(message, config, null)) {
         log(`WARN: ${message.platform} route ${match.key} was not queued`);
-        outcome = "failed";
+        prompt = "failed";
         break;
       }
       // routeInbound logs a route without a pane and queues nothing: that message is dropped, so it is not accepted.
       // A room message is only recorded: it is never injected or answered, so it makes no waiting entry.
       if (!hasPane(match) || match.route.visibleReplies === "message_tool") break;
+      prompt = "delivered";
       // A message the activation keeps as context is queued but not accepted: no waiting entry is made for it.
       if (chatRouting().activation.injects(match, message)) disposition = routeDisposition(match);
       break;
@@ -1018,28 +1037,31 @@ async function actOnAdapterDecision(
         disposition = { accepted: true, sessionId: mapping.sessionId };
         if (handleApprovalReply(mapping.approvalRef, message.text, message.platform) === null) {
           log(`${message.platform} reply on approval message ${message.replyTo} was not a decision; ignored`);
+        } else {
+          prompt = "delivered";
         }
         break;
       }
       if (!rateLimiter.canProceed()) {
         log(`WARN: Rate limit exceeded, dropping ${message.platform} message ${message.messageId}`);
         state.errors++;
-        outcome = "failed";
+        prompt = "failed";
         break;
       }
       const success = await injectReply(mapping.tmuxPaneId, composeInboundText(message.text, []), message.platform, config, mapping);
       if (success) {
         state.messagesInjected++;
+        prompt = "delivered";
         disposition = { accepted: true, sessionId: mapping.sessionId };
       } else {
         state.errors++;
-        outcome = "failed";
+        prompt = "failed";
       }
       writeDaemonState(state);
       break;
     }
   }
-  return { outcome, disposition };
+  return { prompt, disposition };
 }
 
 /** True when chat routes can route a message: the switch is on and at least one route is configured. */
@@ -2146,12 +2168,40 @@ function sessionStillOnPane(payload: IngressPayload): boolean {
   return lookupBySessionId(payload.mapping.sessionId)?.tmuxPaneId === payload.paneId;
 }
 
-/** Injects every queued reply that is due. Called once per poll cycle while OMC_CHANNELS_OPS=1. */
+/**
+ * Hands one durable inbound message to the reply path. beforePrompt may drop it. A failed reply is returned to the queue
+ * for retry, and onPromptSettled runs only once the message is delivered or dropped for good. A failing hook is logged.
+ */
+async function drainAdapterInbound(
+  message: InboundMessage,
+  config: ReplyListenerDaemonConfig,
+  state: ReplyListenerState,
+  rateLimiter: RateLimiter,
+): Promise<boolean> {
+  const adapter = platformAdapter(message.platform);
+  if (adapter?.beforePrompt && !(await adapter.beforePrompt(message))) return true;
+  const { prompt: outcome } = await processAdapterMessage(message, config, state, rateLimiter);
+  if (outcome === "failed") return false;
+  if (adapter?.onPromptSettled) {
+    try {
+      await adapter.onPromptSettled(message, outcome);
+    } catch (error) {
+      log(`WARN: ${message.platform} prompt hook failed: ${String(error)}`);
+    }
+  }
+  return true;
+}
+
+/** Injects every queued reply that is due. Called once per poll cycle while OMC_CHANNELS_OPS=1 or a webhook channel runs. */
 export async function drainIngressQueue(
   config: ReplyListenerDaemonConfig,
   state: ReplyListenerState,
+  rateLimiter: RateLimiter,
 ): Promise<void> {
   const result = await drainIngress(ingress(), async (row): Promise<DeliveryOutcome> => {
+    if (isAdapterInboundPayload(row.payload)) {
+      return (await drainAdapterInbound(row.payload.message, config, state, rateLimiter)) ? "delivered" : "retry";
+    }
     const payload = row.payload as IngressPayload;
     if (!sessionStillOnPane(payload)) {
       log(`WARN: Queued reply for pane ${payload.paneId} no longer belongs to its session, not injected`);
@@ -4254,6 +4304,9 @@ async function pollLoop(): Promise<void> {
     log(`WARN: Failed to prune stale entries: ${e}`);
   }
 
+  const durableInboundActive = platformAdapters().some(
+    (adapter) => adapter.durableInbound === true && isAdapterActivated(adapter.id),
+  );
   while (state.isRunning) {
     try {
       state.lastPollAt = new Date().toISOString();
@@ -4286,10 +4339,10 @@ async function pollLoop(): Promise<void> {
         }
       }
 
-      if (channelOpsEnabled()) {
+      if (!config.relayOnly && (channelOpsEnabled() || durableInboundActive)) {
         // A failing queue must not stop the poll cycle, the verdict or the prune below
         try {
-          await drainIngressQueue(config, state);
+          await drainIngressQueue(config, state, rateLimiter);
         } catch (drainError) {
           state.errors++;
           state.lastError = redactTokens(

@@ -21,6 +21,7 @@ import { sandboxTools as worktreeSandboxTools } from './sandbox-tools.js';
 import { effectTools } from './effect-tools.js';
 import { createRenderMermaidTool } from './mermaid-tools.js';
 import { isAcpEnabled } from '../acp/config.js';
+import { voiceCallEnabled } from '../voice/calls/config.js';
 import { acpTools } from './acp-tools.js';
 import { archiveTools } from './archive-tools.js';
 import { binaryTools } from './binary/tools.js';
@@ -50,6 +51,7 @@ import { memTools } from './mem-tools.js';
 import { sandboxTools } from './sandbox/sandbox-tools.js';
 import { offloadTools } from './offload-tools.js';
 import { homeassistantTools } from './homeassistant-tools.js';
+import { voiceTools } from './voice-call-tools.js';
 import { reportFindingsTool } from './review-findings-tools.js';
 import { secretTools } from './secret-tools.js';
 import { testReportTools } from './test-report-tools.js';
@@ -161,6 +163,7 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
     ...(groupOn(TOOL_CATEGORIES.HOMEASSISTANT, env)
       ? tagCategory(homeassistantTools, TOOL_CATEGORIES.HOMEASSISTANT)
       : []),
+    ...(groupOn(TOOL_CATEGORIES.VOICE, env) ? tagCategory(voiceTools, TOOL_CATEGORIES.VOICE) : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.JQ, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(jqTools, TOOL_CATEGORIES.JQ) : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.IMAGE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
@@ -236,7 +239,7 @@ export function buildCustomTools(env: OptInEnv = process.env): ToolDef[] {
 
 /**
  * Named in OMC_ENABLE_TOOLS and not disabled. The acp group also needs the ACP switch OMC_ACP=1; the meetings group needs OMC_MEETINGS=1.
- * The homeassistant group is also switched on by OMC_HOMEASSISTANT=1.
+ * The voice group needs the voice switch OMC_VOICE_CALL=1. The homeassistant group is also switched on by OMC_HOMEASSISTANT=1.
  */
 function groupOn(group: string, env: OptInEnv = process.env): boolean {
   const enableList =
@@ -246,6 +249,7 @@ function groupOn(group: string, env: OptInEnv = process.env): boolean {
   if (!isToolGroupEnabled(group, enableList, env.OMC_DISABLE_TOOLS)) return false;
   if (group === TOOL_CATEGORIES.ACP) return isAcpEnabled(env);
   if (group === TOOL_CATEGORIES.MEETINGS) return env.OMC_MEETINGS === '1';
+  if (group === TOOL_CATEGORIES.VOICE) return voiceCallEnabled(env);
   return true;
 }
 
