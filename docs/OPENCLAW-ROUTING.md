@@ -82,13 +82,13 @@ A command gateway template may contain `{{name}}` placeholders. The raw value of
 
 **Whole words.** In a template with no `$`, backtick, backslash, `<<`, `#`, parentheses or braces outside placeholders, a placeholder that is a whole word outside quotes gets the exact value as one shell argument (`shellEscapeArg`). `curl -d {{payloadJson}}`, `notify {{text}}`, `printf '%s' {{text}} | cat` and `timeout 5 curl -d {{payloadJson}}` get the exact value. A placeholder that is the whole content of `"..."` or `'...'` also gets the exact value: the quotes are replaced by that shell word.
 
-**Cleaned values.** Every other placeholder gets the cleaned value, written in place of the placeholder with its quotes kept. Only Unicode letters and digits, space, and `_ . , : / @ % + = -` are kept; every other character becomes a space, and leading hyphens are removed. A cleaned value contains no quote, `$`, backtick, backslash, `#`, parenthesis, brace or `<`, so it cannot start a command, expansion, comment or quote at any position. Text made only of the kept characters passes unchanged, except for leading hyphens.
+**Cleaned values.** Every other placeholder gets the cleaned value, written in place of the placeholder with its quotes kept. Only Unicode letters and digits, space, and `_ . , : / @ % + = -` are kept; every other character becomes a space, and leading hyphens are removed. A cleaned value contains no quote, `$`, backtick, backslash, `#`, parenthesis, brace or `<`, so it cannot start a command, expansion, comment or quote at any position. Text made only of the kept characters passes unchanged, except for leading hyphens. In a template with other shell syntax, the cleaned value is also wrapped in apostrophes (`'...'`), unless the placeholder already has apostrophes directly on both sides; the value is then one word outside quotes, so `touch X` stays a plain word. Inside `"..."` the apostrophes are visible in the argument, and in a here-document body they are written as literal text.
 
 **Here-documents and other shell syntax.** A template with `<<` gets the cleaned value for every placeholder, also in a here-document body, so a value cannot end the here-document.
 
-**Other shell syntax.** A template with `$`, backticks, backslashes, `#`, parentheses or braces gets the cleaned value for every placeholder, so `$(( {{text}} ))` gets the cleaned value.
+**Other shell syntax.** A template with `$`, backticks, backslashes, `#`, parentheses or braces gets the cleaned value in apostrophes for every placeholder, so `$(( {{text}} ))` gets `$(( 'cleaned' ))`.
 
-**Raw value.** Where a command needs the exact value in a template with other shell syntax, use `"$OPENCLAW_VAR_<name>"` instead of a placeholder.
+**Raw value.** Where a command needs the exact value in a template with other shell syntax, use `"$OPENCLAW_VAR_<name>"` instead of a placeholder. Inside `"..."` around a placeholder, the apostrophes that wrap the cleaned value are visible: `"x {{text}}"` gives `"x 'cleaned'"`, while `"$OPENCLAW_VAR_<name>"` always gives the raw value.
 
 Examples that get the exact value: `curl -d {{payloadJson}}`, `~/.config/tmux/notify.sh {{text}}`, `python3 notify.py -c cfg.toml {{text}}`, `node notify.js -p {{text}}`, `bash ./hook.sh {{text}}`.
 
@@ -98,7 +98,7 @@ Examples:
 
 - `sh -c "printf '%s' {{text}}"` gets the cleaned value, so `x; touch /tmp/p` arrives as `x  touch /tmp/p` and nothing runs;
 - `printf '%s' {{text}} | cat` gets the exact value as one argument, because the placeholder is outside quotes;
-- `"$(jq -n --arg t {{text}} ...)"` gets the cleaned value, because the template has `$`; use `"$OPENCLAW_VAR_text"` for the exact value.
+- `"$(jq -n --arg t {{text}} ...)"` gets the cleaned value in apostrophes, because the template has `$`: `--arg t 'x  touch /tmp/p'`; use `"$OPENCLAW_VAR_text"` for the exact value.
 
 Do not put a placeholder where the command reads its argument again as code: `sh -c {{text}}`, `eval {{text}}`, `ssh host {{text}}`, a pipe into a shell (`echo {{text}} | sh`), a here-document read by a shell (`sh <<EOF`), or an interpreter's code option (`perl -e`, `node -e`, `python3 -c`, `lua -e`). Such a command runs the value. Commands that evaluate a value as arithmetic (`let`, `[[ ... -eq ... ]]`, `declare -i`) run an array subscript in it too, so they must not take a placeholder either. Inside it, read `"$OPENCLAW_VAR_<name>"` instead. Cleaning removes shell syntax only; it does not make code safe.
 
