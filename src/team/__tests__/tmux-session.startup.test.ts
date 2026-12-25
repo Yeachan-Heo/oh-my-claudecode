@@ -934,7 +934,7 @@ describe('worker pane startup safety', () => {
     // Claude Code 2.1.310 wraps the question in a 59-column worker pane.
     ['Quick safety check: Is this a project you created or one\n you trust? (Like your own code, a well-known open source', 'Yes, I trust this folder'],
   ] as const)(
-    'selects Yes in Claude Code’s new directory trust dialog before delivering the inbox (%s)',
+    'stops at Claude Code’s new directory trust dialog with claude_directory_consent_required and sends no key (%s)',
     async (question, affirmativeChoice) => {
       const context = await acceptedContext('claude');
       tmuxState.captures = [
@@ -944,99 +944,16 @@ describe('worker pane startup safety', () => {
       ];
 
       await expect(deliverStartupInbox(context, 'Read inbox.md, execute now.')).resolves.toEqual({
-        ok: true,
-        kind: 'attempted_unconfirmed',
+        ok: false,
+        reason: 'claude_directory_consent_required',
       });
-
-      const selectYesIndex = tmuxState.args.findIndex(args => args[0] === 'send-keys' && args.at(-1) === 'Down');
-      const confirmYesIndex = tmuxState.args.findIndex((args, index) =>
-        index > selectYesIndex && args[0] === 'send-keys' && args.at(-1) === 'Enter');
-      const inboxIndex = tmuxState.args.findIndex(args =>
-        args[0] === 'send-keys' && args.includes('-l') && args.at(-1) === 'Read inbox.md, execute now.');
-
-      expect(selectYesIndex).toBeGreaterThanOrEqual(0);
-      expect(confirmYesIndex).toBeGreaterThan(selectYesIndex);
-      expect(inboxIndex).toBeGreaterThan(confirmYesIndex);
+      expect(tmuxState.args.filter(args => args[0] === 'send-keys')).toEqual([]);
     },
   );
 
-  strictTmuxIt('presses Enter in Claude Code’s trust dialog only once the pane shows the affirmative choice focused', async () => {
-    const context = await acceptedContext('claude');
-    const question = 'Quick safety check: Is this a project you created or one you trust?';
-    const frames = {
-      no: `${question}\n❯ No, exit\n  Yes, I trust this folder\n`,
-      yes: `${question}\n  No, exit\n❯ Yes, I trust this folder\n`,
-      declined: `${question}\n❯ No, exit\n  Yes, I trust this folder\nClaude Code didn't start because this folder isn't trusted.\n`,
-      trusted: '❯ \n',
-    };
-    // Hypothesis fitting the recorded failures: a busy Claude Code startup
-    // reads the keys sent between two captures together and applies them
-    // against the focus it drew before them.
-    let focus: keyof typeof frames = 'no';
-    let applied = 0;
-    tmuxState.captureAt = () => {
-      const keys = tmuxState.args.slice(applied)
-        .filter(args => args[0] === 'send-keys' && !args.includes('-l'))
-        .map(args => args.at(-1));
-      applied = tmuxState.args.length;
-      const drawn = focus;
-      for (const key of drawn === 'no' || drawn === 'yes' ? keys : []) {
-        if (key === 'Enter') {
-          focus = drawn === 'yes' ? 'trusted' : 'declined';
-          break;
-        }
-        if (key === 'Down') focus = 'yes';
-      }
-      return frames[focus];
-    };
-
-    await expect(deliverStartupInbox(context, 'Read inbox.md, execute now.')).resolves.toEqual({
-      ok: true,
-      kind: 'attempted_unconfirmed',
-    });
-    expect(focus).toBe('trusted');
-  });
-
-  strictTmuxIt('sends Down again when the first Down after the dialog draws is dropped', async () => {
-    const context = await acceptedContext('claude');
-    const question = 'Quick safety check: Is this a project you created or one you trust?';
-    const frames = {
-      no: `${question}\n❯ No, exit\n  Yes, I trust this folder\n`,
-      yes: `${question}\n  No, exit\n❯ Yes, I trust this folder\n`,
-      trusted: '❯ \n',
-    };
-    // Measured on Claude Code 2.1.328: a Down sent right after the dialog
-    // first draws can be dropped. This pane drops the first Down.
-    let focus: keyof typeof frames = 'no';
-    let applied = 0;
-    let downs = 0;
-    tmuxState.captureAt = () => {
-      const keys = tmuxState.args.slice(applied)
-        .filter(args => args[0] === 'send-keys' && !args.includes('-l'))
-        .map(args => args.at(-1));
-      applied = tmuxState.args.length;
-      for (const key of keys) {
-        if (key === 'Down' && ++downs > 1 && focus === 'no') focus = 'yes';
-        if (key === 'Enter' && focus === 'yes') focus = 'trusted';
-      }
-      return frames[focus];
-    };
-
-    await expect(waitForStartupPaneReady(context, { timeoutMs: 3_000, attemptAlreadyFenced: true }))
-      .resolves.toEqual({ ok: true });
-    expect(focus).toBe('trusted');
-    expect(downs).toBe(2);
-  });
-
-  const trustQuestion = 'Quick safety check: Is this a project you created or one you trust?';
   const readFrame = (path: string) =>
     readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'pane-frames', path), 'utf8');
   strictTmuxIt.each([
-    ['Claude Code trust', () => ({
-      no: `${trustQuestion}\n❯ No, exit\n  Yes, I trust this folder\n`,
-      yes: `${trustQuestion}\n  No, exit\n❯ Yes, I trust this folder\n`,
-      trusted: '❯ \n',
-    })],
     ['the fullscreen renderer offer', () => ({
       no: readFrame('claude/2.1.328/fullscreen-renderer.txt'),
       yes: readFrame('claude/2.1.328/fullscreen-renderer-not-now-focused.txt'),
@@ -1084,44 +1001,34 @@ describe('worker pane startup safety', () => {
     tmuxState.captures = [answered, `${answered.trimEnd()} previous prompt from history\n`];
 
     await expect(waitForStartupPaneReady(context, { timeoutMs: 3_000, attemptAlreadyFenced: true }))
-      .resolves.toEqual({ ok: false, reason: 'selector_persistent' });
+      .resolves.toEqual({ ok: false, reason: 'claude_directory_consent_required' });
     expect(tmuxState.args.filter(args => args[0] === 'send-keys')).toEqual([]);
   });
 
-  strictTmuxIt('sends Down, not Enter, when only a stale line above the live trust dialog shows Yes focused', async () => {
+  strictTmuxIt('stops at a stale line above the live trust dialog that shows Yes focused, with no key', async () => {
     const context = await acceptedContext('claude');
     const live = 'Quick safety check: Is this a project you created or one you trust?\n❯ No, exit\n  Yes, I trust this folder\n';
     tmuxState.captures = [` ❯ Yes, I trust this folder\n${live}`, '❯ ready\n'];
 
-    await deliverStartupInbox(context, 'Read inbox.md, execute now.');
-    const keys = tmuxState.args.filter(args => args[0] === 'send-keys' && !args.includes('-l')).map(args => args.at(-1));
-    expect(keys[0]).toBe('Down');
+    await expect(deliverStartupInbox(context, 'Read inbox.md, execute now.')).resolves.toEqual({
+      ok: false,
+      reason: 'claude_directory_consent_required',
+    });
+    expect(tmuxState.args.filter(args => args[0] === 'send-keys')).toEqual([]);
   });
 
-  strictTmuxIt('waits for a new trust dialog below an answered one to draw its choices, then sends Down, then Enter', async () => {
+  strictTmuxIt('stops at a new trust dialog drawn below an answered one, with no key', async () => {
     const context = await acceptedContext('claude');
     const corpus = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'pane-frames');
     const answered = readFileSync(join(corpus, 'claude/2.1.328/trust-yes-focused.txt'), 'utf8');
     const live = readFileSync(join(corpus, 'claude/2.1.325/trust.txt'), 'utf8');
-    const midDraw = live.slice(0, live.indexOf('Security guide') + 'Security guide'.length);
-    const yesFocused = live.replace('❯ No, exit', '  No, exit').replace('  Yes, I trust this folder', '❯ Yes, I trust this folder');
-    const stages = [`${answered}\n${midDraw}`, `${answered}\n${live}`, `${answered}\n${yesFocused}`];
-    const keysAfterStage: string[][] = stages.map(() => []);
-    let stage = -1;
-    let seen = 0;
-    tmuxState.captureAt = () => {
-      const sent = tmuxState.args.slice(seen).filter(args => args[0] === 'send-keys' && !args.includes('-l')).map(args => String(args.at(-1)));
-      seen = tmuxState.args.length;
-      if (stage >= 0 && stage < stages.length) keysAfterStage[stage]!.push(...sent);
-      stage = Math.min(stage + 1, stages.length);
-      return stages[stage] ?? '❯ ready\n';
-    };
+    tmuxState.captures = [`${answered}\n${live}`];
 
     await expect(deliverStartupInbox(context, 'Read inbox.md, execute now.')).resolves.toEqual({
-      ok: true,
-      kind: 'attempted_unconfirmed',
+      ok: false,
+      reason: 'claude_directory_consent_required',
     });
-    expect(keysAfterStage).toEqual([[], ['Down'], ['Enter']]);
+    expect(tmuxState.args.filter(args => args[0] === 'send-keys')).toEqual([]);
   });
 
   strictTmuxIt('fails at once on Claude Code’s Bypass Permissions warning and sends it no key', async () => {
@@ -1246,7 +1153,7 @@ describe('worker pane startup safety', () => {
   strictTmuxIt.each([
     ['the Bypass Permissions warning', 'claude/2.1.328/bypass-permissions.txt', 'claude_bypass_permissions_consent_required'],
     ['Claude Code onboarding', 'claude/2.1.329/onboarding-theme.txt', 'claude_onboarding_required'],
-    ['the folder trust dialog', 'claude/2.1.325/trust.txt', 'selector_persistent'],
+    ['the folder trust dialog', 'claude/2.1.325/trust.txt', 'claude_directory_consent_required'],
   ] as const)('stops on the one read of %s at the check before the trigger is typed', async (_, file, reason) => {
     const context = await acceptedContext('claude');
     const idle = readFrame('claude/2.1.325/idle.txt');
