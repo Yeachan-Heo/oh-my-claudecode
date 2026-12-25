@@ -117,11 +117,16 @@ function resetLog() {
 }
 
 describe('role Bash guard (pre-tool-enforcer.mjs)', () => {
-  it('does nothing when OMC_ROLE_BASH_GUARD is off or unset, and writes no row', () => {
+  it('off: does nothing and writes no row', () => {
+    resetLog();
+    expect(verdictOf(callBash('rm -rf x', EXPLORE, { OMC_ROLE_BASH_GUARD: 'off' }))).toBe('allow');
+    expect(logRows()).toEqual([]);
+  });
+
+  it('unset: the guard is shadow, so an explore rm passes with a would-deny row', () => {
     resetLog();
     expect(verdictOf(callBash('rm -rf x', EXPLORE, { OMC_ROLE_BASH_GUARD: undefined }))).toBe('allow');
-    expect(verdictOf(callBash('rm -rf x', EXPLORE, { OMC_ROLE_BASH_GUARD: 'on' }))).toBe('allow');
-    expect(logRows()).toEqual([]);
+    expect(logRows()).toEqual([expect.objectContaining({ decision: 'would-deny' })]);
   });
 
   it('shadow: lets an explore rm through and leaves one would-deny row', () => {
@@ -152,6 +157,17 @@ describe('role Bash guard (pre-tool-enforcer.mjs)', () => {
     const reason = parseOutput(result)?.hookSpecificOutput?.permissionDecisionReason as string;
     expect(reason).toMatch(/^\[ROLE BASH\] oh-my-claudecode:explore runs with a read-only shell: rm is not read-only\. Allowed: /);
     expect(logRows()[0]).toMatchObject({ decision: 'deny' });
+  });
+
+  it('deny: a PowerShell call passes with a would-deny row, though its text is not read', () => {
+    resetLog();
+    expect(verdictOf(callTool('PowerShell', { command: 'Remove-Item x' }, EXPLORE))).toBe('allow');
+    expect(logRows()).toEqual([expect.objectContaining({ decision: 'would-deny', tool_name: 'PowerShell' })]);
+  });
+
+  it('deny: a brace expansion that turns into find options is refused', () => {
+    expect(verdictOf(callBash('find . {-delete,-print}', EXPLORE))).toBe('deny');
+    expect(verdictOf(callBash("find . -name '*.{ts,js}' -print", EXPLORE))).toBe('allow');
   });
 
   it('deny: a parse error is refused', () => {

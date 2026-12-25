@@ -4146,7 +4146,7 @@ async function evaluateSandboxGuard(toolName, data, stateDir, sessionGuard, dire
 
 // Opt-in role Bash guard (OMC_ROLE_BASH_GUARD=shadow|deny; roles in OMC_ROLE_BASH_GUARD_ROLES, see role-bash-guard.mjs). A call of a
 // role in the map that the profile judges adds one row to role-bash-guard.jsonl: allow, would-deny (shadow) or deny (deny mode,
-// which refuses the call). Tools the profile does not judge, and calls without a listed agent_type, add no row.
+// which refuses the call; a PowerShell call is only logged). Tools the profile does not judge, and calls without a listed agent_type, add no row.
 function evaluateRoleBashGuard(toolName, data, stateDir) {
   const mode = roleBashGuardMode();
   if (mode === 'off') return null;
@@ -4160,8 +4160,10 @@ function evaluateRoleBashGuard(toolName, data, stateDir) {
       appendGuardLogRow(data, toolName, stateDir, 'role-bash-guard', { ...base, decision: 'allow' });
       return null;
     }
-    appendGuardLogRow(data, toolName, stateDir, 'role-bash-guard', { ...base, decision: mode === 'deny' ? 'deny' : 'would-deny', reason: verdict.reason.slice(0, 300) });
-    if (mode !== 'deny') return null;
+    // A verdict with enforce false (PowerShell) is only logged, in every mode.
+    const enforced = mode === 'deny' && verdict.enforce !== false;
+    appendGuardLogRow(data, toolName, stateDir, 'role-bash-guard', { ...base, decision: enforced ? 'deny' : 'would-deny', reason: verdict.reason.slice(0, 300) });
+    if (!enforced) return null;
     const shell = profile === 'readonly' ? 'a read-only shell' : 'a restricted shell';
     return {
       continue: true,

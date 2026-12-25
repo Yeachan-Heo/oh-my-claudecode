@@ -7,6 +7,33 @@ import { evaluateRoleBash, parseRoleBashRoles } from '../../scripts/lib/role-bas
 const ro = (command: string) => evaluateRoleBash(command, 'readonly').ok;
 const vf = (command: string) => evaluateRoleBash(command, 'verify').ok;
 
+describe('role Bash guard: brace expansion, gh and /tmp redirections', () => {
+  it('refuses a brace expansion that turns into options, and passes a quoted or non-option one', () => {
+    expect(ro('find . {-delete,-print}')).toBe(false);
+    expect(ro('find . -{delete,print}')).toBe(false);
+    expect(ro('find . "{-delete,-print}"')).toBe(true);
+    expect(ro("find . -name '*.{ts,js}' -print")).toBe(true);
+    expect(ro('grep -r foo src/*.{ts,js}')).toBe(true);
+  });
+
+  it('allows the gh pr and gh run reads, and refuses other gh subcommands', () => {
+    expect(ro('gh pr view 12')).toBe(true);
+    expect(ro('gh pr diff 12 --name-only')).toBe(true);
+    expect(ro('gh run view 9 --log')).toBe(true);
+    expect(ro('gh pr merge 12')).toBe(false);
+    expect(ro('gh api repos/x/y -X POST')).toBe(false);
+    expect(ro('gh')).toBe(false);
+  });
+
+  it('lets a read-only command write a file under /tmp, and refuses other writes', () => {
+    expect(ro('git diff HEAD > /tmp/review.diff')).toBe(true);
+    expect(ro('git diff >> /tmp/review.diff')).toBe(true);
+    expect(ro('git diff > docs/out.patch')).toBe(false);
+    expect(ro('git diff > /tmp/../etc/passwd')).toBe(false);
+    expect(ro('git diff > /tmp/$USER.diff')).toBe(false);
+  });
+});
+
 describe('readonly profile: commands and pipelines', () => {
   it('lets read-only commands through, also in a pipeline', () => {
     expect(ro('rg foo src | head -20')).toBe(true);

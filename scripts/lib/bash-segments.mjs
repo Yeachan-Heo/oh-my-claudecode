@@ -14,7 +14,7 @@
 //     redirects: [{ operator, fd, target }] in source order; operator is the text of the operator (>, >>, >|, <>, >&, &>, &>>, <, <<<...)
 //     operatorBefore: the operator that joins the segment to the one before it (null for the first segment)
 
-import { decodedWordValue, tokenizeBash, walkBashParts } from './shell-parse.mjs';
+import { decodedWordValue, tokenizeBash, walkBashParts, wordText } from './shell-parse.mjs';
 
 const SEPARATORS = new Set([';', '&&', '||', '|', '|&', '&']);
 const REFUSED_OPERATORS = {
@@ -27,6 +27,9 @@ const REFUSED_OPERATORS = {
 };
 const SUBSTITUTION_KINDS = new Set(['cmdsub', 'backtick', 'procsub']);
 const EXPANSION_KINDS = new Set(['param', 'arith', 'cmdsub', 'backtick', 'procsub', 'group']);
+// A word that an unquoted brace expansion can turn into options: it starts with dashes (quoted ones count as \u0000) and holds a comma or '..'
+// (`{-delete,-print}`, `-{a,b}`). The expansion happens before the command runs, so the guard cannot read the words it gives.
+const BRACE_OPTION = /^[-\u0000]*\{.*(?:,|\.\.)/s;
 const CONTROL_WORDS = new Set(['for', 'select', 'while', 'until', 'if', 'then', 'elif', 'else', 'fi', 'do', 'done', 'case', 'esac', 'function', '{', '}', '!', '[[', ']]', 'coproc']);
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*\+?=/;
 const HEREDOC_OPERATORS = new Set(['<<', '<<-']);
@@ -111,9 +114,11 @@ export function splitSimpleCommands(command, { heredocStdin = false, newlineSepa
     const words = [];
     const values = [];
     const assignments = [];
+    let braced = null;
     for (const w of seg.words) {
       const value = decodedWordValue(w, src);
       if (value === null) return refused(UNDECODED_ANSI_C);
+      if (braced === null && BRACE_OPTION.test(wordText(w))) braced = value;
       if (words.length === 0 && ASSIGNMENT.test(value)) assignments.push(value);
       else {
         words.push(w);
@@ -127,6 +132,7 @@ export function splitSimpleCommands(command, { heredocStdin = false, newlineSepa
     segments.push({
       words: values,
       assignments,
+      braced,
       redirects: seg.redirects,
       operatorBefore: seg.operatorBefore,
     });
