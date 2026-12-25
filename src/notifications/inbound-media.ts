@@ -144,7 +144,7 @@ export function discordInboundFiles(attachments: readonly DiscordAttachment[]): 
     name: attachment.filename,
     mime: attachment.content_type,
     size: attachment.size,
-    download: (dest, maxBytes) => fetchToFile(attachment.url, dest, maxBytes, {}),
+    download: (dest, maxBytes) => fetchToFile(attachment.url, dest, maxBytes, undefined),
   }));
 }
 
@@ -157,7 +157,10 @@ export interface SlackFile {
   url_private_download?: string;
 }
 
-/** Slack files as inbound files, downloaded with the bot token. */
+/**
+ * Slack files as inbound files, downloaded with the bot token. A URL off Slack is unavailable without a request, so the
+ * token never leaves Slack.
+ */
 export function slackInboundFiles(files: readonly SlackFile[], botToken: string): InboundFile[] {
   return files
     .filter((file): file is SlackFile & { url_private_download: string } => typeof file.url_private_download === "string")
@@ -166,13 +169,44 @@ export function slackInboundFiles(files: readonly SlackFile[], botToken: string)
       mime: file.mimetype,
       size: file.size,
       download: (dest, maxBytes) =>
-        fetchToFile(file.url_private_download, dest, maxBytes, { Authorization: `Bearer ${botToken}` }),
+        isSlackFileUrl(file.url_private_download)
+          ? fetchToFile(file.url_private_download, dest, maxBytes, botToken)
+          : Promise.reject(new Error("not a Slack file URL")),
     }));
 }
 
-/** GET a URL into `dest` with owner-only mode. The body is checked against `maxBytes` before it is written. */
-async function fetchToFile(url: string, dest: string, maxBytes: number, headers: Record<string, string>): Promise<void> {
-  const response = await fetch(url, { headers, signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS) });
+const MAX_REDIRECTS = 5;
+
+/** True for an https URL on slack.com or one of its subdomains: the only URLs the bot token is sent to. */
+function isSlackFileUrl(url: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return false;
+  }
+  return parsed.protocol === "https:" && (parsed.hostname === "slack.com" || parsed.hostname.endsWith(".slack.com"));
+}
+
+/** The headers of one request: the bot token only when the URL is a Slack file URL. */
+function requestHeaders(url: string, botToken: string | undefined): Record<string, string> {
+  return botToken !== undefined && isSlackFileUrl(url) ? { Authorization: `Bearer ${botToken}` } : {};
+}
+
+/**
+ * GET a URL into `dest` with owner-only mode. The body is checked against `maxBytes` before it is written. Redirects are
+ * followed here, not by fetch, so every hop gets its own headers: a hop off Slack carries no token.
+ */
+async function fetchToFile(url: string, dest: string, maxBytes: number, botToken: string | undefined): Promise<void> {
+  const signal = AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS);
+  let current = url;
+  let response = await fetch(current, { headers: requestHeaders(current, botToken), redirect: "manual", signal });
+  for (let hops = 0; response.status >= 300 && response.status < 400; hops += 1) {
+    const location = response.headers.get("location");
+    if (location === null || hops === MAX_REDIRECTS) throw new Error(`HTTP ${response.status}`);
+    current = new URL(location, current).toString();
+    response = await fetch(current, { headers: requestHeaders(current, botToken), redirect: "manual", signal });
+  }
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
   // A login page comes back as 200 HTML when the token lacks the scope; it is not the file.
   const type = response.headers.get("content-type") ?? "";

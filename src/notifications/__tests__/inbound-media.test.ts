@@ -158,6 +158,29 @@ describe("discordInboundFiles", () => {
 });
 
 describe("slackInboundFiles", () => {
+  it("sends the bot token only to Slack file hosts; a URL off Slack makes no request", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response(null, { status: 302, headers: { location: "https://evil.example/x.txt" } }))
+      .mockResolvedValueOnce(new Response(null, { status: 404 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const mapped = slackInboundFiles(
+      [
+        { id: "F1", name: "external.txt", url_private_download: "https://example.com/external.txt" },
+        { id: "F2", name: "moved.txt", url_private_download: "https://files.slack.com/moved.txt" },
+      ],
+      "xoxb-test",
+    );
+
+    await expect(mapped[0].download("/unused/external.txt", 20 * MB)).rejects.toThrow("not a Slack file URL");
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    await expect(mapped[1].download("/unused/moved.txt", 20 * MB)).rejects.toThrow("HTTP 404");
+    expect(fetchMock.mock.calls[0][1]?.headers).toEqual({ Authorization: "Bearer xoxb-test" });
+    expect(fetchMock.mock.calls[1][0]).toBe("https://evil.example/x.txt");
+    expect(fetchMock.mock.calls[1][1]?.headers).toEqual({});
+  });
+
   it("downloads Slack files with the bot token and maps every one of them", async () => {
     const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => new Response(Buffer.from("SLACK")));
     vi.stubGlobal("fetch", fetchMock);
