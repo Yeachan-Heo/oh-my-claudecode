@@ -1030,6 +1030,42 @@ function visionBridgePreCheck(targetPath, env = process.env) {
   return env.OMC_VISION_BRIDGE === '1' ? null : 0;
 }
 
+// code-simplifier.mjs does nothing unless the global config sets codeSimplifier.enabled. With the switch off its main only answers
+// { continue: true } (its stdin read and state-root probe write nothing), so run.cjs writes that same line and starts no child.
+// The paths match readGlobalOmcConfig in scripts/lib/global-omc-config.mjs; that module is ESM and cannot be required here (sync decision).
+const CONTINUE_LINE = `${JSON.stringify({ continue: true })}\n`;
+function getGlobalOmcConfigCandidates(env = process.env) {
+  const { homedir } = require('os');
+  const explicitRoot = String(env.OMC_HOME ?? '').trim();
+  const home = process.platform === 'win32' ? env.USERPROFILE || env.HOME || homedir() : env.HOME || homedir();
+  const legacy = join(home, '.omc', 'config.json');
+  if (explicitRoot) return [join(explicitRoot, 'config.json')];
+  if (process.platform === 'win32' || process.platform === 'darwin') return [legacy];
+  return [...new Set([join(env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'omc', 'config.json'), legacy])];
+}
+
+function readGlobalOmcConfigSync(env = process.env) {
+  const configPath = getGlobalOmcConfigCandidates(env).find((candidate) => existsSync(candidate));
+  if (configPath === undefined) return null;
+  try {
+    return JSON.parse(readFileSync(configPath, 'utf-8'));
+  } catch {
+    return null;
+  }
+}
+
+function codeSimplifierPreCheck(targetPath, env = process.env) {
+  if (basename(targetPath) !== 'code-simplifier.mjs') return null;
+  return readGlobalOmcConfigSync(env)?.codeSimplifier?.enabled === true ? null : 0;
+}
+
+// budget-guard.mjs exits at once only for OMC_BUDGET_ENFORCE=off (its own first check, before it reads stdin). With OMC_STOP_PRIMARY=1
+// the hook answers continue first (yieldToDispatcher), so that case still runs the hook. Returns 0 to exit, or null to run it.
+function budgetGuardPreCheck(targetPath, env = process.env) {
+  if (basename(targetPath) !== 'budget-guard.mjs') return null;
+  return env.OMC_BUDGET_ENFORCE === 'off' && env.OMC_STOP_PRIMARY !== '1' ? 0 : null;
+}
+
 function disableOmcPreCheck(targetPath, env = process.env) {
   if (env.DISABLE_OMC !== '1' && env.DISABLE_OMC !== 'true') return null;
   const name = basename(targetPath);
@@ -1351,7 +1387,10 @@ if (require.main === module) {
     else process.exitCode = 0;
   } else if (!target) {
     process.exit(0);
-  } else if (disableOmcPreCheck(target) === 0 || grepContextPreCheck(target) === 0 || channelStreamPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0 || deliveryCheckPreCheck(target) === 0 || visionBridgePreCheck(target) === 0 || memoryHookPreCheck(target) === 0 || observationsPreCheck(target) === 0 || prWatchWakePreCheck(target) === 0) {
+  } else if (disableOmcPreCheck(target) === 0 || grepContextPreCheck(target) === 0 || channelStreamPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0 || deliveryCheckPreCheck(target) === 0 || visionBridgePreCheck(target) === 0 || memoryHookPreCheck(target) === 0 || observationsPreCheck(target) === 0 || prWatchWakePreCheck(target) === 0 || budgetGuardPreCheck(target) === 0) {
+    process.exitCode = 0;
+  } else if (codeSimplifierPreCheck(target) === 0) {
+    process.stdout.write(CONTINUE_LINE);
     process.exitCode = 0;
   } else {
     const resolution = resolveTarget(target);
@@ -1434,6 +1473,8 @@ module.exports = {
   memoryHookPreCheck,
   observationsPreCheck,
   prWatchWakePreCheck,
+  budgetGuardPreCheck,
+  codeSimplifierPreCheck,
   releaseGenericChild,
   isClosedDestinationError,
   DEFAULT_GENERIC_TIMEOUT_MS,
