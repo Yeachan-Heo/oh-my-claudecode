@@ -55,7 +55,9 @@ const realOf = (p) => { try { return posix(canonicalPath(realpathSync(p))); } ca
 // A path reaches a protected entry when it is the entry, a parent of it, or (for an entry with `inside`) a path under it.
 const prefixOf = (p) => (p.endsWith('/') ? p : `${p}/`);
 const reaches = (path, entry) => entry.path === path || entry.path.startsWith(prefixOf(path)) || (entry.inside && path.startsWith(prefixOf(entry.path)));
-const compilePattern = (source) => { try { return new RegExp(source); } catch { return new RegExp(ESCAPE_RE(source)); } };
+// Patterns match the command text in its own spelling; Windows and macOS volumes ignore letter case, so the patterns do too there.
+const caseFlag = () => (process.platform === 'win32' || process.platform === 'darwin' ? 'i' : '');
+const compilePattern = (source) => { try { return new RegExp(source, caseFlag()); } catch { return new RegExp(ESCAPE_RE(source), caseFlag()); } };
 // The config directories a guard protects: the default ~/.claude always, and the directory each of CLAUDE_CONFIG_DIR and OMC_CLAUDE_CONFIG_DIR names
 // when it is set (a child whose scrubbed environment has only OMC_CLAUDE_CONFIG_DIR loads that one). A named value resolves as configDirOf resolves it
 // (the rule of scripts/lib/config-dir.mjs), so ~ is the home directory; the value as written is kept too when it differs.
@@ -81,15 +83,15 @@ function guardConfig(env = process.env) {
   // Paths taken from the running session: the settings copies directory under the state directory and the copy of this session.
   const derived = [];
   // Both spellings of each path (native and slash form), so the rule matches the slash form fileReason compares with.
-  if (env.OMC_PROVIDER_STATE_DIR) derived.push(...formsOf(join(env.OMC_PROVIDER_STATE_DIR, 'worker-settings')).map((f) => ESCAPE_RE(f)));
-  if (env.OMC_PROVIDER_SETTINGS_FILE) derived.push(...formsOf(env.OMC_PROVIDER_SETTINGS_FILE).map((f) => ESCAPE_RE(f)));
+  if (env.OMC_PROVIDER_STATE_DIR) derived.push(...spellingsOf(join(env.OMC_PROVIDER_STATE_DIR, 'worker-settings')).map((f) => ESCAPE_RE(f)));
+  if (env.OMC_PROVIDER_SETTINGS_FILE) derived.push(...spellingsOf(env.OMC_PROVIDER_SETTINGS_FILE).map((f) => ESCAPE_RE(f)));
   // The accounts directory (the state of the pool and the settings copies), as the absolute path and as written under the home directory.
   if (scope === 'credentials' && env.OMC_ACCOUNTS_STATE_DIR) {
     const dir = env.OMC_ACCOUNTS_STATE_DIR;
-    derived.push(...formsOf(dir).map((f) => ESCAPE_RE(f)));
-    const home = posix(env.HOME || homedir()).replace(/\/+$/, '');
-    if (home && posix(dir).startsWith(`${home}/`)) {
-      const rest = posix(dir).slice(home.length);
+    derived.push(...spellingsOf(dir).map((f) => ESCAPE_RE(f)));
+    const home = slashed(env.HOME || homedir()).replace(/\/+$/, '');
+    if (home && posix(slashed(dir)).startsWith(posix(`${home}/`))) {
+      const rest = slashed(dir).slice(home.length);
       derived.push(ESCAPE_RE(`~${rest}`), ESCAPE_RE(`$HOME${rest}`), ESCAPE_RE(`\${HOME}${rest}`));
     }
   }
@@ -1127,7 +1129,7 @@ function reason(command, config = guardConfig(), depth = 0) {
   const plain = decodeAnsiC(joined).replace(/["'\\]/g, ''); // cla""ude, \claude, 'claude': the words the programs receive
   const plainWin = decodeAnsiC(joined).replace(/["']/g, ''); // the same words with the backslashes kept: in a Windows path (C:\Windows\System32\taskkill.exe) the program name stays whole
   // User patterns (and the derived ones) are matched in the native spelling and in the slash spelling of the command text.
-  const slashWin = posix(plainWin);
+  const slashWin = slashed(plainWin);
   if (config.credentials.some((re) => re.test(plain)) || (process.platform === 'win32' && config.extra.some((re) => re.test(plainWin) || re.test(slashWin)))) return 'reading credential files and the environment of a process (the login of the host, copies of the session settings, provider key and profile files, /proc/*/environ); instead ask the lead for the value you need';
   // Globs (* ? [) in a word with .cred: `cat /home/u/.claude/.cred*` reads credentials although the patterns above need the full name; denial fail-closed.
   if (/[*?[]/.test(plain) && /(^|[^A-Za-z0-9_])\.cred/.test(plain)) return 'glob on credential files (the patterns * ? [ cover key and login files)';
@@ -1719,6 +1721,10 @@ const posix = (p) => {
   return process.platform === 'win32' || process.platform === 'darwin' ? String(s).toLowerCase() : s;
 };
 const formsOf = (path) => [posix(resolve(path)), posix(canonicalPath(path))];
+// The slash spelling of a Windows path (letters keep their case); other platforms keep the path as it is.
+const slashed = (p) => (process.platform === 'win32' ? String(p).replace(/\\/g, '/') : p);
+// The two forms of a path as written, without case folding: the patterns built from them match the command text.
+const spellingsOf = (path) => [slashed(resolve(path)), slashed(canonicalPath(path))];
 const pathForms = (path, home) => formsOf(String(path).replace(tildeOf(), home).replace(/\$\{?HOME\}?/g, home));
 const isSettingsName = (name) => name.startsWith('settings') && name.endsWith('.json');
 // A settings file of a config directory that is itself a link (a dotfiles layout): the real file it points to is protected too, whatever its directory.
