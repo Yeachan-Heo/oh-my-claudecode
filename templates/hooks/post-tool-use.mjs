@@ -23,15 +23,27 @@ const { atomicWriteFileSync } = await import(pathToFileURL(join(__dirname, 'lib'
 const { resolveSessionStatePathsForHook, resolveOmcStateRoot } = await import(pathToFileURL(join(__dirname, 'lib', 'state-root.mjs')).href);
 
 // The stored secret values (secret-literals.mjs, read the way the PostToolUse verifier reads them). Without the file, with the store
-// empty or with the secrets group off, nothing is masked and the hook answers as it always did.
+// empty or with the secrets group off, nothing is masked and the hook answers as it always did. With the group on and no usable
+// module, mask() throws and the caller withholds the result.
 async function loadSecretMask() {
   try {
     const { loadSecretLiterals, maskStoredSecretsIn } = await import(pathToFileURL(join(__dirname, 'lib', 'secret-literals.mjs')).href);
     const { literals, notice } = loadSecretLiterals();
     return { literals, notice, mask: (value) => maskStoredSecretsIn(value, literals) };
-  } catch {
+  } catch (error) {
+    if (isToolGroupEnabled('secrets', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) {
+      return { literals: [], notice: '', mask: () => { throw error; } };
+    }
     return { literals: [], notice: '', mask: (value) => value };
   }
+}
+
+// Text that replaces a result stored secrets could not be masked out of. Same shape as replacementShape: an MCP result takes a content list.
+const SECRET_MASK_WITHHELD = 'Tool output withheld: it cannot be masked for stored secrets, so it is not passed on. Run "omc update" or reinstall OMC to fix it.';
+
+function withheldShape(toolName) {
+  const isMcp = typeof toolName === 'string' && toolName.startsWith('mcp__');
+  return isMcp ? [{ type: 'text', text: SECRET_MASK_WITHHELD }] : SECRET_MASK_WITHHELD;
 }
 
 // A replacement takes the shape the verifier sends (maskedValueOf in tool-output-redact.mjs): an MCP result is replaced by its content.
@@ -327,7 +339,14 @@ async function main() {
     const rawResponse = data.tool_response || data.toolOutput || '';
     // The stored secret values are masked in the result, and so in the notes and the state written from it.
     const secrets = await loadSecretMask();
-    const maskedResponse = secrets.mask(rawResponse);
+    let maskedResponse;
+    try {
+      maskedResponse = secrets.mask(rawResponse);
+    } catch {
+      // The result holds a stored value that cannot be masked out: it is withheld, and neither passed on nor written to the notes.
+      answerHook({ continue: true, suppressOutput: true }, undefined, withheldShape(toolName));
+      return;
+    }
     const toolOutput = typeof maskedResponse === 'string' ? maskedResponse : JSON.stringify(maskedResponse);
     const replacement = secrets.literals.length > 0 && JSON.stringify(maskedResponse) !== JSON.stringify(rawResponse)
       ? replacementShape(toolName, maskedResponse)

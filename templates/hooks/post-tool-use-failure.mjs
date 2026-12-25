@@ -5,6 +5,7 @@
 // with tool name, input preview, error, and retry count
 
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+import { isToolGroupEnabled } from './lib/tool-groups.mjs';
 import { existsSync, readFileSync, mkdirSync } from 'fs';
 import { join, dirname, sep, resolve } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
@@ -20,16 +21,23 @@ const { atomicWriteFileSync, withStateFileLockAtPathSync } = await import(pathTo
 const { resolveOmcStateRoot } = await import(pathToFileURL(join(__dirname, 'lib', 'state-root.mjs')).href);
 
 // The stored secret values (secret-literals.mjs, read the way the PostToolUse verifier reads them). Without the file, with the store
-// empty or with the secrets group off, nothing is masked and the hook answers as it always did.
+// empty or with the secrets group off, nothing is masked and the hook answers as it always did. With the group on and no usable
+// module, mask() throws and the caller withholds the result.
 async function loadSecretMask() {
   try {
     const { loadSecretLiterals, maskStoredSecretsIn } = await import(pathToFileURL(join(__dirname, 'lib', 'secret-literals.mjs')).href);
     const { literals, notice } = loadSecretLiterals();
     return { literals, notice, mask: (value) => maskStoredSecretsIn(value, literals) };
-  } catch {
+  } catch (error) {
+    if (isToolGroupEnabled('secrets', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) {
+      return { literals: [], notice: '', mask: () => { throw error; } };
+    }
     return { literals: [], notice: '', mask: (value) => value };
   }
 }
+
+// Guidance that replaces the failure report when stored secrets cannot be masked out of the tool name.
+const SECRET_MASK_WITHHELD = 'Tool output withheld: it cannot be masked for stored secrets, so it is not passed on. Run "omc update" or reinstall OMC to fix it.';
 
 // ============================================================================
 // Session ID resolution (mirrors src/lib/session-id.ts — inlined for .mjs)
@@ -228,7 +236,13 @@ async function main() {
     // Official SDK fields (snake_case)
     // The tool name goes into the state and the guidance, so the stored secret values are masked in it.
     const secrets = await loadSecretMask();
-    const toolName = secrets.mask(data.tool_name || '');
+    let toolName;
+    try {
+      toolName = secrets.mask(data.tool_name || '');
+    } catch {
+      console.log(JSON.stringify({ continue: true, hookSpecificOutput: { hookEventName: 'PostToolUseFailure', additionalContext: SECRET_MASK_WITHHELD } }));
+      return;
+    }
     const toolInput = data.tool_input;
     const error = data.error || '';
     const isInterrupt = data.is_interrupt || false;
