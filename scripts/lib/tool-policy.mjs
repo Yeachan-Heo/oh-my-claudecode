@@ -111,16 +111,34 @@ export function setPolicyEnabled({ cwd, home = homedir(), scope, name, enabled }
   return path;
 }
 
-// Enables or disables the whole guard set (GUARD_SET) in the user switch file. Enabling also sets mode observe when that file has no mode
-// yet, so the first run only logs the calls the guards would refuse. A mode already in the file is kept.
+// Enables or disables the whole guard set (GUARD_SET) in the user switch file and returns that file's path. Only the set's names are
+// added or removed; rules the user wrote by hand stay. Enabling also sets mode observe when that file has no mode yet, so the first run
+// only logs the calls the guards would refuse. A mode already in the file is kept.
 export function setGuardSet({ cwd, home = homedir(), enabled }) {
   for (const name of GUARD_SET) setPolicyEnabled({ cwd, home, scope: 'user', name, enabled });
-  if (!enabled) return;
   const path = scopePath('user', cwd, home);
+  if (!enabled) return path;
   const data = readScope(path);
-  if (data === null || data.mode !== undefined) return;
+  if (data === null || data.mode !== undefined) return path;
   data.mode = 'observe';
   writeFileSync(path, `${JSON.stringify(data, null, 2)}\n`);
+  return path;
+}
+
+// Sets the mode of the user switch file and returns its path. observe logs each hit and lets the call through; enforce refuses or asks.
+// A project switch file can still set enforce over it (loadToolPolicyConfig).
+export function setMode({ cwd, home = homedir(), mode }) {
+  if (mode !== 'observe' && mode !== 'enforce') throw new Error(`unknown mode: ${mode}`);
+  const path = scopePath('user', cwd, home);
+  let data = {};
+  if (existsSync(path)) {
+    data = readScope(path);
+    if (data === null) throw new Error(`${path} does not read as a JSON object`);
+  }
+  data.mode = mode;
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, `${JSON.stringify(data, null, 2)}\n`);
+  return path;
 }
 
 // The argv of a Bash call, or the path of a write call, for the log.

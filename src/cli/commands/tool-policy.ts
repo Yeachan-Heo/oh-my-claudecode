@@ -2,7 +2,9 @@ import { existsSync, readFileSync } from "fs";
 import { homedir } from "os";
 import { join, resolve } from "path";
 // @ts-expect-error the tool policy core is a standalone hook-safe JavaScript module
-import { LOG_FILE, SCOPES, decideCatalogPolicy, evaluateToolPolicies, isPackPolicyName, loadToolPolicyConfig, scopePath, setPolicyEnabled, summarizeToolPolicyLog } from "../../../scripts/lib/tool-policy.mjs";
+import { LOG_FILE, SCOPES, decideCatalogPolicy, evaluateToolPolicies, isPackPolicyName, loadToolPolicyConfig, scopePath, setGuardSet, setMode, setPolicyEnabled, summarizeToolPolicyLog } from "../../../scripts/lib/tool-policy.mjs";
+// @ts-expect-error the tool policy core is a standalone hook-safe JavaScript module
+import { GUARD_SET } from "../../../scripts/lib/tool-policy-catalog.mjs";
 import { POLICIES, bashPipelines, maskArgv } from "../../../scripts/lib/tool-policy-catalog.mjs";
 import { maskSecrets } from "../../../scripts/lib/jev-mask.mjs";
 import { searchSessionHistory } from "../../features/session-history-search/index.js";
@@ -109,6 +111,55 @@ export function toolPolicySetEnabled(name: string, scope: string, enabled: boole
       return 0;
     }
     out(`${enabled ? "enabled" : "disabled"} ${name} in ${path}`);
+    return 0;
+  } catch (error) {
+    out(`omc tool-policy: ${error instanceof Error ? error.message : String(error)}`);
+    return 1;
+  }
+}
+
+/** Enables or disables the guard set in the user switch file. Enabling starts in observe mode unless that file already has a mode. */
+export function toolPolicyGuardSet(action: string, ctx: ToolPolicyContext): number {
+  const out = printerOf(ctx);
+  const home = homeOf(ctx);
+  if (action !== "enable" && action !== "disable") {
+    out(`omc tool-policy: guard-set takes enable or disable, not ${printable(action)}`);
+    return 1;
+  }
+  const enabled = action === "enable";
+  try {
+    // Disabling checks the other switch files before anything is written, as toolPolicySetEnabled does.
+    if (!enabled) {
+      const user = scopePath("user", ctx.cwd, home) as string;
+      const holders = [...new Set(GUARD_SET.flatMap((name: string) => filesEnabling(name, ctx.cwd, home)))].filter((file) => file !== user);
+      if (holders.length > 0) {
+        out(`omc tool-policy: the guard set stays enabled by ${holders.join(", ")}; disable those entries there`);
+        return 1;
+      }
+    }
+    const path = setGuardSet({ cwd: ctx.cwd, home, enabled }) as string;
+    out(`${enabled ? "enabled" : "disabled"} the guard set (${GUARD_SET.join(", ")}) in ${path}`);
+    if (enabled) out(`mode: ${loadToolPolicyConfig(ctx.cwd, home).mode}`);
+    return 0;
+  } catch (error) {
+    out(`omc tool-policy: ${error instanceof Error ? error.message : String(error)}`);
+    return 1;
+  }
+}
+
+/** Sets the mode of the user switch file: observe logs each hit and lets the call through, enforce refuses or asks. */
+export function toolPolicyMode(mode: string, ctx: ToolPolicyContext): number {
+  const out = printerOf(ctx);
+  const home = homeOf(ctx);
+  if (mode !== "observe" && mode !== "enforce") {
+    out(`omc tool-policy: mode takes observe or enforce, not ${printable(mode)}`);
+    return 1;
+  }
+  try {
+    const path = setMode({ cwd: ctx.cwd, home, mode }) as string;
+    out(`mode ${mode} in ${path}`);
+    const effective = loadToolPolicyConfig(ctx.cwd, home).mode as string;
+    if (effective !== mode) out(`the effective mode is ${effective}: another switch file sets it`);
     return 0;
   } catch (error) {
     out(`omc tool-policy: ${error instanceof Error ? error.message : String(error)}`);
