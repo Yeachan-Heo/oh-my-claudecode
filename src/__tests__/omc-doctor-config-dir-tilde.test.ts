@@ -166,7 +166,8 @@ describe('omc-doctor: a config directory given as a home path reaches the real d
       profile(w.alt);
       mkdirSync(path.join(w.alt, 'agents'), { recursive: true });
       for (const configured of ['~/.claude-alt', '~\\.claude-alt', '  ~/.claude-alt  ']) {
-        const [step3, step4, step5, step7, claudeFix, fix] = blocks;
+        // Document order of the blocks: the skill, then the guide (the Ralph block is last).
+        const [step3, step4, step7, claudeFix, fix, step5] = blocks;
         expect(runShell(w, step3, configured)).toContain('keyword-detector.sh');
         expect(runShell(w, step4, configured)).toContain('Has OMC config');
         expect(runShell(w, step5, configured)).toContain('Config dir writable');
