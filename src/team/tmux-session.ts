@@ -5472,24 +5472,15 @@ export async function injectToLeaderPane(
     );
   }
 
-  // If the leader is running a blocking tool (e.g. omc_run_team_wait shows
-  // "esc to interrupt"), send C-c first so the message is not queued in the
-  // stdin buffer behind the blocked process.
+  // A leader running a task (e.g. omc_run_team_wait shows "esc to interrupt")
+  // is not interrupted to receive a message: Ctrl+C would stop its work.
+  // The injection is skipped for every pane kind while the task runs.
   try {
     if (await paneInCopyMode(leaderPaneId)) {
       return false;
     }
     const captured = await capturePaneAsync(leaderPaneId);
-    if (paneHasActiveTask(captured)) {
-      if (isCmuxSurfaceTarget(leaderPaneId)) {
-        await cmuxSendSurfaceKey(leaderPaneId, "C-c");
-      } else if (isHerdrPaneId(leaderPaneId)) {
-        await herdrSendKey(leaderPaneId, "ctrl+c");
-      } else {
-        return false;
-      }
-      await new Promise<void>((r) => setTimeout(r, 250));
-    }
+    if (paneHasActiveTask(captured)) return false;
   } catch {
     /* best-effort */
   }
