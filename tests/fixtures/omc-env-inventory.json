@@ -982,10 +982,6 @@
       "class": "public"
     },
     {
-      "name": "OMC_JEV_COMPACT_BLOCKS",
-      "class": "public"
-    },
-    {
       "name": "OMC_JEV_EXCERPT_CHARS",
       "class": "public"
     },

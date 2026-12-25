@@ -9,7 +9,7 @@
  * A rule with `"passthrough": true` and no chain keeps its result unchanged and stops the later rules.
  * Methods are the entries of METHODS; a method takes no argument (a string in the chain) or one argument (a one-key object).
  *
- * The compiler and the matcher are in compress-rules-compile.mjs (no Node imports, the Jev hook uses them too).
+ * The compiler and the matcher are in compress-rules-compile.mjs (no Node imports).
  *
  * The idea of the method chain comes from the documentation of rtk (Apache-2.0); no code or text is copied from it.
  */

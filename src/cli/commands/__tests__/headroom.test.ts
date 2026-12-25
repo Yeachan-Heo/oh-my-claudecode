@@ -30,7 +30,7 @@ const { shimBody } = createRequire(import.meta.url)('../../../../scripts/provide
   shimBody: (name: string, target: string) => string;
 };
 const SAVED_ENV_KEYS = [
-  'OMC_HOME', 'PATH', 'FAKE_HEADROOM_LOG', 'FAKE_CLAUDE_OUT', 'OMC_HEADROOM_MODE', 'OMC_HEADROOM_BEACON', 'OMC_JEV_COMPACT_BLOCKS',
+  'OMC_HOME', 'PATH', 'FAKE_HEADROOM_LOG', 'FAKE_CLAUDE_OUT', 'OMC_HEADROOM_MODE', 'OMC_HEADROOM_BEACON',
 ] as const;
 
 function freePort(): Promise<number> {
@@ -126,7 +126,6 @@ describe('omc headroom', () => {
     process.env.FAKE_HEADROOM_LOG = join(root, 'headroom.log');
     delete process.env.OMC_HEADROOM_MODE;
     delete process.env.OMC_HEADROOM_BEACON;
-    delete process.env.OMC_JEV_COMPACT_BLOCKS;
     logged = [];
     errors = [];
     vi.spyOn(console, 'log').mockImplementation((...parts: unknown[]) => { logged.push(parts.join(' ')); });
@@ -356,16 +355,9 @@ describe('omc doctor headroom', () => {
     vi.restoreAllMocks();
   });
 
-  it('warns when token mode and Jev block compaction (active) are both on, and exits 0', () => {
-    const env = { PATH: savedPath, OMC_HEADROOM_MODE: 'token', OMC_JEV_COMPACT_BLOCKS: 'active' };
-    expect(doctorHeadroomCommand(env)).toBe(0);
-    expect(logged.join('\n')).toMatch(/warn.*OMC_JEV_COMPACT_BLOCKS/);
-  });
-
-  it('prints no collision warning in cache mode', () => {
-    const env = { PATH: savedPath, OMC_HEADROOM_MODE: 'cache', OMC_JEV_COMPACT_BLOCKS: 'active' };
-    expect(doctorHeadroomCommand(env)).toBe(0);
-    expect(logged.join('\n')).not.toMatch(/warn/);
+  it.each(['cache', 'token'])('prints the mode %s without a warning and exits 0', (mode) => {
+    expect(doctorHeadroomCommand({ PATH: savedPath, OMC_HEADROOM_MODE: mode })).toBe(0);
+    expect(logged.join('\n')).toBe(`ok headroom mode: ${mode}`);
   });
 
   it('warns when a provider shell (the claude shim of a provider session) is first on PATH', () => {
