@@ -386,6 +386,8 @@ psm_remove_worktree() {
 
     # Check for uncommitted changes, untracked and ignored files included, whatever the user's status.showUntrackedFiles
     # says. An ignored path is user work unless PSM wrote it: psm_exclude_psm_files lists those paths in info/exclude.
+    # Rebuildable output does not block: node_modules at any depth, and dist, build, coverage, .turbo, .next, .omc at the
+    # root. git removes it together with the worktree.
     # A status that git cannot read is a refusal, not a clean tree. git -C keeps the caller's working directory.
     if [[ -d "$worktree_path/.git" ]] || [[ -f "$worktree_path/.git" ]]; then
         if ! status_out=$(git -C "$worktree_path" status --porcelain --ignored=matching --untracked-files=normal 2>/dev/null); then
@@ -393,25 +395,27 @@ psm_remove_worktree() {
             return 1
         fi
         local -a blocking=()
-        local entry path i listed=""
+        local entry entry_path i listed=""
         while IFS= read -r entry; do
             [[ -z "$entry" ]] && continue
             if [[ "$entry" == "!! "* ]]; then
-                path="${entry#!! }"
-                path="${path%/}"
-                case "$path" in
-                    .psm | .psm-session.json | node_modules) continue ;;
+                entry_path="${entry#!! }"
+                entry_path="${entry_path%/}"
+                case "$entry_path" in
+                    .psm | .psm-session.json) continue ;;
+                    node_modules | */node_modules | dist | build | coverage | .turbo | .next | .omc) continue ;;
                 esac
             else
-                path="${entry:3}"
+                entry_path="${entry:3}"
             fi
-            blocking+=("$path")
+            blocking+=("$entry_path")
         done <<< "$status_out"
         if [[ ${#blocking[@]} -gt 0 ]]; then
             for ((i = 0; i < ${#blocking[@]} && i < 5; i++)); do
                 listed+="${blocking[i]}, "
             done
             echo "kept ${worktree_path}: ${#blocking[@]} path(s) with changes or ignored user files: ${listed%, }" >&2
+            echo "Move those paths out of the worktree, or remove the worktree by hand: git worktree remove --force ${worktree_path}" >&2
             echo "dirty|$worktree_path"
             return 1
         fi
