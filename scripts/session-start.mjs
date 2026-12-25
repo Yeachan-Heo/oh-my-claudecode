@@ -2047,6 +2047,7 @@ function sendAdvisoryStep(child, step, options, budgetMs) {
       child.off('message', onMessage);
       child.off('exit', lost);
       child.off('error', lost);
+      child.off('disconnect', lost);
       resolve(outcome);
     };
     const lost = () => finish(null);
@@ -2057,6 +2058,7 @@ function sendAdvisoryStep(child, step, options, budgetMs) {
     child.on('message', onMessage);
     child.on('exit', lost);
     child.on('error', lost);
+    child.on('disconnect', lost);
     child.send({ id, step, options, deadline: Date.now() + budgetMs, budgetMs });
   });
 }
@@ -2082,13 +2084,26 @@ async function absorbedRescan(directory, sessionId) {
   return null;
 }
 
-// The wiki index: on the rescan's child while that child is alive, otherwise on a child of its own. Null when the step is refused.
+// The wiki index: on the rescan's child while that child is alive. When that child ends or disconnects before it answers and the wiki
+// budget has not passed, the wiki goes once to a child of its own with the time left. Null when the step is refused.
 async function absorbedWikiIndex(data, rescanChild) {
-  const reused = rescanChild && isAdvisoryChildAlive(rescanChild) ? rescanChild : null;
-  if (!reused) disconnectAdvisoryChild(rescanChild);
-  const child = reused ?? (stepHasBudget(ABSORBED_STEP_BUDGET_MS) ? forkAdvisoryChild() : null);
+  const deadline = Date.now() + ABSORBED_STEP_BUDGET_MS;
+  if (!rescanChild || !isAdvisoryChildAlive(rescanChild)) {
+    disconnectAdvisoryChild(rescanChild);
+    return wikiOnOwnChild(data, ABSORBED_STEP_BUDGET_MS);
+  }
+  const reply = await sendAdvisoryStep(rescanChild, 'wiki', { data }, ABSORBED_STEP_BUDGET_MS);
+  disconnectAdvisoryChild(rescanChild);
+  if (reply) return reply.value ?? null;
+  return wikiOnOwnChild(data, deadline - Date.now());
+}
+
+// The wiki on a child of its own. A budget that is spent or refused gives null without a fork.
+async function wikiOnOwnChild(data, budgetMs) {
+  if (budgetMs <= 0 || !stepHasBudget(budgetMs)) return null;
+  const child = forkAdvisoryChild();
   try {
-    const reply = await sendAdvisoryStep(child, 'wiki', { data }, ABSORBED_STEP_BUDGET_MS);
+    const reply = await sendAdvisoryStep(child, 'wiki', { data }, budgetMs);
     return reply?.value ?? null;
   } finally {
     disconnectAdvisoryChild(child);
