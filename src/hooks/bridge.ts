@@ -19,6 +19,7 @@ import {
   readFileSync,
   readdirSync,
   rmdirSync,
+  statSync,
 } from "fs";
 import { dirname, join } from "path";
 import { isSameEntryRealpath } from "../utils/entry-realpath.js";
@@ -124,7 +125,6 @@ import type {
   SubagentStopInput,
 } from "./subagent-tracker/index.js";
 import type { PreCompactInput } from "./pre-compact/index.js";
-import type { SetupInput } from "./setup/index.js";
 import {
   getBackgroundBashPermissionFallback,
   getBackgroundTaskPermissionFallback,
@@ -225,6 +225,7 @@ interface SessionStartedMarker {
   pid?: number;
   ppid?: number;
   boot_id?: string;
+  transcript_path?: string;
 }
 
 function compactBudgetedText(text: string, maxChars: number): string {
@@ -321,7 +322,7 @@ function readJsonObject(filePath: string): Record<string, unknown> | null {
   }
 }
 
-function writeSessionStartedMarker(directory: string, sessionId?: string): void {
+function writeSessionStartedMarker(directory: string, sessionId?: string, transcriptPath?: unknown): void {
   if (!sessionId || !SAFE_SESSION_ID_PATTERN.test(sessionId)) return;
 
   try {
@@ -342,6 +343,7 @@ function writeSessionStartedMarker(directory: string, sessionId?: string): void 
       // hook returns. Treating that runner PID as owner liveness caused
       // later SessionStart hooks to falsely clean live session state.
       boot_id: readLinuxBootId(),
+      transcript_path: typeof transcriptPath === "string" && transcriptPath ? transcriptPath : undefined,
     };
     const markerPath = sessionStartedMarkerPath(directory, sessionId);
     writeStateFileLockedCreateIf(
@@ -459,6 +461,28 @@ function hasDurableAbandonmentEvidence(marker: SessionStartedMarker): boolean {
   return false;
 }
 
+/** Epoch ms of a time field of a JSON record, or of the file mtime when the field is missing or unreadable. */
+function timeOf(filePath: string, field: string): number | undefined {
+  const value = readJsonObject(filePath)?.[field];
+  const parsed = typeof value === "string" ? Date.parse(value) : NaN;
+  if (!Number.isNaN(parsed)) return parsed;
+  try {
+    return statSync(filePath).mtimeMs;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * True when the session-started marker was written after the session-end record, or when that cannot be told.
+ * A marker written after the end belongs to a session resumed under the same id.
+ */
+function markerStartedAfterSessionEnd(directory: string, sessionId: string): boolean {
+  const started = timeOf(sessionStartedMarkerPath(directory, sessionId), "started_at");
+  const ended = timeOf(join(getOmcRoot(directory), "sessions", `${sessionId}.json`), "ended_at");
+  return started === undefined || ended === undefined || started > ended;
+}
+
 async function reconcileAbandonedSessionStarts(directory: string, currentSessionId?: string): Promise<void> {
   for (const sessionId of listSessionIds(directory)) {
     if (sessionId === currentSessionId) continue;
@@ -472,7 +496,7 @@ async function reconcileAbandonedSessionStarts(directory: string, currentSession
 
     // If SessionEnd already wrote its summary, only remove the leftover marker.
     if (hasSessionEndSummary(directory, sessionId)) {
-      removeSessionStartedMarker(directory, sessionId);
+      if (!markerStartedAfterSessionEnd(directory, sessionId)) removeSessionStartedMarker(directory, sessionId);
       continue;
     }
 
@@ -1402,8 +1426,6 @@ export function requiredKeysForHook(hookType: string): string[] {
     case "subagent-start":
     case "subagent-stop":
     case "pre-compact":
-    case "setup-init":
-    case "setup-maintenance":
       return ["sessionId", "directory"];
     case "permission-request":
       return ["sessionId", "directory", "toolName"];
@@ -1558,8 +1580,6 @@ export type HookType =
   | "subagent-start" // NEW: Track agent spawns
   | "subagent-stop" // NEW: Verify agent completion
   | "pre-compact" // NEW: Save state before compaction
-  | "setup-init" // NEW: One-time initialization
-  | "setup-maintenance" // NEW: Periodic maintenance
   | "permission-request" // NEW: Smart auto-approval
   | "code-simplifier"; // NEW: Auto-simplify recently modified files on Stop
 
@@ -2338,7 +2358,8 @@ async function processSessionStart(input: HookInput): Promise<HookOutput> {
   const sessionId = input.sessionId;
   const directory = resolveToWorktreeRoot(input.directory);
 
-  writeSessionStartedMarker(directory, sessionId);
+  const transcript = input as { transcriptPath?: unknown; transcript_path?: unknown };
+  writeSessionStartedMarker(directory, sessionId, transcript.transcriptPath ?? transcript.transcript_path);
   await reconcileAbandonedSessionStarts(directory, sessionId);
   void import('./session-end/worker.js')
     .then(({ reconcileSessionEndJobs }) => reconcileSessionEndJobs(directory))
@@ -3654,31 +3675,6 @@ async function processHookImpl(
         return await processPreCompact(preCompactInput);
       }
 
-      case "setup-init":
-      case "setup-maintenance": {
-        if (
-          !validateHookInput<SetupInput>(
-            input,
-            requiredKeysForHook(hookType),
-            hookType,
-          )
-        ) {
-          return { continue: true };
-        }
-        const { processSetup } = await import("./setup/index.js");
-        // De-normalize: SetupInput expects snake_case fields (session_id, cwd).
-        const rawSetup = input as unknown as Record<string, unknown>;
-        const setupInput: SetupInput = {
-          session_id: (rawSetup.sessionId ?? rawSetup.session_id) as string,
-          cwd: (rawSetup.directory ?? rawSetup.cwd) as string,
-          transcript_path: rawSetup.transcript_path as string,
-          permission_mode: (rawSetup.permission_mode ?? "default") as string,
-          hook_event_name: "Setup",
-          trigger: hookType === "setup-init" ? "init" : "maintenance",
-        };
-        return await processSetup(setupInput);
-      }
-
       case "permission-request": {
         if (
           !validateHookInput<PermissionRequestInput>(
@@ -3762,7 +3758,7 @@ export async function processHook(
   try {
     const evt = (
       hookType === 'keyword-detector' ? 'UserPromptSubmit'
-      : hookType === 'session-start' || hookType === 'setup-init' || hookType === 'setup-maintenance' ? 'SessionStart'
+      : hookType === 'session-start' ? 'SessionStart'
       : hookType === 'pre-tool-use' ? 'PreToolUse'
       : hookType === 'permission-request' ? 'PermissionRequest'
       : hookType === 'post-tool-use' ? 'PostToolUse'

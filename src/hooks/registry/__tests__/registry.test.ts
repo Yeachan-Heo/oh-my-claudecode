@@ -207,17 +207,6 @@ describe('hook registry — selection and ordering', () => {
       ['beads-prime.mjs', 10000, false],
       ['session-archive.mjs', 30000, true],
     ]);
-    const sessionStartInit = selectApplicableEntries(
-      registry,
-      'SessionStart',
-      'init',
-    );
-    expect(
-      sessionStartInit.some((e) => e.entrypoint === 'setup-init.mjs'),
-    ).toBe(true);
-    expect(
-      sessionStartInit.some((e) => e.entrypoint === 'setup-maintenance.mjs'),
-    ).toBe(false);
     const bashPermission = selectApplicableEntries(
       registry,
       'PermissionRequest',
