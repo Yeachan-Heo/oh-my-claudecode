@@ -4,8 +4,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname } from 'node:path';
 import { drainPublishQueue, type DrainReport, type PublishSink } from './drain.js';
 import { claimDrain, releaseDrain } from './drainer.js';
 import { gbrainSinkFromEnv } from './gbrain.js';
@@ -13,10 +12,11 @@ import { allowedSinks, publishOffRecord } from './guard.js';
 import { notionSinkFromEnv } from './notion.js';
 import { createObsidianSink } from './obsidian.js';
 import { enabledSinks, listPublishQueue, publishEnabled } from './queue.js';
+import { getLegacyOmcPath } from '../../utils/paths.js';
 
 /** The random id of this computer: it keeps the pages of two computers apart in one vault or database. It is not a secret. */
-export function publishSourceIdPath(env: NodeJS.ProcessEnv = process.env): string {
-  return join(env.HOME ?? homedir(), '.omc', 'memory-publish-source-id');
+export function publishSourceIdPath(): string {
+  return getLegacyOmcPath('memory-publish-source-id');
 }
 
 export function loadOrCreatePublishSourceId(path: string): string {
@@ -62,7 +62,7 @@ function projectSinks(project: string, env: NodeJS.ProcessEnv, sourceId: string)
 /** One pass over the queue of a project with the sinks that are switched on. */
 export async function runMemoryPublishDrain(project: string, env: NodeJS.ProcessEnv = process.env): Promise<DrainReport> {
   if (!publishingOn(project, env)) return { published: 0, skipped: 0, stopped: {} };
-  const sourceId = loadOrCreatePublishSourceId(publishSourceIdPath(env));
+  const sourceId = loadOrCreatePublishSourceId(publishSourceIdPath());
   return drainPublishQueue(project, projectSinks(project, env, sourceId));
 }
 
@@ -74,7 +74,7 @@ export async function runMemoryPublishDrain(project: string, env: NodeJS.Process
  */
 export async function runMemoryPublishDrainProcess(project: string, env: NodeJS.ProcessEnv = process.env): Promise<void> {
   if (!publishingOn(project, env)) return;
-  const sourceId = loadOrCreatePublishSourceId(publishSourceIdPath(env));
+  const sourceId = loadOrCreatePublishSourceId(publishSourceIdPath());
   let sinks = projectSinks(project, env, sourceId);
   const given = new Set<string>();
   const unseen = (): boolean => listPublishQueue(project).some(name => !given.has(name));
