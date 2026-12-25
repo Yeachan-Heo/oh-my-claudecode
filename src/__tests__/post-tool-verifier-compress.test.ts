@@ -105,7 +105,7 @@ const runHook = (input: Record<string, unknown>, env: Record<string, string> = {
       CLAUDE_PLUGIN_ROOT: '',
       DISABLE_OMC: '',
       OMC_SKIP_HOOKS: '',
-      OMC_REDACT_TOOL_OUTPUT: '',
+      OMC_REDACT_TOOL_OUTPUT: '0',
       OMC_COMPRESS_OUTPUT: '',
       OMC_COMPRESS_TOOLS: '',
       ...env,

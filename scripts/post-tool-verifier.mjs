@@ -1652,7 +1652,7 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
   const text = contentRules?.text ? combineMessages(message, contentRules.text) : message;
   if (contentRules?.text) contentRules.commit();
   const composed = { message: text, updatedToolOutput: undefined, rows: [], savings: [] };
-  const redactOn = process.env.OMC_REDACT_TOOL_OUTPUT === '1';
+  const redactOn = process.env.OMC_REDACT_TOOL_OUTPUT !== '0';
   const mode = compressMode();
   const toolName = data.tool_name || data.toolName || '';
   const rawResponse = data.tool_response || data.toolOutput || '';
@@ -1693,6 +1693,7 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
     const maskRequired = redactOn || literals.length > 0;
     try {
       masked = redactToolResponse(toolName, rawResponse, { budgetMs, literals, patterns });
+      if (redactOn && masked.changed) notices.push('[REDACT] Masked credential values (tokens, keys, passwords) in this output; to read it unmasked, start the session with OMC_REDACT_TOOL_OUTPUT=0.');
       if (maskRequired && NO_REPLACE.has(toolName)) {
         if (masked.changed) {
           notices.push(`[REDACT] ${toolName} output contains a credential pattern and could not be masked`);
@@ -1798,7 +1799,7 @@ async function agentYieldMessage(toolName, data, rawResponse, directory, secretL
     // Masked before the cut, as the rest of the context is: the stored secrets first, then the credential patterns with
     // OMC_REDACT_TOOL_OUTPUT=1. A token cut in half would not be masked.
     const masked = maskStoredSecretsIn(structured, secretLiterals);
-    const json = process.env.OMC_REDACT_TOOL_OUTPUT === '1' ? maskHighConfidenceSecrets(JSON.stringify(masked)) : JSON.stringify(masked);
+    const json = process.env.OMC_REDACT_TOOL_OUTPUT !== '0' ? maskHighConfidenceSecrets(JSON.stringify(masked)) : JSON.stringify(masked);
     const truncated = Buffer.byteLength(json, 'utf8') > AGENT_YIELD_CONTEXT_MAX_BYTES;
     // The cut is by bytes; a character split by the cut decodes as U+FFFD at the end, and that is dropped.
     const value = truncated

@@ -1558,7 +1558,7 @@ Probe, run on a transcript the host wrote in a session with the hooks on: `node 
 
 ### Tool result masking (`post-tool-verifier.mjs`)
 
-Set `OMC_REDACT_TOOL_OUTPUT` to `1` to have the PostToolUse hook mask credential patterns in the result the model sees. The hook answers with `hookSpecificOutput.updatedToolOutput`, which replaces the tool result. Without the variable the hook answers as before.
+The PostToolUse hook masks credential patterns in the result the model sees. The switch is on by default; set `OMC_REDACT_TOOL_OUTPUT=0` to turn it off. The hook answers with `hookSpecificOutput.updatedToolOutput`, which replaces the tool result. When it masks something, the message says so in one sentence and names the way to read the file unmasked.
 
 - The masking uses the narrow profile `maskHighConfidenceSecrets` (`scripts/lib/jev-mask.mjs`): private key blocks, credentials in URLs, `Authorization` and `Cookie` headers, bearer tokens, password flags in commands, token prefixes (`sk-`, `ghp_` and related), AWS access key ids, JWTs and environment assignments whose upper case name holds `KEY`, `TOKEN`, `SECRET`, `PASSWORD` or `CREDENTIAL`. Ordinary text, a commit hash, a UUID and a line such as `const maxTokens = 4096` are not changed.
 - The result keeps its shape: a string stays a string, an array an array, an object keeps its keys and their types. For an MCP tool (`mcp__` name) whose result is an object with a `content` array, the replacement is the masked `content` array.
@@ -1571,7 +1571,7 @@ Set `OMC_REDACT_TOOL_OUTPUT` to `1` to have the PostToolUse hook mask credential
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `OMC_REDACT_TOOL_OUTPUT` | (unset, off) | `1` masks credential patterns in tool results and in the hook message, as described above. Any other value leaves the results unchanged. |
+| `OMC_REDACT_TOOL_OUTPUT` | (unset, on) | `0` turns off the masking of credential patterns in tool results and in the hook message, as described above. Any other value keeps it on. |
 | `OMC_PROBE_TOOL_RESPONSE` | (unset, off) | Set to a file path to have the PostToolUse hook append one JSON line per call to that file: the tool name, the keys of the tool input and the shape of the result (keys and types, and for a string its length and a masked sample of at most 200 characters). At most 20 lines are written per tool. A write error never changes the hook's answer. Used to record which tool results the host accepts as a replacement. |
 
 ### Tool result compression (`post-tool-verifier.mjs`)
