@@ -21,6 +21,7 @@ vi.mock('../../../team/cli-detection.js', async (importOriginal) => ({
 }));
 
 import { validateTeamConfig } from '../../../config/loader.js';
+import { clearSecurityConfigCache } from '../../../lib/security-config.js';
 import { doctorProvidersCommand } from '../doctor-providers.js';
 
 type Row = { provider: string; kind: string; status: string; auth: string; gateway?: string; modelListed?: boolean | null };
@@ -107,6 +108,35 @@ describe.skipIf(isWindows)('omc doctor providers', () => {
     expect(report.providers.find((p) => p.provider === 'codex')).toMatchObject({ kind: 'cli', auth: 'oauth', status: 'below_floor' });
     expect(report.fixes[0]).toMatch(/^claude auth login/);
     expect(logs.join('\n')).not.toContain('sk-test-123');
+  });
+
+  it('shows external providers as blocked under OMC_SECURITY=strict when their CLI is not found', async () => {
+    process.env.OMC_SECURITY = 'strict';
+    clearSecurityConfigCache();
+    mocks.probeTeamCli.mockReturnValue({ found: false, error: 'blocked' });
+    try {
+      const code = await doctorProvidersCommand({ json: true });
+      const report = JSON.parse(logs.join('\n')) as Report;
+      expect(code).toBe(0);
+      expect(report.providers.find((p) => p.provider === 'codex')).toMatchObject({ kind: 'cli', status: 'blocked' });
+      expect(report.providers.find((p) => p.provider === 'claude')).toMatchObject({ kind: 'cli', status: 'missing' });
+      expect(report.fixes.join('\n')).not.toMatch(/codex/i);
+    } finally {
+      delete process.env.OMC_SECURITY;
+      clearSecurityConfigCache();
+    }
+  });
+
+  it('shows a profile that is not an object as unreadable instead of throwing', async () => {
+    const file = join(dir, 'providers.jsonc');
+    writeFileSync(file, JSON.stringify({ profiles: { broken: null } }), 'utf8');
+    process.env.OMC_PROVIDER_PROFILES_FILE = file;
+
+    const code = await doctorProvidersCommand({ json: true });
+    const report = JSON.parse(logs.join('\n')) as Report;
+
+    expect(code).toBe(0);
+    expect(report.providers.find((p) => p.provider === 'broken')).toMatchObject({ kind: 'profile', status: 'missing', auth: 'unreadable' });
   });
 
   it('leaves the codex modelListed field null when the codex CLI gives no model list', async () => {

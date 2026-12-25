@@ -35,6 +35,11 @@ function externalItems(context: string | null): Array<{ id: string; content: str
   return JSON.parse(line).untrusted_external_context.items;
 }
 
+/** The configuration lies outside the searched project, as an administrator's file does. */
+function externalConfig(origin: string): NodeJS.ProcessEnv {
+  return writeProviderFiles(path.join(home, 'admin'), origin, { autoRecall: { repositoryRoot: root, timeoutMs: 1500 } });
+}
+
 beforeEach(async () => {
   root = await fsp.mkdtemp(path.join(os.tmpdir(), 'external-recall-root-'));
   home = await fsp.mkdtemp(path.join(os.tmpdir(), 'external-recall-home-'));
@@ -54,7 +59,7 @@ afterEach(async () => {
 describe('external memory in runRecall', () => {
   it('injects five items from one search, escaped, inside the envelope', async () => {
     service = await startFakeService(() => ({ status: 200, body: sevenResults() }));
-    const env = { ...ON, ...writeProviderFiles(root, service.origin) };
+    const env = { ...ON, ...externalConfig(service.origin) };
     const result = await runRecall({ root, utilityRoot: root, sessionId: 'session-external-1', prompt: PAST_PROMPT, env, now: Date.now() });
     expect(service.requests).toHaveLength(1);
     expect(service.requests[0].url).toBe('/memories/search');
@@ -66,15 +71,23 @@ describe('external memory in runRecall', () => {
 
   it('does not search for a prompt that does not ask about the past under the default gate', async () => {
     service = await startFakeService(() => ({ status: 200, body: sevenResults() }));
-    const env = { ...ON, ...writeProviderFiles(root, service.origin) };
+    const env = { ...ON, ...externalConfig(service.origin) };
     const result = await runRecall({ root, utilityRoot: root, sessionId: 'session-external-2', prompt: 'napisz funkcję sortującą', env, now: Date.now() });
+    expect(result.context).toBeNull();
+    expect(service.requests).toHaveLength(0);
+  });
+
+  it('refuses a configuration inside the searched project, wherever the process runs', async () => {
+    service = await startFakeService(() => ({ status: 200, body: sevenResults() }));
+    const env = { ...ON, ...writeProviderFiles(root, service.origin) };
+    const result = await runRecall({ root, utilityRoot: root, sessionId: 'session-external-inside', prompt: PAST_PROMPT, env, now: Date.now() });
     expect(result.context).toBeNull();
     expect(service.requests).toHaveLength(0);
   });
 
   it('does not search in shadow mode, which injects nothing', async () => {
     service = await startFakeService(() => ({ status: 200, body: sevenResults() }));
-    const env = { OMC_MEMORY_RECALL: 'shadow', ...writeProviderFiles(root, service.origin) };
+    const env = { OMC_MEMORY_RECALL: 'shadow', ...externalConfig(service.origin) };
     const result = await runRecall({ root, utilityRoot: root, sessionId: 'session-external-3', prompt: PAST_PROMPT, env, now: Date.now() });
     expect(result.context).toBeNull();
     expect(service.requests).toHaveLength(0);
@@ -84,7 +97,7 @@ describe('external memory in runRecall', () => {
     service = await startFakeService(() => ({ status: 200, body: sevenResults() }));
     const other = await fsp.mkdtemp(path.join(os.tmpdir(), 'external-recall-other-'));
     try {
-      const env = { ...ON, ...writeProviderFiles(root, service.origin) };
+      const env = { ...ON, ...externalConfig(service.origin) };
       const result = await runRecall({ root: other, utilityRoot: other, sessionId: 'session-external-4', prompt: PAST_PROMPT, env, now: Date.now() });
       expect(result.context).toBeNull();
       expect(service.requests).toHaveLength(0);
@@ -95,7 +108,7 @@ describe('external memory in runRecall', () => {
 
   it('injects nothing from the external service when it fails', async () => {
     service = await startFakeService(() => ({ status: 500 }));
-    const env = { ...ON, ...writeProviderFiles(root, service.origin) };
+    const env = { ...ON, ...externalConfig(service.origin) };
     const result = await runRecall({ root, utilityRoot: root, sessionId: 'session-external-5', prompt: PAST_PROMPT, env, now: Date.now() });
     expect(service.requests).toHaveLength(1);
     expect(result.context).toBeNull();

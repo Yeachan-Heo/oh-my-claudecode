@@ -20,7 +20,7 @@ export async function externalRecallText(root: string, query: string, env: NodeJ
     const context = await claudeMemContext(claudeMem, env, { scope: 'agent', query });
     return context === null ? null : claudeMemEnvelope(context);
   }
-  const config = loadProviderConfig(env);
+  const config = loadProviderConfig(env, root);
   if (config === null || config.autoRecall === null) return null;
   if (!isInsideRepository(config.autoRecall.repositoryRoot, root)) return null;
   const result = await createMemoryProvider(config, env).search(query, SEARCH_LIMIT, config.autoRecall.timeoutMs);

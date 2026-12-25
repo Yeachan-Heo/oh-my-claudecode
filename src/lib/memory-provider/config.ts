@@ -160,7 +160,7 @@ function projectRootOf(cwd: string): string {
 function configFileOutsideProject(file: string, projectRoot: string | undefined): string {
   if (!isAbsolute(file)) throw new Error('path must be absolute');
   const real = realpathSync(file);
-  const project = projectRoot === undefined ? projectRootOf(process.cwd()) : realpathSync(projectRoot);
+  const project = projectRootOf(projectRoot ?? process.cwd());
   if (isInsideRepository(project, real)) throw new Error('configuration must not lie inside the project');
   return real;
 }
@@ -169,7 +169,8 @@ type ConfigFile = z.infer<typeof configSchema>;
 
 /**
  * The configuration file named by the environment, validated, or null when it is off or invalid. projectRoot is the project
- * whose settings may name the file; the default is the nearest directory with a .git entry above the working directory.
+ * whose settings may name the file, as any directory inside it; the default is the working directory. The project is the
+ * nearest directory with a .git entry at or above that directory.
  */
 function readConfigFile(env: NodeJS.ProcessEnv, projectRoot?: string): ConfigFile | null {
   const named = (env.OMC_MEMORY_EXTERNAL_CONFIG ?? '').trim();

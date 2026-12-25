@@ -72,7 +72,7 @@ export function resolveCopilotModel(env = process.env) {
  *   when a model is set (GitHub Copilot CLI programmatic mode; no read-only mode)
  * - opencode: `opencode run <prompt>`; a prompt that starts with `-` follows a `--` end-of-options marker
  * - blackbox: `blackbox --yolo --prompt=<prompt>` (run under a terminal, see run-provider-advisor.js)
- * - openhands: `openhands --headless --json --exit-without-confirmation [--override-with-envs] -t <prompt>`;
+ * - openhands: `openhands --headless --json --exit-without-confirmation [--override-with-envs] --task=<prompt>`;
  *   `--override-with-envs` only when the caller sets `overrideWithEnvs` (LLM_MODEL is set)
  * `restrictArgs` (from scripts/lib/restricted-surface.mjs) is added to the read-only codex and claude arguments only.
  */
@@ -119,7 +119,9 @@ export function buildProviderArgs(provider, prompt, { pipePromptViaStdin = false
   }
   if (provider === 'openhands') {
     const envArgs = overrideWithEnvs ? ['--override-with-envs'] : [];
-    return ['--headless', '--json', '--exit-without-confirmation', ...envArgs, '-t', prompt];
+    // One argument, for the same reason as blackbox: argparse reads a separate value that starts with `-` as an option.
+    // `-t, --task` is declared in OpenHands-CLI, openhands_cli/argparsers/main_parser.py.
+    return ['--headless', '--json', '--exit-without-confirmation', ...envArgs, `--task=${prompt}`];
   }
   if (provider === 'cursor') {
     // Cursor Agent's print mode takes the prompt as a positional arg. Keep stdin
