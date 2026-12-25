@@ -33,6 +33,13 @@ function mkWorktree(): string {
   return dir;
 }
 
+/** A worktree whose .git is a file naming no existing registration, so host git is not refused there. */
+function mkPollerWorktree(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'omc-cadence-test-'));
+  writeFileSync(join(dir, '.git'), 'gitdir: /nonexistent/omc-cadence-test\n');
+  return dir;
+}
+
 function readSettings(worktreePath: string): Record<string, unknown> {
   const p = join(worktreePath, '.claude', 'settings.json');
   return JSON.parse(readFileSync(p, 'utf-8')) as Record<string, unknown>;
@@ -228,7 +235,7 @@ describe('startFallbackPoller – debounce', () => {
 
   beforeEach(() => {
     vi.useFakeTimers();
-    worktreePath = mkWorktree();
+    worktreePath = mkPollerWorktree();
   });
 
   afterEach(() => {
@@ -237,7 +244,7 @@ describe('startFallbackPoller – debounce', () => {
   });
 
   it('returns a stop handle', () => {
-    const handle = startFallbackPoller(worktreePath, 'writer', { intervalMs: 3000 });
+    const handle = startFallbackPoller(worktreePath, 'writer', worktreePath, { intervalMs: 3000 });
     expect(handle).toHaveProperty('stop');
     expect(typeof handle.stop).toBe('function');
     handle.stop();
@@ -248,7 +255,7 @@ describe('startFallbackPoller – debounce', () => {
     const execMock = vi.mocked(exec);
     execMock.mockClear();
 
-    const handle = startFallbackPoller(worktreePath, 'writer', { intervalMs: 3000 });
+    const handle = startFallbackPoller(worktreePath, 'writer', worktreePath, { intervalMs: 3000 });
 
     // Write a file to trigger the watcher — but debounce has not fired yet
     writeFileSync(join(worktreePath, 'test.txt'), 'hello');
@@ -266,7 +273,7 @@ describe('startFallbackPoller – debounce', () => {
   });
 
   it('stop() cancels pending debounce timer', () => {
-    const handle = startFallbackPoller(worktreePath, 'writer', { intervalMs: 3000 });
+    const handle = startFallbackPoller(worktreePath, 'writer', worktreePath, { intervalMs: 3000 });
 
     // Simulate a debounce being scheduled by writing a file
     writeFileSync(join(worktreePath, 'a.txt'), 'data');
@@ -287,7 +294,7 @@ describe('startFallbackPoller – debounce', () => {
     const execMock = vi.mocked(exec);
     execMock.mockClear();
 
-    const handle = startFallbackPoller(worktreePath, 'writer', { intervalMs: 500 });
+    const handle = startFallbackPoller(worktreePath, 'writer', worktreePath, { intervalMs: 500 });
 
     // Trigger debounce cycle
     vi.advanceTimersByTime(2000);
@@ -300,7 +307,7 @@ describe('startFallbackPoller – debounce', () => {
 
   it('uses default interval of 3000ms when no opts provided', () => {
     // Just verify it does not throw with default opts
-    const handle = startFallbackPoller(worktreePath, 'writer');
+    const handle = startFallbackPoller(worktreePath, 'writer', worktreePath);
     handle.stop();
   });
 });
@@ -309,7 +316,7 @@ describe('startFallbackPoller – .git filter', () => {
   let worktreePath: string;
 
   beforeEach(() => {
-    worktreePath = mkWorktree();
+    worktreePath = mkPollerWorktree();
   });
 
   afterEach(() => {
@@ -324,7 +331,7 @@ describe('startFallbackPoller – .git filter', () => {
       execMock.mockClear();
       mkdirSync(join(worktreePath, '.github', 'workflows'), { recursive: true });
 
-      const handle = startFallbackPoller(worktreePath, 'writer', { intervalMs: 50 });
+      const handle = startFallbackPoller(worktreePath, 'writer', worktreePath, { intervalMs: 50 });
       try {
         writeFileSync(join(worktreePath, file), 'edited');
         await vi.waitFor(() => expect(execMock).toHaveBeenCalled(), { timeout: 2000 });
@@ -339,9 +346,9 @@ describe('startFallbackPoller – .git filter', () => {
     const execMock = vi.mocked(exec);
     execMock.mockClear();
 
-    const handle = startFallbackPoller(worktreePath, 'writer', { intervalMs: 50 });
+    const handle = startFallbackPoller(worktreePath, 'writer', worktreePath, { intervalMs: 50 });
     try {
-      writeFileSync(join(worktreePath, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+      writeFileSync(join(worktreePath, '.git'), 'ref: refs/heads/main\n');
       await new Promise((resolve) => setTimeout(resolve, 500));
       expect(execMock).not.toHaveBeenCalled();
     } finally {
@@ -465,7 +472,7 @@ describe('worker name validation (shell injection guard)', () => {
 
   it('startFallbackPoller throws on injectable name (synchronous)', () => {
     expect(() =>
-      startFallbackPoller(worktreePath, "alice'; touch /tmp/pwn; #"),
+      startFallbackPoller(worktreePath, "alice'; touch /tmp/pwn; #", worktreePath),
     ).toThrow(/Invalid worker name/);
   });
 

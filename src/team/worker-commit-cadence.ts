@@ -16,7 +16,7 @@ import { readFile, writeFile, mkdir, unlink } from 'fs/promises';
 import { join, dirname, resolve } from 'path';
 import type { CliAgentType } from './model-contract.js';
 import { exec, execFileSync } from 'child_process';
-import { foreignWorktreeRegistration } from './git-worktree.js';
+import { untrustedWorktreeGit } from './git-worktree.js';
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -341,7 +341,7 @@ export function startFallbackPoller(
     if (stopped) return;
     if (isHookPaused(worktreePath)) return;
     // The worker can rewrite the .git file of its worktree. Git run here would then read that repository's config and hooks, so refuse and log instead.
-    const foreign = foreignWorktreeRegistration(repoRoot, worktreePath);
+    const foreign = untrustedWorktreeGit(repoRoot, worktreePath);
     if (foreign) {
       console.warn(`[team] auto-commit refused for ${workerName}: ${worktreePath}/.git names ${foreign}, not ${repoRoot}`);
       return;

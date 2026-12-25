@@ -64,7 +64,7 @@ import { safeRealpath } from '../lib/safe-realpath.js';
 import { isRuntimeV2Enabled } from './runtime-flags.js';
 import { sanitizeName } from './tmux-session.js';
 import { teamOmcRoot } from './state-paths.js';
-import { foreignWorktreeRegistration, listTeamWorktrees, getWorktreePath, getBranchName } from './git-worktree.js';
+import { untrustedWorktreeGit, listTeamWorktrees, getWorktreePath, getBranchName } from './git-worktree.js';
 import { checkMergeConflicts, mergeWorkerBranch, validateBranchName, configureHarnessMergeAttributes } from './merge-coordinator.js';
 import { appendToInbox } from './worker-bootstrap.js';
 import { appendToLeaderInbox, ensureLeaderInbox } from './leader-inbox.js';
@@ -520,7 +520,7 @@ export async function startMergeOrchestrator(
       if (stopped || !ownsService()) return;
       if (other.workerName === triggeringWorker) continue;
       const wtPath = other.workerWorktreePath;
-      const foreign = foreignWorktreeRegistration(config.repoRoot, wtPath);
+      const foreign = untrustedWorktreeGit(config.repoRoot, wtPath);
       if (foreign) {
         console.warn(`[team] rebase skipped for ${other.workerName}: ${wtPath}/.git names ${foreign}, not ${config.repoRoot}`);
         continue;
@@ -651,7 +651,7 @@ export async function startMergeOrchestrator(
     return mutex(async () => {
       if (!canProcess(entry, deadline)) return 'drain-timeout';
       // The worker can rewrite its .git file; host git in its worktree would then read a foreign repository's config and hooks.
-      const foreign = foreignWorktreeRegistration(config.repoRoot, entry.workerWorktreePath);
+      const foreign = untrustedWorktreeGit(config.repoRoot, entry.workerWorktreePath);
       if (foreign) {
         console.warn(`[team] git refused for ${entry.workerName}: ${entry.workerWorktreePath}/.git names ${foreign}, not ${config.repoRoot}`);
         return 'worker-base-unknown';

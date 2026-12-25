@@ -237,6 +237,17 @@ export function foreignWorktreeRegistration(gitRoot: string, wtPath: string): st
   return canonicalPathForComparison(owner) === canonicalPathForComparison(ours) ? undefined : owner;
 }
 
+/**
+ * Refusal reason for running host git inside the worker worktree at wtPath, or undefined when git may run there.
+ * A `.git` directory is a repository the worker controls (its config, hooks and core.fsmonitor run on status and add),
+ * so it is refused outright; `foreignWorktreeRegistration` only understands a `.git` file and keeps the cleanup behavior.
+ */
+export function untrustedWorktreeGit(repoRoot: string, wtPath: string): string | undefined {
+  const dotGit = join(wtPath, '.git');
+  if (existsSync(dotGit) && !statSync(dotGit).isFile()) return dotGit;
+  return foreignWorktreeRegistration(repoRoot, wtPath);
+}
+
 function isDetached(wtPath: string): boolean {
   try {
     const branch = execFileSync('git', ['branch', '--show-current'], { cwd: wtPath, encoding: 'utf-8', stdio: 'pipe', windowsHide: true }).trim();
