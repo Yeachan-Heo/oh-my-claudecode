@@ -23,6 +23,8 @@ const cardSchema = z
     name: nameSchema,
     address: z.string().url().regex(/^[\x21-\x7e]+$/, 'address must not contain spaces or control characters').optional(),
     publicKey: z.string().min(1),
+    /** X25519 key of the protected channel (OMC_A2A_GUARD=1); absent on a card made without it. */
+    channelKey: z.string().min(1).optional(),
   })
   .strict();
 
@@ -75,7 +77,16 @@ export function encodeCard(card: object): string {
   return `${CARD_PREFIX}${Buffer.from(JSON.stringify(card), 'utf8').toString('base64')}`;
 }
 
-/** Parses and validates a card. Unknown fields are refused, so a card can never smuggle a private key in. */
+/** Validates a card object. Unknown fields are refused, so a card can never smuggle a private key in. */
+export function parseCard(json: unknown): PeerCard {
+  const parsed = cardSchema.safeParse(json);
+  if (!parsed.success) throw new Error('the card has a missing, unknown or invalid field');
+  const publicKey = canonicalEd25519PublicKey(parsed.data.publicKey);
+  if (publicKey === undefined) throw new Error('the card public key is not an ed25519 key');
+  return { ...parsed.data, publicKey };
+}
+
+/** Parses and validates a card. */
 export function decodeCard(text: string): PeerCard {
   const trimmed = text.trim();
   if (!trimmed.startsWith(CARD_PREFIX)) throw new Error(`a card starts with ${CARD_PREFIX}`);
@@ -85,15 +96,16 @@ export function decodeCard(text: string): PeerCard {
   } catch {
     throw new Error('the card is not base64-encoded JSON');
   }
-  const parsed = cardSchema.safeParse(json);
-  if (!parsed.success) throw new Error('the card has a missing, unknown or invalid field');
-  const publicKey = canonicalEd25519PublicKey(parsed.data.publicKey);
-  if (publicKey === undefined) throw new Error('the card public key is not an ed25519 key');
-  return { ...parsed.data, publicKey };
+  return parseCard(json);
 }
 
-export function cardOf(identity: Identity): PeerCard {
-  return { name: identity.name, address: identity.address, publicKey: identity.publicKey };
+export function cardOf(identity: Identity, channelKey?: string): PeerCard {
+  return {
+    name: identity.name,
+    address: identity.address,
+    publicKey: identity.publicKey,
+    ...(channelKey !== undefined ? { channelKey } : {}),
+  };
 }
 
 export function readIdentity(stateDir: string): Identity | undefined {
