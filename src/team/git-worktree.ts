@@ -691,13 +691,6 @@ function assertCompatibleExistingWorktree(
     throw error;
   }
 
-  const untrusted = untrustedWorktreeGit(repoRoot, wtPath);
-  if (untrusted) {
-    const error = new Error(`worktree_untrusted: refusing git in worker worktree at ${wtPath}, .git does not name a registration of this repository (${untrusted})`);
-    (error as Error & { code?: string }).code = 'worktree_untrusted';
-    throw error;
-  }
-
   if (isWorktreeDirty(wtPath)) {
     const error = new Error(`worktree_dirty: preserving dirty worker worktree at ${wtPath}`);
     (error as Error & { code?: string }).code = 'worktree_dirty';
@@ -1021,16 +1014,6 @@ export function removeWorkerWorktree(
       (error as Error & { code?: string }).code = 'worktree_foreign_registration';
       throw error;
     }
-    // git never runs in a worker directory whose .git the worker controls (missing, a directory, a symlink or a pointer to another
-    // repository). Such a directory is copied as a plain one under OMC_PRESERVE_DIRTY; without that copy it is refused and stays.
-    const preserveMode = preserveModeFromEnv(process.env.OMC_PRESERVE_DIRTY);
-    const preserving = preserveMode !== 'off';
-    const untrusted = existsSync(wtPath) ? untrustedWorktreeGit(gitRoot, wtPath) : undefined;
-    if (untrusted && !preserving) {
-      const error = new Error(`worktree_untrusted: preserving ${wtPath}, its .git does not name a registration of ${gitRoot} (${untrusted}); check that the directory holds nothing you need, remove that directory by hand, then retry the team shutdown`);
-      (error as Error & { code?: string }).code = 'worktree_untrusted';
-      throw error;
-    }
     const baseCommit = entry?.baseCommit;
     if (hasCommitsOnlyOnWorkerRefs(gitRoot, wtPath, branch, baseCommit)) {
       const error = new Error(`worktree_unmerged: preserving worker worktree at ${wtPath} and branch ${branch} because they hold commits that only worker branches have; merge or discard the commits, then retry`);
@@ -1040,13 +1023,13 @@ export function removeWorkerWorktree(
 
     // With OMC_PRESERVE_DIRTY set, the changes of a dirty worker are copied first (the copy outside the worktree survives the removal),
     // so the dirty refusal is not needed: the copy is the protection, and a forced removal then drops the worktree.
-    // An untrusted directory skips the git-based checks: its plain copy is the only protection, and the removal below drops it.
-    if (!untrusted) prepareWorkerWorktreeForRemoval(teamName, workerName, repoRoot, wtPath, { dirtyPreserved: preserving });
+    const preserveMode = preserveModeFromEnv(process.env.OMC_PRESERVE_DIRTY);
+    const preserving = preserveMode !== 'off';
+    prepareWorkerWorktreeForRemoval(teamName, workerName, repoRoot, wtPath, { dirtyPreserved: preserving });
     if (preserving) {
       const snapshot = preserveDirtyWorktree(wtPath, {
         commonDirOf: gitRoot,
         maxBytes: preserveMaxBytesFromEnv(process.env.OMC_PRESERVE_MAX_BYTES),
-        untrusted: untrusted !== undefined,
       });
       if (preserveMode === 'require' && !snapshot.snapshotComplete) {
         const error = new Error(`worktree_preserve_incomplete: not removing ${wtPath}, its snapshot is incomplete (${snapshot.incompleteReasons.join(', ')})`);
@@ -1060,8 +1043,7 @@ export function removeWorkerWorktree(
     }
 
     const wasRegisteredWorktree = isRegisteredWorktreePath(gitRoot, wtPath);
-    // An untrusted directory is not a registration of gitRoot, so there is no worktree for git to remove.
-    if (!untrusted) try {
+    try {
       execFileSync('git', preserving ? ['worktree', 'remove', '--force', wtPath] : ['worktree', 'remove', wtPath], {
         cwd: gitRoot,
         stdio: 'pipe',

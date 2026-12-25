@@ -443,8 +443,7 @@ function preservePlain({ dir, commonDir, targetUncertain, options }) {
  * Returns { dirty, path, stashRef, snapshotComplete, incompleteReasons, deduplicated }. path is null when nothing was written.
  */
 export function preserveDirtyWorktree(dir, options = {}) {
-  // untrusted: git must not run in dir (its .git is the worker's own), so dir is copied as a plain directory.
-  const { cleanArgs, commonDirOf, targetUncertain = false, untrusted = false, ...limits } = options;
+  const { cleanArgs, commonDirOf, targetUncertain = false, ...limits } = options;
   const budgetMs = limits.budgetMs ?? DEFAULT_BUDGET_MS;
   const maxBytes = limits.maxBytes ?? DEFAULT_MAX_BYTES;
   const home = commonDirOf ?? dir;
@@ -458,7 +457,7 @@ export function preserveDirtyWorktree(dir, options = {}) {
   }
   const shared = { dir, commonDir, cleanArgs, targetUncertain, options: { budgetMs, maxBytes } };
   try {
-    const top = untrusted ? null : topLevelOf(dir);
+    const top = topLevelOf(dir);
     const real = realpathSync(dir);
     if (top !== null && top === real) return preserveGit(shared);
     return preservePlain({ ...shared, dir: real });
