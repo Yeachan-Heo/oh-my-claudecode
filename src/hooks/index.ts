@@ -644,6 +644,20 @@ export {
   type CanStartResult
 } from './mode-registry/index.js';
 
+export {
+  // Setup Hook
+  ensureDirectoryStructure,
+  validateConfigFiles,
+  setEnvironmentVariables,
+  processSetupInit,
+  pruneOldStateFiles,
+  cleanupOrphanedState,
+  processSetupMaintenance,
+  processSetup,
+  type SetupInput,
+  type SetupResult,
+  type HookOutput as SetupHookOutput
+} from './setup/index.js';
 
 export {
   // Beads Context
