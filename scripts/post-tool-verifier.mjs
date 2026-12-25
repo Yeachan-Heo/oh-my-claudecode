@@ -52,6 +52,7 @@ import { clearDeckEntry } from './lib/deck-events.mjs';
 import { takePendingRecall } from './lib/recall-bridge.mjs';
 import { historyPathOf } from './lib/transcript-reader.mjs';
 import { advisorEnabled, markAdvisorDelivered, onMainToolCall, peekAdvisorNotes } from './lib/advisor.mjs';
+import { prWatchInboxText, prWatchRecordOwnComments } from './lib/pr-watch-inbox.mjs';
 
 const SKIP_HOOKS = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
 
@@ -2228,6 +2229,10 @@ async function main() {
       }
     } catch { /* never breaks the hook */ }
 
+    // PR watch: remember the session's own comment links, then add the events pending for this session.
+    await prWatchRecordOwnComments(data);
+    const prWatchText = await prWatchInboxText(data);
+
     // Generate contextual message, then compose it with the tool result (masking and cutting, see composeToolOutput)
     const pressureOn = process.env.OMC_PRESSURE_OUTPUT === '1';
     const stateRootForCompose = compressMode() || pressureOn ? await resolveOmcStateRoot(directory).catch(() => null) : null;
@@ -2243,6 +2248,7 @@ async function main() {
       }),
       await maybeBuildPreemptiveCompactionMessage(toolName, maskedData, directory, data, secretLiterals),
       loopWarning,
+      prWatchText,
     );
     // Build response - use hookSpecificOutput.additionalContext for PostToolUse
     const yieldMessage = await agentYieldMessage(toolName, data, rawResponse, directory, secretLiterals);

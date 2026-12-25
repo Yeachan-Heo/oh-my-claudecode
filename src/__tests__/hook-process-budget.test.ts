@@ -75,7 +75,7 @@ const EXPECTED_LINUX: Record<string, number> = {
   PreCompact: 3,
   PostCompact: 2,
   InstructionsLoaded: 2,
-  Stop: 19, // text-toolcall-guard.mjs and context-guard-stop.mjs run as Workers; workflow-drift-guard.mjs, code-simplifier.mjs and auto-commit.mjs run as children so they can be killed on timeout; auto-check.mjs stop child; stop-dispatch.mjs (2 processes) starts on every Stop, with OMC_STOP_PRIMARY on or off; memory-capture.mjs child (2)
+  Stop: 21, // text-toolcall-guard.mjs and context-guard-stop.mjs run as Workers; workflow-drift-guard.mjs, code-simplifier.mjs and auto-commit.mjs run as children so they can be killed on timeout; auto-check.mjs stop child; stop-dispatch.mjs (2 processes) starts on every Stop, with OMC_STOP_PRIMARY on or off; pr-watch-wake.mjs (a child on every Stop, also without OMC_PR_WATCH); memory-capture.mjs child (2)
   StopFailure: 3,
   SessionEnd: 1,
   Interrupt: 2, // pending-ask.mjs runs as a spawned child
@@ -95,7 +95,7 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   PreCompact: 4,
   PostCompact: 3,
   InstructionsLoaded: 3,
-  Stop: 27, // text-toolcall-guard.mjs and context-guard-stop.mjs run as Workers; workflow-drift-guard.mjs, code-simplifier.mjs and auto-commit.mjs run as children so they can be killed on timeout; auto-check.mjs stop child; stop-dispatch.mjs (3 processes) starts on every Stop, with OMC_STOP_PRIMARY on or off; memory-capture.mjs child (3)
+  Stop: 30, // text-toolcall-guard.mjs and context-guard-stop.mjs run as Workers; workflow-drift-guard.mjs, code-simplifier.mjs and auto-commit.mjs run as children so they can be killed on timeout; auto-check.mjs stop child; stop-dispatch.mjs (3 processes) starts on every Stop, with OMC_STOP_PRIMARY on or off; pr-watch-wake.mjs (a child on every Stop, also without OMC_PR_WATCH); memory-capture.mjs child (3)
   StopFailure: 4,
   SessionEnd: 1,
   Interrupt: 3, // pending-ask.mjs runs as a spawned child behind the Windows supervisor

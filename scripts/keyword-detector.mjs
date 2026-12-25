@@ -50,6 +50,7 @@ import { recordPromptShape } from './lib/plan-turn-guard.mjs';
 import { bundledSkillKey, resolveSkillStatesFailOpen, skillStateOf, skillStatesEnabled } from './lib/skill-states.mjs';
 import { presenceHintCheck } from './lib/presence-hint.mjs';
 import { replanHintsContext, replanThresholdsFrom } from './lib/replan-hints.mjs';
+import { prWatchInboxText } from './lib/pr-watch-inbox.mjs';
 
 // Opt-in skill states (OMC_SKILL_STATES=1): a keyword that names a bundled skill which is off for this user or project starts nothing.
 function keywordSkillOff(name, directory) {
@@ -3297,9 +3298,11 @@ async function main() {
       }
     }
 
-    // The quota horizon goes first; it is recorded as sent only after the answer that carries it is printed.
+    // PR watch events pending for this session go first; they are claimed here, where every output below is built.
+    const prWatchText = await prWatchInboxText(data);
+    // The quota horizon goes next; it is recorded as sent only after the answer that carries it is printed.
     const quota = quotaHorizonNote({ omcRoot, sessionId });
-    const additionalContextParts = [quota ? `${quota.text}\n\n` : '', listNotes.text, ...taskSizeNotes, referenceNotes].filter(Boolean);
+    const additionalContextParts = [prWatchText, quota ? `${quota.text}\n\n` : '', listNotes.text, ...taskSizeNotes, referenceNotes].filter(Boolean);
     if (resolved.some(m => m.name === 'ralplan')) {
       const replanBlock = replanHintsBlockFor(omcRoot);
       if (replanBlock) additionalContextParts.push(replanBlock);
