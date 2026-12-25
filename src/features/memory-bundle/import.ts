@@ -1,8 +1,8 @@
 /**
  * Import of a memory bundle into a project. The bundle is linted first and a critical issue refuses it. Each element is written
  * through the existing paths (project memory, wiki pages, skill and notepad files, the events database) only when the live element
- * differs from the bundle once both are masked the same way, so a secret or a private block in the project is never replaced by its
- * masked form. `--prune` removes what an earlier import of the same bundle created and the bundle no longer has; an element changed
+ * differs from the bundle once both are masked the same way, and every part of it that the bundle carries only masked is kept, so a
+ * secret or a private block in the project is not replaced by its masked form. `--prune` removes what an earlier import of the same bundle created and the bundle no longer has; an element changed
  * locally since that import is spared.
  */
 import { existsSync, mkdirSync, readFileSync, unlinkSync, utimesSync } from 'node:fs';
@@ -161,17 +161,35 @@ export function emptyProjectMemory(projectRoot: string): ProjectMemory {
   } as ProjectMemory;
 }
 
-/** Whether a live note holds the bundle's note, the live text masked the way the bundle masks it. */
-function noteMatches(live: CustomNote, incoming: CustomNote): boolean {
-  return live.timestamp === incoming.timestamp
-    && live.source === incoming.source
-    && live.category === incoming.category
-    && maskBundleText(live.content) === incoming.content;
+/** `incoming` with each line that is the masked form of a `live` line replaced by that line. */
+function keepLocalLines(live: string, incoming: string): string {
+  const local = new Map<string, string[]>();
+  for (const line of live.split('\n')) {
+    const masked = maskBundleText(line);
+    // A line that masks to nothing, or holds half of a private block, cannot be told by its masked form.
+    const tags = (tag: RegExp): number => line.match(tag)?.length ?? 0;
+    if (masked === line || masked.trim() === '' || tags(/<private>/gi) !== tags(/<\/private>/gi)) continue;
+    local.set(masked, [...(local.get(masked) ?? []), line]);
+  }
+  return incoming.split('\n').map((line) => local.get(line)?.shift() ?? line).join('\n');
 }
 
-/** Whether a live directive holds the bundle's directive, every live field masked the way the bundle masks it (the context too). */
-function directiveMatches(live: UserDirective, incoming: UserDirective): boolean {
-  return canonicalJson(maskValue(live)) === canonicalJson(incoming);
+const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+/**
+ * The value an import writes over a live one: each field, list item and text line of `incoming` that is the masked form of a live one
+ * keeps the live one, so a secret or a private block in the project is not replaced by its masked form, also next to a change the
+ * bundle does bring.
+ */
+function keepLocal<T>(live: unknown, incoming: T): T {
+  const isMaskOf = (own: unknown, other: unknown): boolean => canonicalJson(maskValue(own)) === canonicalJson(other);
+  if (isMaskOf(live, incoming)) return live as T;
+  if (typeof live === 'string' && typeof incoming === 'string') return keepLocalLines(live, incoming) as T;
+  if (Array.isArray(live) && Array.isArray(incoming)) return incoming.map((item) => live.find((own) => isMaskOf(own, item)) ?? item) as T;
+  if (isRecord(live) && isRecord(incoming)) {
+    return Object.fromEntries(Object.entries(incoming).map(([key, value]) => [key, keepLocal(live[key], value)])) as T;
+  }
+  return incoming;
 }
 
 /** Applies the note and directive elements to the project memory. Returns the outcome of each and whether the memory changed. */
@@ -197,12 +215,15 @@ function applyMemoryElements(memory: ProjectMemory, elements: BundleElement[]): 
         memory.customNotes.push(entry);
         outcome.set(key, 'created');
         changed = true;
-      } else if (noteMatches(memory.customNotes[index], entry)) {
-        outcome.set(key, 'unchanged');
       } else {
-        memory.customNotes[index] = entry;
-        outcome.set(key, 'updated');
-        changed = true;
+        const next = keepLocal(memory.customNotes[index], entry);
+        if (canonicalJson(next) === canonicalJson(memory.customNotes[index])) {
+          outcome.set(key, 'unchanged');
+        } else {
+          memory.customNotes[index] = next;
+          outcome.set(key, 'updated');
+          changed = true;
+        }
       }
     } else if (element.kind === 'directive') {
       // The directive text is the body of the concept; the meta holds the other fields.
@@ -216,12 +237,15 @@ function applyMemoryElements(memory: ProjectMemory, elements: BundleElement[]): 
         memory.userDirectives.push(directive);
         outcome.set(key, 'created');
         changed = true;
-      } else if (directiveMatches(memory.userDirectives[index], directive)) {
-        outcome.set(key, 'unchanged');
       } else {
-        memory.userDirectives[index] = directive;
-        outcome.set(key, 'updated');
-        changed = true;
+        const next = keepLocal(memory.userDirectives[index], directive);
+        if (canonicalJson(next) === canonicalJson(memory.userDirectives[index])) {
+          outcome.set(key, 'unchanged');
+        } else {
+          memory.userDirectives[index] = next;
+          outcome.set(key, 'updated');
+          changed = true;
+        }
       }
     }
   }
@@ -296,8 +320,10 @@ function importWikiElements(projectRoot: string, elements: BundleElement[], dryR
     outcome.set(key, 'updated');
     toWrite.push({
       filename,
-      frontmatter: sameFrontmatter ? live.frontmatter : withLiveState(live.frontmatter, withLocalRecall(frontmatter, live.frontmatter)),
-      content: sameBody ? live.content : element.body,
+      frontmatter: sameFrontmatter
+        ? live.frontmatter
+        : withLiveState(live.frontmatter, keepLocal(live.frontmatter, withLocalRecall(frontmatter, live.frontmatter))),
+      content: keepLocal(live.content, element.body),
     });
   }
   if (!dryRun && toWrite.length > 0) {
@@ -309,21 +335,22 @@ function importWikiElements(projectRoot: string, elements: BundleElement[], dryR
   return outcome;
 }
 
-/** The skill files and the notepad: written when the live file differs once masked. */
+/** The skill files and the notepad: written when the live file differs once masked, keeping its lines that only masking changed. */
 function importFileElements(projectRoot: string, elements: BundleElement[], dryRun: boolean): Map<string, Outcome> {
   const outcome = new Map<string, Outcome>();
   for (const element of elements) {
     const key = keyOf(element);
     const target = element.kind === 'notepad' ? getWorktreeNotepadPath(projectRoot) : skillPathOf(projectRoot, element.meta.location);
-    const live = existsSync(target) ? maskBundleText(readFileSync(target, 'utf8')) : null;
-    if (live === element.body) {
+    const live = existsSync(target) ? readFileSync(target, 'utf8') : null;
+    const next = live === null ? element.body : keepLocal(live, element.body);
+    if (next === live) {
       outcome.set(key, 'unchanged');
       continue;
     }
     outcome.set(key, live === null ? 'created' : 'updated');
     if (!dryRun) {
       mkdirSync(dirname(target), { recursive: true });
-      atomicWriteFileSync(target, element.body);
+      atomicWriteFileSync(target, next);
       // The file takes the bundle's time for the element, so a later sync compares it as the version it is, not as the time of this import.
       const updated = new Date(element.updated);
       if (!Number.isNaN(updated.getTime())) utimesSync(target, updated, updated);
@@ -350,7 +377,8 @@ function importEventElements(omcRoot: string, elements: BundleElement[], dryRun:
     return outcome;
   }
   try {
-    const rowKey = (kind: string, fields: unknown[]) => `${kind}\n${JSON.stringify(fields)}`;
+    const rowKey = (kind: string, fields: unknown[]) => `${kind}\n${JSON.stringify(maskValue(fields))}`;
+    // The live rows are compared masked, as the bundle carries them.
     const live = new Set<string>([
       ...observationRows(db, EVENT_ROW_LIMIT).map((row) => rowKey('observation', [row.session, row.ts, row.type, row.title, row.narrative])),
       ...summaryRows(db, EVENT_ROW_LIMIT).map((row) => rowKey('summary', [row.session, row.ts, row.investigated, row.learned, row.completed, row.notes])),
