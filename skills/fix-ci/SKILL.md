@@ -1,6 +1,6 @@
 ---
 name: fix-ci
-description: Find the failing checks on the current PR, read their logs, classify the failure (real / flaky / environmental), fix the real ones with focused changes, and rerun to green with evidence. Use when CI is red and the failure is yours to fix.
+description: "Use when CI is red or PR checks fail: read logs, classify, fix real ones, rerun to green."
 aliases: []
 metadata:
   credits:

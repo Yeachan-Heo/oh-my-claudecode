@@ -1,6 +1,6 @@
 ---
 name: drydock
-description: Lay the keel of the shipyard harness in any repo — the 4-pillar shared environment (Context, Rules, Tools, Standards), seeded as CLAUDE.md and GLOSSARY.md on day one. Run once per repo; re-run with --check to audit drift.
+description: "Lay the shipyard harness in a repo (CLAUDE.md, GLOSSARY.md). Run once; --check audits drift."
 argument-hint: "[--check]"
 level: 3
 ---

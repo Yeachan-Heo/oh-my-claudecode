@@ -1,6 +1,6 @@
 ---
 name: create-verification-skill
-description: "Generate the project's verify skill and feature map from executed repo commands and real user journeys. Include clean launch, instance checks, retained evidence, and owned cleanup for UI, CLI, service, or library behavior."
+description: "Generate the project's verify skill and feature map from executed commands, real user journeys."
 aliases: []
 metadata:
   credits:

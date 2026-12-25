@@ -1,6 +1,6 @@
 ---
 name: ketchup
-description: "Catch up read-only since the user's last real message. Check current work and list every unresolved human-only decision, including older ones, with evidence, a recommendation, and option costs. For 'catch me up' after stepping away."
+description: "Read-only catch-up since the last real message: open human decisions. For 'catch me up'."
 aliases: []
 metadata:
   credits:
