@@ -2391,7 +2391,7 @@ OMC registers hook scripts across Claude Code lifecycle events. For detailed doc
 | **PreToolUse**         | `pre-tool-enforcer.mjs`                                                                                           | 60s trusted Worker |
 | **PermissionRequest**  | `permission-handler.mjs` (Bash only), `session-events.mjs deck` (every tool, while `deck.enabled` is on)                                                                              | 5s trusted Worker |
 | **Notification**       | `session-events.mjs deck` (matcher `idle_prompt`, while `deck.enabled` is on) | 5s |
-| **PostToolUse**        | `post-tool-verifier.mjs`, `project-memory-posttool.mjs` (Read, Write, Edit, Glob, Grep, Bash), `post-tool-rules-injector.mjs`, `auto-check.mjs` (Write, Edit, MultiEdit) | 10s, 3s, 3s trusted Workers, 30s child |
+| **PostToolUse**        | `post-tool-verifier.mjs`, `project-memory-posttool.mjs` (Read, Write, Edit, Glob, Grep, Bash), `post-tool-rules-injector.mjs`, `auto-check.mjs` (Write, Edit, MultiEdit) | 10s, 30s (3s except a Read with `OMC_MEDIA_MEMORY=1`), 3s trusted Workers, 30s child |
 | **PostToolUseFailure** | `post-tool-use-failure.mjs`                                                                                       | 3s               |
 | **SubagentStart**      | `subagent-tracker.mjs start`                                                                                      | 3s               |
 | **SubagentStop**       | `subagent-tracker.mjs stop`                                                                                       | 5s               |
@@ -2684,6 +2684,16 @@ stopomc
 | `codegraph` | ✅ Implemented (off by default) | Questions about the project's code graph through the local [CodeGraph](https://github.com/colbymchenry/codegraph) CLI: `explore` context, `search` symbols, `callers`, `callees`, `impact` of a symbol, and `status` of the index. Read-only; it never indexes. |
 
 > **Note**: `codegraph` is registered only when `OMC_ENABLE_TOOLS=codegraph` is set; `OMC_DISABLE_TOOLS=codegraph` hides it again. Install the CLI with `npm i -g @colbymchenry/codegraph` and run `codegraph init` in the project, or point `OMC_CODEGRAPH_BIN` at the executable (a native `codegraph.exe` on Windows; a `.cmd` or `.bat` shim is refused). Operations, output and limits: [TOOLS.md](./TOOLS.md#codegraph).
+
+### Media Memory (opt-in)
+
+Set `OMC_MEDIA_MEMORY=1` to record the media files a session reads (images, audio, video). It is off by default; with it off the Read hook, `omc media-memory add` and the `media_memory_recall` tool do nothing. A Read of a supported file records its metadata (MIME type, size from the header, full SHA-256) and runs the policies of its kind: OCR with `tesseract` for an image; `ffprobe` for the streams and duration of audio and video; the speech-to-text command of `OMC_VOICE_STT_CMD` (or the service at `OMC_VOICE_STT_URL`) for audio. A tool that is not installed leaves its entry `unavailable`. A later Read or `omc media-memory add` runs that policy again and replaces the entry once the tool answers. Entries are stored per session in `<omc root>/state/media-memory/<session>/entries.json`. Nothing of a file is recorded, sent to speech recognition or to the side read while the session is off-record, while the secret store cannot be read, or when the call is withheld; stored names and texts are masked for stored secrets and credential patterns.
+
+The hook answers with the handle `media:<8 hex>` and the session it belongs to. `media_memory_recall` takes the handle and an optional `session`; without it the tool uses `CLAUDE_CODE_SESSION_ID`, then the one other session of the project that holds the handle, and refuses when several do. The answer is the current version of the file, or every version with `includeHistory`. The current version is the one read last.
+
+`OMC_MEDIA_RECALL=side` also runs a side read on each new media version: a Haiku model call from the hook that picks the stored notes of other files describing the same content, and adds their handles as `media-related`. This is a paid model call for every new version. The selector gets what is left of the hook's 25 s budget, less 2 s, and does not run when less than 1 s is left. The hook answers within its 30 s limit (see [Hooks](./HOOKS.md)).
+
+`omc media-memory add <path> [--session <id>]` records a file the same way and prints its handle. `--session` defaults to `CLAUDE_CODE_SESSION_ID`, then `OMC_SESSION_ID`. `OMC_DISABLE_TOOLS=media` hides the tool. See [Media Memory](./TOOLS.md#media-memory).
 
 ---
 

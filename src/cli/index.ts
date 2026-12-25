@@ -123,6 +123,7 @@ import { registerMemoryBundleCommands } from './commands/memory-bundle.js';
 import { registerMemoryPublishCommands } from './commands/memory-publish.js';
 import { registerMemoryBackupCommands } from './commands/memory-backup.js';
 import { registerMemoryModeCommand } from './commands/memory-mode.js';
+import { registerMediaMemoryCommand } from './commands/media-memory.js';
 import { resolveSessionStateAnchor } from '../lib/worktree-paths.js';
 import {
   memoryDiagnoseCommand,
@@ -417,6 +418,7 @@ Requirements:
 
 registerMeetCommand(program);
 registerInferCommand(program);
+registerMediaMemoryCommand(program);
 
 /**
  * Ask command - Run provider advisor prompt (claude|gemini)
