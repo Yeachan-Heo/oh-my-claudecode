@@ -158,10 +158,12 @@ describe('install() bundled skill destination collisions', () => {
 
     const { result, logs } = await installBundledSkills();
 
-    const backups = readdirSync(join(configDir, 'skills')).filter(name => name.startsWith(`.${COLLIDING_SKILL}.bak-`));
+    const backupRoot = join(configDir, '.omc-backups', 'skills');
+    const backups = readdirSync(backupRoot).filter(name => name.startsWith(`${COLLIDING_SKILL}-`));
     expect(result.success).toBe(true);
     expect(backups).toHaveLength(1);
-    expect(readFileSync(join(configDir, 'skills', backups[0], 'SKILL.md'), 'utf8')).toBe(userContent);
+    expect(readFileSync(join(backupRoot, backups[0], 'SKILL.md'), 'utf8')).toBe(userContent);
+    expect(readdirSync(join(configDir, 'skills')).some(name => name.includes('.bak-'))).toBe(false);
     expect(logs.some(line => line.includes(backups[0]))).toBe(true);
     expect(readFileSync(join(targetDir, '.omc-managed'), 'utf8')).toBe('omc-managed\n');
   });
