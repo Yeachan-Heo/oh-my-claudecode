@@ -23,6 +23,8 @@ export const HOOK_INTEGRITY_STATES = Object.freeze({
 // The directories scripts/run.cjs checks with the target of a hook: every code file under them, since a hook may load any of them.
 const GATE_MODULE_DIRS = ['scripts'];
 const CODE_FILE_RE = /\.(?:mjs|cjs|js)$/;
+// A hook script named in a shell command (the form `/omc-setup` writes): the whole file name, then a space, a quote or the end.
+const COMMAND_SCRIPT_RE = /"?\$\{CLAUDE_PLUGIN_ROOT\}"?\/(scripts\/[^\s"']+\.(?:mjs|cjs|js))(?=["'\s]|$)/g;
 
 /** The mode of the switch OMC_HOOK_INTEGRITY: 'warn', 'enforce', or null when the check is off. Only the trimmed value counts. */
 export function hookIntegrityMode(env = process.env) {
@@ -63,6 +65,9 @@ function hookEvents(pluginRoot) {
         for (const arg of Array.isArray(hook?.args) ? hook.args : []) {
           const match = /\$\{CLAUDE_PLUGIN_ROOT\}\/(scripts\/[^\s"']+\.(?:mjs|cjs|js))$/.exec(String(arg));
           if (match && match[1] !== 'scripts/run.cjs') events.set(match[1], event);
+        }
+        for (const match of String(hook?.command ?? '').matchAll(COMMAND_SCRIPT_RE)) {
+          if (match[1] !== 'scripts/run.cjs') events.set(match[1], event);
         }
       }
     }
