@@ -3,6 +3,7 @@
 // and the installed hook (templates/hooks/pre-tool-use.mjs). The rules of secret-substitute.mjs load only while the group is on.
 
 import { isToolGroupEnabled } from './tool-groups.mjs';
+import { SANDBOX_TOOL_PATTERN, sandboxRuns } from './sandbox-guard.mjs';
 
 /** Whether the call comes from Codex: a plugin root or a turn id. */
 export function isCodexPreToolUse(input) {
@@ -71,6 +72,22 @@ export function withSecretCommand(output, input, rules) {
       updatedInput: { ...sourceInput, command: rewritten.command },
     },
   };
+}
+
+// Opt-in secrets group (OMC_ENABLE_TOOLS=secrets): a sandbox run (sandbox_run, sandbox_batch) is read as a shell command, for the store and
+// for the model's get and proxy commands. A marker is replaced in Bash only, so a run that holds one is refused. `rules` is the result of
+// loadSecretCommandRules(), null while the group is off.
+export function secretSandboxDeny(rules, toolName, toolInput, cwd) {
+  if (!rules || !SANDBOX_TOOL_PATTERN.test(toolName)) return null;
+  for (const run of sandboxRuns(toolName, toolInput)) {
+    // A bash program is judged as it is; a python or node program is judged with its interpreter name, as Bash judges `node -e`.
+    const command = run.language === 'bash' ? run.code : `${run.language} ${run.code}`;
+    const reason = rules.secretStoreDenial('Bash', { command }, { cwd })
+      ?? rules.denyModelSecretGet(command)
+      ?? (rules.hasSecretMarker(command) ? '[SECRETS] a secret marker is replaced in Bash commands only: write the command as a Bash call' : null);
+    if (reason) return reason;
+  }
+  return null;
 }
 
 // Opt-in secrets group (OMC_ENABLE_TOOLS=secrets): secret_request is for the main session only. A subagent that asks for a secret

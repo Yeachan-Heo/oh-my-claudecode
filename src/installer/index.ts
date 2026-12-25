@@ -336,6 +336,7 @@ export const STANDALONE_HOOK_LIB_FILES = [
   'private-tags.mjs',
   'regular-file.mjs',
   'research-gate.mjs',
+  'sandbox-guard.mjs',
   'secret-hook.mjs',
   'secret-literals.mjs',
   'secret-mask.mjs',

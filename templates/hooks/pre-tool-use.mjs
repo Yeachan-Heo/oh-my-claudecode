@@ -1803,6 +1803,11 @@ async function main() {
       emitPreToolUseOutput(secretHook.secretDenyOutput(storeDeny), data);
       return;
     }
+    const sandboxSecretDeny = secretHook.secretSandboxDeny(secretCommandRules, toolName, data.tool_input ?? data.toolInput, directory);
+    if (sandboxSecretDeny) {
+      emitPreToolUseOutput(secretHook.secretDenyOutput(sandboxSecretDeny), data);
+      return;
+    }
   }
   const sessionId = data.session_id || data.sessionId || data.sessionid || '';
   if (sessionGuardUnavailable) {
