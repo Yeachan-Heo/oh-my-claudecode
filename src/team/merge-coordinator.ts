@@ -91,7 +91,7 @@ function isLiveLease(lease: string): boolean {
 
 function readMergeOursDriver(repoRoot: string): string | null {
   try {
-    return execFileSync('git', ['config', '--get', 'merge.ours.driver'], {
+    return execFileSync('git', ['config', '--local', '--get', 'merge.ours.driver'], {
       cwd: repoRoot,
       encoding: 'utf-8',
       stdio: 'pipe',

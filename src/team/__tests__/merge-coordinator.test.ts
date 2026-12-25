@@ -6,6 +6,47 @@ import { execFileSync } from 'child_process';
 import { checkMergeConflicts, mergeWorkerBranch, mergeAllWorkerBranches, configureHarnessMergeAttributes, removeHarnessMergeAttributes, HARNESS_MERGE_PATHS } from '../merge-coordinator.js';
 import { createWorkerWorktree, cleanupTeamWorktrees } from '../git-worktree.js';
 
+describe('harness merge driver scope', () => {
+  let repoDir: string;
+  let globalDir: string;
+  let previousGlobalConfig: string | undefined;
+
+  const localDriver = (): string | undefined => {
+    try {
+      return execFileSync('git', ['config', '--local', '--get', 'merge.ours.driver'], { cwd: repoDir, encoding: 'utf-8', stdio: 'pipe' }).trim();
+    } catch {
+      return undefined;
+    }
+  };
+
+  beforeEach(() => {
+    repoDir = mkdtempSync(join(tmpdir(), 'merge-driver-scope-'));
+    execFileSync('git', ['init'], { cwd: repoDir, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.email', 'test@test.com'], { cwd: repoDir, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir, stdio: 'pipe' });
+    writeFileSync(join(repoDir, 'README.md'), '# Test\n');
+    execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'Initial commit'], { cwd: repoDir, stdio: 'pipe' });
+    globalDir = mkdtempSync(join(tmpdir(), 'merge-driver-global-'));
+    writeFileSync(join(globalDir, 'gitconfig'), '[merge "ours"]\n\tdriver = global-driver\n');
+    previousGlobalConfig = process.env.GIT_CONFIG_GLOBAL;
+    process.env.GIT_CONFIG_GLOBAL = join(globalDir, 'gitconfig');
+  });
+
+  afterEach(() => {
+    if (previousGlobalConfig === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+    else process.env.GIT_CONFIG_GLOBAL = previousGlobalConfig;
+    rmSync(globalDir, { recursive: true, force: true });
+    rmSync(repoDir, { recursive: true, force: true });
+  });
+
+  it('does not copy a driver set only in the global config into the repo on restore', () => {
+    const lease = configureHarnessMergeAttributes(repoDir);
+    removeHarnessMergeAttributes(repoDir, lease);
+    expect(localDriver()).toBeUndefined();
+  });
+});
+
 describe('merge-coordinator', () => {
   let repoDir: string;
   const teamName = 'test-merge';
