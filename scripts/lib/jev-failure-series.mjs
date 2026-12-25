@@ -1,9 +1,10 @@
 // Ends the repeated-failure series of a call that now succeeds (PostToolUse, post-tool-verifier.mjs).
 // post-tool-use-failure.mjs stores in the session's last-tool-error-state.json the call key (callKey)
-// of the call that failed last. A successful call with the same key ends that series: the state file
-// is removed under the same lock the failure hook takes, so the next failure of that command starts a
-// new series. A different call, or a state without the key, leaves the state alone.
-import { existsSync, readFileSync, unlinkSync } from 'fs';
+// of each recent series: the latest one at the top level, the others in `series`. A successful call ends
+// the series with its key: that entry is removed under the same lock the failure hook takes, and the
+// other series stay. When none is left, the state file is removed, so the next failure starts a new series.
+// A call without a series in the state leaves the state alone.
+import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'fs';
 import { join, resolve, sep } from 'path';
 import { withStateFileLockAtPathSync } from './atomic-write.mjs';
 import { callKey } from './jev-failure-signature.mjs';
@@ -20,19 +21,22 @@ function failureHookDirectory(directory) {
   return target === base || target.startsWith(base + sep) ? directory : process.cwd();
 }
 
-// The call key of a series state written by post-tool-use-failure.mjs (version 2), or undefined.
-function seriesCallKey(statePath) {
+// The series of a session state written by post-tool-use-failure.mjs (version 2): the latest series
+// first, then the kept ones in `series`. Entries without a string call key are skipped; [] otherwise.
+function readSeriesEntries(statePath) {
   try {
     const state = JSON.parse(readFileSync(statePath, 'utf-8'));
-    return state && state.version === 2 ? state.call_key : undefined;
+    if (!state || state.version !== 2) return [];
+    const kept = Array.isArray(state.series) ? state.series : [];
+    return [state, ...kept].filter((e) => e && typeof e === 'object' && typeof e.call_key === 'string');
   } catch {
-    return undefined;
+    return [];
   }
 }
 
 /**
- * Removes the session's failure series when the successful call has the call key the series was
- * started by. Fail-open: an unreadable state or a busy lock leaves the state as it is.
+ * Removes the series of the successful call (the call key of one of the session's series). Fail-open:
+ * an unreadable state or a busy lock leaves the state as it is.
  */
 export async function clearFailureSeriesOnSuccess(directory, sessionId, toolName, toolInput) {
   // A background launch reports before the command runs: its PostToolUse is not a result, so it does not end the series.
@@ -43,9 +47,19 @@ export async function clearFailureSeriesOnSuccess(directory, sessionId, toolName
     const statePath = join(root, 'state', 'sessions', sessionId, SERIES_STATE_FILE);
     if (!existsSync(statePath)) return;
     const key = callKey(toolName, toolInput);
-    if (seriesCallKey(statePath) !== key) return;
+    if (!readSeriesEntries(statePath).some((e) => e.call_key === key)) return;
     withStateFileLockAtPathSync(`${statePath}.lock`, () => {
-      if (seriesCallKey(statePath) === key) unlinkSync(statePath);
+      const entries = readSeriesEntries(statePath);
+      if (!entries.some((e) => e.call_key === key)) return;
+      const rest = entries.filter((e) => e.call_key !== key);
+      if (rest.length === 0) {
+        unlinkSync(statePath);
+        return;
+      }
+      // Atomic replace: the failure hook may read the state at any time.
+      const tmp = `${statePath}.${process.pid}.tmp`;
+      writeFileSync(tmp, JSON.stringify({ ...rest[0], series: rest.slice(1) }, null, 2));
+      renameSync(tmp, statePath);
     }, true, 50, 600, 900, 1800);
   } catch { /* fail-open: the series stays as it is */ }
 }

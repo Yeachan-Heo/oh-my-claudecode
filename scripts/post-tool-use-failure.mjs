@@ -312,7 +312,7 @@ function seriesOf(state, seriesKey) {
 function recentSeries(state, own) {
   const seen = new Set([own.error_key]);
   const others = [state, ...(Array.isArray(state?.series) ? state.series : [])]
-    .filter((e) => e && typeof e === 'object' && e.error_key)
+    .filter((e) => e && typeof e === 'object' && typeof e.error_key === 'string')
     .sort((a, b) => (Date.parse(b.timestamp) || 0) - (Date.parse(a.timestamp) || 0));
   const list = [own];
   for (const e of others) {
