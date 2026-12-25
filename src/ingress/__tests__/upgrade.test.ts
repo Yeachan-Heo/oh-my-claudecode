@@ -22,6 +22,8 @@ function upgradeRequest(target: string): string {
 async function upgradeAndWaitForClose(port: number, target: string): Promise<void> {
   const socket = connect(port, '127.0.0.1');
   socket.on('error', () => undefined);
+  // Read the server's answer: a stream that nobody reads never reaches its end, so the close after the server's FIN would not come.
+  socket.resume();
   await once(socket, 'connect');
   const closed = once(socket, 'close');
   socket.write(upgradeRequest(target));

@@ -53,8 +53,8 @@ function startServer(respond, port = 0) {
   });
 }
 
-function writeClaudeMemConfig(cwd, baseUrl) {
-  const file = join(cwd, 'external-memory.json');
+function writeClaudeMemConfig(cwd, baseUrl, dir = cwd) {
+  const file = join(dir, 'external-memory.json');
   writeFileSync(file, JSON.stringify({
     provider: { type: 'claude-mem', baseUrl, tokenEnv: 'OMC_TEST_CMEM_TOKEN' },
     scope: { userId: 'test-user' },
@@ -163,8 +163,11 @@ describe('claude-mem as an external memory dialect (OMC_MEMORY_EXTERNAL_CONFIG)'
   it('sends one GET with scope=session-start at SessionStart and injects the context', async () => {
     const server = await startServer(() => ({ status: 200, body: JSON.stringify({ context: 'X', count: 1 }) }));
     const cwd = tempDir('cmem-start-');
+    // A configuration inside the project is refused (a4925d6d9f refuses it): the file lies in a directory of its own.
+    const configDir = realpathSync(mkdtempSync(join(tmpdir(), 'cmem-config-')));
+    tempDirs.push(configDir);
     const env = {
-      OMC_MEMORY_EXTERNAL_CONFIG: writeClaudeMemConfig(cwd, server.url),
+      OMC_MEMORY_EXTERNAL_CONFIG: writeClaudeMemConfig(cwd, server.url, configDir),
       OMC_TEST_CMEM_TOKEN: 'cmem-token',
     };
     const result = await runChild(
