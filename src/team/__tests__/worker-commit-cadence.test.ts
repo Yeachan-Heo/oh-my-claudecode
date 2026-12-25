@@ -472,7 +472,7 @@ describe('worker name validation (shell injection guard)', () => {
   it('accepts safe alphanumeric/dash/underscore names', async () => {
     await expect(
       installPostToolUseHook(worktreePath, 'alice-1_writer'),
-    ).resolves.toBeUndefined();
+    ).resolves.toBe('hook');
   });
 });
 
