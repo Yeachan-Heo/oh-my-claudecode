@@ -109,12 +109,9 @@ fi
 echo -e "${BLUE}Removing commands...${NC}"
 # A linked commands directory may be shared with another config; never delete through it.
 if [[ ! -L "$CLAUDE_CONFIG_DIR/commands" ]]; then
-  rm -f "$CLAUDE_CONFIG_DIR/commands/coordinator.md"
-  rm -f "$CLAUDE_CONFIG_DIR/commands/omc.md"
-  rm -f "$CLAUDE_CONFIG_DIR/commands/ultrawork.md"
-  rm -f "$CLAUDE_CONFIG_DIR/commands/deepsearch.md"
-  rm -f "$CLAUDE_CONFIG_DIR/commands/planner.md"
-  rm -f "$CLAUDE_CONFIG_DIR/commands/orchestrator.md"
+  for name in coordinator omc ultrawork deepsearch planner orchestrator; do
+    remove_if_bundled "$CLAUDE_CONFIG_DIR/commands/$name.md" "$SCRIPT_DIR/../commands/$name.md"
+  done
 fi
 
 # Installation merges into existing directories. Walk only bundled entries, never user links.
