@@ -320,13 +320,10 @@ install_reference_skill() {
   local source="$1"
   [ -s "$source" ] || { echo "Skipped wiki skill install (canonical skill source unavailable)"; return 0; }
   mkdir -p "$(dirname "$SKILL_TARGET_PATH")"
-  # A different file at the target is the user's own: keep it as a dated backup before replacing it.
-  if [ -e "$SKILL_TARGET_PATH" ] && ! cmp -s "$source" "$SKILL_TARGET_PATH"; then
-    # mktemp makes the name unique even when two backups start in the same second (works on bash 3.2 and BSD mktemp).
-    local backup_path
-    backup_path="$(mktemp "${SKILL_TARGET_PATH}.bak-$(date +%Y%m%d-%H%M%S).XXXXXX")"
-    cp "$SKILL_TARGET_PATH" "$backup_path"
-    echo "Backed up existing wiki skill to $backup_path"
+  # Without OMC's marker the existing skill is the user's own: replace it only when it already matches the bundled copy.
+  if [ -e "$SKILL_TARGET_PATH" ] && [ ! -e "$(dirname "$SKILL_TARGET_PATH")/.omc-managed" ] && ! cmp -s "$source" "$SKILL_TARGET_PATH"; then
+    echo "Warning: $(dirname "$SKILL_TARGET_PATH") is a user-managed entry; the bundled wiki skill was not installed. Remove or rename it to enable OMC's version."
+    return 0
   fi
   cp "$source" "$SKILL_TARGET_PATH"
   # The marker tells the installer that this copy is OMC's, so later installs update it instead of skipping it.

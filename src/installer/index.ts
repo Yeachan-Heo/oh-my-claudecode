@@ -1982,8 +1982,12 @@ function resolveBestPluginSyncSource(targetRoots: string[], targetVersion: strin
       continue;
     }
 
-    // A source of the repaired root's own version wins; a complete source of another version is used only when none exists.
-    const sameVersion = readPluginPayloadVersion(candidate) === targetVersion;
+    // A source of the repaired root's own version wins. A source of another version is used only when its version is comparable and newer than the repaired root, so a repair never downgrades it.
+    const candidateVersion = readPluginPayloadVersion(candidate);
+    const sameVersion = candidateVersion === targetVersion;
+    if (!sameVersion && (!isComparableVersion(candidateVersion) || compareVersions(candidateVersion, targetVersion) <= 0)) {
+      continue;
+    }
     const score = countPluginSyncPayloadEntries(candidate);
     if (score === 0) {
       continue;
