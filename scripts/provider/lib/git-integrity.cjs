@@ -11,9 +11,9 @@ const { dirname, join, resolve } = require('node:path');
 const { homedir } = require('node:os');
 
 // The config files are hashed whole: the shared config, config.worktree of the repository and of each linked worktree, and the files named by
-// include.path or includeIf.*.path. Only the keys that ordinary work of the worker changes are left out: the branch it works on (branch.*) and its
-// identity (user.*). Every other key may name a program that git runs (core.fsmonitor, core.pager, filter and diff drivers, core.hooksPath, editors).
-const TOLERATED_CONFIG_KEYS = /^(branch|user)\./;
+// include.path or includeIf.*.path. Only the branch the worker works on (branch.*) is left out: every other key counts, because a key may name a program
+// that git runs (core.fsmonitor, core.pager, filter and diff drivers, core.hooksPath, editors) and user.* names the identity a commit is made and signed under.
+const TOLERATED_CONFIG_KEYS = /^branch\./;
 // The most include files followed from one config file (an include of an include counts one level more).
 const MAX_INCLUDE_DEPTH = 5;
 

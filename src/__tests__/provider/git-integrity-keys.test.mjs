@@ -45,11 +45,12 @@ describe('git integrity digest covers config keys that run programs', () => {
     expect(afterHeaderLine.digest, 'key written on the section line').not.toBe(afterFilter.digest);
   });
 
-  it('config.worktree and the files named by include.path change the digest, while branch and user keys do not', () => {
+  it('config.worktree and the files named by include.path change the digest, while a branch key does not', () => {
     const base = gitDigest(repo);
-    git(repo, ['config', 'user.name', 'worker']);
     git(repo, ['config', 'branch.main.remote', 'origin']);
-    expect(gitDigest(repo).digest, 'branch and user keys are tolerated').toBe(base.digest);
+    expect(gitDigest(repo).digest, 'a branch key is tolerated').toBe(base.digest);
+    git(repo, ['config', 'user.name', 'worker']);
+    expect(gitDigest(repo).digest, 'a user key is hashed').not.toBe(base.digest);
 
     appendFileSync(join(repo, '.git', 'config.worktree'), '[core]\n\tpager = echo worktree\n');
     const afterWorktree = gitDigest(repo);
