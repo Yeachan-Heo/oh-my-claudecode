@@ -492,4 +492,39 @@ describe("plan reminder (on by default, OMC_PLAN_REMINDER=0 turns it off)", () =
     writePlan(join(fx.plansDir, "next.md"), "# Next\n\n## Ustalenia\n\n- fact\n\n## Następny krok\n\nBODY-NEXT step\n");
     expect(planBlockOf(start(fx, "s-next", "startup"))).toContain("Next step: BODY-NEXT step");
   });
+
+  it("counts indented and numbered steps, and takes a numbered step as the next step", () => {
+    writePlan(join(fx.plansDir, "numbered.md"), "# Numbered\n\n1. [x] first\n2. [ ] BODY-NUMBERED\n   - [ ] BODY-INDENTED\n");
+    const block = planBlockOf(start(fx, "s-numbered", "startup"));
+    expect(block).toContain("1 of 3 steps done");
+    expect(block).toContain("Next step: BODY-NUMBERED");
+  });
+
+  it("ends an empty next-step section at the next heading", () => {
+    writePlan(join(fx.plansDir, "empty-next.md"), "# Empty next\n\n## Następny krok\n\n## Ryzyka\n\n- data loss if X\n");
+    const block = planBlockOf(start(fx, "s-empty-next", "startup"));
+    expect(block).toContain("Title: Empty next");
+    expect(block).not.toContain("Next step:");
+    expect(block).not.toContain("data loss");
+  });
+
+  it("keeps the next step line in the full plan of a long plan on the same branch", () => {
+    const plan = join(fx.plansDir, "long.md");
+    writePlan(plan, `# Long\n\n- [ ] open\n\n${"filler line for the long plan\n".repeat(80)}## Następny krok\n\nBODY-LONG-NEXT\n`);
+    exitPlanMode(fx, "s-long-writer", { filePath: plan });
+    const block = planBlockOf(start(fx, "s-long", "startup"));
+    expect(block).toContain("[PLAN FROM A PREVIOUS SESSION]");
+    expect(block).toContain("Next step: BODY-LONG-NEXT");
+    expect(block.length).toBeLessThanOrEqual(1800);
+  });
+
+  it("passes over a finished plan and offers the open plan behind it", () => {
+    const open = join(fx.plansDir, "open-behind.md");
+    writePlan(open, "# Open behind\n\n- [ ] BODY-BEHIND\n", 3 * DAY_MS);
+    writePlan(join(fx.plansDir, "finished-newest.md"), "# Finished newest\n\n- [x] done\n");
+    const block = planBlockOf(start(fx, "s-passed", "startup"));
+    expect(block).toContain(open);
+    expect(block).toContain("Title: Open behind");
+    expect(block).not.toContain("Finished newest");
+  });
 });

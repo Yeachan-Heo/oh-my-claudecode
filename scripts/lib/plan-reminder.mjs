@@ -196,62 +196,72 @@ function activeBoulderPlan(directory, omcRoot, realDirs) {
   }
 }
 
-function newestPlanIn(dir, realDirs) {
+// The plan files of a directory, newest first. Only regular files inside a plan directory count.
+function plansIn(dir, realDirs) {
   let names;
   try {
     names = readdirSync(dir);
   } catch {
-    return null;
+    return [];
   }
-  let best = null;
+  const found = [];
   for (const name of names) {
     if (!name.endsWith('.md')) continue;
     const path = join(dir, name);
     if (!isPlanFile(path, realDirs)) continue;
-    let mtimeMs;
     try {
-      mtimeMs = statSync(path).mtimeMs;
+      found.push({ path, mtimeMs: statSync(path).mtimeMs });
     } catch {
-      continue;
+      // The file vanished between the listing and the stat.
     }
-    if (best === null || mtimeMs > best.mtimeMs) best = { path, mtimeMs };
   }
-  return best?.path ?? null;
+  return found.sort((a, b) => b.mtimeMs - a.mtimeMs).map((entry) => entry.path);
 }
 
-// The newest plan of a configured plans directory that lies inside the project. The shared directory is never read here.
-function newestConfiguredPlanInProject(directory, omcRoot, realDirs) {
+// The plans of the configured plans directories that lie inside the project. The shared directory is never read here.
+function configuredPlansInProject(directory, omcRoot, realDirs) {
   const projectPlans = resolve(omcRoot, 'plans');
-  for (const dir of planDirectories(directory, omcRoot)) {
-    if (dir.shared || !isInside(directory, dir.path) || resolve(dir.path) === projectPlans) continue;
-    const path = newestPlanIn(dir.path, realDirs);
-    if (path !== null) return path;
-  }
-  return null;
+  return planDirectories(directory, omcRoot)
+    .filter((dir) => !dir.shared && isInside(directory, dir.path) && resolve(dir.path) !== projectPlans)
+    .flatMap((dir) => plansIn(dir.path, realDirs));
 }
 
-// The sources in order: the active boulder plan, the plan of the last pointer, the newest plan of the project, the newest plan of a
-// configured plans directory inside the project. The deadline is checked between the sources; past it, nothing is offered.
-function findLatestPlan(directory, omcRoot, pointers, deadline) {
+// The sources in order: the active boulder plan, the plans of the pointers (newest first), the project's plans, the plans of a configured
+// plans directory inside the project. The first candidate that is still offered wins: a finished or stale plan is passed over, so an open
+// plan behind it is found. The deadline is checked between candidates; past it, nothing is offered.
+function findLatestPlan(directory, omcRoot, pointers, deadline, maxAgeMs) {
   const realDirs = realPlanDirectories(directory, omcRoot);
-  const lastPointed = pointers.findLast((entry) => isPlanFile(entry.path, realDirs))?.path ?? null;
   const sources = [
-    () => activeBoulderPlan(directory, omcRoot, realDirs),
-    () => lastPointed,
-    () => newestPlanIn(join(omcRoot, 'plans'), realDirs),
-    () => newestConfiguredPlanInProject(directory, omcRoot, realDirs),
+    () => [activeBoulderPlan(directory, omcRoot, realDirs)].filter((path) => path !== null),
+    () => [...new Set(pointers.map((entry) => entry.path).filter((path) => isPlanFile(path, realDirs)).reverse())],
+    () => plansIn(join(omcRoot, 'plans'), realDirs),
+    () => configuredPlansInProject(directory, omcRoot, realDirs),
   ];
   for (const source of sources) {
-    if (Date.now() > deadline) return null;
-    const path = source();
-    if (path !== null) return path;
+    for (const path of source()) {
+      if (Date.now() > deadline) return null;
+      const plan = readOfferablePlan(path, maxAgeMs);
+      if (plan !== null) return plan;
+    }
   }
   return null;
 }
 
+function readOfferablePlan(path, maxAgeMs) {
+  try {
+    const plan = { path, content: readFileSync(path, 'utf-8'), mtimeMs: statSync(path).mtimeMs };
+    return offerable(plan, maxAgeMs) ? plan : null;
+  } catch {
+    return null;
+  }
+}
+
+// A step is a checkbox line, bulleted, numbered or indented.
+const STEP_PREFIX = /^\s*(?:[-*]|\d+[.)])\s*/;
+
 function countSteps(content) {
-  const unchecked = content.match(/^[-*]\s*\[\s*\]/gm)?.length ?? 0;
-  const checked = content.match(/^[-*]\s*\[[xX]\]/gm)?.length ?? 0;
+  const unchecked = content.match(/^\s*(?:[-*]|\d+[.)])\s*\[\s*\]/gm)?.length ?? 0;
+  const checked = content.match(/^\s*(?:[-*]|\d+[.)])\s*\[[xX]\]/gm)?.length ?? 0;
   return { total: unchecked + checked, completed: checked };
 }
 
@@ -263,8 +273,8 @@ function planTitle(content, path) {
 
 const escapeEnvelope = (text) => text.replaceAll('</session-restore', '<\\/session-restore');
 
-// The age in hours; with `clock`, the modification time as well (the clear pointer). The short forms keep the age only, to fit 200 characters.
-function modifiedLine(mtimeMs, progress, clock = false) {
+// The age in hours and the steps done.
+function modifiedLine(mtimeMs, progress) {
   const hours = Math.floor(Math.max(0, Date.now() - mtimeMs) / HOUR_MS);
   const steps = progress.total > 0 ? `, ${progress.completed} of ${progress.total} steps done` : '';
   return `Modified: ${hours} h ago${steps}`;
@@ -275,10 +285,12 @@ function nextStepOf(content) {
   const lines = content.split('\n');
   const heading = lines.findIndex((line) => /^#{1,6}\s+Następny krok\s*$/.test(line));
   if (heading !== -1) {
-    const line = lines.slice(heading + 1).find((text) => text.trim() !== '' && !/^#{1,6}\s/.test(text));
-    if (line !== undefined) return line.replace(/^[-*]\s*/, '').trim().slice(0, TITLE_MAX_CHARS);
+    for (const text of lines.slice(heading + 1)) {
+      if (/^#{1,6}\s/.test(text)) break;
+      if (text.trim() !== '') return text.replace(STEP_PREFIX, '').trim().slice(0, TITLE_MAX_CHARS);
+    }
   }
-  const open = content.match(/^[-*]\s*\[ \]\s*(.+)$/m);
+  const open = content.match(/^\s*(?:[-*]|\d+[.)])\s*\[ \]\s*(.+)$/m);
   return open ? open[1].trim().slice(0, TITLE_MAX_CHARS) : null;
 }
 
@@ -301,16 +313,17 @@ function summaryText({ path, title, nextStep, mtimeMs, progress }) {
 }
 
 // The plan with its content, up to FULL_MAX_CHARS. A longer plan keeps its headings and its beginning.
-function fullPlanText({ path, content, mtimeMs, progress }) {
+function fullPlanText({ path, content, mtimeMs, progress, nextStep }) {
   const head = [
     '<session-restore kind="plan">',
     '',
     '[PLAN FROM A PREVIOUS SESSION]',
     `Plan file: ${escapeEnvelope(path)}`,
+    nextStep === null ? null : `Next step: ${escapeEnvelope(nextStep)}`,
     modifiedLine(mtimeMs, progress),
     '',
     '',
-  ].join('\n');
+  ].filter((line) => line !== null).join('\n');
   const tail = `\n\n${FULL_CLOSING}\n</session-restore>`;
   const available = FULL_MAX_CHARS - head.length - tail.length;
   if (available <= 0) return null;
@@ -323,19 +336,26 @@ function fullPlanText({ path, content, mtimeMs, progress }) {
   return `${head}${body}${tail}`;
 }
 
-// The start texts of a plan. A plan older than maxAgeMs and a finished plan give nothing. The full plan is offered only when the plan was
-// written on the current branch and has open steps; otherwise the summary alone.
-function planTexts(plan, { sameBranch, maxAgeMs }) {
-  if (Date.now() - plan.mtimeMs > maxAgeMs) return { full: null, short: null };
+// A plan older than maxAgeMs, and a finished plan, is not offered.
+function offerable(plan, maxAgeMs) {
+  if (Date.now() - plan.mtimeMs > maxAgeMs) return false;
   const progress = countSteps(plan.content);
-  if (progress.total > 0 && progress.completed === progress.total) return { full: null, short: null };
+  return !(progress.total > 0 && progress.completed === progress.total);
+}
+
+// The start texts of a plan. The full plan is offered only when the plan was written on the current branch and has open steps;
+// otherwise the summary alone.
+function planTexts(plan, { sameBranch, maxAgeMs }) {
+  if (!offerable(plan, maxAgeMs)) return { full: null, short: null };
+  const progress = countSteps(plan.content);
   const open = progress.completed < progress.total;
+  const nextStep = nextStepOf(plan.content);
   return {
-    full: sameBranch && open ? fullPlanText({ ...plan, progress }) : null,
+    full: sameBranch && open ? fullPlanText({ ...plan, progress, nextStep }) : null,
     short: summaryText({
       path: plan.path,
       title: planTitle(plan.content, plan.path),
-      nextStep: nextStepOf(plan.content),
+      nextStep,
       mtimeMs: plan.mtimeMs,
       progress,
     }),
@@ -376,25 +396,20 @@ export function preparePlanReminder({ directory, omcRoot, data, env }) {
   if (!SAFE_SESSION_ID_PATTERN.test(sessionId) || existsSync(remindedMarkerPath(omcRoot, sessionId))) return null;
 
   const pointers = readPointerEntries(omcRoot);
-  const path = findLatestPlan(directory, omcRoot, pointers, Date.now() + SOURCE_DEADLINE_MS);
-  if (path === null) return null;
+  const maxAgeMs = source === 'clear' ? clearWindowMs(env) : STALE_PLAN_MS;
+  const plan = findLatestPlan(directory, omcRoot, pointers, Date.now() + SOURCE_DEADLINE_MS, maxAgeMs);
+  if (plan === null) return null;
   // A plan that the same session wrote is not offered back to it.
-  const writer = pointers.findLast((entry) => entry.path === path);
+  const writer = pointers.findLast((entry) => entry.path === plan.path);
   if (writer?.session_id && writer.session_id === sessionId) return null;
 
-  let plan;
-  try {
-    plan = { path, content: readFileSync(path, 'utf-8'), mtimeMs: statSync(path).mtimeMs };
-  } catch {
-    return null;
-  }
   const sameBranch = writer?.branch != null && writer.branch === checkoutBranch(directory);
-  const texts = planTexts(plan, { sameBranch, maxAgeMs: source === 'clear' ? clearWindowMs(env) : STALE_PLAN_MS });
+  const texts = planTexts(plan, { sameBranch, maxAgeMs });
   if (texts.full === null && texts.short === null) return null;
   return {
     id: 'plan-reminder',
     full: texts.full,
     short: texts.short,
-    commit: () => commitPlanReminder(omcRoot, sessionId, path),
+    commit: () => commitPlanReminder(omcRoot, sessionId, plan.path),
   };
 }
