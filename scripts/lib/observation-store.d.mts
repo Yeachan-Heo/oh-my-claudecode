@@ -92,3 +92,14 @@ export function insertObservation(
   ts: number,
   observation: { type: string; title: string; narrative?: string; files?: string; concepts?: string },
 ): number;
+
+/** Cleans text before it is stored: private blocks are removed, then credentials are masked. */
+export function sanitizeText(text: unknown): string;
+
+/** Stores one summary (its text is cleaned first) and returns its row id. */
+export function insertSummary(
+  db: EventsDb,
+  session: string,
+  ts: number,
+  summary: { investigated: string; learned: string; completed: string; notes: string },
+): number;
