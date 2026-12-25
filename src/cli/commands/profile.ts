@@ -71,7 +71,7 @@ const RESERVED_ALIAS_NAMES = new Set(['omc', 'claude', 'node', 'git']);
 
 // Settings keys (env names, in particular) that hold secrets; export removes them. A name ends in one of
 // these words, or has TOKEN, SECRET or PASSWORD as a whole part (AWS_BEARER_TOKEN_BEDROCK). MAX_OUTPUT_TOKENS does not match.
-const SECRET_KEY_PATTERN = /(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|AUTH|HEADERS)$|(?:^|[_-])(?:TOKEN|SECRET|PASSWORD|PASSWD)(?:[_-]|$)/i;
+const SECRET_KEY_PATTERN = /(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|AUTH|HEADERS)$|(?:^|[_-])(?:TOKEN|SECRET|PASSWORD|PASSWD|WEBHOOK|DSN|PAT|COOKIE)(?:[_-]|$)/i;
 
 // Temp files of OMC's atomic writes are `.<file>.tmp.<uuid>` (src/lib/atomic-write.ts, scripts/lib/atomic-write.mjs).
 // `..credentials.json.tmp.<uuid>` and `.settings.json.tmp.<uuid>` hold the same secrets as their originals, and the
@@ -326,6 +326,36 @@ function listProfiles(root: string): string[] {
 }
 
 /**
+ * True for a hook command that carries a credential: an authorization header, a bearer token, or an assignment to a
+ * variable whose name matches SECRET_KEY_PATTERN.
+ */
+function hasSecretInCommand(command: string): boolean {
+  if (/authorization\s*:|\bbearer\s+\S/i.test(command)) return true;
+  for (const match of command.matchAll(/([A-Za-z_][A-Za-z0-9_]*)=/g)) {
+    if (SECRET_KEY_PATTERN.test(match[1])) return true;
+  }
+  return false;
+}
+
+/**
+ * Drops the hook entries whose command carries a credential. Only the whole entry can be removed safely: the command
+ * text is not parsed to find the part that is secret.
+ */
+function redactHookCommands(settings: Record<string, unknown>): void {
+  const hooks = settings.hooks;
+  if (!isJsonObject(hooks)) return;
+  for (const groups of Object.values(hooks)) {
+    if (!Array.isArray(groups)) continue;
+    for (const group of groups) {
+      if (!isJsonObject(group) || !Array.isArray(group.hooks)) continue;
+      group.hooks = group.hooks.filter(
+        (hook: unknown) => !(isJsonObject(hook) && typeof hook.command === 'string' && hasSecretInCommand(hook.command)),
+      );
+    }
+  }
+}
+
+/**
  * Removes secret env values and apiKeyHelper from a staged settings file. A file
  * that is not a JSON object cannot be checked, so it is left out of the archive.
  */
@@ -337,6 +367,7 @@ function redactSettings(file: string): void {
     return;
   }
   delete settings.apiKeyHelper;
+  redactHookCommands(settings);
   const env = settings.env;
   if (isJsonObject(env)) {
     for (const key of Object.keys(env)) {
