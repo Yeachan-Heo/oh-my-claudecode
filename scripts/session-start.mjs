@@ -2454,7 +2454,7 @@ async function main() {
     // InstructionsLoaded journal of this session (scripts/instructions-loaded-journal.mjs). Without it the injectors
     // inject as before.
     // The rules the injectors already put into the context (the injected-rules state) are gone with the compaction too: clear it,
-    // or Cursor and Copilot rules are never injected again in this session (D194-N2).
+    // or Cursor and Copilot rules are never injected again in this session.
     if (data.source === 'compact' && sessionId) {
       try {
         const { clearInstructionsLoaded, clearInjectedRules } = await import(
