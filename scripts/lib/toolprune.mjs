@@ -9,9 +9,13 @@
  * Every function here reads and writes files only; the hook and the CLI decide when to call them.
  */
 
-import { mkdirSync, readFileSync, readlinkSync, renameSync, rmSync, writeFileSync, existsSync, unlinkSync } from 'fs';
-import { dirname, join } from 'path';
+import { mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, existsSync, unlinkSync } from 'fs';
+import { execFileSync } from 'child_process';
+import { createHash } from 'crypto';
+import { homedir } from 'os';
+import { dirname, join, resolve } from 'path';
 import { getClaudeConfigDir } from './config-dir.mjs';
+import { anchoredOmcRootSync, projectOwnOmcStatePath } from './state-root.mjs';
 
 export const TOOLPRUNE_MCP_PREFIX = 'mcp__plugin_oh-my-claudecode_t__';
 
@@ -22,7 +26,7 @@ const BUILTIN_CANDIDATES = ['NotebookEdit'];
 // MCP tools of the OMC server (src/mcp/tool-registry.ts) that no skill, agent, command or AGENTS.md names. A parity test checks
 // that every registry tool is either a candidate or in MCP_NEVER_PRUNED.
 const MCP_CANDIDATES = [
-  'lsp_prepare_rename', 'lsp_rename', 'lsp_code_actions', 'lsp_code_action_resolve',
+  'lsp_prepare_rename', 'lsp_code_actions', 'lsp_code_action_resolve',
   'shared_memory_write', 'shared_memory_read', 'shared_memory_list', 'shared_memory_delete', 'shared_memory_cleanup',
   'deepinit_manifest',
 ];
@@ -32,7 +36,7 @@ const MCP_CANDIDATES = [
 // skill-loader tools that mode lifecycles depend on. The task list tool is never pruned too.
 const MCP_NEVER_PRUNED = [
   'lsp_hover', 'lsp_goto_definition', 'lsp_find_references', 'lsp_document_symbols', 'lsp_workspace_symbols', 'lsp_diagnostics',
-  'lsp_diagnostics_directory', 'lsp_servers', 'ast_grep_search', 'ast_grep_replace', 'python_repl',
+  'lsp_diagnostics_directory', 'lsp_servers', 'lsp_rename', 'ast_grep_search', 'ast_grep_replace', 'python_repl',
   'state_read', 'state_write', 'state_clear', 'state_list_active', 'state_get_status', 'state_migrate_non_git',
   'notepad_read', 'notepad_write_priority', 'notepad_write_working', 'notepad_write_manual', 'notepad_prune', 'notepad_stats',
   'project_memory_read', 'project_memory_write', 'project_memory_add_note', 'project_memory_add_directive',
@@ -59,7 +63,72 @@ function canonicalToolName(name) {
 }
 
 const SETTINGS_RELATIVE = join('.claude', 'settings.local.json');
-const STATE_RELATIVE = join('.omc', 'state', 'toolprune.json');
+
+// The names that restore may print: the candidates, and lsp_rename, a candidate of older versions. Restore names them and never
+// removes a rule for being one of them.
+const KNOWN_TOOLPRUNE_NAMES = [...TOOLPRUNE_CANDIDATES, `${TOOLPRUNE_MCP_PREFIX}lsp_rename`];
+
+/**
+ * The file that records the deny rules this module added for one project. It sits under the state root: the anchored .omc root
+ * inside git or a workspace, which several projects of that repository or workspace share, otherwise the project's own .omc. The
+ * file name is the hash of the project's real path, so each project has its own record under that root.
+ */
+export function toolPruneRecordPath(projectDir) {
+  let real;
+  try {
+    real = realpathSync.native(projectDir);
+  } catch {
+    real = resolve(projectDir);
+  }
+  const key = createHash('sha256').update(real).digest('hex');
+  return join(anchoredOmcRootSync(projectDir) ?? join(projectDir, '.omc'), 'state', 'toolprune', `${key}.json`);
+}
+
+function realpathOr(path) {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+}
+
+// The nearest ancestor with a .omc-workspace file, stopping before the home directory.
+function workspaceRootOf(start) {
+  const home = resolve(homedir());
+  let cursor = start;
+  while (cursor !== home) {
+    if (existsSync(join(cursor, '.omc-workspace'))) return cursor;
+    const parent = dirname(cursor);
+    if (parent === cursor) return null;
+    cursor = parent;
+  }
+  return null;
+}
+
+/**
+ * The project a directory belongs to: its workspace root, else its git top level, else the directory itself. The state
+ * file, the settings file and the session statistics all use this one root, so a session run from a subdirectory of a
+ * repository reads and writes the repository's entries.
+ */
+function projectRootOf(directory) {
+  // A missing or non-text directory falls back to the process directory, as the hooks do for their own input.
+  const start = realpathOr(resolve(typeof directory === 'string' && directory !== '' ? directory : process.cwd()));
+  const workspace = workspaceRootOf(start);
+  if (workspace) return realpathOr(workspace);
+  const env = { ...process.env };
+  delete env.GIT_DIR;
+  delete env.GIT_WORK_TREE;
+  delete env.GIT_INDEX_FILE;
+  try {
+    const top = execFileSync('git', ['rev-parse', '--show-toplevel'], {
+      cwd: start, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 5000, env,
+    }).trim();
+    if (top) return realpathOr(top);
+  } catch {
+    // Not a git repository: the directory is the project.
+  }
+  return start;
+}
 
 function isRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -75,13 +144,34 @@ export function toolPruneMode(env = process.env) {
   return value === 'propose' || value === 'apply' ? value : 'off';
 }
 
-/**
- * The project key that a session's statistics and deny rules belong to: CLAUDE_PROJECT_DIR when Claude Code sets it (hooks), else the
- * working directory of the Claude Code process (CLAUDE_PID, see claudeProcessDir), else `directory`. The Bash tool gets CLAUDE_PID but
- * not CLAUDE_PROJECT_DIR, and a `cd` moves the directory of a call but not the one of that process.
- */
+// The directory the session started in: CLAUDE_PROJECT_DIR when Claude Code sets it (hooks), else the working directory of the
+// Claude Code process (CLAUDE_PID, see claudeProcessDir), else `directory`. The Bash tool gets CLAUDE_PID but not
+// CLAUDE_PROJECT_DIR, and a `cd` moves the directory of a call but not the one of that process.
+function sessionStartDir(directory, env) {
+  const start = env.CLAUDE_PROJECT_DIR || claudeProcessDir(env) || directory;
+  return typeof start === 'string' && start !== '' ? start : process.cwd();
+}
+
+/** The project key of the session statistics: the project root (see projectRootOf) of the session start directory. */
 export function toolPruneProjectKey(directory, env = process.env) {
-  return env.CLAUDE_PROJECT_DIR || claudeProcessDir(env) || directory;
+  return projectRootOf(sessionStartDir(directory, env));
+}
+
+/**
+ * The directory whose .claude/settings.local.json holds the rules of this session: the session start directory itself, not its project root. Claude Code reads the project settings of the directory it started in, so a
+ * rule written to a workspace or repository root above it would not reach the session.
+ */
+export function toolPruneSettingsDir(directory, env = process.env) {
+  return realpathOr(resolve(sessionStartDir(directory, env)));
+}
+
+/**
+ * The directories where restore looks for the rules this module added: the settings directory, and its project root, where
+ * earlier versions wrote them.
+ */
+export function toolPruneRestoreDirs(directory, env = process.env) {
+  const settingsDir = toolPruneSettingsDir(directory, env);
+  return [...new Set([settingsDir, projectRootOf(settingsDir)])];
 }
 
 // The working directory of the Claude Code process named by CLAUDE_PID (Linux procfs only); null when it is not known.
@@ -127,16 +217,20 @@ function activityOf(session) {
 }
 
 /**
- * Candidates no one of the newest `sessions` qualifying sessions of the project used. A session qualifies with at least
- * `minCalls` calls. Fewer qualifying sessions than `sessions` proposes nothing.
+ * Candidates that no session of the project used since the oldest of the newest `sessions` qualifying sessions. A session
+ * qualifies with at least `minCalls` calls; the calls only decide whether there are enough qualifying sessions, so a short
+ * session newer than that window still counts as use. Fewer qualifying sessions than `sessions` proposes nothing.
  */
 export function proposeTools(stats, project, { sessions, minCalls }) {
-  const qualifying = projectSessions(stats, project)
+  const newestFirst = projectSessions(stats, project);
+  const qualifying = newestFirst
     .filter((session) => Number(session.total_calls || 0) >= minCalls)
     .slice(0, sessions);
   if (qualifying.length < sessions) return [];
+  const windowStart = activityOf(qualifying[qualifying.length - 1]);
   const used = new Set();
-  for (const session of qualifying) {
+  for (const session of newestFirst) {
+    if (activityOf(session) < windowStart) break;
     for (const [name, count] of Object.entries(session.tool_counts ?? {})) {
       if (Number(count) > 0) used.add(canonicalToolName(name));
     }
@@ -190,19 +284,60 @@ function readSettings(projectDir) {
   return { ok: true, settings, deny };
 }
 
-// The deny rules this module added in the project. A broken file is refused, because it would not know which rules are its own.
+// The deny rules this module added in the project, as the record under the state root lists them. A broken record is refused,
+// because it would not know which rules are its own.
 function readOwned(projectDir) {
-  const path = join(projectDir, STATE_RELATIVE);
-  if (!existsSync(path)) return { ok: true, tools: [] };
+  const tools = readRecordFile(toolPruneRecordPath(projectDir));
+  if (tools === null) return { ok: false, message: 'the tool pruning record is not readable; nothing was changed' };
+  return { ok: true, tools };
+}
+
+// The tools that one record file lists: [] when there is no file, null when the file is not a record.
+function readRecordFile(path) {
+  if (!existsSync(path)) return [];
   try {
     const state = JSON.parse(readFileSync(path, 'utf8'));
-    if (isRecord(state) && Array.isArray(state.tools) && state.tools.every((rule) => typeof rule === 'string')) {
-      return { ok: true, tools: state.tools };
-    }
+    if (isRecord(state) && Array.isArray(state.tools) && state.tools.every((rule) => typeof rule === 'string')) return state.tools;
   } catch {
-    // Handled below with the same message.
+    // Not valid JSON: the caller refuses.
   }
-  return { ok: false, message: `${STATE_RELATIVE} is not readable; nothing was changed` };
+  return null;
+}
+
+const isKnownName = (rule) => KNOWN_TOOLPRUNE_NAMES.includes(rule);
+
+// The known names that a file an older version wrote at <project>/.omc/state/toolprune.json lists. The file is only read: its content is
+// untrusted, so the result holds this module's own names that the file matches, never text from the file. A file that is not a regular
+// file, is larger than 1 MiB or is not a record names nothing.
+const OLDER_RECORD_MAX_BYTES = 1024 * 1024;
+
+function olderRecordNames(projectDir) {
+  const path = projectOwnOmcStatePath(projectDir, 'toolprune.json');
+  try {
+    const info = statSync(path);
+    if (!info.isFile() || info.size > OLDER_RECORD_MAX_BYTES) return [];
+    const state = JSON.parse(readFileSync(path, 'utf8'));
+    if (!isRecord(state) || !Array.isArray(state.tools)) return [];
+    return KNOWN_TOOLPRUNE_NAMES.filter((name) => state.tools.includes(name));
+  } catch {
+    return [];
+  }
+}
+
+// Forgets the record under the state root, once its rules are restored.
+function forgetRecord(projectDir) {
+  rmSync(toolPruneRecordPath(projectDir), { force: true });
+}
+
+// Puts the ownership file back as it was before the failed call (removed when it did not exist), so a rule the user writes
+// later is not taken for one of this module's own.
+function restoreOwnershipFile(path, previous) {
+  try {
+    if (previous === null) rmSync(path, { force: true });
+    else writeFileAtomic(path, previous);
+  } catch {
+    // The settings error is reported by the caller; a stale ownership file only delays the removal of a rule.
+  }
 }
 
 /**
@@ -218,37 +353,75 @@ export function applyTools(projectDir, tools) {
     const existing = new Set(current.deny);
     const added = [...new Set(tools)].filter((tool) => !existing.has(tool));
     if (added.length === 0) return { ok: true, added };
-    const settings = { ...current.settings, permissions: { ...(current.settings.permissions ?? {}), deny: [...current.deny, ...added] } };
-    writeFileAtomic(join(projectDir, SETTINGS_RELATIVE), `${JSON.stringify(settings, null, 2)}\n`);
+    // The ownership file goes first: if the settings write then fails, restore still finds the rules it owns.
+    const ownPath = toolPruneRecordPath(projectDir);
+    const previousOwn = existsSync(ownPath) ? readFileSync(ownPath, 'utf8') : null;
     const ownTools = [...new Set([...owned.tools, ...added])];
-    writeFileAtomic(join(projectDir, STATE_RELATIVE), `${JSON.stringify({ schemaVersion: 1, tools: ownTools }, null, 2)}\n`);
+    writeFileAtomic(ownPath, `${JSON.stringify({ schemaVersion: 1, tools: ownTools }, null, 2)}\n`);
+    const settings = { ...current.settings, permissions: { ...(current.settings.permissions ?? {}), deny: [...current.deny, ...added] } };
+    try {
+      writeFileAtomic(join(projectDir, SETTINGS_RELATIVE), `${JSON.stringify(settings, null, 2)}\n`);
+    } catch (error) {
+      restoreOwnershipFile(ownPath, previousOwn);
+      throw error;
+    }
     return { ok: true, added };
   } catch (error) {
     return { ok: false, message: `tool pruning could not write the project settings: ${error.code ?? 'error'}` };
   }
 }
 
-/** Removes only the deny rules this module added, then forgets them. Rules the user wrote stay. */
-export function restoreTools(projectDir) {
+/**
+ * Removes only the deny rules this module added, then forgets them, in each directory given (or the one directory). Rules the
+ * user wrote stay. The older project file is only read: `legacy` names the known rules it lists that the settings still deny,
+ * and restore removes none of them. With no record at all, `unrecorded` names the known rules the settings deny (apart from
+ * `legacy`): restore cannot tell them from the user's own.
+ * Returns { ok, removed, unrecorded, legacy }, or { ok: false, message, removed, unrecorded, legacy } at the first directory that
+ * cannot be restored: removed holds the rules taken out of the directories before it, and the message names that directory.
+ */
+export function restoreTools(projectDirs) {
+  const dirs = Array.isArray(projectDirs) ? projectDirs : [projectDirs];
+  // Sets: a rule that two directories both hold is named once.
+  const removed = new Set();
+  const unrecorded = new Set();
+  const legacy = new Set();
+  for (const projectDir of dirs) {
+    const result = restoreToolsIn(projectDir);
+    if (!result.ok) {
+      return { ok: false, message: `${projectDir}: ${result.message}`, removed: [...removed, ...(result.removed ?? [])], unrecorded: [...unrecorded], legacy: [...legacy] };
+    }
+    for (const rule of result.removed) removed.add(rule);
+    for (const rule of result.unrecorded) unrecorded.add(rule);
+    for (const rule of result.legacy) legacy.add(rule);
+  }
+  return { ok: true, removed: [...removed], unrecorded: [...unrecorded], legacy: [...legacy] };
+}
+
+function restoreToolsIn(projectDir) {
   try {
     const owned = readOwned(projectDir);
-    if (!owned.ok) return owned;
+    if (!owned.ok) return { ...owned, removed: [] };
+    const older = olderRecordNames(projectDir);
     if (owned.tools.length === 0) {
-      rmSync(join(projectDir, STATE_RELATIVE), { force: true });
-      return { ok: true, removed: [] };
+      const settings = readSettings(projectDir);
+      forgetRecord(projectDir);
+      const deny = settings.ok ? settings.deny : [];
+      const legacy = older.filter((rule) => deny.includes(rule));
+      return { ok: true, removed: [], unrecorded: deny.filter((rule) => isKnownName(rule) && !legacy.includes(rule)), legacy };
     }
     const current = readSettings(projectDir);
-    if (!current.ok) return current;
+    if (!current.ok) return { ...current, removed: [] };
     const removed = current.deny.filter((rule) => owned.tools.includes(rule));
+    let deny = current.deny;
     if (removed.length > 0) {
-      const deny = current.deny.filter((rule) => !owned.tools.includes(rule));
+      deny = current.deny.filter((rule) => !owned.tools.includes(rule));
       const settings = { ...current.settings, permissions: { ...current.settings.permissions, deny } };
       writeFileAtomic(join(projectDir, SETTINGS_RELATIVE), `${JSON.stringify(settings, null, 2)}\n`);
     }
-    rmSync(join(projectDir, STATE_RELATIVE), { force: true });
-    return { ok: true, removed };
+    forgetRecord(projectDir);
+    return { ok: true, removed, unrecorded: [], legacy: older.filter((rule) => deny.includes(rule)) };
   } catch (error) {
-    return { ok: false, message: `tool pruning could not write the project settings: ${error.code ?? 'error'}` };
+    return { ok: false, message: `tool pruning could not write the project settings: ${error.code ?? 'error'}`, removed: [] };
   }
 }
 
@@ -256,15 +429,15 @@ export function restoreTools(projectDir) {
  * SessionStart: in mode apply, write the proposal when the project has been quiet for the window. Returns the one-line
  * notice for the session start, or null when nothing was written or the mode is not apply.
  */
-export function applyToolPruneAtSessionStart(projectDir, { env = process.env, statsFile, nowSec } = {}) {
+export function applyToolPruneAtSessionStart(directory, { env = process.env, statsFile, nowSec } = {}) {
   if (toolPruneMode(env) !== 'apply') return null;
-  const project = toolPruneProjectKey(projectDir, env);
+  const project = toolPruneProjectKey(directory, env);
   const thresholds = toolPruneThresholds(env);
   const stats = readStats(statsFile);
   if (!quietCheck(stats, project, { quietMinutes: thresholds.quietMinutes, nowSec }).ok) return null;
   const proposal = proposeTools(stats, project, thresholds);
   if (proposal.length === 0) return null;
-  const result = applyTools(project, proposal);
+  const result = applyTools(toolPruneSettingsDir(directory, env), proposal);
   if (!result.ok || result.added.length === 0) return null;
   return `[OMC] Tool pruning removed ${result.added.length} unused tool(s) from permissions.deny in .claude/settings.local.json. Undo with: omc toolprune restore (keep it undone by unsetting OMC_TOOLPRUNE)`;
 }

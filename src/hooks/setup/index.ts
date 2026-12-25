@@ -10,7 +10,6 @@
 import { existsSync, mkdirSync, readdirSync, statSync, lstatSync, unlinkSync, readFileSync, readlinkSync, writeFileSync, appendFileSync, symlinkSync, copyFileSync, renameSync } from 'fs';
 import { join } from 'path';
 
-import { registerBeadsContext } from '../beads-context/index.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { SESSION_END_MODE_STATE_FILES } from '../../lib/mode-names.js';
@@ -288,13 +287,6 @@ export async function processSetupInit(input: SetupInput): Promise<HookOutput> {
     result.errors.push(err instanceof Error ? err.message : String(err));
   }
 
-  // Register beads context if configured
-  try {
-    registerBeadsContext(input.session_id);
-  } catch {
-    // Silently fail - beads context is optional
-  }
-
   const context = [
     `OMC initialized:`,
     `- ${result.directories_created.length} directories created`,
@@ -355,6 +347,11 @@ export function pruneOldStateFiles(directory: string, maxAgeDays: number = DEFAU
 
         // Check file age
         if (stats.mtimeMs < cutoffTime) {
+          // Persistent user preferences are not runtime state; age-based pruning must not reset them.
+          if (file === 'work-context.json') {
+            continue;
+          }
+
           // Only JSON state files are pruned. SQLite databases and lock files
           // (e.g. .state-mutation-locks.db) may be in use and are never deleted here.
           if (!file.endsWith('.json')) {

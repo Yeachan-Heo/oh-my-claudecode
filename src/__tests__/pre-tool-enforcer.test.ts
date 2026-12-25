@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -54,6 +54,7 @@ function runPreToolEnforcerWithEnv(
       // threshold cannot mask the gate these tests assert on.
       OMC_READ_BUDGET: '',
       OMC_READ_BUDGET_MAX_LINES: '',
+      CLAUDE_CODE_MANAGED_SETTINGS_PATH: '',
       OMC_ROUTING_FORCE_INHERIT: '',
       OMC_SUBAGENT_MODEL: '',
       CLAUDE_MODEL: '',
@@ -2556,6 +2557,46 @@ describe('pre-tool-enforcer agents.<name>.model injection (issue #3242)', () => 
     expect(updatedModel(output)).toBe('opus');
   });
 
+  it('injects the model of the profile selected by OMC_MODEL_PROFILE', () => {
+    writeUserConfig('{ "modelProfiles": { "eco": { "agents": { "executor": { "model": "haiku" } } } } }');
+    const output = run(
+      {
+        tool_name: 'Agent',
+        toolInput: { subagent_type: 'executor', prompt: 'x', description: 'd' },
+        session_id: 'session-profile-env',
+      },
+      { OMC_MODEL_PROFILE: 'eco' },
+    );
+    expect(updatedModel(output)).toBe('haiku');
+  });
+
+  it('falls back to the agents override when OMC_MODEL_PROFILE names no profile', () => {
+    writeUserConfig('{ "agents": { "executor": { "model": "opus" } }, "modelProfiles": { "eco": { "agents": { "executor": { "model": "haiku" } } } } }');
+    const output = run(
+      {
+        tool_name: 'Agent',
+        toolInput: { subagent_type: 'executor', prompt: 'x', description: 'd' },
+        session_id: 'session-profile-unknown',
+      },
+      { OMC_MODEL_PROFILE: 'missing' },
+    );
+    expect(updatedModel(output)).toBe('opus');
+  });
+
+  it('keeps the profile model over the agents override of the project file', () => {
+    writeUserConfig('{ "modelProfiles": { "eco": { "agents": { "executor": { "model": "haiku" } } } } }');
+    writeProjectConfig('{ "agents": { "executor": { "model": "opus" } } }');
+    const output = run(
+      {
+        tool_name: 'Agent',
+        toolInput: { subagent_type: 'executor', prompt: 'x', description: 'd' },
+        session_id: 'session-profile-precedence',
+      },
+      { OMC_MODEL_PROFILE: 'eco' },
+    );
+    expect(updatedModel(output)).toBe('haiku');
+  });
+
   it('does not inject under forceInherit even when an override is configured', () => {
     writeUserConfig('{ "agents": { "explore": { "model": "sonnet" } } }');
     const output = run(
@@ -3356,6 +3397,137 @@ describe('pre-tool-enforcer read budget enforcement (issue #4054)', () => {
     expect(hook.permissionDecision).toBeUndefined();
   });
 
+  it('redirects a full read of a large source file to its skeleton behind OMC_READ_SKELETON', () => {
+    writeReadBudgetConfig({ maxLines: 50, mode: 'deny' });
+    const filePath = join(tempDir, 'big.ts');
+    const lines: string[] = [];
+    for (let f = 1; f <= 40; f++) {
+      lines.push(`export function fn${f}(a: number): number {`);
+      for (let i = 0; i < 72; i++) lines.push(`  const v${i} = a + ${i};`);
+      lines.push('  return a;', '}', '');
+    }
+    const source = `${lines.join('\n')}\n`;
+    writeFileSync(filePath, source);
+
+    const first = hookOutputOf(readFullFile(filePath, 'session-rb-skel', { OMC_READ_SKELETON: '1' }));
+    expect(first.permissionDecision).toBeUndefined();
+    const skeletonPath = String((first.updatedInput as Record<string, unknown>).file_path);
+    expect(skeletonPath).toMatch(/[\\/]skeleton[\\/][0-9a-f]{12}\.ts$/);
+    const skeleton = readFileSync(skeletonPath, 'utf-8');
+    expect(Buffer.byteLength(skeleton, 'utf8')).toBeLessThanOrEqual(Buffer.byteLength(source, 'utf8') / 4);
+    for (let f = 1; f <= 40; f++) {
+      expect(skeleton).toContain(`export function fn${f}(a: number): number {`);
+    }
+
+    const second = hookOutputOf(readFullFile(filePath, 'session-rb-skel', { OMC_READ_SKELETON: '1' }));
+    expect(second.permissionDecision).toBeUndefined();
+    expect(second.updatedInput).toBeDefined();
+  });
+
+  describe('OMC_READ_SKELETON with a file that must not be shown in skeleton form', () => {
+    const skeletonSource = (): string => {
+      const lines: string[] = [];
+      for (let f = 1; f <= 10; f++) {
+        lines.push(`export function fn${f}(a: number): number {`);
+        for (let i = 0; i < 72; i++) lines.push(`  const v${i} = a + ${i};`);
+        lines.push('  return a;', '}', '');
+      }
+      return `${lines.join('\n')}\n`;
+    };
+
+    it('gives no skeleton for a file that a Read deny rule covers, and gates it instead', () => {
+      writeReadBudgetConfig({ maxLines: 50, mode: 'deny' });
+      mkdirSync(join(tempDir, '.claude'), { recursive: true });
+      writeFileSync(join(tempDir, '.claude', 'settings.json'), JSON.stringify({ permissions: { deny: ['Read(big.ts)'] } }));
+      const filePath = join(tempDir, 'big.ts');
+      writeFileSync(filePath, skeletonSource());
+
+      const out = hookOutputOf(readFullFile(filePath, 'session-rb-skel-deny', { OMC_READ_SKELETON: '1' }));
+      expect(out.updatedInput).toBeUndefined();
+      expect(out.permissionDecision).toBe('deny');
+    });
+
+    it('gives no skeleton for a file outside the working directory', () => {
+      writeReadBudgetConfig({ maxLines: 50, mode: 'deny' });
+      const outside = mkdtempSync(join(tmpdir(), 'pre-tool-enforcer-outside-'));
+      try {
+        const filePath = join(outside, 'big.ts');
+        writeFileSync(filePath, skeletonSource());
+
+        const out = hookOutputOf(readFullFile(filePath, 'session-rb-skel-outside', { OMC_READ_SKELETON: '1' }));
+        expect(out.updatedInput).toBeUndefined();
+        expect(out.permissionDecision).toBe('deny');
+      } finally {
+        rmSync(outside, { recursive: true, force: true });
+      }
+    });
+
+    it('gives no skeleton for a file a root settings rule covers when the session works in a subdirectory', () => {
+      const sub = join(tempDir, 'src');
+      mkdirSync(sub, { recursive: true });
+      writeJson(join(sub, '.omc', 'config.json'), { context: { readBudget: { maxLines: 50, mode: 'deny' } } });
+      mkdirSync(join(tempDir, '.claude'), { recursive: true });
+      writeFileSync(join(tempDir, '.claude', 'settings.json'), JSON.stringify({ permissions: { deny: ['Read(src/big.ts)'] } }));
+      const filePath = join(sub, 'big.ts');
+      writeFileSync(filePath, skeletonSource());
+
+      const out = hookOutputOf(
+        runPreToolEnforcerWithEnv(
+          { tool_name: 'Read', toolInput: { file_path: filePath }, cwd: sub, session_id: 'session-rb-skel-sub' },
+          { OMC_READ_SKELETON: '1' },
+        ),
+      );
+      expect(out.updatedInput).toBeUndefined();
+      expect(out.permissionDecision).toBe('deny');
+    });
+
+    it('gives no skeleton while an organization policy source exists, and gates it instead', () => {
+      writeReadBudgetConfig({ maxLines: 50, mode: 'deny' });
+      const configDir = join(tempDir, '.test-home', '.claude');
+      mkdirSync(configDir, { recursive: true });
+      writeFileSync(join(configDir, 'remote-settings.json'), '{}');
+      const filePath = join(tempDir, 'big.ts');
+      writeFileSync(filePath, skeletonSource());
+
+      const out = hookOutputOf(readFullFile(filePath, 'session-rb-skel-org', { OMC_READ_SKELETON: '1' }));
+      expect(out.updatedInput).toBeUndefined();
+      expect(out.permissionDecision).toBe('deny');
+    });
+
+    it('gives no skeleton in auto mode, and gates it instead', () => {
+      writeReadBudgetConfig({ maxLines: 50, mode: 'deny' });
+      const filePath = join(tempDir, 'big.ts');
+      writeFileSync(filePath, skeletonSource());
+
+      const out = hookOutputOf(
+        runPreToolEnforcerWithEnv(
+          { tool_name: 'Read', toolInput: { file_path: filePath }, cwd: tempDir, session_id: 'session-rb-skel-auto', permission_mode: 'auto' },
+          { OMC_READ_SKELETON: '1' },
+        ),
+      );
+      expect(out.updatedInput).toBeUndefined();
+      expect(out.permissionDecision).toBe('deny');
+    });
+
+    it('gives no skeleton in auto mode while an organization policy source exists', () => {
+      writeReadBudgetConfig({ maxLines: 50, mode: 'deny' });
+      const configDir = join(tempDir, '.test-home', '.claude');
+      mkdirSync(configDir, { recursive: true });
+      writeFileSync(join(configDir, 'remote-settings.json'), '{}');
+      const filePath = join(tempDir, 'big.ts');
+      writeFileSync(filePath, skeletonSource());
+
+      const out = hookOutputOf(
+        runPreToolEnforcerWithEnv(
+          { tool_name: 'Read', toolInput: { file_path: filePath }, cwd: tempDir, session_id: 'session-rb-skel-auto-org', permission_mode: 'auto' },
+          { OMC_READ_SKELETON: '1' },
+        ),
+      );
+      expect(out.updatedInput).toBeUndefined();
+      expect(out.permissionDecision).toBe('deny');
+    });
+  });
+
   it('gates a bare cat but allows piped, redirected, and ranged shell reads', () => {
     writeReadBudgetConfig({ maxLines: 50, mode: 'deny' });
     const filePath = writeFileWithLines('big.ts', 400);
@@ -3488,4 +3660,42 @@ describe('pre-tool-enforcer task list status prefix', () => {
 
     expect(advisoryOf(output)).toBe('');
   });
+});
+
+// A Skill call writes skill-active-state.json only for a skill with protection, and the Stop hook blocks only on that file.
+// The retired-name stubs keep no state, so their calls must write nothing.
+describe('pre-tool-enforcer Skill activation for the retired-name stubs', () => {
+  function stateFilesUnder(dir: string): string[] {
+    return readdirSync(dir, { recursive: true, encoding: 'utf-8' }).filter((entry) => entry.endsWith('skill-active-state.json'));
+  }
+
+  // Each activation makes a git repository in the temporary directory; afterEach removes them.
+  const stubProjects: string[] = [];
+  afterEach(() => {
+    for (const dir of stubProjects.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
+
+  function activateSkill(skill: string): string {
+    const project = makeGitTemp('pte-skill-stub-');
+    stubProjects.push(project);
+    runPreToolEnforcer({
+      hook_event_name: 'PreToolUse',
+      tool_name: 'Skill',
+      tool_input: { skill },
+      session_id: 'pte-skill-stub',
+      cwd: project,
+    });
+    return project;
+  }
+
+  it('control: a skill with medium protection writes the active state the Stop hook reads', () => {
+    expect(stateFilesUnder(activateSkill('oh-my-claudecode:plan'))).not.toEqual([]);
+  });
+
+  it.each(['ultrawork', 'ultraqa', 'sciomc', 'writer-memory', 'ccg', 'deep-dive', 'learner', 'mcp-setup', 'merge-readiness', 'omc-reference', 'omc-teams'])(
+    'the %s stub writes no active state',
+    (name) => {
+      expect(stateFilesUnder(activateSkill(`oh-my-claudecode:${name}`))).toEqual([]);
+    },
+  );
 });

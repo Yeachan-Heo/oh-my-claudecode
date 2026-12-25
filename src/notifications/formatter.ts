@@ -118,6 +118,14 @@ export function formatSessionEnd(payload: NotificationPayload): string {
 }
 
 /**
+ * The reply goes into a code block: Telegram parses the message as Markdown and rejects an unmatched _, * or ` (HTTP 400),
+ * and a ``` inside the reply would close the block early. The replacement keeps the length of the text.
+ */
+function fenceSafe(text: string): string {
+  return text.replace(/`{3}/g, "'''");
+}
+
+/**
  * Format session-idle notification message.
  * Sent when Claude stops and no persistent mode is blocking (truly idle).
  */
@@ -133,6 +141,10 @@ export function formatSessionIdle(payload: NotificationPayload): string {
 
   if (payload.modesUsed && payload.modesUsed.length > 0) {
     lines.push(`**Modes:** ${payload.modesUsed.join(", ")}`);
+  }
+
+  if (payload.lastAssistantMessage) {
+    lines.push("", "**Last reply:**", "```", fenceSafe(payload.lastAssistantMessage), "```");
   }
 
   appendTmuxTail(lines, payload);

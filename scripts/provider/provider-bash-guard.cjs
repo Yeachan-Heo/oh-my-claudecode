@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 'use strict';
-// PreToolUse guard (Bash and file tools) of processes that run on an alternative provider. It is the second layer; the first is the provider key in the
+// PreToolUse guard (Bash, Monitor and file tools) of processes that run on an alternative provider. It is the second layer; the first is the provider key in the
 // session env and the `claude` shim in PATH (see lib/settings.cjs).
 // Blocks: (1) commands that start `claude` or its wrappers (the blocked command names from the guard configuration, `omc ask`, `omc team` other than
 // `omc team api`, npx claude-code), also by absolute path and by the path of a versioned binary, and the launcher files of this package (`.cjs`) by name,
@@ -44,6 +44,7 @@ const { homedir } = require('node:os');
 const { lstatSync, readdirSync, readlinkSync, realpathSync } = require('node:fs');
 const { GUARD_BLOCKED } = require('./lib/profile.cjs');
 const { COMMAND_NAMES } = require('./lib/settings.cjs');
+const { configDirOf } = require('./lib/env.cjs');
 
 // ---- configuration: OMC_PROVIDER_GUARD (JSON) from the --settings env block; without it general values ----
 const ESCAPE_RE = (s) => String(s).replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
@@ -55,6 +56,19 @@ const realOf = (p) => { try { return realpathSync(p); } catch { return normalize
 const prefixOf = (p) => (p.endsWith('/') ? p : `${p}/`);
 const reaches = (path, entry) => entry.path === path || entry.path.startsWith(prefixOf(path)) || (entry.inside && path.startsWith(prefixOf(entry.path)));
 const compilePattern = (source) => { try { return new RegExp(source); } catch { return new RegExp(ESCAPE_RE(source)); } };
+// The config directories a guard protects: the default ~/.claude always, and the directory each of CLAUDE_CONFIG_DIR and OMC_CLAUDE_CONFIG_DIR names
+// when it is set (a child whose scrubbed environment has only OMC_CLAUDE_CONFIG_DIR loads that one). A named value resolves as configDirOf resolves it
+// (the rule of scripts/lib/config-dir.mjs), so ~ is the home directory; the value as written is kept too when it differs.
+function protectedConfigDirs(env, home) {
+  const named = ['CLAUDE_CONFIG_DIR', 'OMC_CLAUDE_CONFIG_DIR']
+    .filter((key) => (env[key] ?? '').trim() !== '')
+    .flatMap((key) => {
+      const expanded = configDirOf({ [key]: env[key] }, home);
+      const raw = resolve(env[key]);
+      return raw === expanded ? [expanded] : [expanded, raw];
+    });
+  return [join(home, '.claude'), ...named];
+}
 // Scope: a provider session (OMC_PROVIDER) applies every rule of the executor; an account session (OMC_ACCOUNT_POOL, no OMC_PROVIDER) reads
 // OMC_ACCOUNTS_GUARD and applies only the credential rules (credentialReason, fileReason) and the account backstop (accountBackstop, the last rule of credentialReason). The account session is started by the user or the lead.
 function guardConfig(env = process.env) {
@@ -87,7 +101,7 @@ function guardConfig(env = process.env) {
     ...list(raw.protectedFiles, []).map((path) => ({ path: realOf(path), inside: false })),
     ...list(raw.protectedDirs, []).map((path) => ({ path: realOf(path), inside: true })),
     ...(env.OMC_ACCOUNTS_STATE_DIR ? [{ path: realOf(env.OMC_ACCOUNTS_STATE_DIR), inside: true }] : []),
-    { path: realOf(env.CLAUDE_CONFIG_DIR?.trim() || join((env.HOME || homedir()).replace(/\/+$/, ''), '.claude')), inside: false },
+    ...protectedConfigDirs(env, (env.HOME || homedir()).replace(/\/+$/, '')).map((dir) => ({ path: realOf(dir), inside: false })),
     { path: realOf(join((env.HOME || homedir()).replace(/\/+$/, ''), '.claude.json')), inside: false },
   ] : [];
   const names = [...blocked].map(ESCAPE_RE).join('|');
@@ -1077,7 +1091,7 @@ function accountBackstop(joined) {
   const commands = decodeAnsiC(withoutQuotedHeredocs(joined)).replace(/["'\\]/g, '');
   return programWords(commands).some((w) => BUILT_COMMAND_WORD.test(w)) ? ACCOUNT_BACKSTOP_MESSAGE : null;
 }
-function credentialReason(raw, config) {
+function credentialReason(raw, config, channel = false) {
   const joined = raw.replace(/\\\n/g, '');
   const plain = decodeAnsiC(joined).replace(/["'\\]/g, '');
   if (config.credentials.some((re) => re.test(plain))) return CREDENTIAL_MESSAGE;
@@ -1088,7 +1102,7 @@ function credentialReason(raw, config) {
   if (psEnvironmentHit(plain)) return CREDENTIAL_ENV_MESSAGE; // ps with an option that shows the environment (ps eww, ps e), as in the worker scope
   if (interpreterReadsEnv(decodeAnsiC(joined))) return CREDENTIAL_ENV_MESSAGE; // an interpreter that reads the environment (node -e, python3 -c) is env by another name
   // A glob or a brace in the program position spells a built name (programDenial); the account backstop reads the words of the whole command after the precise reader.
-  return programDenial(plain) || procProcessDenial(plain) || groupPathDenial(plain) || credentialEnvHit(plain, decodeAnsiC(joined)) || accountBackstop(joined);
+  return programDenial(plain) || procProcessDenial(plain) || groupPathDenial(plain) || credentialEnvHit(plain, decodeAnsiC(joined)) || (channel ? null : accountBackstop(joined));
 }
 
 // Returns the reason of a denial (text) or null.
@@ -1096,7 +1110,8 @@ function reason(command, config = guardConfig(), depth = 0) {
   const raw = String(command);
   if (raw.length > MAX_COMMAND_CHARS) return COMMAND_TOO_LONG_MESSAGE; // the length rule first: a long command must not outlast the 10 s limit of the hook
   if (raw.includes('\u0000')) return NUL_MESSAGE; // before the channel exemption too: a NUL byte is refused in every command
-  if (config.scope === 'credentials') return credentialReason(raw, config);
+  // The exact form of the worker channel is exempt from the word backstop only; the credential file and variable rules still apply to it.
+  if (config.scope === 'credentials') return credentialReason(raw, config, depth === 0 && TEAM_API_CHANNEL.test(raw.trim()));
   if (depth > 4) return 'command nesting deeper than the analysis limit of the guard (five nested command bodies); simplify the invocation'; // fail-closed
   const channel = depth === 0 && (TEAM_API_CHANNEL.test(raw.trim()) || plainTmuxCall(raw, config)); // the worker channel and one plain read-only tmux call are exempt from the text rules
   if (depth === 0 && !channel) { const t = tmuxRuleDenial(raw, config); if (t) return t; }
@@ -1186,7 +1201,7 @@ const blockedCommand = (command, config) => reason(command, config) !== null;
 const REDIRECT_WORD = /^\d*(?:<<<|<<|<>|<|>>|>)/;
 const redirectTargetAttached = (word) => { const m = REDIRECT_WORD.exec(word); return Boolean(m) && word.length > m[0].length; };
 const normalizeRedirects = (text) => String(text)
-  .replace(/\d*\s*[<>]\s*&\s*(?:\d+-?|-)(?![\w.-])/g, ' ')
+  .replace(/(?:(?<!\d)\d+)?\s*[<>]\s*&\s*(?:\d+-?|-)(?![\w.-])/g, ' ') // the fd number is read from the start of its digit run only, so a long run of digits is linear
   .replace(/&>>/g, '>>')
   .replace(/&>/g, '>')
   .replace(/>\s*&/g, '>');
@@ -1706,8 +1721,7 @@ function linkedSettingsTargets(configDirs) {
 function writesSupervision(path, home = homedir()) {
   try {
     const forms = pathForms(path, home);
-    const configDirs = [join(home, '.claude')];
-    if (process.env.CLAUDE_CONFIG_DIR) configDirs.push(resolve(process.env.CLAUDE_CONFIG_DIR));
+    const configDirs = protectedConfigDirs(process.env, home).map((dir) => resolve(dir));
     const dirs = configDirs.flatMap(formsOf);
     if (forms.some((p) => isSettingsName(basename(p)) && dirs.includes(dirname(p)))) return true;
     const linkedTargets = linkedSettingsTargets(configDirs);
@@ -2170,6 +2184,9 @@ function writeCommandPathOperands(name, args) {
 }
 // A Bash command that writes to the supervision or to a .git component: a write command (or sed -i) with a protected path among the arguments, or a redirect (>, >>) with a protected target.
 // A heuristic like the parser above: interpreters (python -c, node -e), scripts and variables are not seen.
+// A redirect operator (>, >>, >|, >&, &>, &>>, <>, with an optional fd number) and the word that follows it as its target. It is matched on the output of
+// writeCheckText, which separates >, >> and <> from the words around them (>| and >& read as `> |` and `> &`) and turns a quoted operator into a marker.
+const REDIRECT_TARGET = /(?:<>|>(?:[ \t]*[|&])?)[ \t]*([^\s;&|()<>{}`]+)/g;
 function bashWritesSupervision(command, config = guardConfig(), depth = 0) {
   let text;
   try { text = writeCheckText(command); } catch { return 'shell command nesting deeper than the analysis limit of the guard'; }
@@ -2180,8 +2197,15 @@ function bashWritesSupervision(command, config = guardConfig(), depth = 0) {
     for (const script of scripts) { const nested = bashWritesSupervision(script, config, depth + 1); if (nested) return nested; }
   }
   for (const action of findActionTexts(command)) { const nested = bashWritesSupervision(action, config, depth + 1); if (nested) return nested; }
-  const segments = normalizeRedirects(text).split(/&&|\|\||\$\(|<<<|[;|&\n(){}`]/);
   const isProtected = (x) => writesSupervision(x) || inExtraPaths(x, config);
+  // The target of a redirect is the word after its operator, also when it is glued to the operator (>|path, >&path, 1<>path, 2>path). The split below
+  // cuts at | and &, so the operators are read on the whole text, before the split.
+  for (const [, word] of text.matchAll(REDIRECT_TARGET)) {
+    const target = restoreQuoted(word);
+    if (isProtected(target)) return `write to the supervision configuration (redirect to ${target})`;
+    if (writesGit(target)) return `write to a .git component of the repository (redirect to ${target}); a hook written by the worker would run at the lead's next commit`;
+  }
+  const segments = normalizeRedirects(text).split(/&&|\|\||\$\(|<<<|[;|&\n(){}`]/);
   for (const segment of segments) {
     const t = segment.replace(/^[ \t]+|[ \t]+$/g, '').split(/[ \t]+/).filter(Boolean).map(restoreQuoted);
     if (!t.length) continue;
@@ -2260,6 +2284,8 @@ function gitWriteReason(args) {
 // OMC_TEAM_WORKTREE_PATH for omc team) and the components .git, .claude, .omc in the part of the path under the task directory (an OMC worktree lies under
 // a .claude directory, so a rule on the whole path would block the whole task). Grep/Glob without `path` work in the cwd of the session and pass.
 const FILE_TOOLS = new Set(['Read', 'Edit', 'Write', 'Grep', 'Glob', 'MultiEdit', 'NotebookEdit']);
+// Tools whose `tool_input.command` is a shell command the host runs: Bash, and Monitor (a watch that runs its command the same way). Both get the same command rules.
+const COMMAND_TOOLS = new Set(['Bash', 'Monitor']);
 const FORBIDDEN_COMPONENTS = new Set(['.git', '.claude', '.omc']);
 const underDirectory = (path, dir) => { const s = String(path).replace(/\/+$/, ''); const d = String(dir).replace(/\/+$/, ''); return s === d || s.startsWith(`${d}/`); };
 // The path restriction applies only to executors: the base comes from OMC_PROVIDER_FILE_ROOT (explicit) or OMC_TEAM_WORKTREE_PATH (omc team);
@@ -2308,7 +2334,7 @@ function guardResponse(data, env = process.env) {
     const config = guardConfig(env);
     let w = null;
     let fileRule = false;
-    if (tool === 'Bash') {
+    if (COMMAND_TOOLS.has(tool)) {
       const command = String(input?.tool_input?.command ?? '');
       w = reason(command, config) || (config.scope === 'worker' ? bashWritesSupervision(command, config) : null);
     } else if (FILE_TOOLS.has(tool)) {
