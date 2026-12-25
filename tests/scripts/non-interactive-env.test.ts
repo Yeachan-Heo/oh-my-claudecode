@@ -71,6 +71,17 @@ describe('ensureNonInteractiveEnv', () => {
     expect(lines.slice(1, 6)).toEqual(DEFAULT_LINES);
   });
 
+  it('leaves GIT_EDITOR unset when git has a core.editor, so the configured editor stays in use', () => {
+    const root = tempDir('core-editor');
+    const config = join(root, 'gitconfig');
+    writeFileSync(config, '[core]\n\teditor = vim\n');
+    const file = join(root, 'claude-env');
+    ensureNonInteractiveEnv(file, { PATH: process.env.PATH ?? '', HOME: root, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: config });
+    const text = readFileSync(file, 'utf8');
+    expect(text).not.toContain('GIT_EDITOR=');
+    expect(text).toContain('export GIT_SEQUENCE_EDITOR=false');
+  });
+
   it('does nothing without a file path', () => {
     expect(() => ensureNonInteractiveEnv(undefined, {})).not.toThrow();
     expect(() => ensureNonInteractiveEnv('', {})).not.toThrow();
