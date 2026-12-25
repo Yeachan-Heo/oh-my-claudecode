@@ -20,6 +20,8 @@
 //   guide <section>    prints one section of omc-doctor-guide.md, the details the skill leaves out
 //   secret-scan-hint [dir]  prints the recommendation to add a secret scanner when the repository of dir (the working directory by
 //                      default) shows no trace of one; prints nothing otherwise, and nothing unless OMC_SECRET_HINT=1 (opt-in)
+//   sqlite             the SQLite engine of the full-text and code/semantic indexes (better-sqlite3, or node:sqlite when Node has
+//                      it), and the npm rebuild command for better-sqlite3 in the plugin directory when that binding is missing
 //
 // Everything is plain Node (no shell), so it runs the same on Windows and POSIX. The sections below hold the code
 // the commands share: each of them exists once, here.
@@ -1768,39 +1770,64 @@ const guide = () => {
   );
 };
 
-// == contained-fs native module ==
-// The native module that graph and team commands need (src/graph/runtime/native-contained-fs.ts looks in the same place: native/ of the package
-// this script belongs to). npm builds it in postinstall; a plugin install does not run that, so it can be missing (#5325).
-const containedFs = () => {
+// The directory of the OMC package this script belongs to (the package.json that names oh-my-claude-sisyphus), or null.
+const omcPackageDirectory = () => {
   let directory = path.dirname(fileURLToPath(import.meta.url));
   for (;;) {
     const manifest = path.join(directory, 'package.json');
     if (fs.existsSync(manifest)) {
       try {
         const metadata = JSON.parse(fs.readFileSync(manifest, 'utf8'));
-        if (metadata.name === 'oh-my-claude-sisyphus') {
-          const binary = path.join(directory, 'native', `contained-fs-${process.platform}-${process.arch}.node`);
-          if (fs.existsSync(binary)) {
-            console.log(`contained-fs: present at ${binary}`);
-          } else {
-            console.log(`contained-fs: missing at ${binary}`);
-            // build-contained-fs.mjs builds only on darwin unless --force is given; without it the command exits 0 and builds nothing.
-            const force = process.platform === 'darwin' ? '' : ' --force';
-            console.log(`To build it, run: node "${path.join(directory, 'scripts', 'build-contained-fs.mjs')}"${force}`);
-          }
-          return;
-        }
+        if (metadata.name === 'oh-my-claude-sisyphus') return directory;
       } catch {
         // If we can't parse package.json, continue walking up
       }
     }
     const parent = path.dirname(directory);
-    if (parent === directory) {
-      console.log('contained-fs: unable to locate the OMC package');
-      return;
-    }
+    if (parent === directory) return null;
     directory = parent;
   }
+};
+
+// == contained-fs native module ==
+// The native module that graph and team commands need (src/graph/runtime/native-contained-fs.ts looks in the same place: native/ of the package
+// this script belongs to). npm builds it in postinstall; a plugin install does not run that, so it can be missing (#5325).
+const containedFs = () => {
+  const directory = omcPackageDirectory();
+  if (directory === null) {
+    console.log('contained-fs: unable to locate the OMC package');
+    return;
+  }
+  const binary = path.join(directory, 'native', `contained-fs-${process.platform}-${process.arch}.node`);
+  if (fs.existsSync(binary)) {
+    console.log(`contained-fs: present at ${binary}`);
+  } else {
+    console.log(`contained-fs: missing at ${binary}`);
+    // build-contained-fs.mjs builds only on darwin unless --force is given; without it the command exits 0 and builds nothing.
+    const force = process.platform === 'darwin' ? '' : ' --force';
+    console.log(`To build it, run: node "${path.join(directory, 'scripts', 'build-contained-fs.mjs')}"${force}`);
+  }
+};
+
+// == SQLite engine ==
+// The full-text index and the code and semantic indexes open through scripts/lib/sqlite-engine.mjs: better-sqlite3, or node:sqlite
+// where Node has it. A plugin install runs no build step, so the better-sqlite3 binding can be missing; the line names the
+// directory to rebuild it in.
+const sqlite = async () => {
+  // Loaded here, not at the top: a copy of this script alone (without lib/) still answers the other commands.
+  const { loadSqliteEngine } = await import(new URL('./lib/sqlite-engine.mjs', import.meta.url).href);
+  const { engine, reason } = loadSqliteEngine();
+  if (engine === 'better-sqlite3') {
+    console.log('sqlite: better-sqlite3 has FTS5');
+    return;
+  }
+  const directory = omcPackageDirectory();
+  console.log(engine === null
+    ? `sqlite: no engine has FTS5, so the full-text and code indexes are off: ${reason}`
+    : `sqlite: node:sqlite serves the indexes; better-sqlite3 is not usable: ${reason}`);
+  console.log(directory === null
+    ? 'To rebuild better-sqlite3, run "npm rebuild better-sqlite3" in the OMC plugin directory'
+    : `To rebuild better-sqlite3, run "npm rebuild better-sqlite3" in "${directory}"`);
 };
 
 // == secret scanner hint ==
@@ -2037,13 +2064,14 @@ const COMMANDS = {
   'cache-stale': () => cacheRepair('stale'),
   'contained-fs': containedFs,
   'load-check': loadCheck,
+  sqlite,
   guide,
   'secret-scan-hint': secretScanHint,
 };
 const name = process.argv[2];
 if (Object.hasOwn(COMMANDS, name)) {
   try {
-    COMMANDS[name]();
+    await COMMANDS[name]();
   } catch (error) {
     // process.cwd(), and every path.resolve of a relative path, throws ENOENT (uv_cwd) once the working directory is deleted.
     if (!error || error.syscall != 'uv_cwd') throw error;

@@ -175,6 +175,18 @@ node "$S" contained-fs
 - If it prints `contained-fs: missing at <path>`: WARN - `omc team` and graph commands fail until it is built; the next line is the build command for this installation (run it once per installed version; it needs a C compiler and the Node headers)
 - If it prints `contained-fs: unable to locate the OMC package`: WARN - the check could not run
 
+**SQLite engine for the full-text, code and semantic indexes**:
+
+```bash
+for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/omc-doctor" "${OMC_PLUGIN_ROOT:-}/skills/omc-doctor"; do [ -f "$H/locate.sh" ] && break; H=; done; [ -n "$H" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] || exit 1; H="$N/oh-my-claude-sisyphus/skills/omc-doctor"; }; . "$H/locate.sh" "${CLAUDE_PLUGIN_ROOT}" || exit 1
+node "$S" sqlite
+```
+
+**Diagnosis**:
+- If it prints `sqlite: better-sqlite3 has FTS5`: OK
+- If it prints `sqlite: node:sqlite serves the indexes`: OK - the indexes work on the built-in engine; the next line is the rebuild command for better-sqlite3 (optional)
+- If it prints `sqlite: no engine has FTS5`: WARN - the full-text, code and semantic indexes are off until the next line's rebuild command is run (it needs a C compiler and the Node headers)
+
 ### Step 6: Check for Stale Plugin Cache
 
 ```bash
@@ -253,6 +265,7 @@ After running all checks, output a report:
 | Ralph Runtime Prerequisites (Node, config dir) | OK/CRITICAL | ... |
 | Native module (contained-fs) | OK/WARN | ... |
 | Plugin load (hooks, dist, MCP server) (Step 10) | OK/WARN/CRITICAL | ... |
+| SQLite engine (sqlite) | OK/WARN | ... |
 | Jev configuration (Step 8, only when run) | OK/INFO/WARN | ... |
 | Secret scanner hint (Step 9, only when run) | OK/INFO | ... |
 | Plugin Cache | OK/WARN | ... |

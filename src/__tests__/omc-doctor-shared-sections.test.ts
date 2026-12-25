@@ -68,7 +68,7 @@ describe('omc-doctor: the skill calls the script through one locator, and holds 
     expect(locateScript).toContain('exit 1');
   });
 
-  test('each of the nine commands is called once, and the script knows every command the skill calls', () => {
+  test('each of the ten commands is called once, and the script knows every command the skill calls', () => {
     const called = [...skillAndGuide.matchAll(/^node "\$S" ([a-z0-9-]+)$/gm)].map((match) => match[1]);
     expect([...called].sort()).toEqual([...allCommands].sort());
     const dispatch = scriptSection('dispatch');
