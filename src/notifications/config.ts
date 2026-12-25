@@ -1131,6 +1131,15 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
     replyRaw?.authorizedTelegramUserIds,
   );
 
+  // A group chat takes replies only from listed senders, so an empty list there rejects every reply: say so at start.
+  const telegramChatId = getEnabledReplyPlatformConfig<TelegramNotificationConfig>(notifConfig, "telegram")?.chatId;
+  if (hasTelegram && authorizedTelegramUserIds.length === 0 && Number(telegramChatId) < 0) {
+    console.warn(
+      "[notifications] Telegram group replies are rejected: authorizedTelegramUserIds is empty. " +
+      "Set OMC_REPLY_TELEGRAM_USER_IDS or add to .omc-config.json notifications.reply.authorizedTelegramUserIds"
+    );
+  }
+
   const authorizedSlackUserIds = parseSlackUserIds(
     process.env.OMC_REPLY_SLACK_USER_IDS,
     replyRaw?.authorizedSlackUserIds,

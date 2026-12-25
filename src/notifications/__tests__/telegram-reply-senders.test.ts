@@ -52,4 +52,12 @@ describe("Telegram reply senders", () => {
     const { getReplyConfig } = await import("../config.js");
     expect(getReplyConfig()?.authorizedTelegramUserIds).toEqual([]);
   });
+
+  it("warns at start when a group chat has no authorized senders", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    mockConfigFile(telegramReplyConfig({}));
+    const { getReplyConfig } = await import("../config.js");
+    getReplyConfig();
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("Telegram group replies are rejected"));
+  });
 });
