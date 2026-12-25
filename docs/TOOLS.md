@@ -1706,6 +1706,8 @@ Deletes the objects that an artifact's receipt lists, then the receipt. Data the
 artifact_delete(id="demo")
 ```
 
+---
+
 ## Conflict
 
 Git merge conflicts in a file. Registered only when `OMC_ENABLE_TOOLS` names `conflict`.
@@ -2302,6 +2304,7 @@ While a group is enabled, the server sends one instructions line for it.
 | `meetings` | `meetings` (also needs `OMC_MEETINGS=1`) |
 | `testreport` | `test_report_import`, `test_report_query` |
 | `web` | `web_search` |
+| `a2a` | `a2a_send`, `a2a_status`, `a2a_cancel` (also needs `OMC_A2A=1`) |
 
 ### Review findings (`review`)
 
@@ -2384,6 +2387,44 @@ With `OMC_MEDIA_UNDERSTANDING=1` the prompt hook (`UserPromptSubmit`) reads the 
 | `OMC_MEDIA_MAX_CHARS` | 6000 | Transcript characters kept in the context per file |
 | `OMC_MEDIA_DEADLINE_MS` | 110000 | Time the hook may run before it stops (capped at 110000) |
 
+## A2A send and the protected channel
+
+#### `a2a_send`
+
+Send one message to an accepted peer and return its reply.
+
+```
+a2a_send(peer="reviewer", text="Please review PR 12", idempotency_key="review-pr-12")
+```
+
+#### `a2a_status`
+
+Read the state of the task sent under an idempotency key.
+
+```
+a2a_status(agent="reviewer", idempotency_key="review-pr-12")
+```
+
+#### `a2a_cancel`
+
+Ask the peer to cancel the task sent under an idempotency key, then read its state.
+
+```
+a2a_cancel(agent="reviewer", idempotency_key="review-pr-12")
+```
+
+`a2a_send` sends one message to a peer accepted with `omc a2a peers accept`, and returns its reply framed as untrusted text. Peers run `omc a2a serve` (loopback only, with `OMC_A2A=1` and `OMC_A2A_PEERS=1`).
+
+With an `idempotency_key`, `a2a_send` records the send in the effect journal and sends at most once per key: a replay returns the stored task without sending, and a key used with another text is refused. A send with no recorded task is not sent again; its outcome stays unknown. `a2a_status` and `a2a_cancel` take the `agent` (a peer or a registry agent) and the key. For a registry agent, `a2a_send` needs the `idempotency_key` and returns the task id and state; the agent's answer text is not returned. `a2a_status` reads the task and sends nothing. `a2a_cancel` reports a task canceled only after a read shows that state.
+
+A name that is a peer of this state dir in any status takes the peer path only: a peer that is not accepted is refused there, and no registry agent of that name is reached. A registry agent with `enabled: false` is refused by all three tools before any request. Under `OMC_A2A_GUARD=1`, `a2a_send` refuses a registry agent, because the registry has no protected channel and the text would leave unsealed; `a2a_status` and `a2a_cancel` still read the task. The journal scope of a registry agent includes the address its card names, and the messageId of a registry send includes a random id kept in the a2a state directory, so one name and key at two addresses, or in two instances, are two sends.
+
+Set `OMC_A2A_GUARD=1` on both instances to turn on the protected channel. The message and the reply then travel as sealed envelopes (X25519, HKDF-SHA256, AES-256-GCM), and the guard checks each message in both directions: a secret scan, then an isolated `claude -p` run that answers allow or block. An outgoing message the guard does not pass is not sent. An incoming one is held for the owner. The guard fails closed. Accepting a peer prints a fingerprint of both instances' keys to compare outside the channel.
+
+## ACP provider keys
+
+With `OMC_ENABLE_TOOLS=secrets`, an ACP adapter gets its provider key from the secrets store: `ANTHROPIC_API_KEY` for `claude`, `OPENAI_API_KEY` for `codex`, `GEMINI_API_KEY` for `gemini`, `OPENCODE_API_KEY` for `opencode`. The store entry must be an `env` entry named like the variable, and only that provider's adapter receives it. `omc acp doctor` reports a login file of an adapter and notes that the login takes precedence over the key.
+
 ## Session Resources
 
 With `OMC_SESSION_RESOURCES=1` the standalone MCP server lists the 30 newest sessions of the current project as resources `omc-session://<session-uuid>`. The host can attach one after `@` without a model call. Each resource is named by the session's ai-title, or by the start of its first prompt.
@@ -2415,10 +2456,10 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `wiki` | all `wiki_*` tools |
 | `task-list` | `task_list` |
 | `agent-result` | `agent_result` |
+| `memory-directives` | `project_memory_remove_directive`, the opt-in group of [Enabling Tool Groups](#enabling-tool-groups) |
 | `desktop` | `desktop_observe`, `desktop_act` (registered only with `OMC_DESKTOP=1`) |
 | `repo-map` | `repo_map` |
 | `agent` | `agent_yield` |
-| `memory-directives` | `project_memory_remove_directive`, the opt-in group of [Enabling Tool Groups](#enabling-tool-groups) |
 | `report-metric` | `report_metric` (registered only with `OMC_REPORT_METRIC=1`) |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` (opt-in group) |
 | `offload` | `offload_task` |

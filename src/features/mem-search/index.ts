@@ -7,7 +7,7 @@
  */
 
 import { createHash } from 'node:crypto';
-import { readFileSync, rmSync, statSync, type Stats } from 'node:fs';
+import { existsSync, readFileSync, rmSync, statSync, type Stats } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import {
   getMeta,
@@ -21,6 +21,14 @@ import {
   type Row,
 } from '../../../scripts/lib/fts-store.mjs';
 import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
+import {
+  closeEvents,
+  eventsDbPath,
+  observationRows,
+  openEventsFile,
+  summaryRows,
+  type EventsDb,
+} from '../../../scripts/lib/observation-store.mjs';
 import { getOmcRoot, getWorktreeRoot, resolveToWorktreeRoot } from '../../lib/worktree-paths.js';
 import {
   buildCurrentProjectTargets,
@@ -29,13 +37,31 @@ import {
   isWithinProject,
 } from '../session-history-search/index.js';
 
-/** A row as the transcript reader returns it. `pos` orders the rows of one transcript file. */
+/** A row as a transcript reader or a registered source returns it. `pos` orders the rows of one reference. */
 interface MemRow {
   pos: number;
   text: string;
   /** Row time in milliseconds. */
   created: number;
   session: string | null;
+}
+
+/** A kind of rows: `list` names the references of a project, `read` returns the rows of one reference. */
+export interface MemSource {
+  kind: string;
+  list(projectRoot: string): string[];
+  read(ref: string): MemRow[];
+}
+
+const SOURCE_KIND_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
+const sources = new Map<string, MemSource>();
+const OBSERVATION_KINDS = new Set(['observation', 'summary']);
+
+/** Registers a kind of rows for `indexMemSources`. A kind can be registered once. */
+export function registerMemSource(source: MemSource): void {
+  if (!SOURCE_KIND_PATTERN.test(source.kind)) throw new TypeError(`mem source kind must match ${SOURCE_KIND_PATTERN}: ${source.kind}`);
+  if (sources.has(source.kind)) throw new Error(`mem source ${source.kind} is already registered`);
+  sources.set(source.kind, source);
 }
 
 export interface MemHit {
@@ -79,6 +105,15 @@ function kindOf(projectRoot: string): string {
   return `${KIND_PREFIX}${createHash('sha256').update(resolve(projectRoot)).digest('hex').slice(0, 12)}`;
 }
 
+/**
+ * Whether a row belongs to a project: its transcript kind names the project, and an observation or summary row carries the
+ * events database of the project as its reference.
+ */
+function belongsToProject(row: Row, projectRoot: string): boolean {
+  if (row.kind === kindOf(projectRoot)) return true;
+  return OBSERVATION_KINDS.has(row.kind) && row.ref === eventsDbPath(getOmcRoot(projectRoot));
+}
+
 function rowId(kind: string, ref: string, pos: number): string {
   return createHash('sha1').update(`${kind}:${ref}:${pos}`).digest('hex').slice(0, 10);
 }
@@ -116,6 +151,49 @@ function removeLegacyIndex(stateRoot: string): void {
   for (const path of [file, `${file}-wal`, `${file}-shm`]) rmSync(path, { force: true });
 }
 
+// The observer's observations and summaries, read from the events database of the project. Only with OMC_OBSERVATIONS=1; the
+// index can be rebuilt from the database at any time.
+function observationRefs(projectRoot: string): string[] {
+  if (process.env.OMC_OBSERVATIONS !== '1') return [];
+  const file = eventsDbPath(getOmcRoot(projectRoot));
+  return existsSync(file) ? [file] : [];
+}
+
+function withEvents(file: string, read: (db: EventsDb) => MemRow[]): MemRow[] {
+  const db = openEventsFile(file, { create: false });
+  if (!db) return [];
+  try {
+    return read(db);
+  } finally {
+    closeEvents(db);
+  }
+}
+
+// The observer indexes the same rows with the same limit: a smaller limit here would drop the older rows from the index.
+const OBSERVATION_LIMIT = 100000;
+
+registerMemSource({
+  kind: 'observation',
+  list: observationRefs,
+  read: (ref) => withEvents(ref, (db) => observationRows(db, OBSERVATION_LIMIT).map((row) => ({
+    pos: row.id,
+    text: `${row.type}: ${row.title}\n${row.narrative}\nfiles: ${row.files}\nconcepts: ${row.concepts}`,
+    created: row.ts,
+    session: row.session,
+  }))),
+});
+
+registerMemSource({
+  kind: 'summary',
+  list: observationRefs,
+  read: (ref) => withEvents(ref, (db) => summaryRows(db, OBSERVATION_LIMIT).map((row) => ({
+    pos: row.id,
+    text: `investigated: ${row.investigated}\nlearned: ${row.learned}\ncompleted: ${row.completed}\nnotes: ${row.notes}`,
+    created: row.ts,
+    session: row.session,
+  }))),
+});
+
 /** The `mem-v2` index under the OMC state root of a project. Null when the FTS engine is unavailable. */
 export function openMemStore(projectRoot: string): FtsStore | null {
   const stateRoot = getOmcRoot(projectRoot);
@@ -123,10 +201,26 @@ export function openMemStore(projectRoot: string): FtsStore | null {
   return openStore(INDEX_NAME, { stateRoot, retentionDays: null });
 }
 
+function statOrNull(file: string): Stats | null {
+  try {
+    return statSync(file);
+  } catch {
+    return null;
+  }
+}
+
+// The state of a reference: the size and modification time of the file. The events database runs in WAL mode, where a write
+// lands in the -wal file until a checkpoint, so the -wal file is part of the state too.
+function stateOf(ref: string, stat: Stats): string {
+  const wal = statOrNull(`${ref}-wal`);
+  return JSON.stringify({ mtimeMs: stat.mtimeMs, size: stat.size, wal: wal ? { mtimeMs: wal.mtimeMs, size: wal.size } : null });
+}
+
 /**
- * Indexes the transcripts of a project. A file whose size and modification time did not change since the last pass is
- * skipped; any other file has its rows replaced, so rows that no longer belong to the project are removed. Returns the
- * number of rows that were added or changed (0 when the index is off).
+ * Indexes the transcripts of a project and the rows of its registered sources. A file whose state (size and modification
+ * time, and those of its -wal file) did not change since the last pass is skipped; any other file has its rows replaced,
+ * so rows that no longer belong to the project are removed. Returns the number of rows that were added or changed (0 when
+ * the index is off).
  */
 export function indexMemSources(store: FtsStore | null, projectRoot: string): number {
   if (!store) return 0;
@@ -163,6 +257,36 @@ export function indexMemSources(store: FtsStore | null, projectRoot: string): nu
     added += result.added;
     setMeta(store, stateKey, state);
   }
+  for (const source of sources.values()) {
+    for (const ref of source.list(projectRoot)) {
+      let stat: Stats;
+      try {
+        stat = statSync(ref);
+      } catch {
+        continue;
+      }
+      const stateKey = `source:${source.kind}:${ref}`;
+      const state = stateOf(ref, stat);
+      if (getMeta(store, stateKey) === state) continue;
+      let rows: MemRow[];
+      try {
+        rows = source.read(ref);
+      } catch {
+        continue;
+      }
+      const result = upsert(store, source.kind, ref, rows.map((row) => ({
+        key: rowId(source.kind, ref, row.pos),
+        pos: row.pos,
+        text: row.text,
+        created: row.created,
+        session: row.session,
+      })));
+      // A damaged index was replaced by an empty one: no state is written, so the next pass reads this file again.
+      if (result === null) continue;
+      added += result.added;
+      setMeta(store, stateKey, state);
+    }
+  }
   return added;
 }
 
@@ -177,19 +301,21 @@ function entryOf(row: Row): MemEntry {
 
 export interface MemSearchOptions {
   query: string;
+  /** The kind to search; default the project's transcript kind. */
+  kind?: string;
   /** Keep rows created at or after this time, in milliseconds. */
   since?: number;
   /** 1..20, default 10. */
   limit?: number;
 }
 
-/** The transcript rows of the project that match the query, best first, one per row id. */
+/** The rows of the project that match the query, best first, one per row id. */
 export function searchMem(store: FtsStore | null, projectRoot: string, options: MemSearchOptions): MemHit[] {
   const limit = options.limit ?? 10;
   if (!Number.isInteger(limit) || limit < 1 || limit > 20) throw new TypeError('limit must be 1..20');
   const hits = search(store, options.query, {
     limit: SEARCH_CANDIDATES,
-    kind: kindOf(projectRoot),
+    kind: options.kind ?? kindOf(projectRoot),
     since: options.since ?? null,
     perSource: true,
   });
@@ -199,7 +325,7 @@ export function searchMem(store: FtsStore | null, projectRoot: string, options: 
     if (hit.key === null || seen.has(hit.key)) continue;
     seen.add(hit.key);
     const row = getRow(store, hit.key);
-    if (!row) continue;
+    if (!row || !belongsToProject(row, projectRoot)) continue;
     out.push({ id: row.key, kind: row.kind, created: row.created, session: row.session, title: titleOf(row.text) });
     if (out.length === limit) break;
   }
@@ -217,12 +343,14 @@ export function timelineMem(
   options: { before?: number; after?: number } = {},
 ): MemEntry[] | null {
   const rows = neighbors(store, id, { before: options.before ?? 0, after: options.after ?? 0 });
-  if (rows === null || rows.find((row) => row.key === id)?.kind !== kindOf(projectRoot)) return null;
+  if (rows === null) return null;
+  const target = rows.find((row) => row.key === id);
+  if (!target || !belongsToProject(target, projectRoot)) return null;
   return rows.map(entryOf);
 }
 
 /** The whole row of the project with this id, or null (also for a row of another project). */
 export function getMem(store: FtsStore | null, projectRoot: string, id: string): MemEntry | null {
   const row = getRow(store, id);
-  return row && row.kind === kindOf(projectRoot) ? entryOf(row) : null;
+  return row && belongsToProject(row, projectRoot) ? entryOf(row) : null;
 }

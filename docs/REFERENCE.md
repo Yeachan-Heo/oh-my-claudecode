@@ -17,7 +17,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-- [Skills (192 Total)](#skills-192-total)
+- [Skills (193 Total)](#skills-193-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -202,6 +202,7 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_SKILL_STRICT_FUZZY`   | _(unset)_            | Set to `1` to make learned-skill fuzzy triggers (`matching: fuzzy`) stricter: a prompt word counts as a fragment of a trigger only when it has 4+ characters (bridge) or 3+ characters, is not a common word such as `the` or `for`, and is a prefix of the trigger or at least half its length (matcher). Off by default, so `a` or `the` can still match inside a longer trigger. |
 | `OMC_HOST_LOAD_GATE_DISABLED` | _(unset)_ | Set to any value to disable the host load gate entirely. |
 | `OMC_TEAM_STRICT_MANIFEST_READ` | _(unset)_ | Set to `1` to make team config reads reject a corrupt or unreadable `manifest.json` even when `config.json` is revisioned. Unset: a revisioned config is returned and the manifest is ignored. |
+| `OMC_MEMORY_MODE` | _(unset)_ | Memory mode of the observer and of the autonomous memory, for example `code--pl` (`code`, `knowledge`, the `--chill` variant, and a language code as a suffix). Unset keeps the observer as it is. A project file `.omc/memory-mode.json` (`{"mode": "..."}`) wins over it. `omc memory mode` shows the active mode and `omc memory mode list` lists the modes; a broken choice is logged to `memory/modes.log` under the OMC state root. |
 | `OMC_TEAM_TASK_LEASE_MS` | _(unset: 15 min)_ | Team task claim lease length in milliseconds (claim, renewal, recovery adoption). Non-positive or non-numeric values use 15 min; values above 4 h are capped at 4 h. See [Team Task Claim Lease Length](FEATURES.md#team-task-claim-lease-length). |
 | `OMC_TEAM_PHASE_STRICT_FAILURES` | _(unset)_ | Set to `1` to use the strict failure rules in `inferPhase` (`src/team/phase-controller.ts`): a `permanentlyFailed` task never has retries left, and the team is `failed` once nothing is pending or in progress and no explicitly failed task has retries left, even when some tasks completed. Unset keeps the default rules. |
 | `OMC_AGENT_PREFLIGHT_CONTEXT_THRESHOLD` | _(unset)_ | Retired: the agent-spawn preflight context gate was removed, so the variable has no effect. Setting it prints one notice per session at SessionStart. Use `OMC_CONTEXT_GUARD_THRESHOLD` with `context-guard-stop.mjs` instead (see [HOOKS.md](HOOKS.md#pretooluse)). |
@@ -1061,6 +1062,49 @@ omc session discover --no-rtk
 - Asks `rtk rewrite` (the `rtk` binary on PATH) about the 500 heaviest distinct commands and reports how many calls it would rewrite; `rewritable` is `null` when rtk is not on PATH or with `--no-rtk`
 - `adoption` is the share of calls whose command already starts with `rtk`
 - Subagent transcripts are reported apart as `podagenci` and do not change the main totals
+### `omc memory export|lint|import|sync`
+
+A portable memory bundle of the project memory set: custom notes, user directives, wiki pages, project skills (`.omc/skills`), the notepad, and the observations and summaries of the events database.
+
+```bash
+omc memory export --out ./bundle              # or --json-file memory.json
+omc memory lint ./bundle [--strict] [--json]  # exit 0 clean, 1 warnings, 2 critical (or any issue with --strict)
+omc memory import ./bundle [--dry-run] [--prune]
+omc memory sync --dir ~/Syncthing/omc-memory [--push|--pull]
+```
+
+- Each element is one Markdown file with its content SHA-256, its source trace and its update time; the bundle has an index per folder, a corpus digest and a `complete` flag.
+- Secrets are masked on export. An import lints first (critical issues refuse the bundle), then writes only the elements that differ.
+- `--prune` removes elements that an earlier import of the same bundle wrote and the bundle no longer has. It is refused when the bundle is not complete or its digest does not match its files.
+- `sync` pulls the other devices' bundles and then pushes this device's bundle. The folder is synchronised by your own tool. An element both devices changed keeps the newer version; the other version is kept in `state/memory-sync/conflicts/`. Deletions are not propagated.
+
+### `omc memory import --from`
+
+```bash
+omc memory import --from claude-auto [--source <dir>|--all] [--dry-run]
+omc memory import --from watch                 # folders in OMC_MEMORY_WATCH_ROOTS
+omc memory import --from mem0 --source-account <label> --user <id> [--max-records N] [--timeout-ms N]
+omc memory import --from supermemory --source-account <label> --namespace <name> [--documents]
+omc memory import --from codex --dir <folder> --preview | --sections 1,3 | --condense [--max-calls N] [--retry|--cancel]
+```
+
+- `claude-auto` reads the Claude Code auto memory of the project (or the `autoMemoryDirectory` setting). A source whose real path leaves the projects directory is refused.
+- `watch` reads Markdown files from the folders named in `OMC_MEMORY_WATCH_ROOTS` (separated by the platform path separator). Hidden names, links and files over 64 KiB are skipped; sources are never written.
+- `mem0` and `supermemory` read the provider's HTTP API with `MEM0_API_KEY` or `SUPERMEMORY_API_KEY`. Nothing is sent before the namespace and the key are checked.
+- `codex` reads a Codex memory folder. `--condense` makes one claude call per pack of 8 sections, up to `--max-calls` (default 32) and a 512000-token budget; `--retry` resumes without calling the packs already done.
+- Imported items are wiki pages tagged `imported`; a repeat import stores nothing new.
+
+### `omc memory backup|restore`
+
+```bash
+omc memory backup run | list | status
+omc memory restore <snapshot>
+```
+
+- A snapshot is a backup archive (the format of `omc backup`) of the memory set under `backups/memory/`. `list` marks a snapshot whose verification fails as `BAD`.
+- Keeps the newest `OMC_MEMORY_BACKUP_RETAIN` snapshots (default 7).
+- With `OMC_MEMORY_BACKUP=1`, session start takes a snapshot in the background when the newest is at least `OMC_MEMORY_BACKUP_INTERVAL_HOURS` old (default 24). `status` exits 1 when the newest is older than two intervals.
+- `restore` first writes a `pre-restore-<time>` snapshot of the current state, then replaces the memory set with the snapshot.
 
 ### `omc checkpoint`
 
@@ -1736,7 +1780,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (192 Total)
+## Skills (193 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -1842,6 +1886,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `ketchup`                 | Catch up on everything since your last message, with status lines              | `/oh-my-claudecode:ketchup`                 |
 | `ketchup-video`           | Catch up like `ketchup`, as a short subtitled video of slides                  | `/oh-my-claudecode:ketchup-video`           |
 | `km`                      | Knowledge Work context mode (dev, knowledge, auto) via `omc km`; the hook note also needs `OMC_KNOWLEDGE_MODE=1` ([FEATURES](FEATURES.md#knowledge-work-context)) | `/oh-my-claudecode:km`                      |
+| `knowledge-agent`         | Answer a question about past work from the observations of earlier sessions (needs `OMC_OBSERVATIONS=1`) | `/oh-my-claudecode:knowledge-agent`          |
 | `launch`                  | Shipyard governed delivery pipeline: spec, tickets, frontier execution          | `/oh-my-claudecode:launch`                  |
 | `learn-codebase`          | Prime a repository by reading every text source file in full, in pages of 500 lines, resumable after compaction | `/oh-my-claudecode:learn-codebase`          |
 | `learner`                 | Retired in 5.0.0; stub points to `remember`                                    | `/oh-my-claudecode:learner`                 |
@@ -2034,6 +2079,7 @@ Most installed skills are exposed as `/oh-my-claudecode:<registered-name>`. The 
 | `/oh-my-claudecode:ketchup`                               | Catch up on everything since your last message                                                |
 | `/oh-my-claudecode:ketchup-video`                         | Catch up as a short subtitled video of slides                                                 |
 | `/oh-my-claudecode:km [on\|off\|auto\|status]`            | Set or show the Knowledge Work context mode of this project                                    |
+| `/oh-my-claudecode:knowledge-agent <question>`            | Answer a question about past work from the observations of earlier sessions (needs OMC_OBSERVATIONS=1)|
 | `/oh-my-claudecode:statechart <spec.tla>`                 | Check a TLA+ model and draw the statechart with bug paths                                     |
 | `/oh-my-claudecode:how <subsystem>`                       | Two-pass subsystem walkthrough with file:line citations                                       |
 | `/oh-my-claudecode:learn-codebase [--manifest \| --next [N] \| --done <path>]` | Read every text source file of the repository in pages; resume with `--next` |
@@ -2589,11 +2635,27 @@ omc a2a agents disable partner
 omc a2a login partner              # oauth agents: opens the browser, stores the tokens
 ```
 
-Agents come from `.omc/a2a-agents.json` at the worktree root and from `a2a-agents.json` in the OMC config directory (`~/.claude/.omc/` by default). Each entry has a slug `name`, one of `agent_card_url` or `agent_card_json`, and an optional `auth` block (`apiKey`, `http` with `Bearer` or `Basic` or a raw scheme, `google-credentials`, `oauth`). Secret values take `$VAR` or `!command`. The project file takes no `auth` block at all, so a repository cannot read an environment variable, run a command, or choose a host that receives a credential; those entries belong in the user file. `google-credentials` tokens are sent only to `*.googleapis.com`; a Cloud Run service needs another auth type with its own identity token. In this release `omc a2a agents list`, `show`, `enable`, `disable` and `login` read the registry, and `omc a2a discover --add` writes the user file. An entry's credentials are checked and stored, but no command sends them to a remote agent yet; sending tasks with them is a separate change. Until then the retry on 401 or 403 and the request paths of the `apiKey`, `http`, `google-credentials` and `oauth` types have no caller. An authenticated request does not follow a redirect, and a redirect from a token endpoint is an error.
+Agents come from `.omc/a2a-agents.json` at the worktree root and from `a2a-agents.json` in the OMC config directory (`~/.claude/.omc/` by default). Each entry has a slug `name`, one of `agent_card_url` or `agent_card_json`, and an optional `auth` block (`apiKey`, `http` with `Bearer` or `Basic` or a raw scheme, `google-credentials`, `oauth`). Secret values take `$VAR` or `!command`. The project file takes no `auth` block at all, so a repository cannot read an environment variable, run a command, or choose a host that receives a credential; those entries belong in the user file. `google-credentials` tokens are sent only to `*.googleapis.com`; a Cloud Run service needs another auth type with its own identity token. `omc a2a agents list`, `show`, `enable`, `disable` and `login` read the registry, `omc a2a discover --add` writes the user file, and the tools `a2a_send`, `a2a_status` and `a2a_cancel` send an entry's credentials to its agent. A 401 or 403 is retried twice with the credential resolved again; a 401 refreshes an OAuth token before the retry. An authenticated request follows a redirect only within its origin, and a redirect from a token endpoint is an error.
 
-`oauth` is the authorization code flow with PKCE: `client_id` is required; `authorization_url`, `token_url` and `scopes` are read from the agent card's `oauth2` `authorizationCode` flow (the 0.3 `type: oauth2` scheme or the 1.0 `oauth2SecurityScheme`) when the entry does not set them. The card is read without credentials, and a redirect is not followed. If it is protected, login asks for `authorization_url` and `token_url` in the entry. When the entry sets both, a card that cannot give the scopes is a warning, and login goes on without scopes. `omc a2a login <name>` opens the browser, receives the code on a loopback port and stores the tokens in `a2a-tokens/<name>.json` (mode 0600) under the OMC config directory. No command refreshes a token yet: the refresh before expiry has no caller until a command sends tokens. A stored token is used only with the `client_id`, `agent_card_url` and `token_url` it was issued for; after a change to the entry, run `omc a2a login` again. OAuth endpoints must be https, or plain http on loopback, and so must the `agent_card_url` of an entry with `auth`.
+Registry agents under `OMC_A2A_GUARD=1`: `a2a_send` refuses them, because the registry has no protected channel; `a2a_status` and `a2a_cancel` still read their tasks. A disabled agent (`omc a2a agents disable`) is refused by all three tools before any request. A name that is a peer in any status never reaches the registry. TOOLS.md describes the journal scope and messageId of registry sends.
+
+`oauth` is the authorization code flow with PKCE: `client_id` is required; `authorization_url`, `token_url` and `scopes` are read from the agent card's `oauth2` `authorizationCode` flow (the 0.3 `type: oauth2` scheme or the 1.0 `oauth2SecurityScheme`) when the entry does not set them. The card is read without credentials, and a redirect is not followed. If it is protected, login asks for `authorization_url` and `token_url` in the entry. When the entry sets both, a card that cannot give the scopes is a warning, and login goes on without scopes. `omc a2a login <name>` opens the browser, receives the code on a loopback port and stores the tokens in `a2a-tokens/<name>.json` (mode 0600) under the OMC config directory. Tokens refresh before they expire. A stored token is used only with the `client_id`, `agent_card_url` and `token_url` it was issued for; after a change to the entry, run `omc a2a login` again. OAuth endpoints must be https, or plain http on loopback, and so must the `agent_card_url` of an entry with `auth`.
 
 Card signatures (A2A v1.0 section 8.4) are off by default. `OMC_A2A_TRUSTED_SIGNERS=<file>` names a JWKS (ES256, EdDSA or RS256 keys, matched by `kid`); a fetched or discovered card that has signatures is accepted when at least one of them verifies against it. A card with no signature is still accepted, and so is a card whose signatures were removed, which is a downgrade a man in the middle can make. `OMC_A2A_REQUIRE_CARD_SIGNATURE=1` (with the trusted set) also refuses an unsigned card. Without the trusted set, `OMC_A2A_REQUIRE_CARD_SIGNATURE=1` is an error.
+
+#### Peers (`OMC_A2A_PEERS=1`)
+
+Off unless `OMC_A2A=1` and `OMC_A2A_PEERS=1` are both set. Each instance has an ed25519 identity in `a2a/identity.json` under the OMC state directory (mode 0600). Its card (`omc-a2a://...`) holds the name, the optional address and the public key, never the private key.
+
+```bash
+omc a2a id --name alpha --address http://10.0.0.1:8080   # first run creates the identity and prints the card
+omc a2a peers add omc-a2a://...                          # the peer's card; stays pending
+omc a2a peers accept beta
+omc a2a peers revoke beta                                # takes effect for the next request
+omc a2a peers list
+```
+
+Peer states are `pending`, `accepted` and `revoked`; they are stored in `a2a/trust.json` (mode 0600). A peer cannot reuse this instance's name or key.
 
 ### HUD Presets
 
@@ -2637,6 +2699,37 @@ Sessions: `omc acp spawn [alias] --cwd <dir> --task <text> [--mode run|session] 
 - `omc acp doctor --reap` stops the adapters of orphaned records: status running, owner process gone, not updated for 15 minutes. The records are closed. Nothing else is probed.
 
 MCP tool `acp_run {agent, task, cwd?, mode?, resume?}` is in the `acp` group: it is registered only with `OMC_ACP=1` and `OMC_ENABLE_TOOLS=acp`. Its reply is plain text, clipped to 8000 bytes; the full stream stays in `.omc/state/acp/<id>.jsonl`. The PreToolUse hook refuses `acp_run` in plan mode and for an agent type whose definition disallows both `Write` and `Edit`, because an ACP run works with the agent's own permissions.
+
+## Headroom proxy and event ledger
+
+### Headroom proxy (`omc --headroom`)
+
+`omc --headroom` routes a launched Claude Code session through a local Headroom proxy on loopback. It is off unless `OMC_HEADROOM=1` is set. The launch refuses unless all of these hold: `ANTHROPIC_API_KEY` is set (a subscription login is refused), `ANTHROPIC_BASE_URL` is unset, and the proxy is running and answers its health check. Remote Control is unavailable in such a session. The proxy runs on Linux and macOS only: on Windows `omc headroom start` and `--headroom` refuse, because the proxy's process cannot be verified there.
+
+```bash
+omc headroom start [--port 8787]   # run `headroom proxy` on 127.0.0.1 and wait for GET /health
+omc headroom status                 # running 127.0.0.1:<port>, or stopped (exit 1)
+omc headroom stop                  # stop the proxy; a pid that is not the proxy is never signalled
+omc headroom setup-mcp [--write]   # print, or with --write register, the Headroom MCP server
+omc doctor headroom                # warn about settings that collide with the proxy
+```
+
+Variables:
+
+- `OMC_HEADROOM` (`1` enables `--headroom`; default off).
+- `OMC_HEADROOM_MODE` (`cache` by default, or `token`): the proxy mode. `token` and `OMC_JEV_COMPACT_BLOCKS=active` both rewrite the context; `omc doctor headroom` warns when both are set.
+- `OMC_HEADROOM_BEACON` (`on` keeps the proxy's own beacon; by default the proxy runs with `HEADROOM_BEACON=off`).
+- `OMC_PROXY_TRANSPARENT` is set by `omc --headroom` together with `ANTHROPIC_BASE_URL` and `OMC_ALLOW_LOOPBACK_PROXY_PORT`. It marks the loopback proxy as transparent: the model gates and the SessionStart override treat the session as Anthropic's. Do not set it by hand.
+
+### Notification event ledger (`omc ledger`)
+
+With `OMC_EVENT_LEDGER=1` each notification that the dispatcher accepts is appended to a ledger of public metadata: event, time, session, project and short keywords, never message text or a raw payload. An event that was delivered is not sent again when it is retried with the same record. Only sequential retries are suppressed: two concurrent sends of the same event can both go out. The record key comes from the `eventId` or the `timestamp` the caller passes; today only the session-end notification passes one, so other events are recorded but not deduplicated. Records older than seven days are compacted into per-session summaries, and summaries older than ninety days are deleted.
+
+```bash
+omc ledger status                  # segment and record counts, no record content
+omc ledger query [--event <name>] [--session-id <id>] [--project <name>]
+omc ledger verify                  # check the raw segments; exit 1 on any failure
+```
 
 ## Session advisor (`omc advisor`)
 

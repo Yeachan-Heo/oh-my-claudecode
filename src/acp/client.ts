@@ -99,6 +99,8 @@ export interface OpenOptions {
   spec: AcpAgentSpec;
   cwd: string;
   env?: NodeJS.ProcessEnv;
+  /** Provider credentials of this adapter only (see credentials.ts); added after the base allowlist. */
+  credentials?: Record<string, string>;
   onUpdate(params: unknown): void;
   permission: PermissionContext;
   /** Limit for the spawn and the initialize handshake: the turn's timeout, so a silent adapter cannot block the start. */
@@ -146,7 +148,7 @@ export class AcpConnection {
     const limit = maxMessageBytes(env);
     const child = spawn(options.spec.command, options.spec.args, {
       cwd: options.cwd,
-      env: adapterEnv(options.spec.envAllow, env),
+      env: { ...adapterEnv(options.spec.envAllow, env), ...(options.credentials ?? {}) },
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
       // Windows starts a command such as npx through its .cmd shim, which needs a shell (as in hooks/plugin-patterns). The command and

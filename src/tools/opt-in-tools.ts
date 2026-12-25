@@ -49,6 +49,7 @@ import { sandboxTools } from './sandbox/sandbox-tools.js';
 import { offloadTools } from './offload-tools.js';
 import { reportFindingsTool } from './review-findings-tools.js';
 import { secretTools } from './secret-tools.js';
+import { a2aTools } from './a2a-tools.js';
 import { testReportTools } from './test-report-tools.js';
 import { buildWebSearchTools } from './web-search-tools.js';
 import { researchCompleteTool, researchExecTool, researchStartTool } from './research-notebook-tools.js';
@@ -192,6 +193,7 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.WEB, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(buildWebSearchTools(env), TOOL_CATEGORIES.WEB) : []),
+    ...(groupOn(TOOL_CATEGORIES.A2A, env) ? tagCategory(a2aTools, TOOL_CATEGORIES.A2A) : []),
   ];
 }
 

@@ -51,6 +51,7 @@ import { doctorConflictsCommand } from './commands/doctor-conflicts.js';
 import { connectorsCommand } from './commands/connectors.js';
 import { escalateCommand } from './commands/escalate.js';
 import { acpCommand, reportAcpError } from './commands/acp.js';
+import { ledgerQueryCommand, ledgerStatusCommand, ledgerVerifyCommand } from './commands/ledger.js';
 import { budgetCommand } from './commands/budget.js';
 import { ralphCommand } from './commands/ralph.js';
 import { refineCommand } from './commands/refine.js';
@@ -79,22 +80,22 @@ import {
 } from './commands/jev-onnx.js';
 import { presenceCommand } from './commands/presence.js';
 import {
-  compressRulesExplainCommand,
-  compressRulesValidateCommand,
   compressSimulateCommand,
   compressStatsCommand,
+  compressRulesExplainCommand,
+  compressRulesValidateCommand,
   compressTrustCommand,
 } from './commands/compress.js';
-import { advisorCommand } from './commands/advisor.js';
 import { secretCommand } from './commands/secret.js';
-import { prPrecheckCommand } from './commands/pr-precheck.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { tddGuardInitCommand } from './commands/tdd-guard.js';
-import { locksCommand } from './commands/file-claims.js';
-import { acceptPublicBoundaryRulesCommand, publicCheckCommand } from './commands/public-check.js';
+import { hookIntegrityStoreCommand, hookIntegrityVerifyCommand } from './commands/hook-integrity.js';
+import { publicCheckCommand, acceptPublicBoundaryRulesCommand } from './commands/public-check.js';
 import { secretsCheckCommand } from './commands/secrets.js';
 import { buildPolicyCommand } from './commands/policy.js';
-import { hookIntegrityStoreCommand, hookIntegrityVerifyCommand } from './commands/hook-integrity.js';
+import { advisorCommand } from './commands/advisor.js';
+import { prPrecheckCommand } from './commands/pr-precheck.js';
+import { locksCommand } from './commands/file-claims.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { registerMeetCommand } from './commands/meet.js';
 import { registerInferCommand } from './commands/infer.js';
@@ -129,9 +130,13 @@ import { sessionTurnsCommand } from './commands/session-turns.js';
 import { sessionUsageCommand } from './commands/session-usage.js';
 import { sessionCompareCommand } from './commands/session-compare.js';
 import { sessionExportCommand } from './commands/session-export.js';
-import { sessionDiscoverCommand } from './commands/session-discover.js';
-import { SPARKSHELL_USAGE, sparkshellCommand } from './commands/sparkshell.js';
 import { runAutoMemoryCommand } from './commands/memory-auto.js';
+import { sessionDiscoverCommand } from './commands/session-discover.js';
+import { registerMemoryCorpusCommand } from './commands/memory-corpus.js';
+import { registerMemoryModeCommand } from './commands/memory-mode.js';
+import { registerMemoryBundleCommands } from './commands/memory-bundle.js';
+import { registerMemoryBackupCommands } from './commands/memory-backup.js';
+import { SPARKSHELL_USAGE, sparkshellCommand } from './commands/sparkshell.js';
 import { runTuneCommand } from './commands/tune.js';
 import { sessionGradeCommand, sessionGradesCommand } from './commands/session-grade.js';
 import {
@@ -166,9 +171,10 @@ import { teamCommand } from './commands/team.js';
 import { stackCommand } from './commands/stack.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
 import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
-import { extragoalCommand, EXTRAGOAL_HELP } from './commands/extragoal.js';
+import { getOmcRoot } from '../lib/worktree-paths.js';
 import { plansCommand, plansCommandEnabled } from './commands/plans.js';
 import { reviewCommand, reviewHelp } from './commands/review.js';
+import { extragoalCommand, EXTRAGOAL_HELP } from './commands/extragoal.js';
 import { planAttestCommand } from './commands/plan-attest.js';
 import { skillStatesCommand, SKILLS_HELP } from './commands/skill-states.js';
 import {
@@ -234,8 +240,11 @@ import { addMcpCallCommands } from './commands/mcp-call.js';
 import { remoteCommand } from './commands/remote.js';
 import { guiCommand } from './commands/gui.js';
 import { registerTermCommand } from './commands/term.js';
-import { verifyTreeCommand } from '../verify-tree/command.js';
+import { doctorHeadroomCommand, headroomCommand } from './commands/headroom.js';
+import { eventWatchCommand } from './commands/event-watch.js';
+import { relayCommand } from './commands/relay.js';
 import { toolsCommand } from './commands/tools-serve.js';
+import { verifyTreeCommand } from '../verify-tree/command.js';
 import { profileCommand } from './commands/profile.js';
 import { channelCommand } from './commands/channel.js';
 import { warnIfWin32 } from './win32-warning.js';
@@ -360,6 +369,8 @@ Options:
   --notify <bool>   Enable/disable CCNotifier events. false sets OMC_NOTIFY=0
                     and suppresses all stop/session-start/session-idle notifications.
                     Default: true
+  --headroom        Route this session through the local Headroom proxy (omc headroom start).
+                    Needs OMC_HEADROOM=1 and ANTHROPIC_API_KEY; disables Remote Control.
   --profile <name>, -P <name>
                     Use the omc profile's config directory for this launch. Without it,
                     the sticky profile from omc profile use applies; without that, the
@@ -2026,6 +2037,11 @@ memorySkillsCmd
     process.exit(runAutoMemoryCommand(['skills', 'list']));
   });
 
+registerMemoryCorpusCommand(memoryCmd);
+registerMemoryModeCommand(memoryCmd);
+registerMemoryBundleCommands(memoryCmd);
+registerMemoryBackupCommands(memoryCmd);
+
 memorySkillsCmd
   .command('promote <name>')
   .description('Move a skill draft into .omc/skills of this project')
@@ -2683,6 +2699,41 @@ ciEvidenceCmd
   });
 
 /**
+ * Ledger command - notification event ledger (records only when OMC_EVENT_LEDGER=1)
+ */
+const ledgerCmd = program
+  .command('ledger')
+  .description('Notification event ledger: status, query, verify');
+
+ledgerCmd
+  .command('status')
+  .description('Show ledger segment and record counts')
+  .action(() => {
+    process.exitCode = ledgerStatusCommand();
+  });
+
+ledgerCmd
+  .command('query')
+  .description('Query ledger records (at most 200)')
+  .option('--project <name>', 'Project name')
+  .option('--session-id <id>', 'Session identifier')
+  .option('--event <event>', 'Notification event name')
+  .option('--since <iso>', 'Earliest timestamp, inclusive')
+  .option('--until <iso>', 'Latest timestamp, inclusive')
+  .option('--keywords <list>', 'Comma-separated keywords; all must match')
+  .option('--limit <n>', 'Maximum rows (default 50, cap 200)')
+  .action((options) => {
+    process.exitCode = ledgerQueryCommand(options);
+  });
+
+ledgerCmd
+  .command('verify')
+  .description('Check ledger segments; exit 1 on any failure')
+  .action(() => {
+    process.exitCode = ledgerVerifyCommand();
+  });
+
+/**
  * Doctor command - Diagnostic tools
  */
 const doctorCmd = program
@@ -2804,6 +2855,16 @@ Examples:
   .action(async (_options, command) => {
     const exitCode = await doctorGrepContextCommand({ json: command.optsWithGlobals().json ?? false });
     process.exit(exitCode);
+  });
+
+doctorCmd
+  .command('headroom')
+  .description('Warn about settings that collide with the Headroom proxy (omc --headroom)')
+  .addHelpText('after', `
+Examples:
+  $ omc doctor headroom                         Check the Headroom mode and its collisions`)
+  .action(() => {
+    process.exit(doctorHeadroomCommand());
   });
 
 doctorCmd
@@ -3917,14 +3978,23 @@ program.addCommand(fleetCommand());
 program.addCommand(goalCommand());
 if (process.env.OMC_CRON === '1') program.addCommand(cronCommand());
 if (process.env.OMC_TEAM_REPORT === '1') program.addCommand(teamReportCommand());
-if (process.env.OMC_GRAPH_WAITS === '1') program.addCommand(gateCommand());
-program.addCommand(toolsCommand());
-program.addCommand(repoRecapCommand());
 program.addCommand(factoryCommand());
 program.addCommand(webchatCommand());
 program.addCommand(watchCommand());
-program.addCommand(channelCommand());
+program.addCommand(eventWatchCommand());
 program.addCommand(sshCommand());
+program.addCommand(acpCommand());
+if (plansCommandEnabled()) program.addCommand(plansCommand());
+if (process.env.OMC_MOBILE === '1') program.addCommand(mobileCommand());
+program.addCommand(buildPolicyCommand());
+program.addCommand(headroomCommand());
+program.addCommand(relayCommand());
+program.addCommand(a2aCommand());
+program.addCommand(toolsCommand());
+program.addCommand(secretCommand());
+if (process.env.OMC_GRAPH_WAITS === '1') program.addCommand(gateCommand());
+program.addCommand(repoRecapCommand());
+program.addCommand(channelCommand());
 program.addCommand(egressTunnelCommand());
 const mcp = mcpCommand().description('Find, add, list and call MCP servers');
 addMcpCallCommands(mcp);
@@ -3932,14 +4002,8 @@ program.addCommand(mcp);
 program.addCommand(instructionsCommand());
 program.addCommand(councilCommand());
 program.addCommand(guiCommand());
-program.addCommand(acpCommand());
-if (plansCommandEnabled()) program.addCommand(plansCommand());
-if (process.env.OMC_MOBILE === '1') program.addCommand(mobileCommand());
-program.addCommand(a2aCommand());
 program.addCommand(referencesCommand());
-program.addCommand(buildPolicyCommand());
 program.addCommand(remoteCommand());
-program.addCommand(secretCommand());
 program.addCommand(profileCommand());
 program.addCommand(notifyCommand());
 program.addCommand(advisorCommand());

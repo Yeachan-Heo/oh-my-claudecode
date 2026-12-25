@@ -5,11 +5,20 @@
  */
 
 import { Command } from 'commander';
+import { getGlobalOmcStatePath } from '../../utils/paths.js';
+import { claudeCore } from '../../a2a/core.js';
+import { startA2aServer } from '../../a2a/server.js';
 import {
+  A2A_PEERS_SWITCH_MESSAGE,
+  a2aPeersSwitchOn,
+  addPeerCommand,
   discoverAgent,
+  identityCommand,
   listAgents,
+  listPeersCommand,
   loginAgent,
   setAgentEnabledByName,
+  setPeerStatusCommand,
   showAgent,
   type A2aCommandContext,
 } from '../../a2a/commands.js';
@@ -76,6 +85,80 @@ Examples:
   $ omc a2a discover https://example.com/.well-known/agent.json --add partner`)
     .action(async (url: string, options: { add?: string }) => {
       process.exitCode = await discoverAgent(commandContext(), url, options.add);
+    });
+
+  cmd
+    .command('id')
+    .description('Print this instance\'s peer card; creates the identity on first use (needs OMC_A2A_PEERS=1)')
+    .option('--name <name>', 'peer name, [a-z0-9_-]+ (default omc; set on first use only)')
+    .option('--address <url>', 'address other peers reach this instance at (set on first use only)')
+    .action(async (options: { name?: string; address?: string }) => {
+      process.exitCode = await identityCommand(commandContext(), options);
+    });
+
+  const peers = cmd
+    .command('peers')
+    .description('Peers allowed to reach this instance (needs OMC_A2A_PEERS=1)');
+
+  peers
+    .command('add <card>')
+    .description('Add a peer from its omc-a2a:// card; it stays pending until accepted')
+    .action(async (card: string) => {
+      process.exitCode = await addPeerCommand(commandContext(), card);
+    });
+
+  peers
+    .command('accept <name>')
+    .description('Accept a pending or revoked peer')
+    .action(async (name: string) => {
+      process.exitCode = await setPeerStatusCommand(commandContext(), name, 'accepted');
+    });
+
+  peers
+    .command('revoke <name>')
+    .description('Revoke a peer; the change applies to the next request')
+    .action(async (name: string) => {
+      process.exitCode = await setPeerStatusCommand(commandContext(), name, 'revoked');
+    });
+
+  peers
+    .command('list')
+    .description('List peers with their status and address')
+    .action(async () => {
+      process.exitCode = await listPeersCommand(commandContext());
+    });
+
+  cmd
+    .command('serve')
+    .description('Answer accepted peers on loopback with one isolated claude -p run per message (needs OMC_A2A_PEERS=1)')
+    .option('--port <port>', 'port to listen on; 0 picks a free one', '7676')
+    .option('--host <host>', 'address to bind; only loopback is accepted', '127.0.0.1')
+    .action(async (options: { port: string; host: string }) => {
+      const ctx = commandContext();
+      if (!a2aPeersSwitchOn(ctx.env)) {
+        ctx.err(A2A_PEERS_SWITCH_MESSAGE);
+        process.exitCode = 1;
+        return;
+      }
+      const port = Number(options.port);
+      if (!Number.isInteger(port) || port < 0 || port > 65535) {
+        ctx.err('--port must be a whole number from 0 to 65535');
+        process.exitCode = 1;
+        return;
+      }
+      try {
+        const server = await startA2aServer({
+          stateDir: getGlobalOmcStatePath('a2a'),
+          core: claudeCore(ctx.env),
+          env: ctx.env,
+          port,
+          host: options.host,
+        });
+        ctx.out(`omc a2a listening on ${server.url}`);
+      } catch (error) {
+        ctx.err(`serve failed: ${error instanceof Error ? error.message : String(error)}`);
+        process.exitCode = 1;
+      }
     });
 
   return cmd;

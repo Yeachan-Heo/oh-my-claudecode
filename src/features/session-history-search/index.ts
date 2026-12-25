@@ -99,6 +99,7 @@ export function currentProjectRootsOf(projectRoot: string, literalDirectory: str
     .filter((value, index, arr): value is string => Boolean(value) && arr.indexOf(value) === index);
 }
 
+
 /** Project and legacy transcript targets of the current project; no session artifacts. */
 function buildCurrentProjectTranscriptTargets(projectRoot: string, transcriptProjectRoots: string[] = [projectRoot]): SessionTarget[] {
   const claudeDir = getClaudeConfigDir();

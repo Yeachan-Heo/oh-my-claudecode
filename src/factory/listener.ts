@@ -18,6 +18,9 @@ import { acquireChainSlot, releaseChainSlot } from '../hooks/session-end/guardra
 import { AFK_INCLUDE_USER_SETTINGS_ENV, defaultSpawnFn, factoryLinkArgv, type SpawnContext, type SpawnNextTracker } from '../hooks/session-end/spawn-next.js';
 import { DEFAULT_STALL_THRESHOLD_MS, detectStalledLinks, flagStall } from './watchdog.js';
 import { getOmcRoot } from '../lib/worktree-paths.js';
+import { emitWatchEvent } from '../features/event-watch/emit.js';
+import { githubWebhookEvent } from '../features/event-watch/github.js';
+import type { WatchEvent } from '../features/event-watch/types.js';
 
 export const INTAKE_LABEL = 'intake';
 export const INTAKE_ROUTE_TABLE: RouteTable = { 'success:intake': { stage: 'intent', skill: 'intent' } };
@@ -128,6 +131,8 @@ export interface ListenerDeps {
   audit?: (record: Record<string, unknown>) => void;
   /** Test seam: overrides the one-shot stall check scheduling for spawned links. */
   scheduleStallCheck?: (session: string) => void;
+  /** Sink for event-watch events raised by verified GitHub deliveries; defaults to the real notification path. */
+  emitWatch?: (event: WatchEvent) => Promise<unknown>;
 }
 
 export interface EventResult {
@@ -367,6 +372,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, config: 
     return;
   }
 
+  if (process.env.OMC_EVENT_WATCH === '1') {
+    await forwardWatchEvent(req.headers['x-github-event'], event, config, deps);
+  }
+
   // A body carrying check_suite is a CI check-run webhook; everything else is
   // tracker issue intake.
   const result = hasCheckSuite(event)
@@ -374,6 +383,27 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, config: 
     : processEvent(event, config, deps);
   res.writeHead(result.status, { 'content-type': 'application/json' });
   res.end(JSON.stringify(result));
+}
+
+/**
+ * With OMC_EVENT_WATCH=1 a verified pull_request or workflow_run delivery for a
+ * whitelisted repository is also reported as an event-watch event. The event id
+ * matches the polling observer's, so the same change is sent once. Best-effort:
+ * a failure here never changes the answer to GitHub.
+ */
+async function forwardWatchEvent(
+  header: string | string[] | undefined,
+  body: unknown,
+  config: ListenerConfig,
+  deps: ListenerDeps,
+): Promise<void> {
+  const watched = githubWebhookEvent(Array.isArray(header) ? header[0] : header, body);
+  if (watched === null || !config.whitelist.includes(watched.projectName)) return;
+  try {
+    await (deps.emitWatch ?? ((event: WatchEvent) => emitWatchEvent(event)))(watched);
+  } catch {
+    // reporting failures are not the caller's problem
+  }
 }
 
 function hasCheckSuite(event: TrackerEvent | CheckRunEvent): event is CheckRunEvent {

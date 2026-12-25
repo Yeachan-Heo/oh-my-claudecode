@@ -1045,6 +1045,13 @@ function grepContextPreCheck(targetPath, env = process.env) {
   return String(env.OMC_GREP_CONTEXT ?? '').trim() === '1' ? null : 0;
 }
 
+// observation-capture.mjs and memory-bridge-pretool.mjs are off unless OMC_OBSERVATIONS=1. They are registered for every tool call,
+// so with the switch off run.cjs exits here and starts no child for them. Returns 0 to exit, or null to run the hook.
+const OBSERVATION_HOOKS = new Set(['observation-capture.mjs', 'memory-bridge-pretool.mjs']);
+function observationsPreCheck(targetPath, env = process.env) {
+  if (!OBSERVATION_HOOKS.has(basename(targetPath))) return null;
+  return String(env.OMC_OBSERVATIONS ?? '').trim() === '1' ? null : 0;
+}
 // channel-stream-hook.mjs does nothing unless OMC_CHANNEL_STREAM is set (the same test the script makes). Returns 0 to exit
 // without starting it, or null to run it. It is registered for StopFailure, so with the switch off only
 // run.cjs itself starts, not the script.
@@ -1313,7 +1320,7 @@ if (require.main === module) {
     else process.exitCode = 0;
   } else if (!target) {
     process.exit(0);
-  } else if (disableOmcPreCheck(target) === 0 || grepContextPreCheck(target) === 0 || channelStreamPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0 || deliveryCheckPreCheck(target) === 0 || visionBridgePreCheck(target) === 0) {
+  } else if (disableOmcPreCheck(target) === 0 || grepContextPreCheck(target) === 0 || channelStreamPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0 || observationsPreCheck(target) === 0 || deliveryCheckPreCheck(target) === 0 || visionBridgePreCheck(target) === 0) {
     process.exitCode = 0;
   } else {
     const resolution = resolveTarget(target);
@@ -1391,6 +1398,7 @@ module.exports = {
   grepContextPreCheck,
   channelStreamPreCheck,
   accountsNoticePreCheck,
+  observationsPreCheck,
   deliveryCheckPreCheck,
   visionBridgePreCheck,
   releaseGenericChild,

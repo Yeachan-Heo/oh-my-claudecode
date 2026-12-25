@@ -34,6 +34,7 @@ const OPTIONAL_GENERATED_PAYLOADS = new Set([
   'dist/hooks/beads-context/core.js',
   'dist/lib/code-index/pointers.js',
   'dist/lib/presence.js',
+  'dist/notifications/outbox.js',
   'dist/policy/session-drift.js',
 ]);
 

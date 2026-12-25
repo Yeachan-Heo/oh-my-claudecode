@@ -26,6 +26,7 @@ interface RunnerExports {
   resolveGenericChildCommand(targetPath: string, extraArgs: string[], platform: NodeJS.Platform): string[];
   grepContextPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
   accountsNoticePreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
+  observationsPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
   deliveryCheckPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
   visionBridgePreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
   resolveHookTimeoutMs(targetPath: string, extraArgs: string[]): { event: string; timeoutMs: number } | null;
@@ -56,10 +57,10 @@ const EXPECTED_LINUX: Record<string, number> = {
   UserPromptSubmit: 3,
   UserPromptExpansion: 1,
   SessionStart: 10,
-  PreToolUse: 8,
+  PreToolUse: 9, // +1: memory-bridge-pretool.mjs is registered and stops in run.cjs unless OMC_OBSERVATIONS=1
   PermissionRequest: 3,
   Notification: 2,
-  PostToolUse: 10, // project hooks as workers plus three children: the grep context hook, media-wake.mjs and auto-check.mjs; vision-bridge.mjs stops in run.cjs
+  PostToolUse: 11, // project hooks as workers plus three children: the grep context hook, media-wake.mjs and auto-check.mjs; vision-bridge.mjs and observation-capture.mjs stop in run.cjs
   PostToolUseFailure: 2,
   SubagentStart: 2,
   SubagentStop: 2,
@@ -75,10 +76,10 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   UserPromptSubmit: 3,
   UserPromptExpansion: 1,
   SessionStart: 15,
-  PreToolUse: 9,
+  PreToolUse: 10, // +1: memory-bridge-pretool.mjs is registered and stops in run.cjs unless OMC_OBSERVATIONS=1
   PermissionRequest: 4,
   Notification: 3,
-  PostToolUse: 13, // project hooks as workers plus three children: the grep context hook, media-wake.mjs and auto-check.mjs; vision-bridge.mjs stops in run.cjs
+  PostToolUse: 14, // project hooks as workers plus three children: the grep context hook, media-wake.mjs and auto-check.mjs; vision-bridge.mjs and observation-capture.mjs stop in run.cjs
   PostToolUseFailure: 3,
   SubagentStart: 3,
   SubagentStop: 3,
@@ -100,6 +101,8 @@ function nodeProcessesForHook(hook: HookCommand, platform: NodeJS.Platform): num
   if (!existsSync(targetPath)) throw new Error(`hook target is missing: ${targetPath}`);
   // Outside an account session (no OMC_ACCOUNTS_STATE_DIR) the account notice exits in run.cjs, before its own process starts.
   if (runner.accountsNoticePreCheck(targetPath, {}) === 0) return 1;
+  // With OMC_OBSERVATIONS unset the observation hooks exit in run.cjs: only the runner process starts.
+  if (runner.observationsPreCheck(targetPath, {}) === 0) return 1;
   // With OMC_DELIVERY_CHECK_COMMAND unset the delivery check exits in run.cjs too; the budget is pinned with the switch unset.
   if (runner.deliveryCheckPreCheck(targetPath, {}) === 0) return 1;
   // The vision bridge stops in run.cjs unless OMC_VISION_BRIDGE is 1, as it does in every session that has not turned it on.
@@ -130,6 +133,23 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
 
   it('pins node processes per hook event on Windows', () => {
     expect(nodeProcessesPerEvent('win32')).toEqual(EXPECTED_WINDOWS);
+  });
+
+  it('SubagentStop runs only the subagent tracker (its critic verdict runs in-process, no hook of its own)', () => {
+    const targets = (HOOKS.hooks.SubagentStop ?? [])
+      .flatMap(entry => entry.hooks)
+      .map(hook => hook.args?.[1]);
+    expect(targets).toEqual([`${PLUGIN_ROOT_VAR}/scripts/subagent-tracker.mjs`]);
+  });
+
+  it('starts no observation hook child unless OMC_OBSERVATIONS=1', () => {
+    for (const script of ['observation-capture.mjs', 'memory-bridge-pretool.mjs']) {
+      const target = join(REPO_ROOT, 'scripts', script);
+      expect(runner.observationsPreCheck(target, {})).toBe(0);
+      expect(runner.observationsPreCheck(target, { OMC_OBSERVATIONS: '0' })).toBe(0);
+      expect(runner.observationsPreCheck(target, { OMC_OBSERVATIONS: '1' })).toBeNull();
+    }
+    expect(runner.observationsPreCheck(join(REPO_ROOT, 'scripts', 'session-start.mjs'), {})).toBeNull();
   });
 
   it('starts no grep context child unless OMC_GREP_CONTEXT=1', () => {

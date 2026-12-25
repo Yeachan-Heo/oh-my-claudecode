@@ -1654,6 +1654,36 @@ Registered under `StopFailure` in `hooks/hooks.json`. It records the error row o
 - Text sent to the chat (the end text of a draft and the text blocks) is masked by its token shape: known key prefixes, JWTs, Bearer and Bot values of token shape, and `NAME=value` assignments whose name contains `KEY`, `TOKEN`, `SECRET`, `PASS` and similar. The assignment rule masks the value of a plain word such as `passed: 42` as well; `redact.ts` has no option that tells a secret value from a plain one.
 - Default off: `scripts/run.cjs` exits before it starts the script when the variable is unset or empty. Each event then starts only the runner's node process, with no child, no input read and no state written. With the switch set, the script runs as a child of the runner (two node processes per event on Linux, three on Windows).
 
+## Observations (`OMC_OBSERVATIONS`)
+
+Set `OMC_OBSERVATIONS=1` to record what the tools did and turn it into observations of the project. Nothing is recorded without it.
+
+- `observation-capture.mjs` (PostToolUse) stores one compact row per tool call in `<omcRoot>/state/observations/events.db`: the tool, the paths, the command cut to 300 characters, the exit code when the tool response carries one (a Bash response does not; a failed Bash call reaches PostToolUseFailure, which is not captured), and the last 300 characters of the result text (the stdout and stderr of a Bash call, or the text blocks of a response). Private blocks are removed and credentials are masked first. A session in off-record mode records nothing. The hook never blocks the call.
+- `observer.mjs` runs detached from SessionEnd and from SessionStart (for the sessions before the current one). It sends batches of 20 calls to one model call each (no tools, no session history kept) and stores the observations and a summary, stamped with the time of their last event. A summary is kept only when one of its fields has text. A project has one observer at a time (a lease of 10 minutes, renewed before each model call). Processed events are removed after seven days. The events of an off-record session are removed.
+- `memory-bridge-pretool.mjs` (PreToolUse) adds the observation index to a call that reads Claude Code's native memory folder (under `CLAUDE_CONFIG_DIR`, or `~/.claude`) or calls another server's memory tool. OMC's own memory tools are left out.
+- SessionStart adds an `[OBSERVATION INDEX]` block with the 30 newest observations, at most 2000 bytes, inside the untrusted content envelope.
+- `omc memory corpus build|list|prime|query|rebuild|reprime` answers questions from filtered sets of observations (the knowledge agent skill).
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_OBSERVATIONS` | (unset, off) | `1` turns the capture, the observer, the index, the memory bridge and the corpus commands on. Any other value leaves them off. |
+| `OMC_OBSERVER_MAX_CALLS` | `10` | Model calls the observer may make for one session. Events beyond the limit are dropped from the queue, since no call would process them. |
+| `OMC_MEMORY_WATCH_ROOTS` | (unset) | Comma-separated absolute folders whose reads and listings get the observation index in the memory bridge, in addition to Claude Code's native memory folders. |
+
+The observer needs `better-sqlite3`; without it the capture does nothing, and `omc memory corpus` prints the remedy `npm rebuild better-sqlite3`.
+
+### Observation timeline in the read gate (`read-gate-history.mjs`)
+
+Set `OMC_READ_GATE_HISTORY=1` (with `OMC_OBSERVATIONS=1`) to show the observations of a file in the read gate. An observation belongs to a file when its `files` list names the file's realpath. The timeline lists up to 15 observations, newest first, with the time, type, title and mem id of each, and names `mem_get` to read them whole. `mem_get` is in the opt-in `mem` group, so `OMC_ENABLE_TOOLS=mem` must be set for the pointer to work.
+
+- A full `Read` of an oversized file (no `offset` or `limit`) gets the timeline in its warning and in its denial, at most 2000 bytes. With `OMC_READ_SKELETON=1` the skeleton redirect carries it instead.
+- A full `Read` of a file of 8 KB or more, below the budget, gets the timeline once per file and session as context, at most 1400 bytes. Reads with `offset` or `limit` and subagent reads get nothing.
+- The timeline is left out when the file changed after its newest observation, when the observation store is missing, or when the lookup takes more than 300 ms.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_READ_GATE_HISTORY` | (unset, off) | `1` adds the observation timeline to the read gate, as described above; it needs `OMC_OBSERVATIONS=1`. Any other value leaves the gate as before. |
+
 ## Magic Keywords
 
 Magic keywords automatically activate OMC skills or execution modes when specific words or patterns are detected in the user's natural language prompt. No slash command is needed — include a keyword in your prompt and the feature activates automatically.
