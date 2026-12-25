@@ -138,6 +138,28 @@ function writeAllSync(
   }
 }
 
+/** Errno codes meaning the filesystem cannot change Unix permissions (DrvFs, exFAT, some shares). */
+const MODE_UNSUPPORTED_CODES = new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EINVAL"]);
+
+/**
+ * Probe, right after this process created a temp file with mode 0600, whether the
+ * filesystem enforces Unix modes. A chmod that leaves the mode unchanged proves it
+ * does not; the caller then skips the 0600 check for this one file. A file that
+ * already has mode 0600, or whose mode a chmod changed, keeps the check.
+ */
+function privateModeEnforced(fd: number): boolean {
+  if (process.platform === "win32") return true;
+  const before = Number(fsSync.fstatSync(fd).mode) & 0o777;
+  if (before === 0o600) return true;
+  try {
+    fsSync.fchmodSync(fd, 0o600);
+  } catch (error) {
+    if (MODE_UNSUPPORTED_CODES.has((error as NodeJS.ErrnoException).code ?? "")) return false;
+    throw error;
+  }
+  return (Number(fsSync.fstatSync(fd).mode) & 0o777) !== before;
+}
+
 /**
  * Verify the unpublished generation before it can be renamed into place.
  * The descriptor check prevents writes through a special file or a hardlink;
@@ -149,6 +171,7 @@ function verifyPrivateTempFile(
   tempPath: string,
   label: string,
   operations?: AtomicWriteOperations,
+  modeEnforced = true,
 ): void {
   const fdStats = descriptorStats(fd, operations);
   let pathStats: IdentityStats;
@@ -161,7 +184,7 @@ function verifyPrivateTempFile(
   const isPrivateRegularSingleLink = (stats: IdentityStats): boolean =>
     stats.isFile() &&
     (isWindows ? Number(stats.nlink) <= 1 : Number(stats.nlink) === 1) &&
-    (isWindows || (Number(stats.mode) & 0o777) === 0o600);
+    (isWindows || !modeEnforced || (Number(stats.mode) & 0o777) === 0o600);
   if (
     !isPrivateRegularSingleLink(fdStats) ||
     !isPrivateRegularSingleLink(pathStats)
@@ -367,6 +390,7 @@ export async function atomicWriteJson(
     // Write to temp file with exclusive creation (wx = O_CREAT | O_EXCL | O_WRONLY)
     fd = await fs.open(tempPath, "wx", 0o600);
     try {
+      const modeEnforced = privateModeEnforced(fd.fd);
       let offset = 0;
       while (offset < jsonContent.length) {
         const { bytesWritten } = await fd.write(
@@ -382,7 +406,7 @@ export async function atomicWriteJson(
       }
       // Sync file data to disk before rename
       await fd.sync();
-      verifyPrivateTempFile(fd.fd, tempPath, "atomic JSON write");
+      verifyPrivateTempFile(fd.fd, tempPath, "atomic JSON write", undefined, modeEnforced);
       backupPath = preservePriorTarget(filePath);
       hooks?.beforeRename?.({ fd: fd.fd, tempPath });
       // Keep the opened descriptor live through rename so publication can be
@@ -485,13 +509,15 @@ export function atomicWriteFileSync(
       ? operations.open(tempPath, fsSync.constants.O_CREAT | fsSync.constants.O_EXCL | fsSync.constants.O_WRONLY, 0o600)
       : fsSync.openSync(tempPath, "wx", 0o600);
 
+    const modeEnforced = privateModeEnforced(fd);
+
     // Write content
     writeAllSync(fd, content, "atomic write");
 
     // Sync file data to disk before rename
     fsSync.fsyncSync(fd);
 
-    verifyPrivateTempFile(fd, tempPath, "atomic write", operations);
+    verifyPrivateTempFile(fd, tempPath, "atomic write", operations, modeEnforced);
 
     backupPath = preservePriorTarget(filePath, operations);
     hooks?.beforeRename?.({ fd, tempPath });
@@ -855,10 +881,11 @@ export function atomicWriteBatchSync(
       // target mode; the latter is applied only after the atomic replacement.
       const fd = fsSync.openSync(write.tempPath, "wx", 0o600);
       write.fd = fd;
+      const modeEnforced = privateModeEnforced(fd);
       try {
         writeAllSync(fd, write.content, "atomic batch write");
         fsSync.fsyncSync(fd);
-        verifyPrivateTempFile(fd, write.tempPath, "atomic batch write");
+        verifyPrivateTempFile(fd, write.tempPath, "atomic batch write", undefined, modeEnforced);
       } catch (error) {
         fsSync.closeSync(fd);
         write.fd = null;

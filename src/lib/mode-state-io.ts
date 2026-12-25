@@ -274,6 +274,47 @@ function ownerLive(owner: MutationLockOwner): boolean | null {
   return current === 'absent' ? false : current === owner.processStart;
 }
 
+// Errno codes meaning the filesystem has no hard links (DrvFs, exFAT, some shares).
+const LINK_UNSUPPORTED_CODES = new Set(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EINVAL']);
+
+// An empty lock artifact younger than this is still being written by its publisher.
+const EMPTY_LOCK_GRACE_MS = 5000;
+
+/**
+ * Publish the owner record at `path`, which must not exist. The fully written temp
+ * file is hard-linked into place when the filesystem supports links. Where it refuses
+ * them, the same bytes are written under an exclusive create on `path`. EEXIST always
+ * means another owner holds the lock.
+ */
+function publishLockArtifact(tempPath: string, path: string, content: string): void {
+  try {
+    linkSync(tempPath, path);
+    return;
+  } catch (error) {
+    if (!LINK_UNSUPPORTED_CODES.has((error as NodeJS.ErrnoException).code ?? '')) throw error;
+  }
+  const fd = openSync(path, 'wx', 0o600);
+  try {
+    writeAllSync(fd, content, 'lock owner publication');
+    fsyncSync(fd);
+  } catch (error) {
+    try { closeSync(fd); } catch { /* best effort */ }
+    try { unlinkSync(path); } catch { /* best effort */ }
+    throw error;
+  }
+  closeSync(fd);
+}
+
+/** True for an empty lock artifact created moments ago: its publisher has not written the owner record yet, so it is not abandoned. */
+function isFreshEmptyLockArtifact(path: string): boolean {
+  try {
+    const stats = statSync(path);
+    return stats.isFile() && stats.size === 0 && Date.now() - stats.mtimeMs < EMPTY_LOCK_GRACE_MS;
+  } catch {
+    return false;
+  }
+}
+
 function publishLockOwner(path: string, owner: MutationLockOwner): boolean {
   const tempPath = `${path}.${owner.pid}.${owner.nonce}.tmp`;
   let fd: number | undefined;
@@ -283,7 +324,7 @@ function publishLockOwner(path: string, owner: MutationLockOwner): boolean {
     fsyncSync(fd);
     closeSync(fd);
     fd = undefined;
-    linkSync(tempPath, path);
+    publishLockArtifact(tempPath, path, JSON.stringify(owner));
     try {
       unlinkSync(tempPath);
     } catch (error) {
@@ -386,7 +427,7 @@ function acquireFileLockAt(path: string, attempts: number): MutationLock | null 
       fsyncSync(fd);
       closeSync(fd);
       fd = undefined;
-      linkSync(tempPath, path);
+      publishLockArtifact(tempPath, path, JSON.stringify(owner));
       try {
         unlinkSync(tempPath);
       } catch (error) {
@@ -413,6 +454,14 @@ function acquireFileLockAt(path: string, attempts: number): MutationLock | null 
       if (observedIdentity === null) continue;
       const existing = readLockOwner(path);
       if (existing === 'absent') continue;
+      if (!existing && isFreshEmptyLockArtifact(path)) {
+        lastMutationLockFailure = 'contention';
+        if (attempt + 1 < attempts) {
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+          continue;
+        }
+        return null;
+      }
       if (!existing) {
         lastMutationLockFailure = 'unverifiable';
         return null;
@@ -507,6 +556,16 @@ function acquireLockAt(path: string, attempts = 50): MutationLock | null {
     }
     const artifact = readLockOwner(path);
     if (artifact !== 'absent') {
+      if (!artifact && isFreshEmptyLockArtifact(path)) {
+        db.exec('ROLLBACK');
+        db.close();
+        if (attempts > 1) {
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+          return acquireLockAt(path, attempts - 1);
+        }
+        lastMutationLockFailure = 'contention';
+        return null;
+      }
       if (!artifact) {
         db.exec('ROLLBACK');
         db.close();
