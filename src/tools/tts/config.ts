@@ -27,7 +27,7 @@ export function openAiSpeechConfig(modelOverride?: string): OpenAiSpeechConfig {
   if (override) {
     const check = validateServiceUrl(override, { allowLoopbackHttp: true });
     if (!check.allowed) throw new Error(`OMC_TTS_BASE_URL ${check.reason}`);
-    assertAddressNotFromProject('OMC_TTS_BASE_URL', 'OMC_TTS_API_KEY');
+    assertAddressNotFromProject('OMC_TTS_BASE_URL', 'OMC_TTS_API_KEY', process.env, [OPENAI_SPEECH_BASE_URL]);
   }
 
   return {
