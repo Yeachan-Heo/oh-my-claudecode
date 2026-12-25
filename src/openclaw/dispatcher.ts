@@ -239,6 +239,31 @@ function refusingCommand(segment: string): string | undefined {
   return undefined;
 }
 
+/** Whether `offset` lies in the body of a here-document (`<<`, not `<<<`) that starts before it. */
+function inHereDocBody(template: string, offset: number): boolean {
+  const operator = /(?<!<)<<(?!<)(-?)[ \t]*(["']?)([A-Za-z_]\w*)\2/g;
+  let m: RegExpExecArray | null;
+  while ((m = operator.exec(template)) !== null) {
+    const bodyStart = template.indexOf("\n", (m.index ?? 0) + m[0].length) + 1;
+    if (bodyStart === 0 || bodyStart > offset) continue;
+    const name = m[3];
+    const stripTabs = m[1] === "-";
+    let bodyEnd = template.length;
+    for (let pos = bodyStart; pos <= template.length; ) {
+      const eol = template.indexOf("\n", pos);
+      const line = template.slice(pos, eol === -1 ? template.length : eol);
+      if ((stripTabs ? line.replace(/^\t+/, "") : line) === name) {
+        bodyEnd = pos;
+        break;
+      }
+      if (eol === -1) break;
+      pos = eol + 1;
+    }
+    if (offset < bodyEnd) return true;
+  }
+  return false;
+}
+
 function refusalMessage(key: string, where: string): string {
   return `Refused {{${key}}} ${where}: the value would be parsed again by a shell. Read it from the environment instead, as $OPENCLAW_VAR_${key} inside the command (for example sh -c 'printf "%s" "$OPENCLAW_VAR_${key}"').`;
 }
@@ -270,6 +295,7 @@ export async function wakeCommandGateway(
         const refusing = refusingCommand(segment);
         if (refusing !== undefined) throw new Error(refusalMessage(key, `after "${refusing}" in the same command`));
         const ref = `\${${OPENCLAW_VAR_PREFIX}${key}}`;
+        if (inHereDocBody(gatewayConfig.command, offset)) throw new Error(refusalMessage(key, "inside a here-document body"));
         switch (quote) {
           case "double":
             return ref;

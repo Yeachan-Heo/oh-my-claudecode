@@ -35,6 +35,10 @@ describe('OpenClaw command gate: forms that pass the value as data', () => {
       'author-written environment reference in sh -c',
       (out: string) => `sh -c 'printf "%s\\n" "$OPENCLAW_VAR_text" > ${out}'`,
     ],
+    [
+      'placeholder after a here-document ends',
+      (out: string) => `cat <<'EOF' > /dev/null\nplain text\nEOF\nprintf '%s\\n' {{text}} > ${out}`,
+    ],
   ])('%s', async (name, build) => {
     const out = outFor(name);
     const result = await run(build(out));
@@ -59,6 +63,9 @@ describe('OpenClaw command gate: placeholders after a nested shell, remote or co
     ['perl -e', (_out: string) => `perl -e {{text}}`],
     ['php -r', (_out: string) => `php -r {{text}}`],
     ['sh -c inside command substitution', (out: string) => `printf '%s' "$(sh -c 'printf %s {{text}}')" > ${out}`],
+    ['heredoc with quoted delimiter', (out: string) => `cat <<'EOF' > ${out}\n{{text}}\nEOF`],
+    ['heredoc with bare delimiter', (out: string) => `cat <<EOF > ${out}\n{{text}}\nEOF`],
+    ['heredoc with dash and tab-stripped delimiter', (out: string) => `cat <<-EOF > ${out}\n\t{{text}}\n\tEOF`],
   ])('%s', async (_name, build) => {
     const out = outFor(_name);
     const result = await run(build(out));
