@@ -63,12 +63,12 @@ These symbols are deprecated in this release, and nothing below is removed yet. 
 | `PersistentModeResult.mode` value `'todo-continuation'`, `PersistentModeResult.metadata.todoContinuationAttempts` | no replacement; `'todo-continuation'` is no longer produced and the metadata field is no longer set; both removed in the next major | #5507 |
 | `OMC_JEV=intent` (Jev point), `OMC_JEV_INTENT_APPLY` (env var) | no replacement; the intent point is retired (#5039), so both settings are ignored; SessionStart prints one notice per session (not from the HUD or per prompt); removed two minor releases after this release | #5474 |
 | Project memory helpers (3): `inferDirectiveFromPattern` (internal: not exported from the package root or its exports map), `updateDirectoryAccess`, `decayHotPaths` (the last two are exported from the package root) | no replacement; removed in the next major | #5523 |
-| `profile` command (`omc profile`), the `--profile` / `-P` launch flag and `OMC_PROFILES_DIR` (`profileCommand`, `resolveLaunchProfileDir`, `extractProfileFlag`). `omc model-profile` and `--model-profile` are not affected | use one config directory per account: `CLAUDE_CONFIG_DIR=<dir> omc setup`, with one shell alias per account (docs/authentication.md); removed in the next major | this PR
-| Custom tools: the `custom_tools_reload` MCP tool and the `custom` tool group (`src/tools/custom/`) | Claude Code user tools through MCP servers (`claude mcp add`); removed in the next major | this PR
-| `OMC_MODEL_OVERLAY` environment variable, `templates/model-overlays/`, and `scripts/model-overlay.mjs` | no replacement; removed in the next major | this PR
-| Context injector (`ContextCollector`, `contextCollector`, `injectPendingContext`, `injectContextIntoText`, `createContextInjectorHook`, and their types) | no replacement; removed in the next major | this PR
-| Commands module (`expandCommand`, `expandCommandPrompt`, `getCommand`, `getAllCommands`, `listCommands`, `commandExists`, `expandCommands`, `getCommandsDir`, `ExpandedCommand`). The root `CommandInfo` export is not deprecated | Claude Code commands and skills (docs/skills.md); removed in the next major | this PR
-| CLI `omc autoresearch` (prints a hard-deprecation message only) | `/oh-my-claudecode:autoresearch` skill; removed in the next major | this PR
+| `profile` command (`omc profile`), the `--profile` / `-P` launch flag and `OMC_PROFILES_DIR` (`profileCommand`, `resolveLaunchProfileDir`, `extractProfileFlag`). `omc model-profile` and `--model-profile` are not affected | use one config directory per account: `CLAUDE_CONFIG_DIR=<dir> omc setup`, with one shell alias per account (docs/authentication.md); removed in the next major | #6212
+| Custom tools: the `custom_tools_reload` MCP tool and the `custom` tool group (`src/tools/custom/`) | Claude Code user tools through MCP servers (`claude mcp add`); removed in the next major | #6212
+| `OMC_MODEL_OVERLAY` environment variable, `templates/model-overlays/`, and `scripts/model-overlay.mjs` | no replacement; removed in the next major | #6212
+| Context injector (`ContextCollector`, `contextCollector`, `injectPendingContext`, `injectContextIntoText`, `createContextInjectorHook`, and their types) | no replacement; removed in the next major | #6212
+| Commands module (`expandCommand`, `expandCommandPrompt`, `getCommand`, `getAllCommands`, `listCommands`, `commandExists`, `expandCommands`, `getCommandsDir`, `ExpandedCommand`). The root `CommandInfo` export is not deprecated | Claude Code commands and skills (docs/skills.md); removed in the next major | #6212
+| CLI `omc autoresearch` (prints a hard-deprecation message only) | `/oh-my-claudecode:autoresearch` skill; removed in the next major | #6212
 
 ---
 
