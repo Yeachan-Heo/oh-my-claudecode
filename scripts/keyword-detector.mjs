@@ -38,7 +38,6 @@ import { detectWorkContext, projectScanDirectory, readWorkContextMode, scanProje
 import { isJevShadowOptedIn, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { choiceOf } from './lib/jev-answers.mjs';
 import { offRecordCommand, offRecordMarkedSync, offRecordSwitchOn, parseRecordSwitch, setOffRecord } from './lib/off-record-gate.mjs';
-import { consumeSpokenRequestNote } from './lib/voice-pending.mjs';
 import { formatTimeEnvelope, readPromptMs, timeEnvelopeFile, writePromptMs } from './lib/time-envelope.mjs';
 import { createPrdScaffold } from './lib/ralph-startup.mjs';
 import { recordPromptShape } from './lib/plan-turn-guard.mjs';
@@ -2802,10 +2801,6 @@ async function main() {
     if (workContextNoteText) {
       taskSizeNotes.push(workContextNoteText);
       taskSizeNoteCommits.push(commitWorkContextNote);
-    }
-    if (process.env.OMC_VOICE === '1') {
-      const spokenRequestNote = await consumeSpokenRequestNote(Date.now());
-      if (spokenRequestNote) taskSizeNotes.push(spokenRequestNote);
     }
 
     // RALPLAN gate (issue #997), applied before task-size suppression as in the TypeScript
