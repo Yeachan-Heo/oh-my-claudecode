@@ -23,6 +23,7 @@ import {
   type ContainerRuntime,
 } from './container-launch.js';
 import { teamStateRoot } from './state-paths.js';
+import { sep } from 'node:path';
 import { recordContainerLaunch } from './container-launch-record.js';
 import { findWorkspaceRoot, WORKSPACE_MARKER } from '../lib/worktree-paths.js';
 
@@ -530,12 +531,34 @@ export function resolveWorkerSandboxMode(config: Pick<WorkerLaunchConfig, 'sandb
   return 'workspace-write';
 }
 
+/** Whether `path` is `dir` or lies under it. */
+function isInsideDir(path: string, dir: string): boolean {
+  const target = resolve(path);
+  const base = resolve(dir);
+  return target === base || target.startsWith(base + sep);
+}
+
+/**
+ * A workspace-write sandbox confines Codex to its cwd. A worker still writes the team state root (under the leader)
+ * and, in a worktree, commits to the shared git dir, so those are granted with --add-dir unless they lie under cwd.
+ */
+function sandboxWritableDirFlags(config: WorkerLaunchConfig): string[] {
+  const leaderCwd = config.leaderCwd ?? config.cwd;
+  const dirs = [teamStateRoot(leaderCwd, config.teamName)];
+  if (resolve(config.cwd) !== resolve(leaderCwd)) {
+    const commonDir = resolveGitCommonDir(config.cwd);
+    if (commonDir) dirs.push(commonDir);
+  }
+  return dirs.filter((dir) => !isInsideDir(dir, config.cwd)).flatMap((dir) => ['--add-dir', dir]);
+}
+
 export function buildLaunchArgs(agentType: CliAgentType, config: WorkerLaunchConfig): string[] {
   const sandbox = resolveWorkerSandboxMode(config);
   if (sandbox && !SANDBOX_ENFORCING_PROVIDERS.has(agentType)) {
     throw new Error(`${agentType} cannot enforce OMC_SANDBOX_MODE=${sandbox}; refusing to start this worker.`);
   }
-  return getContract(agentType).buildLaunchArgs(config.model, config.reasoningEffort, config.extraFlags, sandbox);
+  const extraFlags = sandbox === undefined ? config.extraFlags : [...sandboxWritableDirFlags(config), ...(config.extraFlags ?? [])];
+  return getContract(agentType).buildLaunchArgs(config.model, config.reasoningEffort, extraFlags, sandbox);
 }
 
 export function buildWorkerArgv(agentType: CliAgentType, config: WorkerLaunchConfig): string[] {
