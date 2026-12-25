@@ -1,4 +1,6 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { adapterPid, freshPath, isAlive, projectWithAlias, runAcp, useAcpEnv } from './support.js';
 
@@ -24,8 +26,18 @@ describe('omc acp permission policy (end to end through the stub agent)', () => 
 
   it('approve-all approves a write request and the file is written', async () => {
     const out = freshPath('written.txt');
-    const { cwd } = projectWithAlias(['--mode', 'write', '--kind', 'edit', '--out', out], { permissions: 'approve-all' });
-    await runAcp(['run', 'stub', '--cwd', cwd, '--task', 'ping']);
+    const { cwd } = projectWithAlias(['--mode', 'write', '--kind', 'edit', '--out', out]);
+    // approve-all is a user-config choice: a project file cannot set it (see config-trust.test.ts).
+    const home = mkdtempSync(join(tmpdir(), 'omc-acp-home-'));
+    writeFileSync(join(home, 'config.json'), JSON.stringify({ acp: { permissions: 'approve-all' } }));
+    const previousHome = process.env.OMC_HOME;
+    process.env.OMC_HOME = home;
+    try {
+      await runAcp(['run', 'stub', '--cwd', cwd, '--task', 'ping']);
+    } finally {
+      if (previousHome === undefined) delete process.env.OMC_HOME;
+      else process.env.OMC_HOME = previousHome;
+    }
 
     expect(readFileSync(out, 'utf8')).toBe('written');
   });
