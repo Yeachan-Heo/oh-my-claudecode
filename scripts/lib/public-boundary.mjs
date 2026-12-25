@@ -467,10 +467,15 @@ function powerShellCommands(command) {
   // The targets of the `>` redirections of the command being read, and whether the next word is one.
   let targets = [];
   let redirectNext = false;
+  // Whether the last segment read was a closed quoted literal: a `{` at the start of the next code segment may follow it (`'a'{` in a switch).
+  let quotedBefore = false;
   // Open parentheses, each with the command it sits in; open braces (true: a script block; false: a variable, a hash table or text).
   const parens = [];
   const braces = [];
-  const blockKeywords = new Set(['try', 'catch', 'finally', 'else', 'elseif', 'do', 'until', 'while', 'for', 'foreach', 'if', 'switch', 'function', 'filter', 'trap', 'process', 'begin', 'end']);
+  const blockKeywords = new Set(['try', 'catch', 'finally', 'else', 'elseif', 'do', 'until', 'while', 'for', 'foreach', 'if', 'switch', 'function', 'filter', 'trap', 'process', 'begin', 'end', 'default', '%', '.', 'foreach-object', 'where-object']);
+  // A `{` that touches a word opens a script block after a block keyword (`try{`, `default{`, `%{`, `ForEach-Object{`), after `catch [Type]` or
+  // `trap [Type]`, after `function f()`, or after a quoted literal (`'a'{`).
+  const opensBlockAfter = (text, literal) => literal || blockKeywords.has(text.toLowerCase()) || (words.length === 1 && /^(catch|trap)$/i.test(words[0]) && text.endsWith(']')) || (words.length === 1 && /^(function|filter)$/i.test(words[0]) && text.endsWith(')'));
   const add = (text, expandable, at = 0) => {
     if (expandable && expandAt < 0) expandAt = (word ?? '').length + at;
     word = (word ?? '') + text;
@@ -525,16 +530,20 @@ function powerShellCommands(command) {
     if (segment.kind === 'comment') continue;
     if (segment.kind === 'single') {
       add(segment.closed ? segment.text.slice(1, -1).replace(/''/g, "'") : '', !segment.closed);
+      quotedBefore = segment.closed;
     } else if (segment.kind === 'double') {
       const content = segment.closed ? segment.text.slice(1, -1).replace(/`(.)/gs, '$1') : '';
       const dollar = content.indexOf('$');
       add(content, !segment.closed || dollar >= 0, Math.max(dollar, 0));
+      quotedBefore = segment.closed;
     } else if (segment.kind === 'here-single' && segment.closed) {
       // A closed @'...'@ is not expanded: its body is the text of the word.
       add(segment.text.slice(2, -3).replace(/^\r?\n/, ''), false);
     } else if (segment.kind !== 'code') {
       add('', true);
     } else {
+      const literalBefore = quotedBefore;
+      quotedBefore = false;
       for (let k = 0; k < segment.text.length; k += 1) {
         const char = segment.text[k];
         // A backtick before a line break continues the command on the next line; a bare line break ends it.
@@ -546,7 +555,11 @@ function powerShellCommands(command) {
         else if (char === ';' || char === '|' || char === '&') endCommand();
         // A script block opens with a `{` that starts a command or touches a keyword (`try{`), and its `}` ends the command. A `{`
         // after `$` or `@`, or touching any other word, is a variable, a hash table or text: its `}` is text too.
-        else if (char === '{' && (word === '$' || word === '@' || (word !== null && word !== '' && !blockKeywords.has(word)))) {
+        else if (char === '{' && (word === '$' || word === '@' || (word !== null && word !== '' && !opensBlockAfter(word, literalBefore && k === 0)))) {
+          braces.push(false);
+          add(char, false);
+        } else if (char === '{' && word === null && words.length > 0 && ['gh', 'git'].includes(commandName(words[0]).toLowerCase())) {
+          // A brace that is an argument of gh or git is text: the command goes on past it.
           braces.push(false);
           add(char, false);
         } else if (char === '{') {
@@ -850,17 +863,43 @@ function outputRedirections(command) {
   return found;
 }
 
-// The names that the commands before `index` on the line may write: the targets of the output redirections before it, and every word
-// of a command that is not known to only read. An unknown target is the UNKNOWN_WORD marker, which matches any file.
-function earlierWrites(commands, index, redirections) {
-  const written = [];
-  for (const { at, target } of redirections) {
-    if (at < commands[index].start) written.push(target);
-  }
-  for (const command of commands.slice(0, index)) {
-    written.push(...(command.targets ?? []), ...writeTargets(unwrapped(command.words)));
-  }
-  return written;
+// The names a command may write, for the rule that refuses a send when the line already names its body file: the targets of its output
+// redirections (`>` in PowerShell), and every word of a command that is not known to only read. A shell text is read word by word.
+function namesWrittenBy(command) {
+  const argv = unwrapped(command.words);
+  const names = [...(command.targets ?? [])];
+  if (argv.length > 0 && !readsOnly(argv)) names.push(...wordsOf(argv));
+  return names;
+}
+
+// The commands that only read a file. A redirection of their output still writes (see namesWrittenBy).
+const READ_ONLY_COMMANDS = new Set(['cat', 'ls', 'head', 'tail', 'wc', 'diff', 'cmp', 'test', '[', '[[', 'stat', 'file', 'grep', 'rg', 'get-content', 'test-path', 'get-item', 'gh']);
+const READ_ONLY_GIT = new Set(['add', 'diff', 'status', 'log']);
+
+function readsOnly(argv) {
+  const name = commandName(argv[0]).toLowerCase();
+  if (name === 'git') return READ_ONLY_GIT.has(argv.slice(1).find((word) => !word.startsWith('-')));
+  return READ_ONLY_COMMANDS.has(name);
+}
+
+// The words of a command and, for a shell that runs a text, the words of that text.
+function wordsOf(argv) {
+  if (argv.length === 0) return [];
+  const text = SHELLS.has(commandName(argv[0])) ? shellText(argv) : null;
+  const inner = text === null ? [] : simpleCommands(text).flatMap(({ words }) => wordsOf(unwrapped(words)));
+  return [...argv, ...inner];
+}
+
+// Whether a git commit reads its message from a file (-F, --file, --file=, -F<file>) that the line already names.
+function commitReadsWritten(argv, written) {
+  if (commandName(argv[0]) !== 'git' || argv.slice(1).find((word) => !word.startsWith('-')) !== 'commit') return false;
+  const files = argv.flatMap((word, i) => {
+    if (word === '-F' || word === '--file') return [argv[i + 1]];
+    if (word.startsWith('--file=')) return [word.slice('--file='.length)];
+    if (word.startsWith('-F') && word.length > 2) return [word.slice(2)];
+    return [];
+  });
+  return files.some((file) => file !== undefined && written.some((w) => writesFile(w, file, '', false)));
 }
 
 // The values of the options `names` (lower case) in `args`: `-name value`, and `-name:value` or `--name=value` read as the value
@@ -934,9 +973,13 @@ function shellWrites(text) {
 function writesFile(written, name, cwd, powershell) {
   const text = powershell ? written.replace(/\\/g, '/') : written;
   const at = text.lastIndexOf(UNKNOWN_WORD);
-  if (at < 0) return resolve(cwd, expandHome(text)) === resolve(cwd, expandHome(name));
-  const tail = text.slice(at + 1);
-  return tail !== '' && fileBase(tail) === fileBase(name);
+  // A name matches by its base name: the file itself, a path that ends in it, or a flag or an assignment with the file glued to it
+  // (`-obody.md`, `--output=body.md`, `-Path:body.md`, `F=body.md`). The part after an unknown expansion is read as the name.
+  const tail = at < 0 ? text : text.slice(at + 1);
+  const base = fileBase(name);
+  if (tail === '') return false;
+  if (tail === base || tail.endsWith(`/${base}`) || tail.endsWith(`=${base}`) || tail.endsWith(`:${base}`)) return true;
+  return text.startsWith('-') && tail.endsWith(base);
 }
 
 // The base name of a file argument, without the marker, with a backslash read as a separator.
@@ -1407,7 +1450,13 @@ function shellSends(command, cwd, powershell, heredocs, state = { changed: false
   let dir = cwd;
   const commands = powershell ? powerShellCommands(command).map((words) => ({ words, start: 0, end: 0, targets: words.targets ?? [] })) : simpleCommands(command);
   const redirections = powershell ? [] : outputRedirections(command);
+  // The names that the commands before this one may write. They are collected once, as the line is read: the names of a command are
+  // added when the next command starts, and a redirection when the command after it starts.
+  const written = [...(state.written ?? [])];
+  let redirected = 0;
   for (let index = 0; index < commands.length; index += 1) {
+    while (redirected < redirections.length && redirections[redirected].at < commands[index].start) written.push(redirections[redirected++].target);
+    if (index > 0) written.push(...namesWrittenBy(commands[index - 1]));
     const { words } = commands[index];
     const argv = unwrapped(words);
     // A repository variable that an earlier command of the line sets is exported to this one (`export GIT_DIR=<dir>`), so the
@@ -1418,7 +1467,6 @@ function shellSends(command, cwd, powershell, heredocs, state = { changed: false
     const name = commandName(argv[0]);
     const commandDir = wrapperDirectory(words, argv, dir);
     const assigned = assignedRepository(words, argv, exported);
-    const written = [...(state.written ?? []), ...earlierWrites(commands, index, redirections)];
     // A command word that a shell expansion sets is unknown when the expansion is the name (`$CMD`). With an expansion in its
     // directory (`$DIR/gh`), the name is the basename, read as it is.
     const unknown = name.includes(UNKNOWN_WORD);
@@ -1446,8 +1494,9 @@ function shellSends(command, cwd, powershell, heredocs, state = { changed: false
       continue;
     }
     if (sendsText(argv, commandDir)) {
-      sends.push({ argv, dir: commandDir, assigned, afterChange: state.changed, afterBranch: state.branched, stdin: stdinHeredocs(commands, index, heredocs, command), written });
+      sends.push({ argv, dir: commandDir, assigned, afterChange: state.changed, afterBranch: state.branched, stdin: stdinHeredocs(commands, index, heredocs, command), written: [...written] });
     }
+    if (name === 'git' && commitReadsWritten(argv, written)) sends.push({ unreadable: true, dir: commandDir });
     if (name === 'git') {
       const { subcommand, index: at } = gitInvocation(argv, commandDir, assigned);
       if (COMMIT_MAKERS.has(subcommand) || makesRef(subcommand, argv, at)) state.changed = true;
