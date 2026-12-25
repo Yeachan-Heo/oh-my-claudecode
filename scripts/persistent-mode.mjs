@@ -42,7 +42,7 @@ import { stalledWaiters, stalledWaitersNotice } from "./lib/stalled-waiters.mjs"
 import { DISCIPLINE_UNWRITTEN_MESSAGE, evaluateEndGates, settleEndGate, settledBlockOutput } from "./lib/end-gates.mjs";
 import { yieldToDispatcher } from "./lib/stop-primary.mjs";
 import { advisorEnabled, takeAdvisorStopBlock } from "./lib/advisor.mjs";
-import { SERIES_WINDOW_MS } from "./lib/jev-failure-signature.mjs";
+import { nudgeThreshold, SERIES_WINDOW_MS } from "./lib/jev-failure-signature.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -708,8 +708,8 @@ async function resolveToolErrorStatePath(directory, sessionId) {
 
 /**
  * Read last tool error from the given state file.
- * Returns null if file doesn't exist or error is stale. A failure series (version 2) stays
- * readable for the series window; a plain error for 60 seconds.
+ * Returns null if file doesn't exist or error is stale. A failure series (version 2) at the nudge
+ * threshold stays readable for the series window; any other error for 60 seconds.
  */
 function readLastToolError(errorPath) {
   const toolError = readJsonFile(errorPath);
@@ -722,7 +722,8 @@ function readLastToolError(errorPath) {
     return null; // Invalid timestamp = stale
   }
   const age = Date.now() - parsedTime;
-  const maxAgeMs = toolError.version === 2 ? SERIES_WINDOW_MS : 60000;
+  const seriesWindow = toolError.version === 2 && Number(toolError.retry_count) >= nudgeThreshold();
+  const maxAgeMs = seriesWindow ? SERIES_WINDOW_MS : 60000;
   if (age > maxAgeMs) return null;
 
   return toolError;
