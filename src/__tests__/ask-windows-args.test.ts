@@ -59,6 +59,17 @@ describe('omc ask provider invocation on Windows', () => {
     });
   });
 
+  it('findWindowsCommand finds .com and .bat files, and a PATH entry wrapped in double quotes', () => {
+    const dirBat = join(root, 'bat-only');
+    const dirQuoted = join(root, 'quoted dir');
+    mkdirSync(dirBat, { recursive: true });
+    mkdirSync(dirQuoted, { recursive: true });
+    writeFileSync(join(dirBat, 'legacy-tool.bat'), '@echo off\r\n');
+    writeFileSync(join(dirQuoted, 'legacy-tool.com'), '');
+    expect(findWindowsCommand('legacy-tool', dirBat)).toBe(join(dirBat, 'legacy-tool.bat'));
+    expect(findWindowsCommand('legacy-tool', `"${dirQuoted}"`)).toBe(join(dirQuoted, 'legacy-tool.com'));
+  });
+
   it('findWindowsCommand takes .exe before .cmd and skips relative PATH entries', () => {
     const dirCmd = join(root, 'cmd-only');
     const dirBoth = join(root, 'both');

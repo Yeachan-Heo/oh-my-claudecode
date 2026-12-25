@@ -114,12 +114,13 @@ export function commandInvocation(program, args, { platform = process.platform, 
   return { file: comspec, args: ['/d', '/s', '/c', `"${line}"`], windowsVerbatimArguments: true };
 }
 
-// The absolute file a bare command name starts on Windows: the first absolute PATH entry holding name.exe, then name.cmd, as in the
-// default PATHEXT order. Null when no entry holds it.
+// The absolute file a bare command name starts on Windows: the first absolute PATH entry holding name with a PATHEXT extension, in the
+// default PATHEXT order (.com, .exe, .bat, .cmd). A PATH entry may be wrapped in double quotes, as Windows allows. Null when no entry holds it.
 export function findWindowsCommand(name, pathValue = process.env.PATH ?? '') {
-  for (const dir of pathValue.split(delimiter)) {
+  for (const entry of pathValue.split(delimiter)) {
+    const dir = entry.replace(/^"(.*)"$/, '$1');
     if (!dir || !isAbsolute(dir)) continue;
-    for (const extension of ['.exe', '.cmd']) {
+    for (const extension of ['.com', '.exe', '.bat', '.cmd']) {
       const candidate = join(dir, `${name}${extension}`);
       if (existsSync(candidate)) return candidate;
     }
