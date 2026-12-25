@@ -96,7 +96,7 @@ describe('role Bash guard: brace expansion, gh and /tmp redirections', () => {
     expect(vf('find . \\{-delete,-print\\}')).toBe(true);
   });
 
-  it('refuses a verify-profile command name that is an unquoted brace list, behind a wrapper, an assignment or in a shell text', () => {
+  it('refuses a verify-profile command name that is an unquoted brace list, with or without a path, behind a wrapper, an assignment or in a shell text', () => {
     for (const command of [
       '{rm,x} plik',
       '{rm,-rf,x}',
@@ -106,11 +106,24 @@ describe('role Bash guard: brace expansion, gh and /tmp redirections', () => {
       'xargs {rm,x} plik',
       '/bin/{rm,x} plik',
       '{ls,-la} .',
+      '{rm,-rf,./build}',
+      '{rm,src/a.ts}',
+      '{git,push,origin,HEAD:refs/heads/main}',
+      '{find,./sub,-delete}',
+      '{/bin/rm,-rf,sub}',
+      'sudo {rm,-rf,./x}',
+      'env A=1 {rm,./x}',
+      'x | xargs {rm,./x}',
+      "sh -c '{rm,-rf,./x}'",
       'eval "{rm,x} plik"',
       'eval "{rm,x}" plik',
       'sh -c "{rm,x} plik"',
     ]) {
       expect(vf(command), command).toBe(false);
+    }
+    // A plain word with a slash has no brace list: it is a path, and it is allowed.
+    for (const command of ['./node_modules/.bin/vitest run', '/usr/bin/node -e 1', './scripts/check.sh']) {
+      expect(vf(command), command).toBe(true);
     }
     // A quoted or escaped name is read as written: no brace list.
     for (const command of ['"{rm,x}" plik', "'{rm,x}' plik", '\\{rm,x\\} plik']) {
