@@ -87,6 +87,7 @@ import {
   senderAllowed,
 } from "./platforms/inbound.js";
 import {
+  chatAdapter,
   isAdapterActivated,
   platformAdapter,
   platformAdapters,
@@ -94,6 +95,9 @@ import {
   type InboundHandler,
   type PromptOutcome,
 } from "./platforms/registry.js";
+import { groupPersonaEnabled, handleChatMessage, personaOptionsFor } from "./group-persona.js";
+import { runDueChannelJobs } from "./channel-cron.js";
+import { PROVIDER_AUTH_ENV, takeProviderAuthEnv } from "./headless-runner.js";
 import { durableInbound, isAdapterInboundPayload } from "./platforms/durable-inbound.js";
 import { requestPairing } from "./platforms/pairing.js";
 import { channelOpsEnabled, ingressQueuePath } from "./channel-state.js";
@@ -393,6 +397,13 @@ export interface DaemonResponse {
  */
 export function createMinimalDaemonEnv(xEnabled = false): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
+  // The group persona runs `claude`, which needs the provider login. The daemon takes these keys at start, so they
+  // reach the persona runs only and no other child of the daemon.
+  if (groupPersonaEnabled()) {
+    for (const key of PROVIDER_AUTH_ENV) {
+      if (process.env[key] !== undefined) env[key] = process.env[key];
+    }
+  }
   for (const key of DAEMON_ENV_ALLOWLIST) {
     if (process.env[key] !== undefined) {
       env[key] = process.env[key];
@@ -905,6 +916,43 @@ export function routeDisposition(match: PanedMatch): InboundDisposition {
 /** Messages of the chat adapters that are already handled: a redelivered message is injected once. */
 const adapterDeduper = new MessageDeduper();
 
+/** Provider credentials taken from the daemon environment at start, for the persona runs only. */
+let personaProviderEnv: Record<string, string> = {};
+
+/** How often the scheduled chat turns are checked. */
+const SCHEDULE_TICK_MS = 60_000;
+
+/** Runs the due jobs of every active adapter that can cold-send. The adapters run side by side: one does not hold another. */
+export async function runScheduledTurns(log: (message: string) => void): Promise<void> {
+  await Promise.all(
+    platformAdapters().map(async (adapter) => {
+      const chat = chatAdapter(adapter.id);
+      if (!chat || !isAdapterActivated(chat.id)) return;
+      await runDueChannelJobs(personaOptionsFor(chat, DEFAULT_STATE_DIR, { env: process.env, providerEnv: personaProviderEnv, log }), log);
+    }),
+  );
+}
+
+/**
+ * Starts the scheduled chat turns while the group persona is on: one tick every `intervalMs`. A tick does not wait for the
+ * tick before it: a chat whose jobs are still in flight is skipped by runDueChannelJobs, so a slow chat delays neither the
+ * other chats and adapters nor the next tick. Starts nothing and returns false while the persona is off. The timer stops
+ * when `signal` aborts.
+ */
+export function startScheduledChatTurns(
+  log: (message: string) => void,
+  signal: AbortSignal,
+  intervalMs = SCHEDULE_TICK_MS,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (!groupPersonaEnabled(env)) return false;
+  const scheduler = setInterval(() => {
+    runScheduledTurns(log).catch((error) => log(`ERROR: scheduled chat turns failed: ${String(error)}`));
+  }, intervalMs);
+  signal.addEventListener("abort", () => clearInterval(scheduler), { once: true });
+  return true;
+}
+
 /**
  * Start the inbound loop of every active chat adapter that takes input. Each message is bound to its adapter and passed
  * to `handle` (handleAdapterMessage in the daemon); a durable adapter's message goes to `store` instead, which writes it
@@ -947,7 +995,7 @@ export function startAdapterInbound(
  * Handle one message of a chat adapter: the sender gate, deduplication, then a reply to a registered notification
  * (approval or injection) or the chat route. A message with no route is logged and injects nothing.
  */
-async function handleAdapterMessage(
+export async function handleAdapterMessage(
   message: InboundMessage,
   config: ReplyListenerDaemonConfig,
   state: ReplyListenerState,
@@ -973,6 +1021,22 @@ export async function processAdapterMessage(
   if (decision.action === "drop" && decision.reason === "duplicate") return { prompt: "dropped", disposition: { accepted: false } };
   // An action holds its message in flight: a copy that arrives before the action ends is a duplicate. A drop holds nothing.
   if (decision.action !== "drop") adapterDeduper.reserve(adapterMessageKey(message.platform, message.messageId));
+  // The group persona answers a message that no reply and no route covers, for adapters that can send to a chat.
+  // Routes keep their own handling, message_tool routes included, so the persona never takes their messages.
+  const persona = chatAdapter(message.platform);
+  if (decision.action === "none" && persona && groupPersonaEnabled()) {
+    try {
+      const delivered = (await handleChatMessage(
+        message,
+        personaOptionsFor(persona, DEFAULT_STATE_DIR, { env: process.env, providerEnv: personaProviderEnv, log }),
+      )) === "delivered";
+      recordAdapterMessage(adapterDeduper, message, "handled");
+      return { prompt: delivered ? "delivered" : "dropped", disposition: { accepted: delivered } };
+    } catch (error) {
+      recordAdapterMessage(adapterDeduper, message, "failed");
+      throw error;
+    }
+  }
   let result: AdapterActionResult;
   try {
     result = await actOnAdapterDecision(message, decision, config, state, rateLimiter);
@@ -4050,7 +4114,11 @@ async function pollLoop(): Promise<void> {
   log("Reply listener daemon starting poll loop");
   // The daemon is long-lived: the helper gets its configured timeout, not the 1 s hook budget.
   loadSecretsHelper(Number.POSITIVE_INFINITY);
+  // The persona and the X agent read some of the same keys: the persona takes its set from a copy, so the X agent still
+  // finds its own, and the last call removes the persona's other keys from the daemon environment.
+  personaProviderEnv = takeProviderAuthEnv({ ...process.env });
   const agentCredentials = takeAgentCredentials();
+  takeProviderAuthEnv(process.env);
 
   const config = await buildDaemonConfig();
   if (!config) {
@@ -4265,6 +4333,9 @@ async function pollLoop(): Promise<void> {
   // Chat adapters that take input (platforms/): each runs until shutdown.
   const adapterAbort = new AbortController();
   startAdapterInbound(config, state, rateLimiter, adapterAbort.signal, log);
+
+  // Scheduled chat turns: checked once a minute while the group persona is on.
+  startScheduledChatTurns(log, adapterAbort.signal);
 
   // Graceful shutdown handlers
   const shutdown = () => {

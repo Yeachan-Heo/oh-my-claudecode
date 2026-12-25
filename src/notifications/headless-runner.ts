@@ -25,6 +25,39 @@ function permissionRules(tools: readonly string[]): string {
   return [...new Set(tools.map((tool) => (FILE_READ_TOOLS.has(tool) ? RUN_DIRECTORY_READS : tool)))].join(",");
 }
 
+/**
+ * Provider credentials, endpoints and model names a `claude` run needs when it is not logged in with OAuth. They are kept out of the
+ * daemon environment (see takeProviderAuthEnv) and given to the runs only.
+ */
+export const PROVIDER_AUTH_ENV: readonly string[] = [
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_AUTH_TOKEN",
+  "ANTHROPIC_BASE_URL",
+  "ANTHROPIC_BEDROCK_BASE_URL",
+  "ANTHROPIC_CUSTOM_HEADERS",
+  "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+  "ANTHROPIC_DEFAULT_OPUS_MODEL",
+  "ANTHROPIC_DEFAULT_SONNET_MODEL",
+  "ANTHROPIC_FOUNDRY_API_KEY",
+  "ANTHROPIC_FOUNDRY_RESOURCE",
+  "ANTHROPIC_MODEL",
+  "ANTHROPIC_VERTEX_BASE_URL",
+  "CLAUDE_CODE_OAUTH_TOKEN",
+  "CLAUDE_CODE_USE_BEDROCK",
+  "CLAUDE_CODE_USE_FOUNDRY",
+  "CLAUDE_CODE_USE_VERTEX",
+  "ANTHROPIC_VERTEX_PROJECT_ID",
+  "CLOUD_ML_REGION",
+  "GOOGLE_APPLICATION_CREDENTIALS",
+  "AWS_ACCESS_KEY_ID",
+  "AWS_SECRET_ACCESS_KEY",
+  "AWS_SESSION_TOKEN",
+  "AWS_BEARER_TOKEN_BEDROCK",
+  "AWS_PROFILE",
+  "AWS_REGION",
+  "AWS_DEFAULT_REGION",
+];
+
 const CLAUDE_TIMEOUT_MS = 300_000;
 const CLAUDE_MAX_BUFFER = 1024 * 1024;
 const ERROR_DETAIL_LIMIT = 600;
@@ -39,8 +72,15 @@ export interface HeadlessRunOptions {
   sessionsFile: string;
   /** The Claude Code command: `claude` in production, a stub in tests */
   claudeCommand: string;
-  /** Tools the run may use without asking, by name. Read, Grep and Glob read only inside `cwd`. Widened only by configuration. */
+  /**
+   * Tools the run may use without asking, by name. Read, Grep and Glob read only inside `cwd`. An empty list gives the run
+   * no tools, no MCP servers, no skills or commands and no user, project or local settings. Widened only by configuration.
+   */
   allowedTools?: readonly string[];
+  /** Text appended to the system prompt of the run, for example the channel memory. Omitted when empty. */
+  appendSystemPrompt?: string;
+  /** Added to the environment of the run, over the inherited one. */
+  env?: Record<string, string>;
   /** Aborting kills the run. An aborted run records no session and forgets none. */
   signal?: AbortSignal;
 }
@@ -77,21 +117,26 @@ export function runHeadlessTurn(options: HeadlessRunOptions): Promise<HeadlessRu
   const sessionId = resumed?.sessionId ?? randomUUID();
   const sessionArgs = resumed ? ["--resume", sessionId] : ["--session-id", sessionId];
 
-  const toolList = tools.join(",");
+  // An empty list means no tools: `--tools ""` disables the built-in tools. That flag does not reach MCP tools, so
+  // `--disallowedTools` refuses those too. `--disable-slash-commands` keeps a prompt that starts with `/` from running a
+  // skill or a command, and `--setting-sources ""` loads no settings file, so no hook and no instruction file reaches the run.
+  const toolArgs =
+    tools.length === 0
+      ? ["--tools", "", "--disallowedTools", "mcp__*", "--disable-slash-commands"]
+      : ["--tools", tools.join(","), "--allowedTools", permissionRules(tools)];
+  const systemArgs = options.appendSystemPrompt ? ["--append-system-prompt", options.appendSystemPrompt] : [];
   const args = [
     "--print",
-    "--tools",
-    toolList,
-    "--allowedTools",
-    permissionRules(tools),
+    ...toolArgs,
     "--permission-mode",
     "dontAsk",
     "--permission-prompts",
     "none",
     "--strict-mcp-config",
     "--setting-sources",
-    "project",
+    tools.length === 0 ? "" : "project",
     ...sessionArgs,
+    ...systemArgs,
     // Options end here: a prompt that starts with a dash is text, never a flag.
     "--",
     options.prompt,
@@ -110,7 +155,7 @@ export function runHeadlessTurn(options: HeadlessRunOptions): Promise<HeadlessRu
         maxBuffer: CLAUDE_MAX_BUFFER,
         signal: options.signal,
         // Without this an `@path` in the prompt would be attached as a file, whatever the tools allow.
-        env: { ...process.env, CLAUDE_CODE_DISABLE_ATTACHMENTS: "1" },
+        env: { ...process.env, ...options.env, CLAUDE_CODE_DISABLE_ATTACHMENTS: "1" },
       },
       (error, stdout, stderr) => {
         if (!error) {
@@ -162,4 +207,19 @@ function readSessions(path: string): Record<string, SessionRecord> {
 
 function writeSessions(path: string, sessions: Record<string, SessionRecord>): void {
   atomicWriteJsonSync(path, sessions);
+}
+
+/**
+ * Moves the provider credentials out of `env` and returns them. The daemon calls it once at start, so its other child
+ * processes do not inherit them; the persona runs get them through HeadlessRunOptions.env.
+ */
+export function takeProviderAuthEnv(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const taken: Record<string, string> = {};
+  for (const key of PROVIDER_AUTH_ENV) {
+    const value = env[key];
+    if (value === undefined) continue;
+    taken[key] = value;
+    delete env[key];
+  }
+  return taken;
 }

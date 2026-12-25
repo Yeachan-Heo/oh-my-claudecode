@@ -1,7 +1,8 @@
 /**
- * Test doubles for verify-pr: `gh` and `docker` scripts placed first on PATH, and a local git origin.
+ * Test doubles for verify-pr: `gh`, `docker` and `podman` scripts placed first on PATH, and a local git origin.
  * The scripts log every call (argv, and stdin when `--input` is used) and answer from rules that tests write.
  * `docker exec` runs the command on the host in the `-w` directory, with HOME set to the fake container home.
+ * `docker run` succeeds only with `-d`; with the image `omc-test/stuck-pull` it never returns. `podman` is the same script.
  */
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -45,8 +46,11 @@ const home = fs.readFileSync(path.join(dir, 'container-home.txt'), 'utf8').trim(
 const rewrite = (s) => s.split('/tmp/home').join(home);
 fs.appendFileSync(path.join(dir, 'docker.log'), JSON.stringify({ args, envKeys: Object.keys(process.env).sort() }) + '\\n');
 const sub = args[0];
-// A foreground "run" holds the caller until the container ends, which a sleeping container never does.
-if (sub === 'run' && !args.includes('-d')) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+if (sub === 'run' && !args.includes('-d')) {
+  process.stderr.write('fake docker: run without -d stays in the foreground\\n');
+  process.exit(2);
+}
+if (sub === 'run' && args.includes('omc-test/stuck-pull')) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
 if (sub === 'run' || sub === 'rm') {
   process.stdout.write('fake-container-id\\n');
   process.exit(0);
@@ -77,10 +81,10 @@ const r = cp.spawnSync(cmd[0], cmd.slice(1), { cwd, env, input, stdio: [stdin ? 
 process.exit(r.status === null ? 124 : r.status);
 `;
 
-/** Writes the fake `gh` and `docker` executables into `binDir` (created if missing). */
+/** Writes the fake `gh`, `docker` and `podman` executables into `binDir` (created if missing). */
 export function installFakeTools(binDir: string, containerHome: string): void {
   mkdirSync(binDir, { recursive: true });
-  for (const [name, source] of [['gh', GH_SCRIPT], ['docker', DOCKER_SCRIPT]] as const) {
+  for (const [name, source] of [['gh', GH_SCRIPT], ['docker', DOCKER_SCRIPT], ['podman', DOCKER_SCRIPT]] as const) {
     writeFileSync(join(binDir, name), source);
     chmodSync(join(binDir, name), 0o755);
   }

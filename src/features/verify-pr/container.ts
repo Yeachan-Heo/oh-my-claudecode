@@ -29,8 +29,9 @@ const HOST_ENV = ['PATH', 'LANG'];
 const HOST_HOME_DIR = 'home';
 /** A git object id as it appears in text: 40 lowercase hex digits, not part of a longer hex run. */
 const GIT_ID = /(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])/g;
-/** Host-side limit on the detached `run` call; it stops a hung docker client, the container itself keeps running. */
-const START_TIMEOUT_MS = 120_000;
+/** Limit of `run -d`. The first start also pulls the image, which takes minutes on a slow link. */
+const RUN_TIMEOUT_MS = 10 * 60 * 1000;
+const REMOVE_TIMEOUT_MS = 60 * 1000;
 /** How long the output pipes of a host command may stay open after its process has exited: a process that left the group can hold them. */
 const EXIT_GRACE_MS = 1_000;
 /** Host-written files: the scan covers what the PR code produced, not the host's own records. */
@@ -89,6 +90,8 @@ export function runtimeCall(runtime: ContainerRuntime, args: readonly string[], 
     env: scrubbedEnv(),
     input,
     timeout: timeoutMs,
+    // The limit is for a hung client, which may also ignore SIGTERM; spawnSync would then keep waiting.
+    killSignal: 'SIGKILL',
     maxBuffer: OUTPUT_MAX_BYTES,
     stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
   });
@@ -137,6 +140,7 @@ export function startContainer(options: {
   uid: number;
   gid: number;
   image?: string;
+  runTimeoutMs?: number;
 }): ContainerGate {
   const { context, runtime } = options;
   // A host or vm round keeps its approved mode: start must not write a container gate over it.
@@ -144,8 +148,9 @@ export function startContainer(options: {
     throw new Error(`start is for container rounds only; this round runs in ${context.executionApproval.mode} mode`);
   }
   const image = options.image ?? CONTAINER_IMAGE;
+  const runTimeoutMs = options.runTimeoutMs ?? RUN_TIMEOUT_MS;
   const name = `omc-verify-${context.pr}-${basename(context.roundDir)}`;
-  const [subcommand, ...rest] = buildContainerRunArgv({
+  const argv = buildContainerRunArgv({
     // A root caller has no uid to keep in a rootless Podman user namespace, so keep-id is left out.
     ...(options.uid === 0 ? { keepId: false as const } : {}),
     // Podman copies its proxy variables into the container unless told not to: the host's proxy address must not reach PR code.
@@ -161,13 +166,20 @@ export function startContainer(options: {
     uid: options.uid,
     gid: options.gid,
     tty: false,
+    // A foreground `run` holds this call until the container ends, and the sleeping container never ends.
+    detach: true,
     providerArgv: ['sleep', 'infinity'],
   });
-  // Detached: a foreground `run` holds this call until the container ends, and the sleeping container never ends.
-  const run = runtimeCall(runtime, [subcommand, '-d', ...rest], undefined, START_TIMEOUT_MS);
+  const run = runtimeCall(runtime, argv, undefined, runTimeoutMs);
   if (run.status !== 0) {
-    // A run that hit its limit may have created the container already: remove it by name.
-    runtimeCall(runtime, ['rm', '-f', name]);
+    // A failed or timed-out run may have created the container already: remove it by name.
+    runtimeCall(runtime, ['rm', '-f', name], undefined, REMOVE_TIMEOUT_MS);
+    if ((run.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT') {
+      throw new Error(
+        `container start failed: ${runtime} run did not finish within ${runTimeoutMs / 1000}s; ` +
+          `pull the image first (${runtime} pull ${image}), then run start again`,
+      );
+    }
     throw new Error(`container start failed: ${(run.stderr ?? run.error?.message ?? '').trim()}`);
   }
 

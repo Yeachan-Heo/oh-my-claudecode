@@ -53,22 +53,237 @@ vi.mock("child_process", async (importOriginal) => {
 });
 
 import { getProcessStartIdentity } from "../../platform/index.js";
+import { chatDirName } from "../chat-state.js";
 import {
   buildReplyInjectionSteps,
   createMinimalDaemonEnv,
   drainIngressQueue,
+  handleAdapterMessage,
   processSlackSocketMessage,
   startAdapterInbound,
   RateLimiter,
   recordDaemonStartIdentity,
   sendReplyInjectionSteps,
   SlackConnectionStateTracker,
+  runScheduledTurns,
   startReplyListener,
+  startScheduledChatTurns,
   type ReplyListenerDaemonConfig,
   type ReplyListenerState,
 } from "../reply-listener.js";
+import { addChatJob } from "../channel-cron.js";
 
 const STATE_DIR = join(stateHome, "state");
+
+// The scheduled chat turns of the daemon: a due job of an active adapter is run and sent, and the tick runs only while the
+// group persona is on. The adapter is registered under its own id, so the other tests keep their sends apart.
+describe("scheduled chat turns in the daemon", () => {
+  const cronBin = join(stateHome, "cron-bin");
+  const cronSent: string[] = [];
+  const savedPathCron = process.env.PATH;
+  const cronRoom = join(STATE_DIR, "channels", "dummy-cron", chatDirName("room-1"));
+
+  beforeAll(() => {
+    mkdirSync(cronBin, { recursive: true });
+    writeFileSync(join(cronBin, "claude"), `#!/bin/sh\necho "cron answer"\n`, { mode: 0o755 });
+    registerPlatform({
+      id: "dummy-cron",
+      canColdSend: true,
+      send: async () => ({ platform: "dummy-cron", success: true }),
+      sendToChat: async (_chat, text) => {
+        cronSent.push(text);
+        return { platform: "dummy-cron", success: true };
+      },
+    });
+  });
+
+  beforeEach(() => {
+    cronSent.length = 0;
+    process.env.PATH = `${cronBin}:${savedPathCron}`;
+    process.env.OMC_DUMMY_CRON = "1";
+    rmSync(join(STATE_DIR, "channels", "dummy-cron"), { recursive: true, force: true });
+    mkdirSync(cronRoom, { recursive: true });
+    // Due at once: the yearly job of January 1st, last due in 2021.
+    addChatJob(cronRoom, "room-1", "0 0 1 1 *", "yearly summary", new Date(2020, 0, 2));
+  });
+
+  afterEach(() => {
+    process.env.PATH = savedPathCron;
+    delete process.env.OMC_DUMMY_CRON;
+  });
+
+  it("sends a due job of an active adapter once, and a second tick does not send it again", async () => {
+    await runScheduledTurns(() => {});
+    await runScheduledTurns(() => {});
+
+    expect(cronSent).toEqual(["cron answer"]);
+  });
+
+  it("runs the scheduled turns on each tick only while the group persona is on", async () => {
+    const off = new AbortController();
+    expect(startScheduledChatTurns(() => {}, off.signal, 10, {})).toBe(false);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(cronSent).toEqual([]);
+    off.abort();
+
+    const on = new AbortController();
+    expect(startScheduledChatTurns(() => {}, on.signal, 10, { OMC_CHANNEL_GROUP_PERSONA: "1" })).toBe(true);
+    for (let waited = 0; cronSent.length === 0 && waited < 5000; waited += 20) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    on.abort();
+    expect(cronSent).toEqual(["cron answer"]);
+  });
+
+  it("a chat whose run is still in progress holds neither the next tick nor the due job of another chat", async () => {
+    const started = join(stateHome, "hold-started");
+    const gate = join(stateHome, "hold-gate");
+    rmSync(started, { force: true });
+    rmSync(gate, { force: true });
+    rmSync(join(cronRoom, "schedule.json"));
+    addChatJob(cronRoom, "room-1", "0 0 1 1 *", "hold chat", new Date(2020, 0, 2));
+    // The run of "hold chat" waits for the gate file; every other run answers at once.
+    writeFileSync(
+      join(cronBin, "claude"),
+      `#!/bin/sh\ncase "$*" in\n  *"hold chat"*) : > '${started}'; while [ ! -f '${gate}' ]; do sleep 0.02; done; echo "held answer" ;;\n  *) echo "cron answer" ;;\nesac\n`,
+      { mode: 0o755 },
+    );
+    const waitFor = async (done: () => boolean): Promise<void> => {
+      for (let waited = 0; !done() && waited < 5000; waited += 20) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+    };
+
+    const ticks = new AbortController();
+    try {
+      expect(startScheduledChatTurns(() => {}, ticks.signal, 20, { OMC_CHANNEL_GROUP_PERSONA: "1" })).toBe(true);
+      await waitFor(() => existsSync(started));
+
+      // Another chat gets a job that is due from now on: its run goes out while the first run still waits.
+      const roomB = join(STATE_DIR, "channels", "dummy-cron", chatDirName("room-2"));
+      mkdirSync(roomB, { recursive: true });
+      addChatJob(roomB, "room-2", "* * * * *", "quick job", new Date(Date.now() - 60_000));
+      await waitFor(() => cronSent.includes("cron answer"));
+      expect(cronSent).toContain("cron answer");
+      expect(cronSent).not.toContain("held answer");
+
+      writeFileSync(gate, "");
+      await waitFor(() => cronSent.includes("held answer"));
+    } finally {
+      ticks.abort();
+      writeFileSync(gate, "");
+    }
+    expect(cronSent.filter((text) => text === "held answer")).toHaveLength(1);
+  });
+});
+
+// The daemon's chat path: a message of a registered chat adapter goes through handleAdapterMessage. A stub `claude` on
+// PATH stands in for the model; the switch, the routes and the admin list are set per test.
+describe("group persona in the daemon", () => {
+  const sent: string[] = [];
+  const bin = join(stateHome, "persona-bin");
+  const argsFile = join(stateHome, "persona-args.txt");
+  const chatDirPath = join(STATE_DIR, "channels", "dummy-chat", chatDirName("room-1"));
+  const savedPath = process.env.PATH;
+  const saved = {
+    persona: process.env.OMC_CHANNEL_GROUP_PERSONA,
+    allowed: process.env.OMC_DUMMY_CHAT_ALLOWED_USERS,
+    routes: process.env.OMC_REPLY_ROUTES,
+  };
+
+  beforeAll(() => {
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(join(bin, "claude"), `#!/bin/sh\nprintf '%s\\n' "$@" > '${argsFile}'\necho "stub answer"\n`, { mode: 0o755 });
+    registerPlatform({
+      id: "dummy-chat",
+      canColdSend: true,
+      send: async () => ({ platform: "dummy-chat", success: true }),
+      sendToChat: async (_chat, text) => {
+        sent.push(text);
+        return { platform: "dummy-chat", success: true };
+      },
+    });
+  });
+
+  beforeEach(() => {
+    sent.length = 0;
+    process.env.PATH = `${bin}:${savedPath}`;
+    process.env.OMC_DUMMY_CHAT_ALLOWED_USERS = "u-ala";
+    delete process.env.OMC_CHANNEL_GROUP_PERSONA;
+    delete process.env.OMC_REPLY_ROUTES;
+    rmSync(join(STATE_DIR, "channels", "dummy-chat"), { recursive: true, force: true });
+  });
+
+  afterEach(() => {
+    process.env.PATH = savedPath;
+    for (const [name, key] of [
+      ["OMC_CHANNEL_GROUP_PERSONA", saved.persona],
+      ["OMC_DUMMY_CHAT_ALLOWED_USERS", saved.allowed],
+      ["OMC_REPLY_ROUTES", saved.routes],
+    ] as const) {
+      if (key === undefined) delete process.env[name];
+      else process.env[name] = key;
+    }
+  });
+
+  const chatMessage = (id: string): InboundMessage => ({
+    platform: "dummy-chat",
+    chat: "room-1",
+    senderId: "u-ala",
+    sender: "Ala",
+    messageId: id,
+    text: "hello",
+    group: true,
+  });
+  // Neither path below reads the state or the limiter; the tests set only what the decision needs.
+  const config = (routes: ReturnType<typeof parseReplyRoutes> = []): ReplyListenerDaemonConfig =>
+    ({ routes }) as unknown as ReplyListenerDaemonConfig;
+  const state = {} as unknown as ReplyListenerState;
+  const limiter = { canProceed: () => true } as unknown as RateLimiter;
+
+  it("answers a message that no route covers through the persona when the switch is on", async () => {
+    process.env.OMC_CHANNEL_GROUP_PERSONA = "1";
+
+    await handleAdapterMessage(chatMessage("p1"), config(), state, limiter);
+
+    expect(sent).toEqual(["stub answer"]);
+    const args = readFileSync(argsFile, "utf8").split("\n");
+    expect(args[args.indexOf("[Ala] hello") - 1]).toBe("--");
+  });
+
+  it("leaves the message to the old handling when the switch is off", async () => {
+    const outcome = await handleAdapterMessage(chatMessage("p2"), config(), state, limiter);
+
+    expect(outcome).toEqual({ accepted: false });
+    expect(sent).toEqual([]);
+    expect(existsSync(chatDirPath)).toBe(false);
+  });
+
+  it("gives the provider login to the daemon environment only while the persona switch is on", () => {
+    process.env.ANTHROPIC_API_KEY = "sk-test";
+    try {
+      expect(createMinimalDaemonEnv().ANTHROPIC_API_KEY).toBeUndefined();
+
+      process.env.OMC_CHANNEL_GROUP_PERSONA = "1";
+      expect(createMinimalDaemonEnv().ANTHROPIC_API_KEY).toBe("sk-test");
+    } finally {
+      delete process.env.ANTHROPIC_API_KEY;
+    }
+  });
+
+  it("lets a message_tool route keep the message, and the persona does not answer it", async () => {
+    process.env.OMC_CHANNEL_GROUP_PERSONA = "1";
+    process.env.OMC_REPLY_ROUTES = "1";
+    const [route] = parseReplyRoutes([
+      { platform: "dummy-chat", chat: "room-1", target: { pane: "%1" }, allowFrom: ["u-ala"], activation: "always" },
+    ]);
+
+    await handleAdapterMessage(chatMessage("p3"), config([{ ...route, visibleReplies: "message_tool" }]), state, limiter);
+
+    expect(sent).toEqual([]);
+    expect(existsSync(chatDirPath)).toBe(false);
+  });
+});
 const STATE_FILE = join(STATE_DIR, "reply-listener-state.json");
 const PID_FILE = join(STATE_DIR, "reply-listener.pid");
 

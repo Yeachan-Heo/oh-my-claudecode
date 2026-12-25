@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { runHeadlessTurn, type HeadlessRunOptions } from "../headless-runner.js";
+import { runHeadlessTurn, takeProviderAuthEnv, type HeadlessRunOptions } from "../headless-runner.js";
 
 // The stand-in for `claude --print`. Like the real CLI it keeps one transcript per session in `sessions/`: a session
 // id that already has a transcript is refused, and `--resume` of a missing session fails. Each run appends its
@@ -185,11 +185,94 @@ describe("headless runner", () => {
     expect(calls()[0]).toEqual(expect.arrayContaining(["--tools", "Read,Edit", "--allowedTools", "Read(./**),Edit"]));
   });
 
+  it("gives a run with an empty tool list no tools, no MCP servers, no skills or commands and no user settings: --tools with an empty value, --strict-mcp-config, --disallowedTools for MCP tools, --disable-slash-commands and --setting-sources with an empty value", async () => {
+    await runHeadlessTurn({ ...options, allowedTools: [] });
+
+    const [args] = calls();
+    expect(args).toEqual([
+      "--print",
+      "--tools",
+      "",
+      "--disallowedTools",
+      "mcp__*",
+      "--disable-slash-commands",
+      "--permission-mode",
+      "dontAsk",
+      "--permission-prompts",
+      "none",
+      "--strict-mcp-config",
+      "--setting-sources",
+      "",
+      "--session-id",
+      sessionOf(args),
+      "--",
+      "look at the issue",
+    ]);
+  });
+
   it("refuses a tool entry that is not a plain tool name, so a pattern or a list never reaches --tools", () => {
     expect(() => runHeadlessTurn({ ...options, allowedTools: ["Read,Bash"] })).toThrow();
     expect(() => runHeadlessTurn({ ...options, allowedTools: ["Bash(git log:*)"] })).toThrow();
     expect(() => runHeadlessTurn({ ...options, allowedTools: [""] })).toThrow();
     expect(calls()).toEqual([]);
+  });
+
+  it("ends the options before the prompt, so a prompt that starts with a dash is text and not a flag", async () => {
+    await runHeadlessTurn({ ...options, prompt: "--dangerously-skip-permissions" });
+    await runHeadlessTurn({ ...options, prompt: "/compact" });
+
+    expect(calls().map((args) => args.slice(-2))).toEqual([
+      ["--", "--dangerously-skip-permissions"],
+      ["--", "/compact"],
+    ]);
+  });
+
+  it("gives the run the environment it is passed, over the inherited one", async () => {
+    const envStub = join(dir, "claude-env");
+    const envFile = join(dir, "env.txt");
+    writeFileSync(envStub, `#!/bin/sh\nprintf '%s' "\${ANTHROPIC_API_KEY:-unset}" > '${envFile}'\necho ok\n`);
+    chmodSync(envStub, 0o755);
+
+    await runHeadlessTurn({ ...options, claudeCommand: envStub, env: { ANTHROPIC_API_KEY: "sk-test" } });
+
+    expect(readFileSync(envFile, "utf-8")).toBe("sk-test");
+  });
+
+  it("takes the provider credentials out of an environment and returns them", () => {
+    const env: NodeJS.ProcessEnv = {
+      PATH: "/bin",
+      ANTHROPIC_API_KEY: "sk-test",
+      AWS_REGION: "eu-central-1",
+      CLAUDE_CODE_OAUTH_TOKEN: "oauth-test",
+      CLAUDE_CODE_USE_FOUNDRY: "1",
+      AWS_BEARER_TOKEN_BEDROCK: "bedrock-test",
+      ANTHROPIC_MODEL: "model-test",
+      ANTHROPIC_VERTEX_BASE_URL: "https://vertex.test",
+    };
+
+    expect(takeProviderAuthEnv(env)).toEqual({
+      ANTHROPIC_API_KEY: "sk-test",
+      AWS_REGION: "eu-central-1",
+      CLAUDE_CODE_OAUTH_TOKEN: "oauth-test",
+      CLAUDE_CODE_USE_FOUNDRY: "1",
+      AWS_BEARER_TOKEN_BEDROCK: "bedrock-test",
+      ANTHROPIC_MODEL: "model-test",
+      ANTHROPIC_VERTEX_BASE_URL: "https://vertex.test",
+    });
+    expect(env).toEqual({ PATH: "/bin" });
+  });
+
+  it("gives a run the provider variables it is passed, and writes no credential to the sessions file", async () => {
+    const envStub = join(dir, "claude-provider");
+    const envFile = join(dir, "provider.txt");
+    writeFileSync(envStub, `#!/bin/sh\nprintf '%s\\n' "\${ANTHROPIC_FOUNDRY_API_KEY:-unset}" "\${ANTHROPIC_CUSTOM_HEADERS:-unset}" > '${envFile}'\necho ok\n`);
+    chmodSync(envStub, 0o755);
+    const env = takeProviderAuthEnv({ ANTHROPIC_FOUNDRY_API_KEY: "foundry-test", ANTHROPIC_CUSTOM_HEADERS: "x-key: headers-test" });
+
+    await runHeadlessTurn({ ...options, claudeCommand: envStub, env });
+
+    expect(readFileSync(envFile, "utf-8")).toBe("foundry-test\nx-key: headers-test\n");
+    expect(readFileSync(options.sessionsFile, "utf-8")).not.toMatch(/foundry-test|headers-test/);
   });
 
   it("refuses a sessions file that cannot be read, so a broken file cannot start a second session", () => {

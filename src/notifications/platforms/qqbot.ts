@@ -8,7 +8,7 @@
 
 import type { NotificationPayload, NotificationResult } from "../types.js";
 import type { InboundMessage } from "../inbound-router.js";
-import type { InboundHandler, PlatformAdapter } from "./registry.js";
+import type { InboundHandler, PlatformAdapter, ReplyTarget } from "./registry.js";
 import { openWebSocket, type WsClient, type WsOptions } from "./ws-client.js";
 
 const DEFAULT_TOKEN_URL = "https://bots.qq.com/app/getAppAccessToken";
@@ -102,6 +102,7 @@ export function qqBotInbound(frame: GatewayFrame): InboundMessage | null {
       sender: member,
       messageId,
       text,
+      group: true,
     };
   }
   return null;
@@ -200,6 +201,56 @@ export async function runQqBotInbound(options: QqBotInboundOptions): Promise<voi
   }
 }
 
+/**
+ * The endpoint of a chat id, `c2c:<openid>` or `group:<openid>`, for one leaf: `messages` or `files`. Null for any other
+ * chat id.
+ */
+export function qqChatPath(chat: string, leaf: "messages" | "files"): string | null {
+  const separator = chat.indexOf(":");
+  if (separator < 0) return null;
+  const kind = chat.slice(0, separator);
+  const id = chat.slice(separator + 1);
+  if (id === "" || (kind !== "c2c" && kind !== "group")) return null;
+  return kind === "c2c" ? `/v2/users/${encodeURIComponent(id)}/${leaf}` : `/v2/groups/${encodeURIComponent(id)}/${leaf}`;
+}
+
+/**
+ * POSTs one JSON body to an API path with the bot's access token and returns the parsed response. Throws on a refused
+ * request, so the caller decides what a failure means. `timeoutMs` bounds the whole request, body upload included.
+ */
+export async function postQqApi(
+  settings: QqBotSettings & { appId: string; clientSecret: string },
+  path: string,
+  body: unknown,
+  fetchImpl: typeof fetch,
+  timeoutMs = REQUEST_TIMEOUT_MS,
+): Promise<unknown> {
+  const accessToken = await new QqBotToken(settings, fetchImpl).get();
+  const response = await fetchImpl(`${settings.apiBase}${path}`, {
+    method: "POST",
+    headers: { Authorization: `QQBot ${accessToken}`, "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  return response.json().catch(() => null);
+}
+
+/** POSTs one JSON body to an API path. Errors are reported in the result, never thrown. */
+async function postQqJson(
+  settings: QqBotSettings & { appId: string; clientSecret: string },
+  path: string,
+  body: unknown,
+  fetchImpl: typeof fetch,
+): Promise<NotificationResult> {
+  try {
+    await postQqApi(settings, path, body, fetchImpl);
+  } catch (error) {
+    return { platform: "qqbot", success: false, error: `QQ Bot send failed: ${String(error)}` };
+  }
+  return { platform: "qqbot", success: true };
+}
+
 /** Sends the notification to the home conversation through the v2 messages endpoint. */
 export async function sendQqBot(
   payload: NotificationPayload,
@@ -214,31 +265,54 @@ export async function sendQqBot(
       error: "OMC_QQBOT_APP_ID, OMC_QQBOT_CLIENT_SECRET and OMC_QQBOT_HOME_CHANNEL must be set",
     };
   }
-  const separator = settings.homeChannel.indexOf(":");
-  const kind = settings.homeChannel.slice(0, separator);
-  const id = settings.homeChannel.slice(separator + 1);
-  if (separator < 0 || id === "" || (kind !== "c2c" && kind !== "group")) {
+  const path = qqChatPath(settings.homeChannel, "messages");
+  if (path === null) {
     return { platform: "qqbot", success: false, error: "OMC_QQBOT_HOME_CHANNEL must be c2c:<openid> or group:<openid>" };
   }
-  const path = kind === "c2c" ? `/v2/users/${encodeURIComponent(id)}/messages` : `/v2/groups/${encodeURIComponent(id)}/messages`;
-  try {
-    const accessToken = await new QqBotToken({ appId: settings.appId, clientSecret: settings.clientSecret, tokenUrl: settings.tokenUrl }, fetchImpl).get();
-    const response = await fetchImpl(`${settings.apiBase}${path}`, {
-      method: "POST",
-      headers: { Authorization: `QQBot ${accessToken}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ content: payload.message, msg_type: 0 }),
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    });
-    if (!response.ok) return { platform: "qqbot", success: false, error: `QQ Bot send failed: HTTP ${response.status}` };
-  } catch (error) {
-    return { platform: "qqbot", success: false, error: `QQ Bot send failed: ${String(error)}` };
+  return postQqJson({ ...settings, appId: settings.appId, clientSecret: settings.clientSecret }, path, { content: payload.message, msg_type: 0 }, fetchImpl);
+}
+
+/**
+ * The passive-reply fields of a message body: the inbound message id, and the sequence of the reply. One reply answers
+ * one message here, so the sequence is always 1. Without a target the body starts a new message.
+ */
+export function qqReplyFields(replyTo?: ReplyTarget): { msg_id?: string; msg_seq?: number } {
+  return replyTo === undefined ? {} : { msg_id: replyTo.messageId, msg_seq: 1 };
+}
+
+/** Sends text to a conversation by its chat id (`c2c:<openid>` or `group:<openid>`). */
+export async function sendQqBotChat(
+  chat: string,
+  text: string,
+  env: NodeJS.ProcessEnv = process.env,
+  fetchImpl: typeof fetch = fetch,
+  replyTo?: ReplyTarget,
+): Promise<NotificationResult> {
+  const settings = qqBotSettings(env);
+  if (!settings.appId || !settings.clientSecret) {
+    return { platform: "qqbot", success: false, error: "OMC_QQBOT_APP_ID and OMC_QQBOT_CLIENT_SECRET must be set" };
   }
-  return { platform: "qqbot", success: true };
+  const path = qqChatPath(chat, "messages");
+  if (path === null) return { platform: "qqbot", success: false, error: "chat must be c2c:<openid> or group:<openid>" };
+  return postQqJson(
+    { ...settings, appId: settings.appId, clientSecret: settings.clientSecret },
+    path,
+    { content: text, msg_type: 0, ...qqReplyFields(replyTo) },
+    fetchImpl,
+  );
 }
 
 export const qqBotAdapter: PlatformAdapter = {
   id: "qqbot",
+  // QQ accepts active messages to a chat; a refused one is reported in the result and logged by the caller.
+  canColdSend: true,
   send: (payload) => sendQqBot(payload),
+  sendToChat: (chat, text, replyTo) => sendQqBotChat(chat, text, process.env, fetch, replyTo),
+  async sendMediaToChat(chat, media, replyTo) {
+    // Loaded here, not imported: qq-media.ts imports this module for the API helpers.
+    const { sendQqMedia } = await import("./qq-media.js");
+    return sendQqMedia({ chat, kind: media.kind, replyTo, ...("bytes" in media ? { bytes: media.bytes } : { url: media.url }) });
+  },
   async startInbound(onMessage, signal, log) {
     const settings = qqBotSettings();
     if (!settings.appId || !settings.clientSecret) {
