@@ -14,12 +14,10 @@ import { tmpdir } from 'os';
 // Import the functions we're testing
 import { getReadmeInjectorStoragePath } from '../src/hooks/directory-readme-injector/constants.js';
 import { getRulesInjectorStoragePath } from '../src/hooks/rules-injector/constants.js';
-import { getAgentUsageReminderStoragePath } from '../src/hooks/agent-usage-reminder/constants.js';
 import { getGlobalSkillsDirPath, getGlobalSkillsDirCandidates } from '../src/hooks/learner/constants.js';
 import { getGlobalOmcStatePath } from '../src/utils/paths.js';
 import { saveInjectedPaths, loadInjectedPaths } from '../src/hooks/directory-readme-injector/storage.js';
 import { saveInjectedRules, loadInjectedRules } from '../src/hooks/rules-injector/storage.js';
-import { saveAgentUsageState, loadAgentUsageState } from '../src/hooks/agent-usage-reminder/storage.js';
 import { loadAllSkills } from '../src/hooks/learner/loader.js';
 import { loadInvocationHistory, getAggregatedStats, saveInvocationHistory, initAutoInvoke } from '../src/hooks/learner/auto-invoke.js';
 import { RULES_INJECTOR_STORAGE, README_INJECTOR_STORAGE } from '../src/index.js';
@@ -126,45 +124,6 @@ describe('Hooks OMC_HOME Support (#5141)', () => {
     });
   });
 
-  describe('agent-usage-reminder storage path', () => {
-    it('should resolve path via getGlobalOmcStatePath', () => {
-      const path = getAgentUsageReminderStoragePath();
-      expect(path).toContain('agent-usage-reminder');
-      expect(path).toContain(tempOmcHome);
-      expect(path).not.toContain(homedir() + '/.omc');
-    });
-
-    it('should respect OMC_HOME and not use homedir()/.omc', () => {
-      const path = getAgentUsageReminderStoragePath();
-      expect(path).toContain(tempOmcHome);
-      expect(path).not.toContain(join(homedir(), '.omc'));
-    });
-
-    it('should actually write session files to OMC_HOME', () => {
-      const sessionId = 'test-session-789';
-      const state = {
-        sessionID: sessionId,
-        toolCallCount: 5,
-        agentCallCount: 2,
-        lastShownReminder: Date.now(),
-      };
-      
-      saveAgentUsageState(state);
-      
-      // Verify file was written to OMC_HOME
-      const expectedPath = join(tempOmcHome, 'state', 'agent-usage-reminder', `${sessionId}.json`);
-      expect(existsSync(expectedPath)).toBe(true);
-      
-      // Verify file is NOT in legacy location
-      const legacyPath = join(homedir(), '.omc', 'agent-usage-reminder', `${sessionId}.json`);
-      expect(existsSync(legacyPath)).toBe(false);
-      
-      // Verify we can load it back
-      const loaded = loadAgentUsageState(sessionId);
-      expect(loaded).toEqual(state);
-    });
-  });
-
   describe('learner global skills directory', () => {
     it('should resolve write path via getGlobalOmcConfigPath', () => {
       const path = getGlobalSkillsDirPath();
@@ -225,12 +184,6 @@ describe('Hooks OMC_HOME Support (#5141)', () => {
 
     it('rules-injector paths should contain OMC_HOME state path', () => {
       const path = getRulesInjectorStoragePath();
-      const expectedStateRoot = join(tempOmcHome, 'state');
-      expect(path).toContain(expectedStateRoot);
-    });
-
-    it('agent-usage-reminder paths should contain OMC_HOME state path', () => {
-      const path = getAgentUsageReminderStoragePath();
       const expectedStateRoot = join(tempOmcHome, 'state');
       expect(path).toContain(expectedStateRoot);
     });

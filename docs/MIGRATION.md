@@ -8,6 +8,7 @@ This guide covers migrations from v4.x onward. Find your current version below.
 
 ## Table of Contents
 
+- [Unreleased: Dead Modules Removed](#unreleased-dead-modules-removed)
 - [v5.9.0: Deprecated APIs](#v590-deprecated-apis)
 - [v5.9.0: Team Bridge Exports Removed from `oh-my-claude-sisyphus/team`](#v590-team-bridge-exports-removed-from-oh-my-claude-sisyphusteam)
 - [v5.9.0: Host Load Gate Threshold Values](#v590-host-load-gate-threshold-values)
@@ -23,6 +24,17 @@ This guide covers migrations from v4.x onward. Find your current version below.
 - [v5.9.0: Native Team Worktree Mode (Opt-In)](#v590-native-team-worktree-mode-opt-in)
 - [v5.9.0: Git-less State Root Recovery](#v590-git-less-state-root-recovery)
 - [v5.9.0: Team State Root Is the Repository Root](#v590-team-state-root-is-the-repository-root)
+
+---
+
+## Unreleased: Dead Modules Removed
+
+These modules were deprecated in v5.9.0 and are removed by this change. Their symbols are exported from the package root, so importing them fails once this change is released. It ships only with the next major version. No replacement exists. The rows below name the symbols as the v5.9.0 table above lists them.
+
+| Removed | Replacement |
+| --- | --- |
+| `think-mode` hook (22 symbols, as listed in the v5.9.0 table above) | none |
+| `agent-usage-reminder` hook (8 symbols, as listed in the v5.9.0 table above) | none |
 
 ---
 
