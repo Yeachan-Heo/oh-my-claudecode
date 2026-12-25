@@ -210,6 +210,33 @@ describe('channel stream hook rows', () => {
     });
   });
 
+  it('masks the -p password of a login after quotes, an escape or a shell expansion, and leaves -p of other commands', () => {
+    enable();
+    const cases = [
+      [String.raw`docker login -u a -p "a\"b c" reg`, 'docker login -u a -p **** reg'],
+      [String.raw`docker login -u a -p 'it'\''sSecret' reg`, 'docker login -u a -p **** reg'],
+      [String.raw`docker login -u a -p "$P"hunter2 reg`, 'docker login -u a -p **** reg'],
+      ['docker run -p 80:80 nginx', 'docker run -p 80:80 nginx'],
+      ['mkdir -p src', 'mkdir -p src'],
+    ];
+    cases.forEach(([command, expected], i) => {
+      const sid = `s-login-p-${i}`;
+      recordChannelStreamRow('PostToolUse', { session_id: sid, cwd: proj, tool_name: 'Bash', tool_input: { command } }, proj);
+      expect(rowsOf(sid)[0].arg).toBe(expected);
+    });
+  });
+
+  it('masks a login that comes after 30 quoted options, within a second', () => {
+    enable();
+    const options = Array.from({ length: 30 }, () => '--x "a b"').join(' ');
+    const started = performance.now();
+    recordChannelStreamRow('PostToolUse', { session_id: 's-options', cwd: proj, tool_name: 'Bash', tool_input: { command: `docker ${options} login -p hunter2 reg` } }, proj);
+    recordChannelStreamRow('PostToolUse', { session_id: 's-options-ps', cwd: proj, tool_name: 'Bash', tool_input: { command: `docker ${options} ps` } }, proj);
+    expect(performance.now() - started).toBeLessThan(1000);
+    expect(rowsOf('s-options')[0].arg).not.toContain('hunter2');
+    expect(rowsOf('s-options-ps')[0].arg.startsWith('docker --x "a b"')).toBe(true);
+  });
+
   it('caps every row at 2 KB even when the last assistant text is long', () => {
     enable();
     recordChannelStreamRow('Stop', { session_id: 's-end', cwd: proj, last_assistant_message: 'é'.repeat(5000) }, proj);
