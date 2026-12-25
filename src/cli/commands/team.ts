@@ -911,6 +911,13 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
         + 'exit Claude Code, then run omc team again.',
       );
     }
+    if (startupFailures.some(failure => /claude_directory_consent_required$/.test(failure.reason))) {
+      console.error(
+        'Claude Code asks whether to trust the folder a worker starts in, and omc team does not answer that question for you. '
+        + 'Run `claude` once in that folder (the worker worktree, listed by `git worktree list`), choose "Yes, I trust this folder", '
+        + 'exit Claude Code, then run omc team again.',
+      );
+    }
     return;
   }
 
