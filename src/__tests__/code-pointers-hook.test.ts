@@ -8,6 +8,7 @@ import { POINTER_HEADER, pointerBlockWithin, promptQuery } from '../lib/code-ind
 import { openCodeIndex, refreshCodeIndex } from '../lib/code-index/refresh.js';
 import { fileStates } from '../lib/code-index/store.js';
 import { runInWorker } from '../tools/run-in-worker.js';
+import { buildToolWorker } from './helpers/tool-worker.js';
 
 // The parse batches run in the tool worker. The tests replace the worker with an in-process parse, or with a batch that
 // never ends on its own, so that the deadline is reached whatever the speed of the machine.
@@ -101,10 +102,20 @@ afterAll(() => {
 });
 
 describe('code-pointers in the host hooks', () => {
+  // The hook scripts start the tool worker, built here from the current sources.
+  let worker: ReturnType<typeof buildToolWorker> | undefined;
+
   beforeAll(() => {
     if (!existsSync(join(REPO_ROOT, 'dist', 'lib', 'code-index', 'pointers.js'))) {
       throw new Error('dist/lib/code-index/pointers.js is missing: run the build before this test');
     }
+    worker = buildToolWorker();
+    vi.stubEnv('OMC_TOOL_WORKER_SCRIPT', worker.script);
+  }, 60_000);
+
+  afterAll(() => {
+    vi.unstubAllEnvs();
+    worker?.remove();
   });
 
   it('adds the pointer block to a task prompt in skill-injector when OMC_CODE_POINTERS=1', () => {
@@ -277,7 +288,7 @@ describe('code-pointers module', () => {
     expect(source).toMatch(/^import \{ hardenWindowsExeSearch \} from '\.\/windows-search\.mjs';$/m);
     expect(source).toMatch(/^\s*hardenWindowsExeSearch\(\);$/m);
     const hardenAt = source.indexOf('hardenWindowsExeSearch();');
-    const loadAt = source.indexOf("import(new URL('../../dist/");
+    const loadAt = source.indexOf('import(pathToFileURL(POINTERS_MODULE)');
     expect(loadAt).not.toBe(-1);
     expect(hardenAt).toBeLessThan(loadAt);
   });

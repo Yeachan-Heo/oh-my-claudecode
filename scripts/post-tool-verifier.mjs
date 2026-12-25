@@ -1900,7 +1900,7 @@ async function main() {
     // Recovery (OMC_RECOVER=1): the answer to a pending AskUserQuestion removes its saved copy.
     if (process.env.OMC_RECOVER === '1') {
       try {
-        const { clearPendingAskForHook } = await import(new URL('./lib/session-recover.mjs', import.meta.url).href);
+        const { clearPendingAskForHook } = await import(new URL('./lib/session-recover.mjs', import.meta.url));
         await clearPendingAskForHook(data);
       } catch {
         // Recovery is advisory.

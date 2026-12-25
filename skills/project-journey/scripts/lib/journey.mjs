@@ -103,7 +103,7 @@ function transcriptParts(entries) {
       const text = ownerTextOf(stripMemoryTags(entry.text ?? '')) ?? '';
       if (text !== '') typed.push({ epoch, text });
     } else if (entry.role === 'assistant' && (entry.kind === 'text' || entry.kind === 'tool_use')) {
-      const piece = entry.kind === 'text' ? entry.text ?? '' : unescapeJsonText(entry.input ?? '');
+      const piece = entry.kind === 'text' ? entry.text ?? '' : unescapeJsonText(entry.inputJson ?? '');
       const record = records.get(entry.ts) ?? { epoch, parts: [] };
       record.parts.push(piece);
       records.set(entry.ts, record);

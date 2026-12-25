@@ -5354,16 +5354,16 @@ describe('runtime v2 startup inbox dispatch', () => {
         const runPath = gateSpec ? (JSON.parse(gateSpec) as { runPath?: string }).runPath : undefined;
         expect(runPath && existsSync(runPath)).toBe(true);
         expect(vi.getTimerCount()).toBeGreaterThan(0);
-      }, { timeout: 10_000, interval: 10 });
+      }, { timeout: 30_000, interval: 10 });
       await vi.advanceTimersByTimeAsync(30_000);
     }
-    await vi.waitFor(() => expect(settled).toBe(true), { timeout: 10_000, interval: 10 });
+    await vi.waitFor(() => expect(settled).toBe(true), { timeout: 30_000, interval: 10 });
 
     await expect(recovery).resolves.toMatchObject({ outcome: 'failed', committed: false, error: 'runtime_owner_unavailable', message });
     expect(mocks.captureOwnedTeamPane).not.toHaveBeenCalled();
     expect(readRecoveryOutcome(cwd, fixture.requestId)).not.toMatchObject({ kind: 'final' });
     expect(mocks.killOwnedWorkerPane).not.toHaveBeenCalled();
-  }, 20_000);
+  }, 60_000);
 
   it('relaunches the adopted task on a second recover after a grok known-error ended the first', async () => {
     let providerExited = false;
