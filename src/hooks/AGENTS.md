@@ -9,7 +9,7 @@
 
 Hooks intercept Claude Code events to enable:
 - **Execution modes**: autopilot, ralph, ultrapilot, swarm, pipeline (mode-registry)
-- **Validation**: thinking blocks, empty messages, comments
+- **Validation**: comments
 - **Recovery**: edit errors, session recovery, context window
 - **Enhancement**: rules injection, directory READMEs, notepad
 - **Detection**: keywords, think mode, slash commands
