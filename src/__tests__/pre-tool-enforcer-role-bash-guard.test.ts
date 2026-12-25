@@ -3,7 +3,7 @@
  * Every hook run gets its own temporary home, state and log directories.
  */
 
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'fs';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -163,6 +163,31 @@ describe('role Bash guard (pre-tool-enforcer.mjs)', () => {
     resetLog();
     expect(verdictOf(callTool('PowerShell', { command: 'Remove-Item x' }, EXPLORE))).toBe('allow');
     expect(logRows()).toEqual([expect.objectContaining({ decision: 'would-deny', tool_name: 'PowerShell' })]);
+  });
+
+  it.skipIf(process.platform === 'win32')('deny: a /tmp redirect is allowed only to a plain file that resolves under /tmp', () => {
+    const scratch = mkdtempSync('/tmp/omc-role-guard-');
+    try {
+      const plain = join(scratch, 'review.diff');
+      writeFileSync(plain, '');
+      const hardSource = join(scratch, 'hard-source.diff');
+      writeFileSync(hardSource, '');
+      const hardLink = join(scratch, 'hard-link.diff');
+      linkSync(hardSource, hardLink);
+      const symlinkFile = join(scratch, 'symlink-file.diff');
+      symlinkSync(SCRIPT_PATH, symlinkFile);
+      const symlinkDir = join(scratch, 'symlink-dir');
+      symlinkSync(process.cwd(), symlinkDir);
+      expect(verdictOf(callBash(`git diff > ${plain}`, EXPLORE))).toBe('allow');
+      expect(verdictOf(callBash(`git diff >> ${join(scratch, 'new.diff')}`, EXPLORE))).toBe('allow');
+      expect(verdictOf(callBash(`git diff > ${symlinkFile}`, EXPLORE))).toBe('deny');
+      expect(verdictOf(callBash(`git diff > ${hardLink}`, EXPLORE))).toBe('deny');
+      expect(verdictOf(callBash(`git diff > ${symlinkDir}/x.diff`, EXPLORE))).toBe('deny');
+      expect(verdictOf(callBash(`git diff > ${scratch}`, EXPLORE))).toBe('deny');
+      expect(verdictOf(callBash(`git diff > ${join(process.cwd(), 'out.diff')}`, EXPLORE))).toBe('deny');
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
   });
 
   it('deny: a brace expansion that turns into find options is refused', () => {

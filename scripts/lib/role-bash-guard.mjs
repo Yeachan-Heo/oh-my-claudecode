@@ -9,6 +9,7 @@
 // roleGuardsTool(profile, toolName); roleBashGuardMode(env), roleBashGuardRoles(env) -> Map<agentType, profile>; roleBashAllowedSummary(profile, omitted);
 // parseRoleBashRoles(text); ROLE_BASH_GUARD_MODES, ROLE_BASH_GUARD_PROFILES, DEFAULT_ROLE_BASH_GUARD_ROLES.
 
+import { lstatSync, realpathSync } from 'node:fs';
 import process from 'node:process';
 import { splitSimpleCommands } from './bash-segments.mjs';
 import { parseGetopt, perlInPlaceFiles, sedInPlaceFiles, unwrapCommand } from './bash-write-targets.mjs';
@@ -72,9 +73,26 @@ const READONLY_REDIRECTS = [
 ];
 
 // A write to a file under /tmp/ with '>', '>>' or '>|': the scratch directory of a reviewer. No expansion, glob or '..' in the path.
+// The directory must resolve (symlinks followed) to a place under /tmp; the file must be a plain file with one link, or not exist yet.
+// This is checked when the guard judges the command, not when the shell opens the file.
 function tmpRedirectAllowed(r) {
-  return ['>', '>>', '>|'].includes(r.operator) && r.target.startsWith('/tmp/') && r.target.length > '/tmp/'.length
-    && !/[$`*?[\]{}~\\]/.test(r.target) && !/(^|\/)\.\.(\/|$)/.test(r.target);
+  if (!['>', '>>', '>|'].includes(r.operator) || !r.target.startsWith('/tmp/') || r.target.length === '/tmp/'.length) return false;
+  if (/[$`*?[\]{}~\\]/.test(r.target) || /(^|\/)\.\.(\/|$)/.test(r.target)) return false;
+  let tmp;
+  let dir;
+  try {
+    tmp = realpathSync('/tmp');
+    dir = realpathSync(r.target.slice(0, r.target.lastIndexOf('/')));
+  } catch {
+    return false;
+  }
+  if (dir !== tmp && !dir.startsWith(`${tmp}/`)) return false;
+  try {
+    const st = lstatSync(r.target);
+    return st.isFile() && st.nlink === 1;
+  } catch (e) {
+    return e.code === 'ENOENT';
+  }
 }
 
 // The read-only sentence without the commands in omitted (those that OMC_BASH_INTERCEPT refuses): the refusal must not name them as allowed.
