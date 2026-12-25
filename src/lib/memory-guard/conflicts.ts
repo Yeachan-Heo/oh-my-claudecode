@@ -30,8 +30,6 @@ import {
   wikiFilenameOf,
 } from './items.js';
 import { openConflicts, readMemorySync, sortedPair, type OpenConflict } from './open-conflicts.js';
-export { openConflicts };
-
 export { openConflicts, type OpenConflict };
 
 export type ConflictResolution = 'revise' | 'contract' | 'allow' | 'confirm';

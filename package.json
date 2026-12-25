@@ -72,7 +72,6 @@
     "build:channel-server": "node scripts/build-channel-server.mjs",
     "build:memory-recall-bridge": "node scripts/build-memory-recall-bridge.mjs",
     "build:memory-utility-bridge": "node scripts/build-memory-utility-bridge.mjs",
-    "build:channel-server": "node scripts/build-channel-server.mjs",
     "build:claude-md-coordinator": "node scripts/build-claude-md-coordinator.mjs",
     "build:cli": "node scripts/build-cli.mjs",
     "build:runtime-cli": "node scripts/build-runtime-cli.mjs",
