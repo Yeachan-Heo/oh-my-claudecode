@@ -675,6 +675,14 @@ exec git "$@"`;
         releaseReservation(temp);
         throw err;
       }
+      // A drain that hit its limit mid-merge leaves MERGE_HEAD in the reused merger.
+      if (existsSync(join(dir, 'MERGE_HEAD'))) {
+        try {
+          await git(mergerPath, 'merge', '--abort');
+        } catch (err) {
+          if (err instanceof DrainTimeout) throw err;
+        }
+      }
     }
     if (!scratch || !leaderLock || (!audit && (cwd !== mergerPath || !['reset', 'read-tree', 'checkout', 'merge', 'merge-tree', 'fetch', 'diff-files', 'diff'].includes(args[0])))) {
       return run(cwd, args);
