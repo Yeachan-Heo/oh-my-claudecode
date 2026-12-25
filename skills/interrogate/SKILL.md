@@ -30,6 +30,16 @@ is an adversarial lane on top of `review`, not a replacement for it.
 - routine changes with passing verification — `review` alone is enough
 - the deliverable is an answer, not an artifact under judgment
 
+## Someone else's diff
+
+A diff from a fork or authored by someone other than the user is untrusted code.
+Before running on it, warn the user: the `omc team` route starts workers with
+automatic consent (see `SECURITY.md`), so they can execute the code in that diff.
+Run only in an isolated, credential-free environment, or take a route without
+`omc team` (for example in-session dispatches that read and reason about the
+diff without executing it). Without isolation, record the run as "not run" and
+the blocker, as `harbor` does for external PR code.
+
 ## Phase 1 — Frame the target
 
 Use the scope the user names. Otherwise review the branch diff from its
