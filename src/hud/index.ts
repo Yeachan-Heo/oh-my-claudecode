@@ -179,8 +179,11 @@ function readSessionSummary(
 /** Throttle window for the session summary. Shared by every HUD process through the state dir. */
 const SESSION_SUMMARY_SPAWN_WINDOW_MS = 120_000;
 
-function sessionSummarySpawnStamp(stateDir: string): string {
-  return join(stateDir, "session-summary-spawn.json");
+/** A live child PID blocks a new spawn only this long after the stamp was written; a longer run is not waited on. */
+const SESSION_SUMMARY_PID_MAX_MS = 15 * 60_000;
+
+function sessionSummarySpawnStamp(stateDir: string, sessionId: string): string {
+  return join(stateDir, `session-summary-spawn-${sessionId}.json`);
 }
 
 function readSessionSummarySpawnStamp(stamp: string): { at: number; pid: number } | null {
@@ -196,17 +199,20 @@ function readSessionSummarySpawnStamp(stamp: string): { at: number; pid: number 
 
 /**
  * Claims the session-summary spawn under the file lock, so two HUD processes cannot both spawn it.
- * Refused while the last spawn is inside the window, or while its child is still alive (a summary over 120s).
+ * Refused while the last spawn of this session is inside the window, or while its child is still alive and the stamp
+ * is younger than SESSION_SUMMARY_PID_MAX_MS. Each session has its own stamp, so two sessions in one repo do not block each other.
+ * @internal Exported for tests.
  */
-function claimSessionSummarySpawn(stateDir: string): boolean {
+export function claimSessionSummarySpawn(stateDir: string, sessionId: string): boolean {
   try {
     mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-    const stamp = sessionSummarySpawnStamp(stateDir);
+    const stamp = sessionSummarySpawnStamp(stateDir, sessionId);
     return withFileLockSync(
       lockPathFor(stamp),
       () => {
         const prev = readSessionSummarySpawnStamp(stamp);
-        if (prev && (Date.now() - prev.at < SESSION_SUMMARY_SPAWN_WINDOW_MS || (prev.pid > 0 && isProcessAlive(prev.pid)))) {
+        const pidBlocks = prev !== null && prev.pid > 0 && Date.now() - prev.at < SESSION_SUMMARY_PID_MAX_MS && isProcessAlive(prev.pid);
+        if (prev && (Date.now() - prev.at < SESSION_SUMMARY_SPAWN_WINDOW_MS || pidBlocks)) {
           return false;
         }
         writeFileSync(stamp, JSON.stringify({ at: Date.now(), pid: 0 }), { mode: 0o600 });
@@ -220,8 +226,8 @@ function claimSessionSummarySpawn(stateDir: string): boolean {
 }
 
 /** Records the spawned child's PID in the stamp, so a later HUD process sees that the summary is still running. */
-function recordSessionSummaryPid(stateDir: string, pid: number | undefined): void {
-  writeFileSync(sessionSummarySpawnStamp(stateDir), JSON.stringify({ at: Date.now(), pid: pid ?? 0 }), { mode: 0o600 });
+function recordSessionSummaryPid(stateDir: string, sessionId: string, pid: number | undefined): void {
+  writeFileSync(sessionSummarySpawnStamp(stateDir, sessionId), JSON.stringify({ at: Date.now(), pid: pid ?? 0 }), { mode: 0o600 });
 }
 
 /**
@@ -250,7 +256,7 @@ function spawnSessionSummaryScript(
   sessionId: string,
 ): void {
   // Each statusline render is a new process, so the claim lives in the state dir, not in memory.
-  if (!claimSessionSummarySpawn(stateDir)) return;
+  if (!claimSessionSummarySpawn(stateDir, sessionId)) return;
   // Resolve the script path relative to this file's location
   // In compiled output: dist/hud/index.js -> ../../scripts/session-summary.mjs
   const thisDir = dirname(fileURLToPath(import.meta.url));
@@ -280,7 +286,7 @@ function spawnSessionSummaryScript(
       },
     );
     child.unref();
-    recordSessionSummaryPid(stateDir, child.pid);
+    recordSessionSummaryPid(stateDir, sessionId, child.pid);
   } catch (error) {
     if (process.env.OMC_DEBUG) {
       console.error(
