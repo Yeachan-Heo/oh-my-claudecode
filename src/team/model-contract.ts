@@ -938,18 +938,21 @@ const CLAUDE_WORKER_ENV_ALLOWLIST = [
   'CLAUDE_CONFIG_DIR',
   'CLAUDE_SECURESTORAGE_CONFIG_DIR',
   'CLAUDE_CODE_EFFORT_LEVEL',
-  // The loopback proxy of --headroom: a Claude worker of that session treats it as its own proxy, not a foreign provider, with or without the pool.
+  // The loopback proxy of --headroom: a Claude worker treats it as its own proxy, not a foreign provider, with or without the account pool.
+  // The marker alone is not enough: isTransparentLoopbackProxyUrl (scripts/lib/provider-env-helpers.mjs) also needs the port below.
   'OMC_PROXY_TRANSPARENT',
+  // The port of that loopback proxy, passed with or without the account pool.
+  'OMC_ALLOW_LOOPBACK_PROXY_PORT',
 ] as const;
 
-// The account session of the lead (the keys that provider-accounts-launch adds to its settings file; ANTHROPIC_BASE_URL is in the shared list):
+// The account session of the lead (the keys that provider-accounts-launch adds to its settings file; ANTHROPIC_BASE_URL is in the shared list,
+// OMC_ALLOW_LOOPBACK_PROXY_PORT in the Claude worker list):
 // a Claude worker of the account pool joins the same gateway session. Only when the lead is that session (the pool marker): otherwise these
 // variables are the lead's own (a corporate proxy header, a state directory of its own) and stay with it. The client token is a gateway token,
 // not an account key.
 const ACCOUNT_SESSION_ENV_ALLOWLIST = [
   'ANTHROPIC_CUSTOM_HEADERS',
   'OMC_ACCOUNT_POOL',
-  'OMC_ALLOW_LOOPBACK_PROXY_PORT',
   'OMC_ACCOUNTS_STATE_DIR',
   'OMC_ACCOUNTS_PROFILE',
   'OMC_ACCOUNTS_GUARD',

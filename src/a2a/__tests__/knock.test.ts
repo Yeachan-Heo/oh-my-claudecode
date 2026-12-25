@@ -79,6 +79,7 @@ describe('omc a2a knock', () => {
     expect(await listPeersCommand(ctx(alpha.dir))).toBe(1);
     expect(out).toEqual([]);
     expect(err.at(-1)).toContain('peers failed');
+    expect(err.at(-1)).toContain('address must not contain spaces or control characters');
   });
 
   it('escapes ESC and CR in visibleControls and keeps a newline', () => {
@@ -96,6 +97,7 @@ describe('omc a2a knock', () => {
     expect(await listPeersCommand(ctx(alpha.dir))).toBe(1);
     expect(out).toEqual([]);
     expect(err.at(-1)).toContain('peers failed');
+    expect(err.at(-1)).toContain('address must not contain spaces or control characters');
   });
 
   it('shows a refusal text of the peer with a newline and ESC as visible escapes', async () => {
