@@ -250,6 +250,15 @@ function buildWorkspaceTargets(projectRoot: string, transcriptProjectRoots: stri
   return targets;
 }
 
+/** Roots a current-project search covers. `session search --pr` reads session bindings from the same roots. */
+export function resolveCurrentSearchRoots(options: { workingDirectory?: string; workspaceOnly?: boolean }): string[] {
+  const workspace = options.workspaceOnly ? resolveWorkspaceScope(options.workingDirectory) : undefined;
+  if (workspace) return [workspace.root];
+  const workingDirectory = validateWorkingDirectory(options.workingDirectory);
+  const literalWorkingDirectory = options.workingDirectory ? resolve(options.workingDirectory) : workingDirectory;
+  return currentProjectRootsOf(resolveToWorktreeRoot(workingDirectory), literalWorkingDirectory);
+}
+
 export function buildAllProjectTargets(): SessionTarget[] {
   const claudeDir = getClaudeConfigDir();
   const targets: SessionTarget[] = [];
