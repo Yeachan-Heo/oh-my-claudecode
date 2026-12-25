@@ -117,6 +117,8 @@ function chargeScan(words) {
   activeBudget.scan -= words;
   return activeBudget.scan >= 0;
 }
+// The time budget of all the snapshots of one command line, shared by its targets (the default of preserveDirtyWorktree for one snapshot).
+const LINE_BUDGET_MS = 15000;
 // A shell text that exceeds MAX_SHELL_TEXT: refused rather than allocated unboundedly.
 const OVERSIZED = '\u0003';
 const OVERSIZED_LABEL = 'shell text too large to inspect';
@@ -2780,7 +2782,10 @@ function parsedDestructiveLabel(command, seen = new Set(), inherited = new Map()
 // The snapshot of a destructive command's target. Push changes no tree and is not snapshotted. A branch deletion keeps the tips of the
 // branches (branch-tips.json), not the tree. Any other label keeps the tree: the tracked changes, diff.patch, and the untracked files the
 // command would remove.
-function snapshotTarget(target, directory, cleanLabel) {
+function snapshotTarget(target, directory, cleanLabel, deadline) {
+  // The snapshots of a line share one time budget: one that starts after it is spent copies nothing and says so.
+  const budgetMs = deadline - Date.now();
+  if (budgetMs <= 0) return { path: null, stashRef: null, snapshotComplete: false, incompleteReasons: ['budget'] };
   if (target.label === LABELS.forceDelete) {
     const dir = target.targetUncertain ? directory : target.dir;
     const branches = (target.gitArgs ?? []).filter((arg) => arg !== '--' && !arg.startsWith('-'));
@@ -2812,12 +2817,14 @@ function snapshotTarget(target, directory, cleanLabel) {
     if (path === null) return { path: null, stashRef: null, snapshotComplete: false, incompleteReasons: ['target-unknown'] };
     return preserveDirtyWorktree(resolve(target.dir, path), {
       maxBytes: preserveMaxBytesFromEnv(process.env.OMC_PRESERVE_MAX_BYTES),
+      budgetMs,
     });
   }
   return preserveDirtyWorktree(target.targetUncertain ? directory : target.dir, {
     maxBytes: preserveMaxBytesFromEnv(process.env.OMC_PRESERVE_MAX_BYTES),
     cleanArgs: cleanLabel && target.gitArgs ? target.gitArgs : undefined,
     targetUncertain: target.targetUncertain,
+    budgetMs,
   });
 }
 
@@ -2909,12 +2916,13 @@ async function commandVerdict(command, payload, guard, preserve) {
     return { deny: `${guardMessage(label, activeMode === 'explicit' ? null : activeMode)}\n` };
   }
   // A push and a hook-bypass commit are never snapshotted: neither discards work. Every other destructive command of the line keeps its own copy.
+  const deadline = Date.now() + LINE_BUDGET_MS;
   const snapshots =
     preserve === 'off'
       ? []
       : targets
           .filter((target) => target.label !== LABELS.push && !HOOK_LABELS.has(target.label))
-          .map((target) => snapshotTarget(target, directory, target.label === LABELS.clean));
+          .map((target) => snapshotTarget(target, directory, target.label === LABELS.clean, deadline));
   const incomplete = snapshots.filter((snapshot) => !snapshot.snapshotComplete).flatMap((snapshot) => snapshot.incompleteReasons);
   if (preserve === 'require' && incomplete.length > 0) {
     return {
