@@ -27,6 +27,44 @@ describe('advisor input: a credential value ends in a sentence dot', () => {
   });
 });
 
+const { maskFileSecrets } = requireCjs(join(REPO, 'scripts', 'provider', 'lib', 'advisor-input.cjs')) as {
+  maskFileSecrets: (text: string, file: string) => string;
+};
+
+describe('advisor input: file masks of PGP keys, Basic auth and key names', () => {
+  it('masks a PGP private key block through its END line', () => {
+    expect(
+      maskFileSecrets('-----BEGIN PGP PRIVATE KEY BLOCK-----\nAAAA1111\n-----END PGP PRIVATE KEY BLOCK-----\nafter', 'key.txt'),
+    ).toBe('[REDACTED]\nafter');
+  });
+
+  it('masks an unclosed PGP private key block to the end of the text', () => {
+    expect(maskFileSecrets('-----BEGIN PGP PRIVATE KEY BLOCK-----\nBBBB2222\nline', 'key.txt')).toBe('[REDACTED]');
+  });
+
+  it('scans a text of many unclosed key blocks in one pass', () => {
+    expect(maskFileSecrets('-----BEGIN PRIVATE KEY-----\n'.repeat(50000), 'key.txt')).toBe('[REDACTED]');
+  });
+
+  it('masks a Basic authorization header in a configuration file', () => {
+    expect(maskFileSecrets('authorization: Basic dXNlcjpwYXNzd29yZHh4eXo=', 'app.conf')).toBe('authorization: Basic [REDACTED]');
+    expect(maskFileSecrets('Authorization=Basic dXNlcjpwYXNzd29yZHh4eXo=', 'app.conf')).toBe('Authorization=Basic [REDACTED]');
+  });
+
+  it('masks the values of key, api_key, apiKey and private-key', () => {
+    expect(maskFileSecrets('key: qwerty123456', 'app.conf')).toBe('key: [REDACTED]');
+    expect(maskFileSecrets('api_key: sk-abcdef123456', 'app.conf')).toBe('api_key: [REDACTED]');
+    expect(maskFileSecrets('apiKey: sk-zzz999aaa', 'app.conf')).toBe('apiKey: [REDACTED]');
+    expect(maskFileSecrets('private-key: pk-qqq777bbb', 'app.conf')).toBe('private-key: [REDACTED]');
+  });
+
+  it('leaves the monkey and turkey keys as they are, in any letter case', () => {
+    expect(maskFileSecrets('monkey: banana', 'app.conf')).toBe('monkey: banana');
+    expect(maskFileSecrets('turkey: roast', 'app.conf')).toBe('turkey: roast');
+    expect(maskFileSecrets('MONKEY: banana', 'app.conf')).toBe('MONKEY: banana');
+  });
+});
+
 describe('advisor input: shown lines are keyed by file name', () => {
   it('a file named constructor or __proto__ gets its own list of shown lines', () => {
     const prompt = [

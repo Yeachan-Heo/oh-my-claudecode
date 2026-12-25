@@ -675,11 +675,15 @@ function maskSecrets(text) {
 
 // File masks (maskFileSecrets) are separate from maskSecrets: maskSecrets also serves text that is not a file, and its rules match ordinary words
 // such as `sk-` inside `task-size-...` or `bearer authentication`.
-const PEM_BLOCK_PATTERN = /-----BEGIN [A-Za-z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Za-z ]*PRIVATE KEY-----/g;
+// A block without its END line runs to the end of the text (the `$` alternative). That keeps the scan linear: a lazy scan that fails at every BEGIN is quadratic.
+// The label may carry a PGP prefix and BLOCK suffix (`-----BEGIN PGP PRIVATE KEY BLOCK-----`).
+const PEM_BLOCK_PATTERN = /-----BEGIN [A-Za-z ]*PRIVATE KEY[A-Za-z ]*-----[\s\S]*?(?:-----END [A-Za-z ]*PRIVATE KEY[A-Za-z ]*-----|$)/g;
 const CODE_FILE = /\.(?:[cm]?[jt]sx?|c|cc|cpp|cs|go|h|hpp|java|kt|md|php|py|rb|rs|sh|swift|vue|svelte|bash|zsh|ps1|lua|scala)$/i;
-// `key$` names a key such as `signing_key`; `(?:^|[_.-])key(?:[_.-]|$)` names a key with KEY as a word part (PRIVATE_KEY_B64, R2_ACCESS_KEY_ID).
-const CONFIG_SECRET_KEY = /password|passwd|secret|token|_auth|api_?key|key$|(?:^|[_.-])key(?:[_.-]|$)/i;
-const FILE_AUTH_HEADER_PATTERN = /(\bauthorization["']?\]?\s*[:=]\s*["']?bearer\s+)[A-Za-z0-9._~+/=-]{20,}/gi;
+// A key name counts when KEY is a word part: `key`, `api_key`, `private-key`, PRIVATE_KEY_B64, R2_ACCESS_KEY_ID (`(?:^|[_.-])key(?:[_.-]|$)`).
+// A camelCase key ending in Key (`apiKey`, `signingKey`) is CONFIG_CAMEL_KEY: it is case-sensitive, so `monkey` and `turkey` do not match.
+const CONFIG_SECRET_KEY = /password|passwd|secret|token|_auth|api_?key|(?:^|[_.-])key(?:[_.-]|$)/i;
+const CONFIG_CAMEL_KEY = /[a-z0-9]Key$/;
+const FILE_AUTH_HEADER_PATTERN = /(\bauthorization["']?\]?\s*[:=]\s*["']?(?:bearer|basic)\s+)[A-Za-z0-9._~+/=-]{20,}/gi;
 const FILE_NAME_VALUE_PATTERN = /((?:^|[+\- \t])[A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD)[A-Za-z0-9_]*\s*=\s*)(["']?)(\S{12,})\2(\s*)$/gm;
 // A value looks like a credential when it has only token characters and isCredentialValue accepts it: a regex or code such as
 // `/^[0-9a-f]{64}$/;` has other characters and stays.
@@ -689,7 +693,7 @@ const looksLikeCredential = (value) => /^[\w+/=.~-]+$/.test(value) && isCredenti
 function maskConfigLine(line) {
   const keyPattern = /(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]+)(["']?\s*[:=]\s*)/g;
   for (let m = keyPattern.exec(line); m; m = keyPattern.exec(line)) {
-    if (!CONFIG_SECRET_KEY.test(m[1])) continue;
+    if (!CONFIG_SECRET_KEY.test(m[1]) && !CONFIG_CAMEL_KEY.test(m[1])) continue;
     const start = m.index + m[0].length;
     const rest = line.slice(start);
     if (rest.trim() === '') return line;
