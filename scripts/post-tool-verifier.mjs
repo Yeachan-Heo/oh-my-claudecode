@@ -50,9 +50,9 @@ import { claimForegroundNeed, needReminder, parseNeed, takeSubagentNeeds } from 
 import { contentRulesEnabled, openContentRules, postToolContentDecision, toolResponseTexts } from './lib/content-rules.mjs';
 import { clearDeckEntry } from './lib/deck-events.mjs';
 import { takePendingRecall } from './lib/recall-bridge.mjs';
+import { prWatchInboxText, prWatchRecordOwnComments } from './lib/pr-watch-inbox.mjs';
 import { historyPathOf } from './lib/transcript-reader.mjs';
 import { advisorEnabled, markAdvisorDelivered, onMainToolCall, peekAdvisorNotes } from './lib/advisor.mjs';
-import { prWatchInboxText, prWatchRecordOwnComments } from './lib/pr-watch-inbox.mjs';
 
 const SKIP_HOOKS = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
 
@@ -2229,7 +2229,8 @@ async function main() {
       }
     } catch { /* never breaks the hook */ }
 
-    // PR watch: remember the session's own comment links, then add the events pending for this session.
+    // PR watch: remember the session's own comment links, then add the events pending for this session. A subagent shares
+    // the session id with its parent: prWatchInboxText leaves it the events (ownsWatchEvents).
     await prWatchRecordOwnComments(data);
     const prWatchText = await prWatchInboxText(data);
 

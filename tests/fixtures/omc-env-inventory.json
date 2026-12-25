@@ -1791,23 +1791,23 @@
     },
     {
       "name": "OMC_PR_WATCH",
-      "class": "public"
+      "class": "internal"
     },
     {
       "name": "OMC_PR_WATCH_BUDGET_RESERVE",
-      "class": "public"
+      "class": "internal"
     },
     {
       "name": "OMC_PR_WATCH_CYCLE_MS",
-      "class": "public"
+      "class": "internal"
     },
     {
       "name": "OMC_PR_WATCH_LIMIT",
-      "class": "public"
+      "class": "internal"
     },
     {
       "name": "OMC_PR_WATCH_WAKE_MAX_MS",
-      "class": "public"
+      "class": "internal"
     },
     {
       "name": "OMC_PUBLIC_BOUNDARY",

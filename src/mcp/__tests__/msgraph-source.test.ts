@@ -280,8 +280,9 @@ describe('msgraph source, end to end on fakes', () => {
     };
     expect(await postBody(port, reminder)).toBe(202);
     await waitFor(() => received.length === 2);
-    // The model acknowledges the event: the channel does not send an id again while it is pending.
-    await client.callTool({ name: 'channel_ack', arguments: { event_id: 'msgraph:lc-2' } });
+    // Acknowledge the lifecycle event: the persistent channel store drops a repeated id while it is still pending.
+    const ack = await client.callTool({ name: 'channel_ack', arguments: { event_id: 'msgraph:lc-2' } });
+    expect(JSON.stringify(ack)).toContain('acknowledged');
     // The renewal failed with 503 and its id was forgotten, so Graph's next reminder is not a repeat.
     expect(await postBody(port, reminder)).toBe(202);
     await waitFor(() => received.length === 3);

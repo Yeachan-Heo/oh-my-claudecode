@@ -31,7 +31,7 @@ const HARD_DENY_CATEGORIES: ReadonlySet<string> = new Set(['secrets']);
 const OFF_RECORD_REFUSED_TOOL_NAMES: ReadonlySet<string> = new Set([
   'telegram_send_file', 'message_channel', 'room_send', 'artifact_publish', 'semantic_search',
   'external_memory_search', 'external_memory_get', 'external_memory_forget', 'acp_run', 'effect_commit', 'ha_call_service',
-  'generate_image', 'x_read', 'video_generate', 'music_generate', 'remote_task', 'github_publish', 'voice_call', 'a2a_send', 'a2a_status', 'a2a_cancel',
+  'generate_image', 'x_read', 'video_generate', 'music_generate', 'remote_task', 'github_publish', 'voice_call', 'tts', 'a2a_send', 'a2a_status', 'a2a_cancel',
 ]);
 /**
  * Opt-in groups and the desktop group need an explicit OMC_TOOLS_HTTP_ALLOW entry, even for read-only tools. The desktop tools read

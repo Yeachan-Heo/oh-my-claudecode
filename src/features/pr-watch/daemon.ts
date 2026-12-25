@@ -3,15 +3,16 @@
  * Delivery is not here: the hooks and the wake script claim the pending events (store.ts claimPending).
  */
 
-import { execFile, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { resolveDaemonModulePath } from '../../utils/daemon-module-path.js';
+import { childEnv } from '../../utils/windows-search.js';
 import { createBudgetGate, parseRateLimit, type BudgetGate } from './budget.js';
-import { commentsEvents, fetchPrComments, isGapExceeded, newestUpdate } from './comments.js';
+import { commentsEvents, fetchPrComments, isGapExceeded, type CommentRead } from './comments.js';
 import { fetchPrFacts, runGh, type GhRunner } from './gh.js';
-import { listRecords, mutateRecord, prWatchRoot, type PrWatchRecord } from './store.js';
+import { listRecords, mutateRecord, prWatchRoot, type PrKey, type PrWatchRecord } from './store.js';
 import { transitionPr } from './transitions.js';
 
 export interface PrWatchConfig {
@@ -20,11 +21,11 @@ export interface PrWatchConfig {
   readonly budgetReserve: number;
 }
 
-/** State the loop keeps between cycles (the rotating window and the error backoff). */
+/** State the loop keeps between cycles: the rotating window, the error backoff and one budget gate per GitHub host. */
 export interface DaemonState {
   offset: number;
   errors: number;
-  budget?: BudgetGate;
+  budgets: Record<string, BudgetGate>;
 }
 
 export interface PrWatchCycleContext {
@@ -44,20 +45,26 @@ export interface CycleReport {
 const MAX_BACKOFF_MS = 5 * 60_000;
 const PID_FILE = 'daemon.pid';
 const LOG_FILE = 'daemon.log';
+/** Comment and review keys kept per PR. Reviews are read whole each cycle, so this must exceed a PR's review count. */
+const SEEN_KEYS_KEEP = 2000;
 const DAEMON_ENV_ALLOWLIST = [
-  'PATH', 'HOME', 'USERPROFILE', 'LANG', 'LC_ALL', 'TMPDIR', 'TMP', 'TEMP', 'SystemRoot', 'SYSTEMROOT',
+  'PATH', 'HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'LANG', 'LC_ALL', 'TMPDIR', 'TMP', 'TEMP', 'SystemRoot', 'SYSTEMROOT',
   'XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'OMC_HOME',
-  'GH_TOKEN', 'GITHUB_TOKEN', 'GH_HOST', 'GH_CONFIG_DIR',
+  'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'no_proxy', 'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR',
+  'GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GH_HOST', 'GH_CONFIG_DIR',
   'OMC_PR_WATCH', 'OMC_PR_WATCH_LIMIT', 'OMC_PR_WATCH_BUDGET_RESERVE', 'OMC_PR_WATCH_CYCLE_MS', 'OMC_PR_WATCH_WAKE_MAX_MS',
 ] as const;
 
-/** Environment of the detached daemon: the allowlist only, so no other secret reaches it. */
+/**
+ * Environment of the detached daemon: the allowlist only, so no other secret reaches it. Passed through childEnv(), which
+ * keeps the Windows exe-search guard (NoDefaultCurrentDirectoryInExePath) in the child, since gh runs in the watched repo.
+ */
 export function createPrWatchDaemonEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const copy: NodeJS.ProcessEnv = {};
   for (const key of DAEMON_ENV_ALLOWLIST) {
     if (env[key] !== undefined) copy[key] = env[key];
   }
-  return copy;
+  return childEnv(copy);
 }
 
 /** The switch: the watch is off unless OMC_PR_WATCH is exactly 1. */
@@ -89,7 +96,7 @@ export function readWakeMaxMs(env: NodeJS.ProcessEnv): number {
 }
 
 export function createDaemonState(): DaemonState {
-  return { offset: 0, errors: 0 };
+  return { offset: 0, errors: 0, budgets: {} };
 }
 
 /** The records this cycle reads: all of them, or a window of `limit` that moves on each cycle. */
@@ -106,36 +113,49 @@ function selectWindow(records: PrWatchRecord[], limit: number, state: DaemonStat
 }
 
 async function pollRecord(ctx: PrWatchCycleContext, record: PrWatchRecord): Promise<void> {
+  const key: PrKey = { host: record.host, owner: record.owner, repo: record.repo, number: record.number };
   const facts = await fetchPrFacts(record.url, ctx.runGh, record.binding.cwd);
   const localHead = await ctx.headOf(record.binding.cwd);
-  const comments = facts.state === 'OPEN'
-    ? await fetchPrComments(record.owner, record.repo, record.number, record.commentCursor, ctx.runGh, record.binding.cwd)
-    : [];
-  mutateRecord(record.owner, record.repo, record.number, (locked) => {
+  const read: CommentRead | undefined = facts.state === 'OPEN'
+    ? await fetchPrComments(key, record.commentCursors, ctx.runGh, record.binding.cwd)
+    : undefined;
+  mutateRecord(key, (locked) => {
     const nowMs = ctx.nowMs();
     const { events, memory } = transitionPr(locked.number, locked, facts, { nowMs, localHead });
-    if (facts.state === 'OPEN') {
+    // Written before the comment state below: a later copy of the whole record would undo the cursors and keys set there.
+    Object.assign(locked, memory);
+    if (read) {
       const gapExceeded = isGapExceeded(locked.lastPollMs, nowMs, ctx.config.cycleMs);
-      events.push(...commentsEvents({ number: locked.number, comments, postedKeys: new Set(locked.postedCommentIds), gapExceeded }));
-      locked.commentCursor = newestUpdate(comments) ?? locked.commentCursor;
+      const handled = new Set([...locked.postedCommentIds, ...locked.seenCommentKeys]);
+      events.push(...commentsEvents({ number: locked.number, comments: read.comments, postedKeys: handled, gapExceeded }));
+      locked.commentCursors = read.cursors;
+      locked.seenCommentKeys = [...new Set([...locked.seenCommentKeys, ...read.comments.map((comment) => comment.key)])].slice(-SEEN_KEYS_KEEP);
     }
     locked.pending.push(...events);
-    Object.assign(locked, memory);
     locked.lastPollMs = nowMs;
   }, ctx.root);
 }
 
 /** One pass over the watched PRs. A PR that fails to read is logged and skipped; the next cycle tries it again. */
 export async function runPrWatchCycle(ctx: PrWatchCycleContext, state: DaemonState): Promise<CycleReport> {
-  const rate = await ctx.runGh(['api', 'rate_limit'], { cwd: ctx.root });
-  if (rate.code !== 0) throw new Error(`gh api rate_limit failed: ${rate.stderr.trim()}`);
-  state.budget ??= createBudgetGate(ctx.config.budgetReserve);
-  const decision = state.budget.observe(parseRateLimit(rate.stdout));
-  if (decision.event) ctx.log({ event: decision.event });
-  if (decision.skip) return { polled: 0, skipped: 'budget' };
-
   const open = listRecords(ctx.root).filter((record) => record.lastState !== 'MERGED' && record.lastState !== 'CLOSED');
-  const window = selectWindow(open, ctx.config.limit, state);
+  const blocked = new Set<string>();
+  for (const host of new Set(open.map((record) => record.host))) {
+    const rate = await ctx.runGh(['api', '--hostname', host, 'rate_limit'], { cwd: ctx.root });
+    if (rate.code !== 0) {
+      // A GitHub Enterprise host may have its rate_limit endpoint disabled: then there is no budget to enforce for it.
+      if (host === 'github.com') throw new Error(`gh api rate_limit failed: ${rate.stderr.trim()}`);
+      continue;
+    }
+    const gate = (state.budgets[host] ??= createBudgetGate(ctx.config.budgetReserve));
+    const decision = gate.observe(parseRateLimit(rate.stdout));
+    if (decision.event) ctx.log({ event: decision.event, host });
+    if (decision.skip) blocked.add(host);
+  }
+  const eligible = open.filter((record) => !blocked.has(record.host));
+  if (open.length > 0 && eligible.length === 0) return { polled: 0, skipped: 'budget' };
+
+  const window = selectWindow(eligible, ctx.config.limit, state);
   for (const record of window) {
     try {
       await pollRecord(ctx, record);
@@ -190,21 +210,54 @@ export function runDaemonProcess(): Promise<void> {
   return runDaemonLoop(prWatchRoot(), process.env);
 }
 
-function pidOf(root: string): number | undefined {
-  const file = join(root, PID_FILE);
-  if (!existsSync(file)) return undefined;
-  const pid = Number(readFileSync(file, 'utf8').trim());
-  return Number.isInteger(pid) && pid > 0 ? pid : undefined;
+/**
+ * The start time of a process, so a pid the OS later hands to another process is not taken for the daemon.
+ * Linux reads /proc, Windows asks PowerShell, other systems ask ps. Undefined when it cannot be read.
+ */
+export function processStartToken(pid: number): string | undefined {
+  try {
+    if (process.platform === 'linux') {
+      // /proc/<pid>/stat: the command name sits in parentheses; after it, starttime is field 22 (index 19 from the state).
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+      return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19] || undefined;
+    }
+    const output = process.platform === 'win32'
+      ? execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `(Get-Process -Id ${pid}).StartTime.ToUniversalTime().ToString('o')`], { encoding: 'utf8', windowsHide: true, timeout: 15_000 })
+      : execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', timeout: 15_000 });
+    return output.trim() || undefined;
+  } catch {
+    return undefined;
+  }
 }
 
-function isAlive(pid: number): boolean {
+interface PidRecord {
+  readonly pid: number;
+  readonly startToken: string;
+}
+
+/** The pid file: the daemon's pid and its start time. A file in any other shape (an older bare pid) identifies no daemon. */
+function readPidRecord(root: string): PidRecord | undefined {
+  const file = join(root, PID_FILE);
+  if (!existsSync(file)) return undefined;
   try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    // EPERM means the process exists under another user.
-    return (error as NodeJS.ErrnoException).code === 'EPERM';
+    const parsed = JSON.parse(readFileSync(file, 'utf8')) as { pid?: unknown; startToken?: unknown };
+    if (typeof parsed.pid === 'number' && Number.isInteger(parsed.pid) && parsed.pid > 0 && typeof parsed.startToken === 'string') {
+      return { pid: parsed.pid, startToken: parsed.startToken };
+    }
+  } catch {
+    // Unreadable: no daemon can be identified from it.
   }
+  return undefined;
+}
+
+/** Alive, and the same process that was started. Another user's process (EPERM) or a reused pid is not our daemon. */
+function isOwnDaemon(record: PidRecord): boolean {
+  try {
+    process.kill(record.pid, 0);
+  } catch {
+    return false;
+  }
+  return processStartToken(record.pid) === record.startToken;
 }
 
 export interface DaemonStatus {
@@ -213,9 +266,9 @@ export interface DaemonStatus {
 }
 
 export function prWatchDaemonStatus(root: string = prWatchRoot()): DaemonStatus {
-  const pid = pidOf(root);
-  if (pid === undefined || !isAlive(pid)) return { running: false };
-  return { running: true, pid };
+  const record = readPidRecord(root);
+  if (!record || !isOwnDaemon(record)) return { running: false };
+  return { running: true, pid: record.pid };
 }
 
 export interface DaemonResult {
@@ -243,17 +296,23 @@ export function startPrWatchDaemon(root: string, env: NodeJS.ProcessEnv, options
   });
   child.unref();
   if (child.pid === undefined) return { success: false, message: 'pr-watch daemon did not start' };
-  writeFileSync(join(root, PID_FILE), String(child.pid), { mode: 0o600 });
+  const startToken = processStartToken(child.pid);
+  if (startToken === undefined) {
+    child.kill();
+    return { success: false, message: 'pr-watch daemon started, but its start time could not be read, so it cannot be identified later' };
+  }
+  writeFileSync(join(root, PID_FILE), JSON.stringify({ pid: child.pid, startToken }), { mode: 0o600 });
   return { success: true, message: `pr-watch daemon started (pid ${child.pid})`, pid: child.pid };
 }
 
 export function stopPrWatchDaemon(root: string = prWatchRoot()): DaemonResult {
-  const pid = pidOf(root);
-  if (pid === undefined || !isAlive(pid)) {
-    if (existsSync(join(root, PID_FILE))) unlinkSync(join(root, PID_FILE));
+  const record = readPidRecord(root);
+  const file = join(root, PID_FILE);
+  if (!record || !isOwnDaemon(record)) {
+    if (existsSync(file)) unlinkSync(file);
     return { success: false, message: 'pr-watch daemon is not running' };
   }
-  process.kill(pid, 'SIGTERM');
-  unlinkSync(join(root, PID_FILE));
-  return { success: true, message: `pr-watch daemon stopped (pid ${pid})`, pid };
+  process.kill(record.pid, 'SIGTERM');
+  unlinkSync(file);
+  return { success: true, message: `pr-watch daemon stopped (pid ${record.pid})`, pid: record.pid };
 }

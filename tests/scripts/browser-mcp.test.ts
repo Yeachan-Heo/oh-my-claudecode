@@ -44,6 +44,8 @@ const NODE_SHEBANG = `#!${process.execPath}\n`;
 const WS_MODULE = join(REPO, 'node_modules', 'ws');
 // The launcher refuses Node.js below 22 (no npm package, global WebSocket). Tests on older runners check the refusal instead.
 const NODE_22_OR_NEWER = Number.parseInt(process.versions.node, 10) >= 22;
+// On Node 20 vitest workers get the global WebSocket through --experimental-websocket; a child process needs the same flag.
+const WEBSOCKET_EXEC_ARGS = !NODE_22_OR_NEWER && typeof globalThis.WebSocket === 'function' ? ['--experimental-websocket'] : [];
 
 interface Sandbox {
   root: string;
@@ -1451,7 +1453,7 @@ describe('browser launcher repo and install rules', () => {
     cpSync(join(REPO, 'scripts', 'lib'), join(root, 'lib'), { recursive: true });
     const url = pathToFileURL(join(root, 'lib', 'browser-dialog-guard.mjs')).href;
     const code = `const m = await import(${JSON.stringify(url)});\nconst guard = await m.startDialogGuard({ wsUrl: ${JSON.stringify(wsUrl)} });\nconsole.log('attached');\nawait guard.close();`;
-    const child = spawn(process.execPath, ['--input-type=module', '-e', code], { cwd: root, env: { PATH: process.env.PATH ?? '' }, stdio: 'pipe' });
+    const child = spawn(process.execPath, [...WEBSOCKET_EXEC_ARGS, '--input-type=module', '-e', code], { cwd: root, env: { PATH: process.env.PATH ?? '' }, stdio: 'pipe' });
     let output = '';
     child.stdout.on('data', (chunk) => (output += chunk));
     child.stderr.on('data', (chunk) => (output += chunk));
@@ -1483,7 +1485,7 @@ describe('browser launcher repo and install rules', () => {
     const wsUrl = `ws://127.0.0.1:${(server.address() as AddressInfo).port}/devtools/browser/unresponsive`;
     const url = pathToFileURL(join(REPO, 'scripts', 'lib', 'browser-dialog-guard.mjs')).href;
     const code = `const m = await import(${JSON.stringify(url)});\nconst guard = await m.startDialogGuard({ wsUrl: ${JSON.stringify(wsUrl)}, closeTimeoutMs: 50 });\nconsole.log('attached');\nawait guard.close();\nconsole.log('closed');`;
-    const child = spawn(process.execPath, ['--input-type=module', '-e', code], { cwd: REPO, env: { PATH: process.env.PATH ?? '' }, stdio: 'pipe' });
+    const child = spawn(process.execPath, [...WEBSOCKET_EXEC_ARGS, '--input-type=module', '-e', code], { cwd: REPO, env: { PATH: process.env.PATH ?? '' }, stdio: 'pipe' });
     let output = '';
     child.stdout.on('data', (chunk) => (output += chunk));
     child.stderr.on('data', (chunk) => (output += chunk));

@@ -1,18 +1,25 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { routeSessionId, runHeadlessTurn, type HeadlessRunOptions } from "../headless-runner.js";
+import { runHeadlessTurn, type HeadlessRunOptions } from "../headless-runner.js";
 
-// The stand-in for `claude --print`: it appends its arguments to a log (one NUL-terminated field per argument,
-// records separated by 0x1e) and answers with a fixed line. While the `fail` file exists it exits with code 1.
+// The stand-in for `claude --print`. Like the real CLI it keeps one transcript per session in `sessions/`: a session
+// id that already has a transcript is refused, and `--resume` of a missing session fails. Each run appends its
+// arguments to a log (one NUL-terminated field per argument, records separated by 0x1e) and answers with a fixed line.
+// While the `fail` file exists, the run writes its transcript and then exits with code 1, as a run whose API call
+// failed does. While the `slow` file exists, the run sleeps until it is killed.
 let dir: string;
 let log: string;
+let sessionsDir: string;
 let options: HeadlessRunOptions;
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "omc-headless-"));
   log = join(dir, "calls.log");
+  sessionsDir = join(dir, "sessions");
   const stub = join(dir, "claude");
   writeFileSync(
     stub,
@@ -20,7 +27,22 @@ beforeEach(() => {
       "#!/bin/sh",
       `printf '%s\\0' "$@" >> '${log}'`,
       `printf '\\036' >> '${log}'`,
+      `printf '%s' "\${CLAUDE_CODE_DISABLE_ATTACHMENTS:-unset}" > '${join(dir, "attachments")}'`,
+      'mode=""; id=""; prev=""',
+      'for arg in "$@"; do',
+      '  case "$prev" in',
+      '    --session-id) mode=new; id="$arg" ;;',
+      '    --resume) mode=resume; id="$arg" ;;',
+      "  esac",
+      '  prev="$arg"',
+      "done",
+      'if [ "$mode" = new ]; then',
+      `  if [ -e '${sessionsDir}'/"$id" ]; then echo "Error: Session ID $id is already in use." >&2; exit 1; fi`,
+      `  mkdir -p '${sessionsDir}'; : > '${sessionsDir}'/"$id"`,
+      "fi",
+      `if [ "$mode" = resume ] && [ ! -e '${sessionsDir}'/"$id" ]; then echo "No conversation found with session ID $id" >&2; exit 1; fi`,
       `if [ -f '${join(dir, "fail")}' ]; then echo boom >&2; exit 1; fi`,
+      `if [ -f '${join(dir, "slow")}' ]; then exec sleep 30; fi`,
       'echo "stub answer"',
       "",
     ].join("\n"),
@@ -48,58 +70,124 @@ function calls(): string[][] {
     .map((record) => record.split("\0").slice(0, -1));
 }
 
-describe("headless runner", () => {
-  it("runs claude --print with the route's session id, the permission and tool flags, and the prompt last", async () => {
-    const id = routeSessionId(options.routeKey);
+// The session id a run was started with, or resumed with.
+function sessionOf(args: string[]): string {
+  const flag = args.includes("--resume") ? "--resume" : "--session-id";
+  return args[args.indexOf(flag) + 1];
+}
 
+describe("headless runner", () => {
+  it("starts a session with a random id, and runs claude --print with only the given tools, no MCP servers and no user settings", async () => {
     const result = await runHeadlessTurn(options);
 
     expect(result).toEqual({ ok: true, exitCode: 0, stdout: "stub answer" });
-    expect(calls()).toEqual([
-      ["--print", "--permission-prompts", "none", "--allowedTools", "Read,Grep,Glob", "--session-id", id, "look at the issue"],
+    const [args] = calls();
+    const id = sessionOf(args);
+    expect(id).toMatch(UUID);
+    expect(args).toEqual([
+      "--print",
+      "--tools",
+      "Read,Grep,Glob",
+      "--allowedTools",
+      "Read(./**)",
+      "--permission-mode",
+      "dontAsk",
+      "--permission-prompts",
+      "none",
+      "--strict-mcp-config",
+      "--setting-sources",
+      "project",
+      "--session-id",
+      id,
+      "--",
+      "look at the issue",
     ]);
   });
 
-  it("resumes the same session for the next event on the same route", async () => {
-    const id = routeSessionId(options.routeKey);
-
+  it("resumes the session for the next event on the same route in the same directory", async () => {
     await runHeadlessTurn(options);
+    const id = sessionOf(calls()[0]);
+
     await runHeadlessTurn({ ...options, prompt: "and the reply" });
 
     expect(calls()).toHaveLength(2);
     expect(calls()[1]).toEqual([
-      "--print", "--permission-prompts", "none", "--allowedTools", "Read,Grep,Glob", "--resume", id, "and the reply",
+      "--print",
+      "--tools",
+      "Read,Grep,Glob",
+      "--allowedTools",
+      "Read(./**)",
+      "--permission-mode",
+      "dontAsk",
+      "--permission-prompts",
+      "none",
+      "--strict-mcp-config",
+      "--setting-sources",
+      "project",
+      "--resume",
+      id,
+      "--",
+      "and the reply",
     ]);
   });
 
-  it("starts the session again when the first run of a route failed, since that session never started", async () => {
-    const id = routeSessionId(options.routeKey);
-    writeFileSync(join(dir, "fail"), "");
+  it("passes the prompt after --, so a prompt that starts with a dash is never read as an option", async () => {
+    await runHeadlessTurn({ ...options, prompt: "--dangerously-skip-permissions" });
 
+    expect(calls()[0].slice(-2)).toEqual(["--", "--dangerously-skip-permissions"]);
+  });
+
+  it("runs claude with file attachments off, so an @path in the prompt is read as text, not attached as a file", async () => {
+    await runHeadlessTurn({ ...options, prompt: "see @/etc/passwd" });
+
+    expect(readFileSync(join(dir, "attachments"), "utf-8")).toBe("1");
+  });
+
+  it("starts a new session after a first run failed, even though that run had already written its transcript", async () => {
+    writeFileSync(join(dir, "fail"), "");
     const failed = await runHeadlessTurn(options);
-    expect(failed).toEqual({ ok: false, exitCode: 1, error: "boom" });
+    expect(failed).toEqual({ ok: false, aborted: false, exitCode: 1, error: "boom" });
 
     rmSync(join(dir, "fail"));
-    await runHeadlessTurn(options);
+    const retried = await runHeadlessTurn(options);
+
+    expect(retried).toEqual({ ok: true, exitCode: 0, stdout: "stub answer" });
     expect(calls()[1]).toContain("--session-id");
-    expect(calls()[1]).toContain(id);
+    expect(sessionOf(calls()[1])).not.toBe(sessionOf(calls()[0]));
   });
 
-  it("keeps a session per route and derives the id from the route key", () => {
-    const first = routeSessionId("owner/repo#issue:12");
-    expect(first).toBe(routeSessionId("owner/repo#issue:12"));
-    expect(first).not.toBe(routeSessionId("owner/repo#pr:12"));
-    expect(first).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  it("forgets a session that fails to resume, so the route starts a new one instead of failing on every event", async () => {
+    await runHeadlessTurn(options);
+    rmSync(sessionsDir, { recursive: true, force: true });
+
+    const lost = await runHeadlessTurn({ ...options, prompt: "again" });
+    expect(lost).toMatchObject({ ok: false, aborted: false });
+    const next = await runHeadlessTurn({ ...options, prompt: "and again" });
+
+    expect(next).toEqual({ ok: true, exitCode: 0, stdout: "stub answer" });
+    expect(calls()[2]).toContain("--session-id");
   });
 
-  it("passes only the tools it is given, comma-joined", async () => {
+  it("does not resume a session that was started in another directory", async () => {
+    await runHeadlessTurn(options);
+    const other = join(dir, "other");
+    mkdirSync(other);
+
+    await runHeadlessTurn({ ...options, cwd: other });
+
+    expect(calls()[1]).toContain("--session-id");
+    expect(sessionOf(calls()[1])).not.toBe(sessionOf(calls()[0]));
+  });
+
+  it("passes only the tools it is given, comma-joined, to --tools and --allowedTools", async () => {
     await runHeadlessTurn({ ...options, allowedTools: ["Read", "Edit"] });
 
-    expect(calls()[0]).toEqual(expect.arrayContaining(["--allowedTools", "Read,Edit"]));
+    expect(calls()[0]).toEqual(expect.arrayContaining(["--tools", "Read,Edit", "--allowedTools", "Read(./**),Edit"]));
   });
 
-  it("refuses a tool name that would split into two tools", () => {
+  it("refuses a tool entry that is not a plain tool name, so a pattern or a list never reaches --tools", () => {
     expect(() => runHeadlessTurn({ ...options, allowedTools: ["Read,Bash"] })).toThrow();
+    expect(() => runHeadlessTurn({ ...options, allowedTools: ["Bash(git log:*)"] })).toThrow();
     expect(() => runHeadlessTurn({ ...options, allowedTools: [""] })).toThrow();
     expect(calls()).toEqual([]);
   });
@@ -108,6 +196,25 @@ describe("headless runner", () => {
     writeFileSync(options.sessionsFile, "{not json");
 
     expect(() => runHeadlessTurn(options)).toThrow();
+    expect(calls()).toEqual([]);
+  });
+
+  it("kills a run that is aborted, resolves as aborted, and records no session", async () => {
+    writeFileSync(join(dir, "slow"), "");
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 200);
+
+    const result = await runHeadlessTurn({ ...options, signal: controller.signal });
+
+    expect(result).toEqual({ ok: false, aborted: true });
+    expect(existsSync(options.sessionsFile)).toBe(false);
+  });
+
+  it("starts no run when its signal is already aborted", async () => {
+    const controller = new AbortController();
+    controller.abort();
+
+    expect(await runHeadlessTurn({ ...options, signal: controller.signal })).toEqual({ ok: false, aborted: true });
     expect(calls()).toEqual([]);
   });
 });
