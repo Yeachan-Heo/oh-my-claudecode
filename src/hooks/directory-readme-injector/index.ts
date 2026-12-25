@@ -154,7 +154,8 @@ export function createDirectoryReadmeInjectorHook(workingDirectory: string) {
     while (true) {
       for (const filename of CONTEXT_FILENAMES) {
         const filePath = join(current, filename);
-        if (existsSync(filePath)) {
+        // A README or AGENTS file that is a symlink to a target outside the working directory is not project context
+        if (existsSync(filePath) && isWithinWorkingDirectory(filePath)) {
           found.push(filePath);
         }
       }
