@@ -27,6 +27,7 @@ describe.runIf(process.platform === 'win32')('provider claude binary search on W
 });
 
 // The binary search with the platform faked: resolveClaudeBinary and childBinary read process.platform on each call; starterCommand takes it as a parameter.
+// Shim files are written with mode 0o755: resolveClaudeBinary requires X_OK, and this suite also runs on Linux.
 describe('claude binary search on a Windows PATH with the platform faked (any host)', () => {
   const { delimiter } = require('node:path');
   const { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } = require('node:fs');
@@ -54,23 +55,23 @@ describe('claude binary search on a Windows PATH with the platform faked (any ho
   it('resolveClaudeBinary finds claude.cmd in a quoted PATH entry and does not search the relative entry "."', () => {
     const bin = join(root, 'npm bin');
     mkdirSync(bin);
-    writeFileSync(join(bin, 'claude.cmd'), SHIM_WITHOUT_SCRIPT);
+    writeFileSync(join(bin, 'claude.cmd'), SHIM_WITHOUT_SCRIPT, { mode: 0o755 });
     const cwd = join(root, 'cwd');
     mkdirSync(cwd);
-    writeFileSync(join(cwd, 'claude.cmd'), SHIM_WITHOUT_SCRIPT);
+    writeFileSync(join(cwd, 'claude.cmd'), SHIM_WITHOUT_SCRIPT, { mode: 0o755 });
     process.chdir(cwd);
     const config = { HOME: root, CLAUDE_CONFIG_DIR: join(root, 'config') };
     expect(resolveClaudeBinary({}, { ...config, PATH: [`"${bin}"`, '.'].join(delimiter) }, null)).toBe(join(bin, 'claude.cmd'));
-    expect(resolveClaudeBinary({}, { ...config, PATH: '.' }, null), 'the file in the relative entry is not found').toBeNull();
+    expect(resolveClaudeBinary({}, { ...config, PATH: '.' }, null), 'a relative PATH entry is skipped by windowsPathDirs, not by the file mode').toBeNull();
   });
 
   it('starterCommand on win32 searches the quoted PATH entry and not the relative entry "."', () => {
     const bin = join(root, 'npm bin');
     mkdirSync(bin);
-    writeFileSync(join(bin, 'claude.cmd'), SHIM_WITHOUT_SCRIPT);
+    writeFileSync(join(bin, 'claude.cmd'), SHIM_WITHOUT_SCRIPT, { mode: 0o755 });
     const cwd = join(root, 'cwd');
     mkdirSync(cwd);
-    writeFileSync(join(cwd, 'claude.cmd'), SHIM_WITHOUT_SCRIPT);
+    writeFileSync(join(cwd, 'claude.cmd'), SHIM_WITHOUT_SCRIPT, { mode: 0o755 });
     process.chdir(cwd);
     expect(() => starterCommand('claude', ['x'], { platform: 'win32', env: { PATH: [`"${bin}"`, '.'].join(delimiter) } })).toThrow(join(bin, 'claude.cmd'));
     expect(starterCommand('claude', ['x'], { platform: 'win32', env: { PATH: '.' } }), 'the file in the relative entry is not started').toEqual({ file: 'claude', args: ['x'] });
