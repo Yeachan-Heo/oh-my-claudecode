@@ -1830,6 +1830,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `extragoal`               | External review gate: a read-only reviewer from another model family judges the branch diff (`omc extragoal review`) | `/oh-my-claudecode:extragoal`              |
 | `figure-it-out`           | Design a bespoke playbook for tasks no bundled skill fits                      | `/oh-my-claudecode:figure-it-out`           |
 | `find-simplifications`    | Periodic repo-wide sweep for dead surface; names every consumer, lands only maintainer-approved candidates | `/oh-my-claudecode:find-simplifications`    |
+| `follow-through`          | Track the promises the owner makes in authorized private chats; proposes only the owner's own promises. Manual only | `/oh-my-claudecode:follow-through`          |
 | `fix-ci`                  | Classify CI failures (real/flaky/environmental) and fix the real ones          | `/oh-my-claudecode:fix-ci`                  |
 | `fix-merge-conflicts`     | Resolve conflicts preserving both sides' intent, non-interactively             | `/oh-my-claudecode:fix-merge-conflicts`     |
 | `get-pr-comments`         | Fetch and triage review threads: fix / dismiss / ask                           | `/oh-my-claudecode:get-pr-comments`         |

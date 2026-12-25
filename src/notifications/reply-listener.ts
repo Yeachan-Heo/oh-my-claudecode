@@ -37,6 +37,7 @@ import { fileURLToPath, pathToFileURL } from "url";
 import { spawn } from "child_process";
 import { randomUUID } from "crypto";
 import { quoteForCmd, tmuxExec } from "../cli/tmux-utils.js";
+import { projectOmcRoot } from "../lib/worktree-paths.js";
 import { request as httpsRequest } from "https";
 import { resolveDaemonModulePath } from "../utils/daemon-module-path.js";
 import { getGlobalOmcStateRoot } from "../utils/paths.js";
@@ -2534,7 +2535,7 @@ export async function discordMessageText(
   }
   const files = discordInboundFiles(message.attachments ?? []);
   const parts = await renderInboundParts(files, {
-    inboxDir: join(mapping.projectPath, ".omc", "inbox", message.id),
+    inboxDir: join(projectOmcRoot(mapping.projectPath), "inbox", message.id),
     maxBytes: mediaLimitBytes(config.mediaMaxMb),
     transcribe: transcribeChannelAudio,
   });
@@ -2557,7 +2558,7 @@ export async function slackMessageText(
   }
   const files = slackInboundFiles(event.files ?? [], botToken);
   const parts = await renderInboundParts(files, {
-    inboxDir: join(mapping.projectPath, ".omc", "inbox", event.ts),
+    inboxDir: join(projectOmcRoot(mapping.projectPath), "inbox", event.ts),
     maxBytes: mediaLimitBytes(config.mediaMaxMb),
     transcribe: transcribeChannelAudio,
   });
@@ -2643,7 +2644,7 @@ async function handleTelegramMedia(
       log(`Telegram files of message ${messageId} dropped: the session has no project path`);
     } else {
       parts = await renderInboundParts(files, {
-        inboxDir: join(mapping.projectPath, ".omc", "inbox", String(messageId)),
+        inboxDir: join(projectOmcRoot(mapping.projectPath), "inbox", String(messageId)),
         maxBytes: mediaLimitBytes(config.mediaMaxMb),
         transcribe: transcribeChannelAudio,
       });

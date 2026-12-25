@@ -4,12 +4,20 @@
  * read-only and gone after the run; only the program's output comes back. Without the switch the field is not advertised.
  */
 import { createHash } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { Readable } from 'node:stream';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { getOmcRoot, validateWorkingDirectory } from '../lib/worktree-paths.js';
+
+// store_add's network: names resolve through `lookup`, and each connection goes through `request`.
+const net = vi.hoisted(() => ({ lookup: vi.fn(), request: vi.fn() }));
+vi.mock('node:dns/promises', async (importOriginal) => ({ ...(await importOriginal<typeof import('node:dns/promises')>()), lookup: net.lookup }));
+vi.mock('node:http', async (importOriginal) => ({ ...(await importOriginal<typeof import('node:http')>()), request: net.request }));
+vi.mock('node:https', async (importOriginal) => ({ ...(await importOriginal<typeof import('node:https')>()), request: net.request }));
 
 const SWITCHES = [
   'OMC_STATE_DIR',
@@ -21,7 +29,7 @@ const SWITCHES = [
   'OMC_AGENT_RESULT',
   'CLAUDE_CODE_SESSION_ID',
 ] as const;
-const SANDBOX_ENV = { OMC_ENABLE_TOOLS: 'sandbox', OMC_OUTPUT_INDEX: '1' };
+const SANDBOX_ENV = { OMC_ENABLE_TOOLS: 'sandbox-run', OMC_OUTPUT_INDEX: '1' };
 const STORED_ENV = { ...SANDBOX_ENV, OMC_STORED_SOURCE: '1' };
 const SHA_IN_TEXT = /sha=([0-9a-f]{12})/;
 const bytes = (text: string) => Buffer.byteLength(text, 'utf8');
@@ -49,8 +57,26 @@ afterAll(() => {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  net.lookup.mockReset();
+  net.request.mockReset();
   for (const name of SWITCHES) if (name !== 'OMC_STATE_DIR') delete process.env[name];
 });
+
+// Serves one text reply for `host` (example.com) on the pinned-address network path store_add uses.
+function serveUrl(body: string): void {
+  net.lookup.mockResolvedValue([{ address: '93.184.216.34', family: 4 }]);
+  net.request.mockImplementation((url: URL, options: { lookup: (host: string, opts: object, cb: (error: null, address: string) => void) => void }, callback: (response: unknown) => void) => {
+    const request = new EventEmitter() as EventEmitter & { end: () => void };
+    request.end = () => {
+      options.lookup(url.hostname, {}, () => {});
+      const response = Readable.from([Buffer.from(body)]) as Readable & { statusCode: number; headers: Record<string, string> };
+      response.statusCode = 200;
+      response.headers = { 'content-type': 'text/plain' };
+      callback(response);
+    };
+    return request;
+  });
+}
 
 // Loads the registry and the stored-source module fresh, with the switches set first: sandbox_run reads OMC_STORED_SOURCE when
 // its schema is built, at module load.
@@ -127,10 +153,9 @@ describe('resolveStoredSource: the saved result a source names', () => {
 
   it('reads a doc:<label> saved by store_add', async () => {
     const storeAdd = await toolFrom(STORED_ENV, 'store_add');
-    vi.stubGlobal('fetch', async () => new Response('stored notes for the source test', { headers: { 'content-type': 'text/plain' } }));
+    serveUrl('stored notes for the source test');
     const added = await storeAdd.handler({ url: 'https://example.com/notes', label: 'srcnotes' });
     expect(replyText(added as Reply)).toContain('doc:srcnotes');
-    vi.unstubAllGlobals();
 
     const { resolveStoredSource } = await load(STORED_ENV);
     const result = resolveStoredSource('doc:srcnotes', validateWorkingDirectory()) as { text: string; label: string };
@@ -147,9 +172,8 @@ describe('resolveStoredSource: the saved result a source names', () => {
 
   it('refuses a source over OMC_STORED_SOURCE_MAX_BYTES, in bytes', async () => {
     const storeAdd = await toolFrom(STORED_ENV, 'store_add');
-    vi.stubGlobal('fetch', async () => new Response('0123456789abcdef', { headers: { 'content-type': 'text/plain' } }));
+    serveUrl('0123456789abcdef');
     await storeAdd.handler({ url: 'https://example.com/big', label: 'srcbig' });
-    vi.unstubAllGlobals();
 
     const { resolveStoredSource } = await load({ ...STORED_ENV, OMC_STORED_SOURCE_MAX_BYTES: '10' });
     const result = resolveStoredSource('doc:srcbig', validateWorkingDirectory()) as { error?: string };
@@ -201,9 +225,8 @@ describe('sandbox_run with source: the program reads the file OMC_SOURCE names',
 
   it('refuses a source over the limit before the program starts', async () => {
     const storeAdd = await toolFrom(STORED_ENV, 'store_add');
-    vi.stubGlobal('fetch', async () => new Response('x'.repeat(300), { headers: { 'content-type': 'text/plain' } }));
+    serveUrl('x'.repeat(300));
     await storeAdd.handler({ url: 'https://example.com/limit', label: 'srclimit' });
-    vi.unstubAllGlobals();
 
     const sandbox = await toolFrom({ ...STORED_ENV, OMC_STORED_SOURCE_MAX_BYTES: '100' }, 'sandbox_run');
     const reply = (await sandbox.handler({ language: 'bash', code: 'echo ran', source: 'doc:srclimit' })) as Reply;
