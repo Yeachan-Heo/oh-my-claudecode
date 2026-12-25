@@ -8,6 +8,7 @@ This guide covers migrations from v4.x onward. Find your current version below.
 
 ## Table of Contents
 
+- [Unreleased: Duplicate command files removed](#unreleased-duplicate-command-files-removed)
 - [v5.9.0: Deprecated APIs](#v590-deprecated-apis)
 - [v5.9.0: Team Bridge Exports Removed from `oh-my-claude-sisyphus/team`](#v590-team-bridge-exports-removed-from-oh-my-claude-sisyphusteam)
 - [v5.9.0: Host Load Gate Threshold Values](#v590-host-load-gate-threshold-values)
@@ -25,6 +26,33 @@ This guide covers migrations from v4.x onward. Find your current version below.
 - [v5.9.0: Team State Root Is the Repository Root](#v590-team-state-root-is-the-repository-root)
 
 ---
+
+## Unreleased: Duplicate command files removed
+
+This changes the package API, so it ships in the next major release, not in a minor or patch release.
+
+### TL;DR
+
+Eighteen files in `commands/` only pointed at a skill with the same name. They are removed. The plugin names do not change: `/oh-my-claudecode:<name>` runs the skill `skills/<name>/` as before.
+
+| Removed command file | Skill that keeps the name |
+| --- | --- |
+| `accounts`, `ask`, `configure-notifications`, `debug`, `deepinit`, `external-context`, `hud`, `omc-doctor`, `omc-setup`, `project-session-manager`, `remember`, `self-improve`, `skill`, `skillify`, `trace`, `verify`, `visual-verdict`, `wiki` | `skills/<name>/SKILL.md` of the same name |
+
+Kept, with the reason:
+
+- `compact`: there is no skill of that name, so removing it would drop the slash name.
+- `release`: there is no skill of that name. The registry does not remove it without owner approval.
+- `psm`: a shortcut for `project-session-manager`. There is no skill named `psm`, so removing it would drop the slash name.
+- `autoresearch`: kept by owner direction (5.0.0). The skill and the command file both stay.
+
+Empty placeholder files `design-system/README.md`, `design-system/tokens/README.md` and `.omc/skills/README.md` are removed.
+
+### What changes
+
+- **Plugin users**: no change to what you type. The skill is the entry point and receives the same arguments the removed wrapper passed on.
+- **Standalone installs**: the installer never copied `commands/` files, so nothing changes there.
+- **Package API users**: `getCommand`, `getAllCommands`, `listCommands`, `commandExists`, `expandCommand`, `expandCommandPrompt` and `expandCommands` read `commands/*.md`. For the 18 names above they no longer find a command: `getCommand` and `expandCommand` return `null`, `listCommands` and `getAllCommands` no longer list them, and `commandExists` returns `false`. Read `skills/<name>/SKILL.md` instead.
 
 ## v5.9.0: Deprecated APIs
 

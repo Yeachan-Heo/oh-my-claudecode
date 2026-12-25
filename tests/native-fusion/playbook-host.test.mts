@@ -276,7 +276,7 @@ function copyHostRuntime(targetRoot: string) {
 test('the real installer copier preserves selection in compact and full-body layouts', async (t) => {
   const source = join(sandbox, 'payload');
   const installed = join(sandbox, 'installed');
-  for (const entry of ['package.json', '.claude-plugin/plugin.json', 'commands/omc-setup.md', 'hooks/hooks.json', 'dist/hooks/skill-bridge.cjs', 'bridge/cli.cjs', 'bridge/claude-md-coordinator.cjs']) {
+  for (const entry of ['package.json', '.claude-plugin/plugin.json', 'commands/psm.md', 'hooks/hooks.json', 'dist/hooks/skill-bridge.cjs', 'bridge/cli.cjs', 'bridge/claude-md-coordinator.cjs']) {
     const target = join(source, entry);
     mkdirSync(dirname(target), { recursive: true });
     cpSync(join(root, entry), target);
