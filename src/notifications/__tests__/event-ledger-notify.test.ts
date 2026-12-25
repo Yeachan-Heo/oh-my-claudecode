@@ -8,7 +8,8 @@ const mockDispatch = vi.fn(async () => ({
   results: [],
   anySuccess: true,
 }));
-vi.mock("../dispatcher.js", () => ({
+vi.mock("../dispatcher.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../dispatcher.js")>()),
   dispatchNotifications: (...args: unknown[]) => mockDispatch(...(args as [])),
 }));
 
@@ -22,6 +23,7 @@ vi.mock("../config.js", () => ({
   isEventAllowedByVerbosity: () => mockEventAllowed(),
   isCompactionEventSwitchedOn: () => false,
   getEnabledPlatforms: () => ["webhook"],
+  isEventWatchEvent: () => false,
   shouldIncludeTmuxTail: () => false,
 }));
 
