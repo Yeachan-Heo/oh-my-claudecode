@@ -396,22 +396,33 @@ function isExpansionPart(part) {
 function simpleCommands(command) {
   const commands = [];
   let words = [];
+  let subs = [];
   let start = 0;
   let end = 0;
+  // A redirection takes the word after it as its target: a file, neither an argument nor a command. The redirection does not end the command.
+  let target = false;
   for (const token of tokenizeBash(command).tokens) {
-    if (token.type === 'word') {
+    if (token.type === 'redir') {
+      target = true;
+    } else if (token.type === 'word') {
+      if (target) {
+        target = false;
+        continue;
+      }
       if (words.length === 0 && isArithmeticCommand(token, command)) continue;
       if (words.length === 0) start = token.start;
       // In command position the body stays unknown, as any other expansion there does.
       const body = words.length > 0 ? quotedHeredocBody(token, command) : null;
       words.push(body ?? wordTextOf(token, command));
+      subs.push(...substitutionTexts(token.parts, command));
       end = token.end;
     } else if (words.length > 0) {
-      commands.push({ words, start, end });
+      commands.push({ words, start, end, subs });
       words = [];
+      subs = [];
     }
   }
-  if (words.length > 0) commands.push({ words, start, end });
+  if (words.length > 0) commands.push({ words, start, end, subs });
   return commands;
 }
 
@@ -558,7 +569,7 @@ function powerShellCommands(command) {
         else if (char === '{' && (word === '$' || word === '@' || (word !== null && word !== '' && !opensBlockAfter(word, literalBefore && k === 0)))) {
           braces.push(false);
           add(char, false);
-        } else if (char === '{' && word === null && words.length > 0 && ['gh', 'git'].includes(commandName(words[0]).toLowerCase())) {
+        } else if (char === '{' && word === null && words.length > 0 && ['gh', 'git'].includes(commandName(unwrapped(words)[0] ?? '').toLowerCase())) {
           // A brace that is an argument of gh or git is text: the command goes on past it.
           braces.push(false);
           add(char, false);
@@ -867,19 +878,34 @@ function outputRedirections(command) {
 // redirections (`>` in PowerShell), and every word of a command that is not known to only read. A shell text is read word by word.
 function namesWrittenBy(command) {
   const argv = unwrapped(command.words);
-  const names = [...(command.targets ?? [])];
+  // The writes of the substitutions in its words (`x=$(cp a body.md)`) and of the commands that write a file they name (`sort -o`) count
+  // before the next command runs.
+  const names = [...(command.targets ?? []), ...(command.subs ?? []).flatMap(shellWrites), ...writeTargets(argv)];
   if (argv.length > 0 && !readsOnly(argv)) names.push(...wordsOf(argv));
   return names;
 }
 
+// The text of each command substitution in the parts of a word (`$(cp a body.md)`), read from the line. Its writes count before the
+// next command runs (see namesWrittenBy).
+function substitutionTexts(parts, command) {
+  return parts.flatMap((part) => {
+    if (part.kind === 'cmdsub') return [command.slice(part.start + 2, part.end - 1)];
+    return part.kind === 'double' ? substitutionTexts(part.parts, command) : [];
+  });
+}
+
 // The commands that only read a file. A redirection of their output still writes (see namesWrittenBy).
-const READ_ONLY_COMMANDS = new Set(['cat', 'ls', 'head', 'tail', 'wc', 'diff', 'cmp', 'test', '[', '[[', 'stat', 'file', 'grep', 'rg', 'get-content', 'test-path', 'get-item', 'gh']);
-const READ_ONLY_GIT = new Set(['add', 'diff', 'status', 'log']);
+const READ_ONLY_COMMANDS = new Set(['cat', 'ls', 'head', 'tail', 'wc', 'diff', 'cmp', 'test', '[', '[[', 'stat', 'file', 'grep', 'rg', 'get-content', 'test-path', 'get-item', 'less', 'jq', 'awk', 'sed', 'sort', 'gc', 'type', 'dir', 'gci', 'select-string']);
+const READ_ONLY_GIT = new Set(['add', 'diff', 'status', 'log', 'show', 'blame', 'ls-files']);
 
 function readsOnly(argv) {
   const name = commandName(argv[0]).toLowerCase();
-  if (name === 'git') return READ_ONLY_GIT.has(argv.slice(1).find((word) => !word.startsWith('-')));
-  return READ_ONLY_COMMANDS.has(name);
+  // gh reads except its download and clone, which write the file they name (`gh release download -O body.md`).
+  if (name === 'gh') return !['download', 'clone'].includes(ghWords(argv).action);
+  if (name !== 'git') return READ_ONLY_COMMANDS.has(name);
+  const { subcommand } = gitInvocation(argv, null);
+  // git diff and git log write the file that --output names.
+  return READ_ONLY_GIT.has(subcommand) && !argv.some((word) => word === '--output' || word.startsWith('--output='));
 }
 
 // The words of a command and, for a shell that runs a text, the words of that text.
@@ -892,14 +918,27 @@ function wordsOf(argv) {
 
 // Whether a git commit reads its message from a file (-F, --file, --file=, -F<file>) that the line already names.
 function commitReadsWritten(argv, written) {
-  if (commandName(argv[0]) !== 'git' || argv.slice(1).find((word) => !word.startsWith('-')) !== 'commit') return false;
-  const files = argv.flatMap((word, i) => {
-    if (word === '-F' || word === '--file') return [argv[i + 1]];
-    if (word.startsWith('--file=')) return [word.slice('--file='.length)];
-    if (word.startsWith('-F') && word.length > 2) return [word.slice(2)];
-    return [];
-  });
+  if (commandName(argv[0]) !== 'git') return false;
+  const { subcommand, index } = gitInvocation(argv, null);
+  if (subcommand !== 'commit') return false;
+  const files = [];
+  for (let i = index + 1; i < argv.length; i += 1) {
+    const word = argv[i];
+    if (word === '--file') files.push(argv[i + 1]);
+    else if (word.startsWith('--file=')) files.push(word.slice('--file='.length));
+    else if (/^-[^-]/.test(word)) files.push(shortFileValue(word, argv[i + 1]));
+  }
   return files.some((file) => file !== undefined && written.some((w) => writesFile(w, file, '', false)));
+}
+
+// The file that a short option cluster of git commit gives with -F (`-F file`, `-Ffile`, `-aF file`, `-qFfile`), or undefined. A letter
+// that takes a value before the F (`-mF` is the message F) ends the cluster without a file.
+function shortFileValue(word, next) {
+  for (let k = 1; k < word.length; k += 1) {
+    if (word[k] === 'F') return word.length > k + 1 ? word.slice(k + 1) : next;
+    if ('mCct'.includes(word[k])) return undefined;
+  }
+  return undefined;
 }
 
 // The values of the options `names` (lower case) in `args`: `-name value`, and `-name:value` or `--name=value` read as the value
@@ -943,6 +982,8 @@ function writeTargets(argv) {
       if (!args.some((word) => /^(-[^-]*i|--in-place)/.test(word))) return [];
       return args.some((word) => /^(-[^-]*[ef]|--expression|--file)/.test(word)) ? positional : positional.slice(1);
     }
+    case 'sort':
+      return optionValues(args, ['-o', '--output']);
     case 'dd':
       return args.filter((word) => word.startsWith('of=')).map((word) => word.slice('of='.length));
     case 'curl':
