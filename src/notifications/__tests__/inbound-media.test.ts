@@ -158,6 +158,24 @@ describe("discordInboundFiles", () => {
 });
 
 describe("slackInboundFiles", () => {
+  it("stops reading a body that runs past maxBytes when the size is not declared", async () => {
+    let pulls = 0;
+    const endless = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulls += 1;
+        controller.enqueue(new Uint8Array(1024 * 1024));
+      },
+    });
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(endless)));
+    const mapped = slackInboundFiles(
+      [{ id: "F9", name: "big.bin", url_private_download: "https://files.slack.com/big.bin" }],
+      "xoxb-test",
+    );
+
+    await expect(mapped[0].download("/unused/big.bin", 2 * MB)).rejects.toThrow("larger than the limit");
+    expect(pulls).toBeLessThan(10);
+  });
+
   it("sends the bot token only to Slack file hosts; a URL off Slack makes no request", async () => {
     const fetchMock = vi
       .fn()

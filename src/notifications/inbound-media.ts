@@ -214,8 +214,26 @@ async function fetchToFile(url: string, dest: string, maxBytes: number, botToken
   if (type.startsWith("text/html") && ext !== ".html" && ext !== ".htm") throw new Error("a web page, not the file");
   const declared = Number(response.headers.get("content-length"));
   if (Number.isFinite(declared) && declared > maxBytes) throw new Error("file is larger than the limit");
-  const bytes = Buffer.from(await response.arrayBuffer());
-  if (bytes.length > maxBytes) throw new Error("file is larger than the limit");
+  const bytes = await readCapped(response, maxBytes);
   mkdirSync(dirname(dest), { recursive: true, mode: 0o700 });
   writeFileSync(dest, bytes, { mode: 0o600 });
+}
+
+/** The body of a response, read chunk by chunk. Once it runs past `maxBytes` the read stops and the body is cancelled. */
+async function readCapped(response: Response, maxBytes: number): Promise<Buffer> {
+  if (response.body === null) return Buffer.alloc(0);
+  const reader = response.body.getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel();
+      throw new Error("file is larger than the limit");
+    }
+    chunks.push(Buffer.from(value));
+  }
+  return Buffer.concat(chunks, total);
 }
