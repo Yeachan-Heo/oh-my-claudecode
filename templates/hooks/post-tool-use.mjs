@@ -194,14 +194,22 @@ function framedAgentText(text, source) {
   return `[untrusted agent output from ${source}]\n${text}`;
 }
 
+// True when the body already holds the note as whole lines; line endings do not matter.
+function holdsNote(body, note) {
+  return `\n${body.replace(/\r\n/g, '\n')}\n`.includes(`\n${note.replace(/\r\n/g, '\n')}\n`);
+}
+
 function addPriorityNote(notepadPath, content) {
   try {
     const notepad = readFileSync(notepadPath, 'utf-8');
-    const match = notepad.match(/## Priority Context\n(<!--[\s\S]*?-->\n)?([\s\S]*?)(?=## Working Memory)/);
+    const match = notepad.match(/## Priority Context\r?\n(<!--[\s\S]*?-->\r?\n)?([\s\S]*?)(?=## Working Memory)/);
     const body = match ? match[2].replace(/\s+$/, '') : '';
+    if (match && holdsNote(body, content)) return;
     const next = body ? `${body}\n${content}` : content;
     if (match && next.length <= PRIORITY_MAX_CHARS) {
-      const replaced = `## Priority Context\n${match[1] || ''}${next}\n\n`;
+      // The header and the comment keep their own line endings; only the body is rewritten.
+      const head = match[0].slice(0, match[0].length - match[2].length);
+      const replaced = `${head}${next}\n\n`;
       atomicWriteFileSync(notepadPath, notepad.slice(0, match.index) + replaced + notepad.slice(match.index + match[0].length));
     } else if (notepad.includes('## MANUAL')) {
       const timestamp = new Date().toISOString().slice(0, 16).replace('T', ' ');

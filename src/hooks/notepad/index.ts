@@ -295,6 +295,11 @@ export function setPriorityContext(
   }
 }
 
+// True when the body already holds the note as whole lines; line endings do not matter.
+function bodyHoldsNote(body: string, note: string): boolean {
+  return `\n${body.replace(/\r\n/g, "\n")}\n`.includes(`\n${note.replace(/\r\n/g, "\n")}\n`);
+}
+
 /**
  * Add an agent note to the end of Priority Context without replacing the user's text. The section stays within
  * priorityMaxChars; a note that does not fit goes to MANUAL, so nothing is dropped.
@@ -318,6 +323,11 @@ export function addPriorityNote(
       const section = findSection(readFileSync(notepadPath, "utf-8"), PRIORITY_HEADER);
       if (!section) {
         return false;
+      }
+
+      // A repeated tag from the same agent output: the note is already in Priority Context.
+      if (bodyHoldsNote(section.body, note)) {
+        return true;
       }
 
       const next = section.body ? `${section.body}${section.eol}${note}` : note;

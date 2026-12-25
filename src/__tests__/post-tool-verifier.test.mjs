@@ -1607,6 +1607,29 @@ describe('agent priority notes keep the user text', () => {
   });
 });
 
+describe('repeated agent priority notes are stored once', () => {
+  const runs = {
+    script: (input) => runPostToolVerifier(input),
+    template: (input) => runHookScript(TEMPLATE_HOOK_PATH, input),
+  };
+
+  it.each(['script', 'template'])('%s keeps one copy of a note that is sent twice', (runner) => {
+    withTempDir((tempDir) => {
+      const remember = (text) => runs[runner]({ tool_name: 'Task', tool_input: {}, tool_response: text, cwd: tempDir });
+      remember('<remember>seed</remember>');
+      const notepadFile = join(tempDir, '.omc', 'notepad.md');
+      writeFileSync(notepadFile, '# Notepad\r\n\r\n## Priority Context\r\nUser rule: keep tests green\r\n\r\n## Working Memory\r\n\r\n## MANUAL\r\n');
+
+      remember('<remember priority>agent rule</remember>');
+      remember('<remember priority>agent rule</remember>');
+
+      const notepad = readFileSync(notepadFile, 'utf-8');
+      expect(notepad.split('agent rule')).toHaveLength(2);
+      expect(notepad.split('## MANUAL')[1]).not.toContain('agent rule');
+    });
+  });
+});
+
 describe('Agent is handled like Task', () => {
   it.each(['Task', 'Agent'])('%s launched in the background reports the launch', (toolName) => {
     const out = runPostToolVerifier({
