@@ -66,6 +66,41 @@ function addFile(projectDir: string, relPath: string): string {
 }
 
 // ---------------------------------------------------------------------------
+// Compaction – the injected-rule list is cleared and the rule comes back
+// ---------------------------------------------------------------------------
+
+describe('Compaction – a rule injected before SessionStart(compact) is injected again after the list is cleared', () => {
+  let dir: string;
+  let sessionId: string;
+
+  beforeEach(() => {
+    dir = tmpDir();
+    makeProjectRoot(dir);
+    sessionId = `s-compact-${Date.now()}`;
+  });
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+    clearInjectedRules(sessionId);
+  });
+
+  it('a rule already injected is skipped until clearInjectedRules, then injected again in a new hook instance', () => {
+    addRule(dir, 'style.md', ruleContent('# Style Guide\nUse single quotes.'));
+    const file = addFile(dir, 'src/foo.ts');
+
+    const before = createRulesInjectorHook(dir);
+    expect(before.processToolExecution('read', file, sessionId)).toContain('Style Guide');
+    expect(createRulesInjectorHook(dir).processToolExecution('read', file, sessionId)).toBe('');
+
+    // session-start.mjs runs this on source === 'compact'.
+    clearInjectedRules(sessionId);
+
+    const after = createRulesInjectorHook(dir);
+    expect(after.processToolExecution('read', file, sessionId)).toContain('Style Guide');
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Bug 2 – rules-injector injection correctness
 // ---------------------------------------------------------------------------
 
