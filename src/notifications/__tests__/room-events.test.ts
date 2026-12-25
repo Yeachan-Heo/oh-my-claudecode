@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, rmSync, statSync } from "fs";
+import { existsSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from "fs";
+import { spawnSync } from "child_process";
 import { tmpdir } from "os";
 import { join } from "path";
 import { parseReplyRoutes } from "../inbound-router.js";
@@ -62,7 +63,22 @@ describe("room ring file", () => {
     } finally {
       if (lock !== null) releaseFileLockSync(lock);
     }
-  });
+  }, 15_000);
+
+  it("takes over a lock left by a dead process, and keeps every message", () => {
+    const dead = spawnSync(process.execPath, ["-e", "0"]);
+    expect(dead.pid).toBeGreaterThan(0);
+    appendRoomEvent(dir, ROOM, 50, event(1));
+
+    const lockPath = lockPathFor(join(dir, roomFileName(ROOM)));
+    writeFileSync(lockPath, JSON.stringify({ pid: dead.pid, timestamp: Date.now() - 5_000 }), { mode: 0o600 });
+    const old = new Date(Date.now() - 5_000);
+    utimesSync(lockPath, old, old);
+
+    appendRoomEvent(dir, ROOM, 50, event(2));
+    expect(readRoomEvents(dir, ROOM, 0).events.map((e) => e.text)).toEqual(["m1", "m2"]);
+    expect(existsSync(lockPath)).toBe(false);
+  }, 15_000);
 
   it.skipIf(process.platform === "win32")("writes the file with mode 0600", () => {
     appendRoomEvent(dir, ROOM, 50, event(1));

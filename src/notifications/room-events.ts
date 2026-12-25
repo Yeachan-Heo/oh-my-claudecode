@@ -145,7 +145,7 @@ export function appendRoomEvent(dir: string, room: string, historyLimit: number,
       throw error;
     }
     return event;
-  });
+  }, { timeoutMs: 5_000, staleLockMs: 1_000 });
 }
 
 /**
