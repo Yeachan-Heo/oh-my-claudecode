@@ -297,6 +297,36 @@ function writeFailureSeriesState(stateDir, toolName, retryCount, statePath, addi
   } catch {}
 }
 
+// The state keeps the recent series in `series` (newest first, at most SERIES_KEEP, under SERIES_LIST_LIMIT_BYTES),
+// so alternating failures of two commands each reach the threshold. The top-level fields hold the latest call.
+const SERIES_KEEP = 5;
+const SERIES_LIST_LIMIT_BYTES = 4096;
+
+// The stored series of an error key: the top level or an entry of `series`, or null.
+function seriesOf(state, seriesKey) {
+  const entries = [state, ...(Array.isArray(state?.series) ? state.series : [])];
+  return entries.find((e) => e && e.error_key === seriesKey) ?? null;
+}
+
+// The series list written with this call: the call's own series first, then the other kept series by recency.
+function recentSeries(state, own) {
+  const seen = new Set([own.error_key]);
+  const others = [state, ...(Array.isArray(state?.series) ? state.series : [])]
+    .filter((e) => e && typeof e === 'object' && e.error_key)
+    .sort((a, b) => (Date.parse(b.timestamp) || 0) - (Date.parse(a.timestamp) || 0));
+  const list = [own];
+  for (const e of others) {
+    if (seen.has(e.error_key)) continue;
+    seen.add(e.error_key);
+    const entry = { ...e };
+    delete entry.series;
+    list.push(entry);
+  }
+  let kept = list.slice(0, SERIES_KEEP);
+  while (kept.length > 1 && Buffer.byteLength(JSON.stringify(kept)) > SERIES_LIST_LIMIT_BYTES) kept = kept.slice(0, -1);
+  return kept;
+}
+
 // Write error state to a pre-resolved statePath (session-scoped or legacy)
 function writeErrorState(stateDir, toolName, retryCount, statePath) {
   const resolvedPath = statePath || join(stateDir, 'last-tool-error.json');
@@ -559,13 +589,14 @@ async function main() {
       }
       // Read existing state and count the series number
       const existingState = readErrorState(statePath);
+      const prior = seriesOf(existingState, seriesKey); // this call's series among the recent ones
       const currentTime = Date.now();
-      const series = countFailureSeries(existingState, toolName, seriesKey, currentTime, packageKey);
+      const series = countFailureSeries(prior, toolName, seriesKey, currentTime, packageKey);
       retryCount = series.n;
       // A fresh series starts with fresh flags; flags are latched per series (each fires once).
-      const previous = (series.newSeries || !existingState)
+      const previous = (series.newSeries || !prior)
         ? { nudge: false, end: false }
-        : { nudge: existingState.nudge_sent === 1, end: existingState.end_sent === 1 };
+        : { nudge: prior.nudge_sent === 1, end: prior.end_sent === 1 };
       if (series.newAttempt) { // a package member fires nothing (one attempt per model response)
         if (series.n >= finalThreshold() && !previous.end) { // final state fires once per series
           steeringText = seriesEndStateText(toolName, series.n);
@@ -581,7 +612,7 @@ async function main() {
       }
 
       // Write the failure-series state (version 2)
-      writeFailureSeriesState(stateDir, toolName, retryCount, statePath, {
+      const fields = {
         signature_hash: signatureHash,
         path_hash: pathHash,
         error_key: seriesKey,
@@ -590,7 +621,9 @@ async function main() {
         package_ts: currentTime,
         nudge_sent: seriesFlags.nudge ? 1 : 0,
         end_sent: seriesFlags.end ? 1 : 0,
-      });
+      };
+      const own = { version: 2, tool_name: toolName, error: GENERIC_ERROR_CLASS, timestamp: new Date(currentTime).toISOString(), retry_count: retryCount, ...fields };
+      writeFailureSeriesState(stateDir, toolName, retryCount, statePath, { ...fields, series: recentSeries(existingState, own) });
     });
     if (!stateWriteCompleted) {
       console.error('[omc-tool-failure] state write skipped because the exclusive lock was unavailable');
