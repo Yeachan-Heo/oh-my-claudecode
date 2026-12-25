@@ -107,6 +107,13 @@ describe('quota guard stopMatching, SIGKILL stage with the table read again', ()
     [2005, row(2005, 2003, 'grandchild-b')],
   ];
   const FIVE = [2001, 2002, 2003, 2004, 2005];
+  // The table read after SIGTERM when pid 2002 was taken by an unrelated process (new start time, parent 1) and 2003 got a new child 2006.
+  const reusedTable = () => {
+    const table = new Map(TREE);
+    table.set(2002, { ppid: 1, start: 'start-of-2002-reused', cmd: 'unrelated process' });
+    table.set(2006, row(2006, 2003, 'new-child'));
+    return table;
+  };
 
   function stopWith(readTable) {
     const dir = realpathSync(mkdtempSync(join(root, 'kill-')));
@@ -126,21 +133,47 @@ describe('quota guard stopMatching, SIGKILL stage with the table read again', ()
     } finally {
       process.kill = realKill;
     }
-    return { n, termed: [...new Set(termed)].sort(), killed: killed.sort() };
+    return { n, dir, termed: [...new Set(termed)].sort(), killed: killed.sort() };
   }
 
-  it('the second table read throws: SIGKILL still goes to all five processes of the first table', () => {
+  it('the read after SIGTERM fails once: the retry reads a table and SIGKILL goes to the five of it', () => {
+    let reads = 0;
+    const readTable = () => {
+      reads += 1;
+      if (reads === 2) throw new Error('table unreadable on the first retry');
+      return new Map(TREE);
+    };
+    const r = stopWith(readTable);
+    expect(reads, 'before SIGTERM, then one failed read and its retry').toBe(3);
+    expect(r.n, 'returned count: the target').toBe(1);
+    expect(r.termed, 'SIGTERM to the tree and the target').toEqual(FIVE);
+    expect(r.killed, 'SIGKILL to the same five, by the retried table').toEqual(FIVE);
+  });
+
+  it('both reads after SIGTERM fail: no SIGKILL is sent and the round logs it', () => {
     let reads = 0;
     const readTable = () => {
       reads += 1;
       if (reads === 1) return new Map(TREE);
-      throw new Error('table unreadable on the second read');
+      throw new Error('table unreadable');
     };
     const r = stopWith(readTable);
-    expect(reads, 'the table is read before SIGTERM and before SIGKILL').toBe(2);
-    expect(r.n, 'returned count: the target').toBe(1);
-    expect(r.termed, 'SIGTERM to the tree and the target').toEqual(FIVE);
-    expect(r.killed, 'SIGKILL to the same five, by the first table').toEqual(FIVE);
+    expect(reads, 'the retry is made once: before SIGTERM, then two failed reads').toBe(3);
+    expect(r.termed, 'SIGTERM still goes to the tree and the target').toEqual(FIVE);
+    expect(r.killed, 'no SIGKILL without a fresh table').toEqual([]);
+    expect(readFileSync(join(r.dir, 'quota-guard.log'), 'utf8')).toMatch(/no fresh process table before SIGKILL \(two reads failed\): no SIGKILL sent/);
+  });
+
+  it('a pid taken by another process is not signalled, and a new child of the target is', () => {
+    let reads = 0;
+    const readTable = () => {
+      reads += 1;
+      return reads === 1 ? new Map(TREE) : reusedTable();
+    };
+    const r = stopWith(readTable);
+    expect(reads, 'before SIGTERM and before SIGKILL').toBe(2);
+    expect(r.killed, '2002 (new start time) is not killed; 2006 (new child) is').toEqual([2001, 2003, 2004, 2005, 2006]);
+    expect(r.killed).not.toContain(2002);
   });
 
   it('control: with a second table read that works, the same five get SIGKILL', () => {

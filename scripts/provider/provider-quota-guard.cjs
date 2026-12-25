@@ -75,14 +75,17 @@ function childPids(p, table) {
   return pids;
 }
 
+// Off Linux every reader needs the process table (ps or Win32_Process): without it an explicit error, not a TypeError.
+const needTable = (table) => { if (table) return table; throw new Error('process table unreadable off Linux: no table was given'); };
+
 // Alive in the sense of "can still run": /proc/<pid>/stat state is not Z (zombie exists but no longer runs).
-const isAlive = (pid, table) => { if (!LINUX) return table.has(pid); try { const st = readFileSync(`/proc/${pid}/stat`, 'utf8'); return st.slice(st.lastIndexOf(')') + 2, st.lastIndexOf(')') + 3) !== 'Z'; } catch { return false; } };
+const isAlive = (pid, table) => { if (!LINUX) return needTable(table).has(pid); try { const st = readFileSync(`/proc/${pid}/stat`, 'utf8'); return st.slice(st.lastIndexOf(')') + 2, st.lastIndexOf(')') + 3) !== 'Z'; } catch { return false; } };
 
 // Field of /proc/<pid>/stat by man proc numbering (state=3, ppid=4, starttime=22); unreadable or missing: null.
 // The start time identifies a process when a SIGKILL is sent, so a recycled pid receives nothing.
 const statField = (pid, nr) => { try { const st = readFileSync(`/proc/${pid}/stat`, 'utf8'); return st.slice(st.lastIndexOf(')') + 2).split(' ')[nr - 3]; } catch { return null; } };
 const parentPid = (pid) => (LINUX ? Number(statField(pid, 4)) : Number(processTable().get(pid)?.ppid ?? 0)); // unreadable: 0, which ends the ancestor chain
-const startTimeOf = (pid, table) => (LINUX ? statField(pid, 22) : table.get(pid)?.start ?? null);
+const startTimeOf = (pid, table) => (LINUX ? statField(pid, 22) : needTable(table).get(pid)?.start ?? null);
 
 // Protected PIDs: the guard and all its ancestors (ppid chain up to and including PID 1; limit 4096 steps against loops).
 // A match on an ancestor (wrapper, the session that started the guard) must not signal it, and the descendant walk never enters it.
@@ -94,7 +97,7 @@ function protectedPids(table = null) {
 }
 
 // Command line of a process from /proc (NUL separators); process gone: ''.
-const cmdlineOf = (pid, table) => { if (!LINUX) return table.get(pid)?.cmd ?? ''; try { return readFileSync(`/proc/${pid}/cmdline`, 'utf8'); } catch { return ''; } };
+const cmdlineOf = (pid, table) => { if (!LINUX) return needTable(table).get(pid)?.cmd ?? ''; try { return readFileSync(`/proc/${pid}/cmdline`, 'utf8'); } catch { return ''; } };
 
 // Matching works like `pgrep -f`: an extended regular expression on the full command line with NULs replaced by spaces, no anchors.
 // An invalid pattern makes the process be skipped (no signal is the safe side).
@@ -228,9 +231,14 @@ function stopMatching(pattern, dir, env, inject = {}) {
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, killDelayMs); // blocking wait (the round is blocked anyway)
     // Descendants created while the signals were in flight (between SIGTERM and SIGKILL) are not in the collected tree: walk the
     // trees of surviving targets again before SIGKILL. Start times are compared, so a dead or reused pid gets nothing.
-    // Second table read, before SIGKILL (off Linux). When it fails, the table from before SIGTERM is used and SIGKILL still goes on.
-    let tableKill = table;
-    if (!LINUX) { try { tableKill = readTable(); } catch { /* keep the table from before SIGTERM */ } }
+    // Off Linux a fresh table is read before SIGKILL, with one retry when the read fails. Without a fresh table no SIGKILL is sent: the table from
+    // before SIGTERM may name a pid that another process has taken since, so the round logs it and the processes wait for the next round.
+    let tableKill = LINUX ? table : null;
+    for (let attempt = 0; !LINUX && !tableKill && attempt < 2; attempt += 1) { try { tableKill = readTable(); } catch { /* retried once, then no SIGKILL */ } }
+    if (!LINUX && !tableKill) {
+      try { appendFileSync(join(dir, LOG_FILE), `${timestamp()} no fresh process table before SIGKILL (two reads failed): no SIGKILL sent\n`); } catch { /* log failure does not block */ }
+      return n;
+    }
     const fresh = [];
     for (const entry of collected) {
       if (!isAlive(entry.pid, tableKill) || startTimeOf(entry.pid, tableKill) !== entry.start) continue; // dead, or pid taken by another process
