@@ -356,15 +356,6 @@ describe('delivery check hook', () => {
     expect(JSON.parse(JSON.parse(readFileSync(record, 'utf8')).stdin).cwd).toBe(repo);
   });
 
-  it('checks a push that a cd before it sends to another repository, in that repository', () => {
-    const repo = makeRepo();
-    const other = makeRepo();
-    const { script, record } = recordingCheck({ verdict: 'accepted' });
-    const run = runHook(bashPayload(`cd ${other} && git push origin main`, repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
-    expect(run.status).toBe(0);
-    expect(JSON.parse(JSON.parse(readFileSync(record, 'utf8')).stdin).cwd).toBe(other);
-  });
-
   it.each([
     ['commit', 'git add -A && git commit -m x && git push origin main'],
     ['checkout', 'git checkout inna && git push origin main'],
