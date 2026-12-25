@@ -89,6 +89,36 @@ describe('state_write keeps the run fields of the same session', () => {
     });
   });
 
+  it('[D066-N1] an active write without started_at and session_id records both', async () => {
+    const started = await stateWriteTool.handler({
+      mode: 'ralph',
+      active: true,
+      iteration: 1,
+      session_id: SESSION,
+      workingDirectory: dir,
+    });
+    expect(started.isError).toBeUndefined();
+
+    const state = readState('ralph', SESSION);
+    expect(state.session_id).toBe(SESSION);
+    expect(typeof state.started_at).toBe('string');
+    expect(Number.isNaN(Date.parse(state.started_at as string))).toBe(false);
+  });
+
+  it('an active write without session_id records the start time and no owner', async () => {
+    const started = await stateWriteTool.handler({
+      mode: 'ralph',
+      active: true,
+      iteration: 1,
+      workingDirectory: dir,
+    });
+    expect(started.isError).toBeUndefined();
+
+    const state = readState('ralph');
+    expect(typeof state.started_at).toBe('string');
+    expect(state).not.toHaveProperty('session_id');
+  });
+
   it('a ralplan run started after a finished one starts from zero', async () => {
     const started = await stateWriteTool.handler({
       mode: 'ralplan',

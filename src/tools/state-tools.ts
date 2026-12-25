@@ -1494,6 +1494,11 @@ export const stateWriteTool: ToolDefinition<{
             // Merge only into the active run of the same session; a finished or foreign run is replaced, so a new run starts from zero.
             const sameActiveRun = current?.active === true && getStateSessionOwner(current) === sessionId;
             writtenState = { ...(sameActiveRun ? current : {}), ...omitUndefinedFields(stateWithMeta) };
+            if (writtenState.active === true) {
+              // An active run always records when it started and which session owns it.
+              if (writtenState.started_at === undefined) writtenState.started_at = new Date().toISOString();
+              if (sessionId && writtenState.session_id === undefined) writtenState.session_id = sessionId;
+            }
             return writtenState;
           },
         );
