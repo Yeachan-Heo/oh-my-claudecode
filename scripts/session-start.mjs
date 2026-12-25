@@ -13,10 +13,12 @@ import { join, dirname, basename, resolve, relative, isAbsolute } from 'path';
 import { homedir } from 'os';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'url';
-import { getClaudeConfigDir, getUpdateCheckCachePath } from './lib/config-dir.mjs';
+import { getClaudeConfigDir, getOmcConfigDir, getUpdateCheckCachePath } from './lib/config-dir.mjs';
 import { emitUpdateTelemetry, flushUpdateTelemetry } from './lib/update-telemetry.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { commitDeliveredStartBlocks, fitStartBlocks } from './lib/start-blocks.mjs';
+// onboarding: checklist for the first startup (opt-in OMC_ONBOARDING=1)
+import { loadOnboardingBlock } from './lib/onboarding.mjs';
 import { markMediaJobsDelivered } from './lib/media-jobs.mjs';
 import { isToolGroupEnabled } from './lib/tool-groups.mjs';
 // model-overlay: block for the session model (opt-in OMC_MODEL_OVERLAY=1)
@@ -41,7 +43,7 @@ import { presenceHintCheck } from './lib/presence-hint.mjs';
 import { changeWindowAdvisory } from './lib/change-window.mjs';
 import { referenceContextBlock, startReferenceSyncInBackground } from './lib/references.mjs';
 import { wishSummary } from './lib/wishlist.mjs';
-import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
+import { isTransparentLoopbackProxyUrl, isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
 import {
   markStarReminderShown,
@@ -62,6 +64,12 @@ import {
   toolSearchDisabled,
 } from './lib/mcp-health.mjs';
 import { childEnv } from './lib/windows-search.mjs';
+import { startObserverInBackground } from './lib/observer-launch.mjs';
+import { startMemoryBackupInBackground, startWatchRootsInBackground } from './lib/memory-session-launch.mjs';
+import { observationIndexLines, INDEX_ROWS } from './lib/observation-index.mjs';
+import { closeEvents, eventsDbPath, observationRows, observationsOn, openEvents } from './lib/observation-store.mjs';
+import { beadsDetectMessage } from './lib/beads-detect.mjs';
+import { explicitMode, resolveMode } from './lib/memory-modes.mjs';
 import { shouldRegisterSkillCuratorSession, shouldSpawnSkillCuratorChild } from './lib/skill-curator-spawn.mjs';
 import { autoMemoryDir, projectMemoryRootOf, readSummary } from './lib/auto-memory-store.mjs';
 import { SEMANTIC_INDEX_BUILD_FLAG, startSemanticIndexBuild } from './lib/semantic-index-start.mjs';
@@ -1136,7 +1144,7 @@ function shouldEmitModelRoutingOverride(directory) {
   if (modelId && !modelId.toLowerCase().includes('claude')) return true;
 
   const baseUrl = process.env.ANTHROPIC_BASE_URL || '';
-  if (baseUrl && !baseUrl.includes('anthropic.com') && !isAccountPoolGateway(baseUrl)) return true;
+  if (baseUrl && !baseUrl.includes('anthropic.com') && !isAccountPoolGateway(baseUrl) && !isTransparentLoopbackProxyUrl(baseUrl)) return true;
 
   return false;
 }
@@ -1203,6 +1211,7 @@ function selectSessionStartSections(messages, isStable = null) {
     /\[RALPH LOOP RESTORED\]/,
     /\[PROJECT MEMORY\]/,
     /\[AUTO MEMORY\]/,
+    /\[OBSERVATION INDEX\]/,
     /\[SESSION AUDIT\]/,
     /\[NOTEPAD - Priority Context\]/,
     /<repo-map>/,
@@ -2078,18 +2087,22 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
       refreshOffNotice = resolved === null ? null : repoMapRefreshOffNotice(runtimeBase, resolved);
     } catch { /* best-effort: the refresh never breaks SessionStart */ }
   }
-  const [wiki, summary, autoMemory, tree, repoMap] = await Promise.all([
+  const [wiki, summary, autoMemory, tree, repoMap, beads, observations] = await Promise.all([
     settledStep(runAbsorbedStep('wiki', { data })),
     projectMemoryModules ? projectMemorySummaryMessage(directory, projectMemoryModules) : null,
     autoMemoryMessage(directory),
     treeEnabled ? settledStep(workspaceTreeBlock(directory, projectMemoryModules)) : null,
     repoMapEnabled ? settledStep(runAbsorbedStep('repo-map', { directory, budgetTokens: repoMapStartTokens() })) : null,
+    settledStep(beadsDetectMessage({ cwd: directory, env: process.env })),
+    observationIndexMessage(omcRoot, directory),
   ]);
   const wikiMessage = wiki && envelopeText ? envelopeText.untrustedEnvelopeAround(wiki, 'file-content') : wiki;
   if (wikiMessage && envelopeText) indivisibleMessages.add(wikiMessage);
   if (autoMemory && envelopeText) indivisibleMessages.add(autoMemory);
+  const observationMessage = observations && envelopeText ? envelopeText.untrustedEnvelopeAround(observations, 'file-content') : observations;
+  if (observationMessage && envelopeText) indivisibleMessages.add(observationMessage);
   const quota = quotaHorizonNote({ omcRoot, sessionId });
-  return { advisories: [wikiMessage, summary, autoMemory, quota?.text, escalation, ...(await runs), changeWindowAdvisory(directory), referencesMessage(directory)].filter(Boolean), tree, autoMemory, quota, repoMap, refreshOffNotice };
+  return { advisories: [wikiMessage, summary, autoMemory, quota?.text, escalation, ...(await runs), changeWindowAdvisory(directory), referencesMessage(directory), observationMessage, beads].filter(Boolean), tree, autoMemory, quota, repoMap, refreshOffNotice };
 }
 
 // npm root -g runs synchronously in the hook process: it gets at most the time left of the hook's own budget.
@@ -2149,6 +2162,23 @@ async function workspaceTreeBlock(directory, projectMemoryModules) {
   const skipPaths = await hotPathSkipPaths(directory, projectMemoryModules);
   const tree = await runAbsorbedStep('tree', { directory, deadlineMs: WORKSPACE_TREE_BUDGET_MS, skipPaths });
   return tree?.full ? tree : null;
+}
+
+// The observation index (OMC_OBSERVATIONS=1): the newest observations of the project. Null without the switch, the store or rows.
+async function observationIndexMessage(omcRoot, directory) {
+  if (!observationsOn(process.env)) return null;
+  const db = openEvents(omcRoot, { create: false });
+  if (!db) return null;
+  try {
+    const rows = observationRows(db, INDEX_ROWS);
+    if (rows.length === 0) return null;
+    const mode = explicitMode(await resolveMode({ cwd: directory, env: process.env }));
+    return observationIndexLines(rows, { maxBytes: 2000, reference: eventsDbPath(omcRoot), mode: mode?.id ?? null, projectRoot: directory });
+  } catch {
+    return null;
+  } finally {
+    closeEvents(db);
+  }
 }
 
 function settledStep(step) {
@@ -2397,6 +2427,11 @@ async function main() {
       // Recovery records are advisory: never break session start on a write error.
     }
     startAutoMemoryInBackground(directory, sessionId);
+    // The observer takes the queue of the sessions before this one; the current session is still running.
+    startObserverInBackground({ directory, exclude: sessionId ?? '' });
+    // Memory jobs: a snapshot when the newest one is due (OMC_MEMORY_BACKUP=1) and the watch-root import (OMC_MEMORY_WATCH_ROOTS).
+    startMemoryBackupInBackground({ projectRoot: directory, omcRoot });
+    startWatchRootsInBackground({ directory });
     // Changed files of the semantic index, in a detached child. Starts nothing unless OMC_SEMANTIC_INDEX=1. An
     // off-record session sends nothing to the embedding provider.
     if (!offRecord) startSemanticIndexBuild(directory, { script: __filename });
@@ -2821,6 +2856,17 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
         }
       } catch (err) {
         // Silently ignore notepad read errors
+      }
+    }
+
+    // Onboarding checklist (opt-in OMC_ONBOARDING=1), startup only. It takes no priorityOrder pattern, so it is the last block of
+    // the context and the first one the budget drops. A failure to write its files leaves session start unchanged.
+    if (data.source === 'startup') {
+      try {
+        const onboarding = loadOnboardingBlock(getOmcConfigDir());
+        if (onboarding) messages.push(onboarding);
+      } catch {
+        // Silently ignore onboarding file errors
       }
     }
 

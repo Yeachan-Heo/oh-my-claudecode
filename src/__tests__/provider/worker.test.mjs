@@ -40,7 +40,6 @@ function serveQuota(reply) {
 const limitsBody = (...limits) => ({ body: { success: true, data: { limits } } });
 const wait = (ms) => new Promise((done) => setTimeout(done, ms));
 const TEAM = { OMC_TEAM_WORKER: 'team-a/worker-1', OMC_TEAM_NAME: 'team-a', OMC_TEAM_ROLE: 'executor' };
-
 describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
   let tmp;
   let realClaude;

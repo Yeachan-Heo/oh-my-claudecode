@@ -210,7 +210,6 @@ function getExcludedCategories(options?: ToolNameFilterOptions): Set<ToolCategor
   if (!includeWiki) excludedCategories.add(TOOL_CATEGORIES.WIKI);
   if (!includeTaskList) excludedCategories.add(TOOL_CATEGORIES.TASK_LIST);
   if (!includeAgentResult) excludedCategories.add(TOOL_CATEGORIES.AGENT_RESULT);
-  if (!includeReportMetric) excludedCategories.add(TOOL_CATEGORIES.REPORT_METRIC);
   if (!includeOutput) excludedCategories.add(TOOL_CATEGORIES.OUTPUT);
   if (!includeRecall) excludedCategories.add(TOOL_CATEGORIES.RECALL);
   if (!includeDesktop) excludedCategories.add(TOOL_CATEGORIES.DESKTOP);

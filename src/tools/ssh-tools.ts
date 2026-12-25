@@ -14,8 +14,8 @@ import {
   writeSshHostInfo,
   type SshHostInfo,
 } from '../lib/ssh-host-info.js';
-import { capToolText, frameUntrusted } from './tool-output.js';
 import { MAX_BUFFER_BYTES, quotePosix, runSsh, SSH_CONNECT_FAILED } from './ssh/transport.js';
+import { capToolText, frameUntrusted } from './tool-output.js';
 import type { ToolDefinition } from './types.js';
 
 export { resolveSshExecutable, terminateActiveSshProcesses } from './ssh/transport.js';

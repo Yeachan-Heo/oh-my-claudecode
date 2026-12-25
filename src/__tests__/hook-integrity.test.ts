@@ -530,6 +530,17 @@ describe('hook integrity baseline and verification', () => {
     expect(run({}).stdout).not.toContain('"permissionDecision":"deny"');
   });
 
+  it.each(['text_edit', 'conflict_resolve'])('pre-tool-enforcer refuses a %s into the baseline directory only with the switch on', async (toolName) => {
+    const sr = await stateRoot();
+    const input = JSON.stringify({ tool_name: toolName, tool_input: { path: join(sr, 'hook-integrity', 'x.json') }, cwd: plugin, session_id: 'sess-1' });
+    const run = (env: Record<string, string>) => spawnSync(process.execPath, [PRE_TOOL_ENFORCER], {
+      cwd: plugin, encoding: 'utf8', input, timeout: 20000,
+      env: { PATH: process.env.PATH, HOME: join(root, 'home'), USERPROFILE: join(root, 'home'), OMC_STATE_DIR: state, ...env },
+    });
+    expect(run({ OMC_HOOK_INTEGRITY: 'enforce' }).stdout).toContain('"permissionDecision":"deny"');
+    expect(run({}).stdout).not.toContain('"permissionDecision":"deny"');
+  });
+
   it('pre-tool-enforcer refuses a Bash write into the baseline directory', async () => {
     const sr = integrityStateDir();
     const command = `printf '{}' > ${join(sr, 'hook-integrity', 'x.json')}`;
@@ -565,6 +576,18 @@ describe('hook integrity baseline and verification', () => {
     });
     expect(run.stdout).toContain('"permissionDecision":"deny"');
     expect(run.stdout).toContain('hook-integrity');
+  });
+
+  it('pre-tool-enforcer names the tdd-guard harden rule when the effect guard would also refuse the rm of the state root', async () => {
+    const sr = await stateRoot();
+    const input = JSON.stringify({ tool_name: 'Bash', tool_input: { command: `rm -rf ${sr}` }, cwd: plugin, session_id: 'sess-1' });
+    const run = spawnSync(process.execPath, [PRE_TOOL_ENFORCER], {
+      cwd: plugin, encoding: 'utf8', input, timeout: 20000,
+      env: { PATH: process.env.PATH, HOME: join(root, 'home'), USERPROFILE: join(root, 'home'), OMC_STATE_DIR: state, OMC_TDD_GUARD: 'always', OMC_TDD_GUARD_HARDEN: '1' },
+    });
+    expect(run.stdout).toContain('"permissionDecision":"deny"');
+    expect(run.stdout).toContain('[TDD GUARD]');
+    expect(run.stdout).toContain('changed by hooks');
   });
 
   it('pre-tool-enforcer refuses a Bash command it cannot read to its end when it names the baseline directory', async () => {

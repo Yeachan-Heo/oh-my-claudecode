@@ -63,6 +63,7 @@ import { OMC_PLUGIN_ROOT_ENV } from '../lib/env-vars.js';
 import { OMC_CONFIG_FILE_REL } from '../lib/paths.js';
 import { loadConfig } from '../config/loader.js';
 import { listModelProfileNames } from '../config/model-profiles.js';
+import { resolveHeadroomLaunch } from './commands/headroom.js';
 
 // Flag mapping
 const MADMAX_FLAG = '--madmax';
@@ -75,6 +76,7 @@ const DISCORD_FLAG = '--discord';
 const SLACK_FLAG = '--slack';
 const WEBHOOK_FLAG = '--webhook';
 const MODEL_PROFILE_FLAG = '--model-profile';
+const HEADROOM_FLAG = '--headroom';
 const OMC_RUNTIME_DIRNAME = '.omc-launch';
 
 function hasOmcMarkers(path: string): boolean {
@@ -676,6 +678,16 @@ export function extractNotifyFlag(args: string[]): {
   }
 
   return { notifyEnabled, notifyFlagPresent, remainingArgs };
+}
+
+/**
+ * Extract the OMC-specific --headroom flag from launch args (presence-based, like --madmax).
+ * It routes the session through the local Headroom proxy (resolveHeadroomLaunch); the flag
+ * must be stripped before passing args to Claude CLI.
+ */
+export function extractHeadroomFlag(args: string[]): { headroomEnabled: boolean; remainingArgs: string[] } {
+  const remainingArgs = args.filter((arg) => arg !== HEADROOM_FLAG);
+  return { headroomEnabled: remainingArgs.length !== args.length, remainingArgs };
 }
 
 /**
@@ -1736,9 +1748,22 @@ export async function launchCommand(args: string[]): Promise<void> {
     process.env.OMC_WEBHOOK = '0';
   }
 
+  // Extract OMC-specific --headroom flag: the session goes through the local Headroom proxy.
+  // Nothing is written to settings.json; the variables reach tmux panes via TMUX_ENV_FORWARD.
+  const { headroomEnabled, remainingArgs: argsAfterHeadroom } = extractHeadroomFlag(argsAfterWebhook);
+  if (headroomEnabled) {
+    const headroom = await resolveHeadroomLaunch(process.env);
+    if (!headroom.ok) {
+      console.error(`[omc] ${headroom.message}`);
+      process.exit(1);
+    }
+    Object.assign(process.env, headroom.env);
+    console.error(`[omc] ${headroom.notice}`);
+  }
+
   let profileFlag: { profileName: string | undefined; remainingArgs: string[] };
   try {
-    profileFlag = extractProfileFlag(argsAfterWebhook);
+    profileFlag = extractProfileFlag(argsAfterHeadroom);
   } catch (err) {
     console.error(`[omc] Error: ${err instanceof Error ? err.message : err}`);
     process.exit(1);

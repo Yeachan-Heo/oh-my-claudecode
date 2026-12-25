@@ -1020,13 +1020,35 @@ function parsePositiveInt(value: unknown): number | undefined {
   return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : undefined;
 }
 
+/** A relay connector counts as a reply source when OMC_RELAY=1 and its URL is set. */
+function relayInboundConfigured(notifConfig: NotificationConfig): boolean {
+  return process.env.OMC_RELAY === "1" && !!notifConfig.adapters?.relay?.url;
+}
+
+/**
+ * What the reply listener daemon runs, or null when there is nothing to run.
+ *
+ * With reply listening on, it is the full reply config with the platform tokens. With reply listening off and a relay
+ * configured, it is the relay inbound alone (relayOnly): no platform tokens, no routes, no X, and no other platform polled.
+ * An explicit OMC_REPLY_ENABLED=false turns the whole daemon off, relay included.
+ */
+export function getReplyListenerConfig(): (import("./types.js").ReplyConfig & ReturnType<typeof getReplyListenerPlatformConfig>) | null {
+  const notifConfig = getNotificationConfig();
+  const replyConfig = getReplyConfig();
+  if (replyConfig) return { ...replyConfig, ...getReplyListenerPlatformConfig(notifConfig) };
+  if (process.env.OMC_REPLY_ENABLED === "false") return null;
+  if (!notifConfig?.enabled || !relayInboundConfigured(notifConfig)) return null;
+  const replyRaw = (readRawConfig()?.notifications as any)?.reply;
+  return { ...readReplySettings(replyRaw), enabled: false, routes: [], x: undefined, relayOnly: true };
+}
+
 /**
  * Get reply injection configuration.
  *
  * Returns null when:
  * - Reply listening is disabled
  * - No reply-capable platform is configured: a bot platform (discord-bot, telegram, slack-bot, feishu) or an
- *   active chat adapter that takes input (startInbound)
+ *   active chat adapter that takes input (startInbound); the relay adapter counts only with its URL set
  * - Notifications are globally disabled
  *
  * Reads from .omc-config.json notifications.reply section.
@@ -1062,7 +1084,10 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
     !!getEnabledReplyPlatformConfig<FeishuNotificationConfig>(notifConfig, "feishu");
   // A chat adapter that takes input is a reply platform too: the daemon runs its inbound loop.
   const hasInboundAdapter = platformAdapters().some(
-    (adapter) => adapter.startInbound !== undefined && isAdapterActivated(adapter.id),
+    (adapter) =>
+      adapter.startInbound !== undefined &&
+      isAdapterActivated(adapter.id) &&
+      (adapter.id !== "relay" || relayInboundConfigured(notifConfig)),
   );
   if (!hasDiscordBot && !hasTelegram && !hasSlackBot && !hasFeishu && !hasInboundAdapter) {
     // The X adapter runs only next to a chat bot; say so when reply.x is switched on without one.
@@ -1079,29 +1104,23 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
   const replyRaw = (raw?.notifications as any)?.reply;
 
   // An explicit OMC_REPLY_ENABLED=false wins over the file; an unset variable falls back to the file.
+  // A configured relay does not turn reply listening on: with it off in the file, the daemon runs the relay inbound alone.
+  // OMC_REPLY_ENABLED=false turns that off too (see getReplyListenerConfig).
   const enabled =
     process.env.OMC_REPLY_ENABLED === "false"
       ? false
       : process.env.OMC_REPLY_ENABLED === "true" || replyRaw?.enabled === true;
   if (!enabled) return null;
 
-  const authorizedDiscordUserIds = parseDiscordUserIds(
-    process.env.OMC_REPLY_DISCORD_USER_IDS,
-    replyRaw?.authorizedDiscordUserIds,
-  );
+  const settings = readReplySettings(replyRaw);
 
   // SECURITY: If Discord bot is enabled but no authorized user IDs, log warning
-  if (hasDiscordBot && authorizedDiscordUserIds.length === 0) {
+  if (hasDiscordBot && settings.authorizedDiscordUserIds.length === 0) {
     console.warn(
       "[notifications] Discord reply listening disabled: authorizedDiscordUserIds is empty. " +
       "Set OMC_REPLY_DISCORD_USER_IDS or add to .omc-config.json notifications.reply.authorizedDiscordUserIds"
     );
   }
-
-  const authorizedSlackUserIds = parseSlackUserIds(
-    process.env.OMC_REPLY_SLACK_USER_IDS,
-    replyRaw?.authorizedSlackUserIds,
-  );
 
   // Routes are read only with OMC_REPLY_ROUTES=1. A route that fails validation turns the routes off and logs why; the
   // rest of the reply configuration still starts.
@@ -1122,6 +1141,20 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
     console.warn(`[notifications] X reply listening disabled: ${error instanceof Error ? error.message : String(error)}`);
   }
 
+  return { ...settings, routes, x };
+}
+
+/** The reply settings from the environment and the file. Routes and X are read by getReplyConfig, only with reply listening on. */
+function readReplySettings(replyRaw: any): Omit<import("./types.js").ReplyConfig, "routes" | "x"> {
+  const authorizedDiscordUserIds = parseDiscordUserIds(
+    process.env.OMC_REPLY_DISCORD_USER_IDS,
+    replyRaw?.authorizedDiscordUserIds,
+  );
+  const authorizedSlackUserIds = parseSlackUserIds(
+    process.env.OMC_REPLY_SLACK_USER_IDS,
+    replyRaw?.authorizedSlackUserIds,
+  );
+
   return {
     enabled: true,
     pollIntervalMs:
@@ -1141,7 +1174,5 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
           : replyRaw?.includePrefix !== false,
     authorizedDiscordUserIds,
     authorizedSlackUserIds,
-    routes,
-    x,
   };
 }

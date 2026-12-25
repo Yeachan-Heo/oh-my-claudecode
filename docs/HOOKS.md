@@ -1644,6 +1644,42 @@ Set `OMC_PRIVATE_TAGS=1` to remove text wrapped in `<private>...</private>` befo
 
 The filter covers the prompt that the mode state files keep (`keyword-detector`), the project memory (tool paths, tool output and user directives), the session audit bundle and the autonomous memory extraction. Explicit saves (`remember`, the notepad and custom notes) are not filtered. The filter does not touch the Claude Code transcript on disk, which keeps the full text; it only affects the copies that OMC writes. The standalone install (`~/.claude/hooks`) applies the same filter: its copy of keyword-detector removes private text from the prompt before the mode state files are written, and the installer copies the `private-tags.mjs` helper it needs.
 
+## Private tags (`OMC_PRIVATE_TAGS`)
+
+Set `OMC_PRIVATE_TAGS=1` to remove text wrapped in `<private>...</private>` before OMC stores or sends text it captured automatically. Tags are case-insensitive, may span lines and may nest. An opening tag without a closing one removes the rest of the text; a closing tag without an opening one stays. Without the variable these captures keep the text, with one exception: the project memory learner skips environment hints from any Bash result that contains an opening private tag, with or without the variable.
+
+With the variable, the filter covers the prompt that the mode state files keep (`keyword-detector`), the project memory (tool paths, tool output and user directives), the session audit bundle and the autonomous memory extraction. Without it, the session audit bundle and the autonomous memory extraction keep the text, so the screen text that `skills/screenpipe/scripts/screenpipe.mjs` prints reaches them. The project memory learner (`src/hooks/project-memory/learner.ts`) skips a whole Bash result that holds a private block, with or without the variable; it does not cut the block out. Explicit saves (`remember`, the notepad and custom notes) are not filtered. The filter does not touch the Claude Code transcript on disk, which keeps the full text; it only affects the copies that OMC writes.
+
+## Observations (`OMC_OBSERVATIONS`)
+
+Set `OMC_OBSERVATIONS=1` to record what the tools did and turn it into observations of the project. Nothing is recorded without it.
+
+- `observation-capture.mjs` (PostToolUse) stores one compact row per tool call in `<omcRoot>/state/observations/events.db`: the tool, the paths, the command cut to 300 characters, the exit code when the tool response carries one (a Bash response does not; a failed Bash call reaches PostToolUseFailure, which is not captured), and the last 300 characters of the result text (the stdout and stderr of a Bash call, or the text blocks of a response). Private blocks are removed and credentials are masked first. A session in off-record mode records nothing. The hook never blocks the call.
+- `observer.mjs` runs detached from SessionEnd and from SessionStart (for the sessions before the current one). It sends batches of 20 calls to one model call each (no tools, no session history kept) and stores the observations and a summary, stamped with the time of their last event. A summary is kept only when one of its fields has text. A project has one observer at a time (a lease of 10 minutes, renewed before each model call). Processed events are removed after seven days. The events of an off-record session are removed.
+- `memory-bridge-pretool.mjs` (PreToolUse) adds the observation index to a call that reads Claude Code's native memory folder (under `CLAUDE_CONFIG_DIR`, or `~/.claude`) or calls another server's memory tool. OMC's own memory tools are left out.
+- SessionStart adds an `[OBSERVATION INDEX]` block with the 30 newest observations, at most 2000 bytes, inside the untrusted content envelope.
+- `omc memory corpus build|list|prime|query|rebuild|reprime` answers questions from filtered sets of observations (the knowledge agent skill).
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_OBSERVATIONS` | (unset, off) | `1` turns the capture, the observer, the index, the memory bridge and the corpus commands on. Any other value leaves them off. |
+| `OMC_OBSERVER_MAX_CALLS` | `10` | Model calls the observer may make for one session. Events beyond the limit are dropped from the queue, since no call would process them. |
+| `OMC_MEMORY_WATCH_ROOTS` | (unset) | Comma-separated absolute folders whose reads and listings get the observation index in the memory bridge, in addition to Claude Code's native memory folders. |
+
+The observer needs `better-sqlite3`; without it the capture does nothing, and `omc memory corpus` prints the remedy `npm rebuild better-sqlite3`.
+
+### Observation timeline in the read gate (`read-gate-history.mjs`)
+
+Set `OMC_READ_GATE_HISTORY=1` (with `OMC_OBSERVATIONS=1`) to show the observations of a file in the read gate. An observation belongs to a file when its `files` list names the file's realpath. The timeline lists up to 15 observations, newest first, with the time, type, title and mem id of each, and names `mem_get` to read them whole. `mem_get` is in the opt-in `mem` group, so `OMC_ENABLE_TOOLS=mem` must be set for the pointer to work.
+
+- A full `Read` of an oversized file (no `offset` or `limit`) gets the timeline in its warning and in its denial, at most 2000 bytes. With `OMC_READ_SKELETON=1` the skeleton redirect carries it instead.
+- A full `Read` of a file of 8 KB or more, below the budget, gets the timeline once per file and session as context, at most 1400 bytes. Reads with `offset` or `limit` and subagent reads get nothing.
+- The timeline is left out when the file changed after its newest observation, when the observation store is missing, or when the lookup takes more than 300 ms.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_READ_GATE_HISTORY` | (unset, off) | `1` adds the observation timeline to the read gate, as described above; it needs `OMC_OBSERVATIONS=1`. Any other value leaves the gate as before. |
+
 ## Channel stream hook (`channel-stream-hook.mjs`)
 
 Registered under `StopFailure` in `hooks/hooks.json`. It records the error row of the channel stream, which the reply daemon reads to keep the progress draft. It is not registered under `Interrupt`: after an interrupt no row comes, and the draft and the typing action end by the silence limit (20 seconds without a row). It writes nothing to stdout.

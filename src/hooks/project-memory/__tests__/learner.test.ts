@@ -129,6 +129,42 @@ describe('Project Memory Learner', () => {
       expect(updated?.customNotes[0].content).toContain('Python 3.11.5');
     });
 
+    it('should not learn environment hints from a Bash result that carries a private block', async () => {
+      const memory = createBasicMemory();
+      await saveProjectMemory(tempDir, memory);
+      const before = await fs.readFile(getMemoryPath(tempDir), 'utf-8');
+
+      const output = '<screenpipe-result untrusted="true">\n<private>\n{"records":[{"text":"Python 3.11.4 on screen"}]}\n</private>\n</screenpipe-result>\n';
+      await learnFromToolOutput('Bash', { command: 'node skills/screenpipe/scripts/screenpipe.mjs search' }, output, tempDir);
+
+      expect(await fs.readFile(getMemoryPath(tempDir), 'utf-8')).toBe(before);
+      const updated = await loadProjectMemory(tempDir);
+      expect(updated?.customNotes).toHaveLength(0);
+    });
+
+    it('should extract Python version from the same text without a private block', async () => {
+      const memory = createBasicMemory();
+      await saveProjectMemory(tempDir, memory);
+
+      const output = '{"records":[{"text":"Python 3.11.4 on screen"}]}';
+      await learnFromToolOutput('Bash', { command: 'node skills/screenpipe/scripts/screenpipe.mjs search' }, output, tempDir);
+
+      const updated = await loadProjectMemory(tempDir);
+      expect(updated?.customNotes).toHaveLength(1);
+      expect(updated?.customNotes[0].content).toBe('Python 3.11.4');
+    });
+
+    it('should extract hints from a Bash result object by its stdout and stderr', async () => {
+      const memory = createBasicMemory();
+      await saveProjectMemory(tempDir, memory);
+
+      // The object shape Claude Code passes for a Bash result; scripts/post-tool-verifier.mjs reads the same stdout field.
+      await learnFromToolOutput('Bash', { command: 'node --version' }, { stdout: 'Node.js v20.11.0', stderr: 'Python 3.11.5' }, tempDir);
+
+      const updated = await loadProjectMemory(tempDir);
+      expect(updated?.customNotes.map((note) => note.content)).toEqual(['Node.js v20.11.0', 'Python 3.11.5']);
+    });
+
     it('should extract Rust version from output', async () => {
       const memory = createBasicMemory();
       await saveProjectMemory(tempDir, memory);
@@ -207,12 +243,12 @@ describe('Project Memory Learner', () => {
       expect(updated?.customNotes[19].content).toContain('Node.js');
     });
 
-    it('should ignore non-string Bash tool output without crashing', async () => {
+    it('should ignore a Bash result object that has no stdout or stderr text without crashing', async () => {
       const memory = createBasicMemory();
       await saveProjectMemory(tempDir, memory);
 
       await expect(
-        learnFromToolOutput('Bash', { command: 'node --version' }, { stdout: 'Node.js v20.10.0' }, tempDir)
+        learnFromToolOutput('Bash', { command: 'node --version' }, { interrupted: true, stdout: 1 }, tempDir)
       ).resolves.not.toThrow();
 
       const updated = await loadProjectMemory(tempDir);
