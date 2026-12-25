@@ -47,9 +47,9 @@ Not checked: this change has not been run in a live Claude Code session with `OM
   `<OMC state>/mcp-tasks/<taskId>.json`, written atomically. `tasks/get` returns the result when the work completes.
   Stored secret literals are masked before the result is written; when they cannot be read, the output is withheld.
 - `tasks/cancel` aborts the task's work. A python `execute` that is still queued for its session's lock, or whose bridge
-  is still starting, runs no code. A running `execute` is stopped by stopping its session's bridge: the bridge serves one
-  request at a time and cannot be interrupted while it runs code. The session's variables are lost and its next call starts
-  a new bridge. Other tasks of the same session are not interrupted.
+  is still starting, runs no code. A running `execute` is stopped by stopping its session's bridge, not by the `interrupt`
+  action, which keeps the session. The session's variables are lost and its next call starts a new bridge. Other tasks of
+  the same session are not interrupted.
 - A task still working when its server process has gone is settled as `failed` with the message
   `Server restarted while the task was running` when the next server starts. A task whose recorded process now starts
   at another time (Linux) is treated the same way.
