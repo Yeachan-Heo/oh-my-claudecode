@@ -8,7 +8,7 @@ import fsp from 'fs/promises';
 import path from 'path';
 import os from 'os';
 import { execFileSync } from 'child_process';
-import { projectMemoryAddNoteTool } from '../../../tools/memory-tools.js';
+import { addProjectNote } from '../../../tools/__tests__/memory-note-fixture.js';
 import { ensureWikiDir, getWikiDir, readIndex } from '../storage.js';
 import { commitWikiSessionEndCaptureIntent, onSessionEnd, onSessionStart } from '../session-hooks.js';
 import { readPage } from '../storage.js';
@@ -44,9 +44,9 @@ describe('Wiki session start notice for note conflicts', () => {
     const memoryPath = getWorktreeProjectMemoryPath(root);
     fs.mkdirSync(path.dirname(memoryPath), { recursive: true });
     fs.writeFileSync(memoryPath, JSON.stringify({ version: '1.0.0', lastScanned: Date.now(), projectRoot: root }));
-    await projectMemoryAddNoteTool.handler({ category: 'deploy', content: DEPLOY_SCHEDULE, workingDirectory: root });
+    await addProjectNote(root, 'deploy', DEPLOY_SCHEDULE);
     await new Promise(resolve => setTimeout(resolve, 5));
-    await projectMemoryAddNoteTool.handler({ category: 'deploy', content: DEPLOY_PLAN, workingDirectory: root });
+    await addProjectNote(root, 'deploy', DEPLOY_PLAN);
     expect(fs.existsSync(getWikiDir(root))).toBe(false);
 
     expect(onSessionStart({ cwd: root }).additionalContext).toBe('[Memory: 1 conflict waiting for review]');
