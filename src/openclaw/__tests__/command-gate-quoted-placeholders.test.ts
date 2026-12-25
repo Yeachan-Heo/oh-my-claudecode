@@ -47,6 +47,9 @@ const VALUES = [
   "",
 ];
 
+// Single-quote a value for a POSIX shell, as the expander does for a here-document body that is printed.
+const quote = (value: string): string => "'" + value.replace(/'/g, "'\\''") + "'";
+
 interface Template {
   name: string;
   build: (outFile: string) => string;
@@ -65,8 +68,16 @@ const TEMPLATES: Template[] = [
   { name: "backticks", build: (o) => `printf %s "\`printf %s {{t}}\`" > ${o}`, expected: (v) => v },
   { name: "sh -c double-quoted", build: (o) => `sh -c "printf %s {{t}} > ${o}"`, expected: (v) => v },
   { name: "sh -c single-quoted", build: (o) => `sh -c 'printf %s {{t}} > ${o}'`, expected: (v) => v },
-  { name: "here-doc quoted delimiter", build: (o) => `cat <<'EOF' > ${o}\n{{t}}\nEOF`, expected: (v) => `${v.replace(/\n/g, " ")}\n` },
-  { name: "here-doc unquoted delimiter", build: (o) => `cat <<EOF > ${o}\n{{t}}\nEOF`, expected: (v) => `${v}\n` },
+  {
+    name: "here-doc quoted delimiter",
+    build: (o) => `cat <<'EOF' > ${o}\n{{t}}\nEOF`,
+    expected: (v) => `${quote(v.replace(/\n/g, " "))}\n`,
+  },
+  {
+    name: "here-doc unquoted delimiter",
+    build: (o) => `cat <<EOF > ${o}\n{{t}}\nEOF`,
+    expected: (v) => `${quote(v.replace(/\n/g, " "))}\n`,
+  },
   {
     name: "comment with apostrophe before bare placeholder",
     build: (o) => `# don't\nprintf %s {{t}} > ${o}`,
@@ -98,25 +109,75 @@ const TEMPLATES: Template[] = [
     build: (o) => `printf '%s %s' "Bearer $TOKEN" {{payloadJson}} > ${o}`,
     expected: (v) => `Bearer ${TOKEN} ${JSON.stringify({ text: v })}`,
   },
-  { name: "case in $( )", build: (o) => `printf %s "$(case x in x) printf %s {{t}};; esac)" > ${o}` },
+  { name: "case in $( )", build: (o) => `printf %s "$(case x in x) printf %s {{t}};; esac)" > ${o}`, expected: (v) => v },
   { name: "shift in arithmetic", build: (o) => `: $((1<<2))\nprintf %s "{{t}}" > ${o}`, expected: (v) => v },
   { name: "bare after shift", build: (o) => `: $((1<<2))\nprintf %s {{t}} > ${o}`, expected: (v) => v },
   { name: "sq word before ;", build: (o) => `printf %s '{{t}}'>${o};:`, expected: (v) => v },
   { name: "json in sq", build: (o) => `printf %s '{"text":"{{t}}"}' > ${o}`, expected: (v) => `{"text":"${v}"}` },
   { name: "--opt=''", build: (o) => `printf %s --opt='{{t}}' > ${o}`, expected: (v) => `--opt=${v}` },
+  // Not checked: the value is the default word of `${V:-...}` inside double quotes, so the
+  // expansion of that word, not only the value, decides what is printed.
   { name: "default in dq", build: (o) => `printf %s "\${V:-"{{t}}"}" > ${o}` },
+  // Not checked: the value is the default word of `${V:-...}`, so the expansion of that word
+  // decides what is printed.
   { name: "default bare", build: (o) => `printf %s "\${V:-{{t}}}" > ${o}` },
+  // Not checked: the placeholder sits inside `$'...'`, where the template's own backslash
+  // escapes (`\'`) change the printed text.
   { name: "ansi c", build: (o) => `printf %s $'don\\'t {{t}}' > ${o}` },
+  // Not checked: the `$'\''` word before the placeholder uses the same backslash escapes, so the
+  // printed text is not asserted.
   { name: "after ansi c", build: (o) => `: $'\\''; printf %s "{{t}}" > ${o}` },
-  { name: "escaped space hash", build: (o) => `printf %s a\\ #b "{{t}}" > ${o}` },
+  { name: "escaped space hash", build: (o) => `printf %s a\\ #b "{{t}}" > ${o}`, expected: (v) => `a #b${v}` },
   { name: "$( ) in here-doc", build: (o) => `cat <<EOF > ${o}\n$( printf %s "{{t}}" )\nEOF`, expected: (v) => `${v}\n` },
   { name: "backslash before", build: (o) => `printf %s \\{{t}} > ${o}`, expected: (v) => v },
   { name: "hash after )", build: (o) => `(:)# it's\nprintf %s {{t}} > ${o}`, expected: (v) => v },
   { name: "comment in $( )", build: (o) => `printf %s "$(: # it's )\nprintf %s {{t}})" > ${o}`, expected: (v) => v },
-  { name: "<<-", build: (o) => `cat <<-EOF > ${o}\n\t{{t}}\n\tEOF`, expected: (v) => `${v}\n` },
-  { name: "here-doc in $( )", build: (o) => `printf %s "$(cat <<EOF\nit's {{t}}\nEOF\n)" > ${o}`, expected: (v) => `it's ${v}` },
+  {
+    name: "<<-",
+    build: (o) => `cat <<-EOF > ${o}\n\t{{t}}\n\tEOF`,
+    expected: (v) => `${quote(v.replace(/\n/g, " "))}\n`,
+  },
+  {
+    name: "here-doc in $( )",
+    build: (o) => `printf %s "$(cat <<EOF\nit's {{t}}\nEOF\n)" > ${o}`,
+    expected: (v) => `it's ${quote(v.replace(/\n/g, " "))}`,
+  },
   { name: "two in one dq", build: (o) => `printf %s "{{t}}-{{t}}" > ${o}`, expected: (v) => `${v}-${v}` },
   { name: "sh -c inner dq", build: (o) => `sh -c 'printf %s "{{t}}"' > ${o}`, expected: (v) => v },
+  {
+    name: "sh here-doc quoted",
+    build: (o) => `sh <<'EOF'\nprintf %s {{t}} > ${o}\nEOF`,
+    expected: (v) => v.replace(/\n/g, " "),
+  },
+  {
+    name: "sh here-doc unquoted",
+    build: (o) => `sh <<EOF\nprintf %s {{t}} > ${o}\nEOF`,
+    expected: (v) => v.replace(/\n/g, " "),
+  },
+  {
+    name: "here-doc piped to sh",
+    build: (o) => `cat <<'EOF' | sh\nprintf %s {{t}} > ${o}\nEOF`,
+    expected: (v) => v.replace(/\n/g, " "),
+  },
+  { name: "bare $( ) in here-doc", build: (o) => `cat <<EOF > ${o}\n$(printf %s {{t}})\nEOF`, expected: (v) => `${v}\n` },
+  {
+    name: "backslash in here-doc",
+    build: (o) => `cat <<EOF > ${o}\nC:\\{{t}}\nEOF`,
+    expected: (v) => `C:\\${quote(v.replace(/\n/g, " "))}\n`,
+  },
+  { name: "eval elsewhere", build: (o) => `eval "$(true)" && printf %s {{t}} > ${o}`, expected: (v) => v },
+  { name: "sh -c positional bare", build: (o) => `sh -c 'printf %s "$1"' _ {{t}} > ${o}`, expected: (v) => v },
+  { name: "sh -c positional dq", build: (o) => `sh -c 'printf %s "$1"' _ "{{t}}" > ${o}`, expected: (v) => v },
+  { name: "env -i sh -c", build: (o) => `env -i sh -c 'printf %s {{t}}' > ${o}`, expected: (v) => v },
+  { name: "sh -c inner sq", build: (o) => `sh -c "printf %s 'a {{t}}'" > ${o}`, expected: (v) => `a ${v}` },
+  {
+    name: "sh -c dq inner escaped dq",
+    build: (o) => `sh -c "printf %s \\"a {{t}}\\"" > ${o}`,
+    expected: (v) => `a ${v}`,
+  },
+  // Not checked: `{{cmd}}` is not a key this test passes, so the placeholder stays as written and
+  // no value reaches the output; only the no-run check applies.
+  { name: "sh -c bare word", build: (o) => `sh -c {{cmd}} > ${o}` },
   { name: "eval sq", build: (o) => `eval 'printf %s "{{t}}"' > ${o}`, expected: (v) => v },
   {
     name: "bash -lc inner bare",
@@ -126,9 +187,15 @@ const TEMPLATES: Template[] = [
   },
   { name: "sh -c outer dq inner bare", build: (o) => `sh -c "printf %s {{t}}" > ${o}`, expected: (v) => v },
   { name: "eval", build: (o) => `eval printf %s {{t}} > ${o}`, expected: (v) => v },
+  // Not checked: inside `$(( ))` the placeholder is left unchanged, so no value reaches the output.
   { name: "arith", build: (o) => `printf %s $(({{t}})) > ${o}` },
+  // Not checked: inside `$(( ))` the placeholder is left unchanged, so no value reaches the output.
   { name: "arith dq", build: (o) => `printf %s "$(( 1 + {{t}} ))" > ${o}` },
+  // Not checked: the value `text` equals the here-document delimiter, and this template only
+  // checks that no marker file is created for it.
   { name: "quoted doc line equal", build: (o) => `cat <<'text' > ${o}\n{{t}}\ntext` },
+  // Not checked: `~` expands to the home directory of the machine running the test, so the
+  // printed text is not fixed.
   { name: "tilde path", build: (o) => `printf %s ~/{{t}} > ${o}` },
 ];
 

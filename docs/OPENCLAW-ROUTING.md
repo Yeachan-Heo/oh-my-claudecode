@@ -74,7 +74,7 @@ They also receive convenience env vars:
 
 That lets native Clawhip routing consume one contract whether the transport is HTTP or shell-command based.
 
-Each placeholder value reaches the shell in an environment variable (`OPENCLAW_VALUE_<name>`), and the command refers to it as `"${OPENCLAW_VALUE_<name>}"`. A value therefore never runs as a command and arrives unchanged, whatever quotes, apostrophes, `$( )`, backticks or here-documents surround the placeholder. Exceptions: in a here-document with a quoted delimiter, line breaks in a value become spaces; inside `$(( ))` the placeholder is left unchanged; in `ssh host ...`, `eval` and `sh -c "..."` the value is quoted once more for the second shell (`OPENCLAW_VALUE_<name>_QUOTED`), so do not put it inside another set of quotes there.
+Each placeholder value reaches the shell in an environment variable (`OPENCLAW_VALUE_<name>`), and the template refers to it as `"${OPENCLAW_VALUE_<name>}"`. The shell that runs the template therefore never runs the value as a command. Text that a second shell reads again is the exception: the script of `sh -c`, the arguments of `ssh` and `eval`, and the body of a here-document. There the value is quoted once more for that second read, so do not put the placeholder inside another set of quotes. In the body of a here-document, line breaks in a value become spaces, and a value that is printed rather than run is wrapped in single quotes. Inside `$(( ))` the placeholder is left unchanged. Text read by another interpreter, such as `python -c`, is not recognised: read the value there from the environment variable `OPENCLAW_VALUE_<name>` instead of using the placeholder.
 
 ## Current high-priority route keys
 
