@@ -197,9 +197,10 @@ function hasBraceSequence(word) {
   return false;
 }
 
-// The words of a command as the shell passes them after brace expansion, or a refusal: { ok: true, reason: null, args }.
-function braceArgs(words, operandLimited) {
-  const expanded = words.map(braceWords);
+// The words of a command as the shell passes them after brace expansion, or a refusal: { ok: true, reason: null, args }. quoted[k] is true for a
+// word with a quoted part: the shell passes it as written, so it is not expanded. An escaped brace (\{) is not a quoted part and keeps its refusal. Without flags (undefined) every word expands.
+function braceArgs(words, operandLimited, quoted) {
+  const expanded = words.map((w, k) => (quoted?.[k] ? [w] : braceWords(w)));
   if (expanded.includes(null)) return refuse('brace expansion too large');
   const args = expanded.flat();
   if (args.some((a) => hasBraceSequence(a) && (a.startsWith('-') || a.startsWith('{-') || operandLimited))) {
@@ -214,8 +215,8 @@ const commandSequence = (name) => {
   return words === null || words.some(hasBraceSequence);
 };
 
-function optionsAllowed(rule, words) {
-  const braced = braceArgs(words, rule.operands !== undefined);
+function optionsAllowed(rule, words, quoted) {
+  const braced = braceArgs(words, rule.operands !== undefined, quoted);
   if (!braced.ok) return braced;
   const args = braced.args;
   if (rule.words && args.some((a) => rule.words.includes(a))) return refuse(`forbidden option ${args.find((a) => rule.words.includes(a))}`);
@@ -234,7 +235,7 @@ const gitDirAllowed = (dir) => dir === '.' || (dir !== '' && !dir.startsWith('/'
 
 // The global options and the subcommand are read from the words as the shell passes them, before brace expansion: a brace in them is
 // refused, so `git -C '{.,status}' push` is not read as `git -C . status push`. The words after the subcommand are expanded first.
-function gitArgv(words) {
+function gitArgv(words, quoted) {
   let i = 0;
   while (i < words.length && words[i].startsWith('-')) {
     const a = words[i];
@@ -259,7 +260,7 @@ function gitArgv(words) {
   if (sub === undefined) return refuse('git without a subcommand');
   if (/[{}]/.test(sub)) return refuse('brace in the git subcommand');
   if (!GIT_READONLY_SUBCOMMANDS.has(sub)) return refuse(`git ${sub} is not read-only`);
-  const braced = braceArgs(words.slice(i + 1), false);
+  const braced = braceArgs(words.slice(i + 1), false, quoted?.slice(i + 1));
   if (!braced.ok) return braced;
   const { shorts, longs } = parseGetopt(braced.args);
   if (shorts.includes('O')) return refuse(`git ${sub} -O`);
@@ -294,7 +295,7 @@ function omcStateCommand(words) {
 }
 
 // xargs [-0] [-r] [-n N] [-P N] COMMAND ...: the options that feed the command from the input only; -I, -i and --replace are refused.
-function xargsArgv(args) {
+function xargsArgv(args, quoted) {
   let i = 0;
   while (i < args.length && args[i].startsWith('-')) {
     const a = args[i];
@@ -308,24 +309,34 @@ function xargsArgv(args) {
     return refuse(`xargs option ${a}`);
   }
   if (i >= args.length) return refuse('xargs without a command');
-  return readonlyArgv(args.slice(i), XARGS_COMMANDS, false);
+  return readonlyArgv(args.slice(i), XARGS_COMMANDS, false, quoted?.slice(i));
 }
 
 // One simple command (its words, without redirections and assignments) against the command table.
-function readonlyArgv(words, table, top) {
+// The flags of the arguments an unwrapper returned: they keep the flags of the segment words only while the arguments are the last words, in
+// order. A rebuilt list (env -S, eval) has none, so its words expand as before.
+function argsFlags(words, quoted, args) {
+  return quoted && args.length <= words.length && args.every((a, j) => a === words[words.length - args.length + j])
+    ? quoted.slice(words.length - args.length)
+    : undefined;
+}
+
+// quoted: the flags of words (see braceArgs), or undefined.
+function readonlyArgv(words, table, top, quoted) {
   if (words.length === 0) return refuse('no command');
-  if (top && commandName(words[0]) === 'xargs') return xargsArgv(words.slice(1));
+  if (top && commandName(words[0]) === 'xargs') return xargsArgv(words.slice(1), quoted?.slice(1));
   if (top && omcStateCommand(words)) return ALLOW;
   const unwrapped = unwrapCommand(words);
   if (!unwrapped) return refuse(`${words[0]} runs nothing`);
   if (unwrapped.xargs) return refuse('xargs behind a wrapper');
+  const argsQuoted = argsFlags(words, quoted, unwrapped.args);
   const rule = table.get(unwrapped.name);
   if (rule === undefined) return refuse(`${unwrapped.name} is not read-only`);
   const raw = words[words.length - 1 - unwrapped.args.length];
   if (!commandPathAllowed(raw)) return refuse(`${raw} is not a command of the system path`);
-  if (unwrapped.name === 'git') return gitArgv(unwrapped.args);
+  if (unwrapped.name === 'git') return gitArgv(unwrapped.args, argsQuoted);
   if (unwrapped.name === 'gh') return ghArgv(unwrapped.args);
-  return optionsAllowed(rule, unwrapped.args);
+  return optionsAllowed(rule, unwrapped.args, argsQuoted);
 }
 
 // The team API of a team worker (`omc team api ...`): the protocol calls that claim tasks and write the worker's status. Only a team worker
@@ -353,7 +364,7 @@ function readonlySegment(segment, options) {
     }
   }
   if (options.teamApi && teamApiCommand(segment)) return ALLOW;
-  return readonlyArgv(segment.words, READONLY_COMMANDS, true);
+  return readonlyArgv(segment.words, READONLY_COMMANDS, true, segment.quoted);
 }
 
 function evaluateReadonly(command, options) {
@@ -404,6 +415,7 @@ function verifySegment(segment, depth) {
   const unwrapped = unwrapCommand(segment.words);
   if (!unwrapped) return ALLOW;
   const { name, args } = unwrapped;
+  const argsQuoted = argsFlags(segment.words, segment.quoted, args);
   if (commandSequence(name)) return refuse('brace sequence in the command name');
   if (segment.redirects.some((r) => r.operator === '<<' || r.operator === '<<-') && !HEREDOC_INTERPRETERS.has(name)) {
     return refuse(`${name} reads a here-document`);
@@ -422,8 +434,8 @@ function verifySegment(segment, depth) {
   }
   if (name === 'sed' && sedInPlaceFiles(args).length > 0) return refuse('sed -i changes files');
   if (name === 'perl' && perlInPlaceFiles(args).length > 0) return refuse('perl -i changes files');
-  if (name === 'find') return optionsAllowed(READONLY_COMMANDS.get('find'), args);
-  if (name === 'git') return gitArgv(args);
+  if (name === 'find') return optionsAllowed(READONLY_COMMANDS.get('find'), args, argsQuoted);
+  if (name === 'git') return gitArgv(args, argsQuoted);
   return ALLOW;
 }
 
