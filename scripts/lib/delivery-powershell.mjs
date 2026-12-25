@@ -562,6 +562,12 @@ function pwshRuns(leaf, words, dir, runs) {
       return;
     }
     if (name === '-file') return;
+    if (name === '-workingdirectory') {
+      const value = sw.value !== undefined ? { text: sw.value, literal: words[i].literal } : words[i + 1];
+      if (sw.value === undefined) i += 1;
+      dir = literalDir(value, dir);
+      continue;
+    }
     if (name === '-command') {
       pushText(sw.value, words, i + 1, 'powershell', dir, runs);
       return;
@@ -573,11 +579,40 @@ function pwshRuns(leaf, words, dir, runs) {
 
 // cmd: the text is the words after /c, /k or /r, which may be glued to other switches (/d/c) or to the text (/c"git push").
 const CMD_SWITCH = /^((?:\/[a-z](?=\/))*)\/([ckr])([\s\S]*)$/i;
+// cmd runs the command after its prefixes: @ (hides the echo), ( (a group), call, start with its switches (a quoted title and /d with its
+// directory come first), and an if test (if [/i] [not] exist|defined|errorlevel X, or A==B, A equ B) before the command.
+const CMD_COMPARE = new Set(['==', 'equ', 'neq', 'lss', 'leq', 'gtr', 'geq']);
+function cmdCommandStart(tail) {
+  let k = 0;
+  const textAt = (at) => tail[at]?.text.toLowerCase();
+  while (k < tail.length) {
+    const w = textAt(k);
+    if (w === '') k += 1;
+    else if (w.startsWith('@') || w.startsWith('(')) tail[k] = { text: tail[k].text.slice(1), literal: tail[k].literal };
+    else if (w === 'call') k += 1;
+    else if (w === 'start') {
+      k += 1;
+      if (tail[k]?.quotes?.length > 0 && !tail[k].text.startsWith('/')) k += 1;
+      while (k < tail.length && /^\/[a-z]+$/.test(textAt(k))) k += textAt(k) === '/d' ? 2 : 1;
+    } else if (w === 'if') {
+      k += 1;
+      if (textAt(k) === '/i') k += 1;
+      if (textAt(k) === 'not') k += 1;
+      const c = textAt(k);
+      if (c === 'exist' || c === 'defined' || c === 'errorlevel') k += 2;
+      else if (c !== undefined && c.includes('==')) k += 1;
+      else if (CMD_COMPARE.has(textAt(k + 1))) k += 3;
+      else return k;
+    } else return k;
+  }
+  return k;
+}
 function cmdRuns(words, dir, runs) {
   for (let i = 0; i < words.length; i++) {
     const m = CMD_SWITCH.exec(words[i].text);
     if (m) {
-      pushText(m[3], words, i + 1, 'sh', dir, runs);
+      const tail = [{ text: m[3], literal: words[i].literal }, ...words.slice(i + 1)];
+      pushText(undefined, tail, cmdCommandStart(tail), 'sh', dir, runs);
       return;
     }
   }
@@ -585,31 +620,52 @@ function cmdRuns(words, dir, runs) {
 
 // Start-Process, saps and start: the text is FilePath then ArgumentList, each named or positional, in any order. A value of ArgumentList
 // may start with a dash; a list of values is split at its commas.
-const START_PARAMS = ['-filepath', '-argumentlist', '-args'];
-const START_VALUE_PARAMS = new Set(['-workingdirectory', '-verb', '-windowstyle', '-redirectstandardoutput', '-redirectstandarderror', '-redirectstandardinput', '-credential']);
+const START_SWITCHES = ['-wait', '-passthru', '-nonewwindow', '-loaduserprofile', '-useshellexecute'];
+const START_PARAMS = ['-filepath', '-argumentlist', '-workingdirectory', '-verb', '-windowstyle', '-redirectstandardoutput', '-redirectstandarderror', '-redirectstandardinput', '-credential', ...START_SWITCHES];
+// The words of a Start-Process call in groups: a comma joins the words around it into one array (reset, --hard and 'reset','--hard' are each
+// one group). A one-word group that names a parameter is that parameter; any other group is a positional value or the array of a value.
+function argumentGroups(words) {
+  const groups = [];
+  let prev = null;
+  for (const word of words) {
+    const parts = word.text.split(',').filter((text) => text !== '').map((text) => ({ text, literal: word.literal }));
+    const joined = prev !== null && groups.length > 0 && (prev.text.endsWith(',') || word.text.startsWith(','));
+    if (joined) groups[groups.length - 1].push(...parts);
+    else if (parts.length > 0) groups.push(parts);
+    prev = word;
+  }
+  return groups;
+}
 function startRuns(words, dir, runs) {
   let file;
+  let at = dir;
   const list = [];
-  for (let i = 0; i < words.length; i++) {
-    const sw = switchOf(words[i].text);
-    if (!sw) {
-      if (file === undefined) file = words[i].text;
-      else list.push(words[i].text);
+  const groups = argumentGroups(words);
+  for (let g = 0; g < groups.length; g++) {
+    const parts = groups[g];
+    const sw = switchOf(parts[0].text);
+    if (sw === null || (parts.length > 1 && sw.value === undefined)) {
+      if (file === undefined && parts.length === 1) file = parts[0].text;
+      else list.push(...parts.map((part) => part.text));
       continue;
     }
     const name = paramOf(sw.name, START_PARAMS);
-    const value = sw.value ?? words[i + 1]?.text;
-    const takesNext = sw.value === undefined;
+    if (name === null || START_SWITCHES.includes(name)) continue;
+    let value;
+    if (sw.value !== undefined) value = [{ text: sw.value, literal: parts[0].literal }, ...parts.slice(1)];
+    else {
+      g += 1;
+      value = groups[g] ?? [];
+    }
     if (name === '-filepath') {
-      file = value;
-      if (takesNext) i += 1;
-    } else if (name === '-argumentlist' || name === '-args') {
-      if (value !== undefined) list.push(...value.split(','));
-      if (takesNext) i += 1;
-    } else if (START_VALUE_PARAMS.has(sw.name) && takesNext) i += 1;
+      if (file !== undefined) list.push(file);
+      file = value[0]?.text;
+      list.push(...value.slice(1).map((part) => part.text));
+    } else if (name === '-argumentlist') list.push(...value.map((part) => part.text));
+    else if (name === '-workingdirectory') at = value.length === 1 ? literalDir(value[0], dir) : null;
   }
   const text = [file, ...list].filter((part) => part !== undefined && part !== '').join(' ');
-  if (text !== '') runs.push({ kind: 'text', shell: 'sh', text, dir });
+  if (text !== '') runs.push({ kind: 'text', shell: 'sh', text, dir: at });
 }
 
 // The text of each evaluator call: its own words are read by the rule of the evaluator; any other evaluator runs the words from each
@@ -663,8 +719,23 @@ function evaluatedRuns(words, opener, group, dir, runs, piped) {
   const leaf = leafOf(head.text);
   // A group after the evaluator (Invoke-Expression ("git push")) is an expression the guard does not read.
   if (!EVALUATORS.has(leaf) || group) return;
-  if (piped && STDIN_SHELL.has(leaf)) runs.push({ kind: 'text', shell: STDIN_SHELL.get(leaf), text: piped, dir });
+  if (piped && STDIN_SHELL.has(leaf) && pipedIsRead(leaf, args)) runs.push({ kind: 'text', shell: STDIN_SHELL.get(leaf), text: piped, dir });
   callRuns(leaf, args, dir, runs);
+}
+
+// Whether the text piped into an evaluator is read. pwsh and powershell with -File run a script and read no input, except -File - (the script
+// from stdin); with -Command the input is read as the text.
+function pipedIsRead(leaf, args) {
+  if (leaf !== 'pwsh' && leaf !== 'powershell') return true;
+  for (let i = 0; i < args.length; i++) {
+    const sw = switchOf(args[i].text);
+    if (!sw) break;
+    const name = paramOf(sw.name, PWSH_PARAMS);
+    if (name === '-file') return (sw.value ?? args[i + 1]?.text) === '-';
+    if (name === '-command') return true;
+    if (name !== null && PWSH_VALUE_PARAMS.has(name) && sw.value === undefined) i += 1;
+  }
+  return true;
 }
 
 // The checks of a PowerShell command for the hook: { checks, headMoves }. A check is { stage, dir, targetUncertain, unread, why }; headMoves
