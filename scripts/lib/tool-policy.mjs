@@ -4,7 +4,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
 import { homedir } from 'os';
 import { dirname, join } from 'path';
-import { POLICIES, bashLogText, bashPipelines, maskArgv, projectRootOf } from './tool-policy-catalog.mjs';
+import { GUARD_SET, POLICIES, bashLogText, bashPipelines, maskArgv, projectRootOf } from './tool-policy-catalog.mjs';
 import { evaluateCustomPolicies, evaluatePackPolicies, policyTimeoutMs } from './tool-policy-custom.mjs';
 
 export const CONFIRM_HINT = 'Run it yourself after confirming, or disable the policy.';
@@ -109,6 +109,18 @@ export function setPolicyEnabled({ cwd, home = homedir(), scope, name, enabled }
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, `${JSON.stringify(data, null, 2)}\n`);
   return path;
+}
+
+// Enables or disables the whole guard set (GUARD_SET) in the user switch file. Enabling also sets mode observe when that file has no mode
+// yet, so the first run only logs the calls the guards would refuse. A mode already in the file is kept.
+export function setGuardSet({ cwd, home = homedir(), enabled }) {
+  for (const name of GUARD_SET) setPolicyEnabled({ cwd, home, scope: 'user', name, enabled });
+  if (!enabled) return;
+  const path = scopePath('user', cwd, home);
+  const data = readScope(path);
+  if (data === null || data.mode !== undefined) return;
+  data.mode = 'observe';
+  writeFileSync(path, `${JSON.stringify(data, null, 2)}\n`);
 }
 
 // The argv of a Bash call, or the path of a write call, for the log.
