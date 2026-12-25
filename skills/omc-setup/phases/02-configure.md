@@ -227,6 +227,14 @@ trap - EXIT
 echo "Star request set to: STAR_CHOICE"
 ```
 
+## Step 2.8: Guard Set
+
+Use AskUserQuestion, once. The default is no; do nothing unless the user answers yes.
+
+**Question:** "Turn on the guard set for risky commands? It refuses a download piped into a shell or interpreter, `terraform destroy`, `kubectl` and cloud deletes, and it asks before reading `.env` files. It starts in observe mode: calls go through and are logged. You can switch it to refusing later with `omc tool-policy mode enforce`."
+
+If the user answers yes, run `omc tool-policy guard-set enable` and report the file it wrote. Otherwise leave the switch files alone. `omc tool-policy guard-set disable` turns the set off.
+
 ## Save Progress
 
 ```bash
