@@ -1,6 +1,6 @@
 ---
 name: undo
-description: Show what agents changed since an automatic checkpoint; restore chosen files, or the whole tree after confirmation
+description: Show agent changes since a checkpoint; restore chosen files, or the whole tree after confirmation
 argument-hint: "[<checkpoint-id> | --turn <n>] [--path <file>...]"
 ---
 
