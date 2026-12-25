@@ -1201,9 +1201,10 @@ describe('release-watch SKILL.md', () => {
     for (const block of calls) expect(block).toContain('for H in');
   });
 
-  // The probes are passed to every sweep, including the one a /loop block runs, and never stored in the state.
-  it('documents the sweep block with --probe-json, and no probe on start', () => {
-    expect(skill).toContain('release-watch.mjs" sweep --probe-json');
+  // Probes are optional: the sweep block runs without them, and --probe-json is added only when the user gave one. Probes are never stored in the state.
+  it('documents the bare sweep block, --probe-json as an optional sweep argument, and no probe on start', () => {
+    expect(skill).toContain('node "$H/scripts/release-watch.mjs" sweep v1.2.3');
+    expect(skill).toContain('sweep [--probe-json ARGV]... TAG');
     expect(skill).not.toMatch(/start --repo[^|\n]*--probe-json/);
   });
 
