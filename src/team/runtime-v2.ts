@@ -17,7 +17,8 @@
  */
 
 import { dirname, join, resolve } from "path";
-import { existsSync } from "fs";
+import { closeSync, existsSync, openSync } from "fs";
+import { spawn } from "child_process";
 import {
   link,
   lstat,
@@ -764,6 +765,130 @@ async function removeStaleTeamCadence(
   if (retained.length > 0) cadenceByTeam.set(teamName, { entries: retained });
   else cadenceByTeam.delete(teamName);
   return converged;
+}
+
+export interface AutoMergeServiceInput {
+  teamName: string;
+  cwd: string;
+  instanceId: string;
+  workspaceRoot: string;
+  serviceGeneration: number;
+  serviceAttemptId: string;
+}
+
+const AUTO_MERGE_SERVICE_POLL_MS = 1000;
+const AUTO_MERGE_SERVICE_START_GRACE_MS = 1500;
+
+function autoMergeServiceOwns(config: TeamConfig, input: AutoMergeServiceInput): boolean {
+  const descriptor = config.service_descriptor;
+  return (config.lifecycle_state ?? "active") === "active"
+    && config.instance_id?.toLowerCase() === input.instanceId.toLowerCase()
+    && descriptor?.service_generation === input.serviceGeneration
+    && descriptor.service_attempt_id === input.serviceAttemptId;
+}
+
+/**
+ * Hands the merge service of a freshly started team to a detached owner, so
+ * `omc team --auto-merge` returns while merging goes on. The launcher drains and
+ * releases its own service first, so only one process merges at a time.
+ */
+export async function handOffAutoMergeService(
+  teamName: string,
+  cwd: string,
+  instanceId: string,
+): Promise<void> {
+  const current = await readRevisionedTeamConfig(teamName, cwd);
+  const descriptor = current?.config.service_descriptor;
+  const local = orchestratorByTeam.get(teamName);
+  if (!local || !current || !descriptor?.auto_merge_enabled) {
+    throw new Error("auto_merge_service_missing");
+  }
+  await local.handle.drainAndStop();
+  await stopTeamCadence(teamName, true);
+  unregisterTeamOrchestrator(teamName);
+
+  const input: AutoMergeServiceInput = {
+    teamName,
+    cwd,
+    instanceId,
+    workspaceRoot: descriptor.workspace_root,
+    serviceGeneration: descriptor.service_generation,
+    serviceAttemptId: descriptor.service_attempt_id,
+  };
+  const logPath = join(absPath(cwd, TeamPaths.root(teamName)), "auto-merge-service.log");
+  const logFd = openSync(logPath, "a");
+  try {
+    const child = spawn(process.execPath, [resolveRuntimeCliPath()], {
+      cwd,
+      detached: true,
+      stdio: ["ignore", logFd, logFd],
+      windowsHide: true,
+      env: { ...process.env, OMC_AUTO_MERGE_SERVICE_INPUT: JSON.stringify(input) },
+    });
+    child.unref();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const exitedAtStart = await Promise.race([
+      new Promise<boolean>((resolve) => {
+        child.once("error", () => resolve(true));
+        child.once("exit", () => resolve(true));
+      }),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), AUTO_MERGE_SERVICE_START_GRACE_MS);
+      }),
+    ]);
+    clearTimeout(timer);
+    if (exitedAtStart || child.pid === undefined) {
+      throw new Error(`auto_merge_service_exited_at_start (see ${logPath})`);
+    }
+  } finally {
+    closeSync(logFd);
+  }
+}
+
+/**
+ * Detached auto-merge owner. It keeps the merge service of one durable generation and
+ * ends, after draining, once the team is closed, removed or names another generation.
+ * A failed state read is transient: it does not end the service.
+ */
+export async function runAutoMergeServiceLoop(
+  input: AutoMergeServiceInput,
+  options: { pollIntervalMs?: number; sleep?: (ms: number) => Promise<void> } = {},
+): Promise<void> {
+  const pollIntervalMs = options.pollIntervalMs ?? AUTO_MERGE_SERVICE_POLL_MS;
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  for (;;) {
+    let current: Awaited<ReturnType<typeof readRevisionedTeamConfig>>;
+    try {
+      current = await readRevisionedTeamConfig(input.teamName, input.cwd);
+    } catch (error) {
+      process.stderr.write(`[auto-merge-service] state read failed, retrying: ${error}\n`);
+      await sleep(pollIntervalMs);
+      continue;
+    }
+    if (!current || !autoMergeServiceOwns(current.config, input)) {
+      await stopAutoMergeService(input);
+      return;
+    }
+    if (!orchestratorByTeam.has(input.teamName)) {
+      const outcome = await reconcileCommittedTeamServices(current.config, input.cwd);
+      if (outcome !== "synced") process.stderr.write(`[auto-merge-service] services ${outcome}, retrying\n`);
+    }
+    await sleep(pollIntervalMs);
+  }
+}
+
+async function stopAutoMergeService(input: AutoMergeServiceInput): Promise<void> {
+  const local = orchestratorByTeam.get(input.teamName);
+  if (local) {
+    if (existsSync(input.workspaceRoot)) {
+      // Same flush as the launcher's drainAndStop: unmerged work reaches the audit file and the leader inbox.
+      await local.handle.drainAndStop();
+    } else {
+      process.stderr.write(`[auto-merge-service] repo root missing, not drained; registered workers: ${local.handle.getState().workers.join(", ") || "none"}\n`);
+    }
+  }
+  await stopTeamCadence(input.teamName, true);
+  unregisterTeamOrchestrator(input.teamName);
 }
 
 export async function reconcileCommittedTeamServices(

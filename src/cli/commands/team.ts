@@ -80,6 +80,8 @@ Auto-merge (v2-only):
                         Each worker runs in a dedicated git worktree on omc-team/{team}/{worker}.
                         Bursts of rapid worker commits coalesce to a single merge of HEAD.
                         Requires OMC_RUNTIME_V2=1. Leader branch must not be 'main' or 'master'.
+                        The merge service runs in a detached process; the command returns at once.
+                        Stop it with: omc team shutdown <team-name>.
                         Equivalent to OMC_TEAMS_AUTO_MERGE=1.
 
 Startup preview:
@@ -858,7 +860,7 @@ function workerApiKeyHint(env: NodeJS.ProcessEnv, workerTypes: string[]): string
 }
 
 async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<void> {
-  const { isRuntimeV2Enabled, startTeamV2, monitorTeamV2 } = await import('../../team/runtime-v2.js');
+  const { isRuntimeV2Enabled, startTeamV2, monitorTeamV2, handOffAutoMergeService } = await import('../../team/runtime-v2.js');
   if (!isRuntimeV2Enabled()) {
     throw new Error(
       'team_start_unsafe_runtime_v1: instance-bound provider cleanup requires runtime v2; set OMC_RUNTIME_V2=1',
@@ -927,6 +929,18 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
     throw error;
   }
 
+  // Auto-merge outlives this command: a detached owner takes the service over, so the caller gets its shell back.
+  let autoMergeDetached = false;
+  if (parsed.autoMerge) {
+    try {
+      await handOffAutoMergeService(runtime.teamName, cwd, runtime.instanceId);
+      autoMergeDetached = true;
+    } catch (error) {
+      process.exitCode = 1;
+      console.error(`auto-merge service not started: ${error instanceof Error ? error.message : String(error)}; stop the team with: omc team shutdown ${runtime.teamName}`);
+    }
+  }
+
   const uniqueTypes = [...new Set(parsed.agentTypes)].join(',');
   const startupFailures = runtime.startupFailures ?? [];
   const ok = startupFailures.length === 0;
@@ -950,6 +964,7 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
   }
 
   if (apiKeyHint) console.log(apiKeyHint);
+  if (autoMergeDetached) console.log(`auto-merge: running in a detached service; stop it with: omc team shutdown ${runtime.teamName}`);
   if (!ok) {
     console.error(`Team start incomplete: ${runtime.teamName}`);
     console.error(`tmux session: ${runtime.sessionName}`);
