@@ -30,7 +30,8 @@ const RUNNERS = new Set([...SHELLS, ...INTERPRETERS, 'eval', 'source', '.']);
 // What runs whatever text it reads from a pipe, whatever came before it.
 const SHELL_LIKE = new Set([...SHELLS, 'eval', 'source', '.']);
 // A download program named anywhere in the command text: after a separator, a quote, a bracket or a substitution.
-const DOWNLOAD_WORD = /(?:^|[\s;&|(){}<>`$"'])(?:curl|wget|fetch)(?![\w.-])/;
+// The one pipe that passes: the whole call is cat <plain path> | <interpreter>. The file is read by the interpreter, not run.
+const CAT_TO_INTERPRETER = /^\s*cat\s+[A-Za-z0-9._\/][A-Za-z0-9._\/-]*\s*\|\s*(?:python3?|perl|ruby|node)\s*$/;
 const MAX_NESTED = 4;
 // A secret flag or assignment and its value. A quoted value is taken whole (a password with spaces, an unclosed quote to the end of the
 // text); an unquoted value ends at a space or a shell operator, so `cat /etc/passwd | sh` keeps its pipe.
@@ -511,13 +512,9 @@ export const POLICIES = [
     ({ toolInput, bash }) => {
       const reason = 'input piped into a shell or an interpreter runs code nobody read; save it to a file and read it first';
       const isRunner = (command) => RUNNERS.has(commandOf(command.words).name);
-      // A shell after a pipe runs what it reads. An interpreter after a pipe is refused only when the call downloads something, so
-      // cat data.json | python3 passes. The download is searched in the whole command text: a group, a loop or a substitution counts too.
-      const downloads = DOWNLOAD_WORD.test(typeof toolInput?.command === 'string' ? toolInput.command : '');
+      if (CAT_TO_INTERPRETER.test(typeof toolInput?.command === 'string' ? toolInput.command : '')) return ALLOW;
       for (const pipeline of bash?.pipelines ?? []) {
-        const names = pipeline.map((command) => commandOf(command.words).name);
-        const fed = names.some((name, index) => index > 0 && (SHELL_LIKE.has(name) || (INTERPRETERS.has(name) && downloads)));
-        if (fed) return deny(reason);
+        if (pipeline.slice(1).some(isRunner)) return deny(reason);
       }
       // A shell or an interpreter whose word or input runs a download in a substitution: bash -c "$(curl ...)", bash <(curl ...),
       // bash < <(curl ...), bash <<< "$(curl ...)". A word that only names a download (python3 fetch.py) is not one.
