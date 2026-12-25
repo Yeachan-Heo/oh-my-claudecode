@@ -16,7 +16,7 @@ vi.mock('../../team/herdr-session.js', async importOriginal => ({
   herdrSendPrompt: herdrMocks.sendPrompt,
 }));
 
-import { injectToLeaderPane } from '../../team/tmux-session.js';
+import { injectToLeaderPane, invokeDirectMailboxEffect } from '../../team/tmux-session.js';
 
 describe('reprobrakteam D06053: leader injection keeps a working leader running', () => {
   beforeEach(() => {
@@ -33,5 +33,16 @@ describe('reprobrakteam D06053: leader injection keeps a working leader running'
     expect(herdrMocks.sendPrompt).not.toHaveBeenCalled();
     const ctrlC = herdrMocks.sendKey.mock.calls.filter(([, key]) => key === 'ctrl+c');
     expect(ctrlC).toEqual([]);
+  });
+
+  it('returns not_attempted for a busy herdr leader, so the caller retries, and sends nothing', async () => {
+    const result = await invokeDirectMailboxEffect(
+      { provider: 'herdr', providerTarget: 'herdr:ws1', paneId: 'w1:p1', recipientRole: 'leader' } as Parameters<typeof invokeDirectMailboxEffect>[0],
+      'Inbox ready',
+    );
+
+    expect(result).toEqual({ kind: 'not_attempted', reason: 'leader_busy' });
+    expect(herdrMocks.sendPrompt).not.toHaveBeenCalled();
+    expect(herdrMocks.sendKey).not.toHaveBeenCalled();
   });
 });
