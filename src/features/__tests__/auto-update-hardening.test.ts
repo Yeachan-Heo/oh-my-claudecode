@@ -21,6 +21,16 @@ vi.mock("child_process", async (importOriginal) => {
     ...actual,
     execSync: instrumentation.execSync,
     execFileSync: instrumentation.execFileSync,
+    // update-reconcile runs through spawnSync; it goes through the execFileSync fake so each scenario keeps its outcome.
+    spawnSync: (command: string, args?: readonly string[], options?: object) => {
+      try {
+        instrumentation.execFileSync(command, args, options);
+        return { status: 0, signal: null, output: [], pid: 0, stdout: "", stderr: "" };
+      } catch (error) {
+        const e = error as NodeJS.ErrnoException & { status?: number | null; signal?: string | null; stderr?: unknown };
+        return { status: e.status ?? null, signal: e.signal ?? null, output: [], pid: 0, stdout: "", stderr: typeof e.stderr === "string" ? e.stderr : "", error: e };
+      }
+    },
   };
 });
 

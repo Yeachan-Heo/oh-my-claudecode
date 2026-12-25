@@ -63,6 +63,7 @@ import { crashListCommand, crashReportCommand, crashShowCommand, printCrashRepor
 import { doctorBinaryCommand } from './commands/doctor-binary.js';
 import { doctorMcpCommand } from './commands/doctor-mcp.js';
 import { doctorGrepContextCommand } from './commands/doctor-grep-context.js';
+import { doctorClaudeMdCommand } from './commands/doctor-claude-md.js';
 import { doctorCacheCommand } from './commands/doctor-cache.js';
 import { jevStatusCommand } from './commands/jev-status.js';
 import { runTmpCommand, type TmpAction, type TmpResult } from './commands/tmp.js';
@@ -3086,6 +3087,18 @@ Examples:
   $ omc doctor headroom                         Check the Headroom mode and its collisions`)
   .action(() => {
     process.exit(doctorHeadroomCommand());
+  });
+
+doctorCmd
+  .command('claude-md')
+  .description('Check whether the OMC block in CLAUDE.md and CLAUDE-omc.md was edited by hand since OMC last wrote it (reads only)')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
+Examples:
+  $ omc doctor claude-md                        Show the state of the OMC block in each CLAUDE file
+  $ omc doctor claude-md --json                 Output the states as JSON`)
+  .action((_options, command) => {
+    process.exit(doctorClaudeMdCommand({ json: command.optsWithGlobals().json ?? false }));
   });
 
 doctorCmd
