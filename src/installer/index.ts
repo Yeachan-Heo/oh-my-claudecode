@@ -1945,7 +1945,7 @@ function readPluginPayloadVersion(root: string): string | null {
   return /^\d+\.\d+\.\d+/.test(dirName) ? dirName : null;
 }
 
-function resolveBestPluginSyncSource(targetRoots: string[], targetVersion: string): { sourceRoot: string | null; errors: string[] } {
+function resolveBestPluginSyncSource(targetRoots: string[], targetVersion: string | null): { sourceRoot: string | null; errors: string[] } {
   const excludedRoots = new Set(targetRoots.map(normalizePath));
   const excludedCanonicalRoots = new Set(targetRoots.map(canonicalizeExistingPath));
   const seen = new Set<string>();
@@ -1982,10 +1982,10 @@ function resolveBestPluginSyncSource(targetRoots: string[], targetVersion: strin
       continue;
     }
 
-    // A source of the repaired root's own version wins. A source of another version is used only when its version is comparable and newer than the repaired root, so a repair never downgrades it.
+    // A source of the repaired root's own version wins. A source of another known version is used only when it is newer than the repaired root, so a repair never downgrades it. A source or root with an unknown version is not version-gated.
     const candidateVersion = readPluginPayloadVersion(candidate);
-    const sameVersion = candidateVersion === targetVersion;
-    if (!sameVersion && (!isComparableVersion(targetVersion) || !isComparableVersion(candidateVersion) || compareVersions(candidateVersion, targetVersion) <= 0)) {
+    const sameVersion = targetVersion !== null && candidateVersion === targetVersion;
+    if (!sameVersion && isComparableVersion(targetVersion) && isComparableVersion(candidateVersion) && compareVersions(candidateVersion, targetVersion) <= 0) {
       continue;
     }
     const score = countPluginSyncPayloadEntries(candidate);
@@ -2227,9 +2227,9 @@ export function syncInstalledPluginPayload(): {
   }
 
   // A repaired root takes files from a source of its own version when one exists, otherwise from any complete source.
-  const repairVersions = new Set(repairRoots.map(readPluginPayloadVersion));
-  const [repairVersion] = repairVersions;
-  if (repairVersions.size !== 1 || repairVersion === null) {
+  // Only distinct known versions block the repair; a root whose version cannot be read is repaired from the best complete source, as on dev.
+  const knownRepairVersions = [...new Set(repairRoots.map(readPluginPayloadVersion).filter((version): version is string => version !== null))];
+  if (knownRepairVersions.length > 1) {
     return {
       synced: false,
       errors: ['Installed plugin roots have different versions; refusing to repair them from one source'],
@@ -2238,7 +2238,7 @@ export function syncInstalledPluginPayload(): {
     };
   }
 
-  const sourceResolution = resolveBestPluginSyncSource(targetRoots, repairVersion);
+  const sourceResolution = resolveBestPluginSyncSource(targetRoots, knownRepairVersions[0] ?? null);
   const sourceRoot = sourceResolution.sourceRoot;
   if (!sourceRoot) {
     return {
