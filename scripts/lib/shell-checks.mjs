@@ -776,7 +776,7 @@ function urlPasswordParts(source) {
       while (end < source.length && !URL_SPACE.test(source[end]) && !(source[end] === '/' && source[end + 1] === '/')) end++;
       let last = end - 1;
       while (last >= from && source[last] !== '@') last--;
-      if (last > from) {
+      if (last > from && source[from] !== '$') {
         parts.push([from, last, '***']);
         next = last;
       }

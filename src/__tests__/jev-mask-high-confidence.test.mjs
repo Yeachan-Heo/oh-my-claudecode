@@ -13,9 +13,9 @@ const GITHUB_TOKEN = `ghp_${'0123456789abcdefghijklmnopqrstuvwxyz'}`;
 
 describe('maskHighConfidenceSecrets: a password in quotes', () => {
   it('masks a quoted password with spaces up to the closing quote, escaped quotes included', () => {
-    expect(maskHighConfidenceSecrets('password="Zlote Haslo 2026!"')).toBe('password="***"');
-    expect(maskHighConfidenceSecrets('password="say \\"hi\\" 2026x!" tail')).toBe('password="***" tail');
-    expect(maskHighConfidenceSecrets("passwd: 'two words 7'")).toBe("passwd: '***'");
+    expect(maskHighConfidenceSecrets('echo DB_PASSWORD="Zlote Haslo 2026!"')).toBe('echo DB_PASSWORD="***"');
+    expect(maskHighConfidenceSecrets('echo DB_PASSWORD="say \\"hi\\" 2026x!" tail')).toBe('echo DB_PASSWORD="***" tail');
+    expect(maskHighConfidenceSecrets("echo DB_PASSWD='two words 7'")).toBe("echo DB_PASSWD='***'");
   });
 
   it('keeps a quoted password that is a type name or has no digit and no special character', () => {

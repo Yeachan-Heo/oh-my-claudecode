@@ -64,8 +64,13 @@ describe('composeToolOutput: the replacement of a Bash result', () => {
   });
 
   it('returns no replacement when the switch is off', () => {
-    const out = withSwitch(undefined, () => composeToolOutput({ tool_name: 'Bash', tool_response: bashResult(`AWS_SECRET_ACCESS_KEY=${AWS_SECRET}`) }));
+    const out = withSwitch('0', () => composeToolOutput({ tool_name: 'Bash', tool_response: bashResult(`AWS_SECRET_ACCESS_KEY=${AWS_SECRET}`) }));
     expect(out.updatedToolOutput).toBeUndefined();
+  });
+
+  it('masks the output when the variable is not set (masking is on by default)', () => {
+    const out = withSwitch(undefined, () => composeToolOutput({ tool_name: 'Bash', tool_response: bashResult(`AWS_SECRET_ACCESS_KEY=${AWS_SECRET}`) }));
+    expect(out.updatedToolOutput).toBeDefined();
   });
 
   it('returns no replacement for a result without a secret', () => {
@@ -115,7 +120,7 @@ describe('composeToolOutput: the message, the notices and the log rows', () => {
 
   it('leaves the message as it is when the switch is off', () => {
     const message = `hint: AWS_SECRET_ACCESS_KEY=${AWS_SECRET}`;
-    const out = withSwitch(undefined, () => composeToolOutput({ tool_name: 'Bash', tool_response: bashResult('ok') }, message));
+    const out = withSwitch('0', () => composeToolOutput({ tool_name: 'Bash', tool_response: bashResult('ok') }, message));
     expect(out.message).toBe(message);
   });
 

@@ -546,135 +546,91 @@ export function derivedFormSource(form) {
   return `${derivedFormLeft(form)}${body}${NAME_END}`;
 }
 
-const DIGIT_OR_SPECIAL = String.raw`[0-9!#-&(-/:-@\[-^\x60{-~]`;
-const DIGIT_OR_SPECIAL_CHAR = new RegExp(DIGIT_OR_SPECIAL);
-// An assignment name holds a credential word (any case). A name in capitals with `=` and no space is masked after the line start, a space,
-// a tab or a `;`; any other name is masked with a colon or a spaced `=`, and only when its value looks like a secret. A quoted password
-// name is masked with a quoted value of six characters with a digit or a special character.
-const CREDENTIAL_WORD = /KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|CREDENTIALS?/i;
-const UPPER_CREDENTIAL_WORD = /KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL/;
-const PASSWORD_NAME = /PASSWORD|PASSWD|PWD/i;
+// The narrow profile: credential shapes that are certain by their form. Unlike maskSecrets it has no long-string rule, no rule for
+// field names in other languages, no keyword assignment rule and no rule for names that are not environment names. No rule matches
+// across a line end, so a text cut after a line end masks the same as the whole text (the tool-result masker scans long results in parts).
+// The uppercase assignment (`NAME=value`) of a credential name: a name in capitals that holds KEY, TOKEN, SECRET, PASSWORD, PASSWD or
+// CREDENTIAL, or ends in _PASS or _PWD (`API_KEY_PROD`, `DB_PASSWORD`). It counts after a line start, a space or a `;`, so `export`, `-e`
+// and `env` count through the space before the name. The value is a quoted string (read to its closing quote, an escaped `\"` too, or
+// to the end of the line when none closes) or a word read to the next whitespace; a trailing `;`, `,`, `)`, `}`, `]` or `"` stays
+// visible. A value stays when it is empty, when it is a reference or a placeholder as a whole (`$X`, `${...}`, `$(...)`, `<...>`), or
+// when it is a number at a counter name (*_TOKENS, *_LIMIT, *_COUNT, *_GATE, *_TTL, *_TIMEOUT). No other value is kept.
+const UPPER_ASSIGNMENT = /(?<![^\s;])([A-Z0-9_]+)=/g;
+const UPPER_SECRET_NAME = /^[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)[A-Z0-9_]*$|^[A-Z0-9_]*_(?:PASS|PWD)$/;
 const COUNTER_NAME = /_(?:TOKENS|LIMIT|COUNT|GATE|TTL|TIMEOUT)$/;
-const NON_SECRET_KEY_NAME = /^(?:cache|primary|idempotency|sort|partition|foreign|row|shard)_?key$/i;
-// A UUID, a 40 or 64 character hex digest, or a `sha256-` style integrity value.
-const UUID_OR_HASH_VALUE = /^(?:[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}|[0-9A-Fa-f]{40}|[0-9A-Fa-f]{64}|sha(?:1|224|256|384|512)-\S*)$/;
-// A type name in PascalCase without digits (`Credentials`, `Store`).
-const TYPE_NAME_VALUE = /^(?:[A-Z][a-z]+)+$/;
-// A literal that looks like a secret: 12 characters or more of letters, digits and hyphens, with a digit and a letter.
-const LITERAL_VALUE = /^(?=[A-Za-z0-9-]*[0-9])(?=[A-Za-z0-9-]*[A-Za-z])[A-Za-z0-9-]{12,}$/;
-// A reference in brackets, backticks or braces is read within this many characters, on its line.
-const REFERENCE_CHARS = 256;
-
-// The one place that decides whether a value stays as it is. Kept: a reference ($X, ${X}, process.env.X, {expr}, <placeholder>, `...`);
-// a counter (a number at a *_TOKENS, *_LIMIT, *_COUNT, *_GATE, *_TTL or *_TIMEOUT name, or any number under six digits); a PascalCase
-// type name without digits and quotes; a UUID or hash at a name that is not a secret; a value with `cache` at a `key` or `cache_key`
-// name. An upper-case name masks any other value. Any other name masks a value that looks like a secret; a quoted password of six
-// characters with a digit or a special character is masked too.
-function keepsValue(name, value, kind, quoted, upper) {
-  if (kind === 'ref' || value === '' || value.startsWith('$') || value.startsWith('process.env.')) return true;
-  if (/^\d+$/.test(value) && (COUNTER_NAME.test(name) || value.length < 6)) return true;
-  if (!quoted && TYPE_NAME_VALUE.test(value)) return true;
-  if (UUID_OR_HASH_VALUE.test(value)) return !upper || NON_SECRET_KEY_NAME.test(name);
-  if ((name === 'key' || name === 'cache_key') && value.includes('cache')) return true;
-  // A value under six characters stays, as in the head (`KEY=VALUE`, `=1.`, `...`), except at a *TOKENS name, whose non-numeric value is masked.
-  if (upper) return value.length < 6 && !/TOKENS/.test(name);
-  if (quoted && PASSWORD_NAME.test(name)) return !(value.length >= 6 && DIGIT_OR_SPECIAL_CHAR.test(value));
-  return !LITERAL_VALUE.test(value);
-}
-
-// The end of a quoted value that starts at `from` and closes with `quote` on the same line (escaped: the closing quote is `\"`), or -1.
-// A scan that reaches the end of its line without a close is remembered: a later start before that point has no close either, so it is
-// not scanned again (a line of many unclosed quotes costs one scan).
-function closingQuote(source, from, quote, escaped, dead) {
-  const key = escaped ? `\\${quote}` : quote;
-  const stop = dead.get(key);
-  if (stop !== undefined && from < stop) return -1;
-  let k = from;
-  while (k < source.length && source[k] !== '\n' && source[k] !== '\r') {
-    if (escaped ? source[k] === '\\' && source[k + 1] === quote : source[k] === quote) return k;
-    k += source[k] === '\\' && source[k + 1] !== '\n' && source[k + 1] !== '\r' ? 2 : 1;
+const KEPT_VALUE = /^(?:\$[A-Za-z_][A-Za-z0-9_]*|\$\{[^}]*\}|\$\([^)]*\)|<[^<>]*>)$/;
+const TRAILING_PUNCTUATION = ';,)}]"';
+// The index of the closing quote of a value that opens at `from` on this line: a quote that no backslash precedes, or a `\"` (or `\'`)
+// when the value opened with one (`escaped`). -1 when the line ends first.
+function closingQuote(source, from, quote, escaped) {
+  for (let k = from; k < source.length && source[k] !== '\n' && source[k] !== '\r'; k += 1) {
+    if (escaped ? source[k] === '\\' && source[k + 1] === quote : source[k] === quote && source[k - 1] !== '\\') return k;
   }
-  dead.set(key, k);
   return -1;
 }
-
-// The end of the non-space run that starts at `from`. The starts come in order, so a run that is already scanned is not scanned again.
-function wordEnd(source, from, cache) {
-  if (from < cache.end) return cache.end;
-  let end = from;
-  while (end < source.length && !/\s/.test(source[end])) end += 1;
-  cache.end = end;
-  return end;
-}
-
-// The value that starts at `start`: a quoted string (a `\"` pair too), a reference that closes on its line, or the word up to a space
-// with a trailing `;` or `,` left out. `from` and `to` are the masked range of the value.
-function readAssignedValue(source, start, dead, cache) {
-  const first = source[start];
-  if (first === '"' || first === "'") {
-    const close = closingQuote(source, start + 1, first, false, dead);
-    if (close >= 0) return { kind: 'quoted', value: source.slice(start + 1, close), from: start + 1, to: close };
-  } else if (first === '\\' && (source[start + 1] === '"' || source[start + 1] === "'")) {
-    const close = closingQuote(source, start + 2, source[start + 1], true, dead);
-    if (close >= 0) return { kind: 'quoted', value: source.slice(start + 2, close), from: start + 2, to: close };
+// The end of a reference or placeholder that holds spaces (`$(cat x)`, `<your key>`) when it closes on this line within 256 characters and
+// stands as a whole value (a space, a line end or a trailing punctuation follows it), or -1.
+function referenceEnd(source, start) {
+  const opener = source[start] === '$' ? source[start + 1] : source[start];
+  const closer = opener === '(' ? ')' : opener === '{' ? '}' : opener === '<' ? '>' : '';
+  if (!closer) return -1;
+  const stop = Math.min(source.length, start + 256);
+  for (let k = start + 1; k < stop && source[k] !== '\n' && source[k] !== '\r'; k += 1) {
+    if (source[k] !== closer) continue;
+    const end = k + 1;
+    return KEPT_VALUE.test(source.slice(start, end)) && (end === source.length || /[\s;,)}\]"]/.test(source[end])) ? end : -1;
   }
-  const closer = first === '<' ? '>' : first === '{' ? '}' : first === '`' ? '`' : '';
-  if (closer) {
-    const stop = Math.min(source.length, start + REFERENCE_CHARS);
-    for (let k = start + 1; k < stop && source[k] !== '\n' && source[k] !== '\r'; k += 1) {
-      if (source[k] === closer) return { kind: 'ref', value: source.slice(start, k + 1), from: start, to: k + 1 };
-    }
-  }
-  let to = wordEnd(source, start, cache);
-  while (to > start && (source[to - 1] === ';' || source[to - 1] === ',')) to -= 1;
-  return { kind: to > start ? 'bare' : 'empty', value: source.slice(start, to), from: start, to };
+  return -1;
 }
-
-// The credential assignments of a line: a credential name, `=` or `:`, then a value (readAssignedValue). A name in capitals with `=` and
-// no space is read after a line start, a space, a tab or a `;`. Each separator is looked at once, and the name is the word run before it.
-function credentialAssignmentParts(source) {
+function uppercaseAssignmentParts(source) {
   const parts = [];
-  const dead = new Map();
-  const cache = { end: -1 };
-  for (let i = 0; i < source.length; i += 1) {
-    const sep = source[i];
-    if (sep !== '=' && sep !== ':') continue;
-    let nameEnd = i;
-    while (nameEnd > 0 && (source[nameEnd - 1] === ' ' || source[nameEnd - 1] === '\t')) nameEnd -= 1;
-    let nameStart = nameEnd;
-    while (nameStart > 0 && /[A-Za-z0-9_]/.test(source[nameStart - 1])) nameStart -= 1;
-    if (nameStart === nameEnd) continue;
-    const name = source.slice(nameStart, nameEnd);
-    if (!CREDENTIAL_WORD.test(name)) continue;
-    const spaceBefore = nameEnd < i;
-    let p = i + 1;
-    while (source[p] === ' ' || source[p] === '\t') p += 1;
-    const spaceAfter = p > i + 1;
-    const first = source[p];
-    const quoteNext = first === '"' || first === "'" || (first === '\\' && (source[p + 1] === '"' || source[p + 1] === "'"));
-    const boundary = nameStart === 0 || /[\s;]/.test(source[nameStart - 1]);
-    const upper = sep === '=' && !spaceBefore && !spaceAfter && boundary && /^[A-Z0-9_]+$/.test(name)
-      && (UPPER_CREDENTIAL_WORD.test(name) || /_(?:PASS|PWD)$/.test(name));
-    const literal = !upper && (sep === ':' || spaceBefore || spaceAfter);
-    const passwordQuoted = !upper && !literal && PASSWORD_NAME.test(name) && quoteNext;
-    if (!upper && !literal && !passwordQuoted) continue;
-    const value = readAssignedValue(source, p, dead, cache);
-    if (keepsValue(name, value.value, value.kind, value.kind === 'quoted', upper)) continue;
-    parts.push([value.from, value.to, '***']);
+  UPPER_ASSIGNMENT.lastIndex = 0;
+  let match;
+  while ((match = UPPER_ASSIGNMENT.exec(source)) !== null) {
+    const name = match[1];
+    const start = UPPER_ASSIGNMENT.lastIndex;
+    if (!UPPER_SECRET_NAME.test(name)) continue;
+    const first = source[start];
+    const escaped = first === '\\' && (source[start + 1] === '"' || source[start + 1] === "'");
+    const quoted = first === '"' || first === "'" || escaped;
+    const close = quoted ? closingQuote(source, escaped ? start + 2 : start + 1, escaped ? source[start + 1] : first, escaped) : -1;
+    let from = start;
+    let to;
+    let end;
+    if (close >= 0) {
+      from = escaped ? start + 2 : start + 1;
+      to = close;
+      end = close + (escaped ? 2 : 1);
+    } else {
+      end = start;
+      while (end < source.length && !/\s/.test(source[end])) end += 1;
+      const spanEnd = KEPT_VALUE.test(source.slice(start, end)) ? end : referenceEnd(source, start);
+      if (spanEnd >= 0) {
+        UPPER_ASSIGNMENT.lastIndex = spanEnd;
+        continue;
+      }
+      to = end;
+      while (to > start && TRAILING_PUNCTUATION.includes(source[to - 1])) to -= 1;
+    }
+    UPPER_ASSIGNMENT.lastIndex = end;
+    const value = source.slice(from, to);
+    if (value === '' || KEPT_VALUE.test(value) || (COUNTER_NAME.test(name) && /^\d+$/.test(value))) continue;
+    parts.push([from, to, '***']);
   }
   return parts;
 }
 
 const HIGH_CONFIDENCE_RULES = [
   [urlPasswordParts],
-  [/((?:authorization|proxy-authorization)(?:["'][ \t]*:[ \t]*["']?|[ \t]*:[ \t]*(?:["'][ \t]*(?=(?:bearer|basic|token)[ \t]+))?)(?!`?(?:[A-Za-z][A-Za-z0-9._-]*[ \t]+)?\$)(?:(?:bearer|basic|token)[ \t]*)?)[^\s"']+/gi],
-  [/((?:authorization|proxy-authorization)(?:["'][ \t]*:[ \t]*["']?|[ \t]*:[ \t]*(?:["'][ \t]*(?=[A-Za-z][A-Za-z0-9._-]*[ \t]+))?))(?!(?:bearer|basic|token)[ \t])(?!`?(?:[A-Za-z][A-Za-z0-9._-]*[ \t]+)?\$)(?:[A-Za-z][A-Za-z0-9._-]*[ \t]+[A-Za-z][A-Za-z0-9_-]*=[^\r\n]*|[A-Za-z][A-Za-z0-9._-]*[ \t]+[^\s"']+)/gi],
+  [uppercaseAssignmentParts],
+  [/((?:authorization|proxy-authorization)(?:["'][ \t]*:[ \t]*["']?|[ \t]*:[ \t]*(?:["'][ \t]*(?=(?:bearer|basic|token)[ \t]+))?)(?:(?:bearer|basic|token)[ \t]*)?)[^\s"']+/gi],
+  [/((?:authorization|proxy-authorization)(?:["'][ \t]*:[ \t]*["']?|[ \t]*:[ \t]*(?:["'][ \t]*(?=[A-Za-z][A-Za-z0-9._-]*[ \t]+))?))(?!(?:bearer|basic|token)[ \t])(?:[A-Za-z][A-Za-z0-9._-]*[ \t]+[A-Za-z][A-Za-z0-9_-]*=[^\r\n]*|[A-Za-z][A-Za-z0-9._-]*[ \t]+[^\s"']+)/gi],
   [/((?:set-)?cookie(?:["'][ \t]*:[ \t]*["']?|[ \t]*:[ \t]*))[^\r\n"']+/gi],
   [/(\bbearer[ \t]+)[A-Za-z0-9._~+/=-]{8,}/gi],
-  [/((?:^|\s)(?:-u|--user)(?:[ \t]+|=)["']?[^\s:"']+:)(?!`?\$)[^\s"']+/g],
-  [/((?:^|\s)--(?:password|passwd|pass|token|secret|api-key|apikey|access-token|auth-token|client-secret)(?:[ \t]+|=)["']?)(?!`?\$)[^\s"']+/gi],
-  [/(\b(?:mysql|mysqldump|mysqladmin|mariadb)\b[^\n|;&]*?)(?:([ \t]-p)(?!`?\$)[^\s"']+|(?=[\n|;&]|$))/g, (m) => m[1].length + (m[2]?.length ?? Infinity)],
-  [/(\bsshpass[ \t]+-p[ \t]*["']?)(?!`?\$)[^\s"']+/g],
+  [/((?:^|\s)(?:-u|--user)(?:[ \t]+|=)["']?[^\s:"']+:)[^\s"']+/g],
+  [/((?:^|\s)--(?:password|passwd|pass|token|secret|api-key|apikey|access-token|auth-token|client-secret)(?:[ \t]+|=)["']?)[^\s"']+/gi],
+  [/(\b(?:mysql|mysqldump|mysqladmin|mariadb)\b[^\n|;&]*?)(?:([ \t]-p)[^\s"']+|(?=[\n|;&]|$))/g, (m) => m[1].length + (m[2]?.length ?? Infinity)],
+  [/(\bsshpass[ \t]+-p[ \t]*["']?)[^\s"']+/g],
   [/(?<![A-Za-z0-9])(sk-(?:ant-|proj-)?)[A-Za-z0-9_-]{12,}/g],
   [/(?<![A-Za-z0-9])(gh[pousr]_|github_pat_|glpat-|xox[abprs]-)[A-Za-z0-9_-]{10,}/g],
   [/(?<![A-Za-z0-9])((?:sk|rk|pk)_(?:live|test)_|hf_|npm_)[A-Za-z0-9]{16,}/g],
@@ -685,7 +641,6 @@ const HIGH_CONFIDENCE_RULES = [
   // An environment assignment: the name is upper case and holds one of the credential words; the value is the rest of the line.
   // The keyword is found by a lookahead first: a name without one is read once, and a run with many keywords is not read again from each.
   [/^(?=[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL))([A-Z0-9_]*=)[^\r\n]*/gm],
-  [credentialAssignmentParts],
 ];
 
 /**

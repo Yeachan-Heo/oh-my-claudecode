@@ -5,10 +5,11 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { maskHighConfidenceSecrets } from '../../scripts/lib/jev-mask.mjs';
 import { maskForStorage, maskedLineWriteRefusal } from '../../scripts/lib/tool-output-redact.mjs';
 
-// One table for the review rounds 6203a, 6203b and 6203c. [input, expected output]: the value is masked as `***`, anything else is
-// the input unchanged. A line the masking keeps unchanged is also a case here (KEEP).
+// One table for the review rounds 6203a to 6203d. [input, expected output]: a value of the uppercase assignment rule is masked as `***`,
+// anything else is the input unchanged. The rule covers a name in capitals that holds KEY, TOKEN, SECRET, PASSWORD, PASSWD or CREDENTIAL,
+// or ends in _PASS or _PWD; lowercase and colon forms are not masked by it (the dev rules are the only rules for them).
 
-// Rounds 6203a and 6203b: credential names, the dev baseline, and the plain-code lines.
+// Credential assignments: the dev rules (the names of the line start) and the uppercase assignment after a line start, a space or a `;`.
 const MASK = [
   ['API_KEY_PROD=Zq7xLm92KpRt', 'API_KEY_PROD=***'],
   ['SECRET_KEY_BASE=9f8a7b6c5d4e3f2a1b0c', 'SECRET_KEY_BASE=***'],
@@ -21,16 +22,12 @@ const MASK = [
   ['API_KEY= wJalrXUtnFEMI/K7MDENG/bPxR', 'API_KEY=***'],
   ['export API_KEY_PROD=Zq7xLm92KpRt', 'export API_KEY_PROD=***'],
   ['FOO=1; DB_PASSWORD=hunter2!', 'FOO=1; DB_PASSWORD=***'],
-  ['password="Hunt3r!x"', 'password="***"'],
-  ['password="ab\\"cd1!xyz"', 'password="***"'],
   ['Cookie: SID=abc123def456ghi', 'Cookie: ***'],
-  ['Cookie: $Version=1; SID=abc', 'Cookie: ***'],
   ['DB_PASS=hunter2', 'DB_PASS=***'],
   ['SMTP_PASS=Zq7xLm92', 'SMTP_PASS=***'],
   ['MYSQL_PWD=hunter2x', 'MYSQL_PWD=***'],
   ['DB_PWD=hunter2x', 'DB_PWD=***'],
   ['docker run -e DB_PASS=hunter2 img', 'docker run -e DB_PASS=*** img'],
-  ['password: Zq7xLm92KpRt,', 'password: ***,'],
   ['  DB_PASSWORD=hunter2!', '  DB_PASSWORD=***'],
   ['export MAX_TOKENS_X=abc123', 'export MAX_TOKENS_X=***'],
   ['export DB_PASSWORD=p@ss;w0rd!long', 'export DB_PASSWORD=***'],
@@ -44,17 +41,29 @@ const MASK = [
   ['export API_TOKENS=a,b', 'export API_TOKENS=***'],
   ['  GITHUB_TOKENS=abcdef', '  GITHUB_TOKENS=***'],
   ['MAX_TOKENS=abc123', 'MAX_TOKENS=***'],
-  ['password: Summer2024Store,', 'password: ***,'],
-  ['const token = "Zq7xLm92KpRtStore";', 'const token = "***";'],
-  ["api_key: \"9f8a7b6c5d4eclient\",", 'api_key: "***",'],
-  ['client_secret: AB12-CD34-EF56-GH78', 'client_secret: ***'],
-  ['token: Zq7xLm92KpRtVw3-abcd1234', 'token: ***'],
-  ['password: Xk9-mP2q-R7vT-4nB8', 'password: ***'],
-  ['API_KEY: live-9f8e7d6c5b4a-3210', 'API_KEY: ***'],
-  ['export API_KEY=$API_KEY_X1', 'export API_KEY=$API_KEY_X1'],
+  ['echo KEY="x"', 'echo KEY="***"'],
+  ['echo KEY=VALUE output', 'echo KEY=*** output'],
+  ['export API_KEY=12345', 'export API_KEY=***'],
+  ['export DB_PASSWORD=abc;', 'export DB_PASSWORD=***;'],
+  ['export OMC_SERVE_TOKEN=...', 'export OMC_SERVE_TOKEN=***'],
+  ['it prints OMC_SECRETS_HELPER=1. Only', 'it prints OMC_SECRETS_HELPER=*** Only'],
+  ['export DB_PASSWORD={config.pw}', 'export DB_PASSWORD=***}'],
+  ['export DB_PASSWORD=process.env.DB_PASSWORD', 'export DB_PASSWORD=***'],
+  ['export API_KEY=`cat key`', 'export API_KEY=*** key`'],
+  ['export DB_PASSWORD=${A}Zq7xLm92', 'export DB_PASSWORD=***'],
+  ['export DB_PASSWORD=<x>Zq7xLm92', 'export DB_PASSWORD=***'],
+  ['echo x;DB_PASSWORD=Zq7xLm92', 'echo x;DB_PASSWORD=***'],
+  ['echo DB_PASSWORD=abc}', 'echo DB_PASSWORD=***}'],
+  ['echo API_KEY=abc,', 'echo API_KEY=***,'],
+  ['echo API_KEY_PROD=live-abc123;', 'echo API_KEY_PROD=***;'],
+  ['echo TOKEN="abc)"', 'echo TOKEN="***"'],
+  ['echo SECRET=\\"abc\\"', 'echo SECRET=\\"***\\"'],
+  ['env X=1 DB_PASSWORD=x y', 'env X=1 DB_PASSWORD=*** y'],
+  ['echo CREDENTIALS=uvw', 'echo CREDENTIALS=***'],
 ];
 
-// Lines that stay as they are: plain code, placeholders, counters, references, type names without digits, UUIDs and hashes.
+// Lines that stay as they are: plain code, references and placeholders as a whole value, counters with a number, empty values, and the
+// lowercase forms that no rule of this table masks.
 const KEEP = [
   '<li key={item.id}>{item.n}</li>',
   'sorted(items, key=lambda x: x[1])',
@@ -66,56 +75,44 @@ const KEEP = [
   'token=next_token()',
   'cache_key=f"user:{uid}"',
   'PASS=0; FAIL=0',
+  'PASS=0',
   'monkey=banana',
   'bypass=true',
   '+ <li key={x}>',
-  'primaryKey: <UUID>',
-  'CACHE_KEY: 3f2a9c7e1b4d8f0a6c5e2b9d7a1f4c8e0b3d6a9f',
-  'primaryKey: 550e8400-e29b-41d4-a716-446655440000',
-  'idempotency_key: "550e8400-e29b-41d4-a716-446655440000"',
-  'key: sha256-abcdEF0123456789ghijKLMN/opqrstuvwxyz+AB==',
-  'key: ubuntu-22-node-20-cache',
-  'password: string',
-  'token = getToken()',
+  'git show 3f2a9c7e1b4d8f0a6c5e2b9d7a1f4c8e0b3d6a9f',
   'password = input.password',
-  'export API_KEY=$API_KEY',
-  'PORT=3000',
-  'DATABASE_URL=postgres://localhost:5432/app',
-  '  name: web-app',
+  'token = getToken()',
+  'name: web-app',
   '  image: "nginx:1.25"',
   '    cache_ttl: 3600',
   '  - run: npm ci',
+  'export API_KEY=$API_KEY',
+  'export DB_PASSWORD=$DB_PASS',
+  'export DB_PASSWORD=${DB_PASS}',
+  'export DB_PASSWORD=$(cat x)',
+  'export DB_PASSWORD="${DB_PASS}"',
+  'export DB_PASSWORD=<your password>',
+  'Set API_KEY=<your key> before you start',
+  'echo set OMC_KEYWORD_QUESTION_GATE=1 node run.mjs',
+  'export MAX_TOKENS=4096',
+  'const MAX_TOKENS=4096;',
+  'docker run -e MAX_TOKENS=4096 -e TOKEN_LIMIT=1 img',
+  'export KEY_COUNT=12',
+  'export TOKEN_TTL=3600',
+  'export SESSION_TIMEOUT=30000',
+  'echo KEYS=',
+  'echo DB_PASSWORD=',
+  'PORT=3000',
+  'DATABASE_URL=postgres://localhost:5432/app',
   'LOG_LEVEL=info',
   'API_URL=https://api.example.com',
   'def load(path):',
   '    return json.load(f)',
   'const x = <Button onClick={() => go(1)} />;',
   'export const handler = async (event) => ({ statusCode: 200 });',
-  'git show 3f2a9c7e1b4d8f0a6c5e2b9d7a1f4c8e0b3d6a9f',
-  'credentials: Credentials,',
-  'export MAX_TOKENS=4096',
-  'const MAX_TOKENS=4096;',
-  'docker run -e MAX_TOKENS=4096 -e TOKEN_LIMIT=1 img',
-  'Set API_KEY=<your key> before you start',
-  'echo set OMC_KEYWORD_QUESTION_GATE=1 node run.mjs',
-  'export KEY_COUNT=12',
-  'export TOKEN_TTL=3600',
-  'export SESSION_TIMEOUT=30000',
-  'export DB_PASSWORD=$DB_PASS',
-  'export DB_PASSWORD=${DB_PASS}',
-  'export DB_PASSWORD=process.env.DB_PASSWORD',
-  'export DB_PASSWORD={config.pw}',
-  'export DB_PASSWORD=<your password>',
-  'export API_KEY=`cat key`',
-  'export API_KEY=12345',
-  'PASS=0',
-  'export DB_PASSWORD=abc;',
-  'echo KEY=VALUE output',
-  'export OMC_SERVE_TOKEN=...',
-  'it prints OMC_SECRETS_HELPER=1. Only',
 ];
 
-describe('masking of credential assignments (rounds 6203a, 6203b, 6203c)', () => {
+describe('masking of credential assignments', () => {
   it.each(MASK)('masks %s', (input, output) => {
     expect(maskHighConfidenceSecrets(input)).toBe(output);
   });
@@ -128,9 +125,9 @@ describe('masking of credential assignments (rounds 6203a, 6203b, 6203c)', () =>
     expect(maskHighConfidenceSecrets('KEYS=')).toBe('KEYS=');
   });
 
-  it('masks a quoted password of 8 MB without a stack overflow', () => {
-    const text = `password="${'a'.repeat(8e6)}1"`;
-    expect(maskHighConfidenceSecrets(text)).toBe('password="***"');
+  it('masks a quoted uppercase password of 8 MB without a stack overflow', () => {
+    const text = `DB_PASSWORD="${'a'.repeat(8e6)}1"`;
+    expect(maskHighConfidenceSecrets(text)).toBe('DB_PASSWORD=***');
   });
 
   it('masks a 128 KB line in under a second', () => {
@@ -139,6 +136,15 @@ describe('masking of credential assignments (rounds 6203a, 6203b, 6203c)', () =>
     const out = maskHighConfidenceSecrets(text);
     expect(Date.now() - started).toBeLessThan(1000);
     expect(out).toBe('DB_PASSWORD=***');
+  });
+
+  it('scans 1 MB of key:; input and KEY= input in under 100 ms', () => {
+    const colons = 'key:'.repeat(1e5) + ';'.repeat(1e5);
+    const assigns = 'KEY='.repeat(2e5);
+    const started = Date.now();
+    expect(maskHighConfidenceSecrets(colons)).toBe(colons);
+    expect(maskHighConfidenceSecrets(assigns)).toBe('KEY=***');
+    expect(Date.now() - started).toBeLessThan(100);
   });
 
   it('scans 1 MB of ordinary code in under 100 ms', () => {
@@ -150,8 +156,8 @@ describe('masking of credential assignments (rounds 6203a, 6203b, 6203c)', () =>
   });
 });
 
-// Round 6203b: the write refusal compares lines after trimming and without a trailing comma or semicolon; OMC_REDACT_TOOL_OUTPUT=0 turns it off.
-// Round 6203c: a new line that starts with the masked form of a file line (`DB_PASSWORD=*** # db`) is refused too.
+// The write refusal compares lines after trimming and without a trailing comma or semicolon; OMC_REDACT_TOOL_OUTPUT=0 turns it off.
+// A new line that starts with the masked form of a file line (`DB_PASSWORD=*** # db`) is refused too.
 describe('refusal of a write that repeats a masked line', () => {
   let dir;
   let envFile;
