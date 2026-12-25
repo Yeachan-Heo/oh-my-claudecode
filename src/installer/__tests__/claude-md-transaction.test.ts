@@ -45,7 +45,7 @@ describe('CLAUDE.md transactions', () => {
     const { root, source } = fixture();
     const result = executeClaudeMdTransaction({ mode: 'local', root, source, sourceRoot: join(root, 'plugin'), version: '4.6.7' });
     expect(result.ok).toBe(true);
-    expect(readFileSync(join(root, 'CLAUDE.md'), 'utf8')).toBe('<!-- OMC:START -->\n<!-- OMC:VERSION:4.6.7 -->\n# canonical\n<!-- OMC:END -->\n');
+    expect(readFileSync(join(root, 'CLAUDE.md'), 'utf8')).toMatch(/^<!-- OMC:START -->\n<!-- OMC:DIGEST:[0-9a-f]{64} -->\n<!-- OMC:VERSION:4.6.7 -->\n# canonical\n<!-- OMC:END -->\n$/);
   });
 
   it('replaces a stale version marker in the existing managed block and keeps user notes', () => {
@@ -85,7 +85,7 @@ describe('CLAUDE.md transactions', () => {
     writeFileSync(source, '<!-- OMC:START -->\n<!-- OMC:VERSION:4.0.0 -->\n# canonical\n<!-- OMC:END -->\n');
     const result = executeClaudeMdTransaction({ mode: 'local', root, source, sourceRoot: join(root, 'plugin'), version: '4.6.7' });
     expect(result.ok).toBe(true);
-    expect(readFileSync(join(root, 'CLAUDE.md'), 'utf8')).toBe('<!-- OMC:START -->\n<!-- OMC:VERSION:4.6.7 -->\n# canonical\n<!-- OMC:END -->\n');
+    expect(readFileSync(join(root, 'CLAUDE.md'), 'utf8')).toMatch(/^<!-- OMC:START -->\n<!-- OMC:DIGEST:[0-9a-f]{64} -->\n<!-- OMC:VERSION:4.6.7 -->\n# canonical\n<!-- OMC:END -->\n$/);
   });
 
   it('keeps the canonical missing-marker diagnostic compatible', () => {
