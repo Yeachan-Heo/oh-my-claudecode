@@ -1036,11 +1036,14 @@ export interface CheckpointChange {
   readonly path: string;
 }
 
-/** Paths that differ between a checkpoint and the current worktree, untracked non-ignored files included. */
+/**
+ * Paths that differ between a checkpoint and the current worktree, untracked non-ignored files included. Untracked secrets are left
+ * out, as in an automatic point, so a diff never writes their content into the object store.
+ */
 export function diffCheckpoint(cwd: string, checkpointId: string, options: { shadowFallback?: boolean } = {}): CheckpointChange[] {
   const repo = resolveRepo(cwd, options.shadowFallback === true);
   const full = resolveCheckpoint(repo, checkpointId);
-  const tree = snapshotTree(repo);
+  const tree = snapshotTree(repo, [], "skip", false, true);
   // Compare the checkpoint's commit with the tree of the current worktree; -z keeps unusual names byte for byte.
   const fields = gitBytes(repo, ["diff-tree", "-r", "-z", "--name-status", "--no-renames", full, tree])
     .toString("utf8")
