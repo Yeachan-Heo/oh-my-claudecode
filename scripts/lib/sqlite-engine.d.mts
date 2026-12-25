@@ -1,0 +1,20 @@
+/** Types of sqlite-engine.mjs (the TypeScript sources import it). */
+
+import type { Database } from 'better-sqlite3';
+
+/**
+ * The engine of this process. `Database` is the constructor, or null when no engine has FTS5. The instances take the
+ * better-sqlite3 surface the stores use (prepare, exec, pragma, transaction, close); `transaction` is a callable with
+ * `deferred`, `immediate` and `exclusive` variants, as in better-sqlite3. `reason` is the better-sqlite3 problem for the user
+ * (null when better-sqlite3 works), and the reason the stores are off when `Database` is null.
+ */
+export interface SqliteEngine {
+  Database: (new (path: string) => Database) | null;
+  engine: 'better-sqlite3' | 'node:sqlite' | null;
+  reason: string | null;
+}
+
+export function loadSqliteEngine(): SqliteEngine;
+
+/** The SQLite error code (`SQLITE_CORRUPT`, `SQLITE_NOTADB`, `SQLITE_BUSY`) of an error, or '' when it names none. */
+export function sqliteErrorCode(error: unknown): string;

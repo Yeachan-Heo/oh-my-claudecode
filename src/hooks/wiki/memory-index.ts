@@ -1183,7 +1183,7 @@ function vectorsFor(
 
 /**
  * Search wiki pages through the index. Returns null when the index cannot be
- * used (no better-sqlite3 binding or no FTS5); the caller then keeps the
+ * used (no SQLite engine with FTS5); the caller then keeps the
  * keyword search, and the one-line warning is printed once per process.
  * With OMC_EMBED_URL set, BM25 and cosine rankings are fused by reciprocal rank.
  */
