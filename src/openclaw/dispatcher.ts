@@ -136,7 +136,8 @@ export async function wakeGateway(
 
 /**
  * A value made only of these characters is inserted as it is. Every other value
- * is shell-escaped and inserted as one word, as on origin/dev.
+ * is shell-escaped and inserted as one word. The first character cannot be `-`,
+ * so a value is never read as an option.
  */
 const PLAIN_VALUE = /^[A-Za-z0-9_./:@][A-Za-z0-9_./:@-]*$/;
 
