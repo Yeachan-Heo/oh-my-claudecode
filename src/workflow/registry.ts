@@ -154,6 +154,7 @@ const SKILL_ENTRIES: readonly WorkflowEntry[] = [
   // Internal lanes / optional modules (not Tier-0 public workflows)
   entry({ name: 'team', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, internalOnly: true, notes: 'Optional coordinated execution; an implementation detail of execute.' }),
   entry({ name: 'research', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, internalOnly: true, notes: 'Optional research lane absorbing deep-dive/sciomc/autoresearch.' }),
+  entry({ name: 'undo', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Restores agent changes from automatic checkpoints; a whole-tree rollback runs only after the user confirms.' }),
 
   // Retired in 5.0.0 under the major-version carve-out (policy.isMajorBoundaryRemoval).
   // The following names were removed outright rather than kept as aliases:
