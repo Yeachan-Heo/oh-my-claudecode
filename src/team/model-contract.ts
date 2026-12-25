@@ -938,6 +938,8 @@ const CLAUDE_WORKER_ENV_ALLOWLIST = [
   'CLAUDE_CONFIG_DIR',
   'CLAUDE_SECURESTORAGE_CONFIG_DIR',
   'CLAUDE_CODE_EFFORT_LEVEL',
+  // The loopback proxy of --headroom: a Claude worker of that session treats it as its own proxy, not a foreign provider, with or without the pool.
+  'OMC_PROXY_TRANSPARENT',
 ] as const;
 
 // The account session of the lead (the keys that provider-accounts-launch adds to its settings file; ANTHROPIC_BASE_URL is in the shared list):
@@ -948,7 +950,6 @@ const ACCOUNT_SESSION_ENV_ALLOWLIST = [
   'ANTHROPIC_CUSTOM_HEADERS',
   'OMC_ACCOUNT_POOL',
   'OMC_ALLOW_LOOPBACK_PROXY_PORT',
-  'OMC_PROXY_TRANSPARENT',
   'OMC_ACCOUNTS_STATE_DIR',
   'OMC_ACCOUNTS_PROFILE',
   'OMC_ACCOUNTS_GUARD',
