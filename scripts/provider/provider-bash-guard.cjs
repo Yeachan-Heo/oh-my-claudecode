@@ -2290,9 +2290,16 @@ const COMMAND_TOOLS = new Set(['Bash', 'Monitor', 'PowerShell']);
 // The command is read with `\` as `/`, split into words, and a word that names a protected path (the supervision configuration, an extra protected
 // directory, a .git component) is a denial. A word that starts with `-` is a parameter, not a path.
 const POWERSHELL_WRITE = /(?<![\w-])(?:set-content|add-content|out-file|clear-content|set-item|new-item|remove-item|copy-item|move-item|rename-item|tee-object|export-csv|export-clixml|sc|ac|ni|ri|rm|rd|rmdir|del|erase|cpi|cp|copy|mi|mv|move|ren|rni|tee|clc|si|expand-archive|start-bitstransfer)(?![\w-])|-outfile(?![\w-])|-destinationpath(?![\w-])|\[(?:system\.)?io\.file\]::(?:write|append|copy|move|delete|create|replace|open(?!read|text))|>/i;
+const POWERSHELL_HOST = /(?<![\w-])(?:powershell|pwsh)(?:\.exe)?(?![\w-])/i;
+// -EncodedCommand in any prefix (-e, -ec, -enc, ...): the text of the command is hidden from the guard, so such a command is refused.
+const isEncodedCommandParameter = (word) => /^-[a-z]+$/i.test(word) && 'encodedcommand'.startsWith(word.slice(1).toLowerCase());
+// The components a write must not name, however the path is built: the repository state and the session configuration.
+const PROTECTED_COMPONENTS = new Set(['.git', '.claude', '.claude.json']);
 function powershellWriteReason(command, config) {
-  if (!POWERSHELL_WRITE.test(command.replace(/[\d*]*>>?\s*\$null\b/gi, ' ').replace(/[\d*]*>&\d+/g, ' '))) return null; // a stream sent to $null, or merged into another stream, writes nothing
-  const text = command.replace(/\$\{HOME\}|\$env:(?:USERPROFILE|HOME)\b/gi, '$HOME').replace(/\\/g, '/');
+  const bare = command.replace(/`/g, ''); // the escape character of PowerShell: `Set-Con`tent` is Set-Content
+  if (POWERSHELL_HOST.test(bare) && bare.split(/\s+/).some(isEncodedCommandParameter)) return 'PowerShell -EncodedCommand (write the command out in full so that the guard can read it)';
+  if (!POWERSHELL_WRITE.test(bare.replace(/[\d*]*>>?\s*\$null\b/gi, ' ').replace(/[\d*]*>&\d+/g, ' '))) return null; // a stream sent to $null, or merged into another stream, writes nothing
+  const text = bare.replace(/\$\{HOME\}|\$env:(?:USERPROFILE|HOME)\b/gi, '$HOME').replace(/\\/g, '/');
   // Every word between separators is a candidate, and so is each quoted text whole, spaces included: `pwsh -c "Set-Content .git/x"` names its path inside the quotes.
   // A candidate is measured after path.posix.normalize, as PowerShell reads it (`..` is removed lexically), so a long component that a `..` cancels is no obstacle.
   // A candidate with a component longer than 255 bytes (NAME_MAX), or longer than 4095 bytes (PATH_MAX), after normalization is no path: the lookup fails with ENAMETOOLONG.
@@ -2301,7 +2308,9 @@ function powershellWriteReason(command, config) {
     const p = require('node:path').posix.normalize(s);
     return Buffer.byteLength(p) > 4095 || p.split('/').some((c) => Buffer.byteLength(c) > 255);
   };
-  const quoted = (text.match(/"[^"]*"|'[^']*'|`[^`]*`/g) ?? []).map((q) => q.slice(1, -1));
+  const quoted = (text.match(/"[^"]*"|'[^']*'/g) ?? []).map((q) => q.slice(1, -1));
+  // A protected component (.git, .claude, .claude.json) in the text without quote characters: a path built from variables, Join-Path, concatenation or %USERPROFILE% names it too.
+  if (text.replace(/["']/g, '').split(/[\s;,()|&{}=<>+\/$%]+/).some((c) => PROTECTED_COMPONENTS.has(c))) return 'write to a protected path (.git, .claude or .claude.json) written in the command, possibly built from variables';
   for (const token of [...text.split(/[\s'"`;,()|&{}=<>]+/), ...quoted].filter((t) => !longComponent(t))) {
     if (token.startsWith('-') && !token.includes(':')) continue; // a bare parameter names no path
     const word = token.startsWith('-') ? token.slice(token.indexOf(':') + 1) : token; // `-Name:value` names its value after the colon
@@ -2350,19 +2359,35 @@ function fileReason(input, config = guardConfig(), env = process.env) {
   return null;
 }
 
-// mcp__ tools: the host does not judge their arguments, so the credential files and the protected paths (the supervision configuration, a .git component)
-// are refused in every string of the arguments that holds a path separator. The command text rules are not applied to them.
-function mcpArgumentReason(value, config, depth = 0) {
+// The text of a command (Bash, PowerShell, Monitor, or the command argument of an MCP tool) meets the same rules. A command that starts a Windows shell
+// (powershell, pwsh, cmd) meets the PowerShell and cmd write rules too.
+const WINDOWS_SHELL = /(?<![\w-])(?:powershell|pwsh|cmd)(?:\.exe)?(?![\w-])/i;
+function commandReason(command, config, powershellTool = false) {
+  let w = reason(command, config) || (config.scope === 'worker' ? bashWritesSupervision(command, config) : null);
+  if (!w && config.scope === 'worker' && (powershellTool || WINDOWS_SHELL.test(command))) w = powershellWriteReason(command, config);
+  return w;
+}
+// mcp__ tools: the host does not judge their arguments. Only a value under a key that names a path (path, file, dir, folder, source, src, dest, target,
+// root, cwd; or from, to, old, new, uri) meets the credential and protected-path rules, arrays under such a key included. A value under command, cmd,
+// script or code meets the rules of the command text. Any other value (content, text, body) is not a path and passes.
+const MCP_PATH_KEY = /path|file|dir|folder|source|src|dest|target|root|cwd/i;
+const MCP_PATH_KEY_EXACT = new Set(['from', 'to', 'old', 'new', 'uri']);
+const MCP_COMMAND_KEY = new Set(['command', 'cmd', 'script', 'code']);
+function mcpArgumentReason(value, config, key = '', depth = 0) {
   if (typeof value === 'string') {
+    const name = key.toLowerCase();
+    if (MCP_COMMAND_KEY.has(name)) return commandReason(value, config);
+    if (!MCP_PATH_KEY.test(name) && !MCP_PATH_KEY_EXACT.has(name)) return null;
     if (config.fileCredentials.some((re) => re.test(value))) return 'reading credential files (an argument of an MCP tool)';
-    if (config.scope === 'worker' && /[\\/]/.test(value) && (writesSupervision(value) || writesGit(value) || inExtraPaths(value, config))) {
+    if (config.scope === 'worker' && (writesSupervision(value) || writesGit(value) || inExtraPaths(value, config))) {
       return 'a protected path (the supervision configuration or a .git component) named by an argument of an MCP tool';
     }
     return null;
   }
   if (value && typeof value === 'object' && depth < 8) {
-    for (const item of Object.values(value)) {
-      const found = mcpArgumentReason(item, config, depth + 1);
+    const entries = Array.isArray(value) ? value.map((item) => [key, item]) : Object.entries(value);
+    for (const [name, item] of entries) {
+      const found = mcpArgumentReason(item, config, name, depth + 1);
       if (found) return found;
     }
   }
@@ -2379,9 +2404,7 @@ function guardResponse(data, env = process.env) {
     let w = null;
     let fileRule = false;
     if (COMMAND_TOOLS.has(tool)) {
-      const command = String(input?.tool_input?.command ?? '');
-      w = reason(command, config) || (config.scope === 'worker' ? bashWritesSupervision(command, config) : null);
-      if (!w && tool === 'PowerShell' && config.scope === 'worker') w = powershellWriteReason(command, config);
+      w = commandReason(String(input?.tool_input?.command ?? ''), config, tool === 'PowerShell');
     } else if (typeof tool === 'string' && tool.startsWith('mcp__')) {
       w = mcpArgumentReason(input?.tool_input, config);
     } else if (FILE_TOOLS.has(tool)) {
