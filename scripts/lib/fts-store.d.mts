@@ -153,7 +153,7 @@ export function replaceSource(store: FtsStore | null, entry: AddEntry): AddResul
 /** Chunks matching the query, best first; [] for an empty query, a null store or a damaged index. */
 export function search(store: FtsStore | null, query: string, options?: SearchOptions): SearchHit[];
 
-/** The newest sources of one session (null matches sources stored without one), newest first; [] for a null store. */
+/** The newest sources of one session that the main agent stored (a subagent's are left out; null matches sources stored without one), newest first; [] for a null store. */
 export function listSources(
   store: FtsStore | null,
   options?: { session?: string | null; limit?: number },

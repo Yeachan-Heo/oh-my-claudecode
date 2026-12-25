@@ -2,12 +2,29 @@
  * `omc compress stats` - the bytes saved by the tool-result compression, read from the savings log that the PostToolUse hook writes
  * under OMC_COMPRESS_OUTPUT. `omc compress simulate <file>` - what the cut would save on a file; it writes nothing.
  *
+ * `omc compress rules validate`, `rules explain <command>` and `trust` - the rules file of the tool-result compression
+ * (scripts/lib/compress-rules.mjs): `rules validate` checks the user file and the project file (exit 1 on the first error),
+ * `rules explain` prints the rule that a Bash command matches, as the hook applies it, and `trust` stores the sha256 of the
+ * project file, so its rules apply.
+ *
  * A percentage is the byte ratio of the tool results. Tokens are bytes / 4 and approximate; the saving on the bill is smaller.
  */
 
 import { Buffer } from 'node:buffer';
-import { getOmcRoot, resolveSessionStateAnchor } from '../../lib/worktree-paths.js';
+import { existsSync } from 'node:fs';
+import { createInterface } from 'readline/promises';
+import { getGitTopLevel, getOmcRoot, getWorktreeRoot, resolveSessionStateAnchor } from '../../lib/worktree-paths.js';
 import { readSavingsRows, savingsLogPath, type SavingsRow } from '../../../scripts/lib/compress-savings-log.mjs';
+import {
+  findCompressRule,
+  hashText,
+  loadCompressRules,
+  parseRulesText,
+  readRulesFile,
+  ruleFilePaths,
+  trustRuleFile,
+  type RuleFilePaths,
+} from '../../../scripts/lib/compress-rules.mjs';
 import { readRegularFile } from '../../../scripts/lib/regular-file.mjs';
 import {
   COMPRESS_MIN_INPUT_BYTES,
@@ -220,4 +237,111 @@ export function compressSimulateCommand(file: string, options: CompressSimulateO
   lines.push('nothing was written: this is a dry run', NOTE);
   console.log(lines.join('\n'));
   return 0;
+}
+
+export interface CompressCommandOptions {
+  /** The project directory; the working directory when omitted. */
+  cwd?: string;
+}
+
+// The rules file of a call is the one the hook reads (scripts/lib/state-root.mjs resolveDistStateRoot): the git toplevel of the
+// directory under OMC_STATE_DIR, else its worktree root, which is the superproject of a submodule. A call from a subdirectory
+// finds the file of the root.
+function pathsFor(options: CompressCommandOptions): RuleFilePaths {
+  const cwd = options.cwd ?? process.cwd();
+  const root = process.env.OMC_STATE_DIR ? getGitTopLevel(cwd) : getWorktreeRoot(cwd);
+  return ruleFilePaths({ stateRoot: getOmcRoot(root ?? cwd) });
+}
+
+/** `omc compress rules validate`: checks each rules file that exists. Returns 1 when one does not check. */
+export function compressRulesValidateCommand(options: CompressCommandOptions = {}): number {
+  const paths = pathsFor(options);
+  const files: Array<[string | null, 'user' | 'project']> = [[paths.user, 'user'], [paths.project, 'project']];
+  let present = 0;
+  let failed = false;
+  for (const [file, source] of files) {
+    if (file === null || !existsSync(file)) continue;
+    present++;
+    try {
+      console.log(`${file}: ${readRulesFile(file, source).length} rule(s) valid`);
+    } catch (error) {
+      console.error(`[omc compress] ${error instanceof Error ? error.message : String(error)}`);
+      failed = true;
+    }
+  }
+  if (present === 0) console.log('[omc compress] no rules file: none of the user or project file exists');
+  return failed ? 1 : 0;
+}
+
+/** `omc compress rules explain <command>`: prints the rule that a Bash command matches. Returns 0; a missing match is not an error. */
+export function compressRulesExplainCommand(command: string, options: CompressCommandOptions = {}): number {
+  const { rules, notices } = loadCompressRules(pathsFor(options));
+  for (const notice of notices) console.log(notice);
+  const rule = findCompressRule(rules, { tool: 'Bash', command });
+  if (!rule) {
+    console.log(`no rule matches "${command}"; the command filters and the generic compressor apply`);
+    return 0;
+  }
+  const action = rule.passthrough ? 'passthrough (result unchanged)' : `chain ${rule.chain.map((item) => item.label).join(', ')}`;
+  console.log(`${rule.id} (${rule.file}): ${action}`);
+  return 0;
+}
+
+export interface CompressTrustOptions extends CompressCommandOptions {
+  /** Whether the command runs in a terminal (stdin and stdout). The default checks it; tests set it. */
+  interactive?: boolean;
+  /** Reads the answer to the question. The default reads one line from the terminal with readline/promises; tests set it. */
+  answer?: () => string | Promise<string>;
+}
+
+// Reads one line from the terminal through readline/promises, as `omc ssh add --trust-host` reads its confirmation. A closed
+// input answers with an empty line, so the command does not wait for a line that cannot come.
+async function readTerminalLine(): Promise<string> {
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    const closed = new Promise<string>((resolveClosed) => {
+      rl.once('close', () => resolveClosed(''));
+    });
+    return await Promise.race([rl.question(''), closed]);
+  } finally {
+    rl.close();
+  }
+}
+
+/**
+ * `omc compress trust`: shows the rules of the project rules file and trusts the file as it is now, after a yes typed in an
+ * interactive terminal. Returns 1 when the file is missing or does not check, when there is no terminal, or when the answer is not yes.
+ */
+export async function compressTrustCommand(options: CompressTrustOptions = {}): Promise<number> {
+  const paths = pathsFor(options);
+  const project = paths.project;
+  if (project === null || !existsSync(project)) {
+    console.error(`[omc compress] no project rules file at ${project ?? '(no state root)'}`);
+    return 1;
+  }
+  const interactive = options.interactive ?? (process.stdin.isTTY === true && process.stdout.isTTY === true);
+  if (!interactive) {
+    console.error('[omc compress] trust needs an interactive terminal: run omc compress trust in one, read the rules it shows, then type yes');
+    return 1;
+  }
+  try {
+    const text = readRegularFile(project);
+    parseRulesText(text, { source: 'project', file: project });
+    const sha256 = hashText(text);
+    console.log(`Project rules file ${project} (sha256 ${sha256}):`);
+    // JSON.stringify escapes control characters, so a rule cannot hide text from the reader with terminal escapes.
+    for (const rule of JSON.parse(text).rules) console.log(`  ${JSON.stringify(rule)}`);
+    console.log('These rules change the tool results the model reads in this project. Type yes to trust them:');
+    const answer = await (options.answer ?? readTerminalLine)();
+    if (answer.trim() !== 'yes') {
+      console.error('[omc compress] not trusted: the answer was not yes');
+      return 1;
+    }
+    trustRuleFile(project, paths.trust, new Date(), sha256);
+    console.log(`trusted ${project} (sha256 ${sha256})`);
+    return 0;
+  } catch (error) {
+    console.error(`[omc compress] ${error instanceof Error ? error.message : String(error)}`);
+    return 1;
+  }
 }

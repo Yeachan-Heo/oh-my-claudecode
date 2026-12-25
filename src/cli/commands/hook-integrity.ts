@@ -7,8 +7,7 @@
 import { existsSync } from 'fs';
 import { dirname, join, resolve } from 'path';
 import { fileURLToPath } from 'url';
-import { resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
-import { readBaseline, storeBaseline, verifyHookIntegrity } from '../../../scripts/lib/hook-integrity.mjs';
+import { integrityStateDir, readBaseline, storeBaseline, verifyHookIntegrity } from '../../../scripts/lib/hook-integrity.mjs';
 
 export interface HookIntegrityOptions {
   /** Plugin root; CLAUDE_PLUGIN_ROOT, then the plugin root above this module (the built CLI sits in <plugin>/bridge), by default. */
@@ -51,14 +50,25 @@ function pluginRoot(options: HookIntegrityOptions): string | null {
 
 const NO_PLUGIN_ROOT = 'omc hook-integrity: no plugin root found (pass --root or set CLAUDE_PLUGIN_ROOT)';
 
-/** Runs `omc hook-integrity verify`. Returns 1 when a script is tampered, when nothing is listed, or when no root is found. */
-export async function hookIntegrityVerifyCommand(options: HookIntegrityOptions = {}): Promise<number> {
+/** The plugin root, or null after a message: no root is found, or the root is not an existing path (--root or CLAUDE_PLUGIN_ROOT). */
+function existingPluginRoot(options: HookIntegrityOptions): string | null {
   const root = pluginRoot(options);
   if (root === null) {
     console.error(NO_PLUGIN_ROOT);
-    return 1;
+    return null;
   }
-  const stateRoot = await resolveOmcStateRoot(root);
+  if (!existsSync(root)) {
+    console.error(`omc hook-integrity: plugin root does not exist: ${root}`);
+    return null;
+  }
+  return root;
+}
+
+/** Runs `omc hook-integrity verify`. Returns 1 when a script is tampered, when nothing is listed, or when no root is found. */
+export async function hookIntegrityVerifyCommand(options: HookIntegrityOptions = {}): Promise<number> {
+  const root = existingPluginRoot(options);
+  if (root === null) return 1;
+  const stateRoot = integrityStateDir();
   const entries = verifyHookIntegrity(root, stateRoot);
   if (options.json) {
     console.log(JSON.stringify(entries, null, 2));
@@ -80,12 +90,9 @@ export async function hookIntegrityVerifyCommand(options: HookIntegrityOptions =
  * directory without hooks.json (a standalone install) has no baseline whose file list it could keep, or when no root is found.
  */
 export async function hookIntegrityStoreCommand(options: HookIntegrityOptions = {}): Promise<number> {
-  const root = pluginRoot(options);
-  if (root === null) {
-    console.error(NO_PLUGIN_ROOT);
-    return 1;
-  }
-  const stateRoot = await resolveOmcStateRoot(root);
+  const root = existingPluginRoot(options);
+  if (root === null) return 1;
+  const stateRoot = integrityStateDir();
   // Without hooks.json the files come from the baseline being replaced; an empty list would store a baseline that checks nothing.
   const kept = existsSync(join(root, 'hooks', 'hooks.json'))
     ? undefined

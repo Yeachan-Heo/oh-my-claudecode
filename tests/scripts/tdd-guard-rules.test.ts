@@ -113,6 +113,12 @@ describe('TDD guard user rules: rules.json replaces the default field it names',
     expect(run.denied, `the directory gen is ignored; ${run.detail}`).toBe(false);
   });
 
+  it('a directory named by a testPaths glob is not guarded, as the files under it are not', () => {
+    writeRules(JSON.stringify({ testPaths: ['checks/**'] }));
+    const run = runHook('pre-tool-enforcer.mjs', { tool_name: 'mcp__plugin_oh-my-claudecode_t__ast_grep_replace', tool_input: { path: 'checks', pattern: 'a', rewrite: 'b', dryRun: false } }, TDD_ALWAYS);
+    expect(run.denied, `the directory checks holds tests; ${run.detail}`).toBe(false);
+  });
+
   it('the built-in test names still count as test edits when rules.json adds a glob to the default list', async () => {
     const { DEFAULT_TDD_RULES } = await import('../../scripts/lib/tdd-guard.mjs');
     writeRules(JSON.stringify({ testPaths: [...DEFAULT_TDD_RULES.testPaths, '**/checks/**'] }));

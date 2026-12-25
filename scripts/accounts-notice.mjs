@@ -7,7 +7,7 @@
 //   StopFailure: appends one row to accounts/failures.jsonl under the pool lock (worker_id from OMC_ACCOUNTS_WORKER_ID, set for a Claude
 //     worker of the pool) and returns only terminalSequence (a desktop notification
 //     and a bell, OSC 777 and OSC 9). Claude Code drops every other output of this event. A rate limit in a session without the gateway
-//     (no OMC_ACCOUNT_POOL marker) also writes accounts/notices/<session>.json: the next free account and the command that resumes the
+//     (no OMC_ACCOUNT_POOL marker, not a Claude pool worker) also writes accounts/notices/<session>.json and benches that account for 5 minutes: the next free account and the command that resumes the
 //     session there; the terminal sequence then carries that command in a window title (OSC 2).
 // Outside an account session (no OMC_ACCOUNTS_STATE_DIR) the script ends at once with no output. Only ids, reasons, error codes and times
 // are written or printed: no token, key, key path or label.
@@ -34,9 +34,6 @@ const ERROR_CODE_RE = /^[a-z_]{1,40}$/;
 const CURSOR_RE = /^\d{4}-\d{2}-\d{2}T[\d:.]{8,16}Z$/;
 const TERMINAL_TEXT = 'Account session stopped on an API error. Continue after the account reset.';
 const RESUME_TEXT = 'OMC: account limit reached, continue with the command in the status line';
-// A rate limit benches the account of the session for the first rung of the worker bench ladder (provider-worker.cjs LIMIT_BENCH_MS): the next
-// pick then never returns that account, and a second limit on the next one benches it too.
-const NOTICE_BENCH_MS = 5 * 60_000;
 
 const nonEmpty = (value) => (typeof value === 'string' && value.trim() !== '' ? value.trim() : null);
 
@@ -70,6 +67,13 @@ function sweepCursors(dir, keep) {
     } catch { /* raced with another session */ }
   }
 }
+
+// A notice older than this is not shown (the HUD drops it at the same age), so its file is removed by the next notice write.
+const NOTICE_MAX_AGE_MS = 3_600_000;
+// The account of a rate limit in a session without the gateway is benched for this long: the hook has no reset time, so the first rung of the worker
+// ladder (5 minutes, provider-worker.cjs LIMIT_BENCH_MS) is used. Until the account's own reset is known, the next choice must not offer it.
+const NOTICE_BENCH_MS = 5 * 60_000;
+const { ACCOUNT_REASONS } = require('./provider/lib/vocab.cjs');
 
 const GATEWAY_DOWN_TEXT = 'The account gateway is not running and could not be restarted.';
 // True when the last restart failed less than GATEWAY_RETRY_MS ago (the stamp file is written by the failed start).
@@ -116,36 +120,30 @@ function resumeCommandOf(profile, account, session, env) {
   return [...variables.map(([name, value]) => `${name}=${quote(value)}`), ...launch, ...tail].join(' ');
 }
 
+// Removes the notice files older than NOTICE_MAX_AGE_MS, except the one of `keep` (the notice just written).
+function sweepNotices(dir, keep) {
+  for (const name of readdirSync(dir)) {
+    if (name === keep) continue;
+    try {
+      if (Date.now() - statSync(join(dir, name)).mtimeMs > NOTICE_MAX_AGE_MS) rmSync(join(dir, name), { force: true });
+    } catch { /* raced with another session */ }
+  }
+}
+
 // The notice of a rate limit in a session without the gateway: one row with the account of the session, the next free account of the pool
-// (never that account) and the command that resumes the session there; next and command are null when no account is free. Written under
-// the pool lock. The gateway moves the requests itself, so the caller writes this only for a session without the gateway.
+// (never that account) and the command that resumes the session there; next and command are null when no account is free. Written without the
+// pool lock (one file per session, by temp file and rename: the terminal sequence that carries the command must not wait for the lock). The gateway
+// moves the requests itself, so the caller writes this only for a session without the gateway.
 function writeNotice(accounts, accountsDir, env, session, now) {
   const account = sessionAccount(readState(accountsDir), session, now).account;
   const profileName = nonEmpty(env.OMC_ACCOUNTS_PROFILE);
   let next = null;
-  let profile = null;
   if (profileName) {
     try {
-      profile = loadProfile(env, { name: profileName }).profile;
-    } catch {
-      // no usable pool for this profile: the notice names no account
-    }
-  }
-  if (profile !== null) {
-    // The account that hit the limit is benched before the pick: no gateway benches it here, so the pick would return it. A bench that does not land
-    // (a lock or a state write that fails) must not stop the pick, which avoids that account anyway.
-    if (account !== null) {
-      try {
-        accounts.markFailure(profile, env, { session, account, reason: 'rate_limit', resetAt: now + NOTICE_BENCH_MS, now });
-      } catch {
-        // the pick below still avoids the account
-      }
-    }
-    try {
-      const pick = accounts.next(profile, env, { session, avoid: account === null ? [] : [account], now });
+      const pick = accounts.next(loadProfile(env, { name: profileName }).profile, env, { session, avoid: account === null ? [] : [account], now });
       if (pick.ok) next = pick.account;
     } catch {
-      // the notice names no account
+      // no usable pool for this profile: the notice names no account
     }
   }
   const row = {
@@ -156,16 +154,25 @@ function writeNotice(accounts, accountsDir, env, session, now) {
     next,
     command: next === null ? null : resumeCommandOf(profileName, next, session, env),
   };
-  accounts.withAccountsLock(accountsDir, () => {
-    const dir = join(accountsDir, 'notices');
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const file = join(dir, `${session}.json`);
-    const tmp = `${file}.${process.pid}.tmp`;
-    writeFileSync(tmp, `${JSON.stringify(row)}\n`, { mode: 0o600 });
-    renameSync(tmp, file);
-    return true;
-  });
+  const dir = join(accountsDir, 'notices');
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const file = join(dir, `${session}.json`);
+  const tmp = `${file}.${process.pid}.tmp`;
+  writeFileSync(tmp, `${JSON.stringify(row)}\n`, { mode: 0o600 });
+  renameSync(tmp, file);
+  sweepNotices(dir, `${session}.json`);
   return row;
+}
+
+// Benches the account of a rate limit notice for NOTICE_BENCH_MS, unless a whole-account bench of the account already lasts NOTICE_BENCH_MS or more (a longer bench stays). Takes the
+// pool lock, so it runs after the terminal sequence is printed.
+function benchLimited(accounts, env, notice, session, now) {
+  const profileName = nonEmpty(env.OMC_ACCOUNTS_PROFILE);
+  if (!profileName || notice.account === null) return;
+  const { profile } = loadProfile(env, { name: profileName });
+  const found = accounts.status(profile, env, { now }).accounts.find((item) => item.id === notice.account);
+  if (found && found.benched.some((bench) => bench.model === null && bench.reset >= now + NOTICE_BENCH_MS)) return;
+  accounts.markFailure(profile, env, { session, account: notice.account, reason: ACCOUNT_REASONS.RATE_LIMIT, resetAt: now + NOTICE_BENCH_MS, now });
 }
 
 // The terminal sequences of the StopFailure output: OSC 777 (Ghostty, Warp), OSC 9 (iTerm2, WezTerm) and BEL. Without a resume command the
@@ -198,7 +205,8 @@ function main() {
   if (event === 'StopFailure') {
     const row = failureRow(data, env, session, now);
     let notice = null;
-    // A pool worker (OMC_ACCOUNTS_WORKER_ID) is resumed by its wrapper, which benches the account itself: a command from here would start a second run.
+    // A Claude pool worker (OMC_ACCOUNTS_WORKER_ID) has no user to show a notice to: its rows go to failures.jsonl and provider-worker.cjs resumes it,
+    // benching the account itself. A command from here would start a second run.
     if (data.error === 'rate_limit' && !nonEmpty(env.OMC_ACCOUNT_POOL) && !nonEmpty(env.OMC_ACCOUNTS_WORKER_ID)) {
       try {
         notice = writeNotice(accounts, accountsDir, env, session, now);
@@ -206,8 +214,15 @@ function main() {
         // the terminal sequence goes out without the command
       }
     }
-    // The terminal sequence is printed before the row: the row waits for the pool lock, which may take longer than the hook timeout.
+    // The terminal sequence is printed before the lock is taken: the bench and the row wait for the pool lock, which may take longer than the hook timeout.
     process.stdout.write(`${JSON.stringify({ terminalSequence: terminalSequence(notice?.command ?? null) })}\n`);
+    if (notice) {
+      try {
+        benchLimited(accounts, env, notice, session, now);
+      } catch {
+        // the bench is not written: the next choice may offer the account once more
+      }
+    }
     try {
       accounts.withAccountsLock(accountsDir, () => {
         accounts.appendFailure(accountsDir, row);
