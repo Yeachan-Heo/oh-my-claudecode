@@ -197,10 +197,13 @@ describe('run.cjs Windows/protocol stdio contract (#3920)', () => {
       .sort();
     expect(commands).toEqual([
       'instructions-loaded-journal.mjs',
+      'observation-capture.mjs',
+      'pending-ask.mjs',
       'post-tool-rules-injector.mjs',
       'post-tool-use-failure.mjs',
       'project-memory-posttool.mjs',
       'subagent-tracker.mjs',
+      'text-toolcall-guard.mjs',
     ]);
   });
   it('fail-opens inside a 1s declared budget without requiring cold-start completion', () => {

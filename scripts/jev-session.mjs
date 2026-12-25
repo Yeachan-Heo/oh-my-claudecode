@@ -46,7 +46,7 @@ import { join, resolve } from 'node:path';
 import { maskSecrets } from './lib/jev-mask.mjs';
 import { PRIVATE_PATH_MARKER as SHARED_PATH_MARKER, privatePathMask as sharedPrivatePathMask } from './lib/jev-private-paths.mjs';
 import { capEffort, decideRoutingFromAnswers, getModelRoutingQuestions, parseUseMarker, resolveMaxEffort, ROUTING_TIERS } from './lib/jev-routing.mjs';
-import { recordJevShadow, setJevHookContext } from './lib/jev-shadow.mjs';
+import { recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { jevSessionStrict, resolveJevLogDir, resolveJevLogMaxBytes, rotateJevLog } from './jev-resolve.mjs';
 import { countSessions, poolEnabled, releaseSession, reserveSession, sessionLimit } from './lib/jev-pool.mjs';
 import { appendRegularFile, readRegularFile } from './lib/regular-file.mjs';
@@ -58,8 +58,7 @@ const ROLES = ['coordinator', 'worker'];
 const BRIEF_MAX_BYTES = 400_000;
 const MODES = ['shadow', 'active', 'off'];
 
-// The user's own private paths (OMC_JEV_COMPACT_PRIVATE_PATHS, comma separated; a leading ~ also as the expanded home path), as the compaction module
-// treats them for its own text. A match is replaced with the marker; the pattern is linear (no run of slashes is entered in its middle). Without an
+// The user's own private paths (OMC_JEV_COMPACT_PRIVATE_PATHS, comma separated; a leading ~ also as the expanded home path), as the Jev points treat them. A match is replaced with the marker; the pattern is linear (no run of slashes is entered in its middle). Without an
 // entry there is no function.
 const PRIVATE_PATH_MARKER = "[private path]";
 function privatePathMask(env) {
@@ -328,6 +327,7 @@ async function launch(argv, env, held) {
     process.env.OMC_JEV = `${POINT}:active`;
     try {
       await setJevHookContext({ session_id: env.CLAUDE_CODE_SESSION_ID, cwd: hidePaths(cwd), agent_type: 'jev-session' }); // the directory goes to the rows of shadow.jsonl, through the shared private path mask
+      setJevSessionId(env.CLAUDE_CODE_SESSION_ID); // the off-record gate of the query reads the session id set here
       decision = decideSession({ brief, name: args.name, role: args.role, env });
     } catch (error) { decision = { degraded: true, asked: false, source: {}, reason: `error: ${String(error?.message || error).slice(0, 120)}` }; }
     finally { if (previous === undefined) delete process.env.OMC_JEV; else process.env.OMC_JEV = previous; }

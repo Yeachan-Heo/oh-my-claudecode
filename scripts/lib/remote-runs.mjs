@@ -3,11 +3,11 @@
 // the permission ceiling and the run slots of each grant. scripts/remote-serve.mjs and `omc remote` both use it.
 // The files live in the OMC config root, the same root as getGlobalOmcConfigRoot() in src/utils/paths.ts.
 
-import { execFileSync } from 'child_process';
 import { randomUUID } from 'crypto';
 import { closeSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'fs';
 import { homedir } from 'os';
 import { isAbsolute, join, relative, sep } from 'path';
+import { compareStartIdentity, recordedStartIdentity } from './state-lock.mjs';
 
 /** Run slots per grant. A run holds one slot until it settles. */
 export const REMOTE_SLOT_LIMIT = 16;
@@ -114,30 +114,22 @@ export function pidAlive(pid) {
   }
 }
 
-/** The start time of a process, so a pid that was reused by another process is not taken for the runner. Null when unknown. */
-export function processStart(pid) {
-  if (process.platform === 'win32') return null;
-  if (process.platform === 'linux') {
-    try {
-      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
-      // Field 22 is the start time; the fields after the command name start at its closing parenthesis.
-      return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19] ?? null;
-    } catch {
-      return null;
-    }
-  }
-  try {
-    return execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() || null;
-  } catch {
-    return null;
-  }
+/**
+ * How the run of a slot record stands now: 'gone' (its pid is not alive), 'same' (it is the process that wrote the record),
+ * 'other' (its pid belongs to another process now) or 'unknown' (no start identity was recorded, or none is readable now).
+ */
+function runIdentity(record) {
+  if (!pidAlive(record.pid)) return 'gone';
+  return compareStartIdentity(record.pid, record.pidStart);
 }
 
-/** Whether the run of a slot record is still alive: its pid runs, and it is still the process that wrote the record. */
+/**
+ * A run holds its slot while it is the process that wrote the record, and also while its identity cannot be checked: its pid
+ * may still be that run, so the slot is not freed. Such a run is never signalled by a revoke; it is reported instead.
+ */
 function runnerAlive(record) {
-  if (!pidAlive(record.pid)) return false;
-  if (record.pidStart === undefined || record.pidStart === null) return true;
-  return processStart(record.pid) === record.pidStart;
+  const identity = runIdentity(record);
+  return identity === 'same' || identity === 'unknown';
 }
 
 function runsDir(grant) {
@@ -287,6 +279,16 @@ function takeTakeoverLock(dir, deadline) {
   }
 }
 
+/** The start identity of this run's pid, read a few times since a read can fail transiently. Null when it cannot be read. */
+function ownStartIdentity(pid) {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const identity = recordedStartIdentity(pid);
+    if (identity !== null) return identity;
+    sleepSync(100);
+  }
+  return null;
+}
+
 /**
  * Takes the first free slot of the grant and writes `record` into it, with the start time of its pid. Returns the slot
  * path, or undefined when every slot is held by a live run. A slot whose run has died is taken over under the grant's
@@ -297,18 +299,23 @@ function takeTakeoverLock(dir, deadline) {
 export function acquireSlot(grant, record) {
   const dir = runsDir(grant);
   mkdirSync(dir, { recursive: true });
-  const text = JSON.stringify({ ...record, pidStart: processStart(record.pid) });
+  const pidStart = ownStartIdentity(record.pid);
+  if (pidStart === null) {
+    throw new RemoteError('identity_unreadable', 'the start identity of this process cannot be read, so its run slot cannot be recorded; the run is not started');
+  }
+  const text = JSON.stringify({ ...record, pidStart });
   const deadline = Date.now() + TAKEOVER_LOCK_WAIT_MS;
   for (let index = 0; index < REMOTE_SLOT_LIMIT; index += 1) {
     const path = join(dir, `slot-${index}.json`);
     if (createSlot(path, text)) return path;
-    if (slotHeld(readSlot(path))) continue;
+    // Identities are read before the takeover lock is taken; under the lock only the record text is compared.
+    const judged = readSlotText(path);
+    if (slotHeld(slotRecord(path, judged))) continue;
     if (!takeTakeoverLock(dir, deadline)) continue;
     try {
-      for (let attempt = 0; attempt < 3; attempt += 1) {
-        const currentText = readSlotText(path);
-        if (slotHeld(slotRecord(path, currentText))) break;
-        removeIfUnchanged(path, currentText);
+      // A dead run stays dead (a pid does not come back as the same process), so the judgement holds while the record is unchanged.
+      if (readSlotText(path) === judged) {
+        removeIfUnchanged(path, judged);
         if (createSlot(path, text)) return path;
       }
     } finally {
@@ -325,7 +332,10 @@ export function releaseSlot(path, id) {
   if (record !== null && record.id === id) removeQuietly(path);
 }
 
-/** The live runs of one grant, or of every grant when `grant` is undefined. Runs that are still starting are left out. */
+/**
+ * The live runs of one grant, or of every grant when `grant` is undefined. Runs that are still starting are left out. Runs whose
+ * identity cannot be checked are listed as well: they hold their slot.
+ */
 export function listLiveRuns(grant) {
   const grants = grant === undefined ? safeReaddir(join(remoteRoot(), 'remote-runs')).filter((name) => GRANT_PATTERN.test(name)) : [grant];
   const runs = [];
@@ -340,10 +350,22 @@ export function listLiveRuns(grant) {
   return runs;
 }
 
-/** Stops the live runs of a grant: a SIGTERM to each run's remote runner, which stops its claude process. */
+/**
+ * Stops the live runs of a grant: a SIGTERM to each run's remote runner, which stops its claude process. The identity is read
+ * again right before each signal. A run whose identity cannot be read is not signalled: it is returned in `unstopped` with its
+ * pid and the reason, so the operator can stop that process by hand. Returns { stopped, unstopped }.
+ */
 export function revokeGrant(grant) {
   let stopped = 0;
+  const unstopped = [];
   for (const run of listLiveRuns(grant)) {
+    const identity = runIdentity(run);
+    if (identity === 'unknown') {
+      unstopped.push({ pid: run.pid, id: run.id, reason: 'its start identity cannot be read, so it was not signalled' });
+      continue;
+    }
+    // gone or other: the run ended, or its pid now belongs to another process, so nothing is signalled.
+    if (identity !== 'same') continue;
     try {
       process.kill(run.pid, 'SIGTERM');
       stopped += 1;
@@ -351,5 +373,5 @@ export function revokeGrant(grant) {
       // The run ended while the list was read.
     }
   }
-  return stopped;
+  return { stopped, unstopped };
 }

@@ -883,7 +883,7 @@ function readKeychainCredential(serviceName: string, account?: string): Keychain
 /**
  * Read OAuth credentials from macOS Keychain
  */
-function readKeychainCredentials(): KeychainCredentialLookup {
+export function readKeychainCredentials(): KeychainCredentialLookup {
   if (process.platform !== 'darwin') return { status: 'missing' };
 
   const serviceName = getKeychainServiceName();

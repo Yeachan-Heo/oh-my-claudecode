@@ -6,7 +6,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 
 import { toolpruneCommand } from '../toolprune.js';
-import { TOOLPRUNE_CANDIDATES, toolPruneRecordPath } from '../../../../scripts/lib/toolprune.mjs';
+import { TOOLPRUNE_CANDIDATES, toolPruneRecordPath, toolPruneRestoreDirs } from '../../../../scripts/lib/toolprune.mjs';
 
 const LSP_CODE_ACTIONS = 'mcp__plugin_oh-my-claudecode_t__lsp_code_actions';
 const LSP_RENAME = 'mcp__plugin_oh-my-claudecode_t__lsp_rename';
@@ -209,6 +209,13 @@ describe('omc toolprune', () => {
     expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual(['NotebookEdit', LSP_CODE_ACTIONS]);
     expect(existsSync(join(sub, '.claude'))).toBe(false);
     expect(logs.join('\n')).toContain(settingsPath);
+  });
+
+  it('restore with nothing to remove names the directories it checked', async () => {
+    expect(await run(['restore'], {})).toBe(0);
+    const printed = logs.join('\n');
+    expect(printed).toContain(`Nothing to restore in ${toolPruneRestoreDirs(project, {}).join(', ')}.`);
+    expect(printed).toContain(realpathSync(project));
   });
 
   it('prints usage and exits 1 for an unknown subcommand', async () => {

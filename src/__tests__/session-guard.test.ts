@@ -154,6 +154,18 @@ describe('session guard: freeze for the write tools', () => {
     expect(decisionOf(callTool('Write', { file_path: join(projectDir, 'src', 'out', 'x') }))).toBe('deny');
   });
 
+  it('judges the target of offload_task like a write, and passes a call without a target', () => {
+    const tool = 'mcp__t__offload_task';
+    setState(SESSION, { careful: false, freeze: join(projectDir, 'src') });
+    expect(decisionOf(callTool(tool, { task: 'gen', text: 'x', files: ['README.md'], target: 'other/new.ts' }))).toBe('deny');
+    expect(decisionOf(callTool(tool, { task: 'gen', text: 'x', files: ['README.md'], target: 'src/new.ts' }))).toBe('allow');
+    expect(decisionOf(callTool(tool, { task: 'sum', text: 'x', files: ['README.md'], target: '' }))).toBe('allow');
+    // The worker replaces the entry at the name, so a link outside the frozen directory that points into it is refused.
+    symlinkSync(join(projectDir, 'src', 'linked.ts'), join(projectDir, 'other', 'into-src.ts'));
+    writeFileSync(join(projectDir, 'src', 'linked.ts'), '');
+    expect(decisionOf(callTool(tool, { task: 'gen', text: 'x', files: ['README.md'], target: 'other/into-src.ts' }))).toBe('deny');
+  });
+
   it('denies NotebookEdit and MultiEdit outside the frozen directory', () => {
     setState(SESSION, { careful: false, freeze: join(projectDir, 'src') });
     expect(decisionOf(callTool('NotebookEdit', { notebook_path: join(projectDir, 'README.ipynb') }))).toBe('deny');
@@ -193,6 +205,26 @@ describe('session guard: freeze for the write tools', () => {
     expect(decisionOf(outside)).toBe('deny');
     expect(reasonOf(outside)).toContain(join(projectDir, 'src'));
     expect(decisionOf(callTool('mcp__t__conflict_resolve', { path: join(projectDir, 'src', 'a.ts'), block: 1, hash: 'h', take: 'ours' }))).toBe('allow');
+  });
+});
+
+describe('session guard: careful mode for Monitor', () => {
+  it('asks before a destructive Monitor command', () => {
+    setState(SESSION, { careful: true, freeze: null });
+    const result = callTool('Monitor', { command: 'rm -rf build' });
+    expect(decisionOf(result)).toBe('ask');
+    expect(reasonOf(result)).toMatch(/^\[GUARD\] /);
+  });
+
+  it('gives no decision for a harmless Monitor command or for a Monitor without a command', () => {
+    setState(SESSION, { careful: true, freeze: null });
+    expect(decisionOf(callTool('Monitor', { command: 'tail -f build.log' }))).toBe('allow');
+    expect(decisionOf(callTool('Monitor', { description: 'watch the build' }))).toBe('allow');
+  });
+
+  it('gives no decision for a destructive Monitor command without careful mode', () => {
+    setState(SESSION, { careful: false, freeze: null });
+    expect(decisionOf(callTool('Monitor', { command: 'rm -rf build' }))).toBe('allow');
   });
 });
 
@@ -433,6 +465,15 @@ describe('standing consents: the consent log is out of the model reach', () => {
     expect(decisionOf(callTool('Write', { file_path: upper, content: '{}' }, { env: ON }))).toBe('deny');
   });
 
+  it('denies a patch tool whose Add File or Update File header names the log', () => {
+    for (const header of ['Add File', 'Update File']) {
+      const input = `*** Begin Patch\n*** ${header}: ${consentLog()}\n+{}\n*** End Patch`;
+      const result = callTool('apply_patch', { input }, { env: ON });
+      expect(decisionOf(result), header).toBe('deny');
+      expect(reasonOf(result), header).toContain('consent');
+    }
+  });
+
   it('denies a Bash or PowerShell command that names the log in another letter case', () => {
     const upper = consentLog().replace('consents.jsonl', 'Consents.JSONL');
     expect(decisionOf(callTool('Bash', { command: `printf '{}' >> ${upper}` }, { env: ON }))).toBe('deny');
@@ -598,6 +639,18 @@ describe('session guard in the standalone pre-tool-use template', () => {
       expect(decisionOf(result)).toBe('ask');
       expect(reasonOf(result)).toMatch(/^\[GUARD\] /);
     }
+  });
+
+  it('judges an edit_file target against the writer root when the call runs in a frozen subdirectory', () => {
+    setState(SESSION, { careful: false, freeze: join(projectDir, 'src') });
+    const cwd = join(projectDir, 'src');
+    const env = { CLAUDE_PROJECT_DIR: projectDir };
+    const editFile = (input: string) => callTool('mcp__plugin_oh-my-claudecode_t__edit_file', { input }, { hookPath: standaloneHook, cwd, env });
+    // The writer resolves [a.ts] against the project root: projectDir/a.ts is outside the frozen src, whatever the cwd is.
+    const outside = editFile('[a.ts#AB]');
+    expect(decisionOf(outside)).toBe('deny');
+    expect(reasonOf(outside)).toContain('Writes are frozen');
+    expect(reasonOf(editFile('[src/a.ts#AB]'))).not.toContain('Writes are frozen');
   });
 
   it('asks instead of failing open when the guard helper is missing from an older install', () => {

@@ -131,6 +131,12 @@ describe('planner write guard and the patch and text writers', () => {
     expect(verdictOf(callTool('mcp__t__apply_patch', '', { input }))).toBe('allow');
   });
 
+  it('denies offload_task from the planner when it names a source file as the target', () => {
+    const input = { task: 'gen', text: 'x', files: ['README.md'], target: 'src/a.js' };
+    expect(verdictOf(callTool('mcp__t__offload_task', '', { input }))).toBe('deny');
+    expect(verdictOf(callTool('mcp__t__offload_task', '', { input: { ...input, target: '' } }))).toBe('allow');
+  });
+
   it('denies apply_patch_undo from the planner', () => {
     const call = callTool('mcp__t__apply_patch_undo', '', { input: { id: '00000000-0000-4000-8000-000000000000' } });
     expect(verdictOf(call)).toBe('deny');
@@ -845,6 +851,13 @@ interface PhaseCallOptions {
 }
 
 describe('plan phase write guard (OMC_PLAN_PHASE_WRITE_GUARD=1)', () => {
+  it('lets an edit_file call through when the phase guard is off', () => {
+    writeModeState(omcRoot, 'ralplan', liveState());
+    const input = { input: '[src/a.ts#ABCD]\nPUT 1.=1:\n+x' };
+    expect(verdictOf(phaseCall('mcp__plugin_oh-my-claudecode_t__edit_file', '', { input, env: { OMC_PLAN_PHASE_WRITE_GUARD: undefined } }))).toBe('allow');
+    expect(phaseRows()).toEqual([]);
+  });
+
   let repo = '';
   let omcRoot = '';
   let outside = '';
@@ -1008,6 +1021,13 @@ describe('plan phase write guard (OMC_PLAN_PHASE_WRITE_GUARD=1)', () => {
     ]);
   });
 
+  it('judges an edit_file section by the paths it names during plan phase', () => {
+    writeModeState(omcRoot, 'ralplan', liveState());
+    const EDIT_FILE = 'mcp__plugin_oh-my-claudecode_t__edit_file';
+    expect(verdictOf(phaseCall(EDIT_FILE, '', { input: { input: '[src/a.ts#ABCD]\nPUT 1.=1:\n+x' } }))).toBe('deny');
+    expect(verdictOf(phaseCall(EDIT_FILE, '', { input: { input: '[.omc/plans/x.md#ABCD]\nPUT 1.=1:\n+x' } }))).toBe('allow');
+  });
+
   it('leaves the planner guard alone: a planner write to an allowed path adds no plan-phase row', () => {
     writeModeState(omcRoot, 'ralplan', liveState());
     const result = phaseCall('Write', '.omc/plans/x.md', { agentType: 'oh-my-claudecode:planner', env: { OMC_PLANNER_WRITE_GUARD: '1' } });
@@ -1054,6 +1074,51 @@ describe('plan phase write guard (OMC_PLAN_PHASE_WRITE_GUARD=1)', () => {
   });
 });
 
+describe('plan write guard covers the edit_file tool', () => {
+  const EDIT_FILE = 'mcp__plugin_oh-my-claudecode_t__edit_file';
+
+  it('denies the planner an edit_file section that names a source file', () => {
+    const result = callTool(EDIT_FILE, '', { input: { input: '[src/a.js#ABCD]\nPUT 1.=1:\n+x' } });
+    expect(verdictOf(result)).toBe('deny');
+    expect(reasonOf(result)).toContain('PLAN WRITE GUARD');
+  });
+
+  it('lets an edit_file call through when the planner guard is off', () => {
+    const input = { input: '[src/a.js#ABCD]\nPUT 1.=1:\n+x' };
+    expect(verdictOf(callTool(EDIT_FILE, '', { input, guard: null }))).toBe('allow');
+  });
+
+  it('denies a move of a plan file to a source file through the MV row of a section', () => {
+    const result = callTool(EDIT_FILE, '', { input: { input: '[.omc/plans/x.md#ABCD]\nMV src/a.js' } });
+    expect(verdictOf(result)).toBe('deny');
+  });
+
+  it('allows the planner an edit_file section that names a plan file', () => {
+    const result = callTool(EDIT_FILE, '', { input: { input: '[.omc/plans/x.md#ABCD]\nPUT 1.=1:\n+x' } });
+    expect(verdictOf(result)).toBe('allow');
+  });
+
+  it('reads a quoted MV destination the way the tool does: the quotes come off before the guard judges it', () => {
+    expect(verdictOf(callTool(EDIT_FILE, '', { input: { input: '[.omc/plans/x.md#ABCD]\nMV "src/a.js"' } }))).toBe('deny');
+    expect(verdictOf(callTool(EDIT_FILE, '', { input: { input: '[.omc/plans/x.md#ABCD]\nMV ".omc/plans/my plan.md"' } }))).toBe('allow');
+  });
+
+  it('judges a find section by its @@:open path', () => {
+    expect(verdictOf(callTool(EDIT_FILE, '', { input: { input: '@@:open src/a.js\n@@:find\nold\n@@:rep\nnew' } }))).toBe('deny');
+    expect(verdictOf(callTool(EDIT_FILE, '', { input: { input: '@@:open .omc/plans/x.md\n@@:find\nold\n@@:rep\nnew' } }))).toBe('allow');
+  });
+
+  it('judges every section, so a second section that names a source file is denied', () => {
+    const input = '[.omc/plans/x.md#ABCD]\nPUT 1.=1:\n+x\n[src/a.js#ABCD]\nPUT 1.=1:\n+x';
+    expect(verdictOf(callTool(EDIT_FILE, '', { input: { input } }))).toBe('deny');
+  });
+
+  it('reads a [ line inside a find body as text, not as a section header', () => {
+    const input = '@@:open .omc/plans/x.md\n@@:find\n[src/a.js]\n@@:rep\n[src/b.js]';
+    expect(verdictOf(callTool(EDIT_FILE, '', { input: { input } }))).toBe('allow');
+  });
+});
+
 describe('deep-interview skill releases its state before handoff', () => {
   const text = readFileSync(join(process.cwd(), 'skills', 'deep-interview', 'SKILL.md'), 'utf8');
   const release = 'state_write(mode="deep-interview", active=false, current_phase="pending_approval"';
@@ -1067,7 +1132,8 @@ describe('deep-interview skill releases its state before handoff', () => {
     expect(calls.some((index) => index < whyExists), 'a call in Do_Not_Use_When, before the just-do-it rationale').toBe(true);
   });
 
-  it('never calls state_clear', () => {
-    expect(text).not.toContain('state_clear');
+  it('never clears its own state with state_clear', () => {
+    // The one allowed state_clear drops a stale spec approval (mode spec-approval), not this skill's state.
+    expect(text.replaceAll('state_clear(mode="spec-approval"', '')).not.toContain('state_clear');
   });
 });

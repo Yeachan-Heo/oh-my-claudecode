@@ -78,17 +78,6 @@ const SLOP_WARNING_QUESTIONS: JevQuestions = tsQuestionSet('slop-warning');
 /** Point "simplifier-trigger" (ticket 12): Noul over one change. */
 const SIMPLIFIER_TRIGGER_QUESTIONS: JevQuestions = tsQuestionSet('simplifier-trigger');
 
-/**
- * Point "compaction": Score per tool result at a conversation compaction - how
- * much further work will still need it. Resolved by the Claude Code hooks
- * module hooks/jev-compaction.mjs (a mod cannot import this file, so it reads the
- * question from the registry, scripts/lib/jev-points.mjs; the test in
- * src/__tests__/jev-compaction-module.test.mjs checks that this question is the registry's),
- * not through recordJudgment. Named-only (NAMED_ONLY_POINTS in config.ts):
- * `all` never enables it.
- */
-const COMPACTION_QUESTIONS: JevQuestions = tsQuestionSet('compaction');
-
 export interface JudgmentPointDefinition {
   /** Resolver key (the `point` argument) - also the registry key. */
   name: string;
@@ -139,7 +128,10 @@ export const JUDGMENT_POINTS: Readonly<Record<JudgmentPointName, JudgmentPointDe
     questions: SIMPLIFIER_TRIGGER_QUESTIONS,
     blocking: false,
   }),
-  compaction: defineJudgmentPoint({ name: 'compaction', questions: COMPACTION_QUESTIONS, blocking: true }),
+  // Declared so the TypeScript channel and the HUD name every registered point. Its questions are the classifier blocks
+  // of each content rule file (scripts/lib/content-rule-judge.mjs), so there is no fixed question set here, and nothing
+  // records it on this channel: recordJudgment throws for it.
+  'content-rule-judge': defineJudgmentPoint({ name: 'content-rule-judge', questions: [], blocking: false }),
 };
 
 /** Look up a declared judgment point. */
