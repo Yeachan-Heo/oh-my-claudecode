@@ -143,6 +143,8 @@ function updateTicket(directory: string, sessionId: string, present: boolean): v
     const index = readIndex(file); const ticket = index.tickets.find(item => item.sessionId === sessionId);
     if (!present) index.tickets = index.tickets.filter(item => item.sessionId !== sessionId);
     else if (!ticket) index.tickets.push({ sessionId, attempts: 0, retryAt: nowIso() });
+    // A ticket acknowledged by a completed manifest is re-armed for the manifest that replaces it, so recovery sees it again.
+    else if (ticket.acknowledgedAt) Object.assign(ticket, { acknowledgedAt: undefined, claimNonce: undefined, leaseExpiresAt: undefined, attempts: 0, retryAt: nowIso() });
     index.cursor = index.tickets.length === 0 ? 0 : index.cursor % index.tickets.length;
     atomicWriteJsonSync(file, index);
   });
