@@ -2328,7 +2328,10 @@ function powershellWriteReason(command, config) {
   // A protected component (.git, .claude, .claude.json) in the text without quote characters: a path built from variables, Join-Path, concatenation or %USERPROFILE% names it too.
   // The task directory is cut off first (a worktree under .claude is no protected path); a component is compared in lower case, without its final dots.
   const root = config.taskRoot ? config.taskRoot.replace(/\\/g, '/').replace(/\/+$/, '') : '';
-  const inTask = root ? text.replace(/["']/g, '').split(`${root}/`).join('') : text.replace(/["']/g, '');
+  const unquoted = text.replace(/["']/g, '');
+  // The task directory is cut only from a path that normalizes (`..` resolved) to a place under it: `dir/.git/../x` gives `x`, `dir/../.git` keeps its `.git`.
+  const escaped = root.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const inTask = root ? unquoted.replace(new RegExp(`${escaped}/[^\\s;,()|&{}=<>+$%]*`, 'g'), (m) => { const n = require('node:path').posix.normalize(m); return n.startsWith(`${root}/`) ? n.slice(root.length + 1) : m; }) : unquoted;
   if (inTask.split(/[\s;,()|&{}=<>+\/$%]+/).some((c) => PROTECTED_COMPONENTS.has(c.toLowerCase().replace(/\.+$/, '')))) return 'write to a protected path (.git, .claude or .claude.json) written in the command, possibly built from variables';
   for (const token of [...text.split(/[\s'"`;,()|&{}=<>]+/), ...quoted].filter((t) => !longComponent(t))) {
     if (token.startsWith('-') && !token.includes(':')) continue; // a bare parameter names no path
@@ -2379,24 +2382,63 @@ function fileReason(input, config = guardConfig(), env = process.env) {
 }
 
 // The text of a command (Bash, PowerShell, Monitor, or the command argument of an MCP tool) meets the same rules. A command that starts a Windows shell
-// (powershell, pwsh, cmd) in a command position meets the PowerShell and cmd write rules, from that word to the end of the text.
-// A command position: the start, after ; | & ( or a line break, after an assignment, after env, sudo, exec, command, nohup or time, or at the start of the text of sh -c or bash -c.
-const WINDOWS_SHELL_IN_COMMAND = /(?:^|[;|&(\r\n]|\b(?:env|sudo|exec|command|nohup|time)\s|(?:^|\s)[A-Za-z_]\w*=\S*\s|\b(?:ba|z|da|k)?sh\s+-\w*c\s)\s*["']?(?<shell>(?:powershell|pwsh|cmd)(?:\.exe)?)(?![\w-])/i;
+// (powershell, pwsh, cmd) in a command position meets the PowerShell and cmd write rules, from that word to the first ;, &, | or line break outside quotes.
+// A command position: the start, after ; | & ( { or a line break, after then, do or else, after an assignment (a quoted value too), after a wrapper (env, sudo with options, timeout, xargs, nice, exec, command, nohup, time), or at the start of the text of sh -c or bash -c. The host name may carry a path.
+const WINDOWS_SHELL_IN_COMMAND = /(?:^|[;|&({\r\n]\s*(?:(?:then|do|else)\s+)?|(?:^|\s)[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|[^\s"'])*\s+|\b(?:ba|z|da|k)?sh\s+-\w*c\s+)(?:(?:env\s+(?:-\S+\s+)*|exec\s+|command\s+|nohup\s+|time\s+)|sudo\s+(?:-(?:[ugCphrtTU]\s+[^-\s]\S*|[^\s-]\S*)\s+)*|timeout\s+(?:(?:-[sk]|--(?:signal|kill-after))\s+\S+\s+|-\S+\s+)*\S+\s+|xargs\s+(?:-\S+\s+(?:[^-\s]\S*\s+)?)*|nice\s+(?:-(?:n\s+-?\d+|-\S+|-?\d+|[^\s-]\S*)\s+)*)*\s*["']?(?:[^\s;|&()"'<>{}]*[\\/])?(?<shell>(?:powershell|pwsh|cmd)(?:\.exe)?)(?![\w-])/gi;
+// The Windows shell hosts of a text, each with its fragment: from the host name to the first ;, &, | or line break outside quotes (a caret escapes the next character).
+// The fragment of a cmd host, and of a text that names cmd, has its carets removed. A host inside an earlier fragment (in quotes) belongs to that fragment.
+function windowsShellFragments(command) {
+  const fragments = [];
+  let last = 0;
+  for (const host of command.matchAll(WINDOWS_SHELL_IN_COMMAND)) {
+    const start = host.index + host[0].length - host.groups.shell.length;
+    if (start < last) continue;
+    let end = command.length;
+    let quote = '';
+    for (let i = start; i < command.length; i++) {
+      const c = command[i];
+      if (quote) {
+        if (c === quote) quote = '';
+      } else if (c === '"' || c === "'") {
+        quote = c;
+      } else if (c === '^') {
+        i++;
+      } else if (c === ';' || c === '&' || c === '|' || c === '\n' || c === '\r') {
+        end = i;
+        break;
+      }
+    }
+    const fragment = command.slice(start, end);
+    last = end;
+    fragments.push({ start, end, text: /\bcmd(?:\.exe)?(?![\w-])/i.test(fragment) ? fragment.replace(/\^/g, '') : fragment });
+  }
+  return fragments;
+}
 function commandReason(command, config, powershellTool = false) {
   const w = reason(command, config) || (config.scope === 'worker' ? bashWritesSupervision(command, config) : null);
   if (w || config.scope !== 'worker') return w;
-  if (powershellTool) return powershellWriteReason(command, config);
-  const shell = WINDOWS_SHELL_IN_COMMAND.exec(command);
-  if (!shell) return null;
-  const text = command.slice(shell.index + shell[0].length - shell.groups.shell.length);
-  return powershellWriteReason(/^cmd/i.test(text) ? text.replace(/\^/g, '') : text, config);
+  const fragments = windowsShellFragments(command);
+  if (powershellTool) { // the whole text is PowerShell; only the carets of the cmd fragments are removed
+    let text = '';
+    let last = 0;
+    for (const f of fragments) {
+      text += command.slice(last, f.start) + f.text;
+      last = f.end;
+    }
+    return powershellWriteReason(text + command.slice(last), config);
+  }
+  for (const f of fragments) {
+    const found = powershellWriteReason(f.text, config);
+    if (found) return found;
+  }
+  return null;
 }
 // mcp__ tools: the host does not judge their arguments, so each string argument is checked: the credential rule and, for an executor, the protected-path rule.
-// The exception is a string under a content key (content, text, body, file_text, new_string, code, script, ...): it is the text of a file or a message and passes.
+// The exception is a string under a content key (content, text, body, file_text, new_string, newtext, patch, ...): it is the text of a file or a message and passes.
 // The shell rules apply to a string under a command key (command, cmd, commandLine, shell_command, commands, argv, args); an array under such a key is also checked whole, joined with spaces.
 // Keys are compared lowercased and without `_` and `-`; in a nested object the key of the string itself counts.
 const mcpKeyName = (key) => String(key).toLowerCase().replace(/[_-]/g, '');
-const MCP_CONTENT_KEY = new Set(['content', 'contents', 'text', 'body', 'message', 'description', 'prompt', 'filetext', 'filecontent', 'newstring', 'oldstring', 'sourcecode', 'code', 'script']);
+const MCP_CONTENT_KEY = new Set(['content', 'contents', 'text', 'body', 'message', 'description', 'prompt', 'filetext', 'filecontent', 'newstring', 'oldstring', 'newtext', 'newcontent', 'replacement', 'patch', 'diff', 'commitmessage', 'title', 'summary', 'comment', 'sourcecode']);
 const MCP_COMMAND_KEY = new Set(['command', 'cmd', 'commandline', 'shellcommand', 'commands', 'argv', 'args']);
 function mcpArgumentReason(value, config, key = '', depth = 0) {
   const name = mcpKeyName(key);

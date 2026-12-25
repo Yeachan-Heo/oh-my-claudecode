@@ -25,6 +25,74 @@ const mcp = (tool_input) => ({ tool_name: 'mcp__files__write', tool_input });
 const encoded = (text) => Buffer.from(text, 'utf16le').toString('base64');
 const HEADER = '-----BEGIN PRIVATE KEY-----\n';
 
+describe('provider guard coverage: review 6145 points', () => {
+  it('a short last line of a PEM block is masked only when it ends with =, or holds a digit, +, /, or both letter cases', () => {
+    expect(redact.mask(`${HEADER}QUFBQUE=\nafter\n`)).toBe('[REDACTED]\n\nafter\n');
+    expect(redact.mask(`${HEADER}AB1\nafter\n`)).toBe('[REDACTED]\n\nafter\n');
+    expect(redact.mask(`${HEADER}Ab\nafter\n`)).toBe('[REDACTED]\n\nafter\n');
+    expect(redact.mask(`${HEADER}after\n`)).toBe('[REDACTED]\nafter\n');
+    expect(redact.mask(`${HEADER}ABCDE\n`)).toBe('[REDACTED]\nABCDE\n');
+  });
+
+  it.each([
+    'timeout 5 pwsh -c "Set-Content .git/x y"',
+    'timeout -k 5 -s KILL 10 pwsh -c "Set-Content .git/x y"',
+    'xargs -n 1 pwsh -c "Set-Content .git/x y"',
+    'nice -n 10 pwsh -c "Set-Content .git/x y"',
+    'sudo -E pwsh -c "Set-Content .git/x y"',
+    'sudo -u bob pwsh -c "Set-Content .git/x y"',
+    'if true; then pwsh -c "Set-Content .git/x y"; fi',
+    'for i in 1; do pwsh -c "Set-Content .git/x y"; done',
+    'if false; then :; else pwsh -c "Set-Content .git/x y"; fi',
+    '{ pwsh -c "Set-Content .git/x y"; }',
+    '( pwsh -c "Set-Content .git/x y" )',
+    'X="a b" pwsh -c "Set-Content .git/x y"',
+    '/usr/bin/pwsh -c "Set-Content .git/x y"',
+    '"/usr/bin/pwsh" -c "Set-Content .git/x y"',
+    '/mnt/c/Windows/System32/cmd.exe /c powershell -c "Set-Content .git/x y"',
+    'C:\\Windows\\System32\\cmd.exe /c powershell -c "Set-Content .git/x y"',
+    '"C:\\Windows\\System32\\cmd.exe" /c powershell -c "Set-Content .git/x y"',
+  ])('denies a Windows shell write behind a path, a wrapper or a keyword: %s', (command) => {
+    expect(denied(sh(command))).toBe(true);
+  });
+
+  it('a caret is removed from the fragment of every cmd host', () => {
+    expect(denied(sh('cmd /c powershell -c "Set-Content .gi^t/x y"'))).toBe(true);
+    expect(denied(sh('pwsh -c "echo ok"; cmd /c powershell -c "Set-Content .gi^t/x y"'))).toBe(true);
+    expect(denied(ps('cmd /c Set-Content .gi^t/x y'))).toBe(true);
+  });
+
+  it('the task directory is cut from the normalized path only', () => {
+    expect(denied(ps(`Set-Content "${wt}/../.git/x" y`))).toBe(true);
+    expect(denied(ps(`Set-Content "${wt}/.claude/../src/x" y`))).toBe(false);
+  });
+
+  it('code and script get the credential and protected-path rules, not the shell rules', () => {
+    expect(denied(mcp({ code: 'pwsh -c "Set-Content out.txt y"' }))).toBe(false);
+    expect(denied(mcp({ script: 'pwsh -c "Set-Content out.txt y"' }))).toBe(false);
+    expect(denied(mcp({ command: 'pwsh -c "Set-Content .git/x y"' }))).toBe(true);
+  });
+
+  it('the content keys named in the review pass as text', () => {
+    expect(denied(mcp({ newtext: 'Set-Content .git/x y' }))).toBe(false);
+    expect(denied(mcp({ commit_message: 'fix .git/x' }))).toBe(false);
+    expect(denied(mcp({ replacement: 'Set-Content .git/x y' }))).toBe(false);
+  });
+
+  it('a Windows fragment ends at the first separator outside quotes', () => {
+    expect(denied(sh('pwsh -c "echo ok"; pwsh -c "Set-Content .git/x y"'))).toBe(true);
+    expect(denied(sh('pwsh -c "echo ok && echo ok2"; ls'))).toBe(false);
+  });
+
+  it('the Windows shell patterns run in linear time on 100 kB', () => {
+    const started = Date.now();
+    denied(sh(`pwsh -c "${'a/'.repeat(50000)}"`));
+    denied(sh('; pwsh '.repeat(14000)));
+    denied(sh('sudo '.repeat(20000)));
+    expect(Date.now() - started).toBeLessThan(100);
+  });
+});
+
 describe('provider guard: PowerShell and cmd writes', () => {
   it('a backtick escape does not hide a write to .git', () => {
     expect(denied(ps('Set-Con`tent .git\\hooks\\pre-commit x'))).toBe(true);
