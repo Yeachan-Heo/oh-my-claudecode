@@ -597,6 +597,51 @@ describe('model-contract', () => {
     });
   });
 
+  describe('worker sandbox restriction', () => {
+    const base = { teamName: 't', workerName: 'w', cwd: '/tmp' };
+
+    it('codex keeps the bypass when no restriction is requested', () => {
+      expect(buildLaunchArgs('codex', base)).toEqual(['--dangerously-bypass-approvals-and-sandbox']);
+    });
+
+    it('codex runs under the sandbox OMC_SANDBOX_MODE names', () => {
+      expect(buildLaunchArgs('codex', { ...base, sandboxMode: 'workspace-write' }))
+        .toEqual(['--sandbox', 'workspace-write', '--ask-for-approval', 'never']);
+    });
+
+    it('a read-only role forces codex read-only even when OMC_SANDBOX_MODE asks for workspace-write', () => {
+      expect(buildLaunchArgs('codex', { ...base, role: 'code-reviewer', sandboxMode: 'workspace-write' }))
+        .toEqual(['--sandbox', 'read-only', '--ask-for-approval', 'never']);
+    });
+
+    it('gemini read-only uses plan approval mode', () => {
+      expect(buildLaunchArgs('gemini', { ...base, sandboxMode: 'read-only' })).toEqual(['--approval-mode', 'plan']);
+    });
+
+    it('gemini keeps yolo when no restriction is requested', () => {
+      expect(buildLaunchArgs('gemini', base)).toEqual(['--approval-mode', 'yolo']);
+    });
+
+    it('gemini refuses to start under workspace-write', () => {
+      expect(() => buildLaunchArgs('gemini', { ...base, sandboxMode: 'workspace-write' }))
+        .toThrow('gemini cannot enforce the workspace-write sandbox');
+    });
+
+    it('refuses to start a provider that cannot enforce a requested restriction', () => {
+      expect(() => buildLaunchArgs('grok', { ...base, role: 'critic' }))
+        .toThrow('grok cannot enforce the read-only sandbox');
+    });
+
+    it('rejects an unknown OMC_SANDBOX_MODE value', () => {
+      expect(() => buildLaunchArgs('codex', { ...base, sandboxMode: 'danger-full-access' }))
+        .toThrow("OMC_SANDBOX_MODE 'danger-full-access' is not supported");
+    });
+
+    it('treats a blank OMC_SANDBOX_MODE as no restriction', () => {
+      expect(buildLaunchArgs('codex', { ...base, sandboxMode: '  ' })).toEqual(['--dangerously-bypass-approvals-and-sandbox']);
+    });
+  });
+
   describe('getWorkerEnv', () => {
     it('returns correct env vars', () => {
       const env = getWorkerEnv('my-team', 'worker-1', 'codex');
