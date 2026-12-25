@@ -11958,7 +11958,7 @@ export async function shutdownTeamV2(
       detail: containerFailures.join("; "),
     };
   }
-  forgetContainerLaunches(cwd, sanitized);
+  forgetContainerLaunches(containerCwd, sanitized);
 
   // 5. Ralph completion logging
   if (ralph) {
