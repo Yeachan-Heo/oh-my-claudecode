@@ -354,27 +354,6 @@ export {
 } from './directory-readme-injector/index.js';
 
 export {
-  // Empty Message Sanitizer
-  createEmptyMessageSanitizerHook,
-  sanitizeMessages,
-  sanitizeMessage,
-  hasTextContent,
-  isToolPart,
-  hasValidContent,
-  PLACEHOLDER_TEXT,
-  TOOL_PART_TYPES,
-  HOOK_NAME as EMPTY_MESSAGE_SANITIZER_HOOK_NAME,
-  DEBUG_PREFIX as EMPTY_MESSAGE_SANITIZER_DEBUG_PREFIX,
-  ERROR_PATTERNS as EMPTY_MESSAGE_SANITIZER_ERROR_PATTERNS,
-  type MessagePart,
-  type MessageInfo,
-  type MessageWithParts,
-  type EmptyMessageSanitizerInput,
-  type EmptyMessageSanitizerOutput,
-  type EmptyMessageSanitizerConfig
-} from './empty-message-sanitizer/index.js';
-
-export {
   // Thinking Block Validator
   createThinkingBlockValidatorHook,
   isExtendedThinkingModel,
