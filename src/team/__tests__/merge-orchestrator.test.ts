@@ -10,6 +10,12 @@ import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 
+// Worker directories in this file are fictitious (no .git, or a .git directory), so the real trust check would refuse them.
+vi.mock('../git-worktree.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../git-worktree.js')>()),
+  untrustedWorktreeGit: () => undefined,
+}));
+
 // ---------------------------------------------------------------------------
 // Hoisted mock state (must be declared before vi.mock factories run).
 // ---------------------------------------------------------------------------

@@ -64,7 +64,7 @@ import { safeRealpath } from '../lib/safe-realpath.js';
 import { isRuntimeV2Enabled } from './runtime-flags.js';
 import { sanitizeName } from './tmux-session.js';
 import { teamOmcRoot } from './state-paths.js';
-import { listTeamWorktrees, getWorktreePath, getBranchName } from './git-worktree.js';
+import { untrustedWorktreeGit, listTeamWorktrees, getWorktreePath, getBranchName } from './git-worktree.js';
 import { checkMergeConflicts, mergeWorkerBranch, validateBranchName, configureHarnessMergeAttributes, removeHarnessMergeAttributes } from './merge-coordinator.js';
 import { appendToInbox } from './worker-bootstrap.js';
 import { appendToLeaderInbox, ensureLeaderInbox } from './leader-inbox.js';
@@ -514,6 +514,11 @@ export async function startMergeOrchestrator(
       if (stopped || !ownsService()) return;
       if (other.workerName === triggeringWorker) continue;
       const wtPath = other.workerWorktreePath;
+      const foreign = untrustedWorktreeGit(config.repoRoot, wtPath);
+      if (foreign) {
+        console.warn(`[team] rebase skipped for ${other.workerName}: ${wtPath}/.git names ${foreign}, not ${config.repoRoot}`);
+        continue;
+      }
       let pausedHere = false;
       let rebaseActive = false;
       try {
@@ -636,6 +641,8 @@ export async function startMergeOrchestrator(
     });
   }
 
+  // Workers whose refusal was already logged; the warning is printed once per worker, not per cycle.
+  const refusedWorkers = new Set<string>();
   async function processWorker(entry: WorkerEntry, deadline?: number): Promise<PendingReason | undefined> {
     // Each attempt holds its own lease, so a merge the drain timeout left running keeps the attributes until it ends.
     const lease = configureHarnessMergeAttributes(config.repoRoot);
@@ -649,6 +656,15 @@ export async function startMergeOrchestrator(
   async function processWorkerLocked(entry: WorkerEntry, deadline?: number): Promise<PendingReason | undefined> {
     return mutex(async () => {
       if (!canProcess(entry, deadline)) return 'drain-timeout';
+      // The worker can rewrite its .git file; host git in its worktree would then read a foreign repository's config and hooks.
+      const foreign = untrustedWorktreeGit(config.repoRoot, entry.workerWorktreePath);
+      if (foreign) {
+        if (!refusedWorkers.has(entry.workerName)) {
+          refusedWorkers.add(entry.workerName);
+          console.warn(`[team] git refused for ${entry.workerName}: ${entry.workerWorktreePath}/.git names ${foreign}, not ${config.repoRoot}`);
+        }
+        return 'worker-base-unknown';
+      }
       const draining = deadline !== undefined;
       const wtPath = entry.workerWorktreePath;
       let workerSha: string;

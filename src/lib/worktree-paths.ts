@@ -331,15 +331,20 @@ export function isSensitiveStateLocation(dir: string): boolean {
 /**
  * The OMC root of a team container worker: the leader's, which is the directory three levels above the mounted
  * team state root `<omc root>/state/team/<team>`. It is returned only for the leader's own directory
- * (OMC_TEAM_LEADER_CWD), where `omc team api` resolves the leader root. A worker's worktree keeps the root the host
- * would resolve, so its sessions, logs and notepad stay under the worktree. The container may mask `.git` and has
+ * (OMC_TEAM_LEADER_CWD), where `omc team api` resolves the leader root. A worker's worktree gets `<worktree>/.omc`, inside the
+ * mounted workspace, so its sessions, logs and notepad stay under the worktree. The container may mask `.git` and has
  * no host HOME, so this makes no git or home lookup. Null unless the container launch set OMC_TEAM_IN_CONTAINER=1.
  */
 function containerTeamOmcRoot(worktreeRoot: string | undefined, env: NodeJS.ProcessEnv): string | null {
   if (env.OMC_TEAM_IN_CONTAINER !== '1') return null;
   const leaderCwd = env.OMC_TEAM_LEADER_CWD?.trim();
   if (!worktreeRoot || !leaderCwd || !isAbsolute(leaderCwd)) return null;
-  if (comparablePath(worktreeRoot) !== comparablePath(leaderCwd)) return null;
+  if (comparablePath(worktreeRoot) !== comparablePath(leaderCwd)) {
+    // A worker's own worktree lies in the mounted workspace, but the container may mask `.git`, so git cannot name
+    // its root. Its `.omc` is then the root. OMC_STATE_DIR and a workspace marker still decide first.
+    if (env.OMC_STATE_DIR || findWorkspaceRoot(worktreeRoot, env)) return null;
+    return join(resolve(worktreeRoot), OmcPaths.ROOT);
+  }
   const stateRoot = env.OMC_TEAM_STATE_ROOT?.trim();
   if (!stateRoot || !isAbsolute(stateRoot)) return null;
   const teamRoot = resolve(stateRoot);
