@@ -1713,10 +1713,17 @@ export function destructiveCommandTargets(command, cwd) {
     const targets = [];
     const fromFed = new Set();
     // The location each nested command runs in: the location of the command whose text holds it. null when that is unknown (a fed text), or when
-    // the text moves the directory itself (a cd, pushd or similar): then the target stays uncertain.
+    // the text moves the directory itself (a cd, pushd or similar): then the target stays uncertain. A text is read in a known directory only when its
+    // shell is the command word itself (isDirectShell), the text is not an alias expansion, and the commands before it on the line keep the directory.
     const origin = new Map();
+    // Whether every top-level command before this one keeps the directory (closesScope), and whether one of them is a cd or pushd.
+    let scopeKeeps = true;
+    let scopeMoves = false;
+    // A cd joined by a connector that may skip it (|, ||, &, a parenthesis) does not run for sure: then the directory is unknown.
+    const chainOnly = parsed.tokens.every((token) => token.type !== 'op' || SCOPE_CHAINS.has(token.value));
     for (let index = 0; index < commands.length; index += 1) {
       const own = ownAssigned(commands[index], assigned);
+      const runsAt = index < topLevel ? (scopeKeeps && (!scopeMoves || chainOnly) ? location : null) : (origin.get(commands[index]) ?? null);
       const parentFed = fedCommands.has(commands[index]);
       for (const tokens of expandGitAliases(commands[index], own)) {
         const nestedCommand = shellCommand(tokens);
@@ -1728,7 +1735,7 @@ export function destructiveCommandTargets(command, cwd) {
           else {
             const nested = shellCommands(nestedCommand);
             if (parentFed) for (const nestedFed of nested) fedCommands.add(nestedFed);
-            const holder = index < topLevel ? location : (origin.get(commands[index]) ?? null);
+            const holder = tokens === commands[index] && isDirectShell(tokens) ? runsAt : null;
             const inner =
               holder === null || nested.some((inside) => {
                 const moved = moveLocation(holder, inside, grouped);
@@ -1736,7 +1743,12 @@ export function destructiveCommandTargets(command, cwd) {
               })
                 ? null
                 : holder;
-            for (const inside of nested) origin.set(inside, inner);
+            // A command of the text runs in the directory of the text only after commands that keep it: an eval, a function or a keyword before it does not.
+            let keeps = true;
+            for (const inside of nested) {
+              origin.set(inside, keeps ? inner : null);
+              keeps = keeps && closesScope(inside);
+            }
             appendAll(commands, nested);
           }
         }
@@ -1755,7 +1767,11 @@ export function destructiveCommandTargets(command, cwd) {
           break;
         }
       }
-      if (index < topLevel) location = moveLocation(location, commands[index], grouped);
+      if (index < topLevel) {
+        location = moveLocation(location, commands[index], grouped);
+        scopeKeeps = scopeKeeps && closesScope(commands[index]);
+        scopeMoves = scopeMoves || DIRECTORY_WORDS.has(commands[index][0]);
+      }
     }
     // The targets of the labels dev knows are the ones the second detector does not replace. An oversized text that a shell reads (fedOversized)
     // keeps its reason beside any target, since its commands are unread. Another oversized text keeps its reason only when no own target is known.
@@ -1953,6 +1969,27 @@ export function commandLabels(command) {
 
 // The words that move the directory of a shell.
 const DIRECTORY_WORDS = new Set(['cd', 'pushd', 'popd']);
+
+// The connectors after which a command runs for sure with the one before it: && and ; (or a newline). A cd before any other connector may not run.
+const SCOPE_CHAINS = new Set(['&&', ';', '\n']);
+
+// The commands that leave the directory of the shell where they find it: a program or a shell runs in a child process. Any other command word (eval,
+// source, a function, a keyword, a wrapper, an assignment) may move the directory, so the directory after it is not known.
+const KEEPS_DIRECTORY = new Set(['echo', 'printf', 'true', 'test', 'pwd', 'date', 'sleep', 'ls', 'cat', 'grep', 'wc', 'head', 'tail', 'sort', 'mkdir', 'touch', 'git', 'npm', 'npx', 'node', 'python', 'python3', 'pytest', 'make', 'bash', 'sh']);
+
+// Whether a command of a command line leaves the directory where it finds it: a command of KEEPS_DIRECTORY, or a cd or pushd to one literal path.
+function closesScope(words) {
+  const word = words[0];
+  if (DIRECTORY_WORDS.has(word)) return word !== 'popd' && words.length === 2 && literalDirectory(words[1], '/') !== null;
+  return KEEPS_DIRECTORY.has(word);
+}
+
+// Whether the command word of a command is the shell itself, the first word with no assignment, keyword, wrapper (env, sudo, command) or xargs before
+// it. A shell behind one of them may run in another directory or environment than the one the command line sets.
+function isDirectShell(tokens) {
+  const command = commandStart(tokens);
+  return command !== null && command.index === 0 && SHELL_NAMES.has(command.executable) && command.xargs !== true;
+}
 
 // The directory a word names as the shell reads it: a literal path, or ~ and ~/ with the home directory. Null for an expansion, a glob, an option
 // or an empty word.

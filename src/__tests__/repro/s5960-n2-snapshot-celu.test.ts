@@ -38,6 +38,7 @@ describe('destructive targets of shell texts (s5960-n2)', () => {
     ["sh -c 'git reset --hard'", () => repo],
     ["cd sub && bash -c 'git reset --hard'", () => join(repo, 'sub')],
     ["bash -c \"bash -c 'git reset --hard'\"", () => repo],
+    ["cd sub; echo ok && bash -c 'git reset --hard'", () => join(repo, 'sub')],
   ])('%s is certain and runs in the directory that holds it', (command, expectedDir) => {
     const target = targetOf(command);
     expect(target?.targetUncertain).toBe(false);
@@ -49,6 +50,22 @@ describe('destructive targets of shell texts (s5960-n2)', () => {
     "bash -c 'bash -c \"cd sub && git reset --hard\"'",
     "bash -c 'git -C $d reset --hard'",
   ])('%s stays uncertain', (command) => {
+    expect(targetOf(command)?.targetUncertain).toBe(true);
+  });
+
+  it.each([
+    "env -C sub bash -c 'git reset --hard'",
+    "GIT_DIR=sub/.git bash -c 'git reset --hard'",
+    "sudo bash -c 'git reset --hard'",
+    "eval 'cd sub'; bash -c 'git reset --hard'",
+    "cd sub & bash -c 'git reset --hard'",
+    "cd sub || bash -c 'git reset --hard'",
+    "false && cd sub; bash -c 'git reset --hard'",
+    "bash -c 'eval \"cd sub\"; git reset --hard'",
+    "bash -c '. e.sh; git reset --hard'",
+    "f(){ bash -c 'git reset --hard'; }; cd sub; f",
+    "git -C sub -c alias.x='!git reset --hard' x",
+  ])('%s is uncertain: the shell does not run in a known directory', (command) => {
     expect(targetOf(command)?.targetUncertain).toBe(true);
   });
 });
