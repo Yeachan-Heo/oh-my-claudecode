@@ -97,9 +97,11 @@ export function getRuntimeDir(): string {
     // users from creating their own daemon files and start locks.
     return perUserRuntimeDir("/tmp");
   } else if (platform === "win32") {
-    // Windows: use LOCALAPPDATA (e.g., C:\Users\<user>\AppData\Local)
-    const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
-    return path.join(localAppData, "omc", "runtime");
+    // Windows: use the shared temp directory. MSIX-packaged apps can see a
+    // private, redirected LOCALAPPDATA while the Python bridge process does
+    // not (issue #5715), so LOCALAPPDATA cannot be used to exchange the
+    // session directory and socket/port files between Node and Python.
+    return path.join(os.tmpdir(), "omc", "runtime");
   }
 
   // Priority 3: Final fallback to os.tmpdir() for any other platform
