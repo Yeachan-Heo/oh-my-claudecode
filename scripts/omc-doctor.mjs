@@ -50,15 +50,7 @@ if (process.platform === 'win32') {
 // ~ and a backslash means the home directory, and any other value is used as given, normalized as text like the
 // runtime does (a .. after a link folds the link away, a ~ anywhere else is literal).
 const home = os.homedir();
-const CONFIG_DIR_VAR = 'CLAUDE_CONFIG_DIR';
-const configured = (process.env[CONFIG_DIR_VAR] || '').trim();
-const configDir = !configured
-  ? path.join(home, '.claude')
-  : configured === '~'
-    ? home
-    : /^~[/\\]/.test(configured)
-      ? path.join(home, configured.slice(2))
-      : path.normalize(configured);
+const configured = (process.env.CLAUDE_CONFIG_DIR || '').trim(); const configDir = !configured ? path.join(home, '.claude') : configured === '~' ? home : /^~[/\\]/.test(configured) ? path.join(home, configured.slice(2)) : path.normalize(configured);
 
 // == plugin ids ==
 // The plugin IDs the installer accepts (OMC_PLUGIN_IDS in src/installer/index.ts), compared in lower case.
