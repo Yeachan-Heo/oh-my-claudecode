@@ -145,7 +145,7 @@ export function screenAsksForInput(observation: PaneObservation): boolean {
 
 /**
  * One class for the observation. The order decides when several apply: a dead pane first, then a window the transcript
- * shows open, then a limit: the transcript's own limit row, or a live limit menu in a turn that has not ended. Then, once
+ * shows open, then a limit: the transcript's own limit row, or a live limit menu on the screen, whether or not the turn ended. Then, once
  * the pane and its transcript are quiet, a provider error, a full context, a question or a numbered menu at the bottom of the screen, and the
  * quiet rules. Anything not decided yet is working. Earlier output and a working pane carry the same words, so the error
  * and question patterns only count on a quiet screen and only in its last lines. A turn that has ended with assistant text
@@ -159,7 +159,7 @@ export function classify(observation: PaneObservation): PaneClass {
   // The provider's own limit row needs no menu. The loop sends a key only when the menu is live (hasLiveLimitMenu).
   if (observation.lastEntry === 'usage_limit') return 'rate_limited';
   const turnEnded = observation.lastEntry === 'assistant_text';
-  if (!turnEnded && hasLiveLimitMenu(observation)) return 'rate_limited';
+  if (hasLiveLimitMenu(observation)) return 'rate_limited';
   const transcriptQuiet = observation.transcriptUnchangedMs === null || observation.transcriptUnchangedMs >= QUIET_AFTER_MS;
   const quiet = observation.paneUnchangedMs >= QUIET_AFTER_MS && transcriptQuiet;
   if (!quiet) return 'working';
