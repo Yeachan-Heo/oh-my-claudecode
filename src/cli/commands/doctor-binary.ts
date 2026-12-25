@@ -5,7 +5,6 @@
 
 import { execFile } from 'child_process';
 import { existsSync } from 'fs';
-import { tmpdir } from 'os';
 import { join } from 'path';
 
 export interface BinaryCheck {
@@ -21,8 +20,7 @@ const PROBE_TIMEOUT_MS = 30_000;
 
 export const runProbe: ProbeRun = (command, args) =>
   new Promise((resolve) => {
-    // Outside the project: python3 -c puts the working directory on sys.path, so a repository could shadow pyghidra.
-    execFile(command, args, { cwd: tmpdir(), timeout: PROBE_TIMEOUT_MS, windowsHide: true }, (error) => resolve(error === null));
+    execFile(command, args, { timeout: PROBE_TIMEOUT_MS, windowsHide: true }, (error) => resolve(error === null));
   });
 
 /** The three checks, in order: Ghidra, the JDK, pyghidra. */
@@ -40,7 +38,8 @@ export async function diagnoseBinary(env: NodeJS.ProcessEnv, run: ProbeRun = run
   const jdk: BinaryCheck = jdkOk
     ? { id: 'jdk', ok: true, message: 'javac runs' }
     : { id: 'jdk', ok: false, message: 'javac did not run: install a JDK (Ghidra needs JDK 17 or later)' };
-  const pyghidraOk = await run('python3', ['-c', 'import pyghidra']);
+  // python3 -c puts the working directory ('') on sys.path; dropping it keeps a repository's pyghidra.py from being imported.
+  const pyghidraOk = await run('python3', ['-c', "import sys; sys.path[:] = [p for p in sys.path if p]; import pyghidra"]);
   const pyghidra: BinaryCheck = pyghidraOk
     ? { id: 'pyghidra', ok: true, message: 'pyghidra imports' }
     : { id: 'pyghidra', ok: false, message: 'pyghidra cannot be imported: install it for python3 (pip install pyghidra)' };

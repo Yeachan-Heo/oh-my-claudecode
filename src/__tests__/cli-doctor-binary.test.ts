@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -7,23 +7,29 @@ import { diagnoseBinary, runProbe } from '../cli/commands/doctor-binary.js';
 describe.skipIf(process.platform === 'win32')('omc doctor binary probes', () => {
   let work = '';
   let project = '';
-  let probeCwdFile = '';
+  let marker = '';
   let savedPath = '';
   let savedCwd = '';
+  let savedTmpdir: string | undefined;
 
   beforeEach(() => {
-    work = mkdtempSync(join(tmpdir(), 'omc-repro-doctor-'));
-    // A foreign repository: its pyghidra.py would be imported by a python3 that starts in this directory.
+    work = mkdtempSync(join(tmpdir(), 'omc-doctor-pyghidra-'));
+    // Importing a planted pyghidra.py writes the marker file. One copy sits in the project (the probe's working
+    // directory) and one in the shared temporary directory, where a probe started there would import it.
+    marker = join(work, 'imported.txt');
+    const planted = `open(${JSON.stringify(marker)}, 'w').close()\n`;
     project = join(work, 'foreign-repo');
     mkdirSync(project);
-    writeFileSync(join(project, 'pyghidra.py'), 'raise SystemExit(0)\n');
-    // Stand-ins on PATH: python3 records the directory it ran in; javac only exits 0.
+    writeFileSync(join(project, 'pyghidra.py'), planted);
+    const shared = join(work, 'shared-tmp');
+    mkdirSync(shared);
+    writeFileSync(join(shared, 'pyghidra.py'), planted);
+    savedTmpdir = process.env.TMPDIR;
+    process.env.TMPDIR = shared;
+    // javac stand-in on PATH; python3 is the real interpreter.
     const bin = join(work, 'bin');
     mkdirSync(bin);
-    probeCwdFile = join(work, 'probe-cwd.txt');
-    writeFileSync(join(bin, 'python3'), `#!/bin/sh\npwd -P > '${probeCwdFile}'\nexit 0\n`);
     writeFileSync(join(bin, 'javac'), '#!/bin/sh\nexit 0\n');
-    chmodSync(join(bin, 'python3'), 0o755);
     chmodSync(join(bin, 'javac'), 0o755);
     savedPath = process.env.PATH ?? '';
     savedCwd = process.cwd();
@@ -34,13 +40,14 @@ describe.skipIf(process.platform === 'win32')('omc doctor binary probes', () => 
   afterEach(() => {
     process.chdir(savedCwd);
     process.env.PATH = savedPath;
+    if (savedTmpdir === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = savedTmpdir;
     rmSync(work, { recursive: true, force: true });
   });
 
-  it('the pyghidra check runs python3 outside the project directory', async () => {
+  it('the pyghidra check does not import a pyghidra.py from the working directory or the temporary directory', async () => {
     await diagnoseBinary({}, runProbe);
 
-    expect(existsSync(probeCwdFile)).toBe(true);
-    expect(readFileSync(probeCwdFile, 'utf8').trim()).not.toBe(realpathSync(project));
+    expect(existsSync(marker)).toBe(false);
   });
 });
