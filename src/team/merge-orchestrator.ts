@@ -354,59 +354,127 @@ function ensureMergerWorktree(repoRoot: string, mergerPath: string, leaderBranch
   });
 }
 
-/** Path of the worktree that has the leader branch checked out, or undefined when none does. */
-function leaderWorktreePath(repoRoot: string, leaderBranch: string): string | undefined {
-  const out = gitOutput(repoRoot, 'worktree', 'list', '--porcelain');
-  let path: string | undefined;
-  for (const line of out.split('\n')) {
+/** Merger checkouts, from this team or an older build's. They never take the leader's files. */
+const MERGER_CHECKOUT = /[\\/]team[\\/][^\\/]+[\\/]merger$/;
+
+interface Checkout {
+  path: string;
+  branch?: string;
+}
+
+function listCheckouts(repoRoot: string): Checkout[] {
+  const checkouts: Checkout[] = [];
+  for (const line of gitOutput(repoRoot, 'worktree', 'list', '--porcelain').split('\n')) {
     if (line.startsWith('worktree ')) {
-      path = line.slice('worktree '.length).trim();
-    } else if (line === `branch refs/heads/${leaderBranch}`) {
-      // A worktree whose directory was deleted but not pruned holds no checkout.
-      return path && existsSync(path) ? path : undefined;
+      checkouts.push({ path: line.slice('worktree '.length).trim() });
+    } else if (line.startsWith('branch ') && checkouts.length > 0) {
+      checkouts[checkouts.length - 1].branch = line.slice('branch '.length).trim();
     }
   }
-  return undefined;
+  // A worktree whose directory was deleted but not pruned holds no checkout.
+  return checkouts.filter((checkout) => existsSync(checkout.path) && !MERGER_CHECKOUT.test(checkout.path));
+}
+
+/** Branch that a rebase in the worktree at `worktreePath` is finishing, or undefined when none runs there. */
+function rebaseBranch(worktreePath: string): string | undefined {
+  const stateDir = rebaseStateDir(worktreePath);
+  if (!stateDir) return undefined;
+  try {
+    return readFileSync(join(stateDir, 'head-name'), 'utf-8').trim();
+  } catch {
+    return undefined;
+  }
 }
 
 /**
- * Move the leader branch from `leaderSha` to `mergeCommit`.
- * With a leader worktree, `merge --ff-only` also refreshes its files and index, and refuses when
- * local changes collide or HEAD is no longer `leaderSha`. Without one, the ref moves alone, as before.
- * Throws, and moves nothing, when the leader cannot take the commit.
+ * Worktree that takes the leader branch's files and index, or undefined when no worktree checks it out.
+ * The repository's own worktree wins when it holds the branch. Throws when the branch is being rebased (its
+ * worktree then has a detached HEAD) or when several other worktrees hold it.
+ */
+function leaderWorktreePath(repoRoot: string, leaderBranch: string): string | undefined {
+  const branchRef = `refs/heads/${leaderBranch}`;
+  const checkouts = listCheckouts(repoRoot);
+  for (const checkout of checkouts) {
+    if (rebaseBranch(checkout.path) === branchRef) {
+      throw new Error(`${leaderBranch} is being rebased in ${checkout.path}`);
+    }
+  }
+  const holders = checkouts.filter((checkout) => checkout.branch === branchRef);
+  if (holders.length === 0) return undefined;
+  const root = safeRealpath(repoRoot);
+  const own = holders.find((checkout) => safeRealpath(checkout.path) === root);
+  if (own) return own.path;
+  if (holders.length === 1) return holders[0].path;
+  throw new Error(`${leaderBranch} is checked out in several worktrees: ${holders.map((h) => h.path).join(', ')}`);
+}
+
+/** Outcome of moving the leader branch. Only `advanced` moves it. */
+type LeaderAdvance =
+  | { status: 'advanced' }
+  | { status: 'moved' }
+  | { status: 'blocked'; worktreePath?: string; detail: string };
+
+function gitErrorText(err: unknown): string {
+  const stderr = String((err as { stderr?: unknown }).stderr ?? '').trim();
+  return stderr || (err instanceof Error ? err.message : String(err));
+}
+
+/**
+ * Move the leader branch from `leaderSha` to `mergeCommit`, or move nothing.
+ * `moved`: the branch no longer points at `leaderSha` (it was reset or moved during the merge), or the
+ * compare-and-swap lost a race. `blocked`: the leader cannot take the commit. With a leader worktree,
+ * `merge --ff-only` refuses when local changes overlap the merge or when HEAD is not an ancestor of
+ * `mergeCommit`; the leader branch is also blocked while it is being rebased or several worktrees hold it.
+ * With a leader worktree, `merge --ff-only` also refreshes its files and index. Without one, the ref
+ * moves alone through a compare-and-swap.
  */
 function advanceLeader(
   repoRoot: string,
   leaderBranch: string,
   leaderSha: string,
   mergeCommit: string,
-): void {
-  const leaderWt = leaderWorktreePath(repoRoot, leaderBranch);
-  if (leaderWt) {
-    gitOutput(leaderWt, 'merge', '--ff-only', mergeCommit);
-    return;
+): LeaderAdvance {
+  let leaderWt: string | undefined;
+  try {
+    leaderWt = leaderWorktreePath(repoRoot, leaderBranch);
+  } catch (err) {
+    return { status: 'blocked', detail: gitErrorText(err) };
   }
-  gitOutput(repoRoot, 'update-ref', '-m', 'omc auto-merge', `refs/heads/${leaderBranch}`, mergeCommit, leaderSha);
+  // Read the ref again right before the update: a reset during the merge must not be carried forward.
+  if (gitRevParseHead(repoRoot, leaderBranch) !== leaderSha) return { status: 'moved' };
+  try {
+    if (leaderWt) {
+      gitOutput(leaderWt, 'merge', '--ff-only', '--no-autostash', '--no-overwrite-ignore', '--quiet', mergeCommit);
+    } else {
+      gitOutput(repoRoot, 'update-ref', '-m', 'omc auto-merge', `refs/heads/${leaderBranch}`, mergeCommit, leaderSha);
+    }
+  } catch (err) {
+    if (!leaderWt) return { status: 'moved' };
+    return { status: 'blocked', worktreePath: leaderWt, detail: gitErrorText(err) };
+  }
+  return { status: 'advanced' };
 }
 
 function formatLeaderBlockedMessage(input: {
   workerName: string;
   workerBranch: string;
   leaderBranch: string;
-  worktreePath: string;
+  worktreePath?: string;
   detail: string;
 }): string {
+  const where = input.worktreePath
+    ? `your worktree at \`${input.worktreePath}\` refused the update`
+    : 'the leader branch could not take the update';
   return [
     `## Auto-merge waiting: ${input.workerName} is not in your branch yet`,
     '',
-    `\`${input.workerBranch}\` is ready to merge into \`${input.leaderBranch}\`, but your worktree at \`${input.worktreePath}\` refused the update:`,
+    `\`${input.workerBranch}\` is ready to merge into \`${input.leaderBranch}\`, but ${where}:`,
     '',
     '```',
     input.detail,
     '```',
     '',
-    'Nothing was changed. Local changes that overlap the merge, or a HEAD that moved, block it. '
-      + 'The merge is retried on every cycle and lands once the blocker is gone.',
+    'Nothing was changed. The merge is retried with a growing delay and lands once the blocker is gone.',
   ].join('\n');
 }
 
@@ -803,15 +871,11 @@ export async function startMergeOrchestrator(
         }
 
         if (!result.mergeCommit) return 'worker-base-unknown';
-        try {
-          advanceLeader(config.repoRoot, leaderBranchName, tips.leaderSha, result.mergeCommit);
-        } catch (err) {
-          // Nothing moved. The next cycle merges again against the leader's current state.
-          const leaderWt = leaderWorktreePath(config.repoRoot, leaderBranchName);
-          // Without a leader worktree the only refusal is the compare-and-swap: the ref moved.
-          if (!leaderWt) return 'worker-base-unknown';
-          const stderr = String((err as { stderr?: unknown }).stderr ?? '').trim();
-          const detail = stderr || String(err);
+        const landed = advanceLeader(config.repoRoot, leaderBranchName, tips.leaderSha, result.mergeCommit);
+        if (landed.status === 'moved') return 'worker-base-unknown';
+        if (landed.status === 'blocked') {
+          // Count it as a failure so the poll interval backs off while the leader stays blocked.
+          entry.consecutiveFailures += 1;
           const key = `${tips.leaderSha}:${workerSha}`;
           if (entry.leaderBlockedKey !== key) {
             entry.leaderBlockedKey = key;
@@ -819,10 +883,10 @@ export async function startMergeOrchestrator(
               workerName: entry.workerName,
               workerBranch: entry.workerBranch,
               leaderBranch: config.leaderBranch,
-              worktreePath: leaderWt,
-              detail,
+              worktreePath: landed.worktreePath,
+              detail: landed.detail,
             }), config.cwd).catch(() => undefined);
-            await logEvent({ type: 'leader_blocked', worker: entry.workerName, reason: detail });
+            await logEvent({ type: 'leader_blocked', worker: entry.workerName, reason: landed.detail });
           }
           return 'leader-blocked';
         }
