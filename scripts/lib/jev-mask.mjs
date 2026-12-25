@@ -595,7 +595,7 @@ const HIGH_CONFIDENCE_RULES = [
   [urlPasswordParts],
   [/((?:authorization|proxy-authorization)(?:["'][ \t]*:[ \t]*["']?|[ \t]*:[ \t]*(?:["'][ \t]*(?=(?:bearer|basic|token)[ \t]+))?)(?!`?(?:[A-Za-z][A-Za-z0-9._-]*[ \t]+)?\$)(?:(?:bearer|basic|token)[ \t]*)?)[^\s"']+/gi],
   [/((?:authorization|proxy-authorization)(?:["'][ \t]*:[ \t]*["']?|[ \t]*:[ \t]*(?:["'][ \t]*(?=[A-Za-z][A-Za-z0-9._-]*[ \t]+))?))(?!(?:bearer|basic|token)[ \t])(?!`?(?:[A-Za-z][A-Za-z0-9._-]*[ \t]+)?\$)(?:[A-Za-z][A-Za-z0-9._-]*[ \t]+[A-Za-z][A-Za-z0-9_-]*=[^\r\n]*|[A-Za-z][A-Za-z0-9._-]*[ \t]+[^\s"']+)/gi],
-  [/((?:set-)?cookie(?:["'][ \t]*:[ \t]*["']?|[ \t]*:[ \t]*))(?![ \t]*`?\$)[^\r\n"']+/gi],
+  [/((?:set-)?cookie(?:["'][ \t]*:[ \t]*["']?|[ \t]*:[ \t]*))[^\r\n"']+/gi],
   [/(\bbearer[ \t]+)[A-Za-z0-9._~+/=-]{8,}/gi],
   [/((?:^|\s)(?:-u|--user)(?:[ \t]+|=)["']?[^\s:"']+:)(?!`?\$)[^\s"']+/g],
   [/((?:^|\s)--(?:password|passwd|pass|token|secret|api-key|apikey|access-token|auth-token|client-secret)(?:[ \t]+|=)["']?)(?!`?\$)[^\s"']+/gi],

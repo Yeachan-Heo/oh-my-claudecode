@@ -88,8 +88,8 @@ describe('masking of credential assignments', () => {
     expect(out).toBe('DB_PASSWORD=***');
   });
 
-  it('keeps the space of a Cookie header with a variable', () => {
-    expect(maskHighConfidenceSecrets('Cookie: $Version=1; SID=abc')).toBe('Cookie: $Version=1; SID=abc');
+  it('keeps the space of a Cookie header, as dev does, with a variable-like value', () => {
+    expect(maskHighConfidenceSecrets('Cookie: $Version=1; SID=abc')).toBe('Cookie: ***');
   });
 });
 
