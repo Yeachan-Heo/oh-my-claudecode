@@ -2289,7 +2289,7 @@ const COMMAND_TOOLS = new Set(['Bash', 'Monitor', 'PowerShell']);
 // PowerShell writes: the cmdlets, their short aliases and the redirections name their target as a word, and the backslash is the path separator there.
 // The command is read with `\` as `/`, split into words, and a word that names a protected path (the supervision configuration, an extra protected
 // directory, a .git component) is a denial. A word that starts with `-` is a parameter, not a path.
-const POWERSHELL_WRITE = /(?<![\w-])(?:set-content|add-content|out-file|clear-content|set-item|new-item|remove-item|copy-item|move-item|rename-item|tee-object|export-csv|export-clixml|sc|ac|ni|ri|rm|rd|rmdir|del|erase|cpi|cp|copy|mi|mv|move|ren|rni|tee)(?![\w-])|>/i;
+const POWERSHELL_WRITE = /(?<![\w-])(?:set-content|add-content|out-file|clear-content|set-item|new-item|remove-item|copy-item|move-item|rename-item|tee-object|export-csv|export-clixml|sc|ac|ni|ri|rm|rd|rmdir|del|erase|cpi|cp|copy|mi|mv|move|ren|rni|tee|clc|si)(?![\w-])|-outfile(?![\w-])|\[io\.file\]::(?:write|append|copy|move|delete|create|replace)|>/i;
 function powershellWriteReason(command, config) {
   if (!POWERSHELL_WRITE.test(command)) return null;
   const text = command.replace(/\$\{HOME\}|\$env:(?:USERPROFILE|HOME)\b/gi, '$HOME').replace(/\\/g, '/');
