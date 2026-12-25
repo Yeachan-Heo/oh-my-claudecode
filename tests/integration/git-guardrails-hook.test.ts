@@ -2735,12 +2735,12 @@ describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', ()
     expect(snapshots(repo).some((name) => readFileSync(join(repo, '.git', 'omc-preserve', name, 'manifest.json'), 'utf8').includes('ignored.log'))).toBe(true);
   });
 
-  it('counts a reset in a shell text beside a reset on the line as a second target', async () => {
+  it('keeps one copy of the same state for a reset and a reset in a shell text on the same line', async () => {
     const repo = dirtyRepo();
     const result = await runHook("git reset --hard; bash -c 'git reset --hard'", { OMC_GIT_GUARDRAILS: '0', ...preserve }, repo);
 
     expect(result.code).toBe(0);
-    expect(snapshots(repo)).toHaveLength(2);
+    expect(snapshots(repo)).toHaveLength(1);
   });
 
   it('keeps the ignored files of a git clean read behind a here-string', async () => {
