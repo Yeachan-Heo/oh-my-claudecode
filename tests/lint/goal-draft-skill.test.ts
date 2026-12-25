@@ -20,7 +20,12 @@ describe('goal-draft skill', () => {
 
   it('hands the condition to the user as a /goal line and never runs /goal itself', () => {
     expect(SKILL).toContain('/goal <');
-    expect(SKILL).toContain('Do not run /goal yourself.');
+    expect(SKILL).toMatch(/do not run \/goal/i);
+  });
+
+  it('says what to do when the omc binary is not on PATH, so the validator is not faked', () => {
+    expect(SKILL).toMatch(/`omc` is not found[^\n]*the validator was not run/);
+    expect(SKILL).toContain('Needs clarification');
   });
 
   it('names no paths of the maintainer machine', () => {

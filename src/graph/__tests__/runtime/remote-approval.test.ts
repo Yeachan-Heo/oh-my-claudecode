@@ -673,6 +673,17 @@ describe("human-ask file protocol (E12-05 sub-steps 4-5)", () => {
     expect(prompter.poll(ASK())).toBeNull();
   });
 
+  it("polls an answer whose recorded project root was removed after the answer was given", () => {
+    const projectRoot = makeRunsRoot();
+    const runsRoot = makeRunsRoot();
+    mkdirSync(join(runsRoot, "run-1"), { recursive: true });
+    const prompter = createHumanAskPrompter({ runsRoot, runId: "run-1", projectRoot });
+    prompter.open(ASK(), Date.now());
+    writeHumanAnswer({ runsRoot, runId: "run-1", activationId: "ask-act0", input: { env: "staging" }, projectRoot });
+    rmSync(projectRoot, { recursive: true, force: true });
+    expect(prompter.poll(ASK())).toEqual({ env: "staging" });
+  });
+
   it("refuses a filepath that escapes the project through .. or a symlink", () => {
     const { projectRoot, runsRoot } = setupProject();
     createHumanAskPrompter({ runsRoot, runId: "run-1", projectRoot }).open(ASK(FILE_FIELDS), Date.now());

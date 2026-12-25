@@ -36,10 +36,19 @@ function readConfigFile(): { config: Record<string, unknown>; snapshot: UserFile
   return { config: parsed, snapshot };
 }
 
-/** The `voice` section; an absent or malformed section reads as empty. */
+/**
+ * The `voice` section; an absent file or section reads as empty. A section that is not an object, or a voiceId that is
+ * not a string, is an error: a misspelt setting must not fall back to the default voice without a word.
+ */
 export function readVoiceConfig(): Record<string, unknown> {
-  const voice = readConfigFile().config.voice;
-  return isPlainObject(voice) ? voice : {};
+  const path = voiceConfigPath();
+  const { config } = readConfigFile();
+  if (config.voice === undefined) return {};
+  if (!isPlainObject(config.voice)) throw new Error(`${path}: "voice" must be a JSON object`);
+  if (config.voice.voiceId !== undefined && typeof config.voice.voiceId !== "string") {
+    throw new Error(`${path}: "voice.voiceId" must be a string`);
+  }
+  return config.voice;
 }
 
 /**

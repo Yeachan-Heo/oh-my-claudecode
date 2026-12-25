@@ -14,11 +14,12 @@
  */
 
 import { spawn, spawnSync } from "child_process";
-import { existsSync, linkSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "fs";
+import { tmpdir } from "os";
 import { basename, dirname, join, resolve } from "path";
 import { randomUUID } from "crypto";
 import { getGlobalOmcStateRoot } from "../utils/paths.js";
-import { getProcessStartIdentitySync } from "../platform/process-utils.js";
+import { getProcessStartIdentitySync, killProcessTreeSync } from "../platform/process-utils.js";
 
 export interface TtsOptions {
   env?: NodeJS.ProcessEnv;
@@ -26,6 +27,9 @@ export interface TtsOptions {
   /** Voice id or name passed to the engine; empty means the engine default. */
   voice?: string;
 }
+
+/** A WAV render that runs longer than this is ended and rejected, so a hung engine cannot hold its caller. */
+const ENGINE_TIMEOUT_MS = 60_000;
 
 const SPEAKER_PID_FILE = "voice-speaker.pid";
 const SPEAKER_LOCK_FILE = "voice-speaker.lock";
@@ -86,7 +90,7 @@ export function engineEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 }
 
 /** Splits an argv template on whitespace; single and double quotes group a token. */
-export function splitArgv(template: string): string[] {
+export function splitArgv(template: string, variable = "OMC_VOICE_TTS_CMD"): string[] {
   const tokens: string[] = [];
   let current = "";
   let quote: '"' | "'" | null = null;
@@ -107,13 +111,13 @@ export function splitArgv(template: string): string[] {
       inToken = true;
     }
   }
-  if (quote) throw new Error("OMC_VOICE_TTS_CMD has an unclosed quote");
+  if (quote) throw new Error(`${variable} has an unclosed quote`);
   if (inToken) tokens.push(current);
   return tokens;
 }
 
 function fill(token: string, values: Record<string, string>): string {
-  return token.replace(/\{(text_path|voice)\}/g, (_, key: string) => values[key] ?? "");
+  return token.replace(/\{(text_path|audio_path|voice)\}/g, (_, key: string) => values[key] ?? "");
 }
 
 /** The argv template of the speech engine: the configured one, else the platform engine. */
@@ -567,4 +571,83 @@ export function describeEngine(env: NodeJS.ProcessEnv = process.env, platform: N
   } catch {
     return "none (set OMC_VOICE_TTS_CMD)";
   }
+}
+
+/**
+ * The argv template of the file render: OMC_VOICE_TTS_WAV_CMD, else the platform engine's form that writes {audio_path}.
+ */
+function wavEngineTemplate(env: NodeJS.ProcessEnv, platform: NodeJS.Platform, voice: string): string[] {
+  const configured = env.OMC_VOICE_TTS_WAV_CMD?.trim();
+  if (configured) return splitArgv(configured, "OMC_VOICE_TTS_WAV_CMD");
+  const voiceArgs = voice ? ["-v", "{voice}"] : [];
+  if (platform === "darwin") {
+    return ["say", ...voiceArgs, "-f", "{text_path}", "-o", "{audio_path}", "--data-format=LEI16@22050"];
+  }
+  if (platform === "linux") {
+    return ["espeak-ng", ...voiceArgs, "-f", "{text_path}", "-w", "{audio_path}"];
+  }
+  throw new Error(`no default voice engine on ${platform}; set OMC_VOICE_TTS_WAV_CMD`);
+}
+
+/**
+ * Renders the text to a WAV file at wavPath with the engine and resolves once the engine has exited 0 and written the
+ * file. The engine reads the text from a temporary directory, which is removed when the engine ends. The engine is ended
+ * and the promise rejected after ENGINE_TIMEOUT_MS; a template without {audio_path} is rejected before the engine runs.
+ */
+export function synthesizeToFile(text: string, wavPath: string, options: TtsOptions = {}): Promise<void> {
+  if (text.trim() === "") return Promise.reject(new Error("nothing to synthesize: the text is empty"));
+  const env = options.env ?? process.env;
+  let template: string[];
+  try {
+    template = wavEngineTemplate(env, options.platform ?? process.platform, options.voice ?? "");
+  } catch (error) {
+    return Promise.reject(error);
+  }
+  // Checked before the engine runs: a template without {audio_path} would play the speech on this machine and then fail.
+  if (!template.some((token) => token.includes("{audio_path}"))) {
+    return Promise.reject(new Error("OMC_VOICE_TTS_WAV_CMD has no {audio_path}, so it cannot write the WAV file a voice note needs"));
+  }
+  const workDir = mkdtempSync(join(tmpdir(), "omc-tts-"));
+  const textPath = join(workDir, "text.txt");
+  writeFileSync(textPath, text, { mode: 0o600 });
+  const [cmd, ...args] = template.map((token) =>
+    fill(token, { text_path: textPath, audio_path: wavPath, voice: options.voice ?? "" }),
+  );
+
+  return new Promise((resolvePromise, reject) => {
+    const cleanup = () => rmSync(workDir, { recursive: true, force: true });
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(cmd, args, {
+        stdio: "ignore",
+        windowsHide: true,
+        env: engineEnv(env),
+        // On POSIX the engine leads its own process group, so a timeout signals every process it started.
+        detached: process.platform !== "win32",
+      });
+    } catch (error) {
+      // A synchronous spawn failure (EINVAL for a .cmd file without a shell, for example) must not leave the text directory behind.
+      cleanup();
+      reject(new Error(`voice engine ${cmd} failed to start: ${error instanceof Error ? error.message : String(error)}`));
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (child.pid !== undefined) killProcessTreeSync(child.pid, "SIGKILL");
+      else child.kill("SIGKILL");
+      cleanup();
+      reject(new Error(`voice engine ${cmd} passed the time limit of ${ENGINE_TIMEOUT_MS} ms`));
+    }, ENGINE_TIMEOUT_MS);
+    child.on("error", (error) => {
+      clearTimeout(timer);
+      cleanup();
+      reject(new Error(`voice engine ${cmd} failed to start: ${error.message}`));
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      cleanup();
+      if (code !== 0) return reject(new Error(`voice engine ${cmd} ended with exit code ${code}`));
+      if (!existsSync(wavPath)) return reject(new Error(`voice engine ${cmd} did not write ${wavPath}`));
+      resolvePromise();
+    });
+  });
 }

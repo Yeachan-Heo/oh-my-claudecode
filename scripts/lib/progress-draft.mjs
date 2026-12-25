@@ -13,6 +13,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { isOffRecordEgress, offRecordMarkerExists } from './off-record-gate.mjs';
 
 const DIST = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'dist');
 const { getOmcRoot } = await import(pathToFileURL(join(DIST, 'lib', 'worktree-paths.js')).href);
@@ -34,7 +35,10 @@ const FIELD_MAX = { tool: TOOL_NAME_MAX, arg: TOOL_ARG_MAX, text: TEXT_MAX, erro
 const ARG_SECRET_RULES = [
   [/([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]+@/gi, '$1****@'],
   [/(\s-u\s+)(?=\S*:)\S+/g, '$1****'],
-  [/(\s--?(?:password|passwd|token|secret|api-key)[= ]?)\S+/gi, '$1****'],
+  [/(\s--user(?:=|\s+))(?=\S*:)\S+/g, '$1****'],
+  [/(\s--?(?:password|passwd|token|secret|api-key)[= ]?)(?:"[^"]*"|'[^']*'|\S+)/gi, '$1****'],
+  [/(\bsshpass\s+-p\s*)(?:"[^"]*"|'[^']*'|\S+)/g, '$1****'],
+  [/(\bX-API-Key:\s*)[^\s"']+/gi, '$1****'],
   [/(\s-p)(?=\S)\S+/g, '$1****'],
   [/\b([A-Za-z_][A-Za-z0-9_]*(?:PASSWORD|PASS|SECRET|TOKEN|API_?KEY|PW)[A-Za-z0-9_]*=)\S+/gi, '$1****'],
 ];
@@ -43,7 +47,6 @@ const ROW_KINDS = new Map([
   ['UserPromptSubmit', 'start'],
   ['PostToolUse', 'tool'],
   ['Stop', 'end'],
-  ['Interrupt', 'interrupt'],
   ['StopFailure', 'error'],
 ]);
 
@@ -78,12 +81,19 @@ function maskToolArgSecrets(value) {
   return ARG_SECRET_RULES.reduce((text, [pattern, replacement]) => text.replace(pattern, replacement), value);
 }
 
+/** A field with its secrets masked: a tool argument by the argument rules, assistant text as conversation text. */
+function redactField(key, value) {
+  if (key === 'arg') return redactTokens(maskToolArgSecrets(value), { keyShapes: true });
+  if (key === 'text') return redactTokens(value, { keyShapes: true, tokenShapedAuthorization: true });
+  return redactTokens(value);
+}
+
 /** A row as one JSON object: redacted, cut per field, and shortened until it fits PROGRESS_ROW_MAX_BYTES. */
 function buildRow(kind, data) {
   const row = { ts: new Date().toISOString(), kind };
   for (const [key, value] of Object.entries(fieldsFor(kind, data))) {
     if (typeof value !== 'string' || value === '') continue;
-    const masked = Array.from(redactTokens(key === 'arg' ? maskToolArgSecrets(value) : value));
+    const masked = Array.from(redactField(key, value));
     row[key] = masked.slice(0, FIELD_MAX[key]).join('');
     if (masked.length > FIELD_MAX[key]) row.cut = true;
   }
@@ -130,7 +140,7 @@ function currentPane(env) {
 
 /**
  * Records one hook event for the channel stream. `event` is the hook event name
- * (UserPromptSubmit, PostToolUse, Stop, Interrupt, StopFailure); other events
+ * (UserPromptSubmit, PostToolUse, Stop, StopFailure); other events
  * and a session id that is not a plain identifier record nothing.
  * Returns true when a row was written.
  */
@@ -139,6 +149,9 @@ export function recordChannelStreamRow(event, data, directory, env = process.env
   if (!kind || channelStreamFlags(env).size === 0) return false;
   const sessionId = data?.session_id ?? data?.sessionId;
   if (typeof sessionId !== 'string' || !SESSION_ID.test(sessionId)) return false;
+  // An off-record session writes no row and no pointer. The marker decides whatever the switch says, as the reply daemon
+  // reads it: a hook run without OMC_OFF_RECORD must not leave a pointer for such a session.
+  if (offRecordMarkerExists(sessionId, env) || isOffRecordEgress({ sessionId, prompt: data?.prompt }, env)) return false;
 
   const progressPath = join(getOmcRoot(directory), 'state', 'sessions', sessionId, 'progress.jsonl');
   const row = buildRow(kind, data);

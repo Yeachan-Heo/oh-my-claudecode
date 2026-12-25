@@ -34,10 +34,11 @@ interface IrcStub {
 
 /** A loopback IRC server: answers NICK and USER with 001, echoes JOIN unless told not to. */
 async function startIrcStub(
-  options: { echoJoin?: boolean; closeAtOnce?: boolean; takenNick?: string; refuseJoin?: boolean } = {},
+  options: { echoJoin?: boolean; closeAtOnce?: boolean; takenNick?: string; refuseJoin?: boolean; answerPing?: boolean; accountTag?: boolean; refuseFirstJoin?: boolean; nickLimit?: number; refuseMessages?: boolean } = {},
 ): Promise<IrcStub> {
   const lines: string[] = [];
   const sockets: Socket[] = [];
+  let joins = 0;
   let current: Socket | undefined;
   const server = createServer((socket) => {
     current = socket;
@@ -60,12 +61,20 @@ async function startIrcStub(
         lines.push(line);
         const [command, ...rest] = line.split(" ");
         if (command === "NICK") {
-          nick = rest[0];
+          nick = rest[0].slice(0, options.nickLimit);
           if (nick === options.takenNick) socket.write(`:irc.test 433 * ${nick} :Nickname is already in use\r\n`);
         }
         if (command === "USER" && nick !== options.takenNick) socket.write(`:irc.test 001 ${nick} :Welcome\r\n`);
-        if (command === "JOIN" && options.refuseJoin) socket.write(`:irc.test 473 ${nick} ${rest[0]} :Cannot join channel (+i)\r\n`);
+        if (command === "JOIN") joins += 1;
+        if (command === "JOIN" && (options.refuseJoin || (options.refuseFirstJoin && joins === 1))) {
+          socket.write(`:irc.test 473 ${nick} ${rest[0]} :Cannot join channel (+i)\r\n`);
+        }
         else if (command === "JOIN" && (options.echoJoin ?? true)) socket.write(`:${nick}!u@irc.test JOIN ${rest[0]}\r\n`);
+        if (command === "PRIVMSG" && options.refuseMessages && rest[0] === "#omc") {
+          socket.write(`:irc.test 404 ${nick} #omc :Cannot send to channel\r\n`);
+        }
+        if (command === "CAP" && options.accountTag && rest[0] === "REQ") socket.write(":irc.test CAP * ACK :account-tag\r\n");
+        if (command === "PING" && options.answerPing !== false) socket.write(`:irc.test PONG irc.test ${rest[0]}\r\n`);
         if (command === "QUIT") socket.end();
       }
     });
@@ -179,7 +188,7 @@ describe("irc inbound", () => {
     expect(decisions).toEqual(["bob:drop", "alice:none"]);
   });
 
-  it("gives a repeated line the same message id: the id is the same for both deliveries", async () => {
+  it("gives every received line its own message id, so a repeated text is not dropped as a duplicate", async () => {
     const stub = await startIrcStub();
     const controller = new AbortController();
     const ids: string[] = [];
@@ -197,7 +206,7 @@ describe("irc inbound", () => {
     stub.push(":alice!a@h PRIVMSG #omc :continue");
     await run;
     await stub.close();
-    expect(ids[0]).toBe(ids[1]);
+    expect(ids[0]).not.toBe(ids[1]);
   });
 
   it("keeps the growing pause when the server closes each connection at once", async () => {
@@ -216,6 +225,124 @@ describe("irc inbound", () => {
     });
     await stub.close();
     expect(pauses).toEqual([2000, 5000, 10000]);
+  });
+
+  it("takes the sender from the account the server reports, and drops a message with no account", async () => {
+    const stub = await startIrcStub({ accountTag: true });
+    const controller = new AbortController();
+    const received: Array<{ senderId: string; sender: string }> = [];
+    const guard = setTimeout(() => controller.abort(), 3000);
+    const run = runIrcInbound({
+      settings: ircSettings(ircEnv(stub.port))!,
+      onMessage: (message) => {
+        received.push({ senderId: message.senderId, sender: message.sender });
+        if (received.length === 2) controller.abort();
+      },
+      signal: controller.signal,
+      log: vi.fn(),
+    });
+    await waitFor(() => stub.lines.includes("JOIN #omc"));
+    stub.push("@account=alice :mallory!m@h PRIVMSG #omc :one");
+    stub.push(":alice!a@h PRIVMSG #omc :two");
+    stub.push("@account=bob :bob!b@h PRIVMSG #omc :three");
+    await run;
+    clearTimeout(guard);
+    await stub.close();
+
+    expect(stub.lines).toContain("CAP REQ :account-tag");
+    expect(received).toEqual([
+      { senderId: "alice", sender: "mallory" },
+      { senderId: "bob", sender: "bob" },
+    ]);
+  });
+
+  it("logs one line per nick for a message with no account, and keeps listening", async () => {
+    const stub = await startIrcStub({ accountTag: true });
+    const controller = new AbortController();
+    const received: string[] = [];
+    const log = vi.fn();
+    const guard = setTimeout(() => controller.abort(), 3000);
+    const run = runIrcInbound({
+      settings: ircSettings(ircEnv(stub.port))!,
+      onMessage: (message) => {
+        received.push(message.sender);
+        if (message.sender === "alice") controller.abort();
+      },
+      signal: controller.signal,
+      log,
+    });
+    await waitFor(() => stub.lines.includes("JOIN #omc"));
+    stub.push(":carol!c@h PRIVMSG #omc :one");
+    stub.push(":carol!c@h PRIVMSG #omc :two");
+    stub.push(":dave!d@h PRIVMSG #omc :three");
+    stub.push("@account=alice :alice!a@h PRIVMSG #omc :four");
+    await run;
+    clearTimeout(guard);
+    await stub.close();
+
+    expect(received).toEqual(["alice"]);
+    const warnings = log.mock.calls.map(([text]) => String(text)).filter((text) => text.includes("dropped a message"));
+    expect(warnings).toHaveLength(2);
+    expect(warnings[0]).toContain("carol");
+    expect(warnings[1]).toContain("dave");
+  });
+
+  it("warns once at start when the server does not confirm account-tag", async () => {
+    const stub = await startIrcStub();
+    const controller = new AbortController();
+    const log = vi.fn();
+    const run = runIrcInbound({ settings: ircSettings(ircEnv(stub.port))!, onMessage: vi.fn(), signal: controller.signal, log });
+    await waitFor(() => stub.lines.includes("JOIN #omc"));
+    controller.abort();
+    await run;
+    await stub.close();
+
+    const warnings = log.mock.calls.filter(([text]) => String(text).includes("account-tag"));
+    expect(warnings).toHaveLength(1);
+  });
+
+  it("joins the channel again after a refused join and after a kick", async () => {
+    const stub = await startIrcStub({ refuseFirstJoin: true });
+    const controller = new AbortController();
+    const log = vi.fn();
+    const guard = setTimeout(() => controller.abort(), 3000);
+    const run = runIrcInbound({
+      settings: ircSettings(ircEnv(stub.port))!,
+      onMessage: vi.fn(),
+      signal: controller.signal,
+      log,
+      rejoinMs: 20,
+    });
+    await waitFor(() => stub.lines.filter((line) => line === "JOIN #omc").length === 2);
+    stub.push(":op!o@h KICK #omc omc :bye");
+    await waitFor(() => stub.lines.filter((line) => line === "JOIN #omc").length === 3);
+    controller.abort();
+    await run;
+    clearTimeout(guard);
+    await stub.close();
+
+    expect(log).toHaveBeenCalledWith(expect.stringMatching(/left #omc \(473\)/));
+    expect(log).toHaveBeenCalledWith(expect.stringMatching(/left #omc \(KICK\)/));
+  });
+
+  it("drops a connection that goes silent without closing, and reconnects", async () => {
+    const stub = await startIrcStub({ answerPing: false });
+    const controller = new AbortController();
+    const log = vi.fn();
+    const guard = setTimeout(() => controller.abort(), 3000);
+    await runIrcInbound({
+      settings: ircSettings(ircEnv(stub.port))!,
+      onMessage: vi.fn(),
+      signal: controller.signal,
+      log,
+      sleep: async () => controller.abort(),
+      idle: { pingMs: 50, deadMs: 50 },
+    });
+    clearTimeout(guard);
+    await stub.close();
+
+    expect(stub.lines).toContain("PING :omc-idle");
+    expect(log).toHaveBeenCalledWith(expect.stringMatching(/no data from the server/));
   });
 
   it("reconnects after a failed connection with the first backoff pause", async () => {
@@ -294,13 +421,33 @@ describe("irc send", () => {
 
   it("sends at most IRC_MAX_PRIVMSG_LINES lines and marks the cut", async () => {
     const stub = await startIrcStub();
-    const result = await sendIrc({ ...payload, message: "x".repeat(450 * 12) }, ircEnv(stub.port));
+    const result = await sendIrc({ ...payload, message: "x".repeat(450 * 12) }, ircEnv(stub.port), { paceMs: 1 });
     await stub.close();
 
     const privmsgs = stub.lines.filter((line) => line.startsWith("PRIVMSG #omc :"));
     expect(result.success).toBe(true);
     expect(privmsgs).toHaveLength(IRC_MAX_PRIVMSG_LINES);
     expect(privmsgs[privmsgs.length - 1]).toBe("PRIVMSG #omc :[message truncated]");
+  });
+
+  it("fails when the server refuses a line after the join, even though the join went through", async () => {
+    const stub = await startIrcStub({ refuseMessages: true });
+    const result = await sendIrc(payload, ircEnv(stub.port));
+    await stub.close();
+
+    expect(stub.lines).toContain("PRIVMSG #omc :hello");
+    expect(result.success).toBe(false);
+    expect(result.error).toContain("404");
+  });
+
+  it("fails when the server never confirms the lines before the timeout", async () => {
+    const stub = await startIrcStub({ answerPing: false });
+    const result = await sendIrc(payload, ircEnv(stub.port), { timeoutMs: 500 });
+    await stub.close();
+
+    expect(stub.lines).toContain("PRIVMSG #omc :hello");
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/not confirmed/);
   });
 
   it("reports a timeout when the channel join is never confirmed", async () => {
@@ -310,6 +457,15 @@ describe("irc send", () => {
 
     expect(result.success).toBe(false);
     expect(result.error).toMatch(/timed out/);
+  });
+
+  it("matches the join echo to the nick the server registered, when it shortens the send nick", async () => {
+    const stub = await startIrcStub({ nickLimit: 9 });
+    const result = await sendIrc(payload, ircEnv(stub.port, { OMC_IRC_NICK: "omcbotlongnick" }), { timeoutMs: 2000 });
+    await stub.close();
+
+    expect(stub.lines).toContain("NICK omcbotlongnick-tx");
+    expect(result).toEqual({ platform: "irc", success: true });
   });
 
   it("fails without settings", async () => {

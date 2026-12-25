@@ -16,7 +16,7 @@ import { readEnvLines, runSecretCommand } from "../../scripts/lib/secret-command
 export const SECRETS_HELPER_SWITCH = "OMC_SECRETS_HELPER";
 
 /** Default limit for a helper run from a hook: the session-end notification budget is 2 s, the hook 1.5 s. */
-const HOOK_BUDGET_MS = 1000;
+export const HOOK_BUDGET_MS = 1000;
 const DEFAULT_HELPER_TIMEOUT_SECONDS = 3;
 
 /** The only variables the helper may provide: notification tokens and URLs, the Feishu app secret, the factory HMAC secret. */

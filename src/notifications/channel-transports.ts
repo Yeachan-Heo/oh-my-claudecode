@@ -7,6 +7,7 @@
  */
 import { request as httpsRequest } from 'https';
 import { telegramApiRequestOptions } from './dispatcher.js';
+import { redactTokens } from './redact.js';
 
 export interface HttpRequest {
   method: 'GET' | 'POST' | 'PATCH' | 'DELETE' | 'PUT';
@@ -88,6 +89,11 @@ interface TelegramReply {
   description?: string;
 }
 
+/** Chat text, masked as conversation text: a token the assistant quoted never reaches the chat. */
+function maskChatText(text: string): string {
+  return redactTokens(text, { keyShapes: true, tokenShapedAuthorization: true });
+}
+
 /** Slack text with the characters its mrkdwn parser reads as markup or as a mention escaped. */
 export function slackEscape(text: string): string {
   return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -118,12 +124,12 @@ export function telegramDestination(config: { botToken: string; chatId: string }
     platform: 'telegram',
     textLimit: TELEGRAM_TEXT_LIMIT,
     async sendText(text, silent) {
-      const result = (await call('sendMessage', { chat_id: config.chatId, text, disable_notification: silent })) as { message_id: number };
+      const result = (await call('sendMessage', { chat_id: config.chatId, text: maskChatText(text), disable_notification: silent })) as { message_id: number };
       return String(result.message_id);
     },
     async editText(messageId, text) {
       try {
-        await call('editMessageText', { chat_id: config.chatId, message_id: Number(messageId), text });
+        await call('editMessageText', { chat_id: config.chatId, message_id: Number(messageId), text: maskChatText(text) });
       } catch (error) {
         // An edit with the same text is not a failure: the draft already shows it.
         if (!(error instanceof ChannelApiError) || !error.message.includes('message is not modified')) throw error;
@@ -156,11 +162,11 @@ export function discordDestination(config: { botToken: string; channelId: string
     platform: 'discord-bot',
     textLimit: DISCORD_TEXT_LIMIT,
     async sendText(text) {
-      const response = await send('POST', `${base}/messages`, { content: text, allowed_mentions: { parse: [] } });
+      const response = await send('POST', `${base}/messages`, { content: maskChatText(text), allowed_mentions: { parse: [] } });
       return String((JSON.parse(response.body) as { id: string }).id);
     },
     async editText(messageId, text) {
-      await send('PATCH', `${base}/messages/${messageId}`, { content: text, allowed_mentions: { parse: [] } });
+      await send('PATCH', `${base}/messages/${messageId}`, { content: maskChatText(text), allowed_mentions: { parse: [] } });
     },
     async deleteText(messageId) {
       await send('DELETE', `${base}/messages/${messageId}`);
@@ -202,11 +208,11 @@ export function slackDestination(config: { botToken: string; channelId: string }
     platform: 'slack-bot',
     textLimit: SLACK_TEXT_LIMIT,
     async sendText(text) {
-      const reply = await call('chat.postMessage', { channel: config.channelId, text: slackEscape(text) });
+      const reply = await call('chat.postMessage', { channel: config.channelId, text: slackEscape(maskChatText(text)) });
       return String(reply.ts);
     },
     async editText(messageId, text) {
-      await call('chat.update', { channel: config.channelId, ts: messageId, text: slackEscape(text) });
+      await call('chat.update', { channel: config.channelId, ts: messageId, text: slackEscape(maskChatText(text)) });
     },
     async deleteText(messageId) {
       await call('chat.delete', { channel: config.channelId, ts: messageId });

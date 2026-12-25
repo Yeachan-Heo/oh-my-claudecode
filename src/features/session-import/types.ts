@@ -47,6 +47,7 @@ export type SessionImportErrorCode =
   | 'unsupported_format'
   | 'format_mismatch'
   | 'conversation_required'
+  | 'no_messages'
   | 'pointer_too_long'
   | 'unreadable_source'
   | 'write_failed';

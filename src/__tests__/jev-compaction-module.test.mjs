@@ -548,11 +548,16 @@ describe('jev-compaction module: active compaction', () => {
         if (i === 5) return { task_id: 'bg-task-123' };
         return { command: `cat notes-${i}.txt` };
       },
+      result: (i) => (i === 5 ? `TASKOUT-HELD ${'x'.repeat(2000)}` : `RESULT-${i} ${'x'.repeat(2000)}`),
     });
     const run = await compactOnce(messages);
     const [record] = run.records();
     // TaskOutput (at i=5) should be held conservatively
     expect(record.task_output_held).toBeGreaterThanOrEqual(1);
+    // The held result is never sent, stays whole in the conversation, and the sent results are the asked ones.
+    expect(JSON.stringify(run.calls.fetch.map((c) => c.body))).not.toContain('TASKOUT-HELD');
+    expect(resultOf(run.out.messages, 't5')?.text).toBe(resultOf(messages, 't5').text);
+    expect(sentResults(run.calls)).toHaveLength(record.asked);
   });
 
   it('reads a run of a million slashes or backslashes in linear time, in a private-path check and in a command\'s file names', async () => {
@@ -3089,7 +3094,7 @@ describe('jev-compaction module: mirrors and mods API', () => {
     for (const [, , name] of registrations) expect(source).toMatch(new RegExp(`^(?:async )?function\\*? ?${name}\\(`, 'm'));
     const envReads = [...source.matchAll(/\$\.env\.get\(([^)]*)\)/g)].map((m) => m[1].trim());
     expect(envReads.length).toBeGreaterThan(5);
-    for (const arg of envReads) expect(arg).toMatch(/^'[A-Z_]+'$/);
+    for (const arg of envReads) expect(arg).toMatch(/^'[A-Z0-9_]+'$/);
     expect([...source.matchAll(/^\s*import\s.*from\s+'([^']+)'/gm)].map((m) => m[1])).toEqual(['../scripts/lib/jev-mask.mjs', '../scripts/lib/jev-series-mask.mjs', '../scripts/lib/jev-points.mjs', '../scripts/lib/jev-key-check.mjs', '../scripts/lib/jev-answers.mjs', '../scripts/lib/jev-checkpoint-prompts.mjs', '../scripts/lib/jev-binding.mjs', '../scripts/lib/message-groups.mjs']);
     for (const lib of ['jev-mask.mjs', 'jev-series-mask.mjs', 'jev-points.mjs', 'jev-key-check.mjs', 'jev-answers.mjs', 'jev-checkpoint-prompts.mjs', 'jev-binding.mjs', 'message-groups.mjs']) expect(readFileSync(join(root, 'scripts', 'lib', lib), 'utf8')).not.toMatch(/^\s*import\s/m);
     expect(source).not.toMatch(/\bimport\s*\(|\brequire\s*\(|\bprocess\.(?:env|argv|cwd|exit|platform)\b/);
@@ -3115,6 +3120,7 @@ describe('jev-compaction module: settings fallback for the options of the stages
     ['OMC_JEV_COMPACT_NOTIFICATIONS', '1', (c) => c.notifications, true, false],
     ['OMC_JEV_COMPACT_HOOK_ROWS', '1', (c) => Boolean(c.hookRows), true, false],
     ['OMC_JEV_COMPACT_SHORT_TAIL', '1', (c) => c.shortTail, true, false],
+    ['OMC_JEV_COMPACT_THINKING_SUMMARY', '1', (c) => c.thinkingSummary, true, false],
     ['CLAUDE_CODE_AUTO_COMPACT_WINDOW', '150000', (c) => c.autoCompactWindow, '150000', undefined],
     ['CLAUDE_CONFIG_DIR', '/cfg/claude', (c) => c.configDir, '/cfg/claude', undefined],
     ['OMC_JEV_COMPACT_PASTES', 'active', (c) => c.pastes, 'active', 'off'],
@@ -3154,7 +3160,7 @@ describe('jev-compaction module: settings fallback for the options of the stages
     ['OMC_JEV_CHECKPOINT', 'active', (c) => c.jevCheckpoint, true, false],
   ];
   // The keys readConfig read before those options (the other keys of its environment table).
-  const READ_BEFORE = ['OMC_JEV', 'OMC_JEV_SESSION_STRICT', 'TYPESAFE_API_KEY', 'OMC_JEV_ENDPOINT', 'OMC_JEV_MODEL', 'OMC_JEV_LOG_DIR', 'OMC_OFF_RECORD', 'OMC_JEV_MAX_REQUESTS', 'OMC_JEV_EXCERPT_CHARS_COMPACTION', 'OMC_JEV_COMPACT_AT_PERCENT', 'OMC_JEV_COMPACT_TARGET', 'OMC_JEV_COMPACT_TOAST', 'OMC_JEV_COMPACT_PRIVATE_PATHS', 'OMC_JEV_BREAKER', 'OMC_JEV_MAX_RPM', 'OMC_JEV_BREAKER_DIR', 'OS', 'USERPROFILE', 'HOME'];
+  const READ_BEFORE = ['OMC_JEV', 'OMC_JEV_SESSION_STRICT', 'TYPESAFE_API_KEY', 'OMC_JEV_ENDPOINT', 'OMC_JEV_MODEL', 'OMC_JEV_LOG_DIR', 'OMC_OFF_RECORD', 'OMC_JEV_MAX_REQUESTS', 'OMC_JEV_EXCERPT_CHARS_COMPACTION', 'OMC_JEV_COMPACT_AT_PERCENT', 'OMC_JEV_COMPACT_TARGET', 'OMC_JEV_COMPACT_TOAST', 'OMC_JEV_COMPACT_PRIVATE_PATHS', 'OMC_JEV_BREAKER', 'OMC_JEV_MAX_RPM', 'OMC_JEV_BREAKER_DIR', 'OS', 'USERPROFILE', 'HOME', 'OMC_JEV_ENDPOINT_PROFILE', 'OMC_JEV_FALLBACK_PROFILE', 'OMC_ENDPOINT_PROFILES_FILE', 'OMC_ENDPOINT_KEY_1', 'OMC_ENDPOINT_KEY_2', 'OMC_ENDPOINT_KEY_3', 'OMC_ENDPOINT_KEY_4', 'OMC_ENDPOINT_KEY_5', 'OMC_ENDPOINT_KEY_6', 'OMC_ENDPOINT_KEY_7', 'OMC_ENDPOINT_KEY_8'];
   const configFor = (env, settingsEnv) => { const fake = fakeDollar({ env, settingsEnv }); return readConfig(fake.$).then((cfg) => ({ cfg, calls: fake.calls })); };
 
   it('the shared breaker of a literal loopback endpoint with no key is the directory breakerSettings gives for that endpoint, and differs from the keyed one', async () => {
@@ -3369,7 +3375,9 @@ describe('jev-compaction module: settings fallback for the options of the stages
     expect(off.cfg.agentTrim).toBe(false);
     // Every variable readConfig reads is in the process environment (the options and the rest), so no settings read is due.
     const every = Object.fromEntries([...OPTIONS.map((o) => o[0]), ...READ_BEFORE].filter((name) => !(name in GATES)).map((name) => [name, '0']));
-    const full = await configFor({ ...GATES, ...every }, { OMC_JEV_COMPACT_AGENT_TRIM: '1' });
+    // The two profile names are blank but set: a blank name is no gap for readConfig and names no profile (a '0' would name a missing one, and the mode would go off).
+    const full = await configFor({ ...GATES, ...every, OMC_JEV_ENDPOINT_PROFILE: ' ', OMC_JEV_FALLBACK_PROFILE: ' ' }, { OMC_JEV_COMPACT_AGENT_TRIM: '1' });
+    expect(full.cfg.mode).toBe('active');
     expect(full.calls.settings).toBe(0);
     expect(full.cfg.agentTrim).toBe(false);
     const one = await configFor(GATES, {});
@@ -3619,6 +3627,15 @@ describe('jev-compaction module: what the host sends after the compaction', () =
     const message = hostRequest(last.written).filter((m) => m.role === 'assistant').pop();
     expect(message.blocks.map((b) => b.type)).toEqual(['thinking', 'tool_use', 'tool_use']);
     expect(last.written.filter((r) => JSON.stringify(r.blocks).includes('REPORT-OF-COORDINATOR'))).toHaveLength(1);
+  });
+
+  it('OMC_JEV_COMPACT_THINKING_SUMMARY set to 1 runs the summary whenever the kept rows hold thinking, and is off by default', async () => {
+    const loop = [...opening, ...singles(20, 1), U('Now check one more.'), T('mo'), C('mo', 'oa'), needed('oa')];
+    const off = await compactHost(loop);
+    expect(off.records()[0]).toMatchObject({ result: 'jev', kept_from: 3, kept_thinking: 1 });
+    const on = await compactHost(loop, { env: { ...ACTIVE_ENV, OMC_JEV_COMPACT_THINKING_SUMMARY: '1' } });
+    expect(on.records()[0]).toMatchObject({ result: 'fallback', reason: 'thinking_in_tail', kept_from: 3, kept_thinking: 1 });
+    expect(on.calls.fetch).toHaveLength(0);
   });
 
   it('inside an open tool loop redacted thinking in the kept message or a server block among the kept rows runs the summary before any request', async () => {

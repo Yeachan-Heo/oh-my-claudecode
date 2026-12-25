@@ -4,7 +4,7 @@
  */
 import { PassThrough } from 'node:stream';
 import { expect } from 'vitest';
-import { runAcpAgent } from '../../protocol.js';
+import { type AcpAgentIo, runAcpAgent } from '../../protocol.js';
 
 export type Message = Record<string, any>;
 
@@ -18,9 +18,9 @@ export class AgentHarness {
   private nextId = 100;
   private readonly handlers = new Map<string, (params: any) => unknown>();
 
-  constructor(env: NodeJS.ProcessEnv = {}) {
+  constructor(env: NodeJS.ProcessEnv = {}, settings: Pick<AcpAgentIo, 'profile' | 'graph'> = {}) {
     this.output.on('data', (chunk: Buffer) => this.onChunk(chunk));
-    this.done = runAcpAgent({ input: this.input, output: this.output, env });
+    this.done = runAcpAgent({ input: this.input, output: this.output, env, ...settings });
     this.done.catch(() => undefined);
   }
 
@@ -58,6 +58,15 @@ export class AgentHarness {
     await this.done;
   }
 
+  /** Sends the handler's result, or a JSON-RPC error when the handler throws, as a client that refuses the request. */
+  private reply(id: number, handler: (params: any) => unknown, params: unknown): void {
+    try {
+      this.send({ id, result: handler(params) });
+    } catch (error) {
+      this.send({ id, error: { code: -32000, message: String(error) } });
+    }
+  }
+
   private onChunk(chunk: Buffer): void {
     this.buffer += chunk.toString('utf8');
     for (let newline = this.buffer.indexOf('\n'); newline !== -1; newline = this.buffer.indexOf('\n')) {
@@ -68,14 +77,16 @@ export class AgentHarness {
       this.messages.push(message);
       if (typeof message.method === 'string' && message.id !== undefined) {
         const handler = this.handlers.get(message.method);
-        if (handler) this.send({ id: message.id, result: handler(message.params) });
+        if (handler) this.reply(message.id, handler, message.params);
       }
     }
   }
 }
 
 export async function waitFor<T>(find: () => T | undefined, label: string): Promise<T> {
-  for (let attempt = 0; attempt < 1000; attempt++) {
+  // The first session of a file loads the whole session factory, which takes over 5 s on a busy runner. Below testTimeout (30 s).
+  const deadline = Date.now() + 25_000;
+  while (Date.now() < deadline) {
     const found = find();
     if (found !== undefined) return found;
     await new Promise((resolve) => setTimeout(resolve, 5));
@@ -96,10 +107,25 @@ export interface QueryControl {
   readonly options: Message;
   /** Number of times the agent called interrupt(). */
   interruptCalls: number;
+  /** True once the prompt stream has been ended, after the SDK's input is closed. */
+  readonly inputEnded: boolean;
   /** Permission modes the agent set with setPermissionMode(). */
   modes: string[];
+  /** Model ids the agent set with setModel(). */
+  models: string[];
+  /** Thinking budgets the agent set with setMaxThinkingTokens(); null restores the SDK default. */
+  thinking: Array<number | null>;
   /** Resolves when interrupt() is called. */
   readonly interrupted: Promise<void>;
+  /** Set once the prompt input has ended (the agent closed the conversation). */
+  inputClosed: boolean;
+  /** When set, interrupt() fails with this error, as an SDK process that already exited does. */
+  interruptError?: Error;
+  /** Resolves when finishTool() is called, so a test can hold a tool call open. */
+  readonly toolDone: Promise<void>;
+  finishTool(): void;
+  /** Texts of the user messages the SDK has read but not answered: the ones it would fold into a running turn. */
+  takeQueued(): string[];
   /** Calls the canUseTool the agent registered, as the SDK does for a tool that needs a decision. */
   canUseTool(toolName: string, input: Message, toolUseID: string): Promise<Message>;
 }
@@ -118,11 +144,41 @@ export function makeQuery(params: { prompt: AsyncIterable<Message>; options: Mes
   const interrupted = new Promise<void>((resolve) => {
     release = resolve;
   });
+  // Reads the prompt stream as the SDK does: messages reach `inbox` even while a turn is running.
+  const inbox: Message[] = [];
+  let inputEnded = false;
+  let wakeReader: (() => void) | undefined;
+  const wake = (): void => {
+    const resume = wakeReader;
+    wakeReader = undefined;
+    resume?.();
+  };
+  void (async () => {
+    for await (const message of params.prompt) {
+      inbox.push(message);
+      wake();
+    }
+    inputEnded = true;
+    wake();
+  })();
+  let finishTool!: () => void;
+  const toolDone = new Promise<void>((resolve) => {
+    finishTool = resolve;
+  });
   const control: QueryControl = {
     options: params.options,
     interruptCalls: 0,
+    get inputEnded() {
+      return inputEnded;
+    },
     modes: [],
+    models: [],
+    thinking: [],
     interrupted,
+    inputClosed: false,
+    toolDone,
+    finishTool,
+    takeQueued: () => inbox.splice(0).map(userText),
     canUseTool: async (toolName, input, toolUseID) => {
       const canUseTool = params.options.canUseTool as (
         name: string,
@@ -134,17 +190,28 @@ export function makeQuery(params: { prompt: AsyncIterable<Message>; options: Mes
   };
   queryControls.push(control);
   async function* run(): AsyncGenerator<Message, void> {
-    for await (const message of params.prompt) {
+    for (;;) {
+      while (inbox.length === 0 && !inputEnded) await new Promise<void>((resolve) => (wakeReader = resolve));
+      const message = inbox.shift();
+      if (message === undefined) break;
       yield* respond(userText(message), control);
     }
+    control.inputClosed = true;
   }
   return Object.assign(run(), {
     interrupt: async () => {
       control.interruptCalls += 1;
       release();
+      if (control.interruptError !== undefined) throw control.interruptError;
     },
     setPermissionMode: async (mode: string) => {
       control.modes.push(mode);
+    },
+    setModel: async (model?: string) => {
+      control.models.push(model ?? '');
+    },
+    setMaxThinkingTokens: async (tokens: number | null) => {
+      control.thinking.push(tokens);
     },
   });
 }
@@ -153,8 +220,21 @@ export function assistantText(sessionId: string, text: string): Message {
   return { type: 'stream_event', session_id: sessionId, event: { type: 'content_block_delta', delta: { type: 'text_delta', text } } };
 }
 
-export function resultMessage(sessionId: string, subtype: 'success' | 'error_during_execution' | 'error_max_turns' = 'success'): Message {
-  return { type: 'result', subtype, session_id: sessionId, is_error: subtype !== 'success', result: '' };
+/**
+ * A result as the SDK sends it. is_error is true only for an API error, which keeps subtype "success" and carries the
+ * error text in result; other failures (error_during_execution, error_max_turns) have is_error false.
+ */
+export function resultMessage(
+  sessionId: string,
+  subtype: 'success' | 'error_during_execution' | 'error_max_turns' = 'success',
+  overrides: Message = {},
+): Message {
+  return { type: 'result', subtype, session_id: sessionId, is_error: false, result: '', ...overrides };
+}
+
+/** The SDK's system/init message: it lists the slash commands the session offers. */
+export function systemInit(sessionId: string, slashCommands: string[]): Message {
+  return { type: 'system', subtype: 'init', session_id: sessionId, slash_commands: slashCommands };
 }
 
 export function expectNoError(response: Message): void {

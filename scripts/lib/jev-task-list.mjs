@@ -261,8 +261,9 @@ function publishJson(path, value, stillCurrent, env = process.env) {
 // Narrow masking for the task texts: the full secret masking of the shell checks also hides long words and plain "name: value"
 // pairs, which destroys task names ("Passed: 26 tests"). Here: private key blocks (PEM, PGP, SSH2), known key prefixes, a Bearer token,
 // and the value after "=" or ":" only when a segment of the name (split by _ . -) is KEY, TOKEN, SECRET, PASS (PASSWD, PASSWORD) or PWD.
+// The private key blocks, masked before the split rule reads a value after a name (see maskListText).
+const LIST_PRIVATE_KEY = /(-{4,5} ?BEGIN (?:[A-Z0-9]+[ -])*PRIVATE KEY(?: BLOCK)? ?-{4,5})[\s\S]*?(-{4,5} ?END (?:[A-Z0-9]+[ -])*PRIVATE KEY(?: BLOCK)? ?-{4,5}|$)/g;
 const LIST_SECRET_RULES = [
-  [/(-{4,5} ?BEGIN (?:[A-Z0-9]+[ -])*PRIVATE KEY(?: BLOCK)? ?-{4,5})[\s\S]*?(-{4,5} ?END (?:[A-Z0-9]+[ -])*PRIVATE KEY(?: BLOCK)? ?-{4,5}|$)/g, '$1***'],
   // The prefixes below are read behind an underscore too (`env_<key>`): a word boundary sees no start there, a character that is no letter or digit does.
   [/(?<![A-Za-z0-9])(sk-(?:ant-)?)[A-Za-z0-9_-]{8,}/g, '$1***'],
   [/(?<![A-Za-z0-9])(gh[pousr]_)[A-Za-z0-9_]{8,}/g, '$1***'],
@@ -311,8 +312,9 @@ function maskAssignments(text) {
 // names, so a word that only contains one (`Keys:`, `Passed:`, `monkey:`) names no secret, as in maskAssignments. The line has no value after its separator.
 const SEGMENT_NAME = new RegExp(String.raw`(?<![A-Za-z0-9_.-])(?:[A-Za-z0-9_.-]*[_.-])?(?:key|token|secret|pass|passwd|password|pwd)(?![A-Za-z0-9])[A-Za-z0-9_.-]*["'\]]*[^\S\n]*[:=](?![^\S\n]*(?:[^\s"'&;|)]|\\*["'][^\S\n]*\S))`, 'i');
 export function maskListText(text) {
-  // A value on the line after a whole secret name is read before the other rules (the split rule of scripts/lib/jev-mask.mjs).
-  let s = maskSplitValues(String(text ?? ''), SEGMENT_NAME);
+  // The key blocks first, then a value on the line after a whole secret name (the split rule of scripts/lib/jev-mask.mjs), where a key
+  // header is no value (the rule skips it).
+  let s = maskSplitValues(String(text ?? '').replace(LIST_PRIVATE_KEY, '$1***$2'), SEGMENT_NAME);
   for (const [re, to] of LIST_SECRET_RULES) s = s.replace(re, to);
   return maskAssignments(s);
 }
@@ -321,6 +323,9 @@ const cut = (text, max) => {
   const s = maskListText(String(text ?? '').trim());
   return s.length > max ? `${s.slice(0, max - 1)}…` : s;
 };
+
+// The text the list keeps for a text: trimmed, masked and cut as the list saves it. A key taken from it is the key of the task the list holds.
+export const listTextOf = (text) => cut(text, CONTENT_MAX);
 
 // A model sometimes sends an array argument of an MCP tool as a JSON string.
 function arrayOf(value) {
@@ -351,12 +356,27 @@ const refOf = (value, byText) => {
 };
 
 // One item: { content, status, note?, phase?, id? } or null when the content is missing.
+// The gate of a task, in the form the task list tool takes: a timer until a time, a GitHub Actions run, or a pull request (graph gate nodes).
+// The state a gate gets from `omc gate check --tasks` is not read from a call, so an agent cannot mark its own gate satisfied.
+export const gatesOn = (env = process.env) => env.OMC_GRAPH_WAITS === '1';
+
+export function gateOf(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  if (raw.type === 'timer' && typeof raw.until === 'string' && raw.until.length <= 64 && Number.isFinite(Date.parse(raw.until))) return { type: 'timer', until: raw.until };
+  if (raw.type === 'gh_run' && typeof raw.id === 'string' && /^\d{1,18}$/.test(raw.id)) return { type: 'gh_run', id: raw.id };
+  if (raw.type === 'gh_pr' && Number.isInteger(raw.number) && raw.number >= 1) return { type: 'gh_pr', number: raw.number };
+  return null;
+}
+
 function itemOf(raw, noteField) {
   if (!raw || typeof raw !== 'object') return null;
   const content = cut(raw.content ?? raw.subject ?? '', CONTENT_MAX);
   if (!content) return null;
   const status = STATUSES.has(raw.status) ? raw.status : 'pending';
   const item = { content, status };
+  // Gates are read only by the task list tool, and only with the switch of gate nodes (OMC_GRAPH_WAITS=1, the one that registers `omc gate check`).
+  const gate = noteField && gatesOn() ? gateOf(raw.gate) : null;
+  if (gate) item.gate = gate;
   const note = noteField ? raw[noteField] : undefined;
   if (typeof note === 'string' && note.trim()) item.note = cut(note, NOTE_MAX);
   // the phase of a task is kept with the note: only by the task list tool (noteField), never by TodoWrite or the Task* tools
@@ -413,7 +433,10 @@ export function applyUpdate(items, input, noteField, opts = {}) {
     const old = new Map(list.map((x) => [x.content, x]));
     list = shape.items.map((raw) => itemOf(raw, noteField)).filter(Boolean).map((x) => {
       const before = old.get(x.content);
-      return before?.note && !x.note && before.status === 'in_progress' && x.status === 'in_progress' ? { ...x, note: before.note } : x;
+      let item = before?.note && !x.note && before.status === 'in_progress' && x.status === 'in_progress' ? { ...x, note: before.note } : x;
+      // The state of a gate is set by `omc gate check --tasks`: a task sent again with the same gate keeps it, so a whole-list call does not reopen it.
+      if (before?.gate?.state && x.gate && before.gate.type === x.gate.type && (before.gate.until ?? before.gate.id ?? before.gate.number) === (x.gate.until ?? x.gate.id ?? x.gate.number)) item = { ...item, gate: { ...x.gate, state: before.gate.state } };
+      return item;
     });
   }
   const done = (shape.done ?? []).map((ref) => namedTask(list, ref));
@@ -833,9 +856,15 @@ function boundedValue(value) {
   if (Array.isArray(value)) return value.map(boundedValue);
   return value === null || typeof value !== 'object' ? value : null;
 }
-const boundedTask = (raw) => (raw && typeof raw === 'object' && !Array.isArray(raw)
-  ? Object.fromEntries(TASK_KEYS.filter((k) => raw[k] !== undefined).map((k) => [k, boundedValue(raw[k])]))
-  : boundedValue(raw));
+// A gate is an object, which boundedValue does not keep, so it is kept in the validated form gateOf gives (the same form the list stores).
+const boundedTask = (raw) => {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return boundedValue(raw);
+  const gate = gatesOn() ? gateOf(raw.gate) : null;
+  return {
+    ...Object.fromEntries(TASK_KEYS.filter((k) => raw[k] !== undefined).map((k) => [k, boundedValue(raw[k])])),
+    ...(gate ? { gate } : {}),
+  };
+};
 
 // The input of a list call as its event keeps it, small enough for the reader (RECORD_MAX_BYTES). The call changes the list as it did
 // before: more than ITEMS_MAX items make task_list and update_plan refuse the call, so the first ITEMS_MAX + 1 are enough to refuse it
@@ -989,6 +1018,20 @@ const listSignature = (record) => JSON.stringify([record.session_id, record.agen
 // back, not from a held-up hook: the window is settled and the event is applied last. `record` is null when the events give no list;
 // `changed` is false when the file already holds what they give. A file that cannot be read gives no base: only a call that replaces
 // the list is saved (see nextList).
+// The gate states of the stored items (set by `omc gate check --tasks`) carried onto the items the events give. A call that is not yet
+// settled is replayed over the base on every fold, and its items have no state: without the carry a fresh call would reopen a gate.
+const gateKeyOf = (gate) => JSON.stringify({ type: gate.type, until: gate.until, id: gate.id, number: gate.number });
+function carryGateStates(stored, items) {
+  if (!Array.isArray(stored) || !Array.isArray(items)) return items;
+  const states = new Map();
+  for (const x of stored) if (x?.gate?.state) states.set(gateKeyOf(x.gate), x.gate.state);
+  return items.map((x) => {
+    if (!x.gate || x.gate.state) return x;
+    const state = states.get(gateKeyOf(x.gate));
+    return state ? { ...x, gate: { ...x.gate, state } } : x;
+  });
+}
+
 export function foldEvents(start, events, key, env, now = Date.now()) {
   const snap = start.record;
   const done = new Set(Array.isArray(snap?.folded) ? snap.folded : []);
@@ -1028,6 +1071,7 @@ export function foldEvents(start, events, key, env, now = Date.now()) {
   if (!atEnd.record) return { record: snap ?? null, broken: atEnd.broken, absorbed, changed: false, done, generation };
   const record = {
     ...listFields(atEnd.record),
+    items: carryGateStates(snap?.items, atEnd.record.items),
     base: atBase.record ? listFields(atBase.record) : null,
     base_name: atBase.record !== initial && toBase.length ? toBase[toBase.length - 1].name : marks.settledName,
     last_event_ms: newest,
@@ -1132,10 +1176,11 @@ export const JOURNAL_PRUNE_EVERY = 1000;
 const JOURNAL_RECORD = /^\d{12}\.json$/;
 const DAY_MS = 24 * 3600 * 1000;
 
+// The floor of a retention variable: the default when unset, null when it is not a whole number of 0 or more (pruneJournal then removes nothing).
 function retainFloor(value, fallback) {
   if (value === undefined || value === '') return fallback;
   const n = Number(value);
-  return Number.isInteger(n) && n >= 0 ? n : fallback;
+  return Number.isInteger(n) && n >= 0 ? n : null;
 }
 
 // The time a record was written (its ts); NaN when the file cannot be read, which leaves it to the rows floor and the age floor alike.
@@ -1146,6 +1191,11 @@ const recordTime = (path) => {
 export function pruneJournal(env = process.env, now = Date.now()) {
   const days = retainFloor(env.OMC_TASK_JOURNAL_RETAIN_DAYS, 7);
   const rows = retainFloor(env.OMC_TASK_JOURNAL_RETAIN_ROWS, 100000);
+  if (days === null || rows === null) {
+    const reason = `OMC_TASK_JOURNAL_RETAIN_DAYS=${env.OMC_TASK_JOURNAL_RETAIN_DAYS ?? ''} OMC_TASK_JOURNAL_RETAIN_ROWS=${env.OMC_TASK_JOURNAL_RETAIN_ROWS ?? ''} is not a whole number of 0 or more`;
+    storeEvent('journal_prune_failed', journalDir(env), env, { reason });
+    return 0;
+  }
   if (days === 0 && rows === 0) return 0;
   const dir = journalDir(env);
   try {
@@ -1177,12 +1227,34 @@ export const journalHead = (env = process.env) => readJournalSeq(join(journalDir
 // The records after the checkpoint `since` (oldest first, at most `limit`), for the readers of the journal. A checkpoint below the oldest
 // retained record is refused (truncated: true, with the window): a pruned journal is never handed over as if it were whole. The record
 // since+1 must be on disk whenever a number above since has been assigned, so a journal with no record left at all is truncated too.
-// `floor` is the oldest number still on disk (0 when none), `head` the highest number ever assigned.
+// `head` is the highest number assigned (journal/seq), or the highest number on disk when a listing shows a higher one. `floor` is the oldest number still on disk, known when the directory was listed
+// (null when the records were read in order without a listing). `hole` names a listed record that cannot be read, or a number missing at or below the head (journal/seq): the batch ends before it.
 export function readJournal(since, limit, env = process.env) {
   const dir = journalDir(env);
-  // The seq is read before the listing: a record is linked before the seq that names it is written, so every number up to the head is
-  // listed when the head was read first. A head read after the listing could name a record the listing missed.
+  // The seq is read before any record: a record is linked before the seq that names it is written, so every number up to the head is on disk
+  // when the head was read first. A number above the head may still be in flight.
   const head = readJournalSeq(join(dir, 'seq'));
+  // The catch-up reads one record per number, in order. The directory is listed only when a number is missing or cannot be read.
+  const records = [];
+  let next = since + 1;
+  let stop = 'limit';
+  while (records.length < limit) {
+    const { record, broken } = readRecord(join(dir, `${String(next).padStart(12, '0')}.json`));
+    if (!record) {
+      stop = broken ? 'broken' : 'missing';
+      break;
+    }
+    records.push(record);
+    next += 1;
+  }
+  // A number missing above the head is a write in flight: the batch ends before it, and the next read returns it.
+  // The head is never below the last record returned: a record above a seq that lags behind it is served under the number it has.
+  if (stop === 'limit' || (stop === 'missing' && records.length > 0 && next > head)) return { truncated: false, since, floor: null, head: Math.max(head, next - 1), records };
+  return readListed(dir, since, limit, head);
+}
+
+// The listing of the journal: the checkpoint against the window, and the first number that is not there. Used when a number is missing or unreadable.
+function readListed(dir, since, limit, head) {
   let names = [];
   try { names = readdirSync(dir).filter((n) => JOURNAL_RECORD.test(n)).sort(); } catch { /* no journal yet */ }
   const numberOf = (name) => Number(name.slice(0, 12));
@@ -1192,9 +1264,18 @@ export function readJournal(since, limit, env = process.env) {
   // A checkpoint above the head is a journal that was wiped or restored: the numbering restarted, so the reader resyncs.
   if (since > top || (since < top && (floor === 0 || since + 1 < floor))) return { truncated: true, since, floor, head: top, records: [] };
   const records = [];
+  let next = since + 1;
   for (const name of names) {
     if (numberOf(name) <= since) continue;
     if (records.length >= limit) break;
+    // A number the listing does not show is a write in flight when it is above the head read before the listing: the batch stops before it, and
+    // the next read returns it. At or below the head it is gone for good (removed, or a partly restored journal): a hole, as an unreadable record is.
+    if (numberOf(name) !== next) {
+      if (next > head) break;
+      if (records.length === 0) return { truncated: true, since, floor: numberOf(name), head: top, records: [] };
+      return { truncated: false, since, floor, head: top, records, hole: next };
+    }
+    next += 1;
     const { record } = readRecord(join(dir, name));
     if (!record) {
       // A listed record that cannot be read (pruned after the listing, or corrupt) is a hole: the batch never runs past it. With no record
@@ -1204,6 +1285,12 @@ export function readJournal(since, limit, env = process.env) {
       return { truncated: false, since, floor, head: top, records, hole: numberOf(name) };
     }
     records.push(record);
+  }
+  // The records end before the head: the number after the last one read is gone for good, and no listing shows it (only the head does). With no
+  // record before it, the checkpoint is refused as truncated, with head + 1 as the floor: a reader resumes from the head.
+  if (records.length < limit && next <= head) {
+    if (records.length === 0) return { truncated: true, since, floor: head + 1, head: top, records: [] };
+    return { truncated: false, since, floor, head: top, records, hole: next };
   }
   return { truncated: false, since, floor, head: top, records };
 }
@@ -1244,6 +1331,56 @@ export function syncList(sessionId, key, env = process.env) {
     remove(f.absorbed);
   }, env, SYNC_STALE_MS);
   return ok ? saved : false;
+}
+
+// The list file as a fold of its file and its events (no lock, no write), or null when there is no list. `omc gate check --tasks` reads it to decide
+// the gate states before it takes the lock of the file.
+export function readListFile(path, env = process.env) {
+  try {
+    return fold(path, basename(path, '.json'), env).record;
+  } catch {
+    return null;
+  }
+}
+
+// `omc gate check --tasks`: sets the gate state of the gated items of a list file in the list's own storage. Under the list lock the file is folded
+// with its events; the state is set in items and in base, so a later fold keeps it, and the file is published as syncList publishes it (rev bumped,
+// generation checked, the events that went into base removed). stateOf(gate) gives the state of a gate, or undefined to leave it as it is. Returns
+// true when the file was written, false when the lock was not taken, the file has no list, or no state changed.
+export function setGateStates(path, stateOf, env = process.env) {
+  const key = basename(path, '.json');
+  let written = false;
+  withFileLock(path, (owned) => {
+    const f = fold(path, key, env);
+    if (!f.record) return;
+    const current = () => owned() && generationOf(readRecord(path)) === f.generation;
+    if (!current()) return;
+    let changed = false;
+    const withStates = (list) => {
+      if (!list || !Array.isArray(list.items)) return list;
+      return {
+        ...list,
+        items: list.items.map((x) => {
+          const state = x.gate ? stateOf(x.gate) : undefined;
+          if (state === undefined || x.gate.state === state) return x;
+          changed = true;
+          return { ...x, gate: { ...x.gate, state } };
+        }),
+      };
+    };
+    const next = foldedRecord(f);
+    const record = { ...next, items: withStates(next).items, base: withStates(next.base) };
+    if (!changed) return;
+    record.rev = revOf(readRecord(path).record) + 1;
+    if (!publishJson(path, record, current, env)) return;
+    written = true;
+    if (journalOn(env) && f.listChanged) appendJournal(record, f.last, env);
+    for (const name of f.absorbed) {
+      if (!owned()) return;
+      try { unlinkSync(join(eventsDir(path), name)); } catch { /* removed by an earlier fold */ }
+    }
+  }, env, SYNC_STALE_MS);
+  return written;
 }
 
 // Saves the list change of one PostToolUse call: the event first (no lock), then a fold under the lock. Returns the folded record (also
@@ -1326,12 +1463,14 @@ export function renderList(record) {
 export const transcriptAgent = (path) => { const m = /[\\/]subagents[\\/]agent-([^\\/]+)\.jsonl$/.exec(String(path ?? '')); return m ? m[1] : undefined; };
 
 // The open tasks of a list as one line for the model after SessionStart: at most OPEN_TASKS_SHOWN tasks of OPEN_TASK_CHARS characters each,
-// the rest counted as "+N more". Completed tasks are left out; '' when no task is open.
+// the rest counted as "+N more". Completed and abandoned tasks are left out (the same filter as renderList), in-progress tasks come first;
+// '' when no task is open.
 const OPEN_TASKS_SHOWN = 10;
 const OPEN_TASK_CHARS = 120;
 const OPEN_STATUS_LABEL = { in_progress: 'in progress', pending: 'pending' };
 export function openTasksLine(record) {
-  const open = (Array.isArray(record?.items) ? record.items : []).filter((x) => x.status !== 'completed');
+  const live = (Array.isArray(record?.items) ? record.items : []).filter((x) => x.status !== 'completed' && x.status !== 'abandoned');
+  const open = [...live.filter((x) => x.status === 'in_progress'), ...live.filter((x) => x.status !== 'in_progress')];
   if (!open.length) return '';
   const parts = open.slice(0, OPEN_TASKS_SHOWN).map((x) => `[${OPEN_STATUS_LABEL[x.status] || x.status}] ${cut(String(x.content).replace(/\s+/g, ' '), OPEN_TASK_CHARS)}`);
   if (open.length > OPEN_TASKS_SHOWN) parts.push(`+${open.length - OPEN_TASKS_SHOWN} more`);

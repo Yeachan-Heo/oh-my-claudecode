@@ -1,8 +1,9 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { OMC_HUD_UNBUILT_VERSION_ENV } from '../../lib/env-vars.js';
+import type { TodoItem } from '../../hud/types.js';
 
 function makeStdin(
   withRateLimits = false,
@@ -92,6 +93,7 @@ describe('HUD watch mode initialization', () => {
       stdin?: ReturnType<typeof makeStdin>;
       getUsageResult?: unknown;
       settings?: Record<string, unknown> | null;
+      todos?: TodoItem[];
     } = {},
   ) {
     vi.resetModules();
@@ -142,7 +144,7 @@ describe('HUD watch mode initialization', () => {
     vi.doMock('../../hud/transcript.js', () => ({
       parseTranscript: vi.fn(async () => ({
         agents: [],
-        todos: [],
+        todos: overrides.todos ?? [],
         lastActivatedSkill: null,
         pendingPermission: null,
         thinkingState: null,
@@ -179,11 +181,15 @@ describe('HUD watch mode initialization', () => {
     vi.doMock('../../hud/custom-rate-provider.js', () => ({
       executeCustomProvider: vi.fn(async () => null),
     }));
-    vi.doMock('../../hud/render.js', () => ({ render }));
+    vi.doMock('../../hud/render.js', async () => ({
+      render,
+      alignHudOutput: (await vi.importActual<typeof import('../../hud/render.js')>('../../hud/render.js')).alignHudOutput,
+    }));
     vi.doMock('../../hud/elements/api-key-source.js', () => ({
       detectApiKeySource: vi.fn(() => null),
     }));
-    vi.doMock('../../hud/mission-board.js', () => ({
+    vi.doMock('../../hud/mission-board.js', async () => ({
+      ...(await vi.importActual<typeof import('../../hud/mission-board.js')>('../../hud/mission-board.js')),
       refreshMissionBoardState,
     }));
     vi.doMock('../../hud/sanitize.js', () => ({
@@ -199,10 +205,12 @@ describe('HUD watch mode initialization', () => {
       resolveToWorktreeRoot: vi.fn((cwd?: string) => cwd ?? '/tmp/worktree'),
       resolveTranscriptPath: vi.fn((transcriptPath?: string) => transcriptPath),
       getOmcRoot: vi.fn(() => '/tmp/worktree/.omc'),
+      resolveSessionStateAnchor: (directory: string) => directory,
       resolveSessionStatePaths: vi.fn(
-        (_name: string, sessionId: string | undefined, root: string, options: { fileName: string }) => ({
-          effectiveWrite: `${root}/.omc/state/${sessionId ? `sessions/${sessionId}/` : ''}${options.fileName}`,
-        }),
+        (_name: string, sessionId: string | undefined, root: string, options: { fileName: string }) => {
+          const path = `${root}/.omc/state/${sessionId ? `sessions/${sessionId}/` : ''}${options.fileName}`;
+          return { sessionScoped: path, effectiveWrite: path };
+        },
       ),
       withWorktreePathRenderScope: vi.fn((callback: () => unknown) => callback()),
     }));
@@ -263,6 +271,61 @@ describe('HUD watch mode initialization', () => {
     await hud.main(true, false);
 
     expect(readJevStateForHud).not.toHaveBeenCalled();
+  });
+
+  describe('cost forecast element', () => {
+    const sessionId = 'cost-forecast-session';
+    const forecastTodos: TodoItem[] = [
+      { content: 'a', status: 'completed' },
+      { content: 'b', status: 'completed' },
+      { content: 'c', status: 'pending' },
+    ];
+    const originalCostForecast = process.env.OMC_COST_FORECAST;
+    let cwdDir: string;
+
+    const costStdin = () =>
+      ({
+        ...makeStdin(),
+        cwd: cwdDir,
+        session_id: sessionId,
+        cost: { total_cost_usd: 1.5 },
+      }) as ReturnType<typeof makeStdin>;
+    const statePath = () => join(cwdDir, '.omc', 'state', 'sessions', sessionId, 'hud-cost.json');
+
+    beforeEach(() => {
+      cwdDir = mkdtempSync(join(tmpdir(), 'omc-hud-cost-'));
+      delete process.env.OMC_COST_FORECAST;
+    });
+
+    afterEach(() => {
+      if (originalCostForecast === undefined) delete process.env.OMC_COST_FORECAST;
+      else process.env.OMC_COST_FORECAST = originalCostForecast;
+      rmSync(cwdDir, { recursive: true, force: true });
+    });
+
+    it('computes nothing and writes no state while the element is off', async () => {
+      const hud = await importHudModule({ stdin: costStdin(), todos: forecastTodos });
+
+      await hud.main(true, false);
+
+      expect(render).toHaveBeenCalledWith(expect.objectContaining({ costForecast: null }), expect.anything());
+      expect(existsSync(statePath())).toBe(false);
+    });
+
+    it('reads the cost, the todos and the session id from stdin when OMC_COST_FORECAST=1', async () => {
+      process.env.OMC_COST_FORECAST = '1';
+      const hud = await importHudModule({ stdin: costStdin(), todos: forecastTodos });
+
+      await hud.main(true, false);
+
+      expect(render).toHaveBeenCalledWith(
+        expect.objectContaining({
+          costForecast: expect.objectContaining({ spentCents: 150, done: 2, total: 3, forecastCents: null }),
+        }),
+        expect.anything(),
+      );
+      expect(existsSync(statePath())).toBe(true);
+    });
   });
 
   it('passes the status-line session_id to render (#5293)', async () => {
@@ -460,14 +523,21 @@ describe('HUD watch mode initialization', () => {
     },
   );
 
-  it('an account session neither calls the usage API nor uses stdin rate limits, and shows the pool view', async () => {
+  it.each([
+    ['without the gateway', undefined, false],
+    ['through the gateway', 'anthropic', true],
+  ])('an account session %s neither calls the usage API nor uses stdin rate limits, and shows the pool view', async (_, marker, gatewayDown) => {
     // The state directory sits in a fresh parent: the gateway directory is its sibling `proxy`, so no gateway of the host's tmp directory is read.
     // OMC_PROVIDER_PROXY_DIR of the host (a running provider gateway) is set aside for the case.
+    // The gateway state is reported only for a gateway session, which the launcher marks with OMC_ACCOUNT_POOL; the marker of the host is set aside.
     const parent = mkdtempSync(join(tmpdir(), 'omc-hud-account-session-'));
     const accountsDir = join(parent, 'accounts');
     mkdirSync(accountsDir);
     const savedProxyDir = process.env.OMC_PROVIDER_PROXY_DIR;
+    const savedAccountPool = process.env.OMC_ACCOUNT_POOL;
     delete process.env.OMC_PROVIDER_PROXY_DIR;
+    if (marker === undefined) delete process.env.OMC_ACCOUNT_POOL;
+    else process.env.OMC_ACCOUNT_POOL = marker;
     writeFileSync(
       join(accountsDir, 'state.json'),
       JSON.stringify({ sessions: { 'session-1': { account: 'b', lastSeen: 1 } }, bench: { accounts: {}, models: {} } }),
@@ -487,12 +557,14 @@ describe('HUD watch mode initialization', () => {
         expect.objectContaining({
           rateLimitsResult: null,
           accountSession: true,
-          accountPool: expect.objectContaining({ accountId: 'b', mode: 'auto', gatewayDown: true }),
+          accountPool: expect.objectContaining({ accountId: 'b', mode: 'auto', gatewayDown }),
         }),
         expect.anything(),
       );
     } finally {
       delete process.env.OMC_ACCOUNTS_STATE_DIR;
+      if (savedAccountPool === undefined) delete process.env.OMC_ACCOUNT_POOL;
+      else process.env.OMC_ACCOUNT_POOL = savedAccountPool;
       if (savedProxyDir === undefined) delete process.env.OMC_PROVIDER_PROXY_DIR;
       else process.env.OMC_PROVIDER_PROXY_DIR = savedProxyDir;
       rmSync(parent, { recursive: true, force: true });

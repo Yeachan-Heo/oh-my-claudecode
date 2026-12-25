@@ -172,6 +172,21 @@ describe("sms webhook", () => {
     }
   });
 
+  it("rejects an unsigned POST with 403 when signatures are checked and injects nothing", async () => {
+    const onMessage = vi.fn();
+    const hook = await startSmsWebhook({ settings: settingsFor(), onMessage, log: vi.fn() });
+    try {
+      const response = await fetch(`http://127.0.0.1:${hook.port}/webhooks/twilio`, {
+        method: "POST",
+        body: form(inboundParams),
+      });
+      expect(response.status).toBe(403);
+      expect(onMessage).not.toHaveBeenCalled();
+    } finally {
+      await hook.close();
+    }
+  });
+
   it("ignores a message from the own number and logs only redacted numbers", async () => {
     const onMessage = vi.fn();
     const log = vi.fn();

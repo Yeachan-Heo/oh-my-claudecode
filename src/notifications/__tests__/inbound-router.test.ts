@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdtempSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -45,6 +45,20 @@ function message(overrides: Partial<InboundMessage> = {}): InboundMessage {
     ...overrides,
   };
 }
+
+describe("resolveRoute with a session target", () => {
+  it("takes a session whose registry entry has an empty pane id as no pane", () => {
+    const [route] = parseReplyRoutes([{ ...TELEGRAM_ROUTE, target: { session: "run-1" } }]);
+
+    expect(resolveRoute(message(), [route], () => "")?.paneId).toBeNull();
+  });
+
+  it("returns the pane of the session's registry entry", () => {
+    const [route] = parseReplyRoutes([{ ...TELEGRAM_ROUTE, target: { session: "run-1" } }]);
+
+    expect(resolveRoute(message(), [route], () => "%9")?.paneId).toBe("%9");
+  });
+});
 
 describe("parseReplyRoutes", () => {
   it("rejects a telegram route without allowFrom, because telegram has no sender check today", () => {
@@ -98,10 +112,24 @@ describe("resolveRoute", () => {
     expect(match?.paneId).toBe("%9");
   });
 
-  it("returns null for a session that has no registry entry", () => {
+  it("returns a match without a pane for a session that has no registry entry", () => {
     const [route] = parseReplyRoutes([{ ...TELEGRAM_ROUTE, target: { session: "missing" } }]);
 
-    expect(resolveRoute(message(), [route], (sessionId) => lookupBySessionId(sessionId)?.tmuxPaneId)).toBeNull();
+    const match = resolveRoute(message(), [route], (sessionId) => lookupBySessionId(sessionId)?.tmuxPaneId);
+
+    expect(match?.paneId).toBeNull();
+  });
+
+  it("gives a message to the route that covers it even when that route has no pane", () => {
+    const [topic, general] = parseReplyRoutes([
+      { ...TELEGRAM_ROUTE, thread: "5", target: { session: "missing" } },
+      { ...TELEGRAM_ROUTE, target: { pane: "%2" } },
+    ]);
+
+    const match = resolveRoute(message({ thread: "5" }), [topic, general], () => undefined);
+
+    expect(match?.route).toBe(topic);
+    expect(match?.paneId).toBeNull();
   });
 
   it("ignores a sender outside allowFrom", () => {
@@ -115,15 +143,17 @@ describe("resolveRoute", () => {
     const [byChat] = parseReplyRoutes([TELEGRAM_ROUTE]);
 
     expect(resolveRoute(message({ senderId: "43" }), [bySender], () => undefined)?.key).toBe(
-      "telegram:123:sender:43",
+      "route:0:telegram:123:thread=:pane=%7|telegram:123:sender:43",
     );
-    expect(resolveRoute(message(), [byChat], () => undefined)?.key).toBe("telegram:123");
+    expect(resolveRoute(message(), [byChat], () => undefined)?.key).toBe("route:0:telegram:123:thread=:pane=%7|telegram:123");
   });
 
   it("keys a thread-scoped route by the forum topic", () => {
     const [route] = parseReplyRoutes([{ ...TELEGRAM_ROUTE, scope: "thread", thread: "5" }]);
 
-    expect(resolveRoute(message({ thread: "5" }), [route], () => undefined)?.key).toBe("telegram:123:thread:5");
+    expect(resolveRoute(message({ thread: "5" }), [route], () => undefined)?.key).toBe(
+      "route:0:telegram:123:thread=5:pane=%7|telegram:123:thread:5",
+    );
     expect(resolveRoute(message({ thread: "6" }), [route], () => undefined)).toBeNull();
   });
 });
@@ -177,6 +207,26 @@ describe("InboundBatcher", () => {
     expect(batcher.push(repeated, ROUTE_MATCH)).toBe(false);
     clock.now = 21 * 60 * 1000;
     expect(batcher.push(repeated, ROUTE_MATCH)).toBe(true);
+  });
+
+  it("sends the texts of a thread route and a chat route of one chat to their own panes", () => {
+    const routes = parseReplyRoutes([
+      { ...TELEGRAM_ROUTE, thread: "5", target: { pane: "%1" } },
+      { ...TELEGRAM_ROUTE, target: { pane: "%2" } },
+    ]);
+    const clock = { now: 0 };
+    const batcher = batcherAt(clock);
+    const inTopic = message({ messageId: "1", thread: "5", text: "run tests" });
+    const outside = message({ messageId: "2", text: "status" });
+
+    batcher.push(inTopic, resolveRoute(inTopic, routes, () => undefined)!);
+    batcher.push(outside, resolveRoute(outside, routes, () => undefined)!);
+    clock.now = 1000;
+
+    expect(batcher.flush().map((batch) => [batch.match.paneId, batch.text])).toEqual([
+      ["%1", "run tests"],
+      ["%2", "status"],
+    ]);
   });
 
   it("keeps at most 5000 dedup keys", () => {
@@ -269,5 +319,87 @@ describe("ChatActivation", () => {
 
     expect(activation.consider(mentionOnly, [from("alice", "42", "/activation always")])).toEqual([]);
     expect(activation.consider(mentionOnly, [from("bob", "43", "hi")])).toEqual(["hi"]);
+  });
+
+  it("clears the context after an injection, so the next mention carries only what came after it", () => {
+    const activation = new ChatActivation();
+
+    activation.consider(MATCH, [from("alice", "43", "hi")]);
+    activation.consider(MATCH, [from("carol", "45", "@omc_bot first")]);
+
+    expect(activation.consider(MATCH, [from("carol", "45", "@omc_bot second")])).toEqual([
+      "[Current message - respond to this] carol: @omc_bot second",
+    ]);
+  });
+
+  it("keeps the history and the /activation of one route away from the other route of the same chat", () => {
+    const routes = parseReplyRoutes([
+      { ...TELEGRAM_ROUTE, chat: "-100", thread: "5", target: { pane: "%1" }, activation: "mention", mentionPatterns: ["@omc_bot"] },
+      { ...TELEGRAM_ROUTE, chat: "-100", target: { pane: "%2" }, activation: "mention", mentionPatterns: ["@omc_bot"] },
+    ]);
+    const inTopic = (text: string, messageId: string) => message({ chat: "-100", thread: "5", messageId, text });
+    const outside = (text: string, messageId: string) => message({ chat: "-100", messageId, text });
+    const topicMatch = resolveRoute(inTopic("", "0"), routes, () => undefined)!;
+    const generalMatch = resolveRoute(outside("", "0"), routes, () => undefined)!;
+    const activation = new ChatActivation();
+
+    expect(activation.consider(topicMatch, [inTopic("context in topic", "1")])).toEqual([]);
+    expect(activation.consider(topicMatch, [inTopic("/activation always", "2")])).toEqual([]);
+    expect(activation.consider(generalMatch, [outside("no mention", "3")])).toEqual([]);
+    expect(activation.consider(generalMatch, [outside("@omc_bot status", "4")])).toEqual([
+      "[Chat messages since your last reply - for context] alice: no mention " +
+        "[Current message - respond to this] alice: @omc_bot status",
+    ]);
+    expect(activation.consider(topicMatch, [inTopic("plain", "5")])).toEqual(["plain"]);
+  });
+
+  it("fits a long always-mode batch to maxInjectChars with a few encode calls", () => {
+    const activation = new ChatActivation();
+    const [route] = parseReplyRoutes([{ ...TELEGRAM_ROUTE, chat: "-100" }]);
+    const encode = vi.fn((text: string) => text);
+
+    const [text] = activation.consider({ route, key: "telegram:-100", paneId: "%7" }, [from("alice", "42", "a".repeat(200_000))], encode);
+
+    expect(text).toBe("a".repeat(4000));
+    expect(encode.mock.calls.length).toBeLessThanOrEqual(20);
+  });
+
+  it("does not cut a surrogate pair at maxInjectChars", () => {
+    const activation = new ChatActivation();
+    const [route] = parseReplyRoutes([{ ...TELEGRAM_ROUTE, chat: "-100", maxInjectChars: 4000 }]);
+
+    const [text] = activation.consider({ route, key: "telegram:-100", paneId: "%7" }, [from("alice", "42", `${"a".repeat(3999)}\u{1F600} tail`)]);
+
+    expect(text).toBe("a".repeat(3999));
+  });
+
+  it("counts the encoded text against maxInjectChars, so context that pushes the pane text over the budget is dropped", () => {
+    const activation = new ChatActivation();
+    const route = parseReplyRoutes([
+      {
+        ...TELEGRAM_ROUTE,
+        chat: "-100",
+        allowFrom: ["42"],
+        activation: "mention",
+        mentionPatterns: ["@omc_bot"],
+        maxInjectChars: 200,
+      },
+    ])[0];
+    const narrow = { route, key: "telegram:-100", paneId: "%7" };
+    const encode = (text: string) => `[reply:telegram] ${text}`;
+
+    activation.consider(narrow, [from("alice", "43", "hi")], encode);
+    const [text] = activation.consider(narrow, [from("carol", "45", `@omc_bot ${"m".repeat(80)} END`)], encode);
+
+    expect(encode(text).length).toBeLessThanOrEqual(200);
+    expect(text.endsWith(" END")).toBe(true);
+  });
+});
+
+describe("parseReplyRoutes for slack-bot", () => {
+  it("refuses a slack-bot route in mention mode without mentionPatterns", () => {
+    expect(() =>
+      parseReplyRoutes([{ platform: "slack-bot", chat: "C1", target: { pane: "%7" }, allowFrom: ["U1"] }]),
+    ).toThrow(/needs mentionPatterns/);
   });
 });

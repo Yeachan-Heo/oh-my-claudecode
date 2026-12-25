@@ -74,6 +74,27 @@ describe.skipIf(process.platform === 'win32')('account session guard (credential
 
   const bash = (command, env2 = ENV) => guard.guardResponse({ tool_name: 'Bash', tool_input: { command } }, env2);
 
+  it('the worker channel form passes a message with the word export; the same form with a key file substituted into it is refused', () => {
+    const keyFile = join(tmp.dir, 'keys', 'acme', 'main', 'token');
+    const message = { team_name: 't', from_worker: 'worker-1', to_worker: 'leader-fixed', body: 'Added export of loadConfig' };
+    expect(bash(`omc team api send-message --input '${js(message)}' --json`)).toBeNull();
+    // Double quotes: the substitution is run by the shell, and the channel form refuses a $ in double quotes, so the ordinary rules judge it.
+    expect(denied(bash(`omc team api send-message --input "{"team_name":"t","body":"$(cat ${keyFile})"}" --json`))).toBe(true);
+    // Single quotes: no substitution, but the key file path is still in the text, and the file rules keep applying to the channel form.
+    const literal = { team_name: 't', body: `$(cat ${keyFile})` };
+    expect(denied(bash(`omc team api send-message --input '${js(literal)}' --json`))).toBe(true);
+  });
+
+  it('refuses a channel-shaped command whose tail carries the word export: the channel form does not match, so the account backstop refuses it by the word', () => {
+    const r = bash(`omc team api send-message --input '${js({ team_name: 't', body: 'x' })}' && echo export`);
+    expect(denied(r)).toBe(true);
+    expect(r.hookSpecificOutput.permissionDecisionReason).toMatch(/word that prints or names the environment/);
+    // The word ahead of the channel form: the channel form is anchored at the start, so the same backstop refuses it by the word.
+    const ahead = bash(`echo export; omc team api send-message --input '${js({ team_name: 't', body: 'x' })}'`);
+    expect(denied(ahead)).toBe(true);
+    expect(ahead.hookSpecificOutput.permissionDecisionReason).toMatch(/word that prints or names the environment/);
+  });
+
   it('refuses reading the token files, the profile file, the accounts directory and the environment of processes', () => {
     const keyFile = join(tmp.dir, 'keys', 'acme', 'main', 'token');
     const yes = [
@@ -84,6 +105,14 @@ describe.skipIf(process.platform === 'win32')('account session guard (credential
     expect(yes.filter((c) => !denied(bash(c)))).toEqual([]);
     expect(denied(guard.guardResponse({ tool_name: 'Read', tool_input: { file_path: keyFile } }, ENV))).toBe(true);
     expect(denied(guard.guardResponse({ tool_name: 'Read', tool_input: { file_path: join(accountsDir, 'journal.jsonl') } }, ENV))).toBe(true);
+  });
+
+  it('Monitor takes the credential rules too: a command that reads the key file or prints the environment is refused, an ordinary watch passes', () => {
+    const keyFile = join(tmp.dir, 'keys', 'acme', 'main', 'token');
+    const monitor = (command) => guard.guardResponse({ tool_name: 'Monitor', tool_input: { command } }, ENV);
+    expect(denied(monitor(`cat ${keyFile}`)), 'cat of the key file').toBe(true);
+    expect(denied(monitor('printenv')), 'printenv').toBe(true);
+    expect(monitor('tail -f build.log'), 'an ordinary watch').toBe(null);
   });
 
   it('refuses the environment through ps options, a glob that spells a printer, and env with options or assignments before the printing command', () => {
