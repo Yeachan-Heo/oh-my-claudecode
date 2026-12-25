@@ -2764,7 +2764,7 @@ function printedTexts(words) {
     const joined = rest.join(' ');
     // Escapes only shorten the text, so the joined text bounds the text echo -e writes as well.
     if (joined.length > PRINTED_LIMIT) return [OVERSIZED];
-    return [joined, unescapeText(joined), ...rest];
+    return [joined, unescapeText(joined).text, ...rest];
   }
   if (name === 'printf') {
     // printf -- FORMAT: the -- ends the options and is not part of the format.
@@ -2775,11 +2775,14 @@ function printedTexts(words) {
     let out = '';
     let next = 0;
     let consumed;
+    let stopped = false;
     do {
       const before = next;
       for (let k = 0; k < format.length; k += 1) {
         const char = format[k];
         const escape = char === '\\' ? escapeAt(format, k) : null;
+        // A \c in a format is not read: what bash writes for it is not settled here, so the text is OVERSIZED (refused when it feeds a shell).
+        if (escape !== null && escape.stop) return [OVERSIZED];
         if (escape !== null) {
           out += escape.text;
           k = escape.end - 1;
@@ -2793,14 +2796,23 @@ function printedTexts(words) {
             if (match[0] === '%%') out += '%';
             else {
               const value = values[next] ?? '';
-              out += match[0].endsWith('b') ? unescapeText(value) : value;
               next += 1;
+              if (match[0].endsWith('b')) {
+                // %b reads the escapes of its argument; a \c there ends the whole output
+                const decoded = unescapeText(value);
+                out += decoded.text;
+                if (decoded.stopped) {
+                  stopped = true;
+                  break;
+                }
+              } else out += value;
             }
           }
         } else out += char;
         // refused as soon as the text passes the limit, so a repeated format never builds the huge string
         if (out.length > PRINTED_LIMIT) return [OVERSIZED];
       }
+      if (stopped) break;
       consumed = next > before;
     } while (consumed && next < values.length);
     return [out, ...values];
@@ -2814,36 +2826,45 @@ const PRINTED_LIMIT = 64 * 1024;
 // A width starts at 1-9: the zeros before it are flags, so a run of zeros is matched in one pass (no quadratic backtracking).
 const CONVERSION = /%(?:%|[-+ #0]*(?:[1-9]\d*)?(?:\.\d+)?[sbdqc])/y;
 
-// The body of an escape after its backslash: \xH or \xHH (hex), \0NNN or \NNN (octal), or one character (\e, \n and the other C escapes, or an
+// The body of an escape after its backslash: \xH or \xHH (hex), \uH to \uHHHH and \UH to \UHHHHHHHH (code points), \0NNN or \NNN (octal), or one character (\e, \n and the other C escapes, or an
 // unknown character that stands for itself). A sticky match, so the alternatives never overlap under a repeat.
-const ESCAPE_BODY = /x[0-9a-fA-F]{1,2}|0[0-7]{0,3}|[1-7][0-7]{0,2}|[\s\S]/y;
+const ESCAPE_BODY = /x[0-9a-fA-F]{1,2}|u[0-9a-fA-F]{1,4}|U[0-9a-fA-F]{1,8}|0[0-7]{0,3}|[1-7][0-7]{0,2}|[\s\S]/y;
 const SIMPLE_ESCAPES = { a: '\x07', b: '\b', e: '\x1b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v' };
+
+// The text of a code point (\u, \U). A value that is no character (above U+10FFFF, or a surrogate) reads as U+FFFD, which no command word contains.
+function codePointText(value) {
+  return value <= 0x10ffff && (value < 0xd800 || value > 0xdfff) ? String.fromCodePoint(value) : '\uFFFD';
+}
 
 function decodeEscape(body) {
   if (body[0] === 'x' && body.length > 1) return String.fromCharCode(Number.parseInt(body.slice(1), 16));
+  if ((body[0] === 'u' || body[0] === 'U') && body.length > 1) return codePointText(Number.parseInt(body.slice(1), 16));
   if (/^[0-7]+$/.test(body)) return String.fromCharCode(Number.parseInt(body, 8) & 0xff);
   return SIMPLE_ESCAPES[body] ?? body;
 }
 
-// The escape a backslash at index at of text starts, as echo or printf reads it: its text and the index after it. Null when no character follows.
+// The escape a backslash at index at of text starts, as echo or printf reads it: its text and the index after it. Null when no character follows. A \c gives stop: true, as it ends the output.
 function escapeAt(text, at) {
   ESCAPE_BODY.lastIndex = at + 1;
   const match = ESCAPE_BODY.exec(text);
   if (match === null) return null;
+  if (match[0] === 'c') return { text: '', end: ESCAPE_BODY.lastIndex, stop: true };
   return { text: decodeEscape(match[0]), end: ESCAPE_BODY.lastIndex };
 }
 
+// The text an interpreting reader (echo -e, printf %b) writes for text; stopped is true when a \c ended the output there.
 function unescapeText(text) {
   let out = '';
   for (let k = 0; k < text.length; k += 1) {
     const escape = text[k] === '\\' ? escapeAt(text, k) : null;
     if (escape === null) out += text[k];
+    else if (escape.stop) return { text: out, stopped: true };
     else {
       out += escape.text;
       k = escape.end - 1;
     }
   }
-  return out;
+  return { text: out, stopped: false };
 }
 
 // The pipelines of a token list, each a run of its tokens. A pipeline ends at a list operator (LIST_ENDS) or at a newline outside a group ( ) or { } and outside a compound command (if, for, while, until, case).

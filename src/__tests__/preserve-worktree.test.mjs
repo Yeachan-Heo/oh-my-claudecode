@@ -401,9 +401,6 @@ describe('preserveDirtyWorktree', () => {
   it('copies on past a nested repository whose .git cannot be read, and marks the snapshot incomplete', () => {
     for (const cleanArgs of [undefined, ['-ffdx']]) {
       const repo = makeRepo();
-      writeFileSync(join(repo, 'tracked.txt'), 'one\n');
-      git(repo, ['add', 'tracked.txt']);
-      git(repo, ['-c', 'user.name=p', '-c', 'user.email=p@p', 'commit', '-q', '-m', 'tracked']);
       writeFileSync(join(repo, 'tracked.txt'), 'two\n');
       const dead = join(repo, 'dead');
       mkdirSync(dead);
