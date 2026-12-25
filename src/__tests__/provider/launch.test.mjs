@@ -199,7 +199,7 @@ describe.skipIf(process.platform === 'win32')('provider session launcher', () =>
     expect(u.env.OMC_PROVIDER).toBe('acme');
     expect(u.env.OMC_PROVIDER_SETTINGS_FILE).toBe(file);
     expect(u.env.PATH.startsWith(`${shims}:`)).toBe(true);
-    expect(u.hooks.PreToolUse.some((h) => h.matcher === 'Bash|Monitor|Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob' && h.hooks[0].command.includes('provider-bash-guard'))).toBe(true);
+    expect(u.hooks.PreToolUse.some((h) => h.matcher === 'Bash|Monitor|PowerShell|Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob|mcp__.*' && h.hooks[0].command.includes('provider-bash-guard'))).toBe(true);
     expect('permissions' in u).toBe(false);
   });
 

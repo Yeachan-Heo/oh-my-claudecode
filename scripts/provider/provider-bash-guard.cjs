@@ -2284,8 +2284,33 @@ function gitWriteReason(args) {
 // OMC_TEAM_WORKTREE_PATH for omc team) and the components .git, .claude, .omc in the part of the path under the task directory (an OMC worktree lies under
 // a .claude directory, so a rule on the whole path would block the whole task). Grep/Glob without `path` work in the cwd of the session and pass.
 const FILE_TOOLS = new Set(['Read', 'Edit', 'Write', 'Grep', 'Glob', 'MultiEdit', 'NotebookEdit']);
-// Tools whose `tool_input.command` is a shell command the host runs: Bash, and Monitor (a watch that runs its command the same way). Both get the same command rules.
-const COMMAND_TOOLS = new Set(['Bash', 'Monitor']);
+// Tools whose `tool_input.command` is a shell command the host runs: Bash, PowerShell, and Monitor (a watch that runs its command the same way). All get the same command rules.
+const COMMAND_TOOLS = new Set(['Bash', 'Monitor', 'PowerShell']);
+// PowerShell writes: the cmdlets, their short aliases and the redirections name their target as a word, and the backslash is the path separator there.
+// The command is read with `\` as `/`, split into words, and a word that names a protected path (the supervision configuration, an extra protected
+// directory, a .git component) is a denial. A word that starts with `-` is a parameter, not a path.
+const POWERSHELL_WRITE = /(?<![\w-])(?:set-content|add-content|out-file|clear-content|set-item|new-item|remove-item|copy-item|move-item|rename-item|tee-object|export-csv|export-clixml|sc|ac|ni|ri|rm|rd|rmdir|del|erase|cpi|cp|copy|mi|mv|move|ren|rni|tee|clc|si|expand-archive|start-bitstransfer)(?![\w-])|-outfile(?![\w-])|-destinationpath(?![\w-])|\[(?:system\.)?io\.file\]::(?:write|append|copy|move|delete|create|replace|open(?!read|text))|>/i;
+function powershellWriteReason(command, config) {
+  if (!POWERSHELL_WRITE.test(command.replace(/[\d*]*>>?\s*\$null\b/gi, ' ').replace(/[\d*]*>&\d+/g, ' '))) return null; // a stream sent to $null, or merged into another stream, writes nothing
+  const text = command.replace(/\$\{HOME\}|\$env:(?:USERPROFILE|HOME)\b/gi, '$HOME').replace(/\\/g, '/');
+  // Every word between separators is a candidate, and so is each quoted text whole, spaces included: `pwsh -c "Set-Content .git/x"` names its path inside the quotes.
+  // A candidate is measured after path.posix.normalize, as PowerShell reads it (`..` is removed lexically), so a long component that a `..` cancels is no obstacle.
+  // A candidate with a component longer than 255 bytes (NAME_MAX), or longer than 4095 bytes (PATH_MAX), after normalization is no path: the lookup fails with ENAMETOOLONG.
+  // Such a candidate is dropped here, for words and quoted texts alike; the other words of the same text are still checked.
+  const longComponent = (s) => {
+    const p = require('node:path').posix.normalize(s);
+    return Buffer.byteLength(p) > 4095 || p.split('/').some((c) => Buffer.byteLength(c) > 255);
+  };
+  const quoted = (text.match(/"[^"]*"|'[^']*'|`[^`]*`/g) ?? []).map((q) => q.slice(1, -1));
+  for (const token of [...text.split(/[\s'"`;,()|&{}=<>]+/), ...quoted].filter((t) => !longComponent(t))) {
+    if (token.startsWith('-') && !token.includes(':')) continue; // a bare parameter names no path
+    const word = token.startsWith('-') ? token.slice(token.indexOf(':') + 1) : token; // `-Name:value` names its value after the colon
+    if (!word) continue;
+    if (writesSupervision(word) || inExtraPaths(word, config)) return `write to the supervision configuration (PowerShell ${word})`;
+    if (writesGit(word)) return `write to a .git component of the repository (PowerShell ${word}); a hook written by the worker would run at the lead's next commit`;
+  }
+  return null;
+}
 const FORBIDDEN_COMPONENTS = new Set(['.git', '.claude', '.omc']);
 const underDirectory = (path, dir) => { const s = String(path).replace(/\/+$/, ''); const d = String(dir).replace(/\/+$/, ''); return s === d || s.startsWith(`${d}/`); };
 // The path restriction applies only to executors: the base comes from OMC_PROVIDER_FILE_ROOT (explicit) or OMC_TEAM_WORKTREE_PATH (omc team);
@@ -2325,6 +2350,25 @@ function fileReason(input, config = guardConfig(), env = process.env) {
   return null;
 }
 
+// mcp__ tools: the host does not judge their arguments, so the credential files and the protected paths (the supervision configuration, a .git component)
+// are refused in every string of the arguments that holds a path separator. The command text rules are not applied to them.
+function mcpArgumentReason(value, config, depth = 0) {
+  if (typeof value === 'string') {
+    if (config.fileCredentials.some((re) => re.test(value))) return 'reading credential files (an argument of an MCP tool)';
+    if (config.scope === 'worker' && /[\\/]/.test(value) && (writesSupervision(value) || writesGit(value) || inExtraPaths(value, config))) {
+      return 'a protected path (the supervision configuration or a .git component) named by an argument of an MCP tool';
+    }
+    return null;
+  }
+  if (value && typeof value === 'object' && depth < 8) {
+    for (const item of Object.values(value)) {
+      const found = mcpArgumentReason(item, config, depth + 1);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
 // The whole handling of the hook input is in a try/catch; on an exception the answer is deny (fail-closed): no answer is treated by the host as letting the command through.
 // `data`: text from stdin or a parsed object (tests); returns the hook answer object or null (let through).
 function guardResponse(data, env = process.env) {
@@ -2337,6 +2381,9 @@ function guardResponse(data, env = process.env) {
     if (COMMAND_TOOLS.has(tool)) {
       const command = String(input?.tool_input?.command ?? '');
       w = reason(command, config) || (config.scope === 'worker' ? bashWritesSupervision(command, config) : null);
+      if (!w && tool === 'PowerShell' && config.scope === 'worker') w = powershellWriteReason(command, config);
+    } else if (typeof tool === 'string' && tool.startsWith('mcp__')) {
+      w = mcpArgumentReason(input?.tool_input, config);
     } else if (FILE_TOOLS.has(tool)) {
       const path = String(input?.tool_input?.file_path ?? input?.tool_input?.notebook_path ?? '');
       const writeTool = tool !== 'Read' && tool !== 'Grep' && tool !== 'Glob'; // Edit, Write, MultiEdit, NotebookEdit: the supervision rule
