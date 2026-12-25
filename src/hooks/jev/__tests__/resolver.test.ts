@@ -15,9 +15,8 @@ const ENV_KEYS = [
   'OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING',
   'OMC_JEV_EXCERPT_CHARS_LOOP_CONTINUATION',
   'OMC_JEV_EXCERPT_CHARS_TASK_SIZE',
-  'OMC_JEV_EXCERPT_CHARS_SKILL_TRIGGER',
   'OMC_JEV_EXCERPT_CHARS_INTENT',
-  'OMC_JEV_EXCERPT_CHARS_LEARNER_EXTRACTION',
+  'OMC_JEV_EXCERPT_CHARS_CONTENT_RULE_JUDGE',
   'OMC_JEV_LOG_DIR',
   'OMC_JEV_ENDPOINT',
   // The opt-in shared breaker and limit read the machine's real state when these are set in the shell that runs the tests.
@@ -47,7 +46,7 @@ beforeEach(async () => {
   }
   // Strict opt-in (owner review of #4058): a key alone enables nothing;
   // tests that need a point opt in explicitly. Default here = the four enabled points.
-  process.env.OMC_JEV = 'skill-trigger,loop-continuation,model-routing,context-pruning';
+  process.env.OMC_JEV = 'task-size,loop-continuation,model-routing,context-pruning';
   process.env.OMC_JEV_LOG_DIR = logDir;
 });
 
@@ -89,7 +88,7 @@ describe('OMC_JEV_PROFILE with a value that names no known profile', () => {
     const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
     expect((await judge()).mode).toBe('off');
     expect((await judge()).mode).toBe('off');
-    expect(warningsOf(spy)).toEqual([['[jev] OMC_JEV_PROFILE is not a known profile (evidenced, all-shadow): ignored']]);
+    expect(warningsOf(spy)).toEqual([['[jev] OMC_JEV_PROFILE is not a known profile (all-shadow): ignored']]);
   });
 
   it.each([
@@ -99,7 +98,7 @@ describe('OMC_JEV_PROFILE with a value that names no known profile', () => {
     process.env.OMC_JEV_PROFILE = profile;
     const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
     await judge();
-    expect(warningsOf(spy)).toEqual([['[jev] OMC_JEV_PROFILE is not a known profile (evidenced, all-shadow): ignored']]);
+    expect(warningsOf(spy)).toEqual([['[jev] OMC_JEV_PROFILE is not a known profile (all-shadow): ignored']]);
     expect(spy.mock.calls.map((call) => String(call[0])).join('\n')).not.toContain('test-key');
   });
 
@@ -116,7 +115,9 @@ describe('OMC_JEV_PROFILE with a value that names no known profile', () => {
   });
 
   it('prints nothing for a known profile', async () => {
-    process.env.OMC_JEV_PROFILE = 'evidenced';
+    process.env.OMC_JEV_PROFILE = 'all-shadow';
+    // The profile opts model-routing in; switched off so that judge() sends no request.
+    process.env.OMC_JEV = 'model-routing:off';
     const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
     await judge();
     expect(warningsOf(spy)).toEqual([]);
@@ -219,9 +220,9 @@ describe('resolveJudgment', () => {
 
   it('OMC_JEV=<points> opt-in enables only listed points', async () => {
     process.env.TYPESAFE_API_KEY = 'test-key';
-    process.env.OMC_JEV = 'skill-trigger';
+    process.env.OMC_JEV = 'task-size';
     const { fetchFn, calls } = captureFetch(() => jevOk({ choice: 'x' }));
-    const enabled = await call({ point: 'skill-trigger', fetchFn });
+    const enabled = await call({ point: 'task-size', fetchFn });
     expect(enabled.mode).toBe('shadow');
     // Retired (#5039): an OMC_JEV entry naming intent does not enable it.
     const retired = await call({ point: 'intent', fetchFn });
@@ -368,8 +369,7 @@ describe('resolveJudgment', () => {
 
   it.each([
     ['task-size', 4000, 'OMC_JEV_EXCERPT_CHARS_TASK_SIZE'],
-    ['skill-trigger', 1000, 'OMC_JEV_EXCERPT_CHARS_SKILL_TRIGGER'],
-    ['learner-extraction', 2000, 'OMC_JEV_EXCERPT_CHARS_LEARNER_EXTRACTION'],
+    ['content-rule-judge', 2000, 'OMC_JEV_EXCERPT_CHARS_CONTENT_RULE_JUDGE'],
   ])('bounds %s state to %i characters by default, whatever OMC_JEV_EXCERPT_CHARS is, and %s changes it', async (point, limit, variable) => {
     process.env.TYPESAFE_API_KEY = 'test-key';
     process.env.OMC_JEV = point;
@@ -464,10 +464,10 @@ describe('resolveJudgment', () => {
 
   it('OMC_JEV=point:active activates that point only; other opted-in point stays shadow', async () => {
     process.env.TYPESAFE_API_KEY = 'test-key';
-    process.env.OMC_JEV = 'model-routing:active,skill-trigger';
+    process.env.OMC_JEV = 'model-routing:active,task-size';
     const { fetchFn } = captureFetch(() => jevOk({ choice: 'opus' }));
     const active = await call({ point: 'model-routing', fetchFn, mapAnswer: (a) => ({ tier: a.choice ?? '' }) });
-    const shadow = await call({ point: 'skill-trigger', fetchFn });
+    const shadow = await call({ point: 'task-size', fetchFn });
     expect(active).toEqual({ answer: { tier: 'opus' }, source: 'jev', mode: 'active' });
     expect(shadow.mode).toBe('shadow');
   });

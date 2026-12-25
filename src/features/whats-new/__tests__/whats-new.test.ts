@@ -344,7 +344,7 @@ describe('whats-new consent', () => {
 
   it('record on names the --force hazard when the existing value is a list of points', () => {
     const settings = join(config, 'settings.json');
-    const before = '{\n  "env": {\n    "OMC_JEV": "model-routing:active,skill-trigger"\n  }\n}\n';
+    const before = '{\n  "env": {\n    "OMC_JEV": "model-routing:active,task-size"\n  }\n}\n';
     writeFileSync(settings, before);
 
     const result = whatsNewRecord({ id: 'OMC_JEV', decision: 'on', manifest: TEST_MANIFEST, requirementMet: NO_TOKEN });

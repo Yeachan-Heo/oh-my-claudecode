@@ -257,7 +257,7 @@ describe('HUD watch mode initialization', () => {
   });
 
   it('passes the settings object that the HUD config read to the Jev state', async () => {
-    const settings = { env: { TYPESAFE_API_KEY: 'tsk-test-key', OMC_JEV: 'skill-trigger:active' } };
+    const settings = { env: { TYPESAFE_API_KEY: 'tsk-test-key', OMC_JEV: 'task-size:active' } };
     const hud = await importHudModule({ config: makeConfig(false, false, true), settings });
 
     await hud.main(true, false);
