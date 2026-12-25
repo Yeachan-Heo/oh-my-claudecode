@@ -290,6 +290,19 @@ describe('verify-pr publish', () => {
     expect(commentCalls()).toEqual([]);
   });
 
+  it('refuses a PNG that carries a token as plain bytes, and uploads and posts nothing', async () => {
+    const round = preparedRound();
+    addPng(round.roundDir);
+    const png = join(round.roundDir, 'evidence', '01-ab.png');
+    writeFileSync(png, Buffer.concat([readFileSync(png), Buffer.from('tEXtComment\0token sk-ant-abcdef1234567890XYZ\n', 'latin1')]));
+    setAssetsRepo();
+    const result = await publishRound(publishOptions(round));
+    expect(result.code).toBe(1);
+    expect(result.lines).toContain(`secret-like text in ${join('evidence', '01-ab.png')}`);
+    expect(uploadCalls()).toEqual([]);
+    expect(commentCalls()).toEqual([]);
+  });
+
   it('uploads the PNG to the assets branch and links it in the comment', async () => {
     const round = preparedRound();
     addPng(round.roundDir);
