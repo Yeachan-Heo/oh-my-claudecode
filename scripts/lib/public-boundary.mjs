@@ -29,7 +29,8 @@ import { BOUNDED_GIT_TIMEOUT_MS } from './bounded-git-timeout.mjs';
 import { openRegularFile } from './regular-file.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './state-root.mjs';
 import { classifyPrivateText, compileExpressions, PUBLIC_BOUNDARY_CATEGORIES } from './public-safe-text.mjs';
-import { absoluteClaimTargets, absoluteWriteTargets, REMOVAL_TARGET, tddProjectRoot } from './tdd-guard.mjs';
+import { absoluteWriteTargets, claimJudge, REMOVAL_TARGET, tddProjectRoot } from './tdd-guard.mjs';
+import { bashWriteTargets } from './bash-write-targets.mjs';
 import { RESERVED_BEFORE_COMMAND, tokenizeBash, tokenizePowerShell, wordValue } from './shell-parse.mjs';
 
 // The largest body or gist file that is read. A longer file is unreadable, so the write it belongs to is refused.
@@ -780,14 +781,16 @@ function textEntry(where, text) {
 }
 
 // The entry of a file argument: `-` is the standard input; a file that cannot be read is unreadable, and so is one that the
-// command line writes (`written`): what it holds now is not the text that is sent.
+// command line writes (`written`), or any file when the line writes a file whose place is unknown (`unplaced`): what it holds now is not
+// the text that is sent.
 function fileEntry(where, path, cwd, powershell, written) {
   if (path === '-') return { where, stdin: true };
+  if (written.unplaced) return { where, unreadable: true };
   // PowerShell takes a backslash as a separator in a path; the POSIX reading of it is a different file.
   const name = powershell ? path.replace(/\\/g, '/') : path;
   if (name.includes(UNKNOWN_WORD)) return { where, unreadable: true };
   const file = resolve(cwd, expandHome(name));
-  const text = written.has(realOrResolved(file)) ? null : readBoundedFile(file);
+  const text = written.paths.has(realOrResolved(file)) ? null : readBoundedFile(file);
   return text === null ? { where, unreadable: true } : { where, text };
 }
 
@@ -1235,6 +1238,28 @@ function replaceUnsafe(text, replace, dir, depth) {
   });
 }
 
+// The files a command line writes, as real paths, and whether it writes a file whose place the scanner cannot tell (unplaced). A mode,
+// owner, ACL or time change writes no text, so it is no write here, and neither is its unknown place. The source of a move and a
+// removal leave no file to send, and are left out of the paths.
+function contentWrites(command, cwd) {
+  const paths = new Set();
+  let unplaced = false;
+  const judge = {
+    ...claimJudge,
+    home: homedir(), // a cd to ~ is followed by this judge only
+    keep: (kind) => kind !== 'metadata' && kind !== 'moved' && kind !== 'removed',
+    unknown: (_value, _strict, _dir, kind) => {
+      if (kind !== 'metadata' && kind !== 'moved' && kind !== 'removed' && kind !== 'feed') unplaced = true;
+      return null;
+    },
+  };
+  for (const target of bashWriteTargets(tokenizeBash(command), { cwd, judge })) {
+    if (target.unread) unplaced = true;
+    else if (!REMOVAL_TARGET.test(target.what)) paths.add(realOrResolved(target.path));
+  }
+  return { paths, unplaced };
+}
+
 // The simple commands of a shell line that send text out, each with the directory it runs in (null when that is not
 // known) and whether a commit or a branch change comes before it on the line.
 function shellSends(command, cwd, powershell, heredocs, state = { changed: false, branched: false }, depth = 0) {
@@ -1242,11 +1267,11 @@ function shellSends(command, cwd, powershell, heredocs, state = { changed: false
   let dir = cwd;
   const directories = [];
   // The files the line writes, read from the whole text: a here-document body may stand after the command that reads the file.
-  state.written ??= new Set();
+  state.written ??= { paths: new Set(), unplaced: false };
   if (!powershell) {
-    for (const target of absoluteClaimTargets({ tool_input: { command } }, cwd)) {
-      if (!REMOVAL_TARGET.test(target.what)) state.written.add(realOrResolved(target.path));
-    }
+    const writes = contentWrites(command, cwd);
+    for (const path of writes.paths) state.written.paths.add(path);
+    state.written.unplaced ||= writes.unplaced;
   }
   const commands = powershell ? powerShellCommands(command).map((words) => ({ words, start: 0, end: 0 })) : simpleCommands(command);
   for (let index = 0; index < commands.length; index += 1) {

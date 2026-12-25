@@ -511,6 +511,54 @@ describe('public boundary guard: git push', () => {
   });
 });
 
+describe('public boundary guard: reads, removals and a cd to the home directory', () => {
+  // A command that only prints or reads, or that removes a file, writes no content into a place the guard cannot tell. A cd to the
+  // home directory is followed for the content writes, so a write after it is placed in the home directory.
+  const body = () => join(tmp, 'body.md');
+  const run = (command: string) => reasonOf(bash(command));
+
+  beforeAll(() => {
+    mkdirSync(join(homeDir, 'repo'), { recursive: true });
+    writeFileSync(join(homeDir, 'repo', 'body.md'), 'Zmiana w dokumentacji.\n');
+    writeFileSync(body(), 'Zmiana w dokumentacji.\n');
+  });
+
+  it('lets a send through when a printing command, a read or a removal comes before it', () => {
+    expect(run(`echo "exit $?"; gh pr create -F ${body()}`)).toBeNull();
+    expect(run(`cd ~/repo && git status && echo ok && gh pr create -F body.md`)).toBeNull();
+    expect(run(`cd ~/repo && find . -name x && gh pr create -F body.md`)).toBeNull();
+    expect(run(`gh pr create -F ${body()} && rm -f "$tmp"`)).toBeNull();
+    expect(run(`cd ~/repo && gh pr create -F body.md && rm body.md`)).toBeNull();
+    expect(run(`cd ~/repo && npm test > test.log && gh pr create -F ${body()}`)).toBeNull();
+  });
+
+  it('still refuses a send whose body file is written by a heredoc after a cd to the home directory', () => {
+    expect(run('cd ~/repo && cat > body.md <<EOF\nZmiana\nEOF\ngh pr create -F body.md')).not.toBeNull();
+  });
+
+  it('places a write after a cd to the home directory only for a plain path, and sends the body file of that directory', () => {
+    expect(run('cd ~/repo && echo /home/ala/x > other.md && gh pr create -F body.md')).toBeNull();
+    expect(run('cd ~/"$P" && echo /home/ala/x >> body.md && gh pr create -F body.md')).toContain('cannot be read');
+    expect(run('cd ~/re* && echo /home/ala/x >> body.md && gh pr create -F body.md')).toContain('cannot be read');
+  });
+
+  it('lets a feeder print a home path, and a pipe into a command that only reads or removes it, through', () => {
+    const send = `gh pr create -F ${body()}`;
+    expect(run(`echo ~/repo/body.md && ${send}`)).toBeNull();
+    expect(run(`find ~/repo -name body.md -print && ${send}`)).toBeNull();
+    expect(run(`echo ~/repo/body.md | xargs cat && ${send}`)).toBeNull();
+    expect(run(`echo ~/repo/body.md | xargs rm && ${send}`)).toBeNull();
+  });
+
+  it('refuses a write that xargs or find -exec sends to a home path or an expansion the guard cannot place', () => {
+    const send = `gh pr create -F ${body()}`;
+    expect(run(`echo ~/repo/body.md | xargs sed -i "s|Zmiana|/home/ala/x|" && ${send}`)).toContain('cannot be read');
+    expect(run(`find ~/repo -name body.md -exec sed -i "s|Zmiana|/home/ala/x|" {} + && ${send}`)).toContain('cannot be read');
+    expect(run(`echo "$F" | xargs sed -i "s|Zmiana|/home/ala/x|" && ${send}`)).toContain('cannot be read');
+    expect(run(`find "$D" -name body.md -execdir sed -i "s|Zmiana|/home/ala/x|" {} + && ${send}`)).toContain('cannot be read');
+  });
+});
+
 describe('public boundary guard: an invalid publicBoundary section', () => {
   afterEach(() => writeConfig({}));
 
@@ -680,6 +728,30 @@ describe('public boundary guard: gh flags, unreadable text, shell forms and push
     expect(run(`popd && ${send}`)).toContain('cannot be read');
     expect(run(`Set-Location ${there}; ${send}`, 'PowerShell')).toContain('local_path');
     expect(run(`Push-Location ${there}; Pop-Location; ${send}`, 'PowerShell')).toBeNull();
+  });
+
+  it('refuses a body file that the command writes where the scanner cannot follow the directory, and a ~ path it writes', () => {
+    const dir = join(homeDir, 'unplaced-dir');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'body.md'), 'clean\n');
+    const send = 'gh issue create --title t --body-file body.md';
+    const run = (command: string) => reasonOf(runHook('Bash', { command }, {}, dir));
+    expect(run(`cd ~/unplaced-dir && printf '/home/ala/x\\n' > body.md && ${send}`)).toContain('cannot be read');
+    expect(run(`pushd ${dir} > /dev/null && popd > /dev/null && printf '/home/ala/x\\n' > body.md && ${send}`)).toContain('cannot be read');
+    expect(run(`printf '/home/ala/x\\n' > ~/unplaced-dir/body.md && ${send}`)).toContain('cannot be read');
+  });
+
+  it('does not refuse a body file for a mode, owner or time change, or for a move after the send', () => {
+    const dir = join(homeDir, 'unplaced-dir');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'body.md'), 'clean\n');
+    const send = 'gh issue create --title t --body-file body.md';
+    const run = (command: string) => reasonOf(runHook('Bash', { command }, {}, dir));
+    expect(run(`cd ~/unplaced-dir && chmod 600 body.md && ${send}`)).toBeNull();
+    expect(run(`touch body.md && ${send}`)).toBeNull();
+    expect(run(`chmod +x ${join(dir, 'body.md')} && gh gist create ${join(dir, 'body.md')}`)).toBeNull();
+    expect(run(`${send} && mv body.md ${join(dir, 'sent.md')}`)).toBeNull();
+    expect(run(`printf '/home/ala/x\\n' > body.md && mv body.md sent.md && ${send}`)).toContain('cannot be read');
   });
 
   it('refuses a body file that the same command writes, since it holds the earlier text until the command runs', () => {
