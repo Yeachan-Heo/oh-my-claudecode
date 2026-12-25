@@ -183,6 +183,7 @@ jobs:
           src/hooks/rules-injector/finder-github-instructions.test.ts
           src/__tests__/windows-prompt-hook-runner.test.ts
           src/__tests__/windows-shim.test.ts
+          src/__tests__/ask-windows-cmd-shell.test.ts
           src/__tests__/post-tool-formatter-cmd-timeout.test.ts
           src/__tests__/post-tool-formatter-windows.test.ts
           src/__tests__/windows-process-table.test.ts
