@@ -27,7 +27,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, posix, resolve } from 'node:path';
 import { TextDecoder } from 'node:util';
 import { BOUNDED_GIT_TIMEOUT_MS } from './bounded-git-timeout.mjs';
 
@@ -297,12 +297,19 @@ export function unquoteGitPath(text) {
 }
 
 // Lists of paths the clean would remove, as git clean -n prints them, without the paths under .omc (the OMC state of the work tree).
+// The clean runs in dir, so git names its paths relative to dir: the prefix of dir (its path in the work tree) makes them paths of the tree.
 function cleanPaths(dir, cleanArgs) {
-  const out = runGit(dir, ['clean', '-n', ...cleanArgs]).toString('latin1');
+  // --dry-run comes after every option and before the pathspec: a later option such as --no-dry cannot turn the listing into a removal.
+  const at = cleanArgs.indexOf('--');
+  const options = at < 0 ? cleanArgs : cleanArgs.slice(0, at);
+  const operands = at < 0 ? [] : cleanArgs.slice(at);
+  const out = runGit(dir, ['clean', ...options, '--dry-run', ...operands]).toString('latin1');
+  const prefix = runGit(dir, ['rev-parse', '--show-prefix']).toString('utf8').trim();
   const paths = [];
   for (const line of out.split('\n')) {
     if (!line.startsWith('Would remove ')) continue;
-    const path = unquoteGitPath(line.slice('Would remove '.length).replace(/\/$/, '')).replace(/\/$/, '');
+    // Normalized, so a path that goes up with .. (git names those from a subdirectory) reaches the .omc filter as the path it is.
+    const path = posix.normalize(prefix + unquoteGitPath(line.slice('Would remove '.length).replace(/\/$/, '')).replace(/\/$/, ''));
     if (path === '.omc' || path.startsWith('.omc/')) continue;
     paths.push(path);
   }
@@ -316,10 +323,10 @@ function untrackedPaths(dir) {
     .filter((path) => path !== '' && path !== '.omc' && !path.startsWith('.omc/'));
 }
 
-function preserveGit({ dir, commonDir, cleanArgs, targetUncertain, options }) {
+function preserveGit({ dir, cleanDir, commonDir, cleanArgs, targetUncertain, options }) {
   const ctx = makeContext(options);
   const status = runGit(dir, ['status', '--porcelain', '-z', '--untracked-files=all', '--', '.', ':(exclude).omc']);
-  const removable = cleanArgs ? cleanPaths(dir, cleanArgs) : [];
+  const removable = cleanArgs ? cleanPaths(cleanDir, cleanArgs) : [];
   const listed = cleanArgs ? removable : untrackedPaths(dir);
   if (status.length === 0 && listed.length === 0) {
     return outcome({ dirty: false, reasons: targetUncertain ? ['target-unknown'] : [] });
@@ -457,10 +464,10 @@ export function preserveDirtyWorktree(dir, options = {}) {
   }
   const shared = { dir, commonDir, cleanArgs, targetUncertain, options: { budgetMs, maxBytes } };
   try {
+    // A command run in a subdirectory of a work tree changes the whole tree, so the snapshot is of the top of the tree.
     const top = topLevelOf(dir);
-    const real = realpathSync(dir);
-    if (top !== null && top === real) return preserveGit(shared);
-    return preservePlain({ ...shared, dir: real });
+    if (top !== null) return preserveGit({ ...shared, dir: realpathSync(top), cleanDir: realpathSync(dir) });
+    return preservePlain({ ...shared, dir: realpathSync(dir) });
   } catch {
     return outcome({ dirty: true, reasons: ['failed'] });
   }
