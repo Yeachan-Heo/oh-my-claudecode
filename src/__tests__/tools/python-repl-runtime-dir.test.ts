@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { getRuntimeDir } from '../../tools/python-repl/paths.js';
@@ -39,5 +39,15 @@ describe('getRuntimeDir fallback', () => {
     const mode = existsSync(dir) ? statSync(dir).mode & 0o777 : 0;
 
     expect(mode & 0o022, `runtime dir ${dir} is group/world writable (mode ${mode.toString(8)})`).toBe(0);
+  });
+
+  it('refuses a symbolic link planted at the per-user path and leaves its target mode unchanged', () => {
+    const target = join(base, 'victim');
+    mkdirSync(target);
+    chmodSync(target, 0o755);
+    symlinkSync(target, join(base, `omc-${String(process.getuid?.())}`));
+
+    expect(() => getRuntimeDir()).toThrow();
+    expect(statSync(target).mode & 0o777).toBe(0o755);
   });
 });

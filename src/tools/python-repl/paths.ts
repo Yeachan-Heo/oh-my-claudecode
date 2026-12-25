@@ -125,10 +125,10 @@ function perUserRuntimeDir(base: string): string {
  */
 function ensurePrivateDir(dir: string): void {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  try {
+  // lstat does not follow a link: a link planted at this path is refused below, and its target's mode is never changed.
+  const entry = fs.lstatSync(dir);
+  if (entry.isDirectory() && entry.uid === process.getuid?.()) {
     fs.chmodSync(dir, 0o700);
-  } catch {
-    // Not owned by this user: the check below refuses it.
   }
   if (!isSecureRuntimeDir(dir)) {
     throw new Error(`${dir} is not a private directory owned by this user`);
