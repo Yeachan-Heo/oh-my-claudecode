@@ -414,7 +414,7 @@ describe('omc launch keeps the session state written into the runtime config dir
   it.skipIf(process.platform === 'win32')('a credentials file the session wrote to the runtime dir survives a relaunch as 0600 when the base has none', () => {
     const profileDir = makeProfileDir({});
     const runtimeDir = prepareOmcLaunchConfigDir(profileDir);
-    const credentials = JSON.stringify({ claudeAiOauth: { accessToken: 'session-token', expiresAt: 1 } });
+    const credentials = JSON.stringify({ claudeAiOauth: { accessToken: 'session-token', refreshToken: 'session-refresh', expiresAt: 1 } });
     rmSync(join(runtimeDir, '.credentials.json'), { force: true });
     writeFileSync(join(runtimeDir, '.credentials.json'), credentials);
 
