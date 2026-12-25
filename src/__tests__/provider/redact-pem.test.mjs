@@ -27,6 +27,11 @@ describe('PEM private key blocks are masked without losing the text around them'
     expect(mask('{"key":"-----BEGIN PRIVATE KEY-----\\nMIIBOgIBAAJBAKj34GkxFhD90vcNLYLInFEX6Ppy1tPf9Cnzj4p4WGeK\\nafter\\n"}')).toBe('{"key":"[REDACTED]\\nafter\\n"}');
   });
 
+  it('a JSON-escaped line break and a quote after the last key line keep the key masked', () => {
+    expect(mask('{"k":"-----BEGIN PRIVATE KEY-----\\r\\nMIIBOgIBAAJBAKj34GkxFhD90vcNLYLInFEX6Ppy1tPf9Cnzj4p4WGeK\\r\\nafter\\r\\n"}')).toBe('{"k":"[REDACTED]\\r\\nafter\\r\\n"}');
+    expect(mask('{"k":"-----BEGIN PRIVATE KEY-----\\nMIIBOgIBAAJBAKj34GkxFhD90vcNLYLInFEX6Ppy1tPf9Cnzj4p4WGeK"}')).toBe('{"k":"[REDACTED]"}');
+  });
+
   it('an END line closes the block, and the masked text keeps its line count', () => {
     const text = '-----BEGIN PRIVATE KEY-----\nAAAA\nBBBB\n-----END PRIVATE KEY-----\nafter\n';
     const masked = mask(text);
