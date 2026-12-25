@@ -101,6 +101,14 @@ describe('role Bash guard: brace expansion, gh and /tmp redirections', () => {
   });
 });
 
+describe('brace expansion of a long word', () => {
+  it('decides a word of 100000 unclosed braces in linear time', () => {
+    const started = performance.now();
+    ro(`ls ${'{'.repeat(100_000)}`);
+    expect(performance.now() - started).toBeLessThan(2000);
+  });
+});
+
 describe('readonly profile: commands and pipelines', () => {
   it('lets read-only commands through, also in a pipeline', () => {
     expect(ro('rg foo src | head -20')).toBe(true);
@@ -147,6 +155,12 @@ describe('readonly profile: commands and pipelines', () => {
 });
 
 describe('readonly profile: options of the listed commands', () => {
+  it('expands a comma group with nested braces, so a forbidden option in it is refused and a brace without a comma is a word', () => {
+    expect(ro('find . {-delete,-name,{x}}')).toBe(false);
+    expect(ro('find . {-name,{-delete,x}}')).toBe(false);
+    expect(ro('find . -name {x}')).toBe(true);
+  });
+
   it('refuses the forbidden options of rg, tree, file, sort, date and find', () => {
     expect(ro('rg --pre cat x')).toBe(false);
     expect(ro('rg --pre-glob "*" x')).toBe(false);
