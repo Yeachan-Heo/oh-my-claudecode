@@ -33,6 +33,7 @@ import { writeReadSkeleton } from './lib/code-skeleton.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { appendRegularFile } from './lib/regular-file.mjs';
+import { atomicWriteFileSync } from './lib/atomic-write.mjs';
 import { checkApprovedSpec } from './lib/spec-approval.mjs';
 import { resolveConfiguredAgentModel } from './lib/agent-model-config.mjs';
 import { isModelOverlayEnabled, rememberAgentCallModel, sessionDirFor } from './lib/model-overlay.mjs';
@@ -2785,6 +2786,15 @@ function extractSkillName(toolInput) {
   return normalized.includes(':') ? normalized.split(':').at(-1).toLowerCase() : normalized.toLowerCase();
 }
 
+// A link at a state path is never written or read through: the state is refused instead.
+function isSymbolicLinkPath(path) {
+  try {
+    return lstatSync(path).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
 function writeSkillActiveState(stateDir, skillName, sessionId, rawSkillName) {
   const protection = getSkillProtectionLevel(skillName, rawSkillName);
   if (protection === 'none') return;
@@ -2798,6 +2808,7 @@ function writeSkillActiveState(stateDir, skillName, sessionId, rawSkillName) {
     ? join(stateDir, 'sessions', safeSessionId)
     : stateDir;
   const targetPath = join(targetDir, 'skill-active-state.json');
+  if (isSymbolicLinkPath(targetPath)) return;
 
   // Nesting guard: when a skill (e.g. omc-setup) invokes a child skill
   // (e.g. mcp-setup), the child must not overwrite the parent's active state.
@@ -2834,13 +2845,11 @@ function writeSkillActiveState(stateDir, skillName, sessionId, rawSkillName) {
     if (!existsSync(targetDir)) {
       mkdirSync(targetDir, { recursive: true });
     }
-    const tmpPath = targetPath + '.tmp';
     const envelope = {
       ...state,
       _meta: { written_at: now, mode: 'skill-active', ...(safeSessionId ? { sessionId: safeSessionId } : {}) },
     };
-    writeFileSync(tmpPath, JSON.stringify(envelope, null, 2), { mode: 0o600 });
-    renameSync(tmpPath, targetPath);
+    atomicWriteFileSync(targetPath, JSON.stringify(envelope, null, 2));
   } catch {
     // Best-effort; don't fail the hook
   }
@@ -2856,13 +2865,11 @@ function clearAwaitingConfirmationFlag(stateDir, stateName, sessionId) {
 
   for (const statePath of paths) {
     try {
-      if (!existsSync(statePath)) continue;
+      if (isSymbolicLinkPath(statePath) || !existsSync(statePath)) continue;
       const state = JSON.parse(readFileSync(statePath, 'utf-8'));
       if (!state || typeof state !== 'object' || !state.awaiting_confirmation) continue;
       delete state.awaiting_confirmation;
-      const tmpPath = statePath + '.tmp';
-      writeFileSync(tmpPath, JSON.stringify(state, null, 2), { mode: 0o600 });
-      renameSync(tmpPath, statePath);
+      atomicWriteFileSync(statePath, JSON.stringify(state, null, 2));
     } catch {
       // Best-effort; don't fail the hook
     }
