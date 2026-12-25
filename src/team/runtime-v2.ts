@@ -3598,12 +3598,13 @@ export async function buildRecoveryPaneContext(
   instanceId: TeamInstanceId,
 ): Promise<PendingRecoveryPane> {
   const recoveryConfig = await readTeamConfig(input.teamName, input.cwd);
-  // The container name is keyed on the team's leader_cwd, which may be a subdirectory of the recovery cwd.
+  // The team's leader_cwd may be a subdirectory of the recovery cwd: the container name and the worker's state root follow it.
+  const leaderCwd = recoveryConfig?.leader_cwd ?? input.cwd;
   const currentProviderPath = currentLaunchBinaryPath(
     descriptor,
     input.teamName,
     sagaInput.workerName,
-    recoveryConfig?.leader_cwd ?? input.cwd,
+    leaderCwd,
   );
   const sameProviderPath =
     process.platform === "win32"
@@ -3621,8 +3622,8 @@ export async function buildRecoveryPaneContext(
       withPrFlowEnv(process.env, recoveryConfig?.pr_flow_base_branch),
     ),
     ...cliHomeEnv(worker.cli_home),
-    OMC_TEAM_STATE_ROOT: teamStateRoot(input.cwd, input.teamName),
-    OMC_TEAM_LEADER_CWD: input.cwd,
+    OMC_TEAM_STATE_ROOT: teamStateRoot(leaderCwd, input.teamName),
+    OMC_TEAM_LEADER_CWD: leaderCwd,
     ...(worker.worktree_path
       ? { OMC_TEAM_WORKTREE_PATH: worker.worktree_path }
       : {}),
