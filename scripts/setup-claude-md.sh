@@ -330,9 +330,18 @@ install_reference_skill() {
   echo "Installed wiki skill to $SKILL_TARGET_PATH"
 }
 
+# The plugin counts as active when enabled in the profile or in the project's .claude settings.
 plugin_is_active() {
-  local settings_path="${CONFIG_DIR}/settings.json"
-  [ -f "$settings_path" ] || return 1
+  local settings_path
+  for settings_path in "${CONFIG_DIR}/settings.json" "$(pwd)/.claude/settings.json" "$(pwd)/.claude/settings.local.json"; do
+    [ -f "$settings_path" ] || continue
+    plugin_enabled_in_settings "$settings_path" && return 0
+  done
+  return 1
+}
+
+plugin_enabled_in_settings() {
+  local settings_path="$1"
   node - "$settings_path" <<'NODE'
 const fs = require('node:fs');
 const [settingsPath] = process.argv.slice(2);
