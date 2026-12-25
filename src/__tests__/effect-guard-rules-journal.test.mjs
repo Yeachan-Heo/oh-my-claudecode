@@ -38,6 +38,10 @@ describe('effect guard on rules file and journal writes', () => {
     expect(refusalOf('Bash', { command: `git -C ${omcRoot} checkout -- effect-accept.json` })).toMatch(/EFFECT GUARD/);
   });
 
+  it('curl without an output option does not refuse a read of the journal', () => {
+    expect(refusalOf('Bash', { command: 'curl -s https://example.invalid/rules.json && ls .omc/state' })).toBe('');
+  });
+
   it('a .NET static write or stream constructor cannot forge an effect journal record', () => {
     for (const command of [
       `[IO.File]::OpenWrite('${journalRecord}')`,

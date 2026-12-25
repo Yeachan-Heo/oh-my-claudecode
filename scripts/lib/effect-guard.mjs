@@ -107,7 +107,7 @@ const REMOVAL_VERBS = new Set(['rm', 'rmdir', 'unlink', 'mv', 'move', 'ren', 're
 /** The commands that move a path: the source leaves its place and the destination is written. */
 const MOVE_VERBS = new Set(['mv', 'move', 'ren', 'rename', 'move-item', 'rename-item']);
 /** The commands that write a file. A redirection with `>` writes too. */
-const WRITE_VERBS = new Set(['curl', 'wget', 'tee', 'cp', 'touch', 'truncate', 'sed', 'perl', 'python', 'python3', 'node', 'set-content', 'add-content', 'out-file', 'new-item', 'copy-item', 'install', 'ln', 'dd', 'rsync', 'copy', 'tar', 'unzip', 'zip']);
+const WRITE_VERBS = new Set(['tee', 'cp', 'touch', 'truncate', 'sed', 'perl', 'python', 'python3', 'node', 'set-content', 'add-content', 'out-file', 'new-item', 'copy-item', 'install', 'ln', 'dd', 'rsync', 'copy', 'tar', 'unzip', 'zip']);
 /** Reserved words and prefixes that may stand before the command word without being it. */
 const PREFIX_WORDS = new Set(['then', 'do', 'else', 'elif', 'if', 'while', 'until', '!', '{', 'time', 'command', 'builtin']);
 /** The prefixes whose option words (`command -v`, `time -p`) stand before the command word. */
@@ -271,9 +271,17 @@ function commandsOf(command, powershell) {
   return commands;
 }
 
-/** Whether a command writes a file: a write verb, or a redirection to a file. */
+/** The output option of curl: `-o`, `-O`, `--output` and `--remote-name`, alone, clustered (`-sLo`) or glued (`-o<file>`). */
+const CURL_OUTPUT_OPTION = /^(?:-[A-Za-z]*[oO]|--(?:output|remote-name))/;
+
+/** Whether a download writes a file: wget always does, since it saves by default; curl only with an output option. */
+function downloadWrites(c) {
+  return c.verb === 'wget' || (c.verb === 'curl' && c.args.some((arg) => CURL_OUTPUT_OPTION.test(arg)));
+}
+
+/** Whether a command writes a file: a write verb, a download that saves a file, or a redirection to a file. */
 function isWrite(c) {
-  return WRITE_VERBS.has(c.verb) || c.targets.some(isFileRedirection);
+  return WRITE_VERBS.has(c.verb) || downloadWrites(c) || c.targets.some(isFileRedirection);
 }
 
 /** A redirection that writes a file (`>`, `>>`, `>|`, `&>`). A redirection to a descriptor (`>&1`, `2>&1`, `>&-`) or to /dev/null writes none. */
