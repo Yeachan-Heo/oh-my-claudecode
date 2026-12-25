@@ -74,38 +74,6 @@ They also receive convenience env vars:
 
 That lets native Clawhip routing consume one contract whether the transport is HTTP or shell-command based.
 
-## Command gateway placeholders
-
-A command gateway template may contain `{{name}}` placeholders. The raw value of each one always travels in the environment variable `OPENCLAW_VAR_<name>`, without NUL bytes. Where the placeholder stands decides how its value is written into the command.
-
-### Placeholder positions
-
-A template is simple when it has no `$`, backtick, backslash, `<<`, `#`, parentheses or braces outside placeholders. Only a simple template gets exact values.
-
-**Simple template, whole word.** A placeholder outside quotes that is a whole word, or the whole content of `"..."` or `'...'`, gets the exact value as one shell argument (`shellEscapeArg`); the enclosing quotes are replaced by that word. `curl -d {{payloadJson}}`, `notify {{text}}`, `printf '%s' {{text}} | cat` and `echo "{{text}}"` get the exact value.
-
-**Simple template, inside quotes.** A placeholder inside `'...'` or `"..."` with other text gets the cleaned value (see below) with no added apostrophes; the enclosing quotes keep it one word. `MSG='OMC {{text}}' printf '%s'` gives `MSG='OMC x touch /tmp/p' printf '%s'`.
-
-**Simple template, outside quotes but not a whole word.** The placeholder gets the cleaned value in apostrophes: `OUT.{{text}}` gives `OUT.'x touch /tmp/p'`.
-
-**Complex template.** Any other template, including one with `$`, backticks, backslashes, `#`, parentheses, braces or `<<`. Every placeholder gets the cleaned value with each space, `,` and `=` replaced by `_` and no apostrophes, so it is one word at every position: `echo $(date) {{text}}` with `FOO=1 x` gives `echo $(date) FOO_1_x`. A cleaned value that is empty is written as `_`, so the argument does not vanish. A template that contains `((` accepts only a value of digits.
-
-**Refused values.** A placeholder right after a backslash, and a value refused by the `((` rule, make the gateway return an error before any command runs. The error for both cases is `Placeholder {{text}} cannot be placed here safely; use "$OPENCLAW_VAR_text" instead`.
-
-**Cleaned values.** Only Unicode letters and digits, space, and `_ . , : / @ % + = -` are kept; every other character becomes a space, and leading hyphens are removed. A cleaned value contains no quote, `$`, backtick, backslash, `#`, parenthesis, brace or `<`, so it cannot start a command, expansion, comment or quote.
-
-**Raw value.** The raw value, without NUL bytes, is always in `OPENCLAW_VAR_<name>`. Where a command needs the exact value at a position that gets the cleaned value, read `"$OPENCLAW_VAR_<name>"` inside double quotes instead of a placeholder. Examples:
-
-- `sh -c "printf '%s' {{text}}"` gets the cleaned value, so `x; touch /tmp/p` arrives as `x  touch /tmp/p` and nothing runs;
-- `printf '%s' {{text}} | cat` gets the exact value as one argument;
-- `"$(jq -n --arg t {{text}} ...)"` is complex: it gets `--arg t x__touch_/tmp/p`; use `"$OPENCLAW_VAR_text"` for the exact value.
-
-The JSON payload is in `OPENCLAW_PAYLOAD_JSON` and in `{{payloadJson}}`. The raw value stays in `OPENCLAW_VAR_<name>`; a command that needs it reads `"$OPENCLAW_VAR_text"` inside double quotes, for example `sh -c 'printf "%s" "$OPENCLAW_VAR_text"'`.
-
-Do not put a placeholder where the command reads its argument again as code: `sh -c {{text}}`, `eval {{text}}`, `ssh host {{text}}`, a pipe into a shell (`echo {{text}} | sh`), a here-document read by a shell (`sh <<EOF`), or an interpreter's code option (`perl -e`, `node -e`, `python3 -c`, `lua -e`). Such a command runs the value. Commands that evaluate a value as arithmetic (`let`, `[[ ... -eq ... ]]`, `declare -i`) run an array subscript in it too, so they must not take a placeholder either. Read `"$OPENCLAW_VAR_<name>"` inside them instead. Cleaning removes shell syntax only; it does not make code safe.
-
-The check reads the literal template text only. A command that the shell builds at run time is not inspected.
-
 ## Current high-priority route keys
 
 - `session.started`
