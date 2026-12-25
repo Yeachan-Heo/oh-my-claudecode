@@ -287,8 +287,16 @@ Parse `{{ARGUMENTS}}` to determine:
      if [[ "$OMC_PSM_PR_PRECHECK" == 1 ]]; then
        [[ "$(git rev-parse "pr-$pr_number-review^{commit}")" == "<head_sha>" ]] || { echo "PR head moved after the precheck: stop the review"; exit 1; }
      fi
-     git worktree add "$worktree_path" "pr-$pr_number-review" || return 1
+     psm_exclude_psm_files "$local_path" || return 1
+     # As in psm_create_pr_worktree: the add runs without the PR tree's hooks, then the worktree gets its own
+     # core.hooksPath=/dev/null. A worktree whose hooks cannot be turned off is discarded.
+     git -c core.hooksPath=/dev/null worktree add "$worktree_path" "pr-$pr_number-review" || return 1
      created=1
+     if ! psm_disable_worktree_hooks "$local_path" "$worktree_path"; then
+       psm_discard_new_worktree "$local_path" "$worktree_path" >/dev/null 2>&1 || echo "Could not remove $worktree_path; delete it by hand"
+       echo "error|review refused: could not turn off the PR-tree hooks in the review worktree"
+       return 1
+     fi
 
      psm_write_worktree_file "$worktree_path" .psm-session.json \
        jq -n \
@@ -318,7 +326,7 @@ Parse `{{ARGUMENTS}}` to determine:
    exit "$rc"
    ```
 
-   Exit code 3 means a directory sits where `.psm-session.json` must go. Nothing was written, and the worktree this call created was discarded above. Exit code 1 from the first check means a worktree already exists; exit code 1 from fetch, from the precheck head check or from add means the worktree was not created. Exit code 1 from the write, after `git worktree add` succeeded, means the worktree exists without its metadata: the block keeps it, so tell the user to delete `$worktree_path` by hand (a retry would stop at 'Worktree already exists'). Any non-zero code stops the review here: do not run steps 6 to 8, and do not write `.psm-session.json` by any other method (no `cat >`, `tee` or `echo >`).
+   Exit code 3 means a directory sits where `.psm-session.json` must go. Nothing was written, and the worktree this call created was discarded above. Exit code 1 from the first check means a worktree already exists; exit code 1 from fetch, from the precheck head check or from add means the worktree was not created; exit code 1 from turning off the hooks means it was discarded. Exit code 1 from the write, after `git worktree add` succeeded, means the worktree exists without its metadata: the block keeps it, so tell the user to delete `$worktree_path` by hand (a retry would stop at 'Worktree already exists'). Any non-zero code stops the review here: do not run steps 6 to 8, and do not write `.psm-session.json` by any other method (no `cat >`, `tee` or `echo >`).
 
 6. **Update sessions registry**:
    ```bash
@@ -602,12 +610,7 @@ Parse `{{ARGUMENTS}}` to determine:
 
 **Steps**:
 
-1. **Kill tmux session**:
-   ```bash
-   tmux kill-session -t "psm_${session_id//[.:]/_}" 2>/dev/null
-   ```
-
-2. **Remove worktree** (never with `--force`: a worktree with uncommitted or untracked changes stops this step, and the user decides what happens to that work):
+1. **Remove worktree** (first, so that a dirty or missing worktree stops the kill before tmux is touched; never with `--force`: a worktree with uncommitted or untracked changes stops this step, and the user decides what happens to that work):
    ```bash
    worktree_path=$(jq -r ".sessions[\"$session_id\"].worktree" ~/.psm/sessions.json)
    source_repo=$(jq -r ".sessions[\"$session_id\"].source_repo" ~/.psm/sessions.json)
@@ -618,6 +621,11 @@ Parse `{{ARGUMENTS}}` to determine:
      exit 1
    fi
    git worktree remove "$worktree_path"
+   ```
+
+2. **Kill tmux session** (only after the removal succeeded):
+   ```bash
+   tmux kill-session -t "psm_${session_id//[.:]/_}" 2>/dev/null
    ```
 
 3. **Update registry**:
@@ -644,8 +652,8 @@ Parse `{{ARGUMENTS}}` to determine:
    ```
 
 4. **Clean up merged/closed sessions**:
-   - Kill tmux session
-   - Remove worktree
+   - Remove worktree, as in kill step 1: never with `--force`; a dirty worktree stays and is reported
+   - Kill tmux session, only after the removal succeeded
    - Update registry
 
 5. **Report**:

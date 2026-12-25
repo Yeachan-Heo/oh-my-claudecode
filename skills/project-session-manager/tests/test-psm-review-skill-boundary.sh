@@ -352,12 +352,12 @@ for mode in unset "" off required auto requierd; do
 done
 
 echo ""
-echo "=== review refused for a clone whose config would change under extensions.worktreeConfig ==="
+echo "=== a clone with core.bare or core.worktree gets the review; both keys move to config.worktree ==="
 
 for key in core.bare core.worktree; do
-    case_dir="$(new_case "refuse-${key//./-}")"
+    case_dir="$(new_case "moved-${key//./-}")"
     make_pr_repo "$case_dir"
-    if [[ "$key" == core.bare ]]; then value=true; else value="${case_dir}/elsewhere"; fi
+    if [[ "$key" == core.bare ]]; then value=true; else value="${case_dir}/elsewhere"; mkdir -p "$value"; fi
     git -C "${case_dir}/local" config "$key" "$value"
     rc=0
     out="$(
@@ -367,10 +367,12 @@ for key in core.bare core.worktree; do
         psm_init >/dev/null
         psm_create_pr_worktree "${case_dir}/local" demo 1 pr "" 1 2>/dev/null
     )" || rc=$?
-    assert_equals "refuse ${key}: the worktree function fails" "1" "$rc"
-    assert_contains "refuse ${key}: the result is an error record" "error|review refused" "$out"
-    assert_equals "refuse ${key}: no worktree is made" "no" "$(exists "${case_dir}/home/.psm/worktrees/demo/pr-1")"
-    assert_equals "refuse ${key}: no PR branch is left in the clone" "no" "$(branch_exists "${case_dir}/local" psm-pr-1-review)"
+    assert_equals "moved ${key}: the worktree function succeeds" "0" "$rc"
+    assert_contains "moved ${key}: the result is a created record" "created|" "$out"
+    assert_equals "moved ${key}: the checkout is there" "yes" "$(exists "${case_dir}/home/.psm/worktrees/demo/pr-1/pr.txt")"
+    assert_equals "moved ${key}: the shared config no longer sets it" "" "$(git -C "${case_dir}/local" config --local --get "$key" 2>/dev/null)"
+    assert_equals "moved ${key}: config.worktree of the main worktree sets it" "$value" "$(git -C "${case_dir}/local" config --file "${case_dir}/local/.git/config.worktree" --get "$key")"
+    assert_equals "moved ${key}: extensions.worktreeConfig is set" "true" "$(git -C "${case_dir}/local" config --local --get extensions.worktreeConfig)"
 done
 
 echo ""
@@ -426,6 +428,21 @@ for no_claude in true false; do
         assert_contains "no_claude false: the claude command is sent to the pane" "send-keys" "$tmux_log"
     fi
 done
+
+echo ""
+echo "=== SKILL.md step 4 makes the review worktree without the hooks of the PR tree ==="
+
+case_dir="$(new_case "block-hook")"
+make_gh_stub "$case_dir"
+make_tmux_stub "$case_dir"
+make_claude_stub "$case_dir"
+write_pr "$case_dir" false
+make_pr_repo "$case_dir" hook
+run_block psm-review-context "$case_dir" unset
+assert_equals "step 4 with PR hooks: the block succeeds" "0" "$BLOCK_RC"
+assert_equals "step 4 with PR hooks: the checkout is there" "yes" "$(exists "${case_dir}/home/.psm/worktrees/demo/pr-1/pr.txt")"
+assert_equals "step 4 with PR hooks: post-index-change does not run" "no" "$(exists "${case_dir}/hook-ran-post-index-change")"
+assert_equals "step 4 with PR hooks: pre-commit does not run" "no" "$(exists "${case_dir}/hook-ran-pre-commit")"
 
 echo ""
 echo "Results: ${PASS} passed, ${FAIL} failed"
