@@ -143,7 +143,7 @@ export const lspHoverTool: ToolDefinition<{
   character: z.ZodNumber;
 }> = {
   name: 'lsp_hover',
-  description: '[DEPRECATED] Still runs; prefer the Claude Code LSP hover operation (needs a language plugin). Removed in the next major. Get type information, documentation, and signature at a specific position in a file. Useful for understanding what a symbol represents.',
+  description: 'Get type information, documentation, and signature at a specific position in a file. Useful for understanding what a symbol represents.',
   schema: {
     file: z.string().describe('Path to the source file'),
     line: z.number().int().min(1).describe('Line number (1-indexed)'),
@@ -167,7 +167,7 @@ export const lspGotoDefinitionTool: ToolDefinition<{
   character: z.ZodNumber;
 }> = {
   name: 'lsp_goto_definition',
-  description: '[DEPRECATED] Still runs; prefer the Claude Code LSP goToDefinition operation (needs a language plugin). Removed in the next major. Find the definition location of a symbol (function, variable, class, etc.). Returns the file path and position where the symbol is defined.',
+  description: 'Find the definition location of a symbol (function, variable, class, etc.). Returns the file path and position where the symbol is defined.',
   schema: {
     file: z.string().describe('Path to the source file'),
     line: z.number().int().min(1).describe('Line number (1-indexed)'),
@@ -192,7 +192,7 @@ export const lspFindReferencesTool: ToolDefinition<{
   includeDeclaration: z.ZodOptional<z.ZodBoolean>;
 }> = {
   name: 'lsp_find_references',
-  description: '[DEPRECATED] Still runs; prefer the Claude Code LSP findReferences operation (needs a language plugin), otherwise Grep and ast_grep_search. Removed in the next major. Find all references to a symbol across the codebase. Useful for understanding usage patterns and impact of changes.',
+  description: 'Find all references to a symbol across the codebase. Useful for understanding usage patterns and impact of changes.',
   schema: {
     file: z.string().describe('Path to the source file'),
     line: z.number().int().min(1).describe('Line number (1-indexed)'),
@@ -218,7 +218,7 @@ export const lspDocumentSymbolsTool: ToolDefinition<{
   file: z.ZodString;
 }> = {
   name: 'lsp_document_symbols',
-  description: '[DEPRECATED] Still runs; prefer the Claude Code LSP documentSymbol operation (needs a language plugin), otherwise Grep. Removed in the next major. Get a hierarchical outline of all symbols in a file (functions, classes, variables, etc.). Useful for understanding file structure.',
+  description: 'Get a hierarchical outline of all symbols in a file (functions, classes, variables, etc.). Useful for understanding file structure.',
   schema: {
     file: z.string().describe('Path to the source file')
   },
@@ -239,7 +239,7 @@ export const lspWorkspaceSymbolsTool: ToolDefinition<{
   file: z.ZodString;
 }> = {
   name: 'lsp_workspace_symbols',
-  description: '[DEPRECATED] Still runs; prefer the Claude Code LSP workspaceSymbol operation (needs a language plugin), otherwise Grep. Removed in the next major. Search for symbols (functions, classes, etc.) across the entire workspace by name. Useful for finding definitions without knowing the exact file.',
+  description: 'Search for symbols (functions, classes, etc.) across the entire workspace by name. Useful for finding definitions without knowing the exact file.',
   schema: {
     query: z.string().describe('Symbol name or pattern to search'),
     file: z.string().describe('Any file in the workspace (used to determine which language server to use)')
@@ -423,7 +423,7 @@ export const lspReplaceSymbolTool: ToolDefinition<{
   new_body: z.ZodString;
 }> = {
   name: 'lsp_replace_symbol',
-  description: '[DEPRECATED] Still runs; prefer Read, then Edit. Removed in the next major. Replace the full range of one named symbol (declaration included) with new_body and write the file. Requires OMC_LSP_APPLY=1. Fails unless exactly one symbol in the file has that name. Returns diagnostics for the file after the write.',
+  description: '[DEPRECATED: use Read, then Edit] Replace the full range of one named symbol (declaration included) with new_body and write the file. Requires OMC_LSP_APPLY=1. Fails unless exactly one symbol in the file has that name. Returns diagnostics for the file after the write.',
   annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
   schema: {
     file: z.string().describe('Path to the source file'),

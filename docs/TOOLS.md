@@ -225,6 +225,8 @@ Use for progress tracking, next steps, and information discovered during work.
 
 #### `notepad_write_manual`
 
+Deprecated: use Claude Code auto memory or a manual edit of the notepad file. It still runs and is removed in the next major.
+
 Manually saves a note at a specific location.
 
 ```
@@ -1170,6 +1172,8 @@ Internal skill management tools used by the runtime to load and list available s
 
 #### `load_omc_skills_local`
 
+Deprecated: use `list_omc_skills`. It still runs and is removed in the next major.
+
 Loads skills from the local project directory (`.omc/skills/`).
 
 ```
@@ -1177,6 +1181,8 @@ load_omc_skills_local()
 ```
 
 #### `load_omc_skills_global`
+
+Deprecated: use `list_omc_skills`. It still runs and is removed in the next major.
 
 Loads skills from the global user directory (`~/.claude/skills/`).
 

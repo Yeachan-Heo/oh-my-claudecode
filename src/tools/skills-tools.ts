@@ -103,7 +103,7 @@ function formatSkillOutput(skills: LearnedSkill[]): string {
 // Tool 1: load_omc_skills_local
 export const loadLocalTool = {
   name: 'load_omc_skills_local',
-  description: '[DEPRECATED] Still runs; prefer the skill list of Claude Code. Removed in the next major. Load and list skills from the project-local .omc/skills/ directory. Returns skill metadata (id, name, description, triggers, tags) for all discovered project-scoped skills.',
+  description: '[DEPRECATED: use list_omc_skills] Load and list skills from the project-local .omc/skills/ directory. Returns skill metadata (id, name, description, triggers, tags) for all discovered project-scoped skills.',
   schema: loadLocalSchema,
   handler: async (args: { projectRoot?: string }) => {
     const projectRoot = args.projectRoot ? validateProjectRoot(args.projectRoot) : process.cwd();
@@ -122,7 +122,7 @@ export const loadLocalTool = {
 // Tool 2: load_omc_skills_global
 export const loadGlobalTool = {
   name: 'load_omc_skills_global',
-  description: '[DEPRECATED] Still runs; prefer the skill list of Claude Code. Removed in the next major. Load and list skills from global user directories (~/.omc/skills/ and [$CLAUDE_CONFIG_DIR|~/.claude]/skills/omc-learned/). Returns skill metadata for all discovered user-scoped skills.',
+  description: '[DEPRECATED: use list_omc_skills] Load and list skills from global user directories (~/.omc/skills/ and [$CLAUDE_CONFIG_DIR|~/.claude]/skills/omc-learned/). Returns skill metadata for all discovered user-scoped skills.',
   schema: loadGlobalSchema,
   handler: async (_args: Record<string, never>) => {
     const allSkills = loadAllSkills(null);
