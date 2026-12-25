@@ -76,17 +76,31 @@ That lets native Clawhip routing consume one contract whether the transport is H
 
 ## Command gateway placeholders
 
-A command gateway template may contain `{{name}}` placeholders. Each value travels only in the environment variable `OPENCLAW_VAR_<name>`. The command text gets a reference to that variable, quoted to match where the placeholder stands: `printf '%s' {{text}}` runs as `printf '%s' "${OPENCLAW_VAR_text}"`, so the value is data and is never parsed as shell code.
+A command gateway template may contain `{{name}}` placeholders. The raw value of each one always travels in the environment variable `OPENCLAW_VAR_<name>`. The text of the command depends on whether the shell reads the template a second time as code.
 
-A placeholder is refused, and the command does not run, when:
+### Two modes
 
-- a nested shell, remote or eval word comes before it in the same command segment: `sh`, `bash`, `zsh`, `dash`, `ksh`, `fish`, `ssh`, `eval`, `su`, `cmd`, `powershell` or `pwsh`. The name is taken after removing the directory, quotes and a `.exe` suffix, so `/bin/sh` counts;
-- a code interpreter (`python`, `python3`, `node`, `perl`, `ruby` or `php`) comes before it with a code option (`-c`, `-e`, `-r` or `--eval`);
-- it stands in the body of a here-document (`<<`; a here-string `<<<` is not one).
+**Ordinary template.** The placeholder becomes a reference to that variable, quoted to match its position: `printf '%s' {{text}}` runs as `printf '%s' "${OPENCLAW_VAR_text}"`. Inside double quotes the bare reference is used; inside single quotes the reference closes the quotes and reopens them. The value is data and is never parsed as shell code.
 
-Segments end at `;`, `&`, `|`, a newline and parentheses outside quotes. `$( )` and backticks open their own segment, so a closed `$(cat ~/.token)` or an `ssh` word in another segment does not refuse, and a placeholder inside `$( )` is passed as data, as in `"$(jq -n --arg t {{text}} ...)"`.
+**Template read again as code.** The whole template is checked once. It is in this mode when it contains any of these, anywhere:
 
-When a refused form is needed, read the variable in the command yourself, quoted, for example `sh -c 'printf "%s" "$OPENCLAW_VAR_text"'`. The refusal message names this form.
+- a shell word (`sh`, `bash`, `zsh`, `dash`, `ash`, `ksh`, `csh`, `tcsh`, `fish`) that is not followed by a script file. A word after it that starts with `-` or `<` is not a script file, so `sh -c` and `sh <<EOF` switch the mode, while `bash ./hook.sh` does not;
+- `ssh`, `eval`, `su`, `sudo`, `doas`, `runuser`, `xargs`, `watch`, `flock`, `parallel`, `tmux`, `screen`, `osascript`, `awk`, `gawk`, `mawk` or `cmd`;
+- `powershell` or `pwsh`, unless `-File` follows;
+- `python` (any version), `node`, `nodejs`, `deno`, `bun`, `perl`, `ruby` or `php` with a code option (`-c`, `-e`, `-r`, `-p`, `--eval` or `eval`, also in a cluster such as `-pe`);
+- `$SHELL`, a here-document (`<<`, not `<<<`) or arithmetic `$((`.
+
+A command word counts at the start of the template, after whitespace, or after `/`, `\`, a quote, a backtick, `(`, `;`, `|` or `&`. A `.exe` suffix and letter case do not matter.
+
+In this mode the value is cleaned before it is written into the command text. Only Unicode letters and digits, space and `. , : _ / @ + = -` are kept. Every other character, including a newline, `%` and `!`, becomes a space. Outside quotes the cleaned value is wrapped in single quotes; inside double or single quotes it is written as it is. A cleaned value is harmless however many times it is read, so the position in the template does not decide safety. Inside a here-document body the quotes are kept as literal text, so the value there appears with its single quotes.
+
+The raw value stays in `OPENCLAW_VAR_<name>`. A command that needs it can read it in quotes, for example `sh -c 'printf "%s" "$OPENCLAW_VAR_text"'`.
+
+Examples:
+
+- `sh -c "printf '%s' {{text}}"` passes the cleaned value, so `x; touch /tmp/p` arrives as `x  touch /tmp/p` and nothing runs;
+- `bash ./hook.sh "{{text}}"` passes the exact value to the script, because a script file follows `bash`;
+- `"$(jq -n --arg t {{text}} ...)"` passes the exact value, because no word of the list appears.
 
 The check reads the literal template text only. A command that the shell builds at run time is not inspected.
 

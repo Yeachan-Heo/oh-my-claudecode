@@ -137,165 +137,72 @@ export async function wakeGateway(
 /** Name prefix of the environment variables that carry command-gateway placeholder values. */
 const OPENCLAW_VAR_PREFIX = "OPENCLAW_VAR_";
 
-/** Command words that start a further shell, a remote command or an eval. */
-const NESTED_SHELL_WORDS = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish", "ssh", "eval", "su", "cmd", "powershell", "pwsh"]);
+/**
+ * Matches a command template that the shell may read a second time as code. A command word counts at the start,
+ * after whitespace, or after one of `/ \ " ' ` ( ; | &`; it may carry a `.exe` suffix; case is ignored.
+ * - a shell (sh, bash, ..., fish) unless a script file follows it;
+ * - ssh, eval, su, sudo, doas, runuser, xargs, watch, flock, parallel, tmux, screen, osascript, awk, gawk, mawk, cmd;
+ * - powershell and pwsh unless `-File` follows them;
+ * - python (any version), node, nodejs, deno, bun, perl, ruby, php with a code option (-c, -e, -r, -p, --eval, eval,
+ *   also clustered);
+ * - `$SHELL`, a here-document (`<<`, not `<<<`) and arithmetic `$((`.
+ * One match anywhere in the template switches every placeholder of that template to the literal form.
+ */
+const SECOND_READ_TEMPLATE =
+  /(?:^|[\s\\/"'`(;|&])(?:(?:ssh|eval|su|sudo|doas|runuser|xargs|watch|flock|parallel|tmux|screen|osascript|awk|gawk|mawk|cmd)(?:\.exe)?(?![\w.-])|(?:sh|bash|zsh|dash|ash|ksh|csh|tcsh|fish)(?:\.exe)?(?![\w.-])(?![ \t]+[^\s<;&|()-])|(?:powershell|pwsh)(?:\.exe)?(?![\w.-])(?![ \t]+-file(?![\w.-]))|(?:python[\d.]*|nodejs|node|deno|bun|perl|ruby|php)(?:\.exe)?(?![\w.-])(?=[^\n]*?(?:[ \t]-[a-z]*[cerp][a-z]*\b|[ \t]--eval\b|[ \t]eval\b)))|\$\{?SHELL\b|(?<!<)<<(?!<)|\$\(\(/i;
 
-/** Code interpreters: refused only when a code option comes before the placeholder. */
-const CODE_INTERPRETERS = new Set(["python", "python3", "node", "perl", "ruby", "php"]);
-
-/** Code options of those interpreters: -c, -e, -r, clusters such as -pe, and --eval. */
-const CODE_OPTION = /^(?:-[a-z]*[cer][a-z]*|--eval)$/;
+/** Characters that survive in a value written into a template that is read a second time. Every other one becomes a space. */
+const UNSAFE_CODE_CHARS = /[^\p{L}\p{N} .,:_/@+=-]/gu;
 
 /** Quoting at a point of a command template. */
 type ShellQuote = "plain" | "double" | "single";
 
-/** A `$( )`, `( )` or backtick construct that is still open at the scanned point. */
-interface ShellFrame {
-  quote: ShellQuote;
-  segmentStart: number;
-  closer: ")" | "`";
-}
-
 /**
- * Scan a command template up to `offset`. Returns the quoting at that point and the text of the command segment it
- * sits in. Segments end at `;`, `&`, `|`, a newline and parentheses outside quotes. `$( )` and backticks open a
- * construct with its own quoting and segment, so a value inside them is not judged by the quotes around them.
+ * Quoting in effect at `offset`. `$( )` and backticks start plain quoting and restore the outer quoting when they
+ * close, so a placeholder inside them is judged by the quoting the shell gives it.
  */
-function scanTemplate(template: string, offset: number): { quote: ShellQuote; segment: string } {
-  const stack: ShellFrame[] = [];
+function quoteAt(template: string, offset: number): ShellQuote {
+  const outer: { quote: ShellQuote; closer: ")" | "`" }[] = [];
   let quote: ShellQuote = "plain";
-  let segmentStart = 0;
-  const enter = (closer: ")" | "`", nextStart: number): void => {
-    stack.push({ quote, segmentStart, closer });
-    quote = "plain";
-    segmentStart = nextStart;
-  };
   for (let i = 0; i < offset; i++) {
     const c = template[i];
     if (quote === "single") {
       if (c === "'") quote = "plain";
-      continue;
-    }
-    if (c === "\\") {
+    } else if (c === "\\") {
       i++;
-      continue;
-    }
-    if (c === '"') {
-      quote = quote === "double" ? "plain" : "double";
-      continue;
-    }
-    if (quote === "plain" && c === "'") {
+    } else if (c === "'" && quote === "plain") {
       quote = "single";
-      continue;
-    }
-    const top = stack[stack.length - 1];
-    if (c === "$" && template[i + 1] === "(") {
-      enter(")", i + 2);
+    } else if (c === '"') {
+      quote = quote === "double" ? "plain" : "double";
+    } else if (c === "$" && template[i + 1] === "(") {
+      outer.push({ quote, closer: ")" });
+      quote = "plain";
       i++;
-      continue;
-    }
-    if (c === "`") {
+    } else if (c === "`") {
+      const top = outer[outer.length - 1];
       if (top?.closer === "`") {
-        stack.pop();
+        outer.pop();
         quote = top.quote;
-        segmentStart = top.segmentStart;
       } else {
-        enter("`", i + 1);
+        outer.push({ quote, closer: "`" });
+        quote = "plain";
       }
-      continue;
-    }
-    if (quote !== "plain") continue;
-    if (c === "(") {
-      enter(")", i + 1);
-      continue;
-    }
-    if (c === ")" && top?.closer === ")") {
-      stack.pop();
-      quote = top.quote;
-      segmentStart = top.segmentStart;
-      continue;
-    }
-    if (c === ";" || c === "&" || c === "|" || c === "\n" || c === "(" || c === ")") segmentStart = i + 1;
-  }
-  return { quote, segment: template.slice(segmentStart, offset) };
-}
-
-/** Name of a command word: its last path component, without quotes, backslashes and a `.exe` suffix. */
-function commandName(word: string): string {
-  const last = word.split(/[\\/]/).pop() ?? "";
-  return last.replace(/["'\\]/g, "").replace(/\.exe$/i, "").toLowerCase();
-}
-
-/**
- * The command word that refuses a placeholder after it in the same segment: a nested shell, or an interpreter with a
- * code option before the placeholder. Returns undefined when the placeholder may be passed as data.
- */
-/** Command words of a segment: whitespace separates them outside quotes, and the quotes themselves are removed. */
-function commandWords(segment: string): string[] {
-  const words: string[] = [];
-  let word = "";
-  let quote: string | null = null;
-  for (const c of segment) {
-    if (quote !== null) {
-      if (c === quote) quote = null;
-      else word += c;
-    } else if (c === "'" || c === '"') {
-      quote = c;
-    } else if (/\s/.test(c)) {
-      if (word !== "") words.push(word);
-      word = "";
-    } else {
-      word += c;
+    } else if (c === "(" && quote === "plain") {
+      outer.push({ quote, closer: ")" });
+    } else if (c === ")" && quote === "plain" && outer[outer.length - 1]?.closer === ")") {
+      quote = outer.pop()?.quote ?? "plain";
     }
   }
-  if (word !== "") words.push(word);
-  return words.map(commandName);
-}
-
-function refusingCommand(segment: string): string | undefined {
-  const words = commandWords(segment);
-  for (let i = 0; i < words.length; i++) {
-    if (NESTED_SHELL_WORDS.has(words[i])) return words[i];
-    if (CODE_INTERPRETERS.has(words[i]) && words.slice(i + 1).some((w) => CODE_OPTION.test(w))) return words[i];
-  }
-  return undefined;
-}
-
-/** Whether `offset` lies in the body of a here-document (`<<`, not `<<<`) that starts before it. */
-function inHereDocBody(template: string, offset: number): boolean {
-  const operator = /(?<!<)<<(?!<)(-?)[ \t]*(["']?)([A-Za-z_]\w*)\2/g;
-  let m: RegExpExecArray | null;
-  while ((m = operator.exec(template)) !== null) {
-    const bodyStart = template.indexOf("\n", (m.index ?? 0) + m[0].length) + 1;
-    if (bodyStart === 0 || bodyStart > offset) continue;
-    const name = m[3];
-    const stripTabs = m[1] === "-";
-    let bodyEnd = template.length;
-    for (let pos = bodyStart; pos <= template.length; ) {
-      const eol = template.indexOf("\n", pos);
-      const line = template.slice(pos, eol === -1 ? template.length : eol);
-      if ((stripTabs ? line.replace(/^\t+/, "") : line) === name) {
-        bodyEnd = pos;
-        break;
-      }
-      if (eol === -1) break;
-      pos = eol + 1;
-    }
-    if (offset < bodyEnd) return true;
-  }
-  return false;
-}
-
-function refusalMessage(key: string, where: string): string {
-  return `Refused {{${key}}} ${where}: the value would be parsed again by a shell. Read it from the environment instead, as $OPENCLAW_VAR_${key} inside the command (for example sh -c 'printf "%s" "$OPENCLAW_VAR_${key}"').`;
+  return quote;
 }
 
 /**
  * Wake a command-type OpenClaw gateway by executing a shell command.
  *
- * The command template supports {{variable}} placeholders. Each value travels in an OPENCLAW_VAR_<name>
- * environment variable and the command references it in quotes. A placeholder after a nested shell, remote or code
- * interpreter word in its segment is refused, see refusingCommand.
+ * The command template supports {{variable}} placeholders. The raw value of each one is set in an OPENCLAW_VAR_<name>
+ * environment variable. A template the shell may read a second time as code (see SECOND_READ_TEMPLATE) gets the value
+ * cleaned of every unsafe character and written literally. Any other template gets a reference to the variable,
+ * quoted to match the placeholder's position.
  */
 export async function wakeCommandGateway(
   gatewayName: string,
@@ -308,26 +215,26 @@ export async function wakeCommandGateway(
     const { promisify } = await import("util");
     const execFileAsync = promisify(execFile);
 
-    // The command only references each value; the values themselves go in the environment below.
-    const command = gatewayConfig.command.replace(
-      /\{\{(\w+)\}\}/g,
-      (match, key: string, offset: number) => {
-        if (variables[key] === undefined) return match;
-        const { quote, segment } = scanTemplate(gatewayConfig.command, offset);
-        const refusing = refusingCommand(segment);
-        if (refusing !== undefined) throw new Error(refusalMessage(key, `after "${refusing}" in the same command`));
-        const ref = `\${${OPENCLAW_VAR_PREFIX}${key}}`;
-        if (inHereDocBody(gatewayConfig.command, offset)) throw new Error(refusalMessage(key, "inside a here-document body"));
-        switch (quote) {
-          case "double":
-            return ref;
-          case "single":
-            return `'"${ref}"'`;
-          default:
-            return `"${ref}"`;
-        }
-      },
-    );
+    const template = gatewayConfig.command;
+    const readTwice = SECOND_READ_TEMPLATE.test(template);
+    const command = template.replace(/\{\{(\w+)\}\}/g, (match, key: string, offset: number) => {
+      const value = variables[key];
+      if (value === undefined) return match;
+      const quote = quoteAt(template, offset);
+      if (readTwice) {
+        const literal = value.replace(UNSAFE_CODE_CHARS, " ");
+        return quote === "plain" ? `'${literal}'` : literal;
+      }
+      const ref = `\${${OPENCLAW_VAR_PREFIX}${key}}`;
+      switch (quote) {
+        case "double":
+          return ref;
+        case "single":
+          return `'"${ref}"'`;
+        default:
+          return `"${ref}"`;
+      }
+    });
 
     const timeout = gatewayConfig.timeout ?? DEFAULT_TIMEOUT_MS;
 
