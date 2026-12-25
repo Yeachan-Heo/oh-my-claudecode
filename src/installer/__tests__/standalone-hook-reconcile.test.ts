@@ -1516,6 +1516,7 @@ describe('install() standalone hook integrity baseline', () => {
     'pre-tool-use.mjs',
     'session-end.mjs',
     'session-start.mjs',
+    'skill-state-expansion.mjs',
     ...STANDALONE_HOOK_LIB_FILES.map((file) => `lib/${file}`),
     'find-node.sh',
     'lib/config-dir.sh',

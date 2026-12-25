@@ -9414,8 +9414,6 @@ async function compact($, e, next) {
 // before the request, so a failed request does not ask again in the same cycle. Runs in the background and never rejects.
 async function memoryFlush($, cfg) {
   try {
-    // A host without model.fork cannot answer: no request, no cycle mark and no record, so the switch does nothing there.
-    if (typeof $.model?.fork !== 'function') return;
     // An off-record session sends nothing: no usage read, no cycle mark, no request, no file and no record (offRecordSession).
     if (await offRecordSession($, cfg)) return;
     const usage = await $.session.usage();
@@ -9436,10 +9434,15 @@ async function memoryFlush($, cfg) {
     if (typeof sessionId !== 'string' || sessionId === '') return;
     const record = { ts: isoNow(), point: POINT, event: 'memory_flush', session_id: sessionId, agent_id: null, tokens, threshold: win.threshold };
     if (cfg.memoryFlush === 'shadow') { await writeRecord($, cfg, { ...record, result: 'shadow' }); return; }
-    // The file of the previous cycle must not come back as the current facts: in active it is emptied before the request (an empty file reads as none).
-    // A failed write does not stop the request.
+    // Claude Code rejects a module that reads $.model as a value, so the method is called without a check. The call throws at once on a host
+    // without model.fork: no record, and the cycle is not marked.
+    let request;
+    try { request = $.model.fork({ prompt: memoryFlushPrompt() }); } catch { session.memoryFlushed = false; return; }
+    const answer = withDeadline($, Promise.resolve(request), MEMORY_FLUSH_MS);
+    // The file of the previous cycle must not come back as the current facts: in active it is emptied before the answer is read (an empty file reads
+    // as none). A failed write does not stop the request.
     try { await $.fs.write(`${cfg.memoryDir}/${memoryFlushFileName(sessionId)}`, ''); } catch { /* the request goes on */ }
-    const got = await withDeadline($, Promise.resolve().then(() => $.model.fork({ prompt: memoryFlushPrompt() })), MEMORY_FLUSH_MS);
+    const got = await answer;
     // The session may have gone off-record while the request was out: the answer is dropped and no record is written.
     if (await offRecordSession($, cfg)) return;
     const reply = got.value;
