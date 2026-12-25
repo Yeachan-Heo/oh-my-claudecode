@@ -37,7 +37,8 @@ describe('OMC block hand-edit warning order', () => {
     const firstAdded = lines.findIndex(line => line.startsWith('+ '));
     expect(userEdit).toBeGreaterThan(-1);
     expect(userEdit).toBeLessThan(firstAdded);
-    expect(result.warnings[0]).toMatch(/\.\.\. \d+ more removed lines/);
+    expect(result.warnings[0]).toContain('- old rule 49');
+    expect(result.warnings[0]).toMatch(/\.\.\. \d+ more added lines/);
     expect(result.warnings[0]).toContain('+ new rule 0');
   });
 });

@@ -220,11 +220,11 @@ function handEditWarnings(path: string, text: string | null, rendered: string, b
     const current = omcBlockDigestState(text.slice(range.contentStart, range.contentEnd));
     if (current.recorded === null || current.recorded === current.actual) continue;
     const changed = omcBlockLineDiff(current.body, next);
-    // Removed lines (the user's edit) come first; each side is capped on its own so a long canonical change cannot hide them.
+    // Removed lines (the user's edit) come first and are never cut; only added lines are capped.
     const removed = changed.filter(line => line.startsWith('- '));
     const added = changed.filter(line => line.startsWith('+ '));
-    const note = (count: number, side: string) => count > HAND_EDIT_DIFF_LINES ? [`... ${count - HAND_EDIT_DIFF_LINES} more ${side} lines`] : [];
-    warnings.push([`${basename(path)}: the OMC block was edited by hand after OMC last wrote it. The earlier file is kept at ${backupPath}. Block changes (- before, + after):`, ...removed.slice(0, HAND_EDIT_DIFF_LINES), ...note(removed.length, 'removed'), ...added.slice(0, HAND_EDIT_DIFF_LINES), ...note(added.length, 'added')].join('\n'));
+    const note = (count: number) => count > HAND_EDIT_DIFF_LINES ? [`... ${count - HAND_EDIT_DIFF_LINES} more added lines`] : [];
+    warnings.push([`${basename(path)}: the OMC block was edited by hand after OMC last wrote it. The earlier file is kept at ${backupPath}. Block changes (- before, + after):`, ...removed, ...added.slice(0, HAND_EDIT_DIFF_LINES), ...note(added.length)].join('\n'));
   }
   return warnings;
 }
