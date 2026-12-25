@@ -402,6 +402,7 @@ function rewriteExcludedFiles(searchRoot: string, files: string[]): Map<string, 
         encoding: "utf-8",
         maxBuffer: CHECK_IGNORE_MAX_BUFFER,
         stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
       });
     } catch (error) {
       // Exit 1 means no path is ignored. Any other failure means git gave no answer: the error stops the
