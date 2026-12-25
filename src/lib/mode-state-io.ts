@@ -463,7 +463,10 @@ function acquireFileLockAt(path: string, attempts: number): MutationLock | null 
         return null;
       }
       if (!existing) {
+        // No owner record and not fresh: the publisher died before writing it.
+        // Never reclaim automatically; a second owner could appear in the gap.
         lastMutationLockFailure = 'unverifiable';
+        lastMutationLockFailureDetail = `lock file ${path} is empty and older than ${EMPTY_LOCK_GRACE_MS} ms; no owner is recorded. Remove this file by hand to unblock the state write.`;
         return null;
       }
       // Re-verify the identity hasn't changed before probing liveness.
