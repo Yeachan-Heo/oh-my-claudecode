@@ -1,0 +1,81 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { evaluateEffectGuard } from '../../scripts/lib/effect-guard.mjs';
+
+const RELEASE_RULE = { tool: 'Bash', match: 'gh release create', effect_kind: 'release' };
+const RECORD = '.omc/state/effects/000000000001.json';
+
+let dir: string;
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'effect-guard-restore-curl-dotnet-'));
+});
+
+afterEach(() => {
+  rmSync(dir, { recursive: true, force: true });
+});
+
+/** A project whose .omc holds effect state (a rules file), so the journal is guarded. */
+function setup(): { root: string; omc: string } {
+  const root = join(dir, 'repo');
+  const omc = join(root, '.omc');
+  mkdirSync(omc, { recursive: true });
+  writeFileSync(join(omc, 'effect-accept.json'), JSON.stringify([RELEASE_RULE]));
+  return { root, omc };
+}
+
+describe('effect guard, git restore and checkout that may reach the journal', () => {
+  it.each([
+    ['git restore .'],
+    ['git checkout .'],
+    ['git checkout HEAD .'],
+    ['git restore :/'],
+    ['git restore --worktree .'],
+    ['git restore --pathspec-from-file=list.txt'],
+    [`git checkout HEAD :(top).${RECORD}`],
+    [`cd .omc && git checkout HEAD state/effects/000000000001.json`],
+    [`git -C .omc checkout HEAD state/effects/000000000001.json`],
+    [`git checkout HEAD ${RECORD}`],
+    ['git restore .omc'],
+  ])('refuses %s', (command) => {
+    const { root, omc } = setup();
+    expect(evaluateEffectGuard('Bash', { command }, omc, root)?.reason, command).toContain('restores paths');
+  });
+
+  it.each([['git checkout main'], ['git checkout -b x'], ['git restore src/a.ts'], ['git restore --staged .']])(
+    'allows %s',
+    (command) => {
+      const { root, omc } = setup();
+      expect(evaluateEffectGuard('Bash', { command }, omc, root), command).toBeUndefined();
+    },
+  );
+});
+
+describe('effect guard, curl options that save a file', () => {
+  it.each([
+    [`curl --libcurl ${RECORD} https://example.com`],
+    [`curl --etag-save ${RECORD} https://example.com`],
+    [`curl --hsts ${RECORD} https://example.com`],
+    [`curl --alt-svc ${RECORD} https://example.com`],
+    ['curl --output-dir .omc/state/effects -O https://example.com/000000000001.json'],
+    [`curl -o ${RECORD} https://example.com`],
+  ])('refuses %s', (command) => {
+    const { root, omc } = setup();
+    expect(evaluateEffectGuard('Bash', { command }, omc, root)?.reason, command).toContain('effect journal record');
+  });
+});
+
+describe('effect guard, .NET file methods in PowerShell', () => {
+  it.each([
+    [`[System.IO.File]::Delete('${RECORD}')`],
+    [`[System.IO.File]::Replace('${RECORD}','a','b')`],
+    [`(Get-Item '${RECORD}').Delete()`],
+    [`[System.IO.File]::Move('${RECORD}','x')`],
+    [`[System.IO.File]::SetAttributes('${RECORD}', 'Normal')`],
+  ])('refuses %s', (command) => {
+    const { root, omc } = setup();
+    expect(evaluateEffectGuard('PowerShell', { command }, omc, root)?.reason, command).toContain('effect journal record');
+  });
+});
