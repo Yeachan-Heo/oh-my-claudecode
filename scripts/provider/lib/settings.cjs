@@ -16,7 +16,7 @@ const { canonicalPath, canonicalPattern, escapeGlob, parentOf, pathWithin, physi
 
 const DEFAULT_HELPER = join(__dirname, '..', 'provider-key-helper.cjs');
 // Monitor and PowerShell run their `command` the way Bash does, so the guard judges them by the same command rules (provider-bash-guard.cjs COMMAND_TOOLS).
-// mcp__ tools are matched as well; the guard has no rule for their arguments yet, so it lets them through.
+// mcp__ tools are matched as well; the guard checks their text arguments for credential files and protected paths (mcpArgumentReason in provider-bash-guard.cjs).
 const GUARD_MATCHER = 'Bash|Monitor|PowerShell|Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob|mcp__.*';
 const EXECUTOR_TOOLS = WORKER_TOOLS.join(',');
 const SHIM_NAME_RE = /^[A-Za-z0-9._-]+$/;

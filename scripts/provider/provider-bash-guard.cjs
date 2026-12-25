@@ -2338,6 +2338,25 @@ function fileReason(input, config = guardConfig(), env = process.env) {
   return null;
 }
 
+// mcp__ tools: the host does not judge their arguments, so the credential files and the protected paths (the supervision configuration, a .git component)
+// are refused in every string of the arguments that holds a path separator. The command text rules are not applied to them.
+function mcpArgumentReason(value, config, depth = 0) {
+  if (typeof value === 'string') {
+    if (config.fileCredentials.some((re) => re.test(value))) return 'reading credential files (an argument of an MCP tool)';
+    if (config.scope === 'worker' && /[\\/]/.test(value) && (writesSupervision(value) || writesGit(value) || inExtraPaths(value, config))) {
+      return 'a protected path (the supervision configuration or a .git component) named by an argument of an MCP tool';
+    }
+    return null;
+  }
+  if (value && typeof value === 'object' && depth < 8) {
+    for (const item of Object.values(value)) {
+      const found = mcpArgumentReason(item, config, depth + 1);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
 // The whole handling of the hook input is in a try/catch; on an exception the answer is deny (fail-closed): no answer is treated by the host as letting the command through.
 // `data`: text from stdin or a parsed object (tests); returns the hook answer object or null (let through).
 function guardResponse(data, env = process.env) {
@@ -2351,6 +2370,8 @@ function guardResponse(data, env = process.env) {
       const command = String(input?.tool_input?.command ?? '');
       w = reason(command, config) || (config.scope === 'worker' ? bashWritesSupervision(command, config) : null);
       if (!w && tool === 'PowerShell' && config.scope === 'worker') w = powershellWriteReason(command, config);
+    } else if (typeof tool === 'string' && tool.startsWith('mcp__')) {
+      w = mcpArgumentReason(input?.tool_input, config);
     } else if (FILE_TOOLS.has(tool)) {
       const path = String(input?.tool_input?.file_path ?? input?.tool_input?.notebook_path ?? '');
       const writeTool = tool !== 'Read' && tool !== 'Grep' && tool !== 'Glob'; // Edit, Write, MultiEdit, NotebookEdit: the supervision rule

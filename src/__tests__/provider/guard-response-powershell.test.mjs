@@ -11,6 +11,22 @@ const guard = require(fileURLToPath(new URL('../../../scripts/provider/provider-
 const powershell = (command) => guard.guardResponse({ tool_name: 'PowerShell', tool_input: { command } }, {});
 const isDenied = (command) => powershell(command)?.hookSpecificOutput?.permissionDecision === 'deny';
 
+describe('mcp__ tool arguments: credential files and protected paths', () => {
+  const mcp = (tool_input) => guard.guardResponse({ tool_name: 'mcp__files__read', tool_input }, {});
+
+  it('denies a credential file named by a nested argument', () => {
+    expect(mcp({ query: { items: [{ path: '/home/u/.claude/.credentials.json' }] } })?.hookSpecificOutput?.permissionDecision).toBe('deny');
+  });
+
+  it('denies a protected path (a .git component) in an argument', () => {
+    expect(mcp({ target: '.git/hooks/pre-commit' })?.hookSpecificOutput?.permissionDecision).toBe('deny');
+  });
+
+  it('lets an ordinary argument through, including words that a command rule would refuse', () => {
+    expect(mcp({ text: 'show the env list', path: 'src/index.ts' })).toBe(null);
+  });
+});
+
 describe('PowerShell write cmdlets and redirections to protected paths', () => {
   it.each([
     'Set-Content -Path .git\\hooks\\pre-commit -Value "exit 0"',
