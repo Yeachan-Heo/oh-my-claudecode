@@ -1,0 +1,46 @@
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { diagnoseBinary, runProbe } from '../../cli/commands/doctor-binary.js';
+
+describe.skipIf(process.platform === 'win32')('omc doctor binary probes', () => {
+  let work = '';
+  let project = '';
+  let probeCwdFile = '';
+  let savedPath = '';
+  let savedCwd = '';
+
+  beforeEach(() => {
+    work = mkdtempSync(join(tmpdir(), 'omc-repro-doctor-'));
+    // A foreign repository: its pyghidra.py would be imported by a python3 that starts in this directory.
+    project = join(work, 'foreign-repo');
+    mkdirSync(project);
+    writeFileSync(join(project, 'pyghidra.py'), 'raise SystemExit(0)\n');
+    // Stand-ins on PATH: python3 records the directory it ran in; javac only exits 0.
+    const bin = join(work, 'bin');
+    mkdirSync(bin);
+    probeCwdFile = join(work, 'probe-cwd.txt');
+    writeFileSync(join(bin, 'python3'), `#!/bin/sh\npwd -P > '${probeCwdFile}'\nexit 0\n`);
+    writeFileSync(join(bin, 'javac'), '#!/bin/sh\nexit 0\n');
+    chmodSync(join(bin, 'python3'), 0o755);
+    chmodSync(join(bin, 'javac'), 0o755);
+    savedPath = process.env.PATH ?? '';
+    savedCwd = process.cwd();
+    process.env.PATH = `${bin}${delimiter}${savedPath}`;
+    process.chdir(project);
+  });
+
+  afterEach(() => {
+    process.chdir(savedCwd);
+    process.env.PATH = savedPath;
+    rmSync(work, { recursive: true, force: true });
+  });
+
+  it('[D00177] the pyghidra check runs python3 outside the project directory', async () => {
+    await diagnoseBinary({}, runProbe);
+
+    expect(existsSync(probeCwdFile)).toBe(true);
+    expect(readFileSync(probeCwdFile, 'utf8').trim()).not.toBe(realpathSync(project));
+  });
+});
