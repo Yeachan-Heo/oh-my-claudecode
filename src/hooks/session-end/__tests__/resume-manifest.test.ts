@@ -61,6 +61,17 @@ afterEach(() => {
 });
 
 describe('session-end manifest: repeated end', () => {
+  it('the second end of a resumed session gets a new job after another session start removes its marker', () => {
+    const dir = tmp('s5970-second-end-');
+    markSessionStarted(dir, 'sess-a', new Date('2026-12-25T10:00:00Z'));
+    const first = completeEnd(dir, 'sess-a');
+    // The resume starts after the first end completed; the next start of another session removes the marker of A.
+    markSessionStarted(dir, 'sess-a', new Date(Date.parse(first.completedAt) + 1000));
+    removeSessionStartedMarker(dir, 'sess-a');
+    const second = prepareCoreManifest(dir, 'sess-a', {})!;
+    expect(second.jobId).not.toBe(first.jobId);
+  });
+
   it('a repeated end of a completed session reuses the completed manifest instead of a new job', () => {
     const directory = tmp('s5970-project-');
     const sessionId = 'repeated-end-s5970';
