@@ -247,13 +247,13 @@ function inventory(root, rels, ctx) {
   const walked = [];
   for (const rel of rels) walkInto(root, rel.replace(/\/$/, ''), walked, ctx);
   for (const entry of walked) entry.ignored = ctx.ignored(entry.path);
-  // Budget order: work-tree files git does not ignore, then the .git of nested repositories, then ignored files. When the byte limit
-  // or the time budget runs out, the ignored files are left out first, then the history of nested repositories.
+  // Budget order: work-tree files git does not ignore, then the .git of nested repositories, then the other ignored files. When the byte
+  // limit or the time budget runs out, the ignored files are left out first, then the history of nested repositories.
   const isNestedGit = (path) => ctx.nested.some((repo) => path === `${repo}/.git` || path.startsWith(`${repo}/.git/`));
   const entries = [
     ...walked.filter((entry) => !entry.ignored && !isNestedGit(entry.path)),
-    ...walked.filter((entry) => !entry.ignored && isNestedGit(entry.path)),
-    ...walked.filter((entry) => entry.ignored),
+    ...walked.filter((entry) => isNestedGit(entry.path)),
+    ...walked.filter((entry) => entry.ignored && !isNestedGit(entry.path)),
   ];
   for (const entry of entries) {
     if (entry.type === 'symlink') {
@@ -416,11 +416,12 @@ function ignoredFiles(dir) {
 }
 
 // The ignore check of the paths under dir. A path inside a nested repository follows the rules of that repository, read once; any other
-// path follows the rules of dir. ctx.nested lists the nested repositories the walk found, so the check runs after the walk.
+// path follows the rules of dir. A nested repository that the repository holding it ignores is ignored as a whole, at any depth, so its
+// files are ignored too. ctx.nested lists the nested repositories the walk found, so the check runs after the walk.
 function ignoreChecker(dir, ctx) {
   let outer = null;
   const nested = new Map();
-  return (path) => {
+  const ignoredIn = (path) => {
     let root = null;
     for (const candidate of ctx.nested) {
       if (path.startsWith(`${candidate}/`) && (root === null || candidate.length > root.length)) root = candidate;
@@ -429,6 +430,7 @@ function ignoreChecker(dir, ctx) {
       outer ??= ignoredPathSet(dir);
       return ignoredBy(outer, path);
     }
+    if (ignoredIn(root)) return true;
     if (!nested.has(root)) {
       try {
         nested.set(root, ignoredFiles(join(dir, root)));
@@ -442,6 +444,7 @@ function ignoreChecker(dir, ctx) {
     const rules = nested.get(root);
     return rules !== null && ignoredBy(rules, path.slice(root.length + 1));
   };
+  return ignoredIn;
 }
 
 function preserveGit({ dir, commonDir, cleanArgs, skipIgnoredDirs, targetUncertain, options }) {

@@ -361,6 +361,24 @@ describe('preserveDirtyWorktree', () => {
     expect(result.incompleteReasons).toContain('max-bytes');
   });
 
+  it('treats the files of a nested repository that the outer repository ignores as ignored, after new work', () => {
+    const repo = makeRepo();
+    writeFileSync(join(repo, '.gitignore'), 'deps/\n');
+    git(repo, ['add', '.gitignore']);
+    git(repo, ['-c', 'user.name=p', '-c', 'user.email=p@p', 'commit', '-q', '-m', 'ignore deps']);
+    const lib = join(repo, 'deps', 'lib');
+    mkdirSync(lib, { recursive: true });
+    git(lib, ['init', '-q']);
+    writeFileSync(join(lib, 'big.dat'), 'a'.repeat(40));
+    writeFileSync(join(repo, 'z.txt'), 'z'.repeat(30));
+
+    const result = preserveDirtyWorktree(repo, { commonDirOf: repo, cleanArgs: ['-ffdx'], maxBytes: preserveMaxBytesFromEnv('50') });
+
+    expect(readFileSync(join(result.path, 'untracked', 'z.txt'), 'utf8')).toBe('z'.repeat(30));
+    expect(existsSync(join(result.path, 'untracked', 'deps', 'lib', 'big.dat'))).toBe(false);
+    expect(result.incompleteReasons).toEqual(expect.arrayContaining(['max-bytes', 'ignored-omitted']));
+  });
+
   it('copies on past a nested repository whose .git cannot be read, and marks the snapshot incomplete', () => {
     for (const cleanArgs of [undefined, ['-ffdx']]) {
       const repo = makeRepo();
