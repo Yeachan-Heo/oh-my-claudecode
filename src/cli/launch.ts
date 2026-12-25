@@ -566,6 +566,9 @@ const OMC_SESSION_DATA_ENTRIES = [
   { name: 'session-env', kind: 'dir' },
   { name: 'shell-snapshots', kind: 'dir' },
   { name: 'paste-cache', kind: 'dir' },
+  { name: 'plans', kind: 'dir' },
+  { name: 'image-cache', kind: 'dir' },
+  { name: 'usage-data', kind: 'dir' },
 ] as const;
 
 function isEnoent(error: unknown): boolean {

@@ -204,6 +204,18 @@ describe('omc launch keeps the session state written into the runtime config dir
     }
   });
 
+  it.each(['plans', 'image-cache', 'usage-data'])('session %s written during a session survives a relaunch', (name) => {
+    const profileDir = makeProfileDir({});
+    const runtimeDir = prepareOmcLaunchConfigDir(profileDir);
+    rmSync(join(runtimeDir, name), { force: true });
+    mkdirSync(join(runtimeDir, name));
+    writeFileSync(join(runtimeDir, name, 'session.json'), 'kept\n');
+
+    prepareOmcLaunchConfigDir(profileDir);
+
+    expect(readFileSync(join(profileDir, name, 'session.json'), 'utf-8')).toBe('kept\n');
+  });
+
   it('an MCP server removed from the base config does not come back on relaunch', () => {
     const profileDir = makeProfileDir({ mcpServers: { base: { command: 'base-mcp' }, gone: { command: 'gone-mcp' } } });
     prepareOmcLaunchConfigDir(profileDir);
