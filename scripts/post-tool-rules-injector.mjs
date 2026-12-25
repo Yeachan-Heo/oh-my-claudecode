@@ -124,7 +124,9 @@ function forgetRulesNotInHistory(hook, filePath, sessionId, transcriptPath, agen
   if (!ruleStore || typeof hook.getRulesForFile !== 'function') return;
   const rules = hook.getRulesForFile(filePath);
   if (rules.length === 0) return;
-  const stored = ruleStore.load(sessionId);
+  // The store is keyed per subagent, the transcript path is built from the session id and the agent id.
+  const storeKey = agentId ? `${sessionId}.${agentId}` : sessionId;
+  const stored = ruleStore.load(storeKey);
   const history = historyPathOf(transcriptPath, sessionId, agentId);
   // No history to read (a subagent without its own transcript): nothing shows the delivery, so the stored rules stay as they are.
   if (!history) return;
@@ -148,7 +150,7 @@ function forgetRulesNotInHistory(hook, filePath, sessionId, transcriptPath, agen
     stored.realPaths.delete(rule.realPath);
     changed = true;
   }
-  if (changed) ruleStore.save(sessionId, stored);
+  if (changed) ruleStore.save(storeKey, stored);
 }
 
 async function rulesContextFor({ toolName, filePath, sessionId, cwd, transcriptPath, agentId }, maxChars) {
@@ -163,7 +165,7 @@ async function rulesContextFor({ toolName, filePath, sessionId, cwd, transcriptP
   const hook = createRulesInjectorHook(cwd);
   if (transcriptPath && hook.isTrackedTool(toolName) && isContextDedupEnabled()) {
     // A failed check leaves the store as it is, which is the behaviour without the switch.
-    try { forgetRulesNotInHistory(hook, filePath, ruleSessionKey, transcriptPath, agentId); } catch { /* store unchanged */ }
+    try { forgetRulesNotInHistory(hook, filePath, sessionId, transcriptPath, agentId); } catch { /* store unchanged */ }
   }
   const sanitize = await loadContextText();
   // Opt-in untrusted-data envelope (OMC_UNTRUSTED_ENVELOPE=1 or true): the whole rules text is framed, and the frame cleans it
