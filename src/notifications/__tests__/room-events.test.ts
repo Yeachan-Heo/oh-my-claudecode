@@ -4,6 +4,7 @@ import { tmpdir } from "os";
 import { join } from "path";
 import { parseReplyRoutes } from "../inbound-router.js";
 import { appendRoomEvent, markRoomRoutes, parseRooms, readRoomEvents, roomFileName } from "../room-events.js";
+import { acquireFileLockSync, lockPathFor, releaseFileLockSync } from "../../lib/file-lock.js";
 
 const ROOM = "telegram:-100";
 
@@ -50,6 +51,17 @@ describe("room ring file", () => {
 
   it("names the file after the platform and the chat id", () => {
     expect(roomFileName("telegram:-100")).toBe("telegram--100.jsonl");
+  });
+
+  it("refuses to append while another holder has the room's file lock, and leaves the room as it was", () => {
+    const lock = acquireFileLockSync(lockPathFor(join(dir, roomFileName(ROOM))));
+    expect(lock).not.toBeNull();
+    try {
+      expect(() => appendRoomEvent(dir, ROOM, 50, event(1))).toThrow("Failed to acquire file lock");
+      expect(readRoomEvents(dir, ROOM, 0).events).toEqual([]);
+    } finally {
+      if (lock !== null) releaseFileLockSync(lock);
+    }
   });
 
   it.skipIf(process.platform === "win32")("writes the file with mode 0600", () => {
