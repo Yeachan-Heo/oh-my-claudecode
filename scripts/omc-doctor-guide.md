@@ -758,3 +758,42 @@ K() { D="$C/$1.bak-$(date -u +%Y%m%d%H%M%S)-$$"; [ ! -e "$D" ] && [ ! -L "$D" ] 
 ```
 
 **Note**: Only move (never delete) if these contain oh-my-claudecode-related files. If user has custom agents/commands/skills, warn them and ask before moving.
+
+## step-10
+
+The load check of Step 10, printed by the skill with this section, and the diagnosis of its output.
+
+The load check reads the plugin's `hooks/hooks.json` and `.mcp.json`, parses every hook script without running it (`node --check`), imports the `dist` modules the hook scripts import, statically or dynamically, and the HUD module in one child process with a throwaway HOME, and starts each MCP server with an `initialize` request. No hook and no tool runs. It stops at the first failing stage.
+
+```bash
+for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/omc-doctor" "${OMC_PLUGIN_ROOT:-}/skills/omc-doctor"; do [ -f "$H/locate.sh" ] && break; H=; done; [ -n "$H" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] || exit 1; H="$N/oh-my-claude-sisyphus/skills/omc-doctor"; }; . "$H/locate.sh" "${CLAUDE_PLUGIN_ROOT}" || exit 1
+node "$S" load-check
+```
+
+**Diagnosis**:
+- If it prints `load: hooks ok`, `load: modules ok` and `load: mcp ok`: OK
+- If it prints `load: hooks FAILED: <detail>`: CRITICAL - a file that a hook names is missing or does not parse, so that hook cannot run in a session; name the file from the detail. A manifest that cannot be read or is invalid is a plugin manifest error: point to `/plugin` for it and do not diagnose the manifest here
+- If it prints `load: modules FAILED: CRITICAL missing <path>` or `load: modules FAILED: WARN missing <path>`: CRITICAL for an installed plugin, WARN in a git checkout whose build has not run (the detail carries the severity). Name the path; the fix is to reinstall the plugin through `/plugin`, or to run the build in a checkout
+- If it prints `load: modules FAILED: dist import failed: <detail>`: CRITICAL - a dist module throws when imported; name the module from the detail and reinstall the plugin through `/plugin` if the build is broken
+- If it prints `load: mcp FAILED: <detail>`: CRITICAL - the MCP server of `.mcp.json` does not start or does not answer `initialize`; name the server and the detail. A `.mcp.json` that cannot be read is a manifest error: point to `/plugin`
+- If no `load:` line says FAILED but the output lacks one of the three `ok` lines, or the command fails: WARN - the load check could not run; say so, name no cause
+
+## step-5
+
+The Ralph checks of Step 5, printed by the skill with this section (the rule for what the printed text means stays in the skill):
+
+```bash
+node --version || echo "Node for Ralph: MISSING"
+for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/omc-doctor" "${OMC_PLUGIN_ROOT:-}/skills/omc-doctor"; do [ -f "$H/config-dir.sh" ] && break; H=; done; [ -n "$H" ] || { command -v node >/dev/null 2>&1 && { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] && H="$N/oh-my-claude-sisyphus/skills/omc-doctor"; }; }; if [ -n "$H" ] && [ -f "$H/config-dir.sh" ]; then . "$H/config-dir.sh"; else C="${CLAUDE_CONFIG_DIR:-}"; case "$C" in *[![:space:]]*);; *) C="${OMC_CLAUDE_CONFIG_DIR:-}";; esac; C=${C#"${C%%[![:space:]]*}"}; C=${C%"${C##*[![:space:]]}"}; case "$C" in '') C=$HOME/.claude;; '~') C=$HOME;; '~/'*|'~\'*) C=$HOME/${C#??};; esac; case $C in [A-Za-z]:[/\\]*|\\*|//[!/]*);; *) case $C in /*);; *) L=$(pwd -P 2>/dev/null) || { echo "omc-doctor: current directory no longer exists" >&2; exit 1; }; C=$L/$C;; esac; O=; R=$C; while [ -n "$R" ]; do P=${R%%/*}; case $R in */*) R=${R#*/};; *) R=;; esac; case $P in ''|.);; ..) case $O in ''|*/..) case $C in /*);; *) O=$O/..;; esac;; *) O=${O%/*};; esac;; *) O=$O/$P;; esac; done; case $C in /*) C=${O:-/};; *) C=${O#/}; C=${C:-.};; esac;; esac; fi
+mkdir -p "$C" 2>/dev/null
+touch "$C/.omc-write-probe" 2>/dev/null && rm -f "$C/.omc-write-probe" && echo "Config dir writable" || echo "Config dir NOT writable"
+```
+
+## report-issue
+
+The user can paste this text into the issue report. The block prints the versions, the install channel, the system, the results of the checks above and the last rows of the crash journal, with paths, addresses and secrets removed; nothing is sent.
+
+```bash
+for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/omc-doctor" "${OMC_PLUGIN_ROOT:-}/skills/omc-doctor"; do [ -f "$H/locate.sh" ] && break; H=; done; [ -n "$H" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] || exit 1; H="$N/oh-my-claude-sisyphus/skills/omc-doctor"; }; . "$H/locate.sh" "${CLAUDE_PLUGIN_ROOT}" || exit 1
+node "$S" report
+```
