@@ -164,7 +164,7 @@ describe('install() bundled skill destination collisions', () => {
     expect(backups).toHaveLength(1);
     expect(readFileSync(join(backupRoot, backups[0], 'SKILL.md'), 'utf8')).toBe(userContent);
     expect(readdirSync(join(configDir, 'skills')).some(name => name.includes('.bak-'))).toBe(false);
-    expect(logs.some(line => line.includes(backups[0]))).toBe(true);
+    expect(logs.split('\n').some(line => line.includes(backups[0]))).toBe(true);
     expect(readFileSync(join(targetDir, '.omc-managed'), 'utf8')).toBe('omc-managed\n');
   });
 
@@ -177,7 +177,7 @@ describe('install() bundled skill destination collisions', () => {
 
     expect(result.success).toBe(true);
     expect(readdirSync(join(configDir, 'skills')).some(name => name.includes('.bak-'))).toBe(false);
-    expect(logs.some(line => line.includes('Backed up'))).toBe(false);
+    expect(logs.split('\n').some(line => line.includes('Backed up'))).toBe(false);
     expect(readFileSync(join(targetDir, '.omc-managed'), 'utf8')).toBe('omc-managed\n');
   });
 
