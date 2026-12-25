@@ -112,6 +112,22 @@ describe('pre-tool-use template Monitor commands', () => {
     'tmux -L work new-session -d',
     'echo ok && tmux join-pane -s 1',
     'echo $(tmux split-window)',
+    'TMUX= tmux new-session -d',
+    'FOO=1 BAR=2 tmux joinp -t 1',
+    '/usr/bin/tmux split-window',
+    'env tmux neww',
+    'command tmux split-window',
+    'exec tmux new-window',
+    'nohup tmux new-session -d',
+    '{ tmux split-window; }',
+    'if true; then tmux new-window; fi',
+    'timeout 5 tmux new-session',
+    'timeout -s KILL 5 tmux split-window',
+    "bash -c 'tmux split-window'",
+    'sh -c "tmux split-window -h"',
+    'eval "tmux split-window"',
+    'eval tmux split-window',
+    'echo "$(tmux split-window)"',
   ])('denies the worker tmux command %s without stopping the turn', (command) => {
     const output = runPreToolUseHookRaw('Bash', { command }, process.cwd(), worker);
     expect(output.continue).toBe(true);
@@ -121,6 +137,11 @@ describe('pre-tool-use template Monitor commands', () => {
   it.each([
     'echo "tmux split-window -h"',
     'echo tmux split-window',
+    'echo "x; tmux split-window"',
+    "echo 'x; tmux new-session -d'",
+    'echo "a && tmux new-window"',
+    'echo \'tmux\' split-window',
+    "printf '%s' 'env tmux neww'",
   ])('lets the plain text %s through the worker tmux guard', (command) => {
     const output = runPreToolUseHookRaw('Bash', { command }, process.cwd(), worker);
     expect(output.hookSpecificOutput?.permissionDecision).not.toBe('deny');

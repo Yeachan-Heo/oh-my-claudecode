@@ -525,9 +525,32 @@ function isSourceFile(filePath) {
   return SOURCE_EXTENSIONS.has(ext);
 }
 
-// A tmux pane/session command at the start of a command: after a separator, a subshell or a newline, never inside quoted text.
-// Global options (-L socket, -S path, -flag) and the short aliases (splitw, neww, joinp) count too.
-const WORKER_BLOCKED_TMUX_PATTERN = /(?:^|[;&|(`\n])\s*tmux(?:\s+-[LS]\s+\S+|\s+-\S+)*?\s+(?:split(?:-?w(?:indow)?)?|new(?:-?(?:s(?:ession)?|w(?:indow)?))?|join(?:-?p(?:ane)?)?)\b/i;
+// A tmux pane/session command in command position: at the start of the command or after a separator, a subshell,
+// a newline or a brace group, behind a keyword (then, do, else, if, while, until, !), VAR= assignments, a path
+// (/usr/bin/tmux) or a wrapper (env, command, exec, nohup, sudo, time, nice, builtin, eval, sh, timeout N).
+// Quoted text is blanked before matching (blankQuotedText); sh -c and eval arguments are checked as commands
+// of their own (workerRunsTmux). Global options (-L socket, -S path, -flag) and the short aliases
+// (splitw, neww, joinp) count too.
+const WORKER_BLOCKED_TMUX_PATTERN = /(?:^|[;&|(`\n{])\s*(?:(?:then|do|else|elif|if|while|until|!|\{)\s+|[A-Za-z_]\w*=\S*\s+|(?:env|command|exec|nohup|sudo|time|nice|builtin|eval|(?:ba|z|da)?sh)\s+(?:-\S+\s+)*|timeout\s+(?:-(?:[sk]\s+\S+|\S+)\s+)*\d[\d.]*\s+)*(?:\S*\/)?tmux(?:\s+-[LS]\s+\S+|\s+-\S+)*?\s+(?:split(?:-?w(?:indow)?)?|new(?:-?(?:s(?:ession)?|w(?:indow)?))?|join(?:-?p(?:ane)?)?)\b/i;
+
+// Quoted text is data for these checks: single-quoted text always, double-quoted text unless it holds $ or a backtick.
+function blankQuotedText(command) {
+  return command.replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, (quoted) => {
+    if (quoted.startsWith("'")) return "''";
+    return /[$`]/.test(quoted) ? quoted : '""';
+  });
+}
+
+// The quoted argument of sh -c or eval is a command of its own.
+const WORKER_SHELL_STRING_PATTERN = /(?:^|[;&|(`\n{])\s*(?:(?:then|do|else|env|command|exec|nohup|sudo|time|nice|builtin)\s+(?:-\S+\s+)*)*(?:\S*\/)?(?:(?:ba|z|da)?sh|eval)\s+(?:-\w+\s+)*(?:'([^']*)'|"((?:[^"\\]|\\.)*)")/g;
+
+function workerRunsTmux(command) {
+  if (WORKER_BLOCKED_TMUX_PATTERN.test(blankQuotedText(command))) return true;
+  for (const [, single, double] of command.matchAll(WORKER_SHELL_STRING_PATTERN)) {
+    if (workerRunsTmux(single ?? double)) return true;
+  }
+  return false;
+}
 const WORKER_BLOCKED_TEAM_CLI_PATTERN = /\bom[cx]\s+team\b(?!\s+api\b)/i;
 const WORKER_BLOCKED_SKILL_PATTERN = /\$(team|autopilot|ralph)\b/i;
 
@@ -542,7 +565,7 @@ function isShellCommandCall(toolName, toolInput) {
 
 function workerCommandViolation(command) {
   if (!command) return null;
-  if (WORKER_BLOCKED_TMUX_PATTERN.test(command)) {
+  if (workerRunsTmux(command)) {
     return 'Team worker cannot run tmux pane/session orchestration commands.';
   }
   if (WORKER_BLOCKED_TEAM_CLI_PATTERN.test(command)) {
