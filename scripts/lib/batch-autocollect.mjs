@@ -6,11 +6,9 @@
 // the budget has run out after the collect starts, so module loading does not use the budget up.
 // Returns { line, confirm } or null. The notices stay on their records until `confirm()` runs; the caller runs it only after the
 // line reached the user. A line that never arrived is offered again by the next SessionStart.
-import { createRequire } from 'node:module';
 import { realpathSync } from 'node:fs';
 import process from 'node:process';
-
-const require = createRequire(import.meta.url);
+import { providerLib } from './provider-lib.mjs';
 
 // The reads of the batch may run to this many budgets. The child's hard exit (session-advisory.mjs) is later, so a line that settles is
 // written before it, and a line the hook no longer waits for stays on its record.
@@ -18,8 +16,8 @@ const READ_BUDGET_FACTOR = 2;
 
 export async function batchAutocollectLine({ directory, env = process.env, budgetMs }) {
   if (env.OMC_BATCH !== '1' || env.OMC_BATCH_AUTOCOLLECT === '0') return null;
-  const { contextOf } = require('../provider/lib/batch-context.cjs');
-  const engine = require('../provider/lib/batch-engine.cjs');
+  const { contextOf } = providerLib('batch-context.cjs');
+  const engine = providerLib('batch-engine.cjs');
   const root = realpathSync(directory);
   const ctx = contextOf(env, root);
   const deadline = budgetMs === undefined ? undefined : Date.now() + budgetMs;
