@@ -31,6 +31,8 @@ export interface AppliedRule {
 
 export declare const METHODS: ReadonlyArray<{ name: string; takesArgument: boolean }>;
 
+/** Throws when the text of a regular expression has a quantified group that holds a quantifier. */
+export function assertNoNestedQuantifier(source: string): void;
 export function parseRulesText(text: string, source: { source: RuleSource; file: string }): CompressRule[];
 export function findCompressRule(rules: CompressRule[], input: { tool: string; command: string | null }): CompressRule | null;
 export function applyCompressRules(

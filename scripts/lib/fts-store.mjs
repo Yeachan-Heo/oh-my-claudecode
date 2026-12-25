@@ -16,7 +16,7 @@ import { existsSync, mkdirSync, readdirSync, renameSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 
-import { assertNoNestedQuantifier } from './regex-guard.mjs';
+import { assertNoNestedQuantifier } from './compress-rules-compile.mjs';
 
 const require = createRequire(import.meta.url);
 
