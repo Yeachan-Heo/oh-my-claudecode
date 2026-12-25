@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { appendCoordinatorEvent } from '../../scripts/lib/coordinator-events.mjs';
 import { maskSecrets } from '../../scripts/lib/jev-mask.mjs';
@@ -41,21 +41,30 @@ function rootOf(key: string, fallback: string): string {
   return omcRootOf(dir);
 }
 
+// Symbolic links are skipped, not followed: a link to a file or a directory outside the root would list paths outside it.
 function walk(root: string, relativeDir: string, out: Array<{ path: string; bytes: number }>): void {
   const dir = join(root, relativeDir);
-  if (!existsSync(dir)) return;
+  if (!existsSync(dir) || !lstatSync(dir).isDirectory()) return;
   for (const name of readdirSync(dir)) {
     if (out.length >= MAX_LISTED) return;
     const rel = `${relativeDir}/${name}`;
-    const full = join(root, rel);
-    const info = statSync(full);
+    // lstat: symbolic links are neither directories nor files here, so they are skipped.
+    const info = lstatSync(join(root, rel));
     if (info.isDirectory()) walk(root, rel, out);
     else if (info.isFile()) out.push({ path: rel, bytes: info.size });
   }
 }
 
-/** Resolves a relative path inside the OMC root, or refuses it (path_not_allowed). Symbolic links are followed. */
-/** Resolves a path under artifacts or plans of the OMC root (for delegate_execute too), or refuses it (path_not_allowed, file_not_found). */
+/** True when `child` is a strict descendant of `parent`; both are real paths. */
+function isStrictlyInside(parent: string, child: string): boolean {
+  const rel = relative(parent, child);
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+/**
+ * Resolves a path under artifacts or plans of the OMC root (for delegate_execute too), or refuses it (path_not_allowed,
+ * file_not_found). The real file must lie under the real directory the first segment names, and that directory under the real root.
+ */
 export function resolveArtifactFile(root: string, path: string): string {
   if (isAbsolute(path) || path.split(/[\\/]/).includes('..')) {
     throw new CoordinatorError('path_not_allowed', 'the path must be relative and may not climb with ..');
@@ -67,9 +76,9 @@ export function resolveArtifactFile(root: string, path: string): string {
   const full = join(root, path);
   if (!existsSync(full)) throw new CoordinatorError('file_not_found', `no file ${path}`);
   const realRoot = realpathSync(root);
+  const realDir = realpathSync(join(root, first));
   const realFile = realpathSync(full);
-  const rel = relative(realRoot, realFile);
-  if (rel === '' || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+  if (!isStrictlyInside(realRoot, realDir) || !isStrictlyInside(realDir, realFile)) {
     throw new CoordinatorError('path_not_allowed', 'the file is outside the artifact directories');
   }
   return realFile;

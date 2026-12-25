@@ -78,6 +78,14 @@ describe('omc public-check, tracked files (default)', () => {
     expect(run()).toBe(0);
   });
 
+  it('scans a long tracked file in time linear in its lines', () => {
+    write('long.md', 'clean line\n'.repeat(200_000));
+    git(['add', 'long.md']);
+    const started = Date.now();
+    expect(run()).toBe(0);
+    expect(Date.now() - started).toBeLessThan(10_000);
+  });
+
   it('exits 0 for a clean tracked repository', () => {
     write('readme.md', 'see https://example.com/home/docs\n');
     git(['add', 'readme.md']);
@@ -104,15 +112,31 @@ describe('omc public-check, tracked files (default)', () => {
     expect(run()).toBe(2);
   });
 
-  it('skips a tracked submodule entry and a tracked symlink, which have no content to read', () => {
+  it('skips a tracked submodule entry, which is a directory', () => {
     write('notes.md', 'clean\n');
     git(['add', 'notes.md']);
     git(['commit', '-q', '-m', 'base']);
     const head = git(['rev-parse', 'HEAD']).trim();
     git(['update-index', '--add', '--cacheinfo', `160000,${head},sub`]);
-    symlinkSync('nowhere', join(repo, 'link.md'));
-    git(['add', 'link.md']);
     expect(run()).toBe(0);
+  });
+
+  it('scans the target of a tracked symlink, the text its blob holds', () => {
+    symlinkSync('/home/ala/x', join(repo, 'link.md'));
+    git(['add', 'link.md']);
+    expect(run()).toBe(1);
+    expect(logged).toContain('link.md:1 local_path');
+  });
+
+  it('reads a sparse-checkout entry that is not on disk from its index blob', () => {
+    write('notes.md', 'clean\n');
+    write('sparse.md', 'see /home/ala/x\n');
+    git(['add', 'notes.md', 'sparse.md']);
+    git(['commit', '-q', '-m', 'base']);
+    git(['update-index', '--skip-worktree', 'sparse.md']);
+    rmSync(join(repo, 'sparse.md'));
+    expect(run()).toBe(1);
+    expect(logged).toContain('sparse.md:1 local_path');
   });
 
   it('prints findings as JSON without the matched text', () => {
@@ -129,22 +153,91 @@ describe('omc public-check, tracked files (default)', () => {
 
 describe('omc public-check, staged and ranged content', () => {
   it('scans only added lines of the staged diff', () => {
-    write('notes.md', 'clean\n');
+    write('notes.md', 'see /home/ala/old\n');
     git(['add', 'notes.md']);
     git(['commit', '-q', '-m', 'base']);
-    write('notes.md', 'clean\nsee /home/ala/proj/x\n');
+    write('notes.md', 'see /home/ala/old\nsee /home/ala/proj/x\n');
     git(['add', 'notes.md']);
+    write('notes.md', 'see /home/ala/old\nclean\n');
     expect(run({ staged: true })).toBe(1);
     expect(logged.join('\n')).toContain('notes.md:2 local_path');
+    expect(logged.join('\n')).not.toContain('notes.md:1');
   });
 
-  it('scans the added lines of a revision range against the working tree', () => {
+  it('scans the added lines of a revision range and not the working tree', () => {
+    write('notes.md', 'see /home/ala/old\n');
+    git(['add', 'notes.md']);
+    git(['commit', '-q', '-m', 'base']);
+    write('notes.md', 'see /home/ala/old\nsee /home/ala/proj/x\n');
+    git(['add', 'notes.md']);
+    git(['commit', '-q', '-m', 'change']);
+    write('notes.md', 'see /home/ala/old\nclean\n');
+    expect(run({ range: 'HEAD~1..HEAD' })).toBe(1);
+    expect(logged.join('\n')).toContain('notes.md:2 local_path');
+    expect(logged.join('\n')).not.toContain('notes.md:1');
+  });
+
+  it('scans the added lines of the working tree against a revision', () => {
+    write('notes.md', 'see /home/ala/old\n');
+    git(['add', 'notes.md']);
+    git(['commit', '-q', '-m', 'base']);
+    write('notes.md', 'see /home/ala/old\nsee /home/ala/proj/x\n');
+    expect(run({ range: 'HEAD' })).toBe(1);
+    expect(logged.join('\n')).toContain('notes.md:2 local_path');
+    expect(logged.join('\n')).not.toContain('notes.md:1');
+  });
+
+  it('reads a tracked symlink entry that is a plain file on disk as file content', () => {
+    symlinkSync('/home/ala/proj/x', join(repo, 'link.txt'));
+    git(['add', 'link.txt']);
+    git(['commit', '-q', '-m', 'base']);
+    rmSync(join(repo, 'link.txt'));
+    write('link.txt', 'see /home/ala/proj/x\n');
+    expect(run()).toBe(1);
+    expect(logged.join('\n')).toContain('link.txt:1 local_path');
+  });
+
+  it('reads the staged paths and added lines under diff.mnemonicPrefix', () => {
     write('notes.md', 'clean\n');
     git(['add', 'notes.md']);
     git(['commit', '-q', '-m', 'base']);
-    write('notes.md', 'clean\n/home/ala/proj/x\n');
-    expect(run({ range: 'HEAD' })).toBe(1);
-    expect(logged.join('\n')).toContain('notes.md:2 local_path');
+    git(['config', 'diff.mnemonicPrefix', 'true']);
+    write('notes.md', 'clean\nsee /home/ala/proj/x\n');
+    git(['add', 'notes.md']);
+    write('.omc/state/a.json', '{"ok":true}\n');
+    git(['add', '.omc/state/a.json']);
+    expect(run({ staged: true })).toBe(1);
+    expect(logged).toContain('notes.md:2 local_path');
+    expect(logged).toContain('.omc/state/a.json:1 tracked_state');
+  });
+
+  it('reports a staged tracked-state file that has no added line (rename, empty, binary)', () => {
+    write('old.json', '{"ok":true}\n');
+    git(['add', 'old.json']);
+    git(['commit', '-q', '-m', 'base']);
+    mkdirSync(join(repo, '.omc', 'state'), { recursive: true });
+    git(['mv', 'old.json', '.omc/state/old.json']);
+    write('.omc/state/empty.json', '');
+    write('.omc/state/blob.bin', Buffer.from([0x00, 0x01, 0x02]));
+    git(['add', '.omc/state/empty.json', '.omc/state/blob.bin']);
+    expect(run({ staged: true })).toBe(1);
+    for (const file of ['.omc/state/old.json', '.omc/state/empty.json', '.omc/state/blob.bin']) {
+      expect(logged).toContain(`${file}:1 tracked_state`);
+    }
+  });
+
+  it('reports a tracked-state file of a revision range that has no added line', () => {
+    write('notes.md', 'clean\n');
+    git(['add', 'notes.md']);
+    git(['commit', '-q', '-m', 'base']);
+    write('.omc/state/empty.json', '');
+    write('.omc/state/blob.bin', Buffer.from([0x00, 0x01, 0x02]));
+    git(['add', '.omc/state/empty.json', '.omc/state/blob.bin']);
+    git(['commit', '-q', '-m', 'change']);
+    expect(run({ range: 'HEAD~1..HEAD' })).toBe(1);
+    for (const file of ['.omc/state/empty.json', '.omc/state/blob.bin']) {
+      expect(logged).toContain(`${file}:1 tracked_state`);
+    }
   });
 
   it('exits 0 for a staged change without private text', () => {
@@ -195,5 +288,9 @@ describe('omc public-check, configuration', () => {
 
   it('exits 2 when two sources are requested together', () => {
     expect(run({ staged: true, range: 'HEAD' })).toBe(2);
+  });
+
+  it('exits 2 for a range that starts with a dash, which git would read as an option', () => {
+    expect(run({ range: '--output=/tmp/public-check-never' })).toBe(2);
   });
 });

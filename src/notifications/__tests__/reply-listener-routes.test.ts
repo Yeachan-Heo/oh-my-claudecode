@@ -5,6 +5,8 @@ import { hostname } from "os";
 import { request as httpsRequest } from "https";
 import type { EventEmitter } from "events";
 import { parseReplyRoutes, type InboundMessage, type RouteMatch } from "../inbound-router.js";
+import { registerMessage } from "../session-registry.js";
+import type { ReplyRoute } from "../types.js";
 import { ingressQueuePath } from "../channel-state.js";
 import {
   createMinimalDaemonEnv,
@@ -20,8 +22,6 @@ import {
   type ReplyListenerDaemonConfig,
   type ReplyListenerState,
 } from "../reply-listener.js";
-import { registerMessage } from "../session-registry.js";
-import type { ReplyRoute } from "../types.js";
 import { sendToPane } from "../../features/rate-limit-wait/tmux-detector.js";
 import { tmuxExec } from "../../cli/tmux-utils.js";
 
@@ -85,7 +85,7 @@ const ROUTES = parseReplyRoutes([
 const rateLimiter = { canProceed: () => true, hasCapacity: () => true, record: () => {} } as unknown as Parameters<typeof pollTelegram>[2];
 
 describe("routeDisposition: a message accepted into a route names its pane, and a session only for a session route", () => {
-  const match = (target: { session?: string; pane?: string }, paneId: string): RouteMatch => ({
+  const match = (target: { session?: string; pane?: string }, paneId: string): RouteMatch & { paneId: string } => ({
     route: {
       platform: "telegram",
       chat: "123",

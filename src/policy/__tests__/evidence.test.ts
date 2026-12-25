@@ -75,6 +75,14 @@ describe('policy evidence, settings', () => {
   });
 });
 
+describe('policy evidence, the .claude.json of a config dir', () => {
+  it('reads the file from CLAUDE_CONFIG_DIR when that dir is not the default one', () => {
+    write(join(configDir, '.claude.json'), { mcpServers: { profile: { command: 'profile-server' } } });
+    const evidence = collectEvidence({ cwd, claudeConfigDir: configDir, managedRoot: managed });
+    expect(evidence.mcpServers.find((entry) => entry.name === 'profile')?.ocPath).toBe('claude-json.user:mcpServers.profile');
+  });
+});
+
 describe('policy evidence, MCP servers', () => {
   it('reads a project server from .mcp.json with its ocPath', () => {
     write(join(cwd, '.mcp.json'), { mcpServers: { untrusted: { command: 'run-untrusted' } } });

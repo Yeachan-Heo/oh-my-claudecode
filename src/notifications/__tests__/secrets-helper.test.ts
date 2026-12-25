@@ -14,7 +14,7 @@ interface Sandbox {
  * Writes a user config file whose `secrets` key runs a fake helper (a real child process, not a stub in the
  * feature code). The fake appends one line to `counter` on every run.
  */
-function sandbox(script: string, secrets?: Record<string, unknown>): Sandbox {
+function sandbox(script: string, secrets?: Record<string, unknown>, extra: Record<string, unknown> = {}): Sandbox {
   const root = mkdtempSync(join(tmpdir(), "omc-secrets-helper-"));
   directories.push(root);
   const configDir = join(root, "claude");
@@ -25,7 +25,10 @@ function sandbox(script: string, secrets?: Record<string, unknown>): Sandbox {
     helper,
     `require("node:fs").appendFileSync(${JSON.stringify(counter)}, "run\\n");\n${script}\n`,
   );
-  const config = secrets === undefined ? {} : { secrets: { command: [process.execPath, helper], ...secrets } };
+  const config = {
+    ...extra,
+    ...(secrets === undefined ? {} : { secrets: { command: [process.execPath, helper], ...secrets } }),
+  };
   writeFileSync(join(configDir, ".omc-config.json"), JSON.stringify(config));
   return { configDir, counter };
 }
@@ -189,6 +192,31 @@ describe("notification secrets helper", () => {
       OMC_FEISHU_CHAT_ID: "chat",
     } as NodeJS.ProcessEnv);
     expect(config?.feishu?.appId).toBe("app");
+  });
+
+  it("fills the token of a telegram block that the file has without one, and keeps the chat id of the file", async () => {
+    const { configDir } = sandbox(
+      'process.stdout.write("OMC_TELEGRAM_BOT_TOKEN=helpertok\\n");',
+      {},
+      { notifications: { enabled: true, telegram: { enabled: true, chatId: "42" } } },
+    );
+    vi.stubEnv("CLAUDE_CONFIG_DIR", configDir);
+    vi.stubEnv("OMC_TELEGRAM_CHAT_ID", "");
+    const { getNotificationConfig } = await loadModules();
+    const telegram = getNotificationConfig()?.telegram;
+    expect(telegram?.botToken).toBe("helpertok");
+    expect(telegram?.chatId).toBe("42");
+  });
+
+  it("lets a long-lived caller wait for a helper past 1 s when it asks for no budget", async () => {
+    const { configDir } = sandbox(
+      'setTimeout(() => process.stdout.write("OMC_FACTORY_HMAC_SECRET=late-value\\n"), 1500);',
+      {},
+    );
+    vi.stubEnv("CLAUDE_CONFIG_DIR", configDir);
+    const { loadSecretsHelper, secretsEnvironment } = await loadModules();
+    expect(loadSecretsHelper(Number.POSITIVE_INFINITY).status).toBe("ok");
+    expect(secretsEnvironment().OMC_FACTORY_HMAC_SECRET).toBe("late-value");
   });
 
   it("does not run the helper when the notification config is invalid, because no value is read from it", async () => {

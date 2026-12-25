@@ -61,7 +61,12 @@ describe('permissions, cancel and modes (06.3)', () => {
     expect(requests).toHaveLength(1);
     expect(requests[0].sessionId).toBe(sessionId);
     expect(requests[0].toolCall.toolCallId).toBe('t9');
-    expect(requests[0].options.map((option: Message) => option.kind)).toEqual(['allow_once', 'reject_once']);
+    expect(requests[0].options.map((option: Message) => option.kind)).toEqual([
+      'allow_once',
+      'reject_once',
+      'allow_always',
+      'reject_always',
+    ]);
     expect(verdict).toMatchObject({ behavior: 'deny' });
     await agent.close();
   });
@@ -76,9 +81,28 @@ describe('permissions, cancel and modes (06.3)', () => {
     const [control] = queryControls;
     const allowed = control.options.allowedTools as string[];
     expect(control.options.permissionMode).toBe('default');
-    expect(allowed).toEqual(expect.arrayContaining(['Read', 'Grep']));
+    expect(allowed).toEqual(['Read', 'Glob', 'Grep']);
     for (const tool of ['Bash', 'Edit', 'Write', 'Task']) expect(allowed).not.toContain(tool);
     expect(allowed.some(tool => tool.startsWith('mcp__t__'))).toBe(false);
+    await agent.close();
+  });
+
+  it('a client that fails the permission request gets the tool denied', async () => {
+    let verdict: Message | undefined;
+    respond = async function* (_text: string, control: QueryControl) {
+      verdict = await control.canUseTool('Bash', { command: 'ls' }, 't11');
+      yield resultMessage('s12');
+    };
+    const agent = new AgentHarness(ENV);
+    agent.answer('session/request_permission', () => {
+      throw new Error('client error');
+    });
+
+    const sessionId = await openSession(agent);
+    const turn = await agent.request('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'run it' }] });
+    expectNoError(turn);
+
+    expect(verdict).toMatchObject({ behavior: 'deny' });
     await agent.close();
   });
 

@@ -16,9 +16,11 @@
  */
 
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { dirname } from "node:path";
+import { lockPathFor, withFileLockSync } from "../../lib/file-lock.js";
 import { getGlobalOmcStatePath } from "../../utils/paths.js";
 import type { NotificationPayload, NotificationResult } from "../types.js";
 import type { InboundHandler, PlatformAdapter } from "./registry.js";
@@ -36,6 +38,7 @@ const LINE_MAX_BUBBLES = 5;
 const MAX_BODY_BYTES = 1024 * 1024;
 const POSTBACK_PREFIX = "omc-line:";
 const ENTRY_RETENTION_MS = 60 * 60 * 1000;
+const STATE_LOCK_TIMEOUT_MS = 5_000;
 const TICK_MS = 1000;
 const REQUEST_TIMEOUT_MS = 10_000;
 const BUTTON_TEXT = "Still thinking. Tap below to fetch the answer when it is ready.";
@@ -149,33 +152,49 @@ function saveEntries(file: string, entries: LineEntries, now: number): void {
   writeSecureJson(file, { entries });
 }
 
+/**
+ * Runs one change of the state file under its lock: the hook (sendLine) and the listener are different processes that
+ * read and rewrite the same file, as the Buzz adapter does.
+ */
+function withStateLock<T>(file: string, change: () => T): T {
+  // The lock creates the directory with the default mode, so it is made owner-only first.
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  return withFileLockSync(lockPathFor(file), change, { timeoutMs: STATE_LOCK_TIMEOUT_MS });
+}
+
 /** Adds a waiting message with the route it was accepted into; false when the message id is already an entry (a redelivered event). */
 function addEntry(file: string, id: string, to: string, route: AcceptedRoute, now: number): boolean {
-  const entries = readEntries(file);
-  if (ownEntry(entries, id)) return false;
-  entries[id] = { to, sessionId: route.sessionId, tmuxPaneId: route.paneId, createdAt: now, updatedAt: now, state: "PENDING", buttonShown: false };
-  saveEntries(file, entries, now);
-  return true;
+  return withStateLock(file, () => {
+    const entries = readEntries(file);
+    if (ownEntry(entries, id)) return false;
+    entries[id] = { to, sessionId: route.sessionId, tmuxPaneId: route.paneId, createdAt: now, updatedAt: now, state: "PENDING", buttonShown: false };
+    saveEntries(file, entries, now);
+    return true;
+  });
 }
 
 function updateEntry(file: string, id: string, now: number, change: (entry: LineEntry) => void): void {
-  const entries = readEntries(file);
-  const entry = ownEntry(entries, id);
-  if (!entry) return;
-  change(entry);
-  entry.updatedAt = now;
-  saveEntries(file, entries, now);
+  withStateLock(file, () => {
+    const entries = readEntries(file);
+    const entry = ownEntry(entries, id);
+    if (!entry) return;
+    change(entry);
+    entry.updatedAt = now;
+    saveEntries(file, entries, now);
+  });
 }
 
 /** Claims the answer of a READY entry for delivery (DELIVERING); undefined when the entry is not READY any more. */
 function claimAnswer(file: string, id: string, now: number): LineEntry | undefined {
-  const entries = readEntries(file);
-  const entry = ownEntry(entries, id);
-  if (!entry || entry.state !== "READY") return undefined;
-  entry.state = "DELIVERING";
-  entry.updatedAt = now;
-  saveEntries(file, entries, now);
-  return entry;
+  return withStateLock(file, () => {
+    const entries = readEntries(file);
+    const entry = ownEntry(entries, id);
+    if (!entry || entry.state !== "READY") return undefined;
+    entry.state = "DELIVERING";
+    entry.updatedAt = now;
+    saveEntries(file, entries, now);
+    return entry;
+  });
 }
 
 /**

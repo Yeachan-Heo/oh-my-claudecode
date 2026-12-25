@@ -11,6 +11,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  truncateSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
@@ -20,9 +21,11 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { TempEntry } from '../../scripts/lib/temp-tracker.mjs';
 import {
   classifyTempFile,
+  deleteDeepCandidates,
   forgetTempPath,
   markTempRewrite,
   readTempTracked,
+  recordTempFile,
   sweepTempCleanup,
   TEMP_CLEANUP_LOG,
   TEMP_CLEANUP_MAX_PER_RUN,
@@ -103,7 +106,24 @@ describe('tracking state is written under the session lock', () => {
     const release = await holdLockInOtherProcess(sessionFile('lockT'));
     try {
       expect(trackTempFile({ stateDir, sessionId: 'lockT', filePath: file })).toBe(false);
+      expect(recordTempFile({ stateDir, sessionId: 'lockT', filePath: file })).toEqual({ ok: false, rule: 'locked' });
       expect(entriesOf('lockT')).toEqual([]);
+    } finally {
+      release();
+    }
+  }, 30000);
+
+  it('deleteDeepCandidates keeps a large file and its row while another process holds the lock of its session file', async () => {
+    const file = makeFile('test_locked_deep.py');
+    truncateSync(file, 500 * 1024 * 1024 + 1);
+    expect(trackTempFile({ stateDir, sessionId: 'lockD', filePath: file })).toBe(true);
+    const path = realpathSync(file);
+    const release = await holdLockInOtherProcess(sessionFile('lockD'));
+    try {
+      expect(deleteDeepCandidates({ stateDir, dirs: [], files: [path] })).toEqual([]);
+      expect(existsSync(file)).toBe(true);
+      expect(entriesOf('lockD').map((entry) => entry.path)).toEqual([path]);
+      expect(readFileSync(join(stateDir, TEMP_CLEANUP_LOG), 'utf8')).toContain('lock: held');
     } finally {
       release();
     }
@@ -196,6 +216,10 @@ describe('classifyTempFile', () => {
     const scratch = join(root, 'work', 'scratch-dir');
     const inScratch = makeFile('test_s.py', scratch);
     expect(classifyTempFile(inScratch, { scratchpadDir: scratch })).toBeNull();
+
+    // The session scratchpad lives under a claude-* tree of the temp root, so the segment rule excludes it too.
+    const scratchpad = makeFile('test_s.py', join(root, 'claude-1000', 'session', 'scratchpad'));
+    expect(classifyTempFile(scratchpad, { tmpRoot: root })).toBeNull();
 
     // The alternative root exists and the file is real and outside it, so only the isInside rule refuses it.
     const elsewhere = join(root, 'elsewhere');
@@ -503,6 +527,17 @@ describe('trackTempFile', () => {
 });
 
 describe('sweepTempCleanup', () => {
+  it('deletes a file tracked with a named category that its name does not give', () => {
+    const file = makeFile('notes.md');
+    const real = realpathSync(file);
+    recordTempFile({ stateDir, sessionId: 'manual', filePath: file, category: 'temp', now: new Date(Date.now() - 8 * DAY_MS) });
+
+    const result = sweepTempCleanup({ stateDir });
+
+    expect(result.deleted).toEqual([real]);
+    expect(existsSync(file)).toBe(false);
+  });
+
   it('keeps the row of a file in another temp folder, and deletes nothing', () => {
     const file = makeFile('test_other_root.py');
     const real = realpathSync(file);
@@ -737,6 +772,27 @@ describe('sweepTempCleanup', () => {
   });
 });
 
+describe('markTempRewrite', () => {
+  it('does not throw, marks no row and keeps the file when a tracked file no longer classifies as a temp file', () => {
+    // A .git entry appears in the file's folder, so classifyTempFile refuses the file and dropReason takes its out-of-scope branch.
+    // That branch needs the temp root the call passes; without it, realpathOr(undefined) throws a TypeError.
+    const file = makeFile('tmp_rewrite.txt');
+    trackTempFile({ stateDir, sessionId: 'sRewrite', filePath: file });
+    expect(entriesOf('sRewrite')).toHaveLength(1);
+    const before = lstatSync(file);
+    mkdirSync(join(root, 'work', '.git'));
+
+    expect(() =>
+      markTempRewrite({ stateDir, sessionId: 'sRewrite', toolName: 'Edit', toolInput: { file_path: file }, toolUseId: 'uStale', tmpRoot: root }),
+    ).not.toThrow();
+
+    expect(entriesOf('sRewrite')).toHaveLength(1);
+    expect(entriesOf('sRewrite')[0].rewriteTag).toBeUndefined();
+    expect(readFileSync(file, 'utf8')).toBe('x');
+    expect(lstatSync(file).ino).toBe(before.ino);
+  });
+});
+
 describe('forgetTempPath', () => {
   it('removes the row and keeps the file', () => {
     const file = makeFile('test_a.py');
@@ -764,6 +820,9 @@ describe('session end', () => {
     OMC_TEMP_CLEANUP: process.env.OMC_TEMP_CLEANUP,
     HOME: process.env.HOME,
     USERPROFILE: process.env.USERPROFILE,
+    TMPDIR: process.env.TMPDIR,
+    TMP: process.env.TMP,
+    TEMP: process.env.TEMP,
   };
 
   beforeEach(() => {
@@ -791,6 +850,29 @@ describe('session end', () => {
 
     expect(existsSync(file)).toBe(false);
     expect(outcome).toHaveProperty('tempCleanup');
+  });
+
+  it('neither tracks nor deletes a test file outside the temp directory', async () => {
+    const project = join(root, 'project-outside');
+    initProject(project);
+    // os.tmpdir() reads TMPDIR (POSIX) or TEMP and TMP (Windows) on each call: the session's temp root is `tmp`, and the file lies beside it, not under it.
+    const tmp = join(root, 'tmp');
+    mkdirSync(tmp);
+    process.env.TMPDIR = tmp;
+    process.env.TMP = tmp;
+    process.env.TEMP = tmp;
+    const inside = makeFile('test_in.py', join(tmp, 'work'));
+    const outside = makeFile('test_out.py', join(root, 'home-user'));
+    const projectState = join(project, '.omc', 'state');
+    // Control: the same kind of file under the temp directory is tracked, so the refusal below comes from the root check.
+    expect(trackTempFile({ stateDir: projectState, sessionId: 'sOut', filePath: inside })).toBe(true);
+    expect(trackTempFile({ stateDir: projectState, sessionId: 'sOut', filePath: outside })).toBe(false);
+
+    process.env.OMC_TEMP_CLEANUP = 'clean';
+    await runForegroundSessionEndCleanup(project, 'sOut', false);
+
+    expect(existsSync(inside)).toBe(false);
+    expect(existsSync(outside)).toBe(true);
   });
 
   it('keeps tracked files with the track switch, which records only, and adds no tempCleanup key', async () => {

@@ -127,7 +127,8 @@ function userHomeDir(env) {
 // CommonJS and cannot import it). ENOENT means absent, unless an ancestor of the path is a file: the first existing ancestor decides.
 function markerStands(path) {
   try {
-    fs.statSync(path);
+    // lstat: a dangling link in place of the marker is a marker.
+    fs.lstatSync(path);
     return true;
   } catch (error) {
     if (error?.code !== 'ENOENT') return true;

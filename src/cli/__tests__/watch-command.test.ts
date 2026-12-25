@@ -9,6 +9,14 @@ vi.mock('../../features/ai-comments/watch.js', () => ({
   startAiCommentWatch: vi.fn(() => ({ close: vi.fn() })),
 }));
 
+// The module dir the command reads the omc-channel bundle from. Unset, it is the real one: bridge/ is a build output.
+const channelModuleDir = vi.hoisted(() => ({ dir: undefined as string | undefined }));
+
+vi.mock('../../mcp/channel-config.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../mcp/channel-config.js')>();
+  return { ...actual, runningModuleDir: () => channelModuleDir.dir ?? actual.runningModuleDir() };
+});
+
 describe('omc watch comments', () => {
   let previousWatch: string | undefined;
   let previousChannel: string | undefined;
@@ -157,6 +165,7 @@ describe('channelMcpConfig', () => {
 
   afterEach(() => {
     process.argv = savedArgv;
+    channelModuleDir.dir = undefined;
     if (savedChannel === undefined) delete process.env.OMC_CHANNEL;
     else process.env.OMC_CHANNEL = savedChannel;
     rmSync(dir, { recursive: true, force: true });
@@ -201,6 +210,9 @@ describe('channelMcpConfig', () => {
   });
 
   it('prints an omc-channel entry in .mcp.json form when OMC_CHANNEL=1', async () => {
+    // The bundle is a stand-in in the temporary dir, so the test does not depend on the build of bridge/.
+    const bundle = writeBundle(join(dir, 'channel-mcp.cjs'));
+    channelModuleDir.dir = dir;
     process.env.OMC_CHANNEL = '1';
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
     await watchCommand().parseAsync(['comments', '--print-mcp-config'], { from: 'user' });
@@ -208,7 +220,7 @@ describe('channelMcpConfig', () => {
     const printed = JSON.parse(String(log.mock.calls[0][0])) as {
       mcpServers: Record<string, { command: string; args: string[]; env: Record<string, string> }>;
     };
-    expect(printed.mcpServers['omc-channel'].args[0]).toMatch(/channel-mcp\.cjs$/);
+    expect(printed.mcpServers['omc-channel'].args).toEqual([bundle]);
     // The entry starts the inbox source. It does not set OMC_CHANNEL: the shell that starts Claude Code does, so the
     // project's .mcp.json does not start the inbox in every session.
     expect(printed.mcpServers['omc-channel'].env).toEqual({ OMC_CHANNEL_SOURCES: 'inbox' });

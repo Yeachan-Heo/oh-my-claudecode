@@ -20,7 +20,9 @@ import { childEnv } from "../utils/windows-search.js";
 import {
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readFileSync,
+  rmSync,
   writeFileSync,
   unlinkSync,
   chmodSync,
@@ -28,6 +30,7 @@ import {
   appendFileSync,
   renameSync,
 } from "fs";
+import { tmpdir } from "os";
 import { join } from "path";
 import { homedir, hostname } from "os";
 import { fileURLToPath, pathToFileURL } from "url";
@@ -109,9 +112,18 @@ import {
   type ContactSighting,
 } from "./observed-contacts.js";
 import { writeApprovalDecision } from "../graph/runtime/remote-approval.js";
+import { transcribe } from "../voice/stt.js";
+import {
+  downloadTelegramFile,
+  runFfmpeg,
+  VOICE_MAX_BYTES,
+  VOICE_MAX_SECONDS,
+} from "./telegram-voice.js";
 
 import type { ReplyConfig, XReplyConfig } from "./types.js";
+import type { DiscordVoiceSession } from "../meetings/discord-voice.js";
 import { getReplyConfig, parseMentionAllowedMentions } from "./config.js";
+import { loadSecretsHelper } from "./secrets-helper.js";
 import { keyShapesEnabled, redactedPrefix, redactedPreview, redactTokens } from "./redact.js";
 import {
   getProcessStartIdentity,
@@ -251,8 +263,16 @@ export interface ReplyListenerState {
   generation?: string;
   /** Platform-provided start identity that prevents PID-reuse signalling. */
   processStartIdentity?: string;
+  /** The last Telegram voice message delivered to a session; enables voice replies to that session for 10 minutes. */
+  voiceOrigin?: VoiceOrigin;
   /** Platforms that refused their credentials at startup (OMC_CHANNELS_OPS=1). */
   startupFailures?: StartupFailure[];
+}
+
+/** When a Telegram voice message reached a session (ISO time), and which session it was. */
+export interface VoiceOrigin {
+  at: string;
+  sessionId: string;
 }
 
 /** Daemon configuration (written to state file) */
@@ -381,11 +401,6 @@ function log(message: string): void {
   }
 }
 
-/** Appends a line to the reply listener log (the same redaction and rotation as the daemon). */
-export function logReplyListener(message: string): void {
-  log(message);
-}
-
 /**
  * Read daemon state from disk
  */
@@ -408,6 +423,16 @@ function readDaemonState(): ReplyListenerState | null {
  */
 function writeDaemonState(state: ReplyListenerState): void {
   writeSecureFile(STATE_FILE_PATH, JSON.stringify(state, null, 2));
+}
+
+/** The last Telegram voice message delivered to a session, or null. */
+export function getVoiceOrigin(): VoiceOrigin | null {
+  return readDaemonState()?.voiceOrigin ?? null;
+}
+
+/** Writes one line to the reply-listener log. The voice-reply path uses it because its Stop-hook child discards stderr. */
+export function logReplyListener(message: string): void {
+  log(message);
 }
 
 /**
@@ -702,12 +727,20 @@ export function routeInbound(
   return true;
 }
 
+/** A match whose route's session has a pane: the only kind of match a message is accepted into. */
+type PanedMatch = RouteMatch & { paneId: string };
+
+function hasPane(match: RouteMatch): match is PanedMatch {
+  return match.paneId !== null;
+}
+
 /**
- * The disposition of a message accepted into a route. Only a session route names its session: the latest registry entry
- * of a pane may belong to an earlier session in that pane, so a pane route leaves its waiting entry to match by pane.
+ * The disposition of a message accepted into a route with a pane. Only a session route names its session: the latest
+ * registry entry of a pane may belong to an earlier session in that pane, so a pane route leaves its waiting entry
+ * to match by pane.
  */
-export function routeDisposition(match: RouteMatch): InboundDisposition {
-  return { accepted: true, sessionId: match.route.target.session, paneId: match.paneId ?? undefined };
+export function routeDisposition(match: PanedMatch): InboundDisposition {
+  return { accepted: true, sessionId: match.route.target.session, paneId: match.paneId };
 }
 
 /** Messages of the chat adapters that are already handled: a redelivered message is injected once. */
@@ -822,18 +855,20 @@ async function actOnAdapterDecision(
     case "none":
       log(`${message.platform} message ${message.messageId} is not a reply and has no route; not injected`);
       break;
-    case "route":
+    case "route": {
+      const { match } = decision;
       if (!routeInbound(message, config, null)) {
-        log(`WARN: ${message.platform} route ${decision.match.key} was not queued`);
+        log(`WARN: ${message.platform} route ${match.key} was not queued`);
         prompt = "failed";
         break;
       }
-      // routeInbound logs a route without a pane and queues nothing: that message is dropped, not delivered.
-      if (decision.match.paneId === null) break;
+      // routeInbound logs a route without a pane and queues nothing: that message is dropped, not accepted.
+      if (!hasPane(match)) break;
       prompt = "delivered";
       // A message the activation keeps as context is queued but not accepted: no waiting entry is made for it.
-      if (chatRouting().activation.injects(decision.match, message)) disposition = routeDisposition(decision.match);
+      if (chatRouting().activation.injects(match, message)) disposition = routeDisposition(match);
       break;
+    }
     case "reply": {
       const { mapping } = decision;
       if (mapping.approvalRef) {
@@ -1488,13 +1523,13 @@ async function injectReplyOutcome(
   sendText: (paneId: string, text: string) => PaneSendOutcome,
 ): Promise<PaneSendOutcome> {
   const interrupt = replyStopEnabled() && isStopCommand(text);
-  const interruptPane = async (): Promise<PaneSendOutcome> =>
+  const sendInterrupt = async (): Promise<PaneSendOutcome> =>
     (await sendInterruptToPane(paneId)) ? "delivered" : "not_attempted";
 
   // Herdr pane ids (wN:pM) route to the Herdr agent surface; tmux panes
   // keep the send-keys path below.
   if (isHerdrPaneId(paneId)) {
-    if (interrupt) return interruptPane();
+    if (interrupt) return sendInterrupt();
     return (await injectReplyIntoHerdrPane(paneId, text, platform, config, mapping))
       ? "delivered"
       : "not_attempted";
@@ -1511,7 +1546,7 @@ async function injectReplyOutcome(
     return "not_attempted";
   }
 
-  if (interrupt) return interruptPane();
+  if (interrupt) return sendInterrupt();
 
   const steps = buildReplyInjectionSteps(text, platform, config, mapping);
   const preview = steps.find((step) => step.kind === "literal")?.value ?? "";
@@ -1536,7 +1571,7 @@ async function injectReplyOutcome(
 }
 
 /**
- * Deliver one reply to the pane of its session. True when it reached the pane.
+ * Deliver one reply to the pane of its session; true when it reached the pane.
  * @internal Exported for testing only.
  */
 export async function injectReply(
@@ -1583,7 +1618,7 @@ function enqueueInjection(payload: IngressPayload): void {
 /** Confirmation reaction and channel notice after a Discord reply was injected (non-critical). */
 async function acknowledgeDiscordInjection(
   config: ReplyListenerDaemonConfig,
-  msg: { id: string; content: string },
+  msg: { id: string; content?: string },
 ): Promise<void> {
   // Send confirmation reaction (non-critical)
   try {
@@ -1614,7 +1649,7 @@ async function acknowledgeDiscordInjection(
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
-          content: `${mentionPrefix}${replyConfirmationText(msg.content)}`,
+          content: `${mentionPrefix}${replyConfirmationText(msg.content ?? "")}`,
           message_reference: { message_id: msg.id },
           allowed_mentions: feedbackAllowedMentions,
         }),
@@ -1626,7 +1661,10 @@ async function acknowledgeDiscordInjection(
   }
 }
 
-/** Confirmation reply to a Telegram message after its reply was injected (non-critical). */
+/**
+ * Confirmation reply to a Telegram message after its reply (text or voice) was injected; `text` is what was injected.
+ * Non-critical: the request has a 5 s timeout, and a failure does not change the injection result.
+ */
 async function acknowledgeTelegramInjection(
   config: ReplyListenerDaemonConfig,
   messageId: number,
@@ -1858,6 +1896,9 @@ async function discordBotAccountId(token: string): Promise<string> {
 /** Track when to back off Discord polling due to rate limits */
 let discordBackoffUntil = 0;
 
+/** Voice channel of the meetings feature; null unless OMC_MEETINGS=1 and OMC_DISCORD_VOICE=1. */
+let discordVoice: DiscordVoiceSession | null = null;
+
 /**
  * Poll Discord for new replies and inject them.
  */
@@ -1922,7 +1963,7 @@ export async function pollDiscord(
 
     const messages = (await response.json()) as Array<{
       id: string;
-      author: { id: string; username?: string };
+      author: { id: string; username?: string; bot?: boolean };
       content: string;
       message_reference?: { message_id: string };
       referenced_message?: { author: { id: string; bot?: boolean } } | null;
@@ -2232,6 +2273,19 @@ export async function pollTelegram(
 
       const text = msg.text || "";
       if (!text) {
+        const media = msg.voice ?? msg.audio;
+        if (media && process.env.OMC_VOICE_TELEGRAM === "1") {
+          await handleTelegramVoice(
+            config,
+            state,
+            rateLimiter,
+            mapping,
+            update.update_id,
+            msg.message_id,
+            media,
+          );
+          continue;
+        }
         state.telegramLastUpdateId = update.update_id;
         writeDaemonState(state);
         continue;
@@ -2278,6 +2332,7 @@ export async function pollTelegram(
       );
       if (success) {
         state.messagesInjected++;
+
         await acknowledgeTelegramInjection(config, msg.message_id, text);
       } else {
         state.errors++;
@@ -2293,6 +2348,84 @@ export async function pollTelegram(
     if (message === "HTTP 401" || message === "HTTP 403") {
       noteStartupFailure(state, "telegram", message);
     }
+  }
+}
+
+/** Telegram voice note or audio file as the Bot API describes it. */
+interface TelegramVoiceMedia {
+  file_id: string;
+  duration?: number;
+  file_size?: number;
+}
+
+/**
+ * Transcribes one Telegram voice message and injects it as "[voice] <text>". The offset is persisted before the
+ * download (AT-MOST-ONCE). Each refusal or failure is logged and leaves nothing in the pane. Each network and
+ * process step has a 60 s limit, and the steps run in sequence inside the poll loop, so one voice message can hold the
+ * loop for several minutes.
+ */
+async function handleTelegramVoice(
+  config: ReplyListenerDaemonConfig,
+  state: ReplyListenerState,
+  rateLimiter: RateLimiter,
+  mapping: SessionMapping,
+  updateId: number,
+  messageId: number,
+  media: TelegramVoiceMedia,
+): Promise<void> {
+  if (!rateLimiter.canProceed()) {
+    log(`WARN: Rate limit exceeded, dropping Telegram voice message ${messageId}`);
+    state.telegramLastUpdateId = updateId;
+    writeDaemonState(state);
+    state.errors++;
+    return;
+  }
+
+  // AT-MOST-ONCE: persist offset BEFORE the download
+  state.telegramLastUpdateId = updateId;
+  writeDaemonState(state);
+
+  const label = `Voice message ${messageId}`;
+  if ((media.duration ?? 0) > VOICE_MAX_SECONDS) {
+    log(`${label} dropped: longer than ${VOICE_MAX_SECONDS} seconds`);
+    return;
+  }
+  if ((media.file_size ?? 0) > VOICE_MAX_BYTES) {
+    log(`${label} dropped: larger than 20 MB`);
+    return;
+  }
+
+  const workDir = mkdtempSync(join(tmpdir(), "omc-voice-telegram-"));
+  try {
+    const oggPath = join(workDir, "voice.oga");
+    const wavPath = join(workDir, "voice.wav");
+    await downloadTelegramFile(config.telegramBotToken ?? "", media.file_id, oggPath);
+    // -t caps the WAV at the limit the duration check enforces, so a file that understates its duration cannot grow past it.
+    await runFfmpeg(["-i", oggPath, "-t", String(VOICE_MAX_SECONDS), "-ar", "16000", "-ac", "1", wavPath]);
+    const transcript = await transcribe(wavPath);
+    if (transcript.text === "") {
+      log(`${label} produced no text; nothing injected`);
+      return;
+    }
+    const success = await injectReply(
+      mapping.tmuxPaneId,
+      `[voice] ${transcript.text}`,
+      "telegram",
+      config,
+      mapping,
+    );
+    if (success) {
+      state.messagesInjected++;
+      state.voiceOrigin = { at: new Date().toISOString(), sessionId: mapping.sessionId };
+      writeDaemonState(state);
+      await acknowledgeTelegramInjection(config, messageId, `[voice] ${transcript.text}`);
+    } else {
+      state.errors++;
+    }
+  } catch (error) {
+    log(`${label} dropped: ${error instanceof Error ? error.message : String(error)}`);
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
   }
 }
 
@@ -2579,8 +2712,35 @@ export async function recordDaemonStartIdentity(
 /**
  * Main daemon polling loop
  */
+/**
+ * Starts the Discord voice channel when both switches are on and a bot token is set. Resolves with the session, or with
+ * null when the channel stays off or fails to start. A start failure is logged and never ends the poll loop. The
+ * channel's own log lines (speech recognition, /vc) go to the same log, not to the stderr of the detached daemon.
+ */
+export async function startDiscordVoiceChannel(
+  discordBotToken: string | undefined,
+  authorizedDiscordUserIds: string[],
+  env: NodeJS.ProcessEnv,
+  logMessage: (message: string) => void,
+): Promise<DiscordVoiceSession | null> {
+  if (!discordBotToken || env.OMC_MEETINGS !== "1" || env.OMC_DISCORD_VOICE !== "1") return null;
+  try {
+    const { discordVoiceEnabled, discordVoiceConfigFromEnv, productionDeps, startDiscordVoice } = await import("../meetings/discord-voice.js");
+    if (!discordVoiceEnabled()) return null;
+    return await startDiscordVoice(discordVoiceConfigFromEnv(env, authorizedDiscordUserIds, discordBotToken), {
+      ...productionDeps(),
+      log: (message: string) => logMessage(redactTokens(message)),
+    });
+  } catch (e: unknown) {
+    logMessage(`WARN: Discord voice channel not started: ${redactTokens(e instanceof Error ? e.message : String(e))}`);
+    return null;
+  }
+}
+
 async function pollLoop(): Promise<void> {
   log("Reply listener daemon starting poll loop");
+  // The daemon is long-lived: the helper gets its configured timeout, not the 1 s hook budget.
+  loadSecretsHelper(Number.POSITIVE_INFINITY);
   const agentCredentials = takeAgentCredentials();
 
   const config = await buildDaemonConfig();
@@ -2596,6 +2756,12 @@ async function pollLoop(): Promise<void> {
 
   const rateLimiter = new RateLimiter(config.rateLimitPerMinute);
   let lastPruneAt = Date.now();
+
+  // Discord voice channel (/vc, transcript). Not awaited: the gateway connect must not hold the poll loop.
+  startDiscordVoiceChannel(config.discordBotToken, config.authorizedDiscordUserIds, process.env, log).then((session) => {
+    discordVoice = session;
+    if (session) log("Discord voice channel started");
+  });
 
   // Start Slack Socket Mode listener if configured
   let slackSocket: import("./slack-socket.js").SlackSocketClient | null = null;
@@ -2773,6 +2939,8 @@ async function pollLoop(): Promise<void> {
     adapterAbort.abort();
     log("Shutdown signal received");
     state.isRunning = false;
+    discordVoice?.stop();
+    discordVoice = null;
     if (slackSocket) {
       slackSocket.stop();
       slackSocket = null;

@@ -345,6 +345,29 @@ describe("a routed message is accepted only when its conversation's activation i
   });
 });
 
+describe("a message on a route whose session has no pane is accepted by no route", () => {
+  useFakeChatEnv();
+  let config: ReplyListenerDaemonConfig;
+  const state = { errors: 0, messagesInjected: 0 } as unknown as ReplyListenerState;
+
+  // No registry entry names a pane for session s-route-no-pane: the route covers the message and has no pane.
+  beforeAll(() => {
+    registerFakeChat();
+    config = {
+      routes: parseReplyRoutes([
+        { platform: FAKE_ID, chat: "room-2", target: { session: "s-route-no-pane" }, allowFrom: ["42"], activation: "always" },
+      ]),
+    } as unknown as ReplyListenerDaemonConfig;
+  });
+
+  it("the adapter gets accepted: false, so no waiting entry is made for the message", async () => {
+    const deliver = startDaemonInbound(config, state);
+    await expect(deliver(fakeMessage({ chat: "room-2", messageId: "route-3", text: "no pane here" }))).resolves.toEqual({
+      accepted: false,
+    });
+  });
+});
+
 describe("a message is remembered once its action ends without a failure, and a failed one is tried again", () => {
   useFakeChatEnv();
   const config = { includePrefix: false, maxMessageLength: 500 } as unknown as ReplyListenerDaemonConfig;
