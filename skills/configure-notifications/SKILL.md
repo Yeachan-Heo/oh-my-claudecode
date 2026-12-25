@@ -150,14 +150,27 @@ Default selection: session-end + ask-user-question.
 
 ### Step 7: Write Configuration
 
-Read the existing config, merge the new Telegram settings, and write back. The new config is built in a temp file next to the original and moved over it only when jq produced valid, non-empty JSON. On any failure the original file is left unchanged.
+Read the existing config, merge the new Telegram settings, and write back. A symlinked config is followed, so the link stays and its target is replaced. The new config is built in a temp file next to that target and moved over it only when jq produced valid, non-empty JSON. On any failure the original file is left unchanged.
 
 ```bash
 CONFIG_FILE="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/.omc-config.json"
 mkdir -p "$(dirname "$CONFIG_FILE")"
 
-if [ -s "$CONFIG_FILE" ]; then
-  EXISTING=$(cat "$CONFIG_FILE")
+# Follow a symlinked config (for example a dotfiles link): the link stays and its target gets the new content.
+# At most 40 hops, so a symlink loop cannot hang the block.
+TARGET_FILE="$CONFIG_FILE"
+HOPS=0
+while [ -L "$TARGET_FILE" ] && [ "$HOPS" -lt 40 ]; do
+  LINK_TARGET=$(readlink "$TARGET_FILE")
+  case "$LINK_TARGET" in
+    /*) TARGET_FILE="$LINK_TARGET" ;;
+    *) TARGET_FILE="$(dirname "$TARGET_FILE")/$LINK_TARGET" ;;
+  esac
+  HOPS=$((HOPS + 1))
+done
+
+if [ -s "$TARGET_FILE" ]; then
+  EXISTING=$(cat "$TARGET_FILE")
 else
   EXISTING='{}'
 fi
@@ -165,7 +178,7 @@ fi
 # BOT_TOKEN, CHAT_ID, PARSE_MODE are collected from user
 # EVENTS_JSON maps each event from Step 6 to true (selected) or false (not selected),
 # e.g. '{"session-end": true, "ask-user-question": true, "session-start": false}'
-TMP_FILE=$(mktemp "${CONFIG_FILE}.XXXXXX") && chmod 600 "$TMP_FILE"
+TMP_FILE=$(mktemp "${TARGET_FILE}.XXXXXX") && chmod 600 "$TMP_FILE"
 if echo "$EXISTING" | jq \
   --arg token "$BOT_TOKEN" \
   --arg chatId "$CHAT_ID" \
@@ -181,8 +194,8 @@ if echo "$EXISTING" | jq \
    } |
    .notifications.events = (.notifications.events // {}) |
    reduce ($events | to_entries[]) as $e (.; .notifications.events[$e.key].enabled = $e.value)' > "$TMP_FILE" \
-  && [ -s "$TMP_FILE" ] && jq empty "$TMP_FILE" 2>/dev/null; then
-  mv "$TMP_FILE" "$CONFIG_FILE"
+  && [ -s "$TMP_FILE" ] && jq empty "$TMP_FILE" 2>/dev/null && [ ! -L "$TARGET_FILE" ]; then
+  mv "$TMP_FILE" "$TARGET_FILE"
   echo "Config saved to $CONFIG_FILE"
 else
   rm -f "$TMP_FILE"
@@ -401,7 +414,7 @@ Use AskUserQuestion:
 
 ### Step 7: Write Configuration
 
-Read the existing config, merge the new Discord settings, and write back. The new config is built in a temp file next to the original and moved over it only when jq produced valid, non-empty JSON. On any failure the original file is left unchanged.
+Read the existing config, merge the new Discord settings, and write back. A symlinked config is followed, so the link stays and its target is replaced. The new config is built in a temp file next to that target and moved over it only when jq produced valid, non-empty JSON. On any failure the original file is left unchanged.
 
 #### For Webhook method:
 
@@ -411,15 +424,28 @@ Build the notifications object with the collected values and merge into `.omc-co
 CONFIG_FILE="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/.omc-config.json"
 mkdir -p "$(dirname "$CONFIG_FILE")"
 
-if [ -s "$CONFIG_FILE" ]; then
-  EXISTING=$(cat "$CONFIG_FILE")
+# Follow a symlinked config (for example a dotfiles link): the link stays and its target gets the new content.
+# At most 40 hops, so a symlink loop cannot hang the block.
+TARGET_FILE="$CONFIG_FILE"
+HOPS=0
+while [ -L "$TARGET_FILE" ] && [ "$HOPS" -lt 40 ]; do
+  LINK_TARGET=$(readlink "$TARGET_FILE")
+  case "$LINK_TARGET" in
+    /*) TARGET_FILE="$LINK_TARGET" ;;
+    *) TARGET_FILE="$(dirname "$TARGET_FILE")/$LINK_TARGET" ;;
+  esac
+  HOPS=$((HOPS + 1))
+done
+
+if [ -s "$TARGET_FILE" ]; then
+  EXISTING=$(cat "$TARGET_FILE")
 else
   EXISTING='{}'
 fi
 
 # WEBHOOK_URL, MENTION, USERNAME are collected from user
 # EVENTS_JSON maps each event from Step 6 to true (selected) or false (not selected)
-TMP_FILE=$(mktemp "${CONFIG_FILE}.XXXXXX") && chmod 600 "$TMP_FILE"
+TMP_FILE=$(mktemp "${TARGET_FILE}.XXXXXX") && chmod 600 "$TMP_FILE"
 if echo "$EXISTING" | jq \
   --arg url "$WEBHOOK_URL" \
   --arg mention "$MENTION" \
@@ -435,8 +461,8 @@ if echo "$EXISTING" | jq \
    } |
    .notifications.events = (.notifications.events // {}) |
    reduce ($events | to_entries[]) as $e (.; .notifications.events[$e.key].enabled = $e.value)' > "$TMP_FILE" \
-  && [ -s "$TMP_FILE" ] && jq empty "$TMP_FILE" 2>/dev/null; then
-  mv "$TMP_FILE" "$CONFIG_FILE"
+  && [ -s "$TMP_FILE" ] && jq empty "$TMP_FILE" 2>/dev/null && [ ! -L "$TARGET_FILE" ]; then
+  mv "$TMP_FILE" "$TARGET_FILE"
   echo "Config saved to $CONFIG_FILE"
 else
   rm -f "$TMP_FILE"
@@ -450,15 +476,28 @@ fi
 CONFIG_FILE="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/.omc-config.json"
 mkdir -p "$(dirname "$CONFIG_FILE")"
 
-if [ -s "$CONFIG_FILE" ]; then
-  EXISTING=$(cat "$CONFIG_FILE")
+# Follow a symlinked config (for example a dotfiles link): the link stays and its target gets the new content.
+# At most 40 hops, so a symlink loop cannot hang the block.
+TARGET_FILE="$CONFIG_FILE"
+HOPS=0
+while [ -L "$TARGET_FILE" ] && [ "$HOPS" -lt 40 ]; do
+  LINK_TARGET=$(readlink "$TARGET_FILE")
+  case "$LINK_TARGET" in
+    /*) TARGET_FILE="$LINK_TARGET" ;;
+    *) TARGET_FILE="$(dirname "$TARGET_FILE")/$LINK_TARGET" ;;
+  esac
+  HOPS=$((HOPS + 1))
+done
+
+if [ -s "$TARGET_FILE" ]; then
+  EXISTING=$(cat "$TARGET_FILE")
 else
   EXISTING='{}'
 fi
 
 # BOT_TOKEN, CHANNEL_ID, MENTION are collected from user
 # EVENTS_JSON maps each event from Step 6 to true (selected) or false (not selected)
-TMP_FILE=$(mktemp "${CONFIG_FILE}.XXXXXX") && chmod 600 "$TMP_FILE"
+TMP_FILE=$(mktemp "${TARGET_FILE}.XXXXXX") && chmod 600 "$TMP_FILE"
 if echo "$EXISTING" | jq \
   --arg token "$BOT_TOKEN" \
   --arg channel "$CHANNEL_ID" \
@@ -474,8 +513,8 @@ if echo "$EXISTING" | jq \
    } |
    .notifications.events = (.notifications.events // {}) |
    reduce ($events | to_entries[]) as $e (.; .notifications.events[$e.key].enabled = $e.value)' > "$TMP_FILE" \
-  && [ -s "$TMP_FILE" ] && jq empty "$TMP_FILE" 2>/dev/null; then
-  mv "$TMP_FILE" "$CONFIG_FILE"
+  && [ -s "$TMP_FILE" ] && jq empty "$TMP_FILE" 2>/dev/null && [ ! -L "$TARGET_FILE" ]; then
+  mv "$TMP_FILE" "$TARGET_FILE"
   echo "Config saved to $CONFIG_FILE"
 else
   rm -f "$TMP_FILE"
@@ -682,14 +721,27 @@ Use AskUserQuestion:
 
 ### Step 8: Write Configuration
 
-Read the existing config, merge the new Slack settings, and write back. The new config is built in a temp file next to the original and moved over it only when jq produced valid, non-empty JSON. On any failure the original file is left unchanged.
+Read the existing config, merge the new Slack settings, and write back. A symlinked config is followed, so the link stays and its target is replaced. The new config is built in a temp file next to that target and moved over it only when jq produced valid, non-empty JSON. On any failure the original file is left unchanged.
 
 ```bash
 CONFIG_FILE="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/.omc-config.json"
 mkdir -p "$(dirname "$CONFIG_FILE")"
 
-if [ -s "$CONFIG_FILE" ]; then
-  EXISTING=$(cat "$CONFIG_FILE")
+# Follow a symlinked config (for example a dotfiles link): the link stays and its target gets the new content.
+# At most 40 hops, so a symlink loop cannot hang the block.
+TARGET_FILE="$CONFIG_FILE"
+HOPS=0
+while [ -L "$TARGET_FILE" ] && [ "$HOPS" -lt 40 ]; do
+  LINK_TARGET=$(readlink "$TARGET_FILE")
+  case "$LINK_TARGET" in
+    /*) TARGET_FILE="$LINK_TARGET" ;;
+    *) TARGET_FILE="$(dirname "$TARGET_FILE")/$LINK_TARGET" ;;
+  esac
+  HOPS=$((HOPS + 1))
+done
+
+if [ -s "$TARGET_FILE" ]; then
+  EXISTING=$(cat "$TARGET_FILE")
 else
   EXISTING='{}'
 fi
@@ -697,7 +749,7 @@ fi
 # WEBHOOK_URL, MENTION, USERNAME, CHANNEL are collected from user
 # EVENTS_JSON maps each event from Step 6 to true (selected) or false (not selected),
 # e.g. '{"session-end": true, "ask-user-question": true, "session-start": false}'
-TMP_FILE=$(mktemp "${CONFIG_FILE}.XXXXXX") && chmod 600 "$TMP_FILE"
+TMP_FILE=$(mktemp "${TARGET_FILE}.XXXXXX") && chmod 600 "$TMP_FILE"
 if echo "$EXISTING" | jq \
   --arg url "$WEBHOOK_URL" \
   --arg mention "$MENTION" \
@@ -715,8 +767,8 @@ if echo "$EXISTING" | jq \
    } |
    .notifications.events = (.notifications.events // {}) |
    reduce ($events | to_entries[]) as $e (.; .notifications.events[$e.key].enabled = $e.value)' > "$TMP_FILE" \
-  && [ -s "$TMP_FILE" ] && jq empty "$TMP_FILE" 2>/dev/null; then
-  mv "$TMP_FILE" "$CONFIG_FILE"
+  && [ -s "$TMP_FILE" ] && jq empty "$TMP_FILE" 2>/dev/null && [ ! -L "$TARGET_FILE" ]; then
+  mv "$TMP_FILE" "$TARGET_FILE"
   echo "Config saved to $CONFIG_FILE"
 else
   rm -f "$TMP_FILE"

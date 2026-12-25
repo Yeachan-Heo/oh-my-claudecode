@@ -7,7 +7,18 @@
 
 import { describe, it, expect } from 'vitest';
 import { spawnSync } from 'child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from 'fs';
+import {
+  chmodSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  readlinkSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 
@@ -26,7 +37,7 @@ function extractWriteBlocks(): string[] {
       if (/^```bash\b/.test(line.trim())) current = [];
     } else if (line.trim() === '```') {
       const body = current.join('\n');
-      if (body.includes('mv "$TMP_FILE" "$CONFIG_FILE"')) blocks.push(body);
+      if (body.includes('TMP_FILE=$(mktemp')) blocks.push(body);
       current = null;
     } else {
       current.push(line);
@@ -149,6 +160,45 @@ describe.skipIf(!hasBash || !hasJq)('configure-notifications config write blocks
 
       expect(result.stdout).toContain('Config NOT saved');
       expect(readFileSync(sandbox.configFile, 'utf-8')).toBe(original);
+      expect(readdirSync(sandbox.configDir)).toEqual(['.omc-config.json']);
+    },
+  );
+
+  it.each(PLATFORM_KEYS.map((key, index) => [key, index] as const))(
+    '%s block: a symlinked config keeps the link and replaces its target',
+    (key, index) => {
+      const sandbox = makeSandbox();
+      const dotfiles = join(sandbox.root, 'dotfiles');
+      mkdirSync(dotfiles);
+      const target = join(dotfiles, 'omc-config.json');
+      writeFileSync(target, JSON.stringify({ custom: 'keep' }));
+      symlinkSync('../dotfiles/omc-config.json', sandbox.configFile);
+
+      const result = runBlock(index, sandbox);
+
+      expect(result.status).toBe(0);
+      expect(result.stdout).toContain('Config saved');
+      expect(lstatSync(sandbox.configFile).isSymbolicLink()).toBe(true);
+      expect(readlinkSync(sandbox.configFile)).toBe('../dotfiles/omc-config.json');
+      const config = JSON.parse(readFileSync(target, 'utf-8'));
+      expect(config.custom).toBe('keep');
+      expect(config.notifications[key].enabled).toBe(true);
+      expect(statSync(target).mode & 0o777).toBe(0o600);
+      expect(readdirSync(dotfiles)).toEqual(['omc-config.json']);
+      expect(readdirSync(sandbox.configDir)).toEqual(['.omc-config.json']);
+    },
+  );
+
+  it.each(PLATFORM_KEYS.map((_key, index) => [_key, index] as const))(
+    '%s block: a symlink loop is reported and the link is left in place',
+    (_key, index) => {
+      const sandbox = makeSandbox();
+      symlinkSync('.omc-config.json', sandbox.configFile);
+
+      const result = runBlock(index, sandbox);
+
+      expect(result.stdout).toContain('Config NOT saved');
+      expect(lstatSync(sandbox.configFile).isSymbolicLink()).toBe(true);
       expect(readdirSync(sandbox.configDir)).toEqual(['.omc-config.json']);
     },
   );
