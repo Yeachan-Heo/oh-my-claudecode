@@ -990,7 +990,14 @@ describe('auto check: entries, worktrees, documentation files, setup answers', (
     expect(Object.values(repos())).toEqual([{ maxFixRounds: 1, test: ['npm', 'test'] }]);
     expect(save({ test: null }).status).toBe(0);
     expect(Object.values(repos())).toEqual([{ maxFixRounds: 1 }]);
+    // maxFixRounds is not named by the answer, so the entry keeps it and stays.
     expect(save({ preset: null, test: null }).status).toBe(0);
-    expect(repos()).toEqual({});
+    expect(Object.values(repos())).toEqual([{ maxFixRounds: 1 }]);
+    // An entry left without fields is removed.
+    const other = tmp('ac-save-');
+    writeFileSync(cfg, JSON.stringify({ autoCheck: { repos: { [repo]: { maxFixRounds: 1 }, [other]: { preset: 'eslint' } } } }));
+    const saveFrom = (cwd: string, answer: unknown) => spawnSync(process.execPath, [SCRIPT, 'save'], { cwd, env: { ...process.env, CLAUDE_CONFIG_DIR: configDir }, input: JSON.stringify(answer), encoding: 'utf-8' });
+    expect(saveFrom(other, { preset: null }).status).toBe(0);
+    expect(Object.keys(repos())).toEqual([repo]);
   });
 });
