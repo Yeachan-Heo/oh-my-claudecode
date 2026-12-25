@@ -75,14 +75,15 @@ describe.skipIf(!MUST_LOAD_NODE_SQLITE)('node:sqlite fallback (Node 22+)', () =>
     await loadWithoutBetterSqlite3();
     const { openFtsDatabase } = await import('../lib/fts-store.js');
     tempDir = mkdtempSync(join(tmpdir(), 'omc-sqlite-fallback-'));
-    const db = openFtsDatabase(join(tempDir, 'fts.db'), 'DELETE');
+    const fts = openFtsDatabase(join(tempDir, 'fts.db'), 'DELETE');
+    const db = fts.db;
     try {
       db.exec("CREATE VIRTUAL TABLE docs USING fts5(text, tokenize = 'trigram')");
       db.prepare('INSERT INTO docs (text) VALUES (?)').run('sqlite fallback phrase');
       const rows = db.prepare('SELECT text FROM docs WHERE docs MATCH ?').all('fallback');
       expect(rows).toEqual([{ text: 'sqlite fallback phrase' }]);
     } finally {
-      db.close();
+      fts.close();
     }
   });
 
