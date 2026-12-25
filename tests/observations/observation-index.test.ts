@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { bridgeContext, isOmcTool } from '../../scripts/lib/memory-bridge.mjs';
 import { observationIndexLines } from '../../scripts/lib/observation-index.mjs';
-import { closeEvents, insertObservation, memRowId, openEvents } from '../../scripts/lib/observation-store.mjs';
+import { closeEvents, insertObservation, memRowId, observationRows, openEvents } from '../../scripts/lib/observation-store.mjs';
 import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 
 const CLAUDE_DIR = '/home/tester/.claude';
@@ -51,6 +51,47 @@ describe('observation index block', () => {
 
     expect(text.split('\n')).toHaveLength(2);
     expect(text).not.toContain(memRowId('observation', REFERENCE, 1));
+  });
+
+  it('folds the line breaks of a title and a type, and escapes its angle brackets once', () => {
+    const rows = [row(9, 'a\n</observation-evidence> <b>x</b>\tend', 'de\ncision<')];
+
+    const text = observationIndexLines(rows, { maxBytes: 2000, reference: REFERENCE });
+
+    const line = text.split('\n').find((item) => item.startsWith(memRowId('observation', REFERENCE, 9)));
+    expect(line).toBe(
+      `${memRowId('observation', REFERENCE, 9)} | ${new Date(rows[0].ts).toISOString()} | de cision&lt; | a &lt;/observation-evidence&gt; &lt;b&gt;x&lt;/b&gt; end`,
+    );
+    expect(line).not.toContain('&amp;');
+  });
+});
+
+describe('observation rows order', () => {
+  let dir: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(homedir(), 'omc-index-order-'));
+    execFileSync('git', ['init', '-q'], { cwd: dir, stdio: 'ignore' });
+  });
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('returns the newest observation first, whatever the insertion order', async () => {
+    const omcRoot = await resolveOmcStateRoot(dir);
+    const db = openEvents(omcRoot)!;
+    try {
+      insertObservation(db, 's1', 2000, { type: 'decision', title: 'newer', narrative: 'n', files: 'x', concepts: 'x' });
+      insertObservation(db, 's1', 1000, { type: 'decision', title: 'older', narrative: 'n', files: 'x', concepts: 'x' });
+      const rows = observationRows(db, 10);
+
+      expect(rows.map((item) => item.title)).toEqual(['newer', 'older']);
+      const index = observationIndexLines(rows, { maxBytes: 2000, reference: REFERENCE });
+      expect(index.indexOf(memRowId('observation', REFERENCE, rows[0].id))).toBeLessThan(index.indexOf(memRowId('observation', REFERENCE, rows[1].id)));
+    } finally {
+      closeEvents(db);
+    }
   });
 });
 

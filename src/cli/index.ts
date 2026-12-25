@@ -2041,11 +2041,6 @@ memorySkillsCmd
     process.exit(runAutoMemoryCommand(['skills', 'list']));
   });
 
-registerMemoryCorpusCommand(memoryCmd);
-registerMemoryModeCommand(memoryCmd);
-registerMemoryBundleCommands(memoryCmd);
-registerMemoryBackupCommands(memoryCmd);
-
 memorySkillsCmd
   .command('promote <name>')
   .description('Move a skill draft into .omc/skills of this project')
@@ -2055,6 +2050,11 @@ memorySkillsCmd
     if (options.force) args.push('--force');
     process.exit(runAutoMemoryCommand(args));
   });
+
+registerMemoryCorpusCommand(memoryCmd);
+registerMemoryModeCommand(memoryCmd);
+registerMemoryBundleCommands(memoryCmd);
+registerMemoryBackupCommands(memoryCmd);
 
 /**
  * Offline tuners (off by default): switch, run, review of the corrections and revert.

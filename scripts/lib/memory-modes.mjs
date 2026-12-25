@@ -16,9 +16,19 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getOmcConfigDir } from './config-dir.mjs';
-import { projectOwnOmcPath, resolveOmcStateRoot } from './state-root.mjs';
+import { projectOmcDir, resolveOmcStateRoot } from './state-root.mjs';
 
-const BUILTIN_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'templates', 'memory-modes');
+// The bundled templates sit at the package root: two folders above scripts/lib, one above the bridge/cli.cjs bundle. The folders
+// from `start` upwards are searched. Without a match the path under `start` is returned, so a missing template fails where it is read.
+export function findBundledModesDir(start) {
+  for (let dir = start; ; dir = dirname(dir)) {
+    const candidate = join(dir, 'templates', 'memory-modes');
+    if (existsSync(candidate)) return candidate;
+    if (dirname(dir) === dir) return join(start, '..', '..', 'templates', 'memory-modes');
+  }
+}
+
+const BUILTIN_DIR = findBundledModesDir(dirname(fileURLToPath(import.meta.url)));
 const LANGUAGES = 'languages';
 const DEFAULT_MODE = 'code';
 const MODE_ID = /^[a-z0-9]+(?:-[a-z0-9]+)*(?:--[a-z0-9]+(?:-[a-z0-9]+)*)*$/;
@@ -110,7 +120,7 @@ function projectModeId(cwd, log) {
   const home = resolve(homedir());
   for (const dir of projectDirs(cwd)) {
     if (resolve(dir) === home) continue;
-    const file = projectOwnOmcPath(dir, 'memory-mode.json');
+    const file = join(projectOmcDir(dir), 'memory-mode.json');
     if (!existsSync(file)) continue;
     let parsed;
     try {

@@ -73,6 +73,7 @@ export interface HookNotificationConfig {
     "github-status"?: HookEventConfig;
     "ws-event"?: HookEventConfig;
     "deploy-drift"?: HookEventConfig;
+    "script-message"?: HookEventConfig;
   };
   /** Global default template (fallback when event has no template) */
   defaultTemplate?: string;

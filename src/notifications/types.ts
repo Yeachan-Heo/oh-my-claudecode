@@ -29,7 +29,8 @@ export type NotificationEvent =
   | "github-run"
   | "github-status"
   | "ws-event"
-  | "deploy-drift";
+  | "deploy-drift"
+  | "script-message";
 
 /** Notification platform id: a built-in platform or an adapter registered under platforms/ */
 export type NotificationPlatform = string;
@@ -97,6 +98,8 @@ export interface SlackBotNotificationConfig {
   channelId?: string;
   /** Optional mention to prepend to messages */
   mention?: string;
+  /** Longest text in one Slack message, read only when OMC_CHANNEL_MEDIA=1; at least 1000 (default 8000) */
+  textChunkLimit?: number;
 }
 
 /** Feishu / Lark bot configuration (app credentials, one group chat; enabled only with OMC_FEISHU=1) */
@@ -215,7 +218,8 @@ export interface NotificationConfig {
     "github-run"?: EventNotificationConfig;
     "github-status"?: EventNotificationConfig;
     "ws-event"?: EventNotificationConfig;
-    "deploy-drift"?: EventNotificationConfig;
+    "deploy-drift"?: EventNotificationConfig
+    "script-message"?: EventNotificationConfig;
   };
 }
 
@@ -302,6 +306,8 @@ export interface NotificationResult {
   platform: NotificationPlatform;
   success: boolean;
   error?: string;
+  /** Every message id of a split message that went out, set by the chunked senders; a partial result keeps the sent parts. */
+  messageIds?: string[];
   messageId?: string; // NEW: platform message ID for reply correlation
   /** Chat thread the message started, where the platform has one: a reply in that thread replies to the message. */
   threadId?: string;
@@ -330,8 +336,12 @@ export interface ReplyConfig {
   authorizedDiscordUserIds: string[];
   /** Authorized Slack user IDs (empty = all channel users allowed) */
   authorizedSlackUserIds: string[];
+  /** Largest inbound file in megabytes, read only when OMC_CHANNEL_MEDIA=1 (default 20) */
+  mediaMaxMb?: number;
   /** Chat routes for messages that are not replies (read only when OMC_REPLY_ROUTES=1) */
   routes?: ReplyRoute[];
+  /** Rooms (platform:chat): recorded for room_events, never injected; read only when OMC_ROOM_EVENTS=1 and OMC_REPLY_ROUTES=1 */
+  rooms?: string[];
   /** X mention adapter; undefined unless notifications.reply.x.enabled is true */
   x?: XReplyConfig;
 }
@@ -385,4 +395,6 @@ export interface ReplyRoute {
   historyLimit: number;
   /** Maximum length of one injected text */
   maxInjectChars: number;
+  /** auto: injected as the route says; message_tool: a room, recorded for room_events and never injected */
+  visibleReplies?: "auto" | "message_tool";
 }

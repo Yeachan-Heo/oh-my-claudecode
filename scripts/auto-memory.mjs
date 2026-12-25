@@ -242,7 +242,7 @@ export function skillDraft({ name, body }) {
 
 // Phase 2: one call over all extracts. Writes the summary (cut to SUMMARY_CHARS at a line boundary), the index MEMORY.md and the
 // skill drafts into skills/ of the store. Drafts are never written into the project: they stay inert until promoted.
-async function summarize(env, dir, report, mode, holdFile) {
+async function summarize(env, dir, report, holdFile, mode) {
   const rawDir = join(dir, 'raw');
   const extracts = readdirSync(rawDir)
     .filter((name) => name.endsWith('.md'))
@@ -287,7 +287,7 @@ function isSessionVerdict(error) {
 // fails with a retriable error is charged to its session when the endpoint answered and no single request of the pass failed just before it. A failed shared request is not counted.
 // Otherwise the pass stops here and the id of that session is returned: nothing is charged, and the next pass starts with another session.
 // Throws for every other failure; the answers written before stay in `answers`.
-async function extractAnswers(env, batch, holdFile, mode, answers, failures, pass) {
+async function extractAnswers(env, batch, holdFile, answers, failures, pass, mode) {
   if (batch.length > 1) {
     let shared = null;
     try {
@@ -373,7 +373,7 @@ export async function runRebuild({ project, env = process.env, now = Date.now(),
   if (!acquireLease(dir, owner, now)) return { status: 'busy' };
   try {
     const mode = explicitMode(await resolveMode({ cwd: project, env }));
-    return await rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, owner, mode, holdFile: join(omcRoot, 'state', 'endpoint-hold.json') });
+    return await rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, owner, holdFile: join(omcRoot, 'state', 'endpoint-hold.json'), mode });
   } finally {
     releaseLease(dir, owner);
   }
@@ -390,7 +390,7 @@ const attemptsOf = (jobs, session) => (jobs[session.sid]?.mtimeMs === session.mt
 // Phase 1 reads at most `limit` sessions that are not in the registry yet, in batches of the backend's batch size. Phase 2 runs
 // when phase 1 wrote an extract, or when the summary is missing or older than the newest extract (a failed summary call is then
 // retried by the next rebuild). A failed claude call, or an endpoint failure that no session of the pass got past, ends the pass.
-async function rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, owner, mode, holdFile }) {
+async function rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, owner, holdFile, mode }) {
   const jobs = readJobs(dir);
   const transcripts = projectTranscriptDir(memoryRoot);
   const quota = Math.min(Math.max(1, limit), MAX_SESSIONS_PER_RUN);
@@ -443,7 +443,7 @@ async function rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, 
     // A lease lost to another process stops the run: nothing more is read or written for this store.
     if (!renewLease(dir, owner)) return report;
     try {
-      stalled = await extractAnswers(env, batch, holdFile, mode, answers, failures, pass);
+      stalled = await extractAnswers(env, batch, holdFile, answers, failures, pass, mode);
     } catch (error) {
       failure = error;
     }
@@ -517,7 +517,7 @@ async function rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, 
   }
   if (report.extracted > 0 || (!report.unavailable && summaryIsStale(dir))) {
     if (!renewLease(dir, owner)) return report;
-    await summarize(env, dir, report, mode, holdFile);
+    await summarize(env, dir, report, holdFile, mode);
   }
   return report;
 }

@@ -6,6 +6,7 @@
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { offRecordMarkedSync } from './off-record-gate.mjs';
+import { stripPrivate } from './private-tags.mjs';
 import {
   appendEvent,
   closeEvents,
@@ -16,6 +17,7 @@ import {
   RESULT_TAIL_CHARS,
   sanitizeText,
 } from './observation-store.mjs';
+import { loadSecretLiterals, maskStoredSecretsIn } from './secret-literals.mjs';
 
 const PATH_FIELDS = ['file_path', 'path', 'notebook_path'];
 
@@ -27,14 +29,21 @@ function responseText(response) {
   if (typeof response.stdout === 'string' || typeof response.stderr === 'string') {
     return [response.stdout, response.stderr].filter((part) => typeof part === 'string' && part !== '').join('\n');
   }
+  // A Grep response carries its matches as a string; a Read response carries the file text in file.content.
+  if (typeof response.content === 'string') return response.content;
+  if (typeof response.file?.content === 'string') return response.file.content;
   if (Array.isArray(response.content)) {
     return response.content.filter((block) => block?.type === 'text' && typeof block.text === 'string').map((block) => block.text).join('\n');
   }
   return JSON.stringify(response);
 }
 
-/** The row of one tool call from the hook payload, or null for a payload without a tool name or a session. */
-export function eventFromPayload(payload, now = Date.now()) {
+/**
+ * The row of one tool call from the hook payload, or null for a payload without a tool name or a session. `secrets` holds the stored
+ * secret literals (loadSecretLiterals). While the secret store cannot be read, the row keeps the tool, the session, the time and the
+ * exit code, and no text.
+ */
+export function eventFromPayload(payload, now = Date.now(), secrets = loadSecretLiterals()) {
   if (!payload || typeof payload !== 'object' || typeof payload.tool_name !== 'string' || payload.tool_name === '') return null;
   const session = typeof payload.session_id === 'string' ? payload.session_id : '';
   if (session === '') return null;
@@ -43,14 +52,20 @@ export function eventFromPayload(payload, now = Date.now()) {
   const response = payload.tool_response;
   // Only a response that carries an integer exit code has one (Bash responses do not).
   const code = response && typeof response === 'object' ? (response.exit_code ?? response.exitCode) : undefined;
-  const text = responseText(response).slice(-RESULT_READ_CHARS);
+  const exitCode = Number.isInteger(code) ? code : null;
+  if (secrets.notice !== '') return { session, ts: now, tool: payload.tool_name, paths: null, command: null, exit_code: exitCode, result_tail: '' };
+  // Each field is masked with the stored secret literals over its whole text, before it is cut: a value that straddles a cut is then
+  // masked as a whole. Private blocks are removed from the whole result text first: a block that starts before the read window would
+  // leave its tail behind.
+  const literals = secrets.literals;
+  const text = maskStoredSecretsIn(stripPrivate(responseText(response)), literals).slice(-RESULT_READ_CHARS);
   return {
     session,
     ts: now,
     tool: payload.tool_name,
-    paths: paths.length > 0 ? sanitizeText(paths.join('\n')) : null,
-    command: typeof input.command === 'string' ? sanitizeText(input.command).slice(0, COMMAND_CHARS) : null,
-    exit_code: Number.isInteger(code) ? code : null,
+    paths: paths.length > 0 ? sanitizeText(maskStoredSecretsIn(paths.join('\n'), literals)) : null,
+    command: typeof input.command === 'string' ? sanitizeText(maskStoredSecretsIn(input.command, literals)).slice(0, COMMAND_CHARS) : null,
+    exit_code: exitCode,
     result_tail: sanitizeText(text).slice(-RESULT_TAIL_CHARS),
   };
 }
