@@ -322,7 +322,7 @@ install_reference_skill() {
   mkdir -p "$(dirname "$SKILL_TARGET_PATH")"
   # Without OMC's marker the existing skill is the user's own: replace it only when it already matches the bundled copy.
   if [ -e "$SKILL_TARGET_PATH" ] && [ ! -e "$(dirname "$SKILL_TARGET_PATH")/.omc-managed" ] && ! cmp -s "$source" "$SKILL_TARGET_PATH"; then
-    echo "Warning: $(dirname "$SKILL_TARGET_PATH") is a user-managed entry; the bundled wiki skill was not installed. Remove or rename it to enable OMC's version."
+    echo "Warning: $(dirname "$SKILL_TARGET_PATH") has no OMC marker and differs from the bundled wiki skill, so it was kept as a user-managed entry. If it is an old OMC copy and not your own, remove or rename it and run setup again to get the current version."
     return 0
   fi
   cp "$source" "$SKILL_TARGET_PATH"

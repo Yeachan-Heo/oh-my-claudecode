@@ -1937,7 +1937,7 @@ function isCacheInstalledPluginRoot(root: string): boolean {
 function readPluginPayloadVersion(root: string): string | null {
   try {
     const version = (JSON.parse(readFileSync(join(root, 'package.json'), 'utf-8')) as { version?: unknown }).version;
-    if (typeof version === 'string') return version;
+    if (typeof version === 'string' && isComparableVersion(version)) return version;
   } catch {
     // An incomplete cache install has no package.json; its version directory still names the release.
   }
@@ -1985,7 +1985,7 @@ function resolveBestPluginSyncSource(targetRoots: string[], targetVersion: strin
     // A source of the repaired root's own version wins. A source of another version is used only when its version is comparable and newer than the repaired root, so a repair never downgrades it.
     const candidateVersion = readPluginPayloadVersion(candidate);
     const sameVersion = candidateVersion === targetVersion;
-    if (!sameVersion && (!isComparableVersion(candidateVersion) || compareVersions(candidateVersion, targetVersion) <= 0)) {
+    if (!sameVersion && (!isComparableVersion(targetVersion) || !isComparableVersion(candidateVersion) || compareVersions(candidateVersion, targetVersion) <= 0)) {
       continue;
     }
     const score = countPluginSyncPayloadEntries(candidate);
