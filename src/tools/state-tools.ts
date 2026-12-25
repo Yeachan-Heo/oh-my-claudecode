@@ -1329,14 +1329,18 @@ function specApprovalFields(path: unknown, root: string): { approved_spec_path: 
 }
 
 // Whether an active ralph write starts a new run, which then starts from zero. Any other ralph write is an update of the active run.
-// A new run is: a write naming another task_description than the run's; a write at iteration 1 after a later iteration; and, without
-// session_id, a write at iteration 1 whose task_description is not the run's (an anonymous start does not take an old run's owner).
+// Only an explicit `active: true` starts one, with a start marker: a prompt or task_description other than the run's (a field the write does
+// not name counts as other when it has no session_id; an anonymous start does not take an old run's owner), or iteration 1 after a later
+// iteration. With session_id a start also needs iteration 1, so the owner refining the task at a later iteration keeps the run and its fields.
 function startsNewRalphRun(current: Record<string, unknown>, next: Record<string, unknown>, hasSessionId: boolean): boolean {
-  if ((next.active ?? current.active) !== true) return false;
-  if (next.task_description !== undefined && current.task_description !== undefined && next.task_description !== current.task_description) return true;
-  if (next.iteration !== 1) return false;
-  if (typeof current.iteration === 'number' && current.iteration > 1) return true;
-  return !hasSessionId && next.task_description !== current.task_description;
+  if (next.active !== true) return false;
+  const differs = (key: 'prompt' | 'task_description'): boolean => next[key] !== undefined
+    ? next[key] !== current[key]
+    : !hasSessionId && current[key] !== undefined;
+  const otherRun = differs('prompt') || differs('task_description');
+  const restarted = next.iteration === 1 && typeof current.iteration === 'number' && current.iteration > 1;
+  if (hasSessionId) return next.iteration === 1 && (otherRun || restarted);
+  return otherRun || restarted;
 }
 
 export const stateWriteTool: ToolDefinition<{
@@ -1355,7 +1359,7 @@ export const stateWriteTool: ToolDefinition<{
   session_id: z.ZodOptional<z.ZodString>;
 }> = {
   name: 'state_write',
-  description: 'Write/update state for a specific mode. Creates the state file and directories if they do not exist. Common fields (active, iteration, phase, etc.) can be set directly as parameters. Additional custom fields can be passed via the optional `state` parameter. A write merges into the active run of the same session: fields it does not name are kept. A ralph write continues an active ralph run as an update, whatever the owner, but a ralph write that starts a new run (an active write with another task_description, iteration 1 after a later iteration, or without session_id an iteration-1 write whose task_description differs from that of the active run) starts from zero. A finished run, or a state with an owner when the write has no session_id (other than ralph), is replaced, so a new run starts from zero. A write with session_id to state owned by another session is rejected with an error in every mode. An active write records started_at and, with session_id, the owning session; autopilot always merges and records no started_at, and team uses its own write path. A field set to null is cleared to null; to remove the whole state use state_clear. Note: swarm uses SQLite and cannot be written via this tool.',
+  description: 'Write/update state for a specific mode. Creates the state file and directories if they do not exist. Common fields (active, iteration, phase, etc.) can be set directly as parameters. Additional custom fields can be passed via the optional `state` parameter. A write merges into the active run of the same session: fields it does not name are kept. A ralph write continues an active ralph run as an update, whatever the owner, but an active ralph write that starts a new run (another prompt or task_description than that of the active run, or iteration 1 after a later iteration; with session_id only at iteration 1) starts from zero. A finished run, or a state with an owner when the write has no session_id (other than ralph), is replaced, so a new run starts from zero. A write with session_id to state owned by another session is rejected with an error in every mode. An active write records started_at and, with session_id, the owning session; autopilot always merges and records no started_at, and team uses its own write path. A field set to null is cleared to null; to remove the whole state use state_clear. Note: swarm uses SQLite and cannot be written via this tool.',
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   schema: {
     mode: z.enum(STATE_WRITE_MODES).describe('The mode to write state for'),

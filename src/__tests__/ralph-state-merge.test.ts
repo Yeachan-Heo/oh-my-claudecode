@@ -338,4 +338,110 @@ describe('state_write keeps the run fields of the same session', () => {
     expect(state).not.toHaveProperty('completed_at');
     expect(state).not.toHaveProperty('task_description');
   });
+
+  describe('a write that does not start a new ralph run keeps the active run (review of a5263e53d5)', () => {
+    const write = (args: Record<string, unknown>) => stateWriteTool.handler({
+      mode: 'ralph',
+      workingDirectory: dir,
+      ...args,
+    } as Parameters<typeof stateWriteTool.handler>[0]);
+
+    it('a partial write without active keeps the run fields, anonymous', async () => {
+      expect((await write({ active: true, iteration: 5, max_iterations: 20, task_description: 't1', started_at: STARTED, state: { session_id: SESSION, linked_ultrawork: 'uw-1' } })).isError).toBeUndefined();
+      expect((await write({ task_description: 't1 refined' })).isError).toBeUndefined();
+      expect(readState('ralph')).toMatchObject({
+        active: true,
+        iteration: 5,
+        max_iterations: 20,
+        task_description: 't1 refined',
+        started_at: STARTED,
+        session_id: SESSION,
+        linked_ultrawork: 'uw-1',
+      });
+    });
+
+    it('a partial write of the owner session without active keeps the run fields', async () => {
+      await write({ active: true, iteration: 5, max_iterations: 20, task_description: 't1', started_at: STARTED, session_id: SESSION, state: { linked_ultrawork: 'uw-1' } });
+      await write({ task_description: 't1 refined', session_id: SESSION });
+      expect(readState('ralph', SESSION)).toMatchObject({
+        active: true,
+        iteration: 5,
+        max_iterations: 20,
+        task_description: 't1 refined',
+        started_at: STARTED,
+        linked_ultrawork: 'uw-1',
+      });
+    });
+
+    it('a partial write with iteration 6 and a task keeps the run', async () => {
+      await write({ active: true, iteration: 5, max_iterations: 20, task_description: 't1', started_at: STARTED, state: { session_id: SESSION } });
+      await write({ iteration: 6, task_description: 't1' });
+      expect(readState('ralph')).toMatchObject({ active: true, iteration: 6, max_iterations: 20, started_at: STARTED, session_id: SESSION });
+    });
+
+    it('a partial write at iteration 1 without active keeps the run and does not restart it', async () => {
+      await write({ active: true, iteration: 5, max_iterations: 20, task_description: 't1', started_at: STARTED, state: { session_id: SESSION } });
+      await write({ iteration: 1 });
+      expect(readState('ralph')).toMatchObject({
+        active: true,
+        iteration: 1,
+        max_iterations: 20,
+        task_description: 't1',
+        started_at: STARTED,
+        session_id: SESSION,
+      });
+    });
+
+    it('an owner refining its task with active:true at a later iteration keeps the run fields', async () => {
+      await write({ active: true, iteration: 5, max_iterations: 20, task_description: 't1', started_at: STARTED, session_id: SESSION, state: { linked_ultrawork: 'uw-1' } });
+      await write({ active: true, iteration: 5, task_description: 't1 refined', session_id: SESSION });
+      expect(readState('ralph', SESSION)).toMatchObject({
+        active: true,
+        iteration: 5,
+        max_iterations: 20,
+        task_description: 't1 refined',
+        started_at: STARTED,
+        linked_ultrawork: 'uw-1',
+      });
+    });
+
+    it('an owner restarting at iteration 1 with active:true starts from zero', async () => {
+      await write({ active: true, iteration: 3, max_iterations: 20, task_description: 't1', started_at: STARTED, session_id: SESSION });
+      await write({ active: true, iteration: 1, task_description: 't1', session_id: SESSION });
+      const state = readState('ralph', SESSION);
+      expect(state).toMatchObject({ active: true, iteration: 1, session_id: SESSION });
+      expect(state).not.toHaveProperty('max_iterations');
+      expect(state.started_at).not.toBe(STARTED);
+    });
+
+    it('an anonymous start at iteration 1 with another prompt starts a new run and takes no owner', async () => {
+      await write({ active: true, iteration: 1, started_at: STARTED, state: { session_id: SESSION, prompt: 'old' } });
+      await write({ active: true, iteration: 1, state: { prompt: 'new' } });
+      const state = readState('ralph');
+      expect(state).toMatchObject({ active: true, iteration: 1, prompt: 'new' });
+      expect(state).not.toHaveProperty('session_id');
+      expect(state.started_at).not.toBe(STARTED);
+    });
+
+    it('an anonymous active write with another prompt, naming no iteration, starts a new run', async () => {
+      await write({ active: true, iteration: 5, max_iterations: 20, started_at: STARTED, state: { session_id: SESSION, prompt: 'old' } });
+      await write({ active: true, state: { prompt: 'new' } });
+      const state = readState('ralph');
+      expect(state).toMatchObject({ prompt: 'new' });
+      expect(state).not.toHaveProperty('session_id');
+      expect(state).not.toHaveProperty('max_iterations');
+    });
+
+    it('an owner writing another prompt without an iteration keeps the run', async () => {
+      await write({ active: true, iteration: 5, max_iterations: 20, started_at: STARTED, session_id: SESSION, state: { prompt: 'old' } });
+      await write({ active: true, session_id: SESSION, state: { prompt: 'new' } });
+      expect(readState('ralph', SESSION)).toMatchObject({
+        active: true,
+        iteration: 5,
+        max_iterations: 20,
+        prompt: 'new',
+        started_at: STARTED,
+      });
+    });
+  });
 });
