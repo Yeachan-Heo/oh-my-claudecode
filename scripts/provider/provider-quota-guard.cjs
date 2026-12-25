@@ -50,12 +50,15 @@ function processTable() {
     for (const row of [].concat(JSON.parse(r.stdout.trim() || '[]'))) rows.set(row.pid, { ppid: row.ppid, start: row.start || null, cmd: row.args ?? '' });
     return rows;
   }
-  const r = spawnSync('ps', ['-axww', '-o', 'pid=,ppid=,lstart=,command='], { encoding: 'utf8', timeout: 15_000, maxBuffer: 64 * 1024 * 1024 });
+  // LC_ALL=C: lstart is printed in the locale's own date format otherwise (macOS strftime %c), and the parser below reads the C one only.
+  const r = spawnSync('ps', ['-axww', '-o', 'pid=,ppid=,lstart=,command='], { encoding: 'utf8', timeout: 15_000, maxBuffer: 64 * 1024 * 1024, env: { ...process.env, LC_ALL: 'C' } });
   if (r.status !== 0 || !r.stdout) throw new Error('ps process table unreadable');
   for (const line of r.stdout.split('\n')) {
     const m = /^\s*(\d+)\s+(\d+)\s+(\w{3} \w{3} +\d+ \d{2}:\d{2}:\d{2} \d{4})\s(.*)$/.exec(line);
     if (m) rows.set(Number(m[1]), { ppid: Number(m[2]), start: m[3].replace(/ +/g, ' '), cmd: m[4] });
   }
+  // ps always lists itself: a table without one readable row means the output format is not the one parsed here. Thrown, so the caller logs it.
+  if (rows.size === 0) throw new Error('ps process table has no readable rows');
   return rows;
 }
 // Child pids of `p`: from the table off Linux, else from /proc/<p>/task/*/children. null when the process is gone.
