@@ -1363,7 +1363,7 @@ async function runClaudeInHerdrWorkspace(cwd: string, args: string[]): Promise<v
   const label = sanitizeHerdrWorkspaceLabel(buildTmuxSessionName(cwd));
   let launch: TmuxClaudeLaunch;
   try {
-    launch = buildTmuxClaudeLaunch(args, { useExec: false, preflight: '' });
+    launch = buildTmuxClaudeLaunch(args, { useExec: false, preflight: '', inTmux: false });
   } catch (error) {
     console.error(`[omc] Error: unable to prepare Claude launch: ${error instanceof Error ? error.message : error}`);
     throw error;
@@ -1517,7 +1517,7 @@ function runClaudeInsideTmux(cwd: string, args: string[]): void {
   }
   let launch: TmuxClaudeLaunch;
   try {
-    launch = buildTmuxClaudeLaunch(args, { useExec: true, preflight: '' });
+    launch = buildTmuxClaudeLaunch(args, { useExec: true, preflight: '', inTmux: true });
   } catch (error) {
     console.error(`[omc] Error: unable to prepare Claude launch: ${error instanceof Error ? error.message : error}`);
     throw error;
@@ -1867,12 +1867,13 @@ function withoutSensitiveEnv(env: Record<string, string>): Record<string, string
 
 function buildTmuxClaudeLaunch(
   args: string[],
-  options: { useExec: boolean; preflight: string },
+  options: { useExec: boolean; preflight: string; inTmux: boolean },
 ): TmuxClaudeLaunch {
   const forwardedEnv = getEffectiveTmuxEnvironment();
   const forwardedEnvNames = Object.keys(forwardedEnv);
-  // Supported variables this shell lacks are unset in the pane; a reused pane would keep their stale values.
-  const unsetNames = tmuxEnvironmentNamesToUnset();
+  // Supported variables this shell lacks are unset in a tmux pane; a reused pane would keep their stale values.
+  // Only a command that goes to tmux reads the tmux server environment.
+  const unsetNames = options.inTmux ? tmuxEnvironmentNamesToUnset() : [];
   const nativeWindows = isNativeWindowsShell();
   const transport = buildSensitiveEnvFilePrefix(forwardedEnvNames);
   try {
@@ -1906,7 +1907,7 @@ function buildTmuxClaudeLaunch(
 }
 
 export function buildTmuxClaudeCommand(args: string[]): string {
-  return buildTmuxClaudeLaunch(args, { useExec: true, preflight: '' }).command;
+  return buildTmuxClaudeLaunch(args, { useExec: true, preflight: '', inTmux: true }).command;
 }
 
 /**
@@ -1933,7 +1934,7 @@ function runClaudeOutsideTmux(
   const sessionName = buildTmuxSessionName(cwd);
   let launch: TmuxClaudeLaunch;
   try {
-    launch = buildTmuxClaudeLaunch(args, { useExec: false, preflight });
+    launch = buildTmuxClaudeLaunch(args, { useExec: false, preflight, inTmux: true });
   } catch (error) {
     console.error(`[omc] Error: unable to prepare Claude launch: ${error instanceof Error ? error.message : error}`);
     throw error;
