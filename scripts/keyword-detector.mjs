@@ -2643,8 +2643,9 @@ async function main() {
       prompt = recordSwitch.rest;
     }
 
-    // Opt-in automatic checkpoints and turn commits (OMC_AUTO_CHECKPOINT=1, OMC_AUTO_COMMIT=1): start the turn. Fail-open.
-    if (process.env.OMC_AUTO_CHECKPOINT === '1' || process.env.OMC_AUTO_COMMIT === '1') {
+    // Automatic checkpoints (on in a git repository unless OMC_AUTO_CHECKPOINT=0) and turn commits (OMC_AUTO_COMMIT=1): start the turn. Fail-open.
+    const { autoCheckpointsOn } = await import('./lib/auto-checkpoint-switch.mjs');
+    if (autoCheckpointsOn(directory) || process.env.OMC_AUTO_COMMIT === '1') {
       try {
         const { onTurn } = await import('./lib/auto-checkpoint.mjs');
         await onTurn({ sessionId, prompt, cwd: directory, stateDir: join(omcRoot, 'state') });

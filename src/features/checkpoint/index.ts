@@ -27,6 +27,7 @@ import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, rea
 import { homedir, tmpdir } from "os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "path";
 import { getGlobalOmcStateRoot } from "../../utils/paths.js";
+import { pointerSecretPath } from "../../../scripts/lib/jev-pointer-secret-path.mjs";
 
 const GIT_TIMEOUT_MS = 60_000;
 /** Timeout of the synchronous checkpoint call now running. */
@@ -291,7 +292,7 @@ function ancestorReplaced(toplevel: string, path: Buffer): boolean {
  * the real index holds for them, within `scope`, the pathspec the snapshot stages. Paths stay raw bytes: a name need not be
  * UTF-8, and re-encoding it would change it.
  */
-function restoreSkippedEntries(repo: Repo, tmpIndexEnv: NodeJS.ProcessEnv, scope: readonly string[]): void {
+function restoreSkippedEntries(repo: Repo, indexEnv: NodeJS.ProcessEnv, scope: readonly string[]): void {
   const toplevel = repo.cwd;
   const skipped = new Set(
     nulRecords(gitBytes(repo, ["ls-files", "-z", "-t"]))
@@ -314,7 +315,7 @@ function restoreSkippedEntries(repo: Repo, tmpIndexEnv: NodeJS.ProcessEnv, scope
   });
   if (entries.length === 0) return;
   gitBytes(repo, ["update-index", "-z", "--index-info"], {
-    env: tmpIndexEnv,
+    env: indexEnv,
     input: Buffer.concat(entries.map((record) => Buffer.concat([record, Buffer.from([0])]))),
   });
 }
@@ -390,8 +391,60 @@ function resolveRepo(cwd: string, shadowFallback: boolean, deadline?: number): R
   }
 }
 
+/** The index file of the snapshots of a repository: one per repository, in its git directory, kept between snapshots. */
+function snapshotIndexFile(repo: Repo): string {
+  const env = { ...repo.env };
+  delete env.GIT_INDEX_FILE;
+  return resolve(repo.cwd, git({ ...repo, env }, ["rev-parse", "--git-path", "omc-checkpoint-index"]));
+}
+
+interface IndexRecord {
+  readonly path: Buffer;
+  readonly sha: string;
+  /** The `ls-files --stage` line of the entry: `<mode> <sha> <stage>TAB<path>`. */
+  readonly line: Buffer;
+  readonly key: string;
+}
+
+/** The entries of an `ls-files --stage -z` output, by path as raw bytes (latin1 keeps each byte). */
+function indexRecords(output: Buffer): Map<string, IndexRecord> {
+  const records = new Map<string, IndexRecord>();
+  for (const line of nulRecords(output)) {
+    const tab = line.indexOf(0x09);
+    if (tab < 0) continue;
+    const [mode, sha] = line.subarray(0, tab).toString("latin1").split(" ");
+    const path = line.subarray(tab + 1);
+    records.set(path.toString("latin1"), { path, sha, line, key: `${mode} ${sha}` });
+  }
+  return records;
+}
+
 /**
- * Build a tree object from the live worktree with a temporary index, so the user's real index and HEAD are never touched.
+ * Brings the snapshot index to the tracked entries of the real index (mode and blob). An entry that differs is replaced, and one the
+ * real index lacks is removed, so a file committed or staged since the last snapshot is taken as it is now. An entry that matches
+ * keeps its stat data, so `git add` re-reads only the files whose stat data changed.
+ */
+function syncSnapshotIndex(repo: Repo, indexEnv: NodeJS.ProcessEnv, scope: readonly string[]): void {
+  const real = indexRecords(gitBytes(repo, ["ls-files", "--stage", "-z", "--", ...scope]));
+  const snapshot = indexRecords(gitBytes(repo, ["ls-files", "--stage", "-z", "--", ...scope], { env: indexEnv }));
+  const changes: Buffer[] = [];
+  for (const [path, entry] of real) {
+    if (snapshot.get(path)?.key !== entry.key) changes.push(entry.line);
+  }
+  for (const [path, entry] of snapshot) {
+    // Mode 0 removes the entry.
+    if (!real.has(path)) changes.push(Buffer.concat([Buffer.from(`0 ${"0".repeat(entry.sha.length)} 0\t`), entry.path]));
+  }
+  if (changes.length === 0) return;
+  gitBytes(repo, ["update-index", "-z", "--index-info"], {
+    env: indexEnv,
+    input: Buffer.concat(changes.flatMap((line) => [line, Buffer.from([0])])),
+  });
+}
+
+/**
+ * Build a tree object from the live worktree with the snapshot index of the repository, so the user's real index and HEAD are never
+ * touched. The snapshot index persists between snapshots (see syncSnapshotIndex).
  */
 function snapshotTree(
   repo: Repo,
@@ -399,54 +452,40 @@ function snapshotTree(
   nested: NestedRepositoryMode = "skip",
   includeOmcState = false,
 ): string {
-  const tmpIndexDir = mkdtempSync(join(tmpdir(), "omc-checkpoint-"));
-  try {
-    if (nested === "record") {
-      const unborn = unbornNestedRepository(repo, exclude, includeOmcState);
-      if (unborn !== undefined) throw new UnbornNestedRepositoryError(unborn);
-    }
-    const tmpIndexEnv = { ...repo.env, GIT_INDEX_FILE: join(tmpIndexDir, "index") };
-    // Seed the temporary index with the real index's entries (path, mode and
-    // blob, without stat data or flags) so `git add -A` sees tracked files as
-    // tracked. From an empty index it skips tracked files that match an
-    // ignore rule and submodules that are not checked out, and records
-    // executables and symlinks as plain files when core.fileMode or
-    // core.symlinks is false. Without stat data or assume-unchanged bits,
-    // every tracked file is still read from the worktree.
-    // The OMC state directory is left out of the seed and of the staging unless the caller keeps it; both share this scope.
-    const scope = includeOmcState ? ["."] : [".", OMC_STATE_EXCLUDE];
-    const trackedEntries = gitBytes(repo, ["ls-files", "--stage", "-z", "--", ...scope]);
-    gitBytes(repo, ["update-index", "-z", "--index-info"], { env: tmpIndexEnv, input: trackedEntries });
-    // A sparse checkout's cone refuses a path outside it, and the sandbox's own files sit outside the cone whenever
-    // `.omc/` is not part of it. Staging with `--sparse` allows them, and the exclusions are applied while staging so
-    // an excluded path is never visited at all: a sandbox worktree with no commit checked out would otherwise fail the
-    // add. The files the checkout leaves out are then put back from the real index: without their skip-worktree flag,
-    // staging would have recorded them as deletions.
-    const sparse = isSparseCheckout(repo);
-    // An exclude pathspec makes a matching path explicit to `git add`, which then refuses one the ignore rules cover; only
-    // the excludes the ignore rules do not already cover need it, and only those can be visited and trip the staging.
-    // A nested repository is left out with the caller's excludes unless the caller records it: `git add` would record each
-    // as a gitlink, and a nested repository without a commit fails the whole snapshot. Only the sandbox records one, so it
-    // can refuse what a fork cannot restore.
-    const excluded = [...exclude, ...(nested === "skip" ? nestedRepositories(repo) : [])];
-    const exclusions = excluded.filter((path) => !isIgnored(repo, path)).map((path) => `:(exclude,literal)${path}`);
-    gitBytesGroupKilled(repo, ["add", "-A", ...(sparse ? ["--sparse"] : []), "--", ...scope, ...exclusions], {
-      env: tmpIndexEnv,
-    });
-    if (sparse) restoreSkippedEntries(repo, tmpIndexEnv, scope);
-    // Drop the excluded paths from the temporary index only. An exclude pathspec would refuse a path the ignore rules
-    // match, and `git rm --cached` is limited to the sparse cone, so the entries are listed from the index and removed
-    // by name.
-    if (excluded.length > 0) {
-      const listed = gitBytes(repo, ["ls-files", "-z", "--", ...excluded.map((path) => `:(literal)${path}`)], { env: tmpIndexEnv });
-      if (listed.length > 0) {
-        gitBytes(repo, ["update-index", "--force-remove", "-z", "--stdin"], { env: tmpIndexEnv, input: listed });
-      }
-    }
-    return git(repo, ["write-tree"], { env: tmpIndexEnv });
-  } finally {
-    rmSync(tmpIndexDir, { recursive: true, force: true });
+  if (nested === "record") {
+    const unborn = unbornNestedRepository(repo, exclude, includeOmcState);
+    if (unborn !== undefined) throw new UnbornNestedRepositoryError(unborn);
   }
+  // The OMC state directory is left out of the sync and of the staging unless the caller keeps it; both share this scope.
+  const scope = includeOmcState ? ["."] : [".", OMC_STATE_EXCLUDE];
+  const indexEnv = { ...repo.env, GIT_INDEX_FILE: snapshotIndexFile(repo) };
+  syncSnapshotIndex(repo, indexEnv, scope);
+  // A sparse checkout's cone refuses a path outside it, and the sandbox's own files sit outside the cone whenever `.omc/` is not part
+  // of it. Staging with `--sparse` allows them, and the exclusions are applied while staging so an excluded path is never visited at
+  // all: a sandbox worktree with no commit checked out would otherwise fail the add. The files the checkout leaves out are then put
+  // back from the real index: without their skip-worktree flag, staging would have recorded them as deletions.
+  const sparse = isSparseCheckout(repo);
+  // An exclude pathspec makes a matching path explicit to `git add`, which then refuses one the ignore rules cover; only the excludes
+  // the ignore rules do not already cover need it, and only those can be visited and trip the staging. A nested repository is left out
+  // with the caller's excludes unless the caller records it: `git add` would record each as a gitlink, and a nested repository without a
+  // commit fails the whole snapshot. Only the sandbox records one, so it can refuse what a fork cannot restore.
+  // Untracked files that look like secrets (the pointer expansion's list of secret paths) stay out of every snapshot.
+  const secrets = nulRecords(gitBytes(repo, ["ls-files", "--others", "--exclude-standard", "-z", "--", ...scope]))
+    .map((record) => record.toString("utf8"))
+    .filter((path) => pointerSecretPath(path));
+  const excluded = [...exclude, ...secrets, ...(nested === "skip" ? nestedRepositories(repo) : [])];
+  const exclusions = excluded.filter((path) => !isIgnored(repo, path)).map((path) => `:(exclude,literal)${path}`);
+  gitBytesGroupKilled(repo, ["add", "-A", ...(sparse ? ["--sparse"] : []), "--", ...scope, ...exclusions], { env: indexEnv });
+  if (sparse) restoreSkippedEntries(repo, indexEnv, scope);
+  // Drop the excluded paths from the snapshot index only. An exclude pathspec would refuse a path the ignore rules match, and
+  // `git rm --cached` is limited to the sparse cone, so the entries are listed from the index and removed by name.
+  if (excluded.length > 0) {
+    const listed = gitBytes(repo, ["ls-files", "-z", "--", ...excluded.map((path) => `:(literal)${path}`)], { env: indexEnv });
+    if (listed.length > 0) {
+      gitBytes(repo, ["update-index", "--force-remove", "-z", "--stdin"], { env: indexEnv, input: listed });
+    }
+  }
+  return git(repo, ["write-tree"], { env: indexEnv });
 }
 
 /**

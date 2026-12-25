@@ -1086,13 +1086,16 @@ omc checkpoint prune
 - `rollback` refuses to discard uncommitted changes unless `--force` is passed (whole-tree rollback); every rollback first writes a `pre-rollback <id>` checkpoint
 - Requires a git repository for `create`; no external storage is involved
 
-#### Automatic checkpoints (`OMC_AUTO_CHECKPOINT=1`, default off)
+#### Automatic checkpoints (`OMC_AUTO_CHECKPOINT`, on in a git repository by default)
 
-With `OMC_AUTO_CHECKPOINT=1`, the UserPromptSubmit and PreToolUse hooks take one checkpoint per turn and agent (label `auto t<turn> <session>/<agent>: <prompt>`) before the first call of a write tool: `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, `Bash`, `PowerShell`, or the OMC tools `ast_grep_replace`, `lsp_rename` and `python_repl` (under either MCP server name). Subagent calls are covered too. A checkpoint writes no new ref when the tree is unchanged since the previous checkpoint, whichever agent asks. A snapshot takes at most 8 seconds; a failed snapshot never blocks the tool.
+The UserPromptSubmit and PreToolUse hooks take one checkpoint per turn and agent (label `auto t<turn> <session>/<agent>: <prompt>`) before the first call of a write tool: `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, `Bash`, `PowerShell`, or the OMC tools `ast_grep_replace`, `lsp_rename` and `python_repl` (under either MCP server name). Subagent calls are covered too. A Bash call that only reads (`cat`, `grep`, `ls`, `jq`, `cd` and the like, with no output redirection) takes no checkpoint; its turn takes its point at the first write. A checkpoint writes no new ref when the tree is unchanged since the previous checkpoint, whichever agent asks. A snapshot takes at most 8 seconds; a failed snapshot never blocks the tool. A snapshot that runs past 8 seconds leaves the turn without a checkpoint, and the user sees one notice per session saying so.
 
+- `OMC_AUTO_CHECKPOINT=0` turns automatic checkpoints off everywhere. Unset, they are on in a git repository and off outside one; `OMC_AUTO_CHECKPOINT=1` also takes them outside git.
+- Untracked files that look like secrets (`.env` files, SSH keys, `*.pem`, credential and token files; the list of `scripts/lib/jev-pointer-secret-path.mjs`) stay out of snapshots.
+- Between turns the snapshot keeps the repository's git index in `.git/omc-checkpoint-index`, so git re-reads only the files whose stat data changed.
 - `OMC_AUTO_CHECKPOINT_KEEP` (default `50`): newest automatic checkpoints kept; older ones are pruned after each snapshot. Other labels are never pruned automatically.
 - `OMC_AUTO_CHECKPOINT_DAYS` (default `7`): automatic checkpoints older than this many days are pruned.
-- Outside a git repository, automatic checkpoints go to a shadow git directory under the OMC state root (`<OMC_HOME>/state/checkpoints/<project>.git`); the directory itself gets no `.git`.
+- Outside a git repository (only with `OMC_AUTO_CHECKPOINT=1`), automatic checkpoints go to a shadow git directory under the OMC state root (`<OMC_HOME>/state/checkpoints/<project>.git`); the directory itself gets no `.git`.
 - `omc checkpoint list`, `diff` and `rollback` in a terminal read the shadow directory only when `OMC_AUTO_CHECKPOINT=1` is set in that shell too (the hooks get it from the `env` block of the settings file, a plain terminal does not). Without it, these commands in a directory outside git fail with `not inside a git repository`.
 - The `.omc/` state directory is never part of an automatic checkpoint and never removed by a rollback; a sandbox snapshot keeps it.
 

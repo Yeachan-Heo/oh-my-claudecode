@@ -1,7 +1,7 @@
 // Automatic checkpoints and turn commits, driven by the UserPromptSubmit and PreToolUse hooks.
 //
-// Both switches are read by the hook scripts before this module is loaded, so with neither switch set the hooks start no
-// extra work. The per-turn state lives in <stateDir>/sessions/<session>/auto-checkpoint.json:
+// The hook scripts check the switches (auto-checkpoint-switch.mjs) before they load this module, so with both switches off the
+// hooks start no extra work. The per-turn state lives in <stateDir>/sessions/<session>/auto-checkpoint.json:
 //   turn        number of the turn (the count of prompts in the session)
 //   prompt      the first 80 characters of the prompt, masked
 //   snapshots   "<turn>:<agent>" keys that already have a checkpoint
@@ -15,6 +15,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { maskSecrets } from './jev-mask.mjs';
 import { commitTurnChanges, dirtySnapshot, repoRoot, saveDirtyTracked } from './auto-commit.mjs';
 import { TOOLPRUNE_MCP_PREFIX } from './toolprune.mjs';
+import { autoCheckpointsOn } from './auto-checkpoint-switch.mjs';
+import { bashOnlyReads } from './effect-guard.mjs';
 
 const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'Bash', 'PowerShell', 'ast_grep_replace', 'lsp_rename', 'python_repl']);
 // The OMC tool server names its tools mcp__plugin_oh-my-claudecode_t__<name> in the plugin and mcp__t__<name> in an SDK session.
@@ -22,6 +24,8 @@ const OMC_MCP_PREFIXES = [TOOLPRUNE_MCP_PREFIX, 'mcp__t__'];
 const SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const PROMPT_CHARS = 80;
 const SNAPSHOT_TIMEOUT_MS = 8000;
+const SNAPSHOT_TIMED_OUT = /timed out|time limit reached/;
+export const AUTO_CHECKPOINT_TIMEOUT_NOTICE = `OMC auto checkpoint skipped: the snapshot of this turn took longer than ${SNAPSHOT_TIMEOUT_MS / 1000} s, so this turn has no checkpoint and undo cannot restore its files from one.`;
 // Parallel PreToolUse hooks of one session wait for each other for at most LOCK_WAIT_MS (the hook timeout is 60 s).
 // A lock older than LOCK_STALE_MS was left by a killed process.
 const LOCK_WAIT_MS = 20_000;
@@ -126,6 +130,7 @@ export async function onTurn({ sessionId, prompt, cwd, stateDir }) {
     saved: false,
     wrote: false,
     notified: previous?.notified === true,
+    snapshotNotified: previous?.snapshotNotified === true,
   };
   if (commits) {
     // Until the snapshot of the dirty files is taken, the previous turn's state must not stand: a turn whose snapshot fails commits nothing.
@@ -141,10 +146,12 @@ export async function onTurn({ sessionId, prompt, cwd, stateDir }) {
  * Parallel tool calls run this hook at once; the state is read, changed and written under the session lock, so a call
  * that starts while the save or the checkpoint runs waits for it and writes after it.
  */
-export async function onPreTool({ sessionId, toolName, agentId, cwd, stateDir }) {
-  if (!SESSION_ID.test(sessionId) || typeof toolName !== 'string' || !WRITE_TOOLS.has(bareToolName(toolName))) return;
+export async function onPreTool({ sessionId, toolName, agentId, command, cwd, stateDir, timeoutMs = SNAPSHOT_TIMEOUT_MS }) {
+  if (!SESSION_ID.test(sessionId) || typeof toolName !== 'string' || !WRITE_TOOLS.has(bareToolName(toolName))) return undefined;
+  // A Bash call that only reads writes nothing: it takes no point, and its turn takes its first point at a later write.
+  if (bareToolName(toolName) === 'Bash' && bashOnlyReads(command)) return undefined;
   const path = statePath(stateDir, sessionId);
-  await withStateLock(path, async () => {
+  return withStateLock(path, async () => {
     const state = readState(path);
     if (!state || !Number.isInteger(state.turn)) return;
     // A write tool ran in this turn: the Stop of the turn has something of its own to commit.
@@ -161,7 +168,7 @@ export async function onPreTool({ sessionId, toolName, agentId, cwd, stateDir })
       writeState(path, state);
     }
 
-    if (process.env.OMC_AUTO_CHECKPOINT !== '1') return;
+    if (!autoCheckpointsOn(cwd)) return;
     const agent = agentLabel(agentId);
     const key = `${state.turn}:${agent}`;
     const snapshots = Array.isArray(state.snapshots) ? state.snapshots : [];
@@ -175,8 +182,18 @@ export async function onPreTool({ sessionId, toolName, agentId, cwd, stateDir })
     const checkpoint = await import(pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'dist', 'features', 'checkpoint', 'index.js')).href);
     // The session is part of the label: turn numbers count per session.
     const label = `auto t${state.turn} ${sessionId}/${agent}: ${state.prompt}`;
-    checkpoint.recordTurnPoint(cwd, sessionId, state.turn, label, { shadowFallback: true, timeoutMs: SNAPSHOT_TIMEOUT_MS });
-    checkpoint.pruneCheckpoints(cwd, { prefix: 'auto ', ...checkpoint.autoCheckpointLimits(), shadowFallback: true });
+    try {
+      checkpoint.recordTurnPoint(cwd, sessionId, state.turn, label, { shadowFallback: true, timeoutMs });
+      checkpoint.pruneCheckpoints(cwd, { prefix: 'auto ', ...checkpoint.autoCheckpointLimits(), shadowFallback: true });
+    } catch (error) {
+      if (!SNAPSHOT_TIMED_OUT.test(String(error?.message ?? ''))) throw error;
+      // The notice comes once per session. This turn keeps no point; the next turn of the session tries again.
+      if (state.snapshotNotified === true) return undefined;
+      state.snapshotNotified = true;
+      writeState(path, state);
+      return AUTO_CHECKPOINT_TIMEOUT_NOTICE;
+    }
+    return undefined;
   });
 }
 

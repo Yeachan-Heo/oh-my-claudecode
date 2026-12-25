@@ -16,6 +16,9 @@ import {
   listCheckpoints,
   rollbackToCheckpoint,
 } from '../../src/features/checkpoint/index.js';
+import { AUTO_CHECKPOINT_TIMEOUT_NOTICE, onPreTool, onTurn } from '../../scripts/lib/auto-checkpoint.mjs';
+import { autoCheckpointsOn } from '../../scripts/lib/auto-checkpoint-switch.mjs';
+import { bashOnlyReads } from '../../scripts/lib/effect-guard.mjs';
 
 const root = process.cwd();
 const KEYWORD_DETECTOR = join(root, 'scripts', 'keyword-detector.mjs');
@@ -124,11 +127,11 @@ describe('auto checkpoints from the keyword and pre-tool hooks', () => {
     expect(labels).toEqual(['auto t1 s1/ag1: fix bug', 'auto t1 s1/main: fix bug']);
   });
 
-  it('creates nothing while the switch is off', async () => {
+  it('creates nothing while OMC_AUTO_CHECKPOINT=0', async () => {
     const dir = gitRepo();
     const home = tempDir('omc-auto-home-');
 
-    await userTurn(dir, home, {}, 'fix bug', [WRITE_A, BASH_AG1]);
+    await userTurn(dir, home, { OMC_AUTO_CHECKPOINT: '0' }, 'fix bug', [WRITE_A, BASH_AG1]);
 
     expect(listCheckpoints(dir)).toHaveLength(0);
   });
@@ -171,6 +174,94 @@ describe('auto checkpoints from the keyword and pre-tool hooks', () => {
     await userTurn(dir, home, { OMC_AUTO_CHECKPOINT: '1', OMC_AUTO_CHECKPOINT_KEEP: '2' }, 'last', [WRITE_A]);
 
     expect(listCheckpoints(dir).filter((entry) => entry.label.startsWith('auto '))).toHaveLength(2);
+  });
+});
+
+describe('automatic checkpoint switch, read-only skip, secrets and undo', () => {
+  it('reads OMC_AUTO_CHECKPOINT: 0 turns it off, 1 turns it on outside git, unset is on only in git', () => {
+    const repo = gitRepo();
+    const plain = tempDir('omc-auto-plain-');
+    expect(autoCheckpointsOn(repo, {})).toBe(true);
+    expect(autoCheckpointsOn(repo, { OMC_AUTO_CHECKPOINT: '0' })).toBe(false);
+    expect(autoCheckpointsOn(plain, {})).toBe(false);
+    expect(autoCheckpointsOn(plain, { OMC_AUTO_CHECKPOINT: '1' })).toBe(true);
+  });
+
+  it('is on by default in a git repository', async () => {
+    const dir = gitRepo();
+    const home = tempDir('omc-auto-home-');
+
+    await userTurn(dir, home, {}, 'fix bug', [WRITE_A]);
+
+    expect(listCheckpoints(dir).map((entry) => entry.label)).toEqual(['auto t1 s1/main: fix bug']);
+  });
+
+  it('takes no point for a read-only Bash call; the turn takes its point at its first write', async () => {
+    const dir = gitRepo();
+    const home = tempDir('omc-auto-home-');
+    const readOnly = { tool_name: 'Bash', agent_id: 'ag1', tool_input: { command: 'cat a.txt' } };
+    const writing = { tool_name: 'Bash', agent_id: 'ag1', tool_input: { command: 'echo x > a.txt' } };
+
+    await userTurn(dir, home, {}, 'look', [readOnly]);
+    expect(listCheckpoints(dir)).toHaveLength(0);
+    await userTurn(dir, home, {}, 'fix', [readOnly, writing]);
+
+    expect(listCheckpoints(dir).map((entry) => entry.label)).toEqual(['auto t2 s1/ag1: fix']);
+  });
+
+  it('matches read-only Bash texts: reads and descriptor redirections only', () => {
+    expect(bashOnlyReads('cat a.txt')).toBe(true);
+    expect(bashOnlyReads('grep -r foo . 2>/dev/null')).toBe(true);
+    expect(bashOnlyReads('cat a.txt > x')).toBe(false);
+    expect(bashOnlyReads('ls | sh')).toBe(false);
+    expect(bashOnlyReads('echo $(rm x)')).toBe(false);
+  });
+
+  it('leaves untracked files that look like secrets out of the snapshot', async () => {
+    const dir = gitRepo();
+    const home = tempDir('omc-auto-home-');
+    writeFileSync(join(dir, '.env'), 'TOKEN=abc\n');
+    writeFileSync(join(dir, 'notes.txt'), 'notes\n');
+
+    await userTurn(dir, home, {}, 'notes', [{ tool_name: 'Write', tool_input: { file_path: 'notes.txt' } }]);
+
+    const [point] = listCheckpoints(dir);
+    const files = git(dir, ['ls-tree', '-r', '--name-only', point.id]).split('\n');
+    expect(files).toContain('notes.txt');
+    expect(files).not.toContain('.env');
+  });
+
+  it('gives the timeout notice once per session', async () => {
+    const dir = gitRepo();
+    const stateDir = tempDir('omc-auto-state-');
+    await onTurn({ sessionId: 's1', prompt: 'fix bug', cwd: dir, stateDir });
+    const first = await onPreTool({ sessionId: 's1', toolName: 'Write', agentId: 'ag1', cwd: dir, stateDir, timeoutMs: 0 });
+    await onTurn({ sessionId: 's1', prompt: 'again', cwd: dir, stateDir });
+    const second = await onPreTool({ sessionId: 's1', toolName: 'Write', agentId: 'ag1', cwd: dir, stateDir, timeoutMs: 0 });
+
+    expect(first).toBe(AUTO_CHECKPOINT_TIMEOUT_NOTICE);
+    expect(second).toBeUndefined();
+  });
+
+  it('undoes a subagent rewrite of a file and keeps a later edit of the user in another file', async () => {
+    const dir = gitRepo();
+    const home = tempDir('omc-auto-home-');
+    writeFileSync(join(dir, 'b.txt'), 'b original\n');
+    git(dir, ['add', 'b.txt']);
+    git(dir, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'b']);
+
+    await userTurn(dir, home, {}, 'rewrite a.txt', [
+      { tool_name: 'Bash', agent_id: 'sub1', tool_input: { command: 'rm -f a.txt && echo "agent" > a.txt' } },
+    ]);
+    execFileSync('sh', ['-c', 'rm -f a.txt && echo "agent" > a.txt'], { cwd: dir });
+    writeFileSync(join(dir, 'b.txt'), 'b edited by the user\n');
+
+    const point = listCheckpoints(dir).find((entry) => entry.label === 'auto t1 s1/sub1: rewrite a.txt');
+    expect(point).toBeDefined();
+    rollbackToCheckpoint(dir, point!.id, false, { paths: ['a.txt'] });
+
+    expect(readFileSync(join(dir, 'a.txt'), 'utf8')).toBe('a\n');
+    expect(readFileSync(join(dir, 'b.txt'), 'utf8')).toBe('b edited by the user\n');
   });
 });
 

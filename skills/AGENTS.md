@@ -3,7 +3,7 @@
 
 # skills
 
-47 skill directories for workflow automation and specialized behaviors.
+48 skill directories for workflow automation and specialized behaviors.
 
 ## Purpose
 
@@ -26,6 +26,7 @@ Skills are reusable workflow templates that can be invoked via `/oh-my-claudecod
 | `team/SKILL.md` | team | N coordinated agents with task claiming |
 | `ultragoal/SKILL.md` | ultragoal | Durable multi-goal workflow persisting plan/ledger artifacts under `.omc/ultragoal` |
 | `verify/SKILL.md` | verify | Evidence-backed completion verification for finished work |
+| `undo/SKILL.md` | undo | Show what agents changed since a checkpoint; restore chosen files, or the whole tree after confirmation |
 
 ### Planning Skills
 

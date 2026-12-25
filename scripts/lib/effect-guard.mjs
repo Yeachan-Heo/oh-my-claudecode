@@ -513,6 +513,18 @@ function readsOnly(commands) {
 }
 
 /**
+ * Whether a Bash text only reads: every simple command is a plain READ_VERBS command (no git commit), and nothing can write a file, so the
+ * text has no `>` beyond the descriptor and /dev/null forms and no `$` or backquote (a substitution could run anything). The automatic
+ * checkpoint takes no point for such a call.
+ */
+export function bashOnlyReads(command) {
+  if (typeof command !== 'string' || /[$`]/.test(command)) return false;
+  if (command.replace(DESCRIPTOR_REDIRECTION, ' ').replace(DEVNULL_REDIRECTION, ' ').includes('>')) return false;
+  const commands = commandsOf(command, false);
+  return commands.length > 0 && commands.every((c) => c.plain && READ_VERBS.has(c.verb));
+}
+
+/**
  * The text the journal test reads: on a call that only reads, the redirections that write no file are taken out, and so are the arrows when
  * they are text. Every other `>` stays, so a redirection inside a script, a here-document or a substitution still counts.
  */

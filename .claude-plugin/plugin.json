@@ -200,6 +200,7 @@
     "./skills/ultragoal/",
     "./skills/ultraqa/",
     "./skills/ultrawork/",
+    "./skills/undo/",
     "./skills/verify/",
     "./skills/video-pipeline/",
     "./skills/visual-qa/",
