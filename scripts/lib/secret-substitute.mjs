@@ -34,7 +34,7 @@ const STORE_NAMED_IN_SHELL = /\.omc\/secrets\b|OMC_HOME\}?\/secrets\b|secrets\/(
 const SHELL_TOOLS = new Set(['Bash', 'PowerShell', 'Monitor']);
 const STORE_TOOLS = new Set(['Read', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
 const SEARCH_TOOLS = new Set(['Grep', 'Glob']);
-// The MCP tools (any server prefix) that open the file at their `path` (conflict_list and conflict_resolve too); jq_query, which reads
+// The MCP tools (any server prefix) that open the file at their `path` (conflict_list and conflict_resolve too, and ctx_compress, which reads the file at `path`); jq_query, which reads
 // the JSON file at `file`; test_report_import, which reads the report at `relativePath`; the patch tool and edit_file, whose files are
 // named in their input text; and the tools that take a folder: artifact_publish publishes the folder at `dir`, repo_map reads the folder at `path`.
 const FILE_TOOLS = /(^|__)(text_read|text_edit|archive_read|sqlite_read|binary_open|telegram_send_file|conflict_list|conflict_resolve|ctx_compress)$/;
