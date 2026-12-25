@@ -569,10 +569,6 @@ function powerShellCommands(command) {
         else if (char === '{' && (word === '$' || word === '@' || (word !== null && word !== '' && !opensBlockAfter(word, literalBefore && k === 0)))) {
           braces.push(false);
           add(char, false);
-        } else if (char === '{' && word === null && words.length > 0 && ['gh', 'git'].includes(commandName(unwrapped(words)[0] ?? '').toLowerCase())) {
-          // A brace that is an argument of gh or git is text: the command goes on past it.
-          braces.push(false);
-          add(char, false);
         } else if (char === '{') {
           endCommand();
           braces.push(true);
@@ -603,6 +599,59 @@ function powerShellCommands(command) {
     }
   }
   while (parens.length > 0) closeParen();
+  endCommand();
+  return commands;
+}
+
+// The words of each simple command of a PowerShell line as the dev branch reads them: code split on white space and on `;`, `|` and `&`,
+// a quoted part read as its text, an expansion marked UNKNOWN_WORD. It has no rules for parentheses, assignments, blocks or redirections.
+// shellSends reads a PowerShell line with this reader and with powerShellCommands, and refuses when either finds a send.
+function powerShellCommandsFlat(command) {
+  const commands = [];
+  let words = [];
+  let word = null;
+  let expandAt = -1;
+  const add = (text, expandable, at = 0) => {
+    if (expandable && expandAt < 0) expandAt = (word ?? '').length + at;
+    word = (word ?? '') + text;
+  };
+  const endWord = () => {
+    if (word !== null) words.push(expandAt < 0 ? word : word.slice(0, expandAt) + UNKNOWN_WORD + word.slice(expandAt));
+    word = null;
+    expandAt = -1;
+  };
+  const endCommand = () => {
+    endWord();
+    if (words.length > 0) commands.push(words);
+    words = [];
+  };
+  for (const segment of tokenizePowerShell(command)) {
+    if (segment.kind === 'comment') continue;
+    if (segment.kind === 'single') {
+      add(segment.closed ? segment.text.slice(1, -1).replace(/''/g, "'") : '', !segment.closed);
+    } else if (segment.kind === 'double') {
+      const content = segment.closed ? segment.text.slice(1, -1).replace(/`(.)/gs, '$1') : '';
+      const dollar = content.indexOf('$');
+      add(content, !segment.closed || dollar >= 0, Math.max(dollar, 0));
+    } else if (segment.kind === 'here-single' && segment.closed) {
+      // A closed @'...'@ is not expanded: its body is the text of the word.
+      add(segment.text.slice(2, -3).replace(/^\r?\n/, ''), false);
+    } else if (segment.kind !== 'code') {
+      add('', true);
+    } else {
+      for (let k = 0; k < segment.text.length; k += 1) {
+        const char = segment.text[k];
+        // A backtick before a line break continues the command on the next line; a bare line break ends it.
+        if (char === '`' && (segment.text[k + 1] === '\n' || (segment.text[k + 1] === '\r' && segment.text[k + 2] === '\n'))) {
+          endWord();
+          k = segment.text.indexOf('\n', k);
+        } else if (char === '\n') endCommand();
+        else if (/\s/.test(char)) endWord();
+        else if (char === ';' || char === '|' || char === '&') endCommand();
+        else add(char, char === '$' || (char === '@' && /[({]/.test(segment.text[k + 1] ?? '')));
+      }
+    }
+  }
   endCommand();
   return commands;
 }
@@ -1489,7 +1538,7 @@ function replaceUnsafe(text, replace, dir, depth) {
 function shellSends(command, cwd, powershell, heredocs, state = { changed: false, branched: false }, depth = 0) {
   const sends = [];
   let dir = cwd;
-  const commands = powershell ? powerShellCommands(command).map((words) => ({ words, start: 0, end: 0, targets: words.targets ?? [] })) : simpleCommands(command);
+  const commands = powershell ? [...powerShellCommandsFlat(command), ...powerShellCommands(command)].map((words) => ({ words, start: 0, end: 0, targets: words.targets ?? [] })) : simpleCommands(command);
   const redirections = powershell ? [] : outputRedirections(command);
   // The names that the commands before this one may write. They are collected once, as the line is read: the names of a command are
   // added when the next command starts, and a redirection when the command after it starts.
