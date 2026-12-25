@@ -117,17 +117,36 @@ function braceWords(word) {
   return words;
 }
 
-// A brace sequence ({1..3}, {a..c}, {1..3..2}) is not expanded here. A word holding one can make an option (it starts with - or {-) or an
-// operand that a command with a limited operand count has no room for (uniq); the other words pass the rules below as before.
-const BRACE_SEQUENCE = /\{[^{},]*\.\.[^{},]*\}/;
+// A brace sequence ({1..3}, {a..c}, {1..3..2}) is not expanded here: its words are left as written. A word left with one refuses the
+// command when it starts with - or {- (it can be an option) or when the command has an operand limit (uniq has no room for it).
+// The check runs on the words after the comma groups are expanded, as the shell passes them; the other words pass as before.
+// Each brace group is matched on its own, so a word of many dots and no closing brace costs linear time.
+function hasBraceSequence(word) {
+  for (const group of word.matchAll(/\{[^{},]*\}/g)) if (group[0].includes('..')) return true;
+  return false;
+}
 
-function optionsAllowed(rule, words) {
-  if (words.some((w) => BRACE_SEQUENCE.test(w) && (w.startsWith('-') || w.startsWith('{-') || rule.operands !== undefined))) {
-    return refuse('brace sequence ({x..y}) makes words the command reads as options or operands');
-  }
+// The words of a command as the shell passes them after brace expansion, or a refusal: { ok: true, reason: null, args }.
+function braceArgs(words, operandLimited) {
   const expanded = words.map(braceWords);
   if (expanded.includes(null)) return refuse('brace expansion too large');
   const args = expanded.flat();
+  if (args.some((a) => hasBraceSequence(a) && (a.startsWith('-') || a.startsWith('{-') || operandLimited))) {
+    return refuse('brace sequence ({x..y}) makes an option or an operand the command reads');
+  }
+  return { ok: true, reason: null, args };
+}
+
+// A command name with a brace sequence, or one that a brace expansion makes of such a name, is refused in both profiles.
+const commandSequence = (name) => {
+  const words = braceWords(name);
+  return words === null || words.some(hasBraceSequence);
+};
+
+function optionsAllowed(rule, words) {
+  const braced = braceArgs(words, rule.operands !== undefined);
+  if (!braced.ok) return braced;
+  const args = braced.args;
   if (rule.words && args.some((a) => rule.words.includes(a))) return refuse(`forbidden option ${args.find((a) => rule.words.includes(a))}`);
   const { shorts, longs, operands } = parseGetopt(args);
   const letter = shorts.find((c) => rule.shorts?.includes(c));
@@ -142,7 +161,10 @@ function optionsAllowed(rule, words) {
 // leading ~ before git reads the value (`-C{/etc,.}` becomes `-C/etc -C.`), so those are refused too, and so are $ and backtick.
 const gitDirAllowed = (dir) => dir === '.' || (dir !== '' && !dir.startsWith('/') && !dir.startsWith('~') && !/[$`{}*?[\]]/.test(dir) && !/(^|\/)\.\.(\/|$)/.test(dir));
 
-function gitArgv(args) {
+function gitArgv(words) {
+  const braced = braceArgs(words, false);
+  if (!braced.ok) return braced;
+  const args = braced.args;
   let i = 0;
   while (i < args.length && args[i].startsWith('-')) {
     const a = args[i];
@@ -278,6 +300,7 @@ function verifySegment(segment, depth) {
   const unwrapped = unwrapCommand(segment.words);
   if (!unwrapped) return ALLOW;
   const { name, args } = unwrapped;
+  if (commandSequence(name)) return refuse('brace sequence in the command name');
   if (segment.redirects.some((r) => r.operator === '<<' || r.operator === '<<-') && !HEREDOC_INTERPRETERS.has(name)) {
     return refuse(`${name} reads a here-document`);
   }

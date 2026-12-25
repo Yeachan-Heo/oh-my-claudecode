@@ -62,3 +62,42 @@ describe('wget long options', () => {
     expect(refused('cd .omc/state/effects && wget --max-redirect -qO- http://h/000000000001.json')).toBe(true);
   });
 });
+
+describe('brace sequences in the words an option, a command name or a git option reads', () => {
+  it('refuses a sequence that becomes an option once the comma groups are expanded', () => {
+    for (const cmd of [
+      'find . {,-}{d..d}elete', 'find . {x,-}delet{e..e}', 'find . {.,-}delet{e..e}', 'find . {,}-{d..d}elete',
+      'find . -{d..d}elete', 'find . -del{e..e}te', 'find . {-,-}-del{e..e}te', 'find . {,-}-del{e..e}te',
+      'find . {-,}{d..d}elete', 'find . {-dele,-prin}t{e..e}',
+    ]) {
+      expect(readonly(cmd)).toBe(false);
+      expect(verify(cmd)).toBe(false);
+    }
+  });
+
+  it('refuses a sequence in a git option, after the comma groups are expanded', () => {
+    for (const cmd of [
+      'git diff --out{p..p}ut=x', 'git log --outpu{t..t}=x', 'git show --outpu{t..t}=x',
+      'git diff {,-}-output={a..a}', 'git diff {--output=x,}', 'git diff --{o..o}utput=x',
+    ]) {
+      expect(readonly(cmd)).toBe(false);
+      expect(verify(cmd)).toBe(false);
+    }
+  });
+
+  it('refuses a sequence in a sort option (readonly) and in a command name (both profiles)', () => {
+    expect(readonly('sort a {x,-}-outpu{t..t}=x')).toBe(false);
+    expect(readonly('{r..r}m -rf x')).toBe(false);
+    expect(verify('{r..r}m -rf x')).toBe(false);
+  });
+
+  it('refuses a sequence that makes an operand of uniq, and allows the sequences of paths and revisions', () => {
+    expect(readonly('uniq x{+1..2}')).toBe(false);
+    expect(readonly('uniq x{1..+3}')).toBe(false);
+    expect(readonly('uniq x{1..3..+1}')).toBe(false);
+    expect(verify('uniq x{1..2}')).toBe(true);
+    expect(readonly('git diff {a,b}.txt')).toBe(true);
+    expect(verify('git log HEAD~{1..3}')).toBe(true);
+    expect(verify('pytest tests/test_{1..3}.py')).toBe(true);
+  });
+});
