@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -30,6 +30,15 @@ describe('pr-watch store', () => {
   afterEach(() => {
     rmSync(root, { recursive: true, force: true });
   });
+
+  it('gives up on a stale lock that cannot be removed instead of spinning', () => {
+    const input = { ...pr(), url: 'https://github.com/acme/app/pull/12', cwd: root, nowMs: 1 };
+    addWatch(input, root);
+    const lock = join(root, `${readdirSync(root).find((name) => name.endsWith('.json'))}.lock`);
+    mkdirSync(lock);
+    utimesSync(lock, new Date(0), new Date(0));
+    expect(() => addWatch(input, root)).toThrow('pr-watch record is locked');
+  }, 60_000);
 
   it('stores one JSON file per PR under <host>__<owner>__<repo>__<number>.json', () => {
     addWatch({ ...pr(), url: url(), cwd: '/w/app', nowMs: 1 }, root);

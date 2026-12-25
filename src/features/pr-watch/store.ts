@@ -113,14 +113,14 @@ function withRecordLock<T>(file: string, fn: () => T): T {
   }
 }
 
+/** Removes a lock older than LOCK_STALE_MS. False when it was not removed, so the caller counts the attempt and waits. */
 function attemptStale(lock: string): boolean {
   try {
     if (Date.now() - statSync(lock).mtimeMs <= LOCK_STALE_MS) return false;
     unlinkSync(lock);
     return true;
   } catch {
-    // The holder released the lock between the check and the removal: retry at once.
-    return true;
+    return false;
   }
 }
 

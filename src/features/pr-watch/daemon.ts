@@ -12,6 +12,7 @@ import { childEnv } from '../../utils/windows-search.js';
 import { createBudgetGate, parseRateLimit, type BudgetGate } from './budget.js';
 import { commentsEvents, fetchPrComments, isGapExceeded, type CommentRead } from './comments.js';
 import { fetchPrFacts, runGh, type GhRunner } from './gh.js';
+import { acquireFileLockSync, releaseFileLockSync } from '../../lib/file-lock.js';
 import { listRecords, mutateRecord, prWatchRoot, type PrKey, type PrWatchRecord } from './store.js';
 import { transitionPr } from './transitions.js';
 
@@ -44,6 +45,7 @@ export interface CycleReport {
 
 const MAX_BACKOFF_MS = 5 * 60_000;
 const PID_FILE = 'daemon.pid';
+const START_LOCK_FILE = 'daemon.lock';
 const LOG_FILE = 'daemon.log';
 /** Comment and review keys kept per PR. Reviews are read whole each cycle, so this must exceed a PR's review count. */
 const SEEN_KEYS_KEEP = 2000;
@@ -282,9 +284,20 @@ export interface DaemonResult {
  * next to this one; tests pass the dist path explicitly.
  */
 export function startPrWatchDaemon(root: string, env: NodeJS.ProcessEnv, options: { modulePath?: string } = {}): DaemonResult {
-  if (prWatchDaemonStatus(root).running) return { success: false, message: 'pr-watch daemon is already running' };
   readPrWatchConfig(env);
   mkdirSync(root, { recursive: true, mode: 0o700 });
+  // The check, the spawn and the pid file are one step: a second start would orphan the daemon of the first.
+  const lock = acquireFileLockSync(join(root, START_LOCK_FILE));
+  if (!lock) return { success: false, message: 'pr-watch daemon is being started by another process' };
+  try {
+    return spawnDaemon(root, env, options);
+  } finally {
+    releaseFileLockSync(lock);
+  }
+}
+
+function spawnDaemon(root: string, env: NodeJS.ProcessEnv, options: { modulePath?: string }): DaemonResult {
+  if (prWatchDaemonStatus(root).running) return { success: false, message: 'pr-watch daemon is already running' };
   const modulePath = options.modulePath ?? resolveDaemonModulePath(fileURLToPath(import.meta.url), ['features', 'pr-watch', 'daemon.js']);
   const script = `import(${JSON.stringify(pathToFileURL(modulePath).href)})`
     + '.then((m) => m.runDaemonProcess()).catch((error) => { console.error(error); process.exit(1); });';
