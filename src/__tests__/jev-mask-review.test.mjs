@@ -207,6 +207,48 @@ describe('refusal of a write that repeats a masked line', () => {
     expect(maskedLineWriteRefusal('Edit', { file_path: envFile, old_string: 'PORT=3000', new_string: 'PORT=3001' })).toBeNull();
   });
 
+  it('refuses a Write that writes a second masked assignment over a real value', () => {
+    const file = join(dir, 'two.env');
+    writeFileSync(file, 'API_KEY=***\nAPI_KEY=realvalue1\n');
+    expect(maskedLineWriteRefusal('Write', { file_path: file, content: 'API_KEY=***\nAPI_KEY=***\n' })).toMatch(/^\[REDACT\] Refused: the new text writes API_KEY=\*\*\*/);
+  });
+
+  it('refuses an Edit whose new text writes a masked assignment with a different tail', () => {
+    const file = join(dir, 'export.env');
+    writeFileSync(file, '# old: API_KEY=***\nexport API_KEY=realvalue1 && npm test\n');
+    expect(maskedLineWriteRefusal('Edit', {
+      file_path: file,
+      old_string: 'export API_KEY=realvalue1 && npm test',
+      new_string: 'export API_KEY=*** && npm run test',
+    })).toMatch(/Refused: the new text writes API_KEY=\*\*\*/);
+  });
+
+  it('allows a Write of the file as it is, with a masked assignment next to a real value', () => {
+    const file = join(dir, 'same.env');
+    writeFileSync(file, 'API_KEY=***\nAPI_KEY=realvalue1\n');
+    expect(maskedLineWriteRefusal('Write', { file_path: file, content: 'API_KEY=***\nAPI_KEY=realvalue1\n' })).toBeNull();
+  });
+
+  it('allows an Edit whose old_string equals its new_string', () => {
+    const file = join(dir, 'same-edit.env');
+    writeFileSync(file, 'API_KEY=***\nAPI_KEY=realvalue1\n');
+    expect(maskedLineWriteRefusal('Edit', { file_path: file, old_string: 'API_KEY=***', new_string: 'API_KEY=***' })).toBeNull();
+  });
+
+  it('allows a Write of two names, one with a real value, written as they are', () => {
+    const file = join(dir, 'two-names.env');
+    writeFileSync(file, 'API_KEY=*** DB_PASSWORD=hunter2!\n');
+    expect(maskedLineWriteRefusal('Write', { file_path: file, content: 'API_KEY=*** DB_PASSWORD=hunter2!\n' })).toBeNull();
+  });
+
+  it('refuses a masked assignment over a real value below a private key block, without throwing', () => {
+    const file = join(dir, 'key.env');
+    writeFileSync(file, '-----BEGIN PRIVATE KEY-----\nMIIBVQIBADANBgkqhkiG9w0BAQEFAASCAT8wggE7AgEAAkEAr\n-----END PRIVATE KEY-----\nAPI_KEY=realvalue1\n');
+    let refusal;
+    expect(() => { refusal = maskedLineWriteRefusal('Write', { file_path: file, content: 'API_KEY=***\n' }); }).not.toThrow();
+    expect(refusal).toMatch(/^\[REDACT\] Refused/);
+  });
+
   it('allows a write to a file that does not exist yet', () => {
     expect(maskedLineWriteRefusal('Write', { file_path: join(dir, 'new.env'), content: 'DB_PASSWORD=***\n' })).toBeNull();
   });
