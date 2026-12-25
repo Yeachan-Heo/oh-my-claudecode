@@ -2417,19 +2417,13 @@ const SHELL_CODE_BEFORE = /(?:^|[\s\\/"'(`;&|])(?:(?:ba|z|da|k)?sh(?:\s+-\S+)*\s
 // HOST_PATH_MAX: it counts as a host. A path in quotes may hold spaces ("C:\Program Files\PowerShell\7\pwsh.exe"); a relative one ends with / or \.
 // `closes` is 1 at each quote that closes a text (see commandScanner); such a quote does not start a path. `inner` is the start of the
 // plain word before the host (after the quote, if any): a host there can stand in a command position inside $( ) of a text.
-// Whether the character at k is escaped: an odd number of backslashes stands before it.
-function escapedAt(command, k) {
-  let n = 0;
-  while (k - n - 1 >= 0 && command[k - n - 1] === '\\') n++;
-  return n % 2 === 1;
-}
 function hostWord(command, at, closes) {
   const floor = Math.max(0, at - HOST_PATH_MAX);
   let i = at;
   while (i > floor && !HOST_CUT.test(command[i - 1])) i--;
   const cut = i > 0 && HOST_CUT.test(command[i - 1]);
   const path = command.slice(i, at);
-  const quote = cut && (command[i - 1] === '"' || command[i - 1] === "'") && !closes[i - 1] && !escapedAt(command, i - 1) ? command[i - 1] : '';
+  const quote = cut && (command[i - 1] === '"' || command[i - 1] === "'") && !closes[i - 1] ? command[i - 1] : '';
   let j = at;
   while (j > floor && !WORD_CUT.test(command[j - 1])) j--;
   const plain = command.slice(j, at);
