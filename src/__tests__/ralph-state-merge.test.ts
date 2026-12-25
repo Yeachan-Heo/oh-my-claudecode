@@ -6,8 +6,22 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { stateWriteTool } from '../tools/state-tools.js';
+
+// Trust the temporary directory as the workingDirectory root, as src/tools/__tests__/state-tools.test.ts does.
+vi.mock('../lib/worktree-paths.js', async () => {
+  const actual = await vi.importActual<typeof import('../lib/worktree-paths.js')>('../lib/worktree-paths.js');
+  return {
+    ...actual,
+    getOmcRoot: vi.fn((workingDirectory?: string) => process.env.OMC_STATE_DIR
+      ? actual.getOmcRoot(workingDirectory)
+      : join(workingDirectory || process.cwd(), '.omc')),
+    validateWorkingDirectory: vi.fn((workingDirectory?: string) => workingDirectory || process.cwd()),
+    resolveNonGitStateAnchor: vi.fn((workingDirectory?: string) => workingDirectory || process.cwd()),
+    resolveStateWorkingDirectory: vi.fn((workingDirectory?: string) => workingDirectory || process.cwd()),
+  };
+});
 
 const STARTED = '2026-12-25T10:00:00.000Z';
 const FINISHED = '2026-12-25T11:00:00.000Z';
