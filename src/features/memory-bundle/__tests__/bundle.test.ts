@@ -306,6 +306,23 @@ describe('omc memory export, lint and import', () => {
     expect(readPage(src, 'title.md')?.frontmatter).toMatchObject({ title, tags: [] });
   });
 
+  it('prune spares an imported skill that got a private block after the import', async () => {
+    await fixtureProject(src);
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    const dest = tempDir('omc-bundle-prune-private-');
+    expect(await memoryImportCommand(bundle, { project: dest })).toBe(0);
+
+    const imported = join(dest, '.omc', 'skills', 'review.md');
+    const edited = `${readFileSync(imported, 'utf8')}<private>own notes</private>\n`;
+    writeText(imported, edited);
+    rmSync(join(src, '.omc', 'skills', 'review.md'));
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    expect(await memoryImportCommand(bundle, { project: dest, prune: true })).toBe(0);
+
+    expect(readFileSync(imported, 'utf8')).toBe(edited);
+  });
+
   it('refuses to export into a folder that holds files which are not a memory bundle', async () => {
     await fixtureProject(src);
     const folder = join(target, 'other');
