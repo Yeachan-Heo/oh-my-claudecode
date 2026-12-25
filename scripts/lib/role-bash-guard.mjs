@@ -225,8 +225,8 @@ const commandSequence = (name) => {
 // name is rebuilt by an unwrapper, and then every brace counts.
 function braceListName(words, braceChars, name, args) {
   const at = words.length - 1 - args.length;
-  const flags = braceChars && at >= 0 && words[at] === name ? braceChars[at] : undefined;
-  return commaGroup(name, flags) !== null;
+  if (at >= 0 && argsFlags(words, braceChars, args) !== undefined) return commaGroup(words[at], braceChars[at]) !== null;
+  return commaGroup(name, undefined) !== null;
 }
 
 function optionsAllowed(rule, words, braceChars) {
