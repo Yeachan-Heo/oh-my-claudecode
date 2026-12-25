@@ -1495,8 +1495,15 @@ export const stateWriteTool: ToolDefinition<{
           (current) => {
             // A ralph update within an active run keeps the fields the call does not name (counters, prompt, start time) (D066-N1).
             // A run started after a finished one takes only its own fields, so counters and completion time do not carry over (1495).
-            if (mode !== 'ralph' || current?.active !== true) return stateWithMeta;
-            writtenState = { ...(current ?? {}), ...stateWithMeta, started_at: stateWithMeta.started_at ?? current?.started_at ?? new Date().toISOString() };
+            const incoming = stateWithMeta as Record<string, unknown>;
+            if (mode !== 'ralph' || incoming.active !== true) return stateWithMeta;
+            // Every active ralph write carries started_at: a named one wins, else the start of the run already active, else now.
+            const continuesRun = current?.active === true;
+            writtenState = {
+              ...(continuesRun ? current : {}),
+              ...stateWithMeta,
+              started_at: (incoming.started_at as string | undefined) ?? (continuesRun ? current?.started_at : undefined) ?? new Date().toISOString(),
+            };
             return writtenState;
           },
         );

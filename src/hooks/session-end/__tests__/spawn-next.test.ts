@@ -164,6 +164,7 @@ describe('executeSpawnNext', () => {
     const { spawnFn, calls } = spawnRecording();
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'spawn-next-'));
     try {
+      execFileSync('git', ['init', '--quiet'], { cwd: directory, stdio: 'ignore' });
       const ledger = path.join(directory, '.omc', 'state', 'factory', `chain-${chain.sessionId}.json`);
       fs.mkdirSync(path.dirname(ledger), { recursive: true });
       fs.writeFileSync(ledger, '{}', 'utf8');
