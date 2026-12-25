@@ -948,7 +948,7 @@ function substitutionTexts(parts, command) {
 
 // The commands that only read a file. A redirection of their output still writes (see namesWrittenBy).
 const READ_ONLY_COMMANDS = new Set(['cat', 'ls', 'head', 'tail', 'wc', 'diff', 'cmp', 'test', '[', '[[', 'stat', 'file', 'grep', 'rg', 'get-content', 'test-path', 'get-item', 'less', 'jq', 'awk', 'sed', 'sort', 'gc', 'type', 'dir', 'gci', 'select-string']);
-const READ_ONLY_GIT = new Set(['add', 'diff', 'status', 'log', 'show', 'blame', 'ls-files']);
+const READ_ONLY_GIT = new Set(['add', 'diff', 'status', 'log', 'show', 'blame', 'ls-files', 'commit', 'push']);
 
 function readsOnly(argv) {
   const name = commandName(argv[0]).toLowerCase();
