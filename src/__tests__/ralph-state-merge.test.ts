@@ -1,7 +1,7 @@
 /**
- * state_write of the ralph mode (src/tools/state-tools.ts, the generic branch).
- * A later write that does not name a field must keep it: started_at, session_id, task_description, max_iterations.
- * The state file is written under a temporary directory only.
+ * state_write of the ralph and ralplan modes (src/tools/state-tools.ts, the generic branch).
+ * A later write of the same session keeps the fields of its active run; a finished run is not merged into.
+ * The state files are written under a temporary directory only.
  */
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -10,19 +10,23 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { stateWriteTool } from '../tools/state-tools.js';
 
 const STARTED = '2026-12-25T10:00:00.000Z';
+const FINISHED = '2026-12-25T11:00:00.000Z';
+const SESSION = 'sess-ralph-1';
 
 let dir: string;
 
-function statePath(): string {
-  return join(dir, '.omc', 'state', 'ralph-state.json');
+function statePath(mode: string, sessionId?: string): string {
+  return sessionId
+    ? join(dir, '.omc', 'state', 'sessions', sessionId, `${mode}-state.json`)
+    : join(dir, '.omc', 'state', `${mode}-state.json`);
 }
 
-function readState(): Record<string, unknown> {
-  expect(existsSync(statePath()), `missing ${statePath()}`).toBe(true);
-  return JSON.parse(readFileSync(statePath(), 'utf-8')) as Record<string, unknown>;
+function readState(mode: string, sessionId?: string): Record<string, unknown> {
+  expect(existsSync(statePath(mode, sessionId)), `missing ${statePath(mode, sessionId)}`).toBe(true);
+  return JSON.parse(readFileSync(statePath(mode, sessionId), 'utf-8')) as Record<string, unknown>;
 }
 
-describe('state_write keeps the ralph run fields', () => {
+describe('state_write keeps the run fields of the same session', () => {
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'omc-ralph-state-merge-'));
   });
@@ -31,13 +35,13 @@ describe('state_write keeps the ralph run fields', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it('[D066-N1] a write that omits started_at and session_id keeps both of them', async () => {
+  it('[D066-N1] a write of the same session that omits started_at and session_id keeps both of them', async () => {
     const first = await stateWriteTool.handler({
       mode: 'ralph',
       active: true,
       iteration: 1,
       started_at: STARTED,
-      state: { session_id: 'sess-ralph-1' },
+      session_id: SESSION,
       workingDirectory: dir,
     });
     expect(first.isError).toBeUndefined();
@@ -45,15 +49,16 @@ describe('state_write keeps the ralph run fields', () => {
     const second = await stateWriteTool.handler({
       mode: 'ralph',
       iteration: 2,
+      session_id: SESSION,
       workingDirectory: dir,
     });
     expect(second.isError).toBeUndefined();
 
-    expect(readState()).toMatchObject({
+    expect(readState('ralph', SESSION)).toMatchObject({
       active: true,
       iteration: 2,
       started_at: STARTED,
-      session_id: 'sess-ralph-1',
+      session_id: SESSION,
     });
   });
 
@@ -76,11 +81,49 @@ describe('state_write keeps the ralph run fields', () => {
     });
     expect(second.isError).toBeUndefined();
 
-    expect(readState()).toMatchObject({
+    expect(readState('ralph')).toMatchObject({
       active: true,
       iteration: 2,
       max_iterations: 10,
       task_description: 'napraw parser',
     });
+  });
+
+  it('a ralplan run started after a finished one starts from zero', async () => {
+    const started = await stateWriteTool.handler({
+      mode: 'ralplan',
+      active: true,
+      current_phase: 'plan',
+      task_description: 'plan A',
+      started_at: STARTED,
+      session_id: SESSION,
+      workingDirectory: dir,
+    });
+    expect(started.isError).toBeUndefined();
+
+    const finished = await stateWriteTool.handler({
+      mode: 'ralplan',
+      active: false,
+      current_phase: 'complete',
+      completed_at: FINISHED,
+      session_id: SESSION,
+      workingDirectory: dir,
+    });
+    expect(finished.isError).toBeUndefined();
+    expect(readState('ralplan', SESSION)).toMatchObject({ active: false, task_description: 'plan A' });
+
+    const next = await stateWriteTool.handler({
+      mode: 'ralplan',
+      active: true,
+      current_phase: 'plan',
+      session_id: SESSION,
+      workingDirectory: dir,
+    });
+    expect(next.isError).toBeUndefined();
+
+    const state = readState('ralplan', SESSION);
+    expect(state).toMatchObject({ active: true, current_phase: 'plan' });
+    expect(state).not.toHaveProperty('completed_at');
+    expect(state).not.toHaveProperty('task_description');
   });
 });

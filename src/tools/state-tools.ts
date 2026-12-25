@@ -1491,7 +1491,9 @@ export const stateWriteTool: ToolDefinition<{
           statePath,
           (current) => !sessionId || !current || canClearStateForSession(current, sessionId),
           (current) => {
-            writtenState = { ...(current ?? {}), ...omitUndefinedFields(stateWithMeta) };
+            // Merge only into the active run of the same session; a finished or foreign run is replaced, so a new run starts from zero.
+            const sameActiveRun = current?.active === true && getStateSessionOwner(current) === sessionId;
+            writtenState = { ...(sameActiveRun ? current : {}), ...omitUndefinedFields(stateWithMeta) };
             return writtenState;
           },
         );
