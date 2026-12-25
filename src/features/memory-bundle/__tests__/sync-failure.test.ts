@@ -12,6 +12,8 @@ vi.mock('../import.js', async (importOriginal) => {
   return { ...actual, importMemoryBundle: vi.fn(actual.importMemoryBundle) };
 });
 
+import { symlinkSync } from 'node:fs';
+
 describe('omc memory sync when the import of one bundle throws', () => {
   beforeEach(() => {
     vi.spyOn(console, 'log').mockImplementation(() => {});
@@ -35,6 +37,18 @@ describe('omc memory sync when the import of one bundle throws', () => {
     vi.mocked(importMemoryBundle).mockRejectedValueOnce(new Error('disk full'));
     expect(await memorySyncCommand({ project: c, dir: shared, pull: true })).toBe(2);
     // The first device in folder order fails, the second one is imported: exactly one of the two notes arrives.
+    expect((await loadProjectMemory(c))?.customNotes ?? []).toHaveLength(1);
+  });
+
+  it.skipIf(process.platform === 'win32')('skips a dangling link in the sync folder and imports the device beside it', async () => {
+    const shared = tempDir('omc-sync-dangling-shared-');
+    const a = tempDir('omc-sync-dangling-a-');
+    const c = tempDir('omc-sync-dangling-c-');
+    await writeProjectMemory(a, [note('note from A')]);
+    expect(await memorySyncCommand({ project: a, dir: shared, push: true })).toBe(0);
+    // The target does not exist, so statSync on the link throws ENOENT.
+    symlinkSync(`${shared}-brak`, `${shared}/zerwane`);
+    expect(await memorySyncCommand({ project: c, dir: shared, pull: true })).toBe(0);
     expect((await loadProjectMemory(c))?.customNotes ?? []).toHaveLength(1);
   });
 });

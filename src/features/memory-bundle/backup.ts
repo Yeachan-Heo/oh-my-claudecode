@@ -41,10 +41,17 @@ function positiveNumber(raw: string | undefined, fallback: number, name: string)
   return value;
 }
 
+/** Whole snapshot count of at least 1: 0.5 would floor to 0 and prune the snapshot just written. */
+function retainCount(raw: string | undefined): number {
+  const retain = Math.floor(positiveNumber(raw, DEFAULT_RETAIN, 'OMC_MEMORY_BACKUP_RETAIN'));
+  if (retain < 1) throw new RangeError('OMC_MEMORY_BACKUP_RETAIN must be a whole number of at least 1');
+  return retain;
+}
+
 /** OMC_MEMORY_BACKUP_RETAIN (default 7) and OMC_MEMORY_BACKUP_INTERVAL_HOURS (default 24). */
 export function memoryBackupSettings(env: NodeJS.ProcessEnv = process.env): MemoryBackupSettings {
   return {
-    retain: Math.floor(positiveNumber(env.OMC_MEMORY_BACKUP_RETAIN, DEFAULT_RETAIN, 'OMC_MEMORY_BACKUP_RETAIN')),
+    retain: retainCount(env.OMC_MEMORY_BACKUP_RETAIN),
     intervalHours: positiveNumber(env.OMC_MEMORY_BACKUP_INTERVAL_HOURS, DEFAULT_INTERVAL_HOURS, 'OMC_MEMORY_BACKUP_INTERVAL_HOURS'),
   };
 }
