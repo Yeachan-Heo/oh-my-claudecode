@@ -27,23 +27,17 @@ const REFUSED_OPERATORS = {
 };
 const SUBSTITUTION_KINDS = new Set(['cmdsub', 'backtick', 'procsub']);
 const EXPANSION_KINDS = new Set(['param', 'arith', 'cmdsub', 'backtick', 'procsub', 'group']);
-// An unquoted brace list (with a comma or '..') can expand into options; braceOptionWord says which words do.
-// (`{-delete,-print}`, `-{a,b}`). The expansion happens before the command runs, so the guard cannot read the words it gives.
+// An unquoted brace list expands before the command runs, so the guard cannot read the words it gives. Only plain lists pass:
+// a comma list of non-empty alternatives without a dash, or a number or letter range (`{src,tests}`, `{1..3}`). An empty alternative
+// passes only after a non-empty prefix (`a{,.bak}`), never in a uniq command. Any other brace list makes the word refused.
 const BRACE_LIST = /\{([^{}]*)\}/g;
-// The alternatives of each unquoted brace list of a word (`{a,b}`, `{1..3}`); a list with neither a comma nor '..' is no expansion.
-function braceLists(text) {
-  const lists = [];
-  for (const m of text.matchAll(BRACE_LIST)) {
-    if (m[1].includes(',') || m[1].includes('..')) lists.push(m[1].split(','));
-  }
-  return lists;
-}
-// True when a word with a brace list can expand into an option: it starts with a dash or with a quoted part (\u0000),
-// or one of its alternatives starts with a dash. A word without a leading dash, quote or dash alternative stays allowed (`ls {src,tests}`).
-function braceOptionWord(text) {
-  const lists = braceLists(text);
-  if (lists.length === 0) return false;
-  return /^[-\u0000]/.test(text) || lists.some((alts) => alts.some((a) => a.startsWith('-')));
+const BRACE_RANGE = /^(\d+\.\.\d+|[A-Za-z]\.\.[A-Za-z])$/;
+function braceWordRefused(text, uniq) {
+  if (!/[{}]/.test(text) || !/,|\.\./.test(text)) return false;
+  if (uniq || text.startsWith('-') || /[\u0000"'\\$]/.test(text) || /[{}]/.test(text.replace(BRACE_LIST, ''))) return true;
+  return [...text.matchAll(BRACE_LIST)].some((m) => (m[1].includes(',')
+    ? m[1].split(',').some((alt) => (alt === '' ? m.index === 0 : alt.startsWith('-')))
+    : m[1].includes('..') && !BRACE_RANGE.test(m[1])));
 }
 const CONTROL_WORDS = new Set(['for', 'select', 'while', 'until', 'if', 'then', 'elif', 'else', 'fi', 'do', 'done', 'case', 'esac', 'function', '{', '}', '!', '[[', ']]', 'coproc']);
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*\+?=/;
@@ -129,14 +123,11 @@ export function splitSimpleCommands(command, { heredocStdin = false, newlineSepa
     const words = [];
     const values = [];
     const assignments = [];
-    let braced = null;
-    let braceAny = null;
+    const wordTexts = [];
     for (const w of seg.words) {
       const value = decodedWordValue(w, src);
       if (value === null) return refused(UNDECODED_ANSI_C);
-      const wtext = wordText(w);
-      if (braced === null && braceOptionWord(wtext)) braced = value;
-      if (braceAny === null && braceLists(wtext).length > 0) braceAny = value;
+      wordTexts.push({ value, text: wordText(w) });
       if (words.length === 0 && ASSIGNMENT.test(value)) assignments.push(value);
       else {
         words.push(w);
@@ -147,8 +138,9 @@ export function splitSimpleCommands(command, { heredocStdin = false, newlineSepa
       if (CONTROL_WORDS.has(values[0])) return refused(`control construct ${values[0]}`);
       if (commandWordExpands(words[0])) return refused('expansion in the command word');
     }
-    // A brace list in a uniq command can name its output file (`uniq a{,.bak}`), so any brace list there is refused.
-    if (braced === null && braceAny !== null && values.some((v) => /(^|\/)uniq$/.test(v))) braced = braceAny;
+    // A brace list next to uniq can name its output file (`uniq a{,.bak}`), so the segment's uniq word makes every brace list refused.
+    const uniq = values.some((v) => /(^|\/)uniq$/.test(v));
+    const braced = wordTexts.find((w) => braceWordRefused(w.text, uniq))?.value ?? null;
     segments.push({
       words: values,
       assignments,
