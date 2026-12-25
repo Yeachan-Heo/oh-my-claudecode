@@ -20,6 +20,12 @@ type FetchLike = typeof fetch;
 
 const str = (value: unknown): string => (value === undefined || value === null ? "" : String(value));
 
+/** The signal of one platform request: its own time limit, and the shutdown signal when there is one. */
+function requestSignal(shutdown?: AbortSignal): AbortSignal {
+  const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+  return shutdown ? AbortSignal.any([shutdown, timeout]) : timeout;
+}
+
 /** One Telegram update as a reply record, or null when it is not a reply in the configured chat. */
 export function telegramRecord(update: unknown, chatId: string): NewInboundRecord | null {
   const item = update as {
@@ -102,6 +108,7 @@ export async function pollTelegram(options: {
   offset: number;
   timeoutSeconds?: number;
   fetchImpl?: FetchLike;
+  signal?: AbortSignal;
 }): Promise<TelegramPollResult> {
   const params = new URLSearchParams({
     offset: String(options.offset),
@@ -109,7 +116,7 @@ export async function pollTelegram(options: {
     allowed_updates: JSON.stringify(["message", "callback_query"]),
   });
   const response = await (options.fetchImpl ?? fetch)(`${TELEGRAM_API}/bot${options.token}/getUpdates?${params}`, {
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    signal: requestSignal(options.signal),
   });
   if (!response.ok) throw new Error(`telegram getUpdates: HTTP ${response.status}`);
   const body = (await response.json()) as { result?: Array<{ update_id: number }> };
@@ -138,13 +145,14 @@ export async function pollDiscord(options: {
   channelId: string;
   after?: string;
   fetchImpl?: FetchLike;
+  signal?: AbortSignal;
 }): Promise<DiscordPollResult> {
   const after = options.after;
   const query = after === undefined ? "limit=1" : `after=${encodeURIComponent(after)}&limit=100`;
   const url = `${DISCORD_API}/channels/${encodeURIComponent(options.channelId)}/messages?${query}`;
   const response = await (options.fetchImpl ?? fetch)(url, {
     headers: { Authorization: `Bot ${options.token}` },
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    signal: requestSignal(options.signal),
   });
   if (!response.ok) throw new Error(`discord messages: HTTP ${response.status}`);
   const messages = (await response.json()) as Array<{ id: string }>;
@@ -230,6 +238,7 @@ export async function runPlatformSources(options: PlatformSourcesOptions): Promi
           offset: cursors.telegram ?? 0,
           timeoutSeconds: 25,
           fetchImpl: options.fetchImpl,
+          signal,
         });
         for (const record of result.records) buffer.append(record);
         if (result.nextOffset !== (cursors.telegram ?? 0)) updateCursor(cursorFile, "telegram", result.nextOffset);
@@ -247,6 +256,7 @@ export async function runPlatformSources(options: PlatformSourcesOptions): Promi
           channelId: discordChannel,
           after: cursors.discord,
           fetchImpl: options.fetchImpl,
+          signal,
         });
         for (const record of result.records) buffer.append(record);
         // An empty channel answers "0", which is a position too: it is saved, so the first reply after it is read.
@@ -305,10 +315,12 @@ async function runSlackSocket(options: {
     const response = await (options.fetchImpl ?? fetch)(`${SLACK_API}/apps.connections.open`, {
       method: "POST",
       headers: { Authorization: `Bearer ${options.appToken}` },
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      signal: requestSignal(options.signal),
     });
     const body = (await response.json()) as { ok?: boolean; url?: string; error?: string };
     if (!body.ok || !body.url) throw new Error(`slack apps.connections.open: ${body.error ?? `HTTP ${response.status}`}`);
+    // An abort that already happened fires no listener, so the socket below would never be closed.
+    if (options.signal.aborted) return;
     await new Promise<void>((resolve) => {
       const socket = new options.WebSocketImpl(body.url!);
       socket.onopen = () => connected();
@@ -319,8 +331,13 @@ async function runSlackSocket(options: {
       };
       options.signal.addEventListener("abort", finish, { once: true });
       socket.onmessage = (event) => {
-        const ack = handleSlackEnvelope(JSON.parse(String(event.data)), options.channelId, (record) => options.buffer.append(record));
-        if (ack !== undefined) socket.send(ack);
+        // A throw inside an event callback ends the process. The failed envelope is left unacknowledged.
+        try {
+          const ack = handleSlackEnvelope(JSON.parse(String(event.data)), options.channelId, (record) => options.buffer.append(record));
+          if (ack !== undefined) socket.send(ack);
+        } catch (error) {
+          options.log(`WARN: relay slack message failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
       };
       socket.onclose = () => {
         options.signal.removeEventListener("abort", finish);

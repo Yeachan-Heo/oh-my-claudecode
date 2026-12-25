@@ -266,6 +266,7 @@ function isEntry(value: unknown): value is OutboxEntry {
     typeof entry.url === "string" &&
     (entry.method === "POST" || entry.method === "PUT") &&
     (entry.secretEnv === null || typeof entry.secretEnv === "string") &&
+    (entry.bearerFile === undefined || (typeof entry.bearerFile === "string" && entry.bearerFile !== "")) &&
     Array.isArray(entry.sessionIds) &&
     entry.sessionIds.every((id) => typeof id === "string") &&
     typeof entry.body === "object" &&
@@ -409,6 +410,11 @@ async function deliver(entry: OutboxEntry, fetchImpl: typeof fetch): Promise<Del
     });
   } catch {
     return "pending";
+  }
+  if (response.ok && entry.bearerFile !== undefined) {
+    // A relay send counts only when the connector confirms it, as in the first attempt.
+    const data = (await response.json().catch(() => null)) as { success?: unknown } | null;
+    return data?.success === true ? "sent" : "pending";
   }
   await response.arrayBuffer().catch(() => undefined);
   if (response.ok) return "sent";

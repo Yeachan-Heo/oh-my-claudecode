@@ -307,3 +307,67 @@ describe("slack socket loop", () => {
     }
   });
 });
+
+describe("source shutdown and bad frames", () => {
+  const slack = { enabled: true, appToken: "xapp-1", channelId: "C1" } as SlackBotNotificationConfig;
+
+  function slackRun(onOpenRequest: (controller: AbortController) => void) {
+    const dir = mkdtempSync(join(tmpdir(), "relay-slack-"));
+    const controller = new AbortController();
+    const sockets: FakeSocket[] = [];
+    const logs: string[] = [];
+    class FakeSocket {
+      onopen: (() => void) | null = null;
+      onmessage: ((event: { data: unknown }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor() {
+        sockets.push(this);
+      }
+      send(): void {}
+      close(): void {}
+    }
+    const fetchImpl = vi.fn(async () => {
+      onOpenRequest(controller);
+      return new Response(JSON.stringify({ ok: true, url: "wss://slack.example.test" }));
+    });
+    const done = runPlatformSources({
+      slack,
+      buffer: createInboundBuffer(join(dir, "inbound.jsonl")),
+      cursorFile: join(dir, "cursors.json"),
+      signal: controller.signal,
+      log: (message) => logs.push(message),
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      WebSocketImpl: FakeSocket,
+    }).finally(() => rmSync(dir, { recursive: true, force: true }));
+    return { controller, sockets, logs, done };
+  }
+
+  it("opens no socket when the shutdown arrives while Slack is being asked for the URL", async () => {
+    const run = slackRun((controller) => controller.abort());
+    await run.done;
+    expect(run.sockets).toHaveLength(0);
+  });
+
+  it("logs a malformed Slack frame instead of throwing from the event handler", async () => {
+    const run = slackRun(() => {});
+    await vi.waitFor(() => expect(run.sockets[0]?.onmessage).toBeTypeOf("function"));
+    expect(() => run.sockets[0].onmessage!({ data: "not json" })).not.toThrow();
+    expect(run.logs.join("\n")).toContain("relay slack message failed");
+    run.controller.abort();
+    await run.done;
+  });
+
+  it("aborts the Telegram and Discord polls with the shutdown signal", async () => {
+    const signals: AbortSignal[] = [];
+    const fetchImpl = vi.fn(async (_url: string, init: RequestInit) => {
+      signals.push(init.signal!);
+      return new Response(JSON.stringify([]));
+    }) as unknown as typeof fetch;
+    const controller = new AbortController();
+    await pollTelegram({ token: "t", chatId: "42", offset: 0, fetchImpl, signal: controller.signal });
+    await pollDiscord({ token: "t", channelId: "c1", fetchImpl, signal: controller.signal });
+    controller.abort();
+    expect(signals.map((signal) => signal.aborted)).toEqual([true, true]);
+  });
+});
