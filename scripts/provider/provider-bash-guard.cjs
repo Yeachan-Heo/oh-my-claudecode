@@ -2292,7 +2292,9 @@ const COMMAND_TOOLS = new Set(['Bash', 'Monitor', 'PowerShell']);
 const POWERSHELL_WRITE = /(?<![\w-])(?:set-content|add-content|out-file|clear-content|set-item|new-item|remove-item|copy-item|move-item|rename-item|tee-object|export-csv|export-clixml|sc|ac|ni|ri|rm|rd|rmdir|del|erase|cpi|cp|copy|mi|mv|move|ren|rni|tee)(?![\w-])|>/i;
 function powershellWriteReason(command, config) {
   if (!POWERSHELL_WRITE.test(command)) return null;
-  for (const token of command.replace(/\\/g, '/').split(/[\s'"`;,()|&{}=<>]+/)) {
+  const text = command.replace(/\$\{HOME\}|\$env:(?:USERPROFILE|HOME)\b/gi, '$HOME').replace(/\\/g, '/');
+  for (const quoted of text.match(/"[^"]*"|'[^']*'|`[^`]*`|[^\s'"`;,()|&{}=<>]+/g) ?? []) {
+    const token = quoted.replace(/^["'`]|["'`]$/g, ''); // a quoted word is read whole, spaces included
     if (token.startsWith('-') && !token.includes(':')) continue; // a bare parameter names no path
     const word = token.startsWith('-') ? token.slice(token.indexOf(':') + 1) : token; // `-Name:value` names its value after the colon
     if (!word) continue;

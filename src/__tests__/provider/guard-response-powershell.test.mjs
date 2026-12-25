@@ -12,6 +12,11 @@ const powershell = (command) => guard.guardResponse({ tool_name: 'PowerShell', t
 const isDenied = (command) => powershell(command)?.hookSpecificOutput?.permissionDecision === 'deny';
 
 describe('PowerShell write forms', () => {
+  it('expands $env:USERPROFILE and reads a quoted path with spaces whole', () => {
+    expect(isDenied('Set-Content -Value x -Path "$env:USERPROFILE\\.claude\\settings.json"')).toBe(true);
+    expect(isDenied("Set-Content -Value x -Path '$env:USERPROFILE\\My Dir\\..\\.claude\\settings.json'")).toBe(true);
+  });
+
   it('denies a protected path given as the value of a -Name:value parameter', () => {
     expect(isDenied('Set-Content -Path:.git\\hooks\\pre-commit -Value x')).toBe(true);
     expect(isDenied('Copy-Item evil.sh -Destination:.git\\hooks\\pre-commit')).toBe(true);
