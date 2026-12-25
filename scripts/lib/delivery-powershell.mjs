@@ -621,7 +621,7 @@ function cmdRuns(words, dir, runs) {
 // Start-Process, saps and start: the text is FilePath then ArgumentList, each named or positional, in any order. A value of ArgumentList
 // may start with a dash; a list of values is split at its commas.
 const START_SWITCHES = ['-wait', '-passthru', '-nonewwindow', '-loaduserprofile', '-useshellexecute'];
-const START_PARAMS = ['-filepath', '-argumentlist', '-workingdirectory', '-verb', '-windowstyle', '-redirectstandardoutput', '-redirectstandarderror', '-redirectstandardinput', '-credential', ...START_SWITCHES];
+const START_PARAMS = ['-filepath', '-argumentlist', '-args', '-workingdirectory', '-verb', '-windowstyle', '-redirectstandardoutput', '-redirectstandarderror', '-redirectstandardinput', '-credential', ...START_SWITCHES];
 // The words of a Start-Process call in groups: a comma joins the words around it into one array (reset, --hard and 'reset','--hard' are each
 // one group). A one-word group that names a parameter is that parameter; any other group is a positional value or the array of a value.
 function argumentGroups(words) {
@@ -661,7 +661,7 @@ function startRuns(words, dir, runs) {
       if (file !== undefined) list.push(file);
       file = value[0]?.text;
       list.push(...value.slice(1).map((part) => part.text));
-    } else if (name === '-argumentlist') list.push(...value.map((part) => part.text));
+    } else if (name === '-argumentlist' || name === '-args') list.push(...value.map((part) => part.text));
     else if (name === '-workingdirectory') at = value.length === 1 ? literalDir(value[0], dir) : null;
   }
   const text = [file, ...list].filter((part) => part !== undefined && part !== '').join(' ');
