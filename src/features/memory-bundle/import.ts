@@ -336,7 +336,7 @@ function importWikiElements(projectRoot: string, elements: BundleElement[], dryR
     toWrite.push({
       filename,
       frontmatter: sameFrontmatter ? live.frontmatter : withLiveState(live.frontmatter, withLocalRecall(frontmatter, live.frontmatter)),
-      content: sameBody ? live.content : element.body,
+      content: element.body,
     });
   }
   if (!dryRun && toWrite.length > 0) {

@@ -4,14 +4,21 @@
  * read-only and gone after the run; only the program's output comes back. Without the switch the field is not advertised.
  */
 import { createHash } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { EventEmitter } from 'node:events';
 import { Readable } from 'node:stream';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { getOmcRoot, validateWorkingDirectory } from '../lib/worktree-paths.js';
+
+// store_add connects to a URL over node:https at the address its lookup returns (ssrf-guard checks that address first), so the
+// reply is served there, not through fetch. The mocks are those of sandbox-tools.test.ts.
+const net = vi.hoisted(() => ({ lookup: vi.fn(), request: vi.fn() }));
+vi.mock('node:dns/promises', async (importOriginal) => ({ ...(await importOriginal<typeof import('node:dns/promises')>()), lookup: net.lookup }));
+vi.mock('node:http', async (importOriginal) => ({ ...(await importOriginal<typeof import('node:http')>()), request: net.request }));
+vi.mock('node:https', async (importOriginal) => ({ ...(await importOriginal<typeof import('node:https')>()), request: net.request }));
 
 const SWITCHES = [
   'OMC_STATE_DIR',
@@ -27,12 +34,6 @@ const SANDBOX_ENV = { OMC_ENABLE_TOOLS: 'sandbox-run', OMC_OUTPUT_INDEX: '1' };
 const STORED_ENV = { ...SANDBOX_ENV, OMC_STORED_SOURCE: '1' };
 const SHA_IN_TEXT = /sha=([0-9a-f]{12})/;
 const bytes = (text: string) => Buffer.byteLength(text, 'utf8');
-
-// store_add's network: names resolve through `lookup`, and each connection goes through `request`, which takes the address the
-// connection is made to from the lookup hook of its options.
-const net = vi.hoisted(() => ({ lookup: vi.fn(), request: vi.fn() }));
-vi.mock('node:dns/promises', async (importOriginal) => ({ ...(await importOriginal<typeof import('node:dns/promises')>()), lookup: net.lookup }));
-vi.mock('node:https', async (importOriginal) => ({ ...(await importOriginal<typeof import('node:https')>()), request: net.request }));
 
 type Reply = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
 type Tool = { name: string; handler: (args: unknown) => Promise<Reply> | Reply };
