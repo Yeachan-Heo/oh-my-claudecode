@@ -1,7 +1,7 @@
 import process from 'node:process';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { guardrailsVerdict, normalizePowerShell } from '../../scripts/git-guardrails.mjs';
-import { powershellDelivery } from '../../scripts/lib/delivery-powershell.mjs';
+import { evaluatedTexts, powershellDelivery } from '../../scripts/lib/delivery-powershell.mjs';
 
 // The guard's verdict on one PowerShell call, with the guard on.
 const verdict = (command) =>
@@ -39,6 +39,11 @@ describe('git guardrails: PowerShell evaluators run the text they start', () => 
     ['cmd /c"git reset --hard"', 'git reset --hard'],
     ['cmd /d/c "git reset --hard"', 'git reset --hard'],
     ['cmd /r "git reset --hard"', 'git reset --hard'],
+    ['cmd /c call git reset --hard', 'git reset --hard'],
+    ['cmd /c start git reset --hard', 'git reset --hard'],
+    ['cmd /c start /wait git reset --hard', 'git reset --hard'],
+    ['cmd /c if exist x git reset --hard', 'git reset --hard'],
+    ['cmd /c @git reset --hard', 'git reset --hard'],
     ["Start-Process git -ArgumentList 'push origin main'", 'git push'],
     ["Start-Process git 'reset --hard'", 'git reset --hard'],
     ["Start-Process -ArgumentList 'reset --hard' -FilePath git", 'git reset --hard'],
@@ -46,12 +51,24 @@ describe('git guardrails: PowerShell evaluators run the text they start', () => 
     ["Start-Process git -ArgumentList '-C . reset --hard'", 'git reset --hard'],
     ["Start-Process pwsh -ArgumentList '-c \"git reset --hard\"'", 'git reset --hard'],
     ["Start-Process -FilePath:git -ArgumentList:'reset --hard'", 'git reset --hard'],
+    ["Start-Process git -ArgumentList 'reset', '--hard'", 'git reset --hard'],
+    ['Start-Process git -ArgumentList "clean", "-fdx"', 'git clean -f'],
+    ['Start-Process git -ArgumentList reset, --hard', 'git reset --hard'],
+    ["Start-Process git 'reset','--hard'", 'git reset --hard'],
+    ["Start-Process git -ArgumentList '-C', 'repo', 'reset', '--hard'", 'git reset --hard'],
+    ["Start-Process git '-C','repo','reset','--hard'", 'git reset --hard'],
+    ["Start-Process git -ArgumentList:'reset','--hard'", 'git reset --hard'],
+    ["Start-Process -WorkingDirectory ../SB git 'reset --hard'", 'git reset --hard'],
+    ["Start-Process -Working C:\\r git 'reset --hard'", 'git reset --hard'],
+    ['pwsh -WorkingDirectory /x -c "git push"', 'git push'],
     ['start git push', 'git push'],
     ["`i`ex 'git reset --hard'", 'git reset --hard'],
     ["Invoke-Expr`ession 'git reset --hard'", 'git reset --hard'],
     ['pw`sh -c \'git reset --hard\'', 'git reset --hard'],
     ['c`md /c "git reset --hard"', 'git reset --hard'],
     ["@'\ngit reset --hard\n'@ | iex", 'git reset --hard'],
+    ['"git reset --hard" | pwsh -c -', 'git reset --hard'],
+    ['"git reset --hard" | pwsh -File -', 'git reset --hard'],
     ["Set-Location /tmp/x; iex 'git reset --hard'", 'git reset --hard'],
     ["Set-Location -Path /tmp/x; pwsh -c 'git push'", 'git push'],
     ['cmd /c "echo" ; cmd /c "git push"', 'git push'],
@@ -61,6 +78,10 @@ describe('git guardrails: PowerShell evaluators run the text they start', () => 
     ['iex $x', null],
     ['pwsh -c $x', null],
     ['Get-Content notes.txt | iex', null],
+    ["Start-Process git -ArgumentList 'status', '--short'", null],
+    ["Start-Process git 'status','--short'", null],
+    ['"git push --force is banned" | pwsh -File .\\log.ps1', null],
+    ['cmd /c if exist x echo git reset --hard', null],
     ['git status', null],
     ['git diff', null],
     ['Get-ChildItem', null],
@@ -88,6 +109,7 @@ describe('git guardrails: PowerShell evaluators run the text they start', () => 
     ["Start-Process msiexec.exe -ArgumentList '/i','app.msi','/qn' -Wait"],
     ['Start-Process npm -ArgumentList "run","build"'],
     ["Start-Process git -ArgumentList 'status','--short'"],
+    ['Start-Process -WorkingDirectory $d git status'],
     ['pwsh -File $PSScriptRoot\\build.ps1'],
     ['cmd /c "echo $env:PATH"'],
     ['cmd /c dir *.log'],
@@ -111,9 +133,24 @@ describe('git guardrails: PowerShell evaluators run the text they start', () => 
     expect(await verdict(command)).toBeNull();
   });
 
-  // Not read, as a Bash guard does not read a group or substitution in bash -c "$(...)": the call passes.
-  it('passes a group that is the text of the call (named residual)', async () => {
+  // A group that is the text of the call is not read (a named residual).
+  it('passes a group that is the text of the call', async () => {
     expect(await verdict('Invoke-Expression ("git push")')).toBeNull();
+  });
+});
+
+describe('git guardrails: the directory of a PowerShell evaluator text', () => {
+  it.each([
+    ["Start-Process -WorkingDirectory /x git 'reset --hard'", '/x'],
+    ["Start-Process -Working /x git 'reset --hard'", '/x'],
+    ['pwsh -WorkingDirectory /x -c "git push"', '/x'],
+    ['cmd /c git push', '/cwd'],
+  ])('%s runs its text in %s', (command, dir) => {
+    expect(evaluatedTexts(command, '/cwd')[0].dir).toBe(dir);
+  });
+
+  it('a -WorkingDirectory that is not literal leaves the directory unknown', () => {
+    expect(evaluatedTexts("Start-Process -WorkingDirectory $d git 'reset --hard'", '/cwd')[0].dir).toBeNull();
   });
 });
 
