@@ -2332,7 +2332,6 @@ export async function pollTelegram(
       );
       if (success) {
         state.messagesInjected++;
-
         await acknowledgeTelegramInjection(config, msg.message_id, text);
       } else {
         state.errors++;
