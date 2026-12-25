@@ -3,6 +3,7 @@ import { spawnSync } from 'child_process';
 import { realpathSync } from 'fs';
 import { homedir } from 'os';
 import { join, sep } from 'path';
+import { teamStateRoot } from '../state-paths.js';
 import {
   getContract,
   buildLaunchArgs,
@@ -604,9 +605,12 @@ describe('model-contract', () => {
       expect(buildLaunchArgs('codex', base)).toEqual(['--dangerously-bypass-approvals-and-sandbox']);
     });
 
-    it('codex runs under the sandbox OMC_SANDBOX_MODE names', () => {
+    it('codex runs under the sandbox OMC_SANDBOX_MODE names and grants the team state root outside the cwd', () => {
+      // The state root lies outside the workspace-write cwd (/tmp), so buildLaunchArgs appends --add-dir after the sandbox flags.
+      const stateRoot = teamStateRoot('/tmp', 't');
+      expect(stateRoot.startsWith('/tmp/')).toBe(false);
       expect(buildLaunchArgs('codex', { ...base, sandboxMode: 'workspace-write' }))
-        .toEqual(['--sandbox', 'workspace-write', '--ask-for-approval', 'never']);
+        .toEqual(['--sandbox', 'workspace-write', '--ask-for-approval', 'never', '--add-dir', stateRoot]);
     });
 
     it('a read-only role leaves the codex launch arguments unchanged', () => {
