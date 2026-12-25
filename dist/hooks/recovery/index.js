@@ -36,21 +36,21 @@ export { handleSessionRecovery, detectErrorType as detectSessionErrorType, isRec
 export async function handleRecovery(input) {
     const { sessionId, error, toolName, toolOutput, message, config } = input;
     // Priority 1: Context Window Limit
-    if (error && config?.contextWindowRecovery !== false) {
+    if (error) {
         const contextResult = handleContextWindowRecovery(sessionId, error, config);
         if (contextResult.attempted && contextResult.success) {
             return contextResult;
         }
     }
     // Priority 2: Session Recovery
-    if (error && config?.sessionRecovery !== false) {
+    if (error) {
         const sessionResult = await handleSessionRecovery(sessionId, error, message, config);
         if (sessionResult.attempted && sessionResult.success) {
             return sessionResult;
         }
     }
     // Priority 3: Edit Error Recovery
-    if (toolName && toolOutput && config?.editErrorRecovery !== false) {
+    if (toolName && toolOutput) {
         const editResult = handleEditErrorRecovery(toolName, toolOutput);
         if (editResult.attempted && editResult.success) {
             return editResult;
@@ -118,9 +118,7 @@ export function createRecoveryHook(config) {
          * Post-tool execution hook for edit error recovery
          */
         afterToolExecute: (input) => {
-            const result = config?.editErrorRecovery !== false
-                ? handleEditErrorRecovery(input.tool, input.output)
-                : { attempted: false, success: false };
+            const result = handleEditErrorRecovery(input.tool, input.output);
             if (result.attempted && result.success) {
                 return {
                     output: processEditOutput(input.tool, input.output),

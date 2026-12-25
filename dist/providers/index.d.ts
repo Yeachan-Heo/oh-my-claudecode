@@ -14,10 +14,6 @@ export declare function resetProviderCache(): void;
  */
 export declare function detectProvider(remoteUrl: string): ProviderName;
 /**
- * The provider of a host name alone: a lowercase host with no user, port or path.
- */
-export declare function providerOfHost(host: string): ProviderName;
-/**
  * Parse a git remote URL into structured components.
  * Supports HTTPS, SSH (SCP-style), and provider-specific formats.
  */

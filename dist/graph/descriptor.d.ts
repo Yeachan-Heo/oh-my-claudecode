@@ -43,9 +43,7 @@ export declare function parseGraphDescriptor(input: unknown): GraphDescriptor;
  * defensive `structuredClone` + `deepFreeze` with `descriptor_hash`. Input
  * carrying a `descriptor_hash` is rejected with a directed error.
  */
-export declare function sealGraphDescriptor(input: unknown, options?: {
-    readonly checkWhenSwitch?: boolean;
-}): SealedGraphDescriptor;
+export declare function sealGraphDescriptor(input: unknown): SealedGraphDescriptor;
 /**
  * Sole persisted → scheduler producer. Requires a well-formed `descriptor_hash`;
  * strict schema parse → full validation → recompute the hash and compare with

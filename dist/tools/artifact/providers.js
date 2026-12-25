@@ -1,30 +1,13 @@
 /**
  * The providers that the environment configures. A provider with no settings is not registered, so its name
  * is refused by artifact_publish with the list of the configured ones.
- *
- * Cloudflare Pages is registered whenever its credentials are set, with or without OMC_PUBLISH: a published session
- * can still be read and removed with the switch off. Publishing needs the switch; `omc publish` enforces it.
  */
 import { cloudflareProvider } from './cloudflare.js';
-import { cloudflarePagesSettings, createCloudflarePagesProvider } from './cloudflare-pages.js';
 import { s3Provider } from './s3.js';
 import { vercelProvider } from './vercel.js';
-function cloudflarePagesProvider(env) {
-    const settings = cloudflarePagesSettings(env);
-    if (settings.accountId === undefined || settings.apiToken === undefined)
-        return undefined;
-    const provider = createCloudflarePagesProvider({ env, fetchFn: fetch });
-    // The tool path reads and removes only. Publishing goes through `omc publish`, which masks secrets and asks for consent.
-    return {
-        ...provider,
-        async publish() {
-            throw new Error('Cloudflare Pages publishes only through omc publish: set OMC_PUBLISH=1 and run `omc publish <session-id> --yes`.');
-        },
-    };
-}
 export function artifactProviders(env) {
     const providers = {};
-    for (const provider of [s3Provider(env), vercelProvider(env), cloudflareProvider(env), cloudflarePagesProvider(env)]) {
+    for (const provider of [s3Provider(env), vercelProvider(env), cloudflareProvider(env)]) {
         if (provider !== undefined)
             providers[provider.id] = provider;
     }

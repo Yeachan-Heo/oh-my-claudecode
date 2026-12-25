@@ -7,11 +7,8 @@ import type { AutopilotStateForHud } from './elements/autopilot.js';
 import type { ApiKeySource } from './elements/api-key-source.js';
 import type { SessionSummaryState } from './elements/session-summary.js';
 import type { PayloadEstimate } from './payload-estimate.js';
-import type { CostForecastView } from './cost-forecast.js';
 import type { MissionBoardConfig, MissionBoardState } from './mission-board.js';
 import type { JevLiveState } from '../hooks/jev/live-state.js';
-import type { AccountPoolView } from './accounts-pool.js';
-import type { AttentionCache } from '../features/attention/index.js';
 import type { AgentKind, IncomingAgentMessage } from './agent-kind.js';
 export type { AutopilotStateForHud, ApiKeySource, SessionSummaryState };
 export interface BackgroundTask {
@@ -66,10 +63,6 @@ export interface StatuslineStdin {
             cache_creation_input_tokens?: number;
             cache_read_input_tokens?: number;
         };
-    };
-    /** Session cost from Claude Code statusline stdin (estimate at catalog prices; restarts at /clear) */
-    cost?: {
-        total_cost_usd?: number;
     };
     /** Rate limits from Claude Code statusline stdin */
     rate_limits?: {
@@ -304,20 +297,6 @@ export interface CustomProviderResult {
     /** Error message when command failed and no cache is available */
     error?: string;
 }
-/** A report_metric chart as the HUD reads it: a title and its rows. */
-export interface MetricChart {
-    title: string;
-    rows: Array<{
-        label: string;
-        value: number;
-    }>;
-}
-/** The charts of one agent of the session ("main" is the main thread). */
-export interface AgentMetricCharts {
-    agent: string;
-    updated_at: number;
-    charts: MetricChart[];
-}
 export interface HudRenderContext {
     /** Context window percentage (0-100) */
     contextPercent: number;
@@ -339,18 +318,12 @@ export interface HudRenderContext {
     activeAgents: ActiveAgent[];
     /** Todo list from transcript */
     todos: TodoItem[];
-    /** Cost forecast for the rest of the run; null when the element is off or has no data */
-    costForecast?: CostForecastView | null;
     /** Background tasks from HUD state */
     backgroundTasks: BackgroundTask[];
     /** Working directory */
     cwd: string;
     /** Mission-board snapshot (opt-in) */
     missionBoard?: MissionBoardState | null;
-    /** report_metric charts of this session, per agent (read only when elements.metrics is on) */
-    metricCharts?: AgentMetricCharts[] | null;
-    /** true in the watch loop: report_metric charts show every row, not one line per chart */
-    metricsDetailed?: boolean;
     /** Last activated skill from transcript */
     lastSkill: SkillInvocation | null;
     /** Rate limits result from built-in Anthropic/z.ai providers (includes error state) */
@@ -409,12 +382,6 @@ export interface HudRenderContext {
     payloadEstimate?: PayloadEstimate | null;
     /** Jev judgment-point states and open breaker; null while no point runs. */
     jevState?: JevLiveState | null;
-    /** Account pool view of an account session (OMC_ACCOUNTS_STATE_DIR set); null outside one, and null when the pool line is off. */
-    accountPool?: AccountPoolView | null;
-    /** True in an account session (OMC_ACCOUNTS_STATE_DIR set), whether or not the pool line is shown. */
-    accountSession?: boolean;
-    /** Cached attention queue; null while OMC_ATTENTION is not 1 or no cache exists. */
-    attention?: AttentionCache | null;
 }
 export type HudPreset = 'minimal' | 'focused' | 'full' | 'opencode' | 'dense';
 /**
@@ -507,7 +474,6 @@ export interface HudElementConfig {
     hostname: boolean;
     profile: boolean;
     missionBoard?: boolean;
-    metrics?: boolean;
     promptTime: boolean;
     sessionHealth: boolean;
     sessionDisplay?: 'duration' | 'id';
@@ -516,15 +482,12 @@ export interface HudElementConfig {
     showTokens?: boolean;
     enterpriseMode?: boolean;
     showEnterpriseCost?: boolean;
-    showCostForecast?: boolean;
     useBars: boolean;
     showCallCounts?: boolean;
     callCountsFormat?: CallCountsFormat;
     showLastTool?: boolean;
     sessionSummary: boolean;
     jev?: boolean;
-    accountPool?: boolean;
-    attention?: boolean;
     maxOutputLines: number;
     safeMode: boolean;
 }
@@ -537,8 +500,6 @@ export interface HudThresholds {
     contextCritical: number;
     /** Ralph iteration that triggers warning color (default: 7) */
     ralphWarning: number;
-    /** Session cost forecast (USD) above which the cost forecast element is flagged. Unset: no ceiling; OMC_BUDGET_CEILING overrides it. */
-    budgetWarning?: number;
 }
 export interface ContextLimitWarningConfig {
     /** Context percentage threshold that triggers the warning banner (default: 80) */

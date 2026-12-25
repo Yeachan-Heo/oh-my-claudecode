@@ -20,8 +20,8 @@ export declare function readRevisionedTeamConfig(teamName: string, cwd: string):
     config: TeamConfig;
     stateRevision: number;
 } | null>;
-/** Reject a stale recovery writer before projecting config/manifest. `bound` is documented on SaveTeamConfigAtRevisionOptions. */
-export declare function withTeamConfigMutationLock<T>(teamName: string, cwd: string, fn: () => Promise<T> | T, bound?: LockBound): Promise<T>;
+/** Reject a stale recovery writer before projecting config/manifest. */
+export declare function withTeamConfigMutationLock<T>(teamName: string, cwd: string, fn: () => Promise<T> | T): Promise<T>;
 /** Establish revision authority from a locked re-read of a legacy config. */
 export declare function migrateTeamConfigRevision(teamName: string, cwd: string): Promise<{
     config: TeamConfig;
@@ -41,21 +41,6 @@ export interface SaveTeamConfigAtRevisionOptions {
      * Authorizes clearing a fence. Release is never implied by numeric revision CAS alone.
      */
     release?: FenceReclaimAuthorization;
-    /**
-     * Authorizes the one leader_session_id change a /clear or /resume makes: from the ending session to its successor.
-     */
-    leaderSessionRebind?: {
-        from: string;
-    };
-    /**
-     * Bounds the config lock for a caller that must finish inside a hook budget: the wait for the lock and every process-start
-     * read it makes. A read that does not answer in time is unknown; the lock is neither taken nor released, and the call throws.
-     */
-    lockBound?: LockBound;
-}
-export interface LockBound {
-    waitMs: number;
-    probeTimeoutMs: number;
 }
 /**
  * Trust boundary: a proposed config may only retain/replace active fences when
@@ -65,7 +50,6 @@ export interface LockBound {
  */
 export declare function assertActiveFenceOwnershipTransition(current: TeamConfig, proposed: TeamConfig, options?: SaveTeamConfigAtRevisionOptions): void;
 export declare function saveTeamConfigAtRevision(config: TeamConfig, expectedRevision: number, cwd: string, afterCommit?: () => Promise<void> | void, options?: SaveTeamConfigAtRevisionOptions): Promise<boolean>;
-export declare function rebindTeamLeaderSession(teamName: string, cwd: string, fromSessionId: string, toSessionId: string): Promise<boolean>;
 export declare function readTeamManifest(teamName: string, cwd: string): Promise<TeamManifestV2 | null>;
 export declare function readWorkerStatus(teamName: string, workerName: string, cwd: string): Promise<WorkerStatus>;
 export declare function readWorkerHeartbeat(teamName: string, workerName: string, cwd: string): Promise<WorkerHeartbeat | null>;
@@ -86,11 +70,5 @@ export declare function writeWorkerInbox(teamName: string, workerName: string, c
  * lifecycle lock recursively.
  */
 export declare function commitInitialTeamConfigUnderLock(config: TeamConfig, cwd: string, instance: TeamInstanceBinding): Promise<void>;
-/**
- * Plain config writer for saves that keep active fences as they are or advance a
- * same-owner fence. It runs the fence ownership check with default options, so it
- * cannot clear, reclaim or replace a fence owned by another operation. Fence release
- * and reclaim go through saveTeamConfigAtRevision with explicit options.
- */
 export declare function saveTeamConfig(config: TeamConfig, cwd: string, expectedRevision?: number): Promise<void>;
 export declare function withScalingLock<T>(teamName: string, cwd: string, fn: () => Promise<T>, timeoutMs?: number): Promise<T>;

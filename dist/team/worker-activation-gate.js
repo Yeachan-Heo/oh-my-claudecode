@@ -3,7 +3,6 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { buildProviderSpawnEnvironment, buildProviderSpawnInvocation, buildWorkerLaunchBootstrapSpec, materializeProviderSpawnInvocation, readProviderCompletionExitCode, withWorkerLaunchAttemptFence, WORKER_LAUNCH_RECOVERY_GATE_CONTAINED_ENV, } from './worker-launch-ack.js';
 import { captureOwnedProcessGroup, getProcessStartIdentitySync, isProcessAlive, terminateOwnedProcessTree } from '../platform/process-utils.js';
-import { assertWorkerBinaryAttested } from './binary-attestation.js';
 async function writeAtomic(path, value) {
     await mkdir(dirname(path), { recursive: true });
     const temporary = `${path}.tmp.${process.pid}.${Date.now()}`;
@@ -81,36 +80,6 @@ export async function runWorkerActivationGate(gate) {
             superviseProcessTree: true,
             completionIdentity: buildWorkerLaunchBootstrapSpec(launchAttempt, gate.providerArgv, gate.cwd, { providerEnv }),
         });
-        // Revalidate at the actual provider-spawn boundary: the owner's check ran before this gate was
-        // launched, and activation, adoption and service reconciliation can take long enough to swap the CLI.
-        if (gate.binaryAttestation || gate.attestationRequired === true) {
-            try {
-                assertWorkerBinaryAttested(gate.agentType ?? 'worker', gate.binaryAttestation, true);
-            }
-            catch (error) {
-                const message = error instanceof Error ? error.message : String(error);
-                await invocation.cleanup().catch(() => undefined);
-                const refusalTerminal = {
-                    ...expected,
-                    provider_pid: null,
-                    outcome: 'binary_attestation_failed',
-                    cleanup_verified: true,
-                    error: message,
-                    written_at: new Date().toISOString(),
-                };
-                for (let attempt = 0; attempt < 5; attempt += 1) {
-                    try {
-                        await writeAtomic(`${gate.runPath}.terminal`, refusalTerminal);
-                        break;
-                    }
-                    catch {
-                        if (attempt < 4)
-                            await new Promise(resolve => setTimeout(resolve, 10 * (attempt + 1)));
-                    }
-                }
-                return { outcome: 'binary_attestation_failed', error: message };
-            }
-        }
         const child = spawn(invocation.command, invocation.args, {
             cwd: gate.cwd,
             env: buildProviderSpawnEnvironment(providerEnv, invocation),
@@ -150,11 +119,8 @@ export async function runWorkerActivationGate(gate) {
             child.once('exit', async (exitCode, signal) => {
                 const effectiveExitCode = supervisedExitCode ?? exitCode;
                 const effectiveSignal = supervisedExitCode === null ? signal : null;
-                const terminated = terminationResult ? await terminationResult === 'terminated' : false;
-                // Under durable containment the provider shares the bootstrap's process group, so the
-                // gate can only signal launch.sh by pid. That does not prove its descendants are gone.
-                const cleanupVerified = terminated && !containedByDurableBootstrap;
-                await finish(terminated
+                const cleanupVerified = terminationResult ? await terminationResult === 'terminated' : false;
+                await finish(cleanupVerified
                     ? { outcome: 'ran', exitCode: effectiveExitCode, signal: effectiveSignal }
                     : { outcome: 'provider_cleanup_unverified' }, { outcome: cleanupVerified ? 'exit' : 'cleanup_unverified', cleanup_verified: cleanupVerified,
                     exit_code: effectiveExitCode, signal: effectiveSignal });

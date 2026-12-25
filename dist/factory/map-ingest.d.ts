@@ -11,24 +11,13 @@
  * a network.
  */
 import { type Frontier, type TicketRecord } from './map-frontier.js';
-export interface GhRunnerOptions {
-    timeoutMs?: number;
-}
 export interface GhRunner {
-    (args: string[], options?: GhRunnerOptions): {
+    (args: string[]): {
         status: number | null;
         stdout: string;
         stderr: string;
     };
 }
-/** @internal Exposed for tests. */
-export declare const TRACKED_IDENTITY_SCRIPT: string;
-/** @internal Exposed for tests. */
-export declare const POSIX_TRACKED_GH_SCRIPT: string;
-/** @internal Exposed for tests. */
-export declare const TRACKED_GH_SCRIPT: string;
-/** @internal After the Windows wrapper exits, terminate and wait for its actual gh child if it is still alive. */
-export declare function drainTrackedChild(pidFile: string, expectedToken: string, scanToken: boolean): boolean;
 export declare const defaultGhRunner: GhRunner;
 export interface MapRef {
     repo: string;

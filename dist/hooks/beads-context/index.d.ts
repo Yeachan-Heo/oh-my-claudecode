@@ -1,14 +1,17 @@
-import { type OMCConfig } from '../../features/auto-update.js';
-import type { BeadsContextConfig } from './types.js';
-export { getBeadsInstructions, buildBeadsContext } from './core.js';
+import type { TaskTool, BeadsContextConfig } from './types.js';
+export type { TaskTool, BeadsContextConfig } from './types.js';
 export { BEADS_INSTRUCTIONS, BEADS_RUST_INSTRUCTIONS } from './constants.js';
-export type { TaskTool, BeadsContextConfig, BeadsPrimeResult } from './types.js';
 /**
- * Beads context config from omc-config.json (or from the given parsed config).
+ * Get beads instructions for the given tool variant.
  */
-export declare function getBeadsContextConfig(omcConfig?: Partial<OMCConfig>): BeadsContextConfig;
+export declare function getBeadsInstructions(tool: Exclude<TaskTool, 'builtin'>): string;
 /**
- * Register beads context for a session. Returns false when no instructions are injected.
+ * Read beads context config from omc-config.json.
+ */
+export declare function getBeadsContextConfig(): BeadsContextConfig;
+/**
+ * Register beads context for a session.
+ * Called from setup hook on session init.
  */
 export declare function registerBeadsContext(sessionId: string): boolean;
 /**

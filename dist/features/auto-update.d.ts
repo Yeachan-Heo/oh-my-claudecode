@@ -23,10 +23,7 @@ export declare function syncPluginCache(verbose?: boolean): {
     activeRootsSynced: boolean;
     errors: string[];
 };
-/**
- * Installation paths (respects CLAUDE_CONFIG_DIR env var at import time).
- * Functions resolve their files per call, so a later change to the env var is honored.
- */
+/** Installation paths (respects CLAUDE_CONFIG_DIR env var) */
 export declare const CLAUDE_CONFIG_DIR: string;
 export declare const VERSION_FILE: string;
 export declare const CONFIG_FILE: string;
@@ -129,14 +126,6 @@ export interface OMCConfig {
     /** Absolute path to the Node.js binary detected at setup time.
      *  Used by find-node.sh so hooks work for nvm/fnm users where node is not on PATH. */
     nodeBinary?: string;
-    /** Whether session start shows a one-time request to star the repository (default: false).
-     *  The SessionStart hook reads this key from the file itself. */
-    starReminder?: boolean;
-    /** Anonymous update telemetry (off by default). OMC_TELEMETRY_URL overrides endpoint. */
-    telemetry?: {
-        enabled?: boolean;
-        endpoint?: string;
-    };
 }
 /**
  * Read the OMC configuration
@@ -230,14 +219,10 @@ export declare function fetchLatestRelease(): Promise<ReleaseInfo>;
  * Returns: -1 if a < b, 0 if a == b, 1 if a > b
  */
 export declare function compareVersions(a: string, b: string): number;
-export interface CheckForUpdatesOptions {
-    /** Do not wait for telemetry sends; set by the silent paths that run inside the SessionStart hook. */
-    background?: boolean;
-}
 /**
  * Check for available updates
  */
-export declare function checkForUpdates(options?: CheckForUpdatesOptions): Promise<UpdateCheckResult>;
+export declare function checkForUpdates(): Promise<UpdateCheckResult>;
 /**
  * Reconcile runtime state after update
  *
@@ -249,19 +234,16 @@ export declare function reconcileUpdateRuntime(options?: {
     skipGracePeriod?: boolean;
     pluginCacheAlreadySynced?: boolean;
 }): UpdateReconcileResult;
-export interface PerformUpdateOptions {
+/**
+ * Download and execute the install script to perform an update
+ */
+export declare function performUpdate(options?: {
     skipConfirmation?: boolean;
     verbose?: boolean;
     standalone?: boolean;
     clean?: boolean;
     unattended?: boolean;
-    /** Do not wait for telemetry sends; set by the silent path that runs inside the SessionStart hook. */
-    background?: boolean;
-}
-/**
- * Download and execute the install script to perform an update
- */
-export declare function performUpdate(options?: PerformUpdateOptions): Promise<UpdateResult>;
+}): Promise<UpdateResult>;
 /**
  * Get a formatted update notification message
  */

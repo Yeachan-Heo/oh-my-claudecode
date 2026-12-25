@@ -8,10 +8,10 @@
  * When set, state is stored at $OMC_STATE_DIR/{project-identifier}/ instead
  * of {worktree}/.omc/. This preserves state across worktree deletions.
  */
+import { createHash } from 'crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFileSync } from 'child_process';
 import { closeSync, existsSync, lstatSync, mkdirSync, readSync, realpathSync, readdirSync, writeFileSync, unlinkSync, statSync } from 'fs';
-import { createHash } from 'crypto';
 import { homedir, tmpdir } from 'os';
 import { resolve, normalize, relative, sep, join, isAbsolute, basename, dirname } from 'path';
 import { pathToFileURL } from 'url';
@@ -107,16 +107,9 @@ export function findWorkspaceRoot(startDir, env = process.env) {
         workspaceCacheMap.set(current, cached);
         return cached;
     }
-    // Compare canonical paths: a $HOME reached through a symlink is still $HOME.
     const home = (() => {
         try {
-            const path = resolve(homedir());
-            try {
-                return realpathSync(path);
-            }
-            catch {
-                return path;
-            }
+            return resolve(homedir());
         }
         catch {
             return null;
@@ -127,7 +120,7 @@ export function findWorkspaceRoot(startDir, env = process.env) {
     while (true) {
         // Stop before scanning $HOME (or above) so a stray ~/.omc-workspace does
         // not collapse unrelated repos under home into one shared state root.
-        if (home && (cursor === home || sameCanonicalPath(cursor, home)))
+        if (home && cursor === home)
             break;
         if (existsSync(join(cursor, WORKSPACE_MARKER))) {
             result = cursor;
@@ -270,10 +263,6 @@ function sensitiveAbsoluteRoots() {
             roots.push(`${drive}\\Windows`, `${drive}\\Program Files`, `${drive}\\Program Files (x86)`, `${drive}\\ProgramData`);
     }
     else {
-        // Subdirectories of /tmp and /private/tmp are roots only behind OMC_STATE_TMP_ROOTS_SENSITIVE=1.
-        // The exact paths stay sensitive either way (isSensitiveStateLocation).
-        if (process.env.OMC_STATE_TMP_ROOTS_SENSITIVE === '1')
-            roots.push('/tmp', '/private/tmp');
         roots.push('/var', '/usr', '/etc', '/opt', '/private/var');
     }
     return roots;
@@ -338,41 +327,6 @@ export function isSensitiveStateLocation(dir) {
         const normalizedRoot = process.platform === 'win32' ? canonicalRoot.toLowerCase() : canonicalRoot;
         return normalizedCandidate === normalizedRoot || isWithinPath(normalizedRoot, normalizedCandidate);
     });
-}
-/**
- * The OMC root of a team container worker: the leader's, which is the directory three levels above the mounted
- * team state root `<omc root>/state/team/<team>`. It is returned only for the leader's own directory
- * (OMC_TEAM_LEADER_CWD), where `omc team api` resolves the leader root. A worker's worktree keeps the root the host
- * would resolve, so its sessions, logs and notepad stay under the worktree. The container may mask `.git` and has
- * no host HOME, so this makes no git or home lookup. Null unless the container launch set OMC_TEAM_IN_CONTAINER=1.
- */
-function containerTeamOmcRoot(worktreeRoot, env) {
-    if (env.OMC_TEAM_IN_CONTAINER !== '1')
-        return null;
-    const leaderCwd = env.OMC_TEAM_LEADER_CWD?.trim();
-    if (!worktreeRoot || !leaderCwd || !isAbsolute(leaderCwd))
-        return null;
-    if (comparablePath(worktreeRoot) !== comparablePath(leaderCwd))
-        return null;
-    const stateRoot = env.OMC_TEAM_STATE_ROOT?.trim();
-    if (!stateRoot || !isAbsolute(stateRoot))
-        return null;
-    const teamRoot = resolve(stateRoot);
-    const stateDir = dirname(dirname(teamRoot));
-    if (basename(dirname(teamRoot)) !== 'team' || basename(stateDir) !== 'state')
-        return null;
-    return dirname(stateDir);
-}
-function comparablePath(path) {
-    const resolved = resolve(path);
-    let canonical = resolved;
-    try {
-        canonical = realpathSync(resolved);
-    }
-    catch {
-        // A missing path is compared lexically.
-    }
-    return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
 }
 function resolveNonGitFallbackRoot() {
     const home = resolve(homedir());
@@ -582,22 +536,6 @@ function canonicalizeExistingPath(path) {
     }
     catch {
         return null;
-    }
-}
-/** Real path of an existing path, or of a missing one resolved through its nearest existing ancestor. */
-function canonicalizeWithMissingTail(path) {
-    const absolute = resolve(path);
-    const tail = [];
-    let existing = absolute;
-    for (;;) {
-        const real = canonicalizeExistingPath(existing);
-        if (real !== null)
-            return join(real, ...tail);
-        const parent = dirname(existing);
-        if (parent === existing)
-            return normalize(absolute);
-        tail.unshift(basename(existing));
-        existing = parent;
     }
 }
 function sameCanonicalPath(left, right) {
@@ -967,14 +905,6 @@ export function getWorktreeRoot(cwd) {
     return root;
 }
 /**
- * The directory that anchors project state for `directory`: its git worktree root, or the literal git toplevel under
- * OMC_STATE_DIR (as resolveToWorktreeRoot picks it). A directory outside git is returned unchanged. Unlike
- * resolveToWorktreeRoot it neither logs nor falls back to the process cwd.
- */
-export function resolveSessionStateAnchor(directory, env = process.env) {
-    return (env.OMC_STATE_DIR ? getGitTopLevel(directory) : getWorktreeRoot(directory)) ?? directory;
-}
-/**
  * Validate that a path is safe (no traversal attacks).
  *
  * @throws Error if path contains traversal sequences
@@ -1044,10 +974,9 @@ const siblingRetrofitWarned = new Set();
 export function warnSiblingRetrofit(workspaceAnchor, sessionId) {
     if (siblingRetrofitWarned.has(workspaceAnchor))
         return;
-    // Persistent per-session disk dedupe; an unvalidated sessionId must never
-    // name a file, so the disk marker is skipped unless it passes SESSION_ID_REGEX.
+    // Persistent per-session disk dedupe
     const sharedOmc = join(workspaceAnchor, OmcPaths.ROOT);
-    if (sessionId && SESSION_ID_REGEX.test(sessionId)) {
+    if (sessionId) {
         const markerPath = join(sharedOmc, 'state', `sibling-retrofit-warned-${sessionId}.json`);
         if (existsSync(markerPath)) {
             siblingRetrofitWarned.add(workspaceAnchor);
@@ -1081,7 +1010,7 @@ export function warnSiblingRetrofit(workspaceAnchor, sessionId) {
         `  To migrate legacy state: OMC_MIGRATE_LEGACY_STATE=1 omc setup\n` +
         `  Or manually copy state files to ${sharedOmc}/state/\n`);
     // Write disk marker so subsequent hook firings in the same session stay silent
-    if (sessionId && SESSION_ID_REGEX.test(sessionId)) {
+    if (sessionId) {
         try {
             const stateDir = join(sharedOmc, 'state');
             if (!existsSync(stateDir))
@@ -1263,9 +1192,6 @@ export function getProjectIdentifier(worktreeRoot, env = process.env) {
  * @returns Absolute path to the omc root directory
  */
 export function getOmcRoot(worktreeRoot, env = process.env, warn = console.warn) {
-    const containerRoot = containerTeamOmcRoot(worktreeRoot, env);
-    if (containerRoot)
-        return containerRoot;
     const customDir = env.OMC_STATE_DIR;
     if (customDir) {
         // Centralized state lives at $OMC_STATE_DIR/{projectId} — outside the
@@ -1347,26 +1273,12 @@ export function getOmcRoot(worktreeRoot, env = process.env, warn = console.warn)
     return join(root, OmcPaths.ROOT);
 }
 /**
- * The .omc root of a project for the files a tool writes: getOmcRoot inside a git repository or a workspace root, and
- * <project>/.omc outside them. getOmcRoot outside git is ~/.omc, which every such project would share, so it is not used there.
- */
-export function projectOmcRoot(project, env = process.env) {
-    const marker = findWorkspaceRoot(project, env);
-    // A marker in a sensitive place (the temp directory, home) anchors nothing, as in getOmcRoot.
-    const workspaceRoot = marker !== null && !isSensitiveStateLocation(marker) ? marker : null;
-    const gitRoot = getGitTopLevel(project);
-    if (workspaceRoot === null && gitRoot === null)
-        return join(project, '.omc');
-    // getOmcRoot is called with the top level, so a subdirectory of a repository uses the repository's .omc.
-    return getOmcRoot(workspaceRoot ?? gitRoot ?? project, env);
-}
-/**
  * Project-local `.omc` directory of `dir`, exactly `<dir>/.omc`.
  *
  * For data that belongs to the project directory itself, such as cron scripts
- * and the debug adapter file the user writes into the project. Unlike getOmcRoot(), it never
- * follows OMC_STATE_DIR, never climbs to a git toplevel or workspace marker, and never falls back
- * to the home directory for a non-git project.
+ * the user writes into the project. Unlike getOmcRoot(), it never follows
+ * OMC_STATE_DIR, never climbs to a git toplevel or workspace marker, and never
+ * falls back to the home directory for a non-git project.
  */
 export function getProjectOmcDir(dir) {
     return join(dir, OmcPaths.ROOT);
@@ -1538,33 +1450,26 @@ export function isValidTranscriptPath(transcriptPath) {
     if (transcriptPath.includes('..')) {
         return false;
     }
-    // Only "~" and "~/" name the home directory; "~name" is a relative path.
-    const homeRelative = transcriptPath === '~' || transcriptPath.startsWith('~/') || transcriptPath.startsWith('~\\');
     // Must be absolute
-    if (!isAbsolute(transcriptPath) && !homeRelative) {
+    if (!isAbsolute(transcriptPath) && !transcriptPath.startsWith('~')) {
         return false;
     }
     // Expand home directory if present
     let expandedPath = transcriptPath;
-    if (homeRelative) {
+    if (transcriptPath.startsWith('~')) {
         expandedPath = join(homedir(), transcriptPath.slice(1));
     }
-    // Compare real paths, so a symlink under an allowed prefix cannot point outside it.
-    // A missing file is resolved through its nearest existing ancestor, so it is compared
-    // in the same form as the prefixes (e.g. /tmp and /private/tmp on macOS).
-    const real = (path) => canonicalizeWithMissingTail(path);
-    const normalized = real(expandedPath);
+    // Normalize and check it's within allowed directories
+    const normalized = normalize(expandedPath);
     const home = homedir();
-    // Allowed: [$CLAUDE_CONFIG_DIR|~/.claude], its projects directory by real path (which may link to another disk),
-    // ~/.omc/..., system temp dir
+    // Allowed: [$CLAUDE_CONFIG_DIR|~/.claude], ~/.omc/..., system temp dir
     const allowedPrefixes = [
         getClaudeConfigDir(),
-        join(getClaudeConfigDir(), 'projects'),
         join(home, '.omc'),
         tmpdir(), // honors $TMPDIR; covers /tmp and macOS /var/folders defaults
         '/tmp',
         '/var/folders', // macOS temp
-    ].map(real);
+    ];
     return allowedPrefixes.some((prefix) => {
         const rel = relative(prefix, normalized);
         return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
@@ -1602,25 +1507,13 @@ export function resolveSessionStatePath(stateName, sessionId, worktreeRoot) {
 export function resolveSessionStatePaths(stateName, sessionId, worktreeRoot, opts) {
     const normalizedName = stateName.endsWith('-state') ? stateName : `${stateName}-state`;
     const fileName = opts?.fileName ?? `${normalizedName}.json`;
-    if ((opts?.fileName !== undefined || opts?.omcRoot !== undefined)
+    if (opts?.fileName !== undefined
         && (fileName.trim() !== fileName || !/^[A-Za-z0-9][A-Za-z0-9_-]*\.json$/.test(fileName))) {
         throw new Error(`Invalid session state filename: ${fileName}`);
     }
-    if (opts?.omcRoot !== undefined && opts.omcRoot.trim() === '') {
-        throw new Error('Invalid omcRoot: must be a non-empty path');
-    }
-    const anchor = opts?.omcRoot === undefined && worktreeRoot ? resolveSessionStateAnchor(worktreeRoot) : undefined;
-    const resolveFor = (relativePath) => {
-        if (opts?.omcRoot === undefined)
-            return resolveOmcPath(relativePath, anchor);
-        const root = resolve(opts.omcRoot);
-        const fullPath = resolve(root, relativePath);
-        const rel = relative(root, fullPath);
-        if (rel.startsWith('..') || isAbsolute(rel))
-            throw new Error(`Path escapes omc boundary: ${relativePath}`);
-        return fullPath;
-    };
-    const legacy = resolveFor(`state/${fileName}`);
+    const legacy = opts?.fileName
+        ? resolveOmcPath(`state/${fileName}`, worktreeRoot)
+        : resolveStatePath(stateName, worktreeRoot);
     if (!sessionId) {
         return {
             sessionScoped: '',
@@ -1629,19 +1522,8 @@ export function resolveSessionStatePaths(stateName, sessionId, worktreeRoot, opt
             effectiveWrite: legacy,
         };
     }
-    let resolvedSessionId = sessionId;
-    if (opts?.hashInvalidSessionId) {
-        try {
-            validateSessionId(resolvedSessionId);
-        }
-        catch {
-            resolvedSessionId = createHash('sha256').update(String(resolvedSessionId)).digest('hex');
-        }
-    }
-    else {
-        validateSessionId(resolvedSessionId);
-    }
-    const sessionScoped = resolveFor(`state/sessions/${resolvedSessionId}/${fileName}`);
+    validateSessionId(sessionId);
+    const sessionScoped = resolveOmcPath(`state/sessions/${sessionId}/${fileName}`, worktreeRoot);
     // effectiveRead probes session-scoped first; fall back to legacy when the
     // session-scoped file does not yet exist (first-read back-compat).
     const effectiveRead = (existsSync(sessionScoped) ? sessionScoped : legacy);
@@ -1669,8 +1551,7 @@ export function isLegacyStateMigrationEnabled() {
  */
 export function getSessionStateDir(sessionId, worktreeRoot) {
     validateSessionId(sessionId);
-    const anchor = worktreeRoot ? resolveSessionStateAnchor(worktreeRoot) : undefined;
-    return join(getOmcRoot(anchor), 'state', 'sessions', sessionId);
+    return join(getOmcRoot(worktreeRoot), 'state', 'sessions', sessionId);
 }
 /**
  * List all session IDs that have state directories.
@@ -1679,8 +1560,7 @@ export function getSessionStateDir(sessionId, worktreeRoot) {
  * @returns Array of session IDs
  */
 export function listSessionIds(worktreeRoot) {
-    const anchor = worktreeRoot ? resolveSessionStateAnchor(worktreeRoot) : undefined;
-    const sessionsDir = join(getOmcRoot(anchor), 'state', 'sessions');
+    const sessionsDir = join(getOmcRoot(worktreeRoot), 'state', 'sessions');
     if (!existsSync(sessionsDir)) {
         return [];
     }
@@ -2056,7 +1936,7 @@ export function resolveStateWorkingDirectory(workingDirectory) {
         return validateWorkingDirectoryOrLinkedWorktree(workingDirectory);
     }
     if (!workingDirectory)
-        return validateWorkingDirectoryOrLinkedWorktree();
+        return process.cwd();
     // Run the strict resolver first so a mixed git/non-git or foreign-repository
     // request cannot be silently substituted with the startup cwd.
     validateWorkingDirectoryOrLinkedWorktree(workingDirectory);
@@ -2206,8 +2086,7 @@ export function resolveWorkingDirectoryOrLinkedWorktree(workingDirectory) {
         catch {
             gitMetadataReal = gitMetadataDir;
         }
-        // A bare container's .git file is not a broken repository of this directory.
-        if (!sameCanonicalPath(gitMetadataReal, trustedRootReal) && !isBareRepository(gitMetadataReal)) {
+        if (!sameCanonicalPath(gitMetadataReal, trustedRootReal)) {
             throw new Error(formatGitProbeFailedMessage(workingDirectory));
         }
     }

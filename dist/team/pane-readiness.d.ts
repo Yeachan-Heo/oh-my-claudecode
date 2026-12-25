@@ -1,5 +1,4 @@
 import type { CliAgentType } from './model-contract.js';
-import { type BuiltinAgentType } from './providers.js';
 export type PaneTrustPromptKind = 'directory' | 'claude_directory' | 'codex_directory' | 'codex_resume_picker' | 'codex_hooks' | 'cursor_workspace_trust';
 /**
  * What one pane capture shows. The signals are independent: a working provider
@@ -30,7 +29,7 @@ export interface ProviderPanePatterns {
     readonly startupActivity: StartupActivitySignal | null;
 }
 export type StartupActivitySignal = 'busy_line' | 'live_process';
-export declare const PANE_PATTERNS: Readonly<Record<BuiltinAgentType, ProviderPanePatterns>>;
+export declare const PANE_PATTERNS: Readonly<Record<CliAgentType, ProviderPanePatterns>>;
 export declare function paneLineLooksLikeIdlePrompt(line: string, provider?: CliAgentType): boolean;
 export type ClaudeStartupDialogKind = 'claude_onboarding' | 'claude_bypass_permissions' | 'claude_fullscreen_renderer' | 'claude_startup_dialog_unidentified';
 export type ClaudeDialogKind = 'claude_directory' | 'claude_bypass_permissions' | 'claude_fullscreen_renderer';

@@ -20,24 +20,12 @@ import { CONTENT_RULE_PROJECT_SUBDIRS, TRACKED_TOOLS } from './constants.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 // Re-export all submodules
 export * from './types.js';
-// The glob matcher of path rules; a `when` block's path key uses the same matching (scripts/lib/content-rule-when.mjs).
-export { matchingGlob } from './matcher.js';
 export * from './constants.js';
 export * from './finder.js';
 export * from './parser.js';
 export * from './matcher.js';
 export * from './storage.js';
 export { clearInstructionsLoaded, recordInstructionsLoaded } from './instructions-loaded.js';
-// Media understanding (scripts/lib/media-understanding.mjs) gets its functions from this loader, see its loadBuilt(). The
-// imports run only when that step asks: the hooks that load this module on every session do not pay for voice or frames.
-export async function loadMediaUnderstanding() {
-    const [stt, frames] = await Promise.all([import('../../voice/stt.js'), import('../../tools/media-frames.js')]);
-    return {
-        transcribeQueued: stt.transcribeQueued,
-        mediaSettings: frames.mediaSettings,
-        writeContactSheet: frames.writeContactSheet,
-    };
-}
 /**
  * Resolve symlinks safely with fallback to original path.
  */
@@ -241,8 +229,7 @@ export function createRulesInjectorHook(workingDirectory) {
  * user-level rule uses the nearest project marker of `cwd`. Single-file rules are not content rules.
  * The search starts at `cwd` (findRuleFiles searches from the directory of the file it is given).
  */
-export function collectContentRuleFiles(startDir) {
-    const cwd = resolve(startDir);
+export function collectContentRuleFiles(cwd) {
     const projectRoot = findProjectRoot(cwd);
     const searchRoot = findGitRoot(cwd) ?? projectRoot;
     const hostRuleDir = join(getClaudeConfigDir(), 'rules');
@@ -265,14 +252,13 @@ export function collectContentRuleFiles(startDir) {
             realPath: candidate.realPath,
             relativePath: rel && !rel.startsWith('..') && !isAbsolute(rel) ? rel : candidate.path,
             projectRoot: candidate.isGlobal ? projectRoot : ownerDirOf(candidate.distance),
-            userLevel: candidate.isGlobal,
             // The host loads these directories itself and keeps every file in its context: a condition cannot hold back a file there.
             hostLoaded: /[\\/]\.claude[\\/]rules[\\/]/.test(candidate.path) || candidate.path.startsWith(hostRuleDir + sep),
         };
     });
 }
 /**
- * Read one content rule file. Returns null for a file without a `condition` or `when` (a path rule), a rule, or the reason the
+ * Read one content rule file. Returns null for a file without a `condition` (a path rule), a rule, or the reason the
  * file is skipped. A condition is checked here: a field with an invalid value, a pattern that does not compile, and a
  * pattern that `isSafe` refuses all skip the rule.
  */
@@ -285,21 +271,26 @@ export function loadContentRule(file, options = {}) {
         return { skip: 'unreadable' };
     }
     const { metadata, body } = parseRuleFrontmatter(raw);
-    // A when map that does not parse leaves no when value, but its invalid field still makes the file a content rule that is skipped.
-    const whenInvalid = metadata.invalidFields?.includes('when') ?? false;
-    if (metadata.condition === undefined && metadata.when === undefined && !whenInvalid)
+    if (metadata.condition === undefined)
         return null;
     if (file.hostLoaded)
         return { skip: 'host-loaded-dir' };
     if (metadata.invalidFields?.length)
         return { skip: 'invalid-field' };
-    // A judge answers the call after the deny check has to be final: a deny rule must not wait on a model.
-    if (metadata.action === 'deny' && metadata.classifier !== undefined)
-        return { skip: 'deny-with-judge' };
-    if (metadata.condition !== undefined) {
-        const skip = checkCondition(metadata.condition, metadata.conditionFlags ?? 'i', options);
-        if (skip)
-            return { skip };
+    const patterns = Array.isArray(metadata.condition) ? metadata.condition : [metadata.condition];
+    const flags = metadata.conditionFlags ?? 'i';
+    if (patterns.length === 0 || patterns.some((pattern) => pattern === ''))
+        return { skip: 'invalid-condition' };
+    for (const pattern of patterns) {
+        let regex;
+        try {
+            regex = new RegExp(pattern, flags);
+        }
+        catch {
+            return { skip: 'invalid-condition' };
+        }
+        if (options.isSafe && !options.isSafe(regex))
+            return { skip: 'unsafe-condition' };
     }
     const content = body.trim();
     // The state key of the rule: its file and everything that decides when it applies, not the body alone (two rule files can
@@ -315,12 +306,6 @@ export function loadContentRule(file, options = {}) {
         metadata.globs ?? null,
         content,
     ];
-    // The when block and the classifier decide when the rule applies, so a change of either is a new rule. Each is added only when
-    // set: the key of a rule without them stays the same.
-    if (metadata.when !== undefined)
-        stateKey.push(metadata.when);
-    if (metadata.classifier !== undefined)
-        stateKey.push(metadata.classifier);
     return {
         rule: {
             path: file.path,
@@ -329,26 +314,8 @@ export function loadContentRule(file, options = {}) {
             contentHash: createContentHash(JSON.stringify(stateKey)),
             metadata,
             projectRoot: file.projectRoot,
-            userLevel: file.userLevel,
         },
     };
-}
-function checkCondition(condition, flags, options) {
-    const patterns = Array.isArray(condition) ? condition : [condition];
-    if (patterns.length === 0 || patterns.some((pattern) => pattern === ''))
-        return 'invalid-condition';
-    for (const pattern of patterns) {
-        let regex;
-        try {
-            regex = new RegExp(pattern, flags);
-        }
-        catch {
-            return 'invalid-condition';
-        }
-        if (options.isSafe && !options.isSafe(regex))
-            return 'unsafe-condition';
-    }
-    return undefined;
 }
 /**
  * Get rules for a file path (simple utility function).

@@ -20,9 +20,7 @@
  *     human-approval node, exactly like typing y at the stdin prompt
  */
 import type { GraphHumanAskField } from "../types.js";
-import { type GhRunner } from "../../factory/map-ingest.js";
-import { type GateSpec } from "../gates.js";
-import type { ApprovalRequest, HumanApprovalPrompter, GatePrompter, HumanAskPrompter, HumanAskRequest } from "./types.js";
+import type { ApprovalRequest, HumanApprovalPrompter, HumanAskPrompter, HumanAskRequest } from "./types.js";
 type Decision = "approved" | "denied";
 /** Persisted pending-request artifact (one per activation). */
 export interface PendingApprovalRecord {
@@ -44,13 +42,6 @@ export interface PendingApprovalRecord {
 export interface AnswerDecisionRecord {
     readonly kind: "answer";
     readonly answer: unknown;
-    readonly decided_at: string;
-    readonly decided_by?: string;
-}
-/** Decision artifact of a gate node (`kind: "gate"`): written by `omc gate check` when the gate is satisfied. */
-export interface GateDecisionRecord {
-    readonly kind: "gate";
-    readonly outcome: "satisfied";
     readonly decided_at: string;
     readonly decided_by?: string;
 }
@@ -90,7 +81,7 @@ export interface RemoteApprovalGateOptions {
  * Parse one decision artifact. Returns null for anything that is not a
  * well-formed decision — malformed files are ignored, never trusted.
  */
-export declare function parseDecisionArtifact(raw: string): ApprovalDecisionRecord | AnswerDecisionRecord | GateDecisionRecord | null;
+export declare function parseDecisionArtifact(raw: string): ApprovalDecisionRecord | AnswerDecisionRecord | null;
 /**
  * Create a remote approval gate. Each prompt persists a pending artifact,
  * fires the best-effort notifier once, then polls for a decision artifact
@@ -110,11 +101,6 @@ export declare function listPendingApprovals(runsRoot: string): PendingApprovalE
  * written into a directory nobody polls.
  */
 export declare function writeApprovalDecision(runsRoot: string, runId: string, activationId: string, decision: Decision, decidedBy?: string): ApprovalDecisionRecord;
-/**
- * The approval decision already recorded for a gate, or null when there is none or it cannot be read.
- * A human-ask answer is not an approval decision.
- */
-export declare function readRecordedApprovalDecision(runsRoot: string, runId: string, activationId: string): Decision | null;
 export interface HumanAskPrompterOptions {
     readonly runsRoot: string;
     readonly runId: string;
@@ -145,50 +131,6 @@ export declare function writeHumanAnswer(options: {
     readonly projectRoot: string;
     readonly decidedBy?: string;
 }): AnswerDecisionRecord;
-/** Pending artifact of a gate node (`kind: "gate"`); `created_at` starts the timeout. */
-export interface GatePendingRecord {
-    readonly kind: "gate";
-    readonly run_id: string;
-    readonly node_id: string;
-    readonly activation_id: string;
-    readonly title: string;
-    readonly created_at: string;
-    readonly gate: GateSpec;
-    readonly timeout_ms: number;
-    readonly escalate: boolean;
-}
-/** One open gate as `omc gate check` and `listOpenGates` report it. */
-export interface OpenGate {
-    readonly run_id: string;
-    readonly node_id: string;
-    readonly activation_id: string;
-    readonly title: string;
-    readonly created_at: string;
-    readonly gate: {
-        readonly gate: GateSpec;
-        readonly timeout_ms: number;
-    };
-}
-export interface GatePrompterOptions {
-    readonly runsRoot: string;
-    readonly runId: string;
-    /** Runs `gh` for gh_run and gh_pr gates; defaults to the real gh CLI. */
-    readonly ghRunner?: GhRunner;
-    /** Escalation hook: receives one line when an escalating gate fails or expires. Errors are swallowed. */
-    readonly notifier?: (message: string) => void | Promise<void>;
-    /** Receives one line each time an open gate's check gets a new diagnosis (gh unavailable, gh call failed). Defaults to stderr. */
-    readonly reporter?: (line: string) => void;
-}
-/**
- * File-backed gate source. `open` writes the pending gate once; `poll` reports a
- * decision file (written by `omc gate check`) or evaluates the gate itself; `close`
- * retires the pending file after the runner has committed the outcome.
- */
-export declare function createGatePrompter(options: GatePrompterOptions): GatePrompter;
-/** Gates whose pending file exists in a runs root (read-only; malformed files are skipped). */
-export declare function listOpenGates(runsRoot: string): OpenGate[];
-/** Records that a gate is satisfied (`omc gate check`); the runner's poll observes it on its next tick. */
-export declare function writeGateDecision(runsRoot: string, runId: string, activationId: string, decidedBy?: string): void;
 /**
  * Remove a run's pending artifacts (best-effort housekeeping).
  *

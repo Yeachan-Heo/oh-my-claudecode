@@ -1,16 +1,38 @@
-import { getOMCConfig } from '../../features/auto-update.js';
 import { contextCollector } from '../../features/context-injector/index.js';
-import { getBeadsContextConfig as toBeadsContextConfig, getBeadsInstructions } from './core.js';
-export { getBeadsInstructions, buildBeadsContext } from './core.js';
+import { getOMCConfig } from '../../features/auto-update.js';
+import { BEADS_INSTRUCTIONS, BEADS_RUST_INSTRUCTIONS } from './constants.js';
 export { BEADS_INSTRUCTIONS, BEADS_RUST_INSTRUCTIONS } from './constants.js';
 /**
- * Beads context config from omc-config.json (or from the given parsed config).
+ * Instructions map for each task tool variant.
  */
-export function getBeadsContextConfig(omcConfig = getOMCConfig()) {
-    return toBeadsContextConfig(omcConfig);
+const INSTRUCTIONS_MAP = {
+    'beads': BEADS_INSTRUCTIONS,
+    'beads-rust': BEADS_RUST_INSTRUCTIONS,
+};
+/**
+ * Get beads instructions for the given tool variant.
+ */
+export function getBeadsInstructions(tool) {
+    const instructions = INSTRUCTIONS_MAP[tool];
+    if (!instructions) {
+        throw new Error(`Unknown task tool: ${tool}`);
+    }
+    return instructions;
 }
 /**
- * Register beads context for a session. Returns false when no instructions are injected.
+ * Read beads context config from omc-config.json.
+ */
+export function getBeadsContextConfig() {
+    const config = getOMCConfig();
+    return {
+        taskTool: config.taskTool ?? 'builtin',
+        injectInstructions: config.taskToolConfig?.injectInstructions ?? true,
+        useMcp: config.taskToolConfig?.useMcp ?? false,
+    };
+}
+/**
+ * Register beads context for a session.
+ * Called from setup hook on session init.
  */
 export function registerBeadsContext(sessionId) {
     const config = getBeadsContextConfig();
@@ -22,10 +44,11 @@ export function registerBeadsContext(sessionId) {
         // Unknown tool value - don't inject wrong instructions
         return false;
     }
+    const instructions = getBeadsInstructions(config.taskTool);
     contextCollector.register(sessionId, {
         id: 'beads-instructions',
         source: 'beads',
-        content: getBeadsInstructions(config.taskTool),
+        content: instructions,
         priority: 'normal',
     });
     return true;

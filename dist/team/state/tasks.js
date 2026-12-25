@@ -6,7 +6,6 @@ import { createSwallowedErrorLogger } from '../../lib/swallowed-error.js';
 import { taskRecoveryClaimTokenHash } from '../task-recovery-checkpoint.js';
 const logEventAppendFailure = createSwallowedErrorLogger('team.state.tasks transitionTaskStatus appendTeamEvent failed');
 const logCompletionMarkerFailure = createSwallowedErrorLogger('team.state.tasks transitionTaskStatus completion marker failed');
-const logTrackRecordFailure = createSwallowedErrorLogger('team.state.tasks transitionTaskStatus track record failed');
 /** Lease window granted by claim, renewal, and recovery adoption. */
 export const TASK_CLAIM_LEASE_MS = 15 * 60 * 1000;
 /** Upper bound for OMC_TEAM_TASK_LEASE_MS. */
@@ -133,18 +132,18 @@ export async function claimTask(taskId, workerName, expectedVersion, deps) {
         return { ok: false, error: 'blocked_dependency', dependencies: readiness.dependencies };
     }
     const lock = await deps.withTaskClaimLock(deps.teamName, taskId, deps.cwd, async () => {
-        if (deps.isClaimFenced && await deps.isClaimFenced()) {
-            return { ok: false, error: 'claim_conflict' };
-        }
         const current = await deps.readTask(deps.teamName, taskId, deps.cwd);
         if (!current)
             return { ok: false, error: 'task_not_found' };
         const v = deps.normalizeTask(current);
-        if (deps.claimGate && !await deps.claimGate(v)) {
-            return { ok: false, error: 'blocked_dependency', dependencies: ['approval-required'] };
-        }
         if (expectedVersion !== null && v.version !== expectedVersion)
             return { ok: false, error: 'claim_conflict' };
+        const readinessAfterLock = await computeTaskReadiness(deps.teamName, taskId, deps.cwd, deps);
+        if (readinessAfterLock.ready === false) {
+            return { ok: false, error: 'blocked_dependency', dependencies: readinessAfterLock.dependencies };
+        }
+        if (deps.isTerminalTaskStatus(v.status))
+            return { ok: false, error: 'already_terminal' };
         if (v.status === 'in_progress')
             return { ok: false, error: 'claim_conflict' };
         if (v.recovery_reservation)
@@ -155,18 +154,11 @@ export async function claimTask(taskId, workerName, expectedVersion, deps) {
             if (v.owner && v.owner !== workerName)
                 return { ok: false, error: 'claim_conflict' };
         }
-        const withdrawn = deps.prepareWorktree?.(v);
-        if (withdrawn !== undefined) {
-            return { ok: false, error: 'stack_base_unavailable', reason: withdrawn };
-        }
         const claimToken = randomUUID();
-        const baselineMetadata = await deps.taskBaseline?.(workerName);
-        const nextMetadata = baselineMetadata ? { ...(v.metadata ?? {}), ...baselineMetadata } : v.metadata;
         const updated = {
             ...v,
             status: 'in_progress',
             owner: workerName,
-            ...(nextMetadata !== undefined ? { metadata: nextMetadata } : {}),
             // An ordinary claim supersedes historical recovery-adoption metadata:
             // the new lease is a plain claim, not a recovery adoption, so stale
             // adoption records must not govern it (e.g. renewal after reclaim).
@@ -256,8 +248,6 @@ export async function transitionTaskStatus(taskId, from, to, claimToken, termina
         }
         if (Date.parse(v.claim.leased_until) <= Date.now())
             return { ok: false, error: 'lease_expired' };
-        // A completion records the owner's HEAD; it overrides a caller's value under the same key.
-        const completion = to === 'completed' && v.owner ? await deps.completionMetadata?.(v.owner) : undefined;
         const normalizedResult = typeof terminalData?.result === 'string' ? terminalData.result : undefined;
         const normalizedError = typeof terminalData?.error === 'string' ? terminalData.error : undefined;
         const delegationCompliance = to === 'completed'
@@ -280,10 +270,9 @@ export async function transitionTaskStatus(taskId, from, to, claimToken, termina
             delegation_compliance: to === 'completed' ? delegationCompliance ?? v.delegation_compliance : v.delegation_compliance,
             ...(escalation !== undefined ? { escalation: escalation ?? undefined } : {}),
             claim: undefined,
-            last_claim_launch_attempt_id: v.claim.launch_attempt_id,
             version: v.version + 1,
-            ...(terminalData?.metadata || completion
-                ? { metadata: { ...(v.metadata ?? {}), ...terminalData?.metadata, ...completion } }
+            ...(terminalData && 'metadata' in terminalData && terminalData.metadata
+                ? { metadata: { ...(v.metadata ?? {}), ...terminalData.metadata } }
                 : {}),
         };
         await deps.writeAtomic(deps.taskFilePath(deps.teamName, taskId, deps.cwd), JSON.stringify(updated, null, 2));
@@ -300,26 +289,12 @@ export async function transitionTaskStatus(taskId, from, to, claimToken, termina
             eventAppended = false;
             logEventAppendFailure(error);
         }
-        return { ok: true, task: updated, eventAppended, owner: v.owner };
+        return { ok: true, task: updated, eventAppended };
     });
     if (!lock.ok)
         return { ok: false, error: 'claim_conflict' };
     if (!lock.value.ok)
         return lock.value;
-    // Outside the claim lock: the optional track record never extends the task transition.
-    if (to === 'completed' || to === 'failed') {
-        const durationMs = Date.now() - Date.parse(lock.value.task.created_at);
-        try {
-            await deps.recordOutcome({
-                owner: lock.value.owner,
-                outcome: to,
-                durationMs: Number.isFinite(durationMs) && durationMs >= 0 ? durationMs : 0,
-            });
-        }
-        catch (error) {
-            logTrackRecordFailure(error);
-        }
-    }
     if (to === 'completed' && lock.value.eventAppended) {
         try {
             await deps.markTaskCompleted(deps.teamName, lock.value.task.id, deps.cwd);
@@ -330,7 +305,7 @@ export async function transitionTaskStatus(taskId, from, to, claimToken, termina
     }
     return { ok: true, task: lock.value.task };
 }
-export async function releaseTaskClaim(taskId, claimToken, workerName, deps) {
+export async function releaseTaskClaim(taskId, claimToken, _workerName, deps) {
     const lock = await deps.withTaskClaimLock(deps.teamName, taskId, deps.cwd, async () => {
         const current = await deps.readTask(deps.teamName, taskId, deps.cwd);
         if (!current)
@@ -340,7 +315,7 @@ export async function releaseTaskClaim(taskId, claimToken, workerName, deps) {
             return { ok: true, task: v };
         if (v.status === 'completed' || v.status === 'failed')
             return { ok: false, error: 'already_terminal' };
-        if (!v.owner || !hasValidLease(v.claim) || v.claim.owner !== v.owner || v.claim.owner !== workerName || v.claim.token !== claimToken) {
+        if (!v.owner || !hasValidLease(v.claim) || v.claim.owner !== v.owner || v.claim.token !== claimToken) {
             return { ok: false, error: 'claim_conflict' };
         }
         if (Date.parse(v.claim.leased_until) <= Date.now())
@@ -575,49 +550,6 @@ export async function requeueRecoveredTask(input, deps) {
     });
     return lock.ok ? lock.value : { ok: false, error: 'claim_conflict' };
 }
-/**
- * Returns a task this recovery reserved or adopted to the queue: pending, unowned, and no longer reserved or adopted, so
- * claims can take it again. A task without a reservation or adoption is already released and replays as ok; a reservation
- * or adoption of another recovery is not released.
- */
-export async function releaseRecoveryReservation(taskId, recoveryId, deps, workerName) {
-    const lock = await deps.withTaskClaimLock(deps.teamName, taskId, deps.cwd, async () => {
-        const current = await deps.readTask(deps.teamName, taskId, deps.cwd);
-        if (!current)
-            return { ok: false, error: 'task_not_found' };
-        const task = deps.normalizeTask(current);
-        if (task.status === 'completed' || task.status === 'failed')
-            return { ok: true, task };
-        const reservation = task.recovery_reservation;
-        const adoption = task.recovery_adoption;
-        if (!reservation && !adoption) {
-            if (workerName && task.status === 'in_progress' && task.owner === workerName) {
-                const updated = { ...task, status: 'pending', owner: undefined, claim: undefined, version: task.version + 1 };
-                await deps.writeAtomic(deps.taskFilePath(deps.teamName, taskId, deps.cwd), JSON.stringify(updated, null, 2));
-                return { ok: true, task: updated };
-            }
-            return { ok: true, task };
-        }
-        if (reservation && reservation.recovery_id !== recoveryId)
-            return { ok: false, error: 'claim_conflict' };
-        if (!reservation && adoption && adoption.recovery_id !== recoveryId) {
-            const config = await deps.readTeamConfig(deps.teamName, deps.cwd);
-            const historicalWorkerAdoption = workerName !== undefined &&
-                task.status === 'in_progress' &&
-                task.owner === workerName &&
-                task.claim?.owner === workerName &&
-                adoption.replacement_worker === workerName &&
-                config?.active_recovery?.recovery_id === recoveryId &&
-                config.active_recovery.worker_name === workerName;
-            if (!historicalWorkerAdoption)
-                return { ok: false, error: 'claim_conflict' };
-        }
-        const updated = { ...task, status: 'pending', owner: undefined, claim: undefined, version: task.version + 1, recovery_reservation: undefined, recovery_adoption: undefined };
-        await deps.writeAtomic(deps.taskFilePath(deps.teamName, taskId, deps.cwd), JSON.stringify(updated, null, 2));
-        return { ok: true, task: updated };
-    });
-    return lock.ok ? lock.value : { ok: false, error: 'claim_conflict' };
-}
 export async function adoptRecoveryReservations(taskIds, workerName, proof, deps) {
     const results = [];
     for (const taskId of [...taskIds].sort()) {
@@ -629,16 +561,9 @@ export async function adoptRecoveryReservations(taskIds, workerName, proof, deps
             const reservation = task.recovery_reservation;
             if (!reservation) {
                 if (task.status === 'in_progress' && task.owner === workerName && task.claim && task.recovery_adoption?.recovery_id === proof.recoveryId && task.recovery_adoption.request_id === proof.requestId && task.recovery_adoption.replacement_generation === proof.replacementGeneration) {
-                    // The adoption token is checked against the immutable sidecar written before the reservation,
-                    // so a replay with a wrong token cannot rebind the active claim or disclose its token.
-                    const sidecar = await deps.readRecoverySidecar(deps.teamName, proof.recoveryId, taskId, deps.cwd);
-                    if (!sidecar || sidecar === 'malformed' || !deps.verifyAdoptionToken(proof.adoptionToken, sidecar.adoption_token_hash))
-                        return { ok: false, error: 'claim_conflict' };
                     const checkpoint = await deps.readRecoveryCheckpoint(task.recovery_adoption.checkpoint_path);
                     if (!checkpoint.ok)
                         return { ok: false, error: checkpointError(checkpoint.error) };
-                    if (checkpoint.checkpoint.resume_payload_hash !== task.recovery_adoption.checkpoint_hash || checkpoint.checkpoint.sequence !== task.recovery_adoption.continuation_sequence)
-                        return { ok: false, error: checkpointError('stale') };
                     if (deps.launchAttemptId && task.claim.launch_attempt_id !== deps.launchAttemptId) {
                         const rebound = {
                             ...task,

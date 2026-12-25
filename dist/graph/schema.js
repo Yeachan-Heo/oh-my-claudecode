@@ -10,7 +10,6 @@
  * BY DOCUMENTED CONTRACT; callers that need a closed error boundary wrap them.
  */
 import { z } from "zod";
-import { WHEN_MAX_LENGTH } from "./when.js";
 /** Stable identifier: 1–128 chars, ASCII alphanumeric first, then `[A-Za-z0-9._:-]`. */
 export const idSchema = z
     .string()
@@ -43,9 +42,6 @@ const executableNodeBase = {
     timeout_ms: z.number().int().min(100).max(86_400_000),
     max_attempts: z.number().int().min(1).max(20),
     effect_policy: graphEffectPolicySchema,
-    when: z.string().min(1).max(WHEN_MAX_LENGTH).optional(),
-    on_unavailable: z.enum(["run", "skip"]).optional(),
-    skip_route: idSchema.optional(),
 };
 export const graphAgentNodeSchema = z
     .object({
@@ -86,38 +82,6 @@ export const graphHumanAskNodeSchema = z
     publish: z.array(idSchema).max(32).optional(),
 })
     .strict();
-const gateRepoSchema = z
-    .string()
-    .max(200)
-    .regex(/^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9._-]+$/, "must be owner/repo");
-const GATE_TIMEOUT_DEFAULT_MS = 604_800_000;
-export const gateSpecSchema = z.discriminatedUnion("type", [
-    z.object({ type: z.literal("timer"), wait_ms: z.number().int().min(1_000).max(2_592_000_000) }).strict(),
-    z
-        .object({
-        type: z.literal("gh_run"),
-        run_id: z.string().regex(/^\d{1,18}$/, "must be a run number"),
-        repo: gateRepoSchema.optional(),
-    })
-        .strict(),
-    z
-        .object({
-        type: z.literal("gh_pr"),
-        number: z.number().int().min(1).max(2_147_483_647),
-        repo: gateRepoSchema.optional(),
-    })
-        .strict(),
-]);
-export const graphGateNodeSchema = z
-    .object({
-    ...nodeBase,
-    kind: z.literal("gate"),
-    gate: gateSpecSchema,
-    timeout_ms: z.number().int().min(100).max(2_592_000_000).default(GATE_TIMEOUT_DEFAULT_MS),
-    poll_interval_ms: z.number().int().min(5_000).max(86_400_000).default(30_000),
-    escalate: z.boolean().default(false),
-})
-    .strict();
 export const graphJoinNodeSchema = z
     .object({
     ...nodeBase,
@@ -131,7 +95,6 @@ export const graphNodeSchema = z.discriminatedUnion("kind", [
     graphCommandNodeSchema,
     graphHumanApprovalNodeSchema,
     graphHumanAskNodeSchema,
-    graphGateNodeSchema,
     graphJoinNodeSchema,
 ]);
 const edgeBase = { id: idSchema, from: idSchema, to: idSchema };
@@ -206,29 +169,7 @@ export const graphApprovalDecisionSchema = z
     .strict();
 /** Strict shape parse; throws `ZodError` by documented contract. */
 export function parseGraphDescriptorShape(input) {
-    return graphDescriptorSchema.parse(withTimerGateTimeouts(input));
-}
-/**
- * A timer gate node that omits timeout_ms gets the default timeout, raised to its wait when the wait is longer,
- * so that the wait can end before the deadline. An explicit timeout_ms is kept and checked by the validation.
- */
-function withTimerGateTimeouts(input) {
-    if (typeof input !== "object" || input === null || !Array.isArray(input.nodes)) {
-        return input;
-    }
-    const nodes = input.nodes.map((node) => {
-        if (typeof node !== "object" || node === null)
-            return node;
-        const candidate = node;
-        if (candidate.kind !== "gate" || candidate.timeout_ms !== undefined)
-            return node;
-        const gate = candidate.gate;
-        if (typeof gate !== "object" || gate === null || gate.type !== "timer" || typeof gate.wait_ms !== "number") {
-            return node;
-        }
-        return { ...node, timeout_ms: Math.max(GATE_TIMEOUT_DEFAULT_MS, gate.wait_ms) };
-    });
-    return { ...input, nodes };
+    return graphDescriptorSchema.parse(input);
 }
 /** Strict shape parse; throws `ZodError` by documented contract. */
 export function parseGraphNodeResult(input) {

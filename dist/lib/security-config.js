@@ -28,7 +28,7 @@ const DEFAULTS = {
     disableRemoteMcp: false,
     disableExternalLLM: false,
 };
-export const TIGHTENING_FLAGS = [
+const TIGHTENING_FLAGS = [
     "restrictToolPaths",
     "pythonSandbox",
     "disableProjectSkills",
@@ -90,9 +90,9 @@ function readSecurityOverrides(configPath) {
  * hardMaxIterations applies only when it is positive and below the current cap
  * (0 means unlimited, so any positive project cap tightens it).
  */
-function loadSecurityFromConfigFiles(projectDir = process.cwd()) {
+function loadSecurityFromConfigFiles() {
     const user = readSecurityOverrides(join(getConfigDir(), "claude-omc", "config.jsonc"));
-    const project = readSecurityOverrides(join(projectDir, ".claude", "omc.jsonc"));
+    const project = readSecurityOverrides(join(process.cwd(), ".claude", "omc.jsonc"));
     const merged = { ...user };
     for (const flag of TIGHTENING_FLAGS) {
         if (project[flag] === true)
@@ -109,18 +109,16 @@ function loadSecurityFromConfigFiles(projectDir = process.cwd()) {
 /**
  * Resolve the full security configuration.
  * Precedence: config file > OMC_SECURITY env > defaults
- * With `projectDir`, the project file is read from that directory and the result is not cached.
  */
-export function getSecurityConfig(projectDir) {
-    if (projectDir === undefined && cachedConfig)
+export function getSecurityConfig() {
+    if (cachedConfig)
         return cachedConfig;
     const isStrict = process.env.OMC_SECURITY === "strict";
     const base = isStrict ? { ...STRICT_OVERRIDES } : { ...DEFAULTS };
-    const fileOverrides = loadSecurityFromConfigFiles(projectDir);
-    let resolved;
+    const fileOverrides = loadSecurityFromConfigFiles();
     if (isStrict) {
         // In strict mode, config file can only TIGHTEN security, not relax it
-        resolved = {
+        cachedConfig = {
             restrictToolPaths: base.restrictToolPaths || (fileOverrides.restrictToolPaths ?? false),
             pythonSandbox: base.pythonSandbox || (fileOverrides.pythonSandbox ?? false),
             disableProjectSkills: base.disableProjectSkills || (fileOverrides.disableProjectSkills ?? false),
@@ -131,7 +129,7 @@ export function getSecurityConfig(projectDir) {
         };
     }
     else {
-        resolved = {
+        cachedConfig = {
             restrictToolPaths: fileOverrides.restrictToolPaths ?? base.restrictToolPaths,
             pythonSandbox: fileOverrides.pythonSandbox ?? base.pythonSandbox,
             disableProjectSkills: fileOverrides.disableProjectSkills ?? base.disableProjectSkills,
@@ -141,9 +139,7 @@ export function getSecurityConfig(projectDir) {
             hardMaxIterations: fileOverrides.hardMaxIterations ?? base.hardMaxIterations,
         };
     }
-    if (projectDir === undefined)
-        cachedConfig = resolved;
-    return resolved;
+    return cachedConfig;
 }
 /** Clear cached config (for testing) */
 export function clearSecurityConfigCache() {

@@ -95,18 +95,12 @@ export class LayoutStabilizer {
             this.running = false;
             const waiters = this.flushResolvers;
             this.flushResolvers = [];
-            if (this.queuedWhileRunning && !this.disposed) {
-                this.queuedWhileRunning = false;
-                if (waiters.length > 0) {
-                    // A flush() caller waits for the queued layout too: run it now.
-                    await this.applyLayout();
-                }
-                else {
-                    this.requestLayout();
-                }
-            }
             for (const resolve of waiters)
                 resolve();
+            if (this.queuedWhileRunning && !this.disposed) {
+                this.queuedWhileRunning = false;
+                this.requestLayout();
+            }
         }
     }
 }

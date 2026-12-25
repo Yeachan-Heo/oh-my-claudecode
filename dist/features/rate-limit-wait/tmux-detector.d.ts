@@ -9,8 +9,6 @@
  * - Text inputs are sanitized to prevent command injection
  */
 import type { TmuxPane, PaneAnalysisResult, BlockedPane } from './types.js';
-export declare function hasLiveResumeMenuPrompt(lines: string[]): boolean;
-export declare function hasLiveWaitAndContinuePrompt(lines: string[]): boolean;
 /**
  * Check if tmux is installed and available.
  * On Windows, a tmux-compatible binary such as psmux may provide tmux.
@@ -41,8 +39,8 @@ export declare function listTmuxPanes(): TmuxPane[];
  * Returns false for dead panes, invalid pane IDs, and when tmux is unavailable.
  * Intentionally synchronous so it can be used in fire-and-forget hook paths.
  */
-export declare function isPaneAlive(paneId: string, socket?: string): boolean;
-export declare function capturePaneContent(paneId: string, lines?: number, socket?: string): string;
+export declare function isPaneAlive(paneId: string): boolean;
+export declare function capturePaneContent(paneId: string, lines?: number): string;
 /**
  * Analyze pane content to determine if it shows a rate-limited Claude Code session
  */
@@ -53,9 +51,8 @@ export declare function analyzePaneContent(content: string): PaneAnalysisResult;
  * @param lines    - Number of lines to capture from each pane
  * @param stateDir - When provided, use cursor-tracked capture (getNewPaneTail) so
  *                   repeated daemon polls only surface lines written since the last
- *                   scan. Panes whose scrollback did not grow are skipped (viewport-only
- *                   changes are not checked by default), preventing stale rate-limit
- *                   messages from re-alerting after blockers are resolved.
+ *                   scan. Panes with no new output are skipped, preventing stale
+ *                   rate-limit messages from re-alerting after blockers are resolved.
  *                   When omitted, falls back to a plain capturePaneContent call.
  */
 export declare function scanForBlockedPanes(lines?: number, stateDir?: string): BlockedPane[];
@@ -75,7 +72,7 @@ export declare function revalidateBlockedPanes(trackedPanes: BlockedPane[], line
  * @param paneId - The tmux pane ID
  * @returns Whether the command was sent successfully
  */
-export declare function sendResumeSequence(paneId: string, socket?: string): boolean;
+export declare function sendResumeSequence(paneId: string): boolean;
 /**
  * What happened to text typed into a pane: it went in with its Enter (`delivered`), nothing was sent and the same
  * call can safely be repeated (`not_attempted`), or part of it may have gone in or the outcome is not known
@@ -140,19 +137,3 @@ export declare const panelQuotaTmux: {
     providerRunning: (pane: TmuxPane) => boolean | null;
     providerIdentity: (pane: TmuxPane) => string | null;
 };
-/**
- * Whether the provider still runs in a pane of the server on `socket` (see paneProviderRunning): true, false for a pane
- * that shows its shell with nothing else in the foreground or a dead pane, null when that cannot be told.
- */
-export declare function providerRunningInPane(paneId: string, socket?: string): boolean | null;
-/**
- * Whether tmux says the pane's process has exited (`#{pane_dead}`, set by remain-on-exit). Only an explicit answer counts:
- * a tmux error, a timeout or an unknown pane is 'unknown', never a death.
- */
-export declare function paneLiveness(paneId: string, socket?: string): 'alive' | 'dead' | 'unknown';
-/**
- * What identifies the program that holds the pane's terminal: its process group (the foreground group of the pane's
- * terminal) and the start time of that group's leader. Two reads give the same value only while the same program runs
- * in the foreground; null when it cannot be told (dead pane, no terminal, ps unavailable).
- */
-export declare function paneProviderIdentity(paneId: string, socket?: string, server?: string): string | null;

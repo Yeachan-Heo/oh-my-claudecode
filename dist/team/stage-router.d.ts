@@ -10,7 +10,7 @@
  * Config edits mid-team-life do NOT change routing; user must create a new
  * team to pick up new routing. Enforced by runtime-v2 / scaling consumers.
  */
-import type { CanonicalTeamRole, CliHome, PluginConfig, RoleAssignment, TeamRoleAssignmentSpec } from '../shared/types.js';
+import type { CanonicalTeamRole, PluginConfig, RoleAssignment, TeamRoleAssignmentSpec } from '../shared/types.js';
 /**
  * Alias-aware lookup for a `/team` role-routing entry.
  *
@@ -32,11 +32,6 @@ export declare function getRoleRoutingSpec(roleRouting: Record<string, TeamRoleA
  *      agent=canonical agent for the role.
  */
 export declare function resolveRoleAssignment(role: CanonicalTeamRole, cfg: PluginConfig): RoleAssignment;
-/**
- * Env of the worker of a role that names a CLI account: its CLI home variable only. The launch allow-lists do not carry it,
- * so a role without an account never inherits one.
- */
-export declare function cliHomeEnv(home: CliHome | undefined): Record<string, string>;
 /**
  * Pre-resolve EVERY canonical role into a `{ primary, fallback }` pair.
  *

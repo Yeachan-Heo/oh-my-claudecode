@@ -105,10 +105,6 @@ export const JUDGMENT_POINTS = {
         blocking: false,
     }),
     compaction: defineJudgmentPoint({ name: 'compaction', questions: COMPACTION_QUESTIONS, blocking: true }),
-    // Declared so the TypeScript channel and the HUD name every registered point. Its questions are the classifier blocks
-    // of each content rule file (scripts/lib/content-rule-judge.mjs), so there is no fixed question set here, and nothing
-    // records it on this channel: recordJudgment throws for it.
-    'content-rule-judge': defineJudgmentPoint({ name: 'content-rule-judge', questions: [], blocking: false }),
 };
 /** Look up a declared judgment point. */
 export function getJudgmentPoint(name) {

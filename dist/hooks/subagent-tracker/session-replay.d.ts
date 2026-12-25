@@ -10,8 +10,6 @@ export type ReplayEventType = 'agent_start' | 'agent_stop' | 'tool_start' | 'too
 export interface ReplayEvent {
     /** Seconds since session start */
     t: number;
-    /** Session epoch in ms; written on the first event of a replay file only */
-    epoch_ms?: number;
     /** Agent ID (short) */
     agent: string;
     /** Agent type (without prefix) */
@@ -131,10 +129,6 @@ export interface ReplaySummary {
     };
 }
 /**
- * Name of a session's replay log. The id is sanitized to prevent path traversal.
- */
-export declare function replayFileName(sessionId: string): string;
-/**
  * Get the replay file path for a session
  */
 export declare function getReplayFilePath(directory: string, sessionId: string): string;
@@ -195,11 +189,8 @@ export declare function readReplayEvents(directory: string, sessionId: string): 
  * Detect repeating cycles in an agent type sequence.
  * E.g., [planner, critic, planner, critic] → 2 cycles of "planner/critic"
  * Tries pattern lengths from 2 up to half the sequence length.
- * Opt-in OMC_REPLAY_CYCLE_RECENT_200=1: search only the last 200 entries and try every start
- * offset. Every offset costs O(n^3) in total, so the window keeps a long session from stalling the hook.
- * Default: only patterns that start at the first entry, over the whole sequence (as on dev).
  */
-export declare function detectCycles(fullSequence: string[]): {
+export declare function detectCycles(sequence: string[]): {
     cycles: number;
     pattern: string;
 };

@@ -528,7 +528,6 @@ export function checkConfigIssues() {
             'notifications',
             'notificationProfiles',
             'hudEnabled',
-            'starReminder',
             'claudeMdEnabled',
             'autoUpgradePrompt',
             'nodeBinary',

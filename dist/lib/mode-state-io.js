@@ -276,7 +276,7 @@ function publishLockOwner(path, owner) {
 function openMutationDb(lockPath) {
     const Database = sqliteConstructor();
     if (!Database)
-        return 'unavailable';
+        return null;
     let db = null;
     try {
         const dbPath = mutationDbPath(lockPath);
@@ -286,30 +286,21 @@ function openMutationDb(lockPath) {
                 if (!stat.isFile() || stat.nlink !== 1) {
                     if (process.env.OMC_LOCK_DEBUG)
                         console.error(`[lock-debug] openMutationDb sidecar-reject ${sidecar} isFile=${stat.isFile()} nlink=${stat.nlink}`);
-                    // A refused sidecar is a per-path rejection: retry, never the file-lock fallback.
-                    return 'transient';
+                    return null;
                 }
             }
             catch (error) {
                 if (error.code !== 'ENOENT') {
                     if (process.env.OMC_LOCK_DEBUG)
                         console.error(`[lock-debug] openMutationDb sidecar-stat-error ${sidecar} ${error.code}`);
-                    return 'transient';
+                    return null;
                 }
             }
         }
-        const injectedBusy = process.env.NODE_ENV === 'test' ? process.env.OMC_TEST_SQLITE_OPEN_BUSY : undefined;
-        if (injectedBusy) {
-            throw Object.assign(new Error('database is locked'), { code: injectedBusy === '1' ? 'SQLITE_BUSY' : injectedBusy });
-        }
         db = new Database(dbPath);
-        // Short wait for the open and schema steps only. The 2 s wait is restored for
-        // the BEGIN IMMEDIATE transaction below, so one transaction attempt can still
-        // wait up to 2 s; the caller retries within its budget.
-        db.pragma('busy_timeout = 50');
         db.pragma('journal_mode = WAL');
-        db.exec('CREATE TABLE IF NOT EXISTS state_mutation_locks (lock_key TEXT PRIMARY KEY, version INTEGER NOT NULL, pid INTEGER NOT NULL, process_start TEXT NOT NULL, created_at TEXT NOT NULL, nonce TEXT NOT NULL)');
         db.pragma('busy_timeout = 2000');
+        db.exec('CREATE TABLE IF NOT EXISTS state_mutation_locks (lock_key TEXT PRIMARY KEY, version INTEGER NOT NULL, pid INTEGER NOT NULL, process_start TEXT NOT NULL, created_at TEXT NOT NULL, nonce TEXT NOT NULL)');
         return db;
     }
     catch (error) {
@@ -318,25 +309,16 @@ function openMutationDb(lockPath) {
         // A constructor failure is just as unusable as a missing native module;
         // fail over to the owner-file backend rather than silently returning no
         // lock.  Keep the original detail for the remediation message.
-        try {
-            db?.close();
-        }
-        catch { /* best effort */ }
-        // SQLITE_BUSY/SQLITE_LOCKED is contention from a concurrent owner, not a
-        // missing backend: retry without recording a process-wide failure.
-        const code = error?.code;
-        if (isSqliteContention(code))
-            return 'busy';
         const detail = isNativeBindingError(error)
             ? errorMessage(error)
             : `SQLite backend initialization failed: ${errorMessage(error)}`;
         sqliteBindingLoadError = nativeBindingDiagnostic(detail);
-        return 'unavailable';
+        try {
+            db?.close();
+        }
+        catch { /* best effort */ }
+        return null;
     }
-}
-// SQLITE_BUSY and SQLITE_LOCKED, and their extended codes (SQLITE_BUSY_RECOVERY, SQLITE_LOCKED_SHAREDCACHE, ...), are contention from a concurrent owner.
-function isSqliteContention(code) {
-    return code?.startsWith('SQLITE_BUSY') === true || code?.startsWith('SQLITE_LOCKED') === true;
 }
 function acquireFileLockAt(path, attempts) {
     // The owner publication is shared with the SQLite backend.  A fallback
@@ -456,15 +438,15 @@ function acquireLockAt(path, attempts = 50) {
         return held;
     }
     const db = openMutationDb(path);
-    if (db === 'unavailable')
-        return acquireFileLockAt(path, attempts);
-    if (db === 'transient' || db === 'busy') {
+    if (!db) {
+        if (sqliteBindingLoadError) {
+            return acquireFileLockAt(path, attempts);
+        }
         // Transient: sidecar validation can observe a mid-write WAL/SHM state
-        // from a concurrent owner. Busy: another owner holds the database. Both
-        // retry with the same backoff as contention. Only exhausted busy is
-        // reported as contention; exhausted sidecar validation stays unverifiable.
+        // from a concurrent owner. Retry with the same backoff as contention,
+        // rather than failing closed on a race that isn't a real integrity issue.
         if (attempts <= 1) {
-            lastMutationLockFailure = db === 'busy' ? 'contention' : 'unverifiable';
+            lastMutationLockFailure = 'unverifiable';
             return null;
         }
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
@@ -526,19 +508,6 @@ function acquireLockAt(path, attempts = 50) {
                 console.error(`[omc-lock] state_mutation_lock_unverifiable: ${path}`);
                 return null;
             }
-            // Capture the identity before the liveness probe, as acquireFileLockAt does.
-            // A vanished artifact is a race to retry, not an unverifiable lock.
-            const observedIdentity = lockArtifactIdentity(path);
-            if (observedIdentity === null) {
-                db.exec('ROLLBACK');
-                db.close();
-                if (attempts > 1) {
-                    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
-                    return acquireLockAt(path, attempts - 1);
-                }
-                lastMutationLockFailure = 'unverifiable';
-                return null;
-            }
             const live = ownerLive(artifact);
             if (live === null || live) {
                 db.exec('ROLLBACK');
@@ -551,6 +520,13 @@ function acquireLockAt(path, attempts = 50) {
                 }
                 Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
                 return acquireLockAt(path, attempts - 1);
+            }
+            const observedIdentity = lockArtifactIdentity(path);
+            if (observedIdentity === null) {
+                db.exec('ROLLBACK');
+                db.close();
+                lastMutationLockFailure = 'unverifiable';
+                return null;
             }
             const reclaimed = reclaimDeadLockOwner(path, artifact, observedIdentity);
             if (reclaimed !== 'removed') {
@@ -604,11 +580,11 @@ function acquireLockAt(path, attempts = 50) {
         const code = error?.code;
         if (process.env.OMC_LOCK_DEBUG)
             console.error(`[lock-debug] acquireLockAt caught-error ${path} code=${code} msg=${error?.message}`);
-        if (isSqliteContention(code) && attempts > 1) {
+        if ((code === 'SQLITE_BUSY' || code === 'SQLITE_LOCKED') && attempts > 1) {
             Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
             return acquireLockAt(path, attempts - 1);
         }
-        lastMutationLockFailure = isSqliteContention(code)
+        lastMutationLockFailure = code === 'SQLITE_BUSY' || code === 'SQLITE_LOCKED'
             ? 'contention'
             : 'unverifiable';
         return null;
@@ -628,12 +604,8 @@ function releaseMutationLock(lock) {
     if (lock.backend === 'file') {
         try {
             const artifact = readLockOwner(lock.path);
-            if (artifact === 'absent') {
-                // Kept as on dev: a lock artifact that vanished before release is not a failure.
-                // The diagnostic makes the case visible, since exclusion may have been lost.
-                console.error(`[omc-lock] state_mutation_lock_absent_on_release: ${lock.path}`);
+            if (artifact === 'absent')
                 return true;
-            }
             if (!artifact || !sameOwner(artifact, lock.owner)) {
                 lastMutationLockFailure = 'unverifiable';
                 lastMutationLockFailureDetail = `State mutation lock release failed; owner metadata changed or disappeared: ${lock.path}`;
@@ -1033,15 +1005,7 @@ function publishEmergencyFileExclusive(path, content) {
         closeSync(fd);
         fd = undefined;
         linkSync(tempPath, path);
-        try {
-            unlinkSync(tempPath);
-        }
-        catch (error) {
-            // The target link is already published; the finally block retries the temp cleanup.
-            const code = error.code;
-            if (code !== 'EPERM' && code !== 'EBUSY' && code !== 'ENOENT')
-                throw error;
-        }
+        unlinkSync(tempPath);
         return true;
     }
     catch (error) {
@@ -1259,7 +1223,7 @@ function sameFile(path, expected) {
 }
 function reconcileEmergencyPublicationTemps(filePath, authorizeState) {
     const directory = dirname(filePath);
-    const base = basename(filePath).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const base = filePath.slice(directory.length + 1).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const pattern = new RegExp(`^${base}\\.emergency-(journal\\.json|recovery\\.claim|quarantine\\.[0-9a-f-]{36}\\.payload)\\.(\\d+)\\.([^.]+)\\.([0-9a-f-]{36})\\.tmp$`, 'i');
     let names;
     try {
@@ -1384,7 +1348,7 @@ function recoveryGenerationsAuthorized(filePath, journal, authorizeState) {
  * claim publications are never attributable to the caller and must survive. */
 function hasUnattributableRecoveryClaimArtifact(filePath, recoveryClaim) {
     const directory = dirname(filePath);
-    const base = basename(filePath).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const base = filePath.slice(directory.length + 1).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const tempPattern = new RegExp(`^${base}\\.emergency-recovery\\.claim\\.\\d+\\.[^.]+\\.[0-9a-f-]{36}\\.tmp$`, 'i');
     try {
         if (readdirSync(directory).some((name) => tempPattern.test(name))) {
@@ -1602,14 +1566,7 @@ function recoverDeadEmergencyStateFile(filePath, authorizeState) {
         return removeOwnedEmergencyArtifacts(journalPath, journal, true);
     }
     if (hasPrimary) {
-        // The transaction already completed, or an unrelated replacement won before
-        // capture: the newer primary stays and only this journal is finished.
-        // An unreadable primary (digest null) is not evidence of a replacement.
-        const primaryDigest = digest(filePath);
-        if (!hasQuarantine && (journal.phase === 'published' || (journal.phase === 'prepared' && primaryDigest !== null && primaryDigest !== originalDigest))) {
-            return finalize();
-        }
-        if (!hasQuarantine && journal.phase === 'prepared' && primaryDigest === originalDigest) {
+        if (!hasQuarantine && journal.phase === 'prepared' && digest(filePath) === originalDigest) {
             if (intent === 'publish' && digest(payloadPath) !== intendedDigest)
                 return false;
             if (!owned())
@@ -1721,19 +1678,13 @@ export function emergencyMutateStateFileIf(filePath, predicate, transform, recov
             originalDigest: stateDigest(originalRaw),
             ...(transformedRaw === undefined ? { intent: 'clear' } : { intent: 'publish', intendedDigest: stateDigest(transformedRaw) }),
         });
-        if (!owns() || !writeEmergencyJournal(journalPath, journal)) {
-            if (!removeOwnedEmergencyArtifacts(journalPath, journal, false))
-                abandonEmergencyJournal(journalPath, journal);
+        if (!owns() || !writeEmergencyJournal(journalPath, journal))
             return false;
-        }
         if (transformedRaw !== undefined) {
             if (!owns())
                 return false;
-            if (!publishEmergencyFileExclusive(payloadPath, transformedRaw)) {
-                if (!removeOwnedEmergencyArtifacts(journalPath, journal, false))
-                    abandonEmergencyJournal(journalPath, journal);
+            if (!publishEmergencyFileExclusive(payloadPath, transformedRaw))
                 return false;
-            }
             if (!owns())
                 return false;
         }
@@ -1742,11 +1693,8 @@ export function emergencyMutateStateFileIf(filePath, predicate, transform, recov
             return false;
         }
         journal.phase = 'prepared';
-        if (!writeEmergencyJournal(journalPath, journal)) {
-            if (!removeOwnedEmergencyArtifacts(journalPath, journal, false))
-                abandonEmergencyJournal(journalPath, journal);
+        if (!writeEmergencyJournal(journalPath, journal))
             return false;
-        }
         const authenticatedRaw = readFileSync(filePath, 'utf8');
         const authenticated = JSON.parse(authenticatedRaw);
         if (!owns() || stateDigest(authenticatedRaw) !== journal.originalDigest || !predicate(authenticated)) {
@@ -1763,10 +1711,8 @@ export function emergencyMutateStateFileIf(filePath, predicate, transform, recov
             return false;
         }
         journal.phase = 'quarantined';
-        if (!writeEmergencyJournal(journalPath, journal)) {
-            abandonEmergencyJournal(journalPath, journal);
+        if (!writeEmergencyJournal(journalPath, journal))
             return false;
-        }
         if (emergencyCrashAt('after-rename')) {
             abandonEmergencyJournalForTest(journalPath, journal);
             return false;
@@ -1776,10 +1722,8 @@ export function emergencyMutateStateFileIf(filePath, predicate, transform, recov
                 return false;
             linkSync(payloadPath, filePath);
             journal.phase = 'published';
-            if (!writeEmergencyJournal(journalPath, journal)) {
-                abandonEmergencyJournal(journalPath, journal);
+            if (!writeEmergencyJournal(journalPath, journal))
                 return false;
-            }
             if (emergencyCrashAt('after-publication')) {
                 abandonEmergencyJournalForTest(journalPath, journal);
                 return false;
@@ -1787,10 +1731,8 @@ export function emergencyMutateStateFileIf(filePath, predicate, transform, recov
         }
         else {
             journal.phase = 'published';
-            if (!writeEmergencyJournal(journalPath, journal)) {
-                abandonEmergencyJournal(journalPath, journal);
+            if (!writeEmergencyJournal(journalPath, journal))
                 return false;
-            }
         }
         if (emergencyCrashAt('before-cleanup')) {
             abandonEmergencyJournalForTest(journalPath, journal);
@@ -2241,9 +2183,6 @@ export function clearModeStateFile(mode, directory, sessionId, expectedState, cl
         }
         else {
             const directResult = clearStateFileLockedIf(directPath, current => canClearStateForSession(current, sessionId));
-            // Historical behaviour, kept from dev: a refused direct clear is recorded as
-            // failure, and the mode's runtime artifacts are still removed below. The
-            // expected-state branch above returns early instead.
             if (directResult === 'failed' || (directResult === 'skipped' && existsSync(directPath)))
                 success = false;
             for (const artifactPath of getRuntimeArtifactCandidates(mode, baseDir, sessionId)) {

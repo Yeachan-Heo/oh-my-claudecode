@@ -3,7 +3,6 @@ import { colors } from '../utils/formatting.js';
 import { loadConfig } from '../../config/loader.js';
 import { probeTeamCli } from '../../team/cli-detection.js';
 import { getCliBinaryName } from '../../team/model-contract.js';
-import { isKnownProvider } from '../../team/providers.js';
 function probeProvider(provider) {
     return { provider, binary: getCliBinaryName(provider), ...probeTeamCli(provider) };
 }
@@ -15,7 +14,7 @@ function collectConfiguredProviders() {
     const roleRouting = cfg.team?.roleRouting ?? {};
     for (const spec of Object.values(roleRouting)) {
         const provider = spec?.provider;
-        if (isKnownProvider(provider)) {
+        if (provider === 'claude' || provider === 'codex' || provider === 'gemini' || provider === 'grok' || provider === 'cursor' || provider === 'antigravity') {
             providers.add(provider);
         }
     }

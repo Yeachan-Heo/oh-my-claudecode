@@ -343,7 +343,7 @@ Verdict: APPROVED (high quality) or REJECTED (with specific issues)"
 
 ### Verdict Aggregation
 
-- **All APPROVED** → VALIDATION_COMPLETE
+- **All APPROVED** → AUTOPILOT_COMPLETE
 - **Any REJECTED** → Fix the issues and re-validate (max 3 rounds)
 
 ### Fix and Retry
@@ -353,7 +353,7 @@ If any reviewer rejects:
 2. Fix each issue identified
 3. Re-run validation
 
-When all approve: VALIDATION_COMPLETE
+When all approve: AUTOPILOT_COMPLETE
 `;
 }
 /**

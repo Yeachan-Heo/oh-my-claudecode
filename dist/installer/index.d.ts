@@ -65,11 +65,6 @@ export interface InstallOptions {
 export declare function isHudEnabledInConfig(): boolean;
 export { isOmcStatusLine };
 /**
- * Shared helpers copied from scripts/lib/ into the standalone hooks/lib directory.
- * state-lock.mjs is not listed: the installer provisions it as a bridge.
- */
-export declare const STANDALONE_HOOK_LIB_FILES: readonly ["atomic-write.mjs", "beads-detect.mjs", "bounded-git-timeout.mjs", "cache-occupancy.mjs", "completion-claim.mjs", "conflict-scan.mjs", "config-dir.mjs", "context-text-sanitize.mjs", "discipline.mjs", "end-gates.mjs", "finalize-config.mjs", "finalize-receipts.mjs", "finalize-verdict.mjs", "kernel-path.mjs", "effect-accept.mjs", "edit-apply.mjs", "edit-file-targets.mjs", "effect-guard.mjs", "model-routing-override-message.mjs", "patch-targets.mjs", "precompact-publisher.mjs", "precompact-restore.mjs", "private-tags.mjs", "regular-file.mjs", "research-gate.mjs", "session-guard.mjs", "skill-curator-lock.mjs", "shell-options.mjs", "shell-parse.mjs", "shell-wrappers.mjs", "skill-entitlements.mjs", "skill-state-gates.mjs", "skill-states.mjs", "state-root.mjs", "stdin.mjs", "tool-groups.mjs", "utf8-bom.mjs", "windows-search.mjs", "wishlist.mjs", "whats-new-manifest.mjs", "whats-new-notice.mjs", "work-context.mjs", "workflow-profile-runtime.mjs", "workflow-stage-prompts.mjs"];
-/**
  * Detect whether a hook command belongs to oh-my-claudecode.
  *
  * Recognition strategy (any match is sufficient):
@@ -127,7 +122,6 @@ export type HookGroup = {
     hooks: HookEntry[];
 };
 export declare function provisionStandaloneStateLockBridge(packageDir: string, targetPath: string): void;
-export declare function provisionStandaloneEscalationStartBridge(packageDir: string, targetPath: string): void;
 export declare function mergeHookGroups(eventType: string, existingGroups: HookGroup[], newOmcGroups: HookGroup[], options: {
     force?: boolean;
     forceHooks?: boolean;

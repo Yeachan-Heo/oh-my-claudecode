@@ -8,6 +8,6 @@
  * Output tree, the upload by digest, the Blob store connection, the CRON_SECRET, the launcher that guards cron paths,
  * and the poll until the production domain is assigned. Written for OMC.
  */
-import { type ArtifactProvider } from './core.js';
+import type { ArtifactProvider } from './core.js';
 /** The provider, or undefined when VERCEL_TOKEN is not set. The token is sent only as a bearer header. */
 export declare function vercelProvider(env: NodeJS.ProcessEnv): ArtifactProvider | undefined;

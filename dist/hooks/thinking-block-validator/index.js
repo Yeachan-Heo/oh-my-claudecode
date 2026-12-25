@@ -33,12 +33,6 @@ export function isExtendedThinkingModel(modelID) {
     if (lower.includes("thinking") || lower.endsWith("-high")) {
         return true;
     }
-    // The 5.x and haiku/fable families are off unless the switch is set to 1: whether
-    // the API accepts an unsigned synthetic thinking block for them is not confirmed.
-    if (process.env.OMC_THINKING_VALIDATOR_CURRENT_FAMILIES === "1" &&
-        /claude-(?:sonnet|opus|haiku|fable)-[4-9]/.test(lower)) {
-        return true;
-    }
     return (lower.includes("claude-sonnet-4") ||
         lower.includes("claude-opus-4") ||
         lower.includes("claude-3"));

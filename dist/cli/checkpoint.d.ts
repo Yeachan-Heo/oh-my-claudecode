@@ -10,8 +10,6 @@ import { Command } from 'commander';
  *
  *   omc checkpoint create [--label <text>]
  *   omc checkpoint list
- *   omc checkpoint diff <id>
- *   omc checkpoint rollback [id] [--path <p>...] [--turn <n>] [--force]
- *   omc checkpoint prune
+ *   omc checkpoint rollback <id> [--force]
  */
 export declare function checkpointCommand(): Command;

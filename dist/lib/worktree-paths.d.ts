@@ -117,12 +117,6 @@ export declare function getGitTopLevel(cwd?: string): string | null;
  */
 export declare function getWorktreeRoot(cwd?: string): string | null;
 /**
- * The directory that anchors project state for `directory`: its git worktree root, or the literal git toplevel under
- * OMC_STATE_DIR (as resolveToWorktreeRoot picks it). A directory outside git is returned unchanged. Unlike
- * resolveToWorktreeRoot it neither logs nor falls back to the process cwd.
- */
-export declare function resolveSessionStateAnchor(directory: string, env?: NodeJS.ProcessEnv): string;
-/**
  * Validate that a path is safe (no traversal attacks).
  *
  * @throws Error if path contains traversal sequences
@@ -179,17 +173,12 @@ export declare function getProjectIdentifier(worktreeRoot?: string, env?: NodeJS
  */
 export declare function getOmcRoot(worktreeRoot?: string, env?: NodeJS.ProcessEnv, warn?: (message: string) => void): string;
 /**
- * The .omc root of a project for the files a tool writes: getOmcRoot inside a git repository or a workspace root, and
- * <project>/.omc outside them. getOmcRoot outside git is ~/.omc, which every such project would share, so it is not used there.
- */
-export declare function projectOmcRoot(project: string, env?: NodeJS.ProcessEnv): string;
-/**
  * Project-local `.omc` directory of `dir`, exactly `<dir>/.omc`.
  *
  * For data that belongs to the project directory itself, such as cron scripts
- * and the debug adapter file the user writes into the project. Unlike getOmcRoot(), it never
- * follows OMC_STATE_DIR, never climbs to a git toplevel or workspace marker, and never falls back
- * to the home directory for a non-git project.
+ * the user writes into the project. Unlike getOmcRoot(), it never follows
+ * OMC_STATE_DIR, never climbs to a git toplevel or workspace marker, and never
+ * falls back to the home directory for a non-git project.
  */
 export declare function getProjectOmcDir(dir: string): string;
 /**
@@ -334,14 +323,6 @@ export interface ResolveSessionStatePathsOptions {
     migrate?: boolean;
     /** Exact JSON filename for transient state files outside the `*-state.json` naming scheme. */
     fileName?: string;
-    /**
-     * An explicit OMC root: one the caller already resolved, or the root of cwd-independent session state such as the session
-     * guard. The path layout is unchanged; only the root lookup is skipped, so a caller that resolved the root for other state
-     * does not resolve it twice (and stays inside its own time budget).
-     */
-    omcRoot?: string;
-    /** Hash a session ID that fails validation instead of throwing (the session guard accepts arbitrary session IDs). */
-    hashInvalidSessionId?: boolean;
 }
 /**
  * Canonical session-scoped state path resolver. Returns a branded struct so

@@ -7,27 +7,14 @@
  */
 import type { SkillPipelineMetadata } from '../../utils/skill-pipeline.js';
 /**
- * One MCP server a skill declares in its `mcp-servers` frontmatter. An `sse` server is an HTTP+SSE endpoint.
- */
-export type SkillMcpServerConfig = {
-    type: 'stdio';
-    command: string;
-    args?: string[];
-    env?: Record<string, string>;
-} | {
-    type: 'http';
-    url: string;
-    headers?: Record<string, string>;
-} | {
-    type: 'sse';
-    url: string;
-    headers?: Record<string, string>;
-};
-/**
- * Configuration for MCP server integration with a skill, by server name
+ * Configuration for MCP server integration with a skill
  */
 export interface SkillMcpConfig {
-    [serverName: string]: SkillMcpServerConfig;
+    [serverName: string]: {
+        command: string;
+        args?: string[];
+        env?: Record<string, string>;
+    };
 }
 /**
  * A builtin skill definition

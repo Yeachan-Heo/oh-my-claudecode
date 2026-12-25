@@ -75,7 +75,7 @@ function isSecureRuntimeDir(dir) {
  * getRuntimeDir();
  * // Linux with XDG: '/run/user/1000/omc'
  * // macOS: '~/Library/Caches/omc/runtime'
- * // Fallback: '/tmp/omc-1000/runtime'
+ * // Fallback: '/tmp/omc/runtime'
  */
 export function getRuntimeDir() {
     // Priority 1: XDG_RUNTIME_DIR (Linux standard, usually /run/user/{uid})
@@ -89,10 +89,8 @@ export function getRuntimeDir() {
         return path.join(os.homedir(), "Library", "Caches", "omc", "runtime");
     }
     else if (platform === "linux") {
-        // Linux fallback - use a per-user root in /tmp (XDG validation failed).
-        // A shared /tmp/omc root would be created by the first user and block other
-        // users from creating their own daemon files and start locks.
-        return perUserRuntimeDir("/tmp");
+        // Linux fallback - use /tmp (XDG validation failed)
+        return path.join("/tmp", "omc", "runtime");
     }
     else if (platform === "win32") {
         // Windows: use LOCALAPPDATA (e.g., C:\Users\<user>\AppData\Local)
@@ -100,14 +98,7 @@ export function getRuntimeDir() {
         return path.join(localAppData, "omc", "runtime");
     }
     // Priority 3: Final fallback to os.tmpdir() for any other platform
-    return perUserRuntimeDir(os.tmpdir());
-}
-function perUserRuntimeDir(base) {
-    const uid = process.getuid?.();
-    const user = uid !== undefined
-        ? String(uid)
-        : os.userInfo().username.replace(/[^A-Za-z0-9_.-]/g, "_");
-    return path.join(base, `omc-${user}`, "runtime");
+    return path.join(os.tmpdir(), "omc", "runtime");
 }
 // =============================================================================
 // SESSION PATH UTILITIES
@@ -216,11 +207,6 @@ export function validatePathSegment(segment, name) {
     // Prevent null bytes
     if (normalized.includes("\0")) {
         throw new Error(`Invalid ${name}: contains null byte`);
-    }
-    // On Windows, reject colons (drive-relative paths, NTFS alternate data streams, "CON:" style
-    // device names) and ASCII control characters; other platforms accept them as before
-    if (process.platform === "win32" && [...normalized].some((ch) => ch === ":" || ch.charCodeAt(0) < 0x20)) {
-        throw new Error(`Invalid ${name}: contains colon or control character`);
     }
     // Limit byte length (filesystems typically limit to 255 bytes, not chars)
     if (Buffer.byteLength(normalized, "utf8") > 255) {

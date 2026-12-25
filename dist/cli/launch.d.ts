@@ -11,7 +11,6 @@ export declare function prepareOmcLaunchConfigDir(baseConfigDir?: string): strin
  */
 export declare function extractNotifyFlag(args: string[]): {
     notifyEnabled: boolean;
-    notifyFlagPresent: boolean;
     remainingArgs: string[];
 };
 /**
@@ -63,16 +62,6 @@ export declare function extractDiscordFlag(args: string[]): {
     remainingArgs: string[];
 };
 /**
- * Extract the OMC-specific --profile <name> (or --profile=<name>, -P <name>) flag.
- * Selects the omc profile directory for this launch and is stripped before Claude CLI.
- * Throws when the flag has no value. Stops at the `--` terminator: it and every argument after it
- * pass through unchanged, so task text after `--` is never read as an OMC option.
- */
-export declare function extractProfileFlag(args: string[]): {
-    profileName: string | undefined;
-    remainingArgs: string[];
-};
-/**
  * Extract the OMC-specific --slack flag from launch args.
  * Purely presence-based:
  *   --slack        -> enable Slack notifications (OMC_SLACK=1)
@@ -104,22 +93,6 @@ export declare function extractWebhookFlag(args: string[]): {
     webhookEnabled: boolean | undefined;
     remainingArgs: string[];
 };
-/**
- * Extract the OMC-specific --model-profile <name> flag (or --model-profile=<name>).
- * Consumes the profile name. A missing name (end of args, a following flag, or an
- * empty value) sets missingName and does not consume the next flag.
- */
-export declare function extractModelProfileFlag(args: string[]): {
-    modelProfile: string | undefined;
-    missingName: boolean;
-    remainingArgs: string[];
-};
-/**
- * Add `--model <main>` for the profile's main model, unless the call already
- * names a model. Without a main model the args are returned unchanged. The flag
- * goes before a bare `--`: claude reads everything after it as positional text.
- */
-export declare function withProfileMainModel(args: string[], main: string | undefined): string[];
 /**
  * Normalize Claude launch arguments
  * Maps --madmax/--yolo to --dangerously-skip-permissions
@@ -176,9 +149,7 @@ export declare function sanitizeHerdrWorkspaceLabel(sessionName: string): string
  * launch also satisfies this requirement (the Herdr server, not this
  * process, owns the Claude pane).
  */
-export declare function runClaude(cwd: string, args: string[], sessionId: string, options?: {
-    madmaxRequested?: boolean;
-}): Promise<void>;
+export declare function runClaude(cwd: string, args: string[], sessionId: string): Promise<void>;
 /**
  * Env vars that must be forwarded into tmux sessions.
  * tmux new-session inherits the *server's* environment, not the calling
@@ -196,7 +167,7 @@ export declare const TMUX_ENV_FORWARD: string[];
  * rather than enumerated so a newly supported provider key is contained by
  * default instead of leaking until someone remembers to add it.
  */
-export declare function isSensitiveTmuxEnvironmentVariable(name: string, value?: string): boolean;
+export declare function isSensitiveTmuxEnvironmentVariable(name: string): boolean;
 export declare function buildEnvExportPrefix(vars: string[]): string;
 export interface SensitiveEnvTransport {
     /** Shell fragment that loads the credentials and schedules artifact cleanup. */

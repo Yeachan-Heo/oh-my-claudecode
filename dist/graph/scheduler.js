@@ -447,8 +447,6 @@ export function applyNodeResult(descriptor, projection, input) {
         fail("approval_requires_dedicated_transition", `node ${node.id} requires applyHumanApproval`);
     if (node.kind === "human-ask")
         fail("approval_requires_dedicated_transition", `node ${node.id} requires applyHumanAnswer`);
-    if (node.kind === "gate")
-        fail("approval_requires_dedicated_transition", `node ${node.id} requires applyGateResult`);
     if (node.kind === "join")
         fail("join_is_automatic", `node ${node.id} is resolved by the scheduler`);
     validateIdentities(descriptor, node, input.identities);
@@ -811,71 +809,6 @@ export function applyHumanAnswer(descriptor, projection, input) {
     next.committed_transitions[input.transition_id] = transition;
     return { projection: next, transition, replayed: false };
 }
-/**
- * Dedicated gate transition. A satisfied gate follows the fixed edge; a failed
- * or expired gate follows the `gate_failed` edge when declared and otherwise
- * terminal-fails the activation. Replay-fenced like human answers.
- */
-export function applyGateResult(descriptor, projection, input) {
-    fenceDescriptor(descriptor, projection);
-    if (input.outcome !== "satisfied" &&
-        input.outcome !== "failed" &&
-        input.outcome !== "expired")
-        fail("invalid_input", "gate outcome must be satisfied, failed or expired");
-    requireStableId(input.activation_id, "activation id");
-    const activation = requireActivation(projection, input.activation_id);
-    const node = requireNode(descriptor, activation.node_id);
-    if (node.kind !== "gate")
-        fail("unsupported_node_kind", `node ${node.id} of kind ${node.kind} is not a gate`);
-    validateIdentities(descriptor, node, input.identities);
-    const fingerprint = computeFingerprint("gate_result", descriptor.descriptor_hash, {
-        activation_id: input.activation_id,
-        transition_id: input.transition_id,
-        outcome: input.outcome,
-        identities: input.identities,
-    });
-    const existing = replayFence(projection, input.transition_id, fingerprint);
-    if (existing !== undefined)
-        return { projection, transition: existing, replayed: true };
-    guardTransitionId(projection, input.transition_id);
-    if (activation.status !== "ready")
-        fail("activation_not_ready", `activation ${input.activation_id} is not ready`);
-    const outgoing = outgoingEdgesOf(descriptor, node.id);
-    const satisfiedEdge = outgoing.find((edge) => edge.kind === "fixed");
-    const failedEdge = outgoing.find((edge) => edge.kind === "conditional" && edge.route === "gate_failed");
-    if (satisfiedEdge === undefined)
-        fail("invalid_input", `gate node ${node.id} must have a fixed outgoing edge`);
-    const edge = input.outcome === "satisfied" ? satisfiedEdge : failedEdge;
-    const next = cloneProjection(projection);
-    const { reserve } = reservation(next, input.transition_id);
-    const nextActivationId = edge === undefined
-        ? undefined
-        : requireNextActivationId(input.identities, edge);
-    if (nextActivationId !== undefined)
-        reserve(nextActivationId, "activation id");
-    const common = transitionCommon(input, node, fingerprint, descriptor);
-    if (edge === undefined) {
-        next.activations[input.activation_id] = { ...activation, status: "failed" };
-    }
-    else {
-        next.activations[input.activation_id] = {
-            ...activation,
-            status: "completed",
-            completed_transition_id: input.transition_id,
-        };
-        createNextActivation(next, nextActivationId, edge.to, activation, descriptor);
-    }
-    const transition = {
-        ...common,
-        outcome: "gated",
-        gate_outcome: input.outcome,
-        selected_edge_ids: edge === undefined ? [] : [edge.id],
-        created_activation_ids: nextActivationId === undefined ? [] : [nextActivationId],
-        evidence_refs: [],
-    };
-    next.committed_transitions[input.transition_id] = transition;
-    return { projection: next, transition, replayed: false };
-}
 /** Resolve a join: consume cohort + tokens exactly once, create the next activation. */
 export function resolveJoin(descriptor, projection, input) {
     fenceDescriptor(descriptor, projection);
@@ -964,11 +897,6 @@ export function listReadyApprovalActivations(descriptor, projection) {
 export function listReadyHumanAskActivations(descriptor, projection) {
     fenceDescriptor(descriptor, projection);
     return readyActivations(descriptor, projection, (node) => node.kind === "human-ask");
-}
-/** Hash-fenced read: ready gate activations in code-unit order. */
-export function listReadyGateActivations(descriptor, projection) {
-    fenceDescriptor(descriptor, projection);
-    return readyActivations(descriptor, projection, (node) => node.kind === "gate");
 }
 /** Hash-fenced read: ready join activations in code-unit order. */
 export function listReadyJoinActivations(descriptor, projection) {

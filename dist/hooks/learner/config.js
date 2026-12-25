@@ -31,7 +31,7 @@ const CONFIG_PATH = join(getClaudeConfigDir(), 'omc', 'learner.json');
  */
 export function loadConfig() {
     if (!existsSync(CONFIG_PATH)) {
-        return mergeConfig(DEFAULT_CONFIG, {});
+        return DEFAULT_CONFIG;
     }
     try {
         const content = readFileSync(CONFIG_PATH, 'utf-8');
@@ -42,7 +42,7 @@ export function loadConfig() {
         if (DEBUG_ENABLED) {
             console.error('[learner] Error loading config:', error);
         }
-        return mergeConfig(DEFAULT_CONFIG, {});
+        return DEFAULT_CONFIG;
     }
 }
 /**

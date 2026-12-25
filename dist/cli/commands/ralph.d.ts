@@ -23,7 +23,6 @@
  */
 import type { Command } from 'commander';
 import { type CommandBaseline } from '../../hooks/ralph/feedback-baseline.js';
-import { type LoopGate } from './ralph-loop.js';
 /**
  * The session's own feedback gate must be runnable inside the session: the
  * loop's continuation context (getRalphContext), the startup notice, and the
@@ -66,7 +65,6 @@ export type SkillMaterialization = {
  * from an older OMC install cannot silently persist across upgrades.
  */
 export declare function materializeRalphSkill(directory: string): SkillMaterialization | null;
-export declare function prepareRalphSkill(directory: string): SkillMaterialization | null;
 export declare function ralphCommand(program: Command): Command;
 /**
  * Feedback commands for judgment. Inside an `omc ralph afk` session only the
@@ -88,14 +86,6 @@ export declare const DEFAULT_FEEDBACK_TIMEOUT_MS = 600000;
  * zero (for example `--timeout 0.0001`) must be rejected, not passed through.
  */
 export declare function resolveFeedbackTimeoutMs(raw?: string): number | null;
-/**
- * Gate commands for `omc ralph loop`: the PRD's feedbackCommands as they stand
- * before the first worker session (the project PRD or the omc-state PRD), through
- * the AFK boundary check. The loop pins the command strings, not what they run:
- * a command such as `npm test` still runs the package.json script, which a worker
- * can rewrite. Package scripts are not read as a gate source.
- */
-export declare function loopGateCommands(directory: string): LoopGate;
 /** Run one feedback command on the current tree and fingerprint its failures. */
 export declare function runFeedbackCommand(command: string, directory: string, options?: {
     timeoutMs?: number;
@@ -129,5 +119,4 @@ export declare function ralphVerify(options: {
     writeBaseline?: boolean;
     timeoutMs?: number;
     fresh?: boolean;
-    trustedCommands?: string[];
 }, directory?: string, now?: Date): number;

@@ -15,16 +15,10 @@
 import { type ToolCategory } from '../constants/index.js';
 import { type OptInEnv } from '../tools/opt-in-tools.js';
 import { z } from 'zod';
-import type { ToolMeta } from '../tools/types.js';
 /** Minimal tool definition shape shared across all tool families. */
 export interface ToolDef {
     name: string;
     description: string;
-    /**
-     * The description that changes while the server runs. ListTools calls it on each request and falls back to
-     * `description`. The field stays a plain string so the tool can be copied by spread (tagCategory).
-     */
-    describe?: () => string;
     category?: ToolCategory;
     annotations?: {
         readOnlyHint?: boolean;
@@ -32,10 +26,7 @@ export interface ToolDef {
         idempotentHint?: boolean;
         openWorldHint?: boolean;
     };
-    _meta?: ToolMeta;
     schema: z.ZodRawShape | z.ZodObject<z.ZodRawShape>;
-    /** A raw JSON Schema for a tool proxied from another server. ListTools sends it instead of schema. */
-    inputSchema?: Record<string, unknown>;
     handler: (args: unknown) => Promise<{
         content: Array<{
             type: 'text';
@@ -51,15 +42,6 @@ export interface ToolDef {
 export declare function buildAllTools(env?: OptInEnv): ToolDef[];
 /** All tools of the standalone server, read from process.env when the module loads. */
 export declare const allTools: ToolDef[];
-/**
- * Names of the built-in tools: every opt-in group, the switch-gated tools included, the loaded custom tools left out.
- * A custom tool may not take one of these names.
- *
- * The switches are not listed by hand. The registry is built with every OMC_ key it reads set to 1: a pass that reads a
- * key not set yet sets it and builds again, until a pass reads no new key. So a switch the registry reads is reserved as
- * soon as it exists.
- */
-export declare function builtinToolNames(): Set<string>;
 /** Tools currently enabled for standalone ListTools after OMC_DISABLE_TOOLS filtering. */
 export declare function getEnabledTools(envValue?: string, tools?: ToolDef[]): ToolDef[];
 /** The exact payload returned by the ListTools MCP handler. */
@@ -72,7 +54,6 @@ export interface ListToolsEntry {
         required: string[];
     };
     annotations?: ToolDef['annotations'];
-    _meta?: ToolMeta;
 }
 /**
  * Build the ListTools response payload exactly as standalone-server.ts sends it.

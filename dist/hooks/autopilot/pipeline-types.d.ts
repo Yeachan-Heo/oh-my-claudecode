@@ -7,7 +7,6 @@
  *
  * @see https://github.com/Yeachan-Heo/oh-my-claudecode/issues/1130
  */
-import type { BuiltinAgentType, CustomProviderName } from "../../team/providers.js";
 /**
  * Pipeline stage identifiers in execution order.
  * Each stage is optional and can be skipped via configuration.
@@ -80,7 +79,7 @@ export interface PipelineCompletionObservation {
 /** Execution backend for the execution stage */
 export type ExecutionBackend = "team" | "solo";
 /** CLI-backed worker types supported by the tmux team runtime. */
-export type AutopilotTeamAgentType = BuiltinAgentType | CustomProviderName;
+export type AutopilotTeamAgentType = "claude" | "codex" | "gemini" | "grok" | "cursor" | "antigravity";
 /** Team execution options for autopilot execution=team. */
 export interface AutopilotTeamConfig {
     /** Preferred CLI worker types for executor-style implementation tasks. */

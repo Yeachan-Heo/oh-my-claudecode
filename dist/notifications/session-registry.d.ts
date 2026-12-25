@@ -9,15 +9,13 @@
  * File permissions: 0600 (owner read/write only)
  */
 export interface SessionMapping {
-    platform: string;
+    platform: "discord-bot" | "telegram" | "slack-bot" | "feishu";
     messageId: string;
     sessionId: string;
     tmuxPaneId: string;
     tmuxSessionName: string;
     event: string;
     createdAt: string;
-    /** Chat thread the message started (Google Chat): a reply in that thread is a reply to the message. */
-    threadId?: string;
     projectPath?: string;
     /** AskUserQuestion metadata used to target the Other/free-text field for mobile replies. */
     askUserQuestionOptionCount?: number;
@@ -47,14 +45,10 @@ export declare function registerMessage(mapping: SessionMapping): boolean;
  */
 export declare function loadAllMappings(): SessionMapping[];
 /**
- * Look up a mapping by platform and message ID, or by thread ID: a chat reply in a thread names the thread.
+ * Look up a mapping by platform and message ID.
  * Returns the most recent entry when duplicates exist (last match in append-ordered JSONL).
  */
 export declare function lookupByMessageId(platform: string, messageId: string): SessionMapping | null;
-/**
- * The most recent registry entry of a session: the pane a chat route with a session target injects into.
- */
-export declare function lookupBySessionId(sessionId: string): SessionMapping | null;
 /**
  * Remove all entries for a given session ID.
  * This is a rewrite operation (infrequent - only on session-end).

@@ -18,7 +18,7 @@
  * Rollback:
  * - `OMC_HOOK_DISPATCHER=off|0|false|disabled` — global cutover off, legacy only.
  * - `OMC_HOOK_ROLLBACK=<Event,...>` or `OMC_HOOK_DISPATCHER_ROLLBACK=<Event,...>` — per-family rollback.
- *   Family names are HookEvent values (UserPromptSubmit, UserPromptExpansion, SessionStart, PreToolUse,
+ *   Family names are HookEvent values (UserPromptSubmit, SessionStart, PreToolUse,
  *   PermissionRequest, PostToolUse, PostToolUseFailure, SubagentStart, SubagentStop,
  *   PreCompact, Stop, SessionEnd) or `*`. Comparison is case-insensitive.
  * - `OMC_HOOK_CUTOVER` is accepted as an alias for `OMC_HOOK_DISPATCHER`.

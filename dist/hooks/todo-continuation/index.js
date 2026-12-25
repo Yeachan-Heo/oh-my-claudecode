@@ -46,55 +46,22 @@ export function isValidSessionId(sessionId) {
     const SAFE_SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
     return SAFE_SESSION_ID_PATTERN.test(sessionId);
 }
-/**
- * OMC_TODO_STOP_REASON_FIELDS=1 turns on the stop-reason matching of this branch: the generic
- * `reason` field is read by user-abort and explicit-cancel detection, and the rate-limit and auth
- * checks use the normalised fields (hyphens and spaces become underscores). Unset, the matching is
- * dev's: lowercased, and the fields that dev reads for each check.
- */
-function stopReasonFieldsStrict() {
-    return process.env.OMC_TODO_STOP_REASON_FIELDS === '1';
-}
-/**
- * The populated stop-reason fields as text: a non-empty string, or a number read as text. Any other
- * value counts as unset, so an empty field does not hide a populated one and a numeric status does
- * not throw.
- */
-function populatedStopReasonFields(...values) {
-    return values
-        .map((value) => (typeof value === 'number' ? String(value) : value))
-        .filter((value) => typeof value === 'string' && value.trim().length > 0);
-}
-/**
- * Default matching: for each pair that dev reads (stop_reason/stopReason, end_turn_reason/endTurnReason) the first populated
- * field, lowercased. The generic reason field is read only when includeGenericReason is set.
- */
-function legacyStopReasons(context, includeGenericReason = false) {
+function getStopReasonFields(context) {
     if (!context)
         return [];
     return [
-        legacyStopReason(context.stop_reason, context.stopReason),
-        legacyStopReason(context.end_turn_reason, context.endTurnReason),
-        ...(includeGenericReason ? [legacyStopReason(context.reason)] : []),
-    ].filter((value) => value !== '');
-}
-/**
- * The first populated value of one field pair, lowercased, or '' when none is populated.
- */
-function legacyStopReason(...values) {
-    const populated = populatedStopReasonFields(...values);
-    return populated.length > 0 ? populated[0].toLowerCase() : '';
-}
-// The rate-limit and auth checks never read the generic `reason` field: substring checks on it
-// match unrelated text (e.g. "4032" contains "403").
-function getStopReasonFields(context, includeGenericReason = true) {
-    if (!context)
-        return [];
-    return populatedStopReasonFields(context.stop_reason, context.stopReason, context.end_turn_reason, context.endTurnReason, ...(includeGenericReason ? [context.reason] : [])).map((value) => value.toLowerCase().replace(/[\s-]+/g, '_'));
+        context.stop_reason,
+        context.stopReason,
+        context.end_turn_reason,
+        context.endTurnReason,
+        context.reason,
+    ]
+        .filter((value) => typeof value === 'string' && value.trim().length > 0)
+        .map((value) => value.toLowerCase().replace(/[\s-]+/g, '_'));
 }
 const STOP_CONTEXT_TAIL_BYTES = 32 * 1024;
 const STOP_CONTEXT_VALUE_MAX_CHARS = 8 * 1024;
-const TOOL_RESULT_FILE_POINTER_PATTERN = /(?:^|[\s"'`(\[{<])(?:[^\s"'`(\[{<>]*\/)?tool-results\/[A-Za-z0-9._-]+\.txt(?:$|[\s"'`)\]}>:,.])/i;
+const TOOL_RESULT_FILE_POINTER_PATTERN = /(?:^|[\s"'`(\[{<])(?:\.{0,2}\/)?tool-results\/[A-Za-z0-9._-]+\.txt(?:$|[\s"'`)\]}>:,.])/i;
 const TOOL_RESULT_REDIRECT_MARKER_PATTERNS = [
     /\btool[_ -]?result\b.{0,160}\b(?:too large|oversi[sz]e[dt]?|exceeds?|exceeded|truncated|redirect(?:ed)?|saved|written)\b/i,
     /\b(?:too large|oversi[sz]e[dt]?|exceeds?|exceeded|truncated|redirect(?:ed)?|saved|written)\b.{0,160}\btool[_ -]?result\b/i,
@@ -233,12 +200,11 @@ export function isUserAbort(context) {
     // Substring patterns: compound words safe for .includes() matching
     const substringPatterns = ['user_cancel', 'user_interrupt', 'ctrl_c', 'manual_stop'];
     // Support both snake_case and camelCase field names
+    const reason = (context.stop_reason ?? context.stopReason ?? '').toLowerCase();
+    const endTurnReason = (context.end_turn_reason ?? context.endTurnReason ?? '').toLowerCase();
     const matchesAbort = (value) => exactPatterns.some(p => value === p) ||
         substringPatterns.some(p => value.includes(p));
-    if (stopReasonFieldsStrict()) {
-        return getStopReasonFields(context).some(matchesAbort);
-    }
-    return legacyStopReasons(context).some(matchesAbort);
+    return matchesAbort(reason) || matchesAbort(endTurnReason);
 }
 /**
  * Detect explicit /cancel command paths that should bypass stop-hook reinforcement.
@@ -258,6 +224,8 @@ export function isExplicitCancelCommand(context) {
             return true;
         }
     }
+    const reason = (context.stop_reason ?? context.stopReason ?? '').toLowerCase();
+    const endTurnReason = (context.end_turn_reason ?? context.endTurnReason ?? '').toLowerCase();
     const explicitReasonPatterns = [
         /^cancel$/,
         /^cancelled$/,
@@ -266,10 +234,7 @@ export function isExplicitCancelCommand(context) {
         /^cancel_force$/,
         /^force_cancel$/,
     ];
-    const stopReasonValues = stopReasonFieldsStrict()
-        ? getStopReasonFields(context)
-        : legacyStopReasons(context);
-    if (stopReasonValues.some((value) => explicitReasonPatterns.some((pattern) => pattern.test(value)))) {
+    if (explicitReasonPatterns.some((pattern) => pattern.test(reason) || pattern.test(endTurnReason))) {
         return true;
     }
     const toolName = String(context.tool_name ?? context.toolName ?? '').toLowerCase().replace(/[\s-]+/g, '_');
@@ -295,10 +260,7 @@ export function isContextLimitStop(context) {
         'context_limit', 'context_window', 'context_exceeded', 'context_full',
         'max_context', 'token_limit', 'max_tokens', 'conversation_too_long', 'input_too_long'
     ];
-    const stopReasonValues = stopReasonFieldsStrict()
-        ? getStopReasonFields(context)
-        : legacyStopReasons(context, true).map((value) => value.replace(/[\s-]+/g, '_'));
-    return stopReasonValues.some((value) => contextPatterns.some((pattern) => value.includes(pattern)));
+    return getStopReasonFields(context).some((value) => contextPatterns.some((pattern) => value.includes(pattern)));
 }
 /**
  * Detect if stop was triggered by rate limiting (HTTP 429 / quota exhausted).
@@ -312,6 +274,8 @@ export function isContextLimitStop(context) {
 export function isRateLimitStop(context) {
     if (!context)
         return false;
+    const reason = (context.stop_reason ?? context.stopReason ?? '').toLowerCase();
+    const endTurnReason = (context.end_turn_reason ?? context.endTurnReason ?? '').toLowerCase();
     const rateLimitPatterns = [
         'rate_limit', 'rate_limited', 'ratelimit',
         'too_many_requests', '429',
@@ -321,10 +285,7 @@ export function isRateLimitStop(context) {
         // 'capacity' covers provider-level capacity-exceeded responses
         'overloaded', 'capacity',
     ];
-    const stopReasonValues = stopReasonFieldsStrict()
-        ? getStopReasonFields(context, false)
-        : legacyStopReasons(context);
-    return stopReasonValues.some((value) => rateLimitPatterns.some(p => value.includes(p)));
+    return rateLimitPatterns.some(p => reason.includes(p) || endTurnReason.includes(p));
 }
 /**
  * Scheduled wake-up stops should not trigger persistent-mode re-enforcement.
@@ -381,10 +342,9 @@ export const AUTHENTICATION_ERROR_PATTERNS = [
 export function isAuthenticationError(context) {
     if (!context)
         return false;
-    const stopReasonValues = stopReasonFieldsStrict()
-        ? getStopReasonFields(context, false)
-        : legacyStopReasons(context);
-    return stopReasonValues.some((value) => (AUTHENTICATION_ERROR_PATTERNS.some((pattern) => value.includes(pattern))));
+    const reason = (context.stop_reason ?? context.stopReason ?? '').toLowerCase();
+    const endTurnReason = (context.end_turn_reason ?? context.endTurnReason ?? '').toLowerCase();
+    return AUTHENTICATION_ERROR_PATTERNS.some((pattern) => (reason.includes(pattern) || endTurnReason.includes(pattern)));
 }
 /**
  * Get possible todo file locations
@@ -393,7 +353,7 @@ function getTodoFilePaths(sessionId, directory) {
     const claudeDir = getClaudeConfigDir();
     const paths = [];
     // Session-specific todos
-    if (sessionId && isValidSessionId(sessionId)) {
+    if (sessionId) {
         paths.push(join(claudeDir, 'sessions', sessionId, 'todos.json'));
         paths.push(join(claudeDir, 'todos', `${sessionId}.json`));
     }
@@ -458,8 +418,10 @@ function isIncomplete(todo) {
  */
 export function getTaskDirectory(sessionId) {
     // Claude Code's documented task-list identity override takes precedence.
-    const override = process.env.CLAUDE_CODE_TASK_LIST_ID?.trim();
-    const identity = override && isValidSessionId(override) ? override : sessionId;
+    const override = process.env.CLAUDE_CODE_TASK_LIST_ID;
+    const identity = typeof override === 'string' && override.trim() && isValidSessionId(override)
+        ? override.trim()
+        : sessionId;
     // Security: validate identity before constructing path
     if (!isValidSessionId(identity)) {
         return ''; // Return empty string for invalid sessions

@@ -61,12 +61,6 @@ export declare const HOOKS_SETTINGS_CONFIG_NODE: {
                 command: string;
             }[];
         }[];
-        UserPromptExpansion: {
-            hooks: {
-                type: "command";
-                command: string;
-            }[];
-        }[];
         SessionStart: {
             hooks: {
                 type: "command";

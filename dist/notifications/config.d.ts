@@ -43,7 +43,7 @@ export declare function parseMentionAllowedMentions(mention: string | undefined)
  * Build notification config from environment variables.
  * This enables zero-config notification setup - just set env vars in .zshrc.
  */
-export declare function buildConfigFromEnv(env?: NodeJS.ProcessEnv): NotificationConfig | null;
+export declare function buildConfigFromEnv(): NotificationConfig | null;
 /**
  * Get the effective verbosity level.
  *
@@ -98,16 +98,6 @@ export declare function shouldIncludeTmuxTail(verbosity: VerbosityLevel): boolea
  */
 export declare function getNotificationConfig(profileName?: string): NotificationConfig | null;
 /**
- * The raw `escalation` section of .omc-config.json (same file as `notifications`), or undefined when absent.
- * Validation and defaults live in escalation.ts (getEscalationSettings).
- */
-export declare function getEscalationSection(): unknown;
-/**
- * The discord-bot token that a scheduled job reads from .omc-config.json. The job starts with an empty environment, so only the
- * `notifications` section reaches it, and getNotificationConfig gives no config for a section without a boolean `enabled`.
- */
-export declare function getFileDiscordBotToken(): string | undefined;
-/**
  * Check if a specific event has any enabled platform.
  */
 export declare function isEventEnabled(config: NotificationConfig, event: NotificationEvent): boolean;
@@ -139,8 +129,7 @@ export declare function getReplyListenerPlatformConfig(config: NotificationConfi
  *
  * Returns null when:
  * - Reply listening is disabled
- * - No reply-capable platform is configured: a bot platform (discord-bot, telegram, slack-bot, feishu) or an
- *   active chat adapter that takes input (startInbound)
+ * - No reply-capable bot platform (discord-bot or telegram) is configured
  * - Notifications are globally disabled
  *
  * Reads from .omc-config.json notifications.reply section.

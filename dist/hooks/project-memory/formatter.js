@@ -4,7 +4,6 @@
  */
 import path from "path";
 import { getTopHotPaths } from "./hot-path-tracker.js";
-import { activeDirectives } from "./directive-lifecycle.js";
 const SUMMARY_CHAR_BUDGET = 650;
 const MAX_HOT_PATH_ITEMS = 3;
 const MAX_DIRECTIVE_ITEMS = 3;
@@ -23,7 +22,7 @@ export function formatContextSummary(memory, context = {}, writers) {
     const pushTier = createBoundedTierWriter(lines);
     pushTier(formatEnvironmentTier(memory, writers));
     pushTier(formatHotPathsTier(memory, context, writers));
-    pushTier(formatDirectivesTier(memory, context));
+    pushTier(formatDirectivesTier(memory));
     pushTier(formatLearningsTier(memory, context));
     const summary = lines.join("\n");
     return writers
@@ -188,11 +187,8 @@ function formatHotPathsTier(memory, context, writers) {
     }
     return lines;
 }
-function formatDirectivesTier(memory, context) {
-    const now = context.now ?? Date.now();
-    const active = activeDirectives(memory.userDirectives, now);
-    const pending = active.filter((directive) => directive.provisional).length;
-    const directives = [...active]
+function formatDirectivesTier(memory) {
+    const directives = [...memory.userDirectives]
         .sort((a, b) => scoreDirective(b) - scoreDirective(a))
         .slice(0, MAX_DIRECTIVE_ITEMS);
     if (directives.length === 0) {
@@ -201,15 +197,8 @@ function formatDirectivesTier(memory, context) {
     const lines = ["[Directives]"];
     for (const directive of directives) {
         const priority = directive.priority === "high" ? "critical" : "note";
-        // A correction proposed by the preference tuner is used only while the tuner is on. The model's text is shown on one line.
-        // The marker comes before the text, so a budget cut at the end of the line cannot hide it.
-        const line = context.tunerOn && directive.provisional
-            ? `- ${priority} (provisional): ${directive.provisional.text.replace(/\s+/g, " ").trim()}`
-            : `- ${priority}: ${directive.directive}`;
-        lines.push(line);
+        lines.push(`- ${priority}: ${directive.directive}`);
     }
-    if (pending > 0)
-        lines.push(`- ${pending} corrections await review (used only while the tuner is on)`);
     return lines;
 }
 function formatLearningsTier(memory, context) {

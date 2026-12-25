@@ -191,12 +191,9 @@ export declare class SlackSocketClient {
     getConnectionState(): SlackConnectionStateTracker;
     /**
      * Start the Socket Mode connection.
-     * Obtains a WebSocket URL from Slack and connects. With failOnRefusal, a token that Slack refuses on the
-     * first connection rejects instead of being retried in the background.
+     * Obtains a WebSocket URL from Slack and connects.
      */
-    start(options?: {
-        failOnRefusal?: boolean;
-    }): Promise<void>;
+    start(): Promise<void>;
     /**
      * Gracefully shut down the connection.
      */

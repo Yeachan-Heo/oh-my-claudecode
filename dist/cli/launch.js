@@ -3,23 +3,20 @@
  * Launches Claude Code with tmux session management
  */
 import { execFileSync, spawnSync } from 'child_process';
-import { chmodSync, cpSync, copyFileSync, existsSync, lstatSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, } from 'fs';
+import { chmodSync, cpSync, copyFileSync, existsSync, lstatSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync, } from 'fs';
 import { tmpdir } from 'os';
 import { basename, dirname, isAbsolute, join, resolve } from 'path';
 import { atomicWriteJsonSync } from '../lib/atomic-write.js';
 import { lockPathFor, withFileLockSync } from '../lib/file-lock.js';
 import { resolvePluginDirArg } from '../lib/plugin-dir.js';
-import { getClaudeJsonPathForConfigDir, getClaudeMcpConfigPath, isDefaultClaudeConfigDirPath, stripRetiredTeamMcpServers, } from '../installer/mcp-registry.js';
+import { getClaudeMcpConfigPath, isDefaultClaudeConfigDirPath, stripRetiredTeamMcpServers, } from '../installer/mcp-registry.js';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
-import { resolveLaunchProfileDir } from './commands/profile.js';
 import { resolveLaunchPolicy, buildTmuxSessionName, buildTmuxShellCommand, buildTmuxShellCommandWithEnv, escapeForCmdSet, isNativeWindowsShell, wrapWithLoginShell, isClaudeAvailable, isTmuxAvailable, quoteShellArg, quoteForCmd, tmuxExec, } from './tmux-utils.js';
 import { configureTmuxClipboardForCurrentSession, configureTmuxClipboardForSession } from './tmux-clipboard.js';
 import { ensureHerdrServer, herdrCreateWorkerTab, herdrCreateWorkspace, herdrCloseWorkspace, herdrClosePane, herdrRunPaneCommand, } from '../team/herdr-session.js';
 import { resolveTeamMultiplexer } from '../team/tmux-session.js';
 import { OMC_PLUGIN_ROOT_ENV } from '../lib/env-vars.js';
 import { OMC_CONFIG_FILE_REL } from '../lib/paths.js';
-import { loadConfig } from '../config/loader.js';
-import { listModelProfileNames } from '../config/model-profiles.js';
 // Flag mapping
 const MADMAX_FLAG = '--madmax';
 const YOLO_FLAG = '--yolo';
@@ -30,7 +27,6 @@ const TELEGRAM_FLAG = '--telegram';
 const DISCORD_FLAG = '--discord';
 const SLACK_FLAG = '--slack';
 const WEBHOOK_FLAG = '--webhook';
-const MODEL_PROFILE_FLAG = '--model-profile';
 const OMC_RUNTIME_DIRNAME = '.omc-launch';
 function hasOmcMarkers(path) {
     if (!existsSync(path))
@@ -42,7 +38,7 @@ function ensureMirroredPath(sourcePath, targetPath, options = {}) {
     if (!existsSync(sourcePath))
         return;
     try {
-        const sourceStat = statSync(sourcePath);
+        const sourceStat = lstatSync(sourcePath);
         const targetExists = existsSync(targetPath);
         if (targetExists) {
             const targetStat = lstatSync(targetPath);
@@ -61,10 +57,9 @@ function ensureMirroredPath(sourcePath, targetPath, options = {}) {
         if (options.allowCopyFallback === false) {
             return;
         }
-        const sourceStat = statSync(sourcePath);
+        const sourceStat = lstatSync(sourcePath);
         if (sourceStat.isDirectory()) {
-            // Resolve only the root: nested symlinks stay links, so a cycle cannot recurse.
-            cpSync(realpathSync(sourcePath), targetPath, { recursive: true });
+            cpSync(sourcePath, targetPath, { recursive: true });
             return;
         }
         copyFileSync(sourcePath, targetPath);
@@ -293,7 +288,7 @@ function compareOnboardingVersion(left, right) {
     }
     return 0;
 }
-function refreshRuntimeClaudeJson(baseConfigDir, runtimeClaudeJsonPath, sourceClaudeJson = readJsonObject(getClaudeJsonPathForConfigDir(baseConfigDir)), mcpServersSourceJson = readJsonObject(getClaudeMcpConfigPath(baseConfigDir))) {
+function refreshRuntimeClaudeJson(baseConfigDir, runtimeClaudeJsonPath, sourceClaudeJson = readJsonObject(join(dirname(baseConfigDir), '.claude.json')), mcpServersSourceJson = readJsonObject(getClaudeMcpConfigPath(baseConfigDir))) {
     if (!sourceClaudeJson && !mcpServersSourceJson)
         return;
     const runtimeClaudeJson = readJsonObject(runtimeClaudeJsonPath) ?? {};
@@ -453,7 +448,7 @@ export function prepareOmcLaunchConfigDir(baseConfigDir = getClaudeConfigDir()) 
     const nextConfigDir = `${runtimeConfigDir}.next`;
     const runtimeClaudeJsonPath = join(runtimeConfigDir, '.claude.json');
     const runtimeCredentialsPath = join(runtimeConfigDir, '.credentials.json');
-    const sourceClaudeJsonPath = getClaudeJsonPathForConfigDir(baseConfigDir);
+    const sourceClaudeJsonPath = join(dirname(baseConfigDir), '.claude.json');
     // User-scoped MCP servers come from the file `omc setup` syncs the registry
     // into: CLAUDE_MCP_CONFIG_PATH when set, otherwise the .claude.json Claude Code
     // reads for this config dir (a CLAUDE_CONFIG_DIR profile's own file, or for the
@@ -533,13 +528,10 @@ export function prepareOmcLaunchConfigDir(baseConfigDir = getClaudeConfigDir()) 
  */
 export function extractNotifyFlag(args) {
     let notifyEnabled = true;
-    let notifyFlagPresent = false;
     const remainingArgs = [];
     for (let i = 0; i < args.length; i++) {
         const arg = args[i];
         if (arg === NOTIFY_FLAG) {
-            notifyFlagPresent = true;
-            notifyEnabled = true;
             const next = args[i + 1];
             if (next !== undefined) {
                 const lowered = next.toLowerCase();
@@ -550,7 +542,6 @@ export function extractNotifyFlag(args) {
             }
         }
         else if (arg.startsWith(`${NOTIFY_FLAG}=`)) {
-            notifyFlagPresent = true;
             const val = arg.slice(NOTIFY_FLAG.length + 1).toLowerCase();
             notifyEnabled = val !== 'false' && val !== '0';
         }
@@ -558,7 +549,7 @@ export function extractNotifyFlag(args) {
             remainingArgs.push(arg);
         }
     }
-    return { notifyEnabled, notifyFlagPresent, remainingArgs };
+    return { notifyEnabled, remainingArgs };
 }
 /**
  * Extract the OMC-specific --openclaw flag from launch args.
@@ -649,40 +640,6 @@ export function extractDiscordFlag(args) {
     return { discordEnabled, remainingArgs };
 }
 /**
- * Extract the OMC-specific --profile <name> (or --profile=<name>, -P <name>) flag.
- * Selects the omc profile directory for this launch and is stripped before Claude CLI.
- * Throws when the flag has no value. Stops at the `--` terminator: it and every argument after it
- * pass through unchanged, so task text after `--` is never read as an OMC option.
- */
-export function extractProfileFlag(args) {
-    let profileName = undefined;
-    const remainingArgs = [];
-    for (let i = 0; i < args.length; i++) {
-        const arg = args[i];
-        if (arg === '--') {
-            remainingArgs.push(...args.slice(i));
-            break;
-        }
-        if (arg === '--profile' || arg === '-P') {
-            const value = args[i + 1];
-            if (value === undefined || value.startsWith('-'))
-                throw new Error(`${arg} needs a profile name`);
-            profileName = value;
-            i++;
-            continue;
-        }
-        if (arg.startsWith('--profile=')) {
-            const value = arg.slice('--profile='.length);
-            if (!value)
-                throw new Error('--profile needs a profile name');
-            profileName = value;
-            continue;
-        }
-        remainingArgs.push(arg);
-    }
-    return { profileName, remainingArgs };
-}
-/**
  * Extract the OMC-specific --slack flag from launch args.
  * Purely presence-based:
  *   --slack        -> enable Slack notifications (OMC_SLACK=1)
@@ -739,58 +696,6 @@ export function extractWebhookFlag(args) {
         remainingArgs.push(arg);
     }
     return { webhookEnabled, remainingArgs };
-}
-/**
- * Extract the OMC-specific --model-profile <name> flag (or --model-profile=<name>).
- * Consumes the profile name. A missing name (end of args, a following flag, or an
- * empty value) sets missingName and does not consume the next flag.
- */
-export function extractModelProfileFlag(args) {
-    let modelProfile = undefined;
-    let missingName = false;
-    const remainingArgs = [];
-    for (let i = 0; i < args.length; i++) {
-        const arg = args[i];
-        if (arg === MODEL_PROFILE_FLAG) {
-            const next = args[i + 1];
-            if (next !== undefined && !next.startsWith('-')) {
-                i++;
-                if (next.trim())
-                    modelProfile = next.trim();
-                else
-                    missingName = true;
-            }
-            else {
-                missingName = true;
-            }
-            continue;
-        }
-        if (arg.startsWith(`${MODEL_PROFILE_FLAG}=`)) {
-            const value = arg.slice(MODEL_PROFILE_FLAG.length + 1).trim();
-            if (value)
-                modelProfile = value;
-            else
-                missingName = true;
-            continue;
-        }
-        remainingArgs.push(arg);
-    }
-    return { modelProfile, missingName, remainingArgs };
-}
-/**
- * Add `--model <main>` for the profile's main model, unless the call already
- * names a model. Without a main model the args are returned unchanged. The flag
- * goes before a bare `--`: claude reads everything after it as positional text.
- */
-export function withProfileMainModel(args, main) {
-    if (!main)
-        return args;
-    const end = args.indexOf('--');
-    const flags = end === -1 ? args : args.slice(0, end);
-    if (flags.some((arg) => arg === '--model' || arg.startsWith('--model=')))
-        return args;
-    const at = end === -1 ? args.length : end;
-    return [...args.slice(0, at), '--model', main, ...args.slice(at)];
 }
 /**
  * Normalize Claude launch arguments
@@ -961,7 +866,7 @@ async function runClaudeInHerdrWorkspace(cwd, args) {
  * launch also satisfies this requirement (the Herdr server, not this
  * process, owns the Claude pane).
  */
-export async function runClaude(cwd, args, sessionId, options = {}) {
+export async function runClaude(cwd, args, sessionId) {
     // Print mode must bypass tmux so stdout flows to the parent process (issue #1665)
     if (isPrintMode(args)) {
         runClaudeDirect(cwd, args);
@@ -978,7 +883,7 @@ export async function runClaude(cwd, args, sessionId, options = {}) {
             // fall through to the standard tmux/direct policy below
         }
     }
-    const requireTmux = process.platform === 'darwin' && (options.madmaxRequested ?? hasMadmaxFlag(args));
+    const requireTmux = process.platform === 'darwin' && hasMadmaxFlag(args);
     try {
         if (requireTmux && !process.env.TMUX && !isTmuxAvailable()) {
             abortMadmaxRequiresTmux('missing');
@@ -1144,15 +1049,9 @@ export const TMUX_ENV_FORWARD = [
  * rather than enumerated so a newly supported provider key is contained by
  * default instead of leaking until someone remembers to add it.
  */
-export function isSensitiveTmuxEnvironmentVariable(name, value) {
+export function isSensitiveTmuxEnvironmentVariable(name) {
     return /(?:_API_KEY|_AUTH_TOKEN|_SESSION_TOKEN|_ACCESS_KEY_ID|SECRET|PASSWORD|PASSWD|_CREDENTIALS?|_TOKEN)$/i.test(name)
-        // Secret segments may sit mid-name (OMC_WEBHOOK_SECRET_V2, ANTHROPIC_API_KEY_BACKUP).
-        || /(?:^|_)(?:API_KEY|AUTH_TOKEN|SESSION_TOKEN|ACCESS_KEY_ID|SECRET|PASSWORD|PASSWD|CREDENTIALS?|TOKEN)(?:_|$)/i.test(name)
-        // Webhook URLs and custom headers carry credentials in their values.
-        || /_(?:WEBHOOK_URL|CUSTOM_HEADERS)$/i.test(name)
-        || /^(?:AWS_SECRET_ACCESS_KEY|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN)$/i.test(name)
-        // A proxy URL with userinfo (scheme://user:pass@host) carries credentials.
-        || (/^(?:HTTP|HTTPS|ALL)_PROXY$/.test(name) && value !== undefined && /:\/\/[^/?#\s]*@/.test(value));
+        || /^(?:AWS_SECRET_ACCESS_KEY|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN)$/i.test(name);
 }
 function normalizeTmuxEnvironmentName(name) {
     return process.platform === 'win32' ? name.toUpperCase() : name;
@@ -1173,9 +1072,9 @@ function getProcessEnvironmentValue(name) {
 export function buildEnvExportPrefix(vars) {
     const parts = [];
     for (const name of vars) {
-        const value = getProcessEnvironmentValue(name);
-        if (isSensitiveTmuxEnvironmentVariable(name, value))
+        if (isSensitiveTmuxEnvironmentVariable(name))
             continue;
+        const value = getProcessEnvironmentValue(name);
         if (value !== undefined) {
             parts.push(`export ${name}=${quoteShellArg(value)}`);
         }
@@ -1216,10 +1115,7 @@ function removeSensitiveEnvArtifacts(file, dir) {
  * values retain the existing percent escaping and NUL/CR/LF rejection.
  */
 export function buildSensitiveEnvFilePrefix(vars) {
-    const sensitive = vars.filter((name) => {
-        const value = getProcessEnvironmentValue(name);
-        return value !== undefined && isSensitiveTmuxEnvironmentVariable(name, value);
-    });
+    const sensitive = vars.filter((name) => isSensitiveTmuxEnvironmentVariable(name) && getProcessEnvironmentValue(name) !== undefined);
     if (sensitive.length === 0)
         return emptySensitiveEnvTransport();
     const nativeWindows = isNativeWindowsShell();
@@ -1318,7 +1214,7 @@ function getEffectiveTmuxEnvironment() {
     return forwarded;
 }
 function withoutSensitiveEnv(env) {
-    return Object.fromEntries(Object.entries(env).filter(([name, value]) => !isSensitiveTmuxEnvironmentVariable(name, value)));
+    return Object.fromEntries(Object.entries(env).filter(([name]) => !isSensitiveTmuxEnvironmentVariable(name)));
 }
 function buildTmuxClaudeLaunch(args, options) {
     const forwardedEnv = getEffectiveTmuxEnvironment();
@@ -1515,13 +1411,9 @@ export async function launchCommand(args) {
         process.env[OMC_PLUGIN_ROOT_ENV] = pluginDir;
     }
     // Extract OMC-specific --notify flag before passing remaining args to Claude CLI
-    const { notifyEnabled, notifyFlagPresent, remainingArgs } = extractNotifyFlag(args);
+    const { notifyEnabled, remainingArgs } = extractNotifyFlag(args);
     if (!notifyEnabled) {
         process.env.OMC_NOTIFY = '0';
-    }
-    else if (notifyFlagPresent) {
-        // An explicit --notify true overrides an inherited OMC_NOTIFY=0.
-        process.env.OMC_NOTIFY = '1';
     }
     // Extract OMC-specific --openclaw flag (presence-based, no value consumption)
     const { openclawEnabled, remainingArgs: argsAfterOpenclaw } = extractOpenClawFlag(remainingArgs);
@@ -1563,14 +1455,6 @@ export async function launchCommand(args) {
     else if (webhookEnabled === false) {
         process.env.OMC_WEBHOOK = '0';
     }
-    let profileFlag;
-    try {
-        profileFlag = extractProfileFlag(argsAfterWebhook);
-    }
-    catch (err) {
-        console.error(`[omc] Error: ${err instanceof Error ? err.message : err}`);
-        process.exit(1);
-    }
     const cwd = process.cwd();
     // Pre-flight: check for nested session
     if (process.env.CLAUDECODE) {
@@ -1583,50 +1467,14 @@ export async function launchCommand(args) {
         console.error('  https://code.claude.com/docs/en/setup');
         process.exit(1);
     }
-    let profileDir;
-    try {
-        profileDir = resolveLaunchProfileDir(profileFlag.profileName);
-    }
-    catch (err) {
-        console.error(`[omc] Error: ${err instanceof Error ? err.message : err}`);
-        process.exit(1);
-    }
-    const launchConfigDir = prepareOmcLaunchConfigDir(profileDir);
+    const launchConfigDir = prepareOmcLaunchConfigDir();
     if (isDefaultClaudeConfigDirPath(launchConfigDir)) {
         delete process.env.CLAUDE_CONFIG_DIR;
     }
     else {
         process.env.CLAUDE_CONFIG_DIR = launchConfigDir;
     }
-    // --model-profile selects the profile for this launch; its main model fills --model
-    const { modelProfile, missingName, remainingArgs: argsAfterProfile } = extractModelProfileFlag(profileFlag.remainingArgs);
-    if (missingName) {
-        console.error('[omc] Error: --model-profile requires a profile name.');
-        process.exit(1);
-    }
-    let launchArgs = argsAfterProfile;
-    if (modelProfile) {
-        // The environment names the profile before the config loads: the loader then takes this name, so a stale
-        // activeModelProfile in the file (a profile deleted by hand) does not stop the launch that is meant to pass it.
-        const envBefore = process.env.OMC_MODEL_PROFILE;
-        process.env.OMC_MODEL_PROFILE = modelProfile;
-        // A name that no config defines is refused here: the loader only warns about an unknown name it is given by the environment,
-        // and the launch would then run on the default models without the user noticing.
-        const config = loadConfig(process.cwd());
-        const defined = listModelProfileNames(config);
-        if (!defined.includes(modelProfile)) {
-            if (envBefore === undefined)
-                delete process.env.OMC_MODEL_PROFILE;
-            else
-                process.env.OMC_MODEL_PROFILE = envBefore;
-            console.error(`[omc] Error: model profile "${modelProfile}" is not defined. Defined: ${defined.join(', ') || 'none'}`);
-            process.exit(1);
-        }
-        launchArgs = withProfileMainModel(argsAfterProfile, config.modelProfiles?.[modelProfile]?.main);
-    }
-    // Read the raw flag before normalization maps --madmax/--yolo away.
-    const madmaxRequested = hasMadmaxFlag(launchArgs);
-    const normalizedArgs = normalizeClaudeLaunchArgs(launchArgs);
+    const normalizedArgs = normalizeClaudeLaunchArgs(argsAfterWebhook);
     const sessionId = `omc-${Date.now()}-${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`;
     // Phase 1: preLaunch
     try {
@@ -1638,7 +1486,7 @@ export async function launchCommand(args) {
     }
     // Phase 2: run
     try {
-        await runClaude(cwd, normalizedArgs, sessionId, { madmaxRequested });
+        await runClaude(cwd, normalizedArgs, sessionId);
     }
     finally {
         // Phase 3: postLaunch

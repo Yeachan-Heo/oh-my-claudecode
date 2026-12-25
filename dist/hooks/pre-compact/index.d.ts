@@ -30,14 +30,6 @@ export interface CompactCheckpoint {
             iteration: number;
             prompt: string;
         };
-        ralplan?: {
-            phase: string;
-        };
-        ultragoal?: {
-            cycle: number;
-            story: string;
-            artifact: string;
-        };
     };
     todo_summary: {
         pending: number;

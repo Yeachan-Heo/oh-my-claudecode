@@ -17,10 +17,9 @@ export declare function keyShapesEnabled(): boolean;
  * - Slack user/workspace tokens: xoxp-..., xoxa-...
  * - Telegram bot tokens in URL paths: /bot123456:ABC.../method
  * - Telegram bot tokens standalone: 123456789:AAF-abc123...
- * - Bearer and Bot authorization values: any word after them, or with tokenShapedAuthorization only a token-shaped value
+ * - Bearer and Bot authorization values
  * - With OMC_REDACT_KEY_SHAPES=1 (opt-in): key shapes and NAME=value assignments
  *   (see keyShapeRanges). `options.keyShapes` sets it for one call (true or false) instead of the switch.
- *   `options.prose` matches the Bearer and Bot scheme words only inside an Authorization header, for conversation text.
  *
  * Without the switch the regex rules run one after the other on the text, as they always did. With it, the
  * rules and the key-shape scan all look at the ORIGINAL text: a rule that has masked a part of it cannot
@@ -29,22 +28,7 @@ export declare function keyShapesEnabled(): boolean;
  */
 export declare function redactTokens(input: string, options?: {
     keyShapes?: boolean;
-    tokenShapedAuthorization?: boolean;
-    prose?: boolean;
 }): string;
-/**
- * Redact a reply of the assistant (prose) for a notification: the same rules as redactTokens, except that a Bot value
- * must have the shape of a token (20 or more token characters), while a Bearer value is always masked.
- */
-export declare function redactReplyTokens(input: string, options?: {
-    keyShapes?: boolean;
-}): string;
-/**
- * Redact conversation text (a chat message, a model-written summary) before it is stored. An Authorization value is masked
- * whatever its length (prose mode), and a bare Bearer or Bot value only when it has the shape of a token, so ordinary
- * prose such as `the bot handled it` or `Bearer of bad news` is kept.
- */
-export declare function redactConversationText(input: string): string;
 /**
  * The first `max` characters of `text` for a log line or an error message.
  *

@@ -13,23 +13,6 @@
  * Response: { five_hour: { utilization }, seven_day: { utilization } }
  */
 import { type RateLimits, type UsageResult } from './types.js';
-interface OAuthCredentials {
-    accessToken: string;
-    expiresAt?: number;
-    refreshToken?: string;
-    /** Hash of stable account metadata or a persisted legacy credential identity. */
-    profileIdentity?: string;
-    /** True when account metadata could not be read, so profile scoping is inconclusive. */
-    profileIdentityUnavailable?: boolean;
-    /** Where the credentials were read from, needed for write-back */
-    source?: 'keychain' | 'file' | 'env';
-    /** Keychain account name used when reading (null = service-only lookup) */
-    keychainAccount?: string | null;
-    /** Subscription type from OAuth credentials (e.g. 'enterprise') */
-    subscriptionType?: string;
-    /** Rate limit tier from OAuth credentials (e.g. 'default_claude_zero') */
-    rateLimitTier?: string;
-}
 interface UsageApiResponse {
     five_hour?: {
         utilization?: number;
@@ -191,18 +174,6 @@ interface MinimaxCodingPlanResponse {
         status_msg: string;
     };
 }
-type KeychainCredentialLookup = {
-    status: 'found';
-    credentials: OAuthCredentials;
-} | {
-    status: 'missing';
-} | {
-    status: 'unavailable';
-};
-/**
- * Read OAuth credentials from macOS Keychain
- */
-export declare function readKeychainCredentials(): KeychainCredentialLookup;
 /** Return a non-reversible identity for the source and credential used by getUsage. */
 export declare function getUsageCredentialIdentity(includeEnvironmentCredentials?: boolean, refreshStoredCredentials?: boolean): string | null;
 /**

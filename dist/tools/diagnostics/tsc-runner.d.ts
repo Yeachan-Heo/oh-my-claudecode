@@ -24,4 +24,4 @@ export interface TscResult {
  * @param directory - Project directory containing tsconfig.json
  * @returns Result with diagnostics, error count, and warning count
  */
-export declare function runTscDiagnostics(directory: string): Promise<TscResult>;
+export declare function runTscDiagnostics(directory: string): TscResult;

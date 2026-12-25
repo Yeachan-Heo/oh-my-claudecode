@@ -20,7 +20,7 @@
  * getRuntimeDir();
  * // Linux with XDG: '/run/user/1000/omc'
  * // macOS: '~/Library/Caches/omc/runtime'
- * // Fallback: '/tmp/omc-1000/runtime'
+ * // Fallback: '/tmp/omc/runtime'
  */
 export declare function getRuntimeDir(): string;
 /**

@@ -11,13 +11,11 @@
 import { existsSync } from 'fs';
 import { readFile, mkdir, rm, writeFile, rename } from 'fs/promises';
 import { randomUUID } from 'node:crypto';
-import { dirname, isAbsolute } from 'path';
-import { CANONICAL_TEAM_ROLES, CLI_HOME_VARIABLE_BY_PROVIDER, KNOWN_AGENT_NAMES, TEAM_CLI_ACCOUNT_ID } from '../shared/types.js';
-import { isBuiltinAgentType, isProviderName } from './providers.js';
+import { dirname } from 'path';
+import { CANONICAL_TEAM_ROLES, KNOWN_AGENT_NAMES } from '../shared/types.js';
 import { WORKER_NAME_SAFE_PATTERN } from './contracts.js';
-import { TeamPaths, absPath, canonicalTeamStatePath, teamIdentityCwd } from './state-paths.js';
+import { TeamPaths, absPath, canonicalTeamCwd, canonicalTeamStatePath } from './state-paths.js';
 import { withProcessIdentityFileLock } from './process-identity-lock.js';
-import { PROCESS_START_PROBE_TIMEOUT_MS } from './team-owner-epoch.js';
 import { normalizeTeamManifest, resolveMaxWorkers } from './governance.js';
 import { canonicalizeTeamConfigWorkers } from './worker-canonicalization.js';
 import { assertTeamInstanceUnderLock } from './team-instance.js';
@@ -43,15 +41,6 @@ async function readJsonFileState(filePath) {
     catch (error) {
         return error.code === 'ENOENT' ? { kind: 'missing' } : { kind: 'invalid' };
     }
-}
-/** A manifest that parses to a non-object (for example `null`) is corrupt state, not a value. */
-async function readManifestFileState(filePath) {
-    const state = await readJsonFileState(filePath);
-    return state.kind === 'value' && !isRecord(state.value) ? { kind: 'invalid' } : state;
-}
-/** OMC_TEAM_STRICT_MANIFEST_READ=1: readTeamConfig rejects a corrupt manifest.json even beside a revisioned config. */
-function strictManifestRead() {
-    return process.env.OMC_TEAM_STRICT_MANIFEST_READ === '1';
 }
 async function writeAtomic(filePath, data) {
     await mkdir(dirname(filePath), { recursive: true });
@@ -88,9 +77,6 @@ function configFromManifest(manifest) {
         team_state_root: manifest.team_state_root,
         workspace_mode: manifest.workspace_mode,
         worktree_mode: manifest.worktree_mode,
-        ...(manifest.pr_flow_base_branch !== undefined ? { pr_flow_base_branch: manifest.pr_flow_base_branch } : {}),
-        ...(manifest.track_record_enabled !== undefined ? { track_record_enabled: manifest.track_record_enabled } : {}),
-        ...(manifest.stack_base === true ? { stack_base: true } : {}),
         leader_pane_id: manifest.leader_pane_id,
         hud_pane_id: manifest.hud_pane_id,
         resize_hook_name: manifest.resize_hook_name,
@@ -142,7 +128,7 @@ function isWorkerInfo(value) {
         return false;
     return (value.role === undefined || typeof value.role === 'string')
         && (value.assigned_tasks === undefined || isStringArray(value.assigned_tasks))
-        && (value.worker_cli === undefined || isProviderName(value.worker_cli))
+        && (value.worker_cli === undefined || ['claude', 'codex', 'gemini', 'cursor', 'grok', 'antigravity'].includes(value.worker_cli))
         && (value.pid === undefined || (isSafeCounter(value.pid) && value.pid > 0))
         && (value.pane_id === undefined || typeof value.pane_id === 'string')
         && (value.working_dir === undefined || typeof value.working_dir === 'string')
@@ -158,20 +144,11 @@ function isWorkerInfo(value) {
         && (value.pane_attempt_id === undefined || isNonEmptyString(value.pane_attempt_id))
         && (value.operational_state === undefined || ['starting', 'active', 'dead', 'stopped'].includes(value.operational_state))
         && (value.launch_attempt_id === undefined || isNonEmptyString(value.launch_attempt_id))
-        && (value.proven_unspawned_pane === undefined || typeof value.proven_unspawned_pane === 'boolean')
-        && (value.launch_descriptor === undefined || isLaunchDescriptor(value.launch_descriptor))
-        && (value.cli_home === undefined || (isRecord(value.launch_descriptor) && isCliHome(value.cli_home, value.launch_descriptor.provider)));
-}
-/** A CLI home names the account directory under the variable that its provider reads its home from. */
-function isCliHome(value, provider) {
-    const variable = typeof provider === 'string' && isBuiltinAgentType(provider) ? CLI_HOME_VARIABLE_BY_PROVIDER[provider] : undefined;
-    return isRecord(value) && variable !== undefined && value.variable === variable
-        && typeof value.account === 'string' && TEAM_CLI_ACCOUNT_ID.test(value.account)
-        && typeof value.dir === 'string' && isAbsolute(value.dir);
+        && (value.launch_descriptor === undefined || isLaunchDescriptor(value.launch_descriptor));
 }
 function isLaunchDescriptor(value) {
     return isRecord(value) && value.schema_version === 1
-        && isProviderName(value.provider)
+        && ['claude', 'codex', 'gemini', 'cursor', 'grok', 'antigravity'].includes(value.provider)
         && (value.model === null || typeof value.model === 'string')
         && isNonEmptyString(value.binary) && isStringArray(value.args);
 }
@@ -202,7 +179,7 @@ function isScaleDownAttempt(value) {
             && (worker.worktree_path === undefined || typeof worker.worktree_path === 'string')
             && (worker.worktree_created === undefined || typeof worker.worktree_created === 'boolean')
             && (worker.launch_attempt_id === undefined || isNonEmptyString(worker.launch_attempt_id))
-            && (worker.provider === undefined || isProviderName(worker.provider))
+            && (worker.provider === undefined || ['claude', 'codex', 'gemini', 'cursor', 'grok', 'antigravity'].includes(worker.provider))
             && (worker.launch_descriptor === undefined || isLaunchDescriptor(worker.launch_descriptor)))
         && isSafeCounter(value.state_revision) && isTimestamp(value.created_at) && isTimestamp(value.updated_at)
         && (value.failure_reason === undefined || typeof value.failure_reason === 'string');
@@ -329,10 +306,9 @@ function isResolvedRoleRoute(value) {
 function isRoleAssignment(value, allowEmptyExternalModel = false) {
     const provider = isRecord(value) ? value.provider : undefined;
     return isRecord(value)
-        && isProviderName(provider)
+        && ['claude', 'codex', 'gemini', 'grok', 'cursor', 'antigravity'].includes(provider)
         && (isNonEmptyString(value.model) || (allowEmptyExternalModel && provider !== 'claude' && value.model === ''))
-        && KNOWN_AGENT_NAMES.some(agent => agent === value.agent)
-        && (value.cliHome === undefined || isCliHome(value.cliHome, provider));
+        && KNOWN_AGENT_NAMES.some(agent => agent === value.agent);
 }
 function hasMatchingActiveFenceRevisions(value) {
     if (!isSafeCounter(value.state_revision))
@@ -368,7 +344,7 @@ function isPendingTeamInstanceConfig(value, binding) {
         || typeof value.team_state_root !== 'string'
         || value.lifecycle_state !== 'starting')
         return false;
-    return teamIdentityCwd(value.leader_cwd) === binding.cwd
+    return canonicalTeamCwd(value.leader_cwd) === binding.cwd
         && canonicalTeamStatePath(binding.cwd, value.team_state_root) === binding.state_root;
 }
 /**
@@ -402,13 +378,10 @@ function assertTeamInstanceConfigImmutable(current, proposed) {
         throw new Error('tmux_server_identity_immutable');
     }
 }
-// The leader session is immutable except for the rebind that a /clear or /resume authorizes, from the ending session.
-function assertLeaderSessionIdTransition(current, proposed, options) {
+function assertLeaderSessionIdImmutable(current, proposed) {
     const currentId = current.leader_session_id;
     const proposedId = proposed.leader_session_id;
     if (currentId === undefined && proposedId === undefined)
-        return;
-    if (currentId !== undefined && currentId === options.leaderSessionRebind?.from && proposedId !== undefined && proposedId !== currentId)
         return;
     if (currentId === undefined || proposedId === undefined || currentId !== proposedId) {
         throw new Error('leader_session_id_immutable');
@@ -457,7 +430,7 @@ async function assertPersistedConfigPathBinding(teamName, cwd, includeManifestWh
             : validateLegacyTeamConfig(state.value, teamName);
         if (!valid)
             throw new Error('invalid_persisted_state');
-        const manifestState = await readManifestFileState(absPath(cwd, TeamPaths.manifest(teamName)));
+        const manifestState = await readJsonFileState(absPath(cwd, TeamPaths.manifest(teamName)));
         if (manifestState.kind === 'invalid')
             throw new Error('invalid_persisted_state');
         if (manifestState.kind === 'value')
@@ -466,7 +439,7 @@ async function assertPersistedConfigPathBinding(teamName, cwd, includeManifestWh
     }
     if (!includeManifestWhenAbsent)
         return;
-    const manifestState = await readManifestFileState(absPath(cwd, TeamPaths.manifest(teamName)));
+    const manifestState = await readJsonFileState(absPath(cwd, TeamPaths.manifest(teamName)));
     if (manifestState.kind === 'invalid')
         throw new Error('invalid_persisted_state');
     if (manifestState.kind === 'value' && !validateLegacyTeamConfig(configFromManifest(normalizeTeamManifest(manifestState.value)), teamName)) {
@@ -476,11 +449,9 @@ async function assertPersistedConfigPathBinding(teamName, cwd, includeManifestWh
 export async function readTeamConfig(teamName, cwd) {
     const [configState, manifestState] = await Promise.all([
         readJsonFileState(absPath(cwd, TeamPaths.config(teamName))),
-        readManifestFileState(absPath(cwd, TeamPaths.manifest(teamName))),
+        readJsonFileState(absPath(cwd, TeamPaths.manifest(teamName))),
     ]);
     if (configState.kind === 'invalid')
-        throw new Error('invalid_persisted_state');
-    if (manifestState.kind === 'invalid' && strictManifestRead())
         throw new Error('invalid_persisted_state');
     const config = configState.kind === 'value' ? configState.value : null;
     const manifest = manifestState.kind === 'value' ? normalizeTeamManifest(manifestState.value) : null;
@@ -502,12 +473,8 @@ export async function readTeamConfig(teamName, cwd) {
         return null;
     if (!manifest)
         return config ? canonicalizeTeamConfigWorkers(config) : null;
-    if (!config) {
-        const fromManifest = configFromManifest(manifest);
-        if (!validateLegacyTeamConfig(fromManifest, teamName))
-            throw new Error('invalid_persisted_state');
-        return canonicalizeTeamConfigWorkers(fromManifest);
-    }
+    if (!config)
+        return canonicalizeTeamConfigWorkers(configFromManifest(manifest));
     return canonicalizeTeamConfigWorkers({
         ...configFromManifest(manifest),
         ...config,
@@ -521,7 +488,7 @@ export async function readTeamConfig(teamName, cwd) {
 export async function readRevisionedTeamConfig(teamName, cwd) {
     const [state, manifestState] = await Promise.all([
         readJsonFileState(absPath(cwd, TeamPaths.config(teamName))),
-        readManifestFileState(absPath(cwd, TeamPaths.manifest(teamName))),
+        readJsonFileState(absPath(cwd, TeamPaths.manifest(teamName))),
     ]);
     if (state.kind === 'invalid')
         throw new Error('invalid_persisted_state');
@@ -539,9 +506,9 @@ export async function readRevisionedTeamConfig(teamName, cwd) {
         throw new Error('invalid_persisted_state');
     return null;
 }
-/** Reject a stale recovery writer before projecting config/manifest. `bound` is documented on SaveTeamConfigAtRevisionOptions. */
-export function withTeamConfigMutationLock(teamName, cwd, fn, bound) {
-    return withProcessIdentityFileLock(absPath(cwd, TeamPaths.configMutationLock(teamName)), fn, bound?.waitMs, bound?.probeTimeoutMs);
+/** Reject a stale recovery writer before projecting config/manifest. */
+export function withTeamConfigMutationLock(teamName, cwd, fn) {
+    return withProcessIdentityFileLock(absPath(cwd, TeamPaths.configMutationLock(teamName)), fn);
 }
 /** Establish revision authority from a locked re-read of a legacy config. */
 export async function migrateTeamConfigRevision(teamName, cwd) {
@@ -564,7 +531,7 @@ export async function migrateTeamConfigRevision(teamName, cwd) {
             }
         }
         else {
-            const manifestState = await readManifestFileState(absPath(cwd, TeamPaths.manifest(teamName)));
+            const manifestState = await readJsonFileState(absPath(cwd, TeamPaths.manifest(teamName)));
             if (manifestState.kind === 'invalid')
                 throw new Error('invalid_persisted_state');
             if (manifestState.kind === 'missing')
@@ -703,9 +670,6 @@ export async function saveTeamConfigAtRevision(config, expectedRevision, cwd, af
     if (typeof config.state_revision !== 'number' || !Number.isSafeInteger(config.state_revision)) {
         throw new Error('invalid_persisted_state');
     }
-    // A write must advance the revision it was read at; equal or lower revisions would make the CAS a no-op or a rollback.
-    if (config.state_revision <= expectedRevision)
-        throw new Error('stale_state_revision');
     // Shape-validate the proposed config with fences already carrying their intended revision
     // numbers (callers set state_revision on fences). Do NOT align yet — alignment before
     // ownership comparison would launder foreign fences onto a matching revision.
@@ -719,7 +683,7 @@ export async function saveTeamConfigAtRevision(config, expectedRevision, cwd, af
             return false;
         // Trust boundary: compare ownership/phase against authoritative fences BEFORE rebasing.
         assertTeamInstanceConfigImmutable(current.config, config);
-        assertLeaderSessionIdTransition(current.config, config, options);
+        assertLeaderSessionIdImmutable(current.config, config);
         assertActiveFenceOwnershipTransition(current.config, config, options);
         const locked = alignActiveFenceRevisions(config, config.state_revision);
         if (!validateRevisionedTeamConfig(locked, locked.name))
@@ -731,36 +695,10 @@ export async function saveTeamConfigAtRevision(config, expectedRevision, cwd, af
         Object.assign(config, locked);
         await afterCommit?.();
         return true;
-    }, options.lockBound);
-}
-/**
- * Moves a team's leader_session_id from the session that ended with /clear or /resume to its successor.
- * The write goes through saveTeamConfigAtRevision: the team config lock and the revision CAS both apply.
- * Returns false when the team already has another leader (nothing to move). Throws when the leader cannot be moved:
- * the config is missing or not revisioned, or every attempt lost a revision race.
- * The config lock is bounded by PROCESS_START_PROBE_TIMEOUT_MS for its wait and its process-start reads, so the SessionStart
- * hook finishes in its budget; a lock that cannot be checked in time throws and the caller keeps its marker.
- */
-const REBIND_LEADER_ATTEMPTS = 3;
-export async function rebindTeamLeaderSession(teamName, cwd, fromSessionId, toSessionId) {
-    for (let attempt = 1; attempt <= REBIND_LEADER_ATTEMPTS; attempt++) {
-        // Each attempt reads the config again: another writer may have moved the revision between the read and the write.
-        const current = await readRevisionedTeamConfig(teamName, cwd);
-        if (!current)
-            throw new Error('team config is missing or not revisioned; the leader was not moved');
-        if (current.config.leader_session_id !== fromSessionId)
-            return false;
-        const proposed = { ...current.config, leader_session_id: toSessionId, state_revision: current.stateRevision + 1 };
-        if (await saveTeamConfigAtRevision(proposed, current.stateRevision, cwd, undefined, {
-            leaderSessionRebind: { from: fromSessionId },
-            lockBound: { waitMs: PROCESS_START_PROBE_TIMEOUT_MS, probeTimeoutMs: PROCESS_START_PROBE_TIMEOUT_MS },
-        }))
-            return true;
-    }
-    throw new Error(`lost ${REBIND_LEADER_ATTEMPTS} revision races; the leader was not moved`);
+    });
 }
 export async function readTeamManifest(teamName, cwd) {
-    const state = await readManifestFileState(absPath(cwd, TeamPaths.manifest(teamName)));
+    const state = await readJsonFileState(absPath(cwd, TeamPaths.manifest(teamName)));
     if (state.kind === 'invalid')
         throw new Error('invalid_persisted_state');
     if (state.kind === 'missing')
@@ -870,7 +808,7 @@ async function saveTeamConfigUnlocked(config, cwd) {
  * lifecycle lock recursively.
  */
 export async function commitInitialTeamConfigUnderLock(config, cwd, instance) {
-    if (teamIdentityCwd(cwd) !== instance.cwd
+    if (canonicalTeamCwd(cwd) !== instance.cwd
         || config.name !== instance.team_name
         || config.instance_id === undefined
         || config.instance_id.toLowerCase() !== instance.instance_id) {
@@ -909,12 +847,6 @@ export async function commitInitialTeamConfigUnderLock(config, cwd, instance) {
         }
     });
 }
-/**
- * Plain config writer for saves that keep active fences as they are or advance a
- * same-owner fence. It runs the fence ownership check with default options, so it
- * cannot clear, reclaim or replace a fence owned by another operation. Fence release
- * and reclaim go through saveTeamConfigAtRevision with explicit options.
- */
 export async function saveTeamConfig(config, cwd, expectedRevision) {
     const inputIsRevisioned = Object.hasOwn(config, 'state_revision');
     if (!(inputIsRevisioned ? validateRevisionedTeamConfig(config, config.name) : validateLegacyTeamConfig(config, config.name))) {
@@ -932,8 +864,7 @@ export async function saveTeamConfig(config, cwd, expectedRevision) {
             throw new Error('invalid_persisted_state');
         if (current) {
             assertTeamInstanceConfigImmutable(current, config);
-            assertLeaderSessionIdTransition(current, config, {});
-            assertActiveFenceOwnershipTransition(current, config);
+            assertLeaderSessionIdImmutable(current, config);
         }
         if (!current && config.tmux_server_identity !== undefined) {
             throw new Error('tmux_server_identity_immutable');

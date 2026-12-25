@@ -9,18 +9,12 @@
  */
 import type { ContentRule, ContentRuleFile, RuleToInject } from './types.js';
 export * from './types.js';
-export { matchingGlob } from './matcher.js';
 export * from './constants.js';
 export * from './finder.js';
 export * from './parser.js';
 export * from './matcher.js';
 export * from './storage.js';
 export { clearInstructionsLoaded, recordInstructionsLoaded } from './instructions-loaded.js';
-export declare function loadMediaUnderstanding(): Promise<{
-    transcribeQueued: typeof import("../../voice/stt.js").transcribeQueued;
-    mediaSettings: typeof import("../../tools/media-frames.js").mediaSettings;
-    writeContactSheet: typeof import("../../tools/media-frames.js").writeContactSheet;
-}>;
 /**
  * Create a rules injector hook for Claude Code.
  *
@@ -55,15 +49,15 @@ export declare function createRulesInjectorHook(workingDirectory: string): {
  * user-level rule uses the nearest project marker of `cwd`. Single-file rules are not content rules.
  * The search starts at `cwd` (findRuleFiles searches from the directory of the file it is given).
  */
-export declare function collectContentRuleFiles(startDir: string): ContentRuleFile[];
+export declare function collectContentRuleFiles(cwd: string): ContentRuleFile[];
 /** Why a content rule file is not loaded. */
-export type ContentRuleSkipReason = 'unreadable' | 'host-loaded-dir' | 'invalid-field' | 'invalid-condition' | 'unsafe-condition' | 'deny-with-judge';
+export type ContentRuleSkipReason = 'unreadable' | 'host-loaded-dir' | 'invalid-field' | 'invalid-condition' | 'unsafe-condition';
 /** Options of loadContentRule: `isSafe` decides whether a condition can take long on a long text (safe-regex in the runtime). */
 export interface ContentRuleLoadOptions {
     isSafe?: (regex: RegExp) => boolean;
 }
 /**
- * Read one content rule file. Returns null for a file without a `condition` or `when` (a path rule), a rule, or the reason the
+ * Read one content rule file. Returns null for a file without a `condition` (a path rule), a rule, or the reason the
  * file is skipped. A condition is checked here: a field with an invalid value, a pattern that does not compile, and a
  * pattern that `isSafe` refuses all skip the rule.
  */

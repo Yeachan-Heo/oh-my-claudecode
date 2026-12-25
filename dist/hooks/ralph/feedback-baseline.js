@@ -172,13 +172,6 @@ function exitCodeFailure(command, entry) {
         ? `${command}: <exited with code ${entry.exitCode}>`
         : null;
 }
-/** Markers for a command that timed out or cannot run, whether or not it has a baseline entry. */
-function unfinishedMarkers(command, entry) {
-    return [
-        ...(entry.timedOut ? [`${command}: <command timed out>`] : []),
-        ...(entry.unrunnable ? [`${command}: <command cannot run>`] : []),
-    ];
-}
 /**
  * Pure diff: a signature is new when it is absent from the baseline. A command
  * that used to run and now cannot execute is itself a regression. So is a
@@ -196,7 +189,6 @@ export function diffAgainstBaseline(baseline, current) {
             newSignatures: Object.entries(current).flatMap(([command, entry]) => {
                 const exitFailure = exitCodeFailure(command, entry);
                 return [
-                    ...unfinishedMarkers(command, entry),
                     ...entry.signatures.map((signature) => `${command}: ${signature}`),
                     ...(exitFailure ? [exitFailure] : []),
                 ];
@@ -217,7 +209,6 @@ export function diffAgainstBaseline(baseline, current) {
             continue;
         }
         if (!before) {
-            newSignatures.push(...unfinishedMarkers(command, entry));
             newSignatures.push(...entry.signatures.map((signature) => `${command}: ${signature}`));
             const exitFailure = exitCodeFailure(command, entry);
             if (exitFailure)

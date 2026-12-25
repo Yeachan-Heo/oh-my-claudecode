@@ -5,7 +5,6 @@
  */
 import { DEFAULT_HUD_CONFIG, DEFAULT_ELEMENT_ORDER, DEFAULT_HUD_LABELS } from "./types.js";
 import { bold, dim } from "./colors.js";
-import { renderMetrics } from "./elements/metrics.js";
 import { isRuntimePackageLocal } from "../lib/version.js";
 import { stringWidth, getCharWidth } from "../utils/string-width.js";
 import { renderRalph } from "./elements/ralph.js";
@@ -21,13 +20,11 @@ import { renderThinking } from "./elements/thinking.js";
 import { renderSession } from "./elements/session.js";
 import { renderTokenUsage } from "./elements/token-usage.js";
 import { renderEnterpriseCost } from "./elements/enterprise-cost.js";
-import { renderCostForecast } from "./elements/cost-forecast.js";
 import { renderPromptTime } from "./elements/prompt-time.js";
 import { renderAutopilot } from "./elements/autopilot.js";
 import { renderCwd } from "./elements/cwd.js";
 import { renderHostname } from "./elements/hostname.js";
 import { renderAccount } from "./elements/account.js";
-import { noticeCommandOf, renderAccountPool } from "./accounts-pool.js";
 import { renderGitRepo, renderGitBranch, renderGitStatus } from "./elements/git.js";
 import { renderMultiRepo } from "./elements/multi-repo.js";
 import { renderModel } from "./elements/model.js";
@@ -40,7 +37,6 @@ import { renderMissionBoard } from "./mission-board.js";
 import { renderSessionSummary } from "./elements/session-summary.js";
 import { renderLastTool } from "./elements/last-tool.js";
 import { renderJev } from "./elements/jev.js";
-import { renderAttention } from "./elements/attention.js";
 /**
  * ANSI escape sequence regex (matches SGR and other CSI sequences).
  * Used to skip escape codes when measuring/truncating visible width.
@@ -261,8 +257,7 @@ export async function render(context, config) {
         if (keySource)
             rendered.set("apiKeySource", keySource);
     }
-    // The login account of this config directory is not the pool account of an account session: its label is left out there, whether or not the pool line is shown.
-    if (enabledElements.account && !context.accountSession) {
+    if (enabledElements.account) {
         const accountElement = renderAccount();
         if (accountElement)
             rendered.set("account", accountElement);
@@ -365,11 +360,6 @@ export async function render(context, config) {
         if (tokenUsage)
             rendered.set("tokens", tokenUsage);
     }
-    if (context.costForecast) {
-        const costForecast = renderCostForecast(context.costForecast);
-        if (costForecast)
-            rendered.set("costForecast", costForecast);
-    }
     if (enabledElements.ralph && context.ralph) {
         const ralph = renderRalph(context.ralph, config.thresholds, hudLabels);
         if (ralph)
@@ -446,26 +436,12 @@ export async function render(context, config) {
         if (jev)
             rendered.set("jev", jev);
     }
-    if (enabledElements.accountPool && context.accountPool) {
-        rendered.set("accountPool", renderAccountPool(context.accountPool));
-    }
-    if (enabledElements.attention && context.attention) {
-        const attention = renderAttention(context.attention);
-        if (attention)
-            rendered.set("attention", attention);
-    }
     // -- detail-group elements --
     if (context.missionBoard &&
         (config.missionBoard?.enabled ?? config.elements.missionBoard ?? false)) {
         const mbLines = renderMissionBoard(context.missionBoard, config.missionBoard);
         if (mbLines.length > 0)
             renderedDetail.set("missionBoard", mbLines);
-    }
-    if (enabledElements.metrics && context.metricCharts?.length) {
-        // The full form (a title and a line per row) is for the watch loop and the full preset; the other presets keep one line per chart.
-        const metricLines = renderMetrics(context.metricCharts.flatMap((agent) => agent.charts), config.maxWidth, enabledElements.maxOutputLines, context.metricsDetailed === true || config.preset === "full");
-        if (metricLines.length > 0)
-            renderedDetail.set("metrics", metricLines);
     }
     const ctxWarning = renderContextLimitWarning(context.contextPercent, config.contextLimitWarning.threshold, config.contextLimitWarning.autoCompact);
     if (ctxWarning)
@@ -569,17 +545,5 @@ export async function render(context, config) {
     const finalLines = config.maxWidth && config.maxWidth > 0
         ? limitedLines.map((line) => truncateLineToMaxWidth(line, config.maxWidth))
         : limitedLines;
-    // The resume command goes out whole, on a line of its own after the other lines: the width limit above does not cut it.
-    const notice = enabledElements.accountPool && context.accountPool ? noticeCommandOf(context.accountPool) : null;
-    return [...finalLines, ...(notice ? [notice] : [])].join("\n");
-}
-/**
- * Terminal output with spaces turned into non-breaking spaces (safeMode false). The resume command that render() puts last keeps
- * its plain spaces: it is copied from the terminal, and a non-breaking space in it would not run.
- */
-export function alignHudOutput(output, resumeCommand) {
-    if (resumeCommand === null || !output.endsWith(resumeCommand))
-        return output.replace(/ /g, "\u00A0");
-    const body = output.slice(0, output.length - resumeCommand.length);
-    return body.replace(/ /g, "\u00A0") + resumeCommand;
+    return finalLines.join("\n");
 }

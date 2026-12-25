@@ -9,6 +9,5 @@ import { Command } from 'commander';
  * Returns the `graph` command:
  *
  *   omc graph run <descriptorPath> [--runs-root <dir>]
- *   omc graph validate <descriptorPath>
  */
 export declare function graphCommand(): Command;

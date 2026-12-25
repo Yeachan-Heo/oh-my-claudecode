@@ -127,7 +127,7 @@ function canonicalStateJson(value) {
         return `[${value.map(canonicalStateJson).join(",")}]`;
     if (value && typeof value === "object") {
         const record = value;
-        return `{${Object.keys(record).filter((key) => record[key] !== undefined).sort().map((key) => `${JSON.stringify(key)}:${canonicalStateJson(record[key])}`).join(",")}}`;
+        return `{${Object.keys(record).sort().map((key) => `${JSON.stringify(key)}:${canonicalStateJson(record[key])}`).join(",")}}`;
     }
     return JSON.stringify(value);
 }
@@ -259,8 +259,6 @@ export function transitionPhase(directory, newPhase, sessionId) {
     }
     const now = new Date().toISOString();
     const oldPhase = state.phase;
-    // Minimal or hand-edited states may come without phase_durations.
-    state.phase_durations ??= {};
     // Record duration for old phase (if we have a start time recorded)
     const phaseStartKey = `${oldPhase}_start_ms`;
     if (state.phase_durations[phaseStartKey] !== undefined) {
@@ -361,7 +359,7 @@ export function getPlanPath(directory) {
  */
 export function transitionRalphToUltraQA(directory, sessionId) {
     const autopilotState = readAutopilotState(directory, sessionId);
-    if (!autopilotState || !autopilotState.active || autopilotState.phase !== "execution") {
+    if (!autopilotState || autopilotState.phase !== "execution") {
         return {
             success: false,
             error: "Not in execution phase - cannot transition to QA",
@@ -370,7 +368,7 @@ export function transitionRalphToUltraQA(directory, sessionId) {
     const ralphState = readRalphState(directory, sessionId);
     // Step 1: Preserve Ralph progress in autopilot state
     const executionUpdated = updateExecution(directory, {
-        ralph_iterations: ralphState?.iteration ?? autopilotState.execution?.ralph_iterations,
+        ralph_iterations: ralphState?.iteration ?? autopilotState.execution.ralph_iterations,
         ralph_completed_at: new Date().toISOString(),
     }, sessionId);
     if (!executionUpdated) {
@@ -407,7 +405,7 @@ export function transitionRalphToUltraQA(directory, sessionId) {
  */
 export function transitionUltraQAToValidation(directory, sessionId) {
     const autopilotState = readAutopilotState(directory, sessionId);
-    if (!autopilotState || !autopilotState.active || autopilotState.phase !== "qa") {
+    if (!autopilotState || autopilotState.phase !== "qa") {
         return {
             success: false,
             error: "Not in QA phase - cannot transition to validation",
@@ -512,7 +510,7 @@ Task(subagent_type="oh-my-claudecode:code-reviewer", model="opus",
 \`\`\`
 
 Aggregate verdicts:
-- All APPROVED → Signal: VALIDATION_COMPLETE
+- All APPROVED → Signal: AUTOPILOT_COMPLETE
 - Any REJECTED → Fix issues and re-validate (max 3 rounds)
 `;
     }

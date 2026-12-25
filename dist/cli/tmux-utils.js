@@ -254,19 +254,18 @@ export function buildTmuxShellCommand(command, args) {
     }
     return [quoteShellArg(command), ...args.map(quoteShellArg)].join(' ');
 }
-export function buildTmuxShellCommandWithEnv(command, args, envVars, unsetVars = []) {
+export function buildTmuxShellCommandWithEnv(command, args, envVars) {
     const envEntries = Object.entries(envVars);
-    if (envEntries.length === 0 && unsetVars.length === 0) {
+    if (envEntries.length === 0) {
         return buildTmuxShellCommand(command, args);
     }
     if (isNativeWindowsShell()) {
-        const envPrefix = [
-            ...unsetVars.map((key) => `set "${key}="`),
-            ...envEntries.map(([key, value]) => `set "${key}=${escapeForCmdSet(value)}"`),
-        ].join(' && ');
+        const envPrefix = envEntries
+            .map(([key, value]) => `set "${key}=${escapeForCmdSet(value)}"`)
+            .join(' && ');
         return `${envPrefix} && ${buildTmuxShellCommand(command, args)}`;
     }
-    return buildTmuxShellCommand('env', [...unsetVars.flatMap((key) => ['-u', key]), ...envEntries.map(([key, value]) => `${key}=${value}`), command, ...args]);
+    return buildTmuxShellCommand('env', [...envEntries.map(([key, value]) => `${key}=${value}`), command, ...args]);
 }
 /**
  * Wrap a command string in the user's login shell with RC file sourcing.

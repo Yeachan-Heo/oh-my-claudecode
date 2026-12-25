@@ -6,7 +6,7 @@
  * `SealedGraphDescriptor`; projections are descriptor-bound; record-bearing
  * mutations are replay-fenced; begin/release commit nothing.
  */
-import type { ApplyGateResultInput, ApplyHumanAnswerInput, ApplyHumanApprovalInput, ApplyNodeResultInput, BeginActivationAttemptInput, GraphActivation, GraphEdge, GraphSchedulerErrorCode, GraphSchedulerProjection, ReleaseAttemptForRetryInput, ResolveJoinInput, SchedulerApplyResult, SealedGraphDescriptor } from "./types.js";
+import type { ApplyHumanAnswerInput, ApplyHumanApprovalInput, ApplyNodeResultInput, BeginActivationAttemptInput, GraphActivation, GraphEdge, GraphSchedulerErrorCode, GraphSchedulerProjection, ReleaseAttemptForRetryInput, ResolveJoinInput, SchedulerApplyResult, SealedGraphDescriptor } from "./types.js";
 export declare class GraphSchedulerError extends Error {
     readonly code: GraphSchedulerErrorCode;
     constructor(code: GraphSchedulerErrorCode, message: string);
@@ -36,12 +36,6 @@ export declare function applyHumanApproval(descriptor: SealedGraphDescriptor, pr
  * otherwise terminal-fails the activation. Replay-fenced like approvals.
  */
 export declare function applyHumanAnswer(descriptor: SealedGraphDescriptor, projection: GraphSchedulerProjection, input: ApplyHumanAnswerInput): SchedulerApplyResult;
-/**
- * Dedicated gate transition. A satisfied gate follows the fixed edge; a failed
- * or expired gate follows the `gate_failed` edge when declared and otherwise
- * terminal-fails the activation. Replay-fenced like human answers.
- */
-export declare function applyGateResult(descriptor: SealedGraphDescriptor, projection: GraphSchedulerProjection, input: ApplyGateResultInput): SchedulerApplyResult;
 /** Resolve a join: consume cohort + tokens exactly once, create the next activation. */
 export declare function resolveJoin(descriptor: SealedGraphDescriptor, projection: GraphSchedulerProjection, input: ResolveJoinInput): SchedulerApplyResult;
 /** Per-lineage traversal counter key (pure helper; no descriptor). */
@@ -52,8 +46,6 @@ export declare function listReadyExecutableActivations(descriptor: SealedGraphDe
 export declare function listReadyApprovalActivations(descriptor: SealedGraphDescriptor, projection: GraphSchedulerProjection): readonly GraphActivation[];
 /** Hash-fenced read: ready human-ask activations in code-unit order. */
 export declare function listReadyHumanAskActivations(descriptor: SealedGraphDescriptor, projection: GraphSchedulerProjection): readonly GraphActivation[];
-/** Hash-fenced read: ready gate activations in code-unit order. */
-export declare function listReadyGateActivations(descriptor: SealedGraphDescriptor, projection: GraphSchedulerProjection): readonly GraphActivation[];
 /** Hash-fenced read: ready join activations in code-unit order. */
 export declare function listReadyJoinActivations(descriptor: SealedGraphDescriptor, projection: GraphSchedulerProjection): readonly GraphActivation[];
 /**

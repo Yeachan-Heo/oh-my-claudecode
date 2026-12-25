@@ -48,6 +48,9 @@ export declare function isSafeCommand(command: string): boolean;
  * Check if an active supported mode is running
  */
 export declare function isActiveModeRunning(directory: string): boolean;
+/**
+ * Process permission request and decide whether to auto-allow
+ */
 export declare function processPermissionRequest(input: PermissionRequestInput): HookOutput;
 /**
  * Main hook entry point

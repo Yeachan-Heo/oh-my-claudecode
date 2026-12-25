@@ -70,12 +70,9 @@ function truncate(text) {
 }
 export class AgentNodeExecutor {
     queryImpl;
-    cwd;
     kinds = ["agent"];
-    /** The working directory of the agent: the process working directory unless given. */
-    constructor(queryImpl, cwd = process.cwd()) {
+    constructor(queryImpl) {
         this.queryImpl = queryImpl;
-        this.cwd = cwd;
     }
     async execute(context) {
         const node = context.node;
@@ -123,7 +120,7 @@ export class AgentNodeExecutor {
                     prompt,
                     options: {
                         abortController,
-                        cwd: this.cwd,
+                        cwd: process.cwd(),
                         env: childEnv(buildAgentEnv(idempotencyKey)),
                         tools: [...READ_ONLY_AGENT_TOOLS],
                         permissionMode: "dontAsk",

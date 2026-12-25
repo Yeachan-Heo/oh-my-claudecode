@@ -25,8 +25,7 @@ export const CONTENT_PART_TYPES = [
  */
 export const THINKING_PART_TYPES = [
     "thinking",
-    "reasoning",
-    "redacted_thinking"
+    "reasoning"
 ];
 /**
  * Model patterns that support extended thinking

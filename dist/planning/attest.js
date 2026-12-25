@@ -1,11 +1,9 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import { atomicWriteFileSync } from '../lib/atomic-write.js';
 import { withFileLockSync } from '../lib/file-lock.js';
-import { getOmcRoot, resolveOmcPath } from '../lib/worktree-paths.js';
-import { ULTRAGOAL_BRIEF, ULTRAGOAL_PLANS_SUBDIR } from '../ultragoal/artifacts.js';
-import { readPlanningArtifacts } from './artifacts.js';
+import { resolveOmcPath } from '../lib/worktree-paths.js';
 const REGISTRY_PATH = 'state/plan-attest.json';
 const REGISTRY_LOCK_PATH = 'state/plan-attest.lock';
 const REGISTRY_LOCK_TIMEOUT_MS = 10000;
@@ -60,100 +58,4 @@ export function attestPlan(planFile, options = {}) {
         atomicWriteFileSync(file, `${JSON.stringify(registry, null, 2)}\n`);
         return entry;
     }, { timeoutMs: REGISTRY_LOCK_TIMEOUT_MS });
-}
-export function showAttestation(planFile, root = process.cwd()) {
-    const file = registryFile(root);
-    return existsSync(file) ? readRegistry(file).plans[resolve(planFile)] : undefined;
-}
-/**
- * Remove the attested version of a plan file from the registry. Returns false when the plan had none.
- */
-export function clearAttestation(planFile, root = process.cwd()) {
-    const path = resolve(planFile);
-    const file = registryFile(root);
-    if (!existsSync(file))
-        return false;
-    return withFileLockSync(resolveOmcPath(REGISTRY_LOCK_PATH, root), () => {
-        const registry = readRegistry(file);
-        if (registry.plans[path] === undefined)
-            return false;
-        delete registry.plans[path];
-        atomicWriteFileSync(file, `${JSON.stringify(registry, null, 2)}\n`);
-        return true;
-    }, { timeoutMs: REGISTRY_LOCK_TIMEOUT_MS });
-}
-export class PlanAttestTargetError extends Error {
-}
-const PLAN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
-function realPathOrSelf(path) {
-    try {
-        return realpathSync(path);
-    }
-    catch {
-        return resolve(path);
-    }
-}
-/** Keep the first path of each file: a PRD symlinked into a second plans directory is one plan. */
-function uniqueByRealPath(paths) {
-    const seen = new Set();
-    return paths.filter((path) => {
-        const real = realPathOrSelf(path);
-        if (seen.has(real))
-            return false;
-        seen.add(real);
-        return true;
-    });
-}
-/**
- * Pick the plan file an attest operation acts on. `target` is `root` (the legacy single-plan brief), a plan id
- * (`.omc/ultragoal/plans/<id>/brief.md`), or undefined: the only PRD under the plans directory. With several PRDs
- * the error lists them. A target that does not resolve throws and never falls back to another plan.
- */
-export function resolveAttestTarget(target, root = process.cwd()) {
-    if (target === undefined) {
-        const prds = uniqueByRealPath(readPlanningArtifacts(root).prdPaths);
-        if (prds.length === 1)
-            return resolve(prds[0]);
-        if (prds.length === 0) {
-            throw new PlanAttestTargetError('no PRD found in the plans directories: pass a file or --target');
-        }
-        throw new PlanAttestTargetError(`several PRDs found, pass a file or --target:\n${prds.join('\n')}`);
-    }
-    const omcRoot = getOmcRoot(root);
-    let brief;
-    if (target === 'root') {
-        brief = join(omcRoot, 'ultragoal', ULTRAGOAL_BRIEF);
-    }
-    else if (PLAN_ID_PATTERN.test(target)) {
-        brief = join(omcRoot, 'ultragoal', ULTRAGOAL_PLANS_SUBDIR, target, ULTRAGOAL_BRIEF);
-    }
-    else {
-        throw new PlanAttestTargetError(`invalid plan id: ${target}`);
-    }
-    if (!existsSync(brief))
-        throw new PlanAttestTargetError(`selector not found: ${target}`);
-    return brief;
-}
-/**
- * Compare the current text of a plan file with its attested version.
- * `none`: the plan has no entry. `match`: the attested text, or for a checkbox-only entry any tick state of it.
- * `changed`: anything else, including a file that can no longer be read.
- */
-export function checkPlanAttestation(planFile, root = process.cwd()) {
-    const path = resolve(planFile);
-    const file = registryFile(root);
-    const entry = existsSync(file) ? readRegistry(file).plans[path] : undefined;
-    if (entry === undefined)
-        return 'none';
-    let content;
-    try {
-        content = readFileSync(path, 'utf8');
-    }
-    catch {
-        return 'changed';
-    }
-    if (entry.mode === 'checkbox-only') {
-        return sha256Hex(normalizePlanCheckboxes(content)) === entry.normalizedSha256 ? 'match' : 'changed';
-    }
-    return sha256Hex(content) === entry.sha256 ? 'match' : 'changed';
 }

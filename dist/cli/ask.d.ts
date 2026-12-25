@@ -1,5 +1,5 @@
 export declare const ASK_USAGE: string;
-declare const ASK_PROVIDERS: readonly ["claude", "codex", "gemini", "antigravity", "grok", "cursor", "muse", "copilot"];
+declare const ASK_PROVIDERS: readonly ["claude", "codex", "gemini", "antigravity", "grok", "cursor", "muse"];
 export type AskProvider = (typeof ASK_PROVIDERS)[number];
 export declare const ASK_READ_ONLY_ROLES: ReadonlySet<string>;
 export interface ParsedAskArgs {
@@ -7,9 +7,7 @@ export interface ParsedAskArgs {
     prompt: string;
     agentPromptRole?: string;
     readOnly?: boolean;
-    promptFromStdin?: boolean;
 }
-export declare function getPackageRoot(): string;
 export declare function parseAskArgs(args: readonly string[]): ParsedAskArgs;
 export declare function resolveAskAdvisorScriptPath(packageRoot?: string, env?: NodeJS.ProcessEnv): string;
 export declare function askCommand(args: string[]): Promise<void>;

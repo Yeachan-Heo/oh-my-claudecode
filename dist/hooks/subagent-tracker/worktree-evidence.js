@@ -157,7 +157,7 @@ function runGitStatus(cwd, args, opts, remainingMs) {
     const rows = [];
     let outputTruncated = false;
     const overflow = { tracked: 0, untracked: 0, ignored: 0 };
-    for (const line of raw.split(/\r?\n/)) {
+    for (const line of raw.split("\n")) {
         const trimmed = line.trim();
         if (!trimmed)
             continue;

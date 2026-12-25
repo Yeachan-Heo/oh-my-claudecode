@@ -61,47 +61,10 @@ export declare function listMessages(options: {
     hasMore: boolean;
     pageToken?: string;
 }>;
-/**
- * Send a text message to the chat. Returns the id of the new message. Feishu sends at most one message per `uuid`
- * within an hour, so a retry that carries the same uuid cannot post the message twice. The uuid is at most 50 characters.
- */
+/** Send a text message to the chat. Returns the id of the new message. */
 export declare function sendText(options: {
     domain: FeishuDomain;
     chatId: string;
     text: string;
-    uuid?: string;
     token: string;
 }): Promise<string | undefined>;
-/**
- * Send a text message that starts with one `<at>` tag per mentioned user. Returns the id of the new message.
- */
-export declare function sendTextWithMentions(options: {
-    domain: FeishuDomain;
-    chatId: string;
-    text: string;
-    mentions: Array<{
-        openId: string;
-        name: string;
-    }>;
-    uuid?: string;
-    token: string;
-}): Promise<string | undefined>;
-/** Open IDs of every member of a group chat, following the pages until the last one. */
-export declare function listChatMemberOpenIds(options: {
-    domain: FeishuDomain;
-    chatId: string;
-    token: string;
-}): Promise<string[]>;
-/**
- * One message by id: how many mentions it holds and the open IDs of those that have one. Undefined when the answer holds
- * no message.
- */
-export declare function readMessage(options: {
-    domain: FeishuDomain;
-    messageId: string;
-    token: string;
-}): Promise<{
-    messageId: string;
-    mentionCount: number;
-    mentionOpenIds: string[];
-} | undefined>;

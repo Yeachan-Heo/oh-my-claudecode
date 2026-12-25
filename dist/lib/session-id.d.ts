@@ -30,9 +30,3 @@ export interface ResolveSessionIdInput {
  * should fall back to global state path).
  */
 export declare function resolveSessionId(input: ResolveSessionIdInput): string | undefined;
-/**
- * The session of the Claude Code host that runs this CLI command, for a command without OMC_SESSION_ID. A value that fails
- * the session id pattern is skipped. Only the ultragoal plan record and the team leader's session owner (resolveLeaderClaudeSessionId in src/team/runtime-v2.ts) use it:
- * resolveSessionId keeps its CLI precedence.
- */
-export declare function resolveHostBashSessionId(): string | undefined;

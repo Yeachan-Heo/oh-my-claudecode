@@ -8,19 +8,10 @@
  *
  * Adapted from oh-my-opencode's builtin-skills feature.
  */
-import type { BuiltinSkill, SkillMcpConfig } from './types.js';
+import type { BuiltinSkill } from './types.js';
 export declare function isPathInsideOrEqual(parentPath: string, candidatePath: string): boolean;
 export declare function readBundledSkillBody(skillPath: string, metadata: Record<string, unknown>, fallbackBody: string): string;
 export declare function renderBundledSkillBody(skillName: string, body: string): string;
-/**
- * Reads the `mcp-servers` frontmatter value: one line of JSON, server name to server. A broken value or server is
- * dropped with a warning that names the skill and never the value, so the skill still loads without it.
- */
-export declare function parseSkillMcpServers(skillName: string, raw: string | undefined): SkillMcpConfig | undefined;
-/**
- * Load a single skill from a SKILL.md file
- */
-export declare function loadSkillFromFile(skillPath: string, skillName: string): BuiltinSkill[];
 /**
  * Get all builtin skills
  *

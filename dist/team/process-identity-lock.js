@@ -13,16 +13,11 @@ function readLock(path) {
         return null;
     }
 }
-/**
- * Atomic hard-link lock with positive-death-only stale owner/reclaimer takeover.
- * `probeTimeoutMs` bounds every process-start read this lock makes. An unreadable identity is unknown: an unreadable own
- * identity throws before the lock file is touched, and an unreadable owner identity is never positive proof of death, so the
- * lock is neither taken over nor released.
- */
-export async function withProcessIdentityFileLock(lockPath, fn, timeoutMs = 10_000, probeTimeoutMs) {
+/** Atomic hard-link lock with positive-death-only stale owner/reclaimer takeover. */
+export async function withProcessIdentityFileLock(lockPath, fn, timeoutMs = 10_000) {
     const reclaimPath = `${lockPath}.reclaim`;
     mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
-    const processStartedAt = currentProcessStartIdentity(process.pid, probeTimeoutMs);
+    const processStartedAt = currentProcessStartIdentity();
     if (!processStartedAt)
         throw new Error('process_start_identity_unavailable');
     const owner = { schema_version: 1, pid: process.pid,
@@ -35,7 +30,7 @@ export async function withProcessIdentityFileLock(lockPath, fn, timeoutMs = 10_0
         while (!acquired) {
             const reclaimer = readLock(reclaimPath);
             if (reclaimer) {
-                if (isProcessIdentityDead(reclaimer, probeTimeoutMs)) {
+                if (isProcessIdentityDead(reclaimer)) {
                     try {
                         unlinkSync(reclaimPath);
                     }
@@ -55,18 +50,14 @@ export async function withProcessIdentityFileLock(lockPath, fn, timeoutMs = 10_0
                 if (error.code !== 'EEXIST')
                     throw error;
                 const existing = readLock(lockPath);
-                if (existing && isProcessIdentityDead(existing, probeTimeoutMs)) {
+                if (existing && isProcessIdentityDead(existing)) {
                     try {
                         linkSync(tempPath, reclaimPath);
-                        try {
-                            const current = readLock(lockPath);
-                            if (current?.nonce === existing.nonce && isProcessIdentityDead(current, probeTimeoutMs))
-                                unlinkSync(lockPath);
-                        }
-                        finally {
-                            if (readLock(reclaimPath)?.nonce === owner.nonce)
-                                unlinkSync(reclaimPath);
-                        }
+                        const current = readLock(lockPath);
+                        if (current?.nonce === existing.nonce && isProcessIdentityDead(current))
+                            unlinkSync(lockPath);
+                        if (readLock(reclaimPath)?.nonce === owner.nonce)
+                            unlinkSync(reclaimPath);
                         continue;
                     }
                     catch (reclaimError) {
@@ -125,13 +116,7 @@ export function withProcessIdentityFileLockSync(lockPath, fn) {
                 const existing = readLock(lockPath);
                 if (!existing || !isProcessIdentityDead(existing))
                     throw new Error('process_identity_lock_busy');
-                const reclaimer = readLock(reclaimPath);
-                if (reclaimer && !isProcessIdentityDead(reclaimer))
-                    throw new Error('process_identity_lock_busy');
                 try {
-                    // Re-read before unlinking: another contender may have replaced the dead record since our read.
-                    if (reclaimer && readLock(reclaimPath)?.nonce === reclaimer.nonce)
-                        unlinkSync(reclaimPath);
                     linkSync(tempPath, reclaimPath);
                     const current = readLock(lockPath);
                     if (current?.nonce === existing.nonce && isProcessIdentityDead(current))

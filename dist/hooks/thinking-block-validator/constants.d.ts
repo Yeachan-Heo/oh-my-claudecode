@@ -19,7 +19,7 @@ export declare const CONTENT_PART_TYPES: readonly ["tool", "tool_use", "text"];
  * Part types that are considered "thinking"
  * @deprecated no replacement; removal in the next major
  */
-export declare const THINKING_PART_TYPES: readonly ["thinking", "reasoning", "redacted_thinking"];
+export declare const THINKING_PART_TYPES: readonly ["thinking", "reasoning"];
 /**
  * Model patterns that support extended thinking
  * Aligns with think-mode/switcher.ts patterns

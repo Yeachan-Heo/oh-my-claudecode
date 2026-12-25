@@ -27,8 +27,5 @@ export interface ControlServer {
  * sends nothing cannot hold the close.
  */
 export declare function listenControl(path: string, handlers: ControlHandlers): Promise<ControlServer>;
-/**
- * Sends one request to the control endpoint that a session turn saved in its record. A record without an endpoint has no running turn,
- * and neither does an endpoint nobody listens on.
- */
-export declare function sendControl(endpoint: string | undefined, request: ControlRequest, sessionId: string): Promise<void>;
+/** Sends one request to a running turn. A socket that is not there means no turn is running. */
+export declare function sendControl(path: string, request: ControlRequest, sessionId: string): Promise<void>;

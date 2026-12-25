@@ -98,22 +98,22 @@ export function checkBackgroundNotifications(sessionId, manager, config) {
  *
  * @deprecated No replacement; removal in the next major.
  */
-export function processBackgroundNotification(input, config, manager) {
+export function processBackgroundNotification(input, config) {
     const sessionId = input.sessionId;
     if (!sessionId) {
         return { continue: true };
     }
-    // The injected manager, or the global singleton when none is given
-    const backgroundManager = manager ?? getBackgroundManager();
+    // Get background manager
+    const manager = getBackgroundManager();
     // Check for notifications
-    const result = checkBackgroundNotifications(sessionId, backgroundManager, config);
+    const result = checkBackgroundNotifications(sessionId, manager, config);
     if (!result.hasNotifications) {
         return { continue: true };
     }
     // Clear notifications if auto-clear is enabled (default: true)
     const autoClear = config?.autoClear ?? true;
     if (autoClear) {
-        backgroundManager.clearNotifications(sessionId);
+        manager.clearNotifications(sessionId);
     }
     return {
         continue: true,
@@ -159,7 +159,7 @@ export function createBackgroundNotificationHook(manager, config) {
                 handleBackgroundEvent(input.event, manager);
             }
             // Process notifications
-            return processBackgroundNotification(input, config, manager);
+            return processBackgroundNotification(input, config);
         },
         /**
          * Check for pending notifications without clearing them

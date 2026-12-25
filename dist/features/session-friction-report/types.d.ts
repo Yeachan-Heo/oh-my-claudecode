@@ -4,32 +4,12 @@ export interface SessionFrictionReportOptions {
     since?: string;
     project?: string;
     limit?: number;
-    hygiene?: boolean;
 }
 export interface SessionFrictionSignal {
     severity: 'info' | 'warn' | 'critical';
     code: string;
     message: string;
     evidence: Record<string, number | string | boolean | null>;
-}
-export interface SessionFrictionHygiene {
-    records: number;
-    hookRecords: number;
-    hookBytes: number;
-    transcriptLineBytes: number;
-    hookEventDensity: number | null;
-    hookCharDensity: number | null;
-    toolResults: number;
-    immaterialResults: number;
-    immaterialDensity: number | null;
-    repeatedActionLabels: Array<{
-        label: string;
-        count: number;
-    }>;
-    toolUses: number;
-    toolUsesWithoutId: number;
-    toolUsesWithResult: number;
-    attributionCoverage: number | null;
 }
 export interface SessionFrictionSession {
     sessionId: string;
@@ -57,7 +37,6 @@ export interface SessionFrictionSession {
     replayHooksFired: number;
     frictionScore: number;
     signals: SessionFrictionSignal[];
-    hygiene?: SessionFrictionHygiene;
 }
 export interface SessionFrictionReport {
     generatedAt: string;
@@ -69,7 +48,7 @@ export interface SessionFrictionReport {
     };
     privacy: {
         localOnly: true;
-        rawContentIncluded: boolean;
+        rawContentIncluded: false;
         summary: string;
     };
     totals: {

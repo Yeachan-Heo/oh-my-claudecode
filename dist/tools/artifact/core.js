@@ -10,7 +10,6 @@ import { randomBytes } from 'crypto';
 import { existsSync, lstatSync, readdirSync, readFileSync, statSync, unlinkSync } from 'fs';
 import { join, posix, resolve } from 'path';
 import { z } from 'zod';
-import { isOffRecordEgress } from '../../../scripts/lib/off-record-gate.mjs';
 import { atomicWriteJsonSync, ensureDirSync } from '../../lib/atomic-write.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { redactTokens } from '../../notifications/redact.js';
@@ -52,13 +51,6 @@ const manifestSchema = z
     crons: z.array(cronSchema).optional(),
 })
     .strict();
-/**
- * The pathname a cron path names, as a request to it carries it: the query and the fragment are not part of the path a
- * cron guard compares. The path is read after a fixed origin, so `//tasks` stays a path and `/a/../tasks` resolves.
- */
-export function cronPathname(path) {
-    return new URL(`http://cron${path}`).pathname;
-}
 /** Parses artifact.json. Unknown keys are refused, so a misspelled field never drops silently. */
 export function parseArtifactManifest(json) {
     const parsed = manifestSchema.safeParse(json);
@@ -115,7 +107,7 @@ export function contentTypeFor(path) {
 const MAX_FILE_BYTES = 25 * 1024 * 1024;
 const MAX_TOTAL_BYTES = 100 * 1024 * 1024;
 /** Names of files that hold secrets by convention. They are refused wherever they sit in the folder. */
-const SECRET_NAME = /^(\.env(\..+)?|\.npmrc|id_(rsa|ed25519|ecdsa).*|.*\.pem)$/i;
+const SECRET_NAME = /^(\.env(\..+)?|\.npmrc|id_(rsa|ed25519|ecdsa).*|.*\.pem)$/;
 /** Folders of version history, tool state and keys. They are refused wherever they sit in the folder. */
 const REFUSED_FOLDER = new Set(['.git', '.omc', '.ssh']);
 /** Refuses a text file in which the key-shape redaction would change anything. The message never shows the token. */
@@ -144,7 +136,7 @@ export function collectArtifactFiles(root) {
             if (entry.isSymbolicLink())
                 throw new Error(`${path} is a symbolic link; symbolic links are not published.`);
             if (entry.isDirectory()) {
-                if (REFUSED_FOLDER.has(entry.name.toLowerCase()))
+                if (REFUSED_FOLDER.has(entry.name))
                     throw new Error(`${path} is a ${entry.name} folder and is not published.`);
                 walk(full, path);
                 continue;
@@ -184,11 +176,6 @@ export function requiredCapabilities(manifest) {
 /** What a publish saved: where it went, and the provider's own state for the next update or delete. */
 export const artifactReceiptSchema = z.object({
     id: z.string(),
-    /**
-     * `published` when the provider sent the files; `local` when no credentials let it send anything. A receipt written
-     * before this field existed came from a provider that sent the files, so it reads as `published`.
-     */
-    status: z.enum(['published', 'local']).default('published'),
     provider: z.string(),
     /** The pinned destination. An update or delete against another destination is refused. */
     target: z.string(),
@@ -281,9 +268,6 @@ function splitFiles(all, manifest) {
 }
 /** Publishes one folder through `args.provider`. Every refusal happens before the provider is called. */
 export async function publishArtifact(args, deps) {
-    if (isOffRecordEgress({ sessionId: process.env.CLAUDE_CODE_SESSION_ID })) {
-        throw new Error('This session is off-record: nothing is published.');
-    }
     if (args.confirm_public !== true) {
         throw new Error('artifact_publish makes the files public: anyone with the link can open them. Set confirm_public to true to confirm.');
     }
@@ -317,8 +301,7 @@ export async function publishArtifact(args, deps) {
     }
     const target = await provider.target();
     const previous = readReceipt(deps.root, id);
-    // A local record was never sent anywhere, so it pins no destination.
-    if (previous !== undefined && previous.status === 'published') {
+    if (previous !== undefined) {
         if (previous.provider !== provider.id) {
             throw new Error(`Artifact ${id} was published to ${previous.provider}, not ${provider.id}.`);
         }
@@ -328,37 +311,17 @@ export async function publishArtifact(args, deps) {
     }
     const sorted = [...served].sort((a, b) => a.path.localeCompare(b.path));
     const entry = sorted.some((file) => file.path === 'index.html') ? 'index.html' : (sorted[0]?.path ?? '');
-    // A local record was never sent, so the provider reads only the receipt of a published artifact.
-    const sentBefore = previous?.status === 'published' ? previous : undefined;
-    const receiptOf = (saved) => ({
+    const result = await provider.publish({ id, entry, files: sorted, serverFiles, manifest, previous });
+    writeReceipt(deps.root, {
         id,
-        status: saved.status,
         provider: provider.id,
         target,
-        url: saved.url,
-        objects: [...saved.objects],
-        state: saved.state,
+        url: result.url,
+        objects: [...result.objects],
+        state: result.state,
         updated: new Date().toISOString(),
     });
-    const result = await provider.publish({
-        id,
-        entry,
-        files: sorted,
-        serverFiles,
-        manifest,
-        previous: sentBefore,
-        record: (saved) => writeReceipt(deps.root, receiptOf(saved)),
-    });
-    writeReceipt(deps.root, receiptOf(result));
-    if (result.status === 'local') {
-        return `Recorded ${id} locally for ${provider.name}; no credentials, so nothing was sent. Receipt .omc/artifacts/${id}.json`;
-    }
-    const left = result.leftPublic ?? [];
-    const warning = left.length > 0
-        ? `\nWarning: ${left.length} earlier deployment(s) of ${id} could not be deleted and stay public: ${left.join(', ')}. ` +
-            'They stay in the receipt; the next publish or artifact_delete tries them again.'
-        : '';
-    return `Published ${id} with ${provider.name}: ${result.url}\n${sorted.length} file(s); receipt .omc/artifacts/${id}.json${warning}`;
+    return `Published ${id} with ${provider.name}: ${result.url}\n${sorted.length} file(s); receipt .omc/artifacts/${id}.json`;
 }
 /** Lists the receipts under `.omc/artifacts`. */
 export function listArtifacts(deps) {
@@ -381,10 +344,6 @@ export async function deleteArtifact(id, deps) {
     const receipt = readReceipt(deps.root, id);
     if (receipt === undefined)
         throw new Error(`No artifact ${id} is recorded under .omc/artifacts.`);
-    if (receipt.status === 'local') {
-        unlinkSync(receiptPath(deps.root, id));
-        return `Deleted the local record ${id}; nothing was sent, so nothing remote is removed.`;
-    }
     const provider = deps.providers[receipt.provider];
     if (!provider) {
         throw new Error(`Provider ${receipt.provider} is not configured, so ${id} cannot be deleted from here.`);

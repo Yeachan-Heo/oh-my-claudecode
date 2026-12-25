@@ -58,10 +58,9 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { mkdir, appendFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { atomicWriteJson, ensureDirWithMode, validateResolvedPath } from './fs-utils.js';
-import { safeRealpath } from '../lib/safe-realpath.js';
+import { getOmcRoot } from '../lib/worktree-paths.js';
 import { isRuntimeV2Enabled } from './runtime-flags.js';
 import { sanitizeName } from './tmux-session.js';
-import { teamOmcRoot } from './state-paths.js';
 import { listTeamWorktrees, getWorktreePath, getBranchName } from './git-worktree.js';
 import { checkMergeConflicts, mergeWorkerBranch, validateBranchName, configureHarnessMergeAttributes } from './merge-coordinator.js';
 import { appendToInbox } from './worker-bootstrap.js';
@@ -75,16 +74,16 @@ const DEFAULT_DRAIN_TIMEOUT_MS = 10000;
 // Path helpers
 // ---------------------------------------------------------------------------
 function mergerWorktreePathFor(repoRoot, teamName) {
-    return join(teamOmcRoot(repoRoot), 'team', sanitizeName(teamName), 'merger');
+    return join(getOmcRoot(repoRoot), 'team', sanitizeName(teamName), 'merger');
 }
 function persistedStatePath(repoRoot, teamName) {
-    return join(teamOmcRoot(repoRoot), 'state', 'team', sanitizeName(teamName), 'auto-merge-state.json');
+    return join(getOmcRoot(repoRoot), 'state', 'team', sanitizeName(teamName), 'auto-merge-state.json');
 }
 function teardownAuditPath(repoRoot, teamName) {
-    return join(teamOmcRoot(repoRoot), 'state', 'team', sanitizeName(teamName), 'teardown-audit.jsonl');
+    return join(getOmcRoot(repoRoot), 'state', 'team', sanitizeName(teamName), 'teardown-audit.jsonl');
 }
 function orchestratorEventLogPath(repoRoot, teamName) {
-    return join(teamOmcRoot(repoRoot), 'state', 'team', sanitizeName(teamName), 'orchestrator-events.jsonl');
+    return join(getOmcRoot(repoRoot), 'state', 'team', sanitizeName(teamName), 'orchestrator-events.jsonl');
 }
 // ---------------------------------------------------------------------------
 // Guards (M3, M5)
@@ -158,11 +157,9 @@ function isWorktreeRegistered(repoRoot, wtPath) {
             stdio: 'pipe',
             windowsHide: true,
         });
-        // git lists canonical paths; compare resolved paths so symlinked state dirs match.
-        const wanted = safeRealpath(wtPath);
         for (const line of out.split('\n')) {
             if (line.startsWith('worktree ')) {
-                if (safeRealpath(line.slice('worktree '.length).trim()) === wanted)
+                if (line.slice('worktree '.length).trim() === wtPath)
                     return true;
             }
         }
@@ -175,28 +172,6 @@ function isWorktreeRegistered(repoRoot, wtPath) {
 function ensureMergerWorktree(repoRoot, mergerPath, leaderBranch) {
     ensureDirWithMode(dirname(mergerPath));
     if (existsSync(mergerPath) && isWorktreeRegistered(repoRoot, mergerPath)) {
-        // Reuse only a merger attached to the leader branch. A detached or stale
-        // merger fails the symbolic-ref check before every merge.
-        let head;
-        try {
-            head = gitOutput(mergerPath, 'symbolic-ref', '--quiet', 'HEAD');
-        }
-        catch {
-            head = undefined; // detached HEAD: symbolic-ref --quiet exits 1
-        }
-        if (head !== `refs/heads/${leaderBranch}`) {
-            try {
-                execFileSync('git', ['checkout', '--force', '--ignore-other-worktrees', leaderBranch], {
-                    cwd: mergerPath,
-                    stdio: 'pipe',
-                    windowsHide: true,
-                });
-            }
-            catch (err) {
-                const stderr = String(err.stderr ?? '').trim();
-                throw new Error(`Could not switch merger worktree ${mergerPath} to ${leaderBranch}: ${stderr || String(err)}`);
-            }
-        }
         return; // reuse
     }
     // First-time create — allow the hidden merger worktree to check out the
@@ -242,11 +217,11 @@ export async function startMergeOrchestrator(config) {
     const leaderBranchName = config.leaderBranch.replace(/^refs\/heads\//, '');
     const leaderRef = `refs/heads/${leaderBranchName}`;
     // Validate paths stay under the shared OMC team root (defence-in-depth).
-    // mergerPath lives under teamOmcRoot(...)/team, which in a .omc-workspace
+    // mergerPath lives under getOmcRoot(...)/team, which in a .omc-workspace
     // layout is ABOVE repoRoot — validating against repoRoot would false-positive.
-    validateResolvedPath(mergerPath, join(teamOmcRoot(config.repoRoot), 'team'));
+    validateResolvedPath(mergerPath, join(getOmcRoot(config.repoRoot), 'team'));
     // Bootstrap merger worktree + leader inbox.
-    ensureMergerWorktree(config.repoRoot, mergerPath, leaderBranchName);
+    ensureMergerWorktree(config.repoRoot, mergerPath, config.leaderBranch);
     await ensureLeaderInbox(config.teamName, config.cwd);
     // Stop harness overlay files (AGENTS.md, .claude/**) from blocking the
     // auto-merge/auto-rebase fan-out on infrastructure unrelated to the task.
@@ -389,28 +364,18 @@ export async function startMergeOrchestrator(config) {
                 pausedHere = true;
                 if (!canProcess(other))
                     continue;
-                fetchLeaderBranch(wtPath, leaderBranchName);
+                fetchLeaderBranch(wtPath, config.leaderBranch);
                 if (!canProcess(other) || !isHookPaused(wtPath) || rebaseStateDir(wtPath) || !tipsMatch(other, tips)
                     || gitOutput(wtPath, 'symbolic-ref', '--quiet', 'HEAD') !== `refs/heads/${other.workerBranch}`) {
                     continue;
                 }
                 try {
                     // pre-rebase hooks receive the upstream name. Verify against its snapshot afterward.
-                    gitOutput(wtPath, 'rebase', leaderBranchName);
+                    gitOutput(wtPath, 'rebase', config.leaderBranch);
                 }
-                catch (err) {
+                catch {
                     const stateDir = rebaseStateDir(wtPath);
                     rebaseActive = Boolean(stateDir);
-                    if (!stateDir) {
-                        // git refused to start the rebase (e.g. dirty worktree): no conflict to report.
-                        const stderr = String(err.stderr ?? '').trim();
-                        await logEvent({
-                            type: 'rebase_start_failed',
-                            worker: other.workerName,
-                            reason: stderr || String(err),
-                        });
-                        continue;
-                    }
                     let onto;
                     if (stateDir) {
                         other.rebase = { originalSha: tips.workerSha };
@@ -573,7 +538,7 @@ export async function startMergeOrchestrator(config) {
                 }
                 if (status === 'unknown')
                     return 'worker-base-unknown';
-                fetchLeaderBranch(mergerPath, leaderBranchName);
+                fetchLeaderBranch(mergerPath, config.leaderBranch);
                 if (rebaseStateDir(wtPath))
                     return 'rebase-in-progress';
                 if (isHookPaused(wtPath) || !tipsMatch(entry, tips)
@@ -583,7 +548,7 @@ export async function startMergeOrchestrator(config) {
                 if (!canProcess(entry, deadline))
                     return 'drain-timeout';
                 // Checkout can run a hook. Check the worker phase again at the actual merge.
-                const result = mergeWorkerBranch(entry.workerBranch, leaderBranchName, mergerPath, {
+                const result = mergeWorkerBranch(entry.workerBranch, config.leaderBranch, mergerPath, {
                     ...tips,
                     canMerge: () => !isHookPaused(wtPath) && !rebaseStateDir(wtPath)
                         && gitOutput(mergerPath, 'symbolic-ref', '--quiet', 'HEAD') === leaderRef
