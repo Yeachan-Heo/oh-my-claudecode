@@ -250,7 +250,7 @@ describe('jev-breaker library', () => {
   it('derives per-priority thresholds from the limit', () => {
     expect([thresholdFor(10, 'slop-warning'), thresholdFor(10, 'intent'), thresholdFor(10, 'model-routing')]).toEqual([6, 9, 10]);
     expect([thresholdFor(48, 'context-pruning'), thresholdFor(48, 'task-size'), thresholdFor(48, 'ralph-verdict')]).toEqual([29, 41, 48]);
-    expect([thresholdFor(1, 'slop-warning'), thresholdFor(1, 'skill-trigger'), thresholdFor(1, 'loop-continuation')]).toEqual([1, 1, 1]);
+    expect([thresholdFor(1, 'slop-warning'), thresholdFor(1, 'task-size'), thresholdFor(1, 'loop-continuation')]).toEqual([1, 1, 1]);
     expect(thresholdFor(10, 'some-new-point')).toBe(9);
   });
 
@@ -1266,7 +1266,7 @@ describe('outage notice in a hook script', () => {
 
   it('a breaker of scope low is honored in the hook: a low point is held back with the notice, an active medium point still asks Jev', async () => {
     const stub = await startStub(() => ({ status: 200 }));
-    const env = jevEnv({ OMC_JEV: 'skill-trigger:active,slop-warning:active', OMC_JEV_BREAKER: '1', OMC_JEV_ENDPOINT: stub.endpoint, OMC_JEV_TIMEOUT_MS: '5000' });
+    const env = jevEnv({ OMC_JEV: 'task-size:active,slop-warning:active', OMC_JEV_BREAKER: '1', OMC_JEV_ENDPOINT: stub.endpoint, OMC_JEV_TIMEOUT_MS: '5000' });
     const settings = settingsFor(env);
     mkdirSync(settings.dir, { recursive: true });
     const now = Date.now();
@@ -1291,7 +1291,7 @@ describe('outage notice in a hook script', () => {
       });
     };
     // Medium point: the scope-low breaker does not cover it, the active hook waits for Jev's answer and shows no notice.
-    expect(await run('skill-trigger', 'session-a')).toEqual({ continue: true, waited: 'active' });
+    expect(await run('task-size', 'session-a')).toEqual({ continue: true, waited: 'active' });
     expect(stub.count()).toBe(1);
     // Low point: covered, so the hook does not wait (shadow), the resolver holds the request back, and the notice shows.
     expect(await run('slop-warning', 'session-a')).toEqual({ continue: true, waited: null, systemMessage: outageMessage(state) });
@@ -1325,13 +1325,13 @@ describe('outage notice in a hook script', () => {
   }, 90_000);
 
   it('works when the hook runs in a worker thread (as run.cjs runs UserPromptSubmit hooks)', async () => {
-    const env = jevEnv({ OMC_JEV: 'skill-trigger', OMC_JEV_BREAKER: '1' });
+    const env = jevEnv({ OMC_JEV: 'task-size', OMC_JEV_BREAKER: '1' });
     const state = openBreakerFile(env);
     const shadowUrl = pathToFileURL(join(root, 'scripts', 'lib', 'jev-shadow.mjs')).href;
     writeFileSync(join(caseDir, 'worker.mjs'), [
       "import { recordJevShadow, setJevSessionId } from " + JSON.stringify(shadowUrl) + ";",
       "setJevSessionId('worker-session');",
-      "recordJevShadow({ point: 'skill-trigger', state: { prompt: 'x' }, questions: { skill_trigger: { type: 'noul', criteria: { yes: 'a', no: 'b' } } }, heuristic: false });",
+      "recordJevShadow({ point: 'task-size', state: { prompt: 'x' }, questions: { skill_trigger: { type: 'noul', criteria: { yes: 'a', no: 'b' } } }, heuristic: false });",
       "console.log(JSON.stringify({ continue: true }));",
     ].join('\n'));
     writeFileSync(join(caseDir, 'runner.mjs'), [

@@ -79,7 +79,7 @@ describe('breaker low scope for missing responses', () => {
     expect(rows[0]).toMatchObject({ reason: 'no-response', scope: 'low', seconds: 60, until: state.until, since: state.since });
     expect(admitRequest(settings, 'slop-warning').skip?.mode).toBe('circuit-open');
     expect(admitRequest(settings, 'slop-warning').skip?.breaker.scope).toBe('low');
-    for (const point of ['model-routing', 'task-size', 'skill-trigger', 'loop-continuation']) {
+    for (const point of ['model-routing', 'task-size', 'content-rule-judge', 'loop-continuation']) {
       expect(admitRequest(settings, point).skip).toBeUndefined();
     }
     expect(openings(settings)).toHaveLength(1);
@@ -178,7 +178,7 @@ describe('breaker low scope for missing responses', () => {
 describe('breakerCovers and noticeWanted', () => {
   it('scope low covers only low points; a breaker without scope covers every point', () => {
     const low = { until: 2, reason: 'no-response', since: 1, scope: 'low' };
-    expect(breakerCovers(low, 'slop-warning') && breakerCovers(low, 'learner-extraction') && breakerCovers(low, 'context-pruning')).toBe(true);
+    expect(breakerCovers(low, 'slop-warning') && breakerCovers(low, 'simplifier-trigger') && breakerCovers(low, 'context-pruning')).toBe(true);
     expect(breakerCovers(low, 'model-routing') || breakerCovers(low, 'compaction') || breakerCovers(low, 'task-size') || breakerCovers(low, 'unknown') || breakerCovers(low, undefined)).toBe(false);
     expect(breakerCovers({ until: 2, reason: 'http-429', since: 1 }, 'model-routing')).toBe(true);
     expect(breakerCovers({ until: 2, reason: 'no-response', since: 1 }, 'model-routing')).toBe(true);

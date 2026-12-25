@@ -130,10 +130,26 @@ function initGitWithChange(context) {
   writeFileSync(join(context.home, '.omc', 'config.json'), JSON.stringify({ codeSimplifier: { enabled: true } }));
 }
 
+function startRalph(context) {
+  execFileSync('git', ['init'], { cwd: context.cwd, stdio: 'ignore' });
+  const stateDir = join(context.cwd, '.omc', 'state', 'sessions', 'session-pm');
+  mkdirSync(stateDir, { recursive: true });
+  writeFileSync(join(stateDir, 'ralph-state.json'), JSON.stringify({
+    active: true,
+    session_id: 'session-pm',
+    project_path: context.cwd,
+    iteration: 1,
+    max_iterations: 5,
+    started_at: new Date().toISOString(),
+    last_checked_at: new Date().toISOString(),
+    prompt: 'Complete the bounded task and verify the result.',
+  }));
+}
+
 const CASES = [
   {
     hook: 'keyword-detector.mjs',
-    point: 'skill-trigger',
+    point: 'task-size',
     input: (cwd) => ({ cwd, session_id: 'session-kd', prompt: '/oh-my-claudecode:ralph fix the regression.' }),
     ids: { session_id: 'session-kd' },
   },
@@ -166,11 +182,10 @@ const CASES = [
   },
   {
     hook: 'persistent-mode.mjs',
-    point: 'learner-extraction',
-    env: { OMC_JEV_LEARNER_HINT: '1' },
-    input: (cwd) => ({ cwd, session_id: 'session-pm', last_assistant_message: 'The issue was a race condition. I fixed it with a lock.' }),
+    point: 'loop-continuation',
+    setup: startRalph,
+    input: (cwd) => ({ cwd, session_id: 'session-pm', last_assistant_message: 'The task is not complete yet.' }),
     ids: { session_id: 'session-pm' },
-    mode: 'shadow',
   },
   {
     hook: 'code-simplifier.mjs',
