@@ -342,13 +342,16 @@ function hasLiteralText(value: string): boolean {
 const HEADER_VALUE = /\b[\w-]*(?:api-?key|token|secret)\s*:\s*(["']?)((?:\$\([^)]*\)|[^"'\s;&|])*)/gi;
 // `--token value`, `--token=value`, `--api-key value`; `--sort-key` and `--token-file` do not match.
 const FLAG_VALUE = /(?:^|\s)--(?:[a-z0-9]+-)*(?:token|secret|password|passwd|api-?key)(?:=|\s+)(["']?)((?:\$\([^)]*\)|[^"'\s;&|])*)/gi;
-// `curl -u user:password` and `--user user:password`: the password follows the first colon.
-const CURL_USER = /(?:^|\s)(?:-u|--user)(?:=|\s+)(["']?)[^\s:"';&|]*:((?:\$\([^)]*\)|[^"'\s;&|])*)/g;
+// `curl -u user:password`, `curl -su user:password`, `curl -uuser:password` and `--user user:password`: the password follows
+// the first colon. It is matched only inside a curl command (CURL_COMMAND), so `date -u` and `docker run --user` do not match.
+const CURL_USER = /(?:^|\s)(?:-[a-z]*u|--user)(?:=|\s+)?(["']?)[^\s:"';&|]*:((?:\$\([^)]*\)|[^"'\s;&|])*)/gi;
+// A curl command: from `curl` up to the next shell separator.
+const CURL_COMMAND = /\bcurl\b[^;&|\n]*/gi;
 // `https://user:password@host`.
 const URL_PASSWORD = /\b[a-z][a-z0-9+.-]*:\/\/[^\s:\/@'"]*:((?:\$\([^)]*\)|[^\s\/@'"])*)@/gi;
 // A Slack or Discord webhook URL: the part after the fixed prefix is the secret.
 const WEBHOOK_URL = /https?:\/\/(?:hooks\.slack\.com\/services\/|(?:[\w-]+\.)?discord(?:app)?\.com\/api\/webhooks\/)((?:\$\([^)]*\)|[^\s"'])*)/gi;
-const SECRET_VALUE_PATTERNS = [AUTHORIZATION_VALUE, HEADER_VALUE, FLAG_VALUE, CURL_USER, URL_PASSWORD, WEBHOOK_URL];
+const SECRET_VALUE_PATTERNS = [AUTHORIZATION_VALUE, HEADER_VALUE, FLAG_VALUE, URL_PASSWORD, WEBHOOK_URL];
 
 /**
  * True for a hook command that carries a literal credential: an Authorization or Bearer value, a secret header, flag,
@@ -358,6 +361,11 @@ const SECRET_VALUE_PATTERNS = [AUTHORIZATION_VALUE, HEADER_VALUE, FLAG_VALUE, CU
 function hasSecretInCommand(command: string): boolean {
   for (const pattern of SECRET_VALUE_PATTERNS) {
     for (const match of command.matchAll(pattern)) {
+      if (hasLiteralText(match[match.length - 1])) return true;
+    }
+  }
+  for (const curl of command.matchAll(CURL_COMMAND)) {
+    for (const match of curl[0].matchAll(CURL_USER)) {
       if (hasLiteralText(match[match.length - 1])) return true;
     }
   }

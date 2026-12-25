@@ -124,6 +124,9 @@ describe('omc profile export drops secrets from hook commands', () => {
     ],
     ['password for curl -u', 'curl -sS -u user:CURL-USER-SECRET https://api.example/notify', 'CURL-USER-SECRET'],
     ['password in the URL', 'curl -sS https://user:URL-PASSWORD-SECRET@api.example/notify', 'URL-PASSWORD-SECRET'],
+    ['password for curl -su', 'curl -su admin:CURL-SU-SECRET https://api.example/notify', 'CURL-SU-SECRET'],
+    ['password for curl -sSu', 'curl -sSu user:CURL-SSU-SECRET https://api.example/notify', 'CURL-SSU-SECRET'],
+    ['password glued to curl -u', 'curl -uuser:CURL-GLUED-SECRET https://api.example/notify', 'CURL-GLUED-SECRET'],
   ])('removes the secret of a hook command (%s) and keeps the innocent hook', async (_label, command, secret) => {
     const settings = await exportSettings(hookSettings(command));
     expect(settings).not.toContain(secret);
@@ -178,6 +181,9 @@ describe('omc profile export keeps hooks without a literal secret', () => {
     ],
     ['token assigned from a command substitution', 'SLACK_TOKEN=$(cat ~/.slack-token) ./notify.sh'],
     ['token assigned from a braced variable', 'SLACK_TOKEN=${SLACK_TOKEN} ./notify.sh'],
+    ['date -u in an echoed timestamp', 'echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) done" >> hook.log'],
+    ['date -u with a format', 'date -u +%H:%M'],
+    ['docker run --user', 'docker run --user 1000:1000 img lint'],
   ])('keeps the hook (%s)', async (_label, command) => {
     const settings = JSON.parse(await exportSettings(hookSettings(command))) as {
       hooks: { PreToolUse: Array<{ hooks: Array<{ command: string }> }> };
