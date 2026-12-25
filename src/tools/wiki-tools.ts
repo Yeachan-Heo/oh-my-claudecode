@@ -19,6 +19,7 @@ import {
 } from '../hooks/wiki/index.js';
 import { ingestKnowledge } from '../hooks/wiki/ingest.js';
 import { guardLine, judgeMemoryWrite, settleWikiWrite } from '../lib/memory-guard/guard.js';
+import { maskForStorage } from '../../scripts/lib/tool-output-redact.mjs';
 import { memoryGuardEnabled } from '../lib/memory-guard/config.js';
 import { memoryRootOf } from '../hooks/project-memory/root.js';
 import { wikiIdOf } from '../lib/memory-guard/items.js';
@@ -170,7 +171,7 @@ export const wikiIngestTool: ToolDefinition<{
       const decision = memoryRoot === null ? null : await judgeMemoryWrite(root, memoryRoot, {
         kind: 'wiki',
         title: args.title,
-        text: args.content,
+        text: maskForStorage(args.content),
         tags: args.tags,
         category: args.category,
         aliases: args.aliases,
@@ -178,7 +179,7 @@ export const wikiIngestTool: ToolDefinition<{
       }, undefined, wikiIdOf(resolvePageFilename(root, args.title)));
       const result = ingestKnowledge(root, {
         title: args.title,
-        content: args.content,
+        content: maskForStorage(args.content),
         tags: args.tags,
         category: args.category as WikiCategory,
         sources: args.sources,
@@ -540,7 +541,7 @@ export const wikiAddTool: ToolDefinition<{
       const decision = memoryRoot === null ? null : await judgeMemoryWrite(root, memoryRoot, {
         kind: 'wiki',
         title: args.title,
-        text: args.content,
+        text: maskForStorage(args.content),
         tags: args.tags || [],
         category: args.category || 'reference',
         aliases: args.aliases,
@@ -548,7 +549,7 @@ export const wikiAddTool: ToolDefinition<{
       // Delegate to ingest for consistent page creation
       const result = ingestKnowledge(root, {
         title: args.title,
-        content: args.content,
+        content: maskForStorage(args.content),
         tags: args.tags || [],
         category: (args.category || 'reference') as WikiCategory,
         aliases: args.aliases,

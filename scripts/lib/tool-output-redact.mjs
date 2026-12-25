@@ -20,6 +20,15 @@ export const WITHHELD_MARKER = `[output withheld: masking time budget (${REDACT_
 // credential found in it is reported instead.
 export const NO_REPLACE = new Set();
 
+/**
+ * The value a memory tool stores: masked with the tool-output profile, under the same switch (OMC_REDACT_TOOL_OUTPUT=0 turns it off).
+ * A masking that fails throws, so nothing is stored unmasked.
+ */
+export function maskForStorage(value) {
+  if (process.env.OMC_REDACT_TOOL_OUTPUT === '0') return value;
+  return redactToolResponse('memory-store', value).value;
+}
+
 const SEGMENT_CHARS = 64 * 1024;
 
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
