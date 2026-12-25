@@ -33,7 +33,6 @@ describe('global OMC state root parity (hook .mjs vs src/utils/paths.ts)', () =>
       stubEnvFor(env);
 
       expect(getHookStateRoot()).toBe(getGlobalOmcStateRoot());
-      expect(getHookStatePath('star-reminder.json')).toBe(getGlobalOmcStatePath('star-reminder.json'));
     });
   }
 
@@ -59,7 +58,6 @@ describe('global OMC state root parity (hook .mjs vs src/utils/paths.ts)', () =>
     it('takes the home directory the way the TS resolver does, USERPROFILE first on win32', () => {
       stubEnvFor({ HOME: home, USERPROFILE: omcHome });
       expect(getHookStateRoot()).toBe(getGlobalOmcStateRoot());
-      expect(getHookStatePath('star-reminder.json')).toBe(getGlobalOmcStatePath('star-reminder.json'));
     });
 
     it('matches the TS resolver for OMC_HOME with surrounding whitespace', () => {
@@ -75,7 +73,6 @@ describe('global OMC state root parity (hook .mjs vs src/utils/paths.ts)', () =>
 
     stubEnvFor({ HOME: home, OMC_HOME: omcHome });
     expect(getHookStateRoot()).toBe(join(omcHome, 'state'));
-    expect(getHookStatePath('star-reminder.json')).toBe(join(omcHome, 'state', 'star-reminder.json'));
 
     stubEnvFor({ HOME: home, XDG_STATE_HOME: xdgState });
     expect(getHookStateRoot()).toBe(join(xdgState, 'omc'));

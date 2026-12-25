@@ -29,11 +29,11 @@ This guide covers migrations from v4.x onward. Find your current version below.
 
 ## Removed CLI Commands
 
-These commands are removed. Typing one prints a single line with its replacement and exits with code 1. Nothing on disk is deleted by the removal.
+These commands are removed. Typing one prints a single line with its replacement and exits with code 1. Nothing on disk is deleted by the removal. `omc teleport` is not removed yet: it still works, prints a notice on stderr, and is removed in the next major release.
 
 | Removed | Replacement |
 | --- | --- |
-| `omc teleport` (with `list` and `remove`) | `claude --worktree "#123"` or `claude --worktree <name>`. For `node_modules` in the new worktree, set `worktree.symlinkDirectories`. |
+| `omc config-star-reminder on` or `off` | none: the star request is removed. The `starReminder` key in `.omc-config.json` is ignored and can be deleted. |
 | `omc gui` (`gui install`) | add the server with `claude mcp add` (command `qwen-cua-driver mcp`, env `CUA_DRIVER_PERMISSION_MODE=standard`); remove it with `claude mcp remove` |
 | `omc sparkshell` (needed `OMC_SPARKSHELL=1`) | run the command with plain Bash; Claude Code saves long output to a file and shows a preview |
 
