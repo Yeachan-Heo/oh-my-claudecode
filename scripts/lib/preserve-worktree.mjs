@@ -298,19 +298,21 @@ export function unquoteGitPath(text) {
 
 // Lists of paths the clean would remove, as git clean -n prints them, without the paths under .omc (the OMC state of the work tree).
 // The clean runs in dir, so git names its paths relative to dir: the prefix of dir (its path in the work tree) makes them paths of the tree.
-// The listing reads the clean's arguments one by one, as git's parse-options does: long options by unambiguous prefix, --no- negation
-// and --end-of-options included. Only d, x, X, the exclude patterns, the pathspecs and the force count reach the listing; q, n, i,
+// The listing reads the clean's arguments one by one, as git's parse-options does: --end-of-options by its exact name, the other long
+// options by unambiguous prefix, --no- negation included. Only d, x, X, the exclude patterns, the pathspecs and the force count reach the listing; q, n, i,
 // --quiet, --dry-run, --interactive and their --no- forms are dropped, and --dry-run comes first, so no argument can turn the listing
 // into a removal. Two or more forces go in as -ff: git then removes nested repositories too. An unknown or ambiguous option, or a
 // value-taking option without its value, throws: the snapshot is then incomplete.
 const CLEAN_LONG_OPTIONS = [
-  'quiet', 'dry-run', 'force', 'interactive', 'exclude', 'end-of-options',
+  'quiet', 'dry-run', 'force', 'interactive', 'exclude',
   'no-quiet', 'no-dry-run', 'no-force', 'no-interactive',
 ];
 const DROPPED_CLEAN_SHORTS = new Set(['n', 'i', 'q']);
 
-// Resolves a long option (with its leading --) to the git clean option it names, by unambiguous prefix.
+// Resolves a long option (with its leading --) to the git clean option it names: --end-of-options by its exact name, the others by
+// unambiguous prefix. end-of-options is not in CLEAN_LONG_OPTIONS, so no prefix such as --e resolves to it.
 function cleanLongOption(name) {
+  if (name === '--end-of-options') return 'end-of-options';
   const matches = CLEAN_LONG_OPTIONS.filter((option) => option.startsWith(name.slice(2)));
   if (matches.length !== 1) throw new Error(`${matches.length === 0 ? 'unknown' : 'ambiguous'} git clean option ${name}`);
   return matches[0];

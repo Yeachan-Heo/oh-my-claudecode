@@ -110,6 +110,8 @@ describe('git clean arguments in the snapshot', () => {
     [['--f', '-d'], ['a.txt', 'dir/b.txt'], ['sub/x.txt']],
     [['-fd', '--exc=a.log'], ['a.txt', 'dir/b.txt'], ['a.log']],
     [['-fd', '--exc', 'a.log'], ['a.txt', 'dir/b.txt'], ['a.log']],
+    [['-fd', '--e=a.log'], ['a.txt', 'dir/b.txt'], ['a.log']],
+    [['-fd', '--e', 'a.log'], ['a.txt', 'dir/b.txt'], ['a.log']],
     [['-fd', '--quiet'], ['a.txt', 'a.log', 'dir/b.txt'], []],
     [['-d', '--no-quiet', '-f'], ['a.txt', 'dir/b.txt'], ['sub/x.txt']],
     [['-fd', '--end-of-options', 'sub'], [], ['a.txt']],
