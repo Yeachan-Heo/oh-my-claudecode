@@ -2542,6 +2542,18 @@ describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', ()
     expect(result.stderr).toContain('git reset --hard');
   });
 
+  it('refuses a git clean that echo pipes into a shell when the snapshot of the clean of the line is complete', async () => {
+    const repo = dirtyRepo();
+    const result = await runHook(
+      "git clean -fd; echo 'git clean -fdx' | sh",
+      { OMC_GIT_GUARDRAILS: '0', OMC_PRESERVE_DIRTY: 'require' },
+      repo,
+    );
+
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('git clean -f');
+  });
+
   it('copies the work tree that git worktree remove --force deletes, not the directory it runs in', async () => {
     const repo = dirtyRepo();
     const wt = join(repo, 'wt');

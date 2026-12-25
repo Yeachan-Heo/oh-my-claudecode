@@ -106,8 +106,6 @@ const MAX_SHELL_TEXTS = 150_000;
 // The cap on the words a pass copies while it scans a command's tail (a word after find or strace that names git or a shell copies the words after it).
 const MAX_SCAN_WORK = 10_000_000;
 let activeBudget = null;
-// The labels that the second detector must not report again: those the first one already found on the line (see destructiveCommandTargets).
-let excludedLabels = new Set();
 function freshBudget() {
   return { remaining: MAX_SHELL_TEXT, texts: MAX_SHELL_TEXTS, scan: MAX_SCAN_WORK };
 }
@@ -1634,6 +1632,8 @@ function destructiveCommandTargets(command, cwd) {
     let location = { dir: cwd, uncertain: false };
     let oversized = false;
     const targets = [];
+    // The commands of the line that the first detector counted, by their words: the second detector does not count them again.
+    const counted = new Set();
     for (let index = 0; index < commands.length; index += 1) {
       const own = ownAssigned(commands[index], assigned);
       for (const tokens of expandGitAliases(commands[index], own)) {
@@ -1647,6 +1647,7 @@ function destructiveCommandTargets(command, cwd) {
         // A hook-bypass label is decided by the second detector alone (parsedDestructiveLabel, the fallback below). The splitter may cut a commit
         // message at an apostrophe, so the search goes on: a destructive command later in the same line still blocks.
         if (label && !HOOK_LABELS.has(label)) {
+          if (index < topLevel) counted.add(JSON.stringify(tokens));
           targets.push(
             index < topLevel
               ? destructiveTarget(label, tokens, location)
@@ -1663,17 +1664,14 @@ function destructiveCommandTargets(command, cwd) {
     // is read once for each set of variables it inherits, and each reading is charged to the text budget (see parsedDestructiveLabel).
     // Every label the second detector finds that the first one did not is one more target of the line: a here-string or a pipe into a shell
     // can hold a destructive command beside one the first detector reads.
-    const previousExcluded = excludedLabels;
-    excludedLabels = new Set(targets.map((target) => target.label));
-    try {
-      for (;;) {
-        const label = parsedDestructiveLabel(command, new Set(), assigned, true);
-        if (label === null || excludedLabels.has(label)) break;
-        excludedLabels.add(label);
-        targets.push({ label, dir: cwd, gitArgs: null, targetUncertain: true });
-      }
-    } finally {
-      excludedLabels = previousExcluded;
+    for (;;) {
+      const scan = { counted, key: null };
+      const label = parsedDestructiveLabel(command, new Set(), assigned, true, scan);
+      if (label === null) break;
+      targets.push({ label, dir: cwd, gitArgs: null, targetUncertain: true });
+      // A label that is not a command of the line itself (a here-string, a shell text) has no key: the search ends with it.
+      if (scan.key === null) break;
+      counted.add(scan.key);
     }
     return targets;
   } finally {
@@ -2753,7 +2751,8 @@ function listBodies(source, lists, docAt) {
 }
 
 // topLevel: the command is the command line itself (see destructiveLabel): its pushes may be exempt under the team PR flow.
-function parsedDestructiveLabel(command, seen = new Set(), inherited = new Map(), topLevel = false) {
+// scan (destructiveCommandTargets): the commands whose words it skips, and the key of the command of a label it returns (scan.key).
+function parsedDestructiveLabel(command, seen = new Set(), inherited = new Map(), topLevel = false, scan = null) {
   // A text is read once for each set of inherited assignments: under other assignments the same text may run another alias.
   const key = JSON.stringify([command, [...inherited]]);
   if (seen.has(key)) return null;
@@ -2769,7 +2768,10 @@ function parsedDestructiveLabel(command, seen = new Set(), inherited = new Map()
     const own = ownAssigned(subcommand, assigned);
     for (const words of expandGitAliases(subcommand, own)) {
       const label = destructiveLabel(words, own, topLevel && words === subcommand);
-      if (label && !excludedLabels.has(label)) return label;
+      if (label && !scan?.counted.has(JSON.stringify(words))) {
+        if (scan) scan.key = JSON.stringify(words);
+        return label;
+      }
       const nestedCommand = shellCommand(words);
       if (nestedCommand !== null) {
         // The text of an alias is read through aliasTextLabel, which counts the depth of the chain.

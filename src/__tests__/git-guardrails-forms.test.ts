@@ -55,6 +55,7 @@ describe('git guardrails: destructive forms missing from the block list', () => 
     ['worktree remove --force', 'git worktree remove --force ../wt'],
     ['branch -f', 'git branch -f main HEAD~1'],
     ['branch -M', 'git branch -M renamed'],
+    ['a here-string branch -f after a branch -f that is not refused', "git branch -f fresh; bash <<< 'git branch -f main HEAD~3'"],
     ['group of echo before a pipe', "(echo 'git reset --hard'; echo ok) | sh"],
     ['brace group of echo before a pipe', "{ echo 'git reset --hard'; echo ok; } | sh"],
     ['branch -f with a partial substitution', 'git branch -f "backup-$(date +%F)" HEAD~1'],
