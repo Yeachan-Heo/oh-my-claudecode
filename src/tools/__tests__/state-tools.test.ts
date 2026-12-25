@@ -530,6 +530,32 @@ describe('state-tools', () => {
       expect(result.content[0].text).toContain(`"sessionId": "${sessionId}"`);
     });
 
+    it('keeps the prompt, counters and start time of an active mode on a partial update (D066-N1)', async () => {
+      const sessionId = 'state-write-keeps-mode';
+      await stateWriteTool.handler({
+        mode: 'ralph',
+        active: true,
+        session_id: sessionId,
+        state: { prompt: 'port the parser', iteration: 3 },
+        workingDirectory: TEST_DIR,
+      });
+      await stateWriteTool.handler({
+        mode: 'ralph',
+        active: true,
+        session_id: sessionId,
+        current_phase: 'verify',
+        workingDirectory: TEST_DIR,
+      });
+
+      const read = await stateReadTool.handler({ mode: 'ralph', session_id: sessionId, workingDirectory: TEST_DIR });
+      const text = read.content[0].text;
+      expect(text).toContain('"session_id": "state-write-keeps-mode"');
+      expect(text).toContain('"prompt": "port the parser"');
+      expect(text).toContain('"iteration": 3');
+      expect(text).toContain('"current_phase": "verify"');
+      expect(text).toContain('"started_at"');
+    });
+
     it('preserves Team resume fields during an intentional partial update', async () => {
       const sessionId = 'team-resume-proof';
       await withIsolatedStateDir(async () => {

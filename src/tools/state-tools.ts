@@ -1373,6 +1373,8 @@ export const stateWriteTool: ToolDefinition<{
       if (started_at !== undefined) builtState.started_at = started_at;
       if (completed_at !== undefined) builtState.completed_at = completed_at;
       if (error !== undefined) builtState.error = error;
+      // The Stop hook reads the owner of an active mode from the file itself, so the session id is stored with the state (D066-N1).
+      if (sessionId) builtState.session_id = sessionId;
 
       // Merge custom state fields (explicit params take precedence)
       if (state) {
@@ -1490,7 +1492,11 @@ export const stateWriteTool: ToolDefinition<{
         const result = writeStateFileLockedCreateIf(
           statePath,
           (current) => !sessionId || !current || canClearStateForSession(current, sessionId),
-          () => stateWithMeta,
+          (current) => {
+            // An update keeps what the call does not name (counters, prompt, start time); the Stop hook needs the start time (D066-N1).
+            writtenState = { ...(current ?? {}), ...stateWithMeta, started_at: stateWithMeta.started_at ?? current?.started_at ?? new Date().toISOString() };
+            return writtenState;
+          },
         );
         if (result !== 'written') {
           throw new Error(result === 'failed'
