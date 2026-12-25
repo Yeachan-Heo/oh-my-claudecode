@@ -1560,7 +1560,8 @@ export async function invokeDirectMailboxEffect(
     }
   }
   // A cmux or herdr leader that runs a task is not interrupted by a message.
-  // not_attempted keeps the message pending, so the caller retries it.
+  // not_attempted keeps the request pending with leader_busy. The next
+  // notification to this leader sends it again (mcp-comm queueDirectMailboxMessage).
   if (
     target.recipientRole === "leader" &&
     target.provider !== "tmux" &&
