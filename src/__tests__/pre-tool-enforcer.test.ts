@@ -3897,8 +3897,8 @@ describe('pre-tool-enforcer observation timeline in the read gate (OMC_READ_GATE
 });
 
 // A Skill call writes skill-active-state.json only for a skill with protection, and the Stop hook blocks only on that file.
-// The retired-name stubs keep no state, so their calls must write nothing.
-describe('pre-tool-enforcer Skill activation for the retired-name stubs', () => {
+// Retired names keep no state, so their calls must write nothing.
+describe('pre-tool-enforcer Skill activation for retired names', () => {
   function stateFilesUnder(dir: string): string[] {
     return readdirSync(dir, { recursive: true, encoding: 'utf-8' }).filter((entry) => entry.endsWith('skill-active-state.json'));
   }
@@ -3927,7 +3927,7 @@ describe('pre-tool-enforcer Skill activation for the retired-name stubs', () => 
   });
 
   it.each(['ultrawork', 'ultraqa', 'sciomc', 'writer-memory', 'ccg', 'deep-dive', 'learner', 'mcp-setup', 'merge-readiness', 'omc-reference', 'omc-teams'])(
-    'the %s stub writes no active state',
+    'retired %s writes no active state',
     (name) => {
       expect(stateFilesUnder(activateSkill(`oh-my-claudecode:${name}`))).toEqual([]);
     },

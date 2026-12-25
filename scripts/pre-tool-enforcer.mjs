@@ -2694,7 +2694,7 @@ const SKILL_PROTECTION_MAP = {
   'deep-interview': 'heavy',
   review: 'medium', 'external-context': 'medium',
   'ai-slop-cleaner': 'medium',
-  // The retired-name stubs (sciomc, learner, mcp-setup, writer-memory, ...) are absent on purpose: they keep no state.
+  // Retired names (sciomc, learner, mcp-setup, writer-memory, ...) are absent on purpose: they have no skill and keep no state.
   'omc-setup': 'medium',
   setup: 'medium',        // alias for omc-setup
   'project-session-manager': 'medium',
