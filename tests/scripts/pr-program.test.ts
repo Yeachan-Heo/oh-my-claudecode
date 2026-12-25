@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const SKILL_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'skills', 'pr-program');
+const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+const SKILL_DIR = join(REPO_ROOT, 'skills', 'pr-program');
 const GH_FIELDS = 'number,title,state,isDraft,baseRefName,headRefOid,reviewDecision,statusCheckRollup,updatedAt,url';
 const REPO = 'octo/app';
 const NOW = new Date('2026-12-18T10:00:00Z');
@@ -316,11 +317,12 @@ describe('pr-program monitor-state', () => {
     return root;
   }
 
-  function runMonitor(root: string, current: string, extra: string[] = []) {
+  // OMC_STATE_DIR and CLAUDE_PLUGIN_ROOT are cleared so the host environment cannot change where state goes.
+  function runMonitor(root: string, current: string, extra: string[] = [], env: Record<string, string> = {}) {
     return spawnSync(
       process.execPath,
       [join(SKILL_DIR, 'scripts', 'monitor-state.mjs'), '--root', root, '--id', 'demo', '--current', current, ...extra],
-      { encoding: 'utf8' },
+      { encoding: 'utf8', env: { ...process.env, OMC_STATE_DIR: '', CLAUDE_PLUGIN_ROOT: '', ...env } },
     );
   }
 
@@ -330,6 +332,59 @@ describe('pr-program monitor-state', () => {
 
     await expect(recordRun({ root, id: 'demo', current: snapshot([snapshotRow(7)]), now: NOW })).rejects.toThrow('not_ignored');
     expect(existsSync(join(root, '.omc'))).toBe(false);
+  });
+
+  it('writes program state under OMC_STATE_DIR when that directory is outside every git repository', () => {
+    const root = gitRoot(null);
+    const stateHome = mkdtempSync(join(tmpdir(), 'omc-pr-program-state-'));
+    roots.push(stateHome);
+    const current = join(root, 'current.json');
+    writeFileSync(current, JSON.stringify(snapshot([snapshotRow(7)])));
+
+    const result = runMonitor(root, current, [], { OMC_STATE_DIR: stateHome });
+
+    expect(result.status).toBe(0);
+    const [omcRoot] = readdirSync(stateHome);
+    expect(existsSync(join(stateHome, omcRoot, 'state', 'pr-program', 'demo', 'monitor.json'))).toBe(true);
+  });
+
+  it('writes program state under ~/.omc when the --root directory is not in a git repository', () => {
+    const home = mkdtempSync(join(tmpdir(), 'omc-pr-program-home-'));
+    roots.push(home);
+    const plain = mkdtempSync(join(tmpdir(), 'omc-pr-program-plain-'));
+    roots.push(plain);
+    const current = join(plain, 'current.json');
+    writeFileSync(current, JSON.stringify(snapshot([snapshotRow(7)])));
+
+    const result = runMonitor(plain, current, [], { HOME: home, USERPROFILE: home });
+
+    expect(result.status).toBe(0);
+    expect(existsSync(join(home, '.omc', 'state', 'pr-program', 'demo', 'monitor.json'))).toBe(true);
+  });
+
+  it('writes under OMC_STATE_DIR inside a repository that ignores the state directory', () => {
+    const root = gitRoot('omc-state/\n');
+    const current = join(root, 'current.json');
+    writeFileSync(current, JSON.stringify(snapshot([snapshotRow(7)])));
+
+    const result = runMonitor(root, current, [], { OMC_STATE_DIR: join(root, 'omc-state') });
+
+    expect(result.status).toBe(0);
+    const [omcRoot] = readdirSync(join(root, 'omc-state'));
+    expect(existsSync(join(root, 'omc-state', omcRoot, 'state', 'pr-program', 'demo', 'monitor.json'))).toBe(true);
+  });
+
+  it('still refuses program state under OMC_STATE_DIR inside a repository that does not ignore it', () => {
+    const root = gitRoot(null);
+    const current = join(root, 'current.json');
+    writeFileSync(current, JSON.stringify(snapshot([snapshotRow(7)])));
+
+    const result = runMonitor(root, current, [], { OMC_STATE_DIR: join(root, 'omc-state') });
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('not_ignored');
+    expect(result.stderr).toContain(join(root, 'omc-state'));
+    expect(existsSync(join(root, 'omc-state'))).toBe(false);
   });
 
   it('prints the state directory that the run writes to', () => {
@@ -410,8 +465,35 @@ describe('pr-program skill text', () => {
   const skillText = readFileSync(join(SKILL_DIR, 'SKILL.md'), 'utf8');
 
   it('prints a /loop prompt that re-reads the installed SKILL.md', () => {
-    expect(skillText).toContain('${CLAUDE_SKILL_DIR}/SKILL.md');
+    expect(skillText).toContain('<skill>/SKILL.md');
     expect(skillText).toContain('/loop');
+  });
+
+  it('uses ${CLAUDE_SKILL_DIR} only in the locate line', () => {
+    const hits = skillText.split('\n').filter((line) => line.includes('${CLAUDE_SKILL_DIR}'));
+    expect(hits).toHaveLength(1);
+    expect(hits[0]).toContain('for H in "${CLAUDE_SKILL_DIR}"');
+  });
+
+  it('runs its documented commands when the host leaves ${CLAUDE_SKILL_DIR} unsubstituted', () => {
+    const locate = skillText.match(/```bash\n\s*(for H in [^\n]*)\n\s*```/)?.[1];
+    expect(locate).toBeDefined();
+    const root = mkdtempSync(join(tmpdir(), 'omc-pr-program-skill-'));
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: root });
+      writeFileSync(join(root, '.gitignore'), '.omc/\n');
+      const env: NodeJS.ProcessEnv = { ...process.env, OMC_PLUGIN_ROOT: REPO_ROOT, OMC_STATE_DIR: '' };
+      delete env.CLAUDE_SKILL_DIR;
+      delete env.CLAUDE_PLUGIN_ROOT;
+      const script = `${locate}\n${JSON.stringify(process.execPath)} "$H/scripts/monitor-state.mjs" --root ${JSON.stringify(root)} --id demo --print-state-dir\n`;
+
+      const result = spawnSync('bash', ['-c', script], { encoding: 'utf8', env });
+
+      expect(result.status).toBe(0);
+      expect(result.stdout).toBe(`${SKILL_DIR}\n${join(realpathSync(root), '.omc', 'state', 'pr-program', 'demo')}\n`);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it('is manual-only', () => {

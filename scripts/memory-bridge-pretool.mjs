@@ -45,6 +45,7 @@ async function main() {
       claudeDir,
       rows,
       reference: eventsDbPath(omcRoot),
+      projectRoot: directory,
     });
     if (context) console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: context } }));
   } catch {

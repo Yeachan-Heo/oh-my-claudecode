@@ -22,6 +22,7 @@ export function fileObservationRows(args: {
   omcRoot: string;
   absolutePath: string;
   env?: NodeJS.ProcessEnv;
+  projectRoot?: string | null;
 }): HistoryRow[] | null;
 
 /** The timeline as text within `maxBytes`, or null when no row fits. */

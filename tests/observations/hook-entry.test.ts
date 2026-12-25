@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { startObserverInBackground } from '../../scripts/lib/observer-launch.mjs';
-import { closeEvents, eventsDbPath, insertObservation, memRowId, openEvents, pendingEvents } from '../../scripts/lib/observation-store.mjs';
+import { closeEvents, eventsDbPath, insertObservation, openEvents, pendingEvents, projectMemRowId } from '../../scripts/lib/observation-store.mjs';
 import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 
 // The hook scripts run as real processes, with a payload on stdin and the environment of the test: the sandbox home and
@@ -126,7 +126,7 @@ describe('observation hooks as processes', () => {
     });
 
     expect(out).toContain('[OBSERVATION INDEX]');
-    expect(out).toContain(`${memRowId('observation', eventsDbPath(omcRoot), id)} | `);
+    expect(out).toContain(`${projectMemRowId(proj, 'observation', eventsDbPath(omcRoot), id)} | `);
     expect(out).toContain('auth token rotation');
   });
 

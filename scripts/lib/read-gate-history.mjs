@@ -10,7 +10,7 @@ import { Buffer } from 'node:buffer';
 import { performance } from 'node:perf_hooks';
 import { mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { closeEvents, eventsDbPath, memRowId, observationRowsForFile, observationsOn, openEvents } from './observation-store.mjs';
+import { closeEvents, eventsDbPath, memRowId, observationRowsForFile, observationsOn, openEvents, projectMemRowId } from './observation-store.mjs';
 
 export const HISTORY_ROWS = 15;
 export const HISTORY_BUDGET_MS = 300;
@@ -34,9 +34,10 @@ export function readGateHistoryOn(env = process.env) {
 /**
  * The observations of one file, newest first, as `{ id, ts, type, title }`; `id` is the mem id that mem_get reads. Null when
  * the timeline is off, the store is missing or unusable, the lookup takes longer than HISTORY_BUDGET_MS, there is no
- * observation of the file, or the file changed after its newest observation (the timeline would be out of date).
+ * observation of the file, or the file changed after its newest observation (the timeline would be out of date). `projectRoot`
+ * scopes the mem ids to one project.
  */
-export function fileObservationRows({ omcRoot, absolutePath, env = process.env }) {
+export function fileObservationRows({ omcRoot, absolutePath, env = process.env, projectRoot = null }) {
   if (!readGateHistoryOn(env)) return null;
   let file;
   let mtimeMs;
@@ -57,7 +58,9 @@ export function fileObservationRows({ omcRoot, absolutePath, env = process.env }
     if (rows.length === 0 || mtimeMs > rows[0].ts) return null;
     const reference = eventsDbPath(omcRoot);
     return rows.map((row) => ({
-      id: memRowId('observation', reference, row.id),
+      id: projectRoot
+        ? projectMemRowId(projectRoot, 'observation', reference, row.id)
+        : memRowId('observation', reference, row.id),
       ts: row.ts,
       type: row.type,
       title: row.title,

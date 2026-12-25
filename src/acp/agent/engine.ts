@@ -4,24 +4,46 @@
  * SDK messages become AgentEvents for the turn that is running; the protocol layers (ACP, HTTP)
  * only translate those events.
  */
-import {
-  type McpServerConfig,
-  type Options,
-  type PermissionMode,
-  type PermissionResult,
-  type Query,
-  query,
-  type SDKUserMessage,
+import type {
+  McpServerConfig,
+  Options,
+  PermissionMode,
+  PermissionResult,
+  Query,
+  SDKUserMessage,
 } from '@anthropic-ai/claude-agent-sdk';
-import { createOmcSession } from '../../index.js';
 import { AcpError } from '../jsonrpc.js';
+import type { ReadEditorFile } from './editor.js';
+import { omcPluginRoot } from './plugin-root.js';
+import type { SessionProfile } from './profile.js';
+
+/**
+ * The SDK and the OMC session factory load when a session starts, not when this module does. bridge/cli.cjs reaches this
+ * module through `omc acp agent` and `omc serve`; a static import here would put the SDK's require() into the bundle.
+ */
+interface SessionDeps {
+  sdk: typeof import('@anthropic-ai/claude-agent-sdk');
+  createOmcSession: typeof import('../../index.js').createOmcSession;
+  createOmcToolsServer: typeof import('../../index.js').createOmcToolsServer;
+  EDITOR_SERVER: typeof import('./editor.js').EDITOR_SERVER;
+  editorServer: typeof import('./editor.js').editorServer;
+}
+
+async function loadSessionDeps(): Promise<SessionDeps> {
+  const sdk = await import('@anthropic-ai/claude-agent-sdk');
+  const { createOmcSession, createOmcToolsServer } = await import('../../index.js');
+  const { EDITOR_SERVER, editorServer } = await import('./editor.js');
+  return { sdk, createOmcSession, createOmcToolsServer, EDITOR_SERVER, editorServer };
+}
 
 export type StopReason = 'end_turn' | 'cancelled' | 'max_turn_requests';
 
+/** A steered text the turn ended before the SDK received it, reported once for each, before the turn's final event. */
 export type AgentEvent =
   | { type: 'text'; text: string }
   | { type: 'tool_call'; id: string; name: string; input: unknown }
-  | { type: 'tool_call_update'; id: string; status: 'completed' | 'failed'; output?: string };
+  | { type: 'tool_call_update'; id: string; status: 'completed' | 'failed'; output?: string }
+  | { type: 'steer_dropped'; text: string };
 
 export interface PermissionRequest {
   toolUseId: string;
@@ -37,22 +59,30 @@ export interface TurnHandlers {
 
 export interface AgentSessionOptions {
   cwd: string;
-  /** Claude session id to continue (session/load). */
+  /** Claude session id to continue (session/load, session/resume, session/fork). */
   resume?: string;
+  /** With resume: start a new Claude session from the resumed one instead of continuing it (session/fork). */
+  forkSession?: boolean;
   mcpServers?: Record<string, McpServerConfig>;
   /** Called once the SDK reports the Claude session id of this conversation. */
   onSessionId?: (sessionId: string) => void;
+  /** Called with the slash command names the SDK reports at startup (system/init). */
+  onCommands?: (names: string[]) => void;
+  /** Reads a file as the editor shows it. Given only when the client can read files (editor_read). */
+  readEditorFile?: ReadEditorFile;
+  /** Model, permission mode and role of the session, from `omc acp agent --profile`. Unset fields keep the defaults. */
+  profile?: SessionProfile;
 }
 
-/** Built-in tools that only read. The SDK runs a tool in allowedTools without asking the client. */
-const READ_TOOLS = new Set(['Read', 'Glob', 'Grep', 'WebSearch', 'WebFetch', 'TodoWrite']);
-
 /**
- * Keeps the reads and the external MCP servers pre-approved. Bash, Edit, Write, Task and every OMC tool (several write
- * files or run code) are left out, so they reach canUseTool and the client decides.
+ * Built-in tools that only read. The SDK runs a tool listed in allowedTools without asking the client, so this set is the
+ * whole pre-approval. WebSearch, WebFetch, TodoWrite, external MCP tools, Bash, Edit, Write, Task and every OMC tool go
+ * through canUseTool and the client decides.
  */
+const READ_TOOLS = new Set(['Read', 'Glob', 'Grep']);
+
 function preApprovedTools(allowedTools: string[] = []): string[] {
-  return allowedTools.filter(tool => READ_TOOLS.has(tool) || (tool.startsWith('mcp__') && !tool.startsWith('mcp__t__')));
+  return allowedTools.filter(tool => READ_TOOLS.has(tool));
 }
 
 interface Turn {
@@ -67,16 +97,31 @@ export class AgentSession {
   private readonly queue = new PromptQueue();
   private readonly query: Query;
   private readonly onSessionId: ((sessionId: string) => void) | undefined;
+  private readonly onCommands: ((names: string[]) => void) | undefined;
   private turn: Turn | undefined;
   private cancelling = false;
-  /** User messages sent to the SDK whose result has not arrived: the prompt plus each steer. */
+  /** User messages sent to the SDK whose result has not arrived: the prompt, or the message being answered. */
   private pendingResults = 0;
+  /** Steered texts not yet sent to the SDK, in order. Each goes out after the result of the message before it. */
+  private readonly steers: string[] = [];
   private ended: Error | undefined;
   private sdkSessionId: string | undefined;
 
-  constructor(options: AgentSessionOptions) {
+  /** Loads the SDK and the session factory, then starts the conversation. */
+  static async start(options: AgentSessionOptions): Promise<AgentSession> {
+    return new AgentSession(options, await loadSessionDeps());
+  }
+
+  private constructor(options: AgentSessionOptions, deps: SessionDeps) {
     this.onSessionId = options.onSessionId;
-    const base = createOmcSession({ workingDirectory: options.cwd }).queryOptions.options;
+    this.onCommands = options.onCommands;
+    const base = deps.createOmcSession({ workingDirectory: options.cwd }).queryOptions.options;
+    // The SDK connects a server to the query that uses it, and a connect() replaces the previous transport. A server
+    // shared by two sessions in one directory would send one session's tool results over the other's channel, so each
+    // conversation owns its tool server.
+    const tools = { t: deps.createOmcToolsServer({ workingDirectory: base.cwd }) };
+    const profile = options.profile ?? {};
+    const editor = options.readEditorFile === undefined ? {} : { [deps.EDITOR_SERVER]: deps.editorServer(deps.sdk, options.readEditorFile) };
     const sdkOptions = {
       ...base,
       allowedTools: preApprovedTools(base.allowedTools),
@@ -84,10 +129,16 @@ export class AgentSession {
       includePartialMessages: true,
       canUseTool: (toolName: string, input: Block, extra: { toolUseID: string }) =>
         this.permit(toolName, input, extra.toolUseID),
-      mcpServers: { ...base.mcpServers, ...options.mcpServers },
+      mcpServers: { ...base.mcpServers, ...tools, ...editor, ...options.mcpServers },
+      // createOmcSession() does not load the plugin; without it the session has no OMC hooks or skills.
+      plugins: [{ type: 'local', path: omcPluginRoot() }],
       ...(options.resume !== undefined ? { resume: options.resume } : {}),
+      ...(options.forkSession === true ? { forkSession: true } : {}),
+      ...(profile.model !== undefined ? { model: profile.model } : {}),
+      ...(profile.permissionMode !== undefined ? { permissionMode: profile.permissionMode } : {}),
+      ...(profile.rolePrompt !== undefined ? { systemPrompt: `${base.systemPrompt}\n\n## Role\n\n${profile.rolePrompt}` } : {}),
     } as Options;
-    this.query = query({ prompt: this.queue, options: sdkOptions });
+    this.query = deps.sdk.query({ prompt: this.queue, options: sdkOptions });
     void this.pump();
   }
 
@@ -113,9 +164,18 @@ export class AgentSession {
     });
   }
 
-  /** Adds text to the running turn; the SDK reads it as the next user message. */
+  /**
+   * Adds text to the running turn. It is held until the result of the message before it: a message queued
+   * while a tool runs is folded into that turn by the SDK and gets no result of its own.
+   */
   steer(text: string): void {
     if (!this.turn) throw new AcpError('ACP_NOT_RUNNING', 'no prompt is running to steer');
+    this.steers.push(text);
+  }
+
+  private sendSteer(): void {
+    const text = this.steers.shift();
+    if (text === undefined) return;
     this.pendingResults += 1;
     this.queue.push(this.userMessage(text));
   }
@@ -135,6 +195,16 @@ export class AgentSession {
 
   async setMode(mode: PermissionMode): Promise<void> {
     await this.query.setPermissionMode(mode);
+  }
+
+  /** Selects the model for the following turns. */
+  async setModel(model: string): Promise<void> {
+    await this.query.setModel(model);
+  }
+
+  /** Sets the thinking budget in tokens; null restores the SDK default. */
+  async setThinkingTokens(tokens: number | null): Promise<void> {
+    await this.query.setMaxThinkingTokens(tokens);
   }
 
   /** Ends the input; the SDK closes the conversation once its turns finish. */
@@ -169,6 +239,12 @@ export class AgentSession {
     }
     const turn = this.turn;
     switch (message.type) {
+      case 'system': {
+        if (message.subtype === 'init' && Array.isArray(message.slash_commands)) {
+          this.onCommands?.(message.slash_commands.filter((name): name is string => typeof name === 'string'));
+        }
+        return;
+      }
       case 'stream_event': {
         const event = message.event as { type?: string; delta?: { type?: string; text?: unknown } } | undefined;
         if (turn && event?.type === 'content_block_delta' && event.delta?.type === 'text_delta' && typeof event.delta.text === 'string') {
@@ -197,9 +273,13 @@ export class AgentSession {
         }
         return;
       case 'result':
-        // One result comes per user message; an interrupted turn ends at its first result.
+        // One result comes per user message sent to the SDK. The turn ends at a result with no steer left to send.
         this.pendingResults = Math.max(0, this.pendingResults - 1);
-        if (this.pendingResults === 0 || this.cancelling) this.finishTurn(message);
+        if (this.cancelling || message.is_error === true || message.subtype !== 'success' || this.steers.length === 0) {
+          this.finishTurn(message);
+        } else {
+          this.sendSteer();
+        }
         return;
     }
   }
@@ -209,12 +289,21 @@ export class AgentSession {
     if (!turn) return;
     this.turn = undefined;
     this.pendingResults = 0;
+    this.reportDroppedSteers(turn);
     const cancelled = this.cancelling;
     this.cancelling = false;
     if (cancelled) turn.resolve('cancelled');
     else if (message.subtype === 'error_max_turns') turn.resolve('max_turn_requests');
-    else if (message.is_error === true) turn.reject(new AcpError('ACP_TURN_FAILED', `the turn failed: ${String(message.subtype)}`));
-    else turn.resolve('end_turn');
+    else if (message.is_error === true || message.subtype !== 'success') {
+      // An API error reports subtype "success" with the error text in result. Other failures report is_error false.
+      const text = typeof message.result === 'string' ? message.result : '';
+      turn.reject(new AcpError('ACP_TURN_FAILED', `the turn failed: ${text !== '' ? text : String(message.subtype)}`));
+    } else turn.resolve('end_turn');
+  }
+
+  /** Reports each steered text the SDK never received. Steers exist only while a turn runs, so the turn is the one that ends. */
+  private reportDroppedSteers(turn: Turn): void {
+    for (const text of this.steers.splice(0)) turn.handlers.onEvent({ type: 'steer_dropped', text });
   }
 
   private fail(error: Error): void {
@@ -224,6 +313,7 @@ export class AgentSession {
     if (!turn) return;
     this.turn = undefined;
     this.cancelling = false;
+    this.reportDroppedSteers(turn);
     turn.reject(error);
   }
 

@@ -1,6 +1,7 @@
-import { startSession, type StartedSession } from './start.js';
+import { resolve } from 'node:path';
+import { assertUnderRoots, startSession, type StartedSession } from './start.js';
 import { CoordinatorError } from './envelope.js';
-import { lastSeq } from './events.js';
+import { omcRootOf, resolveArtifactFile } from './artifacts.js';
 
 /**
  * Delegation: a session that plans a task or carries out a plan. Both are start_session with a fixed first prompt; the
@@ -14,8 +15,9 @@ function requireText(value: unknown, code: string, message: string): string {
 
 async function delegate(args: Record<string, unknown>, env: NodeJS.ProcessEnv, prompt: string): Promise<Record<string, unknown>> {
   const started: StartedSession = await startSession({ ...args, prompt }, env);
-  // A repeated idempotency key returns the earlier session: the log end is then after its turn, so no turn_id is given.
-  return { key: started.key, id: started.id, turn_id: started.replayed ? null : lastSeq(started.key), replayed: started.replayed, cwd: started.cwd };
+  // A new session has an empty log before its start, so every row is after 0. A repeated idempotency key returns the earlier
+  // session: its log end is then after its turn, so no after_seq is given.
+  return { key: started.key, id: started.id, after_seq: started.replayed ? null : 0, replayed: started.replayed, cwd: started.cwd };
 }
 
 export function delegatePlan(args: Record<string, unknown>, env: NodeJS.ProcessEnv): Promise<Record<string, unknown>> {
@@ -23,7 +25,13 @@ export function delegatePlan(args: Record<string, unknown>, env: NodeJS.ProcessE
   return delegate(args, env, `/oh-my-claudecode:ralplan ${task}`);
 }
 
-export function delegateExecute(args: Record<string, unknown>, env: NodeJS.ProcessEnv): Promise<Record<string, unknown>> {
+export async function delegateExecute(args: Record<string, unknown>, env: NodeJS.ProcessEnv): Promise<Record<string, unknown>> {
   const planPath = requireText(args.plan_path, 'plan_path_required', 'plan_path is required');
-  return delegate(args, env, `Carry out the plan in ${planPath}, step by step, and report what changed.`);
+  const cwd = resolve(requireText(args.cwd, 'cwd_required', 'cwd is required'));
+  // The roots are checked before the plan file is read: a cwd outside them is root_not_allowed, not a missing file.
+  assertUnderRoots(cwd, env);
+  // plan_path is relative to the artifacts or plans directory of the session's OMC root. The prompt names the file itself, so the
+  // session does not have to find it, and a missing file is refused before the start.
+  const plan = resolveArtifactFile(omcRootOf(cwd), planPath);
+  return delegate(args, env, `Carry out the plan in ${plan}, step by step, and report what changed.`);
 }

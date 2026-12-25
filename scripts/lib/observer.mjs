@@ -23,7 +23,6 @@ import {
   insertObservation,
   insertSummary,
   markEventsProcessed,
-  memRowId,
   observationRows,
   observationStoreUnavailableReason,
   observationsDir,
@@ -33,6 +32,8 @@ import {
   OBSERVER_LINE,
   pendingEvents,
   pendingSessions,
+  projectMemKind,
+  projectMemRowId,
   pruneProcessedEvents,
   summaryRows,
 } from './observation-store.mjs';
@@ -151,16 +152,16 @@ function logLine(dir, record) {
 }
 
 // Full text of the stored rows, as the index reads them. The reference is the events database: a rewrite replaces its rows.
-function indexRows(store, db, reference) {
-  upsert(store, 'observation', reference, observationRows(db, 100000).map((row) => ({
-    key: memRowId('observation', reference, row.id),
+function indexRows(store, db, reference, projectRoot) {
+  upsert(store, projectMemKind(projectRoot, 'observation'), reference, observationRows(db, 100000).map((row) => ({
+    key: projectMemRowId(projectRoot, 'observation', reference, row.id),
     pos: row.id,
     text: `${row.type}: ${row.title}\n${row.narrative}\nfiles: ${row.files}\nconcepts: ${row.concepts}`,
     created: row.ts,
     session: row.session,
   })));
-  upsert(store, 'summary', reference, summaryRows(db, 100000).map((row) => ({
-    key: memRowId('summary', reference, row.id),
+  upsert(store, projectMemKind(projectRoot, 'summary'), reference, summaryRows(db, 100000).map((row) => ({
+    key: projectMemRowId(projectRoot, 'summary', reference, row.id),
     pos: row.id,
     text: SUMMARY_FIELDS.map((name) => `${name}: ${row[name]}`).join('\n'),
     created: row.ts,
@@ -192,7 +193,7 @@ export async function runObserver({
     closeEvents(db);
     return { status: 'busy' };
   }
-  const store = openStore('mem', { stateRoot: omcRoot, retentionDays: null });
+  const store = openStore('mem-v2', { stateRoot: omcRoot, retentionDays: null });
   const report = { status: 'done', sessions: 0, batches: 0, calls: 0, observations: 0, summaries: 0 };
   const maxCalls = observerMaxCalls(env);
   const reference = eventsDbPath(omcRoot);
@@ -241,7 +242,7 @@ export async function runObserver({
         if (parsed.summaryStatus === 'missing_progress_content') {
           logLine(dir, { event: 'missing_progress_content', session, lastSummaryStored: false });
         }
-        if (store) indexRows(store, db, reference);
+        if (store) indexRows(store, db, reference, directory);
         report.batches += 1;
         report.observations += kept.length;
         if (parsed.summary) report.summaries += 1;

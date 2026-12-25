@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { createHash } from 'crypto';
-import { execFileSync, spawnSync } from 'child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { tmpdir } from 'os';
 import { delimiter, join, resolve } from 'path';
 import { fileURLToPath } from 'url';
@@ -10,14 +10,23 @@ import {
   MCP_HEALTH_MAX_AGE_MS,
   MCP_HEALTH_NOTICE_MAX_BYTES,
   MCP_HEALTH_REFRESH_INTERVAL_MS,
+  MCP_HEALTH_REFRESH_TIMEOUT_MS,
   mcpHealthNotice,
+  mcpListCommands,
   parseMcpList,
   readMcpHealth,
   refreshMcpHealth,
+  readRequiredServers,
   requiredMcpServers,
   toolSearchDisabled,
 } from '../../../scripts/lib/mcp-health.mjs';
 import type { McpHealthRecord, McpServerStatus } from '../../../scripts/lib/mcp-health.mjs';
+
+// spawnSync is a spy that calls the real function unless a test sets its implementation.
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  return { ...actual, spawnSync: vi.fn(actual.spawnSync) };
+});
 
 const NOW = Date.parse('2026-12-18T10:00:00.000Z');
 const HOUR_MS = 60 * 60 * 1000;
@@ -46,6 +55,24 @@ describe('parseMcpList', () => {
       { name: 'off', status: 'disabled' },
       { name: 'managed', status: 'blocked' },
       { name: 'plugin:tools:docs', status: 'connected' },
+    ]);
+  });
+
+  it('reads a claude.ai connector whose name holds spaces', () => {
+    expect(parseMcpList('claude.ai Google Drive: https://drivemcp.googleapis.com/mcp/v1 - ✔ Connected')).toEqual([
+      { name: 'claude.ai Google Drive', status: 'connected' },
+    ]);
+  });
+
+  it('reads a connected server without tools as failed, and the not-configured and not-checked rows', () => {
+    expect(parseMcpList([
+      'gh: npx -y gh-server - ! Connected · tools fetch failed',
+      'docs: npx -y docs-server - Not configured',
+      'notes: npx -y notes-server - Not checked (folder not trusted; run `claude` here)',
+    ].join('\n'))).toEqual([
+      { name: 'gh', status: 'failed' },
+      { name: 'docs', status: 'not-configured' },
+      { name: 'notes', status: 'not-checked' },
     ]);
   });
 
@@ -154,6 +181,21 @@ describe('refreshMcpHealth', () => {
     expect(readFileSync(cwdFile, 'utf-8').trim()).toBe(realpathSync(project));
   });
 
+  it('keys the record and runs claude in the subdirectory, which has its own record apart from the repository root', () => {
+    mkdirSync(join(project, '.git'));
+    const sub = join(project, 'src');
+    mkdirSync(sub);
+    const cwdFile = join(root, 'cwd-sub.txt');
+    const bin = fakeClaude(root, 'bin-sub', `pwd -P > "${cwdFile}"\ncat "${FIXTURE}"\nexit 0`);
+    vi.stubEnv('PATH', `${bin}${delimiter}${process.env.PATH ?? ''}`);
+
+    const record = refreshMcpHealth(sub, NOW);
+    expect(record?.servers).toHaveLength(7);
+    expect(readFileSync(cwdFile, 'utf-8').trim()).toBe(realpathSync(sub));
+    expect(readMcpHealth(sub, MCP_HEALTH_MAX_AGE_MS, NOW)).toEqual(record);
+    expect(readMcpHealth(project, MCP_HEALTH_MAX_AGE_MS, NOW)).toBeNull();
+  });
+
   it('stores nothing and returns null when claude exits non-zero', () => {
     const bin = fakeClaude(root, 'bin-fail', 'echo "boom" >&2\nexit 3');
     vi.stubEnv('PATH', `${bin}${delimiter}${process.env.PATH ?? ''}`);
@@ -179,10 +221,177 @@ describe('refreshMcpHealth', () => {
     expect(existsSync(join(root, 'state', 'omc', 'mcp-health'))).toBe(false);
   });
 
+  it('stores an empty record when claude says no MCP server is configured', () => {
+    const bin = fakeClaude(root, 'bin-no-servers', "printf '%s\\n' 'No MCP servers configured. Use `claude mcp add` to add a server.'\nexit 0");
+    vi.stubEnv('PATH', `${bin}${delimiter}${process.env.PATH ?? ''}`);
+    expect(refreshMcpHealth(project, NOW)?.servers).toEqual([]);
+  });
+
   it('stores an empty record when the output is only the progress header', () => {
     const bin = fakeClaude(root, 'bin-header-only', "printf '%s\\n' 'Checking MCP server health...'\nexit 0");
     vi.stubEnv('PATH', `${bin}${delimiter}${process.env.PATH ?? ''}`);
     expect(refreshMcpHealth(project, NOW)?.servers).toEqual([]);
+  });
+});
+
+describe('MCP_HEALTH_REFRESH_TIMEOUT_MS', () => {
+  it('is longer than the 30 s MCP startup limit of claude, so that the refresh does not cut a slow server short', () => {
+    expect(MCP_HEALTH_REFRESH_TIMEOUT_MS).toBeGreaterThan(30_000);
+  });
+});
+
+describe('mcpListCommands', () => {
+  const cmdAttempt = { command: 'cmd.exe', args: ['/d', '/s', '/c', 'claude mcp list'], verbatim: true, viaShell: true };
+  let dir: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'mcp-list-'));
+  });
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('takes claude.exe from PATH by its full path first on Windows, and cmd.exe second', () => {
+    const exe = join(dir, 'claude.exe');
+    writeFileSync(exe, '');
+    chmodSync(exe, 0o755);
+    expect(mcpListCommands('win32', { PATH: dir })).toEqual([
+      { command: exe, args: ['mcp', 'list'], verbatim: false, viaShell: false },
+      cmdAttempt,
+    ]);
+  });
+
+  it('never runs a bare claude, so the current directory is not searched, and cmd.exe alone when claude.exe is not on PATH', () => {
+    expect(mcpListCommands('win32', { PATH: '' })).toEqual([cmdAttempt]);
+    expect(mcpListCommands('win32', {})).toEqual([cmdAttempt]);
+    expect(mcpListCommands('linux', {})).toEqual([{ command: 'claude', args: ['mcp', 'list'], verbatim: false, viaShell: false }]);
+  });
+});
+
+describe('readRequiredServers', () => {
+  let dir: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'omc-mcp-required-'));
+  });
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  // The message of the error that fn throws, or 'no error'.
+  function messageOf(fn: () => unknown): string {
+    try {
+      fn();
+    } catch (error) {
+      return (error as Error).message;
+    }
+    return 'no error';
+  }
+
+  it('reads mcp.required from a file that starts with a byte order mark', () => {
+    const path = join(dir, '.omc-config.json');
+    writeFileSync(path, `\uFEFF${JSON.stringify({ mcp: { required: ['gh'] } })}`);
+    expect(readRequiredServers(path)).toEqual(['gh']);
+  });
+
+  it('returns an empty list when the file is missing or has no mcp.required', () => {
+    const path = join(dir, '.omc-config.json');
+    expect(readRequiredServers(path)).toEqual([]);
+    writeFileSync(path, '{}');
+    expect(readRequiredServers(path)).toEqual([]);
+  });
+
+  it('throws with the path only when the file is not valid JSON', () => {
+    const path = join(dir, '.omc-config.json');
+    writeFileSync(path, '{"mcp": ');
+    expect(messageOf(() => readRequiredServers(path))).toBe(path);
+  });
+
+  it('throws with the path only when mcp.required is not a list of names', () => {
+    const path = join(dir, '.omc-config.json');
+    writeFileSync(path, JSON.stringify({ mcp: { required: 'gh' } }));
+    expect(messageOf(() => readRequiredServers(path))).toBe(path);
+    writeFileSync(path, JSON.stringify({ mcp: { required: ['gh', 3] } }));
+    expect(messageOf(() => readRequiredServers(path))).toBe(path);
+  });
+});
+
+describe('refreshMcpHealth on win32', () => {
+  const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
+  const notFound = Object.assign(new Error('spawnSync claude ENOENT'), { code: 'ENOENT' });
+
+  let pathDir: string;
+
+  beforeEach(() => {
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    vi.mocked(spawnSync).mockReset();
+    pathDir = mkdtempSync(join(tmpdir(), 'mcp-health-win32-'));
+    vi.stubEnv('PATH', pathDir);
+  });
+
+  afterEach(() => {
+    // mockReset restores the implementation given to vi.fn(actual.spawnSync), so the mockReturnValue of one test does not reach later tests.
+    vi.mocked(spawnSync).mockReset();
+    if (originalPlatform) Object.defineProperty(process, 'platform', originalPlatform);
+    vi.unstubAllEnvs();
+    rmSync(pathDir, { recursive: true, force: true });
+  });
+
+  // A native install puts claude.exe on PATH: an executable file in a PATH directory.
+  function putClaudeExeOnPath(): string {
+    const exe = join(pathDir, 'claude.exe');
+    writeFileSync(exe, '');
+    chmodSync(exe, 0o755);
+    return exe;
+  }
+
+  function commandsRun(): unknown[] {
+    return vi.mocked(spawnSync).mock.calls.map((call) => call[0]);
+  }
+
+  it('runs claude.exe from PATH, and cmd.exe only when claude.exe is not found', () => {
+    const exe = putClaudeExeOnPath();
+    vi.mocked(spawnSync).mockImplementation(((command: string) => (
+      command === exe ? { error: notFound, status: null, stdout: '' } : { error: undefined, status: 1, stdout: '' }
+    )) as never);
+    expect(refreshMcpHealth('C:\\work\\project')).toBeNull();
+    expect(commandsRun()).toEqual([exe, process.env.COMSPEC || 'cmd.exe']);
+  });
+
+  it('runs only cmd.exe when claude.exe is not on PATH, and never a bare claude', () => {
+    vi.mocked(spawnSync).mockReturnValue({ error: undefined, status: 1, stdout: '' } as never);
+    expect(refreshMcpHealth('C:\\work\\project')).toBeNull();
+    expect(commandsRun()).toEqual([process.env.COMSPEC || 'cmd.exe']);
+  });
+
+  it('does not run cmd.exe when claude.exe runs', () => {
+    const exe = putClaudeExeOnPath();
+    vi.mocked(spawnSync).mockReturnValue({ error: undefined, status: 1, stdout: '' } as never);
+    expect(refreshMcpHealth('C:\\work\\project')).toBeNull();
+    expect(commandsRun()).toEqual([exe]);
+  });
+
+  it('runs nothing through cmd.exe when cwd is a UNC path', () => {
+    const exe = putClaudeExeOnPath();
+    vi.mocked(spawnSync).mockReturnValue({ error: notFound, status: null, stdout: '' } as never);
+    expect(refreshMcpHealth('\\\\server\\share\\project')).toBeNull();
+    expect(commandsRun()).toEqual([exe]);
+  });
+
+  it('gives the child a MCP_TIMEOUT below the spawnSync limit', () => {
+    vi.stubEnv('MCP_TIMEOUT', '120000');
+    vi.mocked(spawnSync).mockReturnValue({ error: undefined, status: 1, stdout: '' } as never);
+    refreshMcpHealth('C:\\work\\project');
+    const options = vi.mocked(spawnSync).mock.calls[0][2] as { env: Record<string, string>; timeout: number };
+    expect(Number(options.env.MCP_TIMEOUT)).toBeLessThan(options.timeout);
+  });
+});
+
+describe('spawnSync after the win32 tests', () => {
+  it('is the real function again, so a later test spawns a real process', () => {
+    expect(spawnSync(process.execPath, ['-e', ''], { encoding: 'utf-8' }).status).toBe(0);
   });
 });
 
@@ -387,7 +596,10 @@ describe('MCP health notice at session start (session-start.mjs)', () => {
       input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: 'mcp-health', cwd: project, source: 'startup' }),
       encoding: 'utf-8',
       // An explicit environment: nothing is inherited, so no ENABLE_TOOL_SEARCH or OMC_MCP_HEALTH leaks in.
+      // NODE_ENV=test keeps session-start from starting the detached tool-failure stabilization helper, which
+      // writes project/.omc/state for 30 seconds after the test ends. The MCP refresh does not depend on NODE_ENV.
       env: {
+        NODE_ENV: 'test',
         HOME: root,
         XDG_STATE_HOME: join(root, 'state'),
         CLAUDE_CONFIG_DIR: claudeDir,
@@ -408,6 +620,25 @@ describe('MCP health notice at session start (session-start.mjs)', () => {
       await new Promise((resolveWait) => setTimeout(resolveWait, 100));
     }
   }
+
+  it('reads a config that starts with a byte order mark', async () => {
+    writeFileSync(join(claudeDir, '.omc-config.json'), `\uFEFF${JSON.stringify({ mcp: { required: ['gh'] } })}`);
+    const seeded = seedHealth([{ name: 'gh', status: 'failed' }]);
+
+    const { additionalContext } = runStart({ OMC_MCP_HEALTH: '1' });
+    expect(additionalContext).toContain('gh: failed (required)');
+    await waitForRefresh(seeded);
+  }, 60_000);
+
+  it('names the config path and shows no MCP notice when the config is not valid JSON', () => {
+    const configPath = join(claudeDir, '.omc-config.json');
+    writeFileSync(configPath, '{"mcp": ');
+    seedHealth([{ name: 'gh', status: 'failed' }]);
+
+    const { additionalContext } = runStart({ OMC_MCP_HEALTH: '1' });
+    expect(additionalContext).toContain(`cannot read mcp.required from ${configPath}`);
+    expect(additionalContext).not.toContain('gh: failed');
+  });
 
   it('shows a failed required server in a block of at most 600 bytes, without the connected ones', async () => {
     setConfig({ mcp: { required: ['gh'] } });
@@ -515,7 +746,7 @@ describe('omc doctor mcp', () => {
   });
 
   // The fake claude shadows any real one because it comes first. Without it, PATH is an empty directory.
-  function runDoctor(path: string): { status: number | null; stdout: string } {
+  function runDoctor(path: string): { status: number | null; stdout: string; stderr: string } {
     const result = spawnSync(process.execPath, ['--import', 'tsx', CLI_ENTRY, 'doctor', 'mcp'], {
       cwd: REPO_ROOT,
       env: {
@@ -527,7 +758,7 @@ describe('omc doctor mcp', () => {
       encoding: 'utf-8',
       timeout: 120_000,
     });
-    return { status: result.status, stdout: result.stdout };
+    return { status: result.status, stdout: result.stdout, stderr: result.stderr };
   }
 
   it('exits 1 and prints the table when a required server failed', () => {
@@ -546,6 +777,30 @@ describe('omc doctor mcp', () => {
     const { status, stdout } = runDoctor([bin, process.env.PATH ?? ''].join(delimiter));
     expect(status).toBe(0);
     expect(stdout).toContain('gh');
+  }, 180_000);
+
+  it('exits 1 and names the config file when .omc-config.json does not parse', () => {
+    writeFileSync(join(claudeDir, '.omc-config.json'), '{"mcp":{"required":["gh"]},}');
+    const bin = fakeClaude(root, 'bin-doctor-bad-json', `cat "${FIXTURE}"\nexit 0`);
+    const { status, stderr } = runDoctor([bin, process.env.PATH ?? ''].join(delimiter));
+    expect(status).toBe(1);
+    expect(stderr).toContain('.omc-config.json');
+  }, 180_000);
+
+  it('exits 1 when mcp.required is not a list of names', () => {
+    writeFileSync(join(claudeDir, '.omc-config.json'), JSON.stringify({ mcp: { required: 'gh' } }));
+    const bin = fakeClaude(root, 'bin-doctor-bad-type', `cat "${FIXTURE}"\nexit 0`);
+    const { status, stderr } = runDoctor([bin, process.env.PATH ?? ''].join(delimiter));
+    expect(status).toBe(1);
+    expect(stderr).toContain('mcp.required');
+  }, 180_000);
+
+  it('reads a config that starts with a byte order mark', () => {
+    writeFileSync(join(claudeDir, '.omc-config.json'), `\uFEFF${JSON.stringify({ mcp: { required: ['gh'] } })}`);
+    const bin = fakeClaude(root, 'bin-doctor-bom', `cat "${FIXTURE}"\nexit 0`);
+    const { status, stdout } = runDoctor([bin, process.env.PATH ?? ''].join(delimiter));
+    expect(status).toBe(1);
+    expect(stdout).toContain('(required)');
   }, 180_000);
 
   it('exits 1 when claude gives no list', () => {

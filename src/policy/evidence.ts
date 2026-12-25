@@ -13,8 +13,9 @@
  */
 
 import { existsSync, readdirSync, readFileSync, statSync } from 'fs';
-import { homedir, platform } from 'os';
+import { platform } from 'os';
 import { basename, join, resolve } from 'path';
+import { getClaudeJsonPathForConfigDir } from '../installer/mcp-registry.js';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
 
 export class PolicyEvidenceError extends Error {}
@@ -107,7 +108,8 @@ export function collectEvidence(options: EvidenceOptions = {}): PolicyEvidence {
   const cwd = resolve(options.cwd ?? process.cwd());
   const configDir = options.claudeConfigDir ?? getClaudeConfigDir();
   const managedRoot = options.managedRoot ?? defaultManagedRoot();
-  const claudeJsonPath = options.claudeJsonPath ?? join(homedir(), '.claude.json');
+  // Claude Code reads .claude.json from CLAUDE_CONFIG_DIR when it is set, so the file follows the config dir.
+  const claudeJsonPath = options.claudeJsonPath ?? getClaudeJsonPathForConfigDir(configDir);
 
   const settings: SettingsSource[] = managedSettingsSources(managedRoot);
   const local = join(cwd, '.claude', 'settings.local.json');

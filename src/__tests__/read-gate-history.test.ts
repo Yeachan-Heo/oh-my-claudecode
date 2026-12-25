@@ -8,8 +8,8 @@ import {
   closeEvents,
   eventsDbPath,
   insertObservation,
-  memRowId,
   openEvents,
+  projectMemRowId,
 } from '../../scripts/lib/observation-store.mjs';
 import {
   fileObservationRows,
@@ -61,9 +61,9 @@ describe('read gate observation history (read-gate-history.mjs)', () => {
 
   it('returns nothing unless both switches are on', () => {
     seed([{ title: 'one', files: realFile, ts: Date.now() }]);
-    expect(fileObservationRows({ omcRoot: root, absolutePath: file, env: { OMC_OBSERVATIONS: '1' } })).toBeNull();
-    expect(fileObservationRows({ omcRoot: root, absolutePath: file, env: { OMC_READ_GATE_HISTORY: '1' } })).toBeNull();
-    expect(fileObservationRows({ omcRoot: root, absolutePath: file, env: ON })).toHaveLength(1);
+    expect(fileObservationRows({ omcRoot: root, absolutePath: file, env: { OMC_OBSERVATIONS: '1' }, projectRoot: project })).toBeNull();
+    expect(fileObservationRows({ omcRoot: root, absolutePath: file, env: { OMC_READ_GATE_HISTORY: '1' }, projectRoot: project })).toBeNull();
+    expect(fileObservationRows({ omcRoot: root, absolutePath: file, env: ON, projectRoot: project })).toHaveLength(1);
   });
 
   it('lists the observations of the file newest first, with mem ids, and skips other paths', () => {
@@ -75,12 +75,12 @@ describe('read gate observation history (read-gate-history.mjs)', () => {
       { title: 'second change', files: `src/unrelated.ts,${realFile}`, ts: base + 3000 },
       { title: 'third change', files: realFile, ts: base + 4000 },
     ]);
-    const rows = fileObservationRows({ omcRoot: root, absolutePath: file, env: ON });
+    const rows = fileObservationRows({ omcRoot: root, absolutePath: file, env: ON, projectRoot: project });
     const reference = eventsDbPath(root);
     expect(rows).toEqual([
-      { id: memRowId('observation', reference, ids[4]), ts: base + 4000, type: 'decision', title: 'third change' },
-      { id: memRowId('observation', reference, ids[3]), ts: base + 3000, type: 'decision', title: 'second change' },
-      { id: memRowId('observation', reference, ids[0]), ts: base + 1000, type: 'decision', title: 'first change' },
+      { id: projectMemRowId(project, 'observation', reference, ids[4]), ts: base + 4000, type: 'decision', title: 'third change' },
+      { id: projectMemRowId(project, 'observation', reference, ids[3]), ts: base + 3000, type: 'decision', title: 'second change' },
+      { id: projectMemRowId(project, 'observation', reference, ids[0]), ts: base + 1000, type: 'decision', title: 'first change' },
     ]);
   });
 
@@ -88,13 +88,13 @@ describe('read gate observation history (read-gate-history.mjs)', () => {
     seed([{ title: 'old change', files: realFile, ts: Date.now() }]);
     const later = new Date(Date.now() + 120_000);
     utimesSync(file, later, later);
-    expect(fileObservationRows({ omcRoot: root, absolutePath: file, env: ON })).toBeNull();
+    expect(fileObservationRows({ omcRoot: root, absolutePath: file, env: ON, projectRoot: project })).toBeNull();
   });
 
   it('returns nothing without a store or for a missing file', () => {
-    expect(fileObservationRows({ omcRoot: root, absolutePath: file, env: ON })).toBeNull();
+    expect(fileObservationRows({ omcRoot: root, absolutePath: file, env: ON, projectRoot: project })).toBeNull();
     seed([{ title: 'one', files: realFile, ts: Date.now() }]);
-    expect(fileObservationRows({ omcRoot: root, absolutePath: join(project, 'nope.ts'), env: ON })).toBeNull();
+    expect(fileObservationRows({ omcRoot: root, absolutePath: join(project, 'nope.ts'), env: ON, projectRoot: project })).toBeNull();
   });
 
   it('formats at most the budget and at most ten ids in the pointer', () => {

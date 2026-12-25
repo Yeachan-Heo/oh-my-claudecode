@@ -118,13 +118,49 @@ function rotateIfNeeded(file) {
   fs.renameSync(file, `${file}.1`);
 }
 
+// The home directory by the rule of lib/off-record-gate.mjs; undefined when the environment names none.
+function userHomeDir(env) {
+  return env.OS === 'Windows_NT' ? env.USERPROFILE || env.HOME : env.HOME;
+}
+
+// Whether a marker file stands, or cannot be read: the rule of markerStandsSync in lib/off-record-gate.mjs (this module is
+// CommonJS and cannot import it). ENOENT means absent, unless an ancestor of the path is a file: the first existing ancestor decides.
+function markerStands(path) {
+  try {
+    // lstat: a dangling link in place of the marker is a marker.
+    fs.lstatSync(path);
+    return true;
+  } catch (error) {
+    if (error?.code !== 'ENOENT') return true;
+  }
+  for (let dir = dirname(path); ; dir = dirname(dir)) {
+    try {
+      return !fs.statSync(dir).isDirectory();
+    } catch (error) {
+      if (error?.code !== 'ENOENT') return true;
+    }
+    if (dirname(dir) === dir) return false;
+  }
+}
+
+// The off-record marker of a session, read by the rule of lib/off-record-gate.mjs. True only with the switch on
+// (OMC_OFF_RECORD=1), a session id, and its marker standing or unreadable in <Jev log directory>/off-record.
+function isOffRecordSession(sessionId, env = process.env) {
+  if (String(env.OMC_OFF_RECORD ?? '').trim() !== '1' || !sessionId) return false;
+  const logDir = env.OMC_JEV_LOG_DIR || (userHomeDir(env) ? join(userHomeDir(env), '.omc', 'state', 'jev') : undefined);
+  if (!logDir) return false;
+  return markerStands(join(logDir, 'off-record', String(sessionId).replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 80)));
+}
+
 /**
  * Appends one row and returns it, or returns undefined when the journal is off or the row cannot be written.
  * entry: { component ('hook' | 'mcp' | 'cli'), hook (script name), kind ('exit-nonzero' | 'timeout' | 'uncaught'),
- * exitCode, message, stack }.
+ * exitCode, message, stack, sessionId }. An off-record session (see isOffRecordSession) writes no row.
  */
 function recordCrash(entry, env = process.env) {
   if (!crashLogEnabled(env)) return undefined;
+  // The relay sends every row it finds, from any session, so an off-record session writes none. The session is the caller's, else CLAUDE_CODE_SESSION_ID.
+  if (isOffRecordSession(entry.sessionId || env.CLAUDE_CODE_SESSION_ID, env)) return undefined;
   try {
     const hook = basename(String(entry.hook || ''));
     const exitCode = Number.isInteger(entry.exitCode) ? entry.exitCode : null;

@@ -81,6 +81,15 @@ export function insertObservation(
 /** The mem id of a row of the mem index: the first 10 hex digits of the SHA-1 of `<kind>:<reference>:<position>`. */
 export function memRowId(kind: string, reference: string, position: number): string;
 
+/** The 12 hex digit hash of a project root that scopes mem rows to one project. */
+export function projectMemHash(projectRoot: string): string;
+
+/** The mem row kind of a project source: `<kind>-<project hash>`. */
+export function projectMemKind(projectRoot: string, kind: string): string;
+
+/** The mem id of a row of a project source, scoped by the hash of the project root. */
+export function projectMemRowId(projectRoot: string, kind: string, reference: string, position: number): string;
+
 /** Summaries, newest first. */
 export function summaryRows(db: EventsDb, limit?: number): SummaryRow[];
 

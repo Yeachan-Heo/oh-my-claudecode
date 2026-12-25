@@ -3,11 +3,12 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { bridgeContext, isOmcTool } from '../../scripts/lib/memory-bridge.mjs';
 import { observationIndexLines } from '../../scripts/lib/observation-index.mjs';
-import { memRowId } from '../../scripts/lib/observation-store.mjs';
+import { projectMemRowId } from '../../scripts/lib/observation-store.mjs';
 
 const CLAUDE_DIR = '/home/tester/.claude';
 const ON = { OMC_OBSERVATIONS: '1' };
 const REFERENCE = '/repo/.omc/state/observations/events.db';
+const PROJECT_ROOT = '/repo';
 
 function row(id: number, title: string, type = 'decision') {
   return { id, session: 's1', ts: Date.UTC(2026, 11, 18, 10, id % 60), type, title, narrative: 'n', files: 'src/a.ts', concepts: 'auth' };
@@ -17,11 +18,11 @@ describe('observation index block', () => {
   it('lists the newest rows first and stays within the byte budget', () => {
     const rows = Array.from({ length: 30 }, (_, i) => row(100 - i, `Observation title number ${i} with some words to make it longer`));
 
-    const text = observationIndexLines(rows, { maxBytes: 2000, reference: REFERENCE });
+    const text = observationIndexLines(rows, { maxBytes: 2000, reference: REFERENCE, projectRoot: PROJECT_ROOT });
 
     expect(Buffer.byteLength(text, 'utf8')).toBeLessThanOrEqual(2000);
-    const newest = memRowId('observation', REFERENCE, 100);
-    const older = memRowId('observation', REFERENCE, 99);
+    const newest = projectMemRowId(PROJECT_ROOT, 'observation', REFERENCE, 100);
+    const older = projectMemRowId(PROJECT_ROOT, 'observation', REFERENCE, 99);
     expect(text.indexOf(newest)).toBeGreaterThan(-1);
     expect(text.indexOf(newest)).toBeLessThan(text.indexOf(older));
   });
@@ -29,24 +30,24 @@ describe('observation index block', () => {
   it('lists the first rows and omits the last ones when they do not fit', () => {
     const rows = Array.from({ length: 30 }, (_, i) => row(i + 1, 'x'.repeat(200)));
 
-    const text = observationIndexLines(rows, { maxBytes: 1000, reference: REFERENCE });
+    const text = observationIndexLines(rows, { maxBytes: 1000, reference: REFERENCE, projectRoot: PROJECT_ROOT });
 
     const lines = text.split('\n');
     expect(lines[0]).toContain('OBSERVATION INDEX');
     expect(Buffer.byteLength(text, 'utf8')).toBeLessThanOrEqual(1000);
     expect(lines.length).toBeGreaterThan(1);
     expect(lines.length).toBeLessThan(31);
-    expect(text).toContain(memRowId('observation', REFERENCE, 1));
-    expect(text).not.toContain(memRowId('observation', REFERENCE, 30));
+    expect(text).toContain(projectMemRowId(PROJECT_ROOT, 'observation', REFERENCE, 1));
+    expect(text).not.toContain(projectMemRowId(PROJECT_ROOT, 'observation', REFERENCE, 30));
   });
 
   it('returns the header only when the first row does not fit', () => {
     const rows = [row(1, 'x'.repeat(200))];
 
-    const text = observationIndexLines(rows, { maxBytes: 100, reference: REFERENCE });
+    const text = observationIndexLines(rows, { maxBytes: 100, reference: REFERENCE, projectRoot: PROJECT_ROOT });
 
     expect(text.split('\n')).toHaveLength(2);
-    expect(text).not.toContain(memRowId('observation', REFERENCE, 1));
+    expect(text).not.toContain(projectMemRowId(PROJECT_ROOT, 'observation', REFERENCE, 1));
   });
 });
 

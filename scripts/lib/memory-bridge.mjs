@@ -68,12 +68,12 @@ function escapeMarkup(text) {
 /**
  * The additional context of the call: the evidence frame and the observation index (at most 9000 bytes), or null when the call
  * does not qualify. `rows` are the observation rows, newest first; `reference` is the events database they come from. `claudeDir`
- * is the Claude Code config directory (CLAUDE_CONFIG_DIR, or ~/.claude).
+ * is the Claude Code config directory (CLAUDE_CONFIG_DIR, or ~/.claude). `projectRoot` scopes the mem ids to this project.
  */
-export function bridgeContext({ toolName, toolInput, env = process.env, claudeDir, rows, reference = '' }) {
+export function bridgeContext({ toolName, toolInput, env = process.env, claudeDir, rows, reference = '', projectRoot = null }) {
   if (!wantsObservationContext({ toolName, toolInput, env, claudeDir })) return null;
   if (rows.length === 0) return null;
   const safeRows = rows.map((row) => ({ ...row, type: escapeMarkup(String(row.type)), title: escapeMarkup(String(row.title)) }));
-  const index = observationIndexLines(safeRows, { maxBytes: INDEX_MAX_BYTES, reference });
+  const index = observationIndexLines(safeRows, { maxBytes: INDEX_MAX_BYTES, reference, projectRoot });
   return `${BRIDGE_FRAME}\n${index}\n</observation-evidence>`;
 }

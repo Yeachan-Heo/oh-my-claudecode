@@ -332,7 +332,7 @@ describe.skipIf(!posix)('omc ssh add --root', () => {
     installFake('ssh-keygen', `cat > "${join(root, 'keygen-input')}"\necho "256 SHA256:fakefingerprint example.com (ED25519)"`);
     installFake(
       'ssh',
-      'for arg in "$@"; do case "$arg" in UserKnownHostsFile=*) kh="${arg#UserKnownHostsFile=}";; esac; done\n' +
+      'for arg in "$@"; do case "$arg" in UserKnownHostsFile=*) kh="${arg#UserKnownHostsFile=}"; kh="${kh#\\"}"; kh="${kh%\\"}";; esac; done\n' +
         "if [ -n \"$kh\" ] && grep -q AAAAFAKE \"$kh\"; then printf '/srv/app\\n'; exit 0; fi\n" +
         "echo 'Host key verification failed.' >&2\nexit 255",
     );

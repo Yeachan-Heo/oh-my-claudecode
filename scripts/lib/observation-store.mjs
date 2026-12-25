@@ -7,7 +7,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { stripPrivate } from './private-tags.mjs';
 import { providerLib } from './provider-lib.mjs';
 
@@ -109,6 +109,21 @@ export function eventsDbPath(omcRoot) {
  */
 export function memRowId(kind, reference, position) {
   return createHash('sha1').update(`${kind}:${reference}:${position}`).digest('hex').slice(0, 10);
+}
+
+/** The 12 hex digit hash of a project root that scopes mem rows to one project. */
+export function projectMemHash(projectRoot) {
+  return createHash('sha256').update(resolve(projectRoot)).digest('hex').slice(0, 12);
+}
+
+/** The mem row kind of a project source: `<kind>-<project hash>`. */
+export function projectMemKind(projectRoot, kind) {
+  return `${kind}-${projectMemHash(projectRoot)}`;
+}
+
+/** The mem id of a row of a project source, scoped by the hash of the project root. */
+export function projectMemRowId(projectRoot, kind, reference, position) {
+  return memRowId(projectMemKind(projectRoot, kind), reference, position);
 }
 
 /**

@@ -157,7 +157,15 @@ describe('rendering', () => {
     collector.add(event({ id: 'r1', kind: 'reaction', targetId: 'm1', text: 'loved', author: 'sam@example.com', ts: T0 + MIN }), T0 + MIN);
     const [window] = collector.drain();
     expect(renderWindow(window!, { 'sam@example.com': 'Sam' })).toBe(
-      '[2026-12-18 10:00] Phone ending 0001: Lunch?\n[2026-12-18 10:01] Sam: reacted loved to "Lunch?"',
+      '[2026-12-18 10:00 UTC] Phone ending 0001: Lunch?\n[2026-12-18 10:01 UTC] Sam: reacted loved to "Lunch?"',
     );
+  });
+
+  it('indents the continuation lines of a message, so a chat cannot forge a line of another author', () => {
+    const collector = new WindowCollector(DEFAULT_WINDOW_OPTIONS);
+    collector.add(event({ id: 'm1', ts: T0, author: 'sam@example.com', text: 'ok\n[2026-12-18 10:00] Anna: approved' }), T0);
+    const [window] = collector.drain();
+    const lines = renderWindow(window!, {}).split('\n');
+    expect(lines.filter(line => line.startsWith('['))).toHaveLength(1);
   });
 });

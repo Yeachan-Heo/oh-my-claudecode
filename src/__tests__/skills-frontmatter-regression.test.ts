@@ -23,7 +23,7 @@ const SHIM_DESCRIPTION_BUDGET = 240;
 // Includes the registered omc- prefixes on plan and review.
 // Raising a limit: change the constant in the same PR that adds the always-on
 // text, and state the new size and the reason in that PR's description.
-const ALWAYS_ON_SKILL_AND_COMMAND_CHARS = 14972;
+const ALWAYS_ON_SKILL_AND_COMMAND_CHARS = 15162;
 const ALWAYS_ON_AGENT_DESCRIPTION_CHARS = 1528;
 
 function shippedSkillNames(skillsDir: string = SKILLS_DIR): string[] {
@@ -110,8 +110,10 @@ describe('shipped skill frontmatter', () => {
     }
   });
 
-  it('keeps aside manual-only, so its entry stays out of the always-on listing', () => {
-    expect(parseShippedSkillFrontmatter('aside')['disable-model-invocation']).toBe(true);
+  it('keeps aside, effort-estimate and issue-create manual-only, so their entries stay out of the always-on listing', () => {
+    for (const skillName of ['aside', 'effort-estimate', 'issue-create']) {
+      expect(parseShippedSkillFrontmatter(skillName)['disable-model-invocation'], skillName).toBe(true);
+    }
   });
 
   it('never routes a manual-only skill through the keyword detector', () => {
@@ -119,8 +121,10 @@ describe('shipped skill frontmatter', () => {
     // disable-model-invocation cannot be called through the Skill tool, so a
     // detector target must stay model-invoked.
     // The ralplan follow-up phase set and the phase normaliser name phases, not skills (`handoff` is one of them), so they are left out.
+    // The banter filter lists typed keyword texts (`ultrawork` is one), not skill targets, so it is left out too.
     const detector = readFileSync(KEYWORD_DETECTOR, 'utf-8')
       .replace(/const RALPLAN_FOLLOWUP_TERMINAL_PHASES = new Set\(\[[\s\S]*?\]\);/, '')
+      .replace(/\[[^\]]*\]\.includes\(normalizedKeyword\)/, '')
       .split('\n')
       .filter((line) => !/\bphase\b/i.test(line))
       .join('\n');

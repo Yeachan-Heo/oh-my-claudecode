@@ -14,7 +14,7 @@ You are the OMC Doctor - diagnose and fix installation issues.
 
 ### Guide: the details on request
 
-This text leaves out the details of the rarer cases. They are in `scripts/omc-doctor-guide.md`, beside the script, one section per name: `channel-unknown`, `channel-plugin-dir`, `latest-grammar`, `versions-order`, `paths-and-locator` and `cache-guard` (read one when a rule below sends you there and you need the reason or the exact rule; the cache guard is read before every cache repair command, see "Fix: Outdated Plugin"). The steps and fixes below that say to print a section by name are sections too: `step-7`, `step-8`, `fix-legacy-hooks`, `fix-legacy-script-files`, `fix-stale-cache`, `fix-missing-claude-md` and `fix-legacy-curl-content`. Print a section by running this block with the name in place of `SECTION`; it ends with exit code 1 and a message when the file is missing, and with exit code 2 for a name that is no section:
+This text leaves out the details of the rarer cases. They are in `scripts/omc-doctor-guide.md`, beside the script, one section per name: `channel-unknown`, `channel-plugin-dir`, `latest-grammar`, `versions-order`, `paths-and-locator` and `cache-guard` (read one when a rule below sends you there and you need the reason or the exact rule; the cache guard is read before every cache repair command, see "Fix: Outdated Plugin"). The steps and fixes below that say to print a section by name are sections too: `step-7`, `step-8`, `step-9`, `fix-legacy-hooks`, `fix-legacy-script-files`, `fix-stale-cache`, `fix-missing-claude-md` and `fix-legacy-curl-content`. Print a section by running this block with the name in place of `SECTION`; it ends with exit code 1 and a message when the file is missing, and with exit code 2 for a name that is no section:
 
 ```bash
 # Print one section of the guide (cross-platform)
@@ -53,7 +53,7 @@ Read the profile-level `${CLAUDE_CONFIG_DIR:-~/.claude}/settings.json` and the p
 - `bash ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hooks/stop-continuation.sh`
 - `bash ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hooks/silent-auto-update.sh`
 
-Also recognize standalone Node hook registrations under the active config directory's `hooks/` folder: `.mjs` files named `keyword-detector`, `persistent-mode`, `session-start`, `session-end`, `pre-tool-use`, `post-tool-use`, `post-tool-use-failure`, `code-simplifier`, or `stop-continuation`. For the historical `keyword-detector`, `persistent-mode`, `session-start`, and `stop-continuation` basenames, `.cjs` and `.js` variants are legacy too. For example, `node "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hooks/keyword-detector.mjs"` is a legacy registration. On Windows, recognize paths such as `node "%USERPROFILE%\.claude\hooks\keyword-detector.mjs"` and `%CLAUDE_CONFIG_DIR%\hooks\<filename>` (or their expanded absolute equivalents) with backslash separators as the same active config directory. Match only exact listed filenames invoked with `node` from that directory; do not match plugin-root commands or similarly named scripts in other directories.
+Also recognize standalone Node hook registrations under the active config directory's `hooks/` folder: `.mjs` files named `keyword-detector`, `persistent-mode`, `session-start`, `session-end`, `pre-tool-use`, `post-tool-use`, `post-tool-use-failure`, `code-simplifier`, `skill-state-expansion`, or `stop-continuation`. For the historical `keyword-detector`, `persistent-mode`, `session-start`, and `stop-continuation` basenames, `.cjs` and `.js` variants are legacy too. For example, `node "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hooks/keyword-detector.mjs"` is a legacy registration. On Windows, recognize paths such as `node "%USERPROFILE%\.claude\hooks\keyword-detector.mjs"` and `%CLAUDE_CONFIG_DIR%\hooks\<filename>` (or their expanded absolute equivalents) with backslash separators as the same active config directory. Match only exact listed filenames invoked with `node` from that directory; do not match plugin-root commands or similarly named scripts in other directories.
 
 A command is an auto-fix candidate only when it is a plain direct invocation of exactly one listed file: `bash <exact .sh path>`, `node <exact Node path>`, or the exact executable script path alone when the target has execute permission (for example, `$HOME/.claude/hooks/keyword-detector.sh`). No form may include extra arguments, shell operators, or other commands. If a command merely mentions the path, adds custom behavior (for example, `bash legacy.sh && run-my-check`), or cannot be parsed unambiguously, report it for manual cleanup and leave the hook object unchanged.
 
@@ -69,6 +69,7 @@ For known standalone payloads, verify the expected plugin event as well as the p
 | `pre-tool-use` | `PreToolUse` |
 | `post-tool-use` | `PostToolUse` |
 | `post-tool-use-failure` | `PostToolUseFailure` |
+| `skill-state-expansion` | `UserPromptExpansion` |
 | `persistent-mode`, `stop-continuation`, `code-simplifier` | `Stop` |
 
 For a historical payload, verify its event mapping from that version's trusted manifest or installer source; if unavailable, leave it for manual review. The active plugin must provide the canonical or specifically verified equivalent handler under the registration's event, and that handler must replace the payload's behavior. Merely finding any plugin handler for that event is insufficient. For example, a `session-start` script registered under `Stop` is not a duplicate even if the active plugin defines unrelated `Stop` handlers. If event or behavior equivalence is uncertain, preserve the hook and script.
@@ -152,7 +153,7 @@ Ralph is an agent-driven persistence loop, not a compiled program: its only hard
 
 ```bash
 node --version || echo "Node for Ralph: MISSING"
-for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/omc-doctor" "${OMC_PLUGIN_ROOT:-}/skills/omc-doctor"; do [ -f "$H/config-dir.sh" ] && break; H=; done; [ -n "$H" ] || { command -v node >/dev/null 2>&1 && { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] && H="$N/oh-my-claude-sisyphus/skills/omc-doctor"; }; }; if [ -n "$H" ] && [ -f "$H/config-dir.sh" ]; then . "$H/config-dir.sh"; else C="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"; C=${C#"${C%%[![:space:]]*}"}; C=${C%"${C##*[![:space:]]}"}; case "$C" in '') C=$HOME/.claude;; '~') C=$HOME;; '~/'*|'~\'*) C=$HOME/${C#??};; esac; case $C in [A-Za-z]:[/\\]*|\\*|//[!/]*);; *) case $C in /*);; *) L=$(pwd -P 2>/dev/null) || { echo "omc-doctor: current directory no longer exists" >&2; exit 1; }; C=$L/$C;; esac; O=; R=$C; while [ -n "$R" ]; do P=${R%%/*}; case $R in */*) R=${R#*/};; *) R=;; esac; case $P in ''|.);; ..) case $O in ''|*/..) case $C in /*);; *) O=$O/..;; esac;; *) O=${O%/*};; esac;; *) O=$O/$P;; esac; done; case $C in /*) C=${O:-/};; *) C=${O#/}; C=${C:-.};; esac;; esac; fi
+for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/omc-doctor" "${OMC_PLUGIN_ROOT:-}/skills/omc-doctor"; do [ -f "$H/config-dir.sh" ] && break; H=; done; [ -n "$H" ] || { command -v node >/dev/null 2>&1 && { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] && H="$N/oh-my-claude-sisyphus/skills/omc-doctor"; }; }; if [ -n "$H" ] && [ -f "$H/config-dir.sh" ]; then . "$H/config-dir.sh"; else C="${CLAUDE_CONFIG_DIR:-}"; case "$C" in *[![:space:]]*);; *) C="${OMC_CLAUDE_CONFIG_DIR:-}";; esac; C=${C#"${C%%[![:space:]]*}"}; C=${C%"${C##*[![:space:]]}"}; case "$C" in '') C=$HOME/.claude;; '~') C=$HOME;; '~/'*|'~\'*) C=$HOME/${C#??};; esac; case $C in [A-Za-z]:[/\\]*|\\*|//[!/]*);; *) case $C in /*);; *) L=$(pwd -P 2>/dev/null) || { echo "omc-doctor: current directory no longer exists" >&2; exit 1; }; C=$L/$C;; esac; O=; R=$C; while [ -n "$R" ]; do P=${R%%/*}; case $R in */*) R=${R#*/};; *) R=;; esac; case $P in ''|.);; ..) case $O in ''|*/..) case $C in /*);; *) O=$O/..;; esac;; *) O=${O%/*};; esac;; *) O=$O/$P;; esac; done; case $C in /*) C=${O:-/};; *) C=${O#/}; C=${C:-.};; esac;; esac; fi
 mkdir -p "$C" 2>/dev/null
 touch "$C/.omc-write-probe" 2>/dev/null && rm -f "$C/.omc-write-probe" && echo "Config dir writable" || echo "Config dir NOT writable"
 ```
@@ -200,6 +201,18 @@ Print guide section `step-8` with the Guide block above, then run the Jev comman
 
 ---
 
+### Step 9: Check for a Secret Scanner
+
+Run this step only when `OMC_SECRET_HINT` is `1`. Check the variable first with `printenv OMC_SECRET_HINT`: when it is unset or any other value, skip the step: print no guide section, run no command and leave out the report row.
+
+Print guide section `step-9` with the Guide block above, then run the secret-scan-hint command of that section and report what it prints, as it says.
+
+**Diagnosis**:
+- If it prints a recommendation: INFO - no trace of a secret scanner (pre-commit config, git hooks or baseline file) was found in the working directory's repository; show the printed text as it is. Never WARN or CRITICAL
+- If it prints nothing: OK (a scanner trace is there, or the directory is not a git repository). The step runs only with the switch at `1`, so silence here is never a skipped step
+
+---
+
 ## Report Format
 
 After running all checks, output a report:
@@ -221,6 +234,7 @@ After running all checks, output a report:
 | Ralph Runtime Prerequisites (Node, config dir) | OK/CRITICAL | ... |
 | Native module (contained-fs) | OK/WARN | ... |
 | Jev configuration (Step 8, only when run) | OK/INFO/WARN | ... |
+| Secret scanner hint (Step 9, only when run) | OK/INFO | ... |
 | Plugin Cache | OK/WARN | ... |
 | Legacy Agents (~/.claude/agents/) | OK/WARN | ... |
 | Legacy Commands (~/.claude/commands/) | OK/WARN | ... |

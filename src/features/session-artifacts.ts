@@ -4,6 +4,8 @@ import { basename, dirname, isAbsolute, join } from 'path';
 import {
   findWorkspaceRoot, getOmcRoot, isSensitiveStateLocation, OmcPaths, probeGitTopLevel, validateSessionId,
 } from '../lib/worktree-paths.js';
+import { getClaudeConfigDir } from '../utils/config-dir.js';
+import { encodeProjectPath } from '../utils/encode-project-path.js';
 
 export interface SessionTarget {
   filePath: string;
@@ -87,6 +89,30 @@ export function listSessionArtifacts(projectRoot: string): SessionTarget[] {
     }
   }
   return targets;
+}
+
+/**
+ * The Claude transcript of each session started in this project: `<claude config>/projects/<encoded root>/<id>.jsonl`,
+ * the direct files only. Subagent transcripts sit in subfolders and are not listed.
+ */
+export function listProjectTranscripts(projectRoot: string): SessionTarget[] {
+  const dir = join(getClaudeConfigDir(), 'projects', encodeProjectPath(projectRoot));
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return [];
+  }
+  return names.flatMap((name): SessionTarget[] => {
+    const id = /^(.+)\.jsonl$/.exec(name)?.[1];
+    if (!id) return [];
+    try {
+      validateSessionId(id);
+    } catch {
+      return [];
+    }
+    return [{ filePath: join(dir, name), sourceType: 'project-transcript', fileSessionId: id }];
+  });
 }
 
 export function sessionIdentity(target: SessionTarget, entry: Record<string, unknown>) {

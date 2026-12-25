@@ -11,9 +11,10 @@ import {
   eventsDbPath,
   insertObservation,
   insertSummary,
-  memRowId,
   observationRows,
   openEvents,
+  projectMemKind,
+  projectMemRowId,
 } from '../../scripts/lib/observation-store.mjs';
 
 describe('observation source of the mem index', () => {
@@ -49,10 +50,10 @@ describe('observation source of the mem index', () => {
     const store = openMemStore(root);
 
     expect(indexMemSources(store, root)).toBeGreaterThan(0);
-    const hits = searchMem(store, { query: 'auth', kind: 'observation' });
+    const hits = searchMem(store, root, { query: 'auth', kind: 'observation' });
 
     expect(hits).toHaveLength(2);
-    expect(hits.every((hit) => hit.kind === 'observation')).toBe(true);
+    expect(hits.every((hit) => hit.kind === projectMemKind(root, 'observation'))).toBe(true);
   });
 
   it('indexes nothing without the switch', () => {
@@ -73,8 +74,8 @@ describe('observation source of the mem index', () => {
     const store = openMemStore(root);
     indexMemSources(store, root);
 
-    expect(searchMem(store, { query: 'auth' })).toEqual([]);
-    expect(searchMem(store, { query: 'tokens', kind: 'summary' })).toHaveLength(1);
+    expect(searchMem(store, root, { query: 'auth' })).toEqual([]);
+    expect(searchMem(store, root, { query: 'tokens', kind: 'summary' })).toHaveLength(1);
   });
 
   it('indexes an observation inserted after the first pass while the events database is open', () => {
@@ -86,7 +87,7 @@ describe('observation source of the mem index', () => {
     try {
       insertObservation(db, 's1', 3000, { type: 'bugfix', title: 'token refresh fixed', narrative: '', files: '', concepts: '' });
       expect(indexMemSources(store, root)).toBeGreaterThan(0);
-      expect(searchMem(store, { query: 'refresh', kind: 'observation' })).toHaveLength(1);
+      expect(searchMem(store, root, { query: 'refresh', kind: 'observation' })).toHaveLength(1);
     } finally {
       closeEvents(db);
     }
@@ -105,7 +106,7 @@ describe('observation source of the mem index', () => {
     const store = openMemStore(root);
     indexMemSources(store, root);
 
-    expect(getMem(store, memRowId('observation', eventsDbPath(omcRoot), 1))).not.toBeNull();
+    expect(getMem(store, root, projectMemRowId(root, 'observation', eventsDbPath(omcRoot), 1))).not.toBeNull();
   });
 
   it('gives mem_get the ids that the observation index shows', () => {
@@ -120,11 +121,11 @@ describe('observation source of the mem index', () => {
       closeEvents(db);
     }
 
-    const index = observationIndexLines(rows, { maxBytes: 9000, reference: eventsDbPath(omcRoot) });
+    const index = observationIndexLines(rows, { maxBytes: 9000, reference: eventsDbPath(omcRoot), projectRoot: root });
     const line = index.split('\n').find((text) => /^[0-9a-f]{10} \| /.test(text))!;
-    const entry = getMem(store, line.split(' | ')[0]);
+    const entry = getMem(store, root, line.split(' | ')[0]);
 
-    expect(entry?.kind).toBe('observation');
+    expect(entry?.kind).toBe(projectMemKind(root, 'observation'));
     expect(entry?.text).toContain(rows[0].title);
   });
 });

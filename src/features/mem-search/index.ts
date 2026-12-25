@@ -1,12 +1,15 @@
 /**
- * The three memory layers behind the mem tools. Rows come from registered sources (transcripts; observations and
- * summaries are written by their hooks through upsert) and are kept in the `mem` FTS index of each project. A row is
- * read back by a 10-character id: the first 10 hex digits of the SHA-1 of `<kind>:<reference>:<position>`. Secrets are
- * masked before a row is stored.
+ * The mem index behind the mem tools: the prior transcripts of one project, plus the observations and summaries the
+ * observer writes to the events database, indexed into the `mem-v2` FTS store. A row is read back by a 10-character id:
+ * the first 10 hex digits of the SHA-1 of `<kind>:<reference>:<position>`. The kind names the project (a hash of its root)
+ * and the source kind, so projects that share one index file never see each other's rows: the id, the state key and every
+ * read carry it. Only transcript rows whose working directory (`cwd`) lies inside the project's roots are indexed. Secrets
+ * are masked before a row is stored.
  */
 
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, statSync, type Stats } from 'node:fs';
+import { existsSync, readFileSync, rmSync, statSync, type Stats } from 'node:fs';
+import { isAbsolute, join, resolve } from 'node:path';
 import {
   getMeta,
   getRow,
@@ -24,13 +27,20 @@ import {
   eventsDbPath,
   observationRows,
   openEventsFile,
+  projectMemHash,
+  projectMemKind,
   summaryRows,
   type EventsDb,
 } from '../../../scripts/lib/observation-store.mjs';
-import { getOmcRoot } from '../../lib/worktree-paths.js';
-import { buildCurrentProjectTargets, extractTranscriptTexts } from '../session-history-search/index.js';
+import { getOmcRoot, getWorktreeRoot, resolveToWorktreeRoot } from '../../lib/worktree-paths.js';
+import {
+  buildCurrentProjectTargets,
+  currentProjectRootsOf,
+  extractTranscriptTexts,
+  isWithinProject,
+} from '../session-history-search/index.js';
 
-/** A row as a source reads it. `pos` orders the rows of one reference (a transcript line). */
+/** A row as a source reads it. `pos` orders the rows of one reference (a transcript line or an observation id). */
 export interface MemRow {
   pos: number;
   text: string;
@@ -43,7 +53,7 @@ export interface MemRow {
 export interface MemSource {
   kind: string;
   list(projectRoot: string): string[];
-  read(ref: string): MemRow[];
+  read(ref: string, projectRoot: string): MemRow[];
 }
 
 export interface MemHit {
@@ -63,6 +73,11 @@ export interface MemEntry {
   text: string;
 }
 
+const INDEX_NAME = 'mem-v2';
+// The index file of the earlier version. Its rows carry no project kind, so the file is removed at the first open.
+const LEGACY_INDEX_NAME = 'mem';
+// v3: the state key carries the project kind. A state of an earlier version has another key, so its files are read again.
+const STATE_PREFIX = 'transcript-state:v3:';
 const SOURCE_KIND_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
 const TITLE_CHARS = 80;
 const SEARCH_CANDIDATES = 50;
@@ -77,11 +92,34 @@ export function registerMemSource(source: MemSource): void {
   sources.set(source.kind, source);
 }
 
+/**
+ * The project root a mem tool works on: the git root of a directory it is bound to, or the directory itself when it lies
+ * outside git. Without a directory the tools use the host's project, which the caller resolves.
+ */
+export function memProjectRoot(directory: string): string {
+  const resolved = resolve(directory);
+  return getWorktreeRoot(resolved) === null ? resolved : resolveToWorktreeRoot(resolved);
+}
+
+/** The row kind of a project source: `<kind>-` and 12 hex digits of the hash of its root. */
+function projectKind(projectRoot: string, sourceKind: string): string {
+  return projectMemKind(projectRoot, sourceKind);
+}
+
+/** The row kind of the project's transcripts: `transcript-` and 12 hex digits of the hash of its root. */
+function kindOf(projectRoot: string): string {
+  return projectKind(projectRoot, 'transcript');
+}
+
+function belongsToProject(kind: string, projectRoot: string): boolean {
+  return kind.endsWith(`-${projectMemHash(projectRoot)}`);
+}
+
 function rowId(kind: string, ref: string, pos: number): string {
   return createHash('sha1').update(`${kind}:${ref}:${pos}`).digest('hex').slice(0, 10);
 }
 
-function readTranscript(ref: string): MemRow[] {
+function readTranscript(ref: string, roots: string[]): MemRow[] {
   const fallback = Math.floor(statSync(ref).mtimeMs);
   const rows: MemRow[] = [];
   readFileSync(ref, 'utf-8').split('\n').forEach((raw, index) => {
@@ -94,6 +132,7 @@ function readTranscript(ref: string): MemRow[] {
     }
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
     const entry = parsed as Record<string, unknown>;
+    if (typeof entry.cwd !== 'string' || !isAbsolute(entry.cwd) || !isWithinProject(entry.cwd, roots)) return;
     const texts = extractTranscriptTexts(entry);
     if (texts.length === 0) return;
     const time = typeof entry.timestamp === 'string' ? Date.parse(entry.timestamp) : Number.NaN;
@@ -112,7 +151,7 @@ registerMemSource({
   list: (projectRoot) => buildCurrentProjectTargets(projectRoot)
     .filter((target) => TRANSCRIPT_TARGETS.has(target.sourceType))
     .map((target) => target.filePath),
-  read: readTranscript,
+  read: (ref, projectRoot) => readTranscript(ref, currentProjectRootsOf(projectRoot, projectRoot)),
 });
 
 // The observer's observations and summaries, read from the events database of the project. Only with OMC_OBSERVATIONS=1; the
@@ -158,9 +197,17 @@ registerMemSource({
   }))),
 });
 
-/** The `mem` index of a project, under the project's OMC state root. Null when the FTS engine is unavailable. */
+// Removes the index file of the earlier version and its WAL and shared-memory companions. A missing file is not an error.
+function removeLegacyIndex(stateRoot: string): void {
+  const file = join(stateRoot, 'state', 'fts', `${LEGACY_INDEX_NAME}.db`);
+  for (const path of [file, `${file}-wal`, `${file}-shm`]) rmSync(path, { force: true });
+}
+
+/** The `mem-v2` index under the OMC state root of a project. Null when the FTS engine is unavailable. */
 export function openMemStore(projectRoot: string): FtsStore | null {
-  return openStore('mem', { stateRoot: getOmcRoot(projectRoot), retentionDays: null });
+  const stateRoot = getOmcRoot(projectRoot);
+  removeLegacyIndex(stateRoot);
+  return openStore(INDEX_NAME, { stateRoot, retentionDays: null });
 }
 
 function statOrNull(file: string): Stats | null {
@@ -186,6 +233,7 @@ export function indexMemSources(store: FtsStore | null, projectRoot: string): nu
   if (!store) return 0;
   let added = 0;
   for (const source of sources.values()) {
+    const kind = projectKind(projectRoot, source.kind);
     for (const ref of source.list(projectRoot)) {
       let stat: Stats;
       try {
@@ -193,23 +241,25 @@ export function indexMemSources(store: FtsStore | null, projectRoot: string): nu
       } catch {
         continue;
       }
-      const stateKey = `source:${source.kind}:${ref}`;
+      const stateKey = `${STATE_PREFIX}${kind}:${ref}`;
       const state = stateOf(ref, stat);
       if (getMeta(store, stateKey) === state) continue;
       let rows: MemRow[];
       try {
-        rows = source.read(ref);
+        rows = source.read(ref, projectRoot);
       } catch {
         continue;
       }
-      const result = upsert(store, source.kind, ref, rows.map((row) => ({
-        key: rowId(source.kind, ref, row.pos),
+      const result = upsert(store, kind, ref, rows.map((row) => ({
+        key: rowId(kind, ref, row.pos),
         pos: row.pos,
         text: row.text,
         created: row.created,
         session: row.session,
       })));
-      added += result?.added ?? 0;
+      // A damaged index was replaced by an empty one: no state is written, so the next pass reads this file again.
+      if (result === null) continue;
+      added += result.added;
       setMeta(store, stateKey, state);
     }
   }
@@ -227,7 +277,7 @@ function entryOf(row: Row): MemEntry {
 
 export interface MemSearchOptions {
   query: string;
-  /** The kind to search; default `transcript`. Other kinds are returned only when named. */
+  /** The source kind to search; default `transcript`. Scoped to the project. */
   kind?: string;
   /** Keep rows created at or after this time, in milliseconds. */
   since?: number;
@@ -235,14 +285,15 @@ export interface MemSearchOptions {
   limit?: number;
 }
 
-/** The rows that match the query, best first, one per row id. */
-export function searchMem(store: FtsStore | null, options: MemSearchOptions): MemHit[] {
+/** The rows of the project that match the query, best first, one per row id. */
+export function searchMem(store: FtsStore | null, projectRoot: string, options: MemSearchOptions): MemHit[] {
   const limit = options.limit ?? 10;
   if (!Number.isInteger(limit) || limit < 1 || limit > 20) throw new TypeError('limit must be 1..20');
   const hits = search(store, options.query, {
     limit: SEARCH_CANDIDATES,
-    kind: options.kind ?? 'transcript',
+    kind: options.kind ? projectKind(projectRoot, options.kind) : kindOf(projectRoot),
     since: options.since ?? null,
+    perSource: true,
   });
   const out: MemHit[] = [];
   const seen = new Set<string>();
@@ -257,14 +308,25 @@ export function searchMem(store: FtsStore | null, options: MemSearchOptions): Me
   return out;
 }
 
-/** The row with this id and up to `before` and `after` rows of the same reference around it, in time order. Null for an unknown id. */
-export function timelineMem(store: FtsStore | null, id: string, options: { before?: number; after?: number } = {}): MemEntry[] | null {
+/**
+ * The row of the project with this id and up to `before` and `after` rows of the same reference around it, in time order.
+ * Null for an unknown id and for a row of another project.
+ */
+export function timelineMem(
+  store: FtsStore | null,
+  projectRoot: string,
+  id: string,
+  options: { before?: number; after?: number } = {},
+): MemEntry[] | null {
   const rows = neighbors(store, id, { before: options.before ?? 0, after: options.after ?? 0 });
-  return rows === null ? null : rows.map(entryOf);
+  if (rows === null) return null;
+  const row = rows.find((entry) => entry.key === id);
+  if (!row || !belongsToProject(row.kind, projectRoot)) return null;
+  return rows.map(entryOf);
 }
 
-/** The whole row with this id, or null. */
-export function getMem(store: FtsStore | null, id: string): MemEntry | null {
+/** The whole row of the project with this id, or null (also for a row of another project). */
+export function getMem(store: FtsStore | null, projectRoot: string, id: string): MemEntry | null {
   const row = getRow(store, id);
-  return row ? entryOf(row) : null;
+  return row && belongsToProject(row.kind, projectRoot) ? entryOf(row) : null;
 }

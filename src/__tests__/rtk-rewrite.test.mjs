@@ -151,6 +151,23 @@ describe('pre-tool-enforcer rtk rewrite (OMC_RTK=1)', () => {
     expect(rtkCalled).toBe(false);
   });
 
+  it('keeps a test command as written while the TDD guard is on, so the guard sees its run', () => {
+    const { out, rtkCalled } = bashCall('npm test', { env: { ...RTK_ON, OMC_TDD_GUARD: '1' } });
+    expect(out.hookSpecificOutput?.updatedInput).toBeUndefined();
+    expect(rtkCalled).toBe(false);
+  });
+
+  it('still rewrites a test command when the TDD guard is off', () => {
+    const { out, rtkCalled } = bashCall('npm test', { env: RTK_ON });
+    expect(out.hookSpecificOutput.updatedInput).toEqual({ command: 'rtk npm test', description: 'd' });
+    expect(rtkCalled).toBe(true);
+  });
+
+  it('still rewrites a non-test command while the TDD guard is on', () => {
+    const { out } = bashCall('git status', { env: { ...RTK_ON, OMC_TDD_GUARD: '1' } });
+    expect(out.hookSpecificOutput.updatedInput).toEqual({ command: 'rtk git status', description: 'd' });
+  });
+
   it('does not rewrite in auto permission mode', () => {
     const { out, rtkCalled } = bashCall('git status', { env: RTK_ON, payload: { permission_mode: 'auto' } });
     expect(out.hookSpecificOutput?.updatedInput).toBeUndefined();
