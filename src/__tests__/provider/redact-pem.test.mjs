@@ -7,9 +7,9 @@ const require = createRequire(import.meta.url);
 const { mask } = require(fileURLToPath(new URL('../../../scripts/provider/lib/redact.cjs', import.meta.url)));
 
 describe('PEM private key blocks are masked without losing the text around them', () => {
-  it('a header quoted in prose without an END line masks the header only', () => {
+  it('a header quoted in prose without a key line after it is not masked', () => {
     expect(mask('Use -----BEGIN PRIVATE KEY----- as the marker.\nNext line of prose here.\n')).toBe(
-      'Use [REDACTED] as the marker.\nNext line of prose here.\n',
+      'Use -----BEGIN PRIVATE KEY----- as the marker.\nNext line of prose here.\n',
     );
   });
 
@@ -39,18 +39,26 @@ describe('PEM private key blocks are masked without losing the text around them'
     expect(masked.split('\n')).toHaveLength(text.split('\n').length);
   });
 
-  it('a PEM header, a line break, 80 000 spaces and an exclamation mark are masked in under one second', () => {
+  it('a PEM header, a line break, 80 000 spaces and an exclamation mark are scanned in under one second and not masked', () => {
+    const text = `-----BEGIN PRIVATE KEY-----\n${' '.repeat(80000)}!`;
     const started = Date.now();
-    const masked = mask(`-----BEGIN PRIVATE KEY-----\n${' '.repeat(80000)}!`);
+    const masked = mask(text);
     expect(Date.now() - started).toBeLessThan(1000);
-    expect(masked).toContain('[REDACTED]');
+    expect(masked).toBe(text);
   });
 
-  it('a PEM header between 80 000 spaces on each side is masked in under one second', () => {
+  it('a key line after 80 000 spaces that follow a PEM header is masked in under one second', () => {
     const started = Date.now();
-    const masked = mask(`${' '.repeat(80000)}\n-----BEGIN PRIVATE KEY-----${' '.repeat(80000)}\nafter\n`);
+    const masked = mask(`-----BEGIN PRIVATE KEY-----\n${' '.repeat(80000)}\nMIIBOgIBAAJBAKj34GkxFhD90vcNLYLInFEX6Ppy1tPf9Cnzj4p4WGeK\nafter\n`);
     expect(Date.now() - started).toBeLessThan(1000);
-    expect(masked).toContain('[REDACTED]');
-    expect(masked.endsWith('\nafter\n')).toBe(true);
+    expect(masked).toBe('[REDACTED]\n\n\nafter\n');
+  });
+
+  it('a PEM header between 80 000 spaces on each side and a plain line after it is scanned in under one second and not masked', () => {
+    const text = `${' '.repeat(80000)}\n-----BEGIN PRIVATE KEY-----${' '.repeat(80000)}\nafter\n`;
+    const started = Date.now();
+    const masked = mask(text);
+    expect(Date.now() - started).toBeLessThan(1000);
+    expect(masked).toBe(text);
   });
 });
