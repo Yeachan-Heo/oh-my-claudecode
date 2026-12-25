@@ -1,0 +1,124 @@
+---
+name: map
+description: The yard's skill map in delivery-loop order. Use when you know the job but not its owner. Help questions return a grounded suggestion; explicit work requests route to the owning skill.
+argument-hint: "[what are you trying to do]"
+disable-model-invocation: true
+---
+
+# Map
+
+You know something needs doing; you do not know which skill owns it. Find the job below. For a help question, read the relevant skill and return a grounded suggested prompt and source pointer. This help turn ends there. An explicit request to do the work may route to a model-invocable skill; manual-only routes give the user its slash command. Each routed skill owns its procedure.
+
+## Explicit bundled recipes
+
+For `--playbook <id>`, read [the bundled catalog](playbooks/index.json), then the selected recipe under `playbooks/`. The catalog owns the allowed IDs and native owners. Match exactly one ID and forward it with the task to that owner. Reject unknown, repeated, missing, or owner-incompatible selections; treat quoted examples, escaped flags, and text after an unquoted `--` as task data. A recipe is additional instructions, not proof that work ran or permission to start a mode, publish, merge, delete, install, or spend an evaluation budget.
+
+Read the selected recipe before following it. Report its named unavailable-host requirements rather than substituting a fake implementation. The map can explain a recipe without invoking its owner. Explicit execution still follows the owner's approval and permission boundaries.
+
+## The delivery loop
+
+| You are here | Skill |
+|---|---|
+| External work arrived (issues, PRs, reports) | `harbor` |
+| A non-engineer handed you a chat log as requirements | `intent` |
+| The destination is foggy — the first three decisions cannot be stated yet | `ask-navigator` |
+| Vague idea; questions must come before anything else | `deep-interview` |
+| Requirements are clear; you need a plan | `plan` (multi-perspective consensus: `ralplan`) |
+| Approved plan; decompose and ship end to end with human checkpoints | `launch` |
+| One task; persistence until verified complete | `ralph` |
+| Hands-off idea-to-code | `autopilot` |
+| Work needs coordinated parallel workers | `team` |
+| One approved task carried through verified code | `execute` |
+| One attempt risks locking in the wrong shape | `arena` |
+| Code crosses a function boundary; designs should compete first | `architect` |
+| Finished work needs attack before it ships | `interrogate` |
+| A design question prose cannot settle | `loft` |
+| Finished work needs judgment | `review` |
+| Something claims to be done | `verify` |
+| Work is landing as a PR | `pr` |
+| An open PR needs driving to merge-ready | `babysit` |
+| The run taught the environment something | `refit` |
+
+## On-ramps (off the main loop)
+
+| Job | Skill |
+|---|---|
+| A bug needs its root cause | `debug`; competing-hypothesis tracing: `trace` |
+| The question is why the code is this way | `why` |
+| A subsystem needs explaining | `how`; as a lesson: `teach` |
+| A risky change needs its blast radius mapped | `blast-radius` |
+| The same agent mistake keeps recurring | `correct` |
+| Long autonomous work needs an audit trail | `show-me-your-work` |
+| No bundled skill fits the task shape | `figure-it-out` (designs one, validated against anchors) |
+| A property tests cannot reach needs formal proof | `create-formal-verification-skill`; drifted spec: `maintain-formal-verification-skill` |
+| A flow or protocol bug shows up as a path through states | `statechart` |
+| The repo needs its own verification commands recorded | `create-verification-skill`; drifted commands: `maintain-verification-skill` |
+| Roles should run on chosen models | `models` |
+| Tests should drive the implementation | `tdd` |
+| The codebase is getting harder to change | `architecture-survey` |
+| AI-generated slop needs cleanup | `ai-slop-cleaner` |
+| A measured number needs vetting before it is reported or acted on | `benchmark-checklist` |
+| A delegated brief needs cross-cutting judgment guardrails | `principles` |
+| An open question needs grounded answers | `research`; external docs: `external-context` |
+| Knowledge should compound across sessions | `wiki`; durable project memory: `remember` |
+| A recurring autonomous improvement loop | `self-improve`; durable goal ledger: `ultragoal` |
+| A session needs reorientation across its pivots and outcomes | `session-flow` — run `/oh-my-claudecode:session-flow` manually |
+| Visual work needs verdicts or diagrams | `visual-verdict`; `diagram` |
+
+## Utilities
+
+| Job | Skill |
+|---|---|
+| Install, diagnose, configure | `omc-setup`; `omc-doctor`; `configure-notifications` |
+| Manage skills themselves | `skill` (local); `skillify` (extract from session) |
+| A change needs its companion files in the same PR | `co-change` |
+| Inspect orchestration state | `trace` (also the tracing lane); `graph` (DAG runtime) |
+| Cancel a mode | `cancel` |
+| CI is red on a PR you own | `fix-ci`; review threads: `get-pr-comments`; conflicts: `fix-merge-conflicts` |
+| The user missed the session | `ketchup`; as a subtitled video: `ketchup-video`; after a break or crash: `recall` |
+| A brief is vague | `sharpen`; playback before starting: `in-your-own-words` |
+| A reply was too dense | `bro` |
+| Shipping prose needs the standard | `technical-writing`; TS type discipline: `typescript-best-practices` |
+| The period's authored work needs summarizing | `what-did-i-get-done` |
+| A queue must land as one stacked PR chain | `stacked-delivery`; watch state: `babysit` |
+| A measured target needs climbing over multiple rounds | `hillclimb` |
+| A long session's lessons should be banked as skill edits | `reflect`; extraction: `skillify` |
+| A cross-project personal behavior profile is wanted | `personal-mode`; single facts: `remember` |
+| Several PRs in several repositories need one inventory and change watch | `pr-program` — run `/oh-my-claudecode:pr-program` manually |
+
+## Rules
+
+- Help questions return a suggested prompt and source pointer without starting the suggested workflow. Explicit execution requests route to one appropriate Skill-tool call when model invocation is supported. For a manual-only route, show its slash command.
+- When two rows both fit, the delivery loop above is the tiebreak: earlier legs come first.
+- Phase boundaries (continue / re-enter from disk / hand off / compact) are defined in `launch`'s Context hygiene — the map does not restate them.
+- A job matching no row is itself information: say so plainly rather than picking the nearest-sounding skill.
+
+<!-- omc-native-guidance:playbooks:start -->
+## Bundled playbooks
+Catalog: `playbooks/index.json` relative to this skill directory.
+- `--playbook authoring-a-skill`: read `playbooks/authoring-a-skill.md` (native owner `skill`).
+- `--playbook autonomous-run`: read `playbooks/autonomous-run.md` (native owner `ralph`).
+- `--playbook autopilot-full`: read `playbooks/autopilot-full.md` (native owner `autopilot`).
+- `--playbook autopilot-stack`: read `playbooks/autopilot-stack.md` (native owner `stacked-delivery`).
+- `--playbook babysit`: read `playbooks/babysit.md` (native owner `babysit`).
+- `--playbook bug-fix`: read `playbooks/bug-fix.md` (native owner `debug`).
+- `--playbook eval`: read `playbooks/eval.md` (native owner `arena`).
+- `--playbook feature`: read `playbooks/feature.md` (native owner `execute`).
+- `--playbook hillclimb`: read `playbooks/hillclimb.md` (native owner `hillclimb`).
+- `--playbook investigation`: read `playbooks/investigation.md` (native owner `research`).
+- `--playbook multi-phase-plan`: read `playbooks/multi-phase-plan.md` (native owner `plan`).
+- `--playbook opening-a-pr`: read `playbooks/opening-a-pr.md` (native owner `pr`).
+- `--playbook pause-safely`: read `playbooks/pause-safely.md` (native owner `cancel`).
+- `--playbook perf-issue`: read `playbooks/perf-issue.md` (native owner `debug`).
+- `--playbook prototype`: read `playbooks/prototype.md` (native owner `architect`).
+- `--playbook refactoring`: read `playbooks/refactoring.md` (native owner `execute`).
+- `--playbook runtime-forensics`: read `playbooks/runtime-forensics.md` (native owner `debug`).
+- `--playbook session-pickup`: read `playbooks/session-pickup.md` (native owner `recall`).
+- `--playbook shipping`: read `playbooks/shipping.md` (native owner `stacked-delivery`).
+- `--playbook trace-forensics`: read `playbooks/trace-forensics.md` (native owner `trace`).
+- `--playbook visual-parity`: read `playbooks/visual-parity.md` (native owner `visual-verdict`).
+- `--playbook worktree-cleanup`: read `playbooks/worktree-cleanup.md` (native owner `project-session-manager`).
+Direct Skill invocations must inspect the invocation arguments. A bare `--playbook ID` or `--playbook=ID` selects exactly one listed recipe. Quoted or escaped flags, backtick spans, and text after a bare `--` remain literal task text.
+Read the selected resource as additional instructions before proceeding. Missing, unknown, conflicting, or wrong-owner selections are errors; do not fall back to the ordinary workflow. Without an explicit selector, keep the ordinary skill behavior.
+Selection does not execute a workflow, change state, grant permissions, or provide approval. Preserve the requested scope and any --review restriction.
+<!-- omc-native-guidance:playbooks:end -->
