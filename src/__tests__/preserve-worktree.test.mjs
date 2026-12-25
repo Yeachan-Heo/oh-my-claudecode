@@ -6,7 +6,12 @@ import process from 'node:process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
-import { preserveDirtyWorktree, prunePreserved, unquoteGitPath } from '../../scripts/lib/preserve-worktree.mjs';
+import {
+  preserveDirtyWorktree,
+  preserveMaxBytesFromEnv,
+  prunePreserved,
+  unquoteGitPath,
+} from '../../scripts/lib/preserve-worktree.mjs';
 
 const created = [];
 afterAll(() => {
@@ -303,6 +308,39 @@ describe('preserveDirtyWorktree', () => {
 
     expect(readFileSync(join(result.path, 'plain', 'a.txt'), 'utf8')).toBe('kept\n');
     expect(result.snapshotComplete).toBe(true);
+  });
+
+  it('orders the files of a nested repository by its own ignore rules before the byte limit', () => {
+    const repo = makeRepo();
+    const sub = join(repo, 'sub');
+    mkdirSync(sub);
+    git(sub, ['init', '-q']);
+    writeFileSync(join(sub, '.gitignore'), '*.bin\n');
+    writeFileSync(join(sub, 'a.bin'), 'a'.repeat(40));
+    writeFileSync(join(sub, 'z.txt'), 'z'.repeat(30));
+
+    const result = preserveDirtyWorktree(repo, { commonDirOf: repo, maxBytes: preserveMaxBytesFromEnv('50') });
+
+    expect(readFileSync(join(result.path, 'untracked', 'sub', 'z.txt'), 'utf8')).toBe('z'.repeat(30));
+    expect(existsSync(join(result.path, 'untracked', 'sub', 'a.bin'))).toBe(false);
+    expect(existsSync(join(result.path, 'untracked', 'sub', '.git'))).toBe(false);
+    expect(result.incompleteReasons).toContain('max-bytes');
+    const manifest = JSON.parse(readFileSync(join(result.path, 'manifest.json'), 'utf8'));
+    expect(manifest.untracked).toContainEqual(expect.objectContaining({ path: 'sub/a.bin', copied: false, ignored: true }));
+  });
+
+  it('copies the untracked file of a directory that also holds an ignored file, with a small byte limit', () => {
+    const repo = makeRepo();
+    writeFileSync(join(repo, '.git', 'info', 'exclude'), '*.bin\n');
+    mkdirSync(join(repo, 'mix'));
+    writeFileSync(join(repo, 'mix', 'a.bin'), 'a'.repeat(40));
+    writeFileSync(join(repo, 'mix', 'z.txt'), 'z'.repeat(30));
+
+    for (const cleanArgs of [undefined, ['-fd']]) {
+      const result = preserveDirtyWorktree(repo, { commonDirOf: repo, cleanArgs, maxBytes: preserveMaxBytesFromEnv('50') });
+      expect(readFileSync(join(result.path, 'untracked', 'mix', 'z.txt'), 'utf8')).toBe('z'.repeat(30));
+      expect(existsSync(join(result.path, 'untracked', 'mix', 'a.bin'))).toBe(false);
+    }
   });
 });
 

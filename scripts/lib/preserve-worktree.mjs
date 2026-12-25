@@ -168,6 +168,7 @@ function makeContext({ budgetMs, maxBytes }) {
     skip: new Set(),
     skipNames: new Set(),
     skipped: [],
+    nested: [],
     ignored: () => false,
     overBudget: () => Date.now() > deadline,
   };
@@ -214,7 +215,10 @@ function walkInto(root, rel, out, ctx) {
       out.push({ path: rel, type: 'other', reason: 'unreadable' });
       return;
     }
+    // A nested repository is recorded: git ignores its files by its own rules, and its .git is repository metadata, not work-tree content.
+    if (rel !== '' && existsSync(join(abs, '.git'))) ctx.nested.push(rel);
     for (const child of children) {
+      if (child === '.git') continue;
       const childRel = rel === '' ? child : `${rel}/${child}`;
       if (ctx.skip.has(childRel)) continue;
       // A nested repository has its own ignore rules: its node_modules is skipped when it ignores it, as the outer repository's are.
@@ -241,10 +245,12 @@ function walkInto(root, rel, out, ctx) {
 
 // Entries for the paths, with the content hash of every file and link that fits in the byte limit. A file over the limit is not copied.
 function inventory(root, rels, ctx) {
-  const entries = [];
-  for (const rel of rels) walkInto(root, rel, entries, ctx);
+  const walked = [];
+  for (const rel of rels) walkInto(root, rel.replace(/\/$/, ''), walked, ctx);
+  for (const entry of walked) entry.ignored = ctx.ignored(entry.path);
+  // Files git does not ignore come first, so the byte limit and the time budget leave the ignored files out before the others.
+  const entries = [...walked.filter((entry) => !entry.ignored), ...walked.filter((entry) => entry.ignored)];
   for (const entry of entries) {
-    entry.ignored = ctx.ignored(entry.path);
     if (entry.type === 'symlink') {
       entry.sha256 = sha256(entry.target);
       entry.copyable = true;
@@ -268,9 +274,15 @@ function inventory(root, rels, ctx) {
 }
 
 function copyEntries(entries, srcRoot, destRoot, ctx) {
-  for (const entry of entries) {
+  for (const [index, entry] of entries.entries()) {
     if (!entry.copyable) continue;
     if (ctx.overBudget()) {
+      // Time is up: every entry still to copy gets the budget reason, an ignored one also the ignored-omitted reason.
+      for (const left of entries.slice(index)) {
+        if (!left.copyable) continue;
+        left.reason = 'budget';
+        if (left.ignored) ctx.reasons.add('ignored-omitted');
+      }
       ctx.reasons.add('budget');
       return;
     }
@@ -388,6 +400,35 @@ function ignoredDirsNamed(dir, names) {
     .sort();
 }
 
+// The ignored files of the repository at dir, as paths relative to it. Unlike ignoredPathSet, an ignored directory is listed file by file.
+function ignoredFiles(dir) {
+  return new Set(
+    runGit(dir, ['ls-files', '--others', '--ignored', '--exclude-standard', '-z'])
+      .toString('utf8')
+      .split('\0')
+      .filter((path) => path !== ''),
+  );
+}
+
+// The ignore check of the paths under dir. A path inside a nested repository follows the rules of that repository, read once; any other
+// path follows the rules of dir. ctx.nested lists the nested repositories the walk found, so the check runs after the walk.
+function ignoreChecker(dir, ctx) {
+  let outer = null;
+  const nested = new Map();
+  return (path) => {
+    let root = null;
+    for (const candidate of ctx.nested) {
+      if (path.startsWith(`${candidate}/`) && (root === null || candidate.length > root.length)) root = candidate;
+    }
+    if (root === null) {
+      outer ??= ignoredPathSet(dir);
+      return ignoredBy(outer, path);
+    }
+    if (!nested.has(root)) nested.set(root, ignoredFiles(join(dir, root)));
+    return ignoredBy(nested.get(root), path.slice(root.length + 1));
+  };
+}
+
 function preserveGit({ dir, commonDir, cleanArgs, skipIgnoredDirs, targetUncertain, options }) {
   const ctx = makeContext(options);
   const skipped = skipIgnoredDirs ? ignoredDirsNamed(dir, skipIgnoredDirs) : [];
@@ -397,12 +438,8 @@ function preserveGit({ dir, commonDir, cleanArgs, skipIgnoredDirs, targetUncerta
   const underSkipped = (path) => skipped.some((skip) => path === skip || path.startsWith(`${skip}/`));
   const status = runGit(dir, ['status', '--porcelain', '-z', '--untracked-files=all', '--', '.', ':(exclude).omc']);
   const removable = cleanArgs ? cleanPaths(dir, cleanArgs) : [];
-  const ignored = cleanArgs ? ignoredPathSet(dir) : new Set();
-  const isIgnored = (path) => ignoredBy(ignored, path);
-  ctx.ignored = isIgnored;
+  ctx.ignored = ignoreChecker(dir, ctx);
   const listed = (cleanArgs ? removable : untrackedPaths(dir)).filter((path) => !underSkipped(path));
-  // Untracked paths are copied first: when the byte limit or the time budget runs out, the ignored files are the ones left out.
-  const ordered = [...listed.filter((path) => !isIgnored(path)), ...listed.filter(isIgnored)];
   if (status.length === 0 && listed.length === 0) {
     return outcome({ dirty: false, reasons: targetUncertain ? ['target-unknown'] : [], skipped });
   }
@@ -415,7 +452,7 @@ function preserveGit({ dir, commonDir, cleanArgs, skipIgnoredDirs, targetUncerta
   else diff = runGit(dir, ['diff', 'HEAD', '--binary']);
   const diffSha256 = diff === null ? null : sha256(diff);
 
-  const entries = inventory(dir, ordered, ctx);
+  const entries = inventory(dir, listed, ctx);
   const dedupKey = sha256(
     JSON.stringify({
       head,
