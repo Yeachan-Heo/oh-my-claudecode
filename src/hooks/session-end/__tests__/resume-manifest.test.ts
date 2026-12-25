@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  claimSessionEndDiscoveryTickets,
   mutateSessionEndJob,
   prepareCoreManifest,
   readSessionEndJob,
@@ -47,5 +48,40 @@ describe('session-end manifest: resumed session', () => {
 
     expect(second).not.toBeNull();
     expect(second!.phase).not.toBe('complete');
+  });
+
+  it('the discovery ticket of a completed manifest is claimable again for the manifest of the resumed end', () => {
+    const directory = tmp('s5970-project-');
+    const sessionId = 'resumed-ticket-s5970';
+    expect(prepareCoreManifest(directory, sessionId, {})).not.toBeNull();
+    expect(mutateSessionEndJob(directory, sessionId, readSessionEndJob(directory, sessionId)!.revision, (job) => {
+      job.phase = 'complete';
+      job.owner = null;
+    })).not.toBeNull();
+    // The claim of the completed job acknowledges its ticket and hands out nothing.
+    expect(claimSessionEndDiscoveryTickets(directory)).toEqual([]);
+
+    expect(prepareCoreManifest(directory, sessionId, {})).not.toBeNull();
+    expect(claimSessionEndDiscoveryTickets(directory).map((ticket) => ticket.sessionId)).toEqual([sessionId]);
+  });
+
+  it('sealing the wiki intent of a resumed session before its core manifest keeps the new end', () => {
+    const directory = tmp('s5970-project-');
+    const sessionId = 'resumed-wiki-s5970';
+    expect(prepareCoreManifest(directory, sessionId, {})).not.toBeNull();
+    expect(sealCoreManifest(directory, sessionId)).not.toBeNull();
+    expect(mutateSessionEndJob(directory, sessionId, readSessionEndJob(directory, sessionId)!.revision, (job) => {
+      job.phase = 'complete';
+      job.owner = null;
+    })).not.toBeNull();
+
+    // The production order: the wiki intent is sealed first, then the core manifest is prepared.
+    const sealed = sealWikiManifest(directory, sessionId, { captured: true })!;
+    expect(sealed.phase).not.toBe('complete');
+    expect(sealed.producers.wiki.state).toBe('sealed');
+    expect(prepareCoreManifest(directory, sessionId, {})).not.toBeNull();
+    const job = readSessionEndJob(directory, sessionId)!;
+    expect(job.producers.core.state).toBe('prepared');
+    expect(job.producers.wiki.state).toBe('sealed');
   });
 });
