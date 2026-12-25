@@ -18,6 +18,8 @@ const CREDENTIAL_SHAPE_PATTERNS = [
   [/\b(AKIA|ASIA)[0-9A-Z]{16}\b/g, '$1[REDACTED]'],
   [/((?:[?&;_]|^)token=)[^&\s"']{4,}/gi, '$1[REDACTED]'],
   [/("(?:api_key|authorization|x-api-key|token|access_token|bearer)"\s*:\s*)"[^"]*"/gi, '$1"[REDACTED]"'],
+  // PEM and OpenSSH private key blocks: from the BEGIN line to the END line, body included; to the end of the text when the END line is cut off.
+  [/-----BEGIN ((?:[A-Z0-9]+ )*PRIVATE KEY)-----[\s\S]*?(?:-----END \1-----|$)/g, '[REDACTED]'],
   // Provider keys have the form <hex>.<chars>. The whole key is masked, so no
   // tail after the dot is left behind; the hex part must not sit inside a longer word.
   [/(?<![\w=-])[0-9a-f]{24,}\.[A-Za-z0-9_-]{8,}(?![\w.])/g, '[REDACTED]'],
