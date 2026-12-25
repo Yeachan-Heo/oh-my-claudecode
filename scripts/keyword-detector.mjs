@@ -2515,13 +2515,13 @@ async function main() {
     await recordPromptShape(data);
     finishPlanAttestationNotice = await attachPlanAttestationNotice(data, omcRoot);
 
-    // With OMC_PRIVATE_TAGS=1 the private text is removed once, here, so the workflow state and the JEV shadow never keep it.
+    // With OMC_PRIVATE_TAGS=1 the private text is removed once, here, so the workflow state never keeps it.
     let prompt = process.env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(extractPrompt(input)) : extractPrompt(input);
     if (!prompt) {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
       return;
     }
-    // The off-record switch is written before the Jev calls below, so they see it. A failed write never breaks the hook.
+    // The off-record switch is written here; the session's later hooks read it. A failed write never breaks the hook.
     const recordCommand = offRecordCommand(prompt);
     // A near miss of the command (`omc: off-record.`) records nothing, so it is said out loud like an off command that recorded nothing.
     if (offRecordNearMiss(prompt)) finishOffRecordNotice = attachOffRecordNotice(offRecordMarkedSync(sessionId) ? OFF_RECORD_NEAR_MISS_STAYS : OFF_RECORD_NOT_STARTED);

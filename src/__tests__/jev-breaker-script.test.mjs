@@ -1223,7 +1223,7 @@ function openBreakerFile(env, seconds = 300) {
 
 describe('outage notice in a hook script', () => {
   it('shows one systemMessage per session and outage; the rest of the output is unchanged', async () => {
-    const env = jevEnv({ OMC_JEV: 'simplifier-trigger', OMC_JEV_BREAKER: '1' });
+    const env = jevEnv({ OMC_JEV: 'model-routing', OMC_JEV_BREAKER: '1' });
     const state = openBreakerFile(env);
     const first = await runEnforcer('session-a', env);
     expect(first.systemMessage).toBe(outageMessage(state));
@@ -1243,7 +1243,7 @@ describe('outage notice in a hook script', () => {
   }, 60_000);
 
   it('a hook inside a subagent neither shows nor uses up the notice of its session', async () => {
-    const env = jevEnv({ OMC_JEV: 'simplifier-trigger', OMC_JEV_BREAKER: '1' });
+    const env = jevEnv({ OMC_JEV: 'model-routing', OMC_JEV_BREAKER: '1' });
     const state = openBreakerFile(env);
     // Subagents share the session id; their output does not reach the user.
     const inAgent = await runEnforcer('session-a', env, 'agent-1');
@@ -1256,7 +1256,7 @@ describe('outage notice in a hook script', () => {
   }, 60_000);
 
   it('without OMC_JEV_BREAKER an open breaker file changes nothing', async () => {
-    const env = jevEnv({ OMC_JEV: 'simplifier-trigger' });
+    const env = jevEnv({ OMC_JEV: 'model-routing' });
     openBreakerFile(env);
     const output = await runEnforcer('session-a', env);
     expect(output.systemMessage).toBeUndefined();
@@ -1301,7 +1301,7 @@ describe('outage notice in a hook script', () => {
 
   it('active mode: the request that opens the breaker shows the notice in the same hook output', async () => {
     const stub = await startStub(() => ({ status: 503, headers: { 'Retry-After': '30' } }));
-    const env = jevEnv({ OMC_JEV: 'simplifier-trigger:active', OMC_JEV_SLOP_WARNING_APPLY: '1', OMC_JEV_BREAKER: '1', OMC_JEV_ENDPOINT: stub.endpoint, OMC_JEV_TIMEOUT_MS: '5000' });
+    const env = jevEnv({ OMC_JEV: 'model-routing:active', OMC_JEV_BREAKER: '1', OMC_JEV_ENDPOINT: stub.endpoint, OMC_JEV_TIMEOUT_MS: '5000' });
     const first = await runEnforcer('session-a', env);
     expect(first.systemMessage).toMatch(/^\[OMC\] Jev requests paused until \d\d:\d\d \(HTTP 503\); hooks decide without Jev until then\.$/);
     expect((await runEnforcer('session-a', env)).systemMessage).toBeUndefined();
@@ -1310,7 +1310,7 @@ describe('outage notice in a hook script', () => {
 
   it('active mode with an open breaker: no request, no wait for the resolver, no missing-response count', async () => {
     const stub = await startStub(() => ({ status: 200, delayMs: 8000 }));
-    const env = jevEnv({ OMC_JEV: 'simplifier-trigger:active', OMC_JEV_SLOP_WARNING_APPLY: '1', OMC_JEV_BREAKER: '1', OMC_JEV_ENDPOINT: stub.endpoint, OMC_JEV_TIMEOUT_MS: '100' });
+    const env = jevEnv({ OMC_JEV: 'model-routing:active', OMC_JEV_BREAKER: '1', OMC_JEV_ENDPOINT: stub.endpoint, OMC_JEV_TIMEOUT_MS: '100' });
     const state = openBreakerFile(env);
     for (const session of ['session-a', 'session-b', 'session-c', 'session-d']) {
       const output = await runEnforcer(session, env);
@@ -1376,8 +1376,7 @@ describe('active hook and its resolver process', () => {
 
   function preloadEnv(mode, overrides = {}) {
     return jevEnv({
-      OMC_JEV: 'simplifier-trigger:active',
-      OMC_JEV_SLOP_WARNING_APPLY: '1',
+      OMC_JEV: 'model-routing:active',
       OMC_JEV_BREAKER: '1',
       OMC_JEV_TIMEOUT_MS: '1000',
       NODE_OPTIONS: '--require ' + writePreload(),
@@ -1393,9 +1392,9 @@ describe('active hook and its resolver process', () => {
     await runEnforcer('session-a', env);
     const after = Date.now();
     const seen = JSON.parse(readFileSync(env.TEST_RESOLVER_SEEN, 'utf8'));
-    // kill time = spawn + OMC_JEV_TIMEOUT_MS (1000) + 500 ms buffer, less 100 ms
-    expect(Number(seen.deadline)).toBeGreaterThanOrEqual(before + 1400);
-    expect(Number(seen.deadline)).toBeLessThanOrEqual(after + 1400);
+    // kill time = spawn + OMC_JEV_TIMEOUT_MS (1000) + 3500 ms model-routing buffer, less 100 ms
+    expect(Number(seen.deadline)).toBeGreaterThanOrEqual(before + 4400);
+    expect(Number(seen.deadline)).toBeLessThanOrEqual(after + 4400);
     rmSync(env.TEST_RESOLVER_SEEN);
     await runEnforcer('session-b', { ...env, OMC_JEV_BREAKER: '' });
     expect(JSON.parse(readFileSync(env.TEST_RESOLVER_SEEN, 'utf8')).deadline).toBeNull();
@@ -1404,10 +1403,10 @@ describe('active hook and its resolver process', () => {
   it('a resolver killed after the hook limit leaves a degraded row with how it ended, and no missing-response count', async () => {
     const env = preloadEnv('hang');
     const output = await runEnforcer('session-a', env);
-    expect(output.hookSpecificOutput.additionalContext).toContain('SLOP WARNING'); // the twin decided
+    expect(output.hookSpecificOutput.additionalContext).toContain('SLOP WARNING'); // the hook went on with its own rules
     const rows = await waitForRows(env, 1);
     expect(rows).toHaveLength(1);
-    expect(rows[0]).toMatchObject({ point: 'simplifier-trigger', mode: 'degraded', reason: 'resolver-timeout' });
+    expect(rows[0]).toMatchObject({ point: 'model-routing', mode: 'degraded', reason: 'resolver-timeout' });
     expect(rows[0].spawn_error).toBeUndefined();
     expect(rows[0].exit_status).toBeUndefined();
     expect(rows[0].exit_signal).toBe('SIGTERM');
@@ -1422,7 +1421,7 @@ describe('active hook and its resolver process', () => {
     await runEnforcer('session-a', env);
     const rows = await waitForRows(env, 1);
     expect(rows).toHaveLength(1);
-    expect(rows[0]).toMatchObject({ point: 'simplifier-trigger', mode: 'degraded', reason: 'resolver-exit', exit_status: 3 });
+    expect(rows[0]).toMatchObject({ point: 'model-routing', mode: 'degraded', reason: 'resolver-exit', exit_status: 3 });
     expect(rows[0].exit_signal).toBeUndefined();
     expect(rows[0].spawn_error).toBeUndefined();
   }, 60_000);
@@ -1433,10 +1432,10 @@ describe('active hook and its resolver process', () => {
     const env = preloadEnv('delay', { OMC_JEV_ENDPOINT: stub.endpoint, TEST_RESOLVER_DELAY_MS: '5500' });
     openBreakerFile(env, 4);
     const output = await runEnforcer('session-a', env);
-    expect(output.hookSpecificOutput.additionalContext).toContain('SLOP WARNING'); // the twin decided, the hook did not wait
+    expect(output.hookSpecificOutput.additionalContext).toContain('SLOP WARNING'); // the hook went on with its own rules and did not wait
     const rows = await waitForRows(env, 1);
     expect(rows).toHaveLength(1);
-    expect(rows[0]).toMatchObject({ point: 'simplifier-trigger', mode: 'shadow' });
+    expect(rows[0]).toMatchObject({ point: 'model-routing', mode: 'shadow', heuristic: 'sonnet' });
     expect(rows[0].jev).not.toBeNull(); // the request went out, and its answer is not used as an active decision
     expect(stub.count()).toBe(1);
   }, 60_000);
@@ -1455,18 +1454,17 @@ describe('active hook and its resolver process', () => {
       server.close(resolve);
     }));
     const env = jevEnv({
-      OMC_JEV: 'simplifier-trigger:active',
-      OMC_JEV_SLOP_WARNING_APPLY: '1',
+      OMC_JEV: 'model-routing:active',
       OMC_JEV_BREAKER: '1',
       OMC_JEV_TIMEOUT_MS: '5000',
       OMC_JEV_ENDPOINT: 'http://127.0.0.1:' + server.address().port + '/v1/systemone',
     });
     const before = Date.now();
     const output = await runEnforcer('session-a', env);
-    expect(Date.now() - before).toBeLessThan(5000); // the hook does not wait for its kill at 5.5 s
+    expect(Date.now() - before).toBeLessThan(5000); // the hook does not wait for its kill at 8.5 s
     const rows = logRows(env);
     expect(rows).toHaveLength(1);
-    expect(rows[0]).toMatchObject({ point: 'simplifier-trigger', mode: 'degraded' });
+    expect(rows[0]).toMatchObject({ point: 'model-routing', mode: 'degraded', heuristic: 'sonnet' });
     expect(rows[0]).not.toHaveProperty('reason');
     expect(output.systemMessage).toContain('HTTP 503'); // the breaker it opened is announced in the same output
   }, 60_000);
@@ -1478,7 +1476,7 @@ describe('active hook and its resolver process', () => {
     await new Promise((resolve) => setTimeout(resolve, 500));
     const rows = logRows(env);
     expect(rows).toHaveLength(1);
-    expect(rows[0]).toMatchObject({ point: 'simplifier-trigger', mode: 'degraded' });
+    expect(rows[0]).toMatchObject({ point: 'model-routing', mode: 'degraded', heuristic: 'sonnet' });
     expect(rows[0]).not.toHaveProperty('reason'); // the resolver's own row, not a resolver-timeout row of the hook
     expect(output.systemMessage).toContain('HTTP 503');
   }, 60_000);
@@ -1487,6 +1485,7 @@ describe('active hook and its resolver process', () => {
     const env = preloadEnv('exit3', { OMC_JEV_BREAKER: '' });
     await runEnforcer('session-a', env);
     await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(existsSync(env.TEST_RESOLVER_SEEN)).toBe(true); // the resolver did start
     expect(logRows(env)).toEqual([]);
   }, 60_000);
 });
