@@ -21,6 +21,8 @@ import { readConsent, type PrepareContext, type RoundConsent } from './prepare.j
 export const CONTAINER_IMAGE = 'node:22-bookworm';
 export const CONTAINER_HOME = '/tmp/home';
 const NONCE_FILE = '.omc-verify-nonce';
+/** Where the clone of a Windows host is mounted: a Linux container cannot hold a drive-letter path. */
+const WINDOWS_CLONE_MOUNT = '/workspace';
 /** The only host variables forwarded into the container; `CI=1` is set literally. PATH is not forwarded: the image's own PATH finds sleep, sh and node. */
 const FORWARDED_ENV = ['LANG'];
 /** The only host variables a host or vm command gets. The PR code runs as the operator, so every other variable stays out. */
@@ -128,6 +130,11 @@ function consentOf(roundDir: string): RoundConsent | undefined {
   return consent;
 }
 
+/** The clone's path inside the container: its host path, or a fixed one on a Windows host. */
+function cloneInContainer(roundDir: string): string {
+  return process.platform === 'win32' ? WINDOWS_CLONE_MOUNT : join(roundDir, 'clone');
+}
+
 /** Builds and starts the detached container, writes the nonce into it, and writes the gate and boundary files. */
 export function startContainer(options: {
   context: PrepareContext;
@@ -152,6 +159,7 @@ export function startContainer(options: {
     runtime,
     image,
     workspace: join(context.roundDir, 'clone'),
+    mountPoint: cloneInContainer(context.roundDir),
     envNames: FORWARDED_ENV,
     env: { CI: '1' },
     mounts: [],
@@ -232,7 +240,7 @@ function execInGate(options: { roundDir: string; timeoutSec: number; argv: reado
   // limit is only a backstop for a docker client that hangs.
   const result = runtimeCall(
     gate.runtime,
-    ['exec', '-w', join(options.roundDir, 'clone'), gate.name, 'timeout', '-k', '5', String(options.timeoutSec), ...options.argv],
+    ['exec', '-w', cloneInContainer(options.roundDir), gate.name, 'timeout', '-k', '5', String(options.timeoutSec), ...options.argv],
     undefined,
     (options.timeoutSec + 10) * 1000,
   );

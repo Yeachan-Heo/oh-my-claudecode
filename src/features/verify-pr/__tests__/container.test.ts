@@ -102,6 +102,21 @@ describe('verify-pr container', () => {
     expect(args[args.indexOf('-w') + 1]).toBe(clone);
   });
 
+  it('mounts the clone at a container path on a Windows host and runs commands there', async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+    try {
+      startContainer({ context: context(), runtime: 'docker', uid: 1000, gid: 1000 });
+      const args = runArgs();
+      expect(args).toContain(`${join(roundDir, 'clone')}:/workspace:rw`);
+      expect(args[args.indexOf('-w') + 1]).toBe('/workspace');
+      await execInRound({ roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(0)'] });
+      expect(readDockerCalls(binDir).at(-1)?.args.slice(0, 3)).toEqual(['exec', '-w', '/workspace']);
+    } finally {
+      Object.defineProperty(process, 'platform', platform);
+    }
+  });
+
   it('forwards only the allowlisted environment into the container, and not the host PATH', () => {
     startContainer({ context: context(), runtime: 'docker', uid: 1000, gid: 1000 });
     const args = runArgs();
