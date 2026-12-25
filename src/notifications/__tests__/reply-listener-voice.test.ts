@@ -58,8 +58,9 @@ vi.mock("https", async () => {
           answer(callback, 200, json({ ok: true, result: telegram.batches.shift() ?? [] }));
         } else if (path.includes("/getFile?file_id=")) {
           if (telegram.offsetSeenAtFirstDownload === undefined) {
-            telegram.offsetSeenAtFirstDownload = JSON.parse(readFileSync(telegram.stateFile, "utf-8"))
-              .telegramLastUpdateId;
+            telegram.offsetSeenAtFirstDownload = existsSync(telegram.stateFile)
+              ? JSON.parse(readFileSync(telegram.stateFile, "utf-8")).telegramLastUpdateId
+              : null;
           }
           const fileId = decodeURIComponent(path.split("file_id=")[1]);
           const file = telegram.files[fileId];
@@ -86,6 +87,8 @@ vi.mock("../../features/rate-limit-wait/tmux-detector.js", async (importOriginal
   ...(await importOriginal<typeof import("../../features/rate-limit-wait/tmux-detector.js")>()),
   capturePaneContent: () => "$ ready",
   sendToPane: (paneId: string, text: string, enter: boolean) => mockSendToPane(paneId, text, enter),
+  sendToPaneOutcome: (paneId: string, text: string, enter: boolean) =>
+    mockSendToPane(paneId, text, enter) ? "delivered" : "not_attempted",
 }));
 
 const TOKEN = "123456:ABC_def-GHI";
@@ -136,6 +139,8 @@ const head = fs.readFileSync(audio).toString("utf8", 0, 4);
 if (head === "SLOW") {
   fs.appendFileSync(process.env.FAKE_STT_LOG, "started\\n");
   setTimeout(() => {}, 70000);
+} else if (head === "SEPA") {
+  process.stdout.write("x".repeat(30) + "\\uE000" + "tail\\n");
 } else if (head !== "SILE") {
   process.stdout.write("list the files\\n");
 }
@@ -219,6 +224,7 @@ beforeEach(() => {
     f1: { filePath: "v.oga", body: Buffer.from("FAST") },
     slow: { filePath: "slow.oga", body: Buffer.from("SLOW") },
     silent: { filePath: "silent.oga", body: Buffer.from("SILE") },
+    sepa: { filePath: "sepa.oga", body: Buffer.from("SEPA") },
   };
   telegram.offsetSeenAtFirstDownload = undefined;
   mockSendToPane.mockClear();
@@ -395,5 +401,54 @@ describe("Telegram voice messages", () => {
     expect(telegram.requests.some((request) => request.path.includes("/getFile"))).toBe(false);
     expect(mockSendToPane).not.toHaveBeenCalled();
     expect(state.telegramLastUpdateId).toBe(40);
+  });
+
+  it("cuts a transcript at maxMessageLength even when the recognizer prints the separator", async () => {
+    telegram.batches.push([voiceUpdate(50, { file_id: "sepa", duration: 5, file_size: 1000 })]);
+
+    await reply.pollTelegram({ ...daemonConfig(), includePrefix: false, maxMessageLength: 20 }, daemonState(), new reply.RateLimiter(60));
+
+    expect(mockSendToPane).toHaveBeenCalledTimes(1);
+    expect(mockSendToPane.mock.calls[0][1]).toBe(`[voice] ${"x".repeat(12)}`);
+  });
+});
+
+describe("Telegram voice messages with OMC_CHANNELS_OPS=1", () => {
+  beforeEach(() => {
+    process.env.OMC_CHANNELS_OPS = "1";
+  });
+
+  afterEach(() => {
+    delete process.env.OMC_CHANNELS_OPS;
+  });
+
+  it("queues the transcript, injects it on the next drain and records the voice origin then", async () => {
+    telegram.batches.push([voiceUpdate(10, { file_id: "f1", duration: 5, file_size: 1000 })]);
+    const state = daemonState();
+
+    await reply.pollTelegram(daemonConfig(), state, new reply.RateLimiter(60));
+
+    expect(mockSendToPane).not.toHaveBeenCalled();
+    expect(state.telegramLastUpdateId).toBe(10);
+
+    await reply.drainIngressQueue(daemonConfig(), state);
+
+    expect(mockSendToPane).toHaveBeenCalledTimes(1);
+    expect(mockSendToPane.mock.calls[0][1]).toContain("[voice] list the files");
+    expect(state.messagesInjected).toBe(1);
+    expect(state.voiceOrigin?.sessionId).toBe("s1");
+  });
+});
+
+describe("Telegram text messages", () => {
+  it("cuts a long reply at maxMessageLength even when the sender types the separator", async () => {
+    telegram.batches.push([
+      { update_id: 60, message: { message_id: 560, chat: { id: Number(CHAT_ID) }, reply_to_message: { message_id: 77 }, text: `${"x".repeat(30)}\uE000tail` } },
+    ]);
+
+    await reply.pollTelegram({ ...daemonConfig(), includePrefix: false, maxMessageLength: 20 }, daemonState(), new reply.RateLimiter(60));
+
+    expect(mockSendToPane).toHaveBeenCalledTimes(1);
+    expect(mockSendToPane.mock.calls[0][1]).toBe("x".repeat(20));
   });
 });
