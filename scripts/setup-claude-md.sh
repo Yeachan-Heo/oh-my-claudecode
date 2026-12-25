@@ -322,7 +322,9 @@ install_reference_skill() {
   mkdir -p "$(dirname "$SKILL_TARGET_PATH")"
   # A different file at the target is the user's own: keep it as a dated backup before replacing it.
   if [ -e "$SKILL_TARGET_PATH" ] && ! cmp -s "$source" "$SKILL_TARGET_PATH"; then
-    local backup_path="${SKILL_TARGET_PATH}.bak-$(date +%Y%m%d-%H%M%S)"
+    # mktemp makes the name unique even when two backups start in the same second (works on bash 3.2 and BSD mktemp).
+    local backup_path
+    backup_path="$(mktemp "${SKILL_TARGET_PATH}.bak-$(date +%Y%m%d-%H%M%S).XXXXXX")"
     cp "$SKILL_TARGET_PATH" "$backup_path"
     echo "Backed up existing wiki skill to $backup_path"
   fi
