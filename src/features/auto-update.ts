@@ -1167,6 +1167,8 @@ export interface PerformUpdateOptions {
   unattended?: boolean;
   /** Do not wait for telemetry sends; set by the silent path that runs inside the SessionStart hook. */
   background?: boolean;
+  /** Silent-path log file that receives the update-reconcile warnings (used with `unattended`). */
+  logFile?: string;
 }
 
 /**
@@ -1264,7 +1266,7 @@ async function runPerformUpdate(
           : UPDATE_RECONCILE_TIMEOUT_MS;
         // Unattended runs have no console: their hand-edit warnings go to the silent update log.
         const reconcileSink = options?.unattended
-          ? (text: string) => silentLog(text, join(getClaudeConfigDir(), '.omc-update.log'))
+          ? (text: string) => silentLog(text, options.logFile)
           : (text: string) => console.warn(text);
         const reconcileExecOptions = {
           encoding: 'utf-8' as const,
@@ -1545,7 +1547,7 @@ function saveSilentUpdateState(state: SilentUpdateState): void {
  * Runs the update-reconcile child. Non-verbose runs capture its stderr and hand it to `sink`,
  * so hand-edit warnings printed by the child reach the user or the silent update log.
  */
-function runReconcileChild(command: string, args: readonly string[], options: SpawnSyncOptions, verbose: boolean, sink: (text: string) => void): void {
+export function runReconcileChild(command: string, args: readonly string[], options: SpawnSyncOptions, verbose: boolean, sink: (text: string) => void): void {
   const result = spawnSync(command, args, {
     ...options,
     encoding: 'utf-8',
@@ -1657,7 +1659,8 @@ export async function silentAutoUpdate(config: SilentUpdateConfig = {}): Promise
       skipConfirmation: true,
       verbose: false,
       unattended: true,
-      background: true
+      background: true,
+      logFile,
     });
 
     if (result.success) {
