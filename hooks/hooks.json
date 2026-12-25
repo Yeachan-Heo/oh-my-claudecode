@@ -1,6 +1,8 @@
 {
   "description": "OMC orchestration hooks with async capabilities",
-  "modules": ["./index.mjs"],
+  "modules": [
+    "./message-ref-ui.mjs"
+  ],
   "hooks": {
     "UserPromptSubmit": [
       {
