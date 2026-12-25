@@ -3,7 +3,7 @@
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { installPostToolUseHook } from '../../team/worker-commit-cadence.js';
@@ -49,7 +49,9 @@ interface HookEntry { command?: string }
 interface Settings { hooks?: { PostToolUse?: Array<{ hooks?: HookEntry[] }> } }
 
 function autoCommitCommand(): string {
-  const settings = JSON.parse(readFileSync(join(wt, '.claude', 'settings.json'), 'utf-8')) as Settings;
+  const local = join(wt, '.claude', 'settings.local.json');
+  const path = existsSync(local) ? local : join(wt, '.claude', 'settings.json');
+  const settings = JSON.parse(readFileSync(path, 'utf-8')) as Settings;
   const commands = (settings.hooks?.PostToolUse ?? [])
     .flatMap((entry) => entry.hooks ?? [])
     .map((h) => h.command ?? '')
