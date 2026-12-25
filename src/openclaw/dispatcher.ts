@@ -141,11 +141,18 @@ const OPENCLAW_VAR_PREFIX = "OPENCLAW_VAR_";
 type ShellQuote = "plain" | "double" | "single";
 
 /**
- * Quoting in effect at `offset`. `$( )` and backticks start plain quoting and restore the outer quoting when they
- * close. Returns "exposed" for plain quoting that the apostrophe rule does not protect: inside backticks, inside a
- * comment, or right after a backslash.
+ * A `#` starts a comment at the start of the template or after a separator (space, tab, newline, `; | & ( ) < >`),
+ * unless that separator is escaped by a backslash.
  */
-function quoteAt(template: string, offset: number): ShellQuote | "exposed" {
+function startsComment(template: string, i: number): boolean {
+  return i === 0 || (/[ \t\n;|&()<>]/.test(template[i - 1]) && template[i - 2] !== "\\");
+}
+
+/**
+ * Quoting in effect at `offset`. `$( )` and backticks start plain quoting and restore the outer quoting when they
+ * close. A comment is plain: nothing in it runs.
+ */
+function quoteAt(template: string, offset: number): ShellQuote {
   const outer: { quote: ShellQuote; closer: ")" | "`" }[] = [];
   let quote: ShellQuote = "plain";
   for (let i = 0; i < offset; i++) {
@@ -158,6 +165,8 @@ function quoteAt(template: string, offset: number): ShellQuote | "exposed" {
       quote = "single";
     } else if (c === '"') {
       quote = quote === "double" ? "plain" : "double";
+    } else if (c === "$" && template[i + 1] === "$") {
+      i++;
     } else if (c === "$" && template[i + 1] === "(") {
       outer.push({ quote, closer: ")" });
       quote = "plain";
@@ -171,33 +180,36 @@ function quoteAt(template: string, offset: number): ShellQuote | "exposed" {
         outer.push({ quote, closer: "`" });
         quote = "plain";
       }
-    } else if (c === "#" && quote === "plain" && (i === 0 || /\s/.test(template[i - 1]))) {
+    } else if (c === "#" && quote === "plain" && startsComment(template, i)) {
       while (i + 1 < offset && template[i + 1] !== "\n") i++;
-      if (i + 1 === offset) return "exposed";
     } else if (c === "(" && quote === "plain") {
       outer.push({ quote, closer: ")" });
     } else if (c === ")" && quote === "plain" && outer[outer.length - 1]?.closer === ")") {
       quote = outer.pop()?.quote ?? "plain";
     }
   }
-  if (quote !== "plain") return quote;
-  return template[offset - 1] === "\\" || outer.some((o) => o.closer === "`") ? "exposed" : "plain";
+  return quote;
 }
 
 /**
  * Wake a command-type OpenClaw gateway by executing a shell command.
  *
  * The command template supports {{variable}} placeholders:
- * - Outside quotes, a placeholder becomes the whole value as one shell argument (shellEscapeArg).
- * - Inside double or single quotes, and outside quotes in backticks, a comment, right after a backslash, or in a
- *   template that has a here-document (`<<`, not `<<<`), `$'`, or a `${...}` beyond the bare name, the value is cleaned:
- *   only letters, combining marks, digits, space and `. , : _ / @ + = - ? !` are kept, an apostrophe becomes U+2019 and
- *   every other character becomes a space. The cleaned value is quoted to match its position.
+ * - Outside quotes, a placeholder becomes `"${OPENCLAW_VAR_<name>}"`. The shell expands the variable and does not read
+ *   its text as code, so the program gets the whole value as one argument, unchanged. A backslash right before the
+ *   placeholder is dropped, since it would escape the opening quote.
+ * - Inside double or single quotes the value is cleaned: only letters, combining marks, digits, space and
+ *   `. , : _ / @ + = - ? !` are kept, an apostrophe becomes U+2019 and every other character becomes a space. Inside
+ *   double quotes the cleaned value is quoted after an even number of apostrophes; inside single quotes it is written
+ *   bare.
+ * - In a template with arithmetic (`((` or `$[`), where the shell reads a variable's value as an expression, a
+ *   placeholder outside quotes is the cleaned value in single quotes.
  *
- * The raw value, without NUL bytes, is also set in OPENCLAW_VAR_<name>, so `"$OPENCLAW_VAR_<name>"` inside double
- * quotes expands to the exact value. A command that reads its argument again as shell or interpreter code (`sh -c`,
- * `eval`, `ssh host`, a pipe into a shell, an interpreter's code option) runs the value; such a command must not take
- * a placeholder.
+ * The raw value, without NUL bytes, is set in OPENCLAW_VAR_<name> for every placeholder. A command that reads its
+ * argument again as shell or interpreter code (`sh -c` with the value as its script, `eval`, `ssh host`, a pipe into a
+ * shell, a here-document read by a shell, an interpreter's code option) runs the value; such a command must not take
+ * a placeholder. Commands that evaluate a value as arithmetic outside `((` and `$[` (`let`, `[[ ... -eq ... ]]`,
+ * `declare -i`) are not covered by the arithmetic rule and must not take a placeholder either.
  */
 export async function wakeCommandGateway(
   gatewayName: string,
@@ -211,16 +223,23 @@ export async function wakeCommandGateway(
     const execFileAsync = promisify(execFile);
 
     const template = gatewayConfig.command;
-    const unsafeTemplate = /(?<!<)<<(?!<)|\$'|\$\{(?!\w+\})/.test(template);
-    const command = template.replace(/\{\{(\w+)\}\}/g, (match, key: string, offset: number) => {
+    const arithmetic = /\(\(|\$\[/.test(template);
+    const command = template.replace(/(\\?)\{\{(\w+)\}\}/g, (match, backslash: string, key: string, offset: number) => {
       const value = variables[key];
       if (value === undefined) return match;
-      const quote = quoteAt(template, offset);
-      if (quote === "plain" && !unsafeTemplate) return shellEscapeArg(value);
+      const start = offset + backslash.length;
+      const quote = quoteAt(template, start);
       const literal = value.replace(/[^\p{L}\p{M}\p{N} .,:_/@+=?!-]/gu, (ch) => (ch === "'" ? "\u2019" : " "));
-      if (quote === "plain" || quote === "exposed") return `'${literal}'`;
-      const apostrophes = template.slice(template.lastIndexOf('"', offset - 1) + 1, offset).split("'").length - 1;
-      return quote === "double" && apostrophes % 2 === 0 ? `'${literal}'` : literal;
+      if (quote === "plain") {
+        // An odd run of backslashes ending at the placeholder escapes its opening quote, so the backslash is dropped.
+        let run = 0;
+        for (let j = offset; j >= 0 && template[j] === "\\"; j--) run++;
+        const prefix = run % 2 === 1 ? "" : backslash;
+        return prefix + (arithmetic ? `'${literal}'` : `"\${${OPENCLAW_VAR_PREFIX}${key}}"`);
+      }
+      if (quote === "single") return backslash + literal;
+      const apostrophes = template.slice(template.lastIndexOf('"', start - 1) + 1, start).split("'").length - 1;
+      return backslash + (apostrophes % 2 === 0 ? `'${literal}'` : literal);
     });
 
     const timeout = gatewayConfig.timeout ?? DEFAULT_TIMEOUT_MS;

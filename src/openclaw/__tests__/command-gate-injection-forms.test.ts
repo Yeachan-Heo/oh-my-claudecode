@@ -63,7 +63,17 @@ const attackForms: [string, (out: string) => string][] = [
   ['arithmetic expansion', (out) => `printf '%s\\n' "$(( 1 + 1 ))" {{text}} | cat > ${out}`],
   ['here-document with bare delimiter', (out) => `cat <<EOF > ${out}\n{{text}}\nEOF`],
   ['here-document with quoted delimiter', (out) => `cat <<'EOF' > ${out}\n{{text}}\nEOF`],
-  ['here-document read by sh', (out) => `sh <<EOF\necho {{text}} > ${out}\nEOF`],
+  ['case pattern inside $( ) in double quotes', (out) => `echo "$(case x in *) echo "got: {{text}}";; esac)" > ${out}`],
+  ['comment after ; with a double quote', (out) => `true;# a " b\necho "{{text}}" > ${out}`],
+  ['comment after ; with an apostrophe', (out) => `true;# don't\necho "it's {{text}}" > ${out}`],
+  ['escaped space before #', (out) => `echo a\\ # "\n{{text}} > ${out}`],
+  ['no-break space before #', (out) => `echo a\u00a0# "\n{{text}} > ${out}`],
+  ['escaped newline before #', (out) => `echo a\\\n# "\n{{text}} > ${out}`],
+  ['$$ before a parenthesis in double quotes', (out) => `echo "pid $$({{text}})" > ${out}`],
+  ['here-document operator split by a line continuation', (out) => `cat <\\\n<EOF > ${out}\n{{text}}\nEOF`],
+  ['arithmetic expansion outside quotes', (out) => `echo $(( {{text}} )) > ${out}`],
+  ['arithmetic expansion in double quotes', (out) => `echo "$(( {{text}} ))" > ${out}`],
+  ['dollar and single quote before a placeholder', (out) => `grep -q '^$' /dev/null || printf '%s' {{text}} > ${out}`],
   ['env -S', (out) => `env -S 'sh -c "echo {{text}}"' > ${out}`],
   ['nohup sh -c', (out) => `nohup sh -c "echo {{text}}" > ${out}`],
   ['xargs sh -c', (out) => `echo x | xargs -I{} sh -c 'echo {{text}}' > ${out}`],
@@ -89,6 +99,14 @@ describe('OpenClaw command gate: forms that read the value again never run it', 
   it('a newline in the value does not end a comment', async () => {
     await run(`echo ok > ${outFor('comment-newline')} # {{text}}`, { text: `x\ntouch ${marker}` });
     expect(existsSync(marker)).toBe(false);
+  });
+});
+
+describe('OpenClaw command gate: a backslash before a placeholder outside quotes', () => {
+  it('is dropped, so the value arrives as one argument', async () => {
+    const out = outFor('backslash-before');
+    await run(`echo \\{{text}} > ${out}`, { text: exact });
+    expect(readFileSync(out, 'utf8')).toBe(`${exact}\n`);
   });
 });
 

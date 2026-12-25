@@ -80,13 +80,13 @@ A command gateway template may contain `{{name}}` placeholders. The raw value of
 
 ### Placeholder positions
 
-**Outside quotes.** The whole value is one shell argument, quoted the way `shellEscapeArg` quotes it, so it arrives unchanged. `curl -d {{payloadJson}}`, `notify {{text}}`, `printf '%s' {{text}} | cat` and `timeout 5 curl -d {{payloadJson}}` all get the exact value.
+**Outside quotes.** The placeholder becomes `"${OPENCLAW_VAR_<name>}"`. The shell expands the variable and does not read its text as code, so the program gets the whole value as one argument, unchanged. A backslash right before the placeholder is dropped, since it would escape the opening quote. `curl -d {{payloadJson}}`, `notify {{text}}`, `printf '%s' {{text}} | cat` and `timeout 5 curl -d {{payloadJson}}` all get the exact value.
 
-**Inside quotes, and outside quotes in the special places below.** The value is cleaned before it is written into the command. Only Unicode letters, combining marks and digits, space, and `. , : _ / @ + = - ? !` are kept; an apostrophe becomes `’` (U+2019); every other character becomes a space. The special places are: inside a backtick, inside a comment (a `#` at the start of a word, outside quotes), right after a backslash, and anywhere in a template that has a here-document (`<<`, not `<<<`), `$'`, or a `${...}` other than `${name}`.
+**Inside quotes.** The value is cleaned before it is written into the command. Only Unicode letters, combining marks and digits, space, and `. , : _ / @ + = - ? !` are kept; an apostrophe becomes `’` (U+2019); every other character becomes a space. In an arithmetic template (`((` or `$[`) the placeholder outside quotes is the cleaned value in single quotes instead. In a here-document the placeholder outside quotes is written as `"${OPENCLAW_VAR_<name>}"`: an unquoted delimiter expands it, a quoted one (`<<'EOF'`) leaves the text unexpanded.
 
 Examples that get the exact value: `curl -d {{payloadJson}}`, `~/.config/tmux/notify.sh {{text}}`, `python3 notify.py -c cfg.toml {{text}}`, `node notify.js -p {{text}}`, `bash ./hook.sh {{text}}`.
 
-**Quoting of the cleaned value.** Outside quotes, and inside double quotes, it is wrapped in single quotes, except inside double quotes after an odd number of apostrophes, where it is written bare. Inside single quotes it is written bare.
+**Quoting of the cleaned value.** Outside quotes in an arithmetic template it is wrapped in single quotes. Inside double quotes it is wrapped in single quotes after an even number of apostrophes and written bare after an odd number. Inside single quotes it is written bare.
 
 The raw value stays in `OPENCLAW_VAR_<name>`. A command that needs it reads `"$OPENCLAW_VAR_text"` inside double quotes, for example `sh -c 'printf "%s" "$OPENCLAW_VAR_text"'`. The JSON payload is in `OPENCLAW_PAYLOAD_JSON` and in `{{payloadJson}}`.
 
@@ -96,7 +96,7 @@ Examples:
 - `printf '%s' {{text}} | cat` gets the exact value as one argument, because the placeholder is outside quotes;
 - `"$(jq -n --arg t {{text}} ...)"` gets the exact value as one argument: inside `$( )` the placeholder is outside quotes.
 
-Do not put a placeholder where the command reads its argument again as code: `sh -c {{text}}`, `eval {{text}}`, `ssh host {{text}}`, a pipe into a shell (`echo {{text}} | sh`), or an interpreter's code option (`perl -e`, `node -e`, `python3 -c`, `lua -e`). Such a command runs the value. Inside it, read `"$OPENCLAW_VAR_<name>"` instead. Cleaning removes shell syntax only; it does not make code safe.
+Do not put a placeholder where the command reads its argument again as code: `sh -c {{text}}`, `eval {{text}}`, `ssh host {{text}}`, a pipe into a shell (`echo {{text}} | sh`), a here-document read by a shell (`sh <<EOF`), or an interpreter's code option (`perl -e`, `node -e`, `python3 -c`, `lua -e`). Such a command runs the value. Commands that evaluate a value as arithmetic (`let`, `[[ ... -eq ... ]]`, `declare -i`) run an array subscript in it too, so they must not take a placeholder either. Inside it, read `"$OPENCLAW_VAR_<name>"` instead. Cleaning removes shell syntax only; it does not make code safe.
 
 The check reads the literal template text only. A command that the shell builds at run time is not inspected.
 
