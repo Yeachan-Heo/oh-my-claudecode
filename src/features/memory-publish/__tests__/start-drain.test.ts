@@ -34,6 +34,7 @@ beforeEach(() => {
   env = {
     ...process.env,
     HOME: home,
+    OMC_HOME: join(root, 'omc'),
     OMC_MEMORY_PUBLISH: '1',
     OMC_MEMORY_PUBLISH_OBSIDIAN_VAULT: vault,
     OMC_MEMORY_PUBLISH_GBRAIN: '',
@@ -84,7 +85,7 @@ describe('startPublishDrain', () => {
     queuePage();
     startPublishDrain(project, env);
     await waitForDrain(90_000);
-    const sourceId = readFileSync(join(home, '.omc', 'memory-publish-source-id'), 'utf8').trim();
+    const sourceId = readFileSync(join(root, 'omc', 'state', 'memory-publish-source-id'), 'utf8').trim();
     expect(existsSync(join(vault, 'OMC', sourceId, projectSegment(project), 'auth.md'))).toBe(true);
     expect(logText()).not.toMatch(/drain failed|could not start/);
   }, 120_000);
