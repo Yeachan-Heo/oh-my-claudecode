@@ -82,6 +82,18 @@ function pruneSavings(file, now) {
   }, true, 50, 2000, 3000, PRUNE_LOCK_TIMEOUT_MS);
 }
 
+// Prunes the stored originals under `dir` (the request compression keeps them in the home directory) once a day, also in a run that writes
+// no saving row: a session that stopped writing goes after the retention. A missing directory has nothing to prune; the stamp is written after
+// the prune, so a failed prune is retried in the next run.
+export function pruneHomeOriginals(dir, now = Date.now()) {
+  if (!existsSync(dir) || !pruneDue(dir, now)) return;
+  withStateFileLockAtPathSync(`${dir}.lock`, () => {
+    if (!pruneDue(dir, now)) return;
+    pruneOriginals(dir, now - SAVINGS_RETENTION_MS);
+    writeRegularFile(pruneStampPath(dir), '', 0o600);
+  }, true, 50, 2000, 3000, PRUNE_LOCK_TIMEOUT_MS);
+}
+
 /**
  * Appends rows to the savings log, then prunes it when the last prune is a day old or more (or never happened). Each row is
  * already a complete object with its `ts`. A write error throws; the caller treats it as advisory.

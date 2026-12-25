@@ -32,12 +32,13 @@ import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { offRecordMarkedSync } from './lib/off-record-gate.mjs';
 import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
-import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse, maskedValueOf, withheldToolResponse } from './lib/tool-output-redact.mjs';
-import { COMPRESS_MIN_SAVED_BYTES, COMPRESS_MIN_SAVED_RATIO, compressToolOutput, compressedMarker, indexOriginal, isCompressedOutput, originalPath, storeOriginal } from './lib/tool-output-compress.mjs';
+import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, maskedValueOf, redactToolResponse, withheldToolResponse } from './lib/tool-output-redact.mjs';
+import { compressToolOutput, indexOriginal, originalPath, storeOriginal } from './lib/tool-output-compress.mjs';
+import { COMPRESS_MIN_SAVED_BYTES, COMPRESS_MIN_SAVED_RATIO, compressedMarker, isCompressedOutput } from './lib/tool-output-cut.mjs';
 import { runCommandFilter } from './lib/command-filters/index.mjs';
 import { applyCompressRules, claimCompressNotice, loadCompressRules, ruleFilePaths } from './lib/compress-rules.mjs';
 import { blockedOutputHint } from './lib/page-recovery-hint.mjs';
-import { appendSavingsRows, savingsLogPath } from './lib/compress-savings-log.mjs';
+import { appendSavingsRows, pruneHomeOriginals, savingsLogPath } from './lib/compress-savings-log.mjs';
 import { maskSecretLiterals } from './lib/secret-mask.mjs';
 import { loadSecretLiterals, maskedCallData, maskStoredSecretsIn } from './lib/secret-literals.mjs';
 import { computerUseEnabled, isComputerTool } from './lib/computer-use.mjs';
@@ -1823,6 +1824,8 @@ async function main() {
   try {
     const input = await readStdin();
     const data = JSON.parse(input);
+    // The originals of the request compression live under the home directory and are pruned in every run, not only when a saving row is written.
+    try { pruneHomeOriginals(join(homedir(), '.omc', 'state', 'compress')); } catch { /* best-effort: a busy or changed directory is pruned in a later run */ }
     // The stored secret literals (secret-mask.mjs). A sink that writes or sends call text gets maskedData, the call with the literals
     // masked; a sink that only matches a path, a command or a hook field reads data.
     const { literals: secretLiterals, notice: secretNotice } = loadSecretLiterals();

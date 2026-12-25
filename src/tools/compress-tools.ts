@@ -12,7 +12,8 @@ import { appendSavingsRows, savingsLogPath } from '../../scripts/lib/compress-sa
 import { ftsStoreUnavailableReason } from '../../scripts/lib/fts-store.mjs';
 import { openRegularFile, readRegularFile } from '../../scripts/lib/regular-file.mjs';
 import { loadSecretLiterals, maskStoredSecretsIn } from '../../scripts/lib/secret-literals.mjs';
-import { COMPRESS_MAX_INPUT_BYTES, compressToolOutput, indexOriginal, originalPath, storeOriginal } from '../../scripts/lib/tool-output-compress.mjs';
+import { compressToolOutput, indexOriginal, originalPath, storeOriginal } from '../../scripts/lib/tool-output-compress.mjs';
+import { COMPRESS_MAX_INPUT_BYTES } from '../../scripts/lib/tool-output-cut.mjs';
 import { REDACT_BUDGET_MS, redactToolResponse } from '../../scripts/lib/tool-output-redact.mjs';
 import { TOOL_CATEGORIES } from '../constants/index.js';
 import { parseDisabledGroups } from '../mcp/disable-tools.js';

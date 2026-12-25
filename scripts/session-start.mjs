@@ -1183,6 +1183,20 @@ function formatUpdateNoticeForUser(updateInfo, options = {}) {
   return `[OMC UPDATE AVAILABLE] oh-my-claudecode v${latestVersion} is available (current: v${currentVersion}). ${action}`;
 }
 
+// The facts saved before a compaction (OMC_MEMORY_FLUSH=active, scripts/lib/memory-flush-restore.mjs) as a start block: the facts in their
+// session-restore frame, read but not confirmed. The caller commits it once the final context carries it. Advisory: null on any failure.
+async function readFactsRestoreClaim(source, sessionId) {
+  if (source !== 'compact' || !sessionId) return null;
+  try {
+    const { readMemoryFlushRestore } = await import(pathToFileURL(join(__dirname, 'lib', 'memory-flush-restore.mjs')).href);
+    const claim = readMemoryFlushRestore(process.env, homedir(), sessionId);
+    if (!claim) return null;
+    return { ...claim, full: `<session-restore kind="facts">\n\n${cleanBlock(claim.full)}\n\n</session-restore>\n\n---\n` };
+  } catch {
+    return null;
+  }
+}
+
 function buildSessionStartAdditionalContext(messages, isStable = null) {
   if (!Array.isArray(messages) || messages.length === 0) return '';
   return selectSessionStartSections(messages, isStable).join('\n');
@@ -2341,13 +2355,19 @@ async function main() {
       const mediaDelivered = mediaBlock ? fitStartBlocks([...beforeMedia, ...afterMedia], [mediaBlock], resolveSessionStartContextBudget()) : [];
       const noWorkspaceSections = [...beforeMedia, ...mediaDelivered, ...afterMedia];
       const noWorkspaceIsStable = startStableFirstPredicate(unscopedOmcRoot);
-      const additionalContext = buildSessionStartAdditionalContext(noWorkspaceSections, noWorkspaceIsStable);
+      // The facts before a compaction are fitted after the other blocks; their file is confirmed only once the final context carries them.
+      const factsClaim = await readFactsRestoreClaim(data.source, noWorkspaceSessionId);
+      const factsDelivered = factsClaim ? fitStartBlocks(noWorkspaceSections, [factsClaim], resolveSessionStartContextBudget()) : [];
+      const finalNoWorkspaceSections = [...noWorkspaceSections, ...factsDelivered];
+      const additionalContext = buildSessionStartAdditionalContext(finalNoWorkspaceSections, noWorkspaceIsStable);
+      // The facts file goes only when the whole block is in the final context: a block the budget cut keeps its file.
+      if (factsDelivered.length > 0 && additionalContext.includes(factsDelivered[0])) factsClaim.commit();
       if (mediaDelivered.length > 0) commitDeliveredStartBlocks([mediaBlock], mediaDelivered, additionalContext);
       recordStartFingerprintSafely(
         unscopedOmcRoot,
         data.session_id || data.sessionId || '',
         `no-workspace:${data.source || 'unknown'}`,
-        selectSessionStartSections(noWorkspaceSections, noWorkspaceIsStable),
+        selectSessionStartSections(finalNoWorkspaceSections, noWorkspaceIsStable),
       );
       if (additionalContext || noWorkspaceMessage) {
         console.log(JSON.stringify({
@@ -2472,6 +2492,11 @@ async function main() {
         // The pointers are advisory.
       }
     }
+    // Facts saved before the compaction (OMC_MEMORY_FLUSH=active): the model's note of the session, one block of at most 1200 bytes, fitted like
+    // the handoff block, after the checkpoint restore and the compaction registry (no priority of its own). Its file is confirmed only when the whole block is in the final context (below).
+    const factsClaim = await readFactsRestoreClaim(data.source, sessionId);
+    const factsDelivered = factsClaim ? fitStartBlocks(messages, [factsClaim], resolveSessionStartContextBudget()) : [];
+    if (factsDelivered.length > 0) messages = [...messages, ...factsDelivered];
     // Opt-in task list (OMC_TASK_LIST=1): after a compaction or a resume the open tasks of this agent go back into the context, once.
     let listLineAdded = (compaction.context || '').includes('Open tasks: ');
     if (process.env.OMC_TASK_LIST === '1' && (data.source === 'compact' || data.source === 'resume') && sessionId && !listLineAdded) {
@@ -3180,6 +3205,8 @@ ${framed}
     if (quota && additionalContext.includes(quota.text)) quota.commit();
 
     // Claim only what the final context carries (after the context is built, as the restore claim is).
+    // The facts file goes only when the whole block is in the final context: a block the budget cut keeps its file.
+    if (factsDelivered.length > 0 && additionalContext.includes(factsDelivered[0])) factsClaim.commit();
     if (handoffDelivered.length > 0) {
       commitDeliveredStartBlocks([handoffClaim.block], handoffDelivered, additionalContext);
     }
