@@ -24,6 +24,10 @@ describe('PowerShell write forms', () => {
     expect(isDenied('si .git\\hooks\\pre-commit x')).toBe(true);
   });
 
+  it('a redirection to $null does not make a read a write', () => {
+    expect(isDenied('Test-Path .git 2>$null')).toBe(false);
+  });
+
   it('denies a protected path given as the value of a -Name:value parameter', () => {
     expect(isDenied('Set-Content -Path:.git\\hooks\\pre-commit -Value x')).toBe(true);
     expect(isDenied('Copy-Item evil.sh -Destination:.git\\hooks\\pre-commit')).toBe(true);
