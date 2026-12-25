@@ -126,6 +126,7 @@ import {
   resolveContainerRuntimeBinary,
   resolveDefaultWorkerModel,
   resolveExternalModelsDefaults,
+  assertSandboxAllowsWorktreeFlow,
 } from "./model-contract.js";
 import {
   containerForwardedEnv,
@@ -8461,6 +8462,17 @@ export function resolveTeamStartupPlan(
     startupAssignments.set(workerName, assignment);
     effectiveAgentTypes.add(assignment.agentType);
   }
+  // A sandboxed Codex worker cannot commit or push, so a flow that needs those writes must not start with one.
+  // Checked on the effective types, so a Codex worker reached through role routing is refused too.
+  for (const agentType of effectiveAgentTypes) {
+    assertSandboxAllowsWorktreeFlow({
+      agentType,
+      sandboxMode: deps.env.OMC_SANDBOX_MODE,
+      hasWorktree: workspaceMode === "worktree",
+      prFlow,
+      stackBase: isStackBaseEnabled(deps.env),
+    });
+  }
   for (const agentType of effectiveAgentTypes) {
     try {
       resolvedBinaryPaths.set(agentType, deps.resolveBinaryPath(agentType));
@@ -8752,6 +8764,7 @@ export async function startTeamV2(
             cwd: worktree?.path ?? leaderCwd,
             leaderCwd,
             resolvedBinaryPath: binary,
+            ...(process.env.OMC_SANDBOX_MODE ? { sandboxMode: process.env.OMC_SANDBOX_MODE } : {}),
             model: assignment.model,
             reasoningEffort: assignment.reasoningEffort,
           },
@@ -9261,6 +9274,7 @@ export async function startTeamV2(
         }
       } catch (orchErr) {
         await stopTeamCadence(sanitized);
+        await orchestratorByTeam.get(sanitized)?.handle.drainAndStop().catch(() => undefined);
         unregisterTeamOrchestrator(sanitized);
         await rollbackAfterConfig({
           teamName: sanitized,

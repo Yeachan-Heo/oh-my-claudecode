@@ -1,6 +1,6 @@
 import { spawnSync } from 'child_process';
-import { realpathSync, statSync } from 'fs';
-import { isAbsolute, normalize, resolve, sep, win32 as win32Path } from 'path';
+import { existsSync, realpathSync, statSync } from 'fs';
+import { basename, dirname, isAbsolute, join, normalize, resolve, sep, win32 as win32Path } from 'path';
 import { validateTeamName } from './team-name.js';
 import { normalizeToCcAlias } from '../features/delegation-enforcer.js';
 import { isBedrock, isVertexAI, isProviderSpecificModelId } from '../config/models.js';
@@ -32,7 +32,7 @@ export interface CliAgentContract {
   agentType: CliAgentType;
   binary: string;
   installInstructions: string;
-  buildLaunchArgs(model?: string, reasoningEffort?: string, extraFlags?: string[]): string[];
+  buildLaunchArgs(model?: string, reasoningEffort?: string, extraFlags?: string[], sandbox?: WorkerSandboxMode): string[];
   parseOutput(rawOutput: string): string;
   /** Whether this agent supports a prompt/headless mode that bypasses TUI input */
   supportsPromptMode?: boolean;
@@ -52,6 +52,10 @@ export interface WorkerLaunchConfig {
    */
   leaderCwd?: string;
   extraFlags?: string[];
+  /** The worker's assignment role. A read-only role runs under the read-only sandbox. */
+  role?: string;
+  /** The OMC_SANDBOX_MODE value the user set for this launch: read-only or workspace-write. */
+  sandboxMode?: string;
   /**
    * Optional pre-validated absolute CLI binary path.
    * Used by runtime preflight validation to ensure spawns are pinned.
@@ -293,8 +297,12 @@ const CONTRACTS: Record<BuiltinAgentType, CliAgentContract> = {
     // or positional prompt mode here; runtime dispatch writes inbox.md and nudges
     // the live Codex TUI with `codex` as the worker process.
     supportsPromptMode: false,
-    buildLaunchArgs(model?: string, reasoningEffort?: string, extraFlags: string[] = []): string[] {
-      const args = ['--dangerously-bypass-approvals-and-sandbox'];
+    buildLaunchArgs(model?: string, reasoningEffort?: string, extraFlags: string[] = [], sandbox?: WorkerSandboxMode): string[] {
+      // Without a restriction the worker keeps the bypass it has always had. With one, Codex's own sandbox
+      // enforces it and approvals are never asked, so an unattended pane cannot stall on a prompt.
+      const args = sandbox
+        ? ['--sandbox', sandbox, '--ask-for-approval', 'never']
+        : ['--dangerously-bypass-approvals-and-sandbox'];
       if (model) args.push('--model', model);
       if (reasoningEffort) {
         args.push('-c', `model_reasoning_effort="${reasoningEffort}"`);
@@ -494,8 +502,97 @@ export function resolveValidatedBinaryPath(agentType: CliAgentType): string {
   return resolveCliBinaryPath(contract.binary);
 }
 
+/**
+ * The sandbox a worker runs under when OMC_SANDBOX_MODE asks for one. Only workspace-write is launchable:
+ * read-only is refused because a team worker must write its verdict and task state.
+ */
+export type WorkerSandboxMode = 'workspace-write';
+
+const WORKER_SANDBOX_MODES: readonly string[] = ['read-only', 'workspace-write'];
+
+// Only Codex's CLI can enforce a sandbox. Gemini has no sandbox flag and Claude is not sandboxed here, so every
+// other provider refuses to start when OMC_SANDBOX_MODE is set.
+const SANDBOX_ENFORCING_PROVIDERS: ReadonlySet<string> = new Set(['codex']);
+
+/**
+ * Resolves the sandbox a worker runs under from OMC_SANDBOX_MODE alone. The role does not change it: a reviewer
+ * keeps the launch arguments it always had. Without OMC_SANDBOX_MODE, no restriction is requested.
+ */
+export function resolveWorkerSandboxMode(config: Pick<WorkerLaunchConfig, 'sandboxMode'>): WorkerSandboxMode | undefined {
+  const requested = config.sandboxMode?.trim() || undefined;
+  if (requested === undefined) return undefined;
+  if (!WORKER_SANDBOX_MODES.includes(requested)) {
+    throw new Error(`OMC_SANDBOX_MODE '${requested}' is not supported; use read-only or workspace-write.`);
+  }
+  if (requested === 'read-only') {
+    throw new Error('OMC_SANDBOX_MODE=read-only would stop this worker writing its verdict and task state; use workspace-write.');
+  }
+  return 'workspace-write';
+}
+
+/**
+ * Refuses a Codex worker that would run in a worktree under a sandbox while a flow needs the worker's own git writes:
+ * the PR flow (the worker pushes and opens its pull request) and the stacked base (the worker commits when it finishes).
+ * The sandbox denies those writes, so the work would stay uncommitted. Auto-merge alone is fine: the leader commits the
+ * worker's leftovers.
+ */
+export function assertSandboxAllowsWorktreeFlow(input: {
+  agentType: CliAgentType;
+  sandboxMode: string | undefined;
+  hasWorktree: boolean;
+  prFlow: boolean;
+  stackBase: boolean;
+}): void {
+  if (input.agentType !== 'codex' || !input.sandboxMode?.trim() || !input.hasWorktree) return;
+  const flows: string[] = [];
+  if (input.prFlow) flows.push('OMC_TEAM_PR_FLOW=1');
+  if (input.stackBase) flows.push('OMC_TEAM_STACK_BASE=1');
+  if (flows.length === 0) return;
+  throw new Error(
+    `OMC_SANDBOX_MODE=${input.sandboxMode.trim()} cannot run a worktree worker under ${flows.join(' and ')}: ` +
+      'the sandbox denies the worker the git writes that flow needs (commit, push, pull request), so its work would stay uncommitted. ' +
+      `Unset OMC_SANDBOX_MODE, or unset ${flows.join(' and ')}; auto-merge alone is allowed.`,
+  );
+}
+
+/** Whether `path` is `dir` or lies under it, compared by real path so a symlinked root such as macOS /var matches. */
+function isInsideDir(path: string, dir: string): boolean {
+  const target = realpathOfNearestAncestor(path);
+  const base = realpathOfNearestAncestor(dir);
+  return target === base || target.startsWith(base + sep);
+}
+
+/** `path` with its longest existing ancestor resolved to a real path and the missing remainder appended. */
+function realpathOfNearestAncestor(path: string): string {
+  const absolute = resolve(path);
+  let existing = absolute;
+  const missing: string[] = [];
+  while (!existsSync(existing)) {
+    const parent = dirname(existing);
+    if (parent === existing) return absolute;
+    missing.unshift(basename(existing));
+    existing = parent;
+  }
+  return join(realpathSync(existing), ...missing);
+}
+
+/**
+ * The team state root, granted with --add-dir when it lies outside the workspace-write cwd. No git directory is
+ * granted: a write under the common git dir (objects, refs, hooks, config) would let the worker run code under the
+ * leader's git, so the worker cannot commit and the leader takes its changes.
+ */
+function sandboxWritableDirFlags(config: WorkerLaunchConfig): string[] {
+  const stateRoot = teamStateRoot(config.leaderCwd ?? config.cwd, config.teamName);
+  return isInsideDir(stateRoot, config.cwd) ? [] : ['--add-dir', stateRoot];
+}
+
 export function buildLaunchArgs(agentType: CliAgentType, config: WorkerLaunchConfig): string[] {
-  return getContract(agentType).buildLaunchArgs(config.model, config.reasoningEffort, config.extraFlags);
+  const sandbox = resolveWorkerSandboxMode(config);
+  if (sandbox && !SANDBOX_ENFORCING_PROVIDERS.has(agentType)) {
+    throw new Error(`${agentType} cannot enforce OMC_SANDBOX_MODE=${sandbox}; refusing to start this worker.`);
+  }
+  const extraFlags = sandbox === undefined ? config.extraFlags : [...sandboxWritableDirFlags(config), ...(config.extraFlags ?? [])];
+  return getContract(agentType).buildLaunchArgs(config.model, config.reasoningEffort, extraFlags, sandbox);
 }
 
 export function buildWorkerArgv(agentType: CliAgentType, config: WorkerLaunchConfig): string[] {
@@ -597,8 +694,9 @@ function assertContainerImageAvailable(runtimePath: string, image: string): void
   }
 }
 
-function resolveGitCommonDir(cwd: string): string | undefined {
-  const result = spawnSync('git', ['rev-parse', '--git-common-dir'], {
+/** The path git reports for `flag` (`--git-dir` or `--git-common-dir`) from `cwd`, resolved, or undefined outside a repository. */
+function resolveGitRevPath(cwd: string, flag: '--git-dir' | '--git-common-dir'): string | undefined {
+  const result = spawnSync('git', ['rev-parse', flag], {
     cwd,
     encoding: 'utf8',
     timeout: 5000,
@@ -606,8 +704,8 @@ function resolveGitCommonDir(cwd: string): string | undefined {
     windowsHide: true,
   });
   if (result.status !== 0) return undefined;
-  const commonDir = result.stdout.trim();
-  return commonDir ? resolve(cwd, commonDir) : undefined;
+  const reported = result.stdout.trim();
+  return reported ? resolve(cwd, reported) : undefined;
 }
 
 /** The git top level of `cwd`, or `cwd` itself outside a repository. Mounting the top level keeps `git` working from a subdirectory. */
@@ -670,7 +768,7 @@ function buildContainerWorkerLaunchDescriptor(
   }
   const binary = resolveContainerRuntimeBinary(runtime);
   assertContainerImageAvailable(binary, containerConfig.image);
-  const gitCommonDir = resolveGitCommonDir(config.cwd);
+  const gitCommonDir = resolveGitRevPath(config.cwd, '--git-common-dir');
   const workspace = resolveGitToplevel(config.cwd);
   const gitPointer = resolve(workspace, '.git');
   const gitPointerIsFile = statSync(gitPointer, { throwIfNoEntry: false })?.isFile() === true;
