@@ -4108,12 +4108,14 @@ function evaluatePlanWriteGuard(toolName, data, directory, stateDir) {
   } catch { return null; }
 }
 
-// A team worker of a read role (OMC_TEAM_ROLE, set by the team launch) is judged by the read-only profile in every mode. The team read
+// A team worker of a read role (OMC_TEAM_ROLE, set by the team launch) is judged by the read-only profile only when the launch guarded it
+// (OMC_TEAM_READ_GUARD=1: the guarded or probe switch, see isReadRoleGuarded). Under bypass the worker is not judged here. The team read
 // profile (src/team/worker-permissions.ts) cannot deny Edit or Bash in its flags: the host allow rules would then also refuse the protocol
 // write and the team API. So here Edit is allowed only under the worker's own directory, and Bash only as `omc team api` or a read-only
 // command. A refusal is written to role-bash-guard.jsonl, and so is a failure of the check, which refuses the call too. Returns a deny
 // output, null when the call passes, or undefined when this check does not judge the call.
 function evaluateTeamReadWorker(toolName, data, stateDir) {
+  if (process.env.OMC_TEAM_READ_GUARD !== '1') return undefined;
   const role = canonicalTeamRole(String(process.env.OMC_TEAM_ROLE ?? '').trim());
   if (role === '') return undefined;
   const profile = parseRoleBashRoles(DEFAULT_ROLE_BASH_GUARD_ROLES).get(`oh-my-claudecode:${role}`);
