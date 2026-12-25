@@ -2069,11 +2069,6 @@ async function mediaStartBlock(stateRoot) {
   };
 }
 
-// Opt-in untrusted-data envelope (OMC_UNTRUSTED_ENVELOPE=1 or true), loaded in main(). Only the wiki index is framed: the project
-// memory has its own frame (OMC_PROJECT_MEMORY_FRAME) and the notepad is the user's own words.
-let envelopeText = null;
-// Messages that are left out whole when they do not fit the aggregate budget (see buildSessionStartAdditionalContext).
-const indivisibleMessages = new Set();
 // Workspace advisories absorbed from the standalone SessionStart hooks, in message order: the wiki index and the project memory
 // summary, then the run advisories and the change window line. The project memory rescan saves what the wiki index and the summary read, so both run after
 // it. The rescan is a child step with its own budget; the save is atomic (atomicWriteJson), so when the rescan is skipped or cut
