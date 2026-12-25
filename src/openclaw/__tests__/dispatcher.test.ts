@@ -366,7 +366,28 @@ describe("wakeCommandGateway", () => {
     expect(result.error).toContain("Command failed");
   });
 
-  it("passes {{instruction}} to the shell as an environment variable reference", async () => {
+  it("passes {{instruction}} to a plain command as an environment variable reference", async () => {
+    let capturedArgs: string[] = [];
+    let capturedOpts: unknown = {};
+    execFileMock.mockImplementation(
+      (_cmd: string, args: string[], opts: unknown, cb: (err: null, result: { stdout: string; stderr: string }) => void) => {
+        capturedArgs = args;
+        capturedOpts = opts;
+        cb(null, { stdout: "", stderr: "" });
+      },
+    );
+    const config: OpenClawCommandGatewayConfig = {
+      type: "command",
+      command: "echo {{instruction}}",
+    };
+    const result = await wakeCommandGateway("test", config, { instruction: "hello world" });
+    expect(result.success).toBe(true);
+    // The -c argument to sh holds a reference, not the value; the value is in the env passed to execFile.
+    expect(capturedArgs[1]).toBe('echo "${OPENCLAW_VALUE_instruction}"');
+    expect((capturedOpts as { env: Record<string, string> }).env.OPENCLAW_VALUE_instruction).toBe("hello world");
+  });
+
+  it("shell-escapes {{instruction}} for a command that is not a plain one", async () => {
     let capturedArgs: string[] = [];
     let capturedOpts: unknown = {};
     execFileMock.mockImplementation(
@@ -382,9 +403,8 @@ describe("wakeCommandGateway", () => {
     };
     const result = await wakeCommandGateway("test", config, { instruction: "hello world" });
     expect(result.success).toBe(true);
-    // The -c argument to sh holds a reference, not the value; the value is in the env passed to execFile.
-    expect(capturedArgs[1]).toBe('notify "${OPENCLAW_VALUE_instruction}"');
-    expect((capturedOpts as { env: Record<string, string> }).env.OPENCLAW_VALUE_instruction).toBe("hello world");
+    expect(capturedArgs[1]).toBe("notify 'hello world'");
+    expect((capturedOpts as { env: Record<string, string> }).env.OPENCLAW_VALUE_instruction).toBeUndefined();
   });
 
   it("leaves unresolved {{variables}} as-is in the command", async () => {

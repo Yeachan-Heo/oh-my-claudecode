@@ -1,6 +1,6 @@
-import { describe, it, expect, beforeEach, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll } from "vitest";
 import { execFileSync } from "child_process";
-import { mkdtempSync, existsSync, readFileSync, rmSync } from "fs";
+import { mkdirSync, mkdtempSync, existsSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { wakeCommandGateway } from "../dispatcher.js";
@@ -12,6 +12,24 @@ const dir = mkdtempSync(join(tmpdir(), "omc-quoted-placeholders-"));
 const marker = join(dir, "M");
 const out = join(dir, "OUT");
 const TOKEN = "tok-123";
+
+// Stand-ins for the commands that reach a second shell or print their argument.
+// They never leave the machine: ssh and docker run their last argument with sh.
+const FAKE_TOOLS: Record<string, string> = {
+  ssh: '#!/bin/sh\nfor last; do :; done\nexec sh -c "$last"\n',
+  sudo: '#!/bin/sh\nwhile [ "$1" = "-u" ]; do shift 2; done\nexec "$@"\n',
+  su: '#!/bin/sh\n[ "$1" = "-c" ] || exit 1\nexec sh -c "$2"\n',
+  docker: '#!/bin/sh\nshift 2\nexec "$@"\n',
+  tmux: '#!/bin/sh\nprintf %s "$4"\n',
+  curl: '#!/bin/sh\nprintf %s "$2"\n',
+};
+
+function writeFakeTools(binDir: string): void {
+  mkdirSync(binDir, { recursive: true });
+  for (const [name, body] of Object.entries(FAKE_TOOLS)) {
+    writeFileSync(join(binDir, name), body, { mode: 0o755 });
+  }
+}
 
 // `<<<` is not POSIX: dash (the default sh on Debian) rejects it.
 const shHasHereString = (() => {
@@ -47,7 +65,7 @@ const VALUES = [
   "",
 ];
 
-// Single-quote a value for a POSIX shell, as the expander does for a here-document body that is printed.
+// Single-quote a value for a POSIX shell.
 const quote = (value: string): string => "'" + value.replace(/'/g, "'\\''") + "'";
 
 interface Template {
@@ -115,17 +133,11 @@ const TEMPLATES: Template[] = [
   { name: "sq word before ;", build: (o) => `printf %s '{{t}}'>${o};:`, expected: (v) => v },
   { name: "json in sq", build: (o) => `printf %s '{"text":"{{t}}"}' > ${o}`, expected: (v) => `{"text":"${v}"}` },
   { name: "--opt=''", build: (o) => `printf %s --opt='{{t}}' > ${o}`, expected: (v) => `--opt=${v}` },
-  // Not checked: the value is the default word of `${V:-...}` inside double quotes, so the
-  // expansion of that word, not only the value, decides what is printed.
-  { name: "default in dq", build: (o) => `printf %s "\${V:-"{{t}}"}" > ${o}` },
-  // Not checked: the value is the default word of `${V:-...}`, so the expansion of that word
-  // decides what is printed.
-  { name: "default bare", build: (o) => `printf %s "\${V:-{{t}}}" > ${o}` },
-  // Not checked: the placeholder sits inside `$'...'`, where the template's own backslash
-  // escapes (`\'`) change the printed text.
+  { name: "default in dq", build: (o) => `printf %s "\${V:-"{{t}}"}" > ${o}`, expected: (v) => v },
+  { name: "default bare", build: (o) => `printf %s "\${V:-{{t}}}" > ${o}`, expected: (v) => v },
+  // Not checked: ANSI-C quoting `$'...'` is not POSIX, and dash and bash read it differently.
   { name: "ansi c", build: (o) => `printf %s $'don\\'t {{t}}' > ${o}` },
-  // Not checked: the `$'\''` word before the placeholder uses the same backslash escapes, so the
-  // printed text is not asserted.
+  // Not checked: the same ANSI-C quoting `$'...'` as above, before the placeholder.
   { name: "after ansi c", build: (o) => `: $'\\''; printf %s "{{t}}" > ${o}` },
   { name: "escaped space hash", build: (o) => `printf %s a\\ #b "{{t}}" > ${o}`, expected: (v) => `a #b${v}` },
   { name: "$( ) in here-doc", build: (o) => `cat <<EOF > ${o}\n$( printf %s "{{t}}" )\nEOF`, expected: (v) => `${v}\n` },
@@ -167,7 +179,8 @@ const TEMPLATES: Template[] = [
   },
   { name: "eval elsewhere", build: (o) => `eval "$(true)" && printf %s {{t}} > ${o}`, expected: (v) => v },
   { name: "sh -c positional bare", build: (o) => `sh -c 'printf %s "$1"' _ {{t}} > ${o}`, expected: (v) => v },
-  { name: "sh -c positional dq", build: (o) => `sh -c 'printf %s "$1"' _ "{{t}}" > ${o}`, expected: (v) => v },
+  // The value is a word of the outer command, so it reaches $1 quoted.
+  { name: "sh -c positional dq", build: (o) => `sh -c 'printf %s "$1"' _ "{{t}}" > ${o}`, expected: (v) => quote(v) },
   { name: "env -i sh -c", build: (o) => `env -i sh -c 'printf %s {{t}}' > ${o}`, expected: (v) => v },
   { name: "sh -c inner sq", build: (o) => `sh -c "printf %s 'a {{t}}'" > ${o}`, expected: (v) => `a ${v}` },
   {
@@ -175,9 +188,8 @@ const TEMPLATES: Template[] = [
     build: (o) => `sh -c "printf %s \\"a {{t}}\\"" > ${o}`,
     expected: (v) => `a ${v}`,
   },
-  // Not checked: `{{cmd}}` is not a key this test passes, so the placeholder stays as written and
-  // no value reaches the output; only the no-run check applies.
-  { name: "sh -c bare word", build: (o) => `sh -c {{cmd}} > ${o}` },
+  // Not checked: the value is the whole script, so it is only checked that it does not run.
+  { name: "sh -c bare word", build: (o) => `sh -c {{t}} > ${o}` },
   { name: "eval sq", build: (o) => `eval 'printf %s "{{t}}"' > ${o}`, expected: (v) => v },
   {
     name: "bash -lc inner bare",
@@ -187,29 +199,64 @@ const TEMPLATES: Template[] = [
   },
   { name: "sh -c outer dq inner bare", build: (o) => `sh -c "printf %s {{t}}" > ${o}`, expected: (v) => v },
   { name: "eval", build: (o) => `eval printf %s {{t}} > ${o}`, expected: (v) => v },
-  // Not checked: inside `$(( ))` the placeholder is left unchanged, so no value reaches the output.
+  // Not checked: inside $(( )) the placeholder is left unchanged, so no value reaches the output.
   { name: "arith", build: (o) => `printf %s $(({{t}})) > ${o}` },
-  // Not checked: inside `$(( ))` the placeholder is left unchanged, so no value reaches the output.
+  // Not checked: inside $(( )) the placeholder is left unchanged, so no value reaches the output.
   { name: "arith dq", build: (o) => `printf %s "$(( 1 + {{t}} ))" > ${o}` },
-  // Not checked: the value `text` equals the here-document delimiter, and this template only
-  // checks that no marker file is created for it.
+  // Not checked: the value `text` equals the here-document delimiter, so the body ends early.
   { name: "quoted doc line equal", build: (o) => `cat <<'text' > ${o}\n{{t}}\ntext` },
-  // Not checked: `~` expands to the home directory of the machine running the test, so the
-  // printed text is not fixed.
-  { name: "tilde path", build: (o) => `printf %s ~/{{t}} > ${o}` },
+  { name: "tilde path", build: (o) => `printf %s ~/{{t}} > ${o}`, expected: (v) => `${process.env.HOME}/${v}` },
+  // Forms that reach a second shell behind a prefix, a keyword, a substitution or a pipe.
+  { name: "timeout 5 ssh", build: (o) => `timeout 5 ssh host "printf %s {{t}} > ${o}"`, expected: (v) => v },
+  { name: "nice -n19 ssh", build: (o) => `nice -n19 ssh host "printf %s {{t}} > ${o}"`, expected: (v) => v },
+  { name: "then ssh", build: (o) => `if true; then ssh host "printf %s {{t}} > ${o}"; fi`, expected: (v) => v },
+  { name: "for ssh", build: (o) => `for h in host; do ssh $h "printf %s {{t}} > ${o}"; done`, expected: (v) => v },
+  { name: "brace ssh", build: (o) => `{ ssh host "printf %s {{t}} > ${o}"; }`, expected: (v) => v },
+  { name: "sudo -u ssh", build: (o) => `sudo -u bob ssh host "printf %s {{t}} > ${o}"`, expected: (v) => v },
+  { name: "ssh command substitution", build: (o) => `ssh $(echo host) "printf %s {{t}} > ${o}"`, expected: (v) => v },
+  { name: "su -c", build: (o) => `su -c "printf %s {{t}} > ${o}" bob`, expected: (v) => v },
+  { name: "docker exec sh -c", build: (o) => `docker exec x sh -c "printf %s {{t}} > ${o}"`, expected: (v) => v },
+  { name: "timeout 5 sh -c", build: (o) => `timeout 5 sh -c 'printf %s {{t}} > ${o}'`, expected: (v) => v },
+  {
+    name: "bash -euo pipefail -c",
+    build: (o) => `bash -euo pipefail -c "printf %s {{t}} > ${o}"`,
+    expected: (v) => v,
+  },
+  { name: "echo piped to sh", build: (o) => `echo "printf %s {{t}} > ${o}" | sh`, expected: (v) => v },
+  { name: "trap", build: (o) => `trap "printf %s {{t}} > ${o}" EXIT`, expected: (v) => v },
+  {
+    name: "here-string to sh",
+    build: (o) => `sh <<< "printf %s {{t}} > ${o}"`,
+    expected: (v) => v,
+    requiresHereString: true,
+  },
+  { name: "tmux send-keys", build: (o) => `tmux send-keys -t s {{t}} Enter > ${o}`, expected: (v) => v },
+  { name: "curl -d JSON in sq", build: (o) => `curl -d '{"text":"{{t}}"}' x > ${o}`, expected: (v) => `{"text":"${v}"}` },
 ];
 
 describeUnix("wakeCommandGateway with placeholders inside quotes", () => {
+  const binDir = join(dir, "bin");
+  let previousPath: string | undefined;
   let previousToken: string | undefined;
 
+  beforeAll(() => {
+    writeFakeTools(binDir);
+  });
+
   beforeEach(() => {
+    previousPath = process.env.PATH;
     previousToken = process.env.TOKEN;
+    process.env.PATH = `${binDir}:${previousPath ?? ""}`;
     process.env.TOKEN = TOKEN;
   });
 
-  afterAll(() => {
+  afterEach(() => {
+    process.env.PATH = previousPath;
     if (previousToken === undefined) delete process.env.TOKEN;
     else process.env.TOKEN = previousToken;
+  });
+
+  afterAll(() => {
     rmSync(dir, { recursive: true, force: true });
   });
 

@@ -86,13 +86,26 @@ export function shellEscapeArg(value: string): string {
 
 const PLACEHOLDER = /\{\{(\w+)\}\}/y;
 const VALUE_ENV_PREFIX = "OPENCLAW_VALUE_";
-/** A simple command whose arguments are read a second time as shell code. */
-const SECOND_SHELL_COMMAND = /^\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:(?:\S*\/)?(?:sudo|env|exec|command|nohup|time)\s+)*(?:\S*\/)?(?:eval|ssh|su|watch|tmux|screen|parallel)\s/;
-/** The text in front of the script argument of `sh -c`. */
-const SCRIPT_ARGUMENT = /(?:^|[\s;|&(`/])(?:ba|z|da|k)?sh\s+(?:-\S+\s+)*-\w*c\s+$/;
+/**
+ * A command, anywhere in a simple command, whose arguments are read a second time as shell code.
+ * `tmux` counts only for the subcommands that run a command; `send-keys` types its arguments.
+ */
+const SECOND_SHELL_COMMAND = /(?:^|[\s;&|(`{!])(?:eval|ssh|su|runuser|trap|watch|parallel|tmux\b.*?\s(?:new-session|new-window|split-window|run-shell|respawn-pane))\s/;
+/** Text that ends in the script argument of `sh -c`, or in the here-string of a shell. */
+const SCRIPT_ARGUMENT = /(?:^|[\s;&|(`{!])(?:(?:ba|z|da|k)?sh|\$\{?SHELL\}?)\s+(?:\S+\s+)*?(?:-\w*c|<<<)\s*$/;
+/** Commands whose arguments are plain data: a placeholder there may be a raw variable when the output goes nowhere. */
+const PLAIN_COMMANDS = new Set(["echo", "printf", "curl", "notify-send", "jq", "logger", "tmux", "cat", "tee"]);
+/** A pipe into a shell or xargs, or a here-string, reads the output as code. */
+const READ_AS_CODE = /\|\s*(?:\S*\/)?(?:(?:ba|z|da|k)?sh|xargs)\b|<<</;
+
+/** The name of the simple command that starts `text`, without its path, assignments or keywords. */
+function commandName(text: string): string {
+  const match = /^\s*(?:(?:then|do|else|elif|if|while|until|!|\{|[A-Za-z_]\w*=\S*)\s+)*(\S+)/.exec(text);
+  return match ? match[1].replace(/^.*\//, "") : "";
+}
 
 /** Quoting around the current position of the template: '...', "...", `...`, $( ... ) and $(( ... )). */
-type TemplateLayer = { kind: "sq" | "dq"; script: string | null } | { kind: "bt" } | { kind: "cmd" | "arith"; depth: number; start: number };
+type TemplateLayer = { kind: "sq" | "dq"; script: string | null } | { kind: "bt" } | { kind: "cmd" | "arith"; depth: number; start: number; saved: number };
 
 /** A here-document whose body starts after the next newline outside quotes. */
 interface PendingHeredoc {
@@ -122,14 +135,14 @@ function escapeForScript(value: string, before: string): { suffix: string; text:
  * Turn the {{name}} placeholders of a command template into references to
  * environment variables and return the command with those variables.
  *
- * The shell does not read the result of a variable expansion as code, so a
- * value cannot run as a command in the shell that runs the template. The scan
- * of the quotes decides how to write the reference so that the value arrives
- * as one argument. Text that a second shell reads again (the script of
- * `sh -c`, the arguments of `ssh` or `eval`) gets the value escaped for its
- * place in that text, and a here-document body gets it shell-escaped, because
- * the body can be a script. Placeholders without a value, and placeholders
- * inside $(( ... )), are left as they are.
+ * The default is the quoted form: the value is shell-escaped, so any shell that
+ * reads it sees one word and nothing runs. A raw reference to the environment
+ * variable (OPENCLAW_VALUE_<name>) is used only for a plain command whose output
+ * does not reach a shell. Text that a second shell reads again (the script of
+ * `sh -c`, the arguments of `ssh`, `su`, `eval` or `trap`, a here-string) gets
+ * the value escaped for the quotes of that text. A here-document body gets it
+ * shell-escaped, because the body can be a script. Placeholders without a
+ * value, and placeholders inside $(( ... )), are left as they are.
  */
 function expandCommandTemplate(
   template: string,
@@ -154,6 +167,8 @@ function expandCommandTemplate(
     env[name] = text;
     return `\${${name}}`;
   };
+  const quoted = (value: { text: string; name: string }): string =>
+    reference(`${value.name}_QUOTED`, shellEscapeArg(value.text));
   const inScript = (value: { text: string; name: string }, before: string): string => {
     const { suffix, text } = escapeForScript(value.text, before);
     return reference(value.name + suffix, text);
@@ -217,13 +232,21 @@ function expandCommandTemplate(
 
     const value = top?.kind === "arith" ? null : valueAt(i);
     if (value) {
+      const before = template.slice(segment, i);
+      const plain = PLAIN_COMMANDS.has(commandName(before)) && !READ_AS_CODE.test(template.slice(i));
       if (top?.kind === "sq" || top?.kind === "dq") {
-        const ref = top.script === null ? reference(value.name, value.text) : inScript(value, top.script);
+        // In a script the value is escaped for the quotes of that script. Elsewhere it is raw only for a plain command.
+        const ref = top.script !== null ? inScript(value, top.script) : plain ? reference(value.name, value.text) : quoted(value);
         if (top.script !== null) top.script += "x";
         out += top.kind === "sq" ? `'"${ref}"'` : ref;
+      } else if (SECOND_SHELL_COMMAND.test(before) || SCRIPT_ARGUMENT.test(before)) {
+        out += `"${inScript(value, "")}"`;
+      } else if (plain) {
+        out += `"${reference(value.name, value.text)}"`;
+      } else if (READ_AS_CODE.test(template.slice(i))) {
+        out += `"${quoted(value)}"`;
       } else {
-        const second = SECOND_SHELL_COMMAND.test(template.slice(segment, i)) || SCRIPT_ARGUMENT.test(template.slice(segment, i));
-        out += `"${second ? inScript(value, "") : reference(value.name, value.text)}"`;
+        out += shellEscapeArg(value.text);
       }
       i += value.length;
       continue;
@@ -280,7 +303,7 @@ function expandCommandTemplate(
       const arith = template[i + 2] === "(";
       out += arith ? "$((" : "$(";
       i += arith ? 3 : 2;
-      layers.push(arith ? { kind: "arith", depth: 2, start: i } : { kind: "cmd", depth: 1, start: i });
+      layers.push(arith ? { kind: "arith", depth: 2, start: i, saved: segment } : { kind: "cmd", depth: 1, start: i, saved: segment });
       if (!arith) segment = i;
       continue;
     }
@@ -300,7 +323,11 @@ function expandCommandTemplate(
       if (top.script !== null) top.script += c;
     } else if (top?.kind === "cmd" || top?.kind === "arith") {
       if (c === "(") top.depth++;
-      else if (c === ")" && !(top.kind === "cmd" && top.depth === 1 && inCase(top.start)) && --top.depth === 0) layers.pop();
+      else if (c === ")" && !(top.kind === "cmd" && top.depth === 1 && inCase(top.start)) && --top.depth === 0) {
+        // The command that contains the substitution continues after its `)`.
+        segment = top.saved;
+        layers.pop();
+      }
     }
     if (inCode && /[;|&\n(]/.test(c)) segment = i + 1;
     out += c;
@@ -362,8 +389,8 @@ export async function wakeGateway(
 /**
  * Wake a command-type OpenClaw gateway by executing a shell command.
  *
- * The command template supports {{variable}} placeholders. Each value reaches
- * the shell in an environment variable, so it cannot run as a command.
+ * The command template supports {{variable}} placeholders. Each value is written
+ * for the place it takes in the template; see expandCommandTemplate.
  */
 export async function wakeCommandGateway(
   gatewayName: string,
