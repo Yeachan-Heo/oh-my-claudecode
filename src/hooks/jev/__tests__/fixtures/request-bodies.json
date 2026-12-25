@@ -1,37 +1,6 @@
 {
   "schema": 1,
   "pairs": {
-    "ts/skill-trigger": {
-      "state": {
-        "prompt": "Fix the flaky login test and report why it failed.",
-        "source": "user-prompt-submit"
-      },
-      "questions": {
-        "skill-trigger": {
-          "type": "choice",
-          "instructions": "Which skill or mode should this user prompt trigger?",
-          "criteria": {
-            "cancel": "The prompt explicitly invokes the cancel trigger.",
-            "ralph": "The prompt explicitly invokes the ralph trigger.",
-            "autopilot": "The prompt explicitly invokes the autopilot trigger.",
-            "ralplan": "The prompt explicitly invokes the ralplan trigger.",
-            "tdd": "The prompt explicitly invokes the tdd trigger.",
-            "code-review": "The prompt explicitly invokes the code-review trigger.",
-            "security-review": "The prompt explicitly invokes the security-review trigger.",
-            "ultrathink": "The prompt explicitly invokes the ultrathink trigger.",
-            "deepsearch": "The prompt explicitly invokes the deepsearch trigger.",
-            "analyze": "The prompt explicitly invokes the analyze trigger.",
-            "deep-interview": "The prompt explicitly invokes the deep-interview trigger.",
-            "codex": "The prompt explicitly invokes the codex trigger.",
-            "ultragoal": "The prompt explicitly invokes the ultragoal trigger.",
-            "ai-slop-cleaner": "The prompt explicitly invokes the ai-slop-cleaner trigger.",
-            "wiki": "The prompt explicitly invokes the wiki trigger.",
-            "none": "No trigger fires; handle the prompt without a mode or skill."
-          }
-        }
-      },
-      "model": "jev-latest"
-    },
     "ts/task-size": {
       "state": {
         "prompt": "Fix the flaky login test and report why it failed.",
@@ -126,24 +95,6 @@
       },
       "model": "jev-latest"
     },
-    "ts/learner-extraction": {
-      "state": {
-        "assistant_message": "Learned: the flaky test fails when the clock is mocked; pin the timer before assertions.",
-        "user_message": null,
-        "source": "learner-detection"
-      },
-      "questions": {
-        "extractable_moment": {
-          "type": "noul",
-          "instructions": "Does this assistant message contain an extractable memory-worthy moment?",
-          "criteria": {
-            "true": "Contains a reusable pattern, decision, or correction worth persisting",
-            "false": "Routine work with nothing worth extracting"
-          }
-        }
-      },
-      "model": "jev-latest"
-    },
     "ts/slop-warning": {
       "state": {
         "tool_name": "Write",
@@ -229,37 +180,6 @@
       },
       "model": "jev-latest"
     },
-    "script/skill-trigger": {
-      "state": {
-        "prompt": "Fix the flaky login test and report why it failed.",
-        "source": "user-prompt-submit"
-      },
-      "questions": {
-        "skill-trigger": {
-          "type": "choice",
-          "instructions": "Which skill or mode should this user prompt trigger?",
-          "criteria": {
-            "cancel": "The prompt explicitly invokes the cancel trigger.",
-            "ralph": "The prompt explicitly invokes the ralph trigger.",
-            "autopilot": "The prompt explicitly invokes the autopilot trigger.",
-            "ralplan": "The prompt explicitly invokes the ralplan trigger.",
-            "tdd": "The prompt explicitly invokes the tdd trigger.",
-            "code-review": "The prompt explicitly invokes the code-review trigger.",
-            "security-review": "The prompt explicitly invokes the security-review trigger.",
-            "ultrathink": "The prompt explicitly invokes the ultrathink trigger.",
-            "deepsearch": "The prompt explicitly invokes the deepsearch trigger.",
-            "analyze": "The prompt explicitly invokes the analyze trigger.",
-            "deep-interview": "The prompt explicitly invokes the deep-interview trigger.",
-            "codex": "The prompt explicitly invokes the codex trigger.",
-            "ultragoal": "The prompt explicitly invokes the ultragoal trigger.",
-            "ai-slop-cleaner": "The prompt explicitly invokes the ai-slop-cleaner trigger.",
-            "wiki": "The prompt explicitly invokes the wiki trigger.",
-            "none": "No trigger fires; handle the prompt without a mode or skill."
-          }
-        }
-      },
-      "model": "jev-latest"
-    },
     "script/task-size": {
       "state": {
         "prompt": "Fix the flaky login test and report why it failed.",
@@ -293,23 +213,6 @@
           "type": "noul",
           "instructions": "Is the task complete — is there no substantive work left for this mode?",
           "criteria": {}
-        }
-      },
-      "model": "jev-latest"
-    },
-    "script/learner-extraction": {
-      "state": {
-        "assistant_message": "Learned: the flaky test fails when the clock is mocked; pin the timer before assertions.",
-        "user_message": null
-      },
-      "questions": {
-        "extractable_moment": {
-          "type": "noul",
-          "instructions": "Does this assistant message contain an extractable memory-worthy moment?",
-          "criteria": {
-            "true": "Contains a reusable pattern, decision, or correction worth persisting",
-            "false": "Routine work with nothing worth extracting"
-          }
         }
       },
       "model": "jev-latest"
