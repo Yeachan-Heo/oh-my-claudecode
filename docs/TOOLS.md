@@ -2406,6 +2406,7 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `semantic` | `semantic_search`; also stops the semantic index build at SessionStart and `omc index build` |
 | `wish` | `wish_capture` (registered with `OMC_WISHLIST=1`) |
 | `output` | `output_search`, `output_fetch` |
+| `recall` | `recall_search` |
 | `sandbox-run` | `sandbox_run`, `sandbox_batch`, `store_add` |
 | `interop` | interop tools of the in-process server (registered with `OMC_INTEROP_TOOLS_ENABLED=1`) |
 | `effect` | `effect_commit` |
