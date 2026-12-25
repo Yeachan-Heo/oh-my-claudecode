@@ -4760,6 +4760,7 @@ export type StartupPaneReadyResult =
         | "codex_workspace_untrusted"
         | "codex_resume_picker_active"
         | "claude_bypass_permissions_consent_required"
+        | "claude_directory_consent_required"
         | "claude_onboarding_required"
         | "pane_busy"
         | "provider_exited"

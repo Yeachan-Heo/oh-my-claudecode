@@ -638,7 +638,7 @@ export function isProjectScopedPlugin(): boolean {
 }
 
 export type HookEntry = { type: string; command: string };
-export type HookGroup = { hooks: HookEntry[] };
+export type HookGroup = { matcher?: string; hooks: HookEntry[] };
 
 type SettingsHookEntry = { type?: unknown; command?: unknown; [key: string]: unknown };
 type SettingsHookGroup = { hooks?: unknown; [key: string]: unknown };

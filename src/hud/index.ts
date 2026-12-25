@@ -19,7 +19,6 @@ import {
   stabilizeContextPercent,
 } from "./stdin.js";
 import { parseTranscript } from "./transcript.js";
-import { mkdirSync, writeFileSync } from "fs";
 import { lockPathFor, withFileLockSync } from "../lib/file-lock.js";
 import { isProcessAlive } from "../platform/index.js";
 import { hudTodos } from "../lib/task-list-read.js";

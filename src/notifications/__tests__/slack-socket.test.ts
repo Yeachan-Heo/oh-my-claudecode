@@ -252,7 +252,7 @@ describe("SlackSocketClient", () => {
     it("hands a file message with no text field to the handler as empty text", async () => {
       process.env.OMC_CHANNEL_MEDIA = "1";
       try {
-        const handler = await getMessageHandler();
+        const { handler } = await getMessageHandler();
         handler({
           data: JSON.stringify({
             envelope_id: "env-file",

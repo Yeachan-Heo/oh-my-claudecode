@@ -17,6 +17,14 @@ copyFileSync(resolve(__dirname, '../../../templates/hooks/pre-tool-use.mjs'), jo
 afterAll(() => rmSync(STANDALONE_ROOT, { recursive: true, force: true }));
 const hookScript = join(STANDALONE_ROOT, 'pre-tool-use.mjs');
 
+type PreToolUseOutput = Record<string, unknown> & {
+  hookSpecificOutput?: {
+    permissionDecision?: string;
+    permissionDecisionReason?: string;
+    additionalContext?: string;
+  };
+};
+
 function runPreToolUseHookRaw(
   tool_name: string,
   tool_input: Record<string, unknown>,
@@ -37,7 +45,7 @@ function runPreToolUseHookRaw(
 
   expect(result.status).toBe(0);
   expect(result.stdout).toBeTruthy();
-  return JSON.parse(result.stdout.trim()) as Record<string, unknown>;
+  return JSON.parse(result.stdout.trim()) as PreToolUseOutput;
 }
 
 function runPreToolUseHook(command: string, cwd = process.cwd()) {
