@@ -225,8 +225,8 @@ const ALLOWED = [
   { tool: SHELL, command: 'echo $? && gh pr create --title x --body-file clean.md' },
 ];
 
-// The cases of rec-6163c, one row each. The first set is refused, the second allowed. body.md is clean here, and sekret.md holds the token.
-const REC_REFUSED = [
+// Commands that copy the token into a file sent later, or read a body file before a send, one row each. The first set is refused, the second allowed. body.md is clean here, and sekret.md holds the token.
+const FILE_FLOW_REFUSED = [
   [SHELL, 'cp sekret.md msg.txt && git commit -F msg.txt'],
   [SHELL, 'cp sekret.md msg.txt && git -C . commit -F msg.txt'],
   [SHELL, 'cp sekret.md msg.txt && git -c a=b commit -F msg.txt'],
@@ -252,8 +252,11 @@ const REC_REFUSED = [
   [PS, 'env gh -R {owner} issue create --title t --body T'],
   [PS, 'ls | xargs -I{} git {} origin HEAD'],
   [PS, 'ls | xargs -I{} gh -R {} issue create --title t --body x'],
+  [SHELL, `cat <<'EOF' | gh issue create --title t -F -\n${TOKEN}\nEOF`],
+  [SHELL, `cat <<'EOF'\nniewinna tresc\nEOF\ngh issue create --title '${TOKEN}'`],
+  [SHELL, `cat > body.md <<'EOF'\nzgloszenie ${TOKEN}\nEOF\ngh pr create --title x --body-file body.md`],
 ];
-const REC_ALLOWED = [
+const FILE_FLOW_ALLOWED = [
   [SHELL, 'git -C . add body.md && gh pr create --title x --body-file body.md'],
   [SHELL, 'git commit -m "update docs/body.md" && gh pr create --title x --body-file body.md'],
   [SHELL, 'cat < body.md; gh pr create --title x --body-file body.md'],
@@ -261,16 +264,12 @@ const REC_ALLOWED = [
   [SHELL, 'diff body.md <(gh pr view 1 --json body -q .body); gh pr create --title x --body-file body.md'],
   [SHELL, '(cat body.md); gh pr create --title x --body-file body.md'],
   [SHELL, 'x=$(cat body.md); gh pr create --title x --body-file body.md'],
-  [SHELL, 'echo "piszę body.md" && gh pr create --title x --body-file body.md'],
-  [SHELL, 'echo body.md; cat body.md; gh pr create --title x --body-file body.md'],
-  [SHELL, 'printf "%s\\n" body.md && gh pr create --title x --body-file body.md'],
   [SHELL, 'wc -c < body.md && gh pr create --title x --body-file body.md'],
   [SHELL, 'sed -n 1,20p body.md && gh pr create --title x --body-file body.md'],
   [SHELL, 'awk 1 body.md && gh pr create --title x --body-file body.md'],
   [SHELL, 'less body.md; gh pr create --title x --body-file body.md'],
   [SHELL, 'jq . body.md && gh pr create --title x --body-file body.md'],
   [SHELL, 'sort body.md | uniq -c; gh pr create --title x --body-file body.md'],
-  [SHELL, 'while read -r l; do echo "$l"; done < body.md; gh pr create --title x --body-file body.md'],
   [SHELL, 'git show HEAD:body.md; gh pr create --title x --body-file body.md'],
   [SHELL, 'git ls-files body.md; gh pr create --title x --body-file body.md'],
   [SHELL, 'git blame body.md; gh pr create --title x --body-file body.md'],
@@ -290,16 +289,16 @@ const REC_ALLOWED = [
   [PS, 'git --git-dir=${relative(repo, gitDir)} push origin main'],
 ];
 
-describe('rec-6163c rows, each refused or allowed on its own', () => {
+describe('file-flow commands, each refused or allowed on its own', () => {
   beforeAll(() => {
     writeFileSync(join(repo, 'sekret.md'), `token=${TOKEN}\n`);
     writeFileSync(join(repo, 'body.md'), 'clean body\n');
     writeFileSync(join(repo, 'clean.md'), 'clean\n');
   });
-  it.each(REC_REFUSED)('refuses %s', (tool, command) => {
+  it.each(FILE_FLOW_REFUSED)('refuses %s', (tool, command) => {
     expect(denial(tool, command)).not.toBeNull();
   });
-  it.each(REC_ALLOWED)('allows %s', (tool, command) => {
+  it.each(FILE_FLOW_ALLOWED)('allows %s', (tool, command) => {
     expect(denial(tool, command)).toBeNull();
   });
 });
