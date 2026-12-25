@@ -10,8 +10,12 @@ import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 import { ownershipMode, releaseSession, resolveHostPid } from './lib/session-owner.mjs';
 import { clearDeckEntry } from './lib/deck-events.mjs';
+import { recordTurnEnd } from './lib/session-recover.mjs';
 
 const fallback = { continue: true, suppressOutput: true };
+
+// Reasons of a SessionEnd that the user caused. Esc cancels a turn without a Stop hook, so these ends close the turn here.
+const USER_ENDED_REASONS = new Set(['clear', 'logout', 'prompt_input_exit', 'resume']);
 
 // With the observation switch on, the events database of the project records that this session has ended: the observer then
 // processes its partial batch. Best effort: a failure leaves the session to the idle rule of the observer.
@@ -42,6 +46,9 @@ export async function runSessionEndHook() {
     foreground.recordTeamLeaderTransition(frame.value.cwd, frame.value.session_id, frame.value.reason);
   } catch (error) {
     console.error('[session-end] Team leader transition marker not recorded:', error?.message ?? error);
+  }
+  if (USER_ENDED_REASONS.has(frame.value.reason)) {
+    try { recordTurnEnd(await resolveOmcStateRoot(frame.value.cwd), frame.value.session_id); } catch { /* the turn record is advisory */ }
   }
   // The Stream Deck entry of a session that ends is removed: no prompt of it can be answered any more.
   clearDeckEntry(frame.value.session_id);

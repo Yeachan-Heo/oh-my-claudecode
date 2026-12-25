@@ -2575,6 +2575,15 @@ async function main() {
     await setJevHookContext(data);
     const directory = data.cwd || data.directory || process.cwd();
     const sessionId = data.session_id || data.sessionId || '';
+    // Turn start for the interrupted-session scan. Gated like recoverEnabled() in lib/session-recover.mjs, so no git probe runs without it.
+    if (process.env.OMC_RECOVER === '1') {
+      try {
+        const { recordTurnStart } = await import(new URL('./lib/session-recover.mjs', import.meta.url));
+        recordTurnStart(await resolveOmcStateRoot(directory), sessionId);
+      } catch {
+        // Advisory: a turn record never blocks a prompt.
+      }
+    }
     setJevSessionId(sessionId, data.agent_id || data.agentId);
     // OpenClaw wake for every prompt (non-blocking; loaded only when OMC_OPENCLAW=1, never awaited).
     if (sessionId && process.env.OMC_OPENCLAW === '1') import('./lib/openclaw-wake.mjs').then((m) => m.wakeOpenClawForHook('keyword-detector', { sessionId, projectPath: directory, prompt: data.prompt }), () => {});

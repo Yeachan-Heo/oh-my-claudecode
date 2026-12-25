@@ -530,6 +530,46 @@ describe('state-tools', () => {
       expect(result.content[0].text).toContain(`"sessionId": "${sessionId}"`);
     });
 
+    it('keeps the prompt, counters and start time of ralph state on a partial update (D066-N1)', async () => {
+      const sessionId = 'state-write-keeps-ralph';
+      const first = await stateWriteTool.handler({
+        mode: 'ralph',
+        active: true,
+        session_id: sessionId,
+        state: { prompt: 'port the parser', iteration: 3 },
+        workingDirectory: TEST_DIR,
+      });
+      const path = /Path: (.+)/.exec(first.content[0].text)![1].trim();
+      const startedAt = JSON.parse(readFileSync(path, 'utf-8')).started_at;
+      expect(startedAt).toEqual(expect.any(String));
+
+      await stateWriteTool.handler({
+        mode: 'ralph',
+        active: true,
+        session_id: sessionId,
+        current_phase: 'verify',
+        workingDirectory: TEST_DIR,
+      });
+
+      const stored = JSON.parse(readFileSync(path, 'utf-8'));
+      expect(stored.session_id).toBe(sessionId);
+      expect(stored.prompt).toBe('port the parser');
+      expect(stored.iteration).toBe(3);
+      expect(stored.current_phase).toBe('verify');
+      expect(stored.started_at).toBe(startedAt);
+    });
+
+    it('does not carry the fields of a finished ralph run into a new run (1495)', async () => {
+      const sessionId = 'state-write-new-ralph-run';
+      await stateWriteTool.handler({ mode: 'ralph', state: { active: true, iteration: 7, max_iterations: 9, prompt: 'old run' }, session_id: sessionId, workingDirectory: TEST_DIR });
+      await stateWriteTool.handler({ mode: 'ralph', state: { active: false, completed_at: '2026-12-20T10:00:00.000Z' }, session_id: sessionId, workingDirectory: TEST_DIR });
+      await stateWriteTool.handler({ mode: 'ralph', state: { active: true, prompt: 'new run' }, session_id: sessionId, workingDirectory: TEST_DIR });
+      const written = JSON.parse(readFileSync(join(TEST_DIR, '.omc', 'state', 'sessions', sessionId, 'ralph-state.json'), 'utf-8'));
+      expect(written.prompt).toBe('new run');
+      expect(written.iteration).toBeUndefined();
+      expect(written.completed_at).toBeUndefined();
+    });
+
     it('preserves Team resume fields during an intentional partial update', async () => {
       const sessionId = 'team-resume-proof';
       await withIsolatedStateDir(async () => {
