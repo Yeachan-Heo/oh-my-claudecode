@@ -150,23 +150,27 @@ Default selection: session-end + ask-user-question.
 
 ### Step 7: Write Configuration
 
-Read the existing config, merge the new Telegram settings, and write back:
+Read the existing config, merge the new Telegram settings, and write back. The new config is built in a temp file next to the original and moved over it only when jq produced valid, non-empty JSON. On any failure the original file is left unchanged.
 
 ```bash
 CONFIG_FILE="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/.omc-config.json"
 mkdir -p "$(dirname "$CONFIG_FILE")"
 
-if [ -f "$CONFIG_FILE" ]; then
+if [ -s "$CONFIG_FILE" ]; then
   EXISTING=$(cat "$CONFIG_FILE")
 else
   EXISTING='{}'
 fi
 
 # BOT_TOKEN, CHAT_ID, PARSE_MODE are collected from user
-echo "$EXISTING" | jq \
+# EVENTS_JSON maps each event from Step 6 to true (selected) or false (not selected),
+# e.g. '{"session-end": true, "ask-user-question": true, "session-start": false}'
+TMP_FILE=$(mktemp "${CONFIG_FILE}.XXXXXX") && chmod 600 "$TMP_FILE"
+if echo "$EXISTING" | jq \
   --arg token "$BOT_TOKEN" \
   --arg chatId "$CHAT_ID" \
   --arg parseMode "$PARSE_MODE" \
+  --argjson events "$EVENTS_JSON" \
   '.notifications = (.notifications // {enabled: true}) |
    .notifications.enabled = true |
    .notifications.telegram = {
@@ -174,19 +178,19 @@ echo "$EXISTING" | jq \
      botToken: $token,
      chatId: $chatId,
      parseMode: $parseMode
-   }' > "$CONFIG_FILE"
+   } |
+   .notifications.events = (.notifications.events // {}) |
+   reduce ($events | to_entries[]) as $e (.; .notifications.events[$e.key].enabled = $e.value)' > "$TMP_FILE" \
+  && [ -s "$TMP_FILE" ] && jq empty "$TMP_FILE" 2>/dev/null; then
+  mv "$TMP_FILE" "$CONFIG_FILE"
+  echo "Config saved to $CONFIG_FILE"
+else
+  rm -f "$TMP_FILE"
+  echo "Config NOT saved: jq is missing or $CONFIG_FILE is not valid JSON. The file was left unchanged."
+fi
 ```
 
-#### Add event-specific config if user didn't select all events:
-
-For each event NOT selected, disable it:
-
-```bash
-# Example: disable session-start if not selected
-echo "$(cat "$CONFIG_FILE")" | jq \
-  '.notifications.events = (.notifications.events // {}) |
-   .notifications.events["session-start"] = {enabled: false}' > "$CONFIG_FILE"
-```
+The write above already sets `enabled` for every event in `EVENTS_JSON` and keeps the other event settings, so no second write is needed.
 
 ### Step 8: Test the Configuration
 
@@ -397,13 +401,13 @@ Use AskUserQuestion:
 
 ### Step 7: Write Configuration
 
-Read the existing config, merge the new Discord settings, and write back:
+Read the existing config, merge the new Discord settings, and write back. The new config is built in a temp file next to the original and moved over it only when jq produced valid, non-empty JSON. On any failure the original file is left unchanged.
 
 ```bash
 CONFIG_FILE="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/.omc-config.json"
 mkdir -p "$(dirname "$CONFIG_FILE")"
 
-if [ -f "$CONFIG_FILE" ]; then
+if [ -s "$CONFIG_FILE" ]; then
   EXISTING=$(cat "$CONFIG_FILE")
 else
   EXISTING='{}'
@@ -416,12 +420,13 @@ Build the notifications object with the collected values and merge into `.omc-co
 
 ```bash
 # WEBHOOK_URL, MENTION, USERNAME are collected from user
-# EVENTS is the list of enabled events
-
-echo "$EXISTING" | jq \
+# EVENTS_JSON maps each event from Step 6 to true (selected) or false (not selected)
+TMP_FILE=$(mktemp "${CONFIG_FILE}.XXXXXX") && chmod 600 "$TMP_FILE"
+if echo "$EXISTING" | jq \
   --arg url "$WEBHOOK_URL" \
   --arg mention "$MENTION" \
   --arg username "$USERNAME" \
+  --argjson events "$EVENTS_JSON" \
   '.notifications = (.notifications // {enabled: true}) |
    .notifications.enabled = true |
    .notifications.discord = {
@@ -429,16 +434,29 @@ echo "$EXISTING" | jq \
      webhookUrl: $url,
      mention: (if $mention == "" then null else $mention end),
      username: (if $username == "" then null else $username end)
-   }' > "$CONFIG_FILE"
+   } |
+   .notifications.events = (.notifications.events // {}) |
+   reduce ($events | to_entries[]) as $e (.; .notifications.events[$e.key].enabled = $e.value)' > "$TMP_FILE" \
+  && [ -s "$TMP_FILE" ] && jq empty "$TMP_FILE" 2>/dev/null; then
+  mv "$TMP_FILE" "$CONFIG_FILE"
+  echo "Config saved to $CONFIG_FILE"
+else
+  rm -f "$TMP_FILE"
+  echo "Config NOT saved: jq is missing or $CONFIG_FILE is not valid JSON. The file was left unchanged."
+fi
 ```
 
 #### For Bot API method:
 
 ```bash
-echo "$EXISTING" | jq \
+# BOT_TOKEN, CHANNEL_ID, MENTION are collected from user
+# EVENTS_JSON maps each event from Step 6 to true (selected) or false (not selected)
+TMP_FILE=$(mktemp "${CONFIG_FILE}.XXXXXX") && chmod 600 "$TMP_FILE"
+if echo "$EXISTING" | jq \
   --arg token "$BOT_TOKEN" \
   --arg channel "$CHANNEL_ID" \
   --arg mention "$MENTION" \
+  --argjson events "$EVENTS_JSON" \
   '.notifications = (.notifications // {enabled: true}) |
    .notifications.enabled = true |
    .notifications["discord-bot"] = {
@@ -446,19 +464,19 @@ echo "$EXISTING" | jq \
      botToken: $token,
      channelId: $channel,
      mention: (if $mention == "" then null else $mention end)
-   }' > "$CONFIG_FILE"
+   } |
+   .notifications.events = (.notifications.events // {}) |
+   reduce ($events | to_entries[]) as $e (.; .notifications.events[$e.key].enabled = $e.value)' > "$TMP_FILE" \
+  && [ -s "$TMP_FILE" ] && jq empty "$TMP_FILE" 2>/dev/null; then
+  mv "$TMP_FILE" "$CONFIG_FILE"
+  echo "Config saved to $CONFIG_FILE"
+else
+  rm -f "$TMP_FILE"
+  echo "Config NOT saved: jq is missing or $CONFIG_FILE is not valid JSON. The file was left unchanged."
+fi
 ```
 
-#### Add event-specific config if user didn't select all events:
-
-For each event NOT selected, disable it:
-
-```bash
-# Example: disable session-start if not selected
-echo "$(cat "$CONFIG_FILE")" | jq \
-  '.notifications.events = (.notifications.events // {}) |
-   .notifications.events["session-start"] = {enabled: false}' > "$CONFIG_FILE"
-```
+The write for each method already sets `enabled` for every event in `EVENTS_JSON` and keeps the other event settings, so no second write is needed.
 
 ### Step 8: Test the Configuration
 
@@ -657,24 +675,28 @@ Use AskUserQuestion:
 
 ### Step 8: Write Configuration
 
-Read the existing config, merge the new Slack settings, and write back:
+Read the existing config, merge the new Slack settings, and write back. The new config is built in a temp file next to the original and moved over it only when jq produced valid, non-empty JSON. On any failure the original file is left unchanged.
 
 ```bash
 CONFIG_FILE="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/.omc-config.json"
 mkdir -p "$(dirname "$CONFIG_FILE")"
 
-if [ -f "$CONFIG_FILE" ]; then
+if [ -s "$CONFIG_FILE" ]; then
   EXISTING=$(cat "$CONFIG_FILE")
 else
   EXISTING='{}'
 fi
 
 # WEBHOOK_URL, MENTION, USERNAME, CHANNEL are collected from user
-echo "$EXISTING" | jq \
+# EVENTS_JSON maps each event from Step 6 to true (selected) or false (not selected),
+# e.g. '{"session-end": true, "ask-user-question": true, "session-start": false}'
+TMP_FILE=$(mktemp "${CONFIG_FILE}.XXXXXX") && chmod 600 "$TMP_FILE"
+if echo "$EXISTING" | jq \
   --arg url "$WEBHOOK_URL" \
   --arg mention "$MENTION" \
   --arg username "$USERNAME" \
   --arg channel "$CHANNEL" \
+  --argjson events "$EVENTS_JSON" \
   '.notifications = (.notifications // {enabled: true}) |
    .notifications.enabled = true |
    .notifications.slack = {
@@ -683,19 +705,19 @@ echo "$EXISTING" | jq \
      mention: (if $mention == "" then null else $mention end),
      username: (if $username == "" then null else $username end),
      channel: (if $channel == "" then null else $channel end)
-   }' > "$CONFIG_FILE"
+   } |
+   .notifications.events = (.notifications.events // {}) |
+   reduce ($events | to_entries[]) as $e (.; .notifications.events[$e.key].enabled = $e.value)' > "$TMP_FILE" \
+  && [ -s "$TMP_FILE" ] && jq empty "$TMP_FILE" 2>/dev/null; then
+  mv "$TMP_FILE" "$CONFIG_FILE"
+  echo "Config saved to $CONFIG_FILE"
+else
+  rm -f "$TMP_FILE"
+  echo "Config NOT saved: jq is missing or $CONFIG_FILE is not valid JSON. The file was left unchanged."
+fi
 ```
 
-#### Add event-specific config if user didn't select all events:
-
-For each event NOT selected, disable it:
-
-```bash
-# Example: disable session-start if not selected
-echo "$(cat "$CONFIG_FILE")" | jq \
-  '.notifications.events = (.notifications.events // {}) |
-   .notifications.events["session-start"] = {enabled: false}' > "$CONFIG_FILE"
-```
+The write above already sets `enabled` for every event in `EVENTS_JSON` and keeps the other event settings, so no second write is needed.
 
 ### Step 9: Test the Configuration
 
