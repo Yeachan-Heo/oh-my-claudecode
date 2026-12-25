@@ -379,6 +379,36 @@ describe('stack base (OMC_TEAM_STACK_BASE)', () => {
       expect(claimed).toMatchObject({ ok: true });
     });
 
+    it('commits the worker edits to .claude/settings.json at completion without the OMC hook entry', async () => {
+      const { base } = await completedBaseWithDependent((worker) => {
+        mkdirSync(join(worker.path, '.claude'), { recursive: true });
+        writeFileSync(join(worker.path, '.claude', 'settings.json'), JSON.stringify({
+          theme: 'dark',
+          hooks: {
+            PostToolUse: [{
+              matcher: 'Write|Edit|MultiEdit',
+              hooks: [{ type: 'command', command: 'git commit -m "auto-commit by worker worker-1 at 2026-01-01"' }],
+            }],
+          },
+        }, null, 2) + '\n');
+        return git(worker.path, ['rev-parse', 'HEAD']);
+      }, { autoMerge: true });
+      expect(git(base.path, ['show', '--name-only', '--format=', 'HEAD'])).toContain('.claude/settings.json');
+      expect(JSON.parse(git(base.path, ['show', 'HEAD:.claude/settings.json']))).toEqual({ theme: 'dark' });
+    });
+
+    it('refuses completion when the worker edited .claude/settings.json beyond the OMC hook and auto-merge is off', async () => {
+      await completedBaseWithDependent((worker) => {
+        mkdirSync(join(worker.path, '.claude'), { recursive: true });
+        writeFileSync(join(worker.path, '.claude', 'settings.json'), '{"theme":"dark"}\n');
+        return git(worker.path, ['rev-parse', 'HEAD']);
+      });
+      const base = await teamReadTask(teamName, '1', repo);
+      expect(base?.metadata).toMatchObject({
+        worktree_completion_refusal: expect.stringMatching(/uncommitted changes/),
+      });
+    });
+
     it('refuses a claim by the base owner whose HEAD no longer holds the completion commit', async () => {
       const { base } = await completedBaseWithDependent();
       git(base.path, ['checkout', '-q', '-b', 'feat/three', 'HEAD~1']);

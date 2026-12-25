@@ -168,6 +168,32 @@ function withoutAutoCommitHooks(groups: ClaudePostToolUseHook[]): ClaudePostTool
 }
 
 /**
+ * The settings text with this module's auto-commit hook entries removed, as JSON. Absent text is the empty settings. Text that is not
+ * a JSON object is returned unchanged, so a broken file still counts as the worker's own work.
+ */
+export function settingsWithoutAutoCommitHook(text: string | undefined): string {
+  if (text === undefined) return '{}\n';
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return text;
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return text;
+  const settings = parsed as Partial<ClaudeSettings>;
+  const hooks = settings.hooks;
+  if (hooks && Array.isArray(hooks.PostToolUse)) {
+    const postToolUse = withoutAutoCommitHooks(hooks.PostToolUse);
+    const remaining: Record<string, unknown> = { ...hooks };
+    if (postToolUse.length > 0) remaining.PostToolUse = postToolUse;
+    else delete remaining.PostToolUse;
+    if (Object.keys(remaining).length > 0) settings.hooks = remaining as ClaudeHooksConfig;
+    else delete settings.hooks;
+  }
+  return JSON.stringify(settings, null, 2) + '\n';
+}
+
+/**
  * Reads existing settings.json (if any) and merges the PostToolUse hook into it.
  * Returns the merged settings object.
  */

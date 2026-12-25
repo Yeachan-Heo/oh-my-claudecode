@@ -21,6 +21,7 @@ import { validateWorktreeRemovalTarget } from '../lib/worktree-cleanup-safety.js
 import { sanitizeName } from './tmux-session.js';
 import { withFileLockSync } from '../lib/file-lock.js';
 import { teamOmcRoot } from './state-paths.js';
+import { settingsWithoutAutoCommitHook } from './worker-commit-cadence.js';
 import {
   preserveDirtyWorktree,
   preserveMaxBytesFromEnv,
@@ -512,9 +513,48 @@ export function workerWorktreeChangesOutside(
   }
 }
 
+/** The HEAD text of the worker's `.claude/settings.json`, undefined when HEAD does not track it. */
+function headSettingsText(wtPath: string): string | undefined {
+  const options = { cwd: wtPath, encoding: 'utf-8' as const, stdio: 'pipe' as const, windowsHide: true };
+  if (execFileSync('git', ['ls-tree', 'HEAD', '--', CLAUDE_HOOK_SETTINGS_PATH], options).trim() === '') return undefined;
+  return execFileSync('git', ['show', `HEAD:${CLAUDE_HOOK_SETTINGS_PATH}`], options);
+}
+
+/**
+ * Whether the worker's `.claude/settings.json` differs from HEAD only by the OMC auto-commit hook. A failed read counts as a change,
+ * so unreadable settings never pass as overlay.
+ */
+export function workerSettingsIsHarnessOverlay(wtPath: string): boolean {
+  try {
+    const settingsPath = join(wtPath, CLAUDE_HOOK_SETTINGS_PATH);
+    const disk = existsSync(settingsPath) ? readFileSync(settingsPath, 'utf-8') : undefined;
+    return settingsWithoutAutoCommitHook(disk) === settingsWithoutAutoCommitHook(headSettingsText(wtPath));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Stages the worker's `.claude/settings.json` with the OMC hook entries removed, so the worker's own edits reach the commit. When the
+ * hook is the only difference from HEAD, the file is unstaged instead. The file on disk keeps the hook.
+ */
+function stageWorkerSettingsWithoutHook(wtPath: string): void {
+  const git = (args: string[], input?: string): string =>
+    execFileSync('git', args, { cwd: wtPath, encoding: 'utf-8', stdio: 'pipe', windowsHide: true, input });
+  // Not in the index: deleted, or ignored by the repo, so there is nothing to stage.
+  if (git(['ls-files', '-s', '--', CLAUDE_HOOK_SETTINGS_PATH]).trim() === '') return;
+  const stripped = settingsWithoutAutoCommitHook(git(['show', `:${CLAUDE_HOOK_SETTINGS_PATH}`]));
+  if (stripped === settingsWithoutAutoCommitHook(headSettingsText(wtPath))) {
+    git(['reset', '-q', '--', CLAUDE_HOOK_SETTINGS_PATH]);
+    return;
+  }
+  const sha = git(['hash-object', '-w', '--stdin'], stripped).trim();
+  git(['update-index', '--cacheinfo', `100644,${sha},${CLAUDE_HOOK_SETTINGS_PATH}`]);
+}
+
 /**
  * Commits the pending work of a worker worktree. `git add -A` stages what the repo does not ignore; then the files OMC writes are
- * unstaged, tracked or not: the `.claude/settings.json` hook file and the `leaveOut` paths. The .omc/state bookkeeping is always left out.
+ * unstaged, tracked or not: the `leaveOut` paths. `.claude/settings.json` is staged without the OMC hook entries. The .omc/state bookkeeping is always left out.
  * Other `.claude/` files are the worker's work and are committed. Exclude pathspecs are not given to `add`: git refuses one that names an
  * ignored path, and that refusal fails the whole add. Returns git's failure message when a step fails, undefined when the work is
  * committed or nothing was pending.
@@ -527,8 +567,9 @@ export function autoCommitWorkerWorktree(
   const options = { cwd: wtPath, stdio: 'pipe' as const, windowsHide: true };
   try {
     execFileSync('git', ['add', '-A', '--', '.'], options);
-    const unstage = [OMC_STATE_PATH, CLAUDE_HOOK_SETTINGS_PATH, ...leaveOut];
+    const unstage = [OMC_STATE_PATH, ...leaveOut];
     execFileSync('git', ['--literal-pathspecs', 'reset', '-q', '--', ...unstage], options);
+    stageWorkerSettingsWithoutHook(wtPath);
   } catch (error) {
     return gitFailureText(error);
   }

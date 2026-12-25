@@ -23,6 +23,7 @@ import {
   isInstalledRootAgentsOverlay,
   workerWorktreeChangesOutside,
   workerWorktreeHead,
+  workerSettingsIsHarnessOverlay,
 } from './git-worktree.js';
 import { workerWorktreeCommitBlock } from './worker-commit-cadence.js';
 import { normalizeTeamManifest, resolveMaxWorkers } from './governance.js';
@@ -853,12 +854,12 @@ export async function teamClaimTask(
 
 /**
  * Whether a worker worktree status entry is leader overlay that completion ignores: the root AGENTS.md while it is still the installed
- * overlay, and the `.claude/settings.json` hook file OMC writes. Other `.claude/` content is the worker's own work.
+ * overlay, and `.claude/settings.json` while the OMC hook is its only change from HEAD. Other `.claude/` content is the worker's own work.
  */
-function isHarnessOverlayEntry(statusPath: string, agentsIsOverlay: boolean): boolean {
+function isHarnessOverlayEntry(statusPath: string, agentsIsOverlay: boolean, settingsIsOverlay: boolean): boolean {
   const path = statusPath.replace(/\/$/, '');
   if (path === 'AGENTS.md') return agentsIsOverlay;
-  return path === '.claude/settings.json';
+  return path === '.claude/settings.json' && settingsIsOverlay;
 }
 
 /** Completion retries its commit and status check while another git process holds the index lock. */
@@ -886,7 +887,8 @@ async function completionRefusalFor(
     if (blocked === undefined && autoMerge) {
       commitError = autoCommitWorkerWorktree(wtPath, agentsIsOverlay ? ['AGENTS.md'] : [], COMPLETION_COMMIT_MESSAGE);
     }
-    const check = workerWorktreeChangesOutside(wtPath, (statusPath) => isHarnessOverlayEntry(statusPath, agentsIsOverlay));
+    const settingsIsOverlay = workerSettingsIsHarnessOverlay(wtPath);
+    const check = workerWorktreeChangesOutside(wtPath, (statusPath) => isHarnessOverlayEntry(statusPath, agentsIsOverlay, settingsIsOverlay));
     const retry = blocked !== undefined || INDEX_LOCK_FAILURE.test(commitError ?? check.error ?? '');
     if (retry && attempt < COMPLETION_ATTEMPTS) {
       await new Promise<void>((resolve) => setTimeout(resolve, COMPLETION_RETRY_MS));
