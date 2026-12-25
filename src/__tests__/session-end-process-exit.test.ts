@@ -497,10 +497,13 @@ describe('SessionEnd run.cjs process exit regressions (#3477)', () => {
     expect(script.indexOf('publishSessionEndBootstrap(frame')).toBeGreaterThan(sealIndex);
   });
 
-  it('runSessionEndHook prepares core and spawns one worker', async () => {
+  it.each([
+    ['success', false],
+    ['wiki failure', true],
+  ] as const)('runSessionEndHook prepares core and spawns one worker on %s', async (_name, wikiFails) => {
     vi.resetModules();
     const cwd = createProject();
-    const sessionId = 'wiki-success';
+    const sessionId = wikiFails ? 'wiki-failure' : 'wiki-success';
     const input = JSON.parse(validSessionEndInput(cwd, sessionId));
     const readSessionEndFrame = vi.fn().mockResolvedValue({ status: 'ok', value: input });
     // Keep manifest paths real without invoking git for this temporary workspace.
@@ -512,14 +515,23 @@ describe('SessionEnd run.cjs process exit regressions (#3477)', () => {
     const spawnSessionEndWorker = vi.fn(() => {
       const job = readSessionEndJob(cwd, sessionId);
       expect(job?.producers.core.state).toBe('prepared');
-      expect(job?.producers.wiki.state).toBe('no-op');
+      expect(job?.producers.wiki.state).toBe(wikiFails ? 'absent' : 'no-op');
       return true;
     });
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
     const error = vi.spyOn(console, 'error').mockImplementation(() => {});
     vi.doMock('node:worker_threads', () => ({ isMainThread: true }));
     vi.doMock('../../scripts/lib/stdin.mjs', () => ({ readSessionEndFrame }));
-    vi.doMock('../../dist/hooks/session-end/cleanup-manifest.js', () => import('../hooks/session-end/cleanup-manifest.js'));
+    vi.doMock('../../dist/hooks/session-end/cleanup-manifest.js', async () => {
+      const actual = await import('../hooks/session-end/cleanup-manifest.js');
+      return {
+        ...actual,
+        sealWikiManifest: (...args: Parameters<typeof actual.sealWikiManifest>) => {
+          if (wikiFails) throw new Error('wiki intent failed');
+          return actual.sealWikiManifest(...args);
+        },
+      };
+    });
     vi.doMock('../../dist/lib/worktree-paths.js', () => import('../lib/worktree-paths.js'));
     vi.doMock('../../dist/hooks/session-end/foreground-bootstrap.js', () => import('../hooks/session-end/foreground-bootstrap.js'));
     vi.doMock('../hooks/session-end/worker.js', () => ({ spawnSessionEndWorker }));
@@ -531,11 +543,15 @@ describe('SessionEnd run.cjs process exit regressions (#3477)', () => {
       expect(spawnSessionEndWorker).toHaveBeenCalledExactlyOnceWith({ directory: cwd, sessionId });
       const job = readSessionEndJob(cwd, sessionId);
       expect(job?.producers.core.state).toBe('prepared');
-      expect(job?.producers.wiki.state).toBe('no-op');
+      expect(job?.producers.wiki.state).toBe(wikiFails ? 'absent' : 'no-op');
       expect(log).toHaveBeenCalledExactlyOnceWith(JSON.stringify({ continue: true }));
-      expect(error).not.toHaveBeenCalled();
-      expect(job?.producers.wiki.sealedBy).toBe('wiki-producer');
-      expect(job?.actions['wiki-capture'].status).toBe('completed');
+      if (wikiFails) {
+        expect(error).toHaveBeenCalledExactlyOnceWith('[session-end] Wiki producer not sealed:', 'wiki intent failed');
+      } else {
+        expect(error).not.toHaveBeenCalled();
+        expect(job?.producers.wiki.sealedBy).toBe('wiki-producer');
+        expect(job?.actions['wiki-capture'].status).toBe('completed');
+      }
     } finally {
       log.mockRestore();
       error.mockRestore();

@@ -38,7 +38,7 @@ export function spawnSessionEndWorker(payload: SessionEndWorkerPayload): boolean
     return true;
   } catch { return false; }
 }
-export async function executeSessionEndAction(name: SessionEndActionName, payload: SessionEndWorkerPayload, deadlineAt: number, authority?: SessionEndActionAuthority): Promise<void> {
+export async function executeSessionEndAction(name: SessionEndActionName, payload: SessionEndWorkerPayload, authority?: SessionEndActionAuthority): Promise<void> {
   const legacy = await import('./index.js');
   const manifest = readSessionEndJob(payload.directory, payload.sessionId);
   const input = manifest?.actions['foreground-cleanup'].payload.input;
@@ -211,7 +211,7 @@ export async function processSessionEndWorker(payload: SessionEndWorkerPayload):
       const heartbeatTimer = setInterval(() => { const renewedLease = renewSessionEndLease(payload.directory, payload.sessionId, nonce, generation, deadlineAt); if (!renewedLease?.owner) leaseLost = true; else generation = renewedLease.owner.leaseGeneration; }, 250);
       heartbeatTimer.unref();
       const authority: SessionEndActionAuthority = { jobId: owned.jobId, actionName: name, attempt: action.attempts, ownerNonce: nonce, runnerNonce: action.runner.runnerNonce };
-      const result = await runSessionEndAction({ directory: payload.directory, sessionId: payload.sessionId, job: owned, actionName: name, action, ownerNonce: nonce, runnerNonce: action.runner.runnerNonce, deadlineAt: actionDeadline }, () => executeSessionEndAction(name, payload, actionDeadline, authority));
+      const result = await runSessionEndAction({ directory: payload.directory, sessionId: payload.sessionId, job: owned, actionName: name, action, ownerNonce: nonce, runnerNonce: action.runner.runnerNonce, deadlineAt: actionDeadline }, () => executeSessionEndAction(name, payload, authority));
       clearInterval(heartbeatTimer);
       stopWatchdog();
       if (leaseLost) { exitReason = `lease-lost-during-${name}`; break; }

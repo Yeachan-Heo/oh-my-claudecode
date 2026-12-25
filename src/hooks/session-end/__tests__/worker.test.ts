@@ -414,7 +414,7 @@ describe('SessionEnd durable worker', () => {
     expect(prepareCoreManifest(directory, sessionId, { initialTeamNames: [] })).not.toBeNull();
     expect(sealCoreManifest(directory, sessionId)).not.toBeNull();
     // A manifest sealed before the wiki capture was removed still carries its old page payload.
-    expect(sealWikiManifest(directory, sessionId, { filename: 'session-log-2026-12-25-00000001.md', content: 'legacy page' })).not.toBeNull();
+    expect(sealWikiManifest(directory, sessionId, { kind: 'wiki-session-end-capture', root: directory, sessionId, filename: 'session-log-2026-12-25-00000001.md', capturedAt: '2026-12-25T00:00:00.000Z', captureKey: '9f2c1e7a5b3d4f60718293a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4' })).not.toBeNull();
 
     await processSessionEndWorker({ directory, sessionId });
 
