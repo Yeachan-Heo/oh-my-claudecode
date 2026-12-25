@@ -20,11 +20,10 @@ function isOn(value) {
 }
 
 /**
- * The switch is OMC_CONTEXT_DEDUP. It stays off while OMC_JEV_COMPACT_HOST_ATTACHMENTS is on: the Jev module rebuilds the
- * host's attachments, so the transcript on disk does not yet show what the host sends (see docs/HOOKS.md).
+ * The switch is OMC_CONTEXT_DEDUP (see docs/HOOKS.md).
  */
 export function isContextDedupEnabled(env = process.env) {
-  return isOn(env.OMC_CONTEXT_DEDUP) && !isOn(env.OMC_JEV_COMPACT_HOST_ATTACHMENTS);
+  return isOn(env.OMC_CONTEXT_DEDUP);
 }
 
 function elementText(element) {

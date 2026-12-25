@@ -135,9 +135,9 @@ describe('hook integrity baseline and verification', () => {
   });
 
   it('lists the hook scripts of hooks.json, the run.cjs runner and the modules key', () => {
-    writeFileSync(join(plugin, 'hooks', 'hooks.json'), JSON.stringify({ ...HOOKS_JSON, modules: ['./jev-compaction.mjs'] }));
+    writeFileSync(join(plugin, 'hooks', 'hooks.json'), JSON.stringify({ ...HOOKS_JSON, modules: ['./extra-module.mjs'] }));
     expect(listHookFiles(plugin)).toEqual([
-      { rel: 'hooks/jev-compaction.mjs', event: null },
+      { rel: 'hooks/extra-module.mjs', event: null },
       { rel: 'scripts/a.mjs', event: 'PreToolUse' },
       { rel: 'scripts/b.mjs', event: 'PostToolUse' },
       { rel: 'scripts/lib/atomic-write.mjs', event: null },
