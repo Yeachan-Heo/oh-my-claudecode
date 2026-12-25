@@ -249,7 +249,7 @@ describe.skipIf(!HAS_PYTHON)('verify-pr VM runner (fake firecracker, real guest 
   it('keeps the manifest digest of a fixed entropy across rounds, so a pinned digest holds', async () => {
     const fixed = config({ entropyHex: 'e'.repeat(64) });
     const first = await runVmRound({ roundDir, context, config: fixed, scriptPath: scenarioPath });
-    const otherRound = join(root, 'round-2');
+    const otherRound = join(dirname(roundDir), 'round-2');
     cpSync(roundDir, otherRound, { recursive: true });
     const second = await runVmRound({ roundDir: otherRound, context, config: { ...fixed, manifestSha256: first.manifestSha256 }, scriptPath: scenarioPath });
     expect(second.manifestSha256).toBe(first.manifestSha256);

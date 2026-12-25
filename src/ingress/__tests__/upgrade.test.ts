@@ -23,6 +23,8 @@ async function upgradeAndWaitForClose(port: number, target: string): Promise<voi
   const socket = connect(port, '127.0.0.1');
   socket.on('error', () => undefined);
   await once(socket, 'connect');
+  // The server answers and ends the socket. Nothing else reads the answer, so 'close' waits until the socket flows.
+  socket.resume();
   const closed = once(socket, 'close');
   socket.write(upgradeRequest(target));
   await closed;
