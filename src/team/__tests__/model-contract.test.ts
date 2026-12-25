@@ -20,7 +20,6 @@ import {
   validateCliBinaryPath,
   resolveClaudeWorkerModel,
   resolveDefaultWorkerModel,
-  shouldUseClaudeBareMode,
   _testInternals,
   buildValidatedWorkerLaunchDescriptor,
   validateWorkerLaunchDescriptor,
@@ -386,12 +385,6 @@ describe('model-contract', () => {
       const args = buildLaunchArgs('claude', { teamName: 't', workerName: 'w', cwd: '/tmp' });
       expect(args).toContain('--dangerously-skip-permissions');
     });
-    it('detects Claude bare mode only for non-empty ANTHROPIC_API_KEY', () => {
-      expect(shouldUseClaudeBareMode({ ANTHROPIC_API_KEY: 'sk-test' })).toBe(true);
-      expect(shouldUseClaudeBareMode({ ANTHROPIC_API_KEY: '' })).toBe(false);
-      expect(shouldUseClaudeBareMode({ ANTHROPIC_API_KEY: '   ' })).toBe(false);
-      expect(shouldUseClaudeBareMode({})).toBe(false);
-    });
     it('claude omits --bare when ANTHROPIC_API_KEY is absent, empty, or whitespace', () => {
       for (const value of [undefined, '', '   ']) {
         withAnthropicApiKey(value, () => {
@@ -401,20 +394,11 @@ describe('model-contract', () => {
         });
       }
     });
-    it('claude includes --bare with API-key auth and dedupes exact extra flag', () => {
+    it('claude never adds --bare, even with API-key auth, so worker hooks keep running', () => {
       withAnthropicApiKey('sk-test', () => {
         const args = buildLaunchArgs('claude', { teamName: 't', workerName: 'w', cwd: '/tmp' });
         expect(args).toContain('--dangerously-skip-permissions');
-        expect(args).toContain('--bare');
-        expect(countArg(args, '--bare')).toBe(1);
-
-        const deduped = buildLaunchArgs('claude', {
-          teamName: 't',
-          workerName: 'w',
-          cwd: '/tmp',
-          extraFlags: ['--bare'],
-        });
-        expect(countArg(deduped, '--bare')).toBe(1);
+        expect(args).not.toContain('--bare');
       });
     });
     it('codex includes --dangerously-bypass-approvals-and-sandbox', () => {
@@ -530,8 +514,7 @@ describe('model-contract', () => {
     it('passes Bedrock model ID through without normalization for claude agent (issue #1695)', () => {
       withAnthropicApiKey('sk-test', () => {
         const args = buildLaunchArgs('claude', { teamName: 't', workerName: 'w', cwd: '/tmp', model: 'us.anthropic.claude-opus-4-6-v1:0' });
-        expect(args).toContain('--bare');
-        expect(countArg(args, '--bare')).toBe(1);
+        expect(args).not.toContain('--bare');
         expect(args).toContain('--model');
         expect(args).toContain('us.anthropic.claude-opus-4-6-v1:0');
         expect(args).not.toContain('opus');
@@ -808,7 +791,7 @@ describe('model-contract', () => {
       mockSpawnSync.mockRestore();
     });
 
-    it('builds claude interactive worker argv without the exec subcommand', () => {
+    it('builds claude interactive worker argv without the exec subcommand or --bare', () => {
       const mockSpawnSync = vi.mocked(spawnSync);
       mockSpawnSync.mockReturnValueOnce({ status: 1, stdout: '', stderr: '', pid: 0, output: [], signal: null } as any);
 
@@ -819,8 +802,8 @@ describe('model-contract', () => {
 
       expect(argv[0]).toBe('claude');
       expect(argv).toContain('--dangerously-skip-permissions');
-      expect(argv).toContain('--bare');
-      expect(countArg(argv, '--bare')).toBe(1);
+      expect(argv).not.toContain('--bare');
+      expect(countArg(argv, '--bare')).toBe(0);
       expect(argv).not.toContain('exec');
       expect(mockSpawnSync).toHaveBeenCalledWith('which', ['claude'], { timeout: 5000, encoding: 'utf8' });
       mockSpawnSync.mockRestore();

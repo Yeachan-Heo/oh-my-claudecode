@@ -65,7 +65,7 @@ import { isRuntimeV2Enabled } from './runtime-flags.js';
 import { sanitizeName } from './tmux-session.js';
 import { teamOmcRoot } from './state-paths.js';
 import { untrustedWorktreeGit, listTeamWorktrees, getWorktreePath, getBranchName } from './git-worktree.js';
-import { checkMergeConflicts, mergeWorkerBranch, validateBranchName, configureHarnessMergeAttributes } from './merge-coordinator.js';
+import { checkMergeConflicts, mergeWorkerBranch, validateBranchName, configureHarnessMergeAttributes, removeHarnessMergeAttributes } from './merge-coordinator.js';
 import { appendToInbox } from './worker-bootstrap.js';
 import { appendToLeaderInbox, ensureLeaderInbox } from './leader-inbox.js';
 import {
@@ -396,12 +396,6 @@ export async function startMergeOrchestrator(
   ensureMergerWorktree(config.repoRoot, mergerPath, leaderBranchName);
   await ensureLeaderInbox(config.teamName, config.cwd);
 
-  // Stop harness overlay files (AGENTS.md, .claude/**) from blocking the
-  // auto-merge/auto-rebase fan-out on infrastructure unrelated to the task.
-  // Applies across the merger worktree and every worker worktree because they
-  // share the common git dir (#3224).
-  configureHarnessMergeAttributes(config.repoRoot);
-
   const persistedPath = persistedStatePath(config.repoRoot, config.teamName);
   const service = config.serviceGeneration === undefined || config.serviceAttemptId === undefined
     ? undefined : { generation: config.serviceGeneration, attemptId: config.serviceAttemptId };
@@ -650,6 +644,16 @@ export async function startMergeOrchestrator(
   // Workers whose refusal was already logged; the warning is printed once per worker, not per cycle.
   const refusedWorkers = new Set<string>();
   async function processWorker(entry: WorkerEntry, deadline?: number): Promise<PendingReason | undefined> {
+    // Each attempt holds its own lease, so a merge the drain timeout left running keeps the attributes until it ends.
+    const lease = configureHarnessMergeAttributes(config.repoRoot);
+    try {
+      return await processWorkerLocked(entry, deadline);
+    } finally {
+      removeHarnessMergeAttributes(config.repoRoot, lease);
+    }
+  }
+
+  async function processWorkerLocked(entry: WorkerEntry, deadline?: number): Promise<PendingReason | undefined> {
     return mutex(async () => {
       if (!canProcess(entry, deadline)) return 'drain-timeout';
       // The worker can rewrite its .git file; host git in its worktree would then read a foreign repository's config and hooks.
@@ -841,6 +845,12 @@ export async function startMergeOrchestrator(
   }
 
   // ----- Polling driver -----
+  // Stop harness overlay files (AGENTS.md, .claude/**) from blocking the
+  // auto-merge/auto-rebase fan-out on infrastructure unrelated to the task.
+  // Applies across the merger worktree and every worker worktree because they
+  // share the common git dir (#3224). Taken after the last throw point before the
+  // handle is returned, so a failed start cannot leak it; stop() releases it.
+  const harnessLease = configureHarnessMergeAttributes(config.repoRoot);
   let pollTickCount = 0;
   const interval = setInterval(() => {
     pollTickCount += 1;
@@ -922,6 +932,9 @@ export async function startMergeOrchestrator(
           clearTimeout(timer);
         }
       }
+
+      // Release the start lease. Merges still running hold their own leases, so the attributes stay until they end.
+      removeHarnessMergeAttributes(config.repoRoot, harnessLease);
 
       // Audit any unmerged drain residue.
       if (unmerged.length > 0 && ownsService()) {

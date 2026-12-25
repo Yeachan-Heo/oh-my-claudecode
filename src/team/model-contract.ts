@@ -297,17 +297,6 @@ export const _testInternals = {
   isTrustedPrefix,
 };
 
-/**
- * Detect parent launch env for Claude Code API-key auth.
- *
- * Claude Code's `--dangerously-skip-permissions` only bypasses permission
- * prompts. When an API key is present, `--bare` is needed to avoid the
- * interactive OAuth/session login path for team worker panes.
- */
-export function shouldUseClaudeBareMode(env: NodeJS.ProcessEnv = process.env): boolean {
-  return typeof env.ANTHROPIC_API_KEY === 'string' && env.ANTHROPIC_API_KEY.trim().length > 0;
-}
-
 const CONTRACTS: Record<BuiltinAgentType, CliAgentContract> = {
   claude: {
     agentType: 'claude',
@@ -316,9 +305,6 @@ const CONTRACTS: Record<BuiltinAgentType, CliAgentContract> = {
     buildLaunchArgs(model?: string, reasoningEffort?: string, extraFlags: string[] = [], permission?: WorkerPermission): string[] {
       const profile = permission && permission.mode !== 'bypass' ? permission : undefined;
       const args = profile ? [...profile.flags] : ['--dangerously-skip-permissions'];
-      if (shouldUseClaudeBareMode() && !extraFlags.includes('--bare')) {
-        args.push('--bare');
-      }
       if (model) {
         // Provider-specific model IDs (Bedrock, Vertex) must be passed as-is.
         // Normalizing them to aliases like "sonnet" causes Claude Code to expand
