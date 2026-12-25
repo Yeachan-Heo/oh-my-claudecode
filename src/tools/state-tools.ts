@@ -381,14 +381,18 @@ function isConvergedCandidateActiveForSession(mode: StateToolMode, root: string,
   return canClearStateForSession(raw, sessionId);
 }
 // Whether an active ralph write starts a new run, which then starts from zero. Any other ralph write is an update of the active run.
-// A new run is: a write naming another task_description than the run's; a write at iteration 1 after a later iteration; and, without
-// session_id, a write at iteration 1 whose task_description is not the run's (an anonymous start does not take an old run's owner).
+// Only an explicit `active: true` starts one, with a start marker: a prompt or task_description other than the run's (a field the write does
+// not name counts as other when it has no session_id; an anonymous start does not take an old run's owner), or iteration 1 after a later
+// iteration. With session_id a start also needs iteration 1, so the owner refining the task at a later iteration keeps the run and its fields.
 function startsNewRalphRun(current: Record<string, unknown>, next: Record<string, unknown>, hasSessionId: boolean): boolean {
-  if ((next.active ?? current.active) !== true) return false;
-  if (next.task_description !== undefined && current.task_description !== undefined && next.task_description !== current.task_description) return true;
-  if (next.iteration !== 1) return false;
-  if (typeof current.iteration === 'number' && current.iteration > 1) return true;
-  return !hasSessionId && next.task_description !== current.task_description;
+  if (next.active !== true) return false;
+  const differs = (key: 'prompt' | 'task_description'): boolean => next[key] !== undefined
+    ? next[key] !== current[key]
+    : !hasSessionId && current[key] !== undefined;
+  const otherRun = differs('prompt') || differs('task_description');
+  const restarted = next.iteration === 1 && typeof current.iteration === 'number' && current.iteration > 1;
+  if (hasSessionId) return next.iteration === 1 && (otherRun || restarted);
+  return otherRun || restarted;
 }
 
 // Merges one ralph write into the stored state. An active run keeps the fields a write does not name (counters, prompt, start time) (D066-N1).
