@@ -291,7 +291,8 @@ describe("collectWorktreeDirtyEvidence", () => {
     writeFileSync(
       fakeGit,
       `#!/bin/sh
-if [ "$1" = "rev-parse" ]; then
+sub=""; skip=0; for a in "$@"; do if [ "$skip" = 1 ]; then skip=0; continue; fi; case "$a" in -c) skip=1 ;; --no-optional-locks) ;; *) sub="$a"; break ;; esac; done
+if [ "$sub" = "rev-parse" ]; then
   echo "$PWD"
   exit 0
 fi
@@ -323,7 +324,8 @@ done
     writeFileSync(
       fakeGit,
       `#!/bin/sh
-if [ "$1" = "rev-parse" ]; then
+sub=""; skip=0; for a in "$@"; do if [ "$skip" = 1 ]; then skip=0; continue; fi; case "$a" in -c) skip=1 ;; --no-optional-locks) ;; *) sub="$a"; break ;; esac; done
+if [ "$sub" = "rev-parse" ]; then
   echo "$PWD"
   exit 0
 fi
@@ -361,7 +363,8 @@ exit 0
     writeFileSync(
       fakeGit,
       `#!/bin/sh
-if [ "$1" = "rev-parse" ]; then
+sub=""; skip=0; for a in "$@"; do if [ "$skip" = 1 ]; then skip=0; continue; fi; case "$a" in -c) skip=1 ;; --no-optional-locks) ;; *) sub="$a"; break ;; esac; done
+if [ "$sub" = "rev-parse" ]; then
   echo "$PWD"
   exit 0
 fi
@@ -390,7 +393,8 @@ exit 0
     writeFileSync(
       fakeGit,
       `#!/bin/sh
-if [ "$1" = "rev-parse" ]; then
+sub=""; skip=0; for a in "$@"; do if [ "$skip" = 1 ]; then skip=0; continue; fi; case "$a" in -c) skip=1 ;; --no-optional-locks) ;; *) sub="$a"; break ;; esac; done
+if [ "$sub" = "rev-parse" ]; then
   echo "$PWD"
   exit 0
 fi
@@ -423,7 +427,8 @@ exit 0
     writeFileSync(
       fakeGit,
       `#!/bin/sh
-if [ "$1" = "rev-parse" ]; then
+sub=""; skip=0; for a in "$@"; do if [ "$skip" = 1 ]; then skip=0; continue; fi; case "$a" in -c) skip=1 ;; --no-optional-locks) ;; *) sub="$a"; break ;; esac; done
+if [ "$sub" = "rev-parse" ]; then
   echo "$PWD"
   exit 0
 fi
