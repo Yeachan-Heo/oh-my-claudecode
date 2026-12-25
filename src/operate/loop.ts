@@ -411,6 +411,8 @@ async function driveOperate(initial: OperateState, options: RunOperateOptions): 
       if (continuationProblem !== null) return finish('blocked', continuationProblem);
       const sent = sendToPaneOutcome(state.paneId, startsGoal ? startPrompt(state.goal) : REPAIR_PROMPTS.pane_dead, true, socketOf(state));
       state.lastSend = sent;
+      // A goal that never reached the restarted pane stays unsent, so the blocked run gives it to the resume.
+      if (startsGoal && sent === 'not_attempted') return finish('blocked', 'the goal did not reach the restarted pane; resume sends it');
       // The goal is marked sent only once it reached the pane. A send that may be partly typed counts as sent, so it is not typed again.
       if (startsGoal && sent !== 'not_attempted') state.promptSent = true;
       if (sent === 'unconfirmed') return finish('blocked', 'the continuation prompt may be partly typed into the pane; check the pane');
