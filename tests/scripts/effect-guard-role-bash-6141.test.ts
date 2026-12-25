@@ -101,3 +101,29 @@ describe('brace sequences in the words an option, a command name or a git option
     expect(verify('pytest tests/test_{1..3}.py')).toBe(true);
   });
 });
+
+describe('git global options read before brace expansion', () => {
+  it('refuses a list in a global option or in the subcommand, in both profiles', () => {
+    for (const cmd of [
+      "git -C '{.,status}' push", "git -C '{.,log}' commit -m x", "git -C'{.,status}' push", "git --namespace '{status,x}' push",
+      'git --namespace status push', 'git --super-prefix status push', 'git {status,x} push', 'git {--output=x,} log',
+    ]) {
+      expect(readonly(cmd)).toBe(false);
+      expect(verify(cmd)).toBe(false);
+    }
+  });
+
+  it('refuses a global option that is unknown or sets the config or the exec path', () => {
+    for (const cmd of ['git -c core.pager=x log', 'git --config-env=core.pager=X log', 'git --exec-path=/tmp log']) {
+      expect(readonly(cmd)).toBe(false);
+      expect(verify(cmd)).toBe(false);
+    }
+  });
+
+  it('allows a directory or a value option and the expanded lists after the subcommand', () => {
+    for (const cmd of ['git -C dir status', 'git --git-dir=x log', 'git --namespace=x log', 'git --no-pager log', 'git diff {a,b}.txt', 'git log HEAD~{1..3}']) {
+      expect(readonly(cmd)).toBe(true);
+      expect(verify(cmd)).toBe(true);
+    }
+  });
+});
