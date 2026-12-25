@@ -348,7 +348,8 @@ describe('startFallbackPoller – .git filter', () => {
 
     const handle = startFallbackPoller(worktreePath, 'writer', worktreePath, { intervalMs: 50 });
     try {
-      writeFileSync(join(worktreePath, '.git'), 'ref: refs/heads/main\n');
+      const fs = await import('node:fs');
+      fs.utimesSync(join(worktreePath, '.git'), new Date(), new Date());
       await new Promise((resolve) => setTimeout(resolve, 500));
       expect(execMock).not.toHaveBeenCalled();
     } finally {
