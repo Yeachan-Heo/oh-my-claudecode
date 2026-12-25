@@ -2570,8 +2570,9 @@ describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', ()
     const head = git(repo, ['rev-parse', 'HEAD']).trim();
     // The second stash is a commit of its own: storing the same commit twice would leave one entry.
     const stashIndex = git(repo, ['commit-tree', `${head}^{tree}`, '-p', head, '-m', 'index']).trim();
+    const first = git(repo, ['commit-tree', `${head}^{tree}`, '-p', head, '-p', stashIndex, '-m', 'first']).trim();
     const second = git(repo, ['commit-tree', `${head}^{tree}`, '-p', head, '-p', stashIndex, '-m', 'second']).trim();
-    git(repo, ['stash', 'store', '-m', 'first', head]);
+    git(repo, ['stash', 'store', '-m', 'first', first]);
     git(repo, ['stash', 'store', '-m', 'second', second]);
 
     const result = await runHook('git stash drop && git stash drop', { OMC_GIT_GUARDRAILS: '0', OMC_PRESERVE_DIRTY: '1' }, repo);
@@ -2581,7 +2582,7 @@ describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', ()
     for (const name of snapshots(repo)) {
       expect(JSON.parse(readFileSync(join(repo, '.git', 'omc-preserve', name, 'branch-tips.json'), 'utf8'))).toEqual({
         'stash@{0}': second,
-        'stash@{1}': head,
+        'stash@{1}': first,
       });
     }
   });

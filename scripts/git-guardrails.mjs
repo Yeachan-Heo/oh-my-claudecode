@@ -2772,7 +2772,7 @@ function printedTexts(words) {
     if (operands.length === 0) return [];
     const format = operands[0];
     const values = operands.slice(1);
-    // bash prints a \c in a format as two characters; dash, zsh and /usr/bin/printf end the output there, so both readings are candidates
+    // bash prints a \c in a format as two characters; zsh and /usr/bin/printf end the output there, so both readings are candidates
     return [...printfTexts(format, values, true), ...printfTexts(format, values, false)];
   }
   return null;
