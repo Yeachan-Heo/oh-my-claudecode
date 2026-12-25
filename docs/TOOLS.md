@@ -2611,6 +2611,8 @@ Sends `text` to a room through the notification chat of its platform. The room m
 
 ## Voice calls
 
+#### `voice_call`
+
 Opt-in group `voice`, with the switch `OMC_VOICE_CALL=1`. The tool `voice_call` places and steers a phone call for the owner. The provider and the public address of the local receiver are set in `<claude config dir>/.omc/voice/calls.json` (`provider`: `mock`, `twilio`, `telnyx` or `plivo`; `publicBaseUrl` over https, reached through a tunnel the owner runs; `accountId`; `from` in E.164; `telnyxPublicKey`; `language`; `voice`; `defaultPolicy`; `staleCallReaperSeconds`). `voice` is the Twilio Say voice, sent together with `language`. A pl-PL call defaults to `Polly.Ewa`, a Standard Polish voice (Amazon Polly). Twilio bills Standard voices; the free Basic voices (`man`, `woman`) do not speak Polish and are not for production. The Standard price is not checked in this document. Secrets come from the environment: `OMC_TWILIO_AUTH_TOKEN`, `OMC_TELNYX_API_KEY`, `OMC_PLIVO_AUTH_TOKEN` and, for `mode: realtime`, `OMC_VOICE_REALTIME_API_KEY`. Without `calls.json` the provider is `mock`, which places no call.
 
 Actions: `initiate_call` (`to`, `task`, optional `policy` and `mode`), `steer_call` (`callId`, `text`), `continue_call` (`callId`), `speak_to_user` (`callId`, `text`), `end_call` (`callId`; writes the report to the owner's pane and to `<stateDir>/<callId>.report.md`; the pane gets the report once, however the call ended, and a report the pane did not get is retried by the next `end_call`), `get_status` (`callId`). Calls are kept in `calls.jsonl`, mode 0600. For a long call, `get_status` keeps the first line (the state) and the end of the transcript; the start that does not fit is cut and marked as cut.
