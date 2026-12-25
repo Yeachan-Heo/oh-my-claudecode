@@ -1667,7 +1667,7 @@ function buildTmuxClaudeLaunch(
       : buildTmuxShellCommand('claude', args);
     const envPrefix = nativeWindows
       ? `${unsetNames.map((name) => `set "${name}=" & `).join('')}${transport.prefix}`
-      : `${buildEnvExportPrefix([...forwardedEnvNames, ...unsetNames])}${transport.prefix}`;
+      : `${buildEnvExportPrefix(forwardedEnvNames)}${transport.prefix}`;
     // On Windows, set NoDefaultCurrentDirectoryInExePath=1 BEFORE the 'where claude' check
     // to prevent execution of planted executables in the current directory.
     const windowsSecurityPrefix = nativeWindows
@@ -1676,8 +1676,10 @@ function buildTmuxClaudeLaunch(
     const missingBinaryGuard = nativeWindows
       ? '(where claude >nul 2>nul || (echo [omc] Error: claude CLI not found in PATH. 1>&2 & exit /b 1)) && '
       : "command -v claude >/dev/null 2>&1 || { echo '[omc] Error: claude CLI not found in PATH.' >&2; exit 127; }; ";
+    // Unix unsets run in the login shell's exec line, before the RC files, so RC values survive.
     const command = wrapWithLoginShell(
       `${envPrefix}${options.preflight}${windowsSecurityPrefix}${missingBinaryGuard}${options.useExec ? 'exec ' : ''}${rawClaudeCmd}`,
+      nativeWindows ? [] : unsetNames,
     );
     return { command, cleanup: transport.cleanup };
   } catch (error) {

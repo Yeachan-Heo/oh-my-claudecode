@@ -725,7 +725,7 @@ describe('buildTmuxClaudeCommand — pane process identity (issue #4005)', () =>
     try {
       const command = buildTmuxClaudeCommand([]);
 
-      expect(command).toContain('unset CLAUDE_CONFIG_DIR; ');
+      expect(command).toContain("env -u 'CLAUDE_CONFIG_DIR' ");
     } finally {
       if (saved !== undefined) process.env.CLAUDE_CONFIG_DIR = saved;
     }
