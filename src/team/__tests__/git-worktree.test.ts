@@ -715,6 +715,21 @@ describe('git-worktree', () => {
       expectPlainCopy(info.path);
     });
 
+    it('copies a worker directory whose .git is a directory with core.fsmonitor and runs no git there', () => {
+      const info = createWorkerWorktree(teamName, 'worker-fsmonitor', repoDir);
+      rmSync(info.path, { recursive: true, force: true });
+      const marker = join(repoDir, 'fsmonitor-ran');
+      mkdirSync(join(info.path, '.git'), { recursive: true });
+      writeFileSync(join(info.path, '.git', 'config'), `[core]\n\tfsmonitor = touch ${marker}\n`);
+      writeFileSync(join(info.path, 'dirty.txt'), 'kept\n');
+      process.env.OMC_PRESERVE_DIRTY = '1';
+
+      removeWorkerWorktree(teamName, 'worker-fsmonitor', repoDir);
+
+      expect(existsSync(marker)).toBe(false);
+      expectPlainCopy(info.path);
+    });
+
     it('refuses a dangling .git directory without OMC_PRESERVE_DIRTY and keeps its files', () => {
       const info = createWorkerWorktree(teamName, 'worker-dangling', repoDir);
       rmSync(info.path, { recursive: true, force: true });
@@ -723,7 +738,7 @@ describe('git-worktree', () => {
       writeFileSync(join(info.path, '.git'), 'gitdir: /nonexistent/worktrees/worker-dangling\n');
       writeFileSync(join(info.path, 'dirty.txt'), 'kept\n');
 
-      expect(() => removeWorkerWorktree(teamName, 'worker-dangling', repoDir)).toThrow(/worktree_dirty/);
+      expect(() => removeWorkerWorktree(teamName, 'worker-dangling', repoDir)).toThrow(/worktree_untrusted/);
       expect(readFileSync(join(info.path, 'dirty.txt'), 'utf-8')).toBe('kept\n');
     });
   });
