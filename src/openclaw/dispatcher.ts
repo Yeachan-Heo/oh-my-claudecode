@@ -134,6 +134,33 @@ export async function wakeGateway(
   }
 }
 
+/** Escapes a value for the inside of a double-quoted shell string: `$`, backtick, `"` and `\` lose their meaning. */
+function escapeForDoubleQuotes(value: string): string {
+  return value.replace(/[\\"$`]/g, "\\$&");
+}
+
+/** Whether `offset` in a command template lies inside double quotes, following the template's own quoting. */
+function isInsideDoubleQuotes(template: string, offset: number): boolean {
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < offset; i++) {
+    const c = template[i];
+    if (inSingle) {
+      if (c === "'") inSingle = false;
+    } else if (inDouble) {
+      if (c === "\\") i++;
+      else if (c === '"') inDouble = false;
+    } else if (c === "\\") {
+      i++;
+    } else if (c === "'") {
+      inSingle = true;
+    } else if (c === '"') {
+      inDouble = true;
+    }
+  }
+  return inDouble;
+}
+
 /**
  * Wake a command-type OpenClaw gateway by executing a shell command.
  *
@@ -154,10 +181,12 @@ export async function wakeCommandGateway(
     // Interpolate variables with shell escaping
     const command = gatewayConfig.command.replace(
       /\{\{(\w+)\}\}/g,
-      (match, key: string) => {
+      (match, key: string, offset: number) => {
         const value = variables[key];
         if (value === undefined) return match;
-        return shellEscapeArg(value);
+        return isInsideDoubleQuotes(gatewayConfig.command, offset)
+          ? escapeForDoubleQuotes(value)
+          : shellEscapeArg(value);
       },
     );
 
