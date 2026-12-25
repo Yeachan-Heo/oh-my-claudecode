@@ -104,6 +104,13 @@ describe('report_metric registration', () => {
     expect(on.allCustomTools.map((t) => t.name)).toContain('report_metric');
   }, 30_000);
 
+  it('lists report_metric exactly once in allCustomTools with OMC_REPORT_METRIC=1', async () => {
+    process.env.OMC_REPORT_METRIC = '1';
+    vi.resetModules();
+    const aggregate = await import('../tools/index.js');
+    expect(aggregate.allCustomTools.filter((t) => t.name === 'report_metric')).toHaveLength(1);
+  }, 30_000);
+
   it('is in the in-process server names with the switch, and includeReportMetric:false leaves it out', async () => {
     process.env.OMC_REPORT_METRIC = '1';
     vi.resetModules();

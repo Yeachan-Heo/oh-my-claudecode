@@ -724,6 +724,27 @@ describe('SessionEnd durable worker', () => {
       }
     });
 
+    it('forwards the outbox, the ledger and the webhook signing secrets to the notification runner', () => {
+      const configDir = mkdtempSync(join(tmpdir(), 'omc-worker-env-'));
+      const saved = process.env;
+      try {
+        writeFileSync(join(configDir, '.omc-config.json'), JSON.stringify({
+          notifications: { enabled: true, webhook: { secretEnv: 'MY_HOOK_SECRET' }, events: { 'session-end': { webhook: { secretEnv: 'MY_END_SECRET' } } } },
+          notificationProfiles: { away: { enabled: true, webhook: { secretEnv: 'MY_AWAY_SECRET' } } },
+        }));
+        const delivery = { OMC_NOTIFY_OUTBOX: '1', OMC_EVENT_LEDGER: '1', MY_HOOK_SECRET: 'a', MY_END_SECRET: 'b', MY_AWAY_SECRET: 'c' };
+        process.env = { ...saved, ...delivery, CLAUDE_CONFIG_DIR: configDir };
+        const worker = workerEnvironment();
+        expect(worker).toMatchObject(delivery);
+        process.env = worker;
+        expect(runnerEnvironment({ actionName: 'notification' } as Parameters<typeof runnerEnvironment>[0])).toMatchObject(delivery);
+        expect(runnerEnvironment({ actionName: 'spawn-next' } as Parameters<typeof runnerEnvironment>[0])).not.toHaveProperty('MY_HOOK_SECRET');
+      } finally {
+        process.env = saved;
+        rmSync(configDir, { recursive: true, force: true });
+      }
+    });
+
     it('passes through the notifier target variables the action runner reads', () => {
       vi.stubEnv('OMC_DISCORD_WEBHOOK_URL', 'https://discord.com/api/webhooks/1/tok');
       vi.stubEnv('OMC_DISCORD_NOTIFIER_CHANNEL', '123456');
@@ -772,6 +793,11 @@ describe('SessionEnd durable worker', () => {
     it('passes the secrets helper switch so a detached worker sees it', () => {
       vi.stubEnv('OMC_SECRETS_HELPER', '1');
       expect(workerEnvironment()).toHaveProperty('OMC_SECRETS_HELPER', '1');
+    });
+
+    it('passes the 1Password secrets switch so a detached worker sees it', () => {
+      vi.stubEnv('OMC_SECRETS_OP', '1');
+      expect(workerEnvironment()).toHaveProperty('OMC_SECRETS_OP', '1');
     });
 
     it('drops unrelated env vars that are not in the allow-list', () => {

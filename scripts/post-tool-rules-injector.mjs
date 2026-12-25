@@ -9,7 +9,7 @@
  * - the nearest README.md / AGENTS.md files between the accessed file and the working directory root
  *   (post-tool-directory-context-injector.mjs, loaded as a module);
  * - the note of the opt-in formatter after an edit (post-tool-formatter.mjs, loaded as a module, OMC_FORMATTER=1).
- * With OMC_CONFLICT_HINT=1, a Read of a file with git conflict markers also gets a conflict hint, placed first.
+ * With OMC_CONFLICT_HINT=1, a Read of a file with git conflict markers also gets a conflict hint, placed before the rules.
  *
  * Uses content-hash + realpath dedup (via rules-injector storage) so the same
  * rule is never injected more than once per session regardless of how many

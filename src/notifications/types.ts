@@ -20,7 +20,18 @@ export type NotificationEvent =
   | "escalation"
   | "compact-start"
   | "human-ask"
-  | "cron-output";
+  | "cron-output"
+  | "agent-stuck"
+  | "script-message"
+  | "git-commit"
+  | "git-branch"
+  | "tmux-stale"
+  | "tmux-keyword"
+  | "github-pr"
+  | "github-run"
+  | "github-status"
+  | "ws-event"
+  | "deploy-drift";
 
 /** Notification platform id: a built-in platform or an adapter registered under platforms/ */
 export type NotificationPlatform = string;
@@ -88,6 +99,8 @@ export interface SlackBotNotificationConfig {
   channelId?: string;
   /** Optional mention to prepend to messages */
   mention?: string;
+  /** Longest text in one Slack message, read only when OMC_CHANNEL_MEDIA=1; at least 1000 (default 8000) */
+  textChunkLimit?: number;
 }
 
 /** Feishu / Lark bot configuration (app credentials, one group chat; enabled only with OMC_FEISHU=1) */
@@ -131,6 +144,13 @@ export interface WebhookNotificationConfig {
   headers?: Record<string, string>;
   /** Optional HTTP method override (default: POST) */
   method?: "POST" | "PUT";
+  /**
+   * Name of the environment variable that holds the HMAC secret for the
+   * X-Hub-Signature-256 header (OMC_NOTIFY_OUTBOX=1 only). The secret itself is never stored in the config.
+   */
+  secretEnv?: string;
+  /** Queue failed deliveries for a later retry (OMC_NOTIFY_OUTBOX=1 only). Default true; false disables the queue for this webhook. */
+  retry?: boolean;
 }
 
 /** Platform config union */
@@ -157,10 +177,25 @@ export interface EventNotificationConfig {
   webhook?: WebhookNotificationConfig;
 }
 
+/** Relay connector the agent sends through (OMC_RELAY=1). The secret is not here: enrollment stores it in a 0600 file. */
+export interface RelayAdapterConfig {
+  /** Connector base URL: https, or plain http to a loopback literal */
+  url: string;
+  /** Platform the connector sends to: telegram (default), discord or slack */
+  platform?: string;
+  /** Chat, channel or user id on that platform; empty means the connector's own default */
+  target?: string;
+}
+
 /** Top-level notification configuration (stored in .omc-config.json) */
 export interface NotificationConfig {
   /** Global enable/disable for all notifications */
   enabled: boolean;
+
+  /** Settings of adapters under platforms/ that need more than their environment switch */
+  adapters?: {
+    relay?: RelayAdapterConfig;
+  };
 
   /** Verbosity level controlling which events fire and tmux tail inclusion */
   verbosity?: VerbosityLevel;
@@ -191,6 +226,18 @@ export interface NotificationConfig {
     "compact-start"?: EventNotificationConfig;
     "human-ask"?: EventNotificationConfig;
     "cron-output"?: EventNotificationConfig;
+    /** Sent only when explicitly enabled: a report_stuck call (OMC_REPORT_STUCK=1). */
+    "agent-stuck"?: EventNotificationConfig;
+    "script-message"?: EventNotificationConfig;
+    "git-commit"?: EventNotificationConfig;
+    "git-branch"?: EventNotificationConfig;
+    "tmux-stale"?: EventNotificationConfig;
+    "tmux-keyword"?: EventNotificationConfig;
+    "github-pr"?: EventNotificationConfig;
+    "github-run"?: EventNotificationConfig;
+    "github-status"?: EventNotificationConfig;
+    "ws-event"?: EventNotificationConfig;
+    "deploy-drift"?: EventNotificationConfig;
   };
 }
 
@@ -200,6 +247,8 @@ export interface NotificationPayload {
   event: NotificationEvent;
   /** Session identifier */
   sessionId: string;
+  /** Caller-supplied event identifier; the event ledger dedupes on it when set. No production caller sets it yet. */
+  eventId?: string;
   /** Pre-formatted message text */
   message: string;
   /** ISO timestamp */
@@ -255,6 +304,8 @@ export interface NotificationPayload {
   agentType?: string;
   /** Output of a scheduled cron script (for cron-output events) */
   cronOutput?: string;
+  /** Category and detail of an agent-stuck event (report_stuck) */
+  stuckReport?: { category: string; detail: string };
   /** Captured tmux pane content (last N lines) */
   tmuxTail?: string;
   /** Max meaningful lines to display from tmux tail */
@@ -275,6 +326,8 @@ export interface NotificationResult {
   platform: NotificationPlatform;
   success: boolean;
   error?: string;
+  /** Every message id of a split message that went out, set by the chunked senders; a partial result keeps the sent parts. */
+  messageIds?: string[];
   messageId?: string; // NEW: platform message ID for reply correlation
   /** Chat thread the message started, where the platform has one: a reply in that thread replies to the message. */
   threadId?: string;
@@ -291,6 +344,8 @@ export interface DispatchResult {
 /** Reply injection configuration */
 export interface ReplyConfig {
   enabled: boolean;
+  /** Set on the daemon config when reply listening is off and only the relay inbound runs (getReplyListenerConfig). */
+  relayOnly?: boolean;
   /** Polling interval in milliseconds (default: 3000) */
   pollIntervalMs: number;
   /** Maximum message length (default: 500) */
@@ -303,8 +358,12 @@ export interface ReplyConfig {
   authorizedDiscordUserIds: string[];
   /** Authorized Slack user IDs (empty = all channel users allowed) */
   authorizedSlackUserIds: string[];
+  /** Largest inbound file in megabytes, read only when OMC_CHANNEL_MEDIA=1 (default 20) */
+  mediaMaxMb?: number;
   /** Chat routes for messages that are not replies (read only when OMC_REPLY_ROUTES=1) */
   routes?: ReplyRoute[];
+  /** Rooms (platform:chat): recorded for room_events, never injected; read only when OMC_ROOM_EVENTS=1 and OMC_REPLY_ROUTES=1 */
+  rooms?: string[];
   /** X mention adapter; undefined unless notifications.reply.x.enabled is true */
   x?: XReplyConfig;
 }
@@ -341,7 +400,9 @@ export interface XReplyConfig {
 /** A chat route: messages in a listed chat that are not replies go to its pane or session. */
 export interface ReplyRoute {
   platform: string;
-  /** Telegram chat id, Discord channel id or Slack channel id */
+  /** Feishu/Lark only: the app whose chat this route reads; one enabled route per app and chat */
+  appId?: string;
+  /** Telegram chat id, Discord channel id, Slack channel id or Feishu chat id */
   chat: string;
   /** Telegram forum topic, Discord thread or Slack thread id */
   thread?: string;
@@ -358,4 +419,6 @@ export interface ReplyRoute {
   historyLimit: number;
   /** Maximum length of one injected text */
   maxInjectChars: number;
+  /** auto: injected as the route says; message_tool: a room, recorded for room_events and never injected */
+  visibleReplies: "auto" | "message_tool";
 }

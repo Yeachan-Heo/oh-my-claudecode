@@ -550,8 +550,6 @@ Optional switch for the active `model-routing` point (`OMC_JEV=model-routing:act
 - Script: `scripts/pre-tool-enforcer.mjs` (`recordModelRoutingShadow`)
 - See [Model routing: what Jev sees and which calls are asked](JEV.md#model-routing-what-jev-sees-and-which-calls-are-asked) for the full behavior and the provider check
 
----
-
 ## Knowledge Work Context
 
 `omc km on|off|auto|status` stores the work context of a project (`<omc root>/state/work-context.json`): dev, knowledge or auto. The keyword hook adds a short note for document work (research, writing, analysis) only when the switch is on. The switch is off by default and is set in the `env` block of `settings.json`:
@@ -601,6 +599,25 @@ Opt-in task lists of agents: an MCP tool the agent sends its list to, and the `P
 - The list is what the agent itself sent to a list tool; nothing here judges the work.
 - The HUD reads the main thread's list (read only, `src/lib/task-list-read.ts`) when the transcript has no todos. It is off unless `OMC_TASK_LIST=1` is set in the process environment or the env block of `settings.json`.
 - Details, the event journal, retention and the log files: [HOOKS.md](./HOOKS.md#task-list-scriptslibjev-task-listmjs). Tool and enablement: [REFERENCE.md](./REFERENCE.md).
+
+---
+
+## Dreaming Lane
+
+Opt-in advisory exploration (`OMC_DREAM=1`). `omc dream dry-run --limit 20 [--json]` reads the last commits (`git log`) and the `.omc` state and prints proposals:
+
+- `dreaming_refactor_warning`: a file changed in 3 or more of those commits.
+- `dreaming_memory_consolidation`: the same `evidence` text on 2 or more `goal_blocked` rows of `.omc/ultragoal/ledger.jsonl`.
+- `dreaming_archive_suggestion`: a plan in `.omc/plans/` not changed for 30 days or more.
+- `dreaming_exploration_proposal`: an open wish (a dream wish is not proposed again).
+
+The preview carries `advisory: true`, `execution_allowed: false` and `delivery_spend_allowed: false`. The dry run writes nothing.
+
+### Decisions
+
+- `omc dream submit <id>` keeps a proposal as an idea wish under `dream:<id>` (needs `OMC_WISHLIST=1`). `promote`, `reject` and `defer <id>` change only that wish. `promote` prints the text for you; nothing runs.
+- `omc dream loop-template` prints the body of `.claude/loop.md`: the dry run, run only when the task list is empty.
+- The `dream` skill (`skills/dream/SKILL.md`) is manual (`disable-model-invocation: true`), so it adds no context until it is invoked.
 
 ---
 

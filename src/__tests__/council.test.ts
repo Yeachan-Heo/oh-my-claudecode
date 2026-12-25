@@ -852,3 +852,26 @@ describe('omc council run, wait and status', () => {
     expect(start.message).toContain('disableExternalLLM');
   });
 });
+
+describe('council seat dispatch on Windows', () => {
+  it('starts the provider through cmd.exe with a fixed command line and sends the prompt over stdin', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'omc-council-cmd-'));
+    const comSpec = join(dir, 'cmd');
+    writeFileSync(comSpec, '#!/bin/sh\necho "$@"\ncat\n', 'utf8');
+    chmodSync(comSpec, 0o755);
+    const runnerUrl = new URL('../../scripts/lib/council/runner.mjs', import.meta.url).href;
+    const { dispatch } = await import(runnerUrl);
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform') as PropertyDescriptor;
+    vi.stubEnv('COMSPEC', comSpec);
+    Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+    try {
+      // A short one-line prompt: on POSIX claude would take it as an argument.
+      const result = await dispatch({ provider: 'claude', prompt: 'a & b', cwd: dir, env: process.env });
+      expect(result.stdout).toBe('/d /s /c claude -p --permission-mode plan --no-session-persistence --tools Read,Grep,Glob\na & b');
+    } finally {
+      Object.defineProperty(process, 'platform', platform);
+      vi.unstubAllEnvs();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
