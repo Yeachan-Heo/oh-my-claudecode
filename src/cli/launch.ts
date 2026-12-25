@@ -519,18 +519,37 @@ function lstatOrNull(path: string): ReturnType<typeof lstatSync> | null {
   }
 }
 
-// Copies session data that the next runtime dir does not provide (history, file-history, transcripts)
-// from the runtime dir the swap is about to delete. It copies instead of moving, so the old dir stays
-// intact until the swap succeeds.
-function carryOverRuntimeEntries(fromDir: string, toDir: string): void {
+function sameFileContent(left: string, right: string): boolean {
+  try {
+    return readFileSync(left).equals(readFileSync(right));
+  } catch {
+    return false;
+  }
+}
+
+// Copies session data from the runtime dir the swap is about to delete into the next one: history,
+// file-history, transcripts, and files the session wrote over a mirrored base file. Entries the next dir
+// already provides stay as they are, except a file that differs from the base file replaces its mirror when
+// replaceMirrors is set. It copies instead of moving, so the old dir stays intact until the swap succeeds.
+function carryOverRuntimeEntries(fromDir: string, toDir: string, baseDir: string, replaceMirrors: boolean): void {
   if (!existsSync(fromDir)) return;
   for (const entry of readdirSync(fromDir)) {
     if (OMC_MANAGED_RUNTIME_ENTRIES.has(entry)) continue;
     const source = join(fromDir, entry);
-    if (lstatSync(source).isSymbolicLink()) continue;
+    const sourceStat = lstatSync(source);
+    if (sourceStat.isSymbolicLink()) continue;
     const target = join(toDir, entry);
-    if (lstatOrNull(target)) continue;
-    cpSync(source, target, { recursive: true });
+    if (!lstatOrNull(target)) {
+      cpSync(source, target, { recursive: true });
+    } else if (sourceStat.isDirectory()) {
+      // A directory the next dir links to the base dir takes the session entries the base lacks.
+      if (statSync(target).isDirectory()) {
+        carryOverRuntimeEntries(source, target, join(baseDir, entry), replaceMirrors);
+      }
+    } else if (replaceMirrors && sourceStat.isFile() && !sameFileContent(source, join(baseDir, entry))) {
+      rmSync(target, { recursive: true, force: true });
+      cpSync(source, target);
+    }
   }
 }
 
@@ -639,8 +658,8 @@ export function prepareOmcLaunchConfigDir(baseConfigDir = getClaudeConfigDir()):
         hasLinkableCredentials(baseCredentialInspection),
       );
 
-      carryOverRuntimeEntries(runtimeConfigDir, nextConfigDir);
-      carryOverRuntimeEntries(`${runtimeConfigDir}.prev`, nextConfigDir);
+      carryOverRuntimeEntries(runtimeConfigDir, nextConfigDir, baseConfigDir, true);
+      carryOverRuntimeEntries(`${runtimeConfigDir}.prev`, nextConfigDir, baseConfigDir, false);
 
       const runtimeSettingsPath = join(nextConfigDir, 'settings.json');
       if (existsSync(runtimeSettingsPath)) {

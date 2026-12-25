@@ -61,4 +61,17 @@ describe('omc launch keeps the session state written into the runtime config dir
 
     expect(readJson(join(rebuiltDir, '.claude.json')).mcpServers).toHaveProperty('session');
   });
+
+  it('a settings change the session saved in the runtime config survives a relaunch', () => {
+    const profileDir = makeProfileDir({});
+    writeFileSync(join(profileDir, 'settings.json'), JSON.stringify({ theme: 'dark' }));
+    const runtimeDir = prepareOmcLaunchConfigDir(profileDir);
+    // The session replaces the mirrored settings file with its own regular file, as a settings save does.
+    rmSync(join(runtimeDir, 'settings.json'), { force: true });
+    writeFileSync(join(runtimeDir, 'settings.json'), JSON.stringify({ theme: 'light' }));
+
+    const rebuiltDir = prepareOmcLaunchConfigDir(profileDir);
+
+    expect(readJson(join(rebuiltDir, 'settings.json')).theme).toBe('light');
+  });
 });
