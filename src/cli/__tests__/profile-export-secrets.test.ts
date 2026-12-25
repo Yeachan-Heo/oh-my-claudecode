@@ -127,6 +127,13 @@ describe('omc profile export drops secrets from hook commands', () => {
     ['password for curl -su', 'curl -su admin:CURL-SU-SECRET https://api.example/notify', 'CURL-SU-SECRET'],
     ['password for curl -sSu', 'curl -sSu user:CURL-SSU-SECRET https://api.example/notify', 'CURL-SSU-SECRET'],
     ['password glued to curl -u', 'curl -uuser:CURL-GLUED-SECRET https://api.example/notify', 'CURL-GLUED-SECRET'],
+    ['env assignment inside double quotes', 'docker run -e "API_KEY=ENV-QUOTED-SECRET" img', 'ENV-QUOTED-SECRET'],
+    ['env flag with an assignment', 'docker run --env=API_TOKEN=ENV-FLAG-SECRET img', 'ENV-FLAG-SECRET'],
+    ['assignment inside bash -c', 'bash -c "API_TOKEN=BASHC-SECRET ./x"', 'BASHC-SECRET'],
+    ['token in a URL query', 'curl -sS "https://hooks.example/notify?token=QUERY-TOKEN-SECRET"', 'QUERY-TOKEN-SECRET'],
+    ['api key in a URL query', 'curl -sS "https://api.example/notify?api_key=QUERY-APIKEY-SECRET"', 'QUERY-APIKEY-SECRET'],
+    ['api key flag with an underscore', './deploy.sh --api_key=UNDERSCORE-SECRET', 'UNDERSCORE-SECRET'],
+    ['camelCase token flag', './deploy.sh --accessToken=CAMEL-SECRET', 'CAMEL-SECRET'],
   ])('removes the secret of a hook command (%s) and keeps the innocent hook', async (_label, command, secret) => {
     const settings = await exportSettings(hookSettings(command));
     expect(settings).not.toContain(secret);
