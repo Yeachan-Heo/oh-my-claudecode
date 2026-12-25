@@ -776,8 +776,8 @@ describe('model-contract', () => {
 
       expect(argv[0]).toBe('claude');
       expect(argv).toContain('--dangerously-skip-permissions');
-      expect(argv).toContain('--bare');
-      expect(countArg(argv, '--bare')).toBe(1);
+      expect(argv).not.toContain('--bare');
+      expect(countArg(argv, '--bare')).toBe(0);
       expect(argv).not.toContain('exec');
       expect(mockSpawnSync).toHaveBeenCalledWith('which', ['claude'], { timeout: 5000, encoding: 'utf8' });
       mockSpawnSync.mockRestore();
