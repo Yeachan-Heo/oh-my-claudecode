@@ -18,6 +18,9 @@ import type { PrepareContext } from './prepare.js';
 export const CONTAINER_IMAGE = 'node:22-bookworm';
 export const CONTAINER_HOME = '/tmp/home';
 const NONCE_FILE = '.omc-verify-nonce';
+/** Limit of `run -d`. The first start also pulls the image, which takes minutes on a slow link. */
+const RUN_TIMEOUT_MS = 10 * 60 * 1000;
+const REMOVE_TIMEOUT_MS = 60 * 1000;
 /** The only host variables forwarded into the container; `CI=1` is set literally. */
 const FORWARDED_ENV = ['PATH', 'LANG'];
 /** Host-written files: the scan covers what the PR code produced, not the host's own records. */
@@ -56,6 +59,8 @@ export function runtimeCall(runtime: ContainerRuntime, args: readonly string[], 
     env: scrubbedEnv(),
     input,
     timeout: timeoutMs,
+    // The limit is for a hung client, which may also ignore SIGTERM; spawnSync would then keep waiting.
+    killSignal: 'SIGKILL',
     maxBuffer: 64 * 1024 * 1024,
     stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
   });
@@ -67,16 +72,18 @@ function readGate(roundDir: string): ContainerGate {
   return JSON.parse(readFileSync(path, 'utf8')) as ContainerGate;
 }
 
-/** Builds and starts the sleeping container, writes the nonce into it, and writes the gate and boundary files. */
+/** Builds and starts the sleeping container in the background, writes the nonce into it, and writes the gate and boundary files. */
 export function startContainer(options: {
   context: PrepareContext;
   runtime: ContainerRuntime;
   uid: number;
   gid: number;
   image?: string;
+  runTimeoutMs?: number;
 }): ContainerGate {
   const { context, runtime } = options;
   const image = options.image ?? CONTAINER_IMAGE;
+  const runTimeoutMs = options.runTimeoutMs ?? RUN_TIMEOUT_MS;
   const name = `omc-verify-${context.pr}-${basename(context.roundDir)}`;
   const argv = buildContainerRunArgv({
     name,
@@ -85,14 +92,27 @@ export function startContainer(options: {
     workspace: join(context.roundDir, 'clone'),
     envNames: FORWARDED_ENV,
     env: { CI: '1' },
-    tty: false,
     mounts: [],
     maskGit: false,
     uid: options.uid,
     gid: options.gid,
+    tty: false,
+    detach: true,
+    // A root caller has no uid to keep in a podman user namespace.
+    ...(options.uid === 0 ? { keepId: false as const } : {}),
+    // Podman copies the host proxy variables, which can hold a password, into a container unless told not to.
+    ...(runtime === 'podman' ? { httpProxy: false as const } : {}),
     providerArgv: ['sleep', 'infinity'],
   });
-  const run = runtimeCall(runtime, argv);
+  const run = runtimeCall(runtime, argv, undefined, runTimeoutMs);
+  if ((run.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT') {
+    // The container may already exist although the client did not return.
+    runtimeCall(runtime, ['rm', '-f', name], undefined, REMOVE_TIMEOUT_MS);
+    throw new Error(
+      `container start failed: ${runtime} run did not finish within ${runTimeoutMs / 1000}s; ` +
+        `pull the image first (${runtime} pull ${image}), then run start again`,
+    );
+  }
   if (run.status !== 0) throw new Error(`container start failed: ${(run.stderr ?? run.error?.message ?? '').trim()}`);
 
   try {
