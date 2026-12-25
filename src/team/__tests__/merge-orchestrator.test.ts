@@ -114,7 +114,7 @@ import {
 } from '../merge-orchestrator.js';
 import { sanitizeName } from '../tmux-session.js';
 import { atomicWriteJson } from '../fs-utils.js';
-import { configureHarnessMergeAttributes } from '../merge-coordinator.js';
+import { configureHarnessMergeAttributes, removeHarnessMergeAttributes } from '../merge-coordinator.js';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -1306,6 +1306,38 @@ describe('drainAndStop suppresses fan-out rebase', () => {
     try {
       writeFileSync(join(repoRoot, 'omc-harness-merge.json'), '{"leases": [');
       expect(() => configureHarnessMergeAttributes(repoRoot)).toThrow(/is unreadable/);
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps a driver the user sets after OMC when the lease is released', () => {
+    const repoRoot = makeRepoRoot();
+    try {
+      let oursDriver: string | undefined;
+      on(
+        (args) => args[0] === 'config' && args[1] === '--local' && args[2] === 'merge.ours.driver' && args.length === 4,
+        (args) => {
+          oursDriver = args[3];
+          return '';
+        },
+      );
+      on(
+        (args) => args[0] === 'config' && args[1] === '--local' && args[2] === '--get',
+        () => (oursDriver === undefined ? { throw: true, message: 'git config exited 1' } : `${oursDriver}\n`),
+      );
+      on(
+        (args) => args[0] === 'config' && args[1] === '--local' && args[2] === '--unset',
+        () => {
+          oursDriver = undefined;
+          return '';
+        },
+      );
+      const lease = configureHarnessMergeAttributes(repoRoot);
+      expect(oursDriver).toBe('true');
+      oursDriver = 'my-driver';
+      removeHarnessMergeAttributes(repoRoot, lease);
+      expect(oursDriver).toBe('my-driver');
     } finally {
       rmSync(repoRoot, { recursive: true, force: true });
     }

@@ -177,14 +177,13 @@ export function removeHarnessMergeAttributes(repoRoot: string, lease: string): v
     // The record keeps the driver and lines until the restore is done, and is removed last, so a crash before that is picked up by the next run.
     atomicWriteJson(ledgerPath, { ...ledger, leases: [] });
     if (ledger.driver === null) {
-      try {
+      // OMC set the driver to `true`. A value the user has set since then is theirs and stays.
+      if (readMergeOursDriver(repoRoot) === 'true') {
         execFileSync('git', ['config', '--local', '--unset', 'merge.ours.driver'], {
           cwd: repoRoot,
           stdio: 'pipe',
           windowsHide: true,
         });
-      } catch {
-        // Exit status 5: the key was not set, nothing to remove.
       }
     } else {
       execFileSync('git', ['config', '--local', 'merge.ours.driver', ledger.driver], {
