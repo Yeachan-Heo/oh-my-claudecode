@@ -8,6 +8,7 @@ This guide covers migrations from v4.x onward. Find your current version below.
 
 ## Table of Contents
 
+- [Unreleased: Deprecated MCP Tools](#unreleased-deprecated-mcp-tools)
 - [v5.9.0: Deprecated APIs](#v590-deprecated-apis)
 - [v5.9.0: Team Bridge Exports Removed from `oh-my-claude-sisyphus/team`](#v590-team-bridge-exports-removed-from-oh-my-claude-sisyphusteam)
 - [v5.9.0: Host Load Gate Threshold Values](#v590-host-load-gate-threshold-values)
@@ -25,6 +26,31 @@ This guide covers migrations from v4.x onward. Find your current version below.
 - [v5.9.0: Team State Root Is the Repository Root](#v590-team-state-root-is-the-repository-root)
 
 ---
+
+## Unreleased: Deprecated MCP Tools
+
+These MCP tools still run. Each one is marked `[DEPRECATED]` in its tool description, and each is removed in the next major. The replacement column names the path to use now. Tools that need a language plugin are replaced by the Claude Code LSP operation only when that plugin is installed; otherwise use the fallback named in the row.
+
+| Deprecated MCP tool | Replacement | PR |
+| --- | --- | --- |
+| `project_memory_add_note` | Claude Code auto memory, or a manual `CLAUDE.md` entry | this PR |
+| `notepad_write_manual` | Claude Code auto memory, or a manual edit of the notepad file (existing MANUAL entries stay readable) | this PR |
+| `wiki_read` | `Read` on the page file under `.omc/wiki/` | this PR |
+| `wiki_list` | `Read` on `.omc/wiki/index.md` | this PR |
+| `lsp_replace_symbol` | `Read`, then `Edit` | this PR |
+| `lsp_document_symbols` | Claude Code LSP `documentSymbol`, otherwise `Grep` | this PR |
+| `lsp_find_references` | Claude Code LSP `findReferences`, otherwise `Grep` and `ast_grep_search` | this PR |
+| `lsp_hover` | Claude Code LSP `hover` | this PR |
+| `lsp_goto_definition` | Claude Code LSP `goToDefinition`, otherwise `Grep` | this PR |
+| `lsp_workspace_symbols` | Claude Code LSP `workspaceSymbol`, otherwise `Grep` | this PR |
+| `load_omc_skills_local` | Claude Code's own skill list | this PR |
+| `load_omc_skills_global` | Claude Code's own skill list | this PR |
+| `omc_run_team_start` | `omc team [N:agent-type] "<task>"` | v5.9.0 deprecation, removal with the Team MCP server |
+| `omc_run_team_status` | `omc team status <team-name>` | v5.9.0 deprecation, removal with the Team MCP server |
+| `omc_run_team_wait` | `omc team status <team-name>` | v5.9.0 deprecation, removal with the Team MCP server |
+| `omc_run_team_cleanup` | `omc team shutdown <team-name> [--force]` | v5.9.0 deprecation, removal with the Team MCP server |
+
+The four `omc_run_team_*` tools are listed here so that all removals in the next major are in one place. Their deprecation was announced in the v5.9.0 section below.
 
 ## v5.9.0: Deprecated APIs
 

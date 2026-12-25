@@ -587,7 +587,7 @@ export const wikiListTool: ToolDefinition<{
   workingDirectory: z.ZodOptional<z.ZodString>;
 }> = {
   name: 'wiki_list',
-  description: 'List all wiki pages with summaries. Reads the auto-maintained index.',
+  description: '[DEPRECATED] Still runs; prefer Read on .omc/wiki/index.md. Removed in the next major. List all wiki pages with summaries. Reads the auto-maintained index.',
   schema: {
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
   },
@@ -734,7 +734,7 @@ export const wikiReadTool: ToolDefinition<{
   workingDirectory: z.ZodOptional<z.ZodString>;
 }> = {
   name: 'wiki_read',
-  description: 'Read a specific wiki page by filename (without .md extension is OK).',
+  description: '[DEPRECATED] Still runs; prefer Read on the page file under .omc/wiki/. Removed in the next major. Read a specific wiki page by filename (without .md extension is OK).',
   schema: {
     page: z.string().describe('Page filename or slug (e.g., "auth-architecture" or "auth-architecture.md")'),
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),

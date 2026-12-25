@@ -233,7 +233,7 @@ export const notepadWriteManualTool: ToolDefinition<{
   workingDirectory: z.ZodOptional<z.ZodString>;
 }> = {
   name: 'notepad_write_manual',
-  description: 'Add an entry to the MANUAL section. Content in this section is never auto-pruned.',
+  description: '[DEPRECATED] Still runs; prefer Claude Code auto memory or a manual edit of the notepad file. Removed in the next major. Add an entry to the MANUAL section. Content in this section is never auto-pruned.',
   schema: {
     content: z.string().max(4000).describe('Content to add as a new entry'),
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),

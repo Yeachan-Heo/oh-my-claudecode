@@ -190,7 +190,7 @@ export const projectMemoryAddNoteTool: ToolDefinition<{
   workingDirectory: z.ZodOptional<z.ZodString>;
 }> = {
   name: 'project_memory_add_note',
-  description: 'Add a custom note to project memory. Notes are categorized and persisted across sessions.',
+  description: '[DEPRECATED] Still runs; prefer Claude Code auto memory or a manual CLAUDE.md entry. Removed in the next major. Add a custom note to project memory. Notes are categorized and persisted across sessions.',
   schema: {
     category: z.string().max(50).describe('Note category (e.g., "build", "test", "deploy", "env", "architecture")'),
     content: z.string().max(1000).describe('Note content'),
