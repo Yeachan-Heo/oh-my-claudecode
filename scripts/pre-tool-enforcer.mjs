@@ -7,7 +7,7 @@
  * Cross-platform: Windows, macOS, Linux
  */
 
-import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'fs';
+import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, realpathSync, statSync, unlinkSync } from 'fs';
 import { createHash } from 'crypto';
 import { delimiter, dirname, join, resolve, basename, relative, isAbsolute, parse, sep } from 'path';
 import { homedir } from 'os';
@@ -1766,9 +1766,7 @@ function shouldEmitAdvisoryMessage(stateDir, sessionId, message) {
       state.entries = pruneAdvisoryThrottleEntries(state.entries, nowMs, cooldownMs);
       state.updated_at = new Date(nowMs).toISOString();
       mkdirSync(dirname(throttlePath), { recursive: true });
-      const tmpPath = `${throttlePath}.tmp`;
-      writeFileSync(tmpPath, JSON.stringify(state, null, 2), { mode: 0o600 });
-      renameSync(tmpPath, throttlePath);
+      atomicWriteFileSync(throttlePath, JSON.stringify(state, null, 2));
     }
 
     return shouldEmit;
@@ -2155,14 +2153,13 @@ function isUltragoalTerminalState(state, omcRoot) {
 function readSessionModeState(stateDir, mode, sessionId) {
   const filename = `${mode}-state.json`;
   const safeSessionId = isValidSessionId(sessionId) ? sessionId : '';
-  const scopedPath = safeSessionId ? join(stateDir, 'sessions', safeSessionId, filename) : '';
-  const candidates = safeSessionId ? [scopedPath, join(stateDir, filename)] : [join(stateDir, filename)];
+  const candidates = safeSessionId
+    ? [join(stateDir, 'sessions', safeSessionId, filename), join(stateDir, filename)]
+    : [join(stateDir, filename)];
   for (const statePath of candidates) {
     const state = readJsonFile(statePath);
     if (!state) continue;
-    // A state in the session's own directory may omit session_id; any other state must name this session, so a repository
-    // state without one never blocks a session it does not name.
-    if (safeSessionId && (statePath !== scopedPath || state.session_id) && state.session_id !== safeSessionId) continue;
+    if (safeSessionId && state.session_id && state.session_id !== safeSessionId) continue;
     return { state, path: statePath };
   }
   return { state: null, path: '' };
@@ -2376,8 +2373,10 @@ function isUltragoalBootstrapTool(toolName, toolInput) {
 // The ultragoal state of the session while a run is active in this project, otherwise null. A state awaiting the user's
 // confirmation is not an active run.
 function activeUltragoalState(stateDir, directory, sessionId) {
-  const state = readSessionModeState(stateDir, 'ultragoal', sessionId).state;
+  const { state, path } = readSessionModeState(stateDir, 'ultragoal', sessionId);
   if (!state?.active) return null;
+  // The shared ultragoal state without session_id names no session, so it is not this session's run.
+  if (!state.session_id && isValidSessionId(sessionId) && path === join(stateDir, 'ultragoal-state.json')) return null;
   if (isStaleModeState(state)) return null;
   if (state.project_path && resolve(String(state.project_path)) !== resolve(directory)) return null;
   if (isUltragoalTerminalState(state, dirname(stateDir))) return null;

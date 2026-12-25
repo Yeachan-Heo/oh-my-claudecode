@@ -11,6 +11,8 @@ const SCRIPT_PATH = join(process.cwd(), 'scripts', 'pre-tool-enforcer.mjs');
 const SESSION_ID = 'skill-state-session-1';
 // Heavy protection level in SKILL_PROTECTION_MAP, so writeSkillActiveState reaches the write.
 const SKILL = 'oh-my-claudecode:deepinit';
+// Mode skill whose state the hook clears of awaiting_confirmation.
+const RALPLAN_SKILL = 'oh-my-claudecode:ralplan';
 let root = '';
 
 beforeAll(() => {
@@ -32,7 +34,7 @@ function makeProject(name: string): { home: string; project: string } {
   return { home, project };
 }
 
-function runSkillCall(home: string, project: string) {
+function runSkillCall(home: string, project: string, skill = SKILL) {
   const inherited = Object.fromEntries(
     Object.entries(process.env).filter(([key]) => !/^(OMC_|CLAUDE|ANTHROPIC_|DISABLE_OMC)/i.test(key)),
   );
@@ -40,7 +42,7 @@ function runSkillCall(home: string, project: string) {
     input: JSON.stringify({
       hook_event_name: 'PreToolUse',
       tool_name: 'Skill',
-      tool_input: { skill: SKILL },
+      tool_input: { skill },
       tool_use_id: 'pre-tool-skill-state-1',
       session_id: SESSION_ID,
       cwd: project,
@@ -79,5 +81,51 @@ describe('skill active state', () => {
 
     expect(run.status).toBe(0);
     expect(readFileSync(victim, 'utf-8')).toBe('ORIGINAL');
+  });
+
+  it('does not write through a planted skill-active-state.json symlink', () => {
+    // Precondition: without the planted link the same call writes the state file.
+    const control = makeProject('skill-control');
+    const controlRun = runSkillCall(control.home, control.project);
+    expect(controlRun.status).toBe(0);
+    const statePath = join(control.project, '.omc', 'state', 'sessions', SESSION_ID, 'skill-active-state.json');
+    expect(existsSync(statePath)).toBe(true);
+
+    const attacked = makeProject('skill-attacked');
+    const victim = join(attacked.home, 'victim.txt');
+    writeFileSync(victim, 'ORIGINAL');
+    const sessionDir = join(attacked.project, '.omc', 'state', 'sessions', SESSION_ID);
+    mkdirSync(sessionDir, { recursive: true });
+    symlinkSync(victim, join(sessionDir, 'skill-active-state.json'));
+
+    const run = runSkillCall(attacked.home, attacked.project);
+
+    expect(run.status).toBe(0);
+    expect(readFileSync(victim, 'utf-8')).toBe('ORIGINAL');
+  });
+
+  it('does not clear awaiting_confirmation through a planted <mode>-state.json symlink', () => {
+    const awaiting = JSON.stringify({ active: true, awaiting_confirmation: true });
+
+    // Precondition: without the planted link the same call clears the flag in the session's state file.
+    const control = makeProject('mode-control');
+    const controlDir = join(control.project, '.omc', 'state', 'sessions', SESSION_ID);
+    mkdirSync(controlDir, { recursive: true });
+    const controlState = join(controlDir, 'ralplan-state.json');
+    writeFileSync(controlState, awaiting);
+    expect(runSkillCall(control.home, control.project, RALPLAN_SKILL).status).toBe(0);
+    expect(JSON.parse(readFileSync(controlState, 'utf-8')).awaiting_confirmation).toBeUndefined();
+
+    const attacked = makeProject('mode-attacked');
+    const victim = join(attacked.home, 'victim-mode.json');
+    writeFileSync(victim, awaiting);
+    const sessionDir = join(attacked.project, '.omc', 'state', 'sessions', SESSION_ID);
+    mkdirSync(sessionDir, { recursive: true });
+    symlinkSync(victim, join(sessionDir, 'ralplan-state.json'));
+
+    const run = runSkillCall(attacked.home, attacked.project, RALPLAN_SKILL);
+
+    expect(run.status).toBe(0);
+    expect(readFileSync(victim, 'utf-8')).toBe(awaiting);
   });
 });
