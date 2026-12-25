@@ -123,10 +123,17 @@ function formatTimelineEvent(event: ReplayEvent): string {
 type FilterType = 'all' | 'skills' | 'agents' | 'keywords' | 'modes' | 'errors';
 
 /**
+ * Event types that no code writes any more. Replay files written before the removal can still hold them, so the
+ * timeline skips them instead of printing raw JSON.
+ */
+const RETIRED_EVENT_TYPES = new Set(['tool_start', 'tool_end', 'hook_fire', 'hook_result']);
+
+/**
  * Filter events by category
  */
 function filterEvents(events: ReplayEvent[], filter: FilterType): ReplayEvent[] {
-  if (filter === 'all') return events;
+  const live = events.filter(e => !RETIRED_EVENT_TYPES.has(e.event));
+  if (filter === 'all') return live;
 
   const filterMap: Record<FilterType, string[]> = {
     all: [],
@@ -138,8 +145,8 @@ function filterEvents(events: ReplayEvent[], filter: FilterType): ReplayEvent[] 
   };
 
   const allowed = filterMap[filter];
-  if (!allowed) return events;
-  return events.filter(e => allowed.includes(e.event));
+  if (!allowed) return live;
+  return live.filter(e => allowed.includes(e.event));
 }
 
 // ============================================================================
