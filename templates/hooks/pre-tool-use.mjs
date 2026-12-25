@@ -1729,12 +1729,51 @@ function checkBashCommand(command, directory) {
 // Codex identifies plugin hooks with PLUGIN_ROOT and does not accept the
 // common continue/suppressOutput fields on PreToolUse. Its updatedInput shape
 // also requires an explicit allow decision.
+// Opt-in secrets group (OMC_ENABLE_TOOLS=secrets): secret-hook.mjs loads only while the group is on, else nothing of the secrets rules loads.
+let secretHook = null;
+let secretCommandRules = null;
+// Why the secrets group cannot load (a missing or unreadable lib file). Its calls are asked, not passed; the other guards still run.
+let secretGuardUnavailable = null;
+async function loadSecretHook() {
+  if (!process.env.OMC_ENABLE_TOOLS) return null;
+  try {
+    const { isToolGroupEnabled } = await import(pathToFileURL(path.join(__dirname, 'lib', 'tool-groups.mjs')).href);
+    if (!isToolGroupEnabled('secrets', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) return null;
+    const hook = await import(pathToFileURL(path.join(__dirname, 'lib', 'secret-hook.mjs')).href);
+    secretCommandRules = await hook.loadSecretCommandRules();
+    return hook;
+  } catch (error) {
+    secretCommandRules = null;
+    secretGuardUnavailable = error instanceof Error ? error.message : String(error);
+    return null;
+  }
+}
+
+// A deny or an ask from another guard is kept: the secrets ask only fills an answer that no guard has given.
+function isDecidedOutput(output) {
+  return output?.continue === false || output?.decision === 'block' ||
+    ['deny', 'ask'].includes(output?.hookSpecificOutput?.permissionDecision);
+}
+
+function secretGuardAskOutput(reason) {
+  return {
+    continue: true,
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'ask',
+      permissionDecisionReason: `[SECRETS] The secrets guard cannot load (${reason}). Reinstall oh-my-claudecode or unset OMC_ENABLE_TOOLS; the call is asked until then.`,
+    },
+  };
+}
+
 function isCodexPreToolUse(input) {
   return Boolean(process.env.PLUGIN_ROOT) ||
     Boolean(input && typeof input === 'object' && typeof input.turn_id === 'string');
 }
 
 function emitPreToolUseOutput(output, input, space = 0) {
+  if (secretHook) output = secretHook.withSecretCommand(output, input, secretCommandRules);
+  else if (secretGuardUnavailable && !isDecidedOutput(output)) output = secretGuardAskOutput(secretGuardUnavailable);
   if (!isCodexPreToolUse(input)) {
     console.log(JSON.stringify(output, null, space));
     return;
@@ -1803,6 +1842,25 @@ async function main() {
   const toolName = data.tool_name || data.toolName || '';
   const worker = teamWorkerIdentity();
   const directory = data.cwd || data.directory || data.tool_input?.cwd || data.toolInput?.cwd || data.tool_input?.directory || data.toolInput?.directory || process.cwd();
+  // Opt-in secrets group: a subagent may not ask for a secret, and the agent may not read, search or change the secret store.
+  secretHook = await loadSecretHook();
+  if (secretHook) {
+    const subagentDeny = await secretHook.evaluateSecretSubagentCall(toolName, data);
+    if (subagentDeny) {
+      emitPreToolUseOutput(subagentDeny, data);
+      return;
+    }
+    const storeDeny = secretCommandRules?.secretStoreDenial(toolName, data.tool_input ?? data.toolInput ?? {}, { cwd: directory });
+    if (storeDeny) {
+      emitPreToolUseOutput(secretHook.secretDenyOutput(storeDeny), data);
+      return;
+    }
+    const sandboxSecretDeny = secretHook.secretSandboxDeny(secretCommandRules, toolName, data.tool_input ?? data.toolInput, directory);
+    if (sandboxSecretDeny) {
+      emitPreToolUseOutput(secretHook.secretDenyOutput(sandboxSecretDeny), data);
+      return;
+    }
+  }
   const sessionId = data.session_id || data.sessionId || data.sessionid || '';
   if (sessionGuardUnavailable) {
     emitPreToolUseOutput({
