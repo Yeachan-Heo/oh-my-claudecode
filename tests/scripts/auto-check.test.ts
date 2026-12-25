@@ -31,10 +31,10 @@ interface Sandbox {
   bin: string;
 }
 
-// A project with an optional `autoCheck` section in the user config file: the only file that sets the commands.
+// A project whose repository has `autoCheck` settings in the user config file: the only file that sets the commands.
 function sandbox(autoCheck?: unknown): Sandbox {
   const sb = { home: tmp('ac-home-'), proj: tmp('ac-proj-'), bin: tmp('ac-bin-') };
-  if (autoCheck !== undefined) userConfig(sb, typeof autoCheck === 'string' ? autoCheck : JSON.stringify({ autoCheck }));
+  if (autoCheck !== undefined) userConfig(sb, typeof autoCheck === 'string' ? autoCheck : JSON.stringify({ autoCheck: { repos: { [sb.proj]: autoCheck } } }));
   return sb;
 }
 
@@ -158,6 +158,20 @@ describe('auto check: switch and config', () => {
     expect(userStop.status).toBe(0);
     expect(existsSync(join(user.proj, 'lint.txt'))).toBe(true);
     expect(existsSync(join(user.proj, 'test.txt'))).toBe(true);
+  });
+  it('the commands of one repository never run in another', () => {
+    const lintRan = "require('fs').writeFileSync('lint.txt','x');process.exit(1)";
+    const testRan = "require('fs').writeFileSync('test.txt','x');process.exit(1)";
+    const other = tmp('ac-proj-');
+    const mine = tmp('ac-proj-');
+    const sb: Sandbox = { home: tmp('ac-home-'), proj: other, bin: tmp('ac-bin-') };
+    userConfig(sb, JSON.stringify({ autoCheck: { repos: { [mine]: { lint: { '.ts': ['node', '-e', lintRan] }, test: ['node', '-e', testRan] } } } }));
+    const file = join(other, 'a.ts');
+    writeFileSync(file, 'export const a = 1;\n');
+    expect(runHook(sb, [], edit(file)).status).toBe(0);
+    expect(runHook(sb, ['stop'], stop).status).toBe(0);
+    expect(existsSync(join(other, 'lint.txt'))).toBe(false);
+    expect(existsSync(join(other, 'test.txt'))).toBe(false);
   });
 });
 
@@ -313,7 +327,7 @@ function userFormatter(sb: Sandbox, formatter: unknown): void {
 
 describe('auto check: formatter before lint (OMC_FORMATTER=1 with OMC_AUTO_CHECK=1)', () => {
   it('formats the edited file before the lint command reads it', () => {
-    const sb = sandbox(JSON.stringify({ autoCheck: { lint: { '.ts': FORMATTED_LINT } } }));
+    const sb = sandbox({ lint: { '.ts': FORMATTED_LINT } });
     userFormatter(sb, { stub: { command: [process.execPath, 'stub-fmt.mjs', '$FILE'], extensions: ['.ts'] } });
     writeFileSync(join(sb.proj, 'stub-fmt.mjs'), FORMAT_STUB);
     const file = join(sb.proj, 'a.ts');
@@ -365,7 +379,7 @@ describe('auto check: formatter before lint (OMC_FORMATTER=1 with OMC_AUTO_CHECK
   });
 
   it('a failing formatter is logged, and the lint command still runs', () => {
-    const sb = sandbox(JSON.stringify({ autoCheck: { lint: { '.ts': FORMATTED_LINT } } }));
+    const sb = sandbox({ lint: { '.ts': FORMATTED_LINT } });
     userFormatter(sb, { failing: { command: [process.execPath, 'fail-fmt.mjs', '$FILE'], extensions: ['.ts'] } });
     writeFileSync(join(sb.proj, 'fail-fmt.mjs'), "process.stderr.write('boom\\n');\nprocess.exit(1);\n");
     const file = join(sb.proj, 'a.ts');
@@ -378,7 +392,7 @@ describe('auto check: formatter before lint (OMC_FORMATTER=1 with OMC_AUTO_CHECK
   });
 
   it('a formatter that changes nothing adds no note', () => {
-    const sb = sandbox(JSON.stringify({ autoCheck: { lint: { '.ts': FORMATTED_LINT } } }));
+    const sb = sandbox({ lint: { '.ts': FORMATTED_LINT } });
     userFormatter(sb, { noop: { command: [process.execPath, 'noop-fmt.mjs', '$FILE'], extensions: ['.ts'] } });
     writeFileSync(join(sb.proj, 'noop-fmt.mjs'), 'process.exitCode = 0;\n');
     const file = join(sb.proj, 'a.ts');

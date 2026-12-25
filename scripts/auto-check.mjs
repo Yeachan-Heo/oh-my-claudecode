@@ -5,7 +5,8 @@
  *
  * Off unless OMC_AUTO_CHECK=1: the hook then exits at once and starts no child process.
  *
- * PostToolUse: runs the lint command of the edited file's extension (autoCheck.lint or a preset, see auto-check-config.mjs).
+ * PostToolUse: runs the lint command of the edited file's extension (the lint entry or preset of the repository's autoCheck entry,
+ * see auto-check-config.mjs).
  * A failure gives additionalContext with the last 40 lines of its output and a request to fix them. After maxFixRounds failures
  * of one file a single note says the fix rounds stop there; a passing run clears the count. Without a lint command the syntax
  * report of scripts/lib/syntax-context.mjs is given instead.
@@ -177,7 +178,7 @@ async function postToolUse(data) {
   const statePath = await stateFileFor(cwd, data.session_id || data.sessionId || '');
 
   // The lint command runs before the state is read: it can take LINT_TIMEOUT_MS, and a concurrent hook may write the state meanwhile.
-  const config = readAutoCheckConfig();
+  const config = readAutoCheckConfig(cwd);
   const command = lintArgvFor(config, file, cwd);
   if (command?.skip) {
     const state = readState(statePath);
@@ -230,7 +231,7 @@ async function stop(data) {
   if (isContextLimitStop(data) || isUserAbort(data) || isAuthenticationError(data)) return emitContinue();
   const cwd = data.cwd || process.cwd();
   const statePath = await stateFileFor(cwd, data.session_id || data.sessionId || '');
-  const config = readAutoCheckConfig();
+  const config = readAutoCheckConfig(cwd);
   const before = readState(statePath);
   if (!config.test || !before.dirty) return emitContinue();
 

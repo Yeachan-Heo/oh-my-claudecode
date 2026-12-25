@@ -1,10 +1,11 @@
 /**
  * Settings of the auto lint and test hook (scripts/auto-check.mjs): the `autoCheck` section of the OMC config.
  *
- * Only the user file in the Claude config directory is read. A project file never sets a command, so a cloned repository cannot
- * choose the command that runs. The command still runs the repository's own code and configuration (a linter reads
- * eslint.config.js, a test runner runs package.json scripts), so the hook is for repositories the user trusts. A file that
- * does not parse is skipped.
+ * Only the user file in the Claude config directory is read, and only its `autoCheck.repos` entry for the repository of the
+ * edited file (the nearest directory with a `.git` entry). A project file never sets a command, so a cloned repository cannot
+ * choose the command that runs, and a command set for one repository never runs in another. The command still runs the
+ * repository's own code and configuration (a linter reads eslint.config.js, a test runner runs package.json scripts), so the
+ * hook is for repositories the user trusts. A file that does not parse is skipped.
  *
  * Commands are argv arrays run without a shell. `{file}` in an argument is replaced by the absolute path of the edited file.
  * `{dir}` is replaced by `.` and makes the command run in the directory of the edited file, for linters that work on a package.
@@ -12,7 +13,7 @@
  */
 
 import { existsSync, readFileSync } from 'fs';
-import { dirname, extname, join } from 'path';
+import { dirname, extname, join, resolve } from 'path';
 import { getClaudeConfigDir } from './config-dir.mjs';
 
 export const DEFAULT_MAX_FIX_ROUNDS = 3;
@@ -66,13 +67,35 @@ function normalize(raw) {
   };
 }
 
-/** The `autoCheck` settings of the user config file, with defaults for every missing or invalid field. */
-export function readAutoCheckConfig() {
-  let section;
+/** The root of the repository of `cwd`: the nearest directory at or above it with a `.git` entry, or `cwd` outside git. */
+export function repoRootOf(cwd) {
+  const start = resolve(cwd);
+  let current = start;
+  while (!existsSync(join(current, '.git'))) {
+    const parent = dirname(current);
+    if (parent === current) return start;
+    current = parent;
+  }
+  return current;
+}
+
+/**
+ * The `autoCheck` settings of the repository of `cwd`: its entry in `autoCheck.repos` of the user config file, with defaults for
+ * every missing or invalid field. A repository with no entry gets the defaults, which run no command.
+ */
+export function readAutoCheckConfig(cwd) {
+  let repos;
   try {
-    section = JSON.parse(readFileSync(join(getClaudeConfigDir(), '.omc-config.json'), 'utf-8'))?.autoCheck;
+    repos = JSON.parse(readFileSync(join(getClaudeConfigDir(), '.omc-config.json'), 'utf-8'))?.autoCheck?.repos;
   } catch {
     // A file that is missing or does not parse gives the defaults.
+  }
+  const root = repoRootOf(cwd);
+  let section;
+  if (repos && typeof repos === 'object' && !Array.isArray(repos)) {
+    for (const [key, value] of Object.entries(repos)) {
+      if (resolve(key) === root) section = value;
+    }
   }
   return normalize(section);
 }

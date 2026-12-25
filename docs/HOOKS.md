@@ -1265,7 +1265,7 @@ On Stop (timeout 130 s) the test command runs once if the session edited a file 
 |----------|---------|-------------|
 | `OMC_AUTO_CHECK` | unset (off) | Only `1` turns the hook on. With any other value the hook runs no lint or test command. The Node process of the hook still starts on each matching call, so the switch does not remove that cost. |
 
-The settings are the `autoCheck` section of the user config file in the Claude config directory. The project's `.omc/config.json` is not read for them, so a cloned repository cannot choose the commands that run. The commands still run the repository's own code and configuration (for example `eslint.config.js` or the `test` script of `package.json`), so enable the hook only in repositories you trust.
+The settings are the `autoCheck.repos` entry of the user config file in the Claude config directory, keyed by the root of the repository of the edited file (the nearest directory with a `.git` entry). A command set for one repository never runs in another one. The project's `.omc/config.json` is not read for them, so a cloned repository cannot choose the commands that run. The commands still run the repository's own code and configuration (for example `eslint.config.js` or the `test` script of `package.json`), so enable the hook only in repositories you trust.
 
 | Key | Default | Description |
 |-----|---------|-------------|
