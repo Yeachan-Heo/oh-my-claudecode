@@ -2542,7 +2542,7 @@ describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', ()
     expect(result.stderr).toContain('git reset --hard');
   });
 
-  it('refuses a git clean that echo pipes into a shell when the snapshot of the clean of the line is complete', async () => {
+  it('refuses a git clean that echo pipes into a shell, whose copy is incomplete while the clean of the line is copied', async () => {
     const repo = dirtyRepo();
     const result = await runHook(
       "git clean -fd; echo 'git clean -fdx' | sh",
@@ -2552,6 +2552,24 @@ describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', ()
 
     expect(result.code).toBe(2);
     expect(result.stderr).toContain('git clean -f');
+  });
+
+  it('records every stash entry in the copy of each git stash drop of one line', async () => {
+    const repo = dirtyRepo();
+    const head = git(repo, ['rev-parse', 'HEAD']).trim();
+    git(repo, ['stash', 'store', '-m', 'first', head]);
+    git(repo, ['stash', 'store', '-m', 'second', head]);
+
+    const result = await runHook('git stash drop && git stash drop', { OMC_GIT_GUARDRAILS: '0', OMC_PRESERVE_DIRTY: '1' }, repo);
+
+    expect(result.code).toBe(0);
+    expect(snapshots(repo)).toHaveLength(2);
+    for (const name of snapshots(repo)) {
+      expect(JSON.parse(readFileSync(join(repo, '.git', 'omc-preserve', name, 'branch-tips.json'), 'utf8'))).toEqual({
+        'stash@{0}': head,
+        'stash@{1}': head,
+      });
+    }
   });
 
   it('copies the work tree that git worktree remove --force deletes, not the directory it runs in', async () => {

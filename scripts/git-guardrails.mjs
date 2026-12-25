@@ -2846,15 +2846,19 @@ function snapshotTarget(target, directory, cleanLabel, deadline) {
 
 const STASH_SELECTOR = /^stash@\{\d+\}$/;
 
-// The stash entries that git stash drop removes (the one it names, stash@{0} by default) or git stash clear removes (every one), as the refs
-// that name them. Null when the selector is not read as written.
+// The refs of every stash entry, for a drop or a clear: a drop removes the entry it names, and the entries after it shift, so a second drop in
+// the same line can remove another entry (git stash drop && git stash drop). The selector of a drop must be read as written; null when it is not,
+// or when the entries cannot be listed.
 function stashRefsOf(target) {
   if (target.targetUncertain) return null;
   const args = target.gitArgs ?? [];
-  if (args[0] === 'clear') return Object.fromEntries((stashSelectors(target.dir) ?? []).map((selector) => [selector, selector]));
-  const word = args.slice(1).find((arg) => !arg.startsWith('-')) ?? 'stash@{0}';
-  const selector = /^\d+$/.test(word) ? `stash@{${word}}` : word;
-  return STASH_SELECTOR.test(selector) ? { [selector]: selector } : null;
+  if (args[0] !== 'clear') {
+    const word = args.slice(1).find((arg) => !arg.startsWith('-')) ?? 'stash@{0}';
+    const selector = /^\d+$/.test(word) ? `stash@{${word}}` : word;
+    if (!STASH_SELECTOR.test(selector)) return null;
+  }
+  const selectors = stashSelectors(target.dir);
+  return selectors === null ? null : Object.fromEntries(selectors.map((selector) => [selector, selector]));
 }
 
 // The branch that git branch -f, -M or -C overwrites: the first word that is not an option, or with -M or -C (which take two names, old and
