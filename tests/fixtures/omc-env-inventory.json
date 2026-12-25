@@ -210,6 +210,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_CHANNEL_GITHUB",
+      "class": "internal"
+    },
+    {
       "name": "OMC_CHANNEL_MEDIA",
       "class": "public"
     },
