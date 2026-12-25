@@ -217,4 +217,24 @@ describe("ntfy inbound", () => {
     expect(log).toHaveBeenCalledTimes(1);
     expect(onMessage).not.toHaveBeenCalled();
   });
+
+  it("reconnects when the stream stays silent past the idle limit", async () => {
+    const controller = new AbortController();
+    const log = vi.fn();
+    const fetchImpl = vi.fn(async () => {
+      if (fetchImpl.mock.calls.length >= 3) controller.abort();
+      return new Response(new ReadableStream<Uint8Array>({ start() {} }), { status: 200 });
+    });
+    await runNtfyInbound({
+      settings,
+      signal: controller.signal,
+      log,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleep: async () => {},
+      idleMs: 10,
+      onMessage: () => {},
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("no event"));
+  });
 });

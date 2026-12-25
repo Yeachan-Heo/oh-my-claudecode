@@ -18,6 +18,8 @@ const OWN_TAG = "omc";
 const DEFAULT_SERVER_URL = "https://ntfy.sh";
 /** Reconnect pauses after a failed subscribe, in milliseconds; the last value repeats. */
 const RETRY_DELAYS_MS = [2000, 5000, 10000, 30000, 60000];
+/** Longest silence on the subscription before it is reopened. ntfy sends keepalive lines, so silence means a dead stream. */
+const NTFY_IDLE_LIMIT_MS = 120_000;
 /** Statuses after which the subscription is not retried: the token or the topic is wrong. */
 const STOP_STATUSES = new Set([401, 404]);
 /** A publish request is aborted after this long: the dispatcher stops waiting after 15 s but does not cancel the request. */
@@ -126,21 +128,46 @@ export interface NtfyInboundOptions {
   fetchImpl?: typeof fetch;
   /** Waits between reconnects; injected by tests. */
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
+  /** Longest silence before the stream is reopened; injected by tests. */
+  idleMs?: number;
 }
 
-/** Read newline-delimited JSON from the stream and hand each "message" event to onMessage. */
+/** The next chunk of the stream. Rejects, and cancels the stream, when no chunk comes within idleMs. */
+function readWithIdle(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  idleMs: number,
+): Promise<Awaited<ReturnType<ReadableStreamDefaultReader<Uint8Array>["read"]>>> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`no event for ${idleMs} ms`));
+      reader.cancel().catch(() => {});
+    }, idleMs);
+    reader.read().then(
+      (result) => {
+        clearTimeout(timer);
+        resolve(result);
+      },
+      (error: unknown) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
 /** Read the JSON lines of a subscription; cursor.since follows the id of each message, so a reconnect resumes after it. */
 async function readEvents(
   body: ReadableStream<Uint8Array>,
   settings: NtfySettings,
   onMessage: InboundHandler,
   cursor: { since: string },
+  idleMs: number,
 ): Promise<void> {
   const decoder = new TextDecoder();
   const reader = body.getReader();
   let buffered = "";
   for (;;) {
-    const { done, value } = await reader.read();
+    const { done, value } = await readWithIdle(reader, idleMs);
     if (done) break;
     buffered += decoder.decode(value, { stream: true });
     let newline = buffered.indexOf("\n");
@@ -208,7 +235,7 @@ export async function runNtfyInbound(options: NtfyInboundOptions): Promise<void>
     }
     failures = 0;
     try {
-      await readEvents(response.body, settings, onMessage, cursor);
+      await readEvents(response.body, settings, onMessage, cursor, options.idleMs ?? NTFY_IDLE_LIMIT_MS);
     } catch (error) {
       if (signal.aborted) return;
       log(`WARN: ntfy stream interrupted: ${String(error)}`);
