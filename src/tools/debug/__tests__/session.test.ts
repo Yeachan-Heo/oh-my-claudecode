@@ -390,22 +390,20 @@ describe('debug session', () => {
     expect(session.frames).toEqual([]);
   });
 
-  it('reconciles a client that closed before the session is constructed', async () => {
-    // Run open() inside the callback: the child error on nextTick then fires before open resumes.
-    const session = await new Promise<DebugSession>((resolve, reject) => {
-      setImmediate(() => {
-        DebugSession.open({
-          name: 'missing-adapter',
-          command: join(work, 'missing-adapter'),
-          args: [],
-          cwd: work,
-          connectMode: 'stdio',
-        }).then(resolve, reject);
-      });
-    });
+  it('rejects open for an adapter that cannot start, with the spawn reason, and builds no session', async () => {
+    // The spawn error fires on nextTick. open must reject with it once; an unhandled rejection would fail the run.
+    await expect(
+      DebugSession.open({
+        name: 'missing-adapter',
+        command: join(work, 'missing-adapter'),
+        args: [],
+        cwd: work,
+        connectMode: 'stdio',
+      }),
+    ).rejects.toThrow(/is not running: it did not start \(spawn .+ ENOENT\)/);
 
-    expect(session.client.isClosed).toBe(true);
-    expect(session.state).toBe('terminated');
+    assertNoLiveSession();
+    expect(currentSession()).toBeNull();
   });
 
   it('does not leave a rejected fire-and-forget disposal unhandled', async () => {

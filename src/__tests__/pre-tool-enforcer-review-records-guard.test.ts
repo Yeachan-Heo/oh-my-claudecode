@@ -59,8 +59,8 @@ function hookEnv(extra: Record<string, string | undefined> = {}): NodeJS.Process
   return env;
 }
 
-function callTool(tool: string, path: string, options: { agentType?: string | null; strict?: string; input?: string; env?: Record<string, string> } = {}) {
-  const { agentType = null, strict = '1', input, env = {} } = options;
+function callTool(tool: string, path: string, options: { agentType?: string | null; strict?: string; env?: Record<string, string>; input?: string } = {}) {
+  const { agentType = null, strict = '1', env = {}, input } = options;
   const field = tool === 'NotebookEdit' ? 'notebook_path' : 'file_path';
   const payload: Record<string, unknown> = {
     hook_event_name: 'PreToolUse',

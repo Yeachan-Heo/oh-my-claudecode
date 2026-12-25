@@ -3,7 +3,7 @@
 // the blocked and allowed command names, credential patterns and paths come from a fixture guard configuration.
 import { describe, expect, it, beforeAll, afterAll } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join, win32 } from 'node:path';
 import { createRequire } from 'node:module';
 import { makeTmp, writeProfile } from './_helpers.mjs';
@@ -61,6 +61,32 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(guard.guardResponse({ tool_name: 'Read', tool_input: { file_path: join(tmp.dir, 'keys', 'acme.key') } }, ENV)).not.toBe(null);
     expect(guard.guardResponse({ tool_name: 'Read', tool_input: { file_path: join(tmp.dir, 'profile', 'providers.jsonc') } }, ENV)).not.toBe(null);
     expect(yes.filter((c) => !denied(respond(c)))).toEqual([]);
+  });
+
+  it('(11c) the account guard protects ~/.claude and the directories named by CLAUDE_CONFIG_DIR and OMC_CLAUDE_CONFIG_DIR, alone or together', () => {
+    const home = join(tmp.dir, 'home-c');
+    const claude = join(tmp.dir, 'cfg-claude');
+    const omc = join(tmp.dir, 'cfg-omc');
+    for (const dir of [join(home, '.claude'), claude, omc]) mkdirSync(dir, { recursive: true });
+    const protectedOf = (vars) => guard.guardConfig({ OMC_ACCOUNT_POOL: 'anthropic', HOME: home, ...vars }).protectedPaths.map((entry) => entry.path);
+    const homeClaude = realpathSync(join(home, '.claude'));
+    expect(protectedOf({})).toContain(homeClaude);
+    expect(protectedOf({ OMC_CLAUDE_CONFIG_DIR: omc })).toEqual(expect.arrayContaining([homeClaude, realpathSync(omc)]));
+    expect(protectedOf({ CLAUDE_CONFIG_DIR: claude, OMC_CLAUDE_CONFIG_DIR: omc })).toEqual(expect.arrayContaining([homeClaude, realpathSync(claude), realpathSync(omc)]));
+  });
+
+  it('(11d) in the worker scope a write to settings or hooks of the directory named by OMC_CLAUDE_CONFIG_DIR, or by CLAUDE_CONFIG_DIR written with a tilde, is refused; a file beside them passes', () => {
+    const home = join(tmp.dir, 'home-d');
+    const omc = join(tmp.dir, 'cfg-omc-d');
+    const tilde = join(home, 'cfg-tilde');
+    for (const dir of [join(home, '.claude'), omc, tilde]) mkdirSync(join(dir, 'hooks'), { recursive: true });
+    const refusedWrite = (file, vars) => deniedRun(run({ tool_name: 'Write', tool_input: { file_path: file }, cwd: tmp.dir }, { ...ENV, HOME: home, ...vars }));
+    for (const [dir, vars] of [[omc, { OMC_CLAUDE_CONFIG_DIR: omc }], [tilde, { CLAUDE_CONFIG_DIR: '~/cfg-tilde' }]]) {
+      expect(refusedWrite(join(dir, 'settings.json'), vars)).toBe(true);
+      expect(refusedWrite(join(dir, 'hooks', 'x'), vars)).toBe(true);
+      expect(refusedWrite(join(dir, 'notes.txt'), vars)).toBe(false);
+    }
+    expect(refusedWrite(join(process.cwd(), '~/cfg-tilde', 'settings.json'), { CLAUDE_CONFIG_DIR: '~/cfg-tilde' })).toBe(true);
   });
 
   it('(11) lets harmless commands and the worker channel `omc team api` through (claim-task, send-message, ACK)', () => {
@@ -795,6 +821,17 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(yes.filter((c) => !denied(respond(c, 'Bash', env)))).toEqual([]);
     expect(reasonOf(respond('node scripts/provider/provider-accounts-launch.cjs', 'Bash', env))).toMatch(/starting claude and its wrappers/);
     const no = ['cat scripts/provider/provider-accounts-launch.cjs', 'echo provider-accounts-launch'];
+    expect(no.filter((c) => denied(respond(c, 'Bash', env)))).toEqual([]);
+  });
+
+  // The local model service supervisor stops the server of every worker of the profile: a worker must not run it, by name, by the .cjs form,
+  // through node or a shell. The default blocked list (GUARD_BLOCKED) carries it; the fixture above has its own list.
+  it('the local service supervisor is a blocked command of a worker by name, by launcher file, through node and in a shell', () => {
+    const env = { OMC_PROVIDER: 'acme' };
+    const yes = ['provider-local-service stop', 'provider-local-service run', 'provider-local-service.cjs stop', 'node provider-local-service.cjs stop',
+      '/opt/omc/scripts/provider/provider-local-service.cjs run', 'bash -c "node provider-local-service.cjs stop"'];
+    expect(yes.filter((c) => !denied(respond(c, 'Bash', env)))).toEqual([]);
+    const no = ['cat scripts/provider/provider-local-service.cjs', 'grep -n provider-local-service docs/PROVIDER-WORKERS.md', 'git add scripts/provider/provider-local-service.cjs'];
     expect(no.filter((c) => denied(respond(c, 'Bash', env)))).toEqual([]);
   });
 

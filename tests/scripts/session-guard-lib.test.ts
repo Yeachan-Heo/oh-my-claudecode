@@ -25,8 +25,12 @@ const UNREADABLE = 'a command the guard cannot read';
 let root = '';
 let base = '';
 let stateDir = '';
+let savedProjectDir: string | undefined;
 
 beforeEach(() => {
+  // freezeVerdict resolves the project root from CLAUDE_PROJECT_DIR before the cwd, so a value inherited from the shell would change the expected root.
+  savedProjectDir = process.env.CLAUDE_PROJECT_DIR;
+  delete process.env.CLAUDE_PROJECT_DIR;
   root = mkdtempSync(join(tmpdir(), 'session-guard-lib-'));
   base = realpathSync(root);
   stateDir = join(base, 'state');
@@ -35,6 +39,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  if (savedProjectDir === undefined) delete process.env.CLAUDE_PROJECT_DIR;
+  else process.env.CLAUDE_PROJECT_DIR = savedProjectDir;
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -114,6 +120,29 @@ describe('freezeVerdict', () => {
   it('denies a write through a link that leaves the frozen directory', () => {
     symlinkSync(join(base, 'other'), join(base, 'src', 'out'));
     expect(freezeVerdict('Write', { file_path: join(base, 'src', 'out', 'x') }, base, guard())).not.toBeNull();
+  });
+
+  it('denies conflict_resolve outside the frozen directory, a relative path resolved against cwd', () => {
+    const block = { block: 1, hash: 'h', take: 'ours' };
+    expect(freezeVerdict('mcp__t__conflict_resolve', { ...block, path: join(base, 'README.md') }, base, guard())).toEqual({
+      path: join(base, 'README.md'),
+      frozen: join(base, 'src'),
+    });
+    expect(freezeVerdict('conflict_resolve', { ...block, path: 'README.md' }, base, guard())).toEqual({
+      path: 'README.md',
+      frozen: join(base, 'src'),
+    });
+    expect(freezeVerdict('mcp__t__conflict_resolve', { ...block, path: 'src/../README.md' }, base, guard())).not.toBeNull();
+  });
+
+  it('passes conflict_resolve inside the frozen directory, relative paths included', () => {
+    const block = { block: 1, hash: 'h', take: 'ours' };
+    expect(freezeVerdict('mcp__t__conflict_resolve', { ...block, path: join(base, 'src', 'a.ts') }, base, guard())).toBeNull();
+    expect(freezeVerdict('mcp__t__conflict_resolve', { ...block, path: 'src/a.ts' }, base, guard())).toBeNull();
+  });
+
+  it('does not judge conflict_list, which only reads', () => {
+    expect(freezeVerdict('mcp__t__conflict_list', { path: join(base, 'README.md') }, base, guard())).toBeNull();
   });
 
   it('judges only the write tools, calls without a path, and guards without a freeze', () => {

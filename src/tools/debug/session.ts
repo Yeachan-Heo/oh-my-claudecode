@@ -89,7 +89,7 @@ export class DebugSession {
       onClose: () => session?.handleClientClosed(),
     });
     session = new DebugSession(spec.name, spec.cwd, client);
-    // The child can fail on nextTick, before this await resumes, so the onClose observer may have seen no session yet.
+    // Defensive: a client closed before this await resumed had no session for onClose to reach. A spawn failure never gets here; spawnDapClient rejects it.
     if (client.isClosed) session.handleClientClosed();
     process.once('exit', session.onExit);
     return session;

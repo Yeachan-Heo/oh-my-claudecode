@@ -306,6 +306,52 @@ describe('git-guardrails hook', () => {
     ['git commit -c HEAD -n', 'git commit --no-verify'],
     ['git commit -t msg.txt -n', 'git commit --no-verify'],
     ['git commit --author x --no-verify', 'git commit --no-verify'],
+    // Hook bypass by config: a -c, --config-env or GIT_CONFIG_* setting that names core.hooksPath skips the hooks, whatever the subcommand is.
+    ['git -c core.hooksPath=/dev/null commit -m msg', 'git hook bypass by config (core.hooksPath)'],
+    ['git -c user.name=x -c core.hooksPath=/dev/null status', 'git hook bypass by config (core.hooksPath)'],
+    ['git -c Core.HooksPath=/dev/null push origin feature', 'git hook bypass by config (core.hooksPath)'],
+    ['git --config-env core.hooksPath=HOOKS commit -m msg', 'git hook bypass by config (core.hooksPath)'],
+    ['git --config-env=core.hooksPath=HOOKS status', 'git hook bypass by config (core.hooksPath)'],
+    ['HOOKS=/dev/null git --config-env core.hooksPath=HOOKS commit -m msg', 'git hook bypass by config (core.hooksPath)'],
+    ['GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m msg', 'git hook bypass by config (core.hooksPath)'],
+    ['export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null; git status', 'git hook bypass by config (core.hooksPath)'],
+    ['GIT_CONFIG_PARAMETERS="\'core.hooksPath=/dev/null\'" git commit -m msg', 'git hook bypass by config (core.hooksPath)'],
+    ['GIT_CONFIG_PARAMETERS="\'core.hookspath\'=\'/dev/null\'" git status', 'git hook bypass by config (core.hooksPath)'],
+    // An append (NAME+=v) to a config name: the value in effect is not known, so the setting is refused, whatever it appends. The two steps of a value the
+    // text sets, then appends to, are refused too: the append is not composed with the value before it.
+    ['GIT_CONFIG_KEY_0+=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null GIT_CONFIG_COUNT=1 git commit -m x', 'git hook bypass by config (core.hooksPath)'],
+    ['export GIT_CONFIG_KEY_0+=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null GIT_CONFIG_COUNT=1; git commit -m x', 'git hook bypass by config (core.hooksPath)'],
+    ['GIT_CONFIG_PARAMETERS+="\'core.hooksPath\'=\'/dev/null\'" git commit -m x', 'git hook bypass by config (core.hooksPath)'],
+    ['GIT_CONFIG_KEY_0=core.; GIT_CONFIG_KEY_0+=hooksPath GIT_CONFIG_VALUE_0=/dev/null GIT_CONFIG_COUNT=1 git commit -m x', 'git hook bypass by config (core.hooksPath)'],
+    ['export GIT_CONFIG_KEY_0=core.; export GIT_CONFIG_KEY_0+=hooksPath; git commit -m x', 'git hook bypass by config (core.hooksPath)'],
+    ['git -c "core.$X=/dev/null" commit -m msg', 'git hook bypass by config (core.hooksPath)'],
+    ['git -c "$K=/dev/null" commit -m msg', 'git hook bypass by config (core.hooksPath)'],
+    ['git -c alias.s=\'status\' -c core.hooksPath=/dev/null s', 'git hook bypass by config (core.hooksPath)'],
+    // Merge with its hooks skipped: --no-verify, or an unambiguous prefix of it, after any option that takes no value.
+    ['git merge --no-verify feature', 'git merge --no-verify'],
+    ['git merge feature --no-verify', 'git merge --no-verify'],
+    ['git merge -m "msg" --no-verify feature', 'git merge --no-verify'],
+    ['git merge -s ours --no-verify feature', 'git merge --no-verify'],
+    ['git merge -Xours --no-verify feature', 'git merge --no-verify'],
+    ['git merge --no-v feature', 'git merge --no-verify'],
+    ['git -c alias.h=\'merge --no-verify\' h feature', 'git merge --no-verify'],
+    // Pull, rebase and am with the flag. Their -n is --no-stat (pull, rebase) or the flag (am), and a value option takes the word after it.
+    ['git pull --no-verify origin main', 'git pull --no-verify'],
+    ['git pull origin main --no-v', 'git pull --no-verify'],
+    ['git pull -s ours --no-verify origin main', 'git pull --no-verify'],
+    ['git pull --depth 1 --no-verify origin main', 'git pull --no-verify'],
+    ['git rebase --no-verify main', 'git rebase --no-verify'],
+    ['git rebase --onto main --no-verify feature', 'git rebase --no-verify'],
+    ['git am -n patch.mbox', 'git am --no-verify'],
+    ['git am -p1 -n patch.mbox', 'git am --no-verify'],
+    ['git am --no-verify patch.mbox', 'git am --no-verify'],
+    // The same bypass under xargs, and an ANSI-C word that does not decode in the flag's place: refused, as in commit.
+    ['echo --no-verify | xargs git merge feature', 'git merge --no-verify'],
+    ["git merge $'--no-verif\\u0079' feature", 'git merge with an ambiguous ANSI-C word to inspect'],
+    ["git pull $'--no-verif\\u0079' origin main", 'git pull with an ambiguous ANSI-C word to inspect'],
+    ["git am $'-\\u006e' patch.mbox", 'git am with an ambiguous ANSI-C word to inspect'],
+    // A hook bypass by config does not hide a destructive command after it in the same line.
+    ['git -c core.hooksPath=/dev/null status && git reset --hard', 'git reset --hard'],
     // A hook-bypass commit does not hide a destructive command later in the same line: the second detector reads the commit, the search goes on.
     ['git commit -n -m x && git reset --hard', 'git reset --hard'],
     // A commit option word that does not decode may be the flag: refused with its own label, as the flag itself is.
@@ -993,6 +1039,34 @@ describe('git-guardrails hook', () => {
     expect(result.stderr).not.toContain('destroys or publishes');
   });
 
+  it('refuses a hook bypass by config with a message to run the command without the setting', async () => {
+    const result = await runHook('git -c core.hooksPath=/dev/null status', enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "git hook bypass by config (core.hooksPath)"');
+    expect(result.stderr).toContain('Run the command without a core.hooksPath setting');
+    expect(result.stderr).not.toContain('destroys or publishes');
+  });
+
+  it('refuses a merge with --no-verify with a message to run the merge without the flag', async () => {
+    const result = await runHook('git merge --no-verify feature', enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "git merge --no-verify"');
+    expect(result.stderr).toContain('Run the merge without --no-verify');
+  });
+
+  it('refuses a pull with --no-verify with a message to run the pull without the flag', async () => {
+    const result = await runHook('git pull --no-verify origin main', enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "git pull --no-verify"');
+    expect(result.stderr).toContain('Run the pull without --no-verify');
+  });
+
+  it('refuses a -c word that a variable names, with a message that its name can be written out literally', async () => {
+    const result = await runHook('git -c "$OPT" status', enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('written out literally');
+  });
+
   // Forty substitutions nested in unquoted here-document bodies, each with an assignment of its own: the innermost git commit -n is read, and the guard answers
   // within the hook's time limit (hooks/hooks.json: 20 s for git-guardrails.mjs). The commit label is decided by the second detector, which reads the whole text
   // once: parsedSubcommands collects the substitutions of every unquoted body from that one parse, so git commit -n is found in the loop over the subcommands,
@@ -1045,11 +1119,12 @@ describe('git-guardrails hook', () => {
     expect(result.code).toBe(2);
   });
 
-  it('refuses a commit under xargs with a message to run git commit as its own command, not through xargs', async () => {
+  it('refuses a commit under xargs with a message to run it as its own command, not through xargs', async () => {
     const result = await runHook('echo --no-verify | xargs git commit -m msg', enabled);
     expect(result.code).toBe(2);
     expect(result.stderr).toContain('blocked "git commit --no-verify"');
-    expect(result.stderr).toContain('Run git commit as its own command, not through xargs');
+    expect(result.stderr).toContain('Run the commit without --no-verify or -n');
+    expect(result.stderr).toContain('Run it as its own command, not through xargs');
   });
 
   // The body of a here-document that a shell runs is read with the variables of the text, so an alias the text exports is read in it.
@@ -1106,6 +1181,39 @@ describe('git-guardrails hook', () => {
     'git -c user.name=x lfs pull',
     'GIT_CONFIG_PARAMETERS="\'user.name\'=\'x\'" git lfs pull',
     'git -c alias.log=\'reset --hard\' log',
+    // Config settings that are not core.hooksPath pass, as -c, --config-env and GIT_CONFIG_* settings; a name the guard cannot read is refused only where
+    // its readable start may be core.hooksPath, so alias.$N passes.
+    'git -c user.name=agent commit -m msg',
+    'git -c user.email=agent@example.invalid -c user.name=agent merge feature',
+    'git --config-env=user.name=GIT_USER commit -m msg',
+    'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0=agent git commit -m msg',
+    'GIT_CONFIG_PARAMETERS="\'user.name=agent\'" git commit -m msg',
+    'git -c core.hooksPathX=/dev/null status',
+    'git -c "alias.$N=x" commit -m msg',
+    // A merge that names no --no-verify, or whose --no-verify is the value of an option (-m "--no-verify" is a message), or is -n (--no-stat), passes.
+    'git merge feature',
+    'git merge --no-ff feature',
+    'git merge -n feature',
+    'git merge -m "--no-verify" feature',
+    'git merge --no-verify-signatures feature',
+    // Pull, rebase and am without the flag: -n is --no-stat in pull and rebase, a value option takes the word after it, and a message is a message.
+    'git pull origin main',
+    'git pull -n origin main',
+    'git pull -s ours origin main',
+    'git pull --depth 1 origin main',
+    'git rebase -n main',
+    'git rebase --onto main feature',
+    'git rebase --exec "make test" main',
+    'git am patch.mbox',
+    'git am -p1 patch.mbox',
+    'git am --directory=src patch.mbox',
+    "git merge --message=$'\\u0078' feature",
+    "git merge -m$'\\u0078' feature",
+    // Config names in a here-document line or in a grep argument are text: they assign nothing, so the git command after them passes.
+    "cat > notes.md <<'EOF'\nGIT_CONFIG_KEY_0=core.hooksPath\nGIT_CONFIG_VALUE_0=/dev/null\nEOF\ngit add notes.md",
+    "cat > notes.md <<EOF\nGIT_CONFIG_KEY_0=core.hooksPath\nEOF\ngit status",
+    'grep -rn GIT_CONFIG_KEY_0=core.hooksPath docs; git status',
+    'grep GIT_CONFIG_PARAMETERS=core.hooksPath notes.md && git status',
     // The contrasts of the earlier assignments: the alias they define is not destructive, or the git command does not run it.
     'export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.l GIT_CONFIG_VALUE_0=\'log --oneline\'; find . -exec git l \\;',
     'export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.r GIT_CONFIG_VALUE_0=\'reset --hard\'; find . -exec git status \\;',
@@ -1223,6 +1331,9 @@ describe('git-guardrails hook', () => {
     '{ A+=1 git status; }',
     'A[1]=x git status',
     'env A+=1 git status',
+    // An append to a name no git config reads passes: PATH and an array append are not config settings, so ls and git status run.
+    'PATH+=:/x ls',
+    'ARGS+=(a); ls',
     // The same long word before a command that is not destructive: the assignment is skipped, and git status runs.
     `X=${'a'.repeat(600)} git status`,
     'git add -A && git commit -m "fix: safe work"',
@@ -1977,13 +2088,19 @@ describe('git-guardrails hook', () => {
       expect(result.code).toBe(0);
     });
 
-    it('does not block git commit --no-verify during an unattended run (opt-in only)', async () => {
+    it('does not block the hook bypasses during an unattended run (opt-in only)', async () => {
       const dir = await dirWithActiveMode('autopilot', true);
       for (const command of [
         'git commit --no-verify -m msg',
         'git commit -n -m msg',
         "git commit $'--no-verif\\u0079' -m x",
         'echo --no-verify | xargs git commit -m msg',
+        'git merge --no-verify feature',
+        'git pull --no-verify origin main',
+        'git rebase -n main',
+        'git am --no-verify patch.mbox',
+        "git merge $'--no-verif\\u0079' feature",
+        'git -c core.hooksPath=/dev/null status',
       ]) {
         const result = await runHook(command, {}, dir, 'guardrail-test');
         expect(result.code, command).toBe(0);
@@ -1997,6 +2114,7 @@ describe('git-guardrails hook', () => {
         ['git commit -n -m x && git push origin main', 'git push'],
         ['git commit --no-verify -m x; git reset --hard', 'git reset --hard'],
         ['echo --no-verify | xargs git commit -m x && git push', 'git push'],
+        ['git -c core.hooksPath=/dev/null status && git reset --hard', 'git reset --hard'],
       ]) {
         const result = await runHook(command, {}, dir, 'guardrail-test');
         expect(result.code, command).toBe(2);
@@ -2270,6 +2388,67 @@ describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', ()
     const required = await runHook('git -C "$DIR" reset --hard', { OMC_PRESERVE_DIRTY: 'require' }, repo);
     expect(required.code).toBe(2);
     expect(required.stderr).toContain('target-unknown');
+  });
+
+  it.each([
+    'git --work-tree=/other/tree reset --hard',
+    'git --work-tree /other/tree reset --hard',
+    'git --work-tree=/other/tree clean -fd',
+    'git --work-tree=/other/tree checkout .',
+    'git --work-tree=/other/tree restore .',
+    'git -c core.worktree=/other/tree reset --hard',
+    'git -c CORE.WORKTREE=/other/tree reset --hard',
+    'git --config-env=core.worktree=GIT_OTHER_TREE reset --hard',
+  ])(
+    'marks the work tree named by --work-tree or core.worktree as uncertain, and refuses it under require: %s',
+    async (command) => {
+      const repo = dirtyRepo();
+      const required = await runHook(command, { OMC_PRESERVE_DIRTY: 'require' }, repo);
+      expect(required.code).toBe(2);
+      expect(required.stderr).toContain('target-unknown');
+    },
+  );
+
+  it('records a --work-tree target as uncertain in the manifest of a snapshot taken without require', async () => {
+    const repo = dirtyRepo();
+    const result = await runHook('git --work-tree=/other/tree reset --hard', preserve, repo);
+
+    expect(result.code).toBe(0);
+    expect(manifestOf(repo)).toMatchObject({ targetUncertain: true, snapshotComplete: false });
+  });
+
+  it('keeps the target of a push certain under --work-tree, so require does not refuse it', async () => {
+    const repo = dirtyRepo();
+    const result = await runHook(
+      'git --work-tree=/other/tree push origin main',
+      { OMC_GIT_GUARDRAILS: '0', OMC_PRESERVE_DIRTY: 'require' },
+      repo,
+    );
+
+    expect(result.code).toBe(0);
+    expect(result.stderr).not.toContain('target-unknown');
+  });
+
+  it('keeps the target of a branch deletion certain under --work-tree, and saves the tips of the repository named by -C', async () => {
+    const repo = dirtyRepo();
+    const other = freshGitDir();
+    writeFileSync(join(other, 'tracked.txt'), 'one\n');
+    git(other, ['add', 'tracked.txt']);
+    git(other, ['commit', '-q', '-m', 'init']);
+    git(other, ['branch', 'feature']);
+    const tip = git(other, ['rev-parse', 'feature']).trim();
+
+    const result = await runHook(
+      `git -C "${other}" --work-tree=/other/tree branch -D feature`,
+      { OMC_PRESERVE_DIRTY: 'require' },
+      repo,
+    );
+
+    expect(result.code).toBe(0);
+    const [name] = snapshots(other);
+    expect(JSON.parse(readFileSync(join(other, '.git', 'omc-preserve', name, 'branch-tips.json'), 'utf8'))).toEqual({
+      feature: tip,
+    });
   });
 
   it('refuses under require when an untracked file is over the byte limit', async () => {

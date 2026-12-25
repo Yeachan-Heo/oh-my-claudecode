@@ -11,8 +11,12 @@
 // Every function is fail-open at the call site: the hook catches anything thrown.
 //
 // Also refused with a path under /dev: mkfs*, mke2fs, wipefs (erasing forms), fdisk, sfdisk, gdisk and parted (not their listing forms),
+// mkswap, blkdiscard, losetup (not its listing forms and the status of one device), cryptsetup (its actions that only read pass; any other
+// action refuses a path under /dev among its operands, except /dev/urandom, /dev/random and /dev/stdin in the key position: the operand
+// after the device, and only for luksFormat, luksAddKey, luksRemoveKey and luksChangeKey, which a key is read from),
 // tar and bsdtar extracting with -C or --directory, unzip -d, awk and gawk with -i inplace, ed, ex and red, and the commands the scanner
-// reads. One exception: the atomic repair recipe for /dev/null passes when it is the whole command and /dev/null is not the character device 1:3.
+// reads, also behind flock and runuser. One exception: the atomic repair recipe for /dev/null passes when it is the whole command and
+// /dev/null is not the character device 1:3.
 
 import { lstatSync, realpathSync, statSync } from 'node:fs';
 import { posix } from 'node:path';
@@ -151,9 +155,12 @@ function trimBlanks(text) {
   return text.slice(start, end);
 }
 
+// The working directory the /dev guard reads relative paths from: only a POSIX one. A drive-letter directory gives none, as before the scanner read drive letters.
+const devCwd = (cwd) => (typeof cwd === 'string' && cwd.startsWith('/') ? cwd : undefined);
+
 // The first /dev finding of a Bash command text (the scanner stops there), or null. A text the scanner cannot read to its end is a finding with unread: true.
 export function findDevPathChange(tokenized, { cwd } = {}) {
-  return bashWriteTargets(tokenized, { cwd, judge: devJudge, first: true })[0] ?? null;
+  return bashWriteTargets(tokenized, { cwd: devCwd(cwd), judge: devJudge, first: true })[0] ?? null;
 }
 
 // The Write, Edit, MultiEdit and NotebookEdit tools and edit_file: the same effect as sed -i on the path.
@@ -162,7 +169,7 @@ export function checkDevFileTool(toolName, data) {
     const input = data?.tool_input || data?.toolInput || {};
     const names = [input.file_path, input.notebook_path, ...(isEditFileTool(toolName) && typeof input.input === 'string' ? editFileTargets(input.input) : [])]
       .filter((v) => typeof v === 'string');
-    const path = changedPath(names, { cwd: data?.cwd, judge: devJudge });
+    const path = changedPath(names, { cwd: devCwd(data?.cwd), judge: devJudge });
     return path ? { decision: 'deny', reason: `[SHELL CHECK] ${devReason(`${toolName} tool`, path)}`, context: '', checks: [DEV_GUARD_CLASS] } : { decision: 'allow', reason: '', context: '', checks: [] };
   } catch {
     return { decision: 'allow', reason: '', context: '', checks: ['dev-path-error'] }; // visible in checks.jsonl: the guard itself failed

@@ -430,6 +430,20 @@ describe('content rules, Stop (context-guard-stop.mjs) and SubagentStop (subagen
     expect(output(subagentStop('This should work now.')).decision).toBeUndefined();
   });
 
+  it('SubagentStop reads intent from the subagent transcript, not the parent transcript', () => {
+    writeRule('.omc/rules/stop-intent.md', 'on: final-text\nwhen: { intent: "login" }', 'Stop intent rule.');
+    const userLine = (text: string) => JSON.stringify({ type: 'user', message: { role: 'user', content: text } });
+    const parent = join(tmp, 'stop-parent.jsonl');
+    const agentLogin = join(tmp, 'stop-agent-login.jsonl');
+    const agentOther = join(tmp, 'stop-agent-other.jsonl');
+    writeFileSync(parent, `${userLine('Please fix the login bug')}\n`);
+    writeFileSync(agentLogin, `${userLine('Please fix the login bug')}\n`);
+    writeFileSync(agentOther, `${userLine('Refactor the parser')}\n`);
+    const env = { OMC_CONTENT_RULES_WHEN: '1' };
+    expect(output(subagentStop('Done.', { transcript_path: parent, agent_transcript_path: agentOther }, env)).decision).toBeUndefined();
+    expect(output(subagentStop('Done.', { transcript_path: parent, agent_transcript_path: agentLogin }, env)).decision).toBe('block');
+  });
+
   it('SubagentStop with OMC_CONTENT_RULES unset is not blocked', () => {
     writeRule('.omc/rules/verify.md', "condition: 'should work'\non: final-text", 'Show the evidence.');
     expect(output(subagentStop('This should work now.', {}, { OMC_CONTENT_RULES: undefined })).decision).toBeUndefined();

@@ -354,6 +354,26 @@ You can change the AI model used by each agent:
 | `code-reviewer` | opus | Comprehensive code review |
 | `code-simplifier` | opus | Code clarity and simplification |
 
+#### Named model profiles
+
+A profile groups model choices under a name. Define profiles in `modelProfiles`,
+then pick one with `omc model-profile <name> --use`; add `--project` to write the choice to the
+project config instead (the profile must then be defined in the project config too). For a
+single run use `omc launch --model-profile <name>`. `OMC_MODEL_PROFILE=<name>`
+selects a profile for the environment. It overrides the `activeModelProfile`
+key in the config files, and an unknown name there only warns.
+
+```jsonc
+{
+  "modelProfiles": {
+    "cheap": { "main": "haiku", "agents": { "explore": { "model": "haiku" } } },
+    "strong": { "main": "opus", "agents": { "executor": { "model": "opus" } } }
+  }
+}
+```
+
+See `skills/models/SKILL.md` (Profiles) for the selection order and limits.
+
 ### Customizing magic keywords
 
 You can customize the supported search, analysis, and deep-reasoning categories via the `magicKeywords` section of `config.jsonc`:
