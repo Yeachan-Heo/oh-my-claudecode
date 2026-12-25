@@ -532,19 +532,6 @@ This is a TypeScript monorepo using:
 - Tests alongside source files
 ```
 
-### Star Request at Session Start (opt-in)
-
-Off by default. When on, one line asks you to star oh-my-claudecode on GitHub. It is shown at most once per install, only at a top-level session start (not for subagents or team workers). The GitHub check runs in a background child, so session start never waits for it. The line appears at a session start after that check has found the repository unstarred, so the first session after turning it on may show nothing. The check needs a logged-in `gh` CLI; without one the line never appears. The check is repeated every 30 days until the repository is starred or the request was shown. An unknown result (no `gh`, no login, no network) is checked again after a day.
-
-```bash
-omc config-star-reminder on
-omc config-star-reminder off
-```
-
-The setup skill (`/omc-setup`) asks the same question once. The setting is the `starReminder` key in `.omc-config.json`; the hook reads that file directly.
-
-The star line is shown only by the plugin's session-start hook, and only in a directory that has an OMC workspace. A session in a directory without one, and the standalone hook template that `omc install` copies to `~/.claude/hooks`, do not show it.
-
 ### X Mention Adapter (reply routing)
 
 The reply-listener daemon can answer mentions of a bot account on X. It is configured under `notifications.reply.x` and is off unless `enabled` is `true`. The adapter needs a chat bot (`discord-bot`, `telegram`, `slack-bot` or `feishu`) enabled as well; without one the reply configuration is not built, the adapter does not start, and the log says why. The provider credentials (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`) reach the daemon only when `enabled` is `true`, and only the X agent's runs get them. Every `pollIntervalMs` the daemon reads the new mentions of the bot, runs `claude -p` for each one allowed, and posts the answer as a reply. A long answer is posted as a chain of replies, each part at most 280 characters by X's weighted count: CJK characters, emoji and arrows weigh 2, and a URL weighs 23.
