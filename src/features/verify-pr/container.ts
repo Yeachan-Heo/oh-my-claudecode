@@ -85,11 +85,11 @@ export function startContainer(options: {
     workspace: join(context.roundDir, 'clone'),
     envNames: FORWARDED_ENV,
     env: { CI: '1' },
-    includeTeamEnvironment: false,
     mounts: [],
     maskGit: false,
     uid: options.uid,
     gid: options.gid,
+    tty: false,
     providerArgv: ['sleep', 'infinity'],
   });
   const run = runtimeCall(runtime, argv);
