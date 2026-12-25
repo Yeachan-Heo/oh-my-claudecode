@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+// @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only; the import is untyped, so guardrailsVerdict is any.
 import { guardrailsVerdict } from '../../scripts/git-guardrails.mjs';
 
 // The output of echo or printf is fed to bash, which reads its escapes; the guard must read them as bash does.
