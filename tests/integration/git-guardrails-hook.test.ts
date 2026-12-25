@@ -2052,6 +2052,48 @@ describe('git-guardrails hook', () => {
       expect(other.code).toBe(0);
     });
 
+    it('names the blocking state file and the directory its cancel runs from (#5589)', async () => {
+      const dir = await dirWithActiveMode('ralph', true, 'session-a', true);
+      const { readPath } = await resolveSessionStatePathsForHook(dir, 'ralph', 'session-a');
+      const result = await runHook('git push origin main', {}, dir, 'session-a');
+      expect(result.code).toBe(2);
+      expect(result.stderr).toContain(`The blocking state is ${readPath}.`);
+      expect(result.stderr).toContain(`cancels that run from ${dir}`);
+    });
+
+    it('ends the guard for a fresh cancel signal that names this exact state', async () => {
+      const dir = await dirWithActiveMode('ralph', true, 'session-a', true);
+      const { readPath } = await resolveSessionStatePathsForHook(dir, 'ralph', 'session-a');
+      const state = JSON.parse(readFileSync(readPath, 'utf8'));
+      const now = Date.now();
+      writeFileSync(join(dirname(readPath), 'cancel-signal-state.json'), JSON.stringify({
+        active: true,
+        requested_at: new Date(now).toISOString(),
+        expires_at: new Date(now + 30_000).toISOString(),
+        mode: 'ralph',
+        source: 'state_clear',
+        target_state_sha256: createHash('sha256').update(JSON.stringify(state)).digest('hex'),
+      }));
+      const result = await runHook('git push origin main', {}, dir, 'session-a');
+      expect(result.code).toBe(0);
+    });
+
+    it('keeps the guard for a cancel signal that names another state', async () => {
+      const dir = await dirWithActiveMode('ralph', true, 'session-a', true);
+      const { readPath } = await resolveSessionStatePathsForHook(dir, 'ralph', 'session-a');
+      const now = Date.now();
+      writeFileSync(join(dirname(readPath), 'cancel-signal-state.json'), JSON.stringify({
+        active: true,
+        requested_at: new Date(now).toISOString(),
+        expires_at: new Date(now + 30_000).toISOString(),
+        mode: 'ralph',
+        source: 'state_clear',
+        target_state_sha256: '0'.repeat(64),
+      }));
+      const result = await runHook('git push origin main', {}, dir, 'session-a');
+      expect(result.code).toBe(2);
+    });
+
     it('does not use a legacy active state owned by another session', async () => {
       const dir = await dirWithActiveMode('ralph', true, 'session-a');
       const result = await runHook(
