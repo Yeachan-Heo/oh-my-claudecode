@@ -27,6 +27,7 @@
 import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
+import { getOmcRoot } from '../../lib/worktree-paths.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const STATE_MAX_AGE_MS = 7 * DAY_MS;
@@ -70,7 +71,7 @@ function mainRepoStateDir(stateDir: string): string | undefined {
       timeout: 5000,
     }).trim();
     if (path.basename(commonDir) !== '.git') return undefined;
-    const mainStateDir = path.join(path.dirname(commonDir), '.omc', 'state');
+    const mainStateDir = path.join(getOmcRoot(path.dirname(commonDir)), 'state');
     return mainStateDir === stateDir ? undefined : mainStateDir;
   } catch {
     return undefined;
