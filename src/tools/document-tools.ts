@@ -41,7 +41,7 @@ export const documentReadTool: ToolDefinition<{
     try {
       const kind = documentKindOf(args.path);
       if (!kind) {
-        return singleErrorBlock(`Unsupported document format: ${args.path}. Supported: ${DOCUMENT_EXTENSIONS}`);
+        return singleErrorBlock(`Unsupported document format: ${args.path} (supported: ${DOCUMENT_EXTENSIONS}).`);
       }
       if (LEGACY_KINDS.includes(kind) && process.env.OMC_ENABLE_LEGACY_OFFICE !== '1') {
         return singleErrorBlock(`${args.path} is a legacy Office file: reading it runs LibreOffice, so it needs OMC_ENABLE_LEGACY_OFFICE=1.`);

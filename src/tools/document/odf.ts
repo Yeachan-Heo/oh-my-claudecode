@@ -95,7 +95,7 @@ function tableRows(table: XmlElement): string[][] {
     if (rows.length + count > MAX_DOCUMENT_UNITS) throw tooManyUnits();
     width = Math.max(width, cells.length);
     if ((rows.length + count) * width > MAX_TABLE_CELLS) {
-      throw new Error(`A table has more than ${MAX_TABLE_CELLS} cells. Extract a part of it with a dedicated tool.`);
+      throw new Error(`A table has more than ${MAX_TABLE_CELLS} cells; extract a part of it with a dedicated tool.`);
     }
     for (let index = 0; index < count; index++) rows.push(cells);
   }
