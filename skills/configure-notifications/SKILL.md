@@ -403,6 +403,10 @@ Use AskUserQuestion:
 
 Read the existing config, merge the new Discord settings, and write back. The new config is built in a temp file next to the original and moved over it only when jq produced valid, non-empty JSON. On any failure the original file is left unchanged.
 
+#### For Webhook method:
+
+Build the notifications object with the collected values and merge into `.omc-config.json` using jq:
+
 ```bash
 CONFIG_FILE="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/.omc-config.json"
 mkdir -p "$(dirname "$CONFIG_FILE")"
@@ -412,13 +416,7 @@ if [ -s "$CONFIG_FILE" ]; then
 else
   EXISTING='{}'
 fi
-```
 
-#### For Webhook method:
-
-Build the notifications object with the collected values and merge into `.omc-config.json` using jq:
-
-```bash
 # WEBHOOK_URL, MENTION, USERNAME are collected from user
 # EVENTS_JSON maps each event from Step 6 to true (selected) or false (not selected)
 TMP_FILE=$(mktemp "${CONFIG_FILE}.XXXXXX") && chmod 600 "$TMP_FILE"
@@ -449,6 +447,15 @@ fi
 #### For Bot API method:
 
 ```bash
+CONFIG_FILE="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/.omc-config.json"
+mkdir -p "$(dirname "$CONFIG_FILE")"
+
+if [ -s "$CONFIG_FILE" ]; then
+  EXISTING=$(cat "$CONFIG_FILE")
+else
+  EXISTING='{}'
+fi
+
 # BOT_TOKEN, CHANNEL_ID, MENTION are collected from user
 # EVENTS_JSON maps each event from Step 6 to true (selected) or false (not selected)
 TMP_FILE=$(mktemp "${CONFIG_FILE}.XXXXXX") && chmod 600 "$TMP_FILE"
