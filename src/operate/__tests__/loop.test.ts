@@ -163,6 +163,8 @@ describe('operate loop with a fake pane', () => {
       { content: IDLE_SCREEN, transcript: [TOOL_RESULT_LINE] },
       { content: IDLE_SCREEN },
       { content: IDLE_SCREEN },
+      // One idle frame for the control read before the second continuation.
+      { content: IDLE_SCREEN },
       { content: IDLE_SCREEN, transcript: [ASSISTANT_TEXT_LINE] },
       { content: IDLE_SCREEN },
     ]);
@@ -558,11 +560,19 @@ describe('limit, resume, restart and lock regressions', () => {
   it('a limit screen that is gone keeps the record: a limit back within the retry window is not answered again', async () => {
     scriptPanes([
       { content: RATE_LIMIT_SCREEN },
+      { content: RATE_LIMIT_SCREEN },
       { content: 'Claude Code\nworking on the parser\n' },
       { content: RATE_LIMIT_SCREEN },
     ]);
-    const done = await run(newState({ maxIterations: 3 }));
+    const done = await run(newState({ maxIterations: 5 }));
     expect(vi.mocked(sendResumeSequence)).toHaveBeenCalledTimes(1);
+    // The send came before the frame where the limit screen was gone.
+    const captures = vi.mocked(capturePaneContent).mock.results.map((result) => result.value);
+    const workingAt = captures.indexOf('Claude Code\nworking on the parser\n');
+    expect(workingAt).toBeGreaterThan(-1);
+    expect(vi.mocked(sendResumeSequence).mock.invocationCallOrder[0]).toBeLessThan(
+      vi.mocked(capturePaneContent).mock.invocationCallOrder[workingAt],
+    );
     expect(done.resumeSentAt).not.toBeNull();
   });
 
