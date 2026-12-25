@@ -19,7 +19,7 @@ import { fileURLToPath } from "node:url";
 import { atomicWriteFileSync } from "../lib/atomic-write.js";
 import { getGlobalOmcStatePath } from "../utils/paths.js";
 import { secretsEnvironment } from "./secrets-helper.js";
-import { isOffRecordEgress } from "../../scripts/lib/off-record-gate.mjs";
+import { offRecordMarkerExists } from "../../scripts/lib/off-record-gate.mjs";
 
 export const REQUEST_ID_HEADER = "X-Request-ID";
 export const SIGNATURE_HEADER = "X-Hub-Signature-256";
@@ -41,8 +41,8 @@ export interface OutboxInput {
   url: string;
   method: "POST" | "PUT";
   secretEnv: string | null;
-  /** The session the delivery belongs to, or null. A drain removes the delivery unsent once that session is off-record. */
-  sessionId: string | null;
+  /** The sessions the delivery belongs to, possibly none. A drain removes the delivery unsent once any of them is off-record. */
+  sessionIds: string[];
   /** When the delivery was created. Every attempt sends it as created_at, so the relay files a repeat under the same day. */
   createdAt: string;
   body: Record<string, unknown>;
@@ -181,7 +181,7 @@ export function queueObservation(event: Record<string, unknown>, env: NodeJS.Pro
     url,
     method: "POST",
     secretEnv,
-    sessionId: typeof event.session === "string" && event.session !== "" ? event.session : null,
+    sessionIds: typeof event.session === "string" && event.session !== "" ? [event.session] : [],
     createdAt: new Date().toISOString(),
     body: { kind: "observation", session_id: typeof event.session === "string" ? event.session : "", event },
   });
@@ -231,7 +231,8 @@ function isEntry(value: unknown): value is OutboxEntry {
     typeof entry.url === "string" &&
     (entry.method === "POST" || entry.method === "PUT") &&
     (entry.secretEnv === null || typeof entry.secretEnv === "string") &&
-    (entry.sessionId === null || typeof entry.sessionId === "string") &&
+    Array.isArray(entry.sessionIds) &&
+    entry.sessionIds.every((id) => typeof id === "string") &&
     typeof entry.body === "object" &&
     entry.body !== null &&
     !Array.isArray(entry.body)
@@ -344,8 +345,9 @@ export async function postDelivery(input: {
 }
 
 async function deliver(entry: OutboxEntry, fetchImpl: typeof fetch): Promise<DeliveryOutcome> {
-  // The only send of a queued delivery: a session that is off-record sends nothing, queued copies included.
-  if (isOffRecordEgress({ sessionId: entry.sessionId ?? undefined })) return "offRecord";
+  // The only send of a queued delivery: a session that is off-record sends nothing, queued copies included. The marker
+  // decides, not the switch of this process: a drain may run outside Claude Code, where the switch is not set.
+  if (entry.sessionIds.some((id) => offRecordMarkerExists(id))) return "offRecord";
   let secret: string | undefined;
   if (entry.secretEnv !== null) {
     secret = resolveSecret(entry.secretEnv);

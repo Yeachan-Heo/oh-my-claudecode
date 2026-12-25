@@ -95,7 +95,7 @@ function queuedInput(url: string): OutboxInput {
     url,
     method: "POST",
     secretEnv: null,
-    sessionId: null,
+    sessionIds: [],
     createdAt: new Date().toISOString(),
     body: { event: "session-idle" },
   };
@@ -447,7 +447,7 @@ describe("notification outbox", () => {
   it("removes a queued delivery of an off-record session without calling fetch", async () => {
     process.env.OMC_OFF_RECORD = "1";
     setOffRecord({ sessionId: "s-off", offRecord: true });
-    enqueueDelivery("off-1", { ...queuedInput(receiver.url), sessionId: "s-off" });
+    enqueueDelivery("off-1", { ...queuedInput(receiver.url), sessionIds: ["s-off"] });
     const fetchImpl = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response(null, { status: 200 }));
 
     expect(await drainOutbox({ fetchImpl })).toMatchObject({ sent: 0, offRecord: 1 });
@@ -455,11 +455,36 @@ describe("notification outbox", () => {
     expect(queuedFiles()).toHaveLength(0);
   });
 
+  it("removes a queued delivery of an off-record session when the drain runs without the switch", async () => {
+    process.env.OMC_OFF_RECORD = "1";
+    setOffRecord({ sessionId: "s-off", offRecord: true });
+    enqueueDelivery("off-3", { ...queuedInput(receiver.url), sessionIds: ["s-off"] });
+    delete process.env.OMC_OFF_RECORD;
+    const fetchImpl = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response(null, { status: 200 }));
+
+    expect(await drainOutbox({ fetchImpl })).toMatchObject({ sent: 0, offRecord: 1 });
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(queuedFiles()).toHaveLength(0);
+  });
+
+  it("keeps the Claude Code session of a queued webhook when its payload names another session", async () => {
+    process.env.OMC_OFF_RECORD = "1";
+    process.env.CLAUDE_CODE_SESSION_ID = "s-off";
+    await sendWebhook({ enabled: true, url: receiver.url }, { ...payload(), sessionId: "run-1" });
+    expect(queuedFiles()).toHaveLength(1);
+
+    setOffRecord({ sessionId: "s-off", offRecord: true });
+    receiver.status = 200;
+    expect(await drainOutbox()).toMatchObject({ sent: 0, offRecord: 1 });
+    expect(receiver.received).toHaveLength(0);
+    expect(queuedFiles()).toHaveLength(0);
+  });
+
   it("sends a queued delivery of another session while one session is off-record", async () => {
     process.env.OMC_OFF_RECORD = "1";
     setOffRecord({ sessionId: "s-off", offRecord: true });
-    enqueueDelivery("off-2", { ...queuedInput(receiver.url), sessionId: "s-off" });
-    enqueueDelivery("on-2", { ...queuedInput(receiver.url), sessionId: "s-on" });
+    enqueueDelivery("off-2", { ...queuedInput(receiver.url), sessionIds: ["s-off"] });
+    enqueueDelivery("on-2", { ...queuedInput(receiver.url), sessionIds: ["s-on"] });
     receiver.status = 200;
 
     expect(await drainOutbox()).toMatchObject({ sent: 1, offRecord: 1 });
@@ -487,7 +512,7 @@ describe("notification outbox", () => {
     process.env.OMC_OFF_RECORD = "1";
     process.env.CLAUDE_CODE_SESSION_ID = "s-off";
     setOffRecord({ sessionId: "s-off", offRecord: true });
-    enqueueDelivery("flush-off", { ...queuedInput(receiver.url), sessionId: "s-off" });
+    enqueueDelivery("flush-off", { ...queuedInput(receiver.url), sessionIds: ["s-off"] });
     const fetchStub = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response(null, { status: 200 }));
     vi.stubGlobal("fetch", fetchStub);
     const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);

@@ -59,6 +59,7 @@ describe('omc relay', () => {
       url: 'https://relay.example/ingest',
       method: 'POST',
       secretEnv: null,
+      sessionIds: [],
       createdAt: new Date().toISOString(),
       body: { event: 'notify-a' },
     });
@@ -70,6 +71,6 @@ describe('omc relay', () => {
   it('flush on an empty queue exits 0 and prints the drain report with nothing sent', async () => {
     await runCli('flush');
     expect(process.exitCode).toBe(0);
-    expect(JSON.parse(logged.join('\n'))).toEqual({ sent: 0, corrupt: 0, expired: 0, refused: 0, pending: 0 });
+    expect(JSON.parse(logged.join('\n'))).toEqual({ sent: 0, corrupt: 0, expired: 0, refused: 0, offRecord: 0, pending: 0 });
   });
 });
