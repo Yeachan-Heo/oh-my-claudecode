@@ -298,10 +298,6 @@
       "class": "public"
     },
     {
-      "name": "OMC_COMPACT_MEMORY_PROMPT",
-      "class": "public"
-    },
-    {
       "name": "OMC_COMPACT_STATE",
       "class": "public"
     },

@@ -95,8 +95,8 @@ export function maskStoredSecretsIn(value, literals) {
   return value;
 }
 
-// The fields of a hook input that carry the call's own text: its input, its response (both spellings) and its error. The Jev compaction
-// state and the context-pruning excerpt read them, so they get the text with the stored secret literals masked, keys included, as the rest
+// The fields of a hook input that carry the call's own text: its input, its response (both spellings) and its error. The context-pruning
+// excerpt reads them, so it gets the text with the stored secret literals masked, keys included, as the rest
 // of the output does. Without stored secrets the input is returned as it is.
 const CALL_TEXT_FIELDS = ['tool_input', 'toolInput', 'tool_response', 'toolOutput', 'error'];
 export function maskedCallData(data, literals) {

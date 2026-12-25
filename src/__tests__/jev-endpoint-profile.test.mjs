@@ -1,6 +1,5 @@
 // Jev endpoint profiles: OMC_JEV_ENDPOINT_PROFILE picks a kind "jev" profile of the endpoint registry, OMC_JEV_FALLBACK_PROFILE takes over
 // while the shared breaker of the primary is open. The script side (scripts/lib/jev-profile.mjs, scripts/jev-resolve.mjs) and the
-// hook copy (hooks/jev-compaction.mjs) must give the same answer for the same inputs.
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,8 +8,6 @@ import { breakerSettings } from '../../scripts/lib/jev-breaker.mjs';
 import { jevEnvWithProfile, jevRegistryText, resolveJevProfile } from '../../scripts/lib/jev-profile.mjs';
 import { jevMayAsk, resolveRequest } from '../../scripts/jev-resolve.mjs';
 import { jevModeFor } from '../../scripts/lib/jev-shadow.mjs';
-import { readConfig, resolveJevProfile as hookResolveJevProfile } from '../../hooks/jev-compaction.mjs';
-import { fakeDollar } from './jev-compaction-tail-harness.mjs';
 import { parseJevConfig, parseJevCore } from '../hooks/jev/config.js';
 import { jevEnvironmentFromSettings } from '../hooks/jev/live-state.js';
 
@@ -70,10 +67,9 @@ describe('Jev profile resolution', () => {
       .toMatchObject({ endpoint: DEFAULT_ENDPOINT, key: undefined, reason: 'key_pool_ambiguous' });
   });
 
-  it('a named profile that cannot be used sends no TYPESAFE_API_KEY to the default endpoint, in the library and in the hook copy', () => {
+  it('a named profile that cannot be used sends no TYPESAFE_API_KEY to the default endpoint', () => {
     const env = { OMC_JEV_ENDPOINT_PROFILE: 'nope', TYPESAFE_API_KEY: 'tk' };
     expect(resolveJevProfile(env, REGISTRY, false)).toMatchObject({ endpoint: DEFAULT_ENDPOINT, key: undefined, reason: 'profile_missing' });
-    expect(hookResolveJevProfile(env, REGISTRY, false)).toMatchObject({ key: undefined, reason: 'profile_missing' });
   });
 
   it('the TypeScript configuration turns Jev off when a named profile cannot be used, even with TYPESAFE_API_KEY set', () => {
@@ -90,23 +86,6 @@ describe('Jev profile resolution', () => {
     expect(chosen).toMatchObject({ endpoint: 'http://127.0.0.1:9/jev', key: undefined, profile: 'loop' });
     expect(jevMayAsk(jevEnvWithProfile(env, chosen))).toBe(true);
     expect(jevMayAsk({ OMC_JEV_ENDPOINT: 'https://example.test/jev' })).toBe(false);
-  });
-
-  it('the hook copy gives the same answer as the library for the same inputs', () => {
-    const inputs = [
-      [{}, REGISTRY, false],
-      [{ OMC_JEV_ENDPOINT_PROFILE: 'fast', ...KEYS }, REGISTRY, false],
-      [{ OMC_JEV_ENDPOINT_PROFILE: 'fast', OMC_JEV_FALLBACK_PROFILE: 'slow', ...KEYS }, REGISTRY, true],
-      [{ OMC_JEV_ENDPOINT_PROFILE: 'fast', OMC_JEV_FALLBACK_PROFILE: 'slow', ...KEYS }, REGISTRY, false],
-      [{ OMC_JEV_ENDPOINT_PROFILE: 'nope' }, REGISTRY, false],
-      [{ OMC_JEV_ENDPOINT_PROFILE: 'amb', ...KEYS }, REGISTRY, false],
-      [{ OMC_JEV_FALLBACK_PROFILE: 'nope', TYPESAFE_API_KEY: 'tk' }, REGISTRY, true],
-      [{ OMC_JEV_ENDPOINT_PROFILE: 'fast', ...KEYS }, null, false],
-      [{ OMC_JEV_FALLBACK_PROFILE: 'nope', OMC_JEV_ENDPOINT_PROFILE: 'fast', ...KEYS }, REGISTRY, true],
-    ];
-    for (const [env, text, open] of inputs) {
-      expect(hookResolveJevProfile(env, text, open)).toEqual(resolveJevProfile(env, text, open));
-    }
   });
 
   it('resolveRequest posts to the chosen profile with its model and key', async () => {
@@ -159,15 +138,13 @@ describe('Jev profile refusals and gates', () => {
     },
   });
 
-  it('a profile the registry rules refuse is refused by the hook copy too, and a loopback profile takes no key', () => {
+  it('a profile the registry rules refuse is refused, and a loopback profile takes no key', () => {
     for (const name of ['plain', 'typo', 'user', 'slot', 'twice', 'nomodel', 'kind']) {
       const env = { OMC_JEV_ENDPOINT_PROFILE: name, TYPESAFE_API_KEY: 'tk', ...KEYS };
       expect(resolveJevProfile(env, BAD, false), name).toMatchObject({ endpoint: DEFAULT_ENDPOINT, key: undefined, reason: 'registry_invalid' });
-      expect(hookResolveJevProfile(env, BAD, false), name).toEqual(resolveJevProfile(env, BAD, false));
     }
     const loop = { OMC_JEV_ENDPOINT_PROFILE: 'loop', ...KEYS };
     expect(resolveJevProfile(loop, BAD, false)).toMatchObject({ endpoint: 'http://127.0.0.1:9/v1', profile: 'loop', key: undefined });
-    expect(hookResolveJevProfile(loop, BAD, false)).toEqual(resolveJevProfile(loop, BAD, false));
   });
 
   it('a broken fallback with no primary reports its reason and sends nothing to the default address', () => {
@@ -250,7 +227,7 @@ describe('Jev profile refusals and gates', () => {
     expect(sent).toHaveLength(0);
   });
 
-  it('the hook copy refuses the profile fields the scripts refuse: extraBody, reasoningEffort, batchSize and remoteOk', () => {
+  it('the registry refuses the profile fields extraBody, reasoningEffort, batchSize and remoteOk', () => {
     const REFUSED = JSON.stringify({
       profiles: {
         body: { kind: 'jev', baseUrl: 'https://example.test/v1', model: 'm', keySlots: [1], extraBody: { authorization: 'x' } },
@@ -264,105 +241,7 @@ describe('Jev profile refusals and gates', () => {
     for (const name of ['body', 'request', 'extra', 'effort', 'batch', 'remote']) {
       const env = { OMC_JEV_ENDPOINT_PROFILE: name, TYPESAFE_API_KEY: 'tk', ...KEYS };
       expect(resolveJevProfile(env, REFUSED, false), name).toMatchObject({ endpoint: DEFAULT_ENDPOINT, key: undefined, reason: 'registry_invalid' });
-      expect(hookResolveJevProfile(env, REFUSED, false), name).toEqual(resolveJevProfile(env, REFUSED, false));
     }
-  });
-
-  it('with Jev off the hook reads neither the registry nor the shared breaker', async () => {
-    const run = fakeDollar({ env: { OMC_JEV: 'off', HOME: '/home/u', OMC_JEV_ENDPOINT_PROFILE: 'fast', OMC_JEV_FALLBACK_PROFILE: 'slow', OMC_JEV_BREAKER: '1', TYPESAFE_API_KEY: 'tk', ...KEYS } });
-    run.files.set('/home/u/.config/claude-omc/endpoints.jsonc', REGISTRY);
-    const reads = [];
-    const read = run.$.fs.read;
-    run.$.fs.read = async (path) => {
-      reads.push(path);
-      return read(path);
-    };
-    expect(await readConfig(run.$)).toMatchObject({ mode: 'off' });
-    expect(reads).toEqual([]);
-  });
-
-  it('the hook reads a registry that exists but cannot be read as registry_invalid: with Jev on the key is blanked', async () => {
-    const run = fakeDollar({ env: { OMC_JEV: 'compaction:active', HOME: '/home/u', OMC_JEV_ENDPOINT_PROFILE: 'fast', TYPESAFE_API_KEY: 'tk', ...KEYS } });
-    run.files.set('/home/u/.config/claude-omc/endpoints.jsonc', REGISTRY);
-    run.$.fs.read = async () => { throw Object.assign(new Error('EISDIR'), { code: 'EISDIR' }); };
-    expect(await readConfig(run.$)).toMatchObject({ mode: 'off', key: '' });
-  });
-
-  it('with Jev off the hook does not read an unreadable registry: the mode is off', async () => {
-    const run = fakeDollar({ env: { OMC_JEV: 'off', HOME: '/home/u', OMC_JEV_ENDPOINT_PROFILE: 'fast', TYPESAFE_API_KEY: 'tk', ...KEYS } });
-    run.files.set('/home/u/.config/claude-omc/endpoints.jsonc', REGISTRY);
-    run.$.fs.read = async () => { throw Object.assign(new Error('EISDIR'), { code: 'EISDIR' }); };
-    expect(await readConfig(run.$)).toMatchObject({ mode: 'off' });
-  });
-
-  it('with Jev off from the settings env the hook reads neither the registry nor the shared breaker', async () => {
-    const run = fakeDollar({ env: { HOME: '/home/u', OMC_JEV_ENDPOINT_PROFILE: 'fast', OMC_JEV_FALLBACK_PROFILE: 'slow', OMC_JEV_BREAKER: '1', TYPESAFE_API_KEY: 'tk', ...KEYS }, settingsEnv: { OMC_JEV: 'off' } });
-    run.files.set('/home/u/.config/claude-omc/endpoints.jsonc', REGISTRY);
-    const reads = [];
-    const read = run.$.fs.read;
-    run.$.fs.read = async (path) => {
-      reads.push(path);
-      return read(path);
-    };
-    expect(await readConfig(run.$)).toMatchObject({ mode: 'off' });
-    expect(reads).toEqual([]);
-  });
-
-  it('the hook takes no fallback without a key while the primary breaker is open: the primary stays, as in the library', async () => {
-    const env = { OMC_JEV: 'compaction:active', HOME: '/home/u', OMC_JEV_FALLBACK_PROFILE: 'nokey', OMC_JEV_BREAKER: '1', OMC_JEV_BREAKER_DIR: '/srv/jev-breaker', TYPESAFE_API_KEY: 'tk' };
-    const run = fakeDollar({ env });
-    run.files.set('/home/u/.config/claude-omc/endpoints.jsonc', NO_KEY_REGISTRY);
-    const scope = breakerSettings(env, DEFAULT_ENDPOINT, 'tk').dir;
-    run.files.set(`${scope}/breaker.json`, JSON.stringify({ until: Date.now() + 60_000, reason: 'http-503', since: Date.now() }));
-    expect(await readConfig(run.$)).toMatchObject({ mode: 'active', endpoint: DEFAULT_ENDPOINT, key: 'tk' });
-  });
-
-  it('the hook reads the profile from the registry under HOME, and turns Jev off for a profile it cannot use', async () => {
-    const HOME_ENV = { OMC_JEV: 'compaction:active', HOME: '/home/u' };
-    const good = fakeDollar({ env: { ...HOME_ENV, OMC_JEV_ENDPOINT_PROFILE: 'fast', ...KEYS } });
-    good.files.set('/home/u/.config/claude-omc/endpoints.jsonc', REGISTRY);
-    expect(await readConfig(good.$)).toMatchObject({ mode: 'active', endpoint: 'http://localhost:9/fast/v1', model: 'm-fast', key: 'k2' });
-    const refused = fakeDollar({ env: { ...HOME_ENV, OMC_JEV_ENDPOINT_PROFILE: 'nope', TYPESAFE_API_KEY: 'tk' } });
-    refused.files.set('/home/u/.config/claude-omc/endpoints.jsonc', REGISTRY);
-    expect(await readConfig(refused.$)).toMatchObject({ mode: 'off', key: '' });
-    const invalid = fakeDollar({ env: { ...HOME_ENV, OMC_JEV_ENDPOINT_PROFILE: 'typo', TYPESAFE_API_KEY: 'tk' } });
-    invalid.files.set('/home/u/.config/claude-omc/endpoints.jsonc', BAD);
-    expect(await readConfig(invalid.$)).toMatchObject({ mode: 'off', key: '' });
-  });
-
-  it('the hook takes the profile name, the key slots and the registry file from the settings env when the process does not set them', async () => {
-    const settingsEnv = { OMC_JEV_ENDPOINT_PROFILE: 'fast', OMC_ENDPOINT_PROFILES_FILE: '/srv/endpoints.jsonc', OMC_ENDPOINT_KEY_1: 'k1', OMC_ENDPOINT_KEY_2: 'k2', TYPESAFE_API_KEY: 'tk' };
-    const run = fakeDollar({ env: { OMC_JEV: 'compaction:active' }, settingsEnv });
-    run.files.set('/srv/endpoints.jsonc', REGISTRY);
-    const cfg = await readConfig(run.$);
-    expect(cfg).toMatchObject({ mode: 'active', endpoint: 'http://localhost:9/fast/v1', model: 'm-fast', key: 'k2' });
-    expect(cfg.endpoint).not.toBe(DEFAULT_ENDPOINT);
-  });
-
-  it('a registry file from the settings takes the settings key slots, never the process ones', async () => {
-    const processEnv = { OMC_JEV: 'compaction:active', OMC_JEV_ENDPOINT_PROFILE: 'fast', TYPESAFE_API_KEY: 'tk', OMC_ENDPOINT_KEY_2: 'user-k2' };
-    const without = fakeDollar({ env: processEnv, settingsEnv: { OMC_ENDPOINT_PROFILES_FILE: '/srv/endpoints.jsonc' } });
-    without.files.set('/srv/endpoints.jsonc', REGISTRY);
-    expect(await readConfig(without.$)).toMatchObject({ mode: 'off', key: '' });
-    const withSlot = fakeDollar({ env: processEnv, settingsEnv: { OMC_ENDPOINT_PROFILES_FILE: '/srv/endpoints.jsonc', OMC_ENDPOINT_KEY_2: 'proj-k2' } });
-    withSlot.files.set('/srv/endpoints.jsonc', REGISTRY);
-    expect(await readConfig(withSlot.$)).toMatchObject({ mode: 'active', endpoint: 'http://localhost:9/fast/v1', key: 'proj-k2' });
-  });
-
-  it('the profile name from the settings applies when the process sets the address and the key', async () => {
-    const run = fakeDollar({ env: { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'tk-proc', OMC_JEV_ENDPOINT: 'https://proc.example/v1' }, settingsEnv: { OMC_JEV_ENDPOINT_PROFILE: 'fast', OMC_ENDPOINT_PROFILES_FILE: '/srv/endpoints.jsonc', OMC_ENDPOINT_KEY_2: 'k2' } });
-    run.files.set('/srv/endpoints.jsonc', REGISTRY);
-    expect(await readConfig(run.$)).toMatchObject({ mode: 'active', endpoint: 'http://localhost:9/fast/v1', model: 'm-fast', key: 'k2' });
-  });
-
-  it('on Windows without HOME the registry is read under USERPROFILE, never under "undefined"', async () => {
-    const env = { OMC_JEV: 'compaction:active', OS: 'Windows_NT', USERPROFILE: 'C:\\Users\\u', OMC_JEV_ENDPOINT_PROFILE: 'fast', ...KEYS };
-    const win = fakeDollar({ env });
-    win.files.set('C:/Users/u/.config/claude-omc/endpoints.jsonc', REGISTRY);
-    expect(await readConfig(win.$)).toMatchObject({ mode: 'active', endpoint: 'http://localhost:9/fast/v1', key: 'k2' });
-    const none = fakeDollar({ env: { OMC_JEV: 'compaction:active', OMC_JEV_ENDPOINT_PROFILE: 'fast', ...KEYS } });
-    none.files.set('undefined/.config/claude-omc/endpoints.jsonc', REGISTRY);
-    expect((await readConfig(none.$)).mode).toBe('off');
   });
 
   it('parseJevConfig takes the address, the model and the key of a good profile, and names a refused one', () => {

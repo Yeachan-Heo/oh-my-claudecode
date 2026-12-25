@@ -90,6 +90,8 @@ describe('group names', () => {
     expect(OPT_IN_GROUPS).toContain('homeassistant');
     expect(OPT_IN_GROUPS).toContain('channels');
     expect(OPT_IN_GROUPS).toContain('voice');
+    expect(OPT_IN_GROUPS).toContain('offload');
+    expect(OPT_IN_GROUPS).toContain('vision');
     for (const group of OPT_IN_GROUPS) {
       expect(Object.values(TOOL_CATEGORIES)).toContain(group);
       expect(SHARED_GROUP_MAP[group], group).toBe(group);

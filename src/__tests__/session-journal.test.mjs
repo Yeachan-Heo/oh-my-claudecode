@@ -13,9 +13,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { deriveCompactionEvents, foldRegistry, recordCompactionState, renderRegistry } from '../../scripts/lib/jev-compaction-state.mjs';
 import {
-  journalAgentOf, journalBlock, JOURNAL_HEADER, journalPath, NOT_USER_PREFIXES, readJournal, recordPrompt, recordToolEvent, sessionResume,
+  deriveCompactionEvents, journalAgentOf, journalBlock, JOURNAL_HEADER, journalPath, NOT_USER_PREFIXES, readJournal, recordPrompt, recordToolEvent, sessionResume,
 } from '../../scripts/lib/session-journal.mjs';
 import { buildAllTools } from '../mcp/tool-registry.js';
 import { sessionResumeTool } from '../tools/session-history-tools.js';
@@ -173,8 +172,8 @@ describe('session journal: writing', () => {
     for (let item = 4; item < 8; item += 1) expect(block).toContain(`part ${item} failed`);
   });
 
-  it('derives the registry events with the function the registry uses', () => {
-    expect(deriveCompactionEvents('post', { tool_name: 'Write', tool_input: { file_path: '/p/a.ts' } }, {})).toEqual([{ t: 'file', v: '/p/a.ts' }]);
+  it('derives the work-state events of a tool call without reading or writing a file', () => {
+    expect(deriveCompactionEvents('post', { tool_name: 'Write', tool_input: { file_path: '/p/a.ts' } })).toEqual([{ t: 'file', v: '/p/a.ts' }]);
   });
 });
 
@@ -347,14 +346,6 @@ describe('session journal: the hooks', () => {
     });
   }
 
-  // A compaction record the Jev module leaves for SessionStart: one file per event in <Jev log dir>/compaction-spool.
-  function spoolRecord(jevDir, sid, fields) {
-    mkdirSync(join(jevDir, 'compaction-spool'), { recursive: true });
-    const record = { ts: new Date().toISOString(), point: 'compaction', session_id: sid, agent_id: null, ...fields };
-    // The hook's file name: <session>--<Date.now()>-<base36>.json (hooks/jev-compaction.mjs); readSpool takes only that shape.
-    writeFileSync(join(jevDir, 'compaction-spool', `${sid}--${Date.now()}-k3m9x2q.json`), JSON.stringify(record));
-  }
-
   it('adds the block once after a compaction with the switch on', () => {
     scenario('s1', join(project, '.omc'));
     const context = sessionStart('compact', ON);
@@ -365,36 +356,6 @@ describe('session journal: the hooks', () => {
     scenario('s1', join(project, '.omc'));
     expect(sessionStart('startup', ON)).not.toContain(JOURNAL_HEADER);
     expect(sessionStart('compact', {})).not.toContain(JOURNAL_HEADER);
-  });
-
-  it('adds one work-state block when the Jev registry is on too, and the registry text only when the journal is off', () => {
-    const jev = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'test-key', OMC_JEV_LOG_DIR: join(root, 'jev') };
-    scenario('s1', join(project, '.omc'));
-    recordCompactionState('post', { session_id: 's1', tool_name: 'Write', tool_input: { file_path: '/p/a.ts' } }, jev);
-    expect(renderRegistry('s1', null, jev)).toContain('a.ts');
-    const context = sessionStart('compact', { ...ON, ...jev });
-    expect(context.split('work state from before the compaction')).toHaveLength(2);
-    expect(context).toContain(JOURNAL_HEADER);
-    expect(context).not.toContain('that the summary may have left out');
-    expect(sessionStart('compact', jev)).toContain('that the summary may have left out');
-  });
-
-  it('adds no block after a /cut: the registry rule keeps the work state out', () => {
-    const jev = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'test-key', OMC_JEV_LOG_DIR: join(root, 'jev') };
-    scenario('s1', join(project, '.omc'));
-    spoolRecord(join(root, 'jev'), 's1', { event: 'cut', result: 'cut' });
-    expect(sessionStart('compact', { ...ON, ...jev })).not.toContain(JOURNAL_HEADER);
-  });
-
-  it('names the subagent of a SessionStart with no agent by its claimed compaction record: its own block, not the main thread\'s', () => {
-    const jev = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'test-key', OMC_JEV_LOG_DIR: join(root, 'jev') };
-    promptHook(PROMPT_B, { session_id: 's1' });
-    promptHook('The subagent is checking the parser module.', { session_id: 's1', agent_id: 'a1' });
-    spoolRecord(join(root, 'jev'), 's1', { event: 'compact', result: 'fallback', agent_id: 'a1' });
-    const context = sessionStart('compact', { ...ON, ...jev });
-    expect(context.split(JOURNAL_HEADER)).toHaveLength(2);
-    expect(context).toContain('The subagent is checking the parser module.');
-    expect(context).not.toContain(PROMPT_B);
   });
 
   it('names the subagent of a SessionStart by its transcript: its own block, not the main thread\'s', () => {
@@ -507,22 +468,6 @@ describe('session journal: the hooks', () => {
     expect(toolHook('post-tool-use-failure.mjs', FAILED_TEST, ON).map((row) => row.t)).toEqual(['error']);
     const rows = toolHook('post-tool-use-failure.mjs', { ...FAILED_TEST, error: '[Request interrupted by user]', is_interrupt: true }, ON);
     expect(rows.map((row) => row.t)).toEqual(['error']);
-  });
-
-  it('the tool hooks write one row each with the Jev registry and the journal both on', () => {
-    const both = { ...ON, TYPESAFE_API_KEY: 'test-key', OMC_JEV: 'compaction:active', OMC_JEV_LOG_DIR: join(root, 'jev') };
-    toolHook('post-tool-verifier.mjs', EDIT, both);
-    expect(toolHook('post-tool-use-failure.mjs', FAILED_TEST, both).map((row) => row.t)).toEqual(['file', 'error']);
-    const registry = foldRegistry('h1', null, both);
-    expect(registry.files).toEqual(['foo.ts']);
-    expect(registry.error.text).toContain('2 tests failed');
-  });
-
-  it('adds no block after a compaction when the registry rule does not want the work state', () => {
-    const jev = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'test-key', OMC_JEV_LOG_DIR: join(root, 'jev') };
-    scenario('s1', join(project, '.omc'));
-    spoolRecord(join(root, 'jev'), 's1', { event: 'compact', result: 'jev', cascade_dropped: 0 });
-    expect(sessionStart('compact', { ...ON, ...jev })).not.toContain(JOURNAL_HEADER);
   });
 
   it('writes no row from either tool hook while the switch is off', () => {
