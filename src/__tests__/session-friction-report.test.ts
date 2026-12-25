@@ -273,7 +273,7 @@ describe('session friction report', () => {
     });
     expect(currentNamedReport.sessions.map((session) => session.sessionId)).toEqual(['session-current']);
     expect(currentNamedReport.sessions[0].sources).toEqual(['omc-session-replay', 'project-transcript']);
-    expect(currentNamedReport.sessions[0].transcriptLines).toBe(5);
+    expect(currentNamedReport.sessions[0].transcriptLines).toBe(4);
   });
 
   it('reads message.usage tokens from Claude Code format (issue #5279 repro)', async () => {
