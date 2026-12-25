@@ -102,8 +102,6 @@ function shellTokens(command) {
 const OPERAND_PREFIX = /^(?:of=|--[\w-]+=|-[A-Za-z][\w-]*:)/;
 /** The download commands: curl and wget, which write the file that an output option names. */
 const DOWNLOAD_VERBS = new Set(['curl', 'wget']);
-/** An output option of curl or wget glued to its operand: `-o<file>`, `-O<file>`, `-P<dir>`. */
-const GLUED_OUTPUT_OPTION = /^-[oOP](?=.)/;
 
 const CD_VERBS = new Set(['cd', 'chdir', 'pushd', 'set-location', 'sl']);
 /** The commands that remove, move or rename a path. The verb is the command word, so a flag such as `--rm` is not one. */
@@ -340,6 +338,12 @@ function downloadWrites(c) {
   return c.verb === 'curl' && curlWrites(c.args);
 }
 
+/** The operands of a curl or wget command's options, as the option parser reads them: `-sD<file>` has the operand `<file>`. */
+function downloadOptionValues(c) {
+  const options = c.verb === 'wget' ? downloadOptions(c.args, WGET_VALUE_LETTERS, WGET_VALUE_LONGS) : downloadOptions(c.args, CURL_VALUE_LETTERS, CURL_VALUE_LONGS);
+  return options.flatMap(({ value }) => (value === undefined ? [] : [value]));
+}
+
 /** Whether an argument names the .omc directory or a path below it, which holds the rules file and the journal. */
 function namesOmcPath(arg) {
   return /(^|[\\/])\.omc([\\/]|$)/i.test(arg) || basename(arg) === EFFECT_ACCEPT_RULES_FILE;
@@ -448,8 +452,8 @@ function shellScope(command, commands, baseDir) {
  * guard cannot read is resolved as written, so a literal journal path with a variable file name still names the journal.
  */
 function shellCandidates(command, commands, dirs, powershell) {
-  // A curl or wget output option glued to its operand (`-o.omc/x`, `-O<file>`, `-P<dir>`) names the file after the option letter.
-  const values = [...commands.flatMap((c) => c.values.map((value) => (DOWNLOAD_VERBS.has(c.verb) ? value.replace(GLUED_OUTPUT_OPTION, '') : value))), ...shellTokens(command)];
+  // The operand of each curl or wget option is read as its parser reads it, so a glued operand (`-o.omc/x`, `-sD<file>`, `-P<dir>`) names its file.
+  const values = [...commands.flatMap((c) => (DOWNLOAD_VERBS.has(c.verb) ? [...c.values, ...downloadOptionValues(c)] : c.values)), ...shellTokens(command)];
   const paths = [];
   for (const value of values) {
     const text = powershell ? value.replace(/\\/g, '/') : value;

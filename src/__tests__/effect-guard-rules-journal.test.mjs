@@ -134,6 +134,12 @@ describe('effect guard on rules file and journal writes', () => {
     }
   });
 
+  it('curl options that glue their file to the letter (-so, -c, -sD) write the journal record', () => {
+    for (const option of [`-so${journalRecord}`, `-c${journalRecord}`, `-sD${journalRecord}`]) {
+      expect(refusalOf('Bash', { command: `curl ${option} https://example.invalid/x` })).toMatch(JOURNAL_REFUSAL);
+    }
+  });
+
   it('a .NET file write cannot forge an effect journal record', () => {
     const command = `[System.IO.File]::WriteAllText('${journalRecord}', '{"forged":true}')`;
     expect(refusalOf('PowerShell', { command })).toMatch(JOURNAL_REFUSAL);
