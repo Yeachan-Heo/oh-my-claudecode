@@ -410,6 +410,16 @@ describe('auto-update reconciliation', () => {
       return true;
     });
 
+    // The active root is incomplete (one required file missing); the copy repairs it and then the file exists.
+    const incompleteFile = join(activeRoot, 'dist', 'hooks', 'skill-bridge.cjs').replace(/\\/g, '/');
+    let activeRootRepaired = false;
+    const existsBefore = mockedExistsSync.getMockImplementation()!;
+    mockedExistsSync.mockImplementation((path: Parameters<typeof existsSync>[0]) =>
+      String(path).replace(/\\/g, '/') === incompleteFile ? activeRootRepaired : existsBefore(path));
+    mockedCpSync.mockImplementation(() => {
+      activeRootRepaired = true;
+    });
+
     const result = reconcileUpdateRuntime({ verbose: false });
 
     expect(result.success).toBe(true);
@@ -891,6 +901,34 @@ describe('auto-update reconciliation', () => {
     expect(shouldBlockStandaloneUpdateInCurrentSession()).toBe(true);
   });
 
+  it('leaves a complete active plugin cache root untouched', () => {
+    const activeRoot = join(CLAUDE_CONFIG_DIR, 'plugins', 'cache', 'omc', 'oh-my-claudecode', '4.1.5');
+
+    mockedReadFileSync.mockImplementation((path: Parameters<typeof readFileSync>[0]) => {
+      const normalized = String(path).replace(/\\/g, '/');
+      if (normalized.includes('/skills/')) return readBundledSkillResource(normalized);
+      if (normalized.endsWith('/.claude-plugin/plugin.json')) {
+        return JSON.stringify({ name: 'oh-my-claudecode', commands: './commands/', skills: ['./skills/plan/'] });
+      }
+      if (normalized.includes('.omc-version.json')) {
+        return JSON.stringify({ version: '4.1.5', installedAt: '2026-02-09T00:00:00.000Z', installMethod: 'npm' });
+      }
+      if (normalized.endsWith('/plugins/installed_plugins.json')) {
+        return JSON.stringify({ plugins: { 'oh-my-claudecode': [{ installPath: activeRoot }] } });
+      }
+      return '';
+    });
+    mockedExistsSync.mockImplementation((path: Parameters<typeof existsSync>[0]) => {
+      const normalized = String(path).replace(/\\/g, '/');
+      return normalized.includes('/node_modules/') ? false : true;
+    });
+
+    const result = reconcileUpdateRuntime({ verbose: false });
+
+    expect(result.success).toBe(true);
+    expect(mockedCpSync.mock.calls.some(([, destination]) => String(destination).startsWith(activeRoot))).toBe(false);
+  });
+
   it('dedupes plugin roots and ignores missing targets during sync', () => {
     const consoleLogSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
     const activeRoot = join(CLAUDE_CONFIG_DIR, 'plugins', 'cache', 'omc', 'oh-my-claudecode', '4.1.5');
@@ -938,6 +976,16 @@ describe('auto-update reconciliation', () => {
         return false;
       }
       return true;
+    });
+
+    // The active root is incomplete (one required file missing); the stale root is absent and must be ignored.
+    const incompleteFile = join(activeRoot, 'dist', 'hooks', 'skill-bridge.cjs').replace(/\\/g, '/');
+    let activeRootRepaired = false;
+    const existsBefore = mockedExistsSync.getMockImplementation()!;
+    mockedExistsSync.mockImplementation((path: Parameters<typeof existsSync>[0]) =>
+      String(path).replace(/\\/g, '/') === incompleteFile ? activeRootRepaired : existsBefore(path));
+    mockedCpSync.mockImplementation(() => {
+      activeRootRepaired = true;
     });
 
     const result = reconcileUpdateRuntime({ verbose: false });
