@@ -2969,7 +2969,7 @@ describe('state-tools', () => {
       const written = await stateWriteTool.handler({ mode: 'ralph', active: true, session_id: sessionId, workingDirectory: TEST_DIR });
       expect(written.isError).toBeFalsy();
       const statePath = join(TEST_DIR, '.omc', 'state', 'sessions', sessionId, 'ralph-state.json');
-      expect(JSON.parse(readFileSync(statePath, 'utf8')).project_path).toBe(resolve(TEST_DIR));
+      expect(JSON.parse(readFileSync(statePath, 'utf8')).project_path).toBe(TEST_DIR);
     });
 
     it('should clear ralph stop-hook runtime artifacts with session-scoped cancel cleanup', async () => {
