@@ -127,8 +127,9 @@ export function readAutoBuildError(dbPath: string): AutoBuildError | null {
 /** Opens the store, creating the file and the schema when they do not exist. The caller closes it. */
 export function openStore(dbPath: string): Database {
   mkdirSync(dirname(dbPath), { recursive: true });
-  const { Database: DatabaseConstructor, reason } = loadSqliteEngine();
-  if (!DatabaseConstructor) throw new Error(reason ?? 'no SQLite engine with FTS5 is available');
+  // The semantic index does not use FTS5, so a better-sqlite3 build without it still opens.
+  const { Database: DatabaseConstructor, reason } = loadSqliteEngine({ requireFts5: false });
+  if (!DatabaseConstructor) throw new Error(reason ?? 'no SQLite engine is available');
   const db = new DatabaseConstructor(dbPath);
   // The busy timeout comes first: the switch to WAL takes a lock that a concurrent open may hold.
   db.pragma('busy_timeout = 5000');

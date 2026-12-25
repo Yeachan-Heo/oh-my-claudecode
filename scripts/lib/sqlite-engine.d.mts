@@ -14,7 +14,8 @@ export interface SqliteEngine {
   reason: string | null;
 }
 
-export function loadSqliteEngine(): SqliteEngine;
+/** `requireFts5: false` skips the FTS5 probe (the semantic index does not use FTS5). */
+export function loadSqliteEngine(options?: { requireFts5?: boolean }): SqliteEngine;
 
 /** The SQLite error code (`SQLITE_CORRUPT`, `SQLITE_NOTADB`, `SQLITE_BUSY`) of an error, or '' when it names none. */
 export function sqliteErrorCode(error: unknown): string;
