@@ -710,8 +710,11 @@ export function removeWorkerContainer(
   leaderCwd: string,
 ): void {
   const name = containerNameFor(teamName, workerName, leaderCwd);
-  if (!containerRuntimeOfDescriptor(descriptor, name)) return;
-  const result = spawnSync(descriptor.binary, buildContainerRemoveArgv(name), {
+  const runtime = containerRuntimeOfDescriptor(descriptor, name);
+  if (!runtime) return;
+  // The program is the host's own runtime resolution, not the path in the descriptor: the team state directory is
+  // writable inside the container, so a descriptor there can name any binary.
+  const result = spawnSync(resolveContainerRuntimeBinary(runtime), buildContainerRemoveArgv(name), {
     encoding: 'utf8',
     timeout: 30_000,
     stdio: ['ignore', 'pipe', 'pipe'],

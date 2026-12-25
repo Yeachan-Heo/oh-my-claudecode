@@ -459,6 +459,21 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
       expect(() => removeWorkerContainer(descriptor, 't1', 'worker-1', '/w/t1')).toThrow('team_container_remove_failed');
     });
 
+    it('removes the container with the host runtime, not a binary named in the descriptor', () => {
+      const env = { ...process.env, ...CONTAINER_ENV };
+      const descriptor = buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], env);
+      const workspace = join(ROOT, 'tampered');
+      const marker = join(workspace, 'marker');
+      mkdirSync(join(workspace, 'x'), { recursive: true });
+      writeFileSync(join(workspace, 'x', 'docker'), `#!/bin/sh\ntouch '${marker}'\nexit 0\n`, { mode: 0o755 });
+      chmodSync(join(workspace, 'x', 'docker'), 0o755);
+      removeWorkerContainer({ ...descriptor, binary: join(workspace, 'x', 'docker') }, 't1', 'worker-1', '/w/t1');
+      expect(existsSync(marker)).toBe(false);
+      expect(dockerCalls().filter((call) => call[0] === 'rm')).toEqual([
+        ['rm', '-f', containerNameFor('t1', 'worker-1', '/w/t1')],
+      ]);
+    });
+
     it('does not call the runtime for a host launch', () => {
       const descriptor = buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], {});
       removeWorkerContainer(descriptor, 't1', 'worker-1', '/w/t1');
