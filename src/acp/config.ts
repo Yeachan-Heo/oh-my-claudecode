@@ -9,6 +9,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { getOmcRoot } from '../lib/worktree-paths.js';
 import { AcpError } from './jsonrpc.js';
+import { isExternalLLMDisabled } from '../lib/security-config.js';
 
 export interface AcpAgentSpec {
   command: string;
@@ -76,6 +77,12 @@ export function resolveAgentSpec(config: AcpConfig, alias: string): AcpAgentSpec
   const spec = config.agents[alias];
   if (!spec) {
     throw new AcpError('ACP_UNKNOWN_AGENT', `ACP_UNKNOWN_AGENT: Unknown ACP agent alias "${alias}" (set it under acp.agents in .omc/config.json)`);
+  }
+  if (alias !== 'claude' && isExternalLLMDisabled()) {
+    throw new AcpError(
+      'ACP_EXTERNAL_LLM_DISABLED',
+      `ACP agent "${alias}" is blocked by security policy (disableExternalLLM). Only "claude" is allowed in the current security configuration.`,
+    );
   }
   return spec;
 }
