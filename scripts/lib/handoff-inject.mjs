@@ -1,4 +1,5 @@
-// On-request session handoff (on by default; OMC_HANDOFF=0 turns it off). A successful Write or Edit of the handoff file records a marker in the
+// On-request session handoff (on by default; OMC_HANDOFF=0 turns it off). A successful Write or Edit of the handoff file, which is HANDOFF.md
+// directly in the session's working directory, records a marker in the
 // state root (state/handoff-pending.json): the file path, the sha256 of its content, the time, the source session, the host
 // process and the boot id. A later SessionStart with source "clear" in the same host process injects the file once, when the
 // marker is under 60 minutes old, the file is unchanged and the host and boot match. The injection is claimed by a takeover
@@ -7,7 +8,7 @@
 // The host process is OMC_SESSION_OWNER_PID (set by scripts/run.cjs to the host), or the parent process when it is not set.
 import { createHash } from 'crypto';
 import { appendFileSync, mkdirSync, readFileSync } from 'fs';
-import { isAbsolute, join } from 'path';
+import { dirname, isAbsolute, join, resolve } from 'path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { isHandoffFileName, takeoverMarker } from './jev-handoff.mjs';
 
@@ -56,7 +57,9 @@ function readMarker(markerPath) {
 // The PostToolUse side: a successful write of the handoff file records the marker. Returns true when it was recorded.
 export function recordHandoffWrite(omcRoot, { sessionId, directory, filePath, env = process.env, parentPid = process.ppid }) {
   if (!handoffEnabled(env) || !sessionId || !isHandoffFileName(filePath, env)) return false;
-  const path = isAbsolute(filePath) ? filePath : join(directory, filePath);
+  const path = resolve(directory, filePath);
+  // Only the handoff file of the working directory. A HANDOFF.md in a subdirectory (project docs) is never recorded or claimed.
+  if (dirname(path) !== resolve(directory)) return false;
   let content;
   try {
     content = readFileSync(path);
@@ -107,7 +110,7 @@ export function prepareHandoffClaim(omcRoot, directory, data) {
   const marker = readMarker(markerPath);
   // The marker is state, not input: only the handoff file itself can be appended to, never another path it names.
   if (!marker || typeof marker.path !== 'string' || !isAbsolute(marker.path) || marker.claimed_by) return null;
-  if (!isHandoffFileName(marker.path, env)) return null;
+  if (!isHandoffFileName(marker.path, env) || dirname(marker.path) !== resolve(directory)) return null;
   const age = Date.now() - Date.parse(marker.created_at);
   if (!Number.isFinite(age) || age < 0 || age > CLAIM_MAX_AGE_MS) return null;
   const host = hostIdentity(env, process.ppid);
