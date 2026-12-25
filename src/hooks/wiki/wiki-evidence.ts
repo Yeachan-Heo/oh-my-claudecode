@@ -240,6 +240,30 @@ export function evidenceState(root: string, descriptor: EvidenceDescriptor): Evi
   return { state: hash === descriptor.sha256 ? 'ok' : 'drift' };
 }
 
+/** Re-hash one drifted file and refresh its copy. Throws when the file or the copy folder resolves outside the wiki. */
+function refreshEvidence(root: string, descriptor: EvidenceDescriptor): void {
+  const file = projectFile(root, descriptor.path);
+  // Only a file that keeps a copy is read into memory, and only within the copy cap; any other file is hashed in chunks.
+  const bytes = descriptor.copied !== undefined && statSync(file).size <= MAX_COPY_BYTES ? readFileSync(file) : null;
+  const next: EvidenceDescriptor = {
+    ...descriptor,
+    sha256: bytes ? sha256Hex(bytes) : hashFileSync(file),
+    reconciledAt: new Date().toISOString(),
+  };
+  if (descriptor.copied !== undefined) {
+    const copyPath = join(evidenceDir(root), descriptor.copied);
+    assertCopyFolderInWiki(root, dirname(copyPath));
+    if (bytes && bytes.length <= MAX_COPY_BYTES) {
+      mkdirSync(dirname(copyPath), { recursive: true });
+      atomicWriteFileSync(copyPath, bytes);
+    } else {
+      rmSync(copyPath, { force: true });
+      delete next.copied;
+    }
+  }
+  writeDescriptorUnsafe(root, next);
+}
+
 /**
  * List the file evidence that drifted or went missing. Without dryRun the stored hash of a drifted file is
  * replaced by the current one, and its copy is refreshed (or removed when the file is now over MAX_COPY_BYTES).
@@ -248,32 +272,22 @@ export function reconcileEvidence(root: string, dryRun: boolean): EvidenceReconc
   return withWikiLock(root, () => {
     const entries: EvidenceReconcileEntry[] = [];
     for (const descriptor of listEvidence(root)) {
-      const { state } = evidenceState(root, descriptor);
-      if ((state !== 'drift' && state !== 'missing') || descriptor.path === undefined) continue;
-      if (dryRun || state === 'missing') {
+      if (descriptor.path === undefined) continue;
+      // A descriptor whose file or copy folder resolves outside the wiki fails alone: it is listed as not updated and the rest still reconcile.
+      let state: EvidenceReconcileEntry['state'] = 'drift';
+      try {
+        const current = evidenceState(root, descriptor).state;
+        if (current !== 'drift' && current !== 'missing') continue;
+        state = current;
+        if (dryRun || state === 'missing') {
+          entries.push({ id: descriptor.id, path: descriptor.path, state, updated: false });
+          continue;
+        }
+        refreshEvidence(root, descriptor);
+      } catch {
         entries.push({ id: descriptor.id, path: descriptor.path, state, updated: false });
         continue;
       }
-      const file = projectFile(root, descriptor.path);
-      // Only a file that keeps a copy is read into memory, and only within the copy cap; any other file is hashed in chunks.
-      const bytes = descriptor.copied !== undefined && statSync(file).size <= MAX_COPY_BYTES ? readFileSync(file) : null;
-      const next: EvidenceDescriptor = {
-        ...descriptor,
-        sha256: bytes ? sha256Hex(bytes) : hashFileSync(file),
-        reconciledAt: new Date().toISOString(),
-      };
-      if (descriptor.copied !== undefined) {
-        const copyPath = join(evidenceDir(root), descriptor.copied);
-        assertCopyFolderInWiki(root, dirname(copyPath));
-        if (bytes && bytes.length <= MAX_COPY_BYTES) {
-          mkdirSync(dirname(copyPath), { recursive: true });
-          atomicWriteFileSync(copyPath, bytes);
-        } else {
-          rmSync(copyPath, { force: true });
-          delete next.copied;
-        }
-      }
-      writeDescriptorUnsafe(root, next);
       entries.push({ id: descriptor.id, path: descriptor.path, state, updated: true });
     }
     return entries;
