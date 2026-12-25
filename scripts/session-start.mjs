@@ -75,6 +75,7 @@ import { explicitMode, resolveMode } from './lib/memory-modes.mjs';
 import { SEMANTIC_INDEX_BUILD_FLAG, startSemanticIndexBuild } from './lib/semantic-index-start.mjs';
 import { spendAlertMessage } from './lib/spend-alert.mjs';
 import { batchDeliver } from './lib/batch-deliver.mjs';
+import { ensureNonInteractiveEnv } from './lib/non-interactive-env.mjs';
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
 const REFRESH_UPDATE_CACHE_FLAG = '--refresh-update-cache';
@@ -2423,6 +2424,7 @@ async function main() {
   // The runner kills the hook at its inner budget (SESSION_START_INNER_MS), not at the hooks.json limit, so the deadline follows it.
   const sessionStartDeadline = Date.now() + Math.max(0, SESSION_START_INNER_MS - performance.now());
   try {
+    ensureNonInteractiveEnv(process.env.CLAUDE_ENV_FILE);
     contextText = await loadContextText();
     envelopeText = await loadEnvelope();
     const input = await readStdin();
