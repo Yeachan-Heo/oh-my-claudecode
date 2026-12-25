@@ -276,7 +276,23 @@ function commandsOf(command, powershell) {
 /** The curl short options that take a value: the rest of a cluster after one is its value, so `-XDELETE` is -X with DELETE. */
 const CURL_VALUE_LETTERS = new Set('AbcCdDeEFHKmoPQrtTuUwxXyYz');
 /** The curl long options that take a value, after `=` or in the next word. */
-const CURL_VALUE_LONGS = new Set(['--output', '--output-dir', '--cookie-jar', '--dump-header', '--stderr', '--trace', '--trace-ascii']);
+const CURL_VALUE_LONGS = new Set([
+  '--output',
+  '--output-dir',
+  '--cookie-jar',
+  '--dump-header',
+  '--stderr',
+  '--trace',
+  '--trace-ascii',
+  '--user-agent',
+  '--connect-timeout',
+  '--max-time',
+  '--retry',
+  '--referer',
+  '--cacert',
+  '--cert',
+  '--key',
+]);
 /** The curl options that save their value as a file; `-` is stdout, not a file. */
 const CURL_FILE_OPTIONS = new Set(['o', 'c', 'D', '--output', '--cookie-jar', '--dump-header', '--stderr', '--trace', '--trace-ascii']);
 /** The curl options that save a file under its remote name: -O, --remote-name and --remote-name-all. */
@@ -321,12 +337,12 @@ function curlWrites(args) {
 }
 
 /**
- * Whether a wget run writes a file: a log, cookie file or WARC archive always does. Otherwise it saves one unless it only checks the URL
+ * Whether a wget run writes a file: a log, cookie file or WARC archive does, unless it names `-` or `/dev/null`. Otherwise it saves one unless it only checks the URL
  * (`--spider`) or its last output document is stdout (`-O-`, `-qO-`, `-O -`, `--output-document=-`).
  */
 function wgetWrites(args) {
   const options = downloadOptions(args, WGET_VALUE_LETTERS, WGET_VALUE_LONGS);
-  if (options.some(({ name }) => WGET_LOG_OPTIONS.has(name))) return true;
+  if (options.some(({ name, value }) => WGET_LOG_OPTIONS.has(name) && value !== '-' && value !== '/dev/null')) return true;
   if (options.some(({ name }) => name === '--spider')) return false;
   const document = options.filter(({ name }) => name === 'O' || name === '--output-document').at(-1);
   return document === undefined || document.value !== '-';
@@ -356,8 +372,26 @@ function namesOmcPath(arg) {
 function gitRestores(c) {
   if (c.verb !== 'git') return false;
   const sub = gitSubcommand(c);
-  if (sub === 'restore') return !c.args.some((arg) => arg === '--staged' || arg === '-S') || c.args.some((arg) => arg === '--worktree' || arg === '-W');
+  if (sub === 'restore') return c.args.some((arg) => gitOptionIs(arg, '--worktree', 'W')) || !c.args.some((arg) => gitOptionIs(arg, '--staged', 'S'));
   return sub === 'checkout' && (c.args.includes('--') || c.args.slice(gitSubcommandIndex(c) + 1).some(namesOmcPath));
+}
+
+/**
+ * Whether a git option is the long option `longName`, or an unambiguous prefix of it as git reads it (at least three characters), or a
+ * short cluster that holds `letter` (`-qW` holds W).
+ */
+function gitOptionIs(arg, longName, letter) {
+  if (arg.startsWith('--')) {
+    const name = arg.split('=')[0];
+    return name.length >= 3 && longName.startsWith(name);
+  }
+  return /^-[^-]/.test(arg) && arg.includes(letter);
+}
+
+/** Whether a git option reads its pathspecs from a file (`--pathspec-from-file`, or a prefix of it), so the guard cannot read them. */
+function readsPathspecFile(arg) {
+  const name = arg.split('=')[0];
+  return arg.startsWith('--') && name.length >= 3 && '--pathspec-from-file'.startsWith(name);
 }
 
 /** The pathspecs of a git command: its words after the subcommand, without options and the `--` separator. */
@@ -673,14 +707,15 @@ function leavesJournalRootsAlone(c, dirs, effectsDir) {
     }),
   );
   // A git restore may not name a journal root, a record below the journal, or a directory that holds a root (`git restore .`).
-  const restoresClear = !gitRestores(c) || gitPathspecs(c).every((value) =>
+  // A magic pathspec (`:/`) or a pathspec file reaches the roots whatever it names, so a restore that uses one is not clear.
+  const restoresClear = !gitRestores(c) || (!c.args.some(readsPathspecFile) && gitPathspecs(c).every((value) => !value.startsWith(':') &&
     dirs.every((dir) => {
       const text = readWord(value, dir);
       if (text === undefined) return !STATE_TEXT.test(value);
       const target = resolve(dir, text);
       return !roots.has(target) && !isWithin(effects, target) && ![...roots].some((root) => isWithin(target, root));
     }),
-  );
+  ));
   return movedOrWritten && restoresClear;
 }
 

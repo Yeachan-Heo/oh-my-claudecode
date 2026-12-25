@@ -134,6 +134,30 @@ describe('effect guard on rules file and journal writes', () => {
     }
   });
 
+  it('git restore with -qW or an abbreviated --worktree restores the work tree, so a journal record is refused', () => {
+    expect(refusalOf('Bash', { command: `git restore --staged -qW ${journalRecord}` })).toMatch(JOURNAL_REFUSAL);
+    expect(refusalOf('Bash', { command: `git restore --staged --worktr ${journalRecord}` })).toMatch(JOURNAL_REFUSAL);
+  });
+
+  it('a magic pathspec or a pathspec file reaches the roots, so a restore beside a read of .omc is refused without effect state', () => {
+    const pathspecBase = join(base, 'bare-pathspec');
+    const pathspecOmc = join(pathspecBase, '.omc');
+    mkdirSync(pathspecOmc, { recursive: true });
+    const pathspecRefusal = (command) => evaluateEffectGuard('Bash', { command }, pathspecOmc, pathspecBase)?.reason ?? '';
+    expect(pathspecRefusal('git restore :/ && ls .omc')).toMatch(JOURNAL_REFUSAL);
+    expect(pathspecRefusal('cd .omc/state && git restore :/')).toMatch(JOURNAL_REFUSAL);
+    expect(pathspecRefusal('git restore --pathspec-from-file=list.txt && ls .omc')).toMatch(JOURNAL_REFUSAL);
+  });
+
+  it('curl --user-agent takes a dash-led value, so the -o after it is still read as a write', () => {
+    expect(refusalOf('Bash', { command: `curl --user-agent -x -o ${journalRecord} https://example.invalid/x` })).toMatch(JOURNAL_REFUSAL);
+  });
+
+  it('wget -o to - or /dev/null writes no file, so a read of the journal beside it passes', () => {
+    expect(refusalOf('Bash', { command: 'wget -qO- -o /dev/null https://example.invalid/x.json && ls .omc/state' })).toBe('');
+    expect(refusalOf('Bash', { command: 'wget -qO- -o - https://example.invalid/x.json && ls .omc/state' })).toBe('');
+  });
+
   it('curl options that glue their file to the letter (-so, -c, -sD) write the journal record', () => {
     for (const option of [`-so${journalRecord}`, `-c${journalRecord}`, `-sD${journalRecord}`]) {
       expect(refusalOf('Bash', { command: `curl ${option} https://example.invalid/x` })).toMatch(JOURNAL_REFUSAL);
