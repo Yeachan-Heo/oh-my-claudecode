@@ -264,7 +264,7 @@ describe('msgraph source, end to end on fakes', () => {
   it('takes the next reminder after a transient renewal failure and renews on it: 503, then 200', async () => {
     renewalStatuses = [503, 200];
     const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
-    const { received } = await startSource();
+    const { received, client } = await startSource();
     const port = Number(process.env.OMC_MSGRAPH_PORT);
     await waitForListener(port);
     const reminder = {
@@ -280,6 +280,9 @@ describe('msgraph source, end to end on fakes', () => {
     };
     expect(await postBody(port, reminder)).toBe(202);
     await waitFor(() => received.length === 2);
+    // Acknowledge the lifecycle event: the persistent channel store drops a repeated id while it is still pending.
+    const ack = await client.callTool({ name: 'channel_ack', arguments: { event_id: 'msgraph:lc-2' } });
+    expect(JSON.stringify(ack)).toContain('acknowledged');
     // The renewal failed with 503 and its id was forgotten, so Graph's next reminder is not a repeat.
     expect(await postBody(port, reminder)).toBe(202);
     await waitFor(() => received.length === 3);
