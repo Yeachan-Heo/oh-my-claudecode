@@ -27,7 +27,7 @@ describe("self-improve worktree, merge and trust doc-lint", () => {
 
   it(`${SKILL_PATH}: records the pre-merge SHA in the improve worktree`, () => {
     expect(SKILL).toContain("Non-null `pre_merge_sha`: `git -C {repo_path}/worktrees/{owner}_improve reset --hard {pre_merge_sha}`");
-    expect(SKILL).toContain("runs only if `git -C {repo_path} worktree list --porcelain` lists exactly the path `{repo_path}/worktrees/{owner}_improve`");
+    expect(SKILL).toContain("runs only if `git -C {repo_path}/worktrees/{owner}_improve rev-parse --show-toplevel` gives exactly what `cd {repo_path}/worktrees/{owner}_improve && pwd -P` gives");
     expect(SKILL).toContain("run no git command in that directory and stop with a message to the user");
     expect(SKILL).toContain("worktrees/{session_id}_improve");
     expect(SKILL).toContain("pre_merge_sha=$(git -C {improve_wt} rev-parse HEAD)");
@@ -65,7 +65,8 @@ describe("self-improve worktree, merge and trust doc-lint", () => {
     expect(check).toBeLessThan(apply);
     expect(apply).toBeLessThan(reset);
     expect(SKILL).toContain("`improve_wt` from state is not trusted");
-    expect(SKILL).toContain("git -C {repo_path} worktree list --porcelain");
+    expect(SKILL).toContain("rev-parse --show-toplevel");
+    expect(SKILL).not.toContain("worktree list --porcelain");
   });
 
   it(`${SKILL_PATH}: takes the session id from the host, with a Bash fallback`, () => {

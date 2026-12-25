@@ -158,7 +158,8 @@ check_sealed_files() {
         return 0
     fi
 
-    has_sealed=$(jq -r 'if (.sealed_files | type) == "array" and (.sealed_files | length) > 0 then "yes" else "no" end' "${SETTINGS}" 2>/dev/null || echo "no")
+    require_jq
+    has_sealed=$(jq -r 'if (.sealed_files | type) == "array" and (.sealed_files | length) > 0 then "yes" else "no" end' "${SETTINGS}") || { err "cannot read sealed_files from ${SETTINGS}"; exit 1; }
 
     if [[ "${has_sealed}" != "yes" ]]; then
         ok "No sealed files configured — skipping."
@@ -174,7 +175,8 @@ check_sealed_files() {
 
     # Baseline: an explicit --base (verified); else HEAD without --worktree. With --worktree: the merge-base with the
     # first improve/* branch, or the root commit when there is none. A repo without commits uses the empty tree.
-    local base_commit empty_tree="4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+    local base_commit empty_tree
+    empty_tree=$(git -C "${top}" hash-object -t tree /dev/null) || { err "git hash-object failed in ${top}"; exit 1; }
     if [[ -n "${BASE_SHA}" ]]; then
         base_commit="${BASE_SHA}"
         git -C "${top}" rev-parse --verify -q "${base_commit}^{commit}" >/dev/null || { err "--base is not a commit: ${base_commit}"; exit 1; }
@@ -199,7 +201,7 @@ check_sealed_files() {
     # Non-string entries cannot be matched; stop instead of silently skipping them (jq would fail inside
     # the process substitution below, where set -e cannot see it).
     local bad_entries
-    bad_entries=$(jq -r '.sealed_files | to_entries[] | select(.value | type != "string") | .key' "${SETTINGS}" 2>/dev/null || true)
+    bad_entries=$(jq -r '.sealed_files | to_entries[] | select(.value | type != "string") | .key' "${SETTINGS}") || { err "cannot read sealed_files from ${SETTINGS}"; exit 1; }
     if [[ -n "${bad_entries}" ]]; then
         err "sealed_files entries must be strings; non-string at index (0-based): ${bad_entries//$'\n'/, }"
         exit 1
