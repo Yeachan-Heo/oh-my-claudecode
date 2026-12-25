@@ -7,6 +7,7 @@ import {
   discordInboundFiles,
   mediaLimitBytes,
   renderInboundParts,
+  safeFileName,
   slackInboundFiles,
   type InboundFile,
 } from "../inbound-media.js";
@@ -157,7 +158,69 @@ describe("discordInboundFiles", () => {
   });
 });
 
+describe("safeFileName", () => {
+  it("keeps the extension when a long name is clipped to 120 characters", () => {
+    const name = safeFileName(`${"a".repeat(200)}.pdf`);
+    expect(name.length).toBe(120);
+    expect(name.endsWith(".pdf")).toBe(true);
+  });
+
+  it("cuts a long extension, so the name never runs past 120 characters", () => {
+    const name = safeFileName(`a.${"e".repeat(200)}`);
+    expect(name.length).toBeLessThanOrEqual(120);
+    expect(name.startsWith("a.")).toBe(true);
+  });
+
+  it("prefixes Windows device names, with or without an extension", () => {
+    expect(safeFileName("CON")).toBe("_CON");
+    expect(safeFileName("nul.txt")).toBe("_nul.txt");
+    expect(safeFileName("COM1.log")).toBe("_COM1.log");
+    expect(safeFileName("CONSOLE.txt")).toBe("CONSOLE.txt");
+  });
+});
+
 describe("slackInboundFiles", () => {
+  it("stops reading a body that runs past maxBytes when the size is not declared", async () => {
+    let pulls = 0;
+    const endless = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulls += 1;
+        controller.enqueue(new Uint8Array(1024 * 1024));
+      },
+    });
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(endless)));
+    const mapped = slackInboundFiles(
+      [{ id: "F9", name: "big.bin", url_private_download: "https://files.slack.com/big.bin" }],
+      "xoxb-test",
+    );
+
+    await expect(mapped[0].download("/unused/big.bin", 2 * MB)).rejects.toThrow("larger than the limit");
+    expect(pulls).toBeLessThan(10);
+  });
+
+  it("sends the bot token only to Slack file hosts; a URL off Slack makes no request", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response(null, { status: 302, headers: { location: "https://evil.example/x.txt" } }))
+      .mockResolvedValueOnce(new Response(null, { status: 404 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const mapped = slackInboundFiles(
+      [
+        { id: "F1", name: "external.txt", url_private_download: "https://example.com/external.txt" },
+        { id: "F2", name: "moved.txt", url_private_download: "https://files.slack.com/moved.txt" },
+      ],
+      "xoxb-test",
+    );
+
+    await expect(mapped[0].download("/unused/external.txt", 20 * MB)).rejects.toThrow("not a Slack file URL");
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    await expect(mapped[1].download("/unused/moved.txt", 20 * MB)).rejects.toThrow("HTTP 404");
+    expect(fetchMock.mock.calls[0][1]?.headers).toEqual({ Authorization: "Bearer xoxb-test" });
+    expect(fetchMock.mock.calls[1][0]).toBe("https://evil.example/x.txt");
+    expect(fetchMock.mock.calls[1][1]?.headers).toEqual({});
+  });
+
   it("downloads Slack files with the bot token and maps every one of them", async () => {
     const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => new Response(Buffer.from("SLACK")));
     vi.stubGlobal("fetch", fetchMock);
