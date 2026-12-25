@@ -409,29 +409,70 @@ function isShippedStandaloneHookPayload(targetPath: string, filename: string, lo
 }
 
 /**
+ * Basenames of OMC's CLI and hook scripts. Matched exactly: as the executable when it runs with no arguments, or as the
+ * script an interpreter runs from OMC's hooks directory. A fragment such as "omc" inside my-omc-guard.mjs does not
+ * match, and neither does a folder such as the "omc" in `git -C ~/dev/omc pull`.
+ */
+const OMC_LEGACY_COMMAND_NAMES = new Set([
+  'omc',
+  'omc-tool',
+  'omc-hook.mjs',
+  'omc-hook.sh',
+  'omc-detector.sh',
+  'omc-pre-tool-use.mjs',
+]);
+
+/** Interpreters whose first argument is the script that runs, e.g. `node <script>`. */
+const COMMAND_INTERPRETERS = new Set(['node', 'node.exe', 'bun', 'deno', 'bash', 'sh', 'zsh']);
+
+function lastPathSegment(path: string): string {
+  return path.split(/[\\/]/).pop() ?? '';
+}
+
+/**
+ * Basenames that name a lowercase command: a bare executable (`/usr/local/bin/omc`), and the script an interpreter runs
+ * when that script sits in a Claude config hooks directory. An executable with arguments (`omc hud`) is a user's own CLI
+ * call and names nothing.
+ */
+function commandNameSegments(lowerCommand: string, inHooksDir: boolean): string[] {
+  const [executable, ...args] = lowerCommand
+    .split(/\s+/)
+    .map(token => token.replace(/["']/g, ''))
+    .filter(token => token.length > 0);
+  if (!executable) return [];
+  const executableName = lastPathSegment(executable);
+  const names = args.length === 0 ? [executableName] : [];
+  const script = args.find(arg => !arg.startsWith('-'));
+  if (inHooksDir && COMMAND_INTERPRETERS.has(executableName) && script) {
+    names.push(lastPathSegment(script));
+  }
+  return names;
+}
+
+/**
  * Detect whether a hook command belongs to oh-my-claudecode.
  *
  * Recognition strategy (any match is sufficient):
- * 1. Command path contains "omc" as a path/word segment (e.g. `omc-hook.mjs`, `/omc/`)
- * 2. Command path contains "oh-my-claudecode"
- * 3. Command references a known OMC hook filename inside .claude/hooks/
+ * 1. Command path contains "oh-my-claudecode"
+ * 2. Command references a known OMC hook filename inside .claude/hooks/
  *
  * @param command - The hook command string
  * @returns true if the command belongs to OMC
  */
 export function isOmcHook(command: string): boolean {
   const lowerCommand = command.toLowerCase();
-  // Match "omc" as a path segment or word boundary
-  // Matches: /omc/, /omc-, omc/, -omc, _omc, omc_
-  const omcPattern = /(?:^|[\/\\_-])omc(?:$|[\/\\_-])/;
+  // A bare "omc" fragment (a folder or a file name such as my-omc-guard.mjs) proves nothing, so it is not matched.
   const fullNamePattern = /oh-my-claudecode/;
-  if (omcPattern.test(lowerCommand) || fullNamePattern.test(lowerCommand)) {
+  if (fullNamePattern.test(lowerCommand)) {
     return true;
   }
   // Check for known OMC hook filenames in a Claude config hooks directory.
   const containsHooksDir = isClaudeHooksDirCommand(lowerCommand);
   const hookFilenameMatch = lowerCommand.match(/([a-z0-9-]+\.mjs)(?:$|["'\s])/);
   if (containsHooksDir && hookFilenameMatch && OMC_HOOK_FILENAMES.has(hookFilenameMatch[1])) {
+    return true;
+  }
+  if (commandNameSegments(lowerCommand, containsHooksDir).some(name => OMC_LEGACY_COMMAND_NAMES.has(name))) {
     return true;
   }
   return isShippedOmcHookPayloadCommand(command);
@@ -452,16 +493,15 @@ function isShippedOmcHookPayloadCommand(command: string): boolean {
 }
 
 /**
- * True when a hook command points into a Claude config hooks directory: the
- * resolved HOOKS_DIR, or a `claude*` config directory such as `.claude` or
- * `${CLAUDE_CONFIG_DIR:-$HOME/.claude}`. A bare `hooks/` segment is not enough,
- * so a project's own hooks/ directory is not taken for OMC's.
- * Handles both Unix and Windows separators.
+ * True when a hook command points into the Claude config hooks directory: the resolved HOOKS_DIR, or one of the literal
+ * forms the installer writes for the default directory (`~/.claude`, `$HOME/.claude`, `%USERPROFILE%\\.claude`,
+ * `${CLAUDE_CONFIG_DIR:-$HOME/.claude}`). Another directory, such as a foreign `hooks/` or a `claude*` profile, is not
+ * taken for OMC's even when the filename matches. Handles both Unix and Windows separators.
  */
 function isClaudeHooksDirCommand(lowerCommand: string): boolean {
   const forwardCommand = lowerCommand.replace(/\\/g, '/');
   return forwardCommand.includes(normalizePath(HOOKS_DIR).toLowerCase())
-    || /claude[^/]*\/hooks\//.test(forwardCommand);
+    || /(?:~|\$home|%userprofile%)\/\.claude\/hooks\/|\$\{claude_config_dir:-(?:~|\$home)\/\.claude\}\/hooks\//.test(forwardCommand);
 }
 
 function isStandaloneOmcHookCommand(command: string): boolean {
@@ -590,7 +630,7 @@ export function isProjectScopedPlugin(): boolean {
 }
 
 export type HookEntry = { type: string; command: string };
-export type HookGroup = { hooks: HookEntry[] };
+export type HookGroup = { matcher?: string; hooks: HookEntry[] };
 
 type SettingsHookEntry = { type?: unknown; command?: unknown; [key: string]: unknown };
 type SettingsHookGroup = { hooks?: unknown; [key: string]: unknown };
@@ -952,7 +992,6 @@ import { join, relative, resolve, isAbsolute, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 const PACKAGE_ROOT = ${JSON.stringify(identity.root)};
 const EXPECTED_PACKAGE_NAME = ${JSON.stringify(identity.name)};
-const EXPECTED_PACKAGE_VERSION = ${JSON.stringify(identity.version)};
 const PACKAGE_JSON = join(PACKAGE_ROOT, 'package.json');
 const HELPER_PATH = join(PACKAGE_ROOT, 'scripts', 'lib', 'state-lock.mjs');
 function samePath(left, right) {
@@ -966,7 +1005,7 @@ function validatePackageOwnedHelper() {
   if (isAbsolute(helperRelative) || helperRelative === '..' || helperRelative.startsWith('..' + sep)) throw new Error('OMC state-lock bridge helper escapes package root');
   let manifest;
   try { manifest = JSON.parse(readFileSync(PACKAGE_JSON, 'utf8')); } catch { throw new Error('OMC state-lock bridge package manifest is invalid'); }
-  if (!manifest || manifest.name !== EXPECTED_PACKAGE_NAME || manifest.version !== EXPECTED_PACKAGE_VERSION) throw new Error('OMC state-lock bridge package identity mismatch');
+  if (!manifest || manifest.name !== EXPECTED_PACKAGE_NAME) throw new Error('OMC state-lock bridge package identity mismatch');
 }
 validatePackageOwnedHelper();
 const canonical = await import(pathToFileURL(HELPER_PATH).href);
@@ -1895,7 +1934,18 @@ function isCacheInstalledPluginRoot(root: string): boolean {
   return canonicalRoot === canonicalCacheBase || canonicalRoot.startsWith(`${canonicalCacheBase}/`);
 }
 
-function resolveBestPluginSyncSource(targetRoots: string[]): { sourceRoot: string | null; errors: string[] } {
+function readPluginPayloadVersion(root: string): string | null {
+  try {
+    const version = (JSON.parse(readFileSync(join(root, 'package.json'), 'utf-8')) as { version?: unknown }).version;
+    if (typeof version === 'string' && isComparableVersion(version)) return version;
+  } catch {
+    // An incomplete cache install has no package.json; its version directory still names the release.
+  }
+  const dirName = basename(root);
+  return /^\d+\.\d+\.\d+/.test(dirName) ? dirName : null;
+}
+
+function resolveBestPluginSyncSource(targetRoots: string[], targetVersion: string | null): { sourceRoot: string | null; errors: string[] } {
   const excludedRoots = new Set(targetRoots.map(normalizePath));
   const excludedCanonicalRoots = new Set(targetRoots.map(canonicalizeExistingPath));
   const seen = new Set<string>();
@@ -1910,6 +1960,7 @@ function resolveBestPluginSyncSource(targetRoots: string[]): { sourceRoot: strin
   const errors: string[] = [];
   let bestScore = -1;
   let bestOrder = Number.POSITIVE_INFINITY;
+  let bestSameVersion = false;
 
   for (const [order, candidate] of candidates.entries()) {
     const normalizedCandidate = normalizePath(candidate);
@@ -1931,15 +1982,25 @@ function resolveBestPluginSyncSource(targetRoots: string[]): { sourceRoot: strin
       continue;
     }
 
+    // A source of the repaired root's own version wins. A source of another known version is used only when it is newer than the repaired root, so a repair never downgrades it. A source or root with an unknown version is not version-gated.
+    const candidateVersion = readPluginPayloadVersion(candidate);
+    const sameVersion = targetVersion !== null && candidateVersion === targetVersion;
+    if (!sameVersion && isComparableVersion(targetVersion) && isComparableVersion(candidateVersion) && compareVersions(candidateVersion, targetVersion) <= 0) {
+      continue;
+    }
     const score = countPluginSyncPayloadEntries(candidate);
     if (score === 0) {
       continue;
     }
 
-    if (score > bestScore || (score === bestScore && order < bestOrder)) {
+    const better = sameVersion !== bestSameVersion
+      ? sameVersion
+      : score > bestScore || (score === bestScore && order < bestOrder);
+    if (better) {
       bestRoot = candidate;
       bestScore = score;
       bestOrder = order;
+      bestSameVersion = sameVersion;
     }
   }
 
@@ -2159,16 +2220,27 @@ export function syncInstalledPluginPayload(): {
   const targetRoots = getInstalledOmcPluginRoots()
     .filter(root => existsSync(root) && isCacheInstalledPluginRoot(root));
 
-  if (targetRoots.length === 0) {
-    return { synced: false, errors: [], sourceRoot: null, targetRoots: [] };
+  // A complete cache is never overwritten, even when the marketplace source is another version.
+  const repairRoots = targetRoots.filter(root => validatePluginSyncPayload(root).length > 0);
+  if (repairRoots.length === 0) {
+    return { synced: false, errors: [], sourceRoot: null, targetRoots };
   }
 
-  const sourceResolution = resolveBestPluginSyncSource(targetRoots);
+  // A repaired root takes files from a source of its own version when one exists, otherwise from any complete source.
+  // Only distinct known versions block the repair; a root whose version cannot be read is repaired from the best complete source, as on dev.
+  const knownRepairVersions = [...new Set(repairRoots.map(readPluginPayloadVersion).filter((version): version is string => version !== null))];
+  if (knownRepairVersions.length > 1) {
+    return {
+      synced: false,
+      errors: ['Installed plugin roots have different versions; refusing to repair them from one source'],
+      sourceRoot: null,
+      targetRoots,
+    };
+  }
+
+  const sourceResolution = resolveBestPluginSyncSource(targetRoots, knownRepairVersions[0] ?? null);
   const sourceRoot = sourceResolution.sourceRoot;
   if (!sourceRoot) {
-    if (targetRoots.every(root => validatePluginSyncPayload(root).length === 0)) {
-      return { synced: false, errors: [], sourceRoot: null, targetRoots };
-    }
     return {
       synced: false,
       errors: [
@@ -2180,7 +2252,7 @@ export function syncInstalledPluginPayload(): {
     };
   }
 
-  const result = copyPluginSyncPayload(sourceRoot, targetRoots);
+  const result = copyPluginSyncPayload(sourceRoot, repairRoots);
   return { ...result, sourceRoot, targetRoots };
 }
 
@@ -2418,6 +2490,26 @@ function ensureStandaloneSkillScriptHelpers(): void {
   writeFileSync(packageRootRecord, `${JSON.stringify({ packageRoot: getPackageDir() }, null, 2)}\n`);
 }
 
+/** Hashes every file under a skill directory, keyed by path relative to the root. */
+function hashSkillTree(root: string, dir = root, files = new Map<string, string>()): Map<string, string> {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      hashSkillTree(root, path, files);
+    } else {
+      files.set(relative(root, path), hashFileContents(path) ?? '');
+    }
+  }
+  return files;
+}
+
+/** True when a skill directory holds exactly the bundled files with the same bytes (an earlier OMC copy). */
+function isSameSkillTree(sourceDir: string, targetDir: string): boolean {
+  const source = hashSkillTree(sourceDir);
+  const target = hashSkillTree(targetDir);
+  return source.size === target.size && [...source].every(([path, hash]) => target.get(path) === hash);
+}
+
 function syncBundledSkillDefinitions(log: (msg: string) => void, options?: { safeStandaloneNames?: boolean }): string[] {
   const skillsDir = join(getPackageDir(), 'skills');
   const installedSkills: string[] = [];
@@ -2467,11 +2559,16 @@ function syncBundledSkillDefinitions(log: (msg: string) => void, options?: { saf
       }
     }
 
+    // A real directory without the marker is an earlier OMC copy when it matches the bundled skill; otherwise it is the user's.
     if (targetStat && (targetStat.isSymbolicLink() || !targetStat.isDirectory())) {
       log(`  Warning: ${targetDir} is a user-managed entry; the bundled skill was not installed. Remove or rename it to enable OMC's version.`);
       continue;
     }
 
+    if (targetStat && !isOmcManagedSkillDir(targetDir) && !isSameSkillTree(sourceDir, targetDir)) {
+      log(`  Warning: ${targetDir} is a user-managed entry; the bundled skill was not installed. Remove or rename it to enable OMC's version.`);
+      continue;
+    }
     cpSync(sourceDir, targetDir, { recursive: true, force: true });
     markSkillAsOmcManaged(targetDir);
     installedSkills.push(relativePath.replace(/\\/g, '/'));

@@ -131,9 +131,10 @@ describe('install() bundled skill destination collisions', () => {
     expectCollisionWarning(logs, targetDir);
   });
 
-  it('force-copies bundled content and writes the marker into an existing real skill directory', async () => {
+  it('force-copies bundled content into an existing OMC-managed skill directory', async () => {
     const targetDir = skillTarget(COLLIDING_SKILL);
     mkdirSync(targetDir, { recursive: true });
+    writeFileSync(join(targetDir, '.omc-managed'), 'omc-managed\n');
     writeFileSync(join(targetDir, 'SKILL.md'), 'stale bundled content\n');
     writeFileSync(join(targetDir, 'stale-user-file.txt'), 'preserved by directory merge\n');
 
@@ -147,6 +148,35 @@ describe('install() bundled skill destination collisions', () => {
     expect(result.success).toBe(true);
     expect(result.installedSkills).toContain(`${COLLIDING_SKILL}/SKILL.md`);
     expect(readFileSync(join(targetDir, 'SKILL.md'), 'utf8')).toBe(bundledContent);
+    expect(readFileSync(join(targetDir, '.omc-managed'), 'utf8')).toBe('omc-managed\n');
+  });
+
+  it('skips a user-owned skill directory byte-for-byte and warns', async () => {
+    const targetDir = skillTarget(COLLIDING_SKILL);
+    const userContent = 'user-owned skill, not the bundled copy\n';
+    mkdirSync(targetDir, { recursive: true });
+    writeFileSync(join(targetDir, 'SKILL.md'), userContent);
+
+    const { result, logs } = await installBundledSkills();
+
+    expect(result.success).toBe(true);
+    expect(readFileSync(join(targetDir, 'SKILL.md'), 'utf8')).toBe(userContent);
+    expect(existsSync(join(targetDir, '.omc-managed'))).toBe(false);
+    expect(result.installedSkills).not.toContain(`${COLLIDING_SKILL}/SKILL.md`);
+    expect(existsSync(join(configDir, '.omc-backups'))).toBe(false);
+    expectCollisionWarning(logs, targetDir);
+  });
+
+  it('adds only the marker when the skill directory already matches the bundled copy', async () => {
+    await installBundledSkills();
+    const targetDir = skillTarget(COLLIDING_SKILL);
+    rmSync(join(targetDir, '.omc-managed'));
+
+    const { result, logs } = await installBundledSkills();
+
+    expect(result.success).toBe(true);
+    expect(readdirSync(join(configDir, 'skills')).some(name => name.includes('.bak-'))).toBe(false);
+    expect(logs.split('\n').some(line => line.includes('Backed up'))).toBe(false);
     expect(readFileSync(join(targetDir, '.omc-managed'), 'utf8')).toBe('omc-managed\n');
   });
 
