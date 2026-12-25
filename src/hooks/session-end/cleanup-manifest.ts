@@ -202,6 +202,20 @@ export function setSessionEndOffRecord(directory: string, sessionId: string, off
     for (const name of ['callback', 'notification', 'openclaw'] as const) job.actions[name].payload = { ...job.actions[name].payload, offRecord };
   });
 }
+const SESSION_STARTED_MARKER_FILE = 'session-started.json';
+/**
+ * True when SessionStart ran again after the job completed, i.e. the session was resumed and this end is a new end.
+ * session-start.mjs writes the marker on every start; SessionEnd removes it. A repeated end of the same end finds no marker newer than the completion.
+ */
+function sessionStartedAfterCompletion(directory: string, sessionId: string, completed: SessionEndJobV1): boolean {
+  try {
+    const marker = JSON.parse(fs.readFileSync(path.join(getOmcRoot(directory), 'state', 'sessions', sessionId, SESSION_STARTED_MARKER_FILE), 'utf8')) as { started_at?: unknown };
+    return typeof marker.started_at === 'string' && Date.parse(marker.started_at) > Date.parse(completed.completion?.completedAt ?? completed.updatedAt);
+  } catch {
+    return false;
+  }
+}
+
 /** Retries the CAS only on revision drift; a conflict thrown by `mutate` is final. */
 function mutateLatest(directory: string, sessionId: string, mutate: (job: SessionEndJobV1) => void): SessionEndJobV1 | null { for (let i = 0; i < 8; i++) { const current = readSessionEndJob(directory, sessionId); if (!current) return null; const result = casSessionEndJob(directory, sessionId, current.revision, mutate); if (result !== 'revision-mismatch') return result; } return null; }
 
@@ -222,7 +236,9 @@ export function prepareCoreManifest(directory: string, sessionId: string, payloa
   try {
     const result = withLock(jobPath, () => {
       const existing = readPath(jobPath);
-      // A completed manifest belongs to the end that finished it. A session resumed with the same id ends again with a new job.
+      // A completed manifest is final for the end that finished it: a repeated end returns it and sends nothing twice.
+      // Only a session that started again after the completion (a resume) gets a new job.
+      if (existing?.phase === 'complete' && !sessionStartedAfterCompletion(directory, sessionId, existing)) return existing;
       if (existing && existing.phase !== 'complete') {
         // Coexistence: a manifest created by an older OMC build (e.g. a plugin
         // install predating this version) carries a stale action list. Seed any
@@ -285,7 +301,8 @@ export function sealWikiManifest(directory: string, sessionId: string, payload?:
   try {
     const result = withLock(jobPath, () => {
       const existing = readPath(jobPath);
-      // A completed manifest is replaced: a resumed session's second end seals its wiki intent into a new manifest.
+      // A completed manifest is final for its end; a session that started again after it (a resume) seals its wiki intent into a new manifest.
+      if (existing?.phase === 'complete' && !sessionStartedAfterCompletion(directory, sessionId, existing)) return existing;
       if (!existing || existing.phase === 'complete') {
         const now = nowIso();
         const actions = Object.fromEntries(ACTIONS.map(([name, klass]) => [name, newAction(name, klass, {}, sessionId)])) as SessionEndJobV1['actions'];
