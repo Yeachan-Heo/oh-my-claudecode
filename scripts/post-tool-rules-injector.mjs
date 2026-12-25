@@ -13,7 +13,8 @@
  *
  * Uses content-hash + realpath dedup (via rules-injector storage) so the same
  * rule is never injected more than once per session regardless of how many
- * files are accessed.
+ * files are accessed. A subagent keeps its own record, so the rules it receives
+ * do not hide them from the main session, and the other way round.
  *
  * Worktree safety (bug 3): project root is derived from the ACCESSED FILE's
  * path via findProjectRoot, not from data.cwd. A .git FILE at the worktree
@@ -152,6 +153,8 @@ function forgetRulesNotInHistory(hook, filePath, sessionId, transcriptPath, agen
 
 async function rulesContextFor({ toolName, filePath, sessionId, cwd, transcriptPath, agentId }, maxChars) {
   if (!createRulesInjectorHook) return null;
+  // The record of injected rules is per session, and per subagent within it.
+  const ruleSessionKey = agentId ? `${sessionId}.${agentId}` : sessionId;
 
   // createRulesInjectorHook uses cwd only for relative-path resolution.
   // Internally, processToolExecution calls findProjectRoot(filePath) to
@@ -160,7 +163,7 @@ async function rulesContextFor({ toolName, filePath, sessionId, cwd, transcriptP
   const hook = createRulesInjectorHook(cwd);
   if (transcriptPath && hook.isTrackedTool(toolName) && isContextDedupEnabled()) {
     // A failed check leaves the store as it is, which is the behaviour without the switch.
-    try { forgetRulesNotInHistory(hook, filePath, sessionId, transcriptPath, agentId); } catch { /* store unchanged */ }
+    try { forgetRulesNotInHistory(hook, filePath, ruleSessionKey, transcriptPath, agentId); } catch { /* store unchanged */ }
   }
   const sanitize = await loadContextText();
   // Opt-in untrusted-data envelope (OMC_UNTRUSTED_ENVELOPE=1 or true): the whole rules text is framed, and the frame cleans it
@@ -200,7 +203,7 @@ async function rulesContextFor({ toolName, filePath, sessionId, cwd, transcriptP
     return render(text).length;
   };
   let commit;
-  const rulesText = hook.processToolExecution(toolName, filePath, sessionId, maxChars,
+  const rulesText = hook.processToolExecution(toolName, filePath, ruleSessionKey, maxChars,
     measure, save => { commit = save; });
   return rulesText ? { text: render(rulesText), commit } : null;
 }
