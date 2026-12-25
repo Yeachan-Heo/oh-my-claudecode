@@ -12,6 +12,7 @@ import {
   InstructionsError,
   instructionBlockIds,
   readInstructionBlock,
+  refuseClearingBlock,
 } from '../file.js';
 
 function expectExit(fn: () => unknown, exitCode: number): void {
@@ -42,6 +43,8 @@ describe('checkInstructionBytes', () => {
   it('refuses a file with a private key block with exit 3', () => {
     expectExit(() => checkInstructionBytes(Buffer.from('-----BEGIN PRIVATE KEY-----\nabc\n')), 3);
     expectExit(() => checkInstructionBytes(Buffer.from('-----BEGIN RSA PRIVATE KEY-----\nabc\n')), 3);
+    expectExit(() => checkInstructionBytes(Buffer.from('-----BEGIN PGP PRIVATE KEY BLOCK-----\nabc\n')), 3);
+    expectExit(() => checkInstructionBytes(Buffer.from('-----begin rsa private key-----\nabc\n')), 3);
   });
 });
 
@@ -91,6 +94,28 @@ describe('applyInstructionBlock', () => {
     );
   });
 
+  it('keeps CRLF line ends and changes nothing when the same rules are applied again', () => {
+    const crlf = `# Title\r\n${INSTRUCTIONS_START}\r\n- old <!-- omc:dir-00000000 -->\r\n${INSTRUCTIONS_END}\r\ntail\r\n`;
+    const once = applyInstructionBlock(crlf, [line]);
+
+    expect(once).toBe(`# Title\r\n${INSTRUCTIONS_START}\r\n${line}\r\n${INSTRUCTIONS_END}\r\ntail\r\n`);
+    expect(applyInstructionBlock(once, [line])).toBe(once);
+    expect(applyInstructionBlock('# Title\r\n', [line])).toBe(
+      `# Title\r\n\r\n${INSTRUCTIONS_START}\r\n${line}\r\n${INSTRUCTIONS_END}\r\n`,
+    );
+  });
+
+  it('takes the line ends of the block from its start marker, not from another CRLF line', () => {
+    const current = `# Title\r\nnote\n${INSTRUCTIONS_START}\n- old <!-- omc:dir-00000000 -->\n${INSTRUCTIONS_END}\n`;
+    expect(applyInstructionBlock(current, [line])).toBe(`# Title\r\nnote\n${INSTRUCTIONS_START}\n${line}\n${INSTRUCTIONS_END}\n`);
+  });
+
+  it('ends the line it appends to a CRLF file without a final newline with CRLF', () => {
+    expect(applyInstructionBlock('# Title\r\nTail', [line])).toBe(
+      `# Title\r\nTail\r\n\r\n${INSTRUCTIONS_START}\r\n${line}\r\n${INSTRUCTIONS_END}\r\n`,
+    );
+  });
+
   it('leaves the file alone when there are no rules and no block', () => {
     expect(applyInstructionBlock('# Title\n', [])).toBe('# Title\n');
   });
@@ -98,6 +123,20 @@ describe('applyInstructionBlock', () => {
   it('refuses markers that do not pair up with exit 3', () => {
     expectExit(() => applyInstructionBlock(`${INSTRUCTIONS_START}\n${line}\n`, [line]), 3);
     expectExit(() => applyInstructionBlock(`${INSTRUCTIONS_START}\n${INSTRUCTIONS_START}\n${INSTRUCTIONS_END}\n`, []), 3);
+  });
+});
+
+describe('refuseClearingBlock', () => {
+  const block = `${INSTRUCTIONS_START}\n- Use pnpm <!-- omc:dir-1a2b3c4d -->\n${INSTRUCTIONS_END}\n`;
+
+  it('refuses a block with rules when the memory holds no rule source, with exit 2', () => {
+    expectExit(() => refuseClearingBlock(`# Title\n${block}`, false), 2);
+  });
+
+  it('allows the block when the memory holds a rule source, or the file has no text in its block', () => {
+    expect(() => refuseClearingBlock(`# Title\n${block}`, true)).not.toThrow();
+    expect(() => refuseClearingBlock(`# Title\n${INSTRUCTIONS_START}\n${INSTRUCTIONS_END}\n`, false)).not.toThrow();
+    expect(() => refuseClearingBlock('# Title\n', false)).not.toThrow();
   });
 });
 

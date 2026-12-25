@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdtempSync as createTempDir, readFileSync, readdirSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync as createTempDir, readFileSync, readdirSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isProcessAlive } from '../../platform/process-utils.js';
 import { currentStrictProcessStartIdentity } from '../team-owner-epoch.js';
+import { removeWithPushGuards } from './push-guard-cleanup.js';
 
 const paneMocks = vi.hoisted(() => {
   const state: {
@@ -261,7 +262,7 @@ afterEach(() => {
   vi.clearAllMocks();
   paneMocks.clearPaneLiveness();
   paneMocks.blockPane(undefined);
-  if (cwd) rmSync(cwd, { recursive: true, force: true });
+  if (cwd) removeWithPushGuards(cwd);
   if (previousHome === undefined) delete process.env.HOME;
   else process.env.HOME = previousHome;
   if (previousUserProfile === undefined) delete process.env.USERPROFILE;
@@ -271,6 +272,10 @@ afterEach(() => {
 });
 
 async function expectRecoveryLockReleased(teamName: string, workerName: string, suffix: string): Promise<void> {
+  // Probe first: the original recovery has already returned, so it must have released the lifecycle lock.
+  // A zero-wait acquisition succeeds only when no owner holds the lock. Checking before the followup attributes
+  // a leaked lock to the original recovery, not to the followup attempt.
+  await expect(withTeamInstanceLifecycleLock(cwd, teamName, () => 'free', 0)).resolves.toBe('free');
   const requestId = `${suffix}-followup-request`;
   const followupRecoveryId = `${suffix}-followup-recovery`;
   reserveRecoveryRequest(cwd, requestId, {
@@ -280,14 +285,11 @@ async function expectRecoveryLockReleased(teamName: string, workerName: string, 
     workerName,
     instanceId: TEAM_INSTANCE_ID,
   }, followupRecoveryId);
-  let timeout: NodeJS.Timeout | undefined;
-  const followup = await Promise.race([
-    executeRecoverDeadWorkerV2Owner({ teamName, cwd, workerName, requestId, instanceId: TEAM_INSTANCE_ID }),
-    new Promise<never>((_, reject) => {
-      timeout = setTimeout(() => reject(new Error('recovery lock remained held after terminal failure')), 2_000);
-    }),
-  ]);
-  if (timeout) clearTimeout(timeout);
+  // No wall-clock race. The followup returns by itself: a free lock yields team_mutation_busy at whatever speed
+  // the machine allows, while a lock that is really held exhausts its own 10 s budget and yields
+  // runtime_owner_unavailable, which the outcome assertion rejects. The case timeout (vitest testTimeout 30 s)
+  // covers the first attempt plus that worst-case lock wait.
+  const followup = await executeRecoverDeadWorkerV2Owner({ teamName, cwd, workerName, requestId, instanceId: TEAM_INSTANCE_ID });
   expect(followup).toMatchObject({
     outcome: 'failed',
     committed: false,

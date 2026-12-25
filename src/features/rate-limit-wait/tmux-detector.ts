@@ -14,6 +14,12 @@ import { randomBytes } from 'node:crypto';
 import { lstatSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmuxExec, tmuxSpawn } from '../../cli/tmux-utils.js';
+import {
+  knownChildrenOf,
+  readWindowsChildrenSync,
+  readWindowsProcessTableSync,
+  type WindowsProcessTable,
+} from '../../platform/windows-process-table.js';
 import { getNewPaneTail } from './pane-fresh-capture.js';
 import type { TmuxPane, PaneAnalysisResult, BlockedPane } from './types.js';
 import {
@@ -191,7 +197,7 @@ function isLiveMenuContextSeparator(line: string): boolean {
   return LIVE_MENU_DIVIDER_PATTERN.test(line) || LIVE_MENU_LABEL_PATTERN.test(line);
 }
 
-function hasLiveResumeMenuPrompt(lines: string[]): boolean {
+export function hasLiveResumeMenuPrompt(lines: string[]): boolean {
   const lastLine = lines.at(-1) ?? '';
   const hasConfirmation = LIVE_CONFIRMATION_PROMPT_PATTERN.test(lastLine);
   if (!hasConfirmation && !LIVE_RESUME_OPTION_PATTERN.test(lastLine)) return false;
@@ -233,7 +239,7 @@ function hasLiveResumeMenuPrompt(lines: string[]): boolean {
   return false;
 }
 
-function hasLiveWaitAndContinuePrompt(lines: string[]): boolean {
+export function hasLiveWaitAndContinuePrompt(lines: string[]): boolean {
   const promptIndex = lines.length - 1;
   if ((lines[promptIndex] ?? '').trim() !== '>') return false;
 
@@ -411,6 +417,8 @@ const PRIVATE_SOCKET_NAME = /^o-[0-9a-z]+-[0-9a-z]+-[0-9a-f]{8}\.sock$/;
  * shorter list would be taken for the whole inventory.
  */
 function privateTmuxSockets(): string[] | null {
+  // Native Windows lists no private endpoint: an entry is told apart as a socket by lstat().isSocket() and by its owner
+  // by process.getuid(), and Windows provides neither (getuid is undefined there), so no entry could be listed.
   if (process.platform === 'win32') return [];
   const directory = privateTmuxSocketDirectory();
   let names: string[];
@@ -1039,6 +1047,9 @@ export const panelQuotaTmux = {
  * A provider started through a shell wrapper script shows the shell as `pane_current_command`, so a shell
  * name alone does not mean the provider is gone: the terminal's foreground process group tells. At the
  * prompt it is the shell's own group; while a wrapper script or the provider runs it is another group.
+ *
+ * Native Windows has no process groups, so a shell there is read through the process table (see windowsShellRunsProvider):
+ * it runs the provider when the provider is in the tree under its only child, and has exited otherwise.
  */
 function paneProviderRunning(paneId: string, socket?: string, server?: string): boolean | null {
   if (!isTmuxAvailable() || !isValidPaneId(paneId)) {
@@ -1062,6 +1073,7 @@ function paneProviderRunning(paneId: string, socket?: string, server?: string): 
     if (!paneCurrentCommandLooksReady(command)) {
       return true;
     }
+    if (process.platform === 'win32') return windowsShellRunsProvider(panePid);
     return shellHasForegroundJob(panePid);
   } catch {
     return null;
@@ -1077,11 +1089,31 @@ export function providerRunningInPane(paneId: string, socket?: string): boolean 
 }
 
 /**
+ * Whether tmux says the pane's process has exited (`#{pane_dead}`, set by remain-on-exit). Only an explicit answer counts:
+ * a tmux error, a timeout or an unknown pane is 'unknown', never a death.
+ */
+export function paneLiveness(paneId: string, socket?: string): 'alive' | 'dead' | 'unknown' {
+  if (!isTmuxAvailable() || !isValidPaneId(paneId)) {
+    return 'unknown';
+  }
+  try {
+    const call = tmuxCall(socket, undefined, ['display-message', '-t', paneId, '-p', '#{pane_dead}']);
+    if (call === null) return 'unknown';
+    const flag = tmuxExec(call.args, { stripTmux: true, stdio: 'pipe', timeout: 3000 }).trim();
+    if (call.marker !== null && flag.includes(call.marker)) return 'unknown';
+    if (flag === '1') return 'dead';
+    return flag === '0' ? 'alive' : 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
+/**
  * What identifies the program that holds the pane's terminal: its process group (the foreground group of the pane's
  * terminal) and the start time of that group's leader. Two reads give the same value only while the same program runs
  * in the foreground; null when it cannot be told (dead pane, no terminal, ps unavailable).
  */
-function paneProviderIdentity(paneId: string, socket?: string, server?: string): string | null {
+export function paneProviderIdentity(paneId: string, socket?: string, server?: string): string | null {
   if (!isTmuxAvailable() || !isValidPaneId(paneId)) {
     return null;
   }
@@ -1092,6 +1124,7 @@ function paneProviderIdentity(paneId: string, socket?: string, server?: string):
     if (call.marker !== null && status.includes(call.marker)) return null;
     const [dead, panePid] = status.split(/\s+/);
     if (dead === '1' || !/^\d+$/.test(panePid ?? '')) return null;
+    if (process.platform === 'win32') return windowsProgramIdentity(Number(panePid));
     const foreground = execFileSync('ps', ['-o', 'tpgid=', '-p', panePid], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
@@ -1120,6 +1153,104 @@ function paneProviderIdentity(paneId: string, socket?: string, server?: string):
   } catch {
     return null;
   }
+}
+
+/**
+ * The program that holds a pane on native Windows, which has no process groups: the one direct child of the pane's root
+ * process, as `<pid>:<start ticks>` (Win32_Process, see windows-process-table.ts). A pane with no child, with more than
+ * one, or with a child whose start time is unknown is not told apart, so null: no wait starts for it, and a key is not sent
+ * to a program that cannot be named.
+ */
+function windowsProgramIdentity(panePid: number): string | null {
+  const children = readWindowsChildrenSync(panePid);
+  if (children === null || children.length !== 1) return null;
+  const [child] = children;
+  return `${child.pid}:${child.startTicks}`;
+}
+
+/**
+ * Whether a shell in the pane runs the provider on native Windows. The shell must have exactly one child, and the provider must
+ * be that child or one below it: a worker launch leaves the provider under its runtime CLI and a supervising cmd (see
+ * windowsTreeRunsProvider). False when the shell has no child, several children, or one child whose tree holds no provider (a
+ * background job, or a launcher whose provider has exited): no key is sent to a shell that runs something else. Null when the
+ * process table cannot tell: unreadable, the shell not listed or without a start time, or a child without one.
+ */
+function windowsShellRunsProvider(shellPid: string): boolean | null {
+  if (!/^\d+$/.test(shellPid)) return null;
+  const table = readWindowsProcessTableSync();
+  if (table === null) return null;
+  const children = knownChildrenOf(table, Number(shellPid));
+  if (children === null) return null;
+  return children.length === 1 && windowsTreeRunsProvider(table, children[0].pid);
+}
+
+/**
+ * Whether the process, or a process below it through trusted parent links (see knownChildrenOf), is the provider. Null when
+ * the walk met a process whose children cannot be listed and found no provider: such a child may be the provider.
+ */
+function windowsTreeRunsProvider(table: WindowsProcessTable, rootPid: number): boolean | null {
+  const seen = new Set<number>();
+  const pending = [rootPid];
+  let unknown = false;
+  for (let pid = pending.pop(); pid !== undefined; pid = pending.pop()) {
+    if (seen.has(pid)) continue;
+    seen.add(pid);
+    const entry = table.get(pid);
+    if (entry === undefined) continue;
+    if (isWindowsProviderProcess(entry)) return true;
+    const children = knownChildrenOf(table, pid);
+    if (children === null) {
+      unknown = true;
+    } else {
+      for (const child of children) pending.push(child.pid);
+    }
+  }
+  return unknown ? null : false;
+}
+
+// What starts the provider on native Windows: the program claude.exe; node running the script of npm's package
+// (@anthropic-ai/claude-code/cli.js); or a cmd or PowerShell line that runs the claude shim (claude.cmd, claude.ps1, or bare
+// claude, which cmd resolves through PATHEXT). Each is read from the program and its arguments, never from a word anywhere in
+// the line: a folder named claude, a file named CLAUDE.md or a user called Claude does not start the provider.
+const WINDOWS_PROVIDER_PROGRAM = /^claude\.exe$/i;
+const WINDOWS_NODE_PROGRAM = /^node(\.exe)?$/i;
+const WINDOWS_SHELL_PROGRAM = /^(cmd|powershell|pwsh)(\.exe)?$/i;
+const WINDOWS_PROVIDER_CLI = /[\\/]@anthropic-ai[\\/]claude-code[\\/]cli\.js$/i;
+const WINDOWS_PROVIDER_SHIM = /(?:^|[\\/])claude(?:\.(?:cmd|ps1|exe))?$/i;
+
+function isWindowsProviderProcess(entry: { name: string; commandLine: string }): boolean {
+  if (WINDOWS_PROVIDER_PROGRAM.test(entry.name)) return true;
+  if (WINDOWS_NODE_PROGRAM.test(entry.name)) {
+    // The script is the first argument that is not an option; word 0 is node itself.
+    const script = windowsCommandLineWords(entry.commandLine).slice(1).find((word) => !word.startsWith('-'));
+    return script !== undefined && WINDOWS_PROVIDER_CLI.test(script);
+  }
+  if (WINDOWS_SHELL_PROGRAM.test(entry.name)) {
+    const script = windowsShellScript(entry.name, entry.commandLine);
+    return script !== null && WINDOWS_PROVIDER_SHIM.test(script);
+  }
+  return false;
+}
+
+/** The words of a command line: a quoted run is one word without its quotes, any other word ends at a space. */
+function windowsCommandLineWords(commandLine: string): string[] {
+  return [...commandLine.matchAll(/"([^"]*)"|(\S+)/g)].map((match) => match[1] ?? match[2]);
+}
+
+/**
+ * The program or script a cmd or PowerShell line runs: the word after /c or /k for cmd (cmd /s keeps one more pair of quotes
+ * around a quoted path, so those are skipped), the word after -File for PowerShell. Null when the line names none.
+ */
+function windowsShellScript(name: string, commandLine: string): string | null {
+  if (/^cmd(\.exe)?$/i.test(name)) {
+    const command = /\s\/[ck]\s+([\s\S]*)$/i.exec(commandLine);
+    if (command === null) return null;
+    const quoted = /^"+([^"]*)/.exec(command[1]);
+    return quoted ? quoted[1] : (/^\S*/.exec(command[1])?.[0] ?? '');
+  }
+  const words = windowsCommandLineWords(commandLine);
+  const file = words.findIndex((word) => /^-file$/i.test(word));
+  return file === -1 ? null : (words[file + 1] ?? null);
 }
 
 /** True when a job other than the shell itself holds the terminal of the pane's shell; null when ps cannot tell. */

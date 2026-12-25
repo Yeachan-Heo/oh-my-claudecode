@@ -20,13 +20,30 @@ export function createStubServer() {
         description: 'Returns the text argument',
         inputSchema: { type: 'object', properties: { text: { type: 'string' } } },
       },
+      {
+        name: 'shape',
+        description: 'Returns the arguments it received as JSON text',
+        inputSchema: { type: 'object' },
+      },
+      {
+        name: 'fail',
+        description: 'Returns a tool error (isError: true)',
+        inputSchema: { type: 'object' },
+      },
     ],
   }));
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
-    if (request.params.name !== 'echo') {
-      throw new McpError(ErrorCode.InvalidParams, `Unknown tool: ${request.params.name}`);
+    const { name, arguments: args } = request.params;
+    if (name === 'shape') {
+      return { content: [{ type: 'text', text: JSON.stringify(args ?? {}) }] };
     }
-    return { content: [{ type: 'text', text: String(request.params.arguments?.text ?? '') }] };
+    if (name === 'fail') {
+      return { isError: true, content: [{ type: 'text', text: 'tool failed' }] };
+    }
+    if (name !== 'echo') {
+      throw new McpError(ErrorCode.InvalidParams, `Unknown tool: ${name}`);
+    }
+    return { content: [{ type: 'text', text: String(args?.text ?? '') }] };
   });
   return server;
 }

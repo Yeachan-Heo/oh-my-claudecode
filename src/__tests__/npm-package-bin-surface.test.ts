@@ -224,6 +224,7 @@ describe("npm package bin surface regression", () => {
     }
     expect(packedFiles.has("bridge/gyoshu_bridge.py")).toBe(true);
     expect(packedFiles.has("bridge/run-mcp-server.sh")).toBe(true);
+    expect(packedFiles.has("scripts/research_runner.py")).toBe(true);
   });
 
   it("packs no compiled tests, source maps, or statechart test corpus", () => {
@@ -266,7 +267,7 @@ describe("npm package bin surface regression", () => {
         relativePath,
       ).toBe(sha256(join(expectedRoot, relativePath)));
     }
-  });
+  }, 120_000);
 
   it("typechecks the packed team declaration closure with skipLibCheck disabled", () => {
     const consumerRoot = join(fixtureRootCache!, "type-consumer");

@@ -8,13 +8,15 @@
 import { createHash } from 'crypto';
 import type { TeamCustomProviderConfig } from '../shared/types.js';
 import type { CliAgentContract } from './model-contract.js';
-import { parseCodexJsonlOutput } from './cli-output-parsers.js';
-import { isBuiltinAgentType, setCustomProviderNames, type CustomProviderName } from './providers.js';
+import {
+  CUSTOM_PROVIDER_NAME_PATTERN,
+  isBuiltinAgentType,
+  setCustomProviderNames,
+  type CustomProviderName,
+} from './providers.js';
 
-const CUSTOM_PROVIDER_NAME = /^[a-z][a-z0-9-]{0,30}$/;
 const BARE_BINARY_NAME = /^[A-Za-z0-9._-]+$/;
 const FLAG = /^--?[A-Za-z0-9][A-Za-z0-9-]*$/;
-const OUTPUT_FORMATS = ['text', 'jsonl-last-message'] as const;
 const ENTRY_FIELDS = new Set([
   'binary',
   'installInstructions',
@@ -23,7 +25,6 @@ const ENTRY_FIELDS = new Set([
   'effortFlag',
   'promptModeFlag',
   'supportsPromptMode',
-  'outputFormat',
 ]);
 
 function fail(path: string, message: string): never {
@@ -84,13 +85,6 @@ function validateEntry(name: string, raw: unknown): TeamCustomProviderConfig {
     entry.supportsPromptMode = raw.supportsPromptMode;
   }
 
-  if (raw.outputFormat !== undefined) {
-    if (!OUTPUT_FORMATS.includes(raw.outputFormat as typeof OUTPUT_FORMATS[number])) {
-      fail(`${name}.outputFormat`, `must be one of ${OUTPUT_FORMATS.join(', ')}`);
-    }
-    entry.outputFormat = raw.outputFormat as typeof OUTPUT_FORMATS[number];
-  }
-
   return entry;
 }
 
@@ -121,9 +115,7 @@ function buildCustomProviderContract(name: string, entry: TeamCustomProviderConf
       if (reasoningEffort && entry.effortFlag) args.push(entry.effortFlag, reasoningEffort);
       return [...args, ...extraFlags];
     },
-    parseOutput: entry.outputFormat === 'jsonl-last-message'
-      ? parseCodexJsonlOutput
-      : (rawOutput: string) => rawOutput.trim(),
+    parseOutput: (rawOutput: string) => rawOutput.trim(),
   };
 }
 
@@ -192,7 +184,7 @@ export function validateCustomProviders(raw: unknown): Record<string, TeamCustom
   const registry: Record<string, TeamCustomProviderConfig> = {};
   for (const [name, entry] of Object.entries(raw)) {
     if (isBuiltinAgentType(name)) fail(name, 'collides with built-in provider');
-    if (!CUSTOM_PROVIDER_NAME.test(name)) {
+    if (!CUSTOM_PROVIDER_NAME_PATTERN.test(name)) {
       fail(name, 'name must match /^[a-z][a-z0-9-]{0,30}$/');
     }
     registry[name] = validateEntry(name, entry);

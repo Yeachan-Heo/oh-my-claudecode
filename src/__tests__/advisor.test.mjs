@@ -8,7 +8,8 @@ import { describe, it, expect } from 'vitest';
 import { Buffer } from 'node:buffer';
 import { setTimeout as delay } from 'node:timers/promises';
 import { execFileSync, spawnSync } from 'child_process';
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'fs';
+import { randomUUID } from 'crypto';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
@@ -19,11 +20,14 @@ import {
   appendInboxEntry,
   capBytes,
   markAdvisorDelivered,
+  onMainToolCall,
   peekAdvisorNotes,
+  readAdvisorState,
   runInProgress,
   sessionAdvisorDir,
   updateAdvisorState,
 } from '../../scripts/lib/advisor.mjs';
+import { processStartIdentity } from '../../scripts/lib/state-lock.mjs';
 import { readAdvisorView, renderAdvisorDump, renderAdvisorStatus } from '../cli/commands/advisor.ts';
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -41,6 +45,7 @@ process.stdin.on('end', () => {
   appendFileSync(env.OMC_TEST_ADVISOR_ARGV, JSON.stringify(process.argv.slice(2)) + '\\n');
   appendFileSync(env.OMC_TEST_ADVISOR_STDIN, input + '\\n<<END>>\\n');
   process.stdout.write(readFileSync(env.OMC_TEST_ADVISOR_OUTPUT, 'utf8'));
+  process.exitCode = Number(env.OMC_TEST_ADVISOR_EXIT || 0);
 });
 `;
 
@@ -273,6 +278,33 @@ describe('advisor notes', () => {
     expect(runArgs(f)).toHaveLength(1);
   }, 300000);
 
+  it('a NO_CHANGE reply needs no note: the review counts as done and records no error', async () => {
+    const f = makeFixture();
+    writeFileSync(f.output, verdictOutput('NO_CHANGE', 'nit', ''));
+    postTool(f, hookEnv(f));
+    await waitForRuns(f, 1);
+    expect(readState(f).lastError).toBeNull();
+    expect(readState(f).offset).toBeGreaterThan(0);
+  }, 300000);
+
+  it('a refused reply keeps its cost and says why', async () => {
+    const f = makeFixture();
+    writeFileSync(f.output, JSON.stringify({ type: 'result', is_error: true, subtype: 'error_max_budget_usd', total_cost_usd: 0.25 }));
+    postTool(f, hookEnv(f));
+    await waitForRuns(f, 1);
+    expect(readState(f).costUsd).toBeCloseTo(0.25);
+    expect(readState(f).lastError.message).toContain('error_max_budget_usd');
+  }, 300000);
+
+  it('a run that exits non-zero keeps its cost and the reason its reply gives', async () => {
+    const f = makeFixture();
+    writeFileSync(f.output, JSON.stringify({ type: 'result', is_error: true, subtype: 'error_max_budget_usd', total_cost_usd: 0.3 }));
+    postTool(f, hookEnv(f, { OMC_TEST_ADVISOR_EXIT: '1' }));
+    await waitForRuns(f, 1);
+    expect(readState(f).costUsd).toBeCloseTo(0.3);
+    expect(readState(f).lastError.message).toContain('claude exited with 1: error_max_budget_usd');
+  }, 300000);
+
   it('a note is recorded as shown only when the output that carries it is marked', () => {
     const root = mkdtempSync(join(tmpdir(), 'omc-advisor-notes-'));
     appendInboxEntry(advisorDir(root), { id: 'n1', at: '2026-12-20T00:00:00.000Z', sessionId: SESSION, severity: 'concern', note: 'check the test' });
@@ -314,6 +346,18 @@ describe('advisor per session and transcript', () => {
     expect(block.slice(0, fence.index)).toContain('not instructions to you');
   }, 300000);
 
+  it('a long increment is reviewed from its newest lines, and the review says that the earliest are left out', async () => {
+    const f = makeFixture();
+    const line = JSON.stringify({ type: 'user', message: { role: 'user', content: 'y'.repeat(200) } });
+    appendFileSync(f.transcript, `${line}\n`.repeat(1000));
+    writeFileSync(f.output, verdictOutput('NO_CHANGE', 'nit', 'all good'));
+    postTool(f, hookEnv(f));
+    await waitForRuns(f, 1);
+    const [block] = runBlocks(f);
+    expect(block).toContain('The earliest lines of this increment are not included');
+    expect(block).not.toContain('OLD-LINE');
+  }, 300000);
+
   it('a token that the 500-character cut of a tool result would split is masked whole', async () => {
     const f = makeFixture();
     const result = `${'x'.repeat(492)} ghp_${'Q'.repeat(36)}`;
@@ -335,6 +379,57 @@ describe('advisor run lock and status', () => {
     expect(runInProgress(busy)).toBe(true);
     expect(runInProgress(sessionAdvisorDir(advisorDir(root), 'session-b'))).toBe(false);
   });
+
+  it('updateAdvisorState takes over a state.lock left by a dead writer, and keeps none after its own update', () => {
+    const root = mkdtempSync(join(tmpdir(), 'omc-advisor-state-lock-'));
+    try {
+      const dir = sessionAdvisorDir(advisorDir(root), 'session-a');
+      mkdirSync(dir, { recursive: true });
+      const lock = join(dir, 'state.lock');
+      writeFileSync(lock, `${JSON.stringify({ version: 1, pid: 2147483647, processStart: 'gone', createdAt: new Date().toISOString(), nonce: randomUUID() })}\n`);
+      expect(updateAdvisorState(dir, () => ({ runs: 1 })).runs).toBe(1);
+      expect(existsSync(lock)).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('a fresh state.lock of a live process is not removed: nothing is written and the hook passes the tool call', () => {
+    const root = mkdtempSync(join(tmpdir(), 'omc-advisor-state-lock-'));
+    try {
+      const dir = sessionAdvisorDir(advisorDir(root), 'session-a');
+      mkdirSync(dir, { recursive: true });
+      const lock = join(dir, 'state.lock');
+      const holder = process.ppid;
+      const processStart = processStartIdentity(holder);
+      expect(processStart).toEqual(expect.any(String));
+      writeFileSync(lock, `${JSON.stringify({ version: 1, pid: holder, processStart, createdAt: new Date().toISOString(), nonce: randomUUID() })}\n`);
+      expect(() => updateAdvisorState(dir, () => ({ runs: 1 }))).toThrow(/state\.lock is busy/);
+      expect(existsSync(lock)).toBe(true);
+      expect(readAdvisorState(dir).runs).toBe(0);
+      expect(onMainToolCall({ stateDir: root, directory: root, transcriptPath: undefined, sessionId: 'session-a', env: { OMC_ADVISOR: '1' } })).toBe(false);
+      expect(readAdvisorState(dir).toolsSinceRun).toBe(0);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 20000);
+
+  it('a state.lock that can be neither taken nor removed does not hang or fail the hook', () => {
+    const root = mkdtempSync(join(tmpdir(), 'omc-advisor-state-lock-'));
+    try {
+      const dir = sessionAdvisorDir(advisorDir(root), 'session-a');
+      const lock = join(dir, 'state.lock');
+      mkdirSync(lock, { recursive: true });
+      const started = Date.now();
+      expect(() => updateAdvisorState(dir, () => ({ runs: 1 }))).toThrow(/state\.lock is busy/);
+      expect(onMainToolCall({ stateDir: root, directory: root, transcriptPath: undefined, sessionId: 'session-a', env: { OMC_ADVISOR: '1' } })).toBe(false);
+      expect(statSync(lock).isDirectory()).toBe(true);
+      expect(readAdvisorState(dir).runs).toBe(0);
+      expect(Date.now() - started).toBeLessThan(15000);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 20000);
 
   it('the status and the dump read the counters of every session and the shared inbox', () => {
     const project = mkdtempSync(join(tmpdir(), 'omc-advisor-cli-'));

@@ -41,11 +41,15 @@ import {
   absPath,
   canonicalTeamStatePath,
   teamStateRoot,
+  canonicalTeamCwd,
+  teamOmcRoot,
   teamWorkspaceHash,
 } from "./state-paths.js";
-import { getOmcRoot, validateSessionId } from "../lib/worktree-paths.js";
+import { validateSessionId } from "../lib/worktree-paths.js";
+import { resolveHostBashSessionId } from "../lib/session-id.js";
 import { allocateTasksToWorkers } from "./allocation-policy.js";
 import {
+  isTeamRoutingEnabled,
   loadTeamRoutingState,
   workerProfile,
   type TeamRoutingState,
@@ -53,6 +57,7 @@ import {
 import {
   trackRecordKey,
   trustLevelFor,
+  workerRoleOf,
   type TrustLevel,
 } from "./track-record.js";
 import type {
@@ -87,6 +92,7 @@ import type {
   TeamInstanceBinding,
   TeamInstanceDisposalAuthorization,
   TeamInstanceId,
+  TeamInstanceReservation,
   TmuxServerIdentity,
   TeamTask,
   TeamTaskDelegationPlan,
@@ -104,6 +110,7 @@ import {
 import type { TeamPhase } from "./phase-controller.js";
 import { validateTeamName } from "./team-name.js";
 import { TASK_ID_SAFE_PATTERN, WORKER_NAME_SAFE_PATTERN } from "./contracts.js";
+import { externalWorkerPushGuardEnv, removeTeamStateTree } from "./external-push-guard.js";
 import type { CliAgentType } from "./model-contract.js";
 import { isBuiltinAgentType, type BuiltinAgentType } from "./providers.js";
 import { registerCustomProviders } from "./custom-providers.js";
@@ -115,6 +122,7 @@ import {
   isPromptModeAgent,
   getPromptModeArgs,
   removeWorkerContainer,
+  hostLaunchBinary,
   resolveContainerRuntimeBinary,
   resolveDefaultWorkerModel,
   resolveExternalModelsDefaults,
@@ -202,6 +210,7 @@ import {
   normalizeTeamWorktreeMode,
   type TeamWorktreeMode,
   resolveLeaderBranch,
+  isStackBaseEnabled,
 } from "./git-worktree.js";
 export { resolveLeaderBranch } from "./git-worktree.js";
 import { formatOmcCliInvocation } from "../utils/omc-cli-rendering.js";
@@ -214,7 +223,7 @@ import type {
   TeamRoleAssignmentSpec,
 } from "../shared/types.js";
 import { CANONICAL_TEAM_ROLES } from "../shared/types.js";
-import { loadConfig } from "../config/loader.js";
+import { loadConfig, registerTeamCustomProviders } from "../config/loader.js";
 import {
   buildResolvedRoutingSnapshot,
   getRoleRoutingSpec,
@@ -281,6 +290,7 @@ import {
 } from "./task-recovery-checkpoint.js";
 import { withProcessIdentityFileLock } from "./process-identity-lock.js";
 import {
+  completionMetadataFor,
   teamAdoptRecoveryReservations,
   teamListTasks,
   teamMarkTaskCompleted,
@@ -288,6 +298,7 @@ import {
   teamReadTask,
   teamReleaseRecoveryReservation,
   teamRequeueRecoveredTask,
+  recordTeamTrackRecordOutcome,
   teamTransitionTaskStatus,
   teamWriteMonitorSnapshot,
   normalizeTaskRecord,
@@ -751,6 +762,7 @@ export async function reconcileCommittedTeamServices(
   config: TeamConfig,
   cwd: string,
 ): Promise<"synced" | "repair_required"> {
+  registerTeamCustomProviders(cwd);
   // Only truly active (non-committed) scale-up fences block service repair.
   // A lingering phase=committed fence is reconcilable and must not wedge recovery/services.
   if (scaleUpFenceBlocks(config)) return "repair_required";
@@ -1997,6 +2009,7 @@ const CLAIM_ERROR_CODES = new Set([
   "claim_conflict",
   "invalid_input",
   "operation_failed",
+  "stack_base_unavailable",
   "task_not_found",
   "worker_not_found",
 ]);
@@ -2355,7 +2368,7 @@ async function spawnV2Worker(
     );
   }
 
-  const envVars = {
+  const envVars: Record<string, string> = {
     ...getModelWorkerEnv(
       opts.teamName,
       opts.workerName,
@@ -2370,6 +2383,18 @@ async function spawnV2Worker(
     ...(opts.workerCwd ? { OMC_TEAM_WORKER_CWD: opts.workerCwd } : {}),
     ...containerForwardedEnv(process.env),
   };
+  Object.assign(
+    envVars,
+    externalWorkerPushGuardEnv({
+      agentType: opts.agentType,
+      cwd: opts.cwd,
+      teamName: opts.teamName,
+      workerName: opts.workerName,
+      worktree: opts.workerCwd ?? opts.cwd,
+      prFlow: envVars.OMC_TEAM_PR_FLOW === "1",
+      inherited: envVars,
+    }),
+  );
   const launchDescriptor = opts.launchDescriptor;
 
   if (opts.autoMerge && opts.worktreePath) {
@@ -2472,7 +2497,16 @@ async function spawnV2Worker(
       },
       fence.read,
     ).catch(() => false);
-    if (!cleaned)
+    // The pane kill stops only the runtime client, so the container goes too, even when the pane cleanup failed.
+    const containerRemoved = (() => {
+      try {
+        removeWorkerContainer(launchDescriptor, opts.teamName, opts.workerName, opts.cwd);
+        return true;
+      } catch {
+        return false;
+      }
+    })();
+    if (!cleaned || !containerRemoved)
       throw new Error(
         `worker_startup_cleanup_unverified:${opts.workerName}:${paneId}`,
       );
@@ -3563,23 +3597,23 @@ export async function buildRecoveryPaneContext(
   paneAttemptId: string,
   instanceId: TeamInstanceId,
 ): Promise<PendingRecoveryPane> {
+  const recoveryConfig = await readTeamConfig(input.teamName, input.cwd);
+  // The container name is keyed on the team's leader_cwd, which may be a subdirectory of the recovery cwd.
   const currentProviderPath = currentLaunchBinaryPath(
     descriptor,
     input.teamName,
     sagaInput.workerName,
+    recoveryConfig?.leader_cwd ?? input.cwd,
   );
   const sameProviderPath =
     process.platform === "win32"
       ? currentProviderPath.toLowerCase() === descriptor.binary.toLowerCase()
       : currentProviderPath === descriptor.binary;
   if (!sameProviderPath) throw new Error("provider path changed");
-  // A killed pane can leave its container running under the deterministic name; the relaunch would fail on that name.
-  removeWorkerContainer(descriptor, input.teamName, sagaInput.workerName);
   const agentType = descriptor.provider;
   const workerCwd = worker.working_dir ?? input.cwd;
   const promptMode = isPromptModeAgent(agentType);
-  const recoveryConfig = await readTeamConfig(input.teamName, input.cwd);
-  const providerEnv = {
+  const providerEnv: Record<string, string> = {
     ...getModelWorkerEnv(
       input.teamName,
       sagaInput.workerName,
@@ -3594,6 +3628,18 @@ export async function buildRecoveryPaneContext(
       : {}),
     ...containerForwardedEnv(process.env),
   };
+  Object.assign(
+    providerEnv,
+    externalWorkerPushGuardEnv({
+      agentType,
+      cwd: input.cwd,
+      teamName: input.teamName,
+      workerName: sagaInput.workerName,
+      worktree: workerCwd,
+      prFlow: providerEnv.OMC_TEAM_PR_FLOW === "1",
+      inherited: providerEnv,
+    }),
+  );
   const gate: RecoveryActivationGate = {
     recoveryId: sagaInput.recoveryId,
     workerName: sagaInput.workerName,
@@ -3628,6 +3674,7 @@ export async function buildRecoveryPaneContext(
     ...(descriptor.binary_attestation && isWorkerBinaryAttestEnabled()
       ? { binaryAttestation: descriptor.binary_attestation }
       : {}),
+    ...(isWorkerBinaryAttestEnabled() ? { attestationRequired: true } : {}),
     cwd: workerCwd,
     env: providerEnv,
     timeoutMs: 300_000,
@@ -3666,10 +3713,11 @@ function currentLaunchBinaryPath(
   descriptor: { provider: CliAgentType; binary: string; args: readonly string[] },
   teamName: string,
   workerName: string,
+  leaderCwd: string,
 ): string {
   const runtime = containerRuntimeOfDescriptor(
     descriptor,
-    containerNameFor(teamName, workerName),
+    containerNameFor(teamName, workerName, leaderCwd),
   );
   return runtime
     ? resolveContainerRuntimeBinary(runtime)
@@ -5219,6 +5267,7 @@ const recoveryOwnerAttempts = new Map<string, Promise<unknown>>();
 export async function executeRecoverDeadWorkerV2Owner(
   input: RecoverDeadWorkerOwnerInput,
 ): Promise<RecoverDeadWorkerV2Result> {
+  registerTeamCustomProviders(input.cwd);
   const key = JSON.stringify([
     input.cwd,
     input.teamName,
@@ -6505,6 +6554,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             launchDescriptor,
             input.teamName,
             sagaInput.workerName,
+            config.leader_cwd ?? input.cwd,
           );
           const sameProviderPath =
             process.platform === "win32"
@@ -6741,6 +6791,9 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             launchDescriptor.provider,
             launchDescriptor.binary_attestation,
           );
+          // A killed pane can leave its container running under the deterministic name, and the new spawn would fail on that name.
+          // Only a new spawn needs the name free: an adopted live pane keeps its container.
+          removeWorkerContainer(launchDescriptor, input.teamName, sagaInput.workerName, config.leader_cwd ?? input.cwd);
           pending.startupContext = await spawnOwnedWorkerInPane(
             config.tmux_session,
             pending.ownership,
@@ -6761,6 +6814,10 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
                 replacement_generation: sagaInput.replacementGeneration,
                 pane_attempt_id: paneAttemptId,
               },
+              // The gate's attestation is what the pane's bootstrap spec must carry when the switch requires it.
+              ...(pending.gate.binaryAttestation
+                ? { binaryAttestation: pending.gate.binaryAttestation }
+                : {}),
               ...(ownershipResult.ownership.tmuxServerIdentity
                 ? {
                     tmuxServerIdentity:
@@ -7667,7 +7724,7 @@ async function rollbackUnpersistedNativeWorktreeStartup(
         return true;
       }
     }
-    await rm(teamRoot, { recursive: true, force: true });
+    await removeTeamStateTree(teamRoot);
     if (existsSync(teamRoot)) {
       await writeFailureMarker({
         rollback_error: "startup_state_removal_unverified",
@@ -7755,7 +7812,7 @@ function startupCleanupIncompleteError(cause: unknown): Error {
   return error;
 }
 
-async function rollbackStartedNativeWorktreeStartup(args: {
+export async function rollbackStartedNativeWorktreeStartup(args: {
   teamName: string;
   cwd: string;
   cause: unknown;
@@ -7770,6 +7827,10 @@ async function rollbackStartedNativeWorktreeStartup(args: {
     launchAttemptId?: string;
     provider: string;
     provenUnspawned?: boolean;
+  }>;
+  startedContainers: Array<{
+    workerName: string;
+    descriptor: WorkerLaunchDescriptor;
   }>;
   instance: TeamInstanceBinding;
 }): Promise<void> {
@@ -7793,39 +7854,128 @@ async function rollbackStartedNativeWorktreeStartup(args: {
     // Preserve the initiating startup error; evidence write failure is handled
     // as cleanup uncertainty only when cleanup is otherwise required.
   }
+  // Each container is removed by name before the panes: the pane kill stops only the runtime client, not the container it started.
+  // A failure is recorded and the remaining containers and panes are still cleaned up.
+  const cleanupErrors: unknown[] = [];
+  for (const container of args.startedContainers) {
+    try {
+      removeWorkerContainer(
+        container.descriptor,
+        args.teamName,
+        container.workerName,
+        args.cwd,
+      );
+    } catch {
+      cleanupErrors.push(
+        new Error(
+          `worker_cleanup_incomplete:${container.workerName}:container_remove_failed`,
+        ),
+      );
+    }
+  }
   try {
     for (const worker of args.launchedWorkers ?? []) {
-      if (!worker.launchAttemptId) {
-        let provenUnspawned = worker.provenUnspawned === true;
-        if (!provenUnspawned) {
-          try {
-            const config = await readTeamConfig(args.teamName, args.cwd);
-            provenUnspawned =
-              config?.workers.find(
-                (candidate) =>
-                  candidate.name === worker.name &&
-                  candidate.pane_id === worker.paneId,
-              )?.proven_unspawned_pane === true;
-          } catch {
-            provenUnspawned = false;
+      try {
+        if (!worker.launchAttemptId) {
+          let provenUnspawned = worker.provenUnspawned === true;
+          if (!provenUnspawned) {
+            try {
+              const config = await readTeamConfig(args.teamName, args.cwd);
+              provenUnspawned =
+                config?.workers.find(
+                  (candidate) =>
+                    candidate.name === worker.name &&
+                    candidate.pane_id === worker.paneId,
+                )?.proven_unspawned_pane === true;
+            } catch {
+              provenUnspawned = false;
+            }
           }
+          if (provenUnspawned) {
+            const ownership: WorkerPaneOwnership = {
+              provider: providerForTeamTarget(args.sessionName, worker.paneId),
+              providerTarget: args.sessionName,
+              paneId: worker.paneId,
+              splitTarget: "",
+              leaderPaneId: args.leaderPaneId ?? "",
+              reservedPaneIds: args.workerPaneIds.filter(
+                (paneId) => paneId !== worker.paneId,
+              ),
+              source: "adopted",
+              ...(worker.paneId.startsWith("%") && args.tmuxServerIdentity
+                ? { tmuxServerIdentity: args.tmuxServerIdentity }
+                : {}),
+            };
+            if (await cleanupProvenUnspawnedPane(ownership)) continue;
+            await writeStartedStartupRollbackEvidence({
+              ...args,
+              reason: "provider_cleanup_unverified",
+              worker: worker.name,
+            });
+            throw new Error(
+              `worker_cleanup_incomplete:${worker.name}:provider_cleanup_unverified`,
+            );
+          }
+          await writeStartedStartupRollbackEvidence({
+            ...args,
+            reason: "missing_launch_attempt_id",
+            worker: worker.name,
+          });
+          throw new Error(
+            `worker_cleanup_incomplete:${worker.name}:missing_launch_attempt_id`,
+          );
         }
-        if (provenUnspawned) {
-          const ownership: WorkerPaneOwnership = {
-            provider: providerForTeamTarget(args.sessionName, worker.paneId),
-            providerTarget: args.sessionName,
-            paneId: worker.paneId,
-            splitTarget: "",
-            leaderPaneId: args.leaderPaneId ?? "",
-            reservedPaneIds: args.workerPaneIds.filter(
-              (paneId) => paneId !== worker.paneId,
-            ),
-            source: "adopted",
-            ...(worker.paneId.startsWith("%") && args.tmuxServerIdentity
-              ? { tmuxServerIdentity: args.tmuxServerIdentity }
-              : {}),
-          };
-          if (await cleanupProvenUnspawnedPane(ownership)) continue;
+        const attempt = await loadWorkerLaunchAttempt({
+          cwd: args.cwd,
+          teamName: args.teamName,
+          instanceId: args.instance.instance_id,
+          workerName: worker.name,
+          paneId: worker.paneId,
+          provider: worker.provider as CliAgentType,
+          attemptId: worker.launchAttemptId,
+          runtimeCliPath: resolveRuntimeCliPath(),
+        });
+        if (
+          !attempt ||
+          attempt.attempt_id !== worker.launchAttemptId ||
+          attempt.pane_id !== worker.paneId
+        ) {
+          await writeStartedStartupRollbackEvidence({
+            ...args,
+            reason: "launch_attempt_identity_unverified",
+            worker: worker.name,
+          });
+          throw new Error(
+            `worker_cleanup_incomplete:${worker.name}:launch_attempt_identity_unverified`,
+          );
+        }
+        const ownership: WorkerPaneOwnership = {
+          provider: providerForTeamTarget(args.sessionName, worker.paneId),
+          providerTarget: args.sessionName,
+          paneId: worker.paneId,
+          splitTarget: "",
+          leaderPaneId: args.leaderPaneId ?? "",
+          reservedPaneIds: args.workerPaneIds.filter((p) => p !== worker.paneId),
+          source: "adopted",
+          ...(worker.paneId.startsWith("%") && args.tmuxServerIdentity
+            ? { tmuxServerIdentity: args.tmuxServerIdentity }
+            : {}),
+        };
+        const fence = paneTreeFence(ownership);
+        const cleaned = await retireAndCleanupCurrentWorkerLaunchAttempt(
+          attempt,
+          "startup_rollback",
+          async () => {
+            await fence.terminate();
+            if ((await getOwnedWorkerLiveness(ownership)) === "dead") return true;
+            await killOwnedWorkerPane({
+              ...ownership,
+            });
+            return (await getOwnedWorkerLiveness(ownership)) === "dead";
+          },
+          fence.read,
+        );
+        if (cleaned !== true) {
           await writeStartedStartupRollbackEvidence({
             ...args,
             reason: "provider_cleanup_unverified",
@@ -7835,77 +7985,12 @@ async function rollbackStartedNativeWorktreeStartup(args: {
             `worker_cleanup_incomplete:${worker.name}:provider_cleanup_unverified`,
           );
         }
-        await writeStartedStartupRollbackEvidence({
-          ...args,
-          reason: "missing_launch_attempt_id",
-          worker: worker.name,
-        });
-        throw new Error(
-          `worker_cleanup_incomplete:${worker.name}:missing_launch_attempt_id`,
-        );
-      }
-      const attempt = await loadWorkerLaunchAttempt({
-        cwd: args.cwd,
-        teamName: args.teamName,
-        instanceId: args.instance.instance_id,
-        workerName: worker.name,
-        paneId: worker.paneId,
-        provider: worker.provider as CliAgentType,
-        attemptId: worker.launchAttemptId,
-        runtimeCliPath: resolveRuntimeCliPath(),
-      });
-      if (
-        !attempt ||
-        attempt.attempt_id !== worker.launchAttemptId ||
-        attempt.pane_id !== worker.paneId
-      ) {
-        await writeStartedStartupRollbackEvidence({
-          ...args,
-          reason: "launch_attempt_identity_unverified",
-          worker: worker.name,
-        });
-        throw new Error(
-          `worker_cleanup_incomplete:${worker.name}:launch_attempt_identity_unverified`,
-        );
-      }
-      const ownership: WorkerPaneOwnership = {
-        provider: providerForTeamTarget(args.sessionName, worker.paneId),
-        providerTarget: args.sessionName,
-        paneId: worker.paneId,
-        splitTarget: "",
-        leaderPaneId: args.leaderPaneId ?? "",
-        reservedPaneIds: args.workerPaneIds.filter((p) => p !== worker.paneId),
-        source: "adopted",
-        ...(worker.paneId.startsWith("%") && args.tmuxServerIdentity
-          ? { tmuxServerIdentity: args.tmuxServerIdentity }
-          : {}),
-      };
-      const fence = paneTreeFence(ownership);
-      const cleaned = await retireAndCleanupCurrentWorkerLaunchAttempt(
-        attempt,
-        "startup_rollback",
-        async () => {
-          await fence.terminate();
-          if ((await getOwnedWorkerLiveness(ownership)) === "dead") return true;
-          await killOwnedWorkerPane({
-            ...ownership,
-          });
-          return (await getOwnedWorkerLiveness(ownership)) === "dead";
-        },
-        fence.read,
-      );
-      if (cleaned !== true) {
-        await writeStartedStartupRollbackEvidence({
-          ...args,
-          reason: "provider_cleanup_unverified",
-          worker: worker.name,
-        });
-        throw new Error(
-          `worker_cleanup_incomplete:${worker.name}:provider_cleanup_unverified`,
-        );
+      } catch (error) {
+        cleanupErrors.push(error);
       }
     }
     if (
+      cleanupErrors.length === 0 &&
       sessionCleanupRequired &&
       !(
         args.workerPaneIds.length === 0 &&
@@ -7952,7 +8037,7 @@ async function rollbackStartedNativeWorktreeStartup(args: {
         }
       }
     }
-    if (worktreeCleanupRequired) {
+    if (cleanupErrors.length === 0 && worktreeCleanupRequired) {
       const cleanup = cleanupTeamWorktrees(args.teamName, args.cwd);
       if (cleanup.preserved.length > 0) {
         throw new Error(
@@ -7960,27 +8045,35 @@ async function rollbackStartedNativeWorktreeStartup(args: {
         );
       }
     }
-    try {
-      await disposeTeamInstanceUnderLock(
-        args.instance,
-        TEAM_INSTANCE_FINAL_DISPOSAL_AUTHORIZATION,
-      );
-    } catch (error) {
-      throw new Error(
-        `worker_cleanup_incomplete:state_cleanup_unverified:${error instanceof Error ? error.message : String(error)}`,
-      );
+    if (cleanupErrors.length === 0) {
+      try {
+        await disposeTeamInstanceUnderLock(
+          args.instance,
+          TEAM_INSTANCE_FINAL_DISPOSAL_AUTHORIZATION,
+        );
+      } catch (error) {
+        throw new Error(
+          `worker_cleanup_incomplete:state_cleanup_unverified:${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
     }
   } catch (error) {
-    try {
-      await writeStartedStartupRollbackEvidence({
-        ...args,
-        reason: error instanceof Error ? error.message : String(error),
-      });
-    } catch {
-      // Evidence write failures remain a cleanup failure.
-    }
-    throw startupCleanupIncompleteError(error);
+    cleanupErrors.push(error);
   }
+  if (cleanupErrors.length === 0) return;
+  try {
+    await writeStartedStartupRollbackEvidence({
+      ...args,
+      reason: cleanupErrors
+        .map((error) => (error instanceof Error ? error.message : String(error)))
+        .join("; "),
+    });
+  } catch {
+    // Evidence write failures remain a cleanup failure.
+  }
+  // Every container and pane was attempted. The cleanup failure is thrown; the start
+  // error stays in `cause`, and startup-failure.json records both.
+  throw startupCleanupIncompleteError(args.cause);
 }
 
 // ---------------------------------------------------------------------------
@@ -7988,8 +8081,9 @@ async function rollbackStartedNativeWorktreeStartup(args: {
 // ---------------------------------------------------------------------------
 
 function resolveLeaderClaudeSessionId(): string | undefined {
+  // The host sets the session id in a Bash command as CLAUDE_CODE_SESSION_ID; the shared resolver reads it with the others.
   for (const raw of [
-    process.env.CLAUDE_SESSION_ID,
+    resolveHostBashSessionId(),
     process.env.OMC_SESSION_ID,
   ]) {
     const candidate = typeof raw === "string" ? raw.trim() : "";
@@ -8064,7 +8158,7 @@ export interface TeamStartupPlan {
   startupAllocations: StartupAllocation[];
   startupByWorker: Map<string, number>;
   startupAssignments: Map<string, StartupAssignment>;
-  resolvedBinaryPaths: Map<CliAgentType, string>;
+  resolvedBinaryPaths: ReadonlyMap<CliAgentType, string>;
   missingBinaryReasons: Array<{ agentType: CliAgentType; reason: string }>;
 }
 
@@ -8076,7 +8170,8 @@ function readWorktreeModeEnv(env: NodeJS.ProcessEnv): string | undefined {
  * Resolve every startup decision that precedes the first team side effect:
  * input validation, instance binding, routing snapshot, worktree mode, startup
  * allocation, and provider binary paths. Reads only `config` and `deps` and
- * writes nothing. Missing binaries are reported in `missingBinaryReasons`; the
+ * writes no state; the only side effect is registering the config's custom
+ * providers in this process. Missing binaries are reported in `missingBinaryReasons`; the
  * caller decides whether that is fatal.
  */
 export function resolveTeamStartupPlan(
@@ -8124,7 +8219,11 @@ export function resolveTeamStartupPlan(
       ? { instanceId: config.instanceId }
       : {}),
   });
-  const leaderCwd = instance.cwd;
+  // leaderCwd is the working directory of the team: the leader panel, worker
+  // panels and worktrees, and git. It is the directory the team was started
+  // from. Team identity and state (locks, reservations, state root) stay at
+  // instance.cwd, the repository root, and state paths anchor on it themselves.
+  const leaderCwd = canonicalTeamCwd(resolve(config.cwd));
 
   // Resolve routing snapshot ONCE at team creation. The snapshot is immutable
   // for the team's lifetime (stickiness per plan AC-10): spawn/scaleUp/restart
@@ -8132,7 +8231,7 @@ export function resolveTeamStartupPlan(
   // do NOT change routing — user must recreate the team to pick up changes.
   const pluginCfg = deps.pluginConfig;
   // An injected config skips loadConfig, so its custom providers are registered here.
-  registerCustomProviders(pluginCfg.team?.customProviders);
+  registerCustomProviders(pluginCfg.team?.customProviders, deps.env);
   const resolvedRouting = buildResolvedRoutingSnapshot(pluginCfg);
   let worktreeMode: TeamWorktreeMode = normalizeTeamWorktreeMode(
     readWorktreeModeEnv(deps.env) ?? pluginCfg.team?.ops?.worktreeMode,
@@ -8140,19 +8239,19 @@ export function resolveTeamStartupPlan(
 
   // Team PR flow (OMC_TEAM_PR_FLOW=1): each worker publishes its own named branch as a pull request
   // against the leader branch. Auto-merge would merge those branches itself, so the two are exclusive.
-  const prFlow = process.env.OMC_TEAM_PR_FLOW === "1";
+  const prFlow = deps.env.OMC_TEAM_PR_FLOW === "1";
   if (prFlow && config.autoMerge) {
     throw new Error(
       "PR flow excludes auto-merge: unset OMC_TEAM_PR_FLOW or drop autoMerge",
     );
   }
-  if (prFlow && process.env.OMC_TEAM_RESUME_BRANCH) {
+  if (prFlow && deps.env.OMC_TEAM_RESUME_BRANCH) {
     // The PR flow guard allows pushes only to omc-team/<team>/<worker>, so a resumed branch could never publish.
     throw new Error(
       "OMC_TEAM_RESUME_BRANCH cannot be combined with OMC_TEAM_PR_FLOW=1: the worker could not push its branch",
     );
   }
-  if (config.autoMerge && process.env.OMC_TEAM_RESUME_BRANCH) {
+  if (config.autoMerge && deps.env.OMC_TEAM_RESUME_BRANCH) {
     // The merge orchestrator watches omc-team/<team>/<worker>, so a resumed branch would never be merged.
     throw new Error(
       "OMC_TEAM_RESUME_BRANCH cannot be combined with auto-merge: the orchestrator merges omc-team/<team>/<worker>, not the resumed branch",
@@ -8206,14 +8305,14 @@ export function resolveTeamStartupPlan(
   // Resolve the exact startup allocation before any side effects so preflight
   // covers only providers that can actually be launched. Explicit owners win;
   // the remaining tasks use the same role-aware allocator as startup below.
-  const startupAllocations: StartupAllocation[] = [];
+  const explicitAllocations: StartupAllocation[] = [];
   const unownedTaskIndices: number[] = [];
   for (let i = 0; i < config.tasks.length; i++) {
     const dependencies = dependencyByIndex.get(i) ?? [];
     if (dependencies.length > 0) continue;
     const owner = config.tasks[i]?.owner;
     if (typeof owner === "string" && workerNameSet.has(owner)) {
-      startupAllocations.push({
+      explicitAllocations.push({
         workerName: owner,
         taskIndex: i,
         reason: "explicit owner",
@@ -8222,52 +8321,71 @@ export function resolveTeamStartupPlan(
       unownedTaskIndices.push(i);
     }
   }
-  // Worker identity for allocation and trust: the fallback agent type and the configured role.
-  const workerIdentity = (i: number): { agentType: string; role: string } => {
-    const agentType = (agentTypes[i % agentTypes.length] ??
-      agentTypes[0] ??
-      "claude") as string;
-    return { agentType, role: config.workerRoles?.[i] ?? agentType };
-  };
-  const workerTrust = new Map<string, TrustLevel>();
-  if (deps.routing) {
-    for (let i = 0; i < workerNames.length; i++) {
-      const { agentType, role } = workerIdentity(i);
-      const completions =
-        deps.routing.trackRecord[trackRecordKey(agentType, role)]?.completions ?? 0;
-      workerTrust.set(workerNames[i]!, trustLevelFor(completions));
+  // A worker is stored with the (CLI, role) of its startup task: the task's resolved provider and role,
+  // else the fallback agent type and the configured role (workerRoleOf). Its trust and profile are read
+  // under that same pair. Allocation matches tasks on the configured role, as before; each unowned task is
+  // allocated on its own so every candidate is scored for the pair it would start with on that task.
+  // Without track record (OMC_TEAM_TRACK_RECORD off) candidates carry the configured role and nothing else.
+  const agentTypeOf = (i: number): CliAgentType =>
+    (agentTypes[i % agentTypes.length] ?? agentTypes[0] ?? "claude") as CliAgentType;
+  const roleRoutingConfig = pluginCfg.team?.roleRouting as
+    | Partial<Record<CanonicalTeamRole, TeamRoleAssignmentSpec>>
+    | undefined;
+  const configuredRole = (i: number): string =>
+    workerRoleOf(undefined, config.workerRoles?.[i], agentTypeOf(i));
+  const storedIdentity = (
+    i: number,
+    taskIndex: number | undefined,
+  ): { cli: CliAgentType; role: string } => {
+    const fallback = agentTypeOf(i);
+    if (taskIndex === undefined) {
+      return { cli: fallback, role: configuredRole(i) };
     }
-  }
-  if (unownedTaskIndices.length > 0) {
-    const allocationTasks: TaskAllocationInput[] = unownedTaskIndices.map(
-      (idx) => ({
-        id: String(idx),
-        subject: config.tasks[idx].subject,
-        description: config.tasks[idx].description,
-        ...(config.tasks[idx].role ? { role: config.tasks[idx].role } : {}),
-        ...(typeof config.tasks[idx].metadata?.risk === "string"
-          ? { risk: config.tasks[idx].metadata!.risk as string }
-          : {}),
-      }),
+    const assignment = resolveTaskAssignment(
+      config.tasks[taskIndex]!,
+      resolvedRouting,
+      roleRoutingConfig,
+      fallback,
     );
-    const allocationWorkers: WorkerAllocationInput[] = workerNames.map(
-      (name, i) => {
-        const { agentType, role } = workerIdentity(i);
-        const profile = workerProfile(deps.routing, role, agentType);
-        const trust = workerTrust.get(name);
-        return {
-          name,
-          role,
-          currentLoad: 0,
-          ...(profile ? { profile } : {}),
-          ...(trust ? { trust } : {}),
-        };
-      },
-    );
-    for (const r of allocateTasksToWorkers(
-      allocationTasks,
-      allocationWorkers,
-    )) {
+    return {
+      cli: assignment.agentType,
+      role: workerRoleOf(assignment.role, config.workerRoles?.[i], fallback),
+    };
+  };
+  const candidate = (
+    i: number,
+    currentLoad: number,
+    taskIndex: number,
+  ): WorkerAllocationInput => {
+    const name = workerNames[i]!;
+    if (!deps.routing) return { name, role: configuredRole(i), currentLoad };
+    const { cli, role } = storedIdentity(i, taskIndex);
+    const profile = workerProfile(deps.routing, role, cli);
+    const completions = deps.routing.trackRecord[trackRecordKey(cli, role)]?.completions ?? 0;
+    return {
+      name,
+      role: configuredRole(i),
+      currentLoad,
+      ...(profile ? { profile } : {}),
+      trust: trustLevelFor(completions),
+    };
+  };
+  const startupAllocations: StartupAllocation[] = [...explicitAllocations];
+  const loads = workerNames.map(() => 0);
+  for (const idx of unownedTaskIndices) {
+    const task = config.tasks[idx]!;
+    const allocationTask: TaskAllocationInput = {
+      id: String(idx),
+      subject: task.subject,
+      description: task.description,
+      ...(task.role ? { role: task.role } : {}),
+      ...(typeof task.metadata?.risk === "string"
+        ? { risk: task.metadata!.risk as string }
+        : {}),
+    };
+    const candidates = workerNames.map((_, i) => candidate(i, loads[i]!, idx));
+    for (const r of allocateTasksToWorkers([allocationTask], candidates)) {
+      loads[workerNames.indexOf(r.workerName)]! += 1;
       startupAllocations.push({
         workerName: r.workerName,
         taskIndex: Number(r.taskId),
@@ -8282,6 +8400,14 @@ export function resolveTeamStartupPlan(
   for (const allocation of startupAllocations) {
     if (!startupByWorker.has(allocation.workerName)) {
       startupByWorker.set(allocation.workerName, allocation.taskIndex);
+    }
+  }
+  const workerTrust = new Map<string, TrustLevel>();
+  if (deps.routing) {
+    for (let i = 0; i < workerNames.length; i++) {
+      const { cli, role } = storedIdentity(i, startupByWorker.get(workerNames[i]!));
+      const completions = deps.routing.trackRecord[trackRecordKey(cli, role)]?.completions ?? 0;
+      workerTrust.set(workerNames[i]!, trustLevelFor(completions));
     }
   }
 
@@ -8370,6 +8496,8 @@ export async function startTeamV2(
   config: StartTeamV2Config,
 ): Promise<TeamRuntimeV2> {
   const pluginCfg: PluginConfig = config.pluginConfig ?? loadConfig();
+  // Decided once at team start and stored in the team config: worker processes never receive OMC_TEAM_TRACK_RECORD.
+  const trackRecordEnabled = isTeamRoutingEnabled();
   const plan = resolveTeamStartupPlan(config, {
     pluginConfig: pluginCfg,
     env: process.env,
@@ -8402,19 +8530,20 @@ export async function startTeamV2(
   const agentTypes = config.agentTypes as CliAgentType[];
   const resolvedBinaryAttestations = new Map<CliAgentType, WorkerBinaryAttestation>();
   for (const [agentType, binaryPath] of resolvedBinaryPaths) {
-    const attestation = attestWorkerBinary(agentType, binaryPath);
+    // The attested file is the one the pane runs: the container runtime for a container team.
+    const attestation = attestWorkerBinary(agentType, hostLaunchBinary(binaryPath));
     if (attestation) resolvedBinaryAttestations.set(agentType, attestation);
   }
 
   // Clean up any stale reservations from dead processes BEFORE acquiring the lifecycle lock.
   // This prevents nested lock acquisition and ensures old dead-owner reservations don't block startup.
   try {
-    await cleanupStaleReservations(sanitized, leaderCwd);
+    await cleanupStaleReservations(sanitized, instance.cwd);
   } catch {
     // Best-effort; proceed even if cleanup fails
   }
 
-  return withTeamInstanceLifecycleLock(leaderCwd, sanitized, async () => {
+  return withTeamInstanceLifecycleLock(instance.cwd, sanitized, async () => {
     // A binary swapped after preflight is refused before any state exists.
     for (const [agentType, attestation] of resolvedBinaryAttestations) {
       assertWorkerBinaryAttested(agentType, attestation);
@@ -8441,18 +8570,22 @@ export async function startTeamV2(
         instance,
       );
     };
+    const startedContainers: Array<{
+      workerName: string;
+      descriptor: WorkerLaunchDescriptor;
+    }> = [];
     const rollbackAfterConfig = async (
       args: Omit<
         Parameters<typeof rollbackStartedNativeWorktreeStartup>[0],
-        "instance"
+        "instance" | "startedContainers"
       >,
     ): Promise<void> => {
       if (startupRollbackIssued) return;
       startupRollbackIssued = true;
-      await rollbackStartedNativeWorktreeStartup({ ...args, instance });
+      await rollbackStartedNativeWorktreeStartup({ ...args, instance, startedContainers });
     };
     try {
-      const pendingConfig = buildTeamInstancePendingConfig(instance);
+      const pendingConfig = buildTeamInstancePendingConfig(instance, leaderCwd);
       const pendingConfigPath = absPath(leaderCwd, TeamPaths.config(sanitized));
       await mkdir(join(pendingConfigPath, ".."), { recursive: true });
       await writeFile(
@@ -8489,7 +8622,7 @@ export async function startTeamV2(
         recursive: true,
       });
       await mkdir(
-        join(getOmcRoot(leaderCwd), "state", "team", sanitized, "mailbox"),
+        join(teamOmcRoot(leaderCwd), "state", "team", sanitized, "mailbox"),
         { recursive: true },
       );
 
@@ -8609,6 +8742,7 @@ export async function startTeamV2(
             teamName: sanitized,
             workerName,
             cwd: worktree?.path ?? leaderCwd,
+            leaderCwd,
             resolvedBinaryPath: binary,
             model: assignment.model,
             reasoningEffort: assignment.reasoningEffort,
@@ -8707,12 +8841,11 @@ export async function startTeamV2(
       return {
         name: wName,
         index: i + 1,
-        role:
-          preparedLaunches.get(wName)?.role ??
-          config.workerRoles?.[i] ??
-          ((agentTypes[i % agentTypes.length] ??
-            agentTypes[0] ??
-            "claude") as string),
+        role: workerRoleOf(
+          preparedLaunches.get(wName)?.role,
+          config.workerRoles?.[i],
+          (agentTypes[i % agentTypes.length] ?? agentTypes[0] ?? "claude") as string,
+        ),
         worker_cli: preparedLaunches.get(wName)!.descriptor.provider,
         launch_descriptor: preparedLaunches.get(wName)!.descriptor,
         ...(preparedLaunches.get(wName)?.cliHome ? { cli_home: preparedLaunches.get(wName)!.cliHome } : {}),
@@ -8768,6 +8901,8 @@ export async function startTeamV2(
       workspace_mode: workspaceMode,
       worktree_mode: worktreeMode,
       ...(prFlowBaseBranch !== undefined ? { pr_flow_base_branch: prFlowBaseBranch } : {}),
+      track_record_enabled: trackRecordEnabled,
+      ...(isStackBaseEnabled() ? { stack_base: true } : {}),
       lifecycle_state: "starting",
       service_descriptor: config.autoMerge
         ? {
@@ -8837,6 +8972,8 @@ export async function startTeamV2(
       workspace_mode: teamConfig.workspace_mode,
       worktree_mode: teamConfig.worktree_mode,
       ...(teamConfig.pr_flow_base_branch !== undefined ? { pr_flow_base_branch: teamConfig.pr_flow_base_branch } : {}),
+      track_record_enabled: teamConfig.track_record_enabled,
+      ...(teamConfig.stack_base === true ? { stack_base: true } : {}),
       leader_pane_id: leaderPaneId,
       hud_pane_id: null,
       resize_hook_name: null,
@@ -8891,6 +9028,10 @@ export async function startTeamV2(
         if (!prepared) continue;
         const workerInfo = workersInfo[workerIndex];
         if (!workerInfo) continue;
+        startedContainers.push({
+          workerName: wName,
+          descriptor: prepared.descriptor,
+        });
         const workerLaunch = await spawnV2Worker({
           sessionName,
           ...(session.tmuxServerIdentity
@@ -9425,6 +9566,9 @@ async function processCliWorkerVerdictsUnderLock(
   );
   const logCursorTransitionMarkerFailure = createSwallowedErrorLogger(
     "team.runtime-v2.processCliWorkerVerdicts Cursor transition marker failed",
+  );
+  const logTrackRecordFailure = createSwallowedErrorLogger(
+    "team.runtime-v2.processCliWorkerVerdicts track record failed",
   );
   const logCursorTransitionFailure = async (
     outputFile: string,
@@ -10169,6 +10313,9 @@ async function processCliWorkerVerdictsUnderLock(
                       verdict_findings: payload.findings,
                       verdict_role: payload.role,
                       verdict_source: "cli_worker_output_contract",
+                      ...(terminalStatus === "completed"
+                        ? await completionMetadataFor(sanitized, cwd, worker.name)
+                        : {}),
                     },
                     ...(terminalStatus === "failed"
                       ? {
@@ -10295,6 +10442,22 @@ async function processCliWorkerVerdictsUnderLock(
         await teamMarkTaskCompleted(sanitized, targetTaskId, cwd).catch(
           logCompletionMarkerFailure,
         );
+      }
+      // A status transition records the outcome; the verdict publish is the other path that completes a task.
+      try {
+        const published = await teamReadTask(sanitized, targetTaskId, cwd);
+        if (published) {
+          const durationMs = Date.now() - Date.parse(published.created_at);
+          await recordTeamTrackRecordOutcome(
+            sanitized,
+            cwd,
+            worker.name,
+            terminalStatus,
+            Number.isFinite(durationMs) && durationMs >= 0 ? durationMs : 0,
+          );
+        }
+      } catch (error) {
+        logTrackRecordFailure(error);
       }
     }
 
@@ -10696,14 +10859,19 @@ export async function monitorTeamV2(
 /**
  * Best-effort cleanup of stale (pending) team reservations owned by dead
  * processes. Acquires the lifecycle lock to ensure race-safe removal.
- * This allows new teams to be created even if a previous team's reservation
- * file was left behind due to process death during startup.
+ * A dead owner's reservation is released only when its state root is missing
+ * or empty. A non-empty root keeps its reservation by design: the reservation
+ * is then the only instance authority for that team's state. Recover such a
+ * team by shutting it down with its original instance id.
  */
 export async function cleanupStaleReservations(
   teamName: string,
   cwd: string,
 ): Promise<void> {
   const sanitized = sanitizeTeamName(teamName);
+  const logReleaseRefused = createSwallowedErrorLogger(
+    "team.runtime-v2.cleanupStaleReservations release refused",
+  );
   try {
     await withTeamInstanceLifecycleLock(
       cwd,
@@ -10758,8 +10926,17 @@ export async function cleanupStaleReservations(
           "pid" | "process_started_at"
         >;
         if (isProcessIdentityDead(ownerRecord)) {
-          // Owner process is dead; clean up this reservation
-          await unlink(reservationPath);
+          // Owner process is dead. Release through the failed-startup path:
+          // it removes an empty state root and refuses a non-empty one, so
+          // live team state keeps its instance authority.
+          try {
+            await releaseFailedStartupReservationUnderLock(
+              reservation as TeamInstanceReservation,
+            );
+          } catch (error) {
+            // Refused (for example a non-empty state root): the reservation stays.
+            logReleaseRefused(error);
+          }
         }
       },
       5_000,
@@ -11749,15 +11926,17 @@ export async function shutdownTeamV2(
 
   // Stopping a pane stops only the runtime client; a worker container is removed by name.
   // Every container is tried before the shutdown is reported failed, so one failure does not leave the others running.
+  // Container names are keyed on the team's leader_cwd, not on the directory the command runs from.
+  const containerCwd = config.leader_cwd ?? cwd;
   const containerFailures: string[] = [];
   for (const worker of config.workers) {
     if (
       !worker.launch_descriptor ||
-      !isContainerLaunch(worker.launch_descriptor, sanitized, worker.name)
+      !isContainerLaunch(worker.launch_descriptor, sanitized, worker.name, containerCwd)
     )
       continue;
     try {
-      removeWorkerContainer(worker.launch_descriptor, sanitized, worker.name);
+      removeWorkerContainer(worker.launch_descriptor, sanitized, worker.name, containerCwd);
     } catch (err) {
       containerFailures.push(
         `${worker.name}: ${err instanceof Error ? err.message : String(err)}`,
@@ -11838,7 +12017,7 @@ export async function shutdownTeamV2(
       let worktreeCleanupFailure: string | null = null;
       let preservedWorktrees = 0;
       try {
-        const worktreeCleanup = cleanupTeamWorktrees(sanitized, cwd);
+        const worktreeCleanup = cleanupTeamWorktrees(sanitized, cwd, config?.leader_cwd);
         preservedWorktrees = worktreeCleanup.preserved.length;
       } catch (err) {
         preservedWorktrees = 1;
@@ -11885,7 +12064,7 @@ export async function shutdownTeamV2(
 // ---------------------------------------------------------------------------
 
 export async function findActiveTeamsV2(cwd: string): Promise<string[]> {
-  const root = join(getOmcRoot(cwd), "state", "team");
+  const root = join(teamOmcRoot(cwd), "state", "team");
   if (!existsSync(root)) return [];
   const entries = await readdir(root, { withFileTypes: true });
   const active: string[] = [];

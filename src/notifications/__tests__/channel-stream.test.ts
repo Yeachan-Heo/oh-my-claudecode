@@ -3,13 +3,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { recordChannelStreamRow } from '../../../scripts/lib/progress-draft.mjs';
+import { setOffRecord } from '../../../scripts/lib/off-record-gate.mjs';
 import { ChannelStream, createDaemonChannelStream, typingIntervalMs } from '../channel-stream.js';
 import { discordDestination, slackDestination, telegramDestination, type HttpRequest, type HttpResponse } from '../channel-transports.js';
 
 const SAVED: Record<string, string | undefined> = {};
-/** Ten minutes without a progress row ends the typing action. */
+/** Twenty seconds without a row end the typing action and the draft. */
+const DRAFT_SILENCE_MS = 20 * 1000;
+/** A progress file silent this long belongs to a dead session. */
 const TYPING_SILENCE_MS = 10 * 60 * 1000;
-const KEYS = ['OMC_CHANNEL_STREAM', 'OMC_HOME', 'OMC_STATE_DIR', 'TMUX_PANE'];
+const KEYS = ['OMC_CHANNEL_STREAM', 'OMC_HOME', 'OMC_STATE_DIR', 'TMUX_PANE', 'OMC_OFF_RECORD', 'OMC_JEV_LOG_DIR'];
 
 let base: string;
 let proj: string;
@@ -101,15 +104,6 @@ describe('channel stream progress draft over Telegram', () => {
     await feed(stream, 'StopFailure', 's2', 2500, { error: 'rate_limit' });
     expect(count('deleteMessage')).toBe(0);
     expect(existsSync(pointerPath('s2'))).toBe(false);
-  });
-
-  it('deletes the draft when the user interrupts the turn', async () => {
-    const stream = makeStream();
-    await feed(stream, 'UserPromptSubmit', 's3', 0);
-    await feed(stream, 'PostToolUse', 's3', 500, { tool_name: 'Bash', tool_input: { command: 'ls' } });
-    await feed(stream, 'PostToolUse', 's3', 2000, { tool_name: 'Bash', tool_input: { command: 'ls' } });
-    await feed(stream, 'Interrupt', 's3', 2500);
-    expect(count('deleteMessage')).toBe(1);
   });
 
   it('deletes the draft after twenty seconds without a row', async () => {
@@ -309,31 +303,39 @@ describe('channel stream typing indicator over Telegram', () => {
     };
     const stream = typingStream(failing);
     recordChannelStreamRow('UserPromptSubmit', { session_id: 't2', cwd: proj }, proj);
-    for (let at = 0; at <= 30000; at += 500) await stream.tick(at);
+    // A tool row every half second keeps the turn from its silence stop, so only the failure limit can end the action.
+    for (let at = 0; at <= 30000; at += 500) {
+      recordChannelStreamRow('PostToolUse', { session_id: 't2', cwd: proj, tool_name: 'Bash', tool_input: { command: 'ls' } }, proj);
+      await stream.tick(at);
+    }
     expect(typingCalls()).toHaveLength(5);
   });
 
-  it('stops the action after ten minutes without a row, and the turn still ends normally', async () => {
+  it('stops the action after the silence limit without a row, and the turn still ends normally', async () => {
     const stream = typingStream();
     const t0 = Date.now();
     recordChannelStreamRow('UserPromptSubmit', { session_id: 't5', cwd: proj }, proj);
     await stream.tick(t0);
-    for (let at = t0 + 4000; at < t0 + TYPING_SILENCE_MS; at += 4000) await stream.tick(at);
+    for (let at = t0 + 4000; at < t0 + DRAFT_SILENCE_MS; at += 4000) await stream.tick(at);
     const before = typingCalls().length;
-    expect(before).toBe(150);
-    for (let at = t0 + TYPING_SILENCE_MS + 4000; at <= t0 + TYPING_SILENCE_MS + 20000; at += 4000) await stream.tick(at);
+    expect(before).toBe(5);
+    for (let at = t0 + DRAFT_SILENCE_MS + 4000; at <= t0 + DRAFT_SILENCE_MS + 20000; at += 4000) await stream.tick(at);
     expect(typingCalls()).toHaveLength(before);
+    recordChannelStreamRow('Stop', { session_id: 't5', cwd: proj, last_assistant_message: 'done' }, proj);
+    await stream.tick(t0 + DRAFT_SILENCE_MS + 24000);
+    expect(typingCalls()).toHaveLength(before);
+    expect(existsSync(pointerPath('t5'))).toBe(false);
   });
 
-  it('brings the action back when a tool row arrives after the ten-minute stop', async () => {
+  it('brings the action back when a tool row arrives after the silence stop', async () => {
     const stream = typingStream();
     const t0 = Date.now();
     recordChannelStreamRow('UserPromptSubmit', { session_id: 't7', cwd: proj }, proj);
     await stream.tick(t0);
-    for (let at = t0 + 4000; at <= t0 + TYPING_SILENCE_MS + 4000; at += 4000) await stream.tick(at);
+    for (let at = t0 + 4000; at <= t0 + DRAFT_SILENCE_MS + 4000; at += 4000) await stream.tick(at);
     const stopped = typingCalls().length;
     recordChannelStreamRow('PostToolUse', { session_id: 't7', cwd: proj, tool_name: 'Bash', tool_input: { command: 'make' } }, proj);
-    await stream.tick(t0 + TYPING_SILENCE_MS + 8000);
+    await stream.tick(t0 + DRAFT_SILENCE_MS + 8000);
     expect(typingCalls().length).toBeGreaterThan(stopped);
   });
 
@@ -347,13 +349,15 @@ describe('channel stream typing indicator over Telegram', () => {
     await stream.tick(t0);
     await stream.tick(t0 + 4000);
     expect(typingCalls()).toHaveLength(0);
+    expect(calls).toHaveLength(0);
+    expect(existsSync(pointerPath('t6'))).toBe(false);
   });
 
-  it('stops at an interrupt and at an error', async () => {
+  it('stops at an error row', async () => {
     const stream = typingStream();
     recordChannelStreamRow('UserPromptSubmit', { session_id: 't3', cwd: proj }, proj);
     await stream.tick(0);
-    recordChannelStreamRow('Interrupt', { session_id: 't3', cwd: proj }, proj);
+    recordChannelStreamRow('StopFailure', { session_id: 't3', cwd: proj }, proj);
     for (let at = 500; at <= 9000; at += 500) await stream.tick(at);
     expect(typingCalls()).toHaveLength(1);
 
@@ -453,6 +457,60 @@ describe('channel stream over Discord and Slack', () => {
   });
 });
 
+describe('chat text masking on the send path', () => {
+  const sendMasked = async (text: string): Promise<string> => {
+    await telegramDestination({ botToken: '123:TOKEN', chatId: '42' }, fakeHttp).sendText(text, false);
+    return String(calls.filter((call) => call.method === 'sendMessage').at(-1)?.body.text);
+  };
+
+  // Each secret is written in parts so that this file holds no whole credential.
+  it.each([
+    ['an Anthropic key', `key sk-ant-api03-${'Z'.repeat(20)}`, ['Z'.repeat(20)]],
+    ['a generic sk- key', `token sk-${'Q'.repeat(24)} end`, ['Q'.repeat(24)]],
+    ['a GitHub token', `push ghp_${'a'.repeat(36)} now`, ['a'.repeat(36)]],
+    ['a JWT', 'jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.dGhpc2lzYXNpZ25hdHVyZQ done', ['eyJzdWIi', 'dGhpc2lz']],
+    ['a Bearer token of hex', 'use Bearer 9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c now', ['9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c']],
+    ['a Bot token', 'connect with Bot 1234567890abcdefghijklmnop now', ['1234567890abcdefghijklmnop']],
+    ['a secret-shaped assignment', 'API_KEY=abcd1234efgh5678', ['abcd1234efgh5678']],
+    ['a password named in prose', 'the password: hunter2 is set', ['hunter2']],
+  ])('masks %s before the chat gets it', async (_label, text, secrets) => {
+    const sent = await sendMasked(text);
+    for (const secret of secrets) expect(sent).not.toContain(secret);
+  });
+
+  it('leaves a plain sentence without an assignment word unchanged', async () => {
+    expect(await sendMasked('Ran 3 checks, all green.')).toBe('Ran 3 checks, all green.');
+  });
+
+  // A draft is edited with the text of later rows: the edit is masked as the send is.
+  it.each([
+    ['Telegram', () => telegramDestination({ botToken: '123:TOKEN', chatId: '42' }, fakeHttp), 'text'],
+    ['Discord', () => discordDestination({ botToken: 'TOKEN', channelId: '42' }, fakeHttp), 'content'],
+    ['Slack', () => slackDestination({ botToken: 'xoxb-TOKEN', channelId: 'C42' }, fakeHttp), 'text'],
+  ])('masks the text of a %s draft edit', async (_label, destination, field) => {
+    await destination().editText('7', `key sk-ant-api03-${'Z'.repeat(20)} here`);
+    expect(String(calls.at(-1)?.body[field])).toBe('key sk-**** here');
+  });
+
+  // Known over-mask: redactTokens masks the value of every NAME that contains KEY, TOKEN, PASS and the like, so these
+  // plain sentences lose a value. It.fails keeps the gap visible: drop .fails once redact.ts tells a secret-shaped value apart.
+  it.fails('leaves "Tests passed: 42, failed: 0" unchanged', async () => {
+    expect(await sendMasked('Tests passed: 42, failed: 0')).toBe('Tests passed: 42, failed: 0');
+  });
+
+  it.fails('leaves "const key = items[0];" unchanged', async () => {
+    expect(await sendMasked('const key = items[0];')).toBe('const key = items[0];');
+  });
+
+  it.fails('leaves "tokens = countTokens(text)" unchanged', async () => {
+    expect(await sendMasked('tokens = countTokens(text)')).toBe('tokens = countTokens(text)');
+  });
+
+  it.fails('leaves "function get(key: string): number" unchanged', async () => {
+    expect(await sendMasked('function get(key: string): number')).toBe('function get(key: string): number');
+  });
+});
+
 describe('channel stream text blocks and the acceptance run over Telegram', () => {
   const typingCalls = () => calls.filter((call) => call.method === 'sendChatAction');
   const sentMessages = () => calls.filter((call) => call.method === 'sendMessage').map((call) => String(call.body.text));
@@ -471,7 +529,7 @@ describe('channel stream text blocks and the acceptance run over Telegram', () =
   };
 
   /** One turn: a start, four tool calls within three seconds, a 300-character block, then the end event at 6 s. */
-  async function playTurn(sid: string, endEvent: 'Stop' | 'Interrupt' | 'StopFailure', endText?: string) {
+  async function playTurn(sid: string, endEvent: 'Stop' | 'StopFailure', endText?: string) {
     const transcript = join(base, `${sid}.jsonl`);
     const stream = new ChannelStream({
       flags: new Set(['progress', 'typing', 'blocks']),
@@ -503,10 +561,143 @@ describe('channel stream text blocks and the acceptance run over Telegram', () =
     expect(count('deleteMessage')).toBe(1);
   });
 
-  it('deletes the draft on an interrupt and sends the block the transcript holds', async () => {
-    await playTurn('acc2', 'Interrupt');
+  it('masks a token in an assistant text block before the chat gets it', async () => {
+    const transcript = join(base, 'mask1.jsonl');
+    const secret = `sk-ant-api03-${'Z'.repeat(20)}`;
+    const stream = new ChannelStream({
+      flags: new Set(['blocks']),
+      destinations: [telegramDestination({ botToken: '123:TOKEN', chatId: '42' }, fakeHttp)],
+    });
+    await feed(stream, 'UserPromptSubmit', 'mask1', 0, { transcript_path: transcript });
+    writeTranscript(transcript, [{ uuid: 'mask1-a1', text: `key ${secret} here` }]);
+    recordChannelStreamRow('Stop', { session_id: 'mask1', cwd: proj, last_assistant_message: `key ${secret} here` }, proj);
+    await stream.tick(1000);
+    expect(sentMessages()).toEqual(['key sk-**** here']);
+    expect(sentMessages().join('\n')).not.toContain('Z'.repeat(20));
+  });
+
+  it('sends the last text of a turn whose end row and next start row are read in one pass', async () => {
+    const stream = new ChannelStream({
+      flags: new Set(['blocks']),
+      destinations: [telegramDestination({ botToken: '123:TOKEN', chatId: '42' }, fakeHttp)],
+    });
+    recordChannelStreamRow('UserPromptSubmit', { session_id: 'k1', cwd: proj }, proj);
+    await stream.tick(0);
+    recordChannelStreamRow('Stop', { session_id: 'k1', cwd: proj, last_assistant_message: 'final old' }, proj);
+    recordChannelStreamRow('UserPromptSubmit', { session_id: 'k1', cwd: proj }, proj);
+    await stream.tick(1000);
+    expect(sentMessages()).toEqual(['final old']);
+  });
+
+  it('does not send the old turn text twice when its end row and the next start row are read together', async () => {
+    const transcript = join(base, 'k2.jsonl');
+    const stream = new ChannelStream({
+      flags: new Set(['blocks']),
+      destinations: [telegramDestination({ botToken: '123:TOKEN', chatId: '42' }, fakeHttp)],
+    });
+    const assistantLine = (uuid: string, timestamp: string, text: string) => `${JSON.stringify({
+      type: 'assistant',
+      uuid,
+      timestamp,
+      isSidechain: false,
+      message: { role: 'assistant', content: [{ type: 'text', text }] },
+    })}\n`;
+    recordChannelStreamRow('UserPromptSubmit', { session_id: 'k2', cwd: proj, transcript_path: transcript }, proj);
+    await stream.tick(0);
+    recordChannelStreamRow('Stop', { session_id: 'k2', cwd: proj, last_assistant_message: 'old answer' }, proj);
+    appendFileSync(transcript, assistantLine('k2-a1', new Date().toISOString(), 'old answer'));
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    recordChannelStreamRow('UserPromptSubmit', { session_id: 'k2', cwd: proj, transcript_path: transcript }, proj);
+    appendFileSync(transcript, assistantLine('k2-a2', new Date(Date.now() + 60_000).toISOString(), 'new answer'));
+    await stream.tick(1000);
+    expect(sentMessages()).toEqual(['old answer']);
+
+    recordChannelStreamRow('Stop', { session_id: 'k2', cwd: proj, last_assistant_message: 'new answer' }, proj);
+    await stream.tick(2000);
+    expect(sentMessages()).toEqual(['old answer', 'new answer']);
+  });
+
+  it('writes no row and sends nothing for an off-record session, and deletes a draft already sent', async () => {
+    process.env.OMC_OFF_RECORD = '1';
+    process.env.OMC_JEV_LOG_DIR = join(base, 'jev');
+    const stream = makeStream();
+    await feed(stream, 'UserPromptSubmit', 'off1', 0);
+    await feed(stream, 'PostToolUse', 'off1', 500, { tool_name: 'Bash', tool_input: { command: 'ls' } });
+    await feed(stream, 'PostToolUse', 'off1', 2000, { tool_name: 'Bash', tool_input: { command: 'ls' } });
+    expect(count('sendMessage')).toBe(1);
+    expect(setOffRecord({ sessionId: 'off1', offRecord: true }, process.env)).toBe(true);
+    await feed(stream, 'PostToolUse', 'off1', 3000, { tool_name: 'Bash', tool_input: { command: 'pwd' } });
     expect(count('deleteMessage')).toBe(1);
-    expect(sentMessages().filter((text) => text === blockText)).toHaveLength(1);
+    await feed(stream, 'UserPromptSubmit', 'off2', 4000);
+    setOffRecord({ sessionId: 'off2', offRecord: true }, process.env);
+    await feed(stream, 'PostToolUse', 'off2', 4500, { tool_name: 'Bash', tool_input: { command: 'ls' } });
+    await feed(stream, 'PostToolUse', 'off2', 6000, { tool_name: 'Bash', tool_input: { command: 'ls' } });
+    expect(existsSync(pointerPath('off2'))).toBe(false);
+    expect(count('sendMessage')).toBe(1);
+  });
+
+  it('keeps an off-record session silent when the daemon runs without the switch, and sends again after on-record', async () => {
+    process.env.OMC_OFF_RECORD = '1';
+    process.env.OMC_JEV_LOG_DIR = join(base, 'jev');
+    const stream = new ChannelStream({
+      flags: new Set(['blocks']),
+      destinations: [telegramDestination({ botToken: '123:TOKEN', chatId: '42' }, fakeHttp)],
+    });
+    recordChannelStreamRow('UserPromptSubmit', { session_id: 'dm1', cwd: proj }, proj);
+    await stream.tick(0);
+    expect(setOffRecord({ sessionId: 'dm1', offRecord: true }, process.env)).toBe(true);
+    delete process.env.OMC_OFF_RECORD;
+    recordChannelStreamRow('UserPromptSubmit', { session_id: 'dm1', cwd: proj }, proj);
+    recordChannelStreamRow('Stop', { session_id: 'dm1', cwd: proj, last_assistant_message: 'private answer' }, proj);
+    await stream.tick(1000);
+    expect(sentMessages()).toEqual([]);
+    expect(existsSync(pointerPath('dm1'))).toBe(false);
+
+    expect(setOffRecord({ sessionId: 'dm1', offRecord: false }, process.env)).toBe(true);
+    recordChannelStreamRow('UserPromptSubmit', { session_id: 'dm1', cwd: proj }, proj);
+    await stream.tick(2000);
+    recordChannelStreamRow('Stop', { session_id: 'dm1', cwd: proj, last_assistant_message: 'back on record' }, proj);
+    await stream.tick(3000);
+    expect(sentMessages()).toEqual(['back on record']);
+  });
+
+  it('writes no pointer for an off-record session whose hook runs without the switch, even before a tick', async () => {
+    process.env.OMC_OFF_RECORD = '1';
+    process.env.OMC_JEV_LOG_DIR = join(base, 'jev');
+    expect(setOffRecord({ sessionId: 'dm2', offRecord: true }, process.env)).toBe(true);
+    delete process.env.OMC_OFF_RECORD;
+    const stream = new ChannelStream({
+      flags: new Set(['blocks']),
+      destinations: [telegramDestination({ botToken: '123:TOKEN', chatId: '42' }, fakeHttp)],
+    });
+    expect(recordChannelStreamRow('UserPromptSubmit', { session_id: 'dm2', cwd: proj }, proj)).toBe(false);
+    expect(recordChannelStreamRow('Stop', { session_id: 'dm2', cwd: proj, last_assistant_message: 'private answer' }, proj)).toBe(false);
+    expect(existsSync(pointerPath('dm2'))).toBe(false);
+    await stream.tick(1000);
+    expect(sentMessages()).toEqual([]);
+    expect(existsSync(pointerPath('dm2'))).toBe(false);
+  });
+
+  it('masks passwords and key headers in a tool command before the row is written', () => {
+    const pw = `hunt${'er'}2x`;
+    const key = `key-${'Q'.repeat(12)}`;
+    const commands = [
+      `curl --user admin:${pw} https://h`,
+      `sshpass -p ${pw} ssh h`,
+      `tool --password "${pw} tail" x`,
+      `curl -H "X-API-Key: ${key}" https://h`,
+    ];
+    for (const command of commands) {
+      recordChannelStreamRow('PostToolUse', { session_id: 'pw1', cwd: proj, tool_name: 'Bash', tool_input: { command } }, proj);
+    }
+    const progressPath = JSON.parse(readFileSync(pointerPath('pw1'), 'utf8')).progressPath as string;
+    const args = readFileSync(progressPath, 'utf8').trimEnd().split('\n').map((line) => JSON.parse(line).arg as string);
+    expect(args).toHaveLength(4);
+    for (const arg of args) {
+      expect(arg).not.toContain(pw);
+      expect(arg).not.toContain('Q'.repeat(12));
+    }
+    expect(args[1]).toBe('sshpass -p **** ssh h');
   });
 
   it('keeps the draft on an error and sends the block the transcript holds', async () => {

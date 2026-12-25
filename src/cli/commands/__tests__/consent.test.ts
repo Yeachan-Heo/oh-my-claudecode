@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { execFileSync } from 'child_process';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { consentGrantCommand, consentListCommand, consentRevokeCommand, type ConsentIo } from '../consent.js';
-import { consentSubject, consentsLogPath, listConsents } from '../../../lib/standing-consents.js';
+import { consentSubject, consentsLogPath, consumeConsent, listConsents, projectRootOf } from '../../../lib/standing-consents.js';
 
 const NOW = new Date('2026-12-18T10:00:00.000Z');
 const LATER = new Date('2026-12-18T11:00:00.000Z');
@@ -98,6 +99,19 @@ describe('omc consent grant', () => {
       if (previousSwitch === undefined) delete process.env.OMC_STANDING_CONSENTS;
       else process.env.OMC_STANDING_CONSENTS = previousSwitch;
     }
+  });
+
+  it('binds a grant made in a subdirectory of a git repository to the repository root', async () => {
+    execFileSync('git', ['init', '--quiet', project], { stdio: 'pipe' });
+    const sub = join(project, 'src');
+    mkdirSync(sub);
+    const { io, out } = makeIo({ cwd: sub });
+
+    const code = await consentGrantCommand({ bash: COMMAND }, io);
+
+    expect(code).toBe(0);
+    expect(out.join('\n')).toContain('granted');
+    expect(consumeConsent({ kind: 'bash', subject: COMMAND, projectRoot: projectRootOf(project), now: NOW })).not.toBeNull();
   });
 
   it('records a grant after the user types yes', async () => {

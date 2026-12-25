@@ -10,8 +10,10 @@ Use OMC's canonical advisor skill to route a prompt through the local Claude, Co
 ## Usage
 
 ```bash
-/oh-my-claudecode:ask <claude|codex|gemini|antigravity|grok|cursor|muse> <question or task>
+/oh-my-claudecode:ask <claude|codex|gemini|antigravity|grok|cursor|muse|copilot> <question or task>
 ```
+
+`copilot` is off unless `OMC_COPILOT_CLI=1` is set; without it the request is refused, both through `/oh-my-claudecode:ask` and when the advisor script is run directly.
 
 Examples:
 
@@ -33,6 +35,8 @@ omc ask {{ARGUMENTS}}
 ```
 
 Agent roles analyst, architect, code-reviewer, critic, document-specialist, explore and security-reviewer run read-only by default on claude, codex and gemini; pass `--allow-write` to give them write access.
+
+For an external review of a finished branch, use `omc extragoal review` (see `docs/PROVIDER-WORKERS.md`, section "External review gate") instead of a manual `omc ask`: it fixes the verdict format and the exit codes.
 
 **Do NOT manually construct raw provider CLI commands.** Never run `codex`, `claude`, `gemini`, `agy`, `grok`, `cursor-agent`, or `muse` directly to fulfill this skill. The `omc ask` wrapper handles correct flag selection, artifact persistence, and provider-version compatibility automatically. Manually assembling provider CLI flags will produce incorrect or outdated invocations.
 

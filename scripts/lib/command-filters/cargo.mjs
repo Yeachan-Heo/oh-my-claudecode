@@ -8,11 +8,21 @@ const PROGRESS = /^\s*(Compiling|Checking|Documenting|Downloaded|Downloading|Loc
 const PASSED_TEST = /\.\.\. ok$/;
 const RUNNING_COUNT = /^running \d+ tests?$/;
 
+// A failure block (`failures:` or `---- name stdout ----`) keeps every line up to its `test result:` line, so a panic or an
+// assertion text that starts like a progress line stays.
+const FAILURE_START = /^(failures:|---- .* stdout ----)$/;
+const RESULT_LINE = /^test result:/;
+
 function cutCargo(text) {
-  return text
-    .split('\n')
-    .filter((line) => !PROGRESS.test(line) && !PASSED_TEST.test(line) && !RUNNING_COUNT.test(line))
-    .join('\n');
+  const out = [];
+  let failing = false;
+  for (const line of text.split('\n')) {
+    if (FAILURE_START.test(line)) failing = true;
+    else if (RESULT_LINE.test(line)) failing = false;
+    if (!failing && (PROGRESS.test(line) || PASSED_TEST.test(line) || RUNNING_COUNT.test(line))) continue;
+    out.push(line);
+  }
+  return out.join('\n');
 }
 
 export const CARGO_FILTERS = [

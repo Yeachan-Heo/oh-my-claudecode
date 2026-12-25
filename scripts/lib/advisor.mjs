@@ -5,7 +5,7 @@
  * Everything lives under <stateDir>/advisor/. The inbox (inbox.jsonl, the verdicts, appended by the run only) and
  * delivered.jsonl (which notes were shown or held a Stop, appended by the hooks only, so no file is rewritten by two writers)
  * are shared by the project. Each session has its own folder sessions/<session>/: state.json (counters, offset, last error),
- * run.lock (one run at a time) and the job file of its run, so two sessions in one project never share an offset or a lock.
+ * run.lock (one run at a time), state.lock (held for one state.json update) and the job file of its run, so two sessions in one project never share an offset or a lock.
  * Nothing is created while the switch is off.
  */
 
@@ -13,6 +13,7 @@ import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync
 import { dirname, join } from 'path';
 import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
+import { withStateFileLockAtPathSync } from './state-lock.mjs';
 
 const MINUTE_MS = 60 * 1000;
 const LIB_DIR = dirname(fileURLToPath(import.meta.url));
@@ -28,6 +29,15 @@ export const SEVERITIES = Object.freeze(['nit', 'concern', 'blocker']);
 export const VERDICTS = Object.freeze(['NO_CHANGE', 'CORRECTION']);
 
 const LOCK_FILE = 'run.lock';
+const STATE_LOCK_FILE = 'state.lock';
+/** How long one state update waits for state.lock; state-lock.mjs takes over the lock of a dead writer at once. */
+const STATE_LOCK_WAIT_MS = 2000;
+/** The code of the error an update throws when state.lock stays held by a live writer. */
+const STATE_LOCKED = 'ADVISOR_STATE_LOCKED';
+/** A detached run waits for a busy state.lock much longer than the hook does, so its cost is written before it gives up. */
+const RUN_STATE_LOCK_WAIT_MS = 30 * 1000;
+const RUN_STATE_LOCK_RETRY_MS = 100;
+const WAIT_CELL = new Int32Array(new SharedArrayBuffer(4));
 const STATE_FILE = 'state.json';
 const INBOX_FILE = 'inbox.jsonl';
 const DELIVERED_FILE = 'delivered.jsonl';
@@ -224,13 +234,49 @@ export function readAdvisorState(dir) {
   }
 }
 
-/** Read-modify-write of state.json; the change sees the state as it is on disk now. */
+/**
+ * Read-modify-write of state.json under state.lock; the change sees the state as it is on disk now. The change must be a
+ * pure function of that state: it must not update the state itself.
+ */
 export function updateAdvisorState(dir, change) {
   mkdirSync(dir, { recursive: true });
-  const current = readAdvisorState(dir);
-  const next = { ...current, ...change(current) };
-  writeAtomic(join(dir, STATE_FILE), `${JSON.stringify(next, null, 2)}\n`);
+  let next;
+  // Attempts, busy and probe budgets are the state-lock.mjs defaults; STATE_LOCK_WAIT_MS bounds the whole wait.
+  withStateFileLockAtPathSync(join(dir, STATE_LOCK_FILE), () => {
+    const current = readAdvisorState(dir);
+    next = { ...current, ...change(current) };
+    writeAtomic(join(dir, STATE_FILE), `${JSON.stringify(next, null, 2)}\n`);
+  }, false, 50, 2000, 3000, STATE_LOCK_WAIT_MS);
+  // Set only once the write ran: a lock that then fails to release still leaves the new state in place.
+  if (next === undefined) {
+    const error = new Error(`advisor state.lock is busy; the update was not written: ${join(dir, STATE_LOCK_FILE)}`);
+    error.code = STATE_LOCKED;
+    throw error;
+  }
   return next;
+}
+
+/** Run side: waits for a busy state.lock up to RUN_STATE_LOCK_WAIT_MS before it gives up, so the run's cost is written. */
+export function updateAdvisorStateWhenFree(dir, change) {
+  const deadline = Date.now() + RUN_STATE_LOCK_WAIT_MS;
+  for (;;) {
+    try {
+      return updateAdvisorState(dir, change);
+    } catch (error) {
+      if (error.code !== STATE_LOCKED || Date.now() >= deadline) throw error;
+      Atomics.wait(WAIT_CELL, 0, 0, RUN_STATE_LOCK_RETRY_MS);
+    }
+  }
+}
+
+/** Hook side: a state.lock still busy after STATE_LOCK_WAIT_MS skips this update (null); the tool call goes on. */
+function tryUpdateAdvisorState(dir, change) {
+  try {
+    return updateAdvisorState(dir, change);
+  } catch (error) {
+    if (error.code === STATE_LOCKED) return null;
+    throw error;
+  }
 }
 
 function writeAtomic(path, text) {
@@ -321,7 +367,7 @@ export function releaseRunLock(dir) {
 }
 
 function recordLaunchError(dir, now, message) {
-  updateAdvisorState(dir, () => ({ lastError: { at: new Date(now).toISOString(), message }, lastErrorAt: now }));
+  tryUpdateAdvisorState(dir, () => ({ lastError: { at: new Date(now).toISOString(), message }, lastErrorAt: now }));
 }
 
 /**
@@ -353,21 +399,21 @@ export function startAdvisorRun({ dir, job, env, now }) {
     recordLaunchError(dir, now, 'advisor run did not start');
     return false;
   }
-  updateAdvisorState(dir, () => ({ toolsSinceRun: 0, lastRunAt: now }));
+  tryUpdateAdvisorState(dir, () => ({ toolsSinceRun: 0, lastRunAt: now }));
   return true;
 }
 
 /**
  * Called for every PostToolUse of the main session (not of a subagent). Counts the call and starts a review when one is due.
- * Returns true when a run was started.
+ * Returns true when a run was started. A state.lock still busy after STATE_LOCK_WAIT_MS skips this call's count and decision.
  */
 export function onMainToolCall({ stateDir, directory, transcriptPath, sessionId, env = process.env, now = Date.now() }) {
   if (!advisorEnabled(env)) return false;
   const dir = sessionAdvisorDir(advisorDir(stateDir), sessionId);
-  const state = updateAdvisorState(dir, (current) => ({
+  const state = tryUpdateAdvisorState(dir, (current) => ({
     toolsSinceRun: current.toolsSinceRun + 1,
     lastRunAt: current.lastRunAt ?? now,
   }));
-  if (!transcriptPath || !isRunDue(state, now, advisorConfig(env)) || runInProgress(dir, now)) return false;
+  if (!state || !transcriptPath || !isRunDue(state, now, advisorConfig(env)) || runInProgress(dir, now)) return false;
   return startAdvisorRun({ dir, job: { stateDir, directory, transcriptPath, sessionId: sessionId || '' }, env, now });
 }

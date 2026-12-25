@@ -9,6 +9,8 @@
  * removed. The switch and the retention rule live in dist/features/session-archive/hook.js.
  */
 
+import { dirname, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
 hardenWindowsExeSearch();
@@ -22,7 +24,7 @@ function switchedOff() {
 async function main() {
   // Checked before the dist module is loaded: with the switch off, the hook does no work and prints nothing.
   if (switchedOff()) return;
-  const { runSessionArchiveHook } = await import('../dist/features/session-archive/hook.js');
+  const { runSessionArchiveHook } = await import(pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'features', 'session-archive', 'hook.js')).href);
   const result = runSessionArchiveHook();
   for (const message of result.errors) console.error(`[session-archive] ${message}`);
 }

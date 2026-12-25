@@ -112,6 +112,13 @@ describe('Photon source', () => {
     expect(got.every(event => event.direct === false && event.chatName === 'Weekend crew')).toBe(true);
   });
 
+  it('names a one-to-one chat after its other party, so includeDirect keeps it', async () => {
+    const { sdk } = fakeSdk([received('iMessage;-;alex@example.com', 'd1', 'Lunch?')], groups);
+    const source = new ImessageSource({ sdk, lines: [{ address: 'line1.imsg.photon.codes:443', token: 'tok' }], includeDirect: true, log: () => {}, retryMs: 1 });
+    const [got] = await collect(source, 1);
+    expect(got!.chatName).toBe('Direct chat with Phone ending 0001');
+  });
+
   it('delivers the one-to-one chat too with includeDirect', async () => {
     const { sdk } = fakeSdk([
       received('iMessage;+;group-1', 'g1', 'Lunch?'),

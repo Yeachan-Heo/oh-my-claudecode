@@ -1,5 +1,5 @@
 // Root search guard (OMC_ROOT_SEARCH_GUARD=1, read by pre-tool-enforcer.mjs). A recursive search of the filesystem root or of the home
-// directory walks every file below it and can take hours to days. rootSearchTarget finds such searches in Grep, Glob and Bash calls.
+// directory walks every file below it and can take hours to days. rootSearchTarget finds such searches in Grep, Glob, Bash and Monitor calls.
 // The refusal text is ported from oh-my-pi (packages/coding-agent/src/prompts/tools/root-search-refused.md, MIT); the prefix
 // OMC_ALLOW_ROOT_SEARCH=1 of a Bash command replaces its -allow-root flag, which find and rg do not have.
 import { lstatSync, readlinkSync, statSync } from 'fs';
@@ -2357,7 +2357,7 @@ export function rootSearchTarget(toolName, toolInput, { cwd, home = homedir() } 
     oldpwd: null,
     home: homeOf(home),
   };
-  if (toolName === 'Bash') return bashTarget(input.command, ctx);
+  if (toolName === 'Bash' || toolName === 'Monitor') return bashTarget(input.command, ctx); // bashTarget reads no text from a Monitor without a command
   if (toolName === 'Glob') return globTarget(input, ctx);
   if (toolName === 'Grep') return rootAt(searchPath(input.path, ctx), ctx);
   return null;

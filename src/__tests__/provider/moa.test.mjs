@@ -11,7 +11,7 @@ import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
-import { makeTmp, fakeKeyFile, writeProfile } from './_helpers.mjs';
+import { makeTmp, fakeKeyFile, waitProcessGone, writeProfile } from './_helpers.mjs';
 
 const require = createRequire(import.meta.url);
 const { loadProfile } = require('../../../scripts/provider/lib/profile.cjs');
@@ -45,14 +45,21 @@ function serverProcesses(dir) {
   return found;
 }
 
-function killServers(dir) {
-  for (const pid of serverProcesses(dir)) {
+// SIGKILL is delivered asynchronously: the process can still be listed for a moment after kill() returns. The
+// wait is bounded. Only the wait in afterAll is checked: a server that outlives it is still listed there, so the
+// check in afterAll fails on it. The wait in afterEach is not checked.
+const KILL_WAIT_MS = 5000;
+
+async function killServers(dir) {
+  const found = serverProcesses(dir);
+  for (const pid of found) {
     for (const target of [-pid, pid]) {
       try {
         process.kill(target, 'SIGKILL');
       } catch { /* gone */ }
     }
   }
+  await Promise.all(found.map((pid) => waitProcessGone(pid, KILL_WAIT_MS)));
 }
 
 const PRESETS = {
@@ -101,11 +108,11 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
     tmp = makeTmp('provider-moa-');
   });
   afterEach(async () => {
-    killServers(tmp.dir);
+    await killServers(tmp.dir);
     while (fakes.length) await fakes.pop().close();
   });
-  afterAll(() => {
-    killServers(tmp.dir);
+  afterAll(async () => {
+    await killServers(tmp.dir);
     expect(serverProcesses(tmp.dir)).toEqual([]);
     tmp.cleanup();
   });
@@ -347,6 +354,33 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
     const bare = c.fake.requests.filter(isAgg).at(-1).json;
     expect(JSON.stringify(bare)).not.toContain('<moa-advice>');
     expect(await waitFor(async () => counters(c).moa_degraded === 2)).toBeTruthy();
+  });
+
+  it('a keyless endpoint with extraHeaders and extraBody: the model list, the references and the aggregator carry them and no credential', async () => {
+    counter++;
+    const dir = join(tmp.dir, `keyless-${counter}`);
+    const fake = await makeFake();
+    const { env } = writeProfile(dir, {
+      baseUrl: fake.url, apiKey: { file: undefined, none: true }, extraHeaders: { 'x-team': 'red' }, extraBody: { seed: 7 },
+      proxy: { clientToken: 'none' }, moa: { presets: PRESETS },
+    });
+    const serverEnv = { ...env, OMC_MOA: '1' };
+    const started = await run(['start', '--profile', 'acme', '--port', '0', '--idle-timeout', '120'], { env: serverEnv });
+    expect(started.code, started.err).toBe(0);
+    const c = { dir, fake, env: serverEnv, stateDir: join(dir, 'state', 'proxy') };
+
+    const listed = await request(c, { method: 'GET', path: '/v1/models' });
+    expect(listed.json.data.map((m) => m.id)).toEqual(['claude-x', 'claude-moa-duo', 'claude-moa-trio']);
+    const res = await request(c, { body: moaBody('claude-moa-duo', [user('plan X')]) });
+    expect(res.status).toBe(200);
+    expect(fake.requests).toHaveLength(4);
+    for (const r of fake.requests) {
+      expect(r.headers.authorization).toBeUndefined();
+      expect(r.headers['x-team']).toBe('red');
+    }
+    const posts = fake.requests.filter((entry) => entry.method === 'POST');
+    for (const r of posts) expect(r.json.seed).toBe(7);
+    expect(posts.filter(isAgg)[0].json.messages.at(-1).content.at(-1).text).toContain('answer from ref-a');
   });
 
   it('(6) GET /v1/models adds the enabled presets to the upstream list; an upstream failure leaves only the presets', async () => {
@@ -949,6 +983,81 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
     expect(other.requests).toHaveLength(1);
     expect(other.requests[0].json.model).toBe('ref-b');
     expect(other.requests[0].headers.authorization).toBe('Bearer FAKE-KEY-OTHER-9876543210');
+  });
+
+  // Models of a profile whose every tier speaks chat-completions: the reference and the aggregator calls are translated.
+  const TRANSLATED = {
+    opus: { id: 'acme-large', wireApi: 'chat-completions' },
+    sonnet: { id: 'acme-large', wireApi: 'chat-completions' },
+    haiku: { id: 'acme-small', wireApi: 'chat-completions' },
+    default: 'sonnet',
+  };
+  const chatAnswer = (json) => ({ status: 200, body: { id: 'chatcmpl-test', choices: [{ message: { role: 'assistant', content: `answer from ${json.model}` }, finish_reason: 'stop' }] } });
+
+  it('(T1) a translated reference on another profile is sent to that profile in chat-completions form, and its answer reaches the aggregator', async () => {
+    counter++;
+    const dir = join(tmp.dir, `xlate-other-${counter}`);
+    const main = await makeFake();
+    const other = await makeFake();
+    other.override = (req, json) => chatAnswer(json);
+    const mainKey = fakeKeyFile(dir);
+    const otherKey = fakeKeyFile(join(dir, 'other'), 'FAKE-KEY-OTHER-9876543210');
+    const model = { opus: { id: 'acme-large' }, sonnet: { id: 'acme-large' }, haiku: { id: 'acme-small' }, default: 'sonnet' };
+    const file = join(dir, 'providers.jsonc');
+    const doc = {
+      defaultProfile: 'acme',
+      profiles: {
+        acme: {
+          baseUrl: main.url,
+          apiKey: { file: mainKey },
+          models: model,
+          stateDir: join(dir, 'state'),
+          proxy: { clientToken: 'none' },
+          moa: { presets: { duo: { reference_models: [{ model: 'ref-a' }, { model: 'ref-b', profile: 'other' }], aggregator: { model: 'agg' } } } },
+        },
+        other: { baseUrl: other.url, apiKey: { file: otherKey }, models: TRANSLATED, stateDir: join(dir, 'state-other') },
+      },
+    };
+    writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    const env = { PATH: process.env.PATH, HOME: join(dir, 'home'), OMC_MOA: '1' };
+    const started = await run(['start', '--profile', 'acme', '--profiles-file', file, '--port', '0', '--idle-timeout', '120'], { env });
+    expect(started.code, started.err).toBe(0);
+    const c = { fake: main, stateDir: join(dir, 'state', 'proxy') };
+
+    const res = await request(c, { body: moaBody('claude-moa-duo', [user('plan X')]) });
+    expect(res.status, res.text).toBe(200);
+    expect(res.json.content[0].text).toBe('answer from agg');
+    expect(other.requests).toHaveLength(1);
+    const ref = other.requests[0];
+    expect(ref.url).toBe('/chat/completions');
+    expect(ref.json.model).toBe('ref-b');
+    expect(ref.json.tools).toBeUndefined();
+    expect(ref.body).toContain('plan X');
+    expect(ref.headers.authorization).toBe('Bearer FAKE-KEY-OTHER-9876543210');
+    const agg = main.requests.find(isAgg);
+    expect(agg.json.messages.at(-1).content.at(-1).text).toContain('answer from ref-b');
+  });
+
+  it('(T2) a translated reference on the profile itself: the reference and the aggregator use chat-completions, and the advice reaches the aggregator', async () => {
+    counter++;
+    const dir = join(tmp.dir, `xlate-own-${counter}`);
+    const main = await makeFake();
+    main.override = (req, json) => chatAnswer(json);
+    const { env } = writeProfile(dir, { baseUrl: main.url, models: TRANSLATED, proxy: { clientToken: 'none' }, moa: { presets: { duo: { reference_models: [{ model: 'ref-a' }], aggregator: { model: 'agg' } } } } });
+    const started = await run(['start', '--profile', 'acme', '--port', '0', '--idle-timeout', '120'], { env: { ...env, OMC_MOA: '1' } });
+    expect(started.code, started.err).toBe(0);
+    const c = { fake: main, stateDir: join(dir, 'state', 'proxy') };
+
+    const res = await request(c, { body: { model: 'claude-moa-duo', max_tokens: 256, messages: [user('plan X')], stream: false } });
+    expect(res.status, res.text).toBe(200);
+    expect(res.json.content[0].text).toBe('answer from agg');
+    const ref = main.requests.find((r) => r.json.model === 'ref-a');
+    expect(ref.url).toBe('/chat/completions');
+    expect(ref.json.tools).toBeUndefined();
+    expect(ref.body).toContain('plan X');
+    const agg = main.requests.find(isAgg);
+    expect(agg.url).toBe('/chat/completions');
+    expect(agg.body).toContain('answer from ref-a');
   });
 
   it('(15) two sessions with the same opening text keep their own advice: a tool_result request gets the advice of its own session only', async () => {

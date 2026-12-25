@@ -35,6 +35,29 @@ describe("channel status probes", () => {
     expect(probesFailed(probes)).toBe(true);
   });
 
+  it("refuses Slack when Slack refuses the app token, even with a good bot token", async () => {
+    const probes = await probePlatforms(
+      { slackBotToken: "xoxb-good", slackAppToken: "xapp-bad" },
+      fakeFetch({
+        "slack.com/api/auth.test": { status: 200, body: { ok: true } },
+        "slack.com/api/apps.connections.open": { status: 200, body: { ok: false, error: "invalid_auth" } },
+      }),
+    );
+    expect(probes).toEqual({ slack: { ok: false, reason: "invalid_auth" } });
+    expect(probesFailed(probes)).toBe(true);
+  });
+
+  it("accepts Slack when both tokens are accepted", async () => {
+    const probes = await probePlatforms(
+      { slackBotToken: "xoxb-good", slackAppToken: "xapp-good" },
+      fakeFetch({
+        "slack.com/api/auth.test": { status: 200, body: { ok: true } },
+        "slack.com/api/apps.connections.open": { status: 200, body: { ok: true, url: "wss://example.test" } },
+      }),
+    );
+    expect(probes).toEqual({ slack: { ok: true } });
+  });
+
   it("probes nothing for platforms without a token", async () => {
     const probes = await probePlatforms({}, fakeFetch({}));
     expect(probes).toEqual({});

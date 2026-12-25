@@ -21,12 +21,12 @@ export function historyUpdates(entries: TranscriptEntry[]): Array<Record<string,
         updates.push({
           sessionUpdate: 'tool_call_update',
           toolCallId: entry.toolUseId ?? '',
-          status: 'completed',
+          status: entry.isError ? 'failed' : 'completed',
           ...(entry.text ? { content: [{ type: 'content', content: { type: 'text', text: entry.text } }] } : {}),
         });
         break;
       default:
-        // Thinking, images and compaction markers are not replayed.
+        // Thinking, images, compaction markers, meta and background notification entries are not replayed.
         break;
     }
   }

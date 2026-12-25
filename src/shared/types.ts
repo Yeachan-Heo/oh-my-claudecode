@@ -224,6 +224,8 @@ export interface PluginConfig {
     maxFiles?: number;
     /** Maximum directory depth to scan. Default: 4 */
     maxDepth?: number;
+    /** Leave symbolic links out of the map instead of following them. Default: false */
+    skipSymlinks?: boolean;
   };
 
   // Guards configuration (factcheck + sentinel) (issue #1155)
@@ -577,8 +579,6 @@ export interface TeamCustomProviderConfig {
   effortFlag?: string;
   promptModeFlag?: string;
   supportsPromptMode?: boolean;
-  /** `jsonl-last-message`: the last assistant message is read from JSON lines, as the codex parser does. */
-  outputFormat?: 'text' | 'jsonl-last-message';
 }
 
 /** `team` config block in PluginConfig. */
@@ -586,16 +586,13 @@ export interface TeamConfigBlock {
   ops?: TeamOpsConfig;
   accounts?: TeamCliAccount[];
   customProviders?: Record<string, TeamCustomProviderConfig>;
+  /** Billing of each provider's CLI: `included` (covered by a plan) or `paid` (per use). Without an entry the cost is unknown. */
+  providerBilling?: Partial<Record<TeamRoleProvider, 'included' | 'paid'>>;
+  /** Minimum CLI version per provider (x.y.z). `omc doctor providers` reports a CLI below its floor. Empty by default. */
+  providerMinVersions?: Partial<Record<TeamRoleProvider, string>>;
   roleRouting?: Partial<Record<CanonicalTeamRole, TeamRoleAssignmentSpec>> & {
     orchestrator?: OrchestratorSpec;
   };
-}
-
-/** CLI home of a role's worker: the variable and the directory of the account that the role uses. */
-export interface CliHome {
-  account: string;
-  variable: string;
-  dir: string;
 }
 
 /**
@@ -603,11 +600,25 @@ export interface CliHome {
  * routing values are layered over the base config when the profile is active.
  */
 export interface ModelProfileConfig {
-  /** Main-loop model. Read only by `omc launch --model-profile`. */
+  /** Main-loop model. Read by `omc launch --model-profile` and `omc acp agent --profile`. */
   main?: string;
+  /** Permission mode of an ACP agent session started with `omc acp agent --profile`. Unset keeps the default. */
+  permissionMode?: ProfilePermissionMode;
+  /** OMC agent (a key of the agent definitions, for example `executor`) whose prompt the ACP session adds to its system prompt. */
+  role?: string;
   routing?: { tierModels?: NonNullable<PluginConfig['routing']>['tierModels'] };
   agents?: PluginConfig['agents'];
   team?: { roleRouting?: TeamConfigBlock['roleRouting'] };
+}
+
+/** Permission modes a profile can set. bypassPermissions is not offered to a profile. */
+export type ProfilePermissionMode = 'default' | 'acceptEdits' | 'plan' | 'dontAsk';
+
+/** CLI home of a role's worker: the variable and the directory of the account that the role uses. */
+export interface CliHome {
+  account: string;
+  variable: string;
+  dir: string;
 }
 
 /** Concrete resolved per-role assignment stored in `TeamConfig.resolved_routing`. */

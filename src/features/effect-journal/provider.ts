@@ -8,12 +8,15 @@
 
 import { spawn, type ChildProcess } from 'child_process';
 import { killProcessTree } from '../../platform/process-utils.js';
+import { isBoundedJsonValue } from './schemas.js';
 import type { EffectDecision } from './types.js';
 
 export const PROVIDER_TIMEOUT_MS = 60_000;
 const MAX_OUTPUT_CHARS = 64 * 1024;
+/** A receipt projection deeper than this cannot be serialized safely when the receipt is stored. */
+const MAX_PROJECTION_DEPTH = 64;
 /** Time a provider tree gets between SIGTERM and SIGKILL after a timeout. */
-const KILL_GRACE_MS = 2_000;
+export const KILL_GRACE_MS = 2_000;
 
 export type ProviderFailure = 'spawn_failed' | 'timeout' | 'exit_code' | 'invalid_output';
 export type ProviderCall = { ok: true; value: unknown } | { ok: false; failure: ProviderFailure };
@@ -33,6 +36,7 @@ export function callProvider(command: string, request: unknown, timeoutMs: numbe
   return new Promise((resolve) => {
     let settled = false;
     let stdout = '';
+    let invalidOutput = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const finish = (result: ProviderCall): void => {
       if (settled) return;
@@ -59,9 +63,21 @@ export function callProvider(command: string, request: unknown, timeoutMs: numbe
       finish({ ok: false, failure: 'timeout' });
     }, timeoutMs);
 
-    child.stdout?.setEncoding('utf8');
-    child.stdout?.on('data', (chunk: string) => {
-      if (stdout.length < MAX_OUTPUT_CHARS) stdout += chunk;
+    const decoder = new TextDecoder('utf-8', { fatal: true });
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (invalidOutput) return;
+      let text: string;
+      try {
+        text = decoder.decode(chunk, { stream: true });
+      } catch {
+        invalidOutput = true;
+        return;
+      }
+      if (stdout.length + text.length > MAX_OUTPUT_CHARS) {
+        invalidOutput = true;
+        return;
+      }
+      stdout += text;
     });
     child.on('error', () => finish({ ok: false, failure: 'spawn_failed' }));
     child.on('close', (code) => {
@@ -69,7 +85,17 @@ export function callProvider(command: string, request: unknown, timeoutMs: numbe
         finish({ ok: false, failure: 'exit_code' });
         return;
       }
+      if (invalidOutput) {
+        finish({ ok: false, failure: 'invalid_output' });
+        return;
+      }
       try {
+        const tail = decoder.decode();
+        if (stdout.length + tail.length > MAX_OUTPUT_CHARS) {
+          finish({ ok: false, failure: 'invalid_output' });
+          return;
+        }
+        stdout += tail;
         finish({ ok: true, value: JSON.parse(stdout) as unknown });
       } catch {
         finish({ ok: false, failure: 'invalid_output' });
@@ -116,7 +142,7 @@ export function readProviderDecision(value: unknown): ProviderDecision | undefin
   const { decision, receipt_id: receiptId, projection } = value;
   if (decision !== 'accepted' && decision !== 'rejected' && decision !== 'no_change') return undefined;
   if (typeof receiptId !== 'string' || receiptId === '' || receiptId.length > 200) return undefined;
-  if (!isRecord(projection)) return undefined;
+  if (!isRecord(projection) || !isBoundedJsonValue(projection, MAX_PROJECTION_DEPTH)) return undefined;
   return { decision, receipt_id: receiptId, projection };
 }
 

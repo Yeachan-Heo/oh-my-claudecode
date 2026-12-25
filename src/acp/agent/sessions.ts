@@ -4,7 +4,7 @@
  */
 import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { getOmcRoot, resolveSessionStateAnchor } from '../../lib/worktree-paths.js';
 
 export interface AgentSessionRecord {
   id: string;
@@ -16,7 +16,7 @@ export interface AgentSessionRecord {
 }
 
 function storeFile(cwd: string): string {
-  return join(getOmcRoot(cwd), 'state', 'acp', 'agent-sessions.json');
+  return join(getOmcRoot(resolveSessionStateAnchor(cwd)), 'state', 'acp', 'agent-sessions.json');
 }
 
 function readStore(cwd: string): Record<string, AgentSessionRecord> {
@@ -33,6 +33,17 @@ function readStore(cwd: string): Record<string, AgentSessionRecord> {
 
 export function findAgentSession(cwd: string, id: string): AgentSessionRecord | undefined {
   return readStore(cwd)[id];
+}
+
+/**
+ * The records saved for a working directory, most recently updated first. The store can be shared by
+ * several working directories, so records of other directories are left out. A record without a Claude
+ * session (a session that never ran) cannot be resumed, so it is left out too.
+ */
+export function listAgentSessions(cwd: string): AgentSessionRecord[] {
+  return Object.values(readStore(cwd))
+    .filter((record) => record.cwd === cwd && record.sdkSessionId !== undefined)
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }
 
 /** Writes one record into the store of its working directory, through a temporary file. */

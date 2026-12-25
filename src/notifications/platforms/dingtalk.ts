@@ -1,15 +1,18 @@
 /**
  * DingTalk adapter over Stream mode. Inbound: the gateway returns a WebSocket endpoint and ticket; robot text
  * messages arrive as CALLBACK frames on the bot topic and are acknowledged. Outbound: a reply is posted to the
- * sessionWebhook of the latest robot message from an allowed sender that this process received, with an access token
- * from gettoken. The target is held in memory by the process that receives the messages (the reply listener), so a
- * send from another process (a hook) has no target and fails.
+ * sessionWebhook of the latest one-to-one robot message from an allowed sender, with an access token from gettoken.
+ * The reply listener writes that target, with its expiry, to the owner-only global state file; a send from another
+ * process (a hook) reads it there.
  * Protocol: dingtalk-stream-sdk-nodejs (MIT), src/client.ts and src/constants.ts, and its example/index.ts.
  * Settings come from the environment: OMC_DINGTALK_CLIENT_ID (AppKey), OMC_DINGTALK_CLIENT_SECRET (AppSecret).
  */
 
+import { existsSync, readFileSync } from "node:fs";
+import { getGlobalOmcStatePath } from "../../utils/paths.js";
 import type { NotificationPayload, NotificationResult } from "../types.js";
 import type { InboundHandler, PlatformAdapter } from "./registry.js";
+import { writeSecureJson } from "./secure-json.js";
 
 export const DINGTALK_ROBOT_TOPIC = "/v1.0/im/bot/messages/get";
 const GATEWAY_URL = "https://api.dingtalk.com/v1.0/gateway/connections/open";
@@ -17,6 +20,8 @@ const TOKEN_URL = "https://oapi.dingtalk.com/gettoken";
 /** Reconnect pauses in milliseconds; the last value repeats. */
 const RETRY_DELAYS_MS = [2000, 5000, 10000, 30000, 60000];
 const USER_AGENT = "oh-my-claudecode";
+/** A send gives up after this long, as the other adapters' sends do. */
+const SEND_TIMEOUT_MS = 10_000;
 
 export interface DingtalkSettings {
   clientId: string;
@@ -72,9 +77,27 @@ function failure(error: string): NotificationResult {
   return { platform: "dingtalk", success: false, error };
 }
 
+function dingtalkStatePath(): string {
+  return getGlobalOmcStatePath("notify", "dingtalk-state.json");
+}
+
+/** The reply target the reply listener last wrote; a missing or broken file has none. */
+function readReplyTarget(file: string): ReplyTarget | undefined {
+  if (!existsSync(file)) return undefined;
+  try {
+    const target = (JSON.parse(readFileSync(file, "utf-8")) as { replyTarget?: Partial<ReplyTarget> | null }).replyTarget;
+    if (typeof target?.url === "string" && typeof target.expiresAt === "number") {
+      return { url: target.url, expiresAt: target.expiresAt };
+    }
+  } catch {
+    // A broken file has no target.
+  }
+  return undefined;
+}
+
 async function fetchAccessToken(settings: DingtalkSettings, fetchImpl: typeof fetch): Promise<string> {
   const query = new URLSearchParams({ appkey: settings.clientId, appsecret: settings.clientSecret });
-  const response = await fetchImpl(`${TOKEN_URL}?${query.toString()}`, { method: "GET" });
+  const response = await fetchImpl(`${TOKEN_URL}?${query.toString()}`, { method: "GET", signal: AbortSignal.timeout(SEND_TIMEOUT_MS) });
   const body = (await response.json().catch(() => ({}))) as { access_token?: unknown };
   if (!response.ok || typeof body.access_token !== "string") {
     throw new Error(`DingTalk gettoken failed: HTTP ${response.status}`);
@@ -193,34 +216,29 @@ function runSocket(
   });
 }
 
-/** Build a DingTalk adapter; its reply target lives in the adapter, so send and startInbound share one instance. */
+/** Build a DingTalk adapter. Its reply target lives in the state file, so send and startInbound may be separate instances. */
 export function createDingtalkAdapter(options: DingtalkAdapterOptions = {}): PlatformAdapter {
-  let replyTarget: ReplyTarget | undefined;
   const env = (): NodeJS.ProcessEnv => options.env ?? process.env;
   const fetchImpl = (): typeof fetch => options.fetchImpl ?? fetch;
   const webSocketImpl = (): SocketConstructor => options.webSocketImpl ?? (globalThis.WebSocket as unknown as SocketConstructor);
   const sleep = options.sleep ?? delay;
-  const setReplyTarget = (target: ReplyTarget) => {
-    replyTarget = target;
-  };
 
   return {
     id: "dingtalk",
     async send(payload: NotificationPayload): Promise<NotificationResult> {
       const settings = dingtalkSettings(env());
       if (!settings) return failure("OMC_DINGTALK_CLIENT_ID and OMC_DINGTALK_CLIENT_SECRET are not set");
-      if (!replyTarget || replyTarget.expiresAt <= Date.now()) {
-        return failure(
-          "no DingTalk conversation has messaged this process with a live sessionWebhook; the reply listener holds it, so hook notifications cannot reach DingTalk",
-        );
+      const target = readReplyTarget(dingtalkStatePath());
+      if (!target || target.expiresAt <= Date.now()) {
+        return failure("no DingTalk conversation from an allowed sender has a live sessionWebhook; such a sender must message the robot first");
       }
-      const target = replyTarget;
       try {
         const token = await fetchAccessToken(settings, fetchImpl());
         const response = await fetchImpl()(target.url, {
           method: "POST",
           headers: { "Content-Type": "application/json", "x-acs-dingtalk-access-token": token },
           body: JSON.stringify({ msgtype: "text", text: { content: payload.message } }),
+          signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
         });
         if (!response.ok) return failure(`DingTalk send failed: HTTP ${response.status}`);
         const body = (await response.json().catch(() => ({}))) as { errcode?: unknown; errmsg?: unknown };
@@ -235,6 +253,9 @@ export function createDingtalkAdapter(options: DingtalkAdapterOptions = {}): Pla
     async startInbound(onMessage, signal, log) {
       const settings = dingtalkSettings(env());
       if (!settings) return;
+      if ((env().OMC_DINGTALK_ALLOWED_USERS ?? "").trim() === "") {
+        log("WARN: OMC_DINGTALK_ALLOWED_USERS is empty: a pairing code goes to the latest conversation of an allowed sender, so list the owner's staffId there");
+      }
       // Loaded here, not at the top: inbound.ts imports the registry, which imports this module.
       if (typeof webSocketImpl() !== "function") {
         log("ERROR: DingTalk inbound needs a WebSocket global (Node 22 or later); inbound is not started");
@@ -243,7 +264,12 @@ export function createDingtalkAdapter(options: DingtalkAdapterOptions = {}): Pla
       const { senderAllowed } = await import("./inbound.js");
       // Only an allowed sender's conversation becomes the reply target, so notifications never reach a stranger.
       const setTarget = (target: ReplyTarget, senderId: string) => {
-        if (senderAllowed("dingtalk", senderId, env())) setReplyTarget(target);
+        if (!senderAllowed("dingtalk", senderId, env())) return;
+        try {
+          writeSecureJson(dingtalkStatePath(), { replyTarget: target });
+        } catch (error) {
+          log(`WARN: DingTalk could not save the reply target: ${String(error)}`);
+        }
       };
       let failures = 0;
       while (!signal.aborted) {

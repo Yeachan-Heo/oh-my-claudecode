@@ -72,6 +72,24 @@ describe("SlackSocketClient", () => {
   }
 
   describe("start()", () => {
+    it("rejects when Slack refuses the app token and failOnRefusal is set", async () => {
+      mockFetchFailure();
+      const client = new SlackSocketClient(config, mockHandler, mockLog);
+
+      await expect(client.start({ failOnRefusal: true })).rejects.toThrow("apps.connections.open failed: invalid_auth");
+      expect(globalThis.WebSocket).not.toHaveBeenCalled();
+      expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+    });
+
+    it("keeps retrying a refused token when failOnRefusal is not set", async () => {
+      mockFetchFailure();
+      const client = new SlackSocketClient(config, mockHandler, mockLog);
+
+      await client.start();
+      expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+      client.stop();
+    });
+
     it("connects and creates WebSocket on success", async () => {
       mockFetchSuccess();
       const client = new SlackSocketClient(config, mockHandler, mockLog);

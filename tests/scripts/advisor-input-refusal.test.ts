@@ -5,9 +5,10 @@ import { fileURLToPath } from 'node:url';
 
 const REPO = join(fileURLToPath(import.meta.url), '..', '..', '..');
 const requireCjs = createRequire(import.meta.url);
-const { writeRefusal, verifyPath } = requireCjs(join(REPO, 'scripts', 'provider', 'lib', 'advisor-input.cjs')) as {
+const { writeRefusal, verifyPath, verifyTarget } = requireCjs(join(REPO, 'scripts', 'provider', 'lib', 'advisor-input.cjs')) as {
   writeRefusal: (raw: string, rel: string, env?: NodeJS.ProcessEnv) => string | null;
-  verifyPath: (raw: string, base: string, options: { realpathFn?: (p: string) => string; env?: NodeJS.ProcessEnv; platform?: NodeJS.Platform }) => { refusal?: string; real?: string };
+  verifyPath: (raw: string, base: string, options: { realpathFn?: (p: string) => string; env?: NodeJS.ProcessEnv; platform?: string }) => { refusal?: string; real?: string };
+  verifyTarget: (raw: string, base: string, options: { realpathFn?: (p: string) => string; env?: NodeJS.ProcessEnv; platform?: string }) => { refusal?: string; real?: string };
 };
 
 describe('advisor input: the name rules of a write', () => {
@@ -29,14 +30,42 @@ describe('advisor input: the name rules of a write', () => {
     expect(writeRefusal('.Git/config', '.Git/config')).toMatch(/component/);
   });
 
+  it.each(['GIT~1/hooks/pre-commit', 'CLAUDE~1/settings.json', '.env::$DATA', 'certs/key.pem::$DATA', '.git::$INDEX_ALLOCATION'])(
+    'refuses %s: a short 8.3 name or an alternate data stream of a protected file on Windows',
+    (path) => {
+      expect(writeRefusal(path, path)).not.toBeNull();
+    },
+  );
+
   it('allows an ordinary path', () => {
     expect(writeRefusal('src/a.ts', 'src/a.ts')).toBeNull();
     expect(writeRefusal('docs/git.md', 'docs/git.md')).toBeNull();
   });
 
   it('refuses a named file with a trailing dot after its real path resolves, through verifyPath too', () => {
-    const verdict = verifyPath('.omc./x.json', 'C:\\repo', { realpathFn: (p) => p, platform: 'win32' });
+    const verdict = verifyPath('.omc./x.json', '/repo', { realpathFn: (p) => p });
 
     expect(verdict.refusal).toMatch(/component/);
+  });
+
+  // The drive letter is the only part of a Windows path compared without the case of the other segments: c: and C: are one volume.
+  it.each([['c:\\repo', 'C:\\repo\\out\\f.md'], ['C:\\repo', 'c:\\repo\\out\\f.md']])(
+    'accepts a target under base %s written with the other drive letter case %s, for verifyPath and verifyTarget alike',
+    (base, absolute) => {
+      const identity = (p: string) => p;
+      expect(verifyTarget(absolute, base, { realpathFn: identity, platform: 'win32' })).toEqual({ real: absolute });
+      expect(verifyPath(absolute, base, { realpathFn: identity, platform: 'win32' })).toEqual({ real: absolute });
+    },
+  );
+
+  // The name lies under the base, so the lexical check passes; the directory resolves to another drive, and only the drive letter
+  // comparison of verifyTarget refuses it.
+  it('still refuses a target whose directory resolves to another drive, for verifyTarget', () => {
+    const verdict = verifyTarget('C:\\repo\\out\\f.md', 'C:\\repo', {
+      realpathFn: (p) => (p === 'C:\\repo\\out' ? 'D:\\repo\\out' : p),
+      platform: 'win32',
+    });
+
+    expect(verdict.refusal).toMatch(/leads outside the worktree/);
   });
 });

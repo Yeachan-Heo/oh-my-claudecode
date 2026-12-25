@@ -31,6 +31,8 @@ export const VOICE_REPLY_WINDOW_MS = 10 * 60_000;
 
 const FFMPEG_TIMEOUT_MS = 60_000;
 const HTTP_TIMEOUT_MS = 10_000;
+/** Longest a whole Telegram GET may take, however slowly its bytes arrive. A voice message of at most two minutes is far below it. */
+export const TELEGRAM_TOTAL_TIMEOUT_MS = 60_000;
 
 /**
  * True when the incoming voice message that opened the window was delivered to `sessionId` at most
@@ -48,6 +50,7 @@ export function runFfmpeg(args: string[], env: NodeJS.ProcessEnv = process.env):
     const child = spawn("ffmpeg", ["-hide_banner", "-loglevel", "error", "-y", ...args], {
       env: engineEnv(env),
       stdio: ["ignore", "ignore", "pipe"],
+      windowsHide: true,
     });
     let stderr = "";
     child.stderr.setEncoding("utf8");
@@ -77,9 +80,21 @@ export function runFfmpeg(args: string[], env: NodeJS.ProcessEnv = process.env):
   });
 }
 
-/** GET on api.telegram.org over IPv4, the response body capped at `maxBytes`. `timeoutMs` is the socket idle timeout. */
+/**
+ * GET on api.telegram.org over IPv4, the response body capped at `maxBytes`. Rejects when the response is cut off after
+ * its headers (no 'end' follows that), and when the whole request passes TELEGRAM_TOTAL_TIMEOUT_MS. `timeoutMs` is the
+ * socket idle timeout.
+ */
 function telegramGet(path: string, maxBytes: number, timeoutMs: number): Promise<Buffer> {
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (error: Error | null, body?: Buffer) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(total);
+      if (error) reject(error);
+      else resolve(body ?? Buffer.alloc(0));
+    };
     const req = httpsRequest(
       { hostname: "api.telegram.org", path, method: "GET", family: 4, timeout: timeoutMs },
       (res) => {
@@ -89,21 +104,29 @@ function telegramGet(path: string, maxBytes: number, timeoutMs: number): Promise
           size += chunk.length;
           if (size > maxBytes) {
             req.destroy();
-            reject(new AttachmentTooLargeError());
+            finish(new AttachmentTooLargeError());
             return;
           }
           chunks.push(chunk);
         });
+        // A cut-off response reports 'aborted' or 'error' on the response, not on the request, and never 'end'.
+        res.on("aborted", () => finish(new Error("Telegram response was cut off")));
+        res.on("error", () => finish(new Error("Telegram response failed")));
+        res.on("close", () => finish(new Error("Telegram response was cut off")));
         res.on("end", () => {
-          if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) resolve(Buffer.concat(chunks));
-          else reject(new Error(`Telegram answered HTTP ${res.statusCode}`));
+          if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) finish(null, Buffer.concat(chunks));
+          else finish(new Error(`Telegram answered HTTP ${res.statusCode}`));
         });
       },
     );
-    req.on("error", reject);
+    const total = setTimeout(() => {
+      req.destroy();
+      finish(new Error(`Telegram request passed the time limit of ${TELEGRAM_TOTAL_TIMEOUT_MS} ms`));
+    }, TELEGRAM_TOTAL_TIMEOUT_MS);
+    req.on("error", (error) => finish(error));
     req.on("timeout", () => {
       req.destroy();
-      reject(new Error("Request timeout"));
+      finish(new Error("Request timeout"));
     });
     req.end();
   });
@@ -135,9 +158,8 @@ export async function downloadTelegramFile(
 
 /**
  * Renders a reply as a voice note and sends it as a reply to `replyTo`. The text is the already redacted
- * last assistant message. It is turned into speech the same way as the local Stop speech (speechText), and read
- * in the voice saved by `omc voice set`. Throws when the speech or the conversion fails (ffmpeg missing included);
- * the caller logs the reason.
+ * last assistant message. speechText turns it into speech, and it is read in `voice.voiceId` from .omc-config.json.
+ * Throws when the speech or the conversion fails (ffmpeg missing included); the caller logs the reason.
  */
 export async function sendVoiceReply(
   config: TelegramNotificationConfig,

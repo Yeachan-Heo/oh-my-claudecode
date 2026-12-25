@@ -77,7 +77,20 @@ export async function startEgressProxy(options: EgressProxyOptions): Promise<Egr
     client.pipe(upstream);
     upstream.pipe(client);
     client.once('close', () => upstream.destroy());
-    upstream.once('close', () => client.destroy());
+    // A clean close can leave bytes queued for the client, so it ends the client instead of destroying it. end() sends
+    // those bytes before the FIN. The client may still send after that (TLS close_notify). Nothing reads it once the pipe
+    // to upstream is gone, so the bytes are read and dropped, and the idle timer applies again until the client closes.
+    upstream.once('close', (hadError) => {
+      if (hadError) {
+        client.destroy();
+        return;
+      }
+      if (client.destroyed) return;
+      if (!client.writableEnded) client.end();
+      client.resume();
+      // The idle listener set on connection destroys the socket when it stays quiet.
+      client.setTimeout(CLIENT_TIMEOUT_MS);
+    });
   };
 
   const server = createServer(answerPlainRequest);
@@ -193,6 +206,9 @@ function dialDirect(address: string, port: number): Promise<Socket> {
   });
 }
 
+/** The error class and code only. The message can carry a host name or an address, so it is never logged. */
 function errorLabel(error: unknown): string {
-  return error instanceof Error ? `${error.name}:${error.message}` : `Error:${String(error)}`;
+  if (!(error instanceof Error)) return 'Error';
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === undefined ? error.name : `${error.name}:${code}`;
 }

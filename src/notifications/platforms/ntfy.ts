@@ -16,8 +16,6 @@ import type { InboundHandler, PlatformAdapter } from "./registry.js";
 export const NTFY_MAX_MESSAGE_BYTES = 4096;
 /** Tag on every publication; inbound messages carrying it were published by this adapter and are dropped. */
 const OWN_TAG = "omc-own";
-/** Longest wait for a publication to be accepted before the send fails. */
-const NTFY_PUBLISH_TIMEOUT_MS = 10_000;
 /** Longest silence on the subscription before it is reopened. ntfy sends keepalive lines, so silence means a dead stream. */
 const NTFY_IDLE_LIMIT_MS = 120_000;
 const DEFAULT_SERVER_URL = "https://ntfy.sh";
@@ -25,6 +23,8 @@ const DEFAULT_SERVER_URL = "https://ntfy.sh";
 const RETRY_DELAYS_MS = [2000, 5000, 10000, 30000, 60000];
 /** Statuses after which the subscription is not retried: the token or the topic is wrong. */
 const STOP_STATUSES = new Set([401, 404]);
+/** A publish request is aborted after this long: the dispatcher stops waiting after 15 s but does not cancel the request. */
+const SEND_TIMEOUT_MS = 10_000;
 
 export interface NtfySettings {
   serverUrl: string;
@@ -103,12 +103,7 @@ export async function sendNtfy(
     };
     if (settings.markdown) headers["X-Markdown"] = "yes";
     try {
-      const response = await fetchImpl(url, {
-        method: "POST",
-        headers,
-        body: part,
-        signal: AbortSignal.timeout(NTFY_PUBLISH_TIMEOUT_MS),
-      });
+      const response = await fetchImpl(url, { method: "POST", headers, body: part, signal: AbortSignal.timeout(SEND_TIMEOUT_MS) });
       if (!response.ok) {
         return { platform: "ntfy", success: false, error: `ntfy publish failed: HTTP ${response.status}` };
       }
@@ -195,6 +190,8 @@ async function readEvents(
       } catch {
         continue;
       }
+      // Only a message moves the cursor. open and keepalive carry ids that are not messages; ntfy replays the topic's cache for an unknown id.
+      if (event.event === "message" && typeof event.id === "string") cursor.since = event.id;
       if (event.event !== "message" || typeof event.message !== "string" || typeof event.id !== "string") continue;
       cursor.since = event.id;
       if (Array.isArray(event.tags) && event.tags.includes(OWN_TAG)) continue;

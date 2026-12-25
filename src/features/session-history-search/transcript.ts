@@ -1,6 +1,6 @@
 import { createHash } from 'crypto';
-import { existsSync, readdirSync } from 'fs';
-import { basename, dirname, join } from 'path';
+import { existsSync, readdirSync, realpathSync } from 'fs';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'path';
 import { readTranscript, type TranscriptEntry } from '../../../scripts/lib/transcript-reader.mjs';
 import { resolveToWorktreeRoot, validateWorkingDirectory } from '../../lib/worktree-paths.js';
 import { buildAllProjectTargets, buildCurrentProjectTargets } from './index.js';
@@ -61,10 +61,30 @@ function unknownScope(project: string): never {
   throw new Error(`Unknown project scope: ${project} (use current or all)`);
 }
 
+// The transcripts of the current project, found the way `omc session search` finds them: the worktree root, and also the
+// directory the command runs in when it is below the root (Claude Code keeps a session under the encoded name of that directory).
+// The directory is taken as the command gave it: validateWorkingDirectory returns the root for any directory of the same repository.
+// Both paths are compared by their real paths, so a symlinked directory (macOS /var) is still found below the root.
+function currentProjectTargets(workingDirectory?: string) {
+  const root = resolveToWorktreeRoot(validateWorkingDirectory(workingDirectory));
+  const directory = realPathOrSelf(resolve(workingDirectory ?? process.cwd()));
+  const below = relative(realPathOrSelf(root), directory);
+  const inside = below !== '' && below !== '..' && !below.startsWith(`..${sep}`) && !isAbsolute(below);
+  return buildCurrentProjectTargets(root, inside ? [root, directory] : [root]);
+}
+
+function realPathOrSelf(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+}
+
 // Transcript files of the scope, one per session. The scope is the current project (default) or all projects.
 export function listSessionTranscripts(scope: TranscriptScope): SessionTranscriptRef[] {
   const targets = scope.project === undefined || scope.project === 'current'
-    ? buildCurrentProjectTargets(resolveToWorktreeRoot(validateWorkingDirectory(scope.workingDirectory)))
+    ? currentProjectTargets(scope.workingDirectory)
     : scope.project === 'all'
       ? buildAllProjectTargets()
       : unknownScope(scope.project);
@@ -74,8 +94,9 @@ export function listSessionTranscripts(scope: TranscriptScope): SessionTranscrip
 }
 
 // A session is one <session id>.jsonl directly in the project directory. The subagent transcripts of a session
-// (<session id>/subagents/agent-*.jsonl, read by loadTranscript with their session) are not sessions of their own.
-function isSessionTranscript(file: string): boolean {
+// (<session id>/subagents/agent-*.jsonl) are read by loadTranscript with their session and are not sessions of their own.
+// A top-level agent-*.jsonl is not listed and not read: loadTranscript reads only the subagents directory of a session.
+export function isSessionTranscript(file: string): boolean {
   return file.endsWith('.jsonl') && basename(dirname(file)) !== 'subagents' && !basename(file).startsWith('agent-');
 }
 
@@ -89,7 +110,7 @@ export function lookupSession(sessionId: string, scope: TranscriptScope): Lookup
 }
 
 // Subagent transcripts sit next to the session file: <dir>/<session id>/subagents/agent-*.jsonl.
-function subagentFiles(ref: SessionTranscriptRef): Array<{ file: string; agent: string }> {
+export function subagentFiles(ref: SessionTranscriptRef): Array<{ file: string; agent: string }> {
   const dir = join(dirname(ref.file), ref.sessionId, 'subagents');
   if (!existsSync(dir)) return [];
   return readdirSync(dir)

@@ -5,10 +5,12 @@
  * (MIT, plugins/platforms/mattermost/adapter.py).
  * Settings come from the environment: OMC_MATTERMOST_URL, OMC_MATTERMOST_TOKEN, OMC_MATTERMOST_CHANNEL (the channel
  * that notifications go to), OMC_MATTERMOST_CHANNEL_PROMPTS (a JSON object of channel id to prompt).
- * A direct message is always accepted; a channel post is accepted only when it mentions the bot.
+ * A direct message is always accepted; a channel post is accepted when it mentions the bot or answers a notification
+ * this adapter sent.
  */
 
 import type { NotificationPayload, NotificationResult } from "../types.js";
+import { lookupByMessageId } from "../session-registry.js";
 import type { InboundHandler, PlatformAdapter } from "./registry.js";
 
 /** Reconnect pause after the first lost connection, in milliseconds; it doubles up to the maximum. */
@@ -22,6 +24,10 @@ export const MATTERMOST_MAX_POST_CHARS = 16000;
 const MATTERMOST_IDLE_MS = 90_000;
 /** The identity lookup gives up after this long, so a stalled request cannot hold the loop. */
 const USERS_ME_TIMEOUT_MS = 15_000;
+/** A post request is aborted after this long: the dispatcher stops waiting after 15 s but does not cancel the request. */
+const SEND_TIMEOUT_MS = 10_000;
+/** Interval of the client ping. The server answers each ping, and the answer keeps a quiet channel's connection alive. */
+const MATTERMOST_PING_MS = 30_000;
 
 export interface MattermostSettings {
   serverUrl: string;
@@ -64,6 +70,10 @@ export interface MattermostInboundOptions {
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
   /** Silence after which a connection is closed; injected by tests. */
   idleMs?: number;
+  /** Interval of the client ping; injected by tests. */
+  pingMs?: number;
+  /** True when a message id is a notification this adapter sent; the adapter's start passes the session registry lookup. */
+  isNotificationReply: (messageId: string) => boolean;
 }
 
 function errorMessage(error: unknown): string {
@@ -115,6 +125,16 @@ function splitForMattermost(text: string): string[] {
   return parts.length > 0 ? parts : [""];
 }
 
+/** The id of the post the server created, or undefined when the response carries none. */
+async function createdPostId(response: Response): Promise<string | undefined> {
+  try {
+    const body: unknown = await response.json();
+    return isRecord(body) && typeof body.id === "string" ? body.id : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function sendMattermost(
   payload: NotificationPayload,
   env: NodeJS.ProcessEnv = process.env,
@@ -133,20 +153,24 @@ export async function sendMattermost(
     return { platform: "mattermost", success: false, error: "OMC_MATTERMOST_CHANNEL is not set" };
   }
   try {
-    for (const message of splitForMattermost(payload.message)) {
+    let messageId: string | undefined;
+    for (const [index, message] of splitForMattermost(payload.message).entries()) {
       const response = await fetchImpl(`${settings.serverUrl}/api/v4/posts`, {
         method: "POST",
         headers: { ...authHeaders(settings.token), "Content-Type": "application/json" },
         body: JSON.stringify({ channel_id: settings.channelId, message }),
+        signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
       });
       if (!response.ok) {
         return { platform: "mattermost", success: false, error: `mattermost post failed: HTTP ${response.status}` };
       }
+      // The first part is the post a reply targets, so its id is the id of the notification.
+      if (index === 0) messageId = await createdPostId(response);
     }
+    return { platform: "mattermost", success: true, ...(messageId === undefined ? {} : { messageId }) };
   } catch (error) {
     return { platform: "mattermost", success: false, error: `mattermost post failed: ${errorMessage(error)}` };
   }
-  return { platform: "mattermost", success: true };
 }
 
 /** Pause before the next connection: 2 s after the first loss, doubling, at most 60 s. */
@@ -189,6 +213,7 @@ function handlePosted(
   me: MattermostUser,
   settings: MattermostSettings,
   onMessage: InboundHandler,
+  isNotificationReply: (messageId: string) => boolean,
 ): void {
   if (!isRecord(data) || typeof data.post !== "string") return;
   let post: unknown;
@@ -209,28 +234,41 @@ function handlePosted(
   // The bot's own posts and system posts (joins, header changes) are never input.
   if (post.user_id === me.id || (typeof post.type === "string" && post.type !== "")) return;
 
+  // A reply in a thread names the post it answers. Only a reply to a notification this adapter sent is accepted without
+  // a mention; the listener then finds the notification by replyTo.
+  const root = typeof post.root_id === "string" && post.root_id !== "" ? post.root_id : undefined;
+  const answersNotification = root !== undefined && isNotificationReply(root);
+  const direct = data.channel_type === "D";
   let text = post.message;
-  if (data.channel_type !== "D") {
+  let mentioned = direct;
+  if (!direct) {
     const stripped = stripMention(text, me.username);
-    if (stripped === null) return;
-    text = stripped;
+    if (stripped !== null) {
+      text = stripped;
+      mentioned = true;
+    }
   }
+  if (!mentioned && !answersNotification) return;
   if (text.trim() === "") return;
 
+  // A command and an answer to a notification keep their exact text: the listener matches both before any prefix.
   const instructions = settings.channelPrompts.get(post.channel_id)?.replace(/\s+/g, " ").trim();
-  if (instructions) text = `[Channel instructions: ${instructions}] ${text}`;
+  if (instructions && !answersNotification && !text.startsWith("/")) {
+    text = `[Channel instructions: ${instructions}] ${text}`;
+  }
 
   const sender = typeof data.sender_name === "string" ? data.sender_name.replace(/^@/, "") : "";
   onMessage({
     platform: "mattermost",
     chat: post.channel_id,
-    thread: typeof post.root_id === "string" && post.root_id !== "" ? post.root_id : undefined,
+    thread: root,
+    replyTo: root,
     senderId: post.user_id,
     sender: sender || post.user_id,
     messageId: post.id,
     text,
-    // The adapter has applied the DM or mention rule, so the route treats the message as addressed to the bot.
-    replyToBot: true,
+    // The route counts a message as addressed to the bot only when it names the bot.
+    replyToBot: mentioned,
   });
 }
 
@@ -277,17 +315,22 @@ async function runSession(
     let connected = false;
     let settled = false;
     let idle: ReturnType<typeof setTimeout> | undefined;
+    let ping: ReturnType<typeof setInterval> | undefined;
+    let seq = 1;
     const armIdle = (): void => {
       clearTimeout(idle);
       idle = setTimeout(() => {
         log("WARN: Mattermost WebSocket silent too long; reconnecting");
         ws.close();
+        // A half-open socket may never report its close, so the session ends here rather than waiting for that event.
+        finish({ stop: false, connected });
       }, options.idleMs ?? MATTERMOST_IDLE_MS);
     };
     const finish = (outcome: SessionOutcome): void => {
       if (settled) return;
       settled = true;
       clearTimeout(idle);
+      clearInterval(ping);
       signal.removeEventListener("abort", onAbort);
       resolve(outcome);
     };
@@ -300,7 +343,11 @@ async function runSession(
     armIdle();
     ws.addEventListener("open", () => {
       armIdle();
-      ws.send(JSON.stringify({ seq: 1, action: "authentication_challenge", data: { token: settings.token } }));
+      ws.send(JSON.stringify({ seq, action: "authentication_challenge", data: { token: settings.token } }));
+      ping = setInterval(() => {
+        seq += 1;
+        ws.send(JSON.stringify({ seq, action: "ping" }));
+      }, options.pingMs ?? MATTERMOST_PING_MS);
     });
     ws.addEventListener("message", (event) => {
       armIdle();
@@ -322,7 +369,7 @@ async function runSession(
         }
         return;
       }
-      if (frame.event === "posted") handlePosted(frame.data, me, settings, onMessage);
+      if (frame.event === "posted") handlePosted(frame.data, me, settings, onMessage, options.isNotificationReply);
     });
     ws.addEventListener("error", () => {
       log("WARN: Mattermost WebSocket error");
@@ -371,6 +418,12 @@ export const mattermostAdapter: PlatformAdapter = {
       log("WARN: Mattermost input needs OMC_MATTERMOST_URL and OMC_MATTERMOST_TOKEN");
       return;
     }
-    await runMattermostInbound({ settings, onMessage, signal, log });
+    await runMattermostInbound({
+      settings,
+      onMessage,
+      signal,
+      log,
+      isNotificationReply: (messageId) => Boolean(lookupByMessageId("mattermost", messageId)),
+    });
   },
 };

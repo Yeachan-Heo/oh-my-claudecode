@@ -409,6 +409,7 @@ export function graphTargetCommandLaunch(
     binary: spec.kind,
     argv: buildContainerRunArgv({
       name,
+      runtime: spec.kind,
       image: spec.image,
       workspace: target.workspace,
       workdir: CONTAINER_WORKDIR,
@@ -417,6 +418,7 @@ export function graphTargetCommandLaunch(
       maskGit: false,
       uid,
       gid,
+      tty: false,
       providerArgv: ["sh", "-c", options.command],
     }),
     removeArgv: buildContainerRemoveArgv(name),

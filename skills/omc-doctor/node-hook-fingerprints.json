@@ -604,7 +604,7 @@
         }
       ],
       "workingTree": {
-        "sha256": "71a01806c1b0e29d8e553797de3900b7172654091980ae644d74e5e9291b8af2",
+        "sha256": "4553692862808e5cca73372027e2ec8ce3535de2fc6026c32d45ca656796497b",
         "state": "working-tree"
       }
     },
@@ -2566,7 +2566,11 @@
             "v5.6.2"
           ]
         }
-      ]
+      ],
+      "workingTree": {
+        "sha256": "a62ea84757893310a32096b444916d8770e8112d7cb6b12b01ae61f27a93946a",
+        "state": "working-tree"
+      }
     },
     {
       "path": "templates/hooks/session-end.mjs",
@@ -2962,6 +2966,14 @@
           ]
         }
       ]
+    },
+    {
+      "path": "templates/hooks/skill-state-expansion.mjs",
+      "fingerprints": [],
+      "workingTree": {
+        "sha256": "19432427382e097851c6923452b89f2bf9230d051fb178c78a11934d1e7badb4",
+        "state": "working-tree"
+      }
     },
     {
       "path": "templates/hooks/stop-continuation.mjs",
