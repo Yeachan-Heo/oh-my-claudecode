@@ -561,6 +561,9 @@ export function paneLooksReady(
 
 // A numbered choice drawn with the focus marker ("❯ 1. Yes") or the footer of a choice dialog.
 const CHOICE_DIALOG_LINE = /^\s*(?:[│┃║▌▐▏▕╎┆┊]\s*)?❯\s*\d+\.\s|Esc to cancel/iu;
+// The agent's input field is drawn inside a box, or directly under a horizontal rule. A shell prompt has neither.
+const INPUT_BOX_LINE = /^\s*[│┃║▌▐▏▕╎┆┊]/u;
+const INPUT_RULE_LINE = /^\s*[─━]{5,}/u;
 
 /**
  * Whether a chat reply may be typed into this pane. The agent's own input field must be among the last drawn
@@ -576,6 +579,11 @@ export function paneAcceptsReply(
   const signals = observePane(captured, provider);
   if (signals.trust || signals.startupStatus) return false;
   const tail = paneLines(captured).filter((line) => line.trim() !== '').slice(-8);
-  if (!tail.some((line) => patternsFor(provider).idlePromptLine.test(line))) return false;
-  return askUserQuestion || !tail.some((line) => CHOICE_DIALOG_LINE.test(line));
+  const prompt = tail.findLastIndex((line) => patternsFor(provider).idlePromptLine.test(line));
+  if (prompt < 0) return false;
+  const framed =
+    INPUT_BOX_LINE.test(tail[prompt]!) ||
+    INPUT_RULE_LINE.test(tail[prompt - 1] ?? '') ||
+    (askUserQuestion && CHOICE_DIALOG_LINE.test(tail[prompt]!));
+  return framed && (askUserQuestion || !tail.some((line) => CHOICE_DIALOG_LINE.test(line)));
 }
