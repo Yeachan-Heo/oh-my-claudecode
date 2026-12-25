@@ -54,6 +54,12 @@ describe('effect guard on rules file and journal writes', () => {
     expect(bareRefusal('git restore .omc')).toMatch(/EFFECT GUARD/);
   });
 
+  it('a git checkout without -- that names a journal record or the state is a write, a branch checkout is not', () => {
+    expect(refusalOf('Bash', { command: `git checkout HEAD ${journalRecord}` })).toMatch(/EFFECT GUARD/);
+    expect(refusalOf('Bash', { command: 'git checkout HEAD .omc/state' })).toMatch(/EFFECT GUARD/);
+    expect(refusalOf('Bash', { command: 'git checkout main' })).toBe('');
+  });
+
   it('a write call without parentheses (ruby File.write) to a journal record is refused', () => {
     expect(refusalOf('Bash', { command: `ruby -e "File.write '${journalRecord}', '{}'"` })).toMatch(/EFFECT GUARD/);
   });

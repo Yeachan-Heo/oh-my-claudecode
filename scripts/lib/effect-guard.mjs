@@ -279,11 +279,16 @@ function downloadWrites(c) {
   return c.verb === 'wget' || (c.verb === 'curl' && c.args.some((arg) => CURL_OUTPUT_OPTION.test(arg)));
 }
 
-/** Whether a git command restores paths of the work tree: `restore`, or `checkout` given paths after `--` (a branch switch writes none). */
+/** Whether an argument names the .omc directory or a path below it, which holds the rules file and the journal. */
+function namesOmcPath(arg) {
+  return /(^|[\\/])\.omc([\\/]|$)/i.test(arg) || basename(arg) === EFFECT_ACCEPT_RULES_FILE;
+}
+
+/** Whether a git command restores paths of the work tree: `restore`, or `checkout` given paths after `--` or naming .omc, its state or its rules file (a branch switch writes none). */
 function gitRestores(c) {
   if (c.verb !== 'git') return false;
   const sub = gitSubcommand(c);
-  return sub === 'restore' || (sub === 'checkout' && c.args.includes('--'));
+  return sub === 'restore' || (sub === 'checkout' && (c.args.includes('--') || c.args.slice(gitSubcommandIndex(c) + 1).some(namesOmcPath)));
 }
 
 /** Whether a command writes a file: a write verb, a download that saves a file, a git restore, or a redirection to a file. */
