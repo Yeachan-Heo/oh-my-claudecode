@@ -12,6 +12,7 @@ import {
   existsSync,
   lstatSync,
   linkSync,
+  type Stats,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -616,7 +617,7 @@ function fileSha256(path: string): string | null {
 // dir. A link inside a session dir is moved as a link (see copyMissingLink). A file or dir that vanishes mid-copy is skipped alone; the rest is still copied.
 function copyMissingEntry(
   source: string,
-  sourceStat: ReturnType<typeof lstatSync>,
+  sourceStat: Stats,
   target: string,
   unmovedLinks: string[],
 ): void {
@@ -659,7 +660,7 @@ function copyMissingLink(source: string, target: string, unmovedLinks: string[])
 
 // The copy goes to a temp name in the target dir and is renamed into place, so an interrupted copy never leaves a
 // truncated file under the entry name. The lock around the migration keeps a second start from creating the target.
-function copyMissingFile(source: string, sourceStat: ReturnType<typeof lstatSync>, target: string): void {
+function copyMissingFile(source: string, sourceStat: Stats, target: string): void {
   if (lstatOrNull(target)) return;
   const tempPath = `${target}.${process.pid}.tmp`;
   try {
