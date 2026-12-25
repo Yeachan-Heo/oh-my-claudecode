@@ -1637,9 +1637,31 @@ const TMUX_ENV_NEVER_UNSET = new Set([
   'PATH', 'HOME', 'USERPROFILE', 'SHELL', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ', 'TMPDIR', 'TMP', 'TEMP',
 ]);
 
+// Names the tmux server exports to panes, from the session and the global scope.
+// A failed query contributes no names, and the launch continues.
+function tmuxServerEnvironmentNames(): string[] {
+  const names: string[] = [];
+  for (const args of [['show-environment'], ['show-environment', '-g']]) {
+    try {
+      for (const line of tmuxExec(args).split('\n')) {
+        const separator = line.indexOf('=');
+        if (separator > 0) names.push(line.slice(0, separator));
+      }
+    } catch {
+      // No tmux server or no session: this scope contributes no names to unset.
+    }
+  }
+  return names;
+}
+
 // Supported variables this launcher's shell does not set, as they may still sit in a reused pane.
 function tmuxEnvironmentNamesToUnset(): string[] {
-  return TMUX_ENV_FORWARD.filter((name) => (
+  const names = new Set(TMUX_ENV_FORWARD);
+  for (const name of tmuxServerEnvironmentNames()) {
+    const canonicalName = canonicalTmuxEnvironmentName(name);
+    if (canonicalName) names.add(canonicalName);
+  }
+  return [...names].filter((name) => (
     !TMUX_ENV_NEVER_UNSET.has(normalizeTmuxEnvironmentName(name))
     && getProcessEnvironmentValue(name) === undefined
   ));
