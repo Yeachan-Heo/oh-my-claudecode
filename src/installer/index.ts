@@ -2459,7 +2459,8 @@ function syncBundledSkillDefinitions(log: (msg: string) => void, options?: { saf
       }
     }
 
-    if (targetStat && (targetStat.isSymbolicLink() || !targetStat.isDirectory())) {
+    // A directory without the OMC marker is the user's own skill; it is never overwritten.
+    if (targetStat && (targetStat.isSymbolicLink() || !targetStat.isDirectory() || !isOmcManagedSkillDir(targetDir))) {
       log(`  Warning: ${targetDir} is a user-managed entry; the bundled skill was not installed. Remove or rename it to enable OMC's version.`);
       continue;
     }
