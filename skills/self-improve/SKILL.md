@@ -176,7 +176,7 @@ Read state via `state_read(mode='self-improve')`.
 If state is cleared (cancel was invoked) OR status is `user_stopped`:
   a. Set `status: "user_stopped"` in `<self-improve-root>/state/agent-settings.json`
   b. Update `iteration_state.json`: set `status: "interrupted"`, record `current_step`
-  c. Clean up any active worktrees for the current round (Step 0 logic)
+  c. Clean up any active worktrees for the current round (Step 0 logic) and `{improve_wt}`
   d. Log: `"Self-improve stopped by user at iteration {N}, step {current_step}"`
   e. Exit gracefully — do NOT invoke /cancel again (already cancelled)
 
@@ -342,7 +342,7 @@ On invocation, before entering the loop:
 
 When the loop exits:
 
-1. Update agent-settings.json with final status
+1. Remove this session's improve worktree: `git -C {repo_path} worktree remove worktrees/{session_id}_improve --force`. Then update agent-settings.json with final status
 2. If `target_reached` AND `auto_pr` is `true` in settings: spawn git-master to create PR from `improve/{goal_slug}` to upstream.
    If `auto_pr` is `false` (default): skip PR creation. Log: `"PR creation skipped (auto_pr: false). Run manually: gh pr create --head improve/{goal_slug} --base {target_branch}"`
 3. Run plot_progress.py one final time
@@ -370,6 +370,7 @@ When the loop exits:
 | Re-benchmark regression | Reject candidate, revert merge, try next. |
 | Push failure | Log warning. Continue — push is backup. |
 | Worktree already exists | Remove only if it carries this session's id; otherwise stop. |
+| `improve/{goal_slug}` already checked out elsewhere | Stop and report its path; never remove it. |
 | Settings corrupted | Report and stop. |
 
 ---
