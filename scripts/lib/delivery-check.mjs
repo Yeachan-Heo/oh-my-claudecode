@@ -57,7 +57,7 @@ function refused(reason) {
 
 // A git call that does not end within GIT_TIMEOUT_MS throws, and the check refuses.
 function git(args, cwd) {
-  return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: GIT_TIMEOUT_MS }).trim();
+  return execFileSync('git', ['-c', 'core.fsmonitor=false', ...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: GIT_TIMEOUT_MS }).trim();
 }
 
 function repositoryTop(cwd) {

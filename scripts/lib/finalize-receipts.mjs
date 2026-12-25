@@ -43,7 +43,7 @@ export function childEnv(extra = {}) {
 
 function git(cwd, args) {
   try {
-    return execFileSync('git', args, {
+    return execFileSync('git', ['-c', 'core.fsmonitor=false', ...args], {
       cwd,
       encoding: 'utf8',
       timeout: GIT_TIMEOUT_MS,
