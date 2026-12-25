@@ -5299,6 +5299,7 @@ describe('runtime v2 startup inbox dispatch', () => {
     expect(mocks.killOwnedWorkerPane).not.toHaveBeenCalled();
   }, 60_000);
 
+  // Two recoveries take about 11 s each in CI.
   it('relaunches the adopted task on a second recover after a grok known-error ended the first', async () => {
     let providerExited = false;
     mocks.probeStartupPaneActivity.mockImplementation(async () => (providerExited ? 'dead' : 'busy'));
@@ -5347,7 +5348,7 @@ describe('runtime v2 startup inbox dispatch', () => {
       checkpoint_path: adopted.recovery_adoption.checkpoint_path,
       continuation_sequence: 1,
     });
-  });
+  }, 90_000);
 
   it.each(['codex', 'cursor'] as const)(
     'fails closed at the restart pending-dispatch checkpoint for %s before notify or evidence polling',
