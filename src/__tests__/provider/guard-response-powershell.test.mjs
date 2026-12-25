@@ -33,6 +33,15 @@ describe('PowerShell write forms', () => {
     expect(isDenied('Copy-Item evil.sh -Destination:.git\\hooks\\pre-commit')).toBe(true);
     expect(isDenied('Get-Content -Path:README.md')).toBe(false);
   });
+
+  it('reads each word between separators, and a quoted text whole', () => {
+    expect(isDenied('Set-Content `\n  -Path .git\\hooks\\pre-commit `\n  -Value x')).toBe(true);
+    expect(isDenied('Copy-Item evil.sh `\n  -Destination .git\\hooks\\pre-commit `\n  -Force')).toBe(true);
+    expect(isDenied('pwsh -c "Set-Content .git\\hooks\\pre-commit x"')).toBe(true);
+    expect(isDenied('iex "Set-Content .git/hooks/pre-commit x"')).toBe(true);
+    expect(isDenied('cmd /c "copy evil.sh .git\\hooks\\pre-commit"')).toBe(true);
+    expect(isDenied("# it's the hook\nSet-Content .git\\hooks\\pre-commit 'x'")).toBe(true);
+  });
 });
 
 describe('mcp__ tool arguments: credential files and protected paths', () => {

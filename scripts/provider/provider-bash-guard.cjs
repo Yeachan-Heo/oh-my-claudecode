@@ -2293,8 +2293,9 @@ const POWERSHELL_WRITE = /(?<![\w-])(?:set-content|add-content|out-file|clear-co
 function powershellWriteReason(command, config) {
   if (!POWERSHELL_WRITE.test(command.replace(/[\d*]*>>?\s*\$null\b/gi, ' '))) return null; // a stream sent to $null writes nothing
   const text = command.replace(/\$\{HOME\}|\$env:(?:USERPROFILE|HOME)\b/gi, '$HOME').replace(/\\/g, '/');
-  for (const quoted of text.match(/"[^"]*"|'[^']*'|`[^`]*`|[^\s'"`;,()|&{}=<>]+/g) ?? []) {
-    const token = quoted.replace(/^["'`]|["'`]$/g, ''); // a quoted word is read whole, spaces included
+  // Every word between separators is a candidate, and so is each quoted text whole, spaces included: `pwsh -c "Set-Content .git/x"` names its path inside the quotes.
+  const quoted = (text.match(/"[^"]*"|'[^']*'|`[^`]*`/g) ?? []).map((q) => q.slice(1, -1));
+  for (const token of [...text.split(/[\s'"`;,()|&{}=<>]+/), ...quoted]) {
     if (token.startsWith('-') && !token.includes(':')) continue; // a bare parameter names no path
     const word = token.startsWith('-') ? token.slice(token.indexOf(':') + 1) : token; // `-Name:value` names its value after the colon
     if (!word) continue;
