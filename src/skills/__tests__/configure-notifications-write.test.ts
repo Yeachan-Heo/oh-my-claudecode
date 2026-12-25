@@ -1,8 +1,8 @@
 /**
  * Runs the config write blocks of skills/configure-notifications/SKILL.md in a
- * temp directory. Covers a missing jq, invalid JSON, an empty config file, and
- * a valid existing config: the file must be replaced only on success, and
- * never left empty.
+ * temp directory. Covers a missing jq, a failed mv, invalid JSON, a missing or
+ * empty config file, a symlinked config, and a symlink loop: the config must be
+ * replaced only on success, and never left empty.
  */
 
 import { describe, it, expect } from 'vitest';
@@ -225,6 +225,22 @@ describe.skipIf(!hasBash || !hasJq)('configure-notifications config write blocks
       expect(result.stdout).toContain('Config NOT saved');
       expect(result.stdout).not.toContain('Config saved');
       expect(readFileSync(sandbox.configFile, 'utf-8')).toBe(original);
+      expect(readdirSync(sandbox.configDir)).toEqual(['.omc-config.json']);
+    },
+  );
+
+  it.each(PLATFORM_KEYS.map((key, index) => [key, index] as const))(
+    '%s block: creates a missing config file with mode 0600',
+    (key, index) => {
+      const sandbox = makeSandbox();
+
+      const result = runBlock(index, sandbox);
+
+      expect(result.status).toBe(0);
+      expect(result.stdout).toContain('Config saved');
+      const config = JSON.parse(readFileSync(sandbox.configFile, 'utf-8'));
+      expect(config.notifications[key].enabled).toBe(true);
+      expect(statSync(sandbox.configFile).mode & 0o777).toBe(0o600);
       expect(readdirSync(sandbox.configDir)).toEqual(['.omc-config.json']);
     },
   );
