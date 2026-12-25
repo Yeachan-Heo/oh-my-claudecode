@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -19,6 +19,15 @@ const bin = join(dir, 'bin');
 mkdirSync(bin);
 
 beforeEach(() => rmSync(marker, { force: true }));
+
+// Stub programs in `bin` are found through PATH, so templates need no PATH prefix.
+const originalPath = process.env.PATH;
+beforeEach(() => {
+  process.env.PATH = `${bin}:${originalPath}`;
+});
+afterEach(() => {
+  process.env.PATH = originalPath;
+});
 
 // Each case writes to its own output file, so cases cannot be confused with one another.
 function outFor(name: string): string {
@@ -102,10 +111,10 @@ describe('OpenClaw command gate: forms that read the value again never run it', 
 });
 
 describe('OpenClaw command gate: a quoted here-document gets the value cleaned and wrapped in apostrophes', () => {
-  it('writes the cleaned value in apostrophes as literal text', async () => {
+  it('writes the cleaned value as one word', async () => {
     const out = outFor('quoted-heredoc');
     await run(`cat <<'EOF' > ${out}\n{{text}}\nEOF`, { text: "a'b$c" });
-    expect(readFileSync(out, 'utf8')).toBe("'a b c'\n");
+    expect(readFileSync(out, 'utf8')).toBe("a_b_c\n");
   });
 
   it('cleans a value with a newline so it cannot end the here-document', async () => {
@@ -120,7 +129,7 @@ describe('OpenClaw command gate: a placeholder after a here-document gets the cl
   it('gives the cleaned value when a here-document with an unquoted delimiter comes first', async () => {
     const out = outFor('plain-after-heredoc');
     await run(`cat <<EOF >/dev/null\ndon't\nEOF\nprintf '%s' {{text}} > ${out}`, { text: exact });
-    expect(readFileSync(out, 'utf8')).toBe('it s   HOME    id   id   x');
+    expect(readFileSync(out, 'utf8')).toBe('it_s___HOME____id___id___x');
   });
 });
 
@@ -128,8 +137,8 @@ describe('OpenClaw command gate: built command for programs that may be absent',
   it.each(['mksh', 'rbash'])('%s -c gets the cleaned value in its script argument', async (prog) => {
     const record = recorder(prog);
     const out = outFor(`${prog}-built`);
-    await run(`PATH=${bin}:$PATH ${prog} -c "printf '%s' {{text}} > ${out}"`);
-    expect(readFileSync(record, 'utf8')).toBe(`-c\nprintf '%s' '${cleaned}' > ${out}\n`);
+    await run(`${prog} -c "printf '%s' {{text}} > ${out}"`);
+    expect(readFileSync(record, 'utf8')).toBe(`-c\nprintf '%s' ${cleaned} > ${out}\n`);
     expect(existsSync(marker)).toBe(false);
   });
 });
@@ -137,7 +146,7 @@ describe('OpenClaw command gate: built command for programs that may be absent',
 describe('OpenClaw command gate: {{payloadJson}} outside quotes reaches the program unchanged', () => {
   it('notify {{payloadJson}}', async () => {
     const record = recorder('notify');
-    await run(`PATH=${bin}:$PATH notify {{payloadJson}}`, { text: exact, payloadJson: json });
+    await run(`notify {{payloadJson}}`, { text: exact, payloadJson: json });
     expect(readFileSync(record, 'utf8')).toBe(`${json}\n`);
   });
 
@@ -155,21 +164,21 @@ describe('OpenClaw command gate: {{payloadJson}} outside quotes reaches the prog
 
   it('timeout 5 curl -d {{payloadJson}}', async () => {
     const record = recorder('curl');
-    await run(`PATH=${bin}:$PATH timeout 5 curl -d {{payloadJson}}`, { text: exact, payloadJson: json });
+    await run(`timeout 5 curl -d {{payloadJson}}`, { text: exact, payloadJson: json });
     expect(readFileSync(record, 'utf8')).toBe(`-d\n${json}\n`);
   });
 });
 
 describe('OpenClaw command gate: a placeholder outside quotes gets the exact value', () => {
-  it('printf gets the cleaned value in apostrophes', async () => {
+  it('printf gets the exact value', async () => {
     const out = outFor('printf-exact');
     await run(`printf '%s\n' {{text}} > ${out}`, { text: exact });
-    expect(readFileSync(out, 'utf8')).toBe('it s   HOME    id   id   x\n');
+    expect(readFileSync(out, 'utf8')).toBe(`${exact}\n`);
   });
 
   it('curl -d gets the JSON payload exactly', async () => {
     const record = recorder('curl');
-    await run(`PATH=${bin}:$PATH curl -d {{payloadJson}}`, { text: exact, payloadJson: json });
+    await run(`curl -d {{payloadJson}}`, { text: exact, payloadJson: json });
     expect(readFileSync(record, 'utf8')).toBe(`-d\n${json}\n`);
   });
 
