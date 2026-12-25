@@ -667,11 +667,10 @@ describe('post-tool-formatter (PostToolUse via post-tool-rules-injector.mjs, opt
     process.env.PATH = binDir;
     process.env.ComSpec = comspec;
     try {
-      const file = realpathSync(join(proj, '100%', 'a.go'));
       expect(await onPlatform('win32', () => formatter.formatAfterEdit({ filePath: '100%/a.go', cwd: proj, config: true }))).toEqual({
         changed: false,
         formatter: null,
-        errors: [`gofmt: cannot pass ${JSON.stringify(file)} through cmd.exe`],
+        errors: ['gofmt: cannot pass an argument through cmd.exe: it holds a percent sign'],
       });
       expect(existsSync(recorded)).toBe(false);
     } finally {
