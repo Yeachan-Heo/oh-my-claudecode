@@ -418,7 +418,7 @@ export async function sendDiscord(
     // Legacy tags go on the session-end message only, as the legacy stop callback sends them; other events go untagged.
     const tags = payload.event === "session-end" ? normalizeDiscordTagList(config.tagList) : [];
     const { content, allowed_mentions } = composeDiscordContent(
-      prefixMessageWithTags(redactTokens(payload.message), tags),
+      prefixMessageWithTags(redactTokens(payload.message, { tokenShapedAuthorization: true }), tags),
       config.mention,
     );
     const body: Record<string, unknown> = { content, allowed_mentions: addTagMentions(allowed_mentions, tags) };
@@ -476,7 +476,7 @@ export async function sendDiscordBot(
 
   try {
     const { content, allowed_mentions } = composeDiscordContent(
-      redactTokens(payload.message),
+      redactTokens(payload.message, { tokenShapedAuthorization: true }),
       config.mention,
     );
     const url = `https://discord.com/api/v10/channels/${channelId}/messages`;
@@ -604,7 +604,7 @@ export async function sendTelegram(
     const parseMode = config.parseMode || "Markdown";
     // Same rule as sendDiscord: the legacy tags go on the session-end message only.
     const tags = payload.event === "session-end" ? normalizeTelegramTagList(config.tagList) : [];
-    const message = { chat_id: config.chatId, text: prefixMessageWithTags(redactTokens(payload.message), tags) };
+    const message = { chat_id: config.chatId, text: prefixMessageWithTags(redactTokens(payload.message, { tokenShapedAuthorization: true }), tags) };
     // Both attempts share one SEND_TIMEOUT_MS budget, so a Markdown refusal followed by a plain-text retry cannot outlive
     // the overall dispatch deadline and discard deliveries that already succeeded on other platforms.
     const deadline = Date.now() + SEND_TIMEOUT_MS;
@@ -866,7 +866,7 @@ export async function sendSlack(
   }
 
   try {
-    const text = composeSlackText(redactTokens(payload.message), config.mention);
+    const text = composeSlackText(redactTokens(payload.message, { tokenShapedAuthorization: true }), config.mention);
     const body: Record<string, unknown> = { text };
     // Defense-in-depth: validate channel/username at point of use to guard
     // against crafted config values containing shell metacharacters or
@@ -929,7 +929,7 @@ export async function sendSlackBot(
   }
 
   try {
-    const text = composeSlackText(redactTokens(payload.message), config.mention);
+    const text = composeSlackText(redactTokens(payload.message, { tokenShapedAuthorization: true }), config.mention);
     const response = await fetch("https://slack.com/api/chat.postMessage", {
       method: "POST",
       headers: {
@@ -998,8 +998,8 @@ export async function sendFeishu(
       now: Date.now(),
     });
     const text = config.mention
-      ? `${config.mention} ${redactTokens(payload.message)}`
-      : redactTokens(payload.message);
+      ? `${config.mention} ${redactTokens(payload.message, { tokenShapedAuthorization: true })}`
+      : redactTokens(payload.message, { tokenShapedAuthorization: true });
     const messageId = await sendFeishuText({ domain, chatId, text, token });
     return { platform: "feishu", success: true, messageId };
   } catch (error) {
@@ -1045,7 +1045,7 @@ export async function sendWebhook(
       body: JSON.stringify({
         event: payload.event,
         session_id: payload.sessionId,
-        message: redactTokens(payload.message),
+        message: redactTokens(payload.message, { tokenShapedAuthorization: true }),
         timestamp: payload.timestamp,
         tmux_session: payload.tmuxSession,
         project_name: payload.projectName,
@@ -1054,8 +1054,13 @@ export async function sendWebhook(
         duration_ms: payload.durationMs,
         reason: payload.reason,
         active_mode: payload.activeMode,
-        question: payload.question && redactTokens(payload.question),
-        ask_user_question_prompts: payload.askUserQuestionPrompts,
+        question: payload.question && redactTokens(payload.question, { tokenShapedAuthorization: true }),
+        // Every string in the prompts (question, header, option labels and descriptions) is masked.
+        ask_user_question_prompts:
+          payload.askUserQuestionPrompts &&
+          JSON.parse(JSON.stringify(payload.askUserQuestionPrompts), (_key, value: unknown) =>
+            typeof value === "string" ? redactTokens(value, { tokenShapedAuthorization: true }) : value,
+          ),
         ...(payload.replyChannel && { channel: payload.replyChannel }),
         ...(payload.replyTarget && { to: payload.replyTarget }),
         ...(payload.replyThread && { thread_id: payload.replyThread }),

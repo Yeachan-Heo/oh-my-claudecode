@@ -68,6 +68,13 @@ Reply listening is off by default. It is enabled by `OMC_REPLY_ENABLED=true` or 
   injected. `always` injects every message. The first id in `allowFrom` changes the mode with `/activation mention` or
   `/activation always` until the daemon restarts.
 - `OMC_REPLY_DEBOUNCE_MS` sets the debounce of one sender's texts in one conversation. The default is 1500 ms.
+- Telegram replies are typed only from the senders in `authorizedTelegramUserIds` or `OMC_REPLY_TELEGRAM_USER_IDS`. Ids may be
+  numbers or strings. A private chat (the sender's id equals the chat id) needs no list. In a group an empty list rejects
+  every sender, and the daemon logs a warning for each rejected group message. Send a message to the bot and read `from.id`
+  in the update to learn your id.
+- A reply is typed only into the agent's input field. A trust prompt, a choice dialog (`❯ 1. Yes`, `Esc to cancel`) or a
+  startup status line refuses it. The exception is an ask-user-question dialog, which the reply answers. A refused reply
+  is logged and the chat is not told yet.
 
 ## Adapters
 
