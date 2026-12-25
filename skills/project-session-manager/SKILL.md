@@ -419,6 +419,8 @@ Parse `{{ARGUMENTS}}` to determine:
      worktree_path="$HOME/.psm/worktrees/$project_alias/issue-$issue_number"
      cd "$local_path" || return 1
      git fetch origin main || return 1
+     # PSM's own files must not make the new worktree dirty: kill and cleanup keep a dirty worktree.
+     psm_exclude_psm_files "$local_path" || return 1
      # -b creates the branch in the new worktree and leaves the local checkout alone.
      git worktree add -b "$branch_name" "$worktree_path" origin/main || return 1
      # The issue title and URL are stored as data in the metadata; the prompt in step 4 never repeats them.
