@@ -39,7 +39,7 @@ import { runCommandFilter } from './lib/command-filters/index.mjs';
 import { applyCompressRules, claimCompressNotice, loadCompressRules, ruleFilePaths } from './lib/compress-rules.mjs';
 import { blockedOutputHint } from './lib/page-recovery-hint.mjs';
 import { acceptedTokensOf, autoCompactPercent, fitToBudget, pressureBudgetChars, pressureStaticChars, readAcceptedTokens, recordAcceptedTokens, withPressureLock } from './lib/pressure-output.mjs';
-import { appendSavingsRows, pruneHomeOriginals, savingsLogPath } from './lib/compress-savings-log.mjs';
+import { appendSavingsRows, savingsLogPath } from './lib/compress-savings-log.mjs';
 import { computerUseEnabled, isComputerTool } from './lib/computer-use.mjs';
 import { maskSecretLiterals } from './lib/secret-mask.mjs';
 import { loadSecretLiterals, maskedCallData, maskStoredSecretsIn, withheldCallData, withheldResponse } from './lib/secret-literals.mjs';
@@ -1885,8 +1885,6 @@ async function main() {
   try {
     const input = await readStdin();
     const parsed = JSON.parse(input);
-    // The originals of the request compression live under the home directory and are pruned in every run, not only when a saving row is written.
-    try { pruneHomeOriginals(join(homedir(), '.omc', 'state', 'compress')); } catch { /* best-effort: a busy or changed directory is pruned in a later run */ }
     // The stored secret literals (secret-mask.mjs). A sink that writes or sends call text gets maskedData, the call with the literals
     // masked; a sink that only matches a path, a command or a hook field reads data. When a value the command used cannot be read,
     // its output cannot be masked: data carries the notice in place of the output, so no sink receives it.
@@ -1980,14 +1978,6 @@ async function main() {
     if (process.env.OMC_REPORT_METRIC === '1') {
       try {
         await (await import(pathToFileURL(join(__dirname, 'lib', 'report-metric.mjs')).href)).recordReportMetric(maskedData);
-      } catch { /* never breaks the hook */ }
-    }
-
-    // Work-state registry of the opt-in Jev compaction point (changed files, git, open tasks, last error). A write that reported a failure
-    // changed no file and resolves no error, so it is not recorded.
-    if ((process.env.OMC_JEV || '').includes('compaction') && !structuredWriteFailure) {
-      try {
-        (await import(pathToFileURL(join(__dirname, 'lib', 'jev-compaction-state.mjs')).href)).recordCompactionState('post', maskedData, process.env, listRecord);
       } catch { /* never breaks the hook */ }
     }
 

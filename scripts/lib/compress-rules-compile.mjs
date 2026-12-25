@@ -1,7 +1,6 @@
 /**
  * The compiler and the matcher of the rules of the tool-result compression (scripts/lib/compress-rules.mjs documents the file format).
- * It has no imports, so the Jev hook (hooks/jev-compaction.mjs) checks and applies the same rules to the requests it compresses
- * as PostToolUse does. A rule with `"passthrough": true` and no chain keeps its result unchanged.
+ * It has no imports. A rule with `"passthrough": true` and no chain keeps its result unchanged.
  */
 
 /* global TextEncoder */

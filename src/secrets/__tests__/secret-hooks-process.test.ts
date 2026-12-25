@@ -1,6 +1,6 @@
 /**
  * The PostToolUse and the PostToolUseFailure hook run as processes with a stored secret: the value sits in the command and in the error
- * of a call, and nothing under the sandbox HOME keeps it (the state files, the shell history, the registry). The store is the only file
+ * of a call, and nothing under the sandbox HOME keeps it (the state files, the shell history). The store is the only file
  * that holds the value. Each opt-in switch that writes call text gets its own case, so a sink that loses its masking fails its case.
  */
 import { execFileSync } from 'node:child_process';
@@ -60,7 +60,7 @@ function textOfFiles(match: (file: string) => boolean): string {
   return files.map((file) => readFileSync(file, 'utf8')).join('\n');
 }
 
-// One hook process on the payload, with the sandbox HOME, the secrets group on, the Jev registry point on and the opt-in switches of `env`.
+// One hook process on the payload, with the sandbox HOME, the secrets group on and the opt-in switches of `env`.
 function runHook(script: string, payload: Record<string, unknown>, env: Record<string, string> = {}): string {
   return execFileSync('node', [script], {
     cwd: home,
@@ -76,8 +76,6 @@ function runHook(script: string, payload: Record<string, unknown>, env: Record<s
       DISABLE_OMC: '',
       OMC_SKIP_HOOKS: '',
       OMC_ENABLE_TOOLS: 'secrets',
-      OMC_JEV: 'compaction:active',
-      OMC_JEV_ENDPOINT: 'http://127.0.0.1:1',
       ...env,
     },
     timeout: 20_000,
@@ -85,7 +83,7 @@ function runHook(script: string, payload: Record<string, unknown>, env: Record<s
 }
 
 describe('the hooks as processes with a stored secret', () => {
-  it('keeps the value out of the registry and the shell history when a command and its output carry it', () => {
+  it('keeps the value out of the shell history when a command and its output carry it', () => {
     const out = runHook(POST, {
       hook_event_name: 'PostToolUse',
       tool_name: 'Bash',
@@ -95,10 +93,9 @@ describe('the hooks as processes with a stored secret', () => {
     expect(out).not.toContain(VALUE);
     expect(filesHoldingValue()).toEqual([]);
     expect(readFileSync(join(home, '.bash_history'), 'utf8')).toContain('git commit -m "note [REDACTED]"');
-    expect(filesUnder(home).some((file) => file.includes('compaction-registry'))).toBe(true);
   });
 
-  it('keeps the value out of the registry when the error and the command of a failed call carry it', () => {
+  it('keeps the value out of the last tool error when the error and the command of a failed call carry it', () => {
     const out = runHook(FAILURE, {
       hook_event_name: 'PostToolUseFailure',
       tool_name: 'Bash',
@@ -107,19 +104,7 @@ describe('the hooks as processes with a stored secret', () => {
     });
     expect(out).not.toContain(VALUE);
     expect(filesHoldingValue()).toEqual([]);
-    const registry = filesUnder(home).filter((file) => file.endsWith('.jsonl') && file.includes('compaction-registry'));
-    expect(registry.length).toBeGreaterThan(0);
-    expect(readFileSync(registry[0], 'utf8')).toContain('auth failed for [REDACTED]');
-  });
-
-  it('closes the open error of a call when the same call succeeds, with the value in its file path', () => {
-    const file = `/x/${VALUE}.ts`;
-    runHook(FAILURE, { hook_event_name: 'PostToolUseFailure', tool_name: 'Edit', tool_input: { file_path: file }, error: 'write failed' });
-    const open = () => filesUnder(home).filter((name) => name.endsWith('.open-error.json'));
-    expect(open()).toHaveLength(1);
-    runHook(POST, { hook_event_name: 'PostToolUse', tool_name: 'Edit', tool_input: { file_path: file }, tool_response: 'ok' });
-    expect(open()).toEqual([]);
-    expect(filesHoldingValue()).toEqual([]);
+    expect(textOfFiles((file) => file.endsWith('last-tool-error-state.json'))).toContain('details omitted for privacy');
   });
 
   it('says in the guidance that the secret store cannot be read, and masks nothing', () => {

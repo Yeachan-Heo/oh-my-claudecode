@@ -7,9 +7,7 @@
  * collapsed repeats `[×N]`. A result that saves less than 20% and less than 1 KiB is not returned. An input above 2 MiB is not
  * compressed.
  *
- * No Node APIs: the compaction module (hooks/jev-compaction.mjs) cannot import Node, and it cuts the requests of the engine
- * through this file, as the PostToolUse compressor (tool-output-compress.mjs) cuts the results. The caller masks secrets before
- * the text comes here and stores the original.
+ * The caller masks secrets before the text comes here and stores the original.
  *
  * Ideas from the documentation only, no code copied: headroom (Apache-2.0: docs/content/docs/text-and-logs.mdx,
  * how-compression-works.mdx, wiki/LIMITATIONS.md) and rtk (Apache-2.0: README.md, the 20% threshold). Written in JavaScript
@@ -67,12 +65,6 @@ export function compressedMarker({ originalBytes, compressedBytes, kind, path, s
 /** True when the text already carries the marker, so it is never cut a second time. */
 export function isCompressedOutput(text) {
   return text.includes(MARKER_PREFIX);
-}
-
-/** Whether a text is in the size range the cut takes (4 KiB to 2 MiB in UTF-8). The caller checks it before it masks the text. */
-export function inCutBounds(text) {
-  const bytes = utf8Bytes(text);
-  return bytes >= COMPRESS_MIN_INPUT_BYTES && bytes <= COMPRESS_MAX_INPUT_BYTES;
 }
 
 /**
