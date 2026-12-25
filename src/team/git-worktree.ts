@@ -13,7 +13,7 @@
  * worker changes.
  */
 
-import { existsSync, realpathSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, realpathSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { atomicWriteJson, ensureDirWithMode, validateResolvedPath } from './fs-utils.js';
@@ -219,7 +219,7 @@ function isRegisteredWorktreePath(repoRoot: string, wtPath: string): boolean {
  * Returns the owning common dir, or undefined when the path is not registered elsewhere or the registration its pointer names is gone. Fails closed: an unreadable
  * pointer or an undeterminable gitRoot counts as foreign, so the caller preserves the directory.
  */
-function foreignWorktreeRegistration(gitRoot: string, wtPath: string): string | undefined {
+export function foreignWorktreeRegistration(gitRoot: string, wtPath: string): string | undefined {
   const dotGit = join(wtPath, '.git');
   if (!existsSync(dotGit) || !statSync(dotGit).isFile()) return undefined;
   const pointer = /^gitdir:\s*(.+?)\s*$/m.exec(readFileSync(dotGit, 'utf-8'));
@@ -235,6 +235,41 @@ function foreignWorktreeRegistration(gitRoot: string, wtPath: string): string | 
     return owner;
   }
   return canonicalPathForComparison(owner) === canonicalPathForComparison(ours) ? undefined : owner;
+}
+
+/**
+ * Refusal reason for running host git inside the worker worktree at wtPath, or undefined when git may run there.
+ * The worker controls its `.git`, so git runs there only when `.git` is a regular file whose `gitdir:` pointer names a
+ * registration of repoRoot that names this file back. A missing `.git`, a directory, a symlink (including a dangling one) or a pointer to another
+ * repository or to a vanished registration, to the main `.git` or to a registration that does not name this file back is refused and returns the offending path.
+ */
+export function untrustedWorktreeGit(repoRoot: string, wtPath: string): string | undefined {
+  const dotGit = join(wtPath, '.git');
+  const entry = lstatSync(dotGit, { throwIfNoEntry: false });
+  if (!entry || !entry.isFile()) return dotGit;
+  let gitdir: string;
+  try {
+    const pointer = /^gitdir:\s*(.+?)\s*$/m.exec(readFileSync(dotGit, 'utf-8'));
+    if (!pointer) return dotGit;
+    gitdir = resolve(wtPath, pointer[1]);
+  } catch {
+    return dotGit;
+  }
+  if (!existsSync(gitdir) || !registrationPointsBack(gitdir, dotGit)) return dotGit;
+  const foreign = foreignWorktreeRegistration(repoRoot, wtPath);
+  if (foreign) return foreign;
+  return isRegisteredWorktreePath(repoRoot, wtPath) ? undefined : dotGit;
+}
+
+/** True when the registration at gitdir names dotGit back, the only registration that belongs to that `.git` file. */
+function registrationPointsBack(gitdir: string, dotGit: string): boolean {
+  try {
+    const back = join(gitdir, 'gitdir');
+    return existsSync(back)
+      && canonicalPathForComparison(resolve(gitdir, readFileSync(back, 'utf-8').trim())) === canonicalPathForComparison(dotGit);
+  } catch {
+    return false;
+  }
 }
 
 function isDetached(wtPath: string): boolean {
