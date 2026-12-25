@@ -1344,7 +1344,7 @@ export const stateWriteTool: ToolDefinition<{
   session_id: z.ZodOptional<z.ZodString>;
 }> = {
   name: 'state_write',
-  description: 'Write/update state for a specific mode. Creates the state file and directories if they do not exist. Common fields (active, iteration, phase, etc.) can be set directly as parameters. Additional custom fields can be passed via the optional `state` parameter. A write merges into the active run of the same session: fields it does not name are kept. A finished run, or a state with an owner when the write has no session_id, is replaced, so a new run starts from zero. A write with session_id to state owned by another session is rejected with an error in every mode. An active write records started_at and, with session_id, the owning session; autopilot always merges and records no started_at, and team uses its own write path. A field set to null is cleared to null; to remove the whole state use state_clear. Note: swarm uses SQLite and cannot be written via this tool.',
+  description: 'Write/update state for a specific mode. Creates the state file and directories if they do not exist. Common fields (active, iteration, phase, etc.) can be set directly as parameters. Additional custom fields can be passed via the optional `state` parameter. A write merges into the active run of the same session: fields it does not name are kept (a ralph write continues an active ralph run whatever the session). A finished run, or a state with an owner when the write has no session_id (other than ralph), is replaced, so a new run starts from zero. A write with session_id to state owned by another session is rejected with an error in every mode. An active write records started_at and, with session_id, the owning session; autopilot always merges and records no started_at, and team uses its own write path. A field set to null is cleared to null; to remove the whole state use state_clear. Note: swarm uses SQLite and cannot be written via this tool.',
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   schema: {
     mode: z.enum(STATE_WRITE_MODES).describe('The mode to write state for'),
@@ -1551,7 +1551,8 @@ export const stateWriteTool: ToolDefinition<{
           (current) => !sessionId || !current || canClearStateForSession(current, sessionId),
           (current) => {
             // Merge only into the active run of the same session; a finished or foreign run is replaced, so a new run starts from zero.
-            const sameActiveRun = current?.active === true && getStateSessionOwner(current) === sessionId;
+            // A ralph write continues the active ralph run whatever the session, so the fields it does not name are kept (D066-N1, from #6171).
+            const sameActiveRun = current?.active === true && (mode === 'ralph' || getStateSessionOwner(current) === sessionId);
             writtenState = { ...(sameActiveRun ? current : {}), ...omitUndefinedFields(stateWithMeta) };
             if (writtenState.active === true) {
               // An active run always records when it started and which session owns it.
