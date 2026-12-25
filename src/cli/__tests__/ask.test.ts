@@ -1988,7 +1988,7 @@ describe('omc ask restricted surface of read-only runs (OMC_RESTRICTED_SURFACE=1
     }
   });
 
-  it('hands the Claude configuration to a win32 shell spawn as a quoted file path', () => {
+  it('hands the Claude configuration to a win32 spawn as a plain file path, without a shell', () => {
     const wd = mkdtempSync(join(tmpdir(), 'omc-ask-restricted-win32-'));
     try {
       const capturePath = join(wd, 'spawn-sync-calls.json');
@@ -2007,11 +2007,13 @@ describe('omc ask restricted surface of read-only runs (OMC_RESTRICTED_SURFACE=1
         args: string[];
         options: { shell: boolean };
       }>;
-      expect(calls[1].options.shell).toBe(true);
+      // Claude's run starts without a shell (92e3460ef2): argv reaches it whole, so the path needs no quotes.
+      expect(calls[1].options.shell).toBe(false);
       const flag = calls[1].args.indexOf('--mcp-config');
       expect(flag).toBeGreaterThan(-1);
-      // The shell joins argv unquoted: the JSON must not travel inline, only a quoted path to a file.
-      expect(calls[1].args[flag + 1]).toMatch(/^".*mcp-config\.json"$/);
+      // The JSON never travels inline, only the path to a file in the private temp dir (TEMP on this fake win32).
+      expect(calls[1].args[flag + 1]).toMatch(/mcp-config\.json$/);
+      expect(calls[1].args[flag + 1].startsWith(wd)).toBe(true);
       expect(calls[1].args).not.toContain(CLAUDE_EMPTY_MCP_CONFIG);
     } finally {
       rmSync(wd, { recursive: true, force: true });
