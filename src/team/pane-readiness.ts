@@ -574,6 +574,12 @@ function askUserQuestionDialogIsOpen(lines: readonly string[]): boolean {
   return !lines.slice(footer + 1).some((line) => LEGACY_IDLE_PROMPT_LINE.test(line));
 }
 
+// The question of a Claude trust dialog with no input line below it: the dialog is still being drawn.
+function claudeTrustQuestionWithoutPrompt(lines: readonly string[], promptLine: RegExp): boolean {
+  const question = lines.findLastIndex((_, index) => claudeTrustQuestionStartsAt(lines, index));
+  return question >= 0 && !lines.slice(question).some((line) => promptLine.test(line));
+}
+
 /**
  * Whether a chat reply may be typed into this pane, once the agent is known to still run there (see
  * providerRunningInPane). The screen refuses only what the reply would answer: a trust prompt, a startup status
@@ -587,7 +593,10 @@ export function paneAcceptsReply(
 ): boolean {
   const signals = observePane(captured, provider);
   if (signals.trust || signals.startupStatus) return false;
+  // A Claude startup dialog still being drawn: a partial frame shows its choices or only its question.
+  if (detectClaudeStartupDialog(captured) !== null) return false;
   const lines = paneLines(captured);
+  if (claudeTrustQuestionWithoutPrompt(lines, patternsFor(provider).idlePromptLine)) return false;
   if (askUserQuestion && askUserQuestionDialogIsOpen(lines)) return true;
   return !choiceDialogIsOpen(lines, patternsFor(provider).idlePromptLine);
 }
