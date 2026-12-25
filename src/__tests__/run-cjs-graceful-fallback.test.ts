@@ -609,6 +609,7 @@ describe('run.cjs trusted hook Worker selection', () => {
   });
 
   it('codeSimplifierPreCheck agrees with the hook reading global-omc-config.mjs', async () => {
+    // @ts-expect-error the global OMC config is a standalone hook-safe JavaScript module
     const { readGlobalOmcConfig, isCodeSimplifierEnabled } = await import('../../scripts/lib/global-omc-config.mjs');
     const bodies: Array<string | undefined> = [undefined, '{ not json', JSON.stringify({ codeSimplifier: { enabled: true } })];
     const previous = process.env.OMC_HOME;
@@ -635,6 +636,66 @@ describe('run.cjs trusted hook Worker selection', () => {
     expect(runCjsModule.budgetGuardPreCheck(target, {})).toBeNull();
   });
 
+  it('codeSimplifierPreCheck follows readGlobalOmcConfig without OMC_HOME', async () => {
+    // @ts-expect-error the global OMC config is a standalone hook-safe JavaScript module
+    const { readGlobalOmcConfig, isCodeSimplifierEnabled } = await import('../../scripts/lib/global-omc-config.mjs');
+    const enabled = JSON.stringify({ codeSimplifier: { enabled: true } });
+    const disabled = JSON.stringify({ codeSimplifier: { enabled: false } });
+    // XDG cases only exist where the config root is XDG_CONFIG_HOME; win32 and darwin read HOME/.omc alone.
+    const cases = [
+      { xdg: false, files: { '.omc/config.json': enabled } },
+      { xdg: true, files: { 'xdg/omc/config.json': enabled } },
+      { xdg: true, files: { 'xdg/omc/config.json': disabled, '.omc/config.json': enabled } },
+    ];
+    const keys = ['HOME', 'USERPROFILE', 'XDG_CONFIG_HOME', 'OMC_HOME'] as const;
+    const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+    const xdgSupported = process.platform !== 'win32' && process.platform !== 'darwin';
+    try {
+      cases.forEach(({ xdg, files }, index) => {
+        if (xdg && !xdgSupported) return;
+        const home = join(tmpDir, `compat-home-${index}`);
+        for (const [relative, body] of Object.entries(files)) {
+          mkdirSync(join(home, relative, '..'), { recursive: true });
+          writeFileSync(join(home, relative), body);
+        }
+        process.env.HOME = home;
+        process.env.USERPROFILE = home;
+        process.env.XDG_CONFIG_HOME = join(home, 'xdg');
+        delete process.env.OMC_HOME;
+        const hookEnabled = isCodeSimplifierEnabled(readGlobalOmcConfig());
+        expect(runCjsModule.codeSimplifierPreCheck('/plugin/scripts/code-simplifier.mjs', { ...process.env })).toBe(hookEnabled ? null : 0);
+      });
+    } finally {
+      for (const key of keys) {
+        if (previous[key] === undefined) delete process.env[key];
+        else process.env[key] = previous[key];
+      }
+    }
+  });
+
+  it('skips code-simplifier with an empty continue when the global config disables it', () => {
+    const root = join(tmpDir, 'code-simplifier-disabled-root');
+    const target = join(root, 'scripts', 'code-simplifier.mjs');
+    const marker = join(tmpDir, 'code-simplifier-disabled-ran.txt');
+    createTrustedPlugin(root, { 'code-simplifier.mjs': "import { writeFileSync } from 'node:fs'; writeFileSync(" + JSON.stringify(marker) + ", 'ran'); process.stdout.write('child');" }, 'Stop');
+    const omcHome = join(root, 'omc-home');
+    mkdirSync(omcHome, { recursive: true });
+    writeFileSync(join(omcHome, 'config.json'), JSON.stringify({ codeSimplifier: { enabled: false } }));
+
+    expect(run(target, { CLAUDE_PLUGIN_ROOT: root, OMC_HOME: omcHome })).toMatchObject({ status: 0, stdout: '{"continue":true}\n' });
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it('skips budget-guard with empty stdout when OMC_BUDGET_ENFORCE is off', () => {
+    const root = join(tmpDir, 'budget-off-root');
+    const target = join(root, 'scripts', 'budget-guard.mjs');
+    const marker = join(tmpDir, 'budget-off-ran.txt');
+    createTrustedPlugin(root, { 'budget-guard.mjs': "import { writeFileSync } from 'node:fs'; writeFileSync(" + JSON.stringify(marker) + ", 'ran'); process.stdout.write('child');" }, 'Stop');
+
+    expect(run(target, { CLAUDE_PLUGIN_ROOT: root, OMC_BUDGET_ENFORCE: 'off' })).toMatchObject({ status: 0, stdout: '' });
+    expect(existsSync(marker)).toBe(false);
+  });
+
   it.each([
     ['budget-guard.mjs', 'Stop'],
     ['workflow-drift-guard.mjs', 'Stop'],
@@ -648,7 +709,7 @@ describe('run.cjs trusted hook Worker selection', () => {
     const omcHome = join(root, 'omc-home');
     mkdirSync(omcHome, { recursive: true });
     writeFileSync(join(omcHome, 'config.json'), JSON.stringify({ codeSimplifier: { enabled: true } }));
-    expect(run(target, { CLAUDE_PLUGIN_ROOT: root, OMC_HOME: omcHome })).toMatchObject({ status: 0, stdout: 'child' });
+    expect(run(target, { CLAUDE_PLUGIN_ROOT: root, OMC_HOME: omcHome, OMC_BUDGET_ENFORCE: 'shadow' })).toMatchObject({ status: 0, stdout: 'child' });
   });
 
   it('keeps the real budget-guard exit code 2 and stderr when it blocks', () => {
@@ -728,12 +789,16 @@ describe('run.cjs trusted hook Worker selection', () => {
     // A .git entry makes the state-root probe run git instead of skipping it.
     mkdirSync(join(fixture, '.git'), { recursive: true });
     mkdirSync(fakeBin, { recursive: true });
+    const omcHome = join(tmpDir, `stalled-git-omc-home-${script}`);
+    mkdirSync(omcHome, { recursive: true });
+    writeFileSync(join(omcHome, 'config.json'), JSON.stringify({ codeSimplifier: { enabled: true } }));
     writeFileSync(join(fakeBin, 'git'), '#!/bin/sh\nexec sleep 30\n', { mode: 0o755 });
 
     const started = Date.now();
     const result = run(target, {
       CLAUDE_PLUGIN_ROOT: root,
       PATH: `${fakeBin}${delimiter}${process.env.PATH ?? ''}`,
+      OMC_HOME: omcHome,
       DISABLE_OMC: '',
       OMC_SKIP_HOOKS: '',
     }, [], JSON.stringify({ cwd: fixture, hook_event_name: 'Stop', stop_hook_active: false, last_assistant_message: message }));
