@@ -81,6 +81,14 @@ remove_if_bundled() {
   fi
 }
 
+# The installer writes hooks/lib/openclaw-wake.mjs as a generated bridge (it points at the package copy), not a byte copy.
+# Recognize only that marker; any other file with this name belongs to the user.
+is_openclaw_wake_bridge() {
+  local file="$1"
+  [[ -f "$file" && ! -L "$file" ]] || return 1
+  grep -Fq 'OMC openclaw-wake bridge' "$file"
+}
+
 # The installer writes hooks/lib/state-lock.mjs as a generated bridge (its paths vary per install), not a byte copy.
 # Recognize that generated structure; any other file with this name belongs to the user.
 is_state_lock_bridge() {
@@ -321,6 +329,9 @@ if [[ ! -L "$CLAUDE_CONFIG_DIR/hooks" ]]; then
       rm -f "$CLAUDE_CONFIG_DIR/hooks/lib/state-lock.mjs"
     else
       remove_if_bundled "$CLAUDE_CONFIG_DIR/hooks/lib/state-lock.mjs" "$SCRIPT_DIR/lib/state-lock.mjs"
+    fi
+    if is_openclaw_wake_bridge "$CLAUDE_CONFIG_DIR/hooks/lib/openclaw-wake.mjs"; then
+      rm -f "$CLAUDE_CONFIG_DIR/hooks/lib/openclaw-wake.mjs"
     fi
     rmdir "$CLAUDE_CONFIG_DIR/hooks/lib" 2>/dev/null || true
   fi
