@@ -3,8 +3,10 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+// @ts-expect-error - plain .mjs module without type declarations
+import { replyList } from '../../scripts/lib/message-ref.mjs';
 
-const SCRIPT_PATH = join(process.cwd(), 'scripts', 'message-ref.mjs');
+const SCRIPT_PATH = join(process.cwd(), 'scripts', 'skill-injector.mjs');
 const tempDirs: string[] = [];
 
 const OLD = 'aaaaaaa1-0000-4000-8000-000000000001';
@@ -26,9 +28,10 @@ function reply(uuid: string, text: string) {
   return [prompt(), said(uuid, text)];
 }
 
+// Every record of the conversation has a uuid in a real transcript; one is added where the test does not care.
 function writeTranscript(entries: unknown[]) {
   const file = join(makeTempDir('message-ref-transcript-'), 'transcript.jsonl');
-  writeFileSync(file, entries.flat().map(entry => JSON.stringify(entry)).join('\n') + '\n');
+  writeFileSync(file, entries.flat().map((entry, index) => JSON.stringify({ uuid: `record-${index}`, ...(entry as object) })).join('\n') + '\n');
   return file;
 }
 
@@ -41,13 +44,14 @@ const compacted = () => writeTranscript([
   reply(LAST, 'Last reply body'),
 ]);
 
+// Runs the hook as the host does, with a home that holds no learned skills.
 function run(prompt: string, transcript?: string, env: NodeJS.ProcessEnv = {}) {
   const configDir = makeTempDir('message-ref-config-');
   const raw = execFileSync(process.execPath, [SCRIPT_PATH], {
     cwd: configDir,
     encoding: 'utf-8',
     input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', prompt, ...(transcript ? { transcript_path: transcript } : {}) }),
-    env: { ...process.env, NODE_ENV: 'test', DISABLE_OMC: '', OMC_SKIP_HOOKS: '', CLAUDE_CONFIG_DIR: configDir, ...env },
+    env: { ...process.env, NODE_ENV: 'test', DISABLE_OMC: '', OMC_SKIP_HOOKS: '', HOME: configDir, USERPROFILE: configDir, CLAUDE_CONFIG_DIR: configDir, OMC_MESSAGE_REF: '1', ...env },
     timeout: 15000,
   });
   return JSON.parse(raw.trim()) as {
@@ -128,33 +132,85 @@ describe('message-ref hook script', () => {
     expect(ctx.match(/<\/referenced-reply>/g)).toHaveLength(1);
   });
 
+  it('names the references after the tenth, and resolves an all-digit id', () => {
+    const ids = Array.from({ length: 23 }, (_, index) => `${String(1000000 + index)}0-0000-4000-8000-000000000001`);
+    const file = writeTranscript(ids.map(id => reply(id, 'Body')));
+    const ctx = run(ids.map(id => `#${id.slice(0, 7)}`).join(' '), file).hookSpecificOutput?.additionalContext ?? '';
+    expect(ctx).toContain('#1000009 is your reply 13 replies ago');
+    expect(ctx).toMatch(/Left out, over the limit for one prompt: #1000010, .*#1000019 and 3 more\./);
+  });
+
   it.each(['#ffffff', '#1234567', 'abc#bbbbbbb', 'https://x.test/#bbbbbbb', 'no ref here'])('ignores non-matching prompt %s', prompt => {
     expect(run(prompt, compacted())).toEqual({ continue: true, suppressOutput: true });
   });
 
-  it('passes through when transcript_path is missing', () => {
-    expect(run('#?')).toEqual({ continue: true, suppressOutput: true });
+  it('blocks #? also without a transcript, or with one that cannot be read', () => {
+    expect(run('#?')).toEqual({ decision: 'block', reason: 'No earlier replies in this session.' });
+    const unreadable = { prompt: '#?', get transcript_path() { throw new Error('EACCES'); } };
+    expect(replyList(unreadable)).toBe('Could not read the earlier replies: EACCES');
   });
 
-  describe('off switches', () => {
-    it('is disabled by OMC_SKIP_HOOKS=message-ref', () => {
-      expect(run('#?', compacted(), { OMC_SKIP_HOOKS: 'other,message-ref' })).toEqual({ continue: true });
-    });
+  it('leaves out the replies of a branch that was rewound', () => {
+    const linked = (entry: Record<string, unknown>, uuid: string, parentUuid: string | null) => ({ ...entry, uuid, parentUuid });
+    const file = writeTranscript([
+      linked(prompt(), 'u1', null),
+      linked(said(OLD, 'Kept reply'), OLD, 'u1'),
+      linked(prompt(), 'u2', OLD),
+      linked(said(NEW, 'Abandoned reply'), NEW, 'u2'),
+      { type: 'system', subtype: 'compact_boundary', uuid: 'b1', parentUuid: null, logicalParentUuid: OLD },
+      linked(prompt(), 'u3', 'b1'),
+      linked({ type: 'attachment' }, 'a1', 'u3'),
+      linked(said(LAST, 'Current reply'), LAST, 'a1'),
+    ]);
+    const list = run('#?', file).reason ?? '';
+    expect(list).toContain('Kept reply');
+    expect(list).toContain('Current reply');
+    expect(list).not.toContain('Abandoned reply');
+    expect(run('#bbbbbbb', file)).toEqual({ continue: true, suppressOutput: true });
+    const ctx = run('#aaaaaaa', file).hookSpecificOutput?.additionalContext ?? '';
+    expect(ctx).toContain('your reply 1 replies ago, from before compaction');
+  });
 
-    it('is disabled by DISABLE_OMC=1', () => {
-      expect(run('#?', compacted(), { DISABLE_OMC: '1' })).toEqual({ continue: true });
-    });
+  const NOTICE = '<task-notification>\n<status>completed</status>\n</task-notification>';
+  it.each([
+    ['isMeta record', { ...prompt('injected'), isMeta: true }],
+    ['task notification', prompt(NOTICE)],
+  ])('does not split a reply at a mid-turn %s, but starts a new one after the turn ended', (_name, injected) => {
+    const file = (stopReason: string) => writeTranscript([
+      prompt(),
+      { type: 'assistant', uuid: NEW, message: { stop_reason: stopReason, content: [{ type: 'text', text: 'First part' }] } },
+      injected,
+      said(LAST, 'Second part'),
+    ]);
+    expect(run('#?', file('tool_use')).reason).not.toContain('Second part');
+    expect(run('#?', file('end_turn')).reason).toContain('#ccccccc  Second part');
+  });
 
-    it('is disabled by messageRefEnabled=false in .omc-config.json', () => {
-      const configDir = makeTempDir('message-ref-off-');
-      writeFileSync(join(configDir, '.omc-config.json'), JSON.stringify({ messageRefEnabled: false }));
-      expect(run('#?', compacted(), { CLAUDE_CONFIG_DIR: configDir })).toEqual({ continue: true });
-    });
+  it('keeps the injected text within 9500 characters and names what it left out', () => {
+    const ids = ['a', 'b', 'c', 'd'].map(letter => `${letter.repeat(7)}1-0000-4000-8000-000000000001`);
+    const file = writeTranscript([
+      ...ids.map((id, index) => reply(id, String(index).repeat(6000))),
+      { type: 'system', subtype: 'compact_boundary' },
+      reply(LAST.replace('ccccccc3', 'eeeeeee3'), 'Last reply body'),
+    ]);
+    const ctx = run(`#aaaaaaa #bbbbbbb #ccccccc #ddddddd #eeeeeee`, file).hookSpecificOutput?.additionalContext ?? '';
+    expect(ctx.length).toBeLessThanOrEqual(9500);
+    expect(ctx).toContain('[cut at 4000 characters]');
+    expect(ctx.match(/\[cut at \d+ characters\]\n<\/referenced-reply>/g)).toHaveLength(3);
+    expect(ctx).toContain('#eeeeeee is your last reply');
+    expect(ctx).toContain("Left out, over the limit for one prompt: #ddddddd.");
+  });
 
-    it('stays enabled when .omc-config.json lacks the key', () => {
-      const configDir = makeTempDir('message-ref-on-');
-      writeFileSync(join(configDir, '.omc-config.json'), JSON.stringify({ other: 1 }));
-      expect(run('#?', compacted(), { CLAUDE_CONFIG_DIR: configDir }).decision).toBe('block');
-    });
+  it.each([
+    ['OMC_MESSAGE_REF is not set', { OMC_MESSAGE_REF: '' }],
+    ['OMC_SKIP_HOOKS has message-ref', { OMC_SKIP_HOOKS: 'other,message-ref' }],
+    ['OMC_SKIP_HOOKS has skill-injector', { OMC_SKIP_HOOKS: 'skill-injector' }],
+    ['DISABLE_OMC=1', { DISABLE_OMC: '1' }],
+  ])('does nothing when %s', (_name, env) => {
+    for (const text of ['#?', 'see #aaaaaaa1']) {
+      const out = run(text, compacted(), env);
+      expect(out.continue).toBe(true);
+      expect(out.hookSpecificOutput).toBeUndefined();
+    }
   });
 });

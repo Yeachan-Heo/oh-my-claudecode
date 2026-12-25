@@ -1,10 +1,11 @@
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 globalThis.h = (tag, props, ...children) => ({ tag, props, children });
-const { register } = await import('../../hooks/message-ref-ui.mjs');
-const root = join(import.meta.dirname, '..', '..');
+const hooksDir = join(import.meta.dirname, '..', '..', 'hooks');
+const modules = JSON.parse(readFileSync(join(hooksDir, 'hooks.json'), 'utf8')).modules;
 
 const UUID = 'a3f9c21e-1111-4222-8333-444455556666';
 const line = (type, id, uuid, content) => JSON.stringify({ type, uuid, message: { id, content } });
@@ -14,82 +15,135 @@ const TRANSCRIPT = [
   line('user', undefined, 'ffffffff-0000', [{ type: 'text', text: 'q' }]),
 ].join('\n');
 
-function handlers() {
-  const out = {};
-  register((event, matcher, hook) => { out[`${event}:${Object.values(matcher)[0]}`] = hook; });
-  return out;
-}
+// The hooks of the module that hooks.json names, loaded fresh: it keeps its state per session.
+let hooks;
+beforeEach(async () => {
+  vi.resetModules();
+  hooks = {};
+  const { register } = await import(pathToFileURL(join(hooksDir, modules[0])).href);
+  register((event, matcher, hook) => { hooks[typeof matcher === 'function' ? event : `${event}:${Object.values(matcher)[0]}`] = hook ?? matcher; });
+});
 
-function fakeDollar({ env = {}, config, transcript = TRANSCRIPT } = {}) {
-  const calls = { fill: [], commands: [], invalidate: 0 };
+function fakeDollar({ env = {}, transcript = TRANSCRIPT } = {}) {
+  const calls = { fill: [], commands: [], invalidate: 0, reads: 0, timers: [] };
+  const state = { transcript };
+  const values = { OMC_MESSAGE_REF: '1', ...env };
   const $ = {
-    env: { get: async (name) => env[name] },
+    env: { get: async (name) => values[name] },
     session: { info: async () => ({ transcriptPath: '/t.jsonl' }), messages: async () => [{ role: 'assistant', text: 'hi', uuid: UUID }] },
     fs: {
-      stat: async () => ({ size: transcript.length }),
-      read: async (path) => {
-        if (path.endsWith('.omc-config.json')) { if (config === undefined) throw new Error('ENOENT'); return JSON.stringify(config); }
-        return transcript;
-      },
+      stat: async () => ({ size: state.transcript.length }),
+      read: async () => { calls.reads += 1; return state.transcript; },
     },
-    clock: { after: () => {} },
+    clock: { after: (ms, run) => { calls.timers.push({ ms, run }); } },
     ui: { resolve: () => ({ Box: 'Box', Text: 'Text', Button: 'Button' }), invalidate: () => { calls.invalidate += 1; } },
     command: { register: async (c) => { calls.commands.push(c.name); } },
     prompt: { fill: async (f) => { calls.fill.push(f.text); return {}; } },
   };
-  return { $, calls };
+  return { $, calls, state };
 }
 
+const draw = ($, requestId, row = 'ROW') => hooks['ui.render:AssistantMessage']($, { requestId, props: { text: 'hello' } }, async () => row);
 const tagOf = (tree) => tree?.children?.[1]?.children?.[0];
 
+// Runs the pending timers, each at its own time, until none is left.
+async function drainTimers(calls) {
+  const delays = [];
+  while (calls.timers.length) {
+    if (delays.length > 50) throw new Error('the timers do not end');
+    const { ms, run } = calls.timers.shift();
+    delays.push(ms);
+    vi.setSystemTime(Date.now() + ms);
+    await run();
+  }
+  return delays;
+}
+
 describe('message-ref UI module', () => {
-  it('is reached from the plugin entry module', () => {
-    expect(JSON.parse(readFileSync(join(root, 'hooks', 'hooks.json'), 'utf8')).modules).toEqual(['./index.mjs']);
-    expect(readFileSync(join(root, 'hooks', 'index.mjs'), 'utf8')).toContain("from './message-ref-ui.mjs'");
+  it('is the one module of the plugin', () => {
+    expect(modules).toEqual(['./message-ref-ui.mjs']);
   });
 
-  it('tags a reply row with the uuid of its text entry and registers /msg-id', async () => {
-    const { $, calls } = fakeDollar();
-    const tree = await handlers()['ui.render:AssistantMessage']($, { requestId: 'msg_A-t0', props: { text: 'hello' } }, async () => 'ROW');
+  it('tags a reply row with the uuid of its text entry', async () => {
+    const { $ } = fakeDollar();
+    const tree = await draw($, 'msg_A-t0');
     expect(tree.children[0]).toBe('ROW');
     expect(tagOf(tree)).toBe('#a3f9c21');
+  });
+
+  it('registers /msg-id on session.start and passes the event on', async () => {
+    const { $, calls } = fakeDollar();
+    expect(await hooks['session.start']($, { cwd: '/x' }, async (e) => e.cwd)).toBe('/x');
     expect(calls.commands).toEqual(['msg-id']);
   });
 
   it('puts the id in the prompt from the right-click menu and from /msg-id', async () => {
     const { $, calls } = fakeDollar();
-    const h1 = handlers();
-    const button = await h1['ui.render:ContextMenu']($, { props: { row: { component: 'AssistantMessage', requestId: 'msg_A-t1' } } }, async () => 'NONE');
+    const button = await hooks['ui.render:ContextMenu']($, { props: { row: { component: 'AssistantMessage', requestId: 'msg_A-t1' } } }, async () => 'NONE');
     expect(button.children[0]).toBe('Reply to this (#a3f9c21)');
     await button.props.onPress();
-    await h1['command.run:msg-id']($, {}, async () => ({}));
+    await hooks['command.run:msg-id']($, {}, async () => ({}));
     expect(calls.fill).toEqual(['#a3f9c21 ', '#a3f9c21 ']);
   });
 
   it('adds no second tag to a row another copy already tagged', async () => {
     const { $ } = fakeDollar();
     const tagged = { tag: 'Box', props: {}, children: ['ROW', { tag: 'Text', props: { dimColor: true }, children: ['#a3f9c21'] }] };
-    expect(await handlers()['ui.render:AssistantMessage']($, { requestId: 'msg_A-t0', props: { text: 'hello' } }, async () => tagged)).toBe(tagged);
+    expect(await draw($, 'msg_A-t0', tagged)).toBe(tagged);
   });
 
   it('leaves other rows alone', async () => {
     const { $ } = fakeDollar();
-    const h1 = handlers();
-    expect(await h1['ui.render:AssistantMessage']($, { requestId: 'not-a-message', props: { text: 'x' } }, async () => 'ROW')).toBe('ROW');
-    expect(await h1['ui.render:ContextMenu']($, { props: { row: { component: 'UserMessage', requestId: 'msg_A-t0' } } }, async () => 'NONE')).toBe('NONE');
+    expect(await draw($, 'not-a-message')).toBe('ROW');
+    expect(await hooks['ui.render:ContextMenu']($, { props: { row: { component: 'UserMessage', requestId: 'msg_A-t0' } } }, async () => 'NONE')).toBe('NONE');
+  });
+
+  describe('a reply that is not in the transcript', () => {
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      return () => vi.useRealTimers();
+    });
+
+    it('is given up after five retries, without reading an unchanged transcript again', async () => {
+      const { $, calls } = fakeDollar();
+      expect(await draw($, 'msg_OLD-t0')).toBe('ROW');
+      expect(await drainTimers(calls)).toEqual([2500, 5000, 10000, 20000, 40000]);
+      expect(await draw($, 'msg_OLD-t0')).toBe('ROW');
+      expect(calls.timers).toEqual([]);
+      expect(calls.reads).toBe(1);
+      expect(calls.invalidate).toBe(0);
+    });
+
+    it('gets its id at the end of the turn when it took longer than the retries', async () => {
+      const { $, calls, state } = fakeDollar();
+      await draw($, 'msg_B-t0');
+      await drainTimers(calls);
+      state.transcript += `\n${line('assistant', 'msg_B', 'b0b0b0b1-0000', [{ type: 'text', text: 'late' }])}`;
+      expect(await hooks['turn.complete']($, 'E', async (e) => e)).toBe('E');
+      expect(calls.invalidate).toBe(1);
+      expect(tagOf(await draw($, 'msg_B-t0'))).toBe('#b0b0b0b');
+    });
+
+    it('gets its id when the transcript has it, while another row is still missing', async () => {
+      const { $, calls, state } = fakeDollar();
+      await Promise.all([draw($, 'msg_OLD-t0'), draw($, 'msg_B-t0')]);
+      expect(calls.timers).toHaveLength(2);
+      state.transcript += `\n${line('assistant', 'msg_B', 'b0b0b0b1-0000', [{ type: 'text', text: 'late' }])}`;
+      await drainTimers(calls);
+      expect(calls.invalidate).toBe(1);
+      expect(tagOf(await draw($, 'msg_B-t0'))).toBe('#b0b0b0b');
+    });
   });
 
   it.each([
-    ['DISABLE_OMC=1', { env: { DISABLE_OMC: '1' } }],
-    ['OMC_SKIP_HOOKS', { env: { OMC_SKIP_HOOKS: 'foo, message-ref' } }],
-    ['messageRefEnabled false', { env: { CLAUDE_CONFIG_DIR: '/c' }, config: { messageRefEnabled: false } }],
-  ])('draws nothing when switched off with %s', async (name, setup) => {
-    vi.resetModules();
-    const fresh = await import('../../hooks/message-ref-ui.mjs');
-    const hooks = {};
-    fresh.register((event, matcher, hook) => { hooks[`${event}:${Object.values(matcher)[0]}`] = hook; });
-    const { $, calls } = fakeDollar(setup);
-    expect(await hooks['ui.render:AssistantMessage']($, { requestId: 'msg_A-t0', props: { text: 'hello' } }, async () => 'ROW')).toBe('ROW');
+    ['OMC_MESSAGE_REF is not set', { OMC_MESSAGE_REF: undefined }],
+    ['DISABLE_OMC=1', { DISABLE_OMC: '1' }],
+    ['OMC_SKIP_HOOKS has message-ref', { OMC_SKIP_HOOKS: 'foo, message-ref' }],
+  ])('draws nothing and adds no command when %s, also for rows drawn at once', async (_name, env) => {
+    const { $, calls } = fakeDollar({ env });
+    expect(await Promise.all([draw($, 'msg_A-t0'), draw($, 'msg_A-t0')])).toEqual(['ROW', 'ROW']);
+    await hooks['session.start']($, {}, async () => {});
     expect(calls.commands).toEqual([]);
+    expect(calls.reads).toBe(0);
   });
 });

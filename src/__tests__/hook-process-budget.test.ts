@@ -53,7 +53,7 @@ const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'u
 // budget (OMC_RUN_BUDGET_TOKENS, OMC_RUN_BUDGET_USD or OMC_BUDGET_ENFORCE=hard), OMC_AGENT_MAX_STEPS or OMC_LOOP_ACTION is
 // set, but the process still starts for every tool call.
 const EXPECTED_LINUX: Record<string, number> = {
-  UserPromptSubmit: 4,
+  UserPromptSubmit: 3,
   UserPromptExpansion: 1,
   SessionStart: 10,
   PreToolUse: 8,
@@ -72,7 +72,7 @@ const EXPECTED_LINUX: Record<string, number> = {
 };
 
 const EXPECTED_WINDOWS: Record<string, number> = {
-  UserPromptSubmit: 4,
+  UserPromptSubmit: 3,
   UserPromptExpansion: 1,
   SessionStart: 15,
   PreToolUse: 9,
