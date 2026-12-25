@@ -3,7 +3,7 @@
 // working tree of a submodule, or the working directory itself outside git.
 import { spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
-import { basename, dirname, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 
 const STORE_EXCLUDE = '/.omc/owner-goals/';
 
@@ -74,6 +74,27 @@ export function storeDir(cwd = process.cwd()) {
   const root = rootOf(cwd);
   keepOutOfGit(root);
   return resolve(root, '.omc', 'owner-goals');
+}
+
+// Adds the files the script writes into the output folder to the checkout's local exclude file when git would otherwise track them. The
+// entries are the files themselves (`/docs/timeline.md`), so the rest of the folder stays under git's control. The owner-goals store
+// (.omc/owner-goals) is excluded as a whole when the output folder sits inside it, because the store holds the quotes too. A folder outside
+// the checkout, or the checkout itself, gets no entry. Reports to stderr.
+export function keepFilesOutOfGit(out, files) {
+  const git = (args) => spawnSync('git', ['-C', out, ...args], { encoding: 'utf-8' });
+  if (git(['rev-parse', '--is-inside-work-tree']).status !== 0) return;
+  if (git(['check-ignore', '-q', '.']).status === 0) return;
+  const top = realpathSync(git(['rev-parse', '--show-toplevel']).stdout.trim());
+  const inside = relative(top, realpathSync(out)).split(sep).join('/');
+  if (inside === '' || inside === '..' || inside.startsWith('../') || isAbsolute(inside)) return;
+  const entries = /^\.omc\/owner-goals(\/|$)/.test(inside) ? ['/.omc/owner-goals/'] : files.map((name) => `/${inside}/${name}`);
+  const exclude = resolve(out, git(['rev-parse', '--git-path', 'info/exclude']).stdout.trim());
+  const present = existsSync(exclude) ? readFileSync(exclude, 'utf-8').split('\n') : [];
+  const missing = entries.filter((entry) => !present.includes(entry));
+  if (missing.length === 0) return;
+  mkdirSync(dirname(exclude), { recursive: true });
+  appendFileSync(exclude, `\n${missing.join('\n')}\n`);
+  process.stderr.write(`added ${missing.join(' ')} to ${exclude} so the prompts stay out of git\n`);
 }
 
 // Writes through a temporary file, so a reader never sees half of a file.

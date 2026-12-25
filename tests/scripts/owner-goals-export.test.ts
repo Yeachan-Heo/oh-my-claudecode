@@ -498,19 +498,29 @@ describe('owner-goals export: owner prompts', () => {
     expect(existsSync(join(repoOut, 'owner-prompts.md'))).toBe(true);
   });
 
-  it('excludes only the output folder when it sits inside a tracked directory', () => {
+  it('lists each file the export writes in the exclude file, and git status shows none of them, when the output folder sits inside a tracked directory', () => {
     execFileSync('git', ['init', '-q', join(root, 'repo')]);
     writeTranscript('main', fixtureTurns());
     const repoOut = join(root, 'repo', 'docs', 'owner');
+    const exportInto = (args: string[]) =>
+      execFileSync(process.execPath, [EXPORT, '--out', repoOut, '--days', '31', ...args], {
+        encoding: 'utf-8',
+        env: { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: claudeDir },
+      });
+    const excludedRows = () => readFileSync(join(root, 'repo', '.git', 'info', 'exclude'), 'utf-8').split('\n').filter((line) => line.startsWith('/docs/'));
+    const untracked = () => execFileSync('git', ['-C', join(root, 'repo'), 'status', '--porcelain', '--untracked-files=all'], { encoding: 'utf-8' });
 
-    execFileSync(process.execPath, [EXPORT, '--out', repoOut, '--days', '31'], {
-      encoding: 'utf-8',
-      env: { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: claudeDir },
-    });
+    exportInto([]);
+    expect(excludedRows()).toEqual(['/docs/owner/owner-prompts.md', '/docs/owner/excluded-agent-written-prompts.md']);
+    expect(untracked()).toBe('');
 
-    const exclude = readFileSync(join(root, 'repo', '.git', 'info', 'exclude'), 'utf-8');
-    expect(exclude).toContain('/docs/owner/');
-    expect(exclude).not.toMatch(/^\/docs\/$/m);
+    const since = new Date(NOW - 180 * MINUTE);
+    const pad = (value: number): string => String(value).padStart(2, '0');
+    exportInto(['--since', `${since.getFullYear()}-${pad(since.getMonth() + 1)}-${pad(since.getDate())} ${pad(since.getHours())}:${pad(since.getMinutes())}`]);
+    expect(excludedRows()).toEqual(['/docs/owner/owner-prompts.md', '/docs/owner/excluded-agent-written-prompts.md', '/docs/owner/new-owner-prompts.md']);
+    expect(untracked()).toBe('');
+    expect(existsSync(join(repoOut, 'new-owner-prompts.md'))).toBe(true);
+    expect(readFileSync(join(root, 'repo', '.git', 'info', 'exclude'), 'utf-8')).not.toMatch(/^\/docs\/$/m);
   });
 
   it('refuses --start without --end, an unknown --since format and an option the export does not have', () => {

@@ -28,7 +28,12 @@ const CLOUD_CLIS = new Set(['aws', 'gcloud', 'az']);
 const CLOUD_DELETE_WORDS = new Set(['delete', 'rm', 'terminate-instances']);
 const RUNNERS = new Set([...SHELLS, ...INTERPRETERS, 'eval', 'source', '.']);
 const MAX_NESTED = 4;
-const SECRET_ASSIGNMENT = /((?:token|secret|password|passwd|api[_-]?key|authorization|bearer)[=:\s]+)\S+/gi;
+// A secret flag or assignment and its value. A quoted value is taken whole (a password with spaces, an unclosed quote to the end of the
+// text); an unquoted value ends at a space or a shell operator, so `cat /etc/passwd | sh` keeps its pipe.
+const SECRET_ASSIGNMENT =
+  /((?:token|secret(?:[_-](?:access[_-])?key)?|password|passwd|api[_-]?key|authorization|bearer|(?:private|access)[_-]?key)[=:\s]+)(?:"[^"]*"?|'[^']*'?|[^\s|;&<>]+)/gi;
+// The password of `docker login -p`, read only after `docker login`.
+const DOCKER_LOGIN_PASSWORD = /(\bdocker\s+login\b[^\n|;&]*?\s-p\s*)(?:"[^"]*"?|'[^']*'?|[^\s|;&<>]+)/g;
 const SECRET_TOKEN = /\b(?:sk|ghp|gho|xox[abpr])[-_][A-Za-z0-9_-]{8,}|AKIA[0-9A-Z]{16}/g;
 
 // The directories directly under the working directory that a recursive rm may remove (the default of block-rm-rf).
@@ -36,7 +41,7 @@ export const RM_EXEMPT = ['node_modules', 'dist', 'build', '.next', '__pycache__
 
 // The text a log row keeps: the argv or the path with the values of secrets replaced.
 export function maskArgv(text) {
-  return String(text).replace(SECRET_ASSIGNMENT, '$1***').replace(SECRET_TOKEN, '***');
+  return String(text).replace(SECRET_ASSIGNMENT, '$1***').replace(DOCKER_LOGIN_PASSWORD, '$1***').replace(SECRET_TOKEN, '***');
 }
 
 const hasExpansion = (parts) =>

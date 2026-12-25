@@ -36,6 +36,7 @@ import { normalizeDelegationRole } from "../features/delegation-routing/types.js
 import { isDeprecatedMcpProvider } from "../features/delegation-routing/index.js";
 import {
   listModelProfileNames,
+  modelProfileProblem,
   pickModelProfileOverlay,
   selectModelProfileName,
 } from "./model-profiles.js";
@@ -573,6 +574,28 @@ function validateTeamAccounts(accounts: unknown): Set<string> {
   return ids;
 }
 
+// A `team` map keyed by provider (providerBilling, providerMinVersions): every key is a known provider and every value passes `check`.
+function validateTeamProviderMap(
+  team: Record<string, unknown>,
+  key: string,
+  check: (value: unknown) => boolean,
+  expected: string,
+): void {
+  const map = team[key];
+  if (map === undefined) return;
+  if (!map || typeof map !== "object" || Array.isArray(map)) {
+    throw new Error(`[OMC] team.${key}: must be an object keyed by provider`);
+  }
+  for (const [provider, value] of Object.entries(map as Record<string, unknown>)) {
+    if (!isKnownProvider(provider)) {
+      throw new Error(`[OMC] team.${key}: unknown provider "${provider}". Allowed: ${listKnownProviders().join(", ")}`);
+    }
+    if (!check(value)) {
+      throw new Error(`[OMC] team.${key}.${provider}: must be ${expected}, got ${JSON.stringify(value)}`);
+    }
+  }
+}
+
 export function validateTeamConfig(config: PluginConfig): void {
   const team = (config as Record<string, unknown>).team as
     | Record<string, unknown>
@@ -612,6 +635,14 @@ export function validateTeamConfig(config: PluginConfig): void {
       }
     }
   }
+
+  validateTeamProviderMap(team, "providerBilling", (value) => value === "included" || value === "paid", "included or paid");
+  validateTeamProviderMap(
+    team,
+    "providerMinVersions",
+    (value) => typeof value === "string" && /^\d+\.\d+\.\d+$/.test(value),
+    "an x.y.z version string",
+  );
 
   const roleRouting = team.roleRouting as Record<string, unknown> | undefined;
   if (!roleRouting || typeof roleRouting !== "object") return;
@@ -956,8 +987,7 @@ function applyModelProfile(config: PluginConfig, envName: string | undefined): P
   const name = selectModelProfileName(config, envName);
   if (!name) return config;
 
-  const profile = config.modelProfiles?.[name];
-  if (!profile) {
+  if (config.modelProfiles === undefined || !Object.hasOwn(config.modelProfiles, name)) {
     const known = listModelProfileNames(config).join(", ") || "none defined";
     if (envName?.trim()) {
       console.warn(`[OMC] OMC_MODEL_PROFILE: unknown profile "${name}" (defined: ${known}); continuing without a profile.`);
@@ -965,7 +995,10 @@ function applyModelProfile(config: PluginConfig, envName: string | undefined): P
     }
     throw new Error(`activeModelProfile "${name}" is not defined in modelProfiles (defined: ${known})`);
   }
-  const overlay = pickModelProfileOverlay(profile);
+  // Only the selected profile is checked here: an unselected entry never blocks a load.
+  const problem = modelProfileProblem(name, config.modelProfiles[name]);
+  if (problem !== undefined) throw new Error(problem);
+  const overlay = pickModelProfileOverlay(config.modelProfiles[name]);
   return deepMerge(dropAccountsOfChangedProviders(config, overlay), overlay);
 }
 

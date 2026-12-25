@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { chmod, mkdir, mkdtemp, realpath, writeFile } from 'fs/promises';
+import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from 'fs/promises';
 import { chmodSync, existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'path';
 import { tmpdir } from 'os';
@@ -165,6 +165,8 @@ vi.mock('../model-contract.js', async (importOriginal) => ({
   resolveValidatedBinaryPath: modelContractMocks.resolveValidatedBinaryPath,
   getWorkerEnv: modelContractMocks.getWorkerEnv,
   withPrFlowEnv: (await importOriginal<typeof import('../model-contract.js')>()).withPrFlowEnv,
+  hostLaunchBinary: (await importOriginal<typeof import('../model-contract.js')>()).hostLaunchBinary,
+  buildValidatedWorkerLaunchDescriptor: (await importOriginal<typeof import('../model-contract.js')>()).buildValidatedWorkerLaunchDescriptor,
   resolveDefaultWorkerModel: modelContractMocks.resolveDefaultWorkerModel,
   validateWorkerLaunchDescriptor: modelContractMocks.validateWorkerLaunchDescriptor,
   assertHeadlessSupported: () => {},
@@ -820,6 +822,29 @@ describe('scaleUp launch config', () => {
       expect(tmuxSessionMocks.spawnOwnedWorkerInPane).toHaveBeenCalled();
     } finally {
       vi.unstubAllEnvs();
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('attests the container runtime the pane runs, not the provider, on a container scale-up', async () => {
+    // The runtime lives outside the system temp dir: the CLI path check refuses temp locations.
+    const runtimeDir = await mkdtemp(join(process.cwd(), '.scale-attest-runtime-'));
+    vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+    vi.stubEnv('PATH', [runtimeDir, process.env.PATH ?? ''].join(':'));
+    try {
+      const dockerPath = join(runtimeDir, 'docker');
+      await writeFile(dockerPath, '#!/bin/sh\nexit 0\n');
+      await chmod(dockerPath, 0o755);
+      const result = await scaleUp('demo-team', 1, 'codex', [{ subject: 'demo', description: 'demo task' }], cwd,
+        { OMC_TEAM_SCALING_ENABLED: '1', OMC_TEAM_EXECUTION_BACKEND: 'docker', OMC_TEAM_CONTAINER_IMAGE: 'img:1' } as NodeJS.ProcessEnv);
+
+      expect(result).toMatchObject({ ok: true });
+      const spawned = tmuxSessionMocks.spawnOwnedWorkerInPane.mock.calls[0]?.[2] as
+        { launchBinary?: string; binaryAttestation?: { path?: string } } | undefined;
+      expect(spawned?.launchBinary).toBe(dockerPath);
+      expect(spawned?.binaryAttestation?.path).toBe(spawned?.launchBinary);
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(runtimeDir, { recursive: true, force: true });
     }
   });
 

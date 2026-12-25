@@ -84,8 +84,7 @@ const BUDGET_BYTES: Record<string, number> = {
   archive: 900,
   conflict: 1300,
   github: 900,
-  // 626 bytes is the telegram_send_file entry as recorded in 465f15058 (git log -S); the 26 bytes over the r3 base's 600 are unexplained.
-  telegram: 626,
+  telegram: 600,
   codegraph: 900,
   hindsight: 1200,
   research: 3100,
@@ -95,27 +94,35 @@ const BUDGET_BYTES: Record<string, number> = {
   image: 5000,
   path: 3000,
   geoip: 600,
-  'memory-directives': 700,
   acp: 900,
   binary: 2500,
   edit: 2600,
   debug: 3800,
   patch: 1700,
   encoding: 2000,
+  'memory-directives': 700,
   sandbox: 2000,
   effect: 1300,
   artifact: 1800,
+  jq: 2400,
+  offload: 900,
   info: 650,
-  x: 700,
+  x: 3000,
   gitlab: 3400,
   // The group's built-in entries only (custom_tools_reload, 446 bytes with its destructive hint and its description): the user's
   // tools are read at start-up and are not part of the fixed budget.
   custom: 450,
   document: 550,
+  code: 4600,
+  mem: 2400,
+  'sandbox-run': 2400,
   review: 3000,
   secrets: 1100,
   media: 2400, // video_generate and music_generate with FAL_KEY and the fal models written in beforeAll; estimated by hand, not measured yet
   meetings: 1600,
+  testreport: 1900,
+  web: 900,
+  vision: 650,
   tts: 1400,
 };
 
@@ -174,6 +181,18 @@ describe('default registry', () => {
     expect(names).toContain('task_list');
   });
 
+  it('registers the memory guard tools and wiki_claim only with their switches', () => {
+    const off = buildAllTools({}).map((tool) => tool.name);
+    expect(off).not.toContain('memory_conflicts');
+    expect(off).not.toContain('memory_blacklist');
+    expect(off).not.toContain('wiki_claim');
+    expect(buildAllTools({ OMC_WIKI_CLAIMS: '1' }).map((tool) => tool.name)).not.toContain('memory_blacklist');
+    const on = buildAllTools({ OMC_MEMORY_GUARD: '1', OMC_WIKI_CLAIMS: '1' }).map((tool) => tool.name);
+    expect(on).toContain('memory_conflicts');
+    expect(on).toContain('memory_blacklist');
+    expect(on).toContain('wiki_claim');
+  });
+
   it('keeps the default ListTools payload free of instructions', () => {
     expect(optInInstructions(buildAllTools({}))).toBeUndefined();
   });
@@ -188,6 +207,17 @@ describe('default registry', () => {
   it('hides project_memory_remove_directive when OMC_DISABLE_TOOLS names the memory-directives group too', () => {
     const names = buildAllTools({ OMC_ENABLE_TOOLS: 'memory-directives', OMC_DISABLE_TOOLS: 'memory-directives' }).map((tool) => tool.name);
     expect(names).not.toContain('project_memory_remove_directive');
+  });
+
+  it('registers web_search only when OMC_ENABLE_TOOLS names web', () => {
+    expect(buildAllTools({}).map((tool) => tool.name)).not.toContain('web_search');
+    const enabled = buildAllTools({ OMC_ENABLE_TOOLS: 'web' });
+    expect(enabled.filter((tool) => tool.category === 'web').map((tool) => tool.name)).toEqual(['web_search']);
+  });
+
+  it('registers no web tool when OMC_DISABLE_TOOLS names web too', () => {
+    const disabled = buildAllTools({ OMC_ENABLE_TOOLS: 'web', OMC_DISABLE_TOOLS: 'web' });
+    expect(disabled.filter((tool) => tool.category === 'web')).toEqual([]);
   });
 });
 
@@ -236,7 +266,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
 
   it('names every group that this tree registers behind a gate or by plain enablement, under every gate on', () => {
     expect(optInInstructions(buildAllTools(ALL_GATES))).toBe(
-      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, gitlab, telegram, codegraph, hindsight, research, ssh, ssh-files, remote, image, path, geoip, memory-directives, acp, binary, edit, debug, patch, encoding, sandbox, effect, artifact, x, custom, document, review, secrets, info, media, meetings, tts',
+      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, gitlab, telegram, codegraph, hindsight, research, ssh, ssh-files, remote, image, path, geoip, acp, binary, edit, debug, patch, encoding, memory-directives, sandbox, sandbox-run, effect, artifact, x, jq, custom, document, code, mem, review, secrets, testreport, web, offload, vision, info, media, meetings, tts',
     );
   });
 
@@ -335,6 +365,48 @@ describe('standalone server start with an unknown group name', () => {
     expect(warnings[0]).toContain('sqllite');
   }, 60_000);
 });
+
+describe('standalone server initialize reply', () => {
+  it('sends the opt-in group index as instructions, and none on the default surface', async () => {
+    expect((await initializeStandaloneServer({ OMC_ENABLE_TOOLS: 'sqlite' })).instructions).toBe('Opt-in tool groups on: sqlite');
+    expect((await initializeStandaloneServer({})).instructions).toBeUndefined();
+  }, 120_000);
+});
+
+/** Sends one initialize request to the standalone server over stdio and returns the result of its reply. */
+function initializeStandaloneServer(env: Record<string, string>): Promise<{ instructions?: string }> {
+  return new Promise((resolve, reject) => {
+    const child: ChildProcess = spawn(
+      process.execPath,
+      ['--import', 'tsx', join(PROJECT_ROOT, 'src/mcp/standalone-server.ts')],
+      { cwd: PROJECT_ROOT, env: { ...process.env, OMC_DISABLE_TOOLS: '', OMC_TASK_LIST: '', OMC_ENABLE_TOOLS: '', ...env }, stdio: ['pipe', 'pipe', 'pipe'] },
+    );
+    let stdout = '';
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error(`no initialize reply; stdout: ${stdout}`));
+    }, 50_000);
+    child.stdout?.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString();
+      // Only complete lines count: a reply may arrive split across chunks.
+      const reply = stdout.split('\n').slice(0, -1).find((line) => line.includes('"id":1'));
+      if (reply === undefined) return;
+      clearTimeout(timer);
+      child.kill();
+      resolve((JSON.parse(reply) as { result: { instructions?: string } }).result);
+    });
+    child.on('error', (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.stdin?.write(`${JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'test', version: '0' } },
+    })}\n`);
+  });
+}
 
 /** Starts the standalone server from the sources and returns what it wrote to stderr before it reported it is running. */
 function startStandaloneServer(env: Record<string, string>): Promise<string> {

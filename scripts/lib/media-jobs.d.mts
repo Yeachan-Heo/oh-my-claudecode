@@ -10,16 +10,33 @@ export interface MediaAttempt {
   cancelError?: string | null;
 }
 
+/** Options of one request. Each one is passed to the adapter that supports it; an unset one is left out. */
+export interface MediaRequestOptions {
+  duration?: number;
+  resolution?: string;
+  aspectRatio?: string;
+}
+
+/** The saved output's type and checksum. Its path is the job's outputPath. */
+export interface MediaArtifact {
+  mimeType: string;
+  sizeBytes: number;
+  sha256: string;
+}
+
 export interface MediaJob {
   id: string;
   kind: MediaKind;
   status: MediaJobState;
   requestHash: string;
   prompt: string;
+  options: MediaRequestOptions;
   candidates: string[];
+  idempotencyKey: string | null;
   provider: string | null;
   attempts: MediaAttempt[];
   outputPath: string | null;
+  artifact: MediaArtifact | null;
   error: string | null;
   delivered: boolean;
   createdAt: number;
@@ -33,13 +50,13 @@ export const TERMINAL_STATES: readonly MediaJobState[];
 export const MUSIC_REUSE_WINDOW_MS: number;
 export const STALE_JOB_MARGIN_MS: number;
 export function jobsDirOf(omcRoot: string): string;
-export function requestHashOf(kind: MediaKind, prompt: string): string;
+export function requestHashOf(kind: MediaKind, prompt: string, idempotencyKey?: string): string;
 export function readJob(omcRoot: string, id: unknown): MediaJob | null;
 export function writeJob(omcRoot: string, job: MediaJob): MediaJob;
 export function updateJob(omcRoot: string, id: string, patch: Partial<MediaJob>): MediaJob | null;
 export function createJob(
   omcRoot: string,
-  request: { kind: MediaKind; prompt: string; candidates: string[] },
+  request: { kind: MediaKind; prompt: string; candidates: string[]; options?: MediaRequestOptions; idempotencyKey?: string },
   now?: number,
 ): MediaJob;
 export function listJobs(omcRoot: string, kind?: MediaKind): MediaJob[];
@@ -51,5 +68,5 @@ export function findReusableJob(
   kind: MediaKind,
   prompt: string,
   now?: number,
-  options?: { candidates?: string[]; liveMs?: number },
+  options?: { candidates?: string[]; liveMs?: number; options?: MediaRequestOptions; idempotencyKey?: string },
 ): MediaJob | undefined;

@@ -31,6 +31,7 @@ import { fileURLToPath, pathToFileURL } from "url";
 import { offRecordMarkedSync } from "./lib/off-record-gate.mjs";
 import { isJevShadowOptedIn, jevLastModel, jevLastRequestId, jevNoulOf, jevStateIds, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from "./lib/jev-shadow.mjs";
 import { ProgressState, classifyTranscript, isAcknowledgedBlockedExit, MAX_BLOCKS_WITHOUT_PROGRESS } from "./lib/jev-progress.mjs";
+import { CADENCE_WINDOW, cadenceHint, trailingThinStreak } from "./lib/cadence-hint.mjs";
 import { currentBlockerClassification, hasPlanId, isCappedReviewRefusalCurrent, ultragoalPlanDir, ultragoalPlanTerminal } from "./lib/ultragoal-plan.mjs";
 import { JEV_POINTS } from "./lib/jev-points.mjs";
 import { isYesProbability } from "./lib/jev-answers.mjs";
@@ -40,6 +41,7 @@ import { denialLogDir, keyHash, writeDenialRow } from "./lib/jev-denial-counter.
 import { stalledWaiters, stalledWaitersNotice } from "./lib/stalled-waiters.mjs";
 import { DISCIPLINE_UNWRITTEN_MESSAGE, evaluateEndGates, settleEndGate, settledBlockOutput } from "./lib/end-gates.mjs";
 import { yieldToDispatcher } from "./lib/stop-primary.mjs";
+import { advisorEnabled, takeAdvisorStopBlock } from "./lib/advisor.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -1377,9 +1379,8 @@ function readStopProgressState(state) {
     blocks: typeof p?.blocks === "number" && Number.isFinite(p.blocks) && p.blocks >= 0 ? Math.floor(p.blocks) : 0,
     ts: typeof p?.ts === "number" && Number.isFinite(p.ts) ? p.ts : 0,
     totalBlocks: typeof p?.totalBlocks === "number" && Number.isFinite(p.totalBlocks) ? Math.floor(p.totalBlocks) : 0,
-    parts: (p?.parts && typeof p.parts === "object" && !Array.isArray(p.parts))
-      ? { git: typeof p.parts.git === "string" ? p.parts.git : "", ledger: typeof p.parts.ledger === "string" ? p.parts.ledger : "" }
-      : { git: "", ledger: "" },
+    parts: readWorkParts(p?.parts),
+    window: readCadenceWindow(p?.window),
   };
 }
 
@@ -1446,6 +1447,76 @@ function classifySinceBlock(transcriptPath, fromTsMs, progress) {
   } catch {
     if (fd >= 0) { try { closeSync(fd); } catch { /* already closed */ } }
     return none;
+  }
+}
+
+// --- Long-task cadence hint (opt-in via OMC_CADENCE_HINT=1) ---
+
+// Ralph, autopilot and team keep the windows of their last continuations in their state (`cadence`); ultragoal keeps its
+// windows in stopProgress.window. A window is the work between two blocks of the mode. Without the switch none of this
+// runs and no state field is written.
+const CADENCE_WAIT_MESSAGE = "[WAIT] A subagent is still running; the next step waits for its result.";
+
+function cadenceHintEnabled() {
+  return String(process.env.OMC_CADENCE_HINT ?? "").trim() === "1";
+}
+
+function readWorkParts(value) {
+  return (value && typeof value === "object" && !Array.isArray(value))
+    ? { git: typeof value.git === "string" ? value.git : "", ledger: typeof value.ledger === "string" ? value.ledger : "" }
+    : { git: "", ledger: "" };
+}
+
+function readCadenceWindow(value) {
+  return Array.isArray(value) ? value.slice(-CADENCE_WINDOW) : [];
+}
+
+function appendCadenceWindow(window, entry) {
+  return [...window, entry].slice(-CADENCE_WINDOW);
+}
+
+// One block of ralph, autopilot or team with the switch on: the window of the calls since the mode's previous block and the
+// record to keep in the state. The first block has no previous block, so its window is unknown (no calls).
+function cadenceStep(prev, { transcriptPath, directory }) {
+  const record = (prev && typeof prev === "object" && !Array.isArray(prev)) ? prev : {};
+  const progress = new ProgressState(record.progress);
+  const since = typeof record.ts === "number" && record.ts > 0
+    ? classifySinceBlock(transcriptPath, record.ts, progress)
+    : { calls: 0, progress: false };
+  // These modes read no ultragoal plan: the ledger part stays as it was, and the hash covers the saved paths only.
+  const work = workStateHash(directory, null, progress.state().paths, readWorkParts(record.parts));
+  const moved = typeof record.hash === "string" && record.hash !== "" && work.hash !== record.hash;
+  return {
+    ts: Date.now(),
+    hash: work.hash,
+    parts: work.parts,
+    progress: progress.state(),
+    window: appendCadenceWindow(readCadenceWindow(record.window), { calls: since.calls, progress: since.progress || moved }),
+  };
+}
+
+// The line appended to a block reason: a wait note while a subagent holds the step, the delivery nudge after two thin
+// continuations, nothing otherwise. The open task items are read here, only when a block is built.
+async function cadenceReasonLine(window, { trackingPath, data, sessionId }) {
+  const openTodos = await openTaskCount(data, sessionId);
+  const hint = cadenceHint({ series: window, openTodos, agentsRunning: hasRunningSubagent(trackingPath) });
+  if (hint.class === "blocked") return `\n${CADENCE_WAIT_MESSAGE}`;
+  if (hint.class === "thin_progress") {
+    return `\n[CADENCE] ${trailingThinStreak(window)} continuations without a saved file, test run or checkpoint. Next turn: finish one whole story to its evidence (level=delivery) instead of reporting status.`;
+  }
+  return "";
+}
+
+// Open items (pending or in progress) of the main task list, read only; null when the list is not in use.
+async function openTaskCount(data, sessionId) {
+  if (process.env.OMC_TASK_LIST !== "1") return null;
+  try {
+    const taskList = await import(pathToFileURL(join(__dirname, "lib", "jev-task-list.mjs")).href);
+    const record = taskList.readList(sessionId, taskList.MAIN, await taskList.hookEnv(data));
+    if (!record || !Array.isArray(record.items)) return null;
+    return record.items.filter((item) => item.status === "pending" || item.status === "in_progress").length;
+  } catch {
+    return null;
   }
 }
 
@@ -1956,6 +2027,15 @@ const wholeTexts = [];
 // here, so every release path records it, not only the last one. A block never ends the turn. turnEnds: false is for the releases
 // that leave the turn open (owned async work still running, the Stop background wait). Before stopInput is read (skip path, safety timer during
 // module load) it is null, so nothing is recorded and no ReferenceError is thrown.
+// The channel stream module, loaded only when OMC_CHANNEL_STREAM is set (it reads dist/ at load time).
+let channelStreamRows = null;
+/** Channel stream end row (OMC_CHANNEL_STREAM): every exit that lets the turn end writes it, so the reply daemon settles the draft. */
+function recordChannelStopRow() {
+  try {
+    channelStreamRows?.recordChannelStreamRow("Stop", stopInput, stopInput.cwd || stopInput.directory || process.cwd());
+  } catch { /* never breaks the hook */ }
+}
+
 function recordTurnEnd() {
   if (turnRecorded || !stopInput) return;
   turnRecorded = true;
@@ -1966,6 +2046,7 @@ function emit(output, { turnEnds = true } = {}) {
   if (terminalExitStarted) return;
   stopBlocking = output?.decision === 'block';
   console.log(JSON.stringify(contextText ? contextText.cleanHookOutput(output, { whole: wholeTexts }) : output));
+  if (turnEnds && stopInput && output?.decision !== "block") recordChannelStopRow();
   // A release (continue true) and a stop of the host (continue false) both end the turn; a block keeps it running.
   if (turnEnds && (output?.continue === true || output?.continue === false) && output.decision !== "block") recordTurnEnd();
 }
@@ -2076,6 +2157,11 @@ async function main() {
     stopInput = data;
     // The turn ended: no permission, question or idle prompt of it is pending any more, whether or not this Stop blocks.
     clearDeckEntry(data.session_id || data.sessionId);
+    if (process.env.OMC_CHANNEL_STREAM) {
+      try {
+        channelStreamRows = await import("./lib/progress-draft.mjs");
+      } catch { /* never breaks the hook */ }
+    }
     herdrStopInput = data;
     setJevSessionId(data.session_id || data.sessionId, data.agent_id || data.agentId);
 
@@ -2132,7 +2218,11 @@ async function main() {
     }
 
     if (hasPendingOwnedAsyncWork(stateDir, sessionId, subagentTrackingPath, data)) {
-      emit({ continue: true, suppressOutput: true }, { turnEnds: false });
+      // With the cadence switch, a running subagent gets the wait note. A release carries no reason for the model, so the note
+      // is a system message here.
+      emit(cadenceHintEnabled() && hasRunningSubagent(subagentTrackingPath)
+        ? { continue: true, suppressOutput: true, systemMessage: CADENCE_WAIT_MESSAGE }
+        : { continue: true, suppressOutput: true }, { turnEnds: false });
       return;
     }
 
@@ -2387,6 +2477,8 @@ async function main() {
             emit({ continue: true, suppressOutput: true });
             return;
           }
+          const cadence = cadenceHintEnabled() ? cadenceStep(ralph.state.cadence, { transcriptPath: criticalTranscriptPath, directory }) : null;
+          if (cadence) ralph.state.cadence = cadence;
           writeJsonFile(ralph.path, ralph.state);
 
           let reason = `[RALPH LOOP - ITERATION ${iteration + 1}/${maxIter}] Work is NOT done. Continue working.\nWhen FULLY complete (after Architect verification), run /oh-my-claudecode:cancel to cleanly exit ralph mode and clean up all state files. If cancel fails, retry with /oh-my-claudecode:cancel --force.\n${ralph.state.prompt ? `Task: ${contextText ? contextText.cleanHostText(ralph.state.prompt, 500) : ralph.state.prompt}` : ""}`;
@@ -2426,6 +2518,7 @@ async function main() {
             break ralphPriority;
           }
 
+          if (cadence) reason += await cadenceReasonLine(cadence.window, { trackingPath: subagentTrackingPath, data, sessionId });
           emit({
             decision: "block",
             reason: reason,
@@ -2639,7 +2732,11 @@ async function main() {
 
           ultragoal.state.reinforcement_count = newCount;
           ultragoal.state.last_checked_at = new Date().toISOString();
-          ultragoal.state.stopProgress = { hash: newHash, blocks: progressObserved ? 0 : progressState.blocks + 1, ts: Date.now(), progress: progressState.progress.state(), totalBlocks: progressState.totalBlocks + 1, parts: stateHash.parts };
+          // The window of this continuation (switch on): unknown before the first block of the series, which has no previous block.
+          const cadenceWindowNext = cadenceHintEnabled()
+            ? appendCadenceWindow(progressState.window, progressState.ts > 0 ? { calls: classification.calls, progress: progressObserved } : { calls: 0, progress: false })
+            : null;
+          ultragoal.state.stopProgress = { hash: newHash, blocks: progressObserved ? 0 : progressState.blocks + 1, ts: Date.now(), progress: progressState.progress.state(), totalBlocks: progressState.totalBlocks + 1, parts: stateHash.parts, ...(cadenceWindowNext ? { window: cadenceWindowNext } : {}) };
           if (!shouldWriteStateBack(ultragoal.path)) {
             ultragoalRelease();
             return;
@@ -2655,6 +2752,7 @@ async function main() {
           }
 
           // The finalize gate adds its reason to this block; it does not block on its own here.
+          if (cadenceWindowNext) reason += await cadenceReasonLine(cadenceWindowNext, { trackingPath: subagentTrackingPath, data, sessionId });
           emit(ultragoalBlock(withFinalizeBlock(reason)));
           return;
         }
@@ -2787,8 +2885,9 @@ async function main() {
           if (newCount <= 20) {
             const toolError = readLastToolError(toolErrorPath);
             const errorGuidance = getToolErrorRetryGuidance(toolError);
+            const cadence = cadenceHintEnabled() ? cadenceStep(autopilot.state.cadence, { transcriptPath: criticalTranscriptPath, directory }) : null;
             if (!reinforcementLimitReached) {
-              const reinforced = { ...autopilot.state, reinforcement_count: newCount, last_checked_at: new Date().toISOString() };
+              const reinforced = { ...autopilot.state, reinforcement_count: newCount, last_checked_at: new Date().toISOString(), ...(cadence ? { cadence } : {}) };
               let committed = false;
               const locked = withStateFileLockSync(autopilot.path, () => {
                 const current = readJsonFile(autopilot.path);
@@ -2833,7 +2932,7 @@ async function main() {
             if (reinforcementLimitReached && jevNoulOf(jevAutopilotResult, "task_complete") !== undefined) {
               // Keep the count, refresh the heartbeat so isStaleState() does not end per-Stop judgment.
               // Same snapshot and lock checks; a changed or removed state is left alone.
-              const heartbeat = { ...autopilot.state, last_checked_at: new Date().toISOString() };
+              const heartbeat = { ...autopilot.state, last_checked_at: new Date().toISOString(), ...(cadence ? { cadence } : {}) };
               withStateFileLockSync(autopilot.path, () => {
                 const current = readJsonFile(autopilot.path);
                 if (!current || JSON.stringify(current) !== loadedSnapshot) return;
@@ -2850,6 +2949,7 @@ async function main() {
             }
 
             if (!reinforcementLimitReached || refreshed) {
+              if (cadence) reason += await cadenceReasonLine(cadence.window, { trackingPath: subagentTrackingPath, data, sessionId });
               emit({
                 decision: "block",
                 reason: reason,
@@ -2887,6 +2987,8 @@ async function main() {
 
             team.state.reinforcement_count = newCount;
             team.state.last_checked_at = new Date().toISOString();
+            const cadence = cadenceHintEnabled() ? cadenceStep(team.state.cadence, { transcriptPath: criticalTranscriptPath, directory }) : null;
+            if (cadence) team.state.cadence = cadence;
             writeJsonFile(team.path, team.state);
 
             let reason = `[TEAM - Phase: ${phase}] Team mode active. Continue working. When all team tasks complete, run /oh-my-claudecode:cancel to cleanly exit. If cancel fails, retry with /oh-my-claudecode:cancel --force.`;
@@ -2894,6 +2996,7 @@ async function main() {
               reason = errorGuidance + reason;
             }
             reason += teamWaitersNote(omcRoot, sessionIdRaw);
+            if (cadence) reason += await cadenceReasonLine(cadence.window, { trackingPath: subagentTrackingPath, data, sessionId });
 
             emit({
               decision: "block",
@@ -2955,8 +3058,16 @@ async function main() {
       emit(settledBlockOutput(endGate));
       return;
     }
+    // Opt-in advisor (OMC_ADVISOR=1): a blocker note of this session holds the Stop once (scripts/lib/advisor.mjs).
+    if (advisorEnabled()) {
+      const advisorBlock = takeAdvisorStopBlock(stateDir, sessionIdRaw);
+      if (advisorBlock) {
+        emit({ decision: "block", reason: advisorBlock });
+        return;
+      }
+    }
 
-    // Research gate (OMC_RESEARCH_GATE=1): the last check, after every mode and the finalize gate, so an open research run keeps the session
+    // Research gate (OMC_RESEARCH_GATE=1): the last check, after every mode, so an open research run keeps the session
     // from ending. A Stop blocks once per turn: the re-entry of a continuation was released above. A block returns before
     // the child Ralph release below, as a mode block does. The module is loaded only with the switch on; a failed load releases the Stop.
     let researchGate = null;
@@ -2973,7 +3084,7 @@ async function main() {
       return;
     }
 
-    // No blocking needed. A finalize or research release keeps its system message; the idle notification and the learner hint still go out.
+    // No blocking needed. A finalize release keeps its system message; the idle notification and the learner hint still go out.
     if (sessionId && shouldSendIdleNotification(stateDir)) {
       if (dispatchIdleNotificationInBackground(sessionId, directory, data.last_assistant_message)) {
         recordIdleNotificationSent(stateDir);
@@ -2982,10 +3093,15 @@ async function main() {
     // No mode blocked: a child Ralph that Jev released was what let this Stop through.
     writeChildRalphRelease();
     const output = await releaseOutput(directory, sessionId, hasValidSessionId);
-    const messages = [endGate?.systemMessage, researchGate?.decision === "release" ? researchGate.systemMessage : undefined, output.systemMessage].filter(Boolean);
-    emit(messages.length ? { ...output, systemMessage: messages.join("\n") } : output);
+    const systemMessage = [
+      endGate?.systemMessage,
+      researchGate?.decision === "release" ? researchGate.systemMessage : undefined,
+      output.systemMessage,
+    ].filter(Boolean).join("\n");
+    emit(systemMessage ? { ...output, systemMessage } : output);
   } catch (error) {
     // On any error, allow stop rather than blocking forever
+    if (stopInput) recordChannelStopRow();
     try {
       process.stderr.write(`[persistent-mode] Error: ${error?.message || error}\n`);
     } catch {

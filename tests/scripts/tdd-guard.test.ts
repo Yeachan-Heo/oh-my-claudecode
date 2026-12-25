@@ -1232,6 +1232,12 @@ describe('TDD guard, arming by the tdd skill (OMC_TDD_GUARD=1)', () => {
     expect(run.reason).toContain(ORDER_REFUSAL);
   });
 
+  it('records a red run for a failed test command that runs under omc secret proxy', () => {
+    FAIL_BASH("omc secret proxy --names TOKEN -- bash -c 'npm test'", TDD_ORDER);
+    const state = JSON.parse(readFileSync(findStateFile(), 'utf8')) as Record<string, unknown>;
+    expect(typeof state.lastRedAt, 'the inner test command is a red run').toBe('number');
+  });
+
   it('arms with the plugin-prefixed skill name oh-my-claudecode:tdd', () => {
     runHook('pre-tool-enforcer.mjs', { tool_name: 'Skill', tool_input: { skill: 'oh-my-claudecode:tdd' } }, TDD_ORDER);
     const run = runHook('pre-tool-enforcer.mjs', { tool_name: 'Edit', tool_input: { file_path: 'src/a.ts', old_string: 'a', new_string: 'b' } }, TDD_ORDER);

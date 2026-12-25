@@ -22,15 +22,8 @@ export type NotificationEvent =
   | "human-ask"
   | "cron-output";
 
-/** Supported notification platforms */
-export type NotificationPlatform =
-  | "discord"
-  | "discord-bot"
-  | "telegram"
-  | "slack"
-  | "slack-bot"
-  | "feishu"
-  | "webhook";
+/** Notification platform id: a built-in platform or an adapter registered under platforms/ */
+export type NotificationPlatform = string;
 
 /** Discord webhook configuration */
 export interface DiscordNotificationConfig {
@@ -41,6 +34,8 @@ export interface DiscordNotificationConfig {
   username?: string;
   /** Optional mention to prepend to messages (e.g. "<@123456>" for user, "<@&789>" for role) */
   mention?: string;
+  /** Tags put above the session-end message, e.g. "@here", "role:123" (migrated from the legacy stopHookCallbacks tagList) */
+  tagList?: string[];
 }
 
 /** Discord Bot API configuration (bot token + channel ID) */
@@ -63,6 +58,8 @@ export interface TelegramNotificationConfig {
   chatId: string;
   /** Parse mode: Markdown or HTML (default: Markdown) */
   parseMode?: "Markdown" | "HTML";
+  /** Tags put above the session-end message, e.g. "@alice" (migrated from the legacy stopHookCallbacks tagList) */
+  tagList?: string[];
 }
 
 /** Slack platform configuration */
@@ -279,6 +276,8 @@ export interface NotificationResult {
   success: boolean;
   error?: string;
   messageId?: string; // NEW: platform message ID for reply correlation
+  /** Chat thread the message started, where the platform has one: a reply in that thread replies to the message. */
+  threadId?: string;
 }
 
 /** Result of dispatching notifications for an event */
@@ -341,7 +340,7 @@ export interface XReplyConfig {
 
 /** A chat route: messages in a listed chat that are not replies go to its pane or session. */
 export interface ReplyRoute {
-  platform: "telegram" | "discord-bot" | "slack-bot";
+  platform: string;
   /** Telegram chat id, Discord channel id or Slack channel id */
   chat: string;
   /** Telegram forum topic, Discord thread or Slack thread id */

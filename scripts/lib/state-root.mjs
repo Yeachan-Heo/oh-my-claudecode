@@ -25,7 +25,7 @@ import { execFileSync } from 'child_process';
 import { homedir, tmpdir } from 'os';
 import { fileURLToPath, pathToFileURL } from 'url';
 
-function findWorkspaceRoot(directory, env = process.env) {
+export function findWorkspaceRoot(directory, env = process.env) {
   if (env.OMC_DISABLE_MULTIREPO === '1') return null;
   const home = resolve(homedir());
   let cursor = resolve(directory);
@@ -66,7 +66,7 @@ function readRegularText(path) {
   }
 }
 
-function workspaceIdentifier(workspaceRoot) {
+export function workspaceIdentifier(workspaceRoot) {
   try {
     const config = JSON.parse(readRegularText(join(workspaceRoot, '.omc-workspace')));
     if (typeof config.id === 'string' && config.id.trim()) {
@@ -128,6 +128,18 @@ function probeGitRoot(directory) {
   if (!fsRoot) return null;
   const { top, absent } = gitTopLevelBySpawn(directory);
   return { root: top || fsRoot, gitAbsent: absent };
+}
+
+// The project identifier of a repository outside a workspace: what `getProjectIdentifier` gives with OMC_DISABLE_MULTIREPO=1, the id under
+// which the decision trail writer and the verification ledger keep the project's own state. Mirrors the non-workspace branch of
+// src/lib/worktree-paths.ts (hash of the origin URL, or of the primary root; the name of the primary root).
+export function repositoryIdentifierOf(directory) {
+  const gitRoot = probeGitRoot(directory)?.root ?? resolve(directory);
+  const primaryRoot = primaryGitRoot(gitRoot);
+  let source = primaryRoot;
+  try { source = execFileSync('git', ['remote', 'get-url', 'origin'], { cwd: gitRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 5000, env: gitEnv() }).trim() || primaryRoot; } catch {}
+  const hash = createHash('sha256').update(source).digest('hex').slice(0, 16);
+  return `${basename(primaryRoot).replace(/[^a-zA-Z0-9_-]/g, '_')}-${hash}`;
 }
 
 const SENSITIVE_DIR_NAMES = new Set([
@@ -403,14 +415,46 @@ export async function resolveSessionStatePathsForHook(directory, stateName, sess
 }
 
 /**
- * The project-scoped skills directory `<project>/.omc/skills`, the committable exception to the state root (docs/CLAUDE.md).
+ * The project-scoped OMC directory `<project>/.omc`, the committable exception to the state root (docs/CLAUDE.md). It is the
+ * .mjs mirror of getProjectOmcDir (src/lib/worktree-paths.ts).
  * It ignores OMC_STATE_DIR and keeps a project without git in its own directory, unlike resolveOmcStateRoot.
+ *
+ * @param {string} project - Project root
+ * @returns {string} The project's .omc directory
+ */
+export function projectOmcDir(project) {
+  return join(resolve(project), '.omc');
+}
+
+/**
+ * The project-scoped skills directory `<project>/.omc/skills`, a committable path under projectOmcDir.
  *
  * @param {string} project - Project memory root
  * @returns {string} The skills directory of the project
  */
 export function projectSkillsDir(project) {
-  return join(resolve(project), '.omc', 'skills');
+  return join(projectOmcDir(project), 'skills');
+}
+
+/**
+ * The project's references file `<project>/.omc/references.json`, a file the repository carries (committed config, not state).
+ *
+ * @param {string} project - Project root
+ * @returns {string} The project's references.json
+ */
+export function projectReferencesFile(project) {
+  return join(projectOmcDir(project), 'references.json');
+}
+
+/**
+ * The `.omc` directory in the user's home directory, `<home>/.omc`. It holds per-user files that stay there (the tool-policy trust
+ * file, the packs and the user policies), so it is not workspace state and does not follow the state root.
+ *
+ * @param {string} [home] - Home directory
+ * @returns {string} The user's `.omc` directory
+ */
+export function userOmcDir(home = homedir()) {
+  return join(home, '.omc');
 }
 
 const SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;

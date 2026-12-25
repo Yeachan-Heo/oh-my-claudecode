@@ -35,6 +35,7 @@ import {
   hasUnifiedMcpRegistryEntry,
   removeUnifiedMcpRegistryEntry,
   type UnifiedMcpRegistryEntry,
+  type UnifiedMcpRegistrySyncResult,
 } from '../../installer/mcp-registry.js';
 import { integerOption } from '../utils/integer-option.js';
 
@@ -288,22 +289,25 @@ export function buildWindowsCmdLine(command: string, args: readonly string[]): s
   return line;
 }
 
+/** The `claude mcp` subcommands this file runs, with the word that ends their failure message. */
+const CLAUDE_MCP_OUTCOME = { 'add-json': 'added', remove: 'removed' } as const;
+
 /**
- * Runs `claude mcp <subcommand> <args>` for one project-scope change. `done` names the outcome in the failure message.
- * Throws McpCommandError when claude cannot be started, times out or exits non-zero.
+ * Runs `claude mcp <subcommand> <args>` with a time limit. On Windows claude is an npm .cmd shim that execFile cannot start,
+ * so cmd.exe runs it, as the other launchers do. A missing or hung claude is refused with the outcome named, so the user is
+ * told that nothing changed.
  */
 async function runClaudeMcp(
-  subcommand: 'add-json' | 'remove',
+  subcommand: keyof typeof CLAUDE_MCP_OUTCOME,
   args: readonly string[],
-  done: 'added' | 'removed',
   timeoutMs: number,
 ): Promise<void> {
   const claudeArgs = ['mcp', subcommand, ...args];
   // Built before the try: a refused command line is not a failed claude call.
   const windowsCommandLine = process.platform === 'win32' ? buildWindowsCmdLine('claude', claudeArgs) : undefined;
+  const outcome = CLAUDE_MCP_OUTCOME[subcommand];
   try {
     if (windowsCommandLine !== undefined) {
-      // On Windows claude is an npm .cmd shim, which execFile cannot start directly, so cmd.exe runs it as the other launchers do.
       const comspec = process.env.COMSPEC || 'cmd.exe';
       await execFileAsync(comspec, ['/d', '/s', '/c', windowsCommandLine], {
         timeout: timeoutMs,
@@ -317,10 +321,14 @@ async function runClaudeMcp(
     const failure = error as NodeJS.ErrnoException & { stderr?: string; killed?: boolean };
     const code: unknown = failure.code;
     if (code === 'ENOENT' || code === CMD_COMMAND_NOT_FOUND) {
-      throw new McpCommandError(`claude CLI was not found on PATH; nothing was ${done}.`);
+      throw new McpCommandError(`claude CLI was not found on PATH; nothing was ${outcome}.`);
     }
     if (failure.killed) {
-      throw new McpCommandError(`claude mcp ${subcommand} did not finish within ${timeoutMs / 1000} s; nothing was ${done}.`);
+      // On Windows only cmd.exe is killed, so a removal may still complete after the timeout: the user checks the list instead.
+      if (subcommand === 'remove') {
+        throw new McpCommandError(`claude mcp remove did not finish within ${timeoutMs / 1000} s; the removal may have completed, so check \`claude mcp list\`.`);
+      }
+      throw new McpCommandError(`claude mcp ${subcommand} did not finish within ${timeoutMs / 1000} s; nothing was ${outcome}.`);
     }
     const stderr = (failure.stderr ?? '').trim();
     throw new McpCommandError(`claude mcp ${subcommand} failed${stderr ? `: ${stderr}` : '.'}`);
@@ -332,7 +340,7 @@ async function addToClaudeProjectScope(
   config: UnifiedMcpRegistryEntry,
   timeoutMs: number = CLAUDE_MCP_TIMEOUT_MS,
 ): Promise<void> {
-  await runClaudeMcp('add-json', ['--scope', 'project', name, jsonArgument(config)], 'added', timeoutMs);
+  await runClaudeMcp('add-json', ['--scope', 'project', name, jsonArgument(config)], timeoutMs);
 }
 
 /** Project-scope servers are kept in .mcp.json at the project root (the working directory). */
@@ -382,6 +390,26 @@ export async function setMcpServer(
   return `Replaced ${name} in the Claude Code project scope.`;
 }
 
+/**
+ * The sync targets that did not get this name: a file the sync could not read (left unchanged), or the manual Codex table of
+ * the same name, which Codex keeps in place of the entry. Empty when every target was synced.
+ */
+function unsyncedTargets(sync: UnifiedMcpRegistrySyncResult, name: string): string[] {
+  return [
+    ...sync.unreadablePaths.map((path) => `${path}: not valid JSON, left unchanged`),
+    ...sync.codexSkippedNames
+      .filter((skipped) => skipped === name)
+      .map((skipped) => `${sync.codexConfigPath}: manual [mcp_servers.${skipped}] table kept, no entry written`),
+  ];
+}
+
+/** The failure of a user-scope write whose registry entry is written but whose sync missed a target: the command exits 1. */
+function notSyncedError(action: string, name: string, sync: UnifiedMcpRegistrySyncResult, targets: readonly string[]): McpCommandError {
+  return new McpCommandError(
+    `${action} ${name} in the OMC MCP registry (${sync.registryPath}), but NOT synced to:\n${targets.map((target) => `  ${target}`).join('\n')}`,
+  );
+}
+
 /** Writes one server entry in the scope and returns the line to print. */
 export async function writeMcpServer(
   scope: McpServerScope,
@@ -393,17 +421,26 @@ export async function writeMcpServer(
     await addToClaudeProjectScope(name, config);
     return `Added ${name} to the Claude Code project scope.`;
   }
+  const verb = replaces ? 'Replaced' : 'Added';
   const sync = addUnifiedMcpRegistryEntry(name, config);
-  return `${replaces ? 'Replaced' : 'Added'} ${name} in the OMC MCP registry (${sync.registryPath}) and synced Claude and Codex config.`;
+  const targets = unsyncedTargets(sync, name);
+  if (targets.length > 0) throw notSyncedError(verb, name, sync, targets);
+  return `${verb} ${name} in the OMC MCP registry (${sync.registryPath}) and synced Claude and Codex config.`;
 }
 
 /** Removes one server entry from the scope it was written to and returns the line to print. */
-export async function removeMcpServer(scope: McpServerScope, name: string): Promise<string> {
+export async function removeMcpServer(
+  scope: McpServerScope,
+  name: string,
+  timeoutMs: number = CLAUDE_MCP_TIMEOUT_MS,
+): Promise<string> {
   if (scope === 'project') {
-    await runClaudeMcp('remove', ['--scope', 'project', name], 'removed', CLAUDE_MCP_TIMEOUT_MS);
+    await runClaudeMcp('remove', ['--scope', 'project', name], timeoutMs);
     return `Removed ${name} from the Claude Code project scope.`;
   }
   const sync = removeUnifiedMcpRegistryEntry(name);
+  const targets = unsyncedTargets(sync, name);
+  if (targets.length > 0) throw notSyncedError('Removed', name, sync, targets);
   const line = `Removed ${name} from the OMC MCP registry (${sync.registryPath}) and synced Claude and Codex config.`;
   if (!claudeMcpConfigHasServer(name)) return line;
   return `${line}\n${name} is still in the Claude config (${getClaudeMcpConfigPath()}). OMC does not manage it, so remove it there by hand.`;
@@ -495,12 +532,7 @@ export async function runMcpAdd(qualifiedName: string, options: McpAddOptions, i
     const sync = addUnifiedMcpRegistryEntry(name, config);
     // The registry entry is written in any case; a target the sync could not write is reported by name, and the command fails.
     // Only the added name makes the sync fail. A manual Codex table of another name is not this add's concern, so it is information.
-    const notSynced = [
-      ...sync.unreadablePaths.map((path) => `${path}: not valid JSON, left unchanged`),
-      ...sync.codexSkippedNames
-        .filter((skipped) => skipped === name)
-        .map((skipped) => `${sync.codexConfigPath}: manual [mcp_servers.${skipped}] table kept, no entry written`),
-    ];
+    const notSynced = unsyncedTargets(sync, name);
     for (const skipped of sync.codexSkippedNames) {
       if (skipped !== name) console.log(`Info: ${sync.codexConfigPath} keeps its manual [mcp_servers.${skipped}] table; ${skipped} is not changed by this add.`);
     }

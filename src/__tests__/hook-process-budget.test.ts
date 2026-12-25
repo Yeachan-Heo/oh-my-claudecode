@@ -27,6 +27,7 @@ interface RunnerExports {
   grepContextPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
   accountsNoticePreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
   deliveryCheckPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
+  visionBridgePreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
   resolveHookTimeoutMs(targetPath: string, extraArgs: string[]): { event: string; timeoutMs: number } | null;
 }
 
@@ -44,40 +45,49 @@ const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'u
 // The pins count hook processes started by run.cjs, not the detached children session-start.mjs forks itself
 // (deferLegacyToolFailureCleanup, deferToolFailureCleanupStabilization and refreshUpdateCacheInBackground spawn them),
 // nor the detached --install-beads child that beads-prime.mjs starts in a remote web session.
+// The code-pointers block is added inside skill-injector (UserPromptSubmit) and pre-tool-enforcer (PreToolUse, Agent|Task),
+// so hooks/hooks.json starts no extra node process for it, with the switches off or on.
+// PreToolUse counts the run budget gate (scripts/budget-gate.mjs) on top of the other hooks: it is a separate process,
+// +2 on Linux and +3 on Windows. It reads its own stdin and writes its own decision, so it is not merged into
+// pre-tool-enforcer.mjs (a Worker that writes its PreToolUse output on several paths). The gate exits at once unless a run
+// budget (OMC_RUN_BUDGET_TOKENS, OMC_RUN_BUDGET_USD or OMC_BUDGET_ENFORCE=hard), OMC_AGENT_MAX_STEPS or OMC_LOOP_ACTION is
+// set, but the process still starts for every tool call.
 const EXPECTED_LINUX: Record<string, number> = {
   UserPromptSubmit: 3,
   UserPromptExpansion: 1,
   SessionStart: 10,
-  PreToolUse: 6,
+  PreToolUse: 8,
   PermissionRequest: 3,
   Notification: 2,
-  PostToolUse: 9, // project hooks as workers plus three children: the grep context hook, media-wake.mjs and auto-check.mjs
+  PostToolUse: 10, // project hooks as workers plus three children: the grep context hook, media-wake.mjs and auto-check.mjs; vision-bridge.mjs stops in run.cjs
   PostToolUseFailure: 2,
   SubagentStart: 2,
   SubagentStop: 2,
   PreCompact: 1,
   InstructionsLoaded: 2,
   Stop: 17, // text-toolcall-guard.mjs and context-guard-stop.mjs run as Workers; workflow-drift-guard.mjs, code-simplifier.mjs and auto-commit.mjs run as children so they can be killed on timeout; auto-check.mjs stop child; stop-dispatch.mjs (2 processes) starts on every Stop, with OMC_STOP_PRIMARY on or off
-  StopFailure: 1,
+  StopFailure: 3,
   SessionEnd: 1,
+  Interrupt: 2, // pending-ask.mjs runs as a spawned child
 };
 
 const EXPECTED_WINDOWS: Record<string, number> = {
   UserPromptSubmit: 3,
   UserPromptExpansion: 1,
   SessionStart: 15,
-  PreToolUse: 6,
+  PreToolUse: 9,
   PermissionRequest: 4,
   Notification: 3,
-  PostToolUse: 12, // project hooks as workers plus three children: the grep context hook, media-wake.mjs and auto-check.mjs
+  PostToolUse: 13, // project hooks as workers plus three children: the grep context hook, media-wake.mjs and auto-check.mjs; vision-bridge.mjs stops in run.cjs
   PostToolUseFailure: 3,
   SubagentStart: 3,
   SubagentStop: 3,
   PreCompact: 1,
   InstructionsLoaded: 3,
   Stop: 24, // text-toolcall-guard.mjs and context-guard-stop.mjs run as Workers; workflow-drift-guard.mjs, code-simplifier.mjs and auto-commit.mjs run as children so they can be killed on timeout; auto-check.mjs stop child; stop-dispatch.mjs (3 processes) starts on every Stop, with OMC_STOP_PRIMARY on or off
-  StopFailure: 1,
+  StopFailure: 4,
   SessionEnd: 1,
+  Interrupt: 3, // pending-ask.mjs runs as a spawned child behind the Windows supervisor
 };
 
 // Mirrors the branch order of run.cjs main (Worker, SessionEnd, spawned child). Keep in sync with run.cjs.
@@ -92,6 +102,8 @@ function nodeProcessesForHook(hook: HookCommand, platform: NodeJS.Platform): num
   if (runner.accountsNoticePreCheck(targetPath, {}) === 0) return 1;
   // With OMC_DELIVERY_CHECK_COMMAND unset the delivery check exits in run.cjs too; the budget is pinned with the switch unset.
   if (runner.deliveryCheckPreCheck(targetPath, {}) === 0) return 1;
+  // The vision bridge stops in run.cjs unless OMC_VISION_BRIDGE is 1, as it does in every session that has not turned it on.
+  if (runner.visionBridgePreCheck(targetPath, {}) === 0) return 1;
 
   const resolution: Resolution = { targetPath, trustedPluginRoot: REPO_ROOT };
   if (runner.resolveWorkerTarget(resolution, extraArgs)) return 1;
@@ -157,12 +169,24 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
     expect(JSON.parse(on.stdout.trim())).toMatchObject({ continue: true });
   });
 
+  it('registers no code-pointers hook: with the switches off it would cost a node process per prompt and per Agent call', () => {
+    expect(JSON.stringify(HOOKS.hooks)).not.toContain('code-pointers');
+  });
+
   it('the account notice exits in run.cjs outside an account session, and only there', () => {
     const notice = join(REPO_ROOT, 'scripts', 'accounts-notice.mjs');
     expect(runner.accountsNoticePreCheck(notice, {})).toBe(0);
     expect(runner.accountsNoticePreCheck(notice, { OMC_ACCOUNTS_STATE_DIR: '   ' })).toBe(0);
     expect(runner.accountsNoticePreCheck(notice, { OMC_ACCOUNTS_STATE_DIR: '/state/accounts' })).toBeNull();
     expect(runner.accountsNoticePreCheck(join(REPO_ROOT, 'scripts', 'session-start.mjs'), {})).toBeNull();
+  });
+
+  it('the vision bridge stops in run.cjs unless OMC_VISION_BRIDGE is 1', () => {
+    const bridge = join(REPO_ROOT, 'scripts', 'vision-bridge.mjs');
+    expect(runner.visionBridgePreCheck(bridge, {})).toBe(0);
+    expect(runner.visionBridgePreCheck(bridge, { OMC_VISION_BRIDGE: '0' })).toBe(0);
+    expect(runner.visionBridgePreCheck(bridge, { OMC_VISION_BRIDGE: '1' })).toBeNull();
+    expect(runner.visionBridgePreCheck(join(REPO_ROOT, 'scripts', 'session-start.mjs'), {})).toBeNull();
   });
 
   it('each registration of the account notice resolves its own timeout budget (Stop and StopFailure 5 s, UserPromptSubmit 30 s)', () => {

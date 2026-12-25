@@ -998,3 +998,81 @@ describe('effect acceptance guard through the production hook entry', () => {
     }
   });
 });
+
+describe('effect acceptance guard of sandbox runs', () => {
+  const SANDBOX_RUN = (code: string) => ({ tool_name: 'mcp__t__sandbox_run', tool_input: { language: 'bash', code } });
+  const SANDBOX_BATCH = (commands: string[]) => ({ tool_name: 'mcp__t__sandbox_batch', tool_input: { commands } });
+  const PUBLISH_RULE = { tool: 'Bash', match: 'npm publish', effect_kind: 'publish' };
+  const SANDBOX_LANGUAGE_RUN = (language: string, code: string) => ({ tool_name: 'mcp__t__sandbox_run', tool_input: { language, code } });
+
+  it('denies a sandbox_run bash program that removes the rules file', () => {
+    writeRules([RELEASE_RULE]);
+
+    const run = runHook(SANDBOX_RUN('rm .omc/effect-accept.json'));
+    expect(run.status, run.detail).toBe(0);
+    expect(run.denied).toBe(true);
+    expect(run.reason).toContain('[EFFECT GUARD]');
+  });
+
+  it('denies a sandbox_run bash program that a Bash rule covers, and allows one that no rule covers', () => {
+    writeRules([PUBLISH_RULE]);
+
+    const covered = runHook(SANDBOX_RUN('npm publish'));
+    expect(covered.status, covered.detail).toBe(0);
+    expect(covered.denied).toBe(true);
+    expect(covered.reason).toContain('"publish"');
+
+    const uncovered = runHook(SANDBOX_RUN('npm pack'));
+    expect(uncovered.status, uncovered.detail).toBe(0);
+    expect(uncovered.denied).toBe(false);
+  });
+
+  it('judges every bash command of a sandbox_batch call', () => {
+    writeRules([PUBLISH_RULE, RELEASE_RULE]);
+
+    const covered = runHook(SANDBOX_BATCH(['echo ok', 'npm publish']));
+    expect(covered.status, covered.detail).toBe(0);
+    expect(covered.denied).toBe(true);
+    expect(covered.reason).toContain('"publish"');
+
+    const removal = runHook(SANDBOX_BATCH(['echo ok', 'rm .omc/effect-accept.json']));
+    expect(removal.status, removal.detail).toBe(0);
+    expect(removal.denied).toBe(true);
+    expect(removal.reason).toContain('[EFFECT GUARD]');
+
+    const uncovered = runHook(SANDBOX_BATCH(['echo ok', 'npm pack']));
+    expect(uncovered.status, uncovered.detail).toBe(0);
+    expect(uncovered.denied).toBe(false);
+  });
+
+  it('judges a node or python program with its interpreter, so it cannot remove or forge effect state', () => {
+    writeRules([RELEASE_RULE]);
+    const refused = [
+      SANDBOX_LANGUAGE_RUN('node', `require('fs').rmSync('.omc', { recursive: true, force: true });`),
+      SANDBOX_LANGUAGE_RUN('node', `require('fs').writeFileSync('.omc/state/effects/x.json', '[]');`),
+      SANDBOX_LANGUAGE_RUN('node', `require('fs').unlinkSync('.omc/state/effects/x.json');`),
+      SANDBOX_LANGUAGE_RUN('node', `require('fs').unlinkSync('.omc/effect-accept.json');`),
+      SANDBOX_LANGUAGE_RUN('python', `import os; os.remove('.omc/state/effects/x.json')`),
+      SANDBOX_LANGUAGE_RUN('python', `import os; os.replace('/tmp/a.json', '.omc/state/effects/x.json')`),
+      SANDBOX_LANGUAGE_RUN('python', `from pathlib import Path; Path('.omc/state/effects/x.json').write_text('[]')`),
+    ];
+    for (const call of refused) {
+      const run = runHook(call);
+      expect(run.status, run.detail).toBe(0);
+      expect(run.denied, JSON.stringify(call)).toBe(true);
+      expect(run.reason).toContain('[EFFECT GUARD]');
+    }
+  });
+
+  it('allows an ordinary node program that does not write to the effect state', () => {
+    writeRules([RELEASE_RULE]);
+    for (const call of [
+      SANDBOX_LANGUAGE_RUN('node', 'console.log(1 + 1)'),
+      SANDBOX_LANGUAGE_RUN('node', `require('fs').writeFileSync('out.txt', 'ok')`),
+    ]) {
+      const run = runHook(call);
+      expect(run.status, run.detail).toBe(0);
+      expect(run.denied, JSON.stringify(call)).toBe(false);
+    }
+  });
+});

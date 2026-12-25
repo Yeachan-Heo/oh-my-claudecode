@@ -22,6 +22,7 @@ import {
   updateJob,
   type MediaJob,
   type MediaKind,
+  type MediaRequestOptions,
 } from '../../../scripts/lib/media-jobs.mjs';
 import { providerChain, readMediaConfig, timeoutFor } from '../../../scripts/lib/media-providers.mjs';
 
@@ -52,9 +53,15 @@ export const mediaShape = {
   prompt: z.string().min(1).max(4000).optional().describe('What to generate (generate)'),
   job_id: z.string().optional().describe('The job_id that generate returned (status)'),
   model: z
-    .enum(['fal', 'command'])
+    .enum(['fal', 'command', 'gateway'])
     .optional()
     .describe('Provider to try first (generate); without it the configured order is used'),
+  idempotency_key: z
+    .string()
+    .min(1)
+    .max(200)
+    .optional()
+    .describe('A stable key for one request (generate): a repeat with the same key returns the same job_id'),
 };
 
 const mediaInput = z.object(mediaShape);
@@ -67,6 +74,7 @@ function view(job: MediaJob) {
     status: job.status,
     provider: job.provider,
     outputPath: job.outputPath,
+    artifact: job.artifact,
     error: job.error,
     oversized: job.oversized ?? null,
     delivered: job.delivered,
@@ -80,10 +88,10 @@ function view(job: MediaJob) {
   };
 }
 
-/** The worker runs detached and unreferenced: the tool answers without waiting for it. */
+/** The worker runs detached and unreferenced on every platform, so it outlives the CLI: the tool answers without waiting for it. */
 function startWorker(omcRoot: string, jobId: string, worker: string): void {
   const child = spawn(process.execPath, [worker, omcRoot, jobId], {
-    detached: process.platform !== 'win32',
+    detached: true,
     stdio: 'ignore',
     windowsHide: true,
     env: process.env,
@@ -103,13 +111,81 @@ function liveMsOf(kind: MediaKind): number | undefined {
   }
 }
 
+/** A queued or running job not updated within its attempt budget plus the margin has no live worker: it is failed as worker_lost. */
+export function failLostJob(omcRoot: string, kind: MediaKind, job: MediaJob): MediaJob {
+  const liveMs = liveMsOf(kind);
+  if (liveMs === undefined || TERMINAL_STATES.includes(job.status) || Date.now() - job.updatedAt <= liveMs) return job;
+  return updateJob(omcRoot, job.id, { status: 'failed', error: 'worker_lost', finishedAt: Date.now() }) ?? job;
+}
+
+export type GenerationOutcome =
+  | { job: MediaJob }
+  | { error: { code: 'external_llm_disabled' | 'config_error' | 'no_provider'; message: string } };
+
+/**
+ * Starts a generation: the same request returns its reusable job, otherwise a queued job is created and a detached worker
+ * runs it. The policy, the settings and the provider chain are checked before any job exists.
+ */
+export function startGeneration(
+  omcRoot: string,
+  kind: MediaKind,
+  prompt: string | undefined,
+  model: string | undefined,
+  options: MediaRequestOptions = {},
+  idempotencyKey?: string,
+): GenerationOutcome {
+  if (isExternalLLMDisabled()) {
+    return {
+      error: {
+        code: 'external_llm_disabled',
+        message: `${kind}_generate is refused: disableExternalLLM is set in the security configuration.`,
+      },
+    };
+  }
+  if (!prompt) return { error: { code: 'config_error', message: 'generate needs a prompt.' } };
+
+  let config;
+  try {
+    config = readMediaConfig();
+  } catch (error) {
+    return { error: { code: 'config_error', message: error instanceof Error ? error.message : String(error) } };
+  }
+  const candidates = providerChain(kind, config, process.env, model);
+  if (candidates.length === 0) {
+    return {
+      error: {
+        code: 'no_provider',
+        message: `No provider for ${kind}: set media.models.${kind}.fal with FAL_KEY, media.models.${kind}.gateway with media.gatewayBaseUrl, or media.models.${kind}.command.`,
+      },
+    };
+  }
+  // Checked before a job exists: without the worker script the job would stay queued until its budget runs out.
+  const worker = mediaWorkerScriptPath();
+  if (!worker) {
+    return { error: { code: 'config_error', message: 'The media worker script (scripts/media-worker.mjs) is missing from the plugin.' } };
+  }
+
+  // The same request for the same provider chain, whose worker updated it within the attempt budget plus the margin.
+  const existing = findReusableJob(omcRoot, kind, prompt, Date.now(), {
+    candidates,
+    liveMs: timeoutFor(kind, config) + STALE_JOB_MARGIN_MS,
+    options,
+    idempotencyKey,
+  });
+  if (existing) return { job: existing };
+
+  const job = createJob(omcRoot, { kind, prompt, candidates, options, idempotencyKey });
+  startWorker(omcRoot, job.id, worker);
+  return { job };
+}
+
 async function handleCall(kind: MediaKind, args: unknown): Promise<ToolResult> {
   const input = mediaInput.safeParse(args);
   if (!input.success) {
     const details = input.error.issues.map((issue) => `${issue.path.join('.') || 'input'}: ${issue.message}`).join('; ');
     return fail(`Invalid arguments: ${details}`);
   }
-  const { action, prompt, job_id: jobId, model } = input.data;
+  const { action, prompt, job_id: jobId, model, idempotency_key: idempotencyKey } = input.data;
   const omcRoot = getOmcRoot(validateWorkingDirectory());
 
   if (action === 'list') {
@@ -117,47 +193,18 @@ async function handleCall(kind: MediaKind, args: unknown): Promise<ToolResult> {
   }
 
   if (action === 'status') {
-    const job = readJob(omcRoot, jobId);
-    if (!job || job.kind !== kind) return fail(`No ${kind} job has this job_id.`);
-    // A queued or running job not updated within its attempt budget plus the margin has no live worker.
-    const liveMs = liveMsOf(kind);
-    if (liveMs !== undefined && !TERMINAL_STATES.includes(job.status) && Date.now() - job.updatedAt > liveMs) {
-      return ok(view(updateJob(omcRoot, job.id, { status: 'failed', error: 'worker_lost', finishedAt: Date.now() }) ?? job));
-    }
+    const found = readJob(omcRoot, jobId);
+    if (!found || found.kind !== kind) return fail(`No ${kind} job has this job_id.`);
+    const job = failLostJob(omcRoot, kind, found);
+    if (job !== found) return ok(view(job));
     // A finished job is delivered once its result has been read here or by the wake hook.
     const current = TERMINAL_STATES.includes(job.status) && !job.delivered ? updateJob(omcRoot, job.id, { delivered: true }) : job;
     return ok(view(current ?? job));
   }
 
-  if (isExternalLLMDisabled()) {
-    return fail(`${kind}_generate is refused: disableExternalLLM is set in the security configuration.`);
-  }
-  if (!prompt) return fail('generate needs a prompt.');
-
-  let config;
-  try {
-    config = readMediaConfig();
-  } catch (error) {
-    return fail(error instanceof Error ? error.message : String(error));
-  }
-  const candidates = providerChain(kind, config, process.env, model);
-  if (candidates.length === 0) {
-    return fail(`No provider for ${kind}: set media.models.${kind}.fal with FAL_KEY, or media.models.${kind}.command.`);
-  }
-  // Checked before a job exists: without the worker script the job would stay queued until its budget runs out.
-  const worker = mediaWorkerScriptPath();
-  if (!worker) return fail('The media worker script (scripts/media-worker.mjs) is missing from the plugin.');
-
-  // The same request for the same provider chain, whose worker updated it within the attempt budget plus the margin.
-  const existing = findReusableJob(omcRoot, kind, prompt, Date.now(), {
-    candidates,
-    liveMs: timeoutFor(kind, config) + STALE_JOB_MARGIN_MS,
-  });
-  if (existing) return ok({ job_id: existing.id, status: existing.status });
-
-  const job = createJob(omcRoot, { kind, prompt, candidates });
-  startWorker(omcRoot, job.id, worker);
-  return ok({ job_id: job.id, status: job.status });
+  const started = startGeneration(omcRoot, kind, prompt, model, {}, idempotencyKey);
+  if ('error' in started) return fail(started.error.message);
+  return ok({ job_id: started.job.id, status: started.job.status });
 }
 
 function mediaTool(kind: MediaKind, description: string): ToolDef {

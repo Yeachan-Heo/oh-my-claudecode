@@ -25,9 +25,13 @@ function jobFileOf(omcRoot, id) {
   return join(jobsDirOf(omcRoot), `${id}.json`);
 }
 
-/** SHA-256 of the kind and the prompt: the same request has the same hash. */
-export function requestHashOf(kind, prompt) {
-  return createHash('sha256').update(JSON.stringify([kind, prompt])).digest('hex');
+/**
+ * SHA-256 of the kind and the prompt: the same request has the same hash. A request with an idempotency key hashes the key
+ * too, so the same prompt under another key is another request.
+ */
+export function requestHashOf(kind, prompt, idempotencyKey) {
+  const parts = idempotencyKey === undefined ? [kind, prompt] : [kind, prompt, idempotencyKey];
+  return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 }
 
 const JOB_STATUSES = ['queued', 'running', 'succeeded', 'failed'];
@@ -78,19 +82,26 @@ export function updateJob(omcRoot, id, patch) {
   return writeJob(omcRoot, { ...job, ...patch, updatedAt: Date.now() });
 }
 
-/** A new queued job. `candidates` is the provider chain in the order the worker tries it. */
-export function createJob(omcRoot, { kind, prompt, candidates }, now = Date.now()) {
+/**
+ * A new queued job. `candidates` is the provider chain in the order the worker tries it. `options` (duration, resolution,
+ * aspectRatio) goes to the adapters unchanged; an empty object is the default. `idempotencyKey` is the caller's key for this
+ * request, if it gave one.
+ */
+export function createJob(omcRoot, { kind, prompt, candidates, options = {}, idempotencyKey }, now = Date.now()) {
   if (!MEDIA_KINDS.includes(kind)) throw new Error(`Unknown media kind: ${kind}`);
   return writeJob(omcRoot, {
     id: randomUUID(),
     kind,
     status: 'queued',
-    requestHash: requestHashOf(kind, prompt),
+    requestHash: requestHashOf(kind, prompt, idempotencyKey),
     prompt,
+    options,
     candidates,
+    idempotencyKey: idempotencyKey ?? null,
     provider: null,
     attempts: [],
     outputPath: null,
+    artifact: null,
     error: null,
     delivered: false,
     createdAt: now,
@@ -167,21 +178,24 @@ export function markMediaJobsDelivered(omcRoot, jobIds) {
 }
 
 /**
- * A job that answers the same request now: a queued or running one, or for music a succeeded one that finished within
- * MUSIC_REUSE_WINDOW_MS. Undefined when there is none, so the caller creates a job. With `options`, the job must also have
- * the same provider chain (`candidates`), and a queued or running job must have been updated within `liveMs`.
+ * A job that answers the same request now: the same prompt and options, and either a queued or running job or a succeeded one.
+ * A succeeded one is returned again for a keyed request at any time, and for music within MUSIC_REUSE_WINDOW_MS when there is
+ * no key. Undefined when there is none, so the caller creates a job. With `candidates`, the job must also have the same provider
+ * chain, and with `liveMs`, a queued or running job must have been updated within it. `idempotencyKey` is the key of a keyed
+ * request.
  */
-export function findReusableJob(omcRoot, kind, prompt, now = Date.now(), { candidates, liveMs } = {}) {
-  const requestHash = requestHashOf(kind, prompt);
+export function findReusableJob(omcRoot, kind, prompt, now = Date.now(), { candidates, liveMs, options = {}, idempotencyKey } = {}) {
+  const requestHash = requestHashOf(kind, prompt, idempotencyKey);
+  const optionsKey = JSON.stringify(options);
   return listJobs(omcRoot).find((job) => {
     if (job.requestHash !== requestHash) return false;
+    if (JSON.stringify(job.options ?? {}) !== optionsKey) return false;
     if (candidates !== undefined && JSON.stringify(job.candidates) !== JSON.stringify(candidates)) return false;
     if (job.status === 'queued' || job.status === 'running') return liveMs === undefined || now - job.updatedAt <= liveMs;
+    if (job.status !== 'succeeded') return false;
+    if (idempotencyKey !== undefined) return true;
     return (
-      kind === 'music' &&
-      job.status === 'succeeded' &&
-      typeof job.finishedAt === 'number' &&
-      now - job.finishedAt < MUSIC_REUSE_WINDOW_MS
+      kind === 'music' && typeof job.finishedAt === 'number' && now - job.finishedAt < MUSIC_REUSE_WINDOW_MS
     );
   });
 }

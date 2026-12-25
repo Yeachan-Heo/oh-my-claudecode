@@ -1,6 +1,6 @@
 import { spawnSync } from 'child_process';
 import { realpathSync } from 'fs';
-import { isAbsolute, normalize, sep, win32 as win32Path } from 'path';
+import { isAbsolute, normalize, resolve, sep, win32 as win32Path } from 'path';
 import { validateTeamName } from './team-name.js';
 import { normalizeToCcAlias } from '../features/delegation-enforcer.js';
 import { isBedrock, isVertexAI, isProviderSpecificModelId } from '../config/models.js';
@@ -12,6 +12,18 @@ import type { ExternalModelsDefaults } from '../shared/types.js';
 import { isBuiltinAgentType, type BuiltinAgentType, type CustomProviderName } from './providers.js';
 import { customProviderFingerprint, getCustomProviderContract } from './custom-providers.js';
 import { parseCodexJsonlOutput } from './cli-output-parsers.js';
+import {
+  buildContainerRemoveArgv,
+  buildContainerRunArgv,
+  containerNameFor,
+  containerRuntimeOfBinary,
+  containerRuntimeOfDescriptor,
+  readContainerTeamConfig,
+  resolveExecutionBackend,
+  type ContainerRuntime,
+} from './container-launch.js';
+import { teamStateRoot } from './state-paths.js';
+import { findWorkspaceRoot, WORKSPACE_MARKER } from '../lib/worktree-paths.js';
 
 export type CliAgentType = BuiltinAgentType | CustomProviderName;
 
@@ -33,6 +45,11 @@ export interface WorkerLaunchConfig {
   model?: string;
   reasoningEffort?: string;
   cwd: string;
+  /**
+   * The leader's project directory. A container launch needs it: it names the container and locates
+   * the team state root that the container mounts. Outside a container launch it is unused.
+   */
+  leaderCwd?: string;
   extraFlags?: string[];
   /**
    * Optional pre-validated absolute CLI binary path.
@@ -500,6 +517,15 @@ export function buildWorkerArgv(agentType: CliAgentType, config: WorkerLaunchCon
   return [binary, ...args];
 }
 
+/**
+ * The host file a worker pane runs and attests: the container runtime when workers run in containers (the pane executes
+ * it and the provider runs inside the image), otherwise the provider binary.
+ */
+export function hostLaunchBinary(providerBinary: string, env: NodeJS.ProcessEnv = process.env): string {
+  const backend = resolveExecutionBackend(env);
+  return backend === 'host' ? providerBinary : resolveContainerRuntimeBinary(backend);
+}
+
 export function validateWorkerLaunchDescriptor(value: unknown): WorkerLaunchDescriptor {
   const descriptor = value as Partial<WorkerLaunchDescriptor> | null;
   if (!descriptor || descriptor.schema_version !== 1
@@ -528,7 +554,9 @@ export function validateWorkerLaunchDescriptor(value: unknown): WorkerLaunchDesc
   if (isWorkerDescriptorTrustCheckEnabled() && isUntrustedBinaryLocation(descriptor.binary)) {
     throw new Error(`Worker launch descriptor binary '${descriptor.binary}' is in an untrusted location`);
   }
-  const args = descriptor.provider === 'cursor'
+  // The cursor flags belong to a host launch's argv. A container's argv carries them after the image, where the
+  // provider runs, so they are kept in place there.
+  const args = descriptor.provider === 'cursor' && containerRuntimeOfBinary(descriptor.binary) === undefined
     ? [
         '--force',
         '--trust',
@@ -546,11 +574,167 @@ export function validateWorkerLaunchDescriptor(value: unknown): WorkerLaunchDesc
   };
 }
 
+/** Host binary of a container runtime; a container launch pins this path. */
+export function resolveContainerRuntimeBinary(runtime: ContainerRuntime): string {
+  try {
+    return resolveCliBinaryPath(runtime);
+  } catch (error) {
+    throw new Error(
+      `team_container_unavailable: ${runtime} is not available: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
+/** The image must already be present: a missing image fails the launch instead of pulling one. */
+function assertContainerImageAvailable(runtimePath: string, image: string): void {
+  const result = spawnSync(runtimePath, ['image', 'inspect', image], {
+    stdio: 'ignore',
+    timeout: 30_000,
+  });
+  if (result.error || result.status !== 0) {
+    throw new Error(`team_container_unavailable: image ${image} is not available locally`);
+  }
+}
+
+function resolveGitCommonDir(cwd: string): string | undefined {
+  const result = spawnSync('git', ['rev-parse', '--git-common-dir'], {
+    cwd,
+    encoding: 'utf8',
+    timeout: 5000,
+    stdio: ['ignore', 'pipe', 'ignore'],
+    windowsHide: true,
+  });
+  if (result.status !== 0) return undefined;
+  const commonDir = result.stdout.trim();
+  return commonDir ? resolve(cwd, commonDir) : undefined;
+}
+
+/** The git top level of `cwd`, or `cwd` itself outside a repository. Mounting the top level keeps `git` working from a subdirectory. */
+function resolveGitToplevel(cwd: string): string {
+  const result = spawnSync('git', ['rev-parse', '--show-toplevel'], {
+    cwd,
+    encoding: 'utf8',
+    timeout: 5000,
+    stdio: ['ignore', 'pipe', 'ignore'],
+    windowsHide: true,
+  });
+  const toplevel = result.status === 0 ? result.stdout.trim() : '';
+  return toplevel ? resolve(cwd, toplevel) : cwd;
+}
+
+/**
+ * Workspace markers of `dirs` that lie outside `workspace`. getOmcRoot resolves the team state directory by walking up
+ * to the nearest marker; a marker above the mounted top level is invisible in the container, so the walk would pick
+ * another directory there. Mounting the same marker read-only at its own path keeps the resolution identical.
+ */
+function outsideWorkspaceMarkers(workspace: string, dirs: readonly string[]): string[] {
+  const markers = new Set<string>();
+  for (const dir of dirs) {
+    const anchor = findWorkspaceRoot(dir);
+    if (!anchor) continue;
+    const marker = resolve(anchor, WORKSPACE_MARKER);
+    if (!marker.startsWith(`${workspace}${sep}`)) markers.add(marker);
+  }
+  return [...markers];
+}
+
+/**
+ * Launch descriptor for a worker in a container. The descriptor binary is the runtime, and the
+ * provider runs inside the image under its contract name, so this descriptor pins no host provider path.
+ * The team start and scale-up validate the host provider binary and attest the runtime this descriptor pins (see
+ * hostLaunchBinary) before they call this, so the provider must also be installed on the host.
+ */
+function buildContainerWorkerLaunchDescriptor(
+  runtime: ContainerRuntime,
+  agentType: CliAgentType,
+  config: WorkerLaunchConfig,
+  appendedArgs: readonly string[],
+  env: NodeJS.ProcessEnv,
+): WorkerLaunchDescriptor {
+  validateTeamName(config.teamName);
+  const contract = getContract(agentType);
+  if (!/^[A-Za-z0-9._-]+$/.test(contract.binary)) {
+    throw new Error(`Invalid CLI binary name: ${contract.binary}`);
+  }
+  const containerConfig = readContainerTeamConfig(env);
+  const leaderCwd = config.leaderCwd;
+  if (!leaderCwd) {
+    throw new Error('team_container_unavailable: container workers need the leader directory');
+  }
+  const name = containerNameFor(config.teamName, config.workerName, leaderCwd);
+  const uid = process.getuid?.();
+  const gid = process.getgid?.();
+  if (uid === undefined || gid === undefined) {
+    throw new Error('team_container_unavailable: container workers need POSIX user and group ids');
+  }
+  const binary = resolveContainerRuntimeBinary(runtime);
+  assertContainerImageAvailable(binary, containerConfig.image);
+  const gitCommonDir = resolveGitCommonDir(config.cwd);
+  const workspace = resolveGitToplevel(config.cwd);
+  const args = buildContainerRunArgv({
+    name,
+    runtime,
+    image: containerConfig.image,
+    workspace,
+    workdir: config.cwd,
+    stateRoot: teamStateRoot(leaderCwd, config.teamName),
+    markers: outsideWorkspaceMarkers(workspace, [config.cwd, leaderCwd]),
+    ...(gitCommonDir ? { gitCommonDir } : {}),
+    envNames: containerConfig.envNames,
+    mounts: containerConfig.mounts,
+    maskGit: containerConfig.maskGit,
+    ...(containerConfig.network ? { network: containerConfig.network } : {}),
+    uid,
+    gid,
+    tty: !isPromptModeAgent(agentType),
+    providerArgv: [contract.binary, ...buildLaunchArgs(agentType, config), ...appendedArgs],
+  });
+  return validateWorkerLaunchDescriptor({
+    schema_version: 1,
+    provider: agentType,
+    model: config.model ?? null,
+    binary,
+    args,
+    ...(isBuiltinAgentType(agentType) ? {} : { provider_config_sha256: customProviderFingerprint(agentType) }),
+  });
+}
+
+/**
+ * Removes a worker's container by its deterministic name. Stopping the pane only stops the runtime
+ * client, so every teardown path calls this. A container that is already gone counts as removed.
+ */
+export function removeWorkerContainer(
+  descriptor: WorkerLaunchDescriptor,
+  teamName: string,
+  workerName: string,
+  leaderCwd: string,
+): void {
+  const name = containerNameFor(teamName, workerName, leaderCwd);
+  if (!containerRuntimeOfDescriptor(descriptor, name)) return;
+  const result = spawnSync(descriptor.binary, buildContainerRemoveArgv(name), {
+    encoding: 'utf8',
+    timeout: 30_000,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  if (result.status === 0) return;
+  if (!result.error && /no such container|no container with name or id/i.test(result.stderr)) return;
+  throw new Error(`team_container_remove_failed: ${name}`);
+}
+
+/**
+ * Launch descriptor for a worker. With OMC_TEAM_EXECUTION_BACKEND set to docker or podman the
+ * descriptor runs the provider in a container; otherwise it pins the host provider binary.
+ */
 export function buildValidatedWorkerLaunchDescriptor(
   agentType: CliAgentType,
   config: WorkerLaunchConfig,
   appendedArgs: readonly string[] = [],
+  env: NodeJS.ProcessEnv = process.env,
 ): WorkerLaunchDescriptor {
+  const backend = resolveExecutionBackend(env);
+  if (backend !== 'host') {
+    return buildContainerWorkerLaunchDescriptor(backend, agentType, config, appendedArgs, env);
+  }
   const [binary, ...args] = buildWorkerArgv(agentType, config);
   return validateWorkerLaunchDescriptor({
     schema_version: 1,
@@ -595,12 +779,17 @@ const WORKER_MODEL_ENV_ALLOWLIST = [
   'HERDR_BIN_PATH',
 ] as const;
 
-// The account session of the lead (the seven keys that provider-accounts-launch adds to its settings file, ANTHROPIC_BASE_URL is
-// in the shared list): a Claude worker of the account pool joins the same gateway session. The client token is a gateway token, not an account key.
 const CLAUDE_WORKER_ENV_ALLOWLIST = [
   'CLAUDE_CONFIG_DIR',
   'CLAUDE_SECURESTORAGE_CONFIG_DIR',
   'CLAUDE_CODE_EFFORT_LEVEL',
+] as const;
+
+// The account session of the lead (the keys that provider-accounts-launch adds to its settings file; ANTHROPIC_BASE_URL is in the shared list):
+// a Claude worker of the account pool joins the same gateway session. Only when the lead is that session (the pool marker): otherwise these
+// variables are the lead's own (a corporate proxy header, a state directory of its own) and stay with it. The client token is a gateway token,
+// not an account key.
+const ACCOUNT_SESSION_ENV_ALLOWLIST = [
   'ANTHROPIC_CUSTOM_HEADERS',
   'OMC_ACCOUNT_POOL',
   'OMC_ALLOW_LOOPBACK_PROXY_PORT',
@@ -648,6 +837,15 @@ export function getWorkerEnv(
       const value = env[key];
       if (typeof value === 'string' && value.length > 0) {
         workerEnv[key] = value;
+      }
+    }
+    // The account session list is iterated on its own, as a literal list: the env inventory scanner reads literal lists only.
+    if (env.OMC_ACCOUNT_POOL === 'anthropic') {
+      for (const key of ACCOUNT_SESSION_ENV_ALLOWLIST) {
+        const value = env[key];
+        if (typeof value === 'string' && value.length > 0) {
+          workerEnv[key] = value;
+        }
       }
     }
     // A lead started by the provider launcher has its config directory in OMC_CLAUDE_CONFIG_DIR: CLAUDE_CONFIG_DIR is scrubbed from its

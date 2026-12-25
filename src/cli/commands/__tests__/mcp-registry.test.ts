@@ -330,6 +330,29 @@ describe('omc mcp add', () => {
     expect(msvcrtArgv(cmdPass(line))).toEqual(['claude', ...args]);
   });
 
+  it('on Windows removes a project entry through COMSPEC with every argument quoted for cmd.exe', async () => {
+    const shell = join(root, 'fake-cmd');
+    writeFileSync(shell, `#!/bin/sh\nfor arg in "$@"; do printf '%s\\n' "$arg"; done >> '${callLog}'\necho '---' >> '${callLog}'\n`);
+    chmodSync(shell, 0o755);
+    vi.stubEnv('COMSPEC', shell);
+    const originalPlatform = process.platform;
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    const line = await removeMcpServer('project', 'acme-plain')
+      .finally(() => Object.defineProperty(process, 'platform', { value: originalPlatform }));
+
+    expect(line).toBe('Removed acme-plain from the Claude Code project scope.');
+    const [call] = claudeCalls();
+    expect(call.slice(0, 3)).toEqual(['/d', '/s', '/c']);
+    expect(msvcrtArgv(cmdPass(call[3]))).toEqual(['claude', 'mcp', 'remove', '--scope', 'project', 'acme-plain']);
+  });
+
+  it('stops a hung claude mcp remove at the timeout and tells the user to check claude mcp list, not that nothing was removed', async () => {
+    writeFileSync(join(root, 'bin', 'claude'), '#!/bin/sh\nexec sleep 5\n');
+    chmodSync(join(root, 'bin', 'claude'), 0o755);
+
+    await expect(removeMcpServer('project', 'acme-plain', 200)).rejects.toThrow('did not finish within 0.2 s; the removal may have completed, so check `claude mcp list`.');
+  });
+
   it('refuses a Windows command line that still carries a cmd.exe character, before cmd.exe starts', () => {
     expect(() => buildWindowsCmdLine('claude', ['mcp', 'add-json', 'a&b'])).toThrow('cannot carry the cmd.exe characters');
   });

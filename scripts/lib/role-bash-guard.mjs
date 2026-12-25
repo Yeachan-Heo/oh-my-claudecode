@@ -13,6 +13,7 @@ import process from 'node:process';
 import { splitSimpleCommands } from './bash-segments.mjs';
 import { parseGetopt, perlInPlaceFiles, sedInPlaceFiles, unwrapCommand } from './bash-write-targets.mjs';
 import { longOption } from './shell-wrappers.mjs';
+import { SANDBOX_TOOL_PATTERN, sandboxRuns } from './sandbox-guard.mjs';
 
 export const ROLE_BASH_GUARD_MODES = ['off', 'shadow', 'deny'];
 export const ROLE_BASH_GUARD_PROFILES = ['readonly', 'verify'];
@@ -299,24 +300,38 @@ const LSP_REPLACE_TOOL = /(^|__)lsp_replace_symbol$/;
 const LSP_RENAME_TOOL = /(^|__)lsp_rename$/;
 // The oc_path tool writes the file on set unless dryRun is true (a missing dryRun writes).
 const OC_PATH_TOOL = /(^|__)oc_path$/;
+// The offload_task tool writes its target when the task is generate. The guard does not know the kind of the task, so the read-only
+// profile refuses every call that names a target (a summary or a digest takes no target).
+const OFFLOAD_TOOL = /(^|__)offload_task$/;
 
 // Whether a profile judges a tool at all: Bash, Monitor and PowerShell always; the read-only profile also the file writers and the debug tool it refuses.
 export function roleGuardsTool(profile, toolName) {
-  if (toolName === 'Bash' || toolName === 'Monitor' || toolName === 'PowerShell') return true;
+  if (toolName === 'Bash' || toolName === 'Monitor' || toolName === 'PowerShell' || SANDBOX_TOOL_PATTERN.test(toolName)) return true;
   return profile === 'readonly' && (
     toolName === 'NotebookEdit' || toolName === 'MultiEdit' || /(^|__)ast_grep_replace$/.test(toolName)
     || BINARY_WRITE_TOOL.test(toolName) || LSP_REPLACE_TOOL.test(toolName) || LSP_RENAME_TOOL.test(toolName)
-    || OC_PATH_TOOL.test(toolName) || DEBUG_TOOL.test(toolName)
+    || OC_PATH_TOOL.test(toolName) || DEBUG_TOOL.test(toolName) || OFFLOAD_TOOL.test(toolName)
   );
 }
 
 // The verdict on one tool call of a role: { ok, reason }. Bash and Monitor run the command text under the profile. PowerShell is refused
 // in both profiles, because its text is not read. The read-only profile refuses the file writers, ast_grep_replace unless dryRun is true,
 // the binary tools that change the project or run code (binary_edit, binary_script), lsp_replace_symbol, lsp_rename with apply true,
-// oc_path set unless dryRun is true, and the debug actions that are not inspection.
+// oc_path set unless dryRun is true, the debug actions that are not inspection, and offload_task with a target (generate writes
+// the target).
 export function evaluateRoleToolCall(profile, toolName, toolInput) {
   if (toolName === 'Bash' || toolName === 'Monitor') {
     return evaluateRoleBash(typeof toolInput?.command === 'string' ? toolInput.command : '', profile);
+  }
+  if (SANDBOX_TOOL_PATTERN.test(toolName)) {
+    // The bash runs of a sandbox call are read under the profile. A python or node run is refused: the profile cannot read a program
+    // in those languages, and the sandbox guard checks only its imports.
+    for (const run of sandboxRuns(toolName, toolInput)) {
+      if (run.language !== 'bash') return refuse(`${toolName} runs ${run.language || 'code'}, which the role guard does not read`);
+      const verdict = evaluateRoleBash(run.code, profile);
+      if (!verdict.ok) return verdict;
+    }
+    return ALLOW;
   }
   if (toolName === 'PowerShell') return refuse('PowerShell commands are not read by the role guard');
   if (profile === 'readonly' && (toolName === 'NotebookEdit' || toolName === 'MultiEdit')) return refuse(`${toolName} writes files`);
@@ -333,6 +348,9 @@ export function evaluateRoleToolCall(profile, toolName, toolInput) {
   }
   if (profile === 'readonly' && OC_PATH_TOOL.test(toolName) && toolInput?.action === 'set' && toolInput?.dryRun !== true) {
     return refuse(`${toolName} set writes the file unless dryRun is true`);
+  }
+  if (profile === 'readonly' && OFFLOAD_TOOL.test(toolName) && toolInput?.target !== undefined && toolInput?.target !== null && toolInput?.target !== '') {
+    return refuse(`${toolName} with a target writes a file (generate)`);
   }
   return ALLOW;
 }

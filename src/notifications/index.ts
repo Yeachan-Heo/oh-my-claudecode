@@ -146,6 +146,8 @@ import {
   readPresence,
   type PresenceReading,
 } from "../lib/presence.js";
+import { isOffRecordEgress } from "../../scripts/lib/off-record-gate.mjs";
+import { isAdapterActivated, platformAdapter, platformAdapters } from "./platforms/registry.js";
 
 // session-idle is sent by a detached process whose stdio is ignored, so a skipped notification is written to the OMC state
 // directory: a console line would be lost there.
@@ -158,18 +160,19 @@ function logPresenceSkip(message: string): void {
     // The log is diagnostics only: a failed write must not change the notification outcome.
   }
 }
-import { isOffRecordEgress } from "../../scripts/lib/off-record-gate.mjs";
 
 /** Records a message this notification sent, so a reply to that message reaches the session that sent it. */
 async function registerReplyMessage(
   payload: NotificationPayload,
   platform: SessionMapping["platform"],
   messageId: string,
+  threadId?: string,
 ): Promise<void> {
   const { registerMessage } = await import("./session-registry.js");
   registerMessage({
     platform,
     messageId,
+    threadId,
     sessionId: payload.sessionId,
     tmuxPaneId: payload.tmuxPaneId ?? "",
     tmuxSessionName: payload.tmuxSession || "",
@@ -418,6 +421,7 @@ export async function notify(
       if (hookConfig?.enabled) {
         const platforms: NotificationPlatform[] = [
           "discord", "discord-bot", "telegram", "slack", "slack-bot", "feishu", "webhook",
+          ...platformAdapters().filter((adapter) => isAdapterActivated(adapter.id)).map((adapter) => adapter.id),
         ];
         const map = new Map<NotificationPlatform, string>();
         for (const platform of platforms) {
@@ -459,9 +463,9 @@ export async function notify(
           if (
             r.success &&
             r.messageId &&
-            (r.platform === "discord-bot" || r.platform === "telegram" || r.platform === "slack-bot" || r.platform === "feishu")
+            (r.platform === "discord-bot" || r.platform === "telegram" || r.platform === "slack-bot" || r.platform === "feishu" || platformAdapter(r.platform) !== undefined)
           ) {
-            await registerReplyMessage(payload, r.platform, r.messageId);
+            await registerReplyMessage(payload, r.platform, r.messageId, r.threadId);
           }
         }
       } catch {

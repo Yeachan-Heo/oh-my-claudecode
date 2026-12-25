@@ -3,6 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { wishesPath } from '../../scripts/lib/wishlist.mjs';
 import { attentionCommand, attentionReply } from '../cli/commands/attention.js';
 import {
   attentionCachePath,
@@ -15,7 +16,7 @@ import {
 } from '../features/attention/index.js';
 import { sendToPane } from '../features/rate-limit-wait/tmux-detector.js';
 import { renderAttention } from '../hud/elements/attention.js';
-import { resolveSessionStatePaths } from '../lib/worktree-paths.js';
+import { getOmcRoot, resolveSessionStatePaths } from '../lib/worktree-paths.js';
 import { loadAllMappings, type SessionMapping } from '../notifications/session-registry.js';
 import { ultragoalGoalsPath } from '../ultragoal/artifacts.js';
 
@@ -516,8 +517,8 @@ describe('omc attention switch and HUD cache', () => {
     const other = join(root, 'other');
     mkdirSync(other);
     execFileSync('git', ['init', '-q', other]);
-    writeAttentionCache({ host: 'ok', items: [item({ session_id: 'A' })] }, repo);
-    writeAttentionCache({ host: 'ok', items: [item({ session_id: 'B' })] }, other);
+    writeAttentionCache({ host: 'ok', items: [item({ session_id: 'A' })], wishes: [] }, repo);
+    writeAttentionCache({ host: 'ok', items: [item({ session_id: 'B' })], wishes: [] }, other);
 
     expect(readAttentionForHud(env, repo)?.items.map((entry) => entry.session_id)).toEqual(['A']);
     expect(readAttentionForHud(env, other)?.items.map((entry) => entry.session_id)).toEqual(['B']);
@@ -565,11 +566,37 @@ describe('omc attention switch and HUD cache', () => {
   });
 
   it('gives the HUD no cache once the cache is older than a minute', () => {
-    writeAttentionCache({ host: 'ok', items: [item({ session_id: 'OLD' })] }, repo, new Date(Date.now() - 120_000));
+    writeAttentionCache({ host: 'ok', items: [item({ session_id: 'OLD' })], wishes: [] }, repo, new Date(Date.now() - 120_000));
     expect(readAttentionForHud(env, repo)).toBeNull();
 
-    writeAttentionCache({ host: 'ok', items: [item({ session_id: 'NEW' })] }, repo);
+    writeAttentionCache({ host: 'ok', items: [item({ session_id: 'NEW' })], wishes: [] }, repo);
     expect(readAttentionForHud(env, repo)?.items.map((entry) => entry.session_id)).toEqual(['NEW']);
+  });
+});
+
+describe('omc attention: wish section', () => {
+  it('keeps the queue when the wish file cannot be read', async () => {
+    hostRows([{ sessionId: 'A', kind: 'interactive', status: 'waiting', waitingFor: 'permission prompt', cwd: repo }]);
+    mkdirSync(wishesPath(getOmcRoot(repo)), { recursive: true });
+
+    const result = await collectAttention({ cwd: repo, env: { ...env, OMC_WISHLIST: '1' } });
+
+    expect(result.items.map((entry) => entry.session_id)).toEqual(['A']);
+    expect(result.wishes).toEqual([]);
+  });
+});
+
+describe('HUD attention cache', () => {
+  it('reads a cache written before the wish section as having no wishes', () => {
+    mkdirSync(dirname(attentionCachePath(repo)), { recursive: true });
+    // generatedAt is the current time: the HUD shows no cache older than a minute
+    const written = { generatedAt: new Date().toISOString(), cwd: repo, host: 'ok', items: [] };
+    writeFileSync(attentionCachePath(repo), JSON.stringify(written));
+
+    const cache = readAttentionForHud({ OMC_ATTENTION: '1' } as NodeJS.ProcessEnv, repo);
+
+    expect(cache?.items).toEqual([]);
+    expect(cache?.wishes).toEqual([]);
   });
 });
 
@@ -580,6 +607,7 @@ describe('HUD attention element', () => {
       cwd: repo,
       host: 'ok',
       items: [item({ session_id: 's1', kind: 'permission' }), item({ session_id: 's2', kind: 'blocked', severity: 'medium' })],
+      wishes: [],
     });
 
     expect(line).toContain('ATTN 2');
@@ -588,6 +616,6 @@ describe('HUD attention element', () => {
 
   it('renders nothing without items', () => {
     expect(renderAttention(null)).toBeNull();
-    expect(renderAttention({ generatedAt: NOW, cwd: repo, host: 'ok', items: [] })).toBeNull();
+    expect(renderAttention({ generatedAt: NOW, cwd: repo, host: 'ok', items: [], wishes: [] })).toBeNull();
   });
 });

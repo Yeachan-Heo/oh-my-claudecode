@@ -69,6 +69,10 @@ export interface CustomNote {
   source: "manual" | "learned";
   category: string;
   content: string;
+  /** Set by the memory write guard when a write conflicts with this note */
+  conflicted?: boolean;
+  /** Ids of the memory items this note conflicts with */
+  conflict_with?: string[];
 }
 
 export interface ConfigPattern {
@@ -135,6 +139,10 @@ export interface UserDirective {
   unreadableRuns?: number;
   /** Corrections the user rejected. The offline tuner does not propose them again. */
   rejected?: string[];
+  /** Set by the memory write guard when a write conflicts with this directive */
+  conflicted?: boolean;
+  /** Ids of the memory items this directive conflicts with */
+  conflict_with?: string[];
 }
 
 export interface ProjectMemoryContext {

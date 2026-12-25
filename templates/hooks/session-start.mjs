@@ -1333,6 +1333,19 @@ ${notepadContext}
       }
     }
 
+    // Opt-in (OMC_WISHLIST=1): open wishes, a short summary; `omc wish list` shows them all.
+    if (process.env.OMC_WISHLIST === '1') {
+      try {
+        const { wishSummary } = await import(pathToFileURL(join(__dirname, 'lib', 'wishlist.mjs')).href);
+        const wishes = wishSummary(omcRoot);
+        if (wishes) messages.push(`<wishes-context>
+${wishes}
+</wishes-context>`);
+      } catch {
+        // An unreadable wish file adds nothing to the context.
+      }
+    }
+
     // Opt-in (OMC_WHATS_NEW_NOTICE=1): switches that wait for a decision.
     if (process.env.OMC_WHATS_NEW_NOTICE === '1') {
       try {

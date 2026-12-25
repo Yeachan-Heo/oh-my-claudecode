@@ -24,13 +24,23 @@ import { isModelOverlayEnabled, prepareOverlay, recordsSessionModel, resolveSess
 import { clearReadDedupSession, readDedupEnabled } from './lib/read-dedup.mjs';
 import { quotaHorizonNote } from './lib/quota-horizon.mjs';
 import { offRecordMarkedSync } from './lib/off-record-gate.mjs';
+import { ensureBaseline, hookIntegrityMode, integrityStateDir } from './lib/hook-integrity.mjs';
 import { repoMapStartBudgetChars, repoMapStartEnabled, repoMapStartTokens } from './lib/repo-map-config.mjs';
+import {
+  orderStableFirst,
+  readStartFingerprintRuns,
+  recordStartFingerprint,
+  startFingerprintPath,
+  stableSectionPredicate,
+} from './lib/start-fingerprint.mjs';
 import { escalationStartContext } from './lib/escalation-start.mjs';
 import { identity, pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } from './lib/cache-occupancy.mjs';
 import { SESSION_OWNER_PROBE_MS, claimSession, ownershipMode, resolveHostPid } from './lib/session-owner.mjs';
 import { loadContextText, loadEnvelope } from './lib/context-text-loader.mjs';
 import { presenceHintCheck } from './lib/presence-hint.mjs';
 import { changeWindowAdvisory } from './lib/change-window.mjs';
+import { referenceContextBlock, startReferenceSyncInBackground } from './lib/references.mjs';
+import { wishSummary } from './lib/wishlist.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
 import {
@@ -55,6 +65,7 @@ import { childEnv } from './lib/windows-search.mjs';
 import { shouldRegisterSkillCuratorSession, shouldSpawnSkillCuratorChild } from './lib/skill-curator-spawn.mjs';
 import { autoMemoryDir, projectMemoryRootOf, readSummary } from './lib/auto-memory-store.mjs';
 import { SEMANTIC_INDEX_BUILD_FLAG, startSemanticIndexBuild } from './lib/semantic-index-start.mjs';
+import { spendAlertMessage } from './lib/spend-alert.mjs';
 import { batchDeliver } from './lib/batch-deliver.mjs';
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
@@ -772,6 +783,29 @@ function projectMemoryFrameEnabled() {
   return ['1', 'true'].includes(String(process.env.OMC_PROJECT_MEMORY_FRAME ?? '').trim().toLowerCase());
 }
 
+// OMC_START_STABLE_FIRST: the predicate of the sections that held their hash for the last runs (scripts/lib/start-fingerprint.mjs),
+// or null when the switch is off and the order stays as it is.
+function startStableFirstPredicate(omcRoot) {
+  if (!['1', 'true'].includes(String(process.env.OMC_START_STABLE_FIRST ?? '').trim().toLowerCase())) return null;
+  try {
+    return stableSectionPredicate(readStartFingerprintRuns(startFingerprintPath(omcRoot)));
+  } catch {
+    return null;
+  }
+}
+
+// One fingerprint line for the sections that went out. It measures the context, so a failure never changes the output.
+// Off by default; OMC_START_FINGERPRINT=1 or true turns the recording on.
+function recordStartFingerprintSafely(omcRoot, sessionId, source, sections) {
+  if (sections.length === 0) return;
+  if (!['1', 'true'].includes(String(process.env.OMC_START_FINGERPRINT ?? '').trim().toLowerCase())) return;
+  try {
+    recordStartFingerprint(omcRoot, { sessionId, source, sections });
+  } catch {
+    // The fingerprint is a measurement only.
+  }
+}
+
 function getRuntimeBaseDir() {
   return process.env.CLAUDE_PLUGIN_ROOT || join(__dirname, '..');
 }
@@ -1149,14 +1183,21 @@ function formatUpdateNoticeForUser(updateInfo, options = {}) {
   return `[OMC UPDATE AVAILABLE] oh-my-claudecode v${latestVersion} is available (current: v${currentVersion}). ${action}`;
 }
 
-function buildSessionStartAdditionalContext(messages) {
+function buildSessionStartAdditionalContext(messages, isStable = null) {
   if (!Array.isArray(messages) || messages.length === 0) return '';
+  return selectSessionStartSections(messages, isStable).join('\n');
+}
 
+// The sections the context carries, in output order: selected by priority and budget, then, when isStable is given, the stable
+// ones first. The order is applied after the selection, so the set of sections is the same with or without it.
+function selectSessionStartSections(messages, isStable = null) {
+  if (!Array.isArray(messages) || messages.length === 0) return [];
   const sections = messages.map((message, index) => ({ index, message }));
   // Order of the SessionStart blocks that take part in the priority queue (one place; each step adds its own pattern here):
   // model routing override, autopilot restore, ralph loop restore, project memory, auto memory (OMC_AUTO_MEMORY=1),
   // session audit pointer, notepad priority context, pending tasks. The post-compaction restore is added before the queue.
   const priorityOrder = [
+    /<pending-question>/,
     /\[MODEL ROUTING OVERRIDE/,
     /\[AUTOPILOT MODE RESTORED\]/,
     /\[RALPH LOOP RESTORED\]/,
@@ -1219,7 +1260,7 @@ function buildSessionStartAdditionalContext(messages) {
     used += separator + message.length;
   }
 
-  return selected.join('\n');
+  return isStable ? orderStableFirst(selected, isStable) : selected;
 }
 
 // Extract OMC version from CLAUDE.md content
@@ -1877,6 +1918,21 @@ async function jevRetiredIntentAtSessionStart() {
 }
 
 /**
+ * Policy drift notice (dist/policy/session-drift.js). Loaded only when OMC_POLICY_SESSION_CHECK is 1: the notice names a
+ * configuration that differs from the accepted policy state. It goes to the user (systemMessage), not to the model.
+ * Any failure leaves session start unchanged.
+ */
+async function policyDriftAtSessionStart(directory) {
+  if (process.env.OMC_POLICY_SESSION_CHECK !== '1') return null;
+  try {
+    const { policyDriftNotice } = await import(pathToFileURL(join(__dirname, '..', 'dist', 'policy', 'session-drift.js')).href);
+    return policyDriftNotice(directory);
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Jev delivery guard (scripts/lib/jev-delivery-guard.mjs). Loaded only when OMC_JEV_GUARD is 1 or
  * true; records the session's baseline and returns a message when the pre-tool-enforcer timeout is
  * too short for Jev. Any failure leaves session start unchanged.
@@ -1967,12 +2023,6 @@ function batchCollectMessage(directory) {
   return runAbsorbedStep('batch', { directory }, BATCH_COLLECT_BUDGET_MS);
 }
 
-// Opt-in untrusted-data envelope (OMC_UNTRUSTED_ENVELOPE=1 or true), loaded in main(). Only the wiki index is framed: the project
-// memory has its own frame (OMC_PROJECT_MEMORY_FRAME) and the notepad is the user's own words.
-let envelopeText = null;
-// Messages that are left out whole when they do not fit the aggregate budget (see buildSessionStartAdditionalContext).
-const indivisibleMessages = new Set();
-
 // Finished media jobs (OMC_ENABLE_TOOLS=media) under one state root, as a start block. The notice is read in a child step, so it is
 // the same in the workspace and the no-workspace path. The caller marks the jobs delivered (commit) only once the notice is in its
 // final context. Without the media group nothing is forked and the result is null.
@@ -1992,6 +2042,11 @@ async function mediaStartBlock(stateRoot) {
   };
 }
 
+// Opt-in untrusted-data envelope (OMC_UNTRUSTED_ENVELOPE=1 or true), loaded in main(). Only the wiki index is framed: the project
+// memory has its own frame (OMC_PROJECT_MEMORY_FRAME) and the notepad is the user's own words.
+let envelopeText = null;
+// Messages that are left out whole when they do not fit the aggregate budget (see buildSessionStartAdditionalContext).
+const indivisibleMessages = new Set();
 // Workspace advisories absorbed from the standalone SessionStart hooks, in message order: the wiki index and the project memory
 // summary, then the run advisories and the change window line. The project memory rescan saves what the wiki index and the summary read, so both run after
 // it. The rescan is a child step with its own budget; the save is atomic (atomicWriteJson), so when the rescan is skipped or cut
@@ -2034,7 +2089,7 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
   if (wikiMessage && envelopeText) indivisibleMessages.add(wikiMessage);
   if (autoMemory && envelopeText) indivisibleMessages.add(autoMemory);
   const quota = quotaHorizonNote({ omcRoot, sessionId });
-  return { advisories: [wikiMessage, summary, autoMemory, quota?.text, escalation, ...(await runs), changeWindowAdvisory(directory)].filter(Boolean), tree, autoMemory, quota, repoMap, refreshOffNotice };
+  return { advisories: [wikiMessage, summary, autoMemory, quota?.text, escalation, ...(await runs), changeWindowAdvisory(directory), referencesMessage(directory)].filter(Boolean), tree, autoMemory, quota, repoMap, refreshOffNotice };
 }
 
 // npm root -g runs synchronously in the hook process: it gets at most the time left of the hook's own budget.
@@ -2130,6 +2185,18 @@ ${body}
   }
 }
 
+// The project references section (OMC_REFERENCES=1). It has no priorityOrder pattern, so it is cut first under the budget;
+// the clones it points at are fetched detached and never awaited here.
+function referencesMessage(directory) {
+  try {
+    startReferenceSyncInBackground(directory);
+    return referenceContextBlock(directory) || null;
+  } catch {
+    // References are additive only; never break session start.
+    return null;
+  }
+}
+
 // Notice that switches wait for a decision. dist/notifications/index.js exports an async wrapper that checks
 // OMC_WHATS_NEW_NOTICE before loading the whats-new feature, so the optional dependency graph stays lazy while the notice
 // is off. The env check comes first here too, so the module is not loaded while the notice is off. Importing the barrel does
@@ -2173,7 +2240,8 @@ function exitIfHandoverAbandoned() {
 }
 
 async function main() {
-  const sessionStartDeadline = Date.now() + SESSION_START_HOOK_TIMEOUT_MS;
+  // The runner kills the hook at its inner budget (SESSION_START_INNER_MS), not at the hooks.json limit, so the deadline follows it.
+  const sessionStartDeadline = Date.now() + Math.max(0, SESSION_START_INNER_MS - performance.now());
   try {
     contextText = await loadContextText();
     envelopeText = await loadEnvelope();
@@ -2220,6 +2288,16 @@ async function main() {
       const unscopedOmcRoot = process.env.OMC_STATE_DIR
         ? resolve(process.env.OMC_STATE_DIR, 'non-git')
         : join(homedir(), '.omc');
+      // Session recovery record (OMC_RECOVER=1) outside a workspace: only the home-scoped root above is touched here. Written before
+      // the occupancy probe below, which can run out of its deadline and stop the hook.
+      const noWorkspaceSessionId = data.session_id || data.sessionId || '';
+      let recover = null;
+      try {
+        recover = await import(pathToFileURL(join(__dirname, 'lib', 'session-recover.mjs')).href);
+        recover.recordSessionForRecovery({ omcRoot: unscopedOmcRoot, directory: rawDirectory, data, sessionId: noWorkspaceSessionId });
+      } catch {
+        // Recovery records are advisory: never break session start on a write error.
+      }
       try {
         resolveSessionPluginOccupancy(sessionStartDeadline);
         await purgeLegacyToolFailureState(unscopedOmcRoot);
@@ -2227,11 +2305,23 @@ async function main() {
       } catch {
         // Legacy-state cleanup is best-effort on the no-workspace fast path.
       }
-      refreshUpdateCacheInBackground();
+      // The pending question (OMC_RECOVER=1) is read after the probe: pendingQuestionBlock removes the saved copy,
+      // and the probe can stop the hook.
+      let outsidePendingBlock = '';
+      try {
+        const pending = data.source === 'resume' && noWorkspaceSessionId
+          ? recover.pendingQuestionBlock(unscopedOmcRoot, noWorkspaceSessionId)
+          : null;
+        if (pending) outsidePendingBlock = `<session-restore>\n\n${pending}\n\n</session-restore>\n\n---\n`;
+      } catch {
+        // The pending question is advisory: a read error never breaks session start.
+      }
+      // An off-record session sends nothing: the marker is read once, for this path's session id, before any registry request.
+      const noWorkspaceOffRecord = offRecordMarkedSync(noWorkspaceSessionId);
+      if (!noWorkspaceOffRecord) refreshUpdateCacheInBackground();
       runSkillCuratorInBackground(data.source, data.session_id || data.sessionId || '');
       // Unchanged-file read placeholder (OMC_READ_DEDUP=1): the records of this session sit under the root the hooks resolve for its cwd,
       // which is not the workspace root of the branch below. Clear that root, for the same sources as the workspace path.
-      const noWorkspaceSessionId = data.session_id || data.sessionId || '';
       if (readDedupEnabled() && noWorkspaceSessionId && ['compact', 'clear', 'resume', 'fork'].includes(data.source)) {
         await clearReadDedupSession(rawDirectory, noWorkspaceSessionId);
       }
@@ -2244,12 +2334,21 @@ async function main() {
       const advisories = await absorbedAdvisoryMessages({ directory: rawDirectory }, data.session_id || data.sessionId || '');
       // Finished media jobs live under the state root the media tool writes to, the one the workspace path resolves.
       const mediaBlock = isTopLevelSession(data) && mediaGroupEnabled() ? await mediaStartBlock(await resolveOmcStateRoot(rawDirectory)) : null;
-      const beforeMedia = [compaction.context ? cleanBlock(compaction.context) : '', ...advisories].filter(Boolean);
-      const afterMedia = [await whatsNewNoticeMessage()].filter(Boolean);
+      const beforeMedia = [outsidePendingBlock, compaction.context ? cleanBlock(compaction.context) : '', ...advisories].filter(Boolean);
+      // The project references do not need a workspace: their clones are started here too (OMC_REFERENCES=1).
+      const afterMedia = [await whatsNewNoticeMessage(), referencesMessage(rawDirectory)].filter(Boolean);
       // The media notice is delivered only when it fits the final context, as in the workspace path.
       const mediaDelivered = mediaBlock ? fitStartBlocks([...beforeMedia, ...afterMedia], [mediaBlock], resolveSessionStartContextBudget()) : [];
-      const additionalContext = buildSessionStartAdditionalContext([...beforeMedia, ...mediaDelivered, ...afterMedia]);
+      const noWorkspaceSections = [...beforeMedia, ...mediaDelivered, ...afterMedia];
+      const noWorkspaceIsStable = startStableFirstPredicate(unscopedOmcRoot);
+      const additionalContext = buildSessionStartAdditionalContext(noWorkspaceSections, noWorkspaceIsStable);
       if (mediaDelivered.length > 0) commitDeliveredStartBlocks([mediaBlock], mediaDelivered, additionalContext);
+      recordStartFingerprintSafely(
+        unscopedOmcRoot,
+        data.session_id || data.sessionId || '',
+        `no-workspace:${data.source || 'unknown'}`,
+        selectSessionStartSections(noWorkspaceSections, noWorkspaceIsStable),
+      );
       if (additionalContext || noWorkspaceMessage) {
         console.log(JSON.stringify({
           continue: true,
@@ -2264,7 +2363,24 @@ async function main() {
     // The bridge writes under the state root of this directory, so it reports only for a workspace anchor (validateCwd above).
     if (process.env.OMC_HERDR_BRIDGE === '1') await import('./lib/herdr-bridge.mjs').then((m) => m.reportHerdrHook('SessionStart', data), () => {});
     const sessionId = data.session_id || data.sessionId || '';
+    // Read once for this SessionStart: an off-record session starts none of the sends below (index build, update checks, star check, crash relay, notification, reply listener).
+    const offRecord = offRecordMarkedSync(sessionId);
     const omcRoot = await resolveOmcStateRoot(directory);
+    // Retention of the full-text indexes (scripts/lib/fts-store.mjs): loaded only when an index exists; a failure leaves session start unchanged.
+    if (existsSync(join(omcRoot, 'state', 'fts'))) {
+      try {
+        const { pruneFtsStores } = await import(pathToFileURL(join(__dirname, 'lib', 'fts-store.mjs')).href);
+        pruneFtsStores(omcRoot);
+      } catch {
+        // Retention is advisory: session start goes on.
+      }
+    }
+    // Hook integrity (OMC_HOOK_INTEGRITY): store the baseline of this plugin version when none exists or the version changed. The baseline
+    // lives in integrityStateDir() (OMC_STATE_DIR, else ~/.omc), so it does not depend on the project.
+    if (hookIntegrityMode(process.env)) {
+      try { ensureBaseline(dirname(__dirname), integrityStateDir()); } catch { /* fail-open: a missing baseline is reported by verify */ }
+    }
+    const isStable = startStableFirstPredicate(omcRoot);
     await purgeLegacyToolFailureState(omcRoot);
     deferToolFailureCleanupStabilization(omcRoot);
     runSkillCuratorInBackground(data.source, sessionId);
@@ -2273,12 +2389,19 @@ async function main() {
     if (readDedupEnabled() && sessionId && ['compact', 'clear', 'resume', 'fork'].includes(data.source)) {
       await clearReadDedupSession(directory, sessionId);
     }
+    // Session recovery record (OMC_RECOVER=1): where the session runs, so `omc recover` can resume it after a restart.
+    try {
+      const recover = await import(pathToFileURL(join(__dirname, 'lib', 'session-recover.mjs')).href);
+      recover.recordSessionForRecovery({ omcRoot, directory, data, sessionId });
+    } catch {
+      // Recovery records are advisory: never break session start on a write error.
+    }
     startAutoMemoryInBackground(directory, sessionId);
     // Changed files of the semantic index, in a detached child. Starts nothing unless OMC_SEMANTIC_INDEX=1. An
     // off-record session sends nothing to the embedding provider.
-    if (!offRecordMarkedSync(sessionId)) startSemanticIndexBuild(directory, { script: __filename });
+    if (!offRecord) startSemanticIndexBuild(directory, { script: __filename });
     // Nor does it start a tuner run: the run sends session transcripts to a model.
-    if (!offRecordMarkedSync(sessionId)) await startTunerInBackground(directory, sessionId);
+    if (!offRecord) await startTunerInBackground(directory, sessionId);
     let messages = [];
     const userMessages = [];
     let pendingRestore = null;
@@ -2317,6 +2440,9 @@ async function main() {
       }
     }
 
+    // The pending question's place among the messages. Its text is read after the occupancy probe below (see there).
+    const pendingQuestionSlot = messages.length;
+
     // Jev compaction (opt-in point `compaction`): move the hooks module's records to
     // compaction.jsonl; after a compaction that used the built-in summary, add the work-state registry.
     const compaction = await jevCompactionAfterSessionStart(data, () => join(omcRoot, 'state', 'jev'), omcRoot);
@@ -2334,6 +2460,17 @@ async function main() {
           messages.push(block);
         }
       } catch { /* advisory: a pointer that cannot be read or consumed does not cost the other session-start context */ }
+    }
+    // Pointers to the outputs that the compaction removed from the context (OMC_COMPRESS_POINTERS=1): the newest saved outputs
+    // of this session, each with its output_fetch call. Advisory: session start goes on without them.
+    if (process.env.OMC_COMPRESS_POINTERS === '1' && process.env.OMC_OUTPUT_INDEX === '1' && data.source === 'compact' && sessionId) {
+      try {
+        const { compressPointerBlock } = await import(pathToFileURL(join(__dirname, 'lib', 'compress-pointers.mjs')).href);
+        const pointers = compressPointerBlock(omcRoot, sessionId);
+        if (pointers) messages.push(`<session-restore>\n\n${cleanBlock(pointers)}\n\n</session-restore>\n\n---\n`);
+      } catch {
+        // The pointers are advisory.
+      }
     }
     // Opt-in task list (OMC_TASK_LIST=1): after a compaction or a resume the open tasks of this agent go back into the context, once.
     let listLineAdded = (compaction.context || '').includes('Open tasks: ');
@@ -2371,8 +2508,17 @@ async function main() {
     if (guardMessage) userMessages.push(cleanBlock(guardMessage));
     const retiredIntent = await jevRetiredIntentAtSessionStart();
     if (retiredIntent) userMessages.push(retiredIntent);
+    // Policy drift notice (OMC_POLICY_SESSION_CHECK=1): the configuration differs from the accepted policy state.
+    const policyDrift = await policyDriftAtSessionStart(directory);
+    if (policyDrift) userMessages.push(policyDrift);
+
     const retiredPreflight = retiredAgentPreflightNotice();
     if (retiredPreflight) userMessages.push(retiredPreflight);
+    // Token spend over an alert limit (OMC_SPEND_ALERT_TOKENS_*). Advisory: a failed read drops only this message.
+    try {
+      const spendAlert = spendAlertMessage(omcRoot, Date.now());
+      if (spendAlert !== null) userMessages.push(spendAlert);
+    } catch { /* the spend alert is advisory */ }
 
     // On-request handoff (opt-in OMC_HANDOFF=1): a clear in the same host process injects the handoff file the session recorded.
     // The block is fitted after the other messages, and claimed only once the final context carries it (see below).
@@ -2406,6 +2552,16 @@ async function main() {
     // the plugin-root branch below, consumed by the stale-cache GC scan below.
     let occupancyResolution = null;
     writeSessionStartedMarker(omcRoot, directory, sessionId, data.transcript_path);
+    // Public boundary rules snapshot (OMC_PUBLIC_BOUNDARY_LOCK=1): the rules this session starts with. A missing snapshot
+    // makes the PreToolUse guard refuse sends, so a failure here never blocks the session start.
+    if (process.env.OMC_PUBLIC_BOUNDARY_LOCK === '1') {
+      try {
+        const { snapshotPublicBoundaryRules } = await import(pathToFileURL(join(__dirname, 'lib', 'public-boundary.mjs')).href);
+        // A compact or resume start of the same session keeps the snapshot it already has: a rules change does not get in that way.
+        const keepExisting = data.source === 'compact' || data.source === 'resume';
+        await snapshotPublicBoundaryRules({ directory, sessionId, configPath: join(getClaudeConfigDir(), '.omc-config.json'), keepExisting });
+      } catch { /* non-fatal: the guard refuses sends until a snapshot exists */ }
+    }
     if (process.env.CLAUDE_PLUGIN_ROOT) {
       // Issue #3995: resolve plugin-cache occupancy ONCE per session start.
       // The win32 batched identity host (the only PowerShell spawn on this
@@ -2425,6 +2581,17 @@ async function main() {
         claimSession(sessionId, hostPid, startIdentity);
       }
     } catch { /* ownership is advisory: session start goes on */ }
+    // Pending AskUserQuestion (OMC_RECOVER=1): a resumed session gets back the question it had open, once. Read after the probe:
+    // pendingQuestionBlock removes the saved copy, and the probe can stop the hook before the text reaches the context.
+    if (data.source === 'resume' && sessionId) {
+      try {
+        const { pendingQuestionBlock } = await import(pathToFileURL(join(__dirname, 'lib', 'session-recover.mjs')).href);
+        const pendingBlock = pendingQuestionBlock(omcRoot, sessionId);
+        if (pendingBlock) messages.splice(pendingQuestionSlot, 0, `<session-restore>\n\n${pendingBlock}\n\n</session-restore>\n\n---\n`);
+      } catch {
+        // The pending question is advisory: a read error never breaks session start.
+      }
+    }
     reconcileAbandonedSessionStarts(omcRoot, sessionId);
     reconcileSessionEndJobsInBackground(getRuntimeBaseDir(), directory);
     // Opt-in tool pruning (OMC_TOOLPRUNE=apply): after the project has been quiet, its unused tools go to permissions.deny.
@@ -2450,8 +2617,8 @@ async function main() {
       messages.push(`<session-restore>\n\n${cleanBlock(driftMsg)}\n\n</session-restore>\n\n---\n`);
     }
 
-    // Check npm registry for available updates (with 24h cache)
-    const updateNotice = await runUpdateChecks();
+    // Check npm registry for available updates (with 24h cache). An off-record session makes no registry request.
+    const updateNotice = offRecord ? null : await runUpdateChecks();
     if (updateNotice) userMessages.push(cleanBlock(updateNotice));
 
     // Star request (opt-in, default off): one line per install, at the startup of a top-level session with a workspace.
@@ -2461,7 +2628,7 @@ async function main() {
       const starConfig = readJsonFile(join(configDir, '.omc-config.json'));
       if (starConfig?.starReminder === true && data.source === 'startup' && isTopLevelSession(data)) {
         const starState = readStarReminderState();
-        if (starReminderNeedsCheck(starState, Date.now())) checkStarReminderInBackground();
+        if (!offRecord && starReminderNeedsCheck(starState, Date.now())) checkStarReminderInBackground();
         if (starState.starred === false && !starState.shownAt) {
           starReminderLine = STAR_REMINDER_MESSAGE;
           userMessages.push(starReminderLine);
@@ -2481,7 +2648,7 @@ async function main() {
       try {
         // Sends the unsent crash signatures to the configured Sentry project, in a detached process (no DSN: nothing starts).
         // An off-record session starts no send; the signatures stay for a later session.
-        if (!offRecordMarkedSync(sessionId)) {
+        if (!offRecord) {
           const { startCrashRelayInBackground } = await import(pathToFileURL(join(__dirname, 'lib', 'crash-relay.mjs')).href);
           startCrashRelayInBackground();
         }
@@ -2657,6 +2824,24 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
       }
     }
 
+    // Open wishes (OMC_WISHLIST=1): a short summary; `omc wish list` shows them all.
+    if (process.env.OMC_WISHLIST === '1') {
+      try {
+        const wishes = wishSummary(omcRoot);
+        if (wishes) {
+          const framed = envelopeText ? envelopeText.untrustedEnvelopeAround(wishes, 'transcript-text') : wishes;
+          const wishesMessage = `<wishes-context>
+${framed}
+</wishes-context>`;
+          // An untrusted-data envelope is never cut by the budget, as the wiki and auto-memory envelopes are not.
+          if (envelopeText) indivisibleMessages.add(wishesMessage);
+          messages.push(wishesMessage);
+        }
+      } catch {
+        // an unreadable wish file adds nothing to the context
+      }
+    }
+
     // Cleanup old plugin cache versions (keep latest 2, symlink the rest)
     // Instead of deleting old versions, replace them with symlinks to the latest.
     // This prevents "Cannot find module" errors for sessions started before a
@@ -2793,7 +2978,8 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     // foreground hook's stdout JSON protocol or stderr CI checks.
     try {
       const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
-      if (pluginRoot) {
+      // An off-record session sends no notification and starts no reply listener.
+      if (pluginRoot && !offRecord) {
         dispatchSessionStartNotificationInBackground(pluginRoot, {
           sessionId,
           projectPath: directory,
@@ -2817,7 +3003,7 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
 
     let additionalContext = '';
     if (pendingRestore && pendingRestoreMessage) {
-      additionalContext = buildSessionStartAdditionalContext(messages);
+      additionalContext = buildSessionStartAdditionalContext(messages, isStable);
       if (additionalContext.includes(pendingRestoreMessage)) {
         let markerStatus = null;
         const waitCell = new Int32Array(new SharedArrayBuffer(4));
@@ -2842,7 +3028,7 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
           const refreshedMessages = messages.map((message) => (
             message === pendingRestoreMessage ? refreshedMessage : message
           ));
-          const refreshedContext = buildSessionStartAdditionalContext(refreshedMessages);
+          const refreshedContext = buildSessionStartAdditionalContext(refreshedMessages, isStable);
           if (!refreshedContext.includes(refreshedMessage)) break;
           pendingRestore = {
             ...refreshed,
@@ -2855,16 +3041,16 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
         }
         if (!markerStatus) {
           messages = messages.filter((message) => message !== pendingRestoreMessage);
-          additionalContext = buildSessionStartAdditionalContext(messages);
+          additionalContext = buildSessionStartAdditionalContext(messages, isStable);
         }
       } else {
         // The complete restore sentinel did not fit the aggregate budget;
         // do not commit a replay marker for context that was not delivered.
         messages = messages.filter((message) => message !== pendingRestoreMessage);
-        additionalContext = buildSessionStartAdditionalContext(messages);
+        additionalContext = buildSessionStartAdditionalContext(messages, isStable);
       }
     } else if (messages.length > 0) {
-      additionalContext = buildSessionStartAdditionalContext(messages);
+      additionalContext = buildSessionStartAdditionalContext(messages, isStable);
     }
 
     // The handoff block is fitted before the advisories, so the advisories never take its place.
@@ -2873,7 +3059,7 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
       : [];
     if (handoffDelivered.length > 0) {
       messages = [...messages, ...handoffDelivered];
-      additionalContext = buildSessionStartAdditionalContext(messages);
+      additionalContext = buildSessionStartAdditionalContext(messages, isStable);
     }
 
     // Plan reminder (opt-in OMC_PLAN_REMINDER=1, scripts/lib/plan-reminder.mjs): on startup and clear, the project's latest plan
@@ -2890,7 +3076,7 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     const planDelivered = planClaim ? fitStartBlocks(messages, [planClaim], resolveSessionStartContextBudget()) : [];
     if (planDelivered.length > 0) {
       messages = [...messages, ...planDelivered];
-      additionalContext = buildSessionStartAdditionalContext(messages);
+      additionalContext = buildSessionStartAdditionalContext(messages, isStable);
     }
 
     // model-overlay: the block for the session model is fitted after the handoff block and committed with the other
@@ -2912,7 +3098,7 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     const overlayDelivered = overlayBlock ? fitStartBlocks(messages, [overlayBlock], resolveSessionStartContextBudget()) : [];
     if (overlayDelivered.length > 0) {
       messages = [...messages, ...overlayDelivered];
-      additionalContext = buildSessionStartAdditionalContext(messages);
+      additionalContext = buildSessionStartAdditionalContext(messages, isStable);
     }
     // end model-overlay
 
@@ -2933,7 +3119,7 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
       const fittedBlocks = [pendingRestoreMessage, ...handoffDelivered, ...planDelivered].filter((block) => block && messages.includes(block));
       const fittingWith = (texts) => {
         const candidate = [...messages, ...texts];
-        const candidateContext = buildSessionStartAdditionalContext(candidate);
+        const candidateContext = buildSessionStartAdditionalContext(candidate, isStable);
         return fittedBlocks.every((block) => candidateContext.includes(block)) ? { messages: candidate, additionalContext: candidateContext } : null;
       };
       const kept = fittingWith(advisories) ?? fittingWith(advisories.filter((advisory) => advisory !== autoMemory));
@@ -2964,7 +3150,7 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
       : [];
     if (registersDelivered.length > 0) {
       messages = [...messages, ...registersDelivered];
-      additionalContext = buildSessionStartAdditionalContext(messages);
+      additionalContext = buildSessionStartAdditionalContext(messages, isStable);
     }
 
     // The map is cut to the room the context has left, at a whole line, and is kept only when a definition fits.
@@ -2985,9 +3171,11 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     const treeDelivered = tree ? fitStartBlocks(messages, [tree], sessionStartBudgetFor(messages)) : [];
     if (treeDelivered.length > 0) {
       messages = [...messages, ...treeDelivered];
-      additionalContext = buildSessionStartAdditionalContext(messages);
     }
 
+    // The printed context and the fingerprint come from one selection, so the fingerprint records the order that was printed.
+    const finalSections = selectSessionStartSections(messages, isStable);
+    additionalContext = finalSections.join('\n');
     // The quota packet is recorded as sent only when the final context carries it: a packet cut by the start budget goes out again.
     if (quota && additionalContext.includes(quota.text)) quota.commit();
 
@@ -3008,6 +3196,8 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     if (auditBlock && additionalContext.includes(auditBlock.block)) {
       try { auditBlock.commit(); } catch { /* the pointer repeats next start if it cannot be marked consumed */ }
     }
+
+    recordStartFingerprintSafely(omcRoot, sessionId, data.source || null, finalSections);
 
     if (messages.length > 0 || userMessages.length > 0) {
       const output = {

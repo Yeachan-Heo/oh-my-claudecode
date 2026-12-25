@@ -1922,8 +1922,7 @@ async function main() {
       console.log(JSON.stringify(settledBlockOutput(endGate)));
       return;
     }
-
-    // Research gate (OMC_RESEARCH_GATE=1): the last check, after every mode and the finalize gate, so an open research run keeps the session
+    // Research gate (OMC_RESEARCH_GATE=1): the last check, after every mode, so an open research run keeps the session
     // from ending. Not run on the re-entry of a continuation (stop_hook_active): one block per turn. The module is loaded
     // only with the switch on; a failed load releases the Stop.
     let researchGate = null;
@@ -1940,10 +1939,13 @@ async function main() {
       return;
     }
 
-    // No blocking needed. A finalize or research release keeps its system message.
-    const messages = [endGate?.systemMessage, researchGate?.decision === "release" ? researchGate.systemMessage : undefined].filter(Boolean);
-    const release = { continue: true, suppressOutput: true };
-    console.log(JSON.stringify(messages.length ? { ...release, systemMessage: messages.join("\n") } : release));
+    // No blocking needed. A finalize release keeps its system message.
+    const release = endGate ?? { continue: true, suppressOutput: true };
+    const systemMessage = [
+      release.systemMessage,
+      researchGate?.decision === "release" ? researchGate.systemMessage : undefined,
+    ].filter(Boolean).join("\n");
+    console.log(JSON.stringify(systemMessage ? { ...release, systemMessage } : release));
   } catch (error) {
     // On any error, allow stop rather than blocking forever
     // CRITICAL: Use process.stdout.write instead of console.log to avoid

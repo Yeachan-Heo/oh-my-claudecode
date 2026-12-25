@@ -9,7 +9,40 @@ export const PROVIDER_BINARIES = {
   grok: 'grok',
   cursor: 'cursor-agent',
   muse: 'muse',
+  copilot: 'copilot',
 };
+
+// Strip Claude session markers so provider advisors do not detect or inherit the active Claude Code session.
+const CLAUDE_SESSION_STRIPPED_ENV_VARS = new Set([
+  'CLAUDECODE',
+  'CLAUDE_SESSION_ID',
+  'CLAUDECODE_SESSION_ID',
+  'CLAUDE_CODE_ENTRYPOINT',
+]);
+const CODEX_STRIPPED_ENV_VARS = new Set(['RUST_LOG', 'RUST_BACKTRACE', 'RUST_LIB_BACKTRACE']);
+
+/** The environment a provider CLI runs with: the caller's environment without the session markers. */
+export function buildProviderEnv(provider, env = process.env) {
+  const strippedEnvVars = provider === 'codex'
+    ? new Set([...CLAUDE_SESSION_STRIPPED_ENV_VARS, ...CODEX_STRIPPED_ENV_VARS])
+    : CLAUDE_SESSION_STRIPPED_ENV_VARS;
+
+  return Object.fromEntries(
+    Object.entries(env).filter(([key]) => !strippedEnvVars.has(key)),
+  );
+}
+
+/**
+ * Model for `omc ask copilot`: OMC_EXTERNAL_MODELS_DEFAULT_COPILOT_MODEL first, then
+ * OMC_COPILOT_DEFAULT_MODEL, the same order the team worker defaults use. Undefined when neither is set.
+ */
+export function resolveCopilotModel(env = process.env) {
+  for (const key of ['OMC_EXTERNAL_MODELS_DEFAULT_COPILOT_MODEL', 'OMC_COPILOT_DEFAULT_MODEL']) {
+    const value = env[key]?.trim();
+    if (value) return value;
+  }
+  return undefined;
+}
 
 /**
  * Build CLI args for a given provider.
@@ -25,8 +58,10 @@ export const PROVIDER_BINARIES = {
  * - cursor: `cursor-agent --print --force --trust --sandbox disabled <prompt>`
  * - muse: `muse exec --prompt-file <file> --approval-mode never --user-input-auto-resolve`
  *   (headless; preserves Muse's configured sandbox behavior)
+ * - copilot: `copilot -p <prompt> --no-ask-user`, or `copilot --no-ask-user` with the prompt on stdin, plus `--model <model>`
+ *   when a model is set (GitHub Copilot CLI programmatic mode; no read-only mode)
  */
-export function buildProviderArgs(provider, prompt, { pipePromptViaStdin = false, promptFile, readOnly = false } = {}) {
+export function buildProviderArgs(provider, prompt, { pipePromptViaStdin = false, promptFile, readOnly = false, model } = {}) {
   if (provider === 'codex') {
     if (readOnly) {
       return ['exec', '--sandbox', 'read-only', pipePromptViaStdin ? '-' : prompt];
@@ -52,6 +87,12 @@ export function buildProviderArgs(provider, prompt, { pipePromptViaStdin = false
   }
   if (provider === 'muse') {
     return ['exec', '--prompt-file', promptFile, '--approval-mode', 'never', '--user-input-auto-resolve'];
+  }
+  if (provider === 'copilot') {
+    // Copilot CLI programmatic mode. --no-ask-user stops it from waiting for input. With pipePromptViaStdin the prompt arrives on
+    // stdin (the documented `echo "..." | copilot`), so the prompt text never reaches argv.
+    const args = pipePromptViaStdin ? ['--no-ask-user'] : ['-p', prompt, '--no-ask-user'];
+    return model ? [...args, '--model', model] : args;
   }
   if (provider === 'cursor') {
     // Cursor Agent's print mode takes the prompt as a positional arg. Keep stdin
@@ -99,26 +140,14 @@ export function shouldPipePromptViaStdin(provider, prompt) {
     return prompt.includes('\n') || prompt.length > 500 || /^\s*-/.test(prompt);
   }
 
+  // copilot on Windows: the prompt goes on stdin, as the Copilot CLI documents (`echo "..." | copilot`). Through cmd.exe the prompt
+  // text would be split at spaces, and its & | < > " characters and newlines would be interpreted.
+  if (provider === 'copilot') {
+    return SHOULD_USE_WINDOWS_SHELL;
+  }
+
   // grok and muse (prompt file), cursor-agent (interactive stdin), and any other
   // provider never pipe the prompt.
+
   return false;
-}
-
-// Strip Claude session markers so provider advisors do not detect or inherit the active Claude Code session.
-const CLAUDE_SESSION_STRIPPED_ENV_VARS = new Set([
-  'CLAUDECODE',
-  'CLAUDE_SESSION_ID',
-  'CLAUDECODE_SESSION_ID',
-  'CLAUDE_CODE_ENTRYPOINT',
-]);
-const CODEX_STRIPPED_ENV_VARS = new Set(['RUST_LOG', 'RUST_BACKTRACE', 'RUST_LIB_BACKTRACE']);
-
-export function buildProviderEnv(provider, env = process.env) {
-  const strippedEnvVars = provider === 'codex'
-    ? new Set([...CLAUDE_SESSION_STRIPPED_ENV_VARS, ...CODEX_STRIPPED_ENV_VARS])
-    : CLAUDE_SESSION_STRIPPED_ENV_VARS;
-
-  return Object.fromEntries(
-    Object.entries(env).filter(([key]) => !strippedEnvVars.has(key)),
-  );
 }

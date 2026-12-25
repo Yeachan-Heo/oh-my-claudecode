@@ -16,6 +16,7 @@ import { readStdin } from './lib/stdin.mjs';
 import { createRequire } from 'module';
 import { loadContextText, loadEnvelope } from './lib/context-text-loader.mjs';
 import { undeliveredParts } from './lib/hook-context-dedup.mjs';
+import { promptPointerBlock } from './lib/code-pointers.mjs';
 import { isNoRecallPrompt, offRecordSwitchOn } from './lib/off-record-gate.mjs';
 
 const skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map(token => token.trim());
@@ -283,13 +284,15 @@ async function main() {
     let data = {};
     try { data = JSON.parse(input) ?? {}; } catch { /* ignore parse errors */ }
 
-    // One additionalContext: the top-of-mind block first, then the learned skills and the media context. The host caps
-    // the field, so the block gets the room that the other two leave.
+    // One additionalContext: the top-of-mind block first, then the learned skills, the code pointers and the media
+    // context. The host caps the field, so the block gets the room that the others leave.
     const learned = await learnedSkillsContext(data).catch(() => '');
     const learnedUsed = learned ? learned.length + CONTEXT_SEPARATOR.length : 0;
     const topReserved = topOfMindOn ? TOP_OF_MIND_RESERVE_CHARS + CONTEXT_SEPARATOR.length : 0;
     const media = (mediaOn ? await mediaContextOf(data, CONTEXT_CHARS - learnedUsed - topReserved) : null) || '';
-    const rest = [learned, media].filter(Boolean).join(CONTEXT_SEPARATOR);
+    // The code-pointers block (OMC_CODE_POINTERS=1) follows the skill descriptors in the same additionalContext.
+    const pointers = data.prompt ? await promptPointerBlock(data.cwd || process.cwd(), data.prompt) : '';
+    const rest = [learned, pointers, media].filter(Boolean).join(CONTEXT_SEPARATOR);
     const topOfMind = topOfMindOn
       ? await topOfMindContextFor(data, rest ? rest.length + CONTEXT_SEPARATOR.length : 0)
       : '';
@@ -298,6 +301,7 @@ async function main() {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
       return;
     }
+
     console.log(JSON.stringify({
       continue: true,
       hookSpecificOutput: {

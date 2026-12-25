@@ -41,6 +41,7 @@ are summarized once per upstream source here rather than file-by-file.
 | `how` skill | idea | pstack how | one read-only architectural exploration/explanation pass; present the delegate's explanation with only light edits |
 | `correct` skill | idea | pstack correct | repeated-mistake elimination ladder (lint > type > runtime > script > text) |
 | `blast-radius` skill | idea | pstack blast-radius | dependents mapping and classification with executed proof |
+| `brainstorm` skill | text port (MIT) | [claude-octopus](https://github.com/nyldn/claude-octopus) skill-thought-partner | four breakthrough techniques, session phases and export structure, re-expressed in OMC's words |
 | `architect` skill | idea | pstack architect | parallel design exploration with accepted-deviations register |
 | `figure-it-out` skill | idea | pstack figure-it-out | bespoke playbook designer, stored under `.omc/playbooks/` |
 | `show-me-your-work` skill | idea | pstack show-me-your-work | TSV decision trail with formula-cell guard |
@@ -67,6 +68,7 @@ are summarized once per upstream source here rather than file-by-file.
 | `ketchup-video` skill | idea | pstack ketchup-video | session catch-up as a short subtitled slide video |
 | `what-did-i-get-done` skill | idea | pstack what-did-i-get-done | authored-commit summaries grouped by theme |
 | `owner-goals` skill | port (Apache-2.0) | claude-mem owner-goals export and request-progress | owner-typed prompt export with provenance check; quote-checked goal store; request ledger with progress bands |
+| `project-journey` skill | port (Apache-2.0) | claude-mem timeline-report, weekly-digests and 2026 skills | project history report, weekly chapters and local year review built from commits and owner sessions |
 | `fix-ci` skill | idea | pstack fix-ci | real/flaky/environmental CI failure classification |
 | `fix-merge-conflicts` skill | idea | pstack fix-merge-conflicts | both-intent-preserving non-interactive resolution |
 | `get-pr-comments` skill | idea | pstack get-pr-comments | review-thread dedupe and fix/dismiss/ask triage |
@@ -76,9 +78,13 @@ are summarized once per upstream source here rather than file-by-file.
 | `hook-author` skill | idea | crush | hook authoring and debugging through a gate script on a sample event; own text and probe, no text or code ported |
 | `standup` skill | text | [claude-mem](https://github.com/thedotmack/claude-mem) standup (Apache-2.0) | ported `standup.mjs` shared-file room, locking, worktree and PR listing; room location, lock takeover and watch removal differ from the source |
 | `video-pipeline` skill | text | [hermes-agent](https://github.com/NousResearch/hermes-agent) `optional-skills/creative/kanban-video-orchestrator` (MIT, Copyright (c) 2025 Nous Research) | role library, intake questions and monitoring text adapted; the tracker, profiles and tool names replaced with `omc team`, its task API and Claude Code tools |
+| `pr-reviewers` skill | mechanism | loopx issue-fix reviewer-recommendation and reviewer-request protocols (Apache-2.0) | CODEOWNERS common subset, reason codes, weights, one-reviewer rule and comment fallback, reimplemented in `scripts/reviewer-plan.mjs` |
 | `api-design` skill | text | cline `sdk/examples/plugins/agents-squad/skills/api-design.md` (Apache-2.0) | seven API review sections, adapted to list violations only |
 | `string-review` skill | text | gemini-cli `.gemini/skills/string-reviewer/SKILL.md` (Apache-2.0) | string checklist and result format, adapted to OMC places and GLOSSARY.md |
 | `refine` skill and `skills/refine/references/rubrics.json` | text | [claude-octopus](https://github.com/nyldn/claude-octopus) `config/refinement-rubrics.md` (MIT, Copyright (c) 2026 nyldn; licence text in `skills/refine/references/LICENSE-claude-octopus.txt`) | rubric profiles, weights, 0-4 scale, criterion minimum 3 and target 95; PRD categories only, from `commands/prd-score.md` (MIT); its sub-checks are not used |
+| `issue-create` skill | mechanism | gemini-cli `github-issue-creator` skill (Apache-2.0), `.gemini/skills/github-issue-creator/SKILL.md` | template-first drafting, temporary body file with `--body-file`; the maintainer-only label and form-body handling are changed for OMC, and creation waits for the user's agreement |
+| `effort-estimate` skill | mechanism | gemini-cli triage-worker `effort` skill (Apache-2.0), `tools/caretaker-agent/cloudrun/triage-worker/.gemini/skills/effort/SKILL.md` | JSON result, the one-day, two-to-three-day and three-day level bounds, and the never-SMALL rule for intermittent bugs; the level categories are rewritten for OMC in `skills/effort-estimate/references/effort-levels.md` |
+| `pr-reviewers` domain ranking | mechanism | cline `find-pr-reviewers` workflow (Apache-2.0), `.clinerules/workflows/find-pr-reviewers.md` | domain expertise from related files, line blame of changed lines, exclusion of the current user; reimplemented in `scripts/reviewer-plan.mjs` |
 | `ai-slop-cleaner` branch-delta focus | idea | pstack deslop | cleanup surface defaults to the slop the branch itself introduced |
 | `src/features/watch-pr/policy.ts` | mechanism | pstack watch-pr | gate ordering, mergeability-unknown wait, no-checks confirmation window; pure reimplementation |
 | `src/features/verification-ledger/ledger.ts` | mechanism | pstack orch ledger | verdict vocabulary, append-only TSV shape, formula-cell guard |

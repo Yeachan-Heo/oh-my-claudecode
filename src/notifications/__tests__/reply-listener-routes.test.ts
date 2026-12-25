@@ -1,10 +1,13 @@
 import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from "vitest";
-import { mkdirSync, readFileSync } from "fs";
+import { mkdirSync, readFileSync, rmSync } from "fs";
 import { join } from "path";
 import { hostname } from "os";
 import { request as httpsRequest } from "https";
 import type { EventEmitter } from "events";
-import { parseReplyRoutes, type InboundMessage } from "../inbound-router.js";
+import { parseReplyRoutes, type InboundMessage, type RouteMatch } from "../inbound-router.js";
+import { registerMessage } from "../session-registry.js";
+import type { ReplyRoute } from "../types.js";
+import { ingressQueuePath } from "../channel-state.js";
 import {
   createMinimalDaemonEnv,
   deliverRoutedMessages,
@@ -12,11 +15,12 @@ import {
   pollDiscord,
   resetBotIdentitiesForTests,
   pollTelegram,
+  routeDisposition,
+  RateLimiter,
   routeInbound,
   type ReplyListenerDaemonConfig,
   type ReplyListenerState,
 } from "../reply-listener.js";
-import { registerMessage } from "../session-registry.js";
 import { sendToPane } from "../../features/rate-limit-wait/tmux-detector.js";
 import { tmuxExec } from "../../cli/tmux-utils.js";
 
@@ -73,11 +77,75 @@ vi.mock("../../cli/tmux-utils.js", async (importOriginal) => ({
   tmuxExec: vi.fn(() => ""),
 }));
 
+describe("routeDisposition: a message accepted into a route names its pane, and a session only for a session route", () => {
+  let previousRegistryDir: string | undefined;
+  beforeEach(() => {
+    // Read per test, not when the describe is defined: the file's beforeAll sets the sandbox override after that.
+    previousRegistryDir = process.env.OMC_TEST_REGISTRY_DIR;
+    mkdirSync(sandbox.root, { recursive: true });
+    process.env.OMC_TEST_REGISTRY_DIR = sandbox.root;
+  });
+  afterEach(() => {
+    if (previousRegistryDir === undefined) delete process.env.OMC_TEST_REGISTRY_DIR;
+    else process.env.OMC_TEST_REGISTRY_DIR = previousRegistryDir;
+  });
+
+  const match = (target: { session?: string; pane?: string }, paneId: string): RouteMatch & { paneId: string } => ({
+    route: {
+      platform: "telegram",
+      chat: "123",
+      target,
+      scope: "chat",
+      allowFrom: [],
+      activation: "always",
+      mentionPatterns: [],
+      historyLimit: 50,
+      maxInjectChars: 4000,
+    } as ReplyRoute,
+    key: "telegram:123",
+    paneId,
+  });
+
+  it("names the session of a session route and its pane", () => {
+    expect(routeDisposition(match({ session: "s-route-1" }, "%31"))).toEqual({ accepted: true, sessionId: "s-route-1", paneId: "%31" });
+  });
+
+  it("names no session for a pane route whose pane the registry does not know", () => {
+    expect(routeDisposition(match({ pane: "%32" }, "%32"))).toEqual({ accepted: true, sessionId: undefined, paneId: "%32" });
+  });
+
+  it("names no session for a pane route even when the registry holds an entry for its pane", () => {
+    registerMessage({
+      platform: "telegram",
+      messageId: "m-route-33",
+      sessionId: "s-route-33",
+      tmuxPaneId: "%33",
+      tmuxSessionName: "",
+      event: "session-idle",
+      createdAt: new Date().toISOString(),
+    });
+    const disposition = routeDisposition(match({ pane: "%33" }, "%33"));
+    expect(disposition).toEqual({ accepted: true, sessionId: undefined, paneId: "%33" });
+    expect(disposition.sessionId).toBeUndefined();
+  });
+});
+
 const ROUTES = parseReplyRoutes([
   { platform: "telegram", chat: "123", target: { pane: "%7" }, allowFrom: ["42"], activation: "always" },
 ]);
 
-const rateLimiter = { canProceed: () => true } as unknown as Parameters<typeof pollTelegram>[2];
+const rateLimiter = { canProceed: () => true, hasCapacity: () => true, record: () => {} } as unknown as Parameters<typeof pollTelegram>[2];
+
+describe("RateLimiter", () => {
+  it("takes no slot on hasCapacity, so a check whose message fails to queue keeps the slot", () => {
+    const limiter = new RateLimiter(2);
+    for (let i = 0; i < 10; i++) expect(limiter.hasCapacity()).toBe(true);
+    limiter.record();
+    limiter.record();
+    expect(limiter.hasCapacity()).toBe(false);
+    expect(limiter.canProceed()).toBe(false);
+  });
+});
 
 function daemonConfig(): ReplyListenerDaemonConfig {
   return {
@@ -760,5 +828,48 @@ describe("chat routes on Slack", () => {
     await deliverRoutedMessages(config, state, rateLimiter);
 
     expect(sendToPane).not.toHaveBeenCalled();
+  });
+});
+
+describe("the Telegram offset with the ingress queue on", () => {
+  beforeEach(() => {
+    process.env.OMC_CHANNELS_OPS = "1";
+  });
+
+  afterEach(() => {
+    delete process.env.OMC_CHANNELS_OPS;
+  });
+
+  it("does not advance the offset when the reply cannot be queued", async () => {
+    registerMessage({
+      platform: "telegram",
+      messageId: "500",
+      sessionId: "s1",
+      tmuxPaneId: "%7",
+      tmuxSessionName: "main",
+      event: "session-idle",
+      createdAt: new Date().toISOString(),
+    });
+    // A directory where the queue file belongs makes the queue fail to open, so the enqueue throws
+    mkdirSync(ingressQueuePath(), { recursive: true });
+    telegram.updates.push({
+      update_id: 9,
+      message: {
+        message_id: 501,
+        chat: { id: -1 },
+        from: { id: 42, username: "user42" },
+        text: "yes",
+        reply_to_message: { message_id: 500 },
+      },
+    });
+    const state = daemonState();
+
+    try {
+      await pollTelegram(daemonConfig(), state, rateLimiter);
+      expect(state.telegramLastUpdateId).toBeNull();
+      expect(state.errors).toBe(1);
+    } finally {
+      rmSync(ingressQueuePath(), { recursive: true, force: true });
+    }
   });
 });

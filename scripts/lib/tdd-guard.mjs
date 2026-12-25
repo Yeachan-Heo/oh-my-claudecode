@@ -163,14 +163,6 @@ export function bashWriteRels(command, cwd, { contentOnly = false } = {}) {
   return rels;
 }
 
-/** The built-in detection: a test file, or a test directory or a path under one (relative path, '/' separated). */
-function isBuiltinTestPath(rel) {
-  const parts = rel.split('/');
-  const name = parts[parts.length - 1];
-  if (parts.some((part) => TEST_DIRS.has(part) || TEST_PROJECT_DIR.test(part))) return true;
-  return TEST_FILE_PATTERNS.some((pattern) => pattern.test(name));
-}
-
 // The hardening keeps every path a command names, the metadata changes too: chmod, touch and the other metadata commands change the guard files as well.
 const hardeningJudge = { ...anyPathJudge, keep: () => true };
 
@@ -207,15 +199,16 @@ export function absoluteWriteTargets(toolName, data, cwd) {
     if (typeof command !== 'string' || command.trim() === '') return [];
     return bashWriteTargets(tokenizeBash(command), { cwd, judge: hardeningJudge }).filter((t) => !t.unread).map((t) => ({ what: t.what, path: t.path }));
   }
-  // A patch call also names the files of its patch headers, resolved against the root the patch writer uses.
+  // A patch call also names the files of its patch headers, an edit_file call those of its sections, resolved against the root the patch writer uses.
   const patch = TDD_PATCH_WRITE_TOOLS.has(bareToolName(toolName));
   const root = patch ? patchWriterRoot(cwd) : cwd;
   const targets = [];
   for (const input of [data?.tool_input, data?.toolInput]) {
     if (input === null || typeof input !== 'object' || Array.isArray(input)) continue;
-    for (const value of [...WRITE_PATH_FIELDS.map((field) => input[field]), ...(patch ? patchTargetsOf(input) : [])]) {
+    for (const value of [...WRITE_PATH_FIELDS.map((field) => input[field]), ...(patch ? patchTargetsOf(input) : []), ...editPaths(toolName, input)]) {
       if (typeof value === 'string' && value.trim() !== '') targets.push({ what: toolName, path: resolve(root, value) });
     }
+    for (const value of patchTargetsOf(input)) targets.push({ what: toolName, path: resolve(patchWriterRoot(cwd), value) });
   }
   return targets;
 }
@@ -272,7 +265,7 @@ function globMayNameGuard(path, rulesRoot, stateRoot) {
 
 // The rules of the guard: <rules root>/tdd-guard/rules.json (the rules root: resolveTddRulesRoot), read by every decision. A field the file
 // has replaces the default field of the same name. testPaths, ignore: globs over the path relative to the project ('/' separated; `*` is one segment, `**` any number).
-// While testPaths holds every default glob, the built-in detection (isBuiltinTestPath) applies too: it also knows Tests/, androidTest/,
+// While testPaths holds every default glob, the built-in detection (isDefaultTestPath) applies too: it also knows Tests/, androidTest/,
 // *.Tests project directories, FooTest.java and the other JVM, .NET, PHP and Swift names, conftest.py and the test setup files.
 // sourceExt: the extensions of the guarded source files.
 export const DEFAULT_TDD_RULES = Object.freeze({
@@ -324,9 +317,20 @@ function compiledRules(rules) {
   return { ...rules, testRes: rules.testPaths.map(globToRegExp), ignoreRes: rules.ignore.map(globToRegExp), exts: new Set(rules.sourceExt) };
 }
 
-/** A test file: the path (relative, '/' separated) matches a testPaths glob, or the built-in detection while testPaths keeps every default glob. */
+// The default test rules: they also match what globs cannot say (FooTests.java, MyApp.Tests/).
+function isDefaultTestPath(rel) {
+  const parts = rel.split('/');
+  const name = parts[parts.length - 1];
+  if (parts.some((part) => TEST_DIRS.has(part) || TEST_PROJECT_DIR.test(part))) return true;
+  return TEST_FILE_PATTERNS.some((pattern) => pattern.test(name));
+}
+
+/** A test file: the path (relative, '/' separated) matches a testPaths glob. With the default list the built-in names and
+ * directories decide, a test directory itself included. */
 export function isTestPath(rel, rules = DEFAULT_TDD_RULES) {
-  if (DEFAULT_TDD_RULES.testPaths.every((glob) => rules.testPaths.includes(glob)) && isBuiltinTestPath(rel)) return true;
+  if (rules.testPaths.join('\n') === DEFAULT_TDD_RULES.testPaths.join('\n')) return isDefaultTestPath(rel);
+  // A list that keeps every default glob and adds its own keeps the built-in names (FooTests.java, MyApp.Tests/) as well.
+  if (DEFAULT_TDD_RULES.testPaths.every((glob) => rules.testPaths.includes(glob)) && isDefaultTestPath(rel)) return true;
   return compiledRules(rules).testRes.some((re) => re.test(rel));
 }
 
@@ -348,11 +352,14 @@ function isDirectoryPath(path) {
 
 /** True when the rules refuse a write to `rel` (relative to `root`): a source file (isGuardedSource), or a write of an ast-grep or LSP
  * tool to a directory or a pattern (the built-in writers and the patch group name files). A pattern (`src/**`, `src/*.Core`) and a path without an extension are refused; a path with an extension is refused only when
- * it is a directory on disk (`src/MyApp.Core`), checked with statSync. Test files and test directories are not guarded. */
+ * it is a directory on disk (`src/MyApp.Core`), checked with statSync. Test files, test directories and the directories that an ignore or
+ * testPaths glob names are not guarded. */
 export function isGuardedWrite(toolName, rel, root, rules = DEFAULT_TDD_RULES) {
   if (isGuardedSource(rel, rules)) return true;
   if (TDD_WRITE_TOOLS.has(toolName) || TDD_PATCH_WRITE_TOOLS.has(bareToolName(toolName))) return false;
-  if (rel.split('/').includes('.omc') || isTestPath(rel, rules)) return false;
+  // A directory named by a glob (gen/**, tests/**) is matched with its trailing slash, as the glob names the files under it.
+  const dir = `${rel}/`;
+  if (rel.split('/').includes('.omc') || isTestPath(rel, rules) || isTestPath(dir, rules) || compiledRules(rules).ignoreRes.some((re) => re.test(dir))) return false;
   const name = basename(rel);
   if (name.includes('*') || extname(name) === '') return true;
   return isDirectoryPath(join(root, rel));
@@ -1318,8 +1325,9 @@ export function recordTddFields(path, fields) {
 }
 
 /** The rule that the model check (tdd-model-guard.mjs) applies, the text of instructions.md by default. */
-export const DEFAULT_TDD_INSTRUCTIONS =
-  '1. An edit needs a red test run after the last test edit: the failing test for this change has been seen to fail.\n';
+export const DEFAULT_TDD_INSTRUCTIONS = [
+  '1. A source change must follow a red run of the failing test for this change: DENY when the test state says no red test run came after the last test edit.',
+].join('\n') + '\n';
 
 /** The rules of the model check from <rules root>/tdd-guard/instructions.md, or null when the file is absent or empty. */
 export function readTddInstructions(rulesRoot) {

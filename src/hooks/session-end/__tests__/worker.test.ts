@@ -82,6 +82,7 @@ import { AFK_INCLUDE_USER_SETTINGS_ENV, executeSpawnNext } from '../spawn-next.j
 import { getGlobalOmcStateRoot } from '../../../utils/paths.js';
 import { readSessionEndPresence } from '../../../lib/presence.js';
 import { getNotificationConfig } from '../../../notifications/config.js';
+import { setOffRecord } from '../../../../scripts/lib/off-record-gate.mjs';
 
 const directories: string[] = [];
 let previousHome: string | undefined;
@@ -445,6 +446,15 @@ describe('SessionEnd durable worker', () => {
     expect(takeSessionEndDiscoveryPage(directory, 1)).toEqual([]);
   });
 
+  it('forwards the chat adapter switches and their settings to the worker, not other variables', () => {
+    vi.stubEnv('OMC_NTFY', '1');
+    vi.stubEnv('OMC_NTFY_TOPIC', 'alerts');
+    vi.stubEnv('OMC_NTFY_TOKEN', 'ntfy-secret');
+    vi.stubEnv('OMC_UNRELATED_SETTING', 'not-forwarded');
+    expect(workerEnvironment()).toMatchObject({ OMC_NTFY: '1', OMC_NTFY_TOPIC: 'alerts', OMC_NTFY_TOKEN: 'ntfy-secret' });
+    expect(workerEnvironment()).not.toHaveProperty('OMC_UNRELATED_SETTING');
+  });
+
   it('persists only bounded original OpenClaw routing and clears it from worker ambient environments', () => {
     const directory = project();
     vi.stubEnv('OMC_OPENCLAW_CONFIG', '/tmp/original-session.json');
@@ -652,6 +662,27 @@ describe('SessionEnd durable worker', () => {
     expect(getNotificationConfig).toHaveBeenCalledWith('at-desk');
   });
 
+  it('reads no presence for an off-record session, so the notification actions have no reading to take', async () => {
+    vi.stubEnv('OMC_PRESENCE_GATE', '1');
+    vi.stubEnv('OMC_PRESENCE_SKIP_EVENTS', 'session-end');
+    vi.stubEnv('OMC_PRESENCE_PROFILE_ACTIVE', 'at-desk');
+    vi.stubEnv('OMC_PRESENCE_PROFILE_AWAY', 'away-profile');
+    vi.stubEnv('OMC_NOTIFY_PROFILE', '');
+    vi.stubEnv('OMC_OFF_RECORD', '1');
+    const directory = project();
+    vi.stubEnv('OMC_JEV_LOG_DIR', join(directory, 'jev-logs'));
+    const sessionId = 'presence-off-record';
+    expect(prepareCoreManifest(directory, sessionId, { initialTeamNames: [] })).not.toBeNull();
+    expect(sealCoreManifest(directory, sessionId)).not.toBeNull();
+    expect(sealWikiManifest(directory, sessionId)).not.toBeNull();
+    expect(setOffRecord({ sessionId, offRecord: true })).toBe(true);
+
+    await processSessionEndWorker({ directory, sessionId });
+
+    expect(readSessionEndPresence).not.toHaveBeenCalled();
+    expect(readSessionEndJob(directory, sessionId)?.presence).toBeUndefined();
+  });
+
   it('reads no presence and chooses no profile while the presence switches are off', async () => {
     vi.stubEnv('OMC_PRESENCE_GATE', '');
     vi.stubEnv('OMC_PRESENCE_PROFILE_ACTIVE', '');
@@ -736,6 +767,11 @@ describe('SessionEnd durable worker', () => {
 
       expect(env.OMC_HOME).toBe(omcHome);
       expect(childRoot).toBe(parentRoot);
+    });
+
+    it('passes the secrets helper switch so a detached worker sees it', () => {
+      vi.stubEnv('OMC_SECRETS_HELPER', '1');
+      expect(workerEnvironment()).toHaveProperty('OMC_SECRETS_HELPER', '1');
     });
 
     it('drops unrelated env vars that are not in the allow-list', () => {
