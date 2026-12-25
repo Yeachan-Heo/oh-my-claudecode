@@ -1,6 +1,8 @@
 import type { WorkerLaunchDescriptor } from './types.js';
 import type { ExternalModelsDefaults } from '../shared/types.js';
-export type CliAgentType = 'claude' | 'codex' | 'gemini' | 'cursor' | 'grok' | 'antigravity';
+import { type BuiltinAgentType, type CustomProviderName } from './providers.js';
+import { type ContainerRuntime } from './container-launch.js';
+export type CliAgentType = BuiltinAgentType | CustomProviderName;
 export interface CliAgentContract {
     agentType: CliAgentType;
     binary: string;
@@ -18,6 +20,11 @@ export interface WorkerLaunchConfig {
     model?: string;
     reasoningEffort?: string;
     cwd: string;
+    /**
+     * The leader's project directory. A container launch needs it: it names the container and locates
+     * the team state root that the container mounts. Outside a container launch it is unused.
+     */
+    leaderCwd?: string;
     extraFlags?: string[];
     /**
      * Optional pre-validated absolute CLI binary path.
@@ -42,8 +49,15 @@ declare function getTrustedPrefixes(): string[];
 declare function isTrustedPrefix(resolvedPath: string): boolean;
 /** @deprecated Backward-compat shim; non-interactive shells should generally skip RC files. */
 export declare function shouldLoadShellRc(): boolean;
+/** Options of resolveCliBinaryPath; the defaults are the checks every other caller relies on. */
+export interface CliBinaryOptions {
+    /** The characters a name may have. The name goes to `where` or `which` as one argument, never to a shell. */
+    namePattern?: RegExp;
+    /** Warn when the resolved path is outside the trusted locations. Defaults to true. */
+    warnNonStandard?: boolean;
+}
 /** Resolve a CLI binary on PATH, reject untrusted locations, and cache the result. */
-export declare function resolveCliBinaryPath(binary: string): string;
+export declare function resolveCliBinaryPath(binary: string, options?: CliBinaryOptions): string;
 /** Clear the resolved CLI path cache so the next resolution re-probes PATH. */
 export declare function clearResolvedPathCache(): void;
 /** @deprecated Backward-compat shim retained for API compatibility. */
@@ -69,9 +83,26 @@ export declare function validateCliAvailable(agentType: CliAgentType): void;
 export declare function resolveValidatedBinaryPath(agentType: CliAgentType): string;
 export declare function buildLaunchArgs(agentType: CliAgentType, config: WorkerLaunchConfig): string[];
 export declare function buildWorkerArgv(agentType: CliAgentType, config: WorkerLaunchConfig): string[];
+/**
+ * The host file a worker pane runs and attests: the container runtime when workers run in containers (the pane executes
+ * it and the provider runs inside the image), otherwise the provider binary.
+ */
+export declare function hostLaunchBinary(providerBinary: string, env?: NodeJS.ProcessEnv): string;
 export declare function validateWorkerLaunchDescriptor(value: unknown): WorkerLaunchDescriptor;
-export declare function buildValidatedWorkerLaunchDescriptor(agentType: CliAgentType, config: WorkerLaunchConfig, appendedArgs?: readonly string[]): WorkerLaunchDescriptor;
+/** Host binary of a container runtime; a container launch pins this path. */
+export declare function resolveContainerRuntimeBinary(runtime: ContainerRuntime): string;
+/**
+ * Removes a worker's container by its deterministic name. Stopping the pane only stops the runtime
+ * client, so every teardown path calls this. A container that is already gone counts as removed.
+ */
+export declare function removeWorkerContainer(descriptor: WorkerLaunchDescriptor, teamName: string, workerName: string, leaderCwd: string): void;
+/**
+ * Launch descriptor for a worker. With OMC_TEAM_EXECUTION_BACKEND set to docker or podman the
+ * descriptor runs the provider in a container; otherwise it pins the host provider binary.
+ */
+export declare function buildValidatedWorkerLaunchDescriptor(agentType: CliAgentType, config: WorkerLaunchConfig, appendedArgs?: readonly string[], env?: NodeJS.ProcessEnv): WorkerLaunchDescriptor;
 export declare function buildWorkerCommand(agentType: CliAgentType, config: WorkerLaunchConfig): string;
+export declare function withPrFlowEnv(env: NodeJS.ProcessEnv, prFlowBaseBranch: string | undefined): NodeJS.ProcessEnv;
 export declare function getWorkerEnv(teamName: string, workerName: string, agentType: CliAgentType, env?: NodeJS.ProcessEnv, role?: string): Record<string, string>;
 export declare function parseCliOutput(agentType: CliAgentType, rawOutput: string): string;
 /**

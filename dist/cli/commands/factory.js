@@ -23,6 +23,7 @@ import { join, resolve } from 'path';
 import { INTAKE_ROUTE_TABLE, startListener, stopListener } from '../../factory/listener.js';
 import { readChainStatus } from '../../factory/status.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { loadSecretsHelper, secretsEnvironment } from '../../notifications/secrets-helper.js';
 function renderChainStatus(status) {
     const lines = [];
     lines.push(`链状态 ${status.directory}`);
@@ -53,7 +54,9 @@ export function factoryCommand() {
         .requiredOption('--repo <names>', 'repository whitelist, comma-separated owner/name')
         .option('--cwd <dir>', 'repository whose .omc state root the daemon writes to', process.cwd())
         .action((options) => {
-        const secret = process.env.OMC_FACTORY_HMAC_SECRET;
+        // The listener is long-lived: the helper gets its configured timeout, not the 1 s hook budget. The first call decides.
+        loadSecretsHelper(Number.POSITIVE_INFINITY);
+        const secret = secretsEnvironment().OMC_FACTORY_HMAC_SECRET;
         if (!secret) {
             console.error(chalk.red('refused: no HMAC secret. Set OMC_FACTORY_HMAC_SECRET.'));
             process.exitCode = 1;

@@ -7,7 +7,7 @@
  * wins and the project entry is skipped.
  */
 
-import { closeSync, fstatSync, lstatSync, readSync, realpathSync, statSync, unwatchFile, watchFile, type Stats } from 'fs';
+import { closeSync, fstatSync, lstatSync, readSync, realpathSync, type Stats, statSync, unwatchFile, watchFile } from 'fs';
 import { isIPv6 } from 'net';
 import { basename, dirname, isAbsolute, join, resolve } from 'path';
 import { z } from 'zod';
@@ -25,6 +25,7 @@ import {
 
 // A registry file is small; reading stops after MAX_REGISTRY_BYTES + 1 bytes.
 export const MAX_REGISTRY_BYTES = 64 * 1024;
+const WATCH_INTERVAL_MS = 2000;
 
 const NAME_MESSAGE = 'name must be 1 to 64 characters: letters, digits, "_" or "-"';
 const ADDRESS_MESSAGE =
@@ -33,7 +34,6 @@ const USER_MESSAGE = 'user has the same form as host';
 const PORT_MESSAGE = 'port must be an integer from 1 to 65535';
 const KEY_MESSAGE = 'key must be an absolute path to an existing file';
 const ROOT_MESSAGE = 'root must be an absolute path of at most 4096 characters, without a NUL character';
-const WATCH_INTERVAL_MS = 2000;
 
 export const sshHostScopeSchema = z.enum(['user', 'project']);
 export type SshHostScope = z.infer<typeof sshHostScopeSchema>;
@@ -116,7 +116,8 @@ export function bareSshHost(host: string): string {
  */
 export function sshTargetArgs(entry: SshHostEntry, knownHostsFile?: string): string[] {
   const args = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=yes'];
-  if (knownHostsFile !== undefined) args.push('-o', `UserKnownHostsFile=${knownHostsFile}`);
+  // ssh splits an option value at spaces unless it is quoted; inside the quotes a backslash and a quote are escaped.
+  if (knownHostsFile !== undefined) args.push('-o', `UserKnownHostsFile="${knownHostsFile.replace(/[\\"]/g, '\\$&')}"`);
   if (entry.port !== undefined) args.push('-p', String(entry.port));
   if (entry.key !== undefined) args.push('-i', entry.key);
   const host = bareSshHost(entry.host);

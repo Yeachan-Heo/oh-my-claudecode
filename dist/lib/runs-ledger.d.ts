@@ -21,6 +21,8 @@ export interface RunLedgerEntry {
     event: 'start' | 'end';
     outcome?: 'running' | 'completed' | 'failed' | 'cancelled';
     closeoutWritten?: boolean;
+    /** Seconds since the epoch at which the machine booted; set on start edges (session recovery compares it). */
+    bootTime?: number;
 }
 export declare function isWatchedRunMode(modeName: string): modeName is WatchedRunMode;
 /** True when the mode's notepad gained a write after the run started. */

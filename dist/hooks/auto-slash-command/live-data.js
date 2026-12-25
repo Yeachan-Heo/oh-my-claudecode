@@ -26,6 +26,7 @@ const MAX_ONCE_COMMANDS = 500;
 // Pre-compiled regex patterns for performance
 const LIVE_DATA_LINE_PATTERN = /^\s*!(.+)/;
 const CODE_BLOCK_FENCE_PATTERN = /^\s*(`{3,}|~{3,})/;
+const CODE_BLOCK_CLOSING_FENCE_PATTERN = /^\s*(`{3,}|~{3,})\s*$/;
 const CACHE_DIRECTIVE_PATTERN = /^cache\s+(\d+)s?\s+(.+)$/;
 const IF_MODIFIED_DIRECTIVE_PATTERN = /^if-modified\s+(\S+)\s+then\s+(.+)$/;
 const IF_BRANCH_DIRECTIVE_PATTERN = /^if-branch\s+(\S+)\s+then\s+(.+)$/;
@@ -249,8 +250,16 @@ export function resetSecurityPolicy() {
     cachedPolicy = null;
     policyLoadedFrom = null;
 }
-function checkSecurity(command, executable) {
+/** Executable name as the deny list sees it: no directory, no Windows extension. */
+function policyExecutableName(executable) {
+    const base = executable.split(/[\\/]/).pop() ?? executable;
+    return base.replace(/\.(exe|cmd|bat)$/i, "");
+}
+function checkSecurity(command, invocation) {
     const policy = loadSecurityPolicy();
+    const executable = invocation.executable;
+    // Quotes are already removed here, so a denied pattern cannot be split by ""
+    const normalized = [executable, ...invocation.args].join(" ");
     // Check denied patterns first (always enforced)
     if (policy.denied_patterns) {
         for (const pat of policy.denied_patterns) {
@@ -260,7 +269,8 @@ function checkSecurity(command, executable) {
                     // A ReDoS-capable pattern is treated as a blanket deny.
                     return { allowed: false, reason: `unsafe regex rejected: ${pat}` };
                 }
-                if (new RegExp(pat).test(command)) {
+                const re = new RegExp(pat);
+                if (re.test(command) || re.test(normalized)) {
                     return { allowed: false, reason: `denied by pattern: ${pat}` };
                 }
             }
@@ -270,7 +280,9 @@ function checkSecurity(command, executable) {
         }
     }
     if (policy.denied_commands) {
-        if (policy.denied_commands.includes(executable)) {
+        const denied = policy.denied_commands.map((name) => name.toLowerCase());
+        const candidates = [executable, policyExecutableName(executable)];
+        if (candidates.some((name) => denied.includes(name.toLowerCase()))) {
             return { allowed: false, reason: `command '${executable}' is denied` };
         }
     }
@@ -323,21 +335,27 @@ export function isLiveDataLine(line) {
 }
 function getCodeBlockRanges(lines) {
     const ranges = [];
-    let openIndex = null;
+    let open = null;
     for (let i = 0; i < lines.length; i++) {
-        if (CODE_BLOCK_FENCE_PATTERN.test(lines[i])) {
-            if (openIndex === null) {
-                openIndex = i;
+        if (open === null) {
+            const opening = CODE_BLOCK_FENCE_PATTERN.exec(lines[i]);
+            if (opening) {
+                open = { index: i, fence: opening[1] };
             }
-            else {
-                ranges.push([openIndex, i]);
-                openIndex = null;
-            }
+            continue;
+        }
+        // A block closes only on a fence of the same character, at least as long as the opener
+        const closing = CODE_BLOCK_CLOSING_FENCE_PATTERN.exec(lines[i]);
+        if (closing &&
+            closing[1][0] === open.fence[0] &&
+            closing[1].length >= open.fence.length) {
+            ranges.push([open.index, i]);
+            open = null;
         }
     }
     // Unclosed fence: treat every line after the opening fence as inside a code block
-    if (openIndex !== null) {
-        ranges.push([openIndex, lines.length]);
+    if (open !== null) {
+        ranges.push([open.index, lines.length]);
     }
     return ranges;
 }
@@ -592,7 +610,7 @@ export function resolveLiveData(content) {
             continue;
         }
         const shellExecutable = parsedShell.invocation.executable;
-        const security = checkSecurity(block.shell, shellExecutable);
+        const security = checkSecurity(block.shell, parsedShell.invocation);
         if (!security.allowed) {
             scriptReplacements.set(block.startLine, `<live-data command="script:${escapeHtml(block.shell)}" error="true">blocked: ${escapeHtml(security.reason ?? "")}</live-data>`);
             continue;
@@ -639,7 +657,7 @@ export function resolveLiveData(content) {
             continue;
         }
         const invocation = parsed.invocation;
-        const security = checkSecurity(directive.command, invocation.executable);
+        const security = checkSecurity(directive.command, invocation);
         if (!security.allowed) {
             result.push(`<live-data command="${escapeHtml(directive.command)}" error="true">blocked: ${escapeHtml(security.reason ?? "")}</live-data>`);
             continue;

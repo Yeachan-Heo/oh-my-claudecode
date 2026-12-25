@@ -13,6 +13,7 @@ import type { CustomNote, ProjectMemory, UserDirective } from '../../hooks/proje
 import { deletePage, readPage, updateIndexUnsafe, withWikiLock, writePageUnsafe } from '../../hooks/wiki/storage.js';
 import type { WikiPage, WikiPageFrontmatter } from '../../hooks/wiki/types.js';
 import { getOmcRoot, getWorktreeNotepadPath } from '../../lib/worktree-paths.js';
+import { localOmcPath } from '../../../scripts/lib/state-root.mjs';
 import {
   closeEvents,
   insertObservation,
@@ -184,7 +185,7 @@ function importFileElements(projectRoot: string, elements: BundleElement[], dryR
     const key = `${element.kind}:${element.id}`;
     const target = element.kind === 'notepad'
       ? getWorktreeNotepadPath(projectRoot)
-      : join(projectRoot, '.omc', 'skills', `${element.id}.md`);
+      : localOmcPath(projectRoot, 'skills', `${element.id}.md`);
     if (existsSync(target) && readFileSync(target, 'utf8') === element.body) {
       outcome.set(key, 'unchanged');
       continue;
@@ -273,7 +274,7 @@ async function removeStaleElements(projectRoot: string, stale: Array<{ kind: str
   for (const entry of stale) {
     if (entry.kind === 'wiki' && deletePage(projectRoot, `${entry.id}.md`)) removed++;
     if (entry.kind === 'skill') {
-      const target = join(projectRoot, '.omc', 'skills', `${entry.id}.md`);
+      const target = localOmcPath(projectRoot, 'skills', `${entry.id}.md`);
       if (existsSync(target)) {
         unlinkSync(target);
         removed++;

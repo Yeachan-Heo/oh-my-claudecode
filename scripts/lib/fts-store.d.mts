@@ -17,7 +17,7 @@ export interface OpenStoreOptions {
 }
 
 export interface AddEntry {
-  /** Unique key of the source; a second add with the same key keeps the first row. */
+  /** Unique key of the source. A second add with the same key keeps the stored text and chunks and refreshes the source's created time. */
   sourceKey: string;
   /** `tool:<name>`, `run:<name>` or `doc:<name>`. */
   kind: string;
@@ -45,6 +45,10 @@ export interface SearchOptions {
   since?: number | null;
   /** `rank` (fused rank, default) or `recent` (newest source first). */
   sort?: 'rank' | 'recent';
+  /** Keep only sources with one of these sha prefixes (null keeps all; an empty list keeps none). */
+  shas?: string[] | null;
+  /** One hit per source, the source's best chunk; the limit counts sources. Default false. */
+  perSource?: boolean;
 }
 
 export interface SearchHit {
@@ -139,10 +143,17 @@ export function closeStore(store: FtsStore | null): void;
  */
 export function add(store: FtsStore | null, entry: AddEntry): AddResult | null;
 
+/**
+ * Stores one source under its key in place of the one already stored under it: a changed text is indexed again, the same text
+ * keeps its chunks and takes a new `created` time. `added` is false for the same text. Returns null when the store is null or a
+ * damaged index was just replaced. Throws a TypeError for a bad `kind`, `sourceKey` or `text`.
+ */
+export function replaceSource(store: FtsStore | null, entry: AddEntry): AddResult | null;
+
 /** Chunks matching the query, best first; [] for an empty query, a null store or a damaged index. */
 export function search(store: FtsStore | null, query: string, options?: SearchOptions): SearchHit[];
 
-/** The newest sources of one session (null matches sources stored without one), newest first; [] for a null store. */
+/** The newest sources of one session that the main agent stored (a subagent's are left out; null matches sources stored without one), newest first; [] for a null store. */
 export function listSources(
   store: FtsStore | null,
   options?: { session?: string | null; limit?: number },

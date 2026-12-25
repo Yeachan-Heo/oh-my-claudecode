@@ -9,11 +9,12 @@ import { readFileSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { memoryFlushBlock, memoryFlushFileName, memoryFlushModeOf } from './omc-compaction-extras.mjs';
+import { localOmcPath } from './state-root.mjs';
 
 /** The block for `sessionId`, or null. `env` is the process environment and `home` the home directory (the hooks module's state dir). */
 export function memoryFlushRestoreBlock(env, home, sessionId) {
   if (memoryFlushModeOf(env.OMC_MEMORY_FLUSH) !== 'active' || !sessionId) return null;
-  const stateDir = env.OMC_JEV_LOG_DIR || join(home, '.omc', 'state', 'jev');
+  const stateDir = env.OMC_JEV_LOG_DIR || localOmcPath(home, 'state', 'jev');
   const file = join(stateDir, 'memory-flush', memoryFlushFileName(sessionId));
   let text;
   try {

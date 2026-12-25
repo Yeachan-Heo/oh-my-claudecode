@@ -2,6 +2,8 @@ import { existsSync, lstatSync, readdirSync, statSync } from 'fs';
 import { homedir } from 'os';
 import { basename, dirname, isAbsolute, join } from 'path';
 import { findWorkspaceRoot, getOmcRoot, isSensitiveStateLocation, OmcPaths, probeGitTopLevel, validateSessionId, } from '../lib/worktree-paths.js';
+import { getClaudeConfigDir } from '../utils/config-dir.js';
+import { encodeProjectPath } from '../utils/encode-project-path.js';
 export function listJsonFiles(rootDir) {
     if (!existsSync(rootDir))
         return [];
@@ -85,6 +87,32 @@ export function listSessionArtifacts(projectRoot) {
     }
     return targets;
 }
+/**
+ * The Claude transcript of each session started in this project: `<claude config>/projects/<encoded root>/<id>.jsonl`,
+ * the direct files only. Subagent transcripts sit in subfolders and are not listed.
+ */
+export function listProjectTranscripts(projectRoot) {
+    const dir = join(getClaudeConfigDir(), 'projects', encodeProjectPath(projectRoot));
+    let names;
+    try {
+        names = readdirSync(dir);
+    }
+    catch {
+        return [];
+    }
+    return names.flatMap((name) => {
+        const id = /^(.+)\.jsonl$/.exec(name)?.[1];
+        if (!id)
+            return [];
+        try {
+            validateSessionId(id);
+        }
+        catch {
+            return [];
+        }
+        return [{ filePath: join(dir, name), sourceType: 'project-transcript', fileSessionId: id }];
+    });
+}
 export function sessionIdentity(target, entry) {
     if (!entry || typeof entry !== 'object' || Array.isArray(entry))
         return null;
@@ -97,7 +125,7 @@ export function sessionIdentity(target, entry) {
     else if (typeof message?.sessionId === 'string')
         sessionId = message.sessionId;
     const projectPath = typeof entry.cwd === 'string' ? entry.cwd : undefined;
-    if (target.sourceType === 'project-transcript' || target.sourceType === 'legacy-transcript') {
+    if (target.sourceType === 'project-transcript' || target.sourceType === 'legacy-transcript' || target.sourceType === 'session-archive') {
         return sessionId ? { sessionId, projectPath } : null;
     }
     // Never replace malformed or conflicting ownership fields with inferred ones.

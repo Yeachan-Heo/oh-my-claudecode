@@ -46,8 +46,18 @@ function stringHash(value) {
     }
     return hash;
 }
+function sanitize(projectPath) {
+    return projectPath.replace(/[^a-zA-Z0-9]/g, '-');
+}
+/**
+ * The start of the directory name that a path and every path below it share, before any truncation: a directory below a
+ * project starts with the encoded project name followed by `-`. The directory name of a sibling project can start the same way.
+ */
+export function projectDirectoryPrefix(projectPath) {
+    return sanitize(projectPath).slice(0, MAX_ENCODED_LENGTH);
+}
 export function encodeProjectPath(projectPath) {
-    const sanitized = projectPath.replace(/[^a-zA-Z0-9]/g, '-');
+    const sanitized = sanitize(projectPath);
     if (sanitized.length <= MAX_ENCODED_LENGTH) {
         return sanitized;
     }

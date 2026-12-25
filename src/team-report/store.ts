@@ -21,9 +21,13 @@ function loadDatabaseConstructor(): DatabaseConstructor {
     if (typeof loaded !== 'function') throw new Error('module did not export a Database constructor');
     return loaded as DatabaseConstructor;
   } catch (error) {
-    const detail = error instanceof Error ? error.message.split('\n')[0] : String(error);
-    throw new Error(`team reports need the better-sqlite3 native binding (${detail}). Run \`npm rebuild better-sqlite3\` in the OMC plugin directory.`);
+    throw bindingError(error);
   }
+}
+
+function bindingError(error: unknown): Error {
+  const detail = error instanceof Error ? error.message.split('\n')[0] : String(error);
+  return new Error(`team reports could not open better-sqlite3 (${detail}). If its native binding is missing, run \`npm rebuild better-sqlite3\` in the OMC plugin directory.`);
 }
 
 export interface ReportListItem {
@@ -56,7 +60,12 @@ export class TeamReportStore {
   static open(path: string): TeamReportStore {
     mkdirSync(dirname(path), { recursive: true });
     const Driver = loadDatabaseConstructor();
-    const db = new Driver(path);
+    let db: Database;
+    try {
+      db = new Driver(path);
+    } catch (error) {
+      throw bindingError(error);
+    }
     db.exec(`
       CREATE TABLE IF NOT EXISTS reports (
         id INTEGER PRIMARY KEY AUTOINCREMENT,

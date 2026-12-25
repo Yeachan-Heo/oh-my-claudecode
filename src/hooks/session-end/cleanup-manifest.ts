@@ -3,6 +3,7 @@ import * as path from 'path';
 import { createHash, randomUUID } from 'crypto';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { getOmcRoot, validateSessionId } from '../../lib/worktree-paths.js';
+import { isOffRecordEgress } from '../../../scripts/lib/off-record-gate.mjs';
 
 export type SessionEndActionName = 'foreground-cleanup' | 'wiki-capture' | 'team-cleanup' | 'python-cleanup' | 'reply-cleanup' | 'callback' | 'notification' | 'openclaw' | 'spawn-next';
 export type ActionStatus = 'pending' | 'claimed' | 'retryable' | 'completed' | 'expired';
@@ -22,6 +23,8 @@ export interface SessionEndJobV1 {
   actions: Record<SessionEndActionName, SessionEndActionState>; owner: WorkerOwner | null;
   phase: 'collecting' | 'ready' | 'processing' | 'recoverable-failure' | 'complete';
   completion?: { completedAt: string; terminalDigest: string; terminalRevision: number };
+  /** The job's one presence reading, recorded by its owner before the callback or notification action; absent when no switch needed it. */
+  presence?: { state: 'active' | 'away' | 'unknown'; idleSeconds?: number; source: string };
   /**
    * Why the job last landed in `recoverable-failure` (issue #4076). Without
    * this a CI-only failure reports `phase=recoverable-failure error=none` and
@@ -200,6 +203,18 @@ export function setSessionEndOffRecord(directory: string, sessionId: string, off
 /** Retries the CAS only on revision drift; a conflict thrown by `mutate` is final. */
 function mutateLatest(directory: string, sessionId: string, mutate: (job: SessionEndJobV1) => void): SessionEndJobV1 | null { for (let i = 0; i < 8; i++) { const current = readSessionEndJob(directory, sessionId); if (!current) return null; const result = casSessionEndJob(directory, sessionId, current.revision, mutate); if (result !== 'revision-mismatch') return result; } return null; }
 
+/**
+ * Prepares the core manifest of a session end and returns it. The off-record flag is read here, where the hook still has the
+ * real environment: the deferred actions run in children without OMC_OFF_RECORD. A repeated end gets the job of the first end
+ * back, so the flag of this end is written to the egress actions when it differs.
+ */
+export function prepareSessionEndManifest(directory: string, sessionId: string, payload: Record<string, unknown>): SessionEndJobV1 | null {
+  const offRecord = isOffRecordEgress({ sessionId });
+  const manifest = prepareCoreManifest(directory, sessionId, offRecord ? { ...payload, offRecord: true } : payload);
+  if (manifest && (manifest.actions.callback.payload?.offRecord === true) !== offRecord) setSessionEndOffRecord(directory, sessionId, offRecord);
+  return manifest;
+}
+
 export function prepareCoreManifest(directory: string, sessionId: string, payload: Record<string, unknown>): SessionEndJobV1 | null {
   const durablePayload = withOpenClawRouting(payload);
   let jobPath: string; try { jobPath = sessionEndJobPath(directory, sessionId); } catch { return null; }
@@ -302,6 +317,8 @@ export function updateSessionEndJob(directory: string, sessionId: string, expect
 export function claimSessionEndAction(directory: string, sessionId: string, ownerNonce: string, name: SessionEndActionName, deadlineAt: number): SessionEndJobV1 | null { return updateSessionEndJob(directory, sessionId, ownerNonce, (job) => { const action = job.actions[name]; if (!action || !['pending', 'retryable'].includes(action.status) || action.claimantNonce) throw new Error('action-claim-conflict'); if (action.class === 'best-effort' && action.attempts > 0) { action.status = 'expired'; action.lastOutcomeCode = 'delivery-attempted'; return; } if ((action.class === 'required' && (action.attempts >= REQUIRED_ACTION_MAX_ATTEMPTS || Date.now() >= Date.parse(job.bestEffortDeadlineAt))) || (action.class === 'best-effort' && Date.now() >= Date.parse(job.bestEffortDeadlineAt))) { action.status = 'expired'; action.lastOutcomeCode = action.class === 'required' ? action.attempts >= REQUIRED_ACTION_MAX_ATTEMPTS ? 'required-attempt-limit' : 'required-deadline-expired' : 'deadline-expired'; return; } action.status = 'claimed'; action.attempts++; action.claimantNonce = ownerNonce; action.claimedAt = nowIso(); action.runner = { attempt: action.attempts, runnerNonce: randomUUID(), phase: 'reserved', deadlineAt: new Date(deadlineAt).toISOString() }; }); }
 export function markSessionEndActionRunner(directory: string, sessionId: string, ownerNonce: string, name: SessionEndActionName, runnerNonce: string, phase: 'started' | 'armed' | 'result-recorded'): SessionEndJobV1 | null { return updateSessionEndJob(directory, sessionId, ownerNonce, (job) => { const action = job.actions[name]; if (action.status !== 'claimed' || action.runner?.runnerNonce !== runnerNonce) throw new Error('runner-phase-conflict'); action.runner.phase = phase; }); }
 export function finishSessionEndAction(directory: string, sessionId: string, ownerNonce: string, name: SessionEndActionName, runnerNonce: string, completed: boolean, code: string): SessionEndJobV1 | null { return updateSessionEndJob(directory, sessionId, ownerNonce, (job) => { const action = job.actions[name]; if (action.status !== 'claimed' || action.claimantNonce !== ownerNonce || action.runner?.runnerNonce !== runnerNonce) throw new Error('action-result-conflict'); action.status = completed ? 'completed' : action.class === 'best-effort' ? 'expired' : 'retryable'; action.lastOutcomeCode = code; action.completedAt = completed ? nowIso() : undefined; action.claimantNonce = undefined; action.runner.phase = 'terminal'; }); }
+/** Records the job's presence reading under its owner's nonce; the notification actions read it from the manifest. */
+export function recordSessionEndPresence(directory: string, sessionId: string, ownerNonce: string, presence: { state: 'active' | 'away' | 'unknown'; idleSeconds?: number; source: string }): SessionEndJobV1 | null { return updateSessionEndJob(directory, sessionId, ownerNonce, (job) => { job.presence = presence; }); }
 /** Claims fair durable discovery tickets and retires tickets whose manifests are terminal. */
 export function claimSessionEndDiscoveryTickets(directory: string, limit = 4, leaseMs = 15_000): Array<{ sessionId: string; nonce: string }> {
   try { const file = discoveryPath(directory); if (!fs.existsSync(file)) return []; const claimed = withLock(file, () => {

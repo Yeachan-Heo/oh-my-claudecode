@@ -83,6 +83,19 @@ describe('hook registry — derivation from installed hooks.json (#3707)', () =>
     );
   });
 
+  it('runs budget-gate in the shared PreToolUse "*" group after pre-tool-enforcer, with a 5 s limit', () => {
+    const preToolUse = registry.filter(
+      (e) => e.event === 'PreToolUse' && e.matcher === '*',
+    );
+    expect(preToolUse.map((e) => e.entrypoint)).toEqual([
+      'pre-tool-enforcer.mjs',
+      'budget-gate.mjs',
+    ]);
+    expect(preToolUse.map((e) => e.groupIndex)).toEqual([0, 0]);
+    expect(preToolUse[1].timeoutMs).toBe(5000);
+    expect(preToolUse[1].failMode).toBe('fail-open');
+  });
+
   it('mirrors installed timeouts (seconds → ms)', () => {
     for (const { event, matcher, order, hook } of installedHooks(hooksJson)) {
       const entry = registry.find(
@@ -187,8 +200,13 @@ describe('hook registry — selection and ordering', () => {
       'SessionStart',
       undefined,
     );
-    expect(sessionStartAll.map((e) => e.entrypoint)).toEqual([
-      'session-start.mjs',
+    // Three SessionStart groups share the '*' matcher; hooks.json array order (session-start, beads-prime, session-archive) decides.
+    expect(
+      sessionStartAll.map((e) => [e.entrypoint, e.timeoutMs, e.async]),
+    ).toEqual([
+      ['session-start.mjs', 5000, false],
+      ['beads-prime.mjs', 10000, false],
+      ['session-archive.mjs', 30000, true],
     ]);
     const sessionStartInit = selectApplicableEntries(
       registry,
@@ -206,12 +224,21 @@ describe('hook registry — selection and ordering', () => {
       'PermissionRequest',
       'Bash',
     );
-    expect(bashPermission.map((e) => e.entrypoint)).toEqual([
+    // Order across matcher groups is not part of the contract (order is per group); assert membership.
+    expect(bashPermission.map((e) => e.entrypoint).sort()).toEqual([
       'permission-handler.mjs',
+      'session-events.mjs',
     ]);
+    // The matcher also covers the edit tools and WebFetch (standing consents, #5902); other tools get only the '*' entry.
     expect(
-      selectApplicableEntries(registry, 'PermissionRequest', 'Edit'),
-    ).toEqual([]);
+      selectApplicableEntries(registry, 'PermissionRequest', 'Edit').map((e) => e.entrypoint).sort(),
+    ).toEqual(['permission-handler.mjs', 'session-events.mjs']);
+    expect(
+      selectApplicableEntries(registry, 'PermissionRequest', 'Read').map((e) => e.entrypoint).sort(),
+    ).toEqual(['permission-handler.mjs', 'session-events.mjs']);
+    expect(
+      selectApplicableEntries(registry, 'Notification', 'idle_prompt').map((e) => e.entrypoint),
+    ).toEqual(['session-events.mjs']);
   });
 
   it('treats a pipe-separated matcher as a list of tool names', () => {

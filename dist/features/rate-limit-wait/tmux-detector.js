@@ -13,6 +13,7 @@ import { randomBytes } from 'node:crypto';
 import { lstatSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmuxExec, tmuxSpawn } from '../../cli/tmux-utils.js';
+import { knownChildrenOf, readWindowsChildrenSync, readWindowsProcessTableSync, } from '../../platform/windows-process-table.js';
 import { getNewPaneTail } from './pane-fresh-capture.js';
 import { captureHerdrWorkerPane, herdrSendKey, listHerdrAgents, herdrWorkspaceIdFromPaneId, } from '../../team/herdr-session.js';
 import { isHerdrPaneId, paneCurrentCommandLooksReady, privateTmuxSocketDirectory, resolveTeamMultiplexer } from '../../team/tmux-session.js';
@@ -22,14 +23,6 @@ import { isHerdrPaneId, paneCurrentCommandLooksReady, privateTmuxSocketDirectory
  */
 function isValidPaneId(paneId) {
     return /^%\d+$/.test(paneId);
-}
-/**
- * Sanitize text for use in tmux send-keys command
- * Escapes single quotes to prevent command injection
- */
-function sanitizeForTmux(text) {
-    // Escape single quotes by ending the quote, adding escaped quote, and reopening
-    return text.replace(/'/g, "'\\''");
 }
 /** Rate limit message patterns to detect in pane content */
 const RATE_LIMIT_PATTERNS = [
@@ -64,8 +57,12 @@ const OMC_HUD_STATUS_LINE_PATTERN = /^\s*\[OMC#[^\]\s]+\](?:\s*\|.*)?\s*$/i;
 const OMC_HUD_MODE_LINE_PATTERN = /^\s*⏵⏵\s+.*\(shift\+tab to cycle\)/i;
 /** Shell commands that print saved terminal transcripts rather than a live UI. */
 const SAVED_TRANSCRIPT_COMMAND_PATTERN = /^\s*(?:[$#%]|❯)\s*(?:cat|bat|less|more|tail|head|sed|awk)\b.*(?:hud|transcript|terminal|output|copied|\.txt)\b/i;
-/** Plain-language labels commonly pasted above copied terminal/HUD output. */
-const SAVED_TRANSCRIPT_LABEL_PATTERN = /\b(?:copied\s+from|saved\s+terminal\s+output|terminal\s+transcript|copied\s+hud)\b/i;
+/**
+ * Header line pasted above copied terminal/HUD output, such as "copied from saved terminal output:".
+ * It must be the whole line (start of line, trailing colon, words only after the phrase), so a live pane
+ * that merely mentions "Copied from src/a.ts" is not read as a saved transcript.
+ */
+const SAVED_TRANSCRIPT_LABEL_PATTERN = /^\s*(?:copied\s+from(?:\s+[a-z]+)*|saved\s+terminal\s+output|terminal\s+transcript|copied\s+hud)\s*:\s*$/i;
 /** Rate-limit text shown by the live Claude/OMC limit screen, not arbitrary API/log output. */
 const OMC_HUD_RATE_LIMIT_SCREEN_PATTERNS = [
     /you(?:'|’)ve\s+(?:hit|reached)\s+(?:your\s+)?(?:session\s+|usage\s+)?limit/i,
@@ -148,18 +145,20 @@ const WAITING_PATTERNS = [
 const LIVE_RESUME_OPTION_PATTERN = /^\s*(?:❯\s*)?(?:\[1\]|1[.)]?)\s+(?:continue|resume|retry|try again|stop and wait|wait and continue automatically)\b/im;
 const LIVE_CONFIRMATION_PROMPT_PATTERN = /^\s*(?:enter to confirm(?:\s*·\s*esc to cancel)?|enter choice:)\s*$/i;
 const LIVE_MENU_OPTION_PATTERN = /^\s*(?:❯\s*)?(?:\[\d+\]|\d+[.)]?)\s+/;
+const LIVE_MENU_CURSOR_PATTERN = /^\s*❯/;
 const LIVE_MENU_QUESTION_PATTERN = /^\s*what (?:would you like|do you want) to do\?\s*$/i;
 const LIVE_MENU_DIVIDER_PATTERN = /^\s*[-─━═]+\s*$/;
 const LIVE_MENU_LABEL_PATTERN = /^\s*options:\s*$/i;
 function isLiveMenuContextSeparator(line) {
     return LIVE_MENU_DIVIDER_PATTERN.test(line) || LIVE_MENU_LABEL_PATTERN.test(line);
 }
-function hasLiveResumeMenuPrompt(lines) {
+export function hasLiveResumeMenuPrompt(lines) {
     const lastLine = lines.at(-1) ?? '';
     const hasConfirmation = LIVE_CONFIRMATION_PROMPT_PATTERN.test(lastLine);
     if (!hasConfirmation && !LIVE_RESUME_OPTION_PATTERN.test(lastLine))
         return false;
-    let firstOptionIndex = lines.length - (hasConfirmation ? 2 : 1);
+    const lastOptionIndex = lines.length - (hasConfirmation ? 2 : 1);
+    let firstOptionIndex = lastOptionIndex;
     if (firstOptionIndex < 0 || !LIVE_MENU_OPTION_PATTERN.test(lines[firstOptionIndex] ?? '')) {
         return false;
     }
@@ -168,6 +167,10 @@ function hasLiveResumeMenuPrompt(lines) {
     }
     if (!LIVE_RESUME_OPTION_PATTERN.test(lines[firstOptionIndex] ?? ''))
         return false;
+    // Enter confirms the highlighted option, so a cursor on any later option means option 1 is not the one chosen.
+    if (lines.slice(firstOptionIndex + 1, lastOptionIndex + 1).some((line) => LIVE_MENU_CURSOR_PATTERN.test(line))) {
+        return false;
+    }
     let contextIndex = firstOptionIndex - 1;
     while (contextIndex >= 0 && isLiveMenuContextSeparator(lines[contextIndex] ?? '')) {
         contextIndex--;
@@ -184,7 +187,7 @@ function hasLiveResumeMenuPrompt(lines) {
     }
     return false;
 }
-function hasLiveWaitAndContinuePrompt(lines) {
+export function hasLiveWaitAndContinuePrompt(lines) {
     const promptIndex = lines.length - 1;
     if ((lines[promptIndex] ?? '').trim() !== '>')
         return false;
@@ -350,6 +353,8 @@ const PRIVATE_SOCKET_NAME = /^o-[0-9a-z]+-[0-9a-z]+-[0-9a-f]{8}\.sock$/;
  * shorter list would be taken for the whole inventory.
  */
 function privateTmuxSockets() {
+    // Native Windows lists no private endpoint: an entry is told apart as a socket by lstat().isSocket() and by its owner
+    // by process.getuid(), and Windows provides neither (getuid is undefined there), so no entry could be listed.
     if (process.platform === 'win32')
         return [];
     const directory = privateTmuxSocketDirectory();
@@ -437,7 +442,7 @@ export function listTmuxPanes() {
  * Returns false for dead panes, invalid pane IDs, and when tmux is unavailable.
  * Intentionally synchronous so it can be used in fire-and-forget hook paths.
  */
-export function isPaneAlive(paneId) {
+export function isPaneAlive(paneId, socket) {
     if (!isTmuxAvailable()) {
         return false;
     }
@@ -445,7 +450,7 @@ export function isPaneAlive(paneId) {
         return false;
     }
     try {
-        const result = tmuxExec(['display-message', '-t', paneId, '-p', '#{pane_dead}'], { stripTmux: true, stdio: 'pipe', timeout: 3000 });
+        const result = tmuxExec(onSocket(socket, ['display-message', '-t', paneId, '-p', '#{pane_dead}']), { stripTmux: true, stdio: 'pipe', timeout: 3000 });
         return result.trim() === '0';
     }
     catch {
@@ -493,8 +498,8 @@ function capturePaneContentStrict(paneId, lines, socket, server) {
         return null;
     }
 }
-export function capturePaneContent(paneId, lines = 15) {
-    return capturePaneContentStrict(paneId, lines) ?? '';
+export function capturePaneContent(paneId, lines = 15, socket) {
+    return capturePaneContentStrict(paneId, lines, socket) ?? '';
 }
 /**
  * Analyze pane content to determine if it shows a rate-limited Claude Code session
@@ -514,7 +519,9 @@ export function analyzePaneContent(content) {
     // Check for Claude Code indicators. OMC HUD footer evidence only counts as a
     // Claude pane when paired with live limit-screen wording; copied HUD footers
     // next to unrelated API/log rate-limit text must not impersonate a blocked pane.
-    const hasClaudeText = CLAUDE_CODE_PATTERNS.some((pattern) => pattern.test(cleanedContent));
+    // A saved transcript (copied terminal output) names Claude Code without being a live pane.
+    const hasClaudeText = !hasSavedTranscriptContext(cleanedContent) &&
+        CLAUDE_CODE_PATTERNS.some((pattern) => pattern.test(cleanedContent));
     const hasLiveOmcHud = hasLiveOmcHudEvidence(cleanedContent);
     const hasClaudeCode = hasClaudeText || (hasLiveOmcHud && hasOmcRateLimitScreenText(cleanedContent));
     // Check for rate limit messages
@@ -561,8 +568,9 @@ export function analyzePaneContent(content) {
  * @param lines    - Number of lines to capture from each pane
  * @param stateDir - When provided, use cursor-tracked capture (getNewPaneTail) so
  *                   repeated daemon polls only surface lines written since the last
- *                   scan. Panes with no new output are skipped, preventing stale
- *                   rate-limit messages from re-alerting after blockers are resolved.
+ *                   scan. Panes whose scrollback did not grow are skipped (viewport-only
+ *                   changes are not checked by default), preventing stale rate-limit
+ *                   messages from re-alerting after blockers are resolved.
  *                   When omitted, falls back to a plain capturePaneContent call.
  */
 export function scanForBlockedPanes(lines = 15, stateDir) {
@@ -650,7 +658,7 @@ export function revalidateBlockedPanes(trackedPanes, lines = 15) {
  * @param paneId - The tmux pane ID
  * @returns Whether the command was sent successfully
  */
-export function sendResumeSequence(paneId) {
+export function sendResumeSequence(paneId, socket) {
     if (!isTmuxAvailable()) {
         return false;
     }
@@ -665,7 +673,7 @@ export function sendResumeSequence(paneId) {
     }
     try {
         // Send "1" to select the first option (typically "Continue" or similar)
-        tmuxExec(['send-keys', '-t', paneId, '1', 'Enter'], {
+        tmuxExec(onSocket(socket, ['send-keys', '-t', paneId, '1', 'Enter']), {
             stripTmux: true,
             timeout: 2000,
         });
@@ -704,17 +712,10 @@ export function sendToPaneOutcome(paneId, text, pressEnter = true, socket, serve
         console.error(`[TmuxDetector] Invalid pane ID format: ${paneId}`);
         return 'not_attempted';
     }
-    let sanitizedText;
     try {
-        sanitizedText = sanitizeForTmux(text);
-    }
-    catch (error) {
-        console.error(`[TmuxDetector] Error sending to pane ${paneId}:`, error);
-        return 'not_attempted';
-    }
-    try {
-        // Send text with -l flag (literal) to avoid key interpretation issues in TUI apps
-        const call = tmuxCall(socket, server, ['send-keys', '-t', paneId, '-l', sanitizedText]);
+        // Send text with -l flag (literal) to avoid key interpretation issues in TUI apps.
+        // `--` ends tmux's option parsing, so text that starts with a hyphen is typed, not read as a flag.
+        const call = tmuxCall(socket, server, ['send-keys', '-t', paneId, '-l', '--', text]);
         if (call === null)
             return 'not_attempted';
         const printed = tmuxExec(call.args, {
@@ -943,6 +944,9 @@ export const panelQuotaTmux = {
  * A provider started through a shell wrapper script shows the shell as `pane_current_command`, so a shell
  * name alone does not mean the provider is gone: the terminal's foreground process group tells. At the
  * prompt it is the shell's own group; while a wrapper script or the provider runs it is another group.
+ *
+ * Native Windows has no process groups, so a shell there is read through the process table (see windowsShellRunsProvider):
+ * it runs the provider when the provider is in the tree under its only child, and has exited otherwise.
  */
 function paneProviderRunning(paneId, socket, server) {
     if (!isTmuxAvailable() || !isValidPaneId(paneId)) {
@@ -968,6 +972,8 @@ function paneProviderRunning(paneId, socket, server) {
         if (!paneCurrentCommandLooksReady(command)) {
             return true;
         }
+        if (process.platform === 'win32')
+            return windowsShellRunsProvider(panePid);
         return shellHasForegroundJob(panePid);
     }
     catch {
@@ -975,11 +981,41 @@ function paneProviderRunning(paneId, socket, server) {
     }
 }
 /**
+ * Whether the provider still runs in a pane of the server on `socket` (see paneProviderRunning): true, false for a pane
+ * that shows its shell with nothing else in the foreground or a dead pane, null when that cannot be told.
+ */
+export function providerRunningInPane(paneId, socket) {
+    return paneProviderRunning(paneId, socket);
+}
+/**
+ * Whether tmux says the pane's process has exited (`#{pane_dead}`, set by remain-on-exit). Only an explicit answer counts:
+ * a tmux error, a timeout or an unknown pane is 'unknown', never a death.
+ */
+export function paneLiveness(paneId, socket) {
+    if (!isTmuxAvailable() || !isValidPaneId(paneId)) {
+        return 'unknown';
+    }
+    try {
+        const call = tmuxCall(socket, undefined, ['display-message', '-t', paneId, '-p', '#{pane_dead}']);
+        if (call === null)
+            return 'unknown';
+        const flag = tmuxExec(call.args, { stripTmux: true, stdio: 'pipe', timeout: 3000 }).trim();
+        if (call.marker !== null && flag.includes(call.marker))
+            return 'unknown';
+        if (flag === '1')
+            return 'dead';
+        return flag === '0' ? 'alive' : 'unknown';
+    }
+    catch {
+        return 'unknown';
+    }
+}
+/**
  * What identifies the program that holds the pane's terminal: its process group (the foreground group of the pane's
  * terminal) and the start time of that group's leader. Two reads give the same value only while the same program runs
  * in the foreground; null when it cannot be told (dead pane, no terminal, ps unavailable).
  */
-function paneProviderIdentity(paneId, socket, server) {
+export function paneProviderIdentity(paneId, socket, server) {
     if (!isTmuxAvailable() || !isValidPaneId(paneId)) {
         return null;
     }
@@ -993,6 +1029,8 @@ function paneProviderIdentity(paneId, socket, server) {
         const [dead, panePid] = status.split(/\s+/);
         if (dead === '1' || !/^\d+$/.test(panePid ?? ''))
             return null;
+        if (process.platform === 'win32')
+            return windowsProgramIdentity(Number(panePid));
         const foreground = execFileSync('ps', ['-o', 'tpgid=', '-p', panePid], {
             encoding: 'utf8',
             stdio: ['ignore', 'pipe', 'ignore'],
@@ -1025,6 +1063,108 @@ function paneProviderIdentity(paneId, socket, server) {
     catch {
         return null;
     }
+}
+/**
+ * The program that holds a pane on native Windows, which has no process groups: the one direct child of the pane's root
+ * process, as `<pid>:<start ticks>` (Win32_Process, see windows-process-table.ts). A pane with no child, with more than
+ * one, or with a child whose start time is unknown is not told apart, so null: no wait starts for it, and a key is not sent
+ * to a program that cannot be named.
+ */
+function windowsProgramIdentity(panePid) {
+    const children = readWindowsChildrenSync(panePid);
+    if (children === null || children.length !== 1)
+        return null;
+    const [child] = children;
+    return `${child.pid}:${child.startTicks}`;
+}
+/**
+ * Whether a shell in the pane runs the provider on native Windows. The shell must have exactly one child, and the provider must
+ * be that child or one below it: a worker launch leaves the provider under its runtime CLI and a supervising cmd (see
+ * windowsTreeRunsProvider). False when the shell has no child, several children, or one child whose tree holds no provider (a
+ * background job, or a launcher whose provider has exited): no key is sent to a shell that runs something else. Null when the
+ * process table cannot tell: unreadable, the shell not listed or without a start time, or a child without one.
+ */
+function windowsShellRunsProvider(shellPid) {
+    if (!/^\d+$/.test(shellPid))
+        return null;
+    const table = readWindowsProcessTableSync();
+    if (table === null)
+        return null;
+    const children = knownChildrenOf(table, Number(shellPid));
+    if (children === null)
+        return null;
+    return children.length === 1 && windowsTreeRunsProvider(table, children[0].pid);
+}
+/**
+ * Whether the process, or a process below it through trusted parent links (see knownChildrenOf), is the provider. Null when
+ * the walk met a process whose children cannot be listed and found no provider: such a child may be the provider.
+ */
+function windowsTreeRunsProvider(table, rootPid) {
+    const seen = new Set();
+    const pending = [rootPid];
+    let unknown = false;
+    for (let pid = pending.pop(); pid !== undefined; pid = pending.pop()) {
+        if (seen.has(pid))
+            continue;
+        seen.add(pid);
+        const entry = table.get(pid);
+        if (entry === undefined)
+            continue;
+        if (isWindowsProviderProcess(entry))
+            return true;
+        const children = knownChildrenOf(table, pid);
+        if (children === null) {
+            unknown = true;
+        }
+        else {
+            for (const child of children)
+                pending.push(child.pid);
+        }
+    }
+    return unknown ? null : false;
+}
+// What starts the provider on native Windows: the program claude.exe; node running the script of npm's package
+// (@anthropic-ai/claude-code/cli.js); or a cmd or PowerShell line that runs the claude shim (claude.cmd, claude.ps1, or bare
+// claude, which cmd resolves through PATHEXT). Each is read from the program and its arguments, never from a word anywhere in
+// the line: a folder named claude, a file named CLAUDE.md or a user called Claude does not start the provider.
+const WINDOWS_PROVIDER_PROGRAM = /^claude\.exe$/i;
+const WINDOWS_NODE_PROGRAM = /^node(\.exe)?$/i;
+const WINDOWS_SHELL_PROGRAM = /^(cmd|powershell|pwsh)(\.exe)?$/i;
+const WINDOWS_PROVIDER_CLI = /[\\/]@anthropic-ai[\\/]claude-code[\\/]cli\.js$/i;
+const WINDOWS_PROVIDER_SHIM = /(?:^|[\\/])claude(?:\.(?:cmd|ps1|exe))?$/i;
+function isWindowsProviderProcess(entry) {
+    if (WINDOWS_PROVIDER_PROGRAM.test(entry.name))
+        return true;
+    if (WINDOWS_NODE_PROGRAM.test(entry.name)) {
+        // The script is the first argument that is not an option; word 0 is node itself.
+        const script = windowsCommandLineWords(entry.commandLine).slice(1).find((word) => !word.startsWith('-'));
+        return script !== undefined && WINDOWS_PROVIDER_CLI.test(script);
+    }
+    if (WINDOWS_SHELL_PROGRAM.test(entry.name)) {
+        const script = windowsShellScript(entry.name, entry.commandLine);
+        return script !== null && WINDOWS_PROVIDER_SHIM.test(script);
+    }
+    return false;
+}
+/** The words of a command line: a quoted run is one word without its quotes, any other word ends at a space. */
+function windowsCommandLineWords(commandLine) {
+    return [...commandLine.matchAll(/"([^"]*)"|(\S+)/g)].map((match) => match[1] ?? match[2]);
+}
+/**
+ * The program or script a cmd or PowerShell line runs: the word after /c or /k for cmd (cmd /s keeps one more pair of quotes
+ * around a quoted path, so those are skipped), the word after -File for PowerShell. Null when the line names none.
+ */
+function windowsShellScript(name, commandLine) {
+    if (/^cmd(\.exe)?$/i.test(name)) {
+        const command = /\s\/[ck]\s+([\s\S]*)$/i.exec(commandLine);
+        if (command === null)
+            return null;
+        const quoted = /^"+([^"]*)/.exec(command[1]);
+        return quoted ? quoted[1] : (/^\S*/.exec(command[1])?.[0] ?? '');
+    }
+    const words = windowsCommandLineWords(commandLine);
+    const file = words.findIndex((word) => /^-file$/i.test(word));
+    return file === -1 ? null : (words[file + 1] ?? null);
 }
 /** True when a job other than the shell itself holds the terminal of the pane's shell; null when ps cannot tell. */
 function shellHasForegroundJob(shellPid) {

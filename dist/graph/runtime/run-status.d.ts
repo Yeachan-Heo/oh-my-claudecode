@@ -58,5 +58,11 @@ export interface RunStatusOutcome {
     /** Usage message for stderr; empty unless the arguments were refused. */
     readonly stderr: string;
 }
+export interface RunFiles {
+    readonly descriptor: string | null;
+    readonly projection: string | null;
+    readonly journal: string | null;
+}
+export declare function readRunFiles(runDir: string, interlock: RunStatusOptions["interlock"]): RunFiles | null;
 /** Derives the status of one run. Read-only: nothing on disk is created or changed. */
 export declare function readRunStatus(options: RunStatusOptions): RunStatusOutcome;

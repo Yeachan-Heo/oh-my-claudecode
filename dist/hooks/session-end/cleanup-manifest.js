@@ -3,6 +3,7 @@ import * as path from 'path';
 import { createHash, randomUUID } from 'crypto';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { getOmcRoot, validateSessionId } from '../../lib/worktree-paths.js';
+import { isOffRecordEgress } from '../../../scripts/lib/off-record-gate.mjs';
 function openClawRoutingSnapshot() {
     const values = [
         ['openClawConfig', 'OMC_OPENCLAW_CONFIG'],
@@ -164,7 +165,7 @@ function updateTicket(directory, sessionId, present) {
         atomicWriteJsonSync(file, index);
     });
 }
-function newAction(name, actionClass, payload) { return { class: actionClass, phase: actionClass === 'required' ? 'deferred-required' : 'deferred-best-effort', status: 'pending', attempts: 0, idempotencyKey: digest([name, payload]), payload, budgetMs: actionClass === 'required' ? 9_000 : 2_000 }; }
+function newAction(name, actionClass, payload, sessionId) { return { class: actionClass, phase: actionClass === 'required' ? 'deferred-required' : 'deferred-best-effort', status: 'pending', attempts: 0, idempotencyKey: digest([name, sessionId, payload]), payload, budgetMs: actionClass === 'required' ? 9_000 : 2_000 }; }
 /** Terminality is solely a manifest property. Discovery tickets are deliberately excluded. */
 export function isManifestTerminal(job) { return ['sealed', 'no-op'].includes(job.producers.core.state) && ['sealed', 'no-op'].includes(job.producers.wiki.state) && Object.values(job.actions).every((action) => action.status === 'completed' || action.status === 'expired') && job.owner === null && Object.values(job.actions).every((action) => !action.runner || action.runner.phase === 'terminal'); }
 export function readSessionEndJob(directory, sessionId) { try {
@@ -218,6 +219,15 @@ export function updateSessionEndActionPayload(directory, sessionId, authority, a
             job.actions[name].payload = { ...job.actions[name].payload, ...payload };
     });
 }
+/** Sets the off-record state on the egress actions of a job that an earlier end of the same session prepared. A finished job is left alone. */
+export function setSessionEndOffRecord(directory, sessionId, offRecord) {
+    return mutateLatest(directory, sessionId, (job) => {
+        if (job.phase === 'complete')
+            return;
+        for (const name of ['callback', 'notification', 'openclaw'])
+            job.actions[name].payload = { ...job.actions[name].payload, offRecord };
+    });
+}
 /** Retries the CAS only on revision drift; a conflict thrown by `mutate` is final. */
 function mutateLatest(directory, sessionId, mutate) { for (let i = 0; i < 8; i++) {
     const current = readSessionEndJob(directory, sessionId);
@@ -227,6 +237,18 @@ function mutateLatest(directory, sessionId, mutate) { for (let i = 0; i < 8; i++
     if (result !== 'revision-mismatch')
         return result;
 } return null; }
+/**
+ * Prepares the core manifest of a session end and returns it. The off-record flag is read here, where the hook still has the
+ * real environment: the deferred actions run in children without OMC_OFF_RECORD. A repeated end gets the job of the first end
+ * back, so the flag of this end is written to the egress actions when it differs.
+ */
+export function prepareSessionEndManifest(directory, sessionId, payload) {
+    const offRecord = isOffRecordEgress({ sessionId });
+    const manifest = prepareCoreManifest(directory, sessionId, offRecord ? { ...payload, offRecord: true } : payload);
+    if (manifest && (manifest.actions.callback.payload?.offRecord === true) !== offRecord)
+        setSessionEndOffRecord(directory, sessionId, offRecord);
+    return manifest;
+}
 export function prepareCoreManifest(directory, sessionId, payload) {
     const durablePayload = withOpenClawRouting(payload);
     let jobPath;
@@ -253,7 +275,7 @@ export function prepareCoreManifest(directory, sessionId, payload) {
                         return existing;
                     const next = { ...existing, actions: { ...existing.actions }, revision: existing.revision + 1, updatedAt: nowIso() };
                     for (const [name, klass] of missing)
-                        next.actions[name] = newAction(name, klass, durablePayload);
+                        next.actions[name] = newAction(name, klass, durablePayload, sessionId);
                     atomicWriteJsonSync(jobPath, next);
                     const reread = readPath(jobPath);
                     if (!reread || reread.revision !== next.revision)
@@ -262,10 +284,13 @@ export function prepareCoreManifest(directory, sessionId, payload) {
                 }
                 const next = { ...existing, producers: { ...existing.producers, core: { state: 'prepared', intentKey: digest(durablePayload), payloadDigest: digest(durablePayload) } }, actions: { ...existing.actions }, revision: existing.revision + 1, updatedAt: nowIso() };
                 for (const [name, klass] of missing)
-                    next.actions[name] = newAction(name, klass, durablePayload);
+                    next.actions[name] = newAction(name, klass, durablePayload, sessionId);
+                // A wiki-first manifest seeded these actions with an empty payload, so their key must follow the merged payload and session.
                 for (const [name, action] of Object.entries(next.actions))
-                    if (name !== 'wiki-capture')
+                    if (name !== 'wiki-capture') {
                         action.payload = durablePayload;
+                        action.idempotencyKey = digest([name, sessionId, durablePayload]);
+                    }
                 atomicWriteJsonSync(jobPath, next);
                 const reread = readPath(jobPath);
                 if (!reread || reread.revision !== next.revision)
@@ -273,7 +298,7 @@ export function prepareCoreManifest(directory, sessionId, payload) {
                 return reread;
             }
             const now = nowIso();
-            const actions = Object.fromEntries(ACTIONS.map(([name, klass]) => [name, newAction(name, klass, durablePayload)]));
+            const actions = Object.fromEntries(ACTIONS.map(([name, klass]) => [name, newAction(name, klass, durablePayload, sessionId)]));
             const job = { version: 1, jobId: randomUUID(), sessionId, scopeKey: digest(directory), revision: 0, createdAt: now, updatedAt: now, ...initialDeadlines(), producers: { core: { state: 'prepared', intentKey: digest(durablePayload), payloadDigest: digest(durablePayload) }, wiki: { state: 'absent' } }, actions, owner: null, phase: 'collecting' };
             atomicWriteJsonSync(jobPath, job);
             return readPath(jobPath);
@@ -336,7 +361,7 @@ export function sealWikiManifest(directory, sessionId, payload) {
             const existing = readPath(jobPath);
             if (!existing) {
                 const now = nowIso();
-                const actions = Object.fromEntries(ACTIONS.map(([name, klass]) => [name, newAction(name, klass, {})]));
+                const actions = Object.fromEntries(ACTIONS.map(([name, klass]) => [name, newAction(name, klass, {}, sessionId)]));
                 const wiki = payload ? { state: 'sealed', intentKey: digest(payload), payloadDigest: digest(payload), sealedAt: now, sealedBy: 'wiki-producer' } : { state: 'no-op', sealedAt: now, sealedBy: 'wiki-producer' };
                 if (payload)
                     actions['wiki-capture'].payload = payload;
@@ -437,6 +462,8 @@ export function markSessionEndActionRunner(directory, sessionId, ownerNonce, nam
     throw new Error('runner-phase-conflict'); action.runner.phase = phase; }); }
 export function finishSessionEndAction(directory, sessionId, ownerNonce, name, runnerNonce, completed, code) { return updateSessionEndJob(directory, sessionId, ownerNonce, (job) => { const action = job.actions[name]; if (action.status !== 'claimed' || action.claimantNonce !== ownerNonce || action.runner?.runnerNonce !== runnerNonce)
     throw new Error('action-result-conflict'); action.status = completed ? 'completed' : action.class === 'best-effort' ? 'expired' : 'retryable'; action.lastOutcomeCode = code; action.completedAt = completed ? nowIso() : undefined; action.claimantNonce = undefined; action.runner.phase = 'terminal'; }); }
+/** Records the job's presence reading under its owner's nonce; the notification actions read it from the manifest. */
+export function recordSessionEndPresence(directory, sessionId, ownerNonce, presence) { return updateSessionEndJob(directory, sessionId, ownerNonce, (job) => { job.presence = presence; }); }
 /** Claims fair durable discovery tickets and retires tickets whose manifests are terminal. */
 export function claimSessionEndDiscoveryTickets(directory, limit = 4, leaseMs = 15_000) {
     try {

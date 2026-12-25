@@ -1,3 +1,4 @@
+import { isBuiltinAgentType } from './providers.js';
 const LEGACY_IDLE_PROMPT_LINE = /^\s*(?:[│┃║▌▐▏▕╎┆┊]\s*)?[›>❯]\s*/u;
 const CURSOR_IDLE_PROMPT_LINE = /^\s*(?:[│┃║▌▐▏▕╎┆┊]\s*)?[›>❯→]\s*/u;
 const SHARED_BUSY_LINES = [
@@ -71,13 +72,13 @@ const UNKNOWN_PROVIDER_PATTERNS = {
         ...SHARED_PATTERNS.trustKinds,
     ],
 };
-// A provider name outside the table, such as one cast from stored team state,
-// gets the shared patterns, which is how the checks read it before the table:
-// only the shared trust dialogs, busy markers and prompt.
+// A provider name outside the table, such as a registered custom provider or one
+// cast from stored team state, gets the shared patterns: only the shared trust
+// dialogs, busy markers and prompt.
 function patternsFor(provider) {
     if (provider === undefined)
         return UNKNOWN_PROVIDER_PATTERNS;
-    return Object.hasOwn(PANE_PATTERNS, provider) ? PANE_PATTERNS[provider] : SHARED_PATTERNS;
+    return isBuiltinAgentType(provider) ? PANE_PATTERNS[provider] : SHARED_PATTERNS;
 }
 function paneLines(captured) {
     return captured
@@ -378,7 +379,11 @@ export function claudeDialogFocus(captured, kind) {
         return null;
     if (lines.slice(no + 2).some((line) => patternsFor('claude').idlePromptLine.test(line)))
         return 'stale';
-    return /^\s*❯/.test(yes) ? 'second' : 'first';
+    const noFocused = /^\s*❯/.test(lines[no] ?? '');
+    const yesFocused = /^\s*❯/.test(yes);
+    if (noFocused === yesFocused)
+        return null;
+    return yesFocused ? 'second' : 'first';
 }
 export function paneHasTrustPrompt(captured, provider) {
     return detectPaneTrustPromptKind(captured, provider) !== null;

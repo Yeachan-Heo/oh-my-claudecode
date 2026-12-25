@@ -164,14 +164,14 @@ function processGroupExists(child) {
  * tests/lint/windows-hide-hooks.test.ts for `(command, args)` git-forwarding
  * helpers; this executor runs arbitrary shell lines instead (see trust model).
  */
-function runShellCommand(command, timeoutMs, stdoutTail, stderrTail, idempotencyKey) {
+function runShellCommand(command, cwd, timeoutMs, stdoutTail, stderrTail, idempotencyKey) {
     return new Promise((resolve) => {
         let child;
         try {
             child = spawn(command, {
                 shell: true,
                 windowsHide: true,
-                cwd: process.cwd(),
+                cwd,
                 env: childEnv(buildCommandEnv(idempotencyKey)),
                 stdio: ["ignore", "pipe", "pipe"],
                 // Detached => own process group => the NEGATIVE-pid group kill in
@@ -239,7 +239,12 @@ function runShellCommand(command, timeoutMs, stdoutTail, stderrTail, idempotency
     });
 }
 export class CommandNodeExecutor {
+    cwd;
     kinds = ["command"];
+    /** The working directory of the commands: the process working directory unless given. */
+    constructor(cwd = process.cwd()) {
+        this.cwd = cwd;
+    }
     async execute(context) {
         const dispatched = context.node;
         if (dispatched.kind !== "command") {
@@ -262,7 +267,7 @@ export class CommandNodeExecutor {
             };
         }
         const externalIdempotencyKey = idempotencyKeyFor(context);
-        const result = await runShellCommand(node.command, node.timeout_ms, stdoutTail, stderrTail, externalIdempotencyKey);
+        const result = await runShellCommand(node.command, this.cwd, node.timeout_ms, stdoutTail, stderrTail, externalIdempotencyKey);
         // A node whose child was stopped by the interrupt must not commit its result (that would
         // journal "failed exit=143" for an interrupted node). Its promise never settles.
         if (graphSignalState.interrupted) {

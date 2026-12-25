@@ -249,3 +249,23 @@ describe('collectGithub', () => {
     expect(() => collectGithub({ orgs: [], repos: ['acme/api'] }, window, fakeGh(routes, []))).toThrow(/gh api failed.*404/);
   });
 });
+
+describe('reportWindow for a month', () => {
+  const DAY = 24 * 3600_000;
+  it('covers the calendar month before the generation time, whatever its length', () => {
+    const window = reportWindow('month', new Date(2026, 7, 1, 8));
+    expect(window.start).toBe(new Date(2026, 6, 1, 8).toISOString());
+    expect(Date.parse(window.end) - Date.parse(window.start)).toBe(31 * DAY);
+    const february = reportWindow('month', new Date(2026, 2, 1, 8));
+    expect(Date.parse(february.end) - Date.parse(february.start)).toBe(28 * DAY);
+  });
+
+  it('clamps the day to the last day of a shorter month', () => {
+    expect(reportWindow('month', new Date(2026, 2, 31, 8)).start).toBe(new Date(2026, 1, 28, 8).toISOString());
+  });
+
+  it('keeps a week at seven days', () => {
+    const window = reportWindow('week', new Date(2026, 2, 1, 8));
+    expect(Date.parse(window.end) - Date.parse(window.start)).toBe(7 * DAY);
+  });
+});

@@ -15,6 +15,8 @@ export declare const ALLOWED_PATH_PATTERNS: RegExp[];
 export declare const WARNED_EXTENSIONS: string[];
 /** Tools that perform file modifications */
 export declare const WRITE_EDIT_TOOLS: string[];
+/** File-modifying tools checked only under strict enforcement, so the default level and output stay unchanged */
+export declare const STRICT_ONLY_WRITE_EDIT_TOOLS: string[];
 /** Reminder when orchestrator performs direct file work */
 export declare const DIRECT_WORK_REMINDER = "\n\n---\n\n[SYSTEM REMINDER - DELEGATION REQUIRED]\n\nYou just performed direct file modifications outside `.omc/`.\n\n**You are an ORCHESTRATOR, not an IMPLEMENTER.**\n\nAs an orchestrator, you should:\n- **DELEGATE** implementation work to subagents via the Task tool\n- **VERIFY** the work done by subagents\n- **COORDINATE** multiple tasks and ensure completion\n\nYou should NOT:\n- Write code directly (except for `.omc/` files like plans and notepads)\n- Make direct file edits outside `.omc/`\n- Implement features yourself\n\n**If you need to make changes:**\n1. Use the Task tool to delegate to an appropriate subagent\n2. Provide clear instructions in the prompt\n3. Verify the subagent's work after completion\n\n---\n";
 /** Strong warning when orchestrator tries to modify source files */

@@ -9,7 +9,7 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import { runClaimWrite, type ClaimWriteInput, type ClaimWriteOutcome } from '../claims.js';
-import { attachEvidence, reconcileEvidence } from '../evidence.js';
+import { attachEvidence, reconcileEvidence } from '../wiki-evidence.js';
 import { lintWiki } from '../lint.js';
 import { writeLintReport } from '../lint-report.js';
 import { writePage } from '../storage.js';
@@ -110,9 +110,17 @@ describe('wiki claim lint (OMC_WIKI_CLAIMS=1)', () => {
     expect(issues[0].message).toContain('drifted');
   });
 
-  it('reports one claim-contradiction for two active claims with different numbers, and none after a correction', () => {
+  it('reports one claim-contradiction for a contradicts annotation, and none after a correction', () => {
     const first = runClaimWrite(tempDir, addInput({ text: 'The limit is 100 req/min.' }));
-    runClaimWrite(tempDir, addInput({ text: 'The limit is 500 req/min.' }));
+    runClaimWrite(tempDir, {
+      action: 'annotate',
+      requestId: 'lint-contradict-1',
+      id: firstId(first),
+      relation: 'contradicts',
+      text: 'The limit is 500 req/min.',
+      assertionOrigin: 'agent_inference',
+      evidence: [evidenceId()],
+    });
 
     const report = lintWiki(tempDir);
     const contradictions = report.issues.filter(issue => issue.type === 'claim-contradiction');
@@ -140,10 +148,24 @@ describe('wiki claim lint (OMC_WIKI_CLAIMS=1)', () => {
       requestId: 'lint-reaffirm-1',
       id: firstId(first),
       relation: 'reaffirms',
-      text: 'The limit is 100 requests each minute.',
+      assertionOrigin: 'source',
       evidence: [evidenceId()],
     });
     expect(lintWiki(tempDir).stats.claimContradictionCount).toBe(0);
+  });
+
+  it('does not report two unrelated claims about one page', () => {
+    runClaimWrite(tempDir, addInput({ text: 'The login limit is 100 requests per minute.' }));
+    runClaimWrite(tempDir, addInput({ text: 'The session limit is 30 minutes.' }));
+    expect(lintWiki(tempDir).stats.claimContradictionCount).toBe(0);
+  });
+
+  it('reports claim-health when the subject page of a claim is gone', () => {
+    runClaimWrite(tempDir, addInput());
+    fs.rmSync(path.join(tempDir, '.omc', 'wiki', 'auth.md'));
+    const issues = lintWiki(tempDir).issues.filter(issue => issue.type === 'claim-health');
+    expect(issues).toHaveLength(1);
+    expect(issues[0].message).toContain('subject page auth.md not found');
   });
 
   it('reports privacy-review when private evidence backs a claim that is recalled', () => {

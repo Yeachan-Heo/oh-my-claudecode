@@ -4,4 +4,4 @@ export declare function generateSessionFrictionReportWithMatchCount(rawOptions: 
     report: SessionFrictionReport;
     matchingSessions: number;
 }>;
-export type { SessionFrictionReport, SessionFrictionReportOptions, SessionFrictionSession, SessionFrictionSignal, } from './types.js';
+export type { SessionFrictionHygiene, SessionFrictionReport, SessionFrictionReportOptions, SessionFrictionSession, SessionFrictionSignal, } from './types.js';

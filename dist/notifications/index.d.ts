@@ -11,7 +11,8 @@
  */
 export type { NotificationEvent, NotificationPlatform, NotificationConfig, NotificationProfilesConfig, NotificationPayload, NotificationResult, DispatchResult, DiscordNotificationConfig, DiscordBotNotificationConfig, TelegramNotificationConfig, SlackNotificationConfig, SlackBotNotificationConfig, WebhookNotificationConfig, EventNotificationConfig, } from "./types.js";
 export type { HookNotificationConfig, HookEventConfig, PlatformTemplateOverride, TemplateVariable, } from "./hook-config-types.js";
-export { dispatchNotifications, sendDiscord, sendDiscordBot, sendTelegram, sendSlack, sendSlackBot, sendWebhook, } from "./dispatcher.js";
+export type { TelegramDocumentInput } from "./dispatcher.js";
+export { dispatchNotifications, sendDiscord, sendDiscordBot, sendTelegram, sendTelegramDocument, sendSlack, sendSlackBot, sendWebhook, } from "./dispatcher.js";
 export { formatNotification, formatSessionStart, formatSessionEnd, formatSessionIdle, formatAskUserQuestion, formatAgentCall, parseTmuxTail, } from "./formatter.js";
 export { getCurrentTmuxSession, getCurrentTmuxPaneId, getCurrentHerdrPaneId, getTeamTmuxSessions, getTeamHerdrWorkspaces, formatTmuxInfo, } from "./tmux.js";
 export { getNotificationConfig, isEventEnabled, getEnabledPlatforms, getVerbosity, getTmuxTailLines, isEventAllowedByVerbosity, shouldIncludeTmuxTail, } from "./config.js";
@@ -20,7 +21,15 @@ export { interpolateTemplate, validateTemplate, computeTemplateVariables, } from
 export { verifySlackSignature, isTimestampValid, validateSlackEnvelope, validateSlackMessage, SlackConnectionStateTracker, } from "./slack-socket.js";
 export type { SlackConnectionState, SlackValidationResult, SlackSocketEnvelope, } from "./slack-socket.js";
 export { redactTokens } from "./redact.js";
-import type { NotificationEvent, NotificationPayload, DispatchResult } from "./types.js";
+export { reescalateStale } from "./escalation.js";
+/**
+ * Session-start notice for switches that wait for a decision. The dependency-free helper under scripts/lib is loaded
+ * only when OMC_WHATS_NEW_NOTICE=1, so importing notifications never touches zod or the whats-new feature graph and
+ * enabling the switch works in plugin installs without node_modules.
+ */
+export declare function whatsNewNotice(): Promise<string>;
+import type { NotificationEvent, NotificationPlatform, NotificationPayload, DispatchResult } from "./types.js";
+import { type PresenceReading } from "../lib/presence.js";
 /**
  * High-level notification function.
  *
@@ -34,4 +43,8 @@ import type { NotificationEvent, NotificationPayload, DispatchResult } from "./t
 export declare function notify(event: NotificationEvent, data: Partial<NotificationPayload> & {
     sessionId: string;
     profileName?: string;
+    /** Send only to these platforms (an empty list sends nothing); omitted sends to every configured platform. */
+    platforms?: NotificationPlatform[];
+    /** Presence reading the caller already took; notify() uses it instead of reading the source again. */
+    presence?: PresenceReading;
 }): Promise<DispatchResult | null>;

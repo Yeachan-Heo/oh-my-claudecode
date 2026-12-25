@@ -8,7 +8,6 @@ import { z } from 'zod';
 import {
   getWorktreeProjectMemoryPath,
   ensureOmcDir,
-  validateWorkingDirectory,
 } from '../lib/worktree-paths.js';
 import {
   loadProjectMemory,
@@ -27,7 +26,8 @@ import {
   type GuardDecision,
 } from '../lib/memory-guard/guard.js';
 import { findMemoryItem, inputOf } from '../lib/memory-guard/items.js';
-import { resolveProjectMemoryRoot } from '../hooks/project-memory/root.js';
+import { memoryRootOf } from '../hooks/project-memory/root.js';
+import { memoryGuardEnabled } from '../lib/memory-guard/config.js';
 import {
   activeDirectives,
   directiveId,
@@ -36,6 +36,7 @@ import {
   resolveExpiry,
 } from '../hooks/project-memory/directive-lifecycle.js';
 import { mergeProjectMemory } from '../lib/project-memory-merge.js';
+import { guardWikiRoot } from './wiki-root.js';
 import { ToolDefinition } from './types.js';
 
 // ============================================================================
@@ -57,7 +58,7 @@ export const projectMemoryReadTool: ToolDefinition<{
     const { section = 'all', workingDirectory } = args;
 
     try {
-      const root = resolveProjectMemoryRoot(validateWorkingDirectory(workingDirectory));
+      const root = memoryRootOf(workingDirectory);
       const memory = await loadProjectMemory(root);
 
       if (!memory) {
@@ -130,7 +131,7 @@ export const projectMemoryWriteTool: ToolDefinition<{
     const { memory, merge = false, workingDirectory } = args;
 
     try {
-      const root = resolveProjectMemoryRoot(validateWorkingDirectory(workingDirectory));
+      const root = memoryRootOf(workingDirectory);
 
       // Ensure .omc directory exists
       ensureOmcDir('', root);
@@ -151,12 +152,14 @@ export const projectMemoryWriteTool: ToolDefinition<{
           finalMemory = memory as unknown as ProjectMemory;
         }
 
+        // The guard judges what the caller wrote, so the required fields the tool fills in are set after the settlement.
+        // The wiki the guard judges against is the caller's worktree (a linked worktree keeps its own wiki); the notes and directives are the memory root's.
+        const wikiRoot = memoryGuardEnabled() ? guardWikiRoot(workingDirectory) : root;
+        decisions = await settleChangedMemoryItems(wikiRoot, root, previous, finalMemory);
         // Ensure required fields
         if (!finalMemory.version) finalMemory.version = '1.0.0';
         if (!finalMemory.lastScanned) finalMemory.lastScanned = Date.now();
         if (!finalMemory.projectRoot) finalMemory.projectRoot = root;
-
-        decisions = await settleChangedMemoryItems(root, previous, finalMemory);
         await saveProjectMemory(root, finalMemory);
       });
 
@@ -197,7 +200,7 @@ export const projectMemoryAddNoteTool: ToolDefinition<{
     const { category, content, workingDirectory } = args;
 
     try {
-      const root = resolveProjectMemoryRoot(validateWorkingDirectory(workingDirectory));
+      const root = memoryRootOf(workingDirectory);
 
       return await withProjectMemoryLock(root, async () => {
         // Ensure memory exists
@@ -220,8 +223,9 @@ export const projectMemoryAddNoteTool: ToolDefinition<{
         }
 
         const id = `note:${note.timestamp}`;
-        const decision = await judgeMemoryWrite(root, inputOf(note), memory, id);
-        settleMemoryWrite(root, memory, id, decision);
+        const wikiRoot = memoryGuardEnabled() ? guardWikiRoot(workingDirectory) : root;
+        const decision = await judgeMemoryWrite(wikiRoot, root, inputOf(note), memory, id);
+        settleMemoryWrite(wikiRoot, memory, id, decision);
         await saveProjectMemory(root, memory);
 
         return {
@@ -273,7 +277,7 @@ export const projectMemoryAddDirectiveTool: ToolDefinition<{
     const { directive, context = '', priority = 'normal', ttl, expiresAt, workingDirectory } = args;
 
     try {
-      const root = resolveProjectMemoryRoot(validateWorkingDirectory(workingDirectory));
+      const root = memoryRootOf(workingDirectory);
 
       const expiry = resolveExpiry(expiresAt, ttl);
 
@@ -316,8 +320,9 @@ export const projectMemoryAddDirectiveTool: ToolDefinition<{
         // The memory guard keys a directive by its timestamp.
         const guardId = `directive:${newDirective.timestamp}`;
         const stored = findMemoryItem(memory, guardId);
-        const decision = stored ? await judgeMemoryWrite(root, inputOf(stored), memory, guardId) : null;
-        settleMemoryWrite(root, memory, guardId, decision);
+        const wikiRoot = memoryGuardEnabled() ? guardWikiRoot(workingDirectory) : root;
+        const decision = stored ? await judgeMemoryWrite(wikiRoot, root, inputOf(stored), memory, guardId) : null;
+        settleMemoryWrite(wikiRoot, memory, guardId, decision);
         await saveProjectMemory(root, memory, { throwOnError: true });
 
         return {
@@ -357,7 +362,7 @@ export const projectMemoryRemoveDirectiveTool: ToolDefinition<{
     const { id, workingDirectory } = args;
 
     try {
-      const root = resolveProjectMemoryRoot(validateWorkingDirectory(workingDirectory));
+      const root = memoryRootOf(workingDirectory);
 
       return await withProjectMemoryLock(root, async () => {
         const memory = await loadProjectMemory(root);

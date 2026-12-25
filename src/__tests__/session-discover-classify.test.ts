@@ -4,13 +4,16 @@ import { tmpdir } from 'os';
 import { delimiter, join } from 'path';
 import { CLASSIFY_LIMIT, rewritableVerdicts } from '../features/session-history-search/discover.js';
 
-// Fake rtk on PATH: `rtk rewrite -- <command>` logs the command and exits 3 for "git status", "ls -la" and cmd-* commands, 1 otherwise.
+// Fake rtk on PATH: `rtk rewrite -- <command>` logs the command and exits 3 for "git status", "ls -la" and cmd-* commands, 0 with the command
+// printed back for same-* and 0 with no output for silent-*, 1 otherwise.
 function fakeRtk(log: string): string {
   return `#!/bin/sh
 printf '%s\\n' "$3" >> "${log}"
 case "$3" in
   "git status"|"ls -la"|cmd-*) echo "rtk $3"; exit 3 ;;
   slow-*) sleep 5; exit 0 ;;
+  same-*) echo "$3"; exit 0 ;;
+  silent-*) exit 0 ;;
   *) exit 1 ;;
 esac
 `;
@@ -54,10 +57,31 @@ describe.skipIf(process.platform === 'win32')('rewritableVerdicts', () => {
     expect(verdicts?.get('slow-one')).toBeNull();
   }, 60000);
 
+  it('gives the other commands their answers when the heaviest command has none', () => {
+    // rtk is installed, so one missing answer must not turn every verdict into null.
+    const verdicts = rewritableVerdicts([call('slow-one', 10), call('git status', 5)]);
+    expect(verdicts).not.toBeNull();
+    expect(verdicts?.get('slow-one')).toBeNull();
+    expect(verdicts?.get('git status')).toBe(true);
+  }, 60000);
+
+  it('never sends a command with a secret placeholder to rtk and counts it as not rewritable', () => {
+    const command = 'curl -H {{omc-secret:TOKEN}} https://example.test';
+    const verdicts = rewritableVerdicts([call(command, 4000), call('echo hi', 5)]);
+    expect(verdicts?.get(command)).toBe(false);
+    expect(rtkLog()).not.toContain(command);
+  });
+
   it('marks a command rtk rewrites as rewritable and one it does not as not', () => {
     const verdicts = rewritableVerdicts([call('git status', 4000), call('echo hi', 5)]);
     expect(verdicts?.get('git status')).toBe(true);
     expect(verdicts?.get('echo hi')).toBe(false);
+  });
+
+  it('does not count an exit code 0 answer as a rewrite when the text is unchanged or missing', () => {
+    const verdicts = rewritableVerdicts([call('same-cmd', 4000), call('silent-cmd', 5)]);
+    expect(verdicts?.get('same-cmd')).toBe(false);
+    expect(verdicts?.get('silent-cmd')).toBe(false);
   });
 
   it('asks rtk once per distinct command, heaviest first, and leaves out commands that already start with rtk', () => {
@@ -85,6 +109,14 @@ describe.skipIf(process.platform === 'win32')('rewritableVerdicts', () => {
     mkdirSync(empty, { recursive: true });
     process.env.PATH = empty;
     expect(rewritableVerdicts([call('git status', 4000)])).toBeNull();
+  });
+
+  it('returns null when rtk is not on PATH and every command was skipped before rtk was asked', () => {
+    const empty = join(root, 'empty');
+    mkdirSync(empty, { recursive: true });
+    process.env.PATH = empty;
+    // A secret placeholder keeps the command away from rtk, so no answer of rtk is ever seen; only the probe can tell a missing rtk.
+    expect(rewritableVerdicts([call('curl -H {{omc-secret:TOKEN}} https://example.test', 4000)])).toBeNull();
   });
 
   it('returns an empty map when every command already starts with rtk', () => {

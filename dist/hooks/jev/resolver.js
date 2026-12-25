@@ -20,6 +20,7 @@ import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { privatePathMask, servedModelForLog } from '../../../scripts/lib/jev-private-paths.mjs';
 import { appendRegularFile } from '../../../scripts/lib/regular-file.mjs';
+import { offRecordMarkedSync } from '../../../scripts/lib/off-record-gate.mjs';
 import { JEV_PROFILE_NAMES } from '../../../scripts/lib/jev-points.mjs';
 import { JevClientError, queryJev } from './client.js';
 import { ACTIVATED_POINTS, boundExcerpts, excerptCharsFor, isJevEnabled, parseJevConfig, pointState } from './config.js';
@@ -120,6 +121,21 @@ export function jevLogContextOf(source, env = process.env) {
             context[field] = (field === 'cwd' && hidePaths ? hidePaths(value) : value).slice(0, LOG_CONTEXT_MAX_CHARS);
     }
     return context;
+}
+// The session of the hook process, set once by the bridge entry. The recorders that judge a hook call pass no log
+// context, so the off-record gate reads this instead.
+let hookSessionId;
+/** Sets the session of the hook process for the off-record gate. An empty or non-string id clears it. */
+export function setJudgmentSessionId(sessionId) {
+    hookSessionId = typeof sessionId === 'string' && sessionId !== '' ? sessionId : undefined;
+}
+/** The session id of a hook input (snake or camel case), when it is a non-empty string. */
+function sessionIdOfLogContext(source) {
+    if (!source || typeof source !== 'object')
+        return undefined;
+    const input = source;
+    const value = input.session_id ?? input.sessionId;
+    return typeof value === 'string' && value !== '' ? value : undefined;
 }
 /**
  * Rotate one Jev log file before an append. A file larger than maxBytes is
@@ -228,6 +244,11 @@ export async function resolveJudgment(resolveJudgmentArgs) {
     // Twin-decided, no-fetch paths. twin() errors propagate by design.
     if (mode === 'off') {
         return { answer: twinAnswer(), source: 'twin', mode };
+    }
+    // An off-record session (OMC_OFF_RECORD=1 and its marker): nothing is sent, the twin answers as with the point off.
+    // A call that carries no log context is judged for the session of this hook process (setJudgmentSessionId).
+    if (offRecordMarkedSync(sessionIdOfLogContext(args.logContext) ?? hookSessionId)) {
+        return { answer: twinAnswer(), source: 'twin', mode: 'off' };
     }
     if (runtime.openCircuits.has(args.point)) {
         return { answer: twinAnswer(), source: 'twin', mode: 'circuit-open' };

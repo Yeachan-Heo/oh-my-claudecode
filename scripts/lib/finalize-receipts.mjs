@@ -227,8 +227,8 @@ export function commandProblems(commands) {
  * Records a receipt for a finalize command that a verified CI run passed on this commit. No command runs here; the
  * receipt names the CI run in `runId`.
  */
-export function recordCiReceipt(dir, { name, lane, head, runId }) {
-  const receipt = { name, lane: lane ?? null, head, exitCode: 0, timedOut: false, at: new Date().toISOString(), source: 'ci-evidence', runId };
+export function recordCiReceipt(dir, { name, lane, run, head, runId }) {
+  const receipt = { name, lane: lane ?? null, head, runSha256: commandRunHash(run), exitCode: 0, timedOut: false, at: new Date().toISOString(), source: 'ci-evidence', runId };
   writeReceipt(dir, receipt);
   return receipt;
 }

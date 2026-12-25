@@ -8,7 +8,9 @@ import type { LearnedSkill } from './types.js';
  * Load all skills for a project.
  * Project skills override user skills with same ID.
  */
-export declare function loadAllSkills(projectRoot: string | null): LearnedSkill[];
+export declare function loadAllSkills(projectRoot: string | null, options?: {
+    scope?: 'project' | 'user' | 'all';
+}): LearnedSkill[];
 /**
  * Load a specific skill by ID.
  */

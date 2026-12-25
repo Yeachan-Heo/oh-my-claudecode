@@ -26,7 +26,11 @@ export type OwnerFenceCheck = {
     ok: false;
     reason: 'missing' | 'malformed' | 'superseded' | 'mismatch';
 };
-export declare function processStartIdentityForPlatform(pid: number, platform?: NodeJS.Platform, exec?: typeof execFileSync): string | null;
+/**
+ * `timeoutMs` bounds every exec-based probe (PowerShell, sysctl, ps) when a caller passes it; without it each probe runs
+ * unbounded. The Linux /proc read is a synchronous file read and is not bounded.
+ */
+export declare function processStartIdentityForPlatform(pid: number, platform?: NodeJS.Platform, exec?: typeof execFileSync, timeoutMs?: number): string | null;
 export declare function isValidProcessStartIdentity(value: unknown, platform?: NodeJS.Platform): value is string;
 /**
  * Return a process creation token suitable for destructive resource
@@ -36,7 +40,9 @@ export declare function isValidProcessStartIdentity(value: unknown, platform?: N
  */
 export declare function strictProcessStartIdentityForPlatform(pid: number, platform?: NodeJS.Platform, exec?: typeof execFileSync, read?: typeof readFileSync): string | null;
 export declare function isValidStrictProcessStartIdentity(value: unknown, platform?: NodeJS.Platform): value is string;
-export declare function currentProcessStartIdentity(pid?: number): string | null;
+/** Hook callers and the hand-over lock pass `PROCESS_START_PROBE_TIMEOUT_MS`; other callers leave the probe unbounded. */
+export declare const PROCESS_START_PROBE_TIMEOUT_MS = 1000;
+export declare function currentProcessStartIdentity(pid?: number, timeoutMs?: number): string | null;
 export declare function currentStrictProcessStartIdentity(pid?: number): string | null;
 export type ProcessIdentityObservation = 'matching' | 'dead' | 'unknown';
 /**
@@ -45,7 +51,7 @@ export type ProcessIdentityObservation = 'matching' | 'dead' | 'unknown';
  * destructive cleanup.
  */
 export declare function observeProcessIdentity(record: Pick<TeamRuntimeOwnerEpoch, 'pid' | 'process_started_at'>): ProcessIdentityObservation;
-export declare function isProcessIdentityDead(record: Pick<OwnerEpochRecord, 'pid' | 'process_started_at'>): boolean;
+export declare function isProcessIdentityDead(record: Pick<OwnerEpochRecord, 'pid' | 'process_started_at'>, timeoutMs?: number): boolean;
 export declare function readLatestOwnerEpoch(cwd: string, teamName: string): OwnerEpochRecord | null;
 /** Publish a complete, canonical epoch through a hard link. Epoch files are never reclaimed. */
 export declare function publishOwnerEpoch(cwd: string, teamName: string, epoch: number, input?: OwnerEpochInput): OwnerEpochRecord;

@@ -340,7 +340,16 @@ export function recordPattern(state, problem, solution) {
  * Get ready-to-suggest skills (confidence above threshold).
  */
 export function getSuggestedSkills(state, threshold = DEFAULT_SUGGESTION_THRESHOLD) {
-    return state.suggestedSkills
+    // suggestedSkills holds only patterns at the default threshold; a lower
+    // threshold also needs the other recorded patterns. Keeping suggestedSkills
+    // first preserves the order of ties at the default threshold.
+    // Patterns are identified by id, so a copy of a pattern in both lists is returned once.
+    const candidates = new Map();
+    for (const p of [...state.suggestedSkills, ...state.patterns.values()]) {
+        if (!candidates.has(p.id))
+            candidates.set(p.id, p);
+    }
+    return [...candidates.values()]
         .filter((p) => p.confidence >= threshold)
         .sort((a, b) => b.confidence - a.confidence);
 }

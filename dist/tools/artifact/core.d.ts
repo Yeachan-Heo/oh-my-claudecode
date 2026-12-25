@@ -39,6 +39,11 @@ declare const cronSchema: z.ZodObject<{
 }>;
 export type ArtifactBinding = z.infer<typeof bindingSchema>;
 export type ArtifactCron = z.infer<typeof cronSchema>;
+/**
+ * The pathname a cron path names, as a request to it carries it: the query and the fragment are not part of the path a
+ * cron guard compares. The path is read after a fixed origin, so `//tasks` stays a path and `/a/../tasks` resolves.
+ */
+export declare function cronPathname(path: string): string;
 /** What an artifact deploys, from its artifact.json. Without one, every file is a public static file. */
 export interface ArtifactManifest {
     /** The folder served as the public files, relative to the published folder. */
@@ -62,6 +67,11 @@ export declare function requiredCapabilities(manifest: ArtifactManifest): Artifa
 /** What a publish saved: where it went, and the provider's own state for the next update or delete. */
 export declare const artifactReceiptSchema: z.ZodObject<{
     id: z.ZodString;
+    /**
+     * `published` when the provider sent the files; `local` when no credentials let it send anything. A receipt written
+     * before this field existed came from a provider that sent the files, so it reads as `published`.
+     */
+    status: z.ZodDefault<z.ZodEnum<["published", "local"]>>;
     provider: z.ZodString;
     /** The pinned destination. An update or delete against another destination is refused. */
     target: z.ZodString;
@@ -72,20 +82,22 @@ export declare const artifactReceiptSchema: z.ZodObject<{
     updated: z.ZodString;
 }, "strip", z.ZodTypeAny, {
     provider: string;
+    url: string;
+    status: "published" | "local";
     id: string;
     target: string;
     updated: string;
-    url: string;
     objects: string[];
     state?: unknown;
 }, {
     provider: string;
+    url: string;
     id: string;
     target: string;
     updated: string;
-    url: string;
     objects: string[];
     state?: unknown;
+    status?: "published" | "local" | undefined;
 }>;
 export type ArtifactReceipt = z.infer<typeof artifactReceiptSchema>;
 export interface ArtifactPublishRequest {
@@ -99,11 +111,16 @@ export interface ArtifactPublishRequest {
     readonly manifest: ArtifactManifest;
     /** The receipt of the previous publish of this artifact, if any. */
     readonly previous?: ArtifactReceipt;
+    /** Saves a result before the provider does work that can fail after the upload, such as deleting earlier versions. */
+    readonly record?: (result: ArtifactPublishResult) => void;
 }
 export interface ArtifactPublishResult {
+    readonly status: 'published' | 'local';
     readonly url: string;
     readonly objects: readonly string[];
     readonly state: unknown;
+    /** Earlier versions the provider could not delete. They stay public and are named in the publish output. */
+    readonly leftPublic?: readonly string[];
 }
 export interface ArtifactProvider {
     readonly id: string;
@@ -112,7 +129,7 @@ export interface ArtifactProvider {
     /** The destination this provider publishes to right now, such as s3:host/bucket/prefix. */
     target(): Promise<string>;
     publish(request: ArtifactPublishRequest): Promise<ArtifactPublishResult>;
-    /** Removes what the receipt lists. Anything the receipt does not list stays. */
+    /** Removes what the receipt lists. Anything the receipt does not list stays. Throws, naming what stays public, when a removal fails. */
     remove(receipt: ArtifactReceipt): Promise<void>;
 }
 export type ArtifactProviders = Readonly<Record<string, ArtifactProvider>>;

@@ -7,6 +7,10 @@
 import { z } from 'zod';
 import { getWorktreeNotepadPath, ensureOmcDir, validateWorkingDirectory, } from '../lib/worktree-paths.js';
 import { getPriorityContext, getWorkingMemory, getManualSection, setPriorityContext, addWorkingMemoryEntry, addManualEntry, pruneOldEntries, getNotepadStats, formatFullNotepad, DEFAULT_CONFIG, } from '../hooks/notepad/index.js';
+import { guardLine, judgeMemoryWrite } from '../lib/memory-guard/guard.js';
+import { memoryRootOf } from '../hooks/project-memory/root.js';
+import { guardWikiRoot } from './wiki-root.js';
+import { memoryGuardEnabled } from '../lib/memory-guard/config.js';
 const SECTION_NAMES = ['all', 'priority', 'working', 'manual'];
 // ============================================================================
 // notepad_read - Read notepad content
@@ -96,6 +100,7 @@ export const notepadWritePriorityTool = {
             const root = validateWorkingDirectory(workingDirectory);
             // Ensure .omc directory exists
             ensureOmcDir('', root);
+            const decision = memoryGuardEnabled() ? await judgeMemoryWrite(guardWikiRoot(workingDirectory), memoryRootOf(workingDirectory), { kind: 'notepad', title: '', text: content, tags: [] }) : null;
             const result = setPriorityContext(root, content);
             if (!result.success) {
                 return {
@@ -106,7 +111,7 @@ export const notepadWritePriorityTool = {
                         }]
                 };
             }
-            let response = `Successfully wrote to Priority Context (${content.length} chars)`;
+            let response = `Successfully wrote to Priority Context (${content.length} chars)${guardLine(decision)}`;
             if (result.warning) {
                 response += `\n\n**Warning:** ${result.warning}`;
             }
@@ -143,6 +148,7 @@ export const notepadWriteWorkingTool = {
             const root = validateWorkingDirectory(workingDirectory);
             // Ensure .omc directory exists
             ensureOmcDir('', root);
+            const decision = memoryGuardEnabled() ? await judgeMemoryWrite(guardWikiRoot(workingDirectory), memoryRootOf(workingDirectory), { kind: 'notepad', title: '', text: content, tags: [] }) : null;
             const success = addWorkingMemoryEntry(root, content);
             if (!success) {
                 return {
@@ -156,7 +162,7 @@ export const notepadWriteWorkingTool = {
             return {
                 content: [{
                         type: 'text',
-                        text: `Successfully added entry to Working Memory (${content.length} chars)`
+                        text: `Successfully added entry to Working Memory (${content.length} chars)${guardLine(decision)}`
                     }]
             };
         }
@@ -186,6 +192,7 @@ export const notepadWriteManualTool = {
             const root = validateWorkingDirectory(workingDirectory);
             // Ensure .omc directory exists
             ensureOmcDir('', root);
+            const decision = memoryGuardEnabled() ? await judgeMemoryWrite(guardWikiRoot(workingDirectory), memoryRootOf(workingDirectory), { kind: 'notepad', title: '', text: content, tags: [] }) : null;
             const success = addManualEntry(root, content);
             if (!success) {
                 return {
@@ -199,7 +206,7 @@ export const notepadWriteManualTool = {
             return {
                 content: [{
                         type: 'text',
-                        text: `Successfully added entry to MANUAL section (${content.length} chars)`
+                        text: `Successfully added entry to MANUAL section (${content.length} chars)${guardLine(decision)}`
                     }]
             };
         }

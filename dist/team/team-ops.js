@@ -13,14 +13,18 @@ import { existsSync } from 'node:fs';
 import { appendFile, lstat, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { TeamPaths, absPath } from './state-paths.js';
+import { advanceWorkerWorktreeToBase, assertWorkerWorktreeHasBase, autoCommitWorkerWorktree, untrackedFilesUnder, getWorktreePath, isInstalledRootAgentsOverlay, workerWorktreeChangesOutside, workerWorktreeHead, } from './git-worktree.js';
+import { workerWorktreeCommitBlock } from './worker-commit-cadence.js';
 import { normalizeTeamManifest, resolveMaxWorkers } from './governance.js';
 import { normalizeTeamGovernance } from './governance.js';
 import { isValidPersistedMaxWorkers, migrateTeamConfigRevision, readRevisionedTeamConfig, saveTeamConfigAtRevision } from './monitor.js';
 import { withProcessIdentityFileLock } from './process-identity-lock.js';
+import { loadCurrentWorkerLaunchAttempt } from './worker-launch-ack.js';
 import { isTerminalTeamTaskStatus, canTransitionTeamTaskStatus, TASK_ID_SAFE_PATTERN, TEAM_TASK_STATUSES, } from './contracts.js';
-import { adoptRecoveryReservations as adoptRecoveryReservationsImpl, claimTask as claimTaskImpl, requeueRecoveredTask as requeueRecoveredTaskImpl, transitionTaskStatus as transitionTaskStatusImpl, releaseTaskClaim as releaseTaskClaimImpl, renewTaskClaim as renewTaskClaimImpl, listTasks as listTasksImpl, createTaskRecord, validateTaskDependencies, } from './state/tasks.js';
+import { adoptRecoveryReservations as adoptRecoveryReservationsImpl, claimTask as claimTaskImpl, releaseRecoveryReservation as releaseRecoveryReservationImpl, requeueRecoveredTask as requeueRecoveredTaskImpl, transitionTaskStatus as transitionTaskStatusImpl, releaseTaskClaim as releaseTaskClaimImpl, renewTaskClaim as renewTaskClaimImpl, listTasks as listTasksImpl, createTaskRecord, validateTaskDependencies, } from './state/tasks.js';
 import { publishTaskRecoveryCheckpoint as publishTaskRecoveryCheckpointImpl, readTaskRecoveryCheckpoint, selectTaskRecoveryCheckpoint, } from './task-recovery-checkpoint.js';
 import { canonicalizeTeamConfigWorkers } from './worker-canonicalization.js';
+import { recordTrackRecordOutcome, trackRecordKey } from './track-record.js';
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
@@ -260,6 +264,9 @@ function configFromManifest(manifest) {
         team_state_root: manifest.team_state_root,
         workspace_mode: manifest.workspace_mode,
         worktree_mode: manifest.worktree_mode,
+        ...(manifest.pr_flow_base_branch !== undefined ? { pr_flow_base_branch: manifest.pr_flow_base_branch } : {}),
+        ...(manifest.track_record_enabled !== undefined ? { track_record_enabled: manifest.track_record_enabled } : {}),
+        ...(manifest.stack_base === true ? { stack_base: true } : {}),
         leader_pane_id: manifest.leader_pane_id,
         hud_pane_id: manifest.hud_pane_id,
         resize_hook_name: manifest.resize_hook_name,
@@ -356,6 +363,20 @@ export async function teamWriteWorkerInbox(teamName, workerName, prompt, cwd) {
 // ---------------------------------------------------------------------------
 // Task operations
 // ---------------------------------------------------------------------------
+/**
+ * base_task_id is a named-mode, switch-gated, depends_on-only field: reject any other shape at creation. The switch is the one
+ * stored in the team config at start, the same one the completion reads, so the creating process needs no env of its own.
+ */
+function assertStackBaseTask(task, config) {
+    if (task.base_task_id === undefined)
+        return;
+    if (config.stack_base !== true)
+        throw new Error('stack_base_disabled');
+    if (config.worktree_mode !== 'named')
+        throw new Error('stack_base_requires_named_mode');
+    if (!task.depends_on?.includes(task.base_task_id))
+        throw new Error('stack_base_not_dependency');
+}
 export async function teamCreateTask(teamName, task, cwd) {
     // Reject malformed dependency fields before entering the config/task
     // transaction. The assigned task id is checked again below for self-links.
@@ -370,7 +391,7 @@ export async function teamCreateTask(teamName, task, cwd) {
         // below advances past it, so the counter is not a reliable predictor of
         // the assigned id and a self-link against it may be a valid dependency
         // on the orphan. Only preflight self-links the counter can still know.
-        && !existsSync(canonicalTaskFilePath(teamName, String(preflightConfig.next_task_id), cwd))) {
+        && !taskFileCandidates(teamName, String(preflightConfig.next_task_id), cwd).some((path) => existsSync(path))) {
         validateTaskDependencies({
             ...requestedDependencies,
             id: String(preflightConfig.next_task_id),
@@ -393,16 +414,16 @@ export async function teamCreateTask(teamName, task, cwd) {
             // Never overwrite that file: advance past it so the orphaned task
             // (potentially claimed and in progress) stays intact.
             let idNumber = revisioned.config.next_task_id ?? 1;
-            let createdTaskPath = canonicalTaskFilePath(teamName, String(idNumber), cwd);
-            while (existsSync(createdTaskPath)) {
+            while (taskFileCandidates(teamName, String(idNumber), cwd).some((path) => existsSync(path))) {
                 idNumber += 1;
-                createdTaskPath = canonicalTaskFilePath(teamName, String(idNumber), cwd);
             }
+            const createdTaskPath = canonicalTaskFilePath(teamName, String(idNumber), cwd);
             const nextId = String(idNumber);
             validateTaskDependencies({
                 id: nextId,
                 ...requestedDependencies,
             }, 'invalid_task_dependencies');
+            assertStackBaseTask(task, revisioned.config);
             const created = createTaskRecord(nextId, task);
             const normalized = normalizeTaskRecord(created);
             const serializedTask = JSON.stringify(normalized, null, 2);
@@ -493,6 +514,9 @@ export async function teamUpdateTask(teamName, taskId, updates, cwd) {
                     blocked_by: [...dependencyIds],
                 };
             }
+            // base_task_id is fixed at creation. A stacked task keeps its base in depends_on, or the base can be claimed late.
+            if (Object.prototype.hasOwnProperty.call(updates, 'base_task_id'))
+                throw new Error('stack_base_immutable');
             const merged = {
                 ...normalizeTask(existing),
                 ...updates,
@@ -501,6 +525,9 @@ export async function teamUpdateTask(teamName, taskId, updates, cwd) {
                 created_at: existing.created_at,
                 version: Math.max(1, existing.version ?? 1) + 1,
             };
+            if (existing.base_task_id !== undefined && !merged.depends_on?.includes(existing.base_task_id)) {
+                throw new Error('stack_base_not_dependency');
+            }
             validateTaskDependencies(merged, 'invalid_task_dependencies');
             const normalized = normalizeTaskRecord(merged);
             const p = canonicalTaskFilePath(teamName, taskId, cwd);
@@ -514,7 +541,62 @@ export async function teamUpdateTask(teamName, taskId, updates, cwd) {
     }
     throw new Error(`Failed to acquire task update lock for task ${taskId} in team ${teamName} after ${timeoutMs}ms`);
 }
+async function readStackBase(teamName, taskId, cwd) {
+    const task = await teamReadTask(teamName, taskId, cwd);
+    if (!task?.base_task_id)
+        return undefined;
+    const base = await teamReadTask(teamName, task.base_task_id, cwd);
+    const recorded = base?.metadata?.worktree_completion_commit;
+    const completionCommit = typeof recorded === 'string' && recorded.trim() !== '' ? recorded.trim() : undefined;
+    const refusal = base?.metadata?.worktree_completion_refusal;
+    const completionRefusal = typeof refusal === 'string' && refusal.trim() !== '' ? refusal.trim() : undefined;
+    return { id: task.base_task_id, owner: base?.owner ?? null, completionCommit, completionRefusal };
+}
+/**
+ * The roster a claim sees. While a team starts up the leader may have written worker_count but not
+ * the workers array yet, so worker_count alone announces worker-1..N (without launch data).
+ */
+function claimRoster(config, workerName) {
+    if (config.workers.length > 0)
+        return config.workers;
+    const match = /^worker-(\d+)$/.exec(workerName);
+    const workerIndex = match ? Number.parseInt(match[1], 10) : 0;
+    const workerCount = config.worker_count ?? 0;
+    if (workerIndex < 1 || workerIndex > workerCount)
+        return config.workers;
+    return Array.from({ length: workerCount }, (_, index) => ({ name: `worker-${index + 1}` }));
+}
+async function isTeamWorkerClaimFenced(teamName, workerName, cwd, launchAttemptId) {
+    const config = await teamReadConfig(teamName, cwd);
+    if (!config)
+        return true;
+    const worker = claimRoster(config, workerName).find((candidate) => candidate.name === workerName);
+    if (!worker)
+        return true;
+    for (const recovery of [config.active_recovery, config.last_recovery]) {
+        if (recovery?.worker_name === workerName &&
+            existsSync(absPath(cwd, TeamPaths.recoveryRefusalSettlement(teamName, recovery.recovery_id)))) {
+            return true;
+        }
+    }
+    if (!launchAttemptId || !worker.launch_attempt_id)
+        return false;
+    if (launchAttemptId !== worker.launch_attempt_id)
+        return true;
+    const provider = worker.launch_descriptor?.provider ?? worker.worker_cli;
+    if (!config.instance_id || !worker.pane_id || !provider)
+        return true;
+    const current = await loadCurrentWorkerLaunchAttempt({
+        cwd,
+        teamName,
+        workerName,
+        instanceId: config.instance_id,
+        provider: provider,
+    });
+    return current?.attempt_id !== launchAttemptId;
+}
 export async function teamClaimTask(teamName, taskId, workerName, expectedVersion, cwd) {
+    const stackBase = await readStackBase(teamName, taskId, cwd);
     const config = await teamReadConfig(teamName, cwd);
     const governance = normalizeTeamGovernance(config?.governance, config?.policy);
     if (governance.plan_approval_required) {
@@ -526,38 +608,158 @@ export async function teamClaimTask(teamName, taskId, workerName, expectedVersio
             }
         }
     }
+    const launchAttemptId = process.env.OMC_WORKER_LAUNCH_ATTEMPT_ID;
     return claimTaskImpl(taskId, workerName, expectedVersion, {
         teamName,
         cwd,
         readTask: teamReadTask,
+        claimGate: governance.plan_approval_required
+            ? async (task) => !task.requires_code_change
+                || (await teamReadTaskApproval(teamName, task.id, cwd))?.status === 'approved'
+            : undefined,
         readTeamConfig: async (tn, c) => {
             const cfg = await teamReadConfig(tn, c);
             if (!cfg)
                 return null;
-            if (cfg.workers.length > 0)
-                return cfg;
-            const match = /^worker-(\d+)$/.exec(workerName);
-            const workerIndex = match ? Number.parseInt(match[1], 10) : 0;
-            if (workerIndex >= 1 && workerIndex <= (cfg.worker_count ?? 0)) {
-                return {
-                    ...cfg,
-                    workers: Array.from({ length: cfg.worker_count ?? 0 }, (_, index) => ({
-                        name: `worker-${index + 1}`,
-                    })),
-                };
-            }
-            return cfg;
+            const workers = claimRoster(cfg, workerName);
+            return workers === cfg.workers ? cfg : { ...cfg, workers };
         },
         withTaskClaimLock,
         normalizeTask,
         isTerminalTaskStatus: isTerminalTeamTaskStatus,
         taskFilePath: (tn, tid, c) => canonicalTaskFilePath(tn, tid, c),
         writeAtomic,
-        launchAttemptId: process.env.OMC_WORKER_LAUNCH_ATTEMPT_ID,
+        launchAttemptId,
+        isClaimFenced: () => isTeamWorkerClaimFenced(teamName, workerName, cwd, launchAttemptId),
+        taskBaseline: async (ownerName) => {
+            const worker = config?.workers.find((entry) => entry.name === ownerName);
+            if (!worker?.worktree_path)
+                return undefined;
+            const head = workerWorktreeHead(worker.worktree_path);
+            return head ? { worktree_baseline_commit: head } : undefined;
+        },
+        prepareWorktree: () => {
+            if (stackBase === undefined)
+                return undefined;
+            if (stackBase.owner === null)
+                return 'the base task has no owner yet';
+            // The claim runs in the worker pane, which does not carry the leader's switch. Creation is the gate.
+            if (stackBase.completionCommit === undefined) {
+                if (stackBase.completionRefusal !== undefined) {
+                    return `the base task ${stackBase.id} has no completion commit: ${stackBase.completionRefusal}. `
+                        + 'Create a new base task, or create this task without base_task_id.';
+                }
+                return `the base task ${stackBase.id} has no completion commit: its worker had no worktree when it completed. `
+                    + 'Create a new base task, or create this task without base_task_id.';
+            }
+            try {
+                // The base is the commit the base task completed with, never the owner's live HEAD, which moves on afterwards.
+                if (stackBase.owner === workerName) {
+                    assertWorkerWorktreeHasBase(teamName, workerName, cwd, stackBase.completionCommit);
+                }
+                else {
+                    advanceWorkerWorktreeToBase(teamName, workerName, cwd, stackBase.completionCommit);
+                }
+                return undefined;
+            }
+            catch (error) {
+                return error instanceof Error ? error.message : String(error);
+            }
+        },
     });
+}
+/**
+ * Whether a worker worktree status entry is leader overlay that completion ignores: the root AGENTS.md while it is still the installed
+ * overlay, and untracked `.claude/` content. A tracked change in `.claude/` is the worker's own work.
+ */
+function isHarnessOverlayEntry(statusPath, status, agentsIsOverlay) {
+    const path = statusPath.replace(/\/$/, '');
+    if (path === 'AGENTS.md')
+        return agentsIsOverlay;
+    return (path === '.claude' || path.startsWith('.claude/')) && status === '??';
+}
+/** Completion retries its commit and status check while another git process holds the index lock. */
+const COMPLETION_ATTEMPTS = 5;
+const COMPLETION_RETRY_MS = 200;
+const COMPLETION_COMMIT_MESSAGE = 'Auto-commit worker work at task completion';
+const INDEX_LOCK_FAILURE = /index\.lock/;
+/**
+ * The reason a completed worker's worktree cannot serve as a base, undefined when it can. A worktree in an unfinished rebase or merge,
+ * or paused by the leader, is retried like a locked index and refused once the retries run out, before anything is committed. With
+ * auto-merge enabled the pending work is committed first.
+ */
+async function completionRefusalFor(teamName, cwd, ownerName, wtPath, autoMerge) {
+    // The new .claude files are listed before every commit attempt and kept across the retries: a file an earlier attempt staged no
+    // longer lists as untracked, so a retry after a failed unstage would commit it unless the earlier listing still counts.
+    const claudeNewFiles = new Set();
+    for (let attempt = 1;; attempt += 1) {
+        const blocked = workerWorktreeCommitBlock(wtPath);
+        const agentsIsOverlay = isInstalledRootAgentsOverlay(cwd, teamName, ownerName, wtPath);
+        let commitError;
+        if (blocked === undefined && autoMerge) {
+            const listed = untrackedFilesUnder(wtPath, ['.claude']);
+            if ('error' in listed) {
+                commitError = listed.error;
+            }
+            else {
+                for (const file of listed.files)
+                    claudeNewFiles.add(file);
+                commitError = autoCommitWorkerWorktree(wtPath, agentsIsOverlay ? ['AGENTS.md'] : [], [...claudeNewFiles], COMPLETION_COMMIT_MESSAGE);
+            }
+        }
+        const check = workerWorktreeChangesOutside(wtPath, (statusPath, status) => isHarnessOverlayEntry(statusPath, status, agentsIsOverlay));
+        const retry = blocked !== undefined || INDEX_LOCK_FAILURE.test(commitError ?? check.error ?? '');
+        if (retry && attempt < COMPLETION_ATTEMPTS) {
+            await new Promise((resolve) => setTimeout(resolve, COMPLETION_RETRY_MS));
+            continue;
+        }
+        if (blocked !== undefined)
+            return `worker ${ownerName} has ${blocked} at completion`;
+        // A commit that fails on a clean worktree lost a race to the poller: the work is already in HEAD, so it is not refused.
+        if (commitError !== undefined && (check.error !== undefined || check.changed))
+            return `worker ${ownerName} could not commit its work at completion: ${commitError}`;
+        if (check.error !== undefined)
+            return `worker ${ownerName} could not read its worktree at completion: ${check.error}`;
+        return check.changed ? `worker ${ownerName} had uncommitted changes at completion` : undefined;
+    }
+}
+/**
+ * Metadata a completed task records for the stacked tasks that start from its worker: the worker's HEAD as the completion
+ * commit. With auto-merge enabled the pending work is committed first. Work outside the overlay is never recorded as a base:
+ * only its reason is, and a dependent claim is refused with it. Completion itself still goes through. Shared by the transition
+ * and the CLI verdict write, so both record the same commit. Without the switch stored at team start nothing is checked, committed or recorded,
+ * as on dev.
+ */
+export async function completionMetadataFor(teamName, cwd, ownerName) {
+    // The switch is the one stored at team start: the process that completes the task may not carry the env.
+    const config = await teamReadConfig(teamName, cwd);
+    if (config?.stack_base !== true)
+        return undefined;
+    const wtPath = getWorktreePath(cwd, teamName, ownerName);
+    if (!existsSync(wtPath))
+        return undefined;
+    const refusal = await completionRefusalFor(teamName, cwd, ownerName, wtPath, config?.service_descriptor?.auto_merge_enabled === true);
+    if (refusal !== undefined)
+        return { worktree_completion_refusal: refusal };
+    const head = workerWorktreeHead(wtPath);
+    return head ? { worktree_completion_commit: head } : undefined;
+}
+/**
+ * Track record write for a finished task. The switch is decided at team start and stored in the config:
+ * worker processes never get OMC_TEAM_TRACK_RECORD. Shared by the status transition and the CLI verdict publish.
+ */
+export async function recordTeamTrackRecordOutcome(teamName, cwd, owner, outcome, durationMs) {
+    const config = await teamReadConfig(teamName, cwd);
+    if (!config || config.track_record_enabled !== true)
+        return;
+    const worker = config.workers.find((candidate) => candidate.name === owner);
+    if (!worker?.worker_cli)
+        return;
+    await recordTrackRecordOutcome(cwd, trackRecordKey(worker.worker_cli, worker.role), { kind: outcome, durationMs });
 }
 export async function teamTransitionTaskStatus(teamName, taskId, from, to, claimToken, cwd, terminalData) {
     return transitionTaskStatusImpl(taskId, from, to, claimToken, terminalData, {
+        completionMetadata: (ownerName) => completionMetadataFor(teamName, cwd, ownerName),
         teamName,
         cwd,
         readTask: teamReadTask,
@@ -570,6 +772,7 @@ export async function teamTransitionTaskStatus(teamName, taskId, from, to, claim
         writeAtomic,
         appendTeamEvent: teamAppendEvent,
         markTaskCompleted: teamMarkTaskCompleted,
+        recordOutcome: ({ owner, outcome, durationMs }) => recordTeamTrackRecordOutcome(teamName, cwd, owner, outcome, durationMs),
     });
 }
 export async function teamReleaseTaskClaim(teamName, taskId, claimToken, workerName, cwd) {
@@ -629,6 +832,10 @@ export async function teamPublishTaskRecoveryCheckpoint(input, cwd) {
 }
 export async function teamRequeueRecoveredTask(teamName, cwd, input) {
     return requeueRecoveredTaskImpl(input, recoveryTransitionDeps(teamName, cwd));
+}
+/** Runtime-owner-only: returns a task this recovery reserved to the queue when the recovery ends refused. */
+export async function teamReleaseRecoveryReservation(teamName, cwd, taskId, recoveryId, workerName) {
+    return releaseRecoveryReservationImpl(taskId, recoveryId, recoveryTransitionDeps(teamName, cwd), workerName);
 }
 /** Runtime-owner-only continuation adoption; call before provider launch. */
 export async function teamAdoptRecoveryReservations(teamName, cwd, taskIds, workerName, proof, launchAttemptId) {
@@ -696,11 +903,19 @@ async function readLegacyMailboxJsonl(teamName, workerName, cwd) {
         return { worker: workerName, messages: [] };
     }
 }
-async function readMailbox(teamName, workerName, cwd) {
+async function readMailbox(teamName, workerName, cwd, { failClosed = false } = {}) {
     const p = absPath(cwd, TeamPaths.mailbox(teamName, workerName));
-    const mailbox = await readJsonSafe(p);
-    if (mailbox && Array.isArray(mailbox.messages)) {
-        return { worker: workerName, messages: mailbox.messages };
+    // Write paths pass failClosed: a canonical mailbox that exists but cannot be
+    // parsed or has no message array must not be replaced by a write. Read-only
+    // callers keep the legacy JSONL fallback.
+    const state = await readPersistedJson(p);
+    if (state.kind === 'invalid' && failClosed)
+        throw persistedStateError(p, state.cause);
+    if (state.kind === 'value') {
+        if (Array.isArray(state.value?.messages))
+            return { worker: workerName, messages: state.value.messages };
+        if (failClosed)
+            throw persistedStateError(p, 'schema');
     }
     return readLegacyMailboxJsonl(teamName, workerName, cwd);
 }
@@ -737,7 +952,8 @@ function validateStrictCanonicalMailboxMessage(raw, messageIndex) {
         return { kind: 'malformed_message', messageIndex, field: 'from_worker' };
     if (!isStrictCanonicalMailboxText(raw.to_worker))
         return { kind: 'malformed_message', messageIndex, field: 'to_worker' };
-    if (!isStrictCanonicalMailboxText(raw.body))
+    // The body is content, so edge whitespace is kept as written; only an empty body is malformed.
+    if (typeof raw.body !== 'string' || raw.body.trim() === '')
         return { kind: 'malformed_message', messageIndex, field: 'body' };
     if (!isStrictCanonicalMailboxTimestamp(raw.created_at))
         return { kind: 'malformed_message', messageIndex, field: 'created_at' };
@@ -810,7 +1026,7 @@ async function writeMailbox(teamName, workerName, mailbox, cwd) {
 }
 export async function teamSendMessage(teamName, fromWorker, toWorker, body, cwd) {
     return withMailboxLock(teamName, toWorker, cwd, async () => {
-        const mailbox = await readMailbox(teamName, toWorker, cwd);
+        const mailbox = await readMailbox(teamName, toWorker, cwd, { failClosed: true });
         const message = {
             message_id: randomUUID(),
             from_worker: fromWorker,
@@ -847,7 +1063,7 @@ export async function teamListMailbox(teamName, workerName, cwd) {
 }
 export async function teamMarkMessageDelivered(teamName, workerName, messageId, cwd) {
     return withMailboxLock(teamName, workerName, cwd, async () => {
-        const mailbox = await readMailbox(teamName, workerName, cwd);
+        const mailbox = await readMailbox(teamName, workerName, cwd, { failClosed: true });
         const msg = mailbox.messages.find((m) => m.message_id === messageId);
         if (!msg)
             return false;
@@ -858,7 +1074,7 @@ export async function teamMarkMessageDelivered(teamName, workerName, messageId, 
 }
 export async function teamMarkMessageNotified(teamName, workerName, messageId, cwd) {
     return withMailboxLock(teamName, workerName, cwd, async () => {
-        const mailbox = await readMailbox(teamName, workerName, cwd);
+        const mailbox = await readMailbox(teamName, workerName, cwd, { failClosed: true });
         const msg = mailbox.messages.find((m) => m.message_id === messageId);
         if (!msg)
             return false;
@@ -886,16 +1102,29 @@ export async function teamAppendEvent(teamName, event, cwd) {
 // Approvals
 // ---------------------------------------------------------------------------
 export async function teamReadTaskApproval(teamName, taskId, cwd) {
-    const p = absPath(cwd, TeamPaths.approval(teamName, taskId));
-    return readJsonSafe(p);
+    let normalizedId;
+    try {
+        normalizedId = normalizeTaskId(taskId);
+    }
+    catch {
+        return null;
+    }
+    // Approvals saved before ids were normalized may sit under the raw `task-N` name.
+    for (const name of [normalizedId, `task-${normalizedId}`]) {
+        const record = await readJsonSafe(absPath(cwd, TeamPaths.approval(teamName, name)));
+        if (record)
+            return record;
+    }
+    return null;
 }
 export async function teamWriteTaskApproval(teamName, approval, cwd) {
-    const p = absPath(cwd, TeamPaths.approval(teamName, approval.task_id));
-    await writeAtomic(p, JSON.stringify(approval, null, 2));
+    const taskId = normalizeTaskId(approval.task_id);
+    const p = absPath(cwd, TeamPaths.approval(teamName, taskId));
+    await writeAtomic(p, JSON.stringify({ ...approval, task_id: taskId }, null, 2));
     await teamAppendEvent(teamName, {
         type: 'approval_decision',
         worker: approval.reviewer,
-        task_id: approval.task_id,
+        task_id: taskId,
         reason: `${approval.status}: ${approval.decision_reason}`,
     }, cwd);
 }

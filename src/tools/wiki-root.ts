@@ -34,3 +34,13 @@ export function resolveWikiRoot(
   }
   return { ok: true, root: resolution.root };
 }
+
+/**
+ * The wiki root a memory write is judged and settled against. Unlike memoryRootOf, a linked worktree keeps its own wiki,
+ * so the pages of that worktree are compared. A foreign-repository workingDirectory throws the error the wiki tools reply with.
+ */
+export function guardWikiRoot(workingDirectory: string | undefined): string {
+  const resolved = resolveWikiRoot(workingDirectory);
+  if (!resolved.ok) throw resolved.error;
+  return resolved.root;
+}

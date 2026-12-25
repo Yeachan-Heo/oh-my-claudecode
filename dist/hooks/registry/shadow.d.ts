@@ -24,6 +24,12 @@ export declare function isHookShadowEnabled(): boolean;
  * (continue flag, message presence, decision kind), never content.
  */
 export declare function decisionDigest(output: ShadowDecisionInput | undefined): string;
+/**
+ * Nearest `hooks/hooks.json` at or above `moduleDir`. The depth to the plugin
+ * root differs per bundle (src/ and dist/ sit three levels below it, bridge/
+ * one level), so the search goes up instead of counting levels.
+ */
+export declare function findPluginHooksJson(moduleDir: string): string | null;
 /** Registry derived once per process from the installed hooks.json. */
 export declare function getShadowRegistry(): readonly HookRegistryEntry[];
 /** Reset cached registry (tests only). */

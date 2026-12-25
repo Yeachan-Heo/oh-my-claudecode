@@ -11,6 +11,7 @@ import type { CustomNote, UserDirective } from '../../hooks/project-memory/types
 import { readAllPages } from '../../hooks/wiki/storage.js';
 import type { WikiPage } from '../../hooks/wiki/types.js';
 import { getOmcRoot, getWorktreeNotepadPath } from '../../lib/worktree-paths.js';
+import { localOmcPath } from '../../../scripts/lib/state-root.mjs';
 import {
   closeEvents,
   observationRows,
@@ -76,7 +77,7 @@ function fileTime(path: string): string {
 }
 
 function skillElements(projectRoot: string): BundleElement[] {
-  const dir = join(projectRoot, '.omc', 'skills');
+  const dir = localOmcPath(projectRoot, 'skills');
   if (!existsSync(dir)) return [];
   return readdirSync(dir)
     .filter((name) => name.endsWith('.md'))

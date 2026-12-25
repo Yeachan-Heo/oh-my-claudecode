@@ -4,7 +4,7 @@ export interface SessionEndInput {
     cwd: string;
     permission_mode: string;
     hook_event_name: 'SessionEnd';
-    reason: 'clear' | 'logout' | 'prompt_input_exit' | 'other';
+    reason: 'clear' | 'resume' | 'logout' | 'prompt_input_exit' | 'other';
 }
 export interface SessionMetrics {
     session_id: string;
@@ -35,6 +35,7 @@ export interface SessionEndCleanupWorkerPayload {
     initialTeamNames?: string[];
 }
 export declare function resolveSessionEndCleanupBudgetMs(env?: NodeJS.ProcessEnv): number;
+export declare function hasExplicitNotificationConfig(profileName?: string): boolean;
 /**
  * Get session start time from state files.
  *
@@ -87,21 +88,27 @@ export declare function cleanupModeStates(directory: string, sessionId?: string)
     modesCleaned: string[];
 };
 /**
+ * Removes the mission state file of this session (state/sessions/<id>/mission-state.json). It belongs to the ending
+ * session alone, so the attention queue stops listing its missions. The shared file is cleaned by cleanupMissionState.
+ */
+export declare function cleanupSessionMissionState(directory: string, sessionId: string): boolean;
+/**
  * Clean up mission-state.json entries belonging to this session.
  * Without this, the HUD keeps showing stale mode/mission info after session end.
  *
  * When sessionId is provided, only removes missions whose source is 'session'
- * and whose id contains the sessionId. When sessionId is omitted, removes all
- * session-sourced missions.
+ * and whose id is `session:<sessionId>` or starts with `session:<sessionId>:`.
+ * When sessionId is omitted, removes all session-sourced missions.
  */
 export declare function cleanupMissionState(directory: string, sessionId?: string): number;
 export declare function findSessionOwnedTeams(directory: string, sessionId: string): Promise<string[]>;
-export declare function cleanupSessionOwnedTeams(directory: string, sessionId: string, initialTeamNames?: string[]): Promise<SessionOwnedTeamCleanupResult>;
+export declare function rebindSessionOwnedTeamsOnTransition(directory: string, sessionId: string, source: string): Promise<string[]>;
+export declare function cleanupSessionOwnedTeams(directory: string, sessionId: string, initialTeamNames?: string[], reason?: string): Promise<SessionOwnedTeamCleanupResult>;
 /**
  * Export session summary to .omc/sessions/
  */
 export declare function exportSessionSummary(directory: string, metrics: SessionMetrics): void;
-export declare function cleanupSessionPython(directory: string, sessionId: string): Promise<void>;
+export declare function cleanupSessionPython(directory: string, sessionId: string, fallbackTranscriptPath?: string): Promise<void>;
 /** Compatibility export; durable ownership is handled by the manifest worker. */
 export declare function processSessionEndCleanupWorker(payload: SessionEndCleanupWorkerPayload): Promise<void>;
 export declare function cleanupSessionReplies(sessionId: string): Promise<void>;

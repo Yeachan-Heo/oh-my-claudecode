@@ -81,10 +81,12 @@ export function verifySlackSignature(signingSecret, signature, timestamp, body) 
  * to prevent replay attacks.
  */
 export function isTimestampValid(timestamp, maxAgeSeconds = MAX_TIMESTAMP_AGE_SECONDS) {
-    const requestTime = parseInt(timestamp, 10);
-    if (isNaN(requestTime)) {
+    // Digits only: parseInt would accept trailing text such as "123:extra" and
+    // return 123, which lets a shifted body reuse the signed base string.
+    if (!/^\d+$/.test(timestamp)) {
         return false;
     }
+    const requestTime = parseInt(timestamp, 10);
     const now = Math.floor(Date.now() / 1000);
     return Math.abs(now - requestTime) <= maxAgeSeconds;
 }
@@ -331,15 +333,16 @@ export class SlackSocketClient {
     }
     /**
      * Start the Socket Mode connection.
-     * Obtains a WebSocket URL from Slack and connects.
+     * Obtains a WebSocket URL from Slack and connects. With failOnRefusal, a token that Slack refuses on the
+     * first connection rejects instead of being retried in the background.
      */
-    async start() {
+    async start(options = {}) {
         if (typeof WebSocket === 'undefined') {
             this.log('WARN: WebSocket not available, Slack Socket Mode requires Node 20.10+');
             return;
         }
         this.connectionState.onConnecting();
-        await this.connect();
+        await this.connect(options.failOnRefusal === true);
     }
     /**
      * Gracefully shut down the connection.
@@ -385,12 +388,13 @@ export class SlackSocketClient {
     /**
      * Establish WebSocket connection to Slack Socket Mode.
      */
-    async connect() {
+    async connect(failOnRefusal = false) {
         if (this.isShuttingDown)
             return;
         this.connectionState.onConnecting();
         // Clean up any previous connection before creating a new one
         this.cleanupWs();
+        let refused = false;
         try {
             // Step 1: Get WebSocket URL via apps.connections.open
             const resp = await fetch('https://slack.com/api/apps.connections.open', {
@@ -403,6 +407,7 @@ export class SlackSocketClient {
             });
             const data = await resp.json();
             if (!data.ok || !data.url) {
+                refused = !data.ok;
                 throw new Error(`apps.connections.open failed: ${data.error || 'no url returned'}`);
             }
             // Step 2: Connect via WebSocket with tracked listeners
@@ -433,6 +438,8 @@ export class SlackSocketClient {
         }
         catch (error) {
             this.log(`Slack Socket Mode connection error: ${error instanceof Error ? error.message : String(error)}`);
+            if (failOnRefusal && refused)
+                throw error;
             if (!this.isShuttingDown) {
                 this.scheduleReconnect();
             }

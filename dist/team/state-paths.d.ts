@@ -31,6 +31,19 @@ export declare function normalizeTaskFileStem(taskId: string): string;
  * directory is created.
  */
 export declare function canonicalTeamCwd(cwd: string): string;
+/**
+ * Identity of the team owned by `cwd`: the canonical session state anchor of
+ * `cwd`. Any two directories of the same repository (its root and every
+ * subdirectory) yield the same identity; a linked worktree or a directory
+ * outside git is its own identity.
+ */
+export declare function teamIdentityCwd(cwd: string): string;
+/**
+ * The single derivation of a team's state root (the `.omc` directory that holds
+ * `state/team/{name}`). Every caller goes through this function; the panels'
+ * working directory is never used to pick the root.
+ */
+export declare function teamOmcRoot(cwd: string): string;
 export declare const TeamPaths: {
     readonly root: (teamName: string) => string;
     readonly config: (teamName: string) => string;
@@ -89,6 +102,7 @@ export declare const TeamPaths: {
     readonly recoveryIntent: (teamName: string, recoveryId: string) => string;
     readonly recoveryAttempts: (teamName: string) => string;
     readonly recoveryAttempt: (teamName: string, recoveryId: string) => string;
+    readonly recoveryRefusalSettlement: (teamName: string, recoveryId: string) => string;
     readonly recoveryActivation: (teamName: string, recoveryId: string, paneAttemptId: string) => string;
     readonly recoveryReady: (teamName: string, recoveryId: string, paneAttemptId: string) => string;
     readonly recoveryActivate: (teamName: string, recoveryId: string, paneAttemptId: string) => string;

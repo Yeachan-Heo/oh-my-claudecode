@@ -180,16 +180,92 @@ export function renderBundledSkillBody(skillName, body) {
         ? applyDeepInterviewRuntimeSettings(rewrittenBody)
         : rewrittenBody;
 }
+function isPlainObject(value) {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+function isStringRecord(value) {
+    return isPlainObject(value) && Object.values(value).every((item) => typeof item === 'string');
+}
+function isHttpUrl(value) {
+    try {
+        const protocol = new URL(value).protocol;
+        return protocol === 'http:' || protocol === 'https:';
+    }
+    catch {
+        return false;
+    }
+}
+/** One server of `mcp-servers`, or undefined when its fields do not fit its type. */
+function normalizeSkillMcpServer(value) {
+    if (!isPlainObject(value))
+        return undefined;
+    const type = value.type ?? 'stdio';
+    if (type === 'stdio') {
+        const { command, args, env } = value;
+        if (typeof command !== 'string' || command.trim() === '')
+            return undefined;
+        if (args !== undefined && (!Array.isArray(args) || !args.every((item) => typeof item === 'string')))
+            return undefined;
+        if (env !== undefined && !isStringRecord(env))
+            return undefined;
+        return {
+            type: 'stdio',
+            command,
+            ...(args === undefined ? {} : { args: args }),
+            ...(isStringRecord(env) ? { env } : {}),
+        };
+    }
+    if (type === 'http' || type === 'sse') {
+        const { url, headers } = value;
+        if (typeof url !== 'string' || !isHttpUrl(url))
+            return undefined;
+        if (headers !== undefined && !isStringRecord(headers))
+            return undefined;
+        const kind = type === 'sse' ? 'sse' : 'http';
+        return { type: kind, url, ...(isStringRecord(headers) ? { headers } : {}) };
+    }
+    return undefined;
+}
+/**
+ * Reads the `mcp-servers` frontmatter value: one line of JSON, server name to server. A broken value or server is
+ * dropped with a warning that names the skill and never the value, so the skill still loads without it.
+ */
+export function parseSkillMcpServers(skillName, raw) {
+    if (raw === undefined || raw.trim() === '')
+        return undefined;
+    let parsed;
+    try {
+        parsed = JSON.parse(raw);
+    }
+    catch {
+        console.warn(`skill ${skillName}: mcp-servers is not valid JSON; its MCP servers are ignored`);
+        return undefined;
+    }
+    if (!isPlainObject(parsed)) {
+        console.warn(`skill ${skillName}: mcp-servers is not a JSON object; its MCP servers are ignored`);
+        return undefined;
+    }
+    const config = {};
+    for (const [serverName, value] of Object.entries(parsed)) {
+        const server = normalizeSkillMcpServer(value);
+        if (server)
+            config[serverName] = server;
+        else
+            console.warn(`skill ${skillName}: MCP server ${serverName} is not valid and is ignored`);
+    }
+    return Object.keys(config).length > 0 ? config : undefined;
+}
 /**
  * Load a single skill from a SKILL.md file
  */
-function loadSkillFromFile(skillPath, skillName) {
+export function loadSkillFromFile(skillPath, skillName) {
     try {
         const content = readFileSync(skillPath, 'utf-8');
         const { metadata, body } = parseFrontmatter(content);
         const resolvedName = metadata.name || skillName;
         const safePrimaryName = toSafeSkillName(resolvedName);
         const pipeline = parseSkillPipelineMetadata(metadata);
+        const mcpConfig = parseSkillMcpServers(safePrimaryName, metadata['mcp-servers']);
         const fullBody = readBundledSkillBody(skillPath, metadata, body);
         const renderedBody = renderBundledSkillBody(safePrimaryName, fullBody);
         const template = [
@@ -224,6 +300,7 @@ function loadSkillFromFile(skillPath, skillName) {
                 agent: metadata.agent,
                 argumentHint: metadata['argument-hint'],
                 pipeline: name === safePrimaryName ? pipeline : undefined,
+                mcpConfig,
             });
         }
         return skillEntries;

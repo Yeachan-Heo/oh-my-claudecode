@@ -1,10 +1,12 @@
 import { execFileSync } from 'child_process';
+import { createHash } from 'crypto';
 import { createReadStream } from 'fs';
 import { basename, dirname, join, normalize, relative, resolve, sep } from 'path';
 import { createInterface } from 'readline';
 import { resolveToWorktreeRoot, validateSessionId, validateWorkingDirectory } from '../../lib/worktree-paths.js';
 import { listJsonFiles, listSessionArtifacts, sessionIdentity } from '../session-artifacts.js';
 import { getSessionFile, uniqueSortedTargets } from '../session-targets.js';
+import { redactImportedText } from '../session-import/redact.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { encodeProjectPath, isTruncatedProjectDirectory } from '../../utils/encode-project-path.js';
 import { CLAUDE_DEFAULT_CONTEXT_LIMIT } from '../../hooks/preemptive-compaction/constants.js';
@@ -13,6 +15,14 @@ const LARGE_MESSAGE_BYTES = 32 * 1024;
 const LARGE_LINE_BYTES = 16 * 1024;
 const ERROR_RATE_WARN = 0.2;
 const IDLE_GAP_WARN_MINUTES = 45;
+const HOOK_CHAR_DENSITY_WARN = 0.25;
+const HOOK_ATTACHMENT_TYPES = new Set(['hook_additional_context', 'hook_success']);
+const IMMATERIAL_RESULT_CHARS = 16;
+const ACTION_TARGET_CHARS = 60;
+const REPEATED_ACTION_MIN = 3;
+const REPEATED_ACTION_LIMIT = 5;
+// Edits are the work itself; only the repetition of a command or a search is a friction signal.
+const EDIT_TOOLS = new Set(['Edit', 'MultiEdit', 'Write', 'NotebookEdit']);
 function parseSinceSpec(since) {
     if (!since)
         return undefined;
@@ -227,10 +237,133 @@ function updateContextEstimate(stats, record, sidechain) {
         stats.estimatedContextPercent = inputValue <= windowValue ? Math.round((inputValue / windowValue) * 100) : null;
     }
 }
+function newHygiene() {
+    return {
+        records: 0,
+        lineBytes: 0,
+        hookRecords: 0,
+        hookBytes: 0,
+        toolResults: 0,
+        immaterialResults: 0,
+        toolUseIds: new Set(),
+        toolUsesWithoutId: 0,
+        toolResultIds: new Set(),
+        actionCounts: new Map(),
+    };
+}
+function isHookAttachment(record) {
+    if (record.type !== 'attachment' || !record.attachment || typeof record.attachment !== 'object')
+        return false;
+    const type = record.attachment.type;
+    return typeof type === 'string' && HOOK_ATTACHMENT_TYPES.has(type);
+}
+// The repetition key is the hash of the full target and its scope, so long commands with a common prefix stay apart. The label
+// is the target as it is printed: redacted first (a token in a command must not reach the report), then cut.
+function actionOf(block) {
+    const input = block.input;
+    if (typeof block.name !== 'string' || EDIT_TOOLS.has(block.name) || !input || typeof input !== 'object')
+        return undefined;
+    const fields = input;
+    const target = [fields.command, fields.file_path, fields.pattern].find((value) => typeof value === 'string');
+    if (target === undefined)
+        return undefined;
+    const scope = typeof fields.path === 'string' ? fields.path : '';
+    const key = createHash('sha256').update(JSON.stringify([block.name, target, scope])).digest('hex');
+    const shown = redactImportedText(scope === '' ? target : `${target} in ${scope}`).value.slice(0, ACTION_TARGET_CHARS);
+    return { key, label: `${block.name}:${shown}` };
+}
+function toolResultText(block) {
+    const content = block.content;
+    if (typeof content === 'string')
+        return content;
+    if (!Array.isArray(content))
+        return '';
+    return content
+        .map((part) => {
+        const text = part && typeof part === 'object' ? part.text : undefined;
+        return typeof text === 'string' ? text : '';
+    })
+        .join('');
+}
+function countHygieneBlocks(record, counters) {
+    const content = getMessageContent(record);
+    if (!Array.isArray(content))
+        return;
+    for (const block of content) {
+        if (!block || typeof block !== 'object')
+            continue;
+        const entry = block;
+        if (entry.type === 'tool_use') {
+            if (typeof entry.id === 'string')
+                counters.toolUseIds.add(entry.id);
+            else
+                counters.toolUsesWithoutId += 1;
+            const action = actionOf(entry);
+            if (action === undefined)
+                continue;
+            const seen = counters.actionCounts.get(action.key);
+            if (seen)
+                seen.count += 1;
+            else
+                counters.actionCounts.set(action.key, { label: action.label, count: 1 });
+        }
+        else if (entry.type === 'tool_result') {
+            counters.toolResults += 1;
+            if (typeof entry.tool_use_id === 'string')
+                counters.toolResultIds.add(entry.tool_use_id);
+            // Each result is judged by its own flag: a failed sibling in the same record does not make this one material.
+            const failed = entry.is_error === true || entry.isError === true;
+            if (!failed && toolResultText(entry).trim().length <= IMMATERIAL_RESULT_CHARS)
+                counters.immaterialResults += 1;
+        }
+    }
+}
+function recordHygiene(stats, record, lineBytes) {
+    if (!stats.hygiene)
+        stats.hygiene = newHygiene();
+    const counters = stats.hygiene;
+    counters.records += 1;
+    counters.lineBytes += lineBytes;
+    if (isHookAttachment(record)) {
+        counters.hookRecords += 1;
+        counters.hookBytes += lineBytes;
+    }
+    countHygieneBlocks(record, counters);
+}
+function ratio(numerator, denominator) {
+    return denominator > 0 ? numerator / denominator : null;
+}
+function computeHygiene(counters) {
+    let toolUsesWithResult = 0;
+    for (const id of counters.toolUseIds) {
+        if (counters.toolResultIds.has(id))
+            toolUsesWithResult += 1;
+    }
+    const repeatedActionLabels = Array.from(counters.actionCounts.values(), ({ label, count }) => ({ label, count }))
+        .filter((entry) => entry.count >= REPEATED_ACTION_MIN)
+        .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label))
+        .slice(0, REPEATED_ACTION_LIMIT);
+    return {
+        records: counters.records,
+        hookRecords: counters.hookRecords,
+        hookBytes: counters.hookBytes,
+        transcriptLineBytes: counters.lineBytes,
+        hookEventDensity: ratio(counters.hookRecords, counters.records),
+        hookCharDensity: ratio(counters.hookBytes, counters.lineBytes),
+        toolResults: counters.toolResults,
+        immaterialResults: counters.immaterialResults,
+        immaterialDensity: ratio(counters.immaterialResults, counters.toolResults),
+        repeatedActionLabels,
+        toolUses: counters.toolUseIds.size,
+        toolUsesWithoutId: counters.toolUsesWithoutId,
+        toolUsesWithResult,
+        attributionCoverage: ratio(toolUsesWithResult, counters.toolUseIds.size),
+    };
+}
 function addSignal(signals, severity, code, message, evidence) {
     signals.push({ severity, code, message, evidence });
 }
-function computeSignals(stats) {
+function computeSignals(stats, hygiene) {
     const signals = [];
     let score = 0;
     if ((stats.estimatedContextPercent ?? 0) >= 90) {
@@ -264,6 +397,9 @@ function computeSignals(stats) {
     if (stats.replayHooksFired > 30) {
         score += 5;
         addSignal(signals, 'info', 'hook-noise', 'Replay logs show frequent hook activity.', { replayHooksFired: stats.replayHooksFired });
+    }
+    if (hygiene && (hygiene.hookCharDensity ?? 0) > HOOK_CHAR_DENSITY_WARN) {
+        addSignal(signals, 'warn', 'hook-context-density', 'Hook-injected context is a large share of the transcript bytes.', { hookCharDensity: hygiene.hookCharDensity });
     }
     if (signals.length === 0) {
         addSignal(signals, 'info', 'no-obvious-friction', 'No obvious friction signal was detected from local metadata.', { transcriptBytes: stats.transcriptBytes, toolCalls: stats.toolCalls });
@@ -337,6 +473,9 @@ async function scanJsonlTarget(target, sessions, filters) {
             stats.transcriptBytes += lineBytes + 1;
             stats.transcriptLines += 1;
             stats.maxLineBytes = Math.max(stats.maxLineBytes, lineBytes);
+            if (filters.hygiene && (target.sourceType === 'project-transcript' || target.sourceType === 'legacy-transcript')) {
+                recordHygiene(stats, record, lineBytes);
+            }
             stats.largestMessageBytes = Math.max(stats.largestMessageBytes, byteLength(getMessageContent(record)));
             const role = typeof record.message?.role === 'string'
                 ? record.message.role
@@ -410,11 +549,13 @@ export async function generateSessionFrictionReportWithMatchCount(rawOptions) {
         .filter((value, index, arr) => Boolean(value) && arr.indexOf(value) === index);
     const targets = buildTargets(currentProjectRoot, projectRoots, scopeMode);
     const sessions = new Map();
+    const hygieneOn = rawOptions.hygiene === true || process.env.OMC_FRICTION_HYGIENE === '1';
     const filters = {
         sessionId: rawOptions.sessionId,
         sinceEpoch,
         projectFilter: scopeMode === 'project' ? rawOptions.project : undefined,
         projectRoots: scopeMode === 'current' ? projectRoots : undefined,
+        hygiene: hygieneOn,
     };
     // A lone JSON file needs no sorting. Only read metadata after parsing succeeds.
     if (targets.length === 1 && targets[0].filePath.endsWith('.json')) {
@@ -433,12 +574,15 @@ export async function generateSessionFrictionReportWithMatchCount(rawOptions) {
     const matchingSessions = sessions.size;
     const sessionReports = Array.from(sessions.values()).map((stats) => {
         // With no token data, estimatedContextPercent remains null (no fallback to bytes)
-        const { score, signals } = computeSignals(stats);
+        const { hygiene: counters, ...session } = stats;
+        const hygiene = counters ? computeHygiene(counters) : undefined;
+        const { score, signals } = computeSignals(session, hygiene);
         return {
-            ...stats,
+            ...session,
             sources: Array.from(stats.sources).sort(),
             frictionScore: score,
             signals,
+            ...(hygiene ? { hygiene } : {}),
         };
     }).sort((a, b) => {
         if (a.frictionScore !== b.frictionScore)
@@ -459,8 +603,11 @@ export async function generateSessionFrictionReportWithMatchCount(rawOptions) {
         },
         privacy: {
             localOnly: true,
-            rawContentIncluded: false,
-            summary: 'Report uses local transcript/session metadata only and does not include raw prompt, response, or tool-result content.',
+            // Hygiene labels quote the start of a tool command, path or pattern after redaction, which does not remove every secret.
+            rawContentIncluded: hygieneOn,
+            summary: hygieneOn
+                ? 'Report uses local transcript/session metadata. With hygiene on, repeated-action labels quote the start of tool commands, paths or patterns after redaction, which does not guarantee that secrets are removed.'
+                : 'Report uses local transcript/session metadata only and does not include raw prompt, response, or tool-result content.',
         },
         totals: {
             sessions: sessionReports.length,

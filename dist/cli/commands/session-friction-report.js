@@ -13,6 +13,21 @@ function formatTimestamp(timestamp) {
     const parsed = new Date(timestamp);
     return Number.isNaN(parsed.getTime()) ? timestamp : parsed.toISOString();
 }
+function percent(value) {
+    return value === null ? 'n/a' : `${Math.round(value * 100)}%`;
+}
+function formatHygiene(hygiene) {
+    const lines = [
+        `   Hygiene: hook events ${percent(hygiene.hookEventDensity)} (${hygiene.hookRecords} of ${hygiene.records}), `
+            + `hook text ${percent(hygiene.hookCharDensity)} of transcript bytes, `
+            + `immaterial results ${percent(hygiene.immaterialDensity)}, `
+            + `tool uses with a result ${percent(hygiene.attributionCoverage)} (${hygiene.toolUsesWithResult} of ${hygiene.toolUses})`,
+    ];
+    if (hygiene.repeatedActionLabels.length > 0) {
+        lines.push(`   Repeated actions: ${hygiene.repeatedActionLabels.map(({ label, count }) => `${label} x${count}`).join('; ')}`);
+    }
+    return lines;
+}
 function topSignal(session) {
     const signal = session.signals.find((candidate) => candidate.severity !== 'info') ?? session.signals[0];
     return signal ? `${signal.code}: ${signal.message}` : 'no-obvious-friction';
@@ -43,6 +58,8 @@ export function formatSessionFrictionReport(report, matchingSessions = report.se
         lines.push(`   Size/turns: ${formatBytes(session.transcriptBytes)}, ${session.userTurns} user turns, ${session.assistantTurns} assistant turns`);
         lines.push(`   Tools/errors: ${session.toolCalls + session.replayToolCalls} tool events, ${session.errorResults + session.replayAgentsFailed} error/failure markers`);
         lines.push(`   Context estimate: ${context}; largest message: ${formatBytes(session.largestMessageBytes)}`);
+        if (session.hygiene)
+            lines.push(...formatHygiene(session.hygiene));
         lines.push(`   Main signal: ${topSignal(session)}`);
     });
     return lines.join('\n');
@@ -53,6 +70,7 @@ export async function sessionFrictionReportCommand(options, logger = console) {
         sessionId: options.session,
         since: options.since,
         project: options.project,
+        hygiene: options.hygiene,
         workingDirectory: options.workingDirectory,
     });
     logger.log(options.json ? JSON.stringify(report, null, 2) : formatSessionFrictionReport(report, matchingSessions));

@@ -3,9 +3,6 @@
  * project root and a logger, so tests can call it without a process.
  */
 
-import { claimsEnabled } from '../../hooks/wiki/claims.js';
-import { lintWiki } from '../../hooks/wiki/lint.js';
-import { writeLintReport } from '../../hooks/wiki/lint-report.js';
 import { existsSync, readdirSync, rmSync } from 'fs';
 import { basename, dirname, join } from 'path';
 import {
@@ -19,6 +16,9 @@ import {
   withWikiLock,
 } from '../../hooks/wiki/storage.js';
 import { historyEnabled, unsafePageFilename } from '../../hooks/wiki/history.js';
+import { claimsEnabled } from '../../hooks/wiki/claims.js';
+import { lintWiki } from '../../hooks/wiki/lint.js';
+import { writeLintReport } from '../../hooks/wiki/lint-report.js';
 import { formatPageHistory, isTimeText, listPageVersions, readPastPage } from '../../hooks/wiki/past-time.js';
 import {
   collectMemoryDocs,

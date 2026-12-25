@@ -31,6 +31,12 @@
  * - OMC_JEV_ENDPOINT: address of the Jev API (default JEV_DEFAULT_ENDPOINT);
  *   base URL overlay for stub servers and tests. TYPESAFE_API_KEY is sent as
  *   a bearer token, except to a literal loopback address (no key is sent there).
+ * - OMC_JEV_ENDPOINT_PROFILE: name of a kind "jev" profile in the endpoint
+ *   registry (endpoints.jsonc, scripts/lib/endpoint-profiles.mjs); its address,
+ *   model and key slot replace OMC_JEV_ENDPOINT, OMC_JEV_MODEL and the key.
+ *   OMC_JEV_FALLBACK_PROFILE: the profile taken while the shared breaker of the
+ *   primary endpoint is open (the script and hook paths read that breaker; this
+ *   config reads the primary only). See scripts/lib/jev-profile.mjs.
  * - OMC_JEV_MODEL: model named in the request body, default the `jev-latest`
  *   alias. Surrounding whitespace is trimmed; absent or empty asks for the
  *   default. Pin a version instead of the alias when a threshold is tuned to
@@ -64,7 +70,7 @@ import { join } from 'node:path';
 import { NAMED_ONLY_POINTS as REGISTRY_NAMED_ONLY_POINTS, POINT_DEFAULT_EXCERPT_CHARS as REGISTRY_POINT_DEFAULT_EXCERPT_CHARS, profilePoints } from '../../../scripts/lib/jev-points.mjs';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
-import { JEV_MODEL } from './client.js';
+import { jevProfileSelection } from '../../../scripts/lib/jev-profile.mjs';
 export const JEV_DEFAULT_ENDPOINT = 'https://api.typesafe.ai/v1/systemone';
 const DEFAULT_TIMEOUT_MS = 2000;
 const DEFAULT_EXCERPT_CHARS = 200;
@@ -83,7 +89,9 @@ export const ACTIVATED_POINTS = new Set();
 export const NAMED_ONLY_POINTS = new Set(REGISTRY_NAMED_ONLY_POINTS);
 export function parseJevCore(env = process.env) {
     const raw = env.OMC_JEV?.trim();
-    const masterOff = raw === 'off';
+    // OMC_JEV_SESSION_STRICT=1 turns on the stricter reading (the same switch as scripts/jev-resolve.mjs jevSessionStrict): see the entries below.
+    const strict = env.OMC_JEV_SESSION_STRICT?.trim() === '1';
+    const masterOff = strict ? raw?.toLowerCase() === 'off' : raw === 'off';
     const points = new Set();
     const activatedPoints = new Set();
     const offPoints = new Set();
@@ -96,18 +104,24 @@ export function parseJevCore(env = process.env) {
     if (!masterOff)
         for (const name of profileNames ?? [])
             points.add(name);
-    if (raw && raw !== 'off') {
+    if (raw && !masterOff) {
         for (const entry of raw.split(',')) {
             const token = entry.trim();
             if (!token)
                 continue;
             const colon = token.lastIndexOf(':');
             const name = colon === -1 ? token : token.slice(0, colon);
+            const suffix = colon === -1 ? '' : token.slice(colon + 1);
+            const offSuffix = suffix.trim().toLowerCase(); // `point: off` is off, with the spaces trimmed as before
+            const modifier = strict ? offSuffix : suffix.toLowerCase();
+            // Strict: only active, shadow and off are modifiers; an entry with any other suffix is ignored.
+            if (strict && colon !== -1 && !['active', 'shadow', 'off'].includes(modifier))
+                continue;
             if (name === 'intent')
                 continue;
-            const isActive = colon !== -1 && token.slice(colon + 1) === 'active';
-            const isOff = colon !== -1 && token.slice(colon + 1).trim().toLowerCase() === 'off';
-            const isShadow = colon !== -1 && token.slice(colon + 1) === 'shadow';
+            const isActive = modifier === 'active';
+            const isOff = offSuffix === 'off';
+            const isShadow = modifier === 'shadow';
             if (name === 'all') {
                 if (isOff) {
                     // `all:off` withdraws the wildcard instead of enabling it.
@@ -118,6 +132,9 @@ export function parseJevCore(env = process.env) {
                     allPoints = true;
                     if (isActive)
                         activateAll = true;
+                    // Strict: the last `all` entry decides, so a bare `all` or `all:shadow` clears an earlier `all:active`.
+                    else if (strict)
+                        activateAll = false;
                 }
             }
             else if (isOff) {
@@ -129,9 +146,12 @@ export function parseJevCore(env = process.env) {
             else {
                 offPoints.delete(name);
                 points.add(name);
+                // Strict: the last entry of the name wins, so a bare or `point:shadow` entry as the last one clears an earlier activation;
+                // a `point:shadow` entry as the last one pins the point to shadow in both readings.
                 if (isActive)
                     activatedPoints.add(name);
-                // The last entry of the name wins: only a `point:shadow` entry as the last one pins it to shadow.
+                else if (strict)
+                    activatedPoints.delete(name);
                 if (isShadow)
                     shadowPoints.add(name);
                 else
@@ -139,8 +159,9 @@ export function parseJevCore(env = process.env) {
             }
         }
     }
+    const selected = jevProfileSelection(env);
     return {
-        apiKey: env.TYPESAFE_API_KEY || null,
+        apiKey: selected.key || null,
         masterOff,
         points,
         allPoints,
@@ -150,7 +171,9 @@ export function parseJevCore(env = process.env) {
         activateAll,
         profile,
         profileKnown: profileNames !== undefined,
-        endpoint: env.OMC_JEV_ENDPOINT || JEV_DEFAULT_ENDPOINT,
+        endpoint: selected.endpoint,
+        endpointProfile: selected.profile ?? null,
+        endpointProfileReason: selected.reason ?? null,
     };
 }
 /**
@@ -172,7 +195,7 @@ export function parseJevConfig(env = process.env, warn) {
         maxRequests: positiveInt(env.OMC_JEV_MAX_REQUESTS, 0),
         excerptChars: positiveInt(env.OMC_JEV_EXCERPT_CHARS, DEFAULT_EXCERPT_CHARS),
         pointExcerptChars,
-        model: (env.OMC_JEV_MODEL ?? '').trim() || JEV_MODEL,
+        model: jevProfileSelection(env).model,
         logDir: env.OMC_JEV_LOG_DIR || join(getOmcRoot(undefined, env, warn), 'state', 'jev'),
         logMaxBytes: positiveInt(env.OMC_JEV_LOG_MAX_MB, 0, MAX_LOG_MB) * BYTES_PER_MB,
         logContext: isJevLogContextEnabled(env),
@@ -228,7 +251,24 @@ export function isJevStateOmitIdsEnabled(env = process.env) {
  * enables it, and so does a literal loopback endpoint, which needs no key.
  */
 export function isJevEnabled(config) {
-    return (config.apiKey !== null || isLoopbackJevEndpoint(config.endpoint)) && !config.masterOff;
+    return (config.apiKey !== null || isLoopbackJevEndpoint(config.endpoint)) && !config.masterOff && !config.endpointProfileReason;
+}
+/** Why a named endpoint profile is not used, as text for `omc jev status` and `omc jev doctor` (the code names no value). */
+export function endpointProfileText(reason) {
+    switch (reason) {
+        case 'no_registry':
+            return 'the endpoint profiles file does not exist (OMC_ENDPOINT_PROFILES_FILE, else endpoints.jsonc in the config directory)';
+        case 'profile_missing':
+            return 'the profile is not defined in the endpoint profiles file';
+        case 'profile_kind':
+            return 'the profile is not of kind "jev"';
+        case 'registry_invalid':
+            return 'the endpoint profiles file or the profile is invalid';
+        case 'key_pool_ambiguous':
+            return 'the profile has no keySlots and two or more OMC_ENDPOINT_KEY_n are set';
+        default:
+            return `the profile cannot be used (${reason})`;
+    }
 }
 /**
  * Tri-state for one point: off | shadow | active.

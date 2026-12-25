@@ -10,7 +10,6 @@ import { commandProblems, FINALIZE_LANES, gitHead, recordCiReceipt, recordReview
 import { evaluateFinalize } from "../../../scripts/lib/finalize-verdict.mjs";
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
 import { requireFinalize } from "../../../scripts/lib/end-gates.mjs";
-// @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
 import { projectRoot, proposeFinalizeCommands, readProjectFinalizeSection, stripControlChars, writeFinalizeSection } from "../../../scripts/lib/finalize-config.mjs";
 import { stripLeadingUtf8Bom } from "../../../scripts/lib/utf8-bom.mjs";
 
@@ -270,7 +269,7 @@ export async function finalizeRun({ cwd, out = console.log, ciEvidence }: Finali
     // A CI job matches a finalize command by name only: the output names the job and the bundle that vouches for it, so the match is visible.
     const ciJob = ciBundle?.jobs.find((job) => job.name === command.name);
     if (ciBundle !== undefined && ciJob !== undefined) {
-      recordCiReceipt(state.dir, { name: command.name, lane: command.lane, head: ciBundle.commit, runId: ciBundle.run_id });
+      recordCiReceipt(state.dir, { name: command.name, lane: command.lane, run: command.run, head: ciBundle.commit, runId: ciBundle.run_id });
       out(`${command.name}: passed in CI run ${ciBundle.run_id}, CI job ${ciJob.name}, vouched for by bundle ${ciEvidence?.bundlePath}`);
       continue;
     }

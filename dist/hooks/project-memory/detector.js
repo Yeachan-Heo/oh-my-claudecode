@@ -43,9 +43,8 @@ async function detectTechStack(projectRoot) {
     // First pass: detect languages and collect package manager hints
     const packageManagerHints = [];
     for (const pattern of CONFIG_PATTERNS) {
-        const filePath = path.join(projectRoot, pattern.file);
-        const exists = await fileExists(filePath);
-        if (exists) {
+        const filePath = await findConfigFile(projectRoot, pattern.file);
+        if (filePath !== null) {
             // Detect language
             if (pattern.indicates.language) {
                 const existingLang = languages.find(l => l.name === pattern.indicates.language);
@@ -338,6 +337,24 @@ async function fileExists(filePath) {
     }
     catch {
         return false;
+    }
+}
+/**
+ * Helper: Find the file of a config pattern in the project root. A pattern with a wildcard ('*.csproj') names no file,
+ * so the first file of the root whose name ends with the rest of the pattern is taken.
+ */
+async function findConfigFile(projectRoot, file) {
+    if (!file.startsWith('*')) {
+        const filePath = path.join(projectRoot, file);
+        return (await fileExists(filePath)) ? filePath : null;
+    }
+    try {
+        const entries = await fs.readdir(projectRoot, { withFileTypes: true });
+        const match = entries.find(entry => entry.isFile() && entry.name.endsWith(file.slice(1)));
+        return match ? path.join(projectRoot, match.name) : null;
+    }
+    catch {
+        return null;
     }
 }
 /**

@@ -8,6 +8,13 @@ export interface GroupedFileEntry {
     body: string;
 }
 export declare function isGroupedOutputEnabled(): boolean;
+/** The output settings of one tool call: the grouping switch and the working directory of the caller. */
+export interface OutputContext {
+    groupedOutput: boolean;
+    cwd: string;
+}
+/** The output settings of this process. Calls that run here use them; a call from a shared daemon carries its own. */
+export declare function currentOutputContext(): OutputContext;
 /**
  * Root for relative paths: the git top level of the working directory, or the
  * working directory itself when it is not inside a repository.

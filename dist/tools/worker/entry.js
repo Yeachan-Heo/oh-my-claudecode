@@ -1,29 +1,104 @@
 /**
  * Entry of the tool worker (bridge/tool-worker.cjs, built by scripts/build-tool-worker.mjs). It runs one task from the
- * table below with the payload it is given, and posts the result (or the error message) to the thread that started it.
+ * table below with the payload it is given, and returns the result (or the error message). Started as a worker thread it
+ * takes the request from workerData and posts the reply to the thread that started it. Started as a child process
+ * (runInChildProcess) it reads the request as JSON from stdin and writes the reply as JSON to stdout, then exits.
  * Tasks are internal: no tool handler exposes them by name.
  */
-import { parentPort, workerData } from 'worker_threads';
+import { writeFileSync } from 'fs';
+import { isMainThread, parentPort, workerData, Worker } from 'worker_threads';
+import { gunzipSync, inflateRawSync } from 'zlib';
+import { readDocumentPage } from '../document/read-page.js';
 import { hardenWindowsExeSearch } from '../../utils/windows-search.js';
+import { runSqliteOperation } from './sqlite-task.js';
+import { runJqTask } from './jq-task.js';
 hardenWindowsExeSearch();
 const TASKS = {
     echo: (payload) => payload,
-    // Spins for payload.ms milliseconds: lets the time limit of runInWorker be checked.
+    // jq run (jq_query and omc jq): the result is jq's stdout, stderr and exit code, returned as a promise.
+    jq: (payload) => runJqTask(payload),
+    // Inflates raw deflate data, or gzip data when payload.gzip is set. Output longer than payload.maxOutputLength is
+    // reported as overLimit instead of an error, so the caller can name its own limit.
+    inflate: (payload) => {
+        const { data, gzip, maxOutputLength } = payload;
+        try {
+            return { data: gzip ? gunzipSync(data, { maxOutputLength }) : inflateRawSync(data, { maxOutputLength }) };
+        }
+        catch (error) {
+            if (error.code === 'ERR_BUFFER_TOO_LARGE')
+                return { overLimit: true };
+            throw error;
+        }
+    },
+    // Spins for payload.ms milliseconds: lets the time limit of runInWorker and runInChildProcess be checked. With
+    // payload.pidFile it first writes its process id there, so a test can see whether the process still exists.
     busy: (payload) => {
-        const end = Date.now() + Number(payload.ms);
+        const { ms, pidFile } = payload;
+        if (pidFile !== undefined)
+            writeFileSync(pidFile, String(process.pid));
+        const end = Date.now() + Number(ms);
         while (Date.now() < end) {
             // spin
         }
         return null;
     },
+    // Renders Mermaid text with beautiful-mermaid. The package is imported here, so the bundle loads it on the first render.
+    mermaid: async (payload) => {
+        const { mermaid, options } = payload;
+        const { renderMermaidASCII } = await import('beautiful-mermaid');
+        return renderMermaidASCII(mermaid, options);
+    },
+    // Reads one page of a document file (see document/read-page.ts). Resolves to the page text.
+    document: (payload) => readDocumentPage(payload),
+    // Parses a batch of code index files (src/lib/code-index/parse.ts). Imported on the first batch, so the bundle loads it lazily.
+    'code-index-parse': async (payload) => {
+        const { root, paths } = payload;
+        const { parseFileBatch } = await import('../../lib/code-index/parse.js');
+        return parseFileBatch(root, paths);
+    },
 };
-const { task, payload } = workerData;
-try {
+// Only the child process runs the sqlite task. A worker thread cannot be stopped while native SQLite code runs, so a query
+// that never ends would keep the thread.
+if (isMainThread) {
+    TASKS.sqlite = (payload) => {
+        const { operation, engines } = payload;
+        return runSqliteOperation(operation, engines);
+    };
+}
+async function readRequest() {
+    if (!isMainThread)
+        return workerData;
+    let text = '';
+    process.stdin.setEncoding('utf8');
+    for await (const chunk of process.stdin)
+        text += chunk;
+    return JSON.parse(text);
+}
+/**
+ * A watchdog on its own thread ends this process at the deadline. The main thread cannot do it: it may be stuck in a
+ * synchronous native call, which blocks its timers. A separate thread still runs, and SIGKILL reaches the process.
+ */
+function startWatchdog(deadlineMs) {
+    const grace = 1000;
+    new Worker(`setTimeout(() => process.kill(process.pid, 'SIGKILL'), ${Math.floor(deadlineMs) + grace});`, {
+        eval: true,
+    });
+}
+/** A child process exits after its reply is written, so the parent sees the end of the run at once. */
+function reply(message) {
+    if (isMainThread)
+        process.stdout.write(JSON.stringify(message), () => process.exit(0));
+    else
+        parentPort?.postMessage(message);
+}
+// A task may return a promise: the reply waits until it settles.
+readRequest()
+    .then(({ task, payload, deadlineMs }) => {
+    if (isMainThread && typeof deadlineMs === 'number' && deadlineMs > 0)
+        startWatchdog(deadlineMs);
     if (!Object.prototype.hasOwnProperty.call(TASKS, task)) {
         throw new Error(`Unknown tool task: ${task}`);
     }
-    parentPort?.postMessage({ ok: true, value: TASKS[task](payload) });
-}
-catch (error) {
-    parentPort?.postMessage({ ok: false, error: error instanceof Error ? error.message : String(error) });
-}
+    return TASKS[task](payload);
+})
+    .then((value) => reply({ ok: true, value }), (error) => reply({ ok: false, error: error instanceof Error ? error.message : String(error) }));

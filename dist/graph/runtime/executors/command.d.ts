@@ -32,6 +32,9 @@ export interface CommandExecutionOutput extends NodeExecutionOutput {
     readonly external_idempotency_key?: string;
 }
 export declare class CommandNodeExecutor implements NodeExecutor {
+    private readonly cwd;
     readonly kinds: readonly ExecutableKind[];
+    /** The working directory of the commands: the process working directory unless given. */
+    constructor(cwd?: string);
     execute(context: NodeExecutionContext): Promise<NodeExecutionOutput>;
 }

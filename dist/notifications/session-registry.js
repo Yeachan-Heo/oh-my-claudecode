@@ -265,6 +265,12 @@ export function registerMessage(mapping) {
             candidate.tmuxPaneId === mapping.tmuxPaneId);
         if (existing)
             return true;
+        // The first write creates the primary file, and reads stop at the first
+        // existing path. Carry legacy mappings over, or they would disappear.
+        if (!existsSync(getRegistryPath())) {
+            rewriteRegistryUnsafe([...readAllMappingsUnsafe(), mapping]);
+            return true;
+        }
         const line = JSON.stringify(mapping) + '\n';
         const fd = openSync(getRegistryPath(), constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT, SECURE_FILE_MODE);
         try {
@@ -313,13 +319,19 @@ function readAllMappingsUnsafe() {
     return [];
 }
 /**
- * Look up a mapping by platform and message ID.
+ * Look up a mapping by platform and message ID, or by thread ID: a chat reply in a thread names the thread.
  * Returns the most recent entry when duplicates exist (last match in append-ordered JSONL).
  */
 export function lookupByMessageId(platform, messageId) {
     const mappings = loadAllMappings();
     // Use findLast so that the most recently appended entry wins when duplicates exist.
-    return mappings.findLast(m => m.platform === platform && m.messageId === messageId) ?? null;
+    return mappings.findLast(m => m.platform === platform && (m.messageId === messageId || m.threadId === messageId)) ?? null;
+}
+/**
+ * The most recent registry entry of a session: the pane a chat route with a session target injects into.
+ */
+export function lookupBySessionId(sessionId) {
+    return loadAllMappings().findLast(m => m.sessionId === sessionId) ?? null;
 }
 /**
  * Remove all entries for a given session ID.

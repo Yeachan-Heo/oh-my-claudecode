@@ -3,17 +3,42 @@
  *
  * Executes `tsc --noEmit` to get project-level type checking diagnostics.
  */
-import { execFileSync } from 'child_process';
+import { execFile } from 'child_process';
 import { existsSync } from 'fs';
 import { join } from 'path';
 import { findTypeScriptPackageRoot } from '../lsp/servers.js';
 const TSC_ARGS = ['--noEmit', '--pretty', 'false'];
+function execFileCapture(file, args, options) {
+    return new Promise((resolve, reject) => {
+        execFile(file, args, { encoding: 'utf-8', windowsHide: true, ...options }, (error, stdout, stderr) => {
+            if (error) {
+                const failure = error;
+                if (failure.stdout === undefined)
+                    failure.stdout = stdout;
+                if (failure.stderr === undefined)
+                    failure.stderr = stderr;
+                reject(failure);
+                return;
+            }
+            resolve({ stdout, stderr });
+        });
+    });
+}
+async function isOnWindowsPath(command) {
+    try {
+        await execFileCapture('where.exe', [command], { stdio: 'ignore' });
+        return true;
+    }
+    catch {
+        return false;
+    }
+}
 /**
  * Run TypeScript compiler diagnostics on a directory
  * @param directory - Project directory containing tsconfig.json
  * @returns Result with diagnostics, error count, and warning count
  */
-export function runTscDiagnostics(directory) {
+export async function runTscDiagnostics(directory) {
     const tsconfigPath = join(directory, 'tsconfig.json');
     if (!existsSync(tsconfigPath)) {
         return {
@@ -31,7 +56,7 @@ export function runTscDiagnostics(directory) {
     const localTsc = localTscPath && existsSync(localTscPath) ? localTscPath : null;
     const viaCmd = !localTsc && process.platform === 'win32';
     // cmd.exe exits 1 for an unknown command as for a failing one; ask where.exe instead.
-    if (viaCmd && !isOnWindowsPath('tsc')) {
+    if (viaCmd && !(await isOnWindowsPath('tsc'))) {
         return tscNotFound(directory, "where.exe found no 'tsc'");
     }
     const [file, args] = localTsc
@@ -40,11 +65,8 @@ export function runTscDiagnostics(directory) {
             ? [process.env.COMSPEC || 'cmd.exe', ['/d', '/s', '/c', ['tsc', ...TSC_ARGS].join(' ')]]
             : ['tsc', TSC_ARGS];
     try {
-        execFileSync(file, args, {
+        await execFileCapture(file, args, {
             cwd: directory,
-            encoding: 'utf-8',
-            stdio: 'pipe',
-            windowsHide: true,
             ...(viaCmd ? { windowsVerbatimArguments: true } : {}),
         });
         return {
@@ -66,15 +88,6 @@ export function runTscDiagnostics(directory) {
             errorCount: Math.max(1, result.errorCount),
             ...(result.diagnostics.length === 0 ? { error: output.trim() || error.message } : {}),
         };
-    }
-}
-function isOnWindowsPath(command) {
-    try {
-        execFileSync('where.exe', [command], { stdio: 'ignore', windowsHide: true });
-        return true;
-    }
-    catch {
-        return false;
     }
 }
 function tscNotFound(directory, detail) {

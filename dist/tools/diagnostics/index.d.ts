@@ -20,9 +20,10 @@ export interface DirectoryDiagnosticResult {
  * Run directory-level diagnostics using the best available strategy
  * @param directory - Project directory to check
  * @param strategy - Strategy to use ('tsc', 'lsp', or 'auto')
+ * @param grouped - Grouped LSP output; the caller's setting, defaults to this process's OMC_GROUPED_OUTPUT
  * @returns Diagnostic results
  */
-export declare function runDirectoryDiagnostics(directory: string, strategy?: DiagnosticsStrategy): Promise<DirectoryDiagnosticResult>;
+export declare function runDirectoryDiagnostics(directory: string, strategy?: DiagnosticsStrategy, grouped?: boolean): Promise<DirectoryDiagnosticResult>;
 /**
  * Format LSP aggregation results into standard format
  */

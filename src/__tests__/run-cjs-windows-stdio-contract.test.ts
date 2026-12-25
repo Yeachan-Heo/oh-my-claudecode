@@ -200,9 +200,11 @@ describe('run.cjs Windows/protocol stdio contract (#3920)', () => {
       'memory-utility-posttool.mjs',
       'memory-utility-posttool.mjs',
       'observation-capture.mjs',
+      'pending-ask.mjs',
       'post-tool-rules-injector.mjs',
       'post-tool-use-failure.mjs',
       'subagent-tracker.mjs',
+      'text-toolcall-guard.mjs',
     ]);
   });
   it('fail-opens inside a 1s declared budget without requiring cold-start completion', () => {

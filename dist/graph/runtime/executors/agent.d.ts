@@ -11,7 +11,9 @@ import type { NodeExecutionContext, NodeExecutionOutput, NodeExecutor } from "..
 export type AgentQueryImpl = (options: unknown) => AsyncIterable<unknown> | Promise<unknown>;
 export declare class AgentNodeExecutor implements NodeExecutor {
     private readonly queryImpl?;
+    private readonly cwd;
     readonly kinds: readonly ["agent"];
-    constructor(queryImpl?: AgentQueryImpl | undefined);
+    /** The working directory of the agent: the process working directory unless given. */
+    constructor(queryImpl?: AgentQueryImpl | undefined, cwd?: string);
     execute(context: NodeExecutionContext): Promise<NodeExecutionOutput>;
 }

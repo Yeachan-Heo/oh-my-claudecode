@@ -150,7 +150,7 @@ function pathOut(text) {
   return maskSpecific(maskHighConfidenceSecrets(String(text ?? '')));
 }
 
-// Masked text cut to max characters; the number of cut characters is reported.
+// Text without its private blocks (OMC_PRIVATE_TAGS=1), masked, cut to max characters; the number of cut characters is reported.
 function capped(text, max, masker = secretsOut) {
   const shown = process.env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(text ?? '') : (text ?? '');
   const masked = masker(shown);

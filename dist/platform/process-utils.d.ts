@@ -19,6 +19,14 @@ export interface TerminateOwnedProcessGroupOptions {
 /** Signal only an exact-identity POSIX process-group leader; never fall back to PID. */
 export declare function terminateOwnedProcessGroup(options: TerminateOwnedProcessGroupOptions): Promise<'terminated' | 'already-dead' | 'identity-mismatch' | 'unknown' | 'deadline-exceeded'>;
 /**
+ * Synchronous variant of killProcessTree for callers that must finish cleanup before returning.
+ *
+ * On Windows: Uses taskkill /T for generic callers; this is not creation-bound
+ * and MUST NOT be used for launch-owned cleanup.
+ * On Unix: Signals the owned process group, falling back to the root PID.
+ */
+export declare function killProcessTreeSync(pid: number, signal?: NodeJS.Signals): boolean;
+/**
  * Kill a process and optionally its entire process tree.
  *
  * On Windows: Uses taskkill /T for generic callers; this is not creation-bound

@@ -19,6 +19,8 @@ import {
 } from '../hooks/wiki/index.js';
 import { ingestKnowledge } from '../hooks/wiki/ingest.js';
 import { guardLine, judgeMemoryWrite, settleWikiWrite } from '../lib/memory-guard/guard.js';
+import { memoryGuardEnabled } from '../lib/memory-guard/config.js';
+import { memoryRootOf } from '../hooks/project-memory/root.js';
 import { wikiIdOf } from '../lib/memory-guard/items.js';
 import { queryWiki } from '../hooks/wiki/query.js';
 import {
@@ -34,7 +36,7 @@ import {
   runWikiLifecycle,
   type WikiLifecycleInput,
 } from '../hooks/wiki/lifecycle.js';
-import { historyEnabled } from '../hooks/wiki/history.js';
+import { historyEnabled, unsafePageFilename } from '../hooks/wiki/history.js';
 import {
   formatPageHistory,
   isTimeText,
@@ -102,9 +104,9 @@ function notRetainedNote(root: string, args: WikiTimeArgs): string {
   return names.length === 0 ? '' : `\n\nNot retained at this time, so not searched or listed: ${names.join(', ')}.`;
 }
 
-/** Searched-scope suffix for an index search with no hits: the documents that passed the search filter, and the scopes read. */
+/** Searched-scope suffix for an index search with no hits: the wiki pages that passed the search filter, and the scopes read. */
 function indexedSuffix(searched: number): string {
-  return ` (searched ${searched} indexed document${searched === 1 ? '' : 's'} in scopes ${memoryScopes().join(', ')})`;
+  return ` (searched ${searched} indexed wiki page${searched === 1 ? '' : 's'} in scopes ${memoryScopes().join(', ')})`;
 }
 
 // ============================================================================
@@ -116,11 +118,12 @@ function indexedSuffix(searched: number): string {
  */
 async function settleAfterWrite(
   root: string,
+  memoryRoot: string,
   filename: string,
   decision: Awaited<ReturnType<typeof judgeMemoryWrite>>,
 ): Promise<string> {
   try {
-    await settleWikiWrite(root, filename, decision);
+    await settleWikiWrite(root, memoryRoot, filename, decision);
     return '';
   } catch (error) {
     return `\nMemory guard: could not settle, ${error instanceof Error ? error.message : String(error)}`;
@@ -161,13 +164,17 @@ export const wikiIngestTool: ToolDefinition<{
       }
       const root = resolved.root;
 
+      // Counted once per call, and only while the guard is on: memoryRootOf logs a warning for a linked worktree.
+      const memoryRoot = memoryGuardEnabled() ? memoryRootOf(args.workingDirectory) : null;
       // The page this ingest updates is not compared with the text that is written into it.
-      const decision = await judgeMemoryWrite(root, {
+      const decision = memoryRoot === null ? null : await judgeMemoryWrite(root, memoryRoot, {
         kind: 'wiki',
         title: args.title,
         text: args.content,
         tags: args.tags,
         category: args.category,
+        aliases: args.aliases,
+        sources: args.sources,
       }, undefined, wikiIdOf(resolvePageFilename(root, args.title)));
       const result = ingestKnowledge(root, {
         title: args.title,
@@ -179,7 +186,7 @@ export const wikiIngestTool: ToolDefinition<{
         relations: args.relations,
         aliases: args.aliases,
       });
-      const settleNote = await settleAfterWrite(root, result.created[0] ?? result.updated[0], decision);
+      const settleNote = memoryRoot === null ? '' : await settleAfterWrite(root, memoryRoot, result.created[0] ?? result.updated[0], decision);
 
       return {
         content: [{
@@ -529,12 +536,14 @@ export const wikiAddTool: ToolDefinition<{
         };
       }
 
-      const decision = await judgeMemoryWrite(root, {
+      const memoryRoot = memoryGuardEnabled() ? memoryRootOf(args.workingDirectory) : null;
+      const decision = memoryRoot === null ? null : await judgeMemoryWrite(root, memoryRoot, {
         kind: 'wiki',
         title: args.title,
         text: args.content,
         tags: args.tags || [],
         category: args.category || 'reference',
+        aliases: args.aliases,
       });
       // Delegate to ingest for consistent page creation
       const result = ingestKnowledge(root, {
@@ -544,7 +553,7 @@ export const wikiAddTool: ToolDefinition<{
         category: (args.category || 'reference') as WikiCategory,
         aliases: args.aliases,
       });
-      const settleNote = await settleAfterWrite(root, result.created[0], decision);
+      const settleNote = memoryRoot === null ? '' : await settleAfterWrite(root, memoryRoot, result.created[0], decision);
 
       return {
         content: [{
@@ -1040,10 +1049,12 @@ export const wikiHistoryTool: ToolDefinition<{
           isError: true,
         };
       }
-      const filename = resolvePageReference(resolved.root, args.page, true);
-      if (/[\\/]|\.\./.test(filename)) {
+      // A name with a path part is refused before it is resolved: resolution turns a title into a safe name, so
+      // "../../../x" would read x.md.
+      if (unsafePageFilename(args.page)) {
         return { content: [{ type: 'text' as const, text: `Wiki page not found: ${args.page}` }], isError: true };
       }
+      const filename = resolvePageReference(resolved.root, args.page, true);
       const versions = listPageVersions(resolved.root, filename);
       if (versions.length === 0) {
         return {

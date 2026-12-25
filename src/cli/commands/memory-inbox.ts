@@ -10,7 +10,9 @@ import { resolveProjectMemoryRoot } from '../../hooks/project-memory/root.js';
 import { loadProjectMemory, saveProjectMemory, withProjectMemoryLock } from '../../hooks/project-memory/storage.js';
 import type { CustomNote, ProjectMemory, UserDirective } from '../../hooks/project-memory/types.js';
 import { ingestKnowledge } from '../../hooks/wiki/ingest.js';
+import { memoryGuardEnabled } from '../../lib/memory-guard/config.js';
 import { judgeMemoryWrite, settleMemoryWrite, settleWikiWrite } from '../../lib/memory-guard/guard.js';
+import { guardWikiRoot } from '../../tools/wiki-root.js';
 import { findMemoryItem, inputOf } from '../../lib/memory-guard/items.js';
 
 export type InboxKind = 'note' | 'directive' | 'wiki';
@@ -97,6 +99,7 @@ export async function memoryInboxAcceptCommand(
     return 1;
   }
   const root = rootOf(options.workingDirectory);
+  const wikiRoot = memoryGuardEnabled() ? guardWikiRoot(options.workingDirectory) : root;
   return withInboxLock(root, async () => {
     const rows = readInbox(root);
     const row = rows.find(candidate => candidate.id === id);
@@ -105,7 +108,7 @@ export async function memoryInboxAcceptCommand(
       return 1;
     }
     try {
-      await acceptInto(root, kind, row, logger);
+      await acceptInto(root, wikiRoot, kind, row, logger);
     } catch (error) {
       logger.error(`Error accepting ${id}: ${error instanceof Error ? error.message : String(error)}`);
       return 1;
@@ -116,10 +119,10 @@ export async function memoryInboxAcceptCommand(
   });
 }
 
-async function acceptInto(root: string, kind: InboxKind, row: InboxRow, logger: LoggerLike): Promise<void> {
-  if (kind === 'wiki') return acceptWiki(root, row, logger);
-  if (kind === 'directive') return acceptDirective(root, row);
-  return acceptNote(root, row);
+async function acceptInto(root: string, wikiRoot: string, kind: InboxKind, row: InboxRow, logger: LoggerLike): Promise<void> {
+  if (kind === 'wiki') return acceptWiki(wikiRoot, root, row, logger);
+  if (kind === 'directive') return acceptDirective(root, wikiRoot, row);
+  return acceptNote(root, wikiRoot, row);
 }
 
 async function requireMemory(root: string): Promise<ProjectMemory> {
@@ -128,19 +131,19 @@ async function requireMemory(root: string): Promise<ProjectMemory> {
   return memory;
 }
 
-async function acceptNote(root: string, row: InboxRow): Promise<void> {
+async function acceptNote(root: string, wikiRoot: string, row: InboxRow): Promise<void> {
   await withProjectMemoryLock(root, async () => {
     const memory = await requireMemory(root);
     const note: CustomNote = { timestamp: Date.now(), source: 'manual', category: 'inbox', content: row.text };
     memory.customNotes = [...(Array.isArray(memory.customNotes) ? memory.customNotes : []), note].slice(-20);
     const id = `note:${note.timestamp}`;
-    const decision = await judgeMemoryWrite(root, inputOf(note), memory, id);
-    settleMemoryWrite(root, memory, id, decision);
+    const decision = await judgeMemoryWrite(wikiRoot, root, inputOf(note), memory, id);
+    settleMemoryWrite(wikiRoot, memory, id, decision);
     await saveProjectMemory(root, memory);
   });
 }
 
-async function acceptDirective(root: string, row: InboxRow): Promise<void> {
+async function acceptDirective(root: string, wikiRoot: string, row: InboxRow): Promise<void> {
   await withProjectMemoryLock(root, async () => {
     const memory = await requireMemory(root);
     const directive: UserDirective = {
@@ -154,20 +157,20 @@ async function acceptDirective(root: string, row: InboxRow): Promise<void> {
     // A duplicate directive is not added, so there is nothing to judge then (as project_memory_add_directive does).
     const id = `directive:${directive.timestamp}`;
     const stored = findMemoryItem(memory, id);
-    const decision = stored ? await judgeMemoryWrite(root, inputOf(stored), memory, id) : null;
-    settleMemoryWrite(root, memory, id, decision);
+    const decision = stored ? await judgeMemoryWrite(wikiRoot, root, inputOf(stored), memory, id) : null;
+    settleMemoryWrite(wikiRoot, memory, id, decision);
     await saveProjectMemory(root, memory);
   });
 }
 
-async function acceptWiki(root: string, row: InboxRow, logger: LoggerLike): Promise<void> {
+async function acceptWiki(wikiRoot: string, memoryRoot: string, row: InboxRow, logger: LoggerLike): Promise<void> {
   const title = row.text.slice(0, WIKI_TITLE_CHARS);
   const tags = [WIKI_TAG];
-  const decision = await judgeMemoryWrite(root, { kind: 'wiki', title, text: row.text, tags, category: 'reference' });
-  const result = ingestKnowledge(root, { title, content: row.text, tags, category: 'reference', sources: [row.session] });
+  const decision = await judgeMemoryWrite(wikiRoot, memoryRoot, { kind: 'wiki', title, text: row.text, tags, category: 'reference' });
+  const result = ingestKnowledge(wikiRoot, { title, content: row.text, tags, category: 'reference', sources: [row.session] });
   // The page is written at this point. A failure to save its guard flag must not keep the row: a retry would append the text again.
   try {
-    await settleWikiWrite(root, result.created[0] ?? result.updated[0], decision);
+    await settleWikiWrite(wikiRoot, memoryRoot, result.created[0] ?? result.updated[0], decision);
   } catch (error) {
     logger.error(`Warning: the page for ${row.id} was written, but its memory guard flag was not saved: ${error instanceof Error ? error.message : String(error)}`);
   }

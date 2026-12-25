@@ -1,8 +1,11 @@
-import { existsSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { Command } from 'commander';
 import { getGitTopLevel, getOmcRoot } from '../../lib/worktree-paths.js';
+import {
+  CHANNEL_SERVER_NAME,
+  type ChannelServerEntry,
+  channelServerEntry,
+  runningModuleDir,
+} from '../../mcp/channel-config.js';
 
 interface WatchCommentsOptions {
   sink: string;
@@ -125,25 +128,13 @@ function requireEnv(name: string, message: string): boolean {
   return false;
 }
 
-/** Directory of the running module: __dirname in the esbuild bundle (bridge/cli.cjs), the file URL in dist/ and src/. */
-function runningModuleDir(): string {
-  return typeof __dirname !== 'undefined' ? __dirname : dirname(fileURLToPath(import.meta.url));
-}
-
 /**
- * The .mcp.json entry for the omc-channel server, or null when its bundle is missing. The bundle is
- * bridge/channel-mcp.cjs of the package: beside the module in the esbuild bundle, and in the bridge/ of an
- * ancestor from dist/ or src/. argv[1] is the bin shim (bin/oh-my-claudecode.js), so it is not used.
+ * The .mcp.json entry for the omc-channel server with the inbox source, or null when its bundle is missing.
+ * The entry starts the inbox source only when the shell that starts Claude Code exports OMC_CHANNEL=1: the entry itself does not set it.
  */
 export function channelMcpConfig(
   moduleDir: string,
-): { mcpServers: Record<string, { command: string; args: string[] }> } | null {
-  const bundle = [
-    join(moduleDir, 'channel-mcp.cjs'),
-    join(moduleDir, '..', 'bridge', 'channel-mcp.cjs'),
-    join(moduleDir, '..', '..', 'bridge', 'channel-mcp.cjs'),
-    join(moduleDir, '..', '..', '..', 'bridge', 'channel-mcp.cjs'),
-  ].find((path) => existsSync(path));
-  if (bundle === undefined) return null;
-  return { mcpServers: { 'omc-channel': { command: process.execPath, args: [bundle] } } };
+): { mcpServers: Record<string, ChannelServerEntry> } | null {
+  const entry = channelServerEntry(['inbox'], moduleDir);
+  return entry === null ? null : { mcpServers: { [CHANNEL_SERVER_NAME]: entry } };
 }

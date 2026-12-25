@@ -13,6 +13,7 @@ import { getMemoryPath, withProjectMemoryLock } from '../../hooks/project-memory
 import { getWikiDir } from '../../hooks/wiki/storage.js';
 import { getRuntimePackageVersion } from '../../lib/version.js';
 import { getOmcRoot, getProjectIdentifier, getWorktreeNotepadPath } from '../../lib/worktree-paths.js';
+import { localOmcPath } from '../../../scripts/lib/state-root.mjs';
 import { eventsDbPath, vacuumEventsInto } from '../../../scripts/lib/observation-store.mjs';
 
 const DEFAULT_RETAIN = 7;
@@ -99,7 +100,7 @@ export function collectMemorySet(projectRoot: string): BackupFile[] {
   add('project-memory.json', getMemoryPath(projectRoot));
   add('notepad.md', getWorktreeNotepadPath(projectRoot));
   for (const name of markdownNames(getWikiDir(projectRoot))) add(`wiki/${name}`, join(getWikiDir(projectRoot), name));
-  for (const name of markdownNames(join(projectRoot, '.omc', 'skills'))) add(`skills/${name}`, join(projectRoot, '.omc', 'skills', name));
+  for (const name of markdownNames(localOmcPath(projectRoot, 'skills'))) add(`skills/${name}`, localOmcPath(projectRoot, 'skills', name));
 
   const db = eventsDbPath(omcRoot);
   if (existsSync(db)) {
@@ -209,7 +210,7 @@ function targetOf(projectRoot: string, omcRoot: string, path: string): string | 
   const wiki = /^wiki\/([^/]+\.md)$/.exec(path);
   if (wiki) return join(getWikiDir(projectRoot), wiki[1]);
   const skill = /^skills\/([^/]+\.md)$/.exec(path);
-  if (skill) return join(projectRoot, '.omc', 'skills', skill[1]);
+  if (skill) return localOmcPath(projectRoot, 'skills', skill[1]);
   return null;
 }
 
@@ -220,7 +221,7 @@ function currentTargets(projectRoot: string, omcRoot: string): string[] {
     getWorktreeNotepadPath(projectRoot),
     eventsDbPath(omcRoot),
     ...markdownNames(getWikiDir(projectRoot)).map((name) => join(getWikiDir(projectRoot), name)),
-    ...markdownNames(join(projectRoot, '.omc', 'skills')).map((name) => join(projectRoot, '.omc', 'skills', name)),
+    ...markdownNames(localOmcPath(projectRoot, 'skills')).map((name) => localOmcPath(projectRoot, 'skills', name)),
   ];
   return names.filter((file) => existsSync(file));
 }

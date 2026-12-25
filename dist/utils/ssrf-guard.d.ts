@@ -33,3 +33,52 @@ export interface AnthropicBaseUrlOptions {
  * accepted (and not warned about); every other input is validated as without the option.
  */
 export declare function validateAnthropicBaseUrl(urlString: string, options?: AnthropicBaseUrlOptions): SSRFValidationResult;
+export interface ServiceUrlOptions {
+    /** Accept plain http:// only when the host is localhost, 127.0.0.1 or ::1. */
+    allowLoopbackHttp?: boolean;
+}
+/**
+ * Validate the base URL of a service the operator configures (for example a memory server). https:// is accepted for
+ * any host. http:// is accepted only for a loopback host, and only with `allowLoopbackHttp`. Other schemes are refused.
+ */
+export declare function validateServiceUrl(urlString: string, options?: ServiceUrlOptions): SSRFValidationResult;
+/** Resolves a host name to the addresses it currently maps to. */
+export type AddressResolver = (hostname: string) => Promise<string[]>;
+export interface PublicHttpUrlResult {
+    allowed: boolean;
+    reason?: string;
+    /** Addresses checked after name resolution (the IP literal itself for an IP host). */
+    addresses: string[];
+}
+/**
+ * Stronger than validateUrlForSSRF: the name-level check runs first, then every
+ * address the host name resolves to must pass the blocked-address patterns and the
+ * non-public address ranges. Use it before connecting to a URL the caller did not write itself.
+ *
+ * This is a check at one moment. The caller must connect to the returned addresses (a pinned lookup, not a second
+ * resolution of the name), and must run the same check on every redirect target. A name can resolve to other
+ * addresses between this check and the connection.
+ */
+export declare function validatePublicHttpUrl(urlString: string, options?: {
+    resolver?: AddressResolver;
+}): Promise<PublicHttpUrlResult>;
+export type PinnedResolution = {
+    allowed: true;
+    address: string;
+    family: 4 | 6;
+} | {
+    allowed: false;
+    reason: string;
+};
+/**
+ * True when an address (IPv4 or IPv6, as text) is not a public address a request may reach: loopback, private, link-local,
+ * shared (100.64.0.0/10), multicast, reserved, or an IPv6 address outside 2000::/3. An IPv6 address that embeds an IPv4 address
+ * (mapped, NAT64, 6to4) is judged by that IPv4 address. Text that is not an IP address is blocked.
+ */
+export declare function isBlockedAddress(address: string): boolean;
+/**
+ * Validates a URL, resolves its host name once and checks every address it resolves to. On success, `address` is the address
+ * the connection must be made to: connect there, not to the name, so the name is not resolved a second time. A redirect is a
+ * new URL and needs its own call. An IP literal host is checked as it is, without a lookup.
+ */
+export declare function resolvePinnedAddress(urlString: string): Promise<PinnedResolution>;
