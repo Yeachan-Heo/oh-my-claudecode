@@ -19,7 +19,7 @@ const { appendFileSync, chmodSync, closeSync, fstatSync, mkdirSync, openSync, re
 const { dirname } = require('node:path');
 const { loadProfile, statePath } = require('./lib/profile.cjs');
 const { callModel } = require('./lib/model-call.cjs');
-const { maskSecrets, verifyPath, verifyTarget } = require('./lib/advisor-input.cjs');
+const { maskFileSecrets, verifyPath, verifyTarget } = require('./lib/advisor-input.cjs');
 const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
 
 hardenWindowsExeSearch();
@@ -55,8 +55,8 @@ function capBytes(buffer, maxBytes, total = buffer.length) {
   return `${buffer.subarray(0, keep).toString('utf8')}\n[${total - keep} bytes cut]`;
 }
 
-// The secret patterns of the advisor package. A private key block without its END line (the file was cut inside it) is masked to the end.
-const maskFile = (text) => maskSecrets(text).replace(/-----BEGIN [A-Za-z ]*PRIVATE KEY-----[\s\S]*$/, '[REDACTED]');
+// The file masks of the advisor package (maskFileSecrets). A private key block without its END line (the file was cut inside it) is masked to the end.
+const maskFile = (text) => maskFileSecrets(text).replace(/-----BEGIN [A-Za-z ]*PRIVATE KEY-----[\s\S]*$/, '[REDACTED]');
 
 // The first maxBytes + 1 bytes of a regular file and the size of the file. Only regular files are read: a FIFO or a device
 // would block the read, and a large file is not loaded whole.

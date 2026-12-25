@@ -23,7 +23,7 @@ const { createHash } = require('node:crypto');
 const { lstatSync, readFileSync, realpathSync, statSync } = require('node:fs');
 const { spawnSync } = require('node:child_process');
 const nodePath = require('node:path');
-const { maskCredentialShapes } = require('./redact.cjs');
+const { maskCredentialShapes, maskCredentialShapesExceptBearer } = require('./redact.cjs');
 const { basename, join, posix: posixPath, relative, win32: win32Path } = nodePath;
 const { guardConfig } = require('../provider-bash-guard.cjs');
 const { pathWithin } = require('./pathform.cjs');
@@ -673,6 +673,27 @@ function maskSecrets(text) {
   return redactPatterns(s);
 }
 
+// The masking of a file the offload worker reads or writes (maskFile in provider-offload.cjs). maskSecrets also serves text that is not a file, and
+// its rules match ordinary words: `sk-` inside `task-size-...`, `NAME = value` on a code line, `bearer authentication`. A file keeps the credential
+// shapes and the PEM blocks. A rule that matches a word is masked only when its value looks like a credential (looksLikeCredential), and an
+// unquoted password, passwd, secret, _password or _auth in YAML or .npmrc is masked the same way.
+const PEM_BLOCK_PATTERN = /-----BEGIN [A-Za-z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Za-z ]*PRIVATE KEY-----/g;
+const FILE_BEARER_PATTERN = /(\bbearer\s+)([A-Za-z0-9._~+/=-]{8,})/gi;
+const FILE_NAME_VALUE_PATTERN = /((?:^|[+\- \t])[A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD)[A-Za-z0-9_]*\s*=\s*)(["']?)(\S{12,})\2(\s*)$/gm;
+const FILE_UNQUOTED_SECRET_PATTERN = /((?<![A-Za-z0-9])(?:[A-Za-z0-9]+_)?(?:password|passwd|secret)|_auth)(\s*[:=]\s*)([^\s"'`,;}#]+)/gi;
+// A value looks like a credential when it has only token characters and isCredentialValue accepts it: a regex or code such as
+// `/^[0-9a-f]{64}$/;` has other characters and stays.
+const looksLikeCredential = (value) => /^[\w+/=.~-]+$/.test(value) && isCredentialValue(value);
+function maskFileSecrets(text) {
+  let s = String(text ?? '').replace(PEM_BLOCK_PATTERN, '[REDACTED]');
+  s = maskCredentialShapesExceptBearer(s);
+  s = s.replace(FILE_BEARER_PATTERN, (match, label, value) => (isCredentialValue(value) ? `${label}[REDACTED]` : match));
+  s = s.replace(FILE_NAME_VALUE_PATTERN, (match, head, quote, value, tail) => (looksLikeCredential(value) ? `${head}${quote}[REDACTED]${quote}${tail}` : match));
+  s = s.replace(FILE_UNQUOTED_SECRET_PATTERN, (match, name, sep, value) => (looksLikeCredential(value) ? `${name}${sep}[REDACTED]` : match));
+  for (const [pattern, replacement] of PACKAGE_INLINE_PATTERNS) s = s.replace(pattern, replacement);
+  return s;
+}
+
 // The diff set of a task: `git diff <diffBase>` plus untracked files (content with headers). The shared carrier of the
 // stale hash in the advisor script and of the DIFF section in buildInput; returns { ok, text } or { ok: false } with no
 // worktree or on a git failure.
@@ -711,4 +732,4 @@ function compareDiffHash({ base, diffBase = 'HEAD', startHash, startHead = null,
   return false;
 }
 
-module.exports = { enabled, caps, parseFields, trimMaterial, verifyPath, verifyTarget, writeRefusal, embedFile, embedDiffFile, parseDiff, shownFromPrompt, buildInput, secretsInText, redactPatterns, maskSecrets, collectTaskDiff, compareDiffHash, TEMPLATE, FIELD_NAMES, credentialPatterns, FORBIDDEN_COMPONENTS, KEY_NAME_PATTERN };
+module.exports = { enabled, caps, parseFields, trimMaterial, verifyPath, verifyTarget, writeRefusal, embedFile, embedDiffFile, parseDiff, shownFromPrompt, buildInput, secretsInText, redactPatterns, maskSecrets, maskFileSecrets, collectTaskDiff, compareDiffHash, TEMPLATE, FIELD_NAMES, credentialPatterns, FORBIDDEN_COMPONENTS, KEY_NAME_PATTERN };

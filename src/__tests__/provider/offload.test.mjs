@@ -137,6 +137,42 @@ describe.skipIf(process.platform === 'win32')('offload worker (provider-offload.
     expect(existsSync(join(context.project, 'out.yml'))).toBe(false);
   });
 
+  it('sends an ordinary file unchanged: its code lines and words are not masked, so generate writes it', SLOW, async () => {
+    const lines = [
+      'const CONTENT_KEY = /^[0-9a-f]{64}$/;',
+      "export const FEATURE_FLAG_KEY = 'learner.enabled';",
+      'Run the task-size-heavy-mode-suppression check after the bearer authentication step.',
+      'password: string;',
+    ];
+    const plain = `${lines.join('\n')}\n`;
+    const context = await setup({ answers: [{ status: 200, body: message('fake summary') }, { status: 200, body: message(plain) }] });
+    writeFileSync(join(context.project, 'plain.ts'), plain);
+    const summary = await run(context, { task: 'sum', text: 'what is here', files: ['plain.ts'] });
+    expect(summary.code).toBe(0);
+    const body = context.provider.requests[0].body;
+    for (const line of lines) expect(body).toContain(line);
+    expect(body).not.toContain('[REDACTED]');
+
+    const written = await run(context, { task: 'gen', text: 'the same file', files: ['plain.ts'], target: 'out.ts' });
+    expect(written.code).toBe(0);
+    expect(readFileSync(join(context.project, 'out.ts'), 'utf8')).toBe(plain);
+  }, SLOW);
+
+  it('masks an unquoted password or npm auth value in YAML and .npmrc, and keeps the value of a non-credential', SLOW, async () => {
+    const context = await setup();
+    writeFileSync(join(context.project, 'config.yml'), 'db:\n  password: s3cretValue1\n  user: admin\n');
+    writeFileSync(join(context.project, '.npmrc'), '//registry.example.com/:_password=abc123xyz\n//registry.example.com/:_auth=dXNlcjpwYXNzMQ==\n');
+    const result = await run(context, { task: 'sum', text: 'what is here', files: ['config.yml', '.npmrc'] });
+    expect(result.code).toBe(0);
+    const body = context.provider.requests[0].body;
+    expect(body).not.toContain('s3cretValue1');
+    expect(body).not.toContain('abc123xyz');
+    expect(body).not.toContain('dXNlcjpwYXNzMQ==');
+    expect(body).toContain('password: [REDACTED]');
+    expect(body).toContain('_password=[REDACTED]');
+    expect(body).toContain('user: admin');
+  });
+
   it('digest sends the log file to the model', async () => {
     const ctx = await setup();
     writeFileSync(join(ctx.project, 'build.log'), 'src/a.ts(3,1): error TS2304: Cannot find name "x".\n');
