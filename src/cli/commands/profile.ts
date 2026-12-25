@@ -329,24 +329,26 @@ function listProfiles(root: string): string[] {
 // Shell expansions ($VAR, ${VAR}, $(...), `...`) are resolved when the hook runs, so their text is not a secret.
 const SHELL_EXPANSION = /\$\{[^}]*\}|\$\([^)]*\)|\$[A-Za-z_][A-Za-z0-9_]*|\$[0-9@*#?!$-]|`[^`]*`/g;
 // The value after `Authorization:` or `Bearer`, with an optional scheme word; group 2 is the value.
-const AUTHORIZATION_VALUE = /\b(?:authorization\s*:\s*|bearer\s+)(?:(?:bearer|basic|token)\s+)?(["']?)((?:\$\([^)]*\)|[^"'\s;&|])*)/gi;
+const AUTHORIZATION_VALUE = /\b(?:authorization\s*:\s*|bearer\s+)(?:(?:bearer|basic|token)\s+)?(["']?)((?:\$\([^)]*\)|`[^`]*`|[^"'\s;&|])*)/gi;
 // `NAME=value` where NAME starts a word, so `--sort-key=name` and `--pat=*.ts` are not assignments. NAME may also follow a quote,
 // `=` or `?`: `-e "API_KEY=x"`, `--env=API_TOKEN=x`, `bash -c "API_TOKEN=x ./y"`, `?token=x`.
-const ASSIGNMENT = /(?:^|[\s;&|("'=?])([A-Za-z_][A-Za-z0-9_]*)=((?:\$\([^)]*\)|[^\s;&|])*)/g;
+const ASSIGNMENT = /(?:^|[\s;&|("'=?])([A-Za-z_][A-Za-z0-9_]*)=((?:\$\([^)]*\)|`[^`]*`|[^\s;&|])*)/g;
 
 /** True when `value` has text outside shell expansions and quotes, so it is a literal credential. */
 function hasLiteralText(value: string): boolean {
-  return value.replace(SHELL_EXPANSION, '').replace(/["'\s]/g, '').length > 0;
+  const text = value.replace(SHELL_EXPANSION, '').replace(/["'\s]/g, '');
+  // A redirect (`--with-token < file`) is not a credential, and neither is a bare number (`--max-token 100`).
+  return text.length > 0 && !/^[<>]/.test(text);
 }
 
 // Each pattern captures a value as its last group. `X-API-Key: value` and `X-Auth-Token: value`:
 // The header name starts after a space, a quote or `-H`, so `${NAME_TOKEN:-}`, `/run/secrets/token:` and `https://x-access-token:` are not headers.
-const HEADER_VALUE = /(?<=^|[\s"']|-H)[\w-]*(?:api-?key|token|secret)\s*:\s*(["']?)((?:\$\([^)]*\)|[^"'\s;&|])*)/gi;
+const HEADER_VALUE = /(?<=^|[\s"']|-H)[\w-]*(?:api-?key|token|secret)\s*:\s*(["']?)((?:\$\([^)]*\)|`[^`]*`|[^"'\s;&|])*)/gi;
 // `--token value`, `--token=value`, `--api-key value`, `--api_key=value`, `--accessToken=value`; `--sort-key` and `--token-file` do not match.
-const FLAG_VALUE = /(?:^|\s)--[\w-]*?(?:token|secret|password|passwd|api[-_]?key)(?:=|\s+)(["']?)((?:\$\([^)]*\)|[^"'\s;&|])*)/gi;
+const FLAG_VALUE = /(?:^|\s)--[\w-]*?(?:token|secret|password|passwd|api[-_]?key)(?:=|\s+)(?!\d+(?=[\s;&|"']|$))(["']?)((?:\$\([^)]*\)|`[^`]*`|[^"'\s;&|])*)/gi;
 // `curl -u user:password`, `curl -su user:password`, `curl -uuser:password` and `--user user:password`: the password follows
 // the first colon. It is matched only inside a curl command (CURL_COMMAND), so `date -u` and `docker run --user` do not match.
-const CURL_USER = /(?:^|\s)(?:-[a-z]*u|--user)(?:=|\s+)?(["']?)[^\s:"';&|]*:((?:\$\([^)]*\)|[^"'\s;&|])*)/gi;
+const CURL_USER = /(?:^|\s)(?:-[a-z]*u|--user)(?:=|\s+)?(["']?)[^\s:"';&|]*:((?:\$\([^)]*\)|`[^`]*`|[^"'\s;&|])*)/gi;
 // A curl command: from `curl` up to the next shell separator.
 const CURL_COMMAND = /\bcurl\b[^;&|\n]*/gi;
 // `https://user:password@host`.

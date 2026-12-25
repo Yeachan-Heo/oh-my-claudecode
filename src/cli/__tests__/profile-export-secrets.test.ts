@@ -196,6 +196,10 @@ describe('omc profile export keeps hooks without a literal secret', () => {
     ['token variable with an empty default in a curl header', 'curl -sS -H "Authorization: Bearer ${GH_TOKEN:-}" https://hooks.example/notify'],
     ['docker volume path that contains token', 'docker run -v /run/secrets/token:/run/token:ro img lint'],
     ['git push URL whose user is a token name', 'git push https://x-access-token:${GITHUB_TOKEN}@github.com/o/r.git'],
+    ['backtick command substitution as a flag value', './deploy.sh --token `cat ~/.deploy-token`'],
+    ['backtick command substitution as an assignment', 'SLACK_TOKEN=`cat ~/.slack-token` ./notify.sh'],
+    ['token read from a redirect', 'gh auth login --with-token < ~/.gh-token'],
+    ['numeric max-token flag', './lint.sh --max-token 100'],
   ])('keeps the hook (%s)', async (_label, command) => {
     const settings = JSON.parse(await exportSettings(hookSettings(command))) as {
       hooks: { PreToolUse: Array<{ hooks: Array<{ command: string }> }> };
