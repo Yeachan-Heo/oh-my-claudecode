@@ -57,7 +57,7 @@ const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'u
 const EXPECTED_LINUX: Record<string, number> = {
   UserPromptSubmit: 3,
   UserPromptExpansion: 1,
-  SessionStart: 10,
+  SessionStart: 6,
   PreToolUse: 9,
   PermissionRequest: 3,
   Notification: 2,
@@ -76,7 +76,7 @@ const EXPECTED_LINUX: Record<string, number> = {
 const EXPECTED_WINDOWS: Record<string, number> = {
   UserPromptSubmit: 3,
   UserPromptExpansion: 1,
-  SessionStart: 15,
+  SessionStart: 9,
   PreToolUse: 10,
   PermissionRequest: 4,
   Notification: 3,
