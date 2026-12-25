@@ -19,7 +19,7 @@ const MUTATING_TOOL = /(write|edit|replace|patch|delete|remove|move|rename|apply
  * match through their verb (move, rename, tee).
  */
 const WRITE_OR_REMOVE =
-  /(\b(?:rm|rmdir|unlink|mv|move|ren|rename|del|erase|rd|truncate|set-content|out-file|new-item|clean|remove-item|tee|cp|touch|sed|perl|python|node|open|write|copy-item|add-content|clear-content|move-item|rename-item|tee-object)\b|>>?)/i;
+  /(\b(?:rm|rmdir|unlink|mv|move|ren|rename|del|erase|rd|truncate|set-content|out-file|new-item|clean|checkout|restore|remove-item|tee|cp|touch|sed|perl|python|node|open|write\w*|append\w*|copy-item|add-content|clear-content|move-item|rename-item|tee-object)\b|>>?)/i;
 /**
  * The start of a command: the beginning, after an operator, after a PowerShell `$name =`, then an optional quote and any
  * sudo or env with its options and assignments. A word after this start is in command position.
@@ -97,7 +97,7 @@ const REMOVAL_VERBS = new Set(['rm', 'rmdir', 'unlink', 'mv', 'move', 'ren', 're
 /** The commands that move a path: the source leaves its place and the destination is written. */
 const MOVE_VERBS = new Set(['mv', 'move', 'ren', 'rename', 'move-item', 'rename-item']);
 /** The commands that write a file. A redirection with `>` writes too. */
-const WRITE_VERBS = new Set(['tee', 'cp', 'touch', 'truncate', 'sed', 'perl', 'python', 'python3', 'node', 'set-content', 'add-content', 'out-file', 'new-item', 'copy-item', 'install', 'ln', 'dd', 'rsync', 'copy', 'tar', 'unzip', 'zip']);
+const WRITE_VERBS = new Set(['curl', 'wget', 'tee', 'cp', 'touch', 'truncate', 'sed', 'perl', 'python', 'python3', 'node', 'set-content', 'add-content', 'out-file', 'new-item', 'copy-item', 'install', 'ln', 'dd', 'rsync', 'copy', 'tar', 'unzip', 'zip']);
 /** Reserved words and prefixes that may stand before the command word without being it. */
 const PREFIX_WORDS = new Set(['then', 'do', 'else', 'elif', 'if', 'while', 'until', '!', '{', 'time', 'command', 'builtin']);
 /** The prefixes whose option words (`command -v`, `time -p`) stand before the command word. */
