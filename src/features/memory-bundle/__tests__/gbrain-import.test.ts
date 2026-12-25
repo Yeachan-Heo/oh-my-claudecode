@@ -110,8 +110,8 @@ describe('importGbrainPages', () => {
     await expect(importGbrainPages({ ...base(), apply: true })).rejects.toThrow(/^BLACKLISTED:bl-[0-9a-f]{8} in import item import:gbrain:\S+ "deals-acme"$/);
     expect(wikiText()).toContain('Ana runs the platform team.');
     expect(wikiText()).not.toContain('Acme');
-    expect(readFileSync(stateFile(), 'utf8')).toContain('people-ana');
-    expect(readFileSync(stateFile(), 'utf8')).not.toContain('deals-acme');
+    // Only the page written before the refusal is recorded.
+    expect(JSON.parse(readFileSync(stateFile(), 'utf8')).keys).toHaveLength(1);
   });
 
   it('previews without writing: 2 new, 1 own export, no wiki page', async () => {
