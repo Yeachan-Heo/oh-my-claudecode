@@ -2156,10 +2156,13 @@ function readSessionModeState(stateDir, mode, sessionId) {
   const candidates = safeSessionId
     ? [join(stateDir, 'sessions', safeSessionId, filename), join(stateDir, filename)]
     : [join(stateDir, filename)];
+  const sharedPath = join(stateDir, filename);
   for (const statePath of candidates) {
     const state = readJsonFile(statePath);
     if (!state) continue;
-    if (safeSessionId && state.session_id && state.session_id !== safeSessionId) continue;
+    // With a known session, the shared state must name it: a shared state without session_id names no session.
+    // A session-scoped state is skipped only when it names another session.
+    if (safeSessionId && (statePath === sharedPath ? state.session_id !== safeSessionId : state.session_id && state.session_id !== safeSessionId)) continue;
     return { state, path: statePath };
   }
   return { state: null, path: '' };
@@ -2373,10 +2376,8 @@ function isUltragoalBootstrapTool(toolName, toolInput) {
 // The ultragoal state of the session while a run is active in this project, otherwise null. A state awaiting the user's
 // confirmation is not an active run.
 function activeUltragoalState(stateDir, directory, sessionId) {
-  const { state, path } = readSessionModeState(stateDir, 'ultragoal', sessionId);
+  const { state } = readSessionModeState(stateDir, 'ultragoal', sessionId);
   if (!state?.active) return null;
-  // The shared ultragoal state without session_id names no session, so it is not this session's run.
-  if (!state.session_id && isValidSessionId(sessionId) && path === join(stateDir, 'ultragoal-state.json')) return null;
   if (isStaleModeState(state)) return null;
   if (state.project_path && resolve(String(state.project_path)) !== resolve(directory)) return null;
   if (isUltragoalTerminalState(state, dirname(stateDir))) return null;
@@ -2795,6 +2796,17 @@ function isSymbolicLinkPath(path) {
   }
 }
 
+// True when the state directory or any component below it, down to the path, is a symbolic link.
+function pathHasSymbolicLink(stateDir, path) {
+  if (isSymbolicLinkPath(stateDir)) return true;
+  let current = stateDir;
+  for (const part of path.slice(stateDir.length).split(/[\\/]/).filter(Boolean)) {
+    current = join(current, part);
+    if (isSymbolicLinkPath(current)) return true;
+  }
+  return false;
+}
+
 function writeSkillActiveState(stateDir, skillName, sessionId, rawSkillName) {
   const protection = getSkillProtectionLevel(skillName, rawSkillName);
   if (protection === 'none') return;
@@ -2808,7 +2820,7 @@ function writeSkillActiveState(stateDir, skillName, sessionId, rawSkillName) {
     ? join(stateDir, 'sessions', safeSessionId)
     : stateDir;
   const targetPath = join(targetDir, 'skill-active-state.json');
-  if (isSymbolicLinkPath(targetPath)) return;
+  if (pathHasSymbolicLink(stateDir, targetPath)) return;
 
   // Nesting guard: when a skill (e.g. omc-setup) invokes a child skill
   // (e.g. mcp-setup), the child must not overwrite the parent's active state.
@@ -2865,7 +2877,7 @@ function clearAwaitingConfirmationFlag(stateDir, stateName, sessionId) {
 
   for (const statePath of paths) {
     try {
-      if (isSymbolicLinkPath(statePath) || !existsSync(statePath)) continue;
+      if (pathHasSymbolicLink(stateDir, statePath) || !existsSync(statePath)) continue;
       const state = JSON.parse(readFileSync(statePath, 'utf-8'));
       if (!state || typeof state !== 'object' || !state.awaiting_confirmation) continue;
       delete state.awaiting_confirmation;
