@@ -108,6 +108,12 @@ function isInside(file, dir) {
   return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
+// The name is a field of the output line: a control character in it (a tab, a newline) would split or forge a line.
+// The message does not repeat the name.
+function assertPrintableName(file) {
+  if (/\p{Cc}/u.test(basename(file))) throw fail(EXIT.failed, 'a file name holds control characters: rename the file');
+}
+
 // A file may lie in the project or in the OMC state directory. Its real path decides, so a symlink whose target leaves both is
 // refused. A dot directory of the project (credentials, tool config) is refused even when it lies inside the project.
 // The cookie file is refused under any name: its identity is compared, so a link to it is refused too. The state directory is checked
@@ -401,6 +407,7 @@ export async function runPrEvidenceUpload({
     const cookieId = fileId(env[COOKIE_FILE]);
     const evidence = paths.map((path) => {
       const file = resolve(project, path);
+      assertPrintableName(file);
       return readEvidence(file, assertLocation(file, { project, stateRoot: omcStateRoot, cookieId }), reviewed);
     });
     const jar = webSession(readCookie(env[COOKIE_FILE]));

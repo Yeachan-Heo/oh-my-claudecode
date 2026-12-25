@@ -17,6 +17,8 @@ const ASSET_URL = 'https://github.com/user-attachments/assets/0f8e1c2a-7b3d-4e5f
 const TOKEN = 'ghp_aB3dE5fG7hI9jK1lM3nO5pQ7rS9tU1vW3xY5';
 const FETCH_NONCE = 'FETCH-NONCE-ABC';
 const SCRIPT = resolve('scripts', 'pr-evidence-upload.mjs');
+// Windows creates symlinks only with a privilege and has no POSIX file modes: the tests that need either are skipped there.
+const WINDOWS = process.platform === 'win32';
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const SESSION_PART = 'user_session=SESSION-SECRET-VALUE';
 const PAGE_WITH_SESSION = `<html><head><meta name="octolytics-dimension-repository_id" content="${REPOSITORY_ID}"><meta name="fetch-nonce" content="${FETCH_NONCE}"></head>` +
@@ -197,7 +199,7 @@ beforeAll(async () => {
   writeFileSync(prefixedCookiePath, `Cookie: ${COOKIE}\n`, { mode: 0o600 });
   chmodSync(prefixedCookiePath, 0o600);
   leakPath = join(project, 'leak.txt');
-  symlinkSync(secretPath, leakPath);
+  if (!WINDOWS) symlinkSync(secretPath, leakPath);
   const text = `build token ${TOKEN}\nCookie: a=b\nplain line\n`;
   utf16Path = join(project, 'log16.txt');
   writeFileSync(utf16Path, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(text, 'utf16le')]));
@@ -213,7 +215,7 @@ beforeAll(async () => {
   writeFileSync(bigPath, '');
   truncateSync(bigPath, 26 * 1024 * 1024);
   aliasPath = join(project, 'alias.png');
-  symlinkSync(logPath, aliasPath);
+  if (!WINDOWS) symlinkSync(logPath, aliasPath);
   fakeImagePath = join(project, 'fake.png');
   writeFileSync(fakeImagePath, `not an image ${TOKEN}`);
   cookieInProjectPath = join(project, 'cookie.txt');
@@ -226,7 +228,7 @@ beforeAll(async () => {
   stateDotPath = join(state, '.keys', 'k.txt');
   writeFileSync(stateDotPath, 'STATE-DOT-FILE');
   cookieLinkPath = join(project, 'session-link.txt');
-  symlinkSync(cookieInProjectPath, cookieLinkPath);
+  if (!WINDOWS) symlinkSync(cookieInProjectPath, cookieLinkPath);
   utf32Path = join(project, 'log32.txt');
   const utf32 = [...text].flatMap((ch) => {
     const code = ch.codePointAt(0) ?? 0;
@@ -321,6 +323,18 @@ describe('pr evidence upload', () => {
     expect(seen.find((s) => s.path === '/s3')?.body).toContain('DEFAULT-STATE-FILE');
   });
 
+  // Windows file names cannot hold control characters.
+  it.skipIf(WINDOWS)('refuses a file name with control characters (exit 1) before any request', async () => {
+    const forged = join(project, 'a\tforged\nline.txt');
+    writeFileSync(forged, 'plain');
+    const result = await run([`${base}/o/r/pull/1`, forged]);
+    expect(result.code).toBe(1);
+    expect(result.stdout).toBe('');
+    expect(result.stderr).toContain('control characters');
+    expect(result.stderr).not.toContain('forged');
+    expect(seen).toHaveLength(0);
+  });
+
   it('refuses a file under a dot directory of the project (exit 1) before any request', async () => {
     const result = await run([`${base}/o/r/pull/1`, dotPath]);
     expect(result.code).toBe(1);
@@ -328,7 +342,7 @@ describe('pr evidence upload', () => {
     expect(seen).toHaveLength(0);
   });
 
-  it('refuses a symlink in the project whose target leaves the project (exit 1) before any request', async () => {
+  it.skipIf(WINDOWS)('refuses a symlink in the project whose target leaves the project (exit 1) before any request', async () => {
     const result = await run([`${base}/o/r/pull/1`, leakPath]);
     expect(result.code).toBe(1);
     expect(result.stderr).toContain('outside the project');
@@ -381,7 +395,7 @@ describe('pr evidence upload', () => {
     expect(result.stderr).toContain('unexpected shape');
   });
 
-  it('refuses a cookie file that is readable by others (exit 4) before any request', async () => {
+  it.skipIf(WINDOWS)('refuses a cookie file that is readable by others (exit 4) before any request', async () => {
     const result = await run([`${base}/o/r/pull/1`, imagePath, '--reviewed'], { OMC_GH_WEB_COOKIE_FILE: widePath });
     expect(result.code).toBe(4);
     expect(seen).toHaveLength(0);
@@ -536,7 +550,7 @@ describe('pr evidence upload', () => {
     expect(seen).toHaveLength(0);
   });
 
-  it('refuses a link named .png whose target has another extension (exit 1) before any request', async () => {
+  it.skipIf(WINDOWS)('refuses a link named .png whose target has another extension (exit 1) before any request', async () => {
     const result = await run([`${base}/o/r/pull/1`, aliasPath, '--reviewed']);
     expect(result.code).toBe(1);
     expect(result.stderr).toContain('another extension');
@@ -552,7 +566,7 @@ describe('pr evidence upload', () => {
     expect(seen.some((s) => s.path === '/s3')).toBe(false);
   });
 
-  it('refuses a link to the cookie file under another name (exit 1) before any request', async () => {
+  it.skipIf(WINDOWS)('refuses a link to the cookie file under another name (exit 1) before any request', async () => {
     const result = await run([`${base}/o/r/pull/1`, cookieLinkPath], { OMC_GH_WEB_COOKIE_FILE: cookieInProjectPath });
     expect(result.code).toBe(1);
     expect(result.stderr).toContain('cookie file cannot be uploaded');
@@ -653,7 +667,7 @@ describe('pr evidence upload', () => {
     expect(body).toContain('filename="a.png"');
   });
 
-  it('runs as the CLI through a symlink to the script (switch off: exit 2 with a message)', () => {
+  it.skipIf(WINDOWS)('runs as the CLI through a symlink to the script (switch off: exit 2 with a message)', () => {
     const link = join(dir, 'pr-evidence-upload-link.mjs');
     symlinkSync(SCRIPT, link);
     const child = spawnSync(process.execPath, [link, `${base}/o/r/pull/1`, imagePath], {

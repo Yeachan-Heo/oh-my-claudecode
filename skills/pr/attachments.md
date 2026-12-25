@@ -9,7 +9,7 @@ Load this file when a PR needs screenshots or logs as evidence. The upload is do
 - Evidence files stay in an untracked directory of the project or in the OMC state directory. The script refuses any other location, a file under a dot directory of the project unless it lies in the OMC state directory (the default one is `<project>/.omc`), and a symlink whose target leaves those places. A link must keep the extension of its name. The OMC state directory must not hold the project or the home directory. Never commit screenshots, logs with secrets, cookies or tokens.
 - Attach files through the GitHub web upload only. Do not use GitHub Releases or any external file host.
 - The upload needs a logged-in github.com browser session. A token from `gh` is not enough: GitHub's attachment endpoints accept the web session cookie.
-- Text files (`.txt`, `.log`, `.md`, `.json`) are masked for secrets before they leave the machine. The text is read as UTF-8, or as UTF-16 with a byte order mark. Text with NUL bytes and no byte order mark, text with NUL characters after decoding (UTF-32 with a byte order mark is one), or text that is not valid UTF-8, is refused, so nothing unmasked leaves the machine. A UTF-16 file with ASCII appended to it is refused when that ASCII holds a secret the mask recognizes; other appended ASCII is not recovered, so keep a log in one encoding. A file larger than 25 MiB is refused.
+- Text files (`.txt`, `.log`, `.md`, `.json`) are masked for secrets before they leave the machine. The text is read as UTF-8, or as UTF-16 with a byte order mark. Text with NUL bytes and no byte order mark, text with NUL characters after decoding (UTF-32 with a byte order mark is one), or text that is not valid UTF-8, is refused, so nothing unmasked leaves the machine. A UTF-16 file with ASCII appended to it is refused when that ASCII holds a secret the mask recognizes; other appended ASCII is not recovered, so keep a log in one encoding. A file larger than 25 MiB is refused. A file name with control characters is refused.
 - An off-record session (`omc: off-record`) sends nothing: the upload and the probe exit 1 before the first request. Keep the local paths in the PR body and name that as the blocker.
 - Images cannot be scanned. Open each image with the Read tool first, check it, then pass `--reviewed`. Without it the script refuses. The content must start with the signature of its extension (PNG, JPEG, GIF or WEBP).
 - When the web session is missing, keep the local evidence paths in the PR body, name the blocker there and in the report, and stop. Do not work around it.
@@ -17,7 +17,7 @@ Load this file when a PR needs screenshots or logs as evidence. The upload is do
 ## Switches and inputs
 
 - `OMC_PR_EVIDENCE_UPLOAD=1` turns the upload on. Without it the script prints a message and exits 2.
-- `OMC_GH_WEB_COOKIE_FILE` names a file holding one line of the session cookies (`name=value; name=value`). A copied `Cookie:` header line, with its name, is accepted too. The file must be readable and writable by its owner only (mode 0600). A broader mode exits 4.
+- `OMC_GH_WEB_COOKIE_FILE` names a file holding one line of the session cookies (`name=value; name=value`). A copied `Cookie:` header line, with its name, is accepted too. The file must be readable and writable by its owner only (mode 0600). A broader mode exits 4. On Windows the script does not check the permissions of this file, so keep it where only your account can read it.
 
 ## Commands
 
