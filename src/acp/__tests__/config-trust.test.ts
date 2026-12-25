@@ -132,6 +132,28 @@ describe('ACP external providers under disableExternalLLM', () => {
     expect(externalAliasBlocked('claude')).toBe(false);
   });
 
+  it('refuses a non-claude alias when the project file of the --cwd directory sets disableExternalLLM', () => {
+    vi.mocked(isExternalLLMDisabled).mockReturnValue(false);
+    const dir = mkdtempSync(join(tmpdir(), 'omc-acp-security-'));
+    try {
+      mkdirSync(join(dir, '.claude'));
+      writeFileSync(join(dir, '.claude', 'omc.jsonc'), JSON.stringify({ security: { disableExternalLLM: true } }));
+      expect(() => assertAgentAllowed('codex', dir)).toThrow('blocked by security policy');
+      expect(() => assertAgentAllowed('claude', dir)).not.toThrow();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('omc acp run refuses an alias that the --cwd project file blocks, before the adapter starts', async () => {
+    vi.mocked(isExternalLLMDisabled).mockReturnValue(false);
+    const { cwd, log } = projectWithAlias([]);
+    mkdirSync(join(cwd, '.claude'));
+    writeFileSync(join(cwd, '.claude', 'omc.jsonc'), JSON.stringify({ security: { disableExternalLLM: true } }));
+    await expect(runAcp(['run', 'stub', '--cwd', cwd, '--task', 'ping'])).rejects.toThrow('blocked by security policy');
+    expect(existsSync(log)).toBe(false);
+  });
+
   it('allows every alias when the policy is off', () => {
     vi.mocked(isExternalLLMDisabled).mockReturnValue(false);
     expect(() => assertAgentAllowed('codex')).not.toThrow();

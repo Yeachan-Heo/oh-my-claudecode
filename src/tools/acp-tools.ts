@@ -49,8 +49,8 @@ const acpRunTool: ToolDef = {
     try {
       const input = z.object(schema).parse(args);
       assertAcpEnabled();
-      assertAgentAllowed(input.agent);
       const cwd = resolve(input.cwd ?? process.cwd());
+      assertAgentAllowed(input.agent, cwd);
       const config = loadAcpConfig(cwd);
       const resumed = input.resume === undefined ? undefined : resolveSessionTarget(cwd, input.resume);
       if (resumed && resumed.alias !== input.agent) {

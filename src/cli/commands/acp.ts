@@ -60,7 +60,7 @@ async function spawnTurn(alias: string | undefined, options: SpawnOptions): Prom
   const resumed = options.resume === undefined ? undefined : resolveSessionTarget(cwd, options.resume);
   const agentAlias = alias ?? resumed?.alias;
   if (agentAlias === undefined) throw new AcpError('ACP_UNKNOWN_AGENT', 'name an agent alias, or resume a session that has one');
-  assertAgentAllowed(agentAlias);
+  assertAgentAllowed(agentAlias, cwd);
   const timeoutMs = turnTimeoutMs(options.timeout);
   const result = await runAcpTurn({
     alias: agentAlias,
@@ -208,7 +208,7 @@ export function acpCommand(): Command {
         for (const name of config.projectAliases) console.log(`${name}: from the project .omc/config.json, not probed without its name`);
       }
       for (const name of aliases) {
-        if (externalAliasBlocked(name)) {
+        if (externalAliasBlocked(name, resolve(options.cwd))) {
           console.log(`${name}: blocked by security policy (disableExternalLLM); not probed`);
           continue;
         }
