@@ -182,7 +182,9 @@ if (read.error) fail(3, read.error);
   let child;
   const startError = (e) => { removeCopy(); release(); fail(127, `cannot start ${starter}: ${e.code || e.message}`); };
   try {
-    child = spawn(starter, argv, {
+    // An npm .cmd starter on Windows runs its package script through node: spawn cannot start a .cmd without cmd.exe (settings.cjs starterCommand).
+    const invocation = settingsLib.starterCommand(starter, argv);
+    child = spawn(invocation.file, invocation.args, {
       stdio: 'inherit',
       env: executorEnv(process.env, { explicit: printOff ? { OMC_JEV: 'off' } : undefined, session: true, profile }),
     });

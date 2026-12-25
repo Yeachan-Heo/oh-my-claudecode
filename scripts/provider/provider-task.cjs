@@ -145,7 +145,9 @@ const taskPath = (id) => join(tasksDir(), `${id}.json`);
 
 // All calls of omc go through one function; the binary comes from the environment (tests).
 function callOmc(e, args, options = {}) {
-  return spawnSync(e.OMC_PROVIDER_TASK_OMC_BIN || 'omc', args, { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, ...options });
+  let invocation;
+  try { invocation = settingsLib.starterCommand(e.OMC_PROVIDER_TASK_OMC_BIN || 'omc', args); } catch (error) { return { error, status: null, signal: null, stdout: '', stderr: '' }; }
+  return spawnSync(invocation.file, invocation.args, { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, ...options });
 }
 // The command that starts a team: the fake of the tests, otherwise provider-team next to this script.
 const teamCommand = (e) => (e.OMC_PROVIDER_TASK_TEAM_BIN ? [e.OMC_PROVIDER_TASK_TEAM_BIN] : [process.execPath, join(__dirname, 'provider-team.cjs')]);
@@ -514,7 +516,10 @@ async function doctor() {
     leased = true;
   }
   const begin = Date.now();
-  const w = spawnSync(real, args, { encoding: 'utf8', env: childEnv, timeout: 120_000, maxBuffer: 32 * 1024 * 1024 });
+  // An npm .cmd claude on Windows runs its package script through node (settings.cjs starterCommand).
+  let invocation;
+  try { invocation = settingsLib.starterCommand(real, args); } catch (error) { if (leased) localService.release(profile, env); fail(EXIT.NO_BINARY, error.message); }
+  const w = spawnSync(invocation.file, invocation.args, { encoding: 'utf8', env: childEnv, timeout: 120_000, maxBuffer: 32 * 1024 * 1024 });
   if (leased) localService.release(profile, env);
   const took = ((Date.now() - begin) / 1000).toFixed(1);
   const output = `${w.stdout || ''}\n${w.stderr || ''}`;
