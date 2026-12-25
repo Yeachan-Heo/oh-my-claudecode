@@ -327,6 +327,8 @@ install_reference_skill() {
     echo "Backed up existing wiki skill to $backup_path"
   fi
   cp "$source" "$SKILL_TARGET_PATH"
+  # The marker tells the installer that this copy is OMC's, so later installs update it instead of skipping it.
+  printf 'omc-managed\n' > "$(dirname "$SKILL_TARGET_PATH")/.omc-managed"
   echo "Installed wiki skill to $SKILL_TARGET_PATH"
 }
 
