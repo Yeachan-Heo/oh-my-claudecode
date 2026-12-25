@@ -74,6 +74,8 @@ They also receive convenience env vars:
 
 That lets native Clawhip routing consume one contract whether the transport is HTTP or shell-command based.
 
+Placeholders inside quotes in a command template are escaped for the quoting layers around them, so each value stays one literal argument. Inside single quotes the value is written with `'\''` escaping, so the argument contains the extra apostrophes; inside double quotes and backticks, backslashes, `$`, backticks and (inside backticks under double quotes) `"` are escaped. The body of `$( ... )` is parsed as a new command, so double-quote escaping stops there and only single-quote escaping applies. A whole-word `'{{name}}'` is replaced by the shell-escaped value. In a here-document body, newlines in values become spaces, and an unquoted delimiter also escapes backslashes, `$` and backticks. Do not place a placeholder inside the inner quotes of `eval`, `ssh host` or `sh -c`: those commands read the value a second time as code.
+
 ## Current high-priority route keys
 
 - `session.started`

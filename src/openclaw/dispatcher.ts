@@ -84,6 +84,153 @@ export function shellEscapeArg(value: string): string {
   return "'" + value.replace(/'/g, "'\\''") + "'";
 }
 
+/** Quoting context a placeholder can sit in, outermost layer first. */
+type TemplateLayer =
+  | { kind: "sq" }
+  | { kind: "dq" }
+  | { kind: "bt" }
+  | { kind: "cmd"; depth: number };
+
+const PLACEHOLDER = /\{\{(\w+)\}\}/y;
+const WHOLE_WORD_PLACEHOLDER = /'\{\{(\w+)\}\}'(?=\s|$)/y;
+
+/**
+ * Escape an already shell-escaped value for the quoting layers around its
+ * placeholder, innermost layer first. The body of $( ... ) is parsed as a
+ * command, so double-quote escaping does not apply to text inside it.
+ */
+function escapeForLayers(text: string, layers: readonly TemplateLayer[]): string {
+  let out = text;
+  let insideCmd = false;
+  for (let i = layers.length - 1; i >= 0; i--) {
+    const layer = layers[i];
+    if (layer.kind === "cmd") {
+      insideCmd = true;
+    } else if (layer.kind === "sq") {
+      out = out.replace(/'/g, "'\\''");
+    } else if (layer.kind === "dq") {
+      if (!insideCmd) out = out.replace(/[\\"$`]/g, "\\$&");
+    } else {
+      const pattern = i > 0 && layers[i - 1].kind === "dq" ? /[\\"$`]/g : /[\\$`]/g;
+      out = out.replace(pattern, "\\$&");
+    }
+  }
+  return out;
+}
+
+/**
+ * Find the first here-document: where its body starts and whether its
+ * delimiter is unquoted (expansions active in the body).
+ */
+function findHeredoc(template: string): { bodyStart: number; unquoted: boolean } | null {
+  const op = template.indexOf("<<");
+  if (op === -1) return null;
+  const bodyStart = template.indexOf("\n", op + 2);
+  if (bodyStart === -1) return null;
+  const quoted = /^<<-?[ \t]*['"\\]/.test(template.slice(op));
+  return { bodyStart, unquoted: !quoted };
+}
+
+/**
+ * Interpolate {{name}} placeholders into a command template. Each value is
+ * escaped for the quoting layers its placeholder sits in, so the template may
+ * quote a placeholder in any way and the value stays a literal argument.
+ * Placeholders without a value are left as-is.
+ */
+function expandCommandTemplate(template: string, variables: Record<string, string | undefined>): string {
+  const heredoc = findHeredoc(template);
+  const layers: TemplateLayer[] = [];
+  let out = "";
+  let i = 0;
+
+  // Value as inserted at template index `index`, before shell escaping.
+  const prepare = (value: string, index: number): string => {
+    let v = value.replace(/\u0000/g, "");
+    if (heredoc && index > heredoc.bodyStart) {
+      v = v.replace(/\n/g, " ");
+      if (heredoc.unquoted) v = v.replace(/[\\$`]/g, "\\$&");
+    }
+    return v;
+  };
+
+  while (i < template.length) {
+    const c = template[i];
+    const top = layers[layers.length - 1] as TemplateLayer | undefined;
+
+    PLACEHOLDER.lastIndex = i;
+    const placeholder = PLACEHOLDER.exec(template);
+    if (placeholder) {
+      const value = variables[placeholder[1]];
+      out +=
+        value === undefined
+          ? placeholder[0]
+          : escapeForLayers(shellEscapeArg(prepare(value, i)), layers);
+      i += placeholder[0].length;
+      continue;
+    }
+
+    if (top?.kind === "sq") {
+      if (c === "'") layers.pop();
+      out += c;
+      i++;
+      continue;
+    }
+
+    // A placeholder that is the whole word, in single quotes, becomes exactly the value.
+    if (c === "'" && layers.every((layer) => layer.kind === "cmd") && (i === 0 || /\s/.test(template[i - 1]))) {
+      WHOLE_WORD_PLACEHOLDER.lastIndex = i;
+      const word = WHOLE_WORD_PLACEHOLDER.exec(template);
+      const value = word ? variables[word[1]] : undefined;
+      if (word && value !== undefined) {
+        out += shellEscapeArg(prepare(value, i));
+        i += word[0].length;
+        continue;
+      }
+    }
+
+    if (c === "\\") {
+      // Outside single quotes a backslash escapes the next character.
+      PLACEHOLDER.lastIndex = i + 1;
+      if (PLACEHOLDER.exec(template)) {
+        out += c;
+        i++;
+      } else {
+        out += template.slice(i, i + 2);
+        i += 2;
+      }
+      continue;
+    }
+
+    if (c === "$" && template[i + 1] === "(") {
+      layers.push({ kind: "cmd", depth: 1 });
+      out += "$(";
+      i += 2;
+      continue;
+    }
+
+    if (top?.kind === "dq") {
+      if (c === '"') layers.pop();
+      else if (c === "`") layers.push({ kind: "bt" });
+    } else if (top?.kind === "bt") {
+      if (c === "`") layers.pop();
+      else if (c === "'") layers.push({ kind: "sq" });
+      else if (c === '"') layers.push({ kind: "dq" });
+    } else if (c === "'") {
+      layers.push({ kind: "sq" });
+    } else if (c === '"') {
+      layers.push({ kind: "dq" });
+    } else if (c === "`") {
+      layers.push({ kind: "bt" });
+    } else if (top?.kind === "cmd") {
+      if (c === "(") top.depth++;
+      else if (c === ")" && --top.depth === 0) layers.pop();
+    }
+    out += c;
+    i++;
+  }
+  return out;
+}
+
 /**
  * Wake an HTTP-type OpenClaw gateway with the given payload.
  */
@@ -137,8 +284,9 @@ export async function wakeGateway(
 /**
  * Wake a command-type OpenClaw gateway by executing a shell command.
  *
- * The command template supports {{variable}} placeholders. All variable
- * values are shell-escaped before interpolation to prevent injection.
+ * The command template supports {{variable}} placeholders. Each variable
+ * value is escaped for the quoting context its placeholder sits in before
+ * interpolation to prevent injection.
  */
 export async function wakeCommandGateway(
   gatewayName: string,
@@ -151,15 +299,7 @@ export async function wakeCommandGateway(
     const { promisify } = await import("util");
     const execFileAsync = promisify(execFile);
 
-    // Interpolate variables with shell escaping
-    const command = gatewayConfig.command.replace(
-      /\{\{(\w+)\}\}/g,
-      (match, key: string) => {
-        const value = variables[key];
-        if (value === undefined) return match;
-        return shellEscapeArg(value);
-      },
-    );
+    const command = expandCommandTemplate(gatewayConfig.command, variables);
 
     const timeout = gatewayConfig.timeout ?? DEFAULT_TIMEOUT_MS;
 
