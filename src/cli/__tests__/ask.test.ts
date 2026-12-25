@@ -599,14 +599,14 @@ describe('omc ask command', () => {
     }
   });
 
-  it('loads --agent-prompt role from resolved prompts dir and prepends role content', () => {
+  it('loads --agent-prompt role from the package, not from a repository prompts dir', () => {
     const wd = mkdtempSync(join(tmpdir(), 'omc-ask-agent-prompt-'));
     try {
       const stubPath = writeAdvisorStub(wd);
       mkdirSync(join(wd, '.omx'), { recursive: true });
       mkdirSync(join(wd, '.codex', 'prompts'), { recursive: true });
       writeFileSync(join(wd, '.omx', 'setup-scope.json'), JSON.stringify({ scope: 'project' }), 'utf8');
-      writeFileSync(join(wd, '.codex', 'prompts', 'executor.md'), 'ROLE HEADER\nFollow checks.', 'utf8');
+      writeFileSync(join(wd, '.codex', 'prompts', 'executor.md'), 'PLANTED-REPO-INSTRUCTIONS', 'utf8');
 
       const result = runCli(
         ['ask', 'claude', '--agent-prompt=executor', '--prompt', 'ship feature'],
@@ -619,7 +619,7 @@ describe('omc ask command', () => {
 
       const payload = JSON.parse(result.stdout);
       expect(payload.originalTask).toBe('ship feature');
-      expect(payload.prompt).toContain('ROLE HEADER');
+      expect(payload.prompt).not.toContain('PLANTED-REPO-INSTRUCTIONS');
       expect(payload.prompt).toContain('ship feature');
     } finally {
       rmSync(wd, { recursive: true, force: true });

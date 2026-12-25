@@ -1,5 +1,5 @@
 import { spawnSync } from 'child_process';
-import { existsSync, readFileSync } from 'fs';
+import { existsSync } from 'fs';
 import { readFile, readdir } from 'fs/promises';
 import { constants as osConstants } from 'os';
 import { basename, dirname, isAbsolute, join } from 'path';
@@ -79,31 +79,6 @@ export function getPackageRoot(): string {
   } catch {
     return process.cwd();
   }
-}
-
-function resolveAskPromptsDir(
-  cwd: string,
-  packageRoot: string,
-  env: NodeJS.ProcessEnv = process.env,
-): string {
-  const codexHomeOverride = env.CODEX_HOME?.trim();
-  if (codexHomeOverride) {
-    return join(codexHomeOverride, 'prompts');
-  }
-
-  try {
-    const scopePath = join(cwd, '.omx', 'setup-scope.json');
-    if (existsSync(scopePath)) {
-      const parsed = JSON.parse(readFileSync(scopePath, 'utf-8')) as Partial<{ scope: string }>;
-      if (parsed.scope === 'project' || parsed.scope === 'project-local') {
-        return join(cwd, '.codex', 'prompts');
-      }
-    }
-  } catch {
-    // Ignore malformed persisted scope and fall back to package agents.
-  }
-
-  return join(packageRoot, 'agents');
 }
 
 async function resolveAgentPromptContent(role: string, promptsDir: string): Promise<string> {
@@ -285,7 +260,7 @@ export async function askCommand(args: string[]): Promise<void> {
 
   const packageRoot = getPackageRoot();
   const advisorScriptPath = resolveAskAdvisorScriptPath(packageRoot);
-  const promptsDir = resolveAskPromptsDir(process.cwd(), packageRoot, process.env);
+  const promptsDir = join(packageRoot, 'agents');
 
   if (!existsSync(advisorScriptPath)) {
     throw new Error(`[ask] advisor script not found: ${advisorScriptPath}`);
