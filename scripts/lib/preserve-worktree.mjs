@@ -519,12 +519,13 @@ function preservePlain({ dir, commonDir, targetUncertain, options }) {
  * options: budgetMs (time for the whole call, default 15000), maxBytes (copies of files, default 100 MB), cleanArgs (the arguments
  * after `git clean` when the command is a clean: its removal list then decides the dirty state too), commonDirOf (the repository
  * the snapshot is stored in, default dir itself), targetUncertain (the directory of the command is not known: the snapshot is
- * incomplete, and a clean tree writes nothing but is still incomplete).
+ * incomplete, and a clean tree writes nothing but is still incomplete), workTreeRoot (dir is a work tree of its own, such as a worker
+ * directory: when another work tree holds it, dir is copied alone instead of that whole tree; default false).
  *
  * Returns { dirty, path, stashRef, snapshotComplete, incompleteReasons, deduplicated }. path is null when nothing was written.
  */
 export function preserveDirtyWorktree(dir, options = {}) {
-  const { cleanArgs, commonDirOf, targetUncertain = false, ...limits } = options;
+  const { cleanArgs, commonDirOf, targetUncertain = false, workTreeRoot = false, ...limits } = options;
   const budgetMs = limits.budgetMs ?? DEFAULT_BUDGET_MS;
   const maxBytes = limits.maxBytes ?? DEFAULT_MAX_BYTES;
   const home = commonDirOf ?? dir;
@@ -539,9 +540,13 @@ export function preserveDirtyWorktree(dir, options = {}) {
   const shared = { dir, commonDir, cleanArgs, targetUncertain, options: { budgetMs, maxBytes } };
   try {
     // A command run in a subdirectory of a work tree changes the whole tree, so the snapshot is of the top of the tree.
+    // With workTreeRoot, a directory that is not the top of its own work tree is a plain copy: the tree around it is not its state.
     const top = topLevelOf(dir);
-    if (top !== null) return preserveGit({ ...shared, dir: realpathSync(top), cleanDir: realpathSync(dir) });
-    return preservePlain({ ...shared, dir: realpathSync(dir) });
+    const real = realpathSync(dir);
+    if (top !== null && (!workTreeRoot || realpathSync(top) === real)) {
+      return preserveGit({ ...shared, dir: realpathSync(top), cleanDir: real });
+    }
+    return preservePlain({ ...shared, dir: real });
   } catch {
     return outcome({ dirty: true, reasons: ['failed'] });
   }
