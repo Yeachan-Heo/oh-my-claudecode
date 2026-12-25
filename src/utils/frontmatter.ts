@@ -2,7 +2,7 @@
  * Shared frontmatter parsing utilities
  *
  * Parses YAML-like frontmatter from markdown files.
- * Used by both the builtin-skills loader and the auto-slash-command executor.
+ * Used by the builtin-skills loader.
  */
 
 import { stripLeadingUtf8Bom } from "../../scripts/lib/utf8-bom.mjs";
