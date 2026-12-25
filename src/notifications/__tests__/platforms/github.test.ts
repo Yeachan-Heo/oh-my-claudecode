@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { join } from "path";
 import { acquireFileLockSync, releaseFileLockSync } from "../../../lib/file-lock.js";
+import { claimDelivery, openClaimStore } from "../../delivery-claims.js";
 import {
   ERROR_COMMENT,
   REPLY_SEGMENT_BYTES,
@@ -375,6 +376,27 @@ describe("GitHub channel: inbound", () => {
     expect(decisions).toMatchObject([{ outcome: "skipped", reason: "machine_author" }, { outcome: "already_answered" }]);
     expect(fx.posts()).toHaveLength(1);
     expect(fx.claudeCalls()).toHaveLength(1);
+  });
+
+  it.each(["reply:0", "error"])("answers a request whose %s claim was written before a restart but never sent", async (suffix) => {
+    claimDelivery(openClaimStore(options.stateRoot, "github", "omcbot"), `${ROUTE}:comment:102:${suffix}`);
+
+    const decisions = await pollGithubOnce(options);
+
+    expect(decisions).toMatchObject([{ outcome: "skipped" }, { outcome: "answered" }]);
+    expect(fx.posts()).toHaveLength(1);
+  });
+
+  it("reads a page of comments larger than 1 MiB", async () => {
+    fx.setFixture(COMMENTS, [
+      githubComment(102, "alice", "User", "@omcbot sprawdź"),
+      githubComment(130, "alice", "User", "x".repeat(2 * 1024 * 1024)),
+    ]);
+
+    const decisions = await pollGithubOnce(options);
+
+    expect(decisions).toContainEqual(expect.objectContaining({ key: `${ROUTE}:comment:102`, outcome: "answered" }));
+    expect(fx.posts()).toHaveLength(1);
   });
 });
 
