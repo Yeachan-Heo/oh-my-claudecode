@@ -934,3 +934,14 @@ A request holds 1 to 40 questions (the batch of the compaction hook); 41 gets 42
 The models and the runtime live under `<omc root>/models/onnx/` of the project the command runs in, so a server started from another repository finds none of them. `serve` and `models` print the root they read (`onnx root: ...`). Run the server from the repository that holds the models, or download them again there.
 
 The Jev points stay in shadow mode with a local server. Moving a point to active is a decision for the owner, after `probe` has been run on that point's examples.
+
+The local models are not validated for the shipped judgment points. The only measurement so far is a small user report ([#6128](https://github.com/Yeachan-Heo/oh-my-claudecode/issues/6128)): 24 hand-written examples per point, labelled by the reporter, on one Windows 11 laptop with OMC 5.29.1.
+
+| Correct answers | `gliclass-edge-v3.0` | `deberta-v3-base-zeroshot-v2.0` | Constant answer |
+| --- | --- | --- | --- |
+| `slop-warning` | 9/24 | 12/24 | 12/24 |
+| `task-size` | 8/24 | 12/24 | 8/24 |
+| p50 latency, short state | 24 ms | 268 ms | - |
+| Latency, 1000-character state | about 80 ms | 1.3-1.5 s | - |
+
+Both models answered yes to all 12 harmless `slop-warning` inputs. Four parallel 1000-character requests to the DeBERTa model took up to 5.7 s, longer than the default `OMC_JEV_TIMEOUT_MS` of 2 s. The report did not cover `gliclass-base-v3.0`, the instruct models or other question wordings.
