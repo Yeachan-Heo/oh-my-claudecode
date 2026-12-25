@@ -474,21 +474,45 @@ export function preserveDirtyWorktree(dir, options = {}) {
 }
 
 /**
- * Records the tips of branches a `git branch -D` is about to delete, without a tree snapshot: <snapshot>/branch-tips.json.
- * Returns the snapshot path, or null when no repository holds the branches.
+ * Records the tips that a destructive command is about to delete or overwrite, without a tree snapshot: <snapshot>/branch-tips.json, a map
+ * from each name to its commit (null when the ref does not exist). refs maps each name to the revision that names its commit, for example
+ * refs/heads/<branch> or stash@{0}. Returns the snapshot path, or null when no repository holds them.
  */
-export function preserveBranchTips(dir, branches, options = {}) {
+export function preserveRefTips(dir, refs, options = {}) {
   const commonDir = commonDirOfRepository(options.commonDirOf ?? dir);
   if (commonDir === null) return null;
   prunePreserved(commonDir);
   const tips = {};
-  for (const branch of branches) {
-    const sha = tryGit(dir, ['rev-parse', '--verify', '-q', `refs/heads/${branch}`]);
-    tips[branch] = sha === null ? null : sha.toString('utf8').trim();
+  for (const [name, revision] of Object.entries(refs)) {
+    const sha = tryGit(dir, ['rev-parse', '--verify', '-q', revision]);
+    tips[name] = sha === null ? null : sha.toString('utf8').trim();
   }
   const { path } = makeSnapshotDir(commonDir);
   writeFileSync(join(path, 'branch-tips.json'), `${JSON.stringify(tips, null, 2)}\n`);
   return path;
+}
+
+/** The selectors (stash@{0}, stash@{1}, ...) of the stash entries of the repository at dir, or null when git cannot list them. */
+export function stashSelectors(dir) {
+  const result = spawnSync('git', ['-C', dir, 'stash', 'list', '--format=%gd'], { encoding: 'utf8', timeout: BOUNDED_GIT_TIMEOUT_MS });
+  if (result.status !== 0) return null;
+  return result.stdout.split('\n').filter((line) => line !== '');
+}
+
+/** The tips of the branches a `git branch -D` deletes (see preserveRefTips). */
+export function preserveBranchTips(dir, branches, options = {}) {
+  return preserveRefTips(dir, Object.fromEntries(branches.map((branch) => [branch, `refs/heads/${branch}`])), options);
+}
+
+/** 'present' or 'absent' when git tells whether refs/heads/<name> exists in the repository at dir, 'unknown' when it cannot tell. */
+export function branchPresence(dir, name) {
+  const result = spawnSync('git', ['-C', dir, 'rev-parse', '--verify', '--quiet', `refs/heads/${name}`], {
+    encoding: 'utf8',
+    timeout: BOUNDED_GIT_TIMEOUT_MS,
+  });
+  if (result.status === 0) return 'present';
+  if (result.status === 1) return 'absent';
+  return 'unknown';
 }
 
 /** The switch: '1' snapshots before a destructive command, 'require' also refuses it when the snapshot is incomplete, anything else is off. */
