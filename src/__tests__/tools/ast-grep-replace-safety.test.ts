@@ -48,11 +48,13 @@ describe('ast_grep_replace safety', () => {
     writeFileSync(join(base, 'src', 'tracked.ts'), 'foo(1);\n');
     writeFileSync(join(base, 'src', 'ignored.ts'), 'foo(2);\n');
 
-    await replace('src');
+    const text = await replace('src');
 
     // Sanity: the tool does rewrite the tracked file, so the ignored one is not left unchanged by accident.
     expect(readFileSync(join(base, 'src', 'tracked.ts'), 'utf-8')).toContain('bar(1)');
     expect(readFileSync(join(base, 'src', 'ignored.ts'), 'utf-8')).toBe('foo(2);\n');
+    expect(text).toContain(`Skipped ${join(base, 'src', 'ignored.ts')}: ignored by git`);
+    expect(text).toContain('Found 1 replacement(s) in 1 file(s)');
   });
 
   it('a file ignored by git is rewritten when it is named as the path', async () => {
@@ -111,10 +113,12 @@ describe('ast_grep_replace safety', () => {
     writeFileSync(join(base, 'src', 'nested', 'inner.ts'), 'foo(4);\n');
     writeFileSync(join(base, 'src', 'tracked.ts'), 'foo(1);\n');
 
-    await replace('src');
+    const text = await replace('src');
 
     expect(readFileSync(join(base, 'src', 'tracked.ts'), 'utf-8')).toContain('bar(1)');
     expect(readFileSync(join(base, 'src', 'nested', 'inner.ts'), 'utf-8')).toBe('foo(4);\n');
+    expect(text).toContain(`Skipped ${join(base, 'src', 'nested', 'inner.ts')}: inside a nested checkout`);
+    expect(text).toContain('Found 1 replacement(s) in 1 file(s)');
   });
 
   it('a latin-1 file is not rewritten as UTF-8 with its non-ASCII byte lost', async () => {

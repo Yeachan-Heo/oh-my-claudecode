@@ -685,9 +685,9 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
       const failed: { file: string; message: string }[] = [];
       const fallbackFiles: string[] = [];
       const excluded = rewriteExcludedFiles(validatedPath, files);
+      const searched = files.filter((file) => !excluded.has(file));
 
-      for (const filePath of files) {
-        if (excluded.has(filePath)) continue;
+      for (const filePath of searched) {
         try {
           // Read through a descriptor: the identity and mtime taken here are what the
           // write checks the file against.
@@ -829,19 +829,24 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
         }
       }
 
+      // Files left out of the search, each with its reason. They are not counted as searched.
+      const skippedNotes = [...excluded].map(([file, reason]) => `Skipped ${file}: ${reason}`);
+
       if (changes.length === 0 && failed.length === 0) {
         return {
           content: [
             {
               type: "text" as const,
-              text: `No matches found for pattern: ${pattern}\n\nSearched ${files.length} ${language} file(s) in ${path}`,
+              text:
+                `No matches found for pattern: ${pattern}\n\nSearched ${searched.length} ${language} file(s) in ${path}` +
+                (skippedNotes.length > 0 ? `\n${skippedNotes.join("\n")}` : ""),
             },
           ],
         };
       }
 
       const mode = dryRun ? "DRY RUN (no changes applied)" : "CHANGES APPLIED";
-      const header = `${mode}\n\nFound ${totalReplacements} replacement(s) in ${files.length} file(s)\nPattern: ${pattern}\nReplacement: ${replacement}\n\n`;
+      const header = `${mode}\n\nFound ${totalReplacements} replacement(s) in ${searched.length} file(s)\nPattern: ${pattern}\nReplacement: ${replacement}\n\n`;
 
       const shownChanges = changes.slice(0, 50);
       const changeList = isGroupedOutputEnabled()
@@ -864,6 +869,7 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
       const notices = [
         ...fallbackFiles.map((file) => `Written in place (rename refused): ${file}`),
         ...failed.map((f) => `Failed to write ${f.file}: ${f.message}`),
+        ...skippedNotes,
       ].join("\n");
 
       return {
