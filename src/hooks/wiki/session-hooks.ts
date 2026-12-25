@@ -7,27 +7,20 @@
  */
 
 import { existsSync, readFileSync } from 'fs';
-import { createHash } from 'crypto';
 
-import { join } from 'path';
-import { getOmcRoot, getWorktreeProjectMemoryPath } from '../../lib/worktree-paths.js';
+import { getWorktreeProjectMemoryPath } from '../../lib/worktree-paths.js';
 import { resolveProjectMemoryRoot } from '../project-memory/root.js';
-import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import {
   getWikiDir,
   readIndex,
   readPage,
   readAllPages,
-  readLog,
   listPages,
   withWikiLock,
-  writePageUnsafe,
   writeEnvironmentUnsafe,
   updateIndexUnsafe,
-  appendLogUnsafe,
 } from './storage.js';
-import { WIKI_SCHEMA_VERSION, DEFAULT_WIKI_CONFIG } from './types.js';
-import type { WikiConfig } from './types.js';
+import { WIKI_SCHEMA_VERSION } from './types.js';
 import { memoryGuardEnabled } from '../../lib/memory-guard/config.js';
 import { openConflicts } from '../../lib/memory-guard/conflicts.js';
 
