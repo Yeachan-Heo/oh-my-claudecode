@@ -25,6 +25,7 @@ import {
 } from 'fs';
 import { tmpdir } from 'os';
 import { basename, dirname, isAbsolute, join, resolve } from 'path';
+import { createHash } from 'crypto';
 import { atomicWriteJsonSync } from '../lib/atomic-write.js';
 import { lockPathFor, withFileLockSync } from '../lib/file-lock.js';
 import { resolvePluginDirArg } from '../lib/plugin-dir.js';
@@ -527,29 +528,124 @@ function sameFileContent(left: string, right: string): boolean {
   }
 }
 
-// Copies session data from the runtime dir the swap is about to delete into the next one: history,
-// file-history, transcripts, and files the session wrote over a mirrored base file. Entries the next dir
-// already provides stay as they are, except a file that differs from the base file replaces its mirror when
-// replaceMirrors is set. It copies instead of moving, so the old dir stays intact until the swap succeeds.
-function carryOverRuntimeEntries(fromDir: string, toDir: string, baseDir: string, replaceMirrors: boolean): void {
-  if (!existsSync(fromDir)) return;
-  for (const entry of readdirSync(fromDir)) {
-    if (OMC_MANAGED_RUNTIME_ENTRIES.has(entry)) continue;
-    const source = join(fromDir, entry);
-    const sourceStat = lstatSync(source);
-    if (sourceStat.isSymbolicLink()) continue;
-    const target = join(toDir, entry);
-    if (!lstatOrNull(target)) {
-      cpSync(source, target, { recursive: true });
-    } else if (sourceStat.isDirectory()) {
-      // A directory the next dir links to the base dir takes the session entries the base lacks.
-      if (statSync(target).isDirectory()) {
-        carryOverRuntimeEntries(source, target, join(baseDir, entry), replaceMirrors);
-      }
-    } else if (replaceMirrors && sourceStat.isFile() && !sameFileContent(source, join(baseDir, entry))) {
-      rmSync(target, { recursive: true, force: true });
-      cpSync(source, target);
+// Entries prepare links from the base dir into each runtime dir.
+const OMC_MIRRORED_ENTRIES = [
+  'agents',
+  'commands',
+  'hooks',
+  'hud',
+  'plugins',
+  'projects',
+  'rules',
+  'skills',
+  'themes',
+  OMC_CONFIG_FILE_REL,
+  '.omc-version.json',
+  '.omc-silent-update.json',
+  'keybindings.json',
+  'settings.json',
+  'settings.local.json',
+];
+
+// Session state Claude Code keeps in its config dir. It lives in a store beside the base dir, not in the runtime
+// dir that prepare swaps, so a relaunch neither deletes it nor copies it again.
+const OMC_SESSION_STORE_DIRNAME = '.omc-session-data';
+const OMC_SESSION_DATA_ENTRIES = [
+  { name: 'history.jsonl', kind: 'file' },
+  { name: 'file-history', kind: 'dir' },
+  { name: 'projects', kind: 'dir' },
+  { name: 'tasks', kind: 'dir' },
+  { name: 'todos', kind: 'dir' },
+  { name: 'session-env', kind: 'dir' },
+  { name: 'shell-snapshots', kind: 'dir' },
+  { name: 'paste-cache', kind: 'dir' },
+] as const;
+
+function isEnoent(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && 'code' in error && (error as { code?: unknown }).code === 'ENOENT';
+}
+
+function fileSha256(path: string): string | null {
+  try {
+    return createHash('sha256').update(readFileSync(path)).digest('hex');
+  } catch {
+    return null;
+  }
+}
+
+// Copies what the target lacks. It never overwrites or deletes, and symlinks are skipped, so nothing is written
+// through a link into the base dir.
+function copyMissingEntry(source: string, sourceStat: ReturnType<typeof lstatSync>, target: string): void {
+  const targetStat = lstatOrNull(target);
+  if (!targetStat) {
+    cpSync(source, target, { recursive: true, preserveTimestamps: true });
+    return;
+  }
+  if (!sourceStat.isDirectory() || !targetStat.isDirectory()) return;
+  for (const child of readdirSync(source)) {
+    const childSource = join(source, child);
+    const childStat = lstatOrNull(childSource);
+    if (childStat && !childStat.isSymbolicLink()) copyMissingEntry(childSource, childStat, join(target, child));
+  }
+}
+
+// Moves session data an older runtime dir holds into place. Only the missing part is copied; later starts find
+// links in the runtime dir and copy nothing.
+function migrateSessionData(runtimeConfigDir: string, baseConfigDir: string): void {
+  // An unfinished swap leaves the previous dir behind; read it only when the runtime dir is gone.
+  const fromDir = pathExists(runtimeConfigDir) ? runtimeConfigDir : `${runtimeConfigDir}.prev`;
+  const storeDir = join(baseConfigDir, OMC_SESSION_STORE_DIRNAME);
+  for (const { name } of OMC_SESSION_DATA_ENTRIES) {
+    try {
+      const sourcePath = join(fromDir, name);
+      const sourceStat = lstatOrNull(sourcePath);
+      if (!sourceStat || sourceStat.isSymbolicLink()) continue;
+      // Base-provided entries take the missing data; the rest goes to the store.
+      const target = lstatOrNull(join(baseConfigDir, name)) ? join(baseConfigDir, name) : join(storeDir, name);
+      mkdirSync(dirname(target), { recursive: true });
+      copyMissingEntry(sourcePath, sourceStat, target);
+    } catch (error) {
+      // An entry the session removed mid-copy is not data to keep.
+      if (!isEnoent(error)) throw error;
     }
+  }
+}
+
+// Links the next runtime dir to session data the way base entries are linked. Data the base lacks lives in the
+// store, created empty on first use and never deleted by launch.
+function linkSessionData(nextConfigDir: string, baseConfigDir: string): void {
+  const storeDir = join(baseConfigDir, OMC_SESSION_STORE_DIRNAME);
+  for (const { name, kind } of OMC_SESSION_DATA_ENTRIES) {
+    let source = join(baseConfigDir, name);
+    if (!lstatOrNull(source)) {
+      source = join(storeDir, name);
+      mkdirSync(storeDir, { recursive: true });
+      if (kind === 'dir') mkdirSync(source, { recursive: true });
+      else if (!existsSync(source)) writeFileSync(source, '');
+    }
+    // No copy fallback: a copied dir would be copied again on every start.
+    ensureMirroredPath(source, join(nextConfigDir, name), { allowCopyFallback: false });
+  }
+}
+
+// A session may replace a mirrored file with its own regular file (an atomic save swaps the symlink out). Such a
+// file survives the swap only while the base file is unchanged since the last start; otherwise the base file wins.
+function carrySessionFileWrites(
+  runtimeConfigDir: string,
+  nextConfigDir: string,
+  baseConfigDir: string,
+  previousFileHashes: unknown,
+): void {
+  const previous: Record<string, unknown> = isJsonObject(previousFileHashes) ? previousFileHashes : {};
+  for (const entry of OMC_MIRRORED_ENTRIES) {
+    const name = basename(entry);
+    const sourceStat = lstatOrNull(join(runtimeConfigDir, name));
+    if (!sourceStat?.isFile()) continue;
+    const basePath = join(baseConfigDir, entry);
+    if (sameFileContent(join(runtimeConfigDir, name), basePath)) continue;
+    if ((previous[entry] ?? null) !== fileSha256(basePath)) continue;
+    rmSync(join(nextConfigDir, name), { recursive: true, force: true });
+    cpSync(join(runtimeConfigDir, name), join(nextConfigDir, name), { preserveTimestamps: true });
   }
 }
 
@@ -606,6 +702,7 @@ export function prepareOmcLaunchConfigDir(baseConfigDir = getClaudeConfigDir()):
       : null;
     const preservedRuntimeClaudeJson = readJsonObject(runtimeClaudeJsonPath);
     const sourceClaudeJson = readJsonObject(sourceClaudeJsonPath);
+    const previousFileHashes = readJsonObject(join(runtimeConfigDir, '.omc-launch-profile.json'))?.mirroredFileSha256;
     const mcpServersSourceJson = mcpServersSourcePath === sourceClaudeJsonPath
       ? sourceClaudeJson
       : readJsonObject(mcpServersSourcePath);
@@ -627,23 +724,7 @@ export function prepareOmcLaunchConfigDir(baseConfigDir = getClaudeConfigDir()):
       refreshRuntimeClaudeJson(baseConfigDir, nextClaudeJsonPath, sourceClaudeJson, mcpServersSourceJson);
       copyFileSync(companionPath, join(nextConfigDir, 'CLAUDE.md'));
 
-      for (const entry of [
-        'agents',
-        'commands',
-        'hooks',
-        'hud',
-        'plugins',
-        'projects',
-        'rules',
-        'skills',
-        'themes',
-        OMC_CONFIG_FILE_REL,
-        '.omc-version.json',
-        '.omc-silent-update.json',
-        'keybindings.json',
-        'settings.json',
-        'settings.local.json',
-      ]) {
+      for (const entry of OMC_MIRRORED_ENTRIES) {
         ensureMirroredPath(
           join(baseConfigDir, entry),
           join(nextConfigDir, basename(entry)),
@@ -658,8 +739,9 @@ export function prepareOmcLaunchConfigDir(baseConfigDir = getClaudeConfigDir()):
         hasLinkableCredentials(baseCredentialInspection),
       );
 
-      carryOverRuntimeEntries(runtimeConfigDir, nextConfigDir, baseConfigDir, true);
-      carryOverRuntimeEntries(`${runtimeConfigDir}.prev`, nextConfigDir, baseConfigDir, false);
+      carrySessionFileWrites(runtimeConfigDir, nextConfigDir, baseConfigDir, previousFileHashes);
+      migrateSessionData(runtimeConfigDir, baseConfigDir);
+      linkSessionData(nextConfigDir, baseConfigDir);
 
       const runtimeSettingsPath = join(nextConfigDir, 'settings.json');
       if (existsSync(runtimeSettingsPath)) {
@@ -677,7 +759,13 @@ export function prepareOmcLaunchConfigDir(baseConfigDir = getClaudeConfigDir()):
 
       writeFileSync(
         join(nextConfigDir, '.omc-launch-profile.json'),
-        JSON.stringify({ sourceConfigDir: baseConfigDir, sourceClaudeMd: companionPath }, null, 2),
+        JSON.stringify({
+          sourceConfigDir: baseConfigDir,
+          sourceClaudeMd: companionPath,
+          mirroredFileSha256: Object.fromEntries(
+            OMC_MIRRORED_ENTRIES.map((entry) => [entry, fileSha256(join(baseConfigDir, entry))]),
+          ),
+        }, null, 2),
       );
     } catch (error) {
       rmSync(nextConfigDir, { recursive: true, force: true });

@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { delimiter, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -73,5 +73,63 @@ describe('omc launch keeps the session state written into the runtime config dir
     const rebuiltDir = prepareOmcLaunchConfigDir(profileDir);
 
     expect(readJson(join(rebuiltDir, 'settings.json')).theme).toBe('light');
+  });
+
+  it('a base settings change after the last start wins over the copy the session saved', () => {
+    const profileDir = makeProfileDir({});
+    writeFileSync(join(profileDir, 'settings.json'), JSON.stringify({ theme: 'dark' }));
+    const runtimeDir = prepareOmcLaunchConfigDir(profileDir);
+    rmSync(join(runtimeDir, 'settings.json'), { force: true });
+    writeFileSync(join(runtimeDir, 'settings.json'), JSON.stringify({ theme: 'light' }));
+    writeFileSync(join(profileDir, 'settings.json'), JSON.stringify({ theme: 'dark', deny: ['Bash(rm:*)'] }));
+
+    const rebuiltDir = prepareOmcLaunchConfigDir(profileDir);
+
+    expect(readJson(join(rebuiltDir, 'settings.json'))).toEqual({ theme: 'dark', deny: ['Bash(rm:*)'] });
+  });
+
+  it('session history is linked to a stored file and is not copied again on each start', () => {
+    const profileDir = makeProfileDir({});
+    const runtimeDir = prepareOmcLaunchConfigDir(profileDir);
+    writeFileSync(join(runtimeDir, 'history.jsonl'), 'first\n');
+
+    const rebuiltDir = prepareOmcLaunchConfigDir(profileDir);
+
+    expect(lstatSync(join(rebuiltDir, 'history.jsonl')).isSymbolicLink()).toBe(true);
+    expect(readFileSync(join(profileDir, '.omc-session-data', 'history.jsonl'), 'utf-8')).toBe('first\n');
+  });
+
+  it('transcripts an older runtime dir holds move to the store once and keep their timestamps', () => {
+    const profileDir = makeProfileDir({});
+    const runtimeDir = prepareOmcLaunchConfigDir(profileDir);
+    rmSync(join(runtimeDir, 'projects'), { force: true });
+    mkdirSync(join(runtimeDir, 'projects', 'p'), { recursive: true });
+    const transcript = join(runtimeDir, 'projects', 'p', 't.jsonl');
+    writeFileSync(transcript, 'old\n');
+    const past = new Date('2020-01-02T03:04:05Z');
+    utimesSync(transcript, past, past);
+
+    const rebuiltDir = prepareOmcLaunchConfigDir(profileDir);
+
+    expect(lstatSync(join(rebuiltDir, 'projects')).isSymbolicLink()).toBe(true);
+    const stored = join(profileDir, '.omc-session-data', 'projects', 'p', 't.jsonl');
+    expect(readFileSync(stored, 'utf-8')).toBe('old\n');
+    expect(statSync(stored).mtimeMs).toBe(past.getTime());
+  });
+
+  it('session files added to a base dir that already has the entry leave the base files as they are', () => {
+    const profileDir = makeProfileDir({});
+    mkdirSync(join(profileDir, 'projects'), { recursive: true });
+    writeFileSync(join(profileDir, 'projects', 'shared.jsonl'), 'base\n');
+    const runtimeDir = prepareOmcLaunchConfigDir(profileDir);
+    rmSync(join(runtimeDir, 'projects'), { force: true });
+    mkdirSync(join(runtimeDir, 'projects'));
+    writeFileSync(join(runtimeDir, 'projects', 'shared.jsonl'), 'session\n');
+    writeFileSync(join(runtimeDir, 'projects', 'new.jsonl'), 'new\n');
+
+    prepareOmcLaunchConfigDir(profileDir);
+
+    expect(readFileSync(join(profileDir, 'projects', 'shared.jsonl'), 'utf-8')).toBe('base\n');
+    expect(readFileSync(join(profileDir, 'projects', 'new.jsonl'), 'utf-8')).toBe('new\n');
   });
 });
