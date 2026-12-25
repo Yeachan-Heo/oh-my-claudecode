@@ -2113,6 +2113,58 @@ The provider order is the `model` argument of the call, then `primary`, then `fa
 `OMC_VISION_BRIDGE=1` turns on the `Read` hook (`scripts/vision-bridge.mjs`, see [Hooks](HOOKS.md)). When the default model of the profile has `vision: false`, the image or the PDF of a `Read` result is replaced by the description of the vision model, as text. An unset `vision` flag keeps the result. A PDF sends the pages named in the `Read` input (`pages`, at most 20; every page when none is named and the PDF has at most 20). A PDF read by pages comes back as `parts`: its pages are read from the original file the same way. A PDF needs a vision model with `wireApi` `anthropic`; another wire refuses it. Any other result shape is left unchanged, and so is a PDF when pdf-lib is not installed. With `disableExternalLLM` (or `OMC_SECURITY=strict`) the result is kept and no file is sent.
 
 
+## Home Assistant
+
+Opt-in group `homeassistant` (see [Enabling Tool Groups](#enabling-tool-groups)); the group also turns on with `OMC_HOMEASSISTANT=1`. The tools read and control a Home Assistant instance over its REST API. They need `HASS_TOKEN` (a long-lived access token); `HASS_URL` defaults to `http://homeassistant.local:8123`. Every result is framed as untrusted text, and the token never appears in an error. `ha_call_service` refuses the code-running domains `shell_command`, `command_line`, `python_script`, `pyscript`, `hassio`, `rest_command`, and the `script`, `automation` and `homeassistant` domains; a target goes in `entity_id`, not in `data`.
+
+### Tools
+
+#### `ha_list_entities`
+
+Lists the entities with their states, optionally filtered by `domain` or `area` (matched against the friendly name).
+
+```
+ha_list_entities(domain="light", area="Living Room")
+```
+
+#### `ha_get_state`
+
+Returns one entity's state and attributes as JSON.
+
+```
+ha_get_state(entity_id="light.kitchen")
+```
+
+#### `ha_list_services`
+
+Lists the services of each domain, optionally filtered by `domain`.
+
+```
+ha_list_services(domain="light")
+```
+
+#### `ha_call_service`
+
+Calls one service on an optional entity with optional `data`, and returns a short confirmation.
+
+```
+ha_call_service(domain="light", service="turn_on", entity_id="light.kitchen")
+```
+
+## Voice Calls
+
+Opt-in group `voice`: registered only when `OMC_ENABLE_TOOLS` names `voice` and `OMC_VOICE_CALL=1` (see [Enabling Tool Groups](#enabling-tool-groups)). Provider settings live in `<claude config dir>/.omc/voice/calls.json`; provider secrets come from the environment (`OMC_TWILIO_AUTH_TOKEN`, `OMC_TELNYX_API_KEY`, `OMC_PLIVO_AUTH_TOKEN`, `OMC_VOICE_REALTIME_API_KEY`) and are never written to the file. A missing file means the `mock` provider, which places no real calls. The callee's words and the transcript are untrusted output, so every result is framed as untrusted text.
+
+#### `voice_call`
+
+Places and steers a phone call for the owner. Actions: `initiate_call` (`to`, `task`, optional `policy` and `mode`), `steer_call` (`callId`, `text`), `continue_call` (`callId`), `speak_to_user` (`callId`, `text`), `end_call` (`callId`, optional `pane`) and `get_status` (`callId`). `initiate_call` needs an E.164 number in `to`; `realtime` mode needs the `twilio` provider and `OMC_VOICE_REALTIME_API_KEY`.
+
+```
+voice_call(action="initiate_call", to="+48500000000", task="Confirm the appointment")
+voice_call(action="get_status", callId="call-1")
+```
+
+
 ## Info
 
 `omc_info` reports the harness state in one text: the OMC version and host, the state paths, the `OMC_*`, `ANTHROPIC_*` and `CLAUDE_*` variables that are set (a variable whose name contains `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `WEBHOOK` or `DSN` is shown as `<set>`, and a URL value has its query string masked; a URL value with an @ in it shows only its scheme), the tool groups (`on`, `off` or `disabled`), the built-in tool surface, the custom tools, the permission mode of the session, the active modes, the hook conflicts and the LSP servers.
@@ -2262,6 +2314,8 @@ While a group is enabled, the server sends one instructions line for it.
 | `sandbox` | `sandbox_snapshot`, `sandbox_fork`, `sandbox_destroy`, `sandbox_release`, `sandbox_list` |
 | `effect` | `effect_commit` |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` |
+| `homeassistant` | `ha_list_entities`, `ha_get_state`, `ha_list_services`, `ha_call_service` (also switched on by `OMC_HOMEASSISTANT=1`) |
+| `voice` | `voice_call` (also needs `OMC_VOICE_CALL=1`) |
 | `x` | `x_read`, and `x_search` when an xAI key is set |
 | `jq` | `jq_query` |
 | `custom` | the tools of the [custom tool directories](#custom-tools) (standalone server only) |
@@ -2396,6 +2450,8 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `memory-directives` | `project_memory_remove_directive`, the opt-in group of [Enabling Tool Groups](#enabling-tool-groups) |
 | `report-metric` | `report_metric` (registered only with `OMC_REPORT_METRIC=1`) |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` (opt-in group) |
+| `homeassistant` | `ha_list_entities`, `ha_get_state`, `ha_list_services`, `ha_call_service` (opt-in group) |
+| `voice` | `voice_call` (opt-in group) |
 | `offload` | `offload_task` |
 | `custom` | the tools of the custom tool directories (standalone server only) |
 | `document` | `document_read` (opt-in group) |
