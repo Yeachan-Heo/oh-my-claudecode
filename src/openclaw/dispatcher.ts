@@ -86,14 +86,13 @@ export function shellEscapeArg(value: string): string {
 
 const PLACEHOLDER = /\{\{(\w+)\}\}/y;
 const VALUE_ENV_PREFIX = "OPENCLAW_VALUE_";
-/** Commands that read their arguments a second time as shell code. */
-const SECOND_SHELL = /(?:^|[\s;|&(`/])(?:eval|ssh|(?:ba|z|da|k)?sh\s+(?:-\S+\s+)*-\w*c)(?=\s)/;
-
-/** The text before the script argument of `sh -c` and `eval`. That script runs with the same environment. */
-const SCRIPT_ARGUMENT = /(?:^|[\s;|&(`/])(?:eval|(?:ba|z|da|k)?sh\s+(?:-\S+\s+)*-\w*c)\s+$/;
+/** A simple command whose arguments are read a second time as shell code. */
+const SECOND_SHELL_COMMAND = /^\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:(?:\S*\/)?(?:sudo|env|exec|command|nohup|time)\s+)*(?:\S*\/)?(?:eval|ssh|su|watch|tmux|screen|parallel)\s/;
+/** The text in front of the script argument of `sh -c`. */
+const SCRIPT_ARGUMENT = /(?:^|[\s;|&(`/])(?:ba|z|da|k)?sh\s+(?:-\S+\s+)*-\w*c\s+$/;
 
 /** Quoting around the current position of the template: '...', "...", `...`, $( ... ) and $(( ... )). */
-type TemplateLayer = { kind: "sq" | "dq" | "bt" } | { kind: "cmd" | "arith"; depth: number };
+type TemplateLayer = { kind: "sq" | "dq"; script: string | null } | { kind: "bt" } | { kind: "cmd" | "arith"; depth: number; start: number };
 
 /** A here-document whose body starts after the next newline outside quotes. */
 interface PendingHeredoc {
@@ -105,27 +104,44 @@ interface PendingHeredoc {
 /** `<<` or `<<-` with its delimiter word. `<<<` is a here-string and does not match. */
 const HEREDOC = /<<(-?)[ \t]*(?:'([^'\n]+)'|"([^"\n]+)"|(\\?)([^\s;&|<>()'"`\\]+))/y;
 
+/** Escape a value for the place it takes in a script that a second shell reads. `before` is the script up to that place. */
+function escapeForScript(value: string, before: string): { suffix: string; text: string } {
+  let open = "";
+  for (let i = 0; i < before.length; i++) {
+    const c = before[i];
+    if (c === "\\" && open !== "'") i++;
+    else if (open) open = c === open ? "" : open;
+    else if (c === "'" || c === '"') open = c;
+  }
+  if (open === '"') return { suffix: "_DQ", text: value.replace(/[\\$`"]/g, "\\$&") };
+  if (open === "'") return { suffix: "_SQ", text: value.replace(/'/g, "'\\''") };
+  return { suffix: "_QUOTED", text: shellEscapeArg(value) };
+}
+
 /**
  * Turn the {{name}} placeholders of a command template into references to
  * environment variables and return the command with those variables.
  *
  * The shell does not read the result of a variable expansion as code, so a
- * value cannot run as a command wherever its placeholder stands. The scan of
- * the quotes only decides how to write the reference so that the value arrives
- * as one argument, without a change. Placeholders without a value, and
- * placeholders inside $(( ... )), are left as they are.
+ * value cannot run as a command in the shell that runs the template. The scan
+ * of the quotes decides how to write the reference so that the value arrives
+ * as one argument. Text that a second shell reads again (the script of
+ * `sh -c`, the arguments of `ssh` or `eval`) gets the value escaped for its
+ * place in that text, and a here-document body gets it shell-escaped, because
+ * the body can be a script. Placeholders without a value, and placeholders
+ * inside $(( ... )), are left as they are.
  */
 function expandCommandTemplate(
   template: string,
   variables: Record<string, string | undefined>,
 ): { command: string; env: Record<string, string> } {
   const env: Record<string, string> = {};
-  // Text that a second shell reads again (sh -c "... {{name}}", ssh host ...) gets the value quoted once more.
-  const secondShell = SECOND_SHELL.test(template);
   const layers: TemplateLayer[] = [];
   const pending: PendingHeredoc[] = [];
   let out = "";
   let i = 0;
+  let segment = 0; // start of the current simple command in the template
+  let escapedEnd = -1; // position after the last escaped character
 
   const valueAt = (index: number): { length: number; text: string; name: string } | null => {
     PLACEHOLDER.lastIndex = index;
@@ -134,38 +150,65 @@ function expandCommandTemplate(
     if (!match || value === undefined) return null;
     return { length: match[0].length, text: value.replace(/\u0000/g, ""), name: `${VALUE_ENV_PREFIX}${match[1]}` };
   };
-  const reference = (value: { text: string; name: string }): string => {
-    const name = secondShell ? `${value.name}_QUOTED` : value.name;
-    env[name] = secondShell ? shellEscapeArg(value.text) : value.text;
+  const reference = (name: string, text: string): string => {
+    env[name] = text;
     return `\${${name}}`;
   };
+  const inScript = (value: { text: string; name: string }, before: string): string => {
+    const { suffix, text } = escapeForScript(value.text, before);
+    return reference(value.name + suffix, text);
+  };
 
-  // Copies a here-document body. The shell expands nothing in the body of a quoted delimiter, so there the value itself is written:
-  // without line breaks, and never as a line equal to the delimiter, it cannot end the body.
+  // Copies a here-document body. Line breaks in a value become spaces, so a value cannot end the body.
   const copyHeredocBody = (doc: PendingHeredoc): void => {
+    let depth = 0; // open $( in the body of an unquoted delimiter
+    let backtick = false;
+    let open = ""; // the open quote inside $( ) or backticks of the body
     while (i < template.length) {
       const newline = template.indexOf("\n", i);
       const end = newline === -1 ? template.length : newline;
-      const strip = (line: string): string => (doc.stripTabs ? line.replace(/^\t+/, "") : line);
-      const last = strip(template.slice(i, end)) === doc.delimiter;
-      let line = "";
+      const line = template.slice(i, end);
+      const last = (doc.stripTabs ? line.replace(/^\t+/, "") : line) === doc.delimiter;
       while (i < end) {
         const value = last ? null : valueAt(i);
+        const c = template[i];
         if (value) {
-          line += doc.quoted ? value.text.replace(/[\r\n]+/g, " ") : reference(value);
+          const text = value.text.replace(/[\r\n]+/g, " ");
+          if (doc.quoted) out += shellEscapeArg(text);
+          else if (depth > 0 || backtick) {
+            const ref = reference(value.name, value.text);
+            out += open === '"' ? ref : open === "'" ? `'"${ref}"'` : `"${ref}"`;
+          } else out += reference(`${value.name}_LINE`, shellEscapeArg(text));
           i += value.length;
-        } else {
-          line += template[i++];
+          continue;
         }
+        if (!doc.quoted && c === "\\" && i + 1 < end) {
+          // A backslash in front of a placeholder is doubled: it would escape the reference.
+          out += valueAt(i + 1) ? "\\\\" : template.slice(i, i + 2);
+          i += valueAt(i + 1) ? 1 : 2;
+          continue;
+        }
+        if ((depth > 0 || backtick) && (c === '"' || c === "'")) open = open === "" ? c : open === c ? "" : open;
+        else if (open !== "") {
+          // Quoted text inside the substitution.
+        } else if (c === "`") backtick = !backtick;
+        else if (c === "(" && (depth > 0 || template[i - 1] === "$")) depth++;
+        else if (c === ")" && depth > 0) depth--;
+        out += c;
+        i++;
       }
-      if (!last && strip(line) === doc.delimiter) line += " ";
-      out += line + (newline === -1 ? "" : "\n");
+      if (newline !== -1) out += "\n";
       i = end + 1;
       if (last) return;
     }
   };
   const hasEnd = (doc: PendingHeredoc, from: number): boolean =>
     template.slice(from).split("\n").slice(1).some((line) => (doc.stripTabs ? line.replace(/^\t+/, "") : line) === doc.delimiter);
+  // The `)` of a case pattern does not close $( ... ).
+  const inCase = (start: number): boolean => {
+    const text = template.slice(start, i);
+    return (text.match(/(?:^|[\s;&|(])case\s/g) ?? []).length > (text.match(/(?:^|[\s;&|])esac\b/g) ?? []).length;
+  };
 
   while (i < template.length) {
     const c = template[i];
@@ -174,13 +217,20 @@ function expandCommandTemplate(
 
     const value = top?.kind === "arith" ? null : valueAt(i);
     if (value) {
-      const ref = reference(value);
-      out += top?.kind === "sq" ? `'"${ref}"'` : top?.kind === "dq" ? ref : `"${ref}"`;
+      if (top?.kind === "sq" || top?.kind === "dq") {
+        const ref = top.script === null ? reference(value.name, value.text) : inScript(value, top.script);
+        if (top.script !== null) top.script += "x";
+        out += top.kind === "sq" ? `'"${ref}"'` : ref;
+      } else {
+        const second = SECOND_SHELL_COMMAND.test(template.slice(segment, i)) || SCRIPT_ARGUMENT.test(template.slice(segment, i));
+        out += `"${second ? inScript(value, "") : reference(value.name, value.text)}"`;
+      }
       i += value.length;
       continue;
     }
     if (top?.kind === "sq") {
       if (c === "'") layers.pop();
+      else if (top.script !== null) top.script += c;
       out += c;
       i++;
       continue;
@@ -191,11 +241,13 @@ function expandCommandTemplate(
         i++;
       } else {
         out += template.slice(i, i + 2);
+        if (top?.kind === "dq" && top.script !== null) top.script += /[\\$`"]/.test(template[i + 1] ?? "") ? template[i + 1] : template.slice(i, i + 2);
         i += 2;
+        escapedEnd = i;
       }
       continue;
     }
-    if (inCode && top?.kind !== "bt" && c === "#" && (i === 0 || /[\s;&|()]/.test(template[i - 1]))) {
+    if (inCode && top?.kind !== "bt" && c === "#" && (i === 0 || (/[\s;&|()]/.test(template[i - 1]) && escapedEnd !== i))) {
       const newline = template.indexOf("\n", i);
       const end = newline === -1 ? template.length : newline;
       out += template.slice(i, end);
@@ -221,37 +273,36 @@ function expandCommandTemplate(
       out += c;
       i++;
       for (const doc of pending.splice(0)) copyHeredocBody(doc);
+      segment = i;
       continue;
     }
     if (c === "$" && template[i + 1] === "(") {
       const arith = template[i + 2] === "(";
-      layers.push(arith ? { kind: "arith", depth: 2 } : { kind: "cmd", depth: 1 });
       out += arith ? "$((" : "$(";
       i += arith ? 3 : 2;
+      layers.push(arith ? { kind: "arith", depth: 2, start: i } : { kind: "cmd", depth: 1, start: i });
+      if (!arith) segment = i;
       continue;
     }
 
-    if (c === '"' && top?.kind !== "arith") {
-      if (top?.kind === "dq") layers.pop();
-      else layers.push({ kind: "dq" });
+    if ((c === '"' || c === "'") && inCode) {
+      const before = template.slice(segment, i);
+      layers.push({ kind: c === '"' ? "dq" : "sq", script: SECOND_SHELL_COMMAND.test(before) || SCRIPT_ARGUMENT.test(before) ? "" : null });
+    } else if (c === '"' && top?.kind === "dq") {
+      layers.pop();
     } else if (c === "`") {
       if (top?.kind === "bt") layers.pop();
-      else layers.push({ kind: "bt" });
-    } else if (c === "'" && inCode) {
-      const close = template.indexOf("'", i + 1);
-      if (close !== -1 && SCRIPT_ARGUMENT.test(out.slice(-200))) {
-        // The single-quoted script of sh -c or eval expands the references itself.
-        const script = expandCommandTemplate(template.slice(i + 1, close), variables);
-        Object.assign(env, script.env);
-        out += `'${script.command}'`;
-        i = close + 1;
-        continue;
+      else {
+        layers.push({ kind: "bt" });
+        segment = i + 1;
       }
-      layers.push({ kind: "sq" });
+    } else if (top?.kind === "dq") {
+      if (top.script !== null) top.script += c;
     } else if (top?.kind === "cmd" || top?.kind === "arith") {
       if (c === "(") top.depth++;
-      else if (c === ")" && --top.depth === 0) layers.pop();
+      else if (c === ")" && !(top.kind === "cmd" && top.depth === 1 && inCase(top.start)) && --top.depth === 0) layers.pop();
     }
+    if (inCode && /[;|&\n(]/.test(c)) segment = i + 1;
     out += c;
     i++;
   }
