@@ -746,7 +746,8 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, readRules
   const ownerOf = (dir, above) => {
     let d;
     try { d = realpathSync(dir); } catch { d = resolve(dir); }
-    if (pathWithin(d, configReal) && !inRepo(d)) return 'user';
+    // The config directory is named by its lexical path too: a link to it from the home directory is the user's.
+    if ((pathWithin(d, configReal) || pathWithin(d, resolve(configDirectory))) && !inRepo(d)) return 'user';
     return above && !inRepo(d) ? 'machine' : 'repo';
   };
   // The owner of an import target: a target that lies in the repository (by its path or by its real path) is a file of
