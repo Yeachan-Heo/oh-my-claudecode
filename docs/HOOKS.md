@@ -1468,6 +1468,7 @@ Manages permanent project-level memory.
 
 - **Storage path**: `.omc/project-memory.json`
 - **MCP tools**: `project_memory_read`, `project_memory_write`, `project_memory_add_note`, `project_memory_add_directive`
+- **Store choice**: ordinary remember requests go to Claude Code auto memory, not here; project memory keeps only rules with an expiry or priority, or explicit requests.
 - **Related hooks**:
   - `project-memory-session.mjs` (run by `session-start.mjs`): Rescans and saves project memory when session starts
   - `project-memory-posttool.mjs` (PostToolUse): Updates memory after tool use

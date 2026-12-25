@@ -13,6 +13,13 @@ import {
 
 const TEST_DIR = '/tmp/memory-tools-test';
 
+describe('memory-tools descriptions', () => {
+  it('limits the directive tool to rules with an expiry or priority, or explicit requests', () => {
+    expect(projectMemoryAddDirectiveTool.description).toContain('Use only for a rule that has an expiry or a priority');
+    expect(projectMemoryAddDirectiveTool.description).toContain('Ordinary remember requests belong in Claude Code auto memory');
+  });
+});
+
 // Mock validateWorkingDirectory to allow test directory
 vi.mock('../../lib/worktree-paths.js', async () => {
   const actual = await vi.importActual('../../lib/worktree-paths.js');
