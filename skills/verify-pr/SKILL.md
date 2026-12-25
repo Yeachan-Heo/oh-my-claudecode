@@ -37,7 +37,7 @@ Every subcommand refuses unless `OMC_ENABLE_VERIFY_PR=1` is set.
 5. `omc verify-pr scan <round> --context <context.json>` must exit 0. Secret-like text in `logs/` is printed as a warning and does not fail the scan. Then `omc verify-pr check <round> --context <context.json> --context-sha256 <digest>`.
    A refused check is a finding about the round, not a reason to edit the artifacts.
 6. Publish only with `--publish`: `omc verify-pr publish <round> --context <context.json> --digest <digest>`.
-   Publish refuses when a posted artifact (anything outside `logs/`) holds secret-like text (in a PNG, only as plain bytes; see below), when the round directory is not the one the context names,
+   Publish refuses when a posted artifact (anything outside `logs/`) holds secret-like text (in a PNG, only the narrow credential shapes listed under Limits, and only outside the compressed picture data), when the round directory is not the one the context names,
    when the PR is no longer open or its head moved, when a comment appeared after the round's snapshot, and when the public boundary rules refuse the report, the comment body or an evidence name or address (they run only with `OMC_PUBLIC_BOUNDARY=1`).
    Before `--publish` with PNG evidence, open every file in `evidence/` and look at it: the picture itself is not checked.
    With `--no-publish`, stop after the check and report the round directory.
@@ -60,8 +60,11 @@ network and host services bound to the bridge address. Say both in the report wh
 
 The posted comment is the report, then the PNG evidence when an assets repository is set, then a footer naming the verified
 head, the OMC version and the skill digest. Terminal output is not posted. Each PNG in `evidence/` is uploaded to the assets
-repository and branch and linked from the comment. No check reads the pixels or compressed PNG chunks, so a token or private
-code that shows in a screenshot is uploaded unless you remove the file. Set them with `verifyPr.assetsRepo` and `verifyPr.assetsBranch` in the user
+repository and branch and linked from the comment. The PNG check reads the text chunks and the bytes after IEND, not the picture data (IDAT, fdAT) and not the pixels. It matches
+only the narrow shapes of credentials: private key blocks, passwords in URLs, Authorization and Cookie headers, bearer tokens,
+password flags of common commands, tokens with a known prefix (sk-, ghp_, glpat-, xox, AKIA...), JWTs, and environment
+assignments whose upper-case name holds KEY, TOKEN, SECRET, PASSWORD or CREDENTIAL. A password in another form, such as
+`password: abc` in a text chunk, passes. A token or private code that shows in a screenshot is uploaded unless you remove the file. Set them with `verifyPr.assetsRepo` and `verifyPr.assetsBranch` in the user
 config, or with `OMC_VERIFY_ASSETS_REPO` and `OMC_VERIFY_ASSETS_BRANCH`; the variables win. Without both, nothing is uploaded and
 the comment lists the PNG names only. A failed upload stops the publish, and nothing is posted.
 
