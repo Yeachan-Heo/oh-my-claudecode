@@ -5,6 +5,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { setOffRecord } from '../../scripts/lib/off-record-gate.mjs';
 import { probePrEvidence, runPrEvidenceUpload } from '../../scripts/pr-evidence-upload.mjs';
 
 const COOKIE = 'user_session=SESSION-SECRET-VALUE; logged_in=yes';
@@ -390,6 +391,35 @@ describe('pr evidence upload', () => {
     const result = await run([`${base}/o/r/pull/1`, imagePath, '--reviewed'], { OMC_PR_EVIDENCE_UPLOAD: '' });
     expect(result.code).toBe(2);
     expect(seen).toHaveLength(0);
+  });
+
+  it('sends nothing from an off-record session, neither the upload nor the probe (exit 1)', async () => {
+    const logDir = join(dir, 'jev');
+    const offRecord = { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: logDir, CLAUDE_CODE_SESSION_ID: 'off-record-session' };
+    setOffRecord({ sessionId: 'off-record-session', offRecord: true }, offRecord);
+
+    const upload = await run([`${base}/o/r/pull/1`, logPath], offRecord);
+    const err: string[] = [];
+    const probe = await probePrEvidence({
+      prUrl: `${base}/o/r/pull/1`,
+      env: { OMC_PR_EVIDENCE_UPLOAD: '1', OMC_GH_WEB_COOKIE_FILE: cookiePath, ...offRecord },
+      baseUrl: base,
+      stdout: { write: () => true },
+      stderr: { write: (chunk: string) => err.push(chunk) },
+    });
+
+    expect(upload.code).toBe(1);
+    expect(upload.stderr).toContain('off-record');
+    expect(probe).toBe(1);
+    expect(err.join('')).toContain('off-record');
+    expect(seen).toHaveLength(0);
+  });
+
+  it('uploads from a session that has no off-record marker', async () => {
+    const result = await run([`${base}/o/r/pull/1`, logPath], {
+      OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: join(dir, 'jev'), CLAUDE_CODE_SESSION_ID: 'on-record-session',
+    });
+    expect(result.code).toBe(0);
   });
 
   it('fails with a session message when the PR page shows no login', async () => {

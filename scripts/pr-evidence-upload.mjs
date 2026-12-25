@@ -10,6 +10,9 @@
  * state directory, a file under a dot directory of the project, a file that is not a regular file or is too large, an image whose content does not match its extension, text that is neither UTF-8 nor UTF-16 with a byte order mark, or holds NUL characters after decoding); 2 the switch is off; 3 an image was not marked --reviewed; 4 the
  * cookie file is readable by others than its owner.
  *
+ * An off-record session (`omc: off-record`, the session of CLAUDE_CODE_SESSION_ID) sends nothing: both the upload and the probe
+ * refuse it before the first request. As for `omc publish`, the marker of the session alone decides.
+ *
  * A file must lie inside the project (the working directory) or the OMC state directory. Its real path is checked, so a symlink
  * whose target leaves both is refused. The extension of the real path must match the name given.
  *
@@ -25,6 +28,7 @@ import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { TextDecoder } from 'node:util';
 import { maskSecrets } from './lib/jev-mask.mjs';
+import { offRecordMarkerExists } from './lib/off-record-gate.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
@@ -67,6 +71,13 @@ class UploadFailure extends Error {
 
 function fail(code, message) {
   return new UploadFailure(code, message);
+}
+
+// An off-record session sends nothing out. The host sets CLAUDE_CODE_SESSION_ID in Bash.
+function assertOnRecord(env) {
+  if (offRecordMarkerExists(env.CLAUDE_CODE_SESSION_ID, env)) {
+    throw fail(EXIT.failed, 'this session is off-record (marked with `omc: off-record`): nothing is sent to GitHub');
+  }
 }
 
 // The PR path of `<base>/<owner>/<repo>/pull/<number>`. A URL on another origin is refused, so the cookie never leaves the host.
@@ -378,6 +389,7 @@ export async function runPrEvidenceUpload({
 }) {
   try {
     if (env[SWITCH] !== '1') throw fail(EXIT.switchOff, `set ${SWITCH}=1 to upload evidence to a pull request`);
+    assertOnRecord(env);
     const reviewed = argv.includes('--reviewed');
     const [prUrl, ...paths] = argv.filter((arg) => arg !== '--reviewed');
     if (!prUrl || paths.length === 0) throw fail(EXIT.failed, 'usage: pr-evidence-upload.mjs <pr-url> <file>... [--reviewed]');
@@ -420,6 +432,7 @@ export async function probePrEvidence({
 }) {
   try {
     if (env[SWITCH] !== '1') throw fail(EXIT.switchOff, `set ${SWITCH}=1 to probe the evidence upload`);
+    assertOnRecord(env);
     const base = new URL(baseUrl);
     const pathName = pullPath(prUrl, base);
     const jar = webSession(readCookie(env[COOKIE_FILE]));

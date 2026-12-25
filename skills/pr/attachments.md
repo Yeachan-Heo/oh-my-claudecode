@@ -10,6 +10,7 @@ Load this file when a PR needs screenshots or logs as evidence. The upload is do
 - Attach files through the GitHub web upload only. Do not use GitHub Releases or any external file host.
 - The upload needs a logged-in github.com browser session. A token from `gh` is not enough: GitHub's attachment endpoints accept the web session cookie.
 - Text files (`.txt`, `.log`, `.md`, `.json`) are masked for secrets before they leave the machine. The text is read as UTF-8, or as UTF-16 with a byte order mark. Text with NUL bytes and no byte order mark, text with NUL characters after decoding (UTF-32 with a byte order mark is one), or text that is not valid UTF-8, is refused, so nothing unmasked leaves the machine. A UTF-16 file with ASCII appended to it is refused when that ASCII holds a secret the mask recognizes; other appended ASCII is not recovered, so keep a log in one encoding. A file larger than 25 MiB is refused.
+- An off-record session (`omc: off-record`) sends nothing: the upload and the probe exit 1 before the first request. Keep the local paths in the PR body and name that as the blocker.
 - Images cannot be scanned. Open each image with the Read tool first, check it, then pass `--reviewed`. Without it the script refuses. The content must start with the signature of its extension (PNG, JPEG, GIF or WEBP).
 - When the web session is missing, keep the local evidence paths in the PR body, name the blocker there and in the report, and stop. Do not work around it.
 
@@ -39,7 +40,7 @@ Stdout has one line per uploaded file: the attachment URL (`https://github.com/u
 ## Exit codes
 
 - 0: all files uploaded.
-- 1: a failure. Usage, network, an unexpected answer, no web session (the PR page shows no login, redirects to sign-in, or answers 404), a file outside the project and the OMC state directory (also a symlink that leaves them, or a file under a dot directory of the project), or a file the script refuses to upload (see Rules). The checks run before any byte is sent. A failure after a file was sent is described below.
+- 1: a failure. Usage, network, an unexpected answer, no web session (the PR page shows no login, redirects to sign-in, or answers 404), a file outside the project and the OMC state directory (also a symlink that leaves them, or a file under a dot directory of the project), an off-record session, or a file the script refuses to upload (see Rules). The checks run before any byte is sent. A failure after a file was sent is described below.
 - 2: `OMC_PR_EVIDENCE_UPLOAD` is not set to 1 (both the upload and the probe).
 - 3: an image was passed without `--reviewed`. Nothing was sent.
 - 4: the cookie file is readable by others. Nothing was sent.
