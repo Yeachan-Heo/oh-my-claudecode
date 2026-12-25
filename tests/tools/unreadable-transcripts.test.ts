@@ -76,7 +76,6 @@ const TRANSCRIPT = `${JSON.stringify(ROW_USER)}\n${JSON.stringify(ROW_ASSISTANT)
 
 let base = '';
 let projects = '';
-let compact = '';
 let journal = '';
 let routingJournal = '';
 let agentTranscript = '';
@@ -99,8 +98,6 @@ beforeAll(() => {
   agentTranscript = join(subagentsDir, 'agent-a1.jsonl');
   writeFileSync(agentTranscript, TRANSCRIPT);
   writeFileSync(join(subagentsDir, 'agent-a1.meta.json'), `${JSON.stringify({ toolUseId: 'tid-1', model: 'haiku', effort: 'low', agentId: 'a1', name: 'executor' })}\n`);
-  compact = join(base, 'compact.jsonl');
-  writeFileSync(compact, '');
   journal = join(base, 'journal');
   mkdirSync(journal);
   writeFileSync(join(journal, 'applied.jsonl'), `${JSON.stringify({ ts: '2026-11-14T10:00:00.500Z', point: 'learner-extraction', session_id: 's1', applied: {} })}\n`);
@@ -138,15 +135,7 @@ const DIRECTORIES: Array<[string, () => string]> = [['project directory', () => 
 // Every Python tool that searches the transcripts, with the arguments of a valid run over the small tree above.
 const PYTHON_TOOLS: Array<{ script: string; args: () => string[]; fileTarget: () => string }> = [
   { script: 'advisor_event_coverage.py', args: () => ['--projects', projects, '--label', 'x'], fileTarget: () => mainTranscript },
-  { script: 'compaction_harm_monitor.py', args: () => ['--projects', projects, '--compact', compact, '--to', '2026-11-15T00:00:00Z', '--days', '7'], fileTarget: () => mainTranscript },
-  { script: 'compaction_ask_probe.py', args: () => ['--projects', projects, '--compact', compact, '--json'], fileTarget: () => mainTranscript },
   { script: 'user_prohibitions_after_compaction.py', args: () => ['--projects', projects], fileTarget: () => mainTranscript },
-  { script: 'compaction_window_drops.py', args: () => ['--projects', projects, '--compact', compact], fileTarget: () => mainTranscript },
-  {
-    script: 'compaction_cache_cost.py',
-    args: () => ['--projects', projects, '--compact', compact, '--deployed-at', '2026-11-01T00:00:00Z', '--to', '2026-11-15T00:00:00Z', '--days', '30', '--json'],
-    fileTarget: () => mainTranscript,
-  },
   { script: 'empty_results.py', args: () => ['--transcripts', projects], fileTarget: () => mainTranscript },
   { script: 'tool_call_repeats.py', args: () => ['--transcripts', projects], fileTarget: () => mainTranscript },
   { script: 'decision_outcome_join.py', args: () => ['--journal', routingJournal, '--transcripts', projects], fileTarget: () => agentTranscript },

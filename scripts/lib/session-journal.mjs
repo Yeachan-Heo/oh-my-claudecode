@@ -1,14 +1,14 @@
 /* global process, Buffer */
 /**
  * Session journal (OMC_COMPACT_STATE=1). One JSONL file per session and agent under <state root>/state/session-journal/, with
- * the prompts the user typed and the events of the work-state registry (see deriveCompactionEvents in jev-compaction-state.mjs).
+ * the prompts the user typed and the work-state events of the tool calls (see deriveCompactionEvents).
  * Rows are only appended: `seq` is the line number when the file is read and `turn` the count of prompt rows before a row, so
  * parallel hooks need no lock. Each open error has a marker file of its own next to the journal, named by its tool and digest, so a tool call
  * reads no row and parallel errors never overwrite one another. After a compaction journalBlock builds the
  * block SessionStart adds: a deterministic function of the rows, with no model and no clock. session_resume reads a row back.
  *
  * Text is masked with scripts/lib/jev-mask.mjs before it is written. Every function is fail-open: an error never changes what
- * a hook outputs. The journal works without the Jev compaction point.
+ * a hook outputs.
  */
 
 import { createHash } from 'node:crypto';
@@ -16,10 +16,10 @@ import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { appendRegularFile, readRegularFile } from './regular-file.mjs';
-import { deriveCompactionEvents, errorDigest } from './jev-compaction-state.mjs';
 import { maskSecrets } from './jev-mask.mjs';
 import { loadSecretLiterals } from './secret-literals.mjs';
 import { maskSecretLiterals } from './secret-mask.mjs';
+import { unwrapSecretProxy } from './secret-substitute.mjs';
 import { transcriptAgent } from './jev-task-list.mjs';
 import { offRecordMarkedSync } from './off-record-gate.mjs';
 
@@ -44,9 +44,17 @@ const DECAY_MILLI = Array.from({ length: 65 }, (_, age) => Math.round(250 + 750 
 // Each line already taken from a section costs this factor for the next one of that section (0.7 ^ k).
 const TAKEN_FACTOR = 0.7;
 
-// The text the user types is a prompt row; text that a host or a tool writes under the user's name is not. The list is the one of
-// hooks/jev-compaction.mjs (NOT_USER_PREFIXES) with the notices and messages that the hook takes by their envelope (isMetaText,
-// DELIVERY_OPENERS, DELIVERY_NOTES) and the local command output: a copy, because the hook module is not loaded by the classic hooks.
+const FILE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
+const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
+// git subcommands that change the repository or its remote (status, log and diff are not worth a line).
+const GIT_CHANGE = /\bgit(?:\.exe)?(?:\s+(?:-C\s+(?:"[^"]*"|'[^']*'|\S+)|-c\s+\S+|--[a-z-]+(?:=\S+)?))*\s+(commit|push|pull|fetch|merge|rebase|reset|checkout|switch|restore|add|rm|mv|stash|tag|cherry-pick|revert|apply|am|worktree|clone|init|branch\s+(?:-[dDmMcC]\b|--delete|--move|[^-\s]))/;
+// The entries of one task list written per event, the characters of one task, and those of its start the mask reads.
+const MAX_TASKS = 15;
+const TASK_TEXT_CHARS = 150;
+const TASK_SCAN_CHARS = 600;
+
+// The text the user types is a prompt row; text that a host or a tool writes under the user's name is not: these openings are its
+// envelopes, notices and local command output.
 export const NOT_USER_PREFIXES = [
   'Base directory for this skill:', 'Caveat:', '[Request interrupted', 'This session is being continued from a previous conversation',
   '<side-sessions-event>', '<ci-monitor-event>', '<scheduled-task', '<cross-session-message', 'Another Claude session sent a message:',
@@ -63,6 +71,78 @@ const safeName = (s) => String(s ?? '').replace(/[^A-Za-z0-9_-]/g, '_').slice(0,
 const bytes = (text) => Buffer.byteLength(text, 'utf8');
 const squash = (text) => String(text ?? '').replace(/\s+/g, ' ').trim();
 const keyOf = (tool, key) => `${tool}\u0000${key}`;
+
+const oneLine = (text, max) => { const line = squash(text); return line.length > max ? line.slice(0, max - 1) + '…' : line; };
+const taskText = (text) => oneLine(maskSecrets(String(text ?? '').slice(0, TASK_SCAN_CHARS)), TASK_TEXT_CHARS);
+const openTasks = (items, textOf) => ({ t: 'tasks', v: items.filter((x) => x && x.status !== 'completed').slice(0, MAX_TASKS).map((x) => ({ text: taskText(textOf(x)), status: String(x.status ?? '') })) });
+
+function responseText(response) {
+  if (typeof response === 'string') return response;
+  try { return JSON.stringify(response ?? ''); } catch { return ''; }
+}
+
+// TaskCreate answers with the new id in its record or its text.
+function taskIdOf(response) {
+  const r = response && typeof response === 'object' ? response : {};
+  const direct = r.task?.id ?? r.taskId ?? r.id;
+  if (direct !== undefined && direct !== null) return String(direct);
+  const m = /#\s*(\w+)|\btask\s+(?:id\s*)?[:#]?\s*(\w+)/i.exec(responseText(response));
+  return m ? m[1] || m[2] : undefined;
+}
+
+/** What makes "the same call" for resolving an error: the file, the first two words of a command, the URL or the pattern. */
+export function errorKey(tool, input) {
+  const i = input && typeof input === 'object' ? input : {};
+  if (typeof i.file_path === 'string') return i.file_path;
+  if (typeof i.notebook_path === 'string') return i.notebook_path;
+  if (typeof i.command === 'string') return unwrapSecretProxy(i.command).replace(/^\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*/, '').trim().split(/\s+/).slice(0, 2).join(' ');
+  if (typeof i.url === 'string') return i.url;
+  if (typeof i.pattern === 'string') return `${i.pattern} ${i.path ?? ''}`.trim();
+  return `${tool} ${responseText(i).slice(0, 100)}`;
+}
+
+/** The stored form of errorKey: a digest, because the key can hold a URL credential or a command's secret and it stays in a file of the state directory. */
+export function errorDigest(tool, input) {
+  return createHash('sha256').update(errorKey(tool, input)).digest('hex');
+}
+
+/**
+ * The work-state events of one PostToolUse ("post") or PostToolUseFailure ("failure") input, as a pure function: no file is read or
+ * written. `openError` is the open error of this input's tool and key as `{tool, key}` (key: errorDigest) or null: a post that resolves
+ * it gives an `ok` event. `listRecord` is the task list of the agent after a list call (see recordListCall in jev-task-list.mjs), or
+ * null: the open tasks of that list are the tasks event of the call.
+ */
+export function deriveCompactionEvents(kind, data, listRecord = null, openError = null) {
+  if (!data) return [];
+  const tool = String(data.tool_name || data.toolName || '');
+  const rawInput = data.tool_input ?? data.toolInput;
+  const input = rawInput && typeof rawInput === 'object' ? rawInput : {};
+  const key = errorDigest(tool, input);
+  const events = [];
+  if (kind === 'failure') {
+    const what = input.command ?? input.file_path ?? input.url ?? input.pattern ?? responseText(input);
+    events.push({ t: 'error', tool, key, input: oneLine(maskSecrets(what), 160), text: oneLine(maskSecrets(data.error ?? responseText(data.tool_response)), 300) });
+    return events;
+  }
+  if (openError && openError.tool === tool && openError.key === key) events.push({ t: 'ok' });
+  if (FILE_TOOLS.has(tool)) {
+    const file = input.file_path || input.notebook_path;
+    if (typeof file === 'string' && file) events.push({ t: 'file', v: file });
+  } else if (SHELL_TOOLS.has(tool) && typeof input.command === 'string' && GIT_CHANGE.test(input.command)) {
+    events.push({ t: 'git', v: oneLine(maskSecrets(input.command, { keepGitHashes: true }), 200) });
+  } else if (tool === 'TodoWrite' && Array.isArray(input.todos)) {
+    events.push(openTasks(input.todos, (x) => x.content ?? x.activeForm));
+  } else if (/(^|__)update_plan$/.test(tool) && Array.isArray(input.items)) {
+    events.push(openTasks(input.items, (x) => x.content));
+  } else if (/(^|__)task_list$/.test(tool) && Array.isArray(listRecord?.items)) {
+    events.push(openTasks(listRecord.items, (x) => x.content));
+  } else if (tool === 'TaskCreate' && (input.subject || input.description)) {
+    events.push({ t: 'task+', id: taskIdOf(data.tool_response) ?? null, text: taskText(input.subject || input.description) });
+  } else if (tool === 'TaskUpdate' && input.taskId !== undefined) {
+    events.push({ t: 'task~', id: String(input.taskId), status: String(input.status ?? ''), ...(input.subject ? { text: taskText(input.subject) } : {}) });
+  }
+  return events;
+}
 
 // The longest prefix of `text`, in whole characters, that holds at most `max` bytes.
 function capBytes(text, max) {
@@ -85,13 +165,9 @@ export function journalPath(stateRoot, sessionId, agentId = null) {
   return join(stateRoot, 'state', 'session-journal', `${safeName(sessionId)}--${agentId ? agentName(agentId) : 'main'}.jsonl`);
 }
 
-/**
- * The agent a SessionStart's journal belongs to, named as the registry names it: the agent of its transcript, else its agent_id, else
- * `claimedAgent` (the agent of the compaction record SessionStart claims, see claimedCompactionAgent in jev-compaction-state.mjs).
- * null for the main thread.
- */
-export function journalAgentOf(data, claimedAgent = null) {
-  return transcriptAgent(data?.transcript_path) ?? data?.agent_id ?? claimedAgent ?? null;
+/** The agent a SessionStart's journal belongs to: the agent of its transcript, else its agent_id; null for the main thread. */
+export function journalAgentOf(data) {
+  return transcriptAgent(data?.transcript_path) ?? data?.agent_id ?? null;
 }
 
 // The marker of an open error: a file of its own next to the journal, named by the error's tool and digest.
@@ -169,7 +245,7 @@ export function recordToolEvent(kind, data, stateRoot, { env = process.env, list
     const input = rawInput && typeof rawInput === 'object' ? rawInput : {};
     const key = errorDigest(tool, input);
     const marker = markerOf(path, tool, key);
-    const events = deriveCompactionEvents(kind, data, env, listRecord, existsSync(marker) ? { tool, key } : null)
+    const events = deriveCompactionEvents(kind, data, listRecord, existsSync(marker) ? { tool, key } : null)
       .map((event) => (event.t === 'ok' ? { ...event, tool, key } : event));
     if (events.length === 0) return;
     // An error's marker is written after its row and a success's marker is removed before its row. Once every hook has finished, an error
