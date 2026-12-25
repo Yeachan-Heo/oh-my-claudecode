@@ -16,8 +16,10 @@ const gitCalls = vi.hoisted(() => []);
 vi.mock('node:child_process', async (importOriginal) => {
   const actual = await importOriginal();
   const execFileSync = (file, args, options) => {
-    if (file === 'git') gitCalls.push(args);
-    if (file === 'git' && args[0] === 'rev-parse' && args[1] === '--verify' && args[3] === 'HEAD') {
+    // The git helper prefixes -c core.fsmonitor=false; the subcommand is what these checks read.
+    const sub = file === 'git' && args[0] === '-c' && args[1] === 'core.fsmonitor=false' ? args.slice(2) : args;
+    if (file === 'git') gitCalls.push(sub);
+    if (file === 'git' && sub[0] === 'rev-parse' && sub[1] === '--verify' && sub[3] === 'HEAD') {
       if (headReads.pass > 0) headReads.pass -= 1;
       else if (headReads.fail > 0) {
         headReads.fail -= 1;

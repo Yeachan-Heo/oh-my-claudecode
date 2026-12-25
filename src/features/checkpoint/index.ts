@@ -177,7 +177,7 @@ function gitBytes(repo: Repo, args: readonly string[], options: GitOptions = {})
       detached,
       windowsHide: true,
     };
-    const result = spawnSync("git", args, spawnOptions);
+    const result = spawnSync("git", ["-c", "core.fsmonitor=false", ...args], spawnOptions);
     const failure = result.error as { code?: unknown; message?: unknown } | undefined;
     const timedOut = failure?.code === "ETIMEDOUT" || result.signal != null;
     if (timedOut && detached && result.pid) {
@@ -218,7 +218,7 @@ function gitBytesGroupKilled(repo: Repo, args: readonly string[], options: GitOp
       'setsid git "$@" & g=$!; ' +
       'setsid sh -c \'sleep "$1"; kill -KILL -"$2" 2>/dev/null\' sh "$OMC_GIT_TIMEOUT" "$g" >/dev/null 2>&1 & w=$!; ' +
       'wait "$g"; r=$?; kill -KILL -"$w" 2>/dev/null || kill -KILL "$w" 2>/dev/null; exit $r';
-    const result = spawnSync("sh", ["-c", script, "sh", ...args], {
+    const result = spawnSync("sh", ["-c", script, "sh", "-c", "core.fsmonitor=false", ...args], {
       cwd: repo.cwd,
       env: { ...pathspecFreeEnv(options.env ?? repo.env), OMC_GIT_TIMEOUT: String(Math.max(timeoutMs / 1000, 0.1)) },
       input: options.input,
