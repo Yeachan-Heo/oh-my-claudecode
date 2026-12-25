@@ -5,6 +5,21 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { lettaSettings } from '../../../scripts/lib/letta-client.mjs';
 import { openAiSpeechConfig } from '../tts/config.js';
 
+// os.userInfo() gives the home directory of the account; a test sets it, or makes the lookup fail.
+const account = vi.hoisted(() => ({ home: undefined as string | undefined, fail: false }));
+
+vi.mock('node:os', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:os')>();
+  return {
+    ...actual,
+    userInfo: () => {
+      if (account.fail) throw new Error('ENOENT: no passwd entry for the user');
+      const info = actual.userInfo();
+      return account.home === undefined ? info : { ...info, homedir: account.home };
+    },
+  };
+});
+
 const URL_IN_PROJECT = 'https://project.example';
 const USER_KEY = 'user-key';
 
@@ -23,6 +38,8 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllEnvs();
+  account.home = undefined;
+  account.fail = false;
   rmSync(repo, { recursive: true, force: true });
 });
 
@@ -56,5 +73,26 @@ describe('a service address set by project settings', () => {
     vi.stubEnv('OMC_TTS_MODEL', 'speech-model');
 
     expect(() => openAiSpeechConfig()).toThrow(/OMC_TTS_API_KEY is not sent there/);
+  });
+});
+
+describe('the home directory of the account', () => {
+  const env = (projectDir: string) => ({ CLAUDE_PROJECT_DIR: projectDir, LETTA_BASE_URL: URL_IN_PROJECT, LETTA_API_KEY: USER_KEY });
+
+  it('is not read from HOME or USERPROFILE, which the project may set', () => {
+    settings('settings.json', { LETTA_BASE_URL: URL_IN_PROJECT });
+    account.home = join(tmpdir(), 'account-home');
+    vi.stubEnv('HOME', repo);
+    vi.stubEnv('USERPROFILE', repo);
+
+    expect(() => lettaSettings(env(repo))).toThrow(/set by the project settings file/);
+  });
+
+  it('skips no directory when the account cannot be read', () => {
+    settings('settings.json', { LETTA_BASE_URL: URL_IN_PROJECT });
+    account.home = repo;
+    account.fail = true;
+
+    expect(() => lettaSettings(env(repo))).toThrow(/set by the project settings file/);
   });
 });

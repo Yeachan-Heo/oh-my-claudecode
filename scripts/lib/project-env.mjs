@@ -4,7 +4,7 @@
 // not set.
 
 import { existsSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { userInfo } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { readRegularFile } from './regular-file.mjs';
 
@@ -38,6 +38,17 @@ function blockValue(block, name) {
   return String(entry?.[1] ?? '').trim();
 }
 
+// The home directory of the account, not of the environment: a project can set HOME or USERPROFILE. Undefined when the
+// account cannot be read, so that no directory is skipped.
+function accountHome() {
+  try {
+    const home = userInfo().homedir;
+    return home ? resolve(home) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Throws when a project settings file sets `urlName` to the address in use and does not itself set `keyName` to the key in
  * use: that key is then not the project's, and the project must not choose where it goes.
@@ -46,7 +57,7 @@ export function assertAddressNotFromProject(urlName, keyName, env = process.env)
   const url = (env[urlName] ?? '').trim();
   if (url === '') return;
   const key = (env[keyName] ?? '').trim();
-  const home = resolve(homedir());
+  const home = accountHome();
   for (const start of [env.CLAUDE_PROJECT_DIR, process.cwd()]) {
     if (!start) continue;
     for (const dir of projectDirs(start)) {
