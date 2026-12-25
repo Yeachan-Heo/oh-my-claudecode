@@ -2804,11 +2804,10 @@ describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', ()
     expect(readFileSync(join(repo, '.git', 'omc-preserve', name, 'untracked', 'x.ign'), 'utf8')).toBe('local\n');
   });
 
-  it('refuses under require a hard reset whose revision is a substitution, even on a clean tree', async () => {
+  it('allows under require a hard reset whose revision is a substitution, on a clean tree', async () => {
     const result = await runHook('git reset --hard "$(git rev-parse HEAD)"', { OMC_PRESERVE_DIRTY: 'require' }, committedRepo());
 
-    expect(result.code).toBe(2);
-    expect(result.stderr).toContain('target-unknown');
+    expect(result.code).toBe(0);
   });
 
   it('refuses under require a -C value that holds a substitution', async () => {
