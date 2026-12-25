@@ -605,7 +605,7 @@ operable program or batch file.`);
 
   it('treats a timeout recorded in the baseline as a failing gate', () => {
     writePackage('node -e "setTimeout(() => {}, 3000)"');
-    expect(ralphVerify({ session: 'sess-timeout-baseline', writeBaseline: true, timeoutMs: 500 }, dir)).toBe(0);
+    expect(ralphVerify({ session: 'sess-timeout-baseline', writeBaseline: true, timeoutMs: 500 }, dir)).toBe(1);
     expect(ralphVerify({ session: 'sess-timeout-baseline', timeoutMs: 500 }, dir)).toBe(1);
   }, 30000);
 

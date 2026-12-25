@@ -3,6 +3,7 @@
  * A later write of the same session keeps the fields of its active run; a finished run is not merged into.
  * The state files are written under a temporary directory only.
  */
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -43,6 +44,8 @@ function readState(mode: string, sessionId?: string): Record<string, unknown> {
 describe('state_write keeps the run fields of the same session', () => {
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'omc-ralph-state-merge-'));
+    // Make the temporary directory a git repository, so the state path resolved inside worktree-paths lands under dir.
+    execFileSync('git', ['init', '-q'], { cwd: dir });
   });
 
   afterEach(() => {
