@@ -94,6 +94,13 @@ describe('effect guard on rules file and journal writes', () => {
     expect(refusalOf('Bash', { command: `curl -sD${journalRecord} https://example.invalid/x` })).toMatch(/EFFECT GUARD/);
   });
 
+  it('wget -o, -a, --save-cookies and --warc-file write a file even with -O- or --spider', () => {
+    for (const option of [`-o ${journalRecord}`, `-a ${journalRecord}`, `--save-cookies ${journalRecord}`, `--warc-file=${journalRecord}`]) {
+      expect(refusalOf('Bash', { command: `wget -qO- ${option} https://example.invalid/x.json` })).toMatch(/EFFECT GUARD/);
+      expect(refusalOf('Bash', { command: `wget --spider ${option} https://example.invalid/x.json` })).toMatch(/EFFECT GUARD/);
+    }
+  });
+
   it('wget -O- and --spider write no file beside the journal, a wget that saves into it is refused', () => {
     expect(refusalOf('Bash', { command: 'wget -qO- https://example.invalid/x.json && ls .omc/state' })).toBe('');
     expect(refusalOf('Bash', { command: 'wget --spider https://example.invalid/x.json && ls .omc/state' })).toBe('');

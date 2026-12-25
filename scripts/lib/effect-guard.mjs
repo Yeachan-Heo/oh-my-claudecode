@@ -283,6 +283,11 @@ const CURL_VALUE_LONGS = new Set(['--output', '--output-dir', '--cookie-jar', '-
 const CURL_FILE_OPTIONS = new Set(['o', 'c', 'D', '--output', '--cookie-jar', '--dump-header', '--stderr', '--trace', '--trace-ascii']);
 /** The curl options that save a file under its remote name: -O, --remote-name and --remote-name-all. */
 const CURL_REMOTE_NAME_OPTIONS = new Set(['O', '--remote-name', '--remote-name-all']);
+/** The wget short options that take a value; `-O-` is -O with `-`. */
+const WGET_VALUE_LETTERS = new Set('aABDeiIlOoPQRtTUwX');
+const WGET_VALUE_LONGS = new Set(['--output-file', '--output-document', '--append-output', '--save-cookies', '--warc-file']);
+/** The wget options that write a file whatever the output document: the log (-o, -a), the cookie file and a WARC archive. */
+const WGET_LOG_OPTIONS = new Set(['o', 'a', '--output-file', '--append-output', '--save-cookies', '--warc-file']);
 
 /**
  * The options of a download command with the value each takes. A short cluster ends at its first value letter, which takes the rest of the
@@ -317,10 +322,16 @@ function curlWrites(args) {
   return downloadOptions(args, CURL_VALUE_LETTERS, CURL_VALUE_LONGS).some(({ name, value }) => CURL_REMOTE_NAME_OPTIONS.has(name) || (CURL_FILE_OPTIONS.has(name) && value !== '-'));
 }
 
-/** Whether a wget run writes a file: it saves one unless it only checks the URL (`--spider`) or sends the file to stdout (`-O-`, `-qO-`, `-O -`, `--output-document=-`). */
+/**
+ * Whether a wget run writes a file: a log, cookie file or WARC archive always does. Otherwise it saves one unless it only checks the URL
+ * (`--spider`) or its last output document is stdout (`-O-`, `-qO-`, `-O -`, `--output-document=-`).
+ */
 function wgetWrites(args) {
-  if (args.includes('--spider')) return false;
-  return !args.some((arg, i) => /^-[A-Za-z]*O-$/.test(arg) || arg === '--output-document=-' || (/^(-[A-Za-z]*O|--output-document)$/.test(arg) && args[i + 1] === '-'));
+  const options = downloadOptions(args, WGET_VALUE_LETTERS, WGET_VALUE_LONGS);
+  if (options.some(({ name }) => WGET_LOG_OPTIONS.has(name))) return true;
+  if (options.some(({ name }) => name === '--spider')) return false;
+  const document = options.filter(({ name }) => name === 'O' || name === '--output-document').at(-1);
+  return document === undefined || document.value !== '-';
 }
 
 /** Whether a download writes a file: wget (see wgetWrites), or curl (see curlWrites). */
