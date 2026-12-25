@@ -481,11 +481,15 @@ function commitOf(dir, word) {
   return tryGit(dir, ['rev-parse', '--verify', '-q', `${matches[0]}^{commit}`])?.toString('utf8').trim() ?? null;
 }
 
+// The word that stands for a revision the text does not give (revisionUnread in git-guardrails): any commit may be the target, so every ignored file may be overwritten.
+export const UNREAD_REVISION = '\u0003revision';
+
 // The ignored files that the commits named by words track: a reset or checkout that moves the work tree to such a commit overwrites them.
 function ignoredTrackedBy(dir, words) {
+  const ignored = nulSeparated(runGit(dir, ['ls-files', '--others', '-i', '--exclude-standard', '-z']));
+  if (words.includes(UNREAD_REVISION)) return ignored;
   const commits = words.map((word) => commitOf(dir, word)).filter((commit) => commit !== null);
   if (commits.length === 0) return [];
-  const ignored = nulSeparated(runGit(dir, ['ls-files', '--others', '-i', '--exclude-standard', '-z']));
   const tracked = new Set();
   for (const commit of commits) {
     for (const path of nulSeparated(runGit(dir, ['ls-tree', '-r', '-z', '--name-only', commit]))) tracked.add(path);
