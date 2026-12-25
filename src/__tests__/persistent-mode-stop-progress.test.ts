@@ -791,6 +791,22 @@ describe("persistent-mode Stop progress with tool errors", () => {
     expect(String(o.reason ?? "")).toMatch(/test-tool/);
     expect(String(o.reason ?? "")).toMatch(/Connection failed/);
   });
+
+  it("reads a failure series for 30 minutes and a plain tool error for 60 seconds", async () => {
+    const sid = "tool-error-series-window";
+    await writeState(sid, { max_reinforcements: 50 });
+    const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
+    const guidance = (toolError: Record<string, unknown>) => {
+      writeToolError(sid, { tool_name: "test-tool", error: "Connection failed", ...toolError });
+      return String(json(runHook({ OMC_JEV_STOP_PROGRESS: "1" }, sid, { transcript_path: writeTranscript(sid) })).reason ?? "");
+    };
+    // A series 5 minutes old, past the 60-second limit of a plain error: still guides the agent.
+    expect(guidance({ timestamp: ago(5 * 60_000), retry_count: 3, version: 2 })).toMatch(/\[TOOL ERROR - RETRY REQUIRED\]/);
+    // A series 31 minutes old: outside the window, no guidance.
+    expect(guidance({ timestamp: ago(31 * 60_000), retry_count: 3, version: 2 })).not.toMatch(/TOOL ERROR/);
+    // A plain error 61 seconds old: outside its window, no guidance.
+    expect(guidance({ timestamp: ago(61_000), retry_count: 1 })).not.toMatch(/TOOL ERROR/);
+  });
 });
 
 describe("persistent-mode cadence hint (OMC_CADENCE_HINT=1)", () => {

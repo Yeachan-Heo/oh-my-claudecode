@@ -19,6 +19,8 @@ import { tokenizeBash, tokenizePowerShell } from './shell-parse.mjs';
 export const SIGNATURE_MAX = 200; // cut length of the masked signature
 export const DEFAULT_NUDGE_THRESHOLD = 3; // series repetition that fires the nudge
 export const DEFAULT_FINAL_THRESHOLD = 4; // series repetition that fires the final state
+// A failure more than this long after the previous one of its series starts a new series.
+export const SERIES_WINDOW_MS = 30 * 60 * 1000;
 
 const hash16 = (text) => createHash('sha256').update(String(text ?? '')).digest('hex').slice(0, 16);
 

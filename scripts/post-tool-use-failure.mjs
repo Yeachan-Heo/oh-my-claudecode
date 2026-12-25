@@ -15,7 +15,7 @@ import { resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRo
 import { recordTddFields, tddFieldsOfBash, tddFieldsOfTaskOutput, tddStateOn, tddTaskOutputFailed, tddTaskOutputStatus, tddTaskOutputTaskId, tddTaskOutputTerminal, tddTestNotRun, TDD_STATE_FILE, TDD_STATE_NAME, readTddRules, tddFieldsOfBashWrite } from './lib/tdd-guard.mjs';
 // Repeated-failure series helpers: the series key, the call key that a successful call ends the series
 // with (jev-failure-series.mjs), and the nudge and final thresholds.
-import { callKey, errorSeriesKey, finalThreshold, nudgeThreshold } from './lib/jev-failure-signature.mjs';
+import { callKey, errorSeriesKey, finalThreshold, nudgeThreshold, SERIES_WINDOW_MS } from './lib/jev-failure-signature.mjs';
 import { blockedErrorHint } from './lib/page-recovery-hint.mjs';
 // Opt-in computer use (OMC_COMPUTER=1): the note after a failed call of the qwen-cua-driver tools.
 import { computerUseEnabled } from './lib/computer-use.mjs';
@@ -122,8 +122,6 @@ function resolveErrorStatePaths(omcRoot, sessionId) {
 }
 
 // Constants
-// A failure more than this long after the previous one of its series starts a new series.
-const SERIES_WINDOW_MS = 30 * 60 * 1000;
 // Package gap of the one-attempt-per-model-response rule: two failures of one series within this
 // window count as a single attempt when no stronger package key is available.
 const PACKAGE_GAP_MS = 2000;
