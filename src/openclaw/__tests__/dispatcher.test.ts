@@ -380,13 +380,13 @@ describe("wakeCommandGateway", () => {
     };
     const result = await wakeCommandGateway("test", config, { instruction: "hello world" });
     expect(result.success).toBe(true);
-    // Outside quotes the placeholder is the variable: the shell expands it and never reads its text as code
-    expect(capturedArgs[1]).toBe('notify "${OPENCLAW_VAR_instruction}"');
+    // Outside quotes the whole value is one argument (shellEscapeArg)
+    expect(capturedArgs[1]).toBe("notify 'hello world'");
   });
 
-  it("drops a backslash that would escape a placeholder outside quotes", async () => {
+  it("keeps a backslash before a placeholder outside quotes and cleans the value there", async () => {
     await wakeCommandGateway("test", { type: "command", command: "echo \\{{text}}" }, { text: "a b" });
-    expect(capturedArgs[1]).toBe('echo "${OPENCLAW_VAR_text}"');
+    expect(capturedArgs[1]).toBe("echo \\'a b'");
   });
 
   it("cleans the value inside double quotes and wraps it in single quotes", async () => {
@@ -394,9 +394,14 @@ describe("wakeCommandGateway", () => {
     expect(capturedArgs[1]).toBe('echo "\'a b\'"');
   });
 
-  it("writes the cleaned value in single quotes in an arithmetic template", async () => {
+  it("quotes the exact value outside quotes inside an arithmetic expansion", async () => {
     await wakeCommandGateway("test", { type: "command", command: "echo $(( {{text}} ))" }, { text: "x; touch M" });
-    expect(capturedArgs[1]).toBe("echo $(( 'x  touch M' ))");
+    expect(capturedArgs[1]).toBe("echo $(( 'x; touch M' ))");
+  });
+
+  it("keeps $(( )) beside {{payloadJson}} and passes the JSON as one argument", async () => {
+    await wakeCommandGateway("test", { type: "command", command: "echo $((1+1)) {{payloadJson}}" }, { payloadJson: '{"a":"b c"}' });
+    expect(capturedArgs[1]).toBe("echo $((1+1)) '{\"a\":\"b c\"}'");
   });
 
   it("leaves unresolved {{variables}} as-is in the command", async () => {

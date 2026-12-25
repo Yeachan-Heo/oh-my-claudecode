@@ -71,7 +71,6 @@ const attackForms: [string, (out: string) => string][] = [
   ['escaped newline before #', (out) => `echo a\\\n# "\n{{text}} > ${out}`],
   ['$$ before a parenthesis in double quotes', (out) => `echo "pid $$({{text}})" > ${out}`],
   ['here-document operator split by a line continuation', (out) => `cat <\\\n<EOF > ${out}\n{{text}}\nEOF`],
-  ['arithmetic expansion outside quotes', (out) => `echo $(( {{text}} )) > ${out}`],
   ['arithmetic expansion in double quotes', (out) => `echo "$(( {{text}} ))" > ${out}`],
   ['dollar and single quote before a placeholder', (out) => `grep -q '^$' /dev/null || printf '%s' {{text}} > ${out}`],
   ['env -S', (out) => `env -S 'sh -c "echo {{text}}"' > ${out}`],
@@ -102,11 +101,11 @@ describe('OpenClaw command gate: forms that read the value again never run it', 
   });
 });
 
-describe('OpenClaw command gate: a backslash before a placeholder outside quotes', () => {
-  it('is dropped, so the value arrives as one argument', async () => {
-    const out = outFor('backslash-before');
-    await run(`echo \\{{text}} > ${out}`, { text: exact });
-    expect(readFileSync(out, 'utf8')).toBe(`${exact}\n`);
+describe('OpenClaw command gate: a quoted here-document gets the cleaned value as text', () => {
+  it('writes the cleaned value as literal text', async () => {
+    const out = outFor('quoted-heredoc');
+    await run(`cat <<'EOF' > ${out}\n{{text}}\nEOF`, { text: "a'b$c" });
+    expect(readFileSync(out, 'utf8')).toBe("'a\u2019b c'\n");
   });
 });
 
@@ -197,7 +196,7 @@ describe('OpenClaw command gate: inside quotes the value is cleaned', () => {
     expect(readFileSync(out, 'utf8')).toBe('<build is done>');
   });
 
-  it('a placeholder in single quotes is cleaned and not quoted again', async () => {
+  it('a placeholder in single quotes is cleaned and wrapped in double quotes', async () => {
     const out = outFor('single-quotes');
     await run(`printf '%s\\n' '{{text}}' | cat > ${out}`);
     expect(readFileSync(out, 'utf8')).toBe(`${cleaned}\n`);

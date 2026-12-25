@@ -80,13 +80,15 @@ A command gateway template may contain `{{name}}` placeholders. The raw value of
 
 ### Placeholder positions
 
-**Outside quotes.** The placeholder becomes `"${OPENCLAW_VAR_<name>}"`. The shell expands the variable and does not read its text as code, so the program gets the whole value as one argument, unchanged. A backslash right before the placeholder is dropped, since it would escape the opening quote. `curl -d {{payloadJson}}`, `notify {{text}}`, `printf '%s' {{text}} | cat` and `timeout 5 curl -d {{payloadJson}}` all get the exact value.
+**Outside quotes.** The whole value is one shell argument, unchanged (`shellEscapeArg`). `curl -d {{payloadJson}}`, `notify {{text}}`, `printf '%s' {{text}} | cat` and `timeout 5 curl -d {{payloadJson}}` all get the exact value.
 
-**Inside quotes.** The value is cleaned before it is written into the command. Only Unicode letters, combining marks and digits, space, and `. , : _ / @ + = - ? !` are kept; an apostrophe becomes `’` (U+2019); every other character becomes a space. In an arithmetic template (`((` or `$[`) the placeholder outside quotes is the cleaned value in single quotes instead. In a here-document the placeholder outside quotes is written as `"${OPENCLAW_VAR_<name>}"`: an unquoted delimiter expands it, a quoted one (`<<'EOF'`) leaves the text unexpanded.
+**Inside quotes.** Directly inside `"..."` or `'...'` the value is cleaned before it is written into the command. Only Unicode letters, combining marks and digits, space, and `. , : _ / @ + = - ? !` are kept; an apostrophe becomes `’` (U+2019); every other character becomes a space. Text without control characters passes unchanged.
+
+**Complex templates.** In `case`, here-documents and nested substitutions use `"$OPENCLAW_VAR_<name>"` instead of a placeholder.
 
 Examples that get the exact value: `curl -d {{payloadJson}}`, `~/.config/tmux/notify.sh {{text}}`, `python3 notify.py -c cfg.toml {{text}}`, `node notify.js -p {{text}}`, `bash ./hook.sh {{text}}`.
 
-**Quoting of the cleaned value.** Outside quotes in an arithmetic template it is wrapped in single quotes. Inside double quotes it is wrapped in single quotes after an even number of apostrophes and written bare after an odd number. Inside single quotes it is written bare.
+**Quoting of the cleaned value.** Inside double quotes it is wrapped in single quotes after an even number of apostrophes and written bare after an odd number. Inside single quotes it is wrapped in double quotes.
 
 The raw value stays in `OPENCLAW_VAR_<name>`. A command that needs it reads `"$OPENCLAW_VAR_text"` inside double quotes, for example `sh -c 'printf "%s" "$OPENCLAW_VAR_text"'`. The JSON payload is in `OPENCLAW_PAYLOAD_JSON` and in `{{payloadJson}}`.
 
