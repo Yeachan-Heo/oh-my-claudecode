@@ -175,7 +175,17 @@ export function evaluateEndGates(options) {
 
 const FRESH_TEST_REMINDER_FILE = 'fresh-test-reminder.json';
 const FRESH_TEST_SHADOW_FILE = 'fresh-test-shadow.jsonl';
-const FRESH_TEST_REMINDER = '[OMC] fresh test: files were edited after the last passing check. Run the test, lint or typecheck command and read its output before you say the work is done.';
+const FRESH_TEST_REMINDER = '[OMC] Note for the user: files changed after the last passing test, lint or typecheck run, so this completion claim has no fresh test behind it. Ask the agent to run the check again; only one command with no pipe or chain counts as a passing check.';
+
+/** Marks a fresh-test reminder as shown. Call it once the Stop's system message that carries it has gone out; other results have nothing to mark. */
+export function endGateShown(result) {
+  if (typeof result?.shown !== 'function') return;
+  try {
+    result.shown();
+  } catch {
+    // the reminder comes again on the next Stop
+  }
+}
 
 // The fresh-test check reads the discipline counts: lastEditSeq is the last code edit, lastVerifySeq the last passing check
 // (a failed check is never counted). A completion claim with an edit after its last passing check is stale. Mode `shadow` logs
@@ -198,6 +208,6 @@ function freshTestAt({ omcRoot, sessionId, data, reentry }) {
   if (!stale) return null;
   const reminderFile = join(dir, FRESH_TEST_REMINDER_FILE);
   if (readJson(reminderFile)?.seq === edit) return null;
-  writeFileSync(reminderFile, `${JSON.stringify({ seq: edit })}\n`);
-  return release(FRESH_TEST_REMINDER);
+  // The mark is written by endGateShown, once the reminder is in an output: a Stop that another mode blocks keeps it for the next Stop.
+  return { ...release(FRESH_TEST_REMINDER), shown: () => writeFileSync(reminderFile, `${JSON.stringify({ seq: edit })}\n`) };
 }

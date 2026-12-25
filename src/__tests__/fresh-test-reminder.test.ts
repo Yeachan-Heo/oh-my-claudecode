@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 // @ts-expect-error the end gates are a standalone hook-safe JavaScript module
-import { evaluateEndGates } from '../../scripts/lib/end-gates.mjs';
+import { endGateShown, evaluateEndGates } from '../../scripts/lib/end-gates.mjs';
 // @ts-expect-error the discipline counts are a standalone hook-safe JavaScript module
 import { freshTestMode, recordDisciplineEvent } from '../../scripts/lib/discipline.mjs';
 
@@ -84,7 +84,9 @@ describe('fresh-test reminder', () => {
   it('does not remind again for the same edit', () => {
     process.env.OMC_FRESH_TEST = '1';
     edit();
-    expect(stop()).toMatchObject({ continue: true });
+    const first = stop();
+    expect(first).toMatchObject({ continue: true });
+    endGateShown(first);
     expect(stop()).toBeNull();
   });
 
