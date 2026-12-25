@@ -30,6 +30,7 @@ import {
   mergeHookConfigIntoNotificationConfig,
 } from "./hook-config.js";
 import { secretsEnvironment } from "./secrets-helper.js";
+import { outboxEnabled } from "./outbox.js";
 
 const DEFAULT_TMUX_TAIL_LINES = 15;
 
@@ -642,6 +643,22 @@ export function isCompactionEventSwitchedOn(
  */
 export function shouldIncludeTmuxTail(verbosity: VerbosityLevel): boolean {
   return verbosity !== "minimal";
+}
+
+/**
+ * Environment a session-end process needs to deliver and record a notification: the outbox and ledger switches and,
+ * with the outbox on, the variables that any configured webhook names in secretEnv.
+ */
+export function deliveryEnvironmentKeys(env: NodeJS.ProcessEnv = process.env): string[] {
+  const switches = ["OMC_NOTIFY_OUTBOX", "OMC_EVENT_LEDGER"];
+  if (!outboxEnabled(env)) return switches;
+  const raw = readRawConfig();
+  const profiles = (raw?.notificationProfiles ?? {}) as Record<string, NotificationConfig | undefined>;
+  const configs = [raw?.notifications as NotificationConfig | undefined, ...Object.values(profiles)];
+  const secretNames = configs
+    .flatMap((config) => [config?.webhook, ...Object.values(config?.events ?? {}).map((event) => event?.webhook)])
+    .flatMap((webhook) => (typeof webhook?.secretEnv === "string" ? [webhook.secretEnv] : []));
+  return [...switches, ...secretNames];
 }
 
 /**
