@@ -1891,7 +1891,16 @@ function isCacheInstalledPluginRoot(root: string): boolean {
   return canonicalRoot === canonicalCacheBase || canonicalRoot.startsWith(`${canonicalCacheBase}/`);
 }
 
-function resolveBestPluginSyncSource(targetRoots: string[]): { sourceRoot: string | null; errors: string[] } {
+function readPluginPayloadVersion(root: string): string | null {
+  try {
+    const version = (JSON.parse(readFileSync(join(root, 'package.json'), 'utf-8')) as { version?: unknown }).version;
+    return typeof version === 'string' ? version : null;
+  } catch {
+    return null;
+  }
+}
+
+function resolveBestPluginSyncSource(targetRoots: string[], targetVersion: string): { sourceRoot: string | null; errors: string[] } {
   const excludedRoots = new Set(targetRoots.map(normalizePath));
   const excludedCanonicalRoots = new Set(targetRoots.map(canonicalizeExistingPath));
   const seen = new Set<string>();
@@ -1924,6 +1933,10 @@ function resolveBestPluginSyncSource(targetRoots: string[]): { sourceRoot: strin
     const sourceValidationErrors = validatePluginSyncPayload(candidate);
     if (sourceValidationErrors.length > 0) {
       errors.push(...sourceValidationErrors.map(error => `${candidate}: ${error}`));
+      continue;
+    }
+
+    if (readPluginPayloadVersion(candidate) !== targetVersion) {
       continue;
     }
 
@@ -2155,16 +2168,27 @@ export function syncInstalledPluginPayload(): {
   const targetRoots = getInstalledOmcPluginRoots()
     .filter(root => existsSync(root) && isCacheInstalledPluginRoot(root));
 
-  if (targetRoots.length === 0) {
-    return { synced: false, errors: [], sourceRoot: null, targetRoots: [] };
+  // A complete cache is never overwritten, even when the marketplace source is another version.
+  const repairRoots = targetRoots.filter(root => validatePluginSyncPayload(root).length > 0);
+  if (repairRoots.length === 0) {
+    return { synced: false, errors: [], sourceRoot: null, targetRoots };
   }
 
-  const sourceResolution = resolveBestPluginSyncSource(targetRoots);
+  // A repaired root takes files only from a source of its own version.
+  const repairVersions = new Set(repairRoots.map(readPluginPayloadVersion));
+  const [repairVersion] = repairVersions;
+  if (repairVersions.size !== 1 || repairVersion === null) {
+    return {
+      synced: false,
+      errors: ['Installed plugin roots have different versions; refusing to repair them from one source'],
+      sourceRoot: null,
+      targetRoots,
+    };
+  }
+
+  const sourceResolution = resolveBestPluginSyncSource(targetRoots, repairVersion);
   const sourceRoot = sourceResolution.sourceRoot;
   if (!sourceRoot) {
-    if (targetRoots.every(root => validatePluginSyncPayload(root).length === 0)) {
-      return { synced: false, errors: [], sourceRoot: null, targetRoots };
-    }
     return {
       synced: false,
       errors: [
@@ -2176,7 +2200,7 @@ export function syncInstalledPluginPayload(): {
     };
   }
 
-  const result = copyPluginSyncPayload(sourceRoot, targetRoots);
+  const result = copyPluginSyncPayload(sourceRoot, repairRoots);
   return { ...result, sourceRoot, targetRoots };
 }
 
