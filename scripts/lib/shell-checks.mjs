@@ -683,17 +683,27 @@ const PAIR_VALUE_WORDS = ['value', 'val'];
 const NON_WORD = /[^\p{L}\p{N}\p{M}_]/u;
 // A key of ASCII letters, digits and underscores only has no escape and no separator: its head is the key itself (a shortcut, same result).
 const ASCII_WORD = /^[A-Za-z0-9_]*$/;
+// The start of the last code point of `text` that ends at `end`, stepping over a surrogate pair.
+function lastCharStart(text, end) {
+  const low = text.charCodeAt(end - 1);
+  if (low >= 0xdc00 && low <= 0xdfff && end > 1 && text.charCodeAt(end - 2) >= 0xd800 && text.charCodeAt(end - 2) <= 0xdbff) return end - 2;
+  return end - 1;
+}
 // A decoded key cut after its last word, in lower case: what follows it (separators, spaces, a line break or tab such as `password\n`)
-// does not count, as in the word rules. One pass from the end of the key.
+// does not count, as in the word rules. One pass from the end of the key, without an array of all its characters.
 function cutHead(text) {
-  const chars = [...text.toLowerCase()];
-  let end = chars.length;
+  const lower = text.toLowerCase();
+  let end = lower.length;
   for (;;) {
-    while (end > 0 && NON_WORD.test(chars[end - 1])) end--;
-    if (end < 2 || chars[end - 2] !== '\\' || !'nrtbf'.includes(chars[end - 1])) break;
+    while (end > 0) {
+      const prev = lastCharStart(lower, end);
+      if (!NON_WORD.test(lower.slice(prev, end))) break;
+      end = prev;
+    }
+    if (end < 2 || lower[end - 2] !== '\\' || !'nrtbf'.includes(lower[end - 1])) break;
     end--;
   }
-  return chars.slice(0, end).join('');
+  return lower.slice(0, end);
 }
 // The heads of a quoted key, in two readings. Every comparison of two keys, of a key and a prefix and of a key and a word reads these
 // forms, so two spellings of the same key (`ns/name`, `ns\/name`, the slash as a `\uXXXX` escape) meet: the first reading is the one
@@ -725,8 +735,8 @@ const pairValue = (d) => {
 };
 const PAIR_FORMS = QUOTE_DEPTHS.map((d) =>
   new RegExp(String.raw`${d}(${stringBody(d)}*)${d}${WS}*:${WS}*(${pairValue(d)})`, 'g'));
-// JSON `\uXXXX` escapes of the name are read first (`DB_PASS\u0057ORD`), with any number of backslashes before the u.
-const decodeUnicode = (text) => text.replace(/(?<!\\)\\+u([0-9a-f]{4})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+// JSON `\uXXXX` escapes of the name are read first (`DB_PASS\u0057ORD`), with any number of backslashes before the u; a text with none is its own reading.
+const decodeUnicode = (text) => (text.includes('\\u') || text.includes('\\U') ? text.replace(/(?<!\\)\\+u([0-9a-f]{4})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16))) : text);
 // The one reading of a quoted key, whatever escapes spell it: the short escapes of a JSON string (`\\`, `\"`, `\/`, `\b`, `\f`, `\n`, `\r`,
 // `\t`) are decoded left to right, once for the string of the key and once more for each level of serialization the text went through
 // (the depth of the quote that delimits it), so `\\name` is a backslash and `name`, not a line break and `ame`. Then a `\uXXXX` after any
@@ -741,10 +751,22 @@ function decodeKey(key, depth = 0) {
 }
 const SECRET_PAIR_NAME = new RegExp(String.raw`${ENGLISH_KEYWORDS}|${localNames(false)}|^securestring$`, 'i');
 const secretPairName = (name) => SECRET_PAIR_NAME.test(decodeUnicode(name));
+// The last word of a head (the part after its last non-word code point), or '' when it ends in a non-word one: what a split on
+// NON_WORD and pop takes, read from the end without splitting the whole key.
+function lastWord(text) {
+  const end = text.length;
+  let start = end;
+  while (start > 0) {
+    const prev = lastCharStart(text, start);
+    if (NON_WORD.test(text.slice(prev, start))) return text.slice(start, end);
+    start = prev;
+  }
+  return text.slice(0, end);
+}
 // A quoted key read whole: decoded, it is classified by the word it ends in (the part the word rules read before a separator), so
 // punctuation, spaces and escapes in front of that word do not change the result. A key that is one plain word is classified too: the
 // word rules read it only where nothing but a quote stands between it and its separator (not in a serialized string).
-const keyNamesSecret = (head) => SECRET_PAIR_NAME.test(ASCII_WORD.test(head) ? head : head.split(/[^\p{L}\p{N}\p{M}_]+/u).pop());
+const keyNamesSecret = (head) => SECRET_PAIR_NAME.test(ASCII_WORD.test(head) ? head : lastWord(head));
 
 // The text of a quoted value without its quotes and without the backslashes of an escaped closing quote.
 function unquoted(value, quote) {
