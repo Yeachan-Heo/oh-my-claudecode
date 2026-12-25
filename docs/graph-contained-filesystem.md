@@ -34,10 +34,11 @@ over HTTPS and verifies their SHA-256 before compiling. Outputs are
 dependency, runtime compilation, or runtime download is added.
 
 The graph CI job tests the actual macOS/Linux filesystems and a packed CLI.
-Darwin binaries from that workflow run are included by the Linux package/release
-jobs before creating the archive. Do not commit generated binaries. A local
-Linux build alone does not produce Darwin binaries; assembling a cross-platform
-release requires the same-source Darwin build artifacts.
+Darwin binaries are not in the git tree, so a plugin installed from the marketplace
+has none. Do not commit generated binaries. On macOS, `omc setup` builds a missing
+addon by running `scripts/postinstall-contained-fs.mjs`, the script npm runs after
+install; when the build fails, that script prints the build command and setup goes on.
+A local Linux build alone does not produce Darwin binaries.
 
 If the native backend is absent or cannot load, graph commands fail before
 creating persistence state. Other commands do not require loading the addon.

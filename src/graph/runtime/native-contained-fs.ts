@@ -24,6 +24,9 @@ export interface NativeContainedFs {
   processStartTime(pid: number): { seconds: number; microseconds: number } | null;
 }
 
+/** Repair command for a missing addon. `omc setup` runs this script; a refused graph run prints the same command. */
+export const CONTAINED_FS_REPAIR_COMMAND = "node scripts/postinstall-contained-fs.mjs";
+
 let loaded: NativeContainedFs | undefined;
 
 /** Resolve from this installed module, including the bridge CJS import.meta polyfill. */
@@ -40,7 +43,7 @@ export function getNativeContainedFs(): NativeContainedFs {
           loaded = createRequire(import.meta.url)(binary) as NativeContainedFs;
           return loaded;
         } catch (cause) {
-          throw new Error(`The contained filesystem backend is unavailable at ${binary}. Build it with node scripts/build-contained-fs.mjs (from the installed package directory) before running graph or team commands.`, { cause });
+          throw new Error(`The contained filesystem backend is unavailable at ${binary}. Repair it with ${CONTAINED_FS_REPAIR_COMMAND} (from the installed package directory; omc setup runs the same script) before running graph or team commands.`, { cause });
         }
       }
     }
