@@ -2693,4 +2693,39 @@ describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', ()
     expect(result.code).toBe(0);
     expect(snapshots(repo)).toHaveLength(2);
   });
+
+  it('keeps the ignored files of a git clean read behind a here-string', async () => {
+    const repo = dirtyRepo();
+    writeFileSync(join(repo, '.gitignore'), 'ignored.log\n');
+    writeFileSync(join(repo, 'ignored.log'), 'ignored\n');
+
+    const result = await runHook("bash <<< 'git clean -fdx'", { OMC_GIT_GUARDRAILS: '0', ...preserve }, repo);
+
+    expect(result.code).toBe(0);
+    expect(snapshots(repo).some((name) => readFileSync(join(repo, '.git', 'omc-preserve', name, 'manifest.json'), 'utf8').includes('ignored.log'))).toBe(true);
+  });
+
+  it('refuses under require a -C value that holds a substitution', async () => {
+    const repo = dirtyRepo();
+    const result = await runHook(`git -C "${repo}/a$(echo 2)" reset --hard`, { OMC_PRESERVE_DIRTY: 'require' }, repo);
+
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('target-unknown');
+  });
+
+  it('keeps a snapshot of the working directory for a clean whose -C value holds a substitution', async () => {
+    const repo = dirtyRepo();
+    const result = await runHook('git -C "$(pwd)/sub" clean -fd', preserve, repo);
+
+    expect(result.code).toBe(0);
+    expect(snapshots(repo)).toHaveLength(1);
+  });
+
+  it('refuses a branch overwrite whose alias name holds a substitution', async () => {
+    const repo = dirtyRepo();
+    git(repo, ['branch', 'nowa']);
+    const result = await runHook('git -c alias.b=branch b -f "now$(echo a)"', { OMC_GIT_GUARDRAILS: '1' }, repo);
+
+    expect(result.code).toBe(2);
+  });
 });

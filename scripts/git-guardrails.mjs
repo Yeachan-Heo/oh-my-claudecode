@@ -994,13 +994,22 @@ function expandGitAliases(tokens, assigned, depth = 0) {
   const aliases = aliasValues(invocation, assigned);
   const values = aliases.get(invocation.subcommand.toLowerCase());
   if (values === undefined) return [tokens];
+  if (substitutedWords.get(tokens)?.has(invocation.index)) return [tokens, unknownAlias(tokens, invocation)]; // not the name the shell runs
   // git reads one value per alias name. Several values, which the command gives in more than one place, are not read: each of them would branch the chain.
   if (values.length > 1) return [tokens, unknownAlias(tokens, invocation)];
   return [tokens, ...expandAliasValue(tokens, invocation, values[0], aliases, assigned, depth)];
 }
 
 // The words of a git command with the mark of a refused alias in place of its subcommand (gitInvocation refuses them).
-const unknownAlias = (tokens, invocation) => [...tokens.slice(0, invocation.index), GIT_ALIAS_UNKNOWN, ...tokens.slice(invocation.index + 1)];
+const unknownAlias = (tokens, invocation) => spliceWords(tokens, invocation.index, [GIT_ALIAS_UNKNOWN]);
+
+// The words of tokens with the word at index replaced by words; the substitution marks of the other words move with them.
+function spliceWords(tokens, index, words) {
+  const spliced = [...tokens.slice(0, index), ...words, ...tokens.slice(index + 1)];
+  const marks = substitutedWords.get(tokens);
+  if (marks) substitutedWords.set(spliced, new Set([...marks].filter((at) => at !== index).map((at) => (at < index ? at : at - 1 + words.length))));
+  return spliced;
+}
 
 // The commands one value of an alias runs. A value git splits into words replaces the subcommand, and the words after it stay. A '!' value is a shell
 // text run with the words after the alias as its arguments: git passes its config on to the commands it runs, so every alias the command defines is
@@ -1018,7 +1027,7 @@ function expandAliasValue(tokens, invocation, value, aliases, assigned, depth) {
   }
   const words = splitAliasValue(value);
   if (words === null) return [unknownAlias(tokens, invocation)];
-  return expandGitAliases([...tokens.slice(0, invocation.index), ...words, ...tokens.slice(invocation.index + 1)], assigned, depth + 1);
+  return expandGitAliases(spliceWords(tokens, invocation.index, words), assigned, depth + 1);
 }
 
 // The label of a git command read where a scanning wrapper finds it (scanLabel): the words as they stand, then each alias expansion, and the shell
@@ -1026,11 +1035,11 @@ function expandAliasValue(tokens, invocation, value, aliases, assigned, depth) {
 // The '!' alias texts being read, one inside another: a text that runs its alias again is read one level deeper. Past GIT_ALIAS_DEPTH levels the chain
 // is refused.
 let aliasTextDepth = 0;
-function aliasTextLabel(text, seen, assigned, scan = null) {
+function aliasTextLabel(text, seen, assigned) {
   if (aliasTextDepth >= GIT_ALIAS_DEPTH) return ALIAS_LABEL;
   aliasTextDepth += 1;
   try {
-    return textLabel(text, seen, assigned, scan);
+    return textLabel(text, seen, assigned);
   } finally {
     aliasTextDepth -= 1;
   }
@@ -1199,11 +1208,11 @@ function parallelLabel(tokens, from) {
 }
 
 // The label of a shell text read by a wrapper or a shell: the input decides it, an undecoded word cannot be read again, or it is read.
-function textLabel(text, seen, inherited, scan = null) {
+function textLabel(text, seen, inherited) {
   if (text.includes(OVERSIZED)) return OVERSIZED_LABEL;
   if (text.includes(INPUT_TEXT)) return INPUT_LABEL;
   if (text.includes(UNDECODED)) return UNDECODED_LABEL;
-  return parsedDestructiveLabel(text, seen, inherited, false, scan);
+  return parsedDestructiveLabel(text, seen, inherited);
 }
 
 function shellLabel(tokens, inherited = new Map()) {
@@ -1617,6 +1626,16 @@ function appendAll(target, source) {
   for (const item of source) target.push(item);
 }
 
+// The texts a shell runs that the splitter does not read: a here-string, or the text an echo or printf pipes to a shell (not here-document bodies).
+function fedTexts(source, tokens) {
+  const texts = [];
+  for (const pipeline of pipelinesOf(source, tokens)) {
+    const fed = [...hereStringTexts(source, pipeline), ...pipedEchoTexts(source, pipeline)];
+    if (fed.length > 0 && pipelineShells(source, pipeline).length > 0) appendAll(texts, fed);
+  }
+  return texts;
+}
+
 // The splitter above stays the first detector. The shared parser (scripts/lib/shell-parse.mjs) is the second one and
 // feeds the same destructiveLabel check. A command the splitter misses (a redirection glued to a word, a redirection
 // before the command word, an ANSI-C word, a substitution after an apostrophe in an unquoted here-document body, a
@@ -1644,10 +1663,12 @@ function destructiveCommandTargets(command, cwd) {
     const grouped = /[()|]/.test(command);
     let location = { dir: cwd, uncertain: false };
     let oversized = false;
+    for (const text of fedTexts(command, parsed.tokens)) {
+      activeBudget.remaining -= text.length;
+      if (activeBudget.remaining < 0) oversized = true;
+      else appendAll(commands, shellCommands(text));
+    }
     const targets = [];
-    // The destructive commands the first detector found, by label, nested texts included: the second detector reads the same commands, so it passes
-    // over as many occurrences of a label as the first one found, and reports the rest.
-    const skip = new Map();
     for (let index = 0; index < commands.length; index += 1) {
       const own = ownAssigned(commands[index], assigned);
       for (const tokens of expandGitAliases(commands[index], own)) {
@@ -1661,7 +1682,6 @@ function destructiveCommandTargets(command, cwd) {
         // A hook-bypass label is decided by the second detector alone (parsedDestructiveLabel, the fallback below). The splitter may cut a commit
         // message at an apostrophe, so the search goes on: a destructive command later in the same line still blocks.
         if (label && !HOOK_LABELS.has(label)) {
-          skip.set(label, (skip.get(label) ?? 0) + 1);
           targets.push(
             index < topLevel
               ? destructiveTarget(label, tokens, location)
@@ -1673,21 +1693,11 @@ function destructiveCommandTargets(command, cwd) {
       if (index < topLevel) location = moveLocation(location, commands[index], grouped);
     }
     if (targets.length === 0 && oversized) return [{ label: OVERSIZED_LABEL, dir: location.dir, gitArgs: null, targetUncertain: true }];
-    activeBudget = freshBudget();
-    // The second detector starts from the variables of the whole command, here-document lines included, as the first one reads them. A nested body
-    // is read once for each set of variables it inherits, and each reading is charged to the text budget (see parsedDestructiveLabel).
-    // Every label the second detector finds that the first one did not is one more target of the line: a here-string or a pipe into a shell
-    // can hold a destructive command beside one the first detector reads.
-    for (;;) {
-      // Each reading starts from a copy of the counts: the occurrences it passes over are used up in it, and the texts it reads share them.
-      const scan = { skip: new Map(skip), found: false };
-      const label = parsedDestructiveLabel(command, new Set(), assigned, true, scan);
-      if (label === null) break;
-      targets.push({ label, dir: cwd, gitArgs: null, targetUncertain: true });
-      // A label that is not a command of the text (a shell text too large, an input, an undecoded text) has no occurrence to pass over: the search ends
-      // with it. The budget of the texts keeps the search finite.
-      if (!scan.found) break;
-      skip.set(label, (skip.get(label) ?? 0) + 1);
+    // The second detector reads the command line as text, and only when the splitter found no target: it gives one target, the first label it finds.
+    if (targets.length === 0) {
+      activeBudget = freshBudget();
+      const label = parsedDestructiveLabel(command, new Set(), assigned, true);
+      if (label) targets.push({ label, dir: cwd, gitArgs: null, targetUncertain: true });
     }
     return targets;
   } finally {
@@ -1734,6 +1744,8 @@ function destructiveTarget(label, tokens, location) {
   // A push and a branch deletion read the repository, not the work tree, so --work-tree leaves their target certain (see gitInvocation).
   if (invocation.workTree === true && WORK_TREE_LABELS.has(label)) uncertain = true;
   if (setsGitLocation(tokens, command)) uncertain = true;
+  // A substitution in a word before the subcommand (the value of -C) makes the directory unknown; an assignment before git does not count.
+  if ([...(substitutedWords.get(tokens) ?? [])].some((at) => at < invocation.index && !isAssignment(tokens[at]))) uncertain = true;
   // A branch name that holds a substitution (git branch -f "ma$(x)") is not the literal word the splitter keeps: the branch it names is uncertain.
   if (label === LABELS.branchOverwrite) {
     const name = overwrittenBranchIndex(invocation.args);
@@ -2771,18 +2783,8 @@ function listBodies(source, lists, docAt) {
   return bodies;
 }
 
-// Whether the scan passes over one occurrence of the label: the first detector counted it (scan.skip), and it is used up here.
-function passOver(scan, label) {
-  const left = scan.skip.get(label) ?? 0;
-  if (left === 0) return false;
-  scan.skip.set(label, left - 1);
-  return true;
-}
-
 // topLevel: the command is the command line itself (see destructiveLabel): its pushes may be exempt under the team PR flow.
-// scan (destructiveCommandTargets): skip, the occurrences each label still passes over, and found, set when the label returned is a command of the text.
-// Null: nothing is passed over.
-function parsedDestructiveLabel(command, seen = new Set(), inherited = new Map(), topLevel = false, scan = null) {
+function parsedDestructiveLabel(command, seen = new Set(), inherited = new Map(), topLevel = false) {
   // A text is read once for each set of inherited assignments: under other assignments the same text may run another alias.
   const key = JSON.stringify([command, [...inherited]]);
   if (seen.has(key)) return null;
@@ -2798,14 +2800,11 @@ function parsedDestructiveLabel(command, seen = new Set(), inherited = new Map()
     const own = ownAssigned(subcommand, assigned);
     for (const words of expandGitAliases(subcommand, own)) {
       const label = destructiveLabel(words, own, topLevel && words === subcommand);
-      if (label && !(scan && passOver(scan, label))) {
-        if (scan) scan.found = true;
-        return label;
-      }
+      if (label) return label;
       const nestedCommand = shellCommand(words);
       if (nestedCommand !== null) {
         // The text of an alias is read through aliasTextLabel, which counts the depth of the chain.
-        const nestedLabel = words === subcommand ? textLabel(nestedCommand, seen, own, scan) : aliasTextLabel(nestedCommand, seen, own, scan);
+        const nestedLabel = words === subcommand ? textLabel(nestedCommand, seen, own) : aliasTextLabel(nestedCommand, seen, own);
         if (nestedLabel) return nestedLabel;
       }
     }
@@ -2819,7 +2818,7 @@ function parsedDestructiveLabel(command, seen = new Set(), inherited = new Map()
     const child = sourced ? new Map(assigned).set(CONFIG_WRITTEN, ['']) : assigned;
     budget.remaining -= text.length + JSON.stringify([...child]).length;
     if (budget.remaining < 0) return OVERSIZED_LABEL;
-    const label = parsedDestructiveLabel(text, seen, child, false, scan);
+    const label = parsedDestructiveLabel(text, seen, child);
     if (label) return label;
   }
   return null;
