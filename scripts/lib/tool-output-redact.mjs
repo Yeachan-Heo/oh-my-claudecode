@@ -1,5 +1,5 @@
 /**
- * Masking of tool results for the PostToolUse hook (OMC_REDACT_TOOL_OUTPUT=1). The result keeps its shape: a string stays a
+ * Masking of tool results for the PostToolUse hook (on by default; OMC_REDACT_TOOL_OUTPUT=0 turns it off). The result keeps its shape: a string stays a
  * string, an array stays an array and an object keeps its keys and their types. Only the text leaves are masked, with the
  * narrow profile of maskHighConfidenceSecrets.
  *
@@ -14,8 +14,8 @@ import { dirname } from 'node:path';
 import { maskHighConfidenceSecrets, maskPrivateKeys } from './jev-mask.mjs';
 import { maskSecretLiterals } from './secret-mask.mjs';
 
-export const WITHHELD_MARKER = '[output withheld: not scanned]';
 export const REDACT_BUDGET_MS = 3000;
+export const WITHHELD_MARKER = `[output withheld: masking time budget (${REDACT_BUDGET_MS / 1000} s) ran out before this part was scanned]`;
 // Tools whose host rejects a replacement of their result (the shape probe names them). Their result is never replaced; a
 // credential found in it is reported instead.
 export const NO_REPLACE = new Set();
