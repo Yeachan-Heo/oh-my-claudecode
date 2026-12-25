@@ -829,9 +829,9 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, readRules
       // link, ../, an absolute path or an import chain may not lead it there. The refusal names the path and is judged
       // before the seen check, so a file the machine rules already carried cannot hide it. It is not marked seen, so
       // the same file named by a user file is still judged on its own.
+      if (real === userInstructionFile) { seen.add(real); continue; } // the host loads it through the user source; queued again it would duplicate the append
       if (origin === 'repo' && !pathWithin(real, taskDir) && pathWithin(real, configReal) && !(repoInConfig && inRepo(real))) { warnings.push(`instruction file ${file} not carried: it resolves to ${real}, a file of the config directory outside the task working directory, and a file of the repository may not reach it; skipped${chain ? '' : ' (the import text stays as written in the file)'}; move or copy the file into the working directory or inline its text`); continue; }
       if (seen.has(real)) continue;
-      if (real === userInstructionFile) { seen.add(real); continue; } // the host loads it through the user source; queued again it would duplicate the append
       // The resolved path judged before the file is opened at all; every refusal is one line with the
       // path itself, no file content, and the start goes on (an instruction file never refuses the
       // start). The identity of the resolved path is recorded before the judgements: the descriptor
