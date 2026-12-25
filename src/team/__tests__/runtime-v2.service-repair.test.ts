@@ -249,6 +249,37 @@ describe('runtime-v2 committed service reconciliation', () => {
     expect(mergeMocks.startMergeOrchestrator).toHaveBeenCalled();
   });
 
+  it('reports a committed scale-up synced only after the current owner registers the workers', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'service-scale-'));
+    try {
+      const name = 'scaled';
+      const instanceId = '11111111-1111-4111-8111-111111111111';
+      const callerPid = process.pid + 1000;
+      const team = config({
+        name, instance_id: instanceId, lifecycle_state: 'active',
+        runtime_owner_epoch: publishOwnerEpoch(cwd, name, 1),
+        active_scale_up: {
+          instance_id: instanceId, operation_id: 'scale-1', phase: 'committed', pid: callerPid,
+          process_started_at: 'linux:123', state_revision: 2,
+          created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+        },
+      });
+      monitorMocks.readRevisionedTeamConfig.mockResolvedValue({ config: team, stateRevision: 2 });
+      writeFileSync(absPath(cwd, TeamPaths.config(name)), JSON.stringify(team));
+      await expect(reconcileCommittedTeamServices(team, cwd)).resolves.toBe('synced');
+
+      vi.stubGlobal('process', Object.create(process, { pid: { value: callerPid } }));
+      await expect(reconcileCommittedTeamServices(team, cwd)).resolves.toBe('synced');
+      expect(mergeMocks.startMergeOrchestrator).toHaveBeenCalledTimes(1);
+      expect(mergeMocks.registerWorker).toHaveBeenCalledTimes(2);
+      publishOwnerEpoch(cwd, name, 2, { pid: team.runtime_owner_epoch!.pid });
+      await expect(reconcileCommittedTeamServices(team, cwd)).resolves.toBe('repair_required');
+    } finally {
+      vi.unstubAllGlobals();
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
   it('reports repair_required when any committed worker metadata is incomplete', async () => {
     const broken = config();
     broken.workers[1] = { ...broken.workers[1]!, launch_descriptor: undefined };

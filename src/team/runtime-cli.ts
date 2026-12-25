@@ -33,7 +33,7 @@ import { readAndConsumeWorkerLaunchDescriptor, runWorkerLaunchBootstrap } from '
 import { readRevisionedTeamConfig, saveTeamConfigAtRevision } from './monitor.js';
 import { checkOwnerFence, currentProcessStartIdentity, requireOwnerProcessIdentity, type OwnerFence } from './team-owner-epoch.js';
 import { assertTeamInstanceUnderLock, createTeamInstanceBinding, withTeamInstanceLifecycleLock } from './team-instance.js';
-import { runTmuxServerIdentityGuard } from './tmux-session.js';
+import { observeTeamSessionTargetPresence, runTmuxServerIdentityGuard } from './tmux-session.js';
 export { runTmuxServerIdentityGuard } from './tmux-session.js';
 
 hardenWindowsExeSearch();
@@ -425,7 +425,7 @@ export function hasPendingRecoveryAdmissionBeforeDeadline(
   return false;
 }
 
-export async function fenceAllDeadRecoveryExpiry(teamName: string, cwd: string, deadlineAt: number, instanceId: string): Promise<boolean> {
+export async function fenceAllDeadRecoveryExpiry(teamName: string, cwd: string, deadlineAt: number, instanceId: string, expectedRevision?: number): Promise<boolean> {
   const normalized = normalizeRuntimeInstanceId(instanceId);
   if (!normalized) return false;
   const binding = runtimeInstanceBinding(teamName, cwd, normalized);
@@ -436,7 +436,8 @@ export async function fenceAllDeadRecoveryExpiry(teamName: string, cwd: string, 
       return false;
     }
     const current = await readRevisionedTeamConfig(teamName, cwd);
-    if (!current || Date.parse(current.config.all_dead_recovery?.deadline_at ?? '') !== deadlineAt
+    if (!current || (expectedRevision !== undefined && current.stateRevision !== expectedRevision)
+      || Date.parse(current.config.all_dead_recovery?.deadline_at ?? '') !== deadlineAt
       || Date.now() < deadlineAt || current.config.lifecycle_state === 'shutting_down' || current.config.lifecycle_state === 'stopped') return false;
     if (hasPendingRecoveryAdmissionBeforeDeadline(teamName, cwd, deadlineAt, normalized)
       || hasPendingRecoveryIntentBeforeDeadline(teamName, cwd, deadlineAt, normalized)) return false;
@@ -507,6 +508,7 @@ export async function runPersistentRecoveryOwnerLoop(
   const sleep = options.sleep ?? (async ms => { await new Promise(resolve => setTimeout(resolve, ms)); });
   const shutdown = options.shutdown ?? shutdownTeamV2;
   let iteration = 0;
+  let repairReported = false;
   let bootstrapBindingRequired = Boolean(input.bootstrap);
   let bootstrapPending = true;
   while (options.shouldContinue?.(iteration) ?? true) {
@@ -572,7 +574,18 @@ export async function runPersistentRecoveryOwnerLoop(
         await assertTeamInstanceUnderLock(binding);
         // Re-read under the lock: execute() above may have committed a new config.
         const latest = await readRevisionedTeamConfig(input.teamName, input.cwd);
-        await reconcileServices(latest?.config ?? current.config, input.cwd);
+        if (latest?.config.runtime_owner_epoch?.epoch !== fence.epoch
+          || latest.config.runtime_owner_epoch.nonce !== fence.nonce) return;
+        const result = await reconcileServices(latest.config, input.cwd);
+        const scaling = latest.config.active_scale_up?.phase;
+        if (scaling === 'reserved' || scaling === 'effects') return;
+        const repairRequired = latest.config.service_descriptor?.auto_merge_enabled && result === 'repair_required';
+        if (repairRequired && !repairReported) {
+          await appendTeamEvent(input.teamName, {
+            type: 'team_leader_nudge', worker: 'leader-fixed', reason: 'auto_merge_repair_required',
+          }, input.cwd);
+        }
+        repairReported = Boolean(repairRequired);
       });
     } catch (error) {
       process.stderr.write(`[runtime-cli/v2] recovery owner service maintenance failed: ${error}\n`);
@@ -634,11 +647,25 @@ export async function runPersistentRecoveryOwnerLoop(
     }
     if (snapshot) {
       const outstanding = snapshot.tasks.pending + snapshot.tasks.blocked + snapshot.tasks.in_progress > 0;
-      const evidence = classifyAllDeadRecoveryEvidence(refresh, snapshot.workers, outstanding);
       try {
+        let evidence = classifyAllDeadRecoveryEvidence(refresh, snapshot.workers, outstanding);
+        const config = afterIntents.config;
+        if (!outstanding && input.requestId === undefined && config.service_descriptor?.auto_merge_enabled
+          && !config.active_recovery && !config.active_scale_down
+          && (!config.active_scale_up || config.active_scale_up.phase === 'committed')
+          && config.leader_pane_id && config.tmux_server_identity && refresh.allWorkerPaneIdsKnown
+          && panes.length > 0 && panes.length === snapshot.workers.length
+          && snapshot.workers.every(worker => worker.liveness === 'dead' && worker.providerLiveness === 'dead')) {
+          const target = await observeTeamSessionTargetPresence({
+            sessionName: config.tmux_session, sessionMode: 'detached-session',
+            leaderPaneId: config.leader_pane_id, tmuxServerIdentity: config.tmux_server_identity,
+          });
+          if (target.kind === 'absent') evidence = 'all_dead';
+        }
         const grace = await updateAllDeadRecoveryGrace(input.teamName, input.cwd, evidence, Date.now(), expectedInstanceId);
         if (evidence === 'all_dead' && grace.expired && grace.deadlineAt !== null) {
-          await fenceAllDeadRecoveryExpiry(input.teamName, input.cwd, grace.deadlineAt, expectedInstanceId);
+          await fenceAllDeadRecoveryExpiry(input.teamName, input.cwd, grace.deadlineAt, expectedInstanceId,
+            outstanding ? undefined : afterIntents.stateRevision);
         }
       } catch (error) {
         process.stderr.write(`[runtime-cli/v2] recovery owner all-dead maintenance failed: ${error}\n`);

@@ -14,12 +14,14 @@ export interface OwnerFence {
 
 export interface OwnerEpochRecord extends TeamRuntimeOwnerEpoch {
   schema_version: 1;
+  service_owner_started_at?: string;
   heartbeat?: { observed_at: string; detail?: string };
   payload_hash: string;
 }
 
 export interface OwnerEpochInput {
   pid?: number;
+  serviceOwnerStartedAt?: string;
   processStartedAt?: string;
   nonce?: string;
   heartbeat?: OwnerEpochRecord['heartbeat'];
@@ -313,6 +315,7 @@ export function publishOwnerEpoch(cwd: string, teamName: string, epoch: number, 
     nonce,
     pid,
     process_started_at: start,
+    ...(input.serviceOwnerStartedAt ? { service_owner_started_at: input.serviceOwnerStartedAt } : {}),
     created_at: new Date().toISOString(),
     ...(input.heartbeat ? { heartbeat: input.heartbeat } : {}),
   };

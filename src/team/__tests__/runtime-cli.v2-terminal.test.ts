@@ -8,6 +8,8 @@ import { monitorTeamV2, shutdownTeamV2, startTeamV2, type TeamSnapshotV2 } from 
 import { waitForSentinelReadiness } from '../sentinel-gate.js';
 import { absPath, TeamPaths } from '../state-paths.js';
 import { reserveTeamInstance } from '../team-instance.js';
+import { readTeamEvents } from '../events.js';
+import * as tmux from '../tmux-session.js';
 
 vi.mock('../runtime-v2.js', async importOriginal => ({
   ...(await importOriginal<typeof import('../runtime-v2.js')>()),
@@ -58,6 +60,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   if (previousHome === undefined) delete process.env.HOME;
   else process.env.HOME = previousHome;
@@ -184,6 +187,73 @@ describe('runtime-cli v2 terminal decision', () => {
 });
 
 describe('runtime-cli persistent owner bootstrap', () => {
+  async function writeServiceOwner(): Promise<string> {
+    await writeTeam();
+    const path = absPath(cwd, TeamPaths.config(TEAM));
+    writeFileSync(path, JSON.stringify({
+      ...JSON.parse(ownerConfig(1)), active_recovery: undefined,
+      worker_count: 1, workers: [{ name: 'worker-1', index: 1, role: 'executor', assigned_tasks: [], pane_id: '%1' }],
+      leader_pane_id: '%0', tmux_server_identity: { socket_path: '/tmp/test', server_pid: 7, process_started_at: 'linux:7' },
+      service_descriptor: { schema_version: 1, service_generation: 1, service_attempt_id: '1:owner',
+        auto_merge_enabled: true, workspace_root: cwd, leader_branch: 'feature', cadence_policy: 'worker-auto-commit-v1' },
+    }));
+    return path;
+  }
+
+  it('reports a single repair event per outage and reports again after service recovery', async () => {
+    const path = await writeServiceOwner();
+    const config = JSON.parse(readFileSync(path, 'utf8'));
+    writeFileSync(path, JSON.stringify({
+      ...config, active_scale_up: {
+        operation_id: 'adding-worker', phase: 'effects', pid: process.pid, process_started_at: 'linux:1',
+        state_revision: 1, instance_id: INSTANCE_ID, created_at: config.created_at, updated_at: config.created_at,
+      },
+    }));
+    const results = ['repair_required', 'synced', 'repair_required', 'repair_required', 'synced', 'repair_required'] as const;
+    let index = 0;
+    await runPersistentRecoveryOwnerLoop({ teamName: TEAM, cwd, instanceId: INSTANCE_ID }, {
+      reconcileServices: async () => results[index++],
+      monitor: async () => null,
+      verifyFence: () => true,
+      shouldContinue: iteration => iteration < results.length,
+      sleep: async () => {
+        if (index === 1) writeFileSync(path, JSON.stringify({ ...config, state_revision: 2 }));
+      },
+    });
+    expect((await readTeamEvents(TEAM, cwd)).filter(event => event.reason === 'auto_merge_repair_required')).toHaveLength(2);
+  });
+
+  it('drains a completed team only after the session and workers are confirmed gone for the grace period', async () => {
+    const path = await writeServiceOwner();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const observe = vi.spyOn(tmux, 'observeTeamSessionTargetPresence')
+      .mockResolvedValueOnce({ kind: 'owned' })
+      .mockResolvedValueOnce({ kind: 'unknown' })
+      .mockResolvedValue({ kind: 'absent' });
+    const completed = snapshot({ pending: 0, blocked: 0, in_progress: 0, completed: 1, failed: 0 }, 'completed');
+    const shutdown = vi.fn(async () => undefined);
+    const states: string[] = [];
+    const panes = ['alive', 'unknown', 'dead', 'dead', 'dead', 'dead'] as const;
+    let index = 0;
+    await runPersistentRecoveryOwnerLoop({ teamName: TEAM, cwd, instanceId: INSTANCE_ID }, {
+      reconcileServices: async () => 'synced',
+      monitor: async () => ({ ...completed, workers: [{ liveness: panes[index++], providerLiveness: 'dead' }] } as TeamSnapshotV2),
+      shutdown,
+      verifyFence: () => true,
+      shouldContinue: iteration => iteration < panes.length + 1,
+      sleep: async () => {
+        const config = JSON.parse(readFileSync(path, 'utf8'));
+        states.push(config.all_dead_recovery ? 'grace' : config.lifecycle_state);
+        vi.setSystemTime(Date.now() + 300_000);
+      },
+    });
+    expect(states).toEqual(['active', 'active', 'active', 'active', 'grace', 'shutting_down']);
+    expect(observe).toHaveBeenCalledWith(expect.objectContaining({
+      sessionName: `${TEAM}:0`, leaderPaneId: '%0', tmuxServerIdentity: expect.objectContaining({ server_pid: 7 }),
+    }));
+    expect(shutdown).toHaveBeenCalledExactlyOnceWith(TEAM, cwd, { force: true, instanceId: INSTANCE_ID });
+  });
+
   it('reconciles services from the config committed by the bootstrap effect', async () => {
     await reserveTeamInstance({ teamName: TEAM, cwd, instanceId: INSTANCE_ID });
     const configPath = absPath(cwd, TeamPaths.config(TEAM));

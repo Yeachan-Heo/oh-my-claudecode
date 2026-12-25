@@ -1154,12 +1154,32 @@ it('rejects an acknowledgement from the wrong service attempt', async () => {
       workspace_root: cwd, leader_branch: 'feature', auto_merge_enabled: true, cadence_policy: 'worker-auto-commit-v1',
     };
     const child = join(cwd, 'wrong-attempt.cjs');
-    writeFileSync(child, "process.once('message', () => process.send('another-attempt'));");
+    writeFileSync(child, "process.once('message', () => { require('fs').writeSync(2, 'registration failed'); process.send('another-attempt'); });");
     vi.stubEnv('OMC_RUNTIME_CLI_PATH', child);
     await expect(startServiceOwner(config, cwd, {})).rejects.toThrow('service_owner_registration_failed');
     await vi.waitFor(() => expect(isProcessIdentityDead(config.runtime_owner_epoch!)).toBe(true));
+    expect(readFileSync(join(absPath(cwd, TeamPaths.root(config.name)), 'service-owner.log'), 'utf8')).toContain('registration failed');
   } finally {
     vi.unstubAllEnvs();
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+it('allows retry after an abandoned reply while protecting a pending shutdown', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'omc-shutdown-retry-'));
+  try {
+    const teamName = 'recovery-team';
+    const binding = createTeamInstanceBinding({ teamName, cwd, instanceId: INSTANCE_ID });
+    const owner = publishOwnerEpoch(cwd, teamName, 1);
+    const shutdown = vi.fn().mockRejectedValueOnce(new Error('shutdown_gate_blocked'))
+      .mockResolvedValueOnce({ outcome: 'cleaned' });
+    requestOwnerShutdown(binding, owner, {});
+    expect(() => requestOwnerShutdown(binding, owner, {})).toThrow('shutdown_in_progress');
+    await processOwnerShutdown(teamName, cwd, INSTANCE_ID, shutdown, owner);
+    const wait = requestOwnerShutdown(binding, owner, { force: true });
+    await processOwnerShutdown(teamName, cwd, INSTANCE_ID, shutdown, owner);
+    await expect(wait()).resolves.toEqual({ outcome: 'cleaned' });
+  } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
 });

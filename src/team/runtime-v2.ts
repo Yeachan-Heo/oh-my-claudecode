@@ -39,6 +39,7 @@ import {
 import {
   TeamPaths,
   absPath,
+  assertTeamStatePathSafe,
   canonicalTeamStatePath,
   teamStateRoot,
   canonicalTeamCwd,
@@ -586,6 +587,7 @@ const orchestratorByTeam = new Map<
     serviceGeneration?: number;
     serviceAttemptId?: string;
     registeredWorkers: Set<string>;
+    scaleReceipt?: string;
   }
 >();
 
@@ -803,8 +805,31 @@ export async function reconcileCommittedTeamServices(
     config.worktree_mode !== "named"
   )
     return "repair_required";
-  // Pollers can fire between loop iterations, including while recovery is busy.
   const owner = config.runtime_owner_epoch;
+  const scale = config.active_scale_up;
+  const receipt = owner && config.instance_id && scale?.phase === "committed" && scale.instance_id === config.instance_id
+    ? JSON.stringify([config.instance_id, scale.operation_id, owner.epoch, owner.nonce,
+        descriptor.service_generation, descriptor.service_attempt_id])
+    : undefined;
+  const receiptPath = () => join(teamStateRoot(cwd, config.name), "scale-up-services.json");
+  if (receipt && owner && owner.pid !== process.pid && scale?.pid === process.pid && !startupBases) {
+    const path = receiptPath();
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline) {
+      await assertTeamStatePathSafe(cwd, path);
+      const fence = checkOwnerFence(cwd, config.name, owner);
+      if (!fence.ok || fence.record.pid !== owner.pid || fence.record.process_started_at !== owner.process_started_at)
+        return "repair_required";
+      if (await readFile(path, "utf8").catch(() => null) === receipt) {
+        return currentProcessStartIdentity(owner.pid) === owner.process_started_at && await assertLifecycleStillActive()
+          ? "synced"
+          : "repair_required";
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    return "repair_required";
+  }
+  // Pollers can fire between loop iterations, including while recovery is busy.
   const ownsService = owner ? (): boolean => {
     try {
       if (owner.pid !== process.pid || !checkOwnerFence(cwd, config.name, owner).ok) return false;
@@ -930,16 +955,21 @@ export async function reconcileCommittedTeamServices(
           cadenceContextMatches(candidate, context),
         ),
       );
-    return (!ownsService || ownsService()) &&
+    const synced = (!ownsService || ownsService()) &&
       cadenceRemovalsConverged &&
       !staleOrchestratorRemovalFailed &&
       exactCadence &&
       local.registeredWorkers.size === expectedWorkers.size &&
       [...expectedWorkers].every((workerName) =>
         local.registeredWorkers.has(workerName),
-      )
-      ? "synced"
-      : "repair_required";
+      );
+    if (synced && receipt && local.scaleReceipt !== receipt) {
+      const path = receiptPath();
+      await assertTeamStatePathSafe(cwd, path);
+      await writeAtomic(path, receipt);
+      local.scaleReceipt = receipt;
+    }
+    return synced ? "synced" : "repair_required";
   } catch {
     return "repair_required";
   }
@@ -10669,6 +10699,8 @@ export async function cleanupStaleReservations(
 // shutdownTeam — graceful shutdown with gate, ack, force kill
 // ---------------------------------------------------------------------------
 
+const activeShutdownNonces = new Set<string>();
+
 /**
  * Graceful team shutdown:
  * 1. Shutdown gate check (unless force)
@@ -10681,6 +10713,21 @@ export async function shutdownTeamV2(
   teamName: string,
   cwd: string,
   options: ShutdownOptionsV2 = {},
+): Promise<ShutdownTeamV2Result> {
+  const nonce = randomUUID();
+  activeShutdownNonces.add(nonce);
+  try {
+    return await runShutdownTeamV2(teamName, cwd, options, nonce);
+  } finally {
+    activeShutdownNonces.delete(nonce);
+  }
+}
+
+async function runShutdownTeamV2(
+  teamName: string,
+  cwd: string,
+  options: ShutdownOptionsV2,
+  ownedShutdownNonce: string,
 ): Promise<ShutdownTeamV2Result> {
   const logEventFailure = createSwallowedErrorLogger(
     "team.runtime-v2.shutdownTeamV2 appendTeamEvent failed",
@@ -10780,7 +10827,6 @@ export async function shutdownTeamV2(
       `shutdown_gate_blocked:pending=${gate.pending},blocked=${gate.blocked},in_progress=${gate.in_progress},failed=${gate.failed}`,
     );
   };
-  let ownedShutdownNonce: string | null = null;
   let instance!: TeamInstanceBinding;
   const admission = await withTeamInstanceLifecycleLock(
     cwd,
@@ -10828,7 +10874,10 @@ export async function shutdownTeamV2(
         const record = requireOwnerFence(cwd, sanitized, owner);
         requireOwnerProcessIdentity(record, owner.pid, owner.process_started_at);
         if (owner.pid !== process.pid) {
-          return requestOwnerShutdown(boundInstance, owner, options);
+          const retryLocally = record.service_owner_started_at
+            ? () => shutdownTeamV2(sanitized, cwd, { ...options, instanceId: boundInstance.instance_id })
+            : undefined;
+          return requestOwnerShutdown(boundInstance, owner, options, retryLocally);
         }
         requireOwnerProcessIdentity(record);
       }
@@ -10880,17 +10929,16 @@ export async function shutdownTeamV2(
           pid: attempt.pid,
           process_started_at: attempt.process_started_at,
         });
-        // Allow the exact same owner to adopt/resume their own all-dead-expiry
-        // attempt (same pid + start identity). This handles the case where the
-        // expiry and shutdown run in the same process. Also allow adoption when
-        // the owner is dead. Reject all other live owners.
         const isSameOwner =
           attempt.pid === process.pid &&
           attempt.process_started_at === currentProcessStartIdentity();
-        if (!ownerIsDead && !isAllDeadExpiry) {
-          throw new Error("shutdown_in_progress");
-        }
-        if (isAllDeadExpiry && !ownerIsDead && !isSameOwner) {
+        const settledOwnerAttempt =
+          current.config.service_descriptor?.auto_merge_enabled &&
+          owner?.pid === process.pid &&
+          owner.process_started_at === attempt.process_started_at &&
+          attempt.state_revision === current.config.state_revision &&
+          !activeShutdownNonces.has(attempt.nonce);
+        if (!ownerIsDead && !(isSameOwner && (isAllDeadExpiry || settledOwnerAttempt))) {
           throw new Error("shutdown_in_progress");
         }
       } else if (current.config.lifecycle_state !== "stopped") {
@@ -10899,7 +10947,6 @@ export async function shutdownTeamV2(
       const processStartedAt = currentProcessStartIdentity();
       if (!processStartedAt)
         throw new Error("process_start_identity_unavailable");
-      ownedShutdownNonce = randomUUID();
       const nextRevision = current.stateRevision + 1;
       const next = {
         ...current.config,
