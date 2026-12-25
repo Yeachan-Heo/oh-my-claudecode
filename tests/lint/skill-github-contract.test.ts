@@ -36,7 +36,7 @@ describe('issue-create skill contract', () => {
   });
 
   it('asks the user to agree to the draft before gh issue create runs', () => {
-    const create = text.lastIndexOf('gh issue create --title');
+    const create = text.lastIndexOf('gh issue create --repo "<repo>" --title');
     const gate = text.indexOf('**Show and wait.**');
     expect(create).toBeGreaterThan(0);
     expect(gate).toBeGreaterThan(0);

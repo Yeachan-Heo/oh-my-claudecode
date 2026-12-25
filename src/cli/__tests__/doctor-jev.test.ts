@@ -453,10 +453,10 @@ describe('diagnoseJev', () => {
       status: 'warn',
       message: 'no point is enabled: set OMC_JEV or OMC_JEV_PROFILE (a key alone sends nothing); ignored, unknown points: skill-trigger',
     });
-    const one = await diagnoseJev(envFor({ ...env, OMC_JEV: 'content-rule-judge,learner-extraction' }), fetchFn);
+    const one = await diagnoseJev(envFor({ ...env, OMC_JEV: 'content-rule-judge,task-size' }), fetchFn);
     expect(checkOf(one, 'points')).toMatchObject({
       status: 'ok',
-      message: '1 enabled (0 active, 1 shadow); ignored, unknown points: learner-extraction',
+      message: '1 enabled (0 active, 1 shadow); ignored, unknown points: task-size',
     });
   });
 

@@ -21,7 +21,7 @@
  * share one literal between their variants; paths with extra sets
  * (loop-continuation) carry their own.
  *
- * Statuses (`experimental | retired`) and the calibration
+ * Statuses (`experimental | opt-in-evidenced | retired`) and the calibration
  * model version are recorded per point; the calibration model is "not
  * recorded" everywhere until a measurement pins it (measurements so far ran on
  * the `jev-latest` alias without logging the served version).
@@ -48,6 +48,7 @@ export const DEFAULT_EXCERPT_CHARS = 200;
 export const POINT_DEFAULT_EXCERPT_CHARS = {
   'model-routing': 12000,
   intent: 1000,
+  'learner-extraction': 2000,
   'loop-continuation': 2000,
   'content-rule-judge': 2000,
 };
@@ -62,6 +63,7 @@ export const POINT_PRIORITY = {
   'loop-continuation': 'high',
   'ralph-verdict': 'high',
   intent: 'medium',
+  'learner-extraction': 'low',
   'simplifier-trigger': 'low',
   'context-pruning': 'low',
   'content-rule-judge': 'medium',
@@ -193,6 +195,17 @@ const VERDICT_QUESTIONS = {
   },
 };
 
+const LEARNER_EXTRACTION_QUESTIONS = {
+  extractable_moment: {
+    type: 'noul',
+    instructions: 'Does this assistant message contain an extractable memory-worthy moment?',
+    criteria: {
+      true: 'Contains a reusable pattern, decision, or correction worth persisting',
+      false: 'Routine work with nothing worth extracting',
+    },
+  },
+};
+
 const SIMPLIFIER_TRIGGER_QUESTIONS = {
   simplification_worthy: {
     type: 'noul',
@@ -278,6 +291,18 @@ export const JEV_POINTS = {
       ts: { questionSets: [VERDICT_QUESTIONS] },
     },
   },
+  'learner-extraction': {
+    status: 'opt-in-evidenced',
+    calibrationModel: 'not recorded',
+    blocking: false,
+    event: 'Stop',
+    hook: 'learner',
+    summary: 'Does this assistant message contain an extractable memory-worthy moment?',
+    variants: {
+      ts: { questionSets: [LEARNER_EXTRACTION_QUESTIONS] },
+      script: { questionSets: [LEARNER_EXTRACTION_QUESTIONS] },
+    },
+  },
   'simplifier-trigger': {
     status: 'experimental',
     calibrationModel: 'not recorded',
@@ -336,15 +361,19 @@ export const JEV_POINT_NAMES = Object.keys(JEV_POINTS);
  * The OMC_JEV_PROFILE names. A profile opts a set of points in, in shadow
  * only: no profile enables active, a named-only point or a retired point.
  */
-export const JEV_PROFILE_NAMES = ['all-shadow'];
+export const JEV_PROFILE_NAMES = ['evidenced', 'all-shadow'];
 
 /**
  * The points a profile opts in, in registry order; undefined for a name that is
  * not a profile. The sets come from the point statuses, so a point joins or
  * leaves a profile by its status alone:
+ * - evidenced: the points whose status is opt-in-evidenced;
  * - all-shadow: every point except the named-only ones and the retired ones.
  */
 export function profilePoints(profile) {
+  if (profile === 'evidenced') {
+    return JEV_POINT_NAMES.filter((name) => JEV_POINTS[name].status === 'opt-in-evidenced');
+  }
   if (profile === 'all-shadow') {
     return JEV_POINT_NAMES.filter((name) => !NAMED_ONLY_POINTS.includes(name) && JEV_POINTS[name].status !== 'retired');
   }

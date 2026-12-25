@@ -268,7 +268,7 @@ describe('point:shadow: a named shadow entry wins over all:active; the last entr
     ['all:active,content-rule-judge', { 'content-rule-judge': 'active', 'model-routing': 'active' }],
     ['all:active,content-rule-judge:abc', { 'content-rule-judge': 'active' }],
     ['all:active,simplifier-trigger:shadow,simplifier-trigger:active,content-rule-judge:active,content-rule-judge:shadow', { 'simplifier-trigger': 'active', 'content-rule-judge': 'shadow', 'model-routing': 'active' }],
-    ['simplifier-trigger:shadow,content-rule-judge:shadow,model-routing:active', { 'simplifier-trigger': 'shadow', 'content-rule-judge': 'shadow', 'model-routing': 'active', 'loop-continuation': 'off' }],
+    ['learner-extraction:shadow,content-rule-judge:shadow,model-routing:active', { 'learner-extraction': 'shadow', 'content-rule-judge': 'shadow', 'model-routing': 'active', 'loop-continuation': 'off' }],
     ...['intent', 'intent:active', 'intent:shadow', 'all:active,intent', 'all:active,intent:abc', 'intent:off,intent:active', 'intent:off,intent', 'all:active,intent:shadow,intent:active', 'all:active,intent:active,intent:shadow'].map(value => [value, { intent: 'off' }]),
   ])('OMC_JEV=%s, in both readings', (omcJev, expected) => {
     for (const extra of [{}, STRICT]) {
@@ -332,15 +332,18 @@ describe('excerpt limit parity with the TS config contract', () => {
     [{ OMC_JEV_EXCERPT_CHARS: '512' }, 'model-routing'],
     [{ OMC_JEV_EXCERPT_CHARS: '512' }, 'simplifier-trigger'],
     [{ OMC_JEV_EXCERPT_CHARS: '512' }, 'intent'],
+    [{ OMC_JEV_EXCERPT_CHARS: '512' }, 'learner-extraction'],
     [{ OMC_JEV_EXCERPT_CHARS: '512' }, 'content-rule-judge'],
     [{ OMC_JEV_EXCERPT_CHARS: '512' }, 'ralph-verdict'],
     [{}, 'intent'],
+    [{}, 'learner-extraction'],
     [{}, 'content-rule-judge'],
     [{ OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING: '12000' }, 'model-routing'],
     [{ OMC_JEV_EXCERPT_CHARS: '512', OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING: '12000' }, 'model-routing'],
     [{ OMC_JEV_EXCERPT_CHARS: '512', OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING: '12000' }, 'ralph-verdict'],
     [{ OMC_JEV_EXCERPT_CHARS_SIMPLIFIER_TRIGGER: '300' }, 'simplifier-trigger'],
     [{ OMC_JEV_EXCERPT_CHARS: '512', OMC_JEV_EXCERPT_CHARS_CONTENT_RULE_JUDGE: '300' }, 'content-rule-judge'],
+    [{ OMC_JEV_EXCERPT_CHARS: '512', OMC_JEV_EXCERPT_CHARS_LEARNER_EXTRACTION: '300' }, 'learner-extraction'],
     [{ OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING: '1e3' }, 'model-routing'],
     [{ OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING: '0' }, 'model-routing'],
     [{ OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING: ' 80 ' }, 'model-routing'],
@@ -392,11 +395,11 @@ describe('parseJevEnv plan mode (OMC_JEV_PLAN_MODE)', () => {
 describe('OMC_JEV_PROFILE: the script channel and the TS channel agree on every point', () => {
   // Every registered point: a point a later change adds joins the matrix without an edit here.
   const POINTS = JEV_POINT_NAMES;
-  const ALL_SHADOW = ['loop-continuation', 'model-routing', 'context-pruning', 'ralph-verdict', 'simplifier-trigger', 'content-rule-judge'];
-  const PROFILES = [undefined, '', 'all-shadow', 'minimal', 'off'];
+  const ALL_SHADOW = ['loop-continuation', 'model-routing', 'context-pruning', 'ralph-verdict', 'learner-extraction', 'simplifier-trigger', 'content-rule-judge'];
+  const PROFILES = [undefined, '', 'evidenced', 'all-shadow', 'minimal', 'off'];
   const OMC_JEV_VALUES = [
-    undefined, '', 'off', 'all', 'all:active', 'all:off', 'intent:active', 'simplifier-trigger:off', 'simplifier-trigger:active',
-    'compaction:active', 'session-routing:shadow', 'all:active,simplifier-trigger:off', 'all:off,content-rule-judge:active', 'simplifier-trigger:shadow,all:active',
+    undefined, '', 'off', 'all', 'all:active', 'all:off', 'intent:active', 'learner-extraction:off', 'learner-extraction:active',
+    'compaction:active', 'session-routing:shadow', 'all:active,learner-extraction:off', 'all:off,content-rule-judge:active', 'simplifier-trigger:shadow,all:active',
   ];
 
   /** One environment: the key and the log directory are set; the profile and OMC_JEV only when given. Quiet, so the unknown-profile line stays out of the output. */
@@ -421,13 +424,16 @@ describe('OMC_JEV_PROFILE: the script channel and the TS channel agree on every 
 
   it('each profile opts in exactly its points, in shadow, on the script channel', () => {
     const statesOf = (profile) => Object.fromEntries(POINTS.map((point) => [point, parseJevEnv(point, profileEnv(profile, undefined))]));
+    expect(statesOf('evidenced')).toEqual(Object.fromEntries(POINTS.map((point) => [point, point === 'learner-extraction' ? 'shadow' : 'off'])));
     expect(statesOf('all-shadow')).toEqual(Object.fromEntries(POINTS.map((point) => [point, ALL_SHADOW.includes(point) ? 'shadow' : 'off'])));
   });
 
   it('no profile alone gives active, named-only or retired points any state but off', () => {
-    expect(POINTS.map((point) => parseJevEnv(point, profileEnv('all-shadow', undefined)))).not.toContain('active');
-    for (const point of ['compaction', 'delegation', 'session-routing', 'intent']) {
-      expect(parseJevEnv(point, profileEnv('all-shadow', undefined)), point).toBe('off');
+    for (const profile of ['evidenced', 'all-shadow']) {
+      expect(POINTS.map((point) => parseJevEnv(point, profileEnv(profile, undefined)))).not.toContain('active');
+      for (const point of ['compaction', 'delegation', 'session-routing', 'intent']) {
+        expect(parseJevEnv(point, profileEnv(profile, undefined)), `${profile} ${point}`).toBe('off');
+      }
     }
   });
 
@@ -442,7 +448,7 @@ describe('OMC_JEV_PROFILE: the script channel and the TS channel agree on every 
     expect(POINTS.map((point) => parseJevEnv(point, loopbackEnv('all-shadow', 'off')))).toEqual(POINTS.map(() => 'off'));
   });
 
-  it.each(PROFILES.flatMap((profile) => [undefined, 'all:active', 'off', 'simplifier-trigger:off'].map((omcJev) => [profile, omcJev])))(
+  it.each(PROFILES.flatMap((profile) => [undefined, 'all:active', 'off', 'learner-extraction:off'].map((omcJev) => [profile, omcJev])))(
     'a literal loopback endpoint with no key: profile %j with OMC_JEV %j gives the same state for every point on both channels',
     (profile, omcJev) => {
       const env = { ...profileEnv(profile, omcJev), TYPESAFE_API_KEY: undefined, OMC_JEV_ENDPOINT: 'http://127.0.0.1:9/v1/systemone' };
@@ -492,7 +498,7 @@ describe('OMC_JEV_PROFILE: the script channel and the TS channel agree on every 
       env: { ...process.env, TYPESAFE_API_KEY: 'test-key', OMC_JEV: '', OMC_JEV_PROFILE: profile, OMC_JEV_QUIET: '' },
       encoding: 'utf8',
     });
-    expect(run.stderr.split('\n').filter((line) => line.includes('OMC_JEV_PROFILE'))).toEqual(['[jev] OMC_JEV_PROFILE is not a known profile (all-shadow): ignored']);
+    expect(run.stderr.split('\n').filter((line) => line.includes('OMC_JEV_PROFILE'))).toEqual(['[jev] OMC_JEV_PROFILE is not a known profile (evidenced, all-shadow): ignored']);
     expect(run.stdout + run.stderr).not.toContain('test-key');
   });
 });
@@ -739,6 +745,7 @@ describe('resolveRequest', () => {
   });
 
   it.each([
+    ['learner-extraction', 2000, 'OMC_JEV_EXCERPT_CHARS_LEARNER_EXTRACTION'],
     ['content-rule-judge', 2000, 'OMC_JEV_EXCERPT_CHARS_CONTENT_RULE_JUDGE'],
   ])('%s sends up to %i characters of state by default, ignores OMC_JEV_EXCERPT_CHARS and obeys %s', async (point, limit, variable) => {
     const bodies = [];

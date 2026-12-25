@@ -15,6 +15,7 @@ const ENV_KEYS = [
   'OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING',
   'OMC_JEV_EXCERPT_CHARS_LOOP_CONTINUATION',
   'OMC_JEV_EXCERPT_CHARS_INTENT',
+  'OMC_JEV_EXCERPT_CHARS_LEARNER_EXTRACTION',
   'OMC_JEV_EXCERPT_CHARS_CONTENT_RULE_JUDGE',
   'OMC_JEV_LOG_DIR',
   'OMC_JEV_ENDPOINT',
@@ -87,7 +88,7 @@ describe('OMC_JEV_PROFILE with a value that names no known profile', () => {
     const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
     expect((await judge()).mode).toBe('off');
     expect((await judge()).mode).toBe('off');
-    expect(warningsOf(spy)).toEqual([['[jev] OMC_JEV_PROFILE is not a known profile (all-shadow): ignored']]);
+    expect(warningsOf(spy)).toEqual([['[jev] OMC_JEV_PROFILE is not a known profile (evidenced, all-shadow): ignored']]);
   });
 
   it.each([
@@ -97,7 +98,7 @@ describe('OMC_JEV_PROFILE with a value that names no known profile', () => {
     process.env.OMC_JEV_PROFILE = profile;
     const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
     await judge();
-    expect(warningsOf(spy)).toEqual([['[jev] OMC_JEV_PROFILE is not a known profile (all-shadow): ignored']]);
+    expect(warningsOf(spy)).toEqual([['[jev] OMC_JEV_PROFILE is not a known profile (evidenced, all-shadow): ignored']]);
     expect(spy.mock.calls.map((call) => String(call[0])).join('\n')).not.toContain('test-key');
   });
 
@@ -114,9 +115,7 @@ describe('OMC_JEV_PROFILE with a value that names no known profile', () => {
   });
 
   it('prints nothing for a known profile', async () => {
-    process.env.OMC_JEV_PROFILE = 'all-shadow';
-    // The profile opts model-routing in; switched off so that judge() sends no request.
-    process.env.OMC_JEV = 'model-routing:off';
+    process.env.OMC_JEV_PROFILE = 'evidenced';
     const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
     await judge();
     expect(warningsOf(spy)).toEqual([]);
@@ -367,6 +366,7 @@ describe('resolveJudgment', () => {
   });
 
   it.each([
+    ['learner-extraction', 2000, 'OMC_JEV_EXCERPT_CHARS_LEARNER_EXTRACTION'],
     ['content-rule-judge', 2000, 'OMC_JEV_EXCERPT_CHARS_CONTENT_RULE_JUDGE'],
   ])('bounds %s state to %i characters by default, whatever OMC_JEV_EXCERPT_CHARS is, and %s changes it', async (point, limit, variable) => {
     process.env.TYPESAFE_API_KEY = 'test-key';

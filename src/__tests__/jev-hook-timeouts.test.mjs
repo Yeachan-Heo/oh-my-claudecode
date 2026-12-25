@@ -28,7 +28,7 @@ const JEV_HOOKS = [
     event: 'Stop',
     // loop-continuation has three call sites in one Stop: the ralph judgment,
     // the ralph extension, and the autopilot handler (scripts/persistent-mode.mjs).
-    points: ['loop-continuation', 'loop-continuation', 'loop-continuation'],
+    points: ['learner-extraction', 'loop-continuation', 'loop-continuation', 'loop-continuation'],
     extraMs: BRIDGE_DELEGATION_MS,
   },
   { script: 'code-simplifier.mjs', event: 'Stop', points: ['simplifier-trigger'], extraMs: 0 },

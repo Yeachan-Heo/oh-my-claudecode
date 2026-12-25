@@ -68,16 +68,14 @@ These symbols are deprecated in this release, and nothing below is removed yet. 
 
 ## Unreleased: Removed Jev Points and Variables
 
-The Jev points `skill-trigger`, `learner-extraction`, `task-size` and `slop-warning` are removed. The registry keeps nine points. There is no replacement for the settings below; each one is ignored:
+The Jev points `skill-trigger`, `task-size` and `slop-warning` are removed. The registry keeps ten points. There is no replacement for the settings below; each one is ignored:
 
-- `skill-trigger`, `learner-extraction`, `task-size` and `slop-warning` entries in `OMC_JEV`. `omc jev status` and `omc doctor jev` list them as ignored, unknown points.
-- `OMC_JEV_PROFILE=evidenced`. The profile is gone with the `opt-in-evidenced` status, so the value is unknown and adds no points. `all-shadow` is the only profile.
-- `OMC_JEV_LEARNER_HINT`. No `/oh-my-claudecode:remember` hint is added to the Stop output.
+- `skill-trigger`, `task-size` and `slop-warning` entries in `OMC_JEV`. `omc jev status` and `omc doctor jev` list them as ignored, unknown points.
 - `OMC_JEV_TASK_SIZE_NOTICE`, `OMC_JEV_TASK_SIZE_PREFIX_WINS` and `OMC_JEV_TASK_SIZE_SLASH_ANYWHERE`. The `keyword-detector.mjs` hook script no longer drops heavy modes on a Jev size answer.
 - `OMC_JEV_SLOP_WARNING_APPLY` and `OMC_JEV_SLOP_WARNING_THRESHOLD`. The word-pattern heuristic alone decides whether `[SLOP WARNING]` is shown.
-- `OMC_JEV_EXCERPT_CHARS_SKILL_TRIGGER`, `OMC_JEV_EXCERPT_CHARS_LEARNER_EXTRACTION`, `OMC_JEV_EXCERPT_CHARS_TASK_SIZE` and `OMC_JEV_EXCERPT_CHARS_SLOP_WARNING`.
+- `OMC_JEV_EXCERPT_CHARS_SKILL_TRIGGER`, `OMC_JEV_EXCERPT_CHARS_TASK_SIZE` and `OMC_JEV_EXCERPT_CHARS_SLOP_WARNING`.
 
-Keyword detection, the learner, the small-task heuristic of the TypeScript bridge (`taskSizeDetection`) and the `[SLOP WARNING]` advisory work as they do without Jev.
+Keyword detection, the small-task heuristic of the TypeScript bridge (`taskSizeDetection`) and the `[SLOP WARNING]` advisory work as they do without Jev.
 
 ---
 

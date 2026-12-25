@@ -400,7 +400,6 @@ an input file that is missing, a directory, unreadable or not valid UTF-8, and t
 `jev_outcome_labels.mjs` labels the outcome of each learner hint (`learner-extraction` in `applied.jsonl`) and each denial of an
 agent type (`deny` in `agent-type.jsonl`) by joining the journal row with the session transcript: `executed`, `ignored` or
 `undetermined`. The label measures behaviour (the agent called the `remember` skill, or the owner typed `/remember`); it is not a verdict on whether the hint was right.
-The `learner-extraction` point is removed, so only journals written before that hold learner hints.
 It is a standalone diagnostic run by hand. It does not change OMC behaviour and is not shipped in the npm package.
 
 ## Requirements and usage

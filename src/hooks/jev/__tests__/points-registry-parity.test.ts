@@ -177,11 +177,11 @@ function tsQuestionSets(point: JudgmentPointName): unknown[] {
   return JUDGMENT_POINTS[point].questions.map((set) => (typeof set === 'function' ? set() : set));
 }
 
-const STATUSES = ['experimental', 'retired'];
+const STATUSES = ['experimental', 'opt-in-evidenced', 'retired'];
 
 describe('registry shape', () => {
-  it('declares the 9 judgment points with a status of the two allowed values', () => {
-    expect(JEV_POINT_NAMES).toHaveLength(9);
+  it('declares the 10 judgment points with a status of the three allowed values', () => {
+    expect(JEV_POINT_NAMES).toHaveLength(10);
     for (const name of JEV_POINT_NAMES) {
       expect(STATUSES, name).toContain(JEV_POINTS[name].status);
       expect(JEV_POINTS[name].calibrationModel.length, name).toBeGreaterThan(0);
@@ -213,9 +213,10 @@ describe('TypeScript runtime parity', () => {
       'model-routing',
       'context-pruning',
       'ralph-verdict',
+      'learner-extraction',
       'simplifier-trigger',
     ];
-    expect(points).toHaveLength(6);
+    expect(points).toHaveLength(7);
     let compared = 0;
     for (const point of points) {
       const sets = tsQuestionSets(point);
@@ -223,7 +224,7 @@ describe('TypeScript runtime parity', () => {
       expect(JEV_POINTS[point].blocking, point).toBe(JUDGMENT_POINTS[point].blocking);
       compared += sets.length;
     }
-    expect(compared).toBe(7); // loop-continuation declares two question sets, the other five declare one
+    expect(compared).toBe(8); // loop-continuation declares two question sets, the other six declare one
   });
 
   it('matches the excerpt defaults and the shared constants of the TS config and client', () => {
@@ -234,7 +235,10 @@ describe('TypeScript runtime parity', () => {
 
 describe('script-side parity (the scripts bind these constants to the registry)', () => {
   // The intent point has no script sender any more (retired, #5039): its registry question set is not compared.
-  const persistentMode = extractDeclarations('scripts/persistent-mode.mjs', ['LOOP_CONTINUATION_NOUL_QUESTIONS']);
+  const persistentMode = extractDeclarations('scripts/persistent-mode.mjs', [
+    'LOOP_CONTINUATION_NOUL_QUESTIONS',
+    'LEARNER_EXTRACTION_QUESTIONS',
+  ]);
   const postToolVerifier = extractDeclarations('scripts/post-tool-verifier.mjs', ['CONTEXT_PRUNING_QUESTIONS']);
   const codeSimplifier = extractDeclarations('scripts/code-simplifier.mjs', ['SIMPLIFIER_TRIGGER_QUESTIONS']);
   const jevDelegation = extractDeclarations('scripts/lib/jev-delegation.mjs', ['DELEGATION_QUESTIONS']);
@@ -242,6 +246,7 @@ describe('script-side parity (the scripts bind these constants to the registry)'
   it('matches the question constants of every script sender', () => {
     expect(scriptVariant('loop-continuation').questionSets).toHaveLength(1);
     expect(scriptVariant('loop-continuation').questionSets[0]).toEqual(persistentMode.LOOP_CONTINUATION_NOUL_QUESTIONS);
+    expect(scriptVariant('learner-extraction').questionSets[0]).toEqual(persistentMode.LEARNER_EXTRACTION_QUESTIONS);
     expect(scriptVariant('context-pruning').questionSets[0]).toEqual(postToolVerifier.CONTEXT_PRUNING_QUESTIONS);
     expect(scriptVariant('simplifier-trigger').questionSets[0]).toEqual(codeSimplifier.SIMPLIFIER_TRIGGER_QUESTIONS);
     expect(scriptVariant('delegation').questionSets[0]).toEqual(jevDelegation.DELEGATION_QUESTIONS);

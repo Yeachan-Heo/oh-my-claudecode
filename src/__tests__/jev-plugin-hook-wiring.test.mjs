@@ -235,6 +235,22 @@ describe('plugin hook script Jev wiring (#4120)', () => {
     expect(entry.state.last_assistant_message).toHaveLength(expected);
   });
 
+  it.each([
+    [{ OMC_JEV_EXCERPT_CHARS: '', OMC_JEV_EXCERPT_CHARS_LEARNER_EXTRACTION: '' }, 2000],
+    [{ OMC_JEV_EXCERPT_CHARS: '50', OMC_JEV_EXCERPT_CHARS_LEARNER_EXTRACTION: '' }, 2000],
+    [{ OMC_JEV_EXCERPT_CHARS_LEARNER_EXTRACTION: '200' }, 200],
+  ])('bounds the learner-extraction assistant message by the point default or its variable (%j)', (overrides, expected) => {
+    const context = makeContext();
+    runHook(context, 'persistent-mode.mjs', {
+      cwd: context.cwd,
+      session_id: 'jev-session',
+      last_assistant_message: 'a'.repeat(2500),
+    }, 'learner-extraction', overrides);
+
+    const entry = readPoint(context, 'learner-extraction');
+    expect(entry.state.assistant_message).toHaveLength(expected);
+  });
+
   it('does not fabricate a Ralph verdict when the plugin Stop hook has no verifier', () => {
     const context = makeContext();
     const sessionId = createRalphState(context);
@@ -247,19 +263,43 @@ describe('plugin hook script Jev wiring (#4120)', () => {
     expect(existsSync(join(context.logDir, 'shadow.jsonl'))).toBe(false);
   });
 
-  it.skipIf(process.platform === 'win32')('lets Stop-hook resolvers survive process-group teardown', async () => {
+  it('records learner-extraction from the Stop hook assistant message', () => {
     const context = makeContext();
-    const sessionId = createRalphState(context);
-    const result = await runHookWithProcessGroupTeardown(context, {
+    runHook(context, 'persistent-mode.mjs', {
       cwd: context.cwd,
-      session_id: sessionId,
+      session_id: 'jev-session',
       last_assistant_message: 'The issue was caused by a race condition. I fixed it by adding proper locking.',
-    }, 'loop-continuation');
+    }, 'learner-extraction');
 
-    expect(result.code).toBe(0);
-    expect(JSON.parse(result.stdout.trim())).toMatchObject({ decision: 'block' });
-    expect(readPoint(context, 'loop-continuation')).toMatchObject({ point: 'loop-continuation', heuristic: false });
-    expect(readdirSync(context.root).filter((entry) => entry.startsWith('omc-jev-'))).toEqual([]);
+    expect(readPoint(context, 'learner-extraction')).toMatchObject({
+      point: 'learner-extraction',
+      state: { assistant_message: expect.stringContaining('race condition') },
+      heuristic: true,
+    });
+  });
+
+  it.skipIf(process.platform === 'win32')('lets Stop-hook resolvers survive process-group teardown', async () => {
+    for (const point of ['loop-continuation', 'learner-extraction']) {
+      const context = makeContext();
+      const sessionId = point === 'loop-continuation' ? createRalphState(context) : 'jev-session';
+      const result = await runHookWithProcessGroupTeardown(context, {
+        cwd: context.cwd,
+        session_id: sessionId,
+        last_assistant_message: 'The issue was caused by a race condition. I fixed it by adding proper locking.',
+      }, point);
+
+      expect(result.code).toBe(0);
+      expect(JSON.parse(result.stdout.trim())).toMatchObject(
+        point === 'loop-continuation' ? { decision: 'block' } : { continue: true },
+      );
+      expect(readPoint(context, point)).toMatchObject({
+        point,
+        heuristic: point === 'loop-continuation'
+          ? false
+          : true,
+      });
+      expect(readdirSync(context.root).filter((entry) => entry.startsWith('omc-jev-'))).toEqual([]);
+    }
   });
 
   it('records context-pruning from the PostToolUse context heuristic', () => {

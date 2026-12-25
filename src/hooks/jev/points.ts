@@ -64,6 +64,9 @@ const VERDICT_QUESTIONS: JevQuestions = tsQuestionSet('ralph-verdict');
  * and never gate behavior.
  */
 
+/** Point "learner-extraction" (ticket 12): Noul over one assistant message. */
+const LEARNER_EXTRACTION_QUESTIONS: JevQuestions = tsQuestionSet('learner-extraction');
+
 /** Point "simplifier-trigger" (ticket 12): Noul over one change. */
 const SIMPLIFIER_TRIGGER_QUESTIONS: JevQuestions = tsQuestionSet('simplifier-trigger');
 
@@ -104,6 +107,11 @@ export const JUDGMENT_POINTS: Readonly<Record<JudgmentPointName, JudgmentPointDe
   'model-routing': defineJudgmentPoint({ name: 'model-routing', questions: MODEL_ROUTING_QUESTIONS, blocking: false }),
   'context-pruning': defineJudgmentPoint({ name: 'context-pruning', questions: STALENESS_QUESTIONS, blocking: false }),
   'ralph-verdict': defineJudgmentPoint({ name: 'ralph-verdict', questions: VERDICT_QUESTIONS, blocking: true }),
+  'learner-extraction': defineJudgmentPoint({
+    name: 'learner-extraction',
+    questions: LEARNER_EXTRACTION_QUESTIONS,
+    blocking: false,
+  }),
   'simplifier-trigger': defineJudgmentPoint({
     name: 'simplifier-trigger',
     questions: SIMPLIFIER_TRIGGER_QUESTIONS,

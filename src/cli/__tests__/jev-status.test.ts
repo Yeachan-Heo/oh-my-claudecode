@@ -102,11 +102,11 @@ afterEach(() => {
 
 describe('the profile in the status', () => {
   it('shows a known profile, its points in shadow, and the profile in the JSON', () => {
-    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV_PROFILE: 'all-shadow' }), NOW);
-    expect(status.profile).toEqual({ name: 'all-shadow', known: true });
-    expect(status.points.find((point) => point.name === 'simplifier-trigger')).toMatchObject({ state: 'shadow' });
-    expect(renderJevStatus(status)).toMatch(/^Profile: all-shadow$/m);
-    expect(JSON.parse(shownJson(status, KEY)).profile).toEqual({ name: 'all-shadow', known: true });
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV_PROFILE: 'evidenced' }), NOW);
+    expect(status.profile).toEqual({ name: 'evidenced', known: true });
+    expect(status.points.find((point) => point.name === 'learner-extraction')).toMatchObject({ state: 'shadow' });
+    expect(renderJevStatus(status)).toMatch(/^Profile: evidenced$/m);
+    expect(JSON.parse(shownJson(status, KEY)).profile).toEqual({ name: 'evidenced', known: true });
   });
 
   it('marks an unknown profile as ignored, and opts in no point', () => {
@@ -138,9 +138,9 @@ describe('the profile in the status', () => {
 
 describe('removed points named in OMC_JEV', () => {
   it('lists every removed point as ignored, and says nothing about another unknown name', () => {
-    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger,learner-extraction:active,task-size:shadow,slop-warning,no-such-point,model-routing' }), NOW);
-    expect(status.ignoredPoints).toEqual(['skill-trigger', 'learner-extraction', 'task-size', 'slop-warning']);
-    expect(renderJevStatus(status)).toMatch(/^ignored, unknown points: skill-trigger, learner-extraction, task-size, slop-warning$/m);
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger,task-size:active,slop-warning:shadow,no-such-point,model-routing' }), NOW);
+    expect(status.ignoredPoints).toEqual(['skill-trigger', 'task-size', 'slop-warning']);
+    expect(renderJevStatus(status)).toMatch(/^ignored, unknown points: skill-trigger, task-size, slop-warning$/m);
     expect(renderJevStatus(status)).not.toContain('no-such-point');
 
     const unknownOnly = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'no-such-point,model-routing' }), NOW);

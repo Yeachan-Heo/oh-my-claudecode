@@ -151,7 +151,7 @@ function extractDeclarations(relativePath: string, names: string[]): Record<stri
 
 // --- script-side question sources (the literals the hook scripts pass on) ---
 
-const persistentMode = extractDeclarations('scripts/persistent-mode.mjs', ['LOOP_CONTINUATION_NOUL_QUESTIONS']);
+const persistentMode = extractDeclarations('scripts/persistent-mode.mjs', ['LOOP_CONTINUATION_NOUL_QUESTIONS', 'LEARNER_EXTRACTION_QUESTIONS']);
 const preToolEnforcer = extractDeclarations('scripts/pre-tool-enforcer.mjs', [
   'MODEL_ROUTING_QUESTIONS_BASE',
   'MODEL_ROUTING_HINT_EFFORT',
@@ -211,8 +211,17 @@ const states: Record<string, unknown> = {
     candidates: [{ tool: 'bash', tokens: 900, excerpt: 'git status --porcelain' }],
   },
   'ts/ralph-verdict': { verdict: false, prd_criteria: 'All golden tests pass in CI.', claim: 'Done; the suite is green.', critic_mode: null },
+  'ts/learner-extraction': {
+    assistant_message: 'Learned: the flaky test fails when the clock is mocked; pin the timer before assertions.',
+    user_message: null,
+    source: 'learner-detection',
+  },
   'ts/simplifier-trigger': { cwd: '/home/u/proj', files: ['src/a.ts', 'src/b.ts'], source: 'code-simplifier-stop' },
   'script/loop-continuation': loopStateScript,
+  'script/learner-extraction': {
+    assistant_message: 'Learned: the flaky test fails when the clock is mocked; pin the timer before assertions.',
+    user_message: null,
+  },
   'script/context-pruning': {
     action: 'keep',
     context_percent: 21,
@@ -351,6 +360,7 @@ describe('golden request bodies: TypeScript paths', () => {
     await captureTs('ts/model-routing', 'model-routing');
     await captureTs('ts/context-pruning', 'context-pruning');
     await captureTs('ts/ralph-verdict', 'ralph-verdict');
+    await captureTs('ts/learner-extraction', 'learner-extraction');
     await captureTs('ts/simplifier-trigger', 'simplifier-trigger');
     await captureTs('ts/loop-continuation#noul', 'loop-continuation', { questionSet: 0 });
     await captureTs('ts/loop-continuation#score', 'loop-continuation', { questionSet: 1 });
@@ -364,6 +374,12 @@ describe('golden request bodies: script paths (static questions)', () => {
       'loop-continuation',
       states['script/loop-continuation'],
       persistentMode.LOOP_CONTINUATION_NOUL_QUESTIONS as QuestionSet,
+    );
+    await captureScript(
+      'script/learner-extraction',
+      'learner-extraction',
+      states['script/learner-extraction'],
+      persistentMode.LEARNER_EXTRACTION_QUESTIONS as QuestionSet,
     );
     await captureScript(
       'script/context-pruning',
@@ -474,7 +490,7 @@ afterAll(async () => {
     mkdirSync(join(REPO_ROOT, 'src', 'hooks', 'jev', '__tests__', 'fixtures'), { recursive: true });
     writeFileSync(FIXTURE_PATH, `${JSON.stringify(fixture, null, 2)}\n`, 'utf8');
   } else {
-    expect(Object.keys(fixture.pairs)).toHaveLength(34);
+    expect(Object.keys(fixture.pairs)).toHaveLength(36);
     expect(fixture.pairs).not.toHaveProperty('ts/intent');
     expect(fixture.pairs).not.toHaveProperty('script/intent');
   }
