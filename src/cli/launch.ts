@@ -663,6 +663,13 @@ function copyMissingFile(source: string, sourceStat: ReturnType<typeof lstatSync
   }
 }
 
+// A base session dir that is a link (e.g. projects on another disk) takes the session data where the link points.
+// A dangling link stays as it is.
+function linkedSessionDir(path: string): string {
+  if (!lstatOrNull(path)?.isSymbolicLink()) return path;
+  return statSync(path, { throwIfNoEntry: false })?.isDirectory() ? realpathSync(path) : path;
+}
+
 // history.jsonl holds one record per line, so the base gets the lines it lacks and keeps its own otherwise.
 function appendMissingLines(sourcePath: string, targetPath: string): void {
   const targetText = readFileSync(targetPath, 'utf-8');
@@ -690,7 +697,7 @@ function migrateSessionData(runtimeConfigDir: string, baseConfigDir: string): st
       const sourcePath = join(fromDir, name);
       const sourceStat = lstatOrNull(sourcePath);
       if (!sourceStat || sourceStat.isSymbolicLink()) continue;
-      const targetPath = join(baseConfigDir, name);
+      const targetPath = kind === 'dir' ? linkedSessionDir(join(baseConfigDir, name)) : join(baseConfigDir, name);
       if (kind === 'file' && lstatOrNull(targetPath)) appendMissingLines(sourcePath, targetPath);
       else copyMissingEntry(sourcePath, sourceStat, targetPath, unmovedLinks);
     } catch (error) {
