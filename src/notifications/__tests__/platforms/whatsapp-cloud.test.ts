@@ -1,22 +1,26 @@
 import { createHmac } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { NotificationPayload } from "../../types.js";
 import type { InboundMessage } from "../../inbound-router.js";
 import { senderAllowed } from "../../platforms/inbound.js";
 import { isAdapterActivated, platformAdapter } from "../../platforms/registry.js";
+import { deferredMediaOf } from "../../platforms/deferred-media.js";
 import {
+  renderWhatsAppCloudMedia,
   sendWhatsAppCloud,
   splitForWhatsAppCloud,
   WHATSAPP_CLOUD_MAX_TEXT_CHARS,
   WHATSAPP_CLOUD_PATH,
+  whatsAppCloudAdapter,
   whatsAppCloudBeforePrompt,
   whatsAppCloudRoute,
   whatsAppCloudSettings,
 } from "../../platforms/whatsapp-cloud.js";
 import { startWebhookChannel, type WebhookChannel } from "../../platforms/webhook-channel.js";
+import { getGlobalOmcStatePath } from "../../../utils/paths.js";
 
 const PHONE = "123456";
 const TOKEN = "token-123";
@@ -82,16 +86,29 @@ afterEach(async () => {
   await Promise.all(open.splice(0).map((channel) => channel.close()));
 });
 
-async function serve(
-  settings: ReturnType<typeof whatsAppCloudSettings>,
-  fetchImpl: typeof fetch = fakeFetch(() => json({})).fetch,
-): Promise<{ port: number; received: InboundMessage[] }> {
+/** The sender gate of the tests: the env list only, never the pairing file of the machine. */
+function gate(senderId: string): boolean {
+  return senderAllowed("whatsapp-cloud", senderId, env, join(dir, "no-pairing.json"));
+}
+
+/** A WhatsApp image message from a sender, with an optional caption. */
+function imageMessage(from: string, id: string, caption?: string): Record<string, unknown> {
+  const image = { id: "media-1", mime_type: "image/jpeg", ...(caption === undefined ? {} : { caption }) };
+  return { from, id, timestamp: "1", type: "image", image };
+}
+
+/** The calls made to the Graph API or the media host through the global fetch. The webhook POST is not one of them. */
+function mediaCalls(calls: unknown[][]): unknown[][] {
+  return calls.filter(([input]) => /^https:\/\/(graph\.facebook\.com|lookaside\.example)/.test(String(input)));
+}
+
+async function serve(settings: ReturnType<typeof whatsAppCloudSettings>): Promise<{ port: number; received: InboundMessage[] }> {
   const received: InboundMessage[] = [];
   const channel = await startWebhookChannel({
-    route: whatsAppCloudRoute({ settings, fetchImpl, inboxDir: join(dir, "inbox") }),
+    route: whatsAppCloudRoute({ settings, allowed: gate }),
     host: "127.0.0.1",
     port: 0,
-    allowed: (message) => senderAllowed("whatsapp-cloud", message.senderId, env, join(dir, "no-pairing.json")),
+    allowed: (message) => gate(message.senderId),
     onMessage: (message) => {
       received.push(message);
     },
@@ -247,6 +264,27 @@ describe("whatsapp-cloud outbound (T1)", () => {
     expect(sent.interactive.action.buttons.map((button) => button.reply.id)).toEqual(["approve:act-1", "deny:act-1"]);
   });
 
+  it("splits a long approval question so the buttons sit in a body of at most 1024 characters", async () => {
+    const fake = fakeFetch(() => json({ messages: [{ id: "wamid-long" }] }));
+    const approval = payload({
+      event: "approval-request",
+      message: "y".repeat(1500),
+      approval: { runsRoot: "/runs", runId: "run-1", activationId: "act-1" },
+    });
+    await sendWhatsAppCloud(approval, env, fake.fetch);
+    expect(fake.calls).toHaveLength(2);
+    const first = JSON.parse(String(fake.calls[0].init?.body)) as { type: string; text: { body: string } };
+    expect(first.type).toBe("text");
+    expect(first.text.body).toHaveLength(1024);
+    const last = JSON.parse(String(fake.calls[1].init?.body)) as {
+      type: string;
+      interactive: { body: { text: string }; action: { buttons: Array<{ reply: { id: string } }> } };
+    };
+    expect(last.type).toBe("interactive");
+    expect(last.interactive.body.text).toHaveLength(476);
+    expect(last.interactive.action.buttons.map((button) => button.reply.id)).toEqual(["approve:act-1", "deny:act-1"]);
+  });
+
   it("reports the 24 hour window as a failed result, not a thrown error", async () => {
     const fake = fakeFetch(() => json({ error: { code: 131047, message: "Re-engagement message" } }, 400));
     const result = await sendWhatsAppCloud(payload(), env, fake.fetch);
@@ -254,48 +292,238 @@ describe("whatsapp-cloud outbound (T1)", () => {
   });
 });
 
-describe("whatsapp-cloud media and status (T5)", () => {
+describe("whatsapp-cloud media (T5)", () => {
+  const mediaEnv: NodeJS.ProcessEnv = { ...env, OMC_CHANNEL_MEDIA: "1" };
+
   beforeEach(() => {
     process.env.OMC_CHANNEL_MEDIA = "1";
   });
 
   afterEach(() => {
     delete process.env.OMC_CHANNEL_MEDIA;
+    vi.restoreAllMocks();
   });
 
-  it("downloads an image by media id, renders it as an attachment, and marks the message read with a typing indicator", async () => {
-    const fake = fakeFetch((url) => {
+  /** The Graph lookup and download of one image. Any other call is the read receipt. */
+  function mediaFetch(): { fetch: typeof fetch; calls: Call[] } {
+    return fakeFetch((url) => {
       if (url === `${GRAPH}/media-1`) return json({ url: "https://lookaside.example/media-1", mime_type: "image/jpeg", file_size: 4 });
       if (url === "https://lookaside.example/media-1") return new Response(Buffer.from([0xff, 0xd8, 0xff, 0xe0]), { status: 200 });
       return json({ messages: [{ id: "wamid-status" }] });
     });
-    const received: InboundMessage[] = [];
-    const channel = await startWebhookChannel({
-      route: whatsAppCloudRoute({ settings: whatsAppCloudSettings(env), fetchImpl: fake.fetch, inboxDir: join(dir, "media-inbox") }),
-      host: "127.0.0.1",
-      port: 0,
-      allowed: () => true,
-      onMessage: (message) => {
-        received.push(message);
-      },
-      log: () => undefined,
+  }
+
+  /** The messages of a body as the route parses them, with the test gate. */
+  function parsed(body: string): InboundMessage[] {
+    return whatsAppCloudRoute({ settings: whatsAppCloudSettings(env), allowed: gate }).parse(body) as InboundMessage[];
+  }
+
+  it("names no file of a sender outside the gate and fetches nothing", () => {
+    const spy = vi.spyOn(globalThis, "fetch");
+    expect(parsed(envelope([imageMessage("15550123", "wamid-out")]))).toEqual([]);
+    expect(mediaCalls(spy.mock.calls)).toHaveLength(0);
+  });
+
+  it("logs a message from a sender outside the gate, so the refusal is visible", async () => {
+    const lines: string[] = [];
+    const route = whatsAppCloudRoute({ settings: whatsAppCloudSettings(env), allowed: gate, log: (line) => lines.push(line) });
+    expect(await route.parse(envelope([imageMessage("15550123", "wamid-out-log")]))).toEqual([]);
+    expect(lines).toEqual(["whatsapp-cloud message from a sender outside the allow list ignored"]);
+  });
+
+  it("answers 200 to a media message of a listed sender without fetching its files", async () => {
+    const spy = vi.spyOn(globalThis, "fetch");
+    const { port, received } = await serve(whatsAppCloudSettings(env));
+    const body = envelope([imageMessage(OWNER, "wamid-img")]);
+    expect((await postBody(port, body, signed(body))).status).toBe(200);
+    expect(received).toHaveLength(1);
+    expect(deferredMediaOf(received[0])).toEqual({
+      typed: "",
+      files: [{ name: "media-1.jpg", mime: "image/jpeg", url: "media-1", bot: true }],
     });
-    open.push(channel);
-    const image = { from: OWNER, id: "wamid-img", timestamp: "1", type: "image", image: { id: "media-1", mime_type: "image/jpeg" } };
-    const body = envelope([image]);
-    expect((await postBody(channel.port, body, signed(body))).status).toBe(200);
-    expect(received[0].text).toContain("[attachment: ");
+    expect(mediaCalls(spy.mock.calls)).toHaveLength(0);
+  });
+
+  it("fetches the files of a listed sender by media id with the bearer token, when the message is handled", async () => {
+    const { port, received } = await serve(whatsAppCloudSettings(env));
+    const body = envelope([imageMessage(OWNER, "wamid-img")]);
+    expect((await postBody(port, body, signed(body))).status).toBe(200);
+    const fake = mediaFetch();
+    const message = received[0];
+    const rendered = await renderWhatsAppCloudMedia(message, {
+      env: mediaEnv,
+      fetchImpl: fake.fetch,
+      inboxDir: join(dir, "media-inbox"),
+      maxBytes: 1024 * 1024,
+      allowed: gate,
+    });
+    expect(rendered).toBe(true);
+    const file = join(dir, "media-inbox", "wamid-img", "media-1.jpg");
+    expect(message.text).toBe(`[user sent 1 attachment(s)] [attachment: ${file}]`);
+    expect(readFileSync(file)).toEqual(Buffer.from([0xff, 0xd8, 0xff, 0xe0]));
     const download = fake.calls.find((call) => call.url === "https://lookaside.example/media-1");
     expect((download?.init?.headers as Record<string, string>).Authorization).toBe(`Bearer ${TOKEN}`);
 
-    const received2 = await whatsAppCloudBeforePrompt({ ...received[0] }, env, fake.fetch);
-    expect(received2).toBe(true);
-    const status = fake.calls.find((call) => call.url === `${GRAPH}/${PHONE}/messages` && String(call.init?.body).includes('"status":"read"'));
-    expect(JSON.parse(String(status?.init?.body))).toMatchObject({
+    expect(await whatsAppCloudBeforePrompt(message, env, fake.fetch)).toBe(true);
+    const read = fake.calls.find((call) => call.url === `${GRAPH}/${PHONE}/messages`);
+    expect(JSON.parse(String(read?.init?.body))).toMatchObject({
       messaging_product: "whatsapp",
       status: "read",
       message_id: "wamid-img",
       typing_indicator: { type: "text" },
     });
+  });
+
+  it("fetches a redelivered message's files once: the second render reads the marker", async () => {
+    const fake = mediaFetch();
+    const options = { env: mediaEnv, fetchImpl: fake.fetch, inboxDir: join(dir, "again-inbox"), maxBytes: 1024 * 1024, allowed: gate };
+    const [first] = parsed(envelope([imageMessage(OWNER, "wamid-again")]));
+    await renderWhatsAppCloudMedia(first, options);
+    const downloads = fake.calls.length;
+    const [second] = parsed(envelope([imageMessage(OWNER, "wamid-again")]));
+    await renderWhatsAppCloudMedia(second, options);
+    expect(fake.calls).toHaveLength(downloads);
+    expect(second.text).toBe(first.text);
+  });
+
+  it("names and fetches no file when OMC_CHANNEL_MEDIA is off, and keeps the caption", () => {
+    delete process.env.OMC_CHANNEL_MEDIA;
+    const spy = vi.spyOn(globalThis, "fetch");
+    const [message] = parsed(envelope([imageMessage(OWNER, "wamid-off", "look")]));
+    expect(message.text).toBe("look");
+    expect(deferredMediaOf(message)).toBeUndefined();
+    expect(mediaCalls(spy.mock.calls)).toHaveLength(0);
+  });
+
+  it("keeps only the text and fetches nothing when the render runs with OMC_CHANNEL_MEDIA off", async () => {
+    const [message] = parsed(envelope([imageMessage(OWNER, "wamid-render-off", "look")]));
+    expect(deferredMediaOf(message)).toBeDefined();
+    const fake = mediaFetch();
+    const rendered = await renderWhatsAppCloudMedia(message, {
+      env,
+      fetchImpl: fake.fetch,
+      inboxDir: join(dir, "render-off-inbox"),
+      maxBytes: 1024 * 1024,
+      allowed: gate,
+    });
+    expect(rendered).toBe(true);
+    expect(message.text).toBe("look");
+    expect(fake.calls).toHaveLength(0);
+    expect(existsSync(join(dir, "render-off-inbox"))).toBe(false);
+  });
+
+  it("does not fetch the files of a sender that left the allow list before the message is handled", async () => {
+    const [message] = parsed(envelope([imageMessage(OWNER, "wamid-left")]));
+    const fake = mediaFetch();
+    const rendered = await renderWhatsAppCloudMedia(message, {
+      env: mediaEnv,
+      fetchImpl: fake.fetch,
+      inboxDir: join(dir, "left-inbox"),
+      maxBytes: 1024 * 1024,
+      allowed: () => false,
+    });
+    expect(rendered).toBe(false);
+    expect(fake.calls).toHaveLength(0);
+  });
+
+  it("keeps a message id of two dots inside the inbox, not in its parent", async () => {
+    const parent = join(dir, "dot-parent");
+    const [message] = parsed(envelope([imageMessage(OWNER, "..")]));
+    const fake = mediaFetch();
+    const rendered = await renderWhatsAppCloudMedia(message, {
+      env: mediaEnv,
+      fetchImpl: fake.fetch,
+      inboxDir: join(parent, "inbox"),
+      maxBytes: 1024 * 1024,
+      allowed: gate,
+    });
+    expect(rendered).toBe(true);
+    expect(existsSync(join(parent, ".rendered.json"))).toBe(false);
+    expect(existsSync(join(parent, "inbox", "__", ".rendered.json"))).toBe(true);
+  });
+});
+
+describe("whatsapp-cloud adapter startInbound (T5)", () => {
+  beforeEach(() => {
+    Object.assign(process.env, env, {
+      OMC_WHATSAPP_CLOUD_PORT: "0",
+      OMC_CHANNEL_MEDIA: "1",
+      OMC_HOME: join(dir, "adapter-home"),
+    });
+  });
+
+  afterEach(() => {
+    for (const key of [...Object.keys(env), "OMC_WHATSAPP_CLOUD_PORT", "OMC_CHANNEL_MEDIA", "OMC_HOME"]) {
+      delete process.env[key];
+    }
+  });
+
+  it("refuses to start without the app secret and hands nothing to the handler", async () => {
+    delete process.env.OMC_WHATSAPP_CLOUD_APP_SECRET;
+    const logs: string[] = [];
+    const received: InboundMessage[] = [];
+    await whatsAppCloudAdapter.startInbound!(
+      (message) => {
+        received.push(message);
+      },
+      new AbortController().signal,
+      (line) => {
+        logs.push(line);
+      },
+    );
+    expect(logs.join("\n")).toContain("OMC_WHATSAPP_CLOUD_APP_SECRET");
+    expect(received).toHaveLength(0);
+  });
+
+  it("fetches the files of a handled message in the adapter's beforePrompt hook and stores them in the inbox", async () => {
+    const [message] = whatsAppCloudRoute({ settings: whatsAppCloudSettings(env), allowed: gate }).parse(
+      envelope([imageMessage(OWNER, "wamid-hook")]),
+    ) as InboundMessage[];
+    const fake = fakeFetch((url) => {
+      if (url === `${GRAPH}/media-1`) return json({ url: "https://lookaside.example/media-1", mime_type: "image/jpeg", file_size: 4 });
+      if (url === "https://lookaside.example/media-1") return new Response(Buffer.from([0xff, 0xd8, 0xff, 0xe0]), { status: 200 });
+      return json({ messages: [{ id: "wamid-status" }] });
+    });
+    vi.stubGlobal("fetch", fake.fetch);
+    try {
+      expect(await whatsAppCloudAdapter.beforePrompt!(message)).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    const file = join(getGlobalOmcStatePath("notify", "whatsapp-cloud-inbox"), "wamid-hook", "media-1.jpg");
+    expect(message.text).toBe(`[user sent 1 attachment(s)] [attachment: ${file}]`);
+    expect(readFileSync(file)).toEqual(Buffer.from([0xff, 0xd8, 0xff, 0xe0]));
+    expect(fake.calls.some((call) => call.url === "https://lookaside.example/media-1")).toBe(true);
+  });
+
+  it("hands a listed sender's text to the handler, and a sender outside the list gets no message and no Graph call", async () => {
+    const controller = new AbortController();
+    const received: InboundMessage[] = [];
+    let bound: (port: number) => void = () => undefined;
+    const listening = new Promise<number>((resolve) => {
+      bound = resolve;
+    });
+    const started = whatsAppCloudAdapter.startInbound!(
+      (message) => {
+        received.push(message);
+      },
+      controller.signal,
+      (line) => {
+        const match = /listening on 127\.0\.0\.1:(\d+)/.exec(line);
+        if (match) bound(Number(match[1]));
+      },
+    );
+    const port = await listening;
+    const spy = vi.spyOn(globalThis, "fetch");
+    const owner = envelope([textMessage(OWNER, "wamid-adapter-1", "fix the bug")]);
+    expect((await postBody(port, owner, signed(owner))).status).toBe(200);
+    const foreign = envelope([imageMessage("15550123", "wamid-adapter-2")]);
+    expect((await postBody(port, foreign, signed(foreign))).status).toBe(200);
+    const graphCalls = mediaCalls(spy.mock.calls);
+    spy.mockRestore();
+    controller.abort();
+    await started;
+    expect(received.map((message) => message.text)).toEqual(["fix the bug"]);
+    expect(graphCalls).toHaveLength(0);
   });
 });

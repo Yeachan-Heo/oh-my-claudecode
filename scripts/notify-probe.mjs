@@ -4,24 +4,44 @@
  * Run by hand with the same OMC_* variables the channel uses:
  *   node scripts/notify-probe.mjs whatsapp-cloud   needs OMC_WHATSAPP_CLOUD_PHONE_NUMBER_ID, OMC_WHATSAPP_CLOUD_ACCESS_TOKEN
  *   node scripts/notify-probe.mjs teams            needs OMC_TEAMS_APP_ID, OMC_TEAMS_APP_PASSWORD, OMC_TEAMS_TENANT_ID
- * Prints statuses and public fields only; the token is never printed. Exit 0 when the check passes, 1 when it fails,
- * 2 when a variable is missing.
+ * Prints statuses and public fields only; no credential is printed. A credential that is empty or has a space or a line
+ * break inside is refused before any request. A request that fails prints the error name only, since the message can
+ * echo the credential. Exit 0 when the check passes, 1 when it fails, 2 when a variable is missing or invalid.
  */
 
 const TIMEOUT_MS = 10_000;
 
+/** The value trimmed, or null when it is empty or holds a space or a line break inside (a value pasted wrongly). */
+function credential(value) {
+  const trimmed = value?.trim() ?? "";
+  if (trimmed === "" || /\s/.test(trimmed)) return null;
+  return trimmed;
+}
+
+/** Runs one request. A failure prints the error name only, never the message. Returns null when the request failed. */
+async function request(label, url, init) {
+  try {
+    return await fetch(url, { ...init, signal: AbortSignal.timeout(TIMEOUT_MS) });
+  } catch (error) {
+    console.log(`${label}: request failed: ${error?.name ?? "error"}`);
+    return null;
+  }
+}
+
 async function whatsappCloud(env) {
-  const phoneId = env.OMC_WHATSAPP_CLOUD_PHONE_NUMBER_ID?.trim();
-  const token = env.OMC_WHATSAPP_CLOUD_ACCESS_TOKEN?.trim();
-  if (!phoneId || !token) {
-    console.error("set OMC_WHATSAPP_CLOUD_PHONE_NUMBER_ID and OMC_WHATSAPP_CLOUD_ACCESS_TOKEN");
+  const phoneId = credential(env.OMC_WHATSAPP_CLOUD_PHONE_NUMBER_ID);
+  const token = credential(env.OMC_WHATSAPP_CLOUD_ACCESS_TOKEN);
+  if (phoneId === null || token === null) {
+    console.error(
+      "set OMC_WHATSAPP_CLOUD_PHONE_NUMBER_ID and OMC_WHATSAPP_CLOUD_ACCESS_TOKEN; each must be non-empty with no space or line break inside",
+    );
     return 2;
   }
   const version = env.OMC_WHATSAPP_CLOUD_API_VERSION?.trim() || "v20.0";
-  const response = await fetch(`https://graph.facebook.com/${version}/${phoneId}?fields=display_phone_number,verified_name`, {
+  const response = await request("whatsapp-cloud", `https://graph.facebook.com/${version}/${phoneId}?fields=display_phone_number,verified_name`, {
     headers: { Authorization: `Bearer ${token}` },
-    signal: AbortSignal.timeout(TIMEOUT_MS),
   });
+  if (response === null) return 1;
   const body = await response.json().catch(() => ({}));
   if (!response.ok) {
     console.log(`whatsapp-cloud: HTTP ${response.status} ${body.error?.message ?? ""}`.trimEnd());
@@ -33,13 +53,15 @@ async function whatsappCloud(env) {
 
 async function teams(env) {
   const appId = env.OMC_TEAMS_APP_ID?.trim();
-  const appPassword = env.OMC_TEAMS_APP_PASSWORD?.trim();
+  const appPassword = credential(env.OMC_TEAMS_APP_PASSWORD);
   const tenantId = env.OMC_TEAMS_TENANT_ID?.trim();
-  if (!appId || !appPassword || !tenantId) {
-    console.error("set OMC_TEAMS_APP_ID, OMC_TEAMS_APP_PASSWORD and OMC_TEAMS_TENANT_ID");
+  if (!appId || !tenantId || appPassword === null) {
+    console.error(
+      "set OMC_TEAMS_APP_ID, OMC_TEAMS_APP_PASSWORD and OMC_TEAMS_TENANT_ID; the password must be non-empty with no space or line break inside",
+    );
     return 2;
   }
-  const response = await fetch(`https://login.microsoftonline.com/${tenantId}/oauth2/v2.0/token`, {
+  const response = await request("teams", `https://login.microsoftonline.com/${tenantId}/oauth2/v2.0/token`, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({
@@ -48,8 +70,8 @@ async function teams(env) {
       client_secret: appPassword,
       scope: "https://api.botframework.com/.default",
     }).toString(),
-    signal: AbortSignal.timeout(TIMEOUT_MS),
   });
+  if (response === null) return 1;
   const body = await response.json().catch(() => ({}));
   if (!response.ok || typeof body.access_token !== "string") {
     console.log(`teams: HTTP ${response.status} ${body.error ?? ""}`.trimEnd());

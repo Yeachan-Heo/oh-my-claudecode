@@ -4,10 +4,10 @@
  * OMC_WHATSAPP_CLOUD_HOST:OMC_WHATSAPP_CLOUD_PORT (default 127.0.0.1:8652); a public HTTPS address in front of it is the
  * owner's own tunnel. Settings are read from OMC_WHATSAPP_CLOUD_* variables; the adapter is active only with
  * OMC_WHATSAPP_CLOUD=1, and senders are listed in OMC_WHATSAPP_CLOUD_ALLOWED_USERS. Images, audio and documents are
- * downloaded by media id and go through the channel media classifier and limits when OMC_CHANNEL_MEDIA=1.
+ * fetched by media id after the webhook has answered, only for senders on the allow list, and go through the channel
+ * media classifier and limits when OMC_CHANNEL_MEDIA=1.
  */
 
-import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { NotificationPayload, NotificationResult } from "../types.js";
 import type { InboundMessage } from "../inbound-router.js";
@@ -19,9 +19,8 @@ import {
   channelMediaEnabled,
   mediaLimitBytes,
   messageText,
-  renderInboundParts,
-  type InboundFile,
 } from "../inbound-media.js";
+import { deferInboundMedia, renderDeferredMedia, streamToFile, type DeferredFile } from "./deferred-media.js";
 import type { PlatformAdapter } from "./registry.js";
 import { safeEqual, serveWebhookUntil, type WebhookRoute } from "./webhook-channel.js";
 
@@ -256,67 +255,44 @@ const EXTENSIONS: Record<string, string> = {
   "application/pdf": ".pdf",
 };
 
-/** The file of a media object: downloaded by media id with the bearer token, refused above the size limit. */
-function cloudFile(media: CloudMedia, context: CloudContext): InboundFile | null {
+/** The file of a media object, as data only: its media id, fetched later with the bearer token. */
+function cloudFile(media: CloudMedia): DeferredFile | null {
   if (typeof media.id !== "string" || media.id === "") return null;
-  const mediaId = media.id;
   const mime = typeof media.mime_type === "string" ? media.mime_type : undefined;
   const name =
-    typeof media.filename === "string" && media.filename !== "" ? media.filename : `${mediaId}${EXTENSIONS[mime ?? ""] ?? ""}`;
-  const authorization = { Authorization: `Bearer ${context.settings.accessToken}` };
-  return {
-    name,
-    mime,
-    async download(dest, maxBytes) {
-      const lookup = await context.fetchImpl(`${GRAPH_ORIGIN}/${context.settings.apiVersion}/${mediaId}`, {
-        headers: authorization,
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-      });
-      if (!lookup.ok) throw new Error(`media lookup failed: HTTP ${lookup.status}`);
-      const meta = (await lookup.json()) as { url?: unknown; file_size?: unknown };
-      if (typeof meta.url !== "string") throw new Error("media has no url");
-      if (typeof meta.file_size === "number" && meta.file_size > maxBytes) throw new AttachmentTooLargeError();
-      const response = await context.fetchImpl(meta.url, {
-        headers: authorization,
-        signal: AbortSignal.timeout(ATTACHMENT_DOWNLOAD_TIMEOUT_MS),
-      });
-      if (!response.ok) throw new Error(`media download failed: HTTP ${response.status}`);
-      const bytes = Buffer.from(await response.arrayBuffer());
-      if (bytes.length > maxBytes) throw new AttachmentTooLargeError();
-      writeFileSync(dest, bytes, { mode: 0o600 });
-    },
-  };
+    typeof media.filename === "string" && media.filename !== "" ? media.filename : `${media.id}${EXTENSIONS[mime ?? ""] ?? ""}`;
+  return { name, mime, url: media.id, bot: true };
 }
 
 interface CloudContext {
   settings: WhatsAppCloudSettings;
-  fetchImpl: typeof fetch;
-  inboxDir: string;
+  /** Sender gate: a sender it refuses gets no message, and no file of its message is named. */
+  allowed: (senderId: string) => boolean;
+  /** Receives one line for each message of a sender the gate refuses. */
+  log?: (line: string) => void;
 }
 
-/** The inbound message of one Cloud API message, or null for a message with nothing to act on. */
-async function cloudInbound(
-  message: CloudMessage,
-  contacts: CloudContact[],
-  context: CloudContext,
-): Promise<InboundMessage | null> {
+/**
+ * The inbound message of one Cloud API message, or null for a message with nothing to act on. The gate runs first; a
+ * file is only named here and is fetched by renderWhatsAppCloudMedia, after the 200 answer.
+ */
+function cloudInbound(message: CloudMessage, contacts: CloudContact[], context: CloudContext): InboundMessage | null {
   if (typeof message.from !== "string" || message.from === "") return null;
   if (typeof message.id !== "string" || message.id === "") return null;
+  if (!context.allowed(message.from)) {
+    context.log?.("whatsapp-cloud message from a sender outside the allow list ignored");
+    return null;
+  }
+  const typed = cloudText(message);
   const media = mediaOf(message);
-  const file = media && channelMediaEnabled() ? cloudFile(media, context) : null;
-  const parts = file
-    ? await renderInboundParts([file], {
-        inboxDir: join(context.inboxDir, message.id.replace(/[^A-Za-z0-9_.-]/g, "_")),
-        maxBytes: mediaLimitBytes(undefined),
-        transcribe: async (audioPath) => (await import("../channel-audio.js")).transcribeChannelAudio(audioPath),
-      })
-    : [];
-  const text = messageText(cloudText(message), file ? 1 : 0, parts);
+  const file = media && channelMediaEnabled() ? cloudFile(media) : null;
+  const files = file ? [file] : [];
+  const text = messageText(typed, files.length, []);
   if (text === "") return null;
   const contact = contacts.find((item) => item.wa_id === message.from);
   const name = contact?.profile?.name;
   const replyTo = message.context?.id;
-  return {
+  const inbound: InboundMessage = {
     platform: "whatsapp-cloud",
     chat: message.from,
     senderId: message.from,
@@ -325,13 +301,14 @@ async function cloudInbound(
     text,
     ...(typeof replyTo === "string" ? { replyTo } : {}),
   };
+  return files.length === 0 ? inbound : deferInboundMedia(inbound, { typed, files });
 }
 
 /**
  * The messages of one verified webhook body. Only the configured business account counts; without the account id no
- * message is accepted. Status updates carry no messages and yield none.
+ * message is accepted. Status updates carry no messages and yield none. Parsing fetches nothing.
  */
-async function parseWhatsAppCloudBody(body: string, context: CloudContext): Promise<InboundMessage[]> {
+function parseWhatsAppCloudBody(body: string, context: CloudContext): InboundMessage[] {
   const envelope = JSON.parse(body) as CloudEnvelope;
   if (context.settings.wabaId === undefined) return [];
   const messages: InboundMessage[] = [];
@@ -341,7 +318,7 @@ async function parseWhatsAppCloudBody(body: string, context: CloudContext): Prom
       if (change.field !== "messages") continue;
       const contacts = change.value?.contacts ?? [];
       for (const message of change.value?.messages ?? []) {
-        const inbound = await cloudInbound(message, contacts, context);
+        const inbound = cloudInbound(message, contacts, context);
         if (inbound) messages.push(inbound);
       }
     }
@@ -349,18 +326,81 @@ async function parseWhatsAppCloudBody(body: string, context: CloudContext): Prom
   return messages;
 }
 
+/** Downloads one deferred file by media id: the lookup, then the bytes, both with the bearer token. */
+async function downloadWhatsAppMedia(
+  file: DeferredFile,
+  dest: string,
+  maxBytes: number,
+  settings: WhatsAppCloudSettings,
+  fetchImpl: typeof fetch,
+): Promise<void> {
+  const authorization = { Authorization: `Bearer ${settings.accessToken}` };
+  const lookup = await fetchImpl(`${GRAPH_ORIGIN}/${settings.apiVersion}/${file.url}`, {
+    headers: authorization,
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
+  if (!lookup.ok) throw new Error(`media lookup failed: HTTP ${lookup.status}`);
+  const meta = (await lookup.json()) as { url?: unknown; file_size?: unknown };
+  if (typeof meta.url !== "string") throw new Error("media has no url");
+  if (typeof meta.file_size === "number" && meta.file_size > maxBytes) throw new AttachmentTooLargeError();
+  const response = await fetchImpl(meta.url, {
+    headers: authorization,
+    signal: AbortSignal.timeout(ATTACHMENT_DOWNLOAD_TIMEOUT_MS),
+  });
+  if (!response.ok) throw new Error(`media download failed: HTTP ${response.status}`);
+  await streamToFile(response, dest, maxBytes);
+}
+
+export interface WhatsAppCloudMediaOptions {
+  env?: NodeJS.ProcessEnv;
+  fetchImpl?: typeof fetch;
+  /** Where the files of messages are saved. Defaults to the global notify/whatsapp-cloud-inbox folder. */
+  inboxDir?: string;
+  /** Largest file that is not an image, in bytes. Defaults to notifications.reply.mediaMaxMb. */
+  maxBytes?: number;
+  /** Sender gate; defaults to the WhatsApp Cloud allow list. */
+  allowed?: (senderId: string) => boolean;
+  /** Turns an audio file into its text. Defaults to the channel audio transcription. */
+  transcribe?: (audioPath: string) => Promise<string>;
+}
+
+/**
+ * Fetches the deferred files of a WhatsApp Cloud message and sets its text, in the adapter's beforePrompt hook. Returns
+ * false when the sender is no longer allowed, before any file is fetched. Never throws.
+ */
+export async function renderWhatsAppCloudMedia(
+  message: InboundMessage,
+  options: WhatsAppCloudMediaOptions = {},
+): Promise<boolean> {
+  const env = options.env ?? process.env;
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const settings = whatsAppCloudSettings(env);
+  const { senderAllowed } = await import("./inbound.js");
+  const { getReplyConfig } = await import("../config.js");
+  const inboxDir = options.inboxDir ?? getGlobalOmcStatePath("notify", "whatsapp-cloud-inbox");
+  return renderDeferredMedia(message, {
+    allowed: options.allowed ?? ((senderId) => senderAllowed("whatsapp-cloud", senderId, env)),
+    enabled: channelMediaEnabled(env),
+    folder: join(inboxDir, message.messageId.replace(/[^A-Za-z0-9_-]/g, "_")),
+    maxBytes: options.maxBytes ?? mediaLimitBytes(getReplyConfig()?.mediaMaxMb),
+    download: (file, dest, maxBytes) => downloadWhatsAppMedia(file, dest, maxBytes, settings, fetchImpl),
+    transcribe:
+      options.transcribe ?? (async (audioPath) => (await import("../channel-audio.js")).transcribeChannelAudio(audioPath)),
+  });
+}
+
 export interface WhatsAppCloudRouteOptions {
   settings: WhatsAppCloudSettings;
-  /** Transport for the Graph API calls: the message and media lookups and downloads. */
-  fetchImpl?: typeof fetch;
-  /** Root of the per-message directories where downloaded media is saved. */
-  inboxDir: string;
+  /** Sender gate. A sender it refuses gets no message, and no file of its message is named. */
+  allowed: (senderId: string) => boolean;
+  /** Receives one line for each message of a sender the gate refuses. */
+  log?: (line: string) => void;
 }
 
 /** The Meta webhook: GET answers the subscription challenge, POST is checked by the app secret, then parsed. */
 export function whatsAppCloudRoute(options: WhatsAppCloudRouteOptions): WebhookRoute {
   const { settings } = options;
-  const context: CloudContext = { settings, fetchImpl: options.fetchImpl ?? fetch, inboxDir: options.inboxDir };
+  const context: CloudContext = { settings, allowed: options.allowed, log: options.log };
   return {
     path: WHATSAPP_CLOUD_PATH,
     ready: () => settings.appSecret !== undefined,
@@ -382,7 +422,10 @@ export function whatsAppCloudRoute(options: WhatsAppCloudRouteOptions): WebhookR
 export const whatsAppCloudAdapter: PlatformAdapter = {
   id: "whatsapp-cloud",
   durableInbound: true,
-  beforePrompt: (message) => whatsAppCloudBeforePrompt(message),
+  async beforePrompt(message) {
+    if (!(await renderWhatsAppCloudMedia(message))) return false;
+    return whatsAppCloudBeforePrompt(message);
+  },
   send: (payload) => sendWhatsAppCloud(payload),
   async startInbound(onMessage, signal, log) {
     const settings = whatsAppCloudSettings();
@@ -396,7 +439,7 @@ export const whatsAppCloudAdapter: PlatformAdapter = {
     const { senderAllowed } = await import("./inbound.js");
     await serveWebhookUntil(
       {
-        route: whatsAppCloudRoute({ settings, inboxDir: getGlobalOmcStatePath("notify", "whatsapp-cloud-inbox") }),
+        route: whatsAppCloudRoute({ settings, allowed: (senderId) => senderAllowed("whatsapp-cloud", senderId), log }),
         host: settings.host,
         port: settings.port,
         allowed: (message) => senderAllowed("whatsapp-cloud", message.senderId),

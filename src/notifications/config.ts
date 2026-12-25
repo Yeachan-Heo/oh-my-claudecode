@@ -1068,7 +1068,7 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
   const notifConfig = getNotificationConfig();
   if (!notifConfig?.enabled) return null;
 
-  // Check if any reply-capable platform (discord-bot, telegram, or slack-bot) is enabled.
+  // Check if any reply-capable platform (discord-bot, telegram, slack-bot, feishu, or a chat adapter switched on, such as teams or whatsapp-cloud) is enabled.
   // Supports event-level platform config (not just top-level defaults).
   const hasDiscordBot = !!getEnabledReplyPlatformConfig<DiscordBotNotificationConfig>(
     notifConfig,
