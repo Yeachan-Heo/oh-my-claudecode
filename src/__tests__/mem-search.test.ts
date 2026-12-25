@@ -7,7 +7,7 @@
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { closeStore, openStore, search, upsert } from '../../scripts/lib/fts-store.mjs';
@@ -324,6 +324,29 @@ describe('mem tools through the server bound to a directory', () => {
       ]);
       expect(getMem(store, plain, 'obsown00001')?.text).toBe('OBSWORD of the own session');
       expect(getMem(store, plain, 'obsforeign1')).toBeNull();
+      closeStore(store);
+    });
+  });
+
+  it('finds the default ~/.omc of a home that is a git repository reached through a symlink', () => {
+    const parent = mkdtempSync(join(tmpdir(), 'omc-mem-link-'));
+    createdDirs.push(parent);
+    const real = join(parent, 'real');
+    const link = join(parent, 'home');
+    mkdirSync(real);
+    symlinkSync(real, link);
+    execFileSync('git', ['init', '-q', real]);
+    withHome(link, () => {
+      writeProjectTranscript(real, 'real.jsonl', [JSON.stringify({
+        type: 'user', sessionId: 'sess-own', timestamp: '2026-12-07T08:00:00.000Z', cwd: real,
+        message: { role: 'user', content: 'OWNWORD in the home repository' },
+      })]);
+      const store = openMemStore(real)!;
+      indexMemSources(store, real);
+      upsert(store, 'observation', 'obs-ref', [
+        { key: 'obsforeign2', pos: 1, text: 'OBSWORD of a foreign session', created: Date.now(), session: 'sess-foreign' },
+      ]);
+      expect(getMem(store, real, 'obsforeign2')).toBeNull();
       closeStore(store);
     });
   });
