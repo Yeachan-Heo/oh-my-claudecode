@@ -300,7 +300,11 @@ describe('omc memory export, lint and import', () => {
     writeText(skill, `key ${secret}\nnew step\n`);
     await writeProjectMemory(src, [{ ...note('kept'), category: 'ops <private>host</private>' }], [{ ...directive, priority: 'high' }]);
     writePage(src, { ...titled, frontmatter: { ...titled.frontmatter, title, tags: ['local'] } });
-    expect(await memoryImportCommand(bundle, { project: src })).toBe(0);
+    errored.length = 0;
+    expect(await memoryImportCommand(bundle, { project: src })).toBe(1);
+    expect(errored.join('\n')).toContain('warning: skill .omc/skills/deploy.md was not replaced');
+    expect(errored.join('\n')).toMatch(/warning: directive dir-\S+ was not replaced/);
+    expect(errored.join('\n')).toContain('warning: wiki page title.md was not replaced');
 
     expect(readFileSync(skill, 'utf8')).toBe(`key ${secret}\nnew step\n`);
     expect((await loadProjectMemory(src))?.userDirectives).toMatchObject([{ ...directive, priority: 'high' }]);
