@@ -54,13 +54,12 @@ import { getGlobalOmcStateRoot } from "../utils/paths.js";
 import {
   drainAfterSuccess,
   isAcceptedWebhookUrl,
+  maskedQueueBody,
   outboxEnabled,
   postDelivery,
   queueDelivery,
   resolveSecret,
 } from "./outbox.js";
-import { redactReplyTokens } from "./redact.js";
-import { loadSecretLiterals, maskStoredSecretsIn } from "../../scripts/lib/secret-literals.mjs";
 
 /** Per-request timeout for individual platform sends */
 const SEND_TIMEOUT_MS = 10_000;
@@ -68,7 +67,7 @@ const SEND_TIMEOUT_MS = 10_000;
 const DOCUMENT_RESPONSE_TIMEOUT_MS = 60_000;
 
 /** Overall dispatch timeout for all platforms combined. Must be >= SEND_TIMEOUT_MS */
-const DISPATCH_TIMEOUT_MS = 15_000;
+export const DISPATCH_TIMEOUT_MS = 15_000;
 
 /** Time for all parts of one split message together, kept below DISPATCH_TIMEOUT_MS so the other platforms' results survive. */
 const CHUNK_SERIES_BUDGET_MS = DISPATCH_TIMEOUT_MS - 2_000;
@@ -700,10 +699,14 @@ export function replyMessageIds(result: NotificationResult): string[] {
 export async function sendTelegram(
   config: TelegramNotificationConfig,
   payload: NotificationPayload,
+  options: { replyMarkup?: unknown } = {},
 ): Promise<NotificationResult> {
-  if (!channelMediaEnabled()) return sendTelegramText(config, payload);
-  return sendChunks("telegram", chunkBlock(payload.message, TELEGRAM_MAX_TEXT_LENGTH), (text) =>
-    sendTelegramText(config, { ...payload, message: text }),
+  if (!channelMediaEnabled()) return sendTelegramText(config, payload, options.replyMarkup);
+  const chunks = chunkBlock(payload.message, TELEGRAM_MAX_TEXT_LENGTH);
+  let sent = 0;
+  // Buttons go once, under the last part of a split message.
+  return sendChunks("telegram", chunks, (text) =>
+    sendTelegramText(config, { ...payload, message: text }, ++sent === chunks.length ? options.replyMarkup : undefined),
   );
 }
 
@@ -713,6 +716,7 @@ export async function sendTelegram(
 async function sendTelegramText(
   config: TelegramNotificationConfig,
   payload: NotificationPayload,
+  replyMarkup?: unknown,
 ): Promise<NotificationResult> {
   if (!config.enabled || !config.botToken || !config.chatId) {
     return { platform: "telegram", success: false, error: "Not configured" };
@@ -738,7 +742,8 @@ async function sendTelegramText(
         ),
         tags,
       );
-    const message = { chat_id: config.chatId, text: textFor(parseMode) };
+    const markup = replyMarkup ? { reply_markup: replyMarkup } : {};
+    const message = { chat_id: config.chatId, text: textFor(parseMode), ...markup };
     // Both attempts share one SEND_TIMEOUT_MS budget, so a Markdown refusal followed by a plain-text retry cannot outlive
     // the overall dispatch deadline and discard deliveries that already succeeded on other platforms.
     const deadline = Date.now() + SEND_TIMEOUT_MS;
@@ -753,7 +758,7 @@ async function sendTelegramText(
     // Telegram refuses Markdown it cannot parse (an unpaired _, * or backtick) with HTTP 400. The same text is then sent once
     // as plain text, so the user still gets the message.
     if (sent.status === 400 && /can't parse entities/i.test(sent.description ?? "")) {
-      sent = await sendWithinDeadline({ chat_id: config.chatId, text: textFor(undefined) });
+      sent = await sendWithinDeadline({ chat_id: config.chatId, text: textFor(undefined), ...markup });
     }
     return sent.result;
   } catch (error) {
@@ -1321,29 +1326,16 @@ function queueWebhook(
   // Custom headers may carry credentials, so the queue never stores them (see outbox.ts). A
   // delivery queued without them would be refused on every try and expire silently.
   if (config.headers !== undefined && Object.keys(config.headers).length > 0) return;
-  // A secret store that cannot be read leaves nothing to mask with: the delivery is not written.
-  const secrets = loadSecretLiterals();
-  if (secrets.notice !== "" || secrets.withheld !== "") return;
-  const mask = (text: string): string => redactReplyTokens(maskStoredSecretsIn(text, secrets.literals));
+  const queued = maskedQueueBody(body);
+  if (queued === undefined) return;
   queueDelivery(requestId, {
     kind: "notify",
     url: config.url,
     method: config.method === "PUT" ? "PUT" : "POST",
     secretEnv: config.secretEnv ?? null,
     createdAt,
-    // The queued copy lies on disk until a later drain sends it.
-    body: maskForQueue(body, mask) as Record<string, unknown>,
+    body: queued,
   });
-}
-
-/** Every string of a queued delivery with the stored secrets and the token shapes masked. */
-function maskForQueue(value: unknown, mask: (text: string) => string): unknown {
-  if (typeof value === "string") return mask(value);
-  if (Array.isArray(value)) return value.map((entry) => maskForQueue(entry, mask));
-  if (value !== null && typeof value === "object") {
-    return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, maskForQueue(entry, mask)]));
-  }
-  return value;
 }
 
 /**

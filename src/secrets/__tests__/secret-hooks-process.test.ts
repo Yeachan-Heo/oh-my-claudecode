@@ -14,6 +14,7 @@ import * as store from '../../../scripts/lib/secret-store.mjs';
 const VALUE = 'SEKRET-PROCES-5d1c0b7e';
 const POST = join(import.meta.dirname, '../../../scripts/post-tool-verifier.mjs');
 const FAILURE = join(import.meta.dirname, '../../../scripts/post-tool-use-failure.mjs');
+const OBSERVATION = join(import.meta.dirname, '../../../scripts/observation-capture.mjs');
 const IS_WINDOWS = process.platform === 'win32';
 
 let home: string;
@@ -244,5 +245,27 @@ describe('the hooks as processes with a stored secret', () => {
     expect(out).not.toContain(VALUE);
     expect(JSON.parse(out).hookSpecificOutput.additionalContext).toContain('could not be masked: do not repeat its text');
     expect(filesHoldingValue()).toEqual([]);
+  });
+
+  it('OMC_OBSERVATIONS: keeps the value out of the observation queue when a command and its output carry it', () => {
+    runHook(OBSERVATION, {
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Bash',
+      tool_input: { command: `echo ${VALUE}` },
+      tool_response: { stdout: `printed ${VALUE}`, stderr: '', interrupted: false, isImage: false },
+    }, { OMC_OBSERVATIONS: '1' });
+    expect(filesUnder(home).some((file) => !file.startsWith(join(home, 'omc', 'secrets')))).toBe(true);
+    expect(filesHoldingValue()).toEqual([]);
+  });
+
+  it('OMC_OBSERVATIONS: queues nothing when the secret store cannot be read', () => {
+    writeFileSync(join(home, 'omc', 'secrets', 'store.json'), '{');
+    runHook(OBSERVATION, {
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Bash',
+      tool_input: { command: `echo ${VALUE}` },
+      tool_response: { stdout: `printed ${VALUE}`, stderr: '', interrupted: false, isImage: false },
+    }, { OMC_OBSERVATIONS: '1' });
+    expect(filesUnder(home).filter((file) => !file.startsWith(join(home, 'omc', 'secrets')))).toEqual([]);
   });
 });

@@ -71,7 +71,7 @@ vi.mock("../config.js", async (importOriginal) => ({
     if (followThrough.invalid) throw new Error("notifications.followThrough.sources must be an array");
     return { ownerId: "42", sources: ["tg:123", "tg:-5", "dc:555", "sl:C1", "lk:oc_1"] };
   },
-  getReplyConfig: () => ({
+  getReplyListenerConfig: () => ({
     enabled: true,
     pollIntervalMs: 3000,
     maxMessageLength: 500,
@@ -80,13 +80,11 @@ vi.mock("../config.js", async (importOriginal) => ({
     authorizedDiscordUserIds: [],
     authorizedSlackUserIds: ["U42"],
     routes: [],
-  }),
-  getNotificationConfig: () => ({ enabled: true }),
-  getReplyListenerPlatformConfig: () => ({
     slackAppToken: "xapp-token",
     slackBotToken: "xoxb-token",
     slackChannelId: "C1",
   }),
+  getNotificationConfig: () => ({ enabled: true }),
 }));
 
 vi.mock("../slack-socket.js", () => ({

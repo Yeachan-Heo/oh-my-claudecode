@@ -1095,6 +1095,58 @@ export function getFollowThroughConfig(): FollowThroughPolicy {
   };
 }
 
+/** A relay connector counts as a reply source when OMC_RELAY=1 and its URL is set. */
+function relayInboundConfigured(notifConfig: NotificationConfig): boolean {
+  return process.env.OMC_RELAY === "1" && !!notifConfig.adapters?.relay?.url;
+}
+
+/**
+ * What the reply listener daemon runs, or null when there is nothing to run.
+ *
+ * With reply listening on, it is the full reply config with the platform tokens. With reply listening off and a relay
+ * configured, it is the relay inbound alone (relayOnly): no platform tokens, no routes, no X, and no other platform polled.
+ * An explicit OMC_REPLY_ENABLED=false turns the whole daemon off, relay included.
+ */
+export function getReplyListenerConfig(): (import("./types.js").ReplyConfig & ReturnType<typeof getReplyListenerPlatformConfig>) | null {
+  const notifConfig = getNotificationConfig();
+  const replyConfig = getReplyConfig();
+  if (replyConfig) return { ...replyConfig, ...getReplyListenerPlatformConfig(notifConfig) };
+  if (process.env.OMC_REPLY_ENABLED === "false") return null;
+  if (!notifConfig?.enabled || !relayInboundConfigured(notifConfig)) return null;
+  const replyRaw = (readRawConfig()?.notifications as any)?.reply;
+  return { ...readReplySettings(replyRaw), enabled: false, routes: [], rooms: [], x: undefined, relayOnly: true };
+}
+
+/** The limits and the authorized senders from the environment and the file. */
+function readReplySettings(replyRaw: any) {
+  return {
+    pollIntervalMs:
+      parsePositiveInt(process.env.OMC_REPLY_POLL_INTERVAL_MS) ??
+      parsePositiveInt(replyRaw?.pollIntervalMs) ??
+      3000,
+    maxMessageLength: replyRaw?.maxMessageLength ?? 500,
+    rateLimitPerMinute:
+      parsePositiveInt(process.env.OMC_REPLY_RATE_LIMIT) ??
+      parsePositiveInt(replyRaw?.rateLimitPerMinute) ??
+      10,
+    includePrefix:
+      process.env.OMC_REPLY_INCLUDE_PREFIX === "true"
+        ? true
+        : process.env.OMC_REPLY_INCLUDE_PREFIX === "false"
+          ? false
+          : replyRaw?.includePrefix !== false,
+    authorizedDiscordUserIds: parseDiscordUserIds(
+      process.env.OMC_REPLY_DISCORD_USER_IDS,
+      replyRaw?.authorizedDiscordUserIds,
+    ),
+    authorizedSlackUserIds: parseSlackUserIds(
+      process.env.OMC_REPLY_SLACK_USER_IDS,
+      replyRaw?.authorizedSlackUserIds,
+    ),
+    mediaMaxMb: parsePositiveInt(replyRaw?.mediaMaxMb),
+  };
+}
+
 /**
  * Get reply injection configuration.
  *
@@ -1147,23 +1199,15 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
       : process.env.OMC_REPLY_ENABLED === "true" || replyRaw?.enabled === true;
   if (!enabled) return null;
 
-  const authorizedDiscordUserIds = parseDiscordUserIds(
-    process.env.OMC_REPLY_DISCORD_USER_IDS,
-    replyRaw?.authorizedDiscordUserIds,
-  );
+  const settings = readReplySettings(replyRaw);
 
   // SECURITY: If Discord bot is enabled but no authorized user IDs, log warning
-  if (platforms.includes("discord-bot") && authorizedDiscordUserIds.length === 0) {
+  if (platforms.includes("discord-bot") && settings.authorizedDiscordUserIds.length === 0) {
     console.warn(
       "[notifications] Discord reply listening disabled: authorizedDiscordUserIds is empty. " +
       "Set OMC_REPLY_DISCORD_USER_IDS or add to .omc-config.json notifications.reply.authorizedDiscordUserIds"
     );
   }
-
-  const authorizedSlackUserIds = parseSlackUserIds(
-    process.env.OMC_REPLY_SLACK_USER_IDS,
-    replyRaw?.authorizedSlackUserIds,
-  );
 
   // Routes are read only with OMC_REPLY_ROUTES=1. A route or a room that fails validation turns the routes off and logs
   // why; the rest of the reply configuration still starts. Rooms are read only while OMC_ROOM_EVENTS=1; without the switch
@@ -1203,24 +1247,7 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
 
   return {
     enabled: true,
-    pollIntervalMs:
-      parsePositiveInt(process.env.OMC_REPLY_POLL_INTERVAL_MS) ??
-      parsePositiveInt(replyRaw?.pollIntervalMs) ??
-      3000,
-    maxMessageLength: replyRaw?.maxMessageLength ?? 500,
-    rateLimitPerMinute:
-      parsePositiveInt(process.env.OMC_REPLY_RATE_LIMIT) ??
-      parsePositiveInt(replyRaw?.rateLimitPerMinute) ??
-      10,
-    includePrefix:
-      process.env.OMC_REPLY_INCLUDE_PREFIX === "true"
-        ? true
-        : process.env.OMC_REPLY_INCLUDE_PREFIX === "false"
-          ? false
-          : replyRaw?.includePrefix !== false,
-    authorizedDiscordUserIds,
-    authorizedSlackUserIds,
-    mediaMaxMb: parsePositiveInt(replyRaw?.mediaMaxMb),
+    ...settings,
     routes,
     rooms,
     x,
