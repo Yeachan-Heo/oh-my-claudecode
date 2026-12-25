@@ -187,11 +187,7 @@ import { aliasRetirementCommand, ALIAS_RETIREMENT_HELP } from './commands/alias-
 import { skillCuratorCommand } from './commands/skill-curator.js';
 import { moaCommand, MOA_HELP } from './commands/moa.js';
 import { toolpruneCommand, TOOLPRUNE_HELP } from './commands/toolprune.js';
-import {
-  teleportCommand,
-  teleportListCommand,
-  teleportRemoveCommand
-} from './commands/teleport.js';
+import { removedCommand } from './removed-command.js';
 import { publishCommand } from './commands/publish.js';
 import { integrationBranchCommand } from './commands/integration-branch.js';
 
@@ -1452,89 +1448,8 @@ waitCmd
 program.addCommand(escalateCommand());
 
 
-/**
- * Teleport command - Quick worktree creation
- *
- * Usage:
- * - `omc teleport '#123'` - Create worktree for issue/PR #123
- * - `omc teleport my-feature` - Create worktree for feature branch
- * - `omc teleport list` - List existing worktrees
- * - `omc teleport remove <path>` - Remove a worktree
- */
-const teleportCmd = program
-  .command('teleport [ref]')
-  .description("Create git worktree for isolated development (e.g., omc teleport '#123')")
-  .option('--worktree', 'Create worktree (default behavior, flag kept for compatibility)')
-  .option('-p, --path <path>', 'Custom worktree path (default: ~/Workspace/omc-worktrees/)')
-  .option('-b, --base <branch>', 'Base branch to create from (default: main)')
-  .option('--json', 'Output as JSON')
-  .addHelpText('after', `
-Examples:
-  $ omc teleport '#42'           Create worktree for issue/PR #42
-  $ omc teleport add-auth        Create worktree for a feature branch
-  $ omc teleport list            List existing worktrees
-  $ omc teleport remove ./path   Remove a worktree
-
-Note:
-  In many shells, # starts a comment. Quote refs: omc teleport '#42'`)
-  .action(async (ref: string | undefined, options) => {
-    if (!ref) {
-      // No ref provided, show help
-      console.log(chalk.blue('Teleport - Quick worktree creation\n'));
-      console.log('Usage:');
-      console.log('  omc teleport <ref>           Create worktree for issue/PR/feature');
-      console.log('  omc teleport list            List existing worktrees');
-      console.log('  omc teleport remove <path>   Remove a worktree');
-      console.log('');
-      console.log('Reference formats:');
-      console.log("  '#123'                       Issue/PR in current repo (quoted for shell safety)");
-      console.log('  owner/repo#123               Issue/PR in specific repo');
-      console.log('  my-feature                   Feature branch name');
-      console.log('  https://github.com/...       GitHub URL');
-      console.log('');
-      console.log(chalk.yellow("Note: In many shells, # starts a comment. Quote refs: omc teleport '#42'"));
-      console.log('');
-      console.log('Examples:');
-      console.log("  omc teleport '#42'           Create worktree for issue #42");
-      console.log('  omc teleport add-auth        Create worktree for feature "add-auth"');
-      console.log('');
-      return;
-    }
-
-    const result = await teleportCommand(ref, {
-      worktree: true, // Always create worktree
-      worktreePath: options.path,
-      base: options.base,
-      json: options.json,
-    });
-    if (!result.success) {
-      // teleportCommand prints the error only in text mode. Set the exit code
-      // instead of exiting, so that a long error reaches a pipe in full.
-      if (options.json) {
-        console.log(JSON.stringify({ success: false, error: result.error }));
-      }
-      process.exitCode = 1;
-    }
-  });
-
-teleportCmd
-  .command('list')
-  .description('List existing worktrees in ~/Workspace/omc-worktrees/')
-  .option('--json', 'Output as JSON')
-  .action(async (_options, command) => {
-    await teleportListCommand({ json: command.optsWithGlobals().json });
-  });
-
-teleportCmd
-  .command('remove <path>')
-  .alias('rm')
-  .description('Remove a worktree')
-  .option('-f, --force', 'Force removal even with uncommitted changes')
-  .option('--json', 'Output as JSON')
-  .action(async (path: string, options, command) => {
-    const exitCode = await teleportRemoveCommand(path, { ...options, json: command.optsWithGlobals().json });
-    if (exitCode !== 0) process.exit(exitCode);
-  });
+// `omc teleport` was removed: Claude Code creates worktrees itself.
+removedCommand(program, 'teleport', 'Use `claude --worktree "#123"` or `claude --worktree <name>` instead.');
 
 /**
  * `omc publish <session-id> --yes` publishes a session as a static Cloudflare Pages site. It needs OMC_PUBLISH=1;

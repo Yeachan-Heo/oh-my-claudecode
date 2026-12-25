@@ -1,13 +1,11 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-// `wait`, `teleport` and `doctor` define --json themselves, so Commander hands a
+// `wait` and `doctor` define --json themselves, so Commander hands a
 // --json given after their subcommands to the parent. These subcommands read it
 // with optsWithGlobals(), like `doctor team-routing`.
 const mocks = vi.hoisted(() => ({
   waitStatusCommand: vi.fn(),
   waitDetectCommand: vi.fn(),
-  teleportListCommand: vi.fn(),
-  teleportRemoveCommand: vi.fn(),
   doctorConflictsCommand: vi.fn(),
   doctorCacheCommand: vi.fn(),
 }));
@@ -16,11 +14,6 @@ vi.mock('../commands/wait.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../commands/wait.js')>()),
   waitStatusCommand: mocks.waitStatusCommand,
   waitDetectCommand: mocks.waitDetectCommand,
-}));
-vi.mock('../commands/teleport.js', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../commands/teleport.js')>()),
-  teleportListCommand: mocks.teleportListCommand,
-  teleportRemoveCommand: mocks.teleportRemoveCommand,
 }));
 vi.mock('../commands/doctor-conflicts.js', () => ({
   doctorConflictsCommand: mocks.doctorConflictsCommand,
@@ -73,21 +66,6 @@ describe('--json on subcommands whose parent also defines --json', () => {
     expect(mocks.waitDetectCommand).toHaveBeenCalledWith({ json: true, lines: 30 });
   });
 
-  it('passes --json to teleport list', async () => {
-    await parse(['teleport', 'list', '--json']);
-    expect(mocks.teleportListCommand).toHaveBeenCalledWith({ json: true });
-  });
-
-  it('passes --json to teleport remove', async () => {
-    await parse(['teleport', 'remove', 'feat/x', '--json']);
-    expect(mocks.teleportRemoveCommand).toHaveBeenCalledWith('feat/x', { json: true });
-  });
-
-  it('passes --json to teleport rm and keeps --force', async () => {
-    await parse(['teleport', 'rm', 'feat/x', '--force', '--json']);
-    expect(mocks.teleportRemoveCommand).toHaveBeenCalledWith('feat/x', { force: true, json: true });
-  });
-
   it('passes --json to doctor conflicts', async () => {
     await parse(['doctor', 'conflicts', '--json']);
     expect(mocks.doctorConflictsCommand).toHaveBeenCalledWith({ json: true });
@@ -100,9 +78,7 @@ describe('--json on subcommands whose parent also defines --json', () => {
   });
 
   it('leaves text output alone without --json', async () => {
-    await parse(['teleport', 'list']);
     await parse(['doctor', 'conflicts']);
-    expect(mocks.teleportListCommand).toHaveBeenCalledWith({});
     expect(mocks.doctorConflictsCommand).toHaveBeenCalledWith({});
   });
 });
