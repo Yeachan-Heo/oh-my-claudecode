@@ -2316,3 +2316,12 @@ export function errorSeriesKey(toolName, toolInput, error) {
       : `${toolName}|${hash}`;
   return { signature, hash, path, pathHash, key };
 }
+
+/**
+ * The key of one call, for the successful call that ends its series: the collapsed command of a
+ * Bash or PowerShell call, the whole input of any other call. Only its hash is persisted.
+ */
+export function callKey(toolName, toolInput) {
+  if (toolName === 'Bash' || toolName === 'PowerShell') return commandHash(toolName, toolInput);
+  return hash16(JSON.stringify(toolInput ?? null));
+}
