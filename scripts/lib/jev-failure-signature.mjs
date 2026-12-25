@@ -2231,7 +2231,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
 // The whole command with insignificant whitespace collapsed: `cd x && grep a` and `grep b`
 // differ, and so do two `python -m` or `bash -c` calls to different tools. Quoted and escaped
 // whitespace is significant and stays as written. Only its hash reaches the state file.
-const commandHash = (toolName, toolInput) => hash16(collapseShellWhitespace(commandText(toolInput), toolName));
+const commandHash = (toolName, toolInput) => hash16(JSON.stringify([toolName, collapseShellWhitespace(commandText(toolInput), toolName)]));
 
 // Positive-integer threshold override from the environment, or the default.
 function thresholdFromEnv(value, fallback) {
@@ -2311,11 +2311,13 @@ export function errorSeriesKey(toolName, toolInput, error) {
   const path = mutatedFilePath(toolName, toolInput);
   const pathHash = path ? hash16(path) : null;
   const shellExit = (toolName === 'Bash' || toolName === 'PowerShell') && isExitCodeError(error);
-  const key = pathHash
-    ? `mut|${toolName}|${pathHash}` // the path replaces the signature for a mutating command
+  // A fixed-length hash of the parts: a long tool name or command cannot grow the state file.
+  const parts = pathHash
+    ? ['mut', toolName, pathHash] // the path replaces the signature for a mutating command
     : shellExit
-      ? `${toolName}|${hash}|${commandHash(toolName, toolInput)}`
-      : `${toolName}|${hash}`;
+      ? [toolName, hash, commandHash(toolName, toolInput)]
+      : [toolName, hash];
+  const key = hash16(JSON.stringify(parts));
   return { signature, hash, path, pathHash, key };
 }
 

@@ -303,9 +303,9 @@ function writeFailureSeriesState(stateDir, toolName, retryCount, statePath, addi
         text = JSON.stringify(trimmed, null, 2);
         if (Buffer.byteLength(text) <= STATE_LIMIT_BYTES) break;
       }
-      // Last resort: the other series go, the latest call stays.
-      if (Buffer.byteLength(text) > STATE_LIMIT_BYTES) {
-        trimmed = { ...trimmed, series: [] };
+      // Last resort: the oldest other series go one at a time (`series` is newest first); the latest call stays.
+      while (Buffer.byteLength(text) > STATE_LIMIT_BYTES && Array.isArray(trimmed.series) && trimmed.series.length > 0) {
+        trimmed = { ...trimmed, series: trimmed.series.slice(0, -1) };
         text = JSON.stringify(trimmed, null, 2);
       }
       errorState = trimmed;
