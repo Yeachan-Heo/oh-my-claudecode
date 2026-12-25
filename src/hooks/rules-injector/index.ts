@@ -123,6 +123,7 @@ export function createRulesInjectorHook(workingDirectory: string) {
   function processFilePathForRules(
     filePath: string,
     sessionId: string,
+    agentId: string,
     maxChars: number,
     measure: (text: string) => number,
     scheduleCommit: (commit: () => void) => void,
@@ -131,7 +132,9 @@ export function createRulesInjectorHook(workingDirectory: string) {
     if (!resolved || isInNodeModules(resolved)) return '';
 
     const projectRoot = findProjectRoot(resolved);
-    const cache = getSessionCache(sessionId);
+    // The injected-rule record is per session, and per subagent within it. The InstructionsLoaded journal is per session only.
+    const storeKey = agentId ? `${sessionId}.${agentId}` : sessionId;
+    const cache = getSessionCache(storeKey);
     // Files that Claude Code loaded natively are not injected again. Kept apart from cache.realPaths, which is
     // persisted: a compaction clears the journal, and the files must then be injectable again.
     const nativeRealPaths = isNativeDedupeEnabled() ? loadInstructionsLoadedRealPaths(sessionId) : new Set<string>();
@@ -187,7 +190,7 @@ export function createRulesInjectorHook(workingDirectory: string) {
           cache.realPaths.add(entry.path);
           cache.contentHashes.add(entry.contentHash);
         }
-        saveInjectedRules(sessionId, cache);
+        saveInjectedRules(storeKey, cache);
       });
     }
 
@@ -209,12 +212,13 @@ export function createRulesInjectorHook(workingDirectory: string) {
       maxChars: number = Infinity,
       measure: (text: string) => number = text => text.length,
       scheduleCommit: (commit: () => void) => void = commit => commit(),
+      agentId: string = '',
     ): string => {
       if (!TRACKED_TOOLS.includes(toolName.toLowerCase())) {
         return '';
       }
 
-      return processFilePathForRules(filePath, sessionId, maxChars, measure, scheduleCommit);
+      return processFilePathForRules(filePath, sessionId, agentId, maxChars, measure, scheduleCommit);
     },
 
     /**

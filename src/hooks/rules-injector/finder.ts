@@ -295,6 +295,8 @@ export function findRuleFiles(
           const stat = statSync(filePath);
           if (stat.isFile()) {
             const realPath = safeRealpathSync(filePath);
+            // A single-file rule that is a symlink to a target outside the project is not project context
+            if (realRoot && !isWithin(realPath, realRoot)) continue;
             if (!seenRealPaths.has(realPath)) {
               seenRealPaths.add(realPath);
               candidates.push({
