@@ -8619,6 +8619,9 @@ export async function startTeamV2(
       }
     >();
     try {
+      // A container launch record of an earlier team with this name must not bind the workers of this one.
+      forgetContainerLaunches(leaderCwd, sanitized);
+
       // Create state directories
       await mkdir(absPath(leaderCwd, TeamPaths.tasks(sanitized)), {
         recursive: true,
