@@ -1719,10 +1719,12 @@ export function destructiveCommandTargets(command, cwd) {
     // Whether a top-level command up to this one moves the directory or sets a GIT_ variable, at any level (movesDirectory). A shell text after one of
     // them does not run in a directory the guard knows: its target is uncertain, as it is for a text with a cd of its own.
     let movedBefore = false;
+    // Whether every top-level command before this one keeps the directory (closesScope): a word that is not in its list (source, eval, a function) may move it.
+    let scopeKeeps = true;
     for (let index = 0; index < commands.length; index += 1) {
       const own = ownAssigned(commands[index], assigned);
       if (index < topLevel && movesDirectory(commands[index])) movedBefore = true;
-      const runsAt = index < topLevel ? (movedBefore ? null : location) : (origin.get(commands[index]) ?? null);
+      const runsAt = index < topLevel ? (movedBefore || !scopeKeeps ? null : location) : (origin.get(commands[index]) ?? null);
       const parentFed = fedCommands.has(commands[index]);
       for (const tokens of expandGitAliases(commands[index], own)) {
         const nestedCommand = shellCommand(tokens);
@@ -1766,7 +1768,10 @@ export function destructiveCommandTargets(command, cwd) {
           break;
         }
       }
-      if (index < topLevel) location = moveLocation(location, commands[index], grouped);
+      if (index < topLevel) {
+        location = moveLocation(location, commands[index], grouped);
+        scopeKeeps = scopeKeeps && closesScope(commands[index]);
+      }
     }
     // The targets of the labels dev knows are the ones the second detector does not replace. An oversized text that a shell reads (fedOversized)
     // keeps its reason beside any target, since its commands are unread. Another oversized text keeps its reason only when no own target is known.

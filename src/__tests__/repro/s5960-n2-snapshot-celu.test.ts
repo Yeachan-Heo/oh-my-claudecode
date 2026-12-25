@@ -37,6 +37,7 @@ describe('destructive targets of shell texts (s5960-n2)', () => {
     ["bash -c 'git reset --hard'", () => repo],
     ["sh -c 'git reset --hard'", () => repo],
     ["bash -c \"bash -c 'git reset --hard'\"", () => repo],
+    ["git status; bash -c 'git reset --hard'", () => repo],
   ])('%s is certain and runs in the directory that holds it', (command, expectedDir) => {
     const target = targetOf(command);
     expect(target?.targetUncertain).toBe(false);
@@ -47,6 +48,10 @@ describe('destructive targets of shell texts (s5960-n2)', () => {
     "cd sub && bash -c 'git reset --hard'",
     "cd sub; echo ok && bash -c 'git reset --hard'",
     "test -d nie && cd sub; bash -c 'git reset --hard'",
+    "source e.sh; bash -c 'git reset --hard'",
+    ". ./e.sh && sh -c 'git reset --hard'",
+    "x=cd; $x sub; bash -c 'git reset --hard'",
+    "eval \"$X\"; bash -c 'git reset --hard'",
     "bash -c 'cd sub && git reset --hard'",
     "bash -c 'bash -c \"cd sub && git reset --hard\"'",
     "bash -c 'git -C $d reset --hard'",
