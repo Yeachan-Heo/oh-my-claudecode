@@ -247,7 +247,7 @@ if (mode === 'filter') {
           if (group && group.hooks) group.hooks = group.hooks.filter((hook) => !omcHook.test(commandOf(hook)));
           return group;
         })
-        .filter((group) => group.hooks == null || group.hooks.length > 0);
+        .filter((group) => group == null || group.hooks == null || group.hooks.length > 0);
     }
     for (const event of Object.keys(settings.hooks)) {
       if (Array.isArray(settings.hooks[event]) && settings.hooks[event].length === 0) delete settings.hooks[event];

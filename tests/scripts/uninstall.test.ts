@@ -296,6 +296,26 @@ describe.skipIf(process.platform !== 'linux')('scripts/uninstall.sh', () => {
       expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ model: 'kept' });
     });
 
+    it('keeps a null entry in a hook event list and removes only the OMC hook', () => {
+      const file = join(config, 'settings.json');
+      writeFileSync(file, JSON.stringify({
+        hooks: {
+          UserPromptSubmit: [
+            null,
+            { hooks: [{ type: 'command', command: `node "${config}/hooks/session-end.mjs"` }] },
+            { hooks: [{ type: 'command', command: 'echo mine' }] },
+          ],
+        },
+      }));
+
+      uninstall();
+
+      expect(JSON.parse(readFileSync(file, 'utf8')).hooks.UserPromptSubmit).toEqual([
+        null,
+        { hooks: [{ type: 'command', command: 'echo mine' }] },
+      ]);
+    });
+
     it('removes the OMC block from a CLAUDE.md with a byte order mark and keeps the mark', () => {
       const file = join(config, 'CLAUDE.md');
       writeFileSync(file, '\uFEFF<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\nmy notes\n');
