@@ -10,7 +10,7 @@ const SCRIPTS = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'scrip
 
 const ENTRY_POINTS = [
   { file: 'auto-commit.mjs', importPath: './lib/windows-search.mjs', firstStart: "await import('./lib/auto-checkpoint.mjs')" },
-  { file: 'session-archive.mjs', importPath: './lib/windows-search.mjs', firstStart: "await import('../dist/" },
+  { file: 'session-archive.mjs', importPath: './lib/windows-search.mjs', firstStart: 'await import(pathToFileURL(join(' },
   { file: join('lib', 'auto-commit.mjs'), importPath: './windows-search.mjs', firstStart: 'function git(' },
 ];
 

@@ -21,6 +21,8 @@ const QYAPI = "https://qyapi.weixin.qq.com/cgi-bin";
 /** message/send accepts at most 2048 bytes of text per message; longer text is split. */
 export const WECOM_TEXT_LIMIT_BYTES = 2048;
 /** Refresh the access token this long before it expires, in milliseconds. */
+/** One deadline for a whole send: the token request and every part share it, within the dispatcher's 15 s budget. */
+const SEND_TIMEOUT_MS = 10_000;
 const TOKEN_MARGIN_MS = 5 * 60 * 1000;
 const PKCS7_BLOCK = 32;
 const MAX_BODY_BYTES = 1024 * 1024;
@@ -243,11 +245,11 @@ export function createWecomAdapter(options: { env?: NodeJS.ProcessEnv; fetchImpl
   const fetchImpl = (): typeof fetch => options.fetchImpl ?? fetch;
   let cachedToken: { key: string; token: string; expiresAt: number } | undefined;
 
-  async function accessToken(settings: WecomSettings): Promise<string> {
+  async function accessToken(settings: WecomSettings, signal: AbortSignal): Promise<string> {
     const key = `${settings.corpId}:${settings.secret}`;
     if (cachedToken && cachedToken.key === key && cachedToken.expiresAt > Date.now()) return cachedToken.token;
     const query = new URLSearchParams({ corpid: settings.corpId, corpsecret: settings.secret });
-    const response = await fetchImpl()(`${QYAPI}/gettoken?${query.toString()}`, { method: "GET" });
+    const response = await fetchImpl()(`${QYAPI}/gettoken?${query.toString()}`, { method: "GET", signal });
     const body = (await response.json().catch(() => ({}))) as { errcode?: number; access_token?: string; expires_in?: number };
     if (!response.ok || body.errcode !== 0 || typeof body.access_token !== "string") {
       throw new Error(`WeCom gettoken failed: errcode ${String(body.errcode)}`);
@@ -266,7 +268,8 @@ export function createWecomAdapter(options: { env?: NodeJS.ProcessEnv; fetchImpl
         return { platform: "wecom", success: false, error: "OMC_WECOM_ALLOWED_USERS lists no recipient" };
       }
       try {
-        const token = await accessToken(settings);
+        const deadline = AbortSignal.timeout(SEND_TIMEOUT_MS);
+        const token = await accessToken(settings, deadline);
         const url = `${QYAPI}/message/send?access_token=${encodeURIComponent(token)}`;
         for (const part of splitUtf8(payload.message, WECOM_TEXT_LIMIT_BYTES)) {
           const response = await fetchImpl()(url, {
@@ -279,6 +282,7 @@ export function createWecomAdapter(options: { env?: NodeJS.ProcessEnv; fetchImpl
               text: { content: part },
               safe: 0,
             }),
+            signal: deadline,
           });
           const body = (await response.json().catch(() => ({}))) as { errcode?: number; errmsg?: string };
           if (!response.ok || body.errcode !== 0) {

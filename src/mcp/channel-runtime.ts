@@ -1,9 +1,12 @@
 import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
+import { channelInboxDir } from '../features/ai-comments/channel-inbox.js';
+import { rememberEmittedChat } from '../notifications/channel-actions.js';
 import { ChannelGate } from './channel-gate.js';
 import {
   acquireLease,
+  isRefusedRename,
   LEASE_REFRESH_MS,
   type LeaseOwner,
   processLeaseOwner,
@@ -11,13 +14,20 @@ import {
   releaseLease,
 } from './channel-lease.js';
 import { PendingChannelStore, channelAckTool } from './channel-pending.js';
-import { registerChannelTool, sendChannelEvent } from './channel-server.js';
-import { rememberEmittedChat } from '../notifications/channel-actions.js';
+import {
+  createChannelServer,
+  pollChannelInbox,
+  type RunChannelServerOptions,
+  registerChannelTool,
+  runChannelServer,
+  sendChannelEvent,
+} from './channel-server.js';
 import {
   type ChannelSourceContext,
   channelSourceNames,
   getChannelSource,
   type RegisteredChannelSource,
+  registerChannelSource,
 } from './channel-sources.js';
 
 /** Which registered sources this process starts. Built before the server exists, so the instructions can name them. */
@@ -67,12 +77,15 @@ export function planChannelSources(
   return { omcRoot: options.omcRoot, owner, started, heldElsewhere, leases, unknown };
 }
 
-/** The plan for the names that OMC_CHANNEL_SOURCES lists in `env`: the inbox when it is unset. */
+/**
+ * The plan for the names that OMC_CHANNEL_SOURCES lists in `env`: the inbox when it is unset. Without OMC_CHANNEL=1 the
+ * session does not take channel events, so no source starts and no lease is taken.
+ */
 export function planChannelSourcesFromEnv(
-  env: { readonly OMC_CHANNEL_SOURCES?: string },
+  env: { readonly OMC_CHANNEL?: string; readonly OMC_CHANNEL_SOURCES?: string },
   options: { omcRoot: string; owner?: LeaseOwner },
 ): ChannelSourcePlan {
-  return planChannelSources(channelSourceNames(env.OMC_CHANNEL_SOURCES), options);
+  return planChannelSources(env.OMC_CHANNEL === '1' ? channelSourceNames(env.OMC_CHANNEL_SOURCES) : [], options);
 }
 
 /** Instruction lines for the server: sources another session holds, and how to acknowledge durable events. */
@@ -86,6 +99,11 @@ export function sourceInstructions(plan: ChannelSourcePlan): string[] {
     );
   }
   return lines;
+}
+
+/** Releases the leases that a plan took. Used on close and when the client never sent initialized. */
+function releasePlanLeases(plan: ChannelSourcePlan): void {
+  for (const lease of plan.leases) releaseLease(lease.path, plan.owner);
 }
 
 /**
@@ -119,7 +137,7 @@ export function startChannelSources(
           return false;
         }
         const meta = event.meta ?? {};
-        // A reply through message_channel is allowed only to a chat that a source emitted in this session.
+        // A source message carrying meta.chat_id can be replied to at that chat in this session.
         if (meta.chat_id !== undefined) rememberEmittedChat(source.name, String(meta.chat_id));
         if (!store) {
           await sendChannelEvent(server, { source: source.name, content: event.content, meta });
@@ -128,7 +146,8 @@ export function startChannelSources(
         // The event is stored before it is sent, so a crash after the send does not lose it. The id starts with the source
         // name, so two sources that use the same id do not share an entry.
         const eventId = `${source.name}:${event.eventId ?? randomUUID()}`;
-        store.append({ eventId, content: event.content, meta });
+        // A repeated id is already pending, so it was sent in this session or redelivered at its start: it is not sent again.
+        if (!store.append({ eventId, content: event.content, meta })) return true;
         await sendChannelEvent(server, { source: source.name, content: event.content, meta: { ...meta, event_id: eventId } });
         return true;
       },
@@ -161,7 +180,16 @@ export function startChannelSources(
 
   const refreshTimers = plan.leases.map((lease) => {
     const timer = setInterval(() => {
-      if (refreshLease(lease.path, plan.owner)) return;
+      try {
+        if (refreshLease(lease.path, plan.owner)) return;
+      } catch (error) {
+        if (!isRefusedRename(error)) throw error;
+        // The lease file was not renamed, so it still holds the last refresh: the next tick tries again.
+        console.error(
+          `[omc-channel] could not refresh the lease of source ${lease.name}, retrying: ${(error as Error).message}`,
+        );
+        return;
+      }
       console.error(`[omc-channel] lost the lease of source ${lease.name}; stopping it`);
       controllers.get(lease.name)?.abort();
     }, LEASE_REFRESH_MS);
@@ -175,7 +203,39 @@ export function startChannelSources(
       for (const timer of refreshTimers) clearInterval(timer);
       for (const controller of controllers.values()) controller.abort();
       await Promise.allSettled(running);
-      for (const lease of plan.leases) releaseLease(lease.path, plan.owner);
+      releasePlanLeases(plan);
     },
   };
+}
+
+/**
+ * Registers the inbox source: the file queue that `omc watch comments --sink channel` writes. It starts unless OMC_CHANNEL_SOURCES
+ * is set without it. It is delivered directly, not through emit, so the sender gate does not see its events. Call once per process.
+ */
+export function registerInboxSource(): void {
+  registerChannelSource('inbox', (ctx) => pollChannelInbox(ctx.server, channelInboxDir(ctx.omcRoot), ctx.signal));
+}
+
+/**
+ * Serves the channel until the process ends. The sources of `plan` start when the client sends notifications/initialized,
+ * and stop, releasing their leases, when the server shuts down. Resolves with the shutdown reason.
+ */
+export function runChannelSources(options: {
+  plan: ChannelSourcePlan;
+  transport: RunChannelServerOptions['transport'];
+  allowedSenders: ReadonlySet<string>;
+  processRef?: RunChannelServerOptions['processRef'];
+}): Promise<string> {
+  const server = createChannelServer(sourceInstructions(options.plan));
+  let runtime: ChannelRuntime | undefined;
+  return runChannelServer({
+    server,
+    transport: options.transport,
+    processRef: options.processRef,
+    onInitialized: () => {
+      runtime = startChannelSources(server, options.plan, { allowedSenders: options.allowedSenders });
+    },
+    // Without initialized no source started, but the plan still holds its leases: they are released here too.
+    onShutdown: () => (runtime ? runtime.close() : releasePlanLeases(options.plan)),
+  });
 }

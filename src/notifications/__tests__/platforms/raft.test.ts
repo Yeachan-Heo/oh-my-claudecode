@@ -12,7 +12,7 @@ import {
 } from "../../platforms/raft.js";
 import { decideAdapterMessage, senderAllowed, type AdapterInboundContext } from "../../platforms/inbound.js";
 import { isAdapterActivated, platformAdapters } from "../../platforms/registry.js";
-import type { InboundMessage } from "../../inbound-router.js";
+import { ChatActivation, type InboundMessage, type RouteMatch } from "../../inbound-router.js";
 import type { ReplyRoute } from "../../types.js";
 
 const cleanups: (() => void)[] = [];
@@ -88,6 +88,7 @@ describe("Raft wake endpoint", () => {
       sender: "Raft Bridge",
       messageId: "evt-1",
       text: RAFT_WAKE_NOTICE,
+      replyToBot: true,
     });
     expect(RAFT_WAKE_NOTICE).toBe("Raft: nowe wiadomości, uruchom raft message check");
   });
@@ -287,6 +288,16 @@ describe("Raft routing", () => {
     const routed = decideAdapterMessage(message, contextFor({ OMC_RAFT_ALLOWED_USERS: "raft-bridge" }));
     expect(routed.action).toBe("route");
     if (routed.action === "route") expect(routed.match.paneId).toBe("%7");
+  });
+
+  it("injects a wake into a route that keeps the default mention activation", async () => {
+    const { endpoint, onWake } = await endpointWith();
+    await post(endpoint.url, "{}", { [RAFT_TOKEN_HEADER]: endpoint.token });
+    const message = onWake.mock.calls[0][0] as InboundMessage;
+    const match: RouteMatch = { route: { ...raftRoute, activation: "mention" }, key: "raft|wake", paneId: "%7" };
+    const injected = new ChatActivation().consider(match, [message]);
+    expect(injected).toHaveLength(1);
+    expect(injected[0]).toContain(RAFT_WAKE_NOTICE);
   });
 
   it("registers the adapter behind the OMC_RAFT switch", () => {

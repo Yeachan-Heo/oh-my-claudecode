@@ -82,6 +82,19 @@ describe("ntfy publish", () => {
     expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 
+  it("gives each publication a 10 s request timeout", async () => {
+    const timeout = vi.spyOn(AbortSignal, "timeout");
+    try {
+      const fetchImpl = vi.fn(async () => jsonResponse(200));
+      await sendNtfy({ ...payload, message: "short" }, env, fetchImpl as unknown as typeof fetch);
+      expect(timeout).toHaveBeenCalledWith(10_000);
+      const [, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit];
+      expect(init.signal).toBeInstanceOf(AbortSignal);
+    } finally {
+      timeout.mockRestore();
+    }
+  });
+
   it("reports a missing topic", async () => {
     const result = await sendNtfy(payload, {}, vi.fn() as unknown as typeof fetch);
     expect(result).toEqual({ platform: "ntfy", success: false, error: "OMC_NTFY_TOPIC is not set" });
@@ -168,8 +181,12 @@ describe("ntfy inbound", () => {
     const fetchImpl = vi.fn(async (input: string) => {
       urls.push(String(input));
       return urls.length === 1
-        ? streamResponse([`{"id":"m2","time":2,"event":"message","topic":"omc-topic","message":"first"}\n`])
-        : streamResponse([`{"id":"m3","time":3,"event":"message","topic":"omc-topic","message":"gap"}\n`]);
+        ? streamResponse([
+            `{"id":"o1","time":1,"event":"open","topic":"omc-topic"}\n`,
+            `{"id":"m2","time":2,"event":"message","topic":"omc-topic","message":"first"}\n`,
+            `{"id":"k1","time":3,"event":"keepalive","topic":"omc-topic"}\n`,
+          ])
+        : streamResponse([`{"id":"m3","time":4,"event":"message","topic":"omc-topic","message":"gap"}\n`]);
     });
     await runNtfyInbound({
       settings,

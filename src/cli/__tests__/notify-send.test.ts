@@ -40,6 +40,12 @@ vi.mock("https", async () => {
 
 import { runNotifySend, type NotifySendDeps } from "../commands/notify.js";
 
+// The handoff gate reads the screen state; pin it so the held-send case is deterministic on every host.
+vi.mock("../../lib/presence.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../lib/presence.js")>();
+  return { ...actual, readScreenLock: () => ({ state: "unlocked" as const }) };
+});
+
 const config: NotificationConfig = {
   enabled: true,
   telegram: { enabled: true, botToken: "123456:ABC", chatId: "-1001" },

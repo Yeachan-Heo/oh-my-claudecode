@@ -420,7 +420,7 @@ describe('parseJevEnv plan mode (OMC_JEV_PLAN_MODE)', () => {
 describe('OMC_JEV_PROFILE: the script channel and the TS channel agree on every point', () => {
   // Every registered point: a point a later change adds joins the matrix without an edit here.
   const POINTS = JEV_POINT_NAMES;
-  const ALL_SHADOW = ['loop-continuation', 'skill-trigger', 'model-routing', 'context-pruning', 'ralph-verdict', 'task-size', 'learner-extraction', 'slop-warning', 'simplifier-trigger'];
+  const ALL_SHADOW = ['loop-continuation', 'skill-trigger', 'model-routing', 'context-pruning', 'ralph-verdict', 'task-size', 'learner-extraction', 'slop-warning', 'simplifier-trigger', 'content-rule-judge'];
   const PROFILES = [undefined, '', 'evidenced', 'all-shadow', 'minimal', 'off'];
   const OMC_JEV_VALUES = [
     undefined, '', 'off', 'all', 'all:active', 'all:off', 'intent:active', 'learner-extraction:off', 'learner-extraction:active',

@@ -36,6 +36,8 @@ export interface ReadPresenceOptions {
   run?: PresenceCommandRunner;
   platform?: NodeJS.Platform;
   nowMs?: number;
+  /** Total time for all sources of one reading; each source gets what is left. */
+  budgetMs?: number;
 }
 
 export interface PresenceHintOptions extends ReadPresenceOptions {
@@ -53,6 +55,19 @@ const QUERY_TIMEOUT_MS = 2000;
 const POWERSHELL_TIMEOUT_MS = 5000;
 // A hint reads the source at most this often per session; between reads it reuses the recorded state.
 const HINT_REUSE_MS = 30_000;
+// All sources of one reading share this budget, so a slow source cannot hold a hook past its timeout.
+const READ_BUDGET_MS = 2500;
+/** Budget of the one reading a session-end job takes in its worker, before its callback and notification actions. */
+export const SESSION_END_READ_BUDGET_MS = 1_500;
+/** Environment a notification process needs to take a presence reading (no hint switch: notify() does not read it). */
+export const PRESENCE_ENVIRONMENT_KEYS = [
+  "OMC_PRESENCE_GATE",
+  "OMC_PRESENCE_CMD",
+  "OMC_PRESENCE_ACTIVE_SECONDS",
+  "OMC_PRESENCE_SKIP_EVENTS",
+  "OMC_PRESENCE_PROFILE_ACTIVE",
+  "OMC_PRESENCE_PROFILE_AWAY",
+] as const;
 const DEFAULT_SKIP_EVENTS = "session-idle";
 // These events block a pipeline waiting for the user, so they are never skipped.
 const NEVER_SKIPPED_EVENTS: ReadonlySet<string> = new Set(["ask-user-question", "approval-request"]);
@@ -129,13 +144,15 @@ export async function readPresence(options: ReadPresenceOptions = {}): Promise<P
   const platform = options.platform ?? process.platform;
   const nowMs = options.nowMs ?? Date.now();
   const cmd = commandSetting(env);
+  const deadline = Date.now() + (options.budgetMs ?? READ_BUDGET_MS);
+  const timeLeft = (limitMs: number): number => Math.max(1, Math.min(limitMs, deadline - Date.now()));
 
   const sources: Array<{ source: string; idleSeconds: () => Promise<number> }> = [];
   if (cmd) {
     const [file, ...args] = cmd.split(/\s+/);
     sources.push({
       source: "cmd",
-      idleSeconds: async () => parseSeconds(await run(file, args, { timeoutMs: QUERY_TIMEOUT_MS, env })),
+      idleSeconds: async () => parseSeconds(await run(file, args, { timeoutMs: timeLeft(QUERY_TIMEOUT_MS), env })),
     });
   }
   if (env.TMUX) {
@@ -143,7 +160,7 @@ export async function readPresence(options: ReadPresenceOptions = {}): Promise<P
     sources.push({
       source: "tmux",
       idleSeconds: async () => {
-        const { stdout } = await tmuxExecAsync(["display", "-p", "#{client_activity}"], { timeout: QUERY_TIMEOUT_MS });
+        const { stdout } = await tmuxExecAsync(["display", "-p", "#{client_activity}"], { timeout: timeLeft(QUERY_TIMEOUT_MS) });
         return nowMs / 1000 - parseSeconds(stdout);
       },
     });
@@ -152,7 +169,7 @@ export async function readPresence(options: ReadPresenceOptions = {}): Promise<P
     sources.push({
       source: "ioreg",
       idleSeconds: async () => {
-        const output = await run("ioreg", ["-c", "IOHIDSystem"], { timeoutMs: QUERY_TIMEOUT_MS, env });
+        const output = await run("ioreg", ["-c", "IOHIDSystem"], { timeoutMs: timeLeft(QUERY_TIMEOUT_MS), env });
         const match = /"HIDIdleTime"\s*=\s*(\d+)/.exec(output);
         if (!match) throw new Error("HIDIdleTime missing");
         return Number(match[1]) / 1e9;
@@ -163,7 +180,7 @@ export async function readPresence(options: ReadPresenceOptions = {}): Promise<P
     sources.push({
       source: "xprintidle",
       idleSeconds: async () =>
-        parseSeconds(await run("xprintidle", [], { timeoutMs: QUERY_TIMEOUT_MS, env })) / 1000,
+        parseSeconds(await run("xprintidle", [], { timeoutMs: timeLeft(QUERY_TIMEOUT_MS), env })) / 1000,
     });
   }
   if (platform === "win32") {
@@ -173,7 +190,7 @@ export async function readPresence(options: ReadPresenceOptions = {}): Promise<P
       idleSeconds: async () =>
         parseSeconds(
           await run(powershellFile(env), ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], {
-            timeoutMs: POWERSHELL_TIMEOUT_MS,
+            timeoutMs: timeLeft(POWERSHELL_TIMEOUT_MS),
             env,
           }),
         ) / 1000,
@@ -181,6 +198,7 @@ export async function readPresence(options: ReadPresenceOptions = {}): Promise<P
   }
 
   for (const { source, idleSeconds } of sources) {
+    if (Date.now() >= deadline) break;
     try {
       const idle = await idleSeconds();
       if (Number.isFinite(idle)) return classify(idle, source, env);
@@ -208,6 +226,30 @@ export function presenceSkipEvents(env: NodeJS.ProcessEnv = process.env): Readon
       .map((name) => name.trim())
       .filter((name) => name !== "" && !NEVER_SKIPPED_EVENTS.has(name)),
   );
+}
+
+/** Environment a process needs to take a presence reading: the switches, and the inputs of the tmux, X11 and ssh sources. Empty without a switch. */
+export function presenceEnvironmentKeys(env: NodeJS.ProcessEnv = process.env): string[] {
+  if (!PRESENCE_ENVIRONMENT_KEYS.some((key) => env[key] !== undefined)) return [];
+  return [...PRESENCE_ENVIRONMENT_KEYS, "TMUX", "DISPLAY", "XAUTHORITY", ...(env.OMC_PRESENCE_CMD !== undefined ? ["SSH_AUTH_SOCK"] : [])];
+}
+
+/** Whether a session-end action needs the job's reading: a profile choice without OMC_NOTIFY_PROFILE (callback, notification), or the gate on session-end (notification). */
+export function sessionEndPresenceNeeded(actionName: "callback" | "notification"): boolean {
+  if (!process.env.OMC_NOTIFY_PROFILE && presenceProfilesConfigured()) return true;
+  return actionName === "notification" && presenceGateEnabled() && presenceSkipEvents().has("session-end");
+}
+
+/** Whether the presence gate skips an event for a reading: the gate is on, the event is listed, and the user is `active`. */
+export function presenceGateSkips(event: string, state: PresenceState): boolean {
+  return state === "active" && presenceGateEnabled() && presenceSkipEvents().has(event);
+}
+
+/** The session-end reading: at most SESSION_END_READ_BUDGET_MS, and never past the job deadline. */
+export async function readSessionEndPresence(deadlineAt: number): Promise<PresenceReading> {
+  const remaining = deadlineAt - Date.now();
+  if (remaining <= 0) return { state: "unknown", source: "none" };
+  return readPresence({ budgetMs: Math.min(SESSION_END_READ_BUDGET_MS, remaining) });
 }
 
 /** Profile choice by presence applies only when both profile names are set. */
@@ -285,6 +327,11 @@ export async function presenceHintCheck(options: PresenceHintOptions): Promise<P
       // The record is only a cache: without it the next prompt reads the source again.
     }
   };
+  // With no line due there is nothing to deliver, so the reading is recorded now: the reuse window starts at this prompt.
+  if (line === "") {
+    commit();
+    return { line, commit: () => {} };
+  }
   return { line, commit };
 }
 
@@ -295,45 +342,74 @@ export async function presenceHint(options: PresenceHintOptions): Promise<string
   return line;
 }
 
-// The chat handoff gate asks two yes-or-no questions: is the screen locked, and what does the user's own command answer.
+// The chat handoff gate asks whether the screen is locked. The user's own command is asked separately.
 const COMMAND_TIMEOUT_MS = 5000;
 /** The lock probes are quick local calls; a hung one must not hold a hook for long. */
 const LOCK_PROBE_TIMEOUT_MS = 1000;
 /** One answer is reused this long, so the platforms of one dispatch share a single probe. */
 const LOCK_CACHE_MS = 5000;
 
-let lockCache: { platform: NodeJS.Platform; at: number; locked: boolean } | undefined;
+export type ScreenState = "locked" | "unlocked" | "unknown";
 
-/** Standard output of a command, or "" when it cannot run. */
-function commandOutput(file: string, args: string[], timeout: number): string {
-  const result = spawnSync(file, args, { encoding: "utf-8", timeout });
-  return result.error ? "" : result.stdout;
+export interface ScreenLockReading {
+  state: ScreenState;
 }
 
-function probeScreenLocked(platform: NodeJS.Platform): boolean {
-  if (platform === "linux") {
-    const session = process.env.XDG_SESSION_ID ? [process.env.XDG_SESSION_ID] : [];
-    return commandOutput("loginctl", ["show-session", ...session, "-p", "LockedHint"], LOCK_PROBE_TIMEOUT_MS).includes(
-      "LockedHint=yes",
-    );
-  }
-  if (platform === "darwin") {
-    return commandOutput("ioreg", ["-n", "Root", "-d1"], LOCK_PROBE_TIMEOUT_MS).includes("CGSSessionScreenIsLocked");
-  }
-  return false;
+let lockCache: { platform: NodeJS.Platform; at: number; reading: ScreenLockReading } | undefined;
+
+/** Standard output of a command that exits 0, or undefined when it cannot run, fails or times out. */
+function commandOutput(file: string, args: string[], timeout: number): string | undefined {
+  const result = spawnSync(file, args, { encoding: "utf-8", timeout, windowsHide: true });
+  return result.error || result.status !== 0 ? undefined : result.stdout;
 }
 
 /**
- * Linux: loginctl reports LockedHint=yes for the session; the sensor needs XDG_SESSION_ID in the environment, because
- * without it loginctl is asked without a session. macOS: ioreg lists CGSSessionScreenIsLocked while the screen is
- * locked. Other platforms and failed probes report unlocked. The answer is reused for LOCK_CACHE_MS.
+ * The session loginctl is asked about: the user's display session, so an SSH login is never taken for the desktop.
+ * XDG_SESSION_ID is used when the user has no display session.
  */
-export function isScreenLocked(platform: NodeJS.Platform = process.platform): boolean {
+function linuxSessionId(): string | undefined {
+  const uid = process.getuid?.();
+  if (uid !== undefined) {
+    const display = commandOutput(
+      "loginctl",
+      ["show-user", String(uid), "-p", "Display", "--value"],
+      LOCK_PROBE_TIMEOUT_MS,
+    )?.trim();
+    if (display) return display;
+  }
+  return process.env.XDG_SESSION_ID?.trim() || undefined;
+}
+
+function probeLinux(): ScreenLockReading {
+  const session = linuxSessionId();
+  if (session === undefined) return { state: "unknown" };
+  const output = commandOutput("loginctl", ["show-session", session, "-p", "LockedHint"], LOCK_PROBE_TIMEOUT_MS);
+  if (output === undefined) return { state: "unknown" };
+  if (/^LockedHint=no$/m.test(output)) return { state: "unlocked" };
+  if (!/^LockedHint=yes$/m.test(output)) return { state: "unknown" };
+  // LockedHint is the whole answer. IdleSinceHint is not read: it is the last change of idleness, not the lock start.
+  return { state: "locked" };
+}
+
+function probeDarwin(): ScreenLockReading {
+  const output = commandOutput("ioreg", ["-n", "Root", "-d1"], LOCK_PROBE_TIMEOUT_MS);
+  if (output === undefined) return { state: "unknown" };
+  // ioreg gives the lock flag only.
+  return { state: output.includes("CGSSessionScreenIsLocked") ? "locked" : "unlocked" };
+}
+
+/**
+ * Screen state for the handoff gate. Linux: loginctl LockedHint of the session. macOS: ioreg lists
+ * CGSSessionScreenIsLocked while the screen is locked. Other platforms and probes that fail report `unknown`. The
+ * answer is reused for LOCK_CACHE_MS.
+ */
+export function readScreenLock(platform: NodeJS.Platform = process.platform): ScreenLockReading {
   const now = Date.now();
-  if (lockCache && lockCache.platform === platform && now - lockCache.at < LOCK_CACHE_MS) return lockCache.locked;
-  const locked = probeScreenLocked(platform);
-  lockCache = { platform, at: now, locked };
-  return locked;
+  if (lockCache && lockCache.platform === platform && now - lockCache.at < LOCK_CACHE_MS) return lockCache.reading;
+  const reading: ScreenLockReading =
+    platform === "linux" ? probeLinux() : platform === "darwin" ? probeDarwin() : { state: "unknown" };
+  lockCache = { platform, at: now, reading };
+  return reading;
 }
 
 /** True when the shell command exits with status 0. */

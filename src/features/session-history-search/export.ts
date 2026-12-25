@@ -38,7 +38,9 @@ export function exportTurns(records: TranscriptRecord[], full: boolean): ExportT
       if (entry.kind === 'text' && entry.text) {
         current.items.push({ kind: 'assistant', text: entry.text });
       } else if (entry.kind === 'tool_use') {
-        current.items.push({ kind: 'tool', text: entry.target ? `${entry.tool} ${entry.target}` : `${entry.tool}` });
+        // A tool call is one line in the markdown: a line break or a control character in its target becomes a space.
+        const target = (entry.target ?? '').replace(/[\p{Cc}\s]+/gu, ' ').trim();
+        current.items.push({ kind: 'tool', text: target ? `${entry.tool} ${target}` : `${entry.tool}` });
       } else if (entry.kind === 'tool_result' && entry.text) {
         current.items.push({ kind: 'result', text: cutResult(entry.text, full) });
       }

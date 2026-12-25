@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import { lookup } from 'node:dns/promises';
 import {
+  isBlockedAddress,
   validateUrlForSSRF,
   validateAnthropicBaseUrl,
   validateServiceUrl,
@@ -224,6 +225,24 @@ describe('IPv6 non-public range coverage', () => {
   });
 });
 
+describe('isBlockedAddress: the addresses a name may resolve to', () => {
+  it.each([
+    '::1', '::', 'fc00::1', 'fe80::1', '::ffff:7f00:1', '64:ff9b::7f00:1', '2002:7f00:1::', '2001::1',
+  ])('blocks %s', (address) => {
+    expect(isBlockedAddress(address)).toBe(true);
+  });
+
+  it('judges an IPv6 address that embeds an IPv4 address by that IPv4 address', () => {
+    expect(isBlockedAddress('64:ff9b::a00:5')).toBe(true); // NAT64 of 10.0.0.5
+    expect(isBlockedAddress('2002:a00:5::')).toBe(true); // 6to4 of 10.0.0.5
+    expect(isBlockedAddress('64:ff9b::5db8:d822')).toBe(false); // NAT64 of 93.184.216.34
+  });
+
+  it('lets a public IPv6 address through', () => {
+    expect(isBlockedAddress('2606:4700:4700::1111')).toBe(false);
+  });
+});
+
 describe('validateServiceUrl', () => {
   const loopbackHttp = { allowLoopbackHttp: true };
 
@@ -335,8 +354,15 @@ describe('validatePublicHttpUrl', () => {
     'fd00::1',
     'fe80::1',
     '64:ff9b::7f00:1',
+    '64:ff9b:1::1',
+    '64:ff9b:1:ffff::1',
+    'fec0::1',
+    '2001::1',
+    '2001:0:4136:e378:8000:63bf:3fff:fdd2',
     '2002:c000:201::1',
     '2001:db8::1',
+    '3fff::1',
+    '3fff:0fff:ffff::1',
     '100::1',
     '::7f00:1',
     '::ffff:7f00:1',
@@ -345,6 +371,12 @@ describe('validatePublicHttpUrl', () => {
 
     expect(result.allowed).toBe(false);
     expect(result.reason).toContain('blocked internal/private address');
+  });
+
+  it.each(['3fff:1000::1', '3ffe:ffff::1'])('allows an address just outside 3fff::/20: %s', async (address) => {
+    const result = await validatePublicHttpUrl('https://mcp.example.com/mcp', { resolver: async () => [address] });
+
+    expect(result.allowed).toBe(true);
   });
 
   it('checks an IP literal without a resolver', async () => {

@@ -72,6 +72,8 @@ function canonicalCitationPath(root, citationPath) {
 function citations(text, ctx = null) {
   return [...text.matchAll(CITATION)].filter((match) => {
     const path = match[1];
+    // A host and port (`0.0.0.0:3000`) and an address and port match the pattern too: a path of digits and dots is no file.
+    if (/^[\d.]+$/.test(path)) return false;
     if (/\.[A-Za-z0-9]+$/.test(path) || path.includes('/')) return true;
     return ctx !== null && isFile(resolve(ctx.root, path));
   });

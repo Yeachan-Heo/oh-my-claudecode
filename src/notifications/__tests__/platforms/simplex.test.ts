@@ -29,6 +29,8 @@ interface SocketScript {
   strayFirst?: boolean;
   /** Refuse the connection: the socket reports an error and closes before it opens. */
   refuse?: boolean;
+  /** Id of the chat item the /_send answer reports; the answer has no item when omitted. */
+  replyItemId?: number;
 }
 
 /** Replace the global WebSocket with a fake; returns the sockets created, in order. */
@@ -66,7 +68,9 @@ function installFakeSocket(script: SocketScript): { url: string; sent: string[] 
           );
         }
         const type = script.replyType ?? "newChatItems";
-        const reply = script.bareReply ? { corrId, type, chatItems: [] } : { corrId, resp: { type, chatItems: [] } };
+        const chatItems =
+          script.replyItemId === undefined ? [] : [{ chatItem: { meta: { itemId: script.replyItemId } } }];
+        const reply = script.bareReply ? { corrId, type, chatItems } : { corrId, resp: { type, chatItems } };
         this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(reply) }));
       });
     }
@@ -268,6 +272,83 @@ describe("SimpleX inbound", () => {
     ]);
   });
 
+  it("takes a file caption from the completion event, not from the item that announced the file", async () => {
+    const env = { OMC_SIMPLEX_ALLOWED_USERS: "4" };
+    const contact = { contactId: 4 };
+    const announced: Frame = {
+      type: "newChatItems",
+      chatItems: [
+        {
+          chatInfo: { type: "direct", contact },
+          chatItem: {
+            meta: { itemId: 202 },
+            chatDir: { type: "directRcv" },
+            content: { type: "rcvMsgContent", msgContent: { type: "image", text: "look" } },
+            file: { fileId: 5 },
+          },
+        },
+      ],
+    };
+    const completed: Frame = {
+      type: "rcvFileComplete",
+      chatItem: {
+        chatInfo: { type: "direct", contact },
+        chatItem: {
+          meta: { itemId: 202 },
+          chatDir: { type: "directRcv" },
+          content: { type: "rcvMsgContent", msgContent: { type: "image", text: "look" } },
+          file: { fileId: 5, fileSource: { filePath: "photo.jpg" } },
+        },
+      },
+    };
+    const { received } = await runInbound(
+      [announced, completed],
+      simplexSettings({ ...env, OMC_SIMPLEX_FILES_FOLDER: "/srv/simplex/files" }),
+      env,
+    );
+    expect(received.map((message) => message.text)).toEqual(["look /srv/simplex/files/photo.jpg"]);
+  });
+
+  it("reads a quoted item as replyTo, in the id format the send reply returns", async () => {
+    const env = { OMC_SIMPLEX_ALLOWED_USERS: "4" };
+    const quoting: Frame = {
+      type: "newChatItems",
+      chatItems: [
+        {
+          chatInfo: { type: "direct", contact: { contactId: 4 } },
+          chatItem: {
+            meta: { itemId: 500 },
+            chatDir: { type: "directRcv" },
+            content: { type: "rcvMsgContent", msgContent: { type: "text", text: "yes" } },
+            quotedItem: { itemId: 321 },
+          },
+        },
+      ],
+    };
+    const { received } = await runInbound([quoting], simplexSettings(env), env);
+    expect(received.map((message) => message.replyTo)).toEqual(["4:321"]);
+  });
+
+  it("logs a missing WebSocket once and does not retry", async () => {
+    vi.stubGlobal("WebSocket", undefined);
+    const logs: string[] = [];
+    const controller = new AbortController();
+    // A retry would reach the sleep; the sleep ends the loop, so a failing run cannot spin forever.
+    const sleep = vi.fn(async () => controller.abort());
+    await runSimplexInbound({
+      settings: simplexSettings({}),
+      signal: controller.signal,
+      log: (message) => {
+        logs.push(message);
+      },
+      sleep,
+      onMessage: () => {},
+    });
+    expect(sleep).not.toHaveBeenCalled();
+    expect(logs).toHaveLength(1);
+    expect(logs[0]).toContain("--experimental-websocket");
+  });
+
   it("does not deliver the daemon's own sent messages", async () => {
     const env = { OMC_SIMPLEX_ALLOWED_USERS: "4" };
     const own: Frame = {
@@ -306,6 +387,42 @@ describe("SimpleX send", () => {
       { msgContent: { type: "text", text: "done" } },
     ]);
     expect(commands[1].startsWith("/_send @9 json ")).toBe(true);
+  });
+
+  it("returns the sent item as messageId, in the contact:itemId form that a quoting reply carries", async () => {
+    installFakeSocket({ replies: true, replyItemId: 321 });
+    const result = await sendSimplex(
+      { event: "session-idle", sessionId: "s1", message: "x", timestamp: "t" },
+      { OMC_SIMPLEX_ALLOWED_USERS: "4" },
+    );
+    expect(result).toEqual({ platform: "simplex", success: true, messageId: "4:321" });
+  });
+
+  it("gives up on a daemon that never replies after 10 s, with one limit for the whole send", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const sockets = installFakeSocket({});
+      const pending = sendSimplex(
+        { event: "session-idle", sessionId: "s1", message: "x", timestamp: "t" },
+        { OMC_SIMPLEX_ALLOWED_USERS: "4, 9" },
+      );
+      await vi.advanceTimersByTimeAsync(10_000);
+      const result = await pending;
+      expect(result.success).toBe(false);
+      expect(sockets[0].sent).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("fails with the Node versions that have WebSocket when the global is missing", async () => {
+    vi.stubGlobal("WebSocket", undefined);
+    const result = await sendSimplex(
+      { event: "session-idle", sessionId: "s1", message: "x", timestamp: "t" },
+      { OMC_SIMPLEX_ALLOWED_USERS: "4" },
+    );
+    expect(result.success).toBe(false);
+    expect(result.error).toContain("--experimental-websocket");
   });
 
   it("fails without opening a socket when the allowlist has no numeric contactId", async () => {

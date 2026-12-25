@@ -97,7 +97,7 @@ const WRITE_A = { tool_name: 'Write', tool_input: { file_path: 'a.txt' } };
 const BASH_AG1 = { tool_name: 'Bash', agent_id: 'ag1', tool_input: { command: 'ls' } };
 
 describe('auto checkpoints from the keyword and pre-tool hooks', () => {
-  it('writes one checkpoint per turn and agent, labelled with the turn and the prompt, and moves no HEAD', async () => {
+  it('writes one checkpoint per turn and none for a later agent whose tree is unchanged, and moves no HEAD', async () => {
     const dir = gitRepo();
     const home = tempDir('omc-auto-home-');
     const headBefore = git(dir, ['rev-parse', 'HEAD']);
@@ -105,8 +105,23 @@ describe('auto checkpoints from the keyword and pre-tool hooks', () => {
     await userTurn(dir, home, { OMC_AUTO_CHECKPOINT: '1' }, 'fix bug', [WRITE_A, WRITE_A, BASH_AG1]);
 
     const labels = listCheckpoints(dir).map((entry) => entry.label).sort();
-    expect(labels).toEqual(['auto t1 ag1: fix bug', 'auto t1 main: fix bug']);
+    expect(labels).toEqual(['auto t1 s1/main: fix bug']);
     expect(git(dir, ['rev-parse', 'HEAD'])).toBe(headBefore);
+  });
+
+  it('gives a later agent its own point when the tree changed after the main agent wrote', async () => {
+    const dir = gitRepo();
+    const home = tempDir('omc-auto-home-');
+    const env = { OMC_AUTO_CHECKPOINT: '1' };
+    await runHook(KEYWORD_DETECTOR, { session_id: 's1', prompt: 'fix bug', cwd: dir }, dir, hookEnv(home, env));
+    const main = await runHook(PRE_TOOL_ENFORCER, { session_id: 's1', cwd: dir, ...WRITE_A }, dir, hookEnv(home, env));
+    expect(main.code).toBe(0);
+    writeFileSync(join(dir, 'a.txt'), 'agent edit\n');
+    const ag1 = await runHook(PRE_TOOL_ENFORCER, { session_id: 's1', cwd: dir, ...BASH_AG1 }, dir, hookEnv(home, env));
+    expect(ag1.code).toBe(0);
+
+    const labels = listCheckpoints(dir).map((entry) => entry.label).sort();
+    expect(labels).toEqual(['auto t1 s1/ag1: fix bug', 'auto t1 s1/main: fix bug']);
   });
 
   it('creates nothing while the switch is off', async () => {

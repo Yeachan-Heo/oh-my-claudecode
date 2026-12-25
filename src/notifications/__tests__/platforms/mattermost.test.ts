@@ -1,4 +1,7 @@
-import { describe, expect, it, vi } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   mattermostReconnectDelayMs,
   mattermostSettings,
@@ -8,6 +11,8 @@ import {
   type MattermostSettings,
 } from "../../platforms/mattermost.js";
 import { platformAdapter } from "../../platforms/registry.js";
+import { decideAdapterMessage } from "../../platforms/inbound.js";
+import { registerMessage, type SessionMapping } from "../../session-registry.js";
 import type { InboundMessage } from "../../inbound-router.js";
 import type { NotificationPayload } from "../../types.js";
 
@@ -36,13 +41,14 @@ function postedEvent(options: {
   userId?: string;
   channelType?: string;
   type?: string;
+  rootId?: string;
 }): string {
   const post = {
     id: options.id,
     channel_id: options.channelId ?? CHANNEL,
     user_id: options.userId ?? "u-alice",
     message: options.message,
-    root_id: "",
+    root_id: options.rootId ?? "",
     type: options.type ?? "",
   };
   return JSON.stringify({
@@ -106,8 +112,31 @@ function connect(socket: FakeSocket): void {
   socket.emit("message", { data: JSON.stringify({ status: "OK", seq_reply: 1 }) });
 }
 
+/** Answers every ping frame with a reply, as the server does for a client ping. */
+class PingingSocket extends FakeSocket {
+  send(data: string): void {
+    super.send(data);
+    const frame = JSON.parse(data) as { action?: string; seq: number };
+    if (frame.action === "ping") this.emit("message", { data: JSON.stringify({ status: "OK", seq_reply: frame.seq }) });
+  }
+}
+
+/** A socket whose close request goes nowhere: a half-open connection never reports its end. */
+class SilentCloseSocket extends FakeSocket {
+  close(): void {
+    // The close request is lost; no close event follows.
+  }
+}
+
+interface RunnerOptions {
+  idleMs?: number;
+  pingMs?: number;
+  socket?: typeof FakeSocket;
+  isNotificationReply?: (messageId: string) => boolean;
+}
+
 /** Start one inbound run; every connection the adapter opens is recorded in `sockets`. */
-function startRunner(settingsOverride: Partial<MattermostSettings> = {}, fetchImpl: typeof fetch = fakeFetch(), idleMs?: number) {
+function startRunner(settingsOverride: Partial<MattermostSettings> = {}, fetchImpl: typeof fetch = fakeFetch(), options: RunnerOptions = {}) {
   const settings: MattermostSettings = {
     serverUrl: SERVER,
     token: TOKEN,
@@ -126,11 +155,13 @@ function startRunner(settingsOverride: Partial<MattermostSettings> = {}, fetchIm
     signal: controller.signal,
     log: (message) => logs.push(message),
     fetchImpl,
-    idleMs,
+    idleMs: options.idleMs,
+    pingMs: options.pingMs,
+    isNotificationReply: options.isNotificationReply ?? (() => false),
     sleep: async (ms) => {
       delays.push(ms);
     },
-    webSocketImpl: class extends FakeSocket {
+    webSocketImpl: class extends (options.socket ?? FakeSocket) {
       constructor(url: string) {
         super(url);
         sockets.push(this);
@@ -139,6 +170,56 @@ function startRunner(settingsOverride: Partial<MattermostSettings> = {}, fetchIm
   });
   return { controller, received, logs, delays, sockets, done };
 }
+
+describe("mattermost adapter as the daemon starts it", () => {
+  let root: string;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(homedir(), ".omc-mattermost-test-"));
+    vi.stubEnv("OMC_HOME", root);
+    vi.stubEnv("OMC_TEST_REGISTRY_DIR", root);
+    vi.stubEnv("OMC_MATTERMOST_URL", SERVER);
+    vi.stubEnv("OMC_MATTERMOST_TOKEN", TOKEN);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it("answers a reply to a registered Mattermost notification without a mention, and not one to another platform's message", async () => {
+    const registration = { sessionId: "s1", tmuxPaneId: "", tmuxSessionName: "", event: "session-idle" as const, createdAt: new Date().toISOString() };
+    expect(registerMessage({ ...registration, platform: "mattermost", messageId: "n1" })).toBe(true);
+    expect(registerMessage({ ...registration, platform: "matrix", messageId: "m1" })).toBe(true);
+
+    const sockets: FakeSocket[] = [];
+    vi.stubGlobal("fetch", fakeFetch());
+    vi.stubGlobal(
+      "WebSocket",
+      class extends FakeSocket {
+        constructor(url: string) {
+          super(url);
+          sockets.push(this);
+        }
+      },
+    );
+    const controller = new AbortController();
+    const received: InboundMessage[] = [];
+    const done = platformAdapter("mattermost")?.startInbound?.((message) => received.push(message), controller.signal, () => {});
+    await waitFor(() => sockets.length === 1);
+    connect(sockets[0]);
+    sockets[0].emit("message", { data: postedEvent({ id: "p20", message: "yes", rootId: "n1" }) });
+    sockets[0].emit("message", { data: postedEvent({ id: "p21", message: "no", rootId: "m1" }) });
+    sockets[0].emit("message", { data: postedEvent({ id: "p22", message: "@hermes again", rootId: "m1" }) });
+    await waitFor(() => received.length === 2);
+    controller.abort();
+    await done;
+
+    expect(received.map((message) => message.messageId)).toEqual(["p20", "p22"]);
+    expect(received[0]).toMatchObject({ chat: CHANNEL, text: "yes", replyTo: "n1", replyToBot: false });
+  });
+});
 
 describe("mattermost publish", () => {
   it("posts the message to the notification channel with the bearer token", async () => {
@@ -151,6 +232,19 @@ describe("mattermost publish", () => {
     expect(init.method).toBe("POST");
     expect((init.headers as Record<string, string>).Authorization).toBe(`Bearer ${TOKEN}`);
     expect(JSON.parse(init.body as string)).toEqual({ channel_id: "c-notify", message: "done" });
+  });
+
+  it("gives each post a 10 s request timeout", async () => {
+    const timeout = vi.spyOn(AbortSignal, "timeout");
+    try {
+      const fetchImpl = vi.fn(async () => new Response("{}", { status: 201 }));
+      await sendMattermost(payload, env, fetchImpl as unknown as typeof fetch);
+      expect(timeout).toHaveBeenCalledWith(10_000);
+      const [, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit];
+      expect(init.signal).toBeInstanceOf(AbortSignal);
+    } finally {
+      timeout.mockRestore();
+    }
   });
 
   it("reports a missing channel without posting", async () => {
@@ -285,7 +379,7 @@ describe("mattermost inbound", () => {
   });
 
   it("closes a connection that stays silent past the idle limit, so the loop reconnects", async () => {
-    const run = startRunner({}, fakeFetch(), 30);
+    const run = startRunner({}, fakeFetch(), { idleMs: 30 });
     await waitFor(() => run.sockets.length === 1);
     connect(run.sockets[0]);
     await waitFor(() => run.sockets.length === 2);
@@ -304,6 +398,93 @@ describe("mattermost inbound", () => {
     await waitFor(() => run.received.length === 1);
     expect(run.received[0].messageId).toBe("p9");
     expect(run.delays).toEqual([2000]);
+    run.controller.abort();
+    await run.done;
+  });
+
+  it("pings a quiet connection, and the server's replies keep it open", async () => {
+    const run = startRunner({}, fakeFetch(), { idleMs: 40, pingMs: 5, socket: PingingSocket });
+    await waitFor(() => run.sockets.length === 1);
+    connect(run.sockets[0]);
+    await waitFor(() => run.sockets[0].sent.filter((frame) => frame.includes('"action":"ping"')).length >= 3);
+    expect(run.sockets).toHaveLength(1);
+    run.controller.abort();
+    await run.done;
+  });
+
+  it("ends a session whose close never comes back, so the idle limit still reconnects", async () => {
+    const run = startRunner({}, fakeFetch(), { idleMs: 30, socket: SilentCloseSocket });
+    await waitFor(() => run.sockets.length === 1);
+    connect(run.sockets[0]);
+    await waitFor(() => run.sockets.length === 2);
+    run.controller.abort();
+    await run.done;
+  });
+
+  it("delivers a reply in the thread of a notification without a mention, with replyTo set", async () => {
+    const run = startRunner({}, fakeFetch(), { isNotificationReply: (messageId) => messageId === "n1" });
+    await waitFor(() => run.sockets.length === 1);
+    connect(run.sockets[0]);
+    run.sockets[0].emit("message", { data: postedEvent({ id: "p10", message: "yes", rootId: "n1" }) });
+    await waitFor(() => run.received.length === 1);
+    expect(run.received[0]).toMatchObject({
+      chat: CHANNEL,
+      messageId: "p10",
+      text: "yes",
+      thread: "n1",
+      replyTo: "n1",
+      replyToBot: false,
+    });
+    run.controller.abort();
+    await run.done;
+  });
+
+  it("drops a reply in a thread that is not a notification unless it mentions the bot", async () => {
+    const run = startRunner({}, fakeFetch(), { isNotificationReply: (messageId) => messageId === "n1" });
+    await waitFor(() => run.sockets.length === 1);
+    connect(run.sockets[0]);
+    run.sockets[0].emit("message", { data: postedEvent({ id: "p11", message: "yes", rootId: "other" }) });
+    run.sockets[0].emit("message", { data: postedEvent({ id: "p12", message: "@hermes again", rootId: "other" }) });
+    await waitFor(() => run.received.length === 1);
+    expect(run.received.map((message) => message.messageId)).toEqual(["p12"]);
+    run.controller.abort();
+    await run.done;
+  });
+
+  it("keeps the channel prompt off a command and off an answer to a notification", async () => {
+    const run = startRunner({ channelPrompts: new Map([[CHANNEL, "Answer briefly."]]) }, fakeFetch(), {
+      isNotificationReply: (messageId) => messageId === "n1",
+    });
+    await waitFor(() => run.sockets.length === 1);
+    connect(run.sockets[0]);
+    run.sockets[0].emit("message", {
+      data: postedEvent({ id: "p13", message: "/stop", channelId: CHANNEL, channelType: "D" }),
+    });
+    run.sockets[0].emit("message", { data: postedEvent({ id: "p14", message: "yes", rootId: "n1" }) });
+    await waitFor(() => run.received.length === 2);
+    expect(run.received.map((message) => message.text)).toEqual(["/stop", "yes"]);
+    run.controller.abort();
+    await run.done;
+  });
+
+  it("links a reply to the post sendMattermost returned, up to the listener's decision", async () => {
+    const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ id: "root1" }), { status: 201 }));
+    const sent = await sendMattermost(payload, env, fetchImpl as unknown as typeof fetch);
+    expect(sent).toEqual({ platform: "mattermost", success: true, messageId: "root1" });
+    const mapping = { sessionId: "s1" } as unknown as SessionMapping;
+    const run = startRunner({}, fakeFetch(), { isNotificationReply: (messageId) => messageId === sent.messageId });
+    await waitFor(() => run.sockets.length === 1);
+    connect(run.sockets[0]);
+    run.sockets[0].emit("message", { data: postedEvent({ id: "p15", message: "approve", rootId: "root1" }) });
+    await waitFor(() => run.received.length === 1);
+    const decision = decideAdapterMessage(run.received[0], {
+      routes: [],
+      allowed: () => true,
+      firstSeen: () => true,
+      lookupReply: (platform, messageId) => (platform === "mattermost" && messageId === sent.messageId ? mapping : null),
+      paneOfSession: () => undefined,
+    });
+    expect(decision).toEqual({ action: "reply", mapping });
     run.controller.abort();
     await run.done;
   });
@@ -330,6 +511,7 @@ describe("mattermost inbound", () => {
         signal: new AbortController().signal,
         log: (message) => logs.push(message),
         fetchImpl,
+        isNotificationReply: () => false,
       });
     } finally {
       vi.unstubAllGlobals();

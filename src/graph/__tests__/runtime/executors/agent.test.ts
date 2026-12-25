@@ -70,6 +70,29 @@ describe("AgentNodeExecutor", () => {
       .not.toHaveProperty("PARENT_SECRET_TOKEN");
   });
 
+  it("runs the agent in the working directory it was given", async () => {
+    let receivedOptions: unknown;
+    const executor = new AgentNodeExecutor(async function* (
+      options: unknown,
+    ) {
+      receivedOptions = options;
+      yield {
+        type: "assistant",
+        message: { content: [{ type: "text", text: "Analysis complete." }] },
+      };
+      yield {
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        result: "Analysis complete.",
+      };
+    }, "/graph/session-cwd");
+
+    await executor.execute(makeContext());
+
+    expect((receivedOptions as { options: { cwd: string } }).options.cwd).toBe("/graph/session-cwd");
+  });
+
   it("fails when the query throws", async () => {
     const executor = new AgentNodeExecutor(() => {
       throw new Error("boom");
