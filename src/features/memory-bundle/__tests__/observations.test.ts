@@ -74,6 +74,27 @@ describe('observations in the memory bundle and the snapshots', () => {
     expect(await memoryLintCommand(bundle, {})).toBe(0);
   });
 
+  it('adds no masked copy of a row that holds a secret when the bundle is imported into its own project', async () => {
+    const src = tempDir('omc-obs-secret-');
+    const db = openTestEvents(src);
+    try {
+      insertObservation(db, 'session-1', Date.UTC(2026, 11, 3), {
+        type: 'discovery', title: 'Rotated a key', narrative: 'The key was sk-ant-api03-AAAAAAAAAAAAAAAAAAAA.', files: '', concepts: '',
+      });
+    } finally {
+      closeEvents(db);
+    }
+    const bundle = join(tempDir('omc-obs-secret-out-'), 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    expect(await memoryImportCommand(bundle, { project: src })).toBe(0);
+    const after = openTestEvents(src);
+    try {
+      expect(observationRows(after, 10)).toHaveLength(1);
+    } finally {
+      closeEvents(after);
+    }
+  });
+
   it('keeps the events database in the snapshot and restores the rows from it', async () => {
     const src = tempDir('omc-obs-backup-');
     seedEvents(src);
