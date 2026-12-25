@@ -212,8 +212,14 @@ function readonlyArgv(words, table, top) {
   return optionsAllowed(rule, unwrapped.args);
 }
 
+// A brace sequence ({1..2}, {d..d}) in an unquoted word is expanded by the shell into words the command then reads: refused in both profiles,
+// except for the commands that write nothing whatever their words are (echo, printf).
+const SEQUENCE_SAFE_COMMANDS = new Set(['echo', 'printf']);
+const braceSequenceRefused = (segment) => segment.unquotedSequence && !SEQUENCE_SAFE_COMMANDS.has(commandName(segment.words[0] ?? ''));
+
 function readonlySegment(segment) {
   if (segment.operatorBefore === '&') return refuse('background job (&)');
+  if (braceSequenceRefused(segment)) return refuse('brace sequence ({x..y}) expands into words the command reads');
   if (segment.assignments.length > 0) return refuse('assignment before the command');
   for (const r of segment.redirects) {
     if (!READONLY_REDIRECTS.some((a) => a.operator === r.operator && a.fd === r.fd && a.target === r.target)) {
@@ -263,6 +269,7 @@ function shellText(args) {
 }
 
 function verifySegment(segment, depth) {
+  if (braceSequenceRefused(segment)) return refuse('brace sequence ({x..y}) expands into words the command reads');
   for (const r of segment.redirects) {
     const verdict = verifyRedirect(r);
     if (!verdict.ok) return verdict;

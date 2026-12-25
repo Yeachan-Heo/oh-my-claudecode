@@ -45,10 +45,10 @@ const POWERSHELL_WRITE_ALIAS = new RegExp(`${COMMAND_START}(?:cpi|ac|sc|ni|mi|ri
  * A .NET write in PowerShell: a static method of System.IO that writes (`[IO.File]::OpenWrite(`, `::Create(`, `::Copy(`, `::WriteAllText(`), an instance
  * write (`.Write(`) or a constructor (`[IO.StreamWriter]::new(`, `New-Object IO.StreamWriter`). A bare word such as `writer` is not one. `Replace` counts only as a static `[IO.File]::Replace`, and `OpenRead` and `OpenText` are reads.
  */
-const DOTNET_WRITE = /(?:::|\.)(?:write|append|open(?!read\b|text\b)|create|copy|move|delete|setattributes)\w*\s*\(|\[(?:system\.)?io\.file\]::replace\s*\(|\[(?:system\.)?io\.[\w.]+\]::new\s*\(|new-object\s+(?:-typename\s+)?(?:system\.)?io\.[\w.]+/i;
+const DOTNET_WRITE = /(?:::|\.)(?:write|append|open(?!read\b|text\b)|create|copy|move|delete|setattributes)\w*\s*\(|\[(?:system\.)?io\.file\]::replace\s*\(|\[(?:system\.)?io\.[\w.]+\]::new\s*\(|new-object\s+(?:-typename\s+)?['"]?(?:system\.)?io\.[\w.]+/i;
 
 // A script interpreter: its command takes the .NET write names as PowerShell does.
-const INTERPRETER_CALL = new RegExp(`${COMMAND_START}(?:python3?|ruby|perl|julia|php|lua|deno|bun|node|pwsh|powershell)(?![\\w-])`, 'i');
+const INTERPRETER_CALL = new RegExp(`${COMMAND_START}(?:command\\s+(?:-\\w+\\s+)*)?(?:[^\\s;|&()'"]*[\\\\/])?(?:python3?|ruby|perl|julia|php|lua|deno|bun|node|pwsh|powershell)(?![\\w-])`, 'i');
 
 /** Whether a shell command has a write verb: the shared names anywhere, the others only in command position, the .NET writes in PowerShell and in an interpreter. */
 function hasWriteVerb(toolName, command) {
@@ -306,6 +306,8 @@ const WGET_VALUE_LETTERS = new Set('aABDeiIlOoPQRtTUwX');
 const WGET_VALUE_LONGS = new Set(['--output-file', '--output-document', '--append-output', '--save-cookies', '--warc-file']);
 /** The wget options that write a file whatever the output document: the log (-o, -a), the cookie file and a WARC archive. */
 const WGET_LOG_OPTIONS = new Set(['o', 'a', '--output-file', '--append-output', '--save-cookies', '--warc-file']);
+/** The wget long options that take no value, so a word after them is not theirs. Any other long option may take the next word as its value. */
+const WGET_FLAG_LONGS = new Set(['--spider', '--quiet', '--verbose', '--no-verbose', '--no-check-certificate', '--continue', '--server-response', '--no-clobber', '--trust-server-names', '--content-disposition', '--no-directories', '--recursive', '--no-parent', '--timestamping', '--debug', '--help', '--version', '--force-directories', '--page-requisites', '--no-cache', '--compression']);
 
 /**
  * The options of a download command with the value each takes. A short cluster ends at its first value letter, which takes the rest of the
@@ -345,6 +347,9 @@ function curlWrites(args) {
  * (`--spider`) or its last output document is stdout (`-O-`, `-qO-`, `-O -`, `--output-document=-`).
  */
 function wgetWrites(args) {
+  // A long option this guard does not know may take the next word as its value, so a word that starts with `-` after it can be that value
+  // (`--user -O- url`): the command may then save a file, so it is judged as a write.
+  if (args.some((arg, i) => /^--[^=]+$/.test(arg) && !WGET_FLAG_LONGS.has(arg) && !WGET_VALUE_LONGS.has(arg) && (args[i + 1] ?? '').startsWith('-'))) return true;
   const options = downloadOptions(args, WGET_VALUE_LETTERS, WGET_VALUE_LONGS);
   if (options.some(({ name, value }) => WGET_LOG_OPTIONS.has(name) && value !== '-' && value !== '/dev/null')) return true;
   if (options.some(({ name }) => name === '--spider')) return false;
@@ -376,20 +381,26 @@ function namesOmcPath(arg) {
 function gitRestores(c) {
   if (c.verb !== 'git') return false;
   const sub = gitSubcommand(c);
-  if (sub === 'restore') return c.args.some((arg) => gitOptionIs(arg, '--worktree', 'W')) || !c.args.some((arg) => gitOptionIs(arg, '--staged', 'S'));
+  if (sub === 'restore') return c.args.some((arg) => gitOptionIs(arg, '--worktree', 'W', 's')) || !c.args.some((arg) => gitOptionIs(arg, '--staged', 'S', 's'));
   return sub === 'checkout' && (c.args.includes('--') || c.args.slice(gitSubcommandIndex(c) + 1).some(namesOmcPath));
 }
 
 /**
  * Whether a git option is the long option `longName`, or an unambiguous prefix of it as git reads it (at least three characters), or a
- * short cluster that holds `letter` (`-qW` holds W).
+ * short cluster that holds `letter` before any of `valueLetters` (`-qW` holds W; `-sS` does not, since -s takes S as its value).
  */
-function gitOptionIs(arg, longName, letter) {
+function gitOptionIs(arg, longName, letter, valueLetters = '') {
   if (arg.startsWith('--')) {
     const name = arg.split('=')[0];
     return name.length >= 3 && longName.startsWith(name);
   }
-  return /^-[^-]/.test(arg) && arg.includes(letter);
+  if (!/^-[^-]/.test(arg)) return false;
+  // git reads a short cluster from the left: a letter that takes a value ends the flags, so a letter inside that value is not a flag
+  for (const c of arg.slice(1)) {
+    if (c === letter) return true;
+    if (valueLetters.includes(c)) return false;
+  }
+  return false;
 }
 
 /** Whether a git option reads its pathspecs from a file (`--pathspec-from-file`, or a prefix of it), so the guard cannot read them. */
