@@ -8296,16 +8296,6 @@ export function resolveTeamStartupPlan(
     worktreeMode === "disabled" ? ("single" as const) : ("worktree" as const);
 
   const agentTypes = config.agentTypes as CliAgentType[];
-  // A sandboxed Codex worker cannot commit or push, so a flow that needs those writes must not start with one.
-  for (const agentType of agentTypes) {
-    assertSandboxAllowsWorktreeFlow({
-      agentType,
-      sandboxMode: process.env.OMC_SANDBOX_MODE,
-      hasWorktree: workspaceMode === "worktree",
-      prFlow,
-      stackBase: isStackBaseEnabled(),
-    });
-  }
   const externalModelsDefaults = resolveExternalModelsDefaults(
     pluginCfg.externalModels?.defaults,
     deps.env,
@@ -8471,6 +8461,17 @@ export function resolveTeamStartupPlan(
     };
     startupAssignments.set(workerName, assignment);
     effectiveAgentTypes.add(assignment.agentType);
+  }
+  // A sandboxed Codex worker cannot commit or push, so a flow that needs those writes must not start with one.
+  // Checked on the effective types, so a Codex worker reached through role routing is refused too.
+  for (const agentType of effectiveAgentTypes) {
+    assertSandboxAllowsWorktreeFlow({
+      agentType,
+      sandboxMode: deps.env.OMC_SANDBOX_MODE,
+      hasWorktree: workspaceMode === "worktree",
+      prFlow,
+      stackBase: isStackBaseEnabled(deps.env),
+    });
   }
   for (const agentType of effectiveAgentTypes) {
     try {
