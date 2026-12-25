@@ -343,7 +343,7 @@ async function main() {
     try {
       maskedResponse = secrets.mask(rawResponse);
     } catch {
-      // The result holds a stored value that cannot be masked out: it is withheld, and neither passed on nor written to the notes.
+      // The result cannot be checked for stored values: it is withheld, and neither passed on nor written to the notes.
       answerHook({ continue: true, suppressOutput: true }, undefined, withheldShape(toolName));
       return;
     }

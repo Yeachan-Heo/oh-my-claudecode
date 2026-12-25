@@ -13,6 +13,8 @@ const SCRIPT_LIB = join(REPO_ROOT, "scripts", "lib");
 const SECRET = "sk-live-7f3a9c2e41";
 const MASK = "[REDACTED]";
 const DEV_ANSWER = { continue: true, suppressOutput: true };
+const WITHHELD =
+  'Tool output withheld: it cannot be masked for stored secrets, so it is not passed on. Run "omc update" or reinstall OMC to fix it.';
 
 const roots: string[] = [];
 
@@ -53,7 +55,13 @@ function sandbox({ omitSecretLiterals = false }: { omitSecretLiterals?: boolean 
   return { root, hooks, cwd };
 }
 
-function runHook(sb: Sandbox, hook: string, payload: Record<string, unknown>, enableTools?: string): string {
+function runHook(
+  sb: Sandbox,
+  hook: string,
+  payload: Record<string, unknown>,
+  enableTools?: string,
+  disableTools?: string,
+): string {
   const env: NodeJS.ProcessEnv = { ...process.env };
   for (const key of Object.keys(env)) {
     if (key.startsWith("OMC_") || key === "DISABLE_OMC") delete env[key];
@@ -61,6 +69,7 @@ function runHook(sb: Sandbox, hook: string, payload: Record<string, unknown>, en
   const home = join(sb.root, "home");
   Object.assign(env, { HOME: home, USERPROFILE: home, OMC_HOME: join(sb.root, "omc-home") });
   if (enableTools !== undefined) env.OMC_ENABLE_TOOLS = enableTools;
+  if (disableTools !== undefined) env.OMC_DISABLE_TOOLS = disableTools;
   const result = spawnSync(process.execPath, [join(sb.hooks, hook)], {
     input: JSON.stringify({ cwd: sb.cwd, ...payload }),
     env,
@@ -114,9 +123,31 @@ describe("post-tool-use template with stored secrets", () => {
     expect(JSON.parse(out)).toEqual(DEV_ANSWER);
   });
 
-  it("runs without masking when secret-literals.mjs is not copied beside the hook", () => {
+  it("withholds the result when secret-literals.mjs is not copied beside the hook", () => {
     const sb = sandbox({ omitSecretLiterals: true });
     const out = runHook(sb, "post-tool-use.mjs", { tool_name: "Bash", tool_response: `token=${SECRET}` }, "secrets");
+    expect(JSON.parse(out)).toEqual({
+      continue: true,
+      suppressOutput: true,
+      hookSpecificOutput: { hookEventName: "PostToolUse", updatedToolOutput: WITHHELD },
+    });
+    expect(out).not.toContain(SECRET);
+  });
+
+  it("withholds an MCP result as a text block when secret-literals.mjs is not copied beside the hook", () => {
+    const sb = sandbox({ omitSecretLiterals: true });
+    const out = runHook(sb, "post-tool-use.mjs", { tool_name: "mcp__srv__run", tool_response: `token=${SECRET}` }, "secrets");
+    expect(JSON.parse(out)).toEqual({
+      continue: true,
+      suppressOutput: true,
+      hookSpecificOutput: { hookEventName: "PostToolUse", updatedToolOutput: [{ type: "text", text: WITHHELD }] },
+    });
+    expect(out).not.toContain(SECRET);
+  });
+
+  it("answers as before with the secrets group disabled when secret-literals.mjs is not copied beside the hook", () => {
+    const sb = sandbox({ omitSecretLiterals: true });
+    const out = runHook(sb, "post-tool-use.mjs", { tool_name: "Bash", tool_response: `token=${SECRET}` }, "secrets", "secrets");
     expect(JSON.parse(out)).toEqual(DEV_ANSWER);
   });
 });
@@ -153,9 +184,19 @@ describe("post-tool-use-failure template with stored secrets", () => {
     });
   });
 
-  it("runs without masking when secret-literals.mjs is not copied beside the hook", () => {
+  it("withholds the guidance when secret-literals.mjs is not copied beside the hook", () => {
     const sb = sandbox({ omitSecretLiterals: true });
     const out = runHook(sb, "post-tool-use-failure.mjs", { tool_name: "Bash", error: "denied" }, "secrets");
+    expect(JSON.parse(out)).toEqual({
+      continue: true,
+      hookSpecificOutput: { hookEventName: "PostToolUseFailure", additionalContext: WITHHELD },
+    });
+    expect(out).not.toContain(SECRET);
+  });
+
+  it("answers as before with the secrets group disabled when secret-literals.mjs is not copied beside the hook", () => {
+    const sb = sandbox({ omitSecretLiterals: true });
+    const out = runHook(sb, "post-tool-use-failure.mjs", { tool_name: "Bash", error: "denied" }, "secrets", "secrets");
     expect(JSON.parse(out)).toEqual({
       continue: true,
       hookSpecificOutput: {
