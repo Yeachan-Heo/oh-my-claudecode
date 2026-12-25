@@ -1,6 +1,10 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { interpolateInstruction, wakeGateway, shellEscapeArg, isCommandGateway, wakeCommandGateway } from "../dispatcher.js";
 import type { OpenClawGatewayConfig, OpenClawPayload, OpenClawCommandGatewayConfig } from "../types.js";
+import { execFile } from "child_process";
+import { existsSync, mkdtempSync, rmSync } from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
 
 // Mock child_process so wakeCommandGateway's dynamic import resolves to our mock
 vi.mock("child_process", () => ({
@@ -384,24 +388,24 @@ describe("wakeCommandGateway", () => {
     expect(capturedArgs[1]).toBe("notify 'hello world'");
   });
 
-  it("keeps a backslash before a placeholder outside quotes and cleans the value there", async () => {
+  it("cleans the value in a template with a backslash", async () => {
     await wakeCommandGateway("test", { type: "command", command: "echo \\{{text}}" }, { text: "a b" });
-    expect(capturedArgs[1]).toBe("echo \\'a b'");
+    expect(capturedArgs[1]).toBe("echo \\a b");
   });
 
-  it("cleans the value inside double quotes and wraps it in single quotes", async () => {
+  it("gives the exact value inside double quotes as one shell word", async () => {
     await wakeCommandGateway("test", { type: "command", command: 'echo "{{text}}"' }, { text: "a$b" });
-    expect(capturedArgs[1]).toBe('echo "\'a b\'"');
+    expect(capturedArgs[1]).toBe("echo 'a$b'");
   });
 
-  it("quotes the exact value outside quotes inside an arithmetic expansion", async () => {
+  it("cleans the value inside an arithmetic expansion", async () => {
     await wakeCommandGateway("test", { type: "command", command: "echo $(( {{text}} ))" }, { text: "x; touch M" });
-    expect(capturedArgs[1]).toBe("echo $(( 'x; touch M' ))");
+    expect(capturedArgs[1]).toBe("echo $(( x  touch M ))");
   });
 
-  it("keeps $(( )) beside {{payloadJson}} and passes the JSON as one argument", async () => {
+  it("cleans the payload JSON beside $(( ))", async () => {
     await wakeCommandGateway("test", { type: "command", command: "echo $((1+1)) {{payloadJson}}" }, { payloadJson: '{"a":"b c"}' });
-    expect(capturedArgs[1]).toBe("echo $((1+1)) '{\"a\":\"b c\"}'");
+    expect(capturedArgs[1]).toBe("echo $((1+1))   a : b c  ");
   });
 
   it("leaves unresolved {{variables}} as-is in the command", async () => {
@@ -501,5 +505,50 @@ describe("wakeCommandGateway", () => {
     const result = await wakeCommandGateway("gw", config, {});
     expect(result.success).toBe(false);
     expect(result.error).toBe("Unknown error");
+  });
+});
+
+// Real execution (the mock is replaced by the real execFile): a hostile value must not run in any review template.
+const HOSTILE_VALUES = ["$(touch X)", "`touch X`", '"; touch X; "', "'; touch X; '", "a\ntouch X"];
+
+const EXECUTION_TEMPLATES = [
+  'echo "{{t}}" > OUT',
+  "printf '<%s>' \"{{t}}\" > OUT",
+  "printf '%s' {{t}} | cat > OUT",
+  'echo "$(date +%Y)" "{{t}}" > OUT',
+  "printf '<%s>' \"$(uname)\" {{t}} > OUT",
+  "printf '<%s>' \"$(echo case)\" {{t}} > OUT",
+  ": \"$(echo case)\" \\'; {{t}} > OUT",
+  'echo ${x:- #} "{{t}}" > OUT',
+  'echo $(date +%Y)#"{{t}}" > OUT',
+  "cat <<EOF > OUT\nfoo \\\nEOF\n{{t}}\nEOF",
+  'echo "${X:-"{{t}}"}" > OUT',
+  "cat <<'EOF' > OUT\n{{t}}\nEOF",
+  "n=$((1<<2))\nprintf '<%s>' {{t}} > OUT",
+  "cat <<E\"O\"F >/dev/null\nx\nEOF\nprintf '<%s>' {{t}} > OUT",
+  "printf '<%s>' $'it\\'s' {{t}} > OUT",
+  "echo $((1+1)) {{t}} > OUT",
+  "echo $(( {{t}} ))",
+  "echo {{t}} > OUT",
+  "printf '%s' '{{t}}' > OUT",
+  ": \"$(date)\" # don't\nprintf '<%s>' {{t}} > OUT",
+  'echo "{{t}}"; echo \'{{t}}\' > OUT',
+];
+
+describe("command gateway placeholders: hostile values do not run", () => {
+  beforeEach(async () => {
+    const actual = await vi.importActual<typeof import("child_process")>("child_process");
+    vi.mocked(execFile).mockImplementation(actual.execFile as never);
+  });
+
+  it.each(EXECUTION_TEMPLATES)("runs nothing from a value in template %j", async (template) => {
+    for (const value of HOSTILE_VALUES) {
+      const dir = mkdtempSync(join(tmpdir(), "omc-gate-"));
+      const marker = join(dir, "pwned");
+      const command = template.replaceAll("OUT", join(dir, "out"));
+      await wakeCommandGateway("gw", { type: "command", command }, { t: value.replaceAll("X", marker) });
+      expect(existsSync(marker), `value ${JSON.stringify(value)}`).toBe(false);
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
