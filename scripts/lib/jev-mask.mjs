@@ -549,9 +549,15 @@ export function derivedFormSource(form) {
 // The narrow profile: credential shapes that are certain by their form. Unlike maskSecrets it has no long-string rule, no rule for
 // field names in other languages, no keyword assignment rule and no rule for names that are not environment names. No rule matches
 // across a line end, so a text cut after a line end masks the same as the whole text (the tool-result masker scans long results in parts).
-// The credential name of the literal rules (any case) and the type names a literal value is not (`password: string`).
+// The credential name of the literal rules (any case), a password name (its quoted value is masked from six characters with a digit or a
+// special character), the separator of a spaced `=` or of a colon, and the characters that count as a digit or a special character there
+// (ASCII punctuation; `_`, `"` and `'` are not one). A literal that looks like a secret: 12 characters or more of letters and digits, with
+// both, and a word end after it.
 const LITERAL_NAME_WORD = String.raw`(?<![A-Za-z0-9_])[A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|CREDENTIALS?)`;
-const LITERAL_TYPE_NAME = String.raw`(?:string|str|integer|int|number|boolean|bool|bytes|float|any|optional|undefined|unknown|null|none|object|dict|list|array|text|true|false)(?![A-Za-z0-9_])`;
+const PASSWORD_NAME_WORD = String.raw`(?<![A-Za-z0-9])[A-Za-z0-9_]*(?:PASSWORD|PASSWD|PWD)`;
+const LITERAL_SEPARATOR = String.raw`(?:[ \t]+=[ \t]*|[ \t]*=[ \t]+|[ \t]*:[ \t]*)`;
+const DIGIT_OR_SPECIAL = String.raw`[0-9!#-&(-/:-@\[-^\x60{-~]`;
+const LITERAL_SECRET = String.raw`(?=[A-Za-z0-9]*[0-9])(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{12,}(?=["']?(?:[\s,;)}\]]|$))`;
 const HIGH_CONFIDENCE_RULES = [
   [urlPasswordParts],
   [/((?:authorization|proxy-authorization)(?:["'][ \t]*:[ \t]*["']?|[ \t]*:[ \t]*(?:["'][ \t]*(?=(?:bearer|basic|token)[ \t]+))?)(?:(?:bearer|basic|token)[ \t]*)?)[^\s"']+/gi],
@@ -571,14 +577,15 @@ const HIGH_CONFIDENCE_RULES = [
   [/\beyJ(?:[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|[A-Za-z0-9_-]*)/g, (m) => m[0].includes('.') ? 3 : Infinity],
   // An assignment of a credential name: the name ends in KEY, TOKEN, SECRET, PASSWORD, PASSWD, PASS, PWD, CREDENTIAL or CREDENTIALS. A name
   // that only holds such a word (MAX_TOKENS, TOKEN_LIMIT, KEY_COUNT) is not one. The name starts at a word boundary, so `export NAME=` and an
-  // indented `NAME=` match. An upper-case name with `=` takes the rest of the line.
-  [/(?<![A-Za-z0-9_])([A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|CREDENTIALS?)[ \t]*=[ \t]*)[^\r\n]*/g],
-  // Any other case of the name, and a colon: only a literal value is masked. A quoted value is masked inside its quotes, unless it is a type
-  // name. An unquoted value is one word of at least 8 characters with a digit or a special character, with no bracket, dot, `$`, parenthesis
-  // or space, and not a type name. `password: string`, `token = getToken()` and `password = input.password` keep their value.
-  [new RegExp(String.raw`(${LITERAL_NAME_WORD}[ \t]*[=:][ \t]*")(?!${LITERAL_TYPE_NAME}")(?:\\"|[^"\r\n])+`, 'gi')],
-  [new RegExp(String.raw`(${LITERAL_NAME_WORD}[ \t]*[=:][ \t]*')(?!${LITERAL_TYPE_NAME}')(?:\\'|[^'\r\n])+`, 'gi')],
-  [new RegExp(String.raw`(${LITERAL_NAME_WORD}[ \t]*[=:][ \t]*)(?!["'\s])(?!${LITERAL_TYPE_NAME})(?=[^\s"'\[\](){}<>,;.$&|]*[0-9\-_/+=@#%!^*~:?])[^\s"'\[\](){}<>,;.$&|]{8,}(?=[\s"'\],;)}]|$)`, 'gi')],
+  // indented `NAME=` match. An upper-case name with `=` and no space takes the rest of the line, unless the value is a variable (`$...`) or empty.
+  [/(?<![^\s;])([A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|CREDENTIALS?)=)(?!["']?\$)(?!(?:""|'')?(?:[ \t;\r\n]|$))[^\r\n]*/g],
+  // Any other case of the name, a colon, or `=` with a space around it: only a literal that looks like a secret is masked, inside its quotes
+  // when it has them. A password name also masks a quoted value of at least 6 characters with a digit or a special character, spaces and
+  // escaped quotes included. A value that starts with `$` stays. `password: string`, `token = getToken()` and `password = input.password`
+  // keep their value.
+  [new RegExp(String.raw`(${LITERAL_NAME_WORD}${LITERAL_SEPARATOR}["']?)${LITERAL_SECRET}`, 'gi')],
+  [new RegExp(String.raw`(${PASSWORD_NAME_WORD}[ \t]*[=:][ \t]*")(?!\$)(?=(?:\\"|[^"\r\n]){6,}")(?=(?:\\"|[^"\r\n])*?${DIGIT_OR_SPECIAL})(?:\\"|[^"\r\n])+`, 'gi')],
+  [new RegExp(String.raw`(${PASSWORD_NAME_WORD}[ \t]*[=:][ \t]*')(?!\$)(?=(?:\\'|[^'\r\n]){6,}')(?=(?:\\'|[^'\r\n])*?${DIGIT_OR_SPECIAL})(?:\\'|[^'\r\n])+`, 'gi')],
 ];
 
 /**

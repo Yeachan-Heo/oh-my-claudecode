@@ -71,6 +71,11 @@ interface QueryRow {
   lines: string[];
 }
 
+/** A wiki title holds a credential when the storage masking changes it. A title is a name, so it is refused, not masked. */
+function titleHoldsCredential(title: string): boolean {
+  return maskForStorage(title) !== title;
+}
+
 /** Searched-root suffix for empty/no-match results: basename + corpus size (#3858). */
 function searchedSuffix(root: string, pages: number): string {
   return ` (searched ${pages} page${pages === 1 ? '' : 's'} in ${basename(root)}/.omc/wiki)`;
@@ -153,6 +158,15 @@ export const wikiIngestTool: ToolDefinition<{
   },
   handler: async (args: WikiIngestToolArgs) => {
     try {
+      if (titleHoldsCredential(args.title)) {
+        return {
+          content: [{
+            type: 'text' as const,
+            text: 'Error ingesting into wiki: the title holds a credential, so the page was not written.',
+          }],
+          isError: true,
+        };
+      }
       const resolved = resolveWikiRoot(args.workingDirectory);
       if (!resolved.ok) {
         return {
@@ -513,6 +527,15 @@ export const wikiAddTool: ToolDefinition<{
   },
   handler: async (args: WikiAddArgs) => {
     try {
+      if (titleHoldsCredential(args.title)) {
+        return {
+          content: [{
+            type: 'text' as const,
+            text: 'Error adding wiki page: the title holds a credential, so the page was not written.',
+          }],
+          isError: true,
+        };
+      }
       const resolved = resolveWikiRoot(args.workingDirectory);
       if (!resolved.ok) {
         return {
