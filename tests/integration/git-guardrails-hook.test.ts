@@ -2542,6 +2542,18 @@ describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', ()
     expect(result.stderr).toContain('git reset --hard');
   });
 
+  it('copies the work tree that git worktree remove --force deletes, not the directory it runs in', async () => {
+    const repo = dirtyRepo();
+    const wt = join(repo, 'wt');
+    git(repo, ['worktree', 'add', '-q', '-b', 'side', wt]);
+    writeFileSync(join(wt, 'unsaved.txt'), 'only in the worktree\n');
+
+    const result = await runHook(`git worktree remove --force ${wt}`, { OMC_GIT_GUARDRAILS: '0', ...preserve }, repo);
+
+    expect(result.code).toBe(0);
+    expect(JSON.stringify(manifestOf(repo))).toContain('unsaved.txt');
+  });
+
   it('takes no snapshot before git push', async () => {
     const repo = dirtyRepo();
     const result = await runHook('git push origin main', preserve, repo);

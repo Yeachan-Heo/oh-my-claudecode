@@ -2787,11 +2787,27 @@ function snapshotTarget(target, directory, cleanLabel) {
     if (path === null) reasons.push('no-repository');
     return { path, stashRef: null, snapshotComplete: reasons.length === 0, incompleteReasons: reasons };
   }
+  if (target.label === LABELS.worktreeForce) {
+    // git worktree remove --force deletes the work tree it names, not the directory it runs in: that work tree is what the snapshot copies.
+    const path = worktreePathOf(target);
+    if (path === null) return { path: null, stashRef: null, snapshotComplete: false, incompleteReasons: ['target-unknown'] };
+    return preserveDirtyWorktree(resolve(target.dir, path), {
+      maxBytes: preserveMaxBytesFromEnv(process.env.OMC_PRESERVE_MAX_BYTES),
+    });
+  }
   return preserveDirtyWorktree(target.targetUncertain ? directory : target.dir, {
     maxBytes: preserveMaxBytesFromEnv(process.env.OMC_PRESERVE_MAX_BYTES),
     cleanArgs: cleanLabel && target.gitArgs ? target.gitArgs : undefined,
     targetUncertain: target.targetUncertain,
   });
+}
+
+// The path of the work tree that git worktree remove names (the last word after remove that is not an option), or null when that path is not
+// read as written or the directory of the command is not known.
+function worktreePathOf(target) {
+  const words = (target.gitArgs ?? []).slice(1).filter((arg) => arg !== '--' && !arg.startsWith('-'));
+  const path = words.at(-1);
+  return path !== undefined && !target.targetUncertain && LITERAL_PATH.test(path) ? path : null;
 }
 
 // The verdict on the bash commands of a hook input: { deny } with the text that refuses the first refused command, { note } with the
