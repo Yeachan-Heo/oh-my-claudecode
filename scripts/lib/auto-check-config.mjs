@@ -2,7 +2,8 @@
  * Settings of the auto lint and test hook (scripts/auto-check.mjs): the `autoCheck` section of the OMC config.
  *
  * Only the user file in the Claude config directory is read, and only its `autoCheck.repos` entry for the repository of the
- * edited file (the nearest directory with a `.git` entry). A project file never sets a command, so a cloned repository cannot
+ * edited file (the nearest directory with a `.git` entry; a git worktree uses the entry of its main repository). A project file
+ * never sets a command, so a cloned repository cannot
  * choose the command that runs, and a command set for one repository never runs in another. The command still runs the
  * repository's own code and configuration (a linter reads eslint.config.js, a test runner runs package.json scripts), so the
  * hook is for repositories the user trusts. A file that does not parse is skipped.
@@ -12,8 +13,8 @@
  * The presets name the linter for a language; an explicit `lint` entry for the same extension wins over the preset.
  */
 
-import { existsSync, mkdirSync, readFileSync } from 'fs';
-import { dirname, extname, join, resolve } from 'path';
+import { existsSync, mkdirSync, readFileSync, statSync } from 'fs';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { getClaudeConfigDir } from './config-dir.mjs';
 
@@ -68,37 +69,90 @@ function normalize(raw) {
   };
 }
 
-/** The root of the repository of `cwd`: the nearest directory at or above it with a `.git` entry, or `cwd` outside git. */
-export function repoRootOf(cwd) {
-  const start = resolve(cwd);
-  let current = start;
+/** The nearest directory at or above `dir` with a `.git` entry, or null outside git. */
+export function gitRootOf(dir) {
+  let current = resolve(dir);
   while (!existsSync(join(current, '.git'))) {
     const parent = dirname(current);
-    if (parent === current) return start;
+    if (parent === current) return null;
     current = parent;
   }
   return current;
 }
 
 /**
- * The `autoCheck` settings of the repository of `cwd`: its entry in `autoCheck.repos` of the user config file, with defaults for
- * every missing or invalid field. A repository with no entry gets the defaults, which run no command.
+ * The working tree of the directory `dir` and the repository it belongs to: `root` is the directory with the `.git` entry (or `dir`
+ * outside git), `key` is the main repository of that tree, the name its settings are saved under. A git worktree has the key of its
+ * main repository.
  */
-export function readAutoCheckConfig(cwd) {
+export function repoOf(dir) {
+  const root = gitRootOf(dir) ?? resolve(dir);
+  return { root, key: mainRootOf(root) };
+}
+
+/**
+ * The repository of the edited `file` in the session at `sessionCwd`, or null when there is none. A file in a git repository belongs
+ * to it. A file outside git belongs to the session directory when it lies under it; any other file belongs to no repository.
+ */
+export function repoOfFile(file, sessionCwd) {
+  const path = resolve(file);
+  const root = gitRootOf(dirname(path));
+  if (root) return { root, key: mainRootOf(root) };
+  const session = resolve(sessionCwd);
+  const inside = relative(session, path);
+  if (inside === '' || inside.startsWith('..') || isAbsolute(inside)) return null;
+  return { root: session, key: session };
+}
+
+// A git worktree has a `.git` file with `gitdir: <path>`; that gitdir has a `commondir` file naming the main `.git` directory.
+// Read here without running git. A submodule's gitdir has no commondir: it is a repository of its own.
+function mainRootOf(root) {
+  const dotGit = join(root, '.git');
+  let text;
+  try {
+    if (!statSync(dotGit).isFile()) return root;
+    text = readFileSync(dotGit, 'utf-8');
+  } catch {
+    return root;
+  }
+  const gitdir = /^gitdir:\s*(.+?)\s*$/m.exec(text)?.[1];
+  if (!gitdir) return root;
+  const gitdirPath = resolve(root, gitdir);
+  let commondir;
+  try {
+    commondir = readFileSync(join(gitdirPath, 'commondir'), 'utf-8').trim();
+  } catch {
+    return root;
+  }
+  const mainGit = resolve(gitdirPath, commondir);
+  return basename(mainGit) === '.git' ? dirname(mainGit) : root;
+}
+
+/**
+ * The `autoCheck` settings of the repository `key` (from `repoOf`): its entry in `autoCheck.repos` of the user config file, with
+ * defaults for every missing or invalid field. A repository with no entry gets null: the hook does nothing for its files.
+ */
+export function readAutoCheckConfig(key) {
   let repos;
   try {
     repos = JSON.parse(readFileSync(join(getClaudeConfigDir(), '.omc-config.json'), 'utf-8'))?.autoCheck?.repos;
   } catch {
     // A file that is missing or does not parse gives the defaults.
   }
-  const root = repoRootOf(cwd);
   let section;
   if (repos && typeof repos === 'object' && !Array.isArray(repos)) {
-    for (const [key, value] of Object.entries(repos)) {
-      if (resolve(key) === root) section = value;
+    for (const [name, value] of Object.entries(repos)) {
+      if (resolve(name) === key) section = value;
     }
   }
-  return normalize(section);
+  return section === undefined ? null : normalize(section);
+}
+
+/** True when the auto check hook runs for `file` edited in the session at `cwd`: OMC_AUTO_CHECK is not 0 and the file's repository has an entry. */
+export function autoCheckRunsFor(cwd, file) {
+  if (process.env.OMC_AUTO_CHECK === '0') return false;
+  const repo = repoOfFile(resolve(cwd, file), cwd);
+  return repo !== null && readAutoCheckConfig(repo.key) !== null;
 }
 
 // On Windows the tool is a `.cmd` shim as well, so both names count there.
@@ -133,14 +187,22 @@ const WINDOWS_SHIMS = new Set(['npm', 'npx', 'pnpm', 'yarn']);
 // Inside cmd.exe's double quotes `%` and `!` still expand, and a `"` ends the quoted argument, so an argument with one of them is refused.
 const CMD_UNSAFE = /["%!\r\n]/;
 
+// The `.cmd` shim is looked up in `pathEnv` the way cmd.exe would find it, so a missing package manager is seen before cmd.exe starts.
+function onPath(file, pathEnv, platform) {
+  const separator = platform === 'win32' ? ';' : ':';
+  return pathEnv.split(separator).some(dir => dir !== '' && existsSync(join(dir, file)));
+}
+
 /**
- * How to start `argv` on `platform`: `{ command, args, windowsVerbatimArguments }`, or `{ refused }` when an argument cannot be
- * given to cmd.exe as it is. Only the Windows package managers go through cmd.exe, and every argument is quoted there.
+ * How to start `argv` on `platform`: `{ command, args, windowsVerbatimArguments }`; `{ missing }` when a Windows package manager has
+ * no `.cmd` shim on `pathEnv`; or `{ refused }` when an argument cannot be given to cmd.exe as it is. Only the Windows package
+ * managers go through cmd.exe, and every argument is quoted there.
  */
-export function spawnSpecFor(argv, platform = process.platform, comspec = process.env.ComSpec || 'cmd.exe') {
+export function spawnSpecFor(argv, platform = process.platform, comspec = process.env.ComSpec || 'cmd.exe', pathEnv = process.env.PATH || '') {
   if (platform !== 'win32' || !WINDOWS_SHIMS.has(argv[0])) {
     return { command: argv[0], args: argv.slice(1), windowsVerbatimArguments: false };
   }
+  if (!onPath(`${argv[0]}.cmd`, pathEnv, platform)) return { missing: argv[0] };
   if (argv.some(arg => CMD_UNSAFE.test(arg))) return { refused: `${argv[0]} argument has a character cmd.exe would expand` };
   const line = [`${argv[0]}.cmd`, ...argv.slice(1).map(arg => `"${arg}"`)].join(' ');
   return { command: comspec, args: ['/d', '/s', '/c', `"${line}"`], windowsVerbatimArguments: true };
@@ -161,6 +223,8 @@ export function detectAutoCheck(root) {
   const found = { preset: null, test: null };
   if (ESLINT_CONFIGS.some(name => existsSync(join(root, name)))) found.preset = 'eslint';
   else if (existsSync(join(root, 'ruff.toml')) || existsSync(join(root, '.ruff.toml')) || /\[tool\.ruff/.test(readOrEmpty(join(root, 'pyproject.toml')))) found.preset = 'ruff';
+  else if (['.golangci.yml', '.golangci.yaml'].some(name => existsSync(join(root, name)))) found.preset = 'golangci-lint';
+  else if (existsSync(join(root, '.rubocop.yml'))) found.preset = 'rubocop';
   const scripts = (() => {
     try {
       return JSON.parse(readOrEmpty(join(root, 'package.json')))?.scripts;
@@ -173,21 +237,34 @@ export function detectAutoCheck(root) {
 }
 
 /**
- * Writes the answered fields (`preset`, `test`) as the `autoCheck.repos` entry of the repository of `cwd` in the user config file,
- * keeping every other key. A config file that does not parse is an error: it is not overwritten.
+ * Applies the setup answer to the `autoCheck.repos` entry of the repository of `cwd` (its key from `repoOf`) in the user config file.
+ * A field the answer names is set when it has a valid value and removed when it is null ("no"); a field the answer does not name is
+ * kept, and so are the other keys of the entry. An entry left without fields is removed. A config file that does not parse is an
+ * error: it is not overwritten.
  */
 export function saveAutoCheckEntry(cwd, text) {
   const answer = JSON.parse(text);
-  const entry = {};
-  if (typeof answer.preset === 'string') entry.preset = answer.preset;
-  if (Array.isArray(answer.test)) entry.test = answer.test;
+  if (!answer || typeof answer !== 'object' || Array.isArray(answer)) throw new Error('setup answer must be a JSON object');
   const path = join(getClaudeConfigDir(), '.omc-config.json');
   const config = existsSync(path) ? JSON.parse(readFileSync(path, 'utf-8')) : {};
-  const root = repoRootOf(cwd);
-  const section = config.autoCheck && typeof config.autoCheck === 'object' ? config.autoCheck : {};
-  section.repos = { ...(section.repos && typeof section.repos === 'object' ? section.repos : {}), [root]: entry };
+  const { key } = repoOf(cwd);
+  const section = config.autoCheck && typeof config.autoCheck === 'object' && !Array.isArray(config.autoCheck) ? config.autoCheck : {};
+  const repos = section.repos && typeof section.repos === 'object' && !Array.isArray(section.repos) ? section.repos : {};
+  const name = Object.keys(repos).find(k => resolve(k) === key) ?? key;
+  const entry = repos[name] && typeof repos[name] === 'object' && !Array.isArray(repos[name]) ? { ...repos[name] } : {};
+  if (Object.hasOwn(answer, 'preset')) {
+    if (typeof answer.preset === 'string' && Object.hasOwn(PRESETS, answer.preset)) entry.preset = answer.preset;
+    else delete entry.preset;
+  }
+  if (Object.hasOwn(answer, 'test')) {
+    if (isArgv(answer.test)) entry.test = answer.test;
+    else delete entry.test;
+  }
+  if (Object.keys(entry).length > 0) repos[name] = entry;
+  else delete repos[name];
+  section.repos = repos;
   config.autoCheck = section;
   mkdirSync(dirname(path), { recursive: true });
   atomicWriteFileSync(path, `${JSON.stringify(config, null, 2)}\n`);
-  return root;
+  return key;
 }

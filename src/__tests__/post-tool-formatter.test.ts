@@ -247,15 +247,28 @@ describe('post-tool-formatter (PostToolUse via post-tool-rules-injector.mjs, opt
     expect(readFileSync(join(proj, 'node_modules', 'dep', 'index.ts'), 'utf8')).toBe('const  x=1');
   });
 
-  // With OMC_AUTO_CHECK=1 the auto check hook formats the edit itself before its lint (auto-check.mjs). The hooks of one
+  // When the auto check runs for the file, its hook formats the edit itself before its lint (auto-check.mjs). The hooks of one
   // event run in parallel, so a second formatter run here would race it on the same file.
-  it('leaves the file to the auto check hook when OMC_AUTO_CHECK=1', () => {
+  it('leaves the file to the auto check hook when the repository has an auto check entry', () => {
+    write(join(configDir, '.omc-config.json'), JSON.stringify({
+      formatter: { stub: { command: [process.execPath, 'stub-fmt.mjs', '$FILE'], extensions: ['.ts'] } },
+      autoCheck: { repos: { [proj]: { test: [process.execPath, '-e', 'process.exit(0)'] } } },
+    }));
+    write(join(proj, 'stub-fmt.mjs'), STUB_FORMATTER);
+    write(join(proj, 'a.ts'), 'const  x=1');
+
+    expect(runHook(editPayload('a.ts'), { OMC_FORMATTER: '1' })).toEqual({ continue: true });
+    expect(readFileSync(join(proj, 'a.ts'), 'utf8')).toBe('const  x=1');
+  });
+
+  it('formats the file when the repository has no auto check entry', () => {
     writeUserConfig({ stub: { command: [process.execPath, 'stub-fmt.mjs', '$FILE'], extensions: ['.ts'] } });
     write(join(proj, 'stub-fmt.mjs'), STUB_FORMATTER);
     write(join(proj, 'a.ts'), 'const  x=1');
 
-    expect(runHook(editPayload('a.ts'), { OMC_FORMATTER: '1', OMC_AUTO_CHECK: '1' })).toEqual({ continue: true });
-    expect(readFileSync(join(proj, 'a.ts'), 'utf8')).toBe('const  x=1');
+    const out = runHook(editPayload('a.ts'), { OMC_FORMATTER: '1' });
+    expect(out.hookSpecificOutput?.additionalContext).toContain('formatted by stub');
+    expect(readFileSync(join(proj, 'a.ts'), 'utf8')).toBe('const x = 1;\n');
   });
 
   it.each(['Write', 'MultiEdit', 'Edit'])('formats the file after a %s and tells the model', (tool) => {

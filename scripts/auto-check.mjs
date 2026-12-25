@@ -3,7 +3,8 @@
 /**
  * Auto lint and test with a fix report (hooks/hooks.json: PostToolUse Write|Edit|MultiEdit, and Stop with the `stop` argument).
  *
- * Off unless OMC_AUTO_CHECK=1: the hook then exits at once and starts no child process.
+ * It runs for the files of a repository with an entry in autoCheck.repos (saved by /omc-setup). OMC_AUTO_CHECK=0 turns it off:
+ * the hook then exits at once and starts no child process.
  *
  * PostToolUse: runs the lint command of the edited file's extension (the lint entry or preset of the repository's autoCheck entry,
  * see auto-check-config.mjs).
@@ -12,14 +13,14 @@
  * report of scripts/lib/syntax-context.mjs is given instead.
  *
  * When the formatter of scripts/post-tool-formatter.mjs is on, the edited file is formatted here first, before the lint reads it.
- * The formatter hook stays silent while OMC_AUTO_CHECK=1, because the hooks of one event run in parallel.
+ * The formatter hook stays silent for these files, because the hooks of one event run in parallel.
  *
  * The fix loop follows the idea of aider's linting docs (Apache-2.0); the code is written here.
  */
 
 import { spawnSync } from 'child_process';
 import { mkdirSync, readFileSync } from 'fs';
-import { dirname, extname, join, relative, resolve } from 'path';
+import { basename, dirname, extname, join, relative, resolve } from 'path';
 import { fileURLToPath } from 'url';
 import { atomicWriteFileSync } from './lib/atomic-write.mjs';
 import { appendRegularFile } from './lib/regular-file.mjs';
@@ -30,7 +31,8 @@ import {
   LINT_TIMEOUT_MS,
   lintArgvFor,
   readAutoCheckConfig,
-  repoRootOf,
+  repoOf,
+  repoOfFile,
   saveAutoCheckEntry,
   spawnSpecFor,
 } from './lib/auto-check-config.mjs';
@@ -42,8 +44,19 @@ const LINT_OUTPUT_LINES = 40;
 const CONTEXT_BYTES = 1800;
 const TEST_OUTPUT_LINES = 60;
 const TEST_REASON_BYTES = 6000;
-// An edit of one of these files does not make the Stop run the tests: a documentation change has no test to pass.
-const DOC_EXTENSIONS = new Set(['.md', '.mdx', '.txt', '.rst', '.adoc']);
+// An edit of one of these files does not make the Stop run the tests: a documentation change has no test to pass. A .txt file
+// counts only by a known document name, and a file under a tests directory never counts.
+const DOC_EXTENSIONS = new Set(['.md', '.rst', '.adoc']);
+const DOC_TXT_NAMES = new Set(['license.txt', 'readme.txt', 'changelog.txt', 'notice.txt', 'authors.txt', 'contributing.txt', 'copying.txt', 'history.txt', 'news.txt']);
+const TEST_DIR = /^(tests?|__tests__|specs?)$/i;
+
+// `root` is the repository of `file`; the test directories are looked up below it.
+function isDocFile(file, root) {
+  if (relative(root, file).split(/[\\/]/).slice(0, -1).some(part => TEST_DIR.test(part))) return false;
+  const name = basename(file).toLowerCase();
+  if (name.endsWith('.txt')) return DOC_TXT_NAMES.has(name);
+  return DOC_EXTENSIONS.has(extname(name));
+}
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 
 function emit(output) {
@@ -90,6 +103,7 @@ function lastLines(text, count) {
 // and the check is not a failure. A command that exits non-zero has failed.
 function runArgv(argv, cwd, timeout) {
   const spec = spawnSpecFor(argv);
+  if (spec.missing) return { unavailable: true, output: `command not found: ${spec.missing}` };
   if (spec.refused) return { unavailable: true, output: spec.refused };
   const result = spawnSync(spec.command, spec.args, {
     cwd,
@@ -115,8 +129,8 @@ function readState(path) {
   }
   return {
     files: parsed.files && typeof parsed.files === 'object' ? parsed.files : {},
-    dirty: parsed.dirty === true,
-    testFailures: Number.isInteger(parsed.testFailures) ? parsed.testFailures : 0,
+    dirty: parsed.dirty && typeof parsed.dirty === 'object' ? parsed.dirty : {},
+    testFailures: parsed.testFailures && typeof parsed.testFailures === 'object' ? parsed.testFailures : {},
     noted: parsed.noted && typeof parsed.noted === 'object' ? parsed.noted : {},
   };
 }
@@ -181,17 +195,21 @@ async function postToolUse(data) {
   const cwd = data.cwd || process.cwd();
   const file = resolve(cwd, rawPath);
   const name = relative(cwd, file) || file;
-  const docOnly = DOC_EXTENSIONS.has(extname(file).toLowerCase());
+  const repo = repoOfFile(file, cwd);
+  const config = repo ? readAutoCheckConfig(repo.key) : null;
+  // A file of a repository without an entry is not checked: nothing runs and nothing is read.
+  if (!config) return emitContinue();
+  const { root, key } = repo;
+  const docOnly = isDocFile(file, root);
   const formatter = await formatEdited(cwd, file);
   const formatNote = formatter ? `[AUTO CHECK] ${name} was formatted by ${formatter}. Read it before an edit that depends on its contents.` : '';
   const statePath = await stateFileFor(cwd, data.session_id || data.sessionId || '');
 
   // The lint command runs before the state is read: it can take LINT_TIMEOUT_MS, and a concurrent hook may write the state meanwhile.
-  const config = readAutoCheckConfig(cwd);
-  const command = lintArgvFor(config, file, cwd);
+  const command = lintArgvFor(config, file, root);
   if (command?.skip) {
     const state = readState(statePath);
-    if (!docOnly) state.dirty = true;
+    if (!docOnly) state.dirty[key] = root;
     const note = toolNote(state, `lint:${command.argv[0]}`, `${command.skip}: the lint step does not run here; this note is shown once per session.`);
     writeState(statePath, state);
     // Without a lint step the syntax report is the only check of the file, so it follows the note.
@@ -200,7 +218,7 @@ async function postToolUse(data) {
   }
   const lint = command ? runArgv(command.argv, command.cwd, LINT_TIMEOUT_MS) : null;
   const state = readState(statePath);
-  if (!docOnly) state.dirty = true;
+  if (!docOnly) state.dirty[key] = root;
 
   if (!lint) {
     writeState(statePath, state);
@@ -234,57 +252,70 @@ async function postToolUse(data) {
 }
 
 // The test step on Stop: one run of autoCheck.test after an edit since the last run. A failure blocks the Stop with the last
-// 60 lines of output, up to maxFixRounds times in a row; a passing run clears the count.
+// The test step on Stop: one run of autoCheck.test for each repository with a code edit since its last run, in its working tree. A
+// failure blocks the Stop with the last 60 lines of output, up to maxFixRounds times in a row; a passing run clears the count.
 async function stop(data) {
   // A Stop that no hook may block passes before any state is read or written: blocking it would hold the compaction or the re-auth.
   if (isContextLimitStop(data) || isUserAbort(data) || isAuthenticationError(data)) return emitContinue();
   const cwd = data.cwd || process.cwd();
   const statePath = await stateFileFor(cwd, data.session_id || data.sessionId || '');
-  const config = readAutoCheckConfig(cwd);
   const before = readState(statePath);
-  if (!config.test || !before.dirty) return emitContinue();
+  const pending = Object.entries(before.dirty).filter(([key]) => readAutoCheckConfig(key)?.test);
+  if (pending.length === 0) return emitContinue();
 
-  // Cleared before the command runs: an edit made meanwhile sets it again, so the next Stop runs the tests.
-  before.dirty = false;
+  // Cleared before the commands run: an edit made meanwhile sets it again, so the next Stop runs the tests.
+  for (const [key] of pending) delete before.dirty[key];
   writeState(statePath, before);
-  const run = runArgv(config.test, cwd, config.testTimeoutMs);
-  // Read again after the run: only this Stop's result is written on top of the current state.
-  const state = readState(statePath);
-  if (run.unavailable) {
-    const note = run.timedOut
-      ? `[AUTO CHECK] ${run.output}: the test result is unknown.`
-      : toolNote(state, `test:${config.test[0]}`, `${run.output}: the test command could not start; this note is shown once per session.`);
+  const notes = [];
+  for (let i = 0; i < pending.length; i += 1) {
+    const [key, root] = pending[i];
+    const config = readAutoCheckConfig(key);
+    const run = runArgv(config.test, root, config.testTimeoutMs);
+    // Read again after the run: only this repository's result is written on top of the current state.
+    const state = readState(statePath);
+    if (run.unavailable) {
+      const note = run.timedOut
+        ? `[AUTO CHECK] ${run.output}: the test result is unknown.`
+        : toolNote(state, `test:${config.test[0]}`, `${run.output}: the test command could not start; this note is shown once per session.`);
+      if (note) notes.push(note);
+      writeState(statePath, state);
+      continue;
+    }
+    if (!run.failed) {
+      state.testFailures[key] = 0;
+      writeState(statePath, state);
+      continue;
+    }
+    const rounds = (state.testFailures[key] ?? 0) + 1;
+    state.testFailures[key] = rounds;
+    if (rounds === config.maxFixRounds + 1) {
+      notes.push(`[AUTO CHECK] The tests in ${root} still fail after ${config.maxFixRounds} fix rounds; the fix rounds stop here, report the remaining failures.`);
+    }
+    if (rounds > config.maxFixRounds) {
+      writeState(statePath, state);
+      continue;
+    }
+    // The repositories after this one stay pending: the next Stop runs them.
+    for (const [rest, restRoot] of pending.slice(i + 1)) state.dirty[rest] = restRoot;
     writeState(statePath, state);
-    return note ? emit({ continue: true, systemMessage: note }) : emitContinue();
-  }
-  if (!run.failed) {
-    state.testFailures = 0;
-    writeState(statePath, state);
-    return emitContinue();
-  }
-
-  state.testFailures += 1;
-  writeState(statePath, state);
-  const rounds = state.testFailures;
-  if (rounds > config.maxFixRounds + 1) return emitContinue();
-  if (rounds === config.maxFixRounds + 1) {
-    emit({ continue: true, systemMessage: `[AUTO CHECK] The tests still fail after ${config.maxFixRounds} fix rounds; the fix rounds stop here, report the remaining failures.` });
+    const header = `[AUTO CHECK] The tests in ${root} fail after your last edit (fix round ${rounds} of ${config.maxFixRounds}). Fix the failures below, then stop again.`;
+    emit({ decision: 'block', reason: headedOutput(header, lastLines(run.output, TEST_OUTPUT_LINES), TEST_REASON_BYTES) });
     return;
   }
-  const header = `[AUTO CHECK] The tests fail after your last edit (fix round ${rounds} of ${config.maxFixRounds}). Fix the failures below, then stop again.`;
-  emit({ decision: 'block', reason: headedOutput(header, lastLines(run.output, TEST_OUTPUT_LINES), TEST_REASON_BYTES) });
+  if (notes.length > 0) emit({ continue: true, systemMessage: notes.join('\n') });
+  else emitContinue();
 }
 
 // The setup question (skills/omc-setup, Step 2.8) reads the suggested commands and saves the answered ones, in the working directory's repository.
 function detectCommand() {
-  const root = repoRootOf(process.cwd());
+  const { root } = repoOf(process.cwd());
   process.stdout.write(`${JSON.stringify({ repo: root, ...detectAutoCheck(root) })}\n`);
 }
 
 function saveCommand() {
   try {
-    const root = saveAutoCheckEntry(process.cwd(), readFileSync(0, 'utf-8'));
-    process.stdout.write(`${JSON.stringify({ saved: root })}\n`);
+    const key = saveAutoCheckEntry(process.cwd(), readFileSync(0, 'utf-8'));
+    process.stdout.write(`${JSON.stringify({ saved: key })}\n`);
   } catch (error) {
     process.stderr.write(`[AUTO CHECK] not saved: ${error.message}\n`);
     process.exitCode = 1;
@@ -295,7 +326,7 @@ async function main() {
   if (process.argv[2] === 'detect') return detectCommand();
   if (process.argv[2] === 'save') return saveCommand();
   hardenWindowsExeSearch();
-  if (process.env.OMC_AUTO_CHECK !== '1') {
+  if (process.env.OMC_AUTO_CHECK === '0') {
     emit({ continue: true });
     return;
   }

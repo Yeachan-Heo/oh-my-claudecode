@@ -34,7 +34,8 @@ interface Sandbox {
 // A project whose repository has `autoCheck` settings in the user config file: the only file that sets the commands.
 function sandbox(autoCheck?: unknown): Sandbox {
   const sb = { home: tmp('ac-home-'), proj: tmp('ac-proj-'), bin: tmp('ac-bin-') };
-  if (autoCheck !== undefined) userConfig(sb, typeof autoCheck === 'string' ? autoCheck : JSON.stringify({ autoCheck: { repos: { [sb.proj]: autoCheck } } }));
+  // Without an argument the repository has an entry with no command: the syntax report still runs.
+  userConfig(sb, typeof autoCheck === 'string' ? autoCheck : JSON.stringify({ autoCheck: { repos: { [sb.proj]: autoCheck ?? {} } } }));
   return sb;
 }
 
@@ -113,24 +114,23 @@ function requireSyntaxBuild(): void {
 }
 
 describe('auto check: switch and config', () => {
-  it('with the switch off it exits at once and runs no lint command', () => {
+  it('with OMC_AUTO_CHECK=0 it exits at once and runs no lint command', () => {
     const sb = sandbox({ lint: { '.ts': ['node', '-e', "require('fs').writeFileSync('ran.txt','x');process.exit(1)"] } });
     const file = join(sb.proj, 'a.ts');
     writeFileSync(file, 'export const a = 1;\n');
-    const run = runHook(sb, [], edit(file), { OMC_AUTO_CHECK: '' });
+    const run = runHook(sb, [], edit(file), { OMC_AUTO_CHECK: '0' });
     expect(run.status).toBe(0);
     expect(run.json).toEqual({ continue: true });
     expect(existsSync(join(sb.proj, 'ran.txt'))).toBe(false);
   });
 
-  it('an unreadable config file is ignored: the defaults apply and the syntax report still runs', () => {
-    requireSyntaxBuild();
+  it('an unreadable config file counts as no entry: nothing runs', () => {
     const sb = sandbox('{ not json');
     const file = join(sb.proj, 'bad.py');
     writeFileSync(file, 'def f(:\n    pass\n');
     const run = runHook(sb, [], edit(file, 'Write'));
     expect(run.status).toBe(0);
-    expect(run.additionalContext).toMatch(/line 1\b/);
+    expect(run.additionalContext).toBe('');
   });
 
   it('a lint or test command in the project file does not run, and the same commands in the user file do', () => {
@@ -593,8 +593,14 @@ describe('auto check: documentation edits, Windows package managers, setup quest
   it('npm and npx start through cmd.exe on Windows, and an argument cmd.exe would expand is refused', async () => {
     // @ts-expect-error the auto check config is a standalone JavaScript module
     const { spawnSpecFor } = await import('../../scripts/lib/auto-check-config.mjs');
-    expect(spawnSpecFor(['npm', 'test'], 'win32', 'cmd.exe')).toEqual({ command: 'cmd.exe', args: ['/d', '/s', '/c', '"npm.cmd "test""'], windowsVerbatimArguments: true });
-    expect(spawnSpecFor(['npx', 'eslint', 'a%b.ts'], 'win32', 'cmd.exe')).toEqual({ refused: 'npx argument has a character cmd.exe would expand' });
+    const shims = tmp('ac-shims-');
+    writeFileSync(join(shims, 'npm.cmd'), '');
+    writeFileSync(join(shims, 'npx.cmd'), '');
+    const pathEnv = shims;
+    expect(spawnSpecFor(['npm', 'test'], 'win32', 'cmd.exe', pathEnv)).toEqual({ command: 'cmd.exe', args: ['/d', '/s', '/c', '"npm.cmd "test""'], windowsVerbatimArguments: true });
+    expect(spawnSpecFor(['npx', 'eslint', 'a%b.ts'], 'win32', 'cmd.exe', pathEnv)).toEqual({ refused: 'npx argument has a character cmd.exe would expand' });
+    expect(spawnSpecFor(['pnpm', 'test'], 'win32', 'cmd.exe', shims)).toEqual({ missing: 'pnpm' });
+    expect(spawnSpecFor(['yarn', 'test'], 'win32', 'cmd.exe', '')).toEqual({ missing: 'yarn' });
     expect(spawnSpecFor(['npm', 'test'], 'linux')).toEqual({ command: 'npm', args: ['test'], windowsVerbatimArguments: false });
   });
 
@@ -618,5 +624,96 @@ describe('auto check: documentation edits, Windows package managers, setup quest
     const saved = JSON.parse(readFileSync(join(home, '.claude', '.omc-config.json'), 'utf-8'));
     expect(saved.keep).toBe(1);
     expect(Object.values(saved.autoCheck.repos)).toEqual([{ preset: 'eslint' }]);
+  });
+});
+
+describe('auto check: entries, worktrees, documentation files, setup answers', () => {
+  const RAN = "require('fs').writeFileSync('ran.txt','x');process.exit(1)";
+
+  it('a file of a repository without an entry runs nothing, even in a session inside a repository with one', () => {
+    const sb = sandbox({ lint: { '.ts': ['node', '-e', RAN] }, test: ['node', '-e', RAN] });
+    expect(spawnSync('git', ['init', '-q'], { cwd: sb.proj }).status).toBe(0);
+    const nested = join(sb.proj, 'vendor', 'b');
+    mkdirSync(nested, { recursive: true });
+    expect(spawnSync('git', ['init', '-q'], { cwd: nested }).status).toBe(0);
+    const file = join(nested, 'x.ts');
+    writeFileSync(file, 'export const x = 1;\n');
+    const run = runHook(sb, [], edit(file));
+    expect(run.status).toBe(0);
+    expect(run.additionalContext).toBe('');
+    expect(runHook(sb, ['stop'], stop).decision).toBeUndefined();
+    expect(existsSync(join(nested, 'ran.txt'))).toBe(false);
+    expect(existsSync(join(sb.proj, 'ran.txt'))).toBe(false);
+  });
+
+  it('a file of a repository with an entry runs the command in that repository, from a session elsewhere', () => {
+    const sb = sandbox({ lint: { '.ts': ['node', '-e', RAN] } });
+    expect(spawnSync('git', ['init', '-q'], { cwd: sb.proj }).status).toBe(0);
+    const elsewhere = tmp('ac-elsewhere-');
+    const file = join(sb.proj, 'src', 'a.ts');
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, 'export const a = 1;\n');
+    runHook(sb, [], { ...edit(file), cwd: elsewhere });
+    expect(existsSync(join(sb.proj, 'ran.txt'))).toBe(true);
+  });
+
+  it('a git worktree of a repository with an entry runs the command in the worktree', () => {
+    const sb = sandbox({ lint: { '.ts': ['node', '-e', RAN] } });
+    expect(spawnSync('git', ['init', '-q'], { cwd: sb.proj }).status).toBe(0);
+    // A worktree has a `.git` file naming its gitdir; the gitdir's commondir names the main `.git` directory.
+    const gitdir = join(sb.proj, '.git', 'worktrees', 'wt');
+    mkdirSync(gitdir, { recursive: true });
+    writeFileSync(join(gitdir, 'commondir'), '../..\n');
+    const worktree = join(sb.home, 'wt');
+    mkdirSync(worktree, { recursive: true });
+    writeFileSync(join(worktree, '.git'), `gitdir: ${gitdir}\n`);
+    const file = join(worktree, 'a.ts');
+    writeFileSync(file, 'export const a = 1;\n');
+    runHook(sb, [], edit(file));
+    expect(existsSync(join(worktree, 'ran.txt'))).toBe(true);
+    expect(existsSync(join(sb.proj, 'ran.txt'))).toBe(false);
+  });
+
+  it('edits of documentation files do not run the test command; other files with the same names do', () => {
+    const cases: Array<[string, boolean]> = [
+      ['README.md', false], ['docs/guide.rst', false], ['LICENSE.txt', false], ['README.txt', false],
+      ['pages/a.mdx', true], ['CMakeLists.txt', true], ['requirements.txt', true], ['requirements-dev.txt', true],
+      ['tests/golden/out.txt', true], ['tests/readme.md', true],
+    ];
+    for (const [name, runs] of cases) {
+      const sb = sandbox({ test: ['node', '-e', RAN] });
+      const file = join(sb.proj, name);
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, 'x\n');
+      runHook(sb, [], edit(file));
+      runHook(sb, ['stop'], stop);
+      expect(existsSync(join(sb.proj, 'ran.txt')), name).toBe(runs);
+    }
+  });
+
+  it('detect suggests the golangci-lint and rubocop presets from their config files', () => {
+    for (const [file, preset] of [['.golangci.yml', 'golangci-lint'], ['.rubocop.yml', 'rubocop']]) {
+      const repo = tmp('ac-detect-');
+      writeFileSync(join(repo, file), '');
+      const home = tmp('ac-home-');
+      const out = spawnSync(process.execPath, [SCRIPT, 'detect'], { cwd: repo, env: { ...process.env, CLAUDE_CONFIG_DIR: join(home, '.claude') }, encoding: 'utf-8' });
+      expect(JSON.parse(out.stdout)).toMatchObject({ preset });
+    }
+  });
+
+  it('save keeps the other fields of the entry, a null answer removes its field, and an entry without fields is removed', () => {
+    const repo = tmp('ac-save-');
+    const configDir = join(tmp('ac-home-'), '.claude');
+    mkdirSync(configDir, { recursive: true });
+    const cfg = join(configDir, '.omc-config.json');
+    const save = (answer: unknown) => spawnSync(process.execPath, [SCRIPT, 'save'], { cwd: repo, env: { ...process.env, CLAUDE_CONFIG_DIR: configDir }, input: JSON.stringify(answer), encoding: 'utf-8' });
+    const repos = () => JSON.parse(readFileSync(cfg, 'utf-8')).autoCheck.repos;
+    writeFileSync(cfg, JSON.stringify({ autoCheck: { repos: { [repo]: { preset: 'eslint', maxFixRounds: 1, test: ['npm', 'test'] } } } }));
+    expect(save({ preset: null }).status).toBe(0);
+    expect(Object.values(repos())).toEqual([{ maxFixRounds: 1, test: ['npm', 'test'] }]);
+    expect(save({ test: null }).status).toBe(0);
+    expect(Object.values(repos())).toEqual([{ maxFixRounds: 1 }]);
+    expect(save({ preset: null, test: null }).status).toBe(0);
+    expect(repos()).toEqual({});
   });
 });
