@@ -32,7 +32,8 @@
 
 import process from 'node:process';
 import { existsSync, readFileSync, realpathSync } from 'fs';
-import { resolve } from 'path';
+import { createHash } from 'node:crypto';
+import { dirname, join, resolve } from 'path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { readStdin } from './lib/stdin.mjs';
@@ -146,6 +147,33 @@ const REPLACEMENT_LONG = ['replace', 'rpl', 'er', 'extensionreplace', 'bnr', 'ba
 
 const GUARDED_MODES = ['ralph', 'autopilot', 'team', 'ultragoal'];
 
+// The state file and its project directory of the unattended run that blocked the current call (set by activeUnattendedMode).
+let activeStatePath = null;
+let activeStateDirectory = null;
+
+// state_clear writes a short-lived cancel marker next to the state it clears, naming that state by the sha256 of its JSON text.
+// Honour the marker only when it names this mode, is fresh, and names this exact state, so a leftover or untargeted marker
+// cannot disable the guard for a later run. A state that has changed since the cancel no longer matches and stays guarded.
+function cancelSignalEndsState(statePath, mode, state) {
+  const signalPath = join(dirname(statePath), 'cancel-signal-state.json');
+  if (!existsSync(signalPath)) return false;
+  let signal;
+  try {
+    signal = JSON.parse(readFileSync(signalPath, 'utf8'));
+  } catch {
+    return false;
+  }
+  if (!signal || typeof signal !== 'object' || Array.isArray(signal)) return false;
+  if (signal.active !== true || signal.mode !== mode) return false;
+  const now = Date.now();
+  const requestedAt = typeof signal.requested_at === 'string' ? Date.parse(signal.requested_at) : NaN;
+  const expiresAt = typeof signal.expires_at === 'string' ? Date.parse(signal.expires_at) : NaN;
+  if (!Number.isFinite(requestedAt) || requestedAt > now + 5_000) return false;
+  if (!Number.isFinite(expiresAt) || expiresAt <= now) return false;
+  if (typeof signal.target_state_sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(signal.target_state_sha256)) return false;
+  return createHash('sha256').update(JSON.stringify(state)).digest('hex') === signal.target_state_sha256;
+}
+
 // What a refused hook bypass runs instead: the same command without the bypass.
 function hookAdvice(label) {
   if (label === LABELS.hookConfig) {
@@ -171,6 +199,11 @@ function guardMessage(label, activeMode) {
     lines.push(
       `Guardrails are on by default while an unattended ${activeMode} run is active; set OMC_GIT_GUARDRAILS=0 to opt out, or ask the user to run this command.`,
     );
+    if (activeStatePath) {
+      lines.push(
+        `The blocking state is ${activeStatePath}. The user cancels that run from ${activeStateDirectory}; do not delete the state file yourself.`,
+      );
+    }
   } else {
     lines.push(
       'Ask the user to run it themselves, or to explicitly approve it by setting OMC_GIT_GUARDRAILS=0 for this session.',
@@ -196,6 +229,8 @@ function commandsFromPayload(payload) {
 }
 
 async function activeUnattendedMode(directory, sessionId) {
+  activeStatePath = null;
+  activeStateDirectory = null;
   if (!sessionId) return null;
 
   for (const mode of GUARDED_MODES) {
@@ -214,6 +249,9 @@ async function activeUnattendedMode(directory, sessionId) {
       if (readPath !== writePath && stateSessionId !== sessionId) {
         continue;
       }
+      if (cancelSignalEndsState(readPath, mode, state)) continue;
+      activeStatePath = readPath;
+      activeStateDirectory = directory;
       return mode;
     } catch {
       // Unreadable or malformed state must not block a tool call.
