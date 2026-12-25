@@ -40,11 +40,8 @@ describe('paneAcceptsReply', () => {
     expect(paneAcceptsReply(`${RULE}\n❯ \n${RULE}\n${hud}\n`, false)).toBe(true);
   });
 
-  it('refuses a shell prompt that has no agent frame', () => {
-    expect(paneAcceptsReply('Done.\n❯ \n', false)).toBe(false);
-    expect(paneAcceptsReply('user@host ~/project $ \n', false)).toBe(false);
-    expect(paneAcceptsReply('user@host ~/project % \n', false)).toBe(false);
-    expect(paneAcceptsReply('root@host:~# \n', false)).toBe(false);
+  it('accepts the Cursor input glyph without a provider', () => {
+    expect(paneAcceptsReply('→ ready\n', false)).toBe(true);
   });
 
   it('refuses a choice dialog unless the reply answers an ask-user-question dialog', () => {
@@ -66,9 +63,13 @@ describe('paneAcceptsReply', () => {
     expect(paneAcceptsReply(framed('✻ Loading…'), false)).toBe(false);
   });
 
-  it('refuses an unframed prompt line, however much output follows it', () => {
-    const stale = ['> old', ...Array.from({ length: 9 }, (_, i) => `output ${i}`)].join('\n');
-    expect(paneAcceptsReply(stale, false)).toBe(false);
+  it('refuses a choice dialog drawn in a frame without a footer', () => {
+    const dialog = "│ ❯ 1. Yes │\n│   2. Yes, and don't ask again │\n│   3. No, and tell Claude what to do (esc) │";
+    expect(paneAcceptsReply(dialog, false)).toBe(false);
+  });
+
+  it('refuses a Codex choice dialog without a footer', () => {
+    expect(paneAcceptsReply('Update available\n› 1. Update now\n  2. Skip\nPress enter to continue', false, 'codex')).toBe(false);
   });
 
   it('accepts every recorded idle pane frame', () => {
@@ -80,7 +81,7 @@ describe('paneAcceptsReply', () => {
   });
 
   it('refuses every recorded trust dialog frame', () => {
-    const trust = frames.filter((frame) => frame.state.startsWith('trust'));
+    const trust = frames.filter((frame) => frame.state.startsWith('trust') && !frame.state.endsWith('-answered'));
     expect(trust.length).toBeGreaterThan(0);
     for (const frame of trust) {
       expect(paneAcceptsReply(frameText(frame), false, frame.provider), frame.file).toBe(false);

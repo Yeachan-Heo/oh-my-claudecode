@@ -45,6 +45,7 @@ import {
   sendToPane,
   sendToPaneOutcome,
   isTmuxAvailable,
+  providerRunningInPane,
   type PaneSendOutcome,
 } from "../features/rate-limit-wait/tmux-detector.js";
 import {
@@ -1424,7 +1425,14 @@ export async function injectReplyIntoHerdrPane(
   const steps = buildReplyInjectionSteps(text, platform, config, mapping);
   const preview = steps.find((step) => step.kind === "literal")?.value ?? "";
 
-  if (!paneAcceptsReply(content, mapping?.event === "ask-user-question")) {
+  // A Herdr pane whose agent has exited shows its shell; Herdr tells whether the agent still runs.
+  let running = false;
+  try {
+    running = await isHerdrWorkerAlive(paneId);
+  } catch {
+    running = false;
+  }
+  if (!running || !paneAcceptsReply(content, mapping?.event === "ask-user-question")) {
     log(`WARN: Herdr pane ${paneId} is not at the agent input field. Skipping injection.`);
     return false;
   }
@@ -1566,9 +1574,12 @@ async function injectReplyOutcome(
 
   if (interrupt) return sendInterrupt();
 
-  // Type only into the agent's ready input field. A trust prompt or a choice dialog gets no reply, except the
-  // ask-user-question dialog that the reply answers.
-  if (!paneAcceptsReply(content, mapping?.event === "ask-user-question")) {
+  // Type only into a pane whose agent still runs: a pane whose agent exited shows its shell, which the screen
+  // cannot tell apart. A trust prompt or a choice dialog gets no reply, except the ask-user-question dialog that the reply answers.
+  if (
+    providerRunningInPane(paneId) !== true ||
+    !paneAcceptsReply(content, mapping?.event === "ask-user-question")
+  ) {
     log(`WARN: Pane ${paneId} is not at the agent input field. Skipping injection.`);
     return "not_attempted";
   }

@@ -14,6 +14,7 @@ vi.mock("../../utils/paths.js", async (importOriginal) => ({
 }));
 vi.mock("../../features/rate-limit-wait/tmux-detector.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../features/rate-limit-wait/tmux-detector.js")>()),
+  providerRunningInPane: vi.fn(() => true),
   capturePaneContent: vi.fn(() => "Claude Code session output\n" + "─".repeat(40) + "\n❯ \n" + "─".repeat(40) + "\n"),
   sendToPane: vi.fn(() => true),
 }));
