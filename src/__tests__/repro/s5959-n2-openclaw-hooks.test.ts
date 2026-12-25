@@ -7,7 +7,7 @@ import { spawnSync } from 'child_process';
 import { chmodSync, mkdirSync, mkdtempSync, existsSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { delimiter, join } from 'path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const ENV_KEYS = ['HOME', 'USERPROFILE', 'CLAUDE_CONFIG_DIR', 'CLAUDECODE', 'PATH', 'OMC_OPENCLAW', 'OMC_OPENCLAW_CONFIG', 'OMC_S5959N2_LOG'] as const;
 
@@ -69,19 +69,21 @@ describe('[D128-N1] OpenClaw wake from the session-start and keyword-detector ho
     expect(result.error).toBeUndefined();
   }
 
-  it('[D128-N1] the session-start hook wakes the OpenClaw gateway', () => {
+  it('[D128-N1] the session-start hook wakes the OpenClaw gateway', async () => {
     enableHook('session-start');
 
     runHook('session-start.mjs', { session_id: 's5959n2-start', source: 'startup' });
 
-    expect(existsSync(logPath) ? readFileSync(logPath, 'utf-8') : '').toContain('wake');
+    // The wake is a detached process: wait for its log line instead of reading it right after the hook exits.
+    await vi.waitFor(() => expect(existsSync(logPath) ? readFileSync(logPath, 'utf-8') : '').toContain('wake'), { timeout: 10_000 });
   });
 
-  it('[D128-N1] the keyword-detector hook wakes the OpenClaw gateway on a keyword prompt', () => {
+  it('[D128-N1] the keyword-detector hook wakes the OpenClaw gateway on a keyword prompt', async () => {
     enableHook('keyword-detector');
 
     runHook('keyword-detector.mjs', { session_id: 's5959n2-keyword', prompt: 'ralph fix the build' });
 
-    expect(existsSync(logPath) ? readFileSync(logPath, 'utf-8') : '').toContain('wake');
+    // The wake is a detached process: wait for its log line instead of reading it right after the hook exits.
+    await vi.waitFor(() => expect(existsSync(logPath) ? readFileSync(logPath, 'utf-8') : '').toContain('wake'), { timeout: 10_000 });
   });
 });

@@ -17,7 +17,9 @@ beforeAll(() => {
   home = join(root, 'home');
   mkdirSync(repo);
   mkdirSync(home);
-  spawnSync('git', ['init', '-q', repo], { stdio: 'pipe' });
+  spawnSync('git', ['init', '-q', '-b', 'main', repo], { stdio: 'pipe' });
+  spawnSync('git', ['-C', repo, '-c', 'user.email=repro@example.invalid', '-c', 'user.name=repro', 'commit', '-q', '--allow-empty', '-m', 'init'], { stdio: 'pipe' });
+  spawnSync('git', ['-C', repo, 'branch', 'renamed'], { stdio: 'pipe' });
 });
 
 afterAll(() => {
@@ -27,7 +29,7 @@ afterAll(() => {
 // The PreToolUse guard as Claude Code starts it for a Bash call: the payload on stdin, the exit status 2 means refused.
 function runGuard(command: string): { status: number | null; stderr: string } {
   const env: Record<string, string | undefined> = { ...process.env, HOME: home };
-  delete env.OMC_GIT_GUARDRAILS;
+  env.OMC_GIT_GUARDRAILS = '1';
   delete env.OMC_TEAM_WORKER;
   delete env.OMC_TEAM_PR_FLOW;
   const payload = JSON.stringify({ tool_name: 'Bash', tool_input: { command }, cwd: repo });

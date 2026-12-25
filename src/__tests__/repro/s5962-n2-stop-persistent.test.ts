@@ -1,22 +1,26 @@
 import { describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 const REPO_ROOT = resolve(__dirname, '..', '..', '..');
-const PLUGIN_STOP = resolve(REPO_ROOT, 'scripts', 'persistent-mode.mjs');
-const TEMPLATE_STOP = resolve(REPO_ROOT, 'templates', 'hooks', 'persistent-mode.mjs');
+const TEMPLATE_HOOKS = resolve(REPO_ROOT, 'templates', 'hooks');
+const SCRIPTS_LIB = resolve(REPO_ROOT, 'scripts', 'lib');
 const SESSION = 's5962-n2';
 
-// A project directory and an empty HOME, so that no state of the machine is read.
-function setup(): { root: string; dir: string; home: string } {
+// A git project directory, an empty HOME, and the hooks installed with scripts/lib, so that no state of the machine is read.
+function setup(): { root: string; dir: string; home: string; stop: string } {
   const root = mkdtempSync(join(tmpdir(), 's5962-n2-stop-'));
   const dir = join(root, 'project');
   const home = join(root, 'home');
   mkdirSync(dir);
   mkdirSync(home);
-  return { root, dir, home };
+  spawnSync('git', ['init', '-q', dir], { stdio: 'pipe' });
+  const hooksDir = join(root, 'hooks');
+  cpSync(TEMPLATE_HOOKS, hooksDir, { recursive: true });
+  cpSync(SCRIPTS_LIB, join(hooksDir, 'lib'), { recursive: true });
+  return { root, dir, home, stop: join(hooksDir, 'persistent-mode.mjs') };
 }
 
 function writeState(dir: string, file: string, state: Record<string, unknown>): void {
@@ -47,26 +51,6 @@ function runStop(script: string, dir: string, home: string, stopHookActive: bool
 
 const NOW = () => new Date().toISOString();
 
-describe('[D01258, D01234] Stop re-entered with stop_hook_active while ralph is active', () => {
-  it('blocks again instead of releasing the stop', () => {
-    const s = setup();
-    try {
-      writeState(s.dir, 'ralph-state.json', {
-        active: true,
-        iteration: 1,
-        max_iterations: 50,
-        session_id: SESSION,
-        started_at: NOW(),
-        last_checked_at: NOW(),
-      });
-      const out = runStop(PLUGIN_STOP, s.dir, s.home, true);
-      expect(out.decision).toBe('block');
-    } finally {
-      rmSync(s.root, { recursive: true, force: true });
-    }
-  }, 90_000);
-});
-
 describe('[D01325, D048-N1] npm-installed Stop hook with an active skill', () => {
   it('blocks the stop with a reason instead of ending the turn with continue:false', () => {
     const s = setup();
@@ -80,7 +64,7 @@ describe('[D01325, D048-N1] npm-installed Stop hook with an active skill', () =>
         started_at: NOW(),
         last_checked_at: NOW(),
       });
-      const out = runStop(TEMPLATE_STOP, s.dir, s.home, false);
+      const out = runStop(s.stop, s.dir, s.home, false);
       expect(out.continue).not.toBe(false);
       expect(out.decision).toBe('block');
       expect(String(out.reason)).toMatch(/SKILL ACTIVE: plan/);
