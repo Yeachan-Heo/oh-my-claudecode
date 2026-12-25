@@ -146,6 +146,104 @@ describe('channel stream hook rows', () => {
     });
   });
 
+  it('masks a quoted KEY=value secret in full and the -p password of a login command, even with a space', () => {
+    enable();
+    const commands = [
+      'docker login -p haslo42 registry.example.test',
+      'podman login -p "dwa slowa" registry.example.test',
+      'mysql -p "dwa slowa" db',
+      'sshpass -p "dwa slowa" ssh host',
+      'PGPASSWORD="dwa slowa" psql -h db.example.test',
+      "PGPASSWORD='dwa slowa' psql -h db.example.test",
+    ];
+    const secrets = ['haslo42', 'slowa', 'slowa', 'slowa', 'slowa', 'slowa'];
+    commands.forEach((command, i) => {
+      const sid = `s-login-${i}`;
+      recordChannelStreamRow('PostToolUse', { session_id: sid, cwd: proj, tool_name: 'Bash', tool_input: { command } }, proj);
+      const [row] = rowsOf(sid);
+      expect(row.arg).not.toContain(secrets[i]);
+    });
+  });
+
+  it('masks a KEY=value word in full, quoted or not, and reads a login line with a prefix, quotes or a continuation', () => {
+    enable();
+    const cases = [
+      [String.raw`DB_PASSWORD="Zx9\"Qr7" ./deploy`, 'DB_PASSWORD=**** ./deploy'],
+      [String.raw`DB_PASSWORD="a\"b c" cmd`, 'DB_PASSWORD=**** cmd'],
+      [String.raw`DB_PASSWORD='it'\''sSecret' cmd`, 'DB_PASSWORD=**** cmd'],
+      [String.raw`API_TOKEN="$PREFIX"hunter2 cmd`, 'API_TOKEN=**** cmd'],
+      [String.raw`DB_PASSWORD="abc def cmd`, 'DB_PASSWORD=**** def cmd'],
+      ['sudo docker login -p hunter2 reg', 'sudo docker login -p **** reg'],
+      ['DOCKER_CONFIG=/tmp/d docker login -u a -p hunter2', 'DOCKER_CONFIG=/tmp/d docker login -u a -p ****'],
+      ['docker --config /tmp/d login -p hunter2', 'docker --config /tmp/d login -p ****'],
+      ['docker login -u a -p "x;y" reg', 'docker login -u a -p **** reg'],
+      ["docker login -u a -p 'Pa&ss w0rd' reg", 'docker login -u a -p **** reg'],
+      ['docker login -u "a|b" -p hunter2', 'docker login -u "a|b" -p ****'],
+      ['docker login -u a \\\n  -p hunter2 reg', 'docker login -u a    -p **** reg'],
+    ];
+    cases.forEach(([command, masked], i) => {
+      const sid = `s-mask-${i}`;
+      recordChannelStreamRow('PostToolUse', { session_id: sid, cwd: proj, tool_name: 'Bash', tool_input: { command } }, proj);
+      expect(rowsOf(sid)[0].arg).toBe(masked);
+    });
+  });
+
+  it('masks a command with many quoted strings in linear time', () => {
+    enable();
+    const json = JSON.stringify(Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`k${i}`, `v${i}`])));
+    const commands = [`DATA='${json}' node run.js`, `docker --config '${json}' ps`];
+    commands.forEach((command, i) => {
+      const sid = `s-quoted-${i}`;
+      const started = performance.now();
+      recordChannelStreamRow('PostToolUse', { session_id: sid, cwd: proj, tool_name: 'Bash', tool_input: { command } }, proj);
+      expect(performance.now() - started).toBeLessThan(2000);
+      expect(rowsOf(sid)).toHaveLength(1);
+    });
+  });
+
+  it('leaves the -p flag of a command that is not a login readable', () => {
+    enable();
+    const commands = ['mkdir -p src', 'docker run -p 80:80 mysql', 'docker run -p 80:80 nginx'];
+    commands.forEach((command, i) => {
+      const sid = `s-plain-${i}`;
+      recordChannelStreamRow('PostToolUse', { session_id: sid, cwd: proj, tool_name: 'Bash', tool_input: { command } }, proj);
+      expect(rowsOf(sid)[0].arg).toBe(command);
+    });
+  });
+
+  it('masks the -p password of a login after quotes, an escape or a shell expansion, and leaves -p of other commands', () => {
+    enable();
+    const cases = [
+      [String.raw`docker login -u a -p "a\"b c" reg`, 'docker login -u a -p **** reg'],
+      [String.raw`docker login -u a -p 'it'\''sSecret' reg`, 'docker login -u a -p **** reg'],
+      [String.raw`docker login -u a -p "$P"hunter2 reg`, 'docker login -u a -p **** reg'],
+      ['docker run -p 80:80 nginx', 'docker run -p 80:80 nginx'],
+      ['mkdir -p src', 'mkdir -p src'],
+    ];
+    cases.forEach(([command, expected], i) => {
+      const sid = `s-login-p-${i}`;
+      recordChannelStreamRow('PostToolUse', { session_id: sid, cwd: proj, tool_name: 'Bash', tool_input: { command } }, proj);
+      expect(rowsOf(sid)[0].arg).toBe(expected);
+    });
+  });
+
+  it('records a login that comes after 30 quoted options within a second', () => {
+    enable();
+    const options = Array.from({ length: 30 }, () => '--x "a b"').join(' ');
+    const started = performance.now();
+    recordChannelStreamRow('PostToolUse', { session_id: 's-options', cwd: proj, tool_name: 'Bash', tool_input: { command: `docker ${options} login -p hunter2 reg` } }, proj);
+    recordChannelStreamRow('PostToolUse', { session_id: 's-options-ps', cwd: proj, tool_name: 'Bash', tool_input: { command: `docker ${options} ps` } }, proj);
+    expect(performance.now() - started).toBeLessThan(1000);
+    expect(rowsOf('s-options-ps')[0].arg.startsWith('docker --x "a b"')).toBe(true);
+  });
+
+  it('masks a login that comes after 20 short options, within 120 characters', () => {
+    enable();
+    const options = ' -D'.repeat(20);
+    recordChannelStreamRow('PostToolUse', { session_id: 's-short-options', cwd: proj, tool_name: 'Bash', tool_input: { command: `docker${options} login -p hunter2 reg` } }, proj);
+    expect(rowsOf('s-short-options')[0].arg).toBe(`docker${options} login -p **** reg`);
+  });
+
   it('caps every row at 2 KB even when the last assistant text is long', () => {
     enable();
     recordChannelStreamRow('Stop', { session_id: 's-end', cwd: proj, last_assistant_message: 'é'.repeat(5000) }, proj);
