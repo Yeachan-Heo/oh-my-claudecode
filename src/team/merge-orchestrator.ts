@@ -882,7 +882,6 @@ export async function startMergeOrchestrator(
       if (!ownsService()) return { unmerged: [] };
       stopped = true;
       clearInterval(interval);
-      removeHarnessMergeAttributes(config.repoRoot);
 
       const deadline = Date.now() + drainTimeoutMs;
       const unmerged: Array<{ workerName: string; reason: string }> = [];
@@ -907,6 +906,9 @@ export async function startMergeOrchestrator(
           clearTimeout(timer);
         }
       }
+
+      // Harness merge attributes stay in place until the last merge has run.
+      removeHarnessMergeAttributes(config.repoRoot);
 
       // Audit any unmerged drain residue.
       if (unmerged.length > 0 && ownsService()) {

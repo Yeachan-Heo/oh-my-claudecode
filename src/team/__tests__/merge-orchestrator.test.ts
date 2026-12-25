@@ -1233,6 +1233,52 @@ describe('worker registration', () => {
 // ---------------------------------------------------------------------------
 
 describe('drainAndStop suppresses fan-out rebase', () => {
+  it('removes harness merge attributes only after the last merge of the drain', async () => {
+    const repoRoot = makeRepoRoot();
+    try {
+      const cfg = { ...defaultConfig(repoRoot), drainTimeoutMs: 500 };
+      defaultHappyPath(repoRoot, cfg.leaderBranch);
+
+      const branchA = `omc-team/demo-team/${sanitizeName('alice')}`;
+      const branchB = `omc-team/demo-team/${sanitizeName('bob')}`;
+      let aliceCount = 0;
+      on(
+        (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchA}`,
+        () => {
+          aliceCount += 1;
+          return aliceCount === 1 ? `${leaderHeadSha}\n` : 'a-1\n';
+        },
+      );
+      on(
+        (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchB}`,
+        () => `${leaderHeadSha}\n`,
+      );
+      on(
+        (args) => args[0] === 'merge-tree',
+        () => '',
+      );
+
+      const handle = await startMergeOrchestrator({
+        ...cfg,
+        pollIntervalMs: 10000,
+      });
+      await handle.registerWorker('alice');
+      await handle.registerWorker('bob');
+      mocks.calls.length = 0;
+
+      expect(await handle.drainAndStop()).toEqual({ unmerged: [] });
+
+      const mergeIndexes = mocks.calls.flatMap((call, index) => (call.args[0] === 'merge' ? [index] : []));
+      const unsetIndex = mocks.calls.findIndex((call) =>
+        call.args[0] === 'config' && call.args[1] === '--unset' && call.args[2] === 'merge.ours.driver',
+      );
+      expect(mergeIndexes.length).toBeGreaterThan(0);
+      expect(unsetIndex).toBeGreaterThan(Math.max(...mergeIndexes));
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+
   it('emits no rebase_triggered events for merges that complete during drain', async () => {
     const repoRoot = makeRepoRoot();
     try {
