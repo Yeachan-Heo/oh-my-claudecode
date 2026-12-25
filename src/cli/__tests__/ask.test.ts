@@ -1057,14 +1057,14 @@ describe('run-provider-advisor script contract', () => {
       const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{
         command: string;
         args: string[];
-        options: { shell: boolean; encoding: string | null; stdio: string | null; input: string | null };
+        options: { windowsVerbatimArguments: boolean; encoding: string | null; stdio: string | null; input: string | null };
       }>;
 
       expect(calls).toHaveLength(2);
       expect(calls[1]).toMatchObject({
         command: 'gemini',
         args: ['--yolo'],
-        options: { shell: true, encoding: 'utf8', stdio: null, input: longPrompt },
+        options: { encoding: 'utf8', stdio: null, input: longPrompt },
       });
     } finally {
       rmSync(wd, { recursive: true, force: true });
@@ -2038,14 +2038,14 @@ describe('scripts/lib/provider-args.mjs', () => {
       const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{
         command: string;
         args: string[];
-        options: { shell: boolean; input: string | null };
+        options: { windowsVerbatimArguments: boolean; input: string | null };
       }>;
       expect(calls).toHaveLength(2);
       expect(calls[0]).toMatchObject({ command: 'copilot', args: ['--version'] });
       expect(calls[1]).toMatchObject({
         command: 'copilot',
         args: ['--no-ask-user'],
-        options: { shell: true, input: prompt },
+        options: { windowsVerbatimArguments: false, input: prompt },
       });
     } finally {
       rmSync(wd, { recursive: true, force: true });

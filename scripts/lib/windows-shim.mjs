@@ -6,7 +6,7 @@
 // any other kind runs as it is.
 import { Buffer } from 'node:buffer';
 import { closeSync, existsSync, readSync } from 'node:fs';
-import { dirname, extname, join, resolve } from 'node:path';
+import { delimiter, dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { openRegularFile, readRegularFile } from './regular-file.mjs';
 
 const COMMAND_FILE = /\.(?:cmd|bat)$/i;
@@ -103,4 +103,17 @@ export function commandInvocation(program, args, { platform = process.platform, 
   if (script !== null) return { file: process.execPath, args: [script, ...args], windowsVerbatimArguments: false };
   const line = [program, ...args].map(quoteForCmd).join(' ');
   return { file: comspec, args: ['/d', '/s', '/c', `"${line}"`], windowsVerbatimArguments: true };
+}
+
+// The absolute file a bare command name starts on Windows: the first absolute PATH entry holding name.exe, then name.cmd, as in the
+// default PATHEXT order. Null when no entry holds it.
+export function findWindowsCommand(name, pathValue = process.env.PATH ?? '') {
+  for (const dir of pathValue.split(delimiter)) {
+    if (!dir || !isAbsolute(dir)) continue;
+    for (const extension of ['.exe', '.cmd']) {
+      const candidate = join(dir, `${name}${extension}`);
+      if (existsSync(candidate)) return candidate;
+    }
+  }
+  return null;
 }
