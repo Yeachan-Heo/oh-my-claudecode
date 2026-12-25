@@ -46,15 +46,15 @@ describe('isToolGroupEnabled', () => {
 });
 
 describe('group names', () => {
-  it('has forty-three opt-in groups, each a category of the registry', () => {
+  it('has forty-four opt-in groups, each a category of the registry', () => {
     // The eleven earlier opt-in groups, plus path, geoip, acp, binary, artifact, sandbox, effect, custom, document, remote,
     // memory-directives, patch, encoding, ssh-files, gitlab, x, edit, debug, review, secrets, info, testreport, web, media, meetings, tts, code, jq,
-    // mem, sandbox-run, offload, vision.
-    expect(OPT_IN_GROUPS).toHaveLength(43);
+    // mem, sandbox-run, offload, vision, compress.
+    expect(OPT_IN_GROUPS).toHaveLength(44);
     for (const group of [
       'path', 'geoip', 'tts', 'media', 'sandbox', 'effect', 'artifact', 'custom', 'document', 'remote',
       'memory-directives', 'acp', 'binary', 'edit', 'debug', 'patch', 'encoding', 'ssh-files', 'gitlab', 'x',
-      'code', 'review', 'secrets', 'testreport', 'web', 'jq', 'info', 'mem', 'sandbox-run', 'offload', 'vision',
+      'code', 'review', 'secrets', 'testreport', 'web', 'jq', 'info', 'mem', 'sandbox-run', 'offload', 'vision', 'compress',
     ]) {
       expect(OPT_IN_GROUPS).toContain(group);
     }
