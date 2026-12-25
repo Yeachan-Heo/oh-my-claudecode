@@ -11,7 +11,7 @@
  * Deletions are not propagated. A damaged bundle (a critical lint issue or an unreadable one) is rejected; a skill whose location goes
  * through a symbolic link is skipped with a warning and its text goes once to the conflicts; the other devices still import.
  */
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -30,7 +30,7 @@ import {
   writeBundleDir,
 } from './bundle.js';
 import { buildMemoryBundle, collectElements, hasSkillLink, maskElement, skillPathOf } from './collect.js';
-import { importMemoryBundle, unreadableReason } from './import.js';
+import { copyName, importMemoryBundle, unreadableReason } from './import.js';
 import { lintBundle } from './lint.js';
 
 export interface SyncOptions {
@@ -120,18 +120,6 @@ function readState(projectRoot: string): SyncState {
  */
 function syncKeyOf(element: Pick<BundleElement, 'kind' | 'id' | 'meta'>): string {
   return element.kind === 'skill' ? `skill:${String(element.meta.location)}` : `${element.kind}:${element.id}`;
-}
-
-function safeName(text: string): string {
-  return text.replace(/[^A-Za-z0-9_-]/g, '-').slice(0, 80);
-}
-
-/**
- * The file name of a conflict copy: the run, the device, the side the text is from, and the element. The digest keeps two names apart
- * when the readable part is cut short.
- */
-function copyName(stamp: string, device: string, side: 'local' | 'incoming', key: string): string {
-  return `${stamp}-${safeName(device)}-${side}-${safeName(key)}-${createHash('sha256').update(key).digest('hex').slice(0, 12)}.md`;
 }
 
 /** The conflict-kind elements of a bundle, each with its path in the bundle and its sync key. */
