@@ -110,7 +110,19 @@ describe('omc launch keeps the session state written into the runtime config dir
     expect(lstatSync(join(runtimeDir, 'history.jsonl')).isSymbolicLink()).toBe(true);
   });
 
-  it('transcripts an older runtime dir holds move to the store once and keep their timestamps', () => {
+  it('history lines an older runtime dir has and the base history lacks are appended to the base history', () => {
+    const profileDir = makeProfileDir({});
+    writeFileSync(join(profileDir, 'history.jsonl'), 'a\n');
+    const runtimeDir = prepareOmcLaunchConfigDir(profileDir);
+    rmSync(join(runtimeDir, 'history.jsonl'), { force: true });
+    writeFileSync(join(runtimeDir, 'history.jsonl'), 'a\nb\n');
+
+    prepareOmcLaunchConfigDir(profileDir);
+
+    expect(readFileSync(join(profileDir, 'history.jsonl'), 'utf-8')).toBe('a\nb\n');
+  });
+
+  it('transcripts an older runtime dir holds move to the base once and keep their timestamps', () => {
     const profileDir = makeProfileDir({});
     const runtimeDir = prepareOmcLaunchConfigDir(profileDir);
     rmSync(join(runtimeDir, 'projects'), { force: true });

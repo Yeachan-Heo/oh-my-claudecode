@@ -5,6 +5,7 @@
 
 import { execFileSync, spawnSync } from 'child_process';
 import {
+  appendFileSync,
   chmodSync,
   cpSync,
   copyFileSync,
@@ -595,17 +596,34 @@ function copyMissingEntry(source: string, sourceStat: ReturnType<typeof lstatSyn
   }
 }
 
-// Moves session data an older runtime dir holds into place. Only the missing part is copied; later starts find
+// history.jsonl holds one record per line, so the base gets the lines it lacks and keeps its own otherwise.
+function appendMissingLines(sourcePath: string, targetPath: string): void {
+  const targetText = readFileSync(targetPath, 'utf-8');
+  const known = new Set(targetText.split('\n'));
+  const missing: string[] = [];
+  for (const line of readFileSync(sourcePath, 'utf-8').split('\n')) {
+    if (line === '' || known.has(line)) continue;
+    known.add(line);
+    missing.push(line);
+  }
+  if (missing.length === 0) return;
+  const separator = targetText === '' || targetText.endsWith('\n') ? '' : '\n';
+  appendFileSync(targetPath, `${separator}${missing.join('\n')}\n`);
+}
+
+// Moves session data an older runtime dir holds into the base dir. Only the missing part is copied; later starts find
 // links in the runtime dir and copy nothing.
 function migrateSessionData(runtimeConfigDir: string, baseConfigDir: string): void {
   // An unfinished swap leaves the previous dir behind; read it only when the runtime dir is gone.
   const fromDir = pathExists(runtimeConfigDir) ? runtimeConfigDir : `${runtimeConfigDir}.prev`;
-  for (const { name } of OMC_SESSION_DATA_ENTRIES) {
+  for (const { name, kind } of OMC_SESSION_DATA_ENTRIES) {
     try {
       const sourcePath = join(fromDir, name);
       const sourceStat = lstatOrNull(sourcePath);
       if (!sourceStat || sourceStat.isSymbolicLink()) continue;
-      copyMissingEntry(sourcePath, sourceStat, join(baseConfigDir, name));
+      const targetPath = join(baseConfigDir, name);
+      if (kind === 'file' && lstatOrNull(targetPath)) appendMissingLines(sourcePath, targetPath);
+      else copyMissingEntry(sourcePath, sourceStat, targetPath);
     } catch (error) {
       // An entry the session removed mid-copy is not data to keep.
       if (!isEnoent(error)) throw error;
