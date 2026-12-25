@@ -631,6 +631,29 @@ const OMC_LAUNCH_WRITTEN_ENTRIES = [
   '.credentials.json',
 ] as const;
 
+// Every top-level name launch.ts owns or manages as a session entry. Nothing else is moved to the base dir.
+const OMC_KNOWN_TOP_LEVEL_NAMES: ReadonlySet<string> = new Set<string>([
+  ...OMC_MIRRORED_ENTRIES.map((entry) => basename(entry)),
+  ...OMC_SESSION_DATA_ENTRIES.map(({ name }) => name),
+  ...OMC_LAUNCH_WRITTEN_ENTRIES,
+]);
+
+// Names an earlier start moved to the base dir, read from the launch record. Only plain names count, so an edited record
+// cannot point a link outside the base dir or at an entry launch.ts manages.
+function storedKeptSessionEntries(profile: Record<string, unknown> | null): string[] {
+  const value = profile?.keptSessionEntries;
+  if (!Array.isArray(value)) return [];
+  return value.filter(
+    (name): name is string =>
+      typeof name === 'string' &&
+      name !== '' &&
+      name !== '.' &&
+      name !== '..' &&
+      name === basename(name) &&
+      !OMC_KNOWN_TOP_LEVEL_NAMES.has(name),
+  );
+}
+
 function isEnoent(error: unknown): boolean {
   return typeof error === 'object' && error !== null && 'code' in error && (error as { code?: unknown }).code === 'ENOENT';
 }
@@ -820,7 +843,7 @@ function linkSessionFile(source: string, target: string): void {
 
 // Links the next runtime dir to session data in the base dir, the way base entries are linked. An entry the base
 // lacks is created there first, so the session has somewhere to write and launch never deletes it.
-function linkSessionData(nextConfigDir: string, baseConfigDir: string): void {
+function linkSessionData(nextConfigDir: string, baseConfigDir: string, keptNames: readonly string[]): void {
   for (const { name, kind } of OMC_SESSION_DATA_ENTRIES) {
     const source = join(baseConfigDir, name);
     if (!lstatOrNull(source)) {
@@ -831,6 +854,15 @@ function linkSessionData(nextConfigDir: string, baseConfigDir: string): void {
     if (kind === 'file') linkSessionFile(source, target);
     // No copy fallback for dirs: a copied dir would be copied again on every start.
     else ensureMirroredPath(source, target, { allowCopyFallback: false });
+  }
+  // Entries an earlier start moved to the base dir are linked back, so the session sees them again on every start.
+  for (const name of keptNames) {
+    const source = join(baseConfigDir, name);
+    const sourceStat = lstatOrNull(source);
+    if (!sourceStat || sourceStat.isSymbolicLink()) continue;
+    const target = join(nextConfigDir, name);
+    if (sourceStat.isDirectory()) ensureMirroredPath(source, target, { allowCopyFallback: false });
+    else if (sourceStat.isFile()) linkSessionFile(source, target);
   }
 }
 
@@ -858,27 +890,23 @@ function carrySessionFileWrites(
 // The swap deletes the old runtime dir, so an entry it holds that no known list names (for example agent-memory) is
 // copied to the base dir first. Only regular files and dirs move; links are left to the swap, as the spec of this
 // step says. A base entry of the same name is kept as it is, and the old entry is copied beside it under a name with a
-// timestamp. Returns the links that could not be made.
-function keepUnknownRuntimeEntries(runtimeConfigDir: string, baseConfigDir: string): string[] {
+// timestamp. Returns the names it moved under their own name; links it could not make go to unmovedLinks.
+function keepUnknownRuntimeEntries(runtimeConfigDir: string, baseConfigDir: string, unmovedLinks: string[]): string[] {
   // An unfinished swap leaves the previous dir behind; read it only when the runtime dir is gone.
   const fromDir = pathExists(runtimeConfigDir) ? runtimeConfigDir : `${runtimeConfigDir}.prev`;
   if (!pathExists(fromDir)) return [];
-  const known = new Set<string>([
-    ...OMC_MIRRORED_ENTRIES.map((entry) => basename(entry)),
-    ...OMC_SESSION_DATA_ENTRIES.map(({ name }) => name),
-    ...OMC_LAUNCH_WRITTEN_ENTRIES,
-  ]);
-  const unmovedLinks: string[] = [];
+  const movedNames: string[] = [];
   for (const name of readdirSync(fromDir)) {
-    if (known.has(name)) continue;
+    if (OMC_KNOWN_TOP_LEVEL_NAMES.has(name)) continue;
     const sourcePath = join(fromDir, name);
     const sourceStat = lstatOrNull(sourcePath);
     if (!sourceStat || sourceStat.isSymbolicLink() || !(sourceStat.isFile() || sourceStat.isDirectory())) continue;
     const basePath = join(baseConfigDir, name);
     const targetPath = lstatOrNull(basePath) ? join(baseConfigDir, `${name}.session-copy-${Date.now()}`) : basePath;
     copyMissingEntry(sourcePath, sourceStat, targetPath, unmovedLinks);
+    if (targetPath === basePath && lstatOrNull(basePath)) movedNames.push(name);
   }
-  return unmovedLinks;
+  return movedNames;
 }
 
 function swapRuntimeConfigDir(runtimeConfigDir: string, nextConfigDir: string): void {
@@ -995,8 +1023,13 @@ export function prepareOmcLaunchConfigDir(baseConfigDir = getClaudeConfigDir()):
 
       carrySessionFileWrites(runtimeConfigDir, nextConfigDir, baseConfigDir, previousFileHashes);
       unmovedSessionLinks = migrateSessionData(runtimeConfigDir, baseConfigDir);
-      unmovedSessionLinks.push(...keepUnknownRuntimeEntries(runtimeConfigDir, baseConfigDir));
-      linkSessionData(nextConfigDir, baseConfigDir);
+      const keptSessionEntries = Array.from(
+        new Set([
+          ...storedKeptSessionEntries(previousProfile),
+          ...keepUnknownRuntimeEntries(runtimeConfigDir, baseConfigDir, unmovedSessionLinks),
+        ]),
+      );
+      linkSessionData(nextConfigDir, baseConfigDir, keptSessionEntries);
 
       const runtimeSettingsPath = join(nextConfigDir, 'settings.json');
       if (existsSync(runtimeSettingsPath)) {
@@ -1017,6 +1050,7 @@ export function prepareOmcLaunchConfigDir(baseConfigDir = getClaudeConfigDir()):
         JSON.stringify({
           sourceConfigDir: baseConfigDir,
           sourceClaudeMd: companionPath,
+          keptSessionEntries,
           sourceMcpServerNames: mcpServerNames(mcpServersSourceJson),
           sourceProjectSha256: Object.fromEntries(
             Object.entries(jsonObjectField(sourceClaudeJson, 'projects')).map(([path, entry]) => [path, sha256Json(entry)]),

@@ -446,6 +446,20 @@ describe('omc launch keeps the session state written into the runtime config dir
     expect(readFileSync(join(profileDir, 'agent-memory', 'notes.md'), 'utf-8')).toBe('remember\n');
   });
 
+  it.skipIf(process.platform === 'win32')('an unknown dir moved to the base dir stays visible in the runtime dir on the next starts', () => {
+    const profileDir = makeProfileDir({});
+    const runtimeDir = prepareOmcLaunchConfigDir(profileDir);
+    mkdirSync(join(runtimeDir, 'agent-memory'));
+    writeFileSync(join(runtimeDir, 'agent-memory', 'notes.md'), 'remember\n');
+
+    prepareOmcLaunchConfigDir(profileDir);
+    const secondDir = prepareOmcLaunchConfigDir(profileDir);
+
+    expect(lstatSync(join(secondDir, 'agent-memory')).isSymbolicLink()).toBe(true);
+    expect(readFileSync(join(secondDir, 'agent-memory', 'notes.md'), 'utf-8')).toBe('remember\n');
+    expect(readdirSync(profileDir).some((name) => name.includes('session-copy'))).toBe(false);
+  });
+
   it('a file launch.ts writes into the runtime dir is not moved to the base dir', () => {
     const profileDir = makeProfileDir({});
     prepareOmcLaunchConfigDir(profileDir);
