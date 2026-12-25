@@ -17,7 +17,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-- [Skills (206 Total)](#skills-206-total)
+- [Skills (195 Total)](#skills-195-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -1942,7 +1942,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (206 Total)
+## Skills (195 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -1987,7 +1987,6 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `cancel`                  | Unified cancellation for active modes                                          | `/oh-my-claudecode:cancel`                  |
 | `cancel-ralph`            | Deprecated compatibility alias for `cancel`                                   | `/oh-my-claudecode:cancel-ralph`            |
 | `computer-use`            | Desktop control over the opt-in qwen-cua-driver MCP server (OMC_COMPUTER=1): read state before acting, verify after, stop at guard denials | `/oh-my-claudecode:computer-use`            |
-| `ccg`                     | Retired in 5.0.0; stub points to `ask` and `team`                              | `/oh-my-claudecode:ccg`                     |
 | `co-change`               | Lists companion files a change must also touch, checked against the diff       | `/oh-my-claudecode:co-change`               |
 | `compress-file`           | Compress one prompt file for a model reader; checker blocks lost placeholders, code, numbers, and modal or negation words | `/oh-my-claudecode:compress-file`           |
 | `code-wiki`               | Reference wiki for one repo: overview, architecture, module pages, Mermaid diagrams, checked by a script | `/oh-my-claudecode:code-wiki`               |
@@ -2006,7 +2005,6 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `debate`                  | Multi-model debate: read-only seats, verdict tally; reports, never applies     | `/oh-my-claudecode:debate`                  |
 | `migrate-config` | Preview, then apply with `--apply`, the MCP servers, skills, commands and instructions of Codex or Cursor | `/oh-my-claudecode:migrate-config` |
 | `debug`                   | Diagnose the current OMC session or repository state                           | `/oh-my-claudecode:debug`                   |
-| `deep-dive`               | Retired in 5.0.0; stub points to `research`                                    | `/oh-my-claudecode:deep-dive`               |
 | `deep-interview`          | Socratic deep interview with ambiguity gating                                  | `/oh-my-claudecode:deep-interview`                |
 | `deepinit`                | Generate hierarchical AGENTS.md documentation                                  | `/oh-my-claudecode:deepinit`                |
 | `design-extract`          | Extract design tokens, components and product records from existing code      | `/oh-my-claudecode:design-extract`          |
@@ -2055,12 +2053,10 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `km`                      | Knowledge Work context mode (dev, knowledge, auto) via `omc km`; the hook note also needs `OMC_KNOWLEDGE_MODE=1` ([FEATURES](FEATURES.md#knowledge-work-context)) | `/oh-my-claudecode:km`                      |
 | `launch`                  | Shipyard governed delivery pipeline: spec, tickets, frontier execution          | `/oh-my-claudecode:launch`                  |
 | `learn-codebase`          | Prime a repository by reading every text source file in full, in pages of 500 lines, resumable after compaction | `/oh-my-claudecode:learn-codebase`          |
-| `learner`                 | Retired in 5.0.0; stub points to `remember`                                    | `/oh-my-claudecode:learner`                 |
 | `loft`                    | Shipyard shape-before-steel discipline: throwaway artifacts answer design questions | `/oh-my-claudecode:loft`              |
 | `manager`                 | Manual cross-project status, periodic report and correction routing; reads, never merges | `/oh-my-claudecode:manager`                 |
 | `map`                     | The yard's skill map: which skill owns which job, in delivery-loop order; routes, never executes | `/oh-my-claudecode:map`                  |
 | `mcp-call`                | Call MCP server tools from the shell with `omc mcp`; mcporter only for OAuth, a daemon or codegen | `/oh-my-claudecode:mcp-call`             |
-| `mcp-setup`               | Retired in 5.0.0; stub points to Claude Code MCP configuration                 | `/oh-my-claudecode:mcp-setup`               |
 | `media-gen`               | Speech, music or video through Letta Cloud (explicit invocation only)           | `/oh-my-claudecode:media-gen`               |
 | `mem-search`              | Manual three-step search of prior session transcripts (search, timeline, get) through the opt-in `mem` tool group | `/oh-my-claudecode:mem-search`              |
 | `follow-through`          | Track the owner's promises from authorized private chats; reads new messages with `omc commitments batch` and proposes entries. Manual only | `/oh-my-claudecode:follow-through`          |
@@ -2068,7 +2064,6 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `memory-palace`           | Write the memory palace HTML page and report its path (behind `OMC_MEMORY_PALACE=1`) | `/oh-my-claudecode:memory-palace`        |
 | `memory-review`           | Review the memory candidates captured from your messages: list, accept as note, directive or wiki page, or reject. Manual only | `/oh-my-claudecode:memory-review`           |
 | `merge-gate`              | Manual merge decision on the reviewed head; merges only with `OMC_PR_MERGE=1` and `--execute` | `/oh-my-claudecode:merge-gate`              |
-| `merge-readiness`         | Retired in 5.0.0; stub points to `omc-review`                                      | `/oh-my-claudecode:merge-readiness`         |
 | `minimal-code-discipline` | YAGNI-ladder writing-time discipline: reuse first, shortest correct diff        | `/oh-my-claudecode:minimal-code-discipline` |
 | `minimal-prose-discipline` | Writing-time discipline for the agent's own prose: protected core, no filler, close on the action | `/oh-my-claudecode:minimal-prose-discipline` |
 | `mobile-qa`               | Device QA through the mobile MCP server (manual; needs `OMC_MOBILE=1` and `omc mobile enable`) | `/oh-my-claudecode:mobile-qa`              |
@@ -2077,7 +2072,6 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `native-first`            | Init, code review and security review through Claude Code's native commands first; OMC only for other models or adversarial review | `/oh-my-claudecode:native-first`        |
 | `omc-doctor`              | Diagnose and fix installation issues                                           | `/oh-my-claudecode:omc-doctor`              |
 | `omc-plan`                | Strategic planning with optional interview and consensus modes                 | `/oh-my-claudecode:omc-plan`               |
-| `omc-reference`           | Retired in 5.0.0; stub points to `wiki`                                        | `/oh-my-claudecode:omc-reference`           |
 | `omc-review`              | Evaluate finished work for defects, risk, and simplification                   | `/oh-my-claudecode:omc-review`             |
 | `omc-setup`               | Install or refresh OMC for plugin, npm, and local-development setups           | `/oh-my-claudecode:omc-setup`              |
 | `owner-goals`             | Manual goal map and request ledger built from the prompts the owner typed     | `/oh-my-claudecode:owner-goals`            |
@@ -2088,7 +2082,6 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `pr`                      | PR body assembly from OMC's paper trail: smallest visual, verify evidence, ADR-test reversibility | `/oh-my-claudecode:pr` |
 | `api-debug`               | Diagnose an HTTP or GraphQL API failure layer by layer; manual only, tokens from the environment | `/oh-my-claudecode:api-debug`               |
 | `attach-debugger`         | Attach a debugger to a Node or Python process for a live probe; manual only | `/oh-my-claudecode:attach-debugger`         |
-| `omc-teams`               | Retired in 5.0.0; stub points to `team`                                        | `/oh-my-claudecode:omc-teams`               |
 | `perf-diagnosis`          | Plan a local profiler run and read back Speedscope or V8 CPU profiles; manual only | `/oh-my-claudecode:perf-diagnosis`          |
 | `pr-program`              | Reconcile a PR program across repositories: material changes only, read-only on GitHub, monitor with `/loop` | `/oh-my-claudecode:pr-program` |
 | `pr-reviewers`            | Rank reviewers for a PR and request one with consent; needs `OMC_PR_REVIEWERS=1` | `/oh-my-claudecode:pr-reviewers`            |
@@ -2114,7 +2107,6 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `repo-recap`              | Read-only recap of a repository: open PRs, issues, releases; explicit invocation only | `/oh-my-claudecode:repo-recap`         |
 | `research`                | Investigate an open question and return grounded findings                       | `/oh-my-claudecode:research`               |
 | `screenpipe`              | Search screen (OCR) and audio history recorded by a local Screenpipe service    | `/oh-my-claudecode:screenpipe`              |
-| `sciomc`                  | Retired in 5.0.0; stub points to `research`                                    | `/oh-my-claudecode:sciomc`                  |
 | `sdd`                     | Spec-Driven Development: interview, spec, plan, test-first. `/sdd full` runs 6 phases.| `/oh-my-claudecode:sdd`                     |
 | `self-improve`            | Autonomous evolutionary code improvement engine                                | `/oh-my-claudecode:self-improve`           |
 | `semantic-grep-install`   | Install zvec-grep (zg) semantic code search after explicit consent              | `/oh-my-claudecode:semantic-grep-install`   |
@@ -2144,8 +2136,6 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `typescript-best-practices` | TS syntax grounding for type-system discipline                               | `/oh-my-claudecode:typescript-best-practices` |
 | `ui-design-qa`            | Design contract for UI work: design branch, DESIGN.md, and visual QA evidence  | `/oh-my-claudecode:ui-design-qa`           |
 | `ultragoal`               | Durable multi-goal workflow with checkpointed artifacts                        | `/oh-my-claudecode:ultragoal`              |
-| `ultraqa`                 | Retired in 5.0.0; stub points to `verify`                                      | `/oh-my-claudecode:ultraqa`                 |
-| `ultrawork`               | Retired in 5.0.0; stub points to `execute`                                     | `/oh-my-claudecode:ultrawork`               |
 | `ux-adversary`            | Roleplay a hostile first-time user; filter complaints into RED, YELLOW, WHITE, GREEN | `/oh-my-claudecode:ux-adversary`           |
 | `verify`                  | Verify that a change really works before claiming completion                    | `/oh-my-claudecode:verify`                 |
 | `verify-pr`               | Manual: verify one pull request in a container and publish the checked verdict only on request | `/oh-my-claudecode:verify-pr`              |
@@ -2158,7 +2148,6 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `whats-new`               | Ask about OMC switches that wait for a decision and record each answer          | `/oh-my-claudecode:whats-new`               |
 | `why`                     | Evidence-first investigation of why code is the way it is                      | `/oh-my-claudecode:why`                     |
 | `wiki`                    | Persistent markdown knowledge base that compounds across sessions              | `/oh-my-claudecode:wiki`                   |
-| `writer-memory`           | Retired in 5.0.0; stub points to `remember`                                    | `/oh-my-claudecode:writer-memory`           |
 | `test-failures`           | Explore a Vitest JSON report's failures through the testreport tools           | `/oh-my-claudecode:test-failures`           |
 
 
@@ -2215,17 +2204,6 @@ Most installed skills are exposed as `/oh-my-claudecode:<registered-name>`. The 
 | `/oh-my-claudecode:compact [note]`                       | Prepare an OMC-safe manual handoff telling the user to run bare `/compact [note]`              |
 | `/oh-my-claudecode:debug`                                | Diagnose the current OMC session or repository state                                          |
 | `/deep-interview <idea>`                                 | Socratic interview with ambiguity scoring before execution                                    |
-| `/oh-my-claudecode:ccg`                                  | Retired in 5.0.0; stub points to ask and team                                                  |
-| `/oh-my-claudecode:deep-dive`                            | Retired in 5.0.0; stub points to research                                                      |
-| `/oh-my-claudecode:learner`                              | Retired in 5.0.0; stub points to remember                                                      |
-| `/oh-my-claudecode:mcp-setup`                            | Retired in 5.0.0; stub points to Claude Code MCP configuration                                 |
-| `/oh-my-claudecode:merge-readiness`                      | Retired in 5.0.0; stub points to omc-review                                                        |
-| `/oh-my-claudecode:omc-reference`                        | Retired in 5.0.0; stub points to wiki                                                          |
-| `/oh-my-claudecode:omc-teams`                            | Retired in 5.0.0; stub points to team                                                          |
-| `/oh-my-claudecode:sciomc`                               | Retired in 5.0.0; stub points to research                                                      |
-| `/oh-my-claudecode:ultraqa`                              | Retired in 5.0.0; stub points to verify                                                        |
-| `/oh-my-claudecode:ultrawork`                            | Retired in 5.0.0; stub points to execute                                                       |
-| `/oh-my-claudecode:writer-memory`                        | Retired in 5.0.0; stub points to remember                                                      |
 | `/oh-my-claudecode:deepinit [path]`                      | Index codebase with hierarchical AGENTS.md files                                              |
 | `/oh-my-claudecode:design-audit [surface]`               | Audit a design against the ten Rams principles; the verdict is mechanical                     |
 | `/oh-my-claudecode:diagram`                              | Explain the current topic with the smallest visual that carries it                            |

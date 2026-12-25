@@ -61,7 +61,7 @@ function hasDelegationNotice(output: Record<string, unknown>): boolean {
   );
 }
 
-const RETIRED_SKILL_STUBS = [
+const RETIRED_SKILL_NAMES = [
   'ultrawork', 'ultraqa', 'ccg', 'deep-dive', 'sciomc', 'learner', 'mcp-setup', 'merge-readiness',
   'omc-reference', 'omc-teams', 'writer-memory',
 ];
@@ -265,7 +265,7 @@ describe('pre-tool-use template Monitor commands', () => {
 });
 
 describe('pre-tool-use template retired skill names', () => {
-  it.each(RETIRED_SKILL_STUBS)('writes no skill state when the retired %s is invoked', (skill) => {
+  it.each(RETIRED_SKILL_NAMES)('writes no skill state when the retired %s is invoked', (skill) => {
     const { root, project, env } = makeSkillFixture();
     try {
       invokeSkill(skill, project, env);
