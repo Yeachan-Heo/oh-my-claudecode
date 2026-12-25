@@ -162,8 +162,6 @@ export interface ContainerRunOptions {
   /** Shared git directory: read-write at the same path, so workers can commit. */
   gitCommonDir?: string;
   envNames: readonly string[];
-  /** Literal `NAME=value` variables set inside the container (not forwarded from the host). */
-  env?: Readonly<Record<string, string>>;
   mounts: readonly string[];
   /** Replaces the read-write git directory with an empty read-only tmpfs. */
   maskGit: boolean;
@@ -172,6 +170,10 @@ export interface ContainerRunOptions {
   gid: number;
   /** Allocates a pseudo-terminal (`-t`). Interactive providers need one; prompt-mode providers do not. */
   tty: boolean;
+  /** Runs the container in the background (`-d`): the runtime client returns once it has started. */
+  detach?: true;
+  /** Literal `NAME=value` variables set inside the container (not forwarded from the host). */
+  env?: Readonly<Record<string, string>>;
   /** Replaces the image entrypoint with `--entrypoint`; providerArgv then holds its arguments. */
   entrypoint?: string;
   /**
@@ -199,6 +201,7 @@ export function buildContainerRunArgv(options: ContainerRunOptions): string[] {
   const mountAt = options.mountPoint ?? options.workspace;
   const argv = [
     'run', '--rm', '--init',
+    ...(options.detach ? ['-d'] : []),
     ...(teamWorker ? ['-i'] : []),
     ...(options.tty ? ['-t'] : []),
     '--name', options.name,

@@ -69,6 +69,8 @@ describe('verify-pr container', () => {
     expect(args).toContain('no-new-privileges');
     expect(args[args.indexOf('--user') + 1]).toBe('1000:1000');
     expect(args).toContain('node:22-bookworm');
+    expect(args).toContain('-d');
+    expect(args).not.toContain('--http-proxy=false');
     expect(args.slice(-2)).toEqual(['sleep', 'infinity']);
     expect(args).not.toContain('--privileged');
     expect(args.some((arg) => arg.includes('docker.sock'))).toBe(false);
@@ -85,6 +87,26 @@ describe('verify-pr container', () => {
     expect(args).toContain('HOME=/tmp/home');
     expect(args.filter((arg) => arg === '-e')).toHaveLength(4);
   });
+
+  it('keeps the host proxy variables out of a podman container and maps the caller uid', () => {
+    startContainer({ context: context(), runtime: 'podman', uid: 1000, gid: 1000 });
+    const args = runArgs();
+    expect(args).toContain('-d');
+    expect(args).toContain('--http-proxy=false');
+    expect(args).toContain('--userns=keep-id');
+  });
+
+  it('does not ask podman to keep the uid of a root caller', () => {
+    startContainer({ context: context(), runtime: 'podman', uid: 0, gid: 0 });
+    expect(runArgs()).not.toContain('--userns=keep-id');
+  });
+
+  it('removes the container and reports a run that does not return in time', () => {
+    expect(() => startContainer({ context: context(), runtime: 'docker', uid: 1000, gid: 1000, image: 'omc-test/stuck-pull', runTimeoutMs: 5000 }))
+      .toThrow(/did not finish within 5s.*docker pull omc-test\/stuck-pull/);
+    expect(readDockerCalls(binDir).map((call) => call.args.slice(0, 2))).toContainEqual(['rm', '-f']);
+    expect(existsSync(join(roundDir, 'boundary-gate.json'))).toBe(false);
+  }, 20_000);
 
   it('keeps secrets out of the docker client process environment', () => {
     startContainer({ context: context(), runtime: 'docker', uid: 1000, gid: 1000 });
