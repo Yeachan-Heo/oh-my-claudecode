@@ -74,9 +74,20 @@ They also receive convenience env vars:
 
 That lets native Clawhip routing consume one contract whether the transport is HTTP or shell-command based.
 
-Each `{{name}}` placeholder is replaced by its value. A value made only of the characters `A-Z`, `a-z`, `0-9`, `_`, `.`, `/` and `:`, with `-` allowed after the first character, is inserted as it is (`@` is not in the list, because curl reads `@file` as the content of a file); any other value is shell-escaped and inserted as one word.
+Each `{{name}}` placeholder is replaced by its value. A value made only of the characters `A-Z`, `a-z`, `0-9`, `_`, `.`, `/` and `:`, with `-` allowed after the first character, is inserted as it is; any other value is shell-escaped and inserted as one word. Neither rule changes what the program does with the word: `curl -d` reads `@file` as the content of a file whatever the characters of the value, so send a request body with `--data-raw`.
 
-Write the placeholder without quotes around it. A template that puts a placeholder inside quotes, after a backslash, in a comment, or near `$(...)`, `${...}`, a backtick or a here-doc is refused: the gateway returns an error and runs nothing. Also do not put it inside text that a second shell reads again, such as `sh -c "..."`, `ssh host "..."`, `eval` or `tmux new`. Shell escaping protects only the shell that reads the template itself, not the shell that reads the text inside it.
+Write the placeholder without quotes around it. A template that puts a placeholder inside quotes, in a comment, after a backslash or a quote, or after `$(...)`, `${...}`, `$'`, a backtick, a here-doc, `((`, `[` or `[[` is refused: the gateway returns an error, runs nothing, and writes one line to stderr that names the gateway. Only keys that OMC supplies are checked; a key the gateway does not supply (for example a Go template `{{end}}`) stays literal.
+
+Shell escaping protects only the shell that reads the template itself, not the shell that reads the text inside it. These unquoted forms still hand the value to a second shell, which parses it again, so a value from untrusted content runs there: `echo {{instruction}} | sh`, `eval echo {{instruction}}`, `ssh host mycmd {{instruction}}`, `tmux send-keys {{instruction}} Enter`. Do not use them with untrusted values.
+
+Examples for a curl gateway:
+
+```
+curl --data-raw {{instruction}} http://localhost:8080/hook
+curl -H 'Content-Type: application/json' --data-raw {{payloadJson}} http://localhost:8080/hook
+```
+
+`--data-raw` sends the value as typed, including a value that starts with `@`; `-d` and `--data` read `@file` as the content of a file.
 
 ## Current high-priority route keys
 

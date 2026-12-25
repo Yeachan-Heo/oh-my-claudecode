@@ -375,12 +375,13 @@ describe("wakeCommandGateway", () => {
     ["mycmd {{instruction}}", "-x", "mycmd '-x'"],
     ["mycmd {{instruction}}", "x; touch M", "mycmd 'x; touch M'"],
     ["tmux send-keys -t s {{instruction}} Enter", "hello world", "tmux send-keys -t s 'hello world' Enter"],
-    ["echo {{instruction}} | sh", "text", "echo text | sh"],
-    ["curl -d {{instruction}} http://x", "@.env", "curl -d '@.env' http://x"],
-    ["curl -d {{instruction}} http://x", "q=@.env", "curl -d 'q=@.env' http://x"],
-    ["curl -d {{instruction}} http://x", "q@.env", "curl -d 'q@.env' http://x"],
-    ["curl -d {{instruction}} http://x", "abc", "curl -d abc http://x"],
-    ["curl -d {{instruction}} http://x", "42", "curl -d 42 http://x"],
+    ["echo {{instruction}}>>log", "2", "echo '2'>>log"],
+    ["echo {{instruction}}>>log", "abc", "echo abc>>log"],
+    ["curl --data-raw {{instruction}} http://x", "@.env", "curl --data-raw '@.env' http://x"],
+    ["curl --data-raw {{instruction}} http://x", "q=@.env", "curl --data-raw 'q=@.env' http://x"],
+    ["curl --data-raw {{instruction}} http://x", "q@.env", "curl --data-raw 'q@.env' http://x"],
+    ["curl --data-raw {{instruction}} http://x", "abc", "curl --data-raw abc http://x"],
+    ["curl --data-raw {{instruction}} http://x", "42", "curl --data-raw 42 http://x"],
   ])("builds %s with value %j as %s", async (template, value, command) => {
     let capturedArgs: string[] = [];
     execFileMock.mockImplementation(
@@ -414,6 +415,12 @@ describe("wakeCommandGateway", () => {
     ["timeout 5 ssh host \"mycmd {{instruction}}\""],
     ["sh -c \"$(echo \"{{instruction}}\")\""],
     ["curl -d '{\"text\":\"{{instruction}}\"}' http://x"],
+    ["[[ {{instruction}} -eq 0 ]]"],
+    ["echo $'a' {{instruction}}"],
+    ["echo a\\\n#'\n{{instruction}}'"],
+    ["echo a\u00a0#'\n{{instruction}}'"],
+    ["cat <\\\n<EOF\n{{instruction}}\nEOF"],
+    ["echo ''{{instruction}}"],
   ])("refuses %s before running any command", async (command) => {
     execFileMock.mockClear();
     const config: OpenClawCommandGatewayConfig = { type: "command", command };
@@ -422,8 +429,45 @@ describe("wakeCommandGateway", () => {
       text: "$(touch pwned)",
     });
     expect(result.success).toBe(false);
-    expect(result.error).toContain("must be unquoted");
+    expect(result.error).toMatch(/^Placeholder \{\{\w+\}\} (sits inside|directly follows|comes after)/);
     expect(execFileMock).not.toHaveBeenCalled();
+  });
+
+  it("names the reason for each refusal", async () => {
+    const refusalFor = async (command: string) =>
+      (await wakeCommandGateway("reason", { type: "command", command }, { instruction: "x" })).error ?? "";
+    expect(await refusalFor('mycmd "{{instruction}}"')).toContain("must be unquoted");
+    expect(await refusalFor("mycmd \\\"{{instruction}}\\\"")).toContain("directly follows");
+    expect(await refusalFor("mycmd $({{instruction}})")).toContain("comes after");
+  });
+
+  it("does not refuse a {{key}} that OMC does not supply, and leaves it literal", async () => {
+    let capturedArgs: string[] = [];
+    execFileMock.mockImplementation(
+      (_cmd: string, args: string[], _opts: unknown, cb: (err: null, result: { stdout: string; stderr: string }) => void) => {
+        capturedArgs = args;
+        cb(null, { stdout: "", stderr: "" });
+      },
+    );
+    const config: OpenClawCommandGatewayConfig = { type: "command", command: "echo '{{end}}' {{instruction}}" };
+    const result = await wakeCommandGateway("go-template", config, { instruction: "hi" });
+    expect(result.success).toBe(true);
+    expect(capturedArgs[1]).toBe("echo '{{end}}' hi");
+  });
+
+  it("reports a refused template once per gateway on stderr, never on stdout", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    const config: OpenClawCommandGatewayConfig = { type: "command", command: 'mycmd "{{instruction}}"' };
+    await wakeCommandGateway("warn-once-gw", config, { instruction: "x" });
+    await wakeCommandGateway("warn-once-gw", config, { instruction: "x" });
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+    const line = String(errorSpy.mock.calls[0]?.[0]);
+    expect(line).toContain('"warn-once-gw"');
+    expect(line).toContain("must be unquoted");
+    expect(logSpy).not.toHaveBeenCalled();
+    errorSpy.mockRestore();
+    logSpy.mockRestore();
   });
 
   it("leaves unresolved {{variables}} as-is in the command", async () => {
