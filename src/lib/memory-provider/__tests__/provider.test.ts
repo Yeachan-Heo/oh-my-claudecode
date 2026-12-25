@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { isInsideRepository, loadProviderConfig } from '../config.js';
+import { externalMemoryToolsFor } from '../../../tools/external-memory-tools.js';
 import { createMemoryProvider, externalEnvelope, MAX_ENVELOPE_BYTES } from '../provider.js';
 import {
   DIALECT, SCOPE_USER, TOKEN, TOKEN_ENV, startFakeService, writeProviderFiles, type FakeService,
@@ -90,6 +91,23 @@ describe('administrator configuration', () => {
     expect(loadProviderConfig(env, project)).toBeNull();
     symlinkSync(join(project, 'external-memory.json'), join(dir, 'link.json'));
     expect(loadProviderConfig({ ...env, OMC_MEMORY_EXTERNAL_CONFIG: join(dir, 'link.json') }, project)).toBeNull();
+  });
+
+  it('takes the whole repository as the project when the given directory is inside it', () => {
+    const repo = join(dir, 'repo');
+    mkdirSync(join(repo, '.git'), { recursive: true });
+    mkdirSync(join(repo, 'src'));
+    const inside = writeProviderFiles(join(repo, '.claude'), 'https://memory.example.com');
+    expect(loadProviderConfig(inside, join(repo, 'src'))).toBeNull();
+  });
+
+  it('checks the external tools configuration against CLAUDE_PROJECT_DIR, not the server directory', () => {
+    const project = join(dir, 'project');
+    const env = writeProviderFiles(project, 'https://memory.example.com', { autoRecall: false });
+    expect(externalMemoryToolsFor({ ...env, CLAUDE_PROJECT_DIR: project })).toEqual([]);
+    expect(externalMemoryToolsFor({ ...env, CLAUDE_PROJECT_DIR: join(dir, 'other-project') })).toEqual([]);
+    mkdirSync(join(dir, 'other-project'));
+    expect(externalMemoryToolsFor({ ...env, CLAUDE_PROJECT_DIR: join(dir, 'other-project') })).toHaveLength(1);
   });
 
   it('takes the project from the git working tree, so GIT_WORK_TREE cannot move it under a configuration in the repository', () => {

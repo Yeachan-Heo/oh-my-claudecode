@@ -165,7 +165,8 @@ function forgetTool(provider: MemoryProvider, scope: string, timeoutMs: number):
 
 /** The external memory tools that the configuration enables; none when the configuration is off or invalid. */
 export function externalMemoryToolsFor(env: NodeJS.ProcessEnv = process.env): ExternalMemoryTool[] {
-  const config = loadProviderConfig(env);
+  // The server's working directory need not be the project; Claude Code names the project in CLAUDE_PROJECT_DIR.
+  const config = loadProviderConfig(env, env.CLAUDE_PROJECT_DIR || undefined);
   if (config === null) return [];
   const provider = createMemoryProvider(config, env);
   const tools: ExternalMemoryTool[] = [];
