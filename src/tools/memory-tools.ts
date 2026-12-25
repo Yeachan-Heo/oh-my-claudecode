@@ -32,7 +32,6 @@ import {
   activeDirectives,
   directiveId,
   listDirectives,
-  removeDirectiveById,
   resolveExpiry,
 } from '../hooks/project-memory/directive-lifecycle.js';
 import { mergeProjectMemory } from '../lib/project-memory-merge.js';
@@ -343,62 +342,8 @@ export const projectMemoryAddDirectiveTool: ToolDefinition<{
   }
 };
 
-// ============================================================================
-// project_memory_remove_directive - Remove a user directive by id
-// ============================================================================
-
-export const projectMemoryRemoveDirectiveTool: ToolDefinition<{
-  id: z.ZodString;
-  workingDirectory: z.ZodOptional<z.ZodString>;
-}> = {
-  name: 'project_memory_remove_directive',
-  description: 'Remove a user directive from project memory by the id listed in project_memory_read (section: directives).',
-  annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
-  schema: {
-    id: z.string().max(20).describe('Directive id (e.g. dir-1a2b3c4d)'),
-    workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
-  },
-  handler: async (args) => {
-    const { id, workingDirectory } = args;
-
-    try {
-      const root = memoryRootOf(workingDirectory);
-
-      return await withProjectMemoryLock(root, async () => {
-        const memory = await loadProjectMemory(root);
-        if (!memory) {
-          return {
-            content: [{
-              type: 'text' as const,
-              text: 'Project memory does not exist. Run a session first to auto-detect project environment.'
-            }]
-          };
-        }
-
-        memory.userDirectives = removeDirectiveById(memory.userDirectives, id);
-        await saveProjectMemory(root, memory, { throwOnError: true });
-
-        return {
-          content: [{
-            type: 'text' as const,
-            text: `Removed directive ${id} from project memory.`
-          }]
-        };
-      });
-    } catch (error) {
-      return {
-        content: [{
-          type: 'text' as const,
-          text: `Error removing directive: ${error instanceof Error ? error.message : String(error)}`
-        }]
-      };
-    }
-  }
-};
-
 /**
- * Memory tools of the default registry. projectMemoryRemoveDirectiveTool is not here: it is registered only by the
- * opt-in memory-directives group (see opt-in-tools.ts).
+ * Memory tools of the default registry.
  */
 export const memoryTools = [
   projectMemoryReadTool,

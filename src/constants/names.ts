@@ -53,7 +53,6 @@ export const TOOL_CATEGORIES = {
   DEBUG: 'debug',
   PATCH: 'patch',
   ENCODING: 'encoding',
-  MEMORY_DIRECTIVES: 'memory-directives',
   SANDBOX: 'sandbox',
   SANDBOX_RUN: 'sandbox-run',
   EFFECT: 'effect',

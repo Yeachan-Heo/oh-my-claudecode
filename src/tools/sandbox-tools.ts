@@ -1,23 +1,20 @@
 /**
- * Sandbox tools (OMC_ENABLE_TOOLS=sandbox): snapshot the working tree, fork it into isolated worktrees, destroy them and release snapshots.
+ * Sandbox tools (OMC_ENABLE_TOOLS=sandbox): list the snapshots and branches of this repository, and destroy a forked branch.
+ * Snapshot, fork and release are `omc sandbox` commands (OMC_SANDBOX=1); they call the same provider.
  *
  * Thin adapters over src/features/sandbox (local_worktree). Registered through buildOptInTools (opt-in-tools.ts).
  */
 
 import { z } from 'zod';
-import { LOCAL_WORKTREE_HANDLE, createLocalWorktreeProvider } from '../features/sandbox/local-worktree.js';
+import { createLocalWorktreeProvider } from '../features/sandbox/local-worktree.js';
 import { SandboxError } from '../features/sandbox/spi.js';
 
 type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
 
-const SNAPSHOT_ID = /^[0-9a-f]{4,64}$/;
 const BRANCH_ID = /^[0-9a-f]{12}$/;
 
-const SnapshotArgs = z.object({
-  snapshot_id: z.string().regex(SNAPSHOT_ID).describe('Snapshot id from sandbox_snapshot'),
-});
 const BranchArgs = z.object({
-  branch_id: z.string().regex(BRANCH_ID).describe('Branch id from sandbox_fork'),
+  branch_id: z.string().regex(BRANCH_ID).describe('Branch id printed by `omc sandbox fork`'),
 });
 
 /** Parses the arguments inside the handler: the standalone server passes them through without checking. Throws on bad input; `run` turns that into an error result. */
@@ -42,33 +39,7 @@ function run(action: () => string): ToolResult {
 }
 
 const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
-const WRITES = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
 const REMOVES = { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false };
-
-export const sandboxSnapshotTool = {
-  name: 'sandbox_snapshot',
-  description: 'Snapshot the working tree (tracked, modified and untracked files). Returns the snapshot id for sandbox_fork.',
-  annotations: WRITES,
-  schema: {},
-  handler: async (): Promise<ToolResult> => run(() => {
-    const snapshot = createLocalWorktreeProvider(process.cwd()).snapshot(LOCAL_WORKTREE_HANDLE, {
-      target_tier: 'filesystem_only',
-    });
-    return `Snapshot ${snapshot.snapshot_id} created (${snapshot.byte_size} bytes).`;
-  }),
-};
-
-export const sandboxForkTool = {
-  name: 'sandbox_fork',
-  description: 'Fork a snapshot into an isolated detached worktree. The parent tracked files are not changed.',
-  annotations: WRITES,
-  schema: SnapshotArgs.shape,
-  handler: async (args: unknown): Promise<ToolResult> => run(() => {
-    const { snapshot_id } = parseWith(SnapshotArgs, args);
-    const branch = createLocalWorktreeProvider(process.cwd()).fork(snapshot_id);
-    return `Branch ${branch.branch_isolation_id} at ${branch.location}`;
-  }),
-};
 
 export const sandboxDestroyTool = {
   name: 'sandbox_destroy',
@@ -79,20 +50,6 @@ export const sandboxDestroyTool = {
     const { branch_id } = parseWith(BranchArgs, args);
     const removed = createLocalWorktreeProvider(process.cwd()).destroy(branch_id);
     return removed ? `Branch ${branch_id} destroyed.` : `Branch ${branch_id} not found: nothing destroyed.`;
-  }),
-};
-
-export const sandboxReleaseTool = {
-  name: 'sandbox_release',
-  description: 'Release the parent hold on a snapshot. The snapshot is removed once no branch holds it. Repeating it is a no-op.',
-  annotations: REMOVES,
-  schema: SnapshotArgs.shape,
-  handler: async (args: unknown): Promise<ToolResult> => run(() => {
-    const { snapshot_id } = parseWith(SnapshotArgs, args);
-    const released = createLocalWorktreeProvider(process.cwd()).release(snapshot_id);
-    return released
-      ? `Snapshot ${snapshot_id} released.`
-      : `Snapshot ${snapshot_id} not found or not held by the parent: nothing released.`;
   }),
 };
 
@@ -111,9 +68,6 @@ export const sandboxListTool = {
 };
 
 export const sandboxTools = [
-  sandboxSnapshotTool,
-  sandboxForkTool,
   sandboxDestroyTool,
-  sandboxReleaseTool,
   sandboxListTool,
 ];
