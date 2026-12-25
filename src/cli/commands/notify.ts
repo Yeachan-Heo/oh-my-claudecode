@@ -3,6 +3,7 @@ import { readFileSync } from 'fs';
 import { resolve } from 'path';
 import { isOffRecordEgress } from '../../../scripts/lib/off-record-gate.mjs';
 import { approvePairing } from '../../notifications/platforms/pairing.js';
+import { setupInstructions } from '../../notifications/platform-setup.js';
 import { platformAdapter, platformSwitchName } from '../../notifications/platforms/registry.js';
 import { getEnabledPlatforms, getNotificationConfig } from '../../notifications/config.js';
 import { dispatchNotifications } from '../../notifications/dispatcher.js';
@@ -205,8 +206,22 @@ export function notifyCommand(): Command {
       console.log(`Paired ${platform} sender ${result.senderId}`);
     });
 
+  const setup = new Command('setup')
+    .description('Print the steps, variables and webhook address to connect a chat platform')
+    .argument('<platform>', 'Chat platform id, for example teams or whatsapp-cloud')
+    .action((platform: string) => {
+      const text = setupInstructions(platform);
+      if (text === null) {
+        console.error(`No setup steps for platform ${platform}`);
+        process.exitCode = 2;
+        return;
+      }
+      console.log(text);
+    });
+
   return new Command('notify')
     .description('Chat notification platforms')
     .addCommand(pair)
+    .addCommand(setup)
     .addCommand(sendCommand());
 }

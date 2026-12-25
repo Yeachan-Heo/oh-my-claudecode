@@ -19,6 +19,12 @@ const DEDUP_LIMIT = 5000;
 
 export interface WebhookRoute {
   readonly path: string;
+  /** Serves GET /health on the channel's address with 200 and the text ok. */
+  readonly health?: boolean;
+  /** False answers a POST with 503 before the body is read: the platform is not set up to receive. */
+  ready?(): boolean;
+  /** Answers a GET on the route path, for platforms that check the webhook address when it is set up. */
+  challenge?(query: URLSearchParams): { status: number; body: string };
   /** Authenticity check on the raw request. Runs before the body is parsed. */
   verify(headers: IncomingHttpHeaders, body: string): boolean | Promise<boolean>;
   /** Inbound messages carried by a verified body. Throws on a malformed body. */
@@ -87,9 +93,9 @@ function readBody(request: IncomingMessage): Promise<string | undefined> {
   });
 }
 
-function respond(response: ServerResponse, status: number): void {
+function respond(response: ServerResponse, status: number, body = ""): void {
   response.writeHead(status, { "Content-Type": "text/plain" });
-  response.end();
+  response.end(body);
 }
 
 async function handle(
@@ -99,8 +105,15 @@ async function handle(
   seen: SeenKeys,
 ): Promise<void> {
   const { route, allowed, onMessage, log } = options;
-  if (new URL(request.url ?? "/", "http://localhost").pathname !== route.path) return respond(response, 404);
+  const url = new URL(request.url ?? "/", "http://localhost");
+  if (request.method === "GET" && route.health === true && url.pathname === "/health") return respond(response, 200, "ok");
+  if (url.pathname !== route.path) return respond(response, 404);
+  if (request.method === "GET" && route.challenge) {
+    const answer = route.challenge(url.searchParams);
+    return respond(response, answer.status, answer.body);
+  }
   if (request.method !== "POST") return respond(response, 405);
+  if (route.ready && !route.ready()) return respond(response, 503);
   const body = await readBody(request);
   if (body === undefined) return respond(response, 413);
   if (!(await route.verify(request.headers, body))) {

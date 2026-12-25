@@ -9,11 +9,12 @@
  * routing pure function (T1 seam). v1 processes events serially.
  */
 
-import { createHmac, randomUUID, timingSafeEqual } from 'crypto';
+import { randomUUID } from 'crypto';
 import { createServer, type Server, type ServerResponse, type IncomingMessage } from 'http';
 import { appendFileSync, mkdirSync, writeFileSync, unlinkSync } from 'fs';
 import { join } from 'path';
 import { decideNextStage, type ChainDirective, type RouteTable } from '../hooks/session-end/routing.js';
+import { verifySignature } from '../lib/hmac-signature.js';
 import { acquireChainSlot, releaseChainSlot } from '../hooks/session-end/guardrails.js';
 import { AFK_INCLUDE_USER_SETTINGS_ENV, defaultSpawnFn, factoryLinkArgv, type SpawnContext, type SpawnNextTracker } from '../hooks/session-end/spawn-next.js';
 import { DEFAULT_STALL_THRESHOLD_MS, detectStalledLinks, flagStall } from './watchdog.js';
@@ -41,14 +42,6 @@ export interface CheckRunEvent {
   action?: string;
   check_suite?: { conclusion?: string; head_branch?: string };
   repository?: { full_name?: string };
-}
-
-export function verifySignature(secret: string, rawBody: string, signatureHeader: string | undefined): boolean {
-  if (!signatureHeader?.startsWith('sha256=')) return false;
-  const provided = signatureHeader.slice('sha256='.length);
-  const expected = createHmac('sha256', secret).update(rawBody, 'utf8').digest('hex');
-  if (provided.length !== expected.length) return false;
-  return timingSafeEqual(Buffer.from(provided, 'utf8'), Buffer.from(expected, 'utf8'));
 }
 
 export type RouteOutcome =
