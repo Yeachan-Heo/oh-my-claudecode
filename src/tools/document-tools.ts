@@ -32,6 +32,15 @@ function ruleCwd(): string {
   return validateWorkingDirectory();
 }
 
+/** An error of document_read, cut and framed like the text of a read: the message can carry text of the document or of a rule file. */
+function framedErrorBlock(message: string, path: string) {
+  const framed = frameUntrusted(capToolText(withoutControls(message), MAX_ERROR_BYTES), {
+    tool: 'document_read',
+    source: path,
+  });
+  return singleErrorBlock(framed);
+}
+
 export const documentReadTool: ToolDefinition<{
   path: z.ZodString;
   offset: z.ZodOptional<z.ZodNumber>;
@@ -58,7 +67,7 @@ export const documentReadTool: ToolDefinition<{
       const file = resolveToolFile(args.path, { insideProject: false });
       const refusal = readRuleRefusal(file, ruleCwd(), getClaudeConfigDir());
       if (refusal !== null) {
-        return singleErrorBlock(`document_read refuses ${args.path}: ${refusal}.`);
+        return framedErrorBlock(`document_read refuses ${args.path}: ${refusal}.`, args.path);
       }
       const text = (await runInWorker(
         'document',
@@ -73,13 +82,7 @@ export const documentReadTool: ToolDefinition<{
       const framed = frameUntrusted(text, { tool: 'document_read', source: args.path });
       return { content: [{ type: 'text' as const, text: framed }] };
     } catch (error) {
-      // The message can carry text of the document, so it is cut and framed like the text of a read.
-      const message = withoutControls(error instanceof Error ? error.message : String(error));
-      const framed = frameUntrusted(capToolText(message, MAX_ERROR_BYTES), {
-        tool: 'document_read',
-        source: args.path,
-      });
-      return singleErrorBlock(framed);
+      return framedErrorBlock(error instanceof Error ? error.message : String(error), args.path);
     }
   },
 };
