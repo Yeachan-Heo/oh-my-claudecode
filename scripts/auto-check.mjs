@@ -19,7 +19,7 @@
 
 import { spawnSync } from 'child_process';
 import { mkdirSync, readFileSync } from 'fs';
-import { dirname, join, relative, resolve } from 'path';
+import { dirname, extname, join, relative, resolve } from 'path';
 import { fileURLToPath } from 'url';
 import { atomicWriteFileSync } from './lib/atomic-write.mjs';
 import { appendRegularFile } from './lib/regular-file.mjs';
@@ -34,6 +34,8 @@ const LINT_OUTPUT_LINES = 40;
 const CONTEXT_BYTES = 1800;
 const TEST_OUTPUT_LINES = 60;
 const TEST_REASON_BYTES = 6000;
+// An edit of one of these files does not make the Stop run the tests: a documentation change has no test to pass.
+const DOC_EXTENSIONS = new Set(['.md', '.mdx', '.txt', '.rst', '.adoc']);
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 
 function emit(output) {
@@ -171,6 +173,7 @@ async function postToolUse(data) {
   const cwd = data.cwd || process.cwd();
   const file = resolve(cwd, rawPath);
   const name = relative(cwd, file) || file;
+  const docOnly = DOC_EXTENSIONS.has(extname(file).toLowerCase());
   const formatter = await formatEdited(cwd, file);
   const formatNote = formatter ? `[AUTO CHECK] ${name} was formatted by ${formatter}. Read it before an edit that depends on its contents.` : '';
   const statePath = await stateFileFor(cwd, data.session_id || data.sessionId || '');
@@ -180,7 +183,7 @@ async function postToolUse(data) {
   const command = lintArgvFor(config, file, cwd);
   if (command?.skip) {
     const state = readState(statePath);
-    state.dirty = true;
+    if (!docOnly) state.dirty = true;
     const note = toolNote(state, `lint:${command.argv[0]}`, `${command.skip}: the lint step does not run here; this note is shown once per session.`);
     writeState(statePath, state);
     // Without a lint step the syntax report is the only check of the file, so it follows the note.
@@ -189,7 +192,7 @@ async function postToolUse(data) {
   }
   const lint = command ? runArgv(command.argv, command.cwd, LINT_TIMEOUT_MS) : null;
   const state = readState(statePath);
-  state.dirty = true;
+  if (!docOnly) state.dirty = true;
 
   if (!lint) {
     writeState(statePath, state);
