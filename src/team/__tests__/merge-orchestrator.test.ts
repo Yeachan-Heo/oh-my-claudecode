@@ -1343,6 +1343,38 @@ describe('drainAndStop suppresses fan-out rebase', () => {
     }
   });
 
+  it('keeps a driver the user changes after OMC when the lease is released', () => {
+    const repoRoot = makeRepoRoot();
+    try {
+      let oursDriver: string | undefined = 'my-driver';
+      on(
+        (args) => args[0] === 'config' && args[1] === '--local' && args[2] === 'merge.ours.driver' && args.length === 4,
+        (args) => {
+          oursDriver = args[3];
+          return '';
+        },
+      );
+      on(
+        (args) => args[0] === 'config' && args[1] === '--local' && args[2] === '--get',
+        () => (oursDriver === undefined ? { throw: true, message: 'git config exited 1' } : `${oursDriver}\n`),
+      );
+      on(
+        (args) => args[0] === 'config' && args[1] === '--local' && args[2] === '--unset',
+        () => {
+          oursDriver = undefined;
+          return '';
+        },
+      );
+      const lease = configureHarnessMergeAttributes(repoRoot);
+      expect(oursDriver).toBe('my-driver');
+      oursDriver = 'user-driver';
+      removeHarnessMergeAttributes(repoRoot, lease);
+      expect(oursDriver).toBe('user-driver');
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+
   it('emits no rebase_triggered events for merges that complete during drain', async () => {
     const repoRoot = makeRepoRoot();
     try {

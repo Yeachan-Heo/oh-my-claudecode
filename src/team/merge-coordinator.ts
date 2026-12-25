@@ -185,7 +185,8 @@ export function removeHarnessMergeAttributes(repoRoot: string, lease: string): v
           windowsHide: true,
         });
       }
-    } else {
+    } else if (readMergeOursDriver(repoRoot) === 'true') {
+      // The pre-OMC driver goes back only while the value is still the `true` that OMC left. Any other value is the user's and stays.
       execFileSync('git', ['config', '--local', 'merge.ours.driver', ledger.driver], {
         cwd: repoRoot,
         stdio: 'pipe',

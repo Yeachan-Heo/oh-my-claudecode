@@ -14,7 +14,7 @@ const cleanEnv: NodeJS.ProcessEnv = Object.fromEntries(
 
 function hookCommand(worktreePath: string): string {
   const settings = JSON.parse(
-    readFileSync(join(worktreePath, '.claude', 'settings.json'), 'utf-8'),
+    readFileSync(join(worktreePath, '.claude', 'settings.local.json'), 'utf-8'),
   ) as { hooks: { PostToolUse: Array<{ hooks: Array<{ command: string }> }> } };
   return settings.hooks.PostToolUse[0].hooks[0].command;
 }
