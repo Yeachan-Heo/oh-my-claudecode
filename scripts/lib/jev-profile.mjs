@@ -10,6 +10,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { endpointProfilesFilePath, keysFor, registryProfile } from './endpoint-profiles.mjs';
 import { isLoopbackJevEndpoint } from './jev-endpoint.mjs';
+import { breakerSettings, readBreaker } from './jev-breaker.mjs';
 
 export const JEV_DEFAULT_ENDPOINT = 'https://api.typesafe.ai/v1/systemone';
 export const JEV_DEFAULT_MODEL = 'jev-latest';
@@ -90,17 +91,38 @@ export function jevRegistryText(env) {
 }
 
 /**
- * Whether a request may be sent with these variables. The primary (shared breaker closed) and the fallback (open) are both tried,
- * as the resolver tries them: a usable selection needs a key, or a literal loopback address, which needs none. Without profile
- * variables this is the environment's own key or loopback endpoint.
+ * The selection the requests use for the shared breaker's actual state: the primary, or the fallback while the breaker of the
+ * primary endpoint and key is open. Every gate and the resolver take their selection from here, so they agree.
+ */
+export function selectJevProfile(env, registryText) {
+  const primary = resolveJevProfile(env, registryText, false);
+  if (!nonEmpty(env.OMC_JEV_FALLBACK_PROFILE) || !primaryBreakerOpen(env, primary)) return primary;
+  const fallback = resolveJevProfile(env, registryText, true);
+  // A fallback with no key is not taken: the primary stays, and its open breaker holds the requests back with the pause notice.
+  return fallback.reason || jevSelectionUsable(fallback) ? fallback : primary;
+}
+
+// The shared breaker of the primary endpoint and key (lib/jev-breaker.mjs): open while a recorded state is not yet over.
+function primaryBreakerOpen(env, primary) {
+  try {
+    return Boolean(readBreaker(breakerSettings(env, primary.endpoint, primary.key)));
+  } catch {
+    return false;
+  }
+}
+
+/** A selection a request can be sent with: no reason, and a key, or a literal loopback address, which needs none. */
+export function jevSelectionUsable(chosen) {
+  return !chosen.reason && Boolean(chosen.key || isLoopbackJevEndpoint(chosen.endpoint));
+}
+
+/**
+ * Whether a request may be sent with these variables, under the selection of the shared breaker's actual state (selectJevProfile).
+ * Without profile variables this is the environment's own key or loopback endpoint.
  */
 export function jevSelectionMayAsk(env) {
   const needsFile = Boolean(nonEmpty(env.OMC_JEV_ENDPOINT_PROFILE) || nonEmpty(env.OMC_JEV_FALLBACK_PROFILE));
-  const registryText = needsFile ? jevRegistryText(env) : undefined;
-  return [false, true].some((breakerOpen) => {
-    const chosen = resolveJevProfile(env, registryText, breakerOpen);
-    return !chosen.reason && Boolean(chosen.key || isLoopbackJevEndpoint(chosen.endpoint));
-  });
+  return jevSelectionUsable(selectJevProfile(env, needsFile ? jevRegistryText(env) : undefined));
 }
 
 /** The selection without the breaker (the TypeScript side, which reads no shared breaker). */

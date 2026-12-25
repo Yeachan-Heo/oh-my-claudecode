@@ -17,6 +17,7 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { atomicWriteFileSync } from './lib/atomic-write.mjs';
+import { offRecordEverSync } from './lib/off-record-gate.mjs';
 import { readTranscript } from './lib/transcript-reader.mjs';
 import { projectSkillsDir, resolveOmcStateRoot } from './lib/state-root.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
@@ -62,24 +63,58 @@ const SKILL_NAME = /^[a-z0-9][a-z0-9-]{1,60}$/;
 // A line that starts the extract of one session in a batched request. The header is also the session's id in the answer.
 const SESSION_HEADER = /^\[\[SESSION ([A-Za-z0-9_-]+)\]\]$/;
 
+// The text masked, then cut to max characters with "..." after the cut. The mask runs before the cut: a secret that the cut would
+// split is already replaced whole, so no prefix of it that the patterns cannot match reaches the prompt.
 const clip = (text, max) => {
-  const value = String(text ?? '');
+  const value = mask(String(text ?? ''));
   return value.length > max ? `${value.slice(0, max)}...` : value;
 };
 
+const PRIVATE_TAG = /<(\/?)private>/gi;
+
+// The visible part of the text of one entry, given the number of private blocks still open from the entries before it. A block still
+// open at the end of the text hides the rest of it, as stripPrivate does for a whole text.
+function visibleText(text, open) {
+  let depth = open;
+  let out = '';
+  let copiedUpTo = 0;
+  for (const match of text.matchAll(PRIVATE_TAG)) {
+    if (match[1] !== '/') {
+      if (depth === 0) out += text.slice(copiedUpTo, match.index);
+      depth += 1;
+    } else if (depth > 0) {
+      depth -= 1;
+      if (depth === 0) copiedUpTo = match.index + match[0].length;
+    }
+  }
+  return { text: depth > 0 ? out : out + text.slice(copiedUpTo), open: depth };
+}
+
 // The transcript as lines: user text, assistant text, tool calls and short tool results. Only the newest CONDENSED_CHARS are kept.
 export function condense(entries) {
+  const privateTags = process.env.OMC_PRIVATE_TAGS === '1';
+  let open = 0;
+  // With OMC_PRIVATE_TAGS=1 each text loses its private blocks before it is clipped and before the cut, in transcript order. A block
+  // that opens in one entry and closes in a later one, or whose closing tag lies beyond the clip limit, is removed all the same.
+  const shown = (value) => {
+    const text = String(value ?? '');
+    if (!privateTags) return text;
+    const visible = visibleText(text, open);
+    open = visible.open;
+    return visible.text;
+  };
   const lines = [];
   for (const entry of entries) {
     const tag = entry.agent ? `[${entry.agent}] ` : '';
-    if (entry.kind === 'user') lines.push(`${tag}USER: ${clip(entry.text, 2000)}`);
-    else if (entry.kind === 'text') lines.push(`${tag}ASSISTANT: ${clip(entry.text, 1500)}`);
-    else if (entry.kind === 'tool_use') lines.push(`${tag}TOOL ${entry.tool ?? '?'} ${clip(entry.target, 200)}`);
-    else if (entry.kind === 'tool_result') lines.push(`${tag}RESULT: ${clip(entry.text, 300)}`);
+    if (entry.kind === 'user') lines.push(`${tag}USER: ${clip(shown(entry.text), 2000)}`);
+    else if (entry.kind === 'text') lines.push(`${tag}ASSISTANT: ${clip(shown(entry.text), 1500)}`);
+    else if (entry.kind === 'tool_use') lines.push(`${tag}TOOL ${entry.tool ?? '?'} ${clip(shown(entry.target), 200)}`);
+    else if (entry.kind === 'tool_result') lines.push(`${tag}RESULT: ${clip(shown(entry.text), 300)}`);
     else if (entry.kind === 'compaction') lines.push('[context compacted]');
   }
-  const text = lines.join('\n');
-  return mask(text.length > CONDENSED_CHARS ? text.slice(text.length - CONDENSED_CHARS) : text);
+  // Masked again as a whole: a pattern can span two entries (a line break inside its separator), and the mask runs before the cut.
+  const text = mask(lines.join('\n'));
+  return text.length > CONDENSED_CHARS ? text.slice(text.length - CONDENSED_CHARS) : text;
 }
 
 const extractPrompt = (condensed) => `${EXTRACTION_LINE}\nWrite the extract of the transcript below.\n\n<transcript>\n${condensed}\n</transcript>\n`;
@@ -111,14 +146,17 @@ function projectTranscriptDir(memoryRoot) {
   return join(configDir, 'projects', realPathOf(memoryRoot).replace(/[^A-Za-z0-9]/g, '-'));
 }
 
-// Sessions of the project that are idle for MIN_IDLE_MS to MAX_IDLE_MS, newest first. The excluded session is left out.
-function idleSessions(dir, now, excludeSession) {
+// Sessions of the project that are idle for MIN_IDLE_MS to MAX_IDLE_MS, newest first. The excluded session is left out, and so is
+// a session that was ever off-record (its trace or, from before the trace, its marker, see off-record-gate.mjs; `on-record` leaves the trace in place): its transcript is never read.
+function idleSessions(dir, now, excludeSession, env) {
   if (!existsSync(dir)) return [];
   const sessions = [];
   for (const name of readdirSync(dir)) {
-    if (!name.endsWith('.jsonl')) continue;
+    // A top-level agent-*.jsonl is a subagent transcript, not a session: it is read with its session (sessionEntries).
+    if (!name.endsWith('.jsonl') || name.startsWith('agent-')) continue;
     const sid = name.slice(0, -'.jsonl'.length);
     if (!SESSION_ID_PATTERN.test(sid) || sid === excludeSession) continue;
+    if (offRecordEverSync(sid, env)) continue;
     const file = join(dir, name);
     const stat = statSync(file);
     if (!stat.isFile()) continue;
@@ -136,6 +174,8 @@ async function sessionEntries(dir, session) {
   if (existsSync(subagents)) {
     for (const name of readdirSync(subagents).sort()) {
       if (!/^agent-.*\.jsonl$/.test(name)) continue;
+      // A subagent transcript over the size limit is left out, as a session over it is skipped (see the rebuild).
+      if (statSync(join(subagents, name)).size > MAX_TRANSCRIPT_BYTES) continue;
       const part = await readTranscript(join(subagents, name), { agent: name.slice(0, -'.jsonl'.length) });
       entries.push(...part.entries);
     }
@@ -186,7 +226,8 @@ export function parseSummaryAnswer(text) {
 
 // A skill draft: a frontmatter with the name and a description (the first line of the body), then the body. Masked.
 export function skillDraft({ name, body }) {
-  const description = firstLine(body).replace(/\s+/g, ' ').slice(0, 200);
+  // Masked before the cut, as clip does: a secret that spans the 200th character is replaced whole.
+  const description = mask(firstLine(body).replace(/\s+/g, ' ')).slice(0, 200);
   // The learner injects a skill only by its triggers, and its parser rejects a skill without any: the name and its words of
   // four characters or more.
   const triggers = [...new Set([name, ...name.split('-').filter((word) => word.length >= 4)])];
@@ -263,7 +304,7 @@ async function extractAnswers(env, batch, holdFile, answers, failures, pass) {
     }
   }
   for (const { session, condensed } of batch) {
-    if (answers.has(session.sid)) continue;
+    if (answers.has(session.sid) || offRecordEverSync(session.sid, env)) continue;
     try {
       const single = await ask(env, EXTRACT_ROLE, extractPrompt(condensed), holdFile);
       pass.answered = true;
@@ -349,7 +390,7 @@ async function rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, 
   const quota = Math.min(Math.max(1, limit), MAX_SESSIONS_PER_RUN);
   const report = { status: 'ok', extracted: 0, failed: 0, pending: 0, skipped: 0, summary: false, summaryFailed: false, skills: 0, costUsd: 0, unavailable: false };
   const queue = [];
-  for (const session of idleSessions(transcripts, now, excludeSession)) {
+  for (const session of idleSessions(transcripts, now, excludeSession, env)) {
     if (report.extracted + report.failed + queue.length >= quota) break;
     if (isDone(jobs[session.sid], session)) continue;
     if (statSync(session.file).size > MAX_TRANSCRIPT_BYTES) {
@@ -385,19 +426,23 @@ async function rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, 
   // The endpoint's answers and failures of this pass, and the sessions held before any answer (see extractAnswers).
   const pass = { answered: false, errorsInRow: 0, held: new Map(), configError: false };
   for (let start = 0; start < queue.length; start += batchSize) {
-    const batch = queue.slice(start, start + batchSize);
+    // The switch may have come during an earlier call of this run: a session is checked again before its transcript is sent.
+    const batch = queue.slice(start, start + batchSize).filter(({ session }) => !offRecordEverSync(session.sid, env));
+    if (batch.length === 0) continue;
     const answers = new Map();
     let failure = null;
     let stalled = null;
     const failures = new Map();
-    renewLease(dir, owner);
+    // A lease lost to another process stops the run: nothing more is read or written for this store.
+    if (!renewLease(dir, owner)) return report;
     try {
       stalled = await extractAnswers(env, batch, holdFile, answers, failures, pass);
     } catch (error) {
       failure = error;
     }
     recordAnswers(batch, answers, { dir, jobs, now, report });
-    const rest = batch.filter(({ session }) => !answers.get(session.sid)?.text);
+    // A session switched off-record during this pass was not asked alone: it is neither charged nor recorded.
+    const rest = batch.filter(({ session }) => !answers.get(session.sid)?.text && !offRecordEverSync(session.sid, env));
     // The claude call itself failed (see claudeCall in lib/background-model.mjs); an empty answer is not a failed call.
     const claudeFailed = failure?.claudeCall === 'unstarted' || failure?.claudeCall === 'failed';
     // An error the endpoint threw (exhausted, refused, a broken profile) or a stall (no answer in the pass, see extractAnswers) means
@@ -464,7 +509,7 @@ async function rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, 
     writeJobs(dir, jobs);
   }
   if (report.extracted > 0 || (!report.unavailable && summaryIsStale(dir))) {
-    renewLease(dir, owner);
+    if (!renewLease(dir, owner)) return report;
     await summarize(env, dir, report, holdFile);
   }
   return report;

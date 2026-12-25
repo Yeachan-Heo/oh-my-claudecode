@@ -161,14 +161,18 @@ export async function listMessages(options: {
   };
 }
 
-/** Send a text message to the chat. Returns the id of the new message. */
+/**
+ * Send a text message to the chat. Returns the id of the new message. Feishu sends at most one message per `uuid`
+ * within an hour, so a retry that carries the same uuid cannot post the message twice. The uuid is at most 50 characters.
+ */
 export async function sendText(options: {
   domain: FeishuDomain;
   chatId: string;
   text: string;
+  uuid?: string;
   token: string;
 }): Promise<string | undefined> {
-  const { domain, chatId, text, token } = options;
+  const { domain, chatId, text, uuid, token } = options;
   const body = await callFeishu(`${FEISHU_BASE_URL[domain]}/open-apis/im/v1/messages?receive_id_type=chat_id`, {
     method: "POST",
     headers: {
@@ -179,8 +183,90 @@ export async function sendText(options: {
       receive_id: chatId,
       msg_type: "text",
       content: JSON.stringify({ text }),
+      ...(uuid === undefined ? {} : { uuid }),
     }),
   });
   const messageId = (body.data as { message_id?: unknown } | undefined)?.message_id;
   return typeof messageId === "string" ? messageId : undefined;
+}
+
+/**
+ * Send a text message that starts with one `<at>` tag per mentioned user. Returns the id of the new message.
+ */
+export async function sendTextWithMentions(options: {
+  domain: FeishuDomain;
+  chatId: string;
+  text: string;
+  mentions: Array<{ openId: string; name: string }>;
+  uuid?: string;
+  token: string;
+}): Promise<string | undefined> {
+  const { domain, chatId, text, mentions, uuid, token } = options;
+  const tags = mentions.map((mention) => `<at user_id="${mention.openId}">${mention.name}</at>`);
+  return sendText({ domain, chatId, text: [...tags, text].join(" "), uuid, token });
+}
+
+/** Open IDs of every member of a group chat, following the pages until the last one. */
+export async function listChatMemberOpenIds(options: {
+  domain: FeishuDomain;
+  chatId: string;
+  token: string;
+}): Promise<string[]> {
+  const { domain, chatId, token } = options;
+  const openIds: string[] = [];
+  let pageToken: string | undefined;
+  do {
+    const params = new URLSearchParams({ member_id_type: "open_id", page_size: String(PAGE_SIZE) });
+    if (pageToken) params.set("page_token", pageToken);
+    const body = await callFeishu(
+      `${FEISHU_BASE_URL[domain]}/open-apis/im/v1/chats/${encodeURIComponent(chatId)}/members?${params}`,
+      { method: "GET", headers: { Authorization: `Bearer ${token}` } },
+    );
+    const data = (body.data ?? {}) as { items?: Array<{ member_id?: unknown }>; has_more?: boolean; page_token?: string };
+    for (const item of data.items ?? []) {
+      if (typeof item.member_id === "string") openIds.push(item.member_id);
+    }
+    pageToken = data.has_more === true ? data.page_token : undefined;
+  } while (pageToken);
+  return openIds;
+}
+
+/**
+ * One message by id: how many mentions it holds and the open IDs of those that have one. Undefined when the answer holds
+ * no message.
+ */
+export async function readMessage(options: {
+  domain: FeishuDomain;
+  messageId: string;
+  token: string;
+}): Promise<{ messageId: string; mentionCount: number; mentionOpenIds: string[] } | undefined> {
+  const { domain, messageId, token } = options;
+  const body = await callFeishu(`${FEISHU_BASE_URL[domain]}/open-apis/im/v1/messages/${encodeURIComponent(messageId)}`, {
+    method: "GET",
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const item = ((body.data ?? {}) as { items?: Array<{ message_id?: unknown; mentions?: unknown }> }).items?.[0];
+  if (!item || typeof item.message_id !== "string") return undefined;
+  // Every mention counts, including one whose open ID is not readable: the caller compares the total.
+  const mentions = Array.isArray(item.mentions) ? item.mentions : [];
+  return {
+    messageId: item.message_id,
+    mentionCount: mentions.length,
+    mentionOpenIds: mentions.map(mentionOpenId).filter((id): id is string => id !== undefined),
+  };
+}
+
+/**
+ * The open ID of one mention. The message API gives `id` as a string with `id_type`; event payloads give an object
+ * with `open_id`. Anything else yields undefined.
+ */
+function mentionOpenId(mention: unknown): string | undefined {
+  if (typeof mention !== "object" || mention === null) return undefined;
+  const { id, id_type } = mention as { id?: unknown; id_type?: unknown };
+  if (typeof id === "string") return id_type === "open_id" ? id : undefined;
+  if (typeof id === "object" && id !== null) {
+    const openId = (id as { open_id?: unknown }).open_id;
+    return typeof openId === "string" ? openId : undefined;
+  }
+  return undefined;
 }

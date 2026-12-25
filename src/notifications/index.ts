@@ -136,17 +136,43 @@ import { interpolateTemplate } from "./template-engine.js";
 import { redactReplyTokens, redactTokens } from "./redact.js";
 import { basename, join } from "path";
 import { getOmcRoot } from "../lib/worktree-paths.js";
+import { getGlobalOmcStateRoot } from "../utils/paths.js";
+import { appendFileSync, mkdirSync } from "fs";
+import {
+  presenceGateEnabled,
+  presenceProfileForState,
+  presenceProfilesConfigured,
+  presenceSkipEvents,
+  readPresence,
+  type PresenceReading,
+} from "../lib/presence.js";
+import { isOffRecordEgress } from "../../scripts/lib/off-record-gate.mjs";
+import { isAdapterActivated, platformAdapter, platformAdapters } from "./platforms/registry.js";
+
+// session-idle is sent by a detached process whose stdio is ignored, so a skipped notification is written to the OMC state
+// directory: a console line would be lost there.
+function logPresenceSkip(message: string): void {
+  try {
+    const dir = getGlobalOmcStateRoot();
+    mkdirSync(dir, { recursive: true });
+    appendFileSync(join(dir, "presence-gate.log"), `${new Date().toISOString()} [notifications] ${message}\n`);
+  } catch {
+    // The log is diagnostics only: a failed write must not change the notification outcome.
+  }
+}
 
 /** Records a message this notification sent, so a reply to that message reaches the session that sent it. */
 async function registerReplyMessage(
   payload: NotificationPayload,
   platform: SessionMapping["platform"],
   messageId: string,
+  threadId?: string,
 ): Promise<void> {
   const { registerMessage } = await import("./session-registry.js");
   registerMessage({
     platform,
     messageId,
+    threadId,
     sessionId: payload.sessionId,
     tmuxPaneId: payload.tmuxPaneId ?? "",
     tmuxSessionName: payload.tmuxSession || "",
@@ -233,6 +259,8 @@ export async function notify(
     profileName?: string;
     /** Send only to these platforms (an empty list sends nothing); omitted sends to every configured platform. */
     platforms?: NotificationPlatform[];
+    /** Presence reading the caller already took; notify() uses it instead of reading the source again. */
+    presence?: PresenceReading;
   },
 ): Promise<DispatchResult | null> {
   // OMC_NOTIFY=0 suppresses all CCNotifier events (set by `omc --notify false`)
@@ -241,7 +269,23 @@ export async function notify(
   }
 
   try {
-    const config = getNotificationConfig(data.profileName);
+    // An off-record session sends nothing (OMC_OFF_RECORD=1 and the session is switched off). A graph run names its run,
+    // not its session, so the Claude Code session this process runs in is checked as well.
+    if (isOffRecordEgress({ sessionId: data.sessionId }) || isOffRecordEgress({ sessionId: process.env.CLAUDE_CODE_SESSION_ID })) {
+      return null;
+    }
+
+    // Presence is read at most once per call, and only when a switch needs it; a reading the caller passed is used as it is.
+    let presenceReading: Promise<PresenceReading> | undefined = data.presence ? Promise.resolve(data.presence) : undefined;
+    // A hook-less notification has no shared budget: each source keeps its own timeout (PowerShell 5 s).
+    const currentPresence = (): Promise<PresenceReading> => (presenceReading ??= readPresence({ budgetMs: Number.POSITIVE_INFINITY }));
+
+    let profileName = data.profileName;
+    if (!profileName && !process.env.OMC_NOTIFY_PROFILE && presenceProfilesConfigured()) {
+      profileName = presenceProfileForState((await currentPresence()).state);
+    }
+
+    const config = getNotificationConfig(profileName);
     if (!config || !isEventEnabled(config, event)) {
       return null;
     }
@@ -262,6 +306,15 @@ export async function notify(
       !isEventAllowedByVerbosity(verbosity, event)
     ) {
       return null;
+    }
+
+    // Presence gate: while the user is at the terminal, skip the listed events.
+    if (presenceGateEnabled() && presenceSkipEvents().has(event)) {
+      const reading = await currentPresence();
+      if (reading.state === "active") {
+        logPresenceSkip(`skipped ${event}: user active (source ${reading.source}, idle ${reading.idleSeconds}s)`);
+        return null;
+      }
     }
 
     // Get tmux pane ID
@@ -368,6 +421,7 @@ export async function notify(
       if (hookConfig?.enabled) {
         const platforms: NotificationPlatform[] = [
           "discord", "discord-bot", "telegram", "slack", "slack-bot", "feishu", "webhook",
+          ...platformAdapters().filter((adapter) => isAdapterActivated(adapter.id)).map((adapter) => adapter.id),
         ];
         const map = new Map<NotificationPlatform, string>();
         for (const platform of platforms) {
@@ -409,9 +463,9 @@ export async function notify(
           if (
             r.success &&
             r.messageId &&
-            (r.platform === "discord-bot" || r.platform === "telegram" || r.platform === "slack-bot" || r.platform === "feishu")
+            (r.platform === "discord-bot" || r.platform === "telegram" || r.platform === "slack-bot" || r.platform === "feishu" || platformAdapter(r.platform) !== undefined)
           ) {
-            await registerReplyMessage(payload, r.platform, r.messageId);
+            await registerReplyMessage(payload, r.platform, r.messageId, r.threadId);
           }
         }
       } catch {

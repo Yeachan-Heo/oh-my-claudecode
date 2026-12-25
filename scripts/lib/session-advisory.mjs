@@ -38,6 +38,9 @@ process.once('message', async ({ step, options, deadline, budgetMs }) => {
     } else if (step === 'repo-map') {
       const { repoMapStartBlock } = await import('./repo-map-start.mjs');
       result = repoMapStartBlock(options.directory, await resolveOmcStateRoot(options.directory), { budgetTokens: options.budgetTokens });
+    } else if (step === 'registers') {
+      const { currentBranch, projectRegistersStartBlock } = await import('./project-registers.mjs');
+      result = projectRegistersStartBlock(options.omcRoot, currentBranch(options.directory), await loadContextText());
     } else {
       options.stateRoot ??= await resolveOmcStateRoot(options.directory);
       if (step === 'stale') {
@@ -46,6 +49,10 @@ process.once('message', async ({ step, options, deadline, budgetMs }) => {
       } else if (step === 'reconcile') {
         const { runsReconciliationContext } = await import('../runs-reconciler.mjs');
         result = await runsReconciliationContext(options);
+      } else if (step === 'media') {
+        // Reads the notice only. The parent marks the jobs delivered once the notice is in its output (session-start.mjs).
+        const { undeliveredNotice } = await import('./media-jobs.mjs');
+        result = undeliveredNotice(options.stateRoot);
       }
     }
   } catch {

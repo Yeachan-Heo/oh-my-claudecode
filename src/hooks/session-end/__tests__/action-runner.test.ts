@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -12,7 +12,35 @@ const processUtils = vi.hoisted(() => ({
 }));
 const manifest = vi.hoisted(() => ({ markSessionEndActionRunner: vi.fn(() => ({})) }));
 
-vi.mock('child_process', () => childProcess);
+// Partial mock: the notification chain (notifications/tmux.ts -> team/*) calls promisify(execFile) at import time, so the real exports stay.
+vi.mock('child_process', async () => ({ ...(await vi.importActual<typeof import('child_process')>('child_process')), ...childProcess }));
+
+// notify() sends Telegram through https.request (dispatcher.ts); every request is recorded with its host and body.
+const httpsWrites = vi.hoisted(() => [] as Array<{ host: string; body: string }>);
+vi.mock('https', () => {
+  const EventEmitter = require('events');
+  return {
+    request: vi.fn((options: { hostname?: string; host?: string }, callback: (res: unknown) => void) => {
+      const req = new EventEmitter();
+      const host = options.hostname ?? options.host ?? '';
+      req.write = vi.fn((chunk: string | Buffer) => {
+        httpsWrites.push({ host, body: String(chunk) });
+      });
+      req.end = vi.fn(() => {
+        const res = new EventEmitter();
+        res.statusCode = 200;
+        res.resume = vi.fn();
+        callback(res);
+        setImmediate(() => {
+          res.emit('data', Buffer.from('{"ok":true,"result":{"message_id":1}}'));
+          res.emit('end');
+        });
+      });
+      req.destroy = vi.fn();
+      return req;
+    }),
+  };
+});
 vi.mock('../../../platform/process-utils.js', () => processUtils);
 vi.mock('../cleanup-manifest.js', async () => {
   const actual = await vi.importActual<typeof import('../cleanup-manifest.js')>('../cleanup-manifest.js');
@@ -24,7 +52,37 @@ import { getGlobalOmcStateRoot } from '../../../utils/paths.js';
 
 const directories: string[] = [];
 
-function context(directory: string, actionName: 'foreground-cleanup' | 'notification' | 'openclaw' = 'foreground-cleanup') {
+/** The platforms a session-end notification reaches under one action's environment: the configuration and gate that the callback and notification actions both read (session-end/index.ts). */
+async function platformsDecidedBy(env: NodeJS.ProcessEnv): Promise<string[]> {
+  const saved = { ...process.env };
+  for (const key of Object.keys(process.env)) delete process.env[key];
+  Object.assign(process.env, env);
+  try {
+    vi.resetModules();
+    const { buildConfigFromEnv, getEnabledPlatforms, getNotificationConfig } = await import('../../../notifications/config.js');
+    const config = getNotificationConfig();
+    return config && buildConfigFromEnv() !== null ? getEnabledPlatforms(config, 'session-end') : [];
+  } finally {
+    for (const key of Object.keys(process.env)) delete process.env[key];
+    Object.assign(process.env, saved);
+  }
+}
+
+/** Runs fn with process.env replaced by env, as the action child sees it, and restores the environment after. */
+async function withEnv<T>(env: NodeJS.ProcessEnv, fn: () => Promise<T>): Promise<T> {
+  const saved = { ...process.env };
+  for (const key of Object.keys(process.env)) delete process.env[key];
+  Object.assign(process.env, env);
+  try {
+    vi.resetModules();
+    return await fn();
+  } finally {
+    for (const key of Object.keys(process.env)) delete process.env[key];
+    Object.assign(process.env, saved);
+  }
+}
+
+function context(directory: string, actionName: 'foreground-cleanup' | 'callback' | 'notification' | 'openclaw' = 'foreground-cleanup') {
   return {
     directory,
     sessionId: 'fast-exit',
@@ -41,6 +99,7 @@ afterEach(() => {
   vi.clearAllMocks();
   vi.useRealTimers();
   vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
   for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true });
 });
 
@@ -112,6 +171,82 @@ describe('SessionEnd action runner', () => {
     expect(child.unref).toHaveBeenCalledOnce();
   });
 
+  it.each([
+    { layout: 'legacy telegram block with the telegram and ntfy switches', legacy: true, env: { OMC_TELEGRAM: '1', OMC_NTFY: '1', OMC_NTFY_TOPIC: 'omc-test-topic' }, sent: ['telegram', 'ntfy'] },
+    { layout: 'legacy telegram block without a chat adapter', legacy: true, env: { OMC_TELEGRAM: '1' }, sent: [] as string[] },
+    { layout: 'ntfy switch alone', legacy: false, env: { OMC_NTFY: '1', OMC_NTFY_TOPIC: 'omc-test-topic' }, sent: ['ntfy'] },
+  ])('sends one session-end message per platform, tagged as the legacy callback tags it: $layout', async ({ legacy, env, sent }) => {
+    const configDir = mkdtempSync(join(tmpdir(), 'omc-action-config-'));
+    directories.push(configDir);
+    writeFileSync(join(configDir, '.omc-config.json'), JSON.stringify(legacy ? { stopHookCallbacks: { telegram: { enabled: true, botToken: '123:legacy', chatId: '42', tagList: ['@alice', 'bob'] } } } : {}));
+    vi.stubEnv('CLAUDE_CONFIG_DIR', configDir);
+    for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value);
+    const directory = mkdtempSync(join(tmpdir(), 'omc-action-runner-env-'));
+    directories.push(directory);
+    const fetchCalls: Array<{ url: string; body: string }> = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      fetchCalls.push({ url: String(url), body: String(init?.body ?? '') });
+      return new Response('{"ok":true}', { status: 200 });
+    }));
+    httpsWrites.length = 0;
+    const callbackEnv = runnerEnvironment(context(directory, 'callback'));
+    const notificationEnv = runnerEnvironment(context(directory, 'notification'));
+
+    // The notification action: notify() sends to the platforms of the migrated config. The parent runs it only with an explicit
+    // configuration (session-end/index.ts), so the row without one has nothing to notify.
+    const notified = await platformsDecidedBy(notificationEnv);
+    expect(notified).toEqual(sent);
+    if (sent.length > 0) {
+      await withEnv(notificationEnv, async () => {
+        const { notify } = await import('../../../notifications/index.js');
+        await notify('session-end', { sessionId: 'fast-exit', projectPath: directory, durationMs: 1_000, timestamp: new Date().toISOString() });
+      });
+    }
+
+    // The callback action: the legacy callback skips the platforms notify() covers, as the parent passes them (session-end/index.ts).
+    await withEnv(callbackEnv, async () => {
+      const { triggerStopCallbacks } = await import('../callbacks.js');
+      // formatSessionSummary reads every field below; a partial object would fail inside the callback and send nothing.
+      const metrics = { session_id: 'fast-exit', duration_ms: 1_000, reason: 'other', agents_spawned: 0, agents_completed: 0, modes_used: [], started_at: '', ended_at: new Date().toISOString() };
+      await triggerStopCallbacks(metrics as never, { session_id: 'fast-exit', cwd: directory }, {
+        skipPlatforms: notified.filter((platform): platform is 'telegram' | 'discord' | 'slack' => platform === 'telegram' || platform === 'discord' || platform === 'slack'),
+      });
+    });
+
+    const telegramTexts = [
+      ...httpsWrites.filter((write) => write.host === 'api.telegram.org').map((write) => JSON.parse(write.body).text as string),
+      ...fetchCalls.filter((call) => call.url.startsWith('https://api.telegram.org/')).map((call) => JSON.parse(call.body).text as string),
+    ];
+    expect(telegramTexts).toHaveLength(legacy ? 1 : 0);
+    for (const text of telegramTexts) expect(text.startsWith('@alice @bob\n')).toBe(true);
+    expect(fetchCalls.filter((call) => call.url.startsWith('https://ntfy.sh/'))).toHaveLength(sent.includes('ntfy') ? 1 : 0);
+    // The callback action never gets the ntfy topic: only the notification action delivers to ntfy.
+    expect(callbackEnv.OMC_NTFY_TOPIC).toBeUndefined();
+  });
+
+  it('tags the migrated legacy Telegram message on session-end only, not on session-idle', async () => {
+    const configDir = mkdtempSync(join(tmpdir(), 'omc-action-config-tags-'));
+    directories.push(configDir);
+    writeFileSync(join(configDir, '.omc-config.json'), JSON.stringify({ stopHookCallbacks: { telegram: { enabled: true, botToken: '123:legacy', chatId: '42', tagList: ['@alice', 'bob'] } } }));
+    vi.stubEnv('CLAUDE_CONFIG_DIR', configDir);
+    vi.stubEnv('OMC_TELEGRAM', '1');
+    const directory = mkdtempSync(join(tmpdir(), 'omc-action-runner-tags-'));
+    directories.push(directory);
+    httpsWrites.length = 0;
+    const notificationEnv = runnerEnvironment(context(directory, 'notification'));
+    const timestamp = new Date().toISOString();
+    // Both events reach the migrated config through notify(); only session-end carries the legacy tags (config.ts migrates them for every event).
+    await withEnv(notificationEnv, async () => {
+      const { notify } = await import('../../../notifications/index.js');
+      await notify('session-idle', { sessionId: 'fast-exit', projectPath: directory, timestamp });
+      await notify('session-end', { sessionId: 'fast-exit', projectPath: directory, durationMs: 1_000, timestamp });
+    });
+    const texts = httpsWrites.filter((write) => write.host === 'api.telegram.org').map((write) => JSON.parse(write.body).text as string);
+    expect(texts).toHaveLength(2);
+    expect(texts[0].startsWith('@alice @bob\n')).toBe(false);
+    expect(texts[1].startsWith('@alice @bob\n')).toBe(true);
+  });
+
   it('passes model-provider auth and gh auth context to spawn-next without forwarding ambient AFK settings', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'omc-action-runner-auth-'));
     directories.push(directory);
@@ -179,18 +314,21 @@ describe('SessionEnd action runner', () => {
 
     vi.stubEnv('OMC_DISCORD_WEBHOOK_URL', 'https://discord.com/api/webhooks/secret');
     vi.stubEnv('OMC_DISCORD', '1');
+    vi.stubEnv('OMC_SECRETS_HELPER', '1');
 
     await runSessionEndAction(context(directory, 'notification'), async () => undefined);
     const notificationEnvironment = childProcess.spawn.mock.calls[0][2].env as NodeJS.ProcessEnv;
     expect(notificationEnvironment).toMatchObject({
       OMC_DISCORD: '1',
       OMC_DISCORD_WEBHOOK_URL: 'https://discord.com/api/webhooks/secret',
+      OMC_SECRETS_HELPER: '1',
     });
 
     await runSessionEndAction(context(directory, 'foreground-cleanup'), async () => undefined);
     const cleanupEnvironment = childProcess.spawn.mock.calls[1][2].env as NodeJS.ProcessEnv;
     expect(cleanupEnvironment).not.toHaveProperty('OMC_DISCORD');
     expect(cleanupEnvironment).not.toHaveProperty('OMC_DISCORD_WEBHOOK_URL');
+    expect(cleanupEnvironment).not.toHaveProperty('OMC_SECRETS_HELPER');
   });
 
   it('uses original bounded OpenClaw routing instead of a recovering session ambient environment', async () => {
@@ -344,6 +482,48 @@ describe('SessionEnd action runner', () => {
       expect(childRoot).toBe(parentRoot);
     });
 
+    it('passes OMC_TEMP_CLEANUP through, because the foreground cleanup runs in this child and reads it', () => {
+      vi.stubEnv('OMC_TEMP_CLEANUP', 'clean');
+      vi.stubEnv('PATH', '/usr/bin');
+
+      const directory = mkdtempSync(join(tmpdir(), 'omc-action-runner-'));
+      directories.push(directory);
+
+      expect(runnerEnvironment(context(directory)).OMC_TEMP_CLEANUP).toBe('clean');
+    });
+
+    it('gives OMC_TEMP_CLEANUP to the foreground cleanup runner and to no other action', () => {
+      vi.stubEnv('OMC_TEMP_CLEANUP', 'clean');
+      vi.stubEnv('PATH', '/usr/bin');
+
+      const directory = mkdtempSync(join(tmpdir(), 'omc-action-runner-'));
+      directories.push(directory);
+
+      for (const name of ['callback', 'notification', 'openclaw', 'spawn-next'] as const) {
+        const ctx = context(directory, 'foreground-cleanup');
+        ctx.actionName = name;
+        ctx.action.payload = {};
+        expect(runnerEnvironment(ctx)).not.toHaveProperty('OMC_TEMP_CLEANUP');
+      }
+      expect(runnerEnvironment(context(directory, 'foreground-cleanup'))).toHaveProperty('OMC_TEMP_CLEANUP', 'clean');
+    });
+
+    it('gives OMC_ATTENTION to the foreground cleanup runner and to no other action', () => {
+      vi.stubEnv('OMC_ATTENTION', '1');
+      vi.stubEnv('PATH', '/usr/bin');
+
+      const directory = mkdtempSync(join(tmpdir(), 'omc-action-runner-'));
+      directories.push(directory);
+
+      for (const name of ['callback', 'notification', 'openclaw', 'spawn-next'] as const) {
+        const ctx = context(directory, 'foreground-cleanup');
+        ctx.actionName = name;
+        ctx.action.payload = {};
+        expect(runnerEnvironment(ctx)).not.toHaveProperty('OMC_ATTENTION');
+      }
+      expect(runnerEnvironment(context(directory, 'foreground-cleanup'))).toHaveProperty('OMC_ATTENTION', '1');
+    });
+
     it('drops unrelated env vars that are not in the allow-list', () => {
       vi.stubEnv('UNRELATED_VAR', 'should-not-pass');
       vi.stubEnv('PATH', '/usr/bin');
@@ -353,6 +533,42 @@ describe('SessionEnd action runner', () => {
       const env = runnerEnvironment(context(directory));
 
       expect(env.UNRELATED_VAR).toBeUndefined();
+    });
+
+    it('gives the notification action the chat adapter switch and its settings, and no other action', () => {
+      vi.stubEnv('OMC_NTFY', '1');
+      vi.stubEnv('OMC_NTFY_TOPIC', 'alerts');
+      vi.stubEnv('PATH', '/usr/bin');
+
+      const directory = mkdtempSync(join(tmpdir(), 'omc-action-runner-'));
+      directories.push(directory);
+
+      expect(runnerEnvironment(context(directory, 'notification'))).toMatchObject({ OMC_NTFY: '1', OMC_NTFY_TOPIC: 'alerts' });
+      expect(runnerEnvironment(context(directory, 'foreground-cleanup')).OMC_NTFY).toBeUndefined();
+      expect(runnerEnvironment(context(directory, 'foreground-cleanup')).OMC_NTFY_TOPIC).toBeUndefined();
+    });
+
+    it('forwards the presence switches and reading inputs to notification actions only', () => {
+      const keys = ['OMC_PRESENCE_GATE', 'OMC_PRESENCE_PROFILE_AWAY', 'TMUX'];
+      const saved = keys.map((key) => process.env[key]);
+      process.env.OMC_PRESENCE_GATE = '1';
+      process.env.OMC_PRESENCE_PROFILE_AWAY = 'tel';
+      process.env.TMUX = '/tmp/tmux-1000/default,1,0';
+      try {
+        const directory = '/tmp/omc-runner-presence';
+        const notification = runnerEnvironment({ ...context(directory), actionName: 'notification' });
+        expect(notification).toMatchObject({
+          OMC_PRESENCE_GATE: '1',
+          OMC_PRESENCE_PROFILE_AWAY: 'tel',
+          TMUX: '/tmp/tmux-1000/default,1,0',
+        });
+        expect(runnerEnvironment({ ...context(directory), actionName: 'spawn-next' })).not.toHaveProperty('OMC_PRESENCE_GATE');
+      } finally {
+        keys.forEach((key, index) => {
+          if (saved[index] === undefined) delete process.env[key];
+          else process.env[key] = saved[index];
+        });
+      }
     });
   });
 });

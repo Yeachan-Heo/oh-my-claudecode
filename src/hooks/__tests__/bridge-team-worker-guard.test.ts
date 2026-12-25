@@ -61,4 +61,42 @@ describe('team-worker pre-tool guardrails', () => {
     expect(result.continue).toBe(true);
     expect(result.reason).not.toBe('team-worker-bash-blocked');
   });
+
+  it('blocks tmux split commands in a Monitor command', async () => {
+    const result = await processHook('pre-tool-use', {
+      toolName: 'Monitor',
+      toolInput: { command: 'tmux split-window -h' },
+    });
+
+    expect(result.continue).toBe(false);
+    expect(result.reason).toBe('team-worker-bash-blocked');
+  });
+
+  it('blocks team spawn commands in a Monitor command', async () => {
+    const result = await processHook('pre-tool-use', {
+      toolName: 'Monitor',
+      toolInput: { command: 'omc team 3:executor "do work"' },
+    });
+
+    expect(result.continue).toBe(false);
+    expect(result.reason).toBe('team-worker-bash-blocked');
+  });
+
+  it('allows worker-safe team api commands in a Monitor command', async () => {
+    const result = await processHook('pre-tool-use', {
+      toolName: 'Monitor',
+      toolInput: { command: 'omc team api claim-task --input \'{"team_name":"demo-team","task_id":"1","worker":"worker-1"}\' --json' },
+    });
+
+    expect(result.reason).not.toBe('team-worker-bash-blocked');
+  });
+
+  it('lets a Monitor without a command through the worker guard', async () => {
+    const result = await processHook('pre-tool-use', {
+      toolName: 'Monitor',
+      toolInput: { description: 'watch the build' },
+    });
+
+    expect(result.reason).not.toBe('team-worker-bash-blocked');
+  });
 });

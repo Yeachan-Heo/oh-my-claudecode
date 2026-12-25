@@ -1,0 +1,343 @@
+/* global process, setTimeout, clearTimeout, URL */
+// Tests of the offload worker (scripts/provider/provider-offload.cjs): a task of the profile's offload.tasks table runs on a
+// tier of the profile against a fake provider on 127.0.0.1. A refused request never reaches the provider.
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { execFileSync, spawn } from 'node:child_process';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { fakeKeyFile, fakeProvider, makeTmp } from './_helpers.mjs';
+
+const SCRIPT = fileURLToPath(new URL('../../../scripts/provider/provider-offload.cjs', import.meta.url));
+const KEY = 'FAKE-KEY-OFFLOAD-0123456789';
+const SLOW = 60000;
+const MODELS = {
+  opus: { id: 'big-model' },
+  sonnet: { id: 'mid-model' },
+  haiku: { id: 'small-model' },
+};
+const TASKS = {
+  sum: { kind: 'summarize', model: 'haiku', maxFileBytes: 4096, maxResultChars: 4000 },
+  dig: { kind: 'digest', model: 'haiku' },
+  gen: { kind: 'generate', model: 'sonnet' },
+};
+
+const message = (text, input = 11, output = 2, stop = 'end_turn') => JSON.stringify({
+  id: 'msg_offload',
+  type: 'message',
+  role: 'assistant',
+  model: 'fixture',
+  content: [{ type: 'text', text }],
+  stop_reason: stop,
+  stop_sequence: null,
+  usage: { input_tokens: input, output_tokens: output },
+});
+
+describe.skipIf(process.platform === 'win32')('offload worker (provider-offload.cjs)', () => {
+  let tmp;
+  let counter = 0;
+  const providers = [];
+
+  beforeAll(() => {
+    tmp = makeTmp('provider-offload-');
+  });
+  afterEach(async () => {
+    while (providers.length) await providers.pop().close();
+  });
+  afterAll(() => {
+    tmp.cleanup();
+  });
+
+  // A project directory, a profile file whose provider is the fake, and the scenario the fake answers with.
+  async function setup({ answers = [{ status: 200, body: message('fake summary') }], models = MODELS, tasks = TASKS } = {}) {
+    counter++;
+    const dir = join(tmp.dir, `case-${counter}`);
+    const project = join(dir, 'project');
+    mkdirSync(project, { recursive: true });
+    mkdirSync(join(dir, 'home'), { recursive: true });
+    const provider = await fakeProvider(answers);
+    providers.push(provider);
+    const keyFile = fakeKeyFile(dir, KEY);
+    const file = join(dir, 'providers.jsonc');
+    const doc = {
+      defaultProfile: 'acme',
+      profiles: {
+        acme: { baseUrl: provider.url, apiKey: { file: keyFile }, stateDir: join(dir, 'state'), models, offload: { tasks } },
+      },
+    };
+    writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    const env = { PATH: process.env.PATH, HOME: join(dir, 'home'), OMC_PROVIDER_PROFILES_FILE: file };
+    return { project, env, provider, stateDir: join(dir, 'state') };
+  }
+
+  // One call of the worker: the request on stdin, the project as the working directory; the answer is the last stdout line.
+  function run(ctx, request, onSpawn = () => {}) {
+    return new Promise((done) => {
+      const child = spawn(process.execPath, [SCRIPT], { cwd: ctx.project, env: ctx.env, stdio: ['pipe', 'pipe', 'pipe'] });
+      onSpawn(child.pid);
+      let out = '';
+      let err = '';
+      child.stdout.on('data', (chunk) => { out += chunk; });
+      child.stderr.on('data', (chunk) => { err += chunk; });
+      child.stdin.on('error', () => {});
+      const timer = setTimeout(() => child.kill('SIGKILL'), 90000);
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        const line = out.trim().split('\n').pop() ?? '';
+        let answer = null;
+        try {
+          answer = JSON.parse(line);
+        } catch {
+          answer = null;
+        }
+        done({ code, answer, out, err });
+      });
+      child.stdin.end(JSON.stringify(request));
+    });
+  }
+
+  it('summarize sends the head of a 10 KB file, cuts the rest, and logs one ledger row without text', async () => {
+    const ctx = await setup();
+    writeFileSync(join(ctx.project, 'big.txt'), `HEAD-MARK\n${'a'.repeat(10000)}\nTAIL-MARK\n`);
+    const { code, answer } = await run(ctx, { task: 'sum', text: 'what is it?', files: ['big.txt'] });
+    expect(code).toBe(0);
+    expect(answer).toMatchObject({ ok: true, kind: 'summarize', text: 'fake summary', usage: { input: 11, output: 2 } });
+    expect(ctx.provider.requests).toHaveLength(1);
+    const sent = ctx.provider.requests[0];
+    expect(sent.headers.authorization).toBe(`Bearer ${KEY}`);
+    expect(JSON.parse(sent.body).model).toBe('small-model');
+    expect(sent.body).toContain('HEAD-MARK');
+    expect(sent.body).not.toContain('TAIL-MARK');
+    expect(sent.body).toContain('bytes cut');
+    const ledger = readFileSync(join(ctx.stateDir, 'offload', 'ledger.jsonl'), 'utf8').trim().split('\n');
+    expect(ledger).toHaveLength(1);
+    expect(JSON.parse(ledger[0])).toMatchObject({ task: 'sum', kind: 'summarize', tier: 'haiku', input_tokens: 11, output_tokens: 2 });
+    expect(ledger[0]).not.toContain('HEAD-MARK');
+  }, SLOW);
+
+  it('digest sends the log file to the model', async () => {
+    const ctx = await setup();
+    writeFileSync(join(ctx.project, 'build.log'), 'src/a.ts(3,1): error TS2304: Cannot find name "x".\n');
+    const { code, answer } = await run(ctx, { task: 'dig', text: 'which errors?', files: ['build.log'] });
+    expect(code).toBe(0);
+    expect(answer.kind).toBe('digest');
+    expect(ctx.provider.requests[0].body).toContain('TS2304');
+  }, SLOW);
+
+  it('generate writes the answer atomically and reports the path and the line count', async () => {
+    const ctx = await setup({ answers: [{ status: 200, body: message('alpha\nbeta\n', 20, 5) }] });
+    writeFileSync(join(ctx.project, 'tpl.txt'), 'TEMPLATE-LINE\n');
+    const { code, answer } = await run(ctx, { task: 'gen', text: 'a two-line file', files: ['tpl.txt'], target: 'out.txt' });
+    expect(code).toBe(0);
+    expect(answer).toMatchObject({ ok: true, kind: 'generate', text: 'wrote out.txt (2 lines)', usage: { input: 20, output: 5 } });
+    expect(readFileSync(join(ctx.project, 'out.txt'), 'utf8')).toBe('alpha\nbeta\n');
+    expect(readdirSync(ctx.project).filter((name) => name.endsWith('.tmp'))).toEqual([]);
+    expect(JSON.parse(ctx.provider.requests[0].body).model).toBe('mid-model');
+    expect(ctx.provider.requests[0].body).toContain('TEMPLATE-LINE');
+  }, SLOW);
+
+  it('generate without a template is refused before any provider call and writes no file', async () => {
+    const ctx = await setup();
+    const { code, answer } = await run(ctx, { task: 'gen', text: 'spec', target: 'out.txt' });
+    expect(code).toBe(2);
+    expect(answer.ok).toBe(false);
+    expect(ctx.provider.requests).toHaveLength(0);
+    expect(existsSync(join(ctx.project, 'out.txt'))).toBe(false);
+  }, SLOW);
+
+  it('refuses a target inside .git or outside the project, with no provider call', async () => {
+    const ctx = await setup();
+    writeFileSync(join(ctx.project, 'tpl.txt'), 'x\n');
+    mkdirSync(join(ctx.project, '.git', 'hooks'), { recursive: true });
+    for (const target of ['.git/hooks/x', '../escape.txt']) {
+      const { code, answer } = await run(ctx, { task: 'gen', text: 'spec', files: ['tpl.txt'], target });
+      expect(code, target).toBe(2);
+      expect(answer.ok, target).toBe(false);
+    }
+    expect(ctx.provider.requests).toHaveLength(0);
+    expect(existsSync(join(ctx.project, '..', 'escape.txt'))).toBe(false);
+  }, SLOW);
+
+  it('refuses a file outside the project and a key file, with no provider call', async () => {
+    const ctx = await setup();
+    writeFileSync(join(ctx.project, '..', 'outside.txt'), 'outside\n');
+    writeFileSync(join(ctx.project, '.env'), 'SECRET=1\n');
+    for (const file of ['../outside.txt', '.env']) {
+      const { code, answer } = await run(ctx, { task: 'sum', text: 'q', files: [file] });
+      expect(code, file).toBe(2);
+      expect(answer.ok, file).toBe(false);
+    }
+    expect(ctx.provider.requests).toHaveLength(0);
+  }, SLOW);
+
+  it('refuses a symlink that leads out of the project, as a read file or as the target directory, with no provider call', async () => {
+    const ctx = await setup({ answers: [{ status: 200, body: message('x') }] });
+    const outside = join(ctx.project, '..', 'outside-dir');
+    mkdirSync(outside, { recursive: true });
+    writeFileSync(join(outside, 'secret.txt'), 'S\n');
+    symlinkSync(outside, join(ctx.project, 'link'));
+    writeFileSync(join(ctx.project, 'tpl.txt'), 'x\n');
+    const read = await run(ctx, { task: 'sum', text: 'q', files: ['link/secret.txt'] });
+    expect(read.code).toBe(2);
+    expect(read.answer.ok).toBe(false);
+    const write = await run(ctx, { task: 'gen', text: 'spec', files: ['tpl.txt'], target: 'link/out.txt' });
+    expect(write.code).toBe(2);
+    expect(write.answer.ok).toBe(false);
+    expect(existsSync(join(outside, 'out.txt'))).toBe(false);
+    expect(ctx.provider.requests).toHaveLength(0);
+  }, SLOW);
+
+  it('refuses the .claude and .omc components and the key file names, with no provider call', async () => {
+    const ctx = await setup();
+    for (const name of ['.claude/x.txt', '.omc/x.txt', 'id_rsa', 'key.pem']) {
+      mkdirSync(dirname(join(ctx.project, name)), { recursive: true });
+      writeFileSync(join(ctx.project, name), 'k\n');
+      const { code, answer } = await run(ctx, { task: 'sum', text: 'q', files: [name] });
+      expect(code, name).toBe(2);
+      expect(answer.ok, name).toBe(false);
+    }
+    expect(ctx.provider.requests).toHaveLength(0);
+  }, SLOW);
+
+  it('refuses a file that is not a regular file (a FIFO) instead of waiting on it', async () => {
+    const ctx = await setup();
+    execFileSync('mkfifo', [join(ctx.project, 'pipe.log')]);
+    const { code, answer } = await run(ctx, { task: 'sum', text: 'q', files: ['pipe.log'] });
+    expect(code).toBe(2);
+    expect(answer.error).toContain('not a regular file');
+    expect(ctx.provider.requests).toHaveLength(0);
+  }, SLOW);
+
+  it('generate does not write through a symlink planted at the old predictable temporary name', async () => {
+    const ctx = await setup({ answers: [{ status: 200, body: message('fresh\n', 3, 1) }] });
+    writeFileSync(join(ctx.project, 'tpl.txt'), 'x\n');
+    const outside = join(ctx.project, '..', 'kept.txt');
+    writeFileSync(outside, 'KEEP\n');
+    const { code } = await run(ctx, { task: 'gen', text: 'spec', files: ['tpl.txt'], target: 'out.txt' }, (pid) => {
+      symlinkSync(outside, join(ctx.project, `out.txt.${pid}.tmp`));
+    });
+    expect(code).toBe(0);
+    expect(readFileSync(outside, 'utf8')).toBe('KEEP\n');
+    expect(readFileSync(join(ctx.project, 'out.txt'), 'utf8')).toBe('fresh\n');
+  }, SLOW);
+
+  it('a large file is cut in the answer and its size counts the bytes that were not read', async () => {
+    const ctx = await setup();
+    writeFileSync(join(ctx.project, 'huge.log'), 'a'.repeat(3 * 1024 * 1024));
+    const { code } = await run(ctx, { task: 'sum', text: 'q', files: ['huge.log'] });
+    expect(code).toBe(0);
+    expect(ctx.provider.requests[0].body).toContain(`[${3 * 1024 * 1024 - 4096} bytes cut]`);
+  }, SLOW);
+
+  it('names the field of a tier the profile does not define, without the key', async () => {
+    const ctx = await setup({ models: { opus: MODELS.opus, sonnet: MODELS.sonnet } });
+    writeFileSync(join(ctx.project, 'notes.txt'), 'n\n');
+    const { code, answer } = await run(ctx, { task: 'sum', text: 'q', files: ['notes.txt'] });
+    expect(code).toBe(2);
+    expect(answer.error).toContain('offload.tasks.sum.model');
+    expect(answer.error).not.toContain(KEY);
+    expect(ctx.provider.requests).toHaveLength(0);
+  }, SLOW);
+
+  it('refuses a task whose tier uses wireApi kiro, with no provider call', async () => {
+    // opus and sonnet translate too: a profile translates all of its tiers or none (profile.cjs requireFields), so only then it loads.
+    const models = {
+      opus: { id: 'big-model', wireApi: 'chat-completions' },
+      sonnet: { id: 'mid-model', wireApi: 'chat-completions' },
+      haiku: { id: 'small-model', wireApi: 'kiro' },
+    };
+    const ctx = await setup({ models });
+    ctx.env.OMC_KIRO = '1';
+    writeFileSync(join(ctx.project, 'notes.txt'), 'n\n');
+    const { code, answer } = await run(ctx, { task: 'sum', text: 'q', files: ['notes.txt'] });
+    expect(code).toBe(2);
+    expect(answer.error).toContain('offload does not run on a Kiro tier');
+    expect(answer.error).not.toContain(KEY);
+    expect(ctx.provider.requests).toHaveLength(0);
+  }, SLOW);
+
+  it('refuses an unknown task name with no provider call', async () => {
+    const ctx = await setup();
+    const { code, answer } = await run(ctx, { task: 'nope', text: 'q', files: [] });
+    expect(code).toBe(2);
+    expect(answer.error).toContain('nope');
+    expect(ctx.provider.requests).toHaveLength(0);
+  }, SLOW);
+
+  it('a provider error is exit 1, names the status and carries no key', async () => {
+    const ctx = await setup({
+      answers: [{ status: 401, body: '{"error":{"type":"authentication_error","message":"invalid key"}}' }],
+    });
+    writeFileSync(join(ctx.project, 'notes.txt'), 'n\n');
+    const { code, answer } = await run(ctx, { task: 'sum', text: 'q', files: ['notes.txt'] });
+    expect(code).toBe(1);
+    expect(answer.ok).toBe(false);
+    expect(answer.error).toContain('401');
+    expect(answer.error).not.toContain(KEY);
+  }, SLOW);
+
+  it('generate writes nothing when the answer was cut at the token limit, and logs the cost', async () => {
+    const ctx = await setup({ answers: [{ status: 200, body: message('half', 5, 8192, 'max_tokens') }] });
+    writeFileSync(join(ctx.project, 'tpl.txt'), 'x\n');
+    const { code, answer } = await run(ctx, { task: 'gen', text: 'spec', files: ['tpl.txt'], target: 'out.txt' });
+    expect(code).toBe(1);
+    expect(answer).toMatchObject({ ok: false, usage: { input: 5, output: 8192 } });
+    expect(existsSync(join(ctx.project, 'out.txt'))).toBe(false);
+    const ledger = readFileSync(join(ctx.stateDir, 'offload', 'ledger.jsonl'), 'utf8').trim().split('\n');
+    expect(JSON.parse(ledger[0])).toMatchObject({ task: 'gen', input_tokens: 5, output_tokens: 8192 });
+  }, SLOW);
+
+  it('generate keeps an existing target when the answer is empty or refused, and logs the cost', async () => {
+    for (const [label, body] of [['empty', message('  \n', 4, 1)], ['refused', message('partial', 4, 1, 'refusal')]]) {
+      const ctx = await setup({ answers: [{ status: 200, body }] });
+      writeFileSync(join(ctx.project, 'tpl.txt'), 'x\n');
+      writeFileSync(join(ctx.project, 'out.txt'), 'KEEP\n');
+      const { code, answer } = await run(ctx, { task: 'gen', text: 'spec', files: ['tpl.txt'], target: 'out.txt' });
+      expect(code, label).toBe(1);
+      expect(answer.ok, label).toBe(false);
+      expect(readFileSync(join(ctx.project, 'out.txt'), 'utf8'), label).toBe('KEEP\n');
+      expect(readFileSync(join(ctx.stateDir, 'offload', 'ledger.jsonl'), 'utf8'), label).toContain('"output_tokens":1');
+    }
+  }, SLOW);
+
+  it('generate keeps the mode of an existing target', async () => {
+    const ctx = await setup({ answers: [{ status: 200, body: message('new\n', 3, 1) }] });
+    writeFileSync(join(ctx.project, 'tpl.txt'), 'x\n');
+    writeFileSync(join(ctx.project, 'run.sh'), 'old\n');
+    chmodSync(join(ctx.project, 'run.sh'), 0o755);
+    const { code } = await run(ctx, { task: 'gen', text: 'spec', files: ['tpl.txt'], target: 'run.sh' });
+    expect(code).toBe(0);
+    expect(readFileSync(join(ctx.project, 'run.sh'), 'utf8')).toBe('new\n');
+    expect(statSync(join(ctx.project, 'run.sh')).mode & 0o777).toBe(0o755);
+  }, SLOW);
+
+  it('generate replaces a link at the target name and leaves the file it pointed to untouched', async () => {
+    const ctx = await setup({ answers: [{ status: 200, body: message('fresh\n', 3, 1) }] });
+    writeFileSync(join(ctx.project, 'tpl.txt'), 'x\n');
+    const outside = join(ctx.project, '..', 'kept.txt');
+    writeFileSync(outside, 'KEEP\n');
+    symlinkSync(outside, join(ctx.project, 'out.txt'));
+    const { code } = await run(ctx, { task: 'gen', text: 'spec', files: ['tpl.txt'], target: 'out.txt' });
+    expect(code).toBe(0);
+    expect(readFileSync(outside, 'utf8')).toBe('KEEP\n');
+    expect(lstatSync(join(ctx.project, 'out.txt')).isSymbolicLink()).toBe(false);
+    expect(readFileSync(join(ctx.project, 'out.txt'), 'utf8')).toBe('fresh\n');
+  }, SLOW);
+
+  it('refuses a target whose directory or name is a forbidden component or key name in any case, or behind a link, with no provider call', async () => {
+    const ctx = await setup();
+    writeFileSync(join(ctx.project, 'tpl.txt'), 'x\n');
+    mkdirSync(join(ctx.project, '.claude'), { recursive: true });
+    mkdirSync(join(ctx.project, '.Claude'), { recursive: true });
+    mkdirSync(join(ctx.project, '.GIT'), { recursive: true });
+    symlinkSync(join(ctx.project, '.claude'), join(ctx.project, 'cfg'));
+    for (const target of ['.Claude/settings.local.json', '.GIT/config', '.ENV', 'cfg/settings.json']) {
+      const { code, answer } = await run(ctx, { task: 'gen', text: 'spec', files: ['tpl.txt'], target });
+      expect(code, target).toBe(2);
+      expect(answer.ok, target).toBe(false);
+    }
+    expect(existsSync(join(ctx.project, '.claude', 'settings.json'))).toBe(false);
+    expect(existsSync(join(ctx.project, '.ENV'))).toBe(false);
+    expect(ctx.provider.requests).toHaveLength(0);
+  }, SLOW);
+});
