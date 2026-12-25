@@ -18,7 +18,7 @@ const STATE_ROOT_URL = pathToFileURL(join(REPO, 'scripts', 'lib', 'state-root.mj
 const STATE_ROOT_CJS = join(REPO, 'scripts', 'lib', 'state-root.cjs');
 const TEMPLATE_STATE_ROOT_URL = pathToFileURL(join(REPO, 'scripts', 'lib', 'state-root.mjs')).href;
 const PRE_TOOL_ENFORCER = join(REPO, 'scripts', 'pre-tool-enforcer.mjs');
-const RESOLVE_URL = pathToFileURL(join(REPO, 'scripts', 'jev-resolve.mjs')).href;
+const RESOLVER_URL = pathToFileURL(join(REPO, 'src', 'hooks', 'jev', 'resolver.ts')).href;
 const POOL_URL = pathToFileURL(join(REPO, 'scripts', 'lib', 'jev-pool.mjs')).href;
 const TASK_LIST_URL = pathToFileURL(join(REPO, 'scripts', 'lib', 'jev-task-list.mjs')).href;
 const DELIVERY_URL = pathToFileURL(join(REPO, 'scripts', 'lib', 'jev-delivery-guard.mjs')).href;
@@ -55,7 +55,7 @@ function runChild(script: string, env: NodeJS.ProcessEnv = {}, commonJs = false)
 }
 
 /** The settings of jev-breaker.mjs for one state directory, as breakerSettings() builds them, with the request limit on. */
-const settingsOf = (stateDir: string): string => `{ breaker: true, maxRpm: 10, base: ${J(stateDir)}, dir: ${J(stateDir)} }`;
+const settingsOf = (stateDir: string): string => `{ breaker: true, maxRpm: 10, base: ${J(stateDir)}, dir: ${J(stateDir)}, timeoutLow: false }`;
 
 /** The directory name of state-root.mjs for a workspace without a readable identifier (the path hash). */
 const pathIdentity = (root: string): string =>
@@ -74,7 +74,7 @@ describe('jev-breaker: the per-minute request file at a named pipe', () => {
     const run = runChild(
       `const lib = await import(${J(BREAKER_URL)});\n` +
         `const settings = ${settingsOf(dir)};\n` +
-        `const slot = lib.reserveRequest(settings, 'session-routing', ${NOW});\n` +
+        `const slot = lib.reserveRequest(settings, 'compaction', ${NOW});\n` +
         `process.stdout.write(JSON.stringify({ slot, granted: lib.grantedThisMinute(settings, ${NOW}) }));`,
     );
     expect(run.status, `the reservation returns (an append that waits for a reader never ends): ${run.detail}`).toBe(0);
@@ -88,7 +88,7 @@ describe('jev-breaker: the per-minute request file at a named pipe', () => {
     const run = runChild(
       `const lib = await import(${J(BREAKER_URL)});\n` +
         `const settings = ${settingsOf(dir)};\n` +
-        `process.stdout.write(JSON.stringify({ slot: lib.reserveRequest(settings, 'session-routing', ${NOW}), granted: lib.grantedThisMinute(settings, ${NOW}) }));`,
+        `process.stdout.write(JSON.stringify({ slot: lib.reserveRequest(settings, 'compaction', ${NOW}), granted: lib.grantedThisMinute(settings, ${NOW}) }));`,
     );
     expect(run.status, `the reservation returns: ${run.detail}`).toBe(0);
     expect(JSON.parse(run.stdout)).toEqual({ slot: { ok: true, priority: 'medium', count: 1, threshold: 9, limit: 10 }, granted: 1 });
@@ -102,7 +102,7 @@ describe('jev-breaker: the no-response files at a named pipe', () => {
     const run = runChild(
       `const lib = await import(${J(BREAKER_URL)});\n` +
         `const settings = ${settingsOf(dir)};\n` +
-        `const opened = lib.recordFailure(settings, { reason: 'no-response', opens: false }, ${NOW});\n` +
+        `const opened = lib.recordFailure(settings, { reason: 'no-response', opens: false }, ${NOW}, 'compaction');\n` +
         `process.stdout.write(JSON.stringify({ opened: opened ?? null, open: lib.readBreaker(settings, ${NOW}) ?? null }));`,
     );
     expect(run.status, `the record returns (an append that waits for a reader never ends): ${run.detail}`).toBe(0);
@@ -116,7 +116,7 @@ describe('jev-breaker: the no-response files at a named pipe', () => {
     const run = runChild(
       `const lib = await import(${J(BREAKER_URL)});\n` +
         `const settings = ${settingsOf(dir)};\n` +
-        `const opened = lib.recordFailure(settings, { reason: 'no-response', opens: false }, ${NOW});\n` +
+        `const opened = lib.recordFailure(settings, { reason: 'no-response', opens: false }, ${NOW}, 'compaction');\n` +
         `process.stdout.write(JSON.stringify({ opened: opened ?? null }));`,
     );
     expect(run.status, `the count returns (a read that waits for a writer never ends): ${run.detail}`).toBe(0);
@@ -133,7 +133,7 @@ describe('jev-breaker: the breaker file at a named pipe', () => {
       `const lib = await import(${J(BREAKER_URL)});\n` +
         `const settings = ${settingsOf(dir)};\n` +
         `const open = lib.readBreaker(settings, ${NOW}) ?? null;\n` +
-        `process.stdout.write(JSON.stringify({ open, admitted: lib.admitRequest(settings, 'session-routing', ${NOW}) }));`,
+        `process.stdout.write(JSON.stringify({ open, admitted: lib.admitRequest(settings, 'compaction', ${NOW}) }));`,
     );
     expect(run.status, `the breaker is read (a read that waits for a writer never ends): ${run.detail}`).toBe(0);
     expect(JSON.parse(run.stdout)).toEqual({ open: null, admitted: { granted: 1 } });
@@ -157,9 +157,9 @@ describe('jev-breaker: the breaker lock at a named pipe or a directory', () => {
         `const lib = await import(${J(BREAKER_URL)});\n` +
         `const now = Date.now();\n` +
         `const lock = ${J(join(dir, 'breaker.json.lock'))};\n` +
-        `const settings = { breaker: true, maxRpm: 10, base: ${J(dir)}, dir: ${J(dir)}, hookDeadline: now + 700, settleMs: 0 };\n` +
+        `const settings = { breaker: true, maxRpm: 10, base: ${J(dir)}, dir: ${J(dir)}, timeoutLow: false, hookDeadline: now + 700, settleMs: 0 };\n` +
         `cp.execFileSync('mkfifo', [lock]);\n` +
-        `const opened = lib.recordFailure(settings, { reason: 'timeout', opens: true, seconds: 60 }, now) ?? null;\n` +
+        `const opened = lib.recordFailure(settings, { reason: 'timeout', opens: true, seconds: 60 }, now, 'compaction') ?? null;\n` +
         `process.stdout.write(JSON.stringify({ opened, lockLeft: fs.existsSync(lock) }));`,
     );
     expect(run.status, `the call returns: ${run.detail}`).toBe(0);
@@ -175,9 +175,9 @@ describe('jev-breaker: the breaker lock at a named pipe or a directory', () => {
         `const lib = await import(${J(BREAKER_URL)});\n` +
         `const now = Date.now();\n` +
         `const lock = ${J(join(dir, 'breaker.json.lock'))};\n` +
-        `const settings = { breaker: true, maxRpm: 10, base: ${J(dir)}, dir: ${J(dir)}, hookDeadline: now + 700, settleMs: 0 };\n` +
+        `const settings = { breaker: true, maxRpm: 10, base: ${J(dir)}, dir: ${J(dir)}, timeoutLow: false, hookDeadline: now + 700, settleMs: 0 };\n` +
         `fs.mkdirSync(lock);\n` +
-        `const opened = lib.recordFailure(settings, { reason: 'timeout', opens: true, seconds: 60 }, now) ?? null;\n` +
+        `const opened = lib.recordFailure(settings, { reason: 'timeout', opens: true, seconds: 60 }, now, 'compaction') ?? null;\n` +
         `process.stdout.write(JSON.stringify({ opened, lockLeft: fs.existsSync(lock) }));`,
     );
     expect(run.status, `the call returns: ${run.detail}`).toBe(0);
@@ -195,9 +195,9 @@ describe('jev-breaker: the breaker lock at a named pipe or a directory', () => {
         `const lib = await import(${J(BREAKER_URL)});\n` +
         `const now = Date.now();\n` +
         `const lock = ${J(join(dir, 'breaker.json.lock'))};\n` +
-        `const settings = { breaker: true, maxRpm: 10, base: ${J(dir)}, dir: ${J(dir)}, hookDeadline: now + 700, settleMs: 0 };\n` +
+        `const settings = { breaker: true, maxRpm: 10, base: ${J(dir)}, dir: ${J(dir)}, timeoutLow: false, hookDeadline: now + 700, settleMs: 0 };\n` +
         `fs.symlinkSync(${J(target)}, lock);\n` +
-        `const opened = lib.recordFailure(settings, { reason: 'timeout', opens: true, seconds: 60 }, now) ?? null;\n` +
+        `const opened = lib.recordFailure(settings, { reason: 'timeout', opens: true, seconds: 60 }, now, 'compaction') ?? null;\n` +
         `process.stdout.write(JSON.stringify({ opened, lockLeft: fs.lstatSync(lock, { throwIfNoEntry: false }) !== undefined, targetExists: fs.existsSync(${J(target)}) }));`,
     );
     expect(run.status, `the call returns: ${run.detail}`).toBe(0);
@@ -223,9 +223,9 @@ describe('jev-breaker: the breaker lock at a named pipe or a directory', () => {
         `const lib = await import(${J(BREAKER_URL)});\n` +
         `const now = Date.now();\n` +
         `const lock = ${J(join(dir, 'breaker.json.lock'))};\n` +
-        `const settings = { breaker: true, maxRpm: 10, base: ${J(dir)}, dir: ${J(dir)}, hookDeadline: now + 700, settleMs: 0 };\n` +
+        `const settings = { breaker: true, maxRpm: 10, base: ${J(dir)}, dir: ${J(dir)}, timeoutLow: false, hookDeadline: now + 700, settleMs: 0 };\n` +
         `fs.symlinkSync('/dev/null', lock);\n` +
-        `const opened = lib.recordFailure(settings, { reason: 'timeout', opens: true, seconds: 60 }, now) ?? null;\n` +
+        `const opened = lib.recordFailure(settings, { reason: 'timeout', opens: true, seconds: 60 }, now, 'compaction') ?? null;\n` +
         `process.stdout.write(JSON.stringify({ opened, lockLeft: fs.existsSync(lock) || fs.lstatSync(lock, { throwIfNoEntry: false }) !== undefined }));`,
     );
     expect(run.status, `the call returns: ${run.detail}`).toBe(0);
@@ -240,9 +240,9 @@ describe('jev-breaker: the breaker lock at a named pipe or a directory', () => {
         `const lib = await import(${J(BREAKER_URL)});\n` +
         `const now = Date.now();\n` +
         `const lock = ${J(join(dir, 'breaker.json.lock'))};\n` +
-        `const settings = { breaker: true, maxRpm: 10, base: ${J(dir)}, dir: ${J(dir)}, hookDeadline: now + 700, settleMs: 0 };\n` +
+        `const settings = { breaker: true, maxRpm: 10, base: ${J(dir)}, dir: ${J(dir)}, timeoutLow: false, hookDeadline: now + 700, settleMs: 0 };\n` +
         `fs.writeFileSync(lock, JSON.stringify({ token: 'other', ts: now + 300 }), 'utf8');\n` +
-        `const opened = lib.recordFailure(settings, { reason: 'timeout', opens: true, seconds: 60 }, now) ?? null;\n` +
+        `const opened = lib.recordFailure(settings, { reason: 'timeout', opens: true, seconds: 60 }, now, 'compaction') ?? null;\n` +
         `process.stdout.write(JSON.stringify({ opened, token: JSON.parse(fs.readFileSync(lock, 'utf8')).token }));`,
     );
     expect(run.status, `the call returns: ${run.detail}`).toBe(0);
@@ -264,11 +264,11 @@ describe('jev-breaker: an unreadable regular lock is judged by its mtime', () =>
     `const lib = await import(${J(BREAKER_URL)});\n` +
     `const now = Date.now();\n` +
     `const lock = ${J(join(dir, 'breaker.json.lock'))};\n` +
-    `const settings = { breaker: true, maxRpm: 10, base: ${J(dir)}, dir: ${J(dir)}, hookDeadline: now + 700, settleMs: 0 };\n` +
+    `const settings = { breaker: true, maxRpm: 10, base: ${J(dir)}, dir: ${J(dir)}, timeoutLow: false, hookDeadline: now + 700, settleMs: 0 };\n` +
     `fs.writeFileSync(lock, 'not a token', 'utf8');\n` +
     `const at = new Date(now - ${ageMs});\n` +
     `fs.utimesSync(lock, at, at);\n` +
-    `const opened = lib.recordFailure(settings, { reason: 'timeout', opens: true, seconds: 60 }, now) ?? null;\n` +
+    `const opened = lib.recordFailure(settings, { reason: 'timeout', opens: true, seconds: 60 }, now, 'compaction') ?? null;\n` +
     `process.stdout.write(JSON.stringify({ opened: opened?.reason ?? null, lockLeft: fs.lstatSync(lock, { throwIfNoEntry: false }) !== undefined, breakerWritten: fs.existsSync(${J(join(dir, 'breaker.json'))}) }));`;
 
   it.skipIf(process.platform === 'win32')('an unreadable regular lock (EACCES) that is stale is removed, and the breaker opens', () => {
@@ -665,14 +665,14 @@ describe('hook and resolver log lines at a named pipe', () => {
     return { status: run.status, detail: run.error?.message ?? run.stderr };
   }
 
-  /** One judgment of the script resolver whose request fails: the judgment is degraded, and its shadow line is written. */
+  /** One resolver judgment whose request fails: the judgment is degraded, and its shadow line is written. The resolver is TypeScript: the child loads tsx by name, from the repository root that is its working directory. */
   function runResolver(): { status: number | null; stdout: string; detail: string } {
     const script =
-      `const { resolveRequest } = await import(${J(RESOLVE_URL)});\n` +
+      `const { resolveJudgment } = await import(${J(RESOLVER_URL)});\n` +
       `const failing = async () => ({ ok: false, status: 503, json: async () => ({}) });\n` +
-      `const result = await resolveRequest({ point: 'model-routing', state: { prompt: 'hi' }, questions: { route: { type: 'choice', criteria: { haiku: 'simple', sonnet: 'standard', opus: 'complex' } } }, heuristic: 'sonnet' }, process.env, failing);\n` +
+      `const result = await resolveJudgment({ point: 'model-routing', state: { prompt: 'hi' }, questions: { route: { type: 'choice', criteria: { haiku: 'simple', sonnet: 'standard', opus: 'complex' } } }, twin: () => 'sonnet', fetchFn: failing });\n` +
       `process.stdout.write(JSON.stringify({ mode: result.mode }));`;
-    const run = spawnSync(process.execPath, ['--input-type=module', '--eval', script], {
+    const run = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '--eval', script], {
       cwd: REPO,
       encoding: 'utf8',
       env: { PATH: process.env.PATH ?? '', HOME: dir, OMC_JEV: 'model-routing', OMC_JEV_LOG_DIR: dir, TYPESAFE_API_KEY: 'test-key' },

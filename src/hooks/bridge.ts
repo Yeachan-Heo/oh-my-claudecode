@@ -58,6 +58,11 @@ import {
   isRetiredWorkflowSlashInvocation,
 } from "./keyword-detector/index.js";
 import {
+  recordIntentShadow,
+  recordSkillTriggerShadow,
+} from "./keyword-detector/jev-shadow.js";
+import { recordTaskSizeShadow } from "./task-size-detector/jev-shadow.js";
+import {
   processOrchestratorPreTool,
   processOrchestratorPostTool,
 } from "./omc-orchestrator/index.js";
@@ -131,6 +136,7 @@ import type { StopContext } from "./todo-continuation/index.js";
 // Security: wrap untrusted file content to prevent prompt injection
 import { wrapUntrustedFileContent } from "../agents/prompt-helpers.js";
 import { isOffRecordEgress, offRecordMarkedSync } from "../../scripts/lib/off-record-gate.mjs";
+import { setJudgmentSessionId } from "./jev/resolver.js";
 import {
   isHookShadowEnabled,
   runShadowObservation,
@@ -1888,6 +1894,10 @@ async function processKeywordDetector(input: HookInput): Promise<HookOutput> {
   const taskSizeConfig = config.taskSizeDetection ?? {};
   const promptPrerequisiteConfig = getPromptPrerequisiteConfig(config);
 
+  // Record task-size judgment (Jev active/shadow/off); use Jev result if active
+  const taskSizeJudgment = await recordTaskSizeShadow(cleanedText).catch(() => undefined);
+  const jevTaskSizeResult = taskSizeJudgment?.mode === 'active' ? taskSizeJudgment.answer : undefined;
+
   // Get all keywords with optional task-size filtering (issue #790)
   const sizeCheckResult = getAllKeywordsWithSizeCheck(cleanedText, {
     enabled: taskSizeConfig.enabled !== false,
@@ -1895,6 +1905,7 @@ async function processKeywordDetector(input: HookInput): Promise<HookOutput> {
     largeWordLimit: taskSizeConfig.largeWordLimit ?? 200,
     suppressHeavyModesForSmallTasks:
       taskSizeConfig.suppressHeavyModesForSmallTasks !== false,
+    jevTaskSizeResult,
   });
 
   // Apply ralplan-first gate BEFORE task-size suppression (issue #997).
@@ -1965,6 +1976,12 @@ async function processKeywordDetector(input: HookInput): Promise<HookOutput> {
       );
     }
   }
+
+  // Jev shadow points (issue #3669): record skill-trigger and intent
+  // comparisons for later eval (task-size already recorded above).
+  // Fire-and-forget for shadow/off mode; awaited for active mode.
+  void recordSkillTriggerShadow(cleanedText).catch(() => {});
+  void recordIntentShadow(cleanedText).catch(() => {});
 
   const promptPrerequisiteParse = parsePromptPrerequisiteSections(promptText, promptPrerequisiteConfig);
   const executionKeywords = fullKeywords.filter((keywordType) =>
@@ -3489,6 +3506,7 @@ async function processHookImpl(
 
   // Normalize snake_case fields from Claude Code to camelCase
   const input = normalizeHookInput(rawInput, hookType) as HookInput;
+  setJudgmentSessionId(input.sessionId);
 
   try {
     switch (hookType) {

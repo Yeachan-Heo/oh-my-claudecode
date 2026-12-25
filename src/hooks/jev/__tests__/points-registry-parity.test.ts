@@ -2,7 +2,9 @@
  * Parity of the judgment-point registry (scripts/lib/jev-points.mjs) with the
  * definitions that exist in the code today.
  *
- * Script constants (scripts/*.mjs, scripts/lib/*.mjs): read out of the file
+ * Three groups:
+ * - TypeScript runtime values (src/hooks/jev): compared as imported values.
+ * - Script constants (scripts/*.mjs, scripts/lib/*.mjs): read out of the file
  *   source. The scripts bind them to the registry, so the extraction evaluates
  *   with the registry in scope; these assertions lock each script's binding to
  *   the registry set the script sends.
@@ -18,7 +20,13 @@ import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { describe, expect, it } from 'vitest';
 
-import { NAMED_ONLY_POINTS as TS_NAMED_ONLY_POINTS } from '../config.js';
+import { NOUL_YES_THRESHOLD as TS_NOUL_YES_THRESHOLD } from '../client.js';
+import {
+  NAMED_ONLY_POINTS as TS_NAMED_ONLY_POINTS,
+  POINT_DEFAULT_EXCERPT_CHARS as TS_POINT_EXCERPT_CHARS,
+} from '../config.js';
+import { getAllKeywords, KEYWORD_PRIORITY } from '../../keyword-detector/index.js';
+import { JUDGMENT_POINTS } from '../points.js';
 import {
   BREAKER_MAX_SECONDS,
   BREAKER_SECONDS,
@@ -27,6 +35,7 @@ import {
   JEV_POINT_NAMES,
   NAMED_ONLY_POINTS,
   NAMED_ONLY_POINTS as REGISTRY_NAMED_ONLY_POINTS,
+  NOUL_YES_THRESHOLD,
   POINT_DEFAULT_EXCERPT_CHARS,
   POINT_DEFAULT_EXCERPT_CHARS as REGISTRY_POINT_DEFAULT_EXCERPT_CHARS,
   POINT_PRIORITY,
@@ -38,7 +47,8 @@ import {
   POINT_PRIORITY as BREAKER_LIBRARY_POINT_PRIORITY,
   PRIORITY_SHARE as BREAKER_LIBRARY_PRIORITY_SHARE,
 } from '../../../../scripts/lib/jev-breaker.mjs';
-import type { JevCompactionHookVariant, JevPointVariant } from '../../../../scripts/lib/jev-points.mjs';
+import type { JevPointVariant, JevQuestions } from '../../../../scripts/lib/jev-points.mjs';
+import type { JudgmentPointName } from '../types.js';
 
 const REPO_ROOT = join(fileURLToPath(import.meta.url), '..', '..', '..', '..', '..');
 
@@ -161,13 +171,22 @@ function skipTemplate(source: string, start: number): number {
 
 // --- registry access helpers ---
 
+const tsVariant = (point: string): JevPointVariant => JEV_POINTS[point].variants.ts as JevPointVariant;
 const scriptVariant = (point: string): JevPointVariant => JEV_POINTS[point].variants.script as JevPointVariant;
 
-const STATUSES = ['experimental', 'retired'];
+function tsQuestionSets(point: JudgmentPointName): unknown[] {
+  return JUDGMENT_POINTS[point].questions.map((set) => (typeof set === 'function' ? set() : set));
+}
+
+const STATUSES = ['experimental', 'opt-in-evidenced', 'retired'];
+
+// Triggers that TypeScript detects and acts on but that neither path asks Jev about:
+// the script path has no detector and no action for them (codex stays in the list as it was before).
+const SKILL_TRIGGER_NOT_ASKED = ['gemini', 'cursor', 'antigravity'];
 
 describe('registry shape', () => {
-  it('declares the 5 judgment points with a status of the two allowed values', () => {
-    expect(JEV_POINT_NAMES).toHaveLength(5);
+  it('declares the 13 judgment points with a status of the three allowed values', () => {
+    expect(JEV_POINT_NAMES).toHaveLength(13);
     for (const name of JEV_POINT_NAMES) {
       expect(STATUSES, name).toContain(JEV_POINTS[name].status);
       expect(JEV_POINTS[name].calibrationModel.length, name).toBeGreaterThan(0);
@@ -191,10 +210,98 @@ describe('registry shape', () => {
   });
 });
 
+describe('TypeScript runtime parity', () => {
+  it('matches the declared question sets of every point with a TypeScript side', () => {
+    const points: JudgmentPointName[] = [
+      'intent',
+      'loop-continuation',
+      'skill-trigger',
+      'model-routing',
+      'context-pruning',
+      'ralph-verdict',
+      'task-size',
+      'learner-extraction',
+      'slop-warning',
+      'simplifier-trigger',
+    ];
+    expect(points).toHaveLength(10);
+    let compared = 0;
+    for (const point of points) {
+      const sets = tsQuestionSets(point);
+      expect(tsVariant(point).questionSets, point).toEqual(sets);
+      expect(JEV_POINTS[point].blocking, point).toBe(JUDGMENT_POINTS[point].blocking);
+      compared += sets.length;
+    }
+    expect(compared).toBe(11); // loop-continuation declares two question sets, the other nine declare one
+  });
+
+  it('sends the same skill-trigger question from the TypeScript path and the script path, in the same order', () => {
+    const scriptSet = extractDeclarations('scripts/keyword-detector.mjs', ['SKILL_TRIGGER_QUESTIONS']).SKILL_TRIGGER_QUESTIONS as JevQuestions;
+    const tsSet = tsQuestionSets('skill-trigger')[0] as JevQuestions;
+    // The order goes on the wire and into questions_version, and toEqual ignores key order, so the order is pinned here.
+    const order = [
+      'cancel', 'ralph', 'autopilot', 'ralplan', 'tdd', 'code-review', 'security-review', 'ultrathink',
+      'deepsearch', 'analyze', 'deep-interview', 'codex', 'ultragoal', 'ai-slop-cleaner', 'wiki', 'none',
+    ];
+    expect(Object.keys(tsSet['skill-trigger'].criteria ?? {})).toEqual(order);
+    expect(Object.keys(scriptSet['skill-trigger'].criteria ?? {})).toEqual(order);
+    expect(tsSet).toEqual(scriptSet);
+  });
+
+  it('declares one skill-trigger question object for both paths, not a copy per path', () => {
+    expect(tsVariant('skill-trigger').questionSets[0]).toBe(scriptVariant('skill-trigger').questionSets[0]);
+  });
+
+  it('keeps the one skill-trigger criteria list in step with KEYWORD_PRIORITY', () => {
+    // The list omits `team` (never detected) and the triggers that neither path asks about (see the next test).
+    const expected = KEYWORD_PRIORITY.filter((type) => type !== 'team' && !SKILL_TRIGGER_NOT_ASKED.includes(type));
+    const criteria = tsQuestionSets('skill-trigger')[0] as JevQuestions;
+    expect(Object.keys(criteria['skill-trigger'].criteria ?? {}).sort()).toEqual([...expected, 'none'].sort());
+  });
+
+  it('does not ask Jev about gemini, cursor or antigravity in either path, while TypeScript detection still acts on them', () => {
+    const tsCriteria = (tsQuestionSets('skill-trigger')[0] as JevQuestions)['skill-trigger'].criteria;
+    const scriptCriteria = scriptVariant('skill-trigger').questionSets[0]['skill-trigger'].criteria;
+    for (const trigger of SKILL_TRIGGER_NOT_ASKED) {
+      expect(tsCriteria, trigger).not.toHaveProperty(trigger);
+      expect(scriptCriteria, trigger).not.toHaveProperty(trigger);
+    }
+    expect(getAllKeywords('use gemini for UI')).toContain('gemini');
+    expect(getAllKeywords('use cursor for edits')).toContain('cursor');
+    expect(getAllKeywords('use antigravity for UI')).toContain('antigravity');
+  });
+
+  it('matches the excerpt defaults and the shared constants of the TS config and client', () => {
+    expect(POINT_DEFAULT_EXCERPT_CHARS).toEqual(TS_POINT_EXCERPT_CHARS);
+    expect(NOUL_YES_THRESHOLD).toBe(TS_NOUL_YES_THRESHOLD);
+  });
+});
+
 describe('script-side parity (the scripts bind these constants to the registry)', () => {
+  // The intent point has no script sender any more (retired, #5039): its registry question set is not compared.
+  const keywordDetector = extractDeclarations('scripts/keyword-detector.mjs', [
+    'SKILL_TRIGGER_QUESTIONS',
+    'TASK_SIZE_QUESTIONS',
+  ]);
+  const persistentMode = extractDeclarations('scripts/persistent-mode.mjs', [
+    'LOOP_CONTINUATION_NOUL_QUESTIONS',
+    'LEARNER_EXTRACTION_QUESTIONS',
+  ]);
+  const postToolVerifier = extractDeclarations('scripts/post-tool-verifier.mjs', ['CONTEXT_PRUNING_QUESTIONS']);
+  const codeSimplifier = extractDeclarations('scripts/code-simplifier.mjs', ['SIMPLIFIER_TRIGGER_QUESTIONS']);
   const jevDelegation = extractDeclarations('scripts/lib/jev-delegation.mjs', ['DELEGATION_QUESTIONS']);
 
-  it('matches the question constant of the delegation script sender', () => {
+  it('matches the question constants of every script sender', () => {
+    expect(scriptVariant('skill-trigger').questionSets[0]).toEqual(keywordDetector.SKILL_TRIGGER_QUESTIONS);
+    expect(scriptVariant('task-size').questionSets[0]).toEqual(keywordDetector.TASK_SIZE_QUESTIONS);
+    expect(scriptVariant('loop-continuation').questionSets).toHaveLength(1);
+    expect(scriptVariant('loop-continuation').questionSets[0]).toEqual(persistentMode.LOOP_CONTINUATION_NOUL_QUESTIONS);
+    expect(scriptVariant('learner-extraction').questionSets[0]).toEqual(persistentMode.LEARNER_EXTRACTION_QUESTIONS);
+    expect(scriptVariant('slop-warning').questionSets[0]).toEqual(
+      extractDeclarations('scripts/pre-tool-enforcer.mjs', ['SLOP_WARNING_QUESTIONS']).SLOP_WARNING_QUESTIONS,
+    );
+    expect(scriptVariant('context-pruning').questionSets[0]).toEqual(postToolVerifier.CONTEXT_PRUNING_QUESTIONS);
+    expect(scriptVariant('simplifier-trigger').questionSets[0]).toEqual(codeSimplifier.SIMPLIFIER_TRIGGER_QUESTIONS);
     expect(scriptVariant('delegation').questionSets[0]).toEqual(jevDelegation.DELEGATION_QUESTIONS);
   });
 
@@ -246,61 +353,12 @@ describe('script-side parity (the scripts bind these constants to the registry)'
   });
 });
 
-describe('compaction module builds its questions from the registry', () => {
-  const compactionHook = () => JEV_POINTS.compaction.variants.hook as unknown as JevCompactionHookVariant;
-  const compaction = extractDeclarations('hooks/jev-compaction.mjs', [
-    'BLOCK_HEAD_CHARS',
-    'COMPACTION_HOOK',
-    'scoreQuestion',
-    'BLOCK_LEVEL_NAMES',
-    'blockQuestion',
-  ]);
-  const scoreQuestion = compaction.scoreQuestion as (name: string, named: boolean) => unknown;
-  const blockQuestion = compaction.blockQuestion as (name: string, mode?: string) => unknown;
-  const substitute = (text: string, name: string) => text.replaceAll('<NAME>', name);
-
-  it('matches the main score question in both the unnamed and the named shape', () => {
-    const hook = compactionHook();
-    expect(hook.main).toEqual(scoreQuestion('r1', false));
-    const template = hook.mainNamedTemplate;
-    expect({
-      type: template.type,
-      instructions: {
-        question: substitute(template.instructions.question, 'r1'),
-        compare: template.instructions.compare.map((part) => substitute(part, 'r1')),
-        focus: template.instructions.focus,
-      },
-      criteria: template.criteria,
-    }).toEqual(scoreQuestion('r1', true));
-  });
-
-  it('matches the block-verdict question in the full and the shared shape', () => {
-    const blocks = compactionHook().blocks;
-    expect({
-      type: 'score',
-      instructions: {
-        question: (blocks.question as string).replace('the block', 'the block `blocks.b1`'),
-        compare: ['`blocks.b1`', '`task`'],
-        focus: blocks.focus,
-      },
-      criteria: (blocks.levels as string[]).map((what) => ({ what })),
-    }).toEqual(blockQuestion('b1'));
-    expect(substitute(blocks.sharedInstructionsTemplate, 'b1')).toEqual((blockQuestion('b1', 'shared') as { instructions: string }).instructions);
-    expect((blocks.levels as string[]).map((level) => level.split(':')[0])).toEqual(compaction.BLOCK_LEVEL_NAMES);
-  });
-
-  it('the level and rule texts name the head length that the module keeps in block traces', () => {
-    const head = compaction.BLOCK_HEAD_CHARS as number;
-    const blocks = compactionHook().blocks;
-    expect((blocks.levels as string[])[1]).toContain(`(${head} characters)`);
-    expect(blocks.rules).toContain(`(${head} characters)`);
-  });
-});
-
 describe('shared constants parity', () => {
-  it('matches the excerpt defaults of the resolve script and the registry', () => {
+  it('matches the excerpt defaults of the config, the resolve script and the registry', () => {
+    const config = extractDeclarations('src/hooks/jev/config.ts', ['DEFAULT_EXCERPT_CHARS']);
     const jevResolve = extractDeclarations('scripts/jev-resolve.mjs', ['DEFAULT_EXCERPT_CHARS', 'POINT_DEFAULT_EXCERPT_CHARS']);
     expect(DEFAULT_EXCERPT_CHARS).toBe(200);
+    expect(DEFAULT_EXCERPT_CHARS).toBe(config.DEFAULT_EXCERPT_CHARS);
     expect(DEFAULT_EXCERPT_CHARS).toBe(jevResolve.DEFAULT_EXCERPT_CHARS);
     expect(POINT_DEFAULT_EXCERPT_CHARS).toEqual(jevResolve.POINT_DEFAULT_EXCERPT_CHARS);
   });

@@ -1391,52 +1391,6 @@ describe("Stop Hook Blocking Contract", () => {
       expect(String(output.reason || "")).not.toContain("unspecified");
     });
 
-    it("stops reinforcing autopilot once 20 reinforcements are used, without Jev, in mjs script", () => {
-      const sessionId = "autopilot-reinforcement-cap-mjs";
-      const sessionDir = join(tempDir, ".omc", "state", "sessions", sessionId);
-      mkdirSync(sessionDir, { recursive: true });
-      writeFileSync(
-        join(sessionDir, "autopilot-state.json"),
-        JSON.stringify({
-          active: true,
-          current_phase: "execution",
-          session_id: sessionId,
-          reinforcement_count: 20,
-          last_checked_at: new Date().toISOString(),
-          started_at: new Date().toISOString(),
-          project_path: tempDir,
-        }),
-      );
-
-      // newCount = 21 > 20: the reinforcement branch is skipped and the hook falls through to SAFE_CONTINUE.
-      const output = runScript({ directory: tempDir, sessionId });
-      expect(output.decision).toBeUndefined();
-      expect(output.continue).toBe(true);
-    });
-
-    it("still reinforces autopilot below the 20 cap, without Jev, in mjs script", () => {
-      const sessionId = "autopilot-reinforcement-below-cap-mjs";
-      const sessionDir = join(tempDir, ".omc", "state", "sessions", sessionId);
-      mkdirSync(sessionDir, { recursive: true });
-      writeFileSync(
-        join(sessionDir, "autopilot-state.json"),
-        JSON.stringify({
-          active: true,
-          current_phase: "execution",
-          session_id: sessionId,
-          reinforcement_count: 19,
-          last_checked_at: new Date().toISOString(),
-          started_at: new Date().toISOString(),
-          project_path: tempDir,
-        }),
-      );
-
-      // newCount = 20 <= 20: the hook blocks the stop.
-      const output = runScript({ directory: tempDir, sessionId });
-      expect(output.decision).toBe("block");
-      expect(String(output.reason || "")).toContain("[AUTOPILOT - Phase: execution]");
-    });
-
     it("allows terminal current_phase-only autopilot state in mjs script", () => {
       const sessionId = "autopilot-current-phase-complete-mjs";
       const sessionDir = join(tempDir, ".omc", "state", "sessions", sessionId);

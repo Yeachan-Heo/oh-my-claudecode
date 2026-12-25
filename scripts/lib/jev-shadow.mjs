@@ -23,6 +23,7 @@ import { appendRegularFile, readRegularFile } from "./regular-file.mjs";
 import {
   isJevLogContextEnabled,
   isJevRowTelemetryEnabled,
+  isJevStateOmitIdsEnabled,
   JEV_ROW_NO_ANSWER,
   jevLogContextOf,
   jevMayAsk,
@@ -36,6 +37,7 @@ import {
   rotateJevLog,
 } from "../jev-resolve.mjs";
 import { privatePathMask } from "./jev-private-paths.mjs";
+import { noulProbability } from "./jev-answers.mjs";
 import { offRecordMarkedSync } from "./off-record-gate.mjs";
 
 const SWEEP_THROTTLE_MS = 60 * 60 * 1000; // 1 hour
@@ -382,6 +384,22 @@ export function isJevShadowOptedIn(point, env = process.env, permissionMode) {
   return jevModeFor(point, env, permissionMode) !== "off";
 }
 
+/**
+ * The intent point is retired (#5039). OMC_JEV entries naming it and OMC_JEV_INTENT_APPLY are
+ * ignored. Returns the notice to show, or null. Called once per session from SessionStart only:
+ * per-prompt hooks and the HUD do not print it. The variables are removed two minor releases
+ * after the one that carries this notice.
+ */
+export function retiredIntentNotice(env = process.env) {
+  const names = String(env.OMC_JEV || "").split(",").map((entry) => {
+    const token = entry.trim();
+    const colon = token.lastIndexOf(":");
+    return colon === -1 ? token : token.slice(0, colon);
+  });
+  const applySet = String(env.OMC_JEV_INTENT_APPLY ?? "").trim() !== "";
+  if (!names.includes("intent") && !applySet) return null;
+  return "[jev] The intent point is retired: OMC_JEV=intent and OMC_JEV_INTENT_APPLY have no effect and will be removed two minor releases after this one.";
+}
 
 /**
  * Sweep and remove stale /tmp/omc-jev-* directories older than the given threshold.
@@ -432,6 +450,31 @@ export function sweepStaleTempDirs(maxAgeMs = 24 * 60 * 60 * 1000) {
 }
 
 /**
+ * Read the active Noul answer of a recordJevShadow() result as a probability
+ * of "yes" (0-1). The API returns a number; a boolean is accepted too and maps
+ * to 1 or 0. Returns undefined for a shadow, off or degraded call, a missing
+ * answer, an answer whose type is not "noul", or a value that is not a finite
+ * number in 0-1, so the caller falls back to its heuristic. When the result
+ * carries an `answers` map the answer is read by `questionName` only: a name
+ * the map lacks returns undefined, never another question's answer. Without a
+ * map the single `answer` is read.
+ */
+export function jevNoulOf(result, questionName) {
+  if (result?.mode !== "active") return undefined;
+  // With an answers map the answer is read by question name only: a name the
+  // map lacks must not fall back to result.answer, which can be the answer to
+  // a different question. Without a map the single answer is used.
+  const answer =
+    result.answers && typeof result.answers === "object"
+      ? Object.hasOwn(result.answers, questionName)
+        ? result.answers[questionName]
+        : undefined
+      : result.answer;
+  if (answer?.type !== "noul") return undefined;
+  return noulProbability(answer);
+}
+
+/**
  * Fire-and-record one script-side judgment.
  * - Shadow mode: fire-and-forget, returns undefined immediately
  * - Active mode: waits (sync) for Jev answer, returns { mode, answer, answers, ... }
@@ -455,8 +498,10 @@ export function recordJevShadow({ point, state, questions, heuristic, permission
   // it. While the breaker is open an active hook does not wait for that: the
   // resolver runs in the background as in shadow mode and the twin decides.
   const breakerSettings = hookBreakerSettings();
+  // A breaker of scope "low" (opt-in, OMC_JEV_BREAKER_TIMEOUT_LOW=1) holds back only
+  // low-priority points: for any other point the hook keeps its mode.
   const openBreaker = breakerSettings && jevBreaker.readBreaker(breakerSettings);
-  const heldBack = Boolean(openBreaker);
+  const heldBack = Boolean(openBreaker) && jevBreaker.breakerCovers(openBreaker, point);
   if (heldBack) armOutageNotice(breakerSettings, openBreaker);
   const spawnMode = heldBack || !waitForAnswer ? "shadow" : mode;
 
@@ -643,6 +688,15 @@ export function isJevAppliedLogEnabled(env = process.env) {
   return ["1", "true"].includes(String(env.OMC_JEV_APPLIED_LOG ?? "").trim().toLowerCase());
 }
 
+/**
+ * Ids a hook puts into a Jev state (session_id, cwd), or nothing with
+ * OMC_JEV_STATE_OMIT_IDS=1: then they reach the log only, with
+ * OMC_JEV_LOG_CONTEXT=1, and are never sent to Jev. Spread it into the state.
+ */
+export function jevStateIds(ids) {
+  return isJevStateOmitIdsEnabled(process.env) ? {} : ids;
+}
+
 /** True when this configuration can send a Jev request at all (a key or a loopback endpoint, and OMC_JEV entries or a known OMC_JEV_PROFILE). */
 export function mayRequestJev(env) {
   const raw = (env.OMC_JEV || "").trim();
@@ -704,6 +758,21 @@ function requestLogContext(point) {
   return context;
 }
 
+/** request_id of this process's last request for the point (OMC_JEV_LOG_CONTEXT=1), to pass to a later recordJevApplied. */
+export function jevLastRequestId(point) {
+  return lastRequestIds.get(point);
+}
+
+/**
+ * The served model of this process's last answer for the point. Capture it
+ * with an answer the caller keeps for later, whose row is written only after
+ * further requests for the point replaced the point's last answer, and pass
+ * it to recordJevApplied as `servedModel`.
+ */
+export function jevLastModel(point) {
+  return lastModelByPoint.get(point);
+}
+
 /**
  * Remember the served model of an answered request (the resolver result carries it without
  * OMC_JEV_ROW_TELEMETRY), for the applied rows of this process: by request_id where the result
@@ -726,19 +795,28 @@ function rememberJevModel(point, parsed) {
  * only when the answer really changed what the hook does. With
  * OMC_JEV_LOG_CONTEXT=1 the line carries the hook call's ids and the
  * request_id of this process's last request for the point, which is also in
- * that request's shadow.jsonl line. Only with OMC_JEV_APPLIED_LOG=1; never throws.
- * The line names the served model itself (`jev_model`): the model that answered the point's last request
- * in this process, else the point's last answer, `null` when the response named none, and no
- * field at all when no request of the point was answered here (a marker-only line). `extra` holds
+ * that request's shadow.jsonl line; a caller that records after a later request
+ * for the same point passes the earlier request's id (jevLastRequestId) as
+ * `requestId`. Only with OMC_JEV_APPLIED_LOG=1; never throws.
+ * The line names the served model itself (`jev_model`): the model of the point's last answer in
+ * this process (by `requestId` where the ids travel), `null` when the response named none, and no
+ * field at all when no request of the point was answered here (a marker-only line). An explicit
+ * `servedModel` (a string or null from jevLastModel, captured with the answer the row applies)
+ * replaces the point's last answer: a caller that keeps the row for later, until further requests
+ * for the point have been answered, names the model of its own answer this way. `extra` holds
  * further top-level fields of the line. `fallbackLogDir` is the
  * directory used when the hook has no Jev log directory (a line written
  * without a Jev request, such as a `use` marker's).
  */
-export function recordJevApplied(point, applied, extra = {}, fallbackLogDir = undefined) {
-  const requestId = lastRequestIds.get(point);
+export function recordJevApplied(point, applied, requestId = lastRequestIds.get(point), extra = {}, fallbackLogDir = undefined, servedModel = undefined) {
   if (!isJevAppliedLogEnabled(process.env)) return;
   const byRequest = typeof requestId === "string" ? modelsByRequestId.get(requestId) : undefined;
-  const served = byRequest !== undefined ? byRequest : lastModelByPoint.get(point);
+  const served =
+    servedModel !== undefined
+      ? servedModel
+      : byRequest !== undefined
+        ? byRequest
+        : lastModelByPoint.get(point);
   appendJevLogLine("applied.jsonl", {
     ts: new Date().toISOString(),
     point,

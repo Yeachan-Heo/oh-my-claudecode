@@ -3,7 +3,7 @@
 /**
  * Jev shadow-log eval tool (ticket 10): the promotion engine.
  *
- * Reads the shared shadow log (JSONL, written by scripts/jev-resolve.mjs) and produces
+ * Reads the shared shadow log (JSONL, written by resolveJudgment) and produces
  * per-point promotion evidence: request count, mode distribution, twin-vs-Jev
  * agreement rate over COMPARABLE pairs only, bounded disagreement examples,
  * mean/p95 durationMs, and usage sums when lines carry usage data.
@@ -250,7 +250,7 @@ function usage() {
 
 /**
  * Files that log rotation (OMC_JEV_LOG_MAX_MB, rotateJevLog in
- * jev-resolve.mjs) renamed from logPath:
+ * jev-resolve.mjs and resolver.ts) renamed from logPath:
  * <name>-<YYYYMMDD-HHmmss>-<pid>.jsonl in the same directory, oldest first. The stamp is UTC and orders the stamps. Two processes
  * can rotate in the same second, and the process ID is no order for them: the archives that share a stamp come in the order of
  * their rows (orderByRowTime).

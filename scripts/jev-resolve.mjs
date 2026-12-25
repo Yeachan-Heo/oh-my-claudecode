@@ -26,14 +26,15 @@
  * state and in the cwd of the log context (lib/jev-private-paths.mjs), and
  * OMC_JEV_MASK_PROSE=1 masks secrets written in prose in the state.
  *
- * mode is one of: off (config gates),
+ * mode mirrors the resolver's ResolveMode contract: off (config gates),
  * shadow (twin decides, comparison recorded), active (Jev decides), degraded
  * (a Jev call was attempted and failed - caller falls back to its twin),
  * circuit-open and cap (the shared breaker or request limit held the call
  * back - caller falls back to its twin, as for degraded).
  * The calling script computes its own heuristic twin; this child never sees
- * the twin's code. A one-shot child does not keep a request cap or a circuit breaker in memory, since each hook runs a
- * fresh process. They are shared between processes instead, opt-in: OMC_JEV_BREAKER=1 and
+ * the twin's code. The TS resolver's request cap and circuit breaker are
+ * in-process runtime - meaningless for a one-shot child and omitted here.
+ * Their cross-process counterpart is opt-in: OMC_JEV_BREAKER=1 and
  * OMC_JEV_MAX_RPM=<n> share a breaker and a per-minute limit between all
  * processes through files (lib/jev-breaker.mjs); without them nothing changes.
  * Degrade-never-block: any failure exits 0 with mode:"degraded" so a hook
@@ -75,7 +76,7 @@ function positiveInt(raw, fallback, max = Number.MAX_SAFE_INTEGER) {
  * Per-point excerpt limit: OMC_JEV_EXCERPT_CHARS_<POINT>, with the point name
  * upper-cased and dashes turned into underscores (model-routing reads
  * OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING). Undefined when that variable is unset
- * or not a canonical positive integer.
+ * or not a canonical positive integer. Mirror of excerptCharsFor in config.ts.
  */
 export function pointExcerptChars(point, env = process.env) {
   const name = "OMC_JEV_EXCERPT_CHARS_" + String(point).toUpperCase().replace(/-/g, "_");
@@ -85,7 +86,13 @@ export function pointExcerptChars(point, env = process.env) {
 /**
  * Points whose state needs more than the global default to be judged at all.
  * model-routing judges the work behind the task, which 200 characters hide.
- * Read from the judgment-point registry (lib/jev-points.mjs).
+ * loop-continuation judges whether the task is complete from the last
+ * assistant message, which persistent-mode.mjs already bounds to 2000
+ * characters (boundLastAssistantMessage); a 200-character cut keeps only its
+ * opening. task-size, skill-trigger and intent judge the user's prompt and
+ * learner-extraction the assistant message; a 200-character cut keeps only
+ * the opening of either. learner-extraction uses the same 2000 characters as
+ * loop-continuation. Read from the judgment-point registry (lib/jev-points.mjs).
  */
 const POINT_DEFAULT_EXCERPT_CHARS = REGISTRY_POINT_DEFAULT_EXCERPT_CHARS;
 
@@ -109,7 +116,7 @@ const MAX_LOG_MB = Math.floor(Number.MAX_SAFE_INTEGER / BYTES_PER_MB);
 /**
  * Size limit of one Jev log file in bytes: OMC_JEV_LOG_MAX_MB megabytes
  * (MiB). 0 when the variable is unset or not a canonical positive integer,
- * which turns rotation off.
+ * which turns rotation off. Mirror of logMaxBytes in config.ts.
  */
 export function resolveJevLogMaxBytes(env = process.env) {
   return positiveInt(env.OMC_JEV_LOG_MAX_MB, 0, MAX_LOG_MB) * BYTES_PER_MB;
@@ -123,6 +130,7 @@ export function resolveJevLogMaxBytes(env = process.env) {
  * the file first, the file is locked) is ignored: rotation is best-effort and
  * must never cost the line being appended. Rotated files are never deleted.
  * Every writer of a Jev log file calls this right before appending.
+ * Mirror of rotateJevLog in src/hooks/jev/resolver.ts.
  */
 export function rotateJevLog(path, maxBytes, now = new Date()) {
   if (!(maxBytes > 0)) return;
@@ -210,7 +218,7 @@ export function serializeQuestions(questions) {
 
 /**
  * Points that `all` and `all:active` never enable: they send more than the
- * bounded excerpts of the other points (`compaction`), or are asked outside the
+ * bounded excerpts of the other points, or are asked outside the
  * hooks' own judgment path (`delegation` of a coordinator session,
  * `session-routing` of scripts/jev-session.mjs), so each needs its own opt-in.
  * Read from the judgment-point registry (lib/jev-points.mjs).
@@ -241,12 +249,13 @@ export function jevProfilePoints(env = process.env) {
 
 /**
  * Mirror of parseJevConfig + pointState in src/hooks/jev/config.ts. Returns
- * the tri-state decision of pointState for one point:
+ * the tri-state decision the TS resolver makes for one point:
  * off | shadow | active.
  *
  * permissionMode is the hook input's permission_mode. In Claude Code plan
  * mode, OMC_JEV_PLAN_MODE=shadow runs opted-in points in shadow and
  * OMC_JEV_PLAN_MODE=off turns them off; any other value changes nothing.
+ * Script channel only: the TS resolver receives no permission mode.
  *
  * Points in NAMED_ONLY_POINTS run only when OMC_JEV names them; `all` and
  * `all:active` leave them off and never activate them.
@@ -302,6 +311,8 @@ export function parseJevEnv(point, env = process.env, permissionMode) {
     }
   }
   if (off) return "off";
+  // Retired (#5039): `all` must not switch it on either.
+  if (point === "intent") return "off";
   if (NAMED_ONLY_POINTS.has(point)) {
     sawAll = false;
     activateAll = false;
@@ -319,7 +330,7 @@ export function parseJevEnv(point, env = process.env, permissionMode) {
   return "shadow";
 }
 
-/** Recursively bound strings to max chars. */
+/** Mirror of boundExcerpts in config.ts: recursively bound strings to max chars. */
 export function boundExcerpts(value, max) {
   if (typeof value === "string")
     return value.length > max ? value.slice(0, max) : value;
@@ -335,7 +346,7 @@ export function boundExcerpts(value, max) {
   return value;
 }
 
-/** Throws on any invalid response shape. */
+/** Mirror of validateJevResponse in client.ts. Throws on any invalid shape. */
 /**
  * A logged heuristic is comparable with the logged Jev answer only when it is
  * a valid answer to the same question: the first declared question, whose
@@ -394,6 +405,16 @@ export function isJevLogContextEnabled(env = process.env) {
 }
 
 /**
+ * OMC_JEV_STATE_OMIT_IDS=1 (or `true`): the states sent to Jev leave out the
+ * ids that describe the session rather than the work: `session_id` in the
+ * loop-continuation state and `cwd` in the simplifier-trigger state. Mirror
+ * of isJevStateOmitIdsEnabled in src/hooks/jev/config.ts.
+ */
+export function isJevStateOmitIdsEnabled(env = process.env) {
+  return ["1", "true"].includes(String(env.OMC_JEV_STATE_OMIT_IDS ?? "").trim().toLowerCase());
+}
+
+/**
  * OMC_JEV_ROW_TELEMETRY=1 (or `true`): the shadow-log lines carry the
  * telemetry of the classifier input and answer (the state length before and
  * after the cut, pointer fields, the questions version, the answer's model,
@@ -409,7 +430,7 @@ export function isJevRowTelemetryEnabled(env = process.env) {
 /**
  * Keep only finite, non-negative token counts; null when the usage is absent
  * or is not an input/output pair. The client does not validate `usage`.
- * Keeps only finite, non-negative counts.
+ * Port of sanitizeUsage in src/hooks/jev/resolver.ts.
  */
 export function sanitizeUsage(usage) {
   if (!usage || typeof usage !== "object" || Array.isArray(usage)) return null;
@@ -491,6 +512,7 @@ const LOG_CONTEXT_MAX_CHARS = 1000;
  * request_id (set by the hook script for each request). Only non-empty
  * strings are kept, each cut to 1000 characters; anything else is left out.
  * A private path of OMC_JEV_COMPACT_PRIVATE_PATHS in cwd is hidden before the cut.
+ * Mirror of jevLogContextOf in src/hooks/jev/resolver.ts.
  */
 export function jevLogContextOf(source, env = process.env) {
   const context = {};
@@ -652,7 +674,7 @@ async function writeJevDiag(env, row) {
 }
 
 /**
- * Appends one line to the shadow log. The jev-eval
+ * Mirror of the resolver's shadow-log entry (ShadowLogEntry): the jev-eval
  * tool compares lines regardless of which side wrote them. maxBytes is the
  * rotation limit (resolveJevLogMaxBytes, from this process's environment
  * when not given); 0 appends as before.
@@ -903,13 +925,13 @@ export async function resolveRequest(
   const durationMs = Date.now() - startedAt;
   // Tell the breaker before the log write, so concurrent callers see it at once.
   const failureClass = guard && failure ? guard.breaker.classifyFailure(failure) : undefined;
-  const opened = guard && failure ? guard.breaker.recordFailure(guard.settings, failureClass, Date.now()) : undefined;
+  const opened = guard && failure ? guard.breaker.recordFailure(guard.settings, failureClass, Date.now(), request.point) : undefined;
   await writeJevDiag(env, () => ({
     point: request.point,
     event: entryMode === "degraded" ? "failure" : "sent",
     ...logContext,
     ...(guard && failure ? guard.breaker.failureLogFields(guard.settings, failure, granted, failureClass) : {}),
-    ...(opened ? { breaker_until: new Date(opened.until).toISOString(), breaker_reason: opened.reason } : {}),
+    ...(opened ? { breaker_until: new Date(opened.until).toISOString(), breaker_reason: opened.reason, ...(opened.scope ? { breaker_scope: opened.scope } : {}) } : {}),
     ...(granted !== undefined ? { rpm_count: granted } : {}),
     durationMs,
   }));

@@ -1,25 +1,22 @@
 import { describe, expect, it } from 'vitest';
 
+import { serializeQuestions } from '../client.js';
 import { parseJevConfig } from '../config.js';
-import { JEV_POINTS } from '../../../../scripts/lib/jev-points.mjs';
-import type { JevQuestions } from '../../../../scripts/lib/jev-points.mjs';
-import { resolveExcerptChars, serializeQuestions } from '../../../../scripts/jev-resolve.mjs';
+import { JUDGMENT_POINTS } from '../points.js';
+import type { JevQuestions } from '../types.js';
 
 /**
  * Regression cover for #4091: with a valid key every judgment point degraded
  * because the request shape was rejected by the API — capitalized question
  * types (400), Score criteria sent as a map (422), and a default timeout below
- * the observed round-trip. The questions are the ones the hook scripts send
- * (the script variant of the registry), serialized by the script's own function.
+ * the observed round-trip.
  */
 
 function allQuestionSets(): Array<[string, JevQuestions]> {
   const out: Array<[string, JevQuestions]> = [];
-  for (const [name, point] of Object.entries(JEV_POINTS)) {
-    const variant = point.variants.script;
-    if (!variant || !('questionSets' in variant)) continue;
-    variant.questionSets.forEach((set, index) => {
-      out.push([`${name}#${index}`, set]);
+  for (const [name, point] of Object.entries(JUDGMENT_POINTS)) {
+    point.questions.forEach((set, index) => {
+      out.push([`${name}#${index}`, typeof set === 'function' ? set() : set]);
     });
   }
   return out;
@@ -45,7 +42,7 @@ describe('judgment point wire shape (#4091)', () => {
       for (const [questionName, question] of Object.entries(questions)) {
         if (question.type !== 'score') continue;
         scoreQuestions += 1;
-        expect(wire[questionName]?.criteria).toEqual(Object.values(question.criteria ?? {}));
+        expect(wire[questionName]?.criteria).toEqual(Object.values(question.criteria));
       }
     }
     expect(scoreQuestions).toBeGreaterThan(0);
@@ -71,18 +68,24 @@ describe('judgment point wire shape (#4091)', () => {
   it.each(['1e3', '1.5', '2000ms', ' 2000 ', '01', '9007199254740993'])(
     'falls back for malformed numeric env overrides (%s)',
     value => {
-      expect(parseJevConfig({ OMC_JEV_TIMEOUT_MS: value }).timeoutMs).toBe(2000);
-      expect(resolveExcerptChars('delegation', { OMC_JEV_EXCERPT_CHARS: value })).toBe(200);
+      const config = parseJevConfig({
+        OMC_JEV_TIMEOUT_MS: value,
+        OMC_JEV_MAX_REQUESTS: value,
+        OMC_JEV_EXCERPT_CHARS: value,
+      });
+      expect(config.timeoutMs).toBe(2000);
+      expect(config.maxRequests).toBe(0);
+      expect(config.excerptChars).toBe(200);
     },
   );
 
-  it('accepts canonical positive integer overrides of the timeout and of the excerpt limit', () => {
-    expect(parseJevConfig({ OMC_JEV_TIMEOUT_MS: '2500' }).timeoutMs).toBe(2500);
-    expect(resolveExcerptChars('delegation', { OMC_JEV_EXCERPT_CHARS: '512' })).toBe(512);
-  });
-
-  it('keeps the excerpt default of model-routing whatever the global limit says', () => {
-    expect(resolveExcerptChars('model-routing', { OMC_JEV_EXCERPT_CHARS: '512' })).toBe(12000);
+  it('accepts canonical positive integer overrides and keeps zero as an unlimited request cap', () => {
+    expect(parseJevConfig({
+      OMC_JEV_TIMEOUT_MS: '2500',
+      OMC_JEV_MAX_REQUESTS: '12',
+      OMC_JEV_EXCERPT_CHARS: '512',
+    })).toMatchObject({ timeoutMs: 2500, maxRequests: 12, excerptChars: 512 });
+    expect(parseJevConfig({ OMC_JEV_MAX_REQUESTS: '0' }).maxRequests).toBe(0);
   });
 
   it('keeps the timeout inside the Node timer range', () => {

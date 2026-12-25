@@ -2,22 +2,30 @@
 /**
  * Shared circuit breaker and per-minute request limit for Jev (opt-in).
  *
- * Hook scripts are one-shot processes, so a breaker kept in process memory would start from zero on every
- * hook call. This
- * module keeps the breaker and the request cap in files that every process of the machine shares, under
+ * Hook scripts are one-shot processes, so the in-process circuit breaker and
+ * request cap of the TS resolver start from zero on every hook call. This
+ * module keeps both in files that every process of the machine shares, under
  * ~/.omc/state/jev/breaker/<scope>/ (OMC_JEV_BREAKER_DIR replaces the parent
  * directory, for tests). <scope> is a hash of the endpoint and the API key, so
  * another endpoint or a new key starts with a closed breaker; the key itself
  * is never written.
  *
  *   breaker.json            {until, reason, since} in epoch ms: the open breaker;
+ *                           with OMC_JEV_BREAKER_TIMEOUT_LOW=1 a breaker opened
+ *                           only by no-response failures carries
+ *                           {scope: "low", since_all}: scope "low" holds back
+ *                           only low-priority points, and since_all is the start
+ *                           of the stretch in which every point waited
  *   rpm-<YYYYMMDDHHmm>      one line "<token> <threshold>" per reservation in
  *                           that UTC minute, "-<token> 0" per release (see
  *                           foldMinute)
  *   noresp-<YYYYMMDDHHmm>   one line per request that got no HTTP: epoch ms first, then an optional token
  *                           response in that UTC minute
+ *   noresp-imp-<YYYYMMDDHHmm>  with OMC_JEV_BREAKER_TIMEOUT_LOW=1, the same for
+ *                           requests of points of medium or high priority only
+ *                           (see recordFailure)
  *   openings/<id>.json      with OMC_JEV_BREAKER_TIMEOUT_LOW=1, one file per
- *                           opening of the breaker {ts, reason, seconds,
+ *                           opening of the breaker {ts, reason, scope, seconds,
  *                           until, since}, in the parent of the per-scope
  *                           directories (the daily guard counts the openings
  *                           caused by no-response failures)
@@ -44,7 +52,7 @@
  * no usable Retry-After header (retryAfterFromBody).
  *
  * Imported by scripts/jev-resolve.mjs, scripts/lib/jev-shadow.mjs
- * (types in jev-breaker.d.mts).
+ * and src/hooks/jev/resolver.ts (types in jev-breaker.d.mts).
  */
 
 import { createHash } from "node:crypto";
@@ -109,17 +117,18 @@ const LOCK_KILL_MARGIN_MS = 40;
 
 /**
  * Priority of each judgment point under OMC_JEV_MAX_RPM. Gate and routing
- * decisions are high, every other point medium.
+ * decisions are high, prompt classification medium, advisory detectors low.
  * A point missing here is medium; the test suite checks that every registered
  * point has an entry. Read from the judgment-point registry
  * (scripts/lib/jev-points.mjs).
  */
 export const POINT_PRIORITY = REGISTRY_POINT_PRIORITY;
 /**
- * Share of the minute's limit a priority may use: medium points stop at 85 %,
- * so the last 15 % of the minute stays for high points.
+ * Share of the minute's limit a priority may use: low points stop at 60 % and
+ * medium at 85 %, so the last 40 % of the minute stays for medium and high
+ * points and the last 15 % for high ones only.
  */
-export const PRIORITY_SHARE = { high: 1, medium: 0.85 };
+export const PRIORITY_SHARE = { high: 1, medium: 0.85, low: 0.6 };
 
 export function pointPriority(point) {
   return Object.hasOwn(POINT_PRIORITY, point) ? POINT_PRIORITY[point] : "medium";
@@ -128,7 +137,7 @@ export function pointPriority(point) {
 /**
  * Requests per minute a point may still start when `limit` is the machine's
  * limit. Every priority keeps at least one request, so for a limit of 3 or
- * less the two tiers are equal; from 4 the medium tier is lower.
+ * less the tiers overlap (1: 1/1/1, 2: 1/2/2, 3: 2/3/3; from 4 they differ).
  */
 export function thresholdFor(limit, point) {
   const share = PRIORITY_SHARE[pointPriority(point)];
@@ -162,9 +171,10 @@ export function breakerSettings(env, endpoint, apiKey) {
   }
   const scope = createHash("sha256").update(String(endpoint ?? "") + "\n" + String(apiKey ?? "")).digest("hex").slice(0, 16);
   const hookDeadline = Number(env?.OMC_JEV_HOOK_DEADLINE);
-  // OMC_JEV_BREAKER_TIMEOUT_LOW=1 writes every opening of the breaker to the openings log.
-  const openingsLog = String(env?.OMC_JEV_BREAKER_TIMEOUT_LOW ?? "").trim() === "1";
-  return { breaker, maxRpm, base, dir: join(base, scope), openingsLog, ...(Number.isFinite(hookDeadline) && hookDeadline > 0 ? { hookDeadline } : {}) };
+  // The low scope for no-response failures is its own opt-in: off, a no-response
+  // failure counts for one breaker of every point, exactly as before.
+  const timeoutLow = String(env?.OMC_JEV_BREAKER_TIMEOUT_LOW ?? "").trim() === "1";
+  return { breaker, maxRpm, base, dir: join(base, scope), timeoutLow, ...(Number.isFinite(hookDeadline) && hookDeadline > 0 ? { hookDeadline } : {}) };
 }
 
 /** Directory of the openings log, shared by every endpoint and key of this installation. */
@@ -312,7 +322,17 @@ function breakerOf(state, now) {
   if (state.until > now + BREAKER_MAX_SECONDS * 1000 + CLOCK_SLACK_MS) return undefined;
   const since = Number.isFinite(state.since) ? state.since : now;
   if (since < 0 || since > now + CLOCK_SLACK_MS) return undefined;
-  return { until: state.until, reason: String(state.reason ?? ""), since: Math.min(since, now) };
+  const sinceAll = Number.isFinite(state.since_all) && state.since_all >= 0 && state.since_all <= now + CLOCK_SLACK_MS ? Math.min(state.since_all, now) : undefined;
+  return { until: state.until, reason: String(state.reason ?? ""), since: Math.min(since, now), ...(state.scope === "low" ? { scope: state.scope } : {}), ...(sinceAll !== undefined ? { since_all: sinceAll } : {}) };
+}
+
+/**
+ * Does the open breaker hold back a request of this point? A breaker of scope
+ * "low" (opened by no-response failures of low-priority points only) holds back
+ * the low-priority points only; every other breaker holds back every point.
+ */
+export function breakerCovers(breaker, point) {
+  return Boolean(breaker) && (breaker.scope !== "low" || pointPriority(point) === "low");
 }
 
 /**
@@ -389,7 +409,7 @@ function judgeLock(lockPath, now) {
     lock = undefined;
   }
   const at = lock && Number.isFinite(lock.ts) ? lock.ts : stat.mtimeMs;
-  return { free: Boolean(lock && lock.released === true) || Math.abs(now - at) > LOCK_STALE_MS, text, ...identity };
+  return { free: Math.abs(now - at) > LOCK_STALE_MS, text, ...identity };
 }
 
 /**
@@ -530,7 +550,7 @@ function releaseLock(lockPath, token) {
  * extended or opens again within 15 minutes of expiring. Returns the state in the file afterwards (so
  * concurrent openers agree on `since`), or undefined when it cannot be written.
  */
-function openBreaker(settings, seconds, reason, now) {
+function openBreaker(settings, seconds, reason, now, scope) {
   try {
     ensureDir(settings.dir);
     const until = now + Math.max(1, Math.min(seconds, BREAKER_MAX_SECONDS)) * 1000;
@@ -545,7 +565,7 @@ function openBreaker(settings, seconds, reason, now) {
     let written;
     let recorded = false; // one openings-log row per call that wrote the file, however many rewrites the settle loop made
     const record = () => {
-      if (settings.openingsLog && written && !recorded) {
+      if (settings.timeoutLow && written && !recorded) {
         recorded = true;
         recordOpening(settings, now, written, seconds);
       }
@@ -577,14 +597,36 @@ function openBreaker(settings, seconds, reason, now) {
           }
         }
         const current = breakerOf(onDisk.state, now);
-        if (current && current.until >= until - EXTEND_MIN_MS) {
-          record();
-          return current;
+        let state;
+        if (!settings.timeoutLow) {
+          if (current && current.until >= until - EXTEND_MIN_MS) return current;
+          state = { until, reason, since: current ? Math.min(current.since, since) : since };
+        } else {
+          // A breaker of scope "low" that must now hold back every point is rewritten even when it ends later; a "low"
+          // opening never narrows an open breaker of all points.
+          const widens = Boolean(current) && current.scope === "low" && scope !== "low";
+          if (current && scope === "low" && current.scope !== "low") {
+            record();
+            return current;
+          }
+          if (current && !widens && current.until >= until - EXTEND_MIN_MS) {
+            record();
+            return current;
+          }
+          const kept = scope === "low" && (!current || current.scope === "low") ? "low" : undefined;
+          // since_all is the start of the stretch (openings less than 15 minutes apart) in which EVERY point waited; a stretch of scope "low" does not count.
+          const chain = current && current.scope !== "low" ? current : previous && previous.scope !== "low" && Number.isFinite(previous.until) && now - previous.until < SAME_OUTAGE_GAP_MS ? previous : undefined;
+          const chainStart = chain ? chain.since_all ?? chain.since : undefined;
+          const sinceAll = Number.isFinite(chainStart) && chainStart >= 0 && chainStart <= now ? chainStart : now;
+          // A no-response breaker that only extends an open breaker of another reason leaves its reason, so its notice is not silenced.
+          const writtenReason = reason === "no-response" && current && current.reason !== "no-response" ? current.reason : reason;
+          state = {
+            until: widens ? Math.max(current.until, until) : until,
+            reason: writtenReason,
+            since: current ? Math.min(current.since, since) : since,
+            ...(kept ? { scope: kept } : { since_all: sinceAll }),
+          };
         }
-        // With OMC_JEV_BREAKER_TIMEOUT_LOW=1 a no-response opening that only extends an open breaker of another reason keeps that
-        // reason: its notice and its openings-log row then stay those of the other reason.
-        const writtenReason = settings.openingsLog && reason === "no-response" && current && current.reason !== "no-response" ? current.reason : reason;
-        const state = { until, reason: writtenReason, since: current ? Math.min(current.since, since) : since };
         const replaced = replaceFileIf(settings.dir, "breaker.json", JSON.stringify(state), () => holdsLock(lockPath, token));
         // The lock was taken over meanwhile (stale, or another holder's token): read again.
         if (replaced === "lost") continue;
@@ -604,7 +646,7 @@ function openBreaker(settings, seconds, reason, now) {
 
 // --- openings log (OMC_JEV_BREAKER_TIMEOUT_LOW) ----------------------------
 // openings/<epoch ms>-<random>.json: one small file per opening of the breaker,
-// {ts, reason, seconds, until, since}. A file per opening because several processes write at once. The daily guard counts the
+// {ts, reason, scope, seconds, until, since}. A file per opening because several processes write at once. The daily guard counts the
 // openings caused by no-response failures; the files are the only place where openings
 // (not skipped requests) can be counted. Files older than 7 days are removed on the way.
 
@@ -619,7 +661,7 @@ function recordOpening(settings, now, state, seconds) {
     const dir = openingsDirOf(settings);
     mkdirSync(dir, { recursive: true });
     const name = now + "-" + Math.random().toString(36).slice(2, 10) + ".json";
-    writeFileSync(join(dir, name), JSON.stringify({ ts: now, reason: state.reason, seconds: Math.round(Math.min(seconds, BREAKER_MAX_SECONDS)), until: state.until, since: state.since }), "utf8");
+    writeFileSync(join(dir, name), JSON.stringify({ ts: now, reason: state.reason, scope: state.scope === "low" ? state.scope : "all", seconds: Math.round(Math.min(seconds, BREAKER_MAX_SECONDS)), until: state.until, since: state.since }), "utf8");
     for (const old of readdirSync(dir)) {
       const at = Number(String(old).split("-")[0]);
       if (Number.isFinite(at) && now - at > OPENINGS_KEEP_MS) rmSync(join(dir, old), { force: true });
@@ -721,7 +763,9 @@ export function failureLogFields(settings, failure, granted, classified) {
 
 /**
  * Requests without a response within the window, this one included, and the
- * newest time recorded: {count, newest}. The
+ * newest time recorded: {count, importantCount, newest}. With
+ * OMC_JEV_BREAKER_TIMEOUT_LOW a request of a medium- or high-priority point is
+ * also appended to noresp-imp-<minute>, and importantCount counts those; the
  * window ends at the newest time, not at this call's own clock: concurrent
  * processes sample their clock before they append, so a process may append a
  * time that is older than lines already in the file (or in the next minute's
@@ -730,9 +774,11 @@ export function failureLogFields(settings, failure, granted, classified) {
  * than NO_RESPONSE_SKEW_MS ahead of this clock is a corrupt line or a clock set
  * back and is ignored.
  */
-function noteNoResponse(settings, now) {
+function noteNoResponse(settings, now, important) {
   try {
     appendToMinute(settings, "noresp", String(now), now);
+    const importantAppended = Boolean(settings.timeoutLow) && important === true;
+    if (importantAppended) appendToMinute(settings, "noresp-imp", String(now), now);
     const readMinuteTimes = (prefix) => {
       const times = [];
       for (const key of [minuteKey(now - 60_000), minuteKey(now), minuteKey(now + 60_000)]) {
@@ -751,12 +797,14 @@ function noteNoResponse(settings, now) {
     };
     const times = readMinuteTimes("noresp");
     const newest = times.reduce((latest, time) => Math.max(latest, time), now);
+    const importantTimes = importantAppended ? readMinuteTimes("noresp-imp") : [];
     return {
       count: times.filter((time) => time > newest - NO_RESPONSE_WINDOW_MS).length,
+      importantCount: importantTimes.filter((time) => time > newest - NO_RESPONSE_WINDOW_MS).length,
       newest,
     };
   } catch {
-    return { count: 0, newest: now };
+    return { count: 0, importantCount: 0, newest: now };
   }
 }
 
@@ -765,15 +813,23 @@ function noteNoResponse(settings, now) {
  * it is after this failure when it is open (opened or extended now, or open
  * already), else undefined. Does nothing without OMC_JEV_BREAKER=1.
  *
- * Three requests without a response within a minute open one breaker of every point.
+ * With OMC_JEV_BREAKER_TIMEOUT_LOW=1 a request without a response is counted
+ * apart by its point's priority (medium or high is important; `point` absent
+ * counts as important): three within a minute of important points hold back
+ * every point, three within a minute of any point hold back the low-priority
+ * points only (scope "low"). Without the switch every missing response counts
+ * for one breaker of every point, as before.
  */
-export function recordFailure(settings, failure, now = Date.now()) {
+export function recordFailure(settings, failure, now = Date.now(), point) {
   if (!settings?.breaker || !failure) return undefined;
   if (failure.opens) return openBreaker(settings, failure.seconds, failure.reason, now);
   if (failure.reason === "no-response") {
-    const { count, newest } = noteNoResponse(settings, now);
+    const important = pointPriority(point) !== "low";
+    const { count, importantCount, newest } = noteNoResponse(settings, now, important);
     // The breaker closes a minute after the newest of the failures, not of this process's own clock.
-    if (count >= NO_RESPONSE_TO_OPEN) return openBreaker(settings, BREAKER_SECONDS.noResponse, "no-response", newest);
+    if (settings.timeoutLow && importantCount >= NO_RESPONSE_TO_OPEN) return openBreaker(settings, BREAKER_SECONDS.noResponse, "no-response", newest);
+    if (settings.timeoutLow && count >= NO_RESPONSE_TO_OPEN) return openBreaker(settings, BREAKER_SECONDS.noResponse, "no-response", newest, "low");
+    if (!settings.timeoutLow && count >= NO_RESPONSE_TO_OPEN) return openBreaker(settings, BREAKER_SECONDS.noResponse, "no-response", newest);
   }
   return undefined;
 }
@@ -850,7 +906,7 @@ export function reserveRequest(settings, point, now = Date.now()) {
  */
 export function admitRequest(settings, point, now = Date.now()) {
   const open = readBreaker(settings, now);
-  if (open) return { skip: { mode: "circuit-open", breaker: open } };
+  if (open && breakerCovers(open, point)) return { skip: { mode: "circuit-open", breaker: open } };
   const slot = reserveRequest(settings, point, now);
   if (!slot.ok) {
     return { skip: { mode: "cap", priority: slot.priority, count: slot.count, threshold: slot.threshold, limit: slot.limit } };
@@ -861,7 +917,7 @@ export function admitRequest(settings, point, now = Date.now()) {
 /** Extra shadow-log fields of a request admitRequest held back. */
 export function skipLogFields(skip) {
   if (skip.mode === "circuit-open") {
-    return { reason: skip.breaker.reason, until: new Date(skip.breaker.until).toISOString() };
+    return { reason: skip.breaker.reason, until: new Date(skip.breaker.until).toISOString(), ...(skip.breaker.scope === "low" ? { scope: skip.breaker.scope } : {}) };
   }
   return { reason: "rpm", priority: skip.priority, rpm: { count: skip.count, threshold: skip.threshold, limit: skip.limit } };
 }
@@ -907,24 +963,36 @@ export function outageMessage(breaker) {
     "); hooks decide without Jev until then.";
 }
 
-// With OMC_JEV_BREAKER_TIMEOUT_LOW=1 a breaker opened by no-response failures only is silent while it has lasted at most
-// QUIET_NO_RESPONSE_MAX_MS: `since` is the start of the outage (openings less than 15 minutes apart are one outage).
-const QUIET_NO_RESPONSE_MAX_MS = 10 * 60_000;
-
-function noticeWanted(breaker) {
-  if (breaker.reason !== "no-response") return true;
-  return breaker.until - breaker.since > QUIET_NO_RESPONSE_MAX_MS;
+// A breaker opened only by requests without a response is the endpoint being
+// slow for a while: the hooks fall back to their heuristics by themselves and
+// come back by themselves, the user can do nothing about it, so no session gets
+// a message about it. Two cases only (both behind OMC_JEV_BREAKER_TIMEOUT_LOW=1,
+// without it every open breaker keeps its notice as before): a breaker of scope
+// "low" never (the important points keep asking, a "paused" message would be
+// untrue), and one for every point only when every point has been waiting for
+// more than QUIET_NO_RESPONSE_MAX_MS (since_all: openings less than 15 minutes
+// apart are one stretch; the span from `since` is not used, it includes the gaps
+// and the time of scope "low").
+export const QUIET_NO_RESPONSE_REASON = "no-response";
+export const QUIET_NO_RESPONSE_MAX_MS = 10 * 60_000;
+export function noticeWanted(breaker) {
+  if (!breaker) return false;
+  if (breaker.reason !== QUIET_NO_RESPONSE_REASON) return true;
+  if (breaker.scope === "low") return false;
+  return breaker.until - (breaker.since_all ?? breaker.since) > QUIET_NO_RESPONSE_MAX_MS;
 }
 
 /**
  * Claim the notice for this session and outage: the first process to create
  * the claim file wins. Without a session id the claim is per outage for the
  * whole machine. Returns the notice text, or undefined when another process
- * already showed it, or the claim cannot be made.
+ * already showed it, the claim cannot be made, or (behind
+ * OMC_JEV_BREAKER_TIMEOUT_LOW=1) noticeWanted rejects a short outage of
+ * no-response failures.
  */
 export function claimOutageNotice(settings, sessionId, breaker, now = Date.now()) {
   if (!settings?.breaker || !breaker) return undefined;
-  if (settings.openingsLog && !noticeWanted(breaker)) return undefined;
+  if (settings.timeoutLow && !noticeWanted(breaker)) return undefined;
   try {
     const dir = join(settings.dir, "notices");
     ensureDir(dir);

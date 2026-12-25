@@ -1,18 +1,17 @@
 /**
  * OMC_OFF_RECORD=1: a session switched with `omc: off-record` sends nothing out. Covers the notify notification,
- * the Jev channel (recordJevShadow, keyword-detector, the compaction module) and the `omc: on-record` switch back.
+ * the Jev channel (recordJevShadow, keyword-detector) and the `omc: on-record` switch back.
  * Session end, the OpenClaw wake and the HUD summary have their own unit tests. Without the variable the sends are
  * unchanged. Stub HTTP endpoint, no network.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { offRecordMarkedSync, offRecordMarkerPath, setOffRecord } from "../../scripts/lib/off-record-gate.mjs";
-import { register } from "../../hooks/jev-compaction.mjs";
 
 const PROJECT_ROOT = fileURLToPath(new URL("../../", import.meta.url));
 const SESSION = "s1";
@@ -128,7 +127,7 @@ describe("off-record egress", () => {
       OMC_JEV_TIMEOUT_MS: "5000",
       TYPESAFE_API_KEY: "test-key-123",
       OMC_JEV_ENDPOINT: `${stub.url}/v1/systemone`,
-      OMC_JEV: "model-routing:active",
+      OMC_JEV: "task-size:active",
       OMC_OFF_RECORD: "1",
       OMC_WEBHOOK: "1",
     };
@@ -179,9 +178,9 @@ describe("off-record egress", () => {
       const { JEV_POINTS } = await import(${JSON.stringify(pathToFileURL(join(PROJECT_ROOT, "scripts", "lib", "jev-points.mjs")).href)});
       shadow.setJevSessionId(${JSON.stringify(SESSION)});
       const result = shadow.recordJevShadow({
-        point: "model-routing",
-        state: { tool_name: "Task", subagent_type: "executor", task: "use ralph to fix this in src/app.ts" },
-        questions: JEV_POINTS["model-routing"].variants.script.questionSets[0],
+        point: "task-size",
+        state: { prompt: "use ralph to fix this in src/app.ts", source: "user-prompt-submit" },
+        questions: JEV_POINTS["task-size"].variants.script.questionSets[0],
         heuristic: undefined,
         waitForAnswer: true,
       });
@@ -218,6 +217,12 @@ describe("off-record egress", () => {
     expect(offRecordMarkedSync(SESSION, env)).toBe(true);
   });
 
+  it("keyword-detector control: the same prompt without the switch line sends the Jev request", async () => {
+    const plain = await runScript("keyword-detector.mjs", { prompt: "use ralph to fix this in src/app.ts", cwd, session_id: "s2" }, env, cwd);
+    expect(plain.exitCode, plain.stderr).toBe(0);
+    expect(stub.requests.length).toBeGreaterThan(0);
+  });
+
   it("omc: on-record removes the marker, and the next notify sends one request", async () => {
     await runScript("keyword-detector.mjs", { prompt: TASK_SIZE_PROMPT, cwd, session_id: SESSION }, env, cwd);
     expect(stub.requests).toHaveLength(0);
@@ -227,153 +232,6 @@ describe("off-record egress", () => {
     expect(offRecordMarkedSync(SESSION, env)).toBe(false);
     expect(await notifySession(SESSION)).not.toBeNull();
     expect(notified).toEqual([NOTIFY_URL]);
-  });
-});
-
-describe("off-record egress: the compaction module", () => {
-  let dir: string;
-
-  beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), "off-record-mod-"));
-  });
-
-  afterEach(() => {
-    rmSync(dir, { recursive: true, force: true });
-  });
-
-  // The host of the module through register(on): real files under dir, every request of Jev counted.
-  function hostOf(env: Record<string, string>) {
-    const fetches: string[] = [];
-    const compacts: string[] = [];
-    const usageReads: string[] = [];
-    const writes: string[] = [];
-    // Twelve tool calls, each with a long result (about 144 000 characters in all): the results are the candidates of
-    // the compaction, and the threshold asks only when they are worth more than OWN_MIN_GAIN of the window (tooSmall).
-    const rows = Array.from({ length: 12 }, (_, i) => [
-      { role: "assistant", text: `reading file ${i}`, toolUses: [{ tool_use_id: `t${i}`, tool: "Bash", input: { command: `cat file${i}.txt` } }], toolResults: [] },
-      { role: "user", text: `next ${i}`, toolUses: [], toolResults: [{ tool_use_id: `t${i}`, text: `output ${i} ${"words ".repeat(2000)}` }] },
-      // An owner message with a long block of text and no tool result: the verdicts of Jev on blocks of text are asked about these.
-      ...(i % 3 === 0 ? [{ role: "user", text: `Owner note ${i}: ${"notes ".repeat(300)}`, toolUses: [], toolResults: [] }] : []),
-    ]).flat();
-    const api = rows.map((m) => ({
-      role: m.role,
-      content: m.role === "assistant"
-        ? [{ type: "text", text: m.text }, ...m.toolUses.map((u) => ({ type: "tool_use", id: u.tool_use_id, name: u.tool, input: u.input }))]
-        : [...m.toolResults.map((r) => ({ type: "tool_result", tool_use_id: r.tool_use_id, content: r.text })), { type: "text", text: m.text }],
-    }));
-    const $ = {
-      env: { get: async (name: string) => env[name] },
-      settings: { read: async () => undefined },
-      fs: {
-        read: async (path: string) => readFileSync(path, "utf8"),
-        exists: async (path: string) => existsSync(path),
-        stat: async (path: string) => {
-          const s = statSync(path);
-          return { kind: s.isDirectory() ? "dir" : "file", size: s.size, mtimeMs: s.mtimeMs, isLink: false };
-        },
-        write: async (path: string, text: string) => {
-          writes.push(path);
-          mkdirSync(dirname(path), { recursive: true });
-          writeFileSync(path, text);
-        },
-        list: async (path: string) => (existsSync(path) ? readdirSync(path) : []),
-      },
-      http: {
-        fetch: async (url: string) => {
-          fetches.push(url);
-          return { ok: true, status: 200, headers: {}, text: JSON.stringify({ answers: {} }) };
-        },
-      },
-      clock: { after: (ms: number, fn: () => void) => { const t = setTimeout(fn, ms); return { cancel: () => clearTimeout(t) }; }, sleep: async () => { throw new Error("sleep"); } },
-      session: {
-        id: async () => SESSION,
-        usage: async () => { usageReads.push("usage"); return { context: { tokens: 190000, window: 200000 } }; },
-        messages: async (options?: { as?: string }) => (options?.as === "api" ? api : rows),
-        compact: async () => { compacts.push("compact"); return {}; },
-      },
-      ui: { log: () => {}, toast: () => {} },
-    };
-    return { $, fetches, compacts, usageReads, writes, rows };
-  }
-
-  // The threshold handler of the main loop, on two turns over the threshold. The first turn reads the configuration;
-  // the second finds it cached, so the background pass of the block verdicts runs too. That pass is not awaited by
-  // the turn, so the test waits for it to settle before it reads the host.
-  async function thresholdOf(env: Record<string, string>) {
-    const host = hostOf(env);
-    const handlers: Record<string, (...args: unknown[]) => Promise<unknown>> = {};
-    register((event: string, hook: (...args: unknown[]) => Promise<unknown>) => { handlers[event] = hook; });
-    await handlers["turn.complete"](host.$, Object.freeze({}), async () => ({}));
-    await handlers["turn.complete"](host.$, Object.freeze({}), async () => ({}));
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    return { fetches: host.fetches, compacts: host.compacts, usageReads: host.usageReads, writes: host.writes };
-  }
-
-  async function compactWith(env: Record<string, string>) {
-    const host = hostOf(env);
-    const handlers: Record<string, (...args: unknown[]) => Promise<unknown>> = {};
-    register((event: string, hook: (...args: unknown[]) => Promise<unknown>) => { handlers[event] = hook; });
-    const next = async () => ({ messages: [{ role: "user", text: "SUMMARY", toolUses: [] }] });
-    const out = await handlers["session.compact"](host.$, Object.freeze({ trigger: "manual", messages: host.rows }), next);
-    return { out, fetches: host.fetches, next };
-  }
-
-  it("a session with the marker sends no request and the event passes through unchanged", async () => {
-    const jevLogs = join(dir, "jev-logs");
-    mkdirSync(join(jevLogs, "off-record"), { recursive: true });
-    writeFileSync(join(jevLogs, "off-record", SESSION), "");
-    const env = { OMC_JEV: "compaction:active", OMC_JEV_COMPACT_BLOCKS: "active", TYPESAFE_API_KEY: "test-key", HOME: dir, OMC_JEV_LOG_DIR: jevLogs, OMC_OFF_RECORD: "1" };
-    const { out, fetches, next } = await compactWith(env);
-    expect(fetches).toHaveLength(0);
-    expect(out).toEqual(await next());
-  });
-
-  it("the threshold of the main loop (turn.complete) sends no request and asks for no compaction with the marker", async () => {
-    const jevLogs = join(dir, "jev-logs");
-    mkdirSync(join(jevLogs, "off-record"), { recursive: true });
-    writeFileSync(join(jevLogs, "off-record", SESSION), "");
-    const env = { OMC_JEV: "compaction:active", OMC_JEV_COMPACT_BLOCKS: "active", OMC_JEV_COMPACT_AT_PERCENT: "80", TYPESAFE_API_KEY: "test-key", HOME: dir, OMC_JEV_LOG_DIR: jevLogs, OMC_OFF_RECORD: "1" };
-    const { fetches, compacts, usageReads } = await thresholdOf(env);
-    expect(usageReads).toHaveLength(0);
-    expect(fetches).toHaveLength(0);
-    expect(compacts).toHaveLength(0);
-  });
-
-  it("with OMC_JEV_CHECKPOINT=active the marked session writes no checkpoint and asks for no compaction", async () => {
-    const jevLogs = join(dir, "jev-logs");
-    mkdirSync(join(jevLogs, "off-record"), { recursive: true });
-    writeFileSync(join(jevLogs, "off-record", SESSION), "");
-    const env = { OMC_JEV: "compaction:active", OMC_JEV_COMPACT_BLOCKS: "active", OMC_JEV_COMPACT_AT_PERCENT: "80", OMC_JEV_CHECKPOINT: "active", TYPESAFE_API_KEY: "test-key", HOME: dir, OMC_JEV_LOG_DIR: jevLogs, OMC_OFF_RECORD: "1" };
-    const { fetches, compacts, usageReads, writes } = await thresholdOf(env);
-    expect(usageReads).toHaveLength(0);
-    expect(writes.filter((path) => path.includes("checkpoint-jev-"))).toHaveLength(0);
-    expect(fetches).toHaveLength(0);
-    expect(compacts).toHaveLength(0);
-  });
-
-  it("control: the same threshold without the marker reads usage, asks for a compaction and sends its requests", async () => {
-    const jevLogs = join(dir, "jev-logs");
-    const env = { OMC_JEV: "compaction:active", OMC_JEV_COMPACT_BLOCKS: "active", OMC_JEV_COMPACT_AT_PERCENT: "80", TYPESAFE_API_KEY: "test-key", HOME: dir, OMC_JEV_LOG_DIR: jevLogs, OMC_OFF_RECORD: "1" };
-    const { usageReads, compacts, fetches } = await thresholdOf(env);
-    expect(usageReads.length).toBeGreaterThan(0);
-    expect(compacts.length).toBeGreaterThan(0);
-    expect(fetches.length).toBeGreaterThan(0);
-  });
-
-  it("control: with OMC_JEV_CHECKPOINT=active and no marker the threshold writes its checkpoint before the compaction", async () => {
-    const jevLogs = join(dir, "jev-logs");
-    const env = { OMC_JEV: "compaction:active", OMC_JEV_COMPACT_BLOCKS: "active", OMC_JEV_COMPACT_AT_PERCENT: "80", OMC_JEV_CHECKPOINT: "active", TYPESAFE_API_KEY: "test-key", HOME: dir, OMC_JEV_LOG_DIR: jevLogs, OMC_OFF_RECORD: "1" };
-    const { writes, compacts, fetches } = await thresholdOf(env);
-    expect(writes.filter((path) => path.includes("checkpoint-jev-")).length).toBeGreaterThan(0);
-    expect(compacts.length).toBeGreaterThan(0);
-    expect(fetches.length).toBeGreaterThan(0);
-  });
-
-  it("control: the same session without the marker is compacted through Jev", async () => {
-    const jevLogs = join(dir, "jev-logs");
-    const env = { OMC_JEV: "compaction:active", OMC_JEV_COMPACT_BLOCKS: "active", TYPESAFE_API_KEY: "test-key", HOME: dir, OMC_JEV_LOG_DIR: jevLogs, OMC_OFF_RECORD: "1" };
-    const { fetches } = await compactWith(env);
-    expect(fetches.length).toBeGreaterThan(0);
   });
 });
 

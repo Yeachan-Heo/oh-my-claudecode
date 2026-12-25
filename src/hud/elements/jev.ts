@@ -5,7 +5,7 @@
  */
 
 import type { JevLiveState } from '../../hooks/jev/live-state.js';
-import { red } from '../colors.js';
+import { red, yellow } from '../colors.js';
 
 function pad(value: number): string {
   return String(value).padStart(2, '0');
@@ -25,7 +25,7 @@ function clock(time: number, now: number): string {
 }
 
 /**
- * Render the Jev state. An open breaker is red.
+ * Render the Jev state. An open breaker that holds back only low-priority points is yellow, any other one red.
  *
  * Format: jev:2 active 3 shadow breaker open until 10:31
  * When the breaker runs past midnight: breaker open until 00:05 on 2026-12-08
@@ -38,5 +38,5 @@ export function renderJev(state: JevLiveState | null | undefined, now: number = 
   const counts = `jev:${active} active ${shadow} shadow`;
   if (!state.open) return counts;
   const breaker = `breaker open until ${clock(state.open.until, now)}`;
-  return `${counts} ${red(breaker)}`;
+  return `${counts} ${state.open.scope === 'low' ? yellow(breaker) : red(breaker)}`;
 }

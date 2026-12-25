@@ -17,6 +17,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
 
 import { isJevLogContextEnabled, jevLogContextOf, resolveRequest } from '../../scripts/jev-resolve.mjs';
+import { parseJevConfig } from '../hooks/jev/config.ts';
+import { jevLogContextOf as tsJevLogContextOf } from '../hooks/jev/resolver.ts';
 
 const root = join(fileURLToPath(import.meta.url), '..', '..', '..');
 const NODE = process.execPath;
@@ -70,7 +72,7 @@ function envFor(dir, overrides = {}) {
   return { TYPESAFE_API_KEY: 'test-key', OMC_JEV: 'model-routing', OMC_JEV_LOG_DIR: dir, ...overrides };
 }
 
-describe('isJevLogContextEnabled', () => {
+describe('isJevLogContextEnabled parity with the TS config contract', () => {
   it.each([
     [{}, false],
     [{ OMC_JEV_LOG_CONTEXT: '' }, false],
@@ -80,8 +82,9 @@ describe('isJevLogContextEnabled', () => {
     [{ OMC_JEV_LOG_CONTEXT: ' 1 ' }, true],
     [{ OMC_JEV_LOG_CONTEXT: 'true' }, true],
     [{ OMC_JEV_LOG_CONTEXT: 'TRUE' }, true],
-  ])('%j -> %s', (env, expected) => {
+  ])('%j -> %s in both channels', (env, expected) => {
     expect(isJevLogContextEnabled(env)).toBe(expected);
+    expect(parseJevConfig({ OMC_JEV_LOG_DIR: tmp, ...env }).logContext).toBe(expected);
   });
 });
 
@@ -105,20 +108,12 @@ describe('jevLogContextOf', () => {
     expect(jevLogContextOf(source)).toEqual({});
   });
 
-  it('maps a hook input, camel case and mixed fields to the ids they name', () => {
-    expect(jevLogContextOf(HOOK_INPUT)).toEqual({
-      tool_use_id: 'toolu_01',
-      session_id: 'session-1',
-      cwd: '/work/project',
-      agent_id: 'agent-7',
-      agent_type: 'executor',
-    });
-    expect(jevLogContextOf({ toolUseId: 'a', sessionId: 'b', directory: 'c', agentId: 'd', agentType: 'e', promptId: 'f', request_id: 'g' })).toEqual({
-      tool_use_id: 'a', session_id: 'b', cwd: 'c', agent_id: 'd', agent_type: 'e', prompt_id: 'f', request_id: 'g',
-    });
-    expect(jevLogContextOf({ session_id: '', sessionId: 'second', cwd: 5, prompt_id: 'x'.repeat(2000) })).toEqual({
-      session_id: 'second', prompt_id: 'x'.repeat(1000),
-    });
+  it.each([
+    [HOOK_INPUT],
+    [{ toolUseId: 'a', sessionId: 'b', directory: 'c', agentId: 'd', agentType: 'e', promptId: 'f', request_id: 'g' }],
+    [{ session_id: '', sessionId: 'second', cwd: 5, prompt_id: 'x'.repeat(2000) }],
+  ])('matches the TS mirror for %j', (source) => {
+    expect(jevLogContextOf(source)).toEqual(tsJevLogContextOf(source));
   });
 });
 
@@ -368,7 +363,7 @@ describe('recordJevShadow with OMC_JEV_LOG_CONTEXT', () => {
   it('rotates shadow.jsonl before its own line with OMC_JEV_LOG_MAX_MB', async () => {
     const dir = freshDir();
     mkdirSync(join(dir, 'log'), { recursive: true });
-    const before = (JSON.stringify({ ts: '2026-11-01T00:00:00.000Z', point: 'model-routing', mode: 'shadow', pad: 'x'.repeat(80) }) + '\n').repeat(12_000);
+    const before = (JSON.stringify({ ts: '2026-11-01T00:00:00.000Z', point: 'intent', mode: 'shadow', pad: 'x'.repeat(80) }) + '\n').repeat(12_000);
     writeFileSync(join(dir, 'log', 'shadow.jsonl'), before);
     const exit = preload('exit-6.cjs', 'process.exit(6);\n');
     await runRecord({ cwd: dir, resolverPreload: exit, env: baseEnv(dir, { OMC_JEV_ENDPOINT: 'http://127.0.0.1:1', OMC_JEV_LOG_DIR: join(dir, 'log'), OMC_JEV_LOG_CONTEXT: '1', OMC_JEV_LOG_MAX_MB: '1' }) });

@@ -18,7 +18,7 @@ import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
 import { servedModelForLog } from '../../../scripts/lib/jev-private-paths.mjs';
 import { openRegularFile } from '../../../scripts/lib/regular-file.mjs';
 import { holdsPartOfKey, withheldText } from '../../../scripts/lib/jev-key-check.mjs';
-import { endpointProfileText, parseJevConfig, type JevConfig, type JevCoreConfig } from '../../hooks/jev/config.js';
+import { endpointProfileText, NAMED_ONLY_POINTS, parseJevConfig, type JevConfig, type JevCoreConfig } from '../../hooks/jev/config.js';
 import {
   jevEnvironment,
   readJevLiveState,
@@ -27,7 +27,8 @@ import {
   type JevPointState,
   type JevSettingsFile,
 } from '../../hooks/jev/live-state.js';
-import { JEV_POINTS, JEV_POINT_NAMES } from '../../../scripts/lib/jev-points.mjs';
+import { JUDGMENT_POINTS } from '../../hooks/jev/points.js';
+import { JEV_POINTS } from '../../../scripts/lib/jev-points.mjs';
 import type { JevPointStatus as RegistryStatus } from '../../../scripts/lib/jev-points.mjs';
 
 /** The fields of the judgment-point registry this command reads; `JEV_POINTS` has them. */
@@ -68,8 +69,6 @@ export interface JevStatus {
   /** The directory of the Jev logs that this status reads (OMC_JEV_LOG_DIR, else state/jev under the OMC root). */
   logDir: string;
   points: JevPointStatus[];
-  /** The names of OMC_JEV that name no point (ignoredPointNames); the parser ignores them. */
-  ignoredPoints: string[];
   /** The OMC_JEV_PROFILE value, and whether it names a known profile; null when the variable is unset. */
   profile: { name: string; known: boolean } | null;
   breaker: {
@@ -89,7 +88,7 @@ const STATE_RANK: Record<JevPointState, number> = { off: 0, shadow: 1, active: 2
 /** The bytes read for the last rows of the shadow log and its rotated archives, all the files counted together. */
 const LOG_TAIL_BYTES = 256 * 1024;
 /**
- * A rotated shadow log: rotateJevLog (scripts/jev-resolve.mjs) names it shadow-<YYYYMMDD-HHmmss>-<pid>.jsonl, in UTC.
+ * A rotated shadow log: rotateJevLog (src/hooks/jev/resolver.ts) names it shadow-<YYYYMMDD-HHmmss>-<pid>.jsonl, in UTC.
  * The group is the stamp. The process ID is not used to order the archives: two processes can rotate in the same second, and
  * the larger ID is not the later archive.
  */
@@ -97,28 +96,10 @@ const ROTATED_SHADOW_LOG = /^shadow-(\d{8}-\d{6})-\d+\.jsonl$/;
 
 type LogRow = Record<string, unknown>;
 
-/** Every judgment point of the registry, the named-only ones included. */
+/** Every judgment point: the declared ones, then the named-only points of OMC_JEV. */
 export function jevPointNames(): string[] {
-  return [...JEV_POINT_NAMES];
-}
-
-/**
- * The names of OMC_JEV that name no point of jevPointNames() and are not the `all` wildcard: the parser ignores them. Empty when
- * Jev is switched off, since every entry is then ignored.
- */
-export function ignoredPointNames(env: NodeJS.ProcessEnv, masterOff: boolean): string[] {
-  const raw = env.OMC_JEV?.trim();
-  if (!raw || masterOff) return [];
-  const known = new Set(jevPointNames());
-  const names = new Set<string>();
-  for (const entry of raw.split(',')) {
-    const token = entry.trim();
-    if (!token) continue;
-    const colon = token.lastIndexOf(':');
-    const name = colon === -1 ? token : token.slice(0, colon);
-    if (name && name !== 'all' && !known.has(name)) names.add(name);
-  }
-  return [...names];
+  const declared = Object.keys(JUDGMENT_POINTS);
+  return [...declared, ...[...NAMED_ONLY_POINTS].filter((name) => !declared.includes(name))];
 }
 
 export function jevPointStates(config: JevCoreConfig, registry: JevRegistry = JEV_POINTS): JevPointStatus[] {
@@ -389,7 +370,6 @@ export function collectJevStatus(
     },
     logDir: config.logDir,
     points,
-    ignoredPoints: ignoredPointNames(env, config.masterOff),
     profile: config.profile === null ? null : { name: config.profile, known: config.profileKnown },
     breaker: {
       enabled: settings?.breaker === true,
@@ -442,7 +422,6 @@ export function renderJevStatus(status: JevStatus, apiKey: string | null = null)
     `Profile: ${profileText(status.profile)}`,
     'Points (state, registry status):',
     ...status.points.map((point) => `  ${point.name.padEnd(width)}  ${point.state.padEnd(6)}  ${registryColumn(point)}`),
-    ...(status.ignoredPoints.length > 0 ? [`ignored, unknown points: ${status.ignoredPoints.join(', ')}`] : []),
     status.breaker.enabled
       ? `Breaker: ${status.breaker.open ? `open until ${status.breaker.open.until} (${status.breaker.open.reason})` : 'closed'}`
       : 'Breaker: off (OMC_JEV_BREAKER is not 1)',

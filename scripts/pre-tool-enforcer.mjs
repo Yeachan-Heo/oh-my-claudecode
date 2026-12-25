@@ -40,7 +40,7 @@ import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
 import { isSkillVisibleToUser } from './lib/skill-entitlements.mjs';
 import { bundledSkillKey, resolveSkillStatesFailOpen, skillStateDenialReason, skillStateOf, skillStatesEnabled } from './lib/skill-states.mjs';
 import { matchesOmcCliSubcommand } from './lib/omc-cli-match.mjs';
-import { isJevAppliedLogEnabled, isJevShadowOptedIn, jevModeFor, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
+import { isJevAppliedLogEnabled, isJevShadowOptedIn, jevModeFor, jevNoulOf, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { pointerSecretPath } from './lib/jev-pointer-secret-path.mjs';
 import { agentLimit, poolDir, poolEnabled, readPoolState, refusalText, reserveAgent, writePoolRow } from './lib/jev-pool.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
@@ -856,6 +856,8 @@ function shouldWarnForSlopFallbackLanguage(data, toolName, inspectedText) {
 
 // --- Jev script-side shadow points ---
 
+const SLOP_WARNING_QUESTIONS = JEV_POINTS['slop-warning'].variants.script.questionSets[0];
+
 const MODEL_ROUTING_QUESTIONS_BASE = JEV_POINTS['model-routing'].variants.script.questionSets[0];
 
 // OMC_JEV_MODEL_ROUTING_HINTS=1 adds two sentences to the effort question and a clause to
@@ -960,6 +962,38 @@ function effortFromScore(score, maxEffort) {
   const fraction = score - below;
   const index = fraction < 0.5 ? below : fraction > 0.5 ? below + 1 : below % 2 === 0 ? below : below + 1;
   return capEffort(EFFORT_LEVELS[index], maxEffort);
+}
+
+// OMC_JEV_SLOP_WARNING_APPLY=1 lets the active `slop-warning` answer decide whether the
+// warning is shown. Off by default: the heuristic decides and the answer is only logged.
+function isSlopWarningApplyEnabled(env = process.env) {
+  return ['1', 'true'].includes(String(env.OMC_JEV_SLOP_WARNING_APPLY ?? '').trim().toLowerCase());
+}
+
+// Probability of "yes" at or above which the active answer warns. Default 0.8;
+// OMC_JEV_SLOP_WARNING_THRESHOLD overrides it with a number above 0 up to 1.
+const DEFAULT_SLOP_WARNING_THRESHOLD = 0.8;
+
+function resolveSlopWarningThreshold(env = process.env) {
+  const raw = String(env.OMC_JEV_SLOP_WARNING_THRESHOLD ?? '').trim();
+  if (!raw) return DEFAULT_SLOP_WARNING_THRESHOLD;
+  const value = Number(raw);
+  if (Number.isFinite(value) && value > 0 && value <= 1) return value;
+  if (env.OMC_JEV_QUIET !== '1') {
+    console.error('[jev] slop-warning: OMC_JEV_SLOP_WARNING_THRESHOLD=' + raw.slice(0, 40) + ' is not a number above 0 up to 1; using ' + DEFAULT_SLOP_WARNING_THRESHOLD);
+  }
+  return DEFAULT_SLOP_WARNING_THRESHOLD;
+}
+
+function recordSlopWarningShadow(toolName, toolInput, warned, permissionMode, waitForAnswer) {
+  return recordJevShadow({
+    point: 'slop-warning',
+    state: { toolName, toolInput },
+    questions: SLOP_WARNING_QUESTIONS,
+    heuristic: warned,
+    permissionMode,
+    waitForAnswer,
+  });
 }
 
 const MODEL_ROUTING_METADATA_MAX_CHARS = 500;
@@ -1514,6 +1548,7 @@ function recordModelRoutingShadow(toolName, toolInput, updatedToolInput, permiss
           recordJevApplied(
             'model-routing',
             { subagent_type: originalInput.subagent_type || null, cause: JEV_APPLIED_CAUSES.marker, ...refusedLine },
+            undefined,
             {},
             join(stateDir, 'jev'),
           );
@@ -1597,7 +1632,7 @@ function flushJevRouting(output) {
       // output; values the call already had (explicit) or the agent definition gives (heuristic) are listed, not required.
       const decided = (entry) => entry && entry.source !== 'explicit' && entry.source !== 'heuristic';
       if ((decided(model) && sent.model !== model.to) || (decided(effort) && sent.effort !== effort.to)) return;
-      recordJevApplied('model-routing', { subagent_type, cause, ...markerLine, ...(model ? { model } : {}), ...(effort ? { effort } : {}) }, {}, fallbackLogDir);
+      recordJevApplied('model-routing', { subagent_type, cause, ...markerLine, ...(model ? { model } : {}), ...(effort ? { effort } : {}) }, undefined, {}, fallbackLogDir);
       return;
     }
     const carried = {
@@ -1605,7 +1640,7 @@ function flushJevRouting(output) {
       ...(effort && sent.effort === effort.to ? { effort } : {}),
     };
     if (carried.model || carried.effort) {
-      recordJevApplied('model-routing', { subagent_type, ...carried, ...(telemetry ? { cause: cause ?? JEV_APPLIED_CAUSES.jev, ...(refusedLine ?? {}) } : {}) }, {});
+      recordJevApplied('model-routing', { subagent_type, ...carried, ...(telemetry ? { cause: cause ?? JEV_APPLIED_CAUSES.jev, ...(refusedLine ?? {}) } : {}) }, undefined, {});
     }
   } catch {
     // The applied log is advisory: it must never cost the hook its output.
@@ -1623,12 +1658,31 @@ function generateSlopWarning(data, toolName) {
   const inspectedText = collectStringValues(toolInput)
     .concat(collectStringValues(promptLikeFields))
     .join('\n');
-  if (!shouldWarnForSlopFallbackLanguage(data, toolName, inspectedText)) return '';
+  let warned = shouldWarnForSlopFallbackLanguage(data, toolName, inspectedText);
+  let appliedAction = null;
+  // The heuristic inspects only SLOP_RISK_TOOL_NAMES, so only their calls wait for and take the active answer.
+  const applyAnswer = isSlopWarningApplyEnabled() && SLOP_RISK_TOOL_NAMES.has(toolName);
+  const jevResult = recordSlopWarningShadow(toolName, toolInput, warned, data.permission_mode, applyAnswer);
+  if (applyAnswer) {
+    // Only an active answer decides; shadow, degraded and missing answers keep the heuristic.
+    const noul = jevNoulOf(jevResult, 'slop_advisory');
+    if (noul !== undefined) {
+      const activeWarning = noul >= resolveSlopWarningThreshold();
+      if (activeWarning !== warned) {
+        appliedAction = {
+          action: { from: warned ? 'warn' : 'none', to: activeWarning ? 'warn' : 'none', noul },
+        };
+      }
+      warned = activeWarning;
+    }
+  }
+  if (!warned) return { warning: '', appliedAction };
 
-  return '[SLOP WARNING] Detected fallback/workaround language in this tool input. ' +
+  const warning = '[SLOP WARNING] Detected fallback/workaround language in this tool input. ' +
     'Do not make potential slop: avoid ad-hoc fallback layers, workaround shims, or environment-specific patches unless explicitly justified. ' +
     'For architecture concerns, consult the architect for a concrete design first. ' +
     'If this seems environment-specific, ask the user to confirm constraints before proceeding.';
+  return { warning, appliedAction };
 }
 
 function combineHookMessages(...messages) {
@@ -5503,7 +5557,9 @@ async function main() {
       updatedInputNote = downscale.note;
     }
 
-    const slopWarning = generateSlopWarning(data, toolName);
+    const { warning: slopWarning, appliedAction } = generateSlopWarning(data, toolName);
+    // A suppressed warning is applied as soon as it is decided; an added one only once it reaches the output.
+    if (appliedAction && appliedAction.action.to === 'none') recordJevApplied('slop-warning', appliedAction);
     let message;
     let delegationHint = '';
     if (BUILT_IN_TASK_LIST_TOOL_NAMES.has(toolName)) {
@@ -5610,6 +5666,9 @@ async function main() {
         ...(updatedToolInput ? { updatedInput: updatedToolInput } : {})
       }
     }, data, 2);
+    if (slopWarning && appliedAction && appliedAction.action.to === 'warn') {
+      recordJevApplied('slop-warning', appliedAction);
+    }
   } catch (error) {
     // On error, always continue. A decision noted before the error is not applied, so it is not recorded either.
     pendingJevRouting = undefined;

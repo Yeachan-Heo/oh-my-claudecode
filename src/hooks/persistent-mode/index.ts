@@ -59,6 +59,8 @@ import {
   restoreVerificationRequestIfAbsent,
   type VerificationState,
 } from '../ralph/index.js';
+import { applyRalphVerdictShadow } from '../ralph/jev-shadow.js';
+import type { UserStory } from '../ralph/prd.js';
 import { StopContext, isUserAbort, isContextLimitStop, isRateLimitStop, isExplicitCancelCommand, isAuthenticationError, isScheduledWakeupStop, isOversizeToolResultRedirectStop } from '../todo-continuation/index.js';
 import {
   isAutopilotActive,
@@ -68,6 +70,7 @@ import { readTeamPipelineState } from '../team-pipeline/state.js';
 import type { TeamPipelinePhase } from '../team-pipeline/types.js';
 import { getActiveAgentSnapshot } from '../subagent-tracker/index.js';
 import type { IdleNotificationRepoState } from './idle-repo-state.js';
+import { applyLoopContinuationShadow } from './jev-shadow.js';
 import { truncatePromptForEcho } from '../../lib/truncate-prompt.js';
 import { isModeActive } from '../mode-registry/index.js';
 import { namedWorkflowRuntimeSupported, validateNamedWorkflowState } from '../autopilot/named-workflow-resume-validator.js';
@@ -1357,6 +1360,23 @@ function checkArchitectRejectionInTranscript(
 }
 
 /**
+ * Bounded criteria excerpt for the ralph-verdict Jev shadow point: the story
+ * under review's acceptance criteria, or every PRD story's criteria for
+ * completion-scope verification. The resolver bounds the string before
+ * send/log.
+ */
+function verificationCriteriaExcerpt(
+  workingDir: string,
+  sessionId: string | undefined,
+  story?: UserStory | null,
+): string {
+  const criteria = story?.acceptanceCriteria
+    ?? readPrd(workingDir, sessionId)?.userStories.flatMap(s => s.acceptanceCriteria)
+    ?? [];
+  return criteria.join('; ');
+}
+
+/**
  * Check Ralph Loop state and determine if it should continue
  * Now includes Architect verification for completion claims
  */
@@ -1474,6 +1494,22 @@ async function checkRalphLoop(
     if (sessionId) {
       // Check for architect approval
       if (checkArchitectApprovalInTranscript(sessionId, verificationState, transcriptPath)) {
+        // Jev ralph-verdict shadow: the detected approval is the twin;
+        // in active mode, use Jev's verdict instead.
+        const verdict = await applyRalphVerdictShadow({
+          verdict: true,
+          prdContext: verificationCriteriaExcerpt(workingDir, sessionId, verifiedStory),
+          claim: verificationState.completion_claim,
+          criticMode: verificationState.critic_mode,
+        });
+        if (!verdict) {
+          // Jev active-mode override: completion verdict is false, continue loop
+          return {
+            shouldBlock: true,
+            message: '[jev-verdict] completion criteria not met; continuing iteration',
+            mode: 'ralph',
+          } as PersistentModeResult;
+        }
         if (verificationState.verification_scope === 'story' && verificationState.story_id) {
           const consumed = consumeStoryArchitectApproval(
             workingDir,
@@ -1580,6 +1616,22 @@ async function checkRalphLoop(
         ? checkArchitectRejectionInTranscript(sessionId, verificationState, transcriptPath)
         : { rejected: false, feedback: '' };
       if (verificationState && rejection.rejected) {
+        // Jev ralph-verdict shadow: the detected rejection is the twin;
+        // in active mode, use Jev's verdict instead.
+        const verdict = await applyRalphVerdictShadow({
+          verdict: false,
+          prdContext: verificationCriteriaExcerpt(workingDir, sessionId, verifiedStory),
+          claim: verificationState.completion_claim,
+          criticMode: verificationState.critic_mode,
+        });
+        if (verdict) {
+          // Jev active-mode override: completion verdict is true, exit loop
+          return {
+            shouldBlock: false,
+            message: '[jev-verdict] completion criteria met; exiting iteration',
+            mode: 'none',
+          } as PersistentModeResult;
+        }
         if (verificationState.verification_scope === 'story' && verificationState.story_id) {
           markStoryIncomplete(workingDir, verificationState.story_id, rejection.feedback, sessionId);
         }
@@ -2447,7 +2499,9 @@ export async function checkPersistentModes(
     sessionId,
     stopContext,
   );
-  return guarded;
+  // Jev loop-continuation shadow point: the guarded decision is the twin;
+  // the returned decision is byte-identical with and without a Jev key.
+  return applyLoopContinuationShadow({ result: guarded, sessionId });
 }
 
 /**

@@ -28,7 +28,7 @@ This guide covers migrations from v4.x onward. Find your current version below.
 
 ## v5.9.0: Deprecated APIs
 
-These symbols are deprecated in this release, and nothing below is removed yet. Each one is marked `@deprecated` in the source, except `omc config-stop-callback`, which prints a deprecation notice at runtime. Unless its row says otherwise, each is removed in the next major. Where an export is renamed, the declared name is in parentheses.
+These symbols are deprecated in this release, and nothing below is removed yet. Each one is marked `@deprecated` in the source, except `omc config-stop-callback` and the Jev `intent` settings, which print a deprecation notice at runtime. Unless its row says otherwise, each is removed in the next major. Where an export is renamed, the declared name is in parentheses.
 
 | Deprecated | Replacement | PR |
 | --- | --- | --- |
@@ -60,20 +60,8 @@ These symbols are deprecated in this release, and nothing below is removed yet. 
 | PreCompact restore (6): `findLatestCheckpointForRestore`, `formatCheckpointRestoreContext`, `markCheckpointRestored`, `CHECKPOINT_MAX_AGE_MS`, `CHECKPOINT_MAX_BYTES`, `RestoreCandidate` | no replacement; removed in the next major | #5466 |
 | Learner detection hook (5): `processResponseForDetection`, `getLastDetection`, `clearDetectionState`, `getDetectionStats`, `DetectionConfig` | no replacement; removed in the next major | #5503 |
 | `PersistentModeResult.mode` value `'todo-continuation'`, `PersistentModeResult.metadata.todoContinuationAttempts` | no replacement; `'todo-continuation'` is no longer produced and the metadata field is no longer set; both removed in the next major | #5507 |
+| `OMC_JEV=intent` (Jev point), `OMC_JEV_INTENT_APPLY` (env var) | no replacement; the intent point is retired (#5039), so both settings are ignored; SessionStart prints one notice per session (not from the HUD or per prompt); removed two minor releases after this release | #5474 |
 | Project memory helpers (3): `inferDirectiveFromPattern` (internal: not exported from the package root or its exports map), `updateDirectoryAccess`, `decayHotPaths` (the last two are exported from the package root) | no replacement; removed in the next major | #5523 |
-
----
-
-## v5.9.0: Removed Jev Points and Variables
-
-The Jev points `skill-trigger`, `task-size`, `loop-continuation`, `context-pruning`, `ralph-verdict`, `learner-extraction`, `slop-warning` and `simplifier-trigger`, and the retired `intent` point, are removed together with the TypeScript sending path. The registry keeps five points: `model-routing`, `compaction`, `delegation`, `content-rule-judge` and `session-routing`. There is no replacement for the settings below; each one is ignored:
-
-- `OMC_JEV=intent` (Jev point) and `OMC_JEV_INTENT_APPLY` (env var). The intent point was retired in #5039.
-- `OMC_JEV_PROFILE=evidenced`. The profile is no longer known, so it adds no points. `OMC_JEV_PROFILE=all-shadow` opts in every registered point that is not named-only (`model-routing` and `content-rule-judge`), in shadow; `compaction`, `delegation` and `session-routing` are named-only.
-- Removed point names in `OMC_JEV`. `omc jev status` and `omc doctor jev` list them as unknown.
-- The variables below. No code or test reads them on this release.
-
-`OMC_JEV_CRITICAL_THRESHOLD_ONLY`, `OMC_JEV_EXCERPT_CHARS_INTENT`, `OMC_JEV_EXCERPT_CHARS_LEARNER_EXTRACTION`, `OMC_JEV_EXCERPT_CHARS_LOOP_CONTINUATION`, `OMC_JEV_EXCERPT_CHARS_SKILL_TRIGGER`, `OMC_JEV_EXCERPT_CHARS_TASK_SIZE`, `OMC_JEV_INTENT_APPLY`, `OMC_JEV_LEARNER_HINT`, `OMC_JEV_LOOP_RELEASE_ONLY`, `OMC_JEV_LOOP_RELEASE_TEXT`, `OMC_JEV_SIMPLIFIER_APPLY`, `OMC_JEV_SLOP_WARNING_APPLY`, `OMC_JEV_SLOP_WARNING_THRESHOLD`, `OMC_JEV_STATE_OMIT_IDS`, `OMC_JEV_TASK_SIZE_NOTICE`, `OMC_JEV_TASK_SIZE_PREFIX_WINS`, `OMC_JEV_TASK_SIZE_SLASH_ANYWHERE`.
 
 ---
 

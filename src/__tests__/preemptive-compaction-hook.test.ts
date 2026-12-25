@@ -82,7 +82,7 @@ function runPostToolVerifier(
   env: NodeJS.ProcessEnv = {},
 ): Record<string, unknown> {
   // Do not inherit Jev opt-ins or credentials from the developer shell: an
-  // active judgment point would change the warnings under test and
+  // active context-pruning point would change the warnings under test and
   // send real requests.
   const baseEnv = Object.fromEntries(
     Object.entries(process.env).filter(([key]) => !key.startsWith('OMC_JEV') && key !== 'TYPESAFE_API_KEY'),

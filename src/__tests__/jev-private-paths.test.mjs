@@ -4,13 +4,16 @@
  * through maskJevState. Every path is invented.
  */
 
+import { execFile } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
 import { join, parse } from 'node:path';
+import process from 'node:process';
+import * as store from '../../scripts/lib/secret-store.mjs';
+import { fileURLToPath, URL } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
 
-import { omitSecretLines } from '../../hooks/jev-compaction.mjs';
-import { driveForms } from '../../scripts/lib/jev-mask.mjs';
 import { PRIVATE_PATH_MARKER, privatePathMask, pruningExcerpt, servedModelForLog } from '../../scripts/lib/jev-private-paths.mjs';
 import { JevStateMaskError, LINE_EXTENSION, SECRET_LINE, WINDOW_MARGIN, maskJevState } from '../../scripts/lib/jev-state-mask.mjs';
 
@@ -72,6 +75,8 @@ describe('pruningExcerpt: what context-pruning sends of a tool result', () => {
     expect(pruningExcerpt('plain text', { tool: 'WebFetch', input: {}, cwd: '/work/project' }, env)).toBe('');
   });
 });
+
+const ROOT = fileURLToPath(new URL('../..', import.meta.url));
 
 describe('pruningExcerpt: the calls that send nothing', () => {
   const env = { OMC_JEV_COMPACT_PRIVATE_PATHS: 'C:\\Users\\u\\Ledger' };
@@ -149,16 +154,6 @@ describe('a drive letter in the spellings of a listed path', () => {
     expect(hideSrc('open /c/srcutil.c')).toBe('open /c/srcutil.c');
     expect(hideSrc('open /c/src/a.c')).toBe(`open ${M}`);
   });
-  it('the compaction hook reads the drive forms derived from a Windows entry as a whole name; an entry as written as before', () => {
-    const derived = ['c:/src'];
-    expect(omitSecretLines('bindings/c/src/foo.c', derived)).toBe('bindings/c/src/foo.c');
-    expect(omitSecretLines('/c/srcutil.c', derived)).toBe('/c/srcutil.c');
-    expect(omitSecretLines('-I/c/src/a.c', derived)).toBe('-I/c/src/a.c');
-    expect(omitSecretLines('/c/src/a.c', derived)).toBe(SECRET_LINE);
-    expect(omitSecretLines('/mnt/c/src/a.c', derived)).toBe(SECRET_LINE);
-    expect(omitSecretLines('-I/c/src/a.c', ['/c/src'])).toBe(SECRET_LINE);
-    expect(omitSecretLines('bindings/c/src/foo.c', ['/c/src'])).toBe(SECRET_LINE);
-  });
   it('the Git Bash form after a JSON escape letter keeps its place in the mask; a "." or "~" before it does not', () => {
     const hideSrc = maskOf('/c/src');
     expect(hideSrc('x\\n/c/src/a.c')).toBe(`x\\n${M}`);
@@ -167,22 +162,158 @@ describe('a drive letter in the spellings of a listed path', () => {
     expect(hideSrc('./c/src/a.c')).toBe(`.${M}`);
     expect(hideSrc('~/c/src/a.c')).toBe(`~${M}`);
   });
-  it('the compaction hook holds a bare drive entry in its three spellings, and a drive form after a JSON escape letter', () => {
-    const forms = ['d:'].flatMap(driveForms);
-    expect(omitSecretLines('open D:/x', forms)).toBe(SECRET_LINE);
-    expect(omitSecretLines('open /d/x', forms)).toBe(SECRET_LINE);
-    expect(omitSecretLines('open /mnt/d/x', forms)).toBe(SECRET_LINE);
-    expect(omitSecretLines('x\\nD:\\x', forms)).toBe(SECRET_LINE);
-  });
-  it('the compaction hook reads the Git Bash form after a JSON escape letter, and not after "." or "~"', () => {
-    const forms = ['c:/src'];
-    for (const escape of ['\\n', '\\t', '\\r']) expect(omitSecretLines(`x${escape}/c/src/a.c`, forms), escape).toBe(SECRET_LINE);
-    expect(omitSecretLines('./c/src/a.c', forms)).toBe('./c/src/a.c');
-    expect(omitSecretLines('~/c/src/a.c', forms)).toBe('~/c/src/a.c');
-  });
 });
 
 // A real run of the hook: a stub Jev records the request, and the excerpt of context-pruning is read from it.
+describe('post-tool-verifier: the excerpt context-pruning sends, read from the request of the real hook', () => {
+  const LIST = 'C:\\Users\\u\\Ledger';
+  // The input, the list and the secret may be functions of the paths of the run (root, home, cwd, priv). rawRequests collects the body
+  // of each request as it was sent, so a test can look for a secret in the whole request.
+  async function sentExcerpts(input, list, secret, rawRequests = []) {
+    const root = mkdtempSync(join(tmpdir(), 'pruning-excerpt-'));
+    const home = join(root, 'home');
+    const cwd = join(root, 'project');
+    const priv = join(root, 'private');
+    mkdirSync(home, { recursive: true });
+    mkdirSync(cwd, { recursive: true });
+    mkdirSync(priv, { recursive: true });
+    const scene = { root, home, cwd, priv };
+    const body = typeof input === 'function' ? input(scene) : input;
+    const listed = typeof list === 'function' ? list(scene) : list;
+    const stored = typeof secret === 'function' ? secret(scene) : secret;
+    if (stored !== undefined) store.setSecret(join(home, 'omc', 'secrets'), { name: 'PRUNE_SECRET', kind: 'env', value: stored, allowedHosts: [] });
+    const bodies = [];
+    const server = createServer((req, res) => {
+      let body = '';
+      req.setEncoding('utf8');
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', () => {
+        rawRequests.push(body);
+        bodies.push(JSON.parse(body));
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ answers: { unknown: { type: 'noul', noul: 0 } } }));
+      });
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('OMC_JEV')));
+      Object.assign(env, {
+        HOME: home,
+        USERPROFILE: home,
+        CLAUDE_CONFIG_DIR: join(home, '.claude'),
+        CLAUDE_PLUGIN_ROOT: '',
+        DISABLE_OMC: '',
+        OMC_SKIP_HOOKS: '',
+        OMC_STATE_DIR: '',
+        TYPESAFE_API_KEY: 'test-key',
+        OMC_JEV: 'context-pruning:active',
+        OMC_JEV_LOG_DIR: join(root, 'jev-log'),
+        OMC_JEV_ENDPOINT: `http://127.0.0.1:${server.address().port}`,
+        OMC_JEV_TIMEOUT_MS: '10000',
+      });
+      if (listed !== undefined) env.OMC_JEV_COMPACT_PRIVATE_PATHS = listed;
+      if (stored !== undefined) Object.assign(env, { OMC_HOME: join(home, 'omc'), OMC_ENABLE_TOOLS: 'secrets' });
+      await new Promise((resolve, reject) => {
+        const child = execFile(process.execPath, [join(ROOT, 'scripts', 'post-tool-verifier.mjs')], { cwd, encoding: 'utf8', timeout: 30_000, env }, (error) => (error ? reject(error) : resolve()));
+        child.stdin.end(JSON.stringify({ cwd, session_id: 'session-1', context_window: { used_percentage: 80 }, ...body }));
+      });
+      return bodies.flatMap((body) => (body.state?.candidates ?? []).map((candidate) => candidate.excerpt));
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    }
+  }
+
+  it('a Read of a private file given in the Windows spelling: nothing of it is sent', async () => {
+    expect(await sentExcerpts({ tool_name: 'Read', tool_input: { file_path: 'C:\\Users\\u\\Ledger\\q3.csv' }, tool_response: 'Q3 total: 4711 EUR\nsecond line' }, LIST)).toEqual(['']);
+  }, 60_000);
+  it('a Grep under a private directory given in the Git Bash spelling: nothing of its output is sent', async () => {
+    expect(await sentExcerpts({ tool_name: 'Grep', tool_input: { pattern: 'total', path: '/c/Users/u/Ledger', output_mode: 'content' }, tool_response: { content: 'q3.csv:1:Q3 total: 4711 EUR' } }, LIST)).toEqual(['']);
+  }, 60_000);
+  it('a Bash command that reads a private file in the WSL spelling: nothing of its output is sent', async () => {
+    expect(await sentExcerpts({ tool_name: 'Bash', tool_input: { command: 'cat /mnt/c/users/U/ledger/q3.csv' }, tool_response: 'Q3 total: 4711 EUR' }, LIST)).toEqual(['']);
+  }, 60_000);
+  it('a Read of another file: its first line is sent with the private path hidden', async () => {
+    expect(await sentExcerpts({ tool_name: 'Read', tool_input: { file_path: '/work/readme.md' }, tool_response: 'see C:\\Users\\u\\Ledger\\q3.csv for totals' }, LIST)).toEqual([`see ${M} for totals`]);
+  }, 60_000);
+  it('a secret in the path of a private file: nothing of the file is sent, the stored value does not hide the path from the decision', async () => {
+    const privateDir = ({ priv: dir }) => join(dir, 'acme-corp', 'contracts');
+    expect(await sentExcerpts(
+      (scene) => ({ tool_name: 'Read', tool_input: { file_path: join(privateDir(scene), 'offer.md') }, tool_response: 'Offer for acme-corp: 42000 EUR' }),
+      privateDir,
+      'acme-corp',
+    )).toEqual(['']);
+  }, 60_000);
+  it('a secret in the text of a file outside the list: the excerpt sent holds it masked', async () => {
+    const excerpts = await sentExcerpts(
+      (scene) => ({ tool_name: 'Read', tool_input: { file_path: join(scene.cwd, 'notes.md') }, tool_response: 'Client: acme-corp, see notes' }),
+      ({ priv: dir }) => join(dir, 'acme-corp', 'contracts'),
+      'acme-corp',
+    );
+    expect(excerpts.join('\n')).toContain('[REDACTED]');
+    expect(excerpts.join('\n')).not.toContain('acme-corp');
+  }, 60_000);
+  it('a tool result given as an object, a config file whose secret holds a quote and a backslash: no form of the secret is sent', async () => {
+    const requests = [];
+    const excerpts = await sentExcerpts(
+      (scene) => {
+        const file_path = join(scene.cwd, 'config.json');
+        return { tool_name: 'Read', tool_input: { file_path }, tool_response: { type: 'text', file: { filePath: file_path, content: '{"dsn":"Zq8w\\"Kwlm\\\\Ruyt"}' } } };
+      },
+      ({ priv: dir }) => join(dir, 'acme-corp', 'contracts'),
+      'Zq8w"Kwlm\\Ruyt',
+      requests,
+    );
+    expect(excerpts.join('\n')).toContain('[REDACTED]');
+    expect(requests.join('')).not.toMatch(/Zq8w|Kwlm|Ruyt/);
+  }, 60_000);
+  it('a secret that holds a listed private path: none of its parts is sent', async () => {
+    const requests = [];
+    const excerpts = await sentExcerpts(
+      (scene) => ({ tool_name: 'Read', tool_input: { file_path: join(scene.cwd, 'notes.md') }, tool_response: `connect postgres://app:pa55word@db${scene.priv}/main ok` }),
+      ({ priv }) => priv,
+      ({ priv }) => `postgres://app:pa55word@db${priv}/main`,
+      requests,
+    );
+    expect(excerpts).toEqual(['connect [REDACTED] ok']);
+    expect(requests.join('')).not.toMatch(/pa55word/);
+  }, 60_000);
+  it('without a configured entry the output of a Bash command is sent as it is', async () => {
+    expect(await sentExcerpts({ tool_name: 'Bash', tool_input: { command: 'cat /mnt/c/users/U/ledger/q3.csv' }, tool_response: 'Q3 total: 4711 EUR' }, undefined)).toEqual(['Q3 total: 4711 EUR']);
+  }, 60_000);
+  it.each([
+    ['TaskOutput', { task_id: 'b1' }],
+    ['Task', { subagent_type: 'general', prompt: 'summarize every file in the ledger folder' }],
+    ['Agent', { subagent_type: 'general', prompt: 'summarize every file in the ledger folder' }],
+  ])('the result of a %s call: nothing of it is sent', async (tool_name, tool_input) => {
+    expect(await sentExcerpts({ tool_name, tool_input, tool_response: 'Q3 total: 4711 EUR' }, LIST)).toEqual(['']);
+  }, 60_000);
+  it('a Grep above the private directory: nothing of its output is sent', async () => {
+    expect(await sentExcerpts(({ root, priv }) => ({ tool_name: 'Grep', tool_input: { pattern: 'total', path: root, output_mode: 'content' }, tool_response: { content: `${priv}/q3.csv:1:Q3 total: 4711 EUR` } }), ({ priv }) => priv)).toEqual(['']);
+  }, 60_000);
+  it('a Read of a relative path that reaches the private directory: nothing is sent', async () => {
+    expect(await sentExcerpts({ tool_name: 'Read', tool_input: { file_path: '../private/q3.csv' }, tool_response: 'Q3 total: 4711 EUR' }, ({ priv }) => priv)).toEqual(['']);
+  }, 60_000);
+  it('a Read of a path under ~ in the list: nothing is sent', async () => {
+    expect(await sentExcerpts({ tool_name: 'Read', tool_input: { file_path: '~/vault/q3.csv' }, tool_response: 'Q3 total: 4711 EUR' }, ({ home }) => join(home, 'vault'))).toEqual(['']);
+  }, 60_000);
+  it('a Read of a path that climbs out of ~ into the list: nothing is sent', async () => {
+    expect(await sentExcerpts({ tool_name: 'Read', tool_input: { file_path: '~/../private/q3.csv' }, tool_response: 'Q3 total: 4711 EUR' }, ({ priv }) => priv)).toEqual(['']);
+  }, 60_000);
+  it('a Read of a file outside the list: its first line is sent with the listed path hidden', async () => {
+    expect(await sentExcerpts(({ priv }) => ({ tool_name: 'Read', tool_input: { file_path: '../readme.md' }, tool_response: `see ${priv}/q3.csv for totals` }), ({ priv }) => priv)).toEqual([`see ${M} for totals`]);
+  }, 60_000);
+  it('a bare drive entry holds the Read of a file on that drive; another Read is sent', async () => {
+    expect(await sentExcerpts({ tool_name: 'Read', tool_input: { file_path: 'D:\\x\\y.txt' }, tool_response: 'Q3 total: 4711 EUR' }, 'D:\\')).toEqual(['']);
+    expect(await sentExcerpts({ tool_name: 'Read', tool_input: { file_path: '/work/readme.md' }, tool_response: 'Q3 total: 4711 EUR' }, 'D:\\')).toEqual(['Q3 total: 4711 EUR']);
+  }, 60_000);
+  it('a Read whose text holds a drive path after a JSON newline: the path is hidden', async () => {
+    const [sent] = await sentExcerpts({ tool_name: 'Read', tool_input: { file_path: '/work/readme.md' }, tool_response: { content: 'x\nC:\\Users\\u\\Ledger\\q3.csv' } }, LIST);
+    expect(sent).toContain(M);
+    expect(sent).not.toMatch(/ledger|q3/i);
+  }, 60_000);
+});
+
 describe('privatePathMask: without a usable entry', () => {
   it.each([[undefined], [''], [' , '], ['ab, /,C:\\'], ['%2F,..'], ['~'], ['~/, ~\\ ,~//,~%2F']])('there is no mask for %j', (value) => {
     expect(privatePathMask(value === undefined ? {} : { OMC_JEV_COMPACT_PRIVATE_PATHS: value })).toBeUndefined();
@@ -280,19 +411,15 @@ describe('privatePathMask: spellings of a listed path', () => {
     expect(maskOf(list)('cat /vol/entry-0-x /vol/entry-199-x/a /vol/entry-200-x/a')).toBe(`cat ${M} ${M} /vol/entry-200-x/a`);
   });
 
-  // The compaction module reads the same key and drops a whole line that names a listed path.
-  it('changes every text whose line the compaction module drops for a listed path at the start of a path', () => {
-    const paths = ['/vol/acme-ledger'];
+  it('changes every text that names a listed path, also at the start of a path', () => {
     const texts = ['/vol/acme-ledger', '"/VOL/Acme-Ledger/a"', `${B}vol${B}acme-ledger`, `${B}/vol${B}/acme-ledger`, '/vol///acme-ledger.', 'file:///vol/acme-ledger/x'];
     for (const text of texts) {
-      expect(omitSecretLines(text, paths), text).not.toBe(text);
       expect(hide(text), text).toContain(M);
     }
   });
 
-  it('changes every text whose line the compaction module drops for a relative entry, after a separator too', () => {
+  it('changes a relative entry of the list also after a separator', () => {
     for (const text of ['kappa-box', './kappa-box/a.txt', '/work/KAPPA-BOX', `.${B}kappa-box`, 'file:///work/kappa-box']) {
-      expect(omitSecretLines(text, ['kappa-box']), text).not.toBe(text);
       expect(hide(text), text).toContain(M);
     }
   });
@@ -406,7 +533,7 @@ describe('pruningExcerpt: a drive entry in another spelling of the directory, re
   });
 });
 
-describe('privatePathMask and omitSecretLines: the drive forms both read', () => {
+describe('privatePathMask: the drive forms', () => {
   const windowsSrc = maskOf('C:\\src');
   it('does not hide a Git Bash form of a Windows entry after a name, a dot or a letter', () => {
     expect(windowsSrc('cat lib/c/src/a')).toBe('cat lib/c/src/a');
@@ -418,9 +545,6 @@ describe('privatePathMask and omitSecretLines: the drive forms both read', () =>
   });
   it('hides a file URL of a Git Bash entry, the drive letter in capitals', () => {
     expect(maskOf('/c/Users/u/Ledger')('open file:///C:/Users/u/Ledger/q3.csv')).toBe(`open file:///${M}`);
-  });
-  it.each(['open /mnt/c/users/U/ledger/q3.csv', 'x\\n/c/Users/u/Ledger/q3.csv', 'file:///C:/Users/u/Ledger/q3.csv'])('omits the line %j for an entry given in lower case as the hook reads it', (text) => {
-    expect(omitSecretLines(text, ['c:/users/u/ledger'])).not.toBe(text);
   });
 });
 

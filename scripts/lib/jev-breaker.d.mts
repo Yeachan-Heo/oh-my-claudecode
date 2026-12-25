@@ -4,8 +4,8 @@ export interface BreakerSettings {
   dir: string;
   /** Parent of the per-endpoint directories (also holds the openings log). */
   base?: string;
-  /** OMC_JEV_BREAKER_TIMEOUT_LOW=1: every opening of the breaker is written to the openings log. */
-  openingsLog?: boolean;
+  /** OMC_JEV_BREAKER_TIMEOUT_LOW=1: no-response failures are counted by point priority (scope low). */
+  timeoutLow?: boolean;
   /** Pause after a breaker write in milliseconds (tests only; default 50). */
   settleMs?: number;
   /** OMC_JEV_HOOK_DEADLINE (epoch ms): the hook kills this resolver 100 ms later, so a breaker write ends before that. */
@@ -16,6 +16,10 @@ export interface OpenBreaker {
   until: number;
   reason: string;
   since: number;
+  /** "low": only low-priority points wait (OMC_JEV_BREAKER_TIMEOUT_LOW). */
+  scope?: 'low';
+  /** Start of the stretch in which every point waited. */
+  since_all?: number;
 }
 
 export interface FailureClass {
@@ -30,10 +34,10 @@ export type AdmissionSkip =
 
 export const BREAKER_SECONDS: { transient: number; account: number; noResponse: number };
 export const BREAKER_MAX_SECONDS: number;
-export const POINT_PRIORITY: Readonly<Record<string, 'high' | 'medium'>>;
-export const PRIORITY_SHARE: Readonly<Record<'high' | 'medium', number>>;
+export const POINT_PRIORITY: Readonly<Record<string, 'high' | 'medium' | 'low'>>;
+export const PRIORITY_SHARE: Readonly<Record<'high' | 'medium' | 'low', number>>;
 
-export function pointPriority(point: string): 'high' | 'medium';
+export function pointPriority(point: string): 'high' | 'medium' | 'low';
 export function thresholdFor(limit: number, point: string): number;
 export function parseMaxRpm(raw: string | undefined): number | undefined;
 export function breakerSettings(env: NodeJS.ProcessEnv, endpoint: string, apiKey: string | null | undefined): BreakerSettings | undefined;
@@ -54,7 +58,9 @@ export function failureLogFields(
   error?: { status: number | null; kind: string; retry_s?: number };
   rpm?: { count: number; limit: number };
 };
-export function recordFailure(settings: BreakerSettings | undefined, failure: FailureClass | undefined, now?: number): OpenBreaker | undefined;
+export function recordFailure(settings: BreakerSettings | undefined, failure: FailureClass | undefined, now?: number, point?: string): OpenBreaker | undefined;
+export function breakerCovers(breaker: OpenBreaker | undefined, point: string | undefined): boolean;
+export function noticeWanted(breaker: OpenBreaker | undefined): boolean;
 export function openingsDirOf(settings: BreakerSettings): string;
 export function minuteKey(now?: number): string;
 export function grantedThisMinute(settings: BreakerSettings, now?: number): number;

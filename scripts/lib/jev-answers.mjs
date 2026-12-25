@@ -1,10 +1,10 @@
 /**
  * Readers of Jev answers: Noul (probability of yes), Choice and Score. One
- * definition of each, shared by the scripts. Pure
+ * definition of each, shared by the scripts and the TypeScript client. Pure
  * functions with no imports; the types are in jev-answers.d.mts.
  *
  * The readers look at the fields of an answer only. A caller that needs the
- * answer type checks `type` first. An answer marked
+ * answer type checks `type` first (jevNoulOf does for Noul). An answer marked
  * `truncated: true` (the local decision server cut the state to its token limit)
  * reads as no answer: the readers return undefined for it, as for a missing field.
  */
@@ -31,6 +31,16 @@ export function noulProbability(answer) {
 export function noulAsBoolean(answer) {
   const probability = noulProbability(answer);
   return probability === undefined ? null : probability >= NOUL_YES_THRESHOLD;
+}
+
+/** A Noul answer as yes: an unreadable value (missing, not finite, or outside 0-1) reads as no. */
+export function noulIsYes(answer) {
+  return noulAsBoolean(answer) === true;
+}
+
+/** Yes for a probability from noulProbability; undefined is not yes. */
+export function isYesProbability(probability) {
+  return probability !== undefined && probability >= NOUL_YES_THRESHOLD;
 }
 
 /** The choice of an answer in lower case, or undefined when it has none. */

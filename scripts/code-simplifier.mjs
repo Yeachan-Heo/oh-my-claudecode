@@ -23,6 +23,8 @@ import { execFileSync } from 'child_process';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
+import { jevNoulOf, jevStateIds, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
+import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { yieldToDispatcher } from './lib/stop-primary.mjs';
 import { isCodeSimplifierEnabled, readGlobalOmcConfig } from './lib/global-omc-config.mjs';
@@ -32,6 +34,15 @@ let contextText = null;
 const DEFAULT_EXTENSIONS = ['.ts', '.tsx', '.js', '.jsx', '.py', '.go', '.rs'];
 const DEFAULT_MAX_FILES = 10;
 const MARKER_FILENAME = 'code-simplifier-triggered.marker';
+const SIMPLIFIER_TRIGGER_QUESTIONS = JEV_POINTS['simplifier-trigger'].variants.script.questionSets[0];
+
+// OMC_JEV_SIMPLIFIER_APPLY=1 lets an active `simplifier-trigger` answer skip the reminder
+// when the probability of "yes" is below this value. Off by default.
+const SIMPLIFIER_SKIP_BELOW = 0.5;
+
+function isSimplifierApplyEnabled(env = process.env) {
+  return ['1', 'true'].includes(String(env.OMC_JEV_SIMPLIFIER_APPLY ?? '').trim().toLowerCase());
+}
 
 function getModifiedFiles(cwd, extensions, maxFiles) {
   try {
@@ -86,9 +97,11 @@ async function main() {
       process.stdout.write(JSON.stringify({ continue: true }) + '\n');
       return;
     }
+    setJevSessionId(data.session_id || data.sessionId, data.agent_id || data.agentId);
     contextText = await loadContextText();
 
     const cwd = data.cwd || data.directory || process.cwd();
+    await setJevHookContext(data);
     const stateDir = join(await resolveOmcStateRoot(cwd), 'state');
     const config = readGlobalOmcConfig();
 
@@ -117,6 +130,29 @@ async function main() {
     if (files.length === 0) {
       process.stdout.write(JSON.stringify({ continue: true }) + '\n');
       return;
+    }
+
+    const jevResult = recordJevShadow({
+      point: 'simplifier-trigger',
+      state: { ...jevStateIds({ cwd }), files, source: 'code-simplifier-stop' },
+      questions: SIMPLIFIER_TRIGGER_QUESTIONS,
+      heuristic: true,
+      permissionMode: data.permission_mode,
+      // The answer is read only with OMC_JEV_SIMPLIFIER_APPLY; without it the Stop does not wait for it.
+      waitForAnswer: isSimplifierApplyEnabled(),
+    });
+
+    // OMC_JEV_SIMPLIFIER_APPLY=1: an active answer below SIMPLIFIER_SKIP_BELOW skips the reminder.
+    // No trigger marker is written, so the next Stop asks again while the files stay modified.
+    if (isSimplifierApplyEnabled()) {
+      const noul = jevNoulOf(jevResult, 'simplification_worthy');
+      if (noul !== undefined && noul < SIMPLIFIER_SKIP_BELOW) {
+        recordJevApplied('simplifier-trigger', {
+          action: { from: 'remind', to: 'skip', noul },
+        });
+        process.stdout.write(JSON.stringify({ continue: true }) + '\n');
+        return;
+      }
     }
 
     // Write trigger marker to prevent re-triggering within this turn cycle

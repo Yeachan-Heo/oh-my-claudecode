@@ -1,6 +1,6 @@
 # Evidence: intent
 
-Registry status: `retired` (kept for compatibility, off by default, no plan to promote). The point was removed from the registry later, so that status no longer applies; this page stays as the record of the negative result. The point asks whether a prompt is an Intent-intake request.
+Registry status: `retired` (kept for compatibility, off by default, no plan to promote). The point asks whether a prompt is an Intent-intake request.
 
 Primary sources: [issue #4928](https://github.com/Yeachan-Heo/oh-my-claudecode/issues/4928) (labelled measurements of three points) and [pull request #5039](https://github.com/Yeachan-Heo/oh-my-claudecode/pull/5039) (negative result). The negative result is also listed in the [negative results table](../negative-results/README.md).
 
@@ -40,7 +40,7 @@ Primary sources: [issue #4928](https://github.com/Yeachan-Heo/oh-my-claudecode/i
 
 ## Decision
 
-- The data argue against acting on the answer, so no opt-in action was proposed for this point; the local `intent` hint was turned off. The already merged opt-in switch (`OMC_JEV_INTENT_APPLY`) has no supporting evidence and is retired and has no effect (#5039); the registry status was `retired` until the point was removed from the registry.
+- The data argue against acting on the answer, so no opt-in action was proposed for this point; the local `intent` hint was turned off. The already merged opt-in switch (`OMC_JEV_INTENT_APPLY`) has no supporting evidence and is retired and has no effect (#5039); the registry status is `retired`.
 
 ## Reconstruction note
 

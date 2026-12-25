@@ -29,9 +29,12 @@ import { join, dirname, resolve, normalize, sep } from "path";
 import { homedir } from "os";
 import { fileURLToPath, pathToFileURL } from "url";
 import { offRecordMarkedSync } from "./lib/off-record-gate.mjs";
+import { isJevShadowOptedIn, jevLastModel, jevLastRequestId, jevNoulOf, jevStateIds, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from "./lib/jev-shadow.mjs";
 import { ProgressState, classifyTranscript, isAcknowledgedBlockedExit, MAX_BLOCKS_WITHOUT_PROGRESS } from "./lib/jev-progress.mjs";
 import { CADENCE_WINDOW, cadenceHint, trailingThinStreak } from "./lib/cadence-hint.mjs";
 import { currentBlockerClassification, hasPlanId, isCappedReviewRefusalCurrent, ultragoalPlanDir, ultragoalPlanTerminal } from "./lib/ultragoal-plan.mjs";
+import { JEV_POINTS } from "./lib/jev-points.mjs";
+import { isYesProbability } from "./lib/jev-answers.mjs";
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { isAuthenticationError, isContextLimitStop, isUserAbort, stopReasonValues } from './lib/stop-reasons.mjs';
 import { denialLogDir, keyHash, writeDenialRow } from "./lib/jev-denial-counter.mjs";
@@ -65,12 +68,89 @@ let safeContinueFlushed = false;
 const safeContinueWaiters = [];
 /** Shared budget for all bridge delegation attempts inside one Stop event. */
 const BRIDGE_DELEGATION_TIMEOUT_MS = 6000;
+const LOOP_CONTINUATION_NOUL_QUESTIONS = JEV_POINTS["loop-continuation"].variants.script.questionSets[0];
+const LEARNER_EXTRACTION_QUESTIONS = JEV_POINTS["learner-extraction"].variants.script.questionSets[0];
+
+function isJevFlagOn(name, env = process.env) {
+  return ["1", "true"].includes(String(env[name] ?? "").trim().toLowerCase());
+}
+
+// OMC_JEV_LEARNER_HINT=1: when the active learner-extraction answer is at or above
+// this probability of "yes", the non-blocking Stop output carries a systemMessage
+// that points to /oh-my-claudecode:remember, at most once per session.
+const LEARNER_HINT_MIN_NOUL = 0.8;
+const LEARNER_HINT_MESSAGE =
+  "[JEV: LEARNER] The last response looks worth keeping; save it with /oh-my-claudecode:remember.";
+const LEARNER_HINT_MARKER = "jev-learner-hint.json";
+let learnerHintNoul;
+
+/** Stop output that releases the stop, with the learner hint when one is due and not yet shown in this session. */
+async function releaseOutput(directory, sessionId, hasValidSessionId) {
+  if (learnerHintNoul === undefined || !hasValidSessionId) return SAFE_CONTINUE;
+  const { sessionScopedPath: markerPath } = await resolveSessionStatePathsForHook(
+    directory,
+    "jev-learner-hint",
+    sessionId,
+    { fileName: LEARNER_HINT_MARKER },
+  );
+  if (!markerPath) return SAFE_CONTINUE;
+  if (existsSync(markerPath)) return SAFE_CONTINUE;
+  if (!writeJsonFile(markerPath, { ts: new Date().toISOString(), noul: learnerHintNoul })) return SAFE_CONTINUE;
+  // OMC_JEV_APPLIED_LOG: the active answer added the hint to this Stop's output.
+  recordJevApplied("learner-extraction", { action: { from: "none", to: "hint", noul: learnerHintNoul } });
+  return { ...SAFE_CONTINUE, systemMessage: LEARNER_HINT_MESSAGE };
+}
+
 function boundLastAssistantMessage(text, maxChars = 2000) {
   if (typeof text !== 'string') return null;
   const trimmed = text.trim();
   if (!trimmed) return null;
   return trimmed.length > maxChars ? trimmed.substring(0, maxChars) : trimmed;
 }
+
+function recordLoopContinuationShadow(state, heuristic, permissionMode) {
+  // Noul question ("Is the task complete?"): blocking the stop is an explicit
+  // "not complete"; a release carries no completion signal, so it is non-comparable.
+  const mappedHeuristic = heuristic.shouldBlock ? false : null;
+  return recordJevShadow({
+    point: "loop-continuation",
+    state,
+    questions: LOOP_CONTINUATION_NOUL_QUESTIONS,
+    heuristic: mappedHeuristic,
+    permissionMode,
+  });
+}
+
+async function recordLearnerExtractionShadow(data) {
+  const assistantMessage = data.last_assistant_message;
+  if (typeof assistantMessage !== "string" || !assistantMessage.trim() || !isJevShadowOptedIn("learner-extraction", process.env, data.permission_mode)) {
+    return;
+  }
+
+  try {
+    const detectorPath = join(__dirname, "..", "dist", "hooks", "learner", "detector.js");
+    if (!existsSync(detectorPath)) return;
+    const { detectExtractableMoment } = await import(pathToFileURL(detectorPath).href);
+    const detectionResult = detectExtractableMoment(assistantMessage);
+    const heuristic = detectionResult.detected;
+    const jevResult = recordJevShadow({
+      point: "learner-extraction",
+      state: { assistant_message: assistantMessage, user_message: null },
+      questions: LEARNER_EXTRACTION_QUESTIONS,
+      heuristic,
+      permissionMode: data.permission_mode,
+      // The answer is read only for the learner hint; without it the Stop does not wait for it.
+      waitForAnswer: isJevFlagOn("OMC_JEV_LEARNER_HINT"),
+    });
+    if (isJevFlagOn("OMC_JEV_LEARNER_HINT")) {
+      const noul = jevNoulOf(jevResult, "extractable_moment");
+      if (noul !== undefined && noul >= LEARNER_HINT_MIN_NOUL) learnerHintNoul = noul;
+    }
+  } catch {
+    // Missing optional detector output or resolver plumbing must not affect Stop.
+  }
+}
+
 
 function getSafetyTimeoutMs() {
   const raw = (process.env.OMC_PERSISTENT_MODE_TIMEOUT_MS || "").trim();
@@ -193,6 +273,132 @@ function readJsonFile(path) {
   } catch {
     return null;
   }
+}
+
+/**
+ * Check if the state file has been modified since it was last read.
+ * Re-reads the state from disk and verifies that key identifiers
+ * (session_id, iteration, updated_at, active, phase, current_phase and the
+ * _meta.written_at generation stamp) haven't changed.
+ * Returns true if the state is safe to write (unchanged), false otherwise.
+ */
+function isStateUnchangedSinceJevRequest(originalState, statePath) {
+  if (!originalState || !statePath) return false;
+  const currentState = readJsonFile(statePath);
+  if (!currentState) return false;
+  
+  // Verify key identifiers haven't changed
+  if (originalState.session_id !== currentState.session_id) return false;
+  if (originalState.iteration !== currentState.iteration) return false;
+  if (originalState.updated_at !== currentState.updated_at) return false;
+  if (originalState.active !== currentState.active) return false;
+  if (originalState.phase !== currentState.phase) return false;
+  if (originalState.current_phase !== currentState.current_phase) return false;
+  if (originalState._meta?.written_at !== currentState._meta?.written_at) return false;
+  
+  return true;
+}
+
+function jevSaysTaskComplete(result) {
+  // jevNoulOf() requires an active result, a Noul answer to this question and a value in 0-1.
+  return isYesProbability(jevNoulOf(result, "task_complete"));
+}
+
+/**
+ * OMC_JEV_LOOP_RELEASE_ONLY=1: a Jev "task complete" answer releases only the
+ * Stop it was asked about. The mode is not completed: its state stays active
+ * with the counter already advanced, and the next Stop asks Jev again. The
+ * user ends the loop with /oh-my-claudecode:cancel. Without the variable a
+ * "task complete" answer completes the mode (completeModeFromJev).
+ */
+function isJevLoopReleaseOnly() {
+  return isJevFlagOn("OMC_JEV_LOOP_RELEASE_ONLY");
+}
+
+/**
+ * Outcome of a Jev "task complete" answer for one mode: null when Jev did not
+ * say complete, with OMC_JEV_LOOP_RELEASE_ONLY "released" (without completing
+ * the mode) or,
+ * when the mode ended while Jev was answering, "cancelled" (a silent release,
+ * see isModeEndedSinceJevRequest); otherwise the
+ * completeModeFromJev() outcome.
+ */
+function jevCompletionOutcome(result, state, statePath, heuristicShouldBlock) {
+  if (!jevSaysTaskComplete(result)) return null;
+  if (!isJevLoopReleaseOnly()) return completeModeFromJev(state, statePath);
+  if (isStateUnchangedSinceJevRequest(state, statePath)) {
+    // OMC_JEV_APPLIED_LOG: Record only when Jev's "task complete" actually released a Stop the heuristic would have blocked
+    // (a child Ralph under an active autopilot passes false: the autopilot handler decides that Stop).
+    if (heuristicShouldBlock) {
+      const modeName = /([^\\/]+)-state\.json$/.exec(statePath)?.[1] ?? null;
+      recordJevApplied("loop-continuation", { mode: modeName, block: { from: true, to: false }, noul: jevNoulOf(result, "task_complete") });
+    }
+    return "released";
+  }
+  return isModeEndedSinceJevRequest(statePath) ? "cancelled" : null;
+}
+
+/**
+ * True when the mode ended while Jev was answering: cancel removed the state
+ * file (#2088), or another writer persisted it as inactive (for example
+ * transitionPhase(..., "complete") keeps the file with active: false). Such a
+ * Stop is released silently; a state that is still active but changed keeps
+ * blocking.
+ */
+function isModeEndedSinceJevRequest(statePath) {
+  if (!shouldWriteStateBack(statePath)) return true;
+  return readJsonFile(statePath)?.active === false;
+}
+
+/** Stop output for a release that leaves the mode active; see isJevLoopReleaseOnly(). */
+function jevReleaseOnlyStopOutput(modeName) {
+  return {
+    ...SAFE_CONTINUE,
+    systemMessage: `[JEV-COMPLETION] Task complete per Jev answer; this Stop is released and ${modeName} mode stays active. Run /oh-my-claudecode:cancel to end it.`,
+  };
+}
+
+/**
+ * Stop output for a completeModeFromJev() outcome that releases the stop. A
+ * Stop hook's `decision` accepts only "approve" or "block", so a release omits
+ * it; `systemMessage` is the field shown to the user. A cancelled mode is
+ * released silently, like every other stop whose state file is gone.
+ */
+function jevCompletionStopOutput(outcome, modeName) {
+  if (outcome === "released") return jevReleaseOnlyStopOutput(modeName);
+  if (outcome !== "completed") return SAFE_CONTINUE;
+  return {
+    ...SAFE_CONTINUE,
+    systemMessage: `[JEV-COMPLETION] Task complete per Jev answer; ${modeName} mode exited and transitioned to completion.`,
+  };
+}
+
+/**
+ * Persist the terminal state for a Jev-confirmed completion.
+ * - "completed": the terminal state reached disk.
+ * - "cancelled": the mode ended while Jev was answering (the state file is
+ *   gone, #2088, or now says active: false); it is not written back.
+ * - null: the state changed meanwhile or the write failed; the caller keeps
+ *   blocking, so Stop is never released while the file still says active: true.
+ */
+function completeModeFromJev(state, statePath) {
+  if (isStateUnchangedSinceJevRequest(state, statePath)) {
+    const terminalState = {
+      ...state,
+      active: false,
+      current_phase: "complete",
+      phase: "complete",
+      completed_at: new Date().toISOString(),
+    };
+    if (shouldWriteStateBack(statePath) && writeJsonFile(statePath, terminalState)) {
+      Object.assign(state, terminalState);
+      // OMC_JEV_APPLIED_LOG: Jev's "task complete" ended the mode instead of blocking the stop.
+      const modeName = /([^\\/]+)-state\.json$/.exec(statePath)?.[1] ?? null;
+      recordJevApplied("loop-continuation", { mode: modeName, completed: { from: false, to: true } });
+      return "completed";
+    }
+  }
+  return isModeEndedSinceJevRequest(statePath) ? "cancelled" : null;
 }
 
 /**
@@ -1957,10 +2163,17 @@ async function main() {
       } catch { /* never breaks the hook */ }
     }
     herdrStopInput = data;
+    setJevSessionId(data.session_id || data.sessionId, data.agent_id || data.agentId);
 
     // The stop_hook_active guard runs after the Ralph state read: a forced
     // continuation re-enters here carrying the reviewer's verdict, and that
     // verdict still has to be consumed. See the guard below.
+
+    await setJevHookContext(data);
+
+    // Stop supplies the assistant response text directly; only load the
+    // existing detector when this advisory point is explicitly enabled.
+    await recordLearnerExtractionShadow(data);
 
     const directory = data.cwd || data.directory || process.cwd();
     const sessionIdRaw = data.sessionId || data.session_id || data.sessionid || "";
@@ -2172,9 +2385,36 @@ async function main() {
       return;
     }
 
+    // OMC_JEV_APPLIED_LOG: the noul of a child Ralph that Jev released while its autopilot parent decides the Stop;
+    // its row is written only if the parent then releases the Stop too.
+    let childRalphRelease = null;
+    // The request_id and the served model are kept because the parent's later request replaces
+    // the point's last ones: the child's row names the model of the child's own answer.
+    const takeChildRalphRelease = (result) => {
+      const noul = jevNoulOf(result, "task_complete");
+      return noul === undefined ? null : { noul, requestId: jevLastRequestId("loop-continuation"), model: jevLastModel("loop-continuation") };
+    };
+    const writeChildRalphRelease = () => {
+      if (childRalphRelease === null) return;
+      recordJevApplied(
+        "loop-continuation",
+        { mode: "ralph", block: { from: true, to: false }, noul: childRalphRelease.noul },
+        childRalphRelease.requestId,
+        {},
+        undefined,
+        childRalphRelease.model,
+      );
+      childRalphRelease = null;
+    };
+    // A release (continue: true) of this Stop writes the deferred child Ralph row; a block or a halt does not.
+    const emitStop = (output, options) => {
+      if (output.continue === true) writeChildRalphRelease();
+      emit(output, options);
+    };
+
     // Priority 1: Ralph Loop (explicit persistence mode)
     // Skip if state is stale (older than 2 hours) - prevents blocking new sessions
-    if (
+    ralphPriority: if (
       isAuthoritativeModeActive(stateDir, "ralph", ralph, sessionId) && !isAwaitingConfirmation(ralph.state) &&
       !isStaleState(ralph.state) &&
       isStateForCurrentProject(ralph.state, directory, ralph.isGlobal)
@@ -2185,6 +2425,15 @@ async function main() {
       if (sessionMatches) {
         const iteration = ralph.state.iteration || 1;
         const maxIter = ralph.state.max_iterations || 100;
+        const autopilotSessionMatches = hasValidSessionId
+          ? autopilot.state?.session_id === sessionId
+          : !autopilot.state?.session_id || autopilot.state.session_id === sessionId;
+        const hasActiveAutopilotForSession = Boolean(
+          autopilot.state?.active && !isAwaitingConfirmation(autopilot.state) &&
+          (!isStaleState(autopilot.state) || autopilot.state.workflow) &&
+          isStateForCurrentProject(autopilot.state, directory, autopilot.isGlobal) &&
+          autopilotSessionMatches
+        );
         // Hard max: check the iteration count directly against the security
         // limit before continuing or extending, so a high max_iterations value
         // cannot bypass it (mirrors src/hooks/persistent-mode/index.ts).
@@ -2237,6 +2486,38 @@ async function main() {
             reason = errorGuidance + reason;
           }
 
+          const heuristic = {
+            mode: "ralph",
+            shouldBlock: true,
+            iteration: ralph.state.iteration,
+            maxIterations: maxIter,
+          };
+          const judgmentState = {
+            mode_name: "ralph",
+            ...jevStateIds({ session_id: sessionId || null }),
+            iteration: ralph.state.iteration,
+            phase: null,
+            should_block: true,
+            continuation_excerpt: reason,
+            last_assistant_message: boundLastAssistantMessage(data.last_assistant_message),
+          };
+          const jevResult = recordLoopContinuationShadow(judgmentState, heuristic, data.permission_mode);
+
+          const jevCompletion = jevCompletionOutcome(jevResult, ralph.state, ralph.path, heuristic.shouldBlock && !hasActiveAutopilotForSession);
+
+          if (jevCompletion) {
+            if (!hasActiveAutopilotForSession) {
+              emit(jevCompletionStopOutput(jevCompletion, "ralph"));
+              return;
+            }
+
+            // Ralph is a child workflow here, completed or cancelled; let the
+            // active autopilot handler below decide Stop instead of releasing
+            // the turn.
+            if (jevCompletion === "released") childRalphRelease = takeChildRalphRelease(jevResult);
+            break ralphPriority;
+          }
+
           if (cadence) reason += await cadenceReasonLine(cadence.window, { trackingPath: subagentTrackingPath, data, sessionId });
           emit({
             decision: "block",
@@ -2255,11 +2536,40 @@ async function main() {
         writeJsonFile(ralph.path, ralph.state);
 
         const ralphExtendedReason = `[RALPH LOOP - EXTENDED] Max iterations reached; extending to ${ralph.state.max_iterations} and continuing. When FULLY complete (after Architect verification), run /oh-my-claudecode:cancel (or --force).`;
-        emit({
-          decision: "block",
-          reason: ralphExtendedReason,
-        });
-        return;
+        const jevExtendResult = recordLoopContinuationShadow({
+          mode_name: "ralph",
+          ...jevStateIds({ session_id: sessionId || null }),
+          iteration: ralph.state.iteration,
+          phase: null,
+          should_block: true,
+          continuation_excerpt: ralphExtendedReason,
+          last_assistant_message: boundLastAssistantMessage(data.last_assistant_message),
+        }, {
+          mode: "ralph",
+          shouldBlock: true,
+          iteration: ralph.state.iteration,
+          maxIterations: ralph.state.max_iterations,
+        }, data.permission_mode);
+        
+        const jevCompletionAtExtend = jevCompletionOutcome(jevExtendResult, ralph.state, ralph.path, !hasActiveAutopilotForSession);
+
+        if (!jevCompletionAtExtend) {
+          emit({
+            decision: "block",
+            reason: ralphExtendedReason,
+          });
+          return;
+        }
+
+        if (!hasActiveAutopilotForSession) {
+          emit(jevCompletionStopOutput(jevCompletionAtExtend, "ralph"));
+          return;
+        }
+
+        // Completed or cancelled child Ralph: continue into the active
+        // autopilot handler below.
+        if (jevCompletionAtExtend === "released") childRalphRelease = takeChildRalphRelease(jevExtendResult);
+        break ralphPriority;
       }
     }
 
@@ -2320,11 +2630,11 @@ async function main() {
         };
         const ultragoalRelease = (systemMessage) => {
           if (finalizeBlocks && finalizeBlock()) return;
-          return emit({ continue: true, suppressOutput: true, systemMessage: [systemMessage, finalizeText].filter(Boolean).join("\n") || undefined });
+          return emitStop({ continue: true, suppressOutput: true, systemMessage: [systemMessage, finalizeText].filter(Boolean).join("\n") || undefined });
         };
         // A soft release (acknowledged blocked exit, human_blocked, background wait) is never a block: the finalize text goes to its system message.
         const ultragoalSoftRelease = (systemMessage, options) =>
-          emit({ continue: true, suppressOutput: true, systemMessage: [systemMessage, finalizeText].filter(Boolean).join("\n") || undefined }, options);
+          emitStop({ continue: true, suppressOutput: true, systemMessage: [systemMessage, finalizeText].filter(Boolean).join("\n") || undefined }, options);
         if (stopProgressEnabled()) {
           // Progress release (opt-in): the acknowledged blocked exit and a block
           // series with the progress condition replace the silent reinforcement
@@ -2516,7 +2826,7 @@ async function main() {
           return;
         }
         if (hasNamedWorkflowMarkers(autopilot.state) && !isWorkflowRuntimeSupported()) {
-          emit(SAFE_CONTINUE);
+          emitStop(SAFE_CONTINUE);
           return;
         }
         const workflowAdvance = advanceWorkflowOnStop(autopilot.state, data, sessionId);
@@ -2533,7 +2843,7 @@ async function main() {
           } else if (hasNamedWorkflowMarkers(commit.state) && (!isValidWorkflowDescriptor(commit.state.workflow) || !isValidWorkflowTrackingState(commit.state, sessionId))) {
             emit({ continue: false, stopReason: "[AUTOPILOT WORKFLOW] workflow_descriptor_integrity_failed. Run /cancel and re-invoke the workflow." });
           } else {
-            emit(hasNamedWorkflowMarkers(commit.state) ? workflowStopResponse(commit.state) : SAFE_CONTINUE);
+            emitStop(hasNamedWorkflowMarkers(commit.state) ? workflowStopResponse(commit.state) : SAFE_CONTINUE);
           }
           return;
         }
@@ -2559,32 +2869,38 @@ async function main() {
           if (refresh.integrityFailed || (hasNamedWorkflowMarkers(refresh.state) && (!isValidWorkflowDescriptor(refresh.state.workflow) || !isValidWorkflowTrackingState(refresh.state, sessionId)))) {
             emit({ continue: false, stopReason: "[AUTOPILOT WORKFLOW] workflow_descriptor_integrity_failed. Run /cancel and re-invoke the workflow." });
           } else {
-            emit(refresh.committed ? workflowStopResponse(refresh.state) : SAFE_CONTINUE);
+            emitStop(refresh.committed ? workflowStopResponse(refresh.state) : SAFE_CONTINUE);
           }
           return;
         }
         const phase = getAutopilotPhase(autopilot.state);
         if (phase !== "complete") {
           const loadedSnapshot = JSON.stringify(autopilot.state);
+          const releaseOnly = isJevLoopReleaseOnly();
           const currentCount = autopilot.state.reinforcement_count || 0;
-          const newCount = currentCount + 1;
+          const reinforcementLimitReached = currentCount >= 20;
+          // Release-only still asks Jev at the cap without advancing the bounded fallback counter.
+          // The capped fallback releases; only a valid active answer refreshes the heartbeat (after the request).
+          const newCount = releaseOnly ? Math.min(currentCount + 1, 20) : currentCount + 1;
           if (newCount <= 20) {
             const toolError = readLastToolError(toolErrorPath);
             const errorGuidance = getToolErrorRetryGuidance(toolError);
             const cadence = cadenceHintEnabled() ? cadenceStep(autopilot.state.cadence, { transcriptPath: criticalTranscriptPath, directory }) : null;
-            const reinforced = { ...autopilot.state, reinforcement_count: newCount, last_checked_at: new Date().toISOString(), ...(cadence ? { cadence } : {}) };
-            let committed = false;
-            const locked = withStateFileLockSync(autopilot.path, () => {
-              const current = readJsonFile(autopilot.path);
-              if (!current || JSON.stringify(current) !== loadedSnapshot) return;
-              committed = writeJsonFile(autopilot.path, reinforced);
-            });
-            if (!locked.acquired || !committed) {
-              if (!locked.acquired) reportLockFailure('Autopilot state reinforcement');
-              emit(SAFE_CONTINUE);
-              return;
+            if (!reinforcementLimitReached) {
+              const reinforced = { ...autopilot.state, reinforcement_count: newCount, last_checked_at: new Date().toISOString(), ...(cadence ? { cadence } : {}) };
+              let committed = false;
+              const locked = withStateFileLockSync(autopilot.path, () => {
+                const current = readJsonFile(autopilot.path);
+                if (!current || JSON.stringify(current) !== loadedSnapshot) return;
+                committed = writeJsonFile(autopilot.path, reinforced);
+              });
+              if (!locked.acquired || !committed) {
+                if (!locked.acquired) reportLockFailure('Autopilot state reinforcement');
+                emitStop(SAFE_CONTINUE);
+                return;
+              }
+              autopilot.state = reinforced;
             }
-            autopilot.state = reinforced;
 
             const cancelGuidance = hasValidSessionId && autopilot.state.session_id === sessionId
               ? " When all phases are complete, run /oh-my-claudecode:cancel to cleanly exit and clean up this session's autopilot state files. If cancel fails, retry with /oh-my-claudecode:cancel --force."
@@ -2593,12 +2909,53 @@ async function main() {
             if (errorGuidance) {
               reason = errorGuidance + reason;
             }
-            if (cadence) reason += await cadenceReasonLine(cadence.window, { trackingPath: subagentTrackingPath, data, sessionId });
-            emit({
-              decision: "block",
-              reason: reason,
-            });
-            return;
+
+            const jevAutopilotResult = recordLoopContinuationShadow({
+              mode_name: "autopilot",
+              ...jevStateIds({ session_id: sessionId || null }),
+              iteration: newCount,
+              phase,
+              // At the cap (release-only) the fallback releases Stop unless Jev answers.
+              should_block: !reinforcementLimitReached,
+              continuation_excerpt: reason,
+              last_assistant_message: boundLastAssistantMessage(data.last_assistant_message),
+            }, {
+              mode: "autopilot",
+              shouldBlock: !reinforcementLimitReached,
+              iteration: newCount,
+              phase,
+            }, data.permission_mode);
+
+            // Capped: only a valid Jev answer given while the state is still current may block. The
+            // heartbeat write doubles as that check, so a state cancelled or changed meanwhile releases.
+            let refreshed = false;
+            if (reinforcementLimitReached && jevNoulOf(jevAutopilotResult, "task_complete") !== undefined) {
+              // Keep the count, refresh the heartbeat so isStaleState() does not end per-Stop judgment.
+              // Same snapshot and lock checks; a changed or removed state is left alone.
+              const heartbeat = { ...autopilot.state, last_checked_at: new Date().toISOString(), ...(cadence ? { cadence } : {}) };
+              withStateFileLockSync(autopilot.path, () => {
+                const current = readJsonFile(autopilot.path);
+                if (!current || JSON.stringify(current) !== loadedSnapshot) return;
+                refreshed = writeJsonFile(autopilot.path, heartbeat);
+              });
+              if (refreshed) autopilot.state = heartbeat;
+            }
+
+            const jevAutopilotCompletion = jevCompletionOutcome(jevAutopilotResult, autopilot.state, autopilot.path, !reinforcementLimitReached);
+            if (jevAutopilotCompletion) {
+              if (jevAutopilotCompletion === "released") writeChildRalphRelease();
+              emit(jevCompletionStopOutput(jevAutopilotCompletion, "autopilot"));
+              return;
+            }
+
+            if (!reinforcementLimitReached || refreshed) {
+              if (cadence) reason += await cadenceReasonLine(cadence.window, { trackingPath: subagentTrackingPath, data, sessionId });
+              emit({
+                decision: "block",
+                reason: reason,
+              });
+              return;
+            }
           }
         }
       }
@@ -2607,7 +2964,7 @@ async function main() {
     // Priority 2.5: Autoresearch (stateful single-mission runtime)
     const autoresearch = await checkAutoresearch(directory, stateSessionId, data);
     if (autoresearch && autoresearch !== AUTORESEARCH_INACTIVE) {
-      emit(autoresearch);
+      emitStop(autoresearch);
       return;
     }
 
@@ -2727,17 +3084,21 @@ async function main() {
       return;
     }
 
-    // No blocking needed. A finalize release keeps its system message; the idle notification still goes out.
+    // No blocking needed. A finalize release keeps its system message; the idle notification and the learner hint still go out.
     if (sessionId && shouldSendIdleNotification(stateDir)) {
       if (dispatchIdleNotificationInBackground(sessionId, directory, data.last_assistant_message)) {
         recordIdleNotificationSent(stateDir);
       }
     }
+    // No mode blocked: a child Ralph that Jev released was what let this Stop through.
+    writeChildRalphRelease();
+    const output = await releaseOutput(directory, sessionId, hasValidSessionId);
     const systemMessage = [
       endGate?.systemMessage,
       researchGate?.decision === "release" ? researchGate.systemMessage : undefined,
+      output.systemMessage,
     ].filter(Boolean).join("\n");
-    emit(systemMessage ? { ...SAFE_CONTINUE, systemMessage } : SAFE_CONTINUE);
+    emit(systemMessage ? { ...output, systemMessage } : output);
   } catch (error) {
     // On any error, allow stop rather than blocking forever
     if (stopInput) recordChannelStopRow();

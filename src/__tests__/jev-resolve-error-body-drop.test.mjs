@@ -24,14 +24,14 @@ const ENDPOINT = 'http://127.0.0.1:9/v1/systemone';
 function jevEnv(caseName) {
   return {
     TYPESAFE_API_KEY: 'test-key',
-    OMC_JEV: 'model-routing',
+    OMC_JEV: 'slop-warning',
     OMC_JEV_LOG_DIR: join(tmp, caseName),
     OMC_JEV_ENDPOINT: ENDPOINT,
   };
 }
 
 function request() {
-  return { point: 'model-routing', state: { toolName: 'Bash' }, questions: QUESTIONS, heuristic: false };
+  return { point: 'slop-warning', state: { toolName: 'Bash' }, questions: QUESTIONS, heuristic: false };
 }
 
 /** A failed response with an unended body; `cancelled` counts the calls that drop it. */

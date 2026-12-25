@@ -1,30 +1,99 @@
 /**
- * The literal loopback exception to the Jev key rule, as the configuration and the breaker scope see it. A 127.0.0.1 or
- * [::1] endpoint needs no key; localhost is a remote address and needs one. The request that carries or withholds the
- * key is checked on the script side (src/__tests__/jev-resolve-script.test.mjs).
+ * The literal loopback exception to the Jev key rule. A 127.0.0.1 or [::1] endpoint needs no key and never receives
+ * one. localhost is a remote address: it needs the key and receives it. The default endpoint with no key sends nothing.
  */
 import { mkdtemp, rm } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { breakerSettings } from '../../../../scripts/lib/jev-breaker.mjs';
 import { isLoopbackJevEndpoint } from '../../../../scripts/lib/jev-endpoint.mjs';
+import { JEV_MODEL, queryJev } from '../client.js';
 import { isJevEnabled, JEV_DEFAULT_ENDPOINT, parseJevConfig, pointState } from '../config.js';
+import { resetJevResolverState, resolveJudgment } from '../resolver.js';
+import type { JevQuestions } from '../types.js';
+
+const ENV_KEYS = [
+  'TYPESAFE_API_KEY',
+  'OMC_JEV',
+  'OMC_JEV_PROFILE',
+  'OMC_JEV_ENDPOINT',
+  'OMC_JEV_LOG_DIR',
+  'OMC_JEV_MAX_REQUESTS',
+  'OMC_JEV_BREAKER',
+  'OMC_JEV_MAX_RPM',
+  'OMC_JEV_BREAKER_DIR',
+] as const;
 
 const LOOPBACK = 'http://127.0.0.1:9/v1/systemone';
 const LOOPBACK_V6 = 'http://[::1]:9/v1/systemone';
 const LOCALHOST = 'http://localhost:9/v1/systemone';
 const REMOTE = 'https://jev.example.test/v1/systemone';
 
-let dir = '';
+const QUESTIONS: JevQuestions = {
+  route: { type: 'choice', criteria: { haiku: 'simple', sonnet: 'standard', opus: 'complex' } },
+};
 
-beforeAll(async () => {
+interface Sent {
+  url: string;
+  headers: Record<string, string>;
+}
+
+function answered(): Response {
+  return { ok: true, status: 200, json: async () => ({ answers: { route: { type: 'choice', choice: 'opus' } } }) } as unknown as Response;
+}
+
+/** A failed response with a Retry-After, so that no body is read for the retry time. */
+function failed(status: number, retryAfter: string): Response {
+  return {
+    ok: false,
+    status,
+    headers: { get: (name: string) => (name.toLowerCase() === 'retry-after' ? retryAfter : null) },
+  } as unknown as Response;
+}
+
+/** A transport that records each request's URL and headers, and answers with `respond`. */
+function recording(respond: () => Response = answered): { fetchFn: typeof fetch; sent: Sent[] } {
+  const sent: Sent[] = [];
+  const fetchFn = (async (url: unknown, init?: RequestInit) => {
+    sent.push({ url: String(url), headers: (init?.headers ?? {}) as Record<string, string> });
+    return respond();
+  }) as unknown as typeof fetch;
+  return { fetchFn, sent };
+}
+
+let dir = '';
+const savedEnv: Record<string, string | undefined> = {};
+
+beforeEach(async () => {
+  resetJevResolverState();
   dir = await mkdtemp(join(tmpdir(), 'jev-loopback-key-'));
+  for (const key of ENV_KEYS) {
+    savedEnv[key] = process.env[key];
+    delete process.env[key];
+  }
+  process.env.OMC_JEV = 'model-routing';
+  process.env.OMC_JEV_LOG_DIR = join(dir, 'log');
+  process.env.OMC_JEV_BREAKER_DIR = join(dir, 'breaker');
 });
 
-afterAll(async () => {
+afterEach(async () => {
+  for (const key of ENV_KEYS) {
+    if (savedEnv[key] === undefined) delete process.env[key];
+    else process.env[key] = savedEnv[key];
+  }
   await rm(dir, { recursive: true, force: true });
 });
+
+/** One route judgment through the resolver, with the given endpoint and key (undefined = not set). */
+function judge(endpoint: string | undefined, key: string | undefined, fetchFn: typeof fetch) {
+  if (endpoint === undefined) delete process.env.OMC_JEV_ENDPOINT;
+  else process.env.OMC_JEV_ENDPOINT = endpoint;
+  if (key === undefined) delete process.env.TYPESAFE_API_KEY;
+  else process.env.TYPESAFE_API_KEY = key;
+  return resolveJudgment({ point: 'model-routing', state: { task: 'x' }, questions: QUESTIONS, twin: () => 'sonnet', fetchFn });
+}
 
 describe('isLoopbackJevEndpoint', () => {
   it.each([LOOPBACK, LOOPBACK_V6, 'https://127.0.0.1/v1', 'http://0x7f.1/', 'http://[0:0:0:0:0:0:0:1]:9/'])('takes %s as literal loopback', (endpoint) => {
@@ -37,13 +106,13 @@ describe('isLoopbackJevEndpoint', () => {
 });
 
 describe('the key rule in the configuration', () => {
-  const env = (values: Record<string, string>) => ({ OMC_JEV: 'model-routing:active', OMC_JEV_LOG_DIR: 'jev-log-unused', ...values });
+  const env = (values: Record<string, string>) => ({ OMC_JEV: 'skill-trigger:active', OMC_JEV_LOG_DIR: 'jev-log-unused', ...values });
 
   it('a literal loopback endpoint enables Jev and its points without a key', () => {
     const config = parseJevConfig(env({ OMC_JEV_ENDPOINT: LOOPBACK }));
     expect(config.apiKey).toBeNull();
     expect(isJevEnabled(config)).toBe(true);
-    expect(pointState('model-routing', config)).toBe('active');
+    expect(pointState('skill-trigger', config)).toBe('active');
   });
 
   it('localhost and the default endpoint keep the key rule: off without a key', () => {
@@ -57,6 +126,67 @@ describe('the key rule in the configuration', () => {
   });
 });
 
+describe('the Authorization header of a Jev request', () => {
+  const ANSWER = { answers: { trigger: { type: 'choice', choice: 'ralph' } } };
+  const questions: JevQuestions = { trigger: { type: 'choice', criteria: { ralph: 'persistent loop', tdd: 'test first' } } };
+
+  it.each([
+    ['a literal loopback address with no key', LOOPBACK, null, undefined],
+    ['a literal loopback address with a key', LOOPBACK_V6, 'test-key', undefined],
+    ['localhost with a key', LOCALHOST, 'test-key', 'Bearer test-key'],
+    ['a remote address with a key', REMOTE, 'test-key', 'Bearer test-key'],
+  ])('%s', async (_label, endpoint, apiKey, expected) => {
+    const { fetchFn, sent } = recording(() => ({ ok: true, status: 200, json: async () => ANSWER }) as unknown as Response);
+    await queryJev({}, questions, { endpoint, apiKey, timeoutMs: 1000, fetchFn, model: JEV_MODEL });
+    expect(sent).toHaveLength(1);
+    expect(sent[0].headers.Authorization).toBe(expected);
+  });
+});
+
+describe('resolveJudgment: who is asked, and with which header', () => {
+  it('a literal loopback endpoint with no key is asked once, with no Authorization header', async () => {
+    const { fetchFn, sent } = recording();
+    const result = await judge(LOOPBACK, undefined, fetchFn);
+    expect(result.mode).toBe('shadow');
+    expect(sent).toHaveLength(1);
+    expect(sent[0].url).toBe(LOOPBACK);
+    expect(sent[0].headers).not.toHaveProperty('Authorization');
+  });
+
+  it('a literal loopback endpoint with a key is asked once, and the key is still not sent', async () => {
+    const { fetchFn, sent } = recording();
+    expect((await judge(LOOPBACK, 'test-key', fetchFn)).mode).toBe('shadow');
+    expect(sent).toHaveLength(1);
+    expect(sent[0].headers).not.toHaveProperty('Authorization');
+  });
+
+  it('localhost with a key is asked with the key', async () => {
+    const { fetchFn, sent } = recording();
+    expect((await judge(LOCALHOST, 'test-key', fetchFn)).mode).toBe('shadow');
+    expect(sent).toHaveLength(1);
+    expect(sent[0].headers.Authorization).toBe('Bearer test-key');
+  });
+
+  it('localhost with no key is not asked at all', async () => {
+    const { fetchFn, sent } = recording();
+    expect((await judge(LOCALHOST, undefined, fetchFn)).mode).toBe('off');
+    expect(sent).toHaveLength(0);
+  });
+
+  it('the default endpoint with no key is not asked at all', async () => {
+    const { fetchFn, sent } = recording();
+    expect((await judge(undefined, undefined, fetchFn)).mode).toBe('off');
+    expect(sent).toHaveLength(0);
+  });
+
+  it('OMC_JEV=off with a loopback endpoint is not asked at all', async () => {
+    process.env.OMC_JEV = 'off';
+    const { fetchFn, sent } = recording();
+    expect((await judge(LOOPBACK, undefined, fetchFn)).mode).toBe('off');
+    expect(sent).toHaveLength(0);
+  });
+});
+
 describe('the shared breaker of a literal loopback endpoint with no key', () => {
   it('its scope is the endpoint alone: the same directory for no key as for an empty key, another one with a key', () => {
     const breaker = { OMC_JEV_BREAKER: '1', OMC_JEV_BREAKER_DIR: join(dir, 'breaker') };
@@ -64,5 +194,15 @@ describe('the shared breaker of a literal loopback endpoint with no key', () => 
     expect(none?.dir).toBe(breakerSettings(breaker, LOOPBACK, null)?.dir);
     expect(none?.dir).toBe(breakerSettings(breaker, LOOPBACK, '')?.dir);
     expect(none?.dir).not.toBe(breakerSettings(breaker, LOOPBACK, 'test-key')?.dir);
+  });
+
+  it('a 429 opens it, and the next call is circuit-open without a request', async () => {
+    process.env.OMC_JEV_BREAKER = '1';
+    const { fetchFn, sent } = recording(() => failed(429, '120'));
+    expect((await judge(LOOPBACK, undefined, fetchFn)).mode).toBe('degraded');
+    expect((await judge(LOOPBACK, undefined, fetchFn)).mode).toBe('circuit-open');
+    expect(sent).toHaveLength(1);
+    const scope = breakerSettings({ OMC_JEV_BREAKER: '1', OMC_JEV_BREAKER_DIR: join(dir, 'breaker') }, LOOPBACK, undefined)?.dir ?? '';
+    expect(existsSync(join(scope, 'breaker.json'))).toBe(true);
   });
 });

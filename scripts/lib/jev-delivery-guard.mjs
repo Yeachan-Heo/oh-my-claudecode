@@ -636,13 +636,14 @@ const openingsDir = (env = process.env) => {
   return join(base, 'openings');
 };
 
-// Openings of the breaker in the window (one file <epoch ms>-<id>.json per opening: {ts, reason, seconds,
-// until, since}). `timeouts` = openings with reason no-response that began in the window, `other` = openings for any other reason, `minutes` = the union of
+// Openings of the breaker in the window (one file <epoch ms>-<id>.json per opening: {ts, reason, scope, seconds,
+// until, since}). `timeouts` = openings with reason no-response (any scope) that began in the window, `timeoutsAll` =
+// of those the ones that held back every point, `other` = openings for any other reason, `minutes` = the union of
 // [ts, until] of the no-response openings clipped to the window (an opening that began up to 30 minutes before the
 // window and reaches into it counts for its part in the window). With `prune`, files older than 7 days than `wall`
 // are removed.
 export function countOpenings(dir, since, until, { prune = false, wall = Date.now() } = {}) {
-  const out = { timeouts: 0, other: 0, minutes: 0 };
+  const out = { timeouts: 0, timeoutsAll: 0, other: 0, minutes: 0 };
   const spans = [];
   let names = [];
   try { names = readdirSync(dir); } catch { return out; }
@@ -653,9 +654,10 @@ export function countOpenings(dir, since, until, { prune = false, wall = Date.no
     if (!(at > since - MAX_OPENING_MS && at <= until)) continue;
     const row = readJson(join(dir, name));
     if (!row || typeof row !== 'object') continue;
+    if (row.scope !== undefined && row.scope !== 'low' && row.scope !== 'all') continue; // a breaker of one point held back no other point
     const begins = at > since;
     if (row.reason !== 'no-response') { if (begins) out.other++; continue; }
-    if (begins) out.timeouts++;
+    if (begins) { out.timeouts++; if (row.scope !== 'low') out.timeoutsAll++; }
     const end = Number.isFinite(row.until) ? Math.min(row.until, until) : at;
     const from = Math.max(at, since);
     if (end > from) spans.push([from, end]);
@@ -745,6 +747,7 @@ export async function computeDelivery({ logDir, configDir = getClaudeConfigDir()
   if (isTimeoutsAlarmEnabled(env)) {
     const opened = countOpenings(openingsDir(env), since, now, { prune: pruneOpenings });
     result.breakerOpenings = opened.timeouts;
+    result.breakerOpeningsAll = opened.timeoutsAll;
     result.breakerOpeningsOther = opened.other;
     result.breakerHeldMinutes = opened.minutes;
   }
