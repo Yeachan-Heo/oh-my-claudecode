@@ -830,6 +830,12 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, readRules
       // before the seen check, so a file the machine rules already carried cannot hide it. It is not marked seen, so
       // the same file named by a user file is still judged on its own.
       if (real === userInstructionFile) { seen.add(real); continue; } // the host loads it through the user source; queued again it would duplicate the append
+      // A Read rule that covers the chain file names its reason first: the config-directory refusal below does not state it.
+      if (readRuleHeld) {
+        if (real !== file) { warnings.push(`instruction file ${file} not carried: a Read deny or ask rule is configured and the file is reached through a link (it resolves to ${real}), which the pre-read does not judge against the rule; replace the link with the file itself or remove the Read rule`); continue; }
+        const covering = readRuleCovers(rules, [file, real]);
+        if (covering) { warnings.push(`instruction file ${file} not carried: the Read rule ${covering.text === null ? '(unreadable)' : covering.text.slice(0, 200)} from ${covering.source} may cover it (the pre-read judges a rule by a conservative segment test, not by the matching of the host); narrow the Read rule so it cannot cover the instruction file, or remove it`); continue; }
+      }
       if (origin === 'repo' && !pathWithin(real, taskDir) && pathWithin(real, configReal) && !(repoInConfig && inRepo(real))) { warnings.push(`instruction file ${file} not carried: it resolves to ${real}, a file of the config directory outside the task working directory, and a file of the repository may not reach it; skipped${chain ? '' : ' (the import text stays as written in the file)'}; move or copy the file into the working directory or inline its text`); continue; }
       if (seen.has(real)) continue;
       // The resolved path judged before the file is opened at all; every refusal is one line with the
@@ -842,15 +848,6 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, readRules
         warnings.push(`instruction file ${file} cannot be examined (${(e && e.code) || 'error'}); skipped; fix the permissions of the file and its directories or remove it`);
         seen.add(real);
         continue;
-      }
-      // With a Read rule configured a chain file is carried only when no rule can cover it and it
-      // is reached without a link: the host judges a rule on the path it reads, the pre-read does not
-      // reproduce that judgement. The refusal does not mark the real path as seen, so the file
-      // itself, reached by its own name, is still judged on its own.
-      if (readRuleHeld) {
-        if (real !== file) { warnings.push(`instruction file ${file} not carried: a Read deny or ask rule is configured and the file is reached through a link (it resolves to ${real}), which the pre-read does not judge against the rule; replace the link with the file itself or remove the Read rule`); continue; }
-        const covering = readRuleCovers(rules, [file, real]);
-        if (covering) { warnings.push(`instruction file ${file} not carried: the Read rule ${covering.text === null ? '(unreadable)' : covering.text.slice(0, 200)} from ${covering.source} may cover it (the pre-read judges a rule by a conservative segment test, not by the matching of the host); narrow the Read rule so it cannot cover the instruction file, or remove it`); continue; }
       }
       if (inVaultDirectory(real)) { warnings.push(`instruction file ${file} not carried: it lies inside a secrets directory; skipped; move the file out of the directory named safe or inline its text in an instruction file outside it`); seen.add(real); continue; }
       if (hasSecretName(real)) { warnings.push(`instruction file ${file} not carried: its resolved name looks like a secret file; skipped; rename the file (or the target of the link) to an ordinary document name or inline its text`); seen.add(real); continue; }
