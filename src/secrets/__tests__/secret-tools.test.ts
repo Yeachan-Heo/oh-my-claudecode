@@ -39,19 +39,18 @@ async function call(name: string, args: Record<string, unknown>): Promise<{ isEr
 }
 
 describe('secret tools', () => {
-  it('registers the three tools only when the secrets group is enabled', () => {
+  it('registers the two tools only when the secrets group is enabled', () => {
     const names = (env: Record<string, string>) => buildAllTools(env).map((t) => t.name);
-    for (const name of ['secret_request', 'secret_list', 'secret_delete']) expect(names({})).not.toContain(name);
+    for (const name of ['secret_request', 'secret_list']) expect(names({})).not.toContain(name);
     expect(buildAllTools({}).filter((t) => t.category === 'secrets')).toEqual([]);
-    expect(buildAllTools({ OMC_ENABLE_TOOLS: 'secrets' }).filter((t) => t.category === 'secrets')).toHaveLength(3);
-    expect(names({ OMC_ENABLE_TOOLS: 'secrets' })).toEqual(expect.arrayContaining(['secret_request', 'secret_list', 'secret_delete']));
+    expect(buildAllTools({ OMC_ENABLE_TOOLS: 'secrets' }).filter((t) => t.category === 'secrets')).toHaveLength(2);
+    expect(names({ OMC_ENABLE_TOOLS: 'secrets' })).toEqual(expect.arrayContaining(['secret_request', 'secret_list']));
     const listed = buildListToolsResponse('', buildAllTools({ OMC_ENABLE_TOOLS: 'secrets' }).filter((t) => t.category === 'secrets')).tools;
-    expect(listed.map((t) => t.name).sort()).toEqual(['secret_delete', 'secret_list', 'secret_request']);
+    expect(listed.map((t) => t.name).sort()).toEqual(['secret_list', 'secret_request']);
   });
 
-  it('marks secret_list read-only and secret_delete destructive', () => {
+  it('marks secret_list read-only', () => {
     expect(toolNamed('secret_list').annotations?.readOnlyHint).toBe(true);
-    expect(toolNamed('secret_delete').annotations?.destructiveHint).toBe(true);
     expect(toolNamed('secret_request').annotations?.readOnlyHint).not.toBe(true);
   });
 
@@ -81,12 +80,6 @@ describe('secret tools', () => {
     expect(listed.raw).not.toContain(SECRET_VALUE);
   });
 
-  it('removes a secret with secret_delete', async () => {
-    store.setSecret(store.secretsDir(), { name: 'STRIPE_KEY', kind: 'env', value: SECRET_VALUE });
-    await call('secret_delete', { name: 'STRIPE_KEY' });
-    expect((await call('secret_list', {})).body).toEqual([]);
-  });
-
   it('refuses a bad name with a validation error', async () => {
     const result = await toolNamed('secret_request').handler({ name: 'bad name', reason: 'x' });
     expect(result.isError).toBe(true);
@@ -94,7 +87,7 @@ describe('secret tools', () => {
   });
 
   it('has no argument that takes a value', () => {
-    for (const name of ['secret_request', 'secret_list', 'secret_delete']) {
+    for (const name of ['secret_request', 'secret_list']) {
       expect(Object.keys(toolNamed(name).schema)).not.toContain('value');
     }
   });

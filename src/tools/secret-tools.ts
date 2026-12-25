@@ -1,6 +1,7 @@
 /**
- * Secret MCP tools (group `secrets`, OMC_ENABLE_TOOLS=secrets). They ask for a secret, list the stored ones and delete one.
+ * Secret MCP tools (group `secrets`, OMC_ENABLE_TOOLS=secrets). They ask for a secret and list the stored ones.
  * No tool takes a value or returns one: the value is typed by the person on a terminal (`omc secret set NAME`).
+ * A stored secret is deleted with `omc secret delete NAME`.
  */
 
 import { z } from 'zod';
@@ -63,28 +64,5 @@ export const secretListTool: ToolDefinition<Record<string, never>> = {
   },
 };
 
-// ============================================================================
-// secret_delete - Remove a stored secret
-// ============================================================================
-
-export const secretDeleteTool: ToolDefinition<{
-  name: z.ZodString;
-}> = {
-  name: 'secret_delete',
-  description: 'Delete a stored secret by name.',
-  annotations: { readOnlyHint: false, destructiveHint: true },
-  schema: {
-    name: z.string().describe('Secret name'),
-  },
-  handler: async (args) => {
-    const { name } = args;
-    try {
-      return reply({ name, deleted: store.deleteSecret(store.secretsDir(), name) });
-    } catch (error) {
-      return failure(error);
-    }
-  },
-};
-
 /** The secret tools, registered by buildOptInTools while the secrets group is enabled. */
-export const secretTools = [secretRequestTool, secretListTool, secretDeleteTool];
+export const secretTools = [secretRequestTool, secretListTool];
