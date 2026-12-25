@@ -106,7 +106,8 @@ if [[ ! -L "$CLAUDE_CONFIG_DIR/agents" ]]; then
 fi
 
 # Commands that older releases shipped. Their bundled files are gone, so a file goes only when its bytes equal a version
-# committed in git history (sha256). coordinator.md and omc.md never appear under commands/ in that history, so they stay.
+# committed in git history (sha256): under commands/, or as COMMAND_DEFINITIONS written by the installer (bdff3eefab..969980890a).
+# coordinator.md and omc.md appear in neither, so they stay.
 file_sha256() {
   if command -v sha256sum >/dev/null 2>&1; then
     sha256sum "$1" | cut -d' ' -f1
@@ -117,10 +118,19 @@ file_sha256() {
 
 retired_command_digests() {
   case "$1" in
-    ultrawork) echo "015fe0ae46ece29bcc19c42453f511fdef9cb0ad45985acd9767d5be23fb1052 172045b9eb1bbaea067a43393828fbdce9b383f4e3dc7ffcb86eaf1b8ecb999d 19fa2ef12af8065868227f92790321d8c2611e3f074342fbfaf1b32346217a63 599d96619a046031ebcf9fc736e05a9f7f4bfd0cdf354931194f20fc028a47bd 6e976e97dfcbada3a83b6332f0ecd8c35a68a03ec437d0f1a629c6b7f6515ffa 779571a4d2949f1ab92eac552008ca0fb43b21d75911c226abd2651aaa8627ba d30692fafe9ac2d296eced9edb6338d690bb14626d8f03a007340a25e35d4089 d731ed0be92d38b9e3730283e969a8e35094b0d40cce648b61ac68967c2d6f08 e4ca1c45a4817ec07d47b40942891e18aaf1910cca2a991b754f5d05d66ad564 e67c538a324f846b3d52ceeb4d5a56b13cb415814d835fdf448aa7400b7ec0f6 e99f9765ddb298bef2caddad44726ec72423a98c30b4ff43a50a14ce656d512c eb741cc5df34b391b851dc0aea833a062e780452133c5cd21cefe2e779f3ebea f5089b64aab41ee3529fc9ed0a4e9317e7aeb4cb46d29dd30650f704aeb2d667" ;;
-    deepsearch) echo "2a0f0d30e72afbc51d800a00ec3c773b2c8cee68dce06a374b0aeb16ec8cffd9 3d31f148e71ea23e30d594bda3fbc785a3433365d6807da3245fc605628ec5a4 7868589721c97d859da396bd222634f9a683fdbf144df0828d58d030a178d94a a6458f98374c7dc0e42e91311a3e2cfeab5a319db432ea1a1f8b8e6b85e2f01c" ;;
+    ultrawork) echo "f13b3e748c4c21a947ee579116cd534f96d7d9b679632c79d7a601ff1602bbab c20fc0ee8a34da652934149f3a96cfd9c53a9536581a8f967a69cd7b6d9cc98a 015fe0ae46ece29bcc19c42453f511fdef9cb0ad45985acd9767d5be23fb1052 172045b9eb1bbaea067a43393828fbdce9b383f4e3dc7ffcb86eaf1b8ecb999d 19fa2ef12af8065868227f92790321d8c2611e3f074342fbfaf1b32346217a63 599d96619a046031ebcf9fc736e05a9f7f4bfd0cdf354931194f20fc028a47bd 6e976e97dfcbada3a83b6332f0ecd8c35a68a03ec437d0f1a629c6b7f6515ffa 779571a4d2949f1ab92eac552008ca0fb43b21d75911c226abd2651aaa8627ba d30692fafe9ac2d296eced9edb6338d690bb14626d8f03a007340a25e35d4089 d731ed0be92d38b9e3730283e969a8e35094b0d40cce648b61ac68967c2d6f08 e4ca1c45a4817ec07d47b40942891e18aaf1910cca2a991b754f5d05d66ad564 e67c538a324f846b3d52ceeb4d5a56b13cb415814d835fdf448aa7400b7ec0f6 e99f9765ddb298bef2caddad44726ec72423a98c30b4ff43a50a14ce656d512c eb741cc5df34b391b851dc0aea833a062e780452133c5cd21cefe2e779f3ebea f5089b64aab41ee3529fc9ed0a4e9317e7aeb4cb46d29dd30650f704aeb2d667" ;;
+    deepsearch) echo "c85e8fa2391365acbf5f2260eb34b82ba739c20c3472bd7576eb0b9126297a8d 2a0f0d30e72afbc51d800a00ec3c773b2c8cee68dce06a374b0aeb16ec8cffd9 3d31f148e71ea23e30d594bda3fbc785a3433365d6807da3245fc605628ec5a4 7868589721c97d859da396bd222634f9a683fdbf144df0828d58d030a178d94a a6458f98374c7dc0e42e91311a3e2cfeab5a319db432ea1a1f8b8e6b85e2f01c" ;;
+    analyze) echo "af9d88f9fd8eda84b175e0261e9f49bb137f7d4911b08c0e93f591f611ad50fc" ;;
+    sisyphus) echo "09022010629e5fd7650e11c2b131019afcd3f6df01df8114cc68c523f195c389 5913ea42772aa9afeef062eb44309288e1738de884f61575faaecb2b00c88d8d" ;;
+    sisyphus-default) echo "96d89160e3c7486c8a3348b0380c3376d60ab583d907e02d986d2d33171b0b26" ;;
+    plan) echo "6e9cd044e3b65c719eb26aa06d0db995ef3bb5af72ddd7e146fbb0259efd3b2d" ;;
+    review) echo "abe5c8b4929d7d1e379bec367ded07c8cd8b2de957f09e8918212b3fa9267431" ;;
+    prometheus) echo "4fe00300fadb51a8fcb564d1b19367d95d9e0ae11ffc0ff44753958b76bbf7de" ;;
+    ralph-loop) echo "de0c82baf3d5e53aed5bc107d1fcfff0dc3610bb66fd7701c38657728b6cdbd7 dda6607e94b6ad47e1b8fb613a48b65ed71615ea0533e482144174728adee14f" ;;
+    cancel-ralph) echo "8361e8d2ed02f293c3be9ba7cd9f74a74b5422016b9d91669859b43285ff347d" ;;
+    update) echo "12af7d56faf993a86e06540eb041d890278face08e49ddf1134ae8bafda4f2b5" ;;
     planner) echo "25b891c269b93bdcafc8cd4c2eb817de17dd6d54cb54a08f611f3d945c2a882b e21f520b938ad96b6ffff82e93fba53b7d7efc4566e9db6f1d4061d6d3febba8" ;;
-    orchestrator) echo "02198073d0f7358a592f2e81ef9a70f44e88436552847b651a1e2ab74a7653e0 1bf8e877d514929686394ddfb2b849ebe8b9fb94a12e74a8777380cfe5c27aeb 579ccf0ea207522757e6742d83e6e6dcd95ab84e36ac4936aa560a2e22f53628 8a1fb05049ae52739718887af1aae8af0b3b9b0c2373afc3b3863574cf02eee1 a6553e4702bd49e7ea810f33650b846d5821a0670f65522a17cc715ab85c22bd e3a5bc8ad818bb5be380e20bd9e2ce6801866f40336d658edeb12eb012e253dd fb14f9d3d4bd484262a598e7437b82f6c500256e242b2bd6b78e923ae72576f3" ;;
+    orchestrator) echo "3aea97913c7893ac564a2e93b7a97cec9524d0cd5f0ee2ed699d89b61567191a 02198073d0f7358a592f2e81ef9a70f44e88436552847b651a1e2ab74a7653e0 1bf8e877d514929686394ddfb2b849ebe8b9fb94a12e74a8777380cfe5c27aeb 579ccf0ea207522757e6742d83e6e6dcd95ab84e36ac4936aa560a2e22f53628 8a1fb05049ae52739718887af1aae8af0b3b9b0c2373afc3b3863574cf02eee1 a6553e4702bd49e7ea810f33650b846d5821a0670f65522a17cc715ab85c22bd e3a5bc8ad818bb5be380e20bd9e2ce6801866f40336d658edeb12eb012e253dd fb14f9d3d4bd484262a598e7437b82f6c500256e242b2bd6b78e923ae72576f3" ;;
   esac
 }
 
@@ -137,7 +147,7 @@ remove_if_retired_command() {
 echo -e "${BLUE}Removing commands...${NC}"
 # A linked commands directory may be shared with another config; never delete through it.
 if [[ ! -L "$CLAUDE_CONFIG_DIR/commands" ]]; then
-  for name in ultrawork deepsearch planner orchestrator; do
+  for name in ultrawork deepsearch analyze sisyphus sisyphus-default plan review prometheus orchestrator ralph-loop cancel-ralph update planner; do
     remove_if_retired_command "$CLAUDE_CONFIG_DIR/commands/$name.md" "$name"
   done
 fi

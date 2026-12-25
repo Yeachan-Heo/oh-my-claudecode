@@ -39,6 +39,17 @@ describe.skipIf(process.platform !== 'linux')('scripts/uninstall.sh keeps user-w
     },
   );
 
+  it('removes a commands/cancel-ralph.md written by an older installer from COMMAND_DEFINITIONS', () => {
+    const commands = join(config, 'commands');
+    mkdirSync(commands, { recursive: true });
+    const file = join(commands, 'cancel-ralph.md');
+    writeFileSync(file, '---\ndescription: Cancel active Ralph Loop\n---\n\n[RALPH LOOP CANCELLED]\n\nThe Ralph Loop has been cancelled. You can stop working on the current task.\n\nIf you want to start a new loop, use `/ralph-loop "task description"`.');
+
+    uninstall();
+
+    expect(existsSync(file)).toBe(false);
+  });
+
   it('removes a commands/planner.md that matches an older OMC release byte for byte', () => {
     const commands = join(config, 'commands');
     mkdirSync(commands, { recursive: true });
