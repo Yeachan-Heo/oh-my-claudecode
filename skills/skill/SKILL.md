@@ -403,15 +403,16 @@ if [ -d "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/omc-learned" ]; then
     echo ""
     echo "Skills found:"
     find "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/omc-learned" -name "*.md" -type f -exec sh -c '
-      FILE="$1"
-      NAME=$(grep -m1 "^name:" "$FILE" 2>/dev/null | sed "s/name: //")
-      DESC=$(grep -m1 "^description:" "$FILE" 2>/dev/null | sed "s/description: //")
-      MODIFIED=$(stat -c "%y" "$FILE" 2>/dev/null || stat -f "%Sm" "$FILE" 2>/dev/null)
-      echo "  - $NAME"
-      [ -n "$DESC" ] && echo "    Description: $DESC"
-      echo "    Modified: $MODIFIED"
-      echo ""
-    ' sh {} \;
+      for FILE do
+        NAME=$(grep -m1 "^name:" "$FILE" 2>/dev/null | sed "s/name: //")
+        DESC=$(grep -m1 "^description:" "$FILE" 2>/dev/null | sed "s/description: //")
+        MODIFIED=$(stat -c "%y" "$FILE" 2>/dev/null || stat -f "%Sm" "$FILE" 2>/dev/null)
+        echo "  - $NAME"
+        [ -n "$DESC" ] && echo "    Description: $DESC"
+        echo "    Modified: $MODIFIED"
+        echo ""
+      done
+    ' _ {} \;
   fi
 else
   echo "Directory not found"
@@ -427,15 +428,16 @@ if [ -d ".omc/skills" ]; then
     echo ""
     echo "Skills found:"
     find ".omc/skills" -name "*.md" -type f -exec sh -c '
-      FILE="$1"
-      NAME=$(grep -m1 "^name:" "$FILE" 2>/dev/null | sed "s/name: //")
-      DESC=$(grep -m1 "^description:" "$FILE" 2>/dev/null | sed "s/description: //")
-      MODIFIED=$(stat -c "%y" "$FILE" 2>/dev/null || stat -f "%Sm" "$FILE" 2>/dev/null)
-      echo "  - $NAME"
-      [ -n "$DESC" ] && echo "    Description: $DESC"
-      echo "    Modified: $MODIFIED"
-      echo ""
-    ' sh {} \;
+      for FILE do
+        NAME=$(grep -m1 "^name:" "$FILE" 2>/dev/null | sed "s/name: //")
+        DESC=$(grep -m1 "^description:" "$FILE" 2>/dev/null | sed "s/description: //")
+        MODIFIED=$(stat -c "%y" "$FILE" 2>/dev/null || stat -f "%Sm" "$FILE" 2>/dev/null)
+        echo "  - $NAME"
+        [ -n "$DESC" ] && echo "    Description: $DESC"
+        echo "    Modified: $MODIFIED"
+        echo ""
+      done
+    ' _ {} \;
   fi
 else
   echo "Directory not found"
