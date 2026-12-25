@@ -87,6 +87,20 @@ describe('npm install and the secrets group of the installed hook', () => {
     expect(output.hookSpecificOutput?.permissionDecisionReason).toContain('[SECRETS]');
   });
 
+  it('asks instead of passing when the secrets modules cannot load', async () => {
+    const { install } = await loadInstaller();
+    expect(install({ skipClaudeCheck: true, skipHud: true }).success).toBe(true);
+    rmSync(join(configDir, 'hooks', 'lib', 'secret-store.mjs'));
+
+    const output = runInstalledPreToolUse(
+      configDir,
+      hookEnv(omcHome, 'secrets'),
+      { tool_name: 'Read', tool_input: { file_path: join(tempRoot, 'notes.md') }, cwd: tempRoot },
+    );
+    expect(output.hookSpecificOutput?.permissionDecision).toBe('ask');
+    expect(output.hookSpecificOutput?.permissionDecisionReason).toContain('[SECRETS]');
+  });
+
   it('lets the same command through when the secrets group is off', async () => {
     const { install } = await loadInstaller();
     expect(install({ skipClaudeCheck: true, skipHud: true }).success).toBe(true);
