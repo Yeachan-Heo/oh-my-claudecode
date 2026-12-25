@@ -9,7 +9,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { listTeamWorktrees } from './git-worktree.js';
 
@@ -82,6 +82,41 @@ export function configureHarnessMergeAttributes(repoRoot: string): void {
 
   const prefix = existing.length > 0 && !existing.endsWith('\n') ? '\n' : '';
   appendFileSync(attrPath, `${prefix}${missing.join('\n')}\n`, 'utf-8');
+}
+
+/**
+ * Undo `configureHarnessMergeAttributes`: unregister the `ours` driver and drop the
+ * `<path> merge=ours` lines it appended. Other attribute lines are kept.
+ */
+export function removeHarnessMergeAttributes(repoRoot: string): void {
+  try {
+    execFileSync('git', ['config', '--unset', 'merge.ours.driver'], {
+      cwd: repoRoot,
+      stdio: 'pipe',
+      windowsHide: true,
+    });
+  } catch {
+    // Exit status 5: the key was not set, nothing to remove.
+  }
+
+  const commonDir = execFileSync('git', ['rev-parse', '--git-common-dir'], {
+    cwd: repoRoot,
+    encoding: 'utf-8',
+    stdio: 'pipe',
+    windowsHide: true,
+  }).trim();
+  const attrPath = join(isAbsolute(commonDir) ? commonDir : join(repoRoot, commonDir), 'info', 'attributes');
+  let existing: string;
+  try {
+    existing = readFileSync(attrPath, 'utf-8');
+  } catch {
+    return;
+  }
+  const harnessLines = new Set(HARNESS_MERGE_PATHS.map((p) => `${p} merge=ours`));
+  const lines = existing.split('\n');
+  const kept = lines.filter((line) => !harnessLines.has(line.trim()));
+  if (kept.length === lines.length) return;
+  writeFileSync(attrPath, kept.join('\n'), 'utf-8');
 }
 
 export interface MergeResult {
