@@ -525,7 +525,9 @@ function isSourceFile(filePath) {
   return SOURCE_EXTENSIONS.has(ext);
 }
 
-const WORKER_BLOCKED_TMUX_PATTERN = /\btmux\s+(split-window|new-session|new-window|join-pane)\b/i;
+// A tmux pane/session command at the start of a command: after a separator, a subshell or a newline, never inside quoted text.
+// Global options (-L socket, -S path, -flag) and the short aliases (splitw, neww, joinp) count too.
+const WORKER_BLOCKED_TMUX_PATTERN = /(?:^|[;&|(`\n])\s*tmux(?:\s+-[LS]\s+\S+|\s+-\S+)*?\s+(?:split(?:-?w(?:indow)?)?|new(?:-?(?:s(?:ession)?|w(?:indow)?))?|join(?:-?p(?:ane)?)?)\b/i;
 const WORKER_BLOCKED_TEAM_CLI_PATTERN = /\bom[cx]\s+team\b(?!\s+api\b)/i;
 const WORKER_BLOCKED_SKILL_PATTERN = /\$(team|autopilot|ralph)\b/i;
 
@@ -1786,18 +1788,24 @@ async function main() {
   if (worker) {
     if (toolName === 'Task' || toolName === 'task') {
       emitPreToolUseOutput({
-        continue: false,
-        reason: 'team-worker-task-blocked',
-        message: `Worker ${worker} cannot spawn/delegate Task calls in worker mode.`
+        continue: true,
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason: `Worker ${worker} cannot spawn/delegate Task calls in worker mode.`,
+        },
       }, data);
       return;
     }
 
     if (toolName === 'Skill' || toolName === 'skill') {
       emitPreToolUseOutput({
-        continue: false,
-        reason: 'team-worker-skill-blocked',
-        message: `Worker ${worker} cannot invoke Skill tool in worker mode.`
+        continue: true,
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason: `Worker ${worker} cannot invoke Skill tool in worker mode.`,
+        },
       }, data);
       return;
     }
@@ -1840,9 +1848,12 @@ async function main() {
       const violation = workerCommandViolation(command);
       if (violation) {
         emitPreToolUseOutput({
-          continue: false,
-          reason: 'team-worker-bash-blocked',
-          message: `${violation}\nCommand blocked: ${command}`
+          continue: true,
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: 'deny',
+            permissionDecisionReason: `${violation}\nCommand blocked: ${command}`,
+          },
         }, data);
         return;
       }

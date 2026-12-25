@@ -102,18 +102,38 @@ describe('pre-tool-use template Monitor commands', () => {
 
   it('blocks a team worker Monitor command the same way as the same Bash command', () => {
     const output = runPreToolUseHookRaw('Monitor', { command: 'tmux split-window -h' }, process.cwd(), worker);
-    expect(output.continue).toBe(false);
-    expect(output.reason).toBe('team-worker-bash-blocked');
+    expect(output.continue).toBe(true);
+    expect(output.hookSpecificOutput?.permissionDecision).toBe('deny');
+  });
+
+  it.each([
+    'tmux splitw -h',
+    'tmux neww',
+    'tmux -L work new-session -d',
+    'echo ok && tmux join-pane -s 1',
+    'echo $(tmux split-window)',
+  ])('denies the worker tmux command %s without stopping the turn', (command) => {
+    const output = runPreToolUseHookRaw('Bash', { command }, process.cwd(), worker);
+    expect(output.continue).toBe(true);
+    expect(output.hookSpecificOutput?.permissionDecision).toBe('deny');
+  });
+
+  it.each([
+    'echo "tmux split-window -h"',
+    'echo tmux split-window',
+  ])('lets the plain text %s through the worker tmux guard', (command) => {
+    const output = runPreToolUseHookRaw('Bash', { command }, process.cwd(), worker);
+    expect(output.hookSpecificOutput?.permissionDecision).not.toBe('deny');
   });
 
   it('lets a worker-safe Monitor command through the worker guard', () => {
     const output = runPreToolUseHookRaw('Monitor', { command: 'omc team api claim-task --input \'{"team_name":"demo-team","task_id":"1","worker":"worker-1"}\' --json' }, process.cwd(), worker);
-    expect(output.reason).not.toBe('team-worker-bash-blocked');
+    expect(output.hookSpecificOutput?.permissionDecision).not.toBe('deny');
   });
 
   it('lets a Monitor without a command through the worker guard', () => {
     const output = runPreToolUseHookRaw('Monitor', { description: 'watch the build' }, process.cwd(), worker);
-    expect(output.reason).not.toBe('team-worker-bash-blocked');
+    expect(output.hookSpecificOutput?.permissionDecision).not.toBe('deny');
   });
 
   it('asks before a destructive Monitor command in careful mode, and gives no decision for a harmless one', () => {
