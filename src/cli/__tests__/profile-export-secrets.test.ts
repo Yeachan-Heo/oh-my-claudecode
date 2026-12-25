@@ -70,6 +70,26 @@ describe('omc profile export drops webhook, DSN, PAT and cookie env values', () 
   });
 });
 
+describe('omc profile export drops env names that dev dropped without a separator', () => {
+  it.each([
+    ['apiKey', 'K1-APIKEY-CAMEL'],
+    ['APIKEY', 'K1-APIKEY-UPPER'],
+    ['OPENAI_APIKEY', 'K1-OPENAI-APIKEY'],
+    ['PGPASSWORD', 'K1-PGPASSWORD'],
+    ['GHTOKEN', 'K1-GHTOKEN'],
+    ['accessToken', 'K1-ACCESS-TOKEN'],
+    ['clientSecret', 'K1-CLIENT-SECRET'],
+    ['LANGFUSE_SECRETKEY', 'K1-LANGFUSE-SECRETKEY'],
+    ['npm_config__authToken', 'K1-NPM-AUTHTOKEN'],
+  ])('removes %s with its value from the exported settings.json', async (key, value) => {
+    const settings = await exportSettings({ env: { [key]: value, MAX_OUTPUT_TOKENS: '4000' } });
+    expect(settings).not.toContain(value);
+    expect(settings).not.toContain(key);
+    // Control: a non-secret env value survives the export.
+    expect(settings).toContain('MAX_OUTPUT_TOKENS');
+  });
+});
+
 describe('omc profile export keeps env names that only contain a secret word', () => {
   it('keeps COOKIE_JAR_PATH and WEBHOOK_TIMEOUT_MS', async () => {
     const settings = await exportSettings({ env: { COOKIE_JAR_PATH: '/tmp/jar', WEBHOOK_TIMEOUT_MS: '5000' } });
@@ -150,7 +170,6 @@ describe('omc profile export keeps hooks without a literal secret', () => {
   it.each([
     ['flag names that end in key', './lint.sh --sort-key=name --cache-key=x'],
     ['glob argument', './scan.sh --pat=*.ts'],
-    ['variable whose name contains KEY inside a word', 'MONKEY=1 ./notify.sh'],
     ['cookie jar path assigned inline', 'COOKIE_JAR_PATH=/tmp/jar ./notify.sh'],
     ['webhook timeout assigned inline', 'WEBHOOK_TIMEOUT_MS=5000 ./notify.sh'],
     [

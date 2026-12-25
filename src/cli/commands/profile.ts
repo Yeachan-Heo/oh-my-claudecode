@@ -70,9 +70,9 @@ const DEFAULT_CLONE = ['settings.json', 'CLAUDE.md', 'CLAUDE-omc.md', 'commands'
 const RESERVED_ALIAS_NAMES = new Set(['omc', 'claude', 'node', 'git']);
 
 // Settings keys (env names, in particular) that hold secrets; export removes them. A name ends in one of
-// these words after `_` or `-` (MONKEY does not match KEY), or has TOKEN, SECRET or PASSWORD as a whole part (AWS_BEARER_TOKEN_BEDROCK).
-// WEBHOOK, DSN, PAT and COOKIE count only as the last word, so COOKIE_JAR_PATH and WEBHOOK_TIMEOUT_MS do not match. MAX_OUTPUT_TOKENS does not match.
-const SECRET_KEY_PATTERN = /(?:^|[_-])(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|AUTH|HEADERS|WEBHOOK(?:_URL)?|DSN|PAT|COOKIE)$|(?:^|[_-])(?:TOKEN|SECRET|PASSWORD|PASSWD)(?:[_-]|$)/i;
+// these words (APIKEY, GHTOKEN, PGPASSWORD and clientSecret included; MONKEY matches KEY too, as on dev), or has TOKEN, SECRET or PASSWORD as a whole part (AWS_BEARER_TOKEN_BEDROCK).
+// WEBHOOK(_URL), DSN, PAT and COOKIE count only as the last word after `_` or `-`, so COOKIE_JAR_PATH and WEBHOOK_TIMEOUT_MS do not match. MAX_OUTPUT_TOKENS does not match.
+const SECRET_KEY_PATTERN = /(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|AUTH|HEADERS)$|(?:^|[_-])(?:WEBHOOK(?:_URL)?|DSN|PAT|COOKIE)$|(?:^|[_-])(?:TOKEN|SECRET|PASSWORD|PASSWD)(?:[_-]|$)/i;
 
 // Temp files of OMC's atomic writes are `.<file>.tmp.<uuid>` (src/lib/atomic-write.ts, scripts/lib/atomic-write.mjs).
 // `..credentials.json.tmp.<uuid>` and `.settings.json.tmp.<uuid>` hold the same secrets as their originals, and the
