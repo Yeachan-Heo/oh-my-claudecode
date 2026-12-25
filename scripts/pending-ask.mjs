@@ -11,7 +11,7 @@ import { readStdin } from './lib/stdin.mjs';
 async function main() {
   try {
     const data = JSON.parse(await readStdin());
-    const { clearPendingAskForHook } = await import(new URL('./lib/session-recover.mjs', import.meta.url).href);
+    const { clearPendingAskForHook } = await import(new URL('./lib/session-recover.mjs', import.meta.url));
     await clearPendingAskForHook(data, { interrupt: true });
   } catch {
     // Advisory: a recovery record never blocks an interrupt.

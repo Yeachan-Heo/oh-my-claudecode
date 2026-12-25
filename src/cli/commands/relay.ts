@@ -7,6 +7,7 @@ import { Command } from "commander";
 import { readFileSync, statSync } from "node:fs";
 import { integerOption } from "../utils/integer-option.js";
 import { getGlobalOmcStatePath } from "../../utils/paths.js";
+import { isOffRecordEgress } from "../../../scripts/lib/off-record-gate.mjs";
 import { drainOutbox, outboxStatus } from "../../notifications/outbox.js";
 import { createRelayServer, RELAY_DEFAULT_PORT } from "../../relay/server.js";
 import { connectorSecretFile, createRelayConnector, type ConnectorPlatforms } from "../../relay/connector.js";
@@ -63,6 +64,11 @@ export function relayStatusCommand(): number {
 }
 
 export async function relayFlushCommand(): Promise<number> {
+  // The refusal of `omc notify send`: an off-record session sends nothing, its queue included.
+  if (isOffRecordEgress({ sessionId: process.env.CLAUDE_CODE_SESSION_ID })) {
+    console.error("omc relay flush is off: this session is off-record (omc: off-record), so nothing is sent.");
+    return 2;
+  }
   console.log(JSON.stringify(await drainOutbox(), null, 2));
   return 0;
 }

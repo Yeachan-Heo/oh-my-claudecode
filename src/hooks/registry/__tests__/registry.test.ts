@@ -234,8 +234,8 @@ describe('hook registry — selection and ordering', () => {
       selectApplicableEntries(registry, 'PermissionRequest', 'Edit').map((e) => e.entrypoint).sort(),
     ).toEqual(['permission-handler.mjs', 'session-events.mjs']);
     expect(
-      selectApplicableEntries(registry, 'PermissionRequest', 'Read').map((e) => e.entrypoint),
-    ).toEqual(['session-events.mjs']);
+      selectApplicableEntries(registry, 'PermissionRequest', 'Read').map((e) => e.entrypoint).sort(),
+    ).toEqual(['permission-handler.mjs', 'session-events.mjs']);
     expect(
       selectApplicableEntries(registry, 'Notification', 'idle_prompt').map((e) => e.entrypoint),
     ).toEqual(['session-events.mjs']);

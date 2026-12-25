@@ -14,6 +14,7 @@ import type { CustomNote, ProjectMemory, UserDirective } from '../../hooks/proje
 import { STATE_KEYS } from '../../hooks/wiki/lifecycle.js';
 import { deletePage, readPage, serializePage, updateIndexUnsafe, withWikiLock, writePageUnsafe } from '../../hooks/wiki/storage.js';
 import type { WikiPage, WikiPageFrontmatter } from '../../hooks/wiki/types.js';
+import { assertNoBlacklistedField, assertNotBlacklisted } from '../../lib/memory-guard/blacklist.js';
 import { getOmcRoot, getWorktreeNotepadPath } from '../../lib/worktree-paths.js';
 import {
   closeEvents,
@@ -67,6 +68,43 @@ export interface ImportReport {
 
 /** Elements of kinds that --prune can remove: the ones an import writes into the project memory, the wiki and the skills. */
 const PRUNABLE = new Set(['note', 'directive', 'wiki', 'skill']);
+
+/**
+ * Throws `BLACKLISTED:<id>` when a text the bundle would write matches an entry (OMC_MEMORY_GUARD=1). Called before the first write, so one
+ * text refuses the whole bundle. Notes and directives are checked as the project memory holds them, wiki pages as their frontmatter and body.
+ */
+function assertBundleNotBlacklisted(projectRoot: string, elements: BundleElement[]): void {
+  for (const element of elements) {
+    if (element.kind === 'note') assertNoBlacklistedField(projectRoot, { category: element.meta.category, content: element.body });
+    else if (element.kind === 'directive') assertNoBlacklistedField(projectRoot, { ...element.meta, directive: element.body });
+    else if (element.kind === 'wiki') assertNoBlacklistedField(projectRoot, { ...(element.meta.frontmatter as object), content: element.body });
+    else assertNotBlacklisted(projectRoot, [element.body, ...Object.values(element.meta).filter((value): value is string => typeof value === 'string')]);
+  }
+}
+
+/**
+ * Why the blacklist refuses the bundle, or undefined when it does not. The sync asks before it writes any conflict copy.
+ */
+export function blacklistRefusalOf(projectRoot: string, files: Map<string, string>): string | undefined {
+  try {
+    assertBundleNotBlacklisted(projectRoot, elementsOf(files));
+    return undefined;
+  } catch (error) {
+    return (error as Error).message;
+  }
+}
+
+/**
+ * The recall approval belongs to this device: a bundle does not carry it over, and a page keeps the approval it has here (a new page has none).
+ */
+function withLocalRecall(frontmatter: WikiPageFrontmatter, live: WikiPageFrontmatter | null): WikiPageFrontmatter {
+  const next: WikiPageFrontmatter = { ...frontmatter };
+  delete next.recall;
+  delete next.recall_summary;
+  if (live?.recall !== undefined) next.recall = live.recall;
+  if (live?.recall_summary !== undefined) next.recall_summary = live.recall_summary;
+  return next;
+}
 
 /** What an import did to one element. */
 type Outcome = 'created' | 'updated' | 'unchanged';
@@ -244,13 +282,13 @@ function importWikiElements(projectRoot: string, elements: BundleElement[], dryR
     const live = readPage(projectRoot, filename);
     if (live === null) {
       outcome.set(key, 'created');
-      toWrite.push({ filename, frontmatter, content: element.body });
+      toWrite.push({ filename, frontmatter: withLocalRecall(frontmatter, null), content: element.body });
       continue;
     }
     // A live body or frontmatter that masks to the bundle's stays as it is: its private block or secret is not replaced by the masked form.
     const sameBody = maskBundleText(live.content) === element.body;
     const masked = maskValue(live.frontmatter) as WikiPageFrontmatter;
-    const sameFrontmatter = comparableFrontmatter(filename, masked) === comparableFrontmatter(filename, withLiveState(masked, frontmatter));
+    const sameFrontmatter = comparableFrontmatter(filename, masked) === comparableFrontmatter(filename, withLiveState(masked, withLocalRecall(frontmatter, masked)));
     if (sameBody && sameFrontmatter) {
       outcome.set(key, 'unchanged');
       continue;
@@ -258,7 +296,7 @@ function importWikiElements(projectRoot: string, elements: BundleElement[], dryR
     outcome.set(key, 'updated');
     toWrite.push({
       filename,
-      frontmatter: sameFrontmatter ? live.frontmatter : withLiveState(live.frontmatter, frontmatter),
+      frontmatter: sameFrontmatter ? live.frontmatter : withLiveState(live.frontmatter, withLocalRecall(frontmatter, live.frontmatter)),
       content: sameBody ? live.content : element.body,
     });
   }
@@ -459,6 +497,12 @@ export async function importMemoryBundle(options: ImportOptions): Promise<Import
     }
   });
   const byKind = (kinds: string[]) => writable.filter((element) => kinds.includes(element.kind));
+  // Checked before any write, dry run included, so a refused bundle leaves the project and the report alike.
+  try {
+    assertBundleNotBlacklisted(projectRoot, writable);
+  } catch (error) {
+    return { ...empty, code: 2, refused: (error as Error).message };
+  }
 
   const outcome = new Map<string, Outcome>();
   const memory = await importMemoryElements(projectRoot, byKind(['note', 'directive']), dryRun);

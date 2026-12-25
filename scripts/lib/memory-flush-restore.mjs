@@ -9,6 +9,7 @@ import { readFileSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { memoryFlushBlock, memoryFlushFileName, memoryFlushModeOf } from './omc-compaction-extras.mjs';
+import { userOmcDir } from './state-root.mjs';
 
 /**
  * The start block for `sessionId` ({ full, short, commit }), or null. `env` is the process environment and `home` the home directory
@@ -16,7 +17,7 @@ import { memoryFlushBlock, memoryFlushFileName, memoryFlushModeOf } from './omc-
  */
 export function readMemoryFlushRestore(env, home, sessionId) {
   if (memoryFlushModeOf(env.OMC_MEMORY_FLUSH) !== 'active' || !sessionId) return null;
-  const stateDir = env.OMC_JEV_LOG_DIR || join(home, '.omc', 'state', 'jev');
+  const stateDir = env.OMC_JEV_LOG_DIR || join(userOmcDir(home), 'state', 'jev');
   const file = join(stateDir, 'memory-flush', memoryFlushFileName(sessionId));
   let text;
   try {

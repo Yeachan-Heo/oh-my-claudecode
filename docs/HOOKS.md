@@ -304,6 +304,8 @@ Fires when a permission request arises during Bash tool execution.
 
 Fires when Claude Code sends a notification.
 
+With `OMC_NOTIFY_OUTBOX=1` a failed webhook delivery waits in the queue until a drain sends it, and a queued delivery whose session is off-record by then is removed unsent (`omc relay flush` refuses in an off-record session with exit code 2).
+
 | Script | Matcher | Role | Timeout |
 |--------|---------|------|---------|
 | `session-events.mjs deck` | `idle_prompt` | Records the idle prompt for the Stream Deck control while `deck.enabled` is true | 5s |
@@ -1748,7 +1750,7 @@ The observer needs `better-sqlite3`; without it the capture does nothing, and `o
 
 ## Channel stream hook (`channel-stream-hook.mjs`)
 
-Registered under `StopFailure` in `hooks/hooks.json`. It records the error row of the channel stream, which the reply daemon reads to keep the progress draft. Claude Code has no `Interrupt` hook event: after an interrupt no row comes, and the draft and the typing action end by the silence limit (20 seconds without a row). It writes nothing to stdout.
+Registered under `StopFailure` in `hooks/hooks.json`. It records the error row of the channel stream, which the reply daemon reads to keep the progress draft. It is not registered under `Interrupt`: after an interrupt no row comes, and the draft and the typing action end by the silence limit (20 seconds without a row). It writes nothing to stdout.
 
 - Switch: `OMC_CHANNEL_STREAM`, empty by default. It names the parts of the stream to turn on, separated by commas: `progress`, `blocks`, `typing`.
 - `OMC_CHANNEL_TYPING_INTERVAL_S`: seconds between two typing actions, `4` by default; a value that is not a positive number keeps the default. The action stops after 20 seconds without a row of the turn and starts again with the next tool row.

@@ -52,6 +52,7 @@ import { sendApprovalCard } from "./lark-cards.js";
 import { larkProviderEnabled } from "./lark-profiles.js";
 import { getGlobalOmcStateRoot } from "../utils/paths.js";
 import {
+  deliverySessionIds,
   drainAfterSuccess,
   isAcceptedWebhookUrl,
   maskedQueueBody,
@@ -1333,6 +1334,8 @@ function queueWebhook(
     url: config.url,
     method: config.method === "PUT" ? "PUT" : "POST",
     secretEnv: config.secretEnv ?? null,
+    // Read from the body before it is masked.
+    sessionIds: deliverySessionIds(body.session_id),
     createdAt,
     body: queued,
   });

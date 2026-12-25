@@ -22,6 +22,7 @@ import { secretsEnvironment } from "./secrets-helper.js";
 import { redactReplyTokens } from "./redact.js";
 import { loadSecretLiterals, maskStoredSecretsIn } from "../../scripts/lib/secret-literals.mjs";
 import { readRelaySecret } from "../relay/secret-file.js";
+import { offRecordMarkerExists } from "../../scripts/lib/off-record-gate.mjs";
 
 export const REQUEST_ID_HEADER = "X-Request-ID";
 export const SIGNATURE_HEADER = "X-Hub-Signature-256";
@@ -43,6 +44,8 @@ export interface OutboxInput {
   url: string;
   method: "POST" | "PUT";
   secretEnv: string | null;
+  /** The sessions the delivery belongs to, possibly none. A drain removes the delivery unsent once any of them is off-record. */
+  sessionIds: string[];
   /** When the delivery was created. Every attempt sends it as created_at, so the relay files a repeat under the same day. */
   createdAt: string;
   /** Relay deliveries: the 0600 file that holds the bearer secret, read at send time (the secret is never queued). */
@@ -62,6 +65,8 @@ export interface DrainReport {
   expired: number;
   /** An observation the relay refused with 422: removed, not kept, since nothing reads it. */
   refused: number;
+  /** A delivery whose session was off-record when it was due: removed, not sent. */
+  offRecord: number;
   pending: number;
 }
 
@@ -111,6 +116,16 @@ export function outboxStatus(): { queued: number; corrupt: number; expired: numb
     corrupt: count(join(root, "corrupt")),
     expired: count(join(root, "expired")),
   };
+}
+
+/**
+ * The sessions of a delivery: the payload's (a graph run, a cron job) and the Claude Code session that sent it, as
+ * notify() checks both at send time.
+ */
+export function deliverySessionIds(payloadSessionId: unknown): string[] {
+  return [payloadSessionId, process.env.CLAUDE_CODE_SESSION_ID].filter(
+    (id, index, all): id is string => typeof id === "string" && id !== "" && all.indexOf(id) === index,
+  );
 }
 
 /** Writes one delivery to the queue under its id. */
@@ -201,6 +216,7 @@ export function queueObservation(event: Record<string, unknown>, env: NodeJS.Pro
     url,
     method: "POST",
     secretEnv,
+    sessionIds: typeof event.session === "string" && event.session !== "" ? [event.session] : [],
     createdAt: new Date().toISOString(),
     body: { kind: "observation", session_id: typeof event.session === "string" ? event.session : "", event },
   });
@@ -250,6 +266,8 @@ function isEntry(value: unknown): value is OutboxEntry {
     typeof entry.url === "string" &&
     (entry.method === "POST" || entry.method === "PUT") &&
     (entry.secretEnv === null || typeof entry.secretEnv === "string") &&
+    Array.isArray(entry.sessionIds) &&
+    entry.sessionIds.every((id) => typeof id === "string") &&
     typeof entry.body === "object" &&
     entry.body !== null &&
     !Array.isArray(entry.body)
@@ -362,6 +380,9 @@ export async function postDelivery(input: {
 }
 
 async function deliver(entry: OutboxEntry, fetchImpl: typeof fetch): Promise<DeliveryOutcome> {
+  // The only send of a queued delivery: a session that is off-record sends nothing, queued copies included. The marker
+  // decides, not the switch of this process: a drain may run outside Claude Code, where the switch is not set.
+  if (entry.sessionIds.some((id) => offRecordMarkerExists(id))) return "offRecord";
   let secret: string | undefined;
   if (entry.secretEnv !== null) {
     secret = resolveSecret(entry.secretEnv);
@@ -396,7 +417,7 @@ async function deliver(entry: OutboxEntry, fetchImpl: typeof fetch): Promise<Del
   return "pending";
 }
 
-/** The claimed file follows its outcome: sent and refused are removed, corrupt is quarantined, pending goes back to the queue. */
+/** The claimed file follows its outcome: sent, refused and offRecord are removed, corrupt is quarantined, pending goes back to the queue. */
 function settle(file: string, outcome: DeliveryOutcome): void {
   if (outcome === "corrupt") {
     quarantine(file, "corrupt");
@@ -419,11 +440,12 @@ function settle(file: string, outcome: DeliveryOutcome): void {
  * that runs long never holds claims old enough to look abandoned. 2xx removes the
  * file; 400, 413 and 422 move it to corrupt/, except that a 422 for an observation
  * removes it (refused); a delivery older than seven days moves
- * to expired/ without a request; anything else returns to the queue for the next drain.
+ * to expired/ without a request; a delivery whose session is off-record is removed without a request;
+ * anything else returns to the queue for the next drain.
  * A claim that a drain left unfinished for ten minutes returns to the queue too.
  */
 export async function drainOutbox(options: { fetchImpl?: typeof fetch; now?: number } = {}): Promise<DrainReport> {
-  const report: DrainReport = { sent: 0, corrupt: 0, expired: 0, refused: 0, pending: 0 };
+  const report: DrainReport = { sent: 0, corrupt: 0, expired: 0, refused: 0, offRecord: 0, pending: 0 };
   const root = outboxRoot();
   if (!existsSync(root)) return report;
   const now = options.now ?? Date.now();

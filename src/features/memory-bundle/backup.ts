@@ -10,6 +10,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { type AtomicBatchWrite, atomicWriteBatchSync, atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { type BackupFile, encodeBackup, parseBackup } from '../backup/index.js';
+import { assertNoBlacklistedField, assertNotBlacklisted } from '../../lib/memory-guard/blacklist.js';
+import { memoryGuardEnabled } from '../../lib/memory-guard/config.js';
 import { getMemoryPath, withProjectMemoryLock } from '../../hooks/project-memory/storage.js';
 import { getWikiDir } from '../../hooks/wiki/storage.js';
 import { getRuntimePackageVersion } from '../../lib/version.js';
@@ -343,6 +345,24 @@ export async function restoreMemoryBackup(options: {
     const target = targetOf(projectRoot, omcRoot, file.path);
     if (target === null) throw new Error(`the snapshot holds a path outside the memory set: ${file.path}`);
     targets.set(file.path, target);
+  }
+
+  // Checked before the pre-restore snapshot, which is itself a write: one blacklisted text refuses the whole restore.
+  // log.md and index.md repeat page titles and a sweep does not clean them, so they are not checked: a snapshot taken after a sweep would
+  // be refused for a text already removed. Observations in events.db are not checked when they are captured either, so events.db is not.
+  if (memoryGuardEnabled()) {
+    const generated = new Set([join(getWikiDir(projectRoot), 'log.md'), join(getWikiDir(projectRoot), 'index.md')]);
+    for (const file of parsed.files) {
+      const target = targets.get(file.path);
+      if (file.path === 'observations/events.db' || (target !== undefined && generated.has(target))) continue;
+      const text = file.data.toString('utf8');
+      try {
+        if (target === getMemoryPath(projectRoot)) assertNoBlacklistedField(projectRoot, JSON.parse(text));
+        else assertNotBlacklisted(projectRoot, [text]);
+      } catch (error) {
+        throw new Error(`${(error as Error).message} (snapshot file ${file.path})`);
+      }
+    }
   }
 
   return withProjectMemoryLock(projectRoot, async () => {

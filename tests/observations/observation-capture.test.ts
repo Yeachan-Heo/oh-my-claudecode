@@ -206,7 +206,7 @@ describe('observation capture with the secrets group on', () => {
       {
         session_id: 's1',
         tool_name: 'Bash',
-        tool_input: { command: `${'x'.repeat(290)}${STORED_VALUE}`, file_path: `/p/${STORED_VALUE}.txt` },
+        tool_input: { command: `${'.'.repeat(290)}${STORED_VALUE}`, file_path: `/p/${STORED_VALUE}.txt` },
         tool_response: { stdout, stderr: '', interrupted: false, isImage: false },
       },
       { env: ON, directory: join(root, 'project'), omcRoot, isOff: notOff },
@@ -217,7 +217,7 @@ describe('observation capture with the secrets group on', () => {
     try {
       const [row] = pendingEvents(db!, 's1', 10);
       expect(row.result_tail).toBe(`${'.'.repeat(5)}[REDACTED]${'.'.repeat(285)}`);
-      expect(row.command).toBe(`${'x'.repeat(290)}[REDACTED]`);
+      expect(row.command).toBe(`${'.'.repeat(290)}[REDACTED]`);
       expect(row.paths).toBe('/p/[REDACTED].txt');
       expect(JSON.stringify(row)).not.toContain('KLUCZ');
     } finally {

@@ -22,7 +22,7 @@ import type { SessionProfile } from './profile.js';
  * module through `omc acp agent` and `omc serve`; a static import here would put the SDK's require() into the bundle.
  */
 interface SessionDeps {
-  query: typeof import('@anthropic-ai/claude-agent-sdk').query;
+  sdk: typeof import('@anthropic-ai/claude-agent-sdk');
   createOmcSession: typeof import('../../index.js').createOmcSession;
   createOmcToolsServer: typeof import('../../index.js').createOmcToolsServer;
   EDITOR_SERVER: typeof import('./editor.js').EDITOR_SERVER;
@@ -30,10 +30,10 @@ interface SessionDeps {
 }
 
 async function loadSessionDeps(): Promise<SessionDeps> {
-  const { query } = await import('@anthropic-ai/claude-agent-sdk');
+  const sdk = await import('@anthropic-ai/claude-agent-sdk');
   const { createOmcSession, createOmcToolsServer } = await import('../../index.js');
   const { EDITOR_SERVER, editorServer } = await import('./editor.js');
-  return { query, createOmcSession, createOmcToolsServer, EDITOR_SERVER, editorServer };
+  return { sdk, createOmcSession, createOmcToolsServer, EDITOR_SERVER, editorServer };
 }
 
 export type StopReason = 'end_turn' | 'cancelled' | 'max_turn_requests';
@@ -121,7 +121,7 @@ export class AgentSession {
     // conversation owns its tool server.
     const tools = { t: deps.createOmcToolsServer({ workingDirectory: base.cwd }) };
     const profile = options.profile ?? {};
-    const editor = options.readEditorFile === undefined ? {} : { [deps.EDITOR_SERVER]: deps.editorServer(options.readEditorFile) };
+    const editor = options.readEditorFile === undefined ? {} : { [deps.EDITOR_SERVER]: deps.editorServer(deps.sdk, options.readEditorFile) };
     const sdkOptions = {
       ...base,
       allowedTools: preApprovedTools(base.allowedTools),
@@ -138,7 +138,7 @@ export class AgentSession {
       ...(profile.permissionMode !== undefined ? { permissionMode: profile.permissionMode } : {}),
       ...(profile.rolePrompt !== undefined ? { systemPrompt: `${base.systemPrompt}\n\n## Role\n\n${profile.rolePrompt}` } : {}),
     } as Options;
-    this.query = deps.query({ prompt: this.queue, options: sdkOptions });
+    this.query = deps.sdk.query({ prompt: this.queue, options: sdkOptions });
     void this.pump();
   }
 

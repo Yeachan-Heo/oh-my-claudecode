@@ -4,7 +4,7 @@
  * messages resume from the stored cursor. Fetch is a stub, so no network is used.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { InboundMessage } from "../../inbound-router.js";
@@ -13,7 +13,7 @@ import { DISPATCH_TIMEOUT_MS } from "../../dispatcher.js";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { relaySecretFile, writeRelaySecret } from "../../../relay/secret-file.js";
-import { drainOutbox, outboxStatus } from "../../outbox.js";
+import { drainOutbox, outboxRoot, outboxStatus } from "../../outbox.js";
 import { MessageDeduper } from "../inbound.js";
 import {
   RELAY_CAPABILITIES_TIMEOUT_MS,
@@ -175,6 +175,9 @@ describe("relay send through the configured adapter", () => {
     const first = await sendConfiguredRelay(payload());
     expect(first).toEqual({ platform: RELAY_PLATFORM_ID, success: false, error: expect.stringContaining("queued for retry") });
     expect(outboxStatus().queued).toBe(1);
+    // The queued copy names its session, so a drain can drop it once that session is off-record.
+    const queue = join(outboxRoot(), readdirSync(outboxRoot()).filter((name) => name.endsWith(".json"))[0]);
+    expect((JSON.parse(readFileSync(queue, "utf-8")) as { sessionIds: string[] }).sessionIds).toContain("s1");
 
     expect(await drainOutbox()).toMatchObject({ sent: 1, pending: 0, corrupt: 0 });
     expect(outboxStatus().queued).toBe(0);

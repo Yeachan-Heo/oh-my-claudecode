@@ -12,7 +12,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { InboundMessage } from "../inbound-router.js";
 import { getNotificationConfig } from "../config.js";
-import { isAcceptedRelayUrl, maskedQueueBody, outboxEnabled, queueDelivery } from "../outbox.js";
+import { deliverySessionIds, isAcceptedRelayUrl, maskedQueueBody, outboxEnabled, queueDelivery } from "../outbox.js";
 import { readRelaySecret, relayCursorFile, relaySecretFile } from "../../relay/secret-file.js";
 import type { NotificationPayload, NotificationResult, RelayAdapterConfig } from "../types.js";
 import type { InboundHandler } from "./registry.js";
@@ -137,14 +137,15 @@ export async function sendRelay(payload: NotificationPayload, options: RelaySend
     const error = `relay send failed: HTTP ${response.status}${detail}`;
     // A 400 is the connector refusing this send (a target outside its chat, a missing key): sending it again gets the same answer.
     if (response.status === 400) return { platform: RELAY_PLATFORM_ID, success: false, error };
-    return queueOrFail(options, idempotencyKey, url, body, error);
+    return queueOrFail(options, payload.sessionId, idempotencyKey, url, body, error);
   } catch (error) {
-    return queueOrFail(options, idempotencyKey, url, body, `relay send failed: ${String(error)}`);
+    return queueOrFail(options, payload.sessionId, idempotencyKey, url, body, `relay send failed: ${String(error)}`);
   }
 }
 
 function queueOrFail(
   options: RelaySendOptions,
+  sessionId: string | undefined,
   id: string,
   url: string,
   body: Record<string, unknown>,
@@ -153,7 +154,16 @@ function queueOrFail(
   const queued = outboxEnabled() && options.secretFile !== undefined ? maskedQueueBody(body) : undefined;
   if (queued !== undefined) {
     const createdAt = new Date().toISOString();
-    queueDelivery(id, { kind: "notify", url, method: "POST", secretEnv: null, bearerFile: options.secretFile, createdAt, body: queued });
+    queueDelivery(id, {
+      kind: "notify",
+      url,
+      method: "POST",
+      secretEnv: null,
+      bearerFile: options.secretFile,
+      sessionIds: deliverySessionIds(sessionId),
+      createdAt,
+      body: queued,
+    });
     return { platform: RELAY_PLATFORM_ID, success: false, error: `${error}; queued for retry` };
   }
   return { platform: RELAY_PLATFORM_ID, success: false, error };

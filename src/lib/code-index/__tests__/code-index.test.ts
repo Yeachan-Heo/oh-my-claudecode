@@ -2,7 +2,7 @@ import { execFileSync } from 'child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync, appendFileSync, symlinkSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Database } from 'better-sqlite3';
 import { openCodeIndex, refreshCodeIndex } from '../refresh.js';
 import { enclosingAt, indexPath, lexicalSearch, searchCode } from '../graph.js';
@@ -22,6 +22,7 @@ import { codeIndexDbPath, nameWords } from '../store.js';
 import { isTestPath } from '../test-paths.js';
 import { chunkSource } from '../../../features/semantic-index/chunker.js';
 import type { SemanticSearchResult } from '../../../features/semantic-index/search.js';
+import { buildToolWorker } from '../../../__tests__/helpers/tool-worker.js';
 
 const GIT_ENV = {
   GIT_AUTHOR_NAME: 'Fixture',
@@ -65,6 +66,18 @@ const README_MD = `# Project
 `;
 
 let roots: string[] = [];
+let worker: ReturnType<typeof buildToolWorker> | undefined;
+
+// The parse task runs in the tool worker, built here from the current sources.
+beforeAll(() => {
+  worker = buildToolWorker();
+  vi.stubEnv('OMC_TOOL_WORKER_SCRIPT', worker.script);
+}, 60_000);
+
+afterAll(() => {
+  vi.unstubAllEnvs();
+  worker?.remove();
+});
 
 function git(cwd: string, args: string[]): void {
   execFileSync('git', args, { cwd, env: { ...process.env, ...GIT_ENV }, stdio: ['ignore', 'ignore', 'pipe'] });
