@@ -1360,10 +1360,13 @@ export function buildEnvExportPrefix(vars: string[]): string {
   const parts: string[] = [];
   for (const name of vars) {
     const value = getProcessEnvironmentValue(name);
-    if (isSensitiveTmuxEnvironmentVariable(name, value)) continue;
-    if (value !== undefined) {
-      parts.push(`export ${name}=${quoteShellArg(value)}`);
+    // A variable missing from this shell is unset in the pane, or the value of an old tmux server would stay.
+    if (value === undefined) {
+      parts.push(`unset ${name}`);
+      continue;
     }
+    if (isSensitiveTmuxEnvironmentVariable(name, value)) continue;
+    parts.push(`export ${name}=${quoteShellArg(value)}`);
   }
   return parts.length > 0 ? parts.join('; ') + '; ' : '';
 }

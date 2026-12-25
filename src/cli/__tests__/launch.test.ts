@@ -2351,8 +2351,8 @@ describe('buildEnvExportPrefix', () => {
     }
   });
 
-  it('returns empty string when no vars are set', () => {
-    expect(buildEnvExportPrefix(testVars)).toBe('');
+  it('unsets vars that are not set in the launching shell', () => {
+    expect(buildEnvExportPrefix(testVars)).toBe('unset TEST_VAR_A; unset TEST_VAR_B; unset TEST_VAR_C; ');
   });
 
   it('builds export statement for a single set var', () => {
@@ -2371,7 +2371,7 @@ describe('buildEnvExportPrefix', () => {
   it('skips unset vars and only exports defined ones', () => {
     process.env.TEST_VAR_B = 'only-b';
     const result = buildEnvExportPrefix(testVars);
-    expect(result).toBe("export TEST_VAR_B='only-b'; ");
+    expect(result).toBe("unset TEST_VAR_A; export TEST_VAR_B='only-b'; unset TEST_VAR_C; ");
   });
 
   it('exports vars with empty string values', () => {
