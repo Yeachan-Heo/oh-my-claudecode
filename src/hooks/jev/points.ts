@@ -59,16 +59,10 @@ const STALENESS_QUESTIONS: JevQuestions = tsQuestionSet('context-pruning');
 /** Point "ralph-verdict" (ticket 08): Noul over the completion claim. */
 const VERDICT_QUESTIONS: JevQuestions = tsQuestionSet('ralph-verdict');
 
-/** Point "task-size" (ticket 09): Choice over small/medium/large. */
-const TASK_SIZE_QUESTIONS: JevQuestions = tsQuestionSet('task-size');
-
 /**
  * Advisory points (ticket 12) — off/shadow only. Answers are context-only
  * and never gate behavior.
  */
-
-/** Point "slop-warning" (ticket 12): Noul over one tool input. */
-const SLOP_WARNING_QUESTIONS: JevQuestions = tsQuestionSet('slop-warning');
 
 /** Point "simplifier-trigger" (ticket 12): Noul over one change. */
 const SIMPLIFIER_TRIGGER_QUESTIONS: JevQuestions = tsQuestionSet('simplifier-trigger');
@@ -110,8 +104,6 @@ export const JUDGMENT_POINTS: Readonly<Record<JudgmentPointName, JudgmentPointDe
   'model-routing': defineJudgmentPoint({ name: 'model-routing', questions: MODEL_ROUTING_QUESTIONS, blocking: false }),
   'context-pruning': defineJudgmentPoint({ name: 'context-pruning', questions: STALENESS_QUESTIONS, blocking: false }),
   'ralph-verdict': defineJudgmentPoint({ name: 'ralph-verdict', questions: VERDICT_QUESTIONS, blocking: true }),
-  'task-size': defineJudgmentPoint({ name: 'task-size', questions: TASK_SIZE_QUESTIONS, blocking: false }),
-  'slop-warning': defineJudgmentPoint({ name: 'slop-warning', questions: SLOP_WARNING_QUESTIONS, blocking: false }),
   'simplifier-trigger': defineJudgmentPoint({
     name: 'simplifier-trigger',
     questions: SIMPLIFIER_TRIGGER_QUESTIONS,
