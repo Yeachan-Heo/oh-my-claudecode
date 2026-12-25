@@ -2292,8 +2292,10 @@ const COMMAND_TOOLS = new Set(['Bash', 'Monitor', 'PowerShell']);
 const POWERSHELL_WRITE = /(?<![\w-])(?:set-content|add-content|out-file|clear-content|set-item|new-item|remove-item|copy-item|move-item|rename-item|tee-object|export-csv|export-clixml|sc|ac|ni|ri|rm|rd|rmdir|del|erase|cpi|cp|copy|mi|mv|move|ren|rni|tee)(?![\w-])|>/i;
 function powershellWriteReason(command, config) {
   if (!POWERSHELL_WRITE.test(command)) return null;
-  for (const word of command.replace(/\\/g, '/').split(/[\s'"`;,()|&{}=<>]+/)) {
-    if (!word || word.startsWith('-')) continue;
+  for (const token of command.replace(/\\/g, '/').split(/[\s'"`;,()|&{}=<>]+/)) {
+    if (token.startsWith('-') && !token.includes(':')) continue; // a bare parameter names no path
+    const word = token.startsWith('-') ? token.slice(token.indexOf(':') + 1) : token; // `-Name:value` names its value after the colon
+    if (!word) continue;
     if (writesSupervision(word) || inExtraPaths(word, config)) return `write to the supervision configuration (PowerShell ${word})`;
     if (writesGit(word)) return `write to a .git component of the repository (PowerShell ${word}); a hook written by the worker would run at the lead's next commit`;
   }

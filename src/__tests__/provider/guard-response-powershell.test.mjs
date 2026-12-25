@@ -11,6 +11,14 @@ const guard = require(fileURLToPath(new URL('../../../scripts/provider/provider-
 const powershell = (command) => guard.guardResponse({ tool_name: 'PowerShell', tool_input: { command } }, {});
 const isDenied = (command) => powershell(command)?.hookSpecificOutput?.permissionDecision === 'deny';
 
+describe('PowerShell write forms', () => {
+  it('denies a protected path given as the value of a -Name:value parameter', () => {
+    expect(isDenied('Set-Content -Path:.git\\hooks\\pre-commit -Value x')).toBe(true);
+    expect(isDenied('Copy-Item evil.sh -Destination:.git\\hooks\\pre-commit')).toBe(true);
+    expect(isDenied('Get-Content -Path:README.md')).toBe(false);
+  });
+});
+
 describe('mcp__ tool arguments: credential files and protected paths', () => {
   const mcp = (tool_input) => guard.guardResponse({ tool_name: 'mcp__files__read', tool_input }, {});
 
