@@ -2381,39 +2381,106 @@ function fileReason(input, config = guardConfig(), env = process.env) {
   return null;
 }
 
-// The text of a command (Bash, PowerShell, Monitor, or the command argument of an MCP tool) meets the same rules. A command that starts a Windows shell
-// (powershell, pwsh, cmd) in a command position meets the PowerShell and cmd write rules, from that word to the first ;, &, | or line break outside quotes.
-// A command position: the start, after ; | & ( { or a line break, after then, do or else, after an assignment (a quoted value too), after a wrapper (env, sudo with options, timeout, xargs, nice, exec, command, nohup, time), or at the start of the text of sh -c or bash -c. The host name may carry a path.
-const WINDOWS_SHELL_IN_COMMAND = /(?:^|[;|&({\r\n]\s*(?:(?:then|do|else)\s+)?|(?:^|\s)[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|[^\s"'])*\s+|\b(?:ba|z|da|k)?sh\s+-\w*c\s+)(?:(?:env\s+(?:-\S+\s+)*|exec\s+|command\s+|nohup\s+|time\s+)|sudo\s+(?:-(?:[ugCphrtTU]\s+[^-\s]\S*|[^\s-]\S*)\s+)*|timeout\s+(?:(?:-[sk]|--(?:signal|kill-after))\s+\S+\s+|-\S+\s+)*\S+\s+|xargs\s+(?:-\S+\s+(?:[^-\s]\S*\s+)?)*|nice\s+(?:-(?:n\s+-?\d+|-\S+|-?\d+|[^\s-]\S*)\s+)*)*\s*["']?(?:[^\s;|&()"'<>{}]*[\\/])?(?<shell>(?:powershell|pwsh|cmd)(?:\.exe)?)(?![\w-])/gi;
-// The Windows shell hosts of a text, each with its fragment: from the host name to the first ;, &, | or line break outside quotes (a caret escapes the next character).
-// The fragment of a cmd host, and of a text that names cmd, has its carets removed. A host inside an earlier fragment (in quotes) belongs to that fragment.
+// Windows shell hosts (powershell, pwsh, cmd, with an optional .exe and a path) that start a command. A host starts a command in a command position:
+// the start; after ; | & ( { or a line break; after then, do, else, elif, if, while, until or !; after an assignment; after a wrapper (env, sudo,
+// doas, exec, command, nohup, time, timeout, xargs, nice, stdbuf, setsid); or at the start of the text of sh -c or bash -c. The fragment from the
+// host to the first ;, &, | or line break outside quotes (a here-document body included) meets the PowerShell and cmd write rules.
+// No regular expression here has two overlapping repetitions: the time grows with the length of the command.
+const WINDOWS_SHELL_NAME = /(?<![\w.$-])(?:powershell|pwsh|cmd)(?:\.exe)?(?![\w-]|\\|\/\w\w)/gi;
+const HOST_PATH_MAX = 400; // the longest path in front of a host name that is read
+// A segment that starts with one of these words runs a later word of the segment as a command.
+const COMMAND_WRAPPER = /^(?:[^\s"']*[\\/])?(?:env|sudo|doas|exec|command|nohup|time|timeout|xargs|nice|stdbuf|setsid)(?=\s|$)/;
+const SEGMENT_LEAD = /\s*(?:(?:then|do|else|elif|if|while|until|!)\s+|[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|[^\s"'])*\s+)/y;
+const SHELL_TEXT_BEFORE = /(?:^|[\s\\/])(?:ba|z|da|k)?sh(?:\s+-\S+)*\s+-\w*c\s*$/;
+
+// The start of the word that names the host at `at`, with the quote that opens the word ('' for none).
+// A path in quotes may hold spaces: "C:\Program Files\PowerShell\7\pwsh.exe".
+function hostWord(command, at) {
+  const floor = Math.max(0, at - HOST_PATH_MAX);
+  let i = at;
+  while (i > floor && !/["';|&<>\r\n]/.test(command[i - 1])) i--;
+  const path = command.slice(i, at);
+  const quote = i > 0 && (command[i - 1] === '"' || command[i - 1] === "'") ? command[i - 1] : '';
+  if (quote && (path === '' || /^(?:[A-Za-z]:|[\\/.~%$]).*[\\/]$/.test(path))) return { start: i - 1, quote };
+  i = at;
+  while (i > floor && !/[\s;|&()"'<>{}]/.test(command[i - 1])) i--;
+  const plain = command.slice(i, at);
+  return plain === '' || /[\\/]$/.test(plain) ? { start: i, quote: '' } : null;
+}
+
+// The end of the fragment of a host: the first ;, &, | or line break outside quotes. A backslash or a caret escapes a separator.
+// `quote` is the open quote at `from`. \" closes only a quote that \" opened. A here-document body belongs to the fragment.
+function fragmentEnd(command, from, quote) {
+  let open = quote;
+  let i = from;
+  for (; i < command.length; i++) {
+    const c = command[i];
+    const next = command[i + 1];
+    if (open) {
+      if (open === '\\"') {
+        if (c === '\\' && next === '"') { open = ''; i++; }
+      } else if (open === '"' && (c === '\\' || c === '`') && next === '"') i++;
+      else if (c === open) open = '';
+    } else if (c === '\\' && next === '"') { open = '\\"'; i++; }
+    else if (c === '"' || c === "'") open = c;
+    else if (c === '^') i++;
+    else if (c === '\\' && next === '\r' && command[i + 2] === '\n') i += 2;
+    else if (c === '\\' && next !== undefined && /[;&|\r\n]/.test(next)) i++;
+    else if (/[;&|\r\n]/.test(c)) break;
+  }
+  if (i >= command.length) return command.length;
+  const doc = /<<-?\s*(["']?)([A-Za-z_]\w*)\1/.exec(command.slice(from, i));
+  if (!doc) return i;
+  const lineEnd = command.indexOf('\n', i);
+  if (lineEnd < 0) return command.length;
+  let line = lineEnd + 1;
+  while (line < command.length) {
+    let stop = command.indexOf('\n', line);
+    if (stop < 0) stop = command.length;
+    if (command.slice(line, stop).trim() === doc[2]) return stop;
+    line = stop + 1;
+  }
+  return command.length;
+}
+
 function windowsShellFragments(command) {
   const fragments = [];
-  let last = 0;
-  for (const host of command.matchAll(WINDOWS_SHELL_IN_COMMAND)) {
-    const start = host.index + host[0].length - host.groups.shell.length;
-    if (start < last) continue;
-    let end = command.length;
-    let quote = '';
-    for (let i = start; i < command.length; i++) {
-      const c = command[i];
-      if (quote) {
-        if (c === quote) quote = '';
-      } else if (c === '"' || c === "'") {
-        quote = c;
-      } else if (c === '^') {
-        i++;
-      } else if (c === ';' || c === '&' || c === '|' || c === '\n' || c === '\r') {
-        end = i;
-        break;
+  let last = 0; // end of the last fragment
+  let scanned = 0; // separators before this index are known
+  let segment = 0; // start of the current segment
+  let wrapped = null; // whether the current segment starts with a wrapper; null: not computed
+  for (const host of command.matchAll(WINDOWS_SHELL_NAME)) {
+    if (host.index < last) continue;
+    const word = hostWord(command, host.index);
+    if (!word) continue;
+    for (; scanned < word.start; scanned++) {
+      const c = command[scanned];
+      const continued = (c === '\n' || c === '\r') && (command[scanned - 1] === '\\' || (c === '\n' && command[scanned - 2] === '\\' && command[scanned - 1] === '\r'));
+      if (!continued && (/[;|&(\r\n]/.test(c) || (c === '{' && /\s/.test(command[scanned + 1] || '')))) {
+        segment = scanned + 1;
+        wrapped = null;
       }
     }
-    const fragment = command.slice(start, end);
+    let position = SHELL_TEXT_BEFORE.test(command.slice(Math.max(segment, word.start - 200), word.start));
+    if (!position && wrapped === null) {
+      const before = command.slice(segment, word.start);
+      let at = 0;
+      SEGMENT_LEAD.lastIndex = 0;
+      while (SEGMENT_LEAD.test(before)) at = SEGMENT_LEAD.lastIndex;
+      while (at < before.length && /[\s\\]/.test(before[at])) at++;
+      if (at === before.length) position = true;
+      else wrapped = COMMAND_WRAPPER.test(before.slice(at));
+    }
+    if (!position && !wrapped) continue;
+    const nameEnd = host.index + host[0].length;
+    const end = fragmentEnd(command, nameEnd, word.quote && command[nameEnd] === word.quote ? word.quote : '');
+    const fragment = command.slice(host.index, end);
     last = end;
-    fragments.push({ start, end, text: /\bcmd(?:\.exe)?(?![\w-])/i.test(fragment) ? fragment.replace(/\^/g, '') : fragment });
+    fragments.push({ start: host.index, end, text: /\bcmd(?:\.exe)?(?![\w-])/i.test(fragment) ? fragment.replace(/\^/g, '') : fragment });
   }
   return fragments;
 }
+
 function commandReason(command, config, powershellTool = false) {
   const w = reason(command, config) || (config.scope === 'worker' ? bashWritesSupervision(command, config) : null);
   if (w || config.scope !== 'worker') return w;
