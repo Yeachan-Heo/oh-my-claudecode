@@ -93,6 +93,7 @@ import {
 } from "./platforms/registry.js";
 import { groupPersonaEnabled, handleChatMessage, personaOptionsFor } from "./group-persona.js";
 import { runDueChannelJobs } from "./channel-cron.js";
+import { PROVIDER_AUTH_ENV, takeProviderAuthEnv } from "./headless-runner.js";
 import { durableInbound, isAdapterInboundPayload } from "./platforms/durable-inbound.js";
 import { requestPairing } from "./platforms/pairing.js";
 import { channelOpsEnabled, ingressQueuePath } from "./channel-state.js";
@@ -348,6 +349,13 @@ export interface DaemonResponse {
  */
 export function createMinimalDaemonEnv(xEnabled = false): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
+  // The group persona runs `claude`, which needs the provider login. The daemon takes these keys at start, so they
+  // reach the persona runs only and no other child of the daemon.
+  if (groupPersonaEnabled()) {
+    for (const key of PROVIDER_AUTH_ENV) {
+      if (process.env[key] !== undefined) env[key] = process.env[key];
+    }
+  }
   for (const key of DAEMON_ENV_ALLOWLIST) {
     if (process.env[key] !== undefined) {
       env[key] = process.env[key];
@@ -798,16 +806,41 @@ export function routeDisposition(match: PanedMatch): InboundDisposition {
 /** Messages of the chat adapters that are already handled: a redelivered message is injected once. */
 const adapterDeduper = new MessageDeduper();
 
+/** Provider credentials taken from the daemon environment at start, for the persona runs only. */
+let personaProviderEnv: Record<string, string> = {};
+
 /** How often the scheduled chat turns are checked. */
 const SCHEDULE_TICK_MS = 60_000;
 
-/** Runs the due jobs of every active adapter that can cold-send. */
-async function runScheduledTurns(log: (message: string) => void): Promise<void> {
-  for (const adapter of platformAdapters()) {
-    const chat = chatAdapter(adapter.id);
-    if (!chat || !isAdapterActivated(chat.id)) continue;
-    await runDueChannelJobs(personaOptionsFor(chat, DEFAULT_STATE_DIR), log);
-  }
+/** Runs the due jobs of every active adapter that can cold-send. The adapters run side by side: one does not hold another. */
+export async function runScheduledTurns(log: (message: string) => void): Promise<void> {
+  await Promise.all(
+    platformAdapters().map(async (adapter) => {
+      const chat = chatAdapter(adapter.id);
+      if (!chat || !isAdapterActivated(chat.id)) return;
+      await runDueChannelJobs(personaOptionsFor(chat, DEFAULT_STATE_DIR, { env: process.env, providerEnv: personaProviderEnv, log }), log);
+    }),
+  );
+}
+
+/**
+ * Starts the scheduled chat turns while the group persona is on: one tick every `intervalMs`. A tick does not wait for the
+ * tick before it: a chat whose jobs are still in flight is skipped by runDueChannelJobs, so a slow chat delays neither the
+ * other chats and adapters nor the next tick. Starts nothing and returns false while the persona is off. The timer stops
+ * when `signal` aborts.
+ */
+export function startScheduledChatTurns(
+  log: (message: string) => void,
+  signal: AbortSignal,
+  intervalMs = SCHEDULE_TICK_MS,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (!groupPersonaEnabled(env)) return false;
+  const scheduler = setInterval(() => {
+    runScheduledTurns(log).catch((error) => log(`ERROR: scheduled chat turns failed: ${String(error)}`));
+  }, intervalMs);
+  signal.addEventListener("abort", () => clearInterval(scheduler), { once: true });
+  return true;
 }
 
 /**
@@ -873,12 +906,15 @@ async function handleAdapterMessageResult(
   }
   // An action holds its message in flight: a copy that arrives before the action ends is a duplicate. A drop holds nothing.
   if (decision.action !== "drop") adapterDeduper.reserve(adapterMessageKey(message.platform, message.messageId));
-  // The group persona answers the messages that are not replies and have no tmux route, for adapters that can
-  // send to a chat. A route of such an adapter gives way to it while OMC_CHANNEL_GROUP_PERSONA=1.
+  // The group persona answers a message that no reply and no route covers, for adapters that can send to a chat.
+  // Routes keep their own handling, message_tool routes included, so the persona never takes their messages.
   const persona = chatAdapter(message.platform);
-  if ((decision.action === "none" || decision.action === "route") && persona && groupPersonaEnabled()) {
+  if (decision.action === "none" && persona && groupPersonaEnabled()) {
     try {
-      const outcome = await handleChatMessage(message, personaOptionsFor(persona, DEFAULT_STATE_DIR));
+      const outcome = await handleChatMessage(
+        message,
+        personaOptionsFor(persona, DEFAULT_STATE_DIR, { env: process.env, providerEnv: personaProviderEnv, log }),
+      );
       recordAdapterMessage(adapterDeduper, message, "handled");
       return { outcome: "handled", disposition: { accepted: outcome === "delivered" } };
     } catch (error) {
@@ -898,7 +934,7 @@ async function handleAdapterMessageResult(
 }
 
 /** Handle one adapter message and report only its disposition, as the adapter inbound loop reads it. */
-async function handleAdapterMessage(
+export async function handleAdapterMessage(
   message: InboundMessage,
   config: ReplyListenerDaemonConfig,
   state: ReplyListenerState,
@@ -3112,7 +3148,11 @@ async function pollLoop(): Promise<void> {
   log("Reply listener daemon starting poll loop");
   // The daemon is long-lived: the helper gets its configured timeout, not the 1 s hook budget.
   loadSecretsHelper(Number.POSITIVE_INFINITY);
+  // The persona and the X agent read some of the same keys: the persona takes its set from a copy, so the X agent still
+  // finds its own, and the last call removes the persona's other keys from the daemon environment.
+  personaProviderEnv = takeProviderAuthEnv({ ...process.env });
   const agentCredentials = takeAgentCredentials();
+  takeProviderAuthEnv(process.env);
 
   const config = await buildDaemonConfig();
   if (!config) {
@@ -3321,20 +3361,8 @@ async function pollLoop(): Promise<void> {
   const adapterAbort = new AbortController();
   startAdapterInbound(config, state, rateLimiter, adapterAbort.signal, log);
 
-  // Scheduled chat turns: checked once a minute while the group persona is on. A tick that is still running is skipped.
-  if (groupPersonaEnabled()) {
-    let scheduling = false;
-    const scheduler = setInterval(() => {
-      if (scheduling) return;
-      scheduling = true;
-      runScheduledTurns(log)
-        .catch((error) => log(`ERROR: scheduled chat turns failed: ${String(error)}`))
-        .finally(() => {
-          scheduling = false;
-        });
-    }, SCHEDULE_TICK_MS);
-    adapterAbort.signal.addEventListener("abort", () => clearInterval(scheduler), { once: true });
-  }
+  // Scheduled chat turns: checked once a minute while the group persona is on.
+  startScheduledChatTurns(log, adapterAbort.signal);
 
   // Graceful shutdown handlers
   const shutdown = () => {

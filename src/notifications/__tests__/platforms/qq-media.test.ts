@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { qqBotInbound, sendQqBotChat } from "../../platforms/qqbot.js";
 import { QQ_MEDIA_TYPE, qqMediaLimitBytes, sendQqMedia } from "../../platforms/qq-media.js";
 
@@ -128,6 +128,94 @@ describe("QQ outbound media: sending", () => {
     expect(plain.success).toBe(false);
     expect(plain.error).toMatch(/https/);
     expect(calls).toHaveLength(0);
+  });
+});
+
+describe("QQ outbound media: replies, local bytes and redirects", () => {
+  it("sends the file as a passive reply: msg_id and msg_seq 1 on the message", async () => {
+    const { fetchImpl, calls } = fakeQq(PNG);
+
+    const result = await sendQqMedia({
+      chat: "group:g1",
+      url: "https://media.test/file",
+      kind: "image",
+      env: ENV,
+      fetchImpl,
+      replyTo: { messageId: "m-9" },
+    });
+
+    expect(result.success).toBe(true);
+    expect(apiCalls(calls)[1].body).toEqual({ msg_type: 7, media: { file_info: "file-info-1" }, msg_id: "m-9", msg_seq: 1 });
+  });
+
+  it("uploads a local file as its bytes, without fetching any URL", async () => {
+    const { fetchImpl, calls } = fakeQq(PNG);
+
+    const result = await sendQqMedia({ chat: "group:g1", bytes: PNG, kind: "image", env: ENV, fetchImpl });
+
+    expect(result.success).toBe(true);
+    expect(calls.some((call) => call.url === "https://media.test/file")).toBe(false);
+    expect(apiCalls(calls)[0].body).toEqual({ file_type: 1, file_data: PNG.toString("base64"), srv_send_msg: false });
+  });
+
+  it("refuses voice bytes, since the platform converts only a WAV URL, and sends nothing", async () => {
+    const { fetchImpl, calls } = fakeQq(WAV);
+
+    const result = await sendQqMedia({ chat: "group:g1", bytes: WAV, kind: "voice", env: ENV, fetchImpl });
+
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/WAV https URL/);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("refuses a redirect from the media URL in the result, before any upload", async () => {
+    const fetched: string[] = [];
+    const inits: Array<RequestInit | undefined> = [];
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      fetched.push(String(input));
+      inits.push(init);
+      return new Response(null, { status: 302, headers: { location: "https://elsewhere.test/file" } });
+    }) as typeof fetch;
+
+    const result = await sendQqMedia({ chat: "group:g1", url: "https://media.test/file", kind: "image", env: ENV, fetchImpl });
+
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/redirect refused/);
+    expect(fetched).toEqual(["https://media.test/file"]);
+    expect(inits[0]?.redirect).toBe("manual");
+  });
+
+  it("gives the file upload its own 120-second limit, and the other requests the default limit", async () => {
+    const { fetchImpl } = fakeQq(PNG);
+    const timeouts = vi.spyOn(AbortSignal, "timeout");
+    try {
+      const result = await sendQqMedia({ chat: "group:g1", bytes: PNG, kind: "image", env: ENV, fetchImpl });
+
+      expect(result.success).toBe(true);
+      expect(timeouts.mock.calls.filter(([ms]) => ms === 120_000)).toHaveLength(1);
+    } finally {
+      timeouts.mockRestore();
+    }
+  });
+
+  it("reports a failed download in the result instead of throwing", async () => {
+    const fetchImpl = (async () => {
+      throw new TypeError("fetch failed");
+    }) as typeof fetch;
+
+    const result = await sendQqMedia({ chat: "group:g1", url: "https://media.test/file", kind: "image", env: ENV, fetchImpl });
+
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/media download failed/);
+  });
+
+  it("sends a text as a passive reply when it has a reply target", async () => {
+    const { fetchImpl, calls } = fakeQq(PNG);
+
+    const result = await sendQqBotChat("group:g9", "hello", ENV, fetchImpl, { messageId: "m-3" });
+
+    expect(result.success).toBe(true);
+    expect(apiCalls(calls)[0].body).toEqual({ content: "hello", msg_type: 0, msg_id: "m-3", msg_seq: 1 });
   });
 });
 
