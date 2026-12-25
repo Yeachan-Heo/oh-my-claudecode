@@ -531,7 +531,16 @@ function isSourceFile(filePath) {
 // Quoted text is blanked before matching (blankQuotedText); sh -c and eval arguments are checked as commands
 // of their own (workerRunsTmux). Global options (-L socket, -S path, -flag) and the short aliases
 // (splitw, neww, joinp) count too.
-const WORKER_BLOCKED_TMUX_PATTERN = /(?:^|[;&|(`\n{])\s*(?:(?:then|do|else|elif|if|while|until|!|\{)\s+|[A-Za-z_]\w*=\S*\s+|(?:env|command|exec|nohup|sudo|time|nice|builtin|eval|(?:ba|z|da)?sh)\s+(?:-\S+\s+)*|timeout\s+(?:-(?:[sk]\s+\S+|\S+)\s+)*\d[\d.]*\s+)*(?:\S*\/)?tmux(?:\s+-[LS]\s+\S+|\s+-\S+)*?\s+(?:split(?:-?w(?:indow)?)?|new(?:-?(?:s(?:ession)?|w(?:indow)?))?|join(?:-?p(?:ane)?)?)\b/i;
+// Words in front of the command word: keywords, VAR= assignments and wrappers with their options. The direct check and
+// the sh -c / eval check share them. An option may take a value (env -u NAME, nice -n 10, bash -o pipefail); the value is
+// optional, so a flag without one (sudo -n tmux) still matches.
+const WORKER_COMMAND_PREFIX = /(?:(?:then|do|else|elif|if|while|until|!|\{)\s+|[A-Za-z_]\w*=\S*\s+|(?:env|command|exec|nohup|sudo|time|nice|builtin|eval|(?:ba|z|da)?sh)\s+(?:-\S+(?:\s+[^\s-]\S*)?\s+)*|timeout\s+(?:-\S+(?:\s+[^\s-]\S*)?\s+)*\d[\d.]*[smhd]?\s+)*/.source;
+const WORKER_COMMAND_START = /(?:^|[;&|(`\n{])\s*/.source;
+const WORKER_BLOCKED_TMUX_PATTERN = new RegExp(
+  WORKER_COMMAND_START + WORKER_COMMAND_PREFIX +
+    /(?:\S*\/)?tmux(?:\s+-[LS]\s+\S+|\s+-\S+)*?\s+(?:split(?:-?w(?:indow)?)?|new(?:-?(?:s(?:ession)?|w(?:indow)?))?|join(?:-?p(?:ane)?)?)\b/.source,
+  'i',
+);
 
 // Quoted text is data for these checks: single-quoted text always, double-quoted text unless it holds $ or a backtick.
 function blankQuotedText(command) {
@@ -542,7 +551,11 @@ function blankQuotedText(command) {
 }
 
 // The quoted argument of sh -c or eval is a command of its own.
-const WORKER_SHELL_STRING_PATTERN = /(?:^|[;&|(`\n{])\s*(?:(?:then|do|else|env|command|exec|nohup|sudo|time|nice|builtin)\s+(?:-\S+\s+)*)*(?:\S*\/)?(?:(?:ba|z|da)?sh|eval)\s+(?:-\w+\s+)*(?:'([^']*)'|"((?:[^"\\]|\\.)*)")/g;
+const WORKER_SHELL_STRING_PATTERN = new RegExp(
+  WORKER_COMMAND_START + WORKER_COMMAND_PREFIX +
+    /(?:\S*\/)?(?:(?:ba|z|da)?sh|eval)\s+(?:-\S+(?:\s+[^\s-]\S*)?\s+)*(?:'([^']*)'|"((?:[^"\\]|\\.)*)")/.source,
+  'g',
+);
 
 function workerRunsTmux(command) {
   if (WORKER_BLOCKED_TMUX_PATTERN.test(blankQuotedText(command))) return true;

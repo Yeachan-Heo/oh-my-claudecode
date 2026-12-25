@@ -128,6 +128,14 @@ describe('pre-tool-use template Monitor commands', () => {
     'eval "tmux split-window"',
     'eval tmux split-window',
     'echo "$(tmux split-window)"',
+    'timeout 30s tmux split-window',
+    'env -u TMUX tmux new-session -d',
+    "timeout 5 bash -c 'tmux split-window'",
+    "TMUX= bash -c 'tmux split-window'",
+    "bash -euo pipefail -c 'tmux split-window'",
+    'sudo -u x tmux split-window',
+    'nice -n 10 tmux split-window',
+    'sudo -n tmux split-window',
   ])('denies the worker tmux command %s without stopping the turn', (command) => {
     const output = runPreToolUseHookRaw('Bash', { command }, process.cwd(), worker);
     expect(output.continue).toBe(true);
