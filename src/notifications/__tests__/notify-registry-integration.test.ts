@@ -37,7 +37,8 @@ const mockGetNotificationConfig = vi.fn();
 const mockIsEventEnabled = vi.fn();
 const mockShouldIncludeTmuxTail = vi.fn<(verbosity: unknown) => boolean>();
 const mockGetTmuxTailLines = vi.fn<(config: unknown) => number>();
-vi.mock("../config.js", () => ({
+vi.mock("../config.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../config.js")>()),
   getNotificationConfig: (profileName?: string) => mockGetNotificationConfig(profileName),
   isEventEnabled: (config: unknown, event: unknown) => mockIsEventEnabled(config, event),
   // The OMC_* switches are not set in these tests, so every platform present in the config counts as activated.

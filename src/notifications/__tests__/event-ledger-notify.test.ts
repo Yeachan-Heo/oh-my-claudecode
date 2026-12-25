@@ -8,13 +8,15 @@ const mockDispatch = vi.fn(async () => ({
   results: [],
   anySuccess: true,
 }));
-vi.mock("../dispatcher.js", () => ({
+vi.mock("../dispatcher.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../dispatcher.js")>()),
   dispatchNotifications: (...args: unknown[]) => mockDispatch(...(args as [])),
 }));
 
 const mockEventEnabled = vi.fn(() => true);
 const mockEventAllowed = vi.fn(() => true);
-vi.mock("../config.js", () => ({
+vi.mock("../config.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../config.js")>()),
   getNotificationConfig: () => ({ enabled: true }),
   isEventEnabled: () => mockEventEnabled(),
   getVerbosity: () => "session",
