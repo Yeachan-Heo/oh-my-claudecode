@@ -291,9 +291,14 @@ describe('role Bash guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(callTool('mcp__t__python_repl', { code: '1+1' }, SCIENTIST))).toBe('allow');
   });
 
-  it('deny: PowerShell is refused in both profiles', () => {
-    expect(verdictOf(callTool('PowerShell', { command: 'Get-ChildItem' }, EXPLORE))).toBe('deny');
-    expect(verdictOf(callTool('PowerShell', { command: 'Get-ChildItem' }, VERIFIER))).toBe('deny');
+  it('deny: PowerShell passes in both profiles and is only logged as would-deny', () => {
+    resetLog();
+    expect(verdictOf(callTool('PowerShell', { command: 'Get-ChildItem' }, EXPLORE))).toBe('allow');
+    expect(verdictOf(callTool('PowerShell', { command: 'Get-ChildItem' }, VERIFIER))).toBe('allow');
+    expect(logRows()).toEqual([
+      expect.objectContaining({ decision: 'would-deny', tool_name: 'PowerShell' }),
+      expect.objectContaining({ decision: 'would-deny', tool_name: 'PowerShell' }),
+    ]);
   });
 
   it('deny: the Monitor command is read like a Bash command', () => {
