@@ -2292,19 +2292,15 @@ const COMMAND_TOOLS = new Set(['Bash', 'Monitor', 'PowerShell']);
 const POWERSHELL_WRITE = /(?<![\w-])(?:set-content|add-content|out-file|clear-content|set-item|new-item|remove-item|copy-item|move-item|rename-item|tee-object|export-csv|export-clixml|sc|ac|ni|ri|rm|rd|rmdir|del|erase|cpi|cp|copy|mi|mv|move|ren|rni|tee|clc|si|expand-archive|start-bitstransfer)(?![\w-])|-outfile(?![\w-])|-destinationpath(?![\w-])|\[(?:system\.)?io\.file\]::(?:write|append|copy|move|delete|create|replace|open(?!read|text))|>/i;
 function powershellWriteReason(command, config) {
   if (!POWERSHELL_WRITE.test(command.replace(/[\d*]*>>?\s*\$null\b/gi, ' ').replace(/[\d*]*>&\d+/g, ' '))) return null; // a stream sent to $null, or merged into another stream, writes nothing
-  // Compress-Archive reads its -Path (or -LiteralPath) value and writes only -DestinationPath. A statement (text up to `;`, `|`, `&` or a line break) that begins with
-  // Compress-Archive and holds no other write word (POWERSHELL_WRITE) loses its -Path value, which names no written file; a value with `$(` or `@(` is an expression and stays.
-  const compressArchiveStatement = (statement) => {
-    if (!/^\s*compress-archive(?![\w-])/i.test(statement)) return statement;
-    if ((statement.match(new RegExp(POWERSHELL_WRITE.source, 'gi')) ?? []).some((word) => word.toLowerCase() !== '-destinationpath')) return statement;
-    return statement.replace(/(-(?:literal)?path)(?![\w-])(?:\s*:\s*|\s+)(?!-)('[^']*'|"[^"]*"|[^\s,;|&'"]+)/gi, (match, parameter, value) => (/\$\(|@\(/.test(value) ? match : `${parameter} _`));
-  };
-  const text = command.replace(/\$\{HOME\}|\$env:(?:USERPROFILE|HOME)\b/gi, '$HOME').replace(/\\/g, '/')
-    .replace(/[^;|&\r\n]*/g, compressArchiveStatement);
+  const text = command.replace(/\$\{HOME\}|\$env:(?:USERPROFILE|HOME)\b/gi, '$HOME').replace(/\\/g, '/');
   // Every word between separators is a candidate, and so is each quoted text whole, spaces included: `pwsh -c "Set-Content .git/x"` names its path inside the quotes.
-  // A candidate with a component (the part between slashes) longer than 255 bytes is no path (NAME_MAX): the lookup fails with ENAMETOOLONG and writesGit denies it.
+  // A candidate is measured after path.posix.normalize, as PowerShell reads it (`..` is removed lexically), so a long component that a `..` cancels is no obstacle.
+  // A candidate with a component longer than 255 bytes (NAME_MAX), or longer than 4095 bytes (PATH_MAX), after normalization is no path: the lookup fails with ENAMETOOLONG.
   // Such a candidate is dropped here, for words and quoted texts alike; the other words of the same text are still checked.
-  const longComponent = (s) => s.split('/').some((c) => Buffer.byteLength(c) > 255);
+  const longComponent = (s) => {
+    const p = require('node:path').posix.normalize(s);
+    return Buffer.byteLength(p) > 4095 || p.split('/').some((c) => Buffer.byteLength(c) > 255);
+  };
   const quoted = (text.match(/"[^"]*"|'[^']*'|`[^`]*`/g) ?? []).map((q) => q.slice(1, -1));
   for (const token of [...text.split(/[\s'"`;,()|&{}=<>]+/), ...quoted].filter((t) => !longComponent(t))) {
     if (token.startsWith('-') && !token.includes(':')) continue; // a bare parameter names no path

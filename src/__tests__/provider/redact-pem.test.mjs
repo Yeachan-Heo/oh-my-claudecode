@@ -39,9 +39,9 @@ describe('PEM private key blocks are masked without losing the text around them'
     expect(masked.split('\n')).toHaveLength(text.split('\n').length);
   });
 
-  it('a PEM header followed by 80 000 spaces is masked in under one second', () => {
+  it('a PEM header, a line break, 80 000 spaces and an exclamation mark are masked in under one second', () => {
     const started = Date.now();
-    const masked = mask(`-----BEGIN PRIVATE KEY-----${' '.repeat(80000)}`);
+    const masked = mask(`-----BEGIN PRIVATE KEY-----\n${' '.repeat(80000)}!`);
     expect(Date.now() - started).toBeLessThan(1000);
     expect(masked).toContain('[REDACTED]');
   });

