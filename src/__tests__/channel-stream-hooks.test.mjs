@@ -187,6 +187,19 @@ describe('channel stream hook rows', () => {
     });
   });
 
+  it('masks a command with many quoted strings in linear time', () => {
+    enable();
+    const json = JSON.stringify(Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`k${i}`, `v${i}`])));
+    const commands = [`DATA='${json}' node run.js`, `docker --config '${json}' ps`];
+    commands.forEach((command, i) => {
+      const sid = `s-quoted-${i}`;
+      const started = performance.now();
+      recordChannelStreamRow('PostToolUse', { session_id: sid, cwd: proj, tool_name: 'Bash', tool_input: { command } }, proj);
+      expect(performance.now() - started).toBeLessThan(2000);
+      expect(rowsOf(sid)).toHaveLength(1);
+    });
+  });
+
   it('leaves the -p flag of a command that is not a login readable', () => {
     enable();
     const commands = ['mkdir -p src', 'docker run -p 80:80 mysql', 'docker run -p 80:80 nginx'];

@@ -45,7 +45,8 @@ const ARG_SECRET_RULES = [
 // A login command takes its password after -p, with a space: docker or podman login, mysql, sshpass. Only a command segment that
 // starts with one of them is checked, so docker run -p 80:80 and mkdir -p src keep their arguments.
 // Before the command may stand sudo, NAME=value assignments and docker's global options (--config /tmp/d), with quoted words.
-const SHELL_WORD = String.raw`(?:"[^"]*"|'[^']*'|\S)`;
+// Its alternatives never match the same character: an overlap makes the match time double with every quoted string.
+const SHELL_WORD = String.raw`(?:"[^"]*"|'[^']*'|[^\s"'])`;
 const LOGIN_COMMAND = new RegExp(
   String.raw`^\s*(?:(?:sudo|[A-Za-z_]\w*=${SHELL_WORD}*)\s+)*(?:(?:docker|podman)(?:\s+-{1,2}[\w-]+(?:\s+(?!-)${SHELL_WORD}+)?)*\s+login|mysql|sshpass)(?=\s|$)`,
 );
