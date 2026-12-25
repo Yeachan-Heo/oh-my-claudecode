@@ -2080,6 +2080,31 @@ describe('setup-claude-md.sh Volta shim + re-exec loop regression (issue #3743)'
     expect(readFileSync(companion, 'utf-8')).toBe('keep companion\n');
   });
 
+  it('keeps an unmarked custom wiki skill untouched during an overwrite run and warns', () => {
+    const fixture = createIssue3743Fixture();
+    const configDir = join(fixture.homeRoot, '.claude');
+    const skillPath = join(configDir, 'skills', 'wiki', 'SKILL.md');
+    mkdirSync(join(configDir, 'skills', 'wiki'), { recursive: true });
+    writeFileSync(skillPath, '# User-managed wiki skill\n');
+
+    const result = spawnSync('bash', [join(fixture.checkoutRoot, 'scripts', 'setup-claude-md.sh'), 'global', 'overwrite'], {
+      cwd: fixture.projectRoot,
+      env: {
+        ...process.env,
+        HOME: fixture.homeRoot,
+        CLAUDE_CONFIG_DIR: configDir,
+        OMC_SETUP_DOCTOR_ROOT: fixture.checkoutRoot,
+      },
+      encoding: 'utf-8',
+      timeout: 10_000,
+    });
+
+    expect(result.status).toBe(0);
+    expect(readFileSync(skillPath, 'utf-8')).toBe('# User-managed wiki skill\n');
+    expect(() => readFileSync(join(configDir, 'skills', 'wiki', '.omc-managed'), 'utf-8')).toThrow();
+    expect(`${result.stdout}\n${result.stderr}`).toContain('user-managed');
+  });
+
   it('does not overwrite an existing custom wiki skill during a doctor repair', () => {
     const fixture = createIssue3743Fixture();
     const configDir = join(fixture.homeRoot, '.claude');

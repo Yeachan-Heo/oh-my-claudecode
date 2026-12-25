@@ -320,13 +320,29 @@ install_reference_skill() {
   local source="$1"
   [ -s "$source" ] || { echo "Skipped wiki skill install (canonical skill source unavailable)"; return 0; }
   mkdir -p "$(dirname "$SKILL_TARGET_PATH")"
+  # Without OMC's marker the existing skill is the user's own: replace it only when it already matches the bundled copy.
+  if [ -e "$SKILL_TARGET_PATH" ] && [ ! -e "$(dirname "$SKILL_TARGET_PATH")/.omc-managed" ] && ! cmp -s "$source" "$SKILL_TARGET_PATH"; then
+    echo "Warning: $(dirname "$SKILL_TARGET_PATH") has no OMC marker and differs from the bundled wiki skill, so it was kept as a user-managed entry. If it is an old OMC copy and not your own, remove or rename it and run setup again to get the current version."
+    return 0
+  fi
   cp "$source" "$SKILL_TARGET_PATH"
+  # The marker tells the installer that this copy is OMC's, so later installs update it instead of skipping it.
+  printf 'omc-managed\n' > "$(dirname "$SKILL_TARGET_PATH")/.omc-managed"
   echo "Installed wiki skill to $SKILL_TARGET_PATH"
 }
 
+# The plugin counts as active when enabled in the profile or in the project's .claude settings.
 plugin_is_active() {
-  local settings_path="${CONFIG_DIR}/settings.json"
-  [ -f "$settings_path" ] || return 1
+  local settings_path
+  for settings_path in "${CONFIG_DIR}/settings.json" "$(pwd)/.claude/settings.json" "$(pwd)/.claude/settings.local.json"; do
+    [ -f "$settings_path" ] || continue
+    plugin_enabled_in_settings "$settings_path" && return 0
+  done
+  return 1
+}
+
+plugin_enabled_in_settings() {
+  local settings_path="$1"
   node - "$settings_path" <<'NODE'
 const fs = require('node:fs');
 const [settingsPath] = process.argv.slice(2);
