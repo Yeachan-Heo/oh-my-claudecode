@@ -80,6 +80,12 @@ describe("validate.sh sealed-file check with an improve worktree", () => {
     expect(r.status).not.toBe(0);
     expect(r.stderr).toContain("--base is not a commit");
   });
+
+  it("rejects a well-formed --base SHA that does not exist", () => {
+    const r = validate(expWt, settings, "--base", "1".repeat(baseSha.length));
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("--base is not a commit");
+  });
 });
 
 describe("validate.sh sealed-file check: renames, untracked files and unusual names", () => {
@@ -188,5 +194,62 @@ describe("validate.sh sealed-file check: renames, untracked files and unusual na
     const r = validate(wt, settings, "--base", base);
     expect(r.status).toBe(1);
     expect(r.stderr).toContain("non-string at index (0-based): 1");
+  });
+});
+
+describe("validate.sh sealed-file check: broken or missing git state", () => {
+  const root = mkdtempSync(join(tmpdir(), "si-validate-state-"));
+  let counter = 0;
+
+  afterAll(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  function newRepo(branch = "main"): string {
+    counter += 1;
+    const wt = join(root, `repo-${counter}`);
+    mkdirSync(wt);
+    git(wt, "init", "-q", "-b", branch);
+    return wt;
+  }
+
+  function settingsFor(sealedFiles: string[]): string {
+    const settings = join(root, `settings-${counter}.json`);
+    writeFileSync(settings, JSON.stringify({ sealed_files: sealedFiles }));
+    return settings;
+  }
+
+  it("rejects a corrupt .git/index when a sealed file is tracked", () => {
+    const wt = newRepo();
+    commitFile(wt, "sealed.txt", "v0\n");
+    commitFile(wt, "other.txt", "v0\n");
+    writeFileSync(join(wt, "sealed.txt"), "v1\n");
+    writeFileSync(join(wt, ".git", "index"), "not an index\n");
+    const r = validate(wt, settingsFor(["sealed.txt"]));
+    expect(r.status).toBe(1);
+  });
+
+  it("rejects a changed sealed file with --worktree and no --base on a single master commit", () => {
+    const wt = newRepo("master");
+    commitFile(wt, "sealed.txt", "v0\n");
+    writeFileSync(join(wt, "sealed.txt"), "v1\n");
+    const r = validate(wt, settingsFor(["sealed.txt"]));
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("Sealed file(s) were modified");
+  });
+
+  it("rejects a staged sealed file in a repo without commits", () => {
+    const wt = newRepo();
+    writeFileSync(join(wt, "sealed.txt"), "v0\n");
+    git(wt, "add", "sealed.txt");
+    const r = validate(wt, settingsFor(["sealed.txt"]));
+    expect(r.status).toBe(1);
+  });
+
+  it("passes a directory outside any git repo when no file is sealed", () => {
+    const dir = mkdtempSync(join(root, "plain-"));
+    const r = validate(dir, settingsFor([]));
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain("No sealed files configured");
   });
 });
