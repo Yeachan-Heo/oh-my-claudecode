@@ -453,4 +453,15 @@ describe('the recent series list (alternating commands, corrupted state)', () =>
     expect(String(out.hookSpecificOutput?.additionalContext ?? '')).toContain('[OMC FAILURE SERIES]');
     expect(readState(cwd, sid)).toMatchObject({ version: 2, retry_count: 3 });
   });
+
+  it('a 5000-character tool name is cut in the state, yet a repeat of the call still counts', () => {
+    const cwd = makeTempDir();
+    const sid = 'long-name';
+    const tool_name = 'L'.repeat(5000);
+    const first = failingInput(cwd, sid, { tool_name, tool_input: { command: 'make a' }, error: 'Exit code 2', transcript_path: writeTranscript(cwd, 'long-1.jsonl', 1) });
+    const second = failingInput(cwd, sid, { tool_name, tool_input: { command: 'make a' }, error: 'Exit code 2', transcript_path: writeTranscript(cwd, 'long-2.jsonl', 2) });
+    runHook(first, { OMC_JEV_FAILURE_SERIES: '1' });
+    runHook(second, { OMC_JEV_FAILURE_SERIES: '1' });
+    expect(readState(cwd, sid)).toMatchObject({ retry_count: 2 });
+  });
 });

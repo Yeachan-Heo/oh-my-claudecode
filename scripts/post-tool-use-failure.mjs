@@ -240,10 +240,10 @@ function readErrorState(statePath) {
 // mutating command with a recognized target path keys the series by the path instead, so one file
 // ground in a circle by different methods is one series. The package rule (one attempt per model
 // response) is kept; the series window is SERIES_WINDOW_MS.
-function countFailureSeries(existingState, toolName, seriesKey, currentTime, packageKey) {
+function countFailureSeries(existingState, seriesKey, currentTime, packageKey) {
+  // The key already holds the tool name, and the stored `tool_name` may be cut by the state limit.
   const sameSeries = existingState
     && existingState.version === 2 // an old (pre-series) or broken state starts a fresh series
-    && existingState.tool_name === toolName
     && existingState.error_key === seriesKey
     && Number.isFinite(new Date(existingState.timestamp).getTime());
   if (!sameSeries || currentTime - new Date(existingState.timestamp).getTime() > SERIES_WINDOW_MS) {
@@ -610,7 +610,7 @@ async function main() {
       const existingState = readErrorState(statePath);
       const prior = seriesOf(existingState, seriesKey); // this call's series among the recent ones
       const currentTime = Date.now();
-      const series = countFailureSeries(prior, toolName, seriesKey, currentTime, packageKey);
+      const series = countFailureSeries(prior, seriesKey, currentTime, packageKey);
       retryCount = series.n;
       // A fresh series starts with fresh flags; flags are latched per series (each fires once).
       const previous = (series.newSeries || !prior)
