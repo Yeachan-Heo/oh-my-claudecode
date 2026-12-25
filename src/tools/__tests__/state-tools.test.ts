@@ -530,15 +530,19 @@ describe('state-tools', () => {
       expect(result.content[0].text).toContain(`"sessionId": "${sessionId}"`);
     });
 
-    it('keeps the prompt, counters and start time of an active mode on a partial update (D066-N1)', async () => {
-      const sessionId = 'state-write-keeps-mode';
-      await stateWriteTool.handler({
+    it('keeps the prompt, counters and start time of ralph state on a partial update (D066-N1)', async () => {
+      const sessionId = 'state-write-keeps-ralph';
+      const first = await stateWriteTool.handler({
         mode: 'ralph',
         active: true,
         session_id: sessionId,
         state: { prompt: 'port the parser', iteration: 3 },
         workingDirectory: TEST_DIR,
       });
+      const path = /Path: (.+)/.exec(first.content[0].text)![1].trim();
+      const startedAt = JSON.parse(readFileSync(path, 'utf-8')).started_at;
+      expect(startedAt).toEqual(expect.any(String));
+
       await stateWriteTool.handler({
         mode: 'ralph',
         active: true,
@@ -547,13 +551,12 @@ describe('state-tools', () => {
         workingDirectory: TEST_DIR,
       });
 
-      const read = await stateReadTool.handler({ mode: 'ralph', session_id: sessionId, workingDirectory: TEST_DIR });
-      const text = read.content[0].text;
-      expect(text).toContain('"session_id": "state-write-keeps-mode"');
-      expect(text).toContain('"prompt": "port the parser"');
-      expect(text).toContain('"iteration": 3');
-      expect(text).toContain('"current_phase": "verify"');
-      expect(text).toContain('"started_at"');
+      const stored = JSON.parse(readFileSync(path, 'utf-8'));
+      expect(stored.session_id).toBe(sessionId);
+      expect(stored.prompt).toBe('port the parser');
+      expect(stored.iteration).toBe(3);
+      expect(stored.current_phase).toBe('verify');
+      expect(stored.started_at).toBe(startedAt);
     });
 
     it('preserves Team resume fields during an intentional partial update', async () => {
