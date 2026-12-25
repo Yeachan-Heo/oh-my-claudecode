@@ -1887,6 +1887,10 @@ Runs one named task on a cheaper model of the profile. The worker reads the proj
 
 Paths must lie inside the project root. Components `.git`, `.claude` and `.omc`, and key files (`.env*`, `*.pem`, `id_rsa*`), are refused.
 
+A call with a `target` is judged by the OMC write guards like a `Write` of that file (freeze, planner and plan phase write guards, generated-file guard, TDD guard, file locks; see `docs/HOOKS.md`).
+
+The files go to the provider of the profile. Before that, secrets in them are replaced by `[REDACTED]`, and the rules depend on the file name. In a code file (`.js`, `.ts`, `.py`, `.sh`, `.vue`, `.ps1`, `.md` and similar) the masked parts are private key blocks, common token and API key formats, an `Authorization: Bearer` header whose value has 20 or more token characters (`A-Za-z0-9._~+/=-`), a quoted value after `password`, `secret` or an API key name, and a `NAME=value` line whose value looks like a credential (token characters with a digit). An unquoted `password: value` in code is sent as it is, and so is the prose `bearer authentication`. Any other file (`.env*`, `.npmrc`, `.yml`, `.yaml`, `.ini`, `.properties`, `.toml`, `.cfg`, `.conf`, or a name that is unknown or has no extension) has the whole value masked on a line whose key contains `password`, `passwd`, `secret`, `token`, `_auth`, `api_key` or `apikey`, or ends with `key`, or has `KEY` as a word of its name (`PRIVATE_KEY_B64`, `R2_ACCESS_KEY_ID`; any case), whatever the value looks like. The `Authorization: Bearer` rule applies to these files too, with a quote or a `]` allowed around the name and the value, so `Bearer ${TOKEN}` and `Bearer <token>` stay. Values under other keys are sent as they are, and a multi-line YAML value is masked on its first line only. `generate` refuses a file where a mask applied, so that the marker is not written into a target. The `Read` deny rules of Claude Code do not apply to this tool.
+
 ```
 offload_task(task="sum", text="What does the build script do?", files=["scripts/build.sh"])
 ```
