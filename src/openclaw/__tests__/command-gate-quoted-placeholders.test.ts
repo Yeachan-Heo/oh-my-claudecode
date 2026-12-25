@@ -75,7 +75,7 @@ const TEMPLATES: Template[] = [
   },
   {
     name: "backticks",
-    build: (o) => `printf %s \`printf %s {{t}}\` > ${o}`,
+    build: (o) => `printf %s "\`printf %s {{t}}\`" > ${o}`,
     expected: (v) => v,
   },
   {
