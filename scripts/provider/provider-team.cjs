@@ -38,8 +38,8 @@ if (process.env.OMC_TEAM_PR_FLOW === '1') {
   const shims = settingsLib.installShims(profile, process.env, { target: join(__dirname, 'provider-worker.cjs') });
   const env = {
     ...process.env,
-    PATH: `${shims}:${process.env.PATH || '/usr/bin:/bin'}`,
-    OMC_TRUSTED_CLI_DIRS: [shims, process.env.OMC_TRUSTED_CLI_DIRS].filter(Boolean).join(':'),
+    PATH: [shims, process.env.PATH || '/usr/bin:/bin'].join(require('node:path').delimiter),
+    OMC_TRUSTED_CLI_DIRS: [shims, process.env.OMC_TRUSTED_CLI_DIRS].filter(Boolean).join(require('node:path').delimiter),
   };
   // The leader resolves the profile file and name, so the pane (clean environment, no XDG_CONFIG_HOME) reads the same profile.
   env.OMC_PROVIDER_PROFILES_FILE = loaded.file;

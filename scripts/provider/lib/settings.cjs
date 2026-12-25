@@ -163,7 +163,7 @@ function addProvider(settings, opts) {
     ...providerEnv(profile, baseUrl),
     OMC_PROVIDER: profile.name,
     OMC_PROVIDER_SETTINGS_FILE: file,
-    PATH: `${shims}:${env.PATH || '/usr/local/bin:/usr/bin:/bin'}`, // without a PATH in the environment: the standard POSIX search path
+    PATH: [shims, env.PATH || '/usr/local/bin:/usr/bin:/bin'].join(delimiter), // without a PATH in the environment: the standard POSIX search path
     ...(key ? { ANTHROPIC_AUTH_TOKEN: key } : {}),
     OMC_PROVIDER_GUARD: guardEnv(profile),
     OMC_PROVIDER_STATE_DIR: stateDirOf(profile, env),
@@ -311,8 +311,10 @@ function resolveClaudeBinary(profile, env = process.env, selfPath = null) {
   if (explicit) return existsSync(explicit) && usable(explicit) ? explicit : null;
   // Windows: PATH is ';'-separated (node's delimiter), and the program carries .exe or .cmd; the extensionless file npm writes beside a shim is a script.
   const names = process.platform === 'win32' ? ['claude.exe', 'claude.cmd'] : ['claude'];
-  for (const dir of String(env.PATH || '').split(delimiter).filter(Boolean)) {
-    for (const name of names) {
+  // Every directory is searched for the .exe before any .cmd: a .cmd in an earlier directory does not hide a .exe in a later one.
+  const dirs = String(env.PATH || '').split(delimiter).filter(Boolean);
+  for (const name of names) {
+    for (const dir of dirs) {
       const candidate = join(dir, name);
       if (existsSync(candidate) && usable(candidate) && !isShim(candidate)) return candidate;
     }
