@@ -165,6 +165,12 @@ describe('omc profile export drops secrets from hook commands', () => {
     ['basic auth assignment', 'BASIC_AUTH=admin:hunter2 ./x', 'hunter2'],
     ['headers assignment', 'OTEL_EXPORTER_OTLP_HEADERS=x-honeycomb-team=abc123 claude', 'abc123'],
     ['double underscore auth assignment', 'NPM_CONFIG__AUTH=dXNlcjpwYXNz npm i', 'dXNlcjpwYXNz'],
+    ['password for curl -u before a variable URL', 'curl -u admin:password123 "$URL"', 'password123'],
+    ['password for curl -sS -u with a variable URL', 'curl -sS -u elastic:MySecretPw $ES_URL', 'MySecretPw'],
+    ['token for curl --user before a variable URL', 'curl --user ci:tokenAbc123 "$URL"', 'tokenAbc123'],
+    ['password for curl -u with a bare variable URL', 'curl -u admin:Pat2024 $URL', 'Pat2024'],
+    ['literal glued after a variable in a psql password', 'PGPASSWORD="$PREFIX@2024" psql', '@2024'],
+    ['literal glued after a variable in a curl token', 'curl --token "$P@S3CRET" u', '@S3CRET'],
   ])('removes the secret of a hook command (%s) and keeps the innocent hook', async (_label, command, secret) => {
     const settings = await exportSettings(hookSettings(command));
     expect(settings).not.toContain(secret);
