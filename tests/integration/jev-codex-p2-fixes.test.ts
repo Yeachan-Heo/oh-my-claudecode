@@ -154,10 +154,10 @@ describe('jev-eval --include-rotated: the log rotates during the read', () => {
 
     const { report, requests, files } = evaluate(dir, live, [
       { afterRead: first, nth: 1, live, rotatedTo: second, fresh: row('task-size', 3) },
-      { afterRead: first, nth: 2, live, rotatedTo: third, fresh: row('skill-trigger', 4) },
+      { afterRead: first, nth: 2, live, rotatedTo: third, fresh: row('slop-warning', 4) },
     ]);
 
-    expect(requests).toEqual({ intent: 1, 'model-routing': 2, 'task-size': 3, 'skill-trigger': 4 });
+    expect(requests).toEqual({ intent: 1, 'model-routing': 2, 'task-size': 3, 'slop-warning': 4 });
     expect(report.totalLines).toBe(10);
     expect(files).toEqual([basename(first), basename(second), basename(third), 'shadow.jsonl']);
   });
