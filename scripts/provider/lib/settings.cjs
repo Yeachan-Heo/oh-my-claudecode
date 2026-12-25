@@ -295,9 +295,9 @@ function removeAccountsSession(settings) {
 // The real `claude` binary: OMC_PROVIDER_CLAUDE_BIN (override, also used by tests), then
 // profile.claudeBinary, then the first `claude` on PATH outside the shim directories. Returns
 // null when there is none, or when it resolves to `selfPath` (the wrapper must never start itself).
-// Windows PATH entries: ';'-separated, surrounding double quotes removed; relative and empty entries are skipped (as findWindowsCommand in scripts/lib does).
+// Windows PATH entries: split by node:path delimiter (';' on Windows), surrounding double quotes removed; relative and empty entries are skipped (as findWindowsCommand in scripts/lib does).
 function windowsPathDirs(env) {
-  return String(env.PATH || '').split(';').map((d) => d.trim().replace(/^"(.*)"$/, '$1')).filter((d) => /^(?:[A-Za-z]:[\\/]|\\\\)/.test(d));
+  return String(env.PATH || '').split(delimiter).map((d) => d.trim().replace(/^"(.*)"$/, '$1')).filter((d) => d !== '' && isAbsolute(d));
 }
 
 function resolveClaudeBinary(profile, env = process.env, selfPath = null) {
@@ -313,7 +313,6 @@ function resolveClaudeBinary(profile, env = process.env, selfPath = null) {
   // A generated shim is never the real binary, wherever its directory is on PATH.
   // Only the first 200 bytes are read: a native claude.exe can be far larger than the shim text it is checked for.
   const isShim = (file) => {
-    const { openSync, readSync, closeSync } = require('node:fs');
     let fd;
     try {
       fd = openSync(file, 'r');
