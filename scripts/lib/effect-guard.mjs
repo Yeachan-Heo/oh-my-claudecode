@@ -45,7 +45,7 @@ const POWERSHELL_WRITE_ALIAS = new RegExp(`${COMMAND_START}(?:cpi|ac|sc|ni|mi|ri
  * A .NET write in PowerShell: a static method of System.IO that writes (`[IO.File]::OpenWrite(`, `::Create(`, `::Copy(`, `::WriteAllText(`), an instance
  * write (`.Write(`) or a constructor (`[IO.StreamWriter]::new(`, `New-Object IO.StreamWriter`). A bare word such as `writer` is not one.
  */
-const DOTNET_WRITE = /(?:::|\.)(?:write|append|openwrite|create|copy|move)\w*\s*\(|\[(?:system\.)?io\.[\w.]+\]::new\s*\(|new-object\s+(?:-typename\s+)?(?:system\.)?io\.[\w.]+/i;
+const DOTNET_WRITE = /(?:::|\.)(?:write|append|open|create|copy|move|delete|replace|setattributes)\w*\s*\(|\[(?:system\.)?io\.[\w.]+\]::new\s*\(|new-object\s+(?:-typename\s+)?(?:system\.)?io\.[\w.]+/i;
 
 // A script interpreter: its command takes the .NET write names as PowerShell does.
 const INTERPRETER_CALL = new RegExp(`${COMMAND_START}(?:python3?|ruby|perl|julia|php|lua|deno|bun|node|pwsh|powershell)(?![\\w-])`, 'i');
@@ -277,6 +277,10 @@ function commandsOf(command, powershell) {
 const CURL_VALUE_LETTERS = new Set('AbcCdDeEFHKmoPQrtTuUwxXyYz');
 /** The curl long options that take a value, after `=` or in the next word. */
 const CURL_VALUE_LONGS = new Set([
+  '--alt-svc',
+  '--etag-save',
+  '--hsts',
+  '--libcurl',
   '--output',
   '--output-dir',
   '--cookie-jar',
@@ -294,7 +298,7 @@ const CURL_VALUE_LONGS = new Set([
   '--key',
 ]);
 /** The curl options that save their value as a file; `-` is stdout, not a file. */
-const CURL_FILE_OPTIONS = new Set(['o', 'c', 'D', '--output', '--cookie-jar', '--dump-header', '--stderr', '--trace', '--trace-ascii']);
+const CURL_FILE_OPTIONS = new Set(['o', 'c', 'D', '--output', '--output-dir', '--cookie-jar', '--dump-header', '--stderr', '--trace', '--trace-ascii', '--alt-svc', '--etag-save', '--hsts', '--libcurl']);
 /** The curl options that save a file under its remote name: -O, --remote-name and --remote-name-all. */
 const CURL_REMOTE_NAME_OPTIONS = new Set(['O', '--remote-name', '--remote-name-all']);
 /** The wget short options that take a value; `-O-` is -O with `-`. */
@@ -706,17 +710,29 @@ function leavesJournalRootsAlone(c, dirs, effectsDir) {
       return !roots.has(target) && !isWithin(effects, target);
     }),
   );
-  // A git restore may not name a journal root, a record below the journal, or a directory that holds a root (`git restore .`).
-  // A magic pathspec (`:/`) or a pathspec file reaches the roots whatever it names, so a restore that uses one is not clear.
-  const restoresClear = !gitRestores(c) || (!c.args.some(readsPathspecFile) && gitPathspecs(c).every((value) => !value.startsWith(':') &&
-    dirs.every((dir) => {
-      const text = readWord(value, dir);
-      if (text === undefined) return !STATE_TEXT.test(value);
-      const target = resolve(dir, text);
-      return !roots.has(target) && !isWithin(effects, target) && ![...roots].some((root) => isWithin(target, root));
-    }),
-  ));
+  // A git restore that may reach a journal root, a record or a directory that holds one is not clear (restoreMayReachJournal).
+  const restoresClear = !restoreMayReachJournal(c, dirs, effectsDir);
   return movedOrWritten && restoresClear;
+}
+
+/**
+ * Whether a git command may restore a file that holds a journal root or record: a `git restore` or `git checkout` whose pathspec names a
+ * root, a record below the journal, or a directory that holds a root (`git restore .`); a magic pathspec (`:/`) or a pathspec file, which
+ * reach the roots whatever they name; or a pathspec that cannot be read while it names the state. A `git restore --staged` without
+ * `--worktree` writes only the index, so it is not one.
+ */
+function restoreMayReachJournal(c, dirs, effectsDir) {
+  if (!gitRestores(c)) return false;
+  if (c.args[gitSubcommandIndex(c)] === 'restore' && c.args.includes('--staged') && !c.args.includes('--worktree')) return false;
+  if (c.args.some(readsPathspecFile)) return true;
+  const roots = journalRoots(effectsDir);
+  const effects = resolve(effectsDir);
+  return gitPathspecs(c).some((value) => value.startsWith(':') || dirs.some((dir) => {
+    const text = readWord(value, dir);
+    if (text === undefined) return STATE_TEXT.test(value);
+    const target = resolve(dir, text);
+    return roots.has(target) || isWithin(effects, target) || [...roots].some((root) => isWithin(target, root));
+  }));
 }
 
 /**
@@ -841,6 +857,9 @@ function journalWriteReason(toolName, toolInput, effectsDir, baseDir, enabled, a
       hasWriteVerb(toolName, journalText(input.command, toolName === 'PowerShell', shellCommands));
     if (mentionsJournal(shellPaths, effectsDir, enabled, always) && writes) {
       return `[EFFECT GUARD] this ${toolName} call can replace or remove an effect journal record under ${effectsDir}. Only effect_commit writes the journal.`;
+    }
+    if (enabled && shellCommands.some((c) => restoreMayReachJournal(c, shellDirs, effectsDir))) {
+      return `[EFFECT GUARD] this ${toolName} call restores paths that may hold an effect journal record under ${effectsDir}. Only effect_commit writes the journal.`;
     }
     const roots = journalRoots(effectsDir);
     if (always && !enabled && writes && shellPaths.some((path) => roots.has(path)) && (shellCommands.length === 0 || !shellCommands.every((c) => leavesJournalRootsAlone(c, shellDirs, effectsDir)))) {
