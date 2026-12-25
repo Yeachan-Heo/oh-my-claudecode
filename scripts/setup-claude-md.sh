@@ -550,7 +550,7 @@ if [ -z "${OMC_SETUP_DOCTOR_ROOT:-}" ] && [ -z "${OMC_SETUP_DOCTOR_REPAIR:-}" ];
     install_reference_skill "$CANONICAL_REFERENCE_SKILL"
   fi
 fi
-if [ "$MODE" = "local" ]; then ensure_local_omc_git_exclude; fi
+ensure_local_omc_git_exclude
 
 if [ "$MODE" = "global" ]; then
   for legacy_hook in keyword-detector.sh stop-continuation.sh persistent-mode.sh session-start.sh; do
