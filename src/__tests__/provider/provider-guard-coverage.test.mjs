@@ -101,6 +101,143 @@ describe('provider guard: MCP arguments', () => {
   });
 });
 
+describe('provider guard: review 6145 round', () => {
+  const taskWorktree = '/home/u/p/.claude/worktrees/a';
+  const TASK_ENV = { ...ENV, OMC_PROVIDER_FILE_ROOT: taskWorktree, OMC_TEAM_WORKTREE_PATH: taskWorktree };
+  const deniedIn = (input, env) => guard.guardResponse(input, env) !== null;
+
+  for (const command of [
+    "pwsh '-enc' AAAA",
+    'pwsh "-enc" AAAA',
+    'pwsh -e"nc" AAAA',
+    'pwsh -en\\c AAAA',
+    'powershell "-enc" AAAA',
+    "& 'pwsh' '-EncodedCommand' AAAA",
+    'pwsh /enc AAAA',
+    'cmd /c "powershell /enc AAAA"',
+    'powershell /e AAAA',
+    'pwsh –enc AAAA',
+  ]) {
+    it(`refuses the encoded parameter in: ${command}`, () => {
+      expect(denied(sh(command))).toBe(true);
+    });
+  }
+
+  it('refuses -EncodedCommand given as a list after Start-Process', () => {
+    expect(denied(ps("Start-Process pwsh -ArgumentList '-enc','AAAA'"))).toBe(true);
+  });
+
+  for (const command of [
+    "cmd /c 'echo x > .g^it\\hooks\\pre-commit'",
+    "cmd /c 'echo x > %USERPROFILE%\\.cl^aude\\settings.json'",
+    "cmd /c 'echo x > %USERPROFILE%\\.Claude\\settings.json'",
+  ]) {
+    it(`refuses a cmd write with a caret or case change: ${command}`, () => {
+      expect(denied(sh(command))).toBe(true);
+    });
+  }
+
+  for (const command of [
+    '$p = Join-Path $HOME ".Claude" "settings.json"; Set-Content $p x',
+    "Set-Content ('.g'+'it/hooks/pre-commit') x",
+    'Set-Content ("." + "git/hooks/pre-commit") x',
+    "Set-Content ('.cla'+'ude/settings.json') x",
+    'Set-Content $HOME/.claude./settings.json x',
+  ]) {
+    it(`refuses a protected component built or spelled differently: ${command}`, () => {
+      expect(denied(ps(command))).toBe(true);
+    });
+  }
+
+  for (const input of [
+    { url: 'file:///home/u/.claude/.credentials.json' },
+    { uris: ['file:///home/u/.claude/.credentials.json'] },
+    { location: '.git/config' },
+    { name: '.git/hooks/pre-commit' },
+    { pattern: '.git/hooks/pre-commit' },
+    { glob: '~/.claude/.credentials.json' },
+    { input: 'cat ~/.claude/.credentials.json' },
+    { args: ['-c', 'cat ~/.claude/.credentials.json'] },
+    { argv: ['cat', '/proc/1/environ'] },
+    { commands: ['echo x > .git/hooks/pre-commit'] },
+    { commandLine: 'cat ~/.claude/.credentials.json' },
+    { shell_command: 'cat ~/.claude/.credentials.json' },
+    { output: '.git/hooks/pre-commit' },
+    { file: { name: '.git/hooks/pre-commit' } },
+    { paths: [{ name: '.git/hooks/pre-commit' }] },
+    { target: { url: '.git/config' } },
+  ]) {
+    it(`refuses an MCP argument ${JSON.stringify(input)}`, () => {
+      expect(denied(mcp(input))).toBe(true);
+    });
+  }
+
+  for (const input of [
+    { path: 'a.md', file_text: 'reads .credentials.json' },
+    { path: 'a.md', fileContent: 'see .claude.json' },
+    { path: 'a.md', source_code: "const a = '.claude.json'" },
+    { path: 'a.md', new_string: 'write .git/hooks/x' },
+    { path: 'a.md', old_string: '.claude.json' },
+    { code: 'export default function a() {}' },
+    { code: 'const k = process.env.X' },
+    { script: 'kill the process' },
+    { message: 'see .git/hooks and .claude.json' },
+  ]) {
+    it(`lets a content key through: ${JSON.stringify(input)}`, () => {
+      expect(denied(mcp(input))).toBe(false);
+    });
+  }
+
+  for (const command of [
+    'grep -rn -e pwsh docs',
+    'echo -e "install pwsh"',
+    '[ -e /usr/bin/pwsh ] && echo ok',
+    'test -e .gitignore && which pwsh',
+    "sed -e 's/pwsh/sh/' a.txt",
+    'bash -ec "command -v pwsh"',
+    'docker run --rm -e A=1 mcr.microsoft.com/powershell',
+    'pwsh -NoProfile -File t.ps1 -e dev',
+    'cat .git/HEAD > /tmp/h; echo cmd',
+    'grep -rn cmd src 2>/dev/null; cat .git/config',
+    'ls .claude 2>/dev/null | grep cmd',
+    'cat .git/config | tee /tmp/cmd.txt',
+    'git commit -m "cmd: do not rm .git files"',
+  ]) {
+    it(`lets through a command that names a Windows shell only as text: ${command}`, () => {
+      expect(denied(sh(command))).toBe(false);
+    });
+  }
+
+  it('lets a PowerShell write to a file of the task worktree under .claude through', () => {
+    expect(deniedIn(ps('Set-Content /home/u/p/.claude/worktrees/a/src/x.ts x'), TASK_ENV)).toBe(false);
+  });
+
+  it('lets a bash write to a file of the task worktree under .claude through', () => {
+    expect(deniedIn(sh('echo cmd > /home/u/p/.claude/worktrees/a/out.txt'), TASK_ENV)).toBe(false);
+  });
+
+  it('still refuses a .claude component outside the task worktree', () => {
+    expect(deniedIn(ps('Set-Content /home/u/p/.claude/settings.json x'), TASK_ENV)).toBe(true);
+  });
+
+  it('keeps the guard and the mask under 200 ms on 100 kB of text', () => {
+    const texts = [
+      'echo '.repeat(20000),
+      `pwsh -c ${'a=b '.repeat(25000)}`,
+      `pwsh ${'-x '.repeat(33000)}`,
+      `x=${'a'.repeat(100000)}`,
+      `${HEADER}${'A'.repeat(100000)}`,
+      `${HEADER}${'QUFB\n'.repeat(20000)}`,
+    ];
+    for (const text of texts) {
+      const started = performance.now();
+      guard.guardResponse(sh(text), ENV);
+      redact.mask(text);
+      expect(performance.now() - started).toBeLessThan(200);
+    }
+  });
+});
+
 describe('provider guard: PEM without an END line', () => {
   it('masks a body with a JSON-escaped slash', () => {
     const out = redact.mask(`{"k":"${HEADER.replace(/\n/g, '\\n')}MIIEAAAAAAAAAAAAAAAAAAAA\\/BBBBBBBBBBBBBBBBBBBB\\nDDDDDDDDDDDDDDDDDD"}`);
@@ -109,6 +246,11 @@ describe('provider guard: PEM without an END line', () => {
 
   it('masks a short last line', () => {
     expect(redact.mask(`${HEADER}MIIEAAAAAAAAAAAAAAAAAAAA\nQUFB`)).not.toContain('QUFB');
+  });
+
+  it('masks a short last line before a line break, plain or JSON-escaped', () => {
+    expect(redact.mask(`${HEADER}MIIEAAAAAAAAAAAAAAAAAAAA\nQUFBQUE=\n`)).not.toContain('QUFBQUE=');
+    expect(redact.mask(`${HEADER.replace(/\n/g, '\\n')}MIIEAAAAAAAAAAAAAAAAAAAA\\nQUFBQUE=\\n`)).not.toContain('QUFBQUE=');
   });
 
   it('keeps a plain sentence after the header', () => {
