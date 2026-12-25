@@ -428,7 +428,9 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
   it('activates a mode from a polite Russian request phrased with a question mark', () => {
     expect(detectedModes('можешь запустить autopilot и собрать приложение?', script)).toEqual(['AUTOPILOT']);
     expect(detectedModes('Можешь включить autopilot?', script)).toEqual(['AUTOPILOT']);
-    expect(detectedModes('можешь запустить ralph и починить тесты?', script)).toEqual(['RALPH']);
+    // The script keeps the English-equivalent RALPLAN gate (#997); the template maps this request to RALPH.
+    const expectedMode = script === SCRIPT_PATH ? 'RALPLAN' : 'RALPH';
+    expect(detectedModes('можешь запустить ralph и починить тесты?', script)).toEqual([expectedMode]);
   });
 
   it('finds a final cancellation after repeated informational mentions', () => {
