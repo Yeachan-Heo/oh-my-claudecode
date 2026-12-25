@@ -1807,23 +1807,22 @@ function buildTmuxClaudeLaunch(
     const envPrefix = nativeWindows
       ? transport.prefix
       : `${buildEnvExportPrefix(forwardedEnvNames)}${transport.prefix}`;
-    // On Windows, set NoDefaultCurrentDirectoryInExePath=1 BEFORE the 'where claude' check
-    // to prevent execution of planted executables in the current directory.
+    // On Windows, the cmd wrapper runs NoDefaultCurrentDirectoryInExePath=1 first, then the unsets, then the
+    // 'where claude' check. The wrapper is needed because the pane shell may be PowerShell, where a bare `&` is invalid.
     const windowsSecurityPrefix = nativeWindows
       ? 'set "NoDefaultCurrentDirectoryInExePath=1" && '
+      : '';
+    const windowsUnsetPrefix = nativeWindows
+      ? unsetNames.map((name) => `set "${name}=" & `).join('')
       : '';
     const missingBinaryGuard = nativeWindows
       ? '(where claude >nul 2>nul || (echo [omc] Error: claude CLI not found in PATH. 1>&2 & exit /b 1)) && '
       : "command -v claude >/dev/null 2>&1 || { echo '[omc] Error: claude CLI not found in PATH.' >&2; exit 127; }; ";
     // Unix unsets run in the login shell's exec line, before the RC files, so RC values survive.
-    const wrapped = wrapWithLoginShell(
-      `${envPrefix}${options.preflight}${windowsSecurityPrefix}${missingBinaryGuard}${options.useExec ? 'exec ' : ''}${rawClaudeCmd}`,
+    const command = wrapWithLoginShell(
+      `${windowsSecurityPrefix}${windowsUnsetPrefix}${envPrefix}${options.preflight}${missingBinaryGuard}${options.useExec ? 'exec ' : ''}${rawClaudeCmd}`,
       nativeWindows ? [] : unsetNames,
     );
-    // Windows unsets run in the outer shell, before the cmd wrapper, so the guarded chain starts with the security prefix.
-    const command = nativeWindows
-      ? `${unsetNames.map((name) => `set "${name}=" & `).join('')}${wrapped}`
-      : wrapped;
     return { command, cleanup: transport.cleanup };
   } catch (error) {
     transport.cleanup();

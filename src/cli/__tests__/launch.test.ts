@@ -817,7 +817,7 @@ describe('buildTmuxClaudeCommand — pane process identity (issue #4005)', () =>
 
       // Security: NoDefaultCurrentDirectoryInExePath must be set before where check
       expect(nativeCommand).toMatch(
-        /^set "NoDefaultCurrentDirectoryInExePath=1" && \(where claude >nul 2>nul \|\| \(echo \[omc\] Error: claude CLI not found in PATH\. 1>&2 & exit \/b 1\)\) && /,
+        /^set "NoDefaultCurrentDirectoryInExePath=1" && (?:set "[^"=]+=" & )*\(where claude >nul 2>nul \|\| \(echo \[omc\] Error: claude CLI not found in PATH\. 1>&2 & exit \/b 1\)\) && /,
       );
       expect(nativeCommand).toContain(
         ')) && exec set "CLAUDE_CONFIG_DIR=/tmp/omc-native-windows-test" && claude',
@@ -838,7 +838,7 @@ describe('buildTmuxClaudeCommand — pane process identity (issue #4005)', () =>
     }
   });
 
-  it('unsets stale Windows variables in the outer shell, before the cmd wrapper', () => {
+  it('unsets stale Windows variables inside the cmd wrapper, after the NoDefault prefix', () => {
     const originalPlatform = process.platform;
     const originalEnv = { ...process.env };
     const originalNativeWindowsImplementation = vi.mocked(isNativeWindowsShell).getMockImplementation();
@@ -851,9 +851,11 @@ describe('buildTmuxClaudeCommand — pane process identity (issue #4005)', () =>
       const command = buildTmuxClaudeCommand([]);
       const wrapperIndex = command.indexOf('/d /s /c "');
       expect(wrapperIndex).toBeGreaterThan(0);
-      // The unset runs in the outer shell; inside the cmd wrapper it would not reach the guarded chain.
-      expect(command.slice(0, wrapperIndex)).toContain('set "CLAUDE_CONFIG_DIR=" & ');
-      expect(command.slice(wrapperIndex)).not.toContain('set "CLAUDE_CONFIG_DIR=" & ');
+      // The unsets run inside the cmd wrapper, after the NoDefault prefix and before the guarded chain.
+      const inner = command.slice(wrapperIndex + '/d /s /c "'.length).replace(/""/g, '"');
+      expect(command.slice(0, wrapperIndex)).not.toContain('set "');
+      expect(inner).toMatch(/^set "NoDefaultCurrentDirectoryInExePath=1" && set "/);
+      expect(inner).toContain('set "CLAUDE_CONFIG_DIR=" & ');
     } finally {
       for (const name of Object.keys(process.env)) delete process.env[name];
       Object.assign(process.env, originalEnv);
@@ -886,7 +888,7 @@ describe('buildTmuxClaudeCommand — pane process identity (issue #4005)', () =>
 
       // Security requirement: NoDefaultCurrentDirectoryInExePath=1 must be set
       // BEFORE the 'where claude' check to prevent execution of planted executables
-      expect(nativeCommand).toContain('set "NoDefaultCurrentDirectoryInExePath=1" && (where claude');
+      expect(nativeCommand).toMatch(/set "NoDefaultCurrentDirectoryInExePath=1" && (?:set "[^"=]+=" & )*\(where claude/);
 
       // Verify it appears at the start of the command
       expect(nativeCommand).toMatch(/^set "NoDefaultCurrentDirectoryInExePath=1" &&/);
