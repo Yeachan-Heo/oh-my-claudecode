@@ -6,7 +6,14 @@ import { getWikiDir } from '../hooks/wiki/storage.js';
 import { reconcileEvidence } from '../hooks/wiki/wiki-evidence.js';
 import { makeRepo } from '../operate/__tests__/helpers.js';
 
-describe.skipIf(process.platform === 'win32')('reconcile through a linked evidence folder', () => {
+function writeDescriptor(evidence: string, id: string, path: string, copied: string): void {
+  writeFileSync(
+    join(evidence, `${id}.json`),
+    `${JSON.stringify({ id, kind: 'file', path, sha256: '0'.repeat(64), copied }, null, 2)}\n`,
+  );
+}
+
+describe('reconcile with a linked evidence copy folder', () => {
   let repo: string;
   let outside: string;
 
@@ -20,26 +27,33 @@ describe.skipIf(process.platform === 'win32')('reconcile through a linked eviden
     rmSync(outside, { recursive: true, force: true });
   });
 
-  it('reconcile without dryRun writes no copy into a folder outside the project', () => {
-    const evidence = join(getWikiDir(repo), 'evidence');
-    mkdirSync(join(evidence, 'files'), { recursive: true });
-    mkdirSync(join(repo, 'src'), { recursive: true });
-    writeFileSync(join(repo, 'src', 'a.txt'), 'current\n');
-    writeFileSync(join(outside, 'k.txt'), 'outside\n');
-    // The repository links its own evidence folder to a directory outside the project.
-    symlinkSync(outside, join(evidence, 'files', 'ev-x'), 'dir');
-    // The stored hash does not match the project file, so reconcile wants to refresh the copy at files/ev-x/k.txt.
-    writeFileSync(
-      join(evidence, 'ev-x.json'),
-      `${JSON.stringify({ id: 'ev-x', kind: 'file', path: 'src/a.txt', sha256: '0'.repeat(64), copied: 'files/ev-x/k.txt' }, null, 2)}\n`,
-    );
-    // Control: the descriptor is read and its file has drifted, so the run reaches the copy step.
-    expect(reconcileEvidence(repo, true)).toEqual([{ id: 'ev-x', path: 'src/a.txt', state: 'drift', updated: false }]);
-    try {
-      reconcileEvidence(repo, false);
-    } catch {
-      // A refusal is allowed; what must hold is that the folder outside the project is unchanged.
-    }
-    expect(readFileSync(join(outside, 'k.txt'), 'utf8')).toBe('outside\n');
-  });
+  it.skipIf(process.platform === 'win32')(
+    'reconcile without dryRun refuses the linked copy folder, updates the other evidence, and leaves the outside file unchanged',
+    () => {
+      const evidence = join(getWikiDir(repo), 'evidence');
+      mkdirSync(join(evidence, 'files'), { recursive: true });
+      mkdirSync(join(repo, 'src'), { recursive: true });
+      writeFileSync(join(repo, 'src', 'a.txt'), 'current a\n');
+      writeFileSync(join(repo, 'src', 'b.txt'), 'current b\n');
+      writeFileSync(join(outside, 'k.txt'), 'outside\n');
+      // The copy folder of the first evidence is a link to a directory outside the wiki.
+      symlinkSync(outside, join(evidence, 'files', 'ev-a'), 'dir');
+      writeDescriptor(evidence, 'ev-a', 'src/a.txt', 'files/ev-a/k.txt');
+      writeDescriptor(evidence, 'ev-b', 'src/b.txt', 'files/ev-b/k.txt');
+
+      // Control: both descriptors are read and both files have drifted, so both reach the copy step.
+      expect(reconcileEvidence(repo, true)).toEqual([
+        { id: 'ev-a', path: 'src/a.txt', state: 'drift', updated: false },
+        { id: 'ev-b', path: 'src/b.txt', state: 'drift', updated: false },
+      ]);
+
+      // Entries are sorted by id: the first is refused, the second is refreshed.
+      expect(reconcileEvidence(repo, false)).toEqual([
+        { id: 'ev-a', path: 'src/a.txt', state: 'drift', updated: false },
+        { id: 'ev-b', path: 'src/b.txt', state: 'drift', updated: true },
+      ]);
+      expect(readFileSync(join(evidence, 'files', 'ev-b', 'k.txt'), 'utf8')).toBe('current b\n');
+      expect(readFileSync(join(outside, 'k.txt'), 'utf8')).toBe('outside\n');
+    },
+  );
 });
