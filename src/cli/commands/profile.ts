@@ -703,7 +703,8 @@ Without a sticky profile or --profile, omc launch uses the default Claude config
     .command('export <name> <file>')
     .description(
       'Export a profile to a .tgz archive without credentials, account state, projects, history, sessions, backups, settings copies or notification settings. ' +
-        'Settings lose apiKeyHelper, the env values whose names end in KEY, CREDENTIAL(S), AUTH or HEADERS or have TOKEN, SECRET or PASSWORD as a name part, and env URLs with a password',
+        'Settings lose apiKeyHelper, the env values whose names end in KEY, CREDENTIAL(S), AUTH, HEADERS, WEBHOOK(_URL), DSN, PAT or COOKIE or have TOKEN, SECRET or PASSWORD as a name part, and env URLs with a password. ' +
+        'A hook entry is removed as a whole only when its command, url or headers hold a literal secret: an Authorization or Bearer value, a --token or --api-key value, an X-API-Key style header, curl -u password, a password in a URL or a Slack or Discord webhook URL. Shell expansions such as $VAR are not secrets. Each removed hook or key is printed without its value',
     )
     .action((name: string, file: string) => {
       run(() => exportProfile(profilesRoot(), name, file));
