@@ -682,6 +682,30 @@ describe('public boundary guard: gh flags, unreadable text, shell forms and push
     expect(run(`Push-Location ${there}; Pop-Location; ${send}`, 'PowerShell')).toBeNull();
   });
 
+  it('refuses a body file that the command writes where the scanner cannot follow the directory, and a ~ path it writes', () => {
+    const dir = join(homeDir, 'unplaced-dir');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'body.md'), 'clean\n');
+    const send = 'gh issue create --title t --body-file body.md';
+    const run = (command: string) => reasonOf(runHook('Bash', { command }, {}, dir));
+    expect(run(`cd ~/unplaced-dir && printf '/home/ala/x\\n' > body.md && ${send}`)).toContain('cannot be read');
+    expect(run(`pushd ${dir} > /dev/null && popd > /dev/null && printf '/home/ala/x\\n' > body.md && ${send}`)).toContain('cannot be read');
+    expect(run(`printf '/home/ala/x\\n' > ~/unplaced-dir/body.md && ${send}`)).toContain('cannot be read');
+  });
+
+  it('does not refuse a body file for a mode, owner or time change, or for a move after the send', () => {
+    const dir = join(homeDir, 'unplaced-dir');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'body.md'), 'clean\n');
+    const send = 'gh issue create --title t --body-file body.md';
+    const run = (command: string) => reasonOf(runHook('Bash', { command }, {}, dir));
+    expect(run(`cd ~/unplaced-dir && chmod 600 body.md && ${send}`)).toBeNull();
+    expect(run(`touch body.md && ${send}`)).toBeNull();
+    expect(run(`chmod +x ${join(dir, 'body.md')} && gh gist create ${join(dir, 'body.md')}`)).toBeNull();
+    expect(run(`${send} && mv body.md ${join(dir, 'sent.md')}`)).toBeNull();
+    expect(run(`printf '/home/ala/x\\n' > body.md && mv body.md sent.md && ${send}`)).toContain('cannot be read');
+  });
+
   it('refuses a body file that the same command writes, since it holds the earlier text until the command runs', () => {
     const stale = join(tmp, 'stale-body.md');
     writeFileSync(stale, 'clean\n');

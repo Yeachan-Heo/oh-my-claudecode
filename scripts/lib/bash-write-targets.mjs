@@ -71,11 +71,12 @@ function take(finding) {
 
 // The path that the judge keeps for a write named by value, or null. The kinds: 'changed' (the path), 'metadata' (the path of a mode, owner, ACL or
 // time change, see WRITE_METADATA), 'changedIn' (the path or the directory
-// that a copy enters), 'lexical' (the text of an absolute path, no link resolved), 'written' (a redirect, tee or dd). The judge's `unknown`
+// that a copy enters), 'lexical' (the text of an absolute path, no link resolved), 'written' (a redirect, tee or dd), 'moved' (the source of a mv,
+// which the move takes away). The judge's `unknown` gets the kind too, and
 // answers a relative path after a cd that cannot be followed; it is a finding only under strict.
 function judged(kind, value, follow, resolve, strict) {
   const p = activeJudge.locate(value, follow, resolve, scanCwd);
-  if (p === null) return resolve ? activeJudge.unknown(value, strict, scanCwd) : null;
+  if (p === null) return resolve ? activeJudge.unknown(value, strict, scanCwd, kind) : null;
   return activeJudge.keep(kind, p) ? p : null;
 }
 const changed = (value, follow = true, strict = false) => judged('changed', value, follow, true, strict);
@@ -743,8 +744,17 @@ function writeCommand(name, args, fed, depth) {
     const sources = dirs.length ? operands : operands.slice(0, -1);
     const targets = dirs.length ? dirs : operands.slice(-1);
     const entered = noTargetDir(shorts, longs) ? false : 'dir'; // with -T the target is replaced even when it is a link to a directory
+    // the source of a move, kind 'moved' (firstChanged with the same follow, under another kind)
+    const movedFirst = (list) => {
+      for (const p of list) {
+        const d = judged('moved', p, false, true, true);
+        const f = d ? take({ what: name, path: d }) : null;
+        if (f) return f;
+      }
+      return null;
+    };
     if (activeJudge.namesEntries) { // the claim judge: a move into a directory claims the file it writes there
-      const moved = firstChanged(sources, false);
+      const moved = movedFirst(sources);
       if (moved) return moved;
       for (const t of targets) {
         const d = changedIn(t, entered, true);
@@ -752,7 +762,7 @@ function writeCommand(name, args, fed, depth) {
       }
       return null;
     }
-    return hit(firstChanged(sources, false) ?? targets.map((t) => changedIn(t, entered, true)).find(Boolean)); // a source link is moved itself, a target link to a directory is entered
+    return hit(movedFirst(sources) ?? targets.map((t) => changedIn(t, entered, true)).find(Boolean)); // a source link is moved itself, a target link to a directory is entered
   }
   if (name === 'cp' || name === 'install' || name === 'ln' || name === 'link' || name === 'rsync') {
     // rsync: -e, -f, -B, -M and -T take a value (-t is --times there, so it names no target directory). Only the claim judge reads these value
