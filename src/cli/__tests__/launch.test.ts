@@ -887,7 +887,8 @@ describe('buildTmuxClaudeCommand — pane process identity (issue #4005)', () =>
         args.join(' ') === 'show-environment -g' ? 'NoDefaultCurrentDirectoryInExePath=1\n' : ''
       ));
 
-      const command = buildTmuxClaudeCommand([]);
+      // cmd.exe /d /s /c wrapping doubles the inner quotes; undo that before matching the set clauses.
+      const command = buildTmuxClaudeCommand([]).replace(/""/g, '"');
 
       expect(command).toContain('set "NoDefaultCurrentDirectoryInExePath=1" &&');
       expect(command).not.toContain('set "NoDefaultCurrentDirectoryInExePath=" & ');
