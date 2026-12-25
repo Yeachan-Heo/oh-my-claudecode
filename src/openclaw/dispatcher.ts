@@ -145,6 +145,9 @@ const PLAIN_VALUE = /^[A-Za-z0-9_./:][A-Za-z0-9_./:-]*$/;
 /** Matches one {{key}} placeholder at the scanner position; group 1 is the key. */
 const PLACEHOLDER_AT = /\{\{(\w+)\}\}/y;
 
+/** A ${NAME} parameter with a plain name, a digit or one special character: no operator and no nesting. */
+const SIMPLE_PARAMETER_AT = /\$\{(?:[A-Za-z_]\w*|\d+|[?#@*!$-])\}/y;
+
 const REFUSED_QUOTED =
   "sits inside quotes or in a comment in the command template; it must be unquoted, because OMC quotes the value itself.";
 const REFUSED_ADJACENT =
@@ -205,9 +208,19 @@ function placeholderRefusal(
       escaped = true;
     } else if (quote === "'") {
       if (c === "'") quote = null;
+    } else if (c === "$" && template[i + 1] === "{") {
+      SIMPLE_PARAMETER_AT.lastIndex = i;
+      const parameter = SIMPLE_PARAMETER_AT.exec(template);
+      if (parameter) {
+        // ${NAME} expands to one plain word, so it changes no quoting and no parsing: skip it.
+        i += parameter[0].length - 1;
+        prev = "}";
+        continue;
+      }
+      unmodeled = true;
     } else {
       if (
-        (c === "$" && (next === "(" || next === "{" || next === "'")) ||
+        (c === "$" && (next === "(" || next === "'")) ||
         c === "`" ||
         (c === "<" && prev === "<") ||
         (c === "(" && next === "(") ||

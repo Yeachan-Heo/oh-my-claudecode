@@ -441,6 +441,54 @@ describe("wakeCommandGateway", () => {
     expect(await refusalFor("mycmd $({{instruction}})")).toContain("comes after");
   });
 
+  it("treats ${NAME} as a plain word and refuses any other ${ construct", async () => {
+    let capturedArgs: string[] = [];
+    execFileMock.mockImplementation(
+      (_cmd: string, args: string[], _opts: unknown, cb: (err: null, result: { stdout: string; stderr: string }) => void) => {
+        capturedArgs = args;
+        cb(null, { stdout: "", stderr: "" });
+      },
+    );
+    const curl = await wakeCommandGateway(
+      "param",
+      { type: "command", command: 'curl -H "Authorization: Bearer ${TOKEN}" --data-raw {{instruction}} "$URL"' },
+      { instruction: "hi" },
+    );
+    expect(curl.success).toBe(true);
+    expect(capturedArgs.join(" ")).toContain('Bearer ${TOKEN}');
+    expect(capturedArgs.join(" ")).toContain("--data-raw hi");
+
+    capturedArgs = [];
+    const echo = await wakeCommandGateway(
+      "param",
+      { type: "command", command: 'echo "${TOKEN}" \'a\' {{instruction}}' },
+      { instruction: "hi" },
+    );
+    expect(echo.success).toBe(true);
+    expect(capturedArgs.join(" ")).toContain('"${TOKEN}" \'a\' hi');
+
+    // A quoted placeholder after a ${NAME} still refuses: the parameter does not turn quoting off.
+    capturedArgs = [];
+    const quotedAfter = await wakeCommandGateway(
+      "param",
+      { type: "command", command: 'echo "${TOKEN}" \'{{instruction}}\'' },
+      { instruction: "hi" },
+    );
+    expect(quotedAfter.success).toBe(false);
+    expect(quotedAfter.error).toMatch(/^Placeholder \{\{\w+\}\} sits inside quotes/);
+
+    // ${A:-...} is an operator form, so it is unmodeled and refuses the placeholder inside it.
+    capturedArgs = [];
+    const operator = await wakeCommandGateway(
+      "param",
+      { type: "command", command: "echo ${A:-{{instruction}}}" },
+      { instruction: "hi" },
+    );
+    expect(operator.success).toBe(false);
+    expect(operator.error).toMatch(/^Placeholder \{\{\w+\}\} comes after a \$\(, \$\{/);
+    expect(capturedArgs).toEqual([]);
+  });
+
   it("does not refuse a {{key}} that OMC does not supply, and leaves it literal", async () => {
     let capturedArgs: string[] = [];
     execFileMock.mockImplementation(
