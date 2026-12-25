@@ -296,6 +296,21 @@ describe.skipIf(process.platform !== 'linux')('scripts/uninstall.sh', () => {
       expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ model: 'kept' });
     });
 
+    it('edits the file a settings.json symlink points to and keeps the link', () => {
+      const target = join(home, 'dotfiles', 'settings.json');
+      mkdirSync(join(home, 'dotfiles'));
+      writeFileSync(target, JSON.stringify({
+        model: 'kept',
+        hooks: { SessionEnd: [{ hooks: [{ type: 'command', command: `node "${config}/hooks/session-end.mjs"` }] }] },
+      }));
+      symlinkSync(target, join(config, 'settings.json'));
+
+      uninstall();
+
+      expect(readlinkSync(join(config, 'settings.json'))).toBe(target);
+      expect(JSON.parse(readFileSync(target, 'utf8'))).toEqual({ model: 'kept' });
+    });
+
     it('keeps a null entry in a hook event list and removes only the OMC hook', () => {
       const file = join(config, 'settings.json');
       writeFileSync(file, JSON.stringify({

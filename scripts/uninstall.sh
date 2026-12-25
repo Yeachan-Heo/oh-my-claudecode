@@ -343,7 +343,13 @@ if [ -f "$SETTINGS_FILE" ]; then
     # node drops the OMC hook registrations and the OMC statusLine; the regexes come from the bash lists above.
     if [[ -n "$SETTINGS_BACKUP" ]] && omc_node filter "$SETTINGS_FILE" "$config_roots_re" "$hook_names_re" "$user_hud_names" > "$TEMP_SETTINGS" 2>/dev/null &&
         [ -s "$TEMP_SETTINGS" ]; then
-        mv "$TEMP_SETTINGS" "$SETTINGS_FILE"
+        if [[ -L "$SETTINGS_FILE" ]]; then
+            # A symlink is written through, so the file it points to is updated and the link stays.
+            cat "$TEMP_SETTINGS" > "$SETTINGS_FILE"
+            rm -f "$TEMP_SETTINGS"
+        else
+            mv "$TEMP_SETTINGS" "$SETTINGS_FILE"
+        fi
         echo -e "${GREEN}✓ Removed OMC hooks from settings.json${NC}"
         echo -e "${YELLOW}  Backup saved to: $SETTINGS_BACKUP${NC}"
     else
