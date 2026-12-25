@@ -68,7 +68,7 @@ function makeSandbox(existing?: string): Sandbox {
 function runBlock(
   index: number,
   sandbox: Sandbox,
-  options: { noJq?: boolean } = {},
+  options: { noJq?: boolean; failMv?: boolean } = {},
 ): { status: number | null; stdout: string } {
   const body = WRITE_BLOCKS[index];
   if (body === undefined) throw new Error(`no write block at index ${index}`);
@@ -82,6 +82,15 @@ function runBlock(
     mkdirSync(shimDir);
     const shim = join(shimDir, 'jq');
     writeFileSync(shim, '#!/bin/sh\necho "jq: command not found" >&2\nexit 127\n');
+    chmodSync(shim, 0o755);
+    path = `${shimDir}:${path}`;
+  }
+  if (options.failMv) {
+    // A mv shim that fails the way a denied rename does.
+    const shimDir = join(sandbox.root, 'no-mv');
+    mkdirSync(shimDir);
+    const shim = join(shimDir, 'mv');
+    writeFileSync(shim, '#!/bin/sh\necho "mv: permission denied" >&2\nexit 1\n');
     chmodSync(shim, 0o755);
     path = `${shimDir}:${path}`;
   }
@@ -199,6 +208,21 @@ describe.skipIf(!hasBash || !hasJq)('configure-notifications config write blocks
 
       expect(result.stdout).toContain('Config NOT saved');
       expect(lstatSync(sandbox.configFile).isSymbolicLink()).toBe(true);
+      expect(readdirSync(sandbox.configDir)).toEqual(['.omc-config.json']);
+    },
+  );
+
+  it.each(PLATFORM_KEYS.map((key, index) => [key, index] as const))(
+    '%s block: a failed mv leaves the existing config unchanged and no temp file behind',
+    (_key, index) => {
+      const original = JSON.stringify({ custom: 'keep' }, null, 2);
+      const sandbox = makeSandbox(original);
+
+      const result = runBlock(index, sandbox, { failMv: true });
+
+      expect(result.stdout).toContain('Config NOT saved');
+      expect(result.stdout).not.toContain('Config saved');
+      expect(readFileSync(sandbox.configFile, 'utf-8')).toBe(original);
       expect(readdirSync(sandbox.configDir)).toEqual(['.omc-config.json']);
     },
   );

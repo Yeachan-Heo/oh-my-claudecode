@@ -150,7 +150,7 @@ Default selection: session-end + ask-user-question.
 
 ### Step 7: Write Configuration
 
-Read the existing config, merge the new Telegram settings, and write back. A symlinked config is followed, so the link stays and its target is replaced. The new config is built in a temp file next to that target and moved over it only when jq produced valid, non-empty JSON. On any failure the original file is left unchanged.
+Read the existing config, merge the new Telegram settings, and write back. A symlinked config is followed, so the link stays and its target is replaced. The new config is built in a temp file next to that target and moved over it only when jq produced valid, non-empty JSON and mv succeeded. On any failure the original file is left unchanged.
 
 ```bash
 CONFIG_FILE="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/.omc-config.json"
@@ -194,8 +194,9 @@ if echo "$EXISTING" | jq \
    } |
    .notifications.events = (.notifications.events // {}) |
    reduce ($events | to_entries[]) as $e (.; .notifications.events[$e.key].enabled = $e.value)' > "$TMP_FILE" \
-  && [ -s "$TMP_FILE" ] && jq empty "$TMP_FILE" 2>/dev/null && [ ! -L "$TARGET_FILE" ]; then
-  mv "$TMP_FILE" "$TARGET_FILE"
+  && [ -s "$TMP_FILE" ] && jq empty "$TMP_FILE" 2>/dev/null \
+  && [ ! -L "$TARGET_FILE" ] \
+  && command mv -f "$TMP_FILE" "$TARGET_FILE"; then
   echo "Config saved to $CONFIG_FILE"
 else
   rm -f "$TMP_FILE"
@@ -414,7 +415,7 @@ Use AskUserQuestion:
 
 ### Step 7: Write Configuration
 
-Read the existing config, merge the new Discord settings, and write back. A symlinked config is followed, so the link stays and its target is replaced. The new config is built in a temp file next to that target and moved over it only when jq produced valid, non-empty JSON. On any failure the original file is left unchanged.
+Read the existing config, merge the new Discord settings, and write back. A symlinked config is followed, so the link stays and its target is replaced. The new config is built in a temp file next to that target and moved over it only when jq produced valid, non-empty JSON and mv succeeded. On any failure the original file is left unchanged.
 
 #### For Webhook method:
 
@@ -461,8 +462,9 @@ if echo "$EXISTING" | jq \
    } |
    .notifications.events = (.notifications.events // {}) |
    reduce ($events | to_entries[]) as $e (.; .notifications.events[$e.key].enabled = $e.value)' > "$TMP_FILE" \
-  && [ -s "$TMP_FILE" ] && jq empty "$TMP_FILE" 2>/dev/null && [ ! -L "$TARGET_FILE" ]; then
-  mv "$TMP_FILE" "$TARGET_FILE"
+  && [ -s "$TMP_FILE" ] && jq empty "$TMP_FILE" 2>/dev/null \
+  && [ ! -L "$TARGET_FILE" ] \
+  && command mv -f "$TMP_FILE" "$TARGET_FILE"; then
   echo "Config saved to $CONFIG_FILE"
 else
   rm -f "$TMP_FILE"
@@ -513,8 +515,9 @@ if echo "$EXISTING" | jq \
    } |
    .notifications.events = (.notifications.events // {}) |
    reduce ($events | to_entries[]) as $e (.; .notifications.events[$e.key].enabled = $e.value)' > "$TMP_FILE" \
-  && [ -s "$TMP_FILE" ] && jq empty "$TMP_FILE" 2>/dev/null && [ ! -L "$TARGET_FILE" ]; then
-  mv "$TMP_FILE" "$TARGET_FILE"
+  && [ -s "$TMP_FILE" ] && jq empty "$TMP_FILE" 2>/dev/null \
+  && [ ! -L "$TARGET_FILE" ] \
+  && command mv -f "$TMP_FILE" "$TARGET_FILE"; then
   echo "Config saved to $CONFIG_FILE"
 else
   rm -f "$TMP_FILE"
@@ -721,7 +724,7 @@ Use AskUserQuestion:
 
 ### Step 8: Write Configuration
 
-Read the existing config, merge the new Slack settings, and write back. A symlinked config is followed, so the link stays and its target is replaced. The new config is built in a temp file next to that target and moved over it only when jq produced valid, non-empty JSON. On any failure the original file is left unchanged.
+Read the existing config, merge the new Slack settings, and write back. A symlinked config is followed, so the link stays and its target is replaced. The new config is built in a temp file next to that target and moved over it only when jq produced valid, non-empty JSON and mv succeeded. On any failure the original file is left unchanged.
 
 ```bash
 CONFIG_FILE="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/.omc-config.json"
@@ -767,8 +770,9 @@ if echo "$EXISTING" | jq \
    } |
    .notifications.events = (.notifications.events // {}) |
    reduce ($events | to_entries[]) as $e (.; .notifications.events[$e.key].enabled = $e.value)' > "$TMP_FILE" \
-  && [ -s "$TMP_FILE" ] && jq empty "$TMP_FILE" 2>/dev/null && [ ! -L "$TARGET_FILE" ]; then
-  mv "$TMP_FILE" "$TARGET_FILE"
+  && [ -s "$TMP_FILE" ] && jq empty "$TMP_FILE" 2>/dev/null \
+  && [ ! -L "$TARGET_FILE" ] \
+  && command mv -f "$TMP_FILE" "$TARGET_FILE"; then
   echo "Config saved to $CONFIG_FILE"
 else
   rm -f "$TMP_FILE"
