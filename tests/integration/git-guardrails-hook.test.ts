@@ -2578,6 +2578,24 @@ describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', ()
     }
   });
 
+  it('keeps the commit of the stash entry that git stash drop removes', async () => {
+    const repo = dirtyRepo();
+    writeFileSync(join(repo, 'tracked.txt'), 'base\n');
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-q', '-m', 'base']);
+    writeFileSync(join(repo, 'tracked.txt'), 'stashed\n');
+    git(repo, ['stash', 'push', '-q']);
+    const entry = git(repo, ['rev-parse', 'stash@{0}']).trim();
+
+    const result = await runHook('git stash drop', { OMC_GIT_GUARDRAILS: '0', ...preserve }, repo);
+
+    expect(result.code).toBe(0);
+    const [name] = snapshots(repo);
+    expect(JSON.parse(readFileSync(join(repo, '.git', 'omc-preserve', name, 'branch-tips.json'), 'utf8'))).toEqual({
+      'stash@{0}': entry,
+    });
+  });
+
   it('takes no snapshot before git push', async () => {
     const repo = dirtyRepo();
     const result = await runHook('git push origin main', preserve, repo);

@@ -49,6 +49,8 @@ import {
   preserveDirtyWorktree,
   preserveMaxBytesFromEnv,
   preserveModeFromEnv,
+  preserveRefTips,
+  stashSelectors,
 } from './lib/preserve-worktree.mjs';
 import { ansiValue, RESERVED_BEFORE_COMMAND, tokenizeBash, wordValue } from './lib/shell-parse.mjs';
 import {
@@ -2788,6 +2790,13 @@ function snapshotTarget(target, directory, cleanLabel) {
     if (path === null) reasons.push('no-repository');
     return { path, stashRef: null, snapshotComplete: reasons.length === 0, incompleteReasons: reasons };
   }
+  if (target.label === LABELS.stashRemove) {
+    // git stash drop and clear remove the entries they name (every entry for clear): the commit of each entry is what the snapshot keeps.
+    const refs = stashRefsOf(target);
+    if (refs === null) return { path: null, stashRef: null, snapshotComplete: false, incompleteReasons: ['target-unknown'] };
+    const path = preserveRefTips(target.dir, refs);
+    return { path, stashRef: null, snapshotComplete: path !== null, incompleteReasons: path === null ? ['no-repository'] : [] };
+  }
   if (target.label === LABELS.branchOverwrite) {
     // git branch -f, -M or -C overwrites the branch it names: the tip of that branch is what the snapshot keeps.
     const name = overwrittenBranch(target.gitArgs);
@@ -2810,6 +2819,19 @@ function snapshotTarget(target, directory, cleanLabel) {
     cleanArgs: cleanLabel && target.gitArgs ? target.gitArgs : undefined,
     targetUncertain: target.targetUncertain,
   });
+}
+
+const STASH_SELECTOR = /^stash@\{\d+\}$/;
+
+// The stash entries that git stash drop removes (the one it names, stash@{0} by default) or git stash clear removes (every one), as the refs
+// that name them. Null when the selector is not read as written.
+function stashRefsOf(target) {
+  if (target.targetUncertain) return null;
+  const args = target.gitArgs ?? [];
+  if (args[0] === 'clear') return Object.fromEntries((stashSelectors(target.dir) ?? []).map((selector) => [selector, selector]));
+  const word = args.slice(1).find((arg) => !arg.startsWith('-')) ?? 'stash@{0}';
+  const selector = /^\d+$/.test(word) ? `stash@{${word}}` : word;
+  return STASH_SELECTOR.test(selector) ? { [selector]: selector } : null;
 }
 
 // The branch that git branch -f, -M or -C overwrites: the first word that is not an option, or with -M or -C (which take two names, old and

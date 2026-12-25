@@ -485,6 +485,13 @@ export function preserveRefTips(dir, refs, options = {}) {
   return path;
 }
 
+/** The selectors (stash@{0}, stash@{1}, ...) of the stash entries of the repository at dir, or null when git cannot list them. */
+export function stashSelectors(dir) {
+  const result = spawnSync('git', ['-C', dir, 'stash', 'list', '--format=%gd'], { encoding: 'utf8', timeout: BOUNDED_GIT_TIMEOUT_MS });
+  if (result.status !== 0) return null;
+  return result.stdout.split('\n').filter((line) => line !== '');
+}
+
 /** The tips of the branches a `git branch -D` deletes (see preserveRefTips). */
 export function preserveBranchTips(dir, branches, options = {}) {
   return preserveRefTips(dir, Object.fromEntries(branches.map((branch) => [branch, `refs/heads/${branch}`])), options);
