@@ -35,14 +35,14 @@ afterAll(async () => {
 });
 
 describe('issue #4806: plugin hook heuristic format', () => {
-  it('jev-resolve writes heuristics as objects (task-size point)', async () => {
+  it('jev-resolve writes heuristics as objects (content-rule-judge point)', async () => {
     // Set up a mock Jev endpoint that returns a valid response
     const server = createServer((req, res) => {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      // Respond with a choice answer for task-size
+      // Respond with a choice answer for content-rule-judge
       res.end(JSON.stringify({
         answers: {
-          'task-size': {
+          'content-rule-judge': {
             type: 'choice',
             choice: 'medium',
             confidence: 0.85,
@@ -58,7 +58,7 @@ describe('issue #4806: plugin hook heuristic format', () => {
 
     const port = (server.address() as any).port;
 
-    // Call jev-resolve with a task-size heuristic (object)
+    // Call jev-resolve with a content-rule-judge heuristic (object)
     const result = await new Promise<string>((resolve, reject) => {
       const child = execFile(
         NODE,
@@ -67,7 +67,7 @@ describe('issue #4806: plugin hook heuristic format', () => {
           env: {
             ...process.env,
             TYPESAFE_API_KEY: 'test-key',
-            OMC_JEV: 'task-size:shadow',
+            OMC_JEV: 'content-rule-judge:shadow',
             OMC_JEV_ENDPOINT: `http://127.0.0.1:${port}`,
             OMC_JEV_LOG_DIR: tmp,
           },
@@ -78,12 +78,12 @@ describe('issue #4806: plugin hook heuristic format', () => {
         }
       );
 
-      // Send a request with a task-size heuristic (object with size field)
+      // Send a request with a content-rule-judge heuristic (object with size field)
       const request = {
-        point: 'task-size',
+        point: 'content-rule-judge',
         state: { prompt: 'test', source: 'user-prompt-submit' },
         questions: {
-          'task-size': {
+          'content-rule-judge': {
             type: 'choice',
             criteria: {
               small: 'task is small',
@@ -108,7 +108,7 @@ describe('issue #4806: plugin hook heuristic format', () => {
     expect(logLines.length).toBeGreaterThan(0);
 
     const entry = JSON.parse(logLines[logLines.length - 1]!);
-    expect(entry.point).toBe('task-size');
+    expect(entry.point).toBe('content-rule-judge');
     expect(entry.mode).toBe('shadow');
     // An object is not a valid choice answer, so it is logged as non-comparable.
     expect(entry.heuristic).toBeNull();
@@ -121,7 +121,7 @@ describe('issue #4806: plugin hook heuristic format', () => {
     const shadowLog = [
       {
         ts: '2026-11-02T11:00:00.000Z',
-        point: 'task-size',
+        point: 'content-rule-judge',
         mode: 'shadow',
         state: { prompt: 'test' },
         heuristic: { size: 'small', reason: 'heuristic', wordCount: 10 },

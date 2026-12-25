@@ -20,11 +20,8 @@ const BRIDGE_DELEGATION_MS = 6000;
 
 // Hooks that wait for Jev, with the requests one process can send in a row. A point
 // that is named-only (delegation) is listed as if it were on, the worst case.
-// Not listed: keyword-detector.mjs sends one request (task-size), and run.cjs
-// caps its Worker at 8 s whatever the manifest says (TRUSTED_WORKER_HOOKS in
-// scripts/run.cjs).
 const JEV_HOOKS = [
-  { script: 'pre-tool-enforcer.mjs', event: 'PreToolUse', points: ['model-routing', 'slop-warning', 'delegation'], extraMs: 0 },
+  { script: 'pre-tool-enforcer.mjs', event: 'PreToolUse', points: ['model-routing', 'delegation'], extraMs: 0 },
   { script: 'post-tool-verifier.mjs', event: 'PostToolUse', points: ['context-pruning'], extraMs: 0 },
   {
     script: 'persistent-mode.mjs',
@@ -88,8 +85,8 @@ describe('hook timeouts for hooks that wait for Jev', () => {
   );
 
   it('gives the model-routing resolver more time than the other points', () => {
-    expect(activeResolverBufferMs('model-routing')).toBeGreaterThan(activeResolverBufferMs('slop-warning'));
-    expect(activeResolverBufferMs('slop-warning')).toBe(500);
+    expect(activeResolverBufferMs('model-routing')).toBeGreaterThan(activeResolverBufferMs('simplifier-trigger'));
+    expect(activeResolverBufferMs('simplifier-trigger')).toBe(500);
   });
 
   it('passes the per-point buffer to the resolver timeout of the active spawn', () => {

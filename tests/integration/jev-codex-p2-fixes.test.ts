@@ -117,10 +117,10 @@ describe('jev-eval --include-rotated: the log rotates during the read', () => {
 
     // The hook rotates after the evaluator has read the first rotated file and before it reads the live log.
     const { report, requests, files, stderr } = evaluate(dir, live, [
-      { afterRead: first, nth: 1, live, rotatedTo: second, fresh: row('task-size') },
+      { afterRead: first, nth: 1, live, rotatedTo: second, fresh: row('content-rule-judge') },
     ]);
 
-    expect(requests).toEqual({ intent: 2, 'model-routing': 3, 'task-size': 1 });
+    expect(requests).toEqual({ intent: 2, 'model-routing': 3, 'content-rule-judge': 1 });
     expect(stderr).toBe('');
     expect(report.totalLines).toBe(6);
     expect(report.malformed).toBe(0);
@@ -136,10 +136,10 @@ describe('jev-eval --include-rotated: the log rotates during the read', () => {
     writeFileSync(live, row('model-routing', 150_000));
 
     const { report, requests, files } = evaluate(dir, live, [
-      { afterRead: first, nth: 1, live, rotatedTo: second, fresh: row('task-size') },
+      { afterRead: first, nth: 1, live, rotatedTo: second, fresh: row('content-rule-judge') },
     ]);
 
-    expect(requests).toEqual({ intent: 1, 'model-routing': 150_000, 'task-size': 1 });
+    expect(requests).toEqual({ intent: 1, 'model-routing': 150_000, 'content-rule-judge': 1 });
     expect(report.totalLines).toBe(150_002);
     expect(files).toEqual([basename(first), basename(second), 'shadow.jsonl']);
   });
@@ -153,11 +153,11 @@ describe('jev-eval --include-rotated: the log rotates during the read', () => {
     writeFileSync(live, row('model-routing', 2));
 
     const { report, requests, files } = evaluate(dir, live, [
-      { afterRead: first, nth: 1, live, rotatedTo: second, fresh: row('task-size', 3) },
-      { afterRead: first, nth: 2, live, rotatedTo: third, fresh: row('slop-warning', 4) },
+      { afterRead: first, nth: 1, live, rotatedTo: second, fresh: row('content-rule-judge', 3) },
+      { afterRead: first, nth: 2, live, rotatedTo: third, fresh: row('simplifier-trigger', 4) },
     ]);
 
-    expect(requests).toEqual({ intent: 1, 'model-routing': 2, 'task-size': 3, 'slop-warning': 4 });
+    expect(requests).toEqual({ intent: 1, 'model-routing': 2, 'content-rule-judge': 3, 'simplifier-trigger': 4 });
     expect(report.totalLines).toBe(10);
     expect(files).toEqual([basename(first), basename(second), basename(third), 'shadow.jsonl']);
   });
@@ -174,7 +174,7 @@ describe('jev-eval --include-rotated: the log rotates during the read', () => {
       nth,
       live,
       rotatedTo: rotated(`07${nth}000-${nth}${nth}`),
-      fresh: row('task-size'),
+      fresh: row('content-rule-judge'),
     }));
     const { report, files, stderr } = evaluate(dir, live, steps);
 
