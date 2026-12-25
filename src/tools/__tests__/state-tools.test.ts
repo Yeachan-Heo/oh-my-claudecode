@@ -559,6 +559,83 @@ describe('state-tools', () => {
       expect(stored.started_at).toBe(startedAt);
     });
 
+    it('keeps the counter, prompt and start time when a ralph write names no active flag (D066-N1)', async () => {
+      const sessionId = 'state-write-partial-no-active';
+      const first = await stateWriteTool.handler({
+        mode: 'ralph',
+        active: true,
+        session_id: sessionId,
+        state: { prompt: 'port the parser', iteration: 3 },
+        workingDirectory: TEST_DIR,
+      });
+      const path = /Path: (.+)/.exec(first.content[0].text)![1].trim();
+      const startedAt = JSON.parse(readFileSync(path, 'utf-8')).started_at;
+
+      await stateWriteTool.handler({
+        mode: 'ralph',
+        session_id: sessionId,
+        current_phase: 'verify',
+        workingDirectory: TEST_DIR,
+      });
+
+      const stored = JSON.parse(readFileSync(path, 'utf-8'));
+      expect(stored.active).toBe(true);
+      expect(stored.prompt).toBe('port the parser');
+      expect(stored.iteration).toBe(3);
+      expect(stored.current_phase).toBe('verify');
+      expect(stored.started_at).toBe(startedAt);
+    });
+
+    it('keeps started_at and counters when a ralph run is written inactive (D066-N1)', async () => {
+      const sessionId = 'state-write-inactive-keeps';
+      const first = await stateWriteTool.handler({
+        mode: 'ralph',
+        active: true,
+        session_id: sessionId,
+        state: { prompt: 'port the parser', iteration: 3 },
+        workingDirectory: TEST_DIR,
+      });
+      const path = /Path: (.+)/.exec(first.content[0].text)![1].trim();
+      const startedAt = JSON.parse(readFileSync(path, 'utf-8')).started_at;
+
+      await stateWriteTool.handler({
+        mode: 'ralph',
+        active: false,
+        session_id: sessionId,
+        workingDirectory: TEST_DIR,
+      });
+
+      const stored = JSON.parse(readFileSync(path, 'utf-8'));
+      expect(stored.active).toBe(false);
+      expect(stored.started_at).toBe(startedAt);
+      expect(stored.iteration).toBe(3);
+      expect(stored.prompt).toBe('port the parser');
+    });
+
+    it('stamps started_at on the first active ralph write', async () => {
+      const sessionId = 'state-write-first-ralph-start';
+      await stateWriteTool.handler({
+        mode: 'ralph',
+        active: true,
+        session_id: sessionId,
+        workingDirectory: TEST_DIR,
+      });
+
+      const written = JSON.parse(readFileSync(join(TEST_DIR, '.omc', 'state', 'sessions', sessionId, 'ralph-state.json'), 'utf-8'));
+      expect(written.started_at).toEqual(expect.any(String));
+      expect(Number.isNaN(Date.parse(written.started_at))).toBe(false);
+    });
+
+    it('does not inherit the started_at of a finished ralph run into a new run (1495)', async () => {
+      const sessionId = 'state-write-new-run-start';
+      await stateWriteTool.handler({ mode: 'ralph', active: true, started_at: '2026-12-20T09:00:00.000Z', session_id: sessionId, workingDirectory: TEST_DIR });
+      await stateWriteTool.handler({ mode: 'ralph', active: false, session_id: sessionId, workingDirectory: TEST_DIR });
+      await stateWriteTool.handler({ mode: 'ralph', active: true, session_id: sessionId, workingDirectory: TEST_DIR });
+      const written = JSON.parse(readFileSync(join(TEST_DIR, '.omc', 'state', 'sessions', sessionId, 'ralph-state.json'), 'utf-8'));
+      expect(written.started_at).toEqual(expect.any(String));
+      expect(written.started_at).not.toBe('2026-12-20T09:00:00.000Z');
+    });
+
     it('does not carry the fields of a finished ralph run into a new run (1495)', async () => {
       const sessionId = 'state-write-new-ralph-run';
       await stateWriteTool.handler({ mode: 'ralph', state: { active: true, iteration: 7, max_iterations: 9, prompt: 'old run' }, session_id: sessionId, workingDirectory: TEST_DIR });

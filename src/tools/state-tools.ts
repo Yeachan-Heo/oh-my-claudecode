@@ -380,6 +380,17 @@ function isConvergedCandidateActiveForSession(mode: StateToolMode, root: string,
   }
   return canClearStateForSession(raw, sessionId);
 }
+// Merges one ralph write into the stored state. An active run keeps the fields a write does not name (counters, prompt, start time) (D066-N1).
+// A run started after a finished one takes only its own fields, so counters and completion time do not carry over (1495).
+// Every active result carries started_at: the one the write names, else the start of the run already active, else now.
+function mergeRalphRunWrite(current: Record<string, unknown> | null | undefined, write: Record<string, unknown>, now: string): Record<string, unknown> {
+  const continuesRun = current?.active === true;
+  const merged: Record<string, unknown> = { ...(continuesRun ? current : {}), ...write };
+  if (merged.active === true) {
+    merged.started_at = write.started_at ?? (continuesRun ? current?.started_at : undefined) ?? now;
+  }
+  return merged;
+}
 function emergencyRecoveryOptionsForProject(mode: StateToolMode, path: string, root: string): { authorizeState: (state: Record<string, unknown>) => boolean } | undefined {
   if (mode !== 'autopilot' || !isSharedHomeAutopilotCandidate(path, root)) return undefined;
   return { authorizeState: (state) => isStateCandidateForProject(mode, path, state, root) };
@@ -1495,15 +1506,8 @@ export const stateWriteTool: ToolDefinition<{
           (current) => {
             // A ralph update within an active run keeps the fields the call does not name (counters, prompt, start time) (D066-N1).
             // A run started after a finished one takes only its own fields, so counters and completion time do not carry over (1495).
-            const incoming = stateWithMeta as Record<string, unknown>;
-            if (mode !== 'ralph' || incoming.active !== true) return stateWithMeta;
-            // Every active ralph write carries started_at: a named one wins, else the start of the run already active, else now.
-            const continuesRun = current?.active === true;
-            writtenState = {
-              ...(continuesRun ? current : {}),
-              ...stateWithMeta,
-              started_at: (incoming.started_at as string | undefined) ?? (continuesRun ? current?.started_at : undefined) ?? new Date().toISOString(),
-            };
+            if (mode !== 'ralph') return stateWithMeta;
+            writtenState = mergeRalphRunWrite(current, stateWithMeta, new Date().toISOString());
             return writtenState;
           },
         );
