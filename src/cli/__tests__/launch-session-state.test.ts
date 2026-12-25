@@ -126,6 +126,33 @@ describe('omc launch keeps the session state written into the runtime config dir
     expect(readFileSync(join(elsewhere, 'p', 't.jsonl'), 'utf-8')).toBe('kept\n');
   });
 
+  it('an interrupted copy into the base leaves no truncated file under the entry name', async () => {
+    const profileDir = makeProfileDir({});
+    const runtimeDir = prepareOmcLaunchConfigDir(profileDir);
+    rmSync(join(runtimeDir, 'projects'), { force: true });
+    mkdirSync(join(runtimeDir, 'projects', 'p'), { recursive: true });
+    writeFileSync(join(runtimeDir, 'projects', 'p', 't.jsonl'), 'kept\n');
+    try {
+      vi.resetModules();
+      const actualFs = await vi.importActual<typeof import('fs')>('fs');
+      vi.doMock('fs', () => ({
+        ...actualFs,
+        copyFileSync: (source: string, target: string) => {
+          if (!source.endsWith('t.jsonl')) return actualFs.copyFileSync(source, target);
+          actualFs.writeFileSync(target, 'trunc');
+          throw Object.assign(new Error('interrupted'), { code: 'EIO' });
+        },
+      }));
+      const prepareInterrupted = (await import('../launch.js')).prepareOmcLaunchConfigDir;
+
+      expect(() => prepareInterrupted(profileDir)).toThrow('interrupted');
+      expect(existsSync(join(profileDir, 'projects', 'p', 't.jsonl'))).toBe(false);
+    } finally {
+      vi.doUnmock('fs');
+      vi.resetModules();
+    }
+  });
+
   it('history lines an older runtime dir has and the base history lacks are appended to the base history', () => {
     const profileDir = makeProfileDir({});
     writeFileSync(join(profileDir, 'history.jsonl'), 'a\n');
