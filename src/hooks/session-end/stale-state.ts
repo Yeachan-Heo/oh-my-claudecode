@@ -69,6 +69,7 @@ function mainRepoStateDir(stateDir: string): string | undefined {
       encoding: 'utf-8',
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 5000,
+      windowsHide: true,
     }).trim();
     if (path.basename(commonDir) !== '.git') return undefined;
     const mainStateDir = path.join(getOmcRoot(path.dirname(commonDir)), 'state');
