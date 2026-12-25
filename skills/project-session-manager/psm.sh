@@ -741,16 +741,21 @@ cmd_kill() {
     local worktree_path=$(echo "$session_json" | jq -r '.worktree')
     local source_repo=$(echo "$session_json" | jq -r '.source_repo')
 
+    # Remove the worktree first: a dirty one, or one git cannot read, is refused before tmux is touched, and the session
+    # stays registered. A worktree directory that is already gone is no reason to keep the tmux session or the record.
+    if [[ -d "$worktree_path" ]]; then
+        psm_remove_worktree "$source_repo" "$worktree_path" || return 1
+        log_info "Removed worktree: $worktree_path"
+    else
+        log_info "Worktree already gone: $worktree_path"
+    fi
+
     # Kill tmux
     psm_kill_tmux_session "$tmux_name"
     log_info "Killed tmux session: $tmux_name"
 
-    # Remove worktree
-    psm_remove_worktree "$source_repo" "$worktree_path"
-    log_info "Removed worktree: $worktree_path"
-
     # Remove from registry
-    psm_remove_session "$session_id"
+    psm_remove_session "$session_id" || return 1
     log_info "Removed from registry"
 
     log_success "Session killed: $session_id"
@@ -779,8 +784,11 @@ cmd_cleanup() {
         if [[ -n "$repo" && -n "$pr_number" ]]; then
             if provider_github_available && provider_call "github" pr_merged "$pr_number" "$repo"; then
                 log_info "PR #${pr_number} is merged - cleaning up $id"
-                cmd_kill "$id"
-                ((cleaned++))
+                if cmd_kill "$id"; then
+                    cleaned=$((cleaned+1))
+                else
+                    log_info "Kept $id: kill failed; the worktree was refused (see the message above) or the registry was not updated"
+                fi
             fi
         fi
     done < <(psm_get_review_sessions)
@@ -798,8 +806,11 @@ cmd_cleanup() {
             if provider_jira_available && [[ -n "$provider_ref" ]]; then
                 if provider_call "jira" issue_closed "$provider_ref"; then
                     log_info "Jira issue ${provider_ref} is done - cleaning up $id"
-                    cmd_kill "$id"
-                    ((cleaned++))
+                    if cmd_kill "$id"; then
+                        cleaned=$((cleaned+1))
+                    else
+                        log_info "Kept $id: kill failed; the worktree was refused (see the message above) or the registry was not updated"
+                    fi
                 fi
             fi
         else
@@ -808,8 +819,11 @@ cmd_cleanup() {
             if provider_github_available && [[ -n "$repo" && -n "$issue_number" ]]; then
                 if provider_call "github" issue_closed "$issue_number" "$repo"; then
                     log_info "Issue #${issue_number} is closed - cleaning up $id"
-                    cmd_kill "$id"
-                    ((cleaned++))
+                    if cmd_kill "$id"; then
+                        cleaned=$((cleaned+1))
+                    else
+                        log_info "Kept $id: kill failed; the worktree was refused (see the message above) or the registry was not updated"
+                    fi
                 fi
             fi
         fi
