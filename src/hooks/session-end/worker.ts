@@ -58,7 +58,8 @@ export async function executeSessionEndAction(name: SessionEndActionName, payloa
   const routing = current?.actions.notification.payload;
   if (typeof routing?.notificationProfile === 'string') process.env.OMC_NOTIFY_PROFILE = routing.notificationProfile;
   if (routing?.openClawEnabled === true) process.env.OMC_OPENCLAW = '1';
-  if (name === 'wiki-capture') { const intent = current?.actions['wiki-capture'].payload; const { commitWikiSessionEndCaptureIntent } = await import('../wiki/session-hooks.js'); if (!await commitWikiSessionEndCaptureIntent(intent as unknown as Parameters<typeof commitWikiSessionEndCaptureIntent>[0], { deadlineAt: Math.min(deadlineAt, Date.now() + 9_000) })) throw new Error('wiki-capture-incomplete'); return; }
+  // A manifest sealed by an older version may still carry a capture payload; no page is written for it.
+  if (name === 'wiki-capture') return;
   if (name === 'team-cleanup') { const names = current?.actions['team-cleanup'].payload.initialTeamNames; const reason = current?.actions['team-cleanup'].payload.reason; const result = await legacy.cleanupSessionOwnedTeams(payload.directory, payload.sessionId, Array.isArray(names) ? names.filter((name): name is string => typeof name === 'string') : [], typeof reason === 'string' ? reason : undefined); if (result.failed.length > 0) throw new Error(`team-cleanup-incomplete:${result.failed.map(item => item.teamName).join(',')}`); return; }
   if (name === 'python-cleanup') return legacy.cleanupSessionPython(payload.directory, payload.sessionId).then(() => undefined);
   if (name === 'reply-cleanup') return legacy.cleanupSessionReplies(payload.sessionId);
