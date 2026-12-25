@@ -16,7 +16,6 @@ const hasPython3 = spawnSync('python3', ['--version'], { encoding: 'utf8' }).sta
 
 let base = '';
 let projects = '';
-let compact = '';
 let journal = '';
 let missing = '';
 let directory = '';
@@ -36,8 +35,6 @@ beforeAll(() => {
   projects = join(base, 'projects');
   mkdirSync(join(projects, 'proj'), { recursive: true });
   writeFileSync(join(projects, 'proj', 's1.jsonl'), `${JSON.stringify(ROW_USER)}\n${JSON.stringify(ROW_ASSISTANT)}\n`);
-  compact = join(base, 'compact.jsonl');
-  writeFileSync(compact, '');
   journal = join(base, 'journal');
   mkdirSync(journal);
   writeFileSync(join(journal, 'applied.jsonl'), `${JSON.stringify({ ts: '2026-11-14T10:00:00.500Z', point: 'learner-extraction', session_id: 's1', applied: {} })}\n`);
@@ -59,11 +56,7 @@ type Args = string[];
 // A valid run of each tool over the small tree above.
 const BASE: Record<string, () => Args> = {
   'advisor_event_coverage.py': () => ['--projects', projects, '--label', 'x'],
-  'compaction_harm_monitor.py': () => ['--projects', projects, '--compact', compact, '--to', '2026-11-15T00:00:00Z', '--days', '7'],
   'user_prohibitions_after_compaction.py': () => ['--projects', projects],
-  'compaction_cache_cost.py': () => ['--projects', projects, '--compact', compact, '--deployed-at', '2026-11-01T00:00:00Z', '--to', '2026-11-15T00:00:00Z', '--days', '30', '--json'],
-  'compaction_ask_probe.py': () => ['--projects', projects, '--compact', compact, '--json'],
-  'compaction_window_drops.py': () => ['--projects', projects, '--compact', compact],
   'empty_results.py': () => ['--transcripts', projects],
   'tool_call_repeats.py': () => ['--transcripts', projects],
   'decision_outcome_join.py': () => ['--journal', journal, '--transcripts', projects],
@@ -89,11 +82,6 @@ const CASES: Array<[string, string, () => string]> = [
   ['advisor_event_coverage.py', '--projects', () => existing],
   ['advisor_event_coverage.py', '--out', () => existing],
   ['advisor_event_coverage.py', '--sessions-out', () => existing],
-  ['compaction_harm_monitor.py', '--compact', () => directory],
-  ['compaction_harm_monitor.py', '--compact', () => missing],
-  ['compaction_harm_monitor.py', '--probe', () => missing],
-  ['compaction_harm_monitor.py', '--probe', () => notJson],
-  ['compaction_harm_monitor.py', '--probe', () => emptyObject],
   ['user_prohibitions_after_compaction.py', '--projects', () => missing],
   ['user_prohibitions_after_compaction.py', '--projects', () => existing],
   ['user_prohibitions_after_compaction.py', '--compact-log', () => directory],
@@ -103,14 +91,6 @@ const CASES: Array<[string, string, () => string]> = [
   ['user_prohibitions_after_compaction.py', '--patterns', () => missing],
   ['user_prohibitions_after_compaction.py', '--patterns', () => directory],
   ['user_prohibitions_after_compaction.py', '--patterns', () => notJson],
-  ['compaction_cache_cost.py', '--prices', () => missing],
-  ['compaction_cache_cost.py', '--prices', () => notJson],
-  ['compaction_cache_cost.py', '--prices', () => emptyObject],
-  ['compaction_cache_cost.py', '--transcript', () => missing],
-  ['compaction_cache_cost.py', '--compact', () => missing],
-  ['compaction_ask_probe.py', '--compact', () => missing],
-  ['compaction_window_drops.py', '--compact', () => missing],
-  ['compaction_window_drops.py', '--transcript', () => missing],
   ['empty_results.py', '--transcripts', () => missing],
   ['tool_call_repeats.py', '--transcripts', () => missing],
   ['decision_outcome_join.py', '--journal', () => missing],
