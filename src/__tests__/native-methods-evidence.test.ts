@@ -9,7 +9,7 @@ const REPO_ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const DESCRIPTION_TRIGGERS = [
   ['teach', [/explain/i, /how.*why/i]],
   ['blast-radius', [/change.*break/i, /pinned/i, /timing.*format/i, /real code/i]],
-  ['benchmark-checklist', [/measurement/i, /before.*running.*reporting.*acting/i, /limiter/i, /repeated/i]],
+  ['benchmark-checklist', [/measurement/i, /before.*running.*reporting.*acting/i, /limiter/i, /repeats/i]],
   ['maintain-verification-skill', [/verification skill.*feature map/i, /live/i, /drift/i, /regressions/i, /blocked/i]],
   ['create-formal-verification-skill', [/high-risk.*promise/i, /actual.code.*break/i, /project.local/i]],
   ['maintain-formal-verification-skill', [/re-sync.*formal.*changes/i, /bindings/i, /promise changes/i, /blocked/i]],
