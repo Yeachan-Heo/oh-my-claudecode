@@ -50,4 +50,16 @@ describe('omc tasks export without a name', () => {
     expect(result.code).toBe(1);
     expect(readFileSync(todo(), 'utf8')).toBe(handWritten);
   });
+
+  it('overwrites a hand-written TODO.md when force is set', async () => {
+    const sid = `s5959n2-tasks-force-${process.pid}-${counter}`;
+    saveList(sid, [{ content: 'Alpha', status: 'pending' }]);
+    writeFileSync(todo(), 'Moje notatki\n');
+
+    const result = await tasksCommand(['export'], { cwd: CWD, processEnv: env(), settings: {}, session: sid, force: true });
+
+    expect(result.code).toBe(0);
+    expect(readFileSync(todo(), 'utf8')).toContain('Alpha');
+    expect(readFileSync(todo(), 'utf8')).not.toContain('Moje notatki');
+  });
 });
