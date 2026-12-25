@@ -88,3 +88,11 @@ export function insertObservation(
   ts: number,
   observation: { type: string; title: string; narrative?: string; files?: string; concepts?: string },
 ): number;
+
+/** Stores one summary and returns its id. Fields are cleaned first. */
+export function insertSummary(
+  db: EventsDb,
+  session: string,
+  ts: number,
+  summary: { investigated: string; learned: string; completed: string; notes: string },
+): number;
