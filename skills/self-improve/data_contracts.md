@@ -212,13 +212,13 @@ Custom families from harness.md are also valid.
   "goal_slug": "reduce_latency",
   "winner": {
     "executor_id": "executor_2",
-    "branch": "experiment/round_3_executor_2",
+    "branch": "experiment/{session_id}_round_3_executor_2",
     "hypothesis": "Cache intermediate results",
     "score_before": 142.3,
     "score_after": 118.7,
     "sub_scores": {}
   },
-  "archived": ["archive/round_3_executor_1"],
+  "archived": ["archive/{session_id}_round_3_executor_1"],
   "regressions_detected": false,
   "re_benchmark_score": 118.7,
   "status": "merged|no_improvement|no_winner|all_rejected",
