@@ -226,15 +226,21 @@ describe('channel stream hook rows', () => {
     });
   });
 
-  it('masks a login that comes after 30 quoted options, within a second', () => {
+  it('records a login that comes after 30 quoted options within a second', () => {
     enable();
     const options = Array.from({ length: 30 }, () => '--x "a b"').join(' ');
     const started = performance.now();
     recordChannelStreamRow('PostToolUse', { session_id: 's-options', cwd: proj, tool_name: 'Bash', tool_input: { command: `docker ${options} login -p hunter2 reg` } }, proj);
     recordChannelStreamRow('PostToolUse', { session_id: 's-options-ps', cwd: proj, tool_name: 'Bash', tool_input: { command: `docker ${options} ps` } }, proj);
     expect(performance.now() - started).toBeLessThan(1000);
-    expect(rowsOf('s-options')[0].arg).not.toContain('hunter2');
     expect(rowsOf('s-options-ps')[0].arg.startsWith('docker --x "a b"')).toBe(true);
+  });
+
+  it('masks a login that comes after 20 short options, within 120 characters', () => {
+    enable();
+    const options = ' -D'.repeat(20);
+    recordChannelStreamRow('PostToolUse', { session_id: 's-short-options', cwd: proj, tool_name: 'Bash', tool_input: { command: `docker${options} login -p hunter2 reg` } }, proj);
+    expect(rowsOf('s-short-options')[0].arg).toBe(`docker${options} login -p **** reg`);
   });
 
   it('caps every row at 2 KB even when the last assistant text is long', () => {

@@ -170,7 +170,7 @@ describe.skipIf(process.platform === 'win32')('git hooks of a merge request are 
   it('mr_push does not run the pre-push hook of the MR commit', async () => {
     await checkoutMergeRequest(TARGET, 1);
     writeFileSync(join(worktree, 'README'), 'local\n');
-    git(worktree, 'commit', '-q', '-am', 'local change');
+    git(worktree, '-c', 'core.hooksPath=/dev/null', 'commit', '-q', '-am', 'local change');
     const pushed = sha(worktree, 'HEAD');
 
     await pushMergeRequest(TARGET, 1);
@@ -193,6 +193,7 @@ describe.skipIf(process.platform === 'win32')('git hooks of a merge request are 
     expect(git(user, 'config', '--get', 'core.hooksPath').trim()).toBe(mainHooks);
 
     await checkoutMergeRequest(TARGET, 1);
+    expect(markerExists('reference-transaction')).toBe(false);
     expect(git(worktree, 'config', '--type=path', '--get', 'core.hooksPath').trim()).toBe('.githooks');
     writeFileSync(join(worktree, 'README'), 'local\n');
     git(worktree, 'commit', '-q', '-am', 'local change');
