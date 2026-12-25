@@ -80,7 +80,7 @@ const CODEX_POLICY_KEYS: ReadonlySet<string> = new Set(['approval_policy', 'sand
 /**
  * Tools the read profile denies. Edit and Bash are not denied: a deny rule beats an allow rule, so denying them would
  * also block the team API rule and the protocol write. Host allow rules for Edit and Bash therefore still apply here, and
- * the PreToolUse hook judges them for the worker (scripts/pre-tool-enforcer.mjs, evaluateTeamReadWorker), using OMC_TEAM_ROLE.
+ * the PreToolUse hook judges them for the worker (scripts/pre-tool-enforcer.mjs, evaluateTeamReadWorker), using OMC_TEAM_ROLE, when the launch set OMC_TEAM_READ_GUARD=1 (isReadRoleGuarded).
  */
 const READ_PROFILE_DENIED_TOOLS: readonly string[] = ['Write', 'NotebookEdit', 'MultiEdit', 'PowerShell', 'Monitor'];
 
@@ -122,6 +122,15 @@ export function readOnlyAgentRoles(): ReadonlySet<string> {
  */
 export function isReadOnlyTeamWorker(agentType: string, role: string | undefined): boolean {
   return agentType === 'claude' && role !== undefined && readOnlyAgentRoles().has(role);
+}
+
+/**
+ * Whether the launch guards a read-role worker: `guarded` gives it the read profile, and `probe` keeps the host mode with the
+ * PreToolUse check still judging it. The answer comes from the switch, not from the probe result, so a probe without a policy
+ * (a bypass launch) is guarded too. Under `bypass` the worker is not guarded here. getWorkerEnv writes the answer as OMC_TEAM_READ_GUARD=1.
+ */
+export function isReadRoleGuarded(agentType: string, role: string | undefined, env: NodeJS.ProcessEnv): boolean {
+  return isReadOnlyTeamWorker(agentType, role) && readWorkerPermissionSwitch(env) !== 'bypass';
 }
 
 export function parseWorkerPermissionSwitch(value: string | undefined): WorkerPermissionSwitch {

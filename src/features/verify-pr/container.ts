@@ -14,13 +14,15 @@ import { spawn, spawnSync, type SpawnSyncReturns } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync, mkdirSync } from 'node:fs';
 import { basename, join, relative } from 'node:path';
 import { buildContainerRunArgv, type ContainerRuntime } from '../../team/container-launch.js';
-import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
+import { maskHighConfidenceSecrets, maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
 import { sha256Hex } from './check.js';
 import { readConsent, type PrepareContext, type RoundConsent } from './prepare.js';
 
 export const CONTAINER_IMAGE = 'node:22-bookworm';
 export const CONTAINER_HOME = '/tmp/home';
 const NONCE_FILE = '.omc-verify-nonce';
+/** Where the clone of a Windows host is mounted: a Linux container cannot hold a drive-letter path. */
+const WINDOWS_CLONE_MOUNT = '/workspace';
 /** The only host variables forwarded into the container; `CI=1` is set literally. PATH is not forwarded: the image's own PATH finds sleep, sh and node. */
 const FORWARDED_ENV = ['LANG'];
 /** The only host variables a host or vm command gets. The PR code runs as the operator, so every other variable stays out. */
@@ -130,6 +132,11 @@ export function consentOf(roundDir: string): RoundConsent | undefined {
   return consent;
 }
 
+/** The clone's path inside the container: its host path, or a fixed one on a Windows host. */
+function cloneInContainer(roundDir: string): string {
+  return process.platform === 'win32' ? WINDOWS_CLONE_MOUNT : join(roundDir, 'clone');
+}
+
 /** Builds and starts the detached container, writes the nonce into it, and writes the gate and boundary files. */
 export function startContainer(options: {
   context: PrepareContext;
@@ -154,6 +161,7 @@ export function startContainer(options: {
     runtime,
     image,
     workspace: join(context.roundDir, 'clone'),
+    mountPoint: cloneInContainer(context.roundDir),
     envNames: FORWARDED_ENV,
     env: { CI: '1' },
     mounts: [],
@@ -234,7 +242,7 @@ function execInGate(options: { roundDir: string; timeoutSec: number; argv: reado
   // limit is only a backstop for a docker client that hangs.
   const result = runtimeCall(
     gate.runtime,
-    ['exec', '-w', join(options.roundDir, 'clone'), gate.name, 'timeout', '-k', '5', String(options.timeoutSec), ...options.argv],
+    ['exec', '-w', cloneInContainer(options.roundDir), gate.name, 'timeout', '-k', '5', String(options.timeoutSec), ...options.argv],
     undefined,
     (options.timeoutSec + 10) * 1000,
   );
@@ -389,8 +397,39 @@ export interface ScanContext {
   productionCommits: readonly string[];
 }
 
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+// The chunks that hold the compressed picture (IDAT, and fdAT in an animation): their bytes are pixels, not text.
+const PNG_PICTURE_CHUNKS = new Set(['IDAT', 'fdAT']);
+
 /**
- * Names (relative to the round) of PR-produced artifacts in which maskSecrets changes the text. PNG files are skipped.
+ * The text of a PNG that a secret can hide in: the data of every chunk except the picture chunks, and the bytes after IEND.
+ * A file whose chunks do not parse, or that has no IEND, is returned whole, so a broken file is searched in full.
+ */
+function pngText(file: Buffer): string {
+  if (!file.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE)) return file.toString('latin1');
+  const parts: string[] = [];
+  let pos = PNG_SIGNATURE.length;
+  // A chunk is a 4-byte length, a 4-byte type, the data and a 4-byte CRC; the CRC is not read.
+  while (pos + 8 <= file.length) {
+    const length = file.readUInt32BE(pos);
+    const type = file.toString('latin1', pos + 4, pos + 8);
+    const end = pos + 12 + length;
+    if (end > file.length) break;
+    if (!PNG_PICTURE_CHUNKS.has(type)) parts.push(file.toString('latin1', pos + 8, pos + 8 + length));
+    pos = end;
+    if (type === 'IEND') {
+      parts.push(file.toString('latin1', end));
+      // Joined with a line end: no rule matches across a line end, so no match runs from one part into the next.
+      return parts.join('\n');
+    }
+  }
+  return file.toString('latin1');
+}
+
+/**
+ * Names (relative to the round) of PR-produced artifacts in which maskSecrets changes the text. A PNG file is uploaded
+ * as it is, so its text is checked too (see pngText), with the narrow maskHighConfidenceSecrets profile: this finds a secret
+ * stored as plain bytes (a text chunk, data appended after IEND), not one that shows in the picture.
  * The report's `Verified head`, mutations.json and the per-commit list carry git object ids of the round's own context, and
  * those are let through. Any other 40- or 64-digit hex string is treated as a possible secret.
  */
@@ -400,7 +439,12 @@ export function scanArtifacts(roundDir: string, context: ScanContext): string[] 
   const flagged: string[] = [];
   for (const path of listFiles(roundDir, roundDir)) {
     const name = relative(roundDir, path);
-    if (HOST_FILES.has(name) || path.endsWith('.png')) continue;
+    if (HOST_FILES.has(name)) continue;
+    if (path.endsWith('.png')) {
+      const pngContent = pngText(readFileSync(path));
+      if (maskHighConfidenceSecrets(pngContent) !== pngContent) flagged.push(name);
+      continue;
+    }
     const raw = readFileSync(path, 'utf8');
     // Only the host's own nonce line is left out: a line whose value hashes to the gate's nonce hash.
     const text = STRUCTURED_FILES.has(name)

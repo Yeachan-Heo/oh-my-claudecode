@@ -28,7 +28,7 @@ import {
 import { teamStateRoot } from './state-paths.js';
 import { findWorkspaceRoot, WORKSPACE_MARKER } from '../lib/worktree-paths.js';
 import type { CliHome } from '../shared/types.js';
-import { resolveWorkerPermission, type WorkerPermission } from './worker-permissions.js';
+import { isReadRoleGuarded, resolveWorkerPermission, type WorkerPermission } from './worker-permissions.js';
 
 export type CliAgentType = BuiltinAgentType | CustomProviderName;
 
@@ -964,12 +964,19 @@ export function withPrFlowEnv(env: NodeJS.ProcessEnv, prFlowBaseBranch: string |
   return { ...env, OMC_TEAM_PR_FLOW: prFlowBaseBranch === undefined ? undefined : '1' };
 }
 
+// Whether the launch guards a read-role worker (OMC_TEAM_READ_GUARD). Start and scale-up decide it once and store it on the worker record
+// (read_guard), next to the flags built from the same environment. A resume passes the stored value, not the environment.
+export function readGuardDecision(agentType: CliAgentType, role: string | undefined, env: NodeJS.ProcessEnv): boolean {
+  return !!role && isReadRoleGuarded(agentType, role, env);
+}
+
 export function getWorkerEnv(
   teamName: string,
   workerName: string,
   agentType: CliAgentType,
   env: NodeJS.ProcessEnv = process.env,
   role?: string,
+  readGuard: boolean = readGuardDecision(agentType, role, env),
 ): Record<string, string> {
   validateTeamName(teamName);
   const workerEnv: Record<string, string> = {
@@ -979,6 +986,10 @@ export function getWorkerEnv(
   };
   if (role) {
     workerEnv.OMC_TEAM_ROLE = role;
+  }
+  // The PreToolUse hook judges a read-role worker only when the launch guarded it (OMC_TEAM_READ_GUARD). The caller passes the decision.
+  if (role && readGuard) {
+    workerEnv.OMC_TEAM_READ_GUARD = '1';
   }
   // The PR flow is a team-wide policy: the worker's git guard reads it (scripts/lib/pr-flow-guard.mjs).
   if (env.OMC_TEAM_PR_FLOW === '1') {

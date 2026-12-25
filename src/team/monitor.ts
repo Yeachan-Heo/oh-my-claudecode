@@ -167,6 +167,7 @@ function isWorkerInfo(value: unknown): boolean {
   return (value.role === undefined || typeof value.role === 'string')
     && (value.assigned_tasks === undefined || isStringArray(value.assigned_tasks))
     && (value.permission_role === undefined || typeof value.permission_role === 'string')
+    && (value.read_guard === undefined || typeof value.read_guard === 'boolean')
     && (value.worker_cli === undefined || isProviderName(value.worker_cli))
     && (value.pid === undefined || (isSafeCounter(value.pid) && value.pid > 0))
     && (value.pane_id === undefined || typeof value.pane_id === 'string')

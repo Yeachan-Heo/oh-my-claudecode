@@ -144,6 +144,8 @@ function git(root: string, args: string[]): string {
     encoding: 'utf-8',
     timeout: GIT_TIMEOUT_MS,
     maxBuffer: GIT_MAX_BUFFER_BYTES,
+    // A missing object is never fetched lazily from a promisor remote of the repository: that would run its uploadpack or ssh command.
+    env: { ...process.env, GIT_NO_LAZY_FETCH: '1' },
     stdio: ['ignore', 'pipe', 'ignore'],
     windowsHide: true,
   });
@@ -162,6 +164,7 @@ export function readGitHistory(root: string, people: boolean): PalaceHistory {
       '--no-color',
       '--no-show-signature',
       '--name-only',
+      '--no-renames',
       '--format=%x1e%H%x1f%aI%x1f%an%x1f%s',
     ]);
   } catch {
@@ -179,7 +182,19 @@ export function readGitHistory(root: string, people: boolean): PalaceHistory {
 
   let patches: string;
   try {
-    patches = git(root, ['log', `-n${DIFF_LIMIT}`, '--no-color', '--no-show-signature', '-p', '--format=%x1e%H%x1f%s']);
+    // No textconv or external diff program that the repository configures is run. A diff.submodule=diff setting would
+    // start a second `git diff` inside each submodule, without these flags, so submodules are shown as commit ids.
+    patches = git(root, [
+      'log',
+      `-n${DIFF_LIMIT}`,
+      '--no-color',
+      '--no-show-signature',
+      '--no-textconv',
+      '--no-ext-diff',
+      '--submodule=short',
+      '-p',
+      '--format=%x1e%H%x1f%s',
+    ]);
   } catch {
     return { available: true, patchesAvailable: false, commits, diffs: [] };
   }
