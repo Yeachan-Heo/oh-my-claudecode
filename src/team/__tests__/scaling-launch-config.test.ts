@@ -160,6 +160,7 @@ const workerLaunchMocks = vi.hoisted(() => ({
 }));
 
 vi.mock('../model-contract.js', async (importOriginal) => ({
+  assertSandboxAllowsWorktreeFlow: vi.fn(),
   buildWorkerArgv: modelContractMocks.buildWorkerArgv,
   clearResolvedPathCache: modelContractMocks.clearResolvedPathCache,
   resolveValidatedBinaryPath: modelContractMocks.resolveValidatedBinaryPath,
@@ -415,6 +416,7 @@ describe('scaleUp launch config', () => {
       teamName: 'demo-team',
       workerName: 'worker-1',
       cwd: resolve(cwd),
+      leaderCwd: resolve(cwd),
       resolvedBinaryPath: workerArgv[0],
       stateRoot: teamStateRoot(cwd, 'demo-team'),
     });
@@ -998,6 +1000,39 @@ describe('scaleUp launch config', () => {
     expect(result).toMatchObject({ ok: false, error: expect.stringContaining('Failed to install worker overlay') });
     expect(gitWorktreeMocks.removeWorkerWorktree).toHaveBeenCalledWith('demo-team', 'worker-1', resolve(cwd));
     expect(tmuxSessionMocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
+  });
+
+  // A worktree worker of a host scale-up gets the leader cwd in its argv, so the sandbox grants the team state root it writes to.
+  it('passes the leader cwd to the argv of a host scale-up worktree worker', async () => {
+    modelContractMocks.buildWorkerArgv.mockReturnValue(['/usr/bin/codex']);
+    config = makeConfig({ agent_type: 'codex', worktree_mode: 'named' });
+    gitWorktreeMocks.ensureWorkerWorktree.mockReturnValue({
+      path: createWorkerWorktreeDir(cwd),
+      branch: 'omc-team/demo-team/worker-1',
+      workerName: 'worker-1',
+      teamName: 'demo-team',
+      createdAt: new Date().toISOString(),
+      repoRoot: resolve(cwd),
+      mode: 'named',
+      detached: false,
+      created: true,
+      reused: false,
+    });
+
+    const result = await scaleUp(
+      'demo-team',
+      1,
+      'codex',
+      [{ subject: 'demo', description: 'demo task' }],
+      cwd,
+      { OMC_TEAM_SCALING_ENABLED: '1', OMC_SANDBOX_MODE: 'workspace-write' } as NodeJS.ProcessEnv,
+    );
+
+    expect(result).toMatchObject({ ok: true, newWorkerCount: 1 });
+    expect(modelContractMocks.buildWorkerArgv).toHaveBeenCalledWith(
+      'codex',
+      expect.objectContaining({ leaderCwd: cwd, sandboxMode: 'workspace-write' }),
+    );
   });
 
   // The team PR flow is the team's stored decision: a scale-up worker gets the flag in its pane env and the publish step in its overlay
