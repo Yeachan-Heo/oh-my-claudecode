@@ -1040,8 +1040,8 @@ function framedAgentText(text, source) {
 /**
  * Process <remember> tags from agent output
  * <remember>content</remember> -> Working Memory
- * <remember priority>content</remember> -> Working Memory too: the Priority Context is written by the user only,
- * so agent output never replaces it.
+ * <remember priority>content</remember> -> Priority Context: the framed note is appended under the user's text;
+ * a note that does not fit the section limit goes to MANUAL, so no user text is replaced.
  */
 function processRememberTags(output, directory, source) {
   if (!addWorkingMemoryEntry || !addPriorityNote) {
