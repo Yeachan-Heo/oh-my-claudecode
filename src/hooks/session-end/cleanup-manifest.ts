@@ -202,15 +202,17 @@ export function setSessionEndOffRecord(directory: string, sessionId: string, off
     for (const name of ['callback', 'notification', 'openclaw'] as const) job.actions[name].payload = { ...job.actions[name].payload, offRecord };
   });
 }
-const SESSION_STARTED_MARKER_FILE = 'session-started.json';
+// Written by every SessionStart next to session-started.json. Nothing but deleting the session directory removes it, so a
+// resume stays visible after the marker of the session-end path is gone.
+const LAST_START_FILE = 'last-start.json';
 /**
- * True when SessionStart ran again after the job completed, i.e. the session was resumed and this end is a new end.
- * session-start.mjs writes the marker on every start; SessionEnd removes it. A repeated end of the same end finds no marker newer than the completion.
+ * True when SessionStart ran after the job was created, i.e. the session was resumed and this end is a new end.
+ * A missing record means no start after the job: the repeated end gets the completed manifest back.
  */
-function sessionStartedAfterCompletion(directory: string, sessionId: string, completed: SessionEndJobV1): boolean {
+function sessionStartedAfterJob(directory: string, sessionId: string, job: SessionEndJobV1): boolean {
   try {
-    const marker = JSON.parse(fs.readFileSync(path.join(getOmcRoot(directory), 'state', 'sessions', sessionId, SESSION_STARTED_MARKER_FILE), 'utf8')) as { started_at?: unknown };
-    return typeof marker.started_at === 'string' && Date.parse(marker.started_at) > Date.parse(completed.completion?.completedAt ?? completed.updatedAt);
+    const record = JSON.parse(fs.readFileSync(path.join(getOmcRoot(directory), 'state', 'sessions', sessionId, LAST_START_FILE), 'utf8')) as { started_at?: unknown };
+    return typeof record.started_at === 'string' && Date.parse(record.started_at) > Date.parse(job.createdAt);
   } catch {
     return false;
   }
@@ -237,8 +239,8 @@ export function prepareCoreManifest(directory: string, sessionId: string, payloa
     const result = withLock(jobPath, () => {
       const existing = readPath(jobPath);
       // A completed manifest is final for the end that finished it: a repeated end returns it and sends nothing twice.
-      // Only a session that started again after the completion (a resume) gets a new job.
-      if (existing?.phase === 'complete' && !sessionStartedAfterCompletion(directory, sessionId, existing)) return existing;
+      // Only a session that started again after the job was created (a resume) gets a new job.
+      if (existing?.phase === 'complete' && !sessionStartedAfterJob(directory, sessionId, existing)) return existing;
       if (existing && existing.phase !== 'complete') {
         // Coexistence: a manifest created by an older OMC build (e.g. a plugin
         // install predating this version) carries a stale action list. Seed any

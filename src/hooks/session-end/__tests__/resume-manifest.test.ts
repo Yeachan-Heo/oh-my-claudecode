@@ -20,16 +20,27 @@ function tmp(prefix: string): string {
   return dir;
 }
 
-/** Writes the SessionStart marker that session-start.mjs writes on every start: <root>/state/sessions/<id>/session-started.json. */
-function markSessionStarted(directory: string, sessionId: string, startedAt: Date): void {
+function sessionDir(directory: string, sessionId: string): string {
   const root = dirname(dirname(dirname(sessionEndJobPath(directory, sessionId))));
-  const dir = join(root, 'state', 'sessions', sessionId);
+  return join(root, 'state', 'sessions', sessionId);
+}
+
+/** Writes the two SessionStart records that session-start.mjs writes on every start: last-start.json and session-started.json. */
+function markSessionStarted(directory: string, sessionId: string, startedAt: Date): void {
+  const dir = sessionDir(directory, sessionId);
   mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, 'session-started.json'), JSON.stringify({ session_id: sessionId, started_at: startedAt.toISOString() }));
+  const started = startedAt.toISOString();
+  writeFileSync(join(dir, 'last-start.json'), JSON.stringify({ session_id: sessionId, started_at: started }));
+  writeFileSync(join(dir, 'session-started.json'), JSON.stringify({ session_id: sessionId, started_at: started }));
+}
+
+/** The session-end path removes session-started.json (templates/hooks/session-end.mjs, index.ts) before or during the end. */
+function removeSessionStartedMarker(directory: string, sessionId: string): void {
+  rmSync(join(sessionDir(directory, sessionId), 'session-started.json'), { force: true });
 }
 
 /** Prepares, seals and completes one end of a session, as the foreground and the worker do. */
-function completeEnd(directory: string, sessionId: string): { jobId: string; completedAt: string } {
+function completeEnd(directory: string, sessionId: string): { jobId: string; createdAt: string; completedAt: string } {
   const first = prepareCoreManifest(directory, sessionId, {})!;
   expect(sealCoreManifest(directory, sessionId)).not.toBeNull();
   expect(sealWikiManifest(directory, sessionId)).not.toBeNull();
@@ -37,7 +48,7 @@ function completeEnd(directory: string, sessionId: string): { jobId: string; com
     job.phase = 'complete';
     job.owner = null;
   })).not.toBeNull();
-  return { jobId: first.jobId, completedAt: readSessionEndJob(directory, sessionId)!.updatedAt };
+  return { jobId: first.jobId, createdAt: first.createdAt, completedAt: readSessionEndJob(directory, sessionId)!.updatedAt };
 }
 
 beforeEach(() => {
@@ -53,9 +64,9 @@ describe('session-end manifest: repeated end', () => {
   it('a repeated end of a completed session reuses the completed manifest instead of a new job', () => {
     const directory = tmp('s5970-project-');
     const sessionId = 'repeated-end-s5970';
-    const { jobId, completedAt } = completeEnd(directory, sessionId);
-    // A SessionStart from before the completion is not a resume.
-    markSessionStarted(directory, sessionId, new Date(Date.parse(completedAt) - 1_000));
+    const { jobId, createdAt } = completeEnd(directory, sessionId);
+    // A SessionStart from before the job was created is not a resume.
+    markSessionStarted(directory, sessionId, new Date(Date.parse(createdAt) - 1_000));
 
     expect(prepareCoreManifest(directory, sessionId, {})).toMatchObject({ jobId, phase: 'complete' });
     expect(sealWikiManifest(directory, sessionId, { captured: true })).toMatchObject({ jobId, phase: 'complete' });
@@ -133,5 +144,44 @@ describe('session-end manifest: resumed session', () => {
     const job = readSessionEndJob(directory, sessionId)!;
     expect(job.producers.core.state).toBe('prepared');
     expect(job.producers.wiki.state).toBe('sealed');
+  });
+
+  it('a start between the creation and the completion of the job is a resume, even after session-started.json is gone', () => {
+    const directory = tmp('s5970-project-');
+    const sessionId = 'resumed-mid-s5970';
+    const first = prepareCoreManifest(directory, sessionId, {})!;
+    expect(sealCoreManifest(directory, sessionId)).not.toBeNull();
+    expect(sealWikiManifest(directory, sessionId)).not.toBeNull();
+    expect(mutateSessionEndJob(directory, sessionId, readSessionEndJob(directory, sessionId)!.revision, (job) => {
+      job.phase = 'complete';
+      job.owner = null;
+    })).not.toBeNull();
+
+    markSessionStarted(directory, sessionId, new Date(Date.parse(first.createdAt) + 1));
+    removeSessionStartedMarker(directory, sessionId);
+    const second = prepareCoreManifest(directory, sessionId, {});
+    expect(second).not.toBeNull();
+    expect(second!.jobId).not.toBe(first.jobId);
+    expect(second!.phase).not.toBe('complete');
+  });
+
+  it('a repeated end after a start, a second end and a repeat of that end: no second job, no duplicate notification', () => {
+    const directory = tmp('s5970-project-');
+    const sessionId = 'start-end-start-end-s5970';
+    const { jobId: firstJobId, createdAt } = completeEnd(directory, sessionId);
+    markSessionStarted(directory, sessionId, new Date(Date.parse(createdAt) - 1_000));
+    expect(prepareCoreManifest(directory, sessionId, {})).toMatchObject({ jobId: firstJobId, phase: 'complete' });
+
+    markSessionStarted(directory, sessionId, new Date(Date.parse(createdAt) + 1));
+    const second = prepareCoreManifest(directory, sessionId, {})!;
+    expect(second.jobId).not.toBe(firstJobId);
+    expect(sealCoreManifest(directory, sessionId)).not.toBeNull();
+    expect(sealWikiManifest(directory, sessionId)).not.toBeNull();
+    expect(mutateSessionEndJob(directory, sessionId, readSessionEndJob(directory, sessionId)!.revision, (job) => {
+      job.phase = 'complete';
+      job.owner = null;
+    })).not.toBeNull();
+
+    expect(prepareCoreManifest(directory, sessionId, {})).toMatchObject({ jobId: second.jobId, phase: 'complete' });
   });
 });

@@ -645,11 +645,17 @@ function writeSessionStartedMarker(omcRoot, directory, sessionId, transcriptPath
     mkdirSync(dir, { recursive: true });
     const tmuxPane = process.env.TMUX_PANE ?? '';
     const tmuxSocket = tmuxSocketFromEnv(process.env.TMUX);
+    const startedAt = new Date().toISOString();
+    writeFileSync(
+      join(dir, LAST_START_FILE),
+      JSON.stringify({ session_id: sessionId, started_at: startedAt }),
+      { encoding: 'utf-8', mode: 0o600 },
+    );
     writeFileSync(
       sessionStartedMarkerPath(omcRoot, sessionId),
       JSON.stringify({
         session_id: sessionId,
-        started_at: new Date().toISOString(),
+        started_at: startedAt,
         cwd: directory,
         pid: process.pid,
         // Do not persist process.ppid here: installed hooks run through
@@ -1005,6 +1011,8 @@ function sessionStartOmissionNotice(budget) {
 }
 
 const SESSION_STARTED_MARKER_FILE = 'session-started.json';
+// Start time of the last SessionStart, read by the session-end manifest to tell a resumed session from a repeated end.
+const LAST_START_FILE = 'last-start.json';
 const SAFE_SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
 const TMUX_PANE_PATTERN = /^%\d+$/;
 
