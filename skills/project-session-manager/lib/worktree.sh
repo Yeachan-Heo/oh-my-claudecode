@@ -78,11 +78,17 @@ psm_move_core_keys_to_worktree_config() {
 # Usage: psm_exclude_psm_files <local_repo>
 psm_exclude_psm_files() {
     local local_repo="$1"
-    local common_dir pattern
+    local common_dir exclude pattern
     common_dir="$(cd "$local_repo" && cd "$(git rev-parse --git-common-dir)" && pwd)" || return 1
     mkdir -p "${common_dir}/info" || return 1
+    exclude="${common_dir}/info/exclude"
     for pattern in /.psm/ /.psm-session.json /node_modules; do
-        grep -qxF "$pattern" "${common_dir}/info/exclude" 2>/dev/null || printf '%s\n' "$pattern" >> "${common_dir}/info/exclude" || return 1
+        grep -qxF "$pattern" "$exclude" 2>/dev/null && continue
+        # A last line without its newline would fuse with the pattern: a user's `.env` becomes `.env/.psm/`.
+        if [[ -s "$exclude" ]] && [[ -n "$(tail -c 1 "$exclude")" ]]; then
+            printf '\n' >> "$exclude" || return 1
+        fi
+        printf '%s\n' "$pattern" >> "$exclude" || return 1
     done
     return 0
 }

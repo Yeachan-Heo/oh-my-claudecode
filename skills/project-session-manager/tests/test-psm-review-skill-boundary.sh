@@ -446,6 +446,24 @@ assert_equals "step 4 with PR hooks: pre-commit does not run" "no" "$(exists "${
 assert_equals "step 4 with PR hooks: the worktree config holds core.hooksPath=/dev/null" "/dev/null" "$(git -C "${case_dir}/home/.psm/worktrees/demo/pr-1" config --worktree --get core.hooksPath)"
 
 echo ""
+echo "=== info/exclude: a last line without its newline is not fused with PSM's patterns ==="
+
+case_dir="$(new_case "exclude-no-newline")"
+make_pr_repo "$case_dir"
+printf '.env' > "${case_dir}/local/.git/info/exclude"
+rc=0
+(
+    export HOME="${case_dir}/home"
+    source "${SCRIPT_DIR}/../lib/worktree.sh"
+    psm_exclude_psm_files "${case_dir}/local"
+) > "${case_dir}/out" 2>&1 || rc=$?
+exclude_file="${case_dir}/local/.git/info/exclude"
+assert_equals "exclude without newline: the function succeeds" "0" "$rc"
+assert_equals "exclude without newline: the user's last line stays alone" "yes" "$(grep -qxF '.env' "$exclude_file" && echo yes || echo no)"
+assert_equals "exclude without newline: /.psm/ is a line of its own" "yes" "$(grep -qxF '/.psm/' "$exclude_file" && echo yes || echo no)"
+assert_equals "exclude without newline: /.psm-session.json is a line of its own" "yes" "$(grep -qxF '/.psm-session.json' "$exclude_file" && echo yes || echo no)"
+
+echo ""
 echo "=== bare clone with a linked worktree as local_repo: the keys move to the main worktree's config.worktree ==="
 
 for key in core.bare core.worktree; do
