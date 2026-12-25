@@ -7,6 +7,14 @@ import { evaluateRoleBash, parseRoleBashRoles } from '../../scripts/lib/role-bas
 const ro = (command: string) => evaluateRoleBash(command, 'readonly').ok;
 const vf = (command: string) => evaluateRoleBash(command, 'verify').ok;
 
+describe('brace expansion of a long word', () => {
+  it('decides a word of 100000 unclosed braces in linear time', () => {
+    const started = performance.now();
+    ro(`ls ${'{'.repeat(100_000)}`);
+    expect(performance.now() - started).toBeLessThan(2000);
+  });
+});
+
 describe('readonly profile: commands and pipelines', () => {
   it('lets read-only commands through, also in a pipeline', () => {
     expect(ro('rg foo src | head -20')).toBe(true);

@@ -82,23 +82,23 @@ const commandPathAllowed = (raw) => !raw.includes('/') || /^\/(?:usr\/)?bin\/[^/
 // Options of one command, read as getopt reads them: a forbidden letter anywhere in a cluster or glued to a value counts.
 /** The most words one brace expansion may make: a longer one is refused, since the expansion runs before the command is read. */
 const MAX_BRACE_WORDS = 256;
-/** The first `{...}` of a word whose braces at depth one hold a comma: its start, its end and the commas at depth one; null when none. */
+/**
+ * The first `{...}` of a word whose braces at depth one hold a comma: its start, its end and the commas at depth one; null when none.
+ * One pass with a stack of open braces, so a word of unclosed braces costs linear time.
+ */
 function commaGroup(word) {
-  for (let start = word.indexOf('{'); start !== -1; start = word.indexOf('{', start + 1)) {
-    let depth = 0;
-    const commas = [];
-    for (let i = start; i < word.length; i++) {
-      if (word[i] === '{') depth += 1;
-      else if (word[i] === '}') {
-        depth -= 1;
-        if (depth === 0) {
-          if (commas.length > 0) return { start, end: i, commas };
-          break;
-        }
-      } else if (word[i] === ',' && depth === 1) commas.push(i);
+  const open = [];
+  let first = null;
+  for (let i = 0; i < word.length; i++) {
+    const char = word[i];
+    if (char === '{') open.push({ start: i, commas: [] });
+    else if (char === ',') open.at(-1)?.commas.push(i);
+    else if (char === '}' && open.length > 0) {
+      const group = open.pop();
+      if (group.commas.length > 0 && (first === null || group.start < first.start)) first = { start: group.start, end: i, commas: group.commas };
     }
   }
-  return null;
+  return first;
 }
 
 // The words a brace expansion makes of one word (`{-delete,-print}` is two words, as the shell runs them); `{}` and a group without a
