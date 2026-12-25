@@ -196,7 +196,10 @@ note_user_hud_entry omc-hud-cache.sh 'OMC HUD cached statusLine launcher'
 #   filter <settings> <roots-re> <hook-names-re> <user-hud-re>  print settings.json without OMC hooks and the OMC statusLine
 #   mentions <settings> <text>  exit 0 when a string in settings.json contains text, 1 when none does, 2 when unreadable
 #   status <settings> <text>    print "unused" when the statusLine command does not contain text
-#   claude-md <file>            remove the OMC:START..OMC:END block after backing up to <file>.bak; exit 3 on unpaired markers
+#   claude-md <file>            remove the OMC:START..OMC:END block after backing up; exit 3 on unpaired markers
+#   companion <file>            the same for CLAUDE-omc.md; the file is deleted when only the OMC block was in it
+#   import <file>              remove the exact OMC:IMPORT block (three lines) from CLAUDE.md after backing up
+#   backup <file>               copy the file to a backup name that does not exist yet and print that name
 omc_uninstall_js() {
   cat <<'JS'
 const fs = require('node:fs');
@@ -228,6 +231,27 @@ const backupOf = (target) => {
   }
 };
 
+const BOM = '\uFEFF';
+const OMC_START = '<!-- OMC:START -->';
+const OMC_END = '<!-- OMC:END -->';
+const OMC_IMPORT = ['<!-- OMC:IMPORT:START -->', '@CLAUDE-omc.md', '<!-- OMC:IMPORT:END -->'];
+// Lines of the markdown file without its byte order mark, which writeMarkdown puts back.
+const readMarkdown = () => {
+  const text = fs.readFileSync(file, 'utf8');
+  const bom = text.startsWith(BOM);
+  return { bom, lines: (bom ? text.slice(1) : text).split('\n') };
+};
+const writeMarkdown = (doc) => fs.writeFileSync(file, (doc.bom ? BOM : '') + doc.lines.join('\n'));
+// Removes the single OMC:START..OMC:END block. Returns 'none', 'removed', or 'unpaired'.
+const stripOmcBlock = (doc) => {
+  const bare = doc.lines.map((line) => line.replace(/\r$/, ''));
+  const starts = bare.flatMap((line, index) => (line === OMC_START ? [index] : []));
+  const ends = bare.flatMap((line, index) => (line === OMC_END ? [index] : []));
+  if (starts.length === 0 && ends.length === 0) return 'none';
+  if (starts.length !== 1 || ends.length !== 1 || ends[0] < starts[0]) return 'unpaired';
+  doc.lines = doc.lines.filter((_, index) => index < starts[0] || index > ends[0]);
+  return 'removed';
+};
 if (mode === 'filter') {
   const roots = first;
   const names = second;
@@ -275,24 +299,35 @@ if (mode === 'filter') {
   } catch {
     // An unreadable file keeps the status command in use.
   }
-} else if (mode === 'claude-md') {
-  const START = '<!-- OMC:START -->';
-  const END = '<!-- OMC:END -->';
-  const text = fs.readFileSync(file, 'utf8');
-  const bom = text.startsWith('\uFEFF') ? '\uFEFF' : '';
-  const lines = text.slice(bom.length).split('\n');
-  const bare = lines.map((line) => line.replace(/\r$/, ''));
-  const starts = bare.flatMap((line, index) => (line === START ? [index] : []));
-  const ends = bare.flatMap((line, index) => (line === END ? [index] : []));
-  if (starts.length === 0 && ends.length === 0) {
-    process.stdout.write('CLAUDE.md: no OMC block\n');
-  } else if (starts.length !== 1 || ends.length !== 1 || ends[0] < starts[0]) {
-    process.stdout.write('CLAUDE.md: the OMC markers are unpaired or repeated, so the file was not changed\n');
+} else if (mode === 'claude-md' || mode === 'companion') {
+  const doc = readMarkdown();
+  const result = stripOmcBlock(doc);
+  if (result === 'none') {
+    process.stdout.write(`${file}: no OMC block\n`);
+  } else if (result === 'unpaired') {
+    process.stdout.write(`${file}: the OMC markers are unpaired or repeated, so the file was not changed\n`);
     process.exitCode = 3;
   } else {
     const backup = backupOf(file);
-    fs.writeFileSync(file, bom + lines.filter((_, index) => index < starts[0] || index > ends[0]).join('\n'));
-    process.stdout.write(`CLAUDE.md: removed the OMC block; backup: ${backup}\n`);
+    if (mode === 'companion' && doc.lines.join('').trim() === '') {
+      fs.rmSync(file);
+      process.stdout.write(`${file}: held only the OMC block, so it was removed; backup: ${backup}\n`);
+    } else {
+      writeMarkdown(doc);
+      process.stdout.write(`${file}: removed the OMC block; backup: ${backup}\n`);
+    }
+  }
+} else if (mode === 'import') {
+  const doc = readMarkdown();
+  const lineAt = (index) => doc.lines[index]?.replace(/\r$/, '');
+  const found = doc.lines.flatMap((_, index) => (OMC_IMPORT.every((line, offset) => lineAt(index + offset) === line) ? [index] : []));
+  if (found.length === 0) {
+    process.stdout.write(`${file}: no OMC import\n`);
+  } else {
+    const backup = backupOf(file);
+    doc.lines = doc.lines.filter((_, index) => !found.some((start) => index >= start && index < start + OMC_IMPORT.length));
+    writeMarkdown(doc);
+    process.stdout.write(`${file}: removed the OMC import; backup: ${backup}\n`);
   }
 } else if (mode === 'backup') {
   process.stdout.write(`${backupOf(file)}\n`);
@@ -457,6 +492,24 @@ if [[ -f "$CLAUDE_CONFIG_DIR/CLAUDE.md" && ! -L "$CLAUDE_CONFIG_DIR/CLAUDE.md" ]
   fi
 fi
 
+# CLAUDE-omc.md is the companion of the preserve layout: CLAUDE.md imports it through an OMC:IMPORT block.
+# The companion loses its OMC block and is deleted when nothing else was in it. The import goes only with the companion,
+# so text of your own that stays in CLAUDE-omc.md keeps loading.
+if [[ -f "$CLAUDE_CONFIG_DIR/CLAUDE.md" && ! -L "$CLAUDE_CONFIG_DIR/CLAUDE.md" ]]; then
+  CLAUDE_OMC_MD="$CLAUDE_CONFIG_DIR/CLAUDE-omc.md"
+  if [[ -f "$CLAUDE_OMC_MD" && ! -L "$CLAUDE_OMC_MD" ]]; then
+    echo -e "${BLUE}Removing the OMC block from CLAUDE-omc.md...${NC}"
+    if ! omc_node companion "$CLAUDE_OMC_MD"; then
+      echo "  CLAUDE-omc.md was not changed; delete its OMC block by hand."
+    fi
+  fi
+  if [[ -e "$CLAUDE_OMC_MD" ]]; then
+    echo "  CLAUDE-omc.md is still there (it has text of its own, or it is a link), so the OMC import in CLAUDE.md was kept."
+  elif ! omc_node import "$CLAUDE_CONFIG_DIR/CLAUDE.md"; then
+    echo "  CLAUDE.md was not changed; delete the OMC import block by hand."
+  fi
+fi
+
 # Remove .omc directory if it exists (plans, notepads, drafts)
 if [ -d "$CLAUDE_CONFIG_DIR/../.omc" ] || [ -d ".omc" ]; then
     echo -e "${YELLOW}Note: .omc directory (plans/notepads) was not removed.${NC}"
@@ -468,7 +521,7 @@ echo ""
 echo -e "${GREEN}Uninstallation complete!${NC}"
 echo ""
 echo -e "${YELLOW}Items NOT removed (manual cleanup if desired):${NC}"
-echo "  - CLAUDE.md.bak, if present (backup from before the OMC block was removed): rm $CLAUDE_CONFIG_DIR/CLAUDE.md.bak"
+echo "  - backups written by this uninstall (the backup: lines above, named *.bak or *.bak-<date>): delete them when the originals are not needed"
 if [[ -n "$SETTINGS_BACKUP" ]]; then echo "  - settings.json backup: rm $SETTINGS_BACKUP"; fi
 echo ""
 echo "To verify complete removal, check:"

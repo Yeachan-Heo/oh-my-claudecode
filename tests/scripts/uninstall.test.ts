@@ -284,6 +284,31 @@ describe.skipIf(process.platform !== 'linux')('scripts/uninstall.sh', () => {
   });
 
   describe('settings cleanup', () => {
+    it('removes the OMC import and a CLAUDE-omc.md that holds only the OMC block', () => {
+      const claudeMd = join(config, 'CLAUDE.md');
+      const companion = join(config, 'CLAUDE-omc.md');
+      writeFileSync(claudeMd, 'my notes\n<!-- OMC:IMPORT:START -->\n@CLAUDE-omc.md\n<!-- OMC:IMPORT:END -->\n');
+      writeFileSync(companion, '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
+
+      uninstall();
+
+      expect(readFileSync(claudeMd, 'utf8')).toBe('my notes\n');
+      expect(existsSync(companion)).toBe(false);
+    });
+
+    it('keeps CLAUDE-omc.md and its import when the companion holds text of its own', () => {
+      const claudeMd = join(config, 'CLAUDE.md');
+      const companion = join(config, 'CLAUDE-omc.md');
+      const original = 'my notes\n<!-- OMC:IMPORT:START -->\n@CLAUDE-omc.md\n<!-- OMC:IMPORT:END -->\n';
+      writeFileSync(claudeMd, original);
+      writeFileSync(companion, '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\nmy companion text\n');
+
+      uninstall();
+
+      expect(readFileSync(claudeMd, 'utf8')).toBe(original);
+      expect(readFileSync(companion, 'utf8')).toBe('my companion text\n');
+    });
+
     it('removes OMC hooks from a settings.json that starts with a byte order mark', () => {
       const file = join(config, 'settings.json');
       writeFileSync(file, `\uFEFF${JSON.stringify({
