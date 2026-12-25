@@ -1,12 +1,12 @@
-import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { CONTAINED_FS_REPAIR_COMMAND } from "../graph/runtime/native-contained-fs.js";
+import { spawnSync } from "node:child_process";
+import { containedFsRepairCommand } from "../graph/runtime/native-contained-fs.js";
 
 /**
  * A plugin installed from git has no contained-fs addon on macOS: native/*.node is git-ignored and the marketplace copy
- * carries none. Setup runs the package's postinstall script, the one npm runs, to build it. A failure is reported and never
- * thrown, so setup goes on.
+ * carries none. Setup runs the package's postinstall script with --repair, which builds the addon even in a checkout that
+ * has .git. The addon is checked again after the run. A failure is reported and never thrown, so setup goes on.
  */
 export function ensureContainedFsAddon(
   packageRoot: string,
@@ -17,12 +17,13 @@ export function ensureContainedFsAddon(
   if (platform !== "darwin") return;
   const addon = join(packageRoot, "native", `contained-fs-${platform}-${arch}.node`);
   if (existsSync(addon)) return;
-  const result = spawnSync(process.execPath, [join(packageRoot, "scripts", "postinstall-contained-fs.mjs")], {
+  const script = join(packageRoot, "scripts", "postinstall-contained-fs.mjs");
+  const result = spawnSync(process.execPath, [script, "--repair"], {
     stdio: "inherit",
     timeout: 180_000,
   });
-  if (result.error || result.status !== 0) {
-    const reason = result.error?.message ?? `exit ${result.status}`;
-    log(`contained-fs addon: the build script did not finish (${reason}). Run ${CONTAINED_FS_REPAIR_COMMAND} from ${packageRoot}.`);
-  }
+  if (existsSync(addon)) return;
+  // The postinstall script exits 0 even when the build fails, so a 0 status means the addon was not produced.
+  const reason = result.error?.message ?? (result.status === 0 ? "the build did not produce the addon" : `exit ${result.status}`);
+  log(`contained-fs addon was not built (${reason}). Run \`${containedFsRepairCommand()}\` to retry.`);
 }

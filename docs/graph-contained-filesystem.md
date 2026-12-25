@@ -36,8 +36,8 @@ dependency, runtime compilation, or runtime download is added.
 The graph CI job tests the actual macOS/Linux filesystems and a packed CLI.
 Darwin binaries are not in the git tree, so a plugin installed from the marketplace
 has none. Do not commit generated binaries. On macOS, `omc setup` builds a missing
-addon by running `scripts/postinstall-contained-fs.mjs`, the script npm runs after
-install; when the build fails, that script prints the build command and setup goes on.
+addon by running `scripts/postinstall-contained-fs.mjs --repair`, the script npm runs after
+install. The skill `omc-setup` (step 2.4a) runs the same script on macOS. A failed build prints the repair command with the package's absolute path, and setup goes on. A refused `omc graph run` prints that command too.
 A local Linux build alone does not produce Darwin binaries.
 
 If the native backend is absent or cannot load, graph commands fail before

@@ -7,7 +7,7 @@
  * - linux: skip gracefully (not built by default)
  * - other: skip gracefully
  * 
- * Also skips in development environments (when .git exists).
+ * Also skips in development environments (when .git exists), unless run with --repair (omc setup and the graph refusal use it).
  */
 
 import { existsSync } from 'node:fs';
@@ -19,8 +19,10 @@ import { fileURLToPath } from 'node:url';
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const packageRoot = resolve(scriptDir, '..');
 
-// Skip if we're in development (source repo has .git)
-if (existsSync(resolve(packageRoot, '.git'))) {
+const repair = process.argv.includes('--repair');
+
+// Skip if we're in development (source repo has .git); a repair run builds anyway
+if (!repair && existsSync(resolve(packageRoot, '.git'))) {
   process.exit(0);
 }
 
@@ -48,7 +50,7 @@ if (!existsSync(nativeBinary)) {
   const detail = result.error?.message ?? result.stderr?.toString().trim().split('\n').pop() ?? '';
   console.warn(
     `[oh-my-claude-sisyphus] contained-fs native addon was not built${detail ? ` (${detail})` : ''}. ` +
-    `omc team/graph commands need it: run \`node scripts/build-contained-fs.mjs\` from ${packageRoot} ` +
+    `omc team/graph commands need it: run \`node ${resolve(scriptDir, 'postinstall-contained-fs.mjs')} --repair\` ` +
     '(requires Xcode Command Line Tools and Node headers).',
   );
 }

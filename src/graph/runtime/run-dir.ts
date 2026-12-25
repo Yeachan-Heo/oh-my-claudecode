@@ -21,6 +21,7 @@ import {
   directoryOperations,
   containedFsPlatformSupported,
 } from "./contained-fd.js";
+import { containedFsRepairCommand } from "./native-contained-fs.js";
 
 /** Accepted run ids: shared by run containment, `omc graph gc` and `omc graph status`. */
 export const RUN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
@@ -178,7 +179,7 @@ export function resolveRunDirHandle(
 
   if (!containedFsPlatformSupported(process.platform)) {
     throw new Error(
-      `contained directory-FD traversal is unavailable on ${process.platform}; refusing pathname fallback`,
+      `contained directory-FD traversal is unavailable on ${process.platform}; refusing pathname fallback${process.platform === "darwin" ? `. Repair the addon with ${containedFsRepairCommand()}` : ""}`,
     );
   }
 
