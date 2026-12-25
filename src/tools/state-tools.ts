@@ -1490,7 +1490,10 @@ export const stateWriteTool: ToolDefinition<{
         const result = writeStateFileLockedCreateIf(
           statePath,
           (current) => !sessionId || !current || canClearStateForSession(current, sessionId),
-          () => stateWithMeta,
+          (current) => {
+            writtenState = { ...(current ?? {}), ...omitUndefinedFields(stateWithMeta) };
+            return writtenState;
+          },
         );
         if (result !== 'written') {
           throw new Error(result === 'failed'
