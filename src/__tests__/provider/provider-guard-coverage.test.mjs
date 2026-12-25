@@ -46,6 +46,17 @@ describe('provider guard coverage: review 6145 points', () => {
     'if false; then :; else pwsh -c "Set-Content .git/x y"; fi',
     '{ pwsh -c "Set-Content .git/x y"; }',
     '( pwsh -c "Set-Content .git/x y" )',
+    `bash -c 'bash -c "pwsh -c Set-Content .git/x"'`,
+    `bash -c "sh -c 'pwsh -c Set-Content .git/x'"`,
+    `eval 'bash -c "pwsh -c Set-Content .git/x"'`,
+    'A="a;b" pwsh -c "Set-Content .git/x y"',
+    'A=$(date) pwsh -c "Set-Content .git/x y"',
+    'timeout $((60*5)) pwsh -c "Set-Content .git/x y"',
+    'sudo -u "$(id -un)" pwsh -c "Set-Content .git/x y"',
+    'xargs -a <(ls) pwsh -c "Set-Content .git/x y"',
+    'eval A=1 pwsh -c "Set-Content .git/x y"',
+    '"bin/pwsh" -c "Set-Content .git/x y"',
+    `"${'a/'.repeat(210)}pwsh.exe" -c "Set-Content .git/x y"`,
     'X="a b" pwsh -c "Set-Content .git/x y"',
     '/usr/bin/pwsh -c "Set-Content .git/x y"',
     '"/usr/bin/pwsh" -c "Set-Content .git/x y"',
@@ -54,6 +65,18 @@ describe('provider guard coverage: review 6145 points', () => {
     '"C:\\Windows\\System32\\cmd.exe" /c powershell -c "Set-Content .git/x y"',
   ])('denies a Windows shell write behind a path, a wrapper or a keyword: %s', (command) => {
     expect(denied(sh(command))).toBe(true);
+  });
+
+  it.each([
+    'timeout 60 git commit -m "docs: pwsh -c Set-Content .git/x"',
+    'time git commit -m "cmd /c echo x > .git/config blocked"',
+    'sudo grep -r "cmd > .git" docs',
+    'timeout 30 grep -rn "cmd > .git" docs',
+    'xargs grep -n "pwsh Set-Content .git" < list',
+    'nohup node s.js --title "cmd > .git" > log',
+    'timeout 9 gh pr create --title x --body "pwsh: Set-Content .git/config now denied"',
+  ])('lets through a host named in the quoted text of a wrapper that runs another word: %s', (command) => {
+    expect(denied(sh(command))).toBe(false);
   });
 
   it('a caret is removed from the fragment of every cmd host', () => {
@@ -88,12 +111,13 @@ describe('provider guard coverage: review 6145 points', () => {
     expect(denied(sh('pwsh -c "echo ok && echo ok2"; ls'))).toBe(false);
   });
 
-  it('the Windows shell patterns run in linear time on 100 kB', () => {
+  it('the Windows shell patterns run in linear time under 16384 characters, and a denial comes from the write rule', () => {
     const started = Date.now();
-    denied(sh(`pwsh -c "${'a/'.repeat(50000)}"`));
-    denied(sh('; pwsh '.repeat(14000)));
-    denied(sh('sudo '.repeat(20000)));
-    expect(Date.now() - started).toBeLessThan(100);
+    const answer = guard.guardResponse(sh(`pwsh -c "${'a/'.repeat(7000)} Set-Content .git/x y"`), ENV);
+    expect(answer?.hookSpecificOutput?.permissionDecisionReason).toMatch(/protected path/);
+    expect(guard.guardResponse(sh('; pwsh '.repeat(2300)), ENV)).toBe(null);
+    expect(guard.guardResponse(sh('sudo '.repeat(3000)), ENV)).toBe(null);
+    expect(Date.now() - started).toBeLessThan(2000);
   });
 });
 

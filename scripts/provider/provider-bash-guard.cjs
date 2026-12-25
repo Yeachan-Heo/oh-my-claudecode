@@ -2381,31 +2381,43 @@ function fileReason(input, config = guardConfig(), env = process.env) {
   return null;
 }
 
-// Windows shell hosts (powershell, pwsh, cmd, with an optional .exe and a path) that start a command. A host starts a command in a command position:
-// the start; after ; | & ( { or a line break; after then, do, else, elif, if, while, until or !; after an assignment; after a wrapper (env, sudo,
-// doas, exec, command, nohup, time, timeout, xargs, nice, stdbuf, setsid); or at the start of the text of sh -c or bash -c. The fragment from the
-// host to the first ;, &, | or line break outside quotes (a here-document body included) meets the PowerShell and cmd write rules.
+// Windows shell hosts (powershell, pwsh, cmd, with an optional .exe and a path) that start a command. The fragment from the host to the first ;, &, |
+// or line break outside quotes (a here-document body included) meets the PowerShell and cmd write rules. A host starts a command in a command position:
+// at the start of a segment (after ; & | or a line break, after { followed by a space, after ( or $( ), after an assignment or a keyword of
+// SHELL_WORDS), as the program of a wrapper (env, sudo, doas, exec, command, eval, nohup, time, timeout, xargs, nice, stdbuf, setsid) after the options
+// and values of that wrapper, or at the start of the text that sh -c, bash -c or eval runs. A host inside a quoted text (a message, a file text, an
+// argument) and a host that a wrapper does not run is not in a command position.
 // No regular expression here has two overlapping repetitions: the time grows with the length of the command.
 const WINDOWS_SHELL_NAME = /(?<![\w.$-])(?:powershell|pwsh|cmd)(?:\.exe)?(?![\w-]|\\|\/\w\w)/gi;
 const HOST_PATH_MAX = 400; // the longest path in front of a host name that is read
-// A segment that starts with one of these words runs a later word of the segment as a command.
-const COMMAND_WRAPPER = /^(?:[^\s"']*[\\/])?(?:env|sudo|doas|exec|command|nohup|time|timeout|xargs|nice|stdbuf|setsid)(?=\s|$)/;
-const SEGMENT_LEAD = /\s*(?:(?:then|do|else|elif|if|while|until|!)\s+|[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|[^\s"'])*\s+)/y;
-const SHELL_TEXT_BEFORE = /(?:^|[\s\\/])(?:ba|z|da|k)?sh(?:\s+-\S+)*\s+-\w*c\s*$/;
+const HOST_CUT = /["';|&<>\r\n]/; // what ends a quoted path in front of a host name
+const WORD_CUT = /[\s;|&()"'<>{}`]/; // what ends a plain path in front of a host name
+// The words that run a later word of their segment as a command (a path before the name is allowed). Each one that takes a value for an option is in
+// WRAPPER_VALUE_OPTIONS (env is in ENV_VALUE_OPTIONS); a wrapper with a word before its command (flock, taskset, chrt) is not read here.
+const WRAPPER_NAME = /^(?:[^\s"']*[\\/])?(env|sudo|doas|exec|command|eval|nohup|time|timeout|xargs|nice|stdbuf|setsid)$/;
+const ENV_VALUE_OPTIONS = new Set(['-u', '-C', '-S', '--unset', '--chdir', '--split-string']);
+const HEREDOC_OPERATOR = /<<-?[ \t]*(["']?)([A-Za-z_]\w*)\1/y;
+// The text before a host name that is the text of sh -c or bash -c: the host starts a command. A quote, a parenthesis or a word break may stand before the shell name.
+const SHELL_TEXT_BEFORE = /(?:^|[\s\\/"'(])(?:ba|z|da|k)?sh(?:\s+-\S+)*\s+-\w*c\s*$/;
+// The text before a quote that opens the text of sh -c, bash -c or eval: the quoted text is shell code, and its separators split segments.
+const SHELL_CODE_BEFORE = /(?:^|[\s\\/"'(`;&|])(?:(?:ba|z|da|k)?sh(?:\s+-\S+)*\s+-\w*c|eval)\s*$/;
 
-// The start of the word that names the host at `at`, with the quote that opens the word ('' for none).
-// A path in quotes may hold spaces: "C:\Program Files\PowerShell\7\pwsh.exe".
+// The start of the word that names the host at `at`, with the quote that opens the word ('' for none). `long` marks a path longer than
+// HOST_PATH_MAX: it counts as a host. A path in quotes may hold spaces ("C:\Program Files\PowerShell\7\pwsh.exe"); a relative one ends with / or \.
 function hostWord(command, at) {
   const floor = Math.max(0, at - HOST_PATH_MAX);
   let i = at;
-  while (i > floor && !/["';|&<>\r\n]/.test(command[i - 1])) i--;
+  while (i > floor && !HOST_CUT.test(command[i - 1])) i--;
+  const cut = i > 0 && HOST_CUT.test(command[i - 1]);
   const path = command.slice(i, at);
-  const quote = i > 0 && (command[i - 1] === '"' || command[i - 1] === "'") ? command[i - 1] : '';
-  if (quote && (path === '' || /^(?:[A-Za-z]:|[\\/.~%$]).*[\\/]$/.test(path))) return { start: i - 1, quote };
+  const quote = cut && (command[i - 1] === '"' || command[i - 1] === "'") ? command[i - 1] : '';
+  if (quote && (path === '' || /[\\/]$/.test(path))) return { start: i - 1, quote, long: false };
+  if (!cut && i === floor && floor > 0 && /[\\/]$/.test(path)) return { start: i, quote: '', long: true };
   i = at;
-  while (i > floor && !/[\s;|&()"'<>{}]/.test(command[i - 1])) i--;
+  while (i > floor && !WORD_CUT.test(command[i - 1])) i--;
   const plain = command.slice(i, at);
-  return plain === '' || /[\\/]$/.test(plain) ? { start: i, quote: '' } : null;
+  if (i === floor && floor > 0 && !WORD_CUT.test(command[i - 1]) && /[\\/]$/.test(plain)) return { start: i, quote: '', long: true };
+  return plain === '' || /[\\/]$/.test(plain) ? { start: i, quote: '', long: false } : null;
 }
 
 // The end of the fragment of a host: the first ;, &, | or line break outside quotes. A backslash or a caret escapes a separator.
@@ -2443,40 +2455,220 @@ function fragmentEnd(command, from, quote) {
   return command.length;
 }
 
-function windowsShellFragments(command) {
-  const fragments = [];
-  let last = 0; // end of the last fragment
-  let scanned = 0; // separators before this index are known
-  let segment = 0; // start of the current segment
-  let wrapped = null; // whether the current segment starts with a wrapper; null: not computed
-  for (const host of command.matchAll(WINDOWS_SHELL_NAME)) {
-    if (host.index < last) continue;
-    const word = hostWord(command, host.index);
-    if (!word) continue;
-    for (; scanned < word.start; scanned++) {
-      const c = command[scanned];
-      const continued = (c === '\n' || c === '\r') && (command[scanned - 1] === '\\' || (c === '\n' && command[scanned - 2] === '\\' && command[scanned - 1] === '\r'));
-      if (!continued && (/[;|&(\r\n]/.test(c) || (c === '{' && /\s/.test(command[scanned + 1] || '')))) {
-        segment = scanned + 1;
-        wrapped = null;
+// The reading of a command for its host names: one pass from left to right with a stack of frames. The root; a group ( or $( ); the text of a
+// quote, which no separator splits; the code of a quote that sh -c, bash -c or eval runs, which its separators split. Each frame keeps the state
+// of its segment: start (a host here runs), wrap (a wrapper runs the next word) or other (no host here runs). A comment is no command; the body of
+// a here-document is read as commands, since a shell may run it, but its quotes are text.
+function commandScanner(command) {
+  const frames = [newFrame('root', '', false)];
+  const heredocs = []; // the delimiters of here-documents whose bodies follow
+  let pos = 0;
+  let comment = false; // inside a comment, up to the line break
+  let body = false; // inside the body of a here-document
+  let lineStart = 0;
+
+  function newFrame(kind, closer, esc) {
+    return { kind, closer, esc, state: 'start', wrapper: '', valueNext: false, durationDone: false, redirectTarget: false, tok: -1 };
+  }
+  function startToken(f, i) {
+    if (f.tok < 0) f.tok = i;
+  }
+  function endToken(f, end) {
+    if (f.tok < 0) return;
+    const word = command.slice(f.tok, end);
+    f.tok = -1;
+    classify(f, word);
+  }
+  function separate(f, i) {
+    endToken(f, i);
+    f.state = 'start';
+    f.wrapper = '';
+    f.valueNext = false;
+    f.durationDone = false;
+    f.redirectTarget = false;
+  }
+  // A word of a segment: the program of the segment, or a word before it (an assignment, a keyword, a redirection, a value or an option of a wrapper).
+  function classify(f, word) {
+    if (f.state === 'other') return;
+    if (f.redirectTarget) {
+      f.redirectTarget = false;
+      return;
+    }
+    if (REDIRECTION.test(word)) {
+      f.redirectTarget = REDIRECTION_OPERATOR.test(word);
+      return;
+    }
+    if (f.state === 'start') {
+      const name = WRAPPER_NAME.exec(word);
+      if (name) {
+        f.state = 'wrap';
+        f.wrapper = name[1];
+      } else if (!isAssignment(word) && !SHELL_WORDS.has(word)) f.state = 'other';
+      return;
+    }
+    if (f.valueNext) {
+      f.valueNext = false;
+      return;
+    }
+    if (word.startsWith('-')) {
+      const values = f.wrapper === 'env' ? ENV_VALUE_OPTIONS : (WRAPPER_VALUE_OPTIONS.get(f.wrapper) ?? NO_VALUE_OPTIONS);
+      f.valueNext = optionValueWords(word, values) > 0;
+      return;
+    }
+    if (isAssignment(word)) return;
+    const name = WRAPPER_NAME.exec(word);
+    if (name) {
+      f.wrapper = name[1];
+      f.durationDone = false;
+      return;
+    }
+    if (f.wrapper === 'timeout' && !f.durationDone) {
+      f.durationDone = true;
+      return;
+    }
+    f.state = 'other';
+  }
+  function newline(f, i) {
+    if (body) {
+      if (command.slice(lineStart, i).trim() === heredocs[0]) {
+        heredocs.shift();
+        if (heredocs.length === 0) body = false;
+      }
+    } else if (heredocs.length > 0) body = true;
+    lineStart = i + 1;
+    separate(f, i);
+  }
+  // One character outside a quoted text. In the body of a here-document (raw) quotes, groups, comments and escapes are plain text.
+  function unquoted(f, i, raw) {
+    const c = command[i];
+    const next = command[i + 1];
+    if (!raw) {
+      if (f.kind === 'code' && c === f.closer && c !== '"') {
+        endToken(f, i);
+        frames.pop();
+        return i + 1;
+      }
+      if (c === '\\') {
+        if (next === '\n') return i + 2;
+        if (next === '\r' && command[i + 2] === '\n') return i + 3;
+        startToken(f, i);
+        return next === undefined ? i + 1 : i + 2;
+      }
+      if (f.kind === 'code' && c === f.closer) {
+        endToken(f, i);
+        frames.pop();
+        return i + 1;
+      }
+      if (c === '#' && f.tok < 0) {
+        comment = true;
+        return i + 1;
+      }
+      if (c === '"' || c === "'" || c === '`') {
+        startToken(f, i);
+        if (c === '`') frames.push(newFrame('code', '`', false));
+        else if (c === "'" && command[i - 1] === '$') frames.push(newFrame('text', "'", true));
+        else if (SHELL_CODE_BEFORE.test(command.slice(Math.max(0, i - 200), i))) frames.push(newFrame('code', c, false));
+        else frames.push(newFrame('text', c, c === '"'));
+        return i + 1;
+      }
+      if (c === '(') {
+        startToken(f, i);
+        frames.push(newFrame('group', ')', false));
+        return i + 1;
+      }
+      if (c === ')') {
+        if (f.kind === 'group') frames.pop();
+        else separate(f, i);
+        return i + 1;
+      }
+      if (c === '<' && next === '<' && command[i + 2] !== '<') {
+        HEREDOC_OPERATOR.lastIndex = i;
+        const m = HEREDOC_OPERATOR.exec(command);
+        if (m) {
+          heredocs.push(m[2]);
+          startToken(f, i);
+          return i + m[0].length;
+        }
+      }
+      if ((c === '&' || c === '|') && (command[i - 1] === '>' || command[i - 1] === '<')) {
+        startToken(f, i);
+        return i + 1;
       }
     }
-    let position = SHELL_TEXT_BEFORE.test(command.slice(Math.max(segment, word.start - 200), word.start));
-    if (!position && wrapped === null) {
-      const before = command.slice(segment, word.start);
-      let at = 0;
-      SEGMENT_LEAD.lastIndex = 0;
-      while (SEGMENT_LEAD.test(before)) at = SEGMENT_LEAD.lastIndex;
-      while (at < before.length && /[\s\\]/.test(before[at])) at++;
-      if (at === before.length) position = true;
-      else wrapped = COMMAND_WRAPPER.test(before.slice(at));
+    if (c === ';' || c === '&' || c === '|' || c === '\r') {
+      separate(f, i);
+      return i + 1;
     }
-    if (!position && !wrapped) continue;
-    const nameEnd = host.index + host[0].length;
-    const end = fragmentEnd(command, nameEnd, word.quote && command[nameEnd] === word.quote ? word.quote : '');
-    const fragment = command.slice(host.index, end);
+    if (c === ' ' || c === '\t') {
+      endToken(f, i);
+      return i + 1;
+    }
+    if (c === '{' && /\s/.test(next ?? '')) {
+      separate(f, i);
+      return i + 1;
+    }
+    startToken(f, i);
+    return i + 1;
+  }
+  // One character of a quoted text: an escape (in a double or ANSI quote), its closing quote, or a backtick or $( that starts code inside it.
+  function quoted(f, i) {
+    const c = command[i];
+    if (f.esc && c === '\\') return i + 2;
+    if (c === f.closer) {
+      frames.pop();
+      return i + 1;
+    }
+    if (f.closer === '"' && c === '`') frames.push(newFrame('code', '`', false));
+    else if (f.closer === '"' && c === '(' && command[i - 1] === '$') frames.push(newFrame('group', ')', false));
+    return i + 1;
+  }
+  function step(i) {
+    const c = command[i];
+    if (comment) {
+      if (c !== '\n') return i + 1;
+      comment = false;
+    }
+    const f = frames[frames.length - 1];
+    if (f.kind === 'text') return quoted(f, i);
+    if (c === '\n') {
+      newline(f, i);
+      return i + 1;
+    }
+    return unquoted(f, i, body);
+  }
+  return {
+    // Whether a host name that starts at `q` stands in a command position. Calls come in increasing `q`.
+    commandAt(q) {
+      while (pos < q) pos = step(pos);
+      const f = frames[frames.length - 1];
+      return !comment && f.kind !== 'text' && (f.state === 'start' || f.state === 'wrap');
+    },
+  };
+}
+
+// The fragments of the hosts that start a command (see the note above WINDOWS_SHELL_NAME). A host inside an earlier fragment is part of it.
+function windowsShellFragments(command) {
+  const hosts = [];
+  for (const host of command.matchAll(WINDOWS_SHELL_NAME)) {
+    const word = hostWord(command, host.index);
+    if (word) hosts.push({ index: host.index, nameEnd: host.index + host[0].length, word, position: false });
+  }
+  const scan = commandScanner(command);
+  for (const h of [...hosts].sort((a, b) => a.word.start - b.word.start)) {
+    h.position =
+      h.word.long ||
+      SHELL_TEXT_BEFORE.test(command.slice(Math.max(0, h.word.start - 200), h.word.start)) ||
+      scan.commandAt(h.word.start);
+  }
+  const fragments = [];
+  let last = 0; // end of the last fragment
+  for (const h of hosts) {
+    if (h.index < last || !h.position) continue;
+    const quote = h.word.quote && command[h.nameEnd] === h.word.quote ? h.word.quote : '';
+    const end = fragmentEnd(command, h.nameEnd, quote);
+    const fragment = command.slice(h.index, end);
     last = end;
-    fragments.push({ start: host.index, end, text: /\bcmd(?:\.exe)?(?![\w-])/i.test(fragment) ? fragment.replace(/\^/g, '') : fragment });
+    fragments.push({ start: h.index, end, text: /\bcmd(?:\.exe)?(?![\w-])/i.test(fragment) ? fragment.replace(/\^/g, '') : fragment });
   }
   return fragments;
 }

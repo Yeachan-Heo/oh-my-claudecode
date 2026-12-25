@@ -44,6 +44,34 @@ describe('Windows shell hosts that write to a protected path behind a Bash call'
     'ls | xargs -I{} pwsh -c "Set-Content .git/x y"',
     'cmd /c echo x ^& echo y ^> .git/config',
     'true && ./bin/pwsh.exe -c "Set-Content .git/x y"',
+    `bash -c 'bash -c "pwsh -c Set-Content .git/x"'`,
+    `bash -c "sh -c 'pwsh -c Set-Content .git/x'"`,
+    `eval 'bash -c "pwsh -c Set-Content .git/x"'`,
+    `eval "pwsh -c Set-Content .git/x y"`,
+    `A="a;b" pwsh -c "Set-Content .git/x y"`,
+    `A='x|y' pwsh -c "Set-Content .git/x y"`,
+    `A="(x)" pwsh -c "Set-Content .git/x y"`,
+    `A=$(date) pwsh -c "Set-Content .git/x y"`,
+    `PATH="/x:$(pwd)" pwsh -c "Set-Content .git/x y"`,
+    `timeout $((60*5)) pwsh -c "Set-Content .git/x y"`,
+    `sudo -u "$(id -un)" pwsh -c "Set-Content .git/x y"`,
+    `xargs -a <(ls) pwsh -c "Set-Content .git/x y"`,
+    `eval A=1 pwsh -c "Set-Content .git/x y"`,
+    `"bin/pwsh" -c "Set-Content .git/x y"`,
+    `"tools/pwsh.exe" -c "Set-Content .git/x y"`,
+    `'node_modules/.bin/pwsh' -c "Set-Content .git/x y"`,
+    `"bin\\cmd.exe" /c "echo x > .git/config"`,
+    `"${'a/'.repeat(210)}pwsh.exe" -c "Set-Content .git/x y"`,
+    `${'a/'.repeat(210)}pwsh -c "Set-Content .git/x y"`,
+    `timeout 9 "pwsh" -c "Set-Content .git/x y"`,
+    `! pwsh -c "Set-Content .git/x y"`,
+    `while pwsh -c "Set-Content .git/x y"; do :; done`,
+    `if false; elif true; then pwsh -c "Set-Content .git/x y"; fi`,
+    `nice -1 nice -1 pwsh -c "Set-Content .git/x y"`,
+    `stdbuf -oL pwsh -c "Set-Content .git/x y"`,
+    `doas -u root pwsh -c "Set-Content .git/x y"`,
+    `setsid pwsh -c "Set-Content .git/x y"`,
+    `cmd/c echo x > .git/config`,
   ];
   const no = [
     'pwsh -c Set-Content a; cat .git/config',
@@ -54,6 +82,14 @@ describe('Windows shell hosts that write to a protected path behind a Bash call'
     'cmd-tool .git',
     'node $cmd .git',
     'npm run cmd .git',
+    'timeout 60 git commit -m "docs: pwsh -c Set-Content .git/x"',
+    'time git commit -m "cmd /c echo x > .git/config blocked"',
+    'sudo grep -r "cmd > .git" docs',
+    'timeout 30 grep -rn "cmd > .git" docs',
+    'xargs grep -n "pwsh Set-Content .git" < list',
+    'nohup node s.js --title "cmd > .git" > log',
+    'timeout 9 gh pr create --title x --body "pwsh: Set-Content .git/config now denied"',
+    'timeout 5 git log -- "docs/pwsh.md"',
   ];
 
   it.each(yes)('denies: %s', (command) => {
@@ -64,11 +100,20 @@ describe('Windows shell hosts that write to a protected path behind a Bash call'
     expect(isShellDenied(command)).toBe(false);
   });
 
-  it('answers a chain of 20000 nice and timeout flags in under 2 s', () => {
-    for (const command of ['nice ' + '-1 '.repeat(20000) + 'true', 'timeout ' + '-s '.repeat(20000) + '; true']) {
+  it('answers a chain of 3000 nice and timeout flags in under 2 s, and a denial comes from the write rule, not the length rule', () => {
+    const cases = [
+      { command: 'nice ' + '-1 '.repeat(3000) + 'true', denied: false },
+      { command: 'timeout ' + '-s '.repeat(3000) + '; true', denied: false },
+      { command: 'nice ' + '-1 '.repeat(3000) + 'pwsh -c "Set-Content .git/x y"', denied: true },
+      { command: 'timeout ' + '-s '.repeat(3000) + 'pwsh -c "Set-Content .git/x y"', denied: true },
+    ];
+    for (const { command, denied } of cases) {
+      expect(command.length).toBeLessThan(16384);
       const started = performance.now();
-      shell(command);
+      const answer = shell(command);
       expect(performance.now() - started).toBeLessThan(2000);
+      if (denied) expect(answer?.hookSpecificOutput?.permissionDecisionReason).toMatch(/protected path/);
+      else expect(answer).toBe(null);
     }
   });
 });
