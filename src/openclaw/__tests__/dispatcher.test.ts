@@ -366,45 +366,39 @@ describe("wakeCommandGateway", () => {
     expect(result.error).toContain("Command failed");
   });
 
-  it("passes {{instruction}} to a plain command as an environment variable reference", async () => {
+  // The command string sent to `sh -c`. A plain value is inserted as it is; any other value is
+  // shell-escaped as one word, the same as on origin/dev, so the quoting around the placeholder decides the rest.
+  it.each([
+    ["echo {{instruction}}", "text", "echo text"],
+    ["echo {{instruction}}", "hello world", "echo 'hello world'"],
+    ["mycmd {{instruction}}", "", "mycmd ''"],
+    ["mycmd {{instruction}}", "-x", "mycmd '-x'"],
+    ["mycmd {{instruction}}", "x; touch M", "mycmd 'x; touch M'"],
+    ["mycmd '{{instruction}}'", "text", "mycmd 'text'"],
+    ["mycmd '{{instruction}}'", "hello world", "mycmd ''hello world''"],
+    ["mycmd \"{{instruction}}\"", "x; touch M", "mycmd \"'x; touch M'\""],
+    ["tmux new -d \"mycmd {{instruction}}\"", "text", "tmux new -d \"mycmd text\""],
+    ["tmux new -d \"mycmd {{instruction}}\"", "hello world", "tmux new -d \"mycmd 'hello world'\""],
+    ["tmux send-keys -t s {{instruction}} Enter", "hello world", "tmux send-keys -t s 'hello world' Enter"],
+    ["sh -c \"$(echo \"{{instruction}}\")\"", "text", "sh -c \"$(echo \"text\")\""],
+    ["timeout 5 ssh host \"mycmd {{instruction}}\"", "$(touch M)", "timeout 5 ssh host \"mycmd '$(touch M)'\""],
+    ["curl -d '{\"text\":\"{{instruction}}\"}' http://x", "text", "curl -d '{\"text\":\"text\"}' http://x"],
+    ["echo {{instruction}} | sh", "text", "echo text | sh"],
+  ])("builds %s with value %j as %s", async (template, value, command) => {
     let capturedArgs: string[] = [];
-    let capturedOpts: unknown = {};
     execFileMock.mockImplementation(
-      (_cmd: string, args: string[], opts: unknown, cb: (err: null, result: { stdout: string; stderr: string }) => void) => {
+      (_cmd: string, args: string[], _opts: unknown, cb: (err: null, result: { stdout: string; stderr: string }) => void) => {
         capturedArgs = args;
-        capturedOpts = opts;
         cb(null, { stdout: "", stderr: "" });
       },
     );
     const config: OpenClawCommandGatewayConfig = {
       type: "command",
-      command: "echo {{instruction}}",
+      command: template,
     };
-    const result = await wakeCommandGateway("test", config, { instruction: "hello world" });
+    const result = await wakeCommandGateway("test", config, { instruction: value });
     expect(result.success).toBe(true);
-    // The -c argument to sh holds a reference, not the value; the value is in the env passed to execFile.
-    expect(capturedArgs[1]).toBe('echo "${OPENCLAW_VALUE_instruction}"');
-    expect((capturedOpts as { env: Record<string, string> }).env.OPENCLAW_VALUE_instruction).toBe("hello world");
-  });
-
-  it("shell-escapes {{instruction}} for a command that is not a plain one", async () => {
-    let capturedArgs: string[] = [];
-    let capturedOpts: unknown = {};
-    execFileMock.mockImplementation(
-      (_cmd: string, args: string[], opts: unknown, cb: (err: null, result: { stdout: string; stderr: string }) => void) => {
-        capturedArgs = args;
-        capturedOpts = opts;
-        cb(null, { stdout: "", stderr: "" });
-      },
-    );
-    const config: OpenClawCommandGatewayConfig = {
-      type: "command",
-      command: "notify {{instruction}}",
-    };
-    const result = await wakeCommandGateway("test", config, { instruction: "hello world" });
-    expect(result.success).toBe(true);
-    expect(capturedArgs[1]).toBe("notify 'hello world'");
-    expect((capturedOpts as { env: Record<string, string> }).env.OPENCLAW_VALUE_instruction).toBeUndefined();
+    expect(capturedArgs[1]).toBe(command);
   });
 
   it("leaves unresolved {{variables}} as-is in the command", async () => {
