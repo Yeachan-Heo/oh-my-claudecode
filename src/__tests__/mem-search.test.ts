@@ -86,6 +86,29 @@ function tempDirUnderHome(prefix: string): string {
   return dir;
 }
 
+/**
+ * Runs `fn` with HOME and USERPROFILE at `home` and OMC_STATE_DIR unset, so the default ~/.omc lies inside `home`.
+ * The three variables are restored afterwards.
+ */
+function withHome(home: string, fn: () => void): void {
+  const saved: Record<string, string | undefined> = {
+    HOME: process.env.HOME,
+    USERPROFILE: process.env.USERPROFILE,
+    OMC_STATE_DIR: process.env.OMC_STATE_DIR,
+  };
+  process.env.HOME = home;
+  process.env.USERPROFILE = home;
+  delete process.env.OMC_STATE_DIR;
+  try {
+    fn();
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
 /** The mem tools of an in-process server bound to a directory, as a session receives them. */
 function memTools(workingDirectory: string): Record<string, { handler: ToolHandler }> {
   const server = createServer({ workingDirectory });
@@ -281,6 +304,28 @@ describe('mem tools through the server bound to a directory', () => {
     const tools = memTools(plain);
     expect((await tools.mem_search.handler({ query: 'HOSTWORD' }, {})).content[0].text).toContain('no rows match');
     expect((await tools.mem_search.handler({ query: 'PLAINWORD' }, {})).content[0].text).toContain('PLAINWORD in the plain directory');
+  });
+
+  it('keeps an observation of another session out of the default ~/.omc of a folder outside git', () => {
+    const home = mkdtempSync(join(tmpdir(), 'omc-mem-home-'));
+    createdDirs.push(home);
+    withHome(home, () => {
+      const plain = join(home, 'plain');
+      mkdirSync(plain);
+      writeProjectTranscript(plain, 'plain.jsonl', [JSON.stringify({
+        type: 'user', sessionId: 'sess-own', timestamp: '2026-12-07T08:00:00.000Z', cwd: plain,
+        message: { role: 'user', content: 'OWNWORD in the plain folder' },
+      })]);
+      const store = openMemStore(plain)!;
+      indexMemSources(store, plain);
+      upsert(store, 'observation', 'obs-ref', [
+        { key: 'obsown00001', pos: 1, text: 'OBSWORD of the own session', created: Date.now(), session: 'sess-own' },
+        { key: 'obsforeign1', pos: 1, text: 'OBSWORD of a foreign session', created: Date.now(), session: 'sess-foreign' },
+      ]);
+      expect(getMem(store, plain, 'obsown00001')?.text).toBe('OBSWORD of the own session');
+      expect(getMem(store, plain, 'obsforeign1')).toBeNull();
+      closeStore(store);
+    });
   });
 
   it('lets a linked worktree search the history of its main repository', async () => {
