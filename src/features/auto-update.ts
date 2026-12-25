@@ -12,7 +12,7 @@
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, rmSync } from 'fs';
 import { join, dirname, resolve } from 'path';
-import { execSync, execFileSync } from 'child_process';
+import { execSync, execFileSync, spawnSync, type SpawnSyncOptions } from 'child_process';
 import { TaskTool } from '../hooks/beads-context/types.js';
 import { compareVersions as compareSemver } from '../utils/semver-compare.js';
 import {
@@ -1262,9 +1262,12 @@ async function runPerformUpdate(
         const reconcileTimeoutMs = options?.unattended
           ? UNATTENDED_UPDATE_RECONCILE_TIMEOUT_MS
           : UPDATE_RECONCILE_TIMEOUT_MS;
+        // Unattended runs have no console: their hand-edit warnings go to the silent update log.
+        const reconcileSink = options?.unattended
+          ? (text: string) => silentLog(text, join(getClaudeConfigDir(), '.omc-update.log'))
+          : (text: string) => console.warn(text);
         const reconcileExecOptions = {
           encoding: 'utf-8' as const,
-          stdio: options?.verbose ? 'inherit' as const : 'pipe' as const,
           timeout: reconcileTimeoutMs,
           env: {
             ...process.env,
@@ -1280,19 +1283,17 @@ async function runPerformUpdate(
             // cmd /s strips the first and the last quote of the whole line, so the
             // line is wrapped in one more pair of quotes (same form as spawn-next.ts).
             const commandLine = `"${[omcPath, ...reconcileArgs].map(quoteForCmd).join(' ')}"`;
-            // @types/node omits windowsVerbatimArguments from ExecFileSyncOptions;
-            // execFileSync forwards it to spawnSync at runtime.
             const windowsReconcileOptions = {
               ...reconcileExecOptions,
               windowsHide: true,
               windowsVerbatimArguments: true,
             };
-            execFileSync(comspec, ['/d', '/s', '/c', commandLine], windowsReconcileOptions);
+            runReconcileChild(comspec, ['/d', '/s', '/c', commandLine], windowsReconcileOptions, options?.verbose ?? false, reconcileSink);
           } else {
-            execFileSync(omcPath, reconcileArgs, {
+            runReconcileChild(omcPath, reconcileArgs, {
               ...reconcileExecOptions,
               ...(process.platform === 'win32' ? { windowsHide: true, shell: true } : {}),
-            });
+            }, options?.verbose ?? false, reconcileSink);
           }
         } catch (reconcileError) {
           const timedOut = (reconcileError as NodeJS.ErrnoException)?.code === 'ETIMEDOUT';
@@ -1538,6 +1539,22 @@ function saveSilentUpdateState(state: SilentUpdateState): void {
     mkdirSync(dir, { recursive: true });
   }
   writeFileSync(stateFile, JSON.stringify(state, null, 2));
+}
+
+/**
+ * Runs the update-reconcile child. Non-verbose runs capture its stderr and hand it to `sink`,
+ * so hand-edit warnings printed by the child reach the user or the silent update log.
+ */
+function runReconcileChild(command: string, args: readonly string[], options: SpawnSyncOptions, verbose: boolean, sink: (text: string) => void): void {
+  const result = spawnSync(command, args, {
+    ...options,
+    encoding: 'utf-8',
+    stdio: verbose ? 'inherit' : ['ignore', 'pipe', 'pipe'] as Array<'ignore' | 'pipe'>,
+  });
+  const stderr = typeof result.stderr === 'string' ? result.stderr : '';
+  if (stderr.trim() !== '') sink(stderr.trimEnd());
+  if (result.error) throw result.error;
+  if (result.status !== 0) throw new Error(`Command failed: ${command} ${args.join(' ')}\n${stderr}`.trimEnd());
 }
 
 /**
