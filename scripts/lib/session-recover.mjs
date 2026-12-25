@@ -6,7 +6,7 @@
  * - <omcRoot>/state/sessions/<sid>/recover.json: where the session ran and how it was started.
  */
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync } from 'fs';
 import { execFileSync, spawn } from 'child_process';
 import { randomUUID } from 'crypto';
 import { homedir, hostname, uptime } from 'os';
@@ -294,6 +294,46 @@ function readHost(lookup) {
   } catch {
     return { host: null, unreadable: process.platform === 'win32' };
   }
+}
+
+/** The turn of a session: `started` from its UserPromptSubmit, `ended` from its Stop. A started turn with a gone host was interrupted. */
+export function turnStatePath(omcRoot, sid) {
+  return join(sessionDir(omcRoot, sid), 'turn.json');
+}
+
+/** The state of the session's turn: 'started', 'ended', or null when none is recorded. */
+export function readTurnState(omcRoot, sid) {
+  if (!isSafeSessionId(sid)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(turnStatePath(omcRoot, sid), 'utf8'));
+    return typeof parsed?.state === 'string' ? parsed.state : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Writes the turn state through a temporary file and a rename, so a reader never sees a partial file. Never throws: a failed write leaves the hook as it was. */
+function writeTurnState(omcRoot, sid, state) {
+  if (!recoverEnabled() || !isSafeSessionId(sid)) return;
+  try {
+    mkdirSync(sessionDir(omcRoot, sid), { recursive: true });
+    const path = turnStatePath(omcRoot, sid);
+    const tmp = `${path}.${process.pid}.tmp`;
+    writeFileSync(tmp, `${JSON.stringify({ state, ts: new Date().toISOString() })}\n`, 'utf8');
+    renameSync(tmp, path);
+  } catch {
+    // Advisory: a turn record never blocks a prompt or a stop.
+  }
+}
+
+/** UserPromptSubmit: the turn of this session starts. Off without OMC_RECOVER=1. */
+export function recordTurnStart(omcRoot, sid) {
+  writeTurnState(omcRoot, sid, 'started');
+}
+
+/** Stop: the turn of this session has ended normally. Off without OMC_RECOVER=1. */
+export function recordTurnEnd(omcRoot, sid) {
+  writeTurnState(omcRoot, sid, 'ended');
 }
 
 function writeRecoverRecord(omcRoot, sid, record) {
