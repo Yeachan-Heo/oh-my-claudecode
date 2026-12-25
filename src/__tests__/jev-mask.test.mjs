@@ -152,6 +152,8 @@ describe.each([
       'label words and spaces, masked': (n) => repeat('password: a: ', n),
       'pair names and serialized vertical tabs': (n) => '"a"' + String.raw`\u000b`.repeat(n / 6),
       'pair names and serialized form feeds, masked': (n) => '{"Name":"DB_PASSWORD"' + String.raw`\f`.repeat(n / 2) + ',"Value":"x"}',
+      'a name, a line break and a long run of spaces before a value, masked': (n) => 'token:\n' + ' '.repeat(n) + 'x',
+      'a name, a quoted key header of long words, masked': (n) => 'token:\n"-----BEGIN ' + 'A-'.repeat(n / 2) + 'x',
       'BEGIN and one long word': (n) => '-----BEGIN ' + 'A'.repeat(n),
       'a key of escapes without a separator': (n) => repeat(String.raw`\u0061`, n),
       'words with an escape and no separator': (n) => repeat(String.raw`p\u0061ss `, n),
@@ -284,6 +286,10 @@ describe.each([
   it('keeps what the Authorization, mysql, JWT and KEY= rules mask', () => {
     const cases = [
       ['Authorization: Bearer abcdefghijklmnop1234', 'Authorization: Bearer ***'],
+      ['Authorization: Bot NTA1MjM4NTkz.mfa.AbCdEfGhIjKl', 'Authorization: ***'],
+      ['Authorization: abc123 more words', 'Authorization: *** words'],
+      ['Authorization: Token tokenValueZ9xQ7wE5rT3', 'Authorization: Token ***'],
+      ['Authorization header is required', 'Authorization header is required'],
       ['Proxy-Authorization:   token   xyz', 'Proxy-Authorization:   token   ***'],
       ['authorization:\tbearerXYZ', 'authorization:\tbearer***'],
       ['authorization: basic', 'authorization: ***'],
@@ -874,6 +880,15 @@ describe.each([
     for (const [text, masked] of cases) expect({ text, out: mask(text) }).toEqual({ text, out: masked });
   });
 
+  it('masks a Google API key and the ABIA and ACCA AWS key ids, also when they hold only letters', () => {
+    const cases = [
+      ['key AIza' + 'abcdefghijklmnopqrstuvwxyzABCDEFGHI', 'key AIza***'],
+      ['ABIAIOSFODNN7EXAMPLE', 'ABIA***'],
+      ['ACCAIOSFODNN7EXAMPLE', 'ACCA***'],
+    ];
+    for (const [text, masked] of cases) expect({ text, out: mask(text) }).toEqual({ text, out: masked });
+  });
+
   it('masks a value that only shows once the first value of its field is masked (the second pass reads what the first one made)', () => {
     const cases = [
       ["x-api-key: [}]'= hunter2zz \\u0061", 'x-api-key: *** \\u0061'],
@@ -1353,10 +1368,11 @@ describe('the two copies of maskSecrets', () => {
     };
     expect(chain(shellSource).length).toBeGreaterThan(10);
     expect(chain(shellSource)).toEqual(chain(maskSource));
-    // The private key rule of maskPrivateKeys (jev-mask.mjs) is the first step of the copy, which drops the END line it matched.
+    // The private key rule of maskPrivateKeys (jev-mask.mjs) is the first step of the copy too, and both keep the END line it matched
+    // (`$1***$2`): the same text is in both files, so the copy must contain the whole rule.
     const keyRule = maskSource.slice(maskSource.indexOf('/(-{4,5} ?BEGIN'), maskSource.indexOf("'$1***$2')") + "'$1***$2')".length);
     expect(keyRule.length).toBeGreaterThan(100);
-    expect(shellSource).toContain(keyRule.replace("'$1***$2')", "'$1***')"));
+    expect(shellSource).toContain(keyRule);
   });
 });
 

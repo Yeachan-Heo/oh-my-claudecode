@@ -48,6 +48,18 @@ function listen(): Promise<void> {
   });
 }
 
+// The relay that session start spawns is detached: after the second post it still writes crash-index.json and removes its
+// claim. Done means both signatures carry relayed_at and no claim is left; after that the relay itself writes nothing.
+function relayFinished(): boolean {
+  try {
+    const index = JSON.parse(readFileSync(join(logDir, 'crash-index.json'), 'utf8')) as Record<string, { relayed_at?: string }>;
+    const relayed = Object.values(index).filter((entry) => entry.relayed_at).length;
+    return relayed === 2 && !readdirSync(logDir).some((name) => name.endsWith('.relay-claim'));
+  } catch {
+    return false;
+  }
+}
+
 function env(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
   return {
     OMC_CRASH_LOG: '1',
@@ -68,7 +80,17 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await new Promise<void>((resolve) => server.close(() => resolve()));
-  rmSync(directory, { recursive: true, force: true });
+  // The detached session-start helper of the spawn test may still write under `directory`. rmSync's maxRetries only retries
+  // the final rmdir after one recursive pass, so re-run the whole removal until the helper has exited.
+  const deadline = Date.now() + 8_000;
+  for (;;) {
+    try {
+      rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      return;
+    } catch (error) {
+      if (Date.now() > deadline) throw error;
+    }
+  }
 });
 
 describe('crash relay to Sentry', () => {
@@ -137,7 +159,8 @@ describe('crash relay to Sentry', () => {
       env: { ...process.env, HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: join(home, '.claude'), CLAUDE_PLUGIN_ROOT: join(directory, 'plugin'), ...env() },
     });
     const deadline = Date.now() + 8000;
-    while (received.length < 2 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
+    while (!relayFinished() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(relayFinished()).toBe(true);
     expect(received.length).toBeGreaterThanOrEqual(2);
   });
 

@@ -5,8 +5,8 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { pathToFileURL } from "url";
-// @ts-expect-error the hook helper module has no type declarations
 import { resolveOmcStateRoot } from "../../scripts/lib/state-root.mjs";
+import { coordinatorEventsPath } from "../../scripts/lib/coordinator-events.mjs";
 import { recordSessionPlanId } from "../ultragoal/artifacts.js";
 
 const WORKTREE = process.cwd();
@@ -466,6 +466,36 @@ describe("persistent-mode Stop background wait and context output", () => {
     }
   });
 
+  // The coordinator key makes the Stop hook write turn_completed; OMC_HOME keeps the event log in this test's temp directory.
+  const coordinated = (key: string): Record<string, string> => ({ OMC_COORDINATOR_SESSION_KEY: key, OMC_HOME: path.join(TMP, "omc-home") });
+  function turnCompletedRows(key: string): Array<Record<string, unknown>> {
+    process.env.OMC_HOME = path.join(TMP, "omc-home");
+    let file: string;
+    try { file = coordinatorEventsPath(key); } finally { delete process.env.OMC_HOME; }
+    if (!fs.existsSync(file)) return [];
+    return fs.readFileSync(file, "utf8").trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>).filter((row) => row.type === "turn_completed");
+  }
+
+  it("a Stop released for the session's own background work writes no turn_completed: the turn stays open", async () => {
+    const sid = "wait-coord-bg";
+    const key = "stop-turn-bg";
+    await writeState(sid);
+    const o = json(runHook({ ...WAIT, ...coordinated(key) }, sid, { transcript_path: writeTranscript(sid), background_tasks: [{ id: "bg-1" }] }));
+    expect(o.continue).toBe(true);
+    expect(String(o.systemMessage ?? "")).toMatch(/waits on its own background work/);
+    expect(turnCompletedRows(key)).toEqual([]);
+  });
+
+  it("an ordinary soft release (acknowledged blocked exit) writes exactly one turn_completed", async () => {
+    const sid = "ack-coord";
+    const key = "stop-turn-ack";
+    await writeState(sid);
+    const o = json(runHook({ OMC_JEV_STOP_PROGRESS: "1", ...coordinated(key) }, sid, { transcript_path: writeTranscript(sid), last_assistant_message: "BLOCKED: no access to the production server and its API key" }));
+    expect(o.continue).toBe(true);
+    expect(String(o.systemMessage ?? "")).toMatch(/acknowledged blocked exit/);
+    expect(turnCompletedRows(key)).toEqual([expect.objectContaining({ session_id: sid })]);
+  });
+
   it("emits the continuation as hookSpecificOutput.additionalContext with the context switch on", async () => {
     const sid = "context-on";
     await writeState(sid);
@@ -497,6 +527,48 @@ describe("persistent-mode Stop background wait and context output", () => {
     expect(o.decision).toBe("block");
     expect(o.reason).toBeUndefined();
     expect(String((o.hookSpecificOutput as Record<string, unknown>).additionalContext ?? "")).toMatch(/^\[ULTRAGOAL: BLOCKED\] 7 Stop blocks without progress/);
+  });
+});
+
+describe("persistent-mode Stop finalize gate on the ultragoal release paths", () => {
+  it("a completion claim on the reinforcement-ceiling release is checked by the finalize gate and blocks", async () => {
+    const sid = "finalize-ceiling-release";
+    fs.mkdirSync(path.join(PROJECT, ".claude"), { recursive: true });
+    fs.writeFileSync(path.join(PROJECT, ".claude", "omc.jsonc"), JSON.stringify({ finalize: { commands: [{ name: "unit", run: "true", lane: "unit" }] } }));
+    await writeState(sid, { reinforcement_count: 1, max_reinforcements: 1 });
+    const r = runHook({ OMC_FINALIZE: "1" }, sid, { last_assistant_message: "all done" });
+    expect(r.status).toBe(0);
+    const out = json(r);
+    expect(out.decision).toBe("block");
+    expect(String(out.reason)).toMatch(/\[OMC FINALIZE\]/);
+  });
+
+  it("a finalize block on the step-limit release is the Stop's block, with no Stop released text", async () => {
+    const sid = "finalize-step-limit-block";
+    fs.mkdirSync(path.join(PROJECT, ".claude"), { recursive: true });
+    fs.writeFileSync(path.join(PROJECT, ".claude", "omc.jsonc"), JSON.stringify({ finalize: { commands: [{ name: "unit", run: "true", lane: "unit" }] } }));
+    await writeState(sid, { reinforcement_count: 1, max_reinforcements: 1 });
+    const out = json(runHook({ OMC_FINALIZE: "1", OMC_JEV_STOP_PROGRESS: "1" }, sid, { last_assistant_message: "all done" }));
+    expect(out.decision).toBe("block");
+    expect(String(out.reason)).toMatch(/\[OMC FINALIZE\]/);
+    expect(String(out.reason)).not.toMatch(/Stop released/);
+    const gate = JSON.parse(fs.readFileSync(path.join(await stateRoot(), "state", "sessions", sid, "finalize-gate.json"), "utf8"));
+    expect(gate.blocks).toBe(1);
+  });
+});
+
+describe("persistent-mode Stop finalize gate in a session without ultragoal", () => {
+  it("blocks a completion claim of an armed session and counts the block in finalize-gate.json", async () => {
+    const sid = "finalize-plain-count";
+    fs.mkdirSync(path.join(PROJECT, ".claude"), { recursive: true });
+    fs.writeFileSync(path.join(PROJECT, ".claude", "omc.jsonc"), JSON.stringify({ finalize: { commands: [{ name: "unit", run: "true", lane: "unit" }] } }));
+    const dir = path.join(await stateRoot(), "state", "sessions", sid);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "finalize-required.json"), "{}\n");
+    const out = json(runHook({ OMC_FINALIZE: "1" }, sid, { last_assistant_message: "all done" }));
+    expect(out.decision).toBe("block");
+    expect(String(out.reason)).toMatch(/\[OMC FINALIZE\]/);
+    expect(JSON.parse(fs.readFileSync(path.join(dir, "finalize-gate.json"), "utf8")).blocks).toBe(1);
   });
 });
 
@@ -718,5 +790,114 @@ describe("persistent-mode Stop progress with tool errors", () => {
     expect(String(o.reason ?? "")).toMatch(/\[TOOL ERROR - RETRY REQUIRED\]/);
     expect(String(o.reason ?? "")).toMatch(/test-tool/);
     expect(String(o.reason ?? "")).toMatch(/Connection failed/);
+  });
+});
+
+describe("persistent-mode cadence hint (OMC_CADENCE_HINT=1)", () => {
+  const CADENCE: Record<string, string> = { OMC_CADENCE_HINT: "1" };
+  const READ = { tool: "Read", input: { file_path: "/p/notes.md" } };
+  const GREP = { tool: "Grep", input: { pattern: "todo" } };
+
+  async function writeRalphState(sid: string): Promise<void> {
+    const root = await stateRoot();
+    const dir = path.join(root, "state", "sessions", sid);
+    fs.mkdirSync(dir, { recursive: true });
+    const now = new Date().toISOString();
+    fs.writeFileSync(path.join(dir, "ralph-state.json"), JSON.stringify({ active: true, session_id: sid, project_path: PROJECT, prompt: "write the report", iteration: 1, max_iterations: 100, started_at: now, updated_at: now }));
+  }
+
+  // The transcript of one continuation: its calls, each with a result row stamped now.
+  function writeCallsTranscript(sid: string, calls: Array<{ tool: string; input: Record<string, unknown> }>): string {
+    const rows = calls.flatMap((call, i) => {
+      const id = `${sid}-call-${Date.now()}-${i}`;
+      return [
+        JSON.stringify({ type: "assistant", timestamp: new Date().toISOString(), message: { content: [{ type: "tool_use", id, name: call.tool, input: call.input }] } }),
+        JSON.stringify({ type: "user", timestamp: new Date().toISOString(), message: { content: [{ type: "tool_result", tool_use_id: id, is_error: false, content: "ok" }] } }),
+      ];
+    });
+    const file = path.join(TRANSCRIPTS, sid + ".jsonl");
+    fs.writeFileSync(file, rows.join("\n") + "\n");
+    return file;
+  }
+
+  const cadenceLine = (reason: string): string => reason.split("\n").find((line) => line.startsWith("[CADENCE]")) ?? "";
+
+  it("appends the delivery cadence line to the third thin ralph continuation", async () => {
+    const sid = "cadence-thin";
+    await writeRalphState(sid);
+    const reasons: string[] = [];
+    for (let i = 0; i < 3; i++) {
+      const r = runHook(CADENCE, sid, { transcript_path: writeCallsTranscript(sid, [READ, GREP]) });
+      expect(r.status).toBe(0);
+      const o = json(r);
+      expect(o.decision).toBe("block");
+      reasons.push(String(o.reason ?? ""));
+    }
+    expect(reasons[0]).not.toContain("[CADENCE]");
+    expect(reasons[1]).not.toContain("[CADENCE]");
+    const line = cadenceLine(reasons[2]);
+    expect(line).toMatch(/^\[CADENCE\] 2 continuations without a saved file, test run or checkpoint\. /);
+    expect(line).toContain("(level=delivery)");
+    expect(Buffer.byteLength(line, "utf8")).toBeLessThanOrEqual(230);
+  });
+
+  it("resets the thin count when a continuation saves a new file", async () => {
+    const sid = "cadence-saved";
+    await writeRalphState(sid);
+    const saved = { tool: "Edit", input: { file_path: "/p/cadence-saved.md" } };
+    const events = [[READ], [READ], [saved], [READ], [READ]];
+    const reasons: string[] = [];
+    for (const calls of events) {
+      reasons.push(String(json(runHook(CADENCE, sid, { transcript_path: writeCallsTranscript(sid, calls) })).reason ?? ""));
+    }
+    expect(reasons.slice(0, 4).map((reason) => reason.includes("[CADENCE]"))).toEqual([false, false, false, false]);
+    expect(cadenceLine(reasons[4])).toMatch(/^\[CADENCE\] 2 continuations/);
+  });
+
+  it("writes no cadence state and no line without the switch", async () => {
+    const sid = "cadence-off";
+    await writeRalphState(sid);
+    let last = "";
+    for (let i = 0; i < 3; i++) {
+      last = String(json(runHook({}, sid, { transcript_path: writeCallsTranscript(sid, [READ]) })).reason ?? "");
+    }
+    expect(last).not.toContain("[CADENCE]");
+    const state = JSON.parse(fs.readFileSync(path.join(await stateRoot(), "state", "sessions", sid, "ralph-state.json"), "utf8"));
+    expect("cadence" in state).toBe(false);
+  });
+
+  it("adds the line to the ultragoal stop progress window with both switches on", async () => {
+    const sid = "cadence-ultragoal";
+    await writeState(sid);
+    const scenario = { OMC_JEV_STOP_PROGRESS: "1", OMC_CADENCE_HINT: "1" };
+    let last = "";
+    for (let i = 0; i < 3; i++) {
+      last = String(json(runHook(scenario, sid, { transcript_path: writeCallsTranscript(sid, [READ]) })).reason ?? "");
+    }
+    expect(cadenceLine(last)).toMatch(/^\[CADENCE\] 2 continuations/);
+  });
+
+  it("adds nothing to the ultragoal stop with the cadence switch alone (the window also needs OMC_JEV_STOP_PROGRESS=1)", async () => {
+    const sid = "cadence-ultragoal-alone";
+    await writeState(sid);
+    let last = "";
+    for (let i = 0; i < 3; i++) {
+      last = String(json(runHook(CADENCE, sid, { transcript_path: writeCallsTranscript(sid, [READ]) })).reason ?? "");
+    }
+    expect(last).not.toContain("[CADENCE]");
+  });
+
+  it("holds the cadence line while a tracked subagent runs and says so with a wait note", async () => {
+    const sid = "cadence-subagent";
+    await writeRalphState(sid);
+    const root = await stateRoot();
+    const now = new Date().toISOString();
+    fs.writeFileSync(path.join(root, "state", "sessions", sid, "subagent-tracking-state.json"), JSON.stringify({ agents: [{ agent_id: "a1", agent_type: "executor", status: "running", started_at: now }] }));
+    const o = json(runHook(CADENCE, sid, { transcript_path: writeCallsTranscript(sid, [READ]) }));
+    expect(o.continue).toBe(true);
+    expect(String(o.systemMessage ?? "")).toContain("[WAIT]");
+    expect(JSON.stringify(o)).not.toContain("[CADENCE]");
+    const plain = json(runHook({}, sid, { transcript_path: writeCallsTranscript(sid, [READ]) }));
+    expect(plain.systemMessage).toBeUndefined();
   });
 });
