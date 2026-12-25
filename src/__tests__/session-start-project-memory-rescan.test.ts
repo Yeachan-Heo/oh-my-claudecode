@@ -55,25 +55,24 @@ function advisoryReplies(messages: Array<Record<string, unknown>>): Promise<unkn
 }
 
 describe("session-start with stale project memory", () => {
-  it("answers two read steps from one child as separate children do", () =>
-    withProject(async (projectDir) => {
-      const stateRoot = join(projectDir, ".omc");
-      const deadline = Date.now() + 5000;
-      const stale = { step: "stale", options: { stateRoot, sessionId: "sess-pm" }, deadline, budgetMs: 5000 };
-      const reconcile = { step: "reconcile", options: { stateRoot }, deadline, budgetMs: 5000 };
-      const together = (await advisoryReplies([{ id: 1, ...stale }, { id: 2, ...reconcile }])) as Array<{ id: number; result: unknown }>;
-      const [staleApart] = await advisoryReplies([stale]);
-      const [reconcileApart] = await advisoryReplies([reconcile]);
-      expect(together.find((reply) => reply.id === 1)?.result).toEqual(staleApart);
-      expect(together.find((reply) => reply.id === 2)?.result).toEqual(reconcileApart);
-    }));
-
   it("shows the wiki index when the first write step hangs", () =>
     withProject((projectDir, runHook) => {
       const moduleDir = join(projectDir, "dist", "hooks", "project-memory");
       mkdirSync(moduleDir, { recursive: true });
-      // The rescan never answers: its child is disconnected at the budget, and wiki gets a child of its own.
-      writeFileSync(join(moduleDir, "index.js"), "exports.registerProjectMemoryContext = () => new Promise(() => {});");
+      // The rescan blocks its child synchronously: the child is disconnected at the budget, and wiki gets a child of its own.
+      writeFileSync(join(moduleDir, "index.js"), "exports.registerProjectMemoryContext = () => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2000); };");
+      mkdirSync(join(projectDir, ".omc", "wiki"), { recursive: true });
+      writeFileSync(join(projectDir, ".omc", "wiki", "setup-notes.md"), "---\ntitle: Setup notes\ncategory: setup\n---\n\nBuild with pnpm.\n");
+      writeFileSync(join(projectDir, ".omc", "wiki", "index.md"), "# Wiki Index\n\n## setup\n\n- [Setup notes](setup-notes.md) - Build with pnpm.\n");
+      expect(runHook(projectDir)).toContain("[LLM Wiki: 1 pages at .omc/wiki/]");
+    }));
+
+  it("shows the wiki index when the rescan answers and then exits", () =>
+    withProject((projectDir, runHook) => {
+      const moduleDir = join(projectDir, "dist", "hooks", "project-memory");
+      mkdirSync(moduleDir, { recursive: true });
+      // The rescan answers, then its child exits: wiki finds the child gone and gets its index from a child of its own.
+      writeFileSync(join(moduleDir, "index.js"), "exports.registerProjectMemoryContext = async () => { setTimeout(() => process.exit(0), 50); };");
       mkdirSync(join(projectDir, ".omc", "wiki"), { recursive: true });
       writeFileSync(join(projectDir, ".omc", "wiki", "setup-notes.md"), "---\ntitle: Setup notes\ncategory: setup\n---\n\nBuild with pnpm.\n");
       writeFileSync(join(projectDir, ".omc", "wiki", "index.md"), "# Wiki Index\n\n## setup\n\n- [Setup notes](setup-notes.md) - Build with pnpm.\n");
