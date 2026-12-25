@@ -70,8 +70,8 @@ const DEFAULT_CLONE = ['settings.json', 'CLAUDE.md', 'CLAUDE-omc.md', 'commands'
 const RESERVED_ALIAS_NAMES = new Set(['omc', 'claude', 'node', 'git']);
 
 // Settings keys (env names, in particular) that hold secrets; export removes them. A name ends in one of
-// these words, or has TOKEN, SECRET or PASSWORD as a whole part (AWS_BEARER_TOKEN_BEDROCK). MAX_OUTPUT_TOKENS does not match.
-const SECRET_KEY_PATTERN = /(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|AUTH|HEADERS)$|(?:^|[_-])(?:TOKEN|SECRET|PASSWORD|PASSWD|WEBHOOK|DSN|PAT|COOKIE)(?:[_-]|$)/i;
+// these words after `_` or `-` (MONKEY does not match KEY), or has TOKEN, SECRET or PASSWORD as a whole part (AWS_BEARER_TOKEN_BEDROCK). MAX_OUTPUT_TOKENS does not match.
+const SECRET_KEY_PATTERN = /(?:^|[_-])(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|AUTH|HEADERS)$|(?:^|[_-])(?:TOKEN|SECRET|PASSWORD|PASSWD|WEBHOOK|DSN|PAT|COOKIE)(?:[_-]|$)/i;
 
 // Temp files of OMC's atomic writes are `.<file>.tmp.<uuid>` (src/lib/atomic-write.ts, scripts/lib/atomic-write.mjs).
 // `..credentials.json.tmp.<uuid>` and `.settings.json.tmp.<uuid>` hold the same secrets as their originals, and the
@@ -325,56 +325,81 @@ function listProfiles(root: string): string[] {
     .sort();
 }
 
+// Shell expansions ($VAR, ${VAR}, $(...), `...`) are resolved when the hook runs, so their text is not a secret.
+const SHELL_EXPANSION = /\$\{[^}]*\}|\$\([^)]*\)|\$[A-Za-z_][A-Za-z0-9_]*|\$[0-9@*#?!$-]|`[^`]*`/g;
+// The value after `Authorization:` or `Bearer`, with an optional scheme word; group 2 is the value.
+const AUTHORIZATION_VALUE = /\b(?:authorization\s*:\s*|bearer\s+)(?:(?:bearer|basic|token)\s+)?(["']?)((?:\$\([^)]*\)|[^"'\s;&|])*)/gi;
+// `NAME=value` where NAME starts a word, so `--sort-key=name` and `--pat=*.ts` are not assignments.
+const ASSIGNMENT = /(?:^|[\s;&|(])([A-Za-z_][A-Za-z0-9_]*)=((?:\$\([^)]*\)|[^\s;&|])*)/g;
+
+/** True when `value` has text outside shell expansions and quotes, so it is a literal credential. */
+function hasLiteralText(value: string): boolean {
+  return value.replace(SHELL_EXPANSION, '').replace(/["'\s]/g, '').length > 0;
+}
+
 /**
- * True for a hook command that carries a credential: an authorization header, a bearer token, or an assignment to a
- * variable whose name matches SECRET_KEY_PATTERN.
+ * True for a hook command that carries a literal credential: an Authorization header or Bearer value, or an assignment
+ * to a variable whose name matches SECRET_KEY_PATTERN. A value that comes only from a shell expansion is not a credential.
  */
 function hasSecretInCommand(command: string): boolean {
-  if (/authorization\s*:|\bbearer\s+\S/i.test(command)) return true;
-  for (const match of command.matchAll(/([A-Za-z_][A-Za-z0-9_]*)=/g)) {
-    if (SECRET_KEY_PATTERN.test(match[1])) return true;
+  for (const match of command.matchAll(AUTHORIZATION_VALUE)) {
+    if (hasLiteralText(match[2])) return true;
+  }
+  for (const match of command.matchAll(ASSIGNMENT)) {
+    if (SECRET_KEY_PATTERN.test(match[1]) && hasLiteralText(match[2])) return true;
   }
   return false;
 }
 
 /**
- * Drops the hook entries whose command carries a credential. Only the whole entry can be removed safely: the command
- * text is not parsed to find the part that is secret.
+ * Drops the hook entries whose command carries a literal credential and adds one line per removed hook to `removed`,
+ * without the command text. Only the whole entry can be removed safely: the command is not parsed to find the secret part.
  */
-function redactHookCommands(settings: Record<string, unknown>): void {
+function redactHookCommands(settings: Record<string, unknown>, removed: string[]): void {
   const hooks = settings.hooks;
   if (!isJsonObject(hooks)) return;
-  for (const groups of Object.values(hooks)) {
+  for (const [event, groups] of Object.entries(hooks)) {
     if (!Array.isArray(groups)) continue;
     for (const group of groups) {
       if (!isJsonObject(group) || !Array.isArray(group.hooks)) continue;
-      group.hooks = group.hooks.filter(
-        (hook: unknown) => !(isJsonObject(hook) && typeof hook.command === 'string' && hasSecretInCommand(hook.command)),
-      );
+      group.hooks = group.hooks.filter((hook: unknown) => {
+        if (!isJsonObject(hook) || typeof hook.command !== 'string' || !hasSecretInCommand(hook.command)) return true;
+        const matcher = typeof group.matcher === 'string' ? ` matcher ${group.matcher}` : '';
+        removed.push(`hook ${event}${matcher}`);
+        return false;
+      });
     }
   }
 }
 
 /**
- * Removes secret env values and apiKeyHelper from a staged settings file. A file
- * that is not a JSON object cannot be checked, so it is left out of the archive.
+ * Removes secret env values, apiKeyHelper and hooks that carry a literal credential from a staged settings file. A file
+ * that is not a JSON object cannot be checked, so it is left out of the archive. Returns one line per removal, without values.
  */
-function redactSettings(file: string): void {
-  if (!existsSync(file)) return;
+function redactSettings(file: string): string[] {
+  if (!existsSync(file)) return [];
   const settings = readSettingsObject(file);
   if (!settings) {
     rmSync(file, { force: true });
-    return;
+    return ['file is not a JSON object; left out'];
   }
-  delete settings.apiKeyHelper;
-  redactHookCommands(settings);
+  const removed: string[] = [];
+  if ('apiKeyHelper' in settings) {
+    delete settings.apiKeyHelper;
+    removed.push('apiKeyHelper');
+  }
+  redactHookCommands(settings, removed);
   const env = settings.env;
   if (isJsonObject(env)) {
     for (const key of Object.keys(env)) {
-      if (SECRET_KEY_PATTERN.test(key) || hasCredentials(key, env[key])) delete env[key];
+      if (SECRET_KEY_PATTERN.test(key) || hasCredentials(key, env[key])) {
+        delete env[key];
+        removed.push(`env ${key}`);
+      }
     }
   }
   writeFileSync(file, `${JSON.stringify(settings, null, 2)}\n`);
+  return removed;
 }
 
 /**
@@ -410,7 +435,9 @@ function exportProfile(root: string, name: string, file: string): void {
   withTempDir(root, 'export', (tmp) => {
     cloneProfile(source, join(tmp, name), { all: true, plugins: true });
     for (const settings of ['settings.json', 'settings.local.json']) {
-      redactSettings(join(tmp, name, settings));
+      for (const item of redactSettings(join(tmp, name, settings))) {
+        console.log(chalk.yellow(`Removed from ${settings}: ${item}`));
+      }
     }
     execFileSync(tarBinary(), ['-czf', resolve(file), '-C', tmp, name]);
   });

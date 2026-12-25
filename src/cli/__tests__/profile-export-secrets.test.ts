@@ -5,45 +5,64 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { profileCommand } from '../commands/profile.js';
 
+let work: string;
+let savedRoot: string | undefined;
+
+beforeEach(() => {
+  work = mkdtempSync(join(tmpdir(), 's5964-n2-profile-'));
+  savedRoot = process.env.OMC_PROFILES_DIR;
+  process.env.OMC_PROFILES_DIR = join(work, 'profiles');
+});
+
+afterEach(() => {
+  if (savedRoot === undefined) delete process.env.OMC_PROFILES_DIR;
+  else process.env.OMC_PROFILES_DIR = savedRoot;
+  rmSync(work, { recursive: true, force: true });
+});
+
+/** Exports profile "alpha" whose settings.json holds `settings`; returns the settings.json text from the archive. */
+async function exportSettings(settings: unknown): Promise<string> {
+  const profile = join(work, 'profiles', 'alpha');
+  mkdirSync(profile, { recursive: true });
+  writeFileSync(join(profile, 'settings.json'), JSON.stringify(settings));
+  const archive = join(work, 'alpha.tgz');
+
+  await profileCommand({ runSetup: () => 0 }).parseAsync(['export', 'alpha', archive], { from: 'user' });
+
+  const unpacked = join(work, 'unpacked');
+  mkdirSync(unpacked);
+  execFileSync('tar', ['-xzf', archive, '-C', unpacked]);
+  return readFileSync(join(unpacked, 'alpha', 'settings.json'), 'utf8');
+}
+
+/** One PreToolUse hook group with `command`, plus a second, innocent hook in the same group. */
+function hookSettings(command: string): unknown {
+  return {
+    hooks: {
+      PreToolUse: [
+        {
+          matcher: 'Bash',
+          hooks: [
+            { type: 'command', command },
+            { type: 'command', command: './format.sh' },
+          ],
+        },
+      ],
+    },
+  };
+}
+
 describe('omc profile export drops webhook, DSN, PAT and cookie env values', () => {
-  let work: string;
-  let savedRoot: string | undefined;
-
-  beforeEach(() => {
-    work = mkdtempSync(join(tmpdir(), 's5964-n2-profile-'));
-    savedRoot = process.env.OMC_PROFILES_DIR;
-    process.env.OMC_PROFILES_DIR = join(work, 'profiles');
-  });
-
-  afterEach(() => {
-    if (savedRoot === undefined) delete process.env.OMC_PROFILES_DIR;
-    else process.env.OMC_PROFILES_DIR = savedRoot;
-    rmSync(work, { recursive: true, force: true });
-  });
-
   it.each([
     ['SLACK_WEBHOOK_URL', 'https://hooks.example/services/T000/B000/SECRET-WEBHOOK-VALUE'],
     ['SENTRY_DSN', 'https://pub-key@o1.ingest.example/1'],
     ['GITHUB_PAT', 'ghp_SECRET-PAT-VALUE'],
     ['SESSION_COOKIE', 'COOKIE-SECRET-VALUE'],
   ])('removes %s with its value from the exported settings.json', async (key, value) => {
-    const profile = join(work, 'profiles', 'alpha');
-    mkdirSync(profile, { recursive: true });
-    writeFileSync(
-      join(profile, 'settings.json'),
-      JSON.stringify({ env: { [key]: value, MAX_OUTPUT_TOKENS: '4000' } }),
-    );
-    const archive = join(work, 'alpha.tgz');
-
-    await profileCommand({ runSetup: () => 0 }).parseAsync(['export', 'alpha', archive], { from: 'user' });
-
-    const unpacked = join(work, 'unpacked');
-    mkdirSync(unpacked);
-    execFileSync('tar', ['-xzf', archive, '-C', unpacked]);
-    const settings = readFileSync(join(unpacked, 'alpha', 'settings.json'), 'utf8');
+    const settings = await exportSettings({ env: { [key]: value, MAX_OUTPUT_TOKENS: '4000' } });
     expect(settings).not.toContain(value);
     expect(settings).not.toContain(key);
     // Control: a non-secret env value survives the export.
@@ -52,21 +71,6 @@ describe('omc profile export drops webhook, DSN, PAT and cookie env values', () 
 });
 
 describe('omc profile export drops secrets from hook commands', () => {
-  let work: string;
-  let savedRoot: string | undefined;
-
-  beforeEach(() => {
-    work = mkdtempSync(join(tmpdir(), 's5964-n2-profile-hooks-'));
-    savedRoot = process.env.OMC_PROFILES_DIR;
-    process.env.OMC_PROFILES_DIR = join(work, 'profiles');
-  });
-
-  afterEach(() => {
-    if (savedRoot === undefined) delete process.env.OMC_PROFILES_DIR;
-    else process.env.OMC_PROFILES_DIR = savedRoot;
-    rmSync(work, { recursive: true, force: true });
-  });
-
   it.each([
     [
       'bearer token in a curl header',
@@ -78,21 +82,43 @@ describe('omc profile export drops secrets from hook commands', () => {
       'SLACK_WEBHOOK_URL=https://hooks.example/services/HOOK-SECRET-WEBHOOK-VALUE ./notify.sh',
       'HOOK-SECRET-WEBHOOK-VALUE',
     ],
-  ])('removes the secret of a hook command (%s) from the exported settings.json', async (_label, command, secret) => {
-    const profile = join(work, 'profiles', 'alpha');
-    mkdirSync(profile, { recursive: true });
-    writeFileSync(
-      join(profile, 'settings.json'),
-      JSON.stringify({ hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command }] }] } }),
-    );
-    const archive = join(work, 'alpha.tgz');
-
-    await profileCommand({ runSetup: () => 0 }).parseAsync(['export', 'alpha', archive], { from: 'user' });
-
-    const unpacked = join(work, 'unpacked');
-    mkdirSync(unpacked);
-    execFileSync('tar', ['-xzf', archive, '-C', unpacked]);
-    const settings = readFileSync(join(unpacked, 'alpha', 'settings.json'), 'utf8');
+  ])('removes the secret of a hook command (%s) and keeps the innocent hook', async (_label, command, secret) => {
+    const settings = await exportSettings(hookSettings(command));
     expect(settings).not.toContain(secret);
+    // Control: the second hook of the same group has no secret and survives.
+    expect(settings).toContain('./format.sh');
+  });
+
+  it('reports the removed hook by event and matcher, without its command text', async () => {
+    const secret = 'HOOK-SECRET-REPORT-VALUE';
+    const command = `SLACK_WEBHOOK_URL=https://hooks.example/services/${secret} ./notify.sh`;
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      await exportSettings(hookSettings(command));
+    } finally {
+      log.mockRestore();
+    }
+    const printed = log.mock.calls.map((args) => args.join(' ')).join('\n');
+    expect(printed).toContain('hook PreToolUse matcher Bash');
+    expect(printed).not.toContain(secret);
+  });
+});
+
+describe('omc profile export keeps hooks without a literal secret', () => {
+  it.each([
+    ['flag names that end in key', './lint.sh --sort-key=name --cache-key=x'],
+    ['glob argument', './scan.sh --pat=*.ts'],
+    ['variable whose name contains KEY inside a word', 'MONKEY=1 ./notify.sh'],
+    [
+      'authorization header from a shell variable',
+      'curl -sS -H "Authorization: Bearer $GH_TOKEN" https://hooks.example/notify',
+    ],
+    ['token assigned from a command substitution', 'SLACK_TOKEN=$(cat ~/.slack-token) ./notify.sh'],
+    ['token assigned from a braced variable', 'SLACK_TOKEN=${SLACK_TOKEN} ./notify.sh'],
+  ])('keeps the hook (%s)', async (_label, command) => {
+    const settings = JSON.parse(await exportSettings(hookSettings(command))) as {
+      hooks: { PreToolUse: Array<{ hooks: Array<{ command: string }> }> };
+    };
+    expect(settings.hooks.PreToolUse[0].hooks.map((hook) => hook.command)).toContain(command);
   });
 });
