@@ -242,6 +242,7 @@ import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
 import { parseHudWatchInterval, runHudWatchLoop } from './hud-watch.js';
 import { integerOption } from './utils/integer-option.js';
+import { removedCommand } from './removed-command.js';
 import { resetStarReminderCheck } from '../../scripts/lib/star-reminder.mjs';
 import { isTelemetryEnabled } from '../../scripts/lib/update-telemetry.mjs';
 import { migrateCommand } from './commands/migrate.js';
@@ -1501,6 +1502,11 @@ Note:
       process.exitCode = 1;
     }
   });
+
+// Teleport still works in this release. Its notice goes to stderr only, so --json and list output stay unchanged.
+teleportCmd.hook('preAction', () => {
+  console.error("omc teleport is removed in the next major release. Use `claude --worktree \"#123\"` or `claude --worktree <name>` instead.");
+});
 
 teleportCmd
   .command('list')
