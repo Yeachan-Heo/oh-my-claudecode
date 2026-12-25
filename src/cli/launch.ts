@@ -379,7 +379,7 @@ function refreshRuntimeClaudeJson(
   runtimeClaudeJsonPath: string,
   sourceClaudeJson = readJsonObject(getClaudeJsonPathForConfigDir(baseConfigDir)),
   mcpServersSourceJson = readJsonObject(getClaudeMcpConfigPath(baseConfigDir)),
-  previousMcpServerNames: readonly string[] = [],
+  previousMcpServerNames: readonly string[] | null = [],
 ): void {
   if (!sourceClaudeJson && !mcpServersSourceJson) return;
 
@@ -425,7 +425,7 @@ function refreshRuntimeClaudeJson(
     // the base dropped since the last start is removed rather than kept from the runtime copy.
     const runtimeMcpServers = isJsonObject(runtimeClaudeJson.mcpServers) ? runtimeClaudeJson.mcpServers : {};
     const sessionMcpServers = Object.fromEntries(
-      Object.entries(runtimeMcpServers).filter(([name]) => !previousMcpServerNames.includes(name)),
+      Object.entries(runtimeMcpServers).filter(([name]) => previousMcpServerNames !== null && !previousMcpServerNames.includes(name)),
     );
     runtimeClaudeJson.mcpServers = { ...sessionMcpServers, ...sourceMcpServers };
     changed = true;
@@ -762,9 +762,14 @@ export function prepareOmcLaunchConfigDir(baseConfigDir = getClaudeConfigDir()):
     const previousProfile = readJsonObject(join(runtimeConfigDir, '.omc-launch-profile.json'));
     const previousFileHashes = previousProfile?.mirroredFileSha256;
     const storedMcpNames = previousProfile?.sourceMcpServerNames;
-    const previousMcpServerNames = Array.isArray(storedMcpNames)
-      ? storedMcpNames.filter((name): name is string => typeof name === 'string')
-      : [];
+    // A profile written before sourceMcpServerNames existed does not record the base servers. Then null tells the
+    // refresh that the base map replaces every runtime server, instead of the runtime servers counting as session servers.
+    let previousMcpServerNames: string[] | null = [];
+    if (Array.isArray(storedMcpNames)) {
+      previousMcpServerNames = storedMcpNames.filter((name): name is string => typeof name === 'string');
+    } else if (previousProfile) {
+      previousMcpServerNames = null;
+    }
     const mcpServersSourceJson = mcpServersSourcePath === sourceClaudeJsonPath
       ? sourceClaudeJson
       : readJsonObject(mcpServersSourcePath);

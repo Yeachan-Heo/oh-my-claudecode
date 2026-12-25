@@ -247,6 +247,23 @@ describe('omc launch keeps the session state written into the runtime config dir
     }
   });
 
+  it('a profile written before sourceMcpServerNames existed takes the base server map over its runtime servers', () => {
+    const profileDir = makeProfileDir({ mcpServers: { base: { command: 'base-mcp' } } });
+    const runtimeDir = prepareOmcLaunchConfigDir(profileDir);
+    const runtimeJson = readJson(join(runtimeDir, '.claude.json'));
+    runtimeJson.mcpServers.session = { command: 'session-mcp' };
+    runtimeJson.mcpServers.gone = { command: 'gone-mcp' };
+    writeFileSync(join(runtimeDir, '.claude.json'), JSON.stringify(runtimeJson));
+    const profilePath = join(runtimeDir, '.omc-launch-profile.json');
+    const oldProfile = readJson(profilePath);
+    delete oldProfile.sourceMcpServerNames;
+    writeFileSync(profilePath, JSON.stringify(oldProfile));
+
+    const rebuiltDir = prepareOmcLaunchConfigDir(profileDir);
+
+    expect(readJson(join(rebuiltDir, '.claude.json')).mcpServers).toEqual({ base: { command: 'base-mcp' } });
+  });
+
   it('an MCP server removed from the base config does not come back on relaunch', () => {
     const profileDir = makeProfileDir({ mcpServers: { base: { command: 'base-mcp' }, gone: { command: 'gone-mcp' } } });
     prepareOmcLaunchConfigDir(profileDir);
