@@ -2588,13 +2588,50 @@ describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', ()
   it('copies the work tree that git worktree remove --force deletes, not the directory it runs in', async () => {
     const repo = dirtyRepo();
     const wt = join(repo, 'wt');
+    writeFileSync(join(repo, '.gitignore'), 'ignored.log\n.env\nnode_modules/\n');
+    git(repo, ['add', '.gitignore']);
+    git(repo, ['commit', '-q', '-m', 'ignore']);
     git(repo, ['worktree', 'add', '-q', '-b', 'side', wt]);
     writeFileSync(join(wt, 'unsaved.txt'), 'only in the worktree\n');
+    writeFileSync(join(wt, 'ignored.log'), 'ignored\n');
 
     const result = await runHook(`git worktree remove --force ${wt}`, { OMC_GIT_GUARDRAILS: '0', ...preserve }, repo);
 
     expect(result.code).toBe(0);
     expect(JSON.stringify(manifestOf(repo))).toContain('unsaved.txt');
+    expect(JSON.stringify(manifestOf(repo))).toContain('ignored.log');
+  });
+
+  it('skips the ignored dependency directories of a removed worktree, copies its other ignored files and nested repositories', async () => {
+    const repo = dirtyRepo();
+    const wt = join(repo, 'wt');
+    writeFileSync(join(repo, '.gitignore'), '.env\nnode_modules/\n');
+    git(repo, ['add', '.gitignore']);
+    git(repo, ['commit', '-q', '-m', 'ignore']);
+    git(repo, ['worktree', 'add', '-q', '-b', 'side', wt]);
+    writeFileSync(join(wt, '.env'), 'SECRET=1\n');
+    mkdirSync(join(wt, 'node_modules'));
+    writeFileSync(join(wt, 'node_modules', 'pkg.js'), 'module.exports = 1;\n');
+    git(wt, ['init', '-q', 'sub']);
+    writeFileSync(join(wt, 'sub', 'unsaved.txt'), 'nested\n');
+
+    const result = await runHook(`git worktree remove --force ${wt}`, { OMC_GIT_GUARDRAILS: '0', OMC_PRESERVE_DIRTY: 'require' }, repo);
+
+    expect(result.code).toBe(0);
+    const [name] = snapshots(repo);
+    const snapshotDir = join(repo, '.git', 'omc-preserve', name);
+    expect(JSON.parse(readFileSync(join(snapshotDir, 'manifest.json'), 'utf8')).skipped).toEqual(['node_modules']);
+    expect(existsSync(join(snapshotDir, 'untracked', '.env'))).toBe(true);
+    expect(existsSync(join(snapshotDir, 'untracked', 'sub', 'unsaved.txt'))).toBe(true);
+    expect(existsSync(join(snapshotDir, 'untracked', 'node_modules'))).toBe(false);
+  });
+
+  it('refuses under require a reset fed to bash beside an oversized echo', async () => {
+    const repo = dirtyRepo();
+    const big = 'x'.repeat(70000);
+    const result = await runHook("printf 'echo " + big + "\\ngit -C OTHER reset --hard\\n' | bash; git reset --hard", { OMC_GIT_GUARDRAILS: '0', OMC_PRESERVE_DIRTY: 'require' }, repo);
+
+    expect(result.code).toBe(2);
   });
 
   it('refuses git branch -f only for a branch that exists, and snapshots the tip it overwrites', async () => {

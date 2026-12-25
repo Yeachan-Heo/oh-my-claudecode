@@ -145,7 +145,7 @@ function newestManifest(commonDir) {
   return null;
 }
 
-function outcome({ dirty, path = null, stashRef = null, reasons = [], deduplicated = false }) {
+function outcome({ dirty, path = null, stashRef = null, reasons = [], deduplicated = false, skipped = [] }) {
   const incompleteReasons = [...new Set(reasons)];
   return {
     dirty,
@@ -154,6 +154,7 @@ function outcome({ dirty, path = null, stashRef = null, reasons = [], deduplicat
     snapshotComplete: incompleteReasons.length === 0,
     incompleteReasons,
     deduplicated,
+    skipped,
   };
 }
 
@@ -163,6 +164,7 @@ function makeContext({ budgetMs, maxBytes }) {
     maxBytes,
     bytes: 0,
     reasons: new Set(),
+    skip: new Set(),
     overBudget: () => Date.now() > deadline,
   };
   return ctx;
@@ -192,7 +194,10 @@ function walkInto(root, rel, out, ctx) {
       out.push({ path: rel, type: 'other', reason: 'unreadable' });
       return;
     }
-    for (const child of children) walkInto(root, rel === '' ? child : `${rel}/${child}`, out, ctx);
+    for (const child of children) {
+      const childRel = rel === '' ? child : `${rel}/${child}`;
+      if (!ctx.skip.has(childRel)) walkInto(root, childRel, out, ctx);
+    }
     return;
   }
   if (stat.isSymbolicLink()) {
@@ -316,13 +321,27 @@ function untrackedPaths(dir) {
     .filter((path) => path !== '' && path !== '.omc' && !path.startsWith('.omc/'));
 }
 
-function preserveGit({ dir, commonDir, cleanArgs, targetUncertain, options }) {
+// The ignored directories whose last name is in names, as paths relative to the root. git lists an ignored directory once, with a trailing slash.
+function ignoredDirsNamed(dir, names) {
+  return runGit(dir, ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z'])
+    .toString('utf8')
+    .split('\0')
+    .filter((path) => path.endsWith('/'))
+    .map((path) => path.slice(0, -1))
+    .filter((path) => names.includes(path.slice(path.lastIndexOf('/') + 1)))
+    .sort();
+}
+
+function preserveGit({ dir, commonDir, cleanArgs, skipIgnoredDirs, targetUncertain, options }) {
   const ctx = makeContext(options);
+  const skipped = skipIgnoredDirs ? ignoredDirsNamed(dir, skipIgnoredDirs) : [];
+  ctx.skip = new Set(skipped);
+  const underSkipped = (path) => skipped.some((skip) => path === skip || path.startsWith(`${skip}/`));
   const status = runGit(dir, ['status', '--porcelain', '-z', '--untracked-files=all', '--', '.', ':(exclude).omc']);
   const removable = cleanArgs ? cleanPaths(dir, cleanArgs) : [];
-  const listed = cleanArgs ? removable : untrackedPaths(dir);
+  const listed = (cleanArgs ? removable : untrackedPaths(dir)).filter((path) => !underSkipped(path));
   if (status.length === 0 && listed.length === 0) {
-    return outcome({ dirty: false, reasons: targetUncertain ? ['target-unknown'] : [] });
+    return outcome({ dirty: false, reasons: targetUncertain ? ['target-unknown'] : [], skipped });
   }
   if (targetUncertain) ctx.reasons.add('target-unknown');
 
@@ -352,6 +371,7 @@ function preserveGit({ dir, commonDir, cleanArgs, targetUncertain, options }) {
       stashRef: existing.manifest.stashRef ?? null,
       reasons: existing.manifest.incompleteReasons ?? [],
       deduplicated: true,
+      skipped: existing.manifest.skipped ?? [],
     });
   }
 
@@ -389,6 +409,7 @@ function preserveGit({ dir, commonDir, cleanArgs, targetUncertain, options }) {
         diffSha256,
         stashRef,
         untracked: manifestEntries(entries),
+        skipped,
         snapshotComplete: reasons.length === 0,
         incompleteReasons: reasons,
         targetUncertain: targetUncertain === true,
@@ -397,7 +418,7 @@ function preserveGit({ dir, commonDir, cleanArgs, targetUncertain, options }) {
       2,
     )}\n`,
   );
-  return outcome({ dirty: true, path, stashRef, reasons });
+  return outcome({ dirty: true, path, stashRef, reasons, skipped });
 }
 
 function preservePlain({ dir, commonDir, targetUncertain, options }) {
@@ -443,7 +464,7 @@ function preservePlain({ dir, commonDir, targetUncertain, options }) {
  * Returns { dirty, path, stashRef, snapshotComplete, incompleteReasons, deduplicated }. path is null when nothing was written.
  */
 export function preserveDirtyWorktree(dir, options = {}) {
-  const { cleanArgs, commonDirOf, targetUncertain = false, ...limits } = options;
+  const { cleanArgs, commonDirOf, skipIgnoredDirs, targetUncertain = false, ...limits } = options;
   const budgetMs = limits.budgetMs ?? DEFAULT_BUDGET_MS;
   const maxBytes = limits.maxBytes ?? DEFAULT_MAX_BYTES;
   const home = commonDirOf ?? dir;
@@ -455,7 +476,7 @@ export function preserveDirtyWorktree(dir, options = {}) {
   if (!existsSync(dir)) {
     return outcome({ dirty: false, reasons: targetUncertain ? ['target-unknown'] : [] });
   }
-  const shared = { dir, commonDir, cleanArgs, targetUncertain, options: { budgetMs, maxBytes } };
+  const shared = { dir, commonDir, cleanArgs, skipIgnoredDirs, targetUncertain, options: { budgetMs, maxBytes } };
   try {
     const top = topLevelOf(dir);
     const real = realpathSync(dir);

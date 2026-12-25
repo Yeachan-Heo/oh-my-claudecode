@@ -1693,12 +1693,17 @@ function destructiveCommandTargets(command, cwd) {
     const grouped = /[()|]/.test(command);
     let location = { dir: cwd, uncertain: false };
     let oversized = false;
-    // The commands fedTexts reads, and the commands nested in them: their targets never decide the second detector or the oversized refusal.
+    // fedOversized: an oversized text that a command line feeds to a shell (a fedTexts text, or a nested command of one). Its commands are unread.
+    let fedOversized = false;
+    // The commands fedTexts reads, and the commands nested in them: their targets never decide the second detector.
     const fedCommands = new Set();
     for (const text of fedTexts(command, parsed.tokens)) {
       activeBudget.remaining -= text.length;
       // A text an echo or printf writes past PRINTED_LIMIT (OVERSIZED) cannot be read: it is refused like an oversized command, not run as a script.
-      if (activeBudget.remaining < 0 || text.includes(OVERSIZED)) oversized = true;
+      if (activeBudget.remaining < 0 || text.includes(OVERSIZED)) {
+        oversized = true;
+        fedOversized = true;
+      }
       else {
         const fed = shellCommands(text);
         for (const fedCommand of fed) fedCommands.add(fedCommand);
@@ -1713,7 +1718,10 @@ function destructiveCommandTargets(command, cwd) {
       for (const tokens of expandGitAliases(commands[index], own)) {
         const nestedCommand = shellCommand(tokens);
         if (nestedCommand !== null) {
-          if (nestedCommand.includes(OVERSIZED)) oversized = true;
+          if (nestedCommand.includes(OVERSIZED)) {
+            oversized = true;
+            if (parentFed) fedOversized = true;
+          }
           else {
             const nested = shellCommands(nestedCommand);
             if (parentFed) for (const nestedFed of nested) fedCommands.add(nestedFed);
@@ -1736,10 +1744,11 @@ function destructiveCommandTargets(command, cwd) {
       }
       if (index < topLevel) location = moveLocation(location, commands[index], grouped);
     }
-    // The targets of the labels dev knows are the ones the second detector does not replace. The reason of an oversized text is never dropped beside a new label.
+    // The targets of the labels dev knows are the ones the second detector does not replace. An oversized text that a shell reads (fedOversized)
+    // keeps its reason beside any target, since its commands are unread. Another oversized text keeps its reason only when no own target is known.
     // Only the targets of the command line's own commands decide: a target of a fedTexts command never stops the second detector.
     const ownKnown = targets.some((target) => !fromFed.has(target) && !NEW_LABELS.has(target.label));
-    if (oversized && !ownKnown) return [...targets, { label: OVERSIZED_LABEL, dir: location.dir, gitArgs: null, targetUncertain: true }];
+    if (oversized && (fedOversized || !ownKnown)) return [...targets, { label: OVERSIZED_LABEL, dir: location.dir, gitArgs: null, targetUncertain: true }];
     // The second detector reads the command line as text, and only when the splitter found no target of a label dev knows: it gives one target, the first label it finds.
     // With targets of new labels it reads the line without those labels.
     if (!ownKnown) {
@@ -2985,12 +2994,14 @@ function snapshotTarget(target, directory, cleanLabel, deadline) {
   }
   if (target.label === LABELS.worktreeForce) {
     // git worktree remove --force deletes the work tree it names, not the directory it runs in: that work tree is what the snapshot copies.
-    // Ignored files are not copied, since ignored files such as node_modules would use up the snapshot budget and refuse every removal.
+    // Ignored files are copied too (-ffdx lists them), except the dependency and build directories in skipIgnoredDirs: they would use up the
+    // snapshot budget and refuse every removal. The note names the directories it leaves out.
     const path = worktreePathOf(target);
     if (path === null) return { path: null, stashRef: null, snapshotComplete: false, incompleteReasons: ['target-unknown'] };
     return preserveDirtyWorktree(resolve(target.dir, path), {
       maxBytes: preserveMaxBytesFromEnv(process.env.OMC_PRESERVE_MAX_BYTES),
-      cleanArgs: ['-fd'],
+      cleanArgs: ['-ffdx'],
+      skipIgnoredDirs: ['node_modules', 'dist', 'build', 'target', '.venv', 'venv', '__pycache__', '.next', '.cache', 'coverage'],
       budgetMs,
     });
   }
@@ -3170,7 +3181,8 @@ function preservedNote(snapshot) {
   }
   if (!snapshot.path) return `Dirty worktree not preserved (${reasons}).`;
   const ref = snapshot.stashRef ? ` (stash ref ${snapshot.stashRef})` : '';
-  const note = `Dirty worktree preserved at ${snapshot.path}${ref}.`;
+  const skipped = snapshot.skipped?.length ? ` Ignored directories not copied: ${snapshot.skipped.slice(0, 5).join(', ')}.` : '';
+  const note = `Dirty worktree preserved at ${snapshot.path}${ref}.${skipped}`;
   return snapshot.snapshotComplete ? note : `${note} The copy is incomplete (${reasons}): it does not hold all of the dirty worktree.`;
 }
 
