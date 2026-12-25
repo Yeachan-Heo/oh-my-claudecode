@@ -344,7 +344,7 @@ project_memory_remove_directive(id="dir-1a2b3c4d")
 
 ### Notes vs Directives
 
-| | Notes (legacy, still read) | Directives |
+| | Notes (added by automatic learning; no manual tool) | Directives |
 |---|---|---|
 | Nature | Information, observations, learned knowledge | Rules, constraints, requirements |
 | Example | "This project uses a monorepo structure" | "No PRs without tests" |

@@ -35,13 +35,13 @@ What changes:
 
 - A call to `project_memory_add_note` now fails as an unknown tool. For a rule, use `project_memory_add_directive` (pass `ttl` for an expiring one). For knowledge, put it in CLAUDE.md or ask Claude Code to remember it (auto memory).
 - Existing notes are not deleted or moved. Notes already stored in `.omc/project-memory.json` under `customNotes` still load: `project_memory_read` shows them in the `notes` section, and a directive write keeps them.
-- `project_memory_write` replaces the whole memory object. A write that omits `customNotes` removes the notes, so send them back unchanged when you write other fields.
+- `project_memory_write` with the default `merge: false` replaces the whole memory object. A write that omits `customNotes` removes the notes, so send them back unchanged. With `merge: true`, omitted fields are kept, and `customNotes` is merged, so a partial write leaves the notes in place.
 
 Migration path:
 
 1. List the notes: `project_memory_read` with `section: "notes"`.
 2. For each note you still need, store it in the right place above.
-3. When you no longer need a note in project memory, remove it from `customNotes` with `project_memory_write`, sending the rest of the memory unchanged.
+3. When you no longer need a note in project memory, remove it from `customNotes` with `project_memory_write` and `merge: false`, sending the rest of the memory unchanged. Removal does not work with `merge: true`, because merged notes are kept.
 
 ---
 
