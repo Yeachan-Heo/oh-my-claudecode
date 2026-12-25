@@ -93,3 +93,41 @@ describe('context-text-loader.mjs', () => {
     });
   });
 });
+
+// loadEnvelope reads OMC_UNTRUSTED_ENVELOPE, or EVAL_OMC_UNTRUSTED_ENVELOPE when the first is unset.
+function envelopeResult(root, variables) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(OMC_|EVAL_OMC_|TYPESAFE_|CLAUDE|ANTHROPIC_|CODEX|DISABLE_OMC)/i.test(key)));
+  Object.assign(env, variables);
+  const loaderUrl = pathToFileURL(join(root, 'scripts', 'lib', 'context-text-loader.mjs')).href;
+  const code = `const { loadEnvelope } = await import(${JSON.stringify(loaderUrl)});\n`
+    + 'const loaded = await loadEnvelope();\n'
+    + 'console.log(JSON.stringify(loaded === null ? null : typeof loaded.untrustedEnvelopeAround));';
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', code], { encoding: 'utf8', env, timeout: 30000 });
+  expect(result.status, `stderr: ${result.stderr}`).toBe(0);
+  return JSON.parse(result.stdout.trim());
+}
+
+describe('context-text-loader.mjs loadEnvelope', () => {
+  it('is off by default: loads the module only for 1 and true, with any case and spaces', () => {
+    withPluginCopy(true, (root) => {
+      expect(envelopeResult(root, {})).toBeNull();
+      for (const value of ['1', 'true', ' TRUE ']) expect(envelopeResult(root, { OMC_UNTRUSTED_ENVELOPE: value }), `value ${JSON.stringify(value)}`).toBe('function');
+      for (const value of ['0', 'false', ' FALSE ', 'yes', '', '2']) expect(envelopeResult(root, { OMC_UNTRUSTED_ENVELOPE: value }), `value ${JSON.stringify(value)}`).toBeNull();
+    });
+  });
+
+  it('reads EVAL_OMC_UNTRUSTED_ENVELOPE only when OMC_UNTRUSTED_ENVELOPE is unset', () => {
+    withPluginCopy(true, (root) => {
+      expect(envelopeResult(root, { EVAL_OMC_UNTRUSTED_ENVELOPE: '1' })).toBe('function');
+      expect(envelopeResult(root, { EVAL_OMC_UNTRUSTED_ENVELOPE: '0' })).toBeNull();
+      expect(envelopeResult(root, { OMC_UNTRUSTED_ENVELOPE: '0', EVAL_OMC_UNTRUSTED_ENVELOPE: '1' })).toBeNull();
+      expect(envelopeResult(root, { OMC_UNTRUSTED_ENVELOPE: '1', EVAL_OMC_UNTRUSTED_ENVELOPE: '0' })).toBe('function');
+    });
+  });
+
+  it('returns null without throwing when the module cannot be imported', () => {
+    withPluginCopy(false, (root) => {
+      expect(envelopeResult(root, { OMC_UNTRUSTED_ENVELOPE: '1' })).toBeNull();
+    });
+  });
+});

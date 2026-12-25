@@ -1,0 +1,788 @@
+{
+  "schema_version": "public_safe_text_corpus_v2",
+  "purpose": "One corpus for every real public-safe text validator owner: loopx/public_safe_text.py (used by feedback, authority, and boundary_authority) and the TypeScript Vision checkpoint. Both runtimes must agree on every sample.",
+  "sample_encoding": "Each sample is a template. Substitute every {NAME} placeholder with the joined parts of tokens[NAME], and {NAME_LOWER} with the lowercased join. Samples are assembled at test time so this fixture carries no literal credential-looking string.",
+  "bucket_semantics": "public_safe is accepted by every owner and by the publication policy. private_looking is rejected by every owner and by the publication policy. internal_state_prose is the two-tier set from Refs #5136 direction 2: the four owners validate LoopX's own state and accept it, while the stricter publication policy (ALL_CATEGORIES / find_private_text_match) still rejects it.",
+  "contract_signals": {
+    "assignment_punctuation": "A credential label followed by ':' or '=' is a credential when its value is a quoted literal without a space or has a secret shape (a digit or a base64-only character), and a number of at most five digits is not one (short_number_value). Prefixed labels (DB_password=, clientSecret:, GITLAB_token=) follow the same value rule. No length applies. A value with one of !@#%^&* or a digit is a secret value; a value that is a call (md5(input)) or an identifier chain (res.v2.next) is code. A chain is code only when each member is at most 40 characters and each member with a digit is a name (db2Config.oauth2); a last member that is a number is code only after & or * (&self.0), so Welcome.123 is a value. A run ending in * is markup (**Admin123**), a value. The := separator is an assignment too. A camel-case label (maxToken) carries an unquoted value only as code.",
+    "plain_assignment_value": "A credential word followed by ':' or '=' and then a bare word, nothing, a quoted sentence (a quoted literal with a space), or a number of at most five digits (for example secret: env) is code that names a credential, not a credential value. The boundary owners pass it; the publication tier still names the word as credential_word.",
+    "short_number_value": "A label followed by ':' or '=' and a number of at most five digits, possibly with | % or * between numbers (0|1, 100%, 4096*2), is code, not a credential value. No credential word arm covers the token label, so such a row is public-safe in both tiers; a credential word beside it is still named by the publication tier.",
+    "shaped_value_token": "A connector (whitespace, comma, semicolon, dash, or a copula such as 'is' or 'set to') followed by a token that contains a digit or one of the base64-only characters + / =.",
+    "quoted_value": "The same connector followed by a quoted run without a space (a quoted run with a space is a sentence). Quoting is its own signal, so a letter-only passphrase written as a quoted value is still a value.",
+    "opaque_value_run": "The same connector followed by an unbroken letter-only run of OPAQUE_VALUE_MIN_LENGTH (16) characters or longer.",
+    "credential_word_only": "The label stands beside ordinary words: no assignment punctuation, and the next token is a letter-only run below the ceiling. This is prose to the internal-state tier and is still a credential word to the publication tier.",
+    "unlabeled_secret_shape": "A credential value that arrives with no label at all -- a raw token, a private key block -- caught by the ported shape detector.",
+    "non_credential_local_path": "A local filesystem path, which every tier in scope rejects.",
+    "non_credential_prose": "Text with no credential label and no other recognized category.",
+    "opaque_value_below_floor": "An env line (NAME=) or a header (X-...-Key:) whose letter-only value is shorter than 16 characters is not a credential value: the 16-letter floor is the only signal.",
+    "remote_location_undecided": "A raw remote location. The internal-state policy these four owners enforce never rejected a URL and still does not; the publication tier recognizes it, and deciding per face whether internal state may carry one is the caller migration still open in #5136."
+  },
+  "tokens": {
+    "AUTHZ": [
+      "Author",
+      "ization"
+    ],
+    "BASIC": [
+      "Bas",
+      "ic"
+    ],
+    "BEARER": [
+      "Bear",
+      "er"
+    ],
+    "TOKEN": [
+      "tok",
+      "en"
+    ],
+    "PASSWORD": [
+      "pass",
+      "word"
+    ],
+    "SECRET": [
+      "sec",
+      "ret"
+    ],
+    "HOME_PATH": [
+      "/Us",
+      "ers/"
+    ],
+    "GH_TOKEN_PREFIX": [
+      "gh",
+      "p_"
+    ],
+    "KEY_HEAD": [
+      "---",
+      "---"
+    ],
+    "PRIVATE_KEY": [
+      "PRIVATE KE",
+      "Y"
+    ],
+    "LONG_LETTER_RUN": [
+      "correct",
+      "horse",
+      "batter",
+      "ystaple"
+    ],
+    "SHORT_LETTER_RUN": [
+      "short",
+      "letter",
+      "valu"
+    ],
+    "ORDINARY_LONG_WORD": [
+      "authentic",
+      "ation"
+    ],
+    "DIGIT_VALUE": [
+      "abc",
+      "123def"
+    ],
+    "ONE_DIGIT": [
+      "1"
+    ],
+    "ONE_LETTER": [
+      "a"
+    ],
+    "UNC_PATH": ["\\\\","fileserver","\\","share\\notes.txt"],
+    "IDIOM": ["[", "\\\\", "s", "\\\\", "S]*?"],
+    "AWS_KEY_ID": ["AKIA", "IOSFODNN7", "EXAMPLE"],
+    "AWS_ASIA_KEY_ID": ["ASIA", "IOSFODNN7", "EXAMPLE"],
+    "GITHUB_PAT": ["github", "_pat_", "11AAAAAAA0", "abcdefghijklmnop"],
+    "SK_ANT_KEY": ["sk-ant-", "api03-", "abcdefghijklmnopqrstuv"],
+    "SK_PROJ_KEY": ["sk-proj-", "abcdefghijklmnopqrstuv"],
+    "NPM_TOKEN": ["npm_", "abcdefghijklmnopqrst1234"],
+    "JWT": ["eyJ", "hbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9", ".", "eyJ", "zdWIiOiIxMjM0NTY3ODkwIn0", ".", "dozjgNryP4J3", "jVmNHl0w5N"],
+    "URL_CREDENTIALS": ["https://", "uzytkownik", ":", "haslo", "@"],
+    "AWS_SECRET_ACCESS_LINE": ["aws_secret", "_access_key=", "wJalrXUtnFEMI/", "K7MDENG"],
+    "API_KEY": ["API", "_KEY"],
+    "API_KEY_VALUE": ["0123456789", "abcdef0123456789abcdef"],
+    "AK_VALUE": ["AB12", "cd34EF"],
+    "SK_VALUE": ["Xk9", "2mQpLw"],
+    "TOKEN_VALUE": ["ya29.a0AfH6", "SMBxyz123"],
+    "GITLAB_PAT": ["glpat", "-Ab12Cd34Ef56Gh78Ij90"],
+    "HF_TOKEN_VALUE": ["hf", "_abcdefghijklmnopqrstuvwxyz012345"],
+    "DB_PREFIX": ["DB", "_"],
+    "PREFIXED_VALUE": ["hunter2", "hunter2"],
+    "SPECIAL_PASSWORD": ["P@s", "sw0rd!2024"],
+    "SPECIAL_TAIL": ["Tr!c", "ky-pass-99"],
+    "UPPER_PASSWORD_KEY": ["POSTGRES_", "PASS", "WORD"],
+    "UPPER_PASSWORD_VALUE": ["Xy#9", "kLmQ2pVz"],
+    "BACKTICK_SECRET": ["s3cr3t", "Pass99"],
+    "LETTERS_OPAQUE": ["AbCdEfGh", "IjKlMnOpQrSt"],
+    "LETTERS_BELOW_FLOOR": ["AbCdEfGh", "IjKlMno"],
+    "X_API_KEY_HEADER": ["X-Api-", "Key"],
+    "REGEX_BS": ["\\\\"],
+    "CLIENT_SECRET_VALUE": ["abc123def456", "ghi789"],
+    "OPAQUE_VALUE": [
+      "aB3",
+      "d9QkLm"
+    ],
+    "SPECIAL_SUMMER": ["Sum", "mer!2024"],
+    "DOLLAR_PASSWORD_VALUE": ["$ec", "retPass123"],
+    "PERCENT_PASSWORD_VALUE": ["p%40", "ssw0rd123"],
+    "DJANGO_KEY_VALUE": ["django-insecure-", "k#9x!qz7"],
+    "MYSQL_PASSWORD_VALUE": ["S!g", "ma2024x"],
+    "SENDGRID_VALUE": ["SG", ".abcDEF1234567890ABCDEFG", ".xyzABC4567890abcdefghijKLMNOPQRSTUVWX"],
+    "DOTTED_PASSWORD_VALUE": ["john", ".Smith99"],
+    "ADMIN_SHARE_PATH": ["\\\\", "fileserver", "\\", "c$", "\\backup"],
+    "SRV_ADMIN_SHARE_PATH": ["\\\\srv01", "\\", "d$", "\\backup"],
+    "SUMMER_TRAILING_VALUE": ["Summer", "2024!"],
+    "WELCOME_DOT_VALUE": ["Wel", "come.123!"],
+    "SUMMER_DOT_VALUE": ["Sum", "mer.2024"],
+    "MAKE_SUMMER_VALUE": ["Sum", "mer2024!"],
+    "DOT_WORD_VALUE": ["P4ss", "w0rd.Prod"],
+    "ADMIN_BOLD_VALUE": ["Ad", "min123"],
+    "DISCORD_TOKEN_VALUE": ["MTk4NjIyNDgz", "NDcxOTI1MjQ4", ".Cl2FMQ", ".ZnCjm1XVW7vRze4b7Cq4se7kKWs"],
+    "LONG_MEMBER_VALUE": ["abcdefghijklmnopqrstuvwxyz", "abcdefghijklmno1", ".x"]
+  },
+  "public_safe": [
+    {
+      "id": "governance_prose_needs_owner_authorization",
+      "template": "needs owner {AUTHZ_LOWER} before delivery.",
+      "shape": "non_credential_prose"
+    },
+    {
+      "id": "governance_prose_owner_authorized_pr",
+      "template": "the owner-authorized pull request is open",
+      "shape": "non_credential_prose"
+    },
+    {
+      "id": "governance_prose_sentence_initial",
+      "template": "{AUTHZ} remains with the human owner",
+      "shape": "non_credential_prose"
+    },
+    {
+      "id": "governance_prose_release_gate",
+      "template": "Release publication waits for explicit owner {AUTHZ_LOWER}.",
+      "shape": "non_credential_prose"
+    },
+    {
+      "id": "ordinary_word_basic",
+      "template": "the {BASIC_LOWER} control-plane contract stays unchanged",
+      "shape": "non_credential_prose"
+    },
+    {
+      "id": "ordinary_word_token_without_assignment",
+      "template": "the action kind is a public-safe {TOKEN_LOWER}",
+      "shape": "non_credential_prose",
+      "note": "No credential word arm covers the token label, so this is public-safe in both tiers; the word arms are the scheme name and the two vault words."
+    },
+    {
+      "id": "http_header_token_status_code",
+      "template": "X-Jwt-{TOKEN} 401 unauthorized",
+      "shape": "non_credential_prose",
+      "note": "A bare 3-digit HTTP status code separated by whitespace from a token header name is operational diagnostic prose, not a credential value."
+    },
+    {
+      "id": "token_http_status_code_prose",
+      "template": "upstream {TOKEN_LOWER} 503 refresh failed",
+      "shape": "non_credential_prose",
+      "note": "Bare 3-digit HTTP 1xx-5xx status codes after whitespace-delimited token mentions stay public-safe in both tiers."
+    },
+    {
+      "id": "regex_idiom_in_code",
+      "template": "new RegExp('<a>{IDIOM}</a>')",
+      "shape": "non_credential_prose"
+    },
+    {
+      "id": "ordinary_public_url",
+      "template": "metrics published at https://example.com/run-7/metrics.json",
+      "shape": "remote_location_undecided",
+      "note": "The internal-state tier does not decide URLs: the rule these four owners enforced before never rejected one either, and per-face URL policy is the caller-migration work still open in #5136."
+    },
+    {
+      "id": "ordinary_public_url_home_directory_segment",
+      "template": "docs live at https://docs.example.test./Users/alice",
+      "shape": "remote_location_undecided",
+      "note": "A home-directory name inside an http(s) URL path is URL syntax; only a file:// or path: reference is a local path."
+    },
+    {
+      "id": "token_short_number_assignment",
+      "template": "{TOKEN_LOWER}=401",
+      "shape": "short_number_value",
+      "note": "A number of at most five digits after = is code, not a credential value (the HTTP status 401 here). The token label has no credential word arm, so the row is public-safe in both tiers."
+    },
+    {
+      "id": "token_short_number_spaced",
+      "template": "{TOKEN_LOWER} = {ONE_DIGIT}",
+      "shape": "short_number_value"
+    }
+    ,{"id": "regex_source_token_word", "template": "new RegExp('{REGEX_BS}btoken{REGEX_BS}b')", "shape": "non_credential_prose", "note": "A JS regex source with doubled backslashes is code, not a UNC path."},
+    {"id": "regex_source_bfoo_space", "template": "const re = '{REGEX_BS}bfoo{REGEX_BS}s+';", "shape": "non_credential_prose"},
+    {"id": "code_camel_token_number", "template": "maxToken: 200000,", "shape": "plain_assignment_value", "note": "A camel-case label carries a value only when quoted."},
+    {"id": "code_next_page_token_chain", "template": "nextPageToken: res.v2.next,", "shape": "plain_assignment_value"},
+    {"id": "code_access_token_call", "template": "accessToken: base64Encode(raw),", "shape": "plain_assignment_value"},
+    {"id": "code_get_token_call", "template": "const token = oauth2Client.getToken();", "shape": "plain_assignment_value"},
+    {"id": "code_env_secret_member", "template": "const value = env.S3_SECRET;", "shape": "plain_assignment_value"},
+    {"id": "env_letter_run_below_floor", "template": "{API_KEY}={LETTERS_BELOW_FLOOR}", "shape": "opaque_value_below_floor"},
+    {"id": "code_ref_param_type_token", "template": "token: &str", "shape": "plain_assignment_value"},
+    {"id": "code_header_name_quoted_variable", "template": "headers: { 'x-api-key': resolvedProviderKey }", "shape": "plain_assignment_value"},
+    {"id": "env_name_without_credential_word", "template": "NODE_ENV=productionenvironment", "shape": "non_credential_prose"},
+    {"id": "shell_name_without_credential_word", "template": "HANDLER=processIncomingRequest", "shape": "non_credential_prose"},
+    {"id": "code_template_literal_token", "template": "const token = `tok_${id}`;", "shape": "non_credential_prose"},
+    {"id": "markdown_backtick_token_prose", "template": "fix refresh token `expiresAt` handling", "shape": "non_credential_prose"},
+    {"id": "code_ref_double_type", "template": "token: &&str,", "shape": "plain_assignment_value"},
+    {"id": "code_ref_lifetime_type", "template": "token: &'a str,", "shape": "plain_assignment_value"},
+    {"id": "code_optional_chain_token", "template": "token: s3Client?.token,", "shape": "plain_assignment_value"},
+    {"id": "code_tuple_field_token", "template": "token: &self.0,", "shape": "plain_assignment_value"},
+    {"id": "code_markup_optional_token", "template": "Token: *optional*,", "shape": "plain_assignment_value"},
+    {"id": "prose_backtick_token_is_short_word", "template": "the token is `utf8`", "shape": "non_credential_prose", "note": "A short word in backticks after a copula is a name, not a value (under seven characters)."},
+    {"id": "prose_backtick_token_is_dotted_name", "template": "the token is `process.env.S3_TOKEN`", "shape": "non_credential_prose", "note": "An identifier chain in backticks after a copula is code, not a value."},
+    {"id": "prose_backtick_token_set_to_short_number", "template": "token set to `3600`", "shape": "non_credential_prose", "note": "A short number in backticks after a copula is code, not a value."},
+    {"id": "code_short_number_pipe_value", "template": "token: 0|1", "shape": "short_number_value"},
+    {"id": "code_short_number_percent_value", "template": "token: 100%", "shape": "short_number_value"},
+    {"id": "code_short_number_star_product", "template": "token: 4096*2", "shape": "short_number_value"},
+    {"id": "code_chain_name_digit_members", "template": "token: db2Config.oauth2", "shape": "plain_assignment_value"},
+    {"id": "code_chain_reference_number_member", "template": "token: *cfg.1", "shape": "plain_assignment_value"},
+    {"id": "code_markup_bold_token_required", "template": "Token: **required**", "shape": "plain_assignment_value"},
+    {"id": "code_sendgrid_short_segments", "template": "carry SG.abcDEF123.xyzABC456 forward", "shape": "non_credential_prose"}
+  ],
+  "private_looking": [
+    {
+      "id": "raw_header_basic",
+      "template": "{AUTHZ}: {BASIC} QWxhZGRpbjpvcGVuIHNlc2FtZQ==",
+      "shape": "assignment_punctuation"
+    },
+    {
+      "id": "raw_header_bearer",
+      "template": "{AUTHZ}: {BEARER} abc123def456",
+      "shape": "shaped_value_token"
+    },
+    {
+      "id": "assignment_bearer",
+      "template": "{AUTHZ_LOWER}={BEARER} abc123def456",
+      "shape": "shaped_value_token"
+    },
+    {
+      "id": "assignment_spaced_basic",
+      "template": "{AUTHZ_LOWER} = {BASIC} QWxhZGRpbjpvcGVu",
+      "shape": "assignment_punctuation"
+    },
+    {
+      "id": "quoted_json_key_basic",
+      "template": "{\"{AUTHZ}\": \"{BASIC} QWxhZGRpbjpvcGVu\"}",
+      "shape": "assignment_punctuation"
+    },
+    {
+      "id": "quoted_json_key_lowercase_bearer",
+      "template": "{\"{AUTHZ_LOWER}\": \"{BEARER} abc123def456\"}",
+      "shape": "shaped_value_token"
+    },
+    {
+      "id": "single_quoted_key_basic",
+      "template": "{'{AUTHZ}': '{BASIC} QWxhZGRpbjpvcGVu'}",
+      "shape": "assignment_punctuation"
+    },
+    {
+      "id": "password_quoted_value_without_space",
+      "template": "{PASSWORD_LOWER}: \"{PREFIXED_VALUE}\"",
+      "shape": "assignment_punctuation",
+      "note": "A quoted literal without a space is a credential value, whatever the label."
+    },
+    {
+      "id": "token_assignment_six_digit_number",
+      "template": "{TOKEN_LOWER}=123456",
+      "shape": "assignment_punctuation",
+      "note": "Six digits is not a short number: the value rule still names it."
+    },
+    {
+      "id": "quoted_secret_key_single_letter_string",
+      "template": "{\"{SECRET_LOWER}\": \"{ONE_LETTER}\"}",
+      "shape": "assignment_punctuation"
+    },
+    {
+      "id": "single_quoted_password_key_short_value",
+      "template": "{'{PASSWORD_LOWER}': '{ONE_LETTER}'}",
+      "shape": "assignment_punctuation"
+    },
+    {
+      "id": "bare_basic_credential_value",
+      "template": "{BASIC} QWxhZGRpbjpvcGVuIHNlc2FtZQ==",
+      "shape": "unlabeled_secret_shape",
+      "note": "The scheme value needs no label: the ported shape arm carries it."
+    },
+    {
+      "id": "bare_bearer_scheme",
+      "template": "{BEARER} abc123def456",
+      "shape": "shaped_value_token",
+      "note": "Carries a digit, so the shape signal rejects it at any length; the bearer arm this replaced needed eight characters and nothing else."
+    },
+    {
+      "id": "bearer_value_at_named_floor",
+      "template": "{BEARER} abc123de",
+      "shape": "shaped_value_token",
+      "note": "Eight characters, the shortest value the retired length floor used to catch by size alone. It is now caught by shape."
+    },
+    {
+      "id": "bearer_digit_value_below_old_floor",
+      "template": "{BEARER} abc123d",
+      "shape": "shaped_value_token",
+      "note": "Moved out of the prose bucket: it was a word mention only because it was one character below the retired floor, while it carries a digit."
+    },
+    {
+      "id": "token_assignment",
+      "template": "{TOKEN_LOWER}=abc123def456",
+      "shape": "assignment_punctuation"
+    },
+    {
+      "id": "token_space_digit_value",
+      "template": "{TOKEN_LOWER} {DIGIT_VALUE}",
+      "shape": "shaped_value_token",
+      "note": "Newly rejected in BOTH tiers: neither the old word-only rule nor the previous value arms saw a token label with a space-separated value."
+    },
+    {
+      "id": "token_http_status_like_mixed_suffix",
+      "template": "X-Jwt-{TOKEN} 401abc",
+      "shape": "shaped_value_token",
+      "note": "Only an isolated 3-digit HTTP status code is excluded; appending token characters still looks like a credential value."
+    },
+    {
+      "id": "token_http_status_code_copula",
+      "template": "{TOKEN_LOWER} is 401",
+      "shape": "shaped_value_token",
+      "note": "Copula spelling states a value assignment rather than an HTTP status diagnostic."
+    },
+    {
+      "id": "password_three_digit_pin",
+      "template": "{PASSWORD_LOWER} 401",
+      "shape": "shaped_value_token",
+      "note": "HTTP status exclusion applies only to Bearer/token diagnostics, never to password or secret values."
+    },
+    {
+      "id": "token_out_of_range_three_digits",
+      "template": "{TOKEN_LOWER} 999",
+      "shape": "shaped_value_token",
+      "note": "Numbers outside the 1xx-5xx HTTP status code range remain rejected as credential values."
+    },
+    {
+      "id": "token_non_ascii_three_digits",
+      "template": "{TOKEN_LOWER} 4\u0660\u0661",
+      "shape": "shaped_value_token",
+      "note": "HTTP status exclusion uses explicit ASCII [0-9] digits so localized Unicode decimals classify identically across Python and TypeScript."
+    },
+    {
+      "id": "copula_password_digit_value",
+      "template": "{PASSWORD_LOWER} is {DIGIT_VALUE}",
+      "shape": "shaped_value_token",
+      "note": "The copula spelling the whitespace-only arm missed."
+    },
+    {
+      "id": "copula_token_single_digit_value",
+      "template": "{TOKEN_LOWER} is {ONE_DIGIT}",
+      "shape": "shaped_value_token",
+      "note": "The token-shape signal has no length floor: a one-character digit is still a credential value."
+    },
+    {
+      "id": "composite_copula_password_digit_value",
+      "template": "{PASSWORD_LOWER} set to {DIGIT_VALUE}",
+      "shape": "shaped_value_token",
+      "note": "The composite copula is one connector; matching only 'set' or 'to' would strand the value behind the other word."
+    },
+    {
+      "id": "composite_copula_secret_quoted_value",
+      "template": "{SECRET_LOWER} set to \"{ONE_LETTER}\"",
+      "shape": "quoted_value"
+    },
+    {
+      "id": "composite_copula_bearer_opaque_value",
+      "template": "{BEARER} set to {LONG_LETTER_RUN}",
+      "shape": "opaque_value_run"
+    },
+    {
+      "id": "space_secret_opaque_value",
+      "template": "{SECRET_LOWER} {OPAQUE_VALUE}",
+      "shape": "shaped_value_token"
+    },
+    {
+      "id": "comma_bearer_opaque_value",
+      "template": "{BEARER}, {OPAQUE_VALUE}",
+      "shape": "shaped_value_token",
+      "note": "A comma before the value is still an assignment in prose spelling; the previous adjacency rule called this one prose."
+    },
+    {
+      "id": "dash_secret_opaque_value",
+      "template": "{SECRET_LOWER} - {OPAQUE_VALUE}",
+      "shape": "shaped_value_token"
+    },
+    {
+      "id": "quoted_password_passphrase",
+      "template": "the {PASSWORD_LOWER} is \"{LONG_LETTER_RUN}\"",
+      "shape": "quoted_value",
+      "note": "Letter-only and un-quantifiable by shape, but quoted: the quote is the signal."
+    },
+    {
+      "id": "quoted_password_single_letter_value",
+      "template": "the {PASSWORD_LOWER} is \"{ONE_LETTER}\"",
+      "shape": "quoted_value",
+      "note": "A non-empty quoted value is rejected without a length floor."
+    },
+    {
+      "id": "bearer_opaque_letter_run_at_ceiling",
+      "template": "{BEARER} {LONG_LETTER_RUN}",
+      "shape": "opaque_value_run"
+    },
+    {
+      "id": "password_assignment_short_value",
+      "template": "{PASSWORD_LOWER}=hunter2",
+      "shape": "assignment_punctuation",
+      "note": "The assignment form carries no value-length floor, so a 6-char value is still rejected after the word arm moved to credential_word."
+    },
+    {
+      "id": "token_assignment_colon",
+      "template": "{TOKEN_LOWER}: abc123",
+      "shape": "assignment_punctuation",
+      "note": "Newly rejected: the old text-owner rule knew the equals spelling of this label but not the colon one."
+    },
+    {
+      "id": "prefixed_password_assignment",
+      "template": "{DB_PREFIX}{PASSWORD}={PREFIXED_VALUE}",
+      "shape": "assignment_punctuation",
+      "note": "A prefixed credential key (DB_password) is still a credential label: the prefix does not end the key."
+    },
+    {
+      "id": "prefixed_secret_single_quoted_key",
+      "template": "{'client_{SECRET}': '{CLIENT_SECRET_VALUE}'}",
+      "shape": "assignment_punctuation"
+    },
+    {
+      "id": "prefixed_secret_camel_colon",
+      "template": "clientSecret: '{CLIENT_SECRET_VALUE}'",
+      "shape": "assignment_punctuation"
+    },
+    {
+      "id": "prefixed_token_assignment_gitlab",
+      "template": "GITLAB_{TOKEN}={GITLAB_PAT}",
+      "shape": "assignment_punctuation"
+    },
+    {
+      "id": "github_pat_unlabeled",
+      "template": "carry {GITHUB_PAT} forward",
+      "shape": "unlabeled_secret_shape"
+    },
+    {
+      "id": "aws_access_key_id_unlabeled",
+      "template": "carry {AWS_KEY_ID} forward",
+      "shape": "unlabeled_secret_shape"
+    },
+    {
+      "id": "aws_session_key_id_unlabeled",
+      "template": "carry {AWS_ASIA_KEY_ID} forward",
+      "shape": "unlabeled_secret_shape"
+    },
+    {
+      "id": "anthropic_key_unlabeled",
+      "template": "carry {SK_ANT_KEY} forward",
+      "shape": "unlabeled_secret_shape"
+    },
+    {
+      "id": "openai_project_key_unlabeled",
+      "template": "carry {SK_PROJ_KEY} forward",
+      "shape": "unlabeled_secret_shape"
+    },
+    {
+      "id": "npm_token_unlabeled",
+      "template": "carry {NPM_TOKEN} forward",
+      "shape": "unlabeled_secret_shape"
+    },
+    {
+      "id": "jwt_unlabeled",
+      "template": "carry {JWT} forward",
+      "shape": "unlabeled_secret_shape"
+    },
+    {
+      "id": "url_userinfo_unlabeled",
+      "template": "clone {URL_CREDENTIALS}git.example.test/repo",
+      "shape": "unlabeled_secret_shape"
+    },
+    {
+      "id": "aws_secret_access_key_assignment",
+      "template": "{AWS_SECRET_ACCESS_LINE}",
+      "shape": "assignment_punctuation"
+    },
+    {
+      "id": "openai_api_key_assignment",
+      "template": "OPENAI_{API_KEY}={API_KEY_VALUE}",
+      "shape": "assignment_punctuation"
+    },
+    {
+      "id": "ak_assignment_colon",
+      "template": "ak: {AK_VALUE}",
+      "shape": "assignment_punctuation"
+    },
+    {
+      "id": "sk_assignment_equals",
+      "template": "sk = {SK_VALUE}",
+      "shape": "assignment_punctuation"
+    },
+    {
+      "id": "access_token_assignment",
+      "template": "access_token={TOKEN_VALUE}",
+      "shape": "assignment_punctuation"
+    },
+    {
+      "id": "refresh_token_assignment_colon",
+      "template": "refresh_token: {TOKEN_VALUE}",
+      "shape": "assignment_punctuation"
+    },
+    {
+      "id": "unc_share_path",
+      "template": "carry {UNC_PATH} forward",
+      "shape": "non_credential_local_path"
+    },
+    {
+      "id": "provider_gitlab_pat_unlabeled",
+      "template": "carry {GITLAB_PAT} forward",
+      "shape": "unlabeled_secret_shape"
+    },
+    {
+      "id": "provider_hf_token_unlabeled",
+      "template": "carry {HF_TOKEN_VALUE} forward",
+      "shape": "unlabeled_secret_shape"
+    },
+    {
+      "id": "local_home_path",
+      "template": "{HOME_PATH}operator/work/loopx/state.json",
+      "shape": "non_credential_local_path"
+    },
+    {
+      "id": "raw_github_token_unlabeled",
+      "template": "carry {GH_TOKEN_PREFIX}aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa forward",
+      "shape": "unlabeled_secret_shape",
+      "note": "Newly rejected by the internal-state tier: the word-only rule had no arm for a credential value that arrives without a label."
+    },
+    {
+      "id": "private_key_block_unlabeled",
+      "template": "{KEY_HEAD}BEGIN RSA {PRIVATE_KEY}-----",
+      "shape": "unlabeled_secret_shape",
+      "note": "Same class as a label-free value: recognized only by the ported value-shape arm."
+    }
+    ,{"id": "special_char_password_assignment", "template": "{PASSWORD_LOWER}={SPECIAL_PASSWORD}", "shape": "assignment_punctuation", "note": "A value with !, @, #, %, ^, &, * or a digit is a credential value, whatever the punctuation."},
+    {"id": "special_char_prefixed_password_assignment", "template": "{DB_PREFIX}{PASSWORD}={SPECIAL_TAIL}", "shape": "assignment_punctuation"},
+    {"id": "special_char_upper_key_colon", "template": "{UPPER_PASSWORD_KEY}: {UPPER_PASSWORD_VALUE}", "shape": "assignment_punctuation"},
+    {"id": "backtick_quoted_secret_value", "template": "{PASSWORD_LOWER}: `{BACKTICK_SECRET}`", "shape": "assignment_punctuation", "note": "A backtick-quoted literal without a space is a quoted value."},
+    {"id": "env_letter_run_at_floor", "template": "{API_KEY}={LETTERS_OPAQUE}", "shape": "assignment_punctuation", "note": "An env line with a letter-only value of 16 characters is a credential value."},
+    {"id": "header_letter_run_at_floor", "template": "{X_API_KEY_HEADER}: {LETTERS_OPAQUE}", "shape": "assignment_punctuation"},
+    {"id": "special_char_password_word_value", "template": "{PASSWORD_LOWER}={SPECIAL_SUMMER}", "shape": "assignment_punctuation"},
+    {"id": "dollar_prefixed_password_value", "template": "{PASSWORD}={DOLLAR_PASSWORD_VALUE}", "shape": "assignment_punctuation", "note": "A dollar sign before a letter run is part of the value; a dollar sign before digits is a positional parameter (password=$1)."},
+    {"id": "percent_encoded_password_value", "template": "{PASSWORD_LOWER}={PERCENT_PASSWORD_VALUE}", "shape": "assignment_punctuation"},
+    {"id": "django_secret_key_special_value", "template": "SECRET_KEY={DJANGO_KEY_VALUE}", "shape": "assignment_punctuation"},
+    {"id": "mysql_password_flag_special_value", "template": "mysql --password={MYSQL_PASSWORD_VALUE}", "shape": "assignment_punctuation"},
+    {"id": "sendgrid_env_key_value", "template": "SENDGRID_{API_KEY}={SENDGRID_VALUE}", "shape": "assignment_punctuation"},
+    {"id": "dotted_password_value_ends_in_digit", "template": "{PASSWORD_LOWER}={DOTTED_PASSWORD_VALUE}", "shape": "assignment_punctuation", "note": "An identifier chain decides by the digit count of each member: Smith99 has two digits, so the chain is a value. A member with one digit between letters is a name (db2Config)."},
+    {"id": "sendgrid_key_unlabeled", "template": "carry {SENDGRID_VALUE} forward", "shape": "unlabeled_secret_shape"},
+    {"id": "unc_administrative_share_path", "template": "carry {ADMIN_SHARE_PATH} forward", "shape": "non_credential_local_path"},
+    {"id": "unc_server_administrative_share_path", "template": "carry {SRV_ADMIN_SHARE_PATH} forward", "shape": "non_credential_local_path"},
+    {"id": "special_char_trailing_bang_digit_value", "template": "{PASSWORD_LOWER}={SUMMER_TRAILING_VALUE}", "shape": "assignment_punctuation", "note": "A value with a digit may end in ! or ?: the trailing mark is code only in a digit-free run."},
+    {"id": "password_leading_bang_with_digit", "template": "{PASSWORD_LOWER}=!Passw0rd", "shape": "assignment_punctuation"},
+    {"id": "password_leading_bang_with_digit_trailing_bang", "template": "{PASSWORD_LOWER}=!Passw0rd!", "shape": "assignment_punctuation"},
+    {"id": "password_leading_star_special_value", "template": "{PASSWORD_LOWER}=*Qz7#kLm9", "shape": "assignment_punctuation"},
+    {"id": "password_leading_amp_special_value", "template": "{PASSWORD_LOWER}=&P@ss2024", "shape": "assignment_punctuation"},
+    {"id": "password_at_sign_trailing_bang", "template": "{PASSWORD_LOWER}=P@ssword!", "shape": "assignment_punctuation"},
+    {"id": "password_dotted_hash_trailing_bang", "template": "{PASSWORD_LOWER}=My.S3cr3t#Pass!", "shape": "assignment_punctuation"},
+    {"id": "env_pwd_letter_run_floor", "template": "MYSQL_PWD=AbCdEfGhIjKlMnOp", "shape": "assignment_punctuation"},
+    {"id": "backtick_password_is_digit_value", "template": "the password is `Summer2024!`", "shape": "quoted_value"},
+    {"id": "backtick_password_is_short_value", "template": "password is `hunter2`", "shape": "quoted_value"},
+    {"id": "backtick_secret_set_to_digit_value", "template": "the secret set to `Tr0ub4dor`", "shape": "quoted_value"},
+    {"id": "copula_password_set_to_backtick_digit_value", "template": "the password is set to `Summer2024!`", "shape": "quoted_value"},
+    {"id": "password_dotted_number_suffix_value", "template": "password: {WELCOME_DOT_VALUE}", "shape": "assignment_punctuation", "note": "A dotted word ending in a number is a value; the number is a reference only after & or *."},
+    {"id": "db_prefixed_dotted_number_value", "template": "{DB_PREFIX}{PASSWORD}={SUMMER_DOT_VALUE}", "shape": "assignment_punctuation"},
+    {"id": "makefile_assignment_special_value", "template": "{DB_PREFIX}{PASSWORD}:={MAKE_SUMMER_VALUE}", "shape": "assignment_punctuation", "note": "The := separator of a Makefile assignment."},
+    {"id": "quoted_password_makefile_assignment_value", "template": "{PASSWORD_LOWER} := \"{SUMMER_TRAILING_VALUE}\"", "shape": "assignment_punctuation", "note": "The := separator also precedes a quoted value."},
+    {"id": "dotted_word_two_digit_group_value", "template": "password: {DOT_WORD_VALUE}", "shape": "assignment_punctuation", "note": "A member with two digit groups makes the chain a value."},
+    {"id": "discord_style_dotted_token_value", "template": "DISCORD_TOKEN={DISCORD_TOKEN_VALUE}", "shape": "assignment_punctuation", "note": "A first member with many digits makes the dotted token a value."},
+    {"id": "bold_password_digit_value", "template": "Password: **{ADMIN_BOLD_VALUE}**", "shape": "assignment_punctuation", "note": "A star pair around a value is markup, not a dereference."},
+    {"id": "bold_password_special_value", "template": "Password: **{SUMMER_TRAILING_VALUE}**", "shape": "assignment_punctuation"},
+    {"id": "long_member_chain_value", "template": "token: {LONG_MEMBER_VALUE}", "shape": "assignment_punctuation", "note": "A member over 40 characters makes the chain a value, even with one digit."},
+    {"id": "backtick_password_is_dotted_number_value", "template": "the password is `{SUMMER_DOT_VALUE}`", "shape": "quoted_value", "note": "A dotted chain ending in a number is a value in backticks after a copula."}
+  ],
+  "internal_state_prose": [
+    {
+      "id": "quoted_password_key_single_digit_value",
+      "template": "{\"{PASSWORD_LOWER}\": {ONE_DIGIT}}",
+      "shape": "plain_assignment_value",
+      "note": "A short number after a credential key is code, not a credential value; the publication tier still names the word."
+    },
+    {
+      "id": "password_colon_quoted_sentence",
+      "template": "{PASSWORD_LOWER}: \"Password is required\"",
+      "shape": "plain_assignment_value",
+      "note": "A quoted literal with a space is a sentence that names a credential, not a credential value: the boundary owners pass it, the publication tier names the word."
+    },
+    {
+      "id": "secret_assignment_colon",
+      "template": "{SECRET_LOWER}: env",
+      "shape": "plain_assignment_value",
+      "note": "Plain code: a bare word after the label is not a credential value. The publication tier still names the word."
+    },
+    {
+      "id": "bearer_assignment_colon_bare_word",
+      "template": "{BEARER}: env",
+      "shape": "plain_assignment_value"
+    },
+    {
+      "id": "quoted_secret_key_empty_assignment",
+      "template": "{\"{SECRET_LOWER}\": }",
+      "shape": "plain_assignment_value",
+      "note": "An empty right-hand side carries no value: a labeled key with no value is code, not a credential."
+    },
+    {
+      "id": "quoted_password_word_in_prose",
+      "template": "the \"{PASSWORD_LOWER}\" field stays unset",
+      "shape": "credential_word_only",
+      "note": "Quoting a credential word does not make it a key unless an assignment operator follows."
+    },
+    {
+      "id": "bearer_word_in_prose",
+      "template": "the {BEARER} token expired",
+      "shape": "credential_word_only",
+      "note": "The maintainer's own example in #5136: a sentence about an expired scheme is not a leak."
+    },
+    {
+      "id": "bearer_http_status_code_prose",
+      "template": "{BEARER} 401 from upstream gateway",
+      "shape": "credential_word_only",
+      "note": "Bare 3-digit HTTP status codes after Bearer are accepted as internal-state diagnostic prose while the strict publication tier still catches the Bearer word."
+    },
+    {
+      "id": "password_word_in_prose",
+      "template": "the {PASSWORD_LOWER} is stored in the vault",
+      "shape": "credential_word_only"
+    },
+    {
+      "id": "secret_word_in_prose",
+      "template": "read the {SECRET_LOWER} from the environment",
+      "shape": "credential_word_only"
+    },
+    {
+      "id": "rotation_note_names_two_schemes",
+      "template": "{AUTHZ_LOWER} rotation is pending; reissue the {BEARER} value and the vault {SECRET_LOWER}.",
+      "shape": "credential_word_only"
+    },
+    {
+      "id": "bearer_before_long_ordinary_word",
+      "template": "{BEARER} {ORDINARY_LONG_WORD} is required here",
+      "shape": "credential_word_only",
+      "note": "The false positive the review reported: an ordinary English word of eleven letters beside the scheme name is prose, not a token."
+    },
+    {
+      "id": "password_copula_ordinary_word",
+      "template": "the {PASSWORD_LOWER} is configured per environment",
+      "shape": "credential_word_only"
+    },
+    {
+      "id": "password_composite_copula_ordinary_word",
+      "template": "the {PASSWORD_LOWER} set to rotate after expiry",
+      "shape": "credential_word_only",
+      "note": "Recognizing the complete composite connector must not turn a short ordinary word into a value."
+    },
+    {
+      "id": "disclosed_residual_short_letter_value",
+      "template": "{SECRET_LOWER} is {SHORT_LETTER_RUN}",
+      "shape": "credential_word_only",
+      "note": "The contract's stated limit, pinned rather than argued: a letter-only run of fifteen characters or fewer beside the label, with no quotes and no assignment punctuation, is prose to this owner. The publication tier still rejects the mention, and the tier documents itself as not a credential-storage exemption. Fifteen letters is one below the ceiling."
+    }
+    ,{"id": "code_password_call_with_word", "template": "password: md5(input),", "shape": "plain_assignment_value", "note": "A call after a credential word is code: the publication tier still names the word."},
+    {"id": "code_rust_password_param", "template": "fn login(password: &str)", "shape": "plain_assignment_value"},
+    {"id": "code_go_password_address", "template": "Password: &cfg.Password,", "shape": "plain_assignment_value"},
+    {"id": "code_graphql_swift_non_null_password", "template": "password: String!", "shape": "plain_assignment_value"},
+    {"id": "code_ts_non_null_env_member", "template": "secret: process.env.JWT_SECRET!,", "shape": "plain_assignment_value"},
+    {"id": "code_ts_double_bang_env_member", "template": "secret: !!process.env.X", "shape": "plain_assignment_value"},
+    {"id": "code_ts_optional_chain_member", "template": "secret: config?.s3Secret", "shape": "plain_assignment_value"},
+    {"id": "code_printf_placeholder_value", "template": "\"{PASSWORD_LOWER}: %s\"", "shape": "plain_assignment_value"},
+    {"id": "code_shell_positional_value", "template": "{PASSWORD_LOWER}=$1", "shape": "plain_assignment_value"},
+    {"id": "markdown_backtick_secret_word_prose", "template": "set the {SECRET_LOWER} `{API_KEY}` in settings", "shape": "credential_word_only"},
+    {"id": "code_ts_env_non_null_member_with_digit", "template": "secret: process.env.S3_SECRET!", "shape": "plain_assignment_value"},
+    {"id": "markdown_backtick_password_no_copula", "template": "rotate the password `Summer2024!` every quarter", "shape": "credential_word_only"},
+    {"id": "code_req_body_password_digit_suffix", "template": "password: req.body.password2,", "shape": "plain_assignment_value"},
+    {"id": "code_env_secret_digit_suffix", "template": "secret: process.env.AUTH_SECRET_1", "shape": "plain_assignment_value"},
+    {"id": "code_config_oauth_digit_suffix", "template": "secret: config.oauth2", "shape": "plain_assignment_value"},
+    {"id": "code_ref_mut_type", "template": "secret: &mut Config,", "shape": "plain_assignment_value"},
+    {"id": "code_deref_pointer_secret", "template": "secret: *secretPtr,", "shape": "plain_assignment_value"},
+    {"id": "code_deref_arrow_secret", "template": "secret: *cfg->secret,", "shape": "plain_assignment_value"},
+    {"id": "code_deref_star_run", "template": "secret: ********,", "shape": "plain_assignment_value"},
+    {"id": "code_yaml_alias_secret", "template": "secret: *default,", "shape": "plain_assignment_value"},
+    {"id": "code_yaml_tag_secret", "template": "secret: !Ref,", "shape": "plain_assignment_value"},
+    {"id": "code_yaml_custom_tag_secret", "template": "secret: !vault,", "shape": "plain_assignment_value"},
+    {"id": "code_ts_double_non_null_run", "template": "password: pwd!!,", "shape": "plain_assignment_value"},
+    {"id": "code_ts_non_null_dotted_chain", "template": "secret: user!.password!,", "shape": "plain_assignment_value"},
+    {"id": "code_variable_trailing_bang", "template": "password: $password!,", "shape": "plain_assignment_value"},
+    {"id": "code_optional_type_password", "template": "password: String?,", "shape": "plain_assignment_value"},
+    {"id": "code_yaml_negated_name_secret", "template": "secret: !secret,", "shape": "plain_assignment_value"},
+    {"id": "code_optional_chain_secret_client", "template": "secret: oauth2?.clientSecret,", "shape": "plain_assignment_value"},
+    {"id": "code_optional_chain_password_db", "template": "password = db2Config?.password;", "shape": "plain_assignment_value"},
+    {"id": "code_optional_chain_secret_auth", "template": "secret: auth0?.secret,", "shape": "plain_assignment_value"},
+    {"id": "code_tuple_field_secret", "template": "secret: &pair.1,", "shape": "plain_assignment_value"},
+    {"id": "code_double_bang_secret_name", "template": "secret: !!s3Secret,", "shape": "plain_assignment_value"},
+    {"id": "code_double_bang_password_digit", "template": "password: !!password2,", "shape": "plain_assignment_value"},
+    {"id": "code_markup_bold_password", "template": "Password: **required**,", "shape": "plain_assignment_value"},
+    {"id": "code_markup_star_run_redacted", "template": "secret: ***REDACTED***,", "shape": "plain_assignment_value"},
+    {"id": "code_star_dot_key_secret", "template": "secret: *.key,", "shape": "plain_assignment_value"},
+    {"id": "prose_backtick_secret_constant_name", "template": "the secret is `S3_SECRET`", "shape": "credential_word_only", "note": "A constant name in backticks after a copula is a name, not a value."}
+  ],
+  "local_path_shapes": [
+    {
+      "id": "file_url_home",
+      "value": "see file:///Users/alice/goal.md",
+      "public_safe_local_path": true,
+      "publication_tier_path": true,
+      "classify_path": true,
+      "note": "Presentation accepted this before the migration; the shared owner and the public-output guard already rejected it."
+    },
+    {
+      "id": "path_prefixed_home",
+      "value": "path:/Users/alice/goal.md",
+      "public_safe_local_path": true,
+      "publication_tier_path": true,
+      "classify_path": true,
+      "note": "The direction-3 prefixed form; presentation accepted it before the migration."
+    },
+    {
+      "id": "slash_run_tmp",
+      "value": "///tmp/a.log",
+      "public_safe_local_path": true,
+      "publication_tier_path": false,
+      "classify_path": true,
+      "note": "Presentation rejected this before the migration while the owner did not recognize it; the shared multi-slash arm closes that gap."
+    },
+    {
+      "id": "slash_run_home",
+      "value": "//Users/alex/x",
+      "public_safe_local_path": true,
+      "publication_tier_path": true,
+      "classify_path": true,
+      "note": "The publication tier already recognized /Users/ inside the run; the local-path owner did not."
+    },
+    {
+      "id": "file_url_home_linux",
+      "value": "at run (file:///home/alice/proj/dist/x.js:3:5)",
+      "public_safe_local_path": true,
+      "publication_tier_path": true,
+      "classify_path": true,
+      "note": "Node ESM stack location: the file: locator names a home path after the triple slash, which the bare-path lookbehind does not reach."
+    },
+    {
+      "id": "path_prefixed_tmp",
+      "value": "path:/tmp/goal.md",
+      "public_safe_local_path": true,
+      "publication_tier_path": true,
+      "classify_path": true,
+      "note": "The path: locator names a temporary root; the bare-path lookbehind rejects a colon before the slash."
+    },
+    {
+      "id": "file_url_tmp",
+      "value": "see file:///tmp/build/a.log",
+      "public_safe_local_path": true,
+      "publication_tier_path": true,
+      "classify_path": true
+    },
+    {
+      "id": "boundary_assignment_private",
+      "value": "x=/private/a",
+      "public_safe_local_path": true,
+      "publication_tier_path": false,
+      "classify_path": true,
+      "note": "The text-owner publication helper does not carry the boundary-assignment shape; the public-output guard and presentation do, and classify_private_text names it."
+    }
+    ,{"id": "path_list_home_after_colon", "value": "PYTHONPATH=/usr/lib:/home/alice/lib", "public_safe_local_path": false, "publication_tier_path": true, "classify_path": true, "note": "A home directory as a later element of a colon-separated list is a local path."}
+  ]
+}
