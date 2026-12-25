@@ -80,14 +80,27 @@ const commandName = (word) => word.split(/[\\/]/).pop().toLowerCase();
 const commandPathAllowed = (raw) => !raw.includes('/') || /^\/(?:usr\/)?bin\/[^/]+$/.test(raw);
 
 // Options of one command, read as getopt reads them: a forbidden letter anywhere in a cluster or glued to a value counts.
+/** The most words one brace expansion may make: a longer one is refused, since the expansion runs before the command is read. */
+const MAX_BRACE_WORDS = 256;
 // The words a brace expansion makes of one word (`{-delete,-print}` is two words, as the shell runs them); `{}` stays one word.
+// null when it makes more than MAX_BRACE_WORDS words.
 function braceWords(word) {
   const m = /^(.*?)\{([^{}]+)\}(.*)$/.exec(word);
-  return m ? m[2].split(',').flatMap((alt) => braceWords(m[1] + alt + m[3])) : [word];
+  if (!m) return [word];
+  const words = [];
+  for (const alt of m[2].split(',')) {
+    const expanded = braceWords(m[1] + alt + m[3]);
+    if (expanded === null) return null;
+    words.push(...expanded);
+    if (words.length > MAX_BRACE_WORDS) return null;
+  }
+  return words;
 }
 
 function optionsAllowed(rule, words) {
-  const args = words.flatMap(braceWords);
+  const expanded = words.map(braceWords);
+  if (expanded.includes(null)) return refuse('brace expansion too large');
+  const args = expanded.flat();
   if (rule.words && args.some((a) => rule.words.includes(a))) return refuse(`forbidden option ${args.find((a) => rule.words.includes(a))}`);
   const { shorts, longs, operands } = parseGetopt(args);
   const letter = shorts.find((c) => rule.shorts?.includes(c));

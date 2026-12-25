@@ -6,4 +6,8 @@ describe('read-only role bash guard', () => {
     expect(evaluateRoleBash('find . -delete', 'readonly').ok).toBe(false);
     expect(evaluateRoleBash('find . {-delete,-print}', 'readonly').ok).toBe(false);
   });
+
+  it('a brace expansion that makes too many words is refused', () => {
+    expect(evaluateRoleBash(`ls ${'{a,b}'.repeat(40)}`, 'readonly').ok).toBe(false);
+  });
 });
