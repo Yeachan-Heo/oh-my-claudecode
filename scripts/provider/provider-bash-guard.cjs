@@ -2407,10 +2407,10 @@ function heredocAt(command, i) {
   return { end: i + m[0].length, delim: m[1] ?? m[3] };
 }
 // The << at i is a shift of an arithmetic command (( )) or $(( )) when a (( opens before it and a )) closes after it on the same line, each within
-// ARITHMETIC_SCAN characters. The text between them has no quote, backtick, ;, #, backslash or line break, and its parentheses are balanced.
+// ARITHMETIC_SCAN characters. The text between them has no quote, backtick, ;, #, backslash, brace or line break, and its parentheses and square brackets are balanced.
 // Anything else is read as a here-document: a shift that is not proven one is refused.
 const ARITHMETIC_SCAN = 200;
-const ARITHMETIC_TEXT_REFUSED = /["'`;#\\\r\n]/;
+const ARITHMETIC_TEXT_REFUSED = /["'`;#{}\\\r\n]/;
 function isArithmeticShift(command, i) {
   const before = command.slice(Math.max(0, i - ARITHMETIC_SCAN), i);
   const open = before.lastIndexOf('((');
@@ -2422,8 +2422,8 @@ function isArithmeticShift(command, i) {
   if (ARITHMETIC_TEXT_REFUSED.test(text)) return false;
   let depth = 0;
   for (const c of text) {
-    if (c === '(') depth++;
-    else if (c === ')') {
+    if (c === '(' || c === '[') depth++;
+    else if (c === ')' || c === ']') {
       depth--;
       if (depth < 0) return false;
     }
