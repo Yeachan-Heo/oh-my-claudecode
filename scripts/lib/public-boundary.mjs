@@ -952,8 +952,8 @@ function namesWrittenBy(command) {
   const argv = unwrapped(command.words);
   // The writes of the substitutions in its words (`x=$(cp a body.md)`) and of the commands that write a file they name (`sort -o`) count
   // before the next command runs.
-  const names = [...(command.targets ?? []), ...(command.subs ?? []).flatMap(shellWrites), ...writeTargets(argv)];
-  if (argv.length > 0 && !readsOnly(argv)) names.push(...wordsOf(argv));
+  const names = [...(command.targets ?? []), ...(command.subs ?? []).flatMap(shellWrites), ...(METADATA_COMMANDS.has(commandName(argv[0] ?? '').toLowerCase()) ? [] : writeTargets(argv))];
+  if (argv.length > 0 && !readsOnly(argv) && !METADATA_COMMANDS.has(commandName(argv[0]).toLowerCase())) names.push(...wordsOf(argv));
   return names;
 }
 
@@ -967,13 +967,19 @@ function substitutionTexts(parts, command) {
 }
 
 // The commands that only read a file. A redirection of their output still writes (see namesWrittenBy).
-const READ_ONLY_COMMANDS = new Set(['cat', 'ls', 'head', 'tail', 'wc', 'diff', 'cmp', 'test', '[', '[[', 'stat', 'file', 'grep', 'rg', 'get-content', 'test-path', 'get-item', 'less', 'jq', 'awk', 'sed', 'sort', 'gc', 'type', 'dir', 'gci', 'select-string']);
+const READ_ONLY_COMMANDS = new Set(['cat', 'ls', 'head', 'tail', 'wc', 'diff', 'cmp', 'test', '[', '[[', 'stat', 'file', 'grep', 'rg', 'get-content', 'test-path', 'get-item', 'less', 'jq', 'awk', 'sed', 'sort', 'gc', 'type', 'dir', 'gci', 'select-string', 'echo', 'printf']);
+// A mode, owner, ACL or time change writes no text, so its words name no file that is sent (see namesWrittenBy).
+const METADATA_COMMANDS = new Set(['chmod', 'chown', 'chgrp', 'chattr', 'setfacl', 'touch']);
 const READ_ONLY_GIT = new Set(['add', 'diff', 'status', 'log', 'show', 'blame', 'ls-files', 'commit', 'push']);
+
+// find reads a tree unless one of these actions writes or runs a command.
+const FIND_ACTIONS = /^-(delete|exec|execdir|ok|okdir|fprint0?|fprintf|fls)$/;
 
 function readsOnly(argv) {
   const name = commandName(argv[0]).toLowerCase();
   // gh reads except its download and clone, which write the file they name (`gh release download -O body.md`).
   if (name === 'gh') return !['download', 'clone'].includes(ghWords(argv).action);
+  if (name === 'find') return !argv.some((word) => FIND_ACTIONS.test(word));
   if (name !== 'git') return READ_ONLY_COMMANDS.has(name);
   const { subcommand } = gitInvocation(argv, null);
   // git diff and git log write the file that --output names.
@@ -1113,6 +1119,7 @@ function fileEntry(where, path, cwd, powershell, written, contentWritten) {
   // PowerShell takes a backslash as a separator in a path; the POSIX reading of it is a different file.
   const name = powershell ? path.replace(/\\/g, '/') : path;
   if (name.includes(UNKNOWN_WORD)) return { where, unreadable: true };
+  if (contentWritten.unknown.some((w) => writesFile(w, name, cwd, powershell))) return { where, unreadable: true };
   // A file that an earlier command of the line writes, or may change, is not read as it is on disk: its text is not known.
   if (written.some((w) => writesFile(w, name, cwd, powershell))) return { where, unreadable: true };
   const file = resolve(cwd, expandHome(name));
@@ -1569,13 +1576,14 @@ function replaceUnsafe(text, replace, dir, depth) {
 // removal leave no file to send, and are left out of the paths.
 function contentWrites(command, cwd) {
   const paths = new Set();
-  let unplaced = false;
+  let unplaced = false; // a here-document body that is unread: any file may hold text that is not the text sent
+  const unknown = []; // the text of each write whose place the scanner cannot tell: it refuses only a file that it may name
   const judge = {
     ...claimJudge,
     home: homedir(), // a cd to ~ is followed by this judge only
     keep: (kind) => kind !== 'metadata' && kind !== 'moved' && kind !== 'removed',
     unknown: (_value, _strict, _dir, kind) => {
-      if (kind !== 'metadata' && kind !== 'moved' && kind !== 'removed' && kind !== 'feed') unplaced = true;
+      if (kind !== 'metadata' && kind !== 'moved' && kind !== 'removed' && kind !== 'feed') unknown.push(String(_value));
       return null;
     },
   };
@@ -1583,7 +1591,7 @@ function contentWrites(command, cwd) {
     if (target.unread) unplaced = true;
     else if (!REMOVAL_TARGET.test(target.what)) paths.add(realOrResolved(target.path));
   }
-  return { paths, unplaced };
+  return { paths, unplaced, unknown };
 }
 
 // The simple commands of a shell line that send text out, each with the directory it runs in (null when that is not
@@ -1593,11 +1601,12 @@ function shellSends(command, cwd, powershell, heredocs, state = { changed: false
   let dir = cwd;
   const directories = [];
   // The files the line writes, read from the whole text: a here-document body may stand after the command that reads the file.
-  state.contentWritten ??= { paths: new Set(), unplaced: false };
+  state.contentWritten ??= { paths: new Set(), unplaced: false, unknown: [] };
   if (!powershell) {
     const writes = contentWrites(command, cwd);
     for (const path of writes.paths) state.contentWritten.paths.add(path);
     state.contentWritten.unplaced ||= writes.unplaced;
+    state.contentWritten.unknown.push(...writes.unknown);
   }
   const redirections = powershell ? [] : outputRedirections(command);
   // The names that the commands before this one may write. They are collected once, as the line is read: the names of a command are
