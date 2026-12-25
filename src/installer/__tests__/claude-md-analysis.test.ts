@@ -95,7 +95,7 @@ describe('CLAUDE.md structural analysis', () => {
     { eol: '\r\n', terminalEol: '' },
   ])('extracts only managed source content without closing-marker bytes (%j)', ({ eol, terminalEol }) => {
     const wrapped = `<!-- OMC:START -->${eol}canonical${eol}<!-- OMC:END -->${terminalEol}`;
-    expect(renderLocal(null, wrapped)).toEqual({ ok: true, content: '<!-- OMC:START -->\ncanonical\n<!-- OMC:END -->\n' });
+    expect(renderLocal(null, wrapped)).toEqual({ ok: true, content: expect.stringMatching(/^<!-- OMC:START -->\n<!-- OMC:DIGEST:[0-9a-f]{64} -->\ncanonical\n<!-- OMC:END -->\n$/) });
   });
 
   it('rejects corrupt and multiple marker-wrapped canonical sources', () => {

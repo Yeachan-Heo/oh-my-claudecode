@@ -2992,6 +2992,8 @@ export function install(options: InstallOptions = {}): InstallResult {
       });
       if (!transaction.ok) throw new Error(transaction.error ?? 'CLAUDE.md transaction failed');
       for (const backupPath of transaction.backups) log(`Backed up existing CLAUDE.md to ${backupPath}`);
+      // Hand-edit warnings are shown without verbose: a silently replaced edit is the failure they exist to prevent.
+      for (const warning of transaction.warnings) console.warn(`  Warning: ${warning.split('\n').join('\n  ')}`);
       // The transaction drops writes whose bytes already match, so a missing
       // CLAUDE.md write op means the existing file was left untouched.
       const claudeMdWrite = transaction.operations.find(operation => operation.type === 'write' && basename(operation.path) === 'CLAUDE.md');
