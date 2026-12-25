@@ -17,7 +17,7 @@
  */
 
 import { colors } from '../utils/formatting.js';
-import { parseJevConfig, type JevConfig } from '../../hooks/jev/config.js';
+import { endpointProfileText, parseJevConfig, type JevConfig } from '../../hooks/jev/config.js';
 import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
 import { serializeQuestions } from '../../hooks/jev/client.js';
 import type { JevQuestions } from '../../hooks/jev/types.js';
@@ -87,6 +87,9 @@ function endpointProblem(endpoint: string, shown: string): string | undefined {
 
 function keyCheck(config: JevConfig, env: NodeJS.ProcessEnv): JevCheck {
   const loopback = isLoopbackJevEndpoint(config.endpoint);
+  if (config.endpointProfileReason) {
+    return { id: 'key', status: 'warn', message: `endpoint profile not used: ${endpointProfileText(config.endpointProfileReason)}; no Jev request can be sent` };
+  }
   if (config.apiKey === null) {
     if (loopback) return { id: 'key', status: 'ok', message: 'no key needed: the endpoint is a loopback address' };
     if (env.TYPESAFE_API_KEY === '') return { id: 'key', status: 'warn', message: `${EMPTY_KEY_TEXT}, so no Jev request can be sent` };
@@ -97,6 +100,9 @@ function keyCheck(config: JevConfig, env: NodeJS.ProcessEnv): JevCheck {
   }
   if (config.apiKey.trim() === '') {
     return { id: 'key', status: 'warn', message: 'TYPESAFE_API_KEY is set but blank' };
+  }
+  if (config.endpointProfile) {
+    return { id: 'key', status: 'ok', message: `the key of endpoint profile ${config.endpointProfile} is set (value not shown)` };
   }
   return { id: 'key', status: 'ok', message: 'TYPESAFE_API_KEY is set (value not shown)' };
 }

@@ -223,9 +223,25 @@ describe('session statistics keyed by payload ids (plain keys)', () => {
     });
   });
 
-  it('writes no project path into the statistics with OMC_TOOLPRUNE unset', () => {
+  it('records the project root with the statistics of each session with OMC_TOOLPRUNE=apply too', () => {
     withTempDir((tempDir) => {
-      const saved = recordCalls(tempDir, 'session-no-project', ['Read']);
+      const saved = recordCalls(tempDir, 'session-apply', ['Read'], { OMC_TOOLPRUNE: 'apply' });
+      expect(saved.sessions['session-apply']).toMatchObject({ project: tempDir, total_calls: 1 });
+    });
+  });
+
+  it.each(['off', 'garbage'])('writes no project path into the statistics with OMC_TOOLPRUNE=%s', (mode) => {
+    withTempDir((tempDir) => {
+      const saved = recordCalls(tempDir, `session-mode-${mode}`, ['Read'], { OMC_TOOLPRUNE: mode });
+      expect(saved.sessions[`session-mode-${mode}`]).toMatchObject({ total_calls: 1 });
+      expect(saved.sessions[`session-mode-${mode}`]).not.toHaveProperty('project');
+    });
+  });
+
+  it('writes no project path into the statistics with OMC_TOOLPRUNE unset, whatever the runner exports', () => {
+    withTempDir((tempDir) => {
+      // An empty value replaces an inherited OMC_TOOLPRUNE in the child process, so the case does not depend on the runner's environment.
+      const saved = recordCalls(tempDir, 'session-no-project', ['Read'], { OMC_TOOLPRUNE: '' });
       expect(saved.sessions['session-no-project']).toMatchObject({ total_calls: 1 });
       expect(saved.sessions['session-no-project']).not.toHaveProperty('project');
     });
@@ -1727,6 +1743,104 @@ describe('Agent is handled like Task', () => {
 
       expect(out.hookSpecificOutput?.additionalContext).toContain('Background task launched');
     }
+  });
+});
+
+describe('research gate marker (OMC_RESEARCH_GATE)', () => {
+  const GATE_ENV = { OMC_RESEARCH_GATE: '1' };
+  const RUN_ID = 'run-gate-1';
+  const runFile = (dir) => join(dir, '.omc', 'research', 'runs', RUN_ID, 'run.json');
+  const markerFile = (dir, sessionId) => join(dir, '.omc', 'state', 'sessions', sessionId, 'research-gate-state.json');
+
+  function writeRun(dir, status) {
+    mkdirSync(join(dir, '.omc', 'research', 'runs', RUN_ID), { recursive: true });
+    const now = new Date().toISOString();
+    writeFileSync(
+      runFile(dir),
+      JSON.stringify({ researchSessionID: RUN_ID, title: 'Gate', goal: 'Gate', dataPath: null, status, createdAt: now, updatedAt: now }),
+    );
+  }
+
+  function callResearchTool(dir, sessionId, toolName, env = GATE_ENV, toolInput = { researchSessionID: RUN_ID }) {
+    return runPostToolVerifier(
+      { cwd: dir, tool_name: toolName, tool_input: toolInput, tool_response: 'ok', session_id: sessionId },
+      env,
+    );
+  }
+
+  it('research_start of session A writes the marker of session A (plugin-prefixed tool name)', () => {
+    withTempDir((dir) => {
+      writeRun(dir, 'active');
+      callResearchTool(dir, 'session-a', 'mcp__plugin_oh-my-claudecode_t__research_start');
+      const marker = JSON.parse(readFileSync(markerFile(dir, 'session-a'), 'utf-8'));
+      expect(marker).toMatchObject({ _meta: { sessionId: 'session-a' } });
+      expect(marker.runs).toHaveLength(1);
+      expect(marker.runs[0]).toMatchObject({ researchSessionID: RUN_ID, blocks: 0, progressAtLastBlock: 0 });
+      expect(typeof marker.runs[0].updatedAt).toBe('string');
+    });
+  });
+
+  it('the same marker is written for the bare MCP tool name', () => {
+    withTempDir((dir) => {
+      writeRun(dir, 'active');
+      callResearchTool(dir, 'session-a', 'mcp__t__research_start');
+      expect(existsSync(markerFile(dir, 'session-a'))).toBe(true);
+    });
+  });
+
+  it('research_complete that closes the run removes the marker', () => {
+    withTempDir((dir) => {
+      writeRun(dir, 'active');
+      callResearchTool(dir, 'session-a', 'mcp__t__research_start');
+      expect(existsSync(markerFile(dir, 'session-a'))).toBe(true);
+      writeRun(dir, 'closed');
+      callResearchTool(dir, 'session-a', 'mcp__t__research_complete');
+      expect(existsSync(markerFile(dir, 'session-a'))).toBe(false);
+    });
+  });
+
+  it('a refresh of the same run keeps the blocks count and the progress mark', () => {
+    withTempDir((dir) => {
+      writeRun(dir, 'active');
+      mkdirSync(join(dir, '.omc', 'state', 'sessions', 'session-a'), { recursive: true });
+      writeFileSync(
+        markerFile(dir, 'session-a'),
+        JSON.stringify({ _meta: { sessionId: 'session-a' }, runs: [{ researchSessionID: RUN_ID, updatedAt: '2026-12-01T00:00:00.000Z', blocks: 2, progressAtLastBlock: 3 }] }),
+      );
+      callResearchTool(dir, 'session-a', 'mcp__t__research_exec', GATE_ENV, { researchSessionID: RUN_ID, code: 'print(1)' });
+      const marker = JSON.parse(readFileSync(markerFile(dir, 'session-a'), 'utf-8'));
+      expect(marker.runs[0]).toMatchObject({ blocks: 2, progressAtLastBlock: 3 });
+    });
+  });
+
+  it('research_complete with final=false (run incomplete) removes the marker too', () => {
+    withTempDir((dir) => {
+      writeRun(dir, 'active');
+      callResearchTool(dir, 'session-a', 'mcp__t__research_start');
+      expect(existsSync(markerFile(dir, 'session-a'))).toBe(true);
+      writeRun(dir, 'incomplete');
+      callResearchTool(dir, 'session-a', 'mcp__t__research_complete', GATE_ENV, { researchSessionID: RUN_ID, summary: 'draft', final: false });
+      expect(existsSync(markerFile(dir, 'session-a'))).toBe(false);
+    });
+  });
+
+  it('writes no marker for a researchSessionID that is not a safe folder name, even when the run exists outside runs/', () => {
+    withTempDir((dir) => {
+      mkdirSync(join(dir, '.omc', 'research', 'x'), { recursive: true });
+      writeFileSync(join(dir, '.omc', 'research', 'x', 'run.json'), JSON.stringify({ status: 'active' }));
+      callResearchTool(dir, 'session-a', 'mcp__t__research_start', GATE_ENV, { researchSessionID: '../x' });
+      expect(existsSync(markerFile(dir, 'session-a'))).toBe(false);
+    });
+  });
+
+  it('writes nothing without OMC_RESEARCH_GATE=1, and nothing for tools that are not research tools', () => {
+    withTempDir((dir) => {
+      writeRun(dir, 'active');
+      callResearchTool(dir, 'session-a', 'mcp__t__research_start', {});
+      expect(existsSync(markerFile(dir, 'session-a'))).toBe(false);
+      callResearchTool(dir, 'session-a', 'mcp__t__python_repl', GATE_ENV);
+      expect(existsSync(markerFile(dir, 'session-a'))).toBe(false);
+    });
   });
 });
 

@@ -22,6 +22,7 @@ This guide covers migrations from v4.x onward. Find your current version below.
 - [v5.9.0: Team MCP Runtime Deprecation (CLI-Only)](#v590-team-mcp-runtime-deprecation-cli-only)
 - [v5.9.0: Native Team Worktree Mode (Opt-In)](#v590-native-team-worktree-mode-opt-in)
 - [v5.9.0: Git-less State Root Recovery](#v590-git-less-state-root-recovery)
+- [v5.9.0: Team State Root Is the Repository Root](#v590-team-state-root-is-the-repository-root)
 
 ---
 
@@ -65,14 +66,14 @@ These symbols are deprecated in this release, and nothing below is removed yet. 
 
 ## v5.9.0: Removed Jev Points and Variables
 
-The Jev points `skill-trigger`, `task-size`, `loop-continuation`, `context-pruning`, `ralph-verdict`, `learner-extraction`, `slop-warning` and `simplifier-trigger`, and the retired `intent` point, are removed together with the TypeScript sending path. The registry keeps three points: `model-routing`, `delegation` and `session-routing`. There is no replacement for the settings below; each one is ignored:
+The Jev points `skill-trigger`, `task-size`, `loop-continuation`, `context-pruning`, `ralph-verdict`, `learner-extraction`, `slop-warning` and `simplifier-trigger`, and the retired `intent` point, are removed together with the TypeScript sending path. The registry keeps five points: `model-routing`, `compaction`, `delegation`, `content-rule-judge` and `session-routing`. There is no replacement for the settings below; each one is ignored:
 
 - `OMC_JEV=intent` (Jev point) and `OMC_JEV_INTENT_APPLY` (env var). The intent point was retired in #5039.
-- `OMC_JEV_PROFILE=evidenced`. The profile is no longer known, so it adds no points. `OMC_JEV_PROFILE=all-shadow` now opts in only `model-routing`, in shadow, because it is the only registered point that is not named-only.
+- `OMC_JEV_PROFILE=evidenced`. The profile is no longer known, so it adds no points. `OMC_JEV_PROFILE=all-shadow` opts in every registered point that is not named-only (`model-routing` and `content-rule-judge`), in shadow; `compaction`, `delegation` and `session-routing` are named-only.
 - Removed point names in `OMC_JEV`. `omc jev status` and `omc doctor jev` list them as unknown.
-- The variables below. No code or test reads them on this release, `OMC_JEV_MAX_REQUESTS` among them.
+- The variables below. No code or test reads them on this release.
 
-`OMC_JEV_ARCHIVE_DAYS`, `OMC_JEV_COMPACT_AGENT_STATES`, `OMC_JEV_COMPACT_AGENT_TRIM`, `OMC_JEV_COMPACT_ARCHIVE`, `OMC_JEV_COMPACT_AT_PERCENT`, `OMC_JEV_COMPACT_BINDING`, `OMC_JEV_COMPACT_BINDING_MARKERS`, `OMC_JEV_COMPACT_BLOCK_QUESTIONS`, `OMC_JEV_COMPACT_BLOCK_RETRY_MAX_MS`, `OMC_JEV_COMPACT_BLOCK_RETRY_MS`, `OMC_JEV_COMPACT_BLOCKS`, `OMC_JEV_COMPACT_CHECKPOINT`, `OMC_JEV_COMPACT_CHECKPOINT_INPUT_CHARS`, `OMC_JEV_COMPACT_CHECKPOINT_MODEL`, `OMC_JEV_COMPACT_CHECKPOINT_MS`, `OMC_JEV_COMPACT_ERROR_DIGEST`, `OMC_JEV_COMPACT_FULL_INPUT`, `OMC_JEV_COMPACT_HOOK_ROW_PREFIXES`, `OMC_JEV_COMPACT_HOOK_ROWS`, `OMC_JEV_COMPACT_HOST_ATTACHMENTS`, `OMC_JEV_COMPACT_HOST_HANDOFF`, `OMC_JEV_COMPACT_JEV_STAGES`, `OMC_JEV_COMPACT_JEV_USAGE`, `OMC_JEV_COMPACT_LONG_REPLIES`, `OMC_JEV_COMPACT_MAX_PARALLEL`, `OMC_JEV_COMPACT_MAX_WINDOW_TOKENS`, `OMC_JEV_COMPACT_NOTIFICATIONS`, `OMC_JEV_COMPACT_OWNER_LAST`, `OMC_JEV_COMPACT_OWNER_MARKERS`, `OMC_JEV_COMPACT_OWNER_TAIL`, `OMC_JEV_COMPACT_OWNER_TAIL_AGENTS`, `OMC_JEV_COMPACT_OWNER_TAIL_CROSS_SESSION`, `OMC_JEV_COMPACT_OWNER_TAIL_OVERFLOW`, `OMC_JEV_COMPACT_OWN_THRESHOLD`, `OMC_JEV_COMPACT_PASTE_MAX_CHARS`, `OMC_JEV_COMPACT_PASTE_MIN_CHARS`, `OMC_JEV_COMPACT_PASTES`, `OMC_JEV_COMPACT_PASTE_YES`, `OMC_JEV_COMPACT_QUESTION_NAME`, `OMC_JEV_COMPACT_RATES`, `OMC_JEV_COMPACT_REGISTRY_BY_WINDOW`, `OMC_JEV_COMPACT_REGRET`, `OMC_JEV_COMPACT_SHORT_TAIL`, `OMC_JEV_COMPACT_TAIL_BY_LOOP`, `OMC_JEV_COMPACT_TARGET`, `OMC_JEV_COMPACT_TARGET_PERCENT`, `OMC_JEV_COMPACT_TASK_STATE`, `OMC_JEV_COMPACT_THINKING_SUMMARY`, `OMC_JEV_COMPACT_TOAST`, `OMC_JEV_COMPACT_TOKEN_ACCOUNTING`, `OMC_JEV_COMPACT_VERDICTS`, `OMC_JEV_COMPACT_WINDOW_CHARS`, `OMC_JEV_CRITICAL_THRESHOLD_ONLY`, `OMC_JEV_EXCERPT_CHARS_COMPACTION`, `OMC_JEV_EXCERPT_CHARS_INTENT`, `OMC_JEV_EXCERPT_CHARS_LEARNER_EXTRACTION`, `OMC_JEV_EXCERPT_CHARS_LOOP_CONTINUATION`, `OMC_JEV_EXCERPT_CHARS_SKILL_TRIGGER`, `OMC_JEV_EXCERPT_CHARS_TASK_SIZE`, `OMC_JEV_INTENT_APPLY`, `OMC_JEV_LEARNER_HINT`, `OMC_JEV_LOOP_RELEASE_ONLY`, `OMC_JEV_LOOP_RELEASE_TEXT`, `OMC_JEV_MAX_REQUESTS`, `OMC_JEV_PASTES_DAYS`, `OMC_JEV_SIMPLIFIER_APPLY`, `OMC_JEV_SLOP_WARNING_APPLY`, `OMC_JEV_SLOP_WARNING_THRESHOLD`, `OMC_JEV_STATE_OMIT_IDS`, `OMC_JEV_TASK_SIZE_NOTICE`, `OMC_JEV_TASK_SIZE_PREFIX_WINS`, `OMC_JEV_TASK_SIZE_SLASH_ANYWHERE`.
+`OMC_JEV_CRITICAL_THRESHOLD_ONLY`, `OMC_JEV_EXCERPT_CHARS_INTENT`, `OMC_JEV_EXCERPT_CHARS_LEARNER_EXTRACTION`, `OMC_JEV_EXCERPT_CHARS_LOOP_CONTINUATION`, `OMC_JEV_EXCERPT_CHARS_SKILL_TRIGGER`, `OMC_JEV_EXCERPT_CHARS_TASK_SIZE`, `OMC_JEV_INTENT_APPLY`, `OMC_JEV_LEARNER_HINT`, `OMC_JEV_LOOP_RELEASE_ONLY`, `OMC_JEV_LOOP_RELEASE_TEXT`, `OMC_JEV_SIMPLIFIER_APPLY`, `OMC_JEV_SLOP_WARNING_APPLY`, `OMC_JEV_SLOP_WARNING_THRESHOLD`, `OMC_JEV_STATE_OMIT_IDS`, `OMC_JEV_TASK_SIZE_NOTICE`, `OMC_JEV_TASK_SIZE_PREFIX_WINS`, `OMC_JEV_TASK_SIZE_SLASH_ANYWHERE`.
 
 ---
 
@@ -411,6 +412,12 @@ omc team api list-tasks --input '{"team_name":"review-auth-flow"}' --json
 ```
 
 ---
+
+## v5.9.0: Team State Root Is the Repository Root
+
+A team started from a subdirectory of a git repository now keeps its state, identity and name lookup at the repository root (`<repo>/.omc/state/team/<team-name>`). Its panels still start in the subdirectory it was started from, and its worker worktrees live at `<repo>/.omc/team/<team-name>/worktrees`.
+
+A team started from a subdirectory before this update is not found after it. Its state stays in `<subdirectory>/.omc/state/team/<team-name>` and its panels keep running, so shut it down before the update: the previous version finds it only when `omc team shutdown <team-name> --force` runs from that same subdirectory. No migration is provided. The exception is a team whose state root is set with `OMC_STATE_DIR` or a `.omc-workspace` layout: the state root does not change there, so such a team keeps working. A team started inside a git submodule is not affected: its state already sat at the superproject root, so it is found after the update.
 
 ## v5.9.0: Native Team Worktree Mode (Opt-In)
 

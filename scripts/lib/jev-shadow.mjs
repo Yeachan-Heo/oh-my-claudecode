@@ -36,6 +36,7 @@ import {
   rotateJevLog,
 } from "../jev-resolve.mjs";
 import { privatePathMask } from "./jev-private-paths.mjs";
+import { offRecordMarkedSync } from "./off-record-gate.mjs";
 
 const SWEEP_THROTTLE_MS = 60 * 60 * 1000; // 1 hour
 const ACTIVE_RESOLVER_TIMEOUT_BUFFER_MS = 500;
@@ -437,7 +438,7 @@ export function sweepStaleTempDirs(maxAgeMs = 24 * 60 * 60 * 1000) {
  *   (`answers` maps every question name to its answer; read multi-question
  *   points by name, never by position)
  * - Off mode: returns undefined
- * An opted-in point dispatches in shadow mode if
+ * An opted-in point dispatches in shadow mode if waitForAnswer is false or
  * the shared breaker is open and covers the point.
  * Falls back to undefined (caller uses heuristic) on timeout/error/parse-failure.
  * permissionMode is the hook input's permission_mode; it travels in the
@@ -445,9 +446,11 @@ export function sweepStaleTempDirs(maxAgeMs = 24 * 60 * 60 * 1000) {
  * pointer ({expanded, unexpanded}) is the pointer telemetry of the
  * request; it travels in the request file only when given.
  */
-export function recordJevShadow({ point, state, questions, heuristic, permissionMode, toolUseId, pointer }) {
+export function recordJevShadow({ point, state, questions, heuristic, permissionMode, toolUseId, pointer, waitForAnswer = true }) {
   const mode = jevModeFor(point, process.env, permissionMode);
   if (mode === "off") return undefined;
+  // An off-record session sends nothing: as with the point off, no process starts and no record is written.
+  if (offRecordMarkedSync(jevSessionId)) return undefined;
   // Opt-in shared breaker: the resolver holds the call back itself and logs
   // it. While the breaker is open an active hook does not wait for that: the
   // resolver runs in the background as in shadow mode and the twin decides.
@@ -455,7 +458,7 @@ export function recordJevShadow({ point, state, questions, heuristic, permission
   const openBreaker = breakerSettings && jevBreaker.readBreaker(breakerSettings);
   const heldBack = Boolean(openBreaker);
   if (heldBack) armOutageNotice(breakerSettings, openBreaker);
-  const spawnMode = heldBack ? "shadow" : mode;
+  const spawnMode = heldBack || !waitForAnswer ? "shadow" : mode;
 
   // Throttled best-effort sweep of stale temp directories (once per hour)
   // This cleans up leftovers from killed resolvers that couldn't clean themselves

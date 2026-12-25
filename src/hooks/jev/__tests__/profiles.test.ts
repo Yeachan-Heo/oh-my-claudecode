@@ -18,8 +18,8 @@ import {
 /** The log directory is named so that no state directory is read. */
 const LOG_DIR = '/nonexistent-jev-profile-logs';
 
-/** The set all-shadow must hold: every point but the named-only ones (delegation, session-routing). */
-const ALL_SHADOW = ['model-routing'];
+/** The set all-shadow must hold: every point but the named-only ones (compaction, delegation, session-routing). */
+const ALL_SHADOW = ['model-routing', 'content-rule-judge'];
 
 /** The configuration of one environment; the key is set unless the environment overrides it. */
 function configFor(values: Record<string, string | undefined>) {

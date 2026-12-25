@@ -18,7 +18,9 @@
 //     The model of a task team comes from the task itself (see the task model section below), the model and effort of
 //     other teams from the profile (worker.model, worker.effort). A Claude role of a profile with accountPool.enabled takes a lease of an
 //     account of the pool for the run of the child: gateway transport (the lead's account session passes its keys on) or process transport
-//     (the leased account's token in the child environment only; refused with exit 2 when ANTHROPIC_AUTH_TOKEN, ANTHROPIC_API_KEY or an apiKeyHelper is set).
+//     (the leased account's token in the child environment only, without the gateway variables of an account-session lead; refused with exit 2 when
+//     ANTHROPIC_AUTH_TOKEN, ANTHROPIC_API_KEY or an apiKeyHelper is set in the environment or in the user or project settings, and when an
+//     ANTHROPIC_BASE_URL outside Anthropic is set in the env block of those settings).
 //     A limit or a rejected login that the StopFailure hook reports for such a child (rows of accounts/failures.jsonl with this start's
 //     worker id) ends the child and starts the session again with --resume on another account (process transport, two resumes per task).
 //  3. otherwise: the real `claude` with the arguments unchanged; with a foreign ANTHROPIC_BASE_URL in the env and no provider
@@ -33,7 +35,7 @@ const { randomUUID } = require('node:crypto');
 const { homedir } = require('node:os');
 const SIGNAL_NUMBERS = require('node:os').constants.signals;
 const { dirname, join, resolve } = require('node:path');
-const { ProfileError, accountsOf, loadProfile, stateDirOf, statePath, subscriptionNeedsGateway } = require('./lib/profile.cjs');
+const { ProfileError, accountsOf, loadProfile, stateDirOf, statePath, subscriptionNeedsGateway, translatesModels } = require('./lib/profile.cjs');
 const { advisorControls, claudeConfigDirEnvOf, configDirOf, executorEnv, isAccountPoolGateway, isForeignProvider, stripProviderEnv, withoutGatewayEnv, withoutVariables } = require('./lib/env.cjs');
 const { isInlineJson, subscriptionSettingsRefusal } = require('./lib/subscription-settings.cjs');
 const accountsLib = require('./lib/accounts.cjs');
@@ -273,10 +275,31 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   }
   let endpoint; let token;
   if (onProvider) {
-    try { endpoint = resolveEndpoint(profile, env); } catch (e) { if (e instanceof ProfileError) fail(e.exit, `${e.message}; worker start aborted`); throw e; }
-    // With the account pool on, a subscription account is never written into a settings copy: without its gateway the start ends before any key is read.
-    if (!endpoint.viaProxy && subscriptionNeedsGateway(profile)) {
-      const reason = 'the profile has a subscription account (oauth-token): it starts only through the account gateway; worker start aborted';
+    try { endpoint = resolveEndpoint(profile, env, 'worker'); } catch (e) { if (e instanceof ProfileError) fail(e.exit, `${e.message}; worker start aborted`); throw e; }
+    // A subscription account is never written into a settings copy, and a translated model is answered only through the gateway:
+    // without a running gateway the start ends before any key is read.
+    const gateway = subscriptionNeedsGateway(profile);
+    // The account pool's fallback profile takes over the worker when the main one runs out (provider-proxy.mjs toFallback). Only the main
+    // profile decides whether the start needs the gateway. A broken fallback is reported on stderr with its role and the fix that clears it. Without a
+    // running gateway the worker starts without it; with one, the gateway may still use the copy it read at its start, and the warning says so. A translated fallback is reported the same way.
+    let fallback = null;
+    if (profile.accountPool?.fallbackProfile) {
+      const fallbackName = profile.accountPool.fallbackProfile;
+      try { fallback = loadProfile(env, { name: fallbackName, file: profile.file }).profile; } catch (e) {
+        if (!(e instanceof ProfileError)) throw e;
+        const text = `fallback profile "${fallbackName}" (fallback of "${profile.name}") is unusable: ${e.message}`;
+        const fix = `fix profile "${fallbackName}" or remove accountPool.fallbackProfile`;
+        const note = endpoint.viaProxy
+          ? `the worker goes on, but the running gateway may still use the copy of "${fallbackName}" it read at its start; ${fix}, then stop and start the gateway`
+          : `the worker starts without it; ${fix}`;
+        console.error(`provider-worker: ${mask(`${text}; ${note}.`)}`);
+      }
+    }
+    if (fallback && !endpoint.viaProxy && translatesModels(fallback)) console.error(`provider-worker: fallback profile "${fallback.name}" (fallback of "${profile.name}") translates its models (wireApi): it is used only through the account gateway, which is not running; the worker starts without it`);
+    if (!endpoint.viaProxy && (gateway || translatesModels(profile))) {
+      const reason = gateway
+        ? 'the profile has a subscription account (oauth-token): it starts only through the account gateway; worker start aborted'
+        : 'the profile translates its models (wireApi): it starts only through the account gateway, which is not running; worker start aborted';
       record({ ...baseRow, session_id: null, result: RESULT.ABORTED_BAD_CONFIG, reason });
       fail(3, reason);
     }
@@ -502,14 +525,18 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   let settingsCopy = null;
   const removeSettingsCopy = () => { if (!settingsCopy) return; try { unlinkSync(settingsCopy); } catch { /* already gone */ } settingsCopy = null; };
   const poolEnv = {};
+  const releaseOwner = (owner) => {
+    try { accountsLib.releaseLease(profile, env, { owner }); } catch { /* a lease of a process that has ended is dropped by the next choice */ }
+  };
   const releaseAccount = () => {
     if (!accountLease) return;
-    try { accountsLib.releaseLease(profile, env, { owner: accountLease.owner }); } catch { /* a lease of a process that has ended is dropped by the next choice */ }
+    releaseOwner(accountLease.owner);
     accountLease = null;
   };
-  // Takes the account of the next run of the child: the account with the fewest leases (accounts.cjs lease). A process transport puts
-  // its token into poolEnv. Returns { ok: true, account } or { ok: false, message, result }; the caller refuses the start or ends a resume.
-  const takeAccount = () => {
+  // Leases an account for a run of the child: the account with the fewest leases (accounts.cjs lease), and for the process transport the key of that
+  // account is read here too. Nothing is changed for a run yet: the caller decides when the lease starts to be used (useLease). Returns
+  // { ok: true, lease: { owner, account, token } } or { ok: false, message, result }; the caller refuses the start or leaves a limited child alone.
+  const leaseNext = () => {
     const owner = randomUUID();
     let leased;
     try { leased = accountsLib.lease(profile, env, { owner, pid: process.pid }); } catch (e) {
@@ -520,17 +547,29 @@ if (!direct && !env.OMC_TEAM_WORKER) {
       const reset = leased.resetAt ? `; the first reset is at ${new Date(leased.resetAt).toISOString()}` : '';
       return { ok: false, message: `the account pool has no free account for this worker${reset}`, result: RESULT.ABORTED_NO_ACCOUNT };
     }
-    accountLease = { owner, account: leased.account };
+    const lease = { owner, account: leased.account, token: null };
     if (poolTransport === 'process') {
       const entry = accountsOf(profile).find((item) => item.id === leased.account);
       const read = obtainKey(keySourcesOf(entry.key), env);
       if (!read.key) {
-        releaseAccount();
+        releaseOwner(owner);
         return { ok: false, message: mask(read.error), result: RESULT.ABORTED_NO_KEY };
       }
-      poolEnv.CLAUDE_CODE_OAUTH_TOKEN = read.key;
+      lease.token = read.key;
     }
-    return { ok: true, account: leased.account };
+    return { ok: true, lease };
+  };
+  // The lease that the next run of the child uses: its token goes into poolEnv (process transport). The previous lease is released by the caller.
+  const useLease = (lease) => {
+    accountLease = lease;
+    if (poolTransport === 'process') poolEnv.CLAUDE_CODE_OAUTH_TOKEN = lease.token;
+  };
+  // The account of the first run of the start: leaseNext, then useLease. Returns { ok: true, account } or the refusal of leaseNext.
+  const takeAccount = () => {
+    const taken = leaseNext();
+    if (!taken.ok) return taken;
+    useLease(taken.lease);
+    return { ok: true, account: taken.lease.account };
   };
   if (poolWorker) {
     const refuse = (message, result, code) => {
@@ -740,7 +779,17 @@ if (!direct && !env.OMC_TEAM_WORKER) {
       console.error(`provider-worker: ${error} on account ${account}; the session was already resumed ${MAX_RESUMES} times and is not resumed again`);
       return;
     }
-    pendingFailure = { row, resume: true };
+    // The account of the resumed run is leased before the child is stopped: with no free account the child is left as it is (no SIGTERM) and the
+    // session is not resumed, so a pool that is out of accounts does not end the task.
+    const next = leaseNext();
+    if (!next.ok) {
+      record({ ...baseRow, session_id: row.session_id, result: next.result, reason: next.message, error, account });
+      console.error(`provider-worker: ${error} on account ${account}; the session is not resumed: ${next.message}`);
+      // The child goes on under its account: a later limit row of it is decided again.
+      pendingFailure = null;
+      return;
+    }
+    pendingFailure = { row, resume: true, next: next.lease };
     if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
   };
   // The arguments of a resumed run: the options of the first run without its session flags, then --resume <session id> and the resume text
@@ -777,7 +826,6 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   });
   let result;
   let args = finalArgs;
-  let resumeRefusal = null; // the exit code of a resume that got no account or key (the wrapper ends with it, see the exit below)
   try {
     for (;;) {
       result = await runChild(args, { ...childEnv, ...poolEnv });
@@ -785,19 +833,13 @@ if (!direct && !env.OMC_TEAM_WORKER) {
       // exit 128 + signal number (below), and the model and effort of a provider role are fixed, so an error must be visible.
       // A Claude pool worker is resumed only after a failure row that asked for it (see decide); its session goes on under another account.
       if (!pendingFailure || !pendingFailure.resume || interrupted) break;
-      const { row } = pendingFailure;
+      const { row, next } = pendingFailure;
       pendingFailure = null;
       resumes += 1;
       releaseAccount();
-      const taken = takeAccount();
-      if (!taken.ok) {
-        record({ ...baseRow, session_id: row.session_id, result: taken.result, reason: taken.message, error: row.error });
-        console.error(`provider-worker: the session is not resumed: ${taken.message}`);
-        resumeRefusal = 3; // the refusal code of a start without an account or key
-        break;
-      }
-      record({ ...baseRow, session_id: row.session_id, result: RESULT.RESUMED_ON, error: row.error, account: taken.account, resume: resumes });
-      console.error(`provider-worker: ${row.error} on the previous account; the session is resumed on account ${taken.account} (resume ${resumes} of ${MAX_RESUMES})`);
+      useLease(next);
+      record({ ...baseRow, session_id: row.session_id, result: RESULT.RESUMED_ON, error: row.error, account: next.account, resume: resumes });
+      console.error(`provider-worker: ${row.error} on the previous account; the session is resumed on account ${next.account} (resume ${resumes} of ${MAX_RESUMES})`);
       sessionId = row.session_id;
       args = resumeArgs(finalArgs, row.session_id);
     }
@@ -806,6 +848,8 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     releaseAccount();
     if (leased) localService.release(profile, env);
     removeSettingsCopy();
+    // A lease taken for a resume that did not happen (the wrapper was interrupted) goes back too.
+    if (pendingFailure && pendingFailure.next) releaseOwner(pendingFailure.next.owner);
   }
   // After the child ends the signal handlers are removed (default action): classifying a failure (the quota read up to 15 s, the transcript, the .git digest) no longer swallows SIGTERM/SIGINT/SIGHUP.
   for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.removeAllListeners(signal);
@@ -849,6 +893,5 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   }
   // Exit code: a signal to the wrapper wins over the child signal and the child code (wrapper interrupted: 128 + that signal, also when the child ignored it and ended normally);
   // otherwise the child code, or 128 + the child signal number.
-  // A resume that got no account or key ends the wrapper with its refusal code, not with the signal or status of the child it had ended.
-  process.exit(interrupted ? signalCode(interrupted) : resumeRefusal ?? (result.signal ? signalCode(result.signal) : result.status ?? 0));
+  process.exit(interrupted ? signalCode(interrupted) : result.signal ? signalCode(result.signal) : result.status ?? 0);
 })();

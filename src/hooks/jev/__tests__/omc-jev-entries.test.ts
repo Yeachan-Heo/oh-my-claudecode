@@ -74,9 +74,14 @@ describe('a later OMC_JEV entry of a name replaces the activation an earlier one
   });
 });
 
-describe('OMC_JEV=compaction:active: the removed compaction point is an unknown name, so no point of the registry turns on', () => {
-  it.each(['model-routing', 'session-routing', 'delegation'])('keeps %s off', (point) => {
+describe('OMC_JEV=compaction:active: the compaction point is in the registry and named-only', () => {
+  it.each(['model-routing', 'session-routing', 'delegation', 'content-rule-judge'])('keeps %s off', (point) => {
     expect(stateOf(point, 'compaction:active')).toBe('off');
+  });
+
+  it('turns compaction on', () => {
+    expect(JEV_POINT_NAMES).toContain('compaction');
+    expect(stateOf('compaction', 'compaction:active')).toBe('active');
   });
 
   it('the removed learner-extraction is no registry point: its OMC_JEV entry switches no point on', () => {

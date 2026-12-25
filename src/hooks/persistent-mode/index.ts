@@ -72,6 +72,7 @@ import { truncatePromptForEcho } from '../../lib/truncate-prompt.js';
 import { isModeActive } from '../mode-registry/index.js';
 import { namedWorkflowRuntimeSupported, validateNamedWorkflowState } from '../autopilot/named-workflow-resume-validator.js';
 import type { AutopilotState } from '../autopilot/types.js';
+import { checkResearchGate } from '../../../scripts/lib/research-gate.mjs';
 
 export interface ToolErrorState {
   tool_name: string;
@@ -90,7 +91,7 @@ export interface PersistentModeResult {
    * Which mode triggered the block.
    * @deprecated 'todo-continuation' is no longer produced (the todo gate was unreachable from every entry point); the member is removed in the next major.
    */
-  mode: 'ralph' | 'todo-continuation' | 'autopilot' | 'autoresearch' | 'team' | 'ralplan' | 'skill-active' | 'none';
+  mode: 'ralph' | 'todo-continuation' | 'autopilot' | 'autoresearch' | 'team' | 'ralplan' | 'skill-active' | 'research-gate' | 'none';
   /** Additional metadata */
   metadata?: {
     todoCount?: number;
@@ -2757,6 +2758,15 @@ async function resolvePersistentModeBlock(
     }
   } catch {
     // If skill-state module is unavailable, skip gracefully
+  }
+
+  // Priority 3: Research gate (OMC_RESEARCH_GATE=1), last after every mode. Mirrors the research gate block of
+  // scripts/persistent-mode.mjs; a re-entry of a continuation (stop_hook_active) is not blocked again.
+  if (process.env.OMC_RESEARCH_GATE === '1' && stopContext?.stop_hook_active !== true) {
+    const gate = await checkResearchGate(workingDir, sessionId, process.env);
+    if (gate?.decision === 'block') {
+      return { shouldBlock: true, message: gate.reason, mode: 'research-gate' };
+    }
   }
 
   // No blocking needed. An inactive or terminal mode result is reported here when nothing else blocked.

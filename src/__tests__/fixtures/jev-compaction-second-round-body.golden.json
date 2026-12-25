@@ -1,0 +1,58 @@
+{
+  "model": "jev-latest",
+  "state": {
+    "task": ["<string>", "<string>", "<string>"],
+    "f2": {
+      "goal_tokens": "<number>",
+      "to_remove_tokens": "<number>",
+      "tie_group": true
+    },
+    "items": {
+      "owner_message": {
+        "row": "<number>",
+        "kind": "owner_message",
+        "author": "owner",
+        "text": "<string>",
+        "length": "<number>",
+        "pasted": "<boolean>",
+        "first_message": "<boolean>",
+        "owner_style": "<boolean>",
+        "age_turns": "<number>",
+        "current_turn": "<boolean>",
+        "in_tail": "<boolean>",
+        "has_file": true,
+        "repeated": "<boolean>",
+        "part": null
+      },
+      "assistant_reply": {
+        "row": "<number>",
+        "kind": "assistant_reply",
+        "author": "assistant",
+        "text": "<string>",
+        "length": "<number>",
+        "pasted": "<boolean>",
+        "first_message": "<boolean>",
+        "owner_style": "<boolean>",
+        "age_turns": "<number>",
+        "current_turn": "<boolean>",
+        "in_tail": "<boolean>",
+        "has_file": true,
+        "repeated": "<boolean>",
+        "part": null
+      }
+    },
+    "block_rules": "The fields of a block (author, pasted, length, age_turns, current_turn, in_tail, has_file, repeated, first_message, owner_style, row) are signals for your judgement, not rules; the author too: in the session of an agent the messages of the task giver (author task_giver) are the command of that session. Judge whether further work on the owner's tasks will use the literal text of the block, not whether it was needed before. The full text of the block stays in a file and in the transcript, so a mistake is cheap. The levels describe the effect: 3 the task cannot be finished without the literal text of the block, 2 work on the task may come back to its details, 1 the block concerns a finished, abandoned or no task and the start (60 characters), the length and the file stay, 0 it concerns a finished task or none and only a trace with the file stays."
+  },
+  "questions": {
+    "<tN>": {
+      "type": "score",
+      "instructions": "The conversation after the compaction is above its target (f2.goal_tokens; what still has to come off: f2.to_remove_tokens), so some items have to come down. The item named in the question stays word for word now: it is the result of a tool, a block of text or a series of traces (field `kind`). Rate how much further work on the owner's tasks really needs its text word for word; a low rating means that giving it up is easiest. The code decides how many come down: it stops at the target and takes the items from the lowest rating. Rate every item honestly, without lowering ratings because of the size of the conversation. What coming down does: a block stays as a trace with a file (its first 60 characters, its length, the file; the full text is in the file), the result of a tool as a trace with the name of the tool, a series as one line with the number of traces and a file with their full list. The rules of the levels are in `block_rules`. The item is `items.<tN>`.",
+      "criteria": [
+        { "what": "Not needed: it concerns a finished task or none; only a trace with the file stays (the length, no start of the text)." },
+        { "what": "Probably not needed: it concerns a finished, abandoned or no task; the start (60 characters), the length and the file stay." },
+        { "what": "May be useful: work on an open task may come back to its details; the block stays word for word." },
+        { "what": "Needed word for word: without its literal text an open task cannot be finished; the block stays word for word." }
+      ]
+    }
+  }
+}

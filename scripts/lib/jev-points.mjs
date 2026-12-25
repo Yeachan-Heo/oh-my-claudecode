@@ -12,7 +12,8 @@
  *
  * The variant `script` holds the questions of the plain-Node hook scripts
  * (scripts/*.mjs), which send through scripts/lib/jev-shadow.mjs and
- * scripts/jev-resolve.mjs.
+ * scripts/jev-resolve.mjs; the `hook` variant holds the questions of the
+ * hooks-host module hooks/jev-compaction.mjs, which cannot import Node.
  *
  * A question set is the object sent as `questions` of one resolver call, in
  * resolver-call order (`questionSets`). Points whose copies are identical
@@ -28,11 +29,12 @@
 export const REGISTRY_VERSION = 1;
 
 /**
- * Points that `all` and `all:active` never enable: `delegation` and
+ * Points that `all` and `all:active` never enable: `compaction` sends more than
+ * the bounded excerpts of the other points, and `delegation` and
  * `session-routing` are asked outside the hooks' own judgment path, so each
  * needs its own entry in OMC_JEV.
  */
-export const NAMED_ONLY_POINTS = ['delegation', 'session-routing'];
+export const NAMED_ONLY_POINTS = ['compaction', 'delegation', 'session-routing'];
 
 /** Default excerpt limit for every point without its own entry below. */
 export const DEFAULT_EXCERPT_CHARS = 200;
@@ -44,6 +46,8 @@ export const DEFAULT_EXCERPT_CHARS = 200;
  */
 export const POINT_DEFAULT_EXCERPT_CHARS = {
   'model-routing': 12000,
+  'content-rule-judge': 2000,
+  compaction: 4000,
 };
 
 /**
@@ -52,6 +56,8 @@ export const POINT_DEFAULT_EXCERPT_CHARS = {
  */
 export const POINT_PRIORITY = {
   'model-routing': 'high',
+  'content-rule-judge': 'medium',
+  compaction: 'medium',
 };
 
 /** Share of the minute's limit a priority may use under OMC_JEV_MAX_RPM. */
@@ -122,6 +128,73 @@ const MODEL_ROUTING_ENV_VARIANTS = {
   },
 };
 
+// The hooks module sends the same question with the criteria as an ordered
+// low-to-high list (the shape the API requires for score questions).
+const COMPACTION_HOOK_MAIN_QUESTIONS = {
+  type: 'score',
+  instructions:
+    "How much will the tool result described under this question's name in state.results still be needed for further work on the user's task (state.task)? " +
+    'Judge whether further work will use it, not whether it was needed before.',
+  criteria: [
+    'Not needed: the work it served is finished, or the result is easy to reproduce (a file listing, repository status, a write confirmation, a result repeated later).',
+    'Probably not needed: background from which further work needs at most a conclusion already written in the conversation.',
+    'May be useful: details that further work may come back to.',
+    'Needed: data that further work relies on and that is nowhere else in the conversation (file contents before an edit, numbers for later calculations, findings, an error to fix).',
+  ],
+};
+
+// With OMC_JEV_COMPACT_QUESTION_NAME=1 the question names the result's key
+// (the keys are not sent to the model otherwise), in the endpoint's documented
+// shape. `<NAME>` stands for the result's question key (r1, r2, ...).
+const COMPACTION_HOOK_MAIN_NAMED_TEMPLATE = {
+  type: 'score',
+  instructions: {
+    question: 'How much will the tool result `results.<NAME>` still be needed for further work on the user\'s task (`task`)?',
+    compare: ['`results.<NAME>`', '`task`'],
+    focus: 'Judge whether further work will use it, not whether it was needed before.',
+  },
+  criteria: [
+    { what: 'Not needed: the work it served is finished, or the result is easy to reproduce (a file listing, repository status, a write confirmation, a result repeated later).' },
+    { what: 'Probably not needed: background from which further work needs at most a conclusion already written in the conversation.' },
+    { what: 'May be useful: details that further work may come back to.' },
+    { what: 'Needed: data that further work relies on and that is nowhere else in the conversation (file contents before an edit, numbers for later calculations, findings, an error to fix).' },
+  ],
+};
+
+// The pasted-text question of the compaction module (one request per tag).
+// No TypeScript side sends it.
+const COMPACTION_PASTE_QUESTIONS = {
+  pasted: {
+    type: 'noul',
+    instructions:
+      'Is state.fragment.text entirely text that the user pasted from elsewhere (an answer of another AI, a document, a log, the output of a command), with no part of it written by the user themselves: no instruction to the assistant, decision, answer, opinion, comment, question, note, draft or message of their own?',
+    criteria: {
+      true: 'Everything in it is pasted material; nothing in it is the user\'s own writing.',
+      false: 'The user wrote at least a part of it (even one sentence or a comment between quotations), or it cannot be told.',
+    },
+  },
+};
+
+// The block-verdict questions of the compaction module
+// (OMC_JEV_COMPACT_BLOCKS). `full` is the default shape ({question, compare,
+// focus} instructions, criteria as {what} entries, `<NAME>` standing for the
+// block's question key b1, b2, ...); `shared` names the wording once in the
+// request's state and rates by the level names.
+const COMPACTION_BLOCK_QUESTIONS = {
+  question:
+    "Is the block still needed word for word for further work on the owner's tasks? What the owner asked for and decided in their messages is the direction of the agent's work. There is no task list in the state: open tasks are inferred from the owner's messages (`task` holds only the latest of them, earlier ones are among the blocks). `budget` is a signal of the size of the conversation against its limit, not an order to lower levels.",
+  focus: 'Judge the effect on further work if only a trace and a file were left of the block. The rules of judging are in `block_rules`.',
+  levels: [
+    'Not needed: it concerns a finished task or none; only a trace with the file stays (the length, no start of the text).',
+    'Probably not needed: it concerns a finished, abandoned or no task; the start (60 characters), the length and the file stay.',
+    'May be useful: work on an open task may come back to its details; the block stays word for word.',
+    'Needed word for word: without its literal text an open task cannot be finished; the block stays word for word.',
+  ],
+  rules:
+    "The fields of a block (author, pasted, length, age_turns, current_turn, in_tail, has_file, repeated, first_message, owner_style, row) are signals for your judgement, not rules; the author too: in the session of an agent the messages of the task giver (author task_giver) are the command of that session. Judge whether further work on the owner's tasks will use the literal text of the block, not whether it was needed before. The full text of the block stays in a file and in the transcript, so a mistake is cheap. The levels describe the effect: 3 the task cannot be finished without the literal text of the block, 2 work on the task may come back to its details, 1 the block concerns a finished, abandoned or no task and the start (60 characters), the length and the file stay, 0 it concerns a finished task or none and only a trace with the file stays.",
+  sharedInstructionsTemplate: 'Rate the block `blocks.<NAME>` by the question and the levels in `block_assessment`.',
+};
+
 const DELEGATION_QUESTIONS = {
   delegation: {
     type: 'choice',
@@ -148,6 +221,22 @@ export const JEV_POINTS = {
       script: { questionSets: [MODEL_ROUTING_BASE_QUESTIONS], envVariants: MODEL_ROUTING_ENV_VARIANTS },
     },
   },
+  compaction: {
+    status: 'experimental',
+    calibrationModel: 'not recorded',
+    blocking: true,
+    event: 'session.compact',
+    hook: 'jev-compaction module',
+    summary: 'How much will each tool result still be needed (plus: is a pasted tag the user\'s own writing, and is each block still needed word for word)?',
+    variants: {
+      hook: {
+        main: COMPACTION_HOOK_MAIN_QUESTIONS,
+        mainNamedTemplate: COMPACTION_HOOK_MAIN_NAMED_TEMPLATE,
+        pastes: COMPACTION_PASTE_QUESTIONS,
+        blocks: COMPACTION_BLOCK_QUESTIONS,
+      },
+    },
+  },
   delegation: {
     status: 'experimental',
     calibrationModel: 'not recorded',
@@ -157,6 +246,18 @@ export const JEV_POINTS = {
     summary: 'Should this task go to an agent in this session or to a separate background session?',
     variants: {
       script: { questionSets: [DELEGATION_QUESTIONS] },
+    },
+  },
+  'content-rule-judge': {
+    status: 'experimental',
+    calibrationModel: 'not recorded',
+    blocking: false,
+    event: 'PreToolUse, PostToolUse, Stop',
+    hook: 'content-rules (scripts/lib/content-rule-judge.mjs)',
+    summary: 'Does this call or its response answer a classifier question of a content rule? The questions come from the rule file.',
+    // The questions are the classifier blocks of the rule file, so the point has no fixed question set.
+    variants: {
+      script: { questionSets: [] },
     },
   },
   'session-routing': {

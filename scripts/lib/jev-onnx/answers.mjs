@@ -1,8 +1,8 @@
 /**
  * Answers of the local Jev decision server (`omc jev-onnx serve`). Pure functions with no imports: they read the
  * questions of a Jev request, build the labels and the text a classifier scores, and turn the probabilities it returns
- * into the answer the API returns. The shapes are the ones the hook readers take
- * (scripts/lib/jev-answers.mjs: scoreOf, choiceOf).
+ * into the answer the API returns. The shapes are the ones the TypeScript client validates (src/hooks/jev/types.ts)
+ * and the hook readers take (scripts/lib/jev-answers.mjs: noulIsYes, scoreOf, choiceOf).
  *
  * A score answer is the expected zero-based index of the ordered criteria, sum of i * p(i), so it lies in 0..n-1.
  */
@@ -34,7 +34,7 @@ function checkTexts(values) {
   }
 }
 
-/** The label of one criterion: the string itself, or the `what` of the `{what}` form. */
+/** The label of one criterion: the string itself, or the `what` of the `{what}` form the compaction hook sends. */
 function criterionText(value) {
   return isRecord(value) && 'what' in value ? value.what : value;
 }

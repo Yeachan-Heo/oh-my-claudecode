@@ -11,13 +11,16 @@
 // State: one file per session, tdd-guard.json under the state root (resolveSessionStatePathsForHook). Every write takes the
 // state lock and is atomic. Each stamp is a millisecond time that is strictly greater than every stamp already in the file,
 // so two events in the same millisecond keep their order. The decision reads the file only. Every failure lets the call through.
+import { editFileTargets } from './edit-file-targets.mjs';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { atomicWriteFileSync, withStateFileLockSync } from './atomic-write.mjs';
+import { bashWriteTargets, anyPathJudge } from './bash-write-targets.mjs';
 import { patchTargetsOf, patchWrittenTargetsOf, patchWriterRoot } from './patch-targets.mjs';
 import { maskSecretLiterals } from './secret-mask.mjs';
 import { tokenizeBash, wordValue } from './shell-parse.mjs';
+import { resolveTddRulesRoot } from './state-root.mjs';
 
 export const TDD_STATE_NAME = 'tdd-guard';
 export const TDD_STATE_FILE = 'tdd-guard.json';
@@ -47,13 +50,14 @@ const MODES = new Map([
 const TDD_WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
 // The MCP write tools of the patch group, by bare name (the name without its server prefix): they name their files in path fields or
 // patch headers. apply_patch_undo is not one: it names no file, so the guard cannot judge its target.
-const TDD_PATCH_WRITE_TOOLS = new Set(['apply_patch', 'text_edit']);
+const TDD_PATCH_WRITE_TOOLS = new Set(['apply_patch', 'text_edit', 'edit_file']);
 // The MCP write tools of this plugin (server `t`), by bare name: a call of the patch group always writes, ast_grep_replace writes only with
 // dryRun false (its default is true), lsp_rename only with apply true and OMC_LSP_APPLY=1 (lsp/apply-edit.ts lspApplyEnabled), and
 // lsp_replace_symbol whenever OMC_LSP_APPLY=1 (it has no apply flag and refuses without the variable).
 const TDD_MCP_WRITE_TOOLS = new Map([
   ['apply_patch', () => true],
   ['text_edit', () => true],
+  ['edit_file', () => true],
   ['ast_grep_replace', (input) => input.dryRun === false],
   ['lsp_rename', (input) => input.apply === true && process.env.OMC_LSP_APPLY === '1'],
   ['lsp_replace_symbol', () => process.env.OMC_LSP_APPLY === '1'],
@@ -141,22 +145,201 @@ export function relativeWritePath(data, cwd) {
   return rel === '' ? '.' : rel.split(sep).join('/');
 }
 
-/** A test file, or a test directory or a path under one (relative path, '/' separated). */
-export function isTestPath(rel) {
+/**
+ * The paths (relative to the project root, '/' separated) that a Bash command writes inside it, in command order; a relative target is
+ * resolved against cwd. The targets the scanner cannot read to its end are not listed: they pass, as the guard reads nothing it cannot read.
+ * With contentOnly, a removal (REMOVAL_TARGET) is not listed: it leaves no content to write.
+ */
+export function bashWriteRels(command, cwd, { contentOnly = false } = {}) {
+  if (typeof command !== 'string' || command.trim() === '' || typeof cwd !== 'string') return [];
+  const root = tddProjectRoot(cwd);
+  const rels = [];
+  for (const target of bashWriteTargets(tokenizeBash(command), { cwd, judge: anyPathJudge })) {
+    if (target.unread || (contentOnly && REMOVAL_TARGET.test(target.what))) continue;
+    const rel = relative(root, target.path);
+    if (rel === '' || rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) continue;
+    rels.push(rel.split(sep).join('/'));
+  }
+  return rels;
+}
+
+// The hardening keeps every path a command names, the metadata changes too: chmod, touch and the other metadata commands change the guard files as well.
+const hardeningJudge = { ...anyPathJudge, keep: () => true };
+
+// The judge of the file edit claims (OMC_FILE_LOCKS=1): the hardening's paths, with the file that a copy or move writes into a directory named after
+// its source, and no claim of the directory of an archive extraction (bash-write-targets.mjs, namesEntries).
+const claimJudge = {
+  ...hardeningJudge,
+  namesEntries: true,
+  isDirectory: (path) => {
+    try { return statSync(path).isDirectory(); } catch { return false; }
+  },
+  exists: (path) => {
+    try { statSync(path); return true; } catch { return false; }
+  },
+};
+
+/** The paths a Bash command claims for the file edit claims, as `{what, path}`; the unread ones are not listed. */
+export function absoluteClaimTargets(data, cwd) {
+  if (typeof cwd !== 'string') return [];
+  const command = data?.tool_input?.command ?? data?.toolInput?.command;
+  if (typeof command !== 'string' || command.trim() === '') return [];
+  return bashWriteTargets(tokenizeBash(command), { cwd, judge: claimJudge }).filter((t) => !t.unread).map((t) => ({ what: t.what, path: t.path }));
+}
+
+/**
+ * The writes of a write tool call (isTddWriteCall) or a Bash command, whatever their place, as `{what, path}`: `what` is the
+ * command the scanner found (the tool name for a write tool), `path` an absolute path. The Bash targets the scanner cannot read to its end are not
+ * listed. Other tools write nothing and give no path.
+ */
+export function absoluteWriteTargets(toolName, data, cwd) {
+  if (typeof cwd !== 'string') return [];
+  if (toolName === 'Bash') {
+    const command = data?.tool_input?.command ?? data?.toolInput?.command;
+    if (typeof command !== 'string' || command.trim() === '') return [];
+    return bashWriteTargets(tokenizeBash(command), { cwd, judge: hardeningJudge }).filter((t) => !t.unread).map((t) => ({ what: t.what, path: t.path }));
+  }
+  // A patch call also names the files of its patch headers, an edit_file call those of its sections, resolved against the root the patch writer uses.
+  const patch = TDD_PATCH_WRITE_TOOLS.has(bareToolName(toolName));
+  const root = patch ? patchWriterRoot(cwd) : cwd;
+  const targets = [];
+  for (const input of [data?.tool_input, data?.toolInput]) {
+    if (input === null || typeof input !== 'object' || Array.isArray(input)) continue;
+    for (const value of [...WRITE_PATH_FIELDS.map((field) => input[field]), ...(patch ? patchTargetsOf(input) : []), ...editPaths(toolName, input)]) {
+      if (typeof value === 'string' && value.trim() !== '') targets.push({ what: toolName, path: resolve(root, value) });
+    }
+    for (const value of patchTargetsOf(input)) targets.push({ what: toolName, path: resolve(patchWriterRoot(cwd), value) });
+  }
+  return targets;
+}
+
+/** The first write of a tool call or a Bash command that the hardening refuses (isTddStatePath), as `{what, path}`, or null. */
+export function tddStateTarget(toolName, data, cwd, { rulesDir, stateRoot }) {
+  return absoluteWriteTargets(toolName, data, cwd).find((target) => isTddStatePath(target.path, { rulesDir, stateRoot, what: target.what })) ?? null;
+}
+
+// True when `path` is `dir` or lies under it.
+const within = (path, dir) => {
+  const rel = relative(dir, path);
+  return rel === '' || (rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel));
+};
+
+// The commands that remove or move the path they name: a directory above the guard files is then removed or moved with them. A copy, an
+// extraction or a find -exec enters a directory and writes names of its own, so the directory it enters is not refused (HOOKS.md, Hardening).
+const REMOVING_WHATS = new Set(['rm', 'unlink', 'rmdir', 'shred', 'mv', 'find -delete']);
+const GLOB_CHARS = /[*?[{]/;
+
+/**
+ * True for a path that the hooks and omc tdd-guard alone change: the rules directory `rulesDir` and its files; every tdd-guard*.json under the
+ * state directory <stateRoot>/state (the session file and the legacy file); the session directories <stateRoot>/state/sessions and
+ * <stateRoot>/state/sessions/<id>; the roots themselves (the rules root, the state root, <stateRoot>/state) and every `.omc` directory of any
+ * project (a hook run from a subdirectory outside git reads the rules of its own `.omc`, so the name is what protects them); and any path
+ * with a `.omc/tdd-guard` part. It is also true for a directory above one of these when `what` (the command the scanner found) removes or moves
+ * it, and for a glob that could name one of them. `stateRoot` is the state root of the hook (resolveOmcStateRoot); `rulesDir` is the directory
+ * of the rules (resolveTddRulesRoot + tdd-guard).
+ */
+export function isTddStatePath(absolutePath, { rulesDir, stateRoot, what }) {
+  const rulesRoot = dirname(rulesDir);
+  const stateDir = join(stateRoot, 'state');
+  const sessionsDir = join(stateDir, 'sessions');
+  if (GLOB_CHARS.test(absolutePath)) return globMayNameGuard(absolutePath, rulesRoot, stateRoot);
+  if (within(absolutePath, rulesDir)) return true;
+  if (within(absolutePath, stateDir) && /^tdd-guard.*\.json$/.test(basename(absolutePath))) return true;
+  if (within(absolutePath, sessionsDir) && relative(sessionsDir, absolutePath).split(sep).length <= 1) return true;
+  if (absolutePath === rulesRoot || absolutePath === stateRoot || absolutePath === stateDir || basename(absolutePath) === '.omc') return true;
+  if (absolutePath.split(sep).some((part, i, parts) => part === '.omc' && parts[i + 1] === 'tdd-guard')) return true;
+  if (what !== undefined && !REMOVING_WHATS.has(what)) return false;
+  return [rulesRoot, rulesDir, stateRoot, stateDir, sessionsDir].some((dir) => dir !== absolutePath && within(dir, absolutePath));
+}
+
+// A glob that could name a guard path: its literal part is inside a `.omc` tree, or it lies above one and its first glob segment can be
+// `.omc` (`*`, `.om?`, `.*`). A bracket or a brace is not modelled, so above a `.omc` it is refused too. The scanner expands no glob.
+function globMayNameGuard(path, rulesRoot, stateRoot) {
+  const parts = path.split(sep);
+  const at = parts.findIndex((part) => GLOB_CHARS.test(part));
+  const base = parts.slice(0, at).join(sep) || sep;
+  if (within(base, rulesRoot) || within(base, stateRoot)) return true;
+  const aboveOmc = [rulesRoot, stateRoot].some((dir) => dir !== base && within(dir, base));
+  return aboveOmc && (/[[{]/.test(parts[at]) || globToRegExp(parts[at]).test('.omc'));
+}
+
+// The rules of the guard: <rules root>/tdd-guard/rules.json (the rules root: resolveTddRulesRoot), read by every decision. A field the file
+// has replaces the default field of the same name. testPaths, ignore: globs over the path relative to the project ('/' separated; `*` is one segment, `**` any number).
+// While testPaths holds every default glob, the built-in detection (isDefaultTestPath) applies too: it also knows Tests/, androidTest/,
+// *.Tests project directories, FooTest.java and the other JVM, .NET, PHP and Swift names, conftest.py and the test setup files.
+// sourceExt: the extensions of the guarded source files.
+export const DEFAULT_TDD_RULES = Object.freeze({
+  testPaths: ['**/*.test.*', '**/*.spec.*', '**/*_test.go', '**/test_*.py', '**/*_test.py', '**/test/**', '**/tests/**', '**/__tests__/**', '**/spec/**', '**/e2e/**', '**/__mocks__/**', '**/fixtures/**'],
+  sourceExt: [...SOURCE_EXTENSIONS],
+  ignore: ['**/.omc/**', '**/*.config.*', '**/*.d.ts'],
+});
+const RULE_FIELDS = new Set(Object.keys(DEFAULT_TDD_RULES));
+
+/** The regular expression of a glob of the rules (see DEFAULT_TDD_RULES). */
+function globToRegExp(glob) {
+  let out = '';
+  for (let i = 0; i < glob.length; i++) {
+    const ch = glob[i];
+    if (ch === '*' && glob[i + 1] === '*') {
+      if (glob[i + 2] === '/') { out += '(?:.*/)?'; i += 2; } else { out += '.*'; i += 1; }
+    } else if (ch === '*') out += '[^/]*';
+    else if (ch === '?') out += '[^/]';
+    else out += ch.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+  }
+  return new RegExp(`^${out}$`);
+}
+
+/** The rules of the project: the defaults with the fields of rules.json, and the reason when the file is not usable (defaults then). */
+export function readTddRules(rulesRoot) {
+  const path = join(rulesRoot, 'tdd-guard', 'rules.json');
+  let text;
+  try {
+    text = readFileSync(path, 'utf8');
+  } catch (error) {
+    return error?.code === 'ENOENT' ? { rules: DEFAULT_TDD_RULES, error: null } : { rules: DEFAULT_TDD_RULES, error: 'rules.json cannot be read' };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { rules: DEFAULT_TDD_RULES, error: 'rules.json is not valid JSON' };
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return { rules: DEFAULT_TDD_RULES, error: 'rules.json is not an object' };
+  const unknown = Object.keys(parsed).find((key) => !RULE_FIELDS.has(key));
+  if (unknown !== undefined) return { rules: DEFAULT_TDD_RULES, error: `rules.json has an unknown field "${unknown.slice(0, 80)}"` };
+  const bad = Object.keys(parsed).find((key) => !Array.isArray(parsed[key]) || parsed[key].some((item) => typeof item !== 'string'));
+  if (bad !== undefined) return { rules: DEFAULT_TDD_RULES, error: `rules.json field "${bad}" is not a list of strings` };
+  return { rules: { ...DEFAULT_TDD_RULES, ...parsed }, error: null };
+}
+
+/** The compiled rules: the glob lists as regular expressions, so one decision compiles them once. */
+function compiledRules(rules) {
+  return { ...rules, testRes: rules.testPaths.map(globToRegExp), ignoreRes: rules.ignore.map(globToRegExp), exts: new Set(rules.sourceExt) };
+}
+
+// The default test rules: they also match what globs cannot say (FooTests.java, MyApp.Tests/).
+function isDefaultTestPath(rel) {
   const parts = rel.split('/');
   const name = parts[parts.length - 1];
   if (parts.some((part) => TEST_DIRS.has(part) || TEST_PROJECT_DIR.test(part))) return true;
   return TEST_FILE_PATTERNS.some((pattern) => pattern.test(name));
 }
 
-/** A source file that the order rule guards: a listed source extension, not a test, not a config file, not a declaration file, not under .omc/. */
-export function isGuardedSource(rel) {
-  const parts = rel.split('/');
-  const name = parts[parts.length - 1];
-  if (parts.includes('.omc')) return false;
-  if (!SOURCE_EXTENSIONS.has(extname(name))) return false;
-  if (name.includes('.config.') || name.endsWith('.d.ts')) return false;
-  return !isTestPath(rel);
+/** A test file: the path (relative, '/' separated) matches a testPaths glob. With the default list the built-in names and
+ * directories decide, a test directory itself included. */
+export function isTestPath(rel, rules = DEFAULT_TDD_RULES) {
+  if (rules.testPaths.join('\n') === DEFAULT_TDD_RULES.testPaths.join('\n')) return isDefaultTestPath(rel);
+  // A list that keeps every default glob and adds its own keeps the built-in names (FooTests.java, MyApp.Tests/) as well.
+  if (DEFAULT_TDD_RULES.testPaths.every((glob) => rules.testPaths.includes(glob)) && isDefaultTestPath(rel)) return true;
+  return compiledRules(rules).testRes.some((re) => re.test(rel));
+}
+
+/** A source file that the order rule guards: a sourceExt extension, not ignored, not a test. */
+export function isGuardedSource(rel, rules = DEFAULT_TDD_RULES) {
+  const compiled = compiledRules(rules);
+  if (!compiled.exts.has(extname(rel.split('/').pop()))) return false;
+  if (compiled.ignoreRes.some((re) => re.test(rel))) return false;
+  return !isTestPath(rel, rules);
 }
 
 function isDirectoryPath(path) {
@@ -169,11 +352,14 @@ function isDirectoryPath(path) {
 
 /** True when the rules refuse a write to `rel` (relative to `root`): a source file (isGuardedSource), or a write of an ast-grep or LSP
  * tool to a directory or a pattern (the built-in writers and the patch group name files). A pattern (`src/**`, `src/*.Core`) and a path without an extension are refused; a path with an extension is refused only when
- * it is a directory on disk (`src/MyApp.Core`), checked with statSync. Test files and test directories are not guarded. */
-export function isGuardedWrite(toolName, rel, root) {
-  if (isGuardedSource(rel)) return true;
+ * it is a directory on disk (`src/MyApp.Core`), checked with statSync. Test files, test directories and the directories that an ignore or
+ * testPaths glob names are not guarded. */
+export function isGuardedWrite(toolName, rel, root, rules = DEFAULT_TDD_RULES) {
+  if (isGuardedSource(rel, rules)) return true;
   if (TDD_WRITE_TOOLS.has(toolName) || TDD_PATCH_WRITE_TOOLS.has(bareToolName(toolName))) return false;
-  if (rel.split('/').includes('.omc') || isTestPath(rel)) return false;
+  // A directory named by a glob (gen/**, tests/**) is matched with its trailing slash, as the glob names the files under it.
+  const dir = `${rel}/`;
+  if (rel.split('/').includes('.omc') || isTestPath(rel, rules) || isTestPath(dir, rules) || compiledRules(rules).ignoreRes.some((re) => re.test(dir))) return false;
   const name = basename(rel);
   if (name.includes('*') || extname(name) === '') return true;
   return isDirectoryPath(join(root, rel));
@@ -212,7 +398,7 @@ function tddTargets(toolName, data, cwd, patchPaths) {
   }
   const root = patchWriterRoot(cwd);
   const inputs = [data?.tool_input, data?.toolInput].filter((input) => input !== null && typeof input === 'object' && !Array.isArray(input));
-  const values = inputs.flatMap((input) => [...WRITE_PATH_FIELDS.map((field) => input[field]), ...patchPaths(input)]);
+  const values = inputs.flatMap((input) => [...WRITE_PATH_FIELDS.map((field) => input[field]), ...patchPaths(input), ...editPaths(toolName, input)]);
   const rels = [];
   for (const value of values) {
     if (typeof value !== 'string' || value.trim() === '') continue;
@@ -223,9 +409,27 @@ function tddTargets(toolName, data, cwd, patchPaths) {
   return rels;
 }
 
+// The files the sections of an edit_file call name.
+function editPaths(toolName, input) {
+  return bareToolName(toolName) === 'edit_file' && typeof input.input === 'string' ? editFileTargets(input.input) : [];
+}
+
 /** The state fields that a successful write (isTddWriteCall) sets: `lastTestEditAt` when one of its paths is a test file. */
-export function tddFieldsOfWrite(toolName, data, cwd) {
-  return tddTargets(toolName, data, cwd, patchWrittenTargetsOf).some(isTestPath) ? ['lastTestEditAt'] : [];
+export function tddFieldsOfWrite(toolName, data, cwd, rules = DEFAULT_TDD_RULES) {
+  return tddTargets(toolName, data, cwd, patchWrittenTargetsOf).some((rel) => isTestPath(rel, rules)) ? ['lastTestEditAt'] : [];
+}
+
+/** The `what` of a bashWriteTargets target that removes a path: rm, unlink, rmdir, find -delete, or find or xargs given one of them. */
+export const REMOVAL_TARGET = /^(?:rm|unlink|rmdir|find -delete|(?:find -exec|xargs) (?:rm|unlink|rmdir))$/;
+
+/**
+ * The state fields that a Bash command sets as a test edit: `lastTestEditAt` when one of its write targets is a test file, as a Write of
+ * that file sets it. A removal of a test file is not an edit (it leaves no content), so `rm` does not set it. The exit code is not read: a
+ * command that writes a test file and then fails (the test run in the same command) has still written it, and the refusal of the next
+ * source write would otherwise name a test that the model did write.
+ */
+export function tddFieldsOfBashWrite(command, cwd, rules = DEFAULT_TDD_RULES) {
+  return bashWriteRels(command, cwd, { contentOnly: true }).some((rel) => isTestPath(rel, rules)) ? ['lastTestEditAt'] : [];
 }
 
 const TEST_RUNNERS = new Set(['vitest', 'jest', 'pytest', 'phpunit', 'rspec']);
@@ -1118,4 +1322,42 @@ export function recordTddFields(path, fields) {
   } catch {
     return false;
   }
+}
+
+/** The rule that the model check (tdd-model-guard.mjs) applies, the text of instructions.md by default. */
+export const DEFAULT_TDD_INSTRUCTIONS = [
+  '1. A source change must follow a red run of the failing test for this change: DENY when the test state says no red test run came after the last test edit.',
+].join('\n') + '\n';
+
+/** The rules of the model check from <rules root>/tdd-guard/instructions.md, or null when the file is absent or empty. */
+export function readTddInstructions(rulesRoot) {
+  try {
+    const text = readFileSync(join(rulesRoot, 'tdd-guard', 'instructions.md'), 'utf8').trim();
+    return text === '' ? null : text;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Writes the default rules.json and instructions.md under the rules root of the project (`omc tdd-guard init`, resolveTddRulesRoot). A file
+ * that exists is kept as it is. Returns one entry per file: { path, created }.
+ */
+export async function writeTddGuardDefaults(projectDir) {
+  const dir = join(await resolveTddRulesRoot(projectDir), 'tdd-guard');
+  mkdirSync(dir, { recursive: true });
+  const files = [
+    ['rules.json', `${JSON.stringify(DEFAULT_TDD_RULES, null, 2)}\n`],
+    ['instructions.md', DEFAULT_TDD_INSTRUCTIONS],
+  ];
+  return files.map(([name, text]) => {
+    const path = join(dir, name);
+    try {
+      writeFileSync(path, text, { flag: 'wx' });
+      return { path, created: true };
+    } catch (error) {
+      if (error?.code === 'EEXIST') return { path, created: false };
+      throw error;
+    }
+  });
 }

@@ -289,9 +289,8 @@ describe('collectJevStatus', () => {
   it('gives each point its state from pointState and lists the named-only points too', () => {
     const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'model-routing:active' }), NOW);
     const states = Object.fromEntries(status.points.map((point) => [point.name, point.state]));
-    expect(states).toMatchObject({ 'model-routing': 'active', delegation: 'off', 'session-routing': 'off' });
-    expect(Object.keys(states)).not.toContain('compaction');
-    expect(Object.keys(states)).toEqual(expect.arrayContaining(['delegation', 'session-routing']));
+    expect(states).toMatchObject({ 'model-routing': 'active', delegation: 'off', 'session-routing': 'off', compaction: 'off' });
+    expect(Object.keys(states)).toEqual(expect.arrayContaining(['compaction', 'delegation', 'session-routing', 'content-rule-judge']));
     expect(status.state).toBe('active');
     expect(status.reason).toBeNull();
   });

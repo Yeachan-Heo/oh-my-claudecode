@@ -169,6 +169,30 @@ describe('parseJevEnv tri-state parity', () => {
     expect(parseJevEnv('model-routing', strict)).toBe('shadow');
     expect(pointState('model-routing', parseJevConfig(strict))).toBe('shadow');
   });
+
+  it.each([
+    ['released', {}],
+    ['strict', STRICT],
+  ])('named-only compaction: all and all:active leave it off; only its own entry enables it, in its own mode (%s)', (_reading, extra) => {
+    const cases = [
+      ['all', 'off'],
+      ['all:active', 'off'],
+      ['all:active,compaction', 'shadow'],
+      ['all,compaction:active', 'active'],
+      ['compaction', 'shadow'],
+      ['compaction:active', 'active'],
+      ['compaction:off', 'off'],
+      ['compaction:active,compaction:off', 'off'],
+      ['model-routing:active', 'off'],
+    ];
+    for (const [value, expected] of cases) {
+      const env = baseEnv({ OMC_JEV: value, ...extra });
+      expect(parseJevEnv('compaction', env), value).toBe(expected);
+      expect(pointState('compaction', parseJevConfig(env)), value).toBe(expected);
+      // Every other point keeps the `all` semantics.
+      expect(parseJevEnv('model-routing', env), value).toBe(pointState('model-routing', parseJevConfig(env)));
+    }
+  });
 });
 
 describe('entry modifiers: the script channel reads them as the TS config does', () => {
@@ -189,7 +213,7 @@ describe('entry modifiers: the script channel reads them as the TS config does',
   ])('OMC_JEV=%j matches the TS config for every point, in both readings', (value) => {
     for (const extra of [{}, STRICT]) {
       const env = { TYPESAFE_API_KEY: 'test-key', OMC_JEV: value, ...extra };
-      for (const point of ['model-routing', 'delegation', 'session-routing']) {
+      for (const point of ['model-routing', 'delegation', 'session-routing', 'compaction']) {
         expect(parseJevEnv(point, env), `${value} ${point} ${JSON.stringify(extra)}`).toBe(pointState(point, parseJevConfig(env)));
       }
     }
@@ -264,7 +288,9 @@ describe('point:shadow: a named shadow entry wins over all:active; the last entr
   const env = (omcJev, extra = {}) => ({ OMC_JEV: omcJev, TYPESAFE_API_KEY: 'test-key', ...extra });
 
   it.each([
-    ['all:active,model-routing:shadow', { 'model-routing': 'shadow', delegation: 'off', 'session-routing': 'off' }],
+    ['all:active,model-routing:shadow', { 'model-routing': 'shadow', delegation: 'off', 'session-routing': 'off', compaction: 'off' }],
+    ['all:active,compaction:shadow', { 'model-routing': 'active', compaction: 'shadow' }],
+    ['all:active,compaction:active', { 'model-routing': 'active', compaction: 'active' }],
     ['all:active,session-routing:active,delegation:off,model-routing:shadow', { 'model-routing': 'shadow', delegation: 'off', 'session-routing': 'active' }],
     ['all:active,delegation:off', { 'model-routing': 'active', delegation: 'off', 'session-routing': 'off' }],
     ['all:active', { 'model-routing': 'active', delegation: 'off', 'session-routing': 'off' }],
@@ -315,6 +341,9 @@ describe('point:shadow: a named shadow entry wins over all:active; the last entr
     // delegation is named-only: `all:active` alone never turns it on.
     expect(state('all:active', 'delegation')).toBe('off');
     expect(state('all:active', 'model-routing')).toBe('active');
+    expect(state('all:active', 'compaction')).toBe('off');
+    expect(state('all:active,compaction:active', 'compaction')).toBe('active');
+    expect(state('all:active,compaction:shadow', 'compaction')).toBe('shadow');
   });
 
   it('TS track: a later entry of the same name takes the point back from :off; the last entry wins, as in parseJevEnv', () => {
@@ -394,11 +423,11 @@ describe('parseJevEnv plan mode (OMC_JEV_PLAN_MODE)', () => {
 describe('OMC_JEV_PROFILE: the script channel and the TS channel agree on every point', () => {
   // Every registered point: a point a later change adds joins the matrix without an edit here.
   const POINTS = JEV_POINT_NAMES;
-  const ALL_SHADOW = ['model-routing'];
+  const ALL_SHADOW = ['model-routing', 'content-rule-judge'];
   const PROFILES = [undefined, '', 'all-shadow', 'minimal', 'off'];
   const OMC_JEV_VALUES = [
-    undefined, '', 'off', 'all', 'all:active', 'all:off', 'model-routing:active', 'delegation:off',
-    'delegation:active', 'session-routing:shadow', 'all:active,delegation:off', 'all:off,session-routing:active', 'model-routing:shadow,all:active',
+    undefined, '', 'off', 'all', 'all:active', 'all:off', 'model-routing:active', 'delegation:off', 'delegation:active',
+    'compaction:active', 'all:active,compaction:active', 'session-routing:shadow', 'all:active,delegation:off', 'all:off,session-routing:active', 'model-routing:shadow,all:active',
   ];
 
   /** One environment: the key and the log directory are set; the profile and OMC_JEV only when given. Quiet, so the unknown-profile line stays out of the output. */

@@ -91,10 +91,14 @@ export function buildHookRegistry(hooksJson: HooksJson): HookRegistryEntry[] {
   const entries: HookRegistryEntry[] = [];
   for (const [event, groups] of Object.entries(hooksJson)) {
     if (!HOOK_EVENTS.includes(event as HookEvent)) continue;
+    // Groups sharing a matcher form one sequence: SessionStart '*' holds two groups, and their order is the array order.
+    const positions = new Map<string, number>();
     for (const [groupIndex, group] of groups.entries()) {
-      group.hooks.forEach((hook, order) => {
+      for (const hook of group.hooks) {
+        const order = positions.get(group.matcher) ?? 0;
+        positions.set(group.matcher, order + 1);
         const parsed = parseEntrypointCommand(hook.command, hook.args);
-        if (!parsed) return;
+        if (!parsed) continue;
         const riskClass = riskClassForEntrypoint(parsed.entrypoint);
         entries.push({
           id: entryId(event, group.matcher, parsed.entrypoint, parsed.args),
@@ -109,7 +113,7 @@ export function buildHookRegistry(hooksJson: HooksJson): HookRegistryEntry[] {
           riskClass,
           failMode: failModeForRisk(riskClass),
         });
-      });
+      }
     }
   }
   return entries;
@@ -155,6 +159,11 @@ export function validateRegistryAgainstHooksJson(
   return issues;
 }
 
+/** The empty matcher selects every input, as `*` does; hooks.json declares UserPromptExpansion with the empty matcher. */
+function matchesEveryInput(matcher: string): boolean {
+  return matcher === '*' || matcher === '';
+}
+
 /** Registry entries applicable to one event+matcher input, in execution order. */
 export function selectApplicableEntries(
   registry: readonly HookRegistryEntry[],
@@ -165,7 +174,7 @@ export function selectApplicableEntries(
     .filter(
       (e) =>
         e.event === event &&
-        (e.matcher === '*' ||
+        (matchesEveryInput(e.matcher) ||
           (matcherInput !== undefined &&
             e.matcher.split('|').includes(matcherInput))),
     )

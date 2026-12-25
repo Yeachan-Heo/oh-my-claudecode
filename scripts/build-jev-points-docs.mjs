@@ -37,6 +37,10 @@ const DOC_PATH = join(REPO_ROOT, 'docs', 'JEV.md');
 const typeLabel = (type) =>
   type === 'noul' ? 'Noul' : type === 'score' ? 'Score' : type === 'choice' ? 'Choice' : type;
 
+/** The table's names for the registry's variant keys, in display order. */
+const PATH_LABELS = { script: 'node', hook: 'hook' };
+const PATH_ORDER = ['script', 'hook'];
+
 /** The type labels of one question set, in set order. */
 function setTypes(set) {
   const labels = [];
@@ -47,22 +51,46 @@ function setTypes(set) {
   return labels;
 }
 
-/** "Noul + Score" for one sending path: the labels of its question sets, in set order. */
+/**
+ * "Noul + Score" for one sending path. The script variant holds question sets;
+ * the hooks-host compaction module holds the main score question plus the
+ * optional paste question and the optional block verdicts (the blocks are
+ * rated by level, like a score question). The named main template is the same
+ * question in the named shape, not another type.
+ */
 function pathTypes(variant) {
-  const labels = [];
-  for (const set of variant.questionSets) {
-    for (const label of setTypes(set)) {
-      if (!labels.includes(label)) labels.push(label);
+  if (variant?.questionSets) {
+    const labels = [];
+    for (const set of variant.questionSets) {
+      for (const label of setTypes(set)) {
+        if (!labels.includes(label)) labels.push(label);
+      }
     }
+    return labels.join(' + ') || '—';
   }
-  return labels.join(' + ') || '—';
+  return ['Score', 'Noul paste', 'block score'].join(' + ');
 }
 
 /**
- * The Type cell: the question types the point's script sender asks.
+ * The Type cell. One label ("Noul + Score") when every sending path of the
+ * point asks the same types; otherwise the types per path
+ * ("node: Noul + Score; hook: Score + Noul paste + block score"), so a reader of
+ * one path sees the whole contract. The hooks-host compaction path also says
+ * that its paste and block questions depend on their options.
  */
 function typeCell(point) {
-  return pathTypes(JEV_POINTS[point].variants.script);
+  const { variants } = JEV_POINTS[point];
+  const cells = PATH_ORDER.filter((path) => variants[path]).map((path) => {
+    const types = pathTypes(variants[path]);
+    const shown =
+      path === 'hook'
+        ? `${types} (paste and block score depend on OMC_JEV_COMPACT_PASTES and OMC_JEV_COMPACT_BLOCKS)`
+        : types;
+    return { types, shown: `${PATH_LABELS[path]}: ${shown}` };
+  });
+  const distinct = new Set(cells.map((cell) => cell.types));
+  if (distinct.size === 1) return cells[0].types;
+  return cells.map((cell) => cell.shown).join('; ');
 }
 
 export function renderStatusBlock() {

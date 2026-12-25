@@ -206,6 +206,21 @@ describe('TDD guard, order mode (OMC_TDD_GUARD=always) through the production ho
     expect(edit.reason).toContain('no test file was edited yet');
   });
 
+  it('does not guard apply_patch or text_edit of a file without an extension, or of a directory', () => {
+    mkdirSync(join(ws, 'lib', 'pkg.core'), { recursive: true });
+    const writes = [
+      { tool_name: 'mcp__plugin_oh-my-claudecode_t__apply_patch', tool_input: { input: '*** Begin Patch\n*** Update File: Makefile\n@@\n-a\n+b\n*** End Patch' } },
+      { tool_name: 'mcp__plugin_oh-my-claudecode_t__apply_patch', tool_input: { input: '*** Begin Patch\n*** Add File: Dockerfile\n+FROM scratch\n*** End Patch' } },
+      { tool_name: 'mcp__plugin_oh-my-claudecode_t__apply_patch', tool_input: { input: '*** Begin Patch\n*** Update File: LICENSE\n@@\n-a\n+b\n*** End Patch' } },
+      { tool_name: 'mcp__plugin_oh-my-claudecode_t__apply_patch', tool_input: { input: '*** Begin Patch\n*** Update File: lib/pkg.core\n@@\n-a\n+b\n*** End Patch' } },
+      { tool_name: 'mcp__plugin_oh-my-claudecode_t__text_edit', tool_input: { path: 'Makefile', old_string: 'a', new_string: 'b' } },
+    ];
+    for (const write of writes) {
+      const run = runHook('pre-tool-enforcer.mjs', { cwd: ws, ...write }, TDD_ALWAYS);
+      expect(run.denied, `${JSON.stringify(write.tool_input)} is not a source file: ${run.detail}`).toBe(false);
+    }
+  });
+
   it('counts a test edit made by apply_patch as a test edit, so the source edit goes through', () => {
     const post = runHook('post-tool-verifier.mjs', {
       cwd: ws,
@@ -1217,6 +1232,12 @@ describe('TDD guard, arming by the tdd skill (OMC_TDD_GUARD=1)', () => {
     expect(run.reason).toContain(ORDER_REFUSAL);
   });
 
+  it('records a red run for a failed test command that runs under omc secret proxy', () => {
+    FAIL_BASH("omc secret proxy --names TOKEN -- bash -c 'npm test'", TDD_ORDER);
+    const state = JSON.parse(readFileSync(findStateFile(), 'utf8')) as Record<string, unknown>;
+    expect(typeof state.lastRedAt, 'the inner test command is a red run').toBe('number');
+  });
+
   it('arms with the plugin-prefixed skill name oh-my-claudecode:tdd', () => {
     runHook('pre-tool-enforcer.mjs', { tool_name: 'Skill', tool_input: { skill: 'oh-my-claudecode:tdd' } }, TDD_ORDER);
     const run = runHook('pre-tool-enforcer.mjs', { tool_name: 'Edit', tool_input: { file_path: 'src/a.ts', old_string: 'a', new_string: 'b' } }, TDD_ORDER);
@@ -1302,6 +1323,29 @@ describe('TDD guard, redirections, test layouts and MCP writes (order and strict
     expect(PRE_EDIT('src/a.ts').denied, 'before the run the source write is allowed').toBe(false);
     POST_BASH('npx vitest run 2>&1', PASS, TDD_ALWAYS);
     expect(PRE_EDIT('src/a.ts').denied, 'the green run with 2>&1 refuses the source write').toBe(true);
+  });
+
+  it('rm of a test file after a red run is not a test edit: the source write stays allowed in strict mode', () => {
+    editTest();
+    FAIL_BASH('npx vitest run', STRICT);
+    expect(preSource().denied, 'the red run lets the source write through').toBe(false);
+    POST_BASH('rm -f src/a.test.ts', '', STRICT);
+    expect(preSource().denied, 'the removal does not make the red run stale').toBe(false);
+  });
+
+  it('a write to a test file after a red run is still a test edit in strict mode', () => {
+    editTest();
+    FAIL_BASH('npx vitest run', STRICT);
+    POST_BASH('echo x > src/a.test.ts', '', STRICT);
+    expect(preSource().denied, 'the redirect rewrites the test, so the red run is stale').toBe(true);
+  });
+
+  it('rm of a test file after a green run is not a test edit: the source write stays refused in order and always modes', () => {
+    POST_EDIT_OK('src/a.test.ts', TDD_ALWAYS);
+    POST_BASH('npx vitest run', PASS, TDD_ALWAYS);
+    expect(PRE_EDIT('src/a.ts').denied, 'the green run refuses the source write').toBe(true);
+    POST_BASH('rm -f src/a.test.ts', '', TDD_ALWAYS);
+    expect(PRE_EDIT('src/a.ts').denied, 'the removal does not reopen the source write').toBe(true);
   });
 
   it.each<[string, string]>([
@@ -1591,6 +1635,9 @@ describe('TDD guard, redirections, test layouts and MCP writes (order and strict
     ['ast_grep_replace on a directory with dryRun false', 'mcp__t__ast_grep_replace', { path: 'src', dryRun: false }, true],
     ['ast_grep_replace without a path with dryRun false', 'mcp__t__ast_grep_replace', { dryRun: false }, true],
     ['ast_grep_replace on a test directory with dryRun false', 'mcp__t__ast_grep_replace', { path: 'tests', dryRun: false }, false],
+    ['edit_file of a source file, plugin server name', 'mcp__plugin_oh-my-claudecode_t__edit_file', { input: '[src/a.ts#AB]' }, true],
+    ['edit_file of a test file, plugin server name', 'mcp__plugin_oh-my-claudecode_t__edit_file', { input: '[src/a.test.ts#AB]' }, false],
+    ['edit_file naming a test file and then a source file', 'edit_file', { input: '[src/a.test.ts#AB]\n[src/a.ts#CD]' }, true],
     ['Edit of a Vitest setup file', 'Edit', { file_path: 'vitest.setup.ts', old_string: 'a', new_string: 'b' }, false],
     ['Edit of an application setup module', 'Edit', { file_path: 'app.setup.ts', old_string: 'a', new_string: 'b' }, true],
     ['another server\'s lsp_rename with apply true is still a write by bare name', 'mcp__other__lsp_rename', { file: 'src/a.ts', apply: true }, true],

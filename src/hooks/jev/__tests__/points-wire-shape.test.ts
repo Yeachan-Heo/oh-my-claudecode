@@ -16,7 +16,9 @@ import { resolveExcerptChars, serializeQuestions } from '../../../../scripts/jev
 function allQuestionSets(): Array<[string, JevQuestions]> {
   const out: Array<[string, JevQuestions]> = [];
   for (const [name, point] of Object.entries(JEV_POINTS)) {
-    point.variants.script.questionSets.forEach((set, index) => {
+    const variant = point.variants.script;
+    if (!variant || !('questionSets' in variant)) continue;
+    variant.questionSets.forEach((set, index) => {
       out.push([`${name}#${index}`, set]);
     });
   }

@@ -190,6 +190,7 @@ function startProcessResume(profile) {
     OMC_ACCOUNTS_STATE_DIR: statePath(profile, process.env, 'accounts'),
     OMC_ACCOUNTS_PROFILE: profile.name,
   };
+  delete env.OMC_ACCOUNTS_GUARD;
   runChild(claude, ['--resume', resume.session, ...resume.rest], env, { unstarted: () => {}, ended: () => {} });
 }
 

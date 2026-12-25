@@ -14,61 +14,24 @@
 
 import {
   existsSync,
-  readFileSync,
   writeFileSync,
   mkdirSync,
   unlinkSync,
 } from 'fs';
 import { join } from 'path';
-import { homedir } from 'os';
 import { execFileSync } from 'child_process';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
+import { yieldToDispatcher } from './lib/stop-primary.mjs';
+import { isCodeSimplifierEnabled, readGlobalOmcConfig } from './lib/global-omc-config.mjs';
 
 // Opt-in text cleaning (OMC_CONTEXT_TEXT_SANITIZE=1 or true): file names from git are escaped, not cleaned, only when the switch is on.
 let contextText = null;
 const DEFAULT_EXTENSIONS = ['.ts', '.tsx', '.js', '.jsx', '.py', '.go', '.rs'];
 const DEFAULT_MAX_FILES = 10;
 const MARKER_FILENAME = 'code-simplifier-triggered.marker';
-
-function readJsonFile(filePath) {
-  try {
-    if (!existsSync(filePath)) return null;
-    return JSON.parse(readFileSync(filePath, 'utf-8'));
-  } catch {
-    return null;
-  }
-}
-
-// Mirrors src/utils/paths.ts:getGlobalOmcConfigCandidates('config.json'):
-// OMC_HOME alone when set; otherwise the XDG config root on Linux/Unix, then
-// the legacy ~/.omc fallback. The first file that exists wins.
-function getGlobalOmcConfigCandidates() {
-  const explicitRoot = process.env.OMC_HOME?.trim();
-  if (explicitRoot) return [join(explicitRoot, 'config.json')];
-
-  const home = process.platform === 'win32'
-    ? process.env.USERPROFILE || process.env.HOME || homedir()
-    : process.env.HOME || homedir();
-  const legacy = join(home, '.omc', 'config.json');
-  if (process.platform === 'win32' || process.platform === 'darwin') return [legacy];
-
-  const configHome = process.env.XDG_CONFIG_HOME || join(homedir(), '.config');
-  return [...new Set([join(configHome, 'omc', 'config.json'), legacy])];
-}
-
-function readOmcConfig() {
-  for (const configPath of getGlobalOmcConfigCandidates()) {
-    if (existsSync(configPath)) return readJsonFile(configPath);
-  }
-  return null;
-}
-
-function isEnabled(config) {
-  return config?.codeSimplifier?.enabled === true;
-}
 
 function getModifiedFiles(cwd, extensions, maxFiles) {
   try {
@@ -113,6 +76,7 @@ function buildMessage(files) {
 }
 
 async function main() {
+  if (yieldToDispatcher()) return;
   try {
     const input = await readStdin();
     let data = {};
@@ -126,9 +90,9 @@ async function main() {
 
     const cwd = data.cwd || data.directory || process.cwd();
     const stateDir = join(await resolveOmcStateRoot(cwd), 'state');
-    const config = readOmcConfig();
+    const config = readGlobalOmcConfig();
 
-    if (!isEnabled(config)) {
+    if (!isCodeSimplifierEnabled(config)) {
       process.stdout.write(JSON.stringify({ continue: true }) + '\n');
       return;
     }

@@ -28,6 +28,7 @@ const COMMAND_NAMES = Object.freeze([
   'provider-slot-hold',
   'provider-local-service',
   'provider-accounts-launch',
+  'provider-local-service',
   'provider-quota',
   'provider-quota-guard',
   'provider-proxy',
@@ -315,6 +316,26 @@ function resolveClaudeBinary(profile, env = process.env, selfPath = null) {
   return null;
 }
 
+// Copies of the provider launcher in its state directory: <profile>-<pid>.json, or the staging name of one. A copy older than `days` days goes
+// unless its launcher is still alive (EPERM counts as alive). Other names are left alone.
+const STATE_COPY_NAME = /^[A-Za-z0-9._-]+-(\d+)\.json(?:\.\d+\.tmp)?$/;
+function launcherAlive(pid) {
+  try { process.kill(pid, 0); return true; } catch (e) { return Boolean(e && e.code === 'EPERM'); }
+}
+function sweepStateCopies(dir, days = 2) {
+  const limit = Date.now() - days * 86400_000;
+  let names;
+  try { names = readdirSync(dir); } catch { return; }
+  for (const name of names) {
+    const match = STATE_COPY_NAME.exec(name);
+    if (!match || launcherAlive(Number(match[1]))) continue;
+    const file = join(dir, name);
+    try {
+      if (statSync(file).mtimeMs < limit) unlinkSync(file);
+    } catch { /* raced with another start */ }
+  }
+}
+
 // Removes stale copies (older than `days` days). Only names that match COPY_PATTERN are removed.
 function sweepCopies(dir, days = 2) {
   const limit = Date.now() - days * 86400_000;
@@ -406,6 +427,73 @@ function projectSettingSources(dir) {
   const sources = PROJECT_SETTING_FILES.map((name) => ({ file: join(dir, '.claude', name), dirs: [dir] }));
   const main = mainCheckoutDir(dir);
   if (main && main !== dir) sources.splice(1, 0, { file: join(main, '.claude', 'settings.local.json'), dirs: [main, dir] });
+  return sources;
+}
+
+// The directory of the work tree `start` belongs to: the directory itself or the nearest one above it with a .git entry (a
+// directory in a main checkout, a file in a linked work tree). Null outside any work tree.
+function workTreeRootOf(start) {
+  for (let dir = start; ; dir = dirname(dir)) {
+    if (existsSync(join(dir, '.git'))) return dir;
+    if (dirname(dir) === dir) return null;
+  }
+}
+
+// The output of `git rev-parse <flag>` in `root`, trimmed; '' when git fails or prints nothing.
+function gitRevParse(root, flag) {
+  const r = spawnSync('git', ['rev-parse', flag], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  return r.status === 0 ? String(r.stdout).trim() : '';
+}
+
+// The main checkout of the work tree `root` with a .git file, from git's shared directory: a linked work tree's shared
+// directory is the .git of its main checkout. A submodule checkout is a main checkout of its own (its git directory is the
+// shared one, under the .git/modules of its superproject), so it has no main checkout to read and gives null. A linked work
+// tree of a submodule names no main checkout this way and throws, as does any other layout git cannot name. Unlike
+// mainCheckoutDir, a failure is an error and not null: the caller must not decide on settings it could not see.
+function mainCheckoutOf(root) {
+  const common = gitRevParse(root, '--git-common-dir');
+  const gitDir = gitRevParse(root, '--git-dir');
+  if (!common || !gitDir) throw new Error(`work tree ${root} cannot be read by git (git rev-parse failed); make git able to read the work tree`);
+  const shared = resolve(root, common);
+  if (resolve(root, gitDir) === shared) {
+    if (gitRevParse(root, '--show-superproject-working-tree')) return null;
+    throw new Error(`work tree ${root} keeps its git directory in ${shared} and has no superproject; its main checkout cannot be named`);
+  }
+  if (basename(shared) !== '.git') throw new Error(`linked work tree ${root} does not name its main checkout: its shared git directory ${shared} does not end in .git (a linked work tree of a submodule is refused)`);
+  return dirname(shared);
+}
+
+// The project settings files the Read gate of read-budget-preflight.mjs judges, for a session whose directories are `dirs`
+// (the working directory and CLAUDE_PROJECT_DIR). Each directory counts its own files and those of the directories above it,
+// up to the root of its work tree; outside a work tree only the directory itself counts. A linked work tree also brings the
+// local file of its main checkout, whose relative rules count from the checkout and from the work tree. A file is listed once,
+// under the directory it belongs to (the same file reached through two directories is one source). A directory counts by its
+// real path (physicalPath), so a symbolic link into a work tree counts from the work tree it lies in. A submodule checkout adds
+// no main checkout file. Unlike projectSettingSources, which the provider worker uses unchanged, a linked work tree whose main
+// checkout cannot be named throws, and so does a linked work tree of a submodule.
+function readGateSettingSources(dirs) {
+  const sources = [];
+  const seen = new Set();
+  const add = (file, anchors) => {
+    let key = resolve(file);
+    try { key = realpathSync(file); } catch { /* a file that does not exist keeps its resolved path */ }
+    if (seen.has(key)) return;
+    seen.add(key);
+    sources.push({ file, dirs: anchors });
+  };
+  for (const start of dirs.map((dir) => physicalPath(dir))) {
+    const root = workTreeRootOf(start);
+    const chain = [start];
+    for (let dir = start; root && dir !== root;) {
+      dir = dirname(dir);
+      chain.push(dir);
+    }
+    for (const dir of chain) for (const name of PROJECT_SETTING_FILES) add(join(dir, '.claude', name), [dir]);
+    if (root && statSync(join(root, '.git')).isFile()) {
+      const main = mainCheckoutOf(root);
+      if (main) add(join(main, '.claude', 'settings.local.json'), [main, root]);
+    }
+  }
   return sources;
 }
 
@@ -608,7 +696,7 @@ function settingsReadRules(file, label) {
 // The documented managed settings file of a platform: the path the host names per system (the file applies above every other level).
 function systemManagedSettingsFile(env = process.env, platform = process.platform) {
   if (platform === 'darwin') return '/Library/Application Support/ClaudeCode/managed-settings.json';
-  if (platform === 'win32') return join(env.ProgramFiles || 'C:\\Program Files', 'ClaudeCode', 'managed-settings.json');
+  if (platform === 'win32') return join(env.ProgramW6432 || env.ProgramFiles || 'C:\\Program Files', 'ClaudeCode', 'managed-settings.json');
   return '/etc/claude-code/managed-settings.json';
 }
 // The managed settings file whose Read rules are read. A test or an installation passes its own path through OMC_PROVIDER_MANAGED_SETTINGS_FILE,
@@ -653,9 +741,9 @@ function orgPolicyPaths(configDir, env = process.env, platform = process.platfor
   if (typeof override === 'string' && override.trim()) bases.push(resolve(override));
   return [...new Set(bases)].flatMap((base) => managedFilesOf(base)).concat(join(configDir, 'remote-settings.json'), ...hybridSettingsFiles(configDir), ...plists);
 }
-// Whether an organization policy source of the host exists (the paths of orgPolicyPaths). This module reads none of them, so the presence of one, whatever
-// it holds, makes the caller give up its judgment of the Read rules. A check that fails counts as present (no permission, an unreadable directory, a name
-// the system refuses), and so does every Windows host: its registry policy is not read, and no cheap proof that it is absent exists.
+// Whether an organization policy source of the host exists (the paths of orgPolicyPaths, and on Windows the registry values of registryPolicyPresent). This
+// module reads none of them, so the presence of one, whatever it holds, makes the caller give up its judgment of the Read rules. A check that fails counts
+// as present (no permission, an unreadable directory, a name the system refuses).
 const absentEntry = (e) => Boolean(e) && (e.code === 'ENOENT' || e.code === 'ENOTDIR');
 function entryPresent(file) {
   try { lstatSync(file); return true; } catch (e) { return !absentEntry(e); }
@@ -673,12 +761,82 @@ function wslHost(env, procVersion) {
 function readProcVersion() {
   try { return readFileSync('/proc/version', 'utf8'); } catch { return ''; }
 }
-// A WSL host is judged like a Windows host, and so is a host that names its policy folder through CLAUDE_CODE_MANAGED_SETTINGS_PATH (the folder is
-// not read here, so its presence counts). The organization policy paths are read through orgPolicyPaths.
-function orgPolicyPresent(configDir, env = process.env, platform = process.platform, procVersion = readProcVersion()) {
-  if (platform === 'win32' || wslHost(env, procVersion)) return true;
+// The Windows policy is the JSON text of the `Settings` value under HKLM\SOFTWARE\Policies\ClaudeCode, then under the same key in HKCU (managed-settings:
+// "Windows HKLM registry" and "Windows HKCU registry"). A reg.exe read gives an exit code and a listing. Microsoft documents only 0 (success) and 1 (failure,
+// access denied included), so the exit code alone proves nothing: a subkey or a value counts as absent only when a read with exit code 0 lists its parent
+// without it. Every other result is 'unknown', and unknown counts as present. Names of keys and values and the REG_ type names are not translated, so the
+// listing is read by name, never by its messages. Each read has the time limit REG_TIMEOUT_MS; a check makes at most five reads (HKLM 2, HKCU 3).
+const REG_TIMEOUT_MS = 1000;
+// reg.exe names a key by its full hive name in its listing (`HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Google`), so the full name is built from the key asked for.
+const REG_FULL_HIVE = { HKLM: 'HKEY_LOCAL_MACHINE', HKCU: 'HKEY_CURRENT_USER' };
+// One reg.exe `query` of a key without /v, which lists its values and subkeys: { path, lines }, where path is the full name of the key in lower case and lines
+// the listing, or null when the read did not succeed (a spawn error, the time limit, a signal, an exit code other than 0, a hive other than HKLM or HKCU, or a
+// non-empty listing that names neither the key nor one of its subkeys). reg.exe prints the key's own line only when the key holds values: a key without values
+// lists a blank line and its subkeys, and a key without values or subkeys lists nothing, which with exit code 0 is an empty key. `runner` takes the arguments of
+// spawnSync; the default is spawnSync, the tests pass their own.
+function regListing(key, env, runner) {
+  const cut = key.indexOf('\\');
+  const full = cut < 0 ? undefined : REG_FULL_HIVE[key.slice(0, cut)];
+  if (!full) return null;
+  // The full path under the system root: a bare name would also be searched for in the working directory on Windows. No shell, no window.
+  const exe = win32Path.join(env.SystemRoot || 'C:\\Windows', 'System32', 'reg.exe');
+  let result;
+  try {
+    result = runner(exe, ['query', key], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: REG_TIMEOUT_MS, windowsHide: true });
+  } catch {
+    return null;
+  }
+  if (!result || result.error || result.signal || result.status !== 0 || typeof result.stdout !== 'string') return null;
+  const lines = result.stdout.split(/\r?\n/).map((line) => line.trimEnd()).filter((line) => line !== '');
+  const keyPath = (full + key.slice(cut)).toLowerCase();
+  // A non-empty listing must name the key itself (its own line, before its values) or one of its subkeys (`<key path>\<name>`); anything else is another shape.
+  if (lines.length && !lines.some((line) => { const low = line.toLowerCase(); return low === keyPath || low.startsWith(`${keyPath}\\`); })) return null;
+  return { path: keyPath, lines };
+}
+// Whether `key` lists a subkey `name`: 'present' or 'absent' when the key reads, else 'unknown'. Subkeys are listed unindented, with their full path.
+function registrySubkeyState(key, name, env = process.env, runner = spawnSync) {
+  const listing = regListing(key, env, runner);
+  if (!listing) return 'unknown';
+  const child = `${listing.path}\\${name.toLowerCase()}`;
+  return listing.lines.some((line) => line.toLowerCase() === child) ? 'present' : 'absent';
+}
+// Whether `key` holds a value `valueName`: 'present' or 'absent' when the key reads, else 'unknown'. Values are listed indented: `    name    REG_TYPE    data`.
+function registryValueState(key, valueName, env = process.env, runner = spawnSync) {
+  const listing = regListing(key, env, runner);
+  if (!listing) return 'unknown';
+  const wanted = valueName.toLowerCase();
+  const found = listing.lines.some((line) => {
+    const match = /^\s+(.+?)\s+REG_[A-Z0-9_]+(\s|$)/.exec(line);
+    return match !== null && match[1].toLowerCase() === wanted;
+  });
+  return found ? 'present' : 'absent';
+}
+// The state of the policy under one hive. HKLM\SOFTWARE\Policies must read and list no ClaudeCode key. HKCU\SOFTWARE\Policies may not exist, so its name
+// is read from HKCU\SOFTWARE one level up, which must read too. A listed ClaudeCode key is read for its Settings value.
+function hivePolicyState(hive, env, runner) {
+  if (hive === 'HKCU') {
+    const policies = registrySubkeyState(`${hive}\\SOFTWARE`, 'Policies', env, runner);
+    if (policies !== 'present') return policies;
+  }
+  const parent = `${hive}\\SOFTWARE\\Policies`;
+  const claude = registrySubkeyState(parent, 'ClaudeCode', env, runner);
+  if (claude !== 'present') return claude;
+  return registryValueState(`${parent}\\ClaudeCode`, 'Settings', env, runner);
+}
+// Whether the Windows registry holds a policy: HKLM, then HKCU; only 'absent' from both says no. Any other state counts as present and stops the reads.
+function registryPolicyPresent(env, runner) {
+  return ['HKLM', 'HKCU'].some((hive) => hivePolicyState(hive, env, runner) !== 'absent');
+}
+// A WSL host counts as present whatever its files hold: the Windows policy chain applies there when wslInheritsWindowsSettings is set, and the docs do not
+// say how WSL reaches the Windows side, so that side is not checked from here. A host that names its policy folder through CLAUDE_CODE_MANAGED_SETTINGS_PATH
+// counts too (the folder is not read here). A Windows host is checked in its registry and then in its files like every other host. Nothing is kept between
+// calls: a policy added during a session is seen by the next call.
+function orgPolicyPresent(configDir, env = process.env, platform = process.platform, procVersion = readProcVersion(), runner = spawnSync) {
+  // A Windows host is judged by its registry, not by WSLENV: Windows Terminal sets WSLENV in native Windows processes too.
+  if (platform !== 'win32' && wslHost(env, procVersion)) return true;
   const policyFolder = env.CLAUDE_CODE_MANAGED_SETTINGS_PATH;
   if (typeof policyFolder === 'string' && policyFolder.trim()) return true;
+  if (platform === 'win32' && registryPolicyPresent(env, runner)) return true;
   try {
     let username;
     if (platform === 'darwin') { try { username = userInfo().username; } catch { username = undefined; } }
@@ -732,6 +890,20 @@ function unignoredInWorkTree(files, cwd, { platform = process.platform, runGit }
     if (!check || check.status !== 0) return root;
   }
   return null;
+}
+
+// Turns the compaction point of the OMC_JEV judgment points off for print-mode sessions, where
+// compaction cannot run: every compaction entry becomes compaction:off, and one is appended when
+// missing. Empty and "off" values are returned unchanged. With OMC_JEV_SESSION_STRICT=1 (strict) "OFF" in any case is the master switch and is returned unchanged too.
+function jevWithoutCompaction(value, strict = false) {
+  const text = String(value ?? '');
+  const master = strict ? text.trim().toLowerCase() : text.trim();
+  if (!text.trim() || master === 'off') return text;
+  const points = text.split(',').map((p) => p.trim()).filter(Boolean);
+  if (points.some((p) => p.split(':')[0] === 'compaction')) {
+    return points.map((p) => (p.split(':')[0] === 'compaction' ? 'compaction:off' : p)).join(',');
+  }
+  return [...points, 'compaction:off'].join(',');
 }
 
 // Regular expression source that matches `text` literally.
@@ -821,19 +993,24 @@ module.exports = {
   removeAccountsSession,
   ACCOUNT_ENV_KEYS,
   sweepCopies,
+  sweepStateCopies,
   shimDir,
   installShims,
   resolveClaudeBinary,
   workerArgs,
+  jevWithoutCompaction,
   guardEnv,
   mainCheckoutDir,
   projectSettingSources,
+  readGateSettingSources,
   projectRestrictions,
   settingsReadRules,
   managedSettingsFile,
   managedSettingsFiles,
   orgPolicyPaths,
   orgPolicyPresent,
+  registrySubkeyState,
+  registryValueState,
   addProjectRestrictions,
   anchorProjectRules,
   anchorProjectRulesFor,

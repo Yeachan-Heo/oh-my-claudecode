@@ -9,6 +9,8 @@ level: 3
 Ultragoal breaks a brief into an ordered set of goals, records start/checkpoint/blocker/failure events in a durable append-only ledger, and tells the active Claude agent how to drive the Claude Code `/goal` slash command alongside the plan. It does not — and cannot — mutate Claude `/goal` state from the shell; it persists durable repo state and prints a model-facing handoff that the active agent must act on in-session.
 </Purpose>
 
+Before any work, read [enforcement.md](enforcement.md); it binds every step.
+
 <Use_When>
 - The user wants a durable, repo-native way to track an ultragoal across multiple Claude sessions or worktrees
 - The work is large enough to warrant multiple ordered "stories" with attempt counts and per-story evidence
@@ -62,8 +64,7 @@ the commands below and in generated handoffs with `oh-my-claudecode.js`, or use
    With no goal id, this preserves the default behavior of resuming the active story or starting the first pending story. With a goal id, OMC targets exactly that named eligible story (a pending story may be started out of order); it never falls through to another story. An active different story, unknown id, completed or review-blocked story, or failed story without `--retry-failed` is rejected without state mutation. An in-progress named story is resumed without changing its attempt. This prints a model-facing handoff. The active Claude agent must read it and:
    - Set the native Claude `/goal` for this session — in standalone Claude Code neither the
      shell nor the agent can do it, so ask the user to type `/goal <aggregate objective>` and
-     wait. `--claude-goal-json` (below) reconciles the ledger only and does not satisfy the
-     PreToolUse `/goal` guard, which blocks tool calls until it observes an active `/goal`.
+     wait.
    - Work the story.
    - When the story is complete (and for the final story, after the full quality gate), share back a snapshot of the active `/goal` state and call `checkpoint`.
 
@@ -100,6 +101,8 @@ the commands below and in generated handoffs with `oh-my-claudecode.js`, or use
 
 </How_To_Use>
 
+After `ultragoal: DONE`, invoke `verify` before reporting completion.
+
 <Important_Limitations>
 - Snapshots passed via `--claude-goal-json` are model-supplied proof of the active `/goal` state; OMC validates them for textual consistency with the plan's expected objective and ledger event, but it cannot independently observe Claude `/goal` state. They do not satisfy the PreToolUse `/goal` guard, which requires an actual active `/goal` — a host-injected snapshot or the native `/goal` the user set in-session.
 - If the Claude `/goal` slash command is renamed or restructured, only the handoff wording needs to change; the reconciliation logic is name-agnostic.
@@ -108,6 +111,6 @@ the commands below and in generated handoffs with `oh-my-claudecode.js`, or use
 ## Parallel session caveats
 
 - **Multi-repo workspace anchor:** drop a `.omc-workspace` marker at the parent directory so multiple sessions across sub-repos share one `.omc/`. Resolution order: `OMC_STATE_DIR > .omc-workspace > git > cwd`. See `docs/REFERENCE.md`.
-- **Session id source:** OMC_SESSION_ID env var wins in CLI contexts; hook payload data.session_id wins in hook contexts. In CLI, OMC_SESSION_ID else CLAUDE_CODE_SESSION_ID; without either, `plan_id` is not recorded: pass `--plan-id`.
-- **Plan id (when applicable):** Two runs in the same workspace will conflict on shared plan artifacts. Use distinct session IDs (the hook payload session_id is already isolated per Claude Code session), or pass `--plan-id` to keep parallel ultragoal runs on separate ledgers.
+- **Session id source:** OMC_SESSION_ID env var wins in CLI contexts; hook payload data.session_id wins in hook contexts. For `plan_id`, CLAUDE_CODE_SESSION_ID is the fallback; without either, pass `--plan-id`.
+- **Plan id (when applicable):** runs in one workspace conflict on shared plan artifacts; use distinct session IDs or `--plan-id` (see step 1).
 - **Parallel verdict:** supported (each session writes its own session-scoped state)
