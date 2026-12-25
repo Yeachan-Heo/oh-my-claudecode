@@ -58,12 +58,10 @@ const XARGS_COMMANDS = new Map(
 );
 
 const GIT_READONLY_SUBCOMMANDS = new Set(['status', 'log', 'show', 'diff', 'blame', 'rev-parse', 'ls-files', 'grep', 'describe', 'cat-file', 'merge-base', 'shortlog']);
-// A config or an exec path given to git: the command could run what it names.
-const GIT_GLOBAL_REFUSED_LONGS = ['--config-env', '--exec-path'];
-// The global options that take a value, in the same word (--git-dir=DIR) or in the next one (--git-dir DIR). --git-dir and --work-tree name
-// a directory that git -C may enter (gitDirAllowed); the others only have their value checked for braces.
-const GIT_GLOBAL_VALUE_OPTIONS = ['--git-dir', '--work-tree', '--namespace', '--super-prefix', '--attr-source'];
-const GIT_GLOBAL_PLAIN_OPTIONS = new Set(['-p', '-P', '--paginate', '--no-pager', '--bare', '--no-replace-objects', '--literal-pathspecs', '--glob-pathspecs', '--noglob-pathspecs', '--icase-pathspecs', '--no-optional-locks', '--no-lazy-fetch', '--no-advice']);
+// The global options that name a config, an exec path or a git directory: refused in both forms, as on 17346eb94b.
+const GIT_GLOBAL_FORBIDDEN_LONGS = ['--config-env', '--exec-path', '--git-dir', '--work-tree'];
+// The global options that take their value in the next word: that word would be read as the subcommand, so only the = form is allowed.
+const GIT_GLOBAL_SEPARATE_VALUE_LONGS = ['--namespace', '--super-prefix', '--attr-source'];
 const GIT_SUB_FORBIDDEN_LONGS = ['--output', '--ext-diff', '--textconv', '--no-index', '--open-files-in-pager'];
 
 // The read-only redirections: the descriptor duplication 2>&1 and the sinks to /dev/null.
@@ -170,32 +168,28 @@ const gitDirAllowed = (dir) => dir === '.' || (dir !== '' && !dir.startsWith('/'
 // refused, so `git -C '{.,status}' push` is not read as `git -C . status push`. The words after the subcommand are expanded first.
 function gitArgv(words) {
   let i = 0;
-  for (;;) {
+  while (i < words.length && words[i].startsWith('-')) {
     const a = words[i];
-    if (a === undefined) return refuse('git without a subcommand');
-    if (/[{}]/.test(a)) return refuse('brace in a git option or the subcommand');
-    if (!a.startsWith('-')) break;
-    if (a === '-C' || a.startsWith('-C')) {
-      const dir = a === '-C' ? words[i + 1] : a.slice(2);
-      if (dir === undefined || !gitDirAllowed(dir)) return refuse('git -C outside the working directory');
-      i += a === '-C' ? 2 : 1;
+    if (/[{}]/.test(a)) return refuse('brace in a git global option');
+    if (a === '-C') {
+      if (words[i + 1] === undefined || !gitDirAllowed(words[i + 1])) return refuse('git -C outside the working directory');
+      i += 2;
+      continue;
+    }
+    if (a.startsWith('-C')) {
+      if (!gitDirAllowed(a.slice(2))) return refuse('git -C outside the working directory');
+      i++;
       continue;
     }
     if (a.startsWith('-c')) return refuse('git -c sets configuration for the command');
-    const eq = a.indexOf('=');
-    const name = eq === -1 ? a : a.slice(0, eq);
-    if (GIT_GLOBAL_REFUSED_LONGS.includes(name)) return refuse(`git ${name}`);
-    if (GIT_GLOBAL_VALUE_OPTIONS.includes(name)) {
-      const value = eq === -1 ? words[i + 1] : a.slice(eq + 1);
-      if (value === undefined || /[{}]/.test(value)) return refuse(`git ${name} needs a value without braces`);
-      if ((name === '--git-dir' || name === '--work-tree') && !gitDirAllowed(value)) return refuse(`git ${name} outside the working directory`);
-      i += eq === -1 ? 2 : 1;
-      continue;
-    }
-    if (!GIT_GLOBAL_PLAIN_OPTIONS.has(a)) return refuse(`git ${a} is not a known global option`);
+    const name = a.split('=')[0];
+    if (name.startsWith('--') && longOption(GIT_GLOBAL_FORBIDDEN_LONGS, name) !== undefined) return refuse(`git ${name}`);
+    if (!a.includes('=') && longOption(GIT_GLOBAL_SEPARATE_VALUE_LONGS, name) !== undefined) return refuse(`git ${name} with its value in the next word`);
     i++;
   }
   const sub = words[i];
+  if (sub === undefined) return refuse('git without a subcommand');
+  if (/[{}]/.test(sub)) return refuse('brace in the git subcommand');
   if (!GIT_READONLY_SUBCOMMANDS.has(sub)) return refuse(`git ${sub} is not read-only`);
   const braced = braceArgs(words.slice(i + 1), false);
   if (!braced.ok) return braced;

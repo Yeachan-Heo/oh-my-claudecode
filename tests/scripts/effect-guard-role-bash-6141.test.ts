@@ -113,15 +113,15 @@ describe('git global options read before brace expansion', () => {
     }
   });
 
-  it('refuses a global option that is unknown or sets the config or the exec path', () => {
-    for (const cmd of ['git -c core.pager=x log', 'git --config-env=core.pager=X log', 'git --exec-path=/tmp log']) {
+  it('refuses a global option that sets the config, the exec path or a git directory, in both forms', () => {
+    for (const cmd of ['git -c core.pager=x log', 'git --config-env=core.pager=X log', 'git --exec-path=/tmp log', 'git --git-dir=x log', 'git --git-dir x log', 'git --work-tree=x log']) {
       expect(readonly(cmd)).toBe(false);
       expect(verify(cmd)).toBe(false);
     }
   });
 
-  it('allows a directory or a value option and the expanded lists after the subcommand', () => {
-    for (const cmd of ['git -C dir status', 'git --git-dir=x log', 'git --namespace=x log', 'git --no-pager log', 'git diff {a,b}.txt', 'git log HEAD~{1..3}']) {
+  it('allows a directory, a value in the same word, and the expanded lists after the subcommand', () => {
+    for (const cmd of ['git -C dir status', 'git --namespace=x log', 'git --no-pager log', 'git diff {a,b}.txt', 'git log HEAD~{1..3}']) {
       expect(readonly(cmd)).toBe(true);
       expect(verify(cmd)).toBe(true);
     }
