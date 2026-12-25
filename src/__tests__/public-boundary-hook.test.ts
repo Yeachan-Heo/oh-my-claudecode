@@ -525,7 +525,7 @@ describe('public boundary guard: reads, removals and a cd to the home directory'
 
   it('lets a send through when a printing command, a read or a removal comes before it', () => {
     expect(run(`echo "exit $?"; gh pr create -F ${body()}`)).toBeNull();
-    expect(run(`cd ~/repo && git push && echo ok && gh pr create -F body.md`)).toBeNull();
+    expect(run(`cd ~/repo && git status && echo ok && gh pr create -F body.md`)).toBeNull();
     expect(run(`cd ~/repo && find . -name x && gh pr create -F body.md`)).toBeNull();
     expect(run(`gh pr create -F ${body()} && rm -f "$tmp"`)).toBeNull();
     expect(run(`cd ~/repo && gh pr create -F body.md && rm body.md`)).toBeNull();
@@ -534,6 +534,28 @@ describe('public boundary guard: reads, removals and a cd to the home directory'
 
   it('still refuses a send whose body file is written by a heredoc after a cd to the home directory', () => {
     expect(run('cd ~/repo && cat > body.md <<EOF\nZmiana\nEOF\ngh pr create -F body.md')).not.toBeNull();
+  });
+
+  it('places a write after a cd to the home directory only for a plain path, and sends the body file of that directory', () => {
+    expect(run('cd ~/repo && echo /home/ala/x > other.md && gh pr create -F body.md')).toBeNull();
+    expect(run('cd ~/"$P" && echo /home/ala/x >> body.md && gh pr create -F body.md')).toContain('cannot be read');
+    expect(run('cd ~/re* && echo /home/ala/x >> body.md && gh pr create -F body.md')).toContain('cannot be read');
+  });
+
+  it('lets a feeder print a home path, and a pipe into a command that only reads or removes it, through', () => {
+    const send = `gh pr create -F ${body()}`;
+    expect(run(`echo ~/repo/body.md && ${send}`)).toBeNull();
+    expect(run(`find ~/repo -name body.md -print && ${send}`)).toBeNull();
+    expect(run(`echo ~/repo/body.md | xargs cat && ${send}`)).toBeNull();
+    expect(run(`echo ~/repo/body.md | xargs rm && ${send}`)).toBeNull();
+  });
+
+  it('refuses a write that xargs or find -exec sends to a home path or an expansion the guard cannot place', () => {
+    const send = `gh pr create -F ${body()}`;
+    expect(run(`echo ~/repo/body.md | xargs sed -i "s|Zmiana|/home/ala/x|" && ${send}`)).toContain('cannot be read');
+    expect(run(`find ~/repo -name body.md -exec sed -i "s|Zmiana|/home/ala/x|" {} + && ${send}`)).toContain('cannot be read');
+    expect(run(`echo "$F" | xargs sed -i "s|Zmiana|/home/ala/x|" && ${send}`)).toContain('cannot be read');
+    expect(run(`find "$D" -name body.md -execdir sed -i "s|Zmiana|/home/ala/x|" {} + && ${send}`)).toContain('cannot be read');
   });
 });
 
