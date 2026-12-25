@@ -258,7 +258,6 @@ describe('processHook - Environment Kill-Switches', () => {
       'subagent-start',
       'subagent-stop',
       'pre-compact',
-      'setup-init',
       'setup-maintenance',
       'permission-request'
     ] satisfies HookType[];

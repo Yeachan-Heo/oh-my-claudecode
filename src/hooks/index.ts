@@ -646,14 +646,9 @@ export {
 
 export {
   // Setup Hook
-  ensureDirectoryStructure,
-  validateConfigFiles,
-  setEnvironmentVariables,
-  processSetupInit,
   pruneOldStateFiles,
   cleanupOrphanedState,
   processSetupMaintenance,
-  processSetup,
   type SetupInput,
   type SetupResult,
   type HookOutput as SetupHookOutput

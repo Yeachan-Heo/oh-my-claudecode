@@ -1394,7 +1394,6 @@ export function requiredKeysForHook(hookType: string): string[] {
     case "subagent-start":
     case "subagent-stop":
     case "pre-compact":
-    case "setup-init":
     case "setup-maintenance":
       return ["sessionId", "directory"];
     case "permission-request":
@@ -1550,7 +1549,6 @@ export type HookType =
   | "subagent-start" // NEW: Track agent spawns
   | "subagent-stop" // NEW: Verify agent completion
   | "pre-compact" // NEW: Save state before compaction
-  | "setup-init" // NEW: One-time initialization
   | "setup-maintenance" // NEW: Periodic maintenance
   | "permission-request" // NEW: Smart auto-approval
   | "code-simplifier"; // NEW: Auto-simplify recently modified files on Stop
@@ -3659,7 +3657,6 @@ async function processHookImpl(
         return await processPreCompact(preCompactInput);
       }
 
-      case "setup-init":
       case "setup-maintenance": {
         if (
           !validateHookInput<SetupInput>(
@@ -3670,7 +3667,7 @@ async function processHookImpl(
         ) {
           return { continue: true };
         }
-        const { processSetup } = await import("./setup/index.js");
+        const { processSetupMaintenance } = await import("./setup/index.js");
         // De-normalize: SetupInput expects snake_case fields (session_id, cwd).
         const rawSetup = input as unknown as Record<string, unknown>;
         const setupInput: SetupInput = {
@@ -3679,9 +3676,9 @@ async function processHookImpl(
           transcript_path: rawSetup.transcript_path as string,
           permission_mode: (rawSetup.permission_mode ?? "default") as string,
           hook_event_name: "Setup",
-          trigger: hookType === "setup-init" ? "init" : "maintenance",
+          trigger: "maintenance",
         };
-        return await processSetup(setupInput);
+        return await processSetupMaintenance(setupInput);
       }
 
       case "permission-request": {
@@ -3767,7 +3764,7 @@ export async function processHook(
   try {
     const evt = (
       hookType === 'keyword-detector' ? 'UserPromptSubmit'
-      : hookType === 'session-start' || hookType === 'setup-init' || hookType === 'setup-maintenance' ? 'SessionStart'
+      : hookType === 'session-start' || hookType === 'setup-maintenance' ? 'SessionStart'
       : hookType === 'pre-tool-use' ? 'PreToolUse'
       : hookType === 'permission-request' ? 'PermissionRequest'
       : hookType === 'post-tool-use' ? 'PostToolUse'

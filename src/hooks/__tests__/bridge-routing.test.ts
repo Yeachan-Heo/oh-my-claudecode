@@ -111,7 +111,6 @@ describe('processHook - Routing Matrix', () => {
       'subagent-start',
       'subagent-stop',
       'pre-compact',
-      'setup-init',
       'setup-maintenance',
       'permission-request',
     ];
@@ -2104,7 +2103,6 @@ $ ultrawork search the codebase`,
       'subagent-start',
       'subagent-stop',
       'pre-compact',
-      'setup-init',
       'setup-maintenance',
     ];
 
@@ -2220,10 +2218,6 @@ $ ultrawork search the codebase`,
 
     it('should return camelCase keys for pre-compact', () => {
       expect(requiredKeysForHook('pre-compact')).toEqual(['sessionId', 'directory']);
-    });
-
-    it('should return camelCase keys for setup-init', () => {
-      expect(requiredKeysForHook('setup-init')).toEqual(['sessionId', 'directory']);
     });
 
     it('should return camelCase keys for setup-maintenance', () => {
@@ -2343,7 +2337,7 @@ $ ultrawork search the codebase`,
   //
   // processHook() normalizes Claude Code's snake_case payload (session_id,
   // cwd, tool_name, tool_input) to camelCase before routing.  The handlers
-  // for session-end, pre-compact, setup-init, setup-maintenance, and
+  // for session-end, pre-compact, setup-maintenance, and
   // permission-request all expect the original snake_case field names, so
   // processHook must de-normalize before calling them.
   // --------------------------------------------------------------------------
@@ -2397,29 +2391,6 @@ $ ultrawork search the codebase`,
         expect(specific.hookEventName).toBe('PermissionRequest');
         const decision = specific.decision as Record<string, unknown>;
         expect(decision.behavior).toBe('allow');
-      } finally {
-        rmSync(tempDir, { recursive: true, force: true });
-      }
-    });
-
-    it('setup-init: snake_case input reaches handler and returns additionalContext', async () => {
-      const tempDir = mkdtempSync(join(tmpdir(), 'bridge-858-setup-'));
-      try {
-        const rawInput = {
-          session_id: 'test-session-858',
-          cwd: tempDir,
-          transcript_path: join(tempDir, 'transcript.jsonl'),
-          permission_mode: 'default',
-          hook_event_name: 'Setup',
-        } as unknown as HookInput;
-
-        const result = await processHook('setup-init', rawInput);
-        expect(result.continue).toBe(true);
-        const out = result as unknown as Record<string, unknown>;
-        expect(out.hookSpecificOutput).toBeDefined();
-        const specific = out.hookSpecificOutput as Record<string, unknown>;
-        expect(specific.hookEventName).toBe('Setup');
-        expect(typeof specific.additionalContext).toBe('string');
       } finally {
         rmSync(tempDir, { recursive: true, force: true });
       }
