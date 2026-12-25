@@ -19,6 +19,18 @@ const { readStdin } = await import(pathToFileURL(join(__dirname, 'lib', 'stdin.m
 const { atomicWriteFileSync, withStateFileLockAtPathSync } = await import(pathToFileURL(join(__dirname, 'lib', 'atomic-write.mjs')).href);
 const { resolveOmcStateRoot } = await import(pathToFileURL(join(__dirname, 'lib', 'state-root.mjs')).href);
 
+// The stored secret values (secret-literals.mjs, read the way the PostToolUse verifier reads them). Without the file, with the store
+// empty or with the secrets group off, nothing is masked and the hook answers as it always did.
+async function loadSecretMask() {
+  try {
+    const { loadSecretLiterals, maskStoredSecretsIn } = await import(pathToFileURL(join(__dirname, 'lib', 'secret-literals.mjs')).href);
+    const { literals, notice } = loadSecretLiterals();
+    return { literals, notice, mask: (value) => maskStoredSecretsIn(value, literals) };
+  } catch {
+    return { literals: [], notice: '', mask: (value) => value };
+  }
+}
+
 // ============================================================================
 // Session ID resolution (mirrors src/lib/session-id.ts — inlined for .mjs)
 // Precedence in hook context: payload wins over env var.
@@ -214,7 +226,9 @@ async function main() {
     const data = JSON.parse(input);
 
     // Official SDK fields (snake_case)
-    const toolName = data.tool_name || '';
+    // The tool name goes into the state and the guidance, so the stored secret values are masked in it.
+    const secrets = await loadSecretMask();
+    const toolName = secrets.mask(data.tool_name || '');
     const toolInput = data.tool_input;
     const error = data.error || '';
     const isInterrupt = data.is_interrupt || false;
@@ -275,6 +289,8 @@ async function main() {
     } else {
       guidance = `Tool "${toolName}" failed. Analyze the error, fix the issue, and continue working.`;
     }
+    // A store that cannot be read: the output is not masked, and the model is told so.
+    if (secrets.notice) guidance = `${guidance} ${secrets.notice}`;
 
     console.log(JSON.stringify({
       continue: true,

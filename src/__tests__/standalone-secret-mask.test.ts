@@ -120,3 +120,48 @@ describe("post-tool-use template with stored secrets", () => {
     expect(JSON.parse(out)).toEqual(DEV_ANSWER);
   });
 });
+
+describe("post-tool-use-failure template with stored secrets", () => {
+  it("keeps the stored value out of the state and the guidance", () => {
+    const sb = sandbox();
+    const out = JSON.parse(
+      runHook(
+        sb,
+        "post-tool-use-failure.mjs",
+        { tool_name: `mcp__${SECRET}__run`, tool_input: { key: SECRET }, error: `denied for ${SECRET}`, session_id: "sess1" },
+        "secrets",
+      ),
+    );
+    expect(out.hookSpecificOutput.additionalContext).toBe(
+      `Tool "mcp__${MASK}__run" failed. Analyze the error, fix the issue, and continue working.`,
+    );
+    expect(filesHoldingSecret(sb.root)).toEqual([]);
+    const state = filesUnder(sb.root).find((file) => file.endsWith("last-tool-error-state.json"));
+    if (!state) throw new Error("the failure wrote no last-tool-error-state.json");
+    expect(readFileSync(state, "utf8")).toContain(`mcp__${MASK}__run`);
+  });
+
+  it("answers as before when the secrets group is off", () => {
+    const sb = sandbox();
+    const out = runHook(sb, "post-tool-use-failure.mjs", { tool_name: "Bash", error: "denied" });
+    expect(JSON.parse(out)).toEqual({
+      continue: true,
+      hookSpecificOutput: {
+        hookEventName: "PostToolUseFailure",
+        additionalContext: 'Tool "Bash" failed. Analyze the error, fix the issue, and continue working.',
+      },
+    });
+  });
+
+  it("runs without masking when secret-literals.mjs is not copied beside the hook", () => {
+    const sb = sandbox({ omitSecretLiterals: true });
+    const out = runHook(sb, "post-tool-use-failure.mjs", { tool_name: "Bash", error: "denied" }, "secrets");
+    expect(JSON.parse(out)).toEqual({
+      continue: true,
+      hookSpecificOutput: {
+        hookEventName: "PostToolUseFailure",
+        additionalContext: 'Tool "Bash" failed. Analyze the error, fix the issue, and continue working.',
+      },
+    });
+  });
+});
