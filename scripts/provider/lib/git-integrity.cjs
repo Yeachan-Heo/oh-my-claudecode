@@ -11,7 +11,8 @@ const { join, resolve } = require('node:path');
 
 // Only config keys that matter for identity and isolation are hashed, not the whole file: unrelated
 // keys changed during a run (for example an upstream set by another session) do not count as a change.
-const RELEVANT_CONFIG_KEYS = /^(user\.|remote\.|core\.hookspath|core\.sshcommand|alias\.|include|credential\.|url\.)/;
+// fsmonitor, pager, filter drivers and diff/merge drivers name a program that git runs, so their keys are hashed too.
+const RELEVANT_CONFIG_KEYS = /^(user\.|remote\.|core\.(hookspath|sshcommand|fsmonitor|pager)|alias\.|include|credential\.|url\.|filter\.|diff\.|merge\.)/;
 
 // Files that ordinary housekeeping of the repository writes and that run nothing: `git gc`, `git repack -a -d` and `git maintenance run` rewrite
 // info/refs (update-server-info, a listing for dumb HTTP serving). They are not part of the digest, so cleaning by the lead is not a violation.
@@ -38,10 +39,15 @@ function gitDigest(cwd) {
     let section = '';
     const lines = [];
     for (const raw of text.split('\n')) {
-      const line = raw.trim();
+      let line = raw.trim();
       if (!line || line.startsWith('#') || line.startsWith(';')) continue;
-      const header = /^\[([A-Za-z0-9.-]+)(?:\s+"([^"]*)")?\]$/.exec(line);
-      if (header) { section = `${header[1].toLowerCase()}${header[2] ? `.${header[2]}` : ''}`; continue; }
+      // a key can stand on the header line too: [filter "x"] smudge = cmd
+      const header = /^\[([A-Za-z0-9.-]+)(?:\s+"([^"]*)")?\]\s*(.*)$/.exec(line);
+      if (header) {
+        section = `${header[1].toLowerCase()}${header[2] ? `.${header[2]}` : ''}`;
+        line = header[3];
+        if (!line) continue;
+      }
       const entry = /^([A-Za-z][A-Za-z0-9-]*)\s*(?:=(.*))?$/.exec(line);
       if (!entry || !section) continue;
       const key = `${section}.${entry[1].toLowerCase()}`;
