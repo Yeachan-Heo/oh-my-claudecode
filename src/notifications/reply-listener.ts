@@ -118,6 +118,7 @@ import type { DiscordVoiceSession } from "../meetings/discord-voice.js";
 import { getReplyConfig, parseMentionAllowedMentions } from "./config.js";
 import { loadSecretsHelper } from "./secrets-helper.js";
 import { keyShapesEnabled, redactedPrefix, redactedPreview, redactTokens } from "./redact.js";
+import { paneHasTrustPrompt, paneLooksReady } from "../team/pane-readiness.js";
 import {
   getProcessStartIdentity,
   isProcessAlive,
@@ -287,6 +288,8 @@ export interface ReplyListenerDaemonConfig extends ReplyConfig {
   slackSigningSecret?: string;
   /** Authorized Slack user IDs for reply injection (empty = all channel users allowed) */
   authorizedSlackUserIds: string[];
+  /** Authorized Telegram user IDs for reply injection (fail-closed when empty) */
+  authorizedTelegramUserIds?: string[];
   /** Feishu / Lark app credentials and group chat (OMC_FEISHU=1 only) */
   feishuAppId?: string;
   feishuAppSecret?: string;
@@ -1526,6 +1529,12 @@ async function injectReplyOutcome(
 
   if (interrupt) return sendInterrupt();
 
+  // Type only into the agent's ready input field. A shell prompt, a permission prompt or a trust prompt gets no reply.
+  if (!paneLooksReady(content) || paneHasTrustPrompt(content)) {
+    log(`WARN: Pane ${paneId} is not at the agent input field. Skipping injection.`);
+    return "not_attempted";
+  }
+
   const steps = buildReplyInjectionSteps(text, platform, config, mapping);
   const preview = steps.find((step) => step.kind === "literal")?.value ?? "";
 
@@ -2142,6 +2151,13 @@ export async function pollTelegram(
 
       // Filter: chat.id matches configured chatId
       if (String(msg.chat.id) !== config.telegramChatId) {
+        state.telegramLastUpdateId = update.update_id;
+        writeDaemonState(state);
+        continue;
+      }
+
+      // Filter: sender is in authorizedTelegramUserIds (fail-closed: an empty list rejects every sender)
+      if (!msg.from || !(config.authorizedTelegramUserIds ?? []).includes(String(msg.from.id))) {
         state.telegramLastUpdateId = update.update_id;
         writeDaemonState(state);
         continue;
