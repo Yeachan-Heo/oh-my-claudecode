@@ -1085,7 +1085,7 @@ function publishEmergencyFileExclusive(path: string, content: string): boolean {
     if (statSync(tempPath).size !== bytes.length) throw new Error('emergency publication truncated');
     closeSync(fd);
     fd = undefined;
-    linkSync(tempPath, path);
+    publishLockArtifact(tempPath, path, content);
     try {
       unlinkSync(tempPath);
     } catch (error) {
@@ -1567,7 +1567,7 @@ function recoverDeadEmergencyStateFile(filePath: string, authorizeState?: Emerge
     if (intent === 'clear') return removeOwnedEmergencyArtifacts(journalPath, journal, true);
     const payload = readFileSync(payloadPath, 'utf8');
     if (stateDigest(payload) !== intendedDigest || !owned()) return false;
-    linkSync(payloadPath, filePath); // exclusive: never overwrite a replacement
+    publishLockArtifact(payloadPath, filePath, payload); // exclusive: never overwrite a replacement
     journal.phase = 'published';
     if (!writeEmergencyJournal(journalPath, journal)) return false;
     return removeOwnedEmergencyArtifacts(journalPath, journal, true);
@@ -1679,7 +1679,7 @@ export function emergencyMutateStateFileIf(
     if (emergencyCrashAt('after-rename')) { abandonEmergencyJournalForTest(journalPath, journal); return false; }
     if (transformedRaw !== undefined) {
       if (!owns()) return false;
-      linkSync(payloadPath, filePath);
+      publishLockArtifact(payloadPath, filePath, transformedRaw);
       journal.phase = 'published';
       if (!writeEmergencyJournal(journalPath, journal)) {
         abandonEmergencyJournal(journalPath, journal);
