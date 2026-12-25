@@ -51,8 +51,6 @@ export const HOOKS_DIR = join(CLAUDE_CONFIG_DIR, 'hooks');
 export const HUD_DIR = join(CLAUDE_CONFIG_DIR, 'hud');
 export const SETTINGS_FILE = join(CLAUDE_CONFIG_DIR, 'settings.json');
 export const VERSION_FILE = join(CLAUDE_CONFIG_DIR, '.omc-version.json');
-/** Copies of user-owned skills that OMC replaced. Outside skills/, so no scanner loads them as a second skill. */
-const SKILL_BACKUPS_DIR = join(CLAUDE_CONFIG_DIR, '.omc-backups', 'skills');
 const OMC_MANAGED_SKILL_MARKER = '.omc-managed';
 const PLUGIN_FULL_SKILL_BODIES_DIR = 'skill-bodies';
 const PLUGIN_COMPACT_SKILL_SHIM_MARKER = '<!-- OMC:COMPACT-PLUGIN-SKILL -->';
@@ -2553,11 +2551,8 @@ function syncBundledSkillDefinitions(log: (msg: string) => void, options?: { saf
     }
 
     if (targetStat && !isOmcManagedSkillDir(targetDir) && !isSameSkillTree(sourceDir, targetDir)) {
-      // Keep the user's own files before the bundled copy overwrites same-named files.
-      const backupDir = join(SKILL_BACKUPS_DIR, `${targetDirName}-${new Date().toISOString().replace(/[:.]/g, '-')}`);
-      mkdirSync(SKILL_BACKUPS_DIR, { recursive: true });
-      cpSync(targetDir, backupDir, { recursive: true });
-      log(`  Backed up user-owned skill ${targetDir} to ${backupDir} before installing OMC's version`);
+      log(`  Warning: ${targetDir} is a user-managed entry; the bundled skill was not installed. Remove or rename it to enable OMC's version.`);
+      continue;
     }
     cpSync(sourceDir, targetDir, { recursive: true, force: true });
     markSkillAsOmcManaged(targetDir);

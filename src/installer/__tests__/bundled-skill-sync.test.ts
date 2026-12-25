@@ -131,9 +131,10 @@ describe('install() bundled skill destination collisions', () => {
     expectCollisionWarning(logs, targetDir);
   });
 
-  it('force-copies bundled content and writes the marker into an existing real skill directory', async () => {
+  it('force-copies bundled content into an existing OMC-managed skill directory', async () => {
     const targetDir = skillTarget(COLLIDING_SKILL);
     mkdirSync(targetDir, { recursive: true });
+    writeFileSync(join(targetDir, '.omc-managed'), 'omc-managed\n');
     writeFileSync(join(targetDir, 'SKILL.md'), 'stale bundled content\n');
     writeFileSync(join(targetDir, 'stale-user-file.txt'), 'preserved by directory merge\n');
 
@@ -150,7 +151,7 @@ describe('install() bundled skill destination collisions', () => {
     expect(readFileSync(join(targetDir, '.omc-managed'), 'utf8')).toBe('omc-managed\n');
   });
 
-  it('backs up a user-owned skill directory before replacing it with the bundled copy', async () => {
+  it('skips a user-owned skill directory byte-for-byte and warns', async () => {
     const targetDir = skillTarget(COLLIDING_SKILL);
     const userContent = 'user-owned skill, not the bundled copy\n';
     mkdirSync(targetDir, { recursive: true });
@@ -158,14 +159,12 @@ describe('install() bundled skill destination collisions', () => {
 
     const { result, logs } = await installBundledSkills();
 
-    const backupRoot = join(configDir, '.omc-backups', 'skills');
-    const backups = readdirSync(backupRoot).filter(name => name.startsWith(`${COLLIDING_SKILL}-`));
     expect(result.success).toBe(true);
-    expect(backups).toHaveLength(1);
-    expect(readFileSync(join(backupRoot, backups[0], 'SKILL.md'), 'utf8')).toBe(userContent);
-    expect(readdirSync(join(configDir, 'skills')).some(name => name.includes('.bak-'))).toBe(false);
-    expect(logs.split('\n').some(line => line.includes(backups[0]))).toBe(true);
-    expect(readFileSync(join(targetDir, '.omc-managed'), 'utf8')).toBe('omc-managed\n');
+    expect(readFileSync(join(targetDir, 'SKILL.md'), 'utf8')).toBe(userContent);
+    expect(existsSync(join(targetDir, '.omc-managed'))).toBe(false);
+    expect(result.installedSkills).not.toContain(`${COLLIDING_SKILL}/SKILL.md`);
+    expect(existsSync(join(configDir, '.omc-backups'))).toBe(false);
+    expectCollisionWarning(logs, targetDir);
   });
 
   it('adds only the marker when the skill directory already matches the bundled copy', async () => {
