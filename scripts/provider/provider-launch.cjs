@@ -182,8 +182,12 @@ if (read.error) fail(3, read.error);
   let child;
   const startError = (e) => { removeCopy(); release(); fail(127, `cannot start ${starter}: ${e.code || e.message}`); };
   try {
-    child = spawn(starter, argv, {
+    // A .cmd or .bat starter (npm's shim on Windows) cannot be spawned without a shell: the shared helper picks node or cmd.exe for it.
+    const { commandInvocation } = await import(require('node:url').pathToFileURL(require('node:path').resolve(__dirname, '..', 'lib', 'windows-shim.mjs')).href);
+    const invocation = commandInvocation(starter, argv);
+    child = spawn(invocation.file, invocation.args, {
       stdio: 'inherit',
+      windowsVerbatimArguments: invocation.windowsVerbatimArguments,
       env: executorEnv(process.env, { explicit: printOff ? { OMC_JEV: 'off' } : undefined, session: true, profile }),
     });
   } catch (e) { startError(e); }
