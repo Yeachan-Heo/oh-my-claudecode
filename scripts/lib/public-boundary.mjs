@@ -403,7 +403,7 @@ function simpleCommands(command) {
   let target = false;
   for (const token of tokenizeBash(command).tokens) {
     if (token.type === 'redir') {
-      target = true;
+      if (token.target === undefined) target = true;
     } else if (token.type === 'word') {
       if (target) {
         target = false;
@@ -416,10 +416,13 @@ function simpleCommands(command) {
       words.push(body ?? wordTextOf(token, command));
       subs.push(...substitutionTexts(token.parts, command));
       end = token.end;
-    } else if (words.length > 0) {
-      commands.push({ words, start, end, subs });
-      words = [];
-      subs = [];
+    } else {
+      target = false;
+      if (words.length > 0) {
+        commands.push({ words, start, end, subs });
+        words = [];
+        subs = [];
+      }
     }
   }
   if (words.length > 0) commands.push({ words, start, end, subs });
