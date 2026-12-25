@@ -352,7 +352,7 @@ When the user invokes `/team ralph`, team mode wraps itself in Ralph's persisten
 
 ### Activation
 
-`/team ralph "task"` or `/oh-my-claudecode:team ralph "task"` itself turns on the composition. No hook message confirms it. The lead writes both linked states as described under [State Linkage](#state-linkage).
+`/team ralph "task"` or `/oh-my-claudecode:team ralph "task"` itself turns on the composition. A `MAGIC KEYWORD: RALPH` hook message is not required: the quoted form produces none, and an unquoted task may produce one. The lead writes both linked states as described under [State Linkage](#state-linkage).
 
 Team itself is explicit-only: the keyword detector never starts it from the word "team" in a prompt.
 
