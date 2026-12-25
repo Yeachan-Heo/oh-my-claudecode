@@ -457,10 +457,10 @@ export function preserveDirtyWorktree(dir, options = {}) {
   }
   const shared = { dir, commonDir, cleanArgs, targetUncertain, options: { budgetMs, maxBytes } };
   try {
+    // A command run in a subdirectory of a work tree changes the whole tree, so the snapshot is of the top of the tree.
     const top = topLevelOf(dir);
-    const real = realpathSync(dir);
-    if (top !== null && top === real) return preserveGit(shared);
-    return preservePlain({ ...shared, dir: real });
+    if (top !== null) return preserveGit({ ...shared, dir: realpathSync(top) });
+    return preservePlain({ ...shared, dir: realpathSync(dir) });
   } catch {
     return outcome({ dirty: true, reasons: ['failed'] });
   }
