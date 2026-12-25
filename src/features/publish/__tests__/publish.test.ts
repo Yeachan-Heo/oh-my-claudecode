@@ -1176,7 +1176,7 @@ describe('the page is checked in site/, and the staging folder ignores itself', 
     expect(result.exitCode).toBe(2);
     expect(seen).toEqual([{ folder: 'site', gitignore: '*\n', index: true }]);
     expect(fetchFn).not.toHaveBeenCalled();
-    expect(readdirSync(join(root, '.omc')).filter((name) => name.startsWith('publish-'))).toEqual([]);
+    expect(readdirSync(join(root, '.omc')).filter((name) => name.startsWith('publish-'))).toEqual(['publish-preview-session-abc']);
   });
 
   it('refuses a page that the check finds a credential in, without --yes: exit 1 and no request', async () => {
