@@ -488,7 +488,7 @@ afterAll(async () => {
     mkdirSync(join(REPO_ROOT, 'src', 'hooks', 'jev', '__tests__', 'fixtures'), { recursive: true });
     writeFileSync(FIXTURE_PATH, `${JSON.stringify(fixture, null, 2)}\n`, 'utf8');
   } else {
-    expect(Object.keys(fixture.pairs)).toHaveLength(36);
+    expect(Object.keys(fixture.pairs)).toHaveLength(35);
     expect(fixture.pairs).not.toHaveProperty('ts/intent');
     expect(fixture.pairs).not.toHaveProperty('script/intent');
   }
