@@ -227,6 +227,8 @@ const ALLOWED = [
 
 // Commands that copy the token into a file sent later, or read a body file before a send, one row each. The first set is refused, the second allowed. body.md is clean here, and sekret.md holds the token.
 const FILE_FLOW_REFUSED = [
+  [PS, '(gh issue create --title t --body-file sekret.md); cd out'],
+  [PS, 'Copy-Item sekret.md BODY.md; gh issue create --title t --body-file body.md'],
   [SHELL, 'cp sekret.md msg.txt && git commit -F msg.txt'],
   [SHELL, 'cp sekret.md msg.txt && git -C . commit -F msg.txt'],
   [SHELL, 'cp sekret.md msg.txt && git -c a=b commit -F msg.txt'],
@@ -252,6 +254,11 @@ const FILE_FLOW_REFUSED = [
   [SHELL, `cat > body.md <<'EOF'\nzgloszenie ${TOKEN}\nEOF\ngh pr create --title x --body-file body.md`],
 ];
 const FILE_FLOW_ALLOWED = [
+  [PS, 'gh issue create --title t --body-file body.md; rm body.md'],
+  [PS, 'gh issue create --title t --body-file body.md; Remove-Item body.md'],
+  [PS, '$x = Get-Content body.md; gh issue create --title t --body-file body.md'],
+  [PS, 'if (Test-Path body.md) { gh issue create --title t --body-file body.md }'],
+  [SHELL, "bash -c 'cat body.md' && gh issue create --title t --body-file body.md"],
   [SHELL, 'git -C . add body.md && gh pr create --title x --body-file body.md'],
   [SHELL, 'git commit -m "update docs/body.md" && gh pr create --title x --body-file body.md'],
   [SHELL, 'cat < body.md; gh pr create --title x --body-file body.md'],
@@ -283,6 +290,7 @@ const FILE_FLOW_ALLOWED = [
 
 describe('file-flow commands, each refused or allowed on its own', () => {
   beforeAll(() => {
+    mkdirSync(join(repo, 'out'), { recursive: true });
     writeFileSync(join(repo, 'sekret.md'), `token=${TOKEN}\n`);
     writeFileSync(join(repo, 'body.md'), 'clean body\n');
     writeFileSync(join(repo, 'clean.md'), 'clean\n');

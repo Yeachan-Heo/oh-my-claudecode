@@ -964,7 +964,11 @@ function readsOnly(argv) {
 function wordsOf(argv) {
   if (argv.length === 0) return [];
   const text = SHELLS.has(commandName(argv[0])) ? shellText(argv) : null;
-  const inner = text === null ? [] : simpleCommands(text).flatMap(({ words }) => wordsOf(unwrapped(words)));
+  // A command of the shell text that only reads names no file it writes, so its words are left out.
+  const inner = text === null ? [] : simpleCommands(text).flatMap(({ words }) => {
+    const inside = unwrapped(words);
+    return inside.length > 0 && readsOnly(inside) ? [] : wordsOf(inside);
+  });
   return [...argv, ...inner];
 }
 
@@ -1064,12 +1068,12 @@ function shellWrites(text) {
 // Whether a written name is the file that a read names. A name with an expansion matches by its last known part, and a name that
 // is unknown as a whole matches no file. Otherwise both paths are resolved from the directory of the command.
 function writesFile(written, name, cwd, powershell) {
-  const text = powershell ? written.replace(/\\/g, '/') : written;
+  const text = powershell ? written.replace(/\\/g, '/').toLowerCase() : written;
   const at = text.lastIndexOf(UNKNOWN_WORD);
   // A name matches by its base name: the file itself, a path that ends in it, or a flag or an assignment with the file glued to it
   // (`-obody.md`, `--output=body.md`, `-Path:body.md`, `F=body.md`). The part after an unknown expansion is read as the name.
   const tail = at < 0 ? text : text.slice(at + 1);
-  const base = fileBase(name);
+  const base = fileBase(powershell ? name.toLowerCase() : name);
   if (tail === '') return false;
   if (tail === base || tail.endsWith(`/${base}`) || tail.endsWith(`=${base}`) || tail.endsWith(`:${base}`)) return true;
   return text.startsWith('-') && tail.endsWith(base);
@@ -1538,18 +1542,20 @@ function replaceUnsafe(text, replace, dir, depth) {
 
 // The simple commands of a shell line that send text out, each with the directory it runs in (null when that is not
 // known) and whether a commit or a branch change comes before it on the line.
-function shellSends(command, cwd, powershell, heredocs, state = { changed: false, branched: false }, depth = 0) {
+function shellSends(command, cwd, powershell, heredocs, state = { changed: false, branched: false }, depth = 0, commands = simpleCommands(command)) {
   const sends = [];
   let dir = cwd;
-  const commands = powershell ? [...powerShellCommandsFlat(command), ...powerShellCommands(command)].map((words) => ({ words, start: 0, end: 0, targets: words.targets ?? [] })) : simpleCommands(command);
   const redirections = powershell ? [] : outputRedirections(command);
   // The names that the commands before this one may write. They are collected once, as the line is read: the names of a command are
   // added when the next command starts, and a redirection when the command after it starts.
   const written = [...(state.written ?? [])];
   let redirected = 0;
   for (let index = 0; index < commands.length; index += 1) {
-    while (redirected < redirections.length && redirections[redirected].at < commands[index].start) written.push(redirections[redirected++].target);
-    if (index > 0) written.push(...namesWrittenBy(commands[index - 1]));
+    // The flat PowerShell read keeps no names: a file that the line writes is read as it will be only by the read in command order.
+    if (!state.flat) {
+      while (redirected < redirections.length && redirections[redirected].at < commands[index].start) written.push(redirections[redirected++].target);
+      if (index > 0) written.push(...namesWrittenBy(commands[index - 1]));
+    }
     const { words } = commands[index];
     const argv = unwrapped(words);
     // A repository variable that an earlier command of the line sets is exported to this one (`export GIT_DIR=<dir>`), so the
@@ -1606,7 +1612,7 @@ function shellSends(command, cwd, powershell, heredocs, state = { changed: false
         // The variables this command sets before its name (`GIT_DIR=<dir> bash -c '...'`) reach that text, where the repository is not
         // known. Only what the text itself sets reaches the commands after it.
         const inherits = Object.keys(assigned).length > 0;
-        const inner = { ...state, exported: state.exported || inherits, written };
+        const inner = { ...state, flat: false, exported: state.exported || inherits, written };
         sends.push(...shellSends(text, commandDir, false, heredocsOf(text), inner, depth + 1));
         state.changed = inner.changed;
         state.branched = inner.branched;
@@ -1639,6 +1645,11 @@ const UNFETCHED_REMOTE_DENIAL =
 const UNNAMED_ADDRESS_DENIAL =
   '[PUBLIC BOUNDARY] the commits of this push cannot be read in time, and its address is no remote name. Add the address as a remote (git remote add <remote> <address>), run git fetch <remote>, then push to <remote> by its name.';
 
+// The commands of a PowerShell line in the shape that shellSends reads.
+function powerShellLines(lines) {
+  return lines.map((words) => ({ words, start: 0, end: 0, targets: words.targets ?? [] }));
+}
+
 // The parts of a tool call that send text outside the machine, or null when it sends none: a GitHub MCP write, or the gh
 // writes and git pushes of a shell command. A read (git status) is no send, so no setting or rule refuses it.
 function boundaryCall(toolName, toolInput, cwd) {
@@ -1649,7 +1660,14 @@ function boundaryCall(toolName, toolInput, cwd) {
   const command = typeof toolInput?.command === 'string' ? toolInput.command : '';
   // A here-document inside a word (`--title "$(cat <<'T' ...)"`) feeds that substitution, not a command of the line.
   const heredocs = powershell ? [] : heredocsOf(command);
-  const sends = shellSends(command, cwd, powershell, heredocs);
+  // A PowerShell line is read twice: flat, as a dev line is read, with no names written by its commands, and in command order, where a
+  // file that a command writes is read as it will be. A send that either reading finds is refused.
+  const sends = powershell
+    ? [
+        ...shellSends(command, cwd, true, heredocs, { changed: false, branched: false, flat: true }, 0, powerShellLines(powerShellCommandsFlat(command))),
+        ...shellSends(command, cwd, true, heredocs, { changed: false, branched: false }, 0, powerShellLines(powerShellCommands(command))),
+      ]
+    : shellSends(command, cwd, false, heredocs);
   return sends.length === 0 ? null : { isMcpWrite, sends, powershell, heredocs };
 }
 
