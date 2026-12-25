@@ -416,6 +416,17 @@ export {
 } from './thinking-block-validator/index.js';
 
 export {
+  // Non-Interactive Environment
+  nonInteractiveEnvHook,
+  isNonInteractive,
+  HOOK_NAME as NON_INTERACTIVE_ENV_HOOK_NAME,
+  NON_INTERACTIVE_ENV,
+  SHELL_COMMAND_PATTERNS,
+  type NonInteractiveEnvConfig,
+  type ShellHook
+} from './non-interactive-env/index.js';
+
+export {
   // Agent Usage Reminder
   createAgentUsageReminderHook,
   loadAgentUsageState,
