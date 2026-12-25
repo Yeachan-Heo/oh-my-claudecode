@@ -1,13 +1,11 @@
 /**
  * The literal loopback address of the Jev key rule: 127.0.0.1 or [::1] over http or https. The shared module
- * (scripts/lib/jev-endpoint.mjs) and its mirror in the compaction module must give the same answer for the same
- * endpoints, so the table runs against both.
+ * (scripts/lib/jev-endpoint.mjs) decides every endpoint, so the table runs against it.
  */
 
 import { describe, expect, it } from 'vitest';
 
 import { isLoopbackJevEndpoint } from '../../scripts/lib/jev-endpoint.mjs';
-import { isLoopbackJevEndpoint as mirror } from '../../hooks/jev-compaction.mjs';
 
 const LOOPBACK = [
   'http://127.0.0.1:9/v1/systemone',
@@ -39,20 +37,17 @@ const NOT_LOOPBACK = [
 ];
 
 describe('literal loopback endpoints of the Jev key rule', () => {
-  it.each(LOOPBACK)('takes %s as a literal loopback address, in the module and in its mirror', (endpoint) => {
+  it.each(LOOPBACK)('takes %s as a literal loopback address', (endpoint) => {
     expect(isLoopbackJevEndpoint(endpoint)).toBe(true);
-    expect(mirror(endpoint)).toBe(true);
   });
 
-  it.each(NOT_LOOPBACK)('takes %s as not loopback, in the module and in its mirror', (endpoint) => {
+  it.each(NOT_LOOPBACK)('takes %s as not loopback', (endpoint) => {
     expect(isLoopbackJevEndpoint(endpoint)).toBe(false);
-    expect(mirror(endpoint)).toBe(false);
   });
 
   it('takes a missing or null endpoint as not loopback', () => {
     for (const endpoint of [undefined, null]) {
       expect(isLoopbackJevEndpoint(endpoint)).toBe(false);
-      expect(mirror(endpoint)).toBe(false);
     }
   });
 });
