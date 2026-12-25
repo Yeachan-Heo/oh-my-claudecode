@@ -22,24 +22,28 @@ const MESSAGE_CODES = [
   [/database (table )?is locked/, 'SQLITE_BUSY'],
 ];
 
-let loaded = null;
+// Keyed by whether the FTS5 probe runs: the semantic index does not use FTS5, so it does not pay for the probe.
+const loadedByRequirement = new Map();
 
 /**
  * The engine of this process: `Database` is the constructor (`new Database(path)`), or null; `engine` names it
  * ('better-sqlite3' or 'node:sqlite'), or is null; `reason` is the text for the user when better-sqlite3 does not work (a
  * missing binding or a build without FTS5), otherwise null. When `Database` is null, `reason` says why the stores are off.
+ * With `requireFts5: false` (the semantic index) the FTS5 probe is skipped, so a better-sqlite3 build without FTS5 is accepted.
  */
-export function loadSqliteEngine() {
-  if (loaded) return loaded;
+export function loadSqliteEngine({ requireFts5 = true } = {}) {
+  const key = requireFts5 ? 'fts5' : 'plain';
+  if (loadedByRequirement.has(key)) return loadedByRequirement.get(key);
   let reason = null;
   for (const [engine, constructorOf] of [['better-sqlite3', betterSqlite3Constructor], ['node:sqlite', nodeSqliteConstructor]]) {
     let problem;
     try {
       const Database = constructorOf();
-      problem = ftsProblem(Database, engine);
+      problem = requireFts5 ? ftsProblem(Database, engine) : null;
       if (problem === null) {
-        loaded = { Database, engine, reason };
-        return loaded;
+        const result = { Database, engine, reason };
+        loadedByRequirement.set(key, result);
+        return result;
       }
     } catch (error) {
       problem = engine === 'better-sqlite3' ? bindingProblem(error) : `node:sqlite is unavailable (${firstLine(error)})`;
@@ -47,8 +51,9 @@ export function loadSqliteEngine() {
     // better-sqlite3 is the first attempt, so its problem is the one to report; node:sqlite only ever falls back.
     if (engine === 'better-sqlite3') reason = problem;
   }
-  loaded = { Database: null, engine: null, reason };
-  return loaded;
+  const result = { Database: null, engine: null, reason };
+  loadedByRequirement.set(key, result);
+  return result;
 }
 
 /**
@@ -104,7 +109,10 @@ function nodeSqliteConstructor() {
   }
   const { DatabaseSync } = require('node:sqlite');
   return function openNodeSqlite(file) {
-    return new NodeSqliteDatabase(new DatabaseSync(file));
+    const raw = new DatabaseSync(file);
+    // better-sqlite3 waits up to 5 s for a lock by default; node:sqlite does not, so the same wait is set before any other pragma.
+    raw.exec('PRAGMA busy_timeout = 5000');
+    return new NodeSqliteDatabase(raw);
   };
 }
 
