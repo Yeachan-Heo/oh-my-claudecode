@@ -715,6 +715,14 @@ describe('idempotency key, a2a_status and a2a_cancel on the protected channel', 
     expect(sendCalls()).toBe(1);
   });
 
+  it('refuses a reply or an error that is not a string, before the guard reads it', async () => {
+    const options = { stateDir: alpha.dir, peer: 'bravo', text: 'hi', env };
+    answerSigned(taskAnswer('completed', { reply: 5 }));
+    await expect(sendA2aMessage(options)).rejects.toThrow('sent a non-string reply');
+    answerSigned(taskAnswer('failed', { error: 123 }));
+    await expect(sendA2aMessage(options)).rejects.toThrow('sent a non-string error');
+  });
+
   it('refuses a plain reply, and a completed task without a sealed reply, under the guard', async () => {
     const options = { stateDir: alpha.dir, peer: 'bravo', text: 'hi', env };
     answerSigned(taskAnswer('completed', { reply: '42' }));

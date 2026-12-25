@@ -181,7 +181,7 @@ const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout
 
 /**
  * The task view a peer sent, checked before any of its fields is used: the id and the contextId are UUIDs, and the state is an
- * A2A state. The messages name the field and never its value.
+ * A2A state, and the reply and the error, when present, are strings. The messages name the field and never its value.
  */
 function checkedView(peer: string, view: TaskView): TaskView {
   if (!isUuid(view.id)) throw new Error(`peer ${peer} sent a task id that is not a UUID`);
@@ -189,6 +189,9 @@ function checkedView(peer: string, view: TaskView): TaskView {
   const state: unknown = (view as { status?: { state?: unknown } }).status?.state;
   if (typeof state !== 'string' || !A2A_STATES.includes(state)) {
     throw new Error(`peer ${peer} sent a task state that is not an A2A state`);
+  }
+  for (const field of ['reply', 'error'] as const) {
+    if (view[field] !== undefined && typeof view[field] !== 'string') throw new Error(`peer ${peer} sent a non-string ${field}`);
   }
   return view;
 }
