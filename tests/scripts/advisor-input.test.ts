@@ -38,13 +38,14 @@ describe('advisor input: file masks of PGP keys, Basic auth and key names', () =
     ).toBe('[REDACTED]\nafter');
   });
 
-  it('masks an unclosed PGP private key block to the end of the text', () => {
-    expect(maskFileSecrets('-----BEGIN PGP PRIVATE KEY BLOCK-----\nBBBB2222\nline', 'key.txt')).toBe('[REDACTED]');
+  it('keeps the text after a BEGIN line that has no END line, such as a string in source code', () => {
+    const code = "const begin = '-----BEGIN PRIVATE KEY-----';\nexport const rest = 1;";
+    expect(maskFileSecrets(code, 'key.txt')).toBe(code);
   });
 
   it('scans a text of many unclosed key blocks in one pass', () => {
-    expect(maskFileSecrets('-----BEGIN PRIVATE KEY-----\n'.repeat(50000), 'key.txt')).toBe('[REDACTED]');
-  });
+    expect(maskFileSecrets('-----BEGIN PRIVATE KEY-----\n'.repeat(50000), 'key.txt')).toContain('-----BEGIN');
+  }, 5000);
 
   it('masks a Basic authorization header in a configuration file', () => {
     expect(maskFileSecrets('authorization: Basic dXNlcjpwYXNzd29yZHh4eXo=', 'app.conf')).toBe('authorization: Basic [REDACTED]');
@@ -55,6 +56,7 @@ describe('advisor input: file masks of PGP keys, Basic auth and key names', () =
     expect(maskFileSecrets('key: qwerty123456', 'app.conf')).toBe('key: [REDACTED]');
     expect(maskFileSecrets('api_key: sk-abcdef123456', 'app.conf')).toBe('api_key: [REDACTED]');
     expect(maskFileSecrets('apiKey: sk-zzz999aaa', 'app.conf')).toBe('apiKey: [REDACTED]');
+    expect(maskFileSecrets('accesskey: qwerty123456', 'app.conf')).toBe('accesskey: [REDACTED]');
     expect(maskFileSecrets('private-key: pk-qqq777bbb', 'app.conf')).toBe('private-key: [REDACTED]');
   });
 
