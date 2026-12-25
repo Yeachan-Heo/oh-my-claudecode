@@ -17,7 +17,9 @@ beforeAll(() => {
   home = join(root, 'home');
   mkdirSync(repo);
   mkdirSync(home);
-  spawnSync('git', ['init', '-q', repo], { stdio: 'pipe' });
+  spawnSync('git', ['init', '-q', '-b', 'main', repo], { stdio: 'pipe' });
+  spawnSync('git', ['-C', repo, '-c', 'user.email=test@example.invalid', '-c', 'user.name=test', 'commit', '-q', '--allow-empty', '-m', 'init'], { stdio: 'pipe' });
+  spawnSync('git', ['-C', repo, 'branch', 'renamed'], { stdio: 'pipe' });
 });
 
 afterAll(() => {

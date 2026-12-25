@@ -26,8 +26,9 @@ beforeAll(() => {
   repo = join(root, 'repo');
   mkdirSync(home, { recursive: true });
   mkdirSync(repo, { recursive: true });
-  git(repo, ['init', '-q']);
+  git(repo, ['init', '-q', '-b', 'main']);
   git(repo, ['-c', 'user.email=test@example.invalid', '-c', 'user.name=test', 'commit', '-q', '--allow-empty', '-m', 'init']);
+  git(repo, ['branch', 'renamed']);
 });
 
 afterAll(() => {
