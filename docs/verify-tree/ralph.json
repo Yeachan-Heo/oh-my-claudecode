@@ -19,7 +19,7 @@
       "to": "active",
       "owner": "scripts/persistent-mode.mjs#main",
       "evidence": [
-        { "type": "test", "ref": "tests/integration/jev-advisory-points.test.ts::keeps blocking when the Ralph state changes while Jev is answering" }
+        { "type": "test", "ref": "src/hooks/persistent-mode/__tests__/ralph-hard-max-script.test.ts::raises the iteration below max_iterations and blocks the stop" }
       ]
     },
     {
@@ -28,18 +28,8 @@
       "to": "active",
       "owner": "scripts/persistent-mode.mjs#main",
       "evidence": [
-        { "type": "test", "ref": "tests/integration/jev-active-mode-repro.test.ts::persistent-mode.mjs: Ralph extends at max iterations and still honors Jev completion" }
+        { "type": "test", "ref": "src/hooks/persistent-mode/__tests__/ralph-hard-max-script.test.ts::still extends max_iterations below the hard max" }
       ]
-    },
-    {
-      "id": "complete-from-jev",
-      "from": "active",
-      "to": "inactive",
-      "owner": "scripts/persistent-mode.mjs#completeModeFromJev",
-      "evidence": [
-        { "type": "test", "ref": "tests/integration/jev-advisory-points.test.ts::without the variable a complete answer still completes the mode" }
-      ],
-      "note": "A Jev 'task complete' answer ends the Stop. completeModeFromJev writes through its statePath argument, not through ralph.state, so the ralph.state writer scan does not see it; the named test is the evidence for this node."
     }
   ]
 }

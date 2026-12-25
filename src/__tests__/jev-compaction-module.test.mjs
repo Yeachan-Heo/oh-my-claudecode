@@ -20,7 +20,7 @@ import { breakerSettings, classifyFailure as sharedClassifyFailure, minuteKey, p
 import { sweepPastes } from '../../scripts/lib/jev-compaction-state.mjs';
 import { maskSecrets } from '../../scripts/lib/jev-mask.mjs';
 import { admitRequest } from '../../scripts/lib/jev-breaker.mjs';
-import { parseJevEnv, resolveExcerptChars, serializeQuestions } from '../../scripts/jev-resolve.mjs';
+import { parseJevEnv, resolveExcerptChars } from '../../scripts/jev-resolve.mjs';
 import { parseJevCore, pointState } from '../hooks/jev/config.ts';
 import { apiOf, assistantRow, frozen, hostUsage, jevAnswers, ownerRow, para, pastedTag, until, withRows, conversation as tailConversation } from './jev-compaction-tail-harness.mjs';
 import { JEV_POINTS, POINT_DEFAULT_EXCERPT_CHARS } from '../../scripts/lib/jev-points.mjs';

@@ -4,14 +4,9 @@
  * through maskJevState. Every path is invented.
  */
 
-import { execFile } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
 import { join, parse } from 'node:path';
-import process from 'node:process';
-import * as store from '../../scripts/lib/secret-store.mjs';
-import { fileURLToPath, URL } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
 
 import { omitSecretLines } from '../../hooks/jev-compaction.mjs';
@@ -77,8 +72,6 @@ describe('pruningExcerpt: what context-pruning sends of a tool result', () => {
     expect(pruningExcerpt('plain text', { tool: 'WebFetch', input: {}, cwd: '/work/project' }, env)).toBe('');
   });
 });
-
-const ROOT = fileURLToPath(new URL('../..', import.meta.url));
 
 describe('pruningExcerpt: the calls that send nothing', () => {
   const env = { OMC_JEV_COMPACT_PRIVATE_PATHS: 'C:\\Users\\u\\Ledger' };
