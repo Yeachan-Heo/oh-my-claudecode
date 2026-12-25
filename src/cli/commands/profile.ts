@@ -333,10 +333,11 @@ const SHELL_SUBSTITUTION = /\$\(([^)]*)\)|`([^`]*)`/g;
 const SHELL_VARIABLE = /\$\{[A-Za-z_]\w*(?::-)?\}|\$[A-Za-z_]\w*/g;
 // Secret names, without regard to case. `[-_]key=` needs a separator before KEY, so `primaryKey=id` and `--sort=key=name` pass.
 const SECRET_NAME_WORDS =
-  'token|secret|passw|credential|authorization|bearer|webhook|api[-_]?key|(?:access|private|signing|encryption)[-_]?key|[-_]key(?==)';
+  'token|secret|passw|credential|authorization|bearer|webhook|api[-_]?key|(?:access|private|signing|encryption)[-_]?key|[-_](?:key|auth|headers)(?==)';
 const SECRET_NAME = new RegExp(SECRET_NAME_WORDS, 'i');
 // Secret names, a separator and the marker: `Authorization: Bearer ${T}`, `SLACK_TOKEN=${T}`, `--token "$T"`.
-const MARKED_VALUE = new RegExp(`(?<![\\w-])(?:[\\w-]*(?:${SECRET_NAME_WORDS})[\\w-]*[:=\\s"']*)+\\0`, 'gi');
+// Literal text glued to the marker (`Bearer $A-literal`) fails the lookahead, so the name stays in the scan. No `+` repeat: it backtracks exponentially on long runs.
+const MARKED_VALUE = new RegExp(`(?<![\\w-])[\\w-]*(?:${SECRET_NAME_WORDS}|dsn|pat|cookie)[\\w-]*(?:\\s*[:=]\\s*|\\s+)["']*(?:(?:bearer|basic|token)\\s+)?\\0(?!["']*[^\\s"';&|)@])`, 'gi');
 // `dsn`, `pat` and `cookie` are names only as a whole word before `=` or `:`.
 const SHORT_NAME = /(?:^|[^a-z0-9])(?:dsn|pat|cookie)(?=[:=])/i;
 // `--max-token 100`: a flag with max, min or limit as a word of its name and a number as its value is not a secret.
@@ -716,7 +717,7 @@ Without a sticky profile or --profile, omc launch uses the default Claude config
     .description(
       'Export a profile to a .tgz archive without credentials, account state, projects, history, sessions, backups, settings copies or notification settings. ' +
         'Settings lose apiKeyHelper, the env values whose names end in KEY, CREDENTIAL(S), AUTH, HEADERS, WEBHOOK(_URL), DSN, PAT or COOKIE or have TOKEN, SECRET or PASSWORD as a name part, and env URLs with a password. ' +
-        'A hook entry is removed as a whole only when its command, url or headers hold a literal secret: an Authorization or Bearer value, a --token or --api-key value, an X-API-Key style header, curl -u password, a password in a URL or a Slack or Discord webhook URL. Shell expansions such as $VAR are not secrets. Each removed hook or key is printed without its value',
+        'A hook entry is removed as a whole when its command, url or headers name a secret next to text that is not a shell expansion: an Authorization or Bearer value, a --token or --api-key value, an X-API-Key style header, a NAME_KEY, NAME_AUTH or NAME_HEADERS assignment, curl -u password, a password in a URL or a Slack or Discord webhook URL. Shell expansions such as $VAR are not secrets, but literal text glued to one, as in Bearer $A-literal, still counts. Review the archive before sharing it. Each removed hook or key is printed without its value',
     )
     .action((name: string, file: string) => {
       run(() => exportProfile(profilesRoot(), name, file));

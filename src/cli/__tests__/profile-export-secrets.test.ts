@@ -149,6 +149,22 @@ describe('omc profile export drops secrets from hook commands', () => {
     ['Bearer with a default value', 'curl -sS -H "Authorization: Bearer ${T:-sk-live}" https://api.example/notify', 'sk-live'],
     ['discord webhook path', 'curl -sS https://discord.com/api/v10/webhooks/DISCORD-HOOK-SECRET/x', 'DISCORD-HOOK-SECRET'],
     ['slack trigger URL', 'curl -sS https://hooks.slack.com/triggers/TRIGGER-SECRET/abc', 'TRIGGER-SECRET'],
+    ['bearer literal after the Authorization name', 'curl -H "Authorization: Bearer secret_AbC123xyz" "$URL"', 'secret_AbC123xyz'],
+    ['X-API-Key literal with a variable after it', 'curl -H "X-API-Key: sb_secret_AbC123" "$URL"', 'sb_secret_AbC123'],
+    ['literal token assigned before a variable', 'NOTION_TOKEN=secret_AbC123xyz "$CLAUDE_PROJECT_DIR"/sync.sh', 'secret_AbC123xyz'],
+    ['password assigned before a variable', 'PGPASSWORD=password123 $PSQL -c x', 'password123'],
+    ['password flag before a quoted variable', './deploy.sh --password mysecret "$HOST"', 'mysecret'],
+    ['token flag with a literal and a variable', './x --token secret-abc $URL', 'secret-abc'],
+    ['bearer literal before a variable', 'curl -H "Authorization: Bearer secret_abc $X" u', 'secret_abc'],
+    ['literal glued after a variable in a bearer header', 'curl -H "Authorization: Bearer $A-literal" u', '$A-literal'],
+    ['literal glued after a variable in a bearer header, dash', 'curl -H "Authorization: Bearer $P-literal" u', '$P-literal'],
+    ['literal glued after a braced variable in a bearer header', 'curl -H "Authorization: Bearer ${PREFIX}sk-live-9f8e7d" u', 'sk-live-9f8e7d'],
+    ['literal glued after a variable in a quoted flag', 'curl --token "${P}ghp_AbC123" u', 'ghp_AbC123'],
+    ['literal glued after a variable in an assignment', 'TOKEN=$X"S3CRET" ./x', 'S3CRET'],
+    ['auth assignment', 'REDIS_AUTH=s3cr3t ./x', 's3cr3t'],
+    ['basic auth assignment', 'BASIC_AUTH=admin:hunter2 ./x', 'hunter2'],
+    ['headers assignment', 'OTEL_EXPORTER_OTLP_HEADERS=x-honeycomb-team=abc123 claude', 'abc123'],
+    ['double underscore auth assignment', 'NPM_CONFIG__AUTH=dXNlcjpwYXNz npm i', 'dXNlcjpwYXNz'],
   ])('removes the secret of a hook command (%s) and keeps the innocent hook', async (_label, command, secret) => {
     const settings = await exportSettings(hookSettings(command));
     expect(settings).not.toContain(secret);
@@ -168,6 +184,15 @@ describe('omc profile export drops secrets from hook commands', () => {
     const printed = log.mock.calls.map((args) => args.join(' ')).join('\n');
     expect(printed).toContain('hook PreToolUse matcher Bash');
     expect(printed).not.toContain(secret);
+  });
+});
+
+describe('omc profile export finds a long run of secret words without delay', () => {
+  it('removes the hook in under a second', async () => {
+    const started = performance.now();
+    const settings = await exportSettings(hookSettings('secret-'.repeat(200)));
+    expect(performance.now() - started).toBeLessThan(1000);
+    expect(settings).not.toContain('secret-secret-');
   });
 });
 
@@ -214,6 +239,10 @@ describe('omc profile export keeps hooks without a literal secret', () => {
     ['date -u in a JSON curl body', 'curl -d "{\\"at\\":\\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\\"}" "$URL"'],
     ['curl -u with variables', 'curl -s -u $USER:"$PASS" https://api.example/notify'],
     ['curl --user-agent with a colon', 'curl --user-agent=Mozilla:5 https://api.example/notify'],
+    ['DSN name with its own variable', 'SENTRY_DSN=$SENTRY_DSN ./x'],
+    ['PAT name with a quoted variable', 'GITHUB_PAT="$T" ./x'],
+    ['cookie name with a variable', 'SESSION_COOKIE=$C ./x'],
+    ['cookie header with a variable', 'curl -H "Cookie: $C" u'],
   ])('keeps the hook (%s)', async (_label, command) => {
     const settings = JSON.parse(await exportSettings(hookSettings(command))) as {
       hooks: { PreToolUse: Array<{ hooks: Array<{ command: string }> }> };
