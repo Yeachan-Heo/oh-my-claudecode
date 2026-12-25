@@ -8,8 +8,9 @@
  */
 
 import { z } from "zod";
-import { closeSync, fstatSync, openSync, readFileSync, readdirSync, statSync } from "fs";
-import { join, extname, resolve, normalize, relative, isAbsolute } from "path";
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, readdirSync, statSync } from "fs";
+import { execFileSync } from "child_process";
+import { join, extname, resolve, normalize, relative, isAbsolute, dirname, sep } from "path";
 import { createRequire } from "module";
 import { probeGitTopLevel } from "../lib/worktree-paths.js";
 import {
@@ -336,6 +337,48 @@ export function getFilesForLanguages(
 }
 
 /**
+ * Files a repo-wide rewrite must leave alone: the ones git ignores, and the ones inside a nested checkout
+ * (another session's worktree below the searched root, which has its own .git entry). Git cannot restore
+ * changes made there, so the rewrite does not touch them.
+ */
+function rewriteExcludedFiles(searchRoot: string, files: string[]): Set<string> {
+  const excluded = new Set<string>();
+  const resolved = resolve(searchRoot);
+  const root = statSync(resolved).isDirectory() ? resolved : dirname(resolved);
+
+  // check-ignore exits 1 when no path is ignored and 128 outside a repository: both print nothing.
+  let ignored = "";
+  try {
+    ignored = execFileSync("git", ["check-ignore", "-z", "--stdin"], {
+      cwd: root,
+      input: files.join("\0"),
+      encoding: "utf-8",
+      stdio: ["pipe", "pipe", "ignore"],
+    });
+  } catch (error) {
+    ignored = (error as { stdout?: string }).stdout ?? "";
+  }
+  for (const path of ignored.split("\0")) {
+    if (path !== "") excluded.add(path);
+  }
+
+  const nested = new Map<string, boolean>();
+  const inNestedCheckout = (dir: string): boolean => {
+    if (dir === root || !dir.startsWith(root + sep)) return false;
+    let known = nested.get(dir);
+    if (known === undefined) {
+      known = existsSync(join(dir, ".git")) || inNestedCheckout(dirname(dir));
+      nested.set(dir, known);
+    }
+    return known;
+  };
+  for (const file of files) {
+    if (inNestedCheckout(dirname(file))) excluded.add(file);
+  }
+  return excluded;
+}
+
+/**
  * Format the numbered source lines of a match, with context
  */
 function formatMatchLines(
@@ -598,20 +641,31 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
       let totalReplacements = 0;
       const failed: { file: string; message: string }[] = [];
       const fallbackFiles: string[] = [];
+      const excluded = rewriteExcludedFiles(validatedPath, files);
 
       for (const filePath of files) {
+        if (excluded.has(filePath)) continue;
         try {
           // Read through a descriptor: the identity and mtime taken here are what the
           // write checks the file against.
           const fd = openSync(filePath, "r");
-          let content: string;
+          let bytes: Buffer;
           let snapshot: UserFileSnapshot;
           try {
             const stats = fstatSync(fd, { bigint: true });
             snapshot = { dev: stats.dev, ino: stats.ino, mtimeMs: stats.mtimeMs };
-            content = readFileSync(fd, "utf-8");
+            bytes = readFileSync(fd);
           } finally {
             closeSync(fd);
+          }
+          // Text that is not UTF-8 (cp1250, latin-1) cannot be written back as UTF-8 without losing bytes: report it and leave it.
+          // ignoreBOM keeps a byte order mark in the text, as readFileSync did.
+          let content: string;
+          try {
+            content = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+          } catch {
+            failed.push({ file: filePath, message: "not valid UTF-8; left unchanged" });
+            continue;
           }
           const root = sg.parse(lang, content).root();
           const matches = root.findAll(pattern);
