@@ -225,7 +225,13 @@ export async function syncMemory(options: SyncOptions): Promise<SyncReport> {
     for (const entry of readdirSync(shared).sort()) {
       const path = join(shared, entry);
       // Hidden entries are not devices: a sync folder holds tool state such as .git or .stfolder.
-      if (entry.startsWith('.') || entry === device || !statSync(path).isDirectory()) continue;
+      if (entry.startsWith('.') || entry === device) continue;
+      // A dangling link or a folder removed mid-sync is not a device: skip it and keep the other devices.
+      try {
+        if (!statSync(path).isDirectory()) continue;
+      } catch {
+        continue;
+      }
       let incoming: Map<string, string>;
       try {
         incoming = readBundleDir(path);
