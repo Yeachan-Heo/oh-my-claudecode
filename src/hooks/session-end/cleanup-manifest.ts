@@ -207,8 +207,7 @@ function mutateLatest(directory: string, sessionId: string, mutate: (job: Sessio
 
 /**
  * Prepares the core manifest of a session end and returns it. The off-record flag is read here, where the hook still has the
- * real environment: the deferred actions run in children without OMC_OFF_RECORD. A repeated end gets the job of the first end
- * back, so the flag of this end is written to the egress actions when it differs.
+ * real environment: the deferred actions run in children without OMC_OFF_RECORD. A repeated end of an unfinished job gets that job back, a completed job is replaced by a new one, so the flag of this end is written to the egress actions when it differs.
  */
 export function prepareSessionEndManifest(directory: string, sessionId: string, payload: Record<string, unknown>): SessionEndJobV1 | null {
   const offRecord = isOffRecordEgress({ sessionId });
@@ -286,7 +285,8 @@ export function sealWikiManifest(directory: string, sessionId: string, payload?:
   try {
     const result = withLock(jobPath, () => {
       const existing = readPath(jobPath);
-      if (!existing) {
+      // A completed manifest is replaced: a resumed session's second end seals its wiki intent into a new manifest.
+      if (!existing || existing.phase === 'complete') {
         const now = nowIso();
         const actions = Object.fromEntries(ACTIONS.map(([name, klass]) => [name, newAction(name, klass, {}, sessionId)])) as SessionEndJobV1['actions'];
         const wiki = payload ? { state: 'sealed' as const, intentKey: digest(payload), payloadDigest: digest(payload), sealedAt: now, sealedBy: 'wiki-producer' as const } : { state: 'no-op' as const, sealedAt: now, sealedBy: 'wiki-producer' as const };
