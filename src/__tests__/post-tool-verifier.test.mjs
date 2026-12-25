@@ -1544,6 +1544,26 @@ describe('background operation detection (issue #3578)', () => {
 });
 
 describe('headings inside <remember> notes in the template hook', () => {
+  it('a regular <remember> tag from the template hook is framed as untrusted agent output', () => {
+    withTempDir((tempDir) => {
+      execFileSync(process.execPath, [TEMPLATE_HOOK_PATH], {
+        input: JSON.stringify({
+          hook_event_name: 'PostToolUse',
+          session_id: 'template-regular-frame',
+          cwd: tempDir,
+          tool_name: 'Task',
+          tool_input: {},
+          tool_response: '<remember>plain agent note</remember>',
+        }),
+        env: { PATH: process.env.PATH ?? '', HOME: tempDir, USERPROFILE: tempDir },
+        stdio: 'pipe',
+        timeout: 60_000,
+      });
+      const notepad = readFileSync(join(tempDir, '.omc', 'notepad.md'), 'utf-8');
+      expect(notepad).toContain('[untrusted agent output from Task]\nplain agent note');
+    });
+  });
+
   it('keeps them in their section', () => {
     withTempDir((tempDir) => {
       const remember = (text) => runHookScript(TEMPLATE_HOOK_PATH, {

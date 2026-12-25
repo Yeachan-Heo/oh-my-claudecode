@@ -151,6 +151,14 @@ describe('pre-tool-use template Monitor commands', () => {
     "# don't stop\ntmux split-window\necho 'ok'",
     "echo can\\'t; tmux split-window; echo 'x'",
     "cat > n.md <<'EOF'\ndon't\nEOF\ntmux split-window -P -F '#{pane_id}'",
+    '/usr/bin/env tmux split-window',
+    '/bin/env tmux split-window',
+    '/usr/bin/timeout 5 tmux split-window',
+    'nohup /usr/bin/env tmux split-window',
+    '$(/usr/bin/env tmux split-window)',
+    '\\tmux split-window',
+    'env -S "tmux split-window"',
+    'tmux -f /tmp/conf split-window',
   ])('denies the worker tmux command %s without stopping the turn', (command) => {
     const output = runPreToolUseHookRaw('Bash', { command }, process.cwd(), worker);
     expect(output.continue).toBe(true);
@@ -167,6 +175,8 @@ describe('pre-tool-use template Monitor commands', () => {
     "printf '%s' 'env tmux neww'",
     "cat <<'EOF' > n.md\ndon't\nEOF",
     'sudo -n grep tmux new.log',
+    'grep tmux new.log',
+    'echo "tmux split-window"',
   ])('lets the plain text %s through the worker tmux guard', (command) => {
     const output = runPreToolUseHookRaw('Bash', { command }, process.cwd(), worker);
     expect(output.hookSpecificOutput?.permissionDecision).not.toBe('deny');

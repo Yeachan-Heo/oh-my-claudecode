@@ -537,13 +537,17 @@ function isSourceFile(filePath) {
 // optional, so a flag without one (sudo -n tmux) still matches.
 // A value is never a wrapper name or a grep-like command: `sudo -n grep tmux new.log` runs grep, and a wrapper read as a
 // value gives `env -i env -i ...` two parses per repetition, which is exponential time when nothing matches.
-const WORKER_OPTION = /-\S+(?:\s+(?!(?:env|command|exec|nohup|sudo|time|nice|builtin|eval|setsid|stdbuf|xargs|timeout|(?:ba|z|da)?sh|grep|egrep|fgrep|rg|ag|ack)(?!\S))[^\s-]\S*)?\s+/.source;
+// A command word may carry a path (/usr/bin/env) and one leading backslash (\tmux). The path has no backslash, so a
+// backslash is never read both as the escape and as part of the path.
+const WORKER_WORD = String.raw`\\?(?:[^\s\\]*\/)?`;
+const WORKER_WRAPPER = String.raw`(?:env|command|exec|nohup|sudo|time|nice|builtin|eval|setsid|stdbuf|xargs|timeout|(?:ba|z|da)?sh|grep|egrep|fgrep|rg|ag|ack)`;
+const WORKER_OPTION = String.raw`-\S+(?:\s+(?!${WORKER_WORD}${WORKER_WRAPPER}(?!\S))[^\s-]\S*)?\s+`;
 const WORKER_OPTIONS = `(?:${WORKER_OPTION})*`;
-const WORKER_COMMAND_PREFIX = String.raw`(?:(?:then|do|else|elif|if|while|until|!|\{)\s+|[A-Za-z_]\w*=\S*\s+|(?:env|command|exec|nohup|sudo|time|nice|builtin|eval|setsid|stdbuf|xargs|(?:ba|z|da)?sh)\s+${WORKER_OPTIONS}|timeout\s+${WORKER_OPTIONS}\d[\d.]*[smhd]?\s+)*`;
+const WORKER_COMMAND_PREFIX = String.raw`(?:(?:then|do|else|elif|if|while|until|!|\{)\s+|[A-Za-z_]\w*=\S*\s+|${WORKER_WORD}(?:(?:env|command|exec|nohup|sudo|time|nice|builtin|eval|setsid|stdbuf|xargs|(?:ba|z|da)?sh)\s+${WORKER_OPTIONS}|timeout\s+${WORKER_OPTIONS}\d[\d.]*[smhd]?\s+))*`;
 const WORKER_COMMAND_START = /(?:^|[;&|()`\n{])\s*/.source;
 const WORKER_BLOCKED_TMUX_PATTERN = new RegExp(
   WORKER_COMMAND_START + WORKER_COMMAND_PREFIX +
-    /(?:\S*\/)?tmux(?:\s+-[LS]\s+\S+|\s+-\S+)*?\s+(?:split(?:-?w(?:indow)?)?|new(?:-?(?:s(?:ession)?|w(?:indow)?))?|join(?:-?p(?:ane)?)?)\b/.source,
+    String.raw`${WORKER_WORD}tmux(?:\s+-[LSfcT]\s+\S+|\s+-\S+)*?\s+(?:split(?:-?w(?:indow)?)?|new(?:-?(?:s(?:ession)?|w(?:indow)?))?|join(?:-?p(?:ane)?)?)\b`,
   'i',
 );
 
@@ -562,7 +566,7 @@ function blankQuotedText(command) {
 // The quoted argument of sh -c or eval is a command of its own.
 const WORKER_SHELL_STRING_PATTERN = new RegExp(
   WORKER_COMMAND_START + WORKER_COMMAND_PREFIX +
-    String.raw`(?:\S*\/)?(?:(?:ba|z|da)?sh|eval)\s+${WORKER_OPTIONS}(?:'([^']*)'|"((?:[^"\\]|\\.)*)")`,
+    String.raw`(?:${WORKER_WORD}(?:(?:ba|z|da)?sh|eval)\s+${WORKER_OPTIONS}|${WORKER_WORD}env\s+${WORKER_OPTIONS}(?:-S\s*|--split-string(?:=|\s+)))(?:'([^']*)'|"((?:[^"\\]|\\.)*)")`,
   'g',
 );
 

@@ -254,7 +254,7 @@ function processRememberTags(output, notepadPath, source) {
   while ((match = regularRegex.exec(output)) !== null) {
     const content = match[1].trim().replace(NOTE_STRUCTURE_SPACES, '\t');
     if (content) {
-      addWorkingMemoryEntry(notepadPath, content);
+      addWorkingMemoryEntry(notepadPath, framedAgentText(content, source));
     }
   }
 }

@@ -1,21 +1,26 @@
 import { describe, expect, it } from 'vitest';
-import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { copyHookLibDir } from './helpers/hook-lib.js';
 
 const REPO_ROOT = resolve(__dirname, '..', '..');
-const TEMPLATE_STOP = resolve(REPO_ROOT, 'templates', 'hooks', 'persistent-mode.mjs');
 const SESSION = 'persistent-mode-skill-block';
 
-// A project directory and an empty HOME, so that no state of the machine is read.
-function setup(): { root: string; dir: string; home: string } {
+// The template hooks laid out as the installer lays them out (templates/hooks, scripts/lib under hooks/lib), a git
+// project, and an empty HOME: no state of the machine is read, and the state resolves to <project>/.omc.
+function setup(): { root: string; dir: string; home: string; hooks: string } {
   const root = mkdtempSync(join(tmpdir(), 'persistent-mode-skill-block-'));
+  const hooks = join(root, 'hooks');
   const dir = join(root, 'project');
   const home = join(root, 'home');
+  cpSync(join(REPO_ROOT, 'templates', 'hooks'), hooks, { recursive: true });
+  copyHookLibDir(join(hooks, 'lib'));
   mkdirSync(dir);
   mkdirSync(home);
-  return { root, dir, home };
+  execFileSync('git', ['init', '--quiet'], { cwd: dir, stdio: 'ignore' });
+  return { root, dir, home, hooks };
 }
 
 function writeState(dir: string, file: string, state: Record<string, unknown>): void {
@@ -39,6 +44,7 @@ function runStop(script: string, dir: string, home: string, stopHookActive: bool
     stdio: 'pipe',
     timeout: 60_000,
   });
+  expect(result.status, `Stop hook exited with ${result.status}: ${String(result.stderr)}`).toBe(0);
   const lines = String(result.stdout).split('\n').map((line) => line.trim()).filter(Boolean);
   const last = lines[lines.length - 1] ?? '{}';
   return JSON.parse(last) as Record<string, unknown>;
@@ -59,7 +65,7 @@ describe('npm-installed Stop hook with an active skill', () => {
         started_at: NOW(),
         last_checked_at: NOW(),
       });
-      const out = runStop(TEMPLATE_STOP, s.dir, s.home, false);
+      const out = runStop(join(s.hooks, 'persistent-mode.mjs'), s.dir, s.home, false);
       expect(out.continue).not.toBe(false);
       expect(out.decision).toBe('block');
       expect(String(out.reason)).toMatch(/SKILL ACTIVE: plan/);

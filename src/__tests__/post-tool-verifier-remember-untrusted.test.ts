@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -60,6 +60,7 @@ function runVerifierAfterTask(repo: string, output: string) {
 async function repoWithPriority(name: string): Promise<{ dir: string; notepad: NotepadModule }> {
   const dir = join(root, name);
   mkdirSync(dir, { recursive: true });
+  execFileSync('git', ['init', '--quiet'], { cwd: dir, stdio: 'ignore' });
   const notepad = await loadNotepad();
   notepad.initNotepad(dir);
   notepad.setPriorityContext(dir, OLD_PRIORITY);
@@ -71,6 +72,7 @@ describe('remember tags from agent output', () => {
     const { dir, notepad } = await repoWithPriority('priority-kept');
     runVerifierAfterTask(dir, `done\n<remember priority>${AGENT_PRIORITY}</remember>`);
     const content = notepad.readNotepad(dir) ?? '';
+    expect(content, 'the agent priority note must be in the notepad file').toContain(AGENT_PRIORITY);
     expect(content, 'the user Priority Context entry must survive an agent priority tag').toContain(OLD_PRIORITY);
   }, 30_000);
 
