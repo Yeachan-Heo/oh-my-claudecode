@@ -60,7 +60,7 @@ describe('workspace-write Codex workers', () => {
 });
 
 describe('assertSandboxAllowsWorktreeFlow', () => {
-  const sandboxed = { agentType: 'codex' as const, sandboxMode: 'workspace-write', hasWorktree: true, prFlow: false, stackBase: false };
+  const sandboxed: Parameters<typeof assertSandboxAllowsWorktreeFlow>[0] = { agentType: 'codex', sandboxMode: 'workspace-write', hasWorktree: true, prFlow: false, stackBase: false };
 
   const allowed: Array<[string, Partial<typeof sandboxed>]> = [
     ['no sandbox', { sandboxMode: undefined, prFlow: true, stackBase: true }],
