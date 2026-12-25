@@ -16,13 +16,13 @@ export type ContainerRuntime = Exclude<ExecutionBackend, 'host'>;
 
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const IMAGE_NAME = /^[A-Za-z0-9][A-Za-z0-9._/:@-]*$/;
+const NETWORK_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
+const NAME_PART = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
 
 /** Whether a string is a container image reference this backend accepts. */
 export function isContainerImageReference(image: string): boolean {
   return IMAGE_NAME.test(image);
 }
-const NETWORK_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
-const NAME_PART = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
 
 /**
  * Team identity and path variables the host pane gives a worker. The container does not inherit the client
@@ -84,7 +84,7 @@ export function readContainerTeamConfig(env: NodeJS.ProcessEnv = process.env): C
   if (!image) {
     throw new Error('team_container_unavailable: OMC_TEAM_CONTAINER_IMAGE is not set');
   }
-  if (!IMAGE_NAME.test(image)) {
+  if (!isContainerImageReference(image)) {
     throw new Error('team_container_unavailable: OMC_TEAM_CONTAINER_IMAGE is not a valid image reference');
   }
   const envNames = [...new Set(splitList(env.OMC_TEAM_CONTAINER_ENV, ','))];
@@ -140,13 +140,19 @@ export interface ContainerRunOptions {
   runtime: ContainerRuntime;
   image: string;
   /**
-   * Directory mounted read-write at the same path: the git top level of the worker's directory, or the directory
-   * itself outside a repository.
+   * Directory mounted read-write, at the same path unless `mountPoint` names another one. For a team worker this is
+   * the git top level of the worker's directory, or the directory itself outside a repository.
    */
   workspace: string;
-  /** Working directory inside the container, within `workspace`. Defaults to `workspace`. */
+  /** Mount point of the workspace inside the container. Defaults to the workspace path. */
+  mountPoint?: string;
+  /** Working directory inside the container, within the mount. Defaults to the mount point. */
   workdir?: string;
-  /** Team state root, mounted read-write at the same path, so the trigger, the inbox and `omc team api` reach it. */
+  /**
+   * Set for a team worker only: the team state root, mounted read-write at the same path, so the trigger, the inbox
+   * and `omc team api` reach it. The run then also keeps stdin open and hands the worker identity variables to the
+   * container. Left out for other runs, such as graph nodes.
+   */
   stateRoot?: string;
   /**
    * Workspace marker files (`.omc-workspace`) outside `workspace`, mounted read-only at the same path. The state
@@ -156,51 +162,59 @@ export interface ContainerRunOptions {
   /** Shared git directory: read-write at the same path, so workers can commit. */
   gitCommonDir?: string;
   envNames: readonly string[];
+  /** Literal `NAME=value` variables set inside the container (not forwarded from the host). */
+  env?: Readonly<Record<string, string>>;
   mounts: readonly string[];
   /** Replaces the read-write git directory with an empty read-only tmpfs. */
   maskGit: boolean;
   network?: string;
   uid: number;
   gid: number;
-  /** Literal `NAME=value` variables set inside the container (not forwarded from the host). */
-  env?: Readonly<Record<string, string>>;
-  /** Whether to include the team worker identity variables and container marker. Defaults to true. */
-  includeTeamEnvironment?: boolean;
-  /** Mount the workspace at `workdir` instead of at the same path. */
-  mountWorkspaceAtWorkdir?: boolean;
   /** Allocates a pseudo-terminal (`-t`). Interactive providers need one; prompt-mode providers do not. */
-  tty?: boolean;
-  /** Provider argv inside the container; the first word is the provider name from its contract, not a host path. */
+  tty: boolean;
+  /** Replaces the image entrypoint with `--entrypoint`; providerArgv then holds its arguments. */
+  entrypoint?: string;
+  /**
+   * `false` leaves out `--userns=keep-id`, which a podman run gets otherwise: a root caller has no uid to keep
+   * in a user namespace.
+   */
+  keepId?: false;
+  /** `false` adds `--http-proxy=false` (podman): the runtime does not copy its proxy variables into the container. */
+  httpProxy?: false;
+  /**
+   * Argv after the image. Without an entrypoint its first word is the provider name from its contract,
+   * not a host path.
+   */
   providerArgv: readonly string[];
 }
 
 /** Argv after the runtime binary: `run ... <image> <provider argv>`. */
 export function buildContainerRunArgv(options: ContainerRunOptions): string[] {
   const [provider] = options.providerArgv;
-  if (!provider) throw new Error('Container provider argv is empty');
+  if (options.entrypoint === undefined && !provider) throw new Error('Container provider argv is empty');
+  const teamWorker = options.stateRoot !== undefined;
   assertMountPath(options.workspace);
   if (options.stateRoot !== undefined) assertMountPath(options.stateRoot);
   if (options.gitCommonDir) assertMountPath(options.gitCommonDir);
-  const includeTeamEnvironment = options.includeTeamEnvironment !== false;
-  const mountAt = options.mountWorkspaceAtWorkdir ? (options.workdir ?? options.workspace) : options.workspace;
-  const workdir = options.mountWorkspaceAtWorkdir ? mountAt : (options.workdir ?? options.workspace);
+  const mountAt = options.mountPoint ?? options.workspace;
   const argv = [
     'run', '--rm', '--init',
-    '-i',
+    ...(teamWorker ? ['-i'] : []),
     ...(options.tty ? ['-t'] : []),
     '--name', options.name,
     '--user', `${options.uid}:${options.gid}`,
     // Rootless Podman maps the host uid to root inside the container, so `--user` alone would not own the mounts.
-    ...(options.runtime === 'podman' ? ['--userns=keep-id'] : []),
+    ...(options.runtime === 'podman' && options.keepId !== false ? ['--userns=keep-id'] : []),
+    ...(options.httpProxy === false ? ['--http-proxy=false'] : []),
     '--cap-drop', 'ALL',
     '--security-opt', 'no-new-privileges',
     '--tmpfs', '/tmp',
     '-e', 'HOME=/tmp/home',
     // Set by the launch, not forwarded: the OMC root inside the container is read from OMC_TEAM_STATE_ROOT.
-    ...(includeTeamEnvironment ? ['-e', 'OMC_TEAM_IN_CONTAINER=1'] : []),
+    ...(teamWorker ? ['-e', 'OMC_TEAM_IN_CONTAINER=1'] : []),
     '-v', `${options.workspace}:${mountAt}:rw`,
-    ...(options.stateRoot !== undefined ? ['-v', `${options.stateRoot}:${options.stateRoot}:rw`] : []),
-    '-w', workdir,
+    ...(options.stateRoot === undefined ? [] : ['-v', `${options.stateRoot}:${options.stateRoot}:rw`]),
+    '-w', options.workdir ?? mountAt,
   ];
   if (options.gitCommonDir) {
     if (options.maskGit) argv.push('--tmpfs', `${options.gitCommonDir}:ro,noexec,nosuid,size=1m`);
@@ -211,12 +225,10 @@ export function buildContainerRunArgv(options: ContainerRunOptions): string[] {
     argv.push('-v', `${marker}:${marker}:ro`);
   }
   for (const mount of options.mounts) argv.push('-v', `${mount}:${mount}:ro`);
-  const forwardedNames = includeTeamEnvironment
-    ? new Set([...WORKER_ENV_NAMES, ...options.envNames])
-    : new Set(options.envNames);
-  for (const name of forwardedNames) argv.push('-e', name);
+  for (const name of new Set([...(teamWorker ? WORKER_ENV_NAMES : []), ...options.envNames])) argv.push('-e', name);
   for (const [name, value] of Object.entries(options.env ?? {})) argv.push('-e', `${name}=${value}`);
   if (options.network) argv.push('--network', options.network);
+  if (options.entrypoint !== undefined) argv.push('--entrypoint', options.entrypoint);
   argv.push(options.image, ...options.providerArgv);
   return argv;
 }

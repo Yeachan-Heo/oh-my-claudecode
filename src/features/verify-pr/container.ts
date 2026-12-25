@@ -85,7 +85,7 @@ export function startContainer(options: {
     workspace: join(context.roundDir, 'clone'),
     envNames: FORWARDED_ENV,
     env: { CI: '1' },
-    includeTeamEnvironment: false,
+    tty: false,
     mounts: [],
     maskGit: false,
     uid: options.uid,

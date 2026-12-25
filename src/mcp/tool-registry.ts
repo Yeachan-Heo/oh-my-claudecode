@@ -151,6 +151,7 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
     // Opt-in: the recall tool is registered only when OMC_RECALL_SEARCH=1 is set when the server starts.
     ...(env.OMC_RECALL_SEARCH === '1'
       ? tagCategory(recallTools as unknown as ToolDef[], TOOL_CATEGORIES.RECALL)
+
       : []),
     // Opt-in groups (OMC_ENABLE_TOOLS): off unless named.
     ...buildOptInTools(env),
