@@ -1,7 +1,7 @@
 // Tool policy: the switch files that enable the catalog policies (tool-policy-catalog.mjs), the decision a policy hit gets, and the
 // hit log. The hook (pre-tool-enforcer.mjs) and the omc tool-policy command both read this module.
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { homedir } from 'os';
 import { dirname, join } from 'path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
@@ -102,9 +102,11 @@ export function loadToolPolicyConfig(cwd, home = homedir()) {
 }
 
 // Writes a switch file in one atomic step, so a cut-off write never leaves a file that does not read as a JSON object.
+// A symlink is followed: the file it points to is the one written, so a link to a dotfiles copy keeps working.
 function writeScope(path, data) {
-  mkdirSync(dirname(path), { recursive: true });
-  atomicWriteFileSync(path, `${JSON.stringify(data, null, 2)}\n`);
+  const target = existsSync(path) ? realpathSync(path) : path;
+  mkdirSync(dirname(target), { recursive: true });
+  atomicWriteFileSync(target, `${JSON.stringify(data, null, 2)}\n`);
 }
 
 // Adds a policy to the enabled list of one switch file, or removes it from the list. The file is created when it is missing. A file
@@ -123,6 +125,14 @@ export function setPolicyEnabled({ cwd, home = homedir(), scope, name, enabled }
   }
   const current = Array.isArray(data.enabledPolicies) ? data.enabledPolicies.filter((value) => typeof value === 'string') : [];
   data.enabledPolicies = enabled ? [...new Set([...current, name])] : current.filter((value) => value !== name);
+  if (scope === 'user') {
+    // An explicit switch makes the rule the user's own setting: it is no longer observed and no longer counted as added by the guard set.
+    for (const key of ['observePolicies', 'guardSetAdded']) {
+      if (!Array.isArray(data[key])) continue;
+      data[key] = data[key].filter((value) => value !== name);
+      if (data[key].length === 0) delete data[key];
+    }
+  }
   writeScope(path, data);
   return path;
 }
@@ -135,14 +145,16 @@ export function setGuardSet({ cwd, home = homedir(), enabled }) {
   const path = scopePath('user', cwd, home);
   const data = existsSync(path) ? readScope(path) : {};
   if (data === null) throw new Error(`${path} does not read as a JSON object`);
+  if (!enabled && !existsSync(path)) return path;
   const listOf = (key) => (Array.isArray(data[key]) ? data[key].filter((value) => typeof value === 'string') : []);
   const added = new Set(listOf('guardSetAdded'));
   let enabledPolicies = listOf('enabledPolicies');
   let observePolicies = listOf('observePolicies');
   let guardSetAdded = listOf('guardSetAdded');
   if (enabled) {
-    const alreadyEnabled = loadToolPolicyConfig(cwd, home).enabled;
-    const fresh = GUARD_SET.filter((name) => !alreadyEnabled.has(name));
+    // Only the user's own file counts: a rule that a project file enables is still added here, so the rule keeps working in other projects.
+    const userEnabled = new Set(listOf('enabledPolicies'));
+    const fresh = GUARD_SET.filter((name) => !userEnabled.has(name));
     enabledPolicies = [...new Set([...enabledPolicies, ...fresh])];
     observePolicies = [...new Set([...observePolicies, ...fresh])];
     guardSetAdded = [...new Set([...guardSetAdded, ...fresh])];
@@ -151,13 +163,17 @@ export function setGuardSet({ cwd, home = homedir(), enabled }) {
     observePolicies = observePolicies.filter((name) => !added.has(name));
     guardSetAdded = [];
   }
+  // The marker says enable created the file; disable removes it only then, so a file that was `{}` before enabling is written back as `{}`.
+  const createdHere = data.guardSetCreated === true;
+  delete data.guardSetCreated;
   data.enabledPolicies = enabledPolicies;
   data.observePolicies = observePolicies;
   data.guardSetAdded = guardSetAdded;
   for (const key of ['enabledPolicies', 'observePolicies', 'guardSetAdded']) {
     if (data[key].length === 0) delete data[key];
   }
-  if (Object.keys(data).length === 0) rmSync(path, { force: true });
+  if (enabled && (createdHere || !existsSync(path))) data.guardSetCreated = true;
+  if (Object.keys(data).length === 0 && createdHere) rmSync(path, { force: true });
   else writeScope(path, data);
   return path;
 }
@@ -173,6 +189,8 @@ export function setMode({ cwd, home = homedir(), mode }) {
     if (data === null) throw new Error(`${path} does not read as a JSON object`);
   }
   data.mode = mode;
+  // enforce turns the guard set's observed rules into refusals: the observe list is cleared, the rules stay enabled.
+  if (mode === 'enforce') delete data.observePolicies;
   writeScope(path, data);
   return path;
 }
