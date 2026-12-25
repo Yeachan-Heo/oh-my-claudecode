@@ -513,20 +513,6 @@ export function workerWorktreeChangesOutside(
 }
 
 /**
- * The untracked files under the pathspecs: the files `add -A` would stage there. The caller reads them before the first commit attempt,
- * so a retry after a failed unstage still knows them, although the staged files no longer list as untracked. With git's failure
- * message when the listing fails.
- */
-export function untrackedFilesUnder(wtPath: string, pathspecs: readonly string[]): { files: string[] } | { error: string } {
-  try {
-    const listed = execFileSync('git', ['ls-files', '--others', '--exclude-standard', '-z', '--', ...pathspecs], { cwd: wtPath, stdio: 'pipe', windowsHide: true, encoding: 'utf-8' });
-    return { files: listed.split('\0').filter(path => path.length > 0) };
-  } catch (error) {
-    return { error: gitFailureText(error) };
-  }
-}
-
-/**
  * Commits the pending work of a worker worktree. `git add -A` stages what the repo does not ignore; then the files OMC writes are
  * unstaged, tracked or not: the `.claude/settings.json` hook file and the `leaveOut` paths. The .omc/state bookkeeping is always left out.
  * Other `.claude/` files are the worker's work and are committed. Exclude pathspecs are not given to `add`: git refuses one that names an
