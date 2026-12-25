@@ -130,4 +130,54 @@ describe('skill active state', () => {
     expect(run.status).toBe(0);
     expect(readFileSync(victim, 'utf-8')).toBe(awaiting);
   });
+
+  it('does not write outside .omc through a planted sessions symlink', () => {
+    // Precondition: without the planted link the same call writes the state file.
+    const control = makeProject('sessions-control');
+    expect(runSkillCall(control.home, control.project).status).toBe(0);
+    expect(existsSync(join(control.project, '.omc', 'state', 'sessions', SESSION_ID, 'skill-active-state.json'))).toBe(true);
+
+    const attacked = makeProject('sessions-attacked');
+    const outside = join(attacked.home, 'outside-sessions');
+    mkdirSync(outside, { recursive: true });
+    mkdirSync(join(attacked.project, '.omc', 'state'), { recursive: true });
+    symlinkSync(outside, join(attacked.project, '.omc', 'state', 'sessions'));
+
+    const run = runSkillCall(attacked.home, attacked.project);
+
+    expect(run.status).toBe(0);
+    expect(existsSync(join(outside, SESSION_ID, 'skill-active-state.json'))).toBe(false);
+  });
+
+  it('does not write outside .omc through a planted session directory symlink', () => {
+    // Precondition: without the planted link the same call writes the state file.
+    const control = makeProject('session-dir-control');
+    expect(runSkillCall(control.home, control.project).status).toBe(0);
+    expect(existsSync(join(control.project, '.omc', 'state', 'sessions', SESSION_ID, 'skill-active-state.json'))).toBe(true);
+
+    const attacked = makeProject('session-dir-attacked');
+    const outside = join(attacked.home, 'outside-session');
+    mkdirSync(outside, { recursive: true });
+    const sessionsDir = join(attacked.project, '.omc', 'state', 'sessions');
+    mkdirSync(sessionsDir, { recursive: true });
+    symlinkSync(outside, join(sessionsDir, SESSION_ID));
+
+    const run = runSkillCall(attacked.home, attacked.project);
+
+    expect(run.status).toBe(0);
+    expect(existsSync(join(outside, 'skill-active-state.json'))).toBe(false);
+  });
+
+  it('writes the skill state into the target when the state directory itself is a symbolic link', () => {
+    const linked = makeProject('state-dir-link');
+    const realState = join(linked.home, 'real-state');
+    mkdirSync(realState, { recursive: true });
+    mkdirSync(join(linked.project, '.omc'), { recursive: true });
+    symlinkSync(realState, join(linked.project, '.omc', 'state'));
+
+    const run = runSkillCall(linked.home, linked.project);
+
+    expect(run.status).toBe(0);
+    expect(existsSync(join(realState, 'sessions', SESSION_ID, 'skill-active-state.json'))).toBe(true);
+  });
 });

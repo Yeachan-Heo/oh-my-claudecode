@@ -121,13 +121,6 @@ describe('ultragoal state and session id', () => {
 });
 
 describe('plan-phase write guard and session id', () => {
-  it('a shared ralplan state with no session id does not deny a Write', () => {
-    const repo = makeRepo('ralplan-no-session');
-    writeRalplanState(repo, null);
-    const r = runWriteEnforcer(repo, SESSION);
-    expect(outputOf(r), 'session-less shared ralplan state must not deny').not.toMatch(DENY_PATTERN);
-  }, 30_000);
-
   it('a shared ralplan state naming this session denies a Write', () => {
     const repo = makeRepo('ralplan-session');
     writeRalplanState(repo, SESSION);

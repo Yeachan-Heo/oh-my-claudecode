@@ -2156,13 +2156,10 @@ function readSessionModeState(stateDir, mode, sessionId) {
   const candidates = safeSessionId
     ? [join(stateDir, 'sessions', safeSessionId, filename), join(stateDir, filename)]
     : [join(stateDir, filename)];
-  const sharedPath = join(stateDir, filename);
   for (const statePath of candidates) {
     const state = readJsonFile(statePath);
     if (!state) continue;
-    // With a known session, the shared state must name it: a shared state without session_id names no session.
-    // A session-scoped state is skipped only when it names another session.
-    if (safeSessionId && (statePath === sharedPath ? state.session_id !== safeSessionId : state.session_id && state.session_id !== safeSessionId)) continue;
+    if (safeSessionId && state.session_id && state.session_id !== safeSessionId) continue;
     return { state, path: statePath };
   }
   return { state: null, path: '' };
@@ -2376,8 +2373,10 @@ function isUltragoalBootstrapTool(toolName, toolInput) {
 // The ultragoal state of the session while a run is active in this project, otherwise null. A state awaiting the user's
 // confirmation is not an active run.
 function activeUltragoalState(stateDir, directory, sessionId) {
-  const { state } = readSessionModeState(stateDir, 'ultragoal', sessionId);
+  const { state, path } = readSessionModeState(stateDir, 'ultragoal', sessionId);
   if (!state?.active) return null;
+  // The shared ultragoal state without session_id names no session, so it is not this session's run.
+  if (!state.session_id && isValidSessionId(sessionId) && path === join(stateDir, 'ultragoal-state.json')) return null;
   if (isStaleModeState(state)) return null;
   if (state.project_path && resolve(String(state.project_path)) !== resolve(directory)) return null;
   if (isUltragoalTerminalState(state, dirname(stateDir))) return null;
@@ -2787,7 +2786,7 @@ function extractSkillName(toolInput) {
   return normalized.includes(':') ? normalized.split(':').at(-1).toLowerCase() : normalized.toLowerCase();
 }
 
-// A link at a state path is never written or read through: the state is refused instead.
+// A symbolic link below the state directory is never written through: the write is refused instead.
 function isSymbolicLinkPath(path) {
   try {
     return lstatSync(path).isSymbolicLink();
@@ -2796,9 +2795,9 @@ function isSymbolicLinkPath(path) {
   }
 }
 
-// True when the state directory or any component below it, down to the path, is a symbolic link.
+// True when any component below the state directory, down to the path, is a symbolic link.
+// The state directory itself is not checked: it may be a link (e.g. .omc/state), as in development setups.
 function pathHasSymbolicLink(stateDir, path) {
-  if (isSymbolicLinkPath(stateDir)) return true;
   let current = stateDir;
   for (const part of path.slice(stateDir.length).split(/[\\/]/).filter(Boolean)) {
     current = join(current, part);
