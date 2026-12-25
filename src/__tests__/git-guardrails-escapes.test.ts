@@ -23,6 +23,7 @@ const REFUSED = [
   String.raw`printf '%b' '\x67it reset --hard'`,
   String.raw`printf '\147it reset --hard'`,
   String.raw`echo -e '\0147it reset --hard'`,
+  String.raw`printf 'git reset --hard\c'`,
 ];
 
 const ALLOWED = [
@@ -33,7 +34,6 @@ const ALLOWED = [
   String.raw`printf '\147it status'`,
   String.raw`echo -e '\u0067\u0069t status'`,
   String.raw`printf '%b' '\U00000067it status'`,
-  String.raw`printf 'git reset --hard\c'`,
   String.raw`printf 'echo ok\c'`,
 ];
 

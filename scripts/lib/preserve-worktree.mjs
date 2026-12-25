@@ -483,6 +483,14 @@ function preserveGit({ dir, commonDir, cleanArgs, skipIgnoredDirs, targetUncerta
   else diff = runGit(dir, ['diff', 'HEAD', '--binary']);
   const diffSha256 = diff === null ? null : sha256(diff);
 
+  // git lists the files of a directory whose .git cannot be read one by one, not the directory itself, so its nested repository is found from the parents of those files
+  for (const path of listed) {
+    const parts = path.split('/');
+    for (let k = 1; k < parts.length; k += 1) {
+      const dirRel = parts.slice(0, k).join('/');
+      if (!ctx.nested.includes(dirRel) && existsSync(join(dir, dirRel, '.git'))) ctx.nested.push(dirRel);
+    }
+  }
   const entries = inventory(dir, listed, ctx);
   const dedupKey = sha256(
     JSON.stringify({

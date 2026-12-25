@@ -2569,7 +2569,8 @@ describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', ()
     const repo = dirtyRepo();
     const head = git(repo, ['rev-parse', 'HEAD']).trim();
     // The second stash is a commit of its own: storing the same commit twice would leave one entry.
-    const second = git(repo, ['commit-tree', `${head}^{tree}`, '-p', head, '-m', 'second']).trim();
+    const stashIndex = git(repo, ['commit-tree', `${head}^{tree}`, '-p', head, '-m', 'index']).trim();
+    const second = git(repo, ['commit-tree', `${head}^{tree}`, '-p', head, '-p', stashIndex, '-m', 'second']).trim();
     git(repo, ['stash', 'store', '-m', 'first', head]);
     git(repo, ['stash', 'store', '-m', 'second', second]);
 

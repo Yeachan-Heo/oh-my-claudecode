@@ -2772,6 +2772,14 @@ function printedTexts(words) {
     if (operands.length === 0) return [];
     const format = operands[0];
     const values = operands.slice(1);
+    // bash prints a \c in a format as two characters; dash, zsh and /usr/bin/printf end the output there, so both readings are candidates
+    return [...printfTexts(format, values, true), ...printfTexts(format, values, false)];
+  }
+  return null;
+}
+
+// The text printf writes for format and values, as [text, ...values], or [OVERSIZED] when too large. A \c in the format ends the output when stopsAtC, and is two characters otherwise.
+function printfTexts(format, values, stopsAtC) {
     let out = '';
     let next = 0;
     let consumed;
@@ -2780,9 +2788,15 @@ function printedTexts(words) {
       const before = next;
       for (let k = 0; k < format.length; k += 1) {
         const char = format[k];
-        // A \c in a format is two plain characters, as bash prints them: the backslash is written and the c follows as text.
-        const found = char === '\\' ? escapeAt(format, k) : null;
-        const escape = found !== null && found.stop ? null : found;
+        let escape = char === '\\' ? escapeAt(format, k) : null;
+        if (escape !== null && escape.stop) {
+          // \c ends the output, or is two plain characters (bash) when the format is read literally
+          if (stopsAtC) {
+            stopped = true;
+            break;
+          }
+          escape = null;
+        }
         if (escape !== null) {
           out += escape.text;
           k = escape.end - 1;
@@ -2816,8 +2830,6 @@ function printedTexts(words) {
       consumed = next > before;
     } while (consumed && next < values.length);
     return [out, ...values];
-  }
-  return null;
 }
 
 // The longest text that echo or printf writes and the guard reads; a longer one is OVERSIZED, which the caller refuses when it feeds a shell.
