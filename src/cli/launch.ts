@@ -631,6 +631,20 @@ function migrateSessionData(runtimeConfigDir: string, baseConfigDir: string): vo
   }
 }
 
+// A session file is linked symbolically, then by hard link, which needs no privilege on Windows. When neither works
+// the base content is copied; the next start appends what the session wrote to the base.
+function linkSessionFile(source: string, target: string): void {
+  try {
+    symlinkSync(source, target, 'file');
+  } catch {
+    try {
+      linkSync(source, target);
+    } catch {
+      copyFileSync(source, target);
+    }
+  }
+}
+
 // Links the next runtime dir to session data in the base dir, the way base entries are linked. An entry the base
 // lacks is created there first, so the session has somewhere to write and launch never deletes it.
 function linkSessionData(nextConfigDir: string, baseConfigDir: string): void {
@@ -640,8 +654,10 @@ function linkSessionData(nextConfigDir: string, baseConfigDir: string): void {
       if (kind === 'dir') mkdirSync(source, { recursive: true });
       else writeFileSync(source, '');
     }
-    // No copy fallback: a copied dir would be copied again on every start.
-    ensureMirroredPath(source, join(nextConfigDir, name), { allowCopyFallback: false });
+    const target = join(nextConfigDir, name);
+    if (kind === 'file') linkSessionFile(source, target);
+    // No copy fallback for dirs: a copied dir would be copied again on every start.
+    else ensureMirroredPath(source, target, { allowCopyFallback: false });
   }
 }
 
