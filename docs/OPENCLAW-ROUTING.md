@@ -76,31 +76,27 @@ That lets native Clawhip routing consume one contract whether the transport is H
 
 ## Command gateway placeholders
 
-A command gateway template may contain `{{name}}` placeholders. The raw value of each one always travels in the environment variable `OPENCLAW_VAR_<name>`. The text of the command depends on whether the whole template is a simple command.
+A command gateway template may contain `{{name}}` placeholders. The raw value of each one always travels in the environment variable `OPENCLAW_VAR_<name>`, without NUL bytes. Where the placeholder stands decides how its value is written into the command.
 
-### Two modes
+### Placeholder positions
 
-**Simple command.** The whole template is one plain command. The placeholder becomes a reference to that variable, quoted to match its position: `printf '%s' {{text}}` runs as `printf '%s' "${OPENCLAW_VAR_text}"`. Inside double quotes the bare reference is used; inside single quotes the reference closes the quotes and reopens them. The value is data and is never parsed as shell code. A template is simple only when all of these hold:
+**Outside quotes.** The whole value is one shell argument, quoted the way `shellEscapeArg` quotes it, so it arrives unchanged. `curl -d {{payloadJson}}`, `notify {{text}}`, `printf '%s' {{text}} | cat` and `timeout 5 curl -d {{payloadJson}}` all get the exact value.
 
-- it starts with `curl`, `wget`, `echo`, `printf`, `notify-send`, `logger`, `openclaw` or `clawhip`, or with a script file whose name ends in `.sh`, `.bash`, `.py`, `.js`, `.mjs`, `.cjs`, `.ts`, `.rb` or `.pl`;
-- a script file may come directly after `sh`, `bash`, `zsh`, `python`, `python3`, `node`, `bun`, `ruby` or `perl`, with no option between them;
-- before the command there may be `NAME=value` assignments;
-- outside quotes it has no newline, `;`, `|`, `&`, `(`, `)`, `<` or `#`; a trailing `>` redirect and a trailing `2>&1` are allowed;
-- nowhere does it have a backtick, `$(`, or a backslash before the end of a line.
+**Inside quotes, and outside quotes in the special places below.** The value is cleaned before it is written into the command. Only Unicode letters, combining marks and digits, space, and `. , : _ / @ + = - ? !` are kept; an apostrophe becomes `’` (U+2019); every other character becomes a space. The special places are: inside a backtick, inside a comment (a `#` at the start of a word, outside quotes), right after a backslash, and anywhere in a template that has a here-document (`<<`, not `<<<`), `$'`, or a `${...}` other than `${name}`.
 
-Examples that get the exact value: `curl -d {{payloadJson}}`, `~/.config/tmux/notify.sh {{text}}`, `python3 notify.py -c cfg.toml {{text}}`, `node notify.js -p {{text}}`, `bash ./hook.sh "{{text}}"`.
+Examples that get the exact value: `curl -d {{payloadJson}}`, `~/.config/tmux/notify.sh {{text}}`, `python3 notify.py -c cfg.toml {{text}}`, `node notify.js -p {{text}}`, `bash ./hook.sh {{text}}`.
 
-**Any other template.** The value is cleaned before it is written into the command. Only Unicode letters, combining marks and digits, space, and `. , : _ / @ + = - ? !` are kept; an apostrophe becomes `’` (U+2019); every other character becomes a space. The cleaned value is quoted to match its position: outside quotes and inside double quotes it is wrapped in single quotes, except inside double quotes after an odd number of apostrophes, where it is written bare; inside single quotes it is written bare.
+**Quoting of the cleaned value.** Outside quotes, and inside double quotes, it is wrapped in single quotes, except inside double quotes after an odd number of apostrophes, where it is written bare. Inside single quotes it is written bare.
 
 The raw value stays in `OPENCLAW_VAR_<name>`. A command that needs it reads `"$OPENCLAW_VAR_text"` inside double quotes, for example `sh -c 'printf "%s" "$OPENCLAW_VAR_text"'`. The JSON payload is in `OPENCLAW_PAYLOAD_JSON` and in `{{payloadJson}}`.
 
 Examples:
 
 - `sh -c "printf '%s' {{text}}"` gets the cleaned value, so `x; touch /tmp/p` arrives as `x  touch /tmp/p` and nothing runs;
-- `printf '%s' {{text}} | cat` gets the cleaned value, because a pipe makes the template not simple;
-- `"$(jq -n --arg t {{text}} ...)"` gets the cleaned value, because it contains `$(`.
+- `printf '%s' {{text}} | cat` gets the exact value as one argument, because the placeholder is outside quotes;
+- `"$(jq -n --arg t {{text}} ...)"` gets the exact value as one argument: inside `$( )` the placeholder is outside quotes.
 
-Cleaning removes shell syntax only. A template that hands the value to an interpreter's code option (`perl -e`, `node -e`, `python3 -c`, `lua -e`) still gives that interpreter the cleaned words as code, so do not write such templates.
+Do not put a placeholder where the command reads its argument again as code: `sh -c {{text}}`, `eval {{text}}`, `ssh host {{text}}`, a pipe into a shell (`echo {{text}} | sh`), or an interpreter's code option (`perl -e`, `node -e`, `python3 -c`, `lua -e`). Such a command runs the value. Inside it, read `"$OPENCLAW_VAR_<name>"` instead. Cleaning removes shell syntax only; it does not make code safe.
 
 The check reads the literal template text only. A command that the shell builds at run time is not inspected.
 

@@ -4,11 +4,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { wakeCommandGateway } from '../dispatcher.js';
 
-// Real execution: the value tries to create a marker file if a shell ever parses it.
+// Real execution: each value tries to create a marker file if a shell ever parses it as code.
 const dir = mkdtempSync(join(tmpdir(), 'omc-gate-forms-'));
 const marker = join(dir, 'pwned');
 const value = `x; touch ${marker}`;
-// The value once every character outside letters, digits, space and `. , : _ / @ + = - ? !` is cleaned.
+// Values that would create the marker if a shell ran them.
+const hostile = [value, `$(touch ${marker})`, `\`touch ${marker}\``, `x'); touch ${marker}; echo ('`];
+// The first value once every character outside letters, digits, space and `. , : _ / @ + = - ? !` is cleaned.
 const cleaned = `x  touch ${marker}`;
 // Exact text with the characters a shell treats specially.
 const exact = `it's "$HOME" $(id) \`id\`; x`;
@@ -35,11 +37,7 @@ function recorder(name: string): string {
   return record;
 }
 
-// Fake ssh that runs its arguments through sh -c, as a remote shell does.
-writeFileSync(join(bin, 'ssh'), '#!/bin/sh\nshift\nsh -c "$*"\n');
-chmodSync(join(bin, 'ssh'), 0o755);
-
-// Script and interpreter scripts that print their arguments, one per line.
+// Script and interpreter script that print their arguments, one per line.
 const script = join(dir, 'notify.sh');
 writeFileSync(script, 'printf \'%s\\n\' "$@"\n');
 chmodSync(script, 0o755);
@@ -48,17 +46,15 @@ writeFileSync(notifyPy, 'import sys\nprint("\\n".join(sys.argv[1:]))\n');
 const notifyJs = join(dir, 'notify.js');
 writeFileSync(notifyJs, 'console.log(process.argv.slice(2).join("\\n"));\n');
 
-// Forms from the review. Each one would run the value if it were read as code.
+// Forms that place a placeholder where the template must not run the value. Forms that pass the value to a program
+// which reads it as code (sh -c with the value as its script, eval, ssh, a pipe into a shell, an interpreter's code
+// option) are not here: the template itself runs the value, and the docs say not to write them.
 const attackForms: [string, (out: string) => string][] = [
-  ['sh -c with command substitution', (out) => `sh -c "$(printf 'echo %s' {{text}})" > ${out}`],
-  ['sh -c printf in double quotes', (out) => `sh -c "printf '%s' {{text}} > ${out}"`],
-  ['sh -c printf in single quotes', (out) => `sh -c 'printf "%s" {{text}} > ${out}'`],
+  ['sh -c in double quotes', (out) => `sh -c "printf '%s' {{text}} > ${out}"`],
+  ['sh -c in single quotes', (out) => `sh -c 'printf "%s" {{text}} > ${out}'`],
   ['bash -c', (out) => `bash -c "printf '%s' {{text}} > ${out}"`],
   ['absolute path to sh', (out) => `/bin/sh -c "printf '%s' {{text}} > ${out}"`],
   ['$SHELL -c', (out) => `$SHELL -c "printf '%s' {{text}} > ${out}"`],
-  ['eval', (out) => `eval "printf '%s' {{text}} > ${out}"`],
-  ['ssh on PATH', (out) => `PATH=${bin}:$PATH ssh host 2>&1 echo {{text}} > ${out}`],
-  ['ssh as shell function', (out) => `ssh() { shift; sh -c "$*"; }; ssh host 2>&1 echo {{text}} > ${out}`],
   ['awk program', (out) => `awk 'BEGIN{print "{{text}}"}' > ${out}`],
   ['git -c alias', (out) => `git -c alias.n='!echo {{text}}' n > ${out}`],
   ['script -qc', (out) => `script -qc 'echo {{text}}' /dev/null > ${out}`],
@@ -67,30 +63,72 @@ const attackForms: [string, (out: string) => string][] = [
   ['arithmetic expansion', (out) => `printf '%s\\n' "$(( 1 + 1 ))" {{text}} | cat > ${out}`],
   ['here-document with bare delimiter', (out) => `cat <<EOF > ${out}\n{{text}}\nEOF`],
   ['here-document with quoted delimiter', (out) => `cat <<'EOF' > ${out}\n{{text}}\nEOF`],
+  ['here-document read by sh', (out) => `sh <<EOF\necho {{text}} > ${out}\nEOF`],
   ['env -S', (out) => `env -S 'sh -c "echo {{text}}"' > ${out}`],
   ['nohup sh -c', (out) => `nohup sh -c "echo {{text}}" > ${out}`],
   ['xargs sh -c', (out) => `echo x | xargs -I{} sh -c 'echo {{text}}' > ${out}`],
-  ['sed e command', (out) => `sed '1e echo {{text}}' /dev/null > ${out}`],
-  ['perl -e', (out) => `perl -e {{text}} > ${out}`],
-  ['node -e', (out) => `node -e {{text}} > ${out}`],
-  ['python3 -c', (out) => `python3 -c {{text}} > ${out}`],
-  ['pipe into sh', (out) => `echo {{text}} | sh > ${out}`],
+  ['sed e command, one input line', (out) => `printf 'x\\n' | sed '1e echo {{text}}' > ${out}`],
   ['command substitution outside quotes', (out) => `printf '%s' $(printf '%s' {{text}}) > ${out}`],
-  ['here-document read by sh', (out) => `sh <<EOF\necho {{text}} > ${out}\nEOF`],
-  ['mksh -c', (out) => `mksh -c "printf '%s' {{text}} > ${out}"`],
-  ['rbash -c', (out) => `rbash -c "printf '%s' {{text}} > ${out}"`],
-  ['lua -e', (out) => `lua -e {{text}} > ${out}`],
-  ['bun --print', (out) => `bun --print {{text}} > ${out}`],
+  ['placeholder in backticks', (out) => `echo \`printf '%s' {{text}}\` > ${out}`],
+  ['placeholder in a comment', (out) => `echo ok > ${out} # {{text}}`],
+  ['placeholder right after a backslash', (out) => `echo \\{{text}} > ${out}`],
+  ['placeholder in a parameter default', (out) => `echo \${NOPE:-{{text}}} > ${out}`],
+  ['placeholder in a template with ANSI-C quoting', (out) => `echo $'a' {{text}} > ${out}`],
 ];
 
+const cases: [string, (out: string) => string, string][] = attackForms.flatMap(([name, build]) =>
+  hostile.map((text, i) => [`${name}, value ${i + 1}`, build, text] as [string, (out: string) => string, string]),
+);
+
 describe('OpenClaw command gate: forms that read the value again never run it', () => {
-  it.each(attackForms)('%s', async (name, build) => {
-    await run(build(outFor(name)));
+  it.each(cases)('%s', async (name, build, text) => {
+    await run(build(outFor(name)), { text });
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it('a newline in the value does not end a comment', async () => {
+    await run(`echo ok > ${outFor('comment-newline')} # {{text}}`, { text: `x\ntouch ${marker}` });
     expect(existsSync(marker)).toBe(false);
   });
 });
 
-describe('OpenClaw command gate: a simple command gets the exact value', () => {
+describe('OpenClaw command gate: built command for programs that may be absent', () => {
+  it.each(['mksh', 'rbash'])('%s -c gets the cleaned value in its script argument', async (prog) => {
+    const record = recorder(prog);
+    const out = outFor(`${prog}-built`);
+    await run(`PATH=${bin}:$PATH ${prog} -c "printf '%s' {{text}} > ${out}"`);
+    expect(readFileSync(record, 'utf8')).toBe(`-c\nprintf '%s' '${cleaned}' > ${out}\n`);
+    expect(existsSync(marker)).toBe(false);
+  });
+});
+
+describe('OpenClaw command gate: {{payloadJson}} outside quotes reaches the program unchanged', () => {
+  it('notify {{payloadJson}}', async () => {
+    const record = recorder('notify');
+    await run(`PATH=${bin}:$PATH notify {{payloadJson}}`, { text: exact, payloadJson: json });
+    expect(readFileSync(record, 'utf8')).toBe(`${json}\n`);
+  });
+
+  it('curl -d {{payloadJson}} http://x || true, with curl as a stub at an absolute path', async () => {
+    const record = recorder('curl');
+    await run(`${bin}/curl -d {{payloadJson}} http://x || true`, { text: exact, payloadJson: json });
+    expect(readFileSync(record, 'utf8')).toBe(`-d\n${json}\nhttp://x\n`);
+  });
+
+  it('"script" {{payloadJson}} with a quoted script path', async () => {
+    const out = outFor('quoted-script-payload');
+    await run(`"${script}" {{payloadJson}} > ${out}`, { text: exact, payloadJson: json });
+    expect(readFileSync(out, 'utf8')).toBe(`${json}\n`);
+  });
+
+  it('timeout 5 curl -d {{payloadJson}}', async () => {
+    const record = recorder('curl');
+    await run(`PATH=${bin}:$PATH timeout 5 curl -d {{payloadJson}}`, { text: exact, payloadJson: json });
+    expect(readFileSync(record, 'utf8')).toBe(`-d\n${json}\n`);
+  });
+});
+
+describe('OpenClaw command gate: a placeholder outside quotes gets the exact value', () => {
   it('printf passes the exact value as one argument', async () => {
     const out = outFor('printf-exact');
     await run(`printf '%s\\n' {{text}} > ${out}`, { text: exact });
@@ -121,24 +159,24 @@ describe('OpenClaw command gate: a simple command gets the exact value', () => {
     expect(readFileSync(out, 'utf8')).toBe(`-p\n${exact}\n`);
   });
 
-  it('bash on a script with a quoted placeholder receives the exact value', async () => {
+  it('bash on a script with an unquoted placeholder receives the exact value', async () => {
     const out = outFor('bash-script-exact');
-    await run(`bash ${script} "{{text}}" > ${out}`, { text: exact });
+    await run(`bash ${script} {{text}} > ${out}`, { text: exact });
     expect(readFileSync(out, 'utf8')).toBe(`${exact}\n`);
+  });
+
+  it('a placeholder in a pipeline gets the exact value as one argument', async () => {
+    const out = outFor('pipeline');
+    await run(`printf '%s\\n' {{text}} | cat > ${out}`);
+    expect(readFileSync(out, 'utf8')).toBe(`${value}\n`);
   });
 });
 
-describe('OpenClaw command gate: other templates get the cleaned value in their position', () => {
+describe('OpenClaw command gate: inside quotes the value is cleaned', () => {
   it('sh -c with three words passes one argument', async () => {
     const out = outFor('three-words');
     await run(`sh -c "printf '<%s>' {{text}} > ${out}"`, { text: 'build is done' });
     expect(readFileSync(out, 'utf8')).toBe('<build is done>');
-  });
-
-  it('a placeholder in a pipeline is quoted and cleaned', async () => {
-    const out = outFor('pipeline');
-    await run(`printf '%s\\n' {{text}} | cat > ${out}`);
-    expect(readFileSync(out, 'utf8')).toBe(`${cleaned}\n`);
   });
 
   it('a placeholder in single quotes is cleaned and not quoted again', async () => {

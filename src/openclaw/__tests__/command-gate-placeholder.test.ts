@@ -18,7 +18,26 @@ describe('OpenClaw command gate: placeholder inside double quotes', () => {
         undefined,
       );
       expect(existsSync(pwned), 'the substitution ran').toBe(false);
-      expect(readFileSync(out, 'utf8')).toBe(text);
+      // Inside double quotes the value is cleaned and wrapped in single quotes: `$`, `(` and `)` become spaces.
+      expect(readFileSync(out, 'utf8')).toBe(`'  touch ${pwned} '`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
+});
+
+describe('OpenClaw command gate: NUL byte in a value', () => {
+  it('does not stop the gate; the environment value has no NUL byte', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 's5971-n2-openclaw-'));
+    try {
+      const out = join(dir, 'out.txt');
+      const result = await wakeCommandGateway(
+        'gateway',
+        { type: 'command', command: `printf '%s' "$OPENCLAW_VAR_text" > ${out}` } as never,
+        { text: 'a\u0000b' },
+      );
+      expect(result).toEqual({ gateway: 'gateway', success: true });
+      expect(readFileSync(out, 'utf8')).toBe('ab');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

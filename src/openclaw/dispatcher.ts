@@ -137,36 +137,15 @@ export async function wakeGateway(
 /** Name prefix of the environment variables that carry command-gateway placeholder values. */
 const OPENCLAW_VAR_PREFIX = "OPENCLAW_VAR_";
 
-/** Simple command: optional `NAME=value` assignments, then a listed command or a script file, optionally after a shell or interpreter. */
-const EXACT_VALUE_TEMPLATE =
-  /^(?:[A-Za-z_]\w*=\S*\s+)*(?:(?:curl|wget|echo|printf|notify-send|logger|openclaw|clawhip)(?=\s|$)|(?:(?:sh|bash|zsh|python3?|node|bun|ruby|perl)\s+)?\S+\.(?:sh|bash|py|js|mjs|cjs|ts|rb|pl)(?=\s|$))/;
-
-/** Whether the whole template is one simple command: no newline, `;`, `|`, `&`, `(`, `)`, `<` or `#` outside quotes. */
-function isSimpleCommand(template: string): boolean {
-  const body = template.replace(/\s+2>&1\s*$/, "");
-  if (/`|\$\(|\\(?:\n|$)/.test(template) || !EXACT_VALUE_TEMPLATE.test(body)) return false;
-  let quote = "";
-  for (let i = 0; i < body.length; i++) {
-    const c = body[i];
-    if (c === "\\" && quote !== "'") {
-      if (!quote && /[\n;|&()<#]/.test(body[i + 1] ?? "")) return false;
-      i++;
-    } else if (quote) {
-      if (c === quote) quote = "";
-    } else if (c === '"' || c === "'") quote = c;
-    else if (/[\n;|&()<#]/.test(c)) return false;
-  }
-  return quote === "";
-}
-
 /** Quoting at a point of a command template. */
 type ShellQuote = "plain" | "double" | "single";
 
 /**
  * Quoting in effect at `offset`. `$( )` and backticks start plain quoting and restore the outer quoting when they
- * close, so a placeholder inside them is judged by the quoting the shell gives it.
+ * close. Returns "exposed" for plain quoting that the apostrophe rule does not protect: inside backticks, inside a
+ * comment, or right after a backslash.
  */
-function quoteAt(template: string, offset: number): ShellQuote {
+function quoteAt(template: string, offset: number): ShellQuote | "exposed" {
   const outer: { quote: ShellQuote; closer: ")" | "`" }[] = [];
   let quote: ShellQuote = "plain";
   for (let i = 0; i < offset; i++) {
@@ -194,20 +173,31 @@ function quoteAt(template: string, offset: number): ShellQuote {
       }
     } else if (c === "#" && quote === "plain" && (i === 0 || /\s/.test(template[i - 1]))) {
       while (i + 1 < offset && template[i + 1] !== "\n") i++;
+      if (i + 1 === offset) return "exposed";
     } else if (c === "(" && quote === "plain") {
       outer.push({ quote, closer: ")" });
     } else if (c === ")" && quote === "plain" && outer[outer.length - 1]?.closer === ")") {
       quote = outer.pop()?.quote ?? "plain";
     }
   }
-  return quote;
+  if (quote !== "plain") return quote;
+  return template[offset - 1] === "\\" || outer.some((o) => o.closer === "`") ? "exposed" : "plain";
 }
 
 /**
  * Wake a command-type OpenClaw gateway by executing a shell command.
  *
- * The command template supports {{variable}} placeholders. The raw value of each one is set in an OPENCLAW_VAR_<name>
- * environment variable. A simple command (see EXACT_VALUE_TEMPLATE) references it; other templates get it cleaned.
+ * The command template supports {{variable}} placeholders:
+ * - Outside quotes, a placeholder becomes the whole value as one shell argument (shellEscapeArg).
+ * - Inside double or single quotes, and outside quotes in backticks, a comment, right after a backslash, or in a
+ *   template that has a here-document (`<<`, not `<<<`), `$'`, or a `${...}` beyond the bare name, the value is cleaned:
+ *   only letters, combining marks, digits, space and `. , : _ / @ + = - ? !` are kept, an apostrophe becomes U+2019 and
+ *   every other character becomes a space. The cleaned value is quoted to match its position.
+ *
+ * The raw value, without NUL bytes, is also set in OPENCLAW_VAR_<name>, so `"$OPENCLAW_VAR_<name>"` inside double
+ * quotes expands to the exact value. A command that reads its argument again as shell or interpreter code (`sh -c`,
+ * `eval`, `ssh host`, a pipe into a shell, an interpreter's code option) runs the value; such a command must not take
+ * a placeholder.
  */
 export async function wakeCommandGateway(
   gatewayName: string,
@@ -221,19 +211,16 @@ export async function wakeCommandGateway(
     const execFileAsync = promisify(execFile);
 
     const template = gatewayConfig.command;
-    const exact = isSimpleCommand(template);
+    const unsafeTemplate = /(?<!<)<<(?!<)|\$'|\$\{(?!\w+\})/.test(template);
     const command = template.replace(/\{\{(\w+)\}\}/g, (match, key: string, offset: number) => {
       const value = variables[key];
       if (value === undefined) return match;
       const quote = quoteAt(template, offset);
-      if (!exact) {
-        const literal = value.replace(/[^\p{L}\p{M}\p{N} .,:_/@+=?!-]/gu, (ch) => (ch === "'" ? "\u2019" : " "));
-        const apostrophes = template.slice(template.lastIndexOf('"', offset - 1) + 1, offset).split("'").length - 1;
-        return quote === "plain" || (quote === "double" && apostrophes % 2 === 0) ? `'${literal}'` : literal;
-      }
-      const ref = `\${${OPENCLAW_VAR_PREFIX}${key}}`;
-      if (quote === "double") return ref;
-      return quote === "single" ? `'"${ref}"'` : `"${ref}"`;
+      if (quote === "plain" && !unsafeTemplate) return shellEscapeArg(value);
+      const literal = value.replace(/[^\p{L}\p{M}\p{N} .,:_/@+=?!-]/gu, (ch) => (ch === "'" ? "\u2019" : " "));
+      if (quote === "plain" || quote === "exposed") return `'${literal}'`;
+      const apostrophes = template.slice(template.lastIndexOf('"', offset - 1) + 1, offset).split("'").length - 1;
+      return quote === "double" && apostrophes % 2 === 0 ? `'${literal}'` : literal;
     });
 
     const timeout = gatewayConfig.timeout ?? DEFAULT_TIMEOUT_MS;
@@ -242,7 +229,7 @@ export async function wakeCommandGateway(
 
     const variableEnv: Record<string, string> = {};
     for (const [key, value] of Object.entries(variables)) {
-      if (value !== undefined) variableEnv[`${OPENCLAW_VAR_PREFIX}${key}`] = value;
+      if (value !== undefined) variableEnv[`${OPENCLAW_VAR_PREFIX}${key}`] = value.replace(/\0/g, "");
     }
 
     await execFileAsync("sh", ["-c", command], {
