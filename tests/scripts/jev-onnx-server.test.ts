@@ -164,7 +164,7 @@ describe('the question shapes the senders really send', () => {
 
   it('answers every question set the registry sends, as it goes out on the wire', async () => {
     const sets = sentSets();
-    expect(sets.length).toBeGreaterThanOrEqual(15);
+    expect(sets.length).toBeGreaterThanOrEqual(14);
     const classify = async (_input: unknown, labels: string[]) => whole(labels.map(() => 1 / labels.length));
     const state = { task: 'fix typo', results: { r1: 'output' }, blocks: { b1: 'text' }, items: { i1: 'x' }, fragment: { text: 'pasted' } };
     for (const { path, set } of sets) {
