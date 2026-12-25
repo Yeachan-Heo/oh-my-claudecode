@@ -367,11 +367,17 @@ function compareOnboardingVersion(left: unknown, right: unknown): number | null 
   return 0;
 }
 
+function mcpServerNames(json: Record<string, unknown> | null): string[] {
+  const servers = json?.mcpServers;
+  return isJsonObject(servers) ? Object.keys(servers) : [];
+}
+
 function refreshRuntimeClaudeJson(
   baseConfigDir: string,
   runtimeClaudeJsonPath: string,
   sourceClaudeJson = readJsonObject(getClaudeJsonPathForConfigDir(baseConfigDir)),
   mcpServersSourceJson = readJsonObject(getClaudeMcpConfigPath(baseConfigDir)),
+  previousMcpServerNames: readonly string[] = [],
 ): void {
   if (!sourceClaudeJson && !mcpServersSourceJson) return;
 
@@ -413,9 +419,13 @@ function refreshRuntimeClaudeJson(
 
   const sourceMcpServers = mcpServersSourceJson?.mcpServers;
   if (isJsonObject(sourceMcpServers)) {
-    // Servers the session added survive; a base server wins over a runtime server with the same name.
+    // Servers the session added survive. A base server wins over a runtime server with the same name, and a server
+    // the base dropped since the last start is removed rather than kept from the runtime copy.
     const runtimeMcpServers = isJsonObject(runtimeClaudeJson.mcpServers) ? runtimeClaudeJson.mcpServers : {};
-    runtimeClaudeJson.mcpServers = { ...runtimeMcpServers, ...sourceMcpServers };
+    const sessionMcpServers = Object.fromEntries(
+      Object.entries(runtimeMcpServers).filter(([name]) => !previousMcpServerNames.includes(name)),
+    );
+    runtimeClaudeJson.mcpServers = { ...sessionMcpServers, ...sourceMcpServers };
     changed = true;
   }
 
@@ -702,7 +712,13 @@ export function prepareOmcLaunchConfigDir(baseConfigDir = getClaudeConfigDir()):
       : null;
     const preservedRuntimeClaudeJson = readJsonObject(runtimeClaudeJsonPath);
     const sourceClaudeJson = readJsonObject(sourceClaudeJsonPath);
-    const previousFileHashes = readJsonObject(join(runtimeConfigDir, '.omc-launch-profile.json'))?.mirroredFileSha256;
+    // The previous launch profile records what the last start took from the base, so a base change can be told apart from a session change.
+    const previousProfile = readJsonObject(join(runtimeConfigDir, '.omc-launch-profile.json'));
+    const previousFileHashes = previousProfile?.mirroredFileSha256;
+    const storedMcpNames = previousProfile?.sourceMcpServerNames;
+    const previousMcpServerNames = Array.isArray(storedMcpNames)
+      ? storedMcpNames.filter((name): name is string => typeof name === 'string')
+      : [];
     const mcpServersSourceJson = mcpServersSourcePath === sourceClaudeJsonPath
       ? sourceClaudeJson
       : readJsonObject(mcpServersSourcePath);
@@ -721,7 +737,7 @@ export function prepareOmcLaunchConfigDir(baseConfigDir = getClaudeConfigDir()):
       if (preservedClaudeJson) {
         writeFileSync(nextClaudeJsonPath, preservedClaudeJson);
       }
-      refreshRuntimeClaudeJson(baseConfigDir, nextClaudeJsonPath, sourceClaudeJson, mcpServersSourceJson);
+      refreshRuntimeClaudeJson(baseConfigDir, nextClaudeJsonPath, sourceClaudeJson, mcpServersSourceJson, previousMcpServerNames);
       copyFileSync(companionPath, join(nextConfigDir, 'CLAUDE.md'));
 
       for (const entry of OMC_MIRRORED_ENTRIES) {
@@ -762,6 +778,7 @@ export function prepareOmcLaunchConfigDir(baseConfigDir = getClaudeConfigDir()):
         JSON.stringify({
           sourceConfigDir: baseConfigDir,
           sourceClaudeMd: companionPath,
+          sourceMcpServerNames: mcpServerNames(mcpServersSourceJson),
           mirroredFileSha256: Object.fromEntries(
             OMC_MIRRORED_ENTRIES.map((entry) => [entry, fileSha256(join(baseConfigDir, entry))]),
           ),
