@@ -1601,11 +1601,11 @@ function appendAll(target, source) {
 // substitution in an arithmetic expansion or an array assignment) is still caught. The two verdicts only add up: a
 // command blocked today stays blocked, except a substitution after a $( or a backtick that the splitter cannot close: shellCommands
 // takes none from there, and the second detector decides them.
-// The directory a destructive command acts on, and the arguments of its subcommand. The result is { label, dir, gitArgs, targetUncertain }:
+// The directory a destructive command acts on, and the arguments of its subcommand. The result is the list of { label, dir, gitArgs, targetUncertain }, one for each destructive command of the line in order (empty when there is none):
 // dir is the directory git runs in (cwd when nothing moves it), gitArgs the arguments after the subcommand (the removal options of clean), and
 // targetUncertain is true when dir may not be the directory git acts on: a nested shell text, a label the guard cannot read, or a directory
 // that is an expansion or an empty word. The label is what the guard reports; the directory is what the snapshot of the worktree reads.
-function destructiveCommandLabel(command, cwd) {
+function destructiveCommandTargets(command, cwd) {
   const previousBudget = activeBudget;
   activeBudget = freshBudget();
   try {
@@ -1622,6 +1622,7 @@ function destructiveCommandLabel(command, cwd) {
     const grouped = /[()|]/.test(command);
     let location = { dir: cwd, uncertain: false };
     let oversized = false;
+    const targets = [];
     for (let index = 0; index < commands.length; index += 1) {
       const own = ownAssigned(commands[index], assigned);
       for (const tokens of expandGitAliases(commands[index], own)) {
@@ -1635,19 +1636,23 @@ function destructiveCommandLabel(command, cwd) {
         // A hook-bypass label is decided by the second detector alone (parsedDestructiveLabel, the fallback below). The splitter may cut a commit
         // message at an apostrophe, so the search goes on: a destructive command later in the same line still blocks.
         if (label && !HOOK_LABELS.has(label)) {
-          return index < topLevel
-            ? destructiveTarget(label, tokens, location)
-            : { label, dir: location.dir, gitArgs: gitTarget(tokens)?.args ?? null, targetUncertain: true };
+          targets.push(
+            index < topLevel
+              ? destructiveTarget(label, tokens, location)
+              : { label, dir: location.dir, gitArgs: gitTarget(tokens)?.args ?? null, targetUncertain: true },
+          );
+          break;
         }
       }
       if (index < topLevel) location = moveLocation(location, commands[index], grouped);
     }
-    if (oversized) return { label: OVERSIZED_LABEL, dir: location.dir, gitArgs: null, targetUncertain: true };
+    if (targets.length > 0) return targets;
+    if (oversized) return [{ label: OVERSIZED_LABEL, dir: location.dir, gitArgs: null, targetUncertain: true }];
     activeBudget = freshBudget();
     // The second detector starts from the variables of the whole command, here-document lines included, as the first one reads them. A nested body
     // is read once for each set of variables it inherits, and each reading is charged to the text budget (see parsedDestructiveLabel).
     const label = parsedDestructiveLabel(command, new Set(), assigned, true);
-    return label ? { label, dir: cwd, gitArgs: null, targetUncertain: true } : null;
+    return label ? [{ label, dir: cwd, gitArgs: null, targetUncertain: true }] : [];
   } finally {
     activeBudget = previousBudget;
   }
@@ -2748,9 +2753,9 @@ async function commandVerdict(command, payload, guard, preserve) {
     activePrFlow = prFlow;
   }
 
-  const target = destructiveCommandLabel(command, directory);
-  if (!target) return null;
-  const { label } = target;
+  const targets = destructiveCommandTargets(command, directory);
+  if (targets.length === 0) return null;
+  const { label } = targets[0];
 
   let activeMode = null;
   if (guard === '1') activeMode = 'explicit';
@@ -2758,20 +2763,25 @@ async function commandVerdict(command, payload, guard, preserve) {
     const sessionId = typeof data.session_id === 'string' ? data.session_id : undefined;
     activeMode = await activeUnattendedMode(directory, sessionId);
   }
-  // A push and a commit are never snapshotted: neither discards work (a push publishes history, a commit records the index).
-  const snapshot =
-    preserve === 'off' || label === LABELS.push || HOOK_LABELS.has(label) ? null : snapshotTarget(target, directory, label === LABELS.clean);
-  const incomplete = snapshot !== null && !snapshot.snapshotComplete ? snapshot.incompleteReasons.join(', ') : null;
-  if (preserve === 'require' && incomplete !== null) {
+  // The verdict is taken before any snapshot: a refused command makes no copy of the worktree.
+  if (activeMode !== null && guard !== '0') {
+    return { deny: `${guardMessage(label, activeMode === 'explicit' ? null : activeMode)}\n` };
+  }
+  // A push and a hook-bypass commit are never snapshotted: neither discards work. Every other destructive command of the line keeps its own copy.
+  const snapshots =
+    preserve === 'off'
+      ? []
+      : targets
+          .filter((target) => target.label !== LABELS.push && !HOOK_LABELS.has(target.label))
+          .map((target) => snapshotTarget(target, directory, target.label === LABELS.clean));
+  const incomplete = snapshots.filter((snapshot) => !snapshot.snapshotComplete).flatMap((snapshot) => snapshot.incompleteReasons);
+  if (preserve === 'require' && incomplete.length > 0) {
     return {
-      deny: `Git guardrail: blocked "${label}" because its snapshot of the dirty worktree is incomplete (${incomplete}). Free the space or the time, or run it without OMC_PRESERVE_DIRTY=require.\n`,
+      deny: `Git guardrail: blocked "${label}" because its snapshot of the dirty worktree is incomplete (${incomplete.join(', ')}). Free the space or the time, or run it without OMC_PRESERVE_DIRTY=require.\n`,
     };
   }
-  if (activeMode !== null && guard !== '0') {
-    const note = snapshot?.path ? `\n${preservedNote(snapshot)}` : '';
-    return { deny: `${guardMessage(label, activeMode === 'explicit' ? null : activeMode)}${note}\n` };
-  }
-  return snapshot?.path ? { note: preservedNote(snapshot) } : null;
+  const notes = snapshots.filter((snapshot) => snapshot.path || !snapshot.snapshotComplete).map((snapshot) => preservedNote(snapshot));
+  return notes.length > 0 ? { note: notes.join('\n') } : null;
 }
 
 async function main() {
