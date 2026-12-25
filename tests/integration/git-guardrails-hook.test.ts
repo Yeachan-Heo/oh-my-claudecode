@@ -2596,6 +2596,15 @@ describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', ()
     });
   });
 
+  it('says the target was not preserved when the directory of a destructive command is unknown', async () => {
+    const repo = dirtyRepo();
+    const result = await runHook('git -C "$DIR" reset --hard', { OMC_GIT_GUARDRAILS: '0', ...preserve }, repo);
+
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain('The target of the command was not preserved');
+    expect(result.stdout).not.toContain('Dirty worktree preserved at');
+  });
+
   it('takes no snapshot before git push', async () => {
     const repo = dirtyRepo();
     const result = await runHook('git push origin main', preserve, repo);

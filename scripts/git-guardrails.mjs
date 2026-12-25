@@ -2961,6 +2961,12 @@ async function main() {
 
 function preservedNote(snapshot) {
   const reasons = snapshot.incompleteReasons.join(', ');
+  // When the target is unknown, no copy of the command's target exists: a copy of another directory is not the target, and the note says so.
+  if (snapshot.incompleteReasons.includes('target-unknown')) {
+    return snapshot.path
+      ? `The target of the command was not preserved (${reasons}). The copy at ${snapshot.path} does not hold the target.`
+      : `The target of the command was not preserved (${reasons}).`;
+  }
   if (!snapshot.path) return `Dirty worktree not preserved (${reasons}).`;
   const ref = snapshot.stashRef ? ` (stash ref ${snapshot.stashRef})` : '';
   const note = `Dirty worktree preserved at ${snapshot.path}${ref}.`;
