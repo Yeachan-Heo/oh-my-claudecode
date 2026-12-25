@@ -72,33 +72,38 @@ psm_copy_core_keys_to_worktree_config() {
     return 0
 }
 
-# Removes from the clone's shared config the keys that psm_copy_core_keys_to_worktree_config copied.
+# Removes from the clone's shared config the keys that psm_copy_core_keys_to_worktree_config copied. Each key it removes
+# is remembered with its value in PSM_REMOVED_CORE_KEYS as flat key, value pairs, so psm_restore_core_keys puts back
+# exactly those keys. A call that removes nothing leaves the array empty.
 # Usage: psm_remove_copied_core_keys <local_repo>
 psm_remove_copied_core_keys() {
     local local_repo="$1"
-    local key
+    local key value
+    PSM_REMOVED_CORE_KEYS=()
     for key in core.bare core.worktree; do
-        git -C "$local_repo" config --local --get "$key" >/dev/null 2>&1 || continue
+        value="$(git -C "$local_repo" config --local --get "$key" 2>/dev/null)" || continue
         if [[ "$key" == core.bare ]] && [[ "$(git -C "$local_repo" config --local --type=bool --get "$key" 2>/dev/null)" != true ]]; then
             continue
         fi
         git -C "$local_repo" config --local --unset "$key" || return 1
+        PSM_REMOVED_CORE_KEYS+=("$key" "$value")
     done
     return 0
 }
 
-# Puts back into the clone's shared config each copied core key that is missing there. Used after a failed disable, so
-# the keys stay readable once the extension is switched off again.
+# Puts back into the clone's shared config the keys that psm_remove_copied_core_keys removed, with the values it
+# remembered, and only those keys: a key that is present again is left alone. Restores nothing when that call removed
+# nothing. Used after a failed disable, so the keys stay readable once the extension is switched off again.
 # Usage: psm_restore_core_keys <local_repo>
 psm_restore_core_keys() {
     local local_repo="$1"
-    local common_dir key value
-    common_dir="$(cd "$local_repo" && cd "$(git rev-parse --git-common-dir)" && pwd)" || return 1
-    for key in core.bare core.worktree; do
+    local i key
+    for ((i = 0; i < ${#PSM_REMOVED_CORE_KEYS[@]}; i += 2)); do
+        key="${PSM_REMOVED_CORE_KEYS[i]}"
         git -C "$local_repo" config --local --get "$key" >/dev/null 2>&1 && continue
-        value="$(git config --file "${common_dir}/config.worktree" --get "$key" 2>/dev/null)" || continue
-        git -C "$local_repo" config --local "$key" "$value" || return 1
+        git -C "$local_repo" config --local "$key" "${PSM_REMOVED_CORE_KEYS[i + 1]}" || return 1
     done
+    PSM_REMOVED_CORE_KEYS=()
     return 0
 }
 
