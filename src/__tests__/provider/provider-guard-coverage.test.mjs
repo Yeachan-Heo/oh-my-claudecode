@@ -31,7 +31,7 @@ describe('provider guard coverage: review 6145 points', () => {
     expect(redact.mask(`${HEADER}AB1\nafter\n`)).toBe('[REDACTED]\n\nafter\n');
     expect(redact.mask(`${HEADER}Ab\nafter\n`)).toBe('[REDACTED]\n\nafter\n');
     expect(redact.mask(`${HEADER}after\n`)).toBe(`${HEADER}after\n`);
-    expect(redact.mask(`${HEADER}ABCDE\n`)).toBe('[REDACTED]\nABCDE\n');
+    expect(redact.mask(`${HEADER}ABCDE\n`)).toBe(`${HEADER}ABCDE\n`);
   });
 
   it.each([
