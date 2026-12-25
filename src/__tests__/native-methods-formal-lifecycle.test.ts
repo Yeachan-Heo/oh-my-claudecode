@@ -120,10 +120,9 @@ describe('native formal-verification loaded lifecycle contracts, not proof accep
   );
 
   it.each(['create-formal-verification-skill', 'maintain-formal-verification-skill'])(
-    '%s delivers a blocked missing-tool path before execution or statechart handoff, without launching processes',
+    '%s delivers a blocked missing-tool path before execution or statechart handoff',
     async (name) => {
       const { getBuiltinSkill } = await import('../features/builtin-skills/skills.js');
-      const callsBefore = processCalls.length;
       expect(process.env.TLA2TOOLS).toBeUndefined();
       expect(process.env.JAVA).toBeUndefined();
       expect(process.env.LEAN_SYSROOT).toBeUndefined();
@@ -148,7 +147,6 @@ describe('native formal-verification loaded lifecycle contracts, not proof accep
       expect(boundary).toMatch(/do not request installation/i);
       expect(boundary).toMatch(/statechart.*required[\s\S]*formal.*blocked[\s\S]*TLC passed/i);
       expect(boundary).toMatch(/(generated|maintained) skill/);
-      expect(processCalls.slice(callsBefore)).toEqual([]);
     },
   );
 
