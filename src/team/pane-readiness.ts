@@ -559,13 +559,10 @@ export function paneLooksReady(
   return signals.idlePrompt;
 }
 
-// A numbered choice drawn with the focus marker ("❯ 1. Yes") or the footer of a choice dialog.
-const CHOICE_DIALOG_LINE = /^\s*(?:[│┃║▌▐▏▕╎┆┊]\s*)?❯\s*\d+\.\s|Esc to cancel/iu;
-// The agent's input field is drawn inside a box, or directly under a horizontal rule. A shell prompt has neither.
-const INPUT_BOX_LINE = /^\s*[│┃║▌▐▏▕╎┆┊]/u;
-const INPUT_RULE_LINE = /^\s*[─━]{5,}/u;
-// Codex and Cursor draw their input without a frame, after a glyph that no shell prompt uses.
-const BARE_INPUT_GLYPH_LINE = /^\s*[›→]/u;
+// A numbered choice with its focus marker: "❯ 1. Yes" in Claude Code, "› 1. Trust" in Codex. A framed one counts too.
+const FOCUSED_CHOICE_LINE = /^\s*(?:[│┃║▌▐▏▕╎┆┊]\s*)?[❯›]\s*\d+\.\s/u;
+// The footer of a choice dialog.
+const CHOICE_FOOTER_LINE = /Esc to cancel/iu;
 // The footer of an ask-user-question dialog.
 const ASK_USER_QUESTION_FOOTER_LINE = /^Enter to select\b.*\bEsc to cancel\s*$/u;
 
@@ -573,16 +570,15 @@ const ASK_USER_QUESTION_FOOTER_LINE = /^Enter to select\b.*\bEsc to cancel\s*$/u
 function askUserQuestionDialogIsOpen(lines: readonly string[]): boolean {
   const footer = lines.findLastIndex((line) => ASK_USER_QUESTION_FOOTER_LINE.test(line));
   if (footer < 0) return false;
-  if (!lines.slice(0, footer).some((line) => CHOICE_DIALOG_LINE.test(line))) return false;
+  if (!lines.slice(0, footer).some((line) => FOCUSED_CHOICE_LINE.test(line))) return false;
   return !lines.slice(footer + 1).some((line) => LEGACY_IDLE_PROMPT_LINE.test(line));
 }
 
 /**
- * Whether a chat reply may be typed into this pane. The agent's input field is the last prompt line drawn, and it
- * must be framed: inside a box, under a horizontal rule, or a bare Codex or Cursor glyph. No trust prompt or
- * startup status line may be drawn, and no choice dialog may be drawn below the prompt. An ask-user-question
- * dialog (its choices above the "Enter to select" footer) is accepted only when the reply answers it. A word such
- * as "loading" counts only on a status line.
+ * Whether a chat reply may be typed into this pane, once the agent is known to still run there (see
+ * providerRunningInPane). The screen refuses only what the reply would answer: a trust prompt, a startup status
+ * line, or a choice dialog. A choice dialog has its focused option on the last prompt or right below it, or "Esc to
+ * cancel" below the last prompt. An ask-user-question dialog is accepted only when the reply answers it.
  */
 export function paneAcceptsReply(
   captured: string,
@@ -593,14 +589,14 @@ export function paneAcceptsReply(
   if (signals.trust || signals.startupStatus) return false;
   const lines = paneLines(captured);
   if (askUserQuestion && askUserQuestionDialogIsOpen(lines)) return true;
-  const prompt = lines.findLastIndex((line) => patternsFor(provider).idlePromptLine.test(line));
+  return !choiceDialogIsOpen(lines, patternsFor(provider).idlePromptLine);
+}
+
+function choiceDialogIsOpen(lines: readonly string[], promptLine: RegExp): boolean {
+  const prompt = lines.findLastIndex((line) => promptLine.test(line));
   if (prompt < 0) return false;
-  // A choice drawn below the last prompt is a dialog that replaced the input field.
-  if (lines.slice(prompt + 1).some((line) => CHOICE_DIALOG_LINE.test(line))) return false;
-  const input = lines[prompt]!;
   return (
-    INPUT_BOX_LINE.test(input) ||
-    INPUT_RULE_LINE.test(lines[prompt - 1] ?? '') ||
-    BARE_INPUT_GLYPH_LINE.test(input)
+    lines.slice(prompt).some((line) => FOCUSED_CHOICE_LINE.test(line)) ||
+    lines.slice(prompt + 1).some((line) => CHOICE_FOOTER_LINE.test(line))
   );
 }
