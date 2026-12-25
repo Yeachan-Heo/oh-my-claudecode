@@ -29,6 +29,8 @@ const CLOUD_DELETE_WORDS = new Set(['delete', 'rm', 'terminate-instances']);
 const RUNNERS = new Set([...SHELLS, ...INTERPRETERS, 'eval', 'source', '.']);
 // What runs whatever text it reads from a pipe, whatever came before it.
 const SHELL_LIKE = new Set([...SHELLS, 'eval', 'source', '.']);
+// A download program named anywhere in the command text: after a separator, a quote, a bracket or a substitution.
+const DOWNLOAD_WORD = /(?:^|[\s;&|(){}<>`$"'])(?:curl|wget|fetch)(?![\w.-])/;
 const MAX_NESTED = 4;
 // A secret flag or assignment and its value. A quoted value is taken whole (a password with spaces, an unclosed quote to the end of the
 // text); an unquoted value ends at a space or a shell operator, so `cat /etc/passwd | sh` keeps its pipe.
@@ -342,7 +344,6 @@ function findCommand(bash, predicate) {
 
 const ALLOW = Object.freeze({ decision: 'allow', reason: '' });
 const deny = (reason) => ({ decision: 'deny', reason });
-const ask = (reason) => ({ decision: 'ask', reason });
 const isRecursiveFlag = (arg) => arg === '--recursive' || (typeof arg === 'string' && /^-[^-]/.test(arg) && /[rR]/.test(arg));
 const isRmTarget = (arg) => arg !== '--' && (arg === null || !arg.startsWith('-'));
 
@@ -507,13 +508,15 @@ export const POLICIES = [
     'remote',
     BASH,
     'Refuses input piped into a shell or an interpreter, such as curl ... | sh, and a download run through $(...) or <(...) in a shell.',
-    ({ bash }) => {
+    ({ toolInput, bash }) => {
       const reason = 'input piped into a shell or an interpreter runs code nobody read; save it to a file and read it first';
       const isRunner = (command) => RUNNERS.has(commandOf(command.words).name);
-      // A shell after a pipe runs what it reads. An interpreter after a pipe runs it only when a download feeds it: cat data.json | python3 passes.
+      // A shell after a pipe runs what it reads. An interpreter after a pipe is refused only when the call downloads something, so
+      // cat data.json | python3 passes. The download is searched in the whole command text: a group, a loop or a substitution counts too.
+      const downloads = DOWNLOAD_WORD.test(typeof toolInput?.command === 'string' ? toolInput.command : '');
       for (const pipeline of bash?.pipelines ?? []) {
         const names = pipeline.map((command) => commandOf(command.words).name);
-        const fed = names.some((name, index) => index > 0 && (SHELL_LIKE.has(name) || (INTERPRETERS.has(name) && names.slice(0, index).some((upstream) => FETCHERS.has(upstream)))));
+        const fed = names.some((name, index) => index > 0 && (SHELL_LIKE.has(name) || (INTERPRETERS.has(name) && downloads)));
         if (fed) return deny(reason);
       }
       // A shell or an interpreter whose word or input runs a download in a substitution: bash -c "$(curl ...)", bash <(curl ...),
@@ -568,22 +571,22 @@ export const POLICIES = [
     'protect-env-files',
     'secrets',
     ['Read', 'Edit', 'Write', 'MultiEdit', 'Grep', 'Bash'],
-    'Asks before Read, Edit, Write, Grep and Bash access to .env files; .env.example is allowed.',
+    'Refuses Read, Edit, Write, Grep and Bash access to .env files; .env.example is allowed.',
     ({ toolName, toolInput, bash }) => {
       if (toolName === 'Bash') {
         for (const c of eachCommand(bash)) {
           const arg = [...c.args, ...c.targets, ...c.inputs.map((input) => input.value)].find(
             (value) => typeof value === 'string' && isEnvFile(value),
           );
-          if (arg !== undefined) return ask(`the secrets file ${baseName(arg)} needs your confirmation`);
+          if (arg !== undefined) return deny(`the secrets file ${baseName(arg)} is refused`);
         }
         return ALLOW;
       }
       const path = [toolInput.file_path, toolInput.path].find((value) => typeof value === 'string' && isEnvFile(value));
-      if (path !== undefined) return ask(`the secrets file ${baseName(path)} needs your confirmation`);
+      if (path !== undefined) return deny(`the secrets file ${baseName(path)} is refused`);
       // A Grep glob such as .env* searches the env files, so it is refused as well.
       const glob = toolName === 'Grep' ? toolInput.glob : undefined;
-      return typeof glob === 'string' && ENV_GLOB.test(glob) ? ask(`the glob ${glob} names the secrets files`) : ALLOW;
+      return typeof glob === 'string' && ENV_GLOB.test(glob) ? deny(`the glob ${glob} names the secrets files`) : ALLOW;
     },
   ),
   policy('block-outside-project', 'workspace', WRITE, 'Refuses writes that reach outside the project root.', ({ toolInput, cwd }) => {
