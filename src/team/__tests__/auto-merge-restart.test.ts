@@ -649,7 +649,11 @@ describe('M6: restart recovery', () => {
     const handle = await start();
     await handle.registerWorker(worker.workerName);
     const sha = commit(worker.path, 'worker.txt', 'worker work\n');
-    installGitHook('post-checkout', 'git reset --hard ' + reset);
+    // The merger's checkout runs this hook; the leader's worktree is the one that gets reset.
+    installGitHook('post-checkout', [
+      'unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_PREFIX',
+      'git -C "' + repoRoot + '" reset --hard ' + reset,
+    ].join('\n'));
 
     expect(await drain(handle)).toEqual({
       unmerged: [{ workerName: worker.workerName, reason: 'worker-base-unknown' }],
@@ -702,7 +706,8 @@ describe('M6: restart recovery', () => {
     await handle.registerWorker(worker.name);
     const sha = await fixture.commitFile(worker.name, 'discarded.txt', 'worker work withdrawn from the leader\n');
     const hook = installGitHook('post-merge', [
-      'if test ! -f "$0.merged"; then',
+      // Only the leader's worktree holds its branch; the detached merger must not run the reset.
+      'if test "$(git symbolic-ref -q HEAD)" = "refs/heads/' + config.leaderBranch + '" && test ! -f "$0.merged"; then',
       '  git rev-parse HEAD > "$0.merged"',
       '  git reset --hard ' + reset,
       'fi',
