@@ -393,7 +393,7 @@ export function createOmcSession(options?: OmcOptions): OmcSession {
   const backgroundTaskManager = createBackgroundTaskManager(state, config);
 
   // Every session binds its captured working directory into its tool server, including the default directory, so a
-  // later process.chdir() cannot redirect tools such as github_view to another repository.
+  // later process.chdir() cannot redirect tools to another repository.
   const sessionToolsServer = getOmcToolsServerForWorkingDirectory(workingDirectory);
 
   return {
