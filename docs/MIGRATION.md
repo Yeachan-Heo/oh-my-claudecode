@@ -342,10 +342,11 @@ Claude Code native commands:
 
 1. Update any scripts, docs, or prompts that invoke a removed name.
 2. Run `omc setup` (or `/oh-my-claudecode:omc-setup`). The installer prunes the
-   retired skill directories that have no stub: `ultrapilot`, `swarm`, `pipeline`,
-   `setup` and `local-build-reminder`. The eleven retired names with a stub are
-   installed again as manual-only stubs. A manual removal of one of them is undone
-   by the next setup run.
+   retired skill directories: `ultrapilot`, `swarm`, `pipeline`, `setup`,
+   `local-build-reminder`, and the eleven former stubs (`ultrawork`, `ultraqa`,
+   `merge-readiness`, `deep-dive`, `sciomc`, `ccg`, `omc-teams`, `mcp-setup`,
+   `omc-reference`, `learner`, `writer-memory`). A copy without the
+   `.omc-managed` marker is not pruned; remove it by hand.
 3. If you pinned a removed skill in `.claude/settings.json` or a project
    `CLAUDE.md`, replace it using the table above.
 

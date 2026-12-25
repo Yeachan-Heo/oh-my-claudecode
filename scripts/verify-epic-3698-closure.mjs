@@ -115,10 +115,8 @@ const EXPECTED_PR_TO_CHILD = Object.freeze(
 );
 
 const ALLOWED_RELEASE_SMOKE_DIFF_LINES = Object.freeze([
-  '-          test -s "$SMOKE_PACKAGE_ROOT/skills/omc-reference/SKILL.md"',
   '-          test -f "$SMOKE_PACKAGE_ROOT/skills/setup/SKILL.md"',
   '+          test -s "$SMOKE_PACKAGE_ROOT/skills/wiki/SKILL.md"',
-  '-          cmp "$SMOKE_PACKAGE_ROOT/skills/omc-reference/SKILL.md" "$SMOKE_PROJECT/.claude/skills/omc-reference/SKILL.md"',
   '+          cmp "$SMOKE_PACKAGE_ROOT/skills/wiki/SKILL.md" "$SMOKE_PROJECT/.claude/skills/wiki/SKILL.md"',
 ]);
 
