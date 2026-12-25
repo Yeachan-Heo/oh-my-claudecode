@@ -367,7 +367,7 @@ describe("wakeCommandGateway", () => {
   });
 
   // The command string sent to `sh -c`. A plain value is inserted as it is; any other value is
-  // shell-escaped as one word, the same as on origin/dev, so the quoting around the placeholder decides the rest.
+  // shell-escaped as one word, so the quoting around the placeholder decides the rest.
   it.each([
     ["echo {{instruction}}", "text", "echo text"],
     ["echo {{instruction}}", "hello world", "echo 'hello world'"],
@@ -384,6 +384,11 @@ describe("wakeCommandGateway", () => {
     ["timeout 5 ssh host \"mycmd {{instruction}}\"", "$(touch M)", "timeout 5 ssh host \"mycmd '$(touch M)'\""],
     ["curl -d '{\"text\":\"{{instruction}}\"}' http://x", "text", "curl -d '{\"text\":\"text\"}' http://x"],
     ["echo {{instruction}} | sh", "text", "echo text | sh"],
+    ["curl -d \"{{instruction}}\" http://x", "@.env", "curl -d \"'@.env'\" http://x"],
+    ["curl -d \"{{instruction}}\" http://x", "q=@.env", "curl -d \"'q=@.env'\" http://x"],
+    ["curl -d \"{{instruction}}\" http://x", "q@.env", "curl -d \"'q@.env'\" http://x"],
+    ["curl -d \"{{instruction}}\" http://x", "abc", "curl -d \"abc\" http://x"],
+    ["curl -d \"{{instruction}}\" http://x", "42", "curl -d \"42\" http://x"],
   ])("builds %s with value %j as %s", async (template, value, command) => {
     let capturedArgs: string[] = [];
     execFileMock.mockImplementation(

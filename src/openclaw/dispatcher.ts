@@ -137,9 +137,10 @@ export async function wakeGateway(
 /**
  * A value made only of these characters is inserted as it is. Every other value
  * is shell-escaped and inserted as one word. The first character cannot be `-`,
- * so a value is never read as an option.
+ * so a value is never read as an option. `@` is excluded because curl reads
+ * `@file` as the content of a file.
  */
-const PLAIN_VALUE = /^[A-Za-z0-9_./:@][A-Za-z0-9_./:@-]*$/;
+const PLAIN_VALUE = /^[A-Za-z0-9_./:][A-Za-z0-9_./:-]*$/;
 
 /**
  * Wake a command-type OpenClaw gateway by executing a shell command.
