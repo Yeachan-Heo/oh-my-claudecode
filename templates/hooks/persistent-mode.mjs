@@ -1901,7 +1901,8 @@ async function main() {
             reason = errorGuidance + reason;
           }
 
-          console.log(JSON.stringify({ continue: false, stopReason: reason }));
+          // A block keeps the turn open; continue:false would end it and override the other Stop hooks.
+          console.log(JSON.stringify({ decision: 'block', reason }));
           return;
         } else {
           // Reinforcement limit reached - clear state and allow stop
