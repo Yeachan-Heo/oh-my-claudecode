@@ -4,7 +4,7 @@
  */
 import { afterEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createCheckpoint } from '../features/checkpoint/index.js';
@@ -42,6 +42,14 @@ function makeRepo(): { dir: string; marker: string } {
   writeFileSync(join(dir, 'base.txt'), 'v2\n');
   return { dir, marker };
 }
+
+// The two copies of the Stop hook run `git diff` on their own; they are checked against the exact argv they must pass.
+describe('code simplifier copies ask git not to run core.fsmonitor', () => {
+  it.each(['scripts/code-simplifier.mjs', 'templates/hooks/code-simplifier.mjs'])('%s', (file) => {
+    const source = readFileSync(new URL(`../../${file}`, import.meta.url), 'utf8');
+    expect(source).toContain("['-c', 'core.fsmonitor=false', 'diff', 'HEAD', '--name-only']");
+  });
+});
 
 describe.skipIf(process.platform === 'win32')('git reads do not run core.fsmonitor', () => {
   afterEach(() => {
