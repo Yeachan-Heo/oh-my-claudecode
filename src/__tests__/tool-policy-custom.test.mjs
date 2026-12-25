@@ -1,3 +1,4 @@
+/* global setTimeout */
 /**
  * Custom tool policies (scripts/lib/tool-policy-custom.mjs) and the unavailable rule for installed packs. A policy file in
  * .omc/tool-policies/ or ~/.omc/tool-policies/ runs only after `omc tool-policy trust` has recorded its SHA-256. A policy that

@@ -35,9 +35,10 @@ import {
   readJevStateForHud,
 } from "./omc-state.js";
 import { getUsage, getSubscriptionInfo } from "./usage-api.js";
-import { accountPoolView, accountsStateDir } from "./accounts-pool.js";
+import { accountPoolView, accountsStateDir, noticeCommandOf } from "./accounts-pool.js";
 import { executeCustomProvider } from "./custom-rate-provider.js";
-import { render } from "./render.js";
+import { alignHudOutput, render } from "./render.js";
+import { resolveCostForecastSettings, updateCostForecast } from "./cost-forecast.js";
 import { detectApiKeySource } from "./elements/api-key-source.js";
 import { refreshMissionBoardState } from "./mission-board.js";
 import { sanitizeOutput } from "./sanitize.js";
@@ -597,6 +598,18 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
           }
         })();
 
+    // Cost forecast for the rest of the run (opt-in: OMC_COST_FORECAST=1 or showCostForecast).
+    const costForecastSettings = resolveCostForecastSettings(process.env, config.elements, config.thresholds);
+    const costForecast = costForecastSettings.enabled
+      ? updateCostForecast({
+          directory: cwd,
+          sessionId: stdin.session_id || currentSessionId || undefined,
+          todos,
+          costUsd: stdin.cost?.total_cost_usd,
+          settings: costForecastSettings,
+        })
+      : null;
+
     // Build render context
     const context: HudRenderContext = {
       contextPercent,
@@ -646,6 +659,7 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
       sessionSummary,
       lastToolName: transcriptData.lastToolName,
       jevState,
+      costForecast,
       // The journals are read only when the element is shown: a status line with the element off would parse them on every refresh for nothing.
       accountSession: accountsDir !== null,
       accountPool: accountsDir && config.elements.accountPool !== false ? accountPoolView(accountsDir, stdin.session_id ?? null, Date.now()) : null,
@@ -718,9 +732,10 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
       // In safe mode, use regular spaces (don't convert to non-breaking)
       console.log(output);
     } else {
-      // Replace spaces with non-breaking spaces for terminal alignment
-      const formattedOutput = output.replace(/ /g, "\u00A0");
-      console.log(formattedOutput);
+      // Replace spaces with non-breaking spaces for terminal alignment; the resume command keeps its spaces
+      const resumeCommand =
+        config.elements.accountPool && context.accountPool ? noticeCommandOf(context.accountPool) : null;
+      console.log(alignHudOutput(output, resumeCommand));
     }
   } catch (error) {
     // Distinguish installation errors from runtime errors

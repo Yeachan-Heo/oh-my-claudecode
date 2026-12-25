@@ -15,6 +15,8 @@ import { spawn } from 'node:child_process';
 import { writeFileSync, writeSync } from 'node:fs';
 import { createServer } from 'node:net';
 const args = process.argv.slice(2);
+if (process.env.FAKE_DAP_PID_FILE) writeFileSync(process.env.FAKE_DAP_PID_FILE, String(process.pid));
+if (args.includes('--keep-alive')) setInterval(() => {}, 1000);
 // Stay alive on SIGTERM, as an adapter that has stopped answering DAP requests would: only SIGKILL ends it.
 if (args.includes('--ignore-sigterm')) process.on('SIGTERM', () => undefined);
 if (args.includes('--ignore-sigterm')) setInterval(() => {}, 1000);

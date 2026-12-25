@@ -18,6 +18,7 @@
   "bin": {
     "oh-my-claudecode": "bin/oh-my-claudecode.js",
     "omc": "bin/oh-my-claudecode.js",
+    "omc-acp": "bin/omc-acp.js",
     "omc-cli": "bridge/cli.cjs"
   },
   "files": [
@@ -48,10 +49,12 @@
     "templates",
     "docs",
     "!docs/jev/evidence/**",
+    "examples/provider/catalog.json",
     ".claude-plugin",
     ".mcp.json",
     "README.md",
     "LICENSE",
+    "NOTICE",
     "NOTICE-qwen-code.md",
     "LICENSES/Apache-2.0.txt",
     "native"
@@ -122,6 +125,7 @@
     "chardet": "^2.2.0",
     "commander": "^12.1.0",
     "iconv-lite": "^0.7.3",
+    "jq-wasm": "3.0.0-jq-1.8.2",
     "jsonc-parser": "^3.3.1",
     "markdown-it": "^15.0.3",
     "safe-regex": "^2.1.1",
@@ -130,8 +134,15 @@
     "yaml": "^2.9.1",
     "zod": "^3.23.8"
   },
+  "optionalDependencies": {
+    "maxmind": "^5.1.1",
+    "pdf-lib": "1.17.1"
+  },
   "devDependencies": {
     "@anthropic-ai/sdk": "^0.78.0",
+    "@discordjs/rest": "2.6.3",
+    "@discordjs/voice": "0.19.2",
+    "@discordjs/ws": "2.0.4",
     "@eslint/js": "^9.39.2",
     "@types/node": "^22.19.7",
     "@typescript-eslint/eslint-plugin": "^8.18.2",
@@ -142,14 +153,13 @@
     "esbuild": "^0.27.2",
     "eslint": "^9.17.0",
     "fast-check": "^4.5.3",
+    "opusscript": "0.1.1",
+    "playwright": "^1.66.1",
     "prettier": "^3.4.2",
     "typescript": "^5.7.2",
     "typescript-eslint": "^8.53.0",
     "vitest": "^4.1.11",
     "ws": "^8.23.3"
-  },
-  "optionalDependencies": {
-    "maxmind": "^5.1.1"
   },
   "engines": {
     "node": "20.x || 22.x || 23.x || 24.x || 25.x || 26.x"

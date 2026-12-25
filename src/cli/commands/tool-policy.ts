@@ -94,17 +94,19 @@ export function toolPolicySetEnabled(name: string, scope: string, enabled: boole
   const out = printerOf(ctx);
   const home = homeOf(ctx);
   try {
-    const path = setPolicyEnabled({ cwd: ctx.cwd, home, scope, name, enabled });
+    // The other switch files are checked before anything is written, so a refused disable leaves every file as it was.
     if (!enabled) {
-      const holders = filesEnabling(name, ctx.cwd, home);
+      const target = scopePath(scope, ctx.cwd, home) as string;
+      const holders = filesEnabling(name, ctx.cwd, home).filter((file) => file !== target);
       if (holders.length > 0) {
         out(`omc tool-policy: ${name} stays enabled by ${holders.join(", ")}; disable it in that file`);
         return 1;
       }
-      if (!existsSync(path)) {
-        out(`${name} is not enabled in ${path}`);
-        return 0;
-      }
+    }
+    const path = setPolicyEnabled({ cwd: ctx.cwd, home, scope, name, enabled });
+    if (!enabled && !existsSync(path)) {
+      out(`${name} is not enabled in ${path}`);
+      return 0;
     }
     out(`${enabled ? "enabled" : "disabled"} ${name} in ${path}`);
     return 0;

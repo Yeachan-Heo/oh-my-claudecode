@@ -12,14 +12,14 @@ import { readStdin } from './lib/stdin.mjs';
 import { clearDeckEntry } from './lib/deck-events.mjs';
 import { atomicWriteFileSync, withStateFileLockAtPathSync } from './lib/atomic-write.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
-import { readTddRules, recordTddFields, tddFieldsOfBash, tddFieldsOfBashWrite, tddFieldsOfTaskOutput, tddStateOn, tddTaskOutputFailed, tddTaskOutputStatus, tddTaskOutputTaskId, tddTaskOutputTerminal, tddTestNotRun, TDD_STATE_FILE, TDD_STATE_NAME } from './lib/tdd-guard.mjs';
+import { recordTddFields, tddFieldsOfBash, tddFieldsOfTaskOutput, tddStateOn, tddTaskOutputFailed, tddTaskOutputStatus, tddTaskOutputTaskId, tddTaskOutputTerminal, tddTestNotRun, TDD_STATE_FILE, TDD_STATE_NAME, readTddRules, tddFieldsOfBashWrite } from './lib/tdd-guard.mjs';
 // Opt-in repeated-failure series helpers (OMC_JEV_FAILURE_SERIES=1): the series key, the nudge
 // and final thresholds. Unused while the switch is off.
 import { errorSeriesKey, finalThreshold, nudgeThreshold } from './lib/jev-failure-signature.mjs';
+import { blockedErrorHint } from './lib/page-recovery-hint.mjs';
 // Opt-in computer use (OMC_COMPUTER=1): the note after a failed call of the qwen-cua-driver tools.
 import { computerUseEnabled } from './lib/computer-use.mjs';
 import { computerFailureNote } from './computer-observe.mjs';
-import { blockedErrorHint } from './lib/page-recovery-hint.mjs';
 import { loadSecretLiterals, maskedCallData } from './lib/secret-literals.mjs';
 import { unwrapSecretProxy } from './lib/secret-substitute.mjs';
 
@@ -437,6 +437,16 @@ async function main() {
     // A failed tool answers its own Stream Deck entry too; the failure output never reaches PostToolUse.
     clearDeckEntry(data?.session_id || data?.sessionId, { toolUseId: data?.tool_use_id || null, toolName: data?.tool_name || null, toolInput: data?.tool_input || null });
 
+    // Recovery (OMC_RECOVER=1): a failed answer to a pending AskUserQuestion removes its saved copy.
+    if (process.env.OMC_RECOVER === '1') {
+      try {
+        const { clearPendingAskForHook } = await import(new URL('./lib/session-recover.mjs', import.meta.url));
+        await clearPendingAskForHook(data);
+      } catch {
+        // Recovery is advisory.
+      }
+    }
+
     await runAgentPool(maskedData);
 
     // Opt-in shell checks (OMC_SHELL_CHECKS=1): record known Bash/PowerShell error classes. Never affects the hook.
@@ -448,13 +458,6 @@ async function main() {
           recordShellToolErrors('post-tool-use-failure', maskedData, { logDir: join(stateRoot, 'state', 'shell-checks') });
         }
       } catch { /* best-effort */ }
-    }
-
-    // Last tool error for the work-state registry of the opt-in Jev compaction point.
-    if ((process.env.OMC_JEV || '').includes('compaction') && !data?.is_interrupt) {
-      try {
-        (await import('./lib/jev-compaction-state.mjs')).recordCompactionState('failure', maskedData);
-      } catch { /* never breaks the hook */ }
     }
 
     // Opt-in tool error class (OMC_TOOL_ERROR_TRACE=1): one tool_error event in the session trace for each failed call,

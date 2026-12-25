@@ -10,6 +10,7 @@ import { basename, isAbsolute, join } from 'path';
 import { z } from 'zod';
 import type { ToolDef } from '../mcp/tool-registry.js';
 import { getNotificationConfig } from '../notifications/config.js';
+import { loadSecretsHelper } from '../notifications/secrets-helper.js';
 import { sendTelegramDocument } from '../notifications/dispatcher.js';
 import { redactTokens } from '../notifications/redact.js';
 import { validateWorkingDirectory } from '../lib/worktree-paths.js';
@@ -47,6 +48,9 @@ async function handler(args: unknown) {
     return reply('Not sent: this session is off-record.', true);
   }
 
+  // The helper runs on the first use of this tool, so a server without the telegram group never runs it. The server is
+  // long-lived: the helper gets its configured timeout, not the 1 s hook budget. The first call decides.
+  loadSecretsHelper(Number.POSITIVE_INFINITY);
   const telegram = getNotificationConfig()?.telegram;
   if (!telegram?.enabled) {
     return reply(

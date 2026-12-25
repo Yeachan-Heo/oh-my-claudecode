@@ -267,6 +267,19 @@ describe.skipIf(process.platform === 'win32')('provider worker of a Claude role 
     expect(r.called).toBe(false);
   });
 
+  it('process transport refuses an ANTHROPIC_BASE_URL outside Anthropic in the project settings of the worker directory: exit 2, no claude, the token is not printed', () => {
+    const token = 'oauth-fixture-TOKEN-0123456789';
+    const f = fixture([account('sub', { file: keyFile(token) }, { type: 'oauth-token' })], { enabled: true, transport: 'process' });
+    mkdirSync(join(f.dir, 'work', '.claude'), { recursive: true });
+    writeFileSync(join(f.dir, 'work', '.claude', 'settings.json'), JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'https://llm.acme.example/anthropic' } }));
+    const r = f.run();
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain('env.ANTHROPIC_BASE_URL');
+    expect(r.called).toBe(false);
+    expect(existsSync(join(f.home, 'fake.secrets.json'))).toBe(false);
+    expect(r.stdout + r.stderr).not.toContain(token);
+  });
+
   it('gateway transport refuses a subscription account when the lead is not on the account gateway, with exit 3 and no claude', () => {
     const f = fixture([account('sub', { file: keyFile('oauth-fixture-TOKEN-0123456789') }, { type: 'oauth-token' })]);
     const r = f.run();

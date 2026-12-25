@@ -7,6 +7,8 @@
  * @see https://github.com/Yeachan-Heo/oh-my-claudecode/issues/1162
  */
 
+type TokenRule = readonly [pattern: RegExp, replacement: string];
+
 // The regex rules, in the order they run, each with its replacement: the captured head stays visible and the
 // rest of the match becomes ****.
 const BEARER_RULE: readonly [pattern: RegExp, replacement: string] = [/(Bearer\s+)\S+/gi, '$1****'];
@@ -37,6 +39,8 @@ const TOKEN_RULES: ReadonlyArray<readonly [pattern: RegExp, replacement: string]
   [/\b(gho_)[A-Za-z0-9]+/g, '$1****'],
   [/\b(ghs_)[A-Za-z0-9]+/g, '$1****'],
   [/\b(github_pat_)[A-Za-z0-9_]+/g, '$1****'],
+  // GitLab tokens: glpat-, glptt-, gldt-, glrt-, and the other prefixes GitLab issues
+  [/\b(gl(?:pat|ptt|dt|rt|cbt|imt|agent|ft|soat)-)[A-Za-z0-9_-]{16,}/g, '$1****'],
   // AWS access key IDs: AKIA... and the temporary ASIA...
   [/\b(AKIA|ASIA)[A-Z0-9]{16}\b/g, '$1****'],
 ];
@@ -106,6 +110,15 @@ export function redactTokens(
  */
 export function redactReplyTokens(input: string, options: { keyShapes?: boolean } = {}): string {
   return redactWithRules(input, REPLY_TOKEN_RULES, options);
+}
+
+/**
+ * Redact conversation text (a chat message, a model-written summary) before it is stored. An Authorization value is masked
+ * whatever its length (prose mode), and a bare Bearer or Bot value only when it has the shape of a token, so ordinary
+ * prose such as `the bot handled it` or `Bearer of bad news` is kept.
+ */
+export function redactConversationText(input: string): string {
+  return redactTokens(redactTokens(input, { prose: true }), { tokenShapedAuthorization: true });
 }
 
 function redactWithRules(

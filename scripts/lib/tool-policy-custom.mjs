@@ -8,6 +8,7 @@ import { createHash } from 'crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, writeFileSync } from 'fs';
 import { homedir } from 'os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'path';
+import { fileURLToPath } from 'url';
 import { Worker } from 'worker_threads';
 import { projectRootOf } from './tool-policy-catalog.mjs';
 import { projectOmcDir, userOmcDir } from './state-root.mjs';
@@ -22,6 +23,26 @@ export const packsRoot = (home = homedir()) => join(userOmcDir(home), 'tool-poli
 
 // The project directory sits in the project root, like the project switch files (scopePath in tool-policy.mjs).
 const customDirs = (cwd, home) => [join(projectOmcDir(projectRootOf(cwd, home)), 'tool-policies'), join(userOmcDir(home), 'tool-policies')];
+
+// The package root: the directory of the nearest package.json at or above moduleDir, or null. moduleDir is this module's directory in the
+// source tree (scripts/lib) or in the bundled CLI (bridge/, where import.meta.url names bridge/cli.cjs). Both sit under the same root.
+export function packageRootOf(moduleDir) {
+  let dir = resolve(moduleDir);
+  while (!existsSync(join(dir, 'package.json'))) {
+    const parent = dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+  }
+  return dir;
+}
+
+// The tool policy worker, <package root>/scripts/lib/tool-policy-worker.mjs. scripts/ ships in the npm package, so it is there in both layouts.
+export function toolPolicyWorkerPath(moduleDir = dirname(fileURLToPath(import.meta.url))) {
+  const root = packageRootOf(moduleDir);
+  const path = root === null ? null : join(root, 'scripts', 'lib', 'tool-policy-worker.mjs');
+  if (path === null || !existsSync(path)) throw new Error(`tool policy worker not found from ${moduleDir}`);
+  return path;
+}
 
 export function policyTimeoutMs(env = process.env) {
   const value = Number.parseInt(env.OMC_TOOL_POLICY_TIMEOUT_MS ?? '', 10);
@@ -129,7 +150,13 @@ export function runPolicySource(source, call, timeoutMs) {
   return new Promise((resolve) => {
     // The worker's stdout and stderr are its own streams: console and process.stdout output of a policy does not reach the hook's JSON on
     // stdout. A write to file descriptor 1 is not covered.
-    const worker = new Worker(new URL('./tool-policy-worker.mjs', import.meta.url), { workerData: { ...call, source }, stdout: true, stderr: true });
+    let worker;
+    try {
+      worker = new Worker(toolPolicyWorkerPath(), { workerData: { ...call, source }, stdout: true, stderr: true });
+    } catch (error) {
+      resolve({ status: 'error', name: null, loaded: false, message: error.message });
+      return;
+    }
     worker.stdout.resume();
     worker.stderr.resume();
     let settled = false;

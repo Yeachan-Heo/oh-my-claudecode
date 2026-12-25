@@ -161,7 +161,7 @@ function filePathOf(input) {
 }
 
 function freshState(promptId) {
-  return { promptId, lastSig: '', count: 0, stoppedSig: '', readStreak: 0, edits: {}, spiralNoted: false };
+  return { promptId, lastSig: '', count: 0, stoppedSig: '', readStreak: 0, edits: {}, spiralNoted: {} };
 }
 
 function readState(path, promptId) {
@@ -180,6 +180,12 @@ function readState(path, promptId) {
       if (count(value) > 0) edits[file] = value;
     }
   }
+  const noted = {};
+  if (raw.spiralNoted && typeof raw.spiralNoted === 'object') {
+    for (const [file, value] of Object.entries(raw.spiralNoted)) {
+      if (value === true) noted[file] = true;
+    }
+  }
   return {
     promptId,
     lastSig: text(raw.lastSig),
@@ -187,7 +193,7 @@ function readState(path, promptId) {
     stoppedSig: text(raw.stoppedSig),
     readStreak: count(raw.readStreak),
     edits,
-    spiralNoted: raw.spiralNoted === true,
+    spiralNoted: noted,
   };
 }
 
@@ -288,20 +294,21 @@ export async function evaluateLoopGuard(data, directory, env = process.env) {
       if (config.mode === 'stop' && config.readStreakAt > 0 && state.readStreak === config.readStreakAt) {
         result.notes.push(readNote(state.readStreak));
       }
-    } else if (WRITE_TOOLS.has(tool)) {
+    } else {
+      // Any other call breaks the streak: it counts consecutive reads only.
       state.readStreak = 0;
     }
 
     if (WRITE_TOOLS.has(tool) && file) {
       state.edits[file] = (state.edits[file] ?? 0) + 1;
-      if (state.edits[file] >= config.spiralEdits && !state.spiralNoted) {
-        state.spiralNoted = true;
+      if (state.edits[file] >= config.spiralEdits && !state.spiralNoted[file]) {
+        state.spiralNoted[file] = true;
         result.spiral = { file, count: state.edits[file] };
       }
     }
     if (verify) {
       state.edits = {};
-      state.spiralNoted = false;
+      state.spiralNoted = {};
     }
 
     if (config.mode === 'stop') {

@@ -97,6 +97,7 @@ describe('tool pruning: one project key, the rules in the session directory', ()
       expect(notice).not.toBeNull();
       expect(JSON.parse(readFileSync(join(repo, '.claude', 'settings.local.json'), 'utf8')).permissions.deny).toEqual(['NotebookEdit', LSP_CODE_ACTIONS]);
       expect(existsSync(join(workspace, '.claude'))).toBe(false);
+      expect(existsSync(toolPruneRecordPath(repo))).toBe(true);
     });
   });
 
@@ -582,7 +583,65 @@ describe('one record per project under a shared anchored root', () => {
     }));
   });
 });
+
 import { chmodSync } from 'node:fs';
+
+describe('two SessionStart writes and restore over the directories', () => {
+  const APPLY = { OMC_TOOLPRUNE: 'apply' };
+  const NOTEBOOK_EDIT = 'NotebookEdit';
+  const SHARED_MEMORY_READ = `${TOOLPRUNE_MCP_PREFIX}shared_memory_read`;
+
+  it('two starts add their rules to one record, restore removes both sets, and the older project file stays unchanged', () => {
+    withTempDir((dir) => {
+      const project = realpathSync(dir);
+      const statsFile = join(dir, 'stats.json');
+      const olderPath = join(project, '.omc', 'state', 'toolprune.json');
+      mkdirSync(join(project, '.omc', 'state'), { recursive: true });
+      writeFileSync(olderPath, JSON.stringify({ tools: [LSP_RENAME] }));
+      const olderBefore = readFileSync(olderPath, 'utf8');
+      const key = toolPruneProjectKey(project, APPLY);
+      // First start: every candidate but NotebookEdit and lsp_code_actions is used, so those two are proposed.
+      writeFileSync(statsFile, JSON.stringify(statsOf([1, 2, 3, 4, 5].map((n) => session(key, usageExcept([NOTEBOOK_EDIT, LSP_CODE_ACTIONS]), 7200 + n * 100)))));
+      expect(applyToolPruneAtSessionStart(project, { env: APPLY, statsFile, nowSec: NOW })).toContain('removed 2 unused tool(s)');
+      // Second start: every candidate but shared_memory_read is used, so only that one is proposed.
+      writeFileSync(statsFile, JSON.stringify(statsOf([1, 2, 3, 4, 5].map((n) => session(key, usageExcept([SHARED_MEMORY_READ]), 7200 + n * 100)))));
+      expect(applyToolPruneAtSessionStart(project, { env: APPLY, statsFile, nowSec: NOW })).toContain('removed 1 unused tool(s)');
+
+      const settingsPath = join(project, '.claude', 'settings.local.json');
+      expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual([NOTEBOOK_EDIT, LSP_CODE_ACTIONS, SHARED_MEMORY_READ]);
+      expect(JSON.parse(readFileSync(toolPruneRecordPath(project), 'utf8')).tools).toEqual([NOTEBOOK_EDIT, LSP_CODE_ACTIONS, SHARED_MEMORY_READ]);
+      expect(readFileSync(olderPath, 'utf8')).toBe(olderBefore);
+
+      expect(restoreTools(toolPruneRestoreDirs(project, {}))).toEqual({
+        ok: true,
+        removed: [NOTEBOOK_EDIT, LSP_CODE_ACTIONS, SHARED_MEMORY_READ],
+        unrecorded: [],
+        legacy: [],
+      });
+      expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual([]);
+      expect(existsSync(toolPruneRecordPath(project))).toBe(false);
+      expect(readFileSync(olderPath, 'utf8')).toBe(olderBefore);
+    });
+  });
+
+  it('names a rule once when two directories both record it', () => {
+    withTempDir((first) => withTempDir((second) => {
+      expect(applyTools(first, [NOTEBOOK_EDIT])).toEqual({ ok: true, added: [NOTEBOOK_EDIT] });
+      expect(applyTools(second, [NOTEBOOK_EDIT])).toEqual({ ok: true, added: [NOTEBOOK_EDIT] });
+      expect(restoreTools([first, second])).toEqual({ ok: true, removed: [NOTEBOOK_EDIT], unrecorded: [], legacy: [] });
+    }));
+  });
+
+  it('names a rule once when two directories both deny it without a record', () => {
+    withTempDir((first) => withTempDir((second) => {
+      for (const dir of [first, second]) {
+        mkdirSync(join(dir, '.claude'), { recursive: true });
+        writeFileSync(join(dir, '.claude', 'settings.local.json'), JSON.stringify({ permissions: { deny: [LSP_RENAME] } }));
+      }
+      expect(restoreTools([first, second])).toEqual({ ok: true, removed: [], unrecorded: [LSP_RENAME], legacy: [] });
+    }));
+  });
+});
 
 describe('applyTools and restoreTools', () => {
   it.skipIf(process.getuid?.() === 0)('puts the ownership file back when the settings cannot be written', () => {

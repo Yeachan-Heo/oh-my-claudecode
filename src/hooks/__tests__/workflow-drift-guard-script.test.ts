@@ -1,5 +1,5 @@
 import { execFileSync } from 'child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { describe, expect, it } from 'vitest';
@@ -90,6 +90,27 @@ describe('workflow-drift-guard Stop hook', () => {
       ],
     }]);
     expect(existsSync(join(ROOT, 'templates', 'hooks', 'workflow-drift-guard.mjs'))).toBe(false);
+  });
+
+  it('starts and passes when the plan turn library is missing, with the switch off and with it on', () => {
+    // The standalone copy of the hook with its libraries but without plan-turn-guard.mjs: a static import would stop the hook before main() runs.
+    const dir = mkdtempSync(join(tmpdir(), 'omc-workflow-drift-nolib-'));
+    mkdirSync(join(dir, 'lib'));
+    copyFileSync(SCRIPT, join(dir, 'workflow-drift-guard.mjs'));
+    copyFileSync(join(ROOT, 'scripts', 'lib', 'windows-search.mjs'), join(dir, 'lib', 'windows-search.mjs'));
+    copyFileSync(join(ROOT, 'scripts', 'lib', 'stdin.mjs'), join(dir, 'lib', 'stdin.mjs'));
+    copyFileSync(join(ROOT, 'scripts', 'lib', 'completion-claim.mjs'), join(dir, 'lib', 'completion-claim.mjs'));
+    copyFileSync(join(ROOT, 'scripts', 'lib', 'stop-primary.mjs'), join(dir, 'lib', 'stop-primary.mjs'));
+    const input = JSON.stringify({ hook_event_name: 'Stop', permission_mode: 'plan', last_assistant_message: 'Here is the answer.', cwd: dir });
+    for (const value of [undefined, '1']) {
+      const env: NodeJS.ProcessEnv = { ...process.env };
+      delete env.DISABLE_OMC;
+      delete env.OMC_SKIP_HOOKS;
+      delete env.OMC_PLAN_TURN_GUARD;
+      if (value !== undefined) env.OMC_PLAN_TURN_GUARD = value;
+      const output = execFileSync(process.execPath, [join(dir, 'workflow-drift-guard.mjs')], { input, encoding: 'utf8', env });
+      expect(JSON.parse(output)).toEqual({ suppressOutput: true });
+    }
   });
 
   it('uses canonical current-message evidence and preserves aliases', () => {

@@ -9,11 +9,13 @@
 //
 //   provider-key-helper.cjs --profile <name> [--file <profiles file>] [--account <id>]
 
-const { spawnSync } = require('node:child_process');
 const { readFileSync } = require('node:fs');
 const { accountsOf, loadProfile, testBaseUrl, ProfileError, expandHome } = require('./lib/profile.cjs');
+const { runSecretCommand } = require('../lib/secret-command.cjs');
 
 const COMMAND_TIMEOUT_MS = 10000;
+// A keyless account (apiKey none) has no secret. Claude Code still needs a token value to start, and the endpoint ignores this one.
+const NO_KEY_TOKEN = 'provider-no-key';
 
 // Rules: surrounding whitespace is dropped, an empty result or whitespace inside the key is an error.
 function clean(text) {
@@ -24,6 +26,7 @@ function clean(text) {
 }
 
 function readSource(source, env) {
+  if (source.none) return { key: NO_KEY_TOKEN };
   if (source.file) {
     try {
       return clean(readFileSync(expandHome(source.file), 'utf8'));
@@ -33,12 +36,8 @@ function readSource(source, env) {
   }
   if (source.env) return clean(env[source.env]);
   if (source.command) {
-    const run = spawnSync(expandHome(source.command), [], {
-      stdio: ['ignore', 'pipe', 'ignore'],
-      encoding: 'utf8',
-      timeout: COMMAND_TIMEOUT_MS,
-    });
-    if (run.error || run.status !== 0) return { error: 'the key command failed' };
+    const run = runSecretCommand([expandHome(source.command)], COMMAND_TIMEOUT_MS);
+    if (!run.ok) return { error: 'the key command failed' };
     return clean(run.stdout);
   }
   return { error: 'the profile has no key source' };

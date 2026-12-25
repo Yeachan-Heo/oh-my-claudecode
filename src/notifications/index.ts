@@ -147,16 +147,32 @@ import {
   type PresenceReading,
 } from "../lib/presence.js";
 import { isOffRecordEgress } from "../../scripts/lib/off-record-gate.mjs";
+import { isAdapterActivated, platformAdapter, platformAdapters } from "./platforms/registry.js";
 
-// session-idle is sent by a detached process whose stdio is ignored, so a skipped notification is written to the OMC state
-// directory: a console line would be lost there.
-function logPresenceSkip(message: string): void {
-  try {
-    const dir = getGlobalOmcStateRoot();
-    mkdirSync(dir, { recursive: true });
-    appendFileSync(join(dir, "presence-gate.log"), `${new Date().toISOString()} [notifications] ${message}\n`);
-  } catch {
-    // The log is diagnostics only: a failed write must not change the notification outcome.
+/** Every message id of a dispatch result: each part of a split message, or the single message when it succeeded. */
+function dispatchReplyIds(result: NotificationResult): string[] {
+  if (result.messageIds !== undefined) return result.messageIds;
+  return result.success && result.messageId ? [result.messageId] : [];
+}
+
+/**
+ * Registers every message id of each dispatch result for reply correlation. A split message has one id per part, so a
+ * reply to any part, not only the last, reaches the session that sent it.
+ */
+export async function registerDispatchReplies(
+  payload: NotificationPayload,
+  results: ReadonlyArray<NotificationResult>,
+): Promise<void> {
+  for (const r of results) {
+    const messageIds = dispatchReplyIds(r);
+    if (
+      messageIds.length > 0 &&
+      (r.platform === "discord-bot" || r.platform === "telegram" || r.platform === "slack-bot" || r.platform === "feishu" || platformAdapter(r.platform) !== undefined)
+    ) {
+      for (const messageId of messageIds) {
+        await registerReplyMessage(payload, r.platform, messageId, r.threadId);
+      }
+    }
   }
 }
 
@@ -165,11 +181,13 @@ async function registerReplyMessage(
   payload: NotificationPayload,
   platform: SessionMapping["platform"],
   messageId: string,
+  threadId?: string,
 ): Promise<void> {
   const { registerMessage } = await import("./session-registry.js");
   registerMessage({
     platform,
     messageId,
+    threadId,
     sessionId: payload.sessionId,
     tmuxPaneId: payload.tmuxPaneId ?? "",
     tmuxSessionName: payload.tmuxSession || "",
@@ -228,6 +246,18 @@ async function reportVoiceFailure(error: string): Promise<void> {
     logReplyListener(line);
   } catch {
     // The console line above is the fallback.
+  }
+}
+
+// session-idle is sent by a detached process whose stdio is ignored, so a skipped notification is written to the OMC state
+// directory: a console line would be lost there.
+function logPresenceSkip(message: string): void {
+  try {
+    const dir = getGlobalOmcStateRoot();
+    mkdirSync(dir, { recursive: true });
+    appendFileSync(join(dir, "presence-gate.log"), `${new Date().toISOString()} [notifications] ${message}\n`);
+  } catch {
+    // The log is diagnostics only: a failed write must not change the notification outcome.
   }
 }
 
@@ -418,6 +448,7 @@ export async function notify(
       if (hookConfig?.enabled) {
         const platforms: NotificationPlatform[] = [
           "discord", "discord-bot", "telegram", "slack", "slack-bot", "feishu", "webhook",
+          ...platformAdapters().filter((adapter) => isAdapterActivated(adapter.id)).map((adapter) => adapter.id),
         ];
         const map = new Map<NotificationPlatform, string>();
         for (const platform of platforms) {
@@ -449,21 +480,14 @@ export async function notify(
 
     // NEW: Register message IDs for reply correlation. A cron output takes no reply, so it never registers
     // a pane: a chat reply to it would otherwise be typed into that shell.
+    // A series that failed after some parts went out still registers those parts, so a reply to them reaches the session.
     if (
-      result.anySuccess &&
+      result.results.some((r) => dispatchReplyIds(r).length > 0) &&
       payload.event !== "cron-output" &&
       (payload.tmuxPaneId || payload.event === "approval-request")
     ) {
       try {
-        for (const r of result.results) {
-          if (
-            r.success &&
-            r.messageId &&
-            (r.platform === "discord-bot" || r.platform === "telegram" || r.platform === "slack-bot" || r.platform === "feishu")
-          ) {
-            await registerReplyMessage(payload, r.platform, r.messageId);
-          }
-        }
+        await registerDispatchReplies(payload, result.results);
       } catch {
         // Non-fatal: reply correlation is best-effort
       }

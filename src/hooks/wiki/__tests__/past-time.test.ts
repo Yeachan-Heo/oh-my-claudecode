@@ -297,6 +297,31 @@ describe('reads at an earlier time (OMC_WIKI_HISTORY=1)', () => {
     expect(textOf(result)).not.toContain('revision 1');
   });
 
+  it('refuses in wiki_history a name with path parts even when the wiki has a page that name reads to', async () => {
+    writeRate(FIRST_WRITE, 'first text');
+    writePage(tempDir, {
+      filename: 'x.md',
+      frontmatter: {
+        title: 'X',
+        tags: [],
+        created: CREATED,
+        updated: FIRST_WRITE,
+        sources: [],
+        links: [],
+        category: 'reference',
+        confidence: 'medium',
+        schemaVersion: WIKI_SCHEMA_VERSION,
+      },
+      content: '\n# X\n\nx text\n',
+    });
+    expect(textOf(await wikiHistoryTool.handler({ page: 'x' }))).toContain('revision 1');
+
+    const result = await wikiHistoryTool.handler({ page: '../../../x' });
+
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toBe('Wiki page not found: ../../../x');
+  });
+
   it('refuses a time argument that is not an ISO date, in wiki_read', async () => {
     writeRate(FIRST_WRITE, 'first text');
 

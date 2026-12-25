@@ -1,4 +1,4 @@
-/* global AbortController, AbortSignal, Buffer, Response */
+/* global AbortController, AbortSignal, Buffer, process, setImmediate */
 /**
  * Tool policy packs (scripts/lib/tool-policy-packs.mjs): `add` from a directory, a .tar.gz archive or an http(s) URL, the
  * checksum and minimum-version checks, the policies each selector enables, `show` (reads the manifest only) and `remove`.
@@ -16,8 +16,59 @@ vi.unmock('node:child_process');
 
 import { spawnSync } from 'child_process';
 import { addPack, removePack, showPack } from '../../scripts/lib/tool-policy-packs.mjs';
+import { packageRootOf, toolPolicyWorkerPath } from '../../scripts/lib/tool-policy-custom.mjs';
+import { promises as dnsPromises } from 'dns';
+import https from 'https';
+import { EventEmitter } from 'events';
+import { Readable } from 'stream';
 
 const sha256 = (text) => createHash('sha256').update(text).digest('hex');
+
+// Stands in for https.request. Request n gets replies[n], the last reply again once they run out; with no replies any request fails.
+// A reply is { status, headers, body }; stall keeps the body open, and after runs one task later, so the caller has attached its listeners.
+function stubHttps(...replies) {
+  let call = 0;
+  return vi.spyOn(https, 'request').mockImplementation((_href, options, onResponse) => {
+    if (replies.length === 0) throw new Error('unexpected https request');
+    const reply = replies[Math.min(call, replies.length - 1)];
+    call += 1;
+    const request = new EventEmitter();
+    request.end = () => {
+      const body = new Readable({ read() {} });
+      body.statusCode = reply.status;
+      body.headers = reply.headers ?? {};
+      if (reply.body) body.push(reply.body);
+      if (!reply.stall) body.push(null);
+      options.signal?.addEventListener('abort', () => body.destroy(new Error('aborted')));
+      setImmediate(() => {
+        onResponse(body);
+        setImmediate(() => reply.after?.());
+      });
+    };
+    return request;
+  });
+}
+
+// The bundled CLI is bridge/cli.cjs, so import.meta.url names bridge/ there; the worker and package.json stay under the package root.
+describe('bundled CLI layout: the package root and the tool policy worker', () => {
+  it('finds the worker and the package root from bridge/ and from scripts/lib/', () => {
+    const pkg = realpathSync(mkdtempSync(join(tmpdir(), 'tool-pack-layout-')));
+    try {
+      mkdirSync(join(pkg, 'bridge'), { recursive: true });
+      mkdirSync(join(pkg, 'scripts', 'lib'), { recursive: true });
+      writeFileSync(join(pkg, 'package.json'), '{"name":"oh-my-claude-sisyphus","version":"1.0.0"}\n');
+      writeFileSync(join(pkg, 'scripts', 'lib', 'tool-policy-worker.mjs'), '');
+      const worker = join(pkg, 'scripts', 'lib', 'tool-policy-worker.mjs');
+      expect(packageRootOf(join(pkg, 'bridge'))).toBe(pkg);
+      expect(packageRootOf(join(pkg, 'scripts', 'lib'))).toBe(pkg);
+      expect(toolPolicyWorkerPath(join(pkg, 'bridge'))).toBe(worker);
+      expect(toolPolicyWorkerPath(join(pkg, 'scripts', 'lib'))).toBe(worker);
+      expect(existsSync(join(pkg, 'bridge', 'tool-policy-worker.mjs'))).toBe(false);
+    } finally {
+      rmSync(pkg, { recursive: true, force: true });
+    }
+  });
+});
 
 const PACK = {
   name: 'demo-pack',
@@ -55,6 +106,8 @@ let project = '';
 let source = '';
 
 beforeEach(() => {
+  // Every name the tests use resolves to a public address, so the download check passes unless a test says otherwise.
+  vi.spyOn(dnsPromises, 'lookup').mockResolvedValue([{ address: '93.184.216.34', family: 4 }]);
   tmp = realpathSync(mkdtempSync(join(tmpdir(), 'tool-pack-')));
   home = join(tmp, 'home');
   project = join(tmp, 'project');
@@ -65,6 +118,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
   rmSync(tmp, { recursive: true, force: true });
 });
 
@@ -207,33 +261,31 @@ describe('tool policy packs: add', () => {
   });
 
   it('refuses an http:// URL before any request is made', async () => {
-    const fetchSpy = vi.fn();
-    vi.stubGlobal('fetch', fetchSpy);
+    const requestSpy = stubHttps();
     await expect(addPack({ source: 'http://packs.example/demo-pack.tar.gz', home, cwd: project, env: {} })).rejects.toThrow(/https/);
-    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(requestSpy).not.toHaveBeenCalled();
     expect(existsSync(installedDir())).toBe(false);
   });
 
   it('refuses a download when OMC_TOOL_POLICY_NO_DOWNLOAD=1', async () => {
-    const fetchSpy = vi.fn();
-    vi.stubGlobal('fetch', fetchSpy);
+    const requestSpy = stubHttps();
     const env = { OMC_TOOL_POLICY_NO_DOWNLOAD: '1' };
     await expect(addPack({ source: 'https://packs.example/demo-pack.tar.gz', home, cwd: project, env })).rejects.toThrow(/download/i);
-    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(requestSpy).not.toHaveBeenCalled();
   });
 
   it('downloads an https URL under a timeout signal and installs it', async () => {
     const archive = makeArchive(source);
-    const fetchSpy = vi.fn(async () => new Response(readFileSync(archive)));
-    vi.stubGlobal('fetch', fetchSpy);
+    const requestSpy = stubHttps({ status: 200, body: readFileSync(archive) });
     const result = await addPack({ source: 'https://packs.example/demo-pack.tar.gz', home, cwd: project, env: {} });
     expect(result.enabled).toEqual(['demo-pack/no-rm-env']);
     expect(existsSync(join(installedDir(), 'manifest.json'))).toBe(true);
-    expect(fetchSpy.mock.calls[0][1].signal).toBeInstanceOf(AbortSignal);
+    expect(requestSpy.mock.calls[0][1].signal).toBeInstanceOf(AbortSignal);
+    expect(requestSpy.mock.calls[0][1].headers).toEqual({ 'user-agent': 'oh-my-claudecode', accept: '*/*', 'accept-encoding': 'identity' });
   });
 
   it('refuses a download larger than the 10 MiB cap and installs nothing', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => new Response(Buffer.alloc(10 * 1024 * 1024 + 1))));
+    stubHttps({ status: 200, body: Buffer.alloc(10 * 1024 * 1024 + 1) });
     await expect(addPack({ source: 'https://packs.example/demo-pack.tar.gz', home, cwd: project, env: {} })).rejects.toThrow(/larger than/);
     expect(existsSync(installedDir())).toBe(false);
   });
@@ -242,7 +294,7 @@ describe('tool policy packs: add', () => {
     const archive = makeArchive(source);
     const bytes = readFileSync(archive);
     const url = 'https://packs.example/demo-pack.tar.gz';
-    vi.stubGlobal('fetch', vi.fn(async () => new Response(bytes)));
+    stubHttps({ status: 200, body: bytes });
     await expect(addPack({ source: url, home, cwd: project, env: {}, sha256Pin: '0'.repeat(64) })).rejects.toThrow(/sha256/i);
     expect(existsSync(installedDir())).toBe(false);
     const result = await addPack({ source: url, home, cwd: project, env: {}, sha256Pin: sha256(bytes) });
@@ -254,39 +306,74 @@ describe('tool policy packs: add', () => {
   });
 
   it('refuses a malformed --sha256 before any download', async () => {
-    const fetchSpy = vi.fn();
-    vi.stubGlobal('fetch', fetchSpy);
+    const requestSpy = stubHttps();
     for (const sha256Pin of ['zz', '']) {
       await expect(addPack({ source: 'https://packs.example/demo-pack.tar.gz', home, cwd: project, env: {}, sha256Pin })).rejects.toThrow(/64-digit/);
     }
-    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(requestSpy).not.toHaveBeenCalled();
   });
 
-  it('refuses a download that ends at an http:// URL after a redirect, and installs nothing', async () => {
-    const response = new Response(readFileSync(makeArchive(source)));
-    Object.defineProperty(response, 'url', { value: 'http://mirror.example/demo-pack.tar.gz' });
-    vi.stubGlobal('fetch', vi.fn(async () => response));
+  it('refuses a redirect to an http:// URL, and installs nothing', async () => {
+    stubHttps({ status: 302, headers: { location: 'http://mirror.example/demo-pack.tar.gz' } });
     await expect(addPack({ source: 'https://packs.example/demo-pack.tar.gz', home, cwd: project, env: {} })).rejects.toThrow(/only https/);
+    expect(existsSync(installedDir())).toBe(false);
+  });
+
+  it('refuses a literal loopback, private or link-local host before any request is made', async () => {
+    const requestSpy = stubHttps();
+    for (const host of ['127.0.0.1', '10.0.0.5', '192.168.1.9', '169.254.169.254', '[::1]', '[::ffff:127.0.0.1]', '[fd00::1]']) {
+      await expect(addPack({ source: `https://${host}/demo-pack.tar.gz`, home, cwd: project, env: {} })).rejects.toThrow(/not a public address/);
+    }
+    expect(requestSpy).not.toHaveBeenCalled();
+  });
+
+  it('refuses the IPv6 and IPv4 ranges that embed or document an address, as ssrf-guard does', async () => {
+    const requestSpy = stubHttps();
+    for (const host of ['[::7f00:1]', '[::127.0.0.1]', '[64:ff9b::7f00:1]', '[64:ff9b:1::1]', '[100::1]', '[2001::1]', '[2002:7f00:1::]', '[3fff::1]', '[fec0::1]', '192.0.0.1', '192.0.2.1', '198.51.100.1', '203.0.113.5']) {
+      await expect(addPack({ source: `https://${host}/demo-pack.tar.gz`, home, cwd: project, env: {} })).rejects.toThrow(/not a public address/);
+    }
+    expect(requestSpy).not.toHaveBeenCalled();
+  });
+
+  it('connects to the addresses its check accepted, and checks each redirect hop on its own', async () => {
+    dnsPromises.lookup.mockImplementation(async (host) => [{ address: host === 'mirror.example' ? '93.184.216.35' : '93.184.216.34', family: 4 }]);
+    const requestSpy = stubHttps(
+      { status: 302, headers: { location: 'https://mirror.example/demo-pack.tar.gz' } },
+      { status: 200, body: readFileSync(makeArchive(source)) },
+    );
+    const result = await addPack({ source: 'https://packs.example/demo-pack.tar.gz', home, cwd: project, env: {} });
+    expect(result.enabled).toEqual(['demo-pack/no-rm-env']);
+    const pinned = (call, all) => new Promise((resolve, reject) => {
+      requestSpy.mock.calls[call][1].lookup('ignored.example', { all }, (error, address) => (error ? reject(error) : resolve(address)));
+    });
+    expect(await pinned(0, false)).toBe('93.184.216.34');
+    expect(await pinned(1, false)).toBe('93.184.216.35');
+    expect(await pinned(0, true)).toEqual([{ address: '93.184.216.34', family: 4 }]);
+    expect(await pinned(1, true)).toEqual([{ address: '93.184.216.35', family: 4 }]);
+    expect(dnsPromises.lookup).toHaveBeenCalledTimes(2);
+  });
+
+  it('refuses a name that resolves to a private address, before any request is made', async () => {
+    dnsPromises.lookup.mockResolvedValueOnce([{ address: '93.184.216.34', family: 4 }, { address: '10.1.2.3', family: 4 }]);
+    const requestSpy = stubHttps();
+    await expect(addPack({ source: 'https://packs.example/demo-pack.tar.gz', home, cwd: project, env: {} })).rejects.toThrow(/not a public address/);
+    expect(requestSpy).not.toHaveBeenCalled();
+  });
+
+  it('checks the host of a redirect before it is requested, and refuses a hop to a private address', async () => {
+    const requestSpy = stubHttps({ status: 302, headers: { location: 'https://10.0.0.1/demo-pack.tar.gz' } });
+    await expect(addPack({ source: 'https://packs.example/demo-pack.tar.gz', home, cwd: project, env: {} })).rejects.toThrow(/not a public address/);
+    expect(requestSpy).toHaveBeenCalledTimes(1);
     expect(existsSync(installedDir())).toBe(false);
   });
 
   it('stops a download whose body stalls when the timeout signal fires', async () => {
     const controller = new AbortController();
     const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(controller.signal);
-    const body = (async function* stalled() {
-      yield Buffer.from('partial');
-      await new Promise((_, reject) => {
-        if (controller.signal.aborted) reject(new Error('aborted'));
-        else controller.signal.addEventListener('abort', () => reject(new Error('aborted')));
-      });
-    })();
-    const fetchSpy = vi.fn(async () => ({ ok: true, status: 200, url: 'https://packs.example/demo-pack.tar.gz', body }));
-    vi.stubGlobal('fetch', fetchSpy);
-    const pending = addPack({ source: 'https://packs.example/demo-pack.tar.gz', home, cwd: project, env: {} });
-    controller.abort();
-    await expect(pending).rejects.toThrow(/aborted/);
+    const requestSpy = stubHttps({ status: 200, body: Buffer.from('partial'), stall: true, after: () => controller.abort() });
+    await expect(addPack({ source: 'https://packs.example/demo-pack.tar.gz', home, cwd: project, env: {} })).rejects.toThrow('download of https://packs.example/demo-pack.tar.gz timed out (limit 30 s)');
     expect(timeout).toHaveBeenCalledWith(30000);
-    expect(fetchSpy.mock.calls[0][1].signal).toBe(controller.signal);
+    expect(requestSpy.mock.calls[0][1].signal).toBe(controller.signal);
     timeout.mockRestore();
     expect(existsSync(installedDir())).toBe(false);
   });
@@ -295,7 +382,7 @@ describe('tool policy packs: add', () => {
     writeFileSync(join(source, 'other.mjs'), 'changed\n');
     const archive = makeArchive(source);
     await expect(addPack({ source: archive, home, cwd: project, env: {} })).rejects.toThrow(/checksum missing or mismatched/);
-    vi.stubGlobal('fetch', vi.fn(async () => new Response(readFileSync(archive))));
+    stubHttps({ status: 200, body: readFileSync(archive) });
     await expect(addPack({ source: 'https://packs.example/demo-pack.tar.gz', home, cwd: project, env: {} })).rejects.toThrow(/checksum missing or mismatched/);
     expect(existsSync(installedDir())).toBe(false);
   });
