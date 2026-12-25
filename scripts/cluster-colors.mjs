@@ -16,6 +16,7 @@ import { dirname } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { atomicWriteFileSync } from './lib/atomic-write.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
 hardenWindowsExeSearch();
@@ -260,7 +261,7 @@ function main(argv) {
   if (!values.in || !values.out) throw new Error('usage: cluster-colors.mjs --in <colors.json> --out <clusters.json> [--k 8]');
   const result = clusterColors(valuesOf(JSON.parse(readFileSync(values.in, 'utf8'))), { k: Number(values.k) });
   mkdirSync(dirname(values.out), { recursive: true });
-  writeFileSync(values.out, `${JSON.stringify(result, null, 2)}\n`);
+  atomicWriteFileSync(values.out, `${JSON.stringify(result, null, 2)}\n`);
   console.log(`colours: ${result.input}, skipped: ${result.skipped}, clusters: ${result.clusters.length}`);
 }
 

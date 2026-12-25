@@ -21,6 +21,7 @@ import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
+import { assertWriteInside, atomicWriteFileSync } from './lib/atomic-write.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
 hardenWindowsExeSearch();
@@ -440,8 +441,12 @@ function main(argv) {
 
   mkdirSync(join(outRoot, '10_design'), { recursive: true });
   mkdirSync(join(outRoot, '90_evidence'), { recursive: true });
-  writeFileSync(join(outRoot, '10_design', 'tokens.json'), `${JSON.stringify(tree, null, 2)}\n`);
-  writeFileSync(join(outRoot, '90_evidence', 'conflicts.md'), renderConflicts(conflicts, unreadable));
+  const tokensPath = join(outRoot, '10_design', 'tokens.json');
+  const conflictsPath = join(outRoot, '90_evidence', 'conflicts.md');
+  assertWriteInside(outRoot, tokensPath);
+  assertWriteInside(outRoot, conflictsPath);
+  atomicWriteFileSync(tokensPath, `${JSON.stringify(tree, null, 2)}\n`);
+  atomicWriteFileSync(conflictsPath, renderConflicts(conflicts, unreadable));
   console.log(`tokens: ${countLeaves(tree)}, conflicts: ${conflicts.length}, unreadable: ${unreadable.length}`);
 }
 

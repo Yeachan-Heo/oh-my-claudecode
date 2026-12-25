@@ -3,7 +3,8 @@
  * Self-contained module with no external dependencies.
  */
 
-import { openSync, writeSync, fsyncSync, closeSync, renameSync, unlinkSync, mkdirSync, existsSync, readFileSync, readdirSync, linkSync, statSync, fstatSync, constants } from 'fs';
+import { openSync, writeSync, fsyncSync, closeSync, renameSync, unlinkSync, mkdirSync, existsSync, readFileSync, readdirSync, linkSync, statSync, fstatSync, constants, realpathSync } from 'fs';
+import { isAbsolute, relative, sep } from 'path';
 import { dirname, basename, join } from 'path';
 import { createHash, randomUUID } from 'crypto';
 import { processStartIdentity, acquireStateFileLockSync, acquireStateFileLockAtPathSync, releaseStateFileLockSync, withStateFileLockSync, withStateFileLockAtPathSync, isStateFileLockingSupported, isExclusiveStateLockingAvailable, getStateFileLockDiagnostic, getStateFileLockFailureMessage, getStateFileLockFailureKind, acquireRecoveryClaim, readRecoveryClaim, releaseRecoveryClaim, sameRecoveryClaim, isEmergencyOwnerLive } from './state-lock.mjs';
@@ -144,6 +145,22 @@ export function atomicWriteFileSync(filePath, content) {
         // Ignore cleanup errors
       }
     }
+  }
+}
+
+/**
+ * Refuses a write whose target folder resolves outside the output folder. Both paths go through symlinks, so a link to a
+ * folder outside the output folder is caught before anything is written. A link at the file itself is not followed:
+ * atomicWriteFileSync renames over it.
+ *
+ * @param {string} outRoot Output folder as given by the user
+ * @param {string} filePath File the caller is about to write
+ */
+export function assertWriteInside(outRoot, filePath) {
+  const root = realpathSync(outRoot);
+  const folder = relative(root, realpathSync(dirname(filePath)));
+  if (folder === '..' || folder.startsWith(`..${sep}`) || isAbsolute(folder)) {
+    throw new Error(`refusing to write ${filePath}: its folder resolves outside ${outRoot}`);
   }
 }
 
