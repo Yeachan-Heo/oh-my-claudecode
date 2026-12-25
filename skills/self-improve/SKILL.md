@@ -263,7 +263,7 @@ SKILL.md does this directly (not delegated):
    e. If re-benchmark shows **regression**: **revert merge** via `git -C {improve_wt} reset --hard {pre_merge_sha}`, set `pre_merge_sha: null`, continue to next candidate
    f. If merge **conflicts**: `git -C {improve_wt} merge --abort`, set `pre_merge_sha: null`, continue to next candidate
 5. If a winner was accepted AND `auto_push` is `true` in settings: **Push** improvement branch: `git -C {repo_path} push origin improve/{goal_slug}` (non-blocking).
-   If `auto_push` is `false` (default): skip push.
+   If `auto_push` is `false` (default): skip push. Log: `Push skipped (auto_push: false). Run manually: git -C {repo_path} push origin improve/{goal_slug}`
 6. **Archive** all non-winner branches via git-master: tag + delete
 7. If no candidate survived the loop: no merge this round. Improvement branch stays at prior state.
 8. **Write Merge Report** JSON to `<self-improve-root>/state/merge_reports/round_{n}.json` (schema: data_contracts.md Section 9).

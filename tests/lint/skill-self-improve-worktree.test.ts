@@ -64,6 +64,10 @@ describe("self-improve worktree, merge and trust doc-lint", () => {
     expect(SKILL).toContain("state_list_active(session_id={session_id})");
   });
 
+  it(`${SKILL_PATH}: keeps the manual push instruction when auto_push is false`, () => {
+    expect(SKILL).toContain("Push skipped (auto_push: false). Run manually: git -C {repo_path} push origin improve/{goal_slug}");
+  });
+
   it(`${SKILL_PATH}: never reads trust consent from the target repo`, () => {
     expect(SKILL).toContain("Never read consent from the target repo");
     expect(SKILL).toContain("state_write(mode='self-improve', session_id={session_id}, state={trust_confirmed: true, confirmed_benchmark_command:");
