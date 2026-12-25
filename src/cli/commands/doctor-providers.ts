@@ -3,18 +3,22 @@
  * the profiles of providers.jsonc, the copilot CLI when OMC_COPILOT_CLI=1 and Jev when it is enabled.
  *
  * Only an explicit call runs it. It reads files, runs each provider CLI with `--version`, and runs
- * `claude auth status` (3 s limit, its output is not printed). It sends no request to a provider.
+ * `claude auth status` (3 s limit, its output is not printed). With OMC_CODEX_DISCOVERY=1 it asks the codex
+ * app-server for its model list and account state (3 s limit; no model call; see codex-model-discovery).
+ * It sends no model request.
  * It never reads a key value: a profile shows only which key source it names. The table exits 0
  * whatever it finds; a config that cannot be loaded exits 1, as `omc doctor team-routing` does.
  */
 
 import { spawnSync } from 'node:child_process';
+import { resolveExternalModel } from '../../team/stage-router.js';
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { colors } from '../utils/formatting.js';
 import { loadConfig } from '../../config/loader.js';
 import { parseJevCore, isJevEnabled } from '../../hooks/jev/config.js';
+import { codexDiscoveryTimeoutMs, codexModelListed, discoverCodexModels } from '../../lib/codex-model-discovery.js';
 import { probeCli, probeTeamCli, type CliProbeResult } from '../../team/cli-detection.js';
 import { getCliBinaryName, getContract, resolveDefaultWorkerModel } from '../../team/model-contract.js';
 import { parseJsonc } from '../../utils/jsonc.js';
@@ -23,7 +27,7 @@ import {
   type TeamRoleAssignmentSpec,
   type TeamRoleProvider,
 } from '../../shared/types.js';
-import { listKnownProviders } from '../../team/providers.js';
+import { isKnownProvider, listKnownProviders } from '../../team/providers.js';
 
 export type ProviderStatus = 'ok' | 'missing' | 'below_floor';
 
@@ -36,6 +40,11 @@ export interface ProviderRow {
   cost: 'included' | 'paid' | 'unknown';
   version: string;
   gateway?: 'running' | 'stopped';
+  /**
+   * codex only, set when OMC_CODEX_DISCOVERY=1: whether the row's model is in the account's list. Null when no list
+   * was obtained; absent when codex was not asked.
+   */
+  modelListed?: boolean | null;
 }
 
 /** A repair line. Lower rank is shown first: login, then version floor, then a missing optional CLI. */
@@ -45,6 +54,7 @@ export interface Fix {
 }
 
 const AUTH_TIMEOUT_MS = 3000;
+const CODEX_DISCOVERY_MAX_MS = 3000;
 const VERSION_PATTERN = /(\d+)\.(\d+)(?:\.(\d+))?/;
 const MAX_FIXES = 3;
 
@@ -107,10 +117,12 @@ function cliAuth(provider: TeamRoleProvider, probe: CliProbeResult): string {
 function modelOf(provider: TeamRoleProvider, cfg: PluginConfig): string {
   const specs = Object.values(cfg.team?.roleRouting ?? {}) as Array<TeamRoleAssignmentSpec | undefined>;
   const routed = specs.find((spec) => spec?.provider === provider && nonEmpty(spec.model) !== null);
+  // A tier name (HIGH, MEDIUM, LOW) is the model the worker runs with, so it is resolved here the way the stage router resolves it.
+  if (provider === 'codex' && routed) return resolveExternalModel('codex', routed.model, cfg);
   return nonEmpty(routed?.model) ?? resolveDefaultWorkerModel(provider, process.env, cfg.externalModels?.defaults) ?? '-';
 }
 
-function cliRow(provider: TeamRoleProvider, cfg: PluginConfig): { row: ProviderRow; fixes: Fix[] } {
+async function cliRow(provider: TeamRoleProvider, cfg: PluginConfig): Promise<{ row: ProviderRow; fixes: Fix[] }> {
   const probe = probeTeamCli(provider);
   const auth = cliAuth(provider, probe);
   const version = nonEmpty(probe.version) ?? '';
@@ -130,17 +142,39 @@ function cliRow(provider: TeamRoleProvider, cfg: PluginConfig): { row: ProviderR
     if (login && (auth === 'expired' || auth === 'none')) fixes.push({ rank: 0, text: login });
   }
 
+  const row: ProviderRow = {
+    provider,
+    kind: 'cli',
+    status,
+    auth,
+    model: modelOf(provider, cfg),
+    cost: cfg.team?.providerBilling?.[provider] ?? 'unknown',
+    version: version || '-',
+  };
+  if (provider === 'codex' && process.env.OMC_CODEX_DISCOVERY === '1') {
+    const timeoutMs = Math.min(codexDiscoveryTimeoutMs(), CODEX_DISCOVERY_MAX_MS);
+    row.modelListed = probe.found ? codexModelListed(await discoverCodexModels({ binary: probe.path, timeoutMs }), row.model) : null;
+  }
+  return { row, fixes };
+}
+
+// muse is an `omc ask` provider that /team does not route, so the table lists it beside the team providers.
+const ASK_ONLY_CLI_PROVIDERS = ['muse'];
+
+/** A row for an ask-only CLI. Only presence and version are probed, because its login and model sources are not known. */
+function askOnlyRow(name: string): { row: ProviderRow; fixes: Fix[] } {
+  const probe = probeCli(name);
   return {
     row: {
-      provider,
+      provider: name,
       kind: 'cli',
-      status,
-      auth,
-      model: modelOf(provider, cfg),
-      cost: cfg.team?.providerBilling?.[provider] ?? 'unknown',
-      version: version || '-',
+      status: probe.found ? 'ok' : 'missing',
+      auth: 'unknown',
+      model: '-',
+      cost: 'unknown',
+      version: nonEmpty(probe.version) ?? '-',
     },
-    fixes,
+    fixes: [],
   };
 }
 
@@ -256,12 +290,18 @@ export function rankFixes(fixes: Fix[]): string[] {
   return [...fixes].sort((a, b) => a.rank - b.rank).slice(0, MAX_FIXES).map((fix) => fix.text);
 }
 
+function listedNote(listed: boolean | null | undefined): string {
+  if (listed === undefined) return '';
+  if (listed === null) return ' (no list)';
+  return listed ? ' (listed)' : ' (not listed)';
+}
+
 function printTable(rows: ProviderRow[]): void {
   const cellsOf = (row: ProviderRow): string[] => [
     row.provider,
     row.status,
     row.gateway ? `${row.auth} (gateway ${row.gateway})` : row.auth,
-    row.model,
+    `${row.model}${listedNote(row.modelListed)}`,
     row.cost,
     row.version,
   ];
@@ -282,7 +322,11 @@ export async function doctorProvidersCommand(options: { json?: boolean }): Promi
     return 1;
   }
 
-  const cli = listKnownProviders().map((provider) => cliRow(provider as TeamRoleProvider, cfg));
+  // A custom provider named like an ask-only CLI already has its team row.
+  const cli = [
+    ...(await Promise.all(listKnownProviders().map((provider) => cliRow(provider as TeamRoleProvider, cfg)))),
+    ...ASK_ONLY_CLI_PROVIDERS.filter((name) => !isKnownProvider(name)).map(askOnlyRow),
+  ];
   const copilot = copilotRow();
   const jev = jevRow();
   const rows = [

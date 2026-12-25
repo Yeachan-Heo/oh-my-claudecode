@@ -8,8 +8,8 @@ import { parseChannelSourceList } from '../../mcp/channel-sources.js';
 import { channelOpsEnabled, ingressQueuePath } from '../../notifications/channel-state.js';
 import { probePlatforms, probesFailed, type PlatformProbes } from '../../notifications/channel-probe.js';
 import { openIngressQueue, type IngressState } from '../../notifications/ingress-queue.js';
-import { buildDaemonConfig, getReplyListenerStatus, logReplyListener } from '../../notifications/reply-listener.js';
-import type { StartupFailure } from '../../notifications/startup-failures.js';
+import { buildDaemonConfig, configuredPlatforms, getReplyListenerStatus, logReplyListener } from '../../notifications/reply-listener.js';
+import { startupVerdict, type StartupFailure, type StartupVerdict } from '../../notifications/startup-failures.js';
 import { probeLiveness, type LivenessDeps, type LivenessResult } from '../../notifications/daemon-liveness.js';
 import { sampleProcess } from '../../features/proc-sample.js';
 import { directoryEntries, type ContactKind } from '../../notifications/observed-contacts.js';
@@ -178,6 +178,7 @@ interface ChannelStatusReport {
   };
   queue: Record<IngressState, number>;
   startupFailures: StartupFailure[];
+  startupVerdict: StartupVerdict | 'unconfigured';
   partial: boolean;
   platforms: PlatformProbes;
   liveness: LivenessResult | null;
@@ -202,8 +203,12 @@ async function runStatus(options: StatusOptions): Promise<void> {
   const queue = openQueue();
   const queueCounts = queue.countByState();
   queue.close();
-  const config = options.probe ? await buildDaemonConfig() : null;
+  // Read without a probe too: only failures of configured platforms count toward the verdict. Nothing is sent here.
+  const config = await buildDaemonConfig();
   const startupFailures = daemon?.startupFailures ?? [];
+  // With no configured platform nothing was started, so the verdict is never ok.
+  const configured = config ? configuredPlatforms(config) : [];
+  const verdict = configured.length === 0 ? 'unconfigured' : startupVerdict(configured, startupFailures);
   const liveness =
     options.probe && daemon?.isRunning === true
       ? await probeLiveness(livenessDeps(), config?.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS)
@@ -219,8 +224,9 @@ async function runStatus(options: StatusOptions): Promise<void> {
     },
     queue: queueCounts,
     startupFailures,
-    partial: startupFailures.length > 0,
-    platforms: config ? await probePlatforms(config) : {},
+    startupVerdict: verdict,
+    partial: verdict === 'partial',
+    platforms: options.probe && config ? await probePlatforms(config) : {},
     liveness,
   };
   if (probesFailed(report.platforms) || liveness?.verdict === 'stalled') process.exitCode = 1;
@@ -231,8 +237,8 @@ async function runStatus(options: StatusOptions): Promise<void> {
   }
   console.log(`daemon: ${report.daemon.running ? 'running' : 'stopped'}, injected ${report.daemon.messagesInjected}, errors ${report.daemon.errors}`);
   console.log(`queue: pending ${report.queue.pending}, done ${report.queue.done}, dead ${report.queue.dead}`);
-  if (report.partial) {
-    console.log(`partial: ${report.startupFailures.map((failure) => failure.platform).join(', ')} refused at startup`);
+  if (report.startupFailures.length > 0) {
+    console.log(`${report.startupVerdict}: ${report.startupFailures.map((failure) => failure.platform).join(', ')} refused at startup`);
   }
   for (const [name, probe] of Object.entries(report.platforms)) {
     console.log(`${name}: ${probe?.ok ? 'ok' : `failed (${probe?.ok === false ? probe.reason : 'unknown'})`}`);

@@ -12,13 +12,14 @@ import { appendSavingsRows, savingsLogPath } from '../../scripts/lib/compress-sa
 import { ftsStoreUnavailableReason } from '../../scripts/lib/fts-store.mjs';
 import { openRegularFile, readRegularFile } from '../../scripts/lib/regular-file.mjs';
 import { loadSecretLiterals, maskStoredSecretsIn } from '../../scripts/lib/secret-literals.mjs';
-import { COMPRESS_MAX_INPUT_BYTES, compressToolOutput, indexOriginal, originalPath, storeOriginal } from '../../scripts/lib/tool-output-compress.mjs';
+import { compressToolOutput, indexOriginal, originalPath, storeOriginal } from '../../scripts/lib/tool-output-compress.mjs';
+import { COMPRESS_MAX_INPUT_BYTES } from '../../scripts/lib/tool-output-cut.mjs';
 import { REDACT_BUDGET_MS, redactToolResponse } from '../../scripts/lib/tool-output-redact.mjs';
 import { TOOL_CATEGORIES } from '../constants/index.js';
 import { parseDisabledGroups } from '../mcp/disable-tools.js';
 import { resolveSessionId } from '../lib/session-id.js';
-import { getOmcRoot, validateWorkingDirectory } from '../lib/worktree-paths.js';
-import { UNMASKABLE_REFUSAL } from './output-tools.js';
+import { validateWorkingDirectory } from '../lib/worktree-paths.js';
+import { indexStateRoot, UNMASKABLE_REFUSAL } from './output-tools.js';
 import { capToolText, frameUntrusted, resolveToolFile } from './tool-output.js';
 
 /** The longest reply of ctx_compress, in bytes: the cut text is capped so that the frame and the lines around it fit. */
@@ -62,11 +63,12 @@ const UNKNOWN_SESSION = 'unknown';
 // output_fetch is in the output category: OMC_DISABLE_TOOLS=output hides it, and then the reply does not name it.
 const outputFetchOn = (): boolean => !parseDisabledGroups(process.env.OMC_DISABLE_TOOLS).has(TOOL_CATEGORIES.OUTPUT);
 
-// The text of a project file. A relative path is read from the project root; the file must lie inside it. openRegularFile refuses a
+// The text of a project file. A relative path is read from the root of the session's project, else of the host's; the file must lie inside it. openRegularFile refuses a
 // FIFO, a device or a directory without waiting for a writer. The size is read from the open descriptor, and the bytes read are
 // checked too, so a file that grows after the check is refused.
-function readProjectFile(path: string): string {
-  const file = resolveToolFile(isAbsolute(path) ? path : join(validateWorkingDirectory(), path), { insideProject: true });
+function readProjectFile(path: string, sessionDirectory?: string): string {
+  const relative = sessionDirectory === undefined && !isAbsolute(path) ? join(validateWorkingDirectory(), path) : path;
+  const file = resolveToolFile(relative, { insideProject: true, workingDirectory: sessionDirectory });
   const tooLarge = new Error(`ctx_compress: ${path} is larger than 50 MiB`);
   const fd = openRegularFile(file);
   try {
@@ -80,8 +82,9 @@ function readProjectFile(path: string): string {
 }
 
 // Masks the text, cuts it, keeps the masked original in the output index and the state root, and writes the savings row.
-function compressText(label: string, raw: string): Reply {
-  const stateRoot = getOmcRoot(validateWorkingDirectory());
+function compressText(label: string, raw: string, sessionDirectory?: string): Reply {
+  // The state root output_fetch reads the originals from.
+  const stateRoot = indexStateRoot(sessionDirectory);
   const session = sessionOfCall() ?? UNKNOWN_SESSION;
 
   // Masking comes first, stored secret literals before the credential patterns: the reply and the stored original hold only
@@ -162,7 +165,7 @@ function capMiddle(text: string, maxBytes: number): string {
   return `${all.subarray(0, headEnd).toString('utf8')}\n[${tailStart - headEnd} bytes cut]\n${all.subarray(tailStart).toString('utf8')}`;
 }
 
-const ctxCompressTool = {
+const ctxCompressTool = (sessionDirectory?: string) => ({
   name: 'ctx_compress',
   description: 'Compress a project file (path) or a text (content). Returns the compressed text and a hash; with the output category on, output_fetch {sha: hash} reads the original back. A text the cut does not shrink enough is not returned.',
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -176,13 +179,13 @@ const ctxCompressTool = {
     }
     try {
       return path === undefined
-        ? compressText('content', content as string)
-        : compressText(path, readProjectFile(path));
+        ? compressText('content', content as string, sessionDirectory)
+        : compressText(path, readProjectFile(path, sessionDirectory), sessionDirectory);
     } catch (error) {
       return reply(errorText(error), true);
     }
   },
-};
+});
 
 type Totals = { compressions: number; before: number; after: number };
 
@@ -217,7 +220,7 @@ function summary(label: string, totals: Totals): string {
   return `${label}: compressions=${totals.compressions} before=${totals.before} B after=${totals.after} B savings_percent=${saved}`;
 }
 
-const ctxStatsTool = {
+const ctxStatsTool = (sessionDirectory?: string) => ({
   name: 'ctx_stats',
   description: 'Sums of ctx_compress: compressions and bytes before and after, for the session (default) or all sessions in the savings log (30 days). The session is OMC_SESSION_ID; without it the reply counts all sessions and says so.',
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -233,12 +236,15 @@ const ctxStatsTool = {
       : session === undefined ? 'ctx_stats scope=session (session unknown, so all sessions are counted)'
         : 'ctx_stats scope=session';
     try {
-      const rows = compressRows(getOmcRoot(validateWorkingDirectory())).filter((row) => session === undefined || row.session === session);
+      const rows = compressRows(indexStateRoot(sessionDirectory)).filter((row) => session === undefined || row.session === session);
       return reply(summary(label, totalsOf(rows)));
     } catch (error) {
       return reply(errorText(error), true);
     }
   },
-};
+});
 
-export { ctxCompressTool, ctxStatsTool };
+/** The compress tools bound to a session's directory, or to the host's project when none is given. */
+export function createCompressTools(sessionDirectory?: string) {
+  return [ctxCompressTool(sessionDirectory), ctxStatsTool(sessionDirectory)];
+}

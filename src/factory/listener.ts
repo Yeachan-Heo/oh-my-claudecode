@@ -9,15 +9,19 @@
  * routing pure function (T1 seam). v1 processes events serially.
  */
 
-import { createHmac, randomUUID, timingSafeEqual } from 'crypto';
+import { randomUUID } from 'crypto';
 import { createServer, type Server, type ServerResponse, type IncomingMessage } from 'http';
 import { appendFileSync, mkdirSync, writeFileSync, unlinkSync } from 'fs';
 import { join } from 'path';
 import { decideNextStage, type ChainDirective, type RouteTable } from '../hooks/session-end/routing.js';
+import { verifySignature } from '../lib/hmac-signature.js';
 import { acquireChainSlot, releaseChainSlot } from '../hooks/session-end/guardrails.js';
 import { AFK_INCLUDE_USER_SETTINGS_ENV, defaultSpawnFn, factoryLinkArgv, type SpawnContext, type SpawnNextTracker } from '../hooks/session-end/spawn-next.js';
 import { DEFAULT_STALL_THRESHOLD_MS, detectStalledLinks, flagStall } from './watchdog.js';
 import { getOmcRoot } from '../lib/worktree-paths.js';
+import { emitWatchEvent } from '../features/event-watch/emit.js';
+import { githubWebhookEvent } from '../features/event-watch/github.js';
+import type { WatchEvent } from '../features/event-watch/types.js';
 
 export const INTAKE_LABEL = 'intake';
 export const INTAKE_ROUTE_TABLE: RouteTable = { 'success:intake': { stage: 'intent', skill: 'intent' } };
@@ -38,14 +42,6 @@ export interface CheckRunEvent {
   action?: string;
   check_suite?: { conclusion?: string; head_branch?: string };
   repository?: { full_name?: string };
-}
-
-export function verifySignature(secret: string, rawBody: string, signatureHeader: string | undefined): boolean {
-  if (!signatureHeader?.startsWith('sha256=')) return false;
-  const provided = signatureHeader.slice('sha256='.length);
-  const expected = createHmac('sha256', secret).update(rawBody, 'utf8').digest('hex');
-  if (provided.length !== expected.length) return false;
-  return timingSafeEqual(Buffer.from(provided, 'utf8'), Buffer.from(expected, 'utf8'));
 }
 
 export type RouteOutcome =
@@ -128,6 +124,8 @@ export interface ListenerDeps {
   audit?: (record: Record<string, unknown>) => void;
   /** Test seam: overrides the one-shot stall check scheduling for spawned links. */
   scheduleStallCheck?: (session: string) => void;
+  /** Sink for event-watch events raised by verified GitHub deliveries; defaults to the real notification path. */
+  emitWatch?: (event: WatchEvent) => Promise<unknown>;
 }
 
 export interface EventResult {
@@ -374,6 +372,31 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, config: 
     : processEvent(event, config, deps);
   res.writeHead(result.status, { 'content-type': 'application/json' });
   res.end(JSON.stringify(result));
+  if (process.env.OMC_EVENT_WATCH === '1') {
+    // Answered first: a slow notification platform must not hold GitHub's delivery open.
+    void forwardWatchEvent(req.headers['x-github-event'], event, config, deps);
+  }
+}
+
+/**
+ * With OMC_EVENT_WATCH=1 a verified pull_request or workflow_run delivery for a
+ * whitelisted repository is also reported as an event-watch event. The event id
+ * matches the polling observer's, so the same change is sent once. Best-effort:
+ * a failure here never changes the answer to GitHub.
+ */
+async function forwardWatchEvent(
+  header: string | string[] | undefined,
+  body: unknown,
+  config: ListenerConfig,
+  deps: ListenerDeps,
+): Promise<void> {
+  const watched = githubWebhookEvent(Array.isArray(header) ? header[0] : header, body);
+  if (watched === null || !config.whitelist.includes(watched.projectName)) return;
+  try {
+    await (deps.emitWatch ?? ((event: WatchEvent) => emitWatchEvent(event)))(watched);
+  } catch {
+    // reporting failures are not the caller's problem
+  }
 }
 
 function hasCheckSuite(event: TrackerEvent | CheckRunEvent): event is CheckRunEvent {

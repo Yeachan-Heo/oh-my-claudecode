@@ -6,8 +6,10 @@
 import type { ReplyRoute } from "./types.js";
 import { platformAdapter } from "./platforms/registry.js";
 
-const ROUTE_PLATFORMS: readonly string[] = ["telegram", "discord-bot", "slack-bot"];
+const ROUTE_PLATFORMS: readonly string[] = ["telegram", "discord-bot", "slack-bot", "feishu"];
 const DEFAULT_HISTORY_LIMIT = 50;
+/** Lark groups keep fewer waiting messages: the injected context is short by design. */
+const DEFAULT_FEISHU_HISTORY_LIMIT = 8;
 const DEFAULT_MAX_INJECT_CHARS = 4000;
 
 /** One chat message as the listener sees it, after the platform specific parsing. */
@@ -24,7 +26,11 @@ export interface InboundMessage {
   text: string;
   /** The message replies to a message of this bot account; in a conversation this counts as a mention */
   replyToBot?: boolean;
-  /** The message names this bot account (a Telegram @username mention or text mention); this counts as a mention */
+  /** Feishu/Lark: the app that received the message; a route with an appId only takes messages of that app */
+  appId?: string;
+  /** The message comes from a group conversation, not a private one; the group persona prefixes the sender name */
+  group?: boolean;
+  /** The message names this bot account (a Telegram @username mention or text mention, or a Lark mention of the bot's open_id); this counts as a mention, a mention of anyone else does not */
   mentionsBot?: boolean;
   /** When the platform says the message was sent, in epoch milliseconds */
   sentAt?: number;
@@ -90,6 +96,13 @@ function parseRoute(entry: unknown, index: number): ReplyRoute {
   if (scope === "thread" && thread === undefined) {
     throw new Error(`${field}: scope "thread" needs a thread`);
   }
+  // The Lark reply path carries no thread id, so a thread route could never match: it is refused
+  if (platform === "feishu" && thread !== undefined) {
+    throw new Error(`${field}: a Lark route cannot name a thread (the Lark reply path has no thread id)`);
+  }
+
+  // A Lark route names its app: the same chat is read through one app only.
+  const appId = platform === "feishu" ? idString(entry.appId, `${field}.appId`) : undefined;
 
   // Every route needs a sender check: an empty allowFrom would open the chat to anyone who can write to it.
   const allowFrom = idList(entry.allowFrom, `${field}.allowFrom`);
@@ -117,8 +130,10 @@ function parseRoute(entry: unknown, index: number): ReplyRoute {
     throw new Error(`${field}: a slack-bot route with activation mention needs mentionPatterns`);
   }
 
+  const defaultHistoryLimit = platform === "feishu" ? DEFAULT_FEISHU_HISTORY_LIMIT : DEFAULT_HISTORY_LIMIT;
   return {
     platform,
+    ...(appId !== undefined ? { appId } : {}),
     chat: idString(entry.chat, `${field}.chat`),
     thread,
     target,
@@ -126,8 +141,9 @@ function parseRoute(entry: unknown, index: number): ReplyRoute {
     allowFrom,
     activation,
     mentionPatterns: mentionPatterns as string[],
-    historyLimit: positiveInt(entry.historyLimit, DEFAULT_HISTORY_LIMIT, `${field}.historyLimit`),
+    historyLimit: positiveInt(entry.historyLimit, defaultHistoryLimit, `${field}.historyLimit`),
     maxInjectChars: positiveInt(entry.maxInjectChars, DEFAULT_MAX_INJECT_CHARS, `${field}.maxInjectChars`),
+    visibleReplies: "auto",
   };
 }
 
@@ -138,7 +154,17 @@ function parseRoute(entry: unknown, index: number): ReplyRoute {
 export function parseReplyRoutes(raw: unknown): ReplyRoute[] {
   if (raw === undefined || raw === null) return [];
   if (!Array.isArray(raw)) throw new Error("notifications.reply.routes must be an array");
-  return raw.map((entry, index) => parseRoute(entry, index));
+  const routes = raw.map((entry, index) => parseRoute(entry, index));
+  const bindings = new Set<string>();
+  for (const route of routes) {
+    if (route.platform !== "feishu") continue;
+    const binding = `${route.appId}|${route.chat}`;
+    if (bindings.has(binding)) {
+      throw new Error("notifications.reply.routes: two routes for one Lark app and chat; keep one");
+    }
+    bindings.add(binding);
+  }
+  return routes;
 }
 
 /** Key of the conversation a message belongs to, for the scope of its route. */
@@ -171,6 +197,7 @@ export function resolveRoute(
 ): RouteMatch | null {
   for (const [index, route] of routes.entries()) {
     if (route.platform !== message.platform || route.chat !== message.chat) continue;
+    if (route.appId !== undefined && route.appId !== message.appId) continue;
     if (route.thread !== undefined && route.thread !== message.thread) continue;
     if (!route.allowFrom.includes(message.senderId)) continue;
 
@@ -209,14 +236,22 @@ interface PendingBatch {
 
 /**
  * Drops repeated messages and debounces the texts of one sender in one conversation. A text that starts with "/"
- * is a command: it is not debounced. Time comes from the injected clock, so tests drive it.
+ * is a command: it is not debounced, and with `slashKeepsOrder` the texts of its sender that still wait go out first.
+ * Time comes from the injected clock, so tests drive it.
  */
 export class InboundBatcher {
   private readonly seen = new Map<string, number>();
   private readonly pending = new Map<string, PendingBatch>();
   private readonly immediate: PendingBatch[] = [];
 
-  constructor(private readonly options: { debounceMs: number; now: () => number }) {}
+  constructor(
+    private readonly options: {
+      debounceMs: number;
+      now: () => number;
+      /** Whether a command keeps its place after the sender's earlier texts (named chat tasks on). */
+      slashKeepsOrder?: () => boolean;
+    },
+  ) {}
 
   /** Number of remembered message ids. */
   get dedupSize(): number {
@@ -225,17 +260,32 @@ export class InboundBatcher {
 
   /** Adds a routed message. Returns false when the message id was seen within the dedup window. */
   push(message: InboundMessage, match: RouteMatch): boolean {
+    if (!this.accept(message)) return false;
+    this.enqueue(message, match);
+    return true;
+  }
+
+  /** Records the message id. Returns false when the id was seen within the dedup window; the message is then a repeat. */
+  accept(message: InboundMessage): boolean {
+    return this.remember(`${message.platform}|${message.chat}|${message.thread ?? ""}|${message.messageId}`, this.options.now());
+  }
+
+  /** Queues a message that was accepted: a command at once, a text after its debounce. */
+  enqueue(message: InboundMessage, match: RouteMatch): void {
     const now = this.options.now();
-    if (!this.remember(`${message.platform}|${message.chat}|${message.thread ?? ""}|${message.messageId}`, now)) {
-      return false;
-    }
-
-    if (message.text.startsWith("/")) {
-      this.immediate.push({ match, messages: [message], dueAt: now });
-      return true;
-    }
-
     const key = `${match.key}|${message.senderId}`;
+    if (message.text.startsWith("/")) {
+      // A command runs after the texts this sender sent before it. Those texts are due now, so they reach the task
+      // that was selected when they were sent.
+      const waiting = this.options.slashKeepsOrder?.() ? this.pending.get(key) : undefined;
+      if (waiting) {
+        this.pending.delete(key);
+        this.immediate.push(waiting);
+      }
+      this.immediate.push({ match, messages: [message], dueAt: now });
+      return;
+    }
+
     const batch = this.pending.get(key);
     if (batch) {
       batch.match = match;
@@ -244,7 +294,6 @@ export class InboundBatcher {
     } else {
       this.pending.set(key, { match, messages: [message], dueAt: now + this.options.debounceMs });
     }
-    return true;
   }
 
   /** The batches that are due now: commands at once, texts once their debounce has passed. */

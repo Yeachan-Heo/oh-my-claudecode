@@ -7,9 +7,10 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildAllTools, buildListToolsResponse } from '../tool-registry.js';
-import { memTools } from '../../tools/mem-tools.js';
+import { createMemTools, memTools } from '../../tools/mem-tools.js';
 import { encodeProjectPath } from '../../utils/encode-project-path.js';
-import { resolveToWorktreeRoot, validateWorkingDirectory } from '../../lib/worktree-paths.js';
+import { getOmcRoot, resolveToWorktreeRoot, validateWorkingDirectory } from '../../lib/worktree-paths.js';
+import { closeEvents, eventsDbPath, insertObservation, insertSummary, memRowId, openEvents } from '../../../scripts/lib/observation-store.mjs';
 import { TOOL_CATEGORIES } from '../../constants/index.js';
 
 const MEM_NAMES = ['mem_search', 'mem_timeline', 'mem_get'];
@@ -19,12 +20,12 @@ let tempRoot: string;
 let savedClaudeConfigDir: string | undefined;
 let savedStateDir: string | undefined;
 
-function line(sessionId: string, timestamp: string, text: string): string {
-  return JSON.stringify({ type: 'user', sessionId, timestamp, cwd: PROJECT_ROOT, message: { role: 'user', content: text } });
+function line(sessionId: string, timestamp: string, text: string, cwd = PROJECT_ROOT): string {
+  return JSON.stringify({ type: 'user', sessionId, timestamp, cwd, message: { role: 'user', content: text } });
 }
 
-function callTool(name: string, args: Record<string, unknown>) {
-  const tool = memTools.find((candidate) => candidate.name === name)!;
+function callTool(name: string, args: Record<string, unknown>, tools = memTools) {
+  const tool = tools.find((candidate) => candidate.name === name)!;
   return tool.handler(args as never);
 }
 
@@ -118,6 +119,118 @@ describe('mem tool handlers', () => {
     expect((await callTool('mem_search', { query: 'x', limit: 21 })).isError).toBe(true);
     const ids = Array.from({ length: 11 }, (_, index) => `${index}`.padStart(10, '0'));
     expect((await callTool('mem_get', { ids })).isError).toBe(true);
+  });
+});
+
+describe('mem_search layer argument, on the events database that folders outside git share', () => {
+  let savedObservations: string | undefined;
+  let folder = '';
+  let tools: ReturnType<typeof createMemTools>;
+  let ownId = '';
+  let otherId = '';
+  const call = (name: string, args: Record<string, unknown>) => callTool(name, args, tools);
+
+  beforeAll(() => {
+    savedObservations = process.env.OMC_OBSERVATIONS;
+    process.env.OMC_OBSERVATIONS = '1';
+    // A folder outside git has no state directory of its own. sess-a has transcript rows of this folder; sess-other has none,
+    // so its observation belongs to another one.
+    folder = join(tempRoot, 'folder');
+    mkdirSync(folder);
+    tools = createMemTools(folder);
+    const dir = join(process.env.CLAUDE_CONFIG_DIR!, 'projects', encodeProjectPath(folder));
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'a-session.jsonl'), `${line('sess-a', '2026-12-01T10:00:00.000Z', 'start the pool', folder)}\n`);
+    const db = openEvents(getOmcRoot(folder))!;
+    try {
+      const own = insertObservation(db, 'sess-a', Date.parse('2026-12-01T10:00:03.000Z'), {
+        type: 'discovery', title: 'Pool timeout', narrative: 'postgres pool timed out',
+      });
+      const other = insertObservation(db, 'sess-other', Date.parse('2026-12-01T10:00:04.000Z'), {
+        type: 'discovery', title: 'Other project', narrative: 'quasar cache warmed',
+      });
+      ownId = memRowId('observation', eventsDbPath(getOmcRoot(folder)), own);
+      otherId = memRowId('observation', eventsDbPath(getOmcRoot(folder)), other);
+      insertSummary(db, 'sess-a', Date.parse('2026-12-01T10:00:05.000Z'), {
+        investigated: 'pool limits', learned: 'connections are capped', completed: 'done', notes: '',
+      });
+    } finally {
+      closeEvents(db);
+    }
+  });
+
+  afterAll(() => {
+    if (savedObservations === undefined) delete process.env.OMC_OBSERVATIONS;
+    else process.env.OMC_OBSERVATIONS = savedObservations;
+  });
+
+  it('finds an observation of this project with layer observation, and mem_get reads it', async () => {
+    const search = await call('mem_search', { query: 'postgres', layer: 'observation' });
+    expect(search.isError).toBeFalsy();
+    const id = firstId(search.content[0].text);
+    const entry = await call('mem_get', { ids: [id] });
+    expect(entry.content[0].text).toContain('postgres pool timed out');
+  });
+
+  it('finds the summary of this project with layer summary', async () => {
+    const search = await call('mem_search', { query: 'pool', layer: 'summary' });
+    expect(search.isError).toBeFalsy();
+    expect(search.content[0].text).toContain('investigated: pool limits');
+  });
+
+  it('returns no observation row without layer', async () => {
+    const search = await call('mem_search', { query: 'postgres' });
+    expect(search.content[0].text).not.toContain('postgres pool timed out');
+  });
+
+  it('does not return an observation of another project with layer observation', async () => {
+    const search = await call('mem_search', { query: 'quasar', layer: 'observation' });
+    expect(search.content[0].text).toContain('no rows match');
+    expect(search.content[0].text).not.toContain('Other project');
+  });
+
+  it('mem_get does not return an observation of another project by its id', async () => {
+    const entry = await call('mem_get', { ids: [otherId] });
+    expect(entry.content[0].text).toContain('not found in the current project');
+    expect(entry.content[0].text).not.toContain('quasar cache warmed');
+  });
+
+  it('mem_timeline does not return an observation of another project by its id', async () => {
+    const result = await call('mem_timeline', { id: otherId, before: 1, after: 1 });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).not.toContain('Other project');
+  });
+
+  it('mem_timeline leaves the observation of another project out of the neighbours of its own', async () => {
+    await call('mem_search', { query: 'postgres', layer: 'observation' });
+    const result = await call('mem_timeline', { id: ownId, before: 1, after: 1 });
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0].text).toContain('Pool timeout');
+    expect(result.content[0].text).not.toContain('Other project');
+  });
+
+  it('rejects a layer that is neither observation nor summary', async () => {
+    const result = await call('mem_search', { query: 'postgres', layer: 'transcript-000000000000' });
+    expect(result.isError).toBe(true);
+  });
+
+  it('finds its own observation behind more than 20 newer rows of other sessions', async () => {
+    const db = openEvents(getOmcRoot(folder))!;
+    try {
+      for (let i = 0; i < 25; i += 1) {
+        insertObservation(db, 'sess-other', Date.parse('2026-12-02T10:00:00.000Z') + i * 1000, {
+          type: 'discovery', title: `Other ${i}`, narrative: 'postgres postgres postgres pool timed out',
+        });
+      }
+    } finally {
+      closeEvents(db);
+    }
+    const search = await call('mem_search', { query: 'postgres', layer: 'observation' });
+    expect(search.isError).toBeFalsy();
+    expect(search.content[0].text).toContain('Pool timeout');
+    expect(search.content[0].text).not.toContain('Other ');
+    const entry = await call('mem_get', { ids: [firstId(search.content[0].text)] });
+    expect(entry.content[0].text).toContain('postgres pool timed out');
   });
 });
 

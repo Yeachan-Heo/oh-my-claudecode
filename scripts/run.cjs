@@ -1039,6 +1039,13 @@ function disableOmcPreCheck(targetPath, env = process.env) {
 }
 
 // post-tool-grep-context.mjs is off unless OMC_GREP_CONTEXT=1. Returns 0 to exit without starting it, or null to run it.
+// The Stop hook pr-watch-wake.mjs is registered for every Stop, and it reads OMC_PR_WATCH only after its own process starts.
+// With the switch off (anything but exactly 1) no child process is started for it.
+function prWatchWakePreCheck(targetPath, env = process.env) {
+  if (basename(targetPath) !== 'pr-watch-wake.mjs') return null;
+  return env.OMC_PR_WATCH === '1' ? null : 0;
+}
+
 // The hook is registered for every Bash and Grep call, so with the switch off no child process is started for it.
 function grepContextPreCheck(targetPath, env = process.env) {
   if (basename(targetPath) !== 'post-tool-grep-context.mjs') return null;
@@ -1051,6 +1058,31 @@ function grepContextPreCheck(targetPath, env = process.env) {
 function channelStreamPreCheck(targetPath, env = process.env) {
   if (basename(targetPath) !== 'channel-stream-hook.mjs') return null;
   return env.OMC_CHANNEL_STREAM ? null : 0;
+}
+
+// The memory hooks are registered on every prompt, compaction and stop. With their switch off they exit here, before
+// node starts the script: memory-recall.mjs runs for OMC_MEMORY_RECALL=on or shadow, memory-capture.mjs for OMC_MEMORY_CAPTURE=1,
+// memory-utility-posttool.mjs (after tool calls) for OMC_MEMORY_UTILITY=1.
+function memoryHookPreCheck(targetPath, env = process.env) {
+  const name = basename(targetPath);
+  if (name === 'memory-recall.mjs') {
+    const value = String(env.OMC_MEMORY_RECALL ?? '').trim().toLowerCase();
+    return value === 'on' || value === 'shadow' ? null : 0;
+  }
+  if (name === 'memory-capture.mjs') return env.OMC_MEMORY_CAPTURE === '1' ? null : 0;
+  if (name === 'memory-utility-posttool.mjs') return env.OMC_MEMORY_UTILITY === '1' ? null : 0;
+  return null;
+}
+
+// observation-capture.mjs and memory-bridge-pretool.mjs are off unless OMC_OBSERVATIONS=1; observation-capture.mjs also runs for
+// the remote spool (OMC_MEMORY_REMOTE_INGEST=1). They are registered for every tool call, so with the switches off run.cjs exits
+// here and starts no child for them. Returns 0 to exit, or null to run the hook.
+const OBSERVATION_HOOKS = new Set(['observation-capture.mjs', 'memory-bridge-pretool.mjs']);
+function observationsPreCheck(targetPath, env = process.env) {
+  const name = basename(targetPath);
+  if (!OBSERVATION_HOOKS.has(name)) return null;
+  if (name === 'observation-capture.mjs' && String(env.OMC_MEMORY_REMOTE_INGEST ?? '').trim() === '1') return null;
+  return String(env.OMC_OBSERVATIONS ?? '').trim() === '1' ? null : 0;
 }
 
 async function runWorker(targetPath, manifestHook, timeoutMs) {
@@ -1313,7 +1345,7 @@ if (require.main === module) {
     else process.exitCode = 0;
   } else if (!target) {
     process.exit(0);
-  } else if (disableOmcPreCheck(target) === 0 || grepContextPreCheck(target) === 0 || channelStreamPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0 || deliveryCheckPreCheck(target) === 0 || visionBridgePreCheck(target) === 0) {
+  } else if (disableOmcPreCheck(target) === 0 || grepContextPreCheck(target) === 0 || channelStreamPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0 || deliveryCheckPreCheck(target) === 0 || visionBridgePreCheck(target) === 0 || memoryHookPreCheck(target) === 0 || observationsPreCheck(target) === 0 || prWatchWakePreCheck(target) === 0) {
     process.exitCode = 0;
   } else {
     const resolution = resolveTarget(target);
@@ -1393,6 +1425,9 @@ module.exports = {
   accountsNoticePreCheck,
   deliveryCheckPreCheck,
   visionBridgePreCheck,
+  memoryHookPreCheck,
+  observationsPreCheck,
+  prWatchWakePreCheck,
   releaseGenericChild,
   isClosedDestinationError,
   DEFAULT_GENERIC_TIMEOUT_MS,
