@@ -3,7 +3,7 @@
  * out in its own worktree, so `git branch --list` marks it with "+".
  */
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -101,6 +101,20 @@ describe("check-improve-worktree.sh guards reset --hard in a self-improve worktr
     const r = guardedReset(repo, "owner_improve", first);
     expect(r.status).toBe(1);
     expect(r.stderr).toContain("not a registered");
+  });
+
+  it("refuses a registered worktree whose .git file is gone, even when the main checkout is on improve/x", () => {
+    const { repo, first } = makeRepo();
+    git(repo, "checkout", "-q", "-b", "improve/x");
+    const wt = join(repo, "worktrees", "owner_improve");
+    git(repo, "worktree", "add", "-q", wt, "-b", "improve/goal");
+    commitFile(wt, "g.txt", "x\n");
+    renameSync(join(wt, ".git"), join(root, `saved-git-${counter++}`));
+    const repoHead = git(repo, "rev-parse", "HEAD");
+    const r = guardedReset(repo, "owner_improve", first);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("no .git of its own");
+    expect(git(repo, "rev-parse", "HEAD")).toBe(repoHead);
   });
 
   it("accepts a registered improve worktree and resets only that worktree", () => {

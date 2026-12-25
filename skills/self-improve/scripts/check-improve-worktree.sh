@@ -69,6 +69,12 @@ if [ "$registered" -ne 1 ]; then
   refuse "$real is not a registered linked worktree of $repo"
 fi
 
+# Without its own .git file a worktree resolves to the enclosing repository, so the toplevel must be the worktree itself.
+top=$(git -C "$real" rev-parse --show-toplevel 2>/dev/null) || refuse "cannot read the toplevel of $real"
+if [ "$top" != "$real" ]; then
+  refuse "toplevel of $real is $top: the worktree has no .git of its own"
+fi
+
 repo_common=$(git_common_dir "$repo") || refuse "cannot read git common dir of $repo"
 wt_common=$(git_common_dir "$real") || refuse "cannot read git common dir of $real"
 if [ "$wt_common" != "$repo_common" ]; then
