@@ -637,9 +637,7 @@ const REFERENCE_META_PATTERNS = [
 // Reported speech quotes an instruction only when its verb ends the clause right before the command:
 // «Он говорит: запусти ralph», «Коллега сказал, что нужно запустить ralph». Other clauses are ordinary text.
 const REPORTED_SPEECH_QUOTE = /(?<![\p{L}\p{N}_])(?:говор(?:ит|ят)|сказал[аи]?|написал[аи]?|пишет|пишут|напишет|советует|советуют|посоветовали)(?:те)?(?:[ \t]*:|[ \t]*,[ \t]*что[ \t]+(?:нужно|надо))/iu;
-const REPORTED_SPEECH_BEFORE_COMMAND = new RegExp(REPORTED_SPEECH_QUOTE.source + '[ \\t]*$', 'iu');
-// The report's colon (or «что нужно») must be followed on the same line by a launch verb: the command itself.
-const REPORTED_SPEECH_COMMAND = new RegExp(REPORTED_SPEECH_QUOTE.source + '[ \\t]*[«"]?[ \\t]*(?:запус|включ|вруб|активир|используй|юзай|стартуй|начин|начни|подключ|давай)', 'iu');
+const REPORTED_SPEECH_BEFORE_COMMAND = new RegExp(REPORTED_SPEECH_QUOTE.source + '[ \\t]*(?:[«"“][ \\t]*)?(?:(?:пожалуйста|срочно|просто)[, \\t]+)?$', 'iu');
 const REFERENCE_EXPLANATION_PATTERNS = [
   // Korean section labels (conclusion, features, example, summary, pros, cons, explanation). Only the
   // whitespace of the label's own line is skipped: every earlier line break is its own start position.
@@ -929,7 +927,7 @@ function looksLikeReferenceContent(text) {
 }
 
 function classifyReferenceContent(text) {
-  const hasReferenceMeta = REFERENCE_META_PATTERNS.some((pattern) => pattern.test(text)) || REPORTED_SPEECH_COMMAND.test(text);
+  const hasReferenceMeta = REFERENCE_META_PATTERNS.some((pattern) => pattern.test(text));
   const hasExplanationShape = REFERENCE_EXPLANATION_PATTERNS.some((pattern) => pattern.test(text));
   const hasAnyModeMention = countDistinctModeReferences(text) >= 1;
   const hasMultipleModeMentions = countDistinctModeReferences(text) >= 2;

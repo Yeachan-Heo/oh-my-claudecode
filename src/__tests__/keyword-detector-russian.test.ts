@@ -593,7 +593,8 @@ const RU_BOUNDARY_CASES: [string, string[], string[]][] = [
   ['Они говорят: запусти ralph', [], []],
   ['Мне посоветовали: запусти ralph', [], []],
   ['Он напишет: запусти ralph', [], []],
-  ['Клиент говорит: запусти autopilot', [], []],
+  // Without a reference marker a reported «запусти autopilot» still starts the mode, as before this change.
+  ['Клиент говорит: запусти autopilot', ['AUTOPILOT'], ['AUTOPILOT']],
   ['ralplan the migration for the table where the app пишет events', ['RALPLAN'], ['RALPLAN']],
   ['Почини то, что сказал ревьюер, и включи autopilot', ['AUTOPILOT'], ['AUTOPILOT']],
   ['Клиент говорит, что всё сломано: запусти autopilot и почини', ['AUTOPILOT'], ['AUTOPILOT']],
@@ -612,6 +613,13 @@ const RU_BOUNDARY_CASES: [string, string[], string[]][] = [
   ['Ревьюер сказал: слишком сложно. ralph: упрости модуль', ['RALPLAN'], ['RALPH']],
   ['Компилятор пишет: undefined symbol. autopilot почини это', ['AUTOPILOT'], ['AUTOPILOT']],
   ['Клиент пишет: всё падает.\nralph fix the crash', ['RALPLAN'], ['RALPH']],
+  ['Пользователи пишут: запуск падает с ошибкой. autopilot почини это', ['AUTOPILOT'], ['AUTOPILOT']],
+  ['Лог пишет: подключение разорвано. ralph: почини переподключение', ['RALPLAN'], ['RALPH']],
+  ['Саппорт пишет: включил тёмную тему, и всё пропало. autopilot: исправь стили', ['AUTOPILOT'], ['AUTOPILOT']],
+  ['Клиент пишет: включается белый экран. autopilot почини это', ['AUTOPILOT'], ['AUTOPILOT']],
+  ['Тестировщик написал: начинает тормозить через час. autopilot найди причину', ['AUTOPILOT'], ['AUTOPILOT']],
+  ['Он говорит: пожалуйста, запусти ralph', [], []],
+  ['Он говорит: срочно запусти ralph', [], []],
   // A help header governs only its own verb phrase before the colon.
   ['Implement the ticket and summarize the changes as text:\nautopilot add rate limiting to the API', ['AUTOPILOT'], ['AUTOPILOT']],
   ['Read the ticket, then rewrite the placeholder text:\nautopilot fix the signup form', ['AUTOPILOT'], ['AUTOPILOT']],
