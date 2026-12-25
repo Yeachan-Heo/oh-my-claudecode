@@ -435,6 +435,42 @@ describe('omc launch keeps the session state written into the runtime config dir
     expect(readJson(join(profileDir, '.credentials.json')).claudeAiOauth.accessToken).toBe('base-token');
   });
 
+  function relaunchCredentialsAccessToken(baseCredentials: Record<string, unknown>, runtimeCredentials: Record<string, unknown>) {
+    const profileDir = makeProfileDir({ oauthAccount: { accountUuid: 'acc-1' } });
+    writeFileSync(join(profileDir, '.credentials.json'), JSON.stringify({ claudeAiOauth: baseCredentials }));
+    const runtimeDir = prepareOmcLaunchConfigDir(profileDir);
+    writeFileSync(join(runtimeDir, '.credentials.json'), JSON.stringify({ claudeAiOauth: runtimeCredentials }));
+    prepareOmcLaunchConfigDir(profileDir);
+    return readJson(join(profileDir, '.credentials.json')).claudeAiOauth.accessToken;
+  }
+
+  it('base credentials stay when the runtime token expires earlier for the same account', () => {
+    expect(
+      relaunchCredentialsAccessToken(
+        { accessToken: 'base-token', accountUuid: 'acc-1', expiresAt: 2 },
+        { accessToken: 'session-token', accountUuid: 'acc-1', expiresAt: 1 },
+      ),
+    ).toBe('base-token');
+  });
+
+  it('base credentials stay when the runtime token expires at the same time for the same account', () => {
+    expect(
+      relaunchCredentialsAccessToken(
+        { accessToken: 'base-token', accountUuid: 'acc-1', expiresAt: 2 },
+        { accessToken: 'session-token', accountUuid: 'acc-1', expiresAt: 2 },
+      ),
+    ).toBe('base-token');
+  });
+
+  it('base credentials stay when the runtime token belongs to another account', () => {
+    expect(
+      relaunchCredentialsAccessToken(
+        { accessToken: 'base-token', accountUuid: 'acc-1', expiresAt: 1 },
+        { accessToken: 'session-token', accountUuid: 'acc-2', expiresAt: 5 },
+      ),
+    ).toBe('base-token');
+  });
+
   it('an unknown top-level dir the session wrote to the runtime dir survives a relaunch in the base dir', () => {
     const profileDir = makeProfileDir({});
     const runtimeDir = prepareOmcLaunchConfigDir(profileDir);
