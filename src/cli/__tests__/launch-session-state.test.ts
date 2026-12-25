@@ -415,6 +415,7 @@ describe('omc launch keeps the session state written into the runtime config dir
     const profileDir = makeProfileDir({});
     const runtimeDir = prepareOmcLaunchConfigDir(profileDir);
     const credentials = JSON.stringify({ claudeAiOauth: { accessToken: 'session-token', expiresAt: 1 } });
+    rmSync(join(runtimeDir, '.credentials.json'), { force: true });
     writeFileSync(join(runtimeDir, '.credentials.json'), credentials);
 
     const rebuiltDir = prepareOmcLaunchConfigDir(profileDir);
@@ -428,6 +429,7 @@ describe('omc launch keeps the session state written into the runtime config dir
     const profileDir = makeProfileDir({});
     writeFileSync(join(profileDir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'base-token', expiresAt: 1 } }));
     const runtimeDir = prepareOmcLaunchConfigDir(profileDir);
+    rmSync(join(runtimeDir, '.credentials.json'), { force: true });
     writeFileSync(join(runtimeDir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'session-token', expiresAt: 1 } }));
 
     prepareOmcLaunchConfigDir(profileDir);
@@ -439,6 +441,7 @@ describe('omc launch keeps the session state written into the runtime config dir
     const profileDir = makeProfileDir({ oauthAccount: { accountUuid: 'acc-1' } });
     writeFileSync(join(profileDir, '.credentials.json'), JSON.stringify({ claudeAiOauth: baseCredentials }));
     const runtimeDir = prepareOmcLaunchConfigDir(profileDir);
+    rmSync(join(runtimeDir, '.credentials.json'), { force: true });
     writeFileSync(join(runtimeDir, '.credentials.json'), JSON.stringify({ claudeAiOauth: runtimeCredentials }));
     prepareOmcLaunchConfigDir(profileDir);
     return readJson(join(profileDir, '.credentials.json')).claudeAiOauth.accessToken;
