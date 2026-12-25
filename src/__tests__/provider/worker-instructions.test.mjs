@@ -416,6 +416,36 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     const r = read(home, { home });
     expect(r.entries.map((e) => e.text).join('\n')).toContain('MARKER-CFG-SHARED-wi15l');
   });
+  it('(WI-15n) a home directory without a .git naming the config directory through a link: its CLAUDE.md import of the config directory is carried, with or without a .git in HOME', () => {
+    for (const withGit of [true, false]) {
+      const home = join(tmp.dir, `home${++counter}`);
+      const cfg = join(tmp.dir, `cfg${counter}`);
+      mkdirSync(home, { recursive: true });
+      mkdirSync(cfg, { recursive: true });
+      if (withGit) mkdirSync(join(home, '.git'), { recursive: true });
+      writeFileSync(join(cfg, 'priv.md'), 'MARKER-PRIV-wi15n\n');
+      writeFileSync(join(cfg, 'AGENTS.md'), 'MARKER-AGENTS-wi15n\n');
+      writeFileSync(join(home, 'CLAUDE.md'), 'MARKER-RULES-wi15n\n@~/.claude/priv.md\n');
+      symlinkSync(cfg, join(home, '.claude'));
+      const r = read(home, { home });
+      const text = r.entries.map((e) => e.text).join('\n');
+      expect(text).toContain('MARKER-RULES-wi15n');
+      expect(text).toContain('MARKER-AGENTS-wi15n');
+      expect(text).toContain('MARKER-PRIV-wi15n');
+    }
+  });
+  it('(WI-15o) a link of a file deeper in the config directory to a file outside it is refused, as before', () => {
+    const cfg = join(tmp.dir, `cfg${++counter}`);
+    const outside = join(tmp.dir, `outside${counter}`);
+    const cwd = join(cfg, 'pl', 'x', 'sub');
+    mkdirSync(cwd, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    writeFileSync(join(outside, 'SECRET.md'), 'MARKER-SECRET-wi15o\n');
+    symlinkSync(join(outside, 'SECRET.md'), join(cfg, 'pl', 'x', 'AGENTS.md'));
+    const r = read(cwd, { home: join(tmp.dir, `home${counter}`), configDir: cfg });
+    expect(r.entries.map((e) => e.text).join('\n')).not.toContain('MARKER-SECRET-wi15o');
+    expect(r.warnings.filter((w) => w.includes('not carried')).length).toBeGreaterThan(0);
+  });
   it('(WI-15m) a repository whose .claude is a link to the config directory: its AGENTS.md is the repository\'s, so the link out of it is refused', () => {
     const repo = join(tmp.dir, `repo${++counter}`);
     const cfg = join(tmp.dir, `cfg${counter}`);

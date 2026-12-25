@@ -758,7 +758,9 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, readRules
     let d;
     try { d = realpathSync(dir); } catch { d = resolve(dir); }
     if (pathWithin(d, configReal) && !inRepo(d)) return 'user';
-    return above && !inRepo(d) ? 'machine' : 'repo';
+    // The home directory is the machine's unless a repository holds it: its own CLAUDE.md is the user's rules, so an import
+    // of the config directory from it is the machine's and not the repository's (a cwd = HOME with the config directory outside).
+    return (above || d === homeReal) && !inRepo(d) ? 'machine' : 'repo';
   };
   // The owner of an import target: a target that lies in the repository (by its path or by its real path) is a file of
   // the repository whoever names it; any other target keeps the owner of the file that names it.
@@ -851,7 +853,9 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, readRules
       // This refusal does not mark the target as seen: a reference to the same target from inside the area is
       // judged on its own, like the Read-rule refusals above.
       if (chain && above) {
-        if (origin !== 'user' && !withinArea(real, [chainDir])) { warnings.push(`instruction file ${file} not carried: it lies outside the directory the link sits in (${chainDir}); skipped; move the file into that directory or inline its text`); continue; }
+        // Only a file directly in the config directory (by its name, see configNamed) is the user's for this check;
+        // a file deeper in the config directory keeps the link refusal.
+        if (dirname(file) !== configNamed && !withinArea(real, [chainDir])) { warnings.push(`instruction file ${file} not carried: it lies outside the directory the link sits in (${chainDir}); skipped; move the file into that directory or inline its text`); continue; }
       } else if (!withinArea(real, area2)) { warnings.push(`instruction file ${file} not carried: it lies outside the task working directory and the config directory; skipped; move or copy the file into the working directory or inline its text`); seen.add(real); continue; }
       // From here the file is settled for this run: every later reference to the same resolved path is
       // skipped without reopening it (one warning per path, one open per path), also when the budget
