@@ -703,6 +703,19 @@ function danglingLinkTarget(path: string): string | null {
   return resolve(dirname(path), readlinkSync(path));
 }
 
+// A top-level link in the old runtime dir is recreated in the base dir when the base has no entry there. The link keeps
+// its target, resolved from the old dir so a relative link still points at the same place. A base entry is never replaced.
+function recreateTopLink(sourcePath: string, basePath: string, unmovedLinks: string[]): void {
+  if (lstatOrNull(basePath)) return;
+  const linkTarget = resolve(dirname(sourcePath), readlinkSync(sourcePath));
+  try {
+    const isDirectory = statSync(sourcePath, { throwIfNoEntry: false })?.isDirectory() ?? false;
+    symlinkSync(linkTarget, basePath, isDirectory ? 'dir' : 'file');
+  } catch (error) {
+    if (!isEnoent(error)) unmovedLinks.push(sourcePath);
+  }
+}
+
 // Whether a runtime session entry holds anything to move: a file with a non-blank line, or a dir with an entry.
 function hasSessionData(sourcePath: string, kind: 'file' | 'dir'): boolean {
   if (kind === 'file') return readFileSync(sourcePath, 'utf-8').trim() !== '';
@@ -720,14 +733,23 @@ function migrateSessionData(runtimeConfigDir: string, baseConfigDir: string): st
     try {
       const sourcePath = join(fromDir, name);
       const sourceStat = lstatOrNull(sourcePath);
-      if (!sourceStat || sourceStat.isSymbolicLink()) continue;
+      if (!sourceStat) continue;
       const basePath = join(baseConfigDir, name);
+      if (sourceStat.isSymbolicLink()) {
+        recreateTopLink(sourcePath, basePath, unmovedLinks);
+        continue;
+      }
       const linkTarget = danglingLinkTarget(basePath);
       // Stops before the swap, so the runtime dir and its session data stay where they are.
       if (linkTarget !== null && hasSessionData(sourcePath, kind)) {
         throw new Error(`Cannot move session data from ${sourcePath}: ${basePath} links to ${linkTarget}, which does not exist. Nothing was deleted; fix or remove the link and start again.`);
       }
       const targetPath = kind === 'dir' ? linkedSessionDir(basePath) : basePath;
+      // A dir cannot be merged into a base entry that is not a dir. Stops before the swap, like the dangling-link guard.
+      const targetStat = lstatOrNull(targetPath);
+      if (sourceStat.isDirectory() && targetStat && !targetStat.isDirectory() && hasSessionData(sourcePath, 'dir')) {
+        throw new Error(`Cannot move session data from ${sourcePath}: ${targetPath} exists and is not a directory. Nothing was deleted; fix or remove the entry and start again.`);
+      }
       if (kind === 'file' && lstatOrNull(targetPath)) appendMissingLines(sourcePath, targetPath);
       else copyMissingEntry(sourcePath, sourceStat, targetPath, unmovedLinks);
     } catch (error) {
@@ -1815,8 +1837,10 @@ function tmuxEnvironmentNamesToUnset(): string[] {
     const canonicalName = canonicalTmuxEnvironmentName(name);
     if (canonicalName) names.add(canonicalName);
   }
+  // The Windows launch sets NoDefaultCurrentDirectoryInExePath itself before the unsets run; unsetting it here would clear that guard.
   return [...names].filter((name) => (
     !TMUX_ENV_NEVER_UNSET.has(normalizeTmuxEnvironmentName(name))
+    && normalizeTmuxEnvironmentName(name) !== 'NODEFAULTCURRENTDIRECTORYINEXEPATH'
     && getProcessEnvironmentValue(name) === undefined
   ));
 }

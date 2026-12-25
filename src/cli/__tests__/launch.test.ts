@@ -611,7 +611,10 @@ describe('runClaude outside-tmux — mouse scrolling (issue #890)', () => {
 
     runClaude('/tmp', [], 'sid');
 
-    const tmuxCalls = vi.mocked(tmuxExec).mock.calls.map(([args]) => args);
+    // show-environment queries are matched by their arguments; the session flow is what this test pins.
+    const tmuxCalls = vi.mocked(tmuxExec).mock.calls
+      .map(([args]) => args)
+      .filter((args) => args[0] !== 'show-environment');
     expect(tmuxCalls.map((args) => args[0])).toEqual([
       'new-session',
       'set-option',
@@ -636,7 +639,9 @@ describe('runClaude outside-tmux — mouse scrolling (issue #890)', () => {
 
     runClaude('/tmp', ['--dangerously-skip-permissions'], 'sid');
 
-    expect(vi.mocked(tmuxExec).mock.calls).toHaveLength(1);
+    const sessionCalls = vi.mocked(tmuxExec).mock.calls.filter(([args]) => args[0] !== 'show-environment');
+    expect(sessionCalls).toHaveLength(1);
+    expect(sessionCalls[0][0][0]).toBe('new-session');
     expect(vi.mocked(execFileSync).mock.calls.find(([cmd, args]) => cmd === 'claude' && (args as string[])[0] === '--dangerously-skip-permissions')).toBeDefined();
   });
 
@@ -2438,7 +2443,7 @@ describe('buildEnvExportPrefix', () => {
     process.env.TEST_VAR_A = 'aaa';
     process.env.TEST_VAR_B = 'bbb';
     const result = buildEnvExportPrefix(['TEST_VAR_A', 'TEST_VAR_B', 'TEST_VAR_C']);
-    expect(result).toBe("export TEST_VAR_A='aaa'; export TEST_VAR_B='bbb'; ");
+    expect(result).toBe("export TEST_VAR_A='aaa'; export TEST_VAR_B='bbb'; unset TEST_VAR_C; ");
   });
 
   it('skips unset vars and only exports defined ones', () => {
