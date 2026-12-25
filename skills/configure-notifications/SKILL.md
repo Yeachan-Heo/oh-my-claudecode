@@ -973,7 +973,7 @@ If replies from Telegram, Discord or Slack do not reach the session:
 - Read the listener log `reply-listener.log` in the OMC state directory.
 - Check the listener with `OMC_CHANNELS_OPS=1 omc channel status --probe`. The `channel` commands are hidden until `OMC_CHANNELS_OPS=1` is set.
 
-No line at session start means the listener is already running or no reply is configured.
+No line at session start does not prove the listener is running: it can mean the listener was already running, no reply is configured, or the daemon stopped after it started. Check the status with the command above and read `reply-listener.log` before assuming replies work.
 
 ## Webhook
 

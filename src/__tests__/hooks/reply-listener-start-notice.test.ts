@@ -16,12 +16,13 @@ export async function buildDaemonConfig() {
 }
 export function startReplyListener() {
   if (process.env.REPLY_STUB_THROW === '1') throw new Error('spawn failed token=ghp_' + 'a'.repeat(30));
-  return process.env.REPLY_STUB_OK === '1'
-    ? { success: true, message: 'ok' }
-    : { success: false, message: 'tmux not available and no Herdr context found' };
+  if (process.env.REPLY_STUB_OK === '1') return { success: true, message: 'ok' };
+  if (process.env.REPLY_STUB_ERROR) return { success: false, message: 'Failed to start daemon', error: process.env.REPLY_STUB_ERROR };
+  return { success: false, message: 'tmux not available and no Herdr context found' };
 }
 `;
-const REDACT_STUB = `export function redactTokens(s) { return s.replace(/ghp_\\w+/g, '[masked]'); }\n`;
+// Same masking as the GitHub token rule in src/notifications/redact.ts: the prefix stays, the rest is replaced by ****.
+const REDACT_STUB = `export function redactTokens(s) { return s.replace(/\\b(ghp_)[A-Za-z0-9]+/g, '$1****'); }\n`;
 
 function sessionStartSystemMessage(env: Record<string, string>): string {
   const home = mkdtempSync(join(tmpdir(), 'omc-reply-notice-'));
@@ -57,8 +58,24 @@ describe('reply listener start notice at session start (session-start.mjs)', () 
 
   it('names the reason, masked, when starting the reply listener throws', () => {
     const message = sessionStartSystemMessage({ REPLY_STUB_THROW: '1' });
-    expect(message).toContain(`${NOTICE}spawn failed token=[masked]${TAIL}`);
-    expect(message).not.toContain('ghp_');
+    expect(message).toContain(`${NOTICE}spawn failed token=ghp_****${TAIL}`);
+    expect(message).not.toContain('a'.repeat(30));
+  });
+
+  it('adds the error of a failed start to the message reason', () => {
+    expect(sessionStartSystemMessage({ REPLY_STUB_ERROR: 'spawn EACCES' })).toContain(
+      `${NOTICE}Failed to start daemon: spawn EACCES${TAIL}`,
+    );
+  });
+
+  it('masks a token that straddles the 200-character limit before cutting the reason', () => {
+    // The reason is "Failed to start daemon: " (24 characters) plus the error. The token starts at character 194 of the
+    // reason and its body runs past 200, so a cut before the masking would leak it.
+    const body = 'ZkQ7'.repeat(9);
+    const message = sessionStartSystemMessage({ REPLY_STUB_ERROR: `${'e'.repeat(169)} ghp_${body}` });
+    // Masked first, then cut at 200: the cut keeps the prefix and two stars, never the token body.
+    expect(message).toContain(`${NOTICE}Failed to start daemon: ${'e'.repeat(169)} ghp_**${TAIL}`);
+    expect(message).not.toContain('ZkQ7');
   });
 
   it('stays silent when no reply is configured', () => {

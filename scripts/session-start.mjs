@@ -3028,11 +3028,11 @@ ${framed}
           const { startReplyListener, buildDaemonConfig } = await import(pathToFileURL(join(pluginRoot, 'dist', 'notifications', 'reply-listener.js')).href);
           const replyConfig = await buildDaemonConfig();
           if (replyConfig) {
-            // A configured reply needs a visible reason when the listener does not start (no tmux or Herdr, daemon did not come up).
+            // A configured reply needs a visible reason when the listener does not start (no tmux or Herdr, the process could not be created).
             let startFailure = null;
             try {
               const started = startReplyListener(replyConfig);
-              if (started?.success === false) startFailure = started.message;
+              if (started?.success === false) startFailure = [started.message, started.error].filter(Boolean).join(': ');
             } catch (err) {
               startFailure = err instanceof Error ? err.message : String(err);
             }
