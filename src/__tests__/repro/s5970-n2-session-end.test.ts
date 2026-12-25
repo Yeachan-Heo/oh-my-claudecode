@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   mutateSessionEndJob,
   prepareCoreManifest,
   readSessionEndJob,
+  sessionEndJobsDirectory,
   sealCoreManifest,
   sealWikiManifest,
 } from '../../hooks/session-end/cleanup-manifest.js';
@@ -41,6 +42,13 @@ describe('session-end manifest: resumed session', () => {
       job.phase = 'complete';
       job.owner = null;
     })).not.toBeNull();
+
+    // SessionStart of the resumed session records a start after the job was created; the new end starts a new round only with it.
+    const startedDir = join(sessionEndJobsDirectory(directory), '..', 'sessions', sessionId);
+    mkdirSync(startedDir, { recursive: true });
+    writeFileSync(join(startedDir, 'session-started.json'), JSON.stringify({
+      started_at: new Date(Date.parse(first.createdAt) + 1_000).toISOString(),
+    }));
 
     // Resume with the same id, then a second end prepares the manifest again.
     const second = prepareCoreManifest(directory, sessionId, { transcriptPath: '/tmp/s5970-transcript' });
