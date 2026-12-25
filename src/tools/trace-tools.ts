@@ -59,8 +59,6 @@ function formatEventType(event: string): string {
     file_touch: 'FILE',
     intervention: 'INTERVENE',
     error: 'ERROR',
-    hook_fire: 'HOOK',
-    hook_result: 'HOOK',
     keyword_detected: 'KEYWORD',
     skill_activated: 'SKILL',
     skill_invoked: 'SKILL',
@@ -110,17 +108,6 @@ function formatTimelineEvent(event: ReplayEvent): string {
     case 'error':
       detail = `[${event.agent}] ${event.reason || 'unknown error'}`;
       break;
-    case 'hook_fire':
-      detail = `${event.hook} fired (${event.hook_event})`;
-      break;
-    case 'hook_result': {
-      detail = `${event.hook} result`;
-      const hookParts: string[] = [];
-      if (event.duration_ms) hookParts.push(`${event.duration_ms}ms`);
-      if (event.context_injected) hookParts.push(`context: ${event.context_length || '?'}B`);
-      if (hookParts.length) detail += ` (${hookParts.join(', ')})`;
-      break;
-    }
     case 'keyword_detected':
       detail = `"${event.keyword}" detected`;
       break;
@@ -143,7 +130,7 @@ function formatTimelineEvent(event: ReplayEvent): string {
   return `${time}  ${type} ${detail}`;
 }
 
-type FilterType = 'all' | 'hooks' | 'skills' | 'agents' | 'keywords' | 'tools' | 'modes' | 'errors';
+type FilterType = 'all' | 'skills' | 'agents' | 'keywords' | 'tools' | 'modes' | 'errors';
 
 /**
  * Filter events by category
@@ -153,7 +140,6 @@ function filterEvents(events: ReplayEvent[], filter: FilterType): ReplayEvent[] 
 
   const filterMap: Record<FilterType, string[]> = {
     all: [],
-    hooks: ['hook_fire', 'hook_result'],
     skills: ['skill_activated', 'skill_invoked'],
     agents: ['agent_start', 'agent_stop'],
     keywords: ['keyword_detected'],
@@ -226,15 +212,15 @@ function buildExecutionFlow(events: ReplayEvent[]): string[] {
 
 export const traceTimelineTool: ToolDefinition<{
   sessionId: z.ZodOptional<z.ZodString>;
-  filter: z.ZodOptional<z.ZodEnum<['all', 'hooks', 'skills', 'agents', 'keywords', 'tools', 'modes', 'errors']>>;
+  filter: z.ZodOptional<z.ZodEnum<['all', 'skills', 'agents', 'keywords', 'tools', 'modes', 'errors']>>;
   last: z.ZodOptional<z.ZodNumber>;
   workingDirectory: z.ZodOptional<z.ZodString>;
 }> = {
   name: 'trace_timeline',
-  description: 'Show chronological agent flow trace timeline. Displays hooks, keywords, skills, agents, and tools in time order. Use filter to show specific event types.',
+  description: 'Show chronological agent flow trace timeline. Displays keywords, skills, agents, modes, and tool errors in time order. Use filter to show specific event types.',
   schema: {
     sessionId: z.string().optional().describe('Session ID (auto-detects latest if omitted)'),
-    filter: z.enum(['all', 'hooks', 'skills', 'agents', 'keywords', 'tools', 'modes', 'errors']).optional().describe('Filter to show specific event types (default: all)'),
+    filter: z.enum(['all', 'skills', 'agents', 'keywords', 'tools', 'modes', 'errors']).optional().describe('Filter to show specific event types (default: all)'),
     last: z.number().optional().describe('Limit to last N events'),
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
   },
@@ -392,13 +378,6 @@ export const traceSummaryTool: ToolDefinition<{
         for (const skill of summary.skills_activated) {
           lines.push(`- ${skill}`);
         }
-        lines.push('');
-      }
-
-      // Hook stats
-      if (summary.hooks_fired) {
-        lines.push(`### Hooks`);
-        lines.push(`- **Hooks fired:** ${summary.hooks_fired}`);
         lines.push('');
       }
 

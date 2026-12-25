@@ -116,7 +116,6 @@ export interface ReplaySummary {
   bottlenecks: Array<{ tool: string; agent: string; avg_ms: number }>;
   timeline_range: { start: number; end: number };
   files_touched: string[];
-  hooks_fired?: number;
   keywords_detected?: string[];
   skills_activated?: string[];
   skills_invoked?: string[];
@@ -549,10 +548,6 @@ export function getReplaySummary(directory: string, sessionId: string): ReplaySu
         toolErrors.total++;
         if (event.error_class) toolErrors.by_class[event.error_class] = (toolErrors.by_class[event.error_class] ?? 0) + 1;
         if (event.tool) toolErrors.by_tool[event.tool] = (toolErrors.by_tool[event.tool] ?? 0) + 1;
-        break;
-      case 'hook_fire':
-        if (!summary.hooks_fired) summary.hooks_fired = 0;
-        summary.hooks_fired++;
         break;
       case 'keyword_detected':
         if (!summary.keywords_detected) summary.keywords_detected = [];

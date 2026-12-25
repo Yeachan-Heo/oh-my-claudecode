@@ -8,6 +8,7 @@ This guide covers migrations from v4.x onward. Find your current version below.
 
 ## Table of Contents
 
+- [Hook Recording Functions Deprecated](#hook-recording-functions-deprecated)
 - [v5.9.0: Deprecated APIs](#v590-deprecated-apis)
 - [v5.9.0: Team Bridge Exports Removed from `oh-my-claude-sisyphus/team`](#v590-team-bridge-exports-removed-from-oh-my-claude-sisyphusteam)
 - [v5.9.0: Host Load Gate Threshold Values](#v590-host-load-gate-threshold-values)
@@ -25,6 +26,14 @@ This guide covers migrations from v4.x onward. Find your current version below.
 - [v5.9.0: Team State Root Is the Repository Root](#v590-team-state-root-is-the-repository-root)
 
 ---
+
+## Hook Recording Functions Deprecated
+
+`recordHookFire` and `recordHookResult` (`src/hooks/subagent-tracker/flow-tracer.ts`, exported from `src/hooks/index.ts`) are marked `@deprecated`. No code in OMC calls them, so they are not a source of hook data. They are removed in the next major release. Replacement: none.
+
+The `trace_timeline` and `trace_summary` tools no longer have a `hooks` filter and no longer print a hook count. To check whether hooks ran, use `/debug` in Claude Code (or start it with `--debug`). After a hook crash, set `OMC_CRASH_LOG=1` and read the crash journal with `omc crash`.
+
+The replay summary no longer has the `hooks_fired` field.
 
 ## v5.9.0: Deprecated APIs
 
