@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { mkdtempSync, rmSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -49,5 +49,18 @@ describe('claimSessionSummarySpawn', () => {
     expect(claimSessionSummarySpawn(stateDir, 'sess-b')).toBe(true);
     expect(claimSessionSummarySpawn(stateDir, 'sess-a')).toBe(false);
     expect(claimSessionSummarySpawn(stateDir, 'sess-b')).toBe(false);
+  });
+
+  it('refuses a claim while a fresh stamp is truncated, so a write cut short does not start a second child', () => {
+    writeFileSync(join(stateDir, 'session-summary-spawn-sess-a.json'), '{"at":16');
+    expect(claimSessionSummarySpawn(stateDir, 'sess-a')).toBe(false);
+  });
+
+  it('allows a claim when a truncated stamp is older than the window by its mtime', () => {
+    const stamp = join(stateDir, 'session-summary-spawn-sess-a.json');
+    writeFileSync(stamp, '{"at":16');
+    const old = new Date(Date.now() - WINDOW_MS - 1_000);
+    utimesSync(stamp, old, old);
+    expect(claimSessionSummarySpawn(stateDir, 'sess-a')).toBe(true);
   });
 });

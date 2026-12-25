@@ -182,12 +182,13 @@ describe('omc profile export drops secrets from hook commands', () => {
     const secret = 'HOOK-SECRET-REPORT-VALUE';
     const command = `SLACK_WEBHOOK_URL=https://hooks.example/services/${secret} ./notify.sh`;
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    let printed = '';
     try {
       await exportSettings(hookSettings(command));
+      printed = log.mock.calls.map((args) => args.join(' ')).join('\n');
     } finally {
       log.mockRestore();
     }
-    const printed = log.mock.calls.map((args) => args.join(' ')).join('\n');
     expect(printed).toContain('hook PreToolUse matcher Bash');
     expect(printed).not.toContain(secret);
   });

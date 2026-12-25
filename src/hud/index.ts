@@ -20,6 +20,8 @@ import {
 } from "./stdin.js";
 import { parseTranscript } from "./transcript.js";
 import { lockPathFor, withFileLockSync } from "../lib/file-lock.js";
+import { atomicWriteJsonSync } from "../lib/atomic-write.js";
+import { statSync as statSpawnStamp } from "fs";
 import { isProcessAlive } from "../platform/index.js";
 import { hudTodos } from "../lib/task-list-read.js";
 import {
@@ -185,12 +187,22 @@ function sessionSummarySpawnStamp(stateDir: string, sessionId: string): string {
   return join(stateDir, `session-summary-spawn-${sessionId}.json`);
 }
 
+/**
+ * Reads the spawn stamp. A stamp that exists but cannot be parsed (a write cut short) counts as a claim made at its
+ * mtime, so a concurrent HUD process does not spawn a second child while the stamp is inside the window.
+ */
 function readSessionSummarySpawnStamp(stamp: string): { at: number; pid: number } | null {
   try {
-    const parsed = JSON.parse(readFileSync(stamp, "utf-8")) as { at?: unknown; pid?: unknown };
-    return typeof parsed.at === "number" && typeof parsed.pid === "number"
-      ? { at: parsed.at, pid: parsed.pid }
-      : null;
+    const raw = readFileSync(stamp, "utf-8");
+    try {
+      const parsed = JSON.parse(raw) as { at?: unknown; pid?: unknown };
+      if (typeof parsed.at === "number" && typeof parsed.pid === "number") {
+        return { at: parsed.at, pid: parsed.pid };
+      }
+    } catch {
+      // Unparseable: fall through to the mtime below.
+    }
+    return { at: statSpawnStamp(stamp).mtimeMs, pid: 0 };
   } catch {
     return null;
   }
@@ -214,7 +226,7 @@ export function claimSessionSummarySpawn(stateDir: string, sessionId: string): b
         if (prev && (Date.now() - prev.at < SESSION_SUMMARY_SPAWN_WINDOW_MS || pidBlocks)) {
           return false;
         }
-        writeFileSync(stamp, JSON.stringify({ at: Date.now(), pid: 0 }), { mode: 0o600 });
+        atomicWriteJsonSync(stamp, { at: Date.now(), pid: 0 });
         return true;
       },
       { timeoutMs: 1000 },
@@ -226,7 +238,16 @@ export function claimSessionSummarySpawn(stateDir: string, sessionId: string): b
 
 /** Records the spawned child's PID in the stamp, so a later HUD process sees that the summary is still running. */
 function recordSessionSummaryPid(stateDir: string, sessionId: string, pid: number | undefined): void {
-  writeFileSync(sessionSummarySpawnStamp(stateDir, sessionId), JSON.stringify({ at: Date.now(), pid: pid ?? 0 }), { mode: 0o600 });
+  const stamp = sessionSummarySpawnStamp(stateDir, sessionId);
+  try {
+    withFileLockSync(
+      lockPathFor(stamp),
+      () => atomicWriteJsonSync(stamp, { at: Date.now(), pid: pid ?? 0 }),
+      { timeoutMs: 1000 },
+    );
+  } catch {
+    // Best effort: the claim stamp still blocks new spawns for the window.
+  }
 }
 
 /**
