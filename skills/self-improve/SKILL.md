@@ -259,9 +259,9 @@ SKILL.md does this directly (not delegated):
    a. **No-regression check**: candidate score must improve or hold even vs `best_score`, respecting `benchmark_direction` (`higher_is_better`: score >= best_score; `lower_is_better`: score <= best_score). Then seal check from the orchestrator's cwd, not the executor: `validate.sh --worktree <exp-wt> --base {base_sha} --settings <settings>`, `git -C <exp-wt> diff --name-status -M {base_sha}`, `git -C <exp-wt> status --porcelain --untracked-files=all`; any sealed path rejects the candidate.
    b. **Merge** via `oh-my-claudecode:git-master` in `{improve_wt}`, after `pre_merge_sha=$(git -C {improve_wt} rev-parse HEAD)` (saved in `iteration_state.json` first): `git -C {improve_wt} merge experiment/{session_id}_round_{n}_executor_{id} --no-ff -m "Iteration {n}: {hypothesis} (score: {before} → {after})"`
    c. **Re-benchmark** in `{improve_wt}` on merged state to confirm improvement
-   d. If re-benchmark **confirms** improvement: **accept winner**, break loop
-   e. If re-benchmark shows **regression**: **revert merge** via `git -C {improve_wt} reset --hard {pre_merge_sha}`, continue to next candidate
-   f. If merge **conflicts**: `git -C {improve_wt} merge --abort`, continue to next candidate
+   d. If re-benchmark **confirms** improvement: **accept winner**, set `pre_merge_sha: null`, break loop
+   e. If re-benchmark shows **regression**: **revert merge** via `git -C {improve_wt} reset --hard {pre_merge_sha}`, set `pre_merge_sha: null`, continue to next candidate
+   f. If merge **conflicts**: `git -C {improve_wt} merge --abort`, set `pre_merge_sha: null`, continue to next candidate
 5. If a winner was accepted AND `auto_push` is `true` in settings: **Push** improvement branch: `git -C {repo_path} push origin improve/{goal_slug}` (non-blocking).
    If `auto_push` is `false` (default): skip push.
 6. **Archive** all non-winner branches via git-master: tag + delete

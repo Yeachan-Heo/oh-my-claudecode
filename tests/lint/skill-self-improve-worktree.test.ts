@@ -30,6 +30,7 @@ describe("self-improve worktree, merge and trust doc-lint", () => {
     expect(SKILL).toContain("pre_merge_sha=$(git -C {improve_wt} rev-parse HEAD)");
     expect(SKILL).toContain("git -C {improve_wt} merge --abort");
     expect(SKILL).toContain("base_sha=$(git -C {repo_path} rev-parse improve/{goal_slug})");
+    expect(SKILL.split("set `pre_merge_sha: null`").length - 1).toBe(3);
   });
 
   it(`${SKILL_PATH}: names worktrees and experiment branches with the session id`, () => {
