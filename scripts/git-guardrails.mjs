@@ -1697,7 +1697,8 @@ function destructiveCommandTargets(command, cwd) {
     const fedCommands = new Set();
     for (const text of fedTexts(command, parsed.tokens)) {
       activeBudget.remaining -= text.length;
-      if (activeBudget.remaining < 0) oversized = true;
+      // A text an echo or printf writes past PRINTED_LIMIT (OVERSIZED) cannot be read: it is refused like an oversized command, not run as a script.
+      if (activeBudget.remaining < 0 || text.includes(OVERSIZED)) oversized = true;
       else {
         const fed = shellCommands(text);
         for (const fedCommand of fed) fedCommands.add(fedCommand);
