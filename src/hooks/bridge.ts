@@ -42,7 +42,6 @@ import {
 import { SESSION_END_MODE_STATE_FILES } from "../lib/mode-names.js";
 import { formatOmcCliInvocation } from "../utils/omc-cli-rendering.js";
 import { decodedWordValue, tokenizeBash, walkParts, type Part, type Token } from "../../scripts/lib/shell-parse.mjs";
-import { createSwallowedErrorLogger } from "../lib/swallowed-error.js";
 import { dispatchNotificationInBackground } from "./background-notifications.js";
 import { readCanonicalTeamStateCandidate } from "./team-canonical-state.js";
 
@@ -136,6 +135,7 @@ import type { StopContext } from "./todo-continuation/index.js";
 // Security: wrap untrusted file content to prevent prompt injection
 import { wrapUntrustedFileContent } from "../agents/prompt-helpers.js";
 import { isOffRecordEgress, offRecordMarkedSync } from "../../scripts/lib/off-record-gate.mjs";
+import { wakeOpenClawForHook } from "../openclaw/hook-wake.js";
 import { setJudgmentSessionId } from "./jev/resolver.js";
 import {
   isHookShadowEnabled,
@@ -2696,20 +2696,7 @@ export const _notify = {
  * never blocks hooks or surfaces errors.
  */
 export const _openclaw = {
-  wake: (
-    event: import("../openclaw/types.js").OpenClawHookEvent,
-    context: import("../openclaw/types.js").OpenClawContext,
-  ) => {
-    if (process.env.OMC_OPENCLAW !== "1") return;
-    // An off-record session sends nothing to the gateway, whatever the event (OMC_OFF_RECORD=1 and the session is switched off).
-    if (isOffRecordEgress({ sessionId: context.sessionId })) return;
-    const logOpenClawWakeFailure = createSwallowedErrorLogger(
-      `hooks.bridge openclaw wake failed for ${event}`,
-    );
-    import("../openclaw/index.js")
-      .then(({ wakeOpenClaw }) => wakeOpenClaw(event, context).catch(logOpenClawWakeFailure))
-      .catch(logOpenClawWakeFailure);
-  },
+  wake: wakeOpenClawForHook,
 };
 
 /**
