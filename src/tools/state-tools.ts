@@ -795,16 +795,26 @@ function clearSessionOwnedStateCandidates(
   );
 }
 
+// Compares project roots by their real location, so a symlinked project_path names the directory it points at.
+function canonicalProjectRoot(path: string): string {
+  const resolved = resolve(path);
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
 // A ralph state of this session can live under another project root: the converged copy under ~/.omc names that root in
 // project_path. isStateCandidateForProject hides such a copy from this root, so the roots are read from the same-session
 // copies before that filter applies.
 function collectRalphSessionProjectRoots(sessionCopies: StateFileDiscovery[], root: string): string[] {
-  const current = resolve(root);
+  const current = canonicalProjectRoot(root);
   const roots = new Set<string>();
   for (const copy of sessionCopies) {
     const projectPath = copy.state.project_path;
     if (typeof projectPath !== 'string' || projectPath.trim().length === 0) continue;
-    const projectRoot = resolve(projectPath);
+    const projectRoot = canonicalProjectRoot(projectPath);
     if (projectRoot === current) continue;
     if (probeGitTopLevel(projectRoot).status !== 'ok') continue;
     roots.add(projectRoot);
@@ -823,7 +833,7 @@ function clearRalphSessionStateInProjectRoots(
   for (const projectRoot of projectRoots) {
     const copies = discoverStatePaths(getConvergedStateCandidates('ralph', projectRoot, sessionId), 'ralph')
       .filter((copy) => getStateSessionOwner(copy.state) === sessionId &&
-        typeof copy.state.project_path === 'string' && resolve(copy.state.project_path) === projectRoot);
+        typeof copy.state.project_path === 'string' && canonicalProjectRoot(copy.state.project_path) === projectRoot);
     if (copies.length === 0) continue;
     const signalSource = copies.find((copy) => copy.path === getSessionStatePath('ralph', projectRoot, sessionId)) ?? copies[0];
     try { writeSessionCancelSignal(projectRoot, sessionId, 'ralph', signalSource); } catch { /* clearing still proceeds */ }

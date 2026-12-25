@@ -2964,6 +2964,27 @@ describe('state-tools', () => {
       expect(existsSync(foreignSessionStatePath)).toBe(true);
     });
 
+    it('matches a symlinked project_path to the project it points at', async () => {
+      const sessionId = 'ralph-cross-root-symlink';
+      const projectRoot = join(TEST_DIR, 'ralph-real-project');
+      const linkRoot = join(TEST_DIR, 'ralph-link-project');
+      mkdirSync(projectRoot, { recursive: true });
+      execFileSync('git', ['init', '--quiet'], { cwd: projectRoot, stdio: 'pipe' });
+      symlinkSync(projectRoot, linkRoot);
+      const homeStatePath = join(TEST_DIR, '.omc', 'state', 'sessions', sessionId, 'ralph-state.json');
+      const projectStatePath = join(projectRoot, '.omc', 'state', 'sessions', sessionId, 'ralph-state.json');
+      mkdirSync(dirname(homeStatePath), { recursive: true });
+      mkdirSync(dirname(projectStatePath), { recursive: true });
+      writeFileSync(homeStatePath, JSON.stringify({ active: true, session_id: sessionId, project_path: linkRoot }, null, 2));
+      writeFileSync(projectStatePath, JSON.stringify({ active: true, session_id: sessionId, project_path: projectRoot }, null, 2));
+
+      const result = await stateClearTool.handler({ mode: 'ralph', session_id: sessionId, workingDirectory: TEST_DIR });
+
+      expect(result.isError, JSON.stringify(result)).toBeUndefined();
+      expect(existsSync(projectStatePath)).toBe(false);
+      expect(existsSync(homeStatePath)).toBe(false);
+    });
+
     it('records the project root on a ralph state written without project_path', async () => {
       const sessionId = 'ralph-project-path-stamp';
       const written = await stateWriteTool.handler({ mode: 'ralph', active: true, session_id: sessionId, workingDirectory: TEST_DIR });
