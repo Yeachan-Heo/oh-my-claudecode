@@ -24,8 +24,6 @@ const ALL_SHADOW = [
   'model-routing',
   'context-pruning',
   'ralph-verdict',
-  'task-size',
-  'slop-warning',
   'simplifier-trigger',
   'content-rule-judge',
 ];
@@ -94,11 +92,11 @@ describe('OMC_JEV_PROFILE with the key and with OMC_JEV', () => {
   });
 
   it('an OMC_JEV entry turns one profile point off', () => {
-    expect(statesOf({ OMC_JEV_PROFILE: 'all-shadow', OMC_JEV: 'slop-warning:off' })['slop-warning']).toBe('off');
+    expect(statesOf({ OMC_JEV_PROFILE: 'all-shadow', OMC_JEV: 'simplifier-trigger:off' })['simplifier-trigger']).toBe('off');
   });
 
   it('an OMC_JEV entry makes one profile point active', () => {
-    expect(statesOf({ OMC_JEV_PROFILE: 'all-shadow', OMC_JEV: 'task-size:active' })['task-size']).toBe('active');
+    expect(statesOf({ OMC_JEV_PROFILE: 'all-shadow', OMC_JEV: 'context-pruning:active' })['context-pruning']).toBe('active');
   });
 
   it('all:active makes every profile point active, but no named-only point', () => {

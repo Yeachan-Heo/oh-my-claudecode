@@ -77,10 +77,10 @@ async function readLog(): Promise<string> {
 describe('resolver non-blocking active wait', () => {
   it('non-blocking point in active mode waits for Jev answer', async () => {
     process.env.TYPESAFE_API_KEY = 'test-key';
-    process.env.OMC_JEV = 'task-size:active';
+    process.env.OMC_JEV = 'model-routing:active';
     const { fetchFn } = captureFetch(() => jevOk({ choice: 'large' }));
     
-    const result = await recordJudgment<any>('task-size', {
+    const result = await recordJudgment<any>('model-routing', {
       state: { prompt: 'test', source: 'test' },
       twin: () => ({ size: 'small', reason: 'heuristic', wordCount: 10, hasEscapeHatch: false }),
       mapAnswer: (answer) => ({
@@ -104,11 +104,11 @@ describe('resolver non-blocking active wait', () => {
 
   it('non-blocking active with timeout falls back to twin', async () => {
     process.env.TYPESAFE_API_KEY = 'test-key';
-    process.env.OMC_JEV = 'task-size:active';
+    process.env.OMC_JEV = 'model-routing:active';
     process.env.OMC_JEV_TIMEOUT_MS = '20';
     const fetchFn = (async () => new Promise<Response>(() => {})) as unknown as typeof fetch;
     
-    const result = await recordJudgment<any>('task-size', {
+    const result = await recordJudgment<any>('model-routing', {
       state: { prompt: 'test', source: 'test' },
       twin: () => ({ size: 'small', reason: 'heuristic', wordCount: 10, hasEscapeHatch: false }),
       mapAnswer: (answer) => ({
@@ -128,37 +128,6 @@ describe('resolver non-blocking active wait', () => {
 });
 
 describe('active mode integration', () => {
-  it('task-size: active mode uses Jev choice over the heuristic', async () => {
-    process.env.TYPESAFE_API_KEY = 'test-key';
-    process.env.OMC_JEV = 'task-size:active';
-    const { fetchFn } = captureFetch(() => jevOk({ choice: 'large' }));
-    
-    const result = await recordJudgment<any>('task-size', {
-      state: { prompt: 'a small prompt', source: 'test' },
-      twin: () => ({ size: 'small', reason: 'heuristic', wordCount: 10, hasEscapeHatch: false }),
-      mapHeuristic: (result, questionSet) => result.size,
-      mapAnswer: (answer) => ({
-        size: (answer.choice as string | undefined)?.toLowerCase() ?? 'medium',
-        reason: 'jev-active',
-        wordCount: 0,
-        hasEscapeHatch: false,
-      }),
-      fetchFn,
-    });
-    
-    // Active mode: Jev's 'large' choice should override the 'small' heuristic
-    expect(result.mode).toBe('active');
-    expect(result.source).toBe('jev');
-    expect(result.answer.size).toBe('large');
-    expect(result.answer.reason).toBe('jev-active');
-    
-    // Log preserves heuristic for comparison
-    const line = JSON.parse(await readLog());
-    expect(line.mode).toBe('active');
-    expect(line.heuristic).toBe('small');
-    expect(line.jev.choice).toBe('large');
-  });
-
   it('retired intent keeps the heuristic without sending even with explicit activation', async () => {
     process.env.TYPESAFE_API_KEY = 'test-key';
     process.env.OMC_JEV = 'intent:active';
@@ -222,11 +191,11 @@ describe('active mode integration', () => {
 
   it('active mode with degrade: timeout falls back to heuristic', async () => {
     process.env.TYPESAFE_API_KEY = 'test-key';
-    process.env.OMC_JEV = 'task-size:active';
+    process.env.OMC_JEV = 'model-routing:active';
     process.env.OMC_JEV_TIMEOUT_MS = '20';
     const fetchFn = (async () => new Promise<Response>(() => {})) as unknown as typeof fetch;
     
-    const result = await recordJudgment<any>('task-size', {
+    const result = await recordJudgment<any>('model-routing', {
       state: { prompt: 'test', source: 'test' },
       twin: () => ({ size: 'small', reason: 'heuristic', wordCount: 10, hasEscapeHatch: false }),
       mapAnswer: (answer) => ({

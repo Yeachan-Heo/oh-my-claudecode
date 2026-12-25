@@ -106,13 +106,13 @@ describe('isLoopbackJevEndpoint', () => {
 });
 
 describe('the key rule in the configuration', () => {
-  const env = (values: Record<string, string>) => ({ OMC_JEV: 'task-size:active', OMC_JEV_LOG_DIR: 'jev-log-unused', ...values });
+  const env = (values: Record<string, string>) => ({ OMC_JEV: 'context-pruning:active', OMC_JEV_LOG_DIR: 'jev-log-unused', ...values });
 
   it('a literal loopback endpoint enables Jev and its points without a key', () => {
     const config = parseJevConfig(env({ OMC_JEV_ENDPOINT: LOOPBACK }));
     expect(config.apiKey).toBeNull();
     expect(isJevEnabled(config)).toBe(true);
-    expect(pointState('task-size', config)).toBe('active');
+    expect(pointState('context-pruning', config)).toBe('active');
   });
 
   it('localhost and the default endpoint keep the key rule: off without a key', () => {

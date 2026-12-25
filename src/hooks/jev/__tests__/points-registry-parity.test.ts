@@ -213,11 +213,9 @@ describe('TypeScript runtime parity', () => {
       'model-routing',
       'context-pruning',
       'ralph-verdict',
-      'task-size',
-      'slop-warning',
       'simplifier-trigger',
     ];
-    expect(points).toHaveLength(8);
+    expect(points).toHaveLength(6);
     let compared = 0;
     for (const point of points) {
       const sets = tsQuestionSets(point);
@@ -225,7 +223,7 @@ describe('TypeScript runtime parity', () => {
       expect(JEV_POINTS[point].blocking, point).toBe(JUDGMENT_POINTS[point].blocking);
       compared += sets.length;
     }
-    expect(compared).toBe(9); // loop-continuation declares two question sets, the other seven declare one
+    expect(compared).toBe(7); // loop-continuation declares two question sets, the other five declare one
   });
 
   it('matches the excerpt defaults and the shared constants of the TS config and client', () => {
@@ -236,19 +234,14 @@ describe('TypeScript runtime parity', () => {
 
 describe('script-side parity (the scripts bind these constants to the registry)', () => {
   // The intent point has no script sender any more (retired, #5039): its registry question set is not compared.
-  const keywordDetector = extractDeclarations('scripts/keyword-detector.mjs', ['TASK_SIZE_QUESTIONS']);
   const persistentMode = extractDeclarations('scripts/persistent-mode.mjs', ['LOOP_CONTINUATION_NOUL_QUESTIONS']);
   const postToolVerifier = extractDeclarations('scripts/post-tool-verifier.mjs', ['CONTEXT_PRUNING_QUESTIONS']);
   const codeSimplifier = extractDeclarations('scripts/code-simplifier.mjs', ['SIMPLIFIER_TRIGGER_QUESTIONS']);
   const jevDelegation = extractDeclarations('scripts/lib/jev-delegation.mjs', ['DELEGATION_QUESTIONS']);
 
   it('matches the question constants of every script sender', () => {
-    expect(scriptVariant('task-size').questionSets[0]).toEqual(keywordDetector.TASK_SIZE_QUESTIONS);
     expect(scriptVariant('loop-continuation').questionSets).toHaveLength(1);
     expect(scriptVariant('loop-continuation').questionSets[0]).toEqual(persistentMode.LOOP_CONTINUATION_NOUL_QUESTIONS);
-    expect(scriptVariant('slop-warning').questionSets[0]).toEqual(
-      extractDeclarations('scripts/pre-tool-enforcer.mjs', ['SLOP_WARNING_QUESTIONS']).SLOP_WARNING_QUESTIONS,
-    );
     expect(scriptVariant('context-pruning').questionSets[0]).toEqual(postToolVerifier.CONTEXT_PRUNING_QUESTIONS);
     expect(scriptVariant('simplifier-trigger').questionSets[0]).toEqual(codeSimplifier.SIMPLIFIER_TRIGGER_QUESTIONS);
     expect(scriptVariant('delegation').questionSets[0]).toEqual(jevDelegation.DELEGATION_QUESTIONS);

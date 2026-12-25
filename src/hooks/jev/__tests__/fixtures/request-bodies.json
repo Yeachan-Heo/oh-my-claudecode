@@ -1,24 +1,6 @@
 {
   "schema": 1,
   "pairs": {
-    "ts/task-size": {
-      "state": {
-        "prompt": "Fix the flaky login test and report why it failed.",
-        "source": "user-prompt-submit"
-      },
-      "questions": {
-        "task-size": {
-          "type": "choice",
-          "instructions": "What size is this task — how much orchestration does it warrant?",
-          "criteria": {
-            "small": "Single-file or few-line change; run directly without heavy modes",
-            "medium": "Multi-file but single-area change; standard delegation",
-            "large": "Multi-area or architectural change; heavy orchestration (ralph/autopilot/team) is warranted"
-          }
-        }
-      },
-      "model": "jev-latest"
-    },
     "ts/model-routing": {
       "state": {
         "tool_name": "Task",
@@ -95,27 +77,6 @@
       },
       "model": "jev-latest"
     },
-    "ts/slop-warning": {
-      "state": {
-        "tool_name": "Write",
-        "tool_input": {
-          "file_path": "src/a.ts",
-          "content": "return null; // fallback for now"
-        },
-        "source": "pre-tool-enforcer"
-      },
-      "questions": {
-        "slop_advisory": {
-          "type": "noul",
-          "instructions": "Does this tool input contain fallback/workaround language worth an advisory warning?",
-          "criteria": {
-            "true": "Contains fallback/workaround phrasing outside doc or self-referential context",
-            "false": "No advisory-worthy language"
-          }
-        }
-      },
-      "model": "jev-latest"
-    },
     "ts/simplifier-trigger": {
       "state": {
         "cwd": "/home/u/proj",
@@ -180,24 +141,6 @@
       },
       "model": "jev-latest"
     },
-    "script/task-size": {
-      "state": {
-        "prompt": "Fix the flaky login test and report why it failed.",
-        "source": "user-prompt-submit"
-      },
-      "questions": {
-        "task-size": {
-          "type": "choice",
-          "instructions": "What size is this task — how much orchestration does it warrant?",
-          "criteria": {
-            "small": "Single-file or few-line change; run directly without heavy modes",
-            "medium": "Multi-file but single-area change; standard delegation",
-            "large": "Multi-area or architectural change; heavy orchestration (ralph/autopilot/team) is warranted"
-          }
-        }
-      },
-      "model": "jev-latest"
-    },
     "script/loop-continuation": {
       "state": {
         "mode_name": "ralph",
@@ -240,26 +183,6 @@
             "Aging",
             "Stale — prune candidate"
           ]
-        }
-      },
-      "model": "jev-latest"
-    },
-    "script/slop-warning": {
-      "state": {
-        "toolName": "Write",
-        "toolInput": {
-          "file_path": "src/a.ts",
-          "content": "return null; // fallback for now"
-        }
-      },
-      "questions": {
-        "slop_advisory": {
-          "type": "noul",
-          "instructions": "Does this tool input contain fallback/workaround language worth an advisory warning?",
-          "criteria": {
-            "true": "Contains fallback/workaround phrasing outside doc or self-referential context",
-            "false": "No advisory-worthy language"
-          }
         }
       },
       "model": "jev-latest"
