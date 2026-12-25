@@ -1960,6 +1960,7 @@ function resolveBestPluginSyncSource(targetRoots: string[], targetVersion: strin
   const errors: string[] = [];
   let bestScore = -1;
   let bestOrder = Number.POSITIVE_INFINITY;
+  let bestSameVersion = false;
 
   for (const [order, candidate] of candidates.entries()) {
     const normalizedCandidate = normalizePath(candidate);
@@ -1981,19 +1982,21 @@ function resolveBestPluginSyncSource(targetRoots: string[], targetVersion: strin
       continue;
     }
 
-    if (readPluginPayloadVersion(candidate) !== targetVersion) {
-      continue;
-    }
-
+    // A source of the repaired root's own version wins; a complete source of another version is used only when none exists.
+    const sameVersion = readPluginPayloadVersion(candidate) === targetVersion;
     const score = countPluginSyncPayloadEntries(candidate);
     if (score === 0) {
       continue;
     }
 
-    if (score > bestScore || (score === bestScore && order < bestOrder)) {
+    const better = sameVersion !== bestSameVersion
+      ? sameVersion
+      : score > bestScore || (score === bestScore && order < bestOrder);
+    if (better) {
       bestRoot = candidate;
       bestScore = score;
       bestOrder = order;
+      bestSameVersion = sameVersion;
     }
   }
 
@@ -2219,7 +2222,7 @@ export function syncInstalledPluginPayload(): {
     return { synced: false, errors: [], sourceRoot: null, targetRoots };
   }
 
-  // A repaired root takes files only from a source of its own version.
+  // A repaired root takes files from a source of its own version when one exists, otherwise from any complete source.
   const repairVersions = new Set(repairRoots.map(readPluginPayloadVersion));
   const [repairVersion] = repairVersions;
   if (repairVersions.size !== 1 || repairVersion === null) {
