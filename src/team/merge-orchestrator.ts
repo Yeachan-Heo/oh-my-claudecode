@@ -647,13 +647,18 @@ export async function startMergeOrchestrator(
     });
   }
 
+  // Workers whose refusal was already logged; the warning is printed once per worker, not per cycle.
+  const refusedWorkers = new Set<string>();
   async function processWorker(entry: WorkerEntry, deadline?: number): Promise<PendingReason | undefined> {
     return mutex(async () => {
       if (!canProcess(entry, deadline)) return 'drain-timeout';
       // The worker can rewrite its .git file; host git in its worktree would then read a foreign repository's config and hooks.
       const foreign = untrustedWorktreeGit(config.repoRoot, entry.workerWorktreePath);
       if (foreign) {
-        console.warn(`[team] git refused for ${entry.workerName}: ${entry.workerWorktreePath}/.git names ${foreign}, not ${config.repoRoot}`);
+        if (!refusedWorkers.has(entry.workerName)) {
+          refusedWorkers.add(entry.workerName);
+          console.warn(`[team] git refused for ${entry.workerName}: ${entry.workerWorktreePath}/.git names ${foreign}, not ${config.repoRoot}`);
+        }
         return 'worker-base-unknown';
       }
       const draining = deadline !== undefined;

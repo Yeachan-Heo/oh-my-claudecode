@@ -38,7 +38,7 @@ function mkWorktree(): string {
   return dir;
 }
 
-/** A worktree whose .git is a file naming no existing registration, so host git is not refused there. */
+/** A worktree whose .git is a file naming no existing registration. The real untrustedWorktreeGit refuses it; this suite passes only because it mocks that check. */
 function mkPollerWorktree(): string {
   const dir = mkdtempSync(join(tmpdir(), 'omc-cadence-test-'));
   writeFileSync(join(dir, '.git'), 'gitdir: /nonexistent/omc-cadence-test\n');

@@ -240,18 +240,36 @@ export function foreignWorktreeRegistration(gitRoot: string, wtPath: string): st
 /**
  * Refusal reason for running host git inside the worker worktree at wtPath, or undefined when git may run there.
  * The worker controls its `.git`, so git runs there only when `.git` is a regular file whose `gitdir:` pointer names a
- * registration of repoRoot. A missing `.git`, a directory, a symlink (including a dangling one) or a pointer to another
- * repository or to a vanished registration is refused and returns the offending path.
+ * registration of repoRoot that names this file back. A missing `.git`, a directory, a symlink (including a dangling one) or a pointer to another
+ * repository or to a vanished registration, to the main `.git` or to a registration that does not name this file back is refused and returns the offending path.
  */
 export function untrustedWorktreeGit(repoRoot: string, wtPath: string): string | undefined {
   const dotGit = join(wtPath, '.git');
   const entry = lstatSync(dotGit, { throwIfNoEntry: false });
   if (!entry || !entry.isFile()) return dotGit;
-  const pointer = /^gitdir:\s*(.+?)\s*$/m.exec(readFileSync(dotGit, 'utf-8'));
-  if (!pointer || !existsSync(resolve(wtPath, pointer[1]))) return dotGit;
+  let gitdir: string;
+  try {
+    const pointer = /^gitdir:\s*(.+?)\s*$/m.exec(readFileSync(dotGit, 'utf-8'));
+    if (!pointer) return dotGit;
+    gitdir = resolve(wtPath, pointer[1]);
+  } catch {
+    return dotGit;
+  }
+  if (!existsSync(gitdir) || !registrationPointsBack(gitdir, dotGit)) return dotGit;
   const foreign = foreignWorktreeRegistration(repoRoot, wtPath);
   if (foreign) return foreign;
   return isRegisteredWorktreePath(repoRoot, wtPath) ? undefined : dotGit;
+}
+
+/** True when the registration at gitdir names dotGit back, the only registration that belongs to that `.git` file. */
+function registrationPointsBack(gitdir: string, dotGit: string): boolean {
+  try {
+    const back = join(gitdir, 'gitdir');
+    return existsSync(back)
+      && canonicalPathForComparison(resolve(gitdir, readFileSync(back, 'utf-8').trim())) === canonicalPathForComparison(dotGit);
+  } catch {
+    return false;
+  }
 }
 
 function isDetached(wtPath: string): boolean {

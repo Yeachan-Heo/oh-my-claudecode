@@ -33,6 +33,8 @@ function setupHost(): { root: string; host: string } {
   const host = join(root, 'host');
   mkdirSync(host);
   git(host, 'init', '-q');
+  git(host, 'config', 'user.name', 'test');
+  git(host, 'config', 'user.email', 'test@example.invalid');
   writeFileSync(join(host, 'README.md'), 'host\n');
   git(host, 'add', 'README.md');
   git(host, 'commit', '-q', '-m', 'init');
@@ -68,7 +70,29 @@ function replacedGitWorktree(root: string, host: string, kind: 'file' | 'dir', l
   return { wt, marker };
 }
 
+/** Points the worktree's `.git` at the path `pointer` names, then checks the poller commits nothing on its branch or in the host. */
+async function expectPollerRefuses(pointer: (host: string) => string): Promise<void> {
+  const { root, host } = setupHost();
+  const wt = join(root, 'wt-pointer');
+  git(host, 'worktree', 'add', '-q', '-b', 'w-pointer', wt);
+  git(host, 'worktree', 'add', '-q', '-b', 'w-sibling', join(root, 'sibling'));
+  writeFileSync(join(wt, '.git'), `gitdir: ${pointer(host)}\n`);
+  const branchBefore = git(host, 'rev-parse', 'refs/heads/w-pointer');
+  const hostBefore = git(host, 'rev-parse', 'HEAD');
+  const handle = startFallbackPoller(wt, 'worker-1', host, { intervalMs: 50 });
+  try {
+    writeFileSync(join(wt, 'edited.txt'), 'edited\n');
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    expect(git(host, 'rev-parse', 'refs/heads/w-pointer')).toBe(branchBefore);
+    expect(git(host, 'rev-parse', 'HEAD')).toBe(hostBefore);
+  } finally {
+    handle.stop();
+  }
+}
+
 describe('startFallbackPoller refuses a worktree whose .git the worker replaced', () => {
+  it('refuses a .git that names the main .git of the host', () => expectPollerRefuses((host) => join(host, '.git')));
+  it("refuses a .git that names another worker's registration", () => expectPollerRefuses((host) => join(host, '.git', 'worktrees', 'sibling')));
   it.each(['file', 'dir'] as const)('the poller commits nothing and runs no hook when .git is a %s', async (kind) => {
     const { root, host } = setupHost();
     const { wt, marker } = replacedGitWorktree(root, host, kind, `victim-${kind}`);
