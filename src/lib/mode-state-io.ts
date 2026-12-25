@@ -1574,10 +1574,11 @@ function recoverDeadEmergencyStateFile(filePath: string, authorizeState?: Emerge
 
   if (hasPrimary && hasQuarantine) {
     if (intent === 'publish' && digest(filePath) === intendedDigest && digest(journal.quarantinePath) === originalDigest) return finalize();
-    if (intent === 'publish' && digest(journal.quarantinePath) === originalDigest) {
-      // A crash during the exclusive publication left a partial primary, and the
+    if (intent === 'publish' && digest(journal.quarantinePath) === originalDigest && isInterruptedPublication(filePath, payloadPath)) {
+      // A crash during the exclusive publication left a truncated primary, and the
       // quarantined original is the only good copy. Move the partial file aside
       // (kept for inspection, never deleted), then restore the original exclusively.
+      // Any other primary is a newer write and is left untouched below.
       const partialPath = `${filePath}.emergency-partial.${journal.transactionId}`;
       try {
         renameSync(filePath, partialPath);
@@ -1625,6 +1626,23 @@ function recoverDeadEmergencyStateFile(filePath: string, authorizeState?: Emerge
     if (!writeEmergencyJournal(journalPath, journal)) return false;
     return removeOwnedEmergencyArtifacts(journalPath, journal, true);
   } catch { return false; }
+}
+
+/**
+ * True when the primary is empty or a byte prefix of the intended payload that is
+ * shorter than it: the shape an interrupted exclusive publication leaves behind.
+ * Any other primary is a newer write from another party and must not be replaced.
+ */
+function isInterruptedPublication(filePath: string, payloadPath: string): boolean {
+  let primary: Buffer;
+  let payload: Buffer;
+  try {
+    primary = readFileSync(filePath);
+    payload = readFileSync(payloadPath);
+  } catch {
+    return false;
+  }
+  return primary.length < payload.length && payload.subarray(0, primary.length).equals(primary);
 }
 
 function emergencyCrashAt(phase: string): boolean {
