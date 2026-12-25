@@ -13,9 +13,8 @@
  *   complete (includes untracked files), and safe (nothing outside
  *   refs/omc/ changes at snapshot time). Outside a repository, automatic
  *   checkpoints fall back to a shadow git directory under the OMC state root.
- * - Rollback removes files created after the snapshot (git clean -fd,
- *   which keeps ignored paths like node_modules) and requires --force
- *   when the working tree is dirty, because it discards uncommitted work.
+ * - Rollback removes only the files the pre-rollback point holds and the checkpoint lacks, so ignored files and untracked secrets stay.
+ *   It requires --force when the working tree is dirty, because it discards uncommitted work.
  *   Every rollback first records a `pre-rollback` point, so it can be undone.
  * - The `.omc/` state directory is never part of an automatic checkpoint and never removed
  *   by a rollback: OMC writes its own state there while the run is active. A sandbox snapshot keeps it (`includeOmcState`).
@@ -365,7 +364,7 @@ function repoToplevel(cwd: string): string {
 function shadowRepo(cwd: string, deadline?: number): Repo {
   const worktree = resolve(cwd);
   // A snapshot of the home directory or of the filesystem root would copy secrets and grow without bound.
-  if (worktree === resolve(homedir()) || dirname(worktree) === worktree) {
+  if (realPath(worktree) === realPath(homedir()) || dirname(worktree) === worktree) {
     throw new CheckpointError("no shadow checkpoint for the home directory or the filesystem root; start the session in a project");
   }
   // One shadow repository per directory: the project identifier can be shared by every directory of a workspace marker.
@@ -387,11 +386,7 @@ function shadowRepo(cwd: string, deadline?: number): Repo {
 /** The git context of a directory: its repository, or the shadow repository when the caller allows one. */
 function resolveRepo(cwd: string, shadowFallback: boolean, deadline?: number): Repo {
   try {
-    const root = repoToplevel(cwd);
-    if (unsafeCheckpointRoot(root)) {
-      throw new CheckpointError(`refusing to checkpoint ${root}: it is the home directory, the filesystem root, or holds the home directory`);
-    }
-    return { ...plainRepo(root), deadline };
+    return { ...plainRepo(repoToplevel(cwd)), deadline };
   } catch (error) {
     // Only a directory outside git gets the shadow repository; any other git failure stays an error.
     const outsideGit = error instanceof CheckpointError && /not (a|inside a) git repository/.test(error.message);
@@ -515,6 +510,22 @@ function snapshotTree(
   return withPrivateIndex(repo, (indexEnv) => snapshotTreeOn(repo, indexEnv, exclude, nested, includeOmcState, excludeSecrets));
 }
 
+/** Name of a private index copy or its lock: `omc-checkpoint-index.<pid>.<time>.<random>.tmp`, with `.lock` when git holds it. */
+const INDEX_COPY_NAME = /^omc-checkpoint-index\..+\.tmp(?:\.lock)?$/;
+/** A copy older than this was left by a killed snapshot; a live snapshot finishes in seconds (its timeout is 8 s). */
+const STALE_INDEX_COPY_MS = 10 * 60 * 1000;
+
+/** Removes the copies and locks of killed snapshots from the directory of the persisted index, by name and only there. */
+function removeStaleIndexCopies(persisted: string): void {
+  const dir = dirname(persisted);
+  const now = Date.now();
+  for (const name of readdirSync(dir)) {
+    if (!INDEX_COPY_NAME.test(name)) continue;
+    const stats = lstatSync(join(dir, name), { throwIfNoEntry: false });
+    if (stats && !stats.isDirectory() && now - stats.mtimeMs > STALE_INDEX_COPY_MS) rmSync(join(dir, name), { force: true });
+  }
+}
+
 /**
  * Runs one snapshot on a private copy of the persisted snapshot index. The copy replaces the persisted index only when the snapshot
  * succeeds. A snapshot that fails or is killed removes its copy and the copy's lock, so no lock outlives it and two sessions never
@@ -523,6 +534,7 @@ function snapshotTree(
  */
 function withPrivateIndex<T>(repo: Repo, run: (indexEnv: NodeJS.ProcessEnv) => T): T {
   const persisted = snapshotIndexFile(repo);
+  removeStaleIndexCopies(persisted);
   const copy = `${persisted}.${process.pid}.${Date.now().toString(36)}.${Math.random().toString(36).slice(2)}.tmp`;
   const indexEnv = { ...repo.env, GIT_INDEX_FILE: copy };
   try {
@@ -555,25 +567,37 @@ function stageZeroOnly(repo: Repo, indexEnv: NodeJS.ProcessEnv): boolean {
  * Untracked files that hold secrets and stay out of automatic snapshots and the pre-rollback point: the pointer expansion's list
  * (scripts/lib/jev-pointer-secret-path.mjs) plus key, credential, htpasswd and Terraform files. Manual checkpoints keep them.
  */
-const SNAPSHOT_SECRET_NAME = /^(?:.*\.key|credentials.*|secrets\..*|\.htpasswd|.*\.tfstate(?:\.backup)?|.*\.tfvars)$/i;
+const SNAPSHOT_SECRET_NAME = /^(?:.*\.key|credentials|credentials\.json|secrets\.(?:ya?ml|json|env|toml)|\.htpasswd|.*\.tfstate(?:\.backup)?|.*\.tfvars)$/i;
 
 function snapshotSecretPath(path: string): boolean {
   const name = path.slice(path.lastIndexOf("/") + 1);
   return pointerSecretPath(path) || SNAPSHOT_SECRET_NAME.test(name);
 }
 
-/** A repository root no snapshot takes: the filesystem root, the home directory, or a directory that holds the home directory. */
+/** A path with its symbolic links resolved; a path that does not exist stays as it is. */
+function realPath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+/**
+ * A repository root no automatic checkpoint takes: the filesystem root, the home directory, or a directory that holds the home
+ * directory. Both sides are compared by real path, so a home directory reached through a link is no way around it.
+ */
 function unsafeCheckpointRoot(root: string): boolean {
-  const top = resolve(root);
-  const home = resolve(homedir());
+  const top = realPath(root);
+  const home = realPath(homedir());
   if (dirname(top) === top) return true;
   return home === top || home.startsWith(top.endsWith(sep) ? top : `${top}${sep}`);
 }
 
 /**
  * Nested repositories: untracked directories that git itself takes for a repository root, at any depth below an untracked
- * directory. The snapshot leaves them out and the rollback never removes them: `git clean -fd` keeps nested repositories,
- * which need `-ff`. Ignored directories are not walked: the snapshot never holds anything in them.
+ * directory. The snapshot leaves them out and the rollback never removes them: the pre-rollback point does not hold them.
+ * Ignored directories are not walked: the snapshot never holds anything in them.
  */
 function nestedRepositories(repo: Repo): string[] {
   const nested: string[] = [];
@@ -866,6 +890,10 @@ export function recordTurnPoint(
   const { exclude } = checkpointRequest(label, undefined, undefined);
   const deadline = options.timeoutMs === undefined ? undefined : Date.now() + options.timeoutMs;
   const repo = resolveRepo(cwd, options.shadowFallback === true, deadline);
+  // Refused here and not in resolveRepo: a manual point, a rollback or a fork in the home directory works as it does in any repository.
+  if (unsafeCheckpointRoot(repo.cwd)) {
+    throw new CheckpointError(`refusing an automatic checkpoint of ${repo.cwd}: it is the home directory, the filesystem root, or holds the home directory`);
+  }
   // The automatic point leaves untracked secrets out (see snapshotSecretPath).
   const tree = snapshotTree(repo, exclude, "skip", false, true);
   const sessionPoints = listRefs(repo).filter((entry) => AUTO_TURN_LABEL.exec(entry.label)?.[2] === session);
@@ -962,9 +990,16 @@ export function isWorktreeDirty(cwd: string, options: { shadowFallback?: boolean
  */
 export function snapshotFilters(cwd: string, options: { shadowFallback?: boolean } = {}): string[] {
   const repo = resolveRepo(cwd, options.shadowFallback === true);
-  return nulRecords(
-    gitBytes(repo, ["config", "--local", "--name-only", "-z", "--get-regexp", "^filter\\..+\\.(clean|process)$"], { noMatchStatus: 1 }),
+  // --includes follows include.path. With --show-scope each value is preceded by its scope, both NUL-terminated.
+  const fields = nulRecords(
+    gitBytes(repo, ["config", "--includes", "--show-scope", "-z", "--name-only", "--get-regexp", "^filter\\..+\\.(clean|process)$"], { noMatchStatus: 1 }),
   ).map((record) => record.toString("utf8"));
+  const names: string[] = [];
+  for (let index = 0; index + 1 < fields.length; index += 2) {
+    // The repository's own filters (local, or the worktree's config). Global and system filters, git lfs for one, are the user's own programs.
+    if (fields[index] === "local" || fields[index] === "worktree") names.push(fields[index + 1]);
+  }
+  return names;
 }
 
 /** Resolve a checkpoint id (a sha prefix) to the full commit sha of a checkpoint. */
@@ -1024,17 +1059,6 @@ interface PathTarget {
   readonly spec: string;
 }
 
-/** What a path rollback does, worked out before anything is written. */
-interface PathPlan {
-  /** Repository-relative paths the checkpoint holds: restored from it. */
-  readonly restore: readonly string[];
-  /**
-   * Files the worktree snapshot holds and the checkpoint lacks, and snapshot files standing where a restored path must go:
-   * each removed on its own, before the restore.
-   */
-  readonly remove: readonly string[];
-}
-
 /**
  * The repository-relative spec of each path the user typed, as seen from `cwd`. A spec is read literally by git (`:(literal)`),
  * never as a pattern, and a path that names the whole repository or lies in .omc/ or .git/ is refused.
@@ -1071,107 +1095,105 @@ function decodePath(raw: Buffer, undecodable: Set<string>): string {
   return file;
 }
 
-/**
- * Plan a path rollback. A path must be in the checkpoint or in the worktree snapshot; one in neither (an ignored file, a
- * nested repository, a path that does not exist) is refused. The snapshot holds only what the rollback may touch, so the
- * only files removed are those it holds and the checkpoint lacks. Every refusal is raised here, before any change.
- */
-function planPathRestore(repo: Repo, full: string, preTree: string, targets: readonly PathTarget[]): PathPlan {
-  // Each listing is read once; the checks are lookups in these, never a git call per file.
-  const checkpoint = new Map<string, { mode: string; sha: string }>();
-  // Names that are not valid UTF-8 do not survive decoding: their lookup on disk would miss the real file.
-  const undecodable = new Set<string>();
-  // latin1 maps every byte to one character, so the UTF-8 round trip below shows whether decoding lost any.
-  for (const record of gitBytes(repo, ["ls-tree", "-r", "-z", full]).toString("latin1").split("\0")) {
-    if (record === "") continue;
-    const tab = record.indexOf("\t");
-    const [mode, , sha] = record.slice(0, tab).split(" ");
-    const file = decodePath(Buffer.from(record.slice(tab + 1), "latin1"), undecodable);
-    checkpoint.set(file, { mode, sha });
-  }
-  const snapshot = new Set(gitBytes(repo, ["ls-tree", "-r", "-z", "--name-only", preTree]).toString("utf8").split("\0").filter(Boolean));
-  // diff-tree names are decoded as the checkpoint listing above: an undecodable one is refused before anything changes.
-  const remove = new Set<string>();
-  for (const record of gitBytes(repo, [
-    "diff-tree", "-r", "-z", "--name-only", "--diff-filter=A", full, preTree, "--",
-    ...targets.map((target) => `:(literal)${target.spec}`),
-  ]).toString("latin1").split("\0")) {
-    if (record !== "") remove.add(decodePath(Buffer.from(record, "latin1"), undecodable));
-  }
-  const restore: string[] = [];
-  for (const target of targets) {
-    if ([...undecodable].some((file) => within(target.spec, file))) {
-      throw new CheckpointError(`path "${target.path}" holds a name that is not valid UTF-8 in the checkpoint or the worktree; nothing was changed`);
-    }
-    const files = [...checkpoint].filter(([file]) => within(target.spec, file));
-    if (files.length === 0 && ![...remove].some((file) => within(target.spec, file))) {
-      throw new CheckpointError(
-        `path "${target.path}" is in neither the checkpoint nor the worktree snapshot (ignored, nested and .omc paths are in neither); nothing was changed`,
-      );
-    }
-    if (files.length > 0) restore.push(target.spec);
-    for (const [file, entry] of files) checkRestoredFile(repo.cwd, file, entry, snapshot, remove);
-  }
-  for (const file of remove) {
-    if (file.split("/").some((part) => part === ".git" || part === ".omc")) {
-      throw new CheckpointError(`"${file}" is in .omc/ or .git/ and cannot be removed; nothing was changed`);
-    }
-    if (ancestorReplaced(repo.cwd, Buffer.from(file))) {
-      throw new CheckpointError(`"${file}" lies under a path that is no longer a directory; nothing was changed`);
-    }
-    if (lstatSync(join(repo.cwd, file), { throwIfNoEntry: false })?.isDirectory()) {
-      throw new CheckpointError(`"${file}" is a directory in the worktree, not a file; nothing was changed`);
-    }
-  }
-  return { restore, remove: [...remove] };
+/** A file or link of a checkpoint as the restore plans it: its mode and blob id. */
+interface CheckpointFile {
+  readonly mode: string;
+  readonly sha: string;
+}
+
+/** What a rollback changes on disk. Nothing is changed until the plan is carried out. */
+interface RestorePlan {
+  /** Files and links removed from the index and the worktree before the restore. */
+  readonly remove: string[];
+  /** Directories removed when empty: those standing where the checkpoint has a file, and the parents of the removed files. */
+  readonly dirs: string[];
 }
 
 /**
- * Checks one checkpoint file against the worktree before a restore writes it, and records the snapshot files above it that
- * must go first. Only the path and its ancestors are looked at, with `lstat`, never through a link.
+ * Plans a restore of the checkpoint's files in scope over the worktree; `snapshot` holds the files of the pre-rollback point. The plan
+ * refuses, naming every offending path, what the restore would overwrite, write through or remove without the pre-rollback point
+ * holding it. A file or link where the checkpoint has a directory, and a directory where it has a file, go first when the pre-rollback
+ * point holds them, so either way round the restore goes through. Nothing is changed here: a refused rollback writes no point.
  */
-function checkRestoredFile(
+function planRestore(
   worktree: string,
-  file: string,
-  entry: { readonly mode: string; readonly sha: string },
+  checkpoint: ReadonlyMap<string, CheckpointFile>,
   snapshot: ReadonlySet<string>,
-  remove: Set<string>,
-): void {
+  inScope: (file: string) => boolean,
+  undecodable: ReadonlySet<string>,
+): RestorePlan {
+  const remove = new Set<string>();
+  const dirs = new Set<string>();
+  const refused: string[] = [];
+  for (const file of undecodable) {
+    if (inScope(file)) refused.push(`"${file}" has a name that is not valid UTF-8`);
+  }
+  for (const [file, entry] of checkpoint) {
+    if (!inScope(file)) continue;
+    const ancestor = firstNonDirectoryAncestor(worktree, file);
+    if (ancestor !== undefined) {
+      if (snapshot.has(ancestor)) remove.add(ancestor);
+      else refused.push(`"${file}" lies under "${ancestor}", which is neither a directory nor in the pre-rollback point`);
+      continue;
+    }
+    const stats = lstatSync(join(worktree, file), { throwIfNoEntry: false });
+    if (!stats) continue;
+    if (stats.isDirectory()) {
+      // A submodule is a gitlink: the snapshot holds its commit, not its files, so its directory is not searched.
+      if (entry.mode !== "160000") collectDirectoryInTheWay(worktree, file, snapshot, remove, dirs, refused);
+    } else if (!snapshot.has(file) && !identicalToCheckpoint(join(worktree, file), stats, entry)) {
+      refused.push(`"${file}" differs from the checkpoint and is not in the pre-rollback point (ignored, nested or secret)`);
+    }
+  }
+  for (const file of snapshot) {
+    if (inScope(file) && !checkpoint.has(file)) remove.add(file);
+  }
+  for (const file of remove) {
+    if (file.split("/").some((part) => part === ".git" || part === ".omc")) {
+      refused.push(`"${file}" is in .omc/ or .git/ and cannot be removed`);
+    } else if (ancestorReplaced(worktree, Buffer.from(file, "utf8"))) {
+      refused.push(`"${file}" lies under a path that is no longer a directory`);
+    } else if (lstatSync(join(worktree, file), { throwIfNoEntry: false })?.isDirectory()) {
+      refused.push(`"${file}" is a directory in the worktree where the pre-rollback point holds a file`);
+    }
+  }
+  if (refused.length > 0) {
+    throw new CheckpointError(`the rollback is refused and nothing was changed; these paths block it:\n${refused.map((line) => `  ${line}`).join("\n")}`);
+  }
+  return { remove: [...remove], dirs: [...dirs] };
+}
+
+/** The first ancestor of `file` in the worktree that is a file or a link, or undefined. Only lstat is used, never a link is followed. */
+function firstNonDirectoryAncestor(worktree: string, file: string): string | undefined {
   const parts = file.split("/");
   for (let depth = 1; depth < parts.length; depth += 1) {
     const ancestor = parts.slice(0, depth).join("/");
     const stats = lstatSync(join(worktree, ancestor), { throwIfNoEntry: false });
-    if (!stats) return;
-    if (stats.isDirectory()) continue;
-    // A file or link stands where the checkpoint has a directory. The snapshot holds it, so it goes first; nothing below it
-    // on disk is reached.
-    if (!snapshot.has(ancestor)) {
-      throw new CheckpointError(`"${file}" lies under "${ancestor}", which is neither a directory nor in the snapshot; nothing was changed`);
-    }
-    remove.add(ancestor);
-    return;
+    if (!stats) return undefined;
+    if (!stats.isDirectory()) return ancestor;
   }
-  const abs = join(worktree, file);
-  const stats = lstatSync(abs, { throwIfNoEntry: false });
-  if (!stats) return;
-  if (stats.isDirectory()) {
-    // A submodule is a gitlink: the snapshot holds its commit, not its files, so its directory is not searched.
-    if (entry.mode === "160000") return;
-    if (!holdsOnlySnapshotFiles(worktree, file, snapshot)) {
-      throw new CheckpointError(`"${file}" is a directory holding files the snapshot does not hold; nothing was changed`);
-    }
-    return;
-  }
-  if (snapshot.has(file) || identicalToCheckpoint(abs, stats, entry)) return;
-  throw new CheckpointError(`"${file}" differs from the checkpoint and is not in the snapshot (ignored, nested or .omc); nothing was changed`);
+  return undefined;
 }
 
-/** Whether every file and link under the directory `dir` is in the snapshot. A directory that holds nothing has nothing to lose. */
-function holdsOnlySnapshotFiles(worktree: string, dir: string, snapshot: ReadonlySet<string>): boolean {
-  return readdirSync(join(worktree, dir), { withFileTypes: true }).every((entry) => {
+/**
+ * Walks the directory that stands where the checkpoint has a file. Each file or link in it goes when the pre-rollback point holds it;
+ * anything else (ignored, nested or secret) refuses the rollback and is named. A directory that holds nothing has nothing to lose.
+ */
+function collectDirectoryInTheWay(
+  worktree: string,
+  dir: string,
+  snapshot: ReadonlySet<string>,
+  remove: Set<string>,
+  dirs: Set<string>,
+  refused: string[],
+): void {
+  dirs.add(dir);
+  for (const entry of readdirSync(join(worktree, dir), { withFileTypes: true })) {
     const path = `${dir}/${entry.name}`;
-    return entry.isDirectory() ? holdsOnlySnapshotFiles(worktree, path, snapshot) : snapshot.has(path);
-  });
+    if (entry.isDirectory()) collectDirectoryInTheWay(worktree, path, snapshot, remove, dirs, refused);
+    else if (snapshot.has(path)) remove.add(path);
+    else refused.push(`"${path}" is in the way of "${dir}" and is not in the pre-rollback point (ignored, nested or secret)`);
+  }
 }
 
 /** Whether the worktree file holds the bytes of the checkpoint's blob, so restoring it changes nothing. */
@@ -1188,77 +1210,60 @@ function identicalToCheckpoint(
 }
 
 /**
- * Carry out a planned path rollback: remove the files the checkpoint lacks, then restore the checkpoint's versions. The
- * removals come first, while the disk is still the state the plan checked: a restore that replaces a directory or link in
- * the way would otherwise send the removals through the new entry. The `.omc` exclude keeps every OMC state file out of
- * the restore, at any depth below the restored paths.
+ * Carries out a plan: the removals, then the restore. The removals come first, while the disk is still the state the plan checked:
+ * a restore that replaces a directory or link in the way would otherwise send them through the new entry. Each removal checks its
+ * ancestors again with lstat and unlinks the entry itself, never through a link, so a link's target stays.
  */
-function applyPathRestore(repo: Repo, full: string, plan: PathPlan): void {
+function applyRestore(repo: Repo, plan: RestorePlan, restore: () => void): void {
   if (plan.remove.length > 0) {
     gitBytes(repo, ["update-index", "--force-remove", "-z", "--stdin"], {
       input: Buffer.from(plan.remove.map((file) => `${file}\0`).join("")),
       detached: false,
     });
-    for (const file of plan.remove) {
-      const abs = join(repo.cwd, file);
-      // unlink never follows a link: a symlink is removed itself and its target stays.
-      if (lstatSync(abs, { throwIfNoEntry: false })) unlinkSync(abs);
+  }
+  const dirs = new Set(plan.dirs);
+  for (const file of plan.remove) {
+    if (ancestorReplaced(repo.cwd, Buffer.from(file, "utf8"))) {
+      throw new CheckpointError(`"${file}" lies under a path that is no longer a directory; the rollback stopped here`);
+    }
+    // unlink never follows a link: a symlink is removed itself and its target stays.
+    if (lstatSync(join(repo.cwd, file), { throwIfNoEntry: false })) unlinkSync(join(repo.cwd, file));
+    for (let dir = dirname(file); dir !== "."; dir = dirname(dir)) dirs.add(dir);
+  }
+  // Deepest first, so a directory is empty by the time its turn comes; one that still holds something is kept.
+  for (const dir of [...dirs].sort((a, b) => b.length - a.length)) {
+    if (ancestorReplaced(repo.cwd, Buffer.from(dir, "utf8"))) continue;
+    if (lstatSync(join(repo.cwd, dir), { throwIfNoEntry: false })?.isDirectory()) {
+      try {
+        rmdirSync(join(repo.cwd, dir));
+      } catch {
+        // Not empty.
+      }
     }
   }
-  if (plan.restore.length > 0) {
-    git(repo, ["restore", "--source", full, "--staged", "--worktree", "--no-recurse-submodules", "--", ...plan.restore.map((spec) => `:(literal)${spec}`), OMC_STATE_EXCLUDE], {
-      detached: false,
-    });
-  }
+  restore();
 }
 
 /**
- * The files a whole-tree rollback removes: those the pre-rollback snapshot holds and the checkpoint lacks. Files the snapshot does not
- * hold (untracked secrets, ignored files, nested repositories) are never removed. Every refusal is raised here, before any change.
+ * The checkpoint's entries and the files of the pre-rollback point, names decoded. A name that is not valid UTF-8 does not survive
+ * decoding, so it is collected apart: a rollback that would touch it is refused.
  */
-function wholeTreeRemovals(repo: Repo, full: string, preTree: string): string[] {
+function restoreListings(
+  repo: Repo,
+  full: string,
+  preTree: string,
+): { checkpoint: Map<string, CheckpointFile>; snapshot: Set<string>; undecodable: Set<string> } {
   const undecodable = new Set<string>();
-  const inCheckpoint = new Set(
-    nulRecords(gitBytes(repo, ["ls-tree", "-r", "-z", "--name-only", full])).map((raw) => decodePath(raw, undecodable)),
-  );
-  const removals = nulRecords(gitBytes(repo, ["ls-tree", "-r", "-z", "--name-only", preTree]))
-    .map((raw) => decodePath(raw, undecodable))
-    .filter((file) => !inCheckpoint.has(file) && !file.split("/").includes(".omc"));
-  if (removals.some((file) => undecodable.has(file))) {
-    throw new CheckpointError("a file the rollback would remove has a name that is not valid UTF-8; nothing was changed");
+  const checkpoint = new Map<string, CheckpointFile>();
+  // latin1 maps every byte to one character, so the UTF-8 round trip in decodePath shows whether decoding lost any.
+  for (const record of gitBytes(repo, ["ls-tree", "-r", "-z", full]).toString("latin1").split("\0")) {
+    if (record === "") continue;
+    const tab = record.indexOf("\t");
+    const [mode, , sha] = record.slice(0, tab).split(" ");
+    checkpoint.set(decodePath(Buffer.from(record.slice(tab + 1), "latin1"), undecodable), { mode, sha });
   }
-  for (const file of removals) {
-    if (ancestorReplaced(repo.cwd, Buffer.from(file, "utf8"))) {
-      throw new CheckpointError(`"${file}" lies below a link or a file in the worktree; nothing was changed`);
-    }
-    if (lstatSync(join(repo.cwd, file), { throwIfNoEntry: false })?.isDirectory()) {
-      throw new CheckpointError(`"${file}" is a directory in the worktree where the snapshot holds a file; nothing was changed`);
-    }
-  }
-  return removals;
-}
-
-/** Removes the files of wholeTreeRemovals from the index and the worktree, then the directories that became empty. */
-function applyWholeTreeRemovals(repo: Repo, removals: readonly string[]): void {
-  if (removals.length === 0) return;
-  gitBytes(repo, ["update-index", "--force-remove", "-z", "--stdin"], {
-    input: Buffer.from(removals.map((file) => `${file}\0`).join("")),
-    detached: false,
-  });
-  const parents = new Set<string>();
-  for (const file of removals) {
-    // unlink never follows a link: a symlink is removed itself and its target stays.
-    if (lstatSync(join(repo.cwd, file), { throwIfNoEntry: false })) unlinkSync(join(repo.cwd, file));
-    for (let dir = dirname(file); dir !== "."; dir = dirname(dir)) parents.add(dir);
-  }
-  // Deepest first, so a directory is empty by the time its turn comes; one that still holds something is kept.
-  for (const dir of [...parents].sort((a, b) => b.length - a.length)) {
-    try {
-      rmdirSync(join(repo.cwd, dir));
-    } catch {
-      // Not empty.
-    }
-  }
+  const snapshot = new Set(nulRecords(gitBytes(repo, ["ls-tree", "-r", "-z", "--name-only", preTree])).map((raw) => decodePath(raw, undecodable)));
+  return { checkpoint, snapshot, undecodable };
 }
 
 export interface RollbackOptions {
@@ -1293,35 +1298,46 @@ export function rollbackToCheckpoint(
     );
   }
 
-  if (paths.length > 0) {
-    // Every refusal of a path rollback is decided on the snapshot tree first: a refused rollback writes no point and changes nothing.
-    const targets = pathTargets(repo, cwd, paths);
-    const preTree = snapshotTree(repo, [], "skip", false, true);
-    const plan = planPathRestore(repo, full, preTree, targets);
-    snapshotCommit(repo, `pre-rollback ${checkpointId}`, { tree: preTree });
-    applyPathRestore(repo, full, plan);
-    return;
+  const targets = paths.length > 0 ? pathTargets(repo, cwd, paths) : undefined;
+  if (targets === undefined) {
+    const blocked = nestedRepositoryInTheWay(repo, full);
+    if (blocked !== undefined) {
+      throw new CheckpointError(
+        `nested repository ${blocked.dir} is in the way of checkpoint path ${blocked.path}; a full rollback would overwrite it, and the pre-rollback point does not hold it. Nothing was changed.`,
+      );
+    }
   }
-
-  const blocked = nestedRepositoryInTheWay(repo, full);
-  if (blocked !== undefined) {
-    throw new CheckpointError(
-      `nested repository ${blocked.dir} is in the way of checkpoint path ${blocked.path}; a full rollback would overwrite it, and the pre-rollback point does not hold it. Nothing was changed.`,
-    );
-  }
-  // Removals are worked out, and refusals raised, before the pre-rollback point is written or anything changes. The point leaves
-  // untracked secrets out, so only files it holds are ever removed.
+  // Every refusal is decided before the pre-rollback point is written and before anything changes. The point leaves untracked
+  // secrets out, so only files it holds are ever removed. The `.omc` state is never restored or removed.
   const preTree = snapshotTree(repo, [], "skip", false, true);
-  const removals = wholeTreeRemovals(repo, full, preTree);
+  const { checkpoint, snapshot, undecodable } = restoreListings(repo, full, preTree);
+  const inScope = (file: string): boolean =>
+    !file.split("/").includes(".omc") && (targets === undefined || targets.some((target) => within(target.spec, file)));
+  for (const target of targets ?? []) {
+    if (![...checkpoint.keys(), ...snapshot].some((file) => within(target.spec, file) && !file.split("/").includes(".omc"))) {
+      throw new CheckpointError(
+        `path "${target.path}" is in neither the checkpoint nor the worktree snapshot (ignored, nested and .omc paths are in neither); nothing was changed`,
+      );
+    }
+  }
+  const plan = planRestore(repo.cwd, checkpoint, snapshot, inScope, undecodable);
   snapshotCommit(repo, `pre-rollback ${checkpointId}`, { tree: preTree });
-  // The snapshot leaves .omc out, so a restore would delete a tracked .omc file as absent from the source. The exclude
-  // keeps every .omc path, tracked or not, out of the restore.
-  // Rollback runs git outside its own process group (see GitOptions.detached), so Ctrl+C reaches it. A timeout here stops
-  // git only, not the clean or smudge filters it started, which can outlive it. Killing the whole group would detach git
-  // from Ctrl+C again, so that cost is accepted.
-  // `:/` is a pathspec: GIT_LITERAL_PATHSPECS would read it as a literal file name and the restore would match nothing.
-  git(repo, ["restore", "--source", full, "--staged", "--worktree", "--", ":/", OMC_STATE_EXCLUDE], { detached: false });
-  applyWholeTreeRemovals(repo, removals);
+  applyRestore(repo, plan, () => {
+    // `:/` is a pathspec: GIT_LITERAL_PATHSPECS would read it as a literal file name and the restore would match nothing.
+    // Rollback runs git outside its own process group (see GitOptions.detached), so Ctrl+C reaches it. A timeout here stops git
+    // only, not the clean or smudge filters it started, which can outlive it. Killing the whole group would detach git from Ctrl+C
+    // again, so that cost is accepted.
+    if (targets === undefined) {
+      git(repo, ["restore", "--source", full, "--staged", "--worktree", "--", ":/", OMC_STATE_EXCLUDE], { detached: false });
+      return;
+    }
+    const specs = targets.filter((target) => [...checkpoint.keys()].some((file) => within(target.spec, file)));
+    if (specs.length > 0) {
+      git(repo, ["restore", "--source", full, "--staged", "--worktree", "--no-recurse-submodules", "--", ...specs.map((target) => `:(literal)${target.spec}`), OMC_STATE_EXCLUDE], {
+        detached: false,
+      });
+    }
+  });
 }
 
 /**

@@ -2,7 +2,7 @@
 // git they go to the shadow repository); unset turns them on in a git repository only. Read by the UserPromptSubmit and PreToolUse
 // hooks before they load auto-checkpoint.mjs, so this module imports nothing but node built-ins.
 
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 
@@ -17,10 +17,19 @@ export function gitRoot(cwd) {
   }
 }
 
-/** A repository root no automatic checkpoint takes: the filesystem root, the home directory, or a directory that holds the home directory. */
+/** A path with its symbolic links resolved; a path that does not exist stays as it is. */
+function real(path) {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+/** A repository root no automatic checkpoint takes: the filesystem root, the home directory, or a directory that holds the home directory. Both sides are compared by real path, so a HOME that is a link is no way around it. */
 export function unsafeCheckpointRoot(root) {
-  const top = resolve(root);
-  const home = resolve(homedir());
+  const top = real(root);
+  const home = real(homedir());
   if (dirname(top) === top) return true;
   return home === top || home.startsWith(top.endsWith(sep) ? top : `${top}${sep}`);
 }
