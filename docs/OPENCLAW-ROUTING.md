@@ -74,6 +74,22 @@ They also receive convenience env vars:
 
 That lets native Clawhip routing consume one contract whether the transport is HTTP or shell-command based.
 
+## Command gateway placeholders
+
+A command gateway template may contain `{{name}}` placeholders. Each value travels only in the environment variable `OPENCLAW_VAR_<name>`. The command text gets a reference to that variable, quoted to match where the placeholder stands: `printf '%s' {{text}}` runs as `printf '%s' "${OPENCLAW_VAR_text}"`, so the value is data and is never parsed as shell code.
+
+A placeholder is refused, and the command does not run, when:
+
+- a nested shell, remote or eval word comes before it in the same command segment: `sh`, `bash`, `zsh`, `dash`, `ksh`, `fish`, `ssh`, `eval`, `su`, `cmd`, `powershell` or `pwsh`. The name is taken after removing the directory, quotes and a `.exe` suffix, so `/bin/sh` counts;
+- a code interpreter (`python`, `python3`, `node`, `perl`, `ruby` or `php`) comes before it with a code option (`-c`, `-e`, `-r` or `--eval`);
+- it stands in the body of a here-document (`<<`; a here-string `<<<` is not one).
+
+Segments end at `;`, `&`, `|`, a newline and parentheses outside quotes. `$( )` and backticks open their own segment, so a closed `$(cat ~/.token)` or an `ssh` word in another segment does not refuse, and a placeholder inside `$( )` is passed as data, as in `"$(jq -n --arg t {{text}} ...)"`.
+
+When a refused form is needed, read the variable in the command yourself, quoted, for example `sh -c 'printf "%s" "$OPENCLAW_VAR_text"'`. The refusal message names this form.
+
+The check reads the literal template text only. A command that the shell builds at run time is not inspected.
+
 ## Current high-priority route keys
 
 - `session.started`
