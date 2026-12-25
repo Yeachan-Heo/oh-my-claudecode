@@ -3181,9 +3181,15 @@ function preservedNote(snapshot) {
   }
   if (!snapshot.path) return `Dirty worktree not preserved (${reasons}).`;
   const ref = snapshot.stashRef ? ` (stash ref ${snapshot.stashRef})` : '';
-  const skipped = snapshot.skipped?.length ? ` Ignored directories not copied: ${snapshot.skipped.slice(0, 5).join(', ')}.` : '';
+  const shown = snapshot.skipped?.slice(0, 5) ?? [];
+  const more = (snapshot.skipped?.length ?? 0) - shown.length;
+  const skipped = shown.length
+    ? ` Ignored directories not copied: ${shown.join(', ')}${more > 0 ? ` and ${more} more (the full list is the skipped field of manifest.json)` : ''}.`
+    : '';
   const note = `Dirty worktree preserved at ${snapshot.path}${ref}.${skipped}`;
-  return snapshot.snapshotComplete ? note : `${note} The copy is incomplete (${reasons}): it does not hold all of the dirty worktree.`;
+  if (snapshot.snapshotComplete) return note;
+  const ignoredNote = snapshot.incompleteReasons.includes('ignored-omitted') ? ' The copy of ignored files is incomplete.' : '';
+  return `${note} The copy is incomplete (${reasons}): it does not hold all of the dirty worktree.${ignoredNote}`;
 }
 
 // Entry-point check: importing this module (the delivery check reads commandLabels) must not run the guard or read stdin.
