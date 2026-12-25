@@ -20,6 +20,10 @@
  *   git clean -f / --force        - destroys untracked files
  *   git branch -D                 - force-deletes a branch
  *   git checkout/restore .        - discards working-tree changes
+ *   git checkout -f, switch -f|--discard-changes, checkout/restore --pathspec-from-file - discards working-tree changes
+ *   git stash drop|clear          - removes stash entries
+ *   git worktree remove --force   - removes a worktree that may hold changes
+ *   git branch -f, -M, -C         - overwrites a branch
  *   git commit --no-verify, -n    - bypasses the pre-commit and commit-msg hooks (git merge, pull and rebase --no-verify, git am -n or --no-verify: the same bypass)
  *                                   (OMC_GIT_GUARDRAILS=1 only)
  *   omc checkpoint rollback --force - restores the tree and removes files made after the checkpoint
@@ -76,6 +80,12 @@ export const LABELS = {
   forceDelete: 'git branch -D',
   checkout: 'git checkout . (working-tree discard)',
   restore: 'git restore . (working-tree discard)',
+  checkoutForce: 'git checkout -f (discards local changes)',
+  switchForce: 'git switch -f (discards local changes)',
+  pathspecFromFile: 'git checkout/restore --pathspec-from-file (working-tree discard)',
+  stashRemove: 'git stash drop/clear (removes stash entries)',
+  worktreeForce: 'git worktree remove --force',
+  branchOverwrite: 'git branch -f/-M/-C (overwrites a branch)',
   commit: 'git commit --no-verify',
   merge: 'git merge --no-verify',
   pull: 'git pull --no-verify',
@@ -1501,6 +1511,9 @@ function destructiveLabel(tokens, inherited = new Map(), topLevel = false) {
         option === '--delete' ||
         (/^-[^-]+$/.test(option) && /[dD]/.test(option.slice(1))),
     );
+    if (!deletes && options.some((option) => option === '--force' || (/^-[^-]+$/.test(option) && /[fCM]/.test(option.slice(1))))) {
+      return LABELS.branchOverwrite;
+    }
     return deletes &&
       (containsForceFlag(options) ||
         options.some(
@@ -1508,6 +1521,36 @@ function destructiveLabel(tokens, inherited = new Map(), topLevel = false) {
         ))
       ? LABELS.forceDelete
       : null;
+  }
+
+  if (subcommand === 'switch') {
+    const options = optionsBeforeSeparator(args, ['-c', '-C', '--create', '--force-create', '--orphan', '--conflict'], [
+      '--create',
+      '--force-create',
+      '--orphan',
+      '--conflict',
+      '--discard-changes',
+      '--force',
+      '--detach',
+      '--track',
+    ]);
+    return options.includes('--discard-changes') || containsForceFlag(options, ['c', 'C']) ? LABELS.switchForce : null;
+  }
+
+  if (subcommand === 'stash' && (args[0] === 'drop' || args[0] === 'clear')) return LABELS.stashRemove;
+  if (subcommand === 'worktree' && args[0] === 'remove' && containsForceFlag(optionsBeforeSeparator(args.slice(1), [], ['--force']))) {
+    return LABELS.worktreeForce;
+  }
+
+  if (subcommand === 'checkout' && containsForceFlag(optionsBeforeSeparator(args, ['-b', '-B', '--orphan', '--conflict'], ['--force', '--orphan', '--conflict']), ['b', 'B'])) {
+    return LABELS.checkoutForce;
+  }
+
+  if (subcommand === 'checkout' || subcommand === 'restore') {
+    const beforeSeparator = args.includes('--') ? args.slice(0, args.indexOf('--')) : args;
+    if (beforeSeparator.some((arg) => arg.startsWith('--') && fullLongOption(arg.split('=')[0], ['--pathspec-from-file']) === '--pathspec-from-file')) {
+      return LABELS.pathspecFromFile;
+    }
   }
 
   if (subcommand === 'checkout' || subcommand === 'restore') {
@@ -1627,7 +1670,15 @@ function gitTarget(tokens) {
 }
 
 // The labels that discard or rewrite the work tree: a --work-tree or core.worktree option moves the tree they act on.
-const WORK_TREE_LABELS = new Set([LABELS.hardReset, LABELS.clean, LABELS.checkout, LABELS.restore]);
+const WORK_TREE_LABELS = new Set([
+  LABELS.hardReset,
+  LABELS.clean,
+  LABELS.checkout,
+  LABELS.restore,
+  LABELS.checkoutForce,
+  LABELS.switchForce,
+  LABELS.pathspecFromFile,
+]);
 
 function destructiveTarget(label, tokens, location) {
   const command = commandStart(tokens);
