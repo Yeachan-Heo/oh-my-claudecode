@@ -101,6 +101,19 @@ describe('npm install and the secrets group of the installed hook', () => {
     expect(output.hookSpecificOutput?.permissionDecisionReason).toContain('[SECRETS]');
   });
 
+  it('refuses secret_request from a subagent on the installed hook when the secrets group is on', async () => {
+    const { install } = await loadInstaller();
+    expect(install({ skipClaudeCheck: true, skipHud: true }).success).toBe(true);
+
+    const output = runInstalledPreToolUse(
+      configDir,
+      hookEnv(omcHome, 'secrets'),
+      { tool_name: 'mcp__t__secret_request', agent_id: 'agent-1', tool_input: {}, cwd: tempRoot },
+    );
+    expect(output.hookSpecificOutput?.permissionDecision).toBe('deny');
+    expect(output.hookSpecificOutput?.permissionDecisionReason).toContain('main session');
+  });
+
   it('lets the same command through when the secrets group is off', async () => {
     const { install } = await loadInstaller();
     expect(install({ skipClaudeCheck: true, skipHud: true }).success).toBe(true);
