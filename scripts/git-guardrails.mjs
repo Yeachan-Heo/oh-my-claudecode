@@ -1489,6 +1489,21 @@ function excludesPath(pathspec) {
   return false;
 }
 
+// The labels dev does not know. The second detector (parsedDestructiveLabel) leaves them out of the line it reads when the first detector found
+// only such labels: it reads the rest of the line, so git checkout -f . still gives the checkout label. skipNewLabels is set only for that reading.
+const NEW_LABELS = new Set([
+  LABELS.checkoutForce,
+  LABELS.switchForce,
+  LABELS.pathspecFromFile,
+  LABELS.stashRemove,
+  LABELS.worktreeForce,
+  LABELS.branchOverwrite,
+]);
+let skipNewLabels = false;
+function isSkipped(label) {
+  return skipNewLabels && NEW_LABELS.has(label);
+}
+
 // topLevel: the tokens are one simple command of the command line itself, not a command that a wrapper or a shell text runs. Only such a push
 // can be exempt under the team PR flow: its wrapper and directory were read by scripts/lib/pr-flow-guard.mjs, which refuses the rest.
 function destructiveLabel(tokens, inherited = new Map(), topLevel = false) {
@@ -1542,7 +1557,7 @@ function destructiveLabel(tokens, inherited = new Map(), topLevel = false) {
         (/^-[^-]+$/.test(option) && /[dD]/.test(option.slice(1))),
     );
     // A move or a copy overwrites only with -M or -C, or with force (-f, --force): git branch -m and -c, and --move and --copy alone, refuse nothing.
-    if (!deletes && options.some((option) => option === '--force' || (/^-[^-]+$/.test(option) && /[fMC]/.test(option.split('u')[0])))) {
+    if (!isSkipped(LABELS.branchOverwrite) && !deletes && options.some((option) => option === '--force' || (/^-[^-]+$/.test(option) && /[fMC]/.test(option.split('u')[0])))) {
       return LABELS.branchOverwrite;
     }
     return deletes &&
@@ -1565,21 +1580,21 @@ function destructiveLabel(tokens, inherited = new Map(), topLevel = false) {
       '--detach',
       '--track',
     ]);
-    return options.includes('--discard-changes') || containsForceFlag(options, ['c', 'C']) ? LABELS.switchForce : null;
+    return !isSkipped(LABELS.switchForce) && (options.includes('--discard-changes') || containsForceFlag(options, ['c', 'C'])) ? LABELS.switchForce : null;
   }
 
-  if (subcommand === 'stash' && (args[0] === 'drop' || args[0] === 'clear')) return LABELS.stashRemove;
-  if (subcommand === 'worktree' && args[0] === 'remove' && containsForceFlag(optionsBeforeSeparator(args.slice(1), [], ['--force']))) {
+  if (!isSkipped(LABELS.stashRemove) && subcommand === 'stash' && (args[0] === 'drop' || args[0] === 'clear')) return LABELS.stashRemove;
+  if (!isSkipped(LABELS.worktreeForce) && subcommand === 'worktree' && args[0] === 'remove' && containsForceFlag(optionsBeforeSeparator(args.slice(1), [], ['--force']))) {
     return LABELS.worktreeForce;
   }
 
-  if (subcommand === 'checkout' && containsForceFlag(optionsBeforeSeparator(args, ['-b', '-B', '--orphan', '--conflict'], ['--force', '--orphan', '--conflict']), ['b', 'B'])) {
+  if (!isSkipped(LABELS.checkoutForce) && subcommand === 'checkout' && containsForceFlag(optionsBeforeSeparator(args, ['-b', '-B', '--orphan', '--conflict'], ['--force', '--orphan', '--conflict']), ['b', 'B'])) {
     return LABELS.checkoutForce;
   }
 
   if (subcommand === 'checkout' || subcommand === 'restore') {
     const beforeSeparator = args.includes('--') ? args.slice(0, args.indexOf('--')) : args;
-    if (beforeSeparator.some((arg) => arg.startsWith('--') && fullLongOption(arg.split('=')[0], ['--pathspec-from-file']) === '--pathspec-from-file')) {
+    if (!isSkipped(LABELS.pathspecFromFile) && beforeSeparator.some((arg) => arg.startsWith('--') && fullLongOption(arg.split('=')[0], ['--pathspec-from-file']) === '--pathspec-from-file')) {
       return LABELS.pathspecFromFile;
     }
   }
@@ -1630,7 +1645,8 @@ function appendAll(target, source) {
 function fedTexts(source, tokens) {
   const texts = [];
   for (const pipeline of pipelinesOf(source, tokens)) {
-    const fed = [...hereStringTexts(source, pipeline), ...pipedEchoTexts(source, pipeline)];
+    // echo and printf also return their arguments on their own, and a printed newline ends the same command: a text that repeats is read once.
+    const fed = [...new Set([...hereStringTexts(source, pipeline), ...pipedEchoTexts(source, pipeline)].map((text) => text.replace(/\n+$/, '')))];
     if (fed.length > 0 && pipelineShells(source, pipeline).length > 0) appendAll(texts, fed);
   }
   return texts;
@@ -1692,11 +1708,17 @@ function destructiveCommandTargets(command, cwd) {
       }
       if (index < topLevel) location = moveLocation(location, commands[index], grouped);
     }
-    if (targets.length === 0 && oversized) return [{ label: OVERSIZED_LABEL, dir: location.dir, gitArgs: null, targetUncertain: true }];
-    // The second detector reads the command line as text, and only when the splitter found no target: it gives one target, the first label it finds.
-    if (targets.length === 0) {
+    // The targets of the labels dev knows are the ones the second detector does not replace. The reason of an oversized text is never dropped beside a new label.
+    const onlyNew = targets.every((target) => NEW_LABELS.has(target.label));
+    if (oversized && onlyNew) return [...targets, { label: OVERSIZED_LABEL, dir: location.dir, gitArgs: null, targetUncertain: true }];
+    // The second detector reads the command line as text, and only when the splitter found no target of a label dev knows: it gives one target, the first label it finds.
+    // With targets of new labels it reads the line without those labels.
+    if (onlyNew) {
       activeBudget = freshBudget();
+      const previousSkip = skipNewLabels;
+      skipNewLabels = targets.length > 0;
       const label = parsedDestructiveLabel(command, new Set(), assigned, true);
+      skipNewLabels = previousSkip;
       if (label) targets.push({ label, dir: cwd, gitArgs: null, targetUncertain: true });
     }
     return targets;
@@ -1732,6 +1754,19 @@ const WORK_TREE_LABELS = new Set([
   LABELS.pathspecFromFile,
 ]);
 
+// The indexes of the words before the subcommand that hold the directory or the worktree git acts on: the value of -C, --git-dir or --work-tree
+// (also when the option and its value are joined by =), and the value of -c core.worktree=...
+function locationWordIndexes(tokens, end) {
+  const found = [];
+  for (let at = 0; at < end; at += 1) {
+    const word = tokens[at];
+    if (word === '-C' || word === '--git-dir' || word === '--work-tree') found.push(at + 1);
+    else if (/^(--git-dir|--work-tree)=/.test(word)) found.push(at);
+    else if (word === '-c' && /^core\.worktree=/.test(tokens[at + 1] ?? '')) found.push(at + 1);
+  }
+  return found;
+}
+
 function destructiveTarget(label, tokens, location) {
   const command = commandStart(tokens);
   // An omc command has no git -C: it runs in the directory of the shell, which the guard tracks. Only an xargs input can make that uncertain.
@@ -1744,8 +1779,8 @@ function destructiveTarget(label, tokens, location) {
   // A push and a branch deletion read the repository, not the work tree, so --work-tree leaves their target certain (see gitInvocation).
   if (invocation.workTree === true && WORK_TREE_LABELS.has(label)) uncertain = true;
   if (setsGitLocation(tokens, command)) uncertain = true;
-  // A substitution in a word before the subcommand (the value of -C) makes the directory unknown; an assignment before git does not count.
-  if ([...(substitutedWords.get(tokens) ?? [])].some((at) => at < invocation.index && !isAssignment(tokens[at]))) uncertain = true;
+  // A substitution in the value of -C, --git-dir, --work-tree or core.worktree (before the subcommand) makes the directory unknown; in another word before it (-c user.name, sudo -u) it does not.
+  if (locationWordIndexes(tokens, invocation.index).some((at) => substitutedWords.get(tokens)?.has(at))) uncertain = true;
   // A branch name that holds a substitution (git branch -f "ma$(x)") is not the literal word the splitter keeps: the branch it names is uncertain.
   if (label === LABELS.branchOverwrite) {
     const name = overwrittenBranchIndex(invocation.args);

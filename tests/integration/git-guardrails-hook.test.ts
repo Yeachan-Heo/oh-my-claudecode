@@ -2728,4 +2728,47 @@ describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', ()
 
     expect(result.code).toBe(2);
   });
+
+  function committedRepo(): string {
+    const repo = freshGitDir();
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '--allow-empty', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
+    return repo;
+  }
+
+  it('refuses a hook-bypass commit after a branch overwrite of a new name', async () => {
+    const result = await runHook('git branch -f nowa && git commit --no-verify -am wip', { OMC_GIT_GUARDRAILS: '1' }, committedRepo());
+
+    expect(result.code).toBe(2);
+  });
+
+  it('refuses a hard reset after a branch overwrite of a new name', async () => {
+    const result = await runHook('git branch -f nowa; git reset --hard>/dev/null', { OMC_GIT_GUARDRAILS: '1' }, committedRepo());
+
+    expect(result.code).toBe(2);
+  });
+
+  it('refuses a stash removal with a target-unknown snapshot followed by a hard reset', async () => {
+    const result = await runHook('git stash drop; git reset --hard>/dev/null', { OMC_GIT_GUARDRAILS: '0', OMC_PRESERVE_DIRTY: 'require' }, committedRepo());
+
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('target-unknown');
+  });
+
+  it('allows a hard reset whose -c value holds a substitution on a clean tree', async () => {
+    const result = await runHook('git -c user.name="$(id -un)" reset --hard', { OMC_PRESERVE_DIRTY: 'require' }, committedRepo());
+
+    expect(result.code).toBe(0);
+  });
+
+  it('allows a sudo-wrapped hard reset whose user holds a substitution on a clean tree', async () => {
+    const result = await runHook('sudo -u "$(id -un)" git reset --hard', { OMC_PRESERVE_DIRTY: 'require' }, committedRepo());
+
+    expect(result.code).toBe(0);
+  });
+
+  it('allows a branch overwrite of a new name alone', async () => {
+    const result = await runHook('git branch -f nowa', { OMC_GIT_GUARDRAILS: '1' }, committedRepo());
+
+    expect(result.code).toBe(0);
+  });
 });
