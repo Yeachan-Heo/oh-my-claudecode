@@ -284,7 +284,7 @@ describe('post-tool-use-failure.mjs failure series (on by default)', () => {
     expect(texts[3]).toContain('[OMC FAILURE SERIES: FINAL]');
     const state = readState(cwd, sid);
     expect(state.retry_count).toBe(4);
-    expect(state.error_key).toMatch(/^mut\|Bash\|/);
+    expect(state.error_key).toMatch(/^[0-9a-f]{16}$/); // a fixed-length key (94dca06522, #6188); the path is checked through path_hash
     expect(state.path_hash).toMatch(/^[0-9a-f]{16}$/);
   }, 45000);
 
