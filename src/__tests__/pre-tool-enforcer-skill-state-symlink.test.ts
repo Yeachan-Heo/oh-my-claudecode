@@ -1,5 +1,5 @@
 import { spawnSync } from 'child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -80,6 +80,7 @@ describe('skill active state', () => {
     const run = runSkillCall(attacked.home, attacked.project);
 
     expect(run.status).toBe(0);
+    expect(lstatSync(join(sessionDir, 'skill-active-state.json.tmp')).isSymbolicLink()).toBe(true);
     expect(readFileSync(victim, 'utf-8')).toBe('ORIGINAL');
   });
 
@@ -101,6 +102,7 @@ describe('skill active state', () => {
     const run = runSkillCall(attacked.home, attacked.project);
 
     expect(run.status).toBe(0);
+    expect(lstatSync(join(sessionDir, 'skill-active-state.json')).isSymbolicLink()).toBe(true);
     expect(readFileSync(victim, 'utf-8')).toBe('ORIGINAL');
   });
 
