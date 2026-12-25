@@ -327,6 +327,50 @@ describe('omc launch keeps the session state written into the runtime config dir
     expect(readJson(join(rebuiltDir, '.claude.json')).mcpServers).toEqual({ base: { command: 'base-mcp' } });
   });
 
+  it('a base projects link to nothing stops the launch when the runtime projects hold transcripts, and deletes nothing', () => {
+    const profileDir = makeProfileDir({});
+    const runtimeDir = prepareOmcLaunchConfigDir(profileDir);
+    const missing = join(tempRoot, 'missing-projects');
+    rmSync(join(profileDir, 'projects'), { recursive: true, force: true });
+    symlinkSync(missing, join(profileDir, 'projects'), 'dir');
+    rmSync(join(runtimeDir, 'projects'), { force: true });
+    mkdirSync(join(runtimeDir, 'projects', 'p'), { recursive: true });
+    writeFileSync(join(runtimeDir, 'projects', 'p', 't.jsonl'), 'kept\n');
+
+    expect(() => prepareOmcLaunchConfigDir(profileDir)).toThrow(`links to ${missing}`);
+    expect(readFileSync(join(runtimeDir, 'projects', 'p', 't.jsonl'), 'utf-8')).toBe('kept\n');
+    expect(lstatSync(join(profileDir, 'projects')).isSymbolicLink()).toBe(true);
+  });
+
+  it('a base history link to nothing stops the launch when the runtime history has lines, and deletes nothing', () => {
+    const profileDir = makeProfileDir({});
+    const runtimeDir = prepareOmcLaunchConfigDir(profileDir);
+    const missing = join(tempRoot, 'missing-history.jsonl');
+    rmSync(join(profileDir, 'history.jsonl'), { force: true });
+    symlinkSync(missing, join(profileDir, 'history.jsonl'));
+    rmSync(join(runtimeDir, 'history.jsonl'), { force: true });
+    writeFileSync(join(runtimeDir, 'history.jsonl'), 'first\n');
+
+    expect(() => prepareOmcLaunchConfigDir(profileDir)).toThrow(`links to ${missing}`);
+    expect(readFileSync(join(runtimeDir, 'history.jsonl'), 'utf-8')).toBe('first\n');
+    expect(lstatSync(join(profileDir, 'history.jsonl')).isSymbolicLink()).toBe(true);
+  });
+
+  it('base links to nothing do not stop the launch when the runtime dir has no session data to move', () => {
+    const profileDir = makeProfileDir({});
+    const runtimeDir = prepareOmcLaunchConfigDir(profileDir);
+    rmSync(join(profileDir, 'projects'), { recursive: true, force: true });
+    symlinkSync(join(tempRoot, 'missing-projects'), join(profileDir, 'projects'), 'dir');
+    rmSync(join(profileDir, 'history.jsonl'), { force: true });
+    symlinkSync(join(tempRoot, 'missing-history.jsonl'), join(profileDir, 'history.jsonl'));
+    rmSync(join(runtimeDir, 'projects'), { force: true });
+    mkdirSync(join(runtimeDir, 'projects'));
+    rmSync(join(runtimeDir, 'history.jsonl'), { force: true });
+    writeFileSync(join(runtimeDir, 'history.jsonl'), '\n');
+
+    expect(() => prepareOmcLaunchConfigDir(profileDir)).not.toThrow();
+  });
+
   it('an MCP server removed from the base config does not come back on relaunch', () => {
     const profileDir = makeProfileDir({ mcpServers: { base: { command: 'base-mcp' }, gone: { command: 'gone-mcp' } } });
     prepareOmcLaunchConfigDir(profileDir);

@@ -695,6 +695,19 @@ function appendMissingLines(sourcePath: string, targetPath: string): void {
   appendFileSync(targetPath, `${separator}${missing.join('\n')}\n`);
 }
 
+// A base entry that is a link to nothing has no target for session data to land in.
+function danglingLinkTarget(path: string): string | null {
+  if (!lstatOrNull(path)?.isSymbolicLink()) return null;
+  if (statSync(path, { throwIfNoEntry: false })) return null;
+  return resolve(dirname(path), readlinkSync(path));
+}
+
+// Whether a runtime session entry holds anything to move: a file with a non-blank line, or a dir with an entry.
+function hasSessionData(sourcePath: string, kind: 'file' | 'dir'): boolean {
+  if (kind === 'file') return readFileSync(sourcePath, 'utf-8').trim() !== '';
+  return readdirSync(sourcePath).length > 0;
+}
+
 // Moves session data an older runtime dir holds into the base dir. Only the missing part is copied; later starts find
 // links in the runtime dir and copy nothing.
 // Returns the session links that could not be moved into the base dir.
@@ -707,7 +720,13 @@ function migrateSessionData(runtimeConfigDir: string, baseConfigDir: string): st
       const sourcePath = join(fromDir, name);
       const sourceStat = lstatOrNull(sourcePath);
       if (!sourceStat || sourceStat.isSymbolicLink()) continue;
-      const targetPath = kind === 'dir' ? linkedSessionDir(join(baseConfigDir, name)) : join(baseConfigDir, name);
+      const basePath = join(baseConfigDir, name);
+      const linkTarget = danglingLinkTarget(basePath);
+      // Stops before the swap, so the runtime dir and its session data stay where they are.
+      if (linkTarget !== null && hasSessionData(sourcePath, kind)) {
+        throw new Error(`Cannot move session data from ${sourcePath}: ${basePath} links to ${linkTarget}, which does not exist. Nothing was deleted; fix or remove the link and start again.`);
+      }
+      const targetPath = kind === 'dir' ? linkedSessionDir(basePath) : basePath;
       if (kind === 'file' && lstatOrNull(targetPath)) appendMissingLines(sourcePath, targetPath);
       else copyMissingEntry(sourcePath, sourceStat, targetPath, unmovedLinks);
     } catch (error) {
@@ -1777,7 +1796,7 @@ function tmuxServerEnvironmentNames(): string[] {
   const names: string[] = [];
   for (const args of [['show-environment'], ['show-environment', '-g']]) {
     try {
-      for (const line of tmuxExec(args).split('\n')) {
+      for (const line of tmuxExec(args, { stdio: ['ignore', 'pipe', 'ignore'] }).split('\n')) {
         const separator = line.indexOf('=');
         if (separator > 0) names.push(line.slice(0, separator));
       }
