@@ -13,7 +13,9 @@
  */
 
 import * as fs from 'fs';
-import { join } from 'path';
+import { dirname, join } from 'path';
+
+import { getStateSessionOwner, writeStateFileLockedIf } from '../../lib/mode-state-io.js';
 
 export const RALPH_CLOSEOUT_FILENAME = 'ralph-closeout.json';
 
@@ -69,6 +71,22 @@ export function writeCloseout(
   } catch {
     return false;
   }
+}
+
+/**
+ * A verified closeout ends the run: the sibling ralph-state.json of the same session becomes inactive. The state is rewritten
+ * under its lock and atomically, and only while it is still this session's active ralph state.
+ */
+export function deactivateRalphStateForCloseout(
+  closeoutFile: string,
+  sessionId: string,
+  now: Date = new Date(),
+): ReturnType<typeof writeStateFileLockedIf> {
+  return writeStateFileLockedIf(
+    join(dirname(closeoutFile), 'ralph-state.json'),
+    (current) => current.active === true && getStateSessionOwner(current) === sessionId,
+    (current) => ({ ...current, active: false, completed_at: now.toISOString() }),
+  );
 }
 
 /**

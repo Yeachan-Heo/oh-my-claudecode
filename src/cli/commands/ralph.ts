@@ -42,7 +42,7 @@ import {
 import { cachedResultFor, isRememberable, readVerifyCache, verifyCachePath, writeVerifyCache, type VerifyCache } from '../../hooks/ralph/verify-cache.js';
 import { currentTreeBinding, TREE_BINDING_BUDGET_MS } from '../../lib/tree-binding.js';
 import { findPrdPath, getPrdGoverningCriteriaRevision, getPrdStatus, readPrd, readPrdFromPath } from '../../hooks/ralph/prd.js';
-import { closeoutPath, isCloseoutSatisfied, isDeslopStatus, readCloseout, writeCloseout } from '../../hooks/ralph/closeout.js';
+import { closeoutPath, deactivateRalphStateForCloseout, isCloseoutSatisfied, isDeslopStatus, readCloseout, writeCloseout } from '../../hooks/ralph/closeout.js';
 import { executePlanActions, loadMapRecords, parseMapRef, planFromMap, renderActionOutcomes, renderMapPlan } from '../../factory/map-ingest.js';
 import { composeMapPrd, criteriaItems, finalizeMapRun, launchGate, mapRunTaskPrompt, readMapRunSidecar } from '../../factory/map-run.js';
 import { AFK_INCLUDE_USER_SETTINGS_ENV, defaultSpawnFn, factoryLinkArgv } from '../../hooks/session-end/spawn-next.js';
@@ -812,11 +812,20 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
     const closeoutNote = closeoutBlocked
       ? 'the PRD is complete but no closeout record matches its criteria revision; run `omc ralph closeout --deslop completed|skipped` before Step 7.6'
       : null;
+    // The deslop record is written before Step 7.6, so only a successful final
+    // verification ends the run and releases the sibling ralph state.
+    const deactivateAfterSuccessfulVerification = () => {
+      if (sessionId && closeout.required && closeout.satisfied) {
+        deactivateRalphStateForCloseout(closeoutPath(stateRoot, sessionId), sessionId, now);
+      }
+    };
     // When no feedback commands exist, still emit JSON with closeout judgment.
     if (options.json) {
       const noCommandsNote = commands.length === 0 ? 'no feedback commands: declare feedbackCommands in the PRD or add package.json build/lint/test scripts' : null;
       console.log(JSON.stringify({ sessionId: sessionId || null, baselinePresent: Boolean(gateBaseline), commands, newFailures: diff.newSignatures, resolvedFailures: diff.resolvedSignatures, unrunnableCommands, timedOutCommands, reusedCommands, closeout, closeoutError: closeoutNote, ...(noCommandsNote ? { note: noCommandsNote } : {}) }));
-      return diff.newSignatures.length > 0 || newlyTimedOut.length > 0 || closeoutBlocked ? 1 : 0;
+      const failed = diff.newSignatures.length > 0 || newlyTimedOut.length > 0 || closeoutBlocked;
+      if (!failed) deactivateAfterSuccessfulVerification();
+      return failed ? 1 : 0;
     }
     for (const command of reusedCommands) console.log(`ralph verify: reused the remembered result of "${command}" from ${cachePath} (same HEAD and tree)`);
     // Report no commands case only when not outputting JSON (JSON case is above).
@@ -828,6 +837,7 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
         return 1;
       } else {
         console.log(message);
+        deactivateAfterSuccessfulVerification();
         return 0;
       }
     }
@@ -871,6 +881,7 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
       console.log(`ralph verify: ${stillUnrunnable.length} feedback command(s) remain unrunnable; no comparison was possible`);
       for (const command of stillUnrunnable) console.log(`  unavailable: ${command}`);
       if (closeoutNote) console.log(`ralph verify: ${closeoutNote}`);
+      if (!closeoutBlocked) deactivateAfterSuccessfulVerification();
       return closeoutBlocked ? 1 : 0;
     }
     const note = diff.resolvedSignatures.length > 0 ? ` (${diff.resolvedSignatures.length} baseline failure(s) resolved)` : '';
@@ -878,6 +889,7 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
       console.log(`ralph verify: ${closeoutNote}`);
       return 1;
     }
+    deactivateAfterSuccessfulVerification();
     console.log(`ralph verify: clean vs baseline${note}${closeout.required ? ' + closeout recorded' : ''}`);
     return 0;
   };
