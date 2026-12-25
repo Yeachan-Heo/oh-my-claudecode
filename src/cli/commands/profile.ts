@@ -337,7 +337,7 @@ const SECRET_NAME_WORDS =
 const SECRET_NAME = new RegExp(SECRET_NAME_WORDS, 'i');
 // Secret names, a separator and the marker: `Authorization: Bearer ${T}`, `SLACK_TOKEN=${T}`, `--token "$T"`.
 // Literal text glued to the marker (`Bearer $A-literal`) fails the lookahead, so the name stays in the scan. No `+` repeat: it backtracks exponentially on long runs.
-const MARKED_VALUE = new RegExp(`(?<![\\w-])[\\w-]*(?:${SECRET_NAME_WORDS}|dsn|pat|cookie)[\\w-]*(?:\\s*[:=]\\s*|\\s+)["']*(?:(?:bearer|basic|token)\\s+)?\\0(?!["']*[^\\s"';&|)@])`, 'gi');
+const MARKED_VALUE = new RegExp(`(?<![\\w:-])[\\w-]*(?:${SECRET_NAME_WORDS}|dsn|pat|cookie)[\\w-]*(?:\\s*[:=]\\s*|\\s+)["']*(?:(?:bearer|basic|token|api-?key)\\s+["']*)?\\0(?!["'\\0]*(?:[^\\s"';&|)@\\0]|(?<!://[^\\s/]*)@))`, 'gi');
 // `dsn`, `pat` and `cookie` are names only as a whole word before `=` or `:`.
 const SHORT_NAME = /(?:^|[^a-z0-9])(?:dsn|pat|cookie)(?=[:=])/i;
 // `--max-token 100`: a flag with max, min or limit as a word of its name and a number as its value is not a secret.
