@@ -1,6 +1,6 @@
 ---
 name: stacked-delivery
-description: "Deliver dependent changes as a linear PR stack. Bind executed verification receipts to exact repository, base SHA, and head SHA. Land bottom-up with human authority."
+description: "Deliver dependent changes as a PR stack; receipts bound to base/head SHA; human lands bottom-up."
 aliases: []
 metadata:
   credits:

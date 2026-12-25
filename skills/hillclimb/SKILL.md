@@ -1,6 +1,6 @@
 ---
 name: hillclimb
-description: "Sustained single-metric improvement loop — hypothesis, before/after measurement against a fixed baseline, decision log, one accepted commit per verified win. For targets climbed over multiple rounds; not one-off fixes."
+description: "Sustained single-metric improvement loop, measured before and after. Not for one-off fixes."
 aliases: []
 metadata:
   credits:

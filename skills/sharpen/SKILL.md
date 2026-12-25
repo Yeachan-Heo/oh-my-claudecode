@@ -1,6 +1,6 @@
 ---
 name: sharpen
-description: "Aim a vague task at its real target without overspecifying: name the consumer, the observable change, the done-check, and the non-goals; at most one question when a real fork remains."
+description: "Aim a vague task at its real target: name consumer, observable change, done-check, non-goals."
 aliases: []
 metadata:
   credits:

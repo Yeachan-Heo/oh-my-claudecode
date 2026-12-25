@@ -1,6 +1,6 @@
 ---
 name: babysit
-description: "Capture one explicit repository/PR observation with native watch-pr (or classify a supplied one), fix the reported blockers, and stop at merge-readiness. Never merges, rebases, or force-pushes."
+description: "Watch one repo/PR, fix reported blockers, stop at merge-readiness. Never merges or force-pushes."
 aliases: []
 metadata:
   credits:

@@ -1,6 +1,6 @@
 ---
 name: interrogate
-description: "Adversarial review of a design or the merge-base-through-working-tree diff. Isolated reviewers prove failures with real runs, keep product files read-only, and report root-cause-deduplicated findings without fixes."
+description: "Adversarial review of a design or the working-tree diff, with real runs; reports, no fixes."
 aliases: []
 metadata:
   credits:

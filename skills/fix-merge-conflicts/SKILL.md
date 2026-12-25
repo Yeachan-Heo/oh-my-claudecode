@@ -1,6 +1,6 @@
 ---
 name: fix-merge-conflicts
-description: "Resolve merge conflicts non-interactively: start the integration, read both sides' intent from their commits, preserve both intents, validate on the resolved tree. Never force-pushes shared branches."
+description: "Resolve merge conflicts non-interactively, keeping both intents; never force-pushes."
 aliases: []
 metadata:
   credits:

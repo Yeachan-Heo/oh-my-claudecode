@@ -1,6 +1,6 @@
 ---
 name: bro
-description: "Restate the last technical message in plain human language — no jargon, no shorthand, every fact and number kept. For 'say it plainly' or when a reply was too dense."
+description: "Restate the last technical message in plain language, keeping every fact. For 'say it plainly'."
 aliases: []
 metadata:
   credits:

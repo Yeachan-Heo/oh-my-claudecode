@@ -1,6 +1,6 @@
 ---
 name: benchmark-checklist
-description: "Vet a measurement before running, reporting, or acting on it. Set claim and threshold. Check real work, production tuning, limiter, repeated runs, and physical limits. Give a one-run ballpark only on explicit request."
+description: "Vet a measurement before running, reporting or acting on it: claim, threshold, repeats, limiter."
 aliases: []
 metadata:
   credits:
