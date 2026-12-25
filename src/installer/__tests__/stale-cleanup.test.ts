@@ -22,7 +22,7 @@ vi.mock('fs', async () => {
     lstatSync: fsMocks.lstatSync,
   };
 });
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync, readFileSync, rmSync, symlinkSync } from 'fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, writeFileSync, readFileSync, rmSync, symlinkSync } from 'fs';
 import { createHash } from 'crypto';
 import { join } from 'path';
 import { tmpdir } from 'os';
@@ -850,6 +850,57 @@ describe('prunePluginDuplicateSkills', () => {
 
     expect(removed).not.toContain('omc-plan');
     expect(existsSync(aliasSkillDir)).toBe(true);
+  });
+
+  it('removes an unmarked copy that is identical to the bundled skill, file for file (#2252)', async () => {
+    vi.resetModules();
+    const { prunePluginDuplicateSkills: prune, SKILLS_DIR: skillsDir } = await import('../index.js');
+
+    mkdirSync(skillsDir, { recursive: true });
+    cpSync(join(process.cwd(), 'skills', 'ultragoal'), join(skillsDir, 'ultragoal'), { recursive: true });
+
+    expect(prune(log)).toContain('ultragoal');
+    expect(existsSync(join(skillsDir, 'ultragoal'))).toBe(false);
+  });
+
+  it('ignores .DS_Store, Thumbs.db and __pycache__ when comparing an unmarked copy with the bundled skill', async () => {
+    vi.resetModules();
+    const { prunePluginDuplicateSkills: prune, SKILLS_DIR: skillsDir } = await import('../index.js');
+
+    mkdirSync(skillsDir, { recursive: true });
+    const dir = join(skillsDir, 'ultragoal');
+    cpSync(join(process.cwd(), 'skills', 'ultragoal'), dir, { recursive: true });
+    mkdirSync(join(dir, '__pycache__'), { recursive: true });
+    writeFileSync(join(dir, '__pycache__', 'helper.cpython-312.pyc'), 'bytecode\n');
+    writeFileSync(join(dir, '.DS_Store'), 'finder\n');
+    writeFileSync(join(dir, 'Thumbs.db'), 'thumbs\n');
+
+    expect(prune(log)).toContain('ultragoal');
+    expect(existsSync(dir)).toBe(false);
+  });
+
+  it('keeps an unmarked copy of the bundled skill that holds one extra user file', async () => {
+    vi.resetModules();
+    const { prunePluginDuplicateSkills: prune, SKILLS_DIR: skillsDir } = await import('../index.js');
+
+    mkdirSync(skillsDir, { recursive: true });
+    const dir = join(skillsDir, 'ultragoal');
+    cpSync(join(process.cwd(), 'skills', 'ultragoal'), dir, { recursive: true });
+    writeFileSync(join(dir, 'notes.txt'), 'mine\n');
+
+    expect(prune(log)).not.toContain('ultragoal');
+    expect(existsSync(join(dir, 'notes.txt'))).toBe(true);
+  });
+
+  it('keeps an identical unmarked copy under a name the bundle does not ship', async () => {
+    vi.resetModules();
+    const { prunePluginDuplicateSkills: prune, SKILLS_DIR: skillsDir } = await import('../index.js');
+
+    mkdirSync(skillsDir, { recursive: true });
+    cpSync(join(process.cwd(), 'skills', 'ultragoal'), join(skillsDir, 'moj-trace'), { recursive: true });
+
+    expect(prune(log)).not.toContain('moj-trace');
+    expect(existsSync(join(skillsDir, 'moj-trace', 'SKILL.md'))).toBe(true);
   });
 
   it('preserves omc-learned directory', async () => {

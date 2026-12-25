@@ -1449,8 +1449,9 @@ export function prunePluginDuplicateSkills(log: (msg: string) => void): string[]
     if (!existsSync(skillMdPath)) continue;
 
     try {
-      // Remove the directory only when every file in it is OMC's; a user's edit or an extra file keeps it whole.
-      if (isOwnedSkillTree(skillDir, sourceDir)) {
+      // Remove the directory when it is OMC's (marked, every file OMC's) or an exact copy of the bundled skill (#2252);
+      // a user's edit, an extra file or historical content without the marker keeps it whole.
+      if (isOwnedSkillTree(skillDir, sourceDir) || isCurrentBundledSkillCopy(skillDir, sourceDir)) {
         rmSync(skillDir, { recursive: true, force: true });
         removed.push(entry.name);
         log(`  Pruned plugin-duplicate skill: ${entry.name}/`);
@@ -2555,6 +2556,24 @@ function isOwnedSkillTree(skillDir: string, sourceDir: string | null): boolean {
     if (file === OMC_MANAGED_SKILL_MARKER || isIgnoredSkillFile(file)) return true;
     const sha256 = skillFileSha256(join(skillDir, file));
     return sha256 !== null && isOmcSkillSha256(sha256, owned);
+  });
+}
+
+/**
+ * A directory without the marker is a duplicate only when it is an exact copy of the bundled skill: the same files, each
+ * equal by normalized digest. OS and interpreter debris does not count; a missing or extra file keeps the directory.
+ */
+function isCurrentBundledSkillCopy(skillDir: string, sourceDir: string): boolean {
+  const copy = listSkillTreeFiles(skillDir);
+  const bundled = listSkillTreeFiles(sourceDir);
+  if (copy === null || bundled === null) return false;
+  const copyFiles = copy.filter((file) => !isIgnoredSkillFile(file));
+  const bundledFiles = new Set(bundled.filter((file) => !isIgnoredSkillFile(file)));
+  if (copyFiles.length !== bundledFiles.size) return false;
+  return copyFiles.every((file) => {
+    if (!bundledFiles.has(file)) return false;
+    const sha256 = skillFileSha256(join(skillDir, file));
+    return sha256 !== null && sha256 === skillFileSha256(join(sourceDir, file));
   });
 }
 
