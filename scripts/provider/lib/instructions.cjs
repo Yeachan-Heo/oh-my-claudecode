@@ -675,14 +675,14 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, readRules
   // keeps the same set of the paths it has visited and has no other limit on the number of imports.
   // The queue is ordered by depth, so the first occurrence of a text is the shallowest one.
   const queued = new Set();
-  // An import written by a file of the config directory is a candidate of its own: the same path named by a
-  // file of the repo is judged separately, so neither answer hides the other.
-  const queueKey = (file, userImport) => (userImport ? `user\n${file}` : file);
-  const enqueue = (file, depth, chain, above, chainDir, userImport = false) => {
-    const key = queueKey(file, userImport);
+  // A candidate is judged under the owner of the file that names it (see ownerOf): the same path named by a
+  // repository file and by a user file is two candidates, so neither answer hides the other.
+  const queueKey = (file, origin) => `${origin}\n${file}`;
+  const enqueue = (file, depth, chain, above, chainDir, origin) => {
+    const key = queueKey(file, origin);
     if (queued.has(key)) return false;
     queued.add(key);
-    queue.push({ file, depth, chain, above, chainDir, userImport });
+    queue.push({ file, depth, chain, above, chainDir, origin });
     return true;
   };
   const configDirectory = configDir || join(home || homedir(), '.claude');
@@ -691,7 +691,7 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, readRules
   // not queue it again as project instructions, or the append would repeat a prompt the session
   // already carries. Judged on the resolved path, like every candidate.
   const userInstructionFile = (() => { const f = join(configDirectory, 'CLAUDE.md'); try { return realpathSync(f); } catch { return resolve(f); } })();
-  // The real path of the config directory: a file under it wrote its imports itself (the user's own files).
+  // The real path of the config directory (the owner test of ownerOf and the gate on repository files).
   const configReal = (() => { try { return realpathSync(configDirectory); } catch { return resolve(configDirectory); } })();
   // The task directory of this worker run. A chain file whose directory lies inside it (the task
   // directory itself or a worktree below it) passes the task-area boundary like an import target; a
@@ -710,6 +710,27 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, readRules
     let d;
     try { d = realpathSync(dir); } catch { d = resolve(dir); }
     return !pathWithin(d, taskDir);
+  };
+  // The repository of the working directory: the nearest directory of its real path that holds a .git entry (a
+  // directory, or a file in a worktree). Without one the task directory stands for it.
+  const repoRoot = (() => {
+    for (let d = realCwd; ; d = dirname(d)) {
+      if (existsSync(join(d, '.git'))) return d;
+      if (dirname(d) === d) return taskDir;
+    }
+  })();
+  // A repository that lies inside the config directory: its own files are under its root, the rest of the config
+  // directory is not. A repository above the config directory (a dotfiles repository at home) says nothing here.
+  const repoInConfig = pathWithin(repoRoot, configReal);
+  // The owner of a chain file, judged by the real directory that names it: the user (under the config directory
+  // and outside the repository), the machine rules (above the task directory and outside the repository), or the
+  // repository. An import has the owner of the file that names it, so a file of the repository never reaches the
+  // config directory through an import, a link or an import chain.
+  const ownerOf = (dir, above) => {
+    let d;
+    try { d = realpathSync(dir); } catch { d = resolve(dir); }
+    if (pathWithin(d, configReal) && !pathWithin(d, repoRoot)) return 'user';
+    return above && !pathWithin(d, repoRoot) ? 'machine' : 'repo';
   };
   const budget = totalLimit === null ? TOTAL_LIMIT_FILE : (Number.isFinite(totalLimit) ? totalLimit : TOTAL_LIMIT_ARG);
   // The execve parenthetical of the budget line names the fallback road only; on the file road no
@@ -735,12 +756,14 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, readRules
   // The chain walks the physical working directory (realCwd), like the host: a working directory
   // named through a link must not carry the instruction files of the ancestors of the link.
   for (const dir of chainDirectories(realCwd).reverse()) { // root first, like the host lists the files it loads
-    for (const name of INSTRUCTION_NAMES) enqueue(join(dir, name), 0, true, aboveTask(dir), dir);
+    const above = aboveTask(dir);
+    const origin = ownerOf(dir, above);
+    for (const name of INSTRUCTION_NAMES) enqueue(join(dir, name), 0, true, above, dir, origin);
   }
   let total = 0; // bytes of UTF-8 of the sections carried so far, against the budget
   const beyondDepth = []; // the import targets beyond the depth limit, summarized in one line
   for (let i = 0; i < queue.length; i++) {
-    const { file, depth, chain, above, chainDir, userImport } = queue[i];
+    const { file, depth, chain, above, chainDir, origin } = queue[i];
     let real = null;
     try {
       if (!existsSync(file)) continue; // a missing file: silently, like the host (no refusal line for what is not there)
@@ -752,6 +775,11 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, readRules
     }
     let text = null;
     try {
+      // A file named by the repository does not reach a file of the config directory outside the task directory: a
+      // link, ../, an absolute path or an import chain may not lead it there. The refusal names the path and is judged
+      // before the seen check, so a file the machine rules already carried cannot hide it. It is not marked seen, so
+      // the same file named by a user file is still judged on its own.
+      if (origin === 'repo' && !pathWithin(real, taskDir) && pathWithin(real, configReal) && !(repoInConfig && pathWithin(real, repoRoot))) { warnings.push(`instruction file ${file} not carried: it resolves to ${real}, a file of the config directory outside the task working directory, and a file of the repository may not reach it; skipped${chain ? '' : ' (the import text stays as written in the file)'}; move or copy the file into the working directory or inline its text`); continue; }
       if (seen.has(real)) continue;
       if (real === userInstructionFile) { seen.add(real); continue; } // the host loads it through the user source; queued again it would duplicate the append
       // The resolved path judged before the file is opened at all; every refusal is one line with the
@@ -784,11 +812,6 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, readRules
       if (chain && above) {
         if (!withinArea(real, [chainDir])) { warnings.push(`instruction file ${file} not carried: it lies outside the directory the link sits in (${chainDir}); skipped; move the file into that directory or inline its text`); continue; }
       } else if (!withinArea(real, area2)) { warnings.push(`instruction file ${file} not carried: it lies outside the task working directory and the config directory; skipped; move or copy the file into the working directory or inline its text`); seen.add(real); continue; }
-      // An import whose resolved target lies outside the task directory is followed only when a file of the config
-      // directory wrote it. A repo file reaches such a target by a link, ../, an absolute path or an import chain, and
-      // that import stays refused: its text stays in the file and the warning names it. Not marked seen, so a
-      // reference from the config directory is still judged on its own.
-      if (!chain && !userImport && !pathWithin(real, taskDir)) { warnings.push(`instruction file ${file}: import not followed: it lies outside the task working directory and the file importing it is not a file of the config directory (${configDirectory}); the import text stays as written; move the file into the working directory or inline its text`); continue; }
       // From here the file is settled for this run: every later reference to the same resolved path is
       // skipped without reopening it (one warning per path, one open per path), also when the budget
       // is already full or the read itself refuses the file (a NUL byte, a size over the per-file
@@ -812,7 +835,6 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, readRules
       continue;
     }
     if (text === null) continue;
-    const fromUser = pathWithin(real, configReal); // this file lies under the config directory: its imports are the user's own
     let found = [];
     try { found = importsOf(file, text, real); } catch (e) {
       // The imports of a carried file that cannot be read are not followed.
@@ -827,7 +849,7 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, readRules
     if (depth >= IMPORT_DEPTH) {
       try {
         for (const imp of found) {
-          const key = queueKey(imp, fromUser);
+          const key = queueKey(imp, origin);
           if (!queued.has(key) && queued.add(key) && existsSync(imp)) beyondDepth.push(imp);
         }
       } catch (e) {
@@ -835,7 +857,7 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, readRules
       }
       continue;
     }
-    for (const imp of found) enqueue(imp, depth + 1, false, false, undefined, fromUser);
+    for (const imp of found) enqueue(imp, depth + 1, false, false, undefined, origin);
   }
   if (beyondDepth.length) warnings.push(`instruction imports beyond the import depth limit ${IMPORT_DEPTH}: ${beyondDepth.length} skipped (first: ${beyondDepth[0]}); flatten the imports so that no chain is deeper than ${IMPORT_DEPTH}`);
   return { entries, warnings };
