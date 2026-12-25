@@ -2483,13 +2483,13 @@ describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', ()
     expect(manifestOf(repo)).toMatchObject({ targetUncertain: true });
   });
 
-  it('takes one snapshot when the same blocked command runs twice', async () => {
+  it('takes no snapshot when the guard refuses the same command twice', async () => {
     const repo = dirtyRepo();
     const env = { OMC_GIT_GUARDRAILS: '1', ...preserve };
 
     expect((await runHook('git reset --hard', env, repo)).code).toBe(2);
     expect((await runHook('git reset --hard', env, repo)).code).toBe(2);
-    expect(snapshots(repo)).toHaveLength(1);
+    expect(snapshots(repo)).toHaveLength(0);
   });
 
   it('records the tip of a branch that git branch -D deletes, without a tree snapshot', async () => {
