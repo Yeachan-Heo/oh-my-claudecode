@@ -741,17 +741,16 @@ cmd_kill() {
     local worktree_path=$(echo "$session_json" | jq -r '.worktree')
     local source_repo=$(echo "$session_json" | jq -r '.source_repo')
 
+    # Remove worktree first: a dirty or missing one is refused before tmux is touched, and the session stays registered.
+    psm_remove_worktree "$source_repo" "$worktree_path" || return 1
+    log_info "Removed worktree: $worktree_path"
+
     # Kill tmux
     psm_kill_tmux_session "$tmux_name"
     log_info "Killed tmux session: $tmux_name"
 
-    # Remove worktree
-    # Refused for a worktree with uncommitted changes (or one already gone): the session then stays in the registry.
-    psm_remove_worktree "$source_repo" "$worktree_path" || return 1
-    log_info "Removed worktree: $worktree_path"
-
     # Remove from registry
-    psm_remove_session "$session_id"
+    psm_remove_session "$session_id" || return 1
     log_info "Removed from registry"
 
     log_success "Session killed: $session_id"

@@ -52,13 +52,34 @@ psm_bootstrap_review_dependencies() {
     return 0
 }
 
-# Prints nothing. Returns 0 when the clone can take extensions.worktreeConfig without a change in its behaviour:
-# core.bare must not be true, and core.worktree must not be set in the shared config. Otherwise returns 1.
-# Usage: psm_review_clone_supports_worktree_config <local_repo>
-psm_review_clone_supports_worktree_config() {
+# Moves core.bare and core.worktree from the clone's shared config to config.worktree of its main worktree, the file git
+# reads them from once extensions.worktreeConfig is set. Git makes the same move itself. Call it after the extension is
+# set: the key then stays readable in one of the two files at every step, so a failure never drops it from both.
+# Usage: psm_move_core_keys_to_worktree_config <local_repo>
+psm_move_core_keys_to_worktree_config() {
     local local_repo="$1"
-    [[ "$(git -C "$local_repo" config --local --type=bool --get core.bare 2>/dev/null)" != true ]] || return 1
-    ! git -C "$local_repo" config --local --get core.worktree >/dev/null 2>&1
+    local git_dir key value
+    git_dir="$(cd "$local_repo" && cd "$(git rev-parse --git-dir)" && pwd)" || return 1
+    for key in core.bare core.worktree; do
+        value="$(git -C "$local_repo" config --local --get "$key" 2>/dev/null)" || continue
+        git config --file "${git_dir}/config.worktree" "$key" "$value" || return 1
+        git -C "$local_repo" config --local --unset "$key" || return 1
+    done
+    return 0
+}
+
+# Adds PSM's own files to info/exclude in the clone's common git dir, which every worktree of the clone reads: .psm/,
+# .psm-session.json and the node_modules link. Without it those files make a worktree dirty, and cleanup and kill keep it.
+# Usage: psm_exclude_psm_files <local_repo>
+psm_exclude_psm_files() {
+    local local_repo="$1"
+    local common_dir pattern
+    common_dir="$(cd "$local_repo" && cd "$(git rev-parse --git-common-dir)" && pwd)" || return 1
+    mkdir -p "${common_dir}/info" || return 1
+    for pattern in /.psm/ /.psm-session.json /node_modules; do
+        grep -qxF "$pattern" "${common_dir}/info/exclude" 2>/dev/null || printf '%s\n' "$pattern" >> "${common_dir}/info/exclude" || return 1
+    done
+    return 0
 }
 
 # Turns off the PR-tree hooks for one review worktree, for good. The clone gets extensions.worktreeConfig, which lets
@@ -69,6 +90,7 @@ psm_disable_worktree_hooks() {
     local local_repo="$1"
     local worktree_path="$2"
     git -C "$local_repo" config extensions.worktreeConfig true >/dev/null 2>&1 || return 1
+    psm_move_core_keys_to_worktree_config "$local_repo" || return 1
     git -C "$worktree_path" config --worktree core.hooksPath /dev/null >/dev/null 2>&1 || return 1
     return 0
 }
@@ -100,11 +122,10 @@ psm_create_pr_worktree() {
 
     cd "$local_repo" || return 1
 
-    # Refused before anything is fetched or made: the clone's shared config would change under the extension.
-    if ! psm_review_clone_supports_worktree_config "$local_repo"; then
-        echo "error|review refused: the clone sets core.bare=true or core.worktree, which extensions.worktreeConfig would change"
+    psm_exclude_psm_files "$local_repo" || {
+        echo "error|could not write info/exclude of the clone"
         return 1
-    fi
+    }
 
     # Fetch the PR branch
     git fetch origin "pull/${pr_number}/head:psm-pr-${pr_number}-review" >/dev/null 2>&1 || {
@@ -166,6 +187,11 @@ psm_create_issue_worktree() {
 
     cd "$local_repo" || return 1
 
+    psm_exclude_psm_files "$local_repo" || {
+        echo "error|could not write info/exclude of the clone"
+        return 1
+    }
+
     # Fetch latest from origin
     git fetch origin "$base_branch" >/dev/null 2>&1 || {
         echo "error|Failed to fetch $base_branch"
@@ -210,6 +236,11 @@ psm_create_feature_worktree() {
     mkdir -p "${worktree_root}/${alias}"
 
     cd "$local_repo" || return 1
+
+    psm_exclude_psm_files "$local_repo" || {
+        echo "error|could not write info/exclude of the clone"
+        return 1
+    }
 
     # Fetch latest
     git fetch origin "$base_branch" >/dev/null 2>&1 || {

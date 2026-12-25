@@ -4,7 +4,7 @@
  * Nothing touches the network, the real ~/.psm, or a real tmux or gh.
  */
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -124,5 +124,32 @@ describe('psm cleanup of merged review sessions', () => {
     for (const wt of fixture.worktrees) {
       expect(existsSync(wt), `${wt} still exists\n${output}`).toBe(false);
     }
+  }, 150_000);
+
+  it('cleanup removes a review worktree that holds only PSM files, and keeps one with a change of the user', () => {
+    const [clean, dirty] = fixture.worktrees;
+    // The library adds PSM's own files to info/exclude of the clone, so a worktree with only those files is clean.
+    execFileSync('bash', ['-c', 'source "$1"; psm_exclude_psm_files "$2"', 'bash', join(__dirname, '../lib/worktree.sh'), fixture.local], {
+      env: fixture.env,
+      stdio: 'pipe',
+    });
+    mkdirSync(join(clean, '.psm'));
+    writeFileSync(join(clean, '.psm', 'review.md'), 'context\n');
+    writeFileSync(join(clean, '.psm-session.json'), '{}\n');
+    symlinkSync(join(fixture.local, 'node_modules'), join(clean, 'node_modules'));
+    writeFileSync(join(dirty, 'user-notes.txt'), 'work of the user\n');
+
+    const result = spawnSync('bash', [PSM, 'cleanup'], {
+      cwd: fixture.root,
+      env: fixture.env,
+      encoding: 'utf-8',
+      timeout: 120_000,
+    });
+    const output = `${result.stdout}\n${result.stderr}`;
+    const sessions = JSON.parse(readFileSync(join(fixture.home, '.psm', 'sessions.json'), 'utf-8')).sessions as Record<string, unknown>;
+
+    expect(existsSync(clean), `worktree with PSM files still exists\n${output}`).toBe(false);
+    expect(existsSync(join(dirty, 'user-notes.txt')), output).toBe(true);
+    expect(Object.keys(sessions), output).toEqual(['omc:pr-2']);
   }, 150_000);
 });
