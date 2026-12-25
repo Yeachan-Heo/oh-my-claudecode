@@ -66,6 +66,7 @@ export const TOOL_CATEGORIES = {
   VOICE: 'voice',
   SKILL_MCP: 'skill-mcp',
   MEM: 'mem',
+  COMPRESS: 'compress',
   REVIEW: 'review',
   SECRETS: 'secrets',
   TEST_REPORT: 'testreport',
