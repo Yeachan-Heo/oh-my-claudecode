@@ -1,5 +1,5 @@
 import { spawnSync } from 'child_process';
-import { realpathSync } from 'fs';
+import { realpathSync, statSync } from 'fs';
 import { isAbsolute, normalize, resolve, sep, win32 as win32Path } from 'path';
 import { validateTeamName } from './team-name.js';
 import { normalizeToCcAlias } from '../features/delegation-enforcer.js';
@@ -672,6 +672,8 @@ function buildContainerWorkerLaunchDescriptor(
   assertContainerImageAvailable(binary, containerConfig.image);
   const gitCommonDir = resolveGitCommonDir(config.cwd);
   const workspace = resolveGitToplevel(config.cwd);
+  const gitPointer = resolve(workspace, '.git');
+  const gitPointerIsFile = statSync(gitPointer, { throwIfNoEntry: false })?.isFile() === true;
   const args = buildContainerRunArgv({
     name,
     runtime,
@@ -681,6 +683,7 @@ function buildContainerWorkerLaunchDescriptor(
     stateRoot: teamStateRoot(leaderCwd, config.teamName),
     markers: outsideWorkspaceMarkers(workspace, [config.cwd, leaderCwd]),
     ...(gitCommonDir ? { gitCommonDir } : {}),
+    ...(gitPointerIsFile ? { gitPointer } : {}),
     envNames: containerConfig.envNames,
     mounts: containerConfig.mounts,
     maskGit: containerConfig.maskGit,

@@ -161,6 +161,11 @@ export interface ContainerRunOptions {
   markers?: readonly string[];
   /** Shared git directory: read-write at the same path, so workers can commit. */
   gitCommonDir?: string;
+  /**
+   * The worktree's `.git` file. The workspace is writable, so under `maskGit` this file is mounted read-only over itself:
+   * a worker that rewrote it would point the host's git, which runs in the worktree, at a git directory it controls.
+   */
+  gitPointer?: string;
   envNames: readonly string[];
   mounts: readonly string[];
   /** Replaces the read-write git directory with an empty read-only tmpfs. */
@@ -217,6 +222,10 @@ export function buildContainerRunArgv(options: ContainerRunOptions): string[] {
   if (options.gitCommonDir) {
     if (options.maskGit) argv.push('--tmpfs', `${options.gitCommonDir}:ro,noexec,nosuid,size=1m`);
     else argv.push('-v', `${options.gitCommonDir}:${options.gitCommonDir}:rw`);
+  }
+  if (options.maskGit && options.gitPointer) {
+    assertMountPath(options.gitPointer);
+    argv.push('-v', `${options.gitPointer}:${options.gitPointer}:ro`);
   }
   for (const marker of options.markers ?? []) {
     assertMountPath(marker);

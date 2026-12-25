@@ -198,6 +198,20 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
       expect(argv).not.toContain('/w/t1/.git:/w/t1/.git:rw');
     });
 
+    it('mounts the worktree .git file read-only over the writable workspace only when git is masked', () => {
+      const options = {
+        name: 'n', runtime: 'docker' as const, image: 'img:1', workspace: '/w/t1', stateRoot: '/w/t1/.omc/state/team/t1',
+        gitCommonDir: '/repo/.git', gitPointer: '/w/t1/.git', envNames: [], mounts: [], uid: 1, gid: 1, tty: false,
+        providerArgv: ['claude'],
+      };
+      const masked = buildContainerRunArgv({ ...options, maskGit: true });
+      const pointerMount = masked.indexOf('/w/t1/.git:/w/t1/.git:ro');
+      expect(pointerMount).toBeGreaterThan(masked.indexOf('/w/t1:/w/t1:rw'));
+      expect(masked[pointerMount - 1]).toBe('-v');
+      expect(buildContainerRunArgv({ ...options, maskGit: false })).not.toContain('/w/t1/.git:/w/t1/.git:ro');
+      expect(buildContainerRunArgv({ ...options, maskGit: true, gitPointer: undefined })).not.toContain('/w/t1/.git:/w/t1/.git:ro');
+    });
+
     it('rollback removes every started container, then reports cleanup failure with the start error as cause', async () => {
       const cwd = join(ROOT, 'rollback-repo');
       const env = { ...process.env, ...CONTAINER_ENV };
