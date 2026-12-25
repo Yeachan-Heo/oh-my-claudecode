@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -38,4 +38,15 @@ describe.skipIf(process.platform !== 'linux')('scripts/uninstall.sh keeps user-w
       expect(readFileSync(file, 'utf8')).toBe(body);
     },
   );
+
+  it('removes a commands/planner.md that matches an older OMC release byte for byte', () => {
+    const commands = join(config, 'commands');
+    mkdirSync(commands, { recursive: true });
+    const file = join(commands, 'planner.md');
+    writeFileSync(file, '---\ndescription: Strategic planning with interview workflow\n---\n');
+
+    uninstall();
+
+    expect(existsSync(file)).toBe(false);
+  });
 });
