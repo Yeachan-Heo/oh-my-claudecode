@@ -11,12 +11,12 @@
 // authors. The reference pair in the tests comes from that paper.
 
 import console from 'node:console';
-import { lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { assertWriteInside } from './lib/atomic-write.mjs';
+import { assertWriteInside, refuseLinkAt } from './lib/atomic-write.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
 hardenWindowsExeSearch();
@@ -251,18 +251,6 @@ function valuesOf(json) {
   const list = Array.isArray(json) ? json : Array.isArray(json?.colors) ? json.colors : null;
   if (!list) throw new Error('input must be a JSON array of colours or an object with a colors array');
   return list.map((item) => (typeof item === 'string' ? item : item && typeof item === 'object' ? item.value : undefined));
-}
-
-// Refuses a path that is a link: writeFileSync would follow it and write outside the output folder.
-function refuseLinkAt(path) {
-  let stat;
-  try {
-    stat = lstatSync(path);
-  } catch (error) {
-    if (error.code === 'ENOENT') return;
-    throw error;
-  }
-  if (stat.isSymbolicLink()) throw new Error(`refusing to write ${path}: it is a link`);
 }
 
 function main(argv) {

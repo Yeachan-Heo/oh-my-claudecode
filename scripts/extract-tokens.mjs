@@ -15,13 +15,13 @@
 // .claude/skills/extract-skill/SKILL.md.
 
 import console from 'node:console';
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { basename, join, relative, resolve, sep } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
-import { assertWriteInside } from './lib/atomic-write.mjs';
+import { assertWriteInside, refuseLinkAt } from './lib/atomic-write.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
 hardenWindowsExeSearch();
@@ -426,18 +426,6 @@ function collect(project, outRoot) {
     }
   }
   return { candidates, unreadable };
-}
-
-// Refuses a path that is a link: writeFileSync would follow it and write outside the output folder.
-function refuseLinkAt(path) {
-  let stat;
-  try {
-    stat = lstatSync(path);
-  } catch (error) {
-    if (error.code === 'ENOENT') return;
-    throw error;
-  }
-  if (stat.isSymbolicLink()) throw new Error(`refusing to write ${path}: it is a link`);
 }
 
 function main(argv) {
