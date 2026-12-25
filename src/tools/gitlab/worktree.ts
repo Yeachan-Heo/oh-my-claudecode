@@ -11,6 +11,8 @@ import { GIT_ENV, glabJson, parseRemote, projectEndpoint, runProcess, type Gitla
 // Fetches and pushes of a large repository or a slow link may take minutes; they are not held to the glab limit.
 const GIT_TIMEOUT_MS = 300_000;
 const BRANCH_PATTERN = /^\w[\w./-]*$/;
+// The hooks of the merge request's commits must not run here: core.hooksPath points at the empty device, as in ssh/remote.ts.
+const NO_HOOKS = ['-c', 'core.hooksPath=/dev/null'];
 
 interface MergeRequestBranch {
   source_branch?: string;
@@ -125,7 +127,7 @@ async function updateWorktree(path: string, iid: number): Promise<string> {
   const current = (await git(['-C', path, 'rev-parse', 'HEAD'])).trim();
   if (current === head) return `worktree ${path} is at the merge request head`;
   if (await isAncestor(current, head)) {
-    await git(['-C', path, 'merge', '--ff-only', '--no-overwrite-ignore', head]);
+    await git(['-C', path, ...NO_HOOKS, 'merge', '--ff-only', '--no-overwrite-ignore', head]);
     return `worktree ${path} moved to the merge request head ${head.slice(0, 8)}`;
   }
   if (await isAncestor(head, current)) {
@@ -152,7 +154,7 @@ export async function checkoutMergeRequest(target: GitlabTarget, iid: number): P
   const head = await fetchMergeRequestHead(iid);
   const useBranch = sourceIsTarget(mr) && !(await localBranchExists(branch));
   const add = useBranch ? ['worktree', 'add', '-b', branch, path, head] : ['worktree', 'add', '--detach', path, head];
-  await git(['-C', repoRoot(), ...add]);
+  await git(['-C', repoRoot(), ...NO_HOOKS, ...add]);
   return useBranch
     ? `worktree ${path} on branch ${branch}`
     : `worktree ${path} detached at the merge request head; no branch ${branch} was made`;
@@ -185,6 +187,6 @@ export async function pushMergeRequest(target: GitlabTarget, iid: number): Promi
   if (!allSource) {
     throw new Error('the push remote of the worktree is not the source project of the merge request; nothing was pushed');
   }
-  await git(['-C', path, 'push', 'origin', `HEAD:${branch}`]);
+  await git(['-C', path, ...NO_HOOKS, 'push', 'origin', `HEAD:${branch}`]);
   return `pushed HEAD to ${branch} of ${source.path_with_namespace ?? ''}`;
 }
