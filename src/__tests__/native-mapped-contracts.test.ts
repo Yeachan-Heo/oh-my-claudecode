@@ -11,7 +11,7 @@ const normalize = (text: string): string => text.replace(/^>\s?/gm, '').replace(
 
 // Expected constraints come from the pinned pstack 0.15.51 source
 // (c6a1d764ee9eb0308ee099e17c04e566c76128b9) and the r6 disposition, not from
-// the authored output. They prove instruction delivery and slash expansion only.
+// the authored output. They prove instruction delivery only.
 // They do not prove model compliance, permission enforcement, or runtime behavior.
 describe('native mapped skill contracts through the real loader', () => {
   const originalCwd = process.cwd();

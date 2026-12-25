@@ -64,7 +64,7 @@ afterAll(async () => {
 
 describe('native formal-verification loaded lifecycle contracts, not proof acceptance', () => {
   it.each(['create-formal-verification-skill', 'maintain-formal-verification-skill'])(
-    'loads %s through the real builtin and slash-command APIs',
+    'loads %s through the real builtin API',
     async (name) => {
       const { getBuiltinSkill, getBuiltinSkillPath } = await import('../features/builtin-skills/skills.js');
       const builtin = getBuiltinSkill(name)!;
