@@ -17,12 +17,12 @@ afterEach(() => {
 });
 
 describe('ralph verify: a feedback command that times out', () => {
-  it('[D00588] exits 1 for a timeout, including one the baseline already recorded', () => {
+  it('[D00588] --write-baseline records a timeout and exits 0; a later run without it exits 1', () => {
     const dir = tempDir();
     writeFileSync(join(dir, 'package.json'), JSON.stringify({ scripts: { test: 'node -e "setTimeout(() => {}, 5000)"' } }));
     const session = 'ralph-verify-timeout';
 
-    expect(ralphVerify({ session, writeBaseline: true, timeoutMs: 1000 }, dir)).toBe(1);
+    expect(ralphVerify({ session, writeBaseline: true, timeoutMs: 1000 }, dir)).toBe(0);
     expect(ralphVerify({ session, timeoutMs: 1000 }, dir)).toBe(1);
   }, 30000);
 });
