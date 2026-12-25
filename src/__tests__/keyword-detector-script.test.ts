@@ -1766,6 +1766,25 @@ describe('keyword-detector.mjs #4551 regression tests', () => {
         rmSync(cwd, { recursive: true, force: true });
       }
     });
+
+    it('keeps a /ralph that leads only after inline code is removed awaiting confirmation', () => {
+      // Keyword detection reads the prompt without the inline code and finds ralph;
+      // the confirmation is read from the raw prompt, which does not start with the command.
+      const cwd = mkdtempSync(join(tmpdir(), 'keyword-detector-ralph-inline-code-'));
+      const sessionId = 'session-ralph-inline-code-confirmation';
+      try {
+        execFileSync('git', ['init', '--quiet'], { cwd, stdio: 'pipe' });
+
+        runKeywordDetector('`reference.txt` /ralph fix this in src/app.ts', cwd, sessionId);
+
+        const state = readRalphState(cwd, sessionId);
+        expect(state).not.toBeNull();
+        expect(state!.awaiting_confirmation).toBe(true);
+        expect(state!.invocation_source).toBeUndefined();
+      } finally {
+        rmSync(cwd, { recursive: true, force: true });
+      }
+    });
   });
 });
 

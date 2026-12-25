@@ -338,13 +338,13 @@ describe('whats-new consent', () => {
 
   it('the OMC_JEV checker flags an unknown point name and accepts the all, off and modifier words', () => {
     expect(unknownOmcJevPoints('compaction')).toEqual(['compaction']);
-    expect(unknownOmcJevPoints('all:active,task-size:active')).toEqual([]);
+    expect(unknownOmcJevPoints('all:active,context-pruning:active')).toEqual([]);
     expect(unknownOmcJevPoints('model-routing:shadow,off')).toEqual([]);
   });
 
   it('record on names the --force hazard when the existing value is a list of points', () => {
     const settings = join(config, 'settings.json');
-    const before = '{\n  "env": {\n    "OMC_JEV": "model-routing:active,skill-trigger"\n  }\n}\n';
+    const before = '{\n  "env": {\n    "OMC_JEV": "model-routing:active,context-pruning"\n  }\n}\n';
     writeFileSync(settings, before);
 
     const result = whatsNewRecord({ id: 'OMC_JEV', decision: 'on', manifest: TEST_MANIFEST, requirementMet: NO_TOKEN });

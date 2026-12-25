@@ -47,8 +47,6 @@ export const DEFAULT_EXCERPT_CHARS = 200;
  */
 export const POINT_DEFAULT_EXCERPT_CHARS = {
   'model-routing': 12000,
-  'task-size': 4000,
-  'skill-trigger': 1000,
   intent: 1000,
   'learner-extraction': 2000,
   'loop-continuation': 2000,
@@ -63,11 +61,7 @@ export const POINT_DEFAULT_EXCERPT_CHARS = {
 export const POINT_PRIORITY = {
   'model-routing': 'high',
   'loop-continuation': 'high',
-  'ralph-verdict': 'high',
   intent: 'medium',
-  'skill-trigger': 'medium',
-  'task-size': 'medium',
-  'slop-warning': 'low',
   'learner-extraction': 'low',
   'simplifier-trigger': 'low',
   'context-pruning': 'low',
@@ -118,35 +112,6 @@ const LOOP_CONTINUATION_SCORE_QUESTIONS = {
       minor_progress: 'Minor progress',
       moderate_progress: 'Moderate progress',
       substantial_progress: 'Substantial progress',
-    },
-  },
-};
-
-// One list for both paths. gemini, cursor and antigravity are not in it: the
-// script path has no detector and no action for them, so neither path asks Jev
-// about them. TypeScript detection and action for them are unchanged. codex
-// stays as the script list had it, although the script has no detector for it.
-const SKILL_TRIGGER_QUESTIONS = {
-  'skill-trigger': {
-    type: 'choice',
-    instructions: 'Which skill or mode should this user prompt trigger?',
-    criteria: {
-      cancel: 'The prompt explicitly invokes the cancel trigger.',
-      ralph: 'The prompt explicitly invokes the ralph trigger.',
-      autopilot: 'The prompt explicitly invokes the autopilot trigger.',
-      ralplan: 'The prompt explicitly invokes the ralplan trigger.',
-      tdd: 'The prompt explicitly invokes the tdd trigger.',
-      'code-review': 'The prompt explicitly invokes the code-review trigger.',
-      'security-review': 'The prompt explicitly invokes the security-review trigger.',
-      ultrathink: 'The prompt explicitly invokes the ultrathink trigger.',
-      deepsearch: 'The prompt explicitly invokes the deepsearch trigger.',
-      analyze: 'The prompt explicitly invokes the analyze trigger.',
-      'deep-interview': 'The prompt explicitly invokes the deep-interview trigger.',
-      codex: 'The prompt explicitly invokes the codex trigger.',
-      ultragoal: 'The prompt explicitly invokes the ultragoal trigger.',
-      'ai-slop-cleaner': 'The prompt explicitly invokes the ai-slop-cleaner trigger.',
-      wiki: 'The prompt explicitly invokes the wiki trigger.',
-      none: 'No trigger fires; handle the prompt without a mode or skill.',
     },
   },
 };
@@ -218,29 +183,6 @@ const CONTEXT_PRUNING_QUESTIONS = {
   },
 };
 
-const VERDICT_QUESTIONS = {
-  completion_criteria_met: {
-    type: 'noul',
-    instructions: 'Does the completion claim satisfy the PRD acceptance criteria for this mode?',
-    criteria: {
-      true: 'All acceptance criteria are demonstrably satisfied by the evidence',
-      false: 'At least one criterion is unmet or evidence is missing',
-    },
-  },
-};
-
-const TASK_SIZE_QUESTIONS = {
-  'task-size': {
-    type: 'choice',
-    instructions: 'What size is this task — how much orchestration does it warrant?',
-    criteria: {
-      small: 'Single-file or few-line change; run directly without heavy modes',
-      medium: 'Multi-file but single-area change; standard delegation',
-      large: 'Multi-area or architectural change; heavy orchestration (ralph/autopilot/team) is warranted',
-    },
-  },
-};
-
 const LEARNER_EXTRACTION_QUESTIONS = {
   extractable_moment: {
     type: 'noul',
@@ -248,17 +190,6 @@ const LEARNER_EXTRACTION_QUESTIONS = {
     criteria: {
       true: 'Contains a reusable pattern, decision, or correction worth persisting',
       false: 'Routine work with nothing worth extracting',
-    },
-  },
-};
-
-const SLOP_WARNING_QUESTIONS = {
-  slop_advisory: {
-    type: 'noul',
-    instructions: 'Does this tool input contain fallback/workaround language worth an advisory warning?',
-    criteria: {
-      true: 'Contains fallback/workaround phrasing outside doc or self-referential context',
-      false: 'No advisory-worthy language',
     },
   },
 };
@@ -313,18 +244,6 @@ export const JEV_POINTS = {
       script: { questionSets: [LOOP_CONTINUATION_NOUL_QUESTIONS] },
     },
   },
-  'skill-trigger': {
-    status: 'experimental',
-    calibrationModel: 'not recorded',
-    blocking: false,
-    event: 'UserPromptSubmit',
-    hook: 'keyword-detector',
-    summary: 'Which skill or mode should this prompt trigger?',
-    variants: {
-      ts: { questionSets: [SKILL_TRIGGER_QUESTIONS] },
-      script: { questionSets: [SKILL_TRIGGER_QUESTIONS] },
-    },
-  },
   'model-routing': {
     status: 'experimental',
     calibrationModel: 'not recorded',
@@ -349,29 +268,6 @@ export const JEV_POINTS = {
       script: { questionSets: [CONTEXT_PRUNING_QUESTIONS] },
     },
   },
-  'ralph-verdict': {
-    status: 'experimental',
-    calibrationModel: 'not recorded',
-    blocking: true,
-    event: 'Stop',
-    hook: 'ralph',
-    summary: 'Does the completion claim satisfy the PRD acceptance criteria?',
-    variants: {
-      ts: { questionSets: [VERDICT_QUESTIONS] },
-    },
-  },
-  'task-size': {
-    status: 'experimental',
-    calibrationModel: 'not recorded',
-    blocking: false,
-    event: 'UserPromptSubmit',
-    hook: 'task-size-detector',
-    summary: 'Is this task small, medium or large?',
-    variants: {
-      ts: { questionSets: [TASK_SIZE_QUESTIONS] },
-      script: { questionSets: [TASK_SIZE_QUESTIONS] },
-    },
-  },
   'learner-extraction': {
     status: 'opt-in-evidenced',
     calibrationModel: 'not recorded',
@@ -382,18 +278,6 @@ export const JEV_POINTS = {
     variants: {
       ts: { questionSets: [LEARNER_EXTRACTION_QUESTIONS] },
       script: { questionSets: [LEARNER_EXTRACTION_QUESTIONS] },
-    },
-  },
-  'slop-warning': {
-    status: 'experimental',
-    calibrationModel: 'not recorded',
-    blocking: false,
-    event: 'PreToolUse',
-    hook: 'pre-tool-enforcer',
-    summary: 'Does this tool input contain fallback/workaround language worth an advisory warning?',
-    variants: {
-      ts: { questionSets: [SLOP_WARNING_QUESTIONS] },
-      script: { questionSets: [SLOP_WARNING_QUESTIONS] },
     },
   },
   'simplifier-trigger': {

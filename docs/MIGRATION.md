@@ -13,6 +13,7 @@ This guide covers migrations from v4.x onward. Find your current version below.
 - [Hook Recording Functions Deprecated](#hook-recording-functions-deprecated)
 - [Unreleased: Removed CLI Commands](#unreleased-removed-cli-commands)
 - [v5.9.0: Deprecated APIs](#v590-deprecated-apis)
+- [Unreleased: Removed Jev Points and Variables](#unreleased-removed-jev-points-and-variables)
 - [v5.9.0: Team Bridge Exports Removed from `oh-my-claude-sisyphus/team`](#v590-team-bridge-exports-removed-from-oh-my-claude-sisyphusteam)
 - [v5.9.0: Host Load Gate Threshold Values](#v590-host-load-gate-threshold-values)
 - [v5.9.0: Rule Glob Brace Alternation](#v590-rule-glob-brace-alternation)
@@ -120,6 +121,19 @@ These symbols are deprecated in this release, and nothing below is removed yet. 
 | Setup module (10 functions and 3 types): `processSetupInit`, `processSetup`, `processSetupMaintenance`, `pruneOldStateFiles`, `cleanupOrphanedState`, `ensureDirectoryStructure`, `validateConfigFiles`, `setEnvironmentVariables`, `patchHooksJsonForWindows`, `ensureStdinSymlink`, `SetupInput`, `SetupResult`, `HookOutput` | no replacement; the setup hooks no longer run, and stale session state is swept at session end; removed in the next major | #6173 |
 | `OMC_JEV=intent` (Jev point), `OMC_JEV_INTENT_APPLY` (env var) | no replacement; the intent point is retired (#5039), so both settings are ignored; SessionStart prints one notice per session (not from the HUD or per prompt); removed two minor releases after this release | #5474 |
 | Project memory helpers (3): `inferDirectiveFromPattern` (internal: not exported from the package root or its exports map), `updateDirectoryAccess`, `decayHotPaths` (the last two are exported from the package root) | no replacement; removed in the next major | #5523 |
+
+---
+
+## Unreleased: Removed Jev Points and Variables
+
+The Jev points `skill-trigger`, `task-size`, `slop-warning` and `ralph-verdict` are removed. The registry keeps nine points. There is no replacement for the settings below; each one is ignored:
+
+- `skill-trigger`, `task-size`, `slop-warning` and `ralph-verdict` entries in `OMC_JEV`. `omc jev status` and `omc doctor jev` list them as ignored, unknown points.
+- `OMC_JEV_TASK_SIZE_NOTICE`, `OMC_JEV_TASK_SIZE_PREFIX_WINS` and `OMC_JEV_TASK_SIZE_SLASH_ANYWHERE`. The `keyword-detector.mjs` hook script no longer drops heavy modes on a Jev size answer.
+- `OMC_JEV_SLOP_WARNING_APPLY` and `OMC_JEV_SLOP_WARNING_THRESHOLD`. The word-pattern heuristic alone decides whether `[SLOP WARNING]` is shown.
+- `OMC_JEV_EXCERPT_CHARS_SKILL_TRIGGER`, `OMC_JEV_EXCERPT_CHARS_TASK_SIZE` and `OMC_JEV_EXCERPT_CHARS_SLOP_WARNING`.
+
+Keyword detection, the small-task heuristic of the TypeScript bridge (`taskSizeDetection`) and the `[SLOP WARNING]` advisory work as they do without Jev.
 
 ---
 
