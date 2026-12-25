@@ -8,7 +8,7 @@
 import { z } from 'zod';
 import { singleErrorBlock } from '../agents/prompt-helpers.js';
 import { readRuleRefusal } from '../../scripts/lib/read-rule-guard.mjs';
-import { validateWorkingDirectory } from '../lib/worktree-paths.js';
+import { probeGitTopLevel, validateWorkingDirectory } from '../lib/worktree-paths.js';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
 import { DOCUMENT_EXTENSIONS, documentKindOf } from './document/extract.js';
 import { withoutControls } from './document/units.js';
@@ -24,15 +24,12 @@ const MAX_ERROR_BYTES = 1024;
 const LEGACY_KINDS: readonly string[] = ['doc', 'xls', 'ppt'];
 
 /**
- * The working directory for the Read rules of the settings. A git probe is not needed to read the file, so when git is
- * not available (no git on PATH, or no repository) the process directory stands in for the project.
+ * The working directory for the Read rules of the settings. Only a missing git executable falls back to the process
+ * directory: the file is read without git and the rules still apply. Any other git probe failure refuses, as before.
  */
 function ruleCwd(): string {
-  try {
-    return validateWorkingDirectory();
-  } catch {
-    return process.cwd();
-  }
+  if (probeGitTopLevel(process.cwd()).status === 'git_missing') return process.cwd();
+  return validateWorkingDirectory();
 }
 
 export const documentReadTool: ToolDefinition<{
