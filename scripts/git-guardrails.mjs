@@ -1676,7 +1676,7 @@ function fedTexts(source, tokens) {
 // dir is the directory git runs in (cwd when nothing moves it), gitArgs the arguments after the subcommand (the removal options of clean), and
 // targetUncertain is true when dir may not be the directory git acts on: a nested shell text, a label the guard cannot read, or a directory
 // that is an expansion or an empty word. The label is what the guard reports; the directory is what the snapshot of the worktree reads.
-function destructiveCommandTargets(command, cwd) {
+export function destructiveCommandTargets(command, cwd) {
   const previousBudget = activeBudget;
   activeBudget = freshBudget();
   try {
@@ -1712,6 +1712,9 @@ function destructiveCommandTargets(command, cwd) {
     }
     const targets = [];
     const fromFed = new Set();
+    // The location each nested command runs in: the location of the command whose text holds it. null when that is unknown (a fed text), or when
+    // the text moves the directory itself (a cd, pushd or similar): then the target stays uncertain.
+    const origin = new Map();
     for (let index = 0; index < commands.length; index += 1) {
       const own = ownAssigned(commands[index], assigned);
       const parentFed = fedCommands.has(commands[index]);
@@ -1725,6 +1728,15 @@ function destructiveCommandTargets(command, cwd) {
           else {
             const nested = shellCommands(nestedCommand);
             if (parentFed) for (const nestedFed of nested) fedCommands.add(nestedFed);
+            const holder = index < topLevel ? location : (origin.get(commands[index]) ?? null);
+            const inner =
+              holder === null || nested.some((inside) => {
+                const moved = moveLocation(holder, inside, grouped);
+                return moved.dir !== holder.dir || moved.uncertain;
+              })
+                ? null
+                : holder;
+            for (const inside of nested) origin.set(inside, inner);
             appendAll(commands, nested);
           }
         }
@@ -1733,9 +1745,10 @@ function destructiveCommandTargets(command, cwd) {
         // A hook-bypass label is decided by the second detector alone (parsedDestructiveLabel, the fallback below). The splitter may cut a commit
         // message at an apostrophe, so the search goes on: a destructive command later in the same line still blocks.
         if (label && !HOOK_LABELS.has(label)) {
+          const runsIn = index < topLevel ? location : (origin.get(commands[index]) ?? null);
           const target =
-            index < topLevel
-              ? destructiveTarget(label, tokens, location)
+            runsIn !== null
+              ? destructiveTarget(label, tokens, runsIn)
               : { label, dir: location.dir, gitArgs: gitTarget(tokens)?.args ?? null, targetUncertain: true };
           targets.push(target);
           if (parentFed) fromFed.add(target);
