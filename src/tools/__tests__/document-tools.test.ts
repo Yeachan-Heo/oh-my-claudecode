@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, truncateSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { deflateRawSync } from 'zlib';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { documentTools } from '../document-tools.js';
 import { addTable, addText, MAX_DOCUMENT_TEXT_BYTES, newDocument } from '../document/units.js';
 import { buildOptInTools } from '../opt-in-tools.js';
@@ -1061,7 +1061,47 @@ describe('document_read pages xlsx and docx units', () => {
   });
 });
 
+describe('document_read on files that a Read rule may cover', () => {
+  let savedConfigDir: string | undefined;
+  beforeEach(() => {
+    savedConfigDir = process.env.CLAUDE_CONFIG_DIR;
+  });
+  afterEach(() => {
+    if (savedConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = savedConfigDir;
+  });
+
+  it('refuses a docx file that a Read deny rule of the user settings covers, and reads it once the rule is gone', async () => {
+    const path = writeFile('denied.docx', buildZip([{ name: 'word/document.xml', data: docxDocument(docxPara('Secret')) }]));
+    const config = join(sandbox, 'config-read-deny');
+    mkdirSync(config, { recursive: true });
+    process.env.CLAUDE_CONFIG_DIR = config;
+    writeFileSync(join(config, 'settings.json'), JSON.stringify({ permissions: { deny: [`Read(//${path.slice(1)})`] } }));
+    const refused = await readTool(path);
+    expect(refused.isError).toBe(true);
+    expect(refused.text).toContain('Read rule');
+    writeFileSync(join(config, 'settings.json'), JSON.stringify({ permissions: { deny: [] } }));
+    const read = await readTool(path);
+    expect(read.isError).toBe(false);
+  });
+});
+
 describe('document_read on legacy Office files', () => {
+  beforeEach(() => {
+    process.env.OMC_ENABLE_LEGACY_OFFICE = '1';
+  });
+  afterEach(() => {
+    delete process.env.OMC_ENABLE_LEGACY_OFFICE;
+  });
+
+  it('refuses a .doc file while OMC_ENABLE_LEGACY_OFFICE is not 1, before LibreOffice starts', async () => {
+    delete process.env.OMC_ENABLE_LEGACY_OFFICE;
+    const path = writeFile('gated.doc', Buffer.from('not a real doc'));
+    const result = await readTool(path);
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain('OMC_ENABLE_LEGACY_OFFICE=1');
+  });
+
   it('names LibreOffice when soffice is not on PATH', async () => {
     const path = writeFile('old.doc', Buffer.from('not a real doc'));
     const empty = mkdtempSync(join(sandbox, 'empty-path-'));
@@ -1102,9 +1142,9 @@ describe('document_read is an opt-in group', () => {
     expect(buildOptInTools({}).map((tool) => tool.name)).not.toContain('document_read');
   });
 
-  it('is registered when OMC_ENABLE_TOOLS names document, and hidden when OMC_DISABLE_TOOLS names it too', () => {
-    const enabled = buildOptInTools({ OMC_ENABLE_TOOLS: 'document' }).map((tool) => tool.name);
-    expect(enabled).toEqual(['document_read']);
+  it('is registered by default and when OMC_ENABLE_TOOLS names it, and hidden when OMC_DISABLE_TOOLS names it', () => {
+    expect(buildOptInTools({}).map((tool) => tool.name)).toEqual(['document_read']);
+    expect(buildOptInTools({ OMC_ENABLE_TOOLS: 'document' }).map((tool) => tool.name)).toEqual(['document_read']);
     const disabled = buildOptInTools({ OMC_ENABLE_TOOLS: 'document', OMC_DISABLE_TOOLS: 'document' });
     expect(disabled).toEqual([]);
   });

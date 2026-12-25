@@ -1,10 +1,20 @@
 import { describe, expect, it } from 'vitest';
 import {
+  DEFAULT_ON_GROUPS,
   OPT_IN_GROUPS,
   DISABLE_TOOLS_GROUP_MAP as SHARED_GROUP_MAP,
   isToolGroupEnabled,
   parseEnabledGroups,
 } from '../../../scripts/lib/tool-groups.mjs';
+
+describe('the default-on document group', () => {
+  it('is on with no environment, and off once OMC_DISABLE_TOOLS names it', () => {
+    expect(DEFAULT_ON_GROUPS).toEqual(['document']);
+    expect(isToolGroupEnabled('document', undefined, undefined)).toBe(true);
+    expect(isToolGroupEnabled('document', undefined, 'Document')).toBe(false);
+    expect(OPT_IN_GROUPS).not.toContain('document');
+  });
+});
 import { DISABLE_TOOLS_GROUP_MAP, parseDisabledGroups } from '../disable-tools.js';
 import { TOOL_CATEGORIES } from '../../constants/index.js';
 
@@ -60,7 +70,6 @@ describe('group names', () => {
     expect(OPT_IN_GROUPS).toContain('effect');
     expect(OPT_IN_GROUPS).toContain('artifact');
     expect(OPT_IN_GROUPS).toContain('custom');
-    expect(OPT_IN_GROUPS).toContain('document');
     expect(OPT_IN_GROUPS).toContain('remote');
     expect(OPT_IN_GROUPS).toContain('memory-directives');
     expect(OPT_IN_GROUPS).toContain('info');
@@ -83,7 +92,6 @@ describe('group names', () => {
     expect(OPT_IN_GROUPS).toContain('edit');
     expect(OPT_IN_GROUPS).toContain('debug');
     expect(OPT_IN_GROUPS).toContain('custom');
-    expect(OPT_IN_GROUPS).toContain('document');
     expect(OPT_IN_GROUPS).toContain('remote');
     expect(OPT_IN_GROUPS).toContain('meetings');
     expect(OPT_IN_GROUPS).toContain('mem');

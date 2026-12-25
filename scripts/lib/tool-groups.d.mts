@@ -1,6 +1,9 @@
 /** Name -> category for every tool group that OMC_DISABLE_TOOLS accepts (aliases included). */
 export const DISABLE_TOOLS_GROUP_MAP: Readonly<Record<string, string>>;
 
+/** The groups that are on unless OMC_DISABLE_TOOLS names them. */
+export const DEFAULT_ON_GROUPS: readonly string[];
+
 /** The groups that are off until OMC_ENABLE_TOOLS names them. */
 export const OPT_IN_GROUPS: readonly string[];
 
