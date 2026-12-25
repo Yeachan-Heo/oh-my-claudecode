@@ -311,7 +311,7 @@ describe("chat routes in the reply listener", () => {
   it("in a group, injects a message from a listed sender into the route's pane and not one from another sender", async () => {
     const config: ReplyListenerDaemonConfig = {
       ...daemonConfig(),
-      routes: parseReplyRoutes([{ platform: "telegram", chat: "-1", target: { pane: "%8" }, allowFrom: ["42"], activation: "always" }]),
+      routes: parseReplyRoutes([{ platform: "telegram", chat: "-1", target: { pane: "%97" }, allowFrom: ["42"], activation: "always" }]),
     };
     telegram.updates.push(update(3, 502, "run tests", 42, -1), update(4, 503, "delete logs", 99, -1));
     const state = daemonState();
@@ -320,7 +320,7 @@ describe("chat routes in the reply listener", () => {
     await deliverRoutedMessages(config, state, rateLimiter);
 
     expect(sendToPane).toHaveBeenCalledTimes(1);
-    expect(sendToPane).toHaveBeenCalledWith("%8", "[reply:telegram] run tests", true);
+    expect(sendToPane).toHaveBeenCalledWith("%97", "[reply:telegram] run tests", true);
   });
 
   it("does not read getMe while no route is configured", async () => {
