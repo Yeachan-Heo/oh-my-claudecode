@@ -393,10 +393,39 @@ export interface ScanContext {
   productionCommits: readonly string[];
 }
 
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+// The chunks that hold the compressed picture (IDAT, and fdAT in an animation): their bytes are pixels, not text.
+const PNG_PICTURE_CHUNKS = new Set(['IDAT', 'fdAT']);
+
+/**
+ * The text of a PNG that a secret can hide in: the data of every chunk except the picture chunks, and the bytes after IEND.
+ * A file whose chunks do not parse, or that has no IEND, is returned whole, so a broken file is searched in full.
+ */
+function pngText(file: Buffer): string {
+  if (!file.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE)) return file.toString('latin1');
+  const parts: string[] = [];
+  let pos = PNG_SIGNATURE.length;
+  // A chunk is a 4-byte length, a 4-byte type, the data and a 4-byte CRC; the CRC is not read.
+  while (pos + 8 <= file.length) {
+    const length = file.readUInt32BE(pos);
+    const type = file.toString('latin1', pos + 4, pos + 8);
+    const end = pos + 12 + length;
+    if (end > file.length) break;
+    if (!PNG_PICTURE_CHUNKS.has(type)) parts.push(file.toString('latin1', pos + 8, pos + 8 + length));
+    pos = end;
+    if (type === 'IEND') {
+      parts.push(file.toString('latin1', end));
+      // Joined with a line end: no rule matches across a line end, so no match runs from one part into the next.
+      return parts.join('\n');
+    }
+  }
+  return file.toString('latin1');
+}
+
 /**
  * Names (relative to the round) of PR-produced artifacts in which maskSecrets changes the text. A PNG file is uploaded
- * as it is, so its bytes are checked too, with the narrow maskHighConfidenceSecrets profile that binary data does not trip:
- * this finds a secret stored as plain bytes (a tEXt chunk, data appended to the image), not one that shows in the picture.
+ * as it is, so its text is checked too (see pngText), with the narrow maskHighConfidenceSecrets profile: this finds a secret
+ * stored as plain bytes (a text chunk, data appended after IEND), not one that shows in the picture.
  * The report's `Verified head`, mutations.json and the per-commit list carry git object ids of the round's own context, and
  * those are let through. Any other 40- or 64-digit hex string is treated as a possible secret.
  */
@@ -408,8 +437,8 @@ export function scanArtifacts(roundDir: string, context: ScanContext): string[] 
     const name = relative(roundDir, path);
     if (HOST_FILES.has(name)) continue;
     if (path.endsWith('.png')) {
-      const bytes = readFileSync(path, 'latin1');
-      if (maskHighConfidenceSecrets(bytes) !== bytes) flagged.push(name);
+      const text = pngText(readFileSync(path));
+      if (maskHighConfidenceSecrets(text) !== text) flagged.push(name);
       continue;
     }
     const raw = readFileSync(path, 'utf8');
