@@ -43,6 +43,7 @@ echo "  - Hooks (keyword-detector, session-start, persistent-mode, etc.) and hoo
 echo "  - HUD statusline (hud/)"
 echo "  - Version and state files"
 echo "  - OMC hook entries and statusLine in settings.json"
+echo "  - OMC block in CLAUDE.md (your other text is kept)"
 echo "  - Commands and hooks left by older releases"
 echo ""
 if [ -t 0 ]; then
@@ -233,13 +234,164 @@ note_user_hud_entry() {
 note_user_hud_entry omc-hud.mjs 'OMC HUD - Statusline Script'
 note_user_hud_entry omc-hud-cache.sh 'OMC HUD cached statusLine launcher'
 
-# Remove hook configurations from settings.json
+# Settings and CLAUDE.md edits run in node (found by find-node.sh), so jq is not needed. Modes of omc_uninstall_js:
+#   filter <settings> <roots-re> <hook-names-re> <user-hud-re>  print settings.json without OMC hooks and the OMC statusLine
+#   mentions <settings> <text>  exit 0 when a string in settings.json contains text, 1 when none does, 2 when unreadable
+#   status <settings> <text>    print "unused" when the statusLine command does not contain text
+#   claude-md <file>            remove the OMC:START..OMC:END block after backing up; exit 3 on unpaired markers
+#   companion <file>            the same for CLAUDE-omc.md; the file is deleted when only the OMC block was in it
+#   import <file>              remove the exact OMC:IMPORT block (three lines) from CLAUDE.md after backing up
+#   backup <file>               copy the file to a backup name that does not exist yet and print that name
+omc_uninstall_js() {
+  cat <<'JS'
+const fs = require('node:fs');
+const [mode, file, first, second, third] = process.argv.slice(1);
+
+// The command of a hook entry or of a statusLine (string or object); anything else has no command.
+const commandOf = (entry) => {
+  if (typeof entry === 'string') return entry;
+  return entry && typeof entry.command === 'string' ? entry.command : '';
+};
+const strings = (value) => {
+  if (typeof value === 'string') return [value];
+  if (Array.isArray(value)) return value.flatMap(strings);
+  return value && typeof value === 'object' ? Object.values(value).flatMap(strings) : [];
+};
+// A byte order mark is not JSON; Claude Code writes settings.json with one on some systems.
+const readSettings = () => JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+// Copies the file to a backup name that no file has yet: <file>.bak, then <file>.bak-<date>, then <file>.bak-<date>-<n>.
+const backupOf = (target) => {
+  const stamp = new Date().toISOString().replace(/\.\d+Z$/, '').replace(/[-:]/g, '');
+  for (let n = 0; ; n += 1) {
+    const candidate = n === 0 ? `${target}.bak` : `${target}.bak-${stamp}${n === 1 ? '' : `-${n}`}`;
+    try {
+      fs.copyFileSync(target, candidate, fs.constants.COPYFILE_EXCL);
+      return candidate;
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+    }
+  }
+};
+
+const BOM = '\uFEFF';
+const OMC_START = '<!-- OMC:START -->';
+const OMC_END = '<!-- OMC:END -->';
+const OMC_IMPORT = ['<!-- OMC:IMPORT:START -->', '@CLAUDE-omc.md', '<!-- OMC:IMPORT:END -->'];
+// Lines of the markdown file without its byte order mark, which writeMarkdown puts back.
+const readMarkdown = () => {
+  const text = fs.readFileSync(file, 'utf8');
+  const bom = text.startsWith(BOM);
+  return { bom, lines: (bom ? text.slice(1) : text).split('\n') };
+};
+const writeMarkdown = (doc) => fs.writeFileSync(file, (doc.bom ? BOM : '') + doc.lines.join('\n'));
+// Removes the single OMC:START..OMC:END block. Returns 'none', 'removed', or 'unpaired'.
+const stripOmcBlock = (doc) => {
+  const bare = doc.lines.map((line) => line.replace(/\r$/, ''));
+  const starts = bare.flatMap((line, index) => (line === OMC_START ? [index] : []));
+  const ends = bare.flatMap((line, index) => (line === OMC_END ? [index] : []));
+  if (starts.length === 0 && ends.length === 0) return 'none';
+  if (starts.length !== 1 || ends.length !== 1 || ends[0] < starts[0]) return 'unpaired';
+  doc.lines = doc.lines.filter((_, index) => index < starts[0] || index > ends[0]);
+  return 'removed';
+};
+if (mode === 'filter') {
+  const roots = first;
+  const names = second;
+  const userHuds = third;
+  const installed = (command, path) =>
+    new RegExp(`(^|[\\s"'])(${roots})/${path}($|[\\s"'<>|&;()])`).test(command);
+  const base = `["']?(${roots})/hooks/`;
+  const bootstrap = `(sh|bash)\\s+${base}find-node[.]sh["']?`;
+  const omcHook = new RegExp(`^\\s*(?:(?:node|bash|sh|${bootstrap})\\s+)?${base}(${names})($|[\\s"'<>|&;()])`);
+
+  const settings = readSettings();
+  if (settings.hooks) {
+    for (const [event, groups] of Object.entries(settings.hooks)) {
+      if (!Array.isArray(groups)) continue;
+      settings.hooks[event] = groups
+        .map((group) => {
+          if (group && group.hooks) group.hooks = group.hooks.filter((hook) => !omcHook.test(commandOf(hook)));
+          return group;
+        })
+        .filter((group) => group == null || group.hooks == null || group.hooks.length > 0);
+    }
+    for (const event of Object.keys(settings.hooks)) {
+      if (Array.isArray(settings.hooks[event]) && settings.hooks[event].length === 0) delete settings.hooks[event];
+    }
+    if (Object.keys(settings.hooks).length === 0) delete settings.hooks;
+  }
+
+  // Drop the statusLine that runs the HUD script this uninstall deletes, but keep one that runs a HUD file the user owns.
+  const status = commandOf(settings.statusLine);
+  if (installed(status, 'hud/omc-hud([.]mjs|-cache[.]sh)') && !installed(status, `hud/(${userHuds})`)) {
+    delete settings.statusLine;
+  }
+  process.stdout.write(`${JSON.stringify(settings, null, 2)}\n`);
+} else if (mode === 'mentions') {
+  let settings;
+  try {
+    settings = readSettings();
+  } catch {
+    process.exitCode = 2;
+  }
+  if (settings !== undefined) process.exitCode = strings(settings).some((text) => text.includes(first)) ? 0 : 1;
+} else if (mode === 'status') {
+  try {
+    if (!commandOf(readSettings().statusLine).includes(first)) process.stdout.write('unused\n');
+  } catch {
+    // An unreadable file keeps the status command in use.
+  }
+} else if (mode === 'claude-md' || mode === 'companion') {
+  const doc = readMarkdown();
+  const result = stripOmcBlock(doc);
+  if (result === 'none') {
+    process.stdout.write(`${file}: no OMC block\n`);
+  } else if (result === 'unpaired') {
+    process.stdout.write(`${file}: the OMC markers are unpaired or repeated, so the file was not changed\n`);
+    process.exitCode = 3;
+  } else {
+    const backup = backupOf(file);
+    if (mode === 'companion' && doc.lines.join('').trim() === '') {
+      fs.rmSync(file);
+      process.stdout.write(`${file}: held only the OMC block, so it was removed; backup: ${backup}\n`);
+    } else {
+      writeMarkdown(doc);
+      process.stdout.write(`${file}: removed the OMC block; backup: ${backup}\n`);
+    }
+  }
+} else if (mode === 'import') {
+  const doc = readMarkdown();
+  const lineAt = (index) => doc.lines[index]?.replace(/\r$/, '');
+  const found = doc.lines.flatMap((_, index) => (OMC_IMPORT.every((line, offset) => lineAt(index + offset) === line) ? [index] : []));
+  if (found.length === 0) {
+    process.stdout.write(`${file}: no OMC import\n`);
+  } else {
+    const backup = backupOf(file);
+    doc.lines = doc.lines.filter((_, index) => !found.some((start) => index >= start && index < start + OMC_IMPORT.length));
+    writeMarkdown(doc);
+    process.stdout.write(`${file}: removed the OMC import; backup: ${backup}\n`);
+  }
+} else if (mode === 'backup') {
+  process.stdout.write(`${backupOf(file)}\n`);
+} else {
+  process.exitCode = 2;
+}
+JS
+}
+omc_node() {
+  sh "$SCRIPT_DIR/find-node.sh" -e "$(omc_uninstall_js)" -- "$@"
+}
+
 SETTINGS_FILE="$CLAUDE_CONFIG_DIR/settings.json"
-if [ -f "$SETTINGS_FILE" ] && command -v jq &> /dev/null; then
+SETTINGS_BACKUP=''
+if [ -f "$SETTINGS_FILE" ]; then
     echo -e "${BLUE}Removing hook configurations from settings.json...${NC}"
 
-    # Create a backup
-    cp "$SETTINGS_FILE" "$SETTINGS_FILE.bak"
+    # Back up settings.json before any edit. The backup name is never an existing file; without a backup nothing is edited.
+    if ! SETTINGS_BACKUP=$(omc_node backup "$SETTINGS_FILE"); then
+      SETTINGS_BACKUP=''
+      echo -e "${YELLOW}⚠ Could not back up settings.json, so it was left unchanged${NC}"
+    fi
 
     # Remove OMC-specific hooks from settings.json
     # This removes hooks that reference omc hook scripts
@@ -265,51 +417,22 @@ if [ -f "$SETTINGS_FILE" ] && command -v jq &> /dev/null; then
       config_roots_re+='|\$CLAUDE_CONFIG_DIR|\$\{CLAUDE_CONFIG_DIR\}'
     fi
 
-    # Use jq to filter out OMC hooks
-    jq --arg roots "$config_roots_re" --arg names "$hook_names_re" --arg user_huds "$user_hud_names" '
-      # A hook command belongs to OMC when it runs a script from <config dir>/hooks/ under its installed name
-      def installed_script(path_re):
-        test("(^|[\\s\"\\x27])(" + $roots + ")/" + path_re + "($|[\\s\"\\x27<>|&;()])");
-      # Match the script operand, never a later argument of a custom hook.
-      def omc_hook:
-        ("[\"\\x27]?(" + $roots + ")/hooks/") as $base
-        | ("(sh|bash)\\s+" + $base + "find-node[.]sh[\"\\x27]?") as $bootstrap
-        | (.command // "") | test("^\\s*(?:(?:node|bash|sh|" + $bootstrap + ")\\s+)?"
-            + $base + "(" + $names + ")($|[\\s\"\\x27<>|&;()])");
-
-      # Remove OMC hooks from every event, then drop groups left without hooks
-      if .hooks then
-        .hooks |= with_entries(
-          .value |= (
-            map(if .hooks then .hooks |= map(select(omc_hook | not)) else . end)
-            | map(select(.hooks == null or (.hooks | length) > 0))
-          )
-        )
-        | .hooks |= with_entries(select(.value | length > 0))
-        | if .hooks == {} then del(.hooks) else . end
-      else . end |
-
-      # Remove the statusLine that runs the HUD script this script deletes, but keep one that runs a HUD file the user owns
-      (.statusLine | if type == "string" then . elif type == "object" then (.command // "") else "" end) as $statusCommand
-      | if ($statusCommand | installed_script("hud/omc-hud([.]mjs|-cache[.]sh)"))
-          and ($statusCommand | installed_script("hud/(" + $user_huds + ")") | not)
-        then del(.statusLine) else . end
-    ' "$SETTINGS_FILE" > "$TEMP_SETTINGS" 2>/dev/null
-
-    if [ $? -eq 0 ] && [ -s "$TEMP_SETTINGS" ]; then
-        mv "$TEMP_SETTINGS" "$SETTINGS_FILE"
+    # node drops the OMC hook registrations and the OMC statusLine; the regexes come from the bash lists above.
+    if [[ -n "$SETTINGS_BACKUP" ]] && omc_node filter "$SETTINGS_FILE" "$config_roots_re" "$hook_names_re" "$user_hud_names" > "$TEMP_SETTINGS" 2>/dev/null &&
+        [ -s "$TEMP_SETTINGS" ]; then
+        if [[ -L "$SETTINGS_FILE" ]]; then
+            # A symlink is written through, so the file it points to is updated and the link stays.
+            cat "$TEMP_SETTINGS" > "$SETTINGS_FILE"
+            rm -f "$TEMP_SETTINGS"
+        else
+            mv "$TEMP_SETTINGS" "$SETTINGS_FILE"
+        fi
         echo -e "${GREEN}✓ Removed OMC hooks from settings.json${NC}"
-        echo -e "${YELLOW}  Backup saved to: $SETTINGS_FILE.bak${NC}"
+        echo -e "${YELLOW}  Backup saved to: $SETTINGS_BACKUP${NC}"
     else
         rm -f "$TEMP_SETTINGS"
         echo -e "${YELLOW}⚠ Could not modify settings.json automatically${NC}"
         echo "  Please manually remove OMC hooks from the 'hooks' section"
-    fi
-else
-    if [ -f "$SETTINGS_FILE" ]; then
-        echo -e "${YELLOW}⚠ jq not installed - cannot auto-remove hooks from settings.json${NC}"
-        echo "  Please manually edit $SETTINGS_FILE and remove the hook entries that run"
-        echo "  $CLAUDE_CONFIG_DIR/hooks/<omc-hook>.mjs and the statusLine that runs omc-hud"
     fi
 fi
 
@@ -317,10 +440,9 @@ fi
 # True when a settings.json string that survives the filter contains the path. Unknown counts as present, so the file stays.
 settings_mentions() {
   [[ -f "$SETTINGS_FILE" ]] || return 1
-  # Without jq the surviving registrations cannot be inspected.
-  command -v jq &> /dev/null || return 0
+  # Without node the surviving registrations cannot be inspected; a failed run keeps the file.
   local rc=0
-  jq -e --arg name "$1" '[.. | strings | contains($name)] | any' "$SETTINGS_FILE" >/dev/null 2>&1 || rc=$?
+  omc_node mentions "$SETTINGS_FILE" "$1" >/dev/null 2>&1 || rc=$?
   # Exit 1 is a settled no-match; any other failure (for example unreadable settings) keeps the file.
   [[ $rc -ne 1 ]]
 }
@@ -376,10 +498,7 @@ if [[ ! -L "$hud" ]]; then
   # A user renderer can still run through the bundled cache launcher.
   status_unused() {
     [[ ! -f "$SETTINGS_FILE" ]] || {
-      command -v jq &> /dev/null && jq -e --arg name "$1" '
-        .statusLine | if type == "object" then .command else . end
-        | (. // "") | contains($name) | not
-      ' "$SETTINGS_FILE" >/dev/null
+      [[ "$(omc_node status "$SETTINGS_FILE" "$1" 2>/dev/null)" == unused ]]
     }
   }
   if is_omc_hud_file "$hud/omc-hud-cache.sh" 'OMC HUD cached statusLine launcher' &&
@@ -407,6 +526,32 @@ if [[ ! -e "$CLAUDE_CONFIG_DIR/hud/find-node.sh" && ! -L "$CLAUDE_CONFIG_DIR/hud
   rm -f "$CLAUDE_CONFIG_DIR/.omc-config.json"
 fi
 
+# Remove only the OMC block from CLAUDE.md. Text outside OMC:START and OMC:END is kept; a symlink is left alone.
+if [[ -f "$CLAUDE_CONFIG_DIR/CLAUDE.md" && ! -L "$CLAUDE_CONFIG_DIR/CLAUDE.md" ]]; then
+  echo -e "${BLUE}Removing the OMC block from CLAUDE.md...${NC}"
+  if ! omc_node claude-md "$CLAUDE_CONFIG_DIR/CLAUDE.md"; then
+    echo -e "${YELLOW}⚠ CLAUDE.md was not changed. Delete the lines from <!-- OMC:START --> to <!-- OMC:END --> by hand.${NC}"
+  fi
+fi
+
+# CLAUDE-omc.md is the companion of the preserve layout: CLAUDE.md imports it through an OMC:IMPORT block.
+# The companion loses its OMC block and is deleted when nothing else was in it. The import goes only with the companion,
+# so text of your own that stays in CLAUDE-omc.md keeps loading.
+if [[ -f "$CLAUDE_CONFIG_DIR/CLAUDE.md" && ! -L "$CLAUDE_CONFIG_DIR/CLAUDE.md" ]]; then
+  CLAUDE_OMC_MD="$CLAUDE_CONFIG_DIR/CLAUDE-omc.md"
+  if [[ -f "$CLAUDE_OMC_MD" && ! -L "$CLAUDE_OMC_MD" ]]; then
+    echo -e "${BLUE}Removing the OMC block from CLAUDE-omc.md...${NC}"
+    if ! omc_node companion "$CLAUDE_OMC_MD"; then
+      echo "  CLAUDE-omc.md was not changed; delete its OMC block by hand."
+    fi
+  fi
+  if [[ -e "$CLAUDE_OMC_MD" ]]; then
+    echo "  CLAUDE-omc.md is still there (it has text of its own, or it is a link), so the OMC import in CLAUDE.md was kept."
+  elif ! omc_node import "$CLAUDE_CONFIG_DIR/CLAUDE.md"; then
+    echo "  CLAUDE.md was not changed; delete the OMC import block by hand."
+  fi
+fi
+
 # Remove .omc directory if it exists (plans, notepads, drafts)
 if [ -d "$CLAUDE_CONFIG_DIR/../.omc" ] || [ -d ".omc" ]; then
     echo -e "${YELLOW}Note: .omc directory (plans/notepads) was not removed.${NC}"
@@ -418,8 +563,8 @@ echo ""
 echo -e "${GREEN}Uninstallation complete!${NC}"
 echo ""
 echo -e "${YELLOW}Items NOT removed (manual cleanup if desired):${NC}"
-echo "  - CLAUDE.md: rm $CLAUDE_CONFIG_DIR/CLAUDE.md"
-echo "  - settings.json backup: rm $CLAUDE_CONFIG_DIR/settings.json.bak"
+echo "  - backups written by this uninstall (the backup: lines above, named *.bak or *.bak-<date>): delete them when the originals are not needed"
+if [[ -n "$SETTINGS_BACKUP" ]]; then echo "  - settings.json backup: rm $SETTINGS_BACKUP"; fi
 echo ""
 echo "To verify complete removal, check:"
 echo "  ls -la $CLAUDE_CONFIG_DIR/"
