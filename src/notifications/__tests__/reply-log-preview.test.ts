@@ -115,9 +115,9 @@ beforeEach(() => {
   saved = process.env[SWITCH];
   vi.clearAllMocks();
   rmSync(LOG_FILE, { force: true });
-  mocks.captureHerdrWorkerPane.mockResolvedValue("Claude Code session output");
+  mocks.captureHerdrWorkerPane.mockResolvedValue("Claude Code session output\n" + "─".repeat(40) + "\n❯ \n" + "─".repeat(40) + "\n");
   mocks.herdrSendPrompt.mockResolvedValue(undefined);
-  mocks.capturePaneContent.mockReturnValue("Claude Code session output");
+  mocks.capturePaneContent.mockReturnValue("Claude Code session output\n" + "─".repeat(40) + "\n❯ \n" + "─".repeat(40) + "\n");
   mocks.sendToPane.mockReturnValue(true);
   mocks.tmuxExec.mockReset();
   mocks.tmuxExec.mockReturnValue("");
