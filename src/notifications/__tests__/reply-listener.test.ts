@@ -506,11 +506,11 @@ describe("reply-listener", () => {
       const successBlocks = source.match(successPattern);
       expect(successBlocks).not.toBeNull();
       expect("if (success) { if (x) { y(); } state.messagesInjected++; } else { z(); }".match(successPattern)).toHaveLength(1);
-      // Seven matches: one for the reply case of the inbound handler (a failed injection there only counts an error, and
-      // sends no confirmation), one for Discord, one for Telegram, one for a Telegram voice message, one for Slack inline,
-      // one for processSlackSocketMessage, and one for a routed chat message, which gets no confirmation message
-      // (see deliverRoutedMessages).
-      expect(successBlocks!.length).toBe(7);
+      // Eight matches: one for the reply case of the inbound handler (a failed injection there only counts an error, and
+      // sends no confirmation), one for Discord, one for Telegram text, one for Telegram files (handleTelegramMedia), one
+      // for a Telegram voice message (handleTelegramVoice), one for Slack inline, one for processSlackSocketMessage, and
+      // one for a routed chat message, which gets no confirmation message (see deliverRoutedMessages).
+      expect(successBlocks!.length).toBe(8);
     });
   });
 

@@ -1,0 +1,5 @@
+{
+  "role": "The observer records the work of a software engineer in this project: what was decided, what was fixed, what conventions hold, which traps were found and which commands work. Record facts the later sessions need: files, symbols, flags, numbers and errors.",
+  "types": ["decision", "bug-fix", "convention", "gotcha", "command"],
+  "concepts": ["how-it-works", "why-it-exists", "what-changed", "problem-solution", "gotcha", "pattern", "trade-off"]
+}

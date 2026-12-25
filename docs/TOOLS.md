@@ -960,7 +960,7 @@ agent_result(id="<agent_id>", structured=true)
 
 ## Output Index
 
-Search and read the outputs kept from compressed tool results. Registered when `OMC_OUTPUT_INDEX=1` is set when the MCP server starts, and with the `sandbox-run` group (its replies name these tools); the index is the `output` index (`<state root>/state/fts/output.db`), kept for 7 days. A compressed tool result (`OMC_COMPRESS_OUTPUT`) names the `sha` to read with `output_fetch`: in the marker that ends a cut, or, for a JSON cut that carries its own marker, in the line after it. A JSON result cut by its whitespace only has no marker and names no sha.
+Search and read the outputs kept from compressed tool results. Registered when `OMC_OUTPUT_INDEX=1` is set when the MCP server starts, and with the `sandbox-run` group (its replies name these tools); the [compress group](#compress-on-request) registers `output_fetch` alone; the index is the `output` index (`<state root>/state/fts/output.db`), kept for 7 days. A compressed tool result (`OMC_COMPRESS_OUTPUT`) names the `sha` to read with `output_fetch`: in the marker that ends a cut, or, for a JSON cut that carries its own marker, in the line after it. A JSON result cut by its whitespace only has no marker and names no sha.
 
 ### Tools
 
@@ -996,6 +996,30 @@ Hits for `query` (at most `limit`, 1 to 10, default 5). A reply is at most 3 000
 ```
 recall_search(query="blue green deploy")
 recall_search(query="blue green deploy", scopes=["wiki"])
+```
+
+---
+
+## Compress on Request
+
+Compress a file of the project, or a text, on the model's request, and read the original back. Registered with `OMC_ENABLE_TOOLS=compress` (see [Enabling Tool Groups](#enabling-tool-groups)). The cut is the one of compressed tool results (`OMC_COMPRESS_OUTPUT`): a log, search result, diff or JSON document is cut, and a text that the cut does not shrink by 20% and 1 KiB is not returned. The masked original is kept in the `output` index for 7 days and in `<state root>/state/compress/<session>/<sha12>.txt`. Each call appends a row to `<state root>/state/compress/savings.jsonl` (30 days), which `ctx_stats` sums. While the `secrets` group is on, stored secret values are masked before the text is cut or kept; when the secret store cannot be read, `ctx_compress` keeps nothing and returns no content.
+
+### Tools
+
+#### `ctx_compress`
+
+Compresses `path` (a file of the project, read by the server, so its text does not pass through the model) or `content` (a text); give exactly one. The reply holds the compressed text, `hash` (12 characters), the token estimates (4 bytes per token; no tokenizer runs), the savings in percent, and the call `output_fetch {sha: <hash>}` that reads the original. The reply is at most 8 KiB: a cut text that is longer keeps its start and its end, with a line `[N bytes cut]` between them, and the savings count the bytes of the cut text the reply returns. A file outside the project is refused. A text larger than 2 MiB (after masking) is not compressed, and the reply says so. `output_fetch` belongs to the `output` category: with `OMC_DISABLE_TOOLS=output` it is not registered, so the reply omits the `retrieve` line and the group instruction does not promise it. The original is still kept in the index and the state root.
+
+```
+ctx_compress(path="logs/app.log")
+```
+
+#### `ctx_stats`
+
+Sums of `ctx_compress`: compressions and bytes before and after, for the session (`scope="session"`, the default) or for every session in the savings log (`scope="all"`). The session is `OMC_SESSION_ID`: the savings row and the stored original carry it. Without `OMC_SESSION_ID` the calls write the session `unknown`, and `scope="session"` counts every session instead; the reply says so. `OMC_COMPRESS_STATS=off` hides this tool; `output_fetch` stays.
+
+```
+ctx_stats(scope="all")
 ```
 
 ---
@@ -2134,13 +2158,13 @@ omc_info(section="tools")
 
 ## Memory Layers (`mem` group)
 
-Set `OMC_ENABLE_TOOLS=mem` to register three tools that search prior transcripts of the project in three steps: `mem_search` finds rows and returns their ids, `mem_timeline` shows the rows around one id in time order, and `mem_get` reads the chosen rows whole. Transcripts are indexed on each call, and only files that changed since the last call are read again. The index lives in the project's OMC state directory and does not expire. A row id is ten hexadecimal characters.
+Set `OMC_ENABLE_TOOLS=mem` to register three tools that search prior transcripts of the project in three steps: `mem_search` finds rows and returns their ids, `mem_timeline` shows the rows around one id in time order, and `mem_get` reads the chosen rows whole. Transcripts are indexed on each call, and only files that changed since the last call are read again. The index lives in the project's OMC state directory and does not expire. A row id is ten hexadecimal characters. With `OMC_OBSERVATIONS=1` the index also holds the observations and summaries of the project's events database. `mem_search` reads them only when `layer` is `observation` or `summary`; `layer` is absent by default, and then only transcripts are searched. A row found through `layer` is returned only when its session has transcript rows of the same project, so observations of other projects that share the state directory are left out.
 
 A transcript row is indexed only when its entry's `cwd` is the project directory or lies inside it. Rows from other projects, including those in the `transcripts` folder, and entries without a `cwd` are left out. The tools take no project argument. A session that runs in a directory searches the project of that directory, and the host's project otherwise. The `mem-search` skill is always installed; `OMC_ENABLE_TOOLS=mem` only registers the three tools.
 
 #### `mem_search`
 
-Step 1 of 3. Returns one line per row: id, time (UTC), kind and a title of up to 80 characters. Only `transcript` rows are searched.
+Step 1 of 3. Returns one line per row: id, time (UTC), kind and a title of up to 80 characters. Without `layer` only `transcript` rows are searched; `layer` set to `observation` or `summary` searches those rows instead.
 
 ```
 mem_search(query="ECONNREFUSED", since="7d")
@@ -2229,7 +2253,7 @@ Set `OMC_ENABLE_TOOLS` to a comma-separated list of opt-in group names to regist
 export OMC_ENABLE_TOOLS="sqlite,github"
 ```
 
-While a group is enabled, the server sends one instructions line for it.
+The standalone server sends one instructions line, `Opt-in tool groups on: sqlite, mermaid`, that names each opt-in group that has at least one registered tool, in the table's order. The line names groups only; the tool names are in the ListTools response. A group that is disabled in `OMC_DISABLE_TOOLS` or has no registered tool is left out. When no group is listed, the server sends no instructions. The in-process server sends no instructions.
 
 | Group | Tools |
 |-------|-------|
@@ -2262,11 +2286,13 @@ While a group is enabled, the server sends one instructions line for it.
 | `sandbox` | `sandbox_snapshot`, `sandbox_fork`, `sandbox_destroy`, `sandbox_release`, `sandbox_list` |
 | `effect` | `effect_commit` |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` |
+| `channels` | `room_events`, `room_send` (rooms need `OMC_ROOM_EVENTS=1`) |
 | `x` | `x_read`, and `x_search` when an xAI key is set |
 | `jq` | `jq_query` |
 | `custom` | the tools of the [custom tool directories](#custom-tools) (standalone server only) |
 | `document` | `document_read` |
 | `mem` | `mem_search`, `mem_timeline`, `mem_get` |
+| `compress` | `ctx_compress`, `ctx_stats`, `output_fetch` (unless `OMC_OUTPUT_INDEX=1` or `sandbox-run` already registers it) |
 | `offload` | `offload_task` |
 | `vision` | `vision_describe` |
 | `tts` | `tts` |
@@ -2367,6 +2393,18 @@ The text of a session keeps user and assistant text and one `[tool] Name: argume
 
 ---
 
+## Rooms
+
+Opt-in group `channels`, with `OMC_ROOM_EVENTS=1` and the chat routes switched on by `OMC_REPLY_ROUTES=1`. A room is a chat listed in `notifications.reply.rooms` as `platform:chat` (for example `telegram:-100`), with the chat routes of `notifications.reply.routes` that cover it. The daemon records the messages of an allowed sender in a room without waking a session and without any automatic reply or confirmation message. A reply to a notification OMC sent into that chat is still injected into its session, as outside a room, and is not recorded. The newest `historyLimit` messages (default 50) are kept in the state folder, one file per room, with a cursor per message. A room cannot also be a route with `activation: "always"`. Each room needs a route with a pane target, and a Discord or Slack room must be the configured channel; a room that would never record a message is a configuration error.
+
+#### `room_events`
+
+Returns the messages recorded for a room after `sinceCursor` (default 0), as JSON with the newest cursor and the events, framed as untrusted data. The oldest events go first, and the result holds at most 16 KiB of JSON. `dropped` counts the events left for the next call, which starts at the returned `cursor` (the last event shown). An event alone over the cap is returned with its text cut and `textTruncated: true`. A room outside `rooms` is refused with `room-not-allowed`.
+
+#### `room_send`
+
+Sends `text` to a room through the notification chat of its platform. The room must be the chat the notification config names for that platform. A room outside `rooms` is refused with `room-not-allowed`, and nothing is sent.
+
 ## Disabling Tool Groups
 
 Set `OMC_DISABLE_TOOLS` to a comma-separated list of group names to hide those tools from the standalone MCP server and from the in-process server (`omcToolsServer`, `createOmcSession()`) when the server starts. Names are case-insensitive; unknown names are ignored.
@@ -2396,6 +2434,7 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `memory-directives` | `project_memory_remove_directive`, the opt-in group of [Enabling Tool Groups](#enabling-tool-groups) |
 | `report-metric` | `report_metric` (registered only with `OMC_REPORT_METRIC=1`) |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` (opt-in group) |
+| `channels` | `room_events`, `room_send` (opt-in group, rooms need `OMC_ROOM_EVENTS=1`) |
 | `offload` | `offload_task` |
 | `custom` | the tools of the custom tool directories (standalone server only) |
 | `document` | `document_read` (opt-in group) |
@@ -2403,6 +2442,7 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `wish` | `wish_capture` (registered with `OMC_WISHLIST=1`) |
 | `output` | `output_search`, `output_fetch` |
 | `recall` | `recall_search` |
+| `compress` | `ctx_compress`, `ctx_stats`, and `output_fetch` when the group registers it |
 | `sandbox` | `sandbox_snapshot`, `sandbox_fork`, `sandbox_destroy`, `sandbox_release`, `sandbox_list` |
 | `sandbox-run` | `sandbox_run`, `sandbox_batch`, `store_add` |
 | `interop` | interop tools of the in-process server (registered with `OMC_INTEROP_TOOLS_ENABLED=1`) |

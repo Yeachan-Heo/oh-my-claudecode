@@ -122,6 +122,25 @@ describe("Slack messages are injected only from authorized users", () => {
     return result.injected;
   };
 
+  it("cuts a long Slack reply at maxMessageLength even when the sender types the separator", async () => {
+    const connection = new SlackConnectionStateTracker();
+    connection.onAuthenticated();
+    const state = { errors: 0, messagesInjected: 0 } as unknown as ReplyListenerState;
+    const text = `${"x".repeat(30)}\uE000tail`;
+
+    await processSlackSocketMessage(
+      slackMessage("U_OWNER", text),
+      connection,
+      "%5",
+      { ...slackConfig, maxMessageLength: 20 },
+      state,
+      new RateLimiter(10),
+    );
+
+    expect(mocks.sendToPane).toHaveBeenCalledTimes(1);
+    expect(mocks.sendToPane).toHaveBeenCalledWith("%5", "x".repeat(20), true);
+  });
+
   it("an authorized user's reply is injected (control)", async () => {
     await expect(processSlack("U_OWNER", slackConfig)).resolves.toBe(true);
     expect(mocks.sendToPane).toHaveBeenCalledTimes(1);
