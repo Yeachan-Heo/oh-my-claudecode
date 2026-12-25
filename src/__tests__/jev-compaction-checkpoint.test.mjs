@@ -67,8 +67,8 @@ describe('the switch and the gates of the checkpoint stage', () => {
 
   it('the module only calls the methods complete and fork of $.model: Claude Code refuses to load a module that reads $.model as a value', () => {
     // `typeof $.model?.complete` made `claude plugin validate` and the 2.1.353 loader reject the whole module (#5668).
-    const source = readFileSync(new URL('../../hooks/jev-compaction.mjs', import.meta.url), 'utf8');
-    const reads = source.split('\n').filter((line) => /\$\.model(?!\.(?:complete|fork)\()/.test(line));
+    const source = ['hooks/jev-compaction.mjs', 'scripts/lib/jev-step-summary.mjs'].map((file) => readFileSync(new URL(`../../${file}`, import.meta.url), 'utf8')).join('\n');
+    const reads = source.split('\n').filter((line) => /\$\.model(?!\.(?:complete|fork)\(|\.complete`)/.test(line));
     expect(reads.filter((line) => !line.trim().startsWith('//'))).toEqual([]);
     expect(source).not.toMatch(/\$(?:\?\.)?\[/);
   });
