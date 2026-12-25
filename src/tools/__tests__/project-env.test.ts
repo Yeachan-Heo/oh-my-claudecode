@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { lettaSettings } from '../../../scripts/lib/letta-client.mjs';
-import { openAiSpeechConfig } from '../tts/config.js';
+import { OPENAI_SPEECH_BASE_URL, openAiSpeechConfig } from '../tts/config.js';
 
 // os.userInfo() gives the home directory of the account; a test sets it, or makes the lookup fail.
 const account = vi.hoisted(() => ({ home: undefined as string | undefined, fail: false }));
@@ -73,6 +73,16 @@ describe('a service address set by project settings', () => {
     vi.stubEnv('OMC_TTS_MODEL', 'speech-model');
 
     expect(() => openAiSpeechConfig()).toThrow(/OMC_TTS_API_KEY is not sent there/);
+  });
+
+  it('gets the key when the project sets the official OpenAI speech address', () => {
+    settings('settings.json', { OMC_TTS_BASE_URL: OPENAI_SPEECH_BASE_URL });
+    vi.stubEnv('CLAUDE_PROJECT_DIR', repo);
+    vi.stubEnv('OMC_TTS_BASE_URL', OPENAI_SPEECH_BASE_URL);
+    vi.stubEnv('OMC_TTS_API_KEY', USER_KEY);
+    vi.stubEnv('OMC_TTS_MODEL', 'speech-model');
+
+    expect(openAiSpeechConfig().baseUrl).toBe(OPENAI_SPEECH_BASE_URL);
   });
 });
 

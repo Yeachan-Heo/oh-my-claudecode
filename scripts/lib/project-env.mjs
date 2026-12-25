@@ -53,9 +53,11 @@ function accountHome() {
  * Throws when a project settings file sets `urlName` to the address in use and does not itself set `keyName` to the key in
  * use: that key is then not the project's, and the project must not choose where it goes.
  */
-export function assertAddressNotFromProject(urlName, keyName, env = process.env) {
+export function assertAddressNotFromProject(urlName, keyName, env = process.env, official = []) {
   const url = (env[urlName] ?? '').trim();
   if (url === '') return;
+  // The provider's own address: a project that names it does not send the key anywhere new.
+  if (official.some((address) => address.replace(/\/+$/, '') === url.replace(/\/+$/, ''))) return;
   const key = (env[keyName] ?? '').trim();
   const home = accountHome();
   for (const start of [env.CLAUDE_PROJECT_DIR, process.cwd()]) {
