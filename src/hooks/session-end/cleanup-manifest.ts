@@ -304,7 +304,7 @@ export function sealWikiManifest(directory: string, sessionId: string, payload?:
     const result = withLock(jobPath, () => {
       const existing = readPath(jobPath);
       // A completed manifest is final for its end; a session that started again after it (a resume) seals its wiki intent into a new manifest.
-      if (existing?.phase === 'complete' && !sessionStartedAfterCompletion(directory, sessionId, existing)) return existing;
+      if (existing?.phase === 'complete' && !sessionStartedAfterJob(directory, sessionId, existing)) return existing;
       if (!existing || existing.phase === 'complete') {
         const now = nowIso();
         const actions = Object.fromEntries(ACTIONS.map(([name, klass]) => [name, newAction(name, klass, {}, sessionId)])) as SessionEndJobV1['actions'];
