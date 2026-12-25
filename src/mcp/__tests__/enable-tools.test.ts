@@ -56,7 +56,6 @@ const BASELINE_REGISTRY_NAMES: string[] = [
   'project_memory_write',
   'project_memory_add_note',
   'project_memory_add_directive',
-  'project_memory_remove_directive',
   'trace_timeline',
   'trace_summary',
   'session_search',

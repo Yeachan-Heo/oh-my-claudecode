@@ -88,7 +88,7 @@ describe('docs/TOOLS.md', () => {
     const end = doc.indexOf('\n## ', start + 1);
     expect(start).toBeGreaterThan(-1);
     expect(end).toBeGreaterThan(start);
-    const rows = doc.slice(start, end).split('\n').filter((line) => /^\| `[a-z-]+` \|/.test(line));
+    const rows = doc.slice(start, end).split('\n').filter((line) => /^\| `[a-z0-9-]+` \|/.test(line));
     for (const group of OPT_IN_GROUPS) {
       const listed = rows.some((row) => row.split('|')[1].trim() === `\`${group}\``);
       expect(listed, `group ${group}`).toBe(true);
