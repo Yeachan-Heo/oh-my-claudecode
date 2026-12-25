@@ -220,6 +220,15 @@ const commandSequence = (name) => {
   return words === null || words.some(hasBraceSequence);
 };
 
+// The command name is a word with an unquoted brace list: the shell runs one of its alternatives (`{rm,x}` runs rm or x), so verify refuses it as it
+// refuses a brace sequence. The name is the word before the unwrapped arguments; its flags are those of the segment (braceChars), or none when the
+// name is rebuilt by an unwrapper, and then every brace counts.
+function braceListName(words, braceChars, name, args) {
+  const at = words.length - 1 - args.length;
+  const flags = braceChars && at >= 0 && words[at] === name ? braceChars[at] : undefined;
+  return commaGroup(name, flags) !== null;
+}
+
 function optionsAllowed(rule, words, braceChars) {
   const braced = braceArgs(words, rule.operands !== undefined, braceChars);
   if (!braced.ok) return braced;
@@ -422,6 +431,7 @@ function verifySegment(segment, depth) {
   const { name, args } = unwrapped;
   const argsChars = argsFlags(segment.words, segment.braceChars, args);
   if (commandSequence(name)) return refuse('brace sequence in the command name');
+  if (braceListName(segment.words, segment.braceChars, name, args)) return refuse('brace list in the command name');
   if (segment.redirects.some((r) => r.operator === '<<' || r.operator === '<<-') && !HEREDOC_INTERPRETERS.has(name)) {
     return refuse(`${name} reads a here-document`);
   }
