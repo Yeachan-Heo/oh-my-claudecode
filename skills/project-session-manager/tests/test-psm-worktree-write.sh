@@ -655,6 +655,7 @@ CTX_TITLE="$hostile_title" run_skill_block psm-fix-branch "$case_dir" "$home" "$
 meta="${home}/.psm/worktrees/demo/issue-1/.psm-session.json"
 assert_equals "hostile issue title: fix block succeeds" "0" "$BLOCK_RC"
 assert_equals "hostile issue title: no command ran" "0" "$(find "$case_dir" -name 'PWN-*' | wc -l | tr -d ' ')"
+assert_equals "fix block: the new worktree is clean after .psm-session.json is written" "" "$(git -C "${home}/.psm/worktrees/demo/issue-1" status --porcelain)"
 assert_equals "hostile issue title: branch name is a-z0-9 and dashes" "1" "$(git -C "$repo" for-each-ref --format='%(refname:short)' 'refs/heads/fix/1-*' | grep -cE '^fix/1-[a-z0-9-]+$')"
 assert_equals "hostile issue title is stored verbatim" "$hostile_title" "$(jq -r '.github.issue_title' "$meta")"
 
