@@ -42,6 +42,9 @@ describe("self-improve worktree, merge and trust doc-lint", () => {
   it(`${SKILL_PATH}: limits cleanup to this session's worktrees`, () => {
     expect(SKILL).toContain("worktrees/{session_id}_round_*` that does NOT belong");
     expect(SKILL).toContain("(this session only)");
+    expect(SKILL).toContain("is empty, stop");
+    expect(SKILL).toContain("(Resumability, step 5)");
+    expect(SKILL).toContain("state_list_active(session_id=<old>)");
   });
 
   it(`${SKILL_PATH}: never reads trust consent from the target repo`, () => {

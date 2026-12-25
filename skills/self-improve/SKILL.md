@@ -6,7 +6,7 @@ level: 4
 
 # Self-Improvement Orchestrator
 
-You are the **loop controller** for the self-improvement system. You manage the full lifecycle: setup, research, planning, execution, tournament selection, history recording, visualization, and stop-condition evaluation. You delegate to specialized OMC agents and coordinate their inputs and outputs.
+You are the **loop controller**: setup, research, planning, execution, tournament selection, recording and stop-condition evaluation. You delegate to OMC agents.
 
 ---
 
@@ -64,8 +64,6 @@ OMC mode lifecycle: `.omc/state/sessions/{sessionId}/self-improve-state.json`
 
 ## Agent Mapping
 
-All augmentations delivered via Task description context at spawn time. No modifications to existing agent .md files.
-
 | Step | Role | OMC Agent | Model |
 |------|------|-----------|-------|
 | Research | Codebase analysis + hypothesis generation | general-purpose Agent | opus |
@@ -102,7 +100,7 @@ Read these files at startup and at the beginning of each iteration:
 ## Setup Phase
 
 1. Check if target repo path exists. If not configured, ask user for the path to the repository to improve.
-2. Resolve `<self-improve-root>` by running `node {skill_dir}/scripts/resolve-paths.mjs --project-root {repo_path} [--topic "..."] [--slug "..."] --ensure-dirs`.
+2. Resolve `<self-improve-root>` by running `node {skill_dir}/scripts/resolve-paths.mjs --project-root {repo_path} [--topic "..."] [--slug "..."] --ensure-dirs`. If `{session_id}` (OMC_SESSION_ID) is empty, stop: names would collide across runs (`worktrees/_improve`).
 3. Create the `<self-improve-root>/` directory structure by copying from `templates/` in this skill directory into the resolved `config/` root.
 4. Read `<self-improve-root>/state/agent-settings.json`. Check `si_setting_goal`, `si_setting_benchmark`, `si_setting_harness`.
 4. **Trust confirmation** (mandatory, cannot be skipped):
@@ -123,7 +121,7 @@ Read these files at startup and at the beginning of each iteration:
    ```
    git -C {repo_path} branch improve/{goal_slug} {target_branch}
    ```
-   Where `{goal_slug}` is derived from the goal objective (lowercase, underscored). If the branch already exists, skip creation. Persist `goal_slug` in agent-settings.json.
+   Where `{goal_slug}` is derived from the goal objective (lowercase, underscored). If the branch already exists, skip creation. Persist `goal_slug`, `session_id` and `improve_wt` in agent-settings.json.
 10. **Mode exclusivity**: Call `state_list_active`. If autopilot or ralph is active, refuse to start.
 11. Write initial state: `state_write(mode='self-improve', active=true, iteration=0, started_at=<now>)`
 
@@ -161,9 +159,9 @@ Update `state_write(mode='self-improve', active=true, status="running")`.
 **PREREQUISITE**: This step MUST run to completion before any other step, including resume logic. It is idempotent and safe to run multiple times.
 
 1. List all worktrees in the target repo: `git -C {repo_path} worktree list`
-2. For any worktree matching `worktrees/{session_id}_round_*` that does NOT belong to the current iteration (this session only): remove it with `git -C {repo_path} worktree remove {path} --force`
+2. For any worktree matching `worktrees/{session_id}_round_*` that does NOT belong to the current iteration (this session only): remove it with `git -C {repo_path} worktree remove {path} --force`. Same for `worktrees/<old>_round_*` of a dead session (Resumability, step 5).
 3. Run `git -C {repo_path} worktree prune` to clean up stale references
-4. This handles crash recovery — orphaned worktrees from interrupted iterations are cleaned before the new iteration starts
+4. Clears worktrees orphaned by crashes.
 
 ### Step 1 — Refresh State
 
@@ -178,7 +176,7 @@ If state is cleared (cancel was invoked) OR status is `user_stopped`:
   b. Update `iteration_state.json`: set `status: "interrupted"`, record `current_step`
   c. Clean up any active worktrees for the current round (Step 0 logic) and `{improve_wt}`
   d. Log: `"Self-improve stopped by user at iteration {N}, step {current_step}"`
-  e. Exit gracefully — do NOT invoke /cancel again (already cancelled)
+  e. Exit gracefully (cancel already ran).
 
 ### Step 3 — Check User Ideas
 
@@ -335,6 +333,7 @@ On invocation, before entering the loop:
    - `status: "completed"` → start next iteration
    - `status: "failed"` → complete recording step if needed, start next iteration
    - File missing → start from iteration 1
+5. **Takeover** (`session_id` in agent-settings.json differs from this session): if `state_list_active(session_id=<old>)` still lists `self-improve`, stop and report that session. Otherwise that session is dead: remove its `<old improve_wt>` and `worktrees/<old>_round_*` with `git -C {repo_path} worktree remove --force`, run `git -C {repo_path} worktree prune`, then store this session's `session_id` and `improve_wt`.
 
 ---
 
@@ -369,7 +368,7 @@ When the loop exits:
 | Merge conflict | Reject candidate, try next. |
 | Re-benchmark regression | Reject candidate, revert merge, try next. |
 | Push failure | Log warning. Continue — push is backup. |
-| Worktree already exists | Remove only if it carries this session's id; otherwise stop. |
+| Worktree already exists | Remove only if it carries this session's id or a dead session's (Resumability, step 5); otherwise stop. |
 | `improve/{goal_slug}` already checked out elsewhere | Stop and report its path; never remove it. |
 | Settings corrupted | Report and stop. |
 
