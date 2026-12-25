@@ -418,10 +418,13 @@ function importEventElements(omcRoot: string, elements: BundleElement[], dryRun:
   return outcome;
 }
 
-/** The digest of every element the project holds now, by key: what a prune compares with the journal. */
+/**
+ * The digest of every element the project holds now, by key: what a prune compares with the journal. The text is not masked, so a secret
+ * or a private block added after the import counts as a change.
+ */
 async function localDigests(projectRoot: string): Promise<Map<string, string>> {
   const digests = new Map<string, string>();
-  for (const element of await collectElements(projectRoot, { events: false })) digests.set(keyOf(element), sha256(element.body));
+  for (const element of await collectElements(projectRoot, { events: false, masked: false })) digests.set(keyOf(element), sha256(element.body));
   return digests;
 }
 
