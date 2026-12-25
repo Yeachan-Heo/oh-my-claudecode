@@ -241,7 +241,7 @@ function groupOn(group: string, env: OptInEnv = process.env): boolean {
 // The compress group: ctx_compress, ctx_stats (left out by OMC_COMPRESS_STATS=off) and output_fetch, which reads the originals back
 // by their hash. output_fetch keeps the output category, and it is left out when OMC_OUTPUT_INDEX=1 or the sandbox-run group
 // already registers it.
-function compressGroupTools(env: OptInEnv): ToolDef[] {
+function compressGroupTools(env: NodeJS.ProcessEnv): ToolDef[] {
   const compressTools = createCompressTools().filter((tool) => env.OMC_COMPRESS_STATS !== 'off' || tool.name !== 'ctx_stats');
   return [
     ...tagCategory(compressTools, TOOL_CATEGORIES.COMPRESS),
