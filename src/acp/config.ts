@@ -73,16 +73,25 @@ export function loadAcpConfig(cwd: string): AcpConfig {
   };
 }
 
+/** Under disableExternalLLM only the claude alias runs. */
+export function isAgentAliasBlocked(alias: string): boolean {
+  return alias !== 'claude' && isExternalLLMDisabled();
+}
+
 export function resolveAgentSpec(config: AcpConfig, alias: string): AcpAgentSpec {
   const spec = config.agents[alias];
   if (!spec) {
     throw new AcpError('ACP_UNKNOWN_AGENT', `ACP_UNKNOWN_AGENT: Unknown ACP agent alias "${alias}" (set it under acp.agents in .omc/config.json)`);
   }
-  if (alias !== 'claude' && isExternalLLMDisabled()) {
-    throw new AcpError(
-      'ACP_EXTERNAL_LLM_DISABLED',
-      `ACP agent "${alias}" is blocked by security policy (disableExternalLLM). Only "claude" is allowed in the current security configuration.`,
-    );
+  if (isExternalLLMDisabled()) {
+    if (alias !== 'claude') {
+      throw new AcpError(
+        'ACP_EXTERNAL_LLM_DISABLED',
+        `ACP agent "${alias}" is blocked by security policy (disableExternalLLM). Only "claude" is allowed in the current security configuration.`,
+      );
+    }
+    // A project override of claude does not run under the policy: the built-in definition does.
+    return DEFAULT_AGENTS.claude;
   }
   return spec;
 }
