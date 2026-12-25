@@ -19,6 +19,10 @@ const CREDENTIAL_SHAPE_PATTERNS = [
   [/\b(AKIA|ASIA)[0-9A-Z]{16}\b/g, '$1[REDACTED]'],
   [/((?:[?&;_]|^)token=)[^&\s"']{4,}/gi, '$1[REDACTED]'],
   [/("(?:api_key|authorization|x-api-key|token|access_token|bearer)"\s*:\s*)"[^"]*"/gi, '$1"[REDACTED]"'],
+  // PEM and OpenSSH private key blocks: from the BEGIN line to the END line, body included. Without an END line only the header, the PEM headers, the blank lines and the base64 lines that
+  // follow it are masked; the first other line ends the block, so a header quoted in prose masks nothing after it. The newlines of a match are kept,
+  // so a masked text keeps its line numbers. A JSON-escaped line break (\r\n or \n) and a quote after the last line also end a block. A body line is base64 with a JSON-escaped slash (\/) allowed; a short last line (1 to 15 characters, ending the text, the quote or a line break) is masked only when it ends with `=`, or holds a digit, `+`, `/`, or both upper and lower case letters.
+  [/-----BEGIN ((?:[A-Z0-9]+ )*PRIVATE KEY)-----(?:[\s\S]*?-----END \1-----|(?:(?:\r?\n|(?:\\r)?\\n)[ \t]*(?:(?:(?:Proc-Type|DEK-Info):[^\r\n\\]*|(?:[A-Za-z0-9+=]|\/|\\\/){16,}|(?=(?:[A-Za-z0-9+=]|\/|\\\/){0,14}=(?=[ \t\r]*(?:$|"|\r?\n|(?:\\r)?\\n))|(?:[A-Za-z0-9+=]|\/|\\\/){0,14}(?:[0-9+]|\/|\\\/)|[A-Za-z]{0,14}[a-z][A-Za-z]{0,14}[A-Z]|[A-Za-z]{0,14}[A-Z][A-Za-z]{0,14}[a-z])(?:[A-Za-z0-9+=]|\/|\\\/){1,15}(?=[ \t\r]*(?:$|"|\r?\n|(?:\\r)?\\n)))(?=[ \t\r]*(?:\r?\n|(?:\\r)?\\n|$|"))|(?=\r*(?:\r?\n|(?:\\r)?\\n|$|"))))*)/g, (block) => `[REDACTED]${'\n'.repeat(block.split('\n').length - 1)}`],
   // Provider keys have the form <hex>.<chars>. The whole key is masked, so no
   // tail after the dot is left behind; the hex part must not sit inside a longer word.
   [/(?<![\w=-])[0-9a-f]{24,}\.[A-Za-z0-9_-]{8,}(?![\w.])/g, '[REDACTED]'],

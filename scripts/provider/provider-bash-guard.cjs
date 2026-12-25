@@ -118,6 +118,7 @@ function guardConfig(env = process.env) {
     fileCredentials: [new RegExp(GENERAL_FILE_CREDENTIAL_PATTERN), ...extra],
     extraPaths,
     protectedPaths,
+    taskRoot: taskDirectory(env),
     ownPane: /\S/.test(env.TMUX ?? '') && /\S/.test(env.TMUX_PANE ?? ''), // TMUX_PANE names the pane of the worker and TMUX the server that holds it; a capture without a target needs both (the pairing is the guard's reading of tmux, not checked against its source)
     binary: names ? new RegExp(`(^|\\/)(${names})$` + (launchers ? `|(^|\\/)(${launchers})\\.cjs$` : '')) : /(?!)/,
   };
@@ -2302,8 +2303,63 @@ function gitWriteReason(args) {
 // OMC_TEAM_WORKTREE_PATH for omc team) and the components .git, .claude, .omc in the part of the path under the task directory (an OMC worktree lies under
 // a .claude directory, so a rule on the whole path would block the whole task). Grep/Glob without `path` work in the cwd of the session and pass.
 const FILE_TOOLS = new Set(['Read', 'Edit', 'Write', 'Grep', 'Glob', 'MultiEdit', 'NotebookEdit']);
-// Tools whose `tool_input.command` is a shell command the host runs: Bash, and Monitor (a watch that runs its command the same way). Both get the same command rules.
-const COMMAND_TOOLS = new Set(['Bash', 'Monitor']);
+// Tools whose `tool_input.command` is a shell command the host runs: Bash, PowerShell, and Monitor (a watch that runs its command the same way). All get the same command rules.
+const COMMAND_TOOLS = new Set(['Bash', 'Monitor', 'PowerShell']);
+// PowerShell writes: the cmdlets, their short aliases and the redirections name their target as a word, and the backslash is the path separator there.
+// The command is read with `\` as `/`, split into words, and a word that names a protected path (the supervision configuration, an extra protected
+// directory, a .git component) is a denial. A word that starts with `-` is a parameter, not a path.
+const POWERSHELL_WRITE = /(?<![\w-])(?:set-content|add-content|out-file|clear-content|set-item|new-item|remove-item|copy-item|move-item|rename-item|tee-object|export-csv|export-clixml|sc|ac|ni|ri|rm|rd|rmdir|del|erase|cpi|cp|copy|mi|mv|move|ren|rni|tee|clc|si|expand-archive|start-bitstransfer)(?![\w-])|-outfile(?![\w-])|-destinationpath(?![\w-])|\[(?:system\.)?io\.file\]::(?:write|append|copy|move|delete|create|replace|open(?!read|text))|>/i;
+const POWERSHELL_HOST = /(?<![\w-])(?:powershell|pwsh)(?:\.exe)?(?![\w-])/i;
+// -EncodedCommand in any prefix (-e, -ec, -enc, ...), as a parameter: a dash, a slash, or an en, em or horizontal bar dash. The text of the command is hidden
+// from the guard, so such a command is refused. Only the words after the PowerShell host count, up to its -File or -Command parameter or the end of the command
+// (`;`, `|`, `&`, a line break); a word is read without quotes, backslashes, backticks and carets, split by spaces and commas.
+const PS_HOST_ALL = new RegExp(POWERSHELL_HOST.source, 'gi');
+const PS_PARAMETER_PREFIX = /^[-/\u2013\u2014\u2015]/;
+function hasEncodedCommandParameter(command) {
+  for (const host of command.matchAll(PS_HOST_ALL)) {
+    const after = command.slice(host.index + host[0].length).split(/[;|&\r\n]/, 1)[0];
+    for (const word of after.replace(/["'\\`^]/g, '').split(/[\s,]+/)) {
+      if (!PS_PARAMETER_PREFIX.test(word)) continue;
+      const name = word.slice(1).toLowerCase();
+      if (name && ('command'.startsWith(name) || 'file'.startsWith(name))) break;
+      if (/^[a-z]+$/.test(name) && ('encodedcommand'.startsWith(name) || name === 'ec')) return true; // -ec is the short form the existing guard tests and PowerShell accept
+    }
+  }
+  return false;
+}
+// The components a write must not name, however the path is built: the repository state and the session configuration.
+const PROTECTED_COMPONENTS = new Set(['.git', '.claude', '.claude.json']);
+function powershellWriteReason(command, config) {
+  const bare = command.replace(/`/g, ''); // the escape character of PowerShell: `Set-Con`tent` is Set-Content
+  if (hasEncodedCommandParameter(bare)) return 'PowerShell -EncodedCommand (write the command out in full so that the guard can read it)';
+  if (!POWERSHELL_WRITE.test(bare.replace(/[\d*]*>>?\s*\$null\b/gi, ' ').replace(/[\d*]*>&\d+/g, ' '))) return null; // a stream sent to $null, or merged into another stream, writes nothing
+  const text = bare.replace(/\$\{HOME\}|\$env:(?:USERPROFILE|HOME)\b/gi, '$HOME').replace(/\\/g, '/').replace(/["']\s*\+\s*["']/g, ''); // `'.g'+'it'` is glued before the split
+  // Every word between separators is a candidate, and so is each quoted text whole, spaces included: `pwsh -c "Set-Content .git/x"` names its path inside the quotes.
+  // A candidate is measured after path.posix.normalize, as PowerShell reads it (`..` is removed lexically), so a long component that a `..` cancels is no obstacle.
+  // A candidate with a component longer than 255 bytes (NAME_MAX), or longer than 4095 bytes (PATH_MAX), after normalization is no path: the lookup fails with ENAMETOOLONG.
+  // Such a candidate is dropped here, for words and quoted texts alike; the other words of the same text are still checked.
+  const longComponent = (s) => {
+    const p = require('node:path').posix.normalize(s);
+    return Buffer.byteLength(p) > 4095 || p.split('/').some((c) => Buffer.byteLength(c) > 255);
+  };
+  const quoted = (text.match(/"[^"]*"|'[^']*'/g) ?? []).map((q) => q.slice(1, -1));
+  // A protected component (.git, .claude, .claude.json) in the text without quote characters: a path built from variables, Join-Path, concatenation or %USERPROFILE% names it too.
+  // The task directory is cut off first (a worktree under .claude is no protected path); a component is compared in lower case, without its final dots.
+  const root = config.taskRoot ? config.taskRoot.replace(/\\/g, '/').replace(/\/+$/, '') : '';
+  const unquoted = text.replace(/["']/g, '');
+  // The task directory is cut only from a path that normalizes (`..` resolved) to a place under it: `dir/.git/../x` gives `x`, `dir/../.git` keeps its `.git`.
+  const escaped = root.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const inTask = root ? unquoted.replace(new RegExp(`${escaped}/[^\\s;,()|&{}=<>+$%]*`, 'g'), (m) => { const n = require('node:path').posix.normalize(m); return n.startsWith(`${root}/`) ? n.slice(root.length + 1) : m; }) : unquoted;
+  if (inTask.split(/[\s;,()|&{}=<>+\/$%]+/).some((c) => PROTECTED_COMPONENTS.has(c.toLowerCase().replace(/\.+$/, '')))) return 'write to a protected path (.git, .claude or .claude.json) written in the command, possibly built from variables';
+  for (const token of [...text.split(/[\s'"`;,()|&{}=<>]+/), ...quoted].filter((t) => !longComponent(t))) {
+    if (token.startsWith('-') && !token.includes(':')) continue; // a bare parameter names no path
+    const word = token.startsWith('-') ? token.slice(token.indexOf(':') + 1) : token; // `-Name:value` names its value after the colon
+    if (!word) continue;
+    if (writesSupervision(word) || inExtraPaths(word, config)) return `write to the supervision configuration (PowerShell ${word})`;
+    if (writesGit(word)) return `write to a .git component of the repository (PowerShell ${word}); a hook written by the worker would run at the lead's next commit`;
+  }
+  return null;
+}
 const FORBIDDEN_COMPONENTS = new Set(['.git', '.claude', '.omc']);
 const underDirectory = (path, dir) => { const s = String(path).replace(/\/+$/, ''); const d = String(dir).replace(/\/+$/, ''); return s === d || s.startsWith(`${d}/`); };
 // The path restriction applies only to executors: the base comes from OMC_PROVIDER_FILE_ROOT (explicit) or OMC_TEAM_WORKTREE_PATH (omc team);
@@ -2345,6 +2401,442 @@ function fileReason(input, config = guardConfig(), env = process.env) {
   return null;
 }
 
+// Windows shell hosts (powershell, pwsh, cmd, with an optional .exe and a path) that start a command. The fragment from the host to the first ;, &, |
+// or line break outside quotes (a here-document body included) meets the PowerShell and cmd write rules. A host starts a command in a command position:
+// at the start of a segment (after ; & | or a line break, after { followed by a space, after ( or $( ), after an assignment or a keyword of
+// SHELL_WORDS), as the program of a wrapper (env, sudo, doas, exec, command, eval, nohup, time, timeout, xargs, nice, stdbuf, setsid) after the options
+// and values of that wrapper, or at the start of the text that sh -c, bash -c or eval runs. A host inside a quoted text (a message, a file text, an
+// argument) and a host that a wrapper does not run is not in a command position.
+// No regular expression here has two overlapping repetitions: the time grows with the length of the command.
+const WINDOWS_SHELL_NAME = /(?<![\w.$-])(?:powershell|pwsh|cmd)(?:\.exe)?(?![\w-]|\\|\/\w\w)/gi;
+const HOST_PATH_MAX = 400; // the longest path in front of a host name that is read
+const HOST_CUT = /["';|&<>\r\n]/; // what ends a quoted path in front of a host name
+const WORD_CUT = /[\s;|&()"'<>{}`]/; // what ends a plain path in front of a host name
+// The words that run a later word of their segment as a command (a path before the name is allowed). Each one that takes a value for an option is in
+// WRAPPER_VALUE_OPTIONS (env is in ENV_VALUE_OPTIONS); a wrapper with a word before its command (flock, taskset, chrt) is not read here.
+const WRAPPER_NAME = /^(?:[^\s"']*[\\/])?(env|sudo|doas|exec|command|eval|nohup|time|timeout|xargs|nice|stdbuf|setsid)$/;
+const ENV_VALUE_OPTIONS = new Set(['-u', '-C', '-S', '--unset', '--chdir', '--split-string']);
+// The delimiter of a here-document: a word that starts with a letter or _ (a backslash before it is allowed), or a quoted text. m[1] or m[3] is the delimiter.
+// A here-string (<<<) is not a here-document.
+const HEREDOC_OPERATOR = /(?<!<)<<-?[ \t]*(?:\\?([\w-]+)|(["'])([^"'\r\n]+)\2)/y;
+// The here-document that starts with the << at i: { end, delim } (delim is the word or the quoted text), or null. A shift of arithmetic is none.
+// How the << at i reads: null (no here-document operator), or { end, delim, reading }. reading is 'doc' (a here-document), 'shift' (an arithmetic
+// shift with no later line equal to its delimiter; trimmed lines are compared) or 'ambiguous' (an arithmetic shift with such a line: both readings are checked).
+function heredocReading(command, i) {
+  HEREDOC_OPERATOR.lastIndex = i;
+  const m = HEREDOC_OPERATOR.exec(command);
+  if (!m) return null;
+  const delim = m[1] ?? m[3];
+  // A later line starts after the line of i, so its start is greater than i; the map keeps the last such start per trimmed line text.
+  const reading = !isArithmeticShift(command, i) ? 'doc' : (lastLineStarts(command).get(delim) ?? -1) > i ? 'ambiguous' : 'shift';
+  return { end: i + m[0].length, delim, reading };
+}
+// The here-document that starts with the << at i: { end, delim } (delim is the word or the quoted text), or null. A shift is none; an ambiguous <<
+// is a here-document unless ambiguousAsShift is set.
+function heredocAt(command, i, ambiguousAsShift = false) {
+  const r = heredocReading(command, i);
+  if (!r || r.reading === 'shift' || (r.reading === 'ambiguous' && ambiguousAsShift)) return null;
+  return { end: r.end, delim: r.delim };
+}
+// Whether some << of the command is ambiguous (see heredocReading).
+function hasAmbiguousShift(command) {
+  for (let k = command.indexOf('<<'); k >= 0; k = command.indexOf('<<', k + 1)) {
+    if (heredocReading(command, k)?.reading === 'ambiguous') return true;
+  }
+  return false;
+}
+// For each line text (trimmed) of the command, the start of its last line. Built once per command, in one pass over its lines.
+let lineStarts = { command: '', last: new Map() };
+function lastLineStarts(command) {
+  if (lineStarts.command !== command) {
+    const last = new Map();
+    for (let start = 0; start <= command.length; ) {
+      let end = command.indexOf('\n', start);
+      if (end < 0) end = command.length;
+      last.set(command.slice(start, end).trim(), start);
+      start = end + 1;
+    }
+    lineStarts = { command, last };
+  }
+  return lineStarts.last;
+}
+// The << at i is a shift of an arithmetic command (( )) or $(( )) when a (( opens before it and a )) closes after it on the same line, each within
+// ARITHMETIC_SCAN characters. The text between them has no quote, backtick, ;, #, backslash, brace or line break, and its parentheses and square brackets are balanced.
+// Anything else is read as a here-document: a shift that is not proven one is refused.
+const ARITHMETIC_SCAN = 200;
+const ARITHMETIC_TEXT_REFUSED = /["'`;#{}\\\r\n]/;
+function isArithmeticShift(command, i) {
+  const before = command.slice(Math.max(0, i - ARITHMETIC_SCAN), i);
+  const open = before.lastIndexOf('((');
+  if (open < 0) return false;
+  const after = command.slice(i + 2, i + 2 + ARITHMETIC_SCAN);
+  const close = after.indexOf('))');
+  if (close < 0) return false;
+  const text = before.slice(open + 2) + '<<' + after.slice(0, close);
+  if (ARITHMETIC_TEXT_REFUSED.test(text)) return false;
+  let depth = 0;
+  for (const c of text) {
+    if (c === '(' || c === '[') depth++;
+    else if (c === ')' || c === ']') {
+      depth--;
+      if (depth < 0) return false;
+    }
+  }
+  return depth === 0;
+}
+// The text before a host name that is the text of sh -c or bash -c: the host starts a command. A quote, a parenthesis or a word break may stand before the shell name.
+const SHELL_TEXT_BEFORE = /(?:^|[\s\\/"'(])(?:ba|z|da|k)?sh(?:\s+-\S+)*\s+-\w*c\s*$/;
+// The text before a quote that opens the text of sh -c, bash -c or eval: the quoted text is shell code, and its separators split segments.
+const SHELL_CODE_BEFORE = /(?:^|[\s\\/"'(`;&|])(?:(?:ba|z|da|k)?sh(?:\s+-\S+)*\s+-\w*c|eval)\s*$/;
+
+// The start of the word that names the host at `at`, with the quote that opens the word ('' for none). `long` marks a path longer than
+// HOST_PATH_MAX: it counts as a host. A path in quotes may hold spaces ("C:\Program Files\PowerShell\7\pwsh.exe"); a relative one ends with / or \.
+// `closes` is 1 at each quote that closes a text (see commandScanner); such a quote does not start a path. `inner` is the start of the
+// plain word before the host (after the quote, if any): a host there can stand in a command position inside $( ) of a text.
+function hostWord(command, at, closes) {
+  const floor = Math.max(0, at - HOST_PATH_MAX);
+  let i = at;
+  while (i > floor && !HOST_CUT.test(command[i - 1])) i--;
+  const cut = i > 0 && HOST_CUT.test(command[i - 1]);
+  const path = command.slice(i, at);
+  const quote = cut && (command[i - 1] === '"' || command[i - 1] === "'") && !closes[i - 1] ? command[i - 1] : '';
+  let j = at;
+  while (j > floor && !WORD_CUT.test(command[j - 1])) j--;
+  const plain = command.slice(j, at);
+  if (quote && (path === '' || /[\\/]$/.test(path))) return { start: i - 1, quote, long: false, inner: j };
+  if (!cut && i === floor && floor > 0 && /[\\/]$/.test(path)) return { start: i, quote: '', long: true, inner: j };
+  if (j === floor && floor > 0 && !WORD_CUT.test(command[j - 1]) && /[\\/]$/.test(plain)) return { start: j, quote: '', long: true, inner: j };
+  return plain === '' || /[\\/]$/.test(plain) ? { start: j, quote: '', long: false, inner: j } : null;
+}
+
+// The end of the fragment of a host: the first ;, &, | or line break outside quotes. A backslash or a caret escapes a separator.
+// `quote` is the open quote at `from`. \" closes only a quote that \" opened. A here-document body belongs to the fragment.
+function fragmentEnd(command, from, quote, ambiguousAsShift) {
+  let open = quote;
+  let i = from;
+  for (; i < command.length; i++) {
+    const c = command[i];
+    const next = command[i + 1];
+    if (open) {
+      if (open === '\\"') {
+        if (c === '\\' && next === '"') { open = ''; i++; }
+      } else if (open === '"' && (c === '\\' || c === '`') && next === '"') i++;
+      else if (c === open) open = '';
+    } else if (c === '\\' && next === '"') { open = '\\"'; i++; }
+    else if (c === '"' || c === "'") open = c;
+    else if (c === '^') i++;
+    else if (c === '\\' && next === '\r' && command[i + 2] === '\n') i += 2;
+    else if (c === '\\' && next !== undefined && /[;&|\r\n]/.test(next)) i++;
+    else if (/[;&|\r\n]/.test(c)) break;
+  }
+  if (i >= command.length) return command.length;
+  let doc = null;
+  for (let k = from; k < i && !doc; k++) if (command[k] === '<') doc = heredocAt(command, k, ambiguousAsShift);
+  if (!doc) return i;
+  const lineEnd = command.indexOf('\n', i);
+  if (lineEnd < 0) return command.length;
+  let line = lineEnd + 1;
+  while (line < command.length) {
+    let stop = command.indexOf('\n', line);
+    if (stop < 0) stop = command.length;
+    if (command.slice(line, stop).trim() === doc.delim) return stop;
+    line = stop + 1;
+  }
+  return command.length;
+}
+
+// The reading of a command for its host names: one pass from left to right with a stack of frames. The root; a group ( or $( ); the text of a
+// quote, which no separator splits; the code of a quote that sh -c, bash -c or eval runs, which its separators split. Each frame keeps the state
+// of its segment: start (a host here runs), wrap (a wrapper runs the next word) or other (no host here runs). A comment is no command; the body of
+// a here-document is read as commands, since a shell may run it, but its quotes are text.
+function commandScanner(command, ambiguousAsShift) {
+  const frames = [newFrame('root', '', false)];
+  const heredocs = []; // the delimiters of here-documents whose bodies follow
+  let pos = 0;
+  let comment = false; // inside a comment, up to the line break
+  let body = false; // inside the body of a here-document
+  let lineStart = 0;
+
+  function newFrame(kind, closer, esc) {
+    return { kind, closer, esc, state: 'start', wrapper: '', valueNext: false, durationDone: false, redirectTarget: false, tok: -1 };
+  }
+  function startToken(f, i) {
+    if (f.tok < 0) f.tok = i;
+  }
+  function endToken(f, end) {
+    if (f.tok < 0) return;
+    const word = command.slice(f.tok, end);
+    f.tok = -1;
+    classify(f, word);
+  }
+  function separate(f, i) {
+    endToken(f, i);
+    f.state = 'start';
+    f.wrapper = '';
+    f.valueNext = false;
+    f.durationDone = false;
+    f.redirectTarget = false;
+  }
+  // A word of a segment: the program of the segment, or a word before it (an assignment, a keyword, a redirection, a value or an option of a wrapper).
+  function classify(f, word) {
+    if (f.state === 'other') return;
+    if (f.redirectTarget) {
+      f.redirectTarget = false;
+      return;
+    }
+    if (REDIRECTION.test(word)) {
+      f.redirectTarget = REDIRECTION_OPERATOR.test(word);
+      return;
+    }
+    if (f.state === 'start') {
+      const name = WRAPPER_NAME.exec(word);
+      if (name) {
+        f.state = 'wrap';
+        f.wrapper = name[1];
+      } else if (!isAssignment(word) && !SHELL_WORDS.has(word)) f.state = 'other';
+      return;
+    }
+    if (f.valueNext) {
+      f.valueNext = false;
+      return;
+    }
+    if (word.startsWith('-')) {
+      const values = f.wrapper === 'env' ? ENV_VALUE_OPTIONS : (WRAPPER_VALUE_OPTIONS.get(f.wrapper) ?? NO_VALUE_OPTIONS);
+      f.valueNext = optionValueWords(word, values) > 0;
+      return;
+    }
+    if (isAssignment(word)) return;
+    const name = WRAPPER_NAME.exec(word);
+    if (name) {
+      f.wrapper = name[1];
+      f.durationDone = false;
+      return;
+    }
+    if (f.wrapper === 'timeout' && !f.durationDone) {
+      f.durationDone = true;
+      return;
+    }
+    f.state = 'other';
+  }
+  function newline(f, i) {
+    if (body) {
+      if (command.slice(lineStart, i).trim() === heredocs[0]) {
+        heredocs.shift();
+        if (heredocs.length === 0) body = false;
+      }
+    } else if (heredocs.length > 0) body = true;
+    lineStart = i + 1;
+    separate(f, i);
+  }
+  // One character outside a quoted text. In the body of a here-document (raw) quotes, groups, comments and escapes are plain text.
+  function unquoted(f, i, raw) {
+    const c = command[i];
+    const next = command[i + 1];
+    if (!raw) {
+      if (f.kind === 'code' && c === f.closer && c !== '"') {
+        endToken(f, i);
+        frames.pop();
+        return i + 1;
+      }
+      if (c === '\\') {
+        if (next === '\n') return i + 2;
+        if (next === '\r' && command[i + 2] === '\n') return i + 3;
+        startToken(f, i);
+        return next === undefined ? i + 1 : i + 2;
+      }
+      if (f.kind === 'code' && c === f.closer) {
+        endToken(f, i);
+        frames.pop();
+        return i + 1;
+      }
+      if (c === '#' && f.tok < 0) {
+        comment = true;
+        return i + 1;
+      }
+      if (c === '"' || c === "'" || c === '`') {
+        startToken(f, i);
+        if (c === '`') frames.push(newFrame('code', '`', false));
+        else if (c === "'" && command[i - 1] === '$') frames.push(newFrame('text', "'", true));
+        else if (SHELL_CODE_BEFORE.test(command.slice(Math.max(0, i - 200), i))) frames.push(newFrame('code', c, false));
+        else frames.push(newFrame('text', c, c === '"'));
+        return i + 1;
+      }
+      if (c === '(') {
+        startToken(f, i);
+        frames.push(newFrame('group', ')', false));
+        return i + 1;
+      }
+      if (c === ')') {
+        if (f.kind === 'group') frames.pop();
+        else separate(f, i);
+        return i + 1;
+      }
+      if (c === '<' && next === '<') {
+        const doc = heredocAt(command, i, ambiguousAsShift);
+        if (doc) {
+          heredocs.push(doc.delim);
+          startToken(f, i);
+          return doc.end;
+        }
+      }
+      if ((c === '&' || c === '|') && (command[i - 1] === '>' || command[i - 1] === '<')) {
+        startToken(f, i);
+        return i + 1;
+      }
+    }
+    if (c === ';' || c === '&' || c === '|' || c === '\r') {
+      separate(f, i);
+      return i + 1;
+    }
+    if (c === ' ' || c === '\t') {
+      endToken(f, i);
+      return i + 1;
+    }
+    if (c === '{' && /\s/.test(next ?? '')) {
+      separate(f, i);
+      return i + 1;
+    }
+    startToken(f, i);
+    return i + 1;
+  }
+  // One character of a quoted text: an escape (in a double or ANSI quote), its closing quote, or a backtick or $( that starts code inside it.
+  function quoted(f, i) {
+    const c = command[i];
+    if (f.esc && c === '\\') return i + 2;
+    if (c === f.closer) {
+      frames.pop();
+      return i + 1;
+    }
+    if (f.closer === '"' && c === '`') frames.push(newFrame('code', '`', false));
+    else if (f.closer === '"' && c === '(' && command[i - 1] === '$') frames.push(newFrame('group', ')', false));
+    return i + 1;
+  }
+  function step(i) {
+    const c = command[i];
+    if (comment) {
+      if (c !== '\n') return i + 1;
+      comment = false;
+    }
+    const f = frames[frames.length - 1];
+    if (f.kind === 'text') return quoted(f, i);
+    if (c === '\n') {
+      newline(f, i);
+      return i + 1;
+    }
+    return unquoted(f, i, body);
+  }
+  return {
+    // Whether a host name that starts at `q` stands in a command position. Calls come in increasing `q`.
+    commandAt(q) {
+      while (pos < q) pos = step(pos);
+      const f = frames[frames.length - 1];
+      return !comment && f.kind !== 'text' && (f.state === 'start' || f.state === 'wrap');
+    },
+    // Whether the character at `q` is the quote that closes the text of the frame here. Calls come in increasing `q`, as for commandAt.
+    closesAt(q) {
+      while (pos < q) pos = step(pos);
+      const f = frames[frames.length - 1];
+      return pos === q && f.kind === 'text' && command[q] === f.closer;
+    },
+  };
+}
+
+// The fragments of the hosts that start a command (see the note above WINDOWS_SHELL_NAME). A host inside an earlier fragment is part of it.
+function windowsShellFragments(command) {
+  const names = [...command.matchAll(WINDOWS_SHELL_NAME)];
+  if (names.length === 0) return [];
+  // An ambiguous << is read both ways: the command is refused if either reading refuses it. Only such a command is read twice.
+  const readings = hasAmbiguousShift(command) ? [false, true] : [false];
+  return readings.flatMap((ambiguousAsShift) => shellFragmentsOf(command, names, ambiguousAsShift));
+}
+// The fragments of the hosts in one reading of the command (see windowsShellFragments).
+function shellFragmentsOf(command, names, ambiguousAsShift) {
+  // One pass over the command gives, for every position, whether a quote there closes a text and whether a command word may start there.
+  const scan = commandScanner(command, ambiguousAsShift);
+  const closes = new Uint8Array(command.length + 1);
+  const runs = new Uint8Array(command.length + 1);
+  for (let q = 0; q < command.length; q++) {
+    closes[q] = scan.closesAt(q) ? 1 : 0;
+    runs[q] = scan.commandAt(q) ? 1 : 0;
+  }
+  const hosts = [];
+  for (const host of names) {
+    const word = hostWord(command, host.index, closes);
+    if (!word) continue;
+    const position =
+      word.long ||
+      SHELL_TEXT_BEFORE.test(command.slice(Math.max(0, word.start - 200), word.start)) ||
+      runs[word.start] === 1 ||
+      runs[word.inner] === 1;
+    if (position) hosts.push({ index: host.index, nameEnd: host.index + host[0].length, word });
+  }
+  const fragments = [];
+  let last = 0; // end of the last fragment
+  for (const h of hosts) {
+    if (h.index < last) continue;
+    const quote = h.word.quote && command[h.nameEnd] === h.word.quote ? h.word.quote : '';
+    const end = fragmentEnd(command, h.nameEnd, quote, ambiguousAsShift);
+    const fragment = command.slice(h.index, end);
+    last = end;
+    fragments.push({ start: h.index, end, text: /\bcmd(?:\.exe)?(?![\w-])/i.test(fragment) ? fragment.replace(/\^/g, '') : fragment });
+  }
+  return fragments;
+}
+
+function commandReason(command, config, powershellTool = false) {
+  const w = reason(command, config) || (config.scope === 'worker' ? bashWritesSupervision(command, config) : null);
+  if (w || config.scope !== 'worker') return w;
+  const fragments = windowsShellFragments(command);
+  if (powershellTool) { // the whole text is PowerShell; only the carets of the cmd fragments are removed
+    let text = '';
+    let last = 0;
+    for (const f of fragments) {
+      text += command.slice(last, f.start) + f.text;
+      last = f.end;
+    }
+    return powershellWriteReason(text + command.slice(last), config);
+  }
+  for (const f of fragments) {
+    const found = powershellWriteReason(f.text, config);
+    if (found) return found;
+  }
+  return null;
+}
+// mcp__ tools: the host does not judge their arguments, so each string argument is checked: the credential rule and, for an executor, the protected-path rule.
+// The exception is a string under a content key (content, text, body, file_text, new_string, newtext, patch, ...): it is the text of a file or a message and passes.
+// The shell rules apply to a string under a command key (command, cmd, commandLine, shell_command, commands, argv, args); an array under such a key is also checked whole, joined with spaces.
+// Keys are compared lowercased and without `_` and `-`; in a nested object the key of the string itself counts.
+const mcpKeyName = (key) => String(key).toLowerCase().replace(/[_-]/g, '');
+const MCP_CONTENT_KEY = new Set(['content', 'contents', 'text', 'body', 'message', 'description', 'prompt', 'filetext', 'filecontent', 'newstring', 'oldstring', 'newtext', 'newcontent', 'replacement', 'patch', 'diff', 'commitmessage', 'title', 'summary', 'comment', 'sourcecode']);
+const MCP_COMMAND_KEY = new Set(['command', 'cmd', 'commandline', 'shellcommand', 'commands', 'argv', 'args']);
+function mcpArgumentReason(value, config, key = '', depth = 0) {
+  const name = mcpKeyName(key);
+  if (typeof value === 'string') {
+    if (MCP_CONTENT_KEY.has(name)) return null;
+    if (MCP_COMMAND_KEY.has(name)) {
+      const w = commandReason(value, config);
+      if (w) return w;
+    }
+    if (config.fileCredentials.some((re) => re.test(value))) return 'reading credential files (an argument of an MCP tool)';
+    if (config.scope === 'worker' && (writesSupervision(value) || writesGit(value) || inExtraPaths(value, config))) {
+      return 'a protected path (the supervision configuration or a .git component) named by an argument of an MCP tool';
+    }
+    return null;
+  }
+  if (value && typeof value === 'object' && depth < 8) {
+    if (Array.isArray(value) && MCP_COMMAND_KEY.has(name)) {
+      const w = commandReason(value.filter((item) => typeof item === 'string').join(' '), config);
+      if (w) return w;
+    }
+    const entries = Array.isArray(value) ? value.map((item) => [key, item]) : Object.entries(value);
+    for (const [name, item] of entries) {
+      const found = mcpArgumentReason(item, config, name, depth + 1);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
 // The whole handling of the hook input is in a try/catch; on an exception the answer is deny (fail-closed): no answer is treated by the host as letting the command through.
 // `data`: text from stdin or a parsed object (tests); returns the hook answer object or null (let through).
 function guardResponse(data, env = process.env) {
@@ -2355,8 +2847,9 @@ function guardResponse(data, env = process.env) {
     let w = null;
     let fileRule = false;
     if (COMMAND_TOOLS.has(tool)) {
-      const command = String(input?.tool_input?.command ?? '');
-      w = reason(command, config) || (config.scope === 'worker' ? bashWritesSupervision(command, config) : null);
+      w = commandReason(String(input?.tool_input?.command ?? ''), config, tool === 'PowerShell');
+    } else if (typeof tool === 'string' && tool.startsWith('mcp__')) {
+      w = mcpArgumentReason(input?.tool_input, config);
     } else if (FILE_TOOLS.has(tool)) {
       const path = String(input?.tool_input?.file_path ?? input?.tool_input?.notebook_path ?? '');
       const writeTool = tool !== 'Read' && tool !== 'Grep' && tool !== 'Glob'; // Edit, Write, MultiEdit, NotebookEdit: the supervision rule
