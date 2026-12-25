@@ -244,4 +244,24 @@ describe('collectPalaceData', () => {
     expect(data.history.diffs[0].patch).toContain('+one');
     expect(data.history.diffs[0].patch).toContain('+Subproject commit ');
   });
+
+  it.skipIf(process.platform === 'win32')('does not fetch a missing object from a promisor remote of the repository', async () => {
+    const marker = join(tempDir, 'fetched');
+    const program = join(tempDir, 'upload-pack.sh');
+    writeFileSync(program, `#!/bin/sh\n: > '${marker}'\n`, { mode: 0o755 });
+    commitFile(tempDir, 'a.txt', 'one\n', 'Only commit');
+    const blob = execFileSync('git', ['rev-parse', 'HEAD:a.txt'], { cwd: tempDir, encoding: 'utf-8' }).trim();
+    rmSync(join(tempDir, '.git', 'objects', blob.slice(0, 2), blob.slice(2)));
+    execFileSync('git', ['config', 'remote.origin.url', tempDir], { cwd: tempDir });
+    execFileSync('git', ['config', 'remote.origin.promisor', 'true'], { cwd: tempDir });
+    execFileSync('git', ['config', 'remote.origin.uploadpack', program], { cwd: tempDir });
+
+    const data = await collectPalaceData(tempDir, { people: false });
+
+    expect(existsSync(marker)).toBe(false);
+    expect(data.history.available).toBe(true);
+    expect(data.history.commits.map(commit => commit.subject)).toEqual(['Only commit']);
+    expect(data.history.patchesAvailable).toBe(false);
+    expect(data.history.diffs).toEqual([]);
+  });
 });
