@@ -607,7 +607,7 @@ Opt-in task lists of agents: an MCP tool the agent sends its list to, and the `P
 Opt-in advisory exploration (`OMC_DREAM=1`). `omc dream dry-run --limit 20 [--json]` reads the last commits (`git log`) and the `.omc` state and prints proposals:
 
 - `dreaming_refactor_warning`: a file changed in 3 or more of those commits.
-- `dreaming_memory_consolidation`: the same `evidence` text on 2 or more `goal_blocked` rows of `.omc/ultragoal/ledger.jsonl`.
+- `dreaming_memory_consolidation`: the same `evidence` text on 2 or more `goal_blocked`, `goal_user_blocked` or `goal_review_blocked` rows, counted over `.omc/ultragoal/ledger.jsonl` and every `.omc/ultragoal/plans/<id>/ledger.jsonl`.
 - `dreaming_archive_suggestion`: a plan in `.omc/plans/` not changed for 30 days or more.
 - `dreaming_exploration_proposal`: an open wish (a dream wish is not proposed again).
 
