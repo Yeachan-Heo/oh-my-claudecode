@@ -666,6 +666,15 @@ describe.skipIf(!POSIX)('sweep', () => {
     expect(out.done).toBe(true);
   });
 
+  it('sweeps a watch whose tag is not a semver version when no package is given', () => {
+    fakeGh({ runs: GREEN_RUNS });
+    writeState({ tag: 'release-1', version: null });
+
+    const r = runScript(['sweep', 'release-1']);
+    expect(r.stderr).toBe('');
+    expect(JSON.parse(r.stdout)).toMatchObject({ tag: 'release-1' });
+  });
+
   it('a missing custom probe executable is unavailable and reports a coverage gap', () => {
     fakeGh({ runs: GREEN_RUNS });
     writeState({ started_at: hoursAgo(25), last_delay_seconds: 7200, probes: [[join(work, 'missing-probe')]] });
