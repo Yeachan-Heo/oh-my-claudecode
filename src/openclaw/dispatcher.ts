@@ -205,7 +205,7 @@ export async function wakeCommandGateway(
     const refuse = (key: string): OpenClawResult => ({
       gateway: gatewayName,
       success: false,
-      error: `Placeholder {{${key}}} follows a backslash; use "$OPENCLAW_VAR_${key}" instead`,
+      error: `Placeholder {{${key}}} cannot be placed here safely; use "$OPENCLAW_VAR_${key}" instead`,
     });
     for (const [, key] of template.matchAll(/\\\{\{(\w+)\}\}/g)) {
       if (variables[key] !== undefined) return refuse(key);
@@ -223,7 +223,11 @@ export async function wakeCommandGateway(
         const value = variables[key];
         if (value === undefined) return match;
         const cleaned = cleanValue(value);
-        if (!simple) return open + cleaned.replace(/[ ,=]/g, "_") + close;
+        if (!simple) {
+          // An empty cleaned value becomes `_`, so the argument does not vanish from the command.
+          const word = cleaned.replace(/[ ,=]/g, "_");
+          return open + (word === "" ? "_" : word) + close;
+        }
         const end = offset + match.length;
         const wholeWord =
           (offset === 0 || /\s/.test(template[offset - 1])) && (end === template.length || /\s/.test(template[end]));

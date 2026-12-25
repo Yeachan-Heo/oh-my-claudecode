@@ -88,9 +88,9 @@ A template is simple when it has no `$`, backtick, backslash, `<<`, `#`, parenth
 
 **Simple template, outside quotes but not a whole word.** The placeholder gets the cleaned value in apostrophes: `OUT.{{text}}` gives `OUT.'x touch /tmp/p'`.
 
-**Complex template.** Any other template, including one with `$`, backticks, backslashes, `#`, parentheses, braces or `<<`. Every placeholder gets the cleaned value with each space, `,` and `=` replaced by `_` and no apostrophes, so it is one word at every position: `echo $(date) {{text}}` with `FOO=1 x` gives `echo $(date) FOO_1_x`. A template that contains `((` accepts only a value of digits.
+**Complex template.** Any other template, including one with `$`, backticks, backslashes, `#`, parentheses, braces or `<<`. Every placeholder gets the cleaned value with each space, `,` and `=` replaced by `_` and no apostrophes, so it is one word at every position: `echo $(date) {{text}}` with `FOO=1 x` gives `echo $(date) FOO_1_x`. A cleaned value that is empty is written as `_`, so the argument does not vanish. A template that contains `((` accepts only a value of digits.
 
-**Refused values.** A placeholder right after a backslash, and a value refused by the `((` rule, make the gateway return an error before any command runs. The error for both cases is `Placeholder {{text}} follows a backslash; use "$OPENCLAW_VAR_text" instead`.
+**Refused values.** A placeholder right after a backslash, and a value refused by the `((` rule, make the gateway return an error before any command runs. The error for both cases is `Placeholder {{text}} cannot be placed here safely; use "$OPENCLAW_VAR_text" instead`.
 
 **Cleaned values.** Only Unicode letters and digits, space, and `_ . , : / @ % + = -` are kept; every other character becomes a space, and leading hyphens are removed. A cleaned value contains no quote, `$`, backtick, backslash, `#`, parenthesis, brace or `<`, so it cannot start a command, expansion, comment or quote.
 

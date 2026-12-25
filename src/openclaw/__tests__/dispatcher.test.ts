@@ -392,7 +392,7 @@ describe("wakeCommandGateway", () => {
     execFileMock.mockClear();
     const result = await wakeCommandGateway("test", { type: "command", command: "echo \\{{text}}" }, { text: "a b" });
     expect(result.success).toBe(false);
-    expect(result.error).toBe('Placeholder {{text}} follows a backslash; use "$OPENCLAW_VAR_text" instead');
+    expect(result.error).toBe('Placeholder {{text}} cannot be placed here safely; use "$OPENCLAW_VAR_text" instead');
     expect(execFileMock).not.toHaveBeenCalled();
   });
 
@@ -412,7 +412,7 @@ describe("wakeCommandGateway", () => {
     execFileMock.mockClear();
     const result = await wakeCommandGateway("test", { type: "command", command: "echo $(( {{text}} ))" }, { text: "x; touch M" });
     expect(result.success).toBe(false);
-    expect(result.error).toBe('Placeholder {{text}} follows a backslash; use "$OPENCLAW_VAR_text" instead');
+    expect(result.error).toBe('Placeholder {{text}} cannot be placed here safely; use "$OPENCLAW_VAR_text" instead');
     expect(execFileMock).not.toHaveBeenCalled();
   });
 
@@ -432,7 +432,7 @@ describe("wakeCommandGateway", () => {
     execFileMock.mockClear();
     const result = await wakeCommandGateway("test", { type: "command", command: "echo $((1+1)) {{payloadJson}}" }, { payloadJson: '{"a":"b c"}' });
     expect(result.success).toBe(false);
-    expect(result.error).toBe('Placeholder {{payloadJson}} follows a backslash; use "$OPENCLAW_VAR_payloadJson" instead');
+    expect(result.error).toBe('Placeholder {{payloadJson}} cannot be placed here safely; use "$OPENCLAW_VAR_payloadJson" instead');
     expect(execFileMock).not.toHaveBeenCalled();
   });
 
