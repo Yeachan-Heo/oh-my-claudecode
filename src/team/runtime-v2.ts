@@ -215,6 +215,7 @@ import { queueInboxInstruction } from "./mcp-comm.js";
 import {
   cleanupTeamWorktrees,
   getBranchName,
+  workerWorktreeBaseCommit,
   inspectTeamWorktreeCleanupSafety,
   ensureWorkerWorktree,
   installWorktreeRootAgents,
@@ -779,7 +780,11 @@ export interface AutoMergeServiceInput {
 }
 
 const AUTO_MERGE_SERVICE_POLL_MS = 1000;
-const AUTO_MERGE_SERVICE_START_GRACE_MS = 1500;
+// Hand-off returns once the detached owner reports ready; past this limit it reports why it is not.
+const AUTO_MERGE_SERVICE_READY_WAIT_MS = 20_000;
+const AUTO_MERGE_SERVICE_READY_POLL_MS = 100;
+// A condition that holds for this long (state unreadable, or shutdown without a drain request) ends the service without merging.
+const AUTO_MERGE_SERVICE_STALL_LIMIT_MS = 60_000;
 
 const AUTO_MERGE_SERVICE_RETRY_MAX_MS = 30_000;
 // The orchestrator drain is bounded by 10 s; the shutdown waits that bound plus a margin for the receipt.
@@ -797,10 +802,14 @@ type ServiceDescriptor = NonNullable<TeamConfig["service_descriptor"]>;
  */
 export interface AutoMergeServiceStatus {
   pid: number;
+  /** Start identity of `pid`, so a reused pid is not taken for the service. */
+  processStartedAt?: string;
   serviceGeneration: number;
   serviceAttemptId: string;
-  state: "running" | "drain_requested" | "drained";
+  state: "starting" | "ready" | "unsynced" | "drain_requested" | "drained" | "ended";
   unmerged: UnmergedWork;
+  /** Why the service is not ready, or why it ended without merging. */
+  reason?: string;
   updatedAt?: string;
 }
 
@@ -836,10 +845,12 @@ function ownsStatus(
   return status !== undefined && status.serviceGeneration === generation && status.serviceAttemptId === attemptId;
 }
 
-function autoMergeServiceAlive(pid: number): boolean {
-  if (!(pid > 0)) return false;
+/** A status owner is alive while its pid runs with the start identity it was recorded with. */
+function autoMergeServiceAlive(status: Pick<AutoMergeServiceStatus, "pid" | "processStartedAt">): boolean {
+  if (!(status.pid > 0)) return false;
+  if (status.processStartedAt) return !isProcessIdentityDead({ pid: status.pid, process_started_at: status.processStartedAt });
   try {
-    process.kill(pid, 0);
+    process.kill(status.pid, 0);
     return true;
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === "EPERM";
@@ -876,8 +887,12 @@ export function decideAutoMergeService(
 /** Shutdown side: marks the live service of this generation to flush and end. */
 function requestAutoMergeServiceDrain(teamName: string, cwd: string, descriptor: ServiceDescriptor): void {
   const current = readAutoMergeServiceStatus(teamName, cwd);
+  const owned = current && ownsStatus(current, descriptor.service_generation, descriptor.service_attempt_id) ? current : undefined;
+  // A receipt of this generation stands: a repeated shutdown must not turn it into a request nobody answers.
+  if (owned && (owned.state === "drained" || owned.state === "ended")) return;
   writeAutoMergeServiceStatus(teamName, cwd, {
-    pid: current && ownsStatus(current, descriptor.service_generation, descriptor.service_attempt_id) ? current.pid : 0,
+    pid: owned?.pid ?? 0,
+    processStartedAt: owned?.processStartedAt,
     serviceGeneration: descriptor.service_generation,
     serviceAttemptId: descriptor.service_attempt_id,
     state: "drain_requested",
@@ -901,7 +916,7 @@ export async function awaitAutoMergeServiceFlush(
     const status = readAutoMergeServiceStatus(teamName, cwd);
     if (!ownsStatus(status, descriptor.service_generation, descriptor.service_attempt_id)) return { state: "not_running" };
     if (status.state === "drained") return { state: "drained", unmerged: status.unmerged };
-    if (!autoMergeServiceAlive(status.pid)) return { state: "not_running" };
+    if (status.state === "ended" || !autoMergeServiceAlive(status)) return { state: "not_running" };
     if (Date.now() >= deadline) return { state: "timeout" };
     await new Promise<void>((resolve) => setTimeout(resolve, pollMs));
   }
@@ -911,11 +926,16 @@ export async function awaitAutoMergeServiceFlush(
 export function describeAutoMergeService(teamName: string, cwd: string): string | undefined {
   const status = readAutoMergeServiceStatus(teamName, cwd);
   if (!status) return undefined;
-  if (status.state === "drained") return `auto-merge: drained (generation ${status.serviceGeneration})`;
-  if (!autoMergeServiceAlive(status.pid)) {
-    return `auto-merge: service not running (generation ${status.serviceGeneration}, pid ${status.pid} gone); stop the team with: omc team shutdown ${teamName}`;
+  const gen = status.serviceGeneration;
+  if (status.state === "drained") return `auto-merge: drained (generation ${gen})`;
+  if (status.state === "ended") return `auto-merge: ended without merging (generation ${gen}): ${status.reason}; stop the team with: omc team shutdown ${teamName}`;
+  if (!autoMergeServiceAlive(status)) {
+    return `auto-merge: service not running (generation ${gen}, pid ${status.pid} gone); stop the team with: omc team shutdown ${teamName}`;
   }
-  return `auto-merge: running (generation ${status.serviceGeneration}, pid ${status.pid})`;
+  if (status.state === "ready") return `auto-merge: ready (generation ${gen}, pid ${status.pid})`;
+  if (status.state === "unsynced") return `auto-merge: not synced (generation ${gen}, pid ${status.pid}): ${status.reason}; still retrying; stop the team with: omc team shutdown ${teamName}`;
+  if (status.state === "drain_requested") return `auto-merge: draining (generation ${gen}, pid ${status.pid})`;
+  return `auto-merge: starting (generation ${gen}, pid ${status.pid})`;
 }
 
 /** Worker branches holding commits the leader does not have. Only named; no branch is touched. */
@@ -1023,27 +1043,31 @@ export async function handOffAutoMergeService(
       env: { ...process.env, OMC_AUTO_MERGE_SERVICE_INPUT: JSON.stringify(input) },
     });
     child.unref();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const exitedAtStart = await Promise.race([
-      new Promise<boolean>((resolve) => {
-        child.once("error", () => resolve(true));
-        child.once("exit", () => resolve(true));
-      }),
-      new Promise<boolean>((resolve) => {
-        timer = setTimeout(() => resolve(false), AUTO_MERGE_SERVICE_START_GRACE_MS);
-      }),
-    ]);
-    clearTimeout(timer);
-    if (exitedAtStart || child.pid === undefined) {
-      throw new Error(`auto_merge_service_exited_at_start (see ${logPath})`);
-    }
+    let exited = false;
+    child.once("error", () => { exited = true; });
+    child.once("exit", () => { exited = true; });
+    const childPid = child.pid;
+    if (childPid === undefined) throw new Error(`auto_merge_service_exited_at_start (see ${logPath})`);
     writeAutoMergeServiceStatus(teamName, cwd, {
-      pid: child.pid,
+      pid: childPid,
+      processStartedAt: currentProcessStartIdentity(childPid) ?? undefined,
       serviceGeneration: input.serviceGeneration,
       serviceAttemptId: input.serviceAttemptId,
-      state: "running",
+      state: "starting",
       unmerged: [],
     });
+    // Control returns once the detached owner reports ready. A failure, or no ready report within the limit, is an error the caller shows.
+    const deadline = Date.now() + AUTO_MERGE_SERVICE_READY_WAIT_MS;
+    for (;;) {
+      const status = readAutoMergeServiceStatus(teamName, cwd);
+      if (ownsStatus(status, input.serviceGeneration, input.serviceAttemptId) && status.pid === childPid && status.state === "ready") return;
+      if (exited) throw new Error(`auto_merge_service_exited_at_start (see ${logPath})`);
+      if (Date.now() >= deadline) {
+        const reason = ownsStatus(status, input.serviceGeneration, input.serviceAttemptId) ? status.reason : undefined;
+        throw new Error(`auto_merge_service_not_ready: ${reason ?? "no ready report"} (see ${logPath})`);
+      }
+      await new Promise<void>((resolve) => setTimeout(resolve, AUTO_MERGE_SERVICE_READY_POLL_MS));
+    }
   } finally {
     closeSync(logFd);
   }
@@ -1056,7 +1080,7 @@ export async function handOffAutoMergeService(
  */
 export async function runAutoMergeServiceLoop(
   input: AutoMergeServiceInput,
-  options: { pollIntervalMs?: number; sleep?: (ms: number) => Promise<void> } = {},
+  options: { pollIntervalMs?: number; sleep?: (ms: number) => Promise<void>; now?: () => number } = {},
 ): Promise<void> {
   const pollIntervalMs = options.pollIntervalMs ?? AUTO_MERGE_SERVICE_POLL_MS;
   const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
@@ -1068,23 +1092,44 @@ export async function runAutoMergeServiceLoop(
     lastReason = reason;
     process.stderr.write(`[auto-merge-service] ${reason}\n`);
   };
-  // A late owner must not overwrite the status of a newer generation.
-  const claimed = readAutoMergeServiceStatus(input.teamName, input.cwd);
-  if (!claimed || ownsStatus(claimed, input.serviceGeneration, input.serviceAttemptId)) {
+  const clock = options.now ?? Date.now;
+  // Publishes this service's state. The shutdown keeps its drain request and its receipt, and another generation is not ours to write.
+  const publish = (state: AutoMergeServiceStatus["state"], reason?: string): void => {
+    const claimed = readAutoMergeServiceStatus(input.teamName, input.cwd);
+    if (claimed && !ownsStatus(claimed, input.serviceGeneration, input.serviceAttemptId)) return;
+    if (claimed && (claimed.state === "drain_requested" || claimed.state === "drained" || claimed.state === "ended")) return;
     writeAutoMergeServiceStatus(input.teamName, input.cwd, {
       pid: process.pid,
+      processStartedAt: currentProcessStartIdentity() ?? undefined,
       serviceGeneration: input.serviceGeneration,
       serviceAttemptId: input.serviceAttemptId,
-      state: "running",
+      state,
       unmerged: [],
+      ...(reason === undefined ? {} : { reason }),
     });
-  }
+  };
+  // How long the same condition has held. A change of condition restarts the clock.
+  let stalledSince: number | undefined;
+  let stallReason: string | undefined;
+  const stalledFor = (reason: string | undefined): number => {
+    if (reason !== stallReason) {
+      stallReason = reason;
+      stalledSince = reason === undefined ? undefined : clock();
+    }
+    return stalledSince === undefined ? 0 : clock() - stalledSince;
+  };
+  let synced = false;
+  publish("starting");
   for (;;) {
     let current: Awaited<ReturnType<typeof readRevisionedTeamConfig>>;
     try {
       current = await readRevisionedTeamConfig(input.teamName, input.cwd);
     } catch (error) {
       failures += 1;
+      if (stalledFor("state unreadable") >= AUTO_MERGE_SERVICE_STALL_LIMIT_MS) {
+        endAutoMergeServiceWithoutMerge(input, `state unreadable for ${AUTO_MERGE_SERVICE_STALL_LIMIT_MS / 1000} s`);
+        return;
+      }
       report(`state read failed, retrying: ${error}`);
       await sleep(autoMergeServiceRetryDelayMs(pollIntervalMs, failures));
       continue;
@@ -1106,18 +1151,46 @@ export async function runAutoMergeServiceLoop(
       await endAutoMergeService(input);
       return;
     }
-    if (current.config.lifecycle_state !== "shutting_down" && !orchestratorByTeam.has(input.teamName)) {
+    if (current.config.lifecycle_state === "shutting_down") {
+      // Held until the shutdown asks for the drain. A shutdown that never asks must not keep the service merging forever.
+      if (stalledFor("shutdown without a drain request") >= AUTO_MERGE_SERVICE_STALL_LIMIT_MS) {
+        endAutoMergeServiceWithoutMerge(input, `shutdown without a drain request for ${AUTO_MERGE_SERVICE_STALL_LIMIT_MS / 1000} s`);
+        return;
+      }
+      await sleep(pollIntervalMs);
+      continue;
+    }
+    stalledFor(undefined);
+    // Reconcile until the team is synced, not merely until an orchestrator exists: a partial reconcile is retried.
+    if (!synced) {
       const outcome = await reconcileCommittedTeamServices(current.config, input.cwd);
       if (outcome !== "synced") {
         failures += 1;
         report(`services ${outcome}, retrying`);
+        publish("unsynced", `services ${outcome}`);
         await sleep(autoMergeServiceRetryDelayMs(pollIntervalMs, failures));
         continue;
       }
+      synced = true;
+      publish("ready");
     }
     failures = 0;
     await sleep(pollIntervalMs);
   }
+}
+
+/** Ends the service without merging: it releases its orchestrator and records why. The caller returns, and the process exits. */
+function endAutoMergeServiceWithoutMerge(input: AutoMergeServiceInput, reason: string): void {
+  unregisterTeamOrchestrator(input.teamName);
+  writeAutoMergeServiceStatus(input.teamName, input.cwd, {
+    pid: process.pid,
+    processStartedAt: currentProcessStartIdentity() ?? undefined,
+    serviceGeneration: input.serviceGeneration,
+    serviceAttemptId: input.serviceAttemptId,
+    state: "ended",
+    unmerged: [],
+    reason,
+  });
 }
 
 /** Drains the local service of a closed team, releases it, and writes the receipt the shutdown waits for. */
@@ -1278,7 +1351,8 @@ export async function reconcileCommittedTeamServices(
     );
     for (const worker of config.workers) {
       if (!local.registeredWorkers.has(worker.name)) {
-        await orchestrator.registerWorker(worker.name);
+        // The base is the commit the worktree started from. Without it a commit made before this registration is unknown and never merges.
+        await orchestrator.registerWorker(worker.name, workerWorktreeBaseCommit(descriptor.workspace_root, config.name, worker.name));
         local.registeredWorkers.add(worker.name);
       }
     }
@@ -11817,6 +11891,8 @@ async function shutdownTeamState(
     } else {
       await stopTeamCadence(sanitized);
     }
+    // Every exit of the shutdown asks a live service to flush: one that stops here must not keep merging.
+    await flushAutoMergeServiceAtShutdown(sanitized, cwd, config);
   };
 
   if (!config) {
@@ -12454,7 +12530,6 @@ async function shutdownTeamState(
   // cleanupTeamWorktrees touches per-worker worktrees. Also used by preserve-state
   // exits above so auto-merge shutdown is not skipped when pane liveness is unknown.
   await finalizeAutoMerge();
-  await flushAutoMergeServiceAtShutdown(sanitized, cwd, config);
 
   // 6. Worktree cleanup and final state disposal are one instance-protected
   // transaction.  The external receipt is published before detaching the

@@ -126,6 +126,11 @@ describe('auto-merge service lifecycle', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     monitorMocks.readRevisionedTeamConfig.mockReset();
+    // The reconcile reads the team to confirm it is still active.
+    monitorMocks.readRevisionedTeamConfig.mockResolvedValue({
+      config: config({ instance_id: 'instance-a', service_descriptor: descriptor('/unused') }),
+      stateRevision: 1,
+    });
     mergeMocks.startMergeOrchestrator.mockResolvedValue({
       registerWorker: mergeMocks.registerWorker,
       unregisterWorker: mergeMocks.unregisterWorker,
@@ -227,7 +232,7 @@ describe('auto-merge service lifecycle', () => {
   it('a superseded owner exits without draining and does not overwrite the receipt of the newer generation', async () => {
     const dir = workdir('superseded');
     await reconcileCommittedTeamServices(lifecycleConfig('superseded', dir), dir);
-    writeStatus(dir, 'superseded', { pid: 1, serviceGeneration: 4, serviceAttemptId: '4:owner', state: 'running', unmerged: [] });
+    writeStatus(dir, 'superseded', { pid: 1, serviceGeneration: 4, serviceAttemptId: '4:owner', state: 'ready', unmerged: [] });
     monitorMocks.readRevisionedTeamConfig.mockResolvedValueOnce({
       config: lifecycleConfig('superseded', dir, {
         lifecycle_state: 'stopped',
@@ -242,7 +247,7 @@ describe('auto-merge service lifecycle', () => {
     expect(mergeMocks.drainAndStop).not.toHaveBeenCalled();
     expect(readFileSync(join(dir, '.omc', 'state', 'team', 'superseded', 'auto-merge-service-superseded.jsonl'), 'utf-8'))
       .toContain('"type":"auto_merge_service_superseded"');
-    expect(JSON.parse(readFileSync(statusPath(dir, 'superseded'), 'utf-8'))).toMatchObject({ serviceGeneration: 4, state: 'running' });
+    expect(JSON.parse(readFileSync(statusPath(dir, 'superseded'), 'utf-8'))).toMatchObject({ serviceGeneration: 4, state: 'ready' });
   });
 
   it('a closed team is drained and its receipt names the unmerged work', async () => {
@@ -294,18 +299,21 @@ describe('auto-merge service lifecycle', () => {
     await expect(awaitAutoMergeServiceFlush('timeout', dir, desc, { timeoutMs: 30, pollMs: 5 }))
       .resolves.toEqual({ state: 'timeout' });
 
-    writeStatus(dir, 'timeout', { pid: 2147483646, serviceGeneration: 3, serviceAttemptId: '3:owner', state: 'running', unmerged: [] });
+    writeStatus(dir, 'timeout', { pid: 2147483646, serviceGeneration: 3, serviceAttemptId: '3:owner', state: 'ready', unmerged: [] });
     await expect(awaitAutoMergeServiceFlush('timeout', dir, desc, { timeoutMs: 5000, pollMs: 5 }))
       .resolves.toEqual({ state: 'not_running' });
     expect(describeAutoMergeService('timeout', dir)).toContain('service not running');
   });
 
-  it('hands the service to a detached owner and returns control to the caller', async () => {
+  it('hands the service to a detached owner and returns control once it reports ready', async () => {
     const dir = workdir('handoff');
-    await reconcileCommittedTeamServices(lifecycleConfig('handoff', dir), dir);
     monitorMocks.readRevisionedTeamConfig.mockResolvedValueOnce({ config: lifecycleConfig('handoff', dir), stateRevision: 1 });
-    const child = Object.assign(new EventEmitter(), { pid: 4242, unref: vi.fn() });
-    processMocks.spawn.mockReturnValueOnce(child);
+    const child = Object.assign(new EventEmitter(), { pid: process.pid, unref: vi.fn() });
+    // The detached owner reports ready after the launcher has written its starting status.
+    processMocks.spawn.mockImplementationOnce(() => {
+      setTimeout(() => writeStatus(dir, 'handoff', { pid: process.pid, serviceGeneration: 3, serviceAttemptId: '3:owner', state: 'ready', unmerged: [] }), 20);
+      return child;
+    });
 
     await handOffAutoMergeService('handoff', dir, 'instance-a');
 
@@ -317,7 +325,20 @@ describe('auto-merge service lifecycle', () => {
       serviceGeneration: 3,
       serviceAttemptId: '3:owner',
     });
-    expect(describeAutoMergeService('handoff', dir)).toMatch(/generation 3, pid 4242/);
+    expect(describeAutoMergeService('handoff', dir)).toMatch(/ready \(generation 3, pid \d+\)/);
+  });
+
+  it('an unreadable state ends the service without merging once it has lasted the limit', async () => {
+    const dir = workdir('stall');
+    monitorMocks.readRevisionedTeamConfig.mockRejectedValue(new SyntaxError('Unexpected end of JSON input'));
+    let clock = 0;
+    await runAutoMergeServiceLoop(inputFor('stall', dir), {
+      pollIntervalMs: 1000,
+      now: () => clock,
+      sleep: async (ms) => { clock += ms; },
+    });
+    expect(mergeMocks.drainAndStop).not.toHaveBeenCalled();
+    expect(JSON.parse(readFileSync(statusPath(dir, 'stall'), 'utf-8'))).toMatchObject({ state: 'ended' });
   });
 });
 

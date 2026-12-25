@@ -960,14 +960,14 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
       ok,
       startupFailures,
       ...(parsed.autoMerge
-        ? { autoMerge: autoMergeError === undefined ? { detached: true } : { detached: false, error: autoMergeError } }
+        ? { autoMerge: autoMergeError === undefined ? { ready: true } : { ready: false, error: autoMergeError } }
         : {}),
     }));
     return;
   }
 
   if (apiKeyHint) console.log(apiKeyHint);
-  if (parsed.autoMerge && autoMergeError === undefined) console.log(`auto-merge: running in a detached service; stop it with: omc team shutdown ${runtime.teamName}`);
+  if (parsed.autoMerge && autoMergeError === undefined) console.log(`auto-merge: ready in a detached service; stop it with: omc team shutdown ${runtime.teamName}`);
   if (!ok) {
     console.error(`Team start incomplete: ${runtime.teamName}`);
     console.error(`tmux session: ${runtime.sessionName}`);

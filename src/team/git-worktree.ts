@@ -499,6 +499,11 @@ function readMetadata(repoRoot: string, teamName: string): WorktreeInfo[] {
   return readMetadataResult(repoRoot, teamName).entries;
 }
 
+/** Commit a worker worktree was started from, from the team metadata. Undefined when none is recorded. */
+export function workerWorktreeBaseCommit(repoRoot: string, teamName: string, workerName: string): string | undefined {
+  return readMetadata(repoRoot, teamName).find((entry) => entry.workerName === workerName)?.baseCommit;
+}
+
 /** The current HEAD commit of a worker worktree, used to record a per-task baseline when the task is claimed. */
 export function workerWorktreeHead(wtPath: string): string | undefined {
   try {
