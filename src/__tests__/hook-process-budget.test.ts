@@ -28,6 +28,7 @@ interface RunnerExports {
   accountsNoticePreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
   deliveryCheckPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
   visionBridgePreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
+  prWatchWakePreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
   resolveHookTimeoutMs(targetPath: string, extraArgs: string[]): { event: string; timeoutMs: number } | null;
 }
 
@@ -65,7 +66,7 @@ const EXPECTED_LINUX: Record<string, number> = {
   SubagentStop: 2,
   PreCompact: 1,
   InstructionsLoaded: 2,
-  Stop: 19, // text-toolcall-guard.mjs and context-guard-stop.mjs run as Workers; workflow-drift-guard.mjs, code-simplifier.mjs and auto-commit.mjs run as children so they can be killed on timeout; auto-check.mjs stop child; stop-dispatch.mjs (2 processes) starts on every Stop, with OMC_STOP_PRIMARY on or off; pr-watch-wake.mjs is a child on every Stop, also without OMC_PR_WATCH
+  Stop: 18, // text-toolcall-guard.mjs and context-guard-stop.mjs run as Workers; workflow-drift-guard.mjs, code-simplifier.mjs and auto-commit.mjs run as children so they can be killed on timeout; auto-check.mjs stop child; stop-dispatch.mjs (2 processes) starts on every Stop, with OMC_STOP_PRIMARY on or off; pr-watch-wake.mjs is a child on every Stop only with OMC_PR_WATCH=1
   StopFailure: 3,
   SessionEnd: 1,
   Interrupt: 2, // pending-ask.mjs runs as a spawned child
@@ -84,7 +85,7 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   SubagentStop: 3,
   PreCompact: 1,
   InstructionsLoaded: 3,
-  Stop: 27, // text-toolcall-guard.mjs and context-guard-stop.mjs run as Workers; workflow-drift-guard.mjs, code-simplifier.mjs and auto-commit.mjs run as children so they can be killed on timeout; auto-check.mjs stop child; stop-dispatch.mjs (3 processes) starts on every Stop, with OMC_STOP_PRIMARY on or off; pr-watch-wake.mjs is a child on every Stop, also without OMC_PR_WATCH
+  Stop: 25, // text-toolcall-guard.mjs and context-guard-stop.mjs run as Workers; workflow-drift-guard.mjs, code-simplifier.mjs and auto-commit.mjs run as children so they can be killed on timeout; auto-check.mjs stop child; stop-dispatch.mjs (3 processes) starts on every Stop, with OMC_STOP_PRIMARY on or off; pr-watch-wake.mjs is a child on every Stop only with OMC_PR_WATCH=1
   StopFailure: 4,
   SessionEnd: 1,
   Interrupt: 3, // pending-ask.mjs runs as a spawned child behind the Windows supervisor
@@ -104,6 +105,8 @@ function nodeProcessesForHook(hook: HookCommand, platform: NodeJS.Platform): num
   if (runner.deliveryCheckPreCheck(targetPath, {}) === 0) return 1;
   // The vision bridge stops in run.cjs unless OMC_VISION_BRIDGE is 1, as it does in every session that has not turned it on.
   if (runner.visionBridgePreCheck(targetPath, {}) === 0) return 1;
+  // With the pr-watch switch off (no OMC_PR_WATCH=1) run.cjs exits before the pr-watch-wake child starts.
+  if (runner.prWatchWakePreCheck(targetPath, {}) === 0) return 1;
 
   const resolution: Resolution = { targetPath, trustedPluginRoot: REPO_ROOT };
   if (runner.resolveWorkerTarget(resolution, extraArgs)) return 1;

@@ -2152,7 +2152,8 @@ async function main() {
       }
     } catch { /* never breaks the hook */ }
 
-    // PR watch: remember the session's own comment links, then add the events pending for this session.
+    // PR watch: remember the session's own comment links, then add the events pending for this session. A subagent shares
+    // the session id with its parent: prWatchInboxText leaves it the events (ownsWatchEvents).
     await prWatchRecordOwnComments(data);
     const prWatchText = await prWatchInboxText(data);
 

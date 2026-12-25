@@ -29,6 +29,27 @@ describe('commentsEvents', () => {
     expect(events).toEqual([]);
   });
 
+  it('gives a digest after a long gap even with two comments', () => {
+    const events = commentsEvents({
+      number: 12,
+      comments: [comment(1, 'alice'), comment(2, 'bob')],
+      postedKeys: new Set(),
+      gapExceeded: true,
+    });
+    expect(events).toHaveLength(1);
+    expect(events[0].key.startsWith('comment-digest:12:')).toBe(true);
+  });
+
+  it('drops an edit of a comment already handled', () => {
+    const events = commentsEvents({
+      number: 12,
+      comments: [comment(1, 'alice', 'edited')],
+      postedKeys: new Set(['issuecomment-1']),
+      gapExceeded: false,
+    });
+    expect(events).toEqual([]);
+  });
+
   it('collapses a long gap into one digest of at most 6000 characters, newest first', () => {
     const comments = Array.from({ length: 60 }, (_, i) => comment(i + 1, 'alice', 'x'.repeat(400)));
     const events = commentsEvents({ number: 12, comments, postedKeys: new Set(), gapExceeded: true });

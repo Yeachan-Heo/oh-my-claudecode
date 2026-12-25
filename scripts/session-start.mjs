@@ -38,7 +38,7 @@ import { identity, pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots 
 import { SESSION_OWNER_PROBE_MS, claimSession, ownershipMode, resolveHostPid } from './lib/session-owner.mjs';
 import { loadContextText, loadEnvelope } from './lib/context-text-loader.mjs';
 import { presenceHintCheck } from './lib/presence-hint.mjs';
-import { prWatchInboxText } from './lib/pr-watch-inbox.mjs';
+import { prWatchConfirm, prWatchPeek } from './lib/pr-watch-inbox.mjs';
 import { changeWindowAdvisory } from './lib/change-window.mjs';
 import { referenceContextBlock, startReferenceSyncInBackground } from './lib/references.mjs';
 import { wishSummary } from './lib/wishlist.mjs';
@@ -3175,16 +3175,18 @@ ${framed}
     }
 
     // PR watch events pending for this directory and session (a session that restarts after a PR changed hears about it here).
-    const prWatchText = await prWatchInboxText(data);
-    if (prWatchText) {
-      // An untrusted-data envelope is never cut (see buildSessionStartAdditionalContext).
-      if (envelopeText) indivisibleMessages.add(prWatchText);
-      messages = [...messages, prWatchText];
+    // They are only peeked (prWatchPeek checks ownsWatchEvents: only the user's own session gets them). The block is kept
+    // whole or left out, so the ids confirmed below are exactly the events in the context.
+    const prWatch = await prWatchPeek(data);
+    if (prWatch.text) {
+      indivisibleMessages.add(prWatch.text);
+      messages = [...messages, prWatch.text];
     }
 
     // The printed context and the fingerprint come from one selection, so the fingerprint records the order that was printed.
     const finalSections = selectSessionStartSections(messages, isStable);
     additionalContext = finalSections.join('\n');
+    const prWatchShown = prWatch.text !== '' && additionalContext.includes(prWatch.text);
     // The quota packet is recorded as sent only when the final context carries it: a packet cut by the start budget goes out again.
     if (quota && additionalContext.includes(quota.text)) quota.commit();
 
@@ -3207,6 +3209,7 @@ ${framed}
     }
 
     recordStartFingerprintSafely(omcRoot, sessionId, data.source || null, finalSections);
+    if (prWatchShown) await prWatchConfirm(prWatch.ids);
 
     if (messages.length > 0 || userMessages.length > 0) {
       const output = {

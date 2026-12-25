@@ -15,6 +15,7 @@ export type GhRunner = (args: string[], options?: { cwd?: string }) => Promise<G
 
 export interface PrRef {
   readonly url: string;
+  readonly host: string;
   readonly owner: string;
   readonly repo: string;
   readonly number: number;
@@ -22,7 +23,7 @@ export interface PrRef {
 
 const GH_TIMEOUT_MS = 60_000;
 const VIEW_FIELDS = 'state,isDraft,mergeable,mergeStateStatus,reviewDecision,headRefOid';
-const PR_URL = /^https:\/\/[^/\s]+\/([^/\s]+)\/([^/\s]+)\/pull\/(\d+)(?:[/?#]\S*)?$/;
+const PR_URL = /^https:\/\/([A-Za-z0-9.-]+)\/([^/\s]+)\/([^/\s]+)\/pull\/(\d+)(?:[/?#]\S*)?$/;
 
 /** Runs `gh` with the current environment. A failure to start gh (not on PATH) rejects; an exit code resolves. */
 export const runGh: GhRunner = (args, options = {}) => new Promise((resolve, reject) => {
@@ -58,7 +59,7 @@ export function parsePrUrl(url: string): PrRef | undefined {
   const trimmed = url.trim();
   const match = PR_URL.exec(trimmed);
   if (!match) return undefined;
-  return { url: trimmed, owner: match[1], repo: match[2], number: Number(match[3]) };
+  return { url: trimmed, host: match[1].toLowerCase(), owner: match[2], repo: match[3], number: Number(match[4]) };
 }
 
 /** A PR URL, or a bare number resolved with `gh pr view <n>` in `cwd`. */

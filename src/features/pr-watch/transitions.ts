@@ -52,9 +52,15 @@ export interface TransitionOptions {
   readonly localHead?: string;
 }
 
+/** `memory` holds only the fields of PrWatchMemory: the caller copies them onto the record and nothing else. */
 export interface TransitionResult {
   readonly events: PrWatchEvent[];
   readonly memory: PrWatchMemory;
+}
+
+/** The four fields the watch keeps between reads. Nothing else of the record is copied back onto it. */
+function remembered(memory: PrWatchMemory): PrWatchMemory {
+  return { lastHead: memory.lastHead, lastState: memory.lastState, conflicting: memory.conflicting, ciFiredHead: memory.ciFiredHead };
 }
 
 const short = (sha: string): string => sha.slice(0, 7);
@@ -96,7 +102,7 @@ export function transitionPr(number: number, memory: PrWatchMemory, facts: PrFac
     if (memory.lastState !== state) {
       events.push({ kind: 'state_change', key: `state_change:${state}`, summary: `${ref} state_change: now ${state}` });
     }
-    return { events, memory: { ...memory, lastState: state } };
+    return { events, memory: { ...remembered(memory), lastState: state } };
   }
 
   const head = facts.headRefOid;
@@ -104,7 +110,10 @@ export function transitionPr(number: number, memory: PrWatchMemory, facts: PrFac
     events.push({ kind: 'head_change', key: `head_change:${head}`, summary: `${ref} head_change: ${short(memory.lastHead)} -> ${short(head)}` });
   }
 
-  const conflicting = facts.mergeable.toUpperCase() === 'CONFLICTING' || facts.mergeStateStatus.toUpperCase() === 'DIRTY';
+  // UNKNOWN is GitHub still computing mergeability (common right after a push): it says nothing, so the memory stays.
+  const mergeable = facts.mergeable.toUpperCase();
+  const unknown = mergeable === '' || mergeable === 'UNKNOWN';
+  const conflicting = facts.mergeStateStatus.toUpperCase() === 'DIRTY' || mergeable === 'CONFLICTING' || (unknown && memory.conflicting === true);
   if (conflicting && !memory.conflicting) {
     events.push({
       kind: 'merge_conflict',
@@ -113,7 +122,7 @@ export function transitionPr(number: number, memory: PrWatchMemory, facts: PrFac
     });
   }
 
-  const next: PrWatchMemory = { ...memory, lastState: state, lastHead: head, conflicting };
+  const next: PrWatchMemory = { ...remembered(memory), lastState: state, lastHead: head, conflicting };
   const failing = facts.checks.some((check) => checkState(check.bucket) === 'fail');
   if (failing && memory.ciFiredHead !== head) {
     const verdict = decideWatchVerdict(toWatchFacts(number, facts), { nowMs: options.nowMs });

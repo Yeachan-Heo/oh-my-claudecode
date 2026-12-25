@@ -3213,7 +3213,9 @@ async function main() {
         }
       }
       const idleQuota = quotaHorizonNote({ omcRoot, sessionId });
-      const notes = [idleQuota ? `${idleQuota.text}\n\n` : '', listNotes.text, ...taskSizeNotes, referenceNotes].filter(Boolean);
+      // This branch ends the prompt before the claim below, so the PR watch events are claimed here too.
+      const watchText = await prWatchInboxText(data);
+      const notes = [watchText, idleQuota ? `${idleQuota.text}\n\n` : '', listNotes.text, ...taskSizeNotes, referenceNotes].filter(Boolean);
       if (listNotes.text) listNotes.commit();
       console.log(JSON.stringify(notes.length > 0 || presenceHintForPrompt
         ? createHookOutput(notes.join(''))
@@ -3274,7 +3276,7 @@ async function main() {
       }
     }
 
-    // PR watch events pending for this session go first; they are claimed here, where every output below is built.
+    // PR watch events pending for this session go first. A prompt with no keyword returned above, with its own claim.
     const prWatchText = await prWatchInboxText(data);
     // The quota horizon follows; it is recorded as sent only after the answer that carries it is printed.
     const quota = quotaHorizonNote({ omcRoot, sessionId });
