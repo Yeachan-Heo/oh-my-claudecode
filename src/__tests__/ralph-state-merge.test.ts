@@ -119,6 +119,30 @@ describe('state_write keeps the run fields of the same session', () => {
     expect(state).not.toHaveProperty('session_id');
   });
 
+  it('a write without session_id does not merge into a state that has an owner', async () => {
+    const owned = await stateWriteTool.handler({
+      mode: 'ralph',
+      active: true,
+      iteration: 1,
+      task_description: 'zadanie innej sesji',
+      state: { session_id: SESSION },
+      workingDirectory: dir,
+    });
+    expect(owned.isError).toBeUndefined();
+
+    const anonymous = await stateWriteTool.handler({
+      mode: 'ralph',
+      iteration: 2,
+      workingDirectory: dir,
+    });
+    expect(anonymous.isError).toBeUndefined();
+
+    const state = readState('ralph');
+    expect(state).toMatchObject({ iteration: 2 });
+    expect(state).not.toHaveProperty('task_description');
+    expect(state).not.toHaveProperty('session_id');
+  });
+
   it('a ralplan run started after a finished one starts from zero', async () => {
     const started = await stateWriteTool.handler({
       mode: 'ralplan',
