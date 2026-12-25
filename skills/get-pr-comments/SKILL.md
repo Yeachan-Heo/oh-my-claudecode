@@ -31,9 +31,7 @@ Bring the review surface into one list a human (or a fix lane) can act on.
    `pageInfo { hasNextPage endCursor }` until `hasNextPage` is false
    (`reviewThreads(first: 100, after: $cursor)`; `{n}` above is the PR
    number) so resolved threads beyond the first page can actually be folded.
-   `inlineComments: false` skips the tool's own inline fetch so the same endpoint is not paginated twice. The tool's
-   text has no comment ids, no `in_reply_to_id` and no side or outdated marker, so do not use it for the inline review
-   comments. Those still come from `gh api` with every page read (`--paginate`), and the reply structure and the thread
+   Inline review comments come from `gh api` with every page read (`--paginate`), and the reply structure and the thread
    state (`isResolved`, GraphQL) are fetched as described. The review bodies (`--json reviews`) are fetched as
    described too. For a GitLab merge request (origin remote on GitLab) with the `gitlab` group enabled, `gitlab_view` with `op: "mr_discussions"` gives the discussions and their notes instead.
 2. **Dedupe into threads**: one thread per root comment, replies nested;
