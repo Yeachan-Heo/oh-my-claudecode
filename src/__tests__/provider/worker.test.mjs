@@ -302,7 +302,7 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
     expect(u.env.PATH.startsWith(`${shims}:`)).toBe(true);
     expect(statSync(join(shims, 'claude')).mode & 0o100).toBeTruthy();
     expect('apiKeyHelper' in u).toBe(false);
-    expect(u.hooks.PreToolUse[0].matcher).toBe('Bash|Monitor|Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob');
+    expect(u.hooks.PreToolUse[0].matcher).toBe('Bash|Monitor|PowerShell|Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob|mcp__.*');
     expect(u.hooks.PreToolUse[0].hooks[0].command).toContain('provider-bash-guard');
     expect(u.permissions.allow).toEqual(['Bash', 'Read', 'Edit', 'Write', 'Grep', 'Glob']);
     expect(r.auth).toBe(PLACEHOLDER_KEY);
