@@ -26,6 +26,7 @@ import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
 import { recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { pruningExcerpt } from './lib/jev-private-paths.mjs';
 import { atomicWriteFileSync } from './lib/atomic-write.mjs';
+import { clearFailureSeriesOnSuccess } from './lib/jev-failure-series.mjs';
 import { matchesOmcCliSubcommand } from './lib/omc-cli-match.mjs';
 import { initializeRalphStateForSkill } from './lib/ralph-startup.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
@@ -1946,6 +1947,11 @@ async function main() {
     setJevSessionId(data.session_id || data.sessionId, data.agent_id || data.agentId);
     const directory = data.cwd || data.directory || process.cwd();
     const toolInput = data.tool_input || data.toolInput || {};
+
+    // Repeated-failure series (on unless OMC_JEV_FAILURE_SERIES=0): a successful call of the command that started the series ends it.
+    if (String(process.env.OMC_JEV_FAILURE_SERIES ?? '').trim() !== '0') {
+      await clearFailureSeriesOnSuccess(directory, data.session_id || data.sessionId || process.env.OMC_SESSION_ID, toolName, maskedData.tool_input);
+    }
 
     // Opt-in ultragoal question guard (OMC_ULTRAGOAL_ASK_GUARD=1): only a successful call leaves the mark (PostToolUse does not
     // fire for a failed call). The mark is written atomically; a write that fails leaves no mark, so the next question is refused.
