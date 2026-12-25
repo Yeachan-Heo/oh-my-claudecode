@@ -697,6 +697,17 @@ function outsideWorkspaceMarkers(workspace: string, dirs: readonly string[]): st
 }
 
 /**
+ * The launch args followed by the appended ones. Claude's variadic options take lists, so a positional prompt after
+ * them would be read as one more rule, directory or path. `--` ends the lists. This guard is defensive: no current
+ * caller appends a prompt for claude, and launches without a variadic option keep their argv.
+ */
+function appendToLaunchArgs(agentType: CliAgentType, args: readonly string[], appendedArgs: readonly string[]): string[] {
+  const listEnd = agentType === 'claude' && appendedArgs.length > 0
+    && args.some(arg => CLAUDE_VARIADIC_OPTIONS.has(arg)) ? ['--'] : [];
+  return [...args, ...listEnd, ...appendedArgs];
+}
+
+/**
  * Launch descriptor for a worker in a container. The descriptor binary is the runtime, and the
  * provider runs inside the image under its contract name, so this descriptor pins no host provider path.
  * The team start and scale-up validate the host provider binary and attest the runtime this descriptor pins (see
@@ -745,7 +756,7 @@ function buildContainerWorkerLaunchDescriptor(
     uid,
     gid,
     tty: !isPromptModeAgent(agentType),
-    providerArgv: [contract.binary, ...buildLaunchArgs(agentType, config), ...appendedArgs],
+    providerArgv: [contract.binary, ...appendToLaunchArgs(agentType, buildLaunchArgs(agentType, config), appendedArgs)],
   });
   return validateWorkerLaunchDescriptor({
     schema_version: 1,
@@ -794,17 +805,12 @@ export function buildValidatedWorkerLaunchDescriptor(
     return buildContainerWorkerLaunchDescriptor(backend, agentType, config, appendedArgs, env);
   }
   const [binary, ...args] = buildWorkerArgv(agentType, config);
-  // Claude's variadic options take lists, so a positional prompt after them would be read as one more rule, directory
-  // or path. `--` ends the lists. This guard is defensive: no current caller appends a prompt for claude, and launches
-  // without a variadic option keep their argv.
-  const listEnd = agentType === 'claude' && appendedArgs.length > 0
-    && args.some(arg => CLAUDE_VARIADIC_OPTIONS.has(arg)) ? ['--'] : [];
   return validateWorkerLaunchDescriptor({
     schema_version: 1,
     provider: agentType,
     model: config.model ?? null,
     binary,
-    args: [...args, ...listEnd, ...appendedArgs],
+    args: appendToLaunchArgs(agentType, args, appendedArgs),
     ...(isBuiltinAgentType(agentType) ? {} : { provider_config_sha256: customProviderFingerprint(agentType) }),
   });
 }

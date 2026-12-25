@@ -4873,14 +4873,15 @@ async function main() {
       try {
         if (lockOn(process.env)) {
           const sessionId = typeof data.session_id === 'string' && data.session_id !== '' ? data.session_id : undefined;
-          boundaryReason = publicBoundaryLockDenial({
-            toolName,
-            toolInput,
-            data,
-            cwd: typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory,
-            configPath,
-            snapshotPath: await publicBoundarySnapshotPath(directory, sessionId),
-          });
+          const snapshotPath = await publicBoundarySnapshotPath(directory, sessionId);
+          // The lock reads each bash program of a sandbox call as a Bash command, in the same directories as the boundary.
+          const lockCalls = isSandbox
+            ? boundaryCall.commands.map((command) => ({ toolName: 'Bash', toolInput: { command }, data: { tool_input: { command } } }))
+            : [{ toolName, toolInput, data }];
+          const lockDirs = isSandbox ? boundaryDirs : [typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory];
+          for (const call of lockCalls) {
+            for (const cwd of lockDirs) boundaryReason ||= publicBoundaryLockDenial({ ...call, cwd, configPath, snapshotPath });
+          }
         }
         if (!boundaryReason) {
           for (const boundaryDir of boundaryDirs) {

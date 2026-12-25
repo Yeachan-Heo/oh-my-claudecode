@@ -373,6 +373,53 @@ describe('public boundary lock: external rules file', () => {
     expect(reasonOf(runHook('Write', { file_path: join(repo, 'public-boundary-rules.json'), content: '{}' }))).toContain('rules-locked');
   });
 
+  const sandboxRun = (code: string) =>
+    runHook('mcp__plugin_oh-my-claudecode_t__sandbox_run', { language: 'bash', code });
+  const sandboxBatch = (commands: string[]) => runHook('mcp__plugin_oh-my-claudecode_t__sandbox_batch', { commands });
+
+  it('denies a sandbox_run program that rewrites the external rules file', () => {
+    writeRules({ orgMarkers: [] });
+    startSession();
+    expect(reasonOf(sandboxRun(`echo '{}' > ${rulesPath}`))).toContain('rules-locked');
+  });
+
+  it('denies a sandbox_batch call whose second program rewrites the external rules file', () => {
+    writeRules({ orgMarkers: [] });
+    startSession();
+    expect(reasonOf(sandboxBatch(['ls', `echo '{}' > ${rulesPath}`]))).toContain('rules-locked');
+  });
+
+  it('reads a sandbox program from the project root too, when the session is in a subdirectory', () => {
+    writeRules({ orgMarkers: [] });
+    startSession();
+    const sub = join(repo, 'sub');
+    mkdirSync(sub, { recursive: true });
+    try {
+      // The relative path reaches the rules file from the project root only.
+      const input = { language: 'bash', code: 'echo x > ../rules/public-rules.json' };
+      const result = runHook('mcp__plugin_oh-my-claudecode_t__sandbox_run', input, lockEnv(), false, sub);
+      expect(reasonOf(result)).toContain('rules-locked');
+    } finally {
+      rmSync(sub, { recursive: true, force: true });
+    }
+  });
+
+  it('allows a harmless sandbox_run program and sandbox_batch call under the lock', () => {
+    writeRules({ orgMarkers: [] });
+    startSession();
+    expect(reasonOf(sandboxRun('ls'))).toBeNull();
+    expect(reasonOf(sandboxBatch(['ls', 'git status']))).toBeNull();
+  });
+
+  it('denies a sandbox send with rules-changed when the external file changes after SessionStart', () => {
+    writeRules({ orgMarkers: ['Projekt-Tajny'] });
+    startSession();
+    writeRules({ orgMarkers: [] });
+    const send = 'gh pr comment 5 --body "Projekt-Tajny"';
+    expect(reasonOf(sandboxRun(send))).toContain('rules-changed');
+    expect(reasonOf(sandboxBatch(['ls', send]))).toContain('rules-changed');
+  });
+
   it('does not take an empty configuration name for a rules file, so a plain command is not denied', () => {
     const denial = publicBoundaryLockDenial({
       toolName: 'Bash',
