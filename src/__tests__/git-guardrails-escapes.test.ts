@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { guardrailsVerdict } from '../../scripts/git-guardrails.mjs';
 
 // The output of echo or printf is fed to bash, which reads its escapes; the guard must read them as bash does.
@@ -22,7 +22,6 @@ const REFUSED = [
   String.raw`printf '%b' '\x67it reset --hard'`,
   String.raw`printf '\147it reset --hard'`,
   String.raw`echo -e '\0147it reset --hard'`,
-  String.raw`printf 'git reset --hard\c'`,
 ];
 
 const ALLOWED = [
@@ -33,9 +32,18 @@ const ALLOWED = [
   String.raw`printf '\147it status'`,
   String.raw`echo -e '\u0067\u0069t status'`,
   String.raw`printf '%b' '\U00000067it status'`,
+  String.raw`printf 'git reset --hard\c'`,
+  String.raw`printf 'echo ok\c'`,
 ];
 
 describe('git guardrails read the escapes of echo and printf as bash does', () => {
+  beforeEach(() => {
+    vi.stubEnv('OMC_GIT_GUARDRAILS', '1');
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
   it.each(REFUSED)('refuses %s fed to bash', async (form) => {
     expect((await guardrailsVerdict(fedToBash(form)))?.deny).toBeTruthy();
   });

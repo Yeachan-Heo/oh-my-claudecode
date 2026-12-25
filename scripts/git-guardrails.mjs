@@ -2780,9 +2780,9 @@ function printedTexts(words) {
       const before = next;
       for (let k = 0; k < format.length; k += 1) {
         const char = format[k];
-        const escape = char === '\\' ? escapeAt(format, k) : null;
-        // A \c in a format is not read: what bash writes for it is not settled here, so the text is OVERSIZED (refused when it feeds a shell).
-        if (escape !== null && escape.stop) return [OVERSIZED];
+        // A \c in a format is two plain characters, as bash prints them: the backslash is written and the c follows as text.
+        const found = char === '\\' ? escapeAt(format, k) : null;
+        const escape = found !== null && found.stop ? null : found;
         if (escape !== null) {
           out += escape.text;
           k = escape.end - 1;
