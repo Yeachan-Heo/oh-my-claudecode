@@ -55,6 +55,10 @@ describe('git guardrails: destructive forms missing from the block list', () => 
     ['worktree remove --force', 'git worktree remove --force ../wt'],
     ['branch -f', 'git branch -f main HEAD~1'],
     ['branch -M', 'git branch -M renamed'],
+    ['branch -m -f', 'git branch -m -f old main'],
+    ['branch -c -f', 'git branch -c -f old main'],
+    ['branch -mf', 'git branch -mf old main'],
+    ['branch --force -m', 'git branch --force -m old main'],
   ];
 
   // -u takes the rest of its cluster as the upstream: the letters of origin/feature are not git branch -f flags.

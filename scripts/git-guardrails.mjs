@@ -1518,7 +1518,7 @@ function destructiveLabel(tokens, inherited = new Map(), topLevel = false) {
         option === '--delete' ||
         (/^-[^-]+$/.test(option) && /[dD]/.test(option.slice(1))),
     );
-    if (!deletes && options.some((option) => option === '--force' || (/^-[^-]+$/.test(option) && /[fCM]/.test(option.slice(1).split('u')[0])))) {
+    if (!deletes && options.some((option) => option === '--force' || isBranchMoveOption(option) || (/^-[^-]+$/.test(option) && /f/.test(option.split('u')[0])))) {
       return LABELS.branchOverwrite;
     }
     return deletes &&
@@ -2843,10 +2843,17 @@ function stashRefsOf(target) {
 
 // The branch that git branch -f, -M or -C overwrites: the first word that is not an option, or with -M or -C (which take two names, old and
 // new) the second. Null when the command names no branch.
+// Whether a word of git branch moves or copies a branch: -m, -M, -c or -C in a short cluster, or --move, --copy and their prefixes. A -u takes the
+// rest of its cluster as the upstream, so the letters after it are not read.
+function isBranchMoveOption(arg) {
+  if (arg.startsWith('--')) return arg.length > 2 && ('--move'.startsWith(arg) || '--copy'.startsWith(arg));
+  return /^-[^-]+$/.test(arg) && /[mMcC]/.test(arg.split('u')[0]);
+}
+
 function overwrittenBranch(args) {
   const words = (args ?? []).filter((arg) => arg !== '--' && !arg.startsWith('-'));
   if (words.length === 0) return null;
-  const moves = (args ?? []).some((arg) => arg === '--move' || arg === '--copy' || /^-[^-]*[MC]/.test(arg));
+  const moves = (args ?? []).some(isBranchMoveOption);
   return moves && words.length >= 2 ? words[1] : words[0];
 }
 
