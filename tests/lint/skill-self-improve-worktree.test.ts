@@ -27,6 +27,8 @@ describe("self-improve worktree, merge and trust doc-lint", () => {
 
   it(`${SKILL_PATH}: records the pre-merge SHA in the improve worktree`, () => {
     expect(SKILL).toContain("Non-null `pre_merge_sha`: `git -C {repo_path}/worktrees/{owner}_improve reset --hard {pre_merge_sha}`");
+    expect(SKILL).toContain("runs only if `git -C {repo_path} worktree list --porcelain` lists exactly the path `{repo_path}/worktrees/{owner}_improve`");
+    expect(SKILL).toContain("run no git command in that directory and stop with a message to the user");
     expect(SKILL).toContain("worktrees/{session_id}_improve");
     expect(SKILL).toContain("pre_merge_sha=$(git -C {improve_wt} rev-parse HEAD)");
     expect(SKILL).toContain("git -C {improve_wt} merge --abort");
