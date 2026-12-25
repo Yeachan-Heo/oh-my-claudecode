@@ -74,7 +74,22 @@ They also receive convenience env vars:
 
 That lets native Clawhip routing consume one contract whether the transport is HTTP or shell-command based.
 
-Each placeholder value reaches the shell in an environment variable (`OPENCLAW_VALUE_<name>`), and the template refers to it as `"${OPENCLAW_VALUE_<name>}"`. The shell that runs the template therefore never runs the value as a command. Text that a second shell reads again is the exception: the script of `sh -c`, the arguments of `ssh` and `eval`, and the body of a here-document. There the value is quoted once more for that second read, so do not put the placeholder inside another set of quotes. In the body of a here-document, line breaks in a value become spaces, and a value that is printed rather than run is wrapped in single quotes. Inside `$(( ))` the placeholder is left unchanged. Text read by another interpreter, such as `python -c`, is not recognised: read the value there from the environment variable `OPENCLAW_VALUE_<name>` instead of using the placeholder.
+Each `{{name}}` placeholder is replaced by the value in the form that fits its place in the template. The default is the quoted form: the value is shell-escaped, so a shell that reads it sees one word and nothing runs. Every form not listed below gets this default.
+
+A raw reference to the environment variable `OPENCLAW_VALUE_<name>` is used only for an argument of a plain command whose output does not go into a shell. The plain commands are `echo`, `printf`, `curl`, `notify-send`, `jq`, `logger`, `tmux`, `cat` and `tee`. A pipe into `sh`, `bash`, `dash`, `zsh`, `ksh` or `xargs`, or a here-string later in the template, makes the output count as code, and the quoted form is used instead.
+
+Text that a second shell reads again is recognised by the command name, anywhere in the simple command before the placeholder:
+
+- the script argument of a shell (`sh`, `bash`, `dash`, `zsh`, `ksh`, `$SHELL`) given `-c`, also after other options (`bash -euo pipefail -c`) or prefixes (`timeout 5`, `sudo`, `env`, `nice`, `docker exec`);
+- the arguments of `ssh`, `su`, `runuser`, `eval`, `trap`, `watch` and `parallel`;
+- the subcommands of `tmux` that run a command (`new-session`, `new-window`, `split-window`, `run-shell`, `respawn-pane`);
+- the here-string of a shell (`sh <<< ...`).
+
+The value there is escaped for the quotes that surround it in that text. `tmux send-keys` is not in this list, because it types the value. Keywords (`then`, `do`, `{`) and a `$( )` substitution do not hide a command.
+
+A here-document body gets the shell-escaped value, and line breaks in it become spaces. Placeholders inside `$(( ))` are left unchanged.
+
+Not recognised: other interpreters, such as `python -c`, and command names built from variables. Their code gets the quoted form, which is not the plain value there. Print the value with a plain command such as `printf` and read it there.
 
 ## Current high-priority route keys
 
