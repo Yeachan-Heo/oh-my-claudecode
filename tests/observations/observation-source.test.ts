@@ -1,9 +1,10 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { getMem, indexMemSources, openMemStore, searchMem } from '../../src/features/mem-search/index.js';
+import { encodeProjectPath } from '../../src/utils/encode-project-path.js';
 import { getOmcRoot } from '../../src/lib/worktree-paths.js';
 import { observationIndexLines } from '../../scripts/lib/observation-index.mjs';
 import {
@@ -21,11 +22,17 @@ describe('observation source of the mem index', () => {
   let omcRoot: string;
   const saved = process.env.OMC_OBSERVATIONS;
   const savedStateDir = process.env.OMC_STATE_DIR;
+  const savedClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR;
 
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), 'omc-obs-source-'));
     execFileSync('git', ['init', '-q'], { cwd: root, stdio: 'ignore' });
     process.env.OMC_STATE_DIR = join(root, 'state');
+    process.env.CLAUDE_CONFIG_DIR = join(root, 'claude');
+    // The transcript of session s1 of root: the mem index owns a session's observations only when it has one.
+    const projects = join(root, 'claude', 'projects', encodeProjectPath(root));
+    mkdirSync(projects, { recursive: true });
+    writeFileSync(join(projects, 's1.jsonl'), `${JSON.stringify({ type: 'user', sessionId: 's1', timestamp: '2026-12-01T10:00:00.000Z', cwd: root, message: { role: 'user', content: 'start' } })}\n`);
     omcRoot = getOmcRoot(root);
     const db = openEvents(omcRoot)!;
     try {
@@ -39,6 +46,8 @@ describe('observation source of the mem index', () => {
   afterEach(() => {
     if (saved === undefined) delete process.env.OMC_OBSERVATIONS;
     else process.env.OMC_OBSERVATIONS = saved;
+    if (savedClaudeConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = savedClaudeConfigDir;
     if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
     else process.env.OMC_STATE_DIR = savedStateDir;
     rmSync(root, { recursive: true, force: true });
@@ -49,17 +58,20 @@ describe('observation source of the mem index', () => {
     const store = openMemStore(root);
 
     expect(indexMemSources(store, root)).toBeGreaterThan(0);
-    const hits = searchMem(store, { query: 'auth', kind: 'observation' });
+    const hits = searchMem(store, root, { query: 'auth', kind: 'observation' });
 
     expect(hits).toHaveLength(2);
     expect(hits.every((hit) => hit.kind === 'observation')).toBe(true);
   });
 
-  it('indexes nothing without the switch', () => {
+  it('indexes no observation without the switch, though the transcript is indexed', () => {
     delete process.env.OMC_OBSERVATIONS;
     const store = openMemStore(root);
 
-    expect(indexMemSources(store, root)).toBe(0);
+    indexMemSources(store, root);
+
+    expect(searchMem(store, root, { query: 'start' })).toHaveLength(1);
+    expect(searchMem(store, root, { query: 'auth', kind: 'observation' })).toEqual([]);
   });
 
   it('leaves observations out of a default search, and finds summaries with kind summary', () => {
@@ -73,8 +85,27 @@ describe('observation source of the mem index', () => {
     const store = openMemStore(root);
     indexMemSources(store, root);
 
-    expect(searchMem(store, { query: 'auth' })).toEqual([]);
-    expect(searchMem(store, { query: 'tokens', kind: 'summary' })).toHaveLength(1);
+    expect(searchMem(store, root, { query: 'auth' })).toEqual([]);
+    expect(searchMem(store, root, { query: 'tokens', kind: 'summary' })).toHaveLength(1);
+  });
+
+  it('masks a password that the store kept when it indexes an observation and a summary', () => {
+    process.env.OMC_OBSERVATIONS = '1';
+    const db = openEvents(omcRoot)!;
+    try {
+      insertObservation(db, 's1', 3000, { type: 'change', title: 'ledger login', narrative: 'PGPASSWORD=hunter2hunter2 psql', files: '', concepts: '' });
+      insertSummary(db, 's1', 4000, { investigated: '', learned: 'ledger uses PGPASSWORD=hunter2hunter2', completed: '', notes: '' });
+    } finally {
+      closeEvents(db);
+    }
+    const store = openMemStore(root);
+    indexMemSources(store, root);
+
+    for (const kind of ['observation', 'summary'] as const) {
+      const hits = searchMem(store, root, { query: 'ledger', kind });
+      expect(hits).toHaveLength(1);
+      expect(getMem(store, root, hits[0].id)!.text).not.toContain('hunter2');
+    }
   });
 
   it('indexes an observation inserted after the first pass while the events database is open', () => {
@@ -86,7 +117,7 @@ describe('observation source of the mem index', () => {
     try {
       insertObservation(db, 's1', 3000, { type: 'bugfix', title: 'token refresh fixed', narrative: '', files: '', concepts: '' });
       expect(indexMemSources(store, root)).toBeGreaterThan(0);
-      expect(searchMem(store, { query: 'refresh', kind: 'observation' })).toHaveLength(1);
+      expect(searchMem(store, root, { query: 'refresh', kind: 'observation' })).toHaveLength(1);
     } finally {
       closeEvents(db);
     }
@@ -105,7 +136,7 @@ describe('observation source of the mem index', () => {
     const store = openMemStore(root);
     indexMemSources(store, root);
 
-    expect(getMem(store, memRowId('observation', eventsDbPath(omcRoot), 1))).not.toBeNull();
+    expect(getMem(store, root, memRowId('observation', eventsDbPath(omcRoot), 1))).not.toBeNull();
   });
 
   it('gives mem_get the ids that the observation index shows', () => {
@@ -122,7 +153,7 @@ describe('observation source of the mem index', () => {
 
     const index = observationIndexLines(rows, { maxBytes: 9000, reference: eventsDbPath(omcRoot) });
     const line = index.split('\n').find((text) => /^[0-9a-f]{10} \| /.test(text))!;
-    const entry = getMem(store, line.split(' | ')[0]);
+    const entry = getMem(store, root, line.split(' | ')[0]);
 
     expect(entry?.kind).toBe('observation');
     expect(entry?.text).toContain(rows[0].title);

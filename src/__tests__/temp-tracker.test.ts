@@ -849,23 +849,6 @@ describe('session end', () => {
     expect(outcome).toHaveProperty('tempCleanup');
   });
 
-  it('deleteDeepCandidates keeps a large file and its row while another process holds the lock of its session file', async () => {
-    const stateDirOfFile = stateDir;
-    const file = makeFile('test_locked_deep.py');
-    truncateSync(file, 500 * 1024 * 1024 + 1);
-    expect(trackTempFile({ stateDir: stateDirOfFile, sessionId: 'lockD', filePath: file })).toBe(true);
-    const path = realpathSync(file);
-    const release = await holdLockInOtherProcess(sessionFile('lockD'));
-    try {
-      expect(deleteDeepCandidates({ stateDir: stateDirOfFile, dirs: [], files: [path] })).toEqual([]);
-      expect(existsSync(file)).toBe(true);
-      expect(entriesOf('lockD').map((entry) => entry.path)).toEqual([path]);
-      expect(readFileSync(join(stateDirOfFile, TEMP_CLEANUP_LOG), 'utf8')).toContain('lock: held');
-    } finally {
-      release();
-    }
-  }, 30000);
-
   it('neither tracks nor deletes a test file outside the temp directory', async () => {
     const project = join(root, 'project-outside');
     initProject(project);

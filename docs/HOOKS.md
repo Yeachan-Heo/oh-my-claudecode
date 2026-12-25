@@ -2013,7 +2013,3 @@ The autopilot validation reads this variable. It changes nothing unless it is se
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OMC_AUTOPILOT_NEEDS_FIX_FAILS` | (unset) | `1` makes a `NEEDS_FIX` validation verdict count as a failure: `shouldRetryValidation` asks for another round while rounds remain, and `getIssuesToFix` returns that verdict's issues. Unset, only `REJECTED` counts, as on dev. Retries stay bounded by `maxRounds`. |
-| `OMC_OBSERVATIONS` | (unset, off) | `1` turns the capture, the observer, the index, the memory bridge and the corpus commands on. Any other value leaves them off. |
-| `OMC_OBSERVER_MAX_CALLS` | `10` | Model calls the observer may make for one session. Events beyond the limit are dropped from the queue, since no call would process them. |
-| `OMC_MEMORY_WATCH_ROOTS` | (unset) | Comma-separated absolute folders whose reads and listings get the observation index in the memory bridge, in addition to Claude Code's native memory folders. |
-| `OMC_READ_GATE_HISTORY` | (unset, off) | `1` adds the observation timeline to the read gate, as described above; it needs `OMC_OBSERVATIONS=1`. Any other value leaves the gate as before. |

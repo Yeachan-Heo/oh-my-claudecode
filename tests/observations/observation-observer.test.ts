@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -16,7 +16,8 @@ import {
   pendingEvents,
   summaryRows,
 } from '../../scripts/lib/observation-store.mjs';
-import { getMem, searchMem } from '../../src/features/mem-search/index.js';
+import { getMem, indexMemSources, searchMem } from '../../src/features/mem-search/index.js';
+import { encodeProjectPath } from '../../src/utils/encode-project-path.js';
 
 const ON = { OMC_OBSERVATIONS: '1' };
 const DAY = 24 * 60 * 60 * 1000;
@@ -75,6 +76,7 @@ describe('observer run', () => {
   afterEach(() => {
     rmSync(root, { recursive: true, force: true });
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
   });
 
   function seed(session: string, count: number) {
@@ -236,6 +238,12 @@ describe('observer run', () => {
   });
 
   it('stores the observations under the ids that mem_get reads', async () => {
+    // mem reads an observation only when the project holds a transcript of its session.
+    vi.stubEnv('OMC_OBSERVATIONS', '');
+    vi.stubEnv('CLAUDE_CONFIG_DIR', join(root, 'claude'));
+    const projects = join(root, 'claude', 'projects', encodeProjectPath(root));
+    mkdirSync(projects, { recursive: true });
+    writeFileSync(join(projects, 's1.jsonl'), `${JSON.stringify({ type: 'user', sessionId: 's1', timestamp: '2026-12-01T10:00:00.000Z', cwd: root, message: { role: 'user', content: 'start' } })}\n`);
     seed('s1', 3);
     const runModel = vi.fn(async () => answer(observationXml(3)));
 
@@ -251,9 +259,10 @@ describe('observer run', () => {
     const reference = eventsDbPath(omcRoot);
     const store = openStore('mem', { stateRoot: omcRoot, retentionDays: null })!;
     try {
-      const hits = searchMem(store, { query: 'Choice', kind: 'observation', limit: 10 });
+      indexMemSources(store, root);
+      const hits = searchMem(store, root, { query: 'Choice', kind: 'observation', limit: 10 });
       expect(hits.map((hit) => hit.id).sort()).toEqual(rows.map((row) => memRowId('observation', reference, row.id)).sort());
-      expect(getMem(store, memRowId('observation', reference, rows[0].id))?.text).toContain('Choice');
+      expect(getMem(store, root, memRowId('observation', reference, rows[0].id))?.text).toContain('Choice');
     } finally {
       closeStore(store);
     }
