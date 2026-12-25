@@ -612,15 +612,18 @@ Parse `{{ARGUMENTS}}` to determine:
 
 **Steps**:
 
-1. **Remove worktree** (first, so that a dirty worktree stops the kill before tmux is touched; a directory already gone is skipped; never with `--force`: a worktree with uncommitted or untracked changes stops this step, and the user decides what happens to that work):
+1. **Remove worktree** (first, so that a dirty worktree stops the kill before tmux is touched; a directory already gone is skipped; never with `--force`: a worktree with uncommitted, untracked or ignored user files stops this step (rebuildable output does not: `node_modules` at any depth, and `dist`, `build`, `coverage`, `.turbo`, `.next`, `.omc` at the root), and the user decides what happens to that work):
    ```bash
    worktree_path=$(jq -r ".sessions[\"$session_id\"].worktree" ~/.psm/sessions.json)
    source_repo=$(jq -r ".sessions[\"$session_id\"].source_repo" ~/.psm/sessions.json)
 
    cd "$source_repo"
    if [[ -d "$worktree_path" ]]; then
-     if [[ -n $(git -C "$worktree_path" status --porcelain --untracked-files=normal 2>/dev/null) ]]; then
-       echo "Uncommitted changes in $worktree_path: stop and ask the user"
+     status_out=$(git -C "$worktree_path" status --porcelain --ignored=matching --untracked-files=normal) || exit 1
+     blocking=$(printf '%s\n' "$status_out" | grep -vE '^!! (\.psm/|\.psm-session\.json|(.*/)?node_modules/|dist/|build/|coverage/|\.turbo/|\.next/|\.omc/)$')
+     if [[ -n "$blocking" ]]; then
+       echo "Changes or ignored user files in $worktree_path: stop and ask the user"
+       echo "$blocking"
        exit 1
      fi
      git worktree remove "$worktree_path" || exit 1
