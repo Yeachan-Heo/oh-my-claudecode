@@ -34,11 +34,20 @@ export interface ToolAnnotations {
   openWorldHint?: boolean;
 }
 
+/**
+ * Extra metadata of a tool in tools/list. anthropic/requiresUserInteraction asks the host to confirm every call of the
+ * tool, also under bypassPermissions and in allow rules (Claude Code, mcp.md).
+ */
+export interface ToolMeta {
+  'anthropic/requiresUserInteraction'?: boolean;
+}
+
 export interface ToolDefinition<T extends z.ZodRawShape> {
   name: string;
   description: string;
   category?: ToolCategory;
   annotations?: ToolAnnotations;
+  _meta?: ToolMeta;
   schema: T;
   handler: (args: z.infer<z.ZodObject<T>>) => Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }>;
 }

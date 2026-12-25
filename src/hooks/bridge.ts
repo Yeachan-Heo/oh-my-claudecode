@@ -1575,7 +1575,7 @@ function getPromptText(input: HookInput): string {
 }
 
 function isExplicitAskSlashInvocation(promptText: string): boolean {
-  return /^\s*\/(?:oh-my-claudecode:)?ask\s+(?:claude|codex|gemini|antigravity|agy|grok|cursor|muse|copilot)\b/i.test(promptText);
+  return /^\s*\/(?:oh-my-claudecode:)?ask\s+(?:claude|codex|gemini|antigravity|agy|grok|cursor|muse|copilot|opencode|blackbox|openhands)\b/i.test(promptText);
 }
 
 function activateRalplanStartupState(directory: string, sessionId?: string): void {
@@ -2368,20 +2368,11 @@ async function processSessionStart(input: HookInput): Promise<HookOutput> {
       .then(
         ([
           { startReplyListener },
-          {
-            getReplyConfig,
-            getNotificationConfig,
-            getReplyListenerPlatformConfig,
-          },
+          { getReplyListenerConfig },
         ]) => {
-          const replyConfig = getReplyConfig();
-          if (!replyConfig) return;
-          const notifConfig = getNotificationConfig();
-          const platformConfig = getReplyListenerPlatformConfig(notifConfig);
-          startReplyListener({
-            ...replyConfig,
-            ...platformConfig,
-          });
+          const daemonConfig = getReplyListenerConfig();
+          if (!daemonConfig) return;
+          startReplyListener(daemonConfig);
         },
       )
       .catch(() => {});

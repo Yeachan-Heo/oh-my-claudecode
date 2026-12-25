@@ -84,6 +84,14 @@ describe('effect acceptance guard through the production hook entry', () => {
     expect(run.denied).toBe(false);
   });
 
+  it('removes nothing of the state where no effect state exists: the state directory and the .omc root pass', () => {
+    for (const command of ['rm -rf .omc/state', 'rm -rf .omc']) {
+      const run = runHook(BASH(command));
+      expect(run.status, run.detail).toBe(0);
+      expect(run.denied, command).toBe(false);
+    }
+  });
+
   it('denies a Monitor call that a rule covers or that removes the rules file, and allows an uncovered one, as for Bash', () => {
     writeRules([RELEASE_RULE]);
     const monitor = (command: string) => ({ tool_name: 'Monitor', tool_input: { command } });
@@ -101,14 +109,6 @@ describe('effect acceptance guard through the production hook entry', () => {
     const uncovered = runHook(monitor('tail -f build.log'));
     expect(uncovered.status, uncovered.detail).toBe(0);
     expect(uncovered.denied).toBe(false);
-  });
-
-  it('removes nothing of the state where no effect state exists: the state directory and the .omc root pass', () => {
-    for (const command of ['rm -rf .omc/state', 'rm -rf .omc']) {
-      const run = runHook(BASH(command));
-      expect(run.status, run.detail).toBe(0);
-      expect(run.denied, command).toBe(false);
-    }
   });
 
   it('allows a whole-tree git clean when no effect state exists', () => {

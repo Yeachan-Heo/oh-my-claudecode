@@ -46,11 +46,11 @@ describe('isToolGroupEnabled', () => {
 });
 
 describe('group names', () => {
-  it('has forty-four opt-in groups, each a category of the registry', () => {
+  it('has fifty opt-in groups, each a category of the registry', () => {
     // The eleven earlier opt-in groups, plus path, geoip, acp, binary, artifact, sandbox, effect, custom, document, remote,
     // memory-directives, patch, encoding, ssh-files, gitlab, x, edit, debug, review, secrets, info, testreport, web, media, meetings, tts, code, jq,
-    // mem, sandbox-run, offload, vision, compress.
-    expect(OPT_IN_GROUPS).toHaveLength(44);
+    // mem, sandbox-run, offload, vision, music, github-write, homeassistant, channels, voice, a2a.
+    expect(OPT_IN_GROUPS).toHaveLength(50);
     expect(OPT_IN_GROUPS).toContain('path');
     expect(OPT_IN_GROUPS).toContain('geoip');
     expect(OPT_IN_GROUPS).toContain('tts');
@@ -73,6 +73,7 @@ describe('group names', () => {
     expect(OPT_IN_GROUPS).toContain('code');
     expect(OPT_IN_GROUPS).toContain('review');
     expect(OPT_IN_GROUPS).toContain('secrets');
+    expect(OPT_IN_GROUPS).toContain('a2a');
     expect(OPT_IN_GROUPS).toContain('testreport');
     expect(OPT_IN_GROUPS).toContain('web');
     expect(OPT_IN_GROUPS).toContain('jq');
@@ -86,10 +87,20 @@ describe('group names', () => {
     expect(OPT_IN_GROUPS).toContain('meetings');
     expect(OPT_IN_GROUPS).toContain('mem');
     expect(OPT_IN_GROUPS).toContain('sandbox-run');
+    expect(OPT_IN_GROUPS).toContain('homeassistant');
+    expect(OPT_IN_GROUPS).toContain('channels');
+    expect(OPT_IN_GROUPS).toContain('voice');
+    expect(OPT_IN_GROUPS).toContain('offload');
+    expect(OPT_IN_GROUPS).toContain('vision');
     for (const group of OPT_IN_GROUPS) {
       expect(Object.values(TOOL_CATEGORIES)).toContain(group);
       expect(SHARED_GROUP_MAP[group], group).toBe(group);
     }
+  });
+
+  it('names every tool category in the disable map, so OMC_DISABLE_TOOLS can hide each one', () => {
+    const names = Object.values(SHARED_GROUP_MAP);
+    for (const category of Object.values(TOOL_CATEGORIES)) expect(names, category).toContain(category);
   });
 
   it('lets OMC_DISABLE_TOOLS hide every opt-in group', () => {

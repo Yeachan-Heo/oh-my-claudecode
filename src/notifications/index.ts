@@ -125,6 +125,7 @@ import {
   getVerbosity,
   getTmuxTailLines,
   isEventAllowedByVerbosity,
+  isEventWatchEvent,
   isCompactionEventSwitchedOn,
   shouldIncludeTmuxTail,
 } from "./config.js";
@@ -134,6 +135,7 @@ import { getCurrentTmuxSession } from "./tmux.js";
 import { getHookConfig, resolveEventTemplate } from "./hook-config.js";
 import { interpolateTemplate } from "./template-engine.js";
 import { redactReplyTokens, redactTokens } from "./redact.js";
+import { appendRecord, compactLedger, isLedgerRecorded, prepareLedgerRecord } from "./ledger.js";
 import { basename, join } from "path";
 import { getOmcRoot } from "../lib/worktree-paths.js";
 import { getGlobalOmcStateRoot } from "../utils/paths.js";
@@ -149,15 +151,22 @@ import {
 import { isOffRecordEgress } from "../../scripts/lib/off-record-gate.mjs";
 import { isAdapterActivated, platformAdapter, platformAdapters } from "./platforms/registry.js";
 
-// session-idle is sent by a detached process whose stdio is ignored, so a skipped notification is written to the OMC state
-// directory: a console line would be lost there.
-function logPresenceSkip(message: string): void {
-  try {
-    const dir = getGlobalOmcStateRoot();
-    mkdirSync(dir, { recursive: true });
-    appendFileSync(join(dir, "presence-gate.log"), `${new Date().toISOString()} [notifications] ${message}\n`);
-  } catch {
-    // The log is diagnostics only: a failed write must not change the notification outcome.
+import { replyMessageIds } from "./dispatcher.js";
+
+/**
+ * Registers every message id of each dispatch result for reply correlation. A split message has one id per part, so a
+ * reply to any part, not only the last, reaches the session that sent it.
+ */
+export async function registerDispatchReplies(
+  payload: NotificationPayload,
+  results: ReadonlyArray<Parameters<typeof replyMessageIds>[0]>,
+): Promise<void> {
+  for (const r of results) {
+    if (r.platform === "discord-bot" || r.platform === "telegram" || r.platform === "slack-bot" || r.platform === "feishu" || platformAdapter(r.platform) !== undefined) {
+      for (const messageId of replyMessageIds(r)) {
+        await registerReplyMessage(payload, r.platform, messageId, r.threadId);
+      }
+    }
   }
 }
 
@@ -234,6 +243,18 @@ async function reportVoiceFailure(error: string): Promise<void> {
   }
 }
 
+// session-idle is sent by a detached process whose stdio is ignored, so a skipped notification is written to the OMC state
+// directory: a console line would be lost there.
+function logPresenceSkip(message: string): void {
+  try {
+    const dir = getGlobalOmcStateRoot();
+    mkdirSync(dir, { recursive: true });
+    appendFileSync(join(dir, "presence-gate.log"), `${new Date().toISOString()} [notifications] ${message}\n`);
+  } catch {
+    // The log is diagnostics only: a failed write must not change the notification outcome.
+  }
+}
+
 // Cuts text to at most length UTF-16 units. A cut between the two halves of a surrogate pair would leave a lone
 // surrogate, so the cut moves one unit back in that case.
 function cutReply(text: string, length: number): string {
@@ -275,6 +296,25 @@ export async function notify(
       return null;
     }
 
+    // Event ledger (OMC_EVENT_LEDGER=1). Invalid input throws before anything is sent. An event whose
+    // record is already in the day segment was delivered earlier and is not sent again. The record is
+    // written after the dispatcher accepts the notification, so a failed attempt is retried. The check
+    // and the append are not one atomic step: suppression covers sequential retries only, and two
+    // concurrent calls with the same key can both send. Dedupe keys come from the caller's eventId or
+    // timestamp; an event without either gets a fresh key per call and is never suppressed.
+    const ledgerRecord = process.env.OMC_EVENT_LEDGER === '1' ? prepareLedgerRecord(event, data) : null;
+    if (ledgerRecord !== null) {
+      try {
+        compactLedger(); // at most once an hour; best-effort
+      } catch {
+        // compaction failure must not block the notification
+      }
+      if (isLedgerRecorded(ledgerRecord)) {
+        // Delivered earlier: report success without sending again, so a retry is not taken for a failure.
+        return { event, results: [], anySuccess: true };
+      }
+    }
+
     // Presence is read at most once per call, and only when a switch needs it; a reading the caller passed is used as it is.
     let presenceReading: Promise<PresenceReading> | undefined = data.presence ? Promise.resolve(data.presence) : undefined;
     // A hook-less notification has no shared budget: each source keeps its own timeout (PowerShell 5 s).
@@ -287,6 +327,10 @@ export async function notify(
 
     const config = getNotificationConfig(profileName);
     if (!config || !isEventEnabled(config, event)) {
+      return null;
+    }
+    // agent-stuck is sent only when its entry is explicitly enabled in the profile selected above (a missing entry is not enough).
+    if (event === "agent-stuck" && config.events?.["agent-stuck"]?.enabled !== true) {
       return null;
     }
 
@@ -335,8 +379,9 @@ export async function notify(
       sessionId: data.sessionId,
       message: "", // Will be formatted below
       timestamp: data.timestamp || new Date().toISOString(),
-      tmuxSession: data.tmuxSession ?? getCurrentTmuxSession() ?? undefined,
-      tmuxPaneId: data.tmuxPaneId ?? getCurrentTmuxPaneId() ?? undefined,
+      // Event-watch events have no pane of their own: never take the pane of the process that sends them.
+      tmuxSession: data.tmuxSession ?? (isEventWatchEvent(event) ? undefined : getCurrentTmuxSession()) ?? undefined,
+      tmuxPaneId: data.tmuxPaneId ?? (isEventWatchEvent(event) ? undefined : getCurrentTmuxPaneId()) ?? undefined,
       projectPath: data.projectPath,
       projectName:
         data.projectName ||
@@ -356,6 +401,10 @@ export async function notify(
       incompleteTasks: data.incompleteTasks,
       agentName: data.agentName,
       agentType: data.agentType,
+      // The detail is text written by the agent and leaves the machine: redact it like the other texts.
+      stuckReport: data.stuckReport
+        ? { category: data.stuckReport.category, detail: redactTokens(data.stuckReport.detail) }
+        : undefined,
       replyChannel: data.replyChannel ?? process.env.OPENCLAW_REPLY_CHANNEL ?? undefined,
       replyTarget: data.replyTarget ?? process.env.OPENCLAW_REPLY_TARGET ?? undefined,
       replyThread: data.replyThread ?? process.env.OPENCLAW_REPLY_THREAD ?? undefined,
@@ -451,23 +500,22 @@ export async function notify(
       config, event, payload, platformMessages, activePlatforms,
     );
 
-    // NEW: Register message IDs for reply correlation. A cron output takes no reply, so it never registers
-    // a pane: a chat reply to it would otherwise be typed into that shell.
+    if (ledgerRecord !== null && result.anySuccess) {
+      // The notification is delivered; a record that cannot be written does not undo that.
+      await appendRecord(ledgerRecord).catch(() => undefined);
+    }
+
+    // NEW: Register message IDs for reply correlation. A cron output and an event-watch event take no reply, so
+    // they never register a pane: a chat reply to them would otherwise be typed into that shell.
+    // A series that failed after some parts went out still registers those parts, so a reply to them reaches the session.
     if (
-      result.anySuccess &&
+      result.results.some((r) => replyMessageIds(r).length > 0) &&
       payload.event !== "cron-output" &&
+      !isEventWatchEvent(payload.event) &&
       (payload.tmuxPaneId || payload.event === "approval-request")
     ) {
       try {
-        for (const r of result.results) {
-          if (
-            r.success &&
-            r.messageId &&
-            (r.platform === "discord-bot" || r.platform === "telegram" || r.platform === "slack-bot" || r.platform === "feishu" || platformAdapter(r.platform) !== undefined)
-          ) {
-            await registerReplyMessage(payload, r.platform, r.messageId, r.threadId);
-          }
-        }
+        await registerDispatchReplies(payload, result.results);
       } catch {
         // Non-fatal: reply correlation is best-effort
       }
@@ -478,23 +526,20 @@ export async function notify(
     if (event === "session-idle" && process.env.OMC_VOICE_TELEGRAM_REPLY === "1" && payload.lastAssistantMessage) {
       const telegram = getEffectivePlatformConfig<TelegramNotificationConfig>("telegram", config, event);
       const telegramText = result.results.find((r) => r.platform === "telegram");
-      if (
-        telegram?.enabled &&
-        activePlatforms.has("telegram") &&
-        !telegramText &&
-        result.results.some((r) => r.error === "Dispatch timeout") &&
-        (await voiceReplyDue(payload.sessionId))
-      ) {
-        // The timed-out result has no Telegram entry, so the text's message id is unknown and no voice note can reply to it.
-        await reportVoiceFailure("Dispatch timeout: no Telegram text result, so no voice note was sent");
-      }
       if (telegram?.enabled && telegramText && telegramText.error !== "Not configured") {
-        const voice = await replyByVoice(telegram, payload.lastAssistantMessage, payload.sessionId, telegramText.messageId);
-        if (voice?.success && voice.messageId && payload.tmuxPaneId) {
-          try {
-            await registerReplyMessage(payload, "telegram", voice.messageId);
-          } catch {
-            // Non-fatal: reply correlation is best-effort
+        if (telegramText.error === "Dispatch timeout" || telegramText.error === "Request timeout") {
+          // The text may still be on its way and its message id is unknown, so no voice note can reply to it.
+          if (await voiceReplyDue(payload.sessionId)) {
+            await reportVoiceFailure(`${telegramText.error}: no Telegram message id, so no voice note was sent`);
+          }
+        } else {
+          const voice = await replyByVoice(telegram, payload.lastAssistantMessage, payload.sessionId, telegramText.messageId);
+          if (voice?.success && voice.messageId && payload.tmuxPaneId) {
+            try {
+              await registerReplyMessage(payload, "telegram", voice.messageId);
+            } catch {
+              // Non-fatal: reply correlation is best-effort
+            }
           }
         }
       }

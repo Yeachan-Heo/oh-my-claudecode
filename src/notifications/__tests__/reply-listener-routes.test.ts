@@ -17,12 +17,14 @@ import {
   pollTelegram,
   routeDisposition,
   RateLimiter,
+  processAdapterMessage,
   routeInbound,
   type ReplyListenerDaemonConfig,
   type ReplyListenerState,
 } from "../reply-listener.js";
 import { sendToPane } from "../../features/rate-limit-wait/tmux-detector.js";
 import { tmuxExec } from "../../cli/tmux-utils.js";
+import { readRoomEvents } from "../room-events.js";
 
 // One fake Telegram endpoint: getUpdates returns up to 100 queued updates per call, as Telegram does, getMe returns @omc_bot (id 999), sendMessage is accepted.
 const telegram = vi.hoisted(() => ({ updates: [] as unknown[], meFails: false }));
@@ -101,6 +103,7 @@ describe("routeDisposition: a message accepted into a route names its pane, and 
       mentionPatterns: [],
       historyLimit: 50,
       maxInjectChars: 4000,
+      visibleReplies: "auto",
     } as ReplyRoute,
     key: "telegram:123",
     paneId,
@@ -186,6 +189,49 @@ function update(updateId: number, messageId: number, text: string, fromId: numbe
     },
   };
 }
+
+describe("a Telegram photo caption on a route", () => {
+  const captionUpdate = {
+    update_id: 51,
+    message: {
+      message_id: 51,
+      chat: { id: 123 },
+      from: { id: 42, username: "user42" },
+      caption: "co tu jest",
+      photo: [{ file_id: "ph-1", file_unique_id: "ph-1", file_size: 10, width: 1, height: 1 }],
+    },
+  };
+
+  /** The texts sent to a pane, in order. */
+  const sentTexts = (): string[] => vi.mocked(sendToPane).mock.calls.map((call) => String((call as unknown[])[1]));
+
+  it("is not routed without OMC_CHANNEL_MEDIA=1", async () => {
+    vi.mocked(sendToPane).mockClear();
+    telegram.updates.push(captionUpdate);
+
+    const state = daemonState();
+    await pollTelegram(daemonConfig(), state, rateLimiter);
+    await deliverRoutedMessages(daemonConfig(), state, rateLimiter);
+
+    expect(sentTexts().some((text) => text.includes("co tu jest"))).toBe(false);
+  });
+
+  it("is routed with OMC_CHANNEL_MEDIA=1", async () => {
+    process.env.OMC_CHANNEL_MEDIA = "1";
+    try {
+      vi.mocked(sendToPane).mockClear();
+      telegram.updates.push(captionUpdate);
+
+      const state = daemonState();
+      await pollTelegram(daemonConfig(), state, rateLimiter);
+      await deliverRoutedMessages(daemonConfig(), state, rateLimiter);
+
+      expect(sentTexts().some((text) => text.includes("co tu jest"))).toBe(true);
+    } finally {
+      delete process.env.OMC_CHANNEL_MEDIA;
+    }
+  });
+});
 
 const originalRoutes = process.env.OMC_REPLY_ROUTES;
 
@@ -831,6 +877,43 @@ describe("chat routes on Slack", () => {
   });
 });
 
+describe("chat routes of an adapter message whose session has no pane", () => {
+  it("is dropped, not delivered, and accepted by no route", async () => {
+    const config: ReplyListenerDaemonConfig = {
+      ...daemonConfig(),
+      routes: parseReplyRoutes([
+        { platform: "slack-bot", chat: "C904", target: { session: "s-route-no-pane" }, allowFrom: ["U1"], activation: "always" },
+      ]),
+    };
+    const message: InboundMessage = {
+      platform: "slack-bot",
+      chat: "C904",
+      senderId: "U1",
+      sender: "alice",
+      messageId: "1.4",
+      text: "omc run tests",
+      sentAt: Date.now(),
+    };
+
+    // The sender must pass the adapter's allow list, or the message is rejected before any route is reached.
+    const previousAllowed = process.env.OMC_SLACK_BOT_ALLOWED_USERS;
+    process.env.OMC_SLACK_BOT_ALLOWED_USERS = "U1";
+    try {
+      vi.mocked(sendToPane).mockClear();
+      const outcome = await processAdapterMessage(message, config, daemonState(), rateLimiter);
+
+      expect(outcome).toEqual({ prompt: "dropped", disposition: { accepted: false } });
+      // The route's no-pane warning tells this case apart from a sender rejection, which also ends as dropped.
+      expect(readFileSync(join(sandbox.root, "reply-listener.log"), "utf-8")).toContain("the session of its route has no pane (s-route-no-pane)");
+      await deliverRoutedMessages(config, daemonState(), rateLimiter);
+      expect(sendToPane).not.toHaveBeenCalled();
+    } finally {
+      if (previousAllowed === undefined) delete process.env.OMC_SLACK_BOT_ALLOWED_USERS;
+      else process.env.OMC_SLACK_BOT_ALLOWED_USERS = previousAllowed;
+    }
+  });
+});
+
 describe("the Telegram offset with the ingress queue on", () => {
   beforeEach(() => {
     process.env.OMC_CHANNELS_OPS = "1";
@@ -871,5 +954,37 @@ describe("the Telegram offset with the ingress queue on", () => {
     } finally {
       rmSync(ingressQueuePath(), { recursive: true, force: true });
     }
+  });
+});
+
+describe("rooms in the reply listener", () => {
+  const roomRoutes = (chat: string) =>
+    parseReplyRoutes([{ platform: "telegram", chat, target: { pane: "%7" }, allowFrom: ["42"], activation: "always" }]).map(
+      (route) => ({ ...route, visibleReplies: "message_tool" as const }),
+    );
+  const roomConfig = (chat: string): ReplyListenerDaemonConfig => ({ ...daemonConfig(), routes: roomRoutes(chat) });
+  const roomEvents = (chat: string) => readRoomEvents(join(sandbox.root, "rooms"), `telegram:${chat}`, 0).events;
+
+  it("records messages of an allowed sender in the room file and injects nothing", async () => {
+    telegram.updates.push(update(10, 600, "one", 42, -100), update(11, 601, "two", 42, -100), update(12, 602, "three", 42, -100));
+    const state = daemonState();
+
+    await pollTelegram(roomConfig("-100"), state, rateLimiter);
+    await deliverRoutedMessages(roomConfig("-100"), state, rateLimiter);
+
+    expect(sendToPane).not.toHaveBeenCalled();
+    expect(roomEvents("-100").map((e) => e.text)).toEqual(["one", "two", "three"]);
+    expect(state.telegramLastUpdateId).toBe(12);
+  });
+
+  it("records nothing from a sender outside allowFrom", async () => {
+    telegram.updates.push(update(13, 603, "not allowed", 99, -200));
+    const state = daemonState();
+
+    await pollTelegram(roomConfig("-200"), state, rateLimiter);
+    await deliverRoutedMessages(roomConfig("-200"), state, rateLimiter);
+
+    expect(sendToPane).not.toHaveBeenCalled();
+    expect(roomEvents("-200")).toEqual([]);
   });
 });
