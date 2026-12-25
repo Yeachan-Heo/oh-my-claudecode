@@ -49,7 +49,7 @@ function criteriaDescriptions(criteria) {
   return Array.isArray(criteria) ? criteria : Object.values(criteria);
 }
 
-/** The text of one criterion: a string, or the {what} entry of the compaction module. Undefined when it is neither. */
+/** The text of one criterion: a string, or the {what} entry. Undefined when it is neither. */
 function criterionText(criterion) {
   if (typeof criterion === "string") return criterion;
   if (criterion !== null && typeof criterion === "object" && typeof criterion.what === "string") return criterion.what;
@@ -57,8 +57,7 @@ function criterionText(criterion) {
 }
 
 /**
- * The text of a question's instructions: a string, or the {question, compare, focus} object of the compaction
- * module. Null when it is neither.
+ * The text of a question's instructions: a string, or the {question, compare, focus} object. Null when it is neither.
  */
 function instructionsText(instructions) {
   if (!instructions) return "";

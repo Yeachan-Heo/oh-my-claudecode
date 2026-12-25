@@ -39,8 +39,11 @@ import { xSearchKeyConfigured, xSearchTools } from './x-search-tools.js';
 import { codeIndexTools } from './code-index-tools.js';
 import { artifactTools } from './artifact-tools.js';
 import { artifactProviders } from './artifact/providers.js';
+import { ctxCompressTool, ctxStatsTool } from './compress-tools.js';
+import { outputFetchTool } from './output-tools.js';
 import { sshFileTools } from './ssh-file-tools.js';
 import { conflictTools } from './conflict-tools.js';
+import { roomTools } from './room-tools.js';
 import { jqTools } from './jq-tools.js';
 import { memTools } from './mem-tools.js';
 import { sandboxTools } from './sandbox/sandbox-tools.js';
@@ -142,6 +145,9 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
     ...(isToolGroupEnabled(TOOL_CATEGORIES.CONFLICT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(conflictTools as unknown as ToolDef[], TOOL_CATEGORIES.CONFLICT)
       : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.CHANNELS, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(roomTools, TOOL_CATEGORIES.CHANNELS)
+      : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.JQ, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(jqTools, TOOL_CATEGORIES.JQ) : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.IMAGE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
@@ -170,6 +176,8 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       ? tagCategory(memTools as unknown as ToolDef[], TOOL_CATEGORIES.MEM) : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.SANDBOX_RUN, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(sandboxTools as unknown as ToolDef[], TOOL_CATEGORIES.SANDBOX_RUN) : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.COMPRESS, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? compressGroupTools(env) : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.INFO, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory([omcInfoTool], TOOL_CATEGORIES.INFO)
       : []),
@@ -218,6 +226,16 @@ function groupOn(group: string, env: OptInEnv = process.env): boolean {
   if (group === TOOL_CATEGORIES.ACP) return isAcpEnabled(env);
   if (group === TOOL_CATEGORIES.MEETINGS) return env.OMC_MEETINGS === '1';
   return true;
+}
+
+// The compress group: ctx_compress, ctx_stats (left out by OMC_COMPRESS_STATS=off) and output_fetch, which reads the originals back
+// by their hash. output_fetch keeps the output category, and it is left out when OMC_OUTPUT_INDEX=1 or the sandbox-run group
+// already registers it.
+function compressGroupTools(env: NodeJS.ProcessEnv): ToolDef[] {
+  return [
+    ...tagCategory([ctxCompressTool, ...(env.OMC_COMPRESS_STATS === 'off' ? [] : [ctxStatsTool])], TOOL_CATEGORIES.COMPRESS),
+    ...(outputToolsEnabled(env) ? [] : tagCategory([outputFetchTool], TOOL_CATEGORIES.OUTPUT)),
+  ] as unknown as ToolDef[];
 }
 
 /**
