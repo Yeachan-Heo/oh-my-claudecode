@@ -112,6 +112,14 @@ export function isVerifyCommand(command) {
   return (first === 'python' || first === 'python3') && second === '-m' && third === 'pytest';
 }
 
+/** The fresh-test mode from OMC_FRESH_TEST: `on` (one reminder per stale completion), `shadow` (log only) or `off` (default). */
+export function freshTestMode(env = process.env) {
+  const value = String(env?.OMC_FRESH_TEST ?? '').trim();
+  if (value === '1') return 'on';
+  if (value === 'shadow') return 'shadow';
+  return 'off';
+}
+
 function readState(path) {
   return existsSync(path) ? readJson(path) : {};
 }

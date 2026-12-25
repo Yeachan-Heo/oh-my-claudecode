@@ -1110,6 +1110,7 @@ Opt-in gates for development work (`scripts/lib/discipline.mjs`). Off by default
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OMC_DISCIPLINE` | (unset) | `1` turns discipline mode on and `0` turns it off, for the session. Any other value leaves the switch file in charge. |
+| `OMC_FRESH_TEST` | (unset) | Off by default. `1` releases a completion claim that follows an edit with no passing check after it, with one reminder per edit (never a block). `shadow` only logs each claim's verdict to `state/sessions/<id>/fresh-test-shadow.jsonl`. Reads the discipline counts, so a failed check does not clear it. |
 
 #### TDD Guard (`pre-tool-enforcer.mjs`, `post-tool-verifier.mjs`, `post-tool-use-failure.mjs`)
 
