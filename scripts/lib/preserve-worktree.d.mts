@@ -11,6 +11,8 @@ export interface PreserveOptions {
   commonDirOf?: string;
   /** The directory the command acts on is not known: the snapshot is incomplete. */
   targetUncertain?: boolean;
+  /** A git command that acts on the whole work tree: dir is snapshotted from the top of the work tree that holds it. */
+  wholeWorktree?: boolean;
 }
 
 export interface PreserveResult {

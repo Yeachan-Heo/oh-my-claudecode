@@ -3091,6 +3091,8 @@ function snapshotTarget(target, directory, cleanLabel, deadline) {
   return preserveDirtyWorktree(target.targetUncertain ? directory : target.dir, {
     maxBytes: preserveMaxBytesFromEnv(process.env.OMC_PRESERVE_MAX_BYTES),
     cleanArgs: cleanLabel && target.gitArgs ? target.gitArgs : undefined,
+    // A git command other than clean acts on the whole work tree, even when it runs in a subdirectory (cd sub && git reset --hard).
+    wholeWorktree: Boolean(target.gitArgs) && !cleanLabel,
     targetUncertain: target.targetUncertain,
     budgetMs,
   });

@@ -600,12 +600,14 @@ function preservePlain({ dir, commonDir, targetUncertain, options }) {
  * options: budgetMs (time for the whole call, default 15000), maxBytes (copies of files, default 100 MB), cleanArgs (the arguments
  * after `git clean` when the command is a clean: its removal list then decides the dirty state too), commonDirOf (the repository
  * the snapshot is stored in, default dir itself), targetUncertain (the directory of the command is not known: the snapshot is
- * incomplete, and a clean tree writes nothing but is still incomplete).
+ * incomplete, and a clean tree writes nothing but is still incomplete). wholeWorktree (a git command that acts on the whole work tree, such as
+ * reset or checkout, is snapshotted from the top of the work tree that holds dir: copied from dir alone, the changes outside it would be lost
+ * unpreserved while the snapshot reports complete).
  *
  * Returns { dirty, path, stashRef, snapshotComplete, incompleteReasons, deduplicated }. path is null when nothing was written.
  */
 export function preserveDirtyWorktree(dir, options = {}) {
-  const { cleanArgs, commonDirOf, skipIgnoredDirs, targetUncertain = false, ...limits } = options;
+  const { cleanArgs, commonDirOf, skipIgnoredDirs, targetUncertain = false, wholeWorktree = false, ...limits } = options;
   const budgetMs = limits.budgetMs ?? DEFAULT_BUDGET_MS;
   const maxBytes = limits.maxBytes ?? DEFAULT_MAX_BYTES;
   const home = commonDirOf ?? dir;
@@ -622,6 +624,7 @@ export function preserveDirtyWorktree(dir, options = {}) {
     const top = topLevelOf(dir);
     const real = realpathSync(dir);
     if (top !== null && top === real) return preserveGit(shared);
+    if (top !== null && wholeWorktree) return preserveGit({ ...shared, dir: top });
     return preservePlain({ ...shared, dir: real });
   } catch {
     return outcome({ dirty: true, reasons: ['failed'] });
