@@ -8807,7 +8807,6 @@ export async function startTeamV2(
             cwd: worktree?.path ?? leaderCwd,
             leaderCwd,
             resolvedBinaryPath: binary,
-            ...(assignment.role ? { role: assignment.role } : {}),
             ...(process.env.OMC_SANDBOX_MODE ? { sandboxMode: process.env.OMC_SANDBOX_MODE } : {}),
             model: assignment.model,
             reasoningEffort: assignment.reasoningEffort,
@@ -9329,6 +9328,7 @@ export async function startTeamV2(
         }
       } catch (orchErr) {
         await stopTeamCadence(sanitized);
+        await orchestratorByTeam.get(sanitized)?.handle.drainAndStop().catch(() => undefined);
         unregisterTeamOrchestrator(sanitized);
         await rollbackAfterConfig({
           teamName: sanitized,
