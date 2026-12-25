@@ -137,41 +137,118 @@ export async function wakeGateway(
 /** Name prefix of the environment variables that carry command-gateway placeholder values. */
 const OPENCLAW_VAR_PREFIX = "OPENCLAW_VAR_";
 
-/** Shell quoting at `offset` of a command template: plain, inside double quotes, or inside single quotes. */
-function quoteContextAt(template: string, offset: number): "plain" | "double" | "single" {
-  let context: "plain" | "double" | "single" = "plain";
-  for (let i = 0; i < offset; i++) {
-    const c = template[i];
-    if (context === "single") {
-      if (c === "'") context = "plain";
-    } else if (c === "\\") {
-      i++;
-    } else if (context === "double") {
-      if (c === '"') context = "plain";
-    } else if (c === "'") {
-      context = "single";
-    } else if (c === '"') {
-      context = "double";
-    }
-  }
-  return context;
+/** Command words that start a further shell, a remote command or an eval. */
+const NESTED_SHELL_WORDS = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish", "ssh", "eval", "su", "cmd", "powershell", "pwsh"]);
+
+/** Code interpreters: refused only when a code option comes before the placeholder. */
+const CODE_INTERPRETERS = new Set(["python", "python3", "node", "perl", "ruby", "php"]);
+
+/** Code options of those interpreters: -c, -e, -r, clusters such as -pe, and --eval. */
+const CODE_OPTION = /^(?:-[a-z]*[cer][a-z]*|--eval)$/;
+
+/** Quoting at a point of a command template. */
+type ShellQuote = "plain" | "double" | "single";
+
+/** A `$( )`, `( )` or backtick construct that is still open at the scanned point. */
+interface ShellFrame {
+  quote: ShellQuote;
+  segmentStart: number;
+  closer: ")" | "`";
 }
 
 /**
- * Whether `offset` lies where a value would be parsed again by a second shell: inside command substitution or
- * backticks, or after `eval`, `ssh` or `sh -c`.
+ * Scan a command template up to `offset`. Returns the quoting at that point and the text of the command segment it
+ * sits in. Segments end at `;`, `&`, `|`, a newline and parentheses outside quotes. `$( )` and backticks open a
+ * construct with its own quoting and segment, so a value inside them is not judged by the quotes around them.
  */
-function isNestedShellContext(template: string, offset: number): boolean {
-  return /\$\(|`|(?:^|[\s;&|(])(?:eval|ssh)(?=\s|$)|(?:^|[\s;&|(])(?:sh|bash|zsh|dash|ksh)(?=\s)[^;&|]*\s-\w*c/.test(
-    template.slice(0, offset),
-  );
+function scanTemplate(template: string, offset: number): { quote: ShellQuote; segment: string } {
+  const stack: ShellFrame[] = [];
+  let quote: ShellQuote = "plain";
+  let segmentStart = 0;
+  const enter = (closer: ")" | "`", nextStart: number): void => {
+    stack.push({ quote, segmentStart, closer });
+    quote = "plain";
+    segmentStart = nextStart;
+  };
+  for (let i = 0; i < offset; i++) {
+    const c = template[i];
+    if (quote === "single") {
+      if (c === "'") quote = "plain";
+      continue;
+    }
+    if (c === "\\") {
+      i++;
+      continue;
+    }
+    if (c === '"') {
+      quote = quote === "double" ? "plain" : "double";
+      continue;
+    }
+    if (quote === "plain" && c === "'") {
+      quote = "single";
+      continue;
+    }
+    const top = stack[stack.length - 1];
+    if (c === "$" && template[i + 1] === "(") {
+      enter(")", i + 2);
+      i++;
+      continue;
+    }
+    if (c === "`") {
+      if (top?.closer === "`") {
+        stack.pop();
+        quote = top.quote;
+        segmentStart = top.segmentStart;
+      } else {
+        enter("`", i + 1);
+      }
+      continue;
+    }
+    if (quote !== "plain") continue;
+    if (c === "(") {
+      enter(")", i + 1);
+      continue;
+    }
+    if (c === ")" && top?.closer === ")") {
+      stack.pop();
+      quote = top.quote;
+      segmentStart = top.segmentStart;
+      continue;
+    }
+    if (c === ";" || c === "&" || c === "|" || c === "\n" || c === "(" || c === ")") segmentStart = i + 1;
+  }
+  return { quote, segment: template.slice(segmentStart, offset) };
+}
+
+/** Name of a command word: its last path component, without quotes, backslashes and a `.exe` suffix. */
+function commandName(word: string): string {
+  const last = word.split(/[\\/]/).pop() ?? "";
+  return last.replace(/["'\\]/g, "").replace(/\.exe$/i, "").toLowerCase();
+}
+
+/**
+ * The command word that refuses a placeholder after it in the same segment: a nested shell, or an interpreter with a
+ * code option before the placeholder. Returns undefined when the placeholder may be passed as data.
+ */
+function refusingCommand(segment: string): string | undefined {
+  const words = segment.split(/\s+/).filter(Boolean).map(commandName);
+  for (let i = 0; i < words.length; i++) {
+    if (NESTED_SHELL_WORDS.has(words[i])) return words[i];
+    if (CODE_INTERPRETERS.has(words[i]) && words.slice(i + 1).some((w) => CODE_OPTION.test(w))) return words[i];
+  }
+  return undefined;
+}
+
+function refusalMessage(key: string, where: string): string {
+  return `Refused {{${key}}} ${where}: the value would be parsed again by a shell. Read it from the environment instead, as $OPENCLAW_VAR_${key} inside the command (for example sh -c 'printf "%s" "$OPENCLAW_VAR_${key}"').`;
 }
 
 /**
  * Wake a command-type OpenClaw gateway by executing a shell command.
  *
  * The command template supports {{variable}} placeholders. Each value travels in an OPENCLAW_VAR_<name>
- * environment variable and the command references it in quotes. A placeholder inside a nested shell is refused.
+ * environment variable and the command references it in quotes. A placeholder after a nested shell, remote or code
+ * interpreter word in its segment is refused, see refusingCommand.
  */
 export async function wakeCommandGateway(
   gatewayName: string,
@@ -189,11 +266,11 @@ export async function wakeCommandGateway(
       /\{\{(\w+)\}\}/g,
       (match, key: string, offset: number) => {
         if (variables[key] === undefined) return match;
-        if (isNestedShellContext(gatewayConfig.command, offset)) {
-          throw new Error(`{{${key}}} sits in a nested shell (command substitution, backticks, eval, ssh or sh -c); refused`);
-        }
+        const { quote, segment } = scanTemplate(gatewayConfig.command, offset);
+        const refusing = refusingCommand(segment);
+        if (refusing !== undefined) throw new Error(refusalMessage(key, `after "${refusing}" in the same command`));
         const ref = `\${${OPENCLAW_VAR_PREFIX}${key}}`;
-        switch (quoteContextAt(gatewayConfig.command, offset)) {
+        switch (quote) {
           case "double":
             return ref;
           case "single":
