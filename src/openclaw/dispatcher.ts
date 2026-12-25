@@ -84,246 +84,110 @@ export function shellEscapeArg(value: string): string {
   return "'" + value.replace(/'/g, "'\\''") + "'";
 }
 
-/** Quoting context a placeholder can sit in, outermost layer first. */
-type TemplateLayer =
-  | { kind: "sq" }
-  | { kind: "dq" }
-  | { kind: "bt" }
-  | { kind: "cmd"; depth: number };
-
 const PLACEHOLDER = /\{\{(\w+)\}\}/y;
-const WHOLE_WORD_PLACEHOLDER = /'\{\{(\w+)\}\}'(?=\s|$)/y;
+const VALUE_ENV_PREFIX = "OPENCLAW_VALUE_";
+/** Commands that read their arguments a second time as shell code. */
+const SECOND_SHELL = /(?:^|[\s;|&(`/])(?:eval|ssh|(?:ba|z|da|k)?sh\s+(?:-\S+\s+)*-\w*c)(?=\s)/;
 
-/**
- * Escape an already shell-escaped value for the quoting layers around its
- * placeholder, innermost layer first. The body of $( ... ) and of a backquote
- * pair is parsed as a command of its own, so the escaping of double quotes
- * around it does not apply to text inside it.
- */
-function escapeForLayers(text: string, layers: readonly TemplateLayer[]): string {
-  let out = text;
-  let insideSubstitution = false;
-  for (let i = layers.length - 1; i >= 0; i--) {
-    const layer = layers[i];
-    if (layer.kind === "cmd") {
-      insideSubstitution = true;
-    } else if (layer.kind === "sq") {
-      out = out.replace(/'/g, "'\\''");
-    } else if (layer.kind === "dq") {
-      if (!insideSubstitution) out = out.replace(/[\\"$`]/g, "\\$&");
-    } else {
-      const pattern = i > 0 && layers[i - 1].kind === "dq" ? /[\\"$`]/g : /[\\$`]/g;
-      out = out.replace(pattern, "\\$&");
-      insideSubstitution = true;
-    }
-  }
-  return out;
-}
+/** The text before the script argument of `sh -c` and `eval`. That script runs with the same environment. */
+const SCRIPT_ARGUMENT = /(?:^|[\s;|&(`/])(?:eval|(?:ba|z|da|k)?sh\s+(?:-\S+\s+)*-\w*c)\s+$/;
 
-/** Where an inserted value lands: plain code, a comment, or a here-document body. */
-type ValueRegion = "code" | "comment" | "body-quoted" | "body-unquoted";
+/** Quoting around the current position of the template: '...', "...", `...`, $( ... ) and $(( ... )). */
+type TemplateLayer = { kind: "sq" | "dq" | "bt" } | { kind: "cmd" | "arith"; depth: number };
 
 /** A here-document whose body starts after the next newline outside quotes. */
 interface PendingHeredoc {
   delimiter: string;
   stripTabs: boolean;
-  unquoted: boolean;
+  quoted: boolean;
 }
 
-/** Characters that end a here-document delimiter word. */
-const HEREDOC_WORD_END = /[\s;&|<>()]/;
+/** `<<` or `<<-` with its delimiter word. `<<<` is a here-string and does not match. */
+const HEREDOC = /<<(-?)[ \t]*(?:'([^'\n]+)'|"([^"\n]+)"|(\\?)([^\s;&|<>()'"`\\]+))/y;
 
 /**
- * Read the delimiter word of a here-document starting at `start`, just after
- * `<<` or `<<-`. Returns the name with quotes removed, whether any part was
- * quoted, and the index after the word; null when there is no word.
+ * Turn the {{name}} placeholders of a command template into references to
+ * environment variables and return the command with those variables.
+ *
+ * The shell does not read the result of a variable expansion as code, so a
+ * value cannot run as a command wherever its placeholder stands. The scan of
+ * the quotes only decides how to write the reference so that the value arrives
+ * as one argument, without a change. Placeholders without a value, and
+ * placeholders inside $(( ... )), are left as they are.
  */
-function readHeredocWord(
+function expandCommandTemplate(
   template: string,
-  start: number,
-): { name: string; quoted: boolean; end: number } | null {
-  let name = "";
-  let quoted = false;
-  let k = start;
-  while (k < template.length && !HEREDOC_WORD_END.test(template[k])) {
-    const ch = template[k];
-    if (ch === "'" || ch === '"') {
-      const close = template.indexOf(ch, k + 1);
-      if (close === -1) return null;
-      name += template.slice(k + 1, close);
-      quoted = true;
-      k = close + 1;
-    } else if (ch === "\\" && k + 1 < template.length) {
-      name += template[k + 1];
-      quoted = true;
-      k += 2;
-    } else {
-      name += ch;
-      k++;
-    }
-  }
-  return name === "" ? null : { name, quoted, end: k };
-}
-
-/** Adjust a decoded value for the region it is inserted into. */
-function prepareValue(value: string, region: ValueRegion): string {
-  const v = value.replace(/\u0000/g, "");
-  if (region === "code") return v;
-  if (region === "comment") return v.replace(/[\r\n]/g, " ");
-  const flat = v.replace(/\n/g, " ");
-  return region === "body-quoted" ? flat : flat.replace(/[\\$`]/g, "\\$&");
-}
-
-/** Shell-escape a placeholder value for its region and the quoting layers around it. */
-function insertValue(value: string, region: ValueRegion, layers: readonly TemplateLayer[]): string {
-  return escapeForLayers(shellEscapeArg(prepareValue(value, region)), layers);
-}
-
-/** Copy template[from, to) with every set placeholder replaced by its value. */
-function copyWithPlaceholders(
-  template: string,
-  from: number,
-  to: number,
   variables: Record<string, string | undefined>,
-  region: ValueRegion,
-  layers: readonly TemplateLayer[],
-): string {
-  let out = "";
-  let i = from;
-  while (i < to) {
-    PLACEHOLDER.lastIndex = i;
-    const placeholder = PLACEHOLDER.exec(template);
-    if (placeholder) {
-      const value = variables[placeholder[1]];
-      out += value === undefined ? placeholder[0] : insertValue(value, region, layers);
-      i += placeholder[0].length;
-    } else {
-      out += template[i];
-      i++;
-    }
-  }
-  return out;
-}
-
-/**
- * Copy a here-document body that starts at `from`, through its delimiter line.
- * Returns the copied text and the index after the delimiter line.
- */
-function copyHeredocBody(
-  template: string,
-  from: number,
-  doc: PendingHeredoc,
-  variables: Record<string, string | undefined>,
-  layers: readonly TemplateLayer[],
-): { text: string; next: number } {
-  const region: ValueRegion = doc.unquoted ? "body-unquoted" : "body-quoted";
-  let text = "";
-  let i = from;
-  while (i < template.length) {
-    const nl = template.indexOf("\n", i);
-    const end = nl === -1 ? template.length : nl;
-    const next = nl === -1 ? template.length : nl + 1;
-    const line = template.slice(i, end);
-    const newline = nl === -1 ? "" : "\n";
-    if ((doc.stripTabs ? line.replace(/^\t+/, "") : line) === doc.delimiter) {
-      return { text: text + line + newline, next };
-    }
-    text += copyWithPlaceholders(template, i, end, variables, region, layers) + newline;
-    i = next;
-  }
-  return { text, next: template.length };
-}
-
-/**
- * Interpolate {{name}} placeholders into a command template. Each value is
- * escaped for the quoting layers its placeholder sits in, so the template may
- * quote a placeholder in any way and the value stays a literal argument.
- * Placeholders without a value are left as-is.
- */
-function expandCommandTemplate(template: string, variables: Record<string, string | undefined>): string {
+): { command: string; env: Record<string, string> } {
+  const env: Record<string, string> = {};
+  // Text that a second shell reads again (sh -c "... {{name}}", ssh host ...) gets the value quoted once more.
+  const secondShell = SECOND_SHELL.test(template);
   const layers: TemplateLayer[] = [];
   const pending: PendingHeredoc[] = [];
   let out = "";
   let i = 0;
 
+  const valueAt = (index: number): { length: number; text: string; name: string } | null => {
+    PLACEHOLDER.lastIndex = index;
+    const match = PLACEHOLDER.exec(template);
+    const value = match ? variables[match[1]] : undefined;
+    if (!match || value === undefined) return null;
+    return { length: match[0].length, text: value.replace(/\u0000/g, ""), name: `${VALUE_ENV_PREFIX}${match[1]}` };
+  };
+  const reference = (value: { text: string; name: string }): string => {
+    const name = secondShell ? `${value.name}_QUOTED` : value.name;
+    env[name] = secondShell ? shellEscapeArg(value.text) : value.text;
+    return `\${${name}}`;
+  };
+
+  // Copies a here-document body. The shell expands nothing in the body of a quoted delimiter, so there the value itself is written:
+  // without line breaks, and never as a line equal to the delimiter, it cannot end the body.
+  const copyHeredocBody = (doc: PendingHeredoc): void => {
+    while (i < template.length) {
+      const newline = template.indexOf("\n", i);
+      const end = newline === -1 ? template.length : newline;
+      const strip = (line: string): string => (doc.stripTabs ? line.replace(/^\t+/, "") : line);
+      const last = strip(template.slice(i, end)) === doc.delimiter;
+      let line = "";
+      while (i < end) {
+        const value = last ? null : valueAt(i);
+        if (value) {
+          line += doc.quoted ? value.text.replace(/[\r\n]+/g, " ") : reference(value);
+          i += value.length;
+        } else {
+          line += template[i++];
+        }
+      }
+      if (!last && strip(line) === doc.delimiter) line += " ";
+      out += line + (newline === -1 ? "" : "\n");
+      i = end + 1;
+      if (last) return;
+    }
+  };
+  const hasEnd = (doc: PendingHeredoc, from: number): boolean =>
+    template.slice(from).split("\n").slice(1).some((line) => (doc.stripTabs ? line.replace(/^\t+/, "") : line) === doc.delimiter);
+
   while (i < template.length) {
     const c = template[i];
-    const top = layers[layers.length - 1] as TemplateLayer | undefined;
+    const top = layers[layers.length - 1];
+    const inCode = top === undefined || top.kind === "cmd" || top.kind === "bt";
 
-    PLACEHOLDER.lastIndex = i;
-    const placeholder = PLACEHOLDER.exec(template);
-    if (placeholder) {
-      const value = variables[placeholder[1]];
-      out += value === undefined ? placeholder[0] : insertValue(value, "code", layers);
-      i += placeholder[0].length;
+    const value = top?.kind === "arith" ? null : valueAt(i);
+    if (value) {
+      const ref = reference(value);
+      out += top?.kind === "sq" ? `'"${ref}"'` : top?.kind === "dq" ? ref : `"${ref}"`;
+      i += value.length;
       continue;
     }
-
     if (top?.kind === "sq") {
       if (c === "'") layers.pop();
       out += c;
       i++;
       continue;
     }
-
-    // A placeholder that is the whole word, in single quotes, becomes exactly the value.
-    if (c === "'" && layers.every((layer) => layer.kind === "cmd") && (i === 0 || /\s/.test(template[i - 1]))) {
-      WHOLE_WORD_PLACEHOLDER.lastIndex = i;
-      const word = WHOLE_WORD_PLACEHOLDER.exec(template);
-      const value = word ? variables[word[1]] : undefined;
-      if (word && value !== undefined) {
-        out += insertValue(value, "code", layers);
-        i += word[0].length;
-        continue;
-      }
-    }
-
-    // A comment runs to the end of the line and changes no quoting layer. Backquotes
-    // are excluded: the shell finds the closing backquote before it parses comments.
-    if (c === "#" && (top === undefined || top.kind === "cmd") && (i === 0 || /[\s;&|(]/.test(template[i - 1]))) {
-      const nl = template.indexOf("\n", i);
-      const end = nl === -1 ? template.length : nl;
-      out += copyWithPlaceholders(template, i, end, variables, "comment", layers);
-      i = end;
-      continue;
-    }
-
-    // `<<` and `<<-` outside double quotes and comments start a here-document whose
-    // body begins after the next newline. `<<<` is a here-string, not a here-document.
-    if (c === "<" && top?.kind !== "dq" && template.startsWith("<<", i)) {
-      if (template.startsWith("<<<", i)) {
-        out += "<<<";
-        i += 3;
-        continue;
-      }
-      const stripTabs = template[i + 2] === "-";
-      let j = i + (stripTabs ? 3 : 2);
-      while (template[j] === " " || template[j] === "\t") j++;
-      const word = readHeredocWord(template, j);
-      if (word) {
-        pending.push({ delimiter: word.name, stripTabs, unquoted: !word.quoted });
-        out += template.slice(i, word.end);
-        i = word.end;
-        continue;
-      }
-    }
-
-    if (c === "\n" && top?.kind !== "dq") {
-      out += c;
-      i++;
-      for (const doc of pending.splice(0)) {
-        const body = copyHeredocBody(template, i, doc, variables, layers);
-        out += body.text;
-        i = body.next;
-      }
-      continue;
-    }
-
     if (c === "\\") {
-      // Outside single quotes a backslash escapes the next character.
-      PLACEHOLDER.lastIndex = i + 1;
-      if (PLACEHOLDER.exec(template)) {
-        out += c;
+      // A backslash in front of a placeholder is dropped: it would escape the quote of the reference.
+      if (valueAt(i + 1)) {
         i++;
       } else {
         out += template.slice(i, i + 2);
@@ -331,35 +195,67 @@ function expandCommandTemplate(template: string, variables: Record<string, strin
       }
       continue;
     }
-
+    if (inCode && top?.kind !== "bt" && c === "#" && (i === 0 || /[\s;&|()]/.test(template[i - 1]))) {
+      const newline = template.indexOf("\n", i);
+      const end = newline === -1 ? template.length : newline;
+      out += template.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (inCode && c === "<" && template[i - 1] !== "<") {
+      HEREDOC.lastIndex = i;
+      const match = HEREDOC.exec(template);
+      const doc = match && {
+        delimiter: match[2] ?? match[3] ?? match[5],
+        stripTabs: match[1] === "-",
+        quoted: match[5] === undefined || match[4] !== "",
+      };
+      if (match && doc && hasEnd(doc, i)) {
+        pending.push(doc);
+        out += match[0];
+        i += match[0].length;
+        continue;
+      }
+    }
+    if (inCode && c === "\n" && pending.length > 0) {
+      out += c;
+      i++;
+      for (const doc of pending.splice(0)) copyHeredocBody(doc);
+      continue;
+    }
     if (c === "$" && template[i + 1] === "(") {
-      layers.push({ kind: "cmd", depth: 1 });
-      out += "$(";
-      i += 2;
+      const arith = template[i + 2] === "(";
+      layers.push(arith ? { kind: "arith", depth: 2 } : { kind: "cmd", depth: 1 });
+      out += arith ? "$((" : "$(";
+      i += arith ? 3 : 2;
       continue;
     }
 
-    if (top?.kind === "dq") {
-      if (c === '"') layers.pop();
-      else if (c === "`") layers.push({ kind: "bt" });
-    } else if (top?.kind === "bt") {
-      if (c === "`") layers.pop();
-      else if (c === "'") layers.push({ kind: "sq" });
-      else if (c === '"') layers.push({ kind: "dq" });
-    } else if (c === "'") {
-      layers.push({ kind: "sq" });
-    } else if (c === '"') {
-      layers.push({ kind: "dq" });
+    if (c === '"' && top?.kind !== "arith") {
+      if (top?.kind === "dq") layers.pop();
+      else layers.push({ kind: "dq" });
     } else if (c === "`") {
-      layers.push({ kind: "bt" });
-    } else if (top?.kind === "cmd") {
+      if (top?.kind === "bt") layers.pop();
+      else layers.push({ kind: "bt" });
+    } else if (c === "'" && inCode) {
+      const close = template.indexOf("'", i + 1);
+      if (close !== -1 && SCRIPT_ARGUMENT.test(out.slice(-200))) {
+        // The single-quoted script of sh -c or eval expands the references itself.
+        const script = expandCommandTemplate(template.slice(i + 1, close), variables);
+        Object.assign(env, script.env);
+        out += `'${script.command}'`;
+        i = close + 1;
+        continue;
+      }
+      layers.push({ kind: "sq" });
+    } else if (top?.kind === "cmd" || top?.kind === "arith") {
       if (c === "(") top.depth++;
       else if (c === ")" && --top.depth === 0) layers.pop();
     }
     out += c;
     i++;
   }
-  return out;
+  return { command: out, env };
 }
 
 /**
@@ -415,9 +311,8 @@ export async function wakeGateway(
 /**
  * Wake a command-type OpenClaw gateway by executing a shell command.
  *
- * The command template supports {{variable}} placeholders. Each variable
- * value is escaped for the quoting context its placeholder sits in before
- * interpolation to prevent injection.
+ * The command template supports {{variable}} placeholders. Each value reaches
+ * the shell in an environment variable, so it cannot run as a command.
  */
 export async function wakeCommandGateway(
   gatewayName: string,
@@ -430,7 +325,7 @@ export async function wakeCommandGateway(
     const { promisify } = await import("util");
     const execFileAsync = promisify(execFile);
 
-    const command = expandCommandTemplate(gatewayConfig.command, variables);
+    const { command, env: valueEnv } = expandCommandTemplate(gatewayConfig.command, variables);
 
     const timeout = gatewayConfig.timeout ?? DEFAULT_TIMEOUT_MS;
 
@@ -440,6 +335,7 @@ export async function wakeCommandGateway(
       timeout,
       env: {
         ...process.env,
+        ...valueEnv,
         ...(payloadJson ? { OPENCLAW_PAYLOAD_JSON: payloadJson } : {}),
         ...(variables.signalRouteKey ? { OPENCLAW_SIGNAL_ROUTE_KEY: variables.signalRouteKey } : {}),
         ...(variables.signalPhase ? { OPENCLAW_SIGNAL_PHASE: variables.signalPhase } : {}),
