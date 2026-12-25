@@ -34,7 +34,7 @@ function checkTexts(values) {
   }
 }
 
-/** The label of one criterion: the string itself, or the `what` of the `{what}` form the compaction hook sends. */
+/** The label of one criterion: the string itself, or the `what` of the `{what}` form. */
 function criterionText(value) {
   return isRecord(value) && 'what' in value ? value.what : value;
 }

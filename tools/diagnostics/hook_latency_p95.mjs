@@ -36,15 +36,13 @@
 //                 rows are judged against --process-max-ms only: no limit set (or an empty OMC_HOOK_PROCESS_MAX_MS) gives flag
 //                 NO_PROCESS_LIMIT (no verdict against the per-hook limit), a limit with fewer than 30 samples gives
 //                 TOO_FEW_SAMPLES, otherwise OVER above the limit. They are not part of the TOTAL row (see below).
-//   kind model    compaction.jsonl in the log dir, rows with event compact, field duration_ms = the compaction module including its
-//                 Jev model calls: shown, but not compared with the limits and not part of the total (a model wait has its own budget)
 //   shadow.jsonl durationMs is the wait for a model answer, so it is not read at all.
 // Rotated logs (name-YYYYMMDD-HHMMSS.jsonl, or name-YYYYMMDD-HHMMSS-<pid>.jsonl) are read too; files not modified inside the window are
 // skipped.
 //
 // Output: TSV on stdout: hook, source, kind, n, p50_ms, p95_ms, max_ms, flag. Percentiles use the nearest-rank method. A partial hook
 // gets OVER when its p95 is above --hook-max-ms and otherwise LOWER_BOUND_ONLY (the measured part is a lower bound, so it can never
-// show that the hook meets the limit); a model hook gets n/a.
+// show that the hook meets the limit).
 // The TOTAL row is the plain sum of the per-hook p95 over the measured hooks of kind whole and partial outside hook-timing.jsonl
 // (hook logic time; the hook-timing.jsonl rows are whole-process times on another scale and are not in it; with the logs above this
 // is the shell checks of the enforcer alone). It is NOT a p95 of a tool
@@ -67,7 +65,6 @@ const MIN_SAMPLES = 30; // a limit verdict needs at least this many samples per 
 
 export const SOURCES = [
   { hook: 'PreToolUse:pre-tool-enforcer', file: 'checks', dir: 'shell', field: 'durationMs', match: (r) => r.point === 'shell-check', kind: 'partial' },
-  { hook: 'PreCompact:jev-compaction', file: 'compaction', field: 'duration_ms', match: (r) => r.event === 'compact', kind: 'model' },
 ];
 // hook-timing.jsonl has no fixed hook: one group per value of the row field `hook` (see mapTimingGroups).
 const TIMING = { file: 'hook-timing', field: 'ms', group: 'hook', kind: 'whole' };
@@ -225,10 +222,9 @@ export async function measure({ dir, shellDir = null, extraDirs = [], days, hook
     const v = out.get(s.hook).sort((a, b) => a - b);
     const p95 = percentile(v, 0.95);
     let flag = '';
-    if (s.kind === 'model') flag = 'n/a';
-    else if (p95 !== null) flag = p95 > hookMax ? 'OVER' : s.kind === 'partial' ? 'LOWER_BOUND_ONLY' : '';
+    if (p95 !== null) flag = p95 > hookMax ? 'OVER' : s.kind === 'partial' ? 'LOWER_BOUND_ONLY' : '';
     rows.push({ hook: s.hook, source: `${s.file}.jsonl:${s.field}`, kind: s.kind, n: v.length, p50: percentile(v, 0.5), p95, max: v.length ? v[v.length - 1] : null, flag });
-    if (s.kind !== 'model' && p95 !== null) { total = (total ?? 0) + p95; counted.add(s.hook); }
+    if (p95 !== null) { total = (total ?? 0) + p95; counted.add(s.hook); }
   }
   const known = new Set(SOURCES.map((s) => s.hook));
   for (const g of timing) {
@@ -245,7 +241,7 @@ export async function measure({ dir, shellDir = null, extraDirs = [], days, hook
     known.add(e.name);
     rows.push({ hook: e.name, source: '-', kind: 'none', n: 0, p50: null, p95: null, max: null, flag: '' });
   }
-  const listed = new Set(rows.filter((r) => r.kind !== 'model' && r.kind !== 'sum').map((r) => r.hook.replace(/ \(process\)$/, ''))).size;
+  const listed = new Set(rows.filter((r) => r.kind !== 'sum').map((r) => r.hook.replace(/ \(process\)$/, ''))).size;
   const measured = counted.size;
   const coverage = hooksJson.length ? `${measured} of ${listed} listed hooks` : `${measured} measured hooks, coverage unknown without --hooks-json`;
   rows.push({ hook: 'TOTAL', source: `sum of per-hook p95 over the measured subset, not a call p95 and not a bound; ${coverage}`, kind: 'sum', n: null, p50: null, p95: total, max: null, flag: total === null ? '' : total > totalMax ? 'OVER' : 'PARTIAL_COVERAGE' });

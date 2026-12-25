@@ -210,6 +210,14 @@
       "class": "internal"
     },
     {
+      "name": "OMC_CHANNEL_MEDIA",
+      "class": "public"
+    },
+    {
+      "name": "OMC_CHANNEL_MESSAGE_TOOL",
+      "class": "public"
+    },
+    {
       "name": "OMC_CHANNEL_SOURCES",
       "class": "public"
     },
@@ -1118,6 +1126,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_MEMORY_MODE",
+      "class": "public"
+    },
+    {
       "name": "OMC_MEMORY_SCOPE",
       "class": "public"
     },
@@ -1315,6 +1327,10 @@
     },
     {
       "name": "OMC_OBSERVER_MAX_AGE_MS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_OBSERVER_MAX_CALLS",
       "class": "public"
     },
     {
@@ -1723,6 +1739,10 @@
     },
     {
       "name": "OMC_REVIEW_ROUNDS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_ROOM_EVENTS",
       "class": "internal"
     },
     {

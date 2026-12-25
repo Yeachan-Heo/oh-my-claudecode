@@ -3,9 +3,12 @@
  * process reads the switch). The actions are in notifications/channel-actions.ts.
  */
 
-import type { HttpClient } from '../notifications/channel-transports.js';
+import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { defaultChannelHttp, type HttpClient } from '../notifications/channel-transports.js';
 import { runChannelAction, type ChannelActionName, type ChannelActionRequest } from '../notifications/channel-actions.js';
+import { getNotificationConfig } from '../notifications/config.js';
 import type { NotificationConfig } from '../notifications/types.js';
+import { registerChannelTool } from './channel-server.js';
 import type { ChannelToolDefinition } from './channel-sources.js';
 
 const ACTIONS: readonly ChannelActionName[] = ['send', 'react', 'upload-file', 'send-rich'];
@@ -43,6 +46,12 @@ export function messageChannelTool(deps: MessageChannelDeps): ChannelToolDefinit
     },
     handler: async (args) => runChannelAction(parseRequest(args), { config: deps.config(), http: deps.http }),
   };
+}
+
+/** Registers message_channel on a channel server when OMC_CHANNEL_MESSAGE_TOOL=1. The channel server entry calls this. */
+export function registerMessageChannelTool(server: Server, env: NodeJS.ProcessEnv = process.env): void {
+  if (env.OMC_CHANNEL_MESSAGE_TOOL !== '1') return;
+  registerChannelTool(server, messageChannelTool({ config: () => getNotificationConfig(), http: defaultChannelHttp }));
 }
 
 function parseRequest(args: Record<string, unknown>): ChannelActionRequest {

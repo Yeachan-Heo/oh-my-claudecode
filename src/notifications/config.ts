@@ -9,6 +9,7 @@ import { readFileSync, existsSync } from "fs";
 import { join } from "path";
 import { getClaudeConfigDir } from "../utils/config-dir.js";
 import { parseReplyRoutes } from "./inbound-router.js";
+import { markRoomRoutes, parseRooms } from "./room-events.js";
 import { parseXReplyConfig } from "./x-poll.js";
 import { isAdapterActivated, platformAdapters } from "./platforms/registry.js";
 import type {
@@ -1105,12 +1106,22 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
     replyRaw?.authorizedSlackUserIds,
   );
 
-  // Routes are read only with OMC_REPLY_ROUTES=1. A route that fails validation turns the routes off and logs why; the
-  // rest of the reply configuration still starts.
+  // Routes are read only with OMC_REPLY_ROUTES=1. A route or a room that fails validation turns the routes off and logs
+  // why; the rest of the reply configuration still starts. Rooms are read only while OMC_ROOM_EVENTS=1; without the switch
+  // every route keeps its own visible replies.
   let routes: ReturnType<typeof parseReplyRoutes> = [];
+  let rooms: string[] = [];
   if (process.env.OMC_REPLY_ROUTES === "1") {
     try {
-      routes = parseReplyRoutes(replyRaw?.routes);
+      const parsed = parseReplyRoutes(replyRaw?.routes);
+      if (process.env.OMC_ROOM_EVENTS === "1") {
+        const listened = getReplyListenerPlatformConfig(notifConfig);
+        rooms = parseRooms(replyRaw?.rooms, parsed, {
+          discordChannelId: listened.discordChannelId,
+          slackChannelId: listened.slackChannelId,
+        });
+      }
+      routes = markRoomRoutes(parsed, rooms);
     } catch (error) {
       console.warn(`[notifications] Chat routes disabled: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -1143,7 +1154,9 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
           : replyRaw?.includePrefix !== false,
     authorizedDiscordUserIds,
     authorizedSlackUserIds,
+    mediaMaxMb: parsePositiveInt(replyRaw?.mediaMaxMb),
     routes,
+    rooms,
     x,
   };
 }

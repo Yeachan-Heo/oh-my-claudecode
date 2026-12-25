@@ -15,11 +15,12 @@ import { haConnection, haRest } from '../integrations/homeassistant.js';
 import { sendTeamsMessage } from '../integrations/msgraph/teams.js';
 import { validateWorkingDirectory } from '../lib/worktree-paths.js';
 import { resolveToolFile } from '../tools/tool-output.js';
+import { isOffRecordEgress } from '../../scripts/lib/off-record-gate.mjs';
 import type { HttpClient, HttpResponse } from './channel-transports.js';
 import { slackEscape } from './channel-transports.js';
 import { sendTelegramDocument } from './dispatcher.js';
 import { isAdapterActivated, platformAdapter } from './platforms/registry.js';
-import { redactTokens } from './redact.js';
+import { redactReplyTokens, redactTokens } from './redact.js';
 import type { NotificationConfig, NotificationPayload } from './types.js';
 
 export type ChannelActionName = 'send' | 'react' | 'upload-file' | 'send-rich';
@@ -83,7 +84,17 @@ interface ConfiguredChat {
 }
 
 /** Runs one action. Errors are thrown with a message that carries no token. */
-export async function runChannelAction(request: ChannelActionRequest, deps: ChannelActionDeps): Promise<string> {
+export async function runChannelAction(input: ChannelActionRequest, deps: ChannelActionDeps): Promise<string> {
+  // Every action sends to a chat (a reaction and a file upload included), so the off-record switch refuses all of them.
+  if (isOffRecordEgress({ sessionId: process.env.CLAUDE_CODE_SESSION_ID })) {
+    throw new Error('This session is off-record: nothing is sent to a chat.');
+  }
+  // Text the model writes is masked as reply text is in notifications, before it leaves the process.
+  const request: ChannelActionRequest = {
+    ...input,
+    ...(input.message !== undefined ? { message: redactReplyTokens(input.message) } : {}),
+    ...(input.title !== undefined ? { title: redactReplyTokens(input.title) } : {}),
+  };
   if (request.channel === 'homeassistant') {
     if (request.chat_id !== undefined || request.target !== undefined) throw new Error('homeassistant takes no chat_id or target');
     return homeassistantNotify(request, deps.http);
@@ -255,10 +266,10 @@ async function telegramAction(request: ChannelActionRequest, http: HttpClient, c
     case 'upload-file': {
       // sendTelegramDocument checks the Bot API limit and the token format, and redacts the token from its errors.
       const file = projectFile(request.media);
-      const name = request.filename ?? file.name;
+      const name = redactReplyTokens(request.filename ?? file.name);
       const result = await sendTelegramDocument(
         { enabled: true, botToken: chat.token, chatId: chat.chat },
-        { filePath: file.filePath, fileName: name, caption: request.message },
+        { filePath: file.filePath, fileName: name, caption: request.message, replyTo: request.replyTo },
       );
       if (!result.success) throw new Error(`telegram upload failed: ${result.error ?? 'unknown error'}`);
       return `uploaded ${name}`;
@@ -320,7 +331,7 @@ async function discordAction(request: ChannelActionRequest, http: HttpClient, ch
     case 'upload-file': {
       const file = projectFile(request.media, UPLOAD_LIMIT_BYTES);
       const bytes = readFileSync(file.filePath);
-      const name = (request.filename ?? file.name).replace(/["\r\n]/g, '_');
+      const name = (redactReplyTokens(request.filename ?? file.name)).replace(/["\r\n]/g, '_');
       const boundary = `omc${randomBytes(16).toString('hex')}`;
       const payload = JSON.stringify({
         content: request.message ?? '',
@@ -410,7 +421,7 @@ async function slackAction(request: ChannelActionRequest, http: HttpClient, chat
       // Three steps: a transfer URL for the file, the bytes to that URL, then the share into the channel.
       const file = projectFile(request.media, UPLOAD_LIMIT_BYTES);
       const bytes = readFileSync(file.filePath);
-      const name = request.filename ?? file.name;
+      const name = redactReplyTokens(request.filename ?? file.name);
       const ticket = await slackApi(http, chat.token, 'files.getUploadURLExternal', { filename: name, length: bytes.length }, true);
       if (!ticket.upload_url || !ticket.file_id) throw new Error('slack files.getUploadURLExternal: no upload URL');
       const sent = await http({
@@ -423,6 +434,8 @@ async function slackAction(request: ChannelActionRequest, http: HttpClient, chat
       await slackApi(http, chat.token, 'files.completeUploadExternal', {
         files: [{ id: ticket.file_id, title: request.title ?? name }],
         channel_id: chat.chat,
+        ...(request.message ? { initial_comment: slackEscape(requireText(request.message, TEXT_LIMIT['slack-bot'])) } : {}),
+        ...(request.replyTo !== undefined ? { thread_ts: request.replyTo } : {}),
       });
       return `uploaded ${name}`;
     }
