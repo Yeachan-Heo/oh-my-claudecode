@@ -63,6 +63,9 @@ const NO_DIR = Symbol('no directory yet');
 let activeJudge = null;
 let emitted = 0;
 let skipped = 0;
+// The content judge (contentWrites) is the one judge with a home directory. It follows a cd to ~, and it judges a word that find -exec or xargs
+// gives a writer and that it cannot place as a write. The other judges keep the lists of b9a72328ed.
+const isContentJudge = () => activeJudge.home !== undefined;
 
 // A finding as the walk returns it: null when the walk passes over it (it is one of the earlier findings), else the finding itself.
 function take(finding) {
@@ -102,7 +105,7 @@ function changeDir(name, args) {
   let i = 0;
   while (i < args.length && args[i].startsWith('-') && args[i] !== '-') if (args[i++] === '--') break;
   const target = args[i];
-  if (activeJudge.home !== undefined && (target === '~' || target?.startsWith('~/')) && !/[\u0000*?[{]/.test(target)) { scanCwd = absoluteDir(activeJudge.home + target.slice(1)); return; } // only the content judge follows a home directory, and only a plain path: a NUL or a pattern leaves the directory unknown
+  if (isContentJudge() && (target === '~' || target?.startsWith('~/')) && !/[\u0000*?[{]/.test(target)) { scanCwd = absoluteDir(activeJudge.home + target.slice(1)); return; } // only the content judge follows a home directory, and only a plain path: a NUL or a pattern leaves the directory unknown
   if (target === undefined || target === '-' || target.includes('\u0000') || /^[~+-]/.test(target)) scanCwd = null; // HOME, OLDPWD, a variable, a substitution, the stack of pushd
   else if (target === '') return;
   else if (isAbsolutePath(target)) scanCwd = absoluteDir(target);
@@ -824,10 +827,8 @@ function writeCommand(name, args, fed, depth) {
     }
     const followLinks = args.some((a) => a === '-L' || a === '-H');
     const start = starts.map((d) => judged('feed', d, followLinks, true, false)).find(Boolean) ?? null;
-    // A start the judge cannot place stands in for {} too: an -exec writes where it lands, judged by the kind of that writer.
-    const unplacedStart = starts.find((d) => activeJudge.locate(d, followLinks, true, scanCwd) === null);
-    const execPlaces = activeJudge.namesEntries ? [null] : [start, unplacedStart].filter((p) => p !== null && p !== undefined);
-    if (execPlaces.length === 0) execPlaces.push(null);
+    // The content judge only: a start it cannot place stands in for {} too, since an -exec writes where it lands and is judged by the kind of that writer.
+    const unplacedStart = isContentJudge() ? starts.find((d) => activeJudge.locate(d, followLinks, true, scanCwd) === null) : undefined;
     for (let k = i; k < args.length; k++) {
       const a = args[k];
       // The claim judge names no start directory: -delete and -exec act on the entries the walk finds, which it cannot name.
@@ -838,9 +839,12 @@ function writeCommand(name, args, fed, depth) {
         while (end < args.length && args[end] !== ';' && args[end] !== '+') end++;
         // The claim judge leaves out the words that hold {} (each entry the walk finds, which it cannot name) and keeps the others; the other judges put the start directory in place of {}.
         const words = args.slice(k + 1, end);
-        for (const place of execPlaces) {
+        // The content judge also puts an unplaced start in place of {} and keeps every word, so the writer that the -exec gives that path is judged.
+        const lists = [activeJudge.namesEntries ? words.filter((x) => !x.includes('{}')) : words.map((x) => (start ? x.split('{}').join(start) : x))];
+        if (unplacedStart !== undefined) lists.push(words.map((x) => x.split('{}').join(unplacedStart)));
+        for (const list of lists) {
           const also = [];
-          const inner = unwrapCommand(activeJudge.namesEntries ? words.filter((x) => !x.includes('{}')) : words.map((x) => (place ? x.split('{}').join(place) : x)), new Set(), WRITE_WRAPPERS, also);
+          const inner = unwrapCommand(list, new Set(), WRITE_WRAPPERS, also);
           const found = inner && (writeCommand(inner.name, inner.args, [], depth) ?? writeAlso(also, depth));
           if (found) return found.unread ? found : { what: `find -exec ${inner.name}`, path: found.path };
         }
@@ -1058,10 +1062,9 @@ function scanTokens(tokens, heredocs, depth) {
       if (t.parts.length === 1 && t.parts[0].kind === 'lit' && WRITE_OPENERS.has(text)) afterPipe = false; // a group or a condition after a pipe starts a list of its own, where time is the keyword again
       if (baseName(text) === 'find') isFind = true;
       if (!(isFind && FIND_REFERENCE.test(words[words.length - 2] ?? ''))) { // the file after find -newer is only compared with
-        if (words.length > 1 && WRITE_FEEDERS.has(baseName(words[0]))) { // the arguments of a feeder are read from the directory in force
-          wordDev ??= feedIn(text);
-          if (activeJudge.locate(text, true, true, scanCwd) === null) wordUnknown ??= text; // a word the judge cannot place: judged as a write where xargs or find -exec sends it
-        } else wordDev ??= lexicalIn(text);
+        const feeder = words.length > 1 && WRITE_FEEDERS.has(baseName(words[0])); // the arguments of a feeder are read from the directory in force
+        wordDev ??= feeder ? feedIn(text) : lexicalIn(text);
+        if (feeder && isContentJudge() && activeJudge.locate(text, true, true, scanCwd) === null) wordUnknown ??= text; // the content judge: a word it cannot place is judged as a write where xargs sends it
       }
       continue;
     }
