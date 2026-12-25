@@ -6,6 +6,7 @@ import process from 'node:process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
+import { mkdirSync as makeDir, readdirSync as listDir } from 'node:fs';
 import { preserveDirtyWorktree, prunePreserved, unquoteGitPath } from '../../scripts/lib/preserve-worktree.mjs';
 
 const created = [];
@@ -240,6 +241,88 @@ describe('preserveDirtyWorktree', () => {
     expect(readFileSync(join(result.path, 'plain', 'a.txt'), 'utf8')).toBe('kept\n');
     expect(result.snapshotComplete).toBe(true);
   });
+});
+
+describe('the snapshot of a git clean', () => {
+  // The files a clean with these arguments removes, as git clean -n names them; a listed directory stands for its files.
+  // The listing never carries --no-dry-run, so git clean -n only lists.
+  function cleanListing(repo, args) {
+    const files = [];
+    for (const line of git(repo, ['clean', '-n', ...args]).split('\n')) {
+      if (!line.startsWith('Would remove ')) continue;
+      const path = line.slice('Would remove '.length);
+      if (path.endsWith('/')) files.push(...filesUnder(repo, path.slice(0, -1)));
+      else files.push(path);
+    }
+    return files.sort();
+  }
+
+  function filesUnder(root, rel = '') {
+    const out = [];
+    const walk = (name) => {
+      for (const entry of listDir(join(root, name), { withFileTypes: true })) {
+        const path = name === '' ? entry.name : `${name}/${entry.name}`;
+        if (entry.isDirectory()) walk(path);
+        else out.push(path);
+      }
+    };
+    walk(rel);
+    return out;
+  }
+
+  function copiedFiles(result) {
+    return filesUnder(join(result.path, 'untracked')).sort();
+  }
+
+  function makeTree() {
+    const repo = makeRepo();
+    writeFileSync(join(repo, '.gitignore'), 'ignored.tmp\n');
+    git(repo, ['add', '.gitignore']);
+    git(repo, ['commit', '-q', '-m', 'ignore']);
+    writeFileSync(join(repo, 'ignored.tmp'), 'ignored\n');
+    writeFileSync(join(repo, 'victim.txt'), 'victim\n');
+    writeFileSync(join(repo, 'a.log'), 'log\n');
+    makeDir(join(repo, 'sub'));
+    writeFileSync(join(repo, 'sub', 's.txt'), 's\n');
+    return repo;
+  }
+
+  it('copies exactly the files that git clean -n lists for -fdx, ignored ones included', () => {
+    const repo = makeTree();
+    const result = preserveDirtyWorktree(repo, { commonDirOf: repo, cleanArgs: ['-fdx'] });
+    expect(result.dirty).toBe(true);
+    expect(result.snapshotComplete).toBe(true);
+    expect(copiedFiles(result)).toEqual(cleanListing(repo, ['-fdx']));
+    expect(copiedFiles(result)).toContain('ignored.tmp');
+  });
+
+  it('copies exactly the files that git clean -n lists for -fd -e *.log, leaving out the excluded log', () => {
+    const repo = makeTree();
+    const result = preserveDirtyWorktree(repo, { commonDirOf: repo, cleanArgs: ['-fd', '-e', '*.log'] });
+    expect(result.snapshotComplete).toBe(true);
+    expect(copiedFiles(result)).toEqual(cleanListing(repo, ['-fd', '-e', '*.log']));
+    expect(copiedFiles(result)).toEqual(['sub/s.txt', 'victim.txt']);
+  });
+
+  it('copies exactly the files that git clean -n lists for -fd -- sub', () => {
+    const repo = makeTree();
+    const result = preserveDirtyWorktree(repo, { commonDirOf: repo, cleanArgs: ['-fd', '--', 'sub'] });
+    expect(result.snapshotComplete).toBe(true);
+    expect(copiedFiles(result)).toEqual(cleanListing(repo, ['-fd', '--', 'sub']));
+    expect(copiedFiles(result)).toEqual(['sub/s.txt']);
+  });
+
+  for (const args of [['-fd', '-e'], ['-fd', '--exclude']]) {
+    it(`fails the snapshot and keeps every file for ${args.join(' ')} without a pattern`, () => {
+      const repo = makeTree();
+      const result = preserveDirtyWorktree(repo, { commonDirOf: repo, cleanArgs: args });
+      expect(result.dirty).toBe(true);
+      expect(result.snapshotComplete).toBe(false);
+      expect(result.incompleteReasons).toEqual(['failed']);
+      expect(result.path).toBeNull();
+      expect(readFileSync(join(repo, 'victim.txt'), 'utf8')).toBe('victim\n');
+    });
+  }
 });
 
 describe('unquoteGitPath', () => {
