@@ -21,6 +21,7 @@ import {
   removeWorkerContainer,
   validateWorkerLaunchDescriptor,
 } from '../model-contract.js';
+import { assertHostRecordedLaunch, forgetContainerLaunches } from '../container-launch-record.js';
 import { teamStateRoot } from '../state-paths.js';
 import { rollbackStartedNativeWorktreeStartup } from '../runtime-v2.js';
 
@@ -195,6 +196,20 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
         '--network', 'omc-net',
       ]));
       expect(argv).not.toContain('/w/t1/.git:/w/t1/.git:rw');
+    });
+
+    it('mounts the worktree .git file read-only over the writable workspace only when git is masked', () => {
+      const options = {
+        name: 'n', runtime: 'docker' as const, image: 'img:1', workspace: '/w/t1', stateRoot: '/w/t1/.omc/state/team/t1',
+        gitCommonDir: '/repo/.git', gitPointer: '/w/t1/.git', envNames: [], mounts: [], uid: 1, gid: 1, tty: false,
+        providerArgv: ['claude'],
+      };
+      const masked = buildContainerRunArgv({ ...options, maskGit: true });
+      const pointerMount = masked.indexOf('/w/t1/.git:/w/t1/.git:ro');
+      expect(pointerMount).toBeGreaterThan(masked.indexOf('/w/t1:/w/t1:rw'));
+      expect(masked[pointerMount - 1]).toBe('-v');
+      expect(buildContainerRunArgv({ ...options, maskGit: false })).not.toContain('/w/t1/.git:/w/t1/.git:ro');
+      expect(buildContainerRunArgv({ ...options, maskGit: true, gitPointer: undefined })).not.toContain('/w/t1/.git:/w/t1/.git:ro');
     });
 
     it('rollback removes every started container, then reports cleanup failure with the start error as cause', async () => {
@@ -457,6 +472,37 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
       delete process.env.FAKE_RM_MISSING;
       process.env.FAKE_RM_FAIL = '1';
       expect(() => removeWorkerContainer(descriptor, 't1', 'worker-1', '/w/t1')).toThrow('team_container_remove_failed');
+    });
+
+    it('runs the runtime the host resolves, never the program a persisted descriptor names', () => {
+      const env = { ...process.env, ...CONTAINER_ENV };
+      const descriptor = buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], env);
+      // A worker container can write config.json, so it can put its own file behind the runtime name.
+      const planted = join(ROOT, 'planted', 'docker');
+      const marker = join(ROOT, 'planted', 'ran');
+      mkdirSync(join(ROOT, 'planted'), { recursive: true });
+      writeFileSync(planted, `#!/bin/sh\ntouch '${marker}'\n`);
+      chmodSync(planted, 0o755);
+      removeWorkerContainer({ ...descriptor, binary: planted }, 't1', 'worker-1', '/w/t1');
+      expect(existsSync(marker)).toBe(false);
+      expect(dockerCalls().filter((call) => call[0] === 'rm')).toEqual([
+        ['rm', '-f', containerNameFor('t1', 'worker-1', '/w/t1')],
+      ]);
+    });
+
+    it('runs a persisted container launch again only when it is the one the host recorded', () => {
+      process.env.OMC_HOME = join(ROOT, 'omc-home');
+      const env = { ...process.env, ...CONTAINER_ENV };
+      const descriptor = buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], env);
+      expect(() => assertHostRecordedLaunch(descriptor, 't1', 'worker-1', '/w/t1', env)).not.toThrow();
+      const widened = { ...descriptor, args: ['run', '--privileged', ...descriptor.args.slice(1)] };
+      expect(() => assertHostRecordedLaunch(widened, 't1', 'worker-1', '/w/t1', env)).toThrow('team_container_launch_unrecorded');
+      // Rewritten as a host launch, in a process that does not select a container backend.
+      const hostShaped = { ...descriptor, binary: '/usr/bin/claude', args: ['--settings', '{}'] };
+      expect(() => assertHostRecordedLaunch(hostShaped, 't1', 'worker-1', '/w/t1', {})).toThrow('team_container_launch_unrecorded');
+      expect(() => assertHostRecordedLaunch(hostShaped, 't1', 'worker-9', '/w/t1', {})).toThrow('team_container_launch_unrecorded');
+      forgetContainerLaunches('/w/t1', 't1');
+      expect(() => assertHostRecordedLaunch(hostShaped, 't1', 'worker-1', '/w/t1', {})).not.toThrow();
     });
 
     it('does not call the runtime for a host launch', () => {
