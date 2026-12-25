@@ -995,7 +995,7 @@ describe('run-provider-advisor script contract', () => {
       const openhandsCalls = JSON.parse(readFileSync(openhandsCapture, 'utf8')) as SpawnCall[];
       expect(openhandsCalls[openhandsCalls.length - 1]).toMatchObject({
         command: 'openhands',
-        args: ['--headless', '--json', '--exit-without-confirmation', '--override-with-envs', '-t', prompt],
+        args: ['--headless', '--json', '--exit-without-confirmation', '--override-with-envs', `--task=${prompt}`],
         options: { shell: false },
       });
     } finally {
@@ -2358,10 +2358,10 @@ describe('scripts/lib/provider-args.mjs', () => {
     expect(buildProviderArgs('opencode', '---\nrole')).toEqual(['run', '--', '---\nrole']);
     expect(buildProviderArgs('blackbox', 'p')).toEqual(['--yolo', '--prompt=p']);
     expect(buildProviderArgs('openhands', 'p')).toEqual([
-      '--headless', '--json', '--exit-without-confirmation', '-t', 'p',
+      '--headless', '--json', '--exit-without-confirmation', '--task=p',
     ]);
     expect(buildProviderArgs('openhands', 'p', { overrideWithEnvs: true })).toEqual([
-      '--headless', '--json', '--exit-without-confirmation', '--override-with-envs', '-t', 'p',
+      '--headless', '--json', '--exit-without-confirmation', '--override-with-envs', '--task=p',
     ]);
   });
 
@@ -2485,7 +2485,7 @@ describe('omc ask opencode, blackbox and openhands', () => {
 
       expect(result.status, result.stderr).toBe(0);
       const argv = readFileSync(argvPath, 'utf8').split('\n').filter(Boolean);
-      expect(argv).toEqual(['--headless', '--json', '--exit-without-confirmation', '--override-with-envs', '-t', 'ping']);
+      expect(argv).toEqual(['--headless', '--json', '--exit-without-confirmation', '--override-with-envs', '--task=ping']);
       const artifactPath = result.stdout.trim().split('\n').pop() ?? '';
       expect(readFileSync(artifactPath, 'utf8')).toContain('```text\nGOTOWE-42\n```');
     } finally {
@@ -2714,7 +2714,7 @@ describe('omc ask opencode, blackbox and openhands', () => {
     }
   });
 
-  it('passes a role prompt that starts with --- to openhands as the -t value', () => {
+  it('passes a role prompt that starts with --- to openhands attached to --task', () => {
     const wd = mkdtempSync(join(tmpdir(), 'omc-ask-openhands-role-'));
     try {
       mkdirSync(join(wd, '.openhands'), { recursive: true });
@@ -2729,8 +2729,9 @@ describe('omc ask opencode, blackbox and openhands', () => {
 
       expect(result.status, result.stderr).toBe(0);
       const argv = readFileSync(argvPath, 'utf8').split('\n').filter(Boolean);
-      expect(argv.slice(0, 4)).toEqual(['--headless', '--json', '--exit-without-confirmation', '-t']);
-      expect(argv[4].startsWith('---')).toBe(true);
+      expect(argv.slice(0, 3)).toEqual(['--headless', '--json', '--exit-without-confirmation']);
+      // A separate `---` value would be an argparse error; attached to `--task=` it is the task text.
+      expect(argv[3]).toBe('--task=---');
     } finally {
       rmSync(wd, { recursive: true, force: true });
     }

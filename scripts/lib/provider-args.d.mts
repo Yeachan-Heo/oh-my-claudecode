@@ -21,4 +21,6 @@ export function shouldPipePromptViaStdin(provider: string, prompt: unknown): boo
 export function buildProviderEnv(provider: string, env?: Record<string, string | undefined>): Record<string, string | undefined>;
 export function resolveCopilotModel(env?: Readonly<Record<string, string | undefined>>): string | undefined;
 
+export function openhandsSettingsPath(env: Readonly<Record<string, string | undefined>>, home: string): string;
+
 export function extractOpenhandsAnswer(stdout: string | undefined): string | undefined;

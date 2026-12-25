@@ -12,7 +12,7 @@ hardenWindowsExeSearch();
 const PROVIDERS = {
   opencode: ['run'],
   blackbox: ['--yolo', '--prompt'],
-  openhands: ['--headless', '--json', '--exit-without-confirmation', '--override-with-envs', '-t'],
+  openhands: ['--headless', '--json', '--exit-without-confirmation', '--override-with-envs', '--task'],
 };
 
 function run(binary, args) {
