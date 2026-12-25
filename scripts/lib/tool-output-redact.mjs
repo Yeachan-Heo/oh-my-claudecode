@@ -76,12 +76,20 @@ export function maskedLineWriteRefusal(toolName, toolInput) {
     for (const written of text.split('\n')) {
       const line = withoutCr(written);
       const compared = comparable(line);
-      if (compared && forms.has(compared)) {
+      if (compared && maskedFormOf(compared, forms)) {
         return `[REDACT] Refused: the new text repeats the line "${line.slice(0, 200)}" of ${toolInput.file_path.slice(0, 300)} in masked form, and the file holds the real value on that line. Writing it would overwrite the value. Keep that line as it is: change only the other lines, with Edit (an old_string without the masked line), or write back the real value from its source.`;
       }
     }
   }
   return null;
+}
+
+// A line that is a masked form of a file line, or starts with one and then a space, a `;` or a `,` (`DB_PASSWORD=*** # db`).
+function maskedFormOf(line, forms) {
+  for (const form of forms) {
+    if (line === form || (line.startsWith(form) && /^[\s;,]/.test(line.slice(form.length)))) return true;
+  }
+  return false;
 }
 
 const SEGMENT_CHARS = 64 * 1024;

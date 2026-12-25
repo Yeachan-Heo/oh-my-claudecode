@@ -546,49 +546,121 @@ export function derivedFormSource(form) {
   return `${derivedFormLeft(form)}${body}${NAME_END}`;
 }
 
-// The narrow profile: credential shapes that are certain by their form. Unlike maskSecrets it has no long-string rule, no rule for
-// field names in other languages, no keyword assignment rule and no rule for names that are not environment names. No rule matches
-// across a line end, so a text cut after a line end masks the same as the whole text (the tool-result masker scans long results in parts).
-// The credential name of the literal rules (any case), a password name (its quoted value is masked from six characters with a digit or a
-// special character), the separator of a spaced `=` or of a colon, and the characters that count as a digit or a special character there
-// (ASCII punctuation; `_`, `"` and `'` are not one). A literal that looks like a secret: 12 characters or more of letters and digits, with
-// both, and a word end after it. Inside quotes or after a colon a hyphen belongs to the literal too.
-const LITERAL_NAME_WORD = String.raw`(?<![A-Za-z0-9_])[A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|CREDENTIALS?)`;
-
-const LITERAL_SEPARATOR = String.raw`(?:[ \t]+=[ \t]*|[ \t]*=[ \t]+|[ \t]*:[ \t]*)`;
 const DIGIT_OR_SPECIAL = String.raw`[0-9!#-&(-/:-@\[-^\x60{-~]`;
-// A UUID, a 40 or 64 character hex digest (git, sha256) or a `sha256-` integrity value is no secret literal; the literal rules read a value
-// only after this check.
-const NOT_UUID_OR_HASH = String.raw`(?![0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}(?![A-Za-z0-9-])|(?:[0-9A-Fa-f]{40}|[0-9A-Fa-f]{64})(?![A-Za-z0-9])|sha(?:1|224|256|384|512)-)`;
-// A type name ending in a common type word and then `,` or `;` (`credentials: S3Credentials,`, `apiKey: Base64Encoder,`) is code, not a secret.
-// The rules are case-insensitive, so the test is on the suffix words, not on the capitals.
-const LITERAL_SECRET = String.raw`${NOT_UUID_OR_HASH}(?![A-Za-z0-9]*(?:Credentials?|Token|Stream|Encoder|Decoder|Options|Config|Provider|Client|Manager|Service|Handler|Builder|Parser|Factory|Store)["']?[,;])(?=[A-Za-z0-9]*[0-9])(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{12,}(?=["']?(?:[\s,;)}\]]|$))`;
-const LITERAL_SECRET_HYPHEN = String.raw`${NOT_UUID_OR_HASH}(?![A-Za-z0-9]*(?:Credentials?|Token|Stream|Encoder|Decoder|Options|Config|Provider|Client|Manager|Service|Handler|Builder|Parser|Factory|Store)["']?[,;])(?=(?:[A-Za-z0-9]-*){12})(?=[A-Za-z0-9-]*[0-9])(?=[A-Za-z0-9-]*[A-Za-z])[A-Za-z0-9-]+(?=["']?(?:[\s,;)}\]]|$))`;
-// A quoted password value, read by a scan: a name that holds PASSWORD, PASSWD or PWD (any case, not inside a longer word), `=` or `:`
-// (spaces allowed), then a quote. The value runs to the closing quote of the same kind on the same line; an escaped quote is one
-// character. It is masked from six characters with a digit or a special character, and not when it starts with `$`. One pass over the
-// line, so a long value costs no stack and no backtracking.
 const DIGIT_OR_SPECIAL_CHAR = new RegExp(DIGIT_OR_SPECIAL);
-function quotedPasswordParts(source) {
-  const parts = [];
-  const name = /(?<![A-Za-z0-9_])[A-Za-z0-9_]*(?:PASSWORD|PASSWD|PWD)[ \t]*[=:][ \t]*(["'])/gi;
-  for (let m = name.exec(source); m; m = name.exec(source)) {
-    const quote = m[1];
-    const start = m.index + m[0].length;
-    let units = 0;
-    let special = false;
-    let close = -1;
-    let i = start;
-    while (i < source.length) {
-      const c = source[i];
-      if (c === quote) { close = i; break; }
-      if (c === '\r' || c === '\n') break;
-      if (DIGIT_OR_SPECIAL_CHAR.test(c)) special = true;
-      i += c === '\\' && source[i + 1] === quote ? 2 : 1;
-      units += 1;
+// An assignment name holds a credential word (any case). A name in capitals with `=` and no space is masked after the line start, a space,
+// a tab or a `;`; any other name is masked with a colon or a spaced `=`, and only when its value looks like a secret. A quoted password
+// name is masked with a quoted value of six characters with a digit or a special character.
+const CREDENTIAL_WORD = /KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|CREDENTIALS?/i;
+const UPPER_CREDENTIAL_WORD = /KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL/;
+const PASSWORD_NAME = /PASSWORD|PASSWD|PWD/i;
+const COUNTER_NAME = /_(?:TOKENS|LIMIT|COUNT|GATE|TTL|TIMEOUT)$/;
+const NON_SECRET_KEY_NAME = /^(?:cache|primary|idempotency|sort|partition|foreign|row|shard)_?key$/i;
+// A UUID, a 40 or 64 character hex digest, or a `sha256-` style integrity value.
+const UUID_OR_HASH_VALUE = /^(?:[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}|[0-9A-Fa-f]{40}|[0-9A-Fa-f]{64}|sha(?:1|224|256|384|512)-\S*)$/;
+// A type name in PascalCase without digits (`Credentials`, `Store`).
+const TYPE_NAME_VALUE = /^(?:[A-Z][a-z]+)+$/;
+// A literal that looks like a secret: 12 characters or more of letters, digits and hyphens, with a digit and a letter.
+const LITERAL_VALUE = /^(?=[A-Za-z0-9-]*[0-9])(?=[A-Za-z0-9-]*[A-Za-z])[A-Za-z0-9-]{12,}$/;
+// A reference in brackets, backticks or braces is read within this many characters, on its line.
+const REFERENCE_CHARS = 256;
+
+// The one place that decides whether a value stays as it is. Kept: a reference ($X, ${X}, process.env.X, {expr}, <placeholder>, `...`);
+// a counter (a number at a *_TOKENS, *_LIMIT, *_COUNT, *_GATE, *_TTL or *_TIMEOUT name, or any number under six digits); a PascalCase
+// type name without digits and quotes; a UUID or hash at a name that is not a secret; a value with `cache` at a `key` or `cache_key`
+// name. An upper-case name masks any other value. Any other name masks a value that looks like a secret; a quoted password of six
+// characters with a digit or a special character is masked too.
+function keepsValue(name, value, kind, quoted, upper) {
+  if (kind === 'ref' || value === '' || value.startsWith('$') || value.startsWith('process.env.')) return true;
+  if (/^\d+$/.test(value) && (COUNTER_NAME.test(name) || value.length < 6)) return true;
+  if (!quoted && TYPE_NAME_VALUE.test(value)) return true;
+  if (UUID_OR_HASH_VALUE.test(value)) return !upper || NON_SECRET_KEY_NAME.test(name);
+  if ((name === 'key' || name === 'cache_key') && value.includes('cache')) return true;
+  // A value under six characters stays, as in the head (`KEY=VALUE`, `=1.`, `...`), except at a *TOKENS name, whose non-numeric value is masked.
+  if (upper) return value.length < 6 && !/TOKENS/.test(name);
+  if (quoted && PASSWORD_NAME.test(name)) return !(value.length >= 6 && DIGIT_OR_SPECIAL_CHAR.test(value));
+  return !LITERAL_VALUE.test(value);
+}
+
+// The end of a quoted value that starts at `from` and closes with `quote` on the same line (escaped: the closing quote is `\"`), or -1.
+// A scan that reaches the end of its line without a close is remembered: a later start before that point has no close either, so it is
+// not scanned again (a line of many unclosed quotes costs one scan).
+function closingQuote(source, from, quote, escaped, dead) {
+  const key = escaped ? `\\${quote}` : quote;
+  const stop = dead.get(key);
+  if (stop !== undefined && from < stop) return -1;
+  let k = from;
+  while (k < source.length && source[k] !== '\n' && source[k] !== '\r') {
+    if (escaped ? source[k] === '\\' && source[k + 1] === quote : source[k] === quote) return k;
+    k += source[k] === '\\' && source[k + 1] !== '\n' && source[k + 1] !== '\r' ? 2 : 1;
+  }
+  dead.set(key, k);
+  return -1;
+}
+
+// The end of the non-space run that starts at `from`. The starts come in order, so a run that is already scanned is not scanned again.
+function wordEnd(source, from, cache) {
+  if (from < cache.end) return cache.end;
+  let end = from;
+  while (end < source.length && !/\s/.test(source[end])) end += 1;
+  cache.end = end;
+  return end;
+}
+
+// The value that starts at `start`: a quoted string (a `\"` pair too), a reference that closes on its line, or the word up to a space
+// with a trailing `;` or `,` left out. `from` and `to` are the masked range of the value.
+function readAssignedValue(source, start, dead, cache) {
+  const first = source[start];
+  if (first === '"' || first === "'") {
+    const close = closingQuote(source, start + 1, first, false, dead);
+    if (close >= 0) return { kind: 'quoted', value: source.slice(start + 1, close), from: start + 1, to: close };
+  } else if (first === '\\' && (source[start + 1] === '"' || source[start + 1] === "'")) {
+    const close = closingQuote(source, start + 2, source[start + 1], true, dead);
+    if (close >= 0) return { kind: 'quoted', value: source.slice(start + 2, close), from: start + 2, to: close };
+  }
+  const closer = first === '<' ? '>' : first === '{' ? '}' : first === '`' ? '`' : '';
+  if (closer) {
+    const stop = Math.min(source.length, start + REFERENCE_CHARS);
+    for (let k = start + 1; k < stop && source[k] !== '\n' && source[k] !== '\r'; k += 1) {
+      if (source[k] === closer) return { kind: 'ref', value: source.slice(start, k + 1), from: start, to: k + 1 };
     }
-    if (close >= 0 && source[start] !== '$' && units >= 6 && special) parts.push([start, close, '***']);
-    name.lastIndex = close >= 0 ? close + 1 : start;
+  }
+  let to = wordEnd(source, start, cache);
+  while (to > start && (source[to - 1] === ';' || source[to - 1] === ',')) to -= 1;
+  return { kind: to > start ? 'bare' : 'empty', value: source.slice(start, to), from: start, to };
+}
+
+// The credential assignments of a line: a credential name, `=` or `:`, then a value (readAssignedValue). A name in capitals with `=` and
+// no space is read after a line start, a space, a tab or a `;`. Each separator is looked at once, and the name is the word run before it.
+function credentialAssignmentParts(source) {
+  const parts = [];
+  const dead = new Map();
+  const cache = { end: -1 };
+  for (let i = 0; i < source.length; i += 1) {
+    const sep = source[i];
+    if (sep !== '=' && sep !== ':') continue;
+    let nameEnd = i;
+    while (nameEnd > 0 && (source[nameEnd - 1] === ' ' || source[nameEnd - 1] === '\t')) nameEnd -= 1;
+    let nameStart = nameEnd;
+    while (nameStart > 0 && /[A-Za-z0-9_]/.test(source[nameStart - 1])) nameStart -= 1;
+    if (nameStart === nameEnd) continue;
+    const name = source.slice(nameStart, nameEnd);
+    if (!CREDENTIAL_WORD.test(name)) continue;
+    const spaceBefore = nameEnd < i;
+    let p = i + 1;
+    while (source[p] === ' ' || source[p] === '\t') p += 1;
+    const spaceAfter = p > i + 1;
+    const first = source[p];
+    const quoteNext = first === '"' || first === "'" || (first === '\\' && (source[p + 1] === '"' || source[p + 1] === "'"));
+    const boundary = nameStart === 0 || /[\s;]/.test(source[nameStart - 1]);
+    const upper = sep === '=' && !spaceBefore && !spaceAfter && boundary && /^[A-Z0-9_]+$/.test(name)
+      && (UPPER_CREDENTIAL_WORD.test(name) || /_(?:PASS|PWD)$/.test(name));
+    const literal = !upper && (sep === ':' || spaceBefore || spaceAfter);
+    const passwordQuoted = !upper && !literal && PASSWORD_NAME.test(name) && quoteNext;
+    if (!upper && !literal && !passwordQuoted) continue;
+    const value = readAssignedValue(source, p, dead, cache);
+    if (keepsValue(name, value.value, value.kind, value.kind === 'quoted', upper)) continue;
+    parts.push([value.from, value.to, '***']);
   }
   return parts;
 }
@@ -613,20 +685,7 @@ const HIGH_CONFIDENCE_RULES = [
   // An environment assignment: the name is upper case and holds one of the credential words; the value is the rest of the line.
   // The keyword is found by a lookahead first: a name without one is read once, and a run with many keywords is not read again from each.
   [/^(?=[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL))([A-Z0-9_]*=)[^\r\n]*/gm],
-  // The same assignment after a space, a tab or a `;` too (`export API_KEY_PROD=...`, `FOO=1; DB_PASSWORD=...`), in capitals only: a name
-  // in another case (`apiKey=`, `key={...}`) is left. Only the value is masked: its first word, or a quoted string of at least 6 characters.
-  // A number, a `<placeholder>` or a `{expression}` is left, and so are the names of a token count, a token limit, a key count and KEYWORD_*
-  // (`MAX_TOKENS=4096`, `OMC_KEYWORD_QUESTION_GATE=1`). `_PASS=` and `_PWD=` count here; a bare PASS (`PASS=0`) is code.
-  [/(?<![^\s;])(?=[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)|[A-Z0-9_]*_(?:PASS|PWD)=)(?![A-Z0-9_]*_TOKENS=)(?!(?:TOKEN_LIMIT|KEY_COUNT)=)(?![A-Z0-9_]*KEYWORD_[A-Z0-9_]*=)([A-Z0-9_]+=)(?!["']?\$)(?![ \t]*(?:""|'')?(?:[;\r\n]|$))(?:(["'])(?=[^"'\r\n]{6})[^"'\r\n]*\2|(?![0-9]+(?=[\s;,)}\]"']|$))(?![<{])[^\s;"']{6,})/g],
-  // Any other case of the name, a colon, or `=` with a space around it: only a literal that looks like a secret is masked, inside its quotes
-  // when it has them. A password name also masks a quoted value of at least 6 characters with a digit or a special character, spaces and
-  // escaped quotes included. A value that starts with `$` stays. `password: string`, `token = getToken()` and `password = input.password`
-  // keep their value.
-  [new RegExp(String.raw`(${LITERAL_NAME_WORD}${LITERAL_SEPARATOR}["']?)${LITERAL_SECRET}`, 'gi')],
-  [new RegExp(String.raw`(${LITERAL_NAME_WORD}(?:[ \t]*:[ \t]*|[ \t]+=[ \t]*|[ \t]*=[ \t]+)["'])${LITERAL_SECRET_HYPHEN}`, 'gi')],
-  // A lower-case hyphenated cache key after a colon (`key: ubuntu-22-node-20-cache`) is not a secret.
-  [new RegExp(String.raw`(${LITERAL_NAME_WORD}[ \t]*:[ \t]*)(?![a-z0-9]+(?:-[a-z0-9]+)+(?=["']?(?:[\s,;)}\]]|$)))${LITERAL_SECRET_HYPHEN}`, 'gi')],
-  [quotedPasswordParts],
+  [credentialAssignmentParts],
 ];
 
 /**
