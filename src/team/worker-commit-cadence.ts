@@ -118,6 +118,8 @@ function assertSafeWorkerName(workerName: string): void {
 function buildHookCommand(workerName: string): string {
   assertSafeWorkerName(workerName);
   // Single-line POSIX sh command (no newlines — settings.json is a flat string).
+  // `git add -A` takes no pathspec on purpose: the hook runs from the agent's cwd, and `-- .` would
+  // stage only that subdirectory. The `:(top)` reset below removes the harness overlay from the index.
   // The sentinel must be tested with one dot (`..hook-paused` never matches). It is tested
   // under the worktree root, because the hook runs from the agent's cwd, which may be a
   // subdirectory, while the pause writes the sentinel to the root.
@@ -126,7 +128,7 @@ function buildHookCommand(workerName: string): string {
     `rebase_dir=$(git rev-parse --git-path rebase-merge 2>/dev/null || printf %s .git/rebase-merge); ` +
     `merge_head=$(git rev-parse --git-path MERGE_HEAD 2>/dev/null || printf %s .git/MERGE_HEAD); ` +
     `if [ -d "$rebase_dir" ] || [ -f "$merge_head" ] || [ -e "$top/${SENTINEL_FILENAME}" ]; then exit 0; fi; ` +
-    `git add -A -- . && git reset -q -- ":(top)AGENTS.md" ":(top).claude/settings.local.json" && (git diff --cached --quiet || git commit -m "${AUTO_COMMIT_MARKER}${workerName} at $(date -Iseconds)")'`
+    `git add -A && git reset -q -- ":(top)AGENTS.md" ":(top).claude/settings.local.json" && (git diff --cached --quiet || git commit -m "${AUTO_COMMIT_MARKER}${workerName} at $(date -Iseconds)")'`
   );
 }
 

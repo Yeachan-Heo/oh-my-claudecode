@@ -109,4 +109,26 @@ describe('worker auto-commit hook: harness overlay files stay out of worker comm
       .filter(Boolean);
     expect(committed).toEqual(['src/app.ts']);
   }, 30_000);
+
+  it('stages changes outside the cwd subdirectory when the hook runs from a subdirectory', async () => {
+    await installPostToolUseHook(wt, 'worker-1');
+    const command = autoCommitCommand();
+
+    mkdirSync(join(wt, 'pkg', 'a'), { recursive: true });
+    mkdirSync(join(wt, 'pkg', 'b'), { recursive: true });
+    writeFileSync(join(wt, 'pkg', 'a', 'a.ts'), 'export const a = 1;\n');
+    writeFileSync(join(wt, 'pkg', 'b', 'b.ts'), 'export const b = 1;\n');
+    writeFileSync(join(wt, 'root.ts'), 'export const root = 1;\n');
+    writeFileSync(join(wt, 'AGENTS.md'), '# worker overlay\n');
+
+    execFileSync('sh', ['-c', command], { cwd: join(wt, 'pkg', 'a'), stdio: 'pipe' });
+
+    const committed = git(['show', '--name-only', '--format=', 'HEAD'])
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean);
+    expect(committed.sort()).toEqual(['pkg/a/a.ts', 'pkg/b/b.ts', 'root.ts']);
+    expect(committed).not.toContain('AGENTS.md');
+    expect(committed.some((p) => p.endsWith('settings.local.json'))).toBe(false);
+  }, 30_000);
 });
