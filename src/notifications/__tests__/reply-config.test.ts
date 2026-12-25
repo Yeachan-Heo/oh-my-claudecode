@@ -455,6 +455,35 @@ describe("reply config", () => {
     expect(readOff()?.x).toBeUndefined();
   });
 
+  it("reads rooms only while OMC_ROOM_EVENTS=1, and marks the route of a room message_tool", async () => {
+    delete process.env.OMC_ROOM_EVENTS;
+    process.env.OMC_REPLY_ROUTES = "1";
+    const notifications = {
+      enabled: true,
+      events: {
+        "ask-user-question": {
+          telegram: { enabled: true, botToken: "tg-token", chatId: "tg-chat" },
+        },
+      },
+      reply: {
+        enabled: true,
+        routes: [{ platform: "telegram", chat: "-100", target: { pane: "%7" }, allowFrom: ["42"] }],
+        rooms: ["telegram:-100"],
+      },
+    };
+    mockConfigFile({ notifications });
+    const { getReplyConfig } = await import("../config.js");
+    expect(getReplyConfig()?.rooms).toEqual([]);
+    expect(getReplyConfig()?.routes?.[0].visibleReplies).toBe("auto");
+
+    process.env.OMC_ROOM_EVENTS = "1";
+    vi.resetModules();
+    mockConfigFile({ notifications });
+    const { getReplyConfig: readOn } = await import("../config.js");
+    expect(readOn()?.rooms).toEqual(["telegram:-100"]);
+    expect(readOn()?.routes?.[0].visibleReplies).toBe("message_tool");
+  });
+
   it("warns when reply.x is enabled without a chat bot, and returns no reply config", async () => {
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
     mockConfigFile({

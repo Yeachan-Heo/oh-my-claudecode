@@ -1,5 +1,5 @@
 /**
- * Secret masking for text the Jev compaction point sends or keeps: private keys, URL credentials,
+ * Secret masking for text the Jev points send or keep: private keys, URL credentials,
  * Authorization and Cookie headers, bearer tokens, password flags, common token prefixes,
  * `*KEY=`-style assignments and long mixed letter-digit strings.
  *
@@ -16,8 +16,7 @@
  * up to its closing quote, and decoded, before it is classified.
  * scripts/lib/shell-checks.mjs keeps a copy of these rules.
  *
- * No imports and no Node APIs: the Claude Code hooks module hooks/jev-compaction.mjs imports this
- * file too, and a hooks module may import only plain files of its plugin.
+ * No imports and no Node APIs.
  */
 export function maskSecrets(text, { keepGitHashes = false } = {}) {
   // The private key blocks run first (a pair value holding a key block is masked as a block), then the split rule reads what they
@@ -511,7 +510,7 @@ export { maskSplitValues, SPLIT_BREAK };
 // The spellings of a path with a drive letter that name one place: "C:/x" as Windows writes it, "/c/x" as Git Bash
 // writes it and "/mnt/c/x" under WSL. The input is a path normalized as the path mask normalizes it (single slashes, none
 // at the end). A bare drive ("C:", "/c", "/mnt/c") has the same three spellings and names the whole drive. Shared by the path
-// mask (scripts/lib/jev-private-paths.mjs) and the private path check of hooks/jev-compaction.mjs. The path mask ignores an
+// mask (scripts/lib/jev-private-paths.mjs). The path mask ignores an
 // entry shorter than three characters before it is expanded, so a bare drive entry ("C:") is ignored there; the compaction
 // hook keeps it.
 export function driveForms(form) {

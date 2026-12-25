@@ -38,7 +38,6 @@ function runHook(script: string, input: Record<string, unknown>, env: Record<str
       DISABLE_OMC: '',
       OMC_SKIP_HOOKS: '',
       OMC_CONTEXT_DEDUP: '',
-      OMC_JEV_COMPACT_HOST_ATTACHMENTS: '',
       OMC_SESSION_ID: '',
       CLAUDE_PLUGIN_ROOT: '',
       HOME: home,
@@ -125,15 +124,6 @@ describe('keyword-detector context dedup', () => {
   it('always injects the block when the switch is unset', () => {
     const transcript = writeTranscript('unset.jsonl', attachment(block));
     const { out } = runHook(KEYWORD_SCRIPT, wikiInput(transcript));
-    expect(out.hookSpecificOutput?.additionalContext).toBe(block);
-  });
-
-  it('keeps injecting while OMC_JEV_COMPACT_HOST_ATTACHMENTS=1 even with the switch on', () => {
-    const transcript = writeTranscript('jev.jsonl', attachment(block));
-    const { out } = runHook(KEYWORD_SCRIPT, wikiInput(transcript), {
-      OMC_CONTEXT_DEDUP: '1',
-      OMC_JEV_COMPACT_HOST_ATTACHMENTS: '1',
-    });
     expect(out.hookSpecificOutput?.additionalContext).toBe(block);
   });
 

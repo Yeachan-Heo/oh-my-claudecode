@@ -6,6 +6,7 @@ import {
   approvePairing,
   issuePairingCode,
   PAIRING_CODE_LENGTH,
+  PAIRING_MAX_PENDING,
   requestPairing,
   type PairingPaths,
 } from "../../platforms/pairing.js";
@@ -160,6 +161,13 @@ describe("pairing limits and adapters", () => {
 
     expect(approvePairing("fake-chat", issued.code, paths, 60 * 60 * 1000 + 1).ok).toBe(false);
     expect(existsSync(paths.allowFile)).toBe(false);
+  });
+
+  it("keeps at most PAIRING_MAX_PENDING pending codes", () => {
+    for (let i = 0; i < 101; i++) issuePairingCode("fake-chat", `sender-${i}`, paths, i);
+
+    const pending = JSON.parse(readFileSync(paths.pendingFile, "utf-8")) as { codes: Record<string, unknown> };
+    expect(Object.keys(pending.codes)).toHaveLength(PAIRING_MAX_PENDING);
   });
 
   it("refuses a pending entry without a sender id and writes no allow file", () => {

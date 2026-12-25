@@ -13,10 +13,12 @@ import { join, dirname, basename, resolve, relative, isAbsolute } from 'path';
 import { homedir } from 'os';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'url';
-import { getClaudeConfigDir, getUpdateCheckCachePath } from './lib/config-dir.mjs';
+import { getClaudeConfigDir, getOmcConfigDir, getUpdateCheckCachePath } from './lib/config-dir.mjs';
 import { emitUpdateTelemetry, flushUpdateTelemetry } from './lib/update-telemetry.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { commitDeliveredStartBlocks, fitStartBlocks } from './lib/start-blocks.mjs';
+// onboarding: checklist for the first startup (opt-in OMC_ONBOARDING=1)
+import { loadOnboardingBlock } from './lib/onboarding.mjs';
 import { markMediaJobsDelivered } from './lib/media-jobs.mjs';
 import { isToolGroupEnabled } from './lib/tool-groups.mjs';
 // model-overlay: block for the session model (opt-in OMC_MODEL_OVERLAY=1)
@@ -65,6 +67,11 @@ import {
 import { childEnv } from './lib/windows-search.mjs';
 import { shouldRegisterSkillCuratorSession, shouldSpawnSkillCuratorChild } from './lib/skill-curator-spawn.mjs';
 import { autoMemoryDir, projectMemoryRootOf, readSummary } from './lib/auto-memory-store.mjs';
+import { startObserverInBackground } from './lib/observer-launch.mjs';
+import { observationIndexLines, INDEX_ROWS } from './lib/observation-index.mjs';
+import { clearBridgeContext } from './lib/memory-bridge.mjs';
+import { closeEvents, eventsDbPath, observationRows, observationsOn, openEvents, unmarkSessionEnded } from './lib/observation-store.mjs';
+import { explicitMode, resolveMode } from './lib/memory-modes.mjs';
 import { SEMANTIC_INDEX_BUILD_FLAG, startSemanticIndexBuild } from './lib/semantic-index-start.mjs';
 import { spendAlertMessage } from './lib/spend-alert.mjs';
 import { batchDeliver } from './lib/batch-deliver.mjs';
@@ -1204,6 +1211,7 @@ function selectSessionStartSections(messages, isStable = null) {
     /\[RALPH LOOP RESTORED\]/,
     /\[PROJECT MEMORY\]/,
     /\[AUTO MEMORY\]/,
+    /\[OBSERVATION INDEX\]/,
     /\[SESSION AUDIT\]/,
     /\[NOTEPAD - Priority Context\]/,
     /<repo-map>/,
@@ -1880,21 +1888,6 @@ async function checkHudInstallation(retryCount = 0) {
 }
 
 /**
- * Jev compaction bookkeeping (scripts/lib/jev-compaction-state.mjs). Loaded only when OMC_JEV
- * mentions the opt-in point `compaction`; any failure leaves session start unchanged.
- * Returns {context?, systemMessage?}.
- */
-async function jevCompactionAfterSessionStart(data, logDirOf, omcRoot) {
-  if (!(process.env.OMC_JEV || '').includes('compaction')) return {};
-  try {
-    const { afterSessionStart } = await import(pathToFileURL(join(__dirname, 'lib', 'jev-compaction-state.mjs')).href);
-    return afterSessionStart(data, { logDir: process.env.OMC_JEV_LOG_DIR || logDirOf(), writers: contextText ?? undefined, omcRoot }) || {};
-  } catch {
-    return {};
-  }
-}
-
-/**
  * Deprecation notice for OMC_AGENT_PREFLIGHT_CONTEXT_THRESHOLD. The setting was retired with
  * the agent-spawn preflight context gate and has no effect. Printed once per session here.
  * Returns the notice text or null when the variable is unset or blank.
@@ -2079,18 +2072,21 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
       refreshOffNotice = resolved === null ? null : repoMapRefreshOffNotice(runtimeBase, resolved);
     } catch { /* best-effort: the refresh never breaks SessionStart */ }
   }
-  const [wiki, summary, autoMemory, tree, repoMap] = await Promise.all([
+  const [wiki, summary, autoMemory, tree, repoMap, observations] = await Promise.all([
     settledStep(runAbsorbedStep('wiki', { data })),
     projectMemoryModules ? projectMemorySummaryMessage(directory, projectMemoryModules) : null,
     autoMemoryMessage(directory),
     treeEnabled ? settledStep(workspaceTreeBlock(directory, projectMemoryModules)) : null,
     repoMapEnabled ? settledStep(runAbsorbedStep('repo-map', { directory, budgetTokens: repoMapStartTokens() })) : null,
+    observationIndexMessage(omcRoot, directory),
   ]);
   const wikiMessage = wiki && envelopeText ? envelopeText.untrustedEnvelopeAround(wiki, 'file-content') : wiki;
   if (wikiMessage && envelopeText) indivisibleMessages.add(wikiMessage);
   if (autoMemory && envelopeText) indivisibleMessages.add(autoMemory);
+  const observationMessage = observations && envelopeText ? envelopeText.untrustedEnvelopeAround(observations, 'file-content') : observations;
+  if (observationMessage && envelopeText) indivisibleMessages.add(observationMessage);
   const quota = quotaHorizonNote({ omcRoot, sessionId });
-  return { advisories: [wikiMessage, summary, autoMemory, quota?.text, escalation, ...(await runs), changeWindowAdvisory(directory), referencesMessage(directory)].filter(Boolean), tree, autoMemory, quota, repoMap, refreshOffNotice };
+  return { advisories: [wikiMessage, summary, autoMemory, observationMessage, quota?.text, escalation, ...(await runs), changeWindowAdvisory(directory), referencesMessage(directory)].filter(Boolean), tree, autoMemory, quota, repoMap, refreshOffNotice };
 }
 
 // npm root -g runs synchronously in the hook process: it gets at most the time left of the hook's own budget.
@@ -2154,6 +2150,46 @@ async function workspaceTreeBlock(directory, projectMemoryModules) {
 
 function settledStep(step) {
   return step.catch(() => null);
+}
+
+// The observation index (OMC_OBSERVATIONS=1): the newest observations of the project. Null without the switch, the store or rows.
+async function observationIndexMessage(omcRoot, directory) {
+  if (!observationsOn(process.env)) return null;
+  // The store opens inside the guard: a damaged or foreign events database leaves out the index, never the start context.
+  let db = null;
+  try {
+    db = openEvents(omcRoot, { create: false });
+    if (!db) return null;
+    const rows = observationRows(db, INDEX_ROWS);
+    if (rows.length === 0) return null;
+    const mode = explicitMode(await resolveMode({ cwd: directory, env: process.env }));
+    return observationIndexLines(rows, { maxBytes: 2000, reference: eventsDbPath(omcRoot), mode: mode?.id ?? null });
+  } catch {
+    return null;
+  } finally {
+    closeEvents(db);
+  }
+}
+
+// Observation state of a session at SessionStart (OMC_OBSERVATIONS=1 only). After a compaction the host drops the index block that the
+// memory bridge added, so the bridge adds it again on the next memory call. A resumed session is live again: its end marker is removed,
+// so the observer does not close it early.
+function observationSessionStart(omcRoot, source, sessionId) {
+  if (!observationsOn(process.env) || !sessionId) return;
+  if (source === 'compact') {
+    clearBridgeContext({ omcRoot, sessionId });
+    return;
+  }
+  if (source !== 'resume') return;
+  let db = null;
+  try {
+    db = openEvents(omcRoot, { create: false });
+    if (db) unmarkSessionEnded(db, sessionId);
+  } catch {
+    // Without the removal the observer treats the session as ended and processes its partial batch: session start goes on.
+  } finally {
+    closeEvents(db);
+  }
 }
 
 // Summary of the autonomous memory (OMC_AUTO_MEMORY=1): the file that the background rebuild wrote for this project. It is a
@@ -2326,16 +2362,20 @@ async function main() {
       if (readDedupEnabled() && noWorkspaceSessionId && ['compact', 'clear', 'resume', 'fork'].includes(data.source)) {
         await clearReadDedupSession(rawDirectory, noWorkspaceSessionId);
       }
-      // Jev compaction needs no workspace: a session outside a repository compacts too.
-      const compaction = await jevCompactionAfterSessionStart(data, () => join(unscopedOmcRoot, 'state', 'jev'), unscopedOmcRoot);
+      // The observation state of a session outside a workspace lives under the root the hooks resolve for its cwd.
+      if (observationsOn(process.env) && noWorkspaceSessionId) {
+        try {
+          observationSessionStart(await resolveOmcStateRoot(rawDirectory), data.source, noWorkspaceSessionId);
+        } catch { /* best-effort: session start goes on */ }
+      }
       const guardMessage = await jevDeliveryGuardAtSessionStart(data);
-      const noWorkspaceMessage = boundMessages(cleanBlock([compaction.systemMessage, guardMessage].filter(Boolean).join('\n')));
+      const noWorkspaceMessage = boundMessages(cleanBlock([guardMessage].filter(Boolean).join('\n')));
       // validateCwd stops before HOME, which can itself be a checkout. Resolve
       // read-only advisory roots inside the workers, without redirecting cleanup.
       const advisories = await absorbedAdvisoryMessages({ directory: rawDirectory }, data.session_id || data.sessionId || '');
       // Finished media jobs live under the state root the media tool writes to, the one the workspace path resolves.
       const mediaBlock = isTopLevelSession(data) && mediaGroupEnabled() ? await mediaStartBlock(await resolveOmcStateRoot(rawDirectory)) : null;
-      const beforeMedia = [outsidePendingBlock, compaction.context ? cleanBlock(compaction.context) : '', ...advisories].filter(Boolean);
+      const beforeMedia = [outsidePendingBlock, ...advisories].filter(Boolean);
       // The project references do not need a workspace: their clones are started here too (OMC_REFERENCES=1).
       const afterMedia = [await whatsNewNoticeMessage(), referencesMessage(rawDirectory)].filter(Boolean);
       // The media notice is delivered only when it fits the final context, as in the workspace path.
@@ -2397,7 +2437,10 @@ async function main() {
     } catch {
       // Recovery records are advisory: never break session start on a write error.
     }
+    observationSessionStart(omcRoot, data.source, sessionId);
     startAutoMemoryInBackground(directory, sessionId);
+    // The observer takes the queue of the sessions before this one; the current session is still running.
+    startObserverInBackground({ directory, exclude: sessionId ?? '' });
     // Changed files of the semantic index, in a detached child. Starts nothing unless OMC_SEMANTIC_INDEX=1. An
     // off-record session sends nothing to the embedding provider.
     if (!offRecord) startSemanticIndexBuild(directory, { script: __filename });
@@ -2443,11 +2486,6 @@ async function main() {
 
     // The pending question's place among the messages. Its text is read after the occupancy probe below (see there).
     const pendingQuestionSlot = messages.length;
-
-    // Jev compaction (opt-in point `compaction`): move the hooks module's records to
-    // compaction.jsonl; after a compaction that used the built-in summary, add the work-state registry.
-    const compaction = await jevCompactionAfterSessionStart(data, () => join(omcRoot, 'state', 'jev'), omcRoot);
-    if (compaction.context) messages.push(`<session-restore>\n\n${cleanBlock(compaction.context)}\n\n</session-restore>\n\n---\n`);
     // After /clear: the verdict of the last premise audit, shown once (session-audit-verdict.mjs writes the pointer).
     // The pointer is committed only after the complete block survives the final context budget (see below).
     let auditBlock = null;
@@ -2474,7 +2512,7 @@ async function main() {
       }
     }
     // Opt-in task list (OMC_TASK_LIST=1): after a compaction or a resume the open tasks of this agent go back into the context, once.
-    let listLineAdded = (compaction.context || '').includes('Open tasks: ');
+    let listLineAdded = false;
     if (process.env.OMC_TASK_LIST === '1' && (data.source === 'compact' || data.source === 'resume') && sessionId && !listLineAdded) {
       try {
         const lib = await import(pathToFileURL(join(__dirname, 'lib', 'jev-task-list.mjs')).href);
@@ -2504,7 +2542,6 @@ async function main() {
         // The pointer is advisory: session start goes on without it.
       }
     }
-    if (compaction.systemMessage) userMessages.push(cleanBlock(compaction.systemMessage));
     const guardMessage = await jevDeliveryGuardAtSessionStart(data);
     if (guardMessage) userMessages.push(cleanBlock(guardMessage));
     const retiredIntent = await jevRetiredIntentAtSessionStart();
@@ -3181,6 +3218,22 @@ ${framed}
       if (envelopeText) indivisibleMessages.add(prWatchText);
       messages = [...messages, prWatchText];
       additionalContext = buildSessionStartAdditionalContext(messages, isStable);
+    }
+
+    // Onboarding checklist (opt-in OMC_ONBOARDING=1): startup of a top-level session only, fitted last so it never displaces a block
+    // above it. It has no short form, so the whole checklist is shown or none of it. A failure to write its files leaves session start unchanged.
+    if (data.source === 'startup' && isTopLevelSession(data)) {
+      let onboarding = null;
+      try {
+        onboarding = loadOnboardingBlock(getOmcConfigDir());
+      } catch {
+        // Silently ignore onboarding file errors
+      }
+      const onboardingDelivered = onboarding ? fitStartBlocks(messages, [{ id: 'onboarding', full: onboarding, short: null }], sessionStartBudgetFor(messages)) : [];
+      if (onboardingDelivered.length > 0) {
+        messages = [...messages, ...onboardingDelivered];
+        additionalContext = buildSessionStartAdditionalContext(messages, isStable);
+      }
     }
 
     // The printed context and the fingerprint come from one selection, so the fingerprint records the order that was printed.

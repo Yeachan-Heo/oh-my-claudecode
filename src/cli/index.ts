@@ -134,6 +134,8 @@ import { sessionExportCommand } from './commands/session-export.js';
 import { sessionDiscoverCommand } from './commands/session-discover.js';
 import { SPARKSHELL_USAGE, sparkshellCommand } from './commands/sparkshell.js';
 import { runAutoMemoryCommand } from './commands/memory-auto.js';
+import { registerMemoryCorpusCommand } from './commands/memory-corpus.js';
+import { registerMemoryModeCommand } from './commands/memory-mode.js';
 import { runTuneCommand } from './commands/tune.js';
 import { sessionGradeCommand, sessionGradesCommand } from './commands/session-grade.js';
 import {
@@ -2045,6 +2047,9 @@ memorySkillsCmd
     process.exit(runAutoMemoryCommand(args));
   });
 
+registerMemoryCorpusCommand(memoryCmd);
+registerMemoryModeCommand(memoryCmd);
+
 /**
  * Offline tuners (off by default): switch, run, review of the corrections and revert.
  */
@@ -3184,7 +3189,7 @@ const whatsNewCmd = program
 Examples:
   $ omc whats-new                         List the switches that wait for a decision
   $ omc whats-new --json                  Output the list as JSON
-  $ omc whats-new record OMC_JEV on       Write the switch to settings.json and stop asking`)
+  $ omc whats-new record OMC_REPLY_ENABLED on       Write the switch to settings.json and stop asking`)
   .action(async (_options, command) => {
     const result = whatsNewList({ json: command.optsWithGlobals().json ?? false });
     (result.exitCode === 0 ? console.log : console.error)(result.output);
