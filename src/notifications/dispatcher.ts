@@ -1325,11 +1325,17 @@ function queueWebhook(
   const secrets = loadSecretLiterals();
   if (secrets.notice !== "" || secrets.withheld !== "") return;
   const mask = (text: string): string => redactReplyTokens(maskStoredSecretsIn(text, secrets.literals));
+  // Both ids are kept: the payload's (a graph run, a cron job) and the Claude Code session that sent it, as notify()
+  // checks both at send time. The ids are read before the body is masked.
+  const sessionIds = [body.session_id, process.env.CLAUDE_CODE_SESSION_ID].filter(
+    (id, index, all): id is string => typeof id === "string" && id !== "" && all.indexOf(id) === index,
+  );
   queueDelivery(requestId, {
     kind: "notify",
     url: config.url,
     method: config.method === "PUT" ? "PUT" : "POST",
     secretEnv: config.secretEnv ?? null,
+    sessionIds,
     createdAt,
     // The queued copy lies on disk until a later drain sends it.
     body: maskForQueue(body, mask) as Record<string, unknown>,
