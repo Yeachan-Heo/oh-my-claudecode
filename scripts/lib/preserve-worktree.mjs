@@ -298,12 +298,62 @@ export function unquoteGitPath(text) {
 
 // Lists of paths the clean would remove, as git clean -n prints them, without the paths under .omc (the OMC state of the work tree).
 // The clean runs in dir, so git names its paths relative to dir: the prefix of dir (its path in the work tree) makes them paths of the tree.
+// The listing reads the clean's arguments one by one, as git does. Only d, x and X reach the listing, with the exclude patterns and the
+// pathspecs; f, n, i, q, --force, --dry-run and --no-dry-run are dropped, and --dry-run comes first, so no argument can turn the listing
+// into a removal. A value-taking option without its value, or an option not listed here, throws: the snapshot is then incomplete.
+const DROPPED_CLEAN_LONGS = new Set(['--force', '--dry-run', '--no-dry-run']);
+const DROPPED_CLEAN_SHORTS = new Set(['f', 'n', 'i', 'q']);
+
+function listingCleanArgs(cleanArgs) {
+  const flags = new Set();
+  const excludes = [];
+  const operands = [];
+  for (let i = 0; i < cleanArgs.length; i += 1) {
+    const arg = cleanArgs[i];
+    if (arg === '--') {
+      operands.push(...cleanArgs.slice(i + 1));
+      break;
+    }
+    if (arg.startsWith('--')) {
+      const eq = arg.indexOf('=');
+      const name = eq < 0 ? arg : arg.slice(0, eq);
+      if (name === '--exclude') {
+        const value = eq < 0 ? cleanArgs[++i] : arg.slice(eq + 1);
+        if (value === undefined) throw new Error('git clean --exclude without a pattern');
+        excludes.push(value);
+      } else if (!DROPPED_CLEAN_LONGS.has(arg)) {
+        throw new Error(`unknown git clean option ${arg}`);
+      }
+    } else if (arg.length > 1 && arg.startsWith('-')) {
+      for (let k = 1; k < arg.length; k += 1) {
+        const c = arg[k];
+        if (c === 'd' || c === 'x' || c === 'X') {
+          flags.add(c);
+        } else if (c === 'e') {
+          const value = k + 1 < arg.length ? arg.slice(k + 1) : cleanArgs[++i];
+          if (value === undefined) throw new Error('git clean -e without a pattern');
+          excludes.push(value);
+          break;
+        } else if (!DROPPED_CLEAN_SHORTS.has(c)) {
+          throw new Error(`unknown git clean option -${c}`);
+        }
+      }
+    } else {
+      operands.push(arg);
+    }
+  }
+  return [
+    'clean',
+    '--dry-run',
+    ...(flags.size > 0 ? [`-${[...flags].join('')}`] : []),
+    ...excludes.map((pattern) => `--exclude=${pattern}`),
+    '--',
+    ...operands,
+  ];
+}
+
 function cleanPaths(dir, cleanArgs) {
-  // --dry-run comes after every option and before the pathspec: a later option such as --no-dry cannot turn the listing into a removal.
-  const at = cleanArgs.indexOf('--');
-  const options = at < 0 ? cleanArgs : cleanArgs.slice(0, at);
-  const operands = at < 0 ? [] : cleanArgs.slice(at);
-  const out = runGit(dir, ['clean', ...options, '--dry-run', ...operands]).toString('latin1');
+  const out = runGit(dir, listingCleanArgs(cleanArgs)).toString('latin1');
   const prefix = runGit(dir, ['rev-parse', '--show-prefix']).toString('utf8').trim();
   const paths = [];
   for (const line of out.split('\n')) {
