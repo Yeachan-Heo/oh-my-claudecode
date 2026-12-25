@@ -3038,8 +3038,8 @@ ${framed}
             }
             if (startFailure !== null) {
               const { redactTokens } = await import(pathToFileURL(join(pluginRoot, 'dist', 'notifications', 'redact.js')).href);
-              const reason = redactTokens(String(startFailure || 'unknown error')).slice(0, 200);
-              userMessages.push(`Chat replies are not being received: ${reason}.`);
+              const reason = redactTokens(String(startFailure || 'unknown error')).slice(0, 200).replace(/\.+$/, '');
+              userMessages.push(`Chat replies are not being received: ${reason}. Run /oh-my-claudecode:configure-notifications for help.`);
             }
           }
         } catch {
