@@ -1720,7 +1720,9 @@ export function destructiveCommandTargets(command, cwd) {
     let scopeKeeps = true;
     let scopeMoves = false;
     // A cd joined by a connector that may skip it (|, ||, &, a parenthesis) does not run for sure: then the directory is unknown.
-    const chainOnly = parsed.tokens.every((token) => token.type !== 'op' || SCOPE_CHAINS.has(token.value));
+    // A cd or pushd joined by && to the command before it may not run; a connector after it other than && lets the commands after it run anyway.
+    const movesConditionally = conditionalMove(parsed.tokens);
+    const chainOnly = !movesConditionally && parsed.tokens.every((token) => token.type !== 'op' || SCOPE_CHAINS.has(token.value));
     for (let index = 0; index < commands.length; index += 1) {
       const own = ownAssigned(commands[index], assigned);
       const runsAt = index < topLevel ? (scopeKeeps && (!scopeMoves || chainOnly) ? location : null) : (origin.get(commands[index]) ?? null);
@@ -1757,7 +1759,7 @@ export function destructiveCommandTargets(command, cwd) {
         // A hook-bypass label is decided by the second detector alone (parsedDestructiveLabel, the fallback below). The splitter may cut a commit
         // message at an apostrophe, so the search goes on: a destructive command later in the same line still blocks.
         if (label && !HOOK_LABELS.has(label)) {
-          const runsIn = index < topLevel ? location : (origin.get(commands[index]) ?? null);
+          const runsIn = index < topLevel ? (movesConditionally ? null : location) : (origin.get(commands[index]) ?? null);
           const target =
             runsIn !== null
               ? destructiveTarget(label, tokens, runsIn)
@@ -1862,7 +1864,19 @@ function destructiveTarget(label, tokens, location) {
     if (next === null) uncertain = true;
     else dir = next;
   }
-  return { label, dir, gitArgs: invocation.args, targetUncertain: uncertain };
+  return { label, dir, gitArgs: invocation.args, targetUncertain: uncertain, targetWords: revisionWords(invocation.subcommand, invocation.args) };
+}
+
+// The words of a reset or checkout before --: one of them may name the revision the command moves the work tree to (git reset --hard other).
+// A word that names no commit is dropped where the snapshot reads it.
+function revisionWords(subcommand, args) {
+  if (subcommand !== 'reset' && subcommand !== 'checkout') return [];
+  const words = [];
+  for (const arg of args) {
+    if (arg === '--') break;
+    if (!arg.startsWith('-')) words.push(arg);
+  }
+  return words;
 }
 
 // The directory after a top-level command: cd and pushd move it to their literal path, and anything else that moves it (popd, a cd
@@ -1875,7 +1889,8 @@ function moveLocation(location, tokens, grouped) {
   if (tokens[0] === 'cd' || tokens[0] === 'pushd') {
     // In a pipeline or a subshell (grouped) the move reaches only that part of the command.
     const dir = grouped || tokens[1] === undefined ? null : literalDirectory(tokens[1], location.dir);
-    if (dir === null) return { dir: location.dir, uncertain: true };
+    // A directory that does not exist makes the cd fail: the command after it runs where it was, so the directory is not known.
+    if (dir === null || !existsSync(dir)) return { dir: location.dir, uncertain: true };
     return { dir, uncertain: location.uncertain };
   }
   if (tokens[0] === 'popd') return { dir: location.dir, uncertain: true };
@@ -1967,6 +1982,22 @@ export function commandLabels(command) {
   }
 }
 
+// Whether a cd or pushd is joined by && to the command before it, and a connector other than && follows it on the line: the cd may not run, so
+// the directory after that connector is not the one the cd sets.
+function conditionalMove(tokens) {
+  let conditional = false;
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index];
+    if (token.type === 'op') {
+      if (conditional && token.value !== '&&') return true;
+      continue;
+    }
+    const previous = tokens[index - 1];
+    if (token.type === 'word' && previous?.type === 'op' && previous.value === '&&' && DIRECTORY_WORDS.has(wordValue(token))) conditional = true;
+  }
+  return false;
+}
+
 // The words that move the directory of a shell.
 const DIRECTORY_WORDS = new Set(['cd', 'pushd', 'popd']);
 
@@ -1975,7 +2006,7 @@ const SCOPE_CHAINS = new Set(['&&', ';', '\n']);
 
 // The commands that leave the directory of the shell where they find it: a program or a shell runs in a child process. Any other command word (eval,
 // source, a function, a keyword, a wrapper, an assignment) may move the directory, so the directory after it is not known.
-const KEEPS_DIRECTORY = new Set(['echo', 'printf', 'true', 'test', 'pwd', 'date', 'sleep', 'ls', 'cat', 'grep', 'wc', 'head', 'tail', 'sort', 'mkdir', 'touch', 'git', 'npm', 'npx', 'node', 'python', 'python3', 'pytest', 'make', 'bash', 'sh']);
+const KEEPS_DIRECTORY = new Set(['echo', 'printf', 'true', 'test', '[', 'set', 'pwd', 'date', 'sleep', 'ls', 'cat', 'grep', 'wc', 'head', 'tail', 'sort', 'mkdir', 'touch', 'git', 'npm', 'npx', 'node', 'python', 'python3', 'pytest', 'make', 'bash', 'sh']);
 
 // Whether a command of a command line leaves the directory where it finds it: a command of KEEPS_DIRECTORY, or a cd or pushd to one literal path.
 function closesScope(words) {
@@ -3093,6 +3124,7 @@ function snapshotTarget(target, directory, cleanLabel, deadline) {
     cleanArgs: cleanLabel && target.gitArgs ? target.gitArgs : undefined,
     // A git command other than clean acts on the whole work tree, even when it runs in a subdirectory (cd sub && git reset --hard).
     wholeWorktree: Boolean(target.gitArgs) && !cleanLabel,
+    targetWords: target.targetWords ?? [],
     targetUncertain: target.targetUncertain,
     budgetMs,
   });

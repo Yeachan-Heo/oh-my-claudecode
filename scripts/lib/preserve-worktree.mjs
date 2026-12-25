@@ -460,7 +460,24 @@ function ignoreChecker(dir, ctx) {
   return ignoredIn;
 }
 
-function preserveGit({ dir, commonDir, cleanArgs, skipIgnoredDirs, targetUncertain, options }) {
+// The NUL-separated paths of a git list (ls-files -z, ls-tree -z).
+function nulSeparated(buffer) {
+  return buffer.toString('utf8').split('\0').filter((path) => path !== '');
+}
+
+// The ignored files that the commits named by words track: a reset or checkout that moves the work tree to such a commit overwrites them.
+function ignoredTrackedBy(dir, words) {
+  const commits = words.filter((word) => tryGit(dir, ['rev-parse', '--verify', '-q', `${word}^{commit}`]) !== null);
+  if (commits.length === 0) return [];
+  const ignored = nulSeparated(runGit(dir, ['ls-files', '--others', '-i', '--exclude-standard', '-z']));
+  const tracked = new Set();
+  for (const commit of commits) {
+    for (const path of nulSeparated(runGit(dir, ['ls-tree', '-r', '-z', '--name-only', commit]))) tracked.add(path);
+  }
+  return ignored.filter((path) => tracked.has(path));
+}
+
+function preserveGit({ dir, commonDir, cleanArgs, skipIgnoredDirs, targetUncertain, targetWords = [], options }) {
   const ctx = makeContext(options);
   const skipped = skipIgnoredDirs ? ignoredDirsNamed(dir, skipIgnoredDirs) : [];
   ctx.skip = new Set(skipped);
@@ -468,15 +485,19 @@ function preserveGit({ dir, commonDir, cleanArgs, skipIgnoredDirs, targetUncerta
   ctx.skipped = skipped;
   const underSkipped = (path) => skipped.some((skip) => path === skip || path.startsWith(`${skip}/`));
   const status = runGit(dir, ['status', '--porcelain', '-z', '--untracked-files=all', '--', '.', ':(exclude).omc']);
+  const head = tryGit(dir, ['rev-parse', '--verify', '-q', 'HEAD'])?.toString('utf8').trim() || null;
   const removable = cleanArgs ? cleanPaths(dir, cleanArgs) : [];
   ctx.ignored = ignoreChecker(dir, ctx);
-  const listed = (cleanArgs ? removable : untrackedPaths(dir)).filter((path) => !underSkipped(path));
+  // Without a first commit the tracked files are those of the index: their work-tree content is copied too.
+  const indexed = head === null && !cleanArgs ? nulSeparated(runGit(dir, ['ls-files', '-z'])) : [];
+  // A reset or checkout to a revision overwrites the ignored files that it tracks: they are copied too.
+  const overwritten = cleanArgs ? [] : ignoredTrackedBy(dir, targetWords);
+  const listed = [...new Set([...(cleanArgs ? removable : untrackedPaths(dir)), ...indexed, ...overwritten])].filter((path) => !underSkipped(path));
   if (status.length === 0 && listed.length === 0) {
     return outcome({ dirty: false, reasons: targetUncertain ? ['target-unknown'] : [], skipped });
   }
   if (targetUncertain) ctx.reasons.add('target-unknown');
 
-  const head = tryGit(dir, ['rev-parse', '--verify', '-q', 'HEAD'])?.toString('utf8').trim() || null;
   const branch = tryGit(dir, ['symbolic-ref', '--short', '-q', 'HEAD'])?.toString('utf8').trim() || null;
   let diff = null;
   if (head === null) ctx.reasons.add('no-head');
@@ -607,7 +628,7 @@ function preservePlain({ dir, commonDir, targetUncertain, options }) {
  * Returns { dirty, path, stashRef, snapshotComplete, incompleteReasons, deduplicated }. path is null when nothing was written.
  */
 export function preserveDirtyWorktree(dir, options = {}) {
-  const { cleanArgs, commonDirOf, skipIgnoredDirs, targetUncertain = false, wholeWorktree = false, ...limits } = options;
+  const { cleanArgs, commonDirOf, skipIgnoredDirs, targetUncertain = false, wholeWorktree = false, targetWords = [], ...limits } = options;
   const budgetMs = limits.budgetMs ?? DEFAULT_BUDGET_MS;
   const maxBytes = limits.maxBytes ?? DEFAULT_MAX_BYTES;
   const home = commonDirOf ?? dir;
@@ -619,7 +640,7 @@ export function preserveDirtyWorktree(dir, options = {}) {
   if (!existsSync(dir)) {
     return outcome({ dirty: false, reasons: targetUncertain ? ['target-unknown'] : [] });
   }
-  const shared = { dir, commonDir, cleanArgs, skipIgnoredDirs, targetUncertain, options: { budgetMs, maxBytes } };
+  const shared = { dir, commonDir, cleanArgs, skipIgnoredDirs, targetUncertain, targetWords, options: { budgetMs, maxBytes } };
   try {
     const top = topLevelOf(dir);
     const real = realpathSync(dir);

@@ -13,6 +13,8 @@ export interface PreserveOptions {
   targetUncertain?: boolean;
   /** A git command that acts on the whole work tree: dir is snapshotted from the top of the work tree that holds it. */
   wholeWorktree?: boolean;
+  /** Words of a reset or checkout that may name the revision it moves the work tree to: the ignored files that revision tracks are copied. */
+  targetWords?: string[];
 }
 
 export interface PreserveResult {
