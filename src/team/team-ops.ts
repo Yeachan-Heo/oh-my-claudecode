@@ -19,11 +19,11 @@ import {
   advanceWorkerWorktreeToBase,
   assertWorkerWorktreeHasBase,
   autoCommitWorkerWorktree,
+  CLAUDE_HOOK_SETTINGS_PATH,
   getWorktreePath,
   isInstalledRootAgentsOverlay,
   workerWorktreeChangesOutside,
   workerWorktreeHead,
-  workerSettingsIsHarnessOverlay,
 } from './git-worktree.js';
 import { workerWorktreeCommitBlock } from './worker-commit-cadence.js';
 import { normalizeTeamManifest, resolveMaxWorkers } from './governance.js';
@@ -854,12 +854,12 @@ export async function teamClaimTask(
 
 /**
  * Whether a worker worktree status entry is leader overlay that completion ignores: the root AGENTS.md while it is still the installed
- * overlay, and `.claude/settings.json` while the OMC hook is its only change from HEAD. Other `.claude/` content is the worker's own work.
+ * overlay, and `.claude/settings.local.json`, the OMC hook file, always. Other `.claude/` content, settings.json included, is the worker's own work.
  */
-function isHarnessOverlayEntry(statusPath: string, agentsIsOverlay: boolean, settingsIsOverlay: boolean): boolean {
+function isHarnessOverlayEntry(statusPath: string, agentsIsOverlay: boolean): boolean {
   const path = statusPath.replace(/\/$/, '');
   if (path === 'AGENTS.md') return agentsIsOverlay;
-  return path === '.claude/settings.json' && settingsIsOverlay;
+  return path === CLAUDE_HOOK_SETTINGS_PATH;
 }
 
 /** Completion retries its commit and status check while another git process holds the index lock. */
@@ -885,10 +885,13 @@ async function completionRefusalFor(
     const agentsIsOverlay = isInstalledRootAgentsOverlay(cwd, teamName, ownerName, wtPath);
     let commitError: string | undefined;
     if (blocked === undefined && autoMerge) {
-      commitError = autoCommitWorkerWorktree(wtPath, agentsIsOverlay ? ['AGENTS.md'] : [], COMPLETION_COMMIT_MESSAGE);
+      commitError = autoCommitWorkerWorktree(
+        wtPath,
+        agentsIsOverlay ? ['AGENTS.md', CLAUDE_HOOK_SETTINGS_PATH] : [CLAUDE_HOOK_SETTINGS_PATH],
+        COMPLETION_COMMIT_MESSAGE,
+      );
     }
-    const settingsIsOverlay = workerSettingsIsHarnessOverlay(wtPath);
-    const check = workerWorktreeChangesOutside(wtPath, (statusPath) => isHarnessOverlayEntry(statusPath, agentsIsOverlay, settingsIsOverlay));
+    const check = workerWorktreeChangesOutside(wtPath, (statusPath) => isHarnessOverlayEntry(statusPath, agentsIsOverlay));
     const retry = blocked !== undefined || INDEX_LOCK_FAILURE.test(commitError ?? check.error ?? '');
     if (retry && attempt < COMPLETION_ATTEMPTS) {
       await new Promise<void>((resolve) => setTimeout(resolve, COMPLETION_RETRY_MS));

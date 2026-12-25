@@ -49,7 +49,7 @@ interface HookEntry { command?: string }
 interface Settings { hooks?: { PostToolUse?: Array<{ hooks?: HookEntry[] }> } }
 
 function autoCommitCommand(): string {
-  const settings = JSON.parse(readFileSync(join(wt, '.claude', 'settings.json'), 'utf-8')) as Settings;
+  const settings = JSON.parse(readFileSync(join(wt, '.claude', 'settings.local.json'), 'utf-8')) as Settings;
   const commands = (settings.hooks?.PostToolUse ?? [])
     .flatMap((entry) => entry.hooks ?? [])
     .map((h) => h.command ?? '')
@@ -78,8 +78,15 @@ describe('worker auto-commit hook: harness overlay files stay out of worker comm
     expect(committed).toContain('src/app.ts');
     expect(committed).not.toContain('AGENTS.md');
     expect(committed).toContain('.claude/commands/review.md');
-    expect(committed).not.toContain('.claude/settings.json');
+    expect(committed).not.toContain('.claude/settings.local.json');
   }, 30_000);
+
+  it('refuses to install over a settings.local.json it cannot parse, and leaves the file as it was', async () => {
+    mkdirSync(join(wt, '.claude'), { recursive: true });
+    writeFileSync(join(wt, '.claude', 'settings.local.json'), '{"hooks": [');
+    await expect(installPostToolUseHook(wt, 'worker-1')).rejects.toThrow(/is not valid JSON/);
+    expect(readFileSync(join(wt, '.claude', 'settings.local.json'), 'utf-8')).toBe('{"hooks": [');
+  });
 
   it('commits the worker work when the repo git-ignores .claude/ and AGENTS.md', async () => {
     writeFileSync(join(wt, '.gitignore'), '.claude/\nAGENTS.md\n');

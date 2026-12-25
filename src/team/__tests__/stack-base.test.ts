@@ -379,11 +379,11 @@ describe('stack base (OMC_TEAM_STACK_BASE)', () => {
       expect(claimed).toMatchObject({ ok: true });
     });
 
-    it('commits the worker edits to .claude/settings.json at completion without the OMC hook entry', async () => {
+    it('commits the worker edits to .claude/settings.json at completion and leaves the OMC hook file out', async () => {
       const { base } = await completedBaseWithDependent((worker) => {
         mkdirSync(join(worker.path, '.claude'), { recursive: true });
-        writeFileSync(join(worker.path, '.claude', 'settings.json'), JSON.stringify({
-          theme: 'dark',
+        writeFileSync(join(worker.path, '.claude', 'settings.json'), '{"theme":"dark"}\n');
+        writeFileSync(join(worker.path, '.claude', 'settings.local.json'), JSON.stringify({
           hooks: {
             PostToolUse: [{
               matcher: 'Write|Edit|MultiEdit',
@@ -393,11 +393,11 @@ describe('stack base (OMC_TEAM_STACK_BASE)', () => {
         }, null, 2) + '\n');
         return git(worker.path, ['rev-parse', 'HEAD']);
       }, { autoMerge: true });
-      expect(git(base.path, ['show', '--name-only', '--format=', 'HEAD'])).toContain('.claude/settings.json');
+      expect(git(base.path, ['show', '--name-only', '--format=', 'HEAD'])).toBe('.claude/settings.json');
       expect(JSON.parse(git(base.path, ['show', 'HEAD:.claude/settings.json']))).toEqual({ theme: 'dark' });
     });
 
-    it('refuses completion when the worker edited .claude/settings.json beyond the OMC hook and auto-merge is off', async () => {
+    it('refuses completion when the worker edited .claude/settings.json and auto-merge is off', async () => {
       await completedBaseWithDependent((worker) => {
         mkdirSync(join(worker.path, '.claude'), { recursive: true });
         writeFileSync(join(worker.path, '.claude', 'settings.json'), '{"theme":"dark"}\n');
@@ -564,19 +564,20 @@ describe('stack base (OMC_TEAM_STACK_BASE)', () => {
       });
     });
 
-    it('commits worker .claude files under auto-merge, but not the OMC settings hook or the installed overlay AGENTS.md', async () => {
+    it('commits worker .claude files under auto-merge, but not the OMC hook file settings.local.json or the installed overlay AGENTS.md', async () => {
       commitFile(repo, 'AGENTS.md', '# project agents\n', 'Project AGENTS');
       mkdirSync(join(repo, '.claude', 'commands'), { recursive: true });
       commitFile(repo, '.claude/settings.json', '{}\n', 'Project settings');
       commitFile(repo, '.claude/commands/review.md', 'review\n', 'Project command');
       const { base } = await completedBaseWithDependent((worker) => {
         writeFileSync(join(worker.path, '.claude', 'settings.json'), '{"edited":true}\n');
+        writeFileSync(join(worker.path, '.claude', 'settings.local.json'), '{"hooks":{}}\n');
         writeFileSync(join(worker.path, '.claude', 'commands', 'review.md'), 'edited\n');
         writeFileSync(join(worker.path, '.claude', 'commands', 'new.md'), 'new\n');
         installWorktreeRootAgents(teamName, 'worker-1', repo, worker.path, '# managed overlay\n');
         return git(worker.path, ['rev-parse', 'HEAD']);
       }, { autoMerge: true });
-      expect(git(base.path, ['show', '--name-only', '--format=', 'HEAD'])).toBe('.claude/commands/new.md\n.claude/commands/review.md');
+      expect(git(base.path, ['show', '--name-only', '--format=', 'HEAD'])).toBe('.claude/commands/new.md\n.claude/commands/review.md\n.claude/settings.json');
       await expect(teamReadTask(teamName, '1', repo)).resolves.toMatchObject({
         metadata: { worktree_completion_commit: git(base.path, ['rev-parse', 'HEAD']) },
       });
