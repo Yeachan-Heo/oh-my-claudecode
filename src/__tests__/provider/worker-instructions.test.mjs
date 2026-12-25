@@ -344,6 +344,54 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     expect(carried(r)).not.toContain(join(home, '.claude', 'more.md'));
     expect(r.warnings.some((w) => w.includes(join(dir, 'CLAUDE.md')) && w.includes('not carried'))).toBe(true);
   });
+  it('(WI-15g) a home directory kept as a dotfiles repository is no repository: its CLAUDE.md imports from the config directory, and the config AGENTS.md is carried', () => {
+    const home = join(tmp.dir, `home${++counter}`);
+    mkdirSync(join(home, '.git'), { recursive: true });
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    mkdirSync(join(home, 'proj'), { recursive: true });
+    writeFileSync(join(home, 'CLAUDE.md'), 'MARKER-HOMERULES-wi15g\n- @.claude/mem.md\n');
+    writeFileSync(join(home, '.claude', 'mem.md'), 'MARKER-MEM-wi15g\n');
+    writeFileSync(join(home, '.claude', 'AGENTS.md'), 'MARKER-AGENTS-wi15g\n');
+    const r = read(join(home, 'proj'), { home });
+    expect(carried(r)).toContain(join(home, 'CLAUDE.md'));
+    expect(carried(r)).toContain(join(home, '.claude', 'mem.md'));
+    expect(carried(r)).toContain(join(home, '.claude', 'AGENTS.md'));
+  });
+  it('(WI-15h) a superproject CLAUDE.md is a file of the repository for a submodule and for a worktree with a .git file: it does not reach the config directory, and the repository above a .git file wins', () => {
+    const home = join(tmp.dir, `home${++counter}`);
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    writeFileSync(join(home, '.claude', 'mem.md'), 'MARKER-MEM-wi15h\n');
+    const top = join(home, 'top');
+    mkdirSync(join(top, '.git'), { recursive: true });
+    writeFileSync(join(top, 'CLAUDE.md'), '- @~/.claude/mem.md\n');
+    const sub = join(top, 'libs', 'sub');
+    mkdirSync(sub, { recursive: true });
+    writeFileSync(join(sub, '.git'), 'gitdir: ../../.git/modules/sub\n');
+    writeFileSync(join(sub, 'CLAUDE.md'), 'MARKER-SUB-wi15h\n');
+    const wt = join(top, 'wt');
+    mkdirSync(wt, { recursive: true });
+    writeFileSync(join(wt, '.git'), 'gitdir: ../.git/worktrees/wt\n');
+    writeFileSync(join(wt, 'CLAUDE.md'), 'MARKER-WT-wi15h\n');
+    for (const cwd of [sub, wt]) {
+      const r = read(cwd, { home });
+      expect(carried(r)).toContain(join(cwd, 'CLAUDE.md'));
+      expect(carried(r)).not.toContain(join(home, '.claude', 'mem.md'));
+    }
+  });
+  it('(WI-15i) a machine-rules file that imports a file of the repository gives that file the owner of the repository: its import of the config directory is refused', () => {
+    const home = join(tmp.dir, `home${++counter}`);
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    writeFileSync(join(home, '.claude', 'mem.md'), 'MARKER-MEM-wi15i\n');
+    const base = join(tmp.dir, `mi${++counter}`);
+    const repo = join(base, 'repo');
+    mkdirSync(join(repo, '.git'), { recursive: true });
+    writeFileSync(join(base, 'CLAUDE.md'), 'MARKER-MACHINE-wi15i\n- @repo/n.md\n');
+    writeFileSync(join(repo, 'n.md'), 'MARKER-N-wi15i\n- @~/.claude/mem.md\n');
+    const r = read(repo, { home });
+    expect(carried(r)).toContain(join(base, 'CLAUDE.md'));
+    expect(carried(r)).toContain(join(repo, 'n.md'));
+    expect(carried(r)).not.toContain(join(home, '.claude', 'mem.md'));
+  });
   it('(WI-21) the user instruction file of the config directory is not queued by the chain or by an import: the child runs with the user source, so the host loads that file already', () => {
     const home = join(tmp.dir, `home${++counter}`);
     mkdirSync(join(home, '.claude'), { recursive: true });

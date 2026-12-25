@@ -711,16 +711,25 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, readRules
     try { d = realpathSync(dir); } catch { d = resolve(dir); }
     return !pathWithin(d, taskDir);
   };
-  // The repository of the working directory: the nearest directory of its real path that holds a .git entry (a
-  // directory, or a file in a worktree). Without one the task directory stands for it.
+  // The repository of the working directory: the nearest directory of its real path that holds a .git directory. A
+  // .git file (a submodule or a worktree) names a repository only when no repository lies above it; the nearest such
+  // file is then the fallback. A directory that holds the config directory without lying in it (a home directory kept
+  // as a dotfiles repository) is no repository here. Without one the task directory stands for it.
   const repoRoot = (() => {
+    let fileRepo = null;
     for (let d = realCwd; ; d = dirname(d)) {
-      if (existsSync(join(d, '.git'))) return d;
-      if (dirname(d) === d) return taskDir;
+      const holdsConfig = pathWithin(configReal, d) && !pathWithin(d, configReal);
+      const git = join(d, '.git');
+      if (!holdsConfig && existsSync(git)) {
+        if (statSync(git).isDirectory()) return d;
+        if (fileRepo === null) fileRepo = d;
+      }
+      if (dirname(d) === d) return fileRepo !== null ? fileRepo : taskDir;
     }
   })();
   // A repository that lies inside the config directory: its own files are under its root, the rest of the config
-  // directory is not. A repository above the config directory (a dotfiles repository at home) says nothing here.
+  // directory is not. A repository above the config directory is no repository here (see repoRoot), so this is false
+  // for it.
   const repoInConfig = pathWithin(repoRoot, configReal);
   // The owner of a chain file, judged by the real directory that names it: the user (under the config directory
   // and outside the repository), the machine rules (above the task directory and outside the repository), or the
@@ -731,6 +740,14 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, readRules
     try { d = realpathSync(dir); } catch { d = resolve(dir); }
     if (pathWithin(d, configReal) && !pathWithin(d, repoRoot)) return 'user';
     return above && !pathWithin(d, repoRoot) ? 'machine' : 'repo';
+  };
+  // The owner of an import target: a target that lies in the repository (by its path or by its real path) is a file of
+  // the repository whoever names it; any other target keeps the owner of the file that names it.
+  const importOwner = (target, owner) => {
+    const lexical = resolve(target);
+    let real;
+    try { real = realpathSync(target); } catch { real = lexical; }
+    return pathWithin(lexical, repoRoot) || pathWithin(real, repoRoot) ? 'repo' : owner;
   };
   const budget = totalLimit === null ? TOTAL_LIMIT_FILE : (Number.isFinite(totalLimit) ? totalLimit : TOTAL_LIMIT_ARG);
   // The execve parenthetical of the budget line names the fallback road only; on the file road no
@@ -857,7 +874,7 @@ function projectInstructions(cwd, { home, configDir, totalLimit, area, readRules
       }
       continue;
     }
-    for (const imp of found) enqueue(imp, depth + 1, false, false, undefined, origin);
+    for (const imp of found) enqueue(imp, depth + 1, false, false, undefined, importOwner(imp, origin));
   }
   if (beyondDepth.length) warnings.push(`instruction imports beyond the import depth limit ${IMPORT_DEPTH}: ${beyondDepth.length} skipped (first: ${beyondDepth[0]}); flatten the imports so that no chain is deeper than ${IMPORT_DEPTH}`);
   return { entries, warnings };
