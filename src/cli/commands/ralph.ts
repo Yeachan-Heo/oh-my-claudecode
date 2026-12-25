@@ -165,6 +165,12 @@ Examples:
         process.exitCode = 1;
         return;
       }
+      const rejectedVerify = (options.verify ?? []).filter((command) => afkFeedbackCommands([command]).length === 0);
+      if (rejectedVerify.length > 0) {
+        console.error(`ralph afk refused: --verify command(s) not accepted by the gate (start with a letter, use only letters, digits, spaces and _.:/=%@-, at most ${MAX_VERIFY_COMMAND_LENGTH} characters): ${rejectedVerify.join('; ')}`);
+        process.exitCode = 1;
+        return;
+      }
       let materialized: SkillMaterialization | null;
       try {
         materialized = prepareRalphSkill(process.cwd());
@@ -394,6 +400,12 @@ Examples:
         return;
       }
       const { commands: feedbackCommands } = resolveFeedbackCommands(directory);
+      const rejectedFeedback = feedbackCommands.filter((command) => afkFeedbackCommands([command]).length === 0);
+      if (rejectedFeedback.length > 0) {
+        report(`launch refused — feedback command(s) not accepted by the gate: ${rejectedFeedback.join('; ')}`);
+        process.exitCode = 1;
+        return;
+      }
       const composed = composeMapPrd(directory, sessionId, executablePlan, launchRecords, { feedbackCommands });
       if (!composed.written) {
         report(`launch refused — PRD not composed: ${composed.error ?? 'unknown'}`);
@@ -401,6 +413,7 @@ Examples:
         return;
       }
       process.env.OMC_SESSION_ID = sessionId;
+      process.env[RALPH_AFK_FEEDBACK_ENV] = JSON.stringify(feedbackCommands);
       const argv = ralphAfkArgv(mapRunTaskPrompt(executablePlan, composed.stories), [], sessionId);
       const child = defaultSpawnFn('claude', argv, { cwd: directory }) as { pid?: number; on?: (event: string, listener: (error: Error) => void) => void };
       if (typeof child.on === 'function') {
