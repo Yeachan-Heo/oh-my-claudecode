@@ -2754,6 +2754,32 @@ describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', ()
     expect(snapshots(repo).some((name) => readFileSync(join(repo, '.git', 'omc-preserve', name, 'manifest.json'), 'utf8').includes('ignored.log'))).toBe(true);
   });
 
+  it('snapshots the whole work tree for a reset run from a subdirectory of it', async () => {
+    const repo = dirtyRepo();
+    mkdirSync(join(repo, 'sub'));
+    const result = await runHook('cd sub && git reset --hard', { OMC_GIT_GUARDRAILS: '0', ...preserve }, repo);
+
+    expect(result.code).toBe(0);
+    const [name] = snapshots(repo);
+    const dir = join(repo, '.git', 'omc-preserve', name);
+    expect(JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8')).worktree).toBe(git(repo, ['rev-parse', '--show-toplevel']).trim());
+    expect(readFileSync(join(dir, 'diff.patch'), 'utf8')).toContain('tracked.txt');
+  });
+
+  it.each([
+    'test -d nope && cd sub; git reset --hard',
+    "test -d nope && cd sub; bash -c 'git reset --hard'",
+    'grep -q zzz tracked.txt && cd sub; git reset --hard',
+    'test -d nope && pushd sub; git reset --hard',
+  ])('refuses under require a reset whose cd may not run: %s', async (command) => {
+    const repo = dirtyRepo();
+    mkdirSync(join(repo, 'sub'));
+    const result = await runHook(command, { OMC_GIT_GUARDRAILS: '0', OMC_PRESERVE_DIRTY: 'require' }, repo);
+
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('target-unknown');
+  });
+
   it('refuses under require a -C value that holds a substitution', async () => {
     const repo = dirtyRepo();
     const result = await runHook(`git -C "${repo}/a$(echo 2)" reset --hard`, { OMC_PRESERVE_DIRTY: 'require' }, repo);
