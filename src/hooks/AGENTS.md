@@ -79,7 +79,6 @@ Hooks intercept Claude Code events to enable:
 | `omc-orchestrator/` | Orchestrator behavior |
 | `subagent-tracker/` | Tracks spawned sub-agents |
 | `session-end/` | Session termination handling |
-| `background-notification/` | Background task notifications |
 
 ### Registry Infrastructure
 
