@@ -49,7 +49,7 @@ export function repoRoot(cwd, budget) {
  * addition in the status, so the entries are kept whole here; fileEntries drops the directories.
  */
 function statusEntries(root, budget) {
-  const raw = git(root, ['status', '--porcelain=v1', '-z', '-uall', '--no-renames', '--', '.', OMC_STATE_EXCLUDE], undefined, timeFor(budget));
+  const raw = git(root, ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '-uall', '--no-renames', '--', '.', OMC_STATE_EXCLUDE], undefined, timeFor(budget));
   return raw
     .split('\0')
     .filter((field) => field)

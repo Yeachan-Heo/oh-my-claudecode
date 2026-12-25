@@ -822,7 +822,7 @@ function isDirty(repo: Repo): boolean {
     if (!latest) return true;
     return git(repo, ["rev-parse", `${latest}^{tree}`]) !== snapshotTree(repo);
   }
-  return git(repo, ["status", "--porcelain", "--", ".", OMC_STATE_EXCLUDE]).length > 0;
+  return git(repo, ["--no-optional-locks", "status", "--porcelain", "--", ".", OMC_STATE_EXCLUDE]).length > 0;
 }
 
 /**

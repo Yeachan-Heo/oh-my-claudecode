@@ -213,7 +213,7 @@ function topOf(cwd) {
 
 // Whether a settings file of the repository is modified, staged or untracked. A commit or an add can then carry it into HEAD.
 function settingsDirty(cwd) {
-  return git(cwd, ['status', '--porcelain=v1', '-uall', '--', SETTINGS_PATHSPEC]).trim() !== '';
+  return git(cwd, ['--no-optional-locks', 'status', '--porcelain=v1', '-uall', '--', SETTINGS_PATHSPEC]).trim() !== '';
 }
 
 // The parsed settings file at a revision, or null when the tree does not hold the file. A byte order mark is skipped.

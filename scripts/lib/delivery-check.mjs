@@ -126,7 +126,7 @@ export function buildRequest({ stage, cwd, args }) {
     head_revision: git(['rev-parse', 'HEAD'], cwd),
     tree: git(['rev-parse', 'HEAD^{tree}'], cwd),
     branch: git(['rev-parse', '--abbrev-ref', 'HEAD'], cwd),
-    dirty: git(['status', '--porcelain'], cwd) !== '',
+    dirty: git(['--no-optional-locks', 'status', '--porcelain'], cwd) !== '',
     args,
   };
 }
