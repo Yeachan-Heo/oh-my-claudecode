@@ -45,6 +45,12 @@ export const ASKS_FOR_INPUT_PATTERNS: readonly RegExp[] = [
 ];
 
 /**
+ * A selected option of a numbered menu, such as "❯ 1. Yes". Such a menu waits for a key whatever its question says.
+ * Matched against the decision tail, one line per option.
+ */
+const SELECTED_OPTION_PATTERN = /^\s*[❯>]\s*\d+[.)]\s/m;
+
+/**
  * The OMC HUD footer lines. They mirror OMC_HUD_STATUS_LINE_PATTERN and OMC_HUD_MODE_LINE_PATTERN in tmux-detector.ts.
  */
 const HUD_LINE_PATTERNS: readonly RegExp[] = [
@@ -101,18 +107,23 @@ export function hasLiveLimitMenu(observation: PaneObservation): boolean {
   return hasLiveResumeMenuPrompt(lines) || hasLiveWaitAndContinuePrompt(lines);
 }
 
+/** A numbered menu with a selected option, or a trust dialog: a window that waits for a key on the screen. */
+export function screenShowsMenu(observation: PaneObservation): boolean {
+  return observation.state.kind === 'trust' || SELECTED_OPTION_PATTERN.test(decisionTail(observation.content));
+}
+
 /**
- * A question or a trust dialog that waits for a key. It needs no quiet window: the start prompt checks it before anything
- * is typed into the pane.
+ * A question, a menu or a trust dialog that waits for a key. It needs no quiet window: the start prompt checks it before
+ * anything is typed into the pane.
  */
 export function screenAsksForInput(observation: PaneObservation): boolean {
-  return observation.state.kind === 'trust' || asksForInput(decisionTail(observation.content));
+  return screenShowsMenu(observation) || asksForInput(decisionTail(observation.content));
 }
 
 /**
  * One class for the observation. The order decides when several apply: a dead pane first, then a window the transcript
  * shows open, then a limit: the transcript's own limit row, or a live limit menu in a turn that has not ended. Then, once
- * the pane and its transcript are quiet, a provider error, a full context, a question at the bottom of the screen, and the
+ * the pane and its transcript are quiet, a provider error, a full context, a question or a numbered menu at the bottom of the screen, and the
  * quiet rules. Anything not decided yet is working. Earlier output and a working pane carry the same words, so the error
  * and question patterns only count on a quiet screen and only in its last lines. A turn that has ended with assistant text
  * is not stopped by an error or a question word: the summary may name one.
@@ -134,7 +145,7 @@ export function classify(observation: PaneObservation): PaneClass {
     if (observation.lastEntry === 'context_full' || CONTEXT_FULL_PATTERN.test(tail)) return 'context_full';
     if (observation.lastEntry === 'api_error' || API_ERROR_PATTERN.test(tail)) return 'api_error';
   }
-  if (observation.state.kind === 'trust' || (!turnEnded && asksForInput(tail))) {
+  if (screenShowsMenu(observation) || (!turnEnded && asksForInput(tail))) {
     return 'awaiting_input';
   }
   return turnEnded ? 'completed' : 'stalled';

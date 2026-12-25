@@ -18,7 +18,7 @@ import {
   sendToPaneOutcome,
 } from '../features/rate-limit-wait/tmux-detector.js';
 import { classifyPane, observePane } from '../team/pane-readiness.js';
-import { classify, hasLiveLimitMenu, screenAsksForInput, type PaneClass, type PaneObservation } from './classify.js';
+import { classify, hasLiveLimitMenu, screenAsksForInput, screenShowsMenu, type PaneClass, type PaneObservation } from './classify.js';
 import {
   currentBootId,
   isOperateStopRequested,
@@ -176,6 +176,17 @@ function observe(state: OperateState, now: number): PaneObservation {
   };
 }
 
+const WAITING_FOR_ANSWER = 'the pane waits for an answer; answer it in the pane, then run omc operate resume';
+
+/**
+ * Reads the pane again right before text or a key goes into it. A numbered menu or a trust dialog on that screen waits for
+ * an answer whatever its question says, so the run stops and nothing is typed. The screen the last observation showed may be
+ * gone by now: a respawned claude draws a new one.
+ */
+function freshWindowWaits(state: OperateState, now: number): boolean {
+  return screenShowsMenu(observe(state, now));
+}
+
 /**
  * The lock that keeps one loop on a pane. It is named by the tmux server and the pane, so a second run on the same pane
  * (another run id, or the same run started twice) finds it taken.
@@ -288,7 +299,7 @@ async function driveOperate(initial: OperateState, options: RunOperateOptions): 
     const observation = observe(state, clock.now());
     const waiting = classify(observation);
     if (waiting === 'awaiting_input' || screenAsksForInput(observation)) {
-      return finish('awaiting_input', 'the pane waits for an answer; answer it in the pane, then run omc operate resume');
+      return finish('awaiting_input', WAITING_FOR_ANSWER);
     }
     if (waiting === 'rate_limited') {
       return finish('blocked', 'the pane shows a limit; the start prompt was not typed in. Run omc operate resume after the limit resets');
@@ -328,7 +339,8 @@ async function driveOperate(initial: OperateState, options: RunOperateOptions): 
 
     if (cls === 'rate_limited') {
       // Only a live menu takes the key 1. Without one the limit is waited out, and no key goes into the pane.
-      if (hasLiveLimitMenu(observation)) {
+      // The key 1 goes only into a live limit menu that is still on the screen now.
+      if (hasLiveLimitMenu(observe(state, clock.now()))) {
         const problem = sendProblem(state, options.omcRoot);
         if (problem !== null) return finish('blocked', problem);
         // The rate-limit daemon of `omc wait` resumes the panes of the default tmux server. Other servers are the loop's own.
@@ -348,7 +360,7 @@ async function driveOperate(initial: OperateState, options: RunOperateOptions): 
     }
 
     if (cls === 'awaiting_input') {
-      return finish('awaiting_input', 'the pane waits for an answer; answer it in the pane, then run omc operate resume');
+      return finish('awaiting_input', WAITING_FOR_ANSWER);
     }
 
     if (cls === 'pane_dead') {
@@ -391,6 +403,7 @@ async function driveOperate(initial: OperateState, options: RunOperateOptions): 
       saveOperateState(options.omcRoot, state);
       // Give the resumed session time to draw its prompt before the continuation is typed in.
       await clock.sleep(pollMs);
+      if (freshWindowWaits(state, clock.now())) return finish('awaiting_input', WAITING_FOR_ANSWER);
       // The continuation is a send like any other. The pid saved before the respawn is stale by construction, and tmux may
       // not report a dead pane by pid, so the marker and the claude check decide here, as for the restart itself.
       const continuationProblem = sendProblem(state, options.omcRoot, { checkPid: false });
@@ -427,6 +440,7 @@ async function driveOperate(initial: OperateState, options: RunOperateOptions): 
       );
     }
 
+    if (freshWindowWaits(state, clock.now())) return finish('awaiting_input', WAITING_FOR_ANSWER);
     const problem = sendProblem(state, options.omcRoot);
     if (problem !== null) return finish('blocked', problem);
     const outcome = sendToPaneOutcome(state.paneId, singleLine(text), true, socketOf(state));
