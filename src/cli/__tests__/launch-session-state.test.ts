@@ -275,4 +275,33 @@ describe('omc launch keeps the session state written into the runtime config dir
     expect(servers).toHaveProperty('base');
     expect(servers).not.toHaveProperty('gone');
   });
+
+  it('per-project state the session saved in .claude.json survives a relaunch, and a base change after the last start wins', () => {
+    const profileDir = makeProfileDir({
+      hasCompletedOnboarding: true,
+      projects: { '/base/repo': { hasTrustDialogAccepted: true }, '/base/moved': { hasTrustDialogAccepted: true } },
+    });
+    const runtimeDir = prepareOmcLaunchConfigDir(profileDir);
+    const runtimeJson = readJson(join(runtimeDir, '.claude.json'));
+    runtimeJson.projects['/base/repo'].allowedTools = ['Read'];
+    runtimeJson.projects['/base/moved'].allowedTools = ['Read'];
+    runtimeJson.projects['/session/repo'] = { hasTrustDialogAccepted: true, allowedTools: ['Bash'] };
+    writeFileSync(join(runtimeDir, '.claude.json'), JSON.stringify(runtimeJson));
+    writeFileSync(join(profileDir, '.claude.json'), JSON.stringify({
+      hasCompletedOnboarding: true,
+      projects: {
+        '/base/repo': { hasTrustDialogAccepted: true },
+        '/base/moved': { hasTrustDialogAccepted: true, allowedTools: ['Grep'] },
+        '/base/added': { hasTrustDialogAccepted: true },
+      },
+    }));
+
+    const rebuiltDir = prepareOmcLaunchConfigDir(profileDir);
+
+    const projects = readJson(join(rebuiltDir, '.claude.json')).projects ?? {};
+    expect(projects['/base/repo']).toEqual({ hasTrustDialogAccepted: true, allowedTools: ['Read'] });
+    expect(projects['/base/moved']).toEqual({ hasTrustDialogAccepted: true, allowedTools: ['Grep'] });
+    expect(projects['/base/added']).toEqual({ hasTrustDialogAccepted: true });
+    expect(projects['/session/repo']).toEqual({ hasTrustDialogAccepted: true, allowedTools: ['Bash'] });
+  });
 });

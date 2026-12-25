@@ -134,6 +134,15 @@ function hasOwn(value: Record<string, unknown>, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(value, key);
 }
 
+function jsonObjectField(value: Record<string, unknown> | null, key: string): Record<string, unknown> {
+  const field = value?.[key];
+  return isJsonObject(field) ? field : {};
+}
+
+function sha256Json(value: unknown): string {
+  return createHash('sha256').update(JSON.stringify(value)).digest('hex');
+}
+
 function readJsonObject(path: string): Record<string, unknown> | null {
   try {
     const parsed = JSON.parse(readFileSync(path, 'utf-8')) as unknown;
@@ -380,6 +389,7 @@ function refreshRuntimeClaudeJson(
   sourceClaudeJson = readJsonObject(getClaudeJsonPathForConfigDir(baseConfigDir)),
   mcpServersSourceJson = readJsonObject(getClaudeMcpConfigPath(baseConfigDir)),
   previousMcpServerNames: readonly string[] | null = [],
+  previousProjectSha256: Record<string, unknown> = {},
 ): void {
   if (!sourceClaudeJson && !mcpServersSourceJson) return;
 
@@ -428,6 +438,19 @@ function refreshRuntimeClaudeJson(
       Object.entries(runtimeMcpServers).filter(([name]) => previousMcpServerNames !== null && !previousMcpServerNames.includes(name)),
     );
     runtimeClaudeJson.mcpServers = { ...sessionMcpServers, ...sourceMcpServers };
+    changed = true;
+  }
+
+  // A project entry the session changed survives while the base entry is the one the last start took. A base entry
+  // changed since then, or new in the base, wins. Project paths only the session has are kept as they are.
+  const sourceProjects = jsonObjectField(sourceClaudeJson, 'projects');
+  if (Object.keys(sourceProjects).length > 0) {
+    const mergedProjects: Record<string, unknown> = { ...jsonObjectField(runtimeClaudeJson, 'projects') };
+    for (const [projectPath, baseEntry] of Object.entries(sourceProjects)) {
+      if (previousProjectSha256[projectPath] === sha256Json(baseEntry)) continue;
+      mergedProjects[projectPath] = baseEntry;
+    }
+    runtimeClaudeJson.projects = mergedProjects;
     changed = true;
   }
 
@@ -762,6 +785,8 @@ export function prepareOmcLaunchConfigDir(baseConfigDir = getClaudeConfigDir()):
     const previousProfile = readJsonObject(join(runtimeConfigDir, '.omc-launch-profile.json'));
     const previousFileHashes = previousProfile?.mirroredFileSha256;
     const storedMcpNames = previousProfile?.sourceMcpServerNames;
+    const storedProjectSha256 = previousProfile?.sourceProjectSha256;
+    const previousProjectSha256: Record<string, unknown> = isJsonObject(storedProjectSha256) ? storedProjectSha256 : {};
     // A profile written before sourceMcpServerNames existed does not record the base servers. Then null tells the
     // refresh that the base map replaces every runtime server, instead of the runtime servers counting as session servers.
     let previousMcpServerNames: string[] | null = [];
@@ -788,7 +813,14 @@ export function prepareOmcLaunchConfigDir(baseConfigDir = getClaudeConfigDir()):
       if (preservedClaudeJson) {
         writeFileSync(nextClaudeJsonPath, preservedClaudeJson);
       }
-      refreshRuntimeClaudeJson(baseConfigDir, nextClaudeJsonPath, sourceClaudeJson, mcpServersSourceJson, previousMcpServerNames);
+      refreshRuntimeClaudeJson(
+        baseConfigDir,
+        nextClaudeJsonPath,
+        sourceClaudeJson,
+        mcpServersSourceJson,
+        previousMcpServerNames,
+        previousProjectSha256,
+      );
       copyFileSync(companionPath, join(nextConfigDir, 'CLAUDE.md'));
 
       for (const entry of OMC_MIRRORED_ENTRIES) {
@@ -830,6 +862,9 @@ export function prepareOmcLaunchConfigDir(baseConfigDir = getClaudeConfigDir()):
           sourceConfigDir: baseConfigDir,
           sourceClaudeMd: companionPath,
           sourceMcpServerNames: mcpServerNames(mcpServersSourceJson),
+          sourceProjectSha256: Object.fromEntries(
+            Object.entries(jsonObjectField(sourceClaudeJson, 'projects')).map(([path, entry]) => [path, sha256Json(entry)]),
+          ),
           mirroredFileSha256: Object.fromEntries(
             OMC_MIRRORED_ENTRIES.map((entry) => [entry, fileSha256(join(baseConfigDir, entry))]),
           ),
