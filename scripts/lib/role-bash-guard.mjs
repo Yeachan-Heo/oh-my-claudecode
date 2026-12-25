@@ -80,7 +80,47 @@ const commandName = (word) => word.split(/[\\/]/).pop().toLowerCase();
 const commandPathAllowed = (raw) => !raw.includes('/') || /^\/(?:usr\/)?bin\/[^/]+$/.test(raw);
 
 // Options of one command, read as getopt reads them: a forbidden letter anywhere in a cluster or glued to a value counts.
-function optionsAllowed(rule, args) {
+/** The most words one brace expansion may make: a longer one is refused, since the expansion runs before the command is read. */
+const MAX_BRACE_WORDS = 256;
+/**
+ * The first `{...}` of a word whose braces at depth one hold a comma: its start, its end and the commas at depth one; null when none.
+ * One pass with a stack of open braces, so a word of unclosed braces costs linear time.
+ */
+function commaGroup(word) {
+  const open = [];
+  let first = null;
+  for (let i = 0; i < word.length; i++) {
+    const char = word[i];
+    if (char === '{') open.push({ start: i, commas: [] });
+    else if (char === ',') open.at(-1)?.commas.push(i);
+    else if (char === '}' && open.length > 0) {
+      const group = open.pop();
+      if (group.commas.length > 0 && (first === null || group.start < first.start)) first = { start: group.start, end: i, commas: group.commas };
+    }
+  }
+  return first;
+}
+
+// The words a brace expansion makes of one word (`{-delete,-print}` is two words, as the shell runs them); `{}` and a group without a
+// comma stay one word; a group inside an alternative is expanded with it. null when it makes more than MAX_BRACE_WORDS words.
+function braceWords(word) {
+  const group = commaGroup(word);
+  if (group === null) return [word];
+  const bounds = [group.start, ...group.commas, group.end];
+  const words = [];
+  for (let k = 0; k + 1 < bounds.length; k++) {
+    const expanded = braceWords(word.slice(0, group.start) + word.slice(bounds[k] + 1, bounds[k + 1]) + word.slice(group.end + 1));
+    if (expanded === null) return null;
+    words.push(...expanded);
+    if (words.length > MAX_BRACE_WORDS) return null;
+  }
+  return words;
+}
+
+function optionsAllowed(rule, words) {
+  const expanded = words.map(braceWords);
+  if (expanded.includes(null)) return refuse('brace expansion too large');
+  const args = expanded.flat();
   if (rule.words && args.some((a) => rule.words.includes(a))) return refuse(`forbidden option ${args.find((a) => rule.words.includes(a))}`);
   const { shorts, longs, operands } = parseGetopt(args);
   const letter = shorts.find((c) => rule.shorts?.includes(c));
