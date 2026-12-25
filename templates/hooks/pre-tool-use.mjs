@@ -534,8 +534,8 @@ function isSourceFile(filePath) {
 // (splitw, neww, joinp) count too.
 // The tmux pane and session commands a team worker may not run. Matched on the raw command text, as origin/dev does, so a
 // wrapper, a quoted argument, a heredoc or a subshell cannot hide the call. One global option may stand before the
-// subcommand (tmux -f FILE, tmux -L NAME). The pattern has no nested repetition, so it runs in linear time on long commands.
-const WORKER_BLOCKED_TMUX_PATTERN = /\btmux(?:\s+-\w+(?:\s+\S+)?)?\s+(?:split-window|new-session|new-window|join-pane)\b/i;
+// subcommand, up to four (tmux -f FILE, tmux -L NAME). A bare `new` is refused unless a word character, dot, slash or dash follows it, so `new.log` is a file name. Each option is one token and its value cannot start with a dash, so the match is linear on long commands.
+const WORKER_BLOCKED_TMUX_PATTERN = /\btmux(?:\s+-\w+(?:\s+(?!-)\S+)?){0,4}\s+(?:split-window|splitw|new-session|new-window|neww|new(?![\w./-])|join-pane|joinp)\b/i;
 
 function workerRunsTmux(command) {
   return WORKER_BLOCKED_TMUX_PATTERN.test(command);

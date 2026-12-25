@@ -155,6 +155,13 @@ describe('pre-tool-use template Monitor commands', () => {
     '\\tmux split-window',
     'env -S "tmux split-window"',
     'tmux -f /tmp/conf split-window',
+    'tmux splitw -h',
+    'tmux neww',
+    'tmux new',
+    'env tmux neww',
+    'FOO=1 BAR=2 tmux joinp -t 1',
+    'ls /usr/bin/tmux new',
+    "printf '%s' 'env tmux neww'",
     'echo "tmux split-window -h"',
     'echo tmux split-window',
     'echo "x; tmux split-window"',
@@ -191,15 +198,14 @@ describe('pre-tool-use template Monitor commands', () => {
 
   it.each([
     'echo \'tmux\' split-window',
-    "printf '%s' 'env tmux neww'",
     "cat <<'EOF' > n.md\ndon't\nEOF",
     'sudo -n grep tmux new.log',
     'grep tmux new.log',
     'tmux list-panes',
     'tmux capture-pane -t x -p',
     'tmux -f /tmp/c list-panes',
-    'ls /usr/bin/tmux new',
     'cat docs/tmux.md',
+    'tmux send-keys -t x "new" Enter',
   ])('lets the plain text %s through the worker tmux guard', (command) => {
     const output = runPreToolUseHookRaw('Bash', { command }, process.cwd(), worker);
     expect(output.hookSpecificOutput?.permissionDecision).not.toBe('deny');
@@ -213,7 +219,7 @@ describe('pre-tool-use template Monitor commands', () => {
   });
 
   it('decides a 20 000-character worker command within the time limit', () => {
-    for (const unit of ['env -i a=1 ', 'a=/env ', '-/env ']) {
+    for (const unit of ['tmux -a b ', 'tmux -a ']) {
       const command = unit.repeat(Math.ceil(20000 / unit.length));
       const started = performance.now();
       const output = runPreToolUseHookRaw('Bash', { command }, process.cwd(), worker);
