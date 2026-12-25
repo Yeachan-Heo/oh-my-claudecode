@@ -39,7 +39,7 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Mermaid](#mermaid) — Renders Mermaid diagrams to text (opt-in with `OMC_ENABLE_TOOLS=mermaid`)
 - [Telegram](#telegram) — Sends a project file to the Telegram chat (opt-in with `OMC_ENABLE_TOOLS=telegram`)
 - [GitHub](#github) — Reads GitHub issues and pull requests through the gh CLI (opt-in with `OMC_ENABLE_TOOLS=github`)
-- [Document](#document) — Reads the text of docx, xlsx and pptx files (opt-in with `OMC_ENABLE_TOOLS=document`)
+- [Document](#document) — Reads the text of docx, xlsx, pptx, odt, ods, odp, epub and rtf files (on by default; `OMC_DISABLE_TOOLS=document` turns it off)
 - [Remote Tasks](#remote-tasks) — Runs a task on another OMC host through ssh (opt-in with `OMC_ENABLE_TOOLS=remote`)
 - [Vision](#vision) — Describe images with the profile's vision model (opt-in with `OMC_ENABLE_TOOLS=vision`)
 - [Info](#info) — Harness state report `omc_info` (opt-in with `OMC_ENABLE_TOOLS=info`)
@@ -1699,7 +1699,7 @@ Shows the profile, its kind, its gh configuration directory and the repository o
 
 ## Document
 
-Opt-in group `document`: register it with `OMC_ENABLE_TOOLS=document`.
+Group `document` is on by default; `OMC_DISABLE_TOOLS=document` turns it off. The binary formats doc, xls and ppt are read only with `OMC_ENABLE_LEGACY_OFFICE=1`.
 
 ### Tool
 
@@ -1712,6 +1712,8 @@ document_read(path="reports/q4.docx")
 ```
 
 ---
+
+`document_read` refuses a file that a Read deny or ask rule of the Claude Code settings may cover, and names the rule. The rules it reads are those of the project settings (the session directory and its parents, and CLAUDE_PROJECT_DIR), `settings.local.json`, the user settings and the managed settings. Rules given with `--disallowedTools` or `--settings` are not read, so they do not refuse a file. A rule `*.ext`, such as `Read(**/*.pem)`, covers only a file or a directory whose name ends with `.ext`; any other pattern is judged by its text, and a pattern that cannot be judged refuses. A rule on a link does not cover the file the link points to, because the reader opens the file by its own path; whether the host Read tool follows the link is not checked. An organization policy on the host refuses every file, because its Read rules are not read here.
 
 ## Artifacts
 
@@ -2604,7 +2606,7 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` (opt-in group) |
 | `offload` | `offload_task` |
 | `custom` | the tools of the custom tool directories (standalone server only) |
-| `document` | `document_read` (opt-in group) |
+| `document` | `document_read` (on by default) |
 | `semantic` | `semantic_search`; also stops the semantic index build at SessionStart and `omc index build` |
 | `wish` | `wish_capture` (registered with `OMC_WISHLIST=1`) |
 | `output` | `output_search`, `output_fetch` |

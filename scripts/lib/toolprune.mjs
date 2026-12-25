@@ -43,6 +43,7 @@ const MCP_NEVER_PRUNED = [
   'trace_timeline', 'trace_summary', 'session_search',
   'wiki_ingest', 'wiki_query', 'wiki_lint', 'wiki_add', 'wiki_list', 'wiki_read', 'wiki_delete',
   'load_omc_skills_local', 'load_omc_skills_global', 'list_omc_skills',
+  'document_read',
 ];
 
 export const TOOLPRUNE_CANDIDATES = [

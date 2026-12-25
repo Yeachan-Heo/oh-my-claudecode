@@ -460,10 +460,31 @@ function workTreeRootOf(start) {
   }
 }
 
-// The output of `git rev-parse <flag>` in `root`, trimmed; '' when git fails or prints nothing.
+// The output of `git rev-parse <flag>` in `root`, trimmed; '' when git fails or prints nothing; null when git is not on PATH.
 function gitRevParse(root, flag) {
   const r = spawnSync('git', ['rev-parse', flag], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  if (r.error && r.error.code === 'ENOENT') return null;
   return r.status === 0 ? String(r.stdout).trim() : '';
+}
+
+// The main checkout of the linked work tree `root` when git is not on PATH, read from the files that git would report: the
+// .git file names the linked git directory (gitdir:), and that directory's commondir names the shared directory, the .git of
+// the main checkout. Same result as mainCheckoutOf with git. A missing commondir (the git directory of a submodule) throws:
+// without git the superproject cannot be checked, so the settings are not decided.
+function mainCheckoutFromFiles(root) {
+  const pointer = /^gitdir:[ \t]*(.+?)\s*$/m.exec(readFileSync(join(root, '.git'), 'utf8'));
+  if (!pointer) throw new Error(`work tree ${root} has a .git file with no gitdir line; its main checkout cannot be named`);
+  const gitDir = resolve(root, pointer[1]);
+  let commondir;
+  try {
+    commondir = readFileSync(join(gitDir, 'commondir'), 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT') throw new Error(`work tree ${root} keeps its git directory in ${gitDir} with no commondir; git is not on PATH, so its superproject cannot be checked`);
+    throw error;
+  }
+  const shared = resolve(gitDir, commondir.trim());
+  if (basename(shared) !== '.git') throw new Error(`linked work tree ${root} does not name its main checkout: its shared git directory ${shared} does not end in .git (a linked work tree of a submodule is refused)`);
+  return dirname(shared);
 }
 
 // The main checkout of the work tree `root` with a .git file, from git's shared directory: a linked work tree's shared
@@ -473,6 +494,7 @@ function gitRevParse(root, flag) {
 // mainCheckoutDir, a failure is an error and not null: the caller must not decide on settings it could not see.
 function mainCheckoutOf(root) {
   const common = gitRevParse(root, '--git-common-dir');
+  if (common === null) return mainCheckoutFromFiles(root);
   const gitDir = gitRevParse(root, '--git-dir');
   if (!common || !gitDir) throw new Error(`work tree ${root} cannot be read by git (git rev-parse failed); make git able to read the work tree`);
   const shared = resolve(root, common);

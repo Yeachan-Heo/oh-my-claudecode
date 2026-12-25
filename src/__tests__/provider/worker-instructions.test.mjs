@@ -1153,7 +1153,7 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     for (const text of ['Read(./docs/x.md\nCLAUDE.md)', 'Read(./docs/x.md\r\nCLAUDE.md)', 'Read(./docs/x.md\rCLAUDE.md)', 'Read(//home/u/repo/CLAUDE\u0000.md)', 'Read(./docs/x.md\tCLAUDE.md)', 'Read(./docs/x.md\u007f)', 'Read(./docs/x.md\u001f)', 'Read(\n./docs/x.md)', 'Read(./docs/x.md\n)']) expect(covers(text), JSON.stringify(text)).toBe(true);
     expect(covers('Read(./docs/x.md CLAUDE.md)')).toBe(false); // the neighbor without the control character
     // the neighbors: no special character, the last component names no segment
-    for (const text of ['Read(./secrets/**)', 'Read(//home/u/other/**)', 'Read(./docs/api.md)', 'Read(//home/u/secrets/CLAUDE.md.bak)', 'Read(./.env.*)', 'Read(./.env)']) expect(covers(text), text).toBe(false);
+    for (const text of ['Read(./secrets/**)', 'Read(//home/u/other/**)', 'Read(./docs/api.md)', 'Read(//home/u/secrets/CLAUDE.md.bak)', 'Read(./.env.*)', 'Read(./.env)', 'Read(./secrets/*.key)', 'Read(./config/*.pem)', 'Read(./**/*.pem)']) expect(covers(text), text).toBe(false);
     expect(covers('Read(//c/Users/alice/repo)')).toBe(true);
     // the literal prefix of the last component ends at the first * or ?
     expect(covers('Read(//home/u/repo/CLAUDE?x)')).toBe(true);
@@ -1171,8 +1171,12 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     expect(covers('Read(tajne)', '/home/u/ tajne/repo/CLAUDE.md')).toBe(true);
     expect(covers('Read(./other)', '/home/u/ tajne/repo/CLAUDE.md')).toBe(false);
     // a component that begins with a glob character covers everything, a suffix included
-    for (const text of ['Read(./secrets/*.key)', 'Read(./config/*.pem)', 'Read(./**/*.pem)', 'Read(./secrets/*.md)', 'Read(**/*.MD)', 'Read(//home/u/repo/*E.md)', 'Read(*.md)', 'Read(./?x)']) expect(covers(text), text).toBe(true);
+    for (const text of ['Read(./secrets/*.md)', 'Read(**/*.MD)', 'Read(//home/u/repo/*E.md)', 'Read(*.md)', 'Read(./?x)']) expect(covers(text), text).toBe(true);
     expect(covers('Read(./*)')).toBe(true);
+    // a *.ext rule covers a path only when a segment of the path ends with .ext
+    expect(covers('Read(./secrets/*.key)', '/home/u/repo/secrets/a.key')).toBe(true);
+    expect(covers('Read(./config/*.pem)', '/home/u/repo/config/b.pem')).toBe(true);
+    expect(covers('Read(./**/*.pem)', '/home/u/repo/x/y/c.pem')).toBe(true);
   });
   it('(WI-82) with a Read rule a chain file whose real path differs from its path in the queue is refused whatever the rule says, a link in the name or in a directory; without a rule the link is followed as before; a refused link does not hide the file it points to', () => {
     const rules = () => [rule('Read(./.env)')];

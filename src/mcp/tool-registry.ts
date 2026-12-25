@@ -49,7 +49,7 @@ import { TOOL_CATEGORIES, type ToolCategory } from '../constants/index.js';
 import { filterDisabledTools, tagCategory } from './disable-tools.js';
 import { OPT_IN_GROUPS } from '../../scripts/lib/tool-groups.mjs';
 import { getCustomTools } from '../tools/custom/state.js';
-import { buildCustomTools, buildOptInTools, outputToolsEnabled, type OptInEnv } from '../tools/opt-in-tools.js';
+import { buildCustomTools, buildDefaultOnTools, buildOptInTools, outputToolsEnabled, type OptInEnv } from '../tools/opt-in-tools.js';
 import { extManagerTools, getExtTools } from './ext-manager.js';
 import { isExtManagerEnabled } from '../installer/mcp-registry.js';
 import { musicGenerateTool, videoGenerateTool } from '../tools/media/tool.js';
@@ -180,6 +180,7 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
       : []),
     // Opt-in groups (OMC_ENABLE_TOOLS): off unless named.
     ...buildOptInTools(env),
+    ...buildDefaultOnTools(env),
     ...buildCustomTools(env),
   ];
 }

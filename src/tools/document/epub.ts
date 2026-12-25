@@ -208,7 +208,7 @@ function tableRows(table: XmlElement, grid: GridBudget): string[][] {
 
 function tooManyGridFields(): Error {
   return new Error(
-    `The tables of the document have more than ${MAX_GRID_FIELDS} fields. Extract a part of it with a dedicated tool.`,
+    `The tables of the document have more than ${MAX_GRID_FIELDS} fields; extract a part of it with a dedicated tool.`,
   );
 }
 
