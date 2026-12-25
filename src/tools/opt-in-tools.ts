@@ -1,6 +1,6 @@
 /**
  * Tools of the opt-in groups (OMC_ENABLE_TOOLS). A group is off by default: its tools are registered only when the
- * group is named in OMC_ENABLE_TOOLS and not named in OMC_DISABLE_TOOLS. Each group adds one row to buildOptInTools.
+ * group is named in OMC_ENABLE_TOOLS and not named in OMC_DISABLE_TOOLS; the default-on groups (DEFAULT_ON_GROUPS) need no name. Each group adds one row to buildOptInTools.
  */
 
 import type { ToolDef } from '../mcp/tool-registry.js';

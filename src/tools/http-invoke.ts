@@ -10,7 +10,7 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type OutgoingHttpHeaders, type Server, type ServerResponse } from 'node:http';
 import { TOOL_CATEGORIES } from '../constants/index.js';
-import { OPT_IN_GROUPS } from '../../scripts/lib/tool-groups.mjs';
+import { DEFAULT_ON_GROUPS, OPT_IN_GROUPS } from '../../scripts/lib/tool-groups.mjs';
 import { getEnabledTools, type ToolDef } from '../mcp/tool-registry.js';
 
 /** Read-only tools reachable by default; their handlers set no readOnlyHint. */
@@ -23,7 +23,7 @@ const HARD_DENY_CATEGORIES: ReadonlySet<string> = new Set(['secrets']);
  * Opt-in groups and the desktop group need an explicit OMC_TOOLS_HTTP_ALLOW entry, even for read-only tools. The desktop tools read
  * other applications' windows, and their own switch (OMC_DESKTOP) is set for the session, not for HTTP clients.
  */
-const OPT_IN_CATEGORIES: ReadonlySet<string> = new Set([...OPT_IN_GROUPS, TOOL_CATEGORIES.DESKTOP]);
+const OPT_IN_CATEGORIES: ReadonlySet<string> = new Set([...OPT_IN_GROUPS, ...DEFAULT_ON_GROUPS, TOOL_CATEGORIES.DESKTOP]);
 
 export type ToolResult = Awaited<ReturnType<ToolDef['handler']>>;
 

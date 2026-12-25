@@ -38,7 +38,7 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Mermaid](#mermaid) — Renders Mermaid diagrams to text (opt-in with `OMC_ENABLE_TOOLS=mermaid`)
 - [Telegram](#telegram) — Sends a project file to the Telegram chat (opt-in with `OMC_ENABLE_TOOLS=telegram`)
 - [GitHub](#github) — Reads GitHub issues and pull requests through the gh CLI (opt-in with `OMC_ENABLE_TOOLS=github`)
-- [Document](#document) — Reads the text of docx, xlsx and pptx files (opt-in with `OMC_ENABLE_TOOLS=document`)
+- [Document](#document) — Reads the text of docx, xlsx, pptx, odt, ods, odp, epub and rtf files (on by default; `OMC_DISABLE_TOOLS=document` turns it off)
 - [Remote Tasks](#remote-tasks) — Runs a task on another OMC host through ssh (opt-in with `OMC_ENABLE_TOOLS=remote`)
 - [Vision](#vision) — Describe images with the profile's vision model (opt-in with `OMC_ENABLE_TOOLS=vision`)
 - [Info](#info) — Harness state report `omc_info` (opt-in with `OMC_ENABLE_TOOLS=info`)
@@ -1638,7 +1638,7 @@ Views are stored as files with mode `0600` in `github-cache/` under `CLAUDE_PLUG
 
 ## Document
 
-Opt-in group `document`: register it with `OMC_ENABLE_TOOLS=document`.
+Group `document` is on by default; `OMC_DISABLE_TOOLS=document` turns it off. The binary formats doc, xls and ppt are read only with `OMC_ENABLE_LEGACY_OFFICE=1`.
 
 ### Tool
 
@@ -2441,7 +2441,7 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `channels` | `room_events`, `room_send` (opt-in group, rooms need `OMC_ROOM_EVENTS=1`) |
 | `offload` | `offload_task` |
 | `custom` | the tools of the custom tool directories (standalone server only) |
-| `document` | `document_read` (opt-in group) |
+| `document` | `document_read` (on by default) |
 | `semantic` | `semantic_search`; also stops the semantic index build at SessionStart and `omc index build` |
 | `wish` | `wish_capture` (registered with `OMC_WISHLIST=1`) |
 | `output` | `output_search`, `output_fetch` |

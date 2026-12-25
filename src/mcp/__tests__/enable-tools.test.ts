@@ -113,7 +113,6 @@ const BUDGET_BYTES: Record<string, number> = {
   // The group's built-in entries only (custom_tools_reload, 446 bytes with its destructive hint and its description): the user's
   // tools are read at start-up and are not part of the fixed budget.
   custom: 450,
-  document: 550,
   code: 4600,
   mem: 2400,
   'sandbox-run': 2400,
