@@ -1647,6 +1647,8 @@ export class LspClientManager {
   private inFlightCount = new Map<string, number>();
   private idleDeadlines = new Map<string, ReturnType<typeof setTimeout>>();
   private idleTimer: ReturnType<typeof setInterval> | null = null;
+  private readonly exitOnSignal: boolean;
+  private cleanupHandlersRegistered = false;
 
   /**
    * @param options.exitOnSignal Off by default. When on, a signal that no other listener is left to handle
@@ -1654,7 +1656,17 @@ export class LspClientManager {
    */
   constructor(options: { exitOnSignal?: boolean } = {}) {
     this.startIdleCheck();
-    this.registerCleanupHandlers(options.exitOnSignal === true);
+    this.exitOnSignal = options.exitOnSignal === true;
+  }
+
+  /**
+   * Registers the cleanup handlers once, when the first LSP server starts. Importing this module or
+   * constructing a manager leaves the process signals alone, so a CLI that never starts a server keeps its own handling.
+   */
+  private ensureCleanupHandlers(): void {
+    if (this.cleanupHandlersRegistered) return;
+    this.cleanupHandlersRegistered = true;
+    this.registerCleanupHandlers(this.exitOnSignal);
   }
 
   /**
@@ -1795,6 +1807,7 @@ export class LspClientManager {
 
     let pending = this.pendingClients.get(key);
     if (!pending) {
+      this.ensureCleanupHandlers();
       const client = new LspClient(workspaceRoot, serverConfig, devContainerContext);
       const generation = this.clientGeneration;
       const promise = client.connect().then(() => {
